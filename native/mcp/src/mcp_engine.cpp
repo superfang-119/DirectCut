@@ -1,3 +1,4 @@
+#include "openeditroom/color_grade.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/room_io.hpp"
 
@@ -1254,8 +1255,8 @@ nlohmann::json McpEngine::execute_tool_locked(
             const std::string lk = args["look"].get<std::string>();
             if (to_lower(lk) != "none" && !ColorGrade::is_known_look(lk)) {
                 const bool is_cube = to_lower(lk).size() > 5 && to_lower(lk).substr(lk.size() - 5) == ".cube";
-                if (!is_cube || !fs::exists(utf8_to_path(lk))) {
-                    throw ToolError("No look called " + lk + ". list_looks has the built-in ones.");
+                if (!is_cube || !fs::exists(utf8_to_path(lk)) || !get_cached_cube_lut(lk)) {
+                    throw ToolError("No look called " + lk + ". list_looks has the built-in ones, or pass a valid 3D .cube LUT file.");
                 }
             }
         }

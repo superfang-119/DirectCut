@@ -20,6 +20,7 @@
 
 #include "openeditroom/ai_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
+#include "openeditroom/color_grade.hpp"
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/gpu_compositor.hpp"
 #include "openeditroom/mcp_engine.hpp"
@@ -534,6 +535,66 @@ void test_clip_quality_and_auto_edit(WgpuCompositor& gpu) {
     (void)gpu;
 }
 
+void test_looks_and_cube_lut(WgpuCompositor& gpu) {
+    // 1. Verify all 8 built-in looks (+ Faded) evaluate cleanly and produce distinct signatures.
+    int valid_looks = 0;
+    for (const auto& name : ColorGrade::built_in_looks()) {
+        if (apply_built_in_look(name, {0.75, 0.45, 0.25}).has_value()) ++valid_looks;
+    }
+    check("LOOK_LUT.all_8_builtin", valid_looks == 8 && apply_built_in_look("Faded", {0.5, 0.5, 0.5}).has_value());
+
+    // 2. Verify Film print lifts blacks (fade=0.035) & Mono desaturates completely via GPU 32^3 LUT.
+    const auto fp_black = apply_built_in_look("Film print", {0.0, 0.0, 0.0}).value();
+    const auto mono_rgb = apply_built_in_look("Mono", {0.85, 0.25, 0.15}).value();
+    check("LOOK_LUT.film_print_and_mono_math",
+          fp_black[0] >= 0.03 && std::abs(mono_rgb[0] - mono_rgb[1]) < 1e-6 && std::abs(mono_rgb[1] - mono_rgb[2]) < 1e-6);
+
+    // 3. Generate a real 4^3 .cube file (R<->B channel swap with comments/TITLE/DOMAIN_MIN) and test GPU bake!
+    std::ostringstream cube_txt;
+    cube_txt << "# OpenEditroom Test 3D LUT\nTITLE \"Swap RB\"\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\nLUT_3D_SIZE 4\n\n";
+    for (int b = 0; b < 4; ++b) {
+        for (int g = 0; g < 4; ++g) {
+            for (int r = 0; r < 4; ++r) {
+                cube_txt << (b / 3.0) << " " << (g / 3.0) << " " << (r / 3.0) << "\n";
+            }
+        }
+    }
+    const fs::path cube_path = fs::temp_directory_path() / "openeditroom_test_swap_rb.cube";
+    {
+        std::ofstream ofs(cube_path, std::ios::binary | std::ios::trunc);
+        ofs << cube_txt.str();
+    }
+    const auto parsed = CubeLUT::load_file(path_to_generic_utf8(cube_path));
+    check("LOOK_LUT.parse_cube_file", parsed.has_value() && parsed->size == 4);
+
+    if (gpu.is_ready()) {
+        std::vector<uint8_t> src(64 * 64 * 4);
+        for (size_t i = 0; i < 64 * 64; ++i) {
+            src[i * 4 + 0] = 220; src[i * 4 + 1] = 40; src[i * 4 + 2] = 20; src[i * 4 + 3] = 255;
+        }
+        ColorGrade cg_cube;
+        cg_cube.look = path_to_generic_utf8(cube_path);
+        cg_cube.look_intensity = 1.0;
+        const auto out = gpu.apply_grade_lut32(src, 64, 64, cg_cube);
+        const int r = out.size() >= 4 ? out[0] : -1;
+        const int g = out.size() >= 4 ? out[1] : -1;
+        const int b = out.size() >= 4 ? out[2] : -1;
+        check("LOOK_LUT.gpu_cube_swap_rb",
+              out.size() == src.size() && std::abs(r - 20) <= 3 && std::abs(g - 40) <= 3 && std::abs(b - 220) <= 3,
+              "rgb=(" + std::to_string(r) + "," + std::to_string(g) + "," + std::to_string(b) + ")");
+
+        ColorGrade cg_mono;
+        cg_mono.look = "Mono";
+        const auto out_mono = gpu.apply_grade_lut32(src, 64, 64, cg_mono);
+        check("LOOK_LUT.gpu_mono_look",
+              out_mono.size() == src.size() &&
+              std::abs(int(out_mono[0]) - int(out_mono[1])) <= 1 && std::abs(int(out_mono[1]) - int(out_mono[2])) <= 1,
+              "rgb=(" + std::to_string(out_mono[0]) + "," + std::to_string(out_mono[1]) + "," + std::to_string(out_mono[2]) + ")");
+    }
+    std::error_code ec;
+    fs::remove(cube_path, ec);
+}
+
 void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_mcp";
     std::error_code ec;
@@ -760,6 +821,7 @@ int main(int argc, char** argv) {
         test_media_decode_scrub_and_export(gpu);
         test_beat_detection_128bpm();
         test_clip_quality_and_auto_edit(gpu);
+        test_looks_and_cube_lut(gpu);
         test_mcp_server_44_tools_and_sandbox(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";

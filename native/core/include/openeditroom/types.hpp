@@ -195,27 +195,8 @@ struct ColorGrade {
         return {std::clamp(r, 0.0, 1.0), std::clamp(g, 0.0, 1.0), std::clamp(b, 0.0, 1.0)};
     }
 
-    /// Bakes a 32x32x32 RGBA8 3D LUT (R fastest, then G, then B) for GPU 3D texture upload.
-    std::vector<uint8_t> bake_lut32_rgba8() const {
-        constexpr int N = 32;
-        std::vector<uint8_t> data(static_cast<size_t>(N) * N * N * 4);
-        size_t idx = 0;
-        for (int bi = 0; bi < N; ++bi) {
-            const double bf = static_cast<double>(bi) / (N - 1);
-            for (int gi = 0; gi < N; ++gi) {
-                const double gf = static_cast<double>(gi) / (N - 1);
-                for (int ri = 0; ri < N; ++ri) {
-                    const double rf = static_cast<double>(ri) / (N - 1);
-                    const auto out = apply_rgb({rf, gf, bf});
-                    data[idx++] = static_cast<uint8_t>(std::lround(out[0] * 255.0));
-                    data[idx++] = static_cast<uint8_t>(std::lround(out[1] * 255.0));
-                    data[idx++] = static_cast<uint8_t>(std::lround(out[2] * 255.0));
-                    data[idx++] = 255;
-                }
-            }
-        }
-        return data;
-    }
+    /// Bakes Look (built-in or .cube) + user grade into a 32x32x32 RGBA8 3D LUT (implemented in color_grade.cpp).
+    std::vector<uint8_t> bake_lut32_rgba8() const;
 
     bool is_neutral() const {
         return !look.has_value()
