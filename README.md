@@ -39,7 +39,7 @@
 
 - [x] **Phase 0**: Open-source monorepo, categorized `docs/` indexes, C++20 `.room` model + 200-step Undo + SpeedRamp/Sticky math + `wgpu-native` WGSL GPU compositor + headless `--selftest` + Electron 5-theme four-pane shell
 - [x] **Phase 1**: FFmpeg 9.1 LGPL `libav*` D3D11VA hardware decode pool + multi-track WGSL compositor (`composite_layer.wgsl`) + `miniaudio` WASAPI 48kHz audio master clock + Win32 `MapViewOfFile` 12fps ScrubCache + `openeditroom_core.node` Node-API addon + interactive Electron timeline, live 3-wheel grading & hardware MP4/WAV export (31/31 `--selftest` passing)
-- [ ] **Phase 2**: Local AI indexing (`whisper.cpp` / `sherpa-onnx` word timestamps, `SigLIP 2` + `YuNet` scene search, STFT BPM beat detection) + full 44-tool MCP server (`127.0.0.1:47920/mcp`) + Windows agent auto-connect (Claude Code / Codex / Claude Desktop / Antigravity)
+- [x] **Phase 2**: Pure C++20 STFT BPM beat detection (`128.15 BPM` on 128 BPM truth) + 7-dim shot quality scoring & beat-synced `AutoPlanner` + local transcripts/scene tags/notes search + full **44-tool MCP server (`127.0.0.1:47920/mcp`)** with `?draft=` sandbox, DNS-rebinding guard, silent on-demand `openeditroom-cli --mcp` stdio bridge & one-click Windows setup for Claude Code / Codex / Claude Desktop (64/64 `--selftest` passing)
 - [ ] **Phase 3**: Pro grading & mastering (32³ LUT, 8 looks, `.cube`, Hue/Sat, 64-bin Levels histogram, 48³ chroma key, 64³ Apple Log & 10-bit HDR, FSR 1.0, inspector curves, BS.1770 + Sinc limiter, DeepFilterNet3 voice isolation, FCPXML 1.10)
 - [ ] **Phase 4**: Magic AI orchestration (`@clip`/`@playhead` IME mentions, 7 deterministic fast-paths, local LLM + external CLI sandbox, Draft Diff DAG, swarm cursor overlay)
 - [ ] **Phase 5**: Full 45+ `--selftest` parity, `--format-check`, 4K60 `--bench`, installers & auto-updates (Windows / macOS / Linux)
@@ -79,8 +79,12 @@ pnpm --filter @openeditroom/desktop dev
 ├── native/            # C++20 cross-platform native engine (CMake)
 │   ├── core/          # .room JSON model, EditorModel, 200-step Undo, SpeedRamp/Sticky math
 │   ├── gpu/           # wgpu-native context & cross-platform WGSL shaders
-│   ├── cli/           # Headless CLI (--selftest / --bench / --mcp)
-│   └── addon/         # Node-API bridge (openeditroom_core.node)
+│   ├── audio/         # miniaudio WASAPI/CoreAudio/PipeWire master clock & lock-free mixer
+│   ├── media/         # FFmpeg 9.1 LGPL D3D11VA decode pool, mmap ScrubCache & HW exporter
+│   ├── ai/            # STFT beat detector, 7-dim shot quality, AutoPlanner, contact sheets, transcripts/tags
+│   ├── mcp/           # All 44 Editroom MCP tools, ?draft= sandbox, loopback HTTP & stdio bridge
+│   ├── cli/           # Headless CLI (--selftest / --mcp / --mcp-serve)
+│   └── addon/         # Node-API v8 bridge (openeditroom_core.node)
 ├── apps/desktop/      # Electron + React 19 + TypeScript + dual-layer Canvas timeline
 └── scripts/           # Dependency fetcher and build/release tooling
 ```

@@ -1,0 +1,179 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "openeditroom/ai_engine.hpp"
+#include "openeditroom/editor_model.hpp"
+#include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/media_engine.hpp"
+
+namespace openeditroom {
+
+struct ExportJobRecord {
+    std::string output_path;
+    std::string size_label;
+    std::string status = "done"; // waiting | running | done | failed | cancelled
+    std::string error;
+    double progress = 1.0;
+    std::optional<double> loudness_lufs;
+    std::optional<double> true_peak_dbtp;
+};
+
+struct DraftSession {
+    std::string token;
+    Project base;
+    EditorModel model;
+    double playhead = 0.0;
+    int calls = 0;
+    std::string last_tool;
+
+    explicit DraftSession(std::string tok, Project initial)
+        : token(std::move(tok)), base(initial), model(std::move(initial)) {}
+};
+
+/// Single-source-of-truth C++20 MCP engine implementing all 44 Editroom tools,
+/// `?draft=<token>` isolated sandbox + semantic diff, and JSON-RPC 2.0 dispatch.
+class McpEngine {
+public:
+    static constexpr uint16_t kDefaultPort = 47920;
+
+    McpEngine(DecoderPool& decoders, WgpuCompositor& gpu);
+
+    // Static handshake & 44-tool catalog (usable headless without opening the editor).
+    static const std::string& instructions();
+    static nlohmann::json tool_definitions();
+    static std::optional<nlohmann::json> handle_handshake(const nlohmann::json& req);
+    static bool opens_editor(const std::string& method);
+    static nlohmann::json jsonrpc_error(const nlohmann::json& id, int code, const std::string& message);
+    static nlohmann::json tool_failure(const std::string& message);
+
+    // Project state synchronization with Electron / CLI host.
+    void load_project(Project p, const std::string& title = "Untitled", const std::string& file_path = "");
+    Project snapshot_project() const;
+    std::string serialize_project_json() const;
+    bool set_playhead(double sec, bool playing = false);
+    double playhead() const;
+    bool is_playing() const;
+
+    // Draft sandbox lifecycle (?draft=<token>).
+    std::string open_draft();
+    bool has_draft(const std::string& token) const;
+    nlohmann::json compute_draft_diff(const std::string& token) const;
+    bool commit_draft(const std::string& token);
+    void close_draft(const std::string& token);
+
+    // Main JSON-RPC 2.0 dispatcher. Returns `mutated = true` if the live project changed.
+    struct DispatchResult {
+        nlohmann::json response;
+        bool is_notification = false;
+        bool live_project_mutated = false;
+        bool playback_changed = false;
+        std::string playback_action;
+        double playback_time = 0.0;
+    };
+
+    DispatchResult dispatch_jsonrpc(
+        const nlohmann::json& req,
+        const std::string& client_name = "Agent",
+        const std::string& draft_token = ""
+    );
+
+    // Direct tool call helper for selftest & addon.
+    nlohmann::json call_tool(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name = "Agent",
+        const std::string& draft_token = ""
+    );
+
+private:
+    mutable std::mutex mu_;
+    DecoderPool& decoders_;
+    WgpuCompositor& gpu_;
+    EditorModel model_;
+    std::string project_title_ = "Untitled";
+    std::string project_file_path_;
+    double playhead_ = 0.0;
+    bool playing_ = false;
+    std::vector<ExportJobRecord> exports_;
+    std::unordered_map<std::string, DraftSession> drafts_;
+
+    nlohmann::json execute_tool_locked(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name,
+        DraftSession* draft,
+        DispatchResult& meta
+    );
+
+    nlohmann::json project_to_mcp_json_locked(const Project& p, double ph) const;
+    nlohmann::json clip_to_mcp_json_locked(const Clip& c, const Project& p) const;
+    nlohmann::json asset_to_mcp_json_locked(const MediaAsset& a, bool rich) const;
+};
+
+/// Cross-platform loopback-only HTTP/1.1 Streamable MCP server (Winsock2 / POSIX)
+/// with Host & Origin DNS-Rebinding guards.
+class McpHttpServer {
+public:
+    explicit McpHttpServer(McpEngine& engine);
+    ~McpHttpServer();
+
+    /// Binds to 127.0.0.1:`port` (port=0 picks an ephemeral free port).
+    bool start(uint16_t port = McpEngine::kDefaultPort);
+    void stop();
+    bool is_running() const { return running_.load(); }
+    uint16_t listening_port() const { return port_.load(); }
+    std::string endpoint() const {
+        return "http://127.0.0.1:" + std::to_string(port_.load()) + "/mcp";
+    }
+
+private:
+    McpEngine& engine_;
+    std::atomic<bool> running_{false};
+    std::atomic<uint16_t> port_{0};
+    intptr_t listen_fd_ = -1;
+    std::thread accept_thread_;
+    std::mutex clients_mu_;
+    std::unordered_map<std::string, std::string> session_clients_;
+
+    void accept_loop();
+    void handle_client(intptr_t client_fd);
+};
+
+/// Silent on-demand Stdio <-> Streamable HTTP bridge (`openeditroom-cli --mcp`).
+/// Never writes anything except single-line JSON-RPC messages to stdout.
+int run_mcp_stdio_bridge(
+    uint16_t port = McpEngine::kDefaultPort,
+    const std::string& from_app = "",
+    const std::string& launch_command = ""
+);
+
+/// Minimal local HTTP POST client helper (127.0.0.1 only) used by bridge & selftest.
+struct LoopbackHttpResponse {
+    int status_code = 0; // 0 = connection refused
+    std::string body;
+    std::string session_id;
+};
+
+LoopbackHttpResponse loopback_http_request(
+    uint16_t port,
+    const std::string& method,
+    const std::string& path,
+    const std::string& body,
+    const std::string& host_header = "127.0.0.1",
+    const std::string& origin_header = "",
+    const std::string& session_id = "",
+    const std::string& from_header = ""
+);
+
+} // namespace openeditroom

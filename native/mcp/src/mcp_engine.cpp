@@ -1,0 +1,2047 @@
+#include "openeditroom/mcp_engine.hpp"
+#include "openeditroom/room_io.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+
+namespace openeditroom {
+
+namespace {
+
+struct ToolError : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+double round3(double v) {
+    return std::round(v * 1000.0) / 1000.0;
+}
+
+std::string to_upper(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string trim_str(std::string s) {
+    const auto a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    const auto b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+std::string rgba_to_hex(const RGBA& c) {
+    auto byte = [](double v) { return static_cast<int>(std::clamp(std::lround(v * 255.0), 0L, 255L)); };
+    std::ostringstream oss;
+    oss << '#' << std::uppercase << std::hex << std::setfill('0')
+        << std::setw(2) << byte(c.r)
+        << std::setw(2) << byte(c.g)
+        << std::setw(2) << byte(c.b);
+    return oss.str();
+}
+
+std::optional<RGBA> parse_hex_color(const nlohmann::json& j) {
+    if (!j.is_string()) return std::nullopt;
+    std::string s = trim_str(j.get<std::string>());
+    if (!s.empty() && s[0] == '#') s.erase(s.begin());
+    if (s.size() != 6) throw ToolError("Colors are hex, like #FF4A1C.");
+    unsigned int val = 0;
+    for (char ch : s) {
+        if (!std::isxdigit(static_cast<unsigned char>(ch))) throw ToolError("Colors are hex, like #FF4A1C.");
+    }
+    val = static_cast<unsigned int>(std::stoul(s, nullptr, 16));
+    return RGBA{
+        static_cast<double>((val >> 16) & 0xFF) / 255.0,
+        static_cast<double>((val >> 8) & 0xFF) / 255.0,
+        static_cast<double>(val & 0xFF) / 255.0,
+        1.0
+    };
+}
+
+std::optional<double> opt_num(const nlohmann::json& args, const std::string& key) {
+    if (args.contains(key) && args[key].is_number()) return args[key].get<double>();
+    return std::nullopt;
+}
+
+double req_num(const nlohmann::json& args, const std::string& key) {
+    if (auto v = opt_num(args, key)) return *v;
+    throw ToolError(key + " is needed, in seconds.");
+}
+
+double standard_fps(double fps) {
+    static constexpr double kStd[] = {23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 100.0, 119.88, 120.0};
+    double best = 30.0;
+    double best_d = 1e9;
+    for (double s : kStd) {
+        const double d = std::abs(fps - s);
+        if (d < best_d) { best_d = d; best = s; }
+    }
+    return best;
+}
+
+nlohmann::json text_content(const std::string& s) {
+    return nlohmann::json::array({{{"type", "text"}, {"text", s}}});
+}
+
+nlohmann::json json_content(const nlohmann::json& v) {
+    return text_content(v.dump(2));
+}
+
+const MediaAsset& find_asset_arg(const nlohmann::json& args, const Project& p) {
+    if (!args.contains("asset_id") || !args["asset_id"].is_string()) {
+        throw ToolError("asset_id is needed (see list_media).");
+    }
+    const std::string q = args["asset_id"].get<std::string>();
+    const std::string qu = to_upper(q);
+    for (const auto& a : p.assets) {
+        if (to_upper(a.id) == qu || a.name == q) return a;
+    }
+    throw ToolError("No library item with id " + q + ". list_media has them.");
+}
+
+const Clip& find_clip_arg(const nlohmann::json& args, const Project& p) {
+    if (!args.contains("clip_id") || !args["clip_id"].is_string()) {
+        throw ToolError("clip_id is needed (see get_project).");
+    }
+    const std::string qu = to_upper(args["clip_id"].get<std::string>());
+    for (const auto& c : p.clips) {
+        if (to_upper(c.id) == qu) {
+            if (p.is_track_locked(c.track_id)) throw ToolError("That clip is on a locked track.");
+            return c;
+        }
+    }
+    throw ToolError("No clip with id " + args["clip_id"].get<std::string>() + ". get_project has them.");
+}
+
+std::string resolve_track_id(const std::string& name, const Project& p, TrackKind kind) {
+    const std::string n = to_upper(trim_str(name));
+    const char prefix = (kind == TrackKind::Video) ? 'V' : 'A';
+    if (n.size() < 2 || n[0] != prefix) {
+        throw ToolError(name + " isn't a " + (kind == TrackKind::Video ? "video track (V1, V2...)" : "audio track (A1, A2...)"));
+    }
+    int idx = 0;
+    try { idx = std::stoi(n.substr(1)); } catch (...) { idx = 0; }
+    const auto& list = (kind == TrackKind::Video) ? p.video_tracks : p.audio_tracks;
+    if (idx < 1 || idx > static_cast<int>(list.size())) {
+        throw ToolError("There's no " + n + "; there are " + std::to_string(list.size()) + ". add_track adds one.");
+    }
+    if (list[static_cast<size_t>(idx - 1)].locked) throw ToolError(n + " is locked.");
+    return list[static_cast<size_t>(idx - 1)].id;
+}
+
+bool is_supported_media_ext(const fs::path& p) {
+    static const std::set<std::string> kExts = {
+        ".mp4", ".mov", ".mkv", ".webm", ".avi", ".mxf", ".ts", ".mts", ".m2ts", ".m4v",
+        ".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus",
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp"
+    };
+    return kExts.count(to_lower(p.extension().string())) > 0;
+}
+
+} // namespace
+
+McpEngine::McpEngine(DecoderPool& decoders, WgpuCompositor& gpu)
+    : decoders_(decoders), gpu_(gpu), model_(Project::make_default()) {}
+
+void McpEngine::load_project(Project p, const std::string& title, const std::string& file_path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    model_.set_project_direct(std::move(p));
+    project_title_ = title.empty() ? "Untitled" : title;
+    if (!file_path.empty()) project_file_path_ = file_path;
+}
+
+Project McpEngine::snapshot_project() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return model_.project();
+}
+
+std::string McpEngine::serialize_project_json() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    SavedDocument doc;
+    doc.version = 1;
+    doc.project = model_.project();
+    return serialize_room(doc);
+}
+
+bool McpEngine::set_playhead(double sec, bool playing) {
+    std::lock_guard<std::mutex> lk(mu_);
+    playhead_ = std::max(0.0, sec);
+    playing_ = playing;
+    return true;
+}
+
+double McpEngine::playhead() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return playhead_;
+}
+
+bool McpEngine::is_playing() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return playing_;
+}
+
+// ============================================================================
+// Draft Sandbox Lifecycle (?draft=<token>)
+// ============================================================================
+
+std::string McpEngine::open_draft() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string raw = generate_uuid();
+    std::string tok;
+    for (char c : raw) if (c != '-') tok.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    drafts_.emplace(tok, DraftSession(tok, model_.project()));
+    return tok;
+}
+
+bool McpEngine::has_draft(const std::string& token) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return drafts_.count(token) > 0;
+}
+
+nlohmann::json McpEngine::compute_draft_diff(const std::string& token) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = drafts_.find(token);
+    if (it == drafts_.end()) return {{"ok", false}, {"error", "Unknown draft token"}};
+
+    const Project& base = it->second.base;
+    const Project& cur = it->second.model.project();
+
+    std::unordered_map<std::string, const Clip*> base_map;
+    std::unordered_map<std::string, const Clip*> cur_map;
+    for (const auto& c : base.clips) base_map[c.id] = &c;
+    for (const auto& c : cur.clips) cur_map[c.id] = &c;
+
+    nlohmann::json removed = nlohmann::json::array();
+    nlohmann::json added = nlohmann::json::array();
+    nlohmann::json modified = nlohmann::json::array();
+
+    for (const auto& c : base.clips) {
+        if (!cur_map.count(c.id)) {
+            removed.push_back({{"id", c.id}, {"track", base.track_name(c.track_id)}, {"start", round3(c.start)}});
+        }
+    }
+    for (const auto& c : cur.clips) {
+        auto bit = base_map.find(c.id);
+        if (bit == base_map.end()) {
+            added.push_back({{"id", c.id}, {"track", cur.track_name(c.track_id)}, {"start", round3(c.start)}, {"end", round3(c.end())}});
+        } else if (!(*bit->second == c)) {
+            nlohmann::json fields = nlohmann::json::array();
+            if (std::abs(bit->second->start - c.start) > 1e-6 || bit->second->track_id != c.track_id) fields.push_back("move");
+            if (std::abs(bit->second->duration - c.duration) > 1e-6) fields.push_back("trim");
+            if (bit->second->grade != c.grade) fields.push_back("grade");
+            if (std::abs(bit->second->gain_db - c.gain_db) > 0.05) fields.push_back("audio");
+            if (bit->second->transition_in != c.transition_in) fields.push_back("transition");
+            if (bit->second->transform != c.transform) fields.push_back("transform");
+            if (bit->second->speed != c.speed || bit->second->ramp != c.ramp) fields.push_back("speed");
+            modified.push_back({{"id", c.id}, {"changes", fields}});
+        }
+    }
+
+    return {
+        {"ok", true},
+        {"token", token},
+        {"calls", it->second.calls},
+        {"lastTool", it->second.last_tool},
+        {"removed", removed},
+        {"added", added},
+        {"modified", modified}
+    };
+}
+
+bool McpEngine::commit_draft(const std::string& token) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = drafts_.find(token);
+    if (it == drafts_.end()) return false;
+    Project final_proj = it->second.model.project();
+    model_.mutate([&](Project& p) { p = final_proj; });
+    drafts_.erase(it);
+    return true;
+}
+
+void McpEngine::close_draft(const std::string& token) {
+    std::lock_guard<std::mutex> lk(mu_);
+    drafts_.erase(token);
+}
+
+// ============================================================================
+// JSON View Serializers for MCP Responses
+// ============================================================================
+
+nlohmann::json McpEngine::asset_to_mcp_json_locked(const MediaAsset& a, bool rich) const {
+    const std::string kind = (a.kind == MediaKind::Audio) ? "audio" : (a.kind == MediaKind::Image ? "image" : "video");
+    nlohmann::json d = {{"id", a.id}, {"name", a.name}, {"kind", kind}, {"path", a.path}};
+    if (a.kind != MediaKind::Image) d["duration"] = round3(a.duration);
+    if (a.kind != MediaKind::Audio) {
+        d["width"] = a.width;
+        d["height"] = a.height;
+    }
+    if (a.kind == MediaKind::Video) {
+        d["fps"] = round3(a.fps);
+        d["has_audio"] = a.has_audio;
+    }
+    if (rich) {
+        if (auto note = load_media_note(a.path)) d["notes"] = *note;
+        if (auto tags = get_or_create_scene_tags(a.path, a.kind, a.duration, decoders_, false)) {
+            const auto top = tags->top(8);
+            if (!top.empty()) d["shows"] = top;
+        }
+        if (a.kind != MediaKind::Image) {
+            const auto tr = get_or_create_transcript(a.path, false);
+            if (tr.transcript.has_value()) {
+                d["speech"] = !tr.transcript->empty();
+                if (!tr.transcript->empty()) {
+                    std::string txt = tr.transcript->full_text();
+                    if (txt.size() > 120) txt = txt.substr(0, 120) + "...";
+                    d["says"] = txt;
+                }
+            }
+        }
+    }
+    return d;
+}
+
+nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& p) const {
+    std::string kind = "video";
+    if (c.kind == ClipKind::Audio) kind = "audio";
+    else if (c.kind == ClipKind::Image) kind = "image";
+    else if (c.kind == ClipKind::Solid) kind = "solid";
+    else if (c.kind == ClipKind::Text) kind = "text";
+
+    nlohmann::json d = {
+        {"id", c.id},
+        {"name", p.clip_name(c)},
+        {"kind", kind},
+        {"track", p.track_name(c.track_id)},
+        {"start", round3(c.start)},
+        {"end", round3(c.end())},
+        {"duration", round3(c.duration)}
+    };
+    if (clip_uses_source(c.kind)) {
+        d["source_start"] = round3(c.source_start);
+        d["asset_id"] = c.asset_id.value_or("");
+    }
+    if (std::abs(c.speed - 1.0) > 1e-6) d["speed"] = c.speed;
+    if (c.is_ramped()) {
+        const auto& r = *c.ramp;
+        d["speed_ramp"] = {
+            {"from", round3(r.in_to)}, {"to", round3(r.out_from)},
+            {"ease_in", round3(r.in_to - r.in_from)}, {"ease_out", round3(r.out_to - r.out_from)},
+            {"start_speed", r.start_speed}, {"end_speed", r.end_speed}
+        };
+    }
+    if (c.is_reversed()) d["reversed"] = true;
+    if (c.is_freeze()) d["freeze_frame"] = true;
+    if (c.link_id.has_value()) {
+        for (const auto& o : p.clips) {
+            if (o.link_id == c.link_id && o.id != c.id) {
+                d["linked_to"] = o.id;
+                break;
+            }
+        }
+    }
+    if (c.kind == ClipKind::Audio || std::abs(c.gain_db) > 1e-6) d["gain_db"] = round3(c.gain_db);
+    if (c.fade_in > 0.0) d["fade_in"] = round3(c.fade_in);
+    if (c.fade_out > 0.0) d["fade_out"] = round3(c.fade_out);
+    if (c.transition_in.has_value()) {
+        const std::string tk = (c.transition_in->kind == TransitionKind::DipToBlack) ? "dipToBlack"
+            : (c.transition_in->kind == TransitionKind::Wipe ? "wipe" : "dissolve");
+        d["transition_in"] = {{"kind", tk}, {"duration", round3(c.transition_in->duration)}};
+    }
+    if (c.kind == ClipKind::Text) {
+        d["text"] = c.text.text;
+        d["style"] = {
+            {"font", c.text.font_name.empty() ? "System" : c.text.font_name},
+            {"size", round3(c.text.size)},
+            {"bold", c.text.bold},
+            {"color", rgba_to_hex(c.text.color)},
+            {"x", round3(c.text.x)},
+            {"y", round3(c.text.y)}
+        };
+    }
+    if (c.kind == ClipKind::Solid) d["color"] = rgba_to_hex(c.color);
+    if (c.transform.has_value() && !c.transform->is_identity()) {
+        nlohmann::json tj = {
+            {"scale", round3(c.transform->scale)},
+            {"x", round3(c.transform->x)},
+            {"y", round3(c.transform->y)}
+        };
+        if (c.transform->zoom.has_value()) {
+            const auto& z = *c.transform->zoom;
+            nlohmann::json zj = {{"mode", z.mode}, {"smooth", z.smooth}};
+            if (z.from.has_value()) zj["from"] = round3(*z.from);
+            if (z.mode != "out") zj["in"] = {round3(z.p1), round3(z.p2)};
+            if (z.mode != "in") zj["out"] = {round3(z.p3), round3(z.p4)};
+            tj["zoom"] = zj;
+        }
+        d["transform"] = tj;
+    }
+    if (c.mask.has_value()) {
+        const auto& m = *c.mask;
+        d["mask"] = {
+            {"on", m.on}, {"x", round3(m.x)}, {"y", round3(m.y)},
+            {"width", round3(m.width)}, {"height", round3(m.height)},
+            {"feather", round3(m.feather)}, {"corners", round3(m.corners)}, {"shadow", round3(m.shadow)}
+        };
+    }
+    if (c.hue_saturation.has_value()) {
+        nlohmann::json ranges = nlohmann::json::object();
+        for (const auto& [rk, sv] : c.hue_saturation->shifts) {
+            if (!sv.is_zero()) ranges[rk] = {{"hue", sv.hue}, {"saturation", sv.saturation}, {"lightness", sv.lightness}};
+        }
+        d["hue_saturation"] = {{"on", c.hue_saturation->on}, {"ranges", ranges}};
+    }
+    if (c.levels.has_value()) {
+        d["levels"] = {{"on", c.levels->on}, {"black", c.levels->black}, {"white", c.levels->white}, {"midtones", round3(c.levels->mid_point())}};
+    }
+    if (c.green_screen.has_value()) {
+        d["green_screen"] = {
+            {"on", c.green_screen->on}, {"screen", c.green_screen->blue ? "blue" : "green"},
+            {"threshold", round3(c.green_screen->threshold)}, {"feather", round3(c.green_screen->feather)}
+        };
+    }
+    if (c.voice_isolation.has_value()) {
+        d["voice_isolation"] = {{"on", c.voice_isolation->on}, {"amount", c.voice_isolation->amount}};
+    }
+    if (c.grade.has_value()) {
+        const auto& g = *c.grade;
+        nlohmann::json gd = nlohmann::json::object();
+        if (g.look.has_value()) gd["look"] = *g.look;
+        if (std::abs(g.look_intensity - 1.0) > 1e-6) gd["look_intensity"] = round3(g.look_intensity);
+        if (g.off) gd["enabled"] = false;
+        if (std::abs(g.exposure) > 1e-6) gd["exposure"] = round3(g.exposure);
+        if (std::abs(g.contrast) > 1e-6) gd["contrast"] = round3(g.contrast);
+        if (std::abs(g.saturation) > 1e-6) gd["saturation"] = round3(g.saturation);
+        if (std::abs(g.temperature) > 1e-6) gd["temperature"] = round3(g.temperature);
+        if (std::abs(g.tint) > 1e-6) gd["tint"] = round3(g.tint);
+        if (std::abs(g.shadows_level) > 1e-6) gd["shadows_level"] = round3(g.shadows_level);
+        if (std::abs(g.midtones_level) > 1e-6) gd["midtones_level"] = round3(g.midtones_level);
+        if (std::abs(g.highlights_level) > 1e-6) gd["highlights_level"] = round3(g.highlights_level);
+        d["grade"] = gd;
+    }
+    return d;
+}
+
+nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph) const {
+    nlohmann::json tracks = nlohmann::json::array();
+    for (int i = static_cast<int>(p.video_tracks.size()) - 1; i >= 0; --i) {
+        const auto& t = p.video_tracks[static_cast<size_t>(i)];
+        tracks.push_back({{"name", "V" + std::to_string(i + 1)}, {"kind", "video"}, {"hidden", t.hidden}, {"locked", t.locked}});
+    }
+    for (size_t i = 0; i < p.audio_tracks.size(); ++i) {
+        const auto& t = p.audio_tracks[i];
+        tracks.push_back({{"name", "A" + std::to_string(i + 1)}, {"kind", "audio"}, {"muted", t.muted}, {"solo", t.solo}, {"locked", t.locked}, {"gain_db", round3(t.gain_db)}});
+    }
+
+    std::vector<const Clip*> sorted;
+    for (const auto& c : p.clips) sorted.push_back(&c);
+    std::sort(sorted.begin(), sorted.end(), [&](const Clip* a, const Clip* b) {
+        const std::string ta = p.track_name(a->track_id);
+        const std::string tb = p.track_name(b->track_id);
+        return std::tie(ta, a->start) < std::tie(tb, b->start);
+    });
+    nlohmann::json clips_j = nlohmann::json::array();
+    for (const auto* c : sorted) clips_j.push_back(clip_to_mcp_json_locked(*c, p));
+
+    nlohmann::json markers_j = nlohmann::json::array();
+    if (p.markers.has_value()) {
+        for (const auto& m : *p.markers) {
+            markers_j.push_back({{"id", m.id}, {"time", round3(m.time)}, {"name", m.name}, {"color", m.tint}});
+        }
+    }
+
+    nlohmann::json in_out = nullptr;
+    if (p.in_point.has_value() || p.out_point.has_value()) {
+        in_out = {
+            {"in", p.in_point.has_value() ? nlohmann::json(round3(*p.in_point)) : nlohmann::json(nullptr)},
+            {"out", p.out_point.has_value() ? nlohmann::json(round3(*p.out_point)) : nlohmann::json(nullptr)}
+        };
+    }
+
+    nlohmann::json cap_j = nullptr;
+    if (p.captions.has_value()) {
+        nlohmann::json cids = nlohmann::json::array();
+        for (const auto& c : p.clips) if (c.captioned.value_or(false)) cids.push_back(c.id);
+        cap_j = {
+            {"hidden", p.captions->hidden},
+            {"size", p.captions->style.size},
+            {"position", p.captions->style.y},
+            {"highlight", p.captions->style.highlight},
+            {"clip_ids", cids}
+        };
+    }
+
+    return {
+        {"name", project_title_},
+        {"sequence", {{"width", p.width}, {"height", p.height}, {"fps", p.fps}, {"hdr", p.hdr.value_or(false)}, {"duration", round3(p.duration())}}},
+        {"playhead", round3(ph)},
+        {"tracks", tracks},
+        {"clips", clips_j},
+        {"markers", markers_j},
+        {"in_out", in_out},
+        {"captions", cap_j}
+    };
+}
+
+// ============================================================================
+// JSON-RPC 2.0 Dispatcher & All 44 Tools Execution
+// ============================================================================
+
+McpEngine::DispatchResult McpEngine::dispatch_jsonrpc(
+    const nlohmann::json& req,
+    const std::string& client_name,
+    const std::string& draft_token
+) {
+    DispatchResult res;
+    if (!req.contains("id") || req["id"].is_null()) {
+        res.is_notification = true;
+        return res;
+    }
+    if (auto hs = handle_handshake(req)) {
+        res.response = std::move(*hs);
+        return res;
+    }
+
+    const nlohmann::json id = req["id"];
+    const std::string method = req.value("method", "");
+    const nlohmann::json params = (req.contains("params") && req["params"].is_object())
+        ? req["params"] : nlohmann::json::object();
+
+    if (method != "tools/call") {
+        res.response = jsonrpc_error(id, -32601, "Method not found");
+        return res;
+    }
+
+    const std::string tool_name = params.value("name", "");
+    const nlohmann::json args = (params.contains("arguments") && params["arguments"].is_object())
+        ? params["arguments"] : nlohmann::json::object();
+
+    std::lock_guard<std::mutex> lk(mu_);
+    DraftSession* draft = nullptr;
+    if (!draft_token.empty()) {
+        auto it = drafts_.find(draft_token);
+        if (it == drafts_.end()) {
+            res.response = {{"jsonrpc", "2.0"}, {"id", id}, {"result", tool_failure("This Magic edit was stopped or has finished. Stop now.")}};
+            return res;
+        }
+        draft = &it->second;
+    }
+
+    try {
+        nlohmann::json content = execute_tool_locked(tool_name, args, client_name, draft, res);
+        res.response = {{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"content", std::move(content)}, {"isError", false}}}};
+    } catch (const ToolError& e) {
+        res.response = {{"jsonrpc", "2.0"}, {"id", id}, {"result", tool_failure(e.what())}};
+    } catch (const std::exception& e) {
+        res.response = {{"jsonrpc", "2.0"}, {"id", id}, {"result", tool_failure(e.what())}};
+    }
+    return res;
+}
+
+nlohmann::json McpEngine::call_tool(
+    const std::string& name,
+    const nlohmann::json& args,
+    const std::string& client_name,
+    const std::string& draft_token
+) {
+    nlohmann::json req = {
+        {"jsonrpc", "2.0"},
+        {"id", 1},
+        {"method", "tools/call"},
+        {"params", {{"name", name}, {"arguments", args}}}
+    };
+    auto r = dispatch_jsonrpc(req, client_name, draft_token);
+    return r.response.value("result", nlohmann::json::object());
+}
+
+nlohmann::json McpEngine::execute_tool_locked(
+    const std::string& name,
+    const nlohmann::json& args,
+    const std::string& client_name,
+    DraftSession* draft,
+    DispatchResult& meta
+) {
+    EditorModel& active = draft ? draft->model : model_;
+    const Project& p = active.project();
+    if (draft) {
+        draft->calls += 1;
+        draft->last_tool = name;
+    }
+
+    auto not_in_draft = [&]() {
+        if (draft) throw ToolError(name + " isn't available while making a Magic edit.");
+    };
+
+    auto mutate = [&](const std::function<void(Project&)>& fn) -> bool {
+        const bool changed = active.mutate(fn);
+        if (changed && !draft) meta.live_project_mutated = true;
+        return changed;
+    };
+
+    auto clips_json_by_ids = [&](const std::vector<std::string>& ids) {
+        nlohmann::json arr = nlohmann::json::array();
+        const Project& cur = active.project();
+        for (const auto& cid : ids) {
+            if (const auto* c = cur.find_clip(cid)) arr.push_back(clip_to_mcp_json_locked(*c, cur));
+        }
+        return arr;
+    };
+
+    // ---- 1. get_project ----
+    if (name == "get_project") {
+        return json_content(project_to_mcp_json_locked(p, draft ? draft->playhead : playhead_));
+    }
+
+    // ---- 2. list_media ----
+    if (name == "list_media") {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& a : p.assets) arr.push_back(asset_to_mcp_json_locked(a, true));
+        return json_content(arr);
+    }
+
+    // ---- 3. list_looks ----
+    if (name == "list_looks") {
+        return json_content(ColorGrade::built_in_looks());
+    }
+
+    // ---- 4. import_media ----
+    if (name == "import_media") {
+        not_in_draft();
+        if (!args.contains("paths") || !args["paths"].is_array()) throw ToolError("paths array is required.");
+        std::vector<fs::path> files;
+        for (const auto& pj : args["paths"]) {
+            if (!pj.is_string()) continue;
+            fs::path fp = utf8_to_path(pj.get<std::string>());
+            if (!fs::exists(fp)) throw ToolError("No file at " + pj.get<std::string>());
+            if (fs::is_directory(fp)) {
+                for (const auto& entry : fs::recursive_directory_iterator(fp)) {
+                    if (entry.is_regular_file() && is_supported_media_ext(entry.path())) {
+                        files.push_back(entry.path());
+                    }
+                }
+            } else {
+                files.push_back(fp);
+            }
+        }
+        nlohmann::json imported = nlohmann::json::array();
+        int failed = 0;
+        for (const auto& fp : files) {
+            const std::string utf8p = path_to_generic_utf8(fp);
+            const auto probed = probe_media_file(utf8p);
+            if (!probed.ok) { ++failed; continue; }
+            MediaAsset asset = probed.asset;
+            active.add_asset(asset);
+            meta.live_project_mutated = true;
+            imported.push_back(asset_to_mcp_json_locked(asset, false));
+        }
+        return json_content({{"imported", imported}, {"failed", failed}});
+    }
+
+    // ---- 5. download_media ----
+    if (name == "download_media") {
+        const std::string url = trim_str(args.value("url", ""));
+        if (url.rfind("https://", 0) != 0) throw ToolError("url is needed: an https link to the audio file.");
+        for (char ch : url) {
+            if (ch == '"' || ch == '\'' || ch == ';' || ch == '&' || ch == '|' || ch == '\n' || ch == '\r') {
+                throw ToolError("Invalid character in url.");
+            }
+        }
+        fs::path dl_dir = utf8_to_path(ai_cache_root()) / "Downloads";
+        std::error_code ec;
+        fs::create_directories(dl_dir, ec);
+        std::string safe_name = trim_str(args.value("name", "audio-" + generate_uuid().substr(0, 8)));
+        for (char& ch : safe_name) {
+            if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == '.' || ch == ' ')) ch = '_';
+        }
+        std::string ext = ".mp3";
+        if (to_lower(url).find(".wav") != std::string::npos) ext = ".wav";
+        else if (to_lower(url).find(".m4a") != std::string::npos) ext = ".m4a";
+        if (to_lower(safe_name).find(ext) == std::string::npos) safe_name += ext;
+        const fs::path dst = dl_dir / utf8_to_path(safe_name);
+
+        const std::string cmd = "curl -fLsS --retry 2 --connect-timeout 15 -o \"" + path_to_generic_utf8(dst) + "\" \"" + url + "\"";
+        const int rc = std::system(cmd.c_str());
+        if (rc != 0 || !fs::exists(dst)) throw ToolError("Couldn't download audio from " + url);
+
+        const auto probed = probe_media_file(path_to_generic_utf8(dst));
+        if (!probed.ok) throw ToolError("Downloaded file is not readable audio.");
+        MediaAsset asset = probed.asset;
+        active.add_asset(asset);
+        if (!draft) meta.live_project_mutated = true;
+        else draft->base.assets.push_back(asset);
+
+        nlohmann::json added = asset_to_mcp_json_locked(asset, false);
+        added["saved_to"] = path_to_generic_utf8(dst);
+        return json_content({{"added", added}, {"note", "In the library now; add it with add_clip."}});
+    }
+
+    // ---- 6. analyze_media ----
+    if (name == "analyze_media") {
+        const auto& a = find_asset_arg(args, p);
+        const std::string src = a.playable_path.value_or(a.path);
+        if (a.kind == MediaKind::Audio) {
+            auto m = analyze_music_file(src, true);
+            if (!m.has_value()) throw ToolError("Couldn't read the sound in " + a.name + ".");
+            nlohmann::json bars = nlohmann::json::array();
+            for (size_t i = 0; i < m->beats.size() && bars.size() < 80; ++i) {
+                if (m->is_bar_start(static_cast<int>(i))) bars.push_back(round3(m->beats[i]));
+            }
+            return json_content({
+                {"bpm", round3(m->bpm)},
+                {"beat_length", round3(m->period())},
+                {"beat_count", m->beats.size()},
+                {"first_beat", round3(m->beats.empty() ? 0.0 : m->beats.front())},
+                {"bar_starts", bars}
+            });
+        }
+        auto ca = analyze_clip_file(src, a.kind, decoders_, true);
+        if (!ca.has_value()) throw ToolError("Couldn't look at " + a.name + ".");
+        const double len = opt_num(args, "moment_length").value_or(2.0);
+        const auto moments = find_best_moments(*ca, a.duration, len, 5);
+        double luma_sum = 0.0;
+        bool has_faces = false;
+        bool has_utility = false;
+        for (const auto& s : ca->samples) {
+            luma_sum += s.luma;
+            if (s.faces > 0) has_faces = true;
+            if (s.utility.value_or(false)) has_utility = true;
+        }
+        nlohmann::json mj = nlohmann::json::array();
+        for (const auto& m : moments) {
+            mj.push_back({{"start", round3(m.start)}, {"end", round3(m.end)}, {"score", round3(m.score)}, {"faces", m.faces}});
+        }
+        nlohmann::json out = {
+            {"duration", round3(std::min(ca->duration, a.duration > 0.0 ? a.duration : ca->duration))},
+            {"best_moments", mj},
+            {"average_brightness", round3(luma_sum / static_cast<double>(std::max<size_t>(1, ca->samples.size())))},
+            {"has_faces", has_faces}
+        };
+        if (has_utility) out["looks_like_a_screenshot_or_document"] = true;
+        return json_content(out);
+    }
+
+    // ---- 7. get_transcript ----
+    if (name == "get_transcript") {
+        const auto& a = find_asset_arg(args, p);
+        if (a.kind == MediaKind::Image || (a.kind == MediaKind::Video && !a.has_audio)) {
+            return json_content({{"asset_id", a.id}, {"status", "no_sound"}, {"note", a.name + " has no sound."}});
+        }
+        const auto res = get_or_create_transcript(a.playable_path.value_or(a.path), true);
+        if (!res.transcript.has_value()) {
+            return json_content({{"asset_id", a.id}, {"status", res.status}, {"note", res.note}});
+        }
+        const auto& t = *res.transcript;
+        nlohmann::json d = {{"asset_id", a.id}, {"name", a.name}, {"duration", round3(a.duration)}};
+        if (t.empty()) {
+            d["status"] = "no_speech";
+            d["note"] = "Nobody talks in it (or only music or noise).";
+            return json_content(d);
+        }
+        d["status"] = "ready";
+        d["language"] = t.language;
+        d["times"] = "Seconds in the file. A clip plays the file from its source_start.";
+        nlohmann::json sents = nlohmann::json::array();
+        for (const auto& s : t.sentences()) {
+            sents.push_back({{"start", round3(s.start)}, {"end", round3(s.end)}, {"text", s.text}});
+        }
+        d["sentences"] = sents;
+        nlohmann::json pauses = nlohmann::json::array();
+        double at = 0.0;
+        for (const auto& sp : t.speech_spans()) {
+            if (sp.first - at >= 0.5) pauses.push_back({{"start", round3(at)}, {"end", round3(sp.first)}});
+            at = sp.second;
+        }
+        if (a.duration - at >= 0.5) pauses.push_back({{"start", round3(at)}, {"end", round3(a.duration)}});
+        d["pauses"] = pauses;
+        if (args.value("words", false)) {
+            nlohmann::json ws = nlohmann::json::array();
+            for (const auto& w : t.words) ws.push_back({round3(w.start), round3(w.end), w.text});
+            d["words"] = ws;
+        }
+        return json_content(d);
+    }
+
+    // ---- 8. look_at_media ----
+    if (name == "look_at_media") {
+        const auto& a = find_asset_arg(args, p);
+        if (a.kind == MediaKind::Audio) throw ToolError(a.name + " is sound only; analyze_media finds its beats.");
+        const int frames = args.value("frames", 6);
+        std::vector<double> times;
+        if (args.contains("times") && args["times"].is_array()) {
+            for (const auto& tj : args["times"]) if (tj.is_number()) times.push_back(tj.get<double>());
+        }
+        auto sheet = make_contact_sheet(a, decoders_, frames, times);
+        if (!sheet.has_value()) throw ToolError("Couldn't look at " + a.name + ".");
+
+        std::ostringstream note;
+        if (a.kind == MediaKind::Image) {
+            note << a.name << ", a photo.";
+        } else {
+            note << a.name << ", " << std::fixed << std::setprecision(1) << a.duration << "s long. Frames at ";
+            for (size_t i = 0; i < sheet->times.size(); ++i) {
+                if (i > 0) note << ", ";
+                note << std::fixed << std::setprecision(1) << sheet->times[i] << "s";
+            }
+            note << ", left to right, top to bottom.";
+        }
+        if (auto saved = load_media_note(a.path)) {
+            note << " Its saved notes: " << *saved << " Update them with note_media if you see more.";
+        } else {
+            note << " Save what you see with note_media.";
+        }
+        return nlohmann::json::array({
+            {{"type", "image"}, {"data", base64_encode(sheet->jpeg.data(), sheet->jpeg.size())}, {"mimeType", "image/jpeg"}},
+            {{"type", "text"}, {"text", note.str()}}
+        });
+    }
+
+    // ---- 9. note_media ----
+    if (name == "note_media") {
+        const auto& a = find_asset_arg(args, p);
+        const std::string notes = trim_str(args.value("notes", ""));
+        if (notes.empty()) throw ToolError("Give notes: what's in it, with times.");
+        save_media_note(a.path, notes, client_name);
+        return text_content("Saved. list_media will show it with " + a.name + ".");
+    }
+
+    // ---- 10. get_frame ----
+    if (name == "get_frame") {
+        if (p.clips.empty()) throw ToolError("The timeline is empty.");
+        const double t = opt_num(args, "time").value_or(draft ? draft->playhead : playhead_);
+        const double aspect = static_cast<double>(std::max(1, p.width)) / static_cast<double>(std::max(1, p.height));
+        uint32_t out_w = 640;
+        uint32_t out_h = 360;
+        if (aspect >= 1.0) {
+            out_w = 640;
+            out_h = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(640.0 / aspect)) / 2) * 2);
+        } else {
+            out_h = 640;
+            out_w = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(640.0 * aspect)) / 2) * 2);
+        }
+        const auto rgba = render_project_frame(p, t, out_w, out_h, decoders_, gpu_);
+        const auto png = encode_rgba_to_png(rgba.data(), out_w, out_h);
+        if (png.empty()) throw ToolError("Couldn't render a frame at " + std::to_string(round3(t)) + "s.");
+        std::ostringstream oss;
+        oss << "Frame at " << round3(t) << "s.";
+        return nlohmann::json::array({
+            {{"type", "image"}, {"data", base64_encode(png.data(), png.size())}, {"mimeType", "image/png"}},
+            {{"type", "text"}, {"text", oss.str()}}
+        });
+    }
+
+    // ---- 11. add_clip ----
+    if (name == "add_clip") {
+        const auto& a = find_asset_arg(args, p);
+        const bool audio_only = (a.kind == MediaKind::Audio);
+        const std::string track_id = resolve_track_id(args.value("track", audio_only ? "A1" : "V1"), p,
+                                                      audio_only ? TrackKind::Audio : TrackKind::Video);
+        double default_start = 0.0;
+        for (const auto& c : p.clips) if (c.track_id == track_id) default_start = std::max(default_start, c.end());
+        const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(default_start)));
+        const double src_start = std::max(0.0, opt_num(args, "source_start").value_or(0.0));
+        if (a.kind != MediaKind::Image && a.duration > 0.0 && src_start >= a.duration - 0.05) {
+            throw ToolError("source_start is past the end of " + a.name + ".");
+        }
+        const double rest = (a.kind == MediaKind::Image) ? 5.0 : std::max(0.1, a.duration - src_start);
+        const double req_len = opt_num(args, "duration").value_or(rest);
+        const double dur = p.snap_frame(std::clamp(req_len, 1.0 / std::max(1.0, p.fps), a.kind == MediaKind::Image ? 3600.0 : rest));
+
+        std::vector<std::string> created_ids;
+        mutate([&](Project& q) {
+            std::set<std::string> keeping;
+            if (audio_only) {
+                Clip ac;
+                ac.id = generate_uuid();
+                ac.track_id = track_id;
+                ac.kind = ClipKind::Audio;
+                ac.asset_id = a.id;
+                ac.start = start;
+                ac.duration = dur;
+                ac.source_start = src_start;
+                created_ids.push_back(ac.id);
+                keeping.insert(ac.id);
+                q.clips.push_back(std::move(ac));
+            } else {
+                Clip vc;
+                vc.id = generate_uuid();
+                vc.track_id = track_id;
+                vc.kind = (a.kind == MediaKind::Image) ? ClipKind::Image : ClipKind::Video;
+                vc.asset_id = a.id;
+                vc.start = start;
+                vc.duration = dur;
+                vc.source_start = (a.kind == MediaKind::Image) ? 0.0 : src_start;
+                if (a.kind == MediaKind::Video && a.has_audio) {
+                    const std::string link = generate_uuid();
+                    vc.link_id = link;
+                    std::string atr = q.free_track(TrackKind::Audio, start, dur).value_or("");
+                    if (atr.empty()) {
+                        Track nt = Track::make(TrackKind::Audio);
+                        atr = nt.id;
+                        q.audio_tracks.push_back(std::move(nt));
+                    }
+                    Clip ac;
+                    ac.id = generate_uuid();
+                    ac.track_id = atr;
+                    ac.kind = ClipKind::Audio;
+                    ac.asset_id = a.id;
+                    ac.start = start;
+                    ac.duration = dur;
+                    ac.source_start = src_start;
+                    ac.link_id = link;
+                    created_ids.push_back(vc.id);
+                    created_ids.push_back(ac.id);
+                    keeping.insert(vc.id);
+                    keeping.insert(ac.id);
+                    q.clips.push_back(std::move(vc));
+                    q.clips.push_back(std::move(ac));
+                } else {
+                    created_ids.push_back(vc.id);
+                    keeping.insert(vc.id);
+                    q.clips.push_back(std::move(vc));
+                }
+            }
+            q.resolve_overlaps(keeping);
+        });
+
+        nlohmann::json added = nlohmann::json::array();
+        const Project& cur = active.project();
+        for (const auto& cid : created_ids) {
+            if (const auto* c = cur.find_clip(cid)) {
+                added.push_back({{"id", c->id}, {"track", cur.track_name(c->track_id)}, {"start", round3(c->start)}, {"end", round3(c->end())}});
+            }
+        }
+        return json_content({{"added", added}});
+    }
+
+    // ---- 12. add_title ----
+    if (name == "add_title") {
+        const std::string words = trim_str(args.value("text", ""));
+        if (words.empty()) throw ToolError("The title needs some text.");
+        const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(0.0)));
+        const double dur = p.snap_frame(std::max(0.2, opt_num(args, "duration").value_or(3.0)));
+        std::string explicit_track;
+        if (args.contains("track") && args["track"].is_string()) {
+            explicit_track = resolve_track_id(args["track"].get<std::string>(), p, TrackKind::Video);
+        }
+        std::string new_id = generate_uuid();
+        mutate([&](Project& q) {
+            std::string tid = explicit_track;
+            if (tid.empty()) {
+                if (auto f = q.free_track(TrackKind::Video, start, dur, true)) {
+                    tid = *f;
+                } else {
+                    Track nt = Track::make(TrackKind::Video);
+                    tid = nt.id;
+                    q.video_tracks.push_back(std::move(nt));
+                }
+            }
+            Clip tc;
+            tc.id = new_id;
+            tc.track_id = tid;
+            tc.kind = ClipKind::Text;
+            tc.start = start;
+            tc.duration = dur;
+            tc.text.text = words;
+            q.clips.push_back(std::move(tc));
+            q.resolve_overlaps({new_id});
+        });
+        const auto* c = active.project().find_clip(new_id);
+        return json_content({{"added", {{"id", c->id}, {"track", active.project().track_name(c->track_id)}, {"start", round3(c->start)}, {"end", round3(c->end())}}}});
+    }
+
+    // ---- 13. add_solid ----
+    if (name == "add_solid") {
+        const RGBA color = parse_hex_color(args.value("color", nlohmann::json("#000000"))).value_or(RGBA::black());
+        const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(0.0)));
+        const double dur = p.snap_frame(std::max(1.0 / std::max(1.0, p.fps), opt_num(args, "duration").value_or(3.0)));
+        std::string explicit_track;
+        if (args.contains("track") && args["track"].is_string()) {
+            explicit_track = resolve_track_id(args["track"].get<std::string>(), p, TrackKind::Video);
+        }
+        std::string new_id = generate_uuid();
+        mutate([&](Project& q) {
+            std::string tid = explicit_track;
+            if (tid.empty()) {
+                if (auto f = q.free_track(TrackKind::Video, start, dur, false)) {
+                    tid = *f;
+                } else {
+                    Track nt = Track::make(TrackKind::Video);
+                    tid = nt.id;
+                    q.video_tracks.push_back(std::move(nt));
+                }
+            }
+            Clip sc;
+            sc.id = new_id;
+            sc.track_id = tid;
+            sc.kind = ClipKind::Solid;
+            sc.start = start;
+            sc.duration = dur;
+            sc.color = color;
+            q.clips.push_back(std::move(sc));
+            q.resolve_overlaps({new_id});
+        });
+        return json_content(clips_json_by_ids({new_id}));
+    }
+
+    // ---- 14. set_solid_color ----
+    if (name == "set_solid_color") {
+        const auto& c = find_clip_arg(args, p);
+        if (c.kind != ClipKind::Solid) throw ToolError("That clip isn't a solid.");
+        auto col = parse_hex_color(args.value("color", nlohmann::json()));
+        if (!col.has_value()) throw ToolError("color is needed, like #000000.");
+        const std::string cid = c.id;
+        mutate([&](Project& q) {
+            if (auto* cm = q.find_clip_mut(cid)) cm->color = *col;
+        });
+        return json_content(clips_json_by_ids({cid}));
+    }
+
+    // ---- 15. move_clip ----
+    if (name == "move_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const double new_start = p.snap_frame(std::max(0.0, req_num(args, "start")));
+        const double delta = new_start - c.start;
+        std::string target_track;
+        if (args.contains("track") && args["track"].is_string()) {
+            target_track = resolve_track_id(args["track"].get<std::string>(), p, clip_track_kind(c.kind));
+        }
+        const std::string cid = c.id;
+        const auto ids = p.unlocked_ids(p.linked_ids({cid}));
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                clip.start = q.snap_frame(std::max(0.0, clip.start + delta));
+                if (clip.id == cid && !target_track.empty()) clip.track_id = target_track;
+            }
+            q.resolve_overlaps(ids);
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 16. trim_clip ----
+    if (name == "trim_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const std::string cid = c.id;
+        const auto ids = p.unlocked_ids(p.linked_ids({cid}));
+        double ns = c.start;
+        double ne = c.end();
+        if (auto s = opt_num(args, "start")) {
+            const double earliest = c.plays_source() ? (c.start - c.source_start / std::max(0.05, c.speed)) : 0.0;
+            ns = p.snap_frame(std::max(std::max(0.0, earliest), *s));
+        }
+        if (auto e = opt_num(args, "end")) {
+            double latest = 1e12;
+            if (c.plays_source() && c.asset_id.has_value()) {
+                if (const auto* a = p.find_asset(*c.asset_id)) {
+                    latest = c.start + std::max(0.0, a->duration - c.source_start) / std::max(0.05, c.speed);
+                }
+            }
+            ne = p.snap_frame(std::min(latest, *e));
+        }
+        if (ne - ns < 1.0 / std::max(1.0, p.fps)) throw ToolError("That would leave the clip with no length.");
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                if (std::abs(ns - clip.start) > 1e-6) clip.trim_head_to(ns);
+                if (std::abs(ne - clip.end()) > 1e-6) clip.trim_tail_to(ne);
+            }
+            q.resolve_overlaps(ids);
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 17. split_clip ----
+    if (name == "split_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const double at = p.snap_frame(req_num(args, "at"));
+        if (at <= c.start + 0.5 / std::max(1.0, p.fps) || at >= c.end() - 0.5 / std::max(1.0, p.fps)) {
+            throw ToolError("Split time isn't inside the clip.");
+        }
+        const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
+        const auto created = active.split_at(at, ids);
+        if (!created.empty() && !draft) meta.live_project_mutated = true;
+        return json_content({{"left", clips_json_by_ids({ids.begin(), ids.end()})}, {"right", clips_json_by_ids(created)}});
+    }
+
+    // ---- 18. delete_clips ----
+    if (name == "delete_clips") {
+        if (!args.contains("clip_ids") || !args["clip_ids"].is_array()) throw ToolError("clip_ids array is required.");
+        std::set<std::string> seed;
+        for (const auto& cj : args["clip_ids"]) {
+            if (!cj.is_string()) continue;
+            const std::string qu = to_upper(cj.get<std::string>());
+            const Clip* found = nullptr;
+            for (const auto& c : p.clips) if (to_upper(c.id) == qu) { found = &c; break; }
+            if (!found) throw ToolError("No clip with id " + cj.get<std::string>() + ".");
+            seed.insert(found->id);
+        }
+        const auto all = p.unlocked_ids(p.linked_ids(seed));
+        if (all.empty()) throw ToolError("Nothing to delete (locked tracks?).");
+        const bool ripple = args.value("ripple", false);
+        if (active.remove_clips(all, ripple) && !draft) meta.live_project_mutated = true;
+        return text_content("Deleted " + std::to_string(all.size()) + " clip" + (all.size() == 1 ? "." : "s."));
+    }
+
+    // ---- 19. set_speed ----
+    if (name == "set_speed") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.plays_source()) throw ToolError("Only video and sound clips have a speed.");
+        const double speed = std::clamp(req_num(args, "speed"), 0.05, 100.0);
+        const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                const double old_end = clip.end();
+                const double src_len = clip.source_length();
+                clip.ramp.reset();
+                clip.speed = speed;
+                clip.duration = std::max(1.0 / std::max(1.0, q.fps), src_len / speed);
+                const double delta = clip.end() - old_end;
+                for (auto& other : q.clips) {
+                    if (!ids.count(other.id) && other.track_id == clip.track_id && other.start >= old_end - 1e-3) {
+                        other.start = std::max(0.0, other.start + delta);
+                    }
+                }
+            }
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 20. set_speed_ramp ----
+    if (name == "set_speed_ramp") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.plays_source()) throw ToolError("Only video and sound clips have a speed.");
+        const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
+        if (args.value("remove", false)) {
+            mutate([&](Project& q) {
+                for (auto& clip : q.clips) {
+                    if (!ids.count(clip.id)) continue;
+                    const double src_len = clip.source_length();
+                    clip.ramp.reset();
+                    clip.duration = std::max(1.0 / std::max(1.0, q.fps), src_len / std::max(0.05, clip.speed));
+                }
+            });
+            return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+        }
+        auto speed_opt = opt_num(args, "speed");
+        if (!speed_opt.has_value()) throw ToolError("speed is needed (or remove: true).");
+        const double speed = std::clamp(*speed_opt, 0.05, 100.0);
+        const double s0 = c.source_start;
+        const double L = std::max(1e-6, c.source_length());
+        const double s1 = s0 + L;
+        const double ease = std::max(0.04, opt_num(args, "ease").value_or(0.4));
+        const double around = std::clamp(opt_num(args, "around").value_or(1.0), 0.05, 100.0);
+        auto from_v = opt_num(args, "from");
+        auto to_v = opt_num(args, "to");
+        if (!from_v.has_value() && !to_v.has_value()) {
+            throw ToolError("Give from and/or to (seconds in the file); for constant speed use set_speed.");
+        }
+        const double in_to = from_v.has_value() ? std::clamp(*from_v, s0, s1) : s0;
+        const double in_from = from_v.has_value() ? std::max(s0, in_to - ease) : s0;
+        const double out_from = to_v.has_value() ? std::clamp(*to_v, in_to, s1) : s1;
+        const double out_to = to_v.has_value() ? std::min(s1, out_from + ease) : s1;
+        SpeedRamp ramp{in_from, in_to, out_from, out_to, around, around};
+
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                const double old_end = clip.end();
+                const double src_end = clip.source_start + clip.source_length();
+                clip.speed = speed;
+                clip.ramp = ramp;
+                clip.duration = std::max(1.0 / std::max(1.0, q.fps), ramp.span(clip.source_start, src_end, speed));
+                const double delta = clip.end() - old_end;
+                for (auto& other : q.clips) {
+                    if (!ids.count(other.id) && other.track_id == clip.track_id && other.start >= old_end - 1e-3) {
+                        other.start = std::max(0.0, other.start + delta);
+                    }
+                }
+            }
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 21. set_captions ----
+    if (name == "set_captions") {
+        std::set<std::string> given;
+        if (args.contains("clip_ids") && args["clip_ids"].is_array()) {
+            for (const auto& x : args["clip_ids"]) {
+                if (x.is_string()) {
+                    const std::string u = to_upper(x.get<std::string>());
+                    for (const auto& c : p.clips) if (to_upper(c.id) == u) given.insert(c.id);
+                }
+            }
+        }
+        if (args.value("remove", false)) {
+            mutate([&](Project& q) {
+                if (given.empty()) {
+                    q.captions.reset();
+                    for (auto& c : q.clips) c.captioned.reset();
+                } else {
+                    for (auto& c : q.clips) if (given.count(c.id)) c.captioned.reset();
+                }
+            });
+        } else {
+            mutate([&](Project& q) {
+                if (!q.captions.has_value()) q.captions = CaptionTrack{};
+                if (given.empty()) {
+                    for (auto& c : q.clips) if (c.kind == ClipKind::Audio) c.captioned = true;
+                } else {
+                    for (auto& c : q.clips) if (given.count(c.id)) c.captioned = true;
+                }
+                if (auto sz = opt_num(args, "size")) q.captions->style.size = std::clamp(*sz, 28.0, 140.0);
+                if (auto pos = opt_num(args, "position")) q.captions->style.y = std::clamp(*pos, 0.1, 0.95);
+                if (args.contains("highlight") && args["highlight"].is_boolean()) q.captions->style.highlight = args["highlight"].get<bool>();
+                if (args.contains("hidden") && args["hidden"].is_boolean()) q.captions->hidden = args["hidden"].get<bool>();
+                if (args.contains("edit") && args["edit"].is_array()) {
+                    for (const auto& ej : args["edit"]) {
+                        if (ej.is_object() && ej.contains("at") && ej.contains("text")) {
+                            q.captions->overrides.push_back({ej["at"].get<double>(), ej["text"].get<std::string>()});
+                        }
+                    }
+                }
+            });
+        }
+        const Project& cur = active.project();
+        if (!cur.captions.has_value()) return json_content({{"captions", nullptr}});
+        nlohmann::json cids = nlohmann::json::array();
+        for (const auto& c : cur.clips) if (c.captioned.value_or(false)) cids.push_back(c.id);
+        return json_content({{"captions", {
+            {"hidden", cur.captions->hidden},
+            {"size", cur.captions->style.size},
+            {"position", cur.captions->style.y},
+            {"highlight", cur.captions->style.highlight},
+            {"clip_ids", cids},
+            {"overrides", cur.captions->overrides.size()}
+        }}});
+    }
+
+    // ---- 22. set_grade ----
+    if (name == "set_grade") {
+        std::vector<std::string> raw;
+        if (args.contains("clip_ids") && args["clip_ids"].is_array()) {
+            for (const auto& x : args["clip_ids"]) if (x.is_string()) raw.push_back(x.get<std::string>());
+        } else if (args.contains("clip_id") && args["clip_id"].is_string()) {
+            raw.push_back(args["clip_id"].get<std::string>());
+        }
+        if (raw.empty()) throw ToolError("Give clip_ids and at least one grade setting.");
+
+        std::vector<std::string> targets;
+        for (const auto& s : raw) {
+            const std::string qu = to_upper(s);
+            const Clip* found = nullptr;
+            for (const auto& c : p.clips) if (to_upper(c.id) == qu) { found = &c; break; }
+            if (!found) throw ToolError("No clip with id " + s + ".");
+            if (found->kind == ClipKind::Audio) throw ToolError(p.clip_name(*found) + " is sound; it has no color.");
+            if (found->kind != ClipKind::Video && found->kind != ClipKind::Image) {
+                throw ToolError(p.clip_name(*found) + " cannot be graded with set_grade.");
+            }
+            targets.push_back(found->id);
+        }
+
+        if (args.contains("look") && args["look"].is_string()) {
+            const std::string lk = args["look"].get<std::string>();
+            if (to_lower(lk) != "none" && !ColorGrade::is_known_look(lk)) {
+                const bool is_cube = to_lower(lk).size() > 5 && to_lower(lk).substr(lk.size() - 5) == ".cube";
+                if (!is_cube || !fs::exists(utf8_to_path(lk))) {
+                    throw ToolError("No look called " + lk + ". list_looks has the built-in ones.");
+                }
+            }
+        }
+
+        mutate([&](Project& q) {
+            for (const auto& tid : targets) {
+                auto* cm = q.find_clip_mut(tid);
+                if (!cm) continue;
+                ColorGrade g = cm->grade.value_or(ColorGrade{});
+                if (args.contains("look") && args["look"].is_string()) {
+                    const std::string lk = args["look"].get<std::string>();
+                    if (to_lower(lk) == "none") g.look.reset();
+                    else g.look = lk;
+                }
+                if (auto v = opt_num(args, "look_intensity")) g.look_intensity = std::clamp(*v, 0.0, 1.0);
+                if (auto v = opt_num(args, "exposure")) g.exposure = std::clamp(*v, -2.0, 2.0);
+                if (auto v = opt_num(args, "contrast")) g.contrast = std::clamp(*v, -50.0, 50.0);
+                if (auto v = opt_num(args, "saturation")) g.saturation = std::clamp(*v, -100.0, 100.0);
+                if (auto v = opt_num(args, "temperature")) g.temperature = std::clamp(*v, -50.0, 50.0);
+                if (auto v = opt_num(args, "tint")) g.tint = std::clamp(*v, -50.0, 50.0);
+                if (auto v = opt_num(args, "shadows_level")) g.shadows_level = std::clamp(*v, -100.0, 100.0);
+                if (auto v = opt_num(args, "midtones_level")) g.midtones_level = std::clamp(*v, -100.0, 100.0);
+                if (auto v = opt_num(args, "highlights_level")) g.highlights_level = std::clamp(*v, -100.0, 100.0);
+                if (args.contains("enabled") && args["enabled"].is_boolean()) g.off = !args["enabled"].get<bool>();
+                if (g.is_neutral()) cm->grade.reset(); else cm->grade = g;
+            }
+        });
+        return json_content(clips_json_by_ids(targets));
+    }
+
+    // ---- 23. set_audio ----
+    if (name == "set_audio") {
+        const auto& c = find_clip_arg(args, p);
+        const std::string cid = c.id;
+        auto g = opt_num(args, "gain_db");
+        auto fi = opt_num(args, "fade_in");
+        auto fo = opt_num(args, "fade_out");
+        if (!g && !fi && !fo) throw ToolError("Give gain_db, fade_in or fade_out.");
+        mutate([&](Project& q) {
+            if (auto* cm = q.find_clip_mut(cid)) {
+                if (g) cm->gain_db = std::clamp(*g, -60.0, 12.0);
+                if (fi) cm->fade_in = std::clamp(*fi, 0.0, cm->duration);
+                if (fo) cm->fade_out = std::clamp(*fo, 0.0, cm->duration);
+                cm->clamp_fades();
+            }
+        });
+        return json_content(clips_json_by_ids({cid}));
+    }
+
+    // ---- 24. set_transition ----
+    if (name == "set_transition") {
+        const auto& c = find_clip_arg(args, p);
+        const std::string cid = c.id;
+        const std::string kind = args.value("kind", "dissolve");
+        if (kind == "none") {
+            mutate([&](Project& q) {
+                if (auto* cm = q.find_clip_mut(cid)) cm->transition_in.reset();
+            });
+            return json_content(clips_json_by_ids({cid}));
+        }
+        TransitionKind tk = TransitionKind::Dissolve;
+        if (kind == "dissolve") tk = TransitionKind::Dissolve;
+        else if (kind == "dipToBlack") tk = TransitionKind::DipToBlack;
+        else if (kind == "wipe") tk = TransitionKind::Wipe;
+        else throw ToolError("kind is dissolve, dipToBlack, wipe or none.");
+
+        bool has_prev = false;
+        for (const auto& o : p.clips) {
+            if (o.track_id == c.track_id && o.id != c.id && std::abs(o.end() - c.start) < 1e-3) {
+                has_prev = true;
+                break;
+            }
+        }
+        if (!has_prev) throw ToolError("Nothing ends where this clip starts on its track.");
+        const double tdur = std::max(0.04, opt_num(args, "duration").value_or(0.5));
+        mutate([&](Project& q) {
+            if (auto* cm = q.find_clip_mut(cid)) cm->transition_in = Transition{tk, tdur};
+        });
+        return json_content(clips_json_by_ids({cid}));
+    }
+
+    // ---- 25. add_track ----
+    if (name == "add_track") {
+        const bool is_audio = (args.value("kind", "video") == "audio");
+        const TrackKind tk = is_audio ? TrackKind::Audio : TrackKind::Video;
+        mutate([&](Project& q) {
+            if (tk == TrackKind::Video) q.video_tracks.push_back(Track::make(TrackKind::Video));
+            else q.audio_tracks.push_back(Track::make(TrackKind::Audio));
+        });
+        const size_t cnt = is_audio ? active.project().audio_tracks.size() : active.project().video_tracks.size();
+        return text_content(std::string("Added ") + (is_audio ? "A" : "V") + std::to_string(cnt) + ".");
+    }
+
+    // ---- 26. set_track ----
+    if (name == "set_track") {
+        const std::string tn = to_upper(trim_str(args.value("track", "")));
+        if (tn.size() < 2 || (tn[0] != 'V' && tn[0] != 'A')) throw ToolError("track is needed (V1, A1...).");
+        const bool is_v = (tn[0] == 'V');
+        int idx = 0;
+        try { idx = std::stoi(tn.substr(1)); } catch (...) { idx = 0; }
+        const size_t cnt = is_v ? p.video_tracks.size() : p.audio_tracks.size();
+        if (idx < 1 || idx > static_cast<int>(cnt)) throw ToolError("There's no " + tn + ".");
+
+        const bool has_any = args.contains("hidden") || args.contains("muted") || args.contains("solo")
+                          || args.contains("locked") || args.contains("gain_db");
+        if (!has_any) throw ToolError("Give hidden, muted, solo, locked or gain_db.");
+
+        mutate([&](Project& q) {
+            Track& tr = is_v ? q.video_tracks[static_cast<size_t>(idx - 1)] : q.audio_tracks[static_cast<size_t>(idx - 1)];
+            if (args.contains("hidden") && args["hidden"].is_boolean()) tr.hidden = args["hidden"].get<bool>();
+            if (args.contains("muted") && args["muted"].is_boolean()) tr.muted = args["muted"].get<bool>();
+            if (args.contains("solo") && args["solo"].is_boolean()) tr.solo = args["solo"].get<bool>();
+            if (args.contains("locked") && args["locked"].is_boolean()) tr.locked = args["locked"].get<bool>();
+            if (auto g = opt_num(args, "gain_db")) tr.gain_db = std::clamp(*g, -60.0, 12.0);
+        });
+        const Track& tr = is_v ? active.project().video_tracks[static_cast<size_t>(idx - 1)]
+                               : active.project().audio_tracks[static_cast<size_t>(idx - 1)];
+        return json_content({{"track", tn}, {"hidden", tr.hidden}, {"muted", tr.muted}, {"solo", tr.solo}, {"locked", tr.locked}, {"gain_db", round3(tr.gain_db)}});
+    }
+
+    // ---- 27. set_sequence ----
+    if (name == "set_sequence") {
+        std::optional<std::pair<int, int>> sz;
+        if (args.contains("width") && args.contains("height") && args["width"].is_number() && args["height"].is_number()) {
+            const int w = args["width"].get<int>();
+            const int h = args["height"].get<int>();
+            if (w < 16 || h < 16 || w > 8192 || h > 8192) throw ToolError("Width and height are 16..8192.");
+            sz = {w, h};
+        }
+        auto fps = opt_num(args, "fps");
+        std::optional<bool> hdr;
+        if (args.contains("hdr") && args["hdr"].is_boolean()) hdr = args["hdr"].get<bool>();
+        mutate([&](Project& q) {
+            if (sz) { q.width = sz->first; q.height = sz->second; }
+            if (fps) q.fps = standard_fps(*fps);
+            if (hdr) q.hdr = *hdr ? std::optional<bool>(true) : std::nullopt;
+            q.settings_locked = true;
+        });
+        const Project& cur = active.project();
+        return json_content({{"width", cur.width}, {"height", cur.height}, {"fps", cur.fps}, {"hdr", cur.hdr.value_or(false)}});
+    }
+
+    // ---- 28. playback ----
+    if (name == "playback") {
+        const std::string action = args.value("action", "");
+        if (draft) {
+            if (action == "seek") draft->playhead = std::max(0.0, req_num(args, "time"));
+            std::ostringstream oss;
+            oss << "Playhead at " << std::fixed << std::setprecision(3) << draft->playhead
+                << "s. Playback is off while making a Magic edit; use get_frame to see the cut.";
+            return text_content(oss.str());
+        }
+        if (action == "play") {
+            playing_ = true;
+            meta.playback_changed = true;
+            meta.playback_action = "play";
+            meta.playback_time = playhead_;
+        } else if (action == "pause") {
+            playing_ = false;
+            meta.playback_changed = true;
+            meta.playback_action = "pause";
+            meta.playback_time = playhead_;
+        } else if (action == "seek") {
+            playhead_ = std::max(0.0, req_num(args, "time"));
+            meta.playback_changed = true;
+            meta.playback_action = "seek";
+            meta.playback_time = playhead_;
+        } else {
+            throw ToolError("action is play, pause or seek.");
+        }
+        std::ostringstream oss;
+        oss << "Playhead at " << std::fixed << std::setprecision(3) << playhead_ << "s, " << (playing_ ? "playing." : "paused.");
+        return text_content(oss.str());
+    }
+
+    // ---- 29. history ----
+    if (name == "history") {
+        const std::string action = args.value("action", "");
+        if (action == "undo") {
+            if (!active.can_undo()) throw ToolError("Nothing to undo.");
+            active.undo();
+            if (!draft) meta.live_project_mutated = true;
+        } else if (action == "redo") {
+            if (!active.can_redo()) throw ToolError("Nothing to redo.");
+            active.redo();
+            if (!draft) meta.live_project_mutated = true;
+        } else {
+            throw ToolError("action is undo or redo.");
+        }
+        return text_content("Done. " + std::to_string(active.project().clips.size()) + " clips on the timeline.");
+    }
+
+    // ---- 30. auto_edit ----
+    if (name == "auto_edit") {
+        not_in_draft();
+        std::vector<std::pair<MediaAsset, ClipAnalysis>> visual_clips;
+        std::optional<std::pair<MediaAsset, MusicAnalysis>> music_track;
+        for (const auto& a : p.assets) {
+            const std::string src = a.playable_path.value_or(a.path);
+            if (a.kind == MediaKind::Audio && !music_track.has_value()) {
+                if (auto m = analyze_music_file(src, true)) music_track = {a, std::move(*m)};
+            } else if (a.kind != MediaKind::Audio) {
+                if (auto ca = analyze_clip_file(src, a.kind, decoders_, true)) {
+                    visual_clips.push_back({a, std::move(*ca)});
+                }
+            }
+        }
+        if (visual_clips.empty()) throw ToolError("No video or photo assets in the library to auto-edit.");
+        auto decision = plan_auto_edit(visual_clips, music_track);
+        if (!decision.has_value()) throw ToolError("Couldn't build an automatic cut from the current library.");
+        mutate([&](Project& q) { apply_auto_edit_to_project(q, *decision); });
+        return json_content(project_to_mcp_json_locked(active.project(), playhead_));
+    }
+
+    // ---- 31. save_project ----
+    if (name == "save_project") {
+        not_in_draft();
+        if (project_file_path_.empty()) {
+            throw ToolError("This project has never been saved; ask the person to save it (File > Save).");
+        }
+        SavedDocument doc;
+        doc.version = 1;
+        doc.project = active.project();
+        save_room_file(project_file_path_, std::move(doc));
+        return text_content("Saved.");
+    }
+
+    // ---- 32. export ----
+    if (name == "export") {
+        not_in_draft();
+        if (p.clips.empty()) throw ToolError("The timeline is empty.");
+        ExportOptions opts;
+        const std::string fmt = args.value("format", "video");
+        opts.format = (fmt == "audio") ? ExportFormat::Wav : ExportFormat::Mp4;
+        opts.codec = (args.value("codec", "h264") == "hevc") ? ExportCodec::Hevc : ExportCodec::H264;
+        opts.include_audio = args.value("include_audio", true);
+        opts.range_only = args.value("range_only", false);
+        if (opts.range_only && (!p.in_point.has_value() || !p.out_point.has_value())) {
+            throw ToolError("There's no in/out range; set_in_out sets one.");
+        }
+
+        const std::string shape = args.value("shape", "original");
+        int h = args.value("height", p.height);
+        if (h < 144 || h > 4320) throw ToolError("height is 144..4320.");
+        int w = p.width;
+        if (shape == "original") {
+            w = static_cast<int>(std::lround(static_cast<double>(h) * p.width / std::max(1, p.height)));
+        } else if (shape == "vertical") {
+            w = h;
+            h = static_cast<int>(std::lround(static_cast<double>(w) * 16.0 / 9.0));
+        } else if (shape == "square") {
+            w = h;
+        } else if (shape == "portrait") {
+            w = h;
+            h = static_cast<int>(std::lround(static_cast<double>(w) * 5.0 / 4.0));
+        } else {
+            throw ToolError("shape is original, vertical, square or portrait.");
+        }
+        opts.width = static_cast<uint32_t>((w / 2) * 2);
+        opts.height = static_cast<uint32_t>((h / 2) * 2);
+        opts.fps = p.fps;
+
+        fs::path out_dir = !project_file_path_.empty()
+            ? utf8_to_path(project_file_path_).parent_path()
+            : (utf8_to_path(ai_cache_root()) / "Exports");
+        std::error_code ec;
+        fs::create_directories(out_dir, ec);
+        std::string base = trim_str(args.value("name", project_title_));
+        if (base.empty()) base = "Export";
+        const std::string ext = (opts.format == ExportFormat::Wav) ? ".wav" : ".mp4";
+        fs::path out_file = out_dir / utf8_to_path(base + ext);
+        for (int n = 2; fs::exists(out_file); ++n) {
+            out_file = out_dir / utf8_to_path(base + " " + std::to_string(n) + ext);
+        }
+        opts.output_path = path_to_generic_utf8(out_file);
+
+        const auto res = export_project(p, gpu_, opts);
+        ExportJobRecord rec;
+        rec.output_path = opts.output_path;
+        rec.size_label = (opts.format == ExportFormat::Wav)
+            ? "audio"
+            : (std::to_string(opts.width) + "x" + std::to_string(opts.height));
+        rec.status = res.ok ? "done" : "failed";
+        rec.error = res.error;
+        rec.progress = res.ok ? 1.0 : 0.0;
+        exports_.push_back(rec);
+
+        if (!res.ok) throw ToolError("The export failed: " + res.error);
+        return json_content({
+            {"file", rec.output_path},
+            {"size", rec.size_label},
+            {"status", "done"},
+            {"encoder", res.video_encoder_used}
+        });
+    }
+
+    // ---- 33. export_status ----
+    if (name == "export_status") {
+        nlohmann::json items = nlohmann::json::array();
+        for (const auto& e : exports_) {
+            items.push_back({
+                {"file", e.output_path},
+                {"status", e.status == "failed" ? ("failed: " + e.error) : e.status},
+                {"size", e.size_label}
+            });
+        }
+        nlohmann::json out = {{"exports", items}};
+        if (items.empty()) out["note"] = "Nothing exporting, and nothing finished recently.";
+        return json_content(out);
+    }
+
+    // ---- 34. search_media ----
+    if (name == "search_media") {
+        const std::string shows = to_lower(trim_str(args.value("shows", "")));
+        const std::string said = trim_str(args.value("said", ""));
+        if (shows.empty() && said.empty()) throw ToolError("Give shows and/or said.");
+
+        static const std::set<std::string> kStop = {"a", "an", "the", "of", "in", "on", "at", "with"};
+        std::vector<std::string> show_words;
+        {
+            std::istringstream iss(shows);
+            std::string w;
+            while (iss >> w) if (!kStop.count(w)) show_words.push_back(w);
+        }
+
+        nlohmann::json found = nlohmann::json::array();
+        int unseen = 0, unheard = 0;
+        for (const auto& a : p.assets) {
+            nlohmann::json hit = {{"asset_id", a.id}, {"name", a.name}};
+            if (!show_words.empty()) {
+                auto tags = get_or_create_scene_tags(a.path, a.kind, a.duration, decoders_, a.kind != MediaKind::Audio);
+                if (!tags.has_value() && a.kind != MediaKind::Audio) ++unseen;
+                const auto note = load_media_note(a.path);
+                const std::string note_low = note.has_value() ? to_lower(*note) : "";
+                const std::string name_low = to_lower(a.name);
+                bool all_match = true;
+                nlohmann::json matched_tags = nlohmann::json::array();
+                for (const auto& w : show_words) {
+                    const bool in_name = name_low.find(w) != std::string::npos;
+                    const bool in_note = !note_low.empty() && note_low.find(w) != std::string::npos;
+                    const bool in_tag = tags.has_value() && tags->shows(w);
+                    if (!in_name && !in_note && !in_tag) {
+                        all_match = false;
+                        break;
+                    }
+                    if (in_tag) {
+                        for (const auto& mt : tags->matching(w)) {
+                            nlohmann::json ts = nlohmann::json::array();
+                            for (size_t i = 0; i < std::min<size_t>(8, mt.times.size()); ++i) ts.push_back(round3(mt.times[i]));
+                            matched_tags.push_back({{"tag", mt.name}, {"times", ts}});
+                        }
+                    }
+                }
+                if (!all_match) continue;
+                if (!matched_tags.empty()) hit["shows"] = matched_tags;
+                if (note.has_value()) hit["notes"] = *note;
+            }
+            if (!said.empty()) {
+                if (a.kind == MediaKind::Image) continue;
+                const auto tr = get_or_create_transcript(a.playable_path.value_or(a.path), false);
+                if (!tr.transcript.has_value()) { ++unheard; continue; }
+                const auto occ = tr.transcript->occurrences(said);
+                if (occ.empty()) continue;
+                nlohmann::json oj = nlohmann::json::array();
+                for (size_t i = 0; i < std::min<size_t>(10, occ.size()); ++i) {
+                    oj.push_back({{"start", round3(occ[i].start)}, {"end", round3(occ[i].end)}, {"words", occ[i].context}});
+                }
+                hit["said"] = oj;
+            }
+            found.push_back(std::move(hit));
+        }
+        nlohmann::json out = {{"found", found}, {"times", "Seconds in each file, like source_start."}};
+        if (unseen > 0 || unheard > 0) {
+            out["note"] = "Some items have not been analyzed or transcribed yet.";
+        }
+        return json_content(out);
+    }
+
+    // ---- 35. set_marker ----
+    if (name == "set_marker") {
+        static const std::set<std::string> kTints = {"white", "yellow", "green", "blue", "purple", "red"};
+        std::optional<std::string> tint;
+        if (args.contains("color") && args["color"].is_string()) {
+            const std::string col = args["color"].get<std::string>();
+            if (!kTints.count(col)) throw ToolError("color is white, yellow, green, blue, purple or red.");
+            tint = col;
+        }
+        auto t_opt = opt_num(args, "time");
+        std::optional<std::string> label;
+        if (args.contains("name") && args["name"].is_string()) label = args["name"].get<std::string>();
+
+        std::string mid;
+        if (args.contains("marker_id") && args["marker_id"].is_string()) {
+            const std::string qu = to_upper(args["marker_id"].get<std::string>());
+            bool exists = false;
+            if (p.markers.has_value()) {
+                for (const auto& m : *p.markers) if (to_upper(m.id) == qu) { mid = m.id; exists = true; break; }
+            }
+            if (!exists) throw ToolError("No marker " + args["marker_id"].get<std::string>() + ".");
+            mutate([&](Project& q) {
+                if (!q.markers.has_value()) return;
+                for (auto& m : *q.markers) {
+                    if (m.id == mid) {
+                        if (t_opt) m.time = q.snap_frame(std::max(0.0, *t_opt));
+                        if (label) m.name = *label;
+                        if (tint) m.tint = *tint;
+                    }
+                }
+            });
+        } else {
+            if (!t_opt.has_value()) throw ToolError("time is needed for a new marker.");
+            mid = generate_uuid();
+            const size_t next_idx = (p.markers.has_value() ? p.markers->size() : 0) + 1;
+            Marker m;
+            m.id = mid;
+            m.time = p.snap_frame(std::max(0.0, *t_opt));
+            m.name = label.value_or("Marker " + std::to_string(next_idx));
+            m.tint = tint.value_or("yellow");
+            mutate([&](Project& q) {
+                if (!q.markers.has_value()) q.markers = std::vector<Marker>{};
+                q.markers->push_back(m);
+            });
+        }
+        for (const auto& m : active.project().markers.value_or(std::vector<Marker>{})) {
+            if (m.id == mid) {
+                return json_content({{"id", m.id}, {"time", round3(m.time)}, {"name", m.name}, {"color", m.tint}});
+            }
+        }
+        throw ToolError("The marker didn't stick.");
+    }
+
+    // ---- 36. delete_markers ----
+    if (name == "delete_markers") {
+        std::set<std::string> ids;
+        if (args.value("all", false)) {
+            if (p.markers.has_value()) for (const auto& m : *p.markers) ids.insert(m.id);
+        } else if (args.contains("marker_ids") && args["marker_ids"].is_array()) {
+            for (const auto& x : args["marker_ids"]) if (x.is_string()) ids.insert(to_upper(x.get<std::string>()));
+        }
+        if (ids.empty()) throw ToolError("Give marker_ids, or all: true.");
+        mutate([&](Project& q) {
+            if (!q.markers.has_value()) return;
+            auto& ms = *q.markers;
+            ms.erase(std::remove_if(ms.begin(), ms.end(), [&](const Marker& m) {
+                return ids.count(m.id) || ids.count(to_upper(m.id));
+            }), ms.end());
+            if (ms.empty()) q.markers.reset();
+        });
+        const size_t left = active.project().markers.has_value() ? active.project().markers->size() : 0;
+        return text_content(std::to_string(left) + " marker" + (left == 1 ? "" : "s") + " left.");
+    }
+
+    // ---- 37. set_in_out ----
+    if (name == "set_in_out") {
+        if (args.value("clear", false)) {
+            mutate([](Project& q) { q.in_point.reset(); q.out_point.reset(); });
+            return text_content("No in/out range.");
+        }
+        auto in_v = opt_num(args, "in");
+        auto out_v = opt_num(args, "out");
+        if (!in_v && !out_v) throw ToolError("Give in and/or out, or clear: true.");
+        if (in_v && out_v && *out_v <= *in_v) throw ToolError("out has to be after in.");
+        mutate([&](Project& q) {
+            if (in_v) {
+                q.in_point = q.snap_frame(std::max(0.0, *in_v));
+                if (q.out_point.has_value() && *q.out_point <= *q.in_point) q.out_point.reset();
+            }
+            if (out_v) {
+                q.out_point = q.snap_frame(std::max(0.0, *out_v));
+                if (q.in_point.has_value() && *q.in_point >= *q.out_point) q.in_point.reset();
+            }
+        });
+        const auto& cur = active.project();
+        return json_content({
+            {"in", cur.in_point.has_value() ? nlohmann::json(round3(*cur.in_point)) : nlohmann::json(nullptr)},
+            {"out", cur.out_point.has_value() ? nlohmann::json(round3(*cur.out_point)) : nlohmann::json(nullptr)}
+        });
+    }
+
+    // ---- 38. set_effects ----
+    if (name == "set_effects") {
+        const auto& c = find_clip_arg(args, p);
+        const std::string cid = c.id;
+        auto is_remove = [](const nlohmann::json& v) {
+            return (v.is_boolean() && !v.get<bool>()) || (v.is_object() && v.value("remove", false));
+        };
+        mutate([&](Project& q) {
+            if (args.contains("voice_isolation")) {
+                const auto& vi = args["voice_isolation"];
+                std::vector<std::string> snd_ids;
+                if (c.kind == ClipKind::Audio) snd_ids.push_back(cid);
+                else if (c.link_id.has_value()) {
+                    for (const auto& o : q.clips) if (o.kind == ClipKind::Audio && o.link_id == c.link_id) snd_ids.push_back(o.id);
+                }
+                for (const auto& sid : snd_ids) {
+                    if (auto* sm = q.find_clip_mut(sid)) {
+                        if (is_remove(vi)) sm->voice_isolation.reset();
+                        else if (vi.is_object()) {
+                            VoiceIsolation e = sm->voice_isolation.value_or(VoiceIsolation{});
+                            e.on = vi.value("on", true);
+                            if (auto a = opt_num(vi, "amount")) e.amount = std::clamp(*a, 0.0, 100.0);
+                            sm->voice_isolation = e;
+                        }
+                    }
+                }
+            }
+            auto* cm = q.find_clip_mut(cid);
+            if (!cm || !cm->is_transformable()) return;
+
+            if (args.contains("mask")) {
+                const auto& mj = args["mask"];
+                if (is_remove(mj)) cm->mask.reset();
+                else if (mj.is_object()) {
+                    ClipMask m = cm->mask.value_or(ClipMask{});
+                    m.on = mj.value("on", true);
+                    if (auto v = opt_num(mj, "x")) m.x = std::clamp(*v, -1.0, 2.0);
+                    if (auto v = opt_num(mj, "y")) m.y = std::clamp(*v, -1.0, 2.0);
+                    if (auto v = opt_num(mj, "width")) m.width = std::clamp(*v, 0.02, 2.0);
+                    if (auto v = opt_num(mj, "height")) m.height = std::clamp(*v, 0.02, 2.0);
+                    if (auto v = opt_num(mj, "feather")) m.feather = std::clamp(*v, 0.0, 200.0);
+                    if (auto v = opt_num(mj, "corners")) m.corners = std::clamp(*v, 0.0, 100.0);
+                    if (auto v = opt_num(mj, "shadow")) m.shadow = std::clamp(*v, 0.0, 100.0);
+                    cm->mask = m;
+                }
+            }
+            if (args.contains("green_screen")) {
+                const auto& gj = args["green_screen"];
+                if (is_remove(gj)) cm->green_screen.reset();
+                else if (gj.is_object()) {
+                    ChromaKey k = cm->green_screen.value_or(ChromaKey{});
+                    k.on = gj.value("on", true);
+                    if (gj.contains("screen") && gj["screen"].is_string()) k.blue = (gj["screen"].get<std::string>() == "blue");
+                    if (auto v = opt_num(gj, "threshold")) k.threshold = std::clamp(*v, 0.0, 100.0);
+                    if (auto v = opt_num(gj, "feather")) k.feather = std::clamp(*v, 0.0, 100.0);
+                    cm->green_screen = k;
+                }
+            }
+            if (args.contains("hue_saturation")) {
+                const auto& hj = args["hue_saturation"];
+                if (is_remove(hj)) cm->hue_saturation.reset();
+                else if (hj.is_object()) {
+                    HueSaturation hs = cm->hue_saturation.value_or(HueSaturation{});
+                    hs.on = hj.value("on", true);
+                    const std::string rng = to_lower(hj.value("range", "master"));
+                    HueSatShift sh = hs.shifts[rng];
+                    if (auto v = opt_num(hj, "hue")) sh.hue = std::clamp(*v, -180.0, 180.0);
+                    if (auto v = opt_num(hj, "saturation")) sh.saturation = std::clamp(*v, -100.0, 100.0);
+                    if (auto v = opt_num(hj, "lightness")) sh.lightness = std::clamp(*v, -100.0, 100.0);
+                    if (sh.is_zero()) hs.shifts.erase(rng); else hs.shifts[rng] = sh;
+                    cm->hue_saturation = hs;
+                }
+            }
+            if (args.contains("levels")) {
+                const auto& lj = args["levels"];
+                if (is_remove(lj)) cm->levels.reset();
+                else if (lj.is_object()) {
+                    LevelsAdjust lv = cm->levels.value_or(LevelsAdjust{});
+                    lv.on = lj.value("on", true);
+                    if (auto v = opt_num(lj, "black")) lv.black = std::clamp(*v, 0.0, 254.0);
+                    if (auto v = opt_num(lj, "white")) lv.white = std::clamp(*v, 1.0, 255.0);
+                    if (lv.white <= lv.black) lv.white = std::min(255.0, lv.black + 1.0);
+                    if (auto v = opt_num(lj, "midtones")) lv.set_mid_point(*v);
+                    cm->levels = lv;
+                }
+            }
+        });
+        return json_content(clips_json_by_ids({cid}));
+    }
+
+    // ---- 39. set_transform ----
+    if (name == "set_transform") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.is_transformable()) throw ToolError(c.kind == ClipKind::Text ? "Titles are placed with set_title_style." : "Sound has no picture.");
+        const std::string cid = c.id;
+        ClipTransform tf = args.value("reset", false) ? ClipTransform{} : c.transform.value_or(ClipTransform{});
+        if (auto s = opt_num(args, "scale")) tf.scale = std::clamp(*s, 0.05, 10.0);
+        if (auto x = opt_num(args, "x")) tf.x = std::clamp(*x, -5.0, 5.0);
+        if (auto y = opt_num(args, "y")) tf.y = std::clamp(*y, -5.0, 5.0);
+        if (args.contains("zoom") && args["zoom"].is_string()) {
+            const std::string z = args["zoom"].get<std::string>();
+            if (z == "off") {
+                tf.zoom.reset();
+            } else if (z == "in" || z == "out" || z == "in_out") {
+                if (!opt_num(args, "scale").has_value() && tf.scale <= 1.01) tf.scale = 2.0;
+                ZoomMove zm;
+                zm.mode = z;
+                const double span = std::clamp(opt_num(args, "zoom_seconds").value_or(std::clamp(c.duration * 0.25, 0.5, 2.0)), 0.05, c.duration);
+                const double st = opt_num(args, "zoom_start").value_or(z == "out" ? std::max(0.0, c.duration - span) : 0.0);
+                if (z == "in") { zm.p1 = st; zm.p2 = std::min(c.duration, st + span); zm.p3 = c.duration; zm.p4 = c.duration; }
+                else if (z == "out") { zm.p1 = 0.0; zm.p2 = 0.0; zm.p3 = st; zm.p4 = std::min(c.duration, st + span); }
+                else { zm.p1 = st; zm.p2 = std::min(c.duration, st + span); zm.p3 = std::max(zm.p2, c.duration - span); zm.p4 = c.duration; }
+                zm.smooth = args.value("zoom_smooth", true);
+                if (auto zf = opt_num(args, "zoom_from")) zm.from = std::clamp(*zf, 0.05, 10.0);
+                tf.zoom = zm;
+            } else {
+                throw ToolError("zoom is in, in_out, out or off.");
+            }
+        }
+        if (auto fx = opt_num(args, "focus_x")) tf.x = std::clamp(-(std::clamp(*fx, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
+        if (auto fy = opt_num(args, "focus_y")) tf.y = std::clamp(-(std::clamp(*fy, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
+
+        mutate([&](Project& q) {
+            if (auto* cm = q.find_clip_mut(cid)) {
+                if (tf.is_identity()) cm->transform.reset(); else cm->transform = tf;
+            }
+        });
+        return json_content(clips_json_by_ids({cid}));
+    }
+
+    // ---- 40. set_title_style ----
+    if (name == "set_title_style") {
+        const auto& c = find_clip_arg(args, p);
+        if (c.kind != ClipKind::Text) throw ToolError("That clip isn't a title.");
+        const std::string cid = c.id;
+        auto col = args.contains("color") ? parse_hex_color(args["color"]) : std::nullopt;
+        auto ocol = args.contains("outline_color") ? parse_hex_color(args["outline_color"]) : std::nullopt;
+        auto scol = args.contains("shadow_color") ? parse_hex_color(args["shadow_color"]) : std::nullopt;
+        mutate([&](Project& q) {
+            auto* cm = q.find_clip_mut(cid);
+            if (!cm) return;
+            if (args.contains("text") && args["text"].is_string()) cm->text.text = args["text"].get<std::string>();
+            if (args.contains("font") && args["font"].is_string()) {
+                const std::string f = trim_str(args["font"].get<std::string>());
+                cm->text.font_name = (to_lower(f) == "system") ? "" : f;
+            }
+            if (auto sz = opt_num(args, "size")) cm->text.size = std::clamp(*sz, 12.0, 600.0);
+            if (args.contains("bold") && args["bold"].is_boolean()) cm->text.bold = args["bold"].get<bool>();
+            if (col) cm->text.color = *col;
+            if (auto x = opt_num(args, "x")) cm->text.x = std::clamp(*x, 0.0, 1.0);
+            if (auto y = opt_num(args, "y")) cm->text.y = std::clamp(*y, 0.0, 1.0);
+            if (args.contains("outline") || ocol.has_value() || args.contains("outline_width")) {
+                TextOutline o = cm->text.outline.value_or(TextOutline{});
+                o.on = args.value("outline", true);
+                if (ocol) o.color = *ocol;
+                if (auto ow = opt_num(args, "outline_width")) o.width = std::clamp(*ow, 1.0, 40.0);
+                cm->text.outline = o;
+            }
+            if (args.contains("shadow") || scol.has_value() || args.contains("shadow_opacity") ||
+                args.contains("shadow_blur") || args.contains("shadow_distance")) {
+                TextShadow s = cm->text.shadow.value_or(TextShadow{});
+                s.on = args.value("shadow", true);
+                if (scol) s.color = *scol;
+                if (auto op = opt_num(args, "shadow_opacity")) s.opacity = std::clamp(*op, 0.0, 1.0);
+                if (auto bl = opt_num(args, "shadow_blur")) s.blur = std::clamp(*bl, 0.0, 60.0);
+                if (auto di = opt_num(args, "shadow_distance")) s.distance = std::clamp(*di, 0.0, 60.0);
+                cm->text.shadow = s;
+            }
+        });
+        return json_content(clips_json_by_ids({cid}));
+    }
+
+    // ---- 41. freeze_frame ----
+    if (name == "freeze_frame") {
+        const auto& c = find_clip_arg(args, p);
+        if (c.kind != ClipKind::Video || c.is_freeze()) throw ToolError("Freeze frames are made from a video clip.");
+        const double t = p.snap_frame(opt_num(args, "at").value_or(c.start + c.duration * 0.5));
+        if (t <= c.start || t >= c.end()) throw ToolError("at has to be inside the clip.");
+        const double hold = std::max(1.0 / std::max(1.0, p.fps), opt_num(args, "seconds").value_or(2.0));
+        double src_t = c.source_time_at(t);
+        if (c.is_reversed() && c.asset_id.has_value()) {
+            if (const auto* a = p.find_asset(*c.asset_id)) src_t = std::max(0.0, a->duration - src_t - 0.001);
+        }
+        const std::string cid = c.id;
+        const std::string freeze_id = generate_uuid();
+        mutate([&](Project& q) {
+            const auto group = q.linked_ids({cid});
+            std::set<std::string> tracks;
+            std::vector<Clip> right_pieces;
+            std::unordered_map<std::string, std::string> new_links;
+            for (auto& clip : q.clips) {
+                if (!group.count(clip.id)) continue;
+                tracks.insert(clip.track_id);
+                if (t > clip.start + 1e-4 && t < clip.end() - 1e-4) {
+                    Clip r = clip;
+                    r.id = generate_uuid();
+                    if (clip.link_id.has_value()) {
+                        auto& nl = new_links[*clip.link_id];
+                        if (nl.empty()) nl = generate_uuid();
+                        r.link_id = nl;
+                    }
+                    r.trim_head_to(t);
+                    r.transition_in.reset();
+                    clip.trim_tail_to(t);
+                    right_pieces.push_back(std::move(r));
+                }
+            }
+            for (auto& r : right_pieces) q.clips.push_back(std::move(r));
+
+            std::set<std::string> shifting;
+            for (const auto& clip : q.clips) {
+                if (tracks.count(clip.track_id) && clip.start >= t - 1e-5) shifting.insert(clip.id);
+            }
+            shifting = q.unlocked_ids(q.linked_ids(shifting));
+            for (auto& clip : q.clips) {
+                if (shifting.count(clip.id)) clip.start += hold;
+            }
+            const auto* orig = q.find_clip(cid);
+            Clip f;
+            f.id = freeze_id;
+            f.track_id = orig ? orig->track_id : q.video_tracks[0].id;
+            f.kind = ClipKind::Video;
+            f.asset_id = orig ? orig->asset_id : std::nullopt;
+            f.start = t;
+            f.duration = hold;
+            f.source_start = src_t;
+            f.freeze = true;
+            if (orig) {
+                f.grade = orig->grade;
+                f.transform = orig->transform;
+            }
+            q.clips.push_back(std::move(f));
+            shifting.insert(freeze_id);
+            q.resolve_overlaps(shifting);
+        });
+        return json_content(clips_json_by_ids({freeze_id}));
+    }
+
+    // ---- 42. reverse_clip ----
+    if (name == "reverse_clip") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.plays_source()) throw ToolError("Only video and sound from a file can be reversed.");
+        const auto group = p.unlocked_ids(p.linked_ids({c.id}));
+        const bool backwards = !c.is_reversed();
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!group.count(clip.id) || !clip.plays_source() || !clip.asset_id.has_value()) continue;
+                if (const auto* a = q.find_asset(*clip.asset_id)) {
+                    clip.source_start = std::max(0.0, a->duration - (clip.source_start + clip.source_length()));
+                    if (clip.ramp.has_value()) clip.ramp = clip.ramp->mirrored(a->duration);
+                    if (backwards) clip.reversed = true; else clip.reversed.reset();
+                }
+            }
+        });
+        return json_content(clips_json_by_ids({group.begin(), group.end()}));
+    }
+
+    // ---- 43. detach_audio ----
+    if (name == "detach_audio") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.link_id.has_value()) throw ToolError("That clip isn't linked to anything.");
+        const auto group = p.linked_ids({c.id});
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) if (group.count(clip.id)) clip.link_id.reset();
+        });
+        return json_content(clips_json_by_ids({group.begin(), group.end()}));
+    }
+
+    // ---- 44. duplicate_clip ----
+    if (name == "duplicate_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const auto group = p.linked_ids({c.id});
+        double t0 = c.start;
+        double tend = c.end();
+        for (const auto& clip : p.clips) {
+            if (group.count(clip.id)) {
+                t0 = std::min(t0, clip.start);
+                tend = std::max(tend, clip.end());
+            }
+        }
+        const double at = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(tend)));
+        std::vector<std::string> copy_ids;
+        mutate([&](Project& q) {
+            std::unordered_map<std::string, std::string> new_links;
+            std::vector<Clip> copies;
+            std::set<std::string> keeping;
+            for (const auto& orig : q.clips) {
+                if (!group.count(orig.id)) continue;
+                Clip n = orig;
+                n.id = generate_uuid();
+                if (n.link_id.has_value()) {
+                    auto& nl = new_links[*n.link_id];
+                    if (nl.empty()) nl = generate_uuid();
+                    n.link_id = nl;
+                }
+                n.start = q.snap_frame(at + (orig.start - t0));
+                copy_ids.push_back(n.id);
+                keeping.insert(n.id);
+                copies.push_back(std::move(n));
+            }
+            for (auto& cp : copies) q.clips.push_back(std::move(cp));
+            q.resolve_overlaps(keeping);
+        });
+        return json_content(clips_json_by_ids(copy_ids));
+    }
+
+    throw ToolError("No tool called " + name + ".");
+}
+
+} // namespace openeditroom

@@ -9,6 +9,7 @@ import {
 } from './components/Icons'
 import { ColorWheel } from './components/ColorWheel'
 import { ExportModal } from './components/ExportModal'
+import { McpAgentsModal } from './components/McpAgentsModal'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import {
   Clip,
@@ -22,7 +23,7 @@ import {
   removeClipsFromProject,
   splitProjectAt
 } from './types/project'
-import type { EngineStatus } from '../../preload/index.d'
+import type { EngineStatus, McpServerStatus } from '../../preload/index.d'
 
 type ThemeMode = 'dark' | 'grey' | 'amber' | 'light'
 
@@ -62,6 +63,13 @@ export const App: React.FC = () => {
   const [stickyOn, setStickyOn] = useState(true)
   const [isPlaying, setIsPlaying] = useState(false)
   const [showExport, setShowExport] = useState(false)
+  const [showMcpModal, setShowMcpModal] = useState(false)
+  const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
+  const [autoEditBusy, setAutoEditBusy] = useState(false)
+  const [statusToast, setStatusToast] = useState<string>('')
+  const [assetBpm, setAssetBpm] = useState<Record<string, number>>({})
+  const [aiSearchIds, setAiSearchIds] = useState<Set<string> | null>(null)
+  const [projectPath, setProjectPath] = useState<string>('')
   const [libWidth, setLibWidth] = useState(252)
   const [timelineHeight, setTimelineHeight] = useState(320)
   const [searchQuery, setSearchQuery] = useState('')
@@ -74,6 +82,7 @@ export const App: React.FC = () => {
   const undoStackRef = useRef<Project[]>([])
   const redoStackRef = useRef<Project[]>([])
   const liveBaseRef = useRef<Project | null>(null)
+  const skipNextSyncRef = useRef(false)
 
   const playheadRef = useRef(0)
   const tcDomRef = useRef<HTMLSpanElement>(null)
@@ -89,12 +98,6 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
-
-  useEffect(() => {
-    if (window.openEditroom) {
-      void window.openEditroom.getEngineStatus().then(setEngineStatus)
-    }
-  }, [])
 
   const paintPreviewAt = useCallback(async (timeSec: number) => {
     if (!window.openEditroom) return
@@ -127,12 +130,79 @@ export const App: React.FC = () => {
     }
   }, [])
 
-  // Sync project JSON to C++20 engine (AudioMixerCore + DecoderPool) and repaint current frame.
   useEffect(() => {
     if (!window.openEditroom) return
+    void window.openEditroom.getEngineStatus().then(setEngineStatus)
+    void window.openEditroom.getMcpStatus().then(setMcpStatus)
+
+    const offProj = window.openEditroom.onMcpProjectUpdated((roomJson) => {
+      try {
+        const parsed = JSON.parse(roomJson)
+        const nextProj = (parsed.project ?? parsed) as Project
+        skipNextSyncRef.current = true
+        setProject((prev) => {
+          undoStackRef.current.push(prev)
+          if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+          redoStackRef.current = []
+          return nextProj
+        })
+        void paintPreviewAt(playheadRef.current)
+      } catch {
+        // ignore
+      }
+    })
+    const offPlay = window.openEditroom.onMcpPlayback(({ action, time }) => {
+      if (action === 'seek') {
+        playheadRef.current = time
+        void window.openEditroom.audioControl('seek', time)
+        void paintPreviewAt(time)
+      } else if (action === 'play') {
+        void window.openEditroom.audioControl('play')
+        setIsPlaying(true)
+      } else if (action === 'pause') {
+        void window.openEditroom.audioControl('pause')
+        setIsPlaying(false)
+      }
+    })
+    const offStatus = window.openEditroom.onMcpStatusChanged(setMcpStatus)
+    return () => {
+      offProj()
+      offPlay()
+      offStatus()
+    }
+  }, [paintPreviewAt])
+
+  // Sync project JSON to C++20 engine (AudioMixerCore + DecoderPool + McpEngine) and repaint current frame.
+  useEffect(() => {
+    if (!window.openEditroom) return
+    if (skipNextSyncRef.current) {
+      skipNextSyncRef.current = false
+      void paintPreviewAt(playheadRef.current)
+      return
+    }
     const json = JSON.stringify({ version: 1, project })
-    void window.openEditroom.syncProject(json).then(() => paintPreviewAt(playheadRef.current))
-  }, [project, paintPreviewAt])
+    void window.openEditroom.syncProject(json, projectTitle, projectPath).then(() => paintPreviewAt(playheadRef.current))
+  }, [project, projectTitle, projectPath, paintPreviewAt])
+
+  // Debounced semantic & quoted-speech media search via C++20 native/ai engine.
+  useEffect(() => {
+    const q = searchQuery.trim()
+    if (!q || !window.openEditroom || project.assets.length === 0) {
+      setAiSearchIds(null)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      const quoted = q.match(/"([^"]+)"/)
+      const said = quoted ? quoted[1] : ''
+      const shows = quoted ? q.replace(quoted[0], '').trim() : q
+      void window.openEditroom.searchMedia(shows, said).then((res) => {
+        if (res && Array.isArray(res.found)) {
+          setAiSearchIds(new Set(res.found.map((f) => f.asset_id)))
+        }
+      })
+    }, 180)
+    return () => window.clearTimeout(timer)
+  }, [searchQuery, project.assets.length])
 
   const updateReadout = useCallback((sec: number, peakL: number, peakR: number) => {
     if (tcDomRef.current) tcDomRef.current.textContent = formatTimecode(sec, project.fps)
@@ -262,6 +332,12 @@ export const App: React.FC = () => {
           setThumbs((prev) => ({ ...prev, [asset.id]: url }))
         }
       }
+      // Background local AI analysis (STFT BPM for music / 7-dim quality for video)
+      void window.openEditroom.analyzeMedia(filePath, asset.kind).then((ana) => {
+        if (ana?.ok && ana.kind === 'audio' && typeof ana.bpm === 'number') {
+          setAssetBpm((prev) => ({ ...prev, [asset.id]: Math.round(ana.bpm!) }))
+        }
+      })
     }
     if (newAssets.length > 0) {
       setProject((prev) => {
@@ -355,6 +431,7 @@ export const App: React.FC = () => {
       undoStackRef.current = []
       redoStackRef.current = []
       setProject(proj)
+      setProjectPath(res.filePath)
       const parts = res.filePath.split(/[\\/]/)
       setProjectTitle(parts[parts.length - 1] || 'Project.room')
       setSelectedClipId(null)
@@ -367,10 +444,34 @@ export const App: React.FC = () => {
     const json = JSON.stringify({ version: 1, project }, null, 2) + '\n'
     const saved = await window.openEditroom?.saveRoomDialog(json, projectTitle)
     if (saved) {
+      setProjectPath(saved)
       const parts = saved.split(/[\\/]/)
       setProjectTitle(parts[parts.length - 1] || projectTitle)
     }
   }, [project, projectTitle])
+
+  const handleAutoEdit = useCallback(async () => {
+    if (!window.openEditroom || autoEditBusy) return
+    setAutoEditBusy(true)
+    setStatusToast('')
+    try {
+      const res = await window.openEditroom.autoEdit()
+      if (res.ok && res.roomJson) {
+        const parsed = JSON.parse(res.roomJson)
+        const nextProj = (parsed.project ?? parsed) as Project
+        skipNextSyncRef.current = true
+        mutateProject(() => nextProj)
+        playheadRef.current = 0
+        void paintPreviewAt(0)
+        setStatusToast('Auto Edit completed (Ctrl+Z to undo)')
+      } else {
+        setStatusToast(res.error || 'Import videos/photos first to run Auto Edit')
+      }
+    } finally {
+      setAutoEditBusy(false)
+      window.setTimeout(() => setStatusToast(''), 4000)
+    }
+  }, [autoEditBusy, mutateProject, paintPreviewAt])
 
   const updateSelectedGrade = (patch: Partial<ColorGrade>, commit = false): void => {
     if (!selectedClipId) return
@@ -468,9 +569,13 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey)
   }, [togglePlayback, doUndo, doRedo, handleSaveRoom, handleOpenRoom, importFiles, mutateProject, selectedClipId, project.clips])
 
-  const filteredAssets = project.assets.filter((a) =>
-    a.name.toLowerCase().includes(searchQuery.trim().toLowerCase())
-  )
+  const filteredAssets = project.assets.filter((a) => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return true
+    if (a.name.toLowerCase().includes(q.replace(/"/g, ''))) return true
+    if (aiSearchIds && aiSearchIds.has(a.id)) return true
+    return false
+  })
 
   const grade = selectedClip?.grade ?? defaultColorGrade()
 
@@ -525,14 +630,50 @@ export const App: React.FC = () => {
           Theme: {theme}
         </button>
 
-        <button className="pill-btn" title="Magic AI & 44 MCP Tools arrive in Phase 2/4">
+        <button
+          className="pill-btn mono"
+          onClick={() => setShowMcpModal(true)}
+          title="Configure local 44-tool MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)"
+        >
+          <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
+          <span>
+            MCP :{mcpStatus?.port || 47920}
+            {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
+          </span>
+        </button>
+
+        <button
+          className="pill-btn"
+          disabled={autoEditBusy}
+          onClick={() => void handleAutoEdit()}
+          title="Build an automatic beat-synced cut from library media (local STFT + 7-dim quality)"
+        >
           <SparkIcon />
-          <span>Magic</span>
+          <span>{autoEditBusy ? 'Cutting...' : 'Auto Edit'}</span>
         </button>
         <button className="pill-btn prominent" onClick={() => setShowExport(true)}>
           Export
         </button>
       </header>
+      {statusToast && (
+        <div
+          className="mono"
+          style={{
+            position: 'fixed',
+            top: 48,
+            right: 16,
+            zIndex: 90,
+            padding: '6px 12px',
+            borderRadius: 6,
+            fontSize: 11,
+            background: 'var(--bg-elevated)',
+            border: '1px solid var(--accent)',
+            color: 'var(--text)'
+          }}
+        >
+          {statusToast}
+        </div>
+      )}
 
       <div className="workspace-top">
         <aside
@@ -555,7 +696,7 @@ export const App: React.FC = () => {
           </div>
           <input
             className="search-box"
-            placeholder='Filter media...'
+            placeholder='Search media, tags, or "spoken words"...'
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -582,6 +723,14 @@ export const App: React.FC = () => {
                           : 'linear-gradient(135deg,#2b3a4a,#141920)'
                     }}
                   >
+                    {assetBpm[a.id] && (
+                      <span
+                        className="media-duration mono"
+                        style={{ left: 4, right: 'auto', background: 'rgba(255,74,28,0.85)', color: '#fff' }}
+                      >
+                        {assetBpm[a.id]} BPM
+                      </span>
+                    )}
                     <span className="media-duration mono">
                       {Math.floor(a.duration / 60)}:{String(Math.floor(a.duration % 60)).padStart(2, '0')}
                     </span>
@@ -975,6 +1124,14 @@ export const App: React.FC = () => {
           project={project}
           projectName={projectTitle}
           onClose={() => setShowExport(false)}
+        />
+      )}
+
+      {showMcpModal && (
+        <McpAgentsModal
+          status={mcpStatus}
+          onStatusChange={setMcpStatus}
+          onClose={() => setShowMcpModal(false)}
         />
       )}
     </div>

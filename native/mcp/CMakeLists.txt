@@ -1,0 +1,25 @@
+add_library(openeditroom_mcp STATIC
+    src/mcp_schemas.cpp
+    src/mcp_engine.cpp
+    src/mcp_transport.cpp
+)
+
+target_include_directories(openeditroom_mcp PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(openeditroom_mcp PUBLIC
+    openeditroom_core
+    openeditroom_gpu
+    openeditroom_media
+    openeditroom_ai
+    nlohmann_json
+)
+
+if(WIN32)
+    target_link_libraries(openeditroom_mcp PUBLIC ws2_32)
+endif()
+
+if(MSVC)
+    target_compile_options(openeditroom_mcp PRIVATE /W4 /utf-8 /EHsc)
+endif()

@@ -50,12 +50,76 @@ export interface ExportResult {
   durationSec: number
 }
 
+export interface McpClientInfo {
+  id: string
+  name: string
+  lastSeen: number
+  calls: number
+  lastTool?: string
+}
+
+export interface McpActivityLog {
+  time: number
+  client: string
+  method: string
+  tool?: string
+  ok: boolean
+}
+
+export interface McpServerStatus {
+  enabled: boolean
+  running: boolean
+  port: number
+  endpoint: string
+  problem: string
+  toolCount: number
+  clients: McpClientInfo[]
+  recentLogs: McpActivityLog[]
+}
+
+export interface AgentClientStatus {
+  id: 'claudeCode' | 'codex' | 'claudeDesktop'
+  title: string
+  transport: 'http' | 'stdio'
+  installed: boolean
+  connected: boolean
+  configPath: string
+  note: string
+}
+
+export interface MediaAnalysisSummary {
+  ok: boolean
+  kind?: string
+  bpm?: number
+  beatCount?: number
+  barPhase?: number
+  samples?: number
+  bestMoments?: Array<{ start: number; end: number; score: number }>
+}
+
+export interface AutoEditResponse {
+  ok: boolean
+  error?: string
+  roomJson?: string
+}
+
+export interface MediaSearchResponse {
+  found: Array<{
+    asset_id: string
+    name: string
+    notes?: string
+    shows?: Array<{ tag: string; times: number[] }>
+    said?: Array<{ start: number; end: number; words: string }>
+  }>
+  note?: string
+}
+
 export interface OpenEditroomBridge {
   getEngineStatus: () => Promise<EngineStatus>
   openImportDialog: () => Promise<string[]>
   probeMedia: (filePath: string) => Promise<ProbedMedia>
   renderThumbnail: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<RenderedFrame | null>
-  syncProject: (roomJson: string) => Promise<boolean>
+  syncProject: (roomJson: string, title?: string, filePath?: string) => Promise<boolean>
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
   openRoomDialog: () => Promise<{ filePath: string; content: string } | null>
@@ -65,6 +129,21 @@ export interface OpenEditroomBridge {
     opts: { format: 'mp4' | 'wav'; codec: 'h264' | 'hevc'; width: number; height: number; rangeOnly: boolean; suggestedName: string }
   ) => Promise<ExportResult>
   getPathForFile: (file: File) => string
+
+  getMcpStatus: () => Promise<McpServerStatus | null>
+  setMcpEnabled: (enabled: boolean) => Promise<McpServerStatus | null>
+  getAgentClients: () => Promise<AgentClientStatus[]>
+  connectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') => Promise<{ ok: boolean; message: string }>
+  disconnectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') => Promise<{ ok: boolean; message: string }>
+  getCliPath: () => Promise<string>
+  copyText: (text: string) => Promise<boolean>
+  analyzeMedia: (filePath: string, kind: string) => Promise<MediaAnalysisSummary>
+  autoEdit: () => Promise<AutoEditResponse>
+  searchMedia: (shows: string, said: string) => Promise<MediaSearchResponse>
+
+  onMcpProjectUpdated: (cb: (roomJson: string) => void) => () => void
+  onMcpPlayback: (cb: (payload: { action: string; time: number }) => void) => () => void
+  onMcpStatusChanged: (cb: (status: McpServerStatus) => void) => () => void
 }
 
 declare global {

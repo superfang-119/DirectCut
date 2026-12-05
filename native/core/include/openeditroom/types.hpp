@@ -4,7 +4,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -215,6 +217,39 @@ struct ColorGrade {
         return data;
     }
 
+    bool is_neutral() const {
+        return !look.has_value()
+            && std::abs(exposure) < 1e-6 && std::abs(contrast) < 1e-6
+            && std::abs(saturation) < 1e-6 && std::abs(temperature) < 1e-6 && std::abs(tint) < 1e-6
+            && std::abs(shadows.x) < 1e-6 && std::abs(shadows.y) < 1e-6
+            && std::abs(midtones.x) < 1e-6 && std::abs(midtones.y) < 1e-6
+            && std::abs(highlights.x) < 1e-6 && std::abs(highlights.y) < 1e-6
+            && std::abs(shadows_level) < 1e-6 && std::abs(midtones_level) < 1e-6 && std::abs(highlights_level) < 1e-6
+            && !off;
+    }
+
+    static const std::vector<std::string>& built_in_looks() {
+        static const std::vector<std::string> kLooks = {
+            "Warm film",
+            "Golden hour",
+            "Film print",
+            "Teal and orange",
+            "Pastel",
+            "Bleach bypass",
+            "Mono",
+            "Cool night"
+        };
+        return kLooks;
+    }
+
+    static bool is_known_look(const std::string& name) {
+        if (name == "Faded") return true; // Retired built-in look kept for compatibility.
+        for (const auto& l : built_in_looks()) {
+            if (l == name) return true;
+        }
+        return false;
+    }
+
     bool operator==(const ColorGrade&) const = default;
 };
 
@@ -329,12 +364,114 @@ struct SpeedRamp {
     bool operator==(const SpeedRamp&) const = default;
 };
 
+struct ZoomMove {
+    std::string mode = "in"; // "in", "out", "in_out"
+    std::optional<double> from;
+    double p1 = 0.0;
+    double p2 = 0.5;
+    double p3 = 1.0;
+    double p4 = 1.0;
+    bool smooth = true;
+    bool operator==(const ZoomMove&) const = default;
+};
+
+struct AxisMove {
+    std::string mode = "in"; // "in", "out", "in_out"
+    double from = 0.0;
+    double p1 = 0.0;
+    double p2 = 0.5;
+    double p3 = 1.0;
+    double p4 = 1.0;
+    bool smooth = true;
+    bool operator==(const AxisMove&) const = default;
+};
+
 struct ClipTransform {
     double scale = 1.0;
     double x = 0.0;
     double y = 0.0;
+    std::optional<ZoomMove> zoom;
+    std::optional<AxisMove> x_move;
+    std::optional<AxisMove> y_move;
     nlohmann::json extra_fields = nlohmann::json::object();
+
+    bool is_identity() const {
+        return std::abs(scale - 1.0) < 1e-6 && std::abs(x) < 1e-6 && std::abs(y) < 1e-6
+            && !zoom.has_value() && !x_move.has_value() && !y_move.has_value();
+    }
+
     bool operator==(const ClipTransform&) const = default;
+};
+
+struct ClipMask {
+    bool on = true;
+    double x = 0.5;
+    double y = 0.5;
+    double width = 0.5;
+    double height = 0.5;
+    double feather = 0.0;
+    double corners = 0.0;
+    double shadow = 0.0;
+    bool operator==(const ClipMask&) const = default;
+};
+
+struct HueSatShift {
+    double hue = 0.0;
+    double saturation = 0.0;
+    double lightness = 0.0;
+    bool is_zero() const {
+        return std::abs(hue) < 1e-6 && std::abs(saturation) < 1e-6 && std::abs(lightness) < 1e-6;
+    }
+    bool operator==(const HueSatShift&) const = default;
+};
+
+struct HueSaturation {
+    bool on = true;
+    std::map<std::string, HueSatShift> shifts;
+    bool operator==(const HueSaturation&) const = default;
+};
+
+struct LevelsAdjust {
+    bool on = true;
+    double black = 0.0;
+    double white = 255.0;
+    double midtones = 0.5; // normalized [0,1] between black and white
+    double mid_point() const { return black + (white - black) * midtones; }
+    void set_mid_point(double v) {
+        if (white > black) midtones = std::clamp((v - black) / (white - black), 0.05, 0.95);
+    }
+    bool operator==(const LevelsAdjust&) const = default;
+};
+
+struct DropShadow {
+    bool on = true;
+    RGBA color = RGBA::black();
+    double opacity = 0.6;
+    double blur = 14.0;
+    double distance = 5.0;
+    bool operator==(const DropShadow&) const = default;
+};
+
+struct CaptionStyle {
+    double size = 64.0;
+    double y = 0.78;
+    bool highlight = true;
+    nlohmann::json extra_fields = nlohmann::json::object();
+    bool operator==(const CaptionStyle&) const = default;
+};
+
+struct CaptionOverride {
+    double time = 0.0;
+    std::string text;
+    bool operator==(const CaptionOverride&) const = default;
+};
+
+struct CaptionTrack {
+    bool hidden = false;
+    CaptionStyle style;
+    std::vector<CaptionOverride> overrides;
+    nlohmann::json extra_fields = nlohmann::json::object();
+    bool operator==(const CaptionTrack&) const = default;
 };
 
 struct VoiceIsolation {
@@ -405,12 +542,18 @@ struct Clip {
     std::optional<bool> reversed;
     std::optional<SpeedRamp> ramp;
     std::optional<bool> captioned;
+    std::optional<ClipMask> mask;
+    std::optional<HueSaturation> hue_saturation;
+    std::optional<LevelsAdjust> levels;
+    std::optional<DropShadow> drop_shadow;
     std::optional<ChromaKey> green_screen;
     std::optional<VoiceIsolation> voice_isolation;
     nlohmann::json extra_fields = nlohmann::json::object();
 
     double end() const { return start + duration; }
     bool is_freeze() const { return freeze.value_or(false); }
+    bool is_reversed() const { return reversed.value_or(false); }
+    bool is_transformable() const { return kind == ClipKind::Video || kind == ClipKind::Image || kind == ClipKind::Solid; }
     bool plays_source() const { return clip_uses_source(kind) && !is_freeze(); }
     bool is_ramped() const { return ramp.has_value() && plays_source(); }
 
@@ -463,6 +606,7 @@ struct Project {
     std::optional<std::vector<Marker>> markers;
     std::optional<double> in_point;
     std::optional<double> out_point;
+    std::optional<CaptionTrack> captions;
     nlohmann::json extra_fields = nlohmann::json::object();
 
     static Project make_default() {
@@ -472,11 +616,140 @@ struct Project {
         return p;
     }
 
+    double snap_frame(double t) const {
+        const double f = std::max(1.0, fps);
+        return std::round(t * f) / f;
+    }
+
     const MediaAsset* find_asset(const std::string& id) const {
         for (const auto& a : assets) {
             if (a.id == id) return &a;
         }
         return nullptr;
+    }
+
+    const Clip* find_clip(const std::string& id) const {
+        for (const auto& c : clips) {
+            if (c.id == id) return &c;
+        }
+        return nullptr;
+    }
+
+    Clip* find_clip_mut(const std::string& id) {
+        for (auto& c : clips) {
+            if (c.id == id) return &c;
+        }
+        return nullptr;
+    }
+
+    std::string clip_name(const Clip& c) const {
+        if (c.asset_id.has_value()) {
+            if (const auto* a = find_asset(*c.asset_id)) return a->name;
+        }
+        if (c.kind == ClipKind::Text) return c.text.text.empty() ? "Title" : c.text.text;
+        if (c.kind == ClipKind::Solid) return "Solid";
+        return "Clip";
+    }
+
+    std::string track_name(const std::string& track_id) const {
+        for (size_t i = 0; i < video_tracks.size(); ++i) {
+            if (video_tracks[i].id == track_id) return "V" + std::to_string(i + 1);
+        }
+        for (size_t i = 0; i < audio_tracks.size(); ++i) {
+            if (audio_tracks[i].id == track_id) return "A" + std::to_string(i + 1);
+        }
+        return "?";
+    }
+
+    bool is_track_locked(const std::string& track_id) const {
+        for (const auto& t : video_tracks) if (t.id == track_id) return t.locked;
+        for (const auto& t : audio_tracks) if (t.id == track_id) return t.locked;
+        return false;
+    }
+
+    std::set<std::string> linked_ids(const std::set<std::string>& seed) const {
+        std::set<std::string> out = seed;
+        std::set<std::string> links;
+        for (const auto& c : clips) {
+            if (seed.count(c.id) && c.link_id.has_value()) links.insert(*c.link_id);
+        }
+        if (!links.empty()) {
+            for (const auto& c : clips) {
+                if (c.link_id.has_value() && links.count(*c.link_id)) out.insert(c.id);
+            }
+        }
+        return out;
+    }
+
+    std::set<std::string> unlocked_ids(const std::set<std::string>& ids) const {
+        std::set<std::string> out;
+        for (const auto& c : clips) {
+            if (ids.count(c.id) && !is_track_locked(c.track_id)) out.insert(c.id);
+        }
+        return out;
+    }
+
+    std::optional<std::string> free_track(TrackKind kind, double start, double dur, bool skip_first = false) const {
+        const auto& list = (kind == TrackKind::Video) ? video_tracks : audio_tracks;
+        const size_t begin = skip_first ? 1 : 0;
+        for (size_t i = begin; i < list.size(); ++i) {
+            if (list[i].locked) continue;
+            bool busy = false;
+            for (const auto& c : clips) {
+                if (c.track_id == list[i].id && c.start < start + dur - 1e-6 && c.end() > start + 1e-6) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) return list[i].id;
+        }
+        return std::nullopt;
+    }
+
+    /// Overwrites / splits underlying clips on the same track covered by `keeping` (matching Editroom resolveOverlaps).
+    void resolve_overlaps(const std::set<std::string>& keeping) {
+        std::vector<Clip> keepers;
+        for (const auto& c : clips) {
+            if (keeping.count(c.id)) keepers.push_back(c);
+        }
+        if (keepers.empty()) return;
+        std::vector<Clip> next;
+        next.reserve(clips.size() + 4);
+        const double min_dur = 1.0 / std::max(1.0, fps);
+        for (const auto& c : clips) {
+            if (keeping.count(c.id)) {
+                next.push_back(c);
+                continue;
+            }
+            // Clip intervals of `c` that survive subtraction of every same-track keeper.
+            std::vector<std::pair<double, double>> spans = {{c.start, c.end()}};
+            for (const auto& k : keepers) {
+                if (k.track_id != c.track_id) continue;
+                std::vector<std::pair<double, double>> cut;
+                for (const auto& sp : spans) {
+                    if (k.end() <= sp.first + 1e-6 || k.start >= sp.second - 1e-6) {
+                        cut.push_back(sp);
+                    } else {
+                        if (k.start - sp.first >= min_dur) cut.push_back({sp.first, k.start});
+                        if (sp.second - k.end() >= min_dur) cut.push_back({k.end(), sp.second});
+                    }
+                }
+                spans = std::move(cut);
+                if (spans.empty()) break;
+            }
+            for (size_t si = 0; si < spans.size(); ++si) {
+                Clip piece = c;
+                if (si > 0) {
+                    piece.id = generate_uuid();
+                    piece.link_id.reset();
+                    piece.transition_in.reset();
+                }
+                if (spans[si].first > c.start + 1e-6) piece.trim_head_to(spans[si].first);
+                if (spans[si].second < piece.end() - 1e-6) piece.trim_tail_to(spans[si].second);
+                if (piece.duration >= min_dur * 0.5) next.push_back(std::move(piece));
+            }
+        }
+        clips = std::move(next);
     }
 
     double duration() const {

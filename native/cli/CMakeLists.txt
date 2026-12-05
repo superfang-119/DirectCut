@@ -7,6 +7,8 @@ target_link_libraries(openeditroom-cli PRIVATE
     openeditroom_gpu
     openeditroom_audio
     openeditroom_media
+    openeditroom_ai
+    openeditroom_mcp
 )
 
 if(MSVC)

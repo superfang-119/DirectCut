@@ -6,7 +6,8 @@ const api = {
   probeMedia: (filePath: string) => ipcRenderer.invoke('media:probe', filePath),
   renderThumbnail: (filePath: string, timeSec = 0.5, maxEdge = 320) =>
     ipcRenderer.invoke('media:thumbnail', filePath, timeSec, maxEdge),
-  syncProject: (roomJson: string) => ipcRenderer.invoke('project:sync', roomJson),
+  syncProject: (roomJson: string, title?: string, filePath?: string) =>
+    ipcRenderer.invoke('project:sync', roomJson, title, filePath),
   renderFrame: (timeSec: number, width: number, height: number) =>
     ipcRenderer.invoke('project:render-frame', timeSec, width, height),
   audioControl: (cmd: string, ...args: unknown[]) => ipcRenderer.invoke('audio:control', cmd, ...args),
@@ -17,7 +18,37 @@ const api = {
     roomJson: string,
     opts: { format: 'mp4' | 'wav'; codec: 'h264' | 'hevc'; width: number; height: number; rangeOnly: boolean; suggestedName: string }
   ) => ipcRenderer.invoke('project:export', roomJson, opts),
-  getPathForFile: (file: File) => webUtils.getPathForFile(file)
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
+
+  // Phase 2: MCP 44-Tool Platform & Local AI Analysis
+  getMcpStatus: () => ipcRenderer.invoke('mcp:status'),
+  setMcpEnabled: (enabled: boolean) => ipcRenderer.invoke('mcp:set-enabled', enabled),
+  getAgentClients: () => ipcRenderer.invoke('mcp:agents-status'),
+  connectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') =>
+    ipcRenderer.invoke('mcp:connect-agent', id),
+  disconnectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') =>
+    ipcRenderer.invoke('mcp:disconnect-agent', id),
+  getCliPath: () => ipcRenderer.invoke('mcp:cli-path'),
+  copyText: (text: string) => ipcRenderer.invoke('clipboard:write', text),
+  analyzeMedia: (filePath: string, kind: string) => ipcRenderer.invoke('ai:analyze-media', filePath, kind),
+  autoEdit: () => ipcRenderer.invoke('ai:auto-edit'),
+  searchMedia: (shows: string, said: string) => ipcRenderer.invoke('ai:search-media', shows, said),
+
+  onMcpProjectUpdated: (cb: (roomJson: string) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, roomJson: string): void => cb(roomJson)
+    ipcRenderer.on('mcp:project-updated', fn)
+    return () => ipcRenderer.removeListener('mcp:project-updated', fn)
+  },
+  onMcpPlayback: (cb: (payload: { action: string; time: number }) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, payload: { action: string; time: number }): void => cb(payload)
+    ipcRenderer.on('mcp:playback', fn)
+    return () => ipcRenderer.removeListener('mcp:playback', fn)
+  },
+  onMcpStatusChanged: (cb: (status: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, status: unknown): void => cb(status)
+    ipcRenderer.on('mcp:status-changed', fn)
+    return () => ipcRenderer.removeListener('mcp:status-changed', fn)
+  }
 }
 
 contextBridge.exposeInMainWorld('openEditroom', api)

@@ -341,6 +341,20 @@ nlohmann::json clip_to_json(const Clip& c) {
     if (c.grade.has_value())          j["grade"] = grade_to_json(*c.grade);
     if (c.transform.has_value()) {
         nlohmann::json tj = {{"scale", c.transform->scale}, {"x", c.transform->x}, {"y", c.transform->y}};
+        if (c.transform->zoom.has_value()) {
+            const auto& z = *c.transform->zoom;
+            nlohmann::json zj = {{"mode", z.mode}, {"p1", z.p1}, {"p2", z.p2}, {"p3", z.p3}, {"p4", z.p4}, {"smooth", z.smooth}};
+            if (z.from.has_value()) zj["from"] = *z.from;
+            tj["zoom"] = zj;
+        }
+        if (c.transform->x_move.has_value()) {
+            const auto& m = *c.transform->x_move;
+            tj["xMove"] = {{"mode", m.mode}, {"from", m.from}, {"p1", m.p1}, {"p2", m.p2}, {"p3", m.p3}, {"p4", m.p4}, {"smooth", m.smooth}};
+        }
+        if (c.transform->y_move.has_value()) {
+            const auto& m = *c.transform->y_move;
+            tj["yMove"] = {{"mode", m.mode}, {"from", m.from}, {"p1", m.p1}, {"p2", m.p2}, {"p3", m.p3}, {"p4", m.p4}, {"smooth", m.smooth}};
+        }
         merge_extra(tj, c.transform->extra_fields);
         j["transform"] = tj;
     }
@@ -351,6 +365,29 @@ nlohmann::json clip_to_json(const Clip& c) {
     if (c.reversed.has_value())  j["reversed"] = *c.reversed;
     if (c.ramp.has_value())      j["ramp"] = ramp_to_json(*c.ramp);
     if (c.captioned.has_value()) j["captioned"] = *c.captioned;
+    if (c.mask.has_value()) {
+        j["mask"] = {
+            {"on", c.mask->on}, {"x", c.mask->x}, {"y", c.mask->y},
+            {"width", c.mask->width}, {"height", c.mask->height},
+            {"feather", c.mask->feather}, {"corners", c.mask->corners}, {"shadow", c.mask->shadow}
+        };
+    }
+    if (c.hue_saturation.has_value()) {
+        nlohmann::json shifts = nlohmann::json::object();
+        for (const auto& [rk, sv] : c.hue_saturation->shifts) {
+            shifts[rk] = {{"hue", sv.hue}, {"saturation", sv.saturation}, {"lightness", sv.lightness}};
+        }
+        j["hueSaturation"] = {{"on", c.hue_saturation->on}, {"shifts", shifts}};
+    }
+    if (c.levels.has_value()) {
+        j["levels"] = {{"on", c.levels->on}, {"black", c.levels->black}, {"white", c.levels->white}, {"midtones", c.levels->midtones}};
+    }
+    if (c.drop_shadow.has_value()) {
+        j["dropShadow"] = {
+            {"on", c.drop_shadow->on}, {"color", rgba_to_json(c.drop_shadow->color)},
+            {"opacity", c.drop_shadow->opacity}, {"blur", c.drop_shadow->blur}, {"distance", c.drop_shadow->distance}
+        };
+    }
     if (c.green_screen.has_value()) {
         j["greenScreen"] = {
             {"on", c.green_screen->on}, {"blue", c.green_screen->blue},
@@ -389,7 +426,28 @@ Clip clip_from_json(const nlohmann::json& j) {
         t.scale = tj.value("scale", 1.0);
         t.x = tj.value("x", 0.0);
         t.y = tj.value("y", 0.0);
-        t.extra_fields = extract_unknown(tj, {"scale", "x", "y"});
+        if (tj.contains("zoom") && tj["zoom"].is_object()) {
+            const auto& zj = tj["zoom"];
+            ZoomMove z;
+            z.mode = zj.value("mode", "in");
+            if (zj.contains("from") && zj["from"].is_number()) z.from = zj["from"].get<double>();
+            z.p1 = zj.value("p1", 0.0); z.p2 = zj.value("p2", 0.5);
+            z.p3 = zj.value("p3", 1.0); z.p4 = zj.value("p4", 1.0);
+            z.smooth = zj.value("smooth", true);
+            t.zoom = z;
+        }
+        auto parse_axis = [](const nlohmann::json& aj) {
+            AxisMove m;
+            m.mode = aj.value("mode", "in");
+            m.from = aj.value("from", 0.0);
+            m.p1 = aj.value("p1", 0.0); m.p2 = aj.value("p2", 0.5);
+            m.p3 = aj.value("p3", 1.0); m.p4 = aj.value("p4", 1.0);
+            m.smooth = aj.value("smooth", true);
+            return m;
+        };
+        if (tj.contains("xMove") && tj["xMove"].is_object()) t.x_move = parse_axis(tj["xMove"]);
+        if (tj.contains("yMove") && tj["yMove"].is_object()) t.y_move = parse_axis(tj["yMove"]);
+        t.extra_fields = extract_unknown(tj, {"scale", "x", "y", "zoom", "xMove", "yMove"});
         c.transform = t;
     }
     if (j.contains("transitionIn") && j["transitionIn"].is_object()) {
@@ -400,6 +458,42 @@ Clip clip_from_json(const nlohmann::json& j) {
     if (j.contains("reversed") && j["reversed"].is_boolean())   c.reversed = j["reversed"].get<bool>();
     if (j.contains("ramp") && j["ramp"].is_object())            c.ramp = ramp_from_json(j["ramp"]);
     if (j.contains("captioned") && j["captioned"].is_boolean()) c.captioned = j["captioned"].get<bool>();
+    if (j.contains("mask") && j["mask"].is_object()) {
+        const auto& mj = j["mask"];
+        c.mask = ClipMask{
+            mj.value("on", true), mj.value("x", 0.5), mj.value("y", 0.5),
+            mj.value("width", 0.5), mj.value("height", 0.5),
+            mj.value("feather", 0.0), mj.value("corners", 0.0), mj.value("shadow", 0.0)
+        };
+    }
+    if (j.contains("hueSaturation") && j["hueSaturation"].is_object()) {
+        const auto& hsj = j["hueSaturation"];
+        HueSaturation hs;
+        hs.on = hsj.value("on", true);
+        if (hsj.contains("shifts") && hsj["shifts"].is_object()) {
+            for (auto it = hsj["shifts"].begin(); it != hsj["shifts"].end(); ++it) {
+                if (!it.value().is_object()) continue;
+                hs.shifts[it.key()] = HueSatShift{
+                    it.value().value("hue", 0.0),
+                    it.value().value("saturation", 0.0),
+                    it.value().value("lightness", 0.0)
+                };
+            }
+        }
+        c.hue_saturation = hs;
+    }
+    if (j.contains("levels") && j["levels"].is_object()) {
+        const auto& lj = j["levels"];
+        c.levels = LevelsAdjust{lj.value("on", true), lj.value("black", 0.0), lj.value("white", 255.0), lj.value("midtones", 0.5)};
+    }
+    if (j.contains("dropShadow") && j["dropShadow"].is_object()) {
+        const auto& ds = j["dropShadow"];
+        c.drop_shadow = DropShadow{
+            ds.value("on", true),
+            rgba_from_json(ds.value("color", nlohmann::json::object()), RGBA::black()),
+            ds.value("opacity", 0.6), ds.value("blur", 14.0), ds.value("distance", 5.0)
+        };
+    }
     if (j.contains("greenScreen") && j["greenScreen"].is_object()) {
         const auto& gs = j["greenScreen"];
         c.green_screen = ChromaKey{gs.value("on", true), gs.value("blue", false), gs.value("threshold", 40.0), gs.value("feather", 10.0)};
@@ -412,7 +506,7 @@ Clip clip_from_json(const nlohmann::json& j) {
         "id", "trackID", "kind", "assetID", "start", "duration", "sourceStart", "speed",
         "fadeIn", "fadeOut", "fadeInCurve", "fadeOutCurve", "gainDB", "linkID", "color", "text",
         "grade", "transform", "transitionIn", "freeze", "reversed", "ramp", "captioned",
-        "greenScreen", "voiceIsolation"
+        "mask", "hueSaturation", "levels", "dropShadow", "greenScreen", "voiceIsolation"
     });
     return c;
 }
@@ -502,6 +596,19 @@ nlohmann::json to_json_doc(const SavedDocument& doc) {
         pj["markers"] = nlohmann::json::array();
         for (const auto& m : *doc.project.markers) pj["markers"].push_back(marker_to_json(m));
     }
+    if (doc.project.captions.has_value()) {
+        const auto& cap = *doc.project.captions;
+        nlohmann::json st = {{"size", cap.style.size}, {"y", cap.style.y}, {"highlight", cap.style.highlight}};
+        merge_extra(st, cap.style.extra_fields);
+        nlohmann::json cj = {{"hidden", cap.hidden}, {"style", st}};
+        if (!cap.overrides.empty()) {
+            nlohmann::json ovs = nlohmann::json::array();
+            for (const auto& ov : cap.overrides) ovs.push_back({{"time", ov.time}, {"text", ov.text}});
+            cj["overrides"] = ovs;
+        }
+        merge_extra(cj, cap.extra_fields);
+        pj["captions"] = cj;
+    }
     merge_extra(pj, doc.project.extra_fields);
 
     nlohmann::json root = {{"version", doc.version}, {"project", pj}};
@@ -543,9 +650,30 @@ SavedDocument from_json_doc(const nlohmann::json& root) {
         for (const auto& m : pj["markers"]) ms.push_back(marker_from_json(m));
         p.markers = std::move(ms);
     }
+    if (pj.contains("captions") && pj["captions"].is_object()) {
+        const auto& cj = pj["captions"];
+        CaptionTrack cap;
+        cap.hidden = cj.value("hidden", false);
+        if (cj.contains("style") && cj["style"].is_object()) {
+            const auto& st = cj["style"];
+            cap.style.size = st.value("size", 64.0);
+            cap.style.y = st.value("y", 0.78);
+            cap.style.highlight = st.value("highlight", true);
+            cap.style.extra_fields = extract_unknown(st, {"size", "y", "highlight"});
+        }
+        if (cj.contains("overrides") && cj["overrides"].is_array()) {
+            for (const auto& ov : cj["overrides"]) {
+                if (ov.is_object()) {
+                    cap.overrides.push_back({ov.value("time", 0.0), ov.value("text", "")});
+                }
+            }
+        }
+        cap.extra_fields = extract_unknown(cj, {"hidden", "style", "overrides"});
+        p.captions = std::move(cap);
+    }
     p.extra_fields = extract_unknown(pj, {
         "width", "height", "fps", "hdr", "settingsLocked", "videoTracks", "audioTracks",
-        "clips", "assets", "exportName", "exportDir", "markers", "inPoint", "outPoint"
+        "clips", "assets", "exportName", "exportDir", "markers", "inPoint", "outPoint", "captions"
     });
     p.sanitize();
     doc.project = std::move(p);

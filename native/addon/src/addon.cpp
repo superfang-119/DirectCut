@@ -6,9 +6,11 @@
 #include <string>
 #include <unordered_set>
 
+#include "openeditroom/ai_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/room_io.hpp"
 
@@ -19,9 +21,12 @@ struct EngineState {
     openeditroom::WgpuCompositor gpu;
     openeditroom::DecoderPool decoders{8};
     openeditroom::AudioEngine audio;
+    openeditroom::McpEngine mcp;
     openeditroom::Project project = openeditroom::Project::make_default();
     std::unordered_set<std::string> audio_loaded_assets;
     bool initialized = false;
+
+    EngineState() : mcp(decoders, gpu) {}
 };
 
 EngineState& state() {
@@ -29,15 +34,28 @@ EngineState& state() {
     return s;
 }
 
+void ensure_audio_assets_loaded_locked(EngineState& st) {
+    for (const auto& a : st.project.assets) {
+        if (!a.has_audio && a.kind != openeditroom::MediaKind::Audio) continue;
+        if (st.audio_loaded_assets.count(a.id)) continue;
+        auto pcm = openeditroom::decode_audio_48k_stereo(a.playable_path.value_or(a.path), 600.0);
+        if (!pcm.empty()) {
+            st.audio.mixer().register_pcm_asset(a.id, std::move(pcm));
+            st.audio_loaded_assets.insert(a.id);
+        }
+    }
+}
+
 Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "0.2.0");
+    obj.Set("version", "0.3.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
     obj.Set("audioEngine", "miniaudio (WASAPI 48kHz)");
+    obj.Set("mcpTools", 44);
     return obj;
 }
 
@@ -90,7 +108,7 @@ Napi::Value ProbeMedia(const Napi::CallbackInfo& info) {
     obj.Set("audioCodec", res.audio_codec);
 
     if (res.asset.has_audio || res.asset.kind == openeditroom::MediaKind::Audio) {
-        const auto wf = openeditroom::extract_waveform(path, 50); // compact 50 peaks/s for fast IPC transfer
+        const auto wf = openeditroom::extract_waveform(path, 50);
         auto arr = Napi::Float32Array::New(env, wf.rms.size());
         for (size_t i = 0; i < wf.rms.size(); ++i) arr[i] = wf.rms[i];
         obj.Set("waveformRms", arr);
@@ -105,21 +123,17 @@ Napi::Value SetProjectJson(const Napi::CallbackInfo& info) {
 
     try {
         auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const std::string title = (info.Length() >= 2 && info[1].IsString())
+            ? info[1].As<Napi::String>().Utf8Value() : "Untitled";
+        const std::string file_path = (info.Length() >= 3 && info[2].IsString())
+            ? info[2].As<Napi::String>().Utf8Value() : "";
+
         auto& st = state();
         std::lock_guard<std::mutex> lk(st.mu);
         st.project = std::move(doc.project);
         st.audio.mixer().set_project(st.project);
-
-        // Decode audio PCM lazily for newly added audio-bearing assets.
-        for (const auto& a : st.project.assets) {
-            if (!a.has_audio && a.kind != openeditroom::MediaKind::Audio) continue;
-            if (st.audio_loaded_assets.count(a.id)) continue;
-            auto pcm = openeditroom::decode_audio_48k_stereo(a.playable_path.value_or(a.path), 600.0);
-            if (!pcm.empty()) {
-                st.audio.mixer().register_pcm_asset(a.id, std::move(pcm));
-                st.audio_loaded_assets.insert(a.id);
-            }
-        }
+        st.mcp.load_project(st.project, title, file_path);
+        ensure_audio_assets_loaded_locked(st);
         return Napi::Boolean::New(env, true);
     } catch (const std::exception& ex) {
         Napi::Error::New(env, ex.what()).ThrowAsJavaScriptException();
@@ -188,6 +202,8 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
     }
 
     const auto snap = st.audio.meter_snapshot();
+    st.mcp.set_playhead(snap.timeline_sec, snap.playing);
+
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("timelineSec", snap.timeline_sec);
     obj.Set("playing", snap.playing);
@@ -234,6 +250,121 @@ Napi::Value ExportProjectNative(const Napi::CallbackInfo& info) {
     return out;
 }
 
+Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        Napi::TypeError::New(env, "Expected JSON-RPC string").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    const std::string body = info[0].As<Napi::String>().Utf8Value();
+    const std::string client_name = (info.Length() >= 2 && info[1].IsString())
+        ? info[1].As<Napi::String>().Utf8Value() : "Agent";
+    const std::string draft_token = (info.Length() >= 3 && info[2].IsString())
+        ? info[2].As<Napi::String>().Utf8Value() : "";
+
+    nlohmann::json req;
+    try {
+        req = nlohmann::json::parse(body);
+    } catch (...) {
+        Napi::Object obj = Napi::Object::New(env);
+        obj.Set("parseError", true);
+        obj.Set("responseJson", openeditroom::McpEngine::jsonrpc_error(nullptr, -32700, "Parse error").dump());
+        return obj;
+    }
+
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto res = st.mcp.dispatch_jsonrpc(req, client_name, draft_token);
+
+    Napi::Object obj = Napi::Object::New(env);
+    obj.Set("parseError", false);
+    obj.Set("isNotification", res.is_notification);
+    obj.Set("responseJson", res.is_notification ? "" : res.response.dump());
+    obj.Set("liveProjectMutated", res.live_project_mutated);
+    obj.Set("playbackChanged", res.playback_changed);
+    obj.Set("playbackAction", res.playback_action);
+    obj.Set("playbackTime", res.playback_time);
+
+    if (res.live_project_mutated) {
+        st.project = st.mcp.snapshot_project();
+        st.audio.mixer().set_project(st.project);
+        ensure_audio_assets_loaded_locked(st);
+        obj.Set("updatedRoomJson", st.mcp.serialize_project_json());
+    }
+    return obj;
+}
+
+Napi::Value McpToolList(const Napi::CallbackInfo& info) {
+    return Napi::String::New(info.Env(), openeditroom::McpEngine::tool_definitions().dump());
+}
+
+Napi::Value AnalyzeMediaNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) return env.Null();
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    const std::string kind = (info.Length() >= 2 && info[1].IsString())
+        ? info[1].As<Napi::String>().Utf8Value() : "video";
+
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (kind == "audio") {
+        auto m = openeditroom::analyze_music_file(path, true);
+        if (!m.has_value()) return Napi::String::New(env, R"({"ok":false})");
+        nlohmann::json j = {
+            {"ok", true},
+            {"kind", "audio"},
+            {"bpm", m->bpm},
+            {"beatCount", m->beats.size()},
+            {"barPhase", m->bar_phase}
+        };
+        return Napi::String::New(env, j.dump());
+    }
+    const auto mk = (kind == "image") ? openeditroom::MediaKind::Image : openeditroom::MediaKind::Video;
+    auto ca = openeditroom::analyze_clip_file(path, mk, st.decoders, true);
+    if (!ca.has_value()) return Napi::String::New(env, R"({"ok":false})");
+    const auto moments = openeditroom::find_best_moments(*ca, ca->duration, 2.0, 5);
+    nlohmann::json mj = nlohmann::json::array();
+    for (const auto& m : moments) mj.push_back({{"start", m.start}, {"end", m.end}, {"score", m.score}});
+    nlohmann::json j = {{"ok", true}, {"kind", kind}, {"samples", ca->samples.size()}, {"bestMoments", mj}};
+    return Napi::String::New(env, j.dump());
+}
+
+Napi::Value AutoEditNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto res = st.mcp.call_tool("auto_edit", nlohmann::json::object(), "OpenEditroomUI", "");
+    const bool is_err = res.value("isError", false);
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("ok", !is_err);
+    if (is_err) {
+        const std::string msg = (res.contains("content") && res["content"].is_array() && !res["content"].empty())
+            ? res["content"][0].value("text", "Auto edit failed") : "Auto edit failed";
+        out.Set("error", msg);
+    } else {
+        st.project = st.mcp.snapshot_project();
+        st.audio.mixer().set_project(st.project);
+        ensure_audio_assets_loaded_locked(st);
+        out.Set("roomJson", st.mcp.serialize_project_json());
+    }
+    return out;
+}
+
+Napi::Value SearchMediaNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const std::string shows = (info.Length() >= 1 && info[0].IsString()) ? info[0].As<Napi::String>().Utf8Value() : "";
+    const std::string said = (info.Length() >= 2 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : "";
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    nlohmann::json args = nlohmann::json::object();
+    if (!shows.empty()) args["shows"] = shows;
+    if (!said.empty()) args["said"] = said;
+    const auto res = st.mcp.call_tool("search_media", args, "OpenEditroomUI", "");
+    const std::string txt = (res.contains("content") && res["content"].is_array() && !res["content"].empty())
+        ? res["content"][0].value("text", "{}") : "{}";
+    return Napi::String::New(env, txt);
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("getCoreInfo", Napi::Function::New(env, GetCoreInfo));
     exports.Set("initEngine", Napi::Function::New(env, InitEngine));
@@ -243,6 +374,11 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("renderThumbnail", Napi::Function::New(env, RenderThumbnail));
     exports.Set("audioControl", Napi::Function::New(env, AudioControl));
     exports.Set("exportProject", Napi::Function::New(env, ExportProjectNative));
+    exports.Set("mcpDispatch", Napi::Function::New(env, McpDispatch));
+    exports.Set("mcpToolList", Napi::Function::New(env, McpToolList));
+    exports.Set("analyzeMedia", Napi::Function::New(env, AnalyzeMediaNative));
+    exports.Set("autoEdit", Napi::Function::New(env, AutoEditNative));
+    exports.Set("searchMedia", Napi::Function::New(env, SearchMediaNative));
     return exports;
 }
 

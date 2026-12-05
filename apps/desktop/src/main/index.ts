@@ -1,7 +1,18 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron'
 import { readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
+import {
+  connectAgentClient,
+  disconnectAgentClient,
+  getAgentClientsStatus,
+  locateCliBinary,
+  type AgentClientId
+} from './agentConnect'
+import { DesktopMcpServer, type McpServerStatus } from './mcpServer'
 import { getEngineStatus, getNativeAddon } from './nativeBridge'
+
+let mainWin: BrowserWindow | null = null
+let mcpServer: DesktopMcpServer | null = null
 
 function createWindow(): BrowserWindow {
   const mainWindow = new BrowserWindow({
@@ -95,10 +106,10 @@ app.whenReady().then(() => {
     return { width: thumb.width, height: thumb.height, rgba: new Uint8Array(thumb.rgba) }
   })
 
-  ipcMain.handle('project:sync', (_ev, roomJson: string) => {
+  ipcMain.handle('project:sync', (_ev, roomJson: string, title?: string, filePath?: string) => {
     const addon = getNativeAddon()
     if (!addon) return false
-    return addon.setProjectJson(roomJson)
+    return addon.setProjectJson(roomJson, title, filePath)
   })
 
   ipcMain.handle('project:render-frame', (_ev, timeSec: number, width: number, height: number) => {
@@ -167,11 +178,79 @@ app.whenReady().then(() => {
     }
   )
 
-  createWindow()
+  ipcMain.handle('mcp:status', () => mcpServer?.getStatus() ?? null)
+  ipcMain.handle('mcp:set-enabled', (_ev, enabled: boolean) => mcpServer?.setEnabled(enabled) ?? null)
+  ipcMain.handle('mcp:agents-status', () => getAgentClientsStatus())
+  ipcMain.handle('mcp:connect-agent', (_ev, id: AgentClientId) => {
+    const endpoint = mcpServer?.getStatus().endpoint || 'http://127.0.0.1:47920/mcp'
+    return connectAgentClient(id, endpoint)
+  })
+  ipcMain.handle('mcp:disconnect-agent', (_ev, id: AgentClientId) => disconnectAgentClient(id))
+  ipcMain.handle('mcp:cli-path', () => locateCliBinary())
+  ipcMain.handle('clipboard:write', (_ev, text: string) => {
+    clipboard.writeText(text)
+    return true
+  })
+
+  ipcMain.handle('ai:analyze-media', (_ev, filePath: string, kind: string) => {
+    const addon = getNativeAddon()
+    if (!addon) return { ok: false }
+    try {
+      return JSON.parse(addon.analyzeMedia(filePath, kind))
+    } catch {
+      return { ok: false }
+    }
+  })
+
+  ipcMain.handle('ai:auto-edit', () => {
+    const addon = getNativeAddon()
+    if (!addon) return { ok: false, error: 'Native addon not loaded' }
+    return addon.autoEdit()
+  })
+
+  ipcMain.handle('ai:search-media', (_ev, shows: string, said: string) => {
+    const addon = getNativeAddon()
+    if (!addon) return { found: [] }
+    try {
+      return JSON.parse(addon.searchMedia(shows, said))
+    } catch {
+      return { found: [] }
+    }
+  })
+
+  mainWin = createWindow()
+  mainWin.on('closed', () => {
+    mainWin = null
+  })
+
+  // Pre-warm native addon and start local 127.0.0.1:47920/mcp Streamable HTTP Server.
+  getNativeAddon()
+  mcpServer = new DesktopMcpServer(
+    (updatedRoomJson: string) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:project-updated', updatedRoomJson)
+      }
+    },
+    (action: string, time: number) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:playback', { action, time })
+      }
+    },
+    (status: McpServerStatus) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:status-changed', status)
+      }
+    }
+  )
+  mcpServer.start()
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (BrowserWindow.getAllWindows().length === 0) mainWin = createWindow()
   })
+})
+
+app.on('before-quit', () => {
+  mcpServer?.stop()
 })
 
 app.on('window-all-closed', () => {

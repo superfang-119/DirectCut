@@ -20,6 +20,16 @@ public:
     explicit EditorModel(Project initial = Project::make_default());
 
     const Project& project() const { return project_; }
+    void set_project_direct(Project p) {
+        live_snapshot_.reset();
+        project_ = std::move(p);
+        project_.sanitize();
+    }
+    void clear_history() {
+        undo_stack_.clear();
+        redo_stack_.clear();
+        live_snapshot_.reset();
+    }
     bool is_dirty() const { return dirty_; }
     bool can_undo() const { return !undo_stack_.empty(); }
     bool can_redo() const { return !redo_stack_.empty(); }

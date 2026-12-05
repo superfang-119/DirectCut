@@ -55,8 +55,25 @@ export interface NativeExportResult {
   durationSec: number
 }
 
+export interface NativeMcpDispatchResult {
+  parseError: boolean
+  isNotification: boolean
+  responseJson: string
+  liveProjectMutated: boolean
+  updatedRoomJson?: string
+  playbackChanged: boolean
+  playbackAction: string
+  playbackTime: number
+}
+
+export interface NativeAutoEditResult {
+  ok: boolean
+  error?: string
+  roomJson?: string
+}
+
 interface CoreAddonModule {
-  getCoreInfo: () => { version: string; gpuEngine: string; mediaEngine: string; audioEngine: string }
+  getCoreInfo: () => { version: string; gpuEngine: string; mediaEngine: string; audioEngine: string; mcpTools?: number }
   initEngine: (shaderDir: string) => {
     gpuAvailable: boolean
     deviceName: string
@@ -65,11 +82,16 @@ interface CoreAddonModule {
     audioAvailable: boolean
   }
   probeMedia: (filePath: string) => NativeProbeMedia
-  setProjectJson: (roomJson: string) => boolean
+  setProjectJson: (roomJson: string, title?: string, filePath?: string) => boolean
   renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
   renderThumbnail: (filePath: string, timeSec: number, maxEdge: number) => NativeRenderedFrame | null
   audioControl: (cmd: string, ...args: unknown[]) => NativeAudioSnapshot
   exportProject: (roomJson: string, options: Record<string, unknown>) => NativeExportResult
+  mcpDispatch: (reqJson: string, clientName?: string, draftToken?: string) => NativeMcpDispatchResult
+  mcpToolList: () => string
+  analyzeMedia: (filePath: string, kind: string) => string
+  autoEdit: () => NativeAutoEditResult
+  searchMedia: (shows: string, said: string) => string
 }
 
 let loadedAddon: CoreAddonModule | null = null

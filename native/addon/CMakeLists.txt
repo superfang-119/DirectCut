@@ -36,6 +36,8 @@ target_link_libraries(openeditroom_addon PRIVATE
     openeditroom_gpu
     openeditroom_audio
     openeditroom_media
+    openeditroom_ai
+    openeditroom_mcp
 )
 
 if(MSVC)

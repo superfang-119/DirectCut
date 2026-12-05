@@ -18,9 +18,11 @@
 #include <windows.h>
 #endif
 
+#include "openeditroom/ai_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/room_io.hpp"
 
@@ -119,7 +121,8 @@ void test_room_roundtrip_and_passthrough() {
     check("ROOM_ROUNDTRIP.meta", doc2.version == 1 && doc2.project.width == 3840 && doc2.project.fps == 60.0 && doc2.project.hdr == true);
     check("ROOM_ROUNDTRIP.bookmark", doc2.project.assets.size() == 1 && doc2.project.assets[0].bookmark_base64 == "Ym9va21hcmtfZGF0YQ==");
     check("ROOM_ROUNDTRIP.passthrough",
-        doc2.project.extra_fields.contains("captions") &&
+        doc2.project.captions.has_value() &&
+        std::abs(doc2.project.captions->style.size - 52.0) < 1e-6 &&
         doc2.project.extra_fields.contains("magicHistory") &&
         doc2.project.clips.size() == 1 &&
         doc2.project.clips[0].extra_fields.contains("futureMacEffect")
@@ -436,38 +439,254 @@ void test_media_decode_scrub_and_export(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
-int run_mcp_stdio_stub() {
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
-        try {
-            auto req = nlohmann::json::parse(line);
-            const std::string method = req.value("method", "");
-            const auto id = req.contains("id") ? req["id"] : nlohmann::json(nullptr);
-            if (method == "initialize") {
-                nlohmann::json resp = {
-                    {"jsonrpc", "2.0"},
-                    {"id", id},
-                    {"result", {
-                        {"protocolVersion", "2025-06-18"},
-                        {"capabilities", {{"tools", nlohmann::json::object()}}},
-                        {"serverInfo", {{"name", "OpenEditroom"}, {"version", "0.2.0"}}}
-                    }}
-                };
-                std::cout << resp.dump() << "\n" << std::flush;
-            } else if (method == "ping") {
-                std::cout << nlohmann::json{{"jsonrpc", "2.0"}, {"id", id}, {"result", nlohmann::json::object()}}.dump() << "\n" << std::flush;
-            } else if (!id.is_null()) {
-                std::cout << nlohmann::json{
-                    {"jsonrpc", "2.0"},
-                    {"id", id},
-                    {"error", {{"code", -32601}, {"message", "OpenEditroom Phase 1 bridge: full 44 MCP tools arrive in Phase 2"}}}
-                }.dump() << "\n" << std::flush;
-            }
-        } catch (...) {
+void test_beat_detection_128bpm() {
+    // Synthesize a 16-second 128 BPM 4/4 drum pattern at 22050 Hz:
+    // Downbeat (beat % 4 == 0): heavy 65Hz kick + broadband click; other beats: crisp transient click.
+    constexpr double sr = 22050.0;
+    constexpr double bpm_true = 128.0;
+    constexpr double period = 60.0 / bpm_true;
+    constexpr double duration = 16.0;
+    std::vector<float> mono(static_cast<size_t>(sr * duration), 0.0f);
+
+    int beat_idx = 0;
+    for (double bt = 0.25; bt < duration - 0.1; bt += period, ++beat_idx) {
+        const size_t start = static_cast<size_t>(bt * sr);
+        const bool is_downbeat = (beat_idx % 4 == 0);
+        const size_t len = static_cast<size_t>(0.09 * sr);
+        for (size_t i = 0; i < len && start + i < mono.size(); ++i) {
+            const double t = static_cast<double>(i) / sr;
+            const double env = std::exp(-t * (is_downbeat ? 28.0 : 55.0));
+            const double kick = is_downbeat ? (0.95 * std::sin(2.0 * kPi * (75.0 - 25.0 * t * 8.0) * t)) : 0.0;
+            const double hi = 0.45 * std::sin(2.0 * kPi * 1200.0 * t) + 0.25 * std::sin(2.0 * kPi * 2600.0 * t);
+            mono[start + i] += static_cast<float>((kick + hi) * env);
         }
     }
-    return 0;
+
+    const auto analysis = analyze_music_beats(mono, sr);
+    check("AI_BEAT.detected", analysis.has_value());
+    if (!analysis.has_value()) return;
+    const double err = std::abs(analysis->bpm - bpm_true);
+    check("AI_BEAT.bpm_128", err < 0.6,
+          "measured=" + std::to_string(analysis->bpm) + " BPM, beats=" + std::to_string(analysis->beats.size()));
+    check("AI_BEAT.bar_and_energy",
+          analysis->beats.size() >= 28 && analysis->energy.size() == analysis->beats.size() &&
+          analysis->bar_phase >= 0 && analysis->bar_phase < 4,
+          "barPhase=" + std::to_string(analysis->bar_phase));
+}
+
+void test_clip_quality_and_auto_edit(WgpuCompositor& gpu) {
+    // Compare a sharp colorful textured frame vs a dark blurry flat frame.
+    constexpr uint32_t W = 320, H = 180;
+    std::vector<uint8_t> sharp_rgba(W * H * 4, 255);
+    std::vector<uint8_t> dark_rgba(W * H * 4, 255);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const size_t i = (static_cast<size_t>(y) * W + x) * 4;
+            const bool checker = ((x / 8) + (y / 8)) % 2 == 0;
+            sharp_rgba[i + 0] = checker ? 210 : 60;
+            sharp_rgba[i + 1] = checker ? 140 : 185;
+            sharp_rgba[i + 2] = checker ? 55 : 210;
+            dark_rgba[i + 0] = 18;
+            dark_rgba[i + 1] = 18;
+            dark_rgba[i + 2] = 20;
+        }
+    }
+    std::vector<uint8_t> prev;
+    const auto s_good = measure_rgba_frame(sharp_rgba.data(), W, H, 1.0, prev);
+    prev.clear();
+    const auto s_bad = measure_rgba_frame(dark_rgba.data(), W, H, 2.0, prev);
+    const auto scorer = make_clip_scorer({s_good, s_bad});
+    const double q_good = scorer(s_good);
+    const double q_bad = scorer(s_bad);
+    check("AI_QUALITY.7dim_discriminates", q_good > q_bad + 0.3,
+          "sharp_colorful=" + std::to_string(q_good) + ", dark_flat=" + std::to_string(q_bad));
+
+    // Verify AutoPlanner builds a beat-synced cut from two assets + synthetic 128 BPM track.
+    MediaAsset v1;
+    v1.id = generate_uuid(); v1.name = "A.mp4"; v1.kind = MediaKind::Video; v1.duration = 10.0; v1.has_audio = true;
+    MediaAsset v2;
+    v2.id = generate_uuid(); v2.name = "B.mp4"; v2.kind = MediaKind::Video; v2.duration = 10.0; v2.has_audio = false;
+    ClipAnalysis a1; a1.duration = 10.0;
+    ClipAnalysis a2; a2.duration = 10.0;
+    for (double t = 0.25; t < 9.75; t += 0.5) {
+        ClipSample s = s_good; s.time = t; a1.samples.push_back(s);
+        ClipSample s2 = s_good; s2.time = t; s2.luma = 0.50; a2.samples.push_back(s2);
+    }
+
+    MediaAsset song;
+    song.id = generate_uuid(); song.name = "Beat128.wav"; song.kind = MediaKind::Audio; song.duration = 16.0;
+    MusicAnalysis ma;
+    ma.duration = 16.0; ma.bpm = 128.0; ma.bar_phase = 0;
+    for (int i = 0; i < 32; ++i) {
+        ma.beats.push_back(0.25 + i * (60.0 / 128.0));
+        ma.energy.push_back(i >= 8 ? 0.9f : 0.4f);
+    }
+
+    auto plan = plan_auto_edit({{v1, a1}, {v2, a2}}, std::make_pair(song, ma), 8.0);
+    check("AI_AUTOPLAN.beat_synced", plan.has_value() && plan->shots.size() >= 2 && plan->music.has_value());
+    if (plan.has_value()) {
+        Project p = Project::make_default();
+        p.assets = {v1, v2, song};
+        apply_auto_edit_to_project(p, *plan);
+        check("AI_AUTOPLAN.applied_tracks", p.clips.size() >= 3 && p.duration() > 2.0,
+              "clips=" + std::to_string(p.clips.size()) + ", dur=" + std::to_string(p.duration()) + "s");
+    }
+    (void)gpu;
+}
+
+void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_mcp";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    const std::string synth_mp4 = path_to_generic_utf8(tmp_dir / "mcp_clip.mp4");
+    const bool made_mp4 = generate_synthetic_test_mp4(synth_mp4, 320, 180, 30.0, 3.0);
+    check("MCP.synthetic_media", made_mp4);
+
+    // Seed a sidecar .srt so get_transcript & search_media(said=...) can be verified offline.
+    {
+        std::ofstream srt(tmp_dir / "mcp_clip.srt", std::ios::binary | std::ios::trunc);
+        srt << "1\n00:00:00,200 --> 00:00:01,400\nHello OpenEditroom team.\n\n"
+            << "2\n00:00:02,100 --> 00:00:02,800\nCut on the beat!\n";
+    }
+
+    DecoderPool decoders(4);
+    McpEngine engine(decoders, gpu);
+    McpHttpServer server(engine);
+    const bool started = server.start(0); // Ephemeral port on 127.0.0.1
+    check("MCP_HTTP.started", started && server.listening_port() > 0, server.endpoint());
+    if (!started) return;
+
+    const uint16_t port = server.listening_port();
+
+    // 1. DNS Rebinding & HTTP method guards
+    const auto evil_host = loopback_http_request(port, "POST", "/mcp", "{}", "evil.example.com");
+    const auto evil_origin = loopback_http_request(port, "POST", "/mcp", "{}", "127.0.0.1", "https://evil.example.com");
+    const auto wrong_path = loopback_http_request(port, "POST", "/wrong", "{}", "127.0.0.1");
+    const auto wrong_method = loopback_http_request(port, "GET", "/mcp", "", "127.0.0.1");
+    check("MCP_HTTP.dns_rebinding_guard",
+          evil_host.status_code == 403 && evil_origin.status_code == 403 &&
+          wrong_path.status_code == 404 && wrong_method.status_code == 405,
+          "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
+
+    // 2. Real JSON-RPC initialize + tools/list == 44 tools
+    const auto init_resp = loopback_http_request(
+        port, "POST", "/mcp",
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
+        "127.0.0.1:" + std::to_string(port));
+    check("MCP_HTTP.initialize", init_resp.status_code == 200 && !init_resp.session_id.empty(), "session=" + init_resp.session_id.substr(0, 8));
+
+    const auto list_resp = loopback_http_request(
+        port, "POST", "/mcp",
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})",
+        "127.0.0.1:" + std::to_string(port), "", init_resp.session_id);
+    int tool_count = 0;
+    if (list_resp.status_code == 200) {
+        auto j = nlohmann::json::parse(list_resp.body);
+        tool_count = static_cast<int>(j["result"]["tools"].size());
+    }
+    check("MCP_TOOLS.exact_44", tool_count == 44, "count=" + std::to_string(tool_count));
+
+    auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
+        const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
+        nlohmann::json req = {{"jsonrpc", "2.0"}, {"id", 99}, {"method", "tools/call"}, {"params", {{"name", name}, {"arguments", args}}}};
+        auto r = loopback_http_request(port, "POST", p, req.dump(), "127.0.0.1:" + std::to_string(port), "", init_resp.session_id);
+        return nlohmann::json::parse(r.body)["result"];
+    };
+
+    // 3. Full workflow across MCP tools + image responses + transcript/notes search
+    const auto r_looks = rpc_tool("list_looks", nlohmann::json::object());
+    const auto looks_arr = nlohmann::json::parse(r_looks["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.list_looks_8", !r_looks.value("isError", true) && looks_arr.size() == 8);
+
+    const auto r_imp = rpc_tool("import_media", {{"paths", nlohmann::json::array({synth_mp4})}});
+    const auto imp_j = nlohmann::json::parse(r_imp["content"][0]["text"].get<std::string>());
+    const std::string asset_id = imp_j["imported"][0]["id"].get<std::string>();
+    check("MCP_TOOLS.import_and_list", !asset_id.empty());
+
+    const auto r_ana = rpc_tool("analyze_media", {{"asset_id", asset_id}, {"moment_length", 1.5}});
+    const auto ana_j = nlohmann::json::parse(r_ana["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.analyze_media", !r_ana.value("isError", true) && ana_j.contains("best_moments"));
+
+    const auto r_tr = rpc_tool("get_transcript", {{"asset_id", asset_id}, {"words", true}});
+    const auto tr_j = nlohmann::json::parse(r_tr["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.get_transcript", tr_j.value("status", "") == "ready" && tr_j["sentences"].size() == 2);
+
+    const auto r_look = rpc_tool("look_at_media", {{"asset_id", asset_id}, {"frames", 4}});
+    check("MCP_TOOLS.look_at_media_jpeg",
+          !r_look.value("isError", true) && r_look["content"][0].value("type", "") == "image" &&
+          r_look["content"][0].value("mimeType", "") == "image/jpeg" &&
+          r_look["content"][0].value("data", "").size() > 500);
+
+    const auto r_note = rpc_tool("note_media", {{"asset_id", asset_id}, {"notes", "0-3s vibrant rainbow test pattern"}});
+    const auto r_search = rpc_tool("search_media", {{"shows", "rainbow"}, {"said", "OpenEditroom"}});
+    const auto search_j = nlohmann::json::parse(r_search["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.note_and_search",
+          !r_note.value("isError", true) && search_j["found"].size() == 1);
+
+    // 4. Perform a multi-step edit sequence (recording exact Undo count) then undo all the way back to 0 clips!
+    int edit_steps = 0;
+    const auto r_add = rpc_tool("add_clip", {{"asset_id", asset_id}, {"start", 0.0}, {"duration", 2.5}});
+    ++edit_steps;
+    const auto add_j = nlohmann::json::parse(r_add["content"][0]["text"].get<std::string>());
+    const std::string clip_id = add_j["added"][0]["id"].get<std::string>();
+
+    const auto r_frame = rpc_tool("get_frame", {{"time", 0.5}});
+    check("MCP_TOOLS.get_frame_png",
+          !r_frame.value("isError", true) && r_frame["content"][0].value("mimeType", "") == "image/png" &&
+          r_frame["content"][0].value("data", "").size() > 500);
+
+    check("MCP_TOOLS.add_title", !rpc_tool("add_title", {{"text", "Opening"}, {"start", 0.0}, {"duration", 2.0}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.add_solid", !rpc_tool("add_solid", {{"color", "#FF4A1C"}, {"start", 2.5}, {"duration", 1.0}, {"track", "V1"}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_grade", !rpc_tool("set_grade", {{"clip_ids", {clip_id}}, {"look", "Warm film"}, {"exposure", 0.4}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_transform", !rpc_tool("set_transform", {{"clip_id", clip_id}, {"scale", 1.25}, {"zoom", "in"}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_effects", !rpc_tool("set_effects", {{"clip_id", clip_id}, {"mask", {{"corners", 40}, {"shadow", 25}}}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_speed", !rpc_tool("set_speed", {{"clip_id", clip_id}, {"speed", 2.0}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_marker", !rpc_tool("set_marker", {{"time", 1.0}, {"name", "Hit"}, {"color", "green"}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_in_out", !rpc_tool("set_in_out", {{"in", 0.0}, {"out", 2.0}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.split_clip", !rpc_tool("split_clip", {{"clip_id", clip_id}, {"at", 0.5}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.duplicate_clip", !rpc_tool("duplicate_clip", {{"clip_id", clip_id}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.freeze_frame", !rpc_tool("freeze_frame", {{"clip_id", clip_id}, {"at", 0.25}, {"seconds", 0.5}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_captions", !rpc_tool("set_captions", {{"size", 56}, {"highlight", true}}).value("isError", true));
+    ++edit_steps;
+    check("MCP_TOOLS.set_sequence", !rpc_tool("set_sequence", {{"width", 1920}, {"height", 1080}, {"fps", 60}}).value("isError", true));
+    ++edit_steps;
+
+    // 5. Draft sandbox isolation test (?draft=<token>)
+    const size_t live_clips_before_draft = engine.snapshot_project().clips.size();
+    const std::string draft_tok = engine.open_draft();
+    const auto r_dtitle = rpc_tool("add_title", {{"text", "Draft Only"}, {"start", 4.0}, {"duration", 2.0}}, draft_tok);
+    const auto r_dblocked = rpc_tool("export", nlohmann::json::object(), draft_tok);
+    const auto diff = engine.compute_draft_diff(draft_tok);
+    check("MCP_DRAFT.isolated_and_diff",
+          !r_dtitle.value("isError", true) && r_dblocked.value("isError", false) &&
+          engine.snapshot_project().clips.size() == live_clips_before_draft &&
+          diff["added"].size() == 1);
+    engine.close_draft(draft_tok);
+
+    // 6. Undo every single live edit step back to empty timeline (0 clips)
+    int undone = 0;
+    while (undone < edit_steps + 5) {
+        const auto r_undo = rpc_tool("history", {{"action", "undo"}});
+        if (r_undo.value("isError", false)) break;
+        ++undone;
+    }
+    check("MCP_HISTORY.undo_all_to_zero",
+          undone == edit_steps && engine.snapshot_project().clips.empty(),
+          "undone=" + std::to_string(undone) + "/" + std::to_string(edit_steps) +
+          ", clips_left=" + std::to_string(engine.snapshot_project().clips.size()));
+
+    server.stop();
 }
 
 } // namespace
@@ -477,11 +696,15 @@ int main(int argc, char** argv) {
     bool do_selftest = false;
     bool allow_no_gpu = false;
     bool do_mcp = false;
+    bool do_mcp_serve = false;
+    uint16_t mcp_port = McpEngine::kDefaultPort;
+    std::string mcp_from;
+    std::string mcp_launch;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 0.2.0 (Phase 1 | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio)\n";
+            std::cout << "openeditroom-cli 0.3.0 (Phase 2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 44 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -489,13 +712,42 @@ int main(int argc, char** argv) {
             allow_no_gpu = true;
         } else if (arg == "--mcp") {
             do_mcp = true;
+        } else if (arg == "--mcp-serve") {
+            do_mcp_serve = true;
+        } else if (arg == "--port" && i + 1 < argc) {
+            mcp_port = static_cast<uint16_t>(std::stoi(argv[++i]));
+        } else if (arg == "--from" && i + 1 < argc) {
+            mcp_from = argv[++i];
+        } else if (arg == "--launch" && i + 1 < argc) {
+            mcp_launch = argv[++i];
         }
     }
 
-    if (do_mcp) return run_mcp_stdio_stub();
+    if (do_mcp) {
+        return run_mcp_stdio_bridge(mcp_port, mcp_from, mcp_launch);
+    }
+
+    if (do_mcp_serve) {
+        WgpuCompositor gpu;
+        gpu.initialize(path_to_utf8(exe_dir / "shaders"));
+        DecoderPool decoders(8);
+        McpEngine engine(decoders, gpu);
+        McpHttpServer server(engine);
+        if (!server.start(mcp_port)) {
+            std::cerr << "Failed to start MCP server on port " << mcp_port << "\n";
+            return 1;
+        }
+        std::cerr << "[OpenEditroom] Headless MCP server listening at " << server.endpoint() << "\n";
+        std::string wait_line;
+        while (std::getline(std::cin, wait_line)) {
+            if (wait_line == "quit" || wait_line == "exit") break;
+        }
+        server.stop();
+        return 0;
+    }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 1) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 2) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -506,6 +758,9 @@ int main(int argc, char** argv) {
         test_wgpu_wgsl_pixel_truth(gpu, allow_no_gpu);
         test_audio_mixer_crossfade();
         test_media_decode_scrub_and_export(gpu);
+        test_beat_detection_128bpm();
+        test_clip_quality_and_auto_edit(gpu);
+        test_mcp_server_44_tools_and_sandbox(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -516,10 +771,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v0.2.0\n"
+    std::cout << "OpenEditroom Native CLI v0.3.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
-              << "  openeditroom-cli --mcp\n"
+              << "  openeditroom-cli --mcp [--port 47920] [--from <client>] [--launch <cmd>]\n"
+              << "  openeditroom-cli --mcp-serve [--port 47920]\n"
               << "  openeditroom-cli --version\n";
     return 0;
 }
