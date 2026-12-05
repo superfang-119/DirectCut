@@ -23,6 +23,7 @@
 #include "openeditroom/audio_mastering.hpp"
 #include "openeditroom/color_grade.hpp"
 #include "openeditroom/editor_model.hpp"
+#include "openeditroom/fcpxml_exporter.hpp"
 #include "openeditroom/gpu_compositor.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
@@ -792,6 +793,132 @@ void test_audio_mastering_and_voice_isolation() {
           "snr_in=" + std::to_string(in_snr_db) + "dB snr_out=" + std::to_string(out_snr_db) + "dB");
 }
 
+void test_fcpxml_and_reframe_export(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_p35";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    const std::string src_mp4 = path_to_generic_utf8(tmp_dir / "reframe_src.mp4");
+    const bool made = generate_synthetic_test_mp4(src_mp4, 320, 180, 30.0, 2.0, 880.0);
+    check("P35.synth_source", made);
+
+    Project proj = Project::make_default();
+    proj.width = 320;
+    proj.height = 180;
+    proj.fps = 30.0;
+
+    MediaAsset asset;
+    asset.id = generate_uuid();
+    asset.path = src_mp4;
+    asset.name = "reframe_src.mp4";
+    asset.kind = MediaKind::Video;
+    asset.duration = 2.0;
+    asset.width = 320;
+    asset.height = 180;
+    asset.fps = 30.0;
+    asset.has_audio = true;
+    proj.assets.push_back(asset);
+
+    const std::string link = generate_uuid();
+    Clip v1;
+    v1.id = generate_uuid();
+    v1.track_id = proj.video_tracks[0].id;
+    v1.kind = ClipKind::Video;
+    v1.asset_id = asset.id;
+    v1.link_id = link;
+    v1.start = 0.0;
+    v1.duration = 1.5;
+    v1.transform = ClipTransform{1.15, 0.05, -0.02};
+    proj.clips.push_back(v1);
+
+    Clip a1;
+    a1.id = generate_uuid();
+    a1.track_id = proj.audio_tracks[0].id;
+    a1.kind = ClipKind::Audio;
+    a1.asset_id = asset.id;
+    a1.link_id = link;
+    a1.start = 0.0;
+    a1.duration = 1.5;
+    proj.clips.push_back(a1);
+
+    Clip s2;
+    s2.id = generate_uuid();
+    s2.track_id = proj.video_tracks[0].id;
+    s2.kind = ClipKind::Solid;
+    s2.start = 1.5;
+    s2.duration = 0.5;
+    s2.transition_in = Transition{TransitionKind::Dissolve, 0.3};
+    proj.clips.push_back(s2);
+
+    Clip title;
+    title.id = generate_uuid();
+    title.track_id = proj.video_tracks[1].id;
+    title.kind = ClipKind::Text;
+    title.start = 0.2;
+    title.duration = 1.0;
+    title.text.text = "OpenEditroom & Resolve";
+    proj.clips.push_back(title);
+
+    Clip a2;
+    a2.id = generate_uuid();
+    a2.track_id = proj.audio_tracks[1].id;
+    a2.kind = ClipKind::Audio;
+    a2.asset_id = asset.id;
+    a2.start = 0.5;
+    a2.duration = 1.0;
+    a2.gain_db = -6.0;
+    proj.clips.push_back(a2);
+
+    proj.markers = std::vector<Marker>{Marker{generate_uuid(), 1.0, "Beat Drop", "green"}};
+
+    // 1. Export & validate FCPXML 1.10 document.
+    const std::string xml_path = path_to_generic_utf8(tmp_dir / "timeline.fcpxml");
+    std::string xml_err;
+    const bool xml_ok = export_fcpxml_1_10(proj, "Phase 3 Demo", xml_path, &xml_err);
+    const std::string xml = generate_fcpxml_1_10(proj, "Phase 3 Demo");
+    Project proj_ntsc = proj;
+    proj_ntsc.fps = 29.97;
+    const std::string xml_ntsc = generate_fcpxml_1_10(proj_ntsc, "NTSC Demo");
+    const bool xml_has_all =
+        xml_ok &&
+        xml.find("<fcpxml version=\"1.10\">") != std::string::npos &&
+        xml.find("frameDuration=\"1/30s\"") != std::string::npos &&
+        xml_ntsc.find("frameDuration=\"1001/30000s\"") != std::string::npos &&
+        xml.find("<asset-clip ") != std::string::npos &&
+        xml.find("lane=\"1\"") != std::string::npos &&
+        xml.find("lane=\"-2\"") != std::string::npos &&
+        xml.find("<transition name=\"Cross Dissolve\"") != std::string::npos &&
+        xml.find("<marker ") != std::string::npos &&
+        xml.find("<adjust-transform ") != std::string::npos &&
+        xml.find("OpenEditroom &amp; Resolve") != std::string::npos &&
+        xml.find("file:///") != std::string::npos;
+    check("FCPXML.generate_1_10_valid", xml_has_all, "bytes=" + std::to_string(xml.size()));
+
+    // 2. Vertical 9:16 Reframe + FSR 1.0 upscale + -14.0 LUFS broadcast mastering MP4 export.
+    ExportOptions opts;
+    opts.output_path = path_to_generic_utf8(tmp_dir / "vertical_master.mp4");
+    opts.format = ExportFormat::Mp4;
+    opts.codec = ExportCodec::H264;
+    opts.width = 180;
+    opts.height = 320;
+    opts.fps = 30.0;
+    opts.reframe_x = 0.25;
+    opts.reframe_y = 0.50;
+    opts.upscale_fsr1 = true;
+    opts.target_lufs = -14.0;
+    opts.true_peak_ceiling_dbtp = -1.0;
+
+    const auto exp = export_project(proj, gpu, opts);
+    const auto probed = probe_media_file(opts.output_path);
+    check("EXPORT.reframe_vertical_and_lufs",
+          exp.ok && probed.ok && probed.asset.width == 180 && probed.asset.height == 320 &&
+          exp.measured_lufs.has_value() && std::abs(*exp.measured_lufs - (-14.0)) <= 0.6 &&
+          exp.true_peak_dbtp.has_value() && *exp.true_peak_dbtp <= -0.92,
+          "dim=" + std::to_string(probed.asset.width) + "x" + std::to_string(probed.asset.height) +
+          " lufs=" + std::to_string(exp.measured_lufs.value_or(-999.0)) +
+          " tp=" + std::to_string(exp.true_peak_dbtp.value_or(-999.0)));
+}
+
 void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_mcp";
     std::error_code ec;
@@ -1022,6 +1149,7 @@ int main(int argc, char** argv) {
         test_gpu_effects_pipeline(gpu);
         test_log_hdr_and_fsr1(gpu);
         test_audio_mastering_and_voice_isolation();
+        test_fcpxml_and_reframe_export(gpu);
         test_mcp_server_44_tools_and_sandbox(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";

@@ -499,10 +499,68 @@ ExportResult export_project(
     AVPacket* pkt = av_packet_alloc();
     DecoderPool pool(8);
 
-    // 1. Render & encode all video frames.
+    // 1. Render & encode all video frames (with optional aspect Reframe crop + FSR 1.0 GPU upscale).
+    const double proj_aspect = static_cast<double>(std::max(1, project.width)) / std::max(1, project.height);
+    const double out_aspect = static_cast<double>(out_w) / std::max<uint32_t>(1, out_h);
+    const bool needs_reframe = std::abs(proj_aspect - out_aspect) > 0.02;
+    const uint32_t proj_w = even_dim(static_cast<uint32_t>(std::max(16, project.width)));
+    const uint32_t proj_h = even_dim(static_cast<uint32_t>(std::max(16, project.height)));
+    const bool needs_upscale = !needs_reframe && options.upscale_fsr1 && (out_w > proj_w || out_h > proj_h);
+
     for (uint64_t fi = 0; fi < total_frames; ++fi) {
         const double t = t_start + static_cast<double>(fi) / fps;
-        const auto rgba = render_project_frame(project, t, out_w, out_h, pool, gpu);
+        std::vector<uint8_t> rgba;
+        if (needs_reframe) {
+            // Render in project native aspect, crop around (reframe_x, reframe_y), then scale (FSR 1.0 if enlarging).
+            const uint32_t rw = proj_w;
+            const uint32_t rh = proj_h;
+            const auto full = render_project_frame(project, t, rw, rh, pool, gpu);
+            uint32_t crop_w = rw;
+            uint32_t crop_h = rh;
+            if (out_aspect < proj_aspect) {
+                crop_w = std::max<uint32_t>(2, std::min(rw, even_dim(static_cast<uint32_t>(std::lround(rh * out_aspect)))));
+            } else {
+                crop_h = std::max<uint32_t>(2, std::min(rh, even_dim(static_cast<uint32_t>(std::lround(rw / out_aspect)))));
+            }
+            const double fx = std::clamp(options.reframe_x, 0.0, 1.0);
+            const double fy = std::clamp(options.reframe_y, 0.0, 1.0);
+            const uint32_t x0 = static_cast<uint32_t>(std::llround((rw - crop_w) * fx));
+            const uint32_t y0 = static_cast<uint32_t>(std::llround((rh - crop_h) * fy));
+
+            std::vector<uint8_t> cropped(static_cast<size_t>(crop_w) * crop_h * 4);
+            for (uint32_t y = 0; y < crop_h; ++y) {
+                std::memcpy(
+                    cropped.data() + static_cast<size_t>(y) * crop_w * 4,
+                    full.data() + (static_cast<size_t>(y0 + y) * rw + x0) * 4,
+                    static_cast<size_t>(crop_w) * 4
+                );
+            }
+            if (crop_w == out_w && crop_h == out_h) {
+                rgba = std::move(cropped);
+            } else if (options.upscale_fsr1 && (out_w > crop_w || out_h > crop_h)) {
+                rgba = gpu.upscale_fsr1(cropped, crop_w, crop_h, out_w, out_h, 0.25f);
+            } else {
+                rgba.resize(static_cast<size_t>(out_w) * out_h * 4);
+                SwsContext* rsws = sws_getContext(
+                    static_cast<int>(crop_w), static_cast<int>(crop_h), AV_PIX_FMT_RGBA,
+                    static_cast<int>(out_w), static_cast<int>(out_h), AV_PIX_FMT_RGBA,
+                    SWS_BICUBIC, nullptr, nullptr, nullptr
+                );
+                if (rsws) {
+                    const uint8_t* sp[4] = {cropped.data(), nullptr, nullptr, nullptr};
+                    int ss[4] = {static_cast<int>(crop_w * 4), 0, 0, 0};
+                    uint8_t* dp[4] = {rgba.data(), nullptr, nullptr, nullptr};
+                    int ds[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
+                    sws_scale(rsws, sp, ss, 0, static_cast<int>(crop_h), dp, ds);
+                    sws_freeContext(rsws);
+                }
+            }
+        } else if (needs_upscale) {
+            const auto base = render_project_frame(project, t, proj_w, proj_h, pool, gpu);
+            rgba = gpu.upscale_fsr1(base, proj_w, proj_h, out_w, out_h, 0.25f);
+        } else {
+            rgba = render_project_frame(project, t, out_w, out_h, pool, gpu);
+        }
         av_frame_make_writable(vframe);
         const uint8_t* src_planes[4] = {rgba.data(), nullptr, nullptr, nullptr};
         int src_stride[4] = {static_cast<int>(out_w * 4), 0, 0, 0};

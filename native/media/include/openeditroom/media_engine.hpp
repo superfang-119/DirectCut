@@ -160,6 +160,11 @@ struct ExportOptions {
     std::optional<double> target_lufs;
     /// True-peak brickwall ceiling in dBTP when loudness normalization or mastering is active.
     double true_peak_ceiling_dbtp = -1.0;
+    /// Horizontal/vertical crop focus [0..1] when target aspect differs from project aspect (Reframe).
+    double reframe_x = 0.5;
+    double reframe_y = 0.5;
+    /// Use GPU AMD FidelityFX FSR 1.0 (EASU + RCAS) when upscaling cropped/smaller source frames.
+    bool upscale_fsr1 = true;
     std::function<void(double progress, const std::string& stage)> on_progress;
 };
 

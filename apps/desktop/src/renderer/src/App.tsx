@@ -9,6 +9,7 @@ import {
 } from './components/Icons'
 import { ColorWheel } from './components/ColorWheel'
 import { ExportModal } from './components/ExportModal'
+import { InspectorEffects } from './components/InspectorEffects'
 import { McpAgentsModal } from './components/McpAgentsModal'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import {
@@ -76,6 +77,7 @@ export const App: React.FC = () => {
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null)
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [waveforms, setWaveforms] = useState<Record<string, number[]>>({})
+  const [histogram64, setHistogram64] = useState<number[]>([])
   const [dragHover, setDragHover] = useState(false)
 
   // 200-step value-snapshot Undo/Redo stacks.
@@ -118,6 +120,21 @@ export const App: React.FC = () => {
         if (ctx) {
           const img = new ImageData(new Uint8ClampedArray(frame.rgba), frame.width, frame.height)
           ctx.putImageData(img, 0, 0)
+        }
+        // Compute 64-bin Rec.709 luma histogram directly from rendered GPU frame (zero extra IPC).
+        const bins = new Array<number>(64).fill(0)
+        const d = frame.rgba
+        const stride = 16 // sample every 4th pixel for <0.2ms update
+        let sampled = 0
+        for (let i = 0; i + 3 < d.length; i += stride) {
+          const luma = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255
+          const b = Math.min(63, Math.max(0, Math.floor(luma * 64)))
+          bins[b] += 1
+          sampled += 1
+        }
+        if (sampled > 0) {
+          for (let b = 0; b < 64; b++) bins[b] /= sampled
+          setHistogram64(bins)
         }
       }
     } finally {
@@ -493,6 +510,14 @@ export const App: React.FC = () => {
   const updateSelectedClip = (patch: Partial<Clip>): void => {
     if (!selectedClipId) return
     mutateProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => (c.id === selectedClipId ? { ...c, ...patch } : c))
+    }))
+  }
+
+  const updateSelectedClipLive = (patch: Partial<Clip>): void => {
+    if (!selectedClipId) return
+    liveProject((prev) => ({
       ...prev,
       clips: prev.clips.map((c) => (c.id === selectedClipId ? { ...c, ...patch } : c))
     }))
@@ -952,6 +977,15 @@ export const App: React.FC = () => {
                     <span className="param-val mono">{selectedClip.gainDB.toFixed(1)}dB</span>
                   </div>
                 </div>
+
+                <InspectorEffects
+                  clip={selectedClip}
+                  grade={grade}
+                  histogram64={histogram64}
+                  onUpdateGrade={(patch) => updateSelectedGrade(patch)}
+                  onUpdateClipLive={updateSelectedClipLive}
+                  onCommit={commitLive}
+                />
               </>
             )}
           </div>

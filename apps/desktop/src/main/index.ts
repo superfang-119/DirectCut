@@ -154,7 +154,18 @@ app.whenReady().then(() => {
     async (
       _ev,
       roomJson: string,
-      opts: { format: 'mp4' | 'wav'; codec: 'h264' | 'hevc'; width: number; height: number; rangeOnly: boolean; suggestedName: string }
+      opts: {
+        format: 'mp4' | 'wav'
+        codec: 'h264' | 'hevc'
+        width: number
+        height: number
+        rangeOnly: boolean
+        suggestedName: string
+        targetLufs?: number | null
+        reframeX?: number
+        reframeY?: number
+        upscaleFsr1?: boolean
+      }
     ) => {
       const addon = getNativeAddon()
       if (!addon) return { ok: false, error: 'Native addon not loaded', encoder: '', framesWritten: 0, durationSec: 0 }
@@ -167,16 +178,58 @@ app.whenReady().then(() => {
       if (saveRes.canceled || !saveRes.filePath) {
         return { ok: false, error: 'Canceled', encoder: '', framesWritten: 0, durationSec: 0 }
       }
-      return addon.exportProject(roomJson, {
+      const nativeOpts: Record<string, unknown> = {
         outputPath: saveRes.filePath,
         format: opts.format,
         codec: opts.codec,
         width: opts.width,
         height: opts.height,
-        rangeOnly: opts.rangeOnly
-      })
+        rangeOnly: opts.rangeOnly,
+        upscaleFsr1: opts.upscaleFsr1 ?? true
+      }
+      if (typeof opts.targetLufs === 'number') nativeOpts.targetLufs = opts.targetLufs
+      if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
+      if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
+      return addon.exportProject(roomJson, nativeOpts)
     }
   )
+
+  ipcMain.handle('project:export-fcpxml', async (_ev, roomJson: string, title: string, suggestedName: string) => {
+    const addon = getNativeAddon()
+    if (!addon) return { ok: false, error: 'Native addon not loaded' }
+    const saveRes = await dialog.showSaveDialog({
+      title: 'Export FCPXML 1.10 (Final Cut Pro / DaVinci Resolve)',
+      defaultPath: `${suggestedName}.fcpxml`,
+      filters: [{ name: 'Final Cut Pro XML', extensions: ['fcpxml'] }]
+    })
+    if (saveRes.canceled || !saveRes.filePath) {
+      return { ok: false, error: 'Canceled' }
+    }
+    return addon.exportFcpxml(roomJson, title, saveRes.filePath)
+  })
+
+  ipcMain.handle('color:pick-cube-dialog', async () => {
+    const res = await dialog.showOpenDialog({
+      title: 'Select 3D LUT (.cube)',
+      filters: [{ name: '3D LUT (.cube)', extensions: ['cube'] }],
+      properties: ['openFile']
+    })
+    return res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0]
+  })
+
+  ipcMain.handle('color:histogram64', (_ev, timeSec: number) => {
+    const addon = getNativeAddon()
+    if (!addon) return []
+    return Array.from(addon.computeFrameHistogram64(timeSec))
+  })
+
+  ipcMain.handle('color:builtin-looks', () => {
+    const addon = getNativeAddon()
+    if (!addon) {
+      return ['Warm film', 'Golden hour', 'Film print', 'Teal and orange', 'Pastel', 'Bleach bypass', 'Mono', 'Cool night']
+    }
+    return addon.getBuiltInLooks()
+  })
 
   ipcMain.handle('mcp:status', () => mcpServer?.getStatus() ?? null)
   ipcMain.handle('mcp:set-enabled', (_ev, enabled: boolean) => mcpServer?.setEnabled(enabled) ?? null)

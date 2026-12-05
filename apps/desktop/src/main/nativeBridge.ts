@@ -53,6 +53,14 @@ export interface NativeExportResult {
   encoder: string
   framesWritten: number
   durationSec: number
+  measuredLufs?: number
+  truePeakDbtp?: number
+}
+
+export interface NativeFcpxmlResult {
+  ok: boolean
+  error: string
+  outputPath?: string
 }
 
 export interface NativeMcpDispatchResult {
@@ -87,6 +95,9 @@ interface CoreAddonModule {
   renderThumbnail: (filePath: string, timeSec: number, maxEdge: number) => NativeRenderedFrame | null
   audioControl: (cmd: string, ...args: unknown[]) => NativeAudioSnapshot
   exportProject: (roomJson: string, options: Record<string, unknown>) => NativeExportResult
+  exportFcpxml: (roomJson: string, title: string, outputPath: string) => NativeFcpxmlResult
+  computeFrameHistogram64: (timeSec: number) => Float32Array
+  getBuiltInLooks: () => string[]
   mcpDispatch: (reqJson: string, clientName?: string, draftToken?: string) => NativeMcpDispatchResult
   mcpToolList: () => string
   analyzeMedia: (filePath: string, kind: string) => string

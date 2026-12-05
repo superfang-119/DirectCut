@@ -16,8 +16,24 @@ const api = {
     ipcRenderer.invoke('project:save-dialog', roomJson, suggestedName),
   exportProject: (
     roomJson: string,
-    opts: { format: 'mp4' | 'wav'; codec: 'h264' | 'hevc'; width: number; height: number; rangeOnly: boolean; suggestedName: string }
+    opts: {
+      format: 'mp4' | 'wav'
+      codec: 'h264' | 'hevc'
+      width: number
+      height: number
+      rangeOnly: boolean
+      suggestedName: string
+      targetLufs?: number | null
+      reframeX?: number
+      reframeY?: number
+      upscaleFsr1?: boolean
+    }
   ) => ipcRenderer.invoke('project:export', roomJson, opts),
+  exportFcpxml: (roomJson: string, title: string, suggestedName: string) =>
+    ipcRenderer.invoke('project:export-fcpxml', roomJson, title, suggestedName),
+  openCubeDialog: () => ipcRenderer.invoke('color:pick-cube-dialog'),
+  computeHistogram64: (timeSec: number) => ipcRenderer.invoke('color:histogram64', timeSec),
+  getBuiltInLooks: () => ipcRenderer.invoke('color:builtin-looks'),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
 
   // Phase 2: MCP 44-Tool Platform & Local AI Analysis

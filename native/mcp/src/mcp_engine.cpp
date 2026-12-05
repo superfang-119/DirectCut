@@ -1497,6 +1497,8 @@ nlohmann::json McpEngine::execute_tool_locked(
         if (auto lu = opt_num(args, "loudness")) {
             opts.target_lufs = std::clamp(*lu, -40.0, -5.0);
         }
+        if (auto rx = opt_num(args, "reframe_x")) opts.reframe_x = std::clamp(*rx, 0.0, 1.0);
+        if (auto ry = opt_num(args, "reframe_y")) opts.reframe_y = std::clamp(*ry, 0.0, 1.0);
         if (opts.range_only && (!p.in_point.has_value() || !p.out_point.has_value())) {
             throw ToolError("There's no in/out range; set_in_out sets one.");
         }

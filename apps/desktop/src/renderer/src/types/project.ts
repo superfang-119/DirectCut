@@ -29,10 +29,83 @@ export interface ColorGrade {
   off: boolean
 }
 
+export interface ZoomMove {
+  mode: 'in' | 'out' | 'in_out'
+  from?: number
+  p1: number
+  p2: number
+  p3: number
+  p4: number
+  smooth: boolean
+}
+
+export interface AxisMove {
+  mode: 'in' | 'out' | 'in_out'
+  from: number
+  p1: number
+  p2: number
+  p3: number
+  p4: number
+  smooth: boolean
+}
+
 export interface ClipTransform {
   scale: number
   x: number
   y: number
+  zoom?: ZoomMove
+  xMove?: AxisMove
+  yMove?: AxisMove
+}
+
+export interface SpeedRamp {
+  inFrom: number
+  inTo: number
+  outFrom: number
+  outTo: number
+  startSpeed: number
+  endSpeed: number
+}
+
+export interface HueSatShift {
+  hue: number
+  saturation: number
+  lightness: number
+}
+
+export interface HueSaturation {
+  on: boolean
+  shifts: Record<string, HueSatShift>
+}
+
+export interface LevelsAdjust {
+  on: boolean
+  black: number
+  white: number
+  midtones: number
+}
+
+export interface ClipMask {
+  on: boolean
+  x: number
+  y: number
+  width: number
+  height: number
+  feather: number
+  corners: number
+  shadow: number
+}
+
+export interface ChromaKey {
+  on: boolean
+  blue: boolean
+  threshold: number
+  feather: number
+}
+
+export interface VoiceIsolation {
+  on: boolean
+  amount: number
 }
 
 export interface Transition {
@@ -92,6 +165,12 @@ export interface Clip {
   grade?: ColorGrade
   transform?: ClipTransform
   transitionIn?: Transition
+  ramp?: SpeedRamp
+  hueSaturation?: HueSaturation
+  levels?: LevelsAdjust
+  mask?: ClipMask
+  greenScreen?: ChromaKey
+  voiceIsolation?: VoiceIsolation
 }
 
 export interface Marker {

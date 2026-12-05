@@ -48,6 +48,14 @@ export interface ExportResult {
   encoder: string
   framesWritten: number
   durationSec: number
+  measuredLufs?: number
+  truePeakDbtp?: number
+}
+
+export interface FcpxmlResult {
+  ok: boolean
+  error: string
+  outputPath?: string
 }
 
 export interface McpClientInfo {
@@ -126,8 +134,23 @@ export interface OpenEditroomBridge {
   saveRoomDialog: (roomJson: string, suggestedName: string) => Promise<string | null>
   exportProject: (
     roomJson: string,
-    opts: { format: 'mp4' | 'wav'; codec: 'h264' | 'hevc'; width: number; height: number; rangeOnly: boolean; suggestedName: string }
+    opts: {
+      format: 'mp4' | 'wav'
+      codec: 'h264' | 'hevc'
+      width: number
+      height: number
+      rangeOnly: boolean
+      suggestedName: string
+      targetLufs?: number | null
+      reframeX?: number
+      reframeY?: number
+      upscaleFsr1?: boolean
+    }
   ) => Promise<ExportResult>
+  exportFcpxml: (roomJson: string, title: string, suggestedName: string) => Promise<FcpxmlResult>
+  openCubeDialog: () => Promise<string | null>
+  computeHistogram64: (timeSec: number) => Promise<number[]>
+  getBuiltInLooks: () => Promise<string[]>
   getPathForFile: (file: File) => string
 
   getMcpStatus: () => Promise<McpServerStatus | null>

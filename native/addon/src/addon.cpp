@@ -8,7 +8,9 @@
 
 #include "openeditroom/ai_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
+#include "openeditroom/color_grade.hpp"
 #include "openeditroom/editor_model.hpp"
+#include "openeditroom/fcpxml_exporter.hpp"
 #include "openeditroom/gpu_compositor.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
@@ -236,6 +238,18 @@ Napi::Value ExportProjectNative(const Napi::CallbackInfo& info) {
     if (opts_obj.Has("height") && opts_obj.Get("height").IsNumber()) opts.height = opts_obj.Get("height").As<Napi::Number>().Uint32Value();
     if (opts_obj.Has("fps") && opts_obj.Get("fps").IsNumber())      opts.fps = opts_obj.Get("fps").As<Napi::Number>().DoubleValue();
     if (opts_obj.Has("rangeOnly") && opts_obj.Get("rangeOnly").IsBoolean()) opts.range_only = opts_obj.Get("rangeOnly").As<Napi::Boolean>().Value();
+    if (opts_obj.Has("targetLufs") && opts_obj.Get("targetLufs").IsNumber()) {
+        opts.target_lufs = std::clamp(opts_obj.Get("targetLufs").As<Napi::Number>().DoubleValue(), -40.0, -5.0);
+    }
+    if (opts_obj.Has("reframeX") && opts_obj.Get("reframeX").IsNumber()) {
+        opts.reframe_x = std::clamp(opts_obj.Get("reframeX").As<Napi::Number>().DoubleValue(), 0.0, 1.0);
+    }
+    if (opts_obj.Has("reframeY") && opts_obj.Get("reframeY").IsNumber()) {
+        opts.reframe_y = std::clamp(opts_obj.Get("reframeY").As<Napi::Number>().DoubleValue(), 0.0, 1.0);
+    }
+    if (opts_obj.Has("upscaleFsr1") && opts_obj.Get("upscaleFsr1").IsBoolean()) {
+        opts.upscale_fsr1 = opts_obj.Get("upscaleFsr1").As<Napi::Boolean>().Value();
+    }
 
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -247,7 +261,52 @@ Napi::Value ExportProjectNative(const Napi::CallbackInfo& info) {
     out.Set("encoder", res.video_encoder_used);
     out.Set("framesWritten", static_cast<double>(res.frames_written));
     out.Set("durationSec", res.duration_sec);
+    if (res.measured_lufs.has_value()) out.Set("measuredLufs", *res.measured_lufs);
+    if (res.true_peak_dbtp.has_value()) out.Set("truePeakDbtp", *res.true_peak_dbtp);
     return out;
+}
+
+Napi::Value ExportFcpxmlNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsString() || !info[2].IsString()) {
+        Napi::TypeError::New(env, "Expected (roomJson, title, outputPath)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    Napi::Object out = Napi::Object::New(env);
+    try {
+        const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const std::string title = info[1].As<Napi::String>().Utf8Value();
+        const std::string output_path = info[2].As<Napi::String>().Utf8Value();
+        std::string err;
+        const bool ok = openeditroom::export_fcpxml_1_10(doc.project, title, output_path, &err);
+        out.Set("ok", ok);
+        out.Set("error", err);
+        out.Set("outputPath", output_path);
+    } catch (const std::exception& ex) {
+        out.Set("ok", false);
+        out.Set("error", ex.what());
+    }
+    return out;
+}
+
+Napi::Value ComputeFrameHistogram64(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const double time_sec = (info.Length() >= 1 && info[0].IsNumber()) ? info[0].As<Napi::Number>().DoubleValue() : 0.0;
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto rgba = openeditroom::render_project_frame(st.project, time_sec, 320, 180, st.decoders, st.gpu);
+    const auto bins = openeditroom::compute_histogram_64(rgba.data(), 320, 180);
+    auto arr = Napi::Float32Array::New(env, 64);
+    for (size_t i = 0; i < 64; ++i) arr[i] = bins[i];
+    return arr;
+}
+
+Napi::Value GetBuiltInLooks(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const auto looks = openeditroom::ColorGrade::built_in_looks();
+    auto arr = Napi::Array::New(env, looks.size());
+    for (size_t i = 0; i < looks.size(); ++i) arr.Set(static_cast<uint32_t>(i), Napi::String::New(env, looks[i]));
+    return arr;
 }
 
 Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
@@ -374,6 +433,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("renderThumbnail", Napi::Function::New(env, RenderThumbnail));
     exports.Set("audioControl", Napi::Function::New(env, AudioControl));
     exports.Set("exportProject", Napi::Function::New(env, ExportProjectNative));
+    exports.Set("exportFcpxml", Napi::Function::New(env, ExportFcpxmlNative));
+    exports.Set("computeFrameHistogram64", Napi::Function::New(env, ComputeFrameHistogram64));
+    exports.Set("getBuiltInLooks", Napi::Function::New(env, GetBuiltInLooks));
     exports.Set("mcpDispatch", Napi::Function::New(env, McpDispatch));
     exports.Set("mcpToolList", Napi::Function::New(env, McpToolList));
     exports.Set("analyzeMedia", Napi::Function::New(env, AnalyzeMediaNative));
