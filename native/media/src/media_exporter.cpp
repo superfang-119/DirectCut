@@ -307,14 +307,37 @@ ExportResult export_project(
     const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
     const uint64_t total_frames = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(span * fps)));
 
-    // Prepare AudioMixerCore with decoded assets when audio is included.
+    // Prepare AudioMixerCore + optional BS.1770-4 loudness mastering buffer when audio is included.
     AudioMixerCore mixer;
+    std::vector<float> mastered_audio;
+    const int64_t audio_start_sample = static_cast<int64_t>(std::llround(t_start * AudioMixerCore::kSampleRate));
+    const int64_t audio_total_samples = static_cast<int64_t>(std::llround(span * AudioMixerCore::kSampleRate));
     if (options.include_audio || options.format == ExportFormat::Wav) {
         mixer.set_project(project);
         for (const auto& a : project.assets) {
             if (!a.has_audio && a.kind != MediaKind::Audio) continue;
             auto pcm = decode_audio_48k_stereo(a.playable_path.value_or(a.path), 1800.0);
             if (!pcm.empty()) mixer.register_pcm_asset(a.id, std::move(pcm));
+        }
+
+        // Render full timeline stereo mix for ITU-R BS.1770-4 loudness measurement & optional 4-pass mastering.
+        if (audio_total_samples > 0) {
+            mastered_audio.resize(static_cast<size_t>(audio_total_samples) * 2, 0.0f);
+            constexpr int64_t kMixChunk = 8192;
+            for (int64_t off = 0; off < audio_total_samples; off += kMixChunk) {
+                const size_t n = static_cast<size_t>(std::min<int64_t>(kMixChunk, audio_total_samples - off));
+                mixer.render_block(audio_start_sample + off, mastered_audio.data() + static_cast<size_t>(off) * 2, n);
+            }
+            LoudnessResult lu;
+            if (options.target_lufs.has_value()) {
+                lu = normalize_loudness_lufs(mastered_audio, *options.target_lufs, options.true_peak_ceiling_dbtp);
+            } else {
+                lu = measure_loudness_bs1770(mastered_audio.data(), static_cast<size_t>(audio_total_samples));
+            }
+            if (lu.valid) {
+                res.measured_lufs = lu.lufs;
+                res.true_peak_dbtp = lu.true_peak_dbtp;
+            }
         }
     }
 
@@ -347,17 +370,14 @@ ExportResult export_project(
             return res;
         }
 
-        const int64_t start_sample = static_cast<int64_t>(std::llround(t_start * AudioMixerCore::kSampleRate));
-        const int64_t total_samples = static_cast<int64_t>(std::llround(span * AudioMixerCore::kSampleRate));
         constexpr size_t kChunk = 2048;
-        std::vector<float> fbuf(kChunk * 2);
         AVFrame* af = av_frame_alloc();
         AVPacket* pkt = av_packet_alloc();
         int64_t written = 0;
 
-        while (written < total_samples) {
-            const size_t n = static_cast<size_t>(std::min<int64_t>(kChunk, total_samples - written));
-            mixer.render_block(start_sample + written, fbuf.data(), n);
+        while (written < audio_total_samples) {
+            const size_t n = static_cast<size_t>(std::min<int64_t>(kChunk, audio_total_samples - written));
+            const float* src_ptr = mastered_audio.data() + static_cast<size_t>(written) * 2;
             af->format = AV_SAMPLE_FMT_S32;
             av_channel_layout_copy(&af->ch_layout, &ch);
             af->sample_rate = AudioMixerCore::kSampleRate;
@@ -365,7 +385,7 @@ ExportResult export_project(
             av_frame_get_buffer(af, 0);
             auto* dst = reinterpret_cast<int32_t*>(af->data[0]);
             for (size_t i = 0; i < n * 2; ++i) {
-                const double clamped = std::clamp(static_cast<double>(fbuf[i]), -1.0, 1.0);
+                const double clamped = std::clamp(static_cast<double>(src_ptr[i]), -1.0, 1.0);
                 dst[i] = static_cast<int32_t>(std::llround(clamped * 2147483392.0));
             }
             af->pts = written;
@@ -373,7 +393,7 @@ ExportResult export_project(
             write_packets(fmt, actx, ast, pkt);
             av_frame_unref(af);
             written += static_cast<int64_t>(n);
-            if (options.on_progress) options.on_progress(static_cast<double>(written) / total_samples, "Encoding WAV");
+            if (options.on_progress) options.on_progress(static_cast<double>(written) / audio_total_samples, "Encoding WAV");
         }
         avcodec_send_frame(actx, nullptr);
         write_packets(fmt, actx, ast, pkt);
@@ -499,26 +519,22 @@ ExportResult export_project(
     avcodec_send_frame(vctx, nullptr);
     write_packets(fmt, vctx, vst, pkt);
 
-    // 2. Render & encode AAC audio track.
+    // 2. Render & encode AAC audio track from mastered_audio buffer.
     if (actx && ast && aswr) {
-        const int64_t start_sample = static_cast<int64_t>(std::llround(t_start * AudioMixerCore::kSampleRate));
-        const int64_t total_samples = static_cast<int64_t>(std::llround(span * AudioMixerCore::kSampleRate));
         const int frame_sz = actx->frame_size > 0 ? actx->frame_size : 1024;
-        std::vector<float> fbuf(static_cast<size_t>(frame_sz) * 2);
         AVFrame* aframe = av_frame_alloc();
         AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
         int64_t written = 0;
 
-        while (written < total_samples) {
-            const int n = static_cast<int>(std::min<int64_t>(frame_sz, total_samples - written));
-            std::fill(fbuf.begin(), fbuf.end(), 0.0f);
-            mixer.render_block(start_sample + written, fbuf.data(), static_cast<size_t>(n));
+        while (written < audio_total_samples) {
+            const int n = static_cast<int>(std::min<int64_t>(frame_sz, audio_total_samples - written));
+            const float* src_ptr = mastered_audio.data() + static_cast<size_t>(written) * 2;
             aframe->format = AV_SAMPLE_FMT_FLTP;
             av_channel_layout_copy(&aframe->ch_layout, &ch);
             aframe->sample_rate = AudioMixerCore::kSampleRate;
             aframe->nb_samples = n;
             av_frame_get_buffer(aframe, 0);
-            const uint8_t* in_ptrs[1] = {reinterpret_cast<const uint8_t*>(fbuf.data())};
+            const uint8_t* in_ptrs[1] = {reinterpret_cast<const uint8_t*>(src_ptr)};
             swr_convert(aswr, aframe->extended_data, n, in_ptrs, n);
             aframe->pts = written;
             avcodec_send_frame(actx, aframe);

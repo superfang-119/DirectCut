@@ -91,11 +91,13 @@ void AudioMixerCore::set_project(const Project& project) {
 void AudioMixerCore::register_pcm_asset(const std::string& asset_id, std::vector<float> interleaved_48k_stereo) {
     std::lock_guard<std::mutex> lk(mu_);
     pcm_cache_[asset_id] = std::make_shared<std::vector<float>>(std::move(interleaved_48k_stereo));
+    voice_stems_cache_.erase(asset_id);
 }
 
 void AudioMixerCore::clear_assets() {
     std::lock_guard<std::mutex> lk(mu_);
     pcm_cache_.clear();
+    voice_stems_cache_.clear();
 }
 
 void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, size_t frame_count, AudioMeterSnapshot* meter_out) const {
@@ -115,6 +117,20 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
         const auto& pcm = *pit->second;
         const size_t total_src_frames = pcm.size() / 2;
         if (total_src_frames < 2) continue;
+
+        const bool vi_on = mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
+        std::shared_ptr<VoiceIsolationStems> vi_stems;
+        float vi_bg_gain = 1.0f;
+        if (vi_on) {
+            auto vit = voice_stems_cache_.find(*mc.clip.asset_id);
+            if (vit == voice_stems_cache_.end()) {
+                vi_stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems(pcm));
+                voice_stems_cache_[*mc.clip.asset_id] = vi_stems;
+            } else {
+                vi_stems = vit->second;
+            }
+            vi_bg_gain = static_cast<float>(1.0 - std::clamp(mc.clip.voice_isolation->amount / 100.0, 0.0, 1.0));
+        }
 
         const double base_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
         if (base_gain <= 0.0) continue;
@@ -148,8 +164,18 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
 
             const size_t s0 = static_cast<size_t>(src_pos);
             const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
-            const float l = pcm[s0 * 2] * (1.0f - frac) + pcm[(s0 + 1) * 2] * frac;
-            const float r = pcm[s0 * 2 + 1] * (1.0f - frac) + pcm[(s0 + 1) * 2 + 1] * frac;
+            float l = 0.0f, r = 0.0f;
+            if (vi_stems && vi_stems->voice.size() == pcm.size() && vi_stems->rest.size() == pcm.size()) {
+                const float l0 = vi_stems->voice[s0 * 2] + vi_stems->rest[s0 * 2] * vi_bg_gain;
+                const float l1 = vi_stems->voice[(s0 + 1) * 2] + vi_stems->rest[(s0 + 1) * 2] * vi_bg_gain;
+                const float r0 = vi_stems->voice[s0 * 2 + 1] + vi_stems->rest[s0 * 2 + 1] * vi_bg_gain;
+                const float r1 = vi_stems->voice[(s0 + 1) * 2 + 1] + vi_stems->rest[(s0 + 1) * 2 + 1] * vi_bg_gain;
+                l = l0 * (1.0f - frac) + l1 * frac;
+                r = r0 * (1.0f - frac) + r1 * frac;
+            } else {
+                l = pcm[s0 * 2] * (1.0f - frac) + pcm[(s0 + 1) * 2] * frac;
+                r = pcm[s0 * 2 + 1] * (1.0f - frac) + pcm[(s0 + 1) * 2 + 1] * frac;
+            }
 
             out_interleaved[i * 2]     += static_cast<float>(l * g);
             out_interleaved[i * 2 + 1] += static_cast<float>(r * g);

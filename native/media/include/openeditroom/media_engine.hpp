@@ -156,6 +156,10 @@ struct ExportOptions {
     int audio_bitrate_kbps = 256;
     bool include_audio = true;
     bool range_only = false;
+    /// Optional ITU-R BS.1770-4 loudness target in LUFS (e.g., -14, -16, -23).
+    std::optional<double> target_lufs;
+    /// True-peak brickwall ceiling in dBTP when loudness normalization or mastering is active.
+    double true_peak_ceiling_dbtp = -1.0;
     std::function<void(double progress, const std::string& stage)> on_progress;
 };
 
@@ -165,6 +169,8 @@ struct ExportResult {
     std::string video_encoder_used;
     uint64_t frames_written = 0;
     double duration_sec = 0.0;
+    std::optional<double> measured_lufs;
+    std::optional<double> true_peak_dbtp;
 };
 
 /// Renders a single composited RGBA8 frame of `project` at `time_sec` through WgpuCompositor (WGSL).

@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "openeditroom/audio_mastering.hpp"
 #include "openeditroom/types.hpp"
 
 namespace openeditroom {
@@ -59,6 +60,7 @@ private:
     mutable std::mutex mu_;
     std::vector<MixClip> active_clips_;
     std::unordered_map<std::string, std::shared_ptr<std::vector<float>>> pcm_cache_;
+    mutable std::unordered_map<std::string, std::shared_ptr<VoiceIsolationStems>> voice_stems_cache_;
 };
 
 /// Realtime WASAPI / CoreAudio / PipeWire audio master clock engine powered by miniaudio.

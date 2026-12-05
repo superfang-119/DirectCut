@@ -20,6 +20,7 @@
 
 #include "openeditroom/ai_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
+#include "openeditroom/audio_mastering.hpp"
 #include "openeditroom/color_grade.hpp"
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/gpu_compositor.hpp"
@@ -713,6 +714,84 @@ void test_log_hdr_and_fsr1(WgpuCompositor& gpu) {
           "range=[" + std::to_string(min_v) + "," + std::to_string(max_v) + "] edge_grad=" + std::to_string(int(grad_sum)));
 }
 
+void test_audio_mastering_and_voice_isolation() {
+    constexpr size_t kSR = 48000;
+
+    // 1. ITU-R BS.1770-4 K-weighted loudness & 4x true-peak on 1kHz stereo sine (amplitude 0.5 -> -6.02 dBFS).
+    constexpr size_t kFrames2s = kSR * 2;
+    std::vector<float> sine(kFrames2s * 2, 0.0f);
+    for (size_t i = 0; i < kFrames2s; ++i) {
+        const float v = 0.5f * static_cast<float>(std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / kSR));
+        sine[i * 2] = v;
+        sine[i * 2 + 1] = v;
+    }
+    const auto lu_sine = measure_loudness_bs1770(sine.data(), kFrames2s);
+    // By ITU-R BS.1770-4 calibration, a 0 dBFS stereo 1kHz sine measures 0.00 LUFS;
+    // therefore amplitude 0.5 (-6.0206 dBFS) measures -6.02 LUFS and -6.0206 dBTP.
+    check("AUDIO_MASTER.bs1770_1khz_sine",
+          lu_sine.valid && std::abs(lu_sine.lufs - (-6.02)) < 0.15 && std::abs(lu_sine.true_peak_dbtp - (-6.0206)) < 0.05,
+          "lufs=" + std::to_string(lu_sine.lufs) + " tp=" + std::to_string(lu_sine.true_peak_dbtp));
+
+    // 2. 4-pass iterative loudness normalization to -14.0 LUFS + -1.0 dBTP brickwall limiter on quiet + spiky signal.
+    std::vector<float> spiky(kFrames2s * 2, 0.0f);
+    for (size_t i = 0; i < kFrames2s; ++i) {
+        // Quiet body (~-26 LUFS) with periodic sharp 4-sample bursts near 0.45 amplitude so boosting hits limiter.
+        float v = 0.045f * static_cast<float>(std::sin(2.0 * kPi * 600.0 * static_cast<double>(i) / kSR));
+        if ((i % 12000) < 48) {
+            v += 0.42f * static_cast<float>(std::sin(2.0 * kPi * 3500.0 * static_cast<double>(i) / kSR));
+        }
+        spiky[i * 2] = v;
+        spiky[i * 2 + 1] = v;
+    }
+    const auto lu_norm = normalize_loudness_lufs(spiky, -14.0, -1.0);
+    const auto lu_verify = measure_loudness_bs1770(spiky.data(), spiky.size() / 2);
+    check("AUDIO_MASTER.normalize_minus14_and_limiter",
+          spiky.size() == kFrames2s * 2 && lu_norm.valid && lu_verify.valid &&
+          std::abs(lu_verify.lufs - (-14.0)) <= 0.5 && lu_verify.true_peak_dbtp <= -0.92,
+          "lufs=" + std::to_string(lu_verify.lufs) + " tp=" + std::to_string(lu_verify.true_peak_dbtp));
+
+    // 3. 7-stage Voice Isolation: speech burst (0.6s..1.4s) + constant 55Hz hum + white floor across 2.0s.
+    std::vector<float> noisy(kFrames2s * 2, 0.0f);
+    uint32_t rng = 0x12345678u;
+    auto next_noise = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>(rng >> 8) / 8388608.0f) - 1.0f;
+    };
+    for (size_t i = 0; i < kFrames2s; ++i) {
+        const double t = static_cast<double>(i) / kSR;
+        const float hum = 0.08f * static_cast<float>(std::sin(2.0 * kPi * 55.0 * t));
+        const float hiss = 0.03f * next_noise();
+        float speech = 0.0f;
+        if (t >= 0.60 && t <= 1.40) {
+            speech = 0.22f * static_cast<float>(std::sin(2.0 * kPi * 440.0 * t))
+                   + 0.14f * static_cast<float>(std::sin(2.0 * kPi * 1100.0 * t))
+                   + 0.08f * static_cast<float>(std::sin(2.0 * kPi * 2200.0 * t));
+        }
+        noisy[i * 2] = std::clamp(speech + hum + hiss, -0.95f, 0.95f);
+        noisy[i * 2 + 1] = noisy[i * 2];
+    }
+    const auto stems = build_voice_isolation_stems(noisy);
+    const auto isolated_full = mix_voice_isolation_stems(stems, 100.0);
+
+    auto rms_range = [](const std::vector<float>& buf, size_t a, size_t b) -> double {
+        double sq = 0.0;
+        for (size_t i = a; i < b; ++i) {
+            const double m = 0.5 * (buf[i * 2] + buf[i * 2 + 1]);
+            sq += m * m;
+        }
+        return std::sqrt(sq / std::max<size_t>(1, b - a));
+    };
+    const double in_noise_rms = rms_range(noisy, 2400, 22000);
+    const double out_noise_rms = rms_range(isolated_full, 2400, 22000);
+    const double in_speech_rms = rms_range(noisy, 31000, 64000);
+    const double out_speech_rms = rms_range(isolated_full, 31000, 64000);
+    const double in_snr_db = 20.0 * std::log10((in_speech_rms + 1e-9) / (in_noise_rms + 1e-9));
+    const double out_snr_db = 20.0 * std::log10((out_speech_rms + 1e-9) / (out_noise_rms + 1e-9));
+    check("AUDIO_MASTER.voice_isolation_snr",
+          isolated_full.size() == noisy.size() && out_snr_db > in_snr_db + 6.0 && out_speech_rms > 0.08,
+          "snr_in=" + std::to_string(in_snr_db) + "dB snr_out=" + std::to_string(out_snr_db) + "dB");
+}
+
 void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_mcp";
     std::error_code ec;
@@ -926,7 +1005,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 2) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 3) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -942,6 +1021,7 @@ int main(int argc, char** argv) {
         test_looks_and_cube_lut(gpu);
         test_gpu_effects_pipeline(gpu);
         test_log_hdr_and_fsr1(gpu);
+        test_audio_mastering_and_voice_isolation();
         test_mcp_server_44_tools_and_sandbox(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";

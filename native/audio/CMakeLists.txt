@@ -1,6 +1,7 @@
 add_library(openeditroom_audio STATIC
     src/audio_mixer.cpp
     src/audio_engine.cpp
+    src/audio_mastering.cpp
 )
 
 target_include_directories(openeditroom_audio PUBLIC

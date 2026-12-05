@@ -1494,6 +1494,9 @@ nlohmann::json McpEngine::execute_tool_locked(
         opts.codec = (args.value("codec", "h264") == "hevc") ? ExportCodec::Hevc : ExportCodec::H264;
         opts.include_audio = args.value("include_audio", true);
         opts.range_only = args.value("range_only", false);
+        if (auto lu = opt_num(args, "loudness")) {
+            opts.target_lufs = std::clamp(*lu, -40.0, -5.0);
+        }
         if (opts.range_only && (!p.in_point.has_value() || !p.out_point.has_value())) {
             throw ToolError("There's no in/out range; set_in_out sets one.");
         }
@@ -1545,12 +1548,15 @@ nlohmann::json McpEngine::execute_tool_locked(
         exports_.push_back(rec);
 
         if (!res.ok) throw ToolError("The export failed: " + res.error);
-        return json_content({
+        nlohmann::json out = {
             {"file", rec.output_path},
             {"size", rec.size_label},
             {"status", "done"},
             {"encoder", res.video_encoder_used}
-        });
+        };
+        if (res.measured_lufs.has_value()) out["loudness_lufs"] = std::round(*res.measured_lufs * 100.0) / 100.0;
+        if (res.true_peak_dbtp.has_value()) out["true_peak_dbtp"] = std::round(*res.true_peak_dbtp * 100.0) / 100.0;
+        return json_content(out);
     }
 
     // ---- 33. export_status ----
