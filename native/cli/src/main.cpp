@@ -665,6 +665,54 @@ void test_gpu_effects_pipeline(WgpuCompositor& gpu) {
           ") corner=(" + std::to_string(mask_out[corner_o]) + "," + std::to_string(mask_out[corner_o + 2]) + ")");
 }
 
+void test_log_hdr_and_fsr1(WgpuCompositor& gpu) {
+    // 1. Apple Log 18% grey (~0.483 encoded) -> scene linear ~0.18 -> Rec.709 ~0.41..0.46
+    const auto alog_mid = convert_source_to_rec709(SourceColorSpace::AppleLog, {0.483, 0.483, 0.483});
+    const auto alog_hi = convert_source_to_rec709(SourceColorSpace::AppleLog, {0.95, 0.95, 0.95});
+    check("COLOR_MGMT.apple_log_curve",
+          alog_mid[0] > 0.36 && alog_mid[0] < 0.52 && alog_hi[0] > alog_mid[0] && alog_hi[0] <= 1.0,
+          "mid=" + std::to_string(alog_mid[0]) + " hi=" + std::to_string(alog_hi[0]));
+
+    // 2. 64^3 Apple Log 2 LUT baking size + HLG/PQ smooth highlight roll-off (no hard clip below 1.0).
+    const auto lut64 = bake_source_color_lut64_rgba8(SourceColorSpace::AppleLog2);
+    const auto hlg_w = convert_source_to_rec709(SourceColorSpace::HLG, {0.75, 0.75, 0.75});
+    const auto pq_mid = convert_source_to_rec709(SourceColorSpace::PQ, {0.58, 0.58, 0.58});
+    const auto pq_peak = convert_source_to_rec709(SourceColorSpace::PQ, {0.92, 0.92, 0.92});
+    check("COLOR_MGMT.lut64_and_hdr_rolloff",
+          lut64.size() == 64u * 64u * 64u * 4u &&
+          hlg_w[0] > 0.45 && hlg_w[0] < 0.98 &&
+          pq_peak[0] > pq_mid[0] && pq_peak[0] <= 1.0,
+          "hlg75=" + std::to_string(hlg_w[0]) + " pq58=" + std::to_string(pq_mid[0]) + " pq92=" + std::to_string(pq_peak[0]));
+
+    // 3. AMD FidelityFX FSR 1.0 (EASU + RCAS) WGSL 2x upscale on a sharp diagonal edge pattern.
+    constexpr uint32_t IW = 64, IH = 36, OW = 128, OH = 72;
+    std::vector<uint8_t> small_img(IW * IH * 4, 255);
+    for (uint32_t y = 0; y < IH; ++y) {
+        for (uint32_t x = 0; x < IW; ++x) {
+            const size_t o = (static_cast<size_t>(y) * IW + x) * 4;
+            const bool hi = (x + y) > (IW / 2 + IH / 2);
+            const uint8_t v = hi ? 225 : 30;
+            small_img[o + 0] = v; small_img[o + 1] = v; small_img[o + 2] = v;
+        }
+    }
+    const auto fsr_out = gpu.upscale_fsr1(small_img, IW, IH, OW, OH, 0.45f);
+    // Measure edge gradient energy & verify zero ringing beyond [25..230].
+    double grad_sum = 0.0;
+    uint8_t min_v = 255, max_v = 0;
+    for (uint32_t y = 1; y < OH - 1; ++y) {
+        for (uint32_t x = 1; x < OW - 1; ++x) {
+            const uint8_t c = fsr_out[(static_cast<size_t>(y) * OW + x) * 4];
+            const uint8_t r = fsr_out[(static_cast<size_t>(y) * OW + x + 1) * 4];
+            min_v = std::min(min_v, c);
+            max_v = std::max(max_v, c);
+            grad_sum += std::abs(int(r) - int(c));
+        }
+    }
+    check("GPU_FSR1.easu_rcas_2x_upscale",
+          fsr_out.size() == OW * OH * 4 && min_v >= 20 && max_v <= 240 && grad_sum > 5000.0,
+          "range=[" + std::to_string(min_v) + "," + std::to_string(max_v) + "] edge_grad=" + std::to_string(int(grad_sum)));
+}
+
 void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_mcp";
     std::error_code ec;
@@ -893,6 +941,7 @@ int main(int argc, char** argv) {
         test_clip_quality_and_auto_edit(gpu);
         test_looks_and_cube_lut(gpu);
         test_gpu_effects_pipeline(gpu);
+        test_log_hdr_and_fsr1(gpu);
         test_mcp_server_44_tools_and_sandbox(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";

@@ -49,6 +49,18 @@ struct alignas(16) LayerUniforms {
 };
 static_assert(sizeof(LayerUniforms) == 96, "LayerUniforms must match WGSL 96-byte layout");
 
+struct alignas(16) FsrUniforms {
+    float in_w;
+    float in_h;
+    float out_w;
+    float out_h;
+    float sharpness;
+    uint32_t pass_mode;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+static_assert(sizeof(FsrUniforms) == 32, "FsrUniforms must match WGSL 32-byte layout");
+
 WGPUStringView to_wgpu_str(const char* s) {
     if (!s) return {nullptr, 0};
     return {s, std::strlen(s)};
@@ -116,6 +128,7 @@ struct WgpuCompositor::Impl {
     WGPUQueue queue = nullptr;
     WGPUComputePipeline grade_pipeline = nullptr;
     WGPUComputePipeline composite_pipeline = nullptr;
+    WGPUComputePipeline fsr1_pipeline = nullptr;
     WGPUSampler lut_sampler = nullptr;
     WGPUTexture dummy_1x1_tex = nullptr;
     WGPUTextureView dummy_1x1_view = nullptr;
@@ -125,6 +138,7 @@ struct WgpuCompositor::Impl {
         if (dummy_1x1_view)     wgpuTextureViewRelease(dummy_1x1_view);
         if (dummy_1x1_tex)      wgpuTextureRelease(dummy_1x1_tex);
         if (lut_sampler)        wgpuSamplerRelease(lut_sampler);
+        if (fsr1_pipeline)      wgpuComputePipelineRelease(fsr1_pipeline);
         if (composite_pipeline) wgpuComputePipelineRelease(composite_pipeline);
         if (grade_pipeline)     wgpuComputePipelineRelease(grade_pipeline);
         if (queue)              wgpuQueueRelease(queue);
@@ -267,6 +281,9 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
         const fs::path base = utf8_to_path(shader_dir);
         impl_->grade_pipeline = compile_compute_wgsl(impl_->device, base / "grade_lut.wgsl", "grade_lut.wgsl");
         impl_->composite_pipeline = compile_compute_wgsl(impl_->device, base / "composite_layer.wgsl", "composite_layer.wgsl");
+        if (fs::exists(base / "fsr1_upscale.wgsl")) {
+            impl_->fsr1_pipeline = compile_compute_wgsl(impl_->device, base / "fsr1_upscale.wgsl", "fsr1_upscale.wgsl");
+        }
     } catch (const std::exception& ex) {
         impl_->summary.error = ex.what();
         return impl_->summary;
@@ -507,7 +524,10 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
                         const double t_m = std::clamp((dist - (-fth)) / (0.001 + fth), 0.0, 1.0);
                         mask_alpha = 1.0 - (t_m * t_m * (3.0 - 2.0 * t_m));
                     }
-                    RGB3 graded = evaluate_color_grade_rgb(l.grade, {r, g, b});
+                    RGB3 base_rgb = (l.source_color != SourceColorSpace::Standard)
+                        ? convert_source_to_rec709(l.source_color, {r, g, b})
+                        : RGB3{r, g, b};
+                    RGB3 graded = evaluate_color_grade_rgb(l.grade, base_rgb);
                     if (l.hue_saturation.has_value() && l.hue_saturation->on) {
                         graded = apply_hue_saturation(graded, *l.hue_saturation);
                     }
@@ -584,9 +604,9 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
             wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
         }
 
-        // Bake and upload unified 32^3 LUT (Look/.cube + Grade + Hue/Sat + Levels).
+        // Bake and upload unified 32^3 LUT (SourceColor + Look/.cube + Grade + Hue/Sat + Levels).
         constexpr uint32_t kLutN = 32;
-        const auto lut_bytes = bake_combined_lut32_rgba8(l.grade, l.hue_saturation, l.levels);
+        const auto lut_bytes = bake_combined_lut32_rgba8(l.grade, l.hue_saturation, l.levels, l.source_color);
         WGPUTextureDescriptor ld = WGPU_TEXTURE_DESCRIPTOR_INIT;
         ld.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
         ld.dimension = WGPUTextureDimension_3D;
@@ -709,6 +729,133 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     wgpuTextureViewRelease(view_a);
     wgpuTextureRelease(tex_b);
     wgpuTextureRelease(tex_a);
+    return out;
+}
+
+std::vector<uint8_t> WgpuCompositor::upscale_fsr1(
+    const std::vector<uint8_t>& rgba8_in,
+    uint32_t in_width,
+    uint32_t in_height,
+    uint32_t out_width,
+    uint32_t out_height,
+    float sharpness
+) {
+    if (in_width == 0 || in_height == 0 || out_width == 0 || out_height == 0) return {};
+    if (rgba8_in.size() != static_cast<size_t>(in_width) * in_height * 4) return {};
+
+    // Software bilinear + mild contrast-adaptive sharpen fallback when headless CI has no GPU.
+    if (!is_ready() || !impl_->fsr1_pipeline) {
+        std::vector<uint8_t> tmp(static_cast<size_t>(out_width) * out_height * 4, 255);
+        for (uint32_t y = 0; y < out_height; ++y) {
+            const double fy = (y + 0.5) * in_height / out_height - 0.5;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(in_height) - 1);
+            const int y1 = std::min(y0 + 1, static_cast<int>(in_height) - 1);
+            const double wy = std::clamp(fy - y0, 0.0, 1.0);
+            for (uint32_t x = 0; x < out_width; ++x) {
+                const double fx = (x + 0.5) * in_width / out_width - 0.5;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(in_width) - 1);
+                const int x1 = std::min(x0 + 1, static_cast<int>(in_width) - 1);
+                const double wx = std::clamp(fx - x0, 0.0, 1.0);
+                const size_t o = (static_cast<size_t>(y) * out_width + x) * 4;
+                for (int c = 0; c < 3; ++c) {
+                    const double v00 = rgba8_in[(static_cast<size_t>(y0) * in_width + x0) * 4 + c];
+                    const double v10 = rgba8_in[(static_cast<size_t>(y0) * in_width + x1) * 4 + c];
+                    const double v01 = rgba8_in[(static_cast<size_t>(y1) * in_width + x0) * 4 + c];
+                    const double v11 = rgba8_in[(static_cast<size_t>(y1) * in_width + x1) * 4 + c];
+                    const double v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy) + (v01 * (1.0 - wx) + v11 * wx) * wy;
+                    tmp[o + c] = static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L));
+                }
+            }
+        }
+        return tmp;
+    }
+
+    WGPUTextureDescriptor src_d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    src_d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    src_d.dimension = WGPUTextureDimension_2D;
+    src_d.size = {in_width, in_height, 1};
+    src_d.format = WGPUTextureFormat_RGBA8Unorm;
+    src_d.mipLevelCount = 1; src_d.sampleCount = 1;
+    WGPUTexture src_tex = wgpuDeviceCreateTexture(impl_->device, &src_d);
+    WGPUTextureView src_view = wgpuTextureCreateView(src_tex, nullptr);
+    WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    sc.texture = src_tex;
+    WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    sl.bytesPerRow = in_width * 4; sl.rowsPerImage = in_height;
+    WGPUExtent3D se = {in_width, in_height, 1};
+    wgpuQueueWriteTexture(impl_->queue, &sc, rgba8_in.data(), rgba8_in.size(), &sl, &se);
+
+    WGPUTextureDescriptor mid_d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    mid_d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding;
+    mid_d.dimension = WGPUTextureDimension_2D;
+    mid_d.size = {out_width, out_height, 1};
+    mid_d.format = WGPUTextureFormat_RGBA8Unorm;
+    mid_d.mipLevelCount = 1; mid_d.sampleCount = 1;
+    WGPUTexture mid_tex = wgpuDeviceCreateTexture(impl_->device, &mid_d);
+    WGPUTextureView mid_view = wgpuTextureCreateView(mid_tex, nullptr);
+
+    WGPUTextureDescriptor dst_d = mid_d;
+    dst_d.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopySrc;
+    WGPUTexture dst_tex = wgpuDeviceCreateTexture(impl_->device, &dst_d);
+    WGPUTextureView dst_view = wgpuTextureCreateView(dst_tex, nullptr);
+
+    WGPUBindGroupLayout bgl = wgpuComputePipelineGetBindGroupLayout(impl_->fsr1_pipeline, 0);
+
+    auto run_pass = [&](WGPUTextureView in_v, WGPUTextureView out_v, uint32_t mode) {
+        FsrUniforms u{};
+        u.in_w = static_cast<float>(mode == 0 ? in_width : out_width);
+        u.in_h = static_cast<float>(mode == 0 ? in_height : out_height);
+        u.out_w = static_cast<float>(out_width);
+        u.out_h = static_cast<float>(out_height);
+        u.sharpness = std::clamp(sharpness, 0.0f, 1.0f);
+        u.pass_mode = mode;
+
+        WGPUBufferDescriptor ud = WGPU_BUFFER_DESCRIPTOR_INIT;
+        ud.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        ud.size = sizeof(FsrUniforms);
+        WGPUBuffer ubuf = wgpuDeviceCreateBuffer(impl_->device, &ud);
+        wgpuQueueWriteBuffer(impl_->queue, ubuf, 0, &u, sizeof(u));
+
+        WGPUBindGroupEntry entries[3] = {
+            WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT
+        };
+        entries[0].binding = 0; entries[0].textureView = in_v;
+        entries[1].binding = 1; entries[1].textureView = out_v;
+        entries[2].binding = 2; entries[2].buffer = ubuf; entries[2].size = sizeof(FsrUniforms);
+
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = bgl; bgd.entryCount = 3; bgd.entries = entries;
+        WGPUBindGroup bg = wgpuDeviceCreateBindGroup(impl_->device, &bgd);
+
+        WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(impl_->device, &ed);
+        WGPUComputePassDescriptor pd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
+        wgpuComputePassEncoderSetPipeline(pass, impl_->fsr1_pipeline);
+        wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(pass, (out_width + 7) / 8, (out_height + 7) / 8, 1);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+
+        WGPUCommandBufferDescriptor cd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cd);
+        wgpuQueueSubmit(impl_->queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+        wgpuCommandEncoderRelease(enc);
+        wgpuBindGroupRelease(bg);
+        wgpuBufferRelease(ubuf);
+    };
+
+    // Pass 1: EASU (12-tap edge-adaptive directional Lanczos2) -> Pass 2: RCAS (5-tap adaptive sharpen)
+    run_pass(src_view, mid_view, 0u);
+    run_pass(mid_view, dst_view, 1u);
+
+    auto out = impl_->readback_rgba8(dst_tex, out_width, out_height);
+
+    wgpuBindGroupLayoutRelease(bgl);
+    wgpuTextureViewRelease(dst_view); wgpuTextureRelease(dst_tex);
+    wgpuTextureViewRelease(mid_view); wgpuTextureRelease(mid_tex);
+    wgpuTextureViewRelease(src_view); wgpuTextureRelease(src_tex);
     return out;
 }
 

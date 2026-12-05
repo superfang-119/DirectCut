@@ -479,15 +479,182 @@ RGB3 apply_levels(const RGB3& rgb, const LevelsAdjust& lv) {
     return {adj(rgb[0]), adj(rgb[1]), adj(rgb[2])};
 }
 
+// ============================================================================
+// Phase 3.3: 64^3 Apple Log / Apple Log 2 / HLG / PQ Color Management
+// ============================================================================
+
+namespace {
+
+using Mat3 = std::array<std::array<double, 3>, 3>;
+
+Mat3 mat3_mul(const Mat3& a, const Mat3& b) {
+    Mat3 r{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    return r;
+}
+
+Mat3 mat3_inv(const Mat3& m) {
+    const double a = m[0][0], b = m[0][1], c = m[0][2];
+    const double d = m[1][0], e = m[1][1], f = m[1][2];
+    const double g = m[2][0], h = m[2][1], i = m[2][2];
+    const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    return {{
+        {(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det},
+        {(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det},
+        {(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det}
+    }};
+}
+
+Mat3 primaries_to_xyz(const std::array<std::pair<double, double>, 3>& p) {
+    constexpr double wx = 0.3127, wy = 0.3290; // D65
+    Mat3 m{};
+    for (int col = 0; col < 3; ++col) {
+        m[0][col] = p[col].first / p[col].second;
+        m[1][col] = 1.0;
+        m[2][col] = (1.0 - p[col].first - p[col].second) / p[col].second;
+    }
+    const std::array<double, 3> w = {wx / wy, 1.0, (1.0 - wx - wy) / wy};
+    const Mat3 inv = mat3_inv(m);
+    std::array<double, 3> s{};
+    for (int r = 0; r < 3; ++r) s[r] = inv[r][0] * w[0] + inv[r][1] * w[1] + inv[r][2] * w[2];
+    Mat3 out{};
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            out[r][c] = m[r][c] * s[c];
+    return out;
+}
+
+Mat3 make_gamut_matrix(const std::array<std::pair<double, double>, 3>& from_p,
+                       const std::array<std::pair<double, double>, 3>& to_p) {
+    return mat3_mul(mat3_inv(primaries_to_xyz(to_p)), primaries_to_xyz(from_p));
+}
+
+const Mat3& rec2020_to_709_matrix() {
+    static const Mat3 m = make_gamut_matrix(
+        {{{0.708, 0.292}, {0.170, 0.797}, {0.131, 0.046}}},
+        {{{0.640, 0.330}, {0.300, 0.600}, {0.150, 0.060}}}
+    );
+    return m;
+}
+
+const Mat3& apple_wide_to_709_matrix() {
+    static const Mat3 m = make_gamut_matrix(
+        {{{0.725, 0.301}, {0.221, 0.814}, {0.068, -0.076}}},
+        {{{0.640, 0.330}, {0.300, 0.600}, {0.150, 0.060}}}
+    );
+    return m;
+}
+
+double decode_transfer(SourceColorSpace space, double v) {
+    v = clamp01(v);
+    switch (space) {
+        case SourceColorSpace::Standard:
+            return v;
+        case SourceColorSpace::HLG: {
+            constexpr double a = 0.17883277, b = 0.28466892, c = 0.55991073;
+            const double e = (v <= 0.5) ? (v * v / 3.0) : ((std::exp((v - c) / a) + b) / 12.0);
+            return e / 0.2647;
+        }
+        case SourceColorSpace::PQ: {
+            constexpr double m1 = 0.1593017578125, m2 = 78.84375;
+            constexpr double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+            const double p = std::pow(v, 1.0 / m2);
+            const double y = std::pow(std::max(0.0, p - c1) / std::max(1e-9, c2 - c3 * p), 1.0 / m1);
+            return y * (10000.0 / 203.0);
+        }
+        case SourceColorSpace::AppleLog:
+        case SourceColorSpace::AppleLog2: {
+            constexpr double R0 = -0.05641088, Rt = 0.01, c = 47.28711236;
+            constexpr double b = 0.00964052, g = 0.08550479, be = 0.69336945;
+            const double Pt = c * (Rt - R0) * (Rt - R0);
+            if (v >= Pt) return std::pow(2.0, (v - be) / g) - b;
+            if (v > 0.0) return std::sqrt(v / c) + R0;
+            return R0;
+        }
+    }
+    return v;
+}
+
+double encode_rec709_oetf(double x) {
+    const double v = clamp01(x);
+    return (v < 0.018) ? (4.5 * v) : (1.099 * std::pow(v, 0.45) - 0.099);
+}
+
+} // namespace
+
+RGB3 convert_source_to_rec709(SourceColorSpace space, const RGB3& rgb) {
+    if (space == SourceColorSpace::Standard) return clamp_rgb(rgb);
+    const RGB3 lin = {
+        decode_transfer(space, rgb[0]),
+        decode_transfer(space, rgb[1]),
+        decode_transfer(space, rgb[2])
+    };
+    const Mat3& m = (space == SourceColorSpace::AppleLog2) ? apple_wide_to_709_matrix() : rec2020_to_709_matrix();
+    RGB3 c = {
+        std::max(0.0, m[0][0] * lin[0] + m[0][1] * lin[1] + m[0][2] * lin[2]),
+        std::max(0.0, m[1][0] * lin[0] + m[1][1] * lin[1] + m[1][2] * lin[2]),
+        std::max(0.0, m[2][0] * lin[0] + m[2][1] * lin[1] + m[2][2] * lin[2])
+    };
+
+    const bool is_hdr = (space == SourceColorSpace::HLG || space == SourceColorSpace::PQ);
+    if (is_hdr) {
+        const double y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        if (y > 1e-6) {
+            constexpr double hdr_gain = 0.317, hdr_power = 0.88, hdr_lift = 0.0143, hdr_sat = 0.88;
+            const double target = hdr_gain * std::pow(y, hdr_power) + hdr_lift * std::min(1.0, y / 0.02);
+            const double scale = target / y;
+            c[0] *= scale; c[1] *= scale; c[2] *= scale;
+            const double g = y * scale;
+            c[0] = g + (c[0] - g) * hdr_sat;
+            c[1] = g + (c[1] - g) * hdr_sat;
+            c[2] = g + (c[2] - g) * hdr_sat;
+        }
+    }
+
+    const double k = is_hdr ? 0.85 : 0.90;
+    const double peak = std::max({c[0], c[1], c[2]});
+    if (peak > k) {
+        const double eased = k + (1.0 - k) * (1.0 - std::exp(-(peak - k) / (1.0 - k)));
+        const double s = eased / peak;
+        c[0] *= s; c[1] *= s; c[2] *= s;
+    }
+    return {encode_rec709_oetf(c[0]), encode_rec709_oetf(c[1]), encode_rec709_oetf(c[2])};
+}
+
+std::vector<uint8_t> bake_source_color_lut64_rgba8(SourceColorSpace space) {
+    constexpr int N = 64;
+    std::vector<uint8_t> cube(static_cast<size_t>(N) * N * N * 4);
+    size_t idx = 0;
+    for (int bi = 0; bi < N; ++bi) {
+        const double bf = static_cast<double>(bi) / (N - 1);
+        for (int gi = 0; gi < N; ++gi) {
+            const double gf = static_cast<double>(gi) / (N - 1);
+            for (int ri = 0; ri < N; ++ri) {
+                const double rf = static_cast<double>(ri) / (N - 1);
+                const RGB3 out = convert_source_to_rec709(space, {rf, gf, bf});
+                cube[idx++] = static_cast<uint8_t>(std::lround(clamp01(out[0]) * 255.0));
+                cube[idx++] = static_cast<uint8_t>(std::lround(clamp01(out[1]) * 255.0));
+                cube[idx++] = static_cast<uint8_t>(std::lround(clamp01(out[2]) * 255.0));
+                cube[idx++] = 255;
+            }
+        }
+    }
+    return cube;
+}
+
 std::vector<uint8_t> bake_combined_lut32_rgba8(
     const ColorGrade& grade,
     const std::optional<HueSaturation>& hue_sat,
-    const std::optional<LevelsAdjust>& levels
+    const std::optional<LevelsAdjust>& levels,
+    SourceColorSpace source_space
 ) {
+    const bool has_src = (source_space != SourceColorSpace::Standard);
     const bool has_hs = hue_sat.has_value() && hue_sat->on && !hue_sat->shifts.empty();
     const bool has_lv = levels.has_value() && levels->on &&
         (levels->black > 0.01 || levels->white < 254.99 || std::abs(levels->midtones - 0.5) > 1e-4);
-    if (!has_hs && !has_lv) return bake_grade_lut32_rgba8(grade);
+    if (!has_src && !has_hs && !has_lv) return bake_grade_lut32_rgba8(grade);
 
     constexpr int N = 32;
     std::vector<uint8_t> data(static_cast<size_t>(N) * N * N * 4);
@@ -503,7 +670,7 @@ std::vector<uint8_t> bake_combined_lut32_rgba8(
             const double gf = static_cast<double>(gi) / (N - 1);
             for (int ri = 0; ri < N; ++ri) {
                 const double rf = static_cast<double>(ri) / (N - 1);
-                RGB3 c = {rf, gf, bf};
+                RGB3 c = has_src ? convert_source_to_rec709(source_space, {rf, gf, bf}) : RGB3{rf, gf, bf};
                 if (!grade.off) {
                     if (is_builtin) {
                         if (auto looked = apply_built_in_look(*grade.look, c)) {

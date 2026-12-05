@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "openeditroom/color_grade.hpp"
 #include "openeditroom/types.hpp"
 
 namespace openeditroom {
@@ -33,6 +34,7 @@ struct CompositeLayer {
     double wipe_progress = 1.0; // smoothstep progress 0...1
 
     ColorGrade grade; // identity if untouched
+    SourceColorSpace source_color = SourceColorSpace::Standard;
     std::optional<HueSaturation> hue_saturation;
     std::optional<LevelsAdjust> levels;
     std::optional<ChromaKey> green_screen;
@@ -68,6 +70,16 @@ public:
         const std::vector<CompositeLayer>& layers,
         uint32_t out_width,
         uint32_t out_height
+    );
+
+    /// Upscales RGBA8 image using cross-platform AMD FidelityFX FSR 1.0 (EASU + RCAS) WGSL compute shader.
+    std::vector<uint8_t> upscale_fsr1(
+        const std::vector<uint8_t>& rgba8_in,
+        uint32_t in_width,
+        uint32_t in_height,
+        uint32_t out_width,
+        uint32_t out_height,
+        float sharpness = 0.35f
     );
 
 private:

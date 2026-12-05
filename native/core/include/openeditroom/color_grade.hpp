@@ -43,11 +43,27 @@ RGB3 apply_hue_saturation(const RGB3& rgb, const HueSaturation& hs);
 /// Black/White/Midtones Levels adjustment.
 RGB3 apply_levels(const RGB3& rgb, const LevelsAdjust& lv);
 
-/// Unified 32^3 LUT baker combining ColorGrade + optional HueSaturation + optional LevelsAdjust (single GPU pass).
+/// Source color encoding detected from footage metadata (matching Editroom SourceColor.swift).
+enum class SourceColorSpace {
+    Standard,   // Rec.709 / sRGB
+    HLG,        // BT.2100 HLG (iPhone HDR / Dolby Vision 8.4)
+    PQ,         // SMPTE ST.2084 HDR10
+    AppleLog,   // iPhone 15/16 Pro Apple Log (Rec.2020 primaries)
+    AppleLog2   // iPhone 17 Pro Apple Log 2 (Apple Wide Gamut primaries)
+};
+
+/// Converts an encoded pixel in `space` into Rec.709 [0..1] with smooth highlight roll-off.
+RGB3 convert_source_to_rec709(SourceColorSpace space, const RGB3& rgb);
+
+/// Bakes a 64x64x64 RGBA8 3D LUT for Apple Log / Apple Log 2 / HLG / PQ -> Rec.709 restoration.
+std::vector<uint8_t> bake_source_color_lut64_rgba8(SourceColorSpace space);
+
+/// Unified 32^3 LUT baker combining optional SourceColorSpace -> ColorGrade -> HueSaturation -> Levels.
 std::vector<uint8_t> bake_combined_lut32_rgba8(
     const ColorGrade& grade,
     const std::optional<HueSaturation>& hue_sat,
-    const std::optional<LevelsAdjust>& levels
+    const std::optional<LevelsAdjust>& levels,
+    SourceColorSpace source_space = SourceColorSpace::Standard
 );
 
 /// Evaluates green/blue screen chroma key with spill suppression, returning {r, g, b, alpha}.
