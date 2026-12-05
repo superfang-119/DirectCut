@@ -9,7 +9,7 @@ function createWindow(): BrowserWindow {
     height: 940,
     minWidth: 1080,
     minHeight: 680,
-    show: false,
+    show: true,
     backgroundColor: '#0A0A0A',
     titleBarStyle: 'hidden',
     titleBarOverlay:
@@ -24,17 +24,35 @@ function createWindow(): BrowserWindow {
   })
 
   mainWindow.on('ready-to-show', () => {
+    console.log('[OpenEditroom] ready-to-show')
     mainWindow.show()
+    mainWindow.focus()
+  })
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    console.log('[OpenEditroom] did-finish-load:', mainWindow.webContents.getURL())
+  })
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    console.error('[OpenEditroom] did-fail-load:', code, desc, url)
+  })
+  mainWindow.webContents.on('console-message', (details) => {
+    if (details.level === 'error' || details.level === 'warning') {
+      console.error('[Renderer]', details.message)
+    }
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
-    void mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+    const devUrl = process.env['ELECTRON_RENDERER_URL'].replace('://localhost:', '://127.0.0.1:')
+    console.log('[OpenEditroom] loading dev URL:', devUrl)
+    void mainWindow.loadURL(devUrl)
   } else {
     void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
 
   return mainWindow
 }
+
+app.commandLine.appendSwitch('proxy-bypass-list', '127.0.0.1;localhost;::1')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null)
