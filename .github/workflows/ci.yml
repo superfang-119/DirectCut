@@ -22,7 +22,7 @@ jobs:
           cmake -S native -B native/build -A x64 -DOPENEDITROOM_BUILD_ADDON=OFF
           cmake --build native/build --config Release --parallel
 
-      - name: Run Phase 1 Headless Self-Test (31 checks; CPU fallback if headless runner lacks GPU)
+      - name: Run Phase 0-3 Headless Self-Test (84 checks; CPU fallback if headless runner lacks GPU)
         shell: pwsh
         run: .\native\build\cli\Release\openeditroom-cli.exe --selftest --allow-no-gpu
 
