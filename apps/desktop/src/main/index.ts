@@ -1,23 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
-import { execFile } from 'child_process'
-import { existsSync, readFileSync } from 'fs'
-import { join, resolve } from 'path'
-import { promisify } from 'util'
-
-const execFileAsync = promisify(execFile)
-
-function findNativeCli(): string | null {
-  const exeName = process.platform === 'win32' ? 'openeditroom-cli.exe' : 'openeditroom-cli'
-  const candidates = [
-    resolve(app.getAppPath(), '..', '..', 'native', 'build', 'cli', 'Release', exeName),
-    resolve(app.getAppPath(), '..', '..', 'native', 'build', 'cli', exeName),
-    resolve(process.resourcesPath, 'native', exeName)
-  ]
-  for (const p of candidates) {
-    if (existsSync(p)) return p
-  }
-  return null
-}
+import { readFileSync, writeFileSync } from 'fs'
+import { join } from 'path'
+import { getEngineStatus, getNativeAddon } from './nativeBridge'
 
 function createWindow(): BrowserWindow {
   const mainWindow = new BrowserWindow({
@@ -28,9 +12,10 @@ function createWindow(): BrowserWindow {
     show: false,
     backgroundColor: '#0A0A0A',
     titleBarStyle: 'hidden',
-    titleBarOverlay: process.platform === 'win32'
-      ? { color: '#111111', symbolColor: '#9A9A96', height: 40 }
-      : undefined,
+    titleBarOverlay:
+      process.platform === 'win32'
+        ? { color: '#111111', symbolColor: '#9A9A96', height: 40 }
+        : undefined,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false,
@@ -52,33 +37,65 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
-  // Clean chrome without OS menu clutter (matching Editroom).
   Menu.setApplicationMenu(null)
 
-  ipcMain.handle('native:probe', async () => {
-    const cli = findNativeCli()
-    if (!cli) {
-      return { ok: false, version: 'not built', gpu: 'Run pnpm build:native', passed: 0 }
+  ipcMain.handle('engine:status', () => getEngineStatus())
+
+  ipcMain.handle('media:import-dialog', async () => {
+    const res = await dialog.showOpenDialog({
+      title: 'Import Media',
+      filters: [
+        {
+          name: 'Media Files',
+          extensions: [
+            'mp4', 'mov', 'mkv', 'webm', 'avi', 'mxf', 'ts', 'mts', 'm2ts',
+            'wav', 'mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus',
+            'png', 'jpg', 'jpeg', 'webp'
+          ]
+        }
+      ],
+      properties: ['openFile', 'multiSelections']
+    })
+    return res.canceled ? [] : res.filePaths
+  })
+
+  ipcMain.handle('media:probe', (_ev, filePath: string) => {
+    const addon = getNativeAddon()
+    if (!addon) return { ok: false, error: 'Native addon not loaded' }
+    const res = addon.probeMedia(filePath)
+    return {
+      ...res,
+      waveformRms: res.waveformRms ? Array.from(res.waveformRms) : []
     }
-    try {
-      const { stdout: verOut } = await execFileAsync(cli, ['--version'])
-      const { stderr: testOut } = await execFileAsync(cli, ['--selftest', '--allow-no-gpu'])
-      const gpuMatch = testOut.match(/WGPU_WGSL\.init - (.+)/)
-      const sumMatch = testOut.match(/Summary: (\d+) passed, (\d+) failed/)
-      return {
-        ok: testOut.includes('SELFTEST OK'),
-        version: verOut.trim(),
-        gpu: gpuMatch ? gpuMatch[1].trim() : 'No GPU adapter',
-        passed: sumMatch ? Number(sumMatch[1]) : 0
-      }
-    } catch (err) {
-      return {
-        ok: false,
-        version: 'error',
-        gpu: err instanceof Error ? err.message : String(err),
-        passed: 0
-      }
+  })
+
+  ipcMain.handle('media:thumbnail', (_ev, filePath: string, timeSec: number, maxEdge: number) => {
+    const addon = getNativeAddon()
+    if (!addon) return null
+    const thumb = addon.renderThumbnail(filePath, timeSec, maxEdge)
+    if (!thumb) return null
+    return { width: thumb.width, height: thumb.height, rgba: new Uint8Array(thumb.rgba) }
+  })
+
+  ipcMain.handle('project:sync', (_ev, roomJson: string) => {
+    const addon = getNativeAddon()
+    if (!addon) return false
+    return addon.setProjectJson(roomJson)
+  })
+
+  ipcMain.handle('project:render-frame', (_ev, timeSec: number, width: number, height: number) => {
+    const addon = getNativeAddon()
+    if (!addon) return null
+    const frame = addon.renderFrame(timeSec, width, height)
+    return { width: frame.width, height: frame.height, rgba: new Uint8Array(frame.rgba) }
+  })
+
+  ipcMain.handle('audio:control', (_ev, cmd: string, ...args: unknown[]) => {
+    const addon = getNativeAddon()
+    if (!addon) {
+      return { timelineSec: 0, playing: false, peakL: 0, peakR: 0, rmsL: 0, rmsR: 0, clipped: false }
     }
+    return addon.audioControl(cmd, ...args)
   })
 
   ipcMain.handle('project:open-dialog', async () => {
@@ -89,9 +106,48 @@ app.whenReady().then(() => {
     })
     if (res.canceled || res.filePaths.length === 0) return null
     const filePath = res.filePaths[0]
-    const raw = readFileSync(filePath, 'utf-8')
-    return { filePath, content: raw }
+    return { filePath, content: readFileSync(filePath, 'utf-8') }
   })
+
+  ipcMain.handle('project:save-dialog', async (_ev, roomJson: string, suggestedName: string) => {
+    const res = await dialog.showSaveDialog({
+      title: 'Save Editroom Project',
+      defaultPath: suggestedName.endsWith('.room') ? suggestedName : `${suggestedName}.room`,
+      filters: [{ name: 'Editroom Project', extensions: ['room'] }]
+    })
+    if (res.canceled || !res.filePath) return null
+    writeFileSync(res.filePath, roomJson, 'utf-8')
+    return res.filePath
+  })
+
+  ipcMain.handle(
+    'project:export',
+    async (
+      _ev,
+      roomJson: string,
+      opts: { format: 'mp4' | 'wav'; codec: 'h264' | 'hevc'; width: number; height: number; rangeOnly: boolean; suggestedName: string }
+    ) => {
+      const addon = getNativeAddon()
+      if (!addon) return { ok: false, error: 'Native addon not loaded', encoder: '', framesWritten: 0, durationSec: 0 }
+      const ext = opts.format === 'wav' ? 'wav' : 'mp4'
+      const saveRes = await dialog.showSaveDialog({
+        title: `Export ${ext.toUpperCase()}`,
+        defaultPath: `${opts.suggestedName}.${ext}`,
+        filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
+      })
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, error: 'Canceled', encoder: '', framesWritten: 0, durationSec: 0 }
+      }
+      return addon.exportProject(roomJson, {
+        outputPath: saveRes.filePath,
+        format: opts.format,
+        codec: opts.codec,
+        width: opts.width,
+        height: opts.height,
+        rangeOnly: opts.rangeOnly
+      })
+    }
+  )
 
   createWindow()
 

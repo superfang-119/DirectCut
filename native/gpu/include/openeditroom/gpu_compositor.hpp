@@ -16,6 +16,25 @@ struct GpuAdapterSummary {
     std::string error;
 };
 
+/// Single visual layer fed into the cross-platform WGSL multi-track compositor.
+struct CompositeLayer {
+    bool is_solid = false;
+    RGBA solid_color = RGBA::black();
+    uint32_t src_width = 0;
+    uint32_t src_height = 0;
+    const uint8_t* src_rgba = nullptr; // non-owning pointer valid during compose_frame()
+
+    double scale = 1.0;
+    double offset_x = 0.0; // fraction of canvas width
+    double offset_y = 0.0; // fraction of canvas height
+    double opacity = 1.0;  // 0...1 (includes fade & dissolve/dip)
+
+    bool wipe_enabled = false;
+    double wipe_progress = 1.0; // smoothstep progress 0...1
+
+    ColorGrade grade; // identity if untouched
+};
+
 /// Cross-platform WebGPU compositor powered by wgpu-native + single-source WGSL shaders.
 class WgpuCompositor {
 public:
@@ -25,7 +44,7 @@ public:
     WgpuCompositor(const WgpuCompositor&) = delete;
     WgpuCompositor& operator=(const WgpuCompositor&) = delete;
 
-    /// Initializes WebGPU instance, adapter, device, and compiles grade_lut.wgsl.
+    /// Initializes WebGPU instance, adapter, device, and compiles grade_lut.wgsl + composite_layer.wgsl.
     GpuAdapterSummary initialize(const std::string& shader_dir);
 
     bool is_ready() const;
@@ -37,6 +56,14 @@ public:
         uint32_t width,
         uint32_t height,
         const ColorGrade& grade
+    );
+
+    /// Composites ordered bottom-to-top layers into an RGBA8 canvas using composite_layer.wgsl
+    /// (with opaque full-canvas occlusion culling, aspect-fit, transform, LUT, wipe, and SourceOver).
+    std::vector<uint8_t> compose_frame(
+        const std::vector<CompositeLayer>& layers,
+        uint32_t out_width,
+        uint32_t out_height
     );
 
 private:

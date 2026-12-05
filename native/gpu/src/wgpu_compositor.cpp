@@ -2,6 +2,7 @@
 #include "openeditroom/room_io.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +18,22 @@ namespace openeditroom {
 
 namespace {
 
+struct alignas(16) LayerUniforms {
+    float scale_x;
+    float scale_y;
+    float offset_x;
+    float offset_y;
+    float opacity;
+    float wipe_progress;
+    uint32_t wipe_mode;
+    uint32_t is_solid;
+    float solid_r;
+    float solid_g;
+    float solid_b;
+    float solid_a;
+};
+static_assert(sizeof(LayerUniforms) == 48, "LayerUniforms must match WGSL 48-byte layout");
+
 WGPUStringView to_wgpu_str(const char* s) {
     if (!s) return {nullptr, 0};
     return {s, std::strlen(s)};
@@ -30,13 +47,13 @@ std::string from_wgpu_str(WGPUStringView v) {
 
 std::string backend_to_string(WGPUBackendType t) {
     switch (t) {
-        case WGPUBackendType_D3D12:  return "D3D12";
-        case WGPUBackendType_D3D11:  return "D3D11";
-        case WGPUBackendType_Vulkan: return "Vulkan";
-        case WGPUBackendType_Metal:  return "Metal";
-        case WGPUBackendType_OpenGL: return "OpenGL";
+        case WGPUBackendType_D3D12:    return "D3D12";
+        case WGPUBackendType_D3D11:    return "D3D11";
+        case WGPUBackendType_Vulkan:   return "Vulkan";
+        case WGPUBackendType_Metal:    return "Metal";
+        case WGPUBackendType_OpenGL:   return "OpenGL";
         case WGPUBackendType_OpenGLES: return "OpenGLES";
-        case WGPUBackendType_WebGPU: return "WebGPU";
+        case WGPUBackendType_WebGPU:   return "WebGPU";
         default: return "Unknown";
     }
 }
@@ -53,6 +70,28 @@ uint32_t align_up(uint32_t val, uint32_t alignment) {
     return ((val + alignment - 1) / alignment) * alignment;
 }
 
+WGPUComputePipeline compile_compute_wgsl(WGPUDevice device, const fs::path& file_path, const char* label) {
+    const std::string src = load_text_file(file_path);
+    WGPUShaderSourceWGSL wgsl_chain = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl_chain.code = {src.data(), src.size()};
+
+    WGPUShaderModuleDescriptor sm_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    sm_desc.nextInChain = &wgsl_chain.chain;
+    sm_desc.label = to_wgpu_str(label);
+
+    WGPUShaderModule shader = wgpuDeviceCreateShaderModule(device, &sm_desc);
+    if (!shader) return nullptr;
+
+    WGPUComputePipelineDescriptor pipe_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    pipe_desc.label = to_wgpu_str(label);
+    pipe_desc.compute.module = shader;
+    pipe_desc.compute.entryPoint = to_wgpu_str("main");
+
+    WGPUComputePipeline pipe = wgpuDeviceCreateComputePipeline(device, &pipe_desc);
+    wgpuShaderModuleRelease(shader);
+    return pipe;
+}
+
 } // namespace
 
 struct WgpuCompositor::Impl {
@@ -61,16 +100,84 @@ struct WgpuCompositor::Impl {
     WGPUDevice device = nullptr;
     WGPUQueue queue = nullptr;
     WGPUComputePipeline grade_pipeline = nullptr;
+    WGPUComputePipeline composite_pipeline = nullptr;
     WGPUSampler lut_sampler = nullptr;
+    WGPUTexture dummy_1x1_tex = nullptr;
+    WGPUTextureView dummy_1x1_view = nullptr;
     GpuAdapterSummary summary;
 
     ~Impl() {
-        if (lut_sampler)    wgpuSamplerRelease(lut_sampler);
-        if (grade_pipeline) wgpuComputePipelineRelease(grade_pipeline);
-        if (queue)          wgpuQueueRelease(queue);
-        if (device)         wgpuDeviceRelease(device);
-        if (adapter)        wgpuAdapterRelease(adapter);
-        if (instance)       wgpuInstanceRelease(instance);
+        if (dummy_1x1_view)     wgpuTextureViewRelease(dummy_1x1_view);
+        if (dummy_1x1_tex)      wgpuTextureRelease(dummy_1x1_tex);
+        if (lut_sampler)        wgpuSamplerRelease(lut_sampler);
+        if (composite_pipeline) wgpuComputePipelineRelease(composite_pipeline);
+        if (grade_pipeline)     wgpuComputePipelineRelease(grade_pipeline);
+        if (queue)              wgpuQueueRelease(queue);
+        if (device)             wgpuDeviceRelease(device);
+        if (adapter)            wgpuAdapterRelease(adapter);
+        if (instance)           wgpuInstanceRelease(instance);
+    }
+
+    std::vector<uint8_t> readback_rgba8(WGPUTexture tex, uint32_t width, uint32_t height) {
+        const uint32_t padded_bpr = align_up(width * 4, 256);
+        const uint64_t readback_size = static_cast<uint64_t>(padded_bpr) * height;
+        WGPUBufferDescriptor rb_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+        rb_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        rb_desc.size = readback_size;
+        WGPUBuffer readback_buf = wgpuDeviceCreateBuffer(device, &rb_desc);
+
+        WGPUCommandEncoderDescriptor enc_desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &enc_desc);
+
+        WGPUTexelCopyTextureInfo copy_src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        copy_src.texture = tex;
+        WGPUTexelCopyBufferInfo copy_dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        copy_dst.buffer = readback_buf;
+        copy_dst.layout.bytesPerRow = padded_bpr;
+        copy_dst.layout.rowsPerImage = height;
+        WGPUExtent3D ext = {width, height, 1};
+        wgpuCommandEncoderCopyTextureToBuffer(encoder, &copy_src, &copy_dst, &ext);
+
+        WGPUCommandBufferDescriptor cmd_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder, &cmd_desc);
+        wgpuQueueSubmit(queue, 1, &cmd);
+
+        struct MapState {
+            bool done = false;
+            WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
+        } map_state;
+
+        WGPUBufferMapCallbackInfo map_cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        map_cb.mode = WGPUCallbackMode_AllowSpontaneous;
+        map_cb.userdata1 = &map_state;
+        map_cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* ud1, void*) {
+            auto* s = static_cast<MapState*>(ud1);
+            s->status = status;
+            s->done = true;
+        };
+
+        wgpuBufferMapAsync(readback_buf, WGPUMapMode_Read, 0, readback_size, map_cb);
+        while (!map_state.done) {
+            wgpuDevicePoll(device, 1, nullptr);
+        }
+
+        std::vector<uint8_t> out(static_cast<size_t>(width) * height * 4);
+        if (map_state.status == WGPUMapAsyncStatus_Success) {
+            const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(readback_buf, 0, readback_size));
+            for (uint32_t y = 0; y < height; ++y) {
+                std::memcpy(out.data() + static_cast<size_t>(y) * width * 4, mapped + static_cast<size_t>(y) * padded_bpr, width * 4);
+            }
+            wgpuBufferUnmap(readback_buf);
+        }
+
+        wgpuCommandBufferRelease(cmd);
+        wgpuCommandEncoderRelease(encoder);
+        wgpuBufferRelease(readback_buf);
+
+        if (map_state.status != WGPUMapAsyncStatus_Success) {
+            throw std::runtime_error("GPU readback buffer mapping failed");
+        }
+        return out;
     }
 };
 
@@ -78,7 +185,7 @@ WgpuCompositor::WgpuCompositor() : impl_(std::make_unique<Impl>()) {}
 WgpuCompositor::~WgpuCompositor() = default;
 
 bool WgpuCompositor::is_ready() const {
-    return impl_->summary.available && impl_->device != nullptr && impl_->grade_pipeline != nullptr;
+    return impl_->summary.available && impl_->device != nullptr && impl_->grade_pipeline != nullptr && impl_->composite_pipeline != nullptr;
 }
 
 const GpuAdapterSummary& WgpuCompositor::summary() const {
@@ -95,32 +202,21 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
         return impl_->summary;
     }
 
-    struct AdapterResult {
-        WGPUAdapter adapter = nullptr;
-        std::string error;
-        bool done = false;
-    } adapter_res;
-
+    struct AdapterResult { WGPUAdapter adapter = nullptr; std::string error; } adapter_res;
     WGPURequestAdapterOptions adapter_opts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
     adapter_opts.powerPreference = WGPUPowerPreference_HighPerformance;
-
     WGPURequestAdapterCallbackInfo adapter_cb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     adapter_cb.mode = WGPUCallbackMode_AllowSpontaneous;
     adapter_cb.userdata1 = &adapter_res;
     adapter_cb.callback = [](WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView msg, void* ud1, void*) {
         auto* r = static_cast<AdapterResult*>(ud1);
-        if (status == WGPURequestAdapterStatus_Success && adapter) {
-            r->adapter = adapter;
-        } else {
-            r->error = from_wgpu_str(msg);
-            if (r->error.empty()) r->error = "No compatible WebGPU adapter found";
-        }
-        r->done = true;
+        if (status == WGPURequestAdapterStatus_Success && adapter) r->adapter = adapter;
+        else r->error = from_wgpu_str(msg);
     };
 
     wgpuInstanceRequestAdapter(impl_->instance, &adapter_opts, adapter_cb);
     if (!adapter_res.adapter) {
-        impl_->summary.error = adapter_res.error.empty() ? "Adapter request did not return a GPU" : adapter_res.error;
+        impl_->summary.error = adapter_res.error.empty() ? "No compatible WebGPU adapter found" : adapter_res.error;
         return impl_->summary;
     }
     impl_->adapter = adapter_res.adapter;
@@ -132,27 +228,16 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
         wgpuAdapterInfoFreeMembers(info);
     }
 
-    struct DeviceResult {
-        WGPUDevice device = nullptr;
-        std::string error;
-        bool done = false;
-    } dev_res;
-
+    struct DeviceResult { WGPUDevice device = nullptr; std::string error; } dev_res;
     WGPUDeviceDescriptor dev_desc = WGPU_DEVICE_DESCRIPTOR_INIT;
     dev_desc.label = to_wgpu_str("OpenEditroom GPU Device");
-
     WGPURequestDeviceCallbackInfo dev_cb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dev_cb.mode = WGPUCallbackMode_AllowSpontaneous;
     dev_cb.userdata1 = &dev_res;
     dev_cb.callback = [](WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView msg, void* ud1, void*) {
         auto* r = static_cast<DeviceResult*>(ud1);
-        if (status == WGPURequestDeviceStatus_Success && device) {
-            r->device = device;
-        } else {
-            r->error = from_wgpu_str(msg);
-            if (r->error.empty()) r->error = "wgpuAdapterRequestDevice failed";
-        }
-        r->done = true;
+        if (status == WGPURequestDeviceStatus_Success && device) r->device = device;
+        else r->error = from_wgpu_str(msg);
     };
 
     wgpuAdapterRequestDevice(impl_->adapter, &dev_desc, dev_cb);
@@ -163,37 +248,17 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
     impl_->device = dev_res.device;
     impl_->queue = wgpuDeviceGetQueue(impl_->device);
 
-    // Load & compile single-source WGSL shader.
-    std::string wgsl_source;
     try {
-        wgsl_source = load_text_file(utf8_to_path(shader_dir) / "grade_lut.wgsl");
+        const fs::path base = utf8_to_path(shader_dir);
+        impl_->grade_pipeline = compile_compute_wgsl(impl_->device, base / "grade_lut.wgsl", "grade_lut.wgsl");
+        impl_->composite_pipeline = compile_compute_wgsl(impl_->device, base / "composite_layer.wgsl", "composite_layer.wgsl");
     } catch (const std::exception& ex) {
         impl_->summary.error = ex.what();
         return impl_->summary;
     }
 
-    WGPUShaderSourceWGSL wgsl_chain = WGPU_SHADER_SOURCE_WGSL_INIT;
-    wgsl_chain.code = {wgsl_source.data(), wgsl_source.size()};
-
-    WGPUShaderModuleDescriptor sm_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    sm_desc.nextInChain = &wgsl_chain.chain;
-    sm_desc.label = to_wgpu_str("grade_lut.wgsl");
-
-    WGPUShaderModule shader = wgpuDeviceCreateShaderModule(impl_->device, &sm_desc);
-    if (!shader) {
-        impl_->summary.error = "Failed to compile grade_lut.wgsl";
-        return impl_->summary;
-    }
-
-    WGPUComputePipelineDescriptor pipe_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-    pipe_desc.label = to_wgpu_str("OpenEditroom GradeLUT32 Pipeline");
-    pipe_desc.compute.module = shader;
-    pipe_desc.compute.entryPoint = to_wgpu_str("main");
-
-    impl_->grade_pipeline = wgpuDeviceCreateComputePipeline(impl_->device, &pipe_desc);
-    wgpuShaderModuleRelease(shader);
-    if (!impl_->grade_pipeline) {
-        impl_->summary.error = "Failed to create compute pipeline for grade_lut.wgsl";
+    if (!impl_->grade_pipeline || !impl_->composite_pipeline) {
+        impl_->summary.error = "Failed to compile WGSL compute pipelines";
         return impl_->summary;
     }
 
@@ -206,6 +271,24 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
     samp_desc.mipmapFilter = WGPUMipmapFilterMode_Nearest;
     samp_desc.maxAnisotropy = 1;
     impl_->lut_sampler = wgpuDeviceCreateSampler(impl_->device, &samp_desc);
+
+    // 1x1 dummy texture for solid layers so src_tex binding is always valid.
+    WGPUTextureDescriptor d1 = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    d1.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    d1.dimension = WGPUTextureDimension_2D;
+    d1.size = {1, 1, 1};
+    d1.format = WGPUTextureFormat_RGBA8Unorm;
+    d1.mipLevelCount = 1;
+    d1.sampleCount = 1;
+    impl_->dummy_1x1_tex = wgpuDeviceCreateTexture(impl_->device, &d1);
+    impl_->dummy_1x1_view = wgpuTextureCreateView(impl_->dummy_1x1_tex, nullptr);
+    const uint8_t white[4] = {255, 255, 255, 255};
+    WGPUTexelCopyTextureInfo c1 = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    c1.texture = impl_->dummy_1x1_tex;
+    WGPUTexelCopyBufferLayout l1 = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    l1.bytesPerRow = 4; l1.rowsPerImage = 1;
+    WGPUExtent3D e1 = {1, 1, 1};
+    wgpuQueueWriteTexture(impl_->queue, &c1, white, 4, &l1, &e1);
 
     impl_->summary.available = (impl_->lut_sampler != nullptr);
     return impl_->summary;
@@ -222,7 +305,6 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
         throw std::invalid_argument("rgba8_in buffer size does not match width * height * 4");
     }
 
-    // 1. Create source 2D texture.
     WGPUTextureDescriptor src_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
     src_desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     src_desc.dimension = WGPUTextureDimension_2D;
@@ -241,7 +323,6 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
     WGPUExtent3D img_extent = {width, height, 1};
     wgpuQueueWriteTexture(impl_->queue, &src_copy, rgba8_in.data(), rgba8_in.size(), &src_layout, &img_extent);
 
-    // 2. Bake and upload 32x32x32 RGBA8 3D LUT.
     constexpr uint32_t kLutN = 32;
     const std::vector<uint8_t> lut_bytes = grade.bake_lut32_rgba8();
     WGPUTextureDescriptor lut_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -262,7 +343,6 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
     WGPUExtent3D lut_extent = {kLutN, kLutN, kLutN};
     wgpuQueueWriteTexture(impl_->queue, &lut_copy, lut_bytes.data(), lut_bytes.size(), &lut_layout, &lut_extent);
 
-    // 3. Create output storage texture.
     WGPUTextureDescriptor dst_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
     dst_desc.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopySrc;
     dst_desc.dimension = WGPUTextureDimension_2D;
@@ -273,13 +353,10 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
     WGPUTexture dst_tex = wgpuDeviceCreateTexture(impl_->device, &dst_desc);
     WGPUTextureView dst_view = wgpuTextureCreateView(dst_tex, nullptr);
 
-    // 4. Bind group matching @group(0) bindings 0..3.
     WGPUBindGroupLayout bgl = wgpuComputePipelineGetBindGroupLayout(impl_->grade_pipeline, 0);
     WGPUBindGroupEntry entries[4] = {
-        WGPU_BIND_GROUP_ENTRY_INIT,
-        WGPU_BIND_GROUP_ENTRY_INIT,
-        WGPU_BIND_GROUP_ENTRY_INIT,
-        WGPU_BIND_GROUP_ENTRY_INIT
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT
     };
     entries[0].binding = 0; entries[0].textureView = src_view;
     entries[1].binding = 1; entries[1].textureView = lut_view;
@@ -292,18 +369,8 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
     bg_desc.entries = entries;
     WGPUBindGroup bind_group = wgpuDeviceCreateBindGroup(impl_->device, &bg_desc);
 
-    // 5. Readback staging buffer (WebGPU requires bytesPerRow to be a multiple of 256).
-    const uint32_t padded_bpr = align_up(width * 4, 256);
-    const uint64_t readback_size = static_cast<uint64_t>(padded_bpr) * height;
-    WGPUBufferDescriptor rb_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-    rb_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-    rb_desc.size = readback_size;
-    WGPUBuffer readback_buf = wgpuDeviceCreateBuffer(impl_->device, &rb_desc);
-
-    // 6. Encode compute dispatch + copyTextureToBuffer.
     WGPUCommandEncoderDescriptor enc_desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(impl_->device, &enc_desc);
-
     WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
     WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
     wgpuComputePassEncoderSetPipeline(pass, impl_->grade_pipeline);
@@ -312,51 +379,14 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
     wgpuComputePassEncoderEnd(pass);
     wgpuComputePassEncoderRelease(pass);
 
-    WGPUTexelCopyTextureInfo copy_src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    copy_src.texture = dst_tex;
-    WGPUTexelCopyBufferInfo copy_dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-    copy_dst.buffer = readback_buf;
-    copy_dst.layout.bytesPerRow = padded_bpr;
-    copy_dst.layout.rowsPerImage = height;
-    wgpuCommandEncoderCopyTextureToBuffer(encoder, &copy_src, &copy_dst, &img_extent);
-
     WGPUCommandBufferDescriptor cmd_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder, &cmd_desc);
     wgpuQueueSubmit(impl_->queue, 1, &cmd);
-
-    // 7. Map readback buffer and poll device synchronously.
-    struct MapState {
-        bool done = false;
-        WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
-    } map_state;
-
-    WGPUBufferMapCallbackInfo map_cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-    map_cb.mode = WGPUCallbackMode_AllowSpontaneous;
-    map_cb.userdata1 = &map_state;
-    map_cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* ud1, void*) {
-        auto* s = static_cast<MapState*>(ud1);
-        s->status = status;
-        s->done = true;
-    };
-
-    wgpuBufferMapAsync(readback_buf, WGPUMapMode_Read, 0, readback_size, map_cb);
-    while (!map_state.done) {
-        wgpuDevicePoll(impl_->device, 1, nullptr);
-    }
-
-    std::vector<uint8_t> out(static_cast<size_t>(width) * height * 4);
-    if (map_state.status == WGPUMapAsyncStatus_Success) {
-        const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(readback_buf, 0, readback_size));
-        for (uint32_t y = 0; y < height; ++y) {
-            std::memcpy(out.data() + static_cast<size_t>(y) * width * 4, mapped + static_cast<size_t>(y) * padded_bpr, width * 4);
-        }
-        wgpuBufferUnmap(readback_buf);
-    }
-
-    // Release transient GPU handles.
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(encoder);
-    wgpuBufferRelease(readback_buf);
+
+    auto out = impl_->readback_rgba8(dst_tex, width, height);
+
     wgpuBindGroupRelease(bind_group);
     wgpuBindGroupLayoutRelease(bgl);
     wgpuTextureViewRelease(dst_view);
@@ -365,10 +395,253 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
     wgpuTextureRelease(lut_tex);
     wgpuTextureViewRelease(src_view);
     wgpuTextureRelease(src_tex);
+    return out;
+}
 
-    if (map_state.status != WGPUMapAsyncStatus_Success) {
-        throw std::runtime_error("GPU readback buffer mapping failed");
+std::vector<uint8_t> WgpuCompositor::compose_frame(
+    const std::vector<CompositeLayer>& layers,
+    uint32_t out_width,
+    uint32_t out_height
+) {
+    const size_t byte_count = static_cast<size_t>(out_width) * out_height * 4;
+    if (layers.empty()) {
+        std::vector<uint8_t> black(byte_count, 0);
+        for (size_t i = 3; i < byte_count; i += 4) black[i] = 255;
+        return black;
     }
+
+    // Opaque full-canvas occlusion culling (matches Editroom TimelineCompositor.compose):
+    // walk top-to-bottom and stop at the highest fully opaque layer covering the whole frame.
+    size_t start_idx = 0;
+    const double dst_aspect = static_cast<double>(out_width) / std::max<uint32_t>(1, out_height);
+    for (size_t i = layers.size(); i > 0; --i) {
+        const auto& l = layers[i - 1];
+        if (l.wipe_enabled || l.opacity < 0.999) continue;
+        if (std::abs(l.offset_x) > 1e-4 || std::abs(l.offset_y) > 1e-4) continue;
+        if (l.is_solid && l.solid_color.a >= 0.999 && l.scale >= 1.0) {
+            start_idx = i - 1;
+            break;
+        }
+        if (!l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
+            const double src_aspect = static_cast<double>(l.src_width) / l.src_height;
+            const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
+            const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
+            if (fit_sx * l.scale >= 0.999 && fit_sy * l.scale >= 0.999) {
+                start_idx = i - 1;
+                break;
+            }
+        }
+    }
+
+    // Software fallback path when running on headless CI without a GPU adapter.
+    if (!is_ready()) {
+        std::vector<uint8_t> canvas(byte_count, 0);
+        for (size_t i = 3; i < byte_count; i += 4) canvas[i] = 255;
+        for (size_t idx = start_idx; idx < layers.size(); ++idx) {
+            const auto& l = layers[idx];
+            if (l.opacity <= 1e-4) continue;
+            const double src_aspect = (!l.is_solid && l.src_height > 0)
+                ? static_cast<double>(l.src_width) / l.src_height
+                : dst_aspect;
+            const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
+            const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
+            const double sx = std::max(1e-5, fit_sx * l.scale);
+            const double sy = std::max(1e-5, fit_sy * l.scale);
+
+            for (uint32_t y = 0; y < out_height; ++y) {
+                const double v = (y + 0.5) / out_height;
+                const double sv = (v - (0.5 + l.offset_y)) / sy + 0.5;
+                if (sv < 0.0 || sv > 1.0) continue;
+                for (uint32_t x = 0; x < out_width; ++x) {
+                    const double u = (x + 0.5) / out_width;
+                    if (l.wipe_enabled && u > l.wipe_progress) continue;
+                    const double su = (u - (0.5 + l.offset_x)) / sx + 0.5;
+                    if (su < 0.0 || su > 1.0) continue;
+
+                    double r = 0, g = 0, b = 0, a = 1;
+                    if (l.is_solid) {
+                        r = l.solid_color.r; g = l.solid_color.g; b = l.solid_color.b; a = l.solid_color.a;
+                    } else if (l.src_rgba) {
+                        const uint32_t px = std::min(l.src_width - 1, static_cast<uint32_t>(su * l.src_width));
+                        const uint32_t py = std::min(l.src_height - 1, static_cast<uint32_t>(sv * l.src_height));
+                        const size_t so = (static_cast<size_t>(py) * l.src_width + px) * 4;
+                        r = l.src_rgba[so] / 255.0;
+                        g = l.src_rgba[so + 1] / 255.0;
+                        b = l.src_rgba[so + 2] / 255.0;
+                        a = l.src_rgba[so + 3] / 255.0;
+                    }
+                    const auto graded = l.grade.apply_rgb({r, g, b});
+                    const double alpha = std::clamp(a * l.opacity, 0.0, 1.0);
+                    const size_t co = (static_cast<size_t>(y) * out_width + x) * 4;
+                    canvas[co]     = static_cast<uint8_t>(std::lround((graded[0] * alpha + (canvas[co] / 255.0) * (1.0 - alpha)) * 255.0));
+                    canvas[co + 1] = static_cast<uint8_t>(std::lround((graded[1] * alpha + (canvas[co + 1] / 255.0) * (1.0 - alpha)) * 255.0));
+                    canvas[co + 2] = static_cast<uint8_t>(std::lround((graded[2] * alpha + (canvas[co + 2] / 255.0) * (1.0 - alpha)) * 255.0));
+                    canvas[co + 3] = 255;
+                }
+            }
+        }
+        return canvas;
+    }
+
+    // GPU Ping-Pong textures (all compositing stays in VRAM until final single readback).
+    WGPUTextureDescriptor pp_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    pp_desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+    pp_desc.dimension = WGPUTextureDimension_2D;
+    pp_desc.size = {out_width, out_height, 1};
+    pp_desc.format = WGPUTextureFormat_RGBA8Unorm;
+    pp_desc.mipLevelCount = 1;
+    pp_desc.sampleCount = 1;
+
+    WGPUTexture tex_a = wgpuDeviceCreateTexture(impl_->device, &pp_desc);
+    WGPUTexture tex_b = wgpuDeviceCreateTexture(impl_->device, &pp_desc);
+    WGPUTextureView view_a = wgpuTextureCreateView(tex_a, nullptr);
+    WGPUTextureView view_b = wgpuTextureCreateView(tex_b, nullptr);
+
+    // Clear initial canvas to opaque black.
+    std::vector<uint8_t> init_black(byte_count, 0);
+    for (size_t i = 3; i < byte_count; i += 4) init_black[i] = 255;
+    WGPUTexelCopyTextureInfo init_dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    init_dst.texture = tex_a;
+    WGPUTexelCopyBufferLayout init_layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    init_layout.bytesPerRow = out_width * 4;
+    init_layout.rowsPerImage = out_height;
+    WGPUExtent3D canvas_ext = {out_width, out_height, 1};
+    wgpuQueueWriteTexture(impl_->queue, &init_dst, init_black.data(), init_black.size(), &init_layout, &canvas_ext);
+
+    WGPUBindGroupLayout bgl = wgpuComputePipelineGetBindGroupLayout(impl_->composite_pipeline, 0);
+    WGPUTexture cur_in_tex = tex_a;
+    WGPUTextureView cur_in_view = view_a;
+    WGPUTexture cur_out_tex = tex_b;
+    WGPUTextureView cur_out_view = view_b;
+
+    for (size_t idx = start_idx; idx < layers.size(); ++idx) {
+        const auto& l = layers[idx];
+        if (l.opacity <= 1e-4) continue;
+
+        // Upload layer source texture if not solid.
+        WGPUTexture src_tex = nullptr;
+        WGPUTextureView src_view = impl_->dummy_1x1_view;
+        if (!l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
+            WGPUTextureDescriptor sd = WGPU_TEXTURE_DESCRIPTOR_INIT;
+            sd.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+            sd.dimension = WGPUTextureDimension_2D;
+            sd.size = {l.src_width, l.src_height, 1};
+            sd.format = WGPUTextureFormat_RGBA8Unorm;
+            sd.mipLevelCount = 1;
+            sd.sampleCount = 1;
+            src_tex = wgpuDeviceCreateTexture(impl_->device, &sd);
+            src_view = wgpuTextureCreateView(src_tex, nullptr);
+
+            WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+            sc.texture = src_tex;
+            WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+            sl.bytesPerRow = l.src_width * 4;
+            sl.rowsPerImage = l.src_height;
+            WGPUExtent3D se = {l.src_width, l.src_height, 1};
+            wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
+        }
+
+        // Bake and upload 32^3 LUT for this layer.
+        constexpr uint32_t kLutN = 32;
+        const auto lut_bytes = l.grade.bake_lut32_rgba8();
+        WGPUTextureDescriptor ld = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        ld.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        ld.dimension = WGPUTextureDimension_3D;
+        ld.size = {kLutN, kLutN, kLutN};
+        ld.format = WGPUTextureFormat_RGBA8Unorm;
+        ld.mipLevelCount = 1;
+        ld.sampleCount = 1;
+        WGPUTexture lut_tex = wgpuDeviceCreateTexture(impl_->device, &ld);
+        WGPUTextureView lut_view = wgpuTextureCreateView(lut_tex, nullptr);
+        WGPUTexelCopyTextureInfo lc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        lc.texture = lut_tex;
+        WGPUTexelCopyBufferLayout ll = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        ll.bytesPerRow = kLutN * 4;
+        ll.rowsPerImage = kLutN;
+        WGPUExtent3D le = {kLutN, kLutN, kLutN};
+        wgpuQueueWriteTexture(impl_->queue, &lc, lut_bytes.data(), lut_bytes.size(), &ll, &le);
+
+        // Aspect-fit scaling combined with ClipTransform.
+        const double src_aspect = (!l.is_solid && l.src_height > 0)
+            ? static_cast<double>(l.src_width) / l.src_height
+            : dst_aspect;
+        const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
+        const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
+
+        LayerUniforms u{};
+        u.scale_x = static_cast<float>(fit_sx * l.scale);
+        u.scale_y = static_cast<float>(fit_sy * l.scale);
+        u.offset_x = static_cast<float>(l.offset_x);
+        u.offset_y = static_cast<float>(l.offset_y);
+        u.opacity = static_cast<float>(std::clamp(l.opacity, 0.0, 1.0));
+        u.wipe_progress = static_cast<float>(std::clamp(l.wipe_progress, 0.0, 1.0));
+        u.wipe_mode = l.wipe_enabled ? 1u : 0u;
+        u.is_solid = l.is_solid ? 1u : 0u;
+        u.solid_r = static_cast<float>(l.solid_color.r);
+        u.solid_g = static_cast<float>(l.solid_color.g);
+        u.solid_b = static_cast<float>(l.solid_color.b);
+        u.solid_a = static_cast<float>(l.solid_color.a);
+
+        WGPUBufferDescriptor udesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+        udesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        udesc.size = sizeof(LayerUniforms);
+        WGPUBuffer ubuf = wgpuDeviceCreateBuffer(impl_->device, &udesc);
+        wgpuQueueWriteBuffer(impl_->queue, ubuf, 0, &u, sizeof(u));
+
+        WGPUBindGroupEntry entries[6] = {
+            WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+            WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+            WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT
+        };
+        entries[0].binding = 0; entries[0].textureView = cur_in_view;
+        entries[1].binding = 1; entries[1].textureView = src_view;
+        entries[2].binding = 2; entries[2].textureView = lut_view;
+        entries[3].binding = 3; entries[3].sampler = impl_->lut_sampler;
+        entries[4].binding = 4; entries[4].textureView = cur_out_view;
+        entries[5].binding = 5; entries[5].buffer = ubuf; entries[5].size = sizeof(LayerUniforms);
+
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = bgl;
+        bgd.entryCount = 6;
+        bgd.entries = entries;
+        WGPUBindGroup bg = wgpuDeviceCreateBindGroup(impl_->device, &bgd);
+
+        WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(impl_->device, &ed);
+        WGPUComputePassDescriptor pd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
+        wgpuComputePassEncoderSetPipeline(pass, impl_->composite_pipeline);
+        wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(pass, (out_width + 7) / 8, (out_height + 7) / 8, 1);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+
+        WGPUCommandBufferDescriptor cd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cd);
+        wgpuQueueSubmit(impl_->queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+        wgpuCommandEncoderRelease(enc);
+
+        wgpuBindGroupRelease(bg);
+        wgpuBufferRelease(ubuf);
+        wgpuTextureViewRelease(lut_view);
+        wgpuTextureRelease(lut_tex);
+        if (src_tex) {
+            wgpuTextureViewRelease(src_view);
+            wgpuTextureRelease(src_tex);
+        }
+
+        std::swap(cur_in_tex, cur_out_tex);
+        std::swap(cur_in_view, cur_out_view);
+    }
+
+    auto out = impl_->readback_rgba8(cur_in_tex, out_width, out_height);
+
+    wgpuBindGroupLayoutRelease(bgl);
+    wgpuTextureViewRelease(view_b);
+    wgpuTextureViewRelease(view_a);
+    wgpuTextureRelease(tex_b);
+    wgpuTextureRelease(tex_a);
     return out;
 }
 

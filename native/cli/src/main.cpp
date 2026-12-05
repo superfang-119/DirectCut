@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -8,13 +9,19 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
+#include "openeditroom/audio_engine.hpp"
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/media_engine.hpp"
 #include "openeditroom/room_io.hpp"
 
 namespace fs = std::filesystem;
@@ -45,7 +52,6 @@ void check(const std::string& suite, bool cond, const std::string& detail = "") 
 }
 
 void test_room_roundtrip_and_passthrough() {
-    // Simulate a macOS Editroom .room file with platform-specific unknown fields (bookmark, captions, magicHistory).
     const std::string sample_macos_room = R"({
   "version": 1,
   "project": {
@@ -119,7 +125,6 @@ void test_room_roundtrip_and_passthrough() {
         doc2.project.clips[0].extra_fields.contains("futureMacEffect")
     );
 
-    // Test atomic file save + relative media relink in temp folder.
     const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_test_" + generate_uuid().substr(0, 8));
     fs::create_directories(tmp_dir / "Footage");
     {
@@ -152,7 +157,6 @@ void test_undo_redo_200() {
     }
     check("UNDO_REDO.cap_200", model.undo_count() == 200 && model.project().clips.size() == 210);
 
-    // Live edit coalesces multiple slider drags into 1 undo step.
     model.live([&](Project& p) { p.clips[0].gain_db = -3.0; });
     model.live([&](Project& p) { p.clips[0].gain_db = -6.0; });
     model.live([&](Project& p) { p.clips[0].gain_db = -9.0; });
@@ -164,17 +168,16 @@ void test_undo_redo_200() {
 
 void test_speed_ramp_math() {
     SpeedRamp r{1.0, 2.5, 5.5, 7.0, 1.0, 1.0};
-    const double mid = 0.3; // Slow-mo dip to 30% in the middle.
+    const double mid = 0.3;
     double max_err = 0.0;
     for (int i = 0; i <= 40; ++i) {
-        const double s = 0.5 + i * 0.2; // 0.5 ... 8.5s in source
+        const double s = 0.5 + i * 0.2;
         const double dt = r.span(0.5, s, mid);
         const double s_back = r.source(0.5, dt, mid);
         max_err = std::max(max_err, std::abs(s_back - s));
     }
     check("SPEED_RAMP.roundtrip", max_err < 1e-4, "max_err=" + std::to_string(max_err));
 
-    // Mirror symmetry check for reversed playback.
     const double len = 10.0;
     const SpeedRamp mr = r.mirrored(len);
     const double span_fwd = r.span(0.0, len, mid);
@@ -188,18 +191,16 @@ void test_nle_sticky_and_gaps() {
     const std::string a1 = model.project().audio_tracks[0].id;
 
     Clip c1; c1.track_id = v1; c1.kind = ClipKind::Solid; c1.start = 0.0; c1.duration = 4.0;
-    Clip c2; c2.track_id = v1; c2.kind = ClipKind::Solid; c2.start = 4.0; c2.duration = 2.0; // Touching c1 -> carried
-    Clip c3; c3.track_id = v1; c3.kind = ClipKind::Solid; c3.start = 7.0; c3.duration = 2.0; // Gap of 1.0s -> static blocker!
+    Clip c2; c2.track_id = v1; c2.kind = ClipKind::Solid; c2.start = 4.0; c2.duration = 2.0;
+    Clip c3; c3.track_id = v1; c3.kind = ClipKind::Solid; c3.start = 7.0; c3.duration = 2.0;
     const std::string id1 = model.add_clip(c1);
     const std::string id2 = model.add_clip(c2);
     const std::string id3 = model.add_clip(c3);
 
-    // Attempt to extend c1 tail from 4.0 to 6.5 (delta +2.5): c2 can only move +1.0 before colliding with c3 at 7.0!
     const double applied = model.sticky_trim_tail(id1, 6.5);
     check("NLE.sticky_bisection", std::abs(applied - 5.0) < 1e-3 && model.trim_blockers().count(id3) == 1,
           "applied_end=" + std::to_string(applied));
 
-    // Split c1 at t=2.0 with linked audio clip.
     Clip a; a.track_id = a1; a.kind = ClipKind::Audio; a.start = 0.0; a.duration = 5.0;
     const std::string link = generate_uuid();
     model.mutate([&](Project& p) {
@@ -211,7 +212,6 @@ void test_nle_sticky_and_gaps() {
     const auto created = model.split_at(2.0);
     check("NLE.split_linked", created.size() == 2);
 
-    // Ripple delete id2 and close gaps on v1.
     model.remove_clips({id2}, true);
     model.close_all_gaps(v1);
     double expected_cursor = 0.0;
@@ -228,71 +228,212 @@ void test_nle_sticky_and_gaps() {
     check("NLE.close_all_gaps", contiguous && v1_clips.size() == 3);
 }
 
-void test_wgpu_wgsl_pixel_truth(const fs::path& exe_dir, bool allow_no_gpu) {
-    WgpuCompositor gpu;
-    const auto info = gpu.initialize(path_to_utf8(exe_dir / "shaders"));
-    if (!info.available) {
+void test_wgpu_wgsl_pixel_truth(WgpuCompositor& gpu, bool allow_no_gpu) {
+    if (!gpu.is_ready()) {
         if (allow_no_gpu) {
-            std::cerr << "[SKIP] WGPU_WGSL_LUT_TRUTH - no GPU adapter (" << info.error << ")\n";
+            std::cerr << "[SKIP] WGPU_WGSL_LUT_TRUTH - no GPU adapter (" << gpu.summary().error << ")\n";
             return;
         }
-        check("WGPU_WGSL.init", false, info.error);
+        check("WGPU_WGSL.init", false, gpu.summary().error);
         return;
     }
-    check("WGPU_WGSL.init", true, info.device_name + " [" + info.backend_name + "]");
+    check("WGPU_WGSL.init", true, gpu.summary().device_name + " [" + gpu.summary().backend_name + "]");
 
-    // 4x4 RGBA8 test chart.
     constexpr uint32_t W = 4, H = 4;
     std::vector<uint8_t> img(W * H * 4, 255);
     auto set_px = [&](uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
         const size_t o = (static_cast<size_t>(y) * W + x) * 4;
         img[o] = r; img[o + 1] = g; img[o + 2] = b; img[o + 3] = a;
     };
-    set_px(0, 0, 64, 64, 64);      // Neutral dark gray (for +1 EV -> ~128)
-    set_px(1, 0, 200, 40, 20);     // Saturated red (for desaturation -> Rec.709 luma ~73)
-    set_px(2, 0, 30, 30, 30);      // Shadow sample
-    set_px(3, 0, 210, 210, 210);   // Highlight sample
+    set_px(0, 0, 64, 64, 64);
+    set_px(1, 0, 200, 40, 20);
+    set_px(2, 0, 30, 30, 30);
+    set_px(3, 0, 210, 210, 210);
 
-    // 1. Identity grade must reproduce pixels within <= 1/255.
     {
         ColorGrade id_grade;
         auto out = gpu.apply_grade_lut32(img, W, H, id_grade);
         int worst = 0;
-        for (size_t i = 0; i < img.size(); ++i) {
-            worst = std::max(worst, std::abs(static_cast<int>(out[i]) - static_cast<int>(img[i])));
-        }
+        for (size_t i = 0; i < img.size(); ++i) worst = std::max(worst, std::abs(static_cast<int>(out[i]) - static_cast<int>(img[i])));
         check("WGPU_WGSL.identity_lut", worst <= 1, "worst_diff=" + std::to_string(worst));
     }
-
-    // 2. Exposure +1.0 EV doubles linear value: 64 -> ~128.
     {
-        ColorGrade exp_grade;
-        exp_grade.exposure = 1.0;
+        ColorGrade exp_grade; exp_grade.exposure = 1.0;
         auto out = gpu.apply_grade_lut32(img, W, H, exp_grade);
-        const int r0 = out[0], g0 = out[1], b0 = out[2];
-        const bool ok = std::abs(r0 - 128) <= 2 && std::abs(g0 - 128) <= 2 && std::abs(b0 - 128) <= 2;
-        check("WGPU_WGSL.exposure_plus1", ok, "rgb=(" + std::to_string(r0) + "," + std::to_string(g0) + "," + std::to_string(b0) + ")");
+        check("WGPU_WGSL.exposure_plus1", std::abs(out[0] - 128) <= 2 && std::abs(out[1] - 128) <= 2 && std::abs(out[2] - 128) <= 2,
+              "rgb=(" + std::to_string(out[0]) + "," + std::to_string(out[1]) + "," + std::to_string(out[2]) + ")");
     }
-
-    // 3. Saturation -100 produces exact Rec.709 monochrome (R == G == B ~= 0.2126*200 + 0.7152*40 + 0.0722*20 = 72.57).
     {
-        ColorGrade mono_grade;
-        mono_grade.saturation = -100.0;
+        ColorGrade mono_grade; mono_grade.saturation = -100.0;
         auto out = gpu.apply_grade_lut32(img, W, H, mono_grade);
-        const int r1 = out[4], g1 = out[5], b1 = out[6];
-        const bool ok = std::abs(r1 - g1) <= 1 && std::abs(g1 - b1) <= 1 && std::abs(r1 - 73) <= 2;
-        check("WGPU_WGSL.desaturate_rec709", ok, "rgb=(" + std::to_string(r1) + "," + std::to_string(g1) + "," + std::to_string(b1) + ")");
+        check("WGPU_WGSL.desaturate_rec709", std::abs(out[4] - out[5]) <= 1 && std::abs(out[5] - out[6]) <= 1 && std::abs(out[4] - 73) <= 2,
+              "rgb=(" + std::to_string(out[4]) + "," + std::to_string(out[5]) + "," + std::to_string(out[6]) + ")");
+    }
+    {
+        ColorGrade wheel_grade; wheel_grade.shadows = {1.0, 0.0};
+        auto out = gpu.apply_grade_lut32(img, W, H, wheel_grade);
+        check("WGPU_WGSL.shadow_wheel", out[8] > 70 && out[9] < 15 && out[10] < 15,
+              "rgb=(" + std::to_string(out[8]) + "," + std::to_string(out[9]) + "," + std::to_string(out[10]) + ")");
     }
 
-    // 4. Shadows red wheel (x=1, y=0 -> +0.22 R, -0.11 G, -0.11 B weighted by 1-luma).
+    // Multi-track WGSL compositor checks: 50% Dissolve, 50% Wipe, and 50% centered PiP.
     {
-        ColorGrade wheel_grade;
-        wheel_grade.shadows = {1.0, 0.0};
-        auto out = gpu.apply_grade_lut32(img, W, H, wheel_grade);
-        const int r2 = out[8], g2 = out[9], b2 = out[10];
-        const bool ok = (r2 > 70) && (g2 < 15) && (b2 < 15);
-        check("WGPU_WGSL.shadow_wheel", ok, "rgb=(" + std::to_string(r2) + "," + std::to_string(g2) + "," + std::to_string(b2) + ")");
+        CompositeLayer bg; bg.is_solid = true; bg.solid_color = {1.0, 0.0, 0.0, 1.0};
+        CompositeLayer fg; fg.is_solid = true; fg.solid_color = {0.0, 0.0, 1.0, 1.0}; fg.opacity = 0.5;
+        auto out = gpu.compose_frame({bg, fg}, 16, 16);
+        const int r = out[0], g = out[1], b = out[2];
+        check("WGPU_COMPOSITE.dissolve_50pct", std::abs(r - 127) <= 3 && g <= 2 && std::abs(b - 127) <= 3,
+              "rgb=(" + std::to_string(r) + "," + std::to_string(g) + "," + std::to_string(b) + ")");
     }
+    {
+        CompositeLayer bg; bg.is_solid = true; bg.solid_color = {1.0, 0.0, 0.0, 1.0};
+        CompositeLayer fg; fg.is_solid = true; fg.solid_color = {0.0, 1.0, 0.0, 1.0}; fg.wipe_enabled = true; fg.wipe_progress = 0.5;
+        auto out = gpu.compose_frame({bg, fg}, 16, 16);
+        const size_t left_o = (8 * 16 + 2) * 4;
+        const size_t right_o = (8 * 16 + 13) * 4;
+        check("WGPU_COMPOSITE.wipe_50pct", out[left_o + 1] > 240 && out[right_o] > 240,
+              "left_g=" + std::to_string(out[left_o + 1]) + " right_r=" + std::to_string(out[right_o]));
+    }
+    {
+        CompositeLayer bg; bg.is_solid = true; bg.solid_color = {1.0, 0.0, 0.0, 1.0};
+        CompositeLayer pip; pip.is_solid = true; pip.solid_color = {0.0, 0.0, 1.0, 1.0}; pip.scale = 0.5;
+        auto out = gpu.compose_frame({bg, pip}, 16, 16);
+        const size_t corner = 0;
+        const size_t center = (8 * 16 + 8) * 4;
+        check("WGPU_COMPOSITE.pip_scale50", out[corner] > 240 && out[center + 2] > 240);
+    }
+}
+
+void test_audio_mixer_crossfade() {
+    Project p = Project::make_default();
+    const std::string a1 = p.audio_tracks[0].id;
+    MediaAsset a; a.id = generate_uuid(); a.kind = MediaKind::Audio; a.duration = 4.0; a.has_audio = true;
+    p.assets.push_back(a);
+
+    // Constant +0.5 DC signal on Left, 0.0 on Right -> easy exact verification of equal-power gain!
+    std::vector<float> dc_pcm(48000 * 4 * 2, 0.0f);
+    for (size_t i = 0; i < 48000 * 4; ++i) dc_pcm[i * 2] = 0.5f;
+
+    Clip c1; c1.id = generate_uuid(); c1.track_id = a1; c1.kind = ClipKind::Audio; c1.asset_id = a.id; c1.start = 0.0; c1.duration = 2.0;
+    Clip c2; c2.id = generate_uuid(); c2.track_id = a1; c2.kind = ClipKind::Audio; c2.asset_id = a.id; c2.start = 2.0; c2.duration = 2.0;
+    c2.transition_in = Transition{TransitionKind::Dissolve, 1.0};
+    p.clips.push_back(c1);
+    p.clips.push_back(c2);
+
+    AudioMixerCore mixer;
+    mixer.register_pcm_asset(a.id, dc_pcm);
+    mixer.set_project(p);
+
+    // At cut midpoint t=2.0s, both clips contribute sin(pi/4)*0.5 => sum = 2 * 0.7071 * 0.5 = 0.7071!
+    std::vector<float> buf(128 * 2, 0.0f);
+    AudioMeterSnapshot meter{};
+    mixer.render_block(2 * 48000, buf.data(), 128, &meter);
+    const double mid_val = buf[0];
+    check("AUDIO_MIXER.equal_power_midpoint", std::abs(mid_val - 0.7071) < 0.015, "sample=" + std::to_string(mid_val));
+
+    // Verify mute silences track completely.
+    p.audio_tracks[0].muted = true;
+    mixer.set_project(p);
+    mixer.render_block(48000, buf.data(), 128, &meter);
+    check("AUDIO_MIXER.track_mute", meter.peak_l < 1e-6f);
+}
+
+void test_media_decode_scrub_and_export(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_p1_" + generate_uuid().substr(0, 8));
+    fs::create_directories(tmp_dir);
+    const std::string src_mp4 = path_to_utf8(tmp_dir / "synthetic_test.mp4");
+    const std::string scrub_path = path_to_utf8(tmp_dir / "synthetic.scrub");
+    const std::string out_mp4 = path_to_utf8(tmp_dir / "export_out.mp4");
+    const std::string out_wav = path_to_utf8(tmp_dir / "export_out.wav");
+
+    // 1. Generate deterministic red/blue + 440Hz synthetic MP4.
+    const bool gen_ok = generate_synthetic_test_mp4(src_mp4, 640, 360, 30.0, 2.0, 440.0);
+    check("MEDIA.generate_synth_mp4", gen_ok && fs::exists(utf8_to_path(src_mp4)));
+    if (!gen_ok) return;
+
+    // 2. Probe metadata & 200Hz waveform.
+    const auto probe = probe_media_file(src_mp4);
+    check("MEDIA.probe", probe.ok && probe.asset.width == 640 && probe.asset.height == 360 && probe.asset.has_audio && probe.asset.duration >= 1.8,
+          probe.video_codec + "/" + probe.audio_codec + " dur=" + std::to_string(probe.asset.duration));
+    const auto wf = extract_waveform(src_mp4, 200);
+    float max_wf = 0.0f;
+    for (float v : wf.peak) max_wf = std::max(max_wf, v);
+    check("MEDIA.waveform_200hz", wf.peak.size() >= 300 && max_wf > 0.35f && max_wf < 0.7f,
+          "buckets=" + std::to_string(wf.peak.size()) + " peak=" + std::to_string(max_wf));
+
+    // 3. Hardware-preferred decode check (D3D11VA on Windows with auto fallback).
+    VideoDecoderStream dec;
+    const bool open_ok = dec.open(src_mp4, 1920, true);
+    VideoFrameRGBA f_early, f_late;
+    const bool d1 = open_ok && dec.decode_at(0.25, f_early);
+    const bool d2 = open_ok && dec.decode_at(1.50, f_late);
+    const size_t mid_px = (static_cast<size_t>(f_early.height / 2) * f_early.width + f_early.width / 2) * 4;
+    const bool red_ok = d1 && f_early.rgba[mid_px] > 170 && f_early.rgba[mid_px + 2] < 70;
+    const bool blue_ok = d2 && f_late.rgba[mid_px + 2] > 170 && f_late.rgba[mid_px] < 70;
+    check("MEDIA.hw_decode_truth", red_ok && blue_ok,
+          std::string(dec.using_hw() ? "HW(D3D11VA)" : "CPU") + " early_r=" + std::to_string(d1 ? f_early.rgba[mid_px] : 0) +
+          " late_b=" + std::to_string(d2 ? f_late.rgba[mid_px + 2] : 0));
+
+    // 4. 12fps mmap ScrubCache build & timed readback.
+    const bool built_scrub = ScrubCache::build(src_mp4, scrub_path, 12.0f, 640);
+    ScrubCache sc;
+    const bool mapped_ok = built_scrub && sc.open_mapped(scrub_path);
+    VideoFrameRGBA sf;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool read_ok = mapped_ok && sc.read_frame_at(1.50, sf);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const size_t smid = read_ok ? (static_cast<size_t>(sf.height / 2) * sf.width + sf.width / 2) * 4 : 0;
+    check("MEDIA.scrub_cache_mmap", read_ok && sc.frame_count() >= 20 && sf.rgba[smid + 2] > 160,
+          "frames=" + std::to_string(sc.frame_count()) + " decode_ms=" + std::to_string(ms));
+    sc.close();
+
+    // 5. Full timeline export to MP4 (WGSL + HW/LGPL encoder) and 24-bit WAV + readback probe.
+    Project proj = Project::make_default();
+    proj.width = 640;
+    proj.height = 360;
+    proj.fps = 30.0;
+    MediaAsset ma = probe.asset;
+    proj.assets.push_back(ma);
+
+    Clip vc;
+    vc.id = generate_uuid();
+    vc.track_id = proj.video_tracks[0].id;
+    vc.kind = ClipKind::Video;
+    vc.asset_id = ma.id;
+    vc.start = 0.0;
+    vc.duration = 1.5;
+    ColorGrade g; g.saturation = -100.0; // Desaturate red/blue into monochrome on export!
+    vc.grade = g;
+    proj.clips.push_back(vc);
+
+    ExportOptions mp4_opts;
+    mp4_opts.output_path = out_mp4;
+    mp4_opts.format = ExportFormat::Mp4;
+    mp4_opts.codec = ExportCodec::H264;
+    const auto mp4_res = export_project(proj, gpu, mp4_opts);
+    const auto out_probe = mp4_res.ok ? probe_media_file(out_mp4) : MediaProbeResult{};
+
+    // Verify the exported frame is actually desaturated monochrome (|R - B| < 18 after YUV compression).
+    VideoDecoderStream exp_dec;
+    VideoFrameRGBA exp_f;
+    bool mono_ok = false;
+    if (out_probe.ok && exp_dec.open(out_mp4, 640, false) && exp_dec.decode_at(0.25, exp_f)) {
+        const size_t o = (static_cast<size_t>(exp_f.height / 2) * exp_f.width + exp_f.width / 2) * 4;
+        mono_ok = std::abs(static_cast<int>(exp_f.rgba[o]) - static_cast<int>(exp_f.rgba[o + 2])) < 18;
+    }
+    check("EXPORT.mp4_hw_pipeline", mp4_res.ok && out_probe.ok && out_probe.asset.has_audio && mono_ok,
+          "enc=" + mp4_res.video_encoder_used + " frames=" + std::to_string(mp4_res.frames_written));
+
+    ExportOptions wav_opts;
+    wav_opts.output_path = out_wav;
+    wav_opts.format = ExportFormat::Wav;
+    const auto wav_res = export_project(proj, gpu, wav_opts);
+    const auto wav_probe = wav_res.ok ? probe_media_file(out_wav) : MediaProbeResult{};
+    check("EXPORT.wav_24bit", wav_res.ok && wav_probe.ok && wav_probe.asset.duration >= 1.4,
+          "codec=" + wav_probe.audio_codec + " dur=" + std::to_string(wav_probe.asset.duration));
+
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
 }
 
 int run_mcp_stdio_stub() {
@@ -310,7 +451,7 @@ int run_mcp_stdio_stub() {
                     {"result", {
                         {"protocolVersion", "2025-06-18"},
                         {"capabilities", {{"tools", nlohmann::json::object()}}},
-                        {"serverInfo", {{"name", "OpenEditroom"}, {"version", "0.1.0"}}}
+                        {"serverInfo", {{"name", "OpenEditroom"}, {"version", "0.2.0"}}}
                     }}
                 };
                 std::cout << resp.dump() << "\n" << std::flush;
@@ -320,11 +461,10 @@ int run_mcp_stdio_stub() {
                 std::cout << nlohmann::json{
                     {"jsonrpc", "2.0"},
                     {"id", id},
-                    {"error", {{"code", -32601}, {"message", "OpenEditroom Phase 0 bridge: full 44 MCP tools arrive in Phase 2"}}}
+                    {"error", {{"code", -32601}, {"message", "OpenEditroom Phase 1 bridge: full 44 MCP tools arrive in Phase 2"}}}
                 }.dump() << "\n" << std::flush;
             }
         } catch (...) {
-            // Ignore malformed line in stub
         }
     }
     return 0;
@@ -341,7 +481,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 0.1.0 (Phase 0 | C++20 + wgpu-native WGSL)\n";
+            std::cout << "openeditroom-cli 0.2.0 (Phase 1 | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -352,17 +492,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (do_mcp) {
-        return run_mcp_stdio_stub();
-    }
+    if (do_mcp) return run_mcp_stdio_stub();
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 1) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
         test_nle_sticky_and_gaps();
-        test_wgpu_wgsl_pixel_truth(exe_dir, allow_no_gpu);
+
+        WgpuCompositor gpu;
+        gpu.initialize(path_to_utf8(exe_dir / "shaders"));
+        test_wgpu_wgsl_pixel_truth(gpu, allow_no_gpu);
+        test_audio_mixer_crossfade();
+        test_media_decode_scrub_and_export(gpu);
+
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
             std::cerr << "SELFTEST OK\n";
@@ -372,7 +516,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v0.1.0\n"
+    std::cout << "OpenEditroom Native CLI v0.2.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --mcp\n"

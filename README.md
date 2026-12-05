@@ -38,7 +38,7 @@
 ## Roadmap (Windows-First)
 
 - [x] **Phase 0**: Open-source monorepo, categorized `docs/` indexes, C++20 `.room` model + 200-step Undo + SpeedRamp/Sticky math + `wgpu-native` WGSL GPU compositor + headless `--selftest` + Electron 5-theme four-pane shell
-- [ ] **Phase 1**: FFmpeg `libav*` D3D11VA hardware decode pool + WGSL video compositing + Electron `sharedTexture` 4K preview + WASAPI audio master clock + `libjpeg-turbo` `mmap` ScrubCache + full timeline interactions & MP4/WAV hardware export
+- [x] **Phase 1**: FFmpeg 9.1 LGPL `libav*` D3D11VA hardware decode pool + multi-track WGSL compositor (`composite_layer.wgsl`) + `miniaudio` WASAPI 48kHz audio master clock + Win32 `MapViewOfFile` 12fps ScrubCache + `openeditroom_core.node` Node-API addon + interactive Electron timeline, live 3-wheel grading & hardware MP4/WAV export (31/31 `--selftest` passing)
 - [ ] **Phase 2**: Local AI indexing (`whisper.cpp` / `sherpa-onnx` word timestamps, `SigLIP 2` + `YuNet` scene search, STFT BPM beat detection) + full 44-tool MCP server (`127.0.0.1:47920/mcp`) + Windows agent auto-connect (Claude Code / Codex / Claude Desktop / Antigravity)
 - [ ] **Phase 3**: Pro grading & mastering (32³ LUT, 8 looks, `.cube`, Hue/Sat, 64-bin Levels histogram, 48³ chroma key, 64³ Apple Log & 10-bit HDR, FSR 1.0, inspector curves, BS.1770 + Sinc limiter, DeepFilterNet3 voice isolation, FCPXML 1.10)
 - [ ] **Phase 4**: Magic AI orchestration (`@clip`/`@playhead` IME mentions, 7 deterministic fast-paths, local LLM + external CLI sandbox, Draft Diff DAG, swarm cursor overlay)

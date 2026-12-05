@@ -7,61 +7,84 @@ import {
   SelectIcon,
   SparkIcon
 } from './components/Icons'
-import { DemoClip, TimelineCanvas } from './components/TimelineCanvas'
-import type { NativeProbeResult } from '../../preload/index.d'
+import { ColorWheel } from './components/ColorWheel'
+import { ExportModal } from './components/ExportModal'
+import { TimelineCanvas } from './components/TimelineCanvas'
+import {
+  Clip,
+  ColorGrade,
+  defaultColorGrade,
+  makeDefaultProject,
+  makeUuid,
+  MediaAsset,
+  Project,
+  projectDuration,
+  removeClipsFromProject,
+  splitProjectAt
+} from './types/project'
+import type { EngineStatus } from '../../preload/index.d'
 
 type ThemeMode = 'dark' | 'grey' | 'amber' | 'light'
 
-const DEMO_MEDIA = [
-  { name: 'nyc-trip-1.mov', dur: '0:15', grad: 'linear-gradient(135deg,#2e4a62,#1b2638)' },
-  { name: 'golden-hour.mov', dur: '0:42', grad: 'linear-gradient(135deg,#8a5a32,#2b1c12)' },
-  { name: 'birthday-party.mov', dur: '0:31', grad: 'linear-gradient(135deg,#52365c,#1f1626)' },
-  { name: 'beach-4k60.mov', dur: '2:09', grad: 'linear-gradient(135deg,#2a5e5a,#142829)' }
-]
-
-const DEMO_CLIPS: DemoClip[] = [
-  { id: 'c1', trackIndex: 1, kind: 'video', name: 'nyc-trip-1', start: 0, duration: 3.2, gradeTag: 'Warm film', accentTint: '#365670' },
-  { id: 'c2', trackIndex: 1, kind: 'video', name: 'golden-hour', start: 3.2, duration: 4.1, accentTint: '#855832' },
-  { id: 'c3', trackIndex: 1, kind: 'video', name: 'beach-4k60', start: 7.3, duration: 3.8, gradeTag: 'Graded', accentTint: '#2b5f5c' },
-  { id: 'c4', trackIndex: 0, kind: 'text', name: 'Text: OpenEditroom', start: 4.0, duration: 3.0, accentTint: '#554466' },
-  { id: 'a1', trackIndex: 2, kind: 'audio', name: 'nyc-trip-1 (Audio)', start: 0, duration: 7.3, accentTint: '#2f6a47' },
-  { id: 'a2', trackIndex: 3, kind: 'audio', name: 'Score v2  -2.0 dB', start: 0, duration: 11.1, accentTint: '#2f6a47' }
-]
+const PREVIEW_W = 854
+const PREVIEW_H = 480
 
 function formatTimecode(sec: number, fps = 30): string {
   const clamped = Math.max(0, sec)
   const totalFrames = Math.floor(clamped * fps)
-  const f = totalFrames % fps
-  const totalSec = Math.floor(totalFrames / fps)
+  const f = totalFrames % Math.max(1, Math.round(fps))
+  const totalSec = Math.floor(totalFrames / Math.max(1, Math.round(fps)))
   const s = totalSec % 60
   const m = Math.floor(totalSec / 60) % 60
   const h = Math.floor(totalSec / 3600)
   return [h, m, s, f].map((v) => String(v).padStart(2, '0')).join(':')
 }
 
+function rgbaToDataUrl(rgba: Uint8Array, w: number, h: number): string {
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')
+  if (!ctx) return ''
+  const img = new ImageData(new Uint8ClampedArray(rgba), w, h)
+  ctx.putImageData(img, 0, 0)
+  return c.toDataURL('image/jpeg', 0.82)
+}
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>('dark')
+  const [project, setProject] = useState<Project>(() => makeDefaultProject())
+  const [projectTitle, setProjectTitle] = useState('Untitled.room')
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null)
   const [tool, setTool] = useState<'select' | 'blade'>('select')
   const [stripMode, setStripMode] = useState(true)
   const [snapOn, setSnapOn] = useState(true)
   const [stickyOn, setStickyOn] = useState(true)
   const [isPlaying, setIsPlaying] = useState(false)
+  const [showExport, setShowExport] = useState(false)
   const [libWidth, setLibWidth] = useState(252)
   const [timelineHeight, setTimelineHeight] = useState(320)
-  const [projectTitle, setProjectTitle] = useState('Untitled.room')
-  const [probe, setProbe] = useState<NativeProbeResult | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null)
+  const [thumbs, setThumbs] = useState<Record<string, string>>({})
+  const [waveforms, setWaveforms] = useState<Record<string, number[]>>({})
+  const [dragHover, setDragHover] = useState(false)
 
-  // Live inspector sliders
-  const [exposure, setExposure] = useState(0)
-  const [contrast, setContrast] = useState(0)
-  const [saturation, setSaturation] = useState(0)
-  const [temp, setTemp] = useState(0)
+  // 200-step value-snapshot Undo/Redo stacks.
+  const undoStackRef = useRef<Project[]>([])
+  const redoStackRef = useRef<Project[]>([])
+  const liveBaseRef = useRef<Project | null>(null)
 
-  // Playhead lives in a mutable ref so 60Hz playback never triggers React re-renders.
   const playheadRef = useRef(0)
   const tcDomRef = useRef<HTMLSpanElement>(null)
   const meterLRef = useRef<HTMLDivElement>(null)
   const meterRRef = useRef<HTMLDivElement>(null)
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null)
+  const renderInFlightRef = useRef(false)
+  const pendingRenderTimeRef = useRef<number | null>(null)
+
+  const totalDur = projectDuration(project)
+  const selectedClip = project.clips.find((c) => c.id === selectedClipId) ?? null
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -69,46 +92,343 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (window.openEditroom) {
-      void window.openEditroom.probeNative().then(setProbe)
+      void window.openEditroom.getEngineStatus().then(setEngineStatus)
     }
   }, [])
 
-  const updateReadout = useCallback((sec: number, active: boolean) => {
-    if (tcDomRef.current) tcDomRef.current.textContent = formatTimecode(sec, 30)
-    if (meterLRef.current && meterRRef.current) {
-      const l = active ? 25 + Math.abs(Math.sin(sec * 9.5)) * 65 : 0
-      const r = active ? 22 + Math.abs(Math.cos(sec * 8.3)) * 62 : 0
-      meterLRef.current.style.height = `${l}%`
-      meterRRef.current.style.height = `${r}%`
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!isPlaying) {
-      updateReadout(playheadRef.current, false)
+  const paintPreviewAt = useCallback(async (timeSec: number) => {
+    if (!window.openEditroom) return
+    if (renderInFlightRef.current) {
+      pendingRenderTimeRef.current = timeSec
       return
     }
-    let last = performance.now()
-    let raf = 0
-    const tick = (now: number): void => {
-      const dt = (now - last) / 1000
-      last = now
-      playheadRef.current = (playheadRef.current + dt) % 11.1
-      updateReadout(playheadRef.current, true)
-      raf = requestAnimationFrame(tick)
+    renderInFlightRef.current = true
+    try {
+      const frame = await window.openEditroom.renderFrame(timeSec, PREVIEW_W, PREVIEW_H)
+      const canvas = previewCanvasRef.current
+      if (frame && canvas) {
+        if (canvas.width !== frame.width || canvas.height !== frame.height) {
+          canvas.width = frame.width
+          canvas.height = frame.height
+        }
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          const img = new ImageData(new Uint8ClampedArray(frame.rgba), frame.width, frame.height)
+          ctx.putImageData(img, 0, 0)
+        }
+      }
+    } finally {
+      renderInFlightRef.current = false
+      if (pendingRenderTimeRef.current !== null) {
+        const nextT = pendingRenderTimeRef.current
+        pendingRenderTimeRef.current = null
+        void paintPreviewAt(nextT)
+      }
     }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [isPlaying, updateReadout])
+  }, [])
 
-  // Space to toggle play/pause (protected against text inputs).
+  // Sync project JSON to C++20 engine (AudioMixerCore + DecoderPool) and repaint current frame.
+  useEffect(() => {
+    if (!window.openEditroom) return
+    const json = JSON.stringify({ version: 1, project })
+    void window.openEditroom.syncProject(json).then(() => paintPreviewAt(playheadRef.current))
+  }, [project, paintPreviewAt])
+
+  const updateReadout = useCallback((sec: number, peakL: number, peakR: number) => {
+    if (tcDomRef.current) tcDomRef.current.textContent = formatTimecode(sec, project.fps)
+    if (meterLRef.current && meterRRef.current) {
+      meterLRef.current.style.height = `${Math.min(100, peakL * 100)}%`
+      meterRRef.current.style.height = `${Math.min(100, peakR * 100)}%`
+    }
+  }, [project.fps])
+
+  const mutateProject = useCallback((fn: (prev: Project) => Project) => {
+    setProject((prev) => {
+      const next = fn(prev)
+      if (next === prev) return prev
+      undoStackRef.current.push(prev)
+      if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+      redoStackRef.current = []
+      return next
+    })
+  }, [])
+
+  const liveProject = useCallback((fn: (prev: Project) => Project) => {
+    setProject((prev) => {
+      if (!liveBaseRef.current) liveBaseRef.current = prev
+      return fn(prev)
+    })
+  }, [])
+
+  const commitLive = useCallback(() => {
+    if (!liveBaseRef.current) return
+    const base = liveBaseRef.current
+    liveBaseRef.current = null
+    undoStackRef.current.push(base)
+    if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+    redoStackRef.current = []
+  }, [])
+
+  const doUndo = useCallback(() => {
+    liveBaseRef.current = null
+    const prev = undoStackRef.current.pop()
+    if (!prev) return
+    setProject((cur) => {
+      redoStackRef.current.push(cur)
+      return { ...prev, assets: cur.assets }
+    })
+  }, [])
+
+  const doRedo = useCallback(() => {
+    liveBaseRef.current = null
+    const next = redoStackRef.current.pop()
+    if (!next) return
+    setProject((cur) => {
+      undoStackRef.current.push(cur)
+      return { ...next, assets: cur.assets }
+    })
+  }, [])
+
+  const togglePlayback = useCallback(async () => {
+    if (!window.openEditroom) return
+    if (isPlaying) {
+      await window.openEditroom.audioControl('pause')
+      setIsPlaying(false)
+      updateReadout(playheadRef.current, 0, 0)
+    } else {
+      await window.openEditroom.audioControl('seek', playheadRef.current)
+      await window.openEditroom.audioControl('loop', true, project.inPoint ?? 0, project.outPoint ?? totalDur)
+      await window.openEditroom.audioControl('play')
+      setIsPlaying(true)
+    }
+  }, [isPlaying, project.inPoint, project.outPoint, totalDur, updateReadout])
+
+  // Audio-master clock playback polling loop (zero React re-renders).
+  useEffect(() => {
+    if (!isPlaying) return
+    let alive = true
+    let lastFallback = performance.now()
+    let raf = 0
+
+    const loop = async (): Promise<void> => {
+      if (!alive) return
+      const now = performance.now()
+      const dt = (now - lastFallback) / 1000
+      lastFallback = now
+
+      if (window.openEditroom && engineStatus?.audioAvailable) {
+        const snap = await window.openEditroom.audioControl('poll')
+        playheadRef.current = snap.timelineSec % Math.max(0.1, totalDur)
+        updateReadout(playheadRef.current, snap.peakL, snap.peakR)
+      } else {
+        playheadRef.current = (playheadRef.current + dt) % Math.max(0.1, totalDur)
+        updateReadout(playheadRef.current, 0.35, 0.32)
+      }
+      void paintPreviewAt(playheadRef.current)
+      if (alive) raf = requestAnimationFrame(() => void loop())
+    }
+    raf = requestAnimationFrame(() => void loop())
+    return () => {
+      alive = false
+      cancelAnimationFrame(raf)
+    }
+  }, [isPlaying, engineStatus?.audioAvailable, totalDur, updateReadout, paintPreviewAt])
+
+  const importFiles = useCallback(async (paths: string[]) => {
+    if (!window.openEditroom || paths.length === 0) return
+    const newAssets: MediaAsset[] = []
+    for (const filePath of paths) {
+      const probed = await window.openEditroom.probeMedia(filePath)
+      if (!probed.ok || !probed.id || !probed.name || !probed.kind) continue
+      const asset: MediaAsset = {
+        id: probed.id,
+        path: filePath,
+        name: probed.name,
+        kind: probed.kind,
+        duration: probed.duration || 5.0,
+        width: probed.width || 0,
+        height: probed.height || 0,
+        fps: probed.fps || 30,
+        hasAudio: Boolean(probed.hasAudio)
+      }
+      newAssets.push(asset)
+      if (probed.waveformRms && probed.waveformRms.length > 0) {
+        setWaveforms((prev) => ({ ...prev, [asset.id]: probed.waveformRms! }))
+      }
+      if (asset.kind !== 'audio') {
+        const th = await window.openEditroom.renderThumbnail(filePath, Math.min(0.5, asset.duration * 0.25), 320)
+        if (th) {
+          const url = rgbaToDataUrl(th.rgba, th.width, th.height)
+          setThumbs((prev) => ({ ...prev, [asset.id]: url }))
+        }
+      }
+    }
+    if (newAssets.length > 0) {
+      setProject((prev) => {
+        const next = { ...prev, assets: [...prev.assets, ...newAssets] }
+        if (!prev.settingsLocked) {
+          const firstVid = newAssets.find((a) => a.kind === 'video' && a.width > 0)
+          if (firstVid) {
+            next.width = firstVid.width
+            next.height = firstVid.height
+            next.fps = Math.round(firstVid.fps * 1000) / 1000
+            next.settingsLocked = true
+          }
+        }
+        return next
+      })
+    }
+  }, [])
+
+  const appendAssetToTimeline = useCallback((asset: MediaAsset) => {
+    mutateProject((prev) => {
+      const start = projectDuration(prev) > 0.11 ? prev.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
+      const v1 = prev.videoTracks[0].id
+      const a1 = prev.audioTracks[0].id
+      const linkId = asset.kind === 'video' && asset.hasAudio ? makeUuid() : undefined
+      const added: Clip[] = []
+
+      if (asset.kind === 'audio') {
+        added.push({
+          id: makeUuid(),
+          trackID: a1,
+          kind: 'audio',
+          assetID: asset.id,
+          start,
+          duration: asset.duration,
+          sourceStart: 0,
+          speed: 1,
+          fadeIn: 0,
+          fadeOut: 0,
+          gainDB: 0,
+          color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+          text: { string: 'Text', fontName: 'Helvetica', bold: true, size: 110, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 }
+        })
+      } else {
+        added.push({
+          id: makeUuid(),
+          trackID: v1,
+          kind: asset.kind,
+          assetID: asset.id,
+          start,
+          duration: asset.duration,
+          sourceStart: 0,
+          speed: 1,
+          fadeIn: 0,
+          fadeOut: 0,
+          gainDB: 0,
+          linkID: linkId,
+          color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+          text: { string: 'Text', fontName: 'Helvetica', bold: true, size: 110, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 },
+          grade: defaultColorGrade()
+        })
+        if (linkId) {
+          added.push({
+            id: makeUuid(),
+            trackID: a1,
+            kind: 'audio',
+            assetID: asset.id,
+            start,
+            duration: asset.duration,
+            sourceStart: 0,
+            speed: 1,
+            fadeIn: 0,
+            fadeOut: 0,
+            gainDB: 0,
+            linkID: linkId,
+            color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+            text: { string: 'Text', fontName: 'Helvetica', bold: true, size: 110, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 }
+          })
+        }
+      }
+      setSelectedClipId(added[0].id)
+      return { ...prev, clips: [...prev.clips, ...added] }
+    })
+  }, [mutateProject])
+
+  const handleOpenRoom = useCallback(async () => {
+    const res = await window.openEditroom?.openRoomDialog()
+    if (!res) return
+    try {
+      const parsed = JSON.parse(res.content)
+      const proj = (parsed.project ?? parsed) as Project
+      undoStackRef.current = []
+      redoStackRef.current = []
+      setProject(proj)
+      const parts = res.filePath.split(/[\\/]/)
+      setProjectTitle(parts[parts.length - 1] || 'Project.room')
+      setSelectedClipId(null)
+    } catch {
+      // ignore invalid json
+    }
+  }, [])
+
+  const handleSaveRoom = useCallback(async () => {
+    const json = JSON.stringify({ version: 1, project }, null, 2) + '\n'
+    const saved = await window.openEditroom?.saveRoomDialog(json, projectTitle)
+    if (saved) {
+      const parts = saved.split(/[\\/]/)
+      setProjectTitle(parts[parts.length - 1] || projectTitle)
+    }
+  }, [project, projectTitle])
+
+  const updateSelectedGrade = (patch: Partial<ColorGrade>, commit = false): void => {
+    if (!selectedClipId) return
+    const updater = (prev: Project): Project => ({
+      ...prev,
+      clips: prev.clips.map((c) => {
+        if (c.id !== selectedClipId) return c
+        return { ...c, grade: { ...(c.grade ?? defaultColorGrade()), ...patch } }
+      })
+    })
+    if (commit) {
+      liveProject(updater)
+      commitLive()
+    } else {
+      liveProject(updater)
+    }
+  }
+
+  const updateSelectedClip = (patch: Partial<Clip>): void => {
+    if (!selectedClipId) return
+    mutateProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => (c.id === selectedClipId ? { ...c, ...patch } : c))
+    }))
+  }
+
+  // Global keyboard shortcuts (strictly isolated from text inputs).
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const tag = (e.target as HTMLElement | null)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+
+      const mod = e.ctrlKey || e.metaKey
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) doRedo()
+        else doUndo()
+        return
+      }
+      if (mod && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        void handleSaveRoom()
+        return
+      }
+      if (mod && e.key.toLowerCase() === 'o') {
+        e.preventDefault()
+        void handleOpenRoom()
+        return
+      }
+      if (mod && e.key.toLowerCase() === 'i') {
+        e.preventDefault()
+        void window.openEditroom?.openImportDialog().then(importFiles)
+        return
+      }
+
       if (e.code === 'Space') {
         e.preventDefault()
-        setIsPlaying((p) => !p)
+        void togglePlayback()
       } else if (e.key.toLowerCase() === 'v') {
         setTool('select')
       } else if (e.key.toLowerCase() === 'c') {
@@ -117,66 +437,81 @@ export const App: React.FC = () => {
         setSnapOn((v) => !v)
       } else if (e.key.toLowerCase() === 'r') {
         setStickyOn((v) => !v)
+      } else if (e.key.toLowerCase() === 'b') {
+        mutateProject((prev) => splitProjectAt(prev, playheadRef.current, selectedClipId ? new Set([selectedClipId]) : undefined))
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedClipId) {
+          e.preventDefault()
+          const target = project.clips.find((c) => c.id === selectedClipId)
+          const ids = new Set<string>([selectedClipId])
+          if (target?.linkID) {
+            project.clips.filter((c) => c.linkID === target.linkID).forEach((c) => ids.add(c.id))
+          }
+          mutateProject((prev) => removeClipsFromProject(prev, ids, e.shiftKey))
+          setSelectedClipId(null)
+        }
+      } else if (e.key.toLowerCase() === 'm') {
+        mutateProject((prev) => ({
+          ...prev,
+          markers: [
+            ...(prev.markers ?? []),
+            { id: makeUuid(), time: playheadRef.current, name: `Marker ${(prev.markers?.length ?? 0) + 1}`, tint: 'yellow' }
+          ]
+        }))
+      } else if (e.key.toLowerCase() === 'i') {
+        mutateProject((prev) => ({ ...prev, inPoint: playheadRef.current }))
+      } else if (e.key.toLowerCase() === 'o') {
+        mutateProject((prev) => ({ ...prev, outPoint: playheadRef.current }))
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [togglePlayback, doUndo, doRedo, handleSaveRoom, handleOpenRoom, importFiles, mutateProject, selectedClipId, project.clips])
 
-  const startLibResize = (e: React.MouseEvent): void => {
-    const startX = e.clientX
-    const startW = libWidth
-    const onMove = (ev: MouseEvent): void => {
-      setLibWidth(Math.max(190, Math.min(440, startW + (ev.clientX - startX))))
-    }
-    const onUp = (): void => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-  }
+  const filteredAssets = project.assets.filter((a) =>
+    a.name.toLowerCase().includes(searchQuery.trim().toLowerCase())
+  )
 
-  const startTimelineResize = (e: React.MouseEvent): void => {
-    const startY = e.clientY
-    const startH = timelineHeight
-    const onMove = (ev: MouseEvent): void => {
-      const maxH = Math.max(200, window.innerHeight - 280)
-      setTimelineHeight(Math.max(170, Math.min(maxH, startH - (ev.clientY - startY))))
-    }
-    const onUp = (): void => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-  }
+  const grade = selectedClip?.grade ?? defaultColorGrade()
 
-  const handleOpenRoom = async (): Promise<void> => {
-    const res = await window.openEditroom?.openRoomDialog()
-    if (!res) return
-    const parts = res.filePath.split(/[\\/]/)
-    setProjectTitle(parts[parts.length - 1] || 'Project.room')
-  }
-
-  const previewFilter = `brightness(${Math.pow(2, exposure * 0.45).toFixed(2)}) contrast(${(1 + contrast / 80).toFixed(2)}) saturate(${(1 + saturation / 100).toFixed(2)}) sepia(${Math.max(0, temp / 120).toFixed(2)})`
+  const orderedTrackLabels = [
+    ...project.videoTracks.map((t, i) => ({ track: t, label: `V${i + 1}` })).reverse(),
+    ...project.audioTracks.map((t, i) => ({ track: t, label: `A${i + 1}` }))
+  ]
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragOver={(e) => {
+        e.preventDefault()
+        setDragHover(true)
+      }}
+      onDragLeave={() => setDragHover(false)}
+      onDrop={(e) => {
+        e.preventDefault()
+        setDragHover(false)
+        const files = Array.from(e.dataTransfer.files)
+        const paths = files.map((f) => window.openEditroom?.getPathForFile(f)).filter(Boolean)
+        if (paths.length > 0) void importFiles(paths)
+      }}
+    >
       <header className="titlebar">
         <div className="tab-strip">
-          <button className="tab-pill active" onClick={handleOpenRoom} title="Open .room project">
+          <button className="tab-pill active" onClick={() => void handleOpenRoom()} title="Open .room project (Ctrl+O)">
             <FolderOpenIcon />
             <span>{projectTitle}</span>
           </button>
+          <button className="tool-btn" onClick={() => void handleSaveRoom()} title="Save .room (Ctrl+S)">
+            Save
+          </button>
         </div>
 
-        <div className="gpu-badge mono" title={probe?.version ?? 'Probing native engine...'}>
-          <span className={`gpu-dot ${probe?.ok ? '' : 'warn'}`} />
+        <div className="gpu-badge mono" title={engineStatus?.gpuError || 'wgpu-native WGSL + FFmpeg 9.1 LGPL + WASAPI'}>
+          <span className={`gpu-dot ${engineStatus?.addonLoaded && engineStatus?.gpuAvailable ? '' : 'warn'}`} />
           <span>
-            {probe
-              ? `${probe.gpu} · ${probe.passed} checks`
-              : 'Probing wgpu-native WGSL...'}
+            {engineStatus?.addonLoaded
+              ? `${engineStatus.deviceName} [${engineStatus.backendName}]${engineStatus.audioAvailable ? ' · WASAPI' : ''}`
+              : 'Loading native engine...'}
           </span>
         </div>
 
@@ -190,54 +525,98 @@ export const App: React.FC = () => {
           Theme: {theme}
         </button>
 
-        <button className="pill-btn">
+        <button className="pill-btn" title="Magic AI & 44 MCP Tools arrive in Phase 2/4">
           <SparkIcon />
           <span>Magic</span>
         </button>
-        <button className="pill-btn prominent">Export</button>
+        <button className="pill-btn prominent" onClick={() => setShowExport(true)}>
+          Export
+        </button>
       </header>
 
       <div className="workspace-top">
-        <aside className="library-pane" style={{ width: libWidth }}>
+        <aside
+          className="library-pane"
+          style={{
+            width: libWidth,
+            outline: dragHover ? '2px solid var(--accent)' : 'none',
+            outlineOffset: -2
+          }}
+        >
           <div className="pane-header">
             <span className="section-label">MEDIA</span>
-            <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10 }}>
-              .room v1
-            </span>
+            <button
+              className="tool-btn active"
+              onClick={() => void window.openEditroom?.openImportDialog().then(importFiles)}
+              title="Import local media (Ctrl+I)"
+            >
+              + Import
+            </button>
           </div>
-          <input className="search-box" placeholder='Search scenes or "spoken words"...' />
+          <input
+            className="search-box"
+            placeholder='Filter media...'
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
           <div className="media-grid">
-            {DEMO_MEDIA.map((m) => (
-              <div key={m.name} className="media-card">
-                <div className="media-thumb" style={{ background: m.grad }}>
-                  <span className="media-duration mono">{m.dur}</span>
-                </div>
-                <span className="media-name">{m.name}</span>
+            {filteredAssets.length === 0 ? (
+              <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
+                Drop video, audio, or images anywhere<br />or click <strong>+ Import</strong> (Ctrl+I)
               </div>
-            ))}
+            ) : (
+              filteredAssets.map((a) => (
+                <div
+                  key={a.id}
+                  className="media-card"
+                  onDoubleClick={() => appendAssetToTimeline(a)}
+                  title="Double-click to append to timeline"
+                >
+                  <div
+                    className="media-thumb"
+                    style={{
+                      background: thumbs[a.id]
+                        ? `url(${thumbs[a.id]}) center/cover no-repeat`
+                        : a.kind === 'audio'
+                          ? 'linear-gradient(135deg,#244d35,#132319)'
+                          : 'linear-gradient(135deg,#2b3a4a,#141920)'
+                    }}
+                  >
+                    <span className="media-duration mono">
+                      {Math.floor(a.duration / 60)}:{String(Math.floor(a.duration % 60)).padStart(2, '0')}
+                    </span>
+                  </div>
+                  <span className="media-name">{a.name}</span>
+                </div>
+              ))
+            )}
           </div>
         </aside>
 
-        <div className="splitter-v" onMouseDown={startLibResize} />
+        <div
+          className="splitter-v"
+          onMouseDown={(e) => {
+            const startX = e.clientX
+            const startW = libWidth
+            const onMove = (ev: MouseEvent): void => setLibWidth(Math.max(190, Math.min(440, startW + (ev.clientX - startX))))
+            const onUp = (): void => {
+              window.removeEventListener('mousemove', onMove)
+              window.removeEventListener('mouseup', onUp)
+            }
+            window.addEventListener('mousemove', onMove)
+            window.addEventListener('mouseup', onUp)
+          }}
+        />
 
         <main className="preview-pane">
           <div className="viewer-stage">
-            <div
+            <canvas
+              ref={previewCanvasRef}
+              width={PREVIEW_W}
+              height={PREVIEW_H}
               className="viewer-frame"
-              style={{
-                background: 'radial-gradient(circle at 35% 35%, #3c647d 0%, #1a2433 55%, #0c0e12 100%)',
-                filter: previewFilter
-              }}
-            >
-              <div style={{ textAlign: 'center', color: '#f2f2f0' }}>
-                <div style={{ fontSize: 24, fontWeight: 600, letterSpacing: '-0.01em' }}>
-                  OpenEditroom
-                </div>
-                <div className="mono" style={{ fontSize: 11, opacity: 0.72, marginTop: 6 }}>
-                  Electron + C++20 + wgpu-native (WGSL) · Windows-First
-                </div>
-              </div>
-            </div>
+              style={{ background: '#000', objectFit: 'contain' }}
+            />
           </div>
 
           <div className="transport-bar">
@@ -245,15 +624,15 @@ export const App: React.FC = () => {
               <span ref={tcDomRef} className="timecode-main mono">
                 00:00:00:00
               </span>
-              <span className="timecode-total mono">/ 00:00:11:03</span>
+              <span className="timecode-total mono">/ {formatTimecode(totalDur, project.fps)}</span>
             </div>
 
-            <button className="play-btn" onClick={() => setIsPlaying((p) => !p)} title="Play / Pause (Space)">
+            <button className="play-btn" onClick={() => void togglePlayback()} title="Play / Pause (Space)">
               {isPlaying ? <PauseIcon /> : <PlayIcon />}
             </button>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 12 }}>
-              <div className="meter-wrap" title="Master L/R Peak Meter">
+              <div className="meter-wrap" title="Master L/R Peak Meter (WASAPI 48kHz)">
                 <div className="meter-bar">
                   <div ref={meterLRef} className="meter-fill" style={{ height: '0%' }} />
                 </div>
@@ -261,155 +640,343 @@ export const App: React.FC = () => {
                   <div ref={meterRRef} className="meter-fill" style={{ height: '0%' }} />
                 </div>
               </div>
-              <span className="tool-btn active mono">Fit</span>
+              <span className="tool-btn active mono">
+                {project.width}×{project.height}
+              </span>
             </div>
           </div>
         </main>
 
         <aside className="inspector-pane">
           <div className="pane-header">
-            <span style={{ fontSize: 13, fontWeight: 600 }}>nyc-trip-1</span>
+            <span style={{ fontSize: 13, fontWeight: 600 }}>
+              {selectedClip ? (selectedClip.kind === 'solid' ? 'Solid' : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip') : 'Sequence'}
+            </span>
             <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10 }}>
-              32³ WGSL LUT
+              {selectedClip ? '32³ WGSL LUT' : `${project.fps} fps`}
             </span>
           </div>
-          <div className="inspector-body">
-            <div>
-              <div className="section-label" style={{ marginBottom: 10 }}>
-                GRADE
-              </div>
-              <div className="wheels-row">
-                {['Shadows', 'Midtones', 'Highlights'].map((label) => (
-                  <div key={label} className="wheel-item">
-                    <div className="color-wheel">
-                      <div className="wheel-dot" />
-                    </div>
-                    <span style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>{label}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
 
-            <div>
-              <div className="param-row">
-                <span style={{ color: 'var(--text-dim)' }}>Exposure</span>
-                <input
-                  type="range"
-                  min={-2}
-                  max={2}
-                  step={0.05}
-                  value={exposure}
-                  onChange={(e) => setExposure(Number(e.target.value))}
-                />
-                <span className="param-val mono">
-                  {exposure >= 0 ? `+${exposure.toFixed(2)}` : exposure.toFixed(2)}
-                </span>
+          <div className="inspector-body">
+            {!selectedClip ? (
+              <div style={{ color: 'var(--text-dim)', lineHeight: 1.7 }}>
+                <div className="section-label" style={{ marginBottom: 8 }}>SEQUENCE</div>
+                <div className="mono" style={{ fontSize: 11 }}>Frame: {project.width} × {project.height}</div>
+                <div className="mono" style={{ fontSize: 11 }}>Rate: {project.fps} fps</div>
+                <div className="mono" style={{ fontSize: 11 }}>Clips: {project.clips.length}</div>
+                <div style={{ marginTop: 14, color: 'var(--text-faint)' }}>
+                  Click any clip on the timeline to grade with the real GPU 32³ 3D LUT shader, adjust fades, transitions, or transform.
+                </div>
               </div>
-              <div className="param-row">
-                <span style={{ color: 'var(--text-dim)' }}>Contrast</span>
-                <input
-                  type="range"
-                  min={-50}
-                  max={50}
-                  step={1}
-                  value={contrast}
-                  onChange={(e) => setContrast(Number(e.target.value))}
-                />
-                <span className="param-val mono">{contrast}</span>
-              </div>
-              <div className="param-row">
-                <span style={{ color: 'var(--text-dim)' }}>Saturate</span>
-                <input
-                  type="range"
-                  min={-100}
-                  max={100}
-                  step={1}
-                  value={saturation}
-                  onChange={(e) => setSaturation(Number(e.target.value))}
-                />
-                <span className="param-val mono">{saturation}</span>
-              </div>
-              <div className="param-row">
-                <span style={{ color: 'var(--text-dim)' }}>Temp</span>
-                <input
-                  type="range"
-                  min={-50}
-                  max={50}
-                  step={1}
-                  value={temp}
-                  onChange={(e) => setTemp(Number(e.target.value))}
-                />
-                <span className="param-val mono">{temp}</span>
-              </div>
-            </div>
+            ) : (
+              <>
+                <div>
+                  <div className="section-label" style={{ marginBottom: 10 }}>GRADE (GPU WGSL)</div>
+                  <div className="wheels-row">
+                    <ColorWheel
+                      label="Shadows"
+                      value={grade.shadows}
+                      onChange={(pt) => updateSelectedGrade({ shadows: pt })}
+                      onCommit={commitLive}
+                    />
+                    <ColorWheel
+                      label="Midtones"
+                      value={grade.midtones}
+                      onChange={(pt) => updateSelectedGrade({ midtones: pt })}
+                      onCommit={commitLive}
+                    />
+                    <ColorWheel
+                      label="Highlights"
+                      value={grade.highlights}
+                      onChange={(pt) => updateSelectedGrade({ highlights: pt })}
+                      onCommit={commitLive}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Exposure</span>
+                    <input
+                      type="range"
+                      min={-2}
+                      max={2}
+                      step={0.05}
+                      value={grade.exposure}
+                      onChange={(e) => updateSelectedGrade({ exposure: Number(e.target.value) })}
+                      onMouseUp={commitLive}
+                    />
+                    <span className="param-val mono">
+                      {grade.exposure >= 0 ? `+${grade.exposure.toFixed(2)}` : grade.exposure.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Contrast</span>
+                    <input
+                      type="range"
+                      min={-50}
+                      max={50}
+                      step={1}
+                      value={grade.contrast}
+                      onChange={(e) => updateSelectedGrade({ contrast: Number(e.target.value) })}
+                      onMouseUp={commitLive}
+                    />
+                    <span className="param-val mono">{grade.contrast}</span>
+                  </div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Saturate</span>
+                    <input
+                      type="range"
+                      min={-100}
+                      max={100}
+                      step={1}
+                      value={grade.saturation}
+                      onChange={(e) => updateSelectedGrade({ saturation: Number(e.target.value) })}
+                      onMouseUp={commitLive}
+                    />
+                    <span className="param-val mono">{grade.saturation}</span>
+                  </div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Temp</span>
+                    <input
+                      type="range"
+                      min={-50}
+                      max={50}
+                      step={1}
+                      value={grade.temperature}
+                      onChange={(e) => updateSelectedGrade({ temperature: Number(e.target.value) })}
+                      onMouseUp={commitLive}
+                    />
+                    <span className="param-val mono">{grade.temperature}</span>
+                  </div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Tint</span>
+                    <input
+                      type="range"
+                      min={-50}
+                      max={50}
+                      step={1}
+                      value={grade.tint}
+                      onChange={(e) => updateSelectedGrade({ tint: Number(e.target.value) })}
+                      onMouseUp={commitLive}
+                    />
+                    <span className="param-val mono">{grade.tint}</span>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="section-label" style={{ marginBottom: 8 }}>FADE & TRANSITION</div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Fade In</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.min(5, selectedClip.duration)}
+                      step={0.05}
+                      value={selectedClip.fadeIn}
+                      onChange={(e) => updateSelectedClip({ fadeIn: Number(e.target.value) })}
+                    />
+                    <span className="param-val mono">{selectedClip.fadeIn.toFixed(2)}s</span>
+                  </div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Fade Out</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.min(5, selectedClip.duration)}
+                      step={0.05}
+                      value={selectedClip.fadeOut}
+                      onChange={(e) => updateSelectedClip({ fadeOut: Number(e.target.value) })}
+                    />
+                    <span className="param-val mono">{selectedClip.fadeOut.toFixed(2)}s</span>
+                  </div>
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>Volume</span>
+                    <input
+                      type="range"
+                      min={-60}
+                      max={12}
+                      step={0.5}
+                      value={selectedClip.gainDB}
+                      onChange={(e) => updateSelectedClip({ gainDB: Number(e.target.value) })}
+                    />
+                    <span className="param-val mono">{selectedClip.gainDB.toFixed(1)}dB</span>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </aside>
       </div>
 
-      <div className="splitter-h" onMouseDown={startTimelineResize} />
+      <div
+        className="splitter-h"
+        onMouseDown={(e) => {
+          const startY = e.clientY
+          const startH = timelineHeight
+          const onMove = (ev: MouseEvent): void => {
+            const maxH = Math.max(200, window.innerHeight - 280)
+            setTimelineHeight(Math.max(170, Math.min(maxH, startH - (ev.clientY - startY))))
+          }
+          const onUp = (): void => {
+            window.removeEventListener('mousemove', onMove)
+            window.removeEventListener('mouseup', onUp)
+          }
+          window.addEventListener('mousemove', onMove)
+          window.addEventListener('mouseup', onUp)
+        }}
+      />
 
       <section className="timeline-pane" style={{ height: timelineHeight }}>
         <div className="timeline-toolbar">
           <div className="tool-group">
-            <button
-              className={`tool-btn ${tool === 'select' ? 'active' : ''}`}
-              onClick={() => setTool('select')}
-              title="Select (V)"
-            >
+            <button className={`tool-btn ${tool === 'select' ? 'active' : ''}`} onClick={() => setTool('select')} title="Select (V)">
               <SelectIcon />
             </button>
-            <button
-              className={`tool-btn ${tool === 'blade' ? 'active' : ''}`}
-              onClick={() => setTool('blade')}
-              title="Blade (C)"
-            >
+            <button className={`tool-btn ${tool === 'blade' ? 'active' : ''}`} onClick={() => setTool('blade')} title="Blade (C)">
               <BladeIcon />
             </button>
-            <button className="tool-btn">Split</button>
-            <button className="tool-btn">Delete</button>
+            <button
+              className="tool-btn"
+              onClick={() =>
+                mutateProject((prev) => splitProjectAt(prev, playheadRef.current, selectedClipId ? new Set([selectedClipId]) : undefined))
+              }
+              title="Split at playhead (B)"
+            >
+              Split
+            </button>
+            <button
+              className="tool-btn"
+              disabled={!selectedClipId}
+              onClick={() => {
+                if (!selectedClipId) return
+                mutateProject((prev) => removeClipsFromProject(prev, new Set([selectedClipId]), false))
+                setSelectedClipId(null)
+              }}
+              title="Delete (Del / Shift+Del for Ripple)"
+            >
+              Delete
+            </button>
+            <button className="tool-btn" onClick={doUndo} title="Undo (Ctrl+Z)">Undo</button>
+            <button className="tool-btn" onClick={doRedo} title="Redo (Ctrl+Shift+Z)">Redo</button>
           </div>
 
           <div className="tool-group">
-            <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={() => setStripMode((v) => !v)}>
-              Strip
-            </button>
-            <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={() => setSnapOn((v) => !v)}>
-              Snap
-            </button>
-            <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={() => setStickyOn((v) => !v)}>
-              Sticky
-            </button>
+            <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={() => setStripMode((v) => !v)}>Strip</button>
+            <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={() => setSnapOn((v) => !v)}>Snap</button>
+            <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={() => setStickyOn((v) => !v)}>Sticky</button>
           </div>
         </div>
 
         <div className="timeline-body">
           <div className="track-headers">
-            {['V2', 'V1', 'A1', 'A2'].map((label) => (
-              <div key={label} className="track-header-row">
+            {orderedTrackLabels.map(({ track, label }) => (
+              <div key={track.id} className="track-header-row">
                 <span style={{ fontWeight: 600, color: 'var(--text-dim)' }}>{label}</span>
-                {label.startsWith('A') ? (
-                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-                    M  S  0.0 dB
-                  </span>
+                {track.kind === 'audio' ? (
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      className={`tool-btn ${track.muted ? 'active' : ''}`}
+                      style={{ padding: '0 5px', height: 20, fontSize: 10 }}
+                      onClick={() =>
+                        mutateProject((prev) => ({
+                          ...prev,
+                          audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, muted: !t.muted } : t))
+                        }))
+                      }
+                    >
+                      M
+                    </button>
+                    <button
+                      className={`tool-btn ${track.solo ? 'active' : ''}`}
+                      style={{ padding: '0 5px', height: 20, fontSize: 10 }}
+                      onClick={() =>
+                        mutateProject((prev) => ({
+                          ...prev,
+                          audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, solo: !t.solo } : t))
+                        }))
+                      }
+                    >
+                      S
+                    </button>
+                  </div>
                 ) : (
-                  <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>Eye  Lock</span>
+                  <button
+                    className={`tool-btn ${track.hidden ? 'active' : ''}`}
+                    style={{ padding: '0 6px', height: 20, fontSize: 10 }}
+                    onClick={() =>
+                      mutateProject((prev) => ({
+                        ...prev,
+                        videoTracks: prev.videoTracks.map((t) => (t.id === track.id ? { ...t, hidden: !t.hidden } : t))
+                      }))
+                    }
+                  >
+                    {track.hidden ? 'Hidden' : 'Eye'}
+                  </button>
                 )}
               </div>
             ))}
           </div>
 
           <TimelineCanvas
-            clips={DEMO_CLIPS}
+            project={project}
+            waveforms={waveforms}
+            selectedClipId={selectedClipId}
+            tool={tool}
             stripMode={stripMode}
+            snapOn={snapOn}
+            stickyOn={stickyOn}
             themeKey={theme}
             playheadRef={playheadRef}
-            onSeek={(t) => {
+            onSeek={(t, scrubAudio) => {
               playheadRef.current = t
-              updateReadout(t, isPlaying)
+              updateReadout(t, 0, 0)
+              void window.openEditroom?.audioControl('seek', t)
+              if (scrubAudio && !isPlaying) void window.openEditroom?.audioControl('scrub', t)
+              void paintPreviewAt(t)
             }}
+            onSelectClip={setSelectedClipId}
+            onSplitAt={(t, clipId) =>
+              mutateProject((prev) => splitProjectAt(prev, t, clipId ? new Set([clipId]) : undefined))
+            }
+            onMoveOrTrimClip={(clipId, nextStart, nextDuration, nextSourceStart, nextTrackID, stickyDelta) => {
+              liveProject((prev) => {
+                const orig = prev.clips.find((c) => c.id === clipId)
+                if (!orig) return prev
+                const oldEnd = orig.start + orig.duration
+                const delta = stickyDelta !== undefined ? (nextStart + nextDuration) - oldEnd : 0
+                return {
+                  ...prev,
+                  clips: prev.clips.map((c) => {
+                    if (c.id === clipId) {
+                      return {
+                        ...c,
+                        start: nextStart,
+                        duration: nextDuration,
+                        sourceStart: nextSourceStart >= 0 ? nextSourceStart : c.sourceStart,
+                        trackID: nextTrackID || c.trackID
+                      }
+                    }
+                    if (stickyDelta !== undefined && c.trackID === orig.trackID && c.start >= oldEnd - 0.02) {
+                      return { ...c, start: Math.max(0, c.start + delta) }
+                    }
+                    return c
+                  })
+                }
+              })
+            }}
+            onCommitEdit={commitLive}
           />
         </div>
       </section>
+
+      {showExport && (
+        <ExportModal
+          project={project}
+          projectName={projectTitle}
+          onClose={() => setShowExport(false)}
+        />
+      )}
     </div>
   )
 }

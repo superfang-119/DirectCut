@@ -1,0 +1,643 @@
+#include "openeditroom/media_engine.hpp"
+#include "openeditroom/audio_engine.hpp"
+#include "openeditroom/gpu_compositor.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/mathematics.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+
+namespace openeditroom {
+
+namespace {
+
+uint32_t even_dim(uint32_t v) { return std::max<uint32_t>(2, (v / 2) * 2); }
+
+double smoothstep(double p) {
+    p = std::clamp(p, 0.0, 1.0);
+    return p * p * (3.0 - 2.0 * p);
+}
+
+const AVCodec* pick_video_encoder(ExportCodec codec, std::string& chosen_name) {
+    std::vector<const char*> candidates;
+    if (codec == ExportCodec::Hevc) {
+        candidates = {"hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf", "h264_nvenc", "h264_mf", "libopenh264", "mpeg4"};
+    } else {
+        candidates = {"h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264", "mpeg4"};
+    }
+    for (const char* name : candidates) {
+        if (const AVCodec* c = avcodec_find_encoder_by_name(name)) {
+            chosen_name = name;
+            return c;
+        }
+    }
+    chosen_name = "mpeg4";
+    return avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+}
+
+AVCodecContext* open_working_video_encoder(
+    ExportCodec codec,
+    uint32_t width,
+    uint32_t height,
+    double fps,
+    int bitrate_kbps,
+    bool global_header,
+    std::string& chosen_name
+) {
+    std::vector<const char*> candidates;
+    if (codec == ExportCodec::Hevc) {
+        candidates = {"hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264", "mpeg4"};
+    } else {
+        candidates = {"h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264", "mpeg4"};
+    }
+
+    const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
+    for (const char* name : candidates) {
+        const AVCodec* enc = avcodec_find_encoder_by_name(name);
+        if (!enc) continue;
+        AVCodecContext* ctx = avcodec_alloc_context3(enc);
+        if (!ctx) continue;
+
+        ctx->width = static_cast<int>(width);
+        ctx->height = static_cast<int>(height);
+        ctx->time_base = {1, fps_i};
+        ctx->framerate = {fps_i, 1};
+        ctx->gop_size = fps_i * 2;
+        ctx->max_b_frames = 0;
+        ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        ctx->bit_rate = static_cast<int64_t>(bitrate_kbps) * 1000;
+        if (global_header) ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+
+        if (std::strstr(name, "nvenc") != nullptr) {
+            av_opt_set(ctx->priv_data, "preset", "p4", 0);
+            av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+        }
+
+        if (avcodec_open2(ctx, enc, nullptr) >= 0) {
+            chosen_name = name;
+            return ctx;
+        }
+        avcodec_free_context(&ctx);
+    }
+
+    (void)pick_video_encoder(codec, chosen_name);
+    return nullptr;
+}
+
+bool write_packets(AVFormatContext* fmt, AVCodecContext* ctx, AVStream* st, AVPacket* pkt) {
+    while (true) {
+        const int ret = avcodec_receive_packet(ctx, pkt);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return true;
+        if (ret < 0) return false;
+        av_packet_rescale_ts(pkt, ctx->time_base, st->time_base);
+        pkt->stream_index = st->index;
+        const int wret = av_interleaved_write_frame(fmt, pkt);
+        av_packet_unref(pkt);
+        if (wret < 0) return false;
+    }
+}
+
+} // namespace
+
+std::vector<uint8_t> render_project_frame(
+    const Project& project,
+    double time_sec,
+    uint32_t out_width,
+    uint32_t out_height,
+    DecoderPool& decoder_pool,
+    WgpuCompositor& gpu
+) {
+    out_width = even_dim(out_width);
+    out_height = even_dim(out_height);
+
+    // Hold decoded frames alive until gpu.compose_frame() finishes.
+    std::vector<VideoFrameRGBA> decoded_storage;
+    std::vector<CompositeLayer> layers;
+
+    // Video tracks are ordered bottom-to-top (index 0 = V1).
+    for (const auto& track : project.video_tracks) {
+        if (track.hidden) continue;
+
+        // Collect clips on this track sorted by start to evaluate transitions.
+        std::vector<const Clip*> tclips;
+        for (const auto& c : project.clips) {
+            if (c.track_id == track.id && c.kind != ClipKind::Audio) {
+                tclips.push_back(&c);
+            }
+        }
+        std::sort(tclips.begin(), tclips.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+
+        for (size_t i = 0; i < tclips.size(); ++i) {
+            const Clip& c = *tclips[i];
+
+            // Check transition overlap with previous / next clip on the same track.
+            double eff_start = c.start;
+            double eff_end = c.end();
+            double trans_opacity = 1.0;
+            bool wipe_on = false;
+            double wipe_prog = 1.0;
+
+            // Incoming transition on clip `c`.
+            if (c.transition_in.has_value() && i > 0 && std::abs(tclips[i - 1]->end() - c.start) <= 0.02) {
+                const double half = std::min({c.transition_in->duration * 0.5, tclips[i - 1]->duration * 0.49, c.duration * 0.49});
+                const double t0 = c.start - half;
+                const double t1 = c.start + half;
+                if (c.transition_in->kind == TransitionKind::Dissolve || c.transition_in->kind == TransitionKind::Wipe) {
+                    eff_start = t0;
+                    if (time_sec >= t0 && time_sec < t1) {
+                        const double p = std::clamp((time_sec - t0) / std::max(1e-6, t1 - t0), 0.0, 1.0);
+                        if (c.transition_in->kind == TransitionKind::Wipe) {
+                            wipe_on = true;
+                            wipe_prog = smoothstep(p);
+                        } else {
+                            trans_opacity *= p;
+                        }
+                    }
+                } else if (c.transition_in->kind == TransitionKind::DipToBlack) {
+                    if (time_sec >= c.start && time_sec < t1) {
+                        trans_opacity *= std::clamp((time_sec - c.start) / std::max(1e-6, half), 0.0, 1.0);
+                    }
+                }
+            }
+
+            // Outgoing transition triggered by next clip `tclips[i + 1]`.
+            if (i + 1 < tclips.size() && tclips[i + 1]->transition_in.has_value() && std::abs(c.end() - tclips[i + 1]->start) <= 0.02) {
+                const auto& next = *tclips[i + 1];
+                const double half = std::min({next.transition_in->duration * 0.5, c.duration * 0.49, next.duration * 0.49});
+                const double t0 = next.start - half;
+                const double t1 = next.start + half;
+                if (next.transition_in->kind == TransitionKind::Dissolve || next.transition_in->kind == TransitionKind::Wipe) {
+                    eff_end = t1;
+                } else if (next.transition_in->kind == TransitionKind::DipToBlack) {
+                    if (time_sec >= t0 && time_sec < next.start) {
+                        trans_opacity *= std::clamp((next.start - time_sec) / std::max(1e-6, half), 0.0, 1.0);
+                    }
+                }
+            }
+
+            if (time_sec < eff_start || time_sec >= eff_end) continue;
+
+            // Clip fade-in / fade-out curves.
+            double opacity = trans_opacity;
+            if (c.fade_in > 1e-6 && time_sec < c.start + c.fade_in) {
+                opacity *= apply_fade_curve(c.fade_in_curve.value_or(FadeCurve::Linear), (time_sec - c.start) / c.fade_in);
+            }
+            if (c.fade_out > 1e-6 && time_sec > c.end() - c.fade_out) {
+                opacity *= apply_fade_curve(c.fade_out_curve.value_or(FadeCurve::Linear), (c.end() - time_sec) / c.fade_out);
+            }
+
+            CompositeLayer layer;
+            layer.opacity = std::clamp(opacity, 0.0, 1.0);
+            layer.wipe_enabled = wipe_on;
+            layer.wipe_progress = wipe_prog;
+            if (c.transform.has_value()) {
+                layer.scale = c.transform->scale;
+                layer.offset_x = c.transform->x;
+                layer.offset_y = c.transform->y;
+            }
+            if (c.grade.has_value()) {
+                layer.grade = *c.grade;
+            }
+
+            if (c.kind == ClipKind::Solid) {
+                layer.is_solid = true;
+                layer.solid_color = c.color;
+                layers.push_back(std::move(layer));
+            } else if ((c.kind == ClipKind::Video || c.kind == ClipKind::Image) && c.asset_id.has_value()) {
+                const MediaAsset* asset = project.find_asset(*c.asset_id);
+                if (!asset) continue;
+                const std::string& path = asset->playable_path.value_or(asset->path);
+                double src_t = c.is_freeze() ? c.source_start : std::max(0.0, c.source_time_at(time_sec));
+                if (c.reversed.value_or(false) && asset->duration > 0.0) {
+                    src_t = std::clamp(asset->duration - src_t, 0.0, asset->duration);
+                }
+                VideoFrameRGBA frame;
+                if (decoder_pool.decode_frame(path, src_t, std::max(out_width, out_height), frame)) {
+                    decoded_storage.push_back(std::move(frame));
+                    const auto& stored = decoded_storage.back();
+                    layer.is_solid = false;
+                    layer.src_width = stored.width;
+                    layer.src_height = stored.height;
+                    layer.src_rgba = stored.rgba.data();
+                    layers.push_back(std::move(layer));
+                }
+            }
+        }
+    }
+
+    // Re-bind pointers safely (vector reallocation protection if decoded_storage grew).
+    size_t media_idx = 0;
+    for (auto& l : layers) {
+        if (!l.is_solid && media_idx < decoded_storage.size()) {
+            l.src_rgba = decoded_storage[media_idx].rgba.data();
+            ++media_idx;
+        }
+    }
+
+    return gpu.compose_frame(layers, out_width, out_height);
+}
+
+ExportResult export_project(
+    const Project& project,
+    WgpuCompositor& gpu,
+    const ExportOptions& options
+) {
+    ExportResult res;
+    const double t_start = (options.range_only && project.in_point.has_value()) ? std::max(0.0, *project.in_point) : 0.0;
+    const double proj_end = project.duration();
+    const double t_end = (options.range_only && project.out_point.has_value()) ? std::min(proj_end, *project.out_point) : proj_end;
+    const double span = t_end - t_start;
+    if (span <= 1e-3) {
+        res.error = "Project timeline is empty (duration <= 0)";
+        return res;
+    }
+
+    const uint32_t out_w = even_dim(options.width > 0 ? options.width : static_cast<uint32_t>(project.width));
+    const uint32_t out_h = even_dim(options.height > 0 ? options.height : static_cast<uint32_t>(project.height));
+    const double fps = options.fps > 0.0 ? options.fps : project.fps;
+    const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
+    const uint64_t total_frames = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(span * fps)));
+
+    // Prepare AudioMixerCore with decoded assets when audio is included.
+    AudioMixerCore mixer;
+    if (options.include_audio || options.format == ExportFormat::Wav) {
+        mixer.set_project(project);
+        for (const auto& a : project.assets) {
+            if (!a.has_audio && a.kind != MediaKind::Audio) continue;
+            auto pcm = decode_audio_48k_stereo(a.playable_path.value_or(a.path), 1800.0);
+            if (!pcm.empty()) mixer.register_pcm_asset(a.id, std::move(pcm));
+        }
+    }
+
+    // WAV 48kHz 24-bit stereo export path.
+    if (options.format == ExportFormat::Wav) {
+        AVFormatContext* fmt = nullptr;
+        if (avformat_alloc_output_context2(&fmt, nullptr, "wav", options.output_path.c_str()) < 0 || !fmt) {
+            res.error = "Failed to allocate WAV output context";
+            return res;
+        }
+        const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_PCM_S24LE);
+        AVCodecContext* actx = avcodec_alloc_context3(enc);
+        AVStream* ast = avformat_new_stream(fmt, nullptr);
+        actx->sample_rate = AudioMixerCore::kSampleRate;
+        AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
+        av_channel_layout_copy(&actx->ch_layout, &ch);
+        actx->sample_fmt = AV_SAMPLE_FMT_S32; // PCM_S24LE takes S32 input samples shifted left by 8
+        actx->time_base = {1, static_cast<int>(AudioMixerCore::kSampleRate)};
+        if (avcodec_open2(actx, enc, nullptr) < 0 || avcodec_parameters_from_context(ast->codecpar, actx) < 0) {
+            avcodec_free_context(&actx);
+            avformat_free_context(fmt);
+            res.error = "Failed to open 24-bit WAV encoder";
+            return res;
+        }
+        ast->time_base = actx->time_base;
+        if (avio_open(&fmt->pb, options.output_path.c_str(), AVIO_FLAG_WRITE) < 0 || avformat_write_header(fmt, nullptr) < 0) {
+            avcodec_free_context(&actx);
+            avformat_free_context(fmt);
+            res.error = "Failed to open WAV output file";
+            return res;
+        }
+
+        const int64_t start_sample = static_cast<int64_t>(std::llround(t_start * AudioMixerCore::kSampleRate));
+        const int64_t total_samples = static_cast<int64_t>(std::llround(span * AudioMixerCore::kSampleRate));
+        constexpr size_t kChunk = 2048;
+        std::vector<float> fbuf(kChunk * 2);
+        AVFrame* af = av_frame_alloc();
+        AVPacket* pkt = av_packet_alloc();
+        int64_t written = 0;
+
+        while (written < total_samples) {
+            const size_t n = static_cast<size_t>(std::min<int64_t>(kChunk, total_samples - written));
+            mixer.render_block(start_sample + written, fbuf.data(), n);
+            af->format = AV_SAMPLE_FMT_S32;
+            av_channel_layout_copy(&af->ch_layout, &ch);
+            af->sample_rate = AudioMixerCore::kSampleRate;
+            af->nb_samples = static_cast<int>(n);
+            av_frame_get_buffer(af, 0);
+            auto* dst = reinterpret_cast<int32_t*>(af->data[0]);
+            for (size_t i = 0; i < n * 2; ++i) {
+                const double clamped = std::clamp(static_cast<double>(fbuf[i]), -1.0, 1.0);
+                dst[i] = static_cast<int32_t>(std::llround(clamped * 2147483392.0));
+            }
+            af->pts = written;
+            avcodec_send_frame(actx, af);
+            write_packets(fmt, actx, ast, pkt);
+            av_frame_unref(af);
+            written += static_cast<int64_t>(n);
+            if (options.on_progress) options.on_progress(static_cast<double>(written) / total_samples, "Encoding WAV");
+        }
+        avcodec_send_frame(actx, nullptr);
+        write_packets(fmt, actx, ast, pkt);
+        av_write_trailer(fmt);
+
+        av_packet_free(&pkt);
+        av_frame_free(&af);
+        avcodec_free_context(&actx);
+        avio_closep(&fmt->pb);
+        avformat_free_context(fmt);
+
+        res.ok = true;
+        res.video_encoder_used = "pcm_s24le";
+        res.frames_written = static_cast<uint64_t>(written);
+        res.duration_sec = span;
+        return res;
+    }
+
+    // MP4 hardware/LGPL video + AAC audio export path.
+    AVFormatContext* fmt = nullptr;
+    if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", options.output_path.c_str()) < 0 || !fmt) {
+        res.error = "Failed to allocate MP4 output context";
+        return res;
+    }
+
+    const int auto_kbps = std::max(1500, static_cast<int>((static_cast<double>(out_w) * out_h * std::min(fps, 60.0) * 0.2) / 1000.0));
+    const int target_kbps = options.video_bitrate_kbps > 0 ? options.video_bitrate_kbps : auto_kbps;
+    const bool global_hdr = (fmt->oformat->flags & AVFMT_GLOBALHEADER) != 0;
+
+    std::string chosen_enc;
+    AVCodecContext* vctx = open_working_video_encoder(options.codec, out_w, out_h, fps, target_kbps, global_hdr, chosen_enc);
+    if (!vctx) {
+        avformat_free_context(fmt);
+        res.error = "No usable video encoder available";
+        return res;
+    }
+
+    AVStream* vst = avformat_new_stream(fmt, nullptr);
+    avcodec_parameters_from_context(vst->codecpar, vctx);
+    vst->time_base = vctx->time_base;
+
+    AVCodecContext* actx = nullptr;
+    AVStream* ast = nullptr;
+    SwrContext* aswr = nullptr;
+    if (options.include_audio) {
+        const AVCodec* aenc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        if (aenc) {
+            actx = avcodec_alloc_context3(aenc);
+            actx->sample_rate = AudioMixerCore::kSampleRate;
+            AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
+            av_channel_layout_copy(&actx->ch_layout, &ch);
+            actx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+            actx->bit_rate = static_cast<int64_t>(options.audio_bitrate_kbps) * 1000;
+            actx->time_base = {1, static_cast<int>(AudioMixerCore::kSampleRate)};
+            if (global_hdr) actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            if (avcodec_open2(actx, aenc, nullptr) >= 0) {
+                ast = avformat_new_stream(fmt, nullptr);
+                avcodec_parameters_from_context(ast->codecpar, actx);
+                ast->time_base = actx->time_base;
+                swr_alloc_set_opts2(&aswr, &ch, AV_SAMPLE_FMT_FLTP, AudioMixerCore::kSampleRate,
+                                    &ch, AV_SAMPLE_FMT_FLT, AudioMixerCore::kSampleRate, 0, nullptr);
+                swr_init(aswr);
+            } else {
+                avcodec_free_context(&actx);
+            }
+        }
+    }
+
+    if (avio_open(&fmt->pb, options.output_path.c_str(), AVIO_FLAG_WRITE) < 0) {
+        if (aswr) swr_free(&aswr);
+        if (actx) avcodec_free_context(&actx);
+        avcodec_free_context(&vctx);
+        avformat_free_context(fmt);
+        res.error = "Failed to open MP4 output file for writing";
+        return res;
+    }
+
+    AVDictionary* mux_opts = nullptr;
+    av_dict_set(&mux_opts, "movflags", "+faststart", 0);
+    if (avformat_write_header(fmt, &mux_opts) < 0) {
+        av_dict_free(&mux_opts);
+        avio_closep(&fmt->pb);
+        if (aswr) swr_free(&aswr);
+        if (actx) avcodec_free_context(&actx);
+        avcodec_free_context(&vctx);
+        avformat_free_context(fmt);
+        res.error = "avformat_write_header failed";
+        return res;
+    }
+    av_dict_free(&mux_opts);
+
+    SwsContext* vsws = sws_getContext(
+        static_cast<int>(out_w), static_cast<int>(out_h), AV_PIX_FMT_RGBA,
+        static_cast<int>(out_w), static_cast<int>(out_h), AV_PIX_FMT_YUV420P,
+        SWS_BILINEAR, nullptr, nullptr, nullptr
+    );
+    AVFrame* vframe = av_frame_alloc();
+    vframe->format = AV_PIX_FMT_YUV420P;
+    vframe->width = static_cast<int>(out_w);
+    vframe->height = static_cast<int>(out_h);
+    av_frame_get_buffer(vframe, 32);
+
+    AVPacket* pkt = av_packet_alloc();
+    DecoderPool pool(8);
+
+    // 1. Render & encode all video frames.
+    for (uint64_t fi = 0; fi < total_frames; ++fi) {
+        const double t = t_start + static_cast<double>(fi) / fps;
+        const auto rgba = render_project_frame(project, t, out_w, out_h, pool, gpu);
+        av_frame_make_writable(vframe);
+        const uint8_t* src_planes[4] = {rgba.data(), nullptr, nullptr, nullptr};
+        int src_stride[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
+        sws_scale(vsws, src_planes, src_stride, 0, static_cast<int>(out_h), vframe->data, vframe->linesize);
+        vframe->pts = static_cast<int64_t>(fi);
+
+        avcodec_send_frame(vctx, vframe);
+        write_packets(fmt, vctx, vst, pkt);
+
+        if (options.on_progress && (fi % static_cast<uint64_t>(std::max(1, fps_i / 4)) == 0 || fi + 1 == total_frames)) {
+            options.on_progress(static_cast<double>(fi + 1) / total_frames * (actx ? 0.9 : 1.0), "Encoding video (" + chosen_enc + ")");
+        }
+    }
+    avcodec_send_frame(vctx, nullptr);
+    write_packets(fmt, vctx, vst, pkt);
+
+    // 2. Render & encode AAC audio track.
+    if (actx && ast && aswr) {
+        const int64_t start_sample = static_cast<int64_t>(std::llround(t_start * AudioMixerCore::kSampleRate));
+        const int64_t total_samples = static_cast<int64_t>(std::llround(span * AudioMixerCore::kSampleRate));
+        const int frame_sz = actx->frame_size > 0 ? actx->frame_size : 1024;
+        std::vector<float> fbuf(static_cast<size_t>(frame_sz) * 2);
+        AVFrame* aframe = av_frame_alloc();
+        AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
+        int64_t written = 0;
+
+        while (written < total_samples) {
+            const int n = static_cast<int>(std::min<int64_t>(frame_sz, total_samples - written));
+            std::fill(fbuf.begin(), fbuf.end(), 0.0f);
+            mixer.render_block(start_sample + written, fbuf.data(), static_cast<size_t>(n));
+            aframe->format = AV_SAMPLE_FMT_FLTP;
+            av_channel_layout_copy(&aframe->ch_layout, &ch);
+            aframe->sample_rate = AudioMixerCore::kSampleRate;
+            aframe->nb_samples = n;
+            av_frame_get_buffer(aframe, 0);
+            const uint8_t* in_ptrs[1] = {reinterpret_cast<const uint8_t*>(fbuf.data())};
+            swr_convert(aswr, aframe->extended_data, n, in_ptrs, n);
+            aframe->pts = written;
+            avcodec_send_frame(actx, aframe);
+            write_packets(fmt, actx, ast, pkt);
+            av_frame_unref(aframe);
+            written += n;
+        }
+        avcodec_send_frame(actx, nullptr);
+        write_packets(fmt, actx, ast, pkt);
+        av_frame_free(&aframe);
+    }
+
+    av_write_trailer(fmt);
+    av_packet_free(&pkt);
+    av_frame_free(&vframe);
+    sws_freeContext(vsws);
+    if (aswr) swr_free(&aswr);
+    if (actx) avcodec_free_context(&actx);
+    avcodec_free_context(&vctx);
+    avio_closep(&fmt->pb);
+    avformat_free_context(fmt);
+
+    if (options.on_progress) options.on_progress(1.0, "Done");
+    res.ok = true;
+    res.video_encoder_used = chosen_enc;
+    res.frames_written = total_frames;
+    res.duration_sec = span;
+    return res;
+}
+
+bool generate_synthetic_test_mp4(
+    const std::string& output_path,
+    uint32_t width,
+    uint32_t height,
+    double fps,
+    double duration_sec,
+    double tone_hz
+) {
+    width = even_dim(width);
+    height = even_dim(height);
+    const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
+    const uint64_t total_frames = std::max<uint64_t>(2, static_cast<uint64_t>(std::llround(duration_sec * fps_i)));
+
+    AVFormatContext* fmt = nullptr;
+    if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", output_path.c_str()) < 0 || !fmt) return false;
+
+    const bool global_hdr = (fmt->oformat->flags & AVFMT_GLOBALHEADER) != 0;
+    std::string enc_name;
+    AVCodecContext* vctx = open_working_video_encoder(ExportCodec::H264, width, height, fps_i, 4000, global_hdr, enc_name);
+    if (!vctx) {
+        avformat_free_context(fmt);
+        return false;
+    }
+    AVStream* vst = avformat_new_stream(fmt, nullptr);
+    avcodec_parameters_from_context(vst->codecpar, vctx);
+    vst->time_base = vctx->time_base;
+
+    const AVCodec* aenc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    AVCodecContext* actx = nullptr;
+    AVStream* ast = nullptr;
+    if (aenc) {
+        actx = avcodec_alloc_context3(aenc);
+        actx->sample_rate = 48000;
+        AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
+        av_channel_layout_copy(&actx->ch_layout, &ch);
+        actx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        actx->bit_rate = 192000;
+        actx->time_base = {1, 48000};
+        if (global_hdr) actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (avcodec_open2(actx, aenc, nullptr) >= 0) {
+            ast = avformat_new_stream(fmt, nullptr);
+            avcodec_parameters_from_context(ast->codecpar, actx);
+            ast->time_base = actx->time_base;
+        } else {
+            avcodec_free_context(&actx);
+        }
+    }
+
+    if (avio_open(&fmt->pb, output_path.c_str(), AVIO_FLAG_WRITE) < 0 || avformat_write_header(fmt, nullptr) < 0) {
+        if (actx) avcodec_free_context(&actx);
+        avcodec_free_context(&vctx);
+        avformat_free_context(fmt);
+        return false;
+    }
+
+    SwsContext* sws = sws_getContext(
+        static_cast<int>(width), static_cast<int>(height), AV_PIX_FMT_RGBA,
+        static_cast<int>(width), static_cast<int>(height), AV_PIX_FMT_YUV420P,
+        SWS_POINT, nullptr, nullptr, nullptr
+    );
+    AVFrame* vf = av_frame_alloc();
+    vf->format = AV_PIX_FMT_YUV420P;
+    vf->width = static_cast<int>(width);
+    vf->height = static_cast<int>(height);
+    av_frame_get_buffer(vf, 32);
+    AVPacket* pkt = av_packet_alloc();
+
+    // First half = vivid red (220, 30, 30), second half = vivid blue (30, 50, 220) for frame-truth checks.
+    std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4, 255);
+    for (uint64_t fi = 0; fi < total_frames; ++fi) {
+        const bool second_half = (fi >= total_frames / 2);
+        const uint8_t r = second_half ? 30 : 220;
+        const uint8_t g = second_half ? 50 : 30;
+        const uint8_t b = second_half ? 220 : 30;
+        for (size_t i = 0; i < rgba.size(); i += 4) {
+            rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+        }
+        av_frame_make_writable(vf);
+        const uint8_t* sp[4] = {rgba.data(), nullptr, nullptr, nullptr};
+        int ss[4] = {static_cast<int>(width * 4), 0, 0, 0};
+        sws_scale(sws, sp, ss, 0, static_cast<int>(height), vf->data, vf->linesize);
+        vf->pts = static_cast<int64_t>(fi);
+        avcodec_send_frame(vctx, vf);
+        write_packets(fmt, vctx, vst, pkt);
+    }
+    avcodec_send_frame(vctx, nullptr);
+    write_packets(fmt, vctx, vst, pkt);
+
+    if (actx && ast) {
+        const int64_t total_samples = static_cast<int64_t>(std::llround(duration_sec * 48000.0));
+        const int frame_sz = actx->frame_size > 0 ? actx->frame_size : 1024;
+        AVFrame* af = av_frame_alloc();
+        AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
+        int64_t s = 0;
+        while (s < total_samples) {
+            const int n = static_cast<int>(std::min<int64_t>(frame_sz, total_samples - s));
+            af->format = AV_SAMPLE_FMT_FLTP;
+            av_channel_layout_copy(&af->ch_layout, &ch);
+            af->sample_rate = 48000;
+            af->nb_samples = n;
+            av_frame_get_buffer(af, 0);
+            auto* ch0 = reinterpret_cast<float*>(af->data[0]);
+            auto* ch1 = reinterpret_cast<float*>(af->data[1]);
+            for (int i = 0; i < n; ++i) {
+                const float val = 0.5f * static_cast<float>(std::sin(2.0 * kPi * tone_hz * (s + i) / 48000.0));
+                ch0[i] = val;
+                ch1[i] = val;
+            }
+            af->pts = s;
+            avcodec_send_frame(actx, af);
+            write_packets(fmt, actx, ast, pkt);
+            av_frame_unref(af);
+            s += n;
+        }
+        avcodec_send_frame(actx, nullptr);
+        write_packets(fmt, actx, ast, pkt);
+        av_frame_free(&af);
+    }
+
+    av_write_trailer(fmt);
+    av_packet_free(&pkt);
+    av_frame_free(&vf);
+    sws_freeContext(sws);
+    if (actx) avcodec_free_context(&actx);
+    avcodec_free_context(&vctx);
+    avio_closep(&fmt->pb);
+    avformat_free_context(fmt);
+    return true;
+}
+
+} // namespace openeditroom

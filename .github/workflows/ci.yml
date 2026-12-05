@@ -12,17 +12,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch native prebuilt dependencies
+      - name: Fetch native prebuilt dependencies (wgpu-native, FFmpeg 9.1 LGPL, miniaudio, nlohmann/json)
         shell: pwsh
         run: pwsh -File scripts/fetch-deps.ps1
 
-      - name: Configure & Build C++20 Core + CLI
+      - name: Configure & Build C++20 Core + Media + Audio + GPU + CLI
         shell: pwsh
         run: |
           cmake -S native -B native/build -A x64 -DOPENEDITROOM_BUILD_ADDON=OFF
-          cmake --build native/build --config Release
+          cmake --build native/build --config Release --parallel
 
-      - name: Run Headless Self-Test (CPU + GPU if adapter available)
+      - name: Run Phase 1 Headless Self-Test (31 checks; CPU fallback if headless runner lacks GPU)
         shell: pwsh
         run: .\native\build\cli\Release\openeditroom-cli.exe --selftest --allow-no-gpu
 
@@ -35,9 +35,14 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Install & Typecheck/Build Electron App
+      - name: Install dependencies & Build Node-API Addon (openeditroom_core.node)
         shell: pwsh
         run: |
           pnpm install --frozen-lockfile || pnpm install
+          pnpm build:addon
+
+      - name: Typecheck & Build Electron Desktop App
+        shell: pwsh
+        run: |
           pnpm --filter @openeditroom/desktop typecheck
           pnpm --filter @openeditroom/desktop build

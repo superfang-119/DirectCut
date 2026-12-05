@@ -1,0 +1,147 @@
+import { app } from 'electron'
+import { existsSync } from 'fs'
+import { createRequire } from 'module'
+import { dirname, resolve } from 'path'
+
+export interface NativeEngineStatus {
+  addonLoaded: boolean
+  gpuAvailable: boolean
+  deviceName: string
+  backendName: string
+  gpuError: string
+  audioAvailable: boolean
+  version: string
+}
+
+export interface NativeProbeMedia {
+  ok: boolean
+  error: string
+  id?: string
+  path?: string
+  name?: string
+  kind?: 'video' | 'audio' | 'image'
+  duration?: number
+  width?: number
+  height?: number
+  fps?: number
+  hasAudio?: boolean
+  videoCodec?: string
+  audioCodec?: string
+  waveformRms?: Float32Array
+  waveformRate?: number
+}
+
+export interface NativeRenderedFrame {
+  width: number
+  height: number
+  rgba: Buffer
+}
+
+export interface NativeAudioSnapshot {
+  timelineSec: number
+  playing: boolean
+  peakL: number
+  peakR: number
+  rmsL: number
+  rmsR: number
+  clipped: boolean
+}
+
+export interface NativeExportResult {
+  ok: boolean
+  error: string
+  encoder: string
+  framesWritten: number
+  durationSec: number
+}
+
+interface CoreAddonModule {
+  getCoreInfo: () => { version: string; gpuEngine: string; mediaEngine: string; audioEngine: string }
+  initEngine: (shaderDir: string) => {
+    gpuAvailable: boolean
+    deviceName: string
+    backendName: string
+    gpuError: string
+    audioAvailable: boolean
+  }
+  probeMedia: (filePath: string) => NativeProbeMedia
+  setProjectJson: (roomJson: string) => boolean
+  renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
+  renderThumbnail: (filePath: string, timeSec: number, maxEdge: number) => NativeRenderedFrame | null
+  audioControl: (cmd: string, ...args: unknown[]) => NativeAudioSnapshot
+  exportProject: (roomJson: string, options: Record<string, unknown>) => NativeExportResult
+}
+
+let loadedAddon: CoreAddonModule | null = null
+let cachedStatus: NativeEngineStatus | null = null
+
+function locateAddonPath(): string | null {
+  const candidates = [
+    resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
+    resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'addon', 'Release', 'openeditroom_core.node'),
+    resolve(process.resourcesPath, 'native', 'openeditroom_core.node')
+  ]
+  for (const p of candidates) {
+    if (existsSync(p)) return p
+  }
+  return null
+}
+
+export function getNativeAddon(): CoreAddonModule | null {
+  if (loadedAddon) return loadedAddon
+  const addonPath = locateAddonPath()
+  if (!addonPath) return null
+
+  // Ensure Windows LoadLibrary finds wgpu_native.dll & FFmpeg LGPL DLLs placed beside the .node binary.
+  const dir = dirname(addonPath)
+  const sep = process.platform === 'win32' ? ';' : ':'
+  if (!(process.env.PATH || '').includes(dir)) {
+    process.env.PATH = `${dir}${sep}${process.env.PATH || ''}`
+  }
+
+  try {
+    const req = createRequire(import.meta.url)
+    loadedAddon = req(addonPath) as CoreAddonModule
+    const shaderDir = resolve(dir, 'shaders')
+    const init = loadedAddon.initEngine(shaderDir)
+    const info = loadedAddon.getCoreInfo()
+    cachedStatus = {
+      addonLoaded: true,
+      gpuAvailable: init.gpuAvailable,
+      deviceName: init.deviceName,
+      backendName: init.backendName,
+      gpuError: init.gpuError,
+      audioAvailable: init.audioAvailable,
+      version: info.version
+    }
+    return loadedAddon
+  } catch (err) {
+    cachedStatus = {
+      addonLoaded: false,
+      gpuAvailable: false,
+      deviceName: 'Unavailable',
+      backendName: 'None',
+      gpuError: err instanceof Error ? err.message : String(err),
+      audioAvailable: false,
+      version: '0.2.0'
+    }
+    return null
+  }
+}
+
+export function getEngineStatus(): NativeEngineStatus {
+  if (!cachedStatus) {
+    getNativeAddon()
+  }
+  return (
+    cachedStatus ?? {
+      addonLoaded: false,
+      gpuAvailable: false,
+      deviceName: 'Addon not built (run pnpm build:addon)',
+      backendName: 'None',
+      gpuError: 'openeditroom_core.node not found',
+      audioAvailable: false,
+      version: '0.2.0'
+    }
+  )
+}

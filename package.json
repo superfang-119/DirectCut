@@ -1,16 +1,21 @@
 {
   "name": "openeditroom",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Fast, open-source, AI-native cross-platform video editor (Windows-first)",
   "license": "MIT",
   "scripts": {
     "deps:native": "pwsh -File scripts/fetch-deps.ps1",
     "build:native": "cmake -S native -B native/build -A x64 && cmake --build native/build --config Release --parallel",
+    "build:addon": "cmake-js compile -d native -O native/build-addon --CDOPENEDITROOM_BUILD_ADDON=ON --CDOPENEDITROOM_BUILD_CLI=OFF",
     "selftest": "native\\build\\cli\\Release\\openeditroom-cli.exe --selftest",
     "dev": "pnpm --filter @openeditroom/desktop dev",
     "typecheck": "pnpm --filter @openeditroom/desktop typecheck",
     "build": "pnpm --filter @openeditroom/desktop build"
+  },
+  "devDependencies": {
+    "cmake-js": "^8.0.0",
+    "node-addon-api": "^8.5.0"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

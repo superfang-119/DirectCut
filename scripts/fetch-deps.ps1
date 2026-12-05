@@ -3,10 +3,12 @@
 .SYNOPSIS
     Downloads pinned prebuilt/header-only native dependencies into ./third_party
     (kept out of Git to keep the open-source repository clean and small).
+    All components are MIT / Apache-2.0 / dynamically-linked LGPL 2.1+.
 #>
 param(
     [string]$WgpuVersion = "v29.0.1.1",
     [string]$JsonVersion = "v3.12.0",
+    [string]$MiniaudioVersion = "0.11.26",
     [switch]$Force
 )
 
@@ -47,4 +49,40 @@ if ($Force -or !(Test-Path $JsonHeader)) {
     Write-Host "[deps] nlohmann/json already present at $JsonHeader" -ForegroundColor DarkGray
 }
 
-Write-Host "[deps] All Phase 0 native dependencies ready." -ForegroundColor Green
+# 3. FFmpeg 9.1 LGPL Shared Dev SDK (Windows x64, GNU LGPL 2.1+)
+$FfmpegDir = Join-Path $ThirdParty "ffmpeg"
+$FfmpegCheck = Join-Path $FfmpegDir "include\libavcodec\avcodec.h"
+if ($Force -or !(Test-Path $FfmpegCheck)) {
+    Write-Host "[deps] Downloading FFmpeg 9.1 win64-lgpl-shared SDK..." -ForegroundColor Cyan
+    $ffZip = Join-Path $ThirdParty "ffmpeg-lgpl-shared.zip"
+    $ffTmp = Join-Path $ThirdParty "_ffmpeg_extract"
+    $ffUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
+    & curl.exe -fL --retry 3 --connect-timeout 25 -A "OpenEditroom" -o $ffZip $ffUrl
+    if ($LASTEXITCODE -ne 0) { throw "curl failed downloading FFmpeg LGPL SDK (exit $LASTEXITCODE)" }
+    if (Test-Path $ffTmp) { Remove-Item -Recurse -Force $ffTmp }
+    if (Test-Path $FfmpegDir) { Remove-Item -Recurse -Force $FfmpegDir }
+    Expand-Archive -Path $ffZip -DestinationPath $ffTmp -Force
+    $inner = Get-ChildItem -Directory $ffTmp | Select-Object -First 1
+    Move-Item -Path $inner.FullName -Destination $FfmpegDir
+    Remove-Item -Recurse -Force $ffTmp
+    Remove-Item -Force $ffZip
+    Write-Host "[deps] Extracted FFmpeg 9.1 LGPL SDK to $FfmpegDir" -ForegroundColor Green
+} else {
+    Write-Host "[deps] FFmpeg LGPL SDK already present at $FfmpegDir" -ForegroundColor DarkGray
+}
+
+# 4. miniaudio single header (MIT / Public Domain)
+$MaDir = Join-Path $ThirdParty "miniaudio"
+$MaHeader = Join-Path $MaDir "miniaudio.h"
+if ($Force -or !(Test-Path $MaHeader)) {
+    Write-Host "[deps] Downloading miniaudio $MiniaudioVersion..." -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force -Path $MaDir | Out-Null
+    $maUrl = "https://raw.githubusercontent.com/mackron/miniaudio/$MiniaudioVersion/miniaudio.h"
+    & curl.exe -fL --retry 3 --connect-timeout 20 -A "OpenEditroom" -o $MaHeader $maUrl
+    if ($LASTEXITCODE -ne 0) { throw "curl failed downloading miniaudio (exit $LASTEXITCODE)" }
+    Write-Host "[deps] Saved $MaHeader" -ForegroundColor Green
+} else {
+    Write-Host "[deps] miniaudio already present at $MaHeader" -ForegroundColor DarkGray
+}
+
+Write-Host "[deps] All Phase 1 native dependencies ready." -ForegroundColor Green

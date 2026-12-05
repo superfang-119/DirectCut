@@ -1,29 +1,38 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenEditroomNative VERSION 0.1.0 LANGUAGES C CXX)
+project(OpenEditroomNative VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 
 option(OPENEDITROOM_BUILD_CLI "Build headless openeditroom-cli (--selftest / --mcp)" ON)
 option(OPENEDITROOM_BUILD_ADDON "Build Electron Node-API addon (openeditroom_core.node)" OFF)
 
 set(OPENEDITROOM_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
 
-# nlohmann/json header-only library
+# 1. nlohmann/json (MIT)
 if(NOT EXISTS "${OPENEDITROOM_THIRD_PARTY}/nlohmann/json.hpp")
     message(FATAL_ERROR "Missing third_party/nlohmann/json.hpp. Run: pwsh -File scripts/fetch-deps.ps1")
 endif()
-
 add_library(nlohmann_json INTERFACE)
 target_include_directories(nlohmann_json INTERFACE "${OPENEDITROOM_THIRD_PARTY}")
 
-# wgpu-native prebuilt library
+# 2. miniaudio single header (MIT)
+if(NOT EXISTS "${OPENEDITROOM_THIRD_PARTY}/miniaudio/miniaudio.h")
+    message(FATAL_ERROR "Missing third_party/miniaudio/miniaudio.h. Run: pwsh -File scripts/fetch-deps.ps1")
+endif()
+add_library(miniaudio_headers INTERFACE)
+target_include_directories(miniaudio_headers INTERFACE "${OPENEDITROOM_THIRD_PARTY}/miniaudio")
+
+# 3. wgpu-native prebuilt library (MIT / Apache-2.0)
 set(WGPU_ROOT "${OPENEDITROOM_THIRD_PARTY}/wgpu-native")
 if(NOT EXISTS "${WGPU_ROOT}/include/webgpu/webgpu.h")
     message(FATAL_ERROR "Missing third_party/wgpu-native. Run: pwsh -File scripts/fetch-deps.ps1")
 endif()
-
 add_library(wgpu_native SHARED IMPORTED GLOBAL)
 target_include_directories(wgpu_native INTERFACE "${WGPU_ROOT}/include")
 if(WIN32)
@@ -41,8 +50,30 @@ else()
     )
 endif()
 
+# 4. FFmpeg 9.1 LGPL Shared SDK (GNU LGPL 2.1+)
+set(FFMPEG_ROOT "${OPENEDITROOM_THIRD_PARTY}/ffmpeg")
+if(NOT EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
+    message(FATAL_ERROR "Missing third_party/ffmpeg. Run: pwsh -File scripts/fetch-deps.ps1")
+endif()
+add_library(ffmpeg_libs INTERFACE)
+target_include_directories(ffmpeg_libs INTERFACE "${FFMPEG_ROOT}/include")
+if(WIN32)
+    target_link_libraries(ffmpeg_libs INTERFACE
+        "${FFMPEG_ROOT}/lib/avformat.lib"
+        "${FFMPEG_ROOT}/lib/avcodec.lib"
+        "${FFMPEG_ROOT}/lib/avutil.lib"
+        "${FFMPEG_ROOT}/lib/swscale.lib"
+        "${FFMPEG_ROOT}/lib/swresample.lib"
+    )
+    file(GLOB FFMPEG_RUNTIME_DLLS "${FFMPEG_ROOT}/bin/*.dll")
+else()
+    target_link_libraries(ffmpeg_libs INTERFACE avformat avcodec avutil swscale swresample)
+endif()
+
 add_subdirectory(core)
 add_subdirectory(gpu)
+add_subdirectory(audio)
+add_subdirectory(media)
 
 if(OPENEDITROOM_BUILD_CLI)
     add_subdirectory(cli)
