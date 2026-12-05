@@ -387,4 +387,210 @@ std::vector<uint8_t> ColorGrade::bake_lut32_rgba8() const {
     return bake_grade_lut32_rgba8(*this);
 }
 
+// ============================================================================
+// Phase 3.2: Hue/Saturation (7 Ranges), Levels, 64-Bin Histogram & 48^3 Chroma Key
+// ============================================================================
+
+namespace {
+
+std::array<double, 3> rgb_to_hsl(const RGB3& c) {
+    const double mx = std::max({c[0], c[1], c[2]});
+    const double mn = std::min({c[0], c[1], c[2]});
+    const double l = 0.5 * (mx + mn);
+    const double d = mx - mn;
+    if (d <= 1e-9) return {0.0, 0.0, l};
+    const double s = (l > 0.5) ? (d / (2.0 - mx - mn)) : (d / (mx + mn));
+    double h = 0.0;
+    if (mx == c[0]) h = (c[1] - c[2]) / d + (c[1] < c[2] ? 6.0 : 0.0);
+    else if (mx == c[1]) h = (c[2] - c[0]) / d + 2.0;
+    else h = (c[0] - c[1]) / d + 4.0;
+    return {h * 60.0, s, l};
+}
+
+RGB3 hsl_to_rgb(double h, double s, double l) {
+    if (s <= 1e-9) return {l, l, l};
+    const double q = (l < 0.5) ? (l * (1.0 + s)) : (l + s - l * s);
+    const double p = 2.0 * l - q;
+    auto f = [p, q](double t) {
+        if (t < 0.0) t += 1.0;
+        if (t > 1.0) t -= 1.0;
+        if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+        if (t < 0.5) return q;
+        if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        return p;
+    };
+    const double hh = h / 360.0;
+    return {clamp01(f(hh + 1.0 / 3.0)), clamp01(f(hh)), clamp01(f(hh - 1.0 / 3.0))};
+}
+
+double smoothstep_d(double a, double b, double x) {
+    if (b <= a) return x >= a ? 1.0 : 0.0;
+    const double t = clamp01((x - a) / (b - a));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+std::optional<double> hue_range_center(const std::string& name) {
+    if (name == "reds")     return 0.0;
+    if (name == "yellows")  return 60.0;
+    if (name == "greens")   return 120.0;
+    if (name == "cyans")    return 180.0;
+    if (name == "blues")    return 240.0;
+    if (name == "magentas") return 300.0;
+    return std::nullopt; // master
+}
+
+} // namespace
+
+RGB3 apply_hue_saturation(const RGB3& rgb, const HueSaturation& hs) {
+    if (!hs.on || hs.shifts.empty()) return rgb;
+    auto [h, s, l] = rgb_to_hsl(clamp_rgb(rgb));
+    double dh = 0.0, ds = 0.0, dl = 0.0;
+    for (const auto& [range_name, shift] : hs.shifts) {
+        if (shift.is_zero()) continue;
+        double w = 1.0;
+        if (auto centre = hue_range_center(range_name)) {
+            double d = std::abs(std::fmod(h - *centre + 540.0, 360.0) - 180.0);
+            w = (d <= 15.0) ? 1.0 : (d >= 45.0 ? 0.0 : 1.0 - (d - 15.0) / 30.0);
+            if (w <= 0.0) continue;
+        }
+        dh += shift.hue * w;
+        ds += (shift.saturation / 100.0) * w;
+        dl += (shift.lightness / 100.0) * w;
+    }
+    ds = std::clamp(ds, -1.0, 1.0);
+    dl = std::clamp(dl, -1.0, 1.0);
+    h = std::fmod(h + dh + 720.0, 360.0);
+    s = (ds < 0.0) ? (s * (1.0 + ds)) : (s + (1.0 - s) * ds);
+    l = (dl < 0.0) ? (l * (1.0 + dl)) : (l + (1.0 - l) * dl);
+    return hsl_to_rgb(h, clamp01(s), clamp01(l));
+}
+
+RGB3 apply_levels(const RGB3& rgb, const LevelsAdjust& lv) {
+    if (!lv.on) return rgb;
+    const double lo = std::clamp(lv.black, 0.0, 254.0) / 255.0;
+    const double hi = std::max(lo + 1.0 / 255.0, std::clamp(lv.white, 1.0, 255.0) / 255.0);
+    // Midtones < 0.5 brightens midtones (power < 1), > 0.5 darkens (power > 1), 0.5 => power = 1.
+    const double mid = std::clamp(lv.midtones, 0.05, 0.95);
+    const double power = std::log(0.5) / std::log(mid);
+    auto adj = [lo, hi, power](double v) {
+        const double x = clamp01((v - lo) / (hi - lo));
+        return std::pow(x, 1.0 / std::max(0.1, power));
+    };
+    return {adj(rgb[0]), adj(rgb[1]), adj(rgb[2])};
+}
+
+std::vector<uint8_t> bake_combined_lut32_rgba8(
+    const ColorGrade& grade,
+    const std::optional<HueSaturation>& hue_sat,
+    const std::optional<LevelsAdjust>& levels
+) {
+    const bool has_hs = hue_sat.has_value() && hue_sat->on && !hue_sat->shifts.empty();
+    const bool has_lv = levels.has_value() && levels->on &&
+        (levels->black > 0.01 || levels->white < 254.99 || std::abs(levels->midtones - 0.5) > 1e-4);
+    if (!has_hs && !has_lv) return bake_grade_lut32_rgba8(grade);
+
+    constexpr int N = 32;
+    std::vector<uint8_t> data(static_cast<size_t>(N) * N * N * 4);
+    const double mix = clamp01(grade.look_intensity);
+    const bool has_look = !grade.off && mix > 0.0 && grade.look.has_value() && !grade.look->empty();
+    const bool is_builtin = has_look && ColorGrade::is_known_look(*grade.look);
+    std::shared_ptr<const CubeLUT> cube = (has_look && !is_builtin) ? get_cached_cube_lut(*grade.look) : nullptr;
+
+    size_t idx = 0;
+    for (int bi = 0; bi < N; ++bi) {
+        const double bf = static_cast<double>(bi) / (N - 1);
+        for (int gi = 0; gi < N; ++gi) {
+            const double gf = static_cast<double>(gi) / (N - 1);
+            for (int ri = 0; ri < N; ++ri) {
+                const double rf = static_cast<double>(ri) / (N - 1);
+                RGB3 c = {rf, gf, bf};
+                if (!grade.off) {
+                    if (is_builtin) {
+                        if (auto looked = apply_built_in_look(*grade.look, c)) {
+                            c = {
+                                c[0] + ((*looked)[0] - c[0]) * mix,
+                                c[1] + ((*looked)[1] - c[1]) * mix,
+                                c[2] + ((*looked)[2] - c[2]) * mix
+                            };
+                        }
+                    } else if (cube) {
+                        const RGB3 looked = cube->sample(c);
+                        c = {
+                            c[0] + (looked[0] - c[0]) * mix,
+                            c[1] + (looked[1] - c[1]) * mix,
+                            c[2] + (looked[2] - c[2]) * mix
+                        };
+                    }
+                    c = grade.apply_rgb(c);
+                }
+                if (has_hs) c = apply_hue_saturation(c, *hue_sat);
+                if (has_lv) c = apply_levels(c, *levels);
+                data[idx++] = static_cast<uint8_t>(std::lround(clamp01(c[0]) * 255.0));
+                data[idx++] = static_cast<uint8_t>(std::lround(clamp01(c[1]) * 255.0));
+                data[idx++] = static_cast<uint8_t>(std::lround(clamp01(c[2]) * 255.0));
+                data[idx++] = 255;
+            }
+        }
+    }
+    return data;
+}
+
+std::array<double, 4> evaluate_chroma_key(const RGB3& rgb, const ChromaKey& key) {
+    if (!key.on) return {rgb[0], rgb[1], rgb[2], 1.0};
+    const double low = 0.32 * (1.0 - std::clamp(key.threshold, 0.0, 100.0) / 100.0) + 0.02;
+    const double width = 0.01 + std::clamp(key.feather, 0.0, 100.0) / 100.0 * 0.30;
+    const double screen = key.blue ? rgb[2] : rgb[1];
+    const double others = key.blue ? std::max(rgb[0], rgb[1]) : std::max(rgb[0], rgb[2]);
+    const double amount = screen - others;
+    const double gone = smoothstep_d(low, low + width, amount);
+    const double alpha = 1.0 - gone;
+    const double spill = (amount > 0.0) ? smoothstep_d(0.0, low + width, amount) : 0.0;
+    const double cleaned = screen - (screen - others) * spill;
+    RGB3 out = rgb;
+    if (key.blue) out[2] = cleaned;
+    else out[1] = cleaned;
+    return {clamp01(out[0]), clamp01(out[1]), clamp01(out[2]), clamp01(alpha)};
+}
+
+std::vector<uint8_t> bake_chroma_key_lut48_rgba8(const ChromaKey& key) {
+    constexpr int N = 48;
+    std::vector<uint8_t> cube(static_cast<size_t>(N) * N * N * 4);
+    size_t idx = 0;
+    for (int bi = 0; bi < N; ++bi) {
+        const double bf = static_cast<double>(bi) / (N - 1);
+        for (int gi = 0; gi < N; ++gi) {
+            const double gf = static_cast<double>(gi) / (N - 1);
+            for (int ri = 0; ri < N; ++ri) {
+                const double rf = static_cast<double>(ri) / (N - 1);
+                const auto keyed = evaluate_chroma_key({rf, gf, bf}, key);
+                const double a = keyed[3];
+                cube[idx++] = static_cast<uint8_t>(std::lround(clamp01(keyed[0] * a) * 255.0));
+                cube[idx++] = static_cast<uint8_t>(std::lround(clamp01(keyed[1] * a) * 255.0));
+                cube[idx++] = static_cast<uint8_t>(std::lround(clamp01(keyed[2] * a) * 255.0));
+                cube[idx++] = static_cast<uint8_t>(std::lround(a * 255.0));
+            }
+        }
+    }
+    return cube;
+}
+
+std::array<float, 64> compute_histogram_64(const uint8_t* rgba, uint32_t width, uint32_t height) {
+    std::array<float, 64> hist{};
+    if (!rgba || width == 0 || height == 0) return hist;
+    const size_t total = static_cast<size_t>(width) * height;
+    const size_t step = total > 65536 ? (total / 65536) : 1;
+    std::array<uint32_t, 64> counts{};
+    uint32_t max_c = 1;
+    for (size_t i = 0; i < total; i += step) {
+        const size_t o = i * 4;
+        const double lum = 0.2126 * rgba[o] + 0.7152 * rgba[o + 1] + 0.0722 * rgba[o + 2];
+        const int bin = std::clamp(static_cast<int>(lum / 4.0), 0, 63);
+        max_c = std::max(max_c, ++counts[static_cast<size_t>(bin)]);
+    }
+    for (size_t i = 0; i < 64; ++i) {
+        hist[i] = static_cast<float>(counts[i]) / static_cast<float>(max_c);
+    }
+    return hist;
+}
+
 } // namespace openeditroom

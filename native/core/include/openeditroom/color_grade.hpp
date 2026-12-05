@@ -37,4 +37,26 @@ std::vector<uint8_t> bake_grade_lut32_rgba8(const ColorGrade& grade);
 /// Evaluates the complete ColorGrade (Look + mix + user grade) on a single RGB triplet.
 RGB3 evaluate_color_grade_rgb(const ColorGrade& grade, const RGB3& rgb);
 
+/// Photoshop-compatible 7-range Hue/Saturation adjustment (master + 6 hue bands, 15..45 deg falloff).
+RGB3 apply_hue_saturation(const RGB3& rgb, const HueSaturation& hs);
+
+/// Black/White/Midtones Levels adjustment.
+RGB3 apply_levels(const RGB3& rgb, const LevelsAdjust& lv);
+
+/// Unified 32^3 LUT baker combining ColorGrade + optional HueSaturation + optional LevelsAdjust (single GPU pass).
+std::vector<uint8_t> bake_combined_lut32_rgba8(
+    const ColorGrade& grade,
+    const std::optional<HueSaturation>& hue_sat,
+    const std::optional<LevelsAdjust>& levels
+);
+
+/// Evaluates green/blue screen chroma key with spill suppression, returning {r, g, b, alpha}.
+std::array<double, 4> evaluate_chroma_key(const RGB3& rgb, const ChromaKey& key);
+
+/// Bakes a 48x48x48 premultiplied RGBA8 chroma-key LUT matching Editroom ClipEffects.table.
+std::vector<uint8_t> bake_chroma_key_lut48_rgba8(const ChromaKey& key);
+
+/// Computes a normalized 64-bin Rec.709 luminance histogram [0..1] from RGBA8 pixels.
+std::array<float, 64> compute_histogram_64(const uint8_t* rgba, uint32_t width, uint32_t height);
+
 } // namespace openeditroom

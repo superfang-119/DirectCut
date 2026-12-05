@@ -595,6 +595,76 @@ void test_looks_and_cube_lut(WgpuCompositor& gpu) {
     fs::remove(cube_path, ec);
 }
 
+void test_gpu_effects_pipeline(WgpuCompositor& gpu) {
+    // 1. Hue/Saturation 7-range isolation: desaturate Reds (-100) leaves pure Blue untouched.
+    HueSaturation hs;
+    hs.on = true;
+    hs.shifts["reds"] = HueSatShift{0.0, -100.0, 0.0};
+    const auto red_out = apply_hue_saturation({0.9, 0.1, 0.1}, hs);
+    const auto blue_out = apply_hue_saturation({0.1, 0.1, 0.9}, hs);
+    check("FX_HUESAT.reds_only_isolation",
+          std::abs(red_out[0] - red_out[1]) < 1e-4 && blue_out[2] > 0.85 && blue_out[0] < 0.15);
+
+    // 2. Levels clipping & 64-bin histogram accuracy.
+    LevelsAdjust lv;
+    lv.on = true; lv.black = 51.0; lv.white = 204.0; lv.midtones = 0.5;
+    const auto lv_lo = apply_levels({0.15, 0.15, 0.15}, lv);
+    const auto lv_hi = apply_levels({0.85, 0.85, 0.85}, lv);
+    check("FX_LEVELS.black_white_clip", lv_lo[0] <= 1e-6 && lv_hi[0] >= 0.999);
+
+    std::vector<uint8_t> hist_img(64 * 64 * 4, 255);
+    for (size_t i = 0; i < 64 * 64; ++i) {
+        hist_img[i * 4 + 0] = 128; hist_img[i * 4 + 1] = 128; hist_img[i * 4 + 2] = 128;
+    }
+    const auto hist = compute_histogram_64(hist_img.data(), 64, 64);
+    check("FX_LEVELS.histogram_64bin", hist[32] > 0.99f && hist[0] == 0.0f && hist[63] == 0.0f);
+
+    // 3. 48^3 Chroma Key table + GPU composite green screen revealing red background!
+    ChromaKey gs;
+    gs.on = true; gs.blue = false; gs.threshold = 45.0; gs.feather = 10.0;
+    const auto key48 = bake_chroma_key_lut48_rgba8(gs);
+    check("FX_CHROMA.lut48_size", key48.size() == 48u * 48u * 48u * 4u);
+
+    constexpr uint32_t W = 64, H = 64;
+    std::vector<uint8_t> fg_green_red(W * H * 4, 255);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const size_t o = (static_cast<size_t>(y) * W + x) * 4;
+            if (x < W / 2) {
+                fg_green_red[o + 0] = 20; fg_green_red[o + 1] = 230; fg_green_red[o + 2] = 20; // green screen
+            } else {
+                fg_green_red[o + 0] = 210; fg_green_red[o + 1] = 190; fg_green_red[o + 2] = 40; // subject
+            }
+        }
+    }
+    CompositeLayer bg;
+    bg.is_solid = true; bg.solid_color = {0.0, 0.0, 1.0, 1.0}; // blue background
+    CompositeLayer fg;
+    fg.is_solid = false; fg.src_width = W; fg.src_height = H; fg.src_rgba = fg_green_red.data();
+    fg.green_screen = gs;
+    const auto keyed_out = gpu.compose_frame({bg, fg}, W, H);
+    const size_t left_o = (static_cast<size_t>(32) * W + 10) * 4;
+    const size_t right_o = (static_cast<size_t>(32) * W + 52) * 4;
+    check("FX_CHROMA.gpu_green_key_reveal_bg",
+          keyed_out[left_o + 2] > 230 && keyed_out[left_o + 1] < 20 &&
+          keyed_out[right_o + 0] > 180 && keyed_out[right_o + 2] < 80,
+          "left_rgb=(" + std::to_string(keyed_out[left_o]) + "," + std::to_string(keyed_out[left_o + 1]) + "," + std::to_string(keyed_out[left_o + 2]) +
+          ") right_rgb=(" + std::to_string(keyed_out[right_o]) + "," + std::to_string(keyed_out[right_o + 1]) + "," + std::to_string(keyed_out[right_o + 2]) + ")");
+
+    // 4. Rounded feather mask: center keeps white foreground, outer corner reveals blue background.
+    CompositeLayer masked;
+    masked.is_solid = true; masked.solid_color = {1.0, 1.0, 1.0, 1.0};
+    masked.mask = ClipMask{true, 0.5, 0.5, 0.5, 0.5, 4.0, 100.0, 0.0};
+    const auto mask_out = gpu.compose_frame({bg, masked}, W, H);
+    const size_t center_o = (static_cast<size_t>(32) * W + 32) * 4;
+    const size_t corner_o = (static_cast<size_t>(2) * W + 2) * 4;
+    check("FX_MASK.gpu_rounded_center_and_corner",
+          mask_out[center_o + 0] > 240 && mask_out[center_o + 1] > 240 &&
+          mask_out[corner_o + 0] < 15 && mask_out[corner_o + 2] > 240,
+          "center=(" + std::to_string(mask_out[center_o]) + "," + std::to_string(mask_out[center_o + 2]) +
+          ") corner=(" + std::to_string(mask_out[corner_o]) + "," + std::to_string(mask_out[corner_o + 2]) + ")");
+}
+
 void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_mcp";
     std::error_code ec;
@@ -822,6 +892,7 @@ int main(int argc, char** argv) {
         test_beat_detection_128bpm();
         test_clip_quality_and_auto_edit(gpu);
         test_looks_and_cube_lut(gpu);
+        test_gpu_effects_pipeline(gpu);
         test_mcp_server_44_tools_and_sandbox(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";

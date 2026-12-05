@@ -201,13 +201,52 @@ std::vector<uint8_t> render_project_frame(
             layer.wipe_enabled = wipe_on;
             layer.wipe_progress = wipe_prog;
             if (c.transform.has_value()) {
-                layer.scale = c.transform->scale;
-                layer.offset_x = c.transform->x;
-                layer.offset_y = c.transform->y;
+                const auto& tf = *c.transform;
+                const double local_t = std::clamp(time_sec - c.start, 0.0, c.duration);
+                auto eval_curve = [](const std::string& mode, double p1, double p2, double p3, double p4, bool smooth, double t) -> double {
+                    auto ramp_u = [smooth](double x) {
+                        x = std::clamp(x, 0.0, 1.0);
+                        return smooth ? (x * x * (3.0 - 2.0 * x)) : x;
+                    };
+                    if (mode == "in") {
+                        return (p2 > p1) ? ramp_u((t - p1) / (p2 - p1)) : (t >= p1 ? 1.0 : 0.0);
+                    }
+                    if (mode == "out") {
+                        return (p4 > p3) ? (1.0 - ramp_u((t - p3) / (p4 - p3))) : (t >= p3 ? 0.0 : 1.0);
+                    }
+                    // in_out
+                    if (t < p2) return (p2 > p1) ? ramp_u((t - p1) / (p2 - p1)) : (t >= p1 ? 1.0 : 0.0);
+                    if (t > p3) return (p4 > p3) ? (1.0 - ramp_u((t - p3) / (p4 - p3))) : 0.0;
+                    return 1.0;
+                };
+                if (tf.zoom.has_value()) {
+                    const auto& z = *tf.zoom;
+                    const double f = eval_curve(z.mode, z.p1, z.p2, z.p3, z.p4, z.smooth, local_t);
+                    const double from_s = z.from.value_or(1.0);
+                    layer.scale = from_s + (tf.scale - from_s) * f;
+                } else {
+                    layer.scale = tf.scale;
+                }
+                if (tf.x_move.has_value()) {
+                    const auto& xm = *tf.x_move;
+                    const double f = eval_curve(xm.mode, xm.p1, xm.p2, xm.p3, xm.p4, xm.smooth, local_t);
+                    layer.offset_x = xm.from + (tf.x - xm.from) * f;
+                } else {
+                    layer.offset_x = tf.x;
+                }
+                if (tf.y_move.has_value()) {
+                    const auto& ym = *tf.y_move;
+                    const double f = eval_curve(ym.mode, ym.p1, ym.p2, ym.p3, ym.p4, ym.smooth, local_t);
+                    layer.offset_y = ym.from + (tf.y - ym.from) * f;
+                } else {
+                    layer.offset_y = tf.y;
+                }
             }
-            if (c.grade.has_value()) {
-                layer.grade = *c.grade;
-            }
+            if (c.grade.has_value())          layer.grade = *c.grade;
+            if (c.hue_saturation.has_value()) layer.hue_saturation = c.hue_saturation;
+            if (c.levels.has_value())         layer.levels = c.levels;
+            if (c.green_screen.has_value())   layer.green_screen = c.green_screen;
+            if (c.mask.has_value())           layer.mask = c.mask;
 
             if (c.kind == ClipKind::Solid) {
                 layer.is_solid = true;

@@ -33,6 +33,10 @@ struct CompositeLayer {
     double wipe_progress = 1.0; // smoothstep progress 0...1
 
     ColorGrade grade; // identity if untouched
+    std::optional<HueSaturation> hue_saturation;
+    std::optional<LevelsAdjust> levels;
+    std::optional<ChromaKey> green_screen;
+    std::optional<ClipMask> mask;
 };
 
 /// Cross-platform WebGPU compositor powered by wgpu-native + single-source WGSL shaders.

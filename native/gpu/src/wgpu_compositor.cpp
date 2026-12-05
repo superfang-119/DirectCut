@@ -1,3 +1,4 @@
+#include "openeditroom/color_grade.hpp"
 #include "openeditroom/gpu_compositor.hpp"
 #include "openeditroom/room_io.hpp"
 
@@ -31,8 +32,22 @@ struct alignas(16) LayerUniforms {
     float solid_g;
     float solid_b;
     float solid_a;
+
+    uint32_t key_mode;   // 0=off, 1=green, 2=blue
+    float key_low;
+    float key_width;
+    uint32_t mask_on;
+
+    float mask_x;
+    float mask_y;
+    float mask_w;
+    float mask_h;
+    float mask_corners;
+    float mask_feather;
+    float mask_shadow;
+    float _pad0;
 };
-static_assert(sizeof(LayerUniforms) == 48, "LayerUniforms must match WGSL 48-byte layout");
+static_assert(sizeof(LayerUniforms) == 96, "LayerUniforms must match WGSL 96-byte layout");
 
 WGPUStringView to_wgpu_str(const char* s) {
     if (!s) return {nullptr, 0};
@@ -417,6 +432,8 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     for (size_t i = layers.size(); i > 0; --i) {
         const auto& l = layers[i - 1];
         if (l.wipe_enabled || l.opacity < 0.999) continue;
+        if (l.green_screen.has_value() && l.green_screen->on) continue;
+        if (l.mask.has_value() && l.mask->on) continue;
         if (std::abs(l.offset_x) > 1e-4 || std::abs(l.offset_y) > 1e-4) continue;
         if (l.is_solid && l.solid_color.a >= 0.999 && l.scale >= 1.0) {
             start_idx = i - 1;
@@ -470,8 +487,34 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
                         b = l.src_rgba[so + 2] / 255.0;
                         a = l.src_rgba[so + 3] / 255.0;
                     }
-                    const auto graded = l.grade.apply_rgb({r, g, b});
-                    const double alpha = std::clamp(a * l.opacity, 0.0, 1.0);
+                    double key_alpha = 1.0;
+                    if (l.green_screen.has_value() && l.green_screen->on) {
+                        const auto keyed = evaluate_chroma_key({r, g, b}, *l.green_screen);
+                        r = keyed[0]; g = keyed[1]; b = keyed[2]; key_alpha = keyed[3];
+                    }
+                    double mask_alpha = 1.0;
+                    if (l.mask.has_value() && l.mask->on) {
+                        const auto& mk = *l.mask;
+                        const double hw = std::max(0.01, mk.width * 0.5) * dst_aspect;
+                        const double hh = std::max(0.01, mk.height * 0.5);
+                        const double px_m = (su - mk.x) * dst_aspect;
+                        const double py_m = sv - mk.y;
+                        const double rad = std::min(hw, hh) * std::clamp(mk.corners / 100.0, 0.0, 1.0);
+                        const double qx = std::abs(px_m) - hw + rad;
+                        const double qy = std::abs(py_m) - hh + rad;
+                        const double dist = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0) - rad;
+                        const double fth = std::max(0.001, mk.feather / 1080.0);
+                        const double t_m = std::clamp((dist - (-fth)) / (0.001 + fth), 0.0, 1.0);
+                        mask_alpha = 1.0 - (t_m * t_m * (3.0 - 2.0 * t_m));
+                    }
+                    RGB3 graded = evaluate_color_grade_rgb(l.grade, {r, g, b});
+                    if (l.hue_saturation.has_value() && l.hue_saturation->on) {
+                        graded = apply_hue_saturation(graded, *l.hue_saturation);
+                    }
+                    if (l.levels.has_value() && l.levels->on) {
+                        graded = apply_levels(graded, *l.levels);
+                    }
+                    const double alpha = std::clamp(a * key_alpha * mask_alpha * l.opacity, 0.0, 1.0);
                     const size_t co = (static_cast<size_t>(y) * out_width + x) * 4;
                     canvas[co]     = static_cast<uint8_t>(std::lround((graded[0] * alpha + (canvas[co] / 255.0) * (1.0 - alpha)) * 255.0));
                     canvas[co + 1] = static_cast<uint8_t>(std::lround((graded[1] * alpha + (canvas[co + 1] / 255.0) * (1.0 - alpha)) * 255.0));
@@ -541,9 +584,9 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
             wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
         }
 
-        // Bake and upload 32^3 LUT for this layer.
+        // Bake and upload unified 32^3 LUT (Look/.cube + Grade + Hue/Sat + Levels).
         constexpr uint32_t kLutN = 32;
-        const auto lut_bytes = l.grade.bake_lut32_rgba8();
+        const auto lut_bytes = bake_combined_lut32_rgba8(l.grade, l.hue_saturation, l.levels);
         WGPUTextureDescriptor ld = WGPU_TEXTURE_DESCRIPTOR_INIT;
         ld.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
         ld.dimension = WGPUTextureDimension_3D;
@@ -581,6 +624,30 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
         u.solid_g = static_cast<float>(l.solid_color.g);
         u.solid_b = static_cast<float>(l.solid_color.b);
         u.solid_a = static_cast<float>(l.solid_color.a);
+
+        if (l.green_screen.has_value() && l.green_screen->on) {
+            u.key_mode = l.green_screen->blue ? 2u : 1u;
+            u.key_low = static_cast<float>(0.32 * (1.0 - std::clamp(l.green_screen->threshold, 0.0, 100.0) / 100.0) + 0.02);
+            u.key_width = static_cast<float>(0.01 + std::clamp(l.green_screen->feather, 0.0, 100.0) / 100.0 * 0.30);
+        } else {
+            u.key_mode = 0u;
+            u.key_low = 0.0f;
+            u.key_width = 0.1f;
+        }
+
+        if (l.mask.has_value() && l.mask->on) {
+            u.mask_on = 1u;
+            u.mask_x = static_cast<float>(l.mask->x);
+            u.mask_y = static_cast<float>(l.mask->y);
+            u.mask_w = static_cast<float>(l.mask->width);
+            u.mask_h = static_cast<float>(l.mask->height);
+            u.mask_corners = static_cast<float>(l.mask->corners);
+            u.mask_feather = static_cast<float>(std::clamp(l.mask->feather, 0.0, 200.0) / 1080.0);
+            u.mask_shadow = static_cast<float>(l.mask->shadow);
+        } else {
+            u.mask_on = 0u;
+        }
+        u._pad0 = 0.0f;
 
         WGPUBufferDescriptor udesc = WGPU_BUFFER_DESCRIPTOR_INIT;
         udesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
