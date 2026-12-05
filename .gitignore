@@ -1,0 +1,47 @@
+# Dependencies & caches
+node_modules/
+.pnpm-store/
+third_party/
+
+# Native builds
+native/build/
+native/out/
+build/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.so
+*.dylib
+*.node
+*.exe
+
+# Electron / Vite outputs
+apps/desktop/out/
+apps/desktop/dist/
+apps/desktop/release/
+dist/
+out/
+
+# Logs & temp
+*.log
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# IDE
+.vs/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.user
+*.suo
+
+# User test media & generated rooms
+test-output/
+tmp/

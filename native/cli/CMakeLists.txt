@@ -1,0 +1,22 @@
+add_executable(openeditroom-cli
+    src/main.cpp
+)
+
+target_link_libraries(openeditroom-cli PRIVATE
+    openeditroom_core
+    openeditroom_gpu
+)
+
+if(MSVC)
+    target_compile_options(openeditroom-cli PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+# Copy wgpu_native shared library & WGSL shaders next to the binary for zero-setup execution.
+add_custom_command(TARGET openeditroom-cli POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:wgpu_native>
+        $<TARGET_FILE_DIR:openeditroom-cli>
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/../gpu/shaders"
+        "$<TARGET_FILE_DIR:openeditroom-cli>/shaders"
+)
