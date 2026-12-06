@@ -14,6 +14,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -265,13 +266,13 @@ nlohmann::json McpEngine::compute_draft_diff_locked(const std::string& token) co
 
     for (const auto& c : base.clips) {
         if (!cur_map.count(c.id)) {
-            removed.push_back({{"id", c.id}, {"track", base.track_name(c.track_id)}, {"start", round3(c.start)}});
+            removed.push_back({{"id", c.id}, {"name", base.clip_name(c)}, {"kind", "clip"}, {"track", base.track_name(c.track_id)}, {"start", round3(c.start)}});
         }
     }
     for (const auto& c : cur.clips) {
         auto bit = base_map.find(c.id);
         if (bit == base_map.end()) {
-            added.push_back({{"id", c.id}, {"track", cur.track_name(c.track_id)}, {"start", round3(c.start)}, {"end", round3(c.end())}});
+            added.push_back({{"id", c.id}, {"name", cur.clip_name(c)}, {"kind", "clip"}, {"track", cur.track_name(c.track_id)}, {"start", round3(c.start)}, {"end", round3(c.end())}});
         } else if (!(*bit->second == c)) {
             nlohmann::json fields = nlohmann::json::array();
             if (std::abs(bit->second->start - c.start) > 1e-6 || bit->second->track_id != c.track_id) fields.push_back("move");
@@ -281,7 +282,16 @@ nlohmann::json McpEngine::compute_draft_diff_locked(const std::string& token) co
             if (bit->second->transition_in != c.transition_in) fields.push_back("transition");
             if (bit->second->transform != c.transform) fields.push_back("transform");
             if (bit->second->speed != c.speed || bit->second->ramp != c.ramp) fields.push_back("speed");
-            modified.push_back({{"id", c.id}, {"changes", fields}});
+            if (bit->second->green_screen != c.green_screen || bit->second->mask != c.mask || bit->second->voice_isolation != c.voice_isolation) fields.push_back("effects");
+            modified.push_back({{"id", c.id}, {"name", cur.clip_name(c)}, {"changes", fields}, {"fields", fields}});
+        }
+    }
+    // Also surface media asset additions/removals in Draft Diff so "load_demo_media" previews cleanly.
+    std::unordered_set<std::string> base_assets;
+    for (const auto& a : base.assets) base_assets.insert(a.id);
+    for (const auto& a : cur.assets) {
+        if (!base_assets.count(a.id)) {
+            added.push_back({{"id", a.id}, {"name", a.name}, {"kind", "media"}});
         }
     }
 
@@ -1574,7 +1584,6 @@ nlohmann::json McpEngine::execute_tool_locked(
 
     // ---- 30. auto_edit ----
     if (name == "auto_edit") {
-        not_in_draft();
         std::vector<std::pair<MediaAsset, ClipAnalysis>> visual_clips;
         std::optional<std::pair<MediaAsset, MusicAnalysis>> music_track;
         for (const auto& a : p.assets) {
