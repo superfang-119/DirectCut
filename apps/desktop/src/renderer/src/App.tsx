@@ -244,8 +244,8 @@ export const App: React.FC = () => {
   const mutedGainRestoreRef = useRef<Map<string, number>>(new Map())
 
   // Monotonic local-edit version guard: only UI-originated edits sync back to C++ McpEngine.
-  // MCP-originated updates NEVER echo stale React snapshots back into native memory (fixes 0ms burst race).
-  const localSyncSeqRef = useRef(1)
+  // Start at 0==0 so initial Electron renderer mount NEVER overwrites an in-flight MCP session with an empty project.
+  const localSyncSeqRef = useRef(0)
   const syncedSeqRef = useRef(0)
   const editVersionRef = useRef(0)
   // Per-field MCP UI echo guard: prevents stale React renders from echoing old modal/theme/scope values back into C++.

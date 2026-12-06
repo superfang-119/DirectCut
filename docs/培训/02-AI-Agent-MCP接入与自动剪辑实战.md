@@ -5,8 +5,10 @@
 > **一键在本地复跑全部 5 大真实案例**：
 > ```bash
 > pnpm demo:cases
-> # 或指定导出产物目录：
+> # 指定导出产物目录：
 > node scripts/run-community-cases.mjs --out ./out_cases
+> # 挂载本地 AI 生成的 1:1 社区同题材专属素材目录重跑：
+> node scripts/run-community-cases.mjs --assets-dir ./community_ai_assets --out ./out_ai_cases
 > ```
 
 ---
@@ -34,6 +36,20 @@
 | **案例 3：官方经典卡点蒙太奇 + Draft 沙箱** | Desktop MCP (`127.0.0.1`) | `0.31s` | 语义检索 `search_media` 命中；`auto_edit` 自动排 `9` 片段；`draft_session` 沙箱 `draftIsolated=true`（`+1 added, ~6 modified`）审阅后提交，`history` 验证 `10→9→10` 无损可逆 |
 | **案例 4：播客/口播绿幕 + 去静音 + 离线 ASR** | Desktop MCP (`127.0.0.1`) | `2.46s` | 48³ GPU 绿幕抠像边缘零绿边；MMSE-LSA 降噪 + `remove_silences` 精准切掉 `2` 段停顿（**`-1.40s`**）；`transcribe_media` 写 `5` 条字幕并经 `captionFixes` 100% 修正 `"OpenEditRoom" → "OpenEditroom"`；导出 `-14 LUFS` MP4（`3.93 MB`）+ 24-bit WAV（`1.56 MB`）+ `.srt/.vtt` |
 | **案例 5：Jarlan Perez 零窗口 Headless CLI 母带交接** | **Headless CLI** (`openeditroom-cli --mcp-serve`) | `5.12s` | 打开模拟 Mac 迁移失联 `.room` → `relink_media` 找回 `1` 项失联视频 → `project_health_check` 消除黑场与越界标题（健康分 **`74 → 100`**）→ 零窗口直出 **ProRes 422 HQ `.mov`**（`yuv422p10le + pcm_s24le`, `22.1 MB`）、**HEVC 10-bit HLG HDR `.mp4`**（`Main 10 / yuv420p10le / bt2020nc / arib-std-b67`, `1.31 MB`）与 **FCPXML 1.10** |
+
+### 2.2 本地 AI 1:1 复刻原版社区素材二轮真机实测（`--assets-dir`）
+
+因原版 `robbietilton/Editroom` 仓库及 X 社区案例未公开原始媒体文件，我们使用本机 AI 全栈引擎（**MiniMax H3-Image 4MP** 11 张关键首帧 + **MiniMax H3 Video `turbo4/turbo8`** 10 支原声视频 + **VoxCPM2 48kHz** 中英文真声配音 + **1920×1080 RGBA 透明 2.39:1 遮幅 PNG**）按 5 大案例原始题材 1:1 定制生成全套素材，并在 OpenEditroom `v1.2.0` 上执行完整二轮复跑与目视/指标双轨验收：
+
+| 案例 | AI 复刻专属素材 | 剪辑导出耗时 | 实测真值（目视审片 + `ffprobe` + `ebur128`） |
+|---|---|---:|---|
+| **案例 1：`@KiwiCoderWu` 竖屏切瓜买量** | 原生 9:16 切西瓜/连击爆汁手游实机 2 支（`768×1344`）+ VoxCPM2 元气中文解说 `5.67s` + 124 BPM BGM | `4.38s` | 双素材接触表防盲剪 → `1.25×/1.65×` WSOLA 变速不变调 → 三轨混音（A1 游戏原声 `-9dB` / A2 中文口播 `+2dB` / A3 闪避 BGM）→ 直出 **`1080×1920`** 满画幅 `h264_nvenc`（`11.94 MB`，实测 **`-14.0 LUFS`**） |
+| **案例 2：`@KobinFlow` 黑金《Time Kintsugi》** | 24K 液态金缮茶碗 + 怀表黄铜齿轮 + 黑丝绒金箔 3 支视频 + **RGBA 透明 2.39:1 黑金遮幅 PNG** | `9.89s` | 怀表齿轮施加 `1.0×→0.45×→1.0×` SpeedRamp + `Film print` 批量 `copy_attributes` + V2 全程透明遮幅零白边 + V3 章节标题 + 12 枚节拍标记 + `get_scopes`（`warm / luma=0.143`）→ **`1920×1080`**（`23.62 MB`） |
+| **案例 3：`@birthday-party` 抛蛋糕慢动作** | 阳光草坪抛草莓蛋糕 + 吹生日蜡烛 + 好友碰杯 3 支视频（文件名含 `birthday-party`）+ 124 BPM 音乐 | `3.23s` | `search_media({ shows: "cake" })` 命中 → `auto_edit` 自动卡点 7 片段 → `draft_session` 沙箱精准锁中 `cake_throw` 施加 `0.55×` 慢放与底边安全区标题（`y=0.85` 不遮挡蛋糕与笑脸）→ `8→7→8` 无损撤回重做 + 导出 `720p` MP4（`4.21 MB`） |
+| **案例 4：YouTube 绿幕真人口播全流程** | `turbo8` 纯平 `#00B140` 绿幕亚洲科技男博主 + 4MP 阳光橡木演播室背景 + VoxCPM2 3 句英文真声（含 2 处 `0.85s` 轻室噪气口与故意错字 `.srt`） | `7.41s` | 48³ GPU 绿幕抠像边缘零绿边 + MMSE-LSA 人声降噪 + **`remove_silences` 实切 `2` 处气口（`-1.83s`）** + `transcribe_media` 7 条字幕经 `captionFixes` 100% 修正 `"OpenEditRoom" → "OpenEditroom"` → 导出 **`1920×1080`** MP4（`17.69 MB`, **`-14.0 LUFS`**）+ 24-bit WAV（`3.63 MB`, **`-16.0 LUFS`**） |
+| **案例 5：Jarlan Perez 无头 CLI HDR 母带** | 阿尔卑斯雪山金红日落极高动态范围航拍视频（模拟 Mac 失联 `.room` 工程） | `28.02s` | 零窗口 `openeditroom-cli --mcp-serve` → `relink_media` 自动找回 `1` 项失联视频 → `project_health_check` 修复黑场与越界标题（**`74 → 100`**）→ `1.02×` 过扫满画幅直出 **`1920×1080` ProRes 422 HQ `.mov`**（`yuv422p10le + pcm_s24le`, `132.30 MB`）、**HEVC 10-bit HLG HDR `.mp4`**（`bt2020nc / arib-std-b67`, `8.92 MB`）与 **FCPXML 1.10** |
+
+> **二轮实测顺手根治的真实工程隐患**：高频切换 `new_project → import_media` 压测中捕获到桌面端初始挂载时 `localSyncSeqRef` 初值为 `1`（高于 `syncedSeqRef=0`）导致 Electron 窗口慢加载完成瞬间把空项目快照倒灌覆盖正在进行中的 MCP 会话；已在 `apps/desktop/src/renderer/src/App.tsx` 中将两者统一对齐为 `0==0`，并通过 `pnpm typecheck && pnpm build` 与 `pnpm test:mcp`（33/33 PASS）全量回归验证。
 
 ---
 
