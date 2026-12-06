@@ -89,6 +89,7 @@ interface CoreAddonModule {
     gpuError: string
     audioAvailable: boolean
   }
+  shutdownEngine?: () => boolean
   probeMedia: (filePath: string) => NativeProbeMedia
   setProjectJson: (roomJson: string, title?: string, filePath?: string) => boolean
   renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
@@ -174,7 +175,15 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '0.2.0'
+      version: '0.3.0'
     }
   )
+}
+
+export function shutdownNativeEngine(): void {
+  try {
+    loadedAddon?.shutdownEngine?.()
+  } catch {
+    // ignore teardown errors during app quit
+  }
 }

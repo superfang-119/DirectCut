@@ -86,6 +86,7 @@ export class DesktopMcpServer {
 
   stop(): void {
     if (this.server) {
+      this.server.closeAllConnections?.()
       this.server.close()
       this.server = null
     }

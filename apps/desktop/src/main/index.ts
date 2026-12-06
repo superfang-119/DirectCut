@@ -9,7 +9,7 @@ import {
   type AgentClientId
 } from './agentConnect'
 import { DesktopMcpServer, type McpServerStatus } from './mcpServer'
-import { getEngineStatus, getNativeAddon } from './nativeBridge'
+import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeBridge'
 
 let mainWin: BrowserWindow | null = null
 let mcpServer: DesktopMcpServer | null = null
@@ -304,8 +304,13 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   mcpServer?.stop()
+  shutdownNativeEngine()
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
+  if (process.platform !== 'darwin') {
+    mcpServer?.stop()
+    shutdownNativeEngine()
+    app.quit()
+  }
 })

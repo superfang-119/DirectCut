@@ -32,8 +32,11 @@ struct EngineState {
 };
 
 EngineState& state() {
-    static EngineState s;
-    return s;
+    // Heap-allocated intentional immortal singleton: prevents Windows DllMain(DLL_PROCESS_DETACH)
+    // OS loader-lock deadlocks when tearing down miniaudio WASAPI threads or Vulkan drivers on exit.
+    // Explicit deterministic teardown runs early in ShutdownEngine() / N-API env cleanup hook.
+    static EngineState* s = new EngineState();
+    return *s;
 }
 
 void ensure_audio_assets_loaded_locked(EngineState& st) {
@@ -80,6 +83,15 @@ Napi::Value InitEngine(const Napi::CallbackInfo& info) {
     obj.Set("gpuError", summary.error);
     obj.Set("audioAvailable", audio_ok);
     return obj;
+}
+
+Napi::Value ShutdownEngine(const Napi::CallbackInfo& info) {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.audio.shutdown();
+    st.decoders.clear();
+    st.initialized = false;
+    return Napi::Boolean::New(info.Env(), true);
 }
 
 Napi::Value ProbeMedia(const Napi::CallbackInfo& info) {
@@ -427,7 +439,15 @@ Napi::Value SearchMediaNative(const Napi::CallbackInfo& info) {
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("getCoreInfo", Napi::Function::New(env, GetCoreInfo));
     exports.Set("initEngine", Napi::Function::New(env, InitEngine));
+    exports.Set("shutdownEngine", Napi::Function::New(env, ShutdownEngine));
     exports.Set("probeMedia", Napi::Function::New(env, ProbeMedia));
+
+    // Also stop WASAPI audio threads cleanly before Node tears down the environment.
+    env.AddCleanupHook([]() {
+        auto& st = state();
+        st.audio.shutdown();
+        st.decoders.clear();
+    });
     exports.Set("setProjectJson", Napi::Function::New(env, SetProjectJson));
     exports.Set("renderFrame", Napi::Function::New(env, RenderFrame));
     exports.Set("renderThumbnail", Napi::Function::New(env, RenderThumbnail));

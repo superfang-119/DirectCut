@@ -6,6 +6,7 @@ third_party/
 # Native builds
 native/build/
 native/build-addon/
+native/build-addon-stale*/
 native/out/
 build/
 *.obj
