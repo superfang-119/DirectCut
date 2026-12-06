@@ -28,8 +28,20 @@ import type { EngineStatus, McpServerStatus } from '../../preload/index.d'
 
 type ThemeMode = 'dark' | 'grey' | 'amber' | 'light'
 
-const PREVIEW_W = 854
-const PREVIEW_H = 480
+const PREVIEW_MAX_EDGE = 854
+const PREVIEW_MAX_PIXELS = 854 * 480
+
+function computePreviewRenderSize(projW: number, projH: number): { w: number; h: number } {
+  const sw = Math.max(2, projW || 1920)
+  const sh = Math.max(2, projH || 1080)
+  const scale = Math.min(
+    PREVIEW_MAX_EDGE / Math.max(sw, sh),
+    Math.sqrt(PREVIEW_MAX_PIXELS / (sw * sh))
+  )
+  const w = Math.max(2, Math.floor((sw * scale) / 2) * 2)
+  const h = Math.max(2, Math.floor((sh * scale) / 2) * 2)
+  return { w, h }
+}
 
 function formatTimecode(sec: number, fps = 30): string {
   const clamped = Math.max(0, sec)
@@ -97,9 +109,13 @@ export const App: React.FC = () => {
   const tcDomRef = useRef<HTMLSpanElement>(null)
   const meterLRef = useRef<HTMLDivElement>(null)
   const meterRRef = useRef<HTMLDivElement>(null)
+  const viewerStageRef = useRef<HTMLDivElement>(null)
   const previewCanvasRef = useRef<HTMLCanvasElement>(null)
   const renderInFlightRef = useRef(false)
   const pendingRenderTimeRef = useRef<number | null>(null)
+  const projectDimsRef = useRef({ width: project.width, height: project.height })
+  projectDimsRef.current = { width: project.width, height: project.height }
+  const [viewerCssSize, setViewerCssSize] = useState<{ w: number; h: number }>({ w: 640, h: 360 })
 
   const totalDur = projectDuration(project)
   const selectedClip = project.clips.find((c) => c.id === selectedClipId) ?? null
@@ -107,6 +123,31 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
+
+  // Keep preview canvas display box strictly locked to project aspect ratio with black stage letterboxing.
+  useEffect(() => {
+    const stage = viewerStageRef.current
+    if (!stage) return
+    const updateSize = (): void => {
+      const availW = Math.max(64, stage.clientWidth - 32)
+      const availH = Math.max(64, stage.clientHeight - 32)
+      const aspect = Math.max(0.1, (project.width || 1920) / Math.max(1, project.height || 1080))
+      let w: number
+      let h: number
+      if (availW / availH >= aspect) {
+        h = availH
+        w = Math.round(availH * aspect)
+      } else {
+        w = availW
+        h = Math.round(availW / aspect)
+      }
+      setViewerCssSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+    }
+    updateSize()
+    const ro = new ResizeObserver(updateSize)
+    ro.observe(stage)
+    return () => ro.disconnect()
+  }, [project.width, project.height])
 
   const paintPreviewAt = useCallback(async (timeSec: number) => {
     if (!window.openEditroom) return
@@ -116,7 +157,8 @@ export const App: React.FC = () => {
     }
     renderInFlightRef.current = true
     try {
-      const frame = await window.openEditroom.renderFrame(timeSec, PREVIEW_W, PREVIEW_H)
+      const { w: reqW, h: reqH } = computePreviewRenderSize(projectDimsRef.current.width, projectDimsRef.current.height)
+      const frame = await window.openEditroom.renderFrame(timeSec, reqW, reqH)
       const canvas = previewCanvasRef.current
       if (frame && canvas) {
         if (canvas.width !== frame.width || canvas.height !== frame.height) {
@@ -972,13 +1014,13 @@ export const App: React.FC = () => {
         />
 
         <main className="preview-pane">
-          <div className="viewer-stage">
+          <div ref={viewerStageRef} className="viewer-stage">
             <canvas
               ref={previewCanvasRef}
-              width={PREVIEW_W}
-              height={PREVIEW_H}
+              width={computePreviewRenderSize(project.width, project.height).w}
+              height={computePreviewRenderSize(project.width, project.height).h}
               className="viewer-frame"
-              style={{ background: '#000', objectFit: 'contain' }}
+              style={{ width: viewerCssSize.w, height: viewerCssSize.h }}
             />
           </div>
 

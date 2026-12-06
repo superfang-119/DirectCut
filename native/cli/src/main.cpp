@@ -308,6 +308,35 @@ void test_wgpu_wgsl_pixel_truth(WgpuCompositor& gpu, bool allow_no_gpu) {
         const size_t center = (8 * 16 + 8) * 4;
         check("WGPU_COMPOSITE.pip_scale50", out[corner] > 240 && out[center + 2] > 240);
     }
+    // Aspect-fit letterbox/pillarbox preservation (portrait clip in landscape canvas & landscape clip in portrait canvas).
+    {
+        std::vector<uint8_t> portrait_red(4 * 16 * 4, 255);
+        for (size_t i = 0; i < portrait_red.size(); i += 4) { portrait_red[i] = 240; portrait_red[i + 1] = 20; portrait_red[i + 2] = 20; portrait_red[i + 3] = 255; }
+        CompositeLayer l; l.is_solid = false; l.src_width = 4; l.src_height = 16; l.src_rgba = portrait_red.data();
+        auto out = gpu.compose_frame({l}, 16, 8);
+        const size_t left_bar = (4 * 16 + 1) * 4;
+        const size_t mid_px = (4 * 16 + 8) * 4;
+        const size_t right_bar = (4 * 16 + 14) * 4;
+        check("WGPU_COMPOSITE.aspect_fit_pillarbox",
+              out[left_bar] == 0 && out[left_bar + 1] == 0 && out[left_bar + 2] == 0 &&
+              out[mid_px] > 220 && out[mid_px + 2] < 40 &&
+              out[right_bar] == 0 && out[right_bar + 1] == 0 && out[right_bar + 2] == 0,
+              "left=" + std::to_string(out[left_bar]) + " mid_r=" + std::to_string(out[mid_px]) + " right=" + std::to_string(out[right_bar]));
+    }
+    {
+        std::vector<uint8_t> wide_blue(16 * 4 * 4, 255);
+        for (size_t i = 0; i < wide_blue.size(); i += 4) { wide_blue[i] = 20; wide_blue[i + 1] = 30; wide_blue[i + 2] = 240; wide_blue[i + 3] = 255; }
+        CompositeLayer l; l.is_solid = false; l.src_width = 16; l.src_height = 4; l.src_rgba = wide_blue.data();
+        auto out = gpu.compose_frame({l}, 8, 16);
+        const size_t top_bar = (1 * 8 + 4) * 4;
+        const size_t mid_px = (8 * 8 + 4) * 4;
+        const size_t bot_bar = (14 * 8 + 4) * 4;
+        check("WGPU_COMPOSITE.aspect_fit_letterbox",
+              out[top_bar] == 0 && out[top_bar + 1] == 0 && out[top_bar + 2] == 0 &&
+              out[mid_px + 2] > 220 && out[mid_px] < 40 &&
+              out[bot_bar] == 0 && out[bot_bar + 1] == 0 && out[bot_bar + 2] == 0,
+              "top=" + std::to_string(out[top_bar + 2]) + " mid_b=" + std::to_string(out[mid_px + 2]) + " bot=" + std::to_string(out[bot_bar + 2]));
+    }
 }
 
 void test_audio_mixer_crossfade() {

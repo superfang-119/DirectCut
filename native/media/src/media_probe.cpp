@@ -180,6 +180,81 @@ uint32_t make_even_dim(uint32_t v) {
     return std::max<uint32_t>(2, (v / 2) * 2);
 }
 
+int extract_cw_rotation_deg(const AVCodecParameters* vp) {
+    if (!vp) return 0;
+    if (const AVPacketSideData* sd = av_packet_side_data_get(
+            vp->coded_side_data, vp->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) {
+        if (sd->size >= 9 * sizeof(int32_t)) {
+            const double rot = -av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
+            int deg = static_cast<int>(std::lround(rot / 90.0)) * 90 % 360;
+            if (deg < 0) deg += 360;
+            return deg;
+        }
+    }
+    return 0;
+}
+
+double extract_valid_sar(AVRational stream_sar, AVRational codec_sar) {
+    AVRational sar = (stream_sar.num > 0 && stream_sar.den > 0) ? stream_sar : codec_sar;
+    if (sar.num > 0 && sar.den > 0 && sar.num != sar.den) {
+        const double ratio = static_cast<double>(sar.num) / static_cast<double>(sar.den);
+        if (ratio >= 0.25 && ratio <= 4.0) return ratio;
+    }
+    return 1.0;
+}
+
+void rotate_rgba_cw(
+    const std::vector<uint8_t>& src,
+    uint32_t src_w,
+    uint32_t src_h,
+    int cw_deg,
+    std::vector<uint8_t>& dst,
+    uint32_t& dst_w,
+    uint32_t& dst_h
+) {
+    if (cw_deg == 90) {
+        dst_w = src_h;
+        dst_h = src_w;
+        dst.resize(static_cast<size_t>(dst_w) * dst_h * 4);
+        for (uint32_t dy = 0; dy < dst_h; ++dy) {
+            for (uint32_t dx = 0; dx < dst_w; ++dx) {
+                const uint32_t sx = dy;
+                const uint32_t sy = src_h - 1 - dx;
+                std::memcpy(&dst[(static_cast<size_t>(dy) * dst_w + dx) * 4],
+                            &src[(static_cast<size_t>(sy) * src_w + sx) * 4], 4);
+            }
+        }
+    } else if (cw_deg == 270) {
+        dst_w = src_h;
+        dst_h = src_w;
+        dst.resize(static_cast<size_t>(dst_w) * dst_h * 4);
+        for (uint32_t dy = 0; dy < dst_h; ++dy) {
+            for (uint32_t dx = 0; dx < dst_w; ++dx) {
+                const uint32_t sx = src_w - 1 - dy;
+                const uint32_t sy = dx;
+                std::memcpy(&dst[(static_cast<size_t>(dy) * dst_w + dx) * 4],
+                            &src[(static_cast<size_t>(sy) * src_w + sx) * 4], 4);
+            }
+        }
+    } else if (cw_deg == 180) {
+        dst_w = src_w;
+        dst_h = src_h;
+        dst.resize(static_cast<size_t>(dst_w) * dst_h * 4);
+        for (uint32_t dy = 0; dy < dst_h; ++dy) {
+            for (uint32_t dx = 0; dx < dst_w; ++dx) {
+                const uint32_t sx = src_w - 1 - dx;
+                const uint32_t sy = src_h - 1 - dy;
+                std::memcpy(&dst[(static_cast<size_t>(dy) * dst_w + dx) * 4],
+                            &src[(static_cast<size_t>(sy) * src_w + sx) * 4], 4);
+            }
+        }
+    } else {
+        dst_w = src_w;
+        dst_h = src_h;
+        dst = src;
+    }
+}
+
 bool pix_fmt_has_alpha(AVPixelFormat fmt) {
     return fmt == AV_PIX_FMT_RGBA || fmt == AV_PIX_FMT_BGRA ||
            fmt == AV_PIX_FMT_ARGB || fmt == AV_PIX_FMT_ABGR ||
@@ -253,8 +328,9 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
     if (v_idx >= 0) {
         AVStream* vs = fmt->streams[v_idx];
         AVCodecParameters* vp = vs->codecpar;
-        asset.width = vp->width;
-        asset.height = vp->height;
+        const double sar = extract_valid_sar(vs->sample_aspect_ratio, vp->sample_aspect_ratio);
+        int disp_w = static_cast<int>(std::lround(std::max(1, vp->width) * sar));
+        int disp_h = std::max(1, vp->height);
         const AVCodecDescriptor* desc = avcodec_descriptor_get(vp->codec_id);
         if (desc && desc->name) res.video_codec = desc->name;
 
@@ -265,16 +341,13 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
             asset.fps = 30.0;
         }
 
-        // Check display matrix rotation side data (FFmpeg 7+/9 codecpar->coded_side_data).
-        if (const AVPacketSideData* sd = av_packet_side_data_get(
-                vp->coded_side_data, vp->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) {
-            if (sd->size >= 9 * sizeof(int32_t)) {
-                double rot = -av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
-                int deg = static_cast<int>(std::lround(rot)) % 360;
-                if (deg < 0) deg += 360;
-                res.rotation_deg = deg;
-            }
+        // Apply display matrix rotation (e.g. phone portrait videos stored as 1920x1080 + 90/270 deg).
+        res.rotation_deg = extract_cw_rotation_deg(vp);
+        if (res.rotation_deg == 90 || res.rotation_deg == 270) {
+            std::swap(disp_w, disp_h);
         }
+        asset.width = disp_w;
+        asset.height = disp_h;
 
         if (is_still_image_ext(ext) || (vs->nb_frames == 1 && asset.duration < 0.1)) {
             asset.kind = MediaKind::Image;
@@ -405,17 +478,23 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     }
 
     if (got_frame && best->width > 0 && best->height > 0) {
-        uint32_t out_w = static_cast<uint32_t>(best->width);
-        uint32_t out_h = static_cast<uint32_t>(best->height);
-        const uint32_t long_edge = std::max(out_w, out_h);
+        const double sar = extract_valid_sar(vs->sample_aspect_ratio, vs->codecpar->sample_aspect_ratio);
+        const int cw_rot = extract_cw_rotation_deg(vs->codecpar);
+
+        uint32_t pre_w = static_cast<uint32_t>(std::max<long>(2, std::lround(best->width * sar)));
+        uint32_t pre_h = static_cast<uint32_t>(std::max(2, best->height));
+        const uint32_t long_edge = std::max(pre_w, pre_h);
         if (max_long_edge > 0 && long_edge > max_long_edge) {
             const double scale = static_cast<double>(max_long_edge) / long_edge;
-            out_w = make_even_dim(static_cast<uint32_t>(std::lround(out_w * scale)));
-            out_h = make_even_dim(static_cast<uint32_t>(std::lround(out_h * scale)));
+            pre_w = make_even_dim(static_cast<uint32_t>(std::lround(pre_w * scale)));
+            pre_h = make_even_dim(static_cast<uint32_t>(std::lround(pre_h * scale)));
         } else {
-            out_w = make_even_dim(out_w);
-            out_h = make_even_dim(out_h);
+            pre_w = make_even_dim(pre_w);
+            pre_h = make_even_dim(pre_h);
         }
+
+        const uint32_t out_w = (cw_rot == 90 || cw_rot == 270) ? pre_h : pre_w;
+        const uint32_t out_h = (cw_rot == 90 || cw_rot == 270) ? pre_w : pre_h;
 
         const AVCodec* mjpeg = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
         AVCodecContext* enc = mjpeg ? avcodec_alloc_context3(mjpeg) : nullptr;
@@ -435,35 +514,44 @@ std::vector<uint8_t> render_thumbnail_jpeg(
                 yuv->height = enc->height;
                 if (av_frame_get_buffer(yuv, 0) >= 0) {
                     const auto src_fmt = static_cast<AVPixelFormat>(best->format);
-                    if (pix_fmt_has_alpha(src_fmt)) {
-                        // Composite transparent images over dark studio matte (#181818) before JPEG encoding.
-                        std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4);
+                    const bool need_rgba = pix_fmt_has_alpha(src_fmt) || cw_rot != 0;
+                    if (need_rgba) {
+                        // Scale to pre-rotation RGBA, composite alpha if needed, apply rotation, then convert to YUVJ420P.
+                        std::vector<uint8_t> rgba(static_cast<size_t>(pre_w) * pre_h * 4);
                         SwsContext* to_rgba = sws_getContext(
                             best->width, best->height, src_fmt,
-                            enc->width, enc->height, AV_PIX_FMT_RGBA,
+                            static_cast<int>(pre_w), static_cast<int>(pre_h), AV_PIX_FMT_RGBA,
                             SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
                         );
                         if (to_rgba) {
                             uint8_t* dst[1] = {rgba.data()};
-                            int dst_ls[1] = {static_cast<int>(out_w * 4)};
+                            int dst_ls[1] = {static_cast<int>(pre_w * 4)};
                             sws_scale(to_rgba, best->data, best->linesize, 0, best->height, dst, dst_ls);
                             sws_freeContext(to_rgba);
-                            for (size_t i = 0; i < rgba.size(); i += 4) {
-                                const uint32_t a = rgba[i + 3];
-                                const uint32_t bg = 24u * (255u - a);
-                                rgba[i + 0] = static_cast<uint8_t>((rgba[i + 0] * a + bg) / 255u);
-                                rgba[i + 1] = static_cast<uint8_t>((rgba[i + 1] * a + bg) / 255u);
-                                rgba[i + 2] = static_cast<uint8_t>((rgba[i + 2] * a + bg) / 255u);
-                                rgba[i + 3] = 255;
+                            if (pix_fmt_has_alpha(src_fmt)) {
+                                for (size_t i = 0; i < rgba.size(); i += 4) {
+                                    const uint32_t a = rgba[i + 3];
+                                    const uint32_t bg = 24u * (255u - a);
+                                    rgba[i + 0] = static_cast<uint8_t>((rgba[i + 0] * a + bg) / 255u);
+                                    rgba[i + 1] = static_cast<uint8_t>((rgba[i + 1] * a + bg) / 255u);
+                                    rgba[i + 2] = static_cast<uint8_t>((rgba[i + 2] * a + bg) / 255u);
+                                    rgba[i + 3] = 255;
+                                }
                             }
+                            std::vector<uint8_t> rotated;
+                            uint32_t rw = pre_w, rh = pre_h;
+                            if (cw_rot != 0) {
+                                rotate_rgba_cw(rgba, pre_w, pre_h, cw_rot, rotated, rw, rh);
+                            }
+                            const uint8_t* final_rgba = (cw_rot != 0) ? rotated.data() : rgba.data();
                             SwsContext* to_yuv = sws_getContext(
-                                enc->width, enc->height, AV_PIX_FMT_RGBA,
+                                static_cast<int>(rw), static_cast<int>(rh), AV_PIX_FMT_RGBA,
                                 enc->width, enc->height, AV_PIX_FMT_YUVJ420P,
                                 SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
                             );
                             if (to_yuv) {
-                                const uint8_t* src_p[1] = {rgba.data()};
-                                int src_ls[1] = {static_cast<int>(out_w * 4)};
+                                const uint8_t* src_p[1] = {final_rgba};
+                                int src_ls[1] = {static_cast<int>(rw * 4)};
                                 sws_scale(to_yuv, src_p, src_ls, 0, enc->height, yuv->data, yuv->linesize);
                                 sws_freeContext(to_yuv);
                             }

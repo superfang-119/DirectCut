@@ -7,6 +7,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
@@ -31,6 +32,29 @@ uint32_t make_even(uint32_t v) {
     return std::max<uint32_t>(2, (v / 2) * 2);
 }
 
+int get_cw_rotation_deg(const AVCodecParameters* vp) {
+    if (!vp) return 0;
+    if (const AVPacketSideData* sd = av_packet_side_data_get(
+            vp->coded_side_data, vp->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) {
+        if (sd->size >= 9 * sizeof(int32_t)) {
+            const double rot = -av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
+            int deg = static_cast<int>(std::lround(rot / 90.0)) * 90 % 360;
+            if (deg < 0) deg += 360;
+            return deg;
+        }
+    }
+    return 0;
+}
+
+double get_valid_sar(AVRational stream_sar, AVRational codec_sar) {
+    AVRational sar = (stream_sar.num > 0 && stream_sar.den > 0) ? stream_sar : codec_sar;
+    if (sar.num > 0 && sar.den > 0 && sar.num != sar.den) {
+        const double r = static_cast<double>(sar.num) / static_cast<double>(sar.den);
+        if (r >= 0.25 && r <= 4.0) return r;
+    }
+    return 1.0;
+}
+
 } // namespace
 
 struct VideoDecoderStream::Impl {
@@ -45,8 +69,9 @@ struct VideoDecoderStream::Impl {
     int video_stream_idx = -1;
     AVPixelFormat hw_pix_fmt = AV_PIX_FMT_NONE;
     bool using_hw = false;
-    uint32_t out_w = 0;
-    uint32_t out_h = 0;
+    uint32_t out_w = 0; // pre-rotation sws output width
+    uint32_t out_h = 0; // pre-rotation sws output height
+    int rotation_deg = 0; // 0, 90, 180, 270 clockwise
     AVPixelFormat last_sws_fmt = AV_PIX_FMT_NONE;
     int last_sws_w = 0;
     int last_sws_h = 0;
@@ -67,6 +92,7 @@ struct VideoDecoderStream::Impl {
         if (fmt)           { avformat_close_input(&fmt); }
         video_stream_idx = -1;
         using_hw = false;
+        rotation_deg = 0;
         last_pts = -1e9;
         last_sws_fmt = AV_PIX_FMT_NONE;
         last_frame = {};
@@ -95,15 +121,60 @@ struct VideoDecoderStream::Impl {
         }
         if (!sws) return false;
 
-        out.width = out_w;
-        out.height = out_h;
         out.pts = pts;
         out.hw_decoded = using_hw;
-        out.rgba.resize(static_cast<size_t>(out_w) * out_h * 4);
+        if (rotation_deg == 0) {
+            out.width = out_w;
+            out.height = out_h;
+            out.rgba.resize(static_cast<size_t>(out_w) * out_h * 4);
+            uint8_t* dst_planes[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
+            int dst_linesize[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
+            sws_scale(sws, cpu_frame->data, cpu_frame->linesize, 0, cpu_frame->height, dst_planes, dst_linesize);
+            return true;
+        }
 
-        uint8_t* dst_planes[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
+        std::vector<uint8_t> tmp(static_cast<size_t>(out_w) * out_h * 4);
+        uint8_t* dst_planes[4] = {tmp.data(), nullptr, nullptr, nullptr};
         int dst_linesize[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
         sws_scale(sws, cpu_frame->data, cpu_frame->linesize, 0, cpu_frame->height, dst_planes, dst_linesize);
+
+        if (rotation_deg == 90) {
+            out.width = out_h;
+            out.height = out_w;
+            out.rgba.resize(tmp.size());
+            for (uint32_t dy = 0; dy < out.height; ++dy) {
+                for (uint32_t dx = 0; dx < out.width; ++dx) {
+                    const uint32_t sx = dy;
+                    const uint32_t sy = out_h - 1 - dx;
+                    std::memcpy(&out.rgba[(static_cast<size_t>(dy) * out.width + dx) * 4],
+                                &tmp[(static_cast<size_t>(sy) * out_w + sx) * 4], 4);
+                }
+            }
+        } else if (rotation_deg == 270) {
+            out.width = out_h;
+            out.height = out_w;
+            out.rgba.resize(tmp.size());
+            for (uint32_t dy = 0; dy < out.height; ++dy) {
+                for (uint32_t dx = 0; dx < out.width; ++dx) {
+                    const uint32_t sx = out_w - 1 - dy;
+                    const uint32_t sy = dx;
+                    std::memcpy(&out.rgba[(static_cast<size_t>(dy) * out.width + dx) * 4],
+                                &tmp[(static_cast<size_t>(sy) * out_w + sx) * 4], 4);
+                }
+            }
+        } else {
+            out.width = out_w;
+            out.height = out_h;
+            out.rgba.resize(tmp.size());
+            for (uint32_t dy = 0; dy < out.height; ++dy) {
+                for (uint32_t dx = 0; dx < out.width; ++dx) {
+                    const uint32_t sx = out_w - 1 - dx;
+                    const uint32_t sy = out_h - 1 - dy;
+                    std::memcpy(&out.rgba[(static_cast<size_t>(dy) * out.width + dx) * 4],
+                                &tmp[(static_cast<size_t>(sy) * out_w + sx) * 4], 4);
+                }
+            }
+        }
         return true;
     }
 };
@@ -210,17 +281,22 @@ bool VideoDecoderStream::open(const std::string& file_path, uint32_t max_long_ed
         return false;
     }
 
-    // Compute capped output dimensions (1080p cap for realtime 4K preview).
-    uint32_t w = static_cast<uint32_t>(std::max(2, vs->codecpar->width));
+    // Compute display-aspect-preserving capped dimensions (applying SAR & storing CW displaymatrix rotation).
+    const double sar = get_valid_sar(vs->sample_aspect_ratio, vs->codecpar->sample_aspect_ratio);
+    uint32_t w = static_cast<uint32_t>(std::max<long>(2, std::lround(std::max(2, vs->codecpar->width) * sar)));
     uint32_t h = static_cast<uint32_t>(std::max(2, vs->codecpar->height));
     const uint32_t long_edge = std::max(w, h);
     if (max_long_edge > 0 && long_edge > max_long_edge) {
         const double scale = static_cast<double>(max_long_edge) / long_edge;
         w = make_even(static_cast<uint32_t>(std::lround(w * scale)));
         h = make_even(static_cast<uint32_t>(std::lround(h * scale)));
+    } else {
+        w = make_even(w);
+        h = make_even(h);
     }
     impl_->out_w = w;
     impl_->out_h = h;
+    impl_->rotation_deg = get_cw_rotation_deg(vs->codecpar);
     impl_->duration_sec = (impl_->fmt->duration != AV_NOPTS_VALUE && impl_->fmt->duration > 0)
         ? static_cast<double>(impl_->fmt->duration) / AV_TIME_BASE
         : 0.0;

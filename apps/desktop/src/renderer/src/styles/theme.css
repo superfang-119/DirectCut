@@ -405,7 +405,7 @@ body,
   aspect-ratio: 16 / 9;
   border-radius: 5px;
   border: 1px solid var(--stroke);
-  background: var(--field);
+  background: #000000;
   position: relative;
   overflow: hidden;
   flex-shrink: 0;
@@ -414,7 +414,8 @@ body,
 .media-thumb-img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background: #000000;
   display: block;
 }
 
@@ -541,23 +542,26 @@ body,
 
 .viewer-stage {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
   position: relative;
   overflow: hidden;
+  background: #000000;
 }
 
 .viewer-frame {
-  width: 100%;
-  max-width: 780px;
-  aspect-ratio: 16 / 9;
+  display: block;
+  flex-shrink: 0;
   border-radius: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #000000;
   position: relative;
   overflow: hidden;
-  display: flex;
+}
   align-items: center;
   justify-content: center;
 }
