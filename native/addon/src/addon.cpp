@@ -18,6 +18,7 @@
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/fcpxml_exporter.hpp"
 #include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/magic_fastpath.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/room_io.hpp"
@@ -684,6 +685,17 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
         enqueue_timeline_audio_assets_locked(st);
         obj.Set("updatedRoomJson", st.mcp.serialize_project_json());
     }
+
+    if (req.is_object() && req.value("method", "") == "tools/call" && req.contains("params") && req["params"].is_object()) {
+        const std::string tname = req["params"].value("name", "");
+        const nlohmann::json targs = req["params"].contains("arguments") && req["params"]["arguments"].is_object()
+            ? req["params"]["arguments"] : nlohmann::json::object();
+        if (!tname.empty()) {
+            auto sw = openeditroom::describe_swarm_event_for_tool(client_name, tname, targs);
+            sw["draft"] = !draft_token.empty();
+            obj.Set("swarmEventJson", sw.dump());
+        }
+    }
     return obj;
 }
 
@@ -779,6 +791,98 @@ Napi::Value SearchMediaNative(const Napi::CallbackInfo& info) {
     return Napi::String::New(env, txt);
 }
 
+Napi::Value PlanMagicFastPathNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        return Napi::String::New(env, R"({"matched":false})");
+    }
+    const std::string prompt = info[0].As<Napi::String>().Utf8Value();
+    openeditroom::MagicContext ctx;
+    if (info.Length() >= 2 && info[1].IsNumber()) ctx.playhead = info[1].As<Napi::Number>().DoubleValue();
+    if (info.Length() >= 3 && info[2].IsString()) ctx.selected_clip_id = info[2].As<Napi::String>().Utf8Value();
+
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto plan = openeditroom::plan_magic_fast_path(st.project, prompt, ctx);
+
+    nlohmann::json steps = nlohmann::json::array();
+    for (const auto& s : plan.steps) {
+        steps.push_back({
+            {"tool", s.tool},
+            {"arguments", s.arguments},
+            {"swarmZone", s.swarm_zone},
+            {"swarmLabel", s.swarm_label}
+        });
+    }
+    nlohmann::json out = {
+        {"matched", plan.matched},
+        {"route", plan.route},
+        {"summary", plan.summary},
+        {"mutatesProject", plan.mutates_project},
+        {"steps", steps},
+        {"resolvedMentions", plan.resolved_mentions}
+    };
+    return Napi::String::New(env, out.dump());
+}
+
+Napi::Value OpenDraftNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return Napi::String::New(env, st.mcp.open_draft());
+}
+
+Napi::Value ComputeDraftDiffNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) return Napi::String::New(env, "{}");
+    const std::string tok = info[0].As<Napi::String>().Utf8Value();
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return Napi::String::New(env, st.mcp.compute_draft_diff(tok).dump());
+}
+
+Napi::Value CommitDraftNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Object out = Napi::Object::New(env);
+    if (info.Length() < 1 || !info[0].IsString()) {
+        out.Set("ok", false);
+        return out;
+    }
+    const std::string tok = info[0].As<Napi::String>().Utf8Value();
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const bool ok = st.mcp.commit_draft(tok);
+    out.Set("ok", ok);
+    if (ok) {
+        st.project = st.mcp.snapshot_project();
+        st.audio.mixer().set_project(st.project);
+        enqueue_timeline_audio_assets_locked(st);
+        out.Set("updatedRoomJson", st.mcp.serialize_project_json());
+    }
+    return out;
+}
+
+Napi::Value DiscardDraftNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
+    const std::string tok = info[0].As<Napi::String>().Utf8Value();
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.mcp.close_draft(tok);
+    return Napi::Boolean::New(env, true);
+}
+
+Napi::Value DescribeSwarmEventNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const std::string client = (info.Length() >= 1 && info[0].IsString()) ? info[0].As<Napi::String>().Utf8Value() : "Magic AI";
+    const std::string tool = (info.Length() >= 2 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : "";
+    nlohmann::json args = nlohmann::json::object();
+    if (info.Length() >= 3 && info[2].IsString()) {
+        try { args = nlohmann::json::parse(info[2].As<Napi::String>().Utf8Value()); } catch (...) {}
+    }
+    return Napi::String::New(env, openeditroom::describe_swarm_event_for_tool(client, tool, args).dump());
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("getCoreInfo", Napi::Function::New(env, GetCoreInfo));
     exports.Set("initEngine", Napi::Function::New(env, InitEngine));
@@ -811,6 +915,12 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("analyzeMedia", Napi::Function::New(env, AnalyzeMediaNative));
     exports.Set("autoEdit", Napi::Function::New(env, AutoEditNative));
     exports.Set("searchMedia", Napi::Function::New(env, SearchMediaNative));
+    exports.Set("planMagicFastPath", Napi::Function::New(env, PlanMagicFastPathNative));
+    exports.Set("openDraft", Napi::Function::New(env, OpenDraftNative));
+    exports.Set("computeDraftDiff", Napi::Function::New(env, ComputeDraftDiffNative));
+    exports.Set("commitDraft", Napi::Function::New(env, CommitDraftNative));
+    exports.Set("discardDraft", Napi::Function::New(env, DiscardDraftNative));
+    exports.Set("describeSwarmEvent", Napi::Function::New(env, DescribeSwarmEventNative));
     return exports;
 }
 

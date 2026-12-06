@@ -25,6 +25,7 @@
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/fcpxml_exporter.hpp"
 #include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/magic_fastpath.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/room_io.hpp"
@@ -1303,6 +1304,141 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     server.stop();
 }
 
+void test_phase4_magic_fastpath_and_swarm(WgpuCompositor& gpu) {
+    Project p = Project::make_default();
+    MediaAsset a;
+    a.id = "a_sea";
+    a.kind = MediaKind::Video;
+    a.name = "ocean_sunrise.mp4";
+    a.path = "/tmp/ocean_sunrise.mp4";
+    a.duration = 6.0;
+    a.width = 1920;
+    a.height = 1080;
+    a.fps = 30.0;
+    a.has_audio = true;
+    p.assets.push_back(a);
+
+    Clip c1;
+    c1.id = "c_ocean";
+    c1.track_id = p.video_tracks[0].id;
+    c1.kind = ClipKind::Video;
+    c1.asset_id = "a_sea";
+    c1.start = 0.0;
+    c1.duration = 4.0;
+    Clip c2;
+    c2.id = "c_host";
+    c2.track_id = p.video_tracks[0].id;
+    c2.kind = ClipKind::Video;
+    c2.asset_id = "a_sea";
+    c2.start = 4.0;
+    c2.duration = 3.0;
+    p.clips.push_back(c1);
+    p.clips.push_back(c2);
+
+    Marker mk;
+    mk.id = "m1";
+    mk.time = 2.5;
+    mk.name = "BeatDrop";
+    mk.tint = "green";
+    p.markers = std::vector<Marker>{mk};
+
+    // 1. @mention resolution (@playhead, @marker:, @clip:, @track:)
+    const auto p_mention = plan_magic_fast_path(
+        p,
+        "Split @clip:ocean at @marker:BeatDrop on @track:V1",
+        MagicContext{1.0, "c_host"});
+    check("MAGIC_MENTION.resolve_playhead_marker_clip_track",
+          p_mention.matched && p_mention.route == "split_clip" &&
+          p_mention.steps.size() == 1 &&
+          p_mention.steps[0].arguments.value("clip_id", "") == "c_ocean" &&
+          std::abs(p_mention.steps[0].arguments.value("at", 0.0) - 2.5) < 1e-6 &&
+          p_mention.resolved_mentions["mentions"].size() == 3,
+          p_mention.resolved_mentions.dump());
+
+    // 2. Chinese deterministic look & batch transition routing
+    const auto p_look = plan_magic_fast_path(
+        p,
+        "\xE5\x85\xA8\xE7\x89\x87\xE5\x8A\xA0\xE7\x94\xB5\xE5\xBD\xB1\xE6\x84\x9F\xE8\xB0\x83\xE8\x89\xB2", // 全片加电影感调色
+        MagicContext{0.0, ""});
+    const auto p_trans = plan_magic_fast_path(
+        p,
+        "\xE5\x85\xA8\xE9\x83\xA8\xE5\x8A\xA0\xE5\x8F\xA0\xE5\x8C\x96\xE8\xBD\xAC\xE5\x9C\xBA 0.6s", // 全部加叠化转场 0.6s
+        MagicContext{0.0, ""});
+    check("MAGIC_FASTPATH.zh_look_and_transitions",
+          p_look.matched && p_look.route == "color_grade" &&
+          p_look.steps[0].arguments.value("look", "") == "Film print" &&
+          p_look.steps[0].arguments["clip_ids"].size() == 2 &&
+          p_trans.matched && p_trans.route == "transitions" &&
+          p_trans.steps.size() == 1 &&
+          std::abs(p_trans.steps[0].arguments.value("duration", 0.0) - 0.6) < 1e-6);
+
+    // 3. Chinese title / chroma key / ducking / loudness / theme
+    const auto p_title = plan_magic_fast_path(
+        p,
+        "\xE5\x9C\xA8 @playhead \xE5\x8A\xA0\xE6\xA0\x87\xE9\xA2\x98 \"\xE5\xA4\x8F\xE6\x97\xA5\xE6\xB5\xB7\xE9\xA3\x8E\"", // 在 @playhead 加标题 "夏日海风"
+        MagicContext{1.5, ""});
+    const auto p_chroma = plan_magic_fast_path(
+        p,
+        "\xE5\xBC\x80\xE5\x90\xAF\xE7\xBB\xBF\xE5\xB9\x95\xE6\x8A\xA0\xE5\x83\x8F", // 开启绿幕抠像
+        MagicContext{4.5, "c_host"});
+    const auto p_duck = plan_magic_fast_path(
+        p,
+        "\xE8\x83\x8C\xE6\x99\xAF\xE9\x9F\xB3\xE8\x87\xAA\xE5\x8A\xA8\xE9\x97\xAA\xE9\x81\xBF", // 背景音自动闪避
+        MagicContext{0.0, ""});
+    const auto p_lufs = plan_magic_fast_path(
+        p,
+        "\xE6\xB5\x8B\xE5\x93\x8D\xE5\xBA\xA6", // 测响度
+        MagicContext{0.0, ""});
+    const auto p_theme = plan_magic_fast_path(
+        p,
+        "\xE5\x88\x87\xE6\x8D\xA2\xE7\x90\xA5\xE7\x8F\x80\xE4\xB8\xBB\xE9\xA2\x98", // 切换琥珀主题
+        MagicContext{0.0, ""});
+    check("MAGIC_FASTPATH.zh_title_chroma_duck_lufs_theme",
+          p_title.matched && p_title.steps[0].arguments.value("text", "") == "\xE5\xA4\x8F\xE6\x97\xA5\xE6\xB5\xB7\xE9\xA3\x8E" &&
+          std::abs(p_title.steps[0].arguments.value("start", -1.0) - 1.5) < 1e-6 &&
+          p_chroma.matched && p_chroma.route == "chroma_key" &&
+          p_duck.matched && p_duck.route == "audio_ducking" &&
+          p_lufs.matched && !p_lufs.mutates_project &&
+          p_theme.matched && p_theme.steps[0].arguments.value("theme", "") == "amber");
+
+    // 4. Open-ended creative request must NOT falsely trigger fast-path (hands off to LLM Tier 2)
+    const auto p_complex = plan_magic_fast_path(
+        p,
+        "Re-structure the opening 15 seconds into a dramatic suspense trailer with custom narrative pacing",
+        MagicContext{0.0, ""});
+    check("MAGIC_FASTPATH.unmatched_falls_back_to_llm", !p_complex.matched && p_complex.steps.empty());
+
+    // 5. Swarm anchor-zone mapping across all 5 screen zones + UTF-8 safe Chinese title truncation
+    const auto sw_grade = describe_swarm_event_for_tool("Claude", "set_grade", {{"look", "Warm film"}});
+    const auto sw_media = describe_swarm_event_for_tool("Codex", "load_demo_media", nlohmann::json::object());
+    const auto sw_split = describe_swarm_event_for_tool("Antigravity", "split_clip", nlohmann::json::object());
+    const auto sw_export = describe_swarm_event_for_tool("Magic AI", "export", nlohmann::json::object());
+    const auto sw_title = describe_swarm_event_for_tool("Magic AI", "add_title", {{"text", "\xE8\xBF\x99\xE6\x98\xAF\xE4\xB8\x80\xE4\xB8\xAA\xE8\xB6\x85\xE9\x95\xBF\xE7\x9A\x84\xE4\xB8\xAD\xE6\x96\x87\xE6\xA0\x87\xE9\xA2\x98\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAD\x97\xE7\xAC\xA6\xE4\xB8\xB2"}});
+    check("MAGIC_SWARM.tool_zone_mapping_and_utf8",
+          sw_grade.value("zone", "") == "inspector" &&
+          sw_media.value("zone", "") == "media" &&
+          sw_split.value("zone", "") == "timeline" &&
+          sw_export.value("zone", "") == "topbar" &&
+          sw_title.value("zone", "") == "preview" &&
+          !sw_title.dump().empty());
+
+    // 6. Execute fast-path plan end-to-end inside an isolated McpEngine Draft sandbox -> Diff -> Commit!
+    DecoderPool decoders(2);
+    McpEngine engine(decoders, gpu);
+    engine.load_project(p);
+    const std::string draft_tok = engine.open_draft();
+    for (const auto& stp : p_title.steps) {
+        const auto r = engine.call_tool(stp.tool, stp.arguments, "Magic AI", draft_tok);
+        check("MAGIC_DRAFT.step_exec_" + stp.tool, !r.value("isError", true));
+    }
+    const auto diff = engine.compute_draft_diff(draft_tok);
+    const bool isolated_ok = engine.snapshot_project().clips.size() == 2 && diff["added"].size() == 1;
+    const bool committed = engine.commit_draft(draft_tok);
+    const bool applied_ok = engine.snapshot_project().clips.size() == 3;
+    check("MAGIC_DRAFT.fastpath_execute_diff_commit", isolated_ok && committed && applied_ok,
+          "added=" + std::to_string(diff["added"].size()) + ", liveAfterCommit=" + std::to_string(engine.snapshot_project().clips.size()));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1318,7 +1454,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 0.4.0 (Full AI Control | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 56 MCP Tools)\n";
+            std::cout << "openeditroom-cli 0.5.0 (Phase 4 Magic AI & Swarm | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 56 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -1361,7 +1497,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 3) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (Phase 4) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -1380,6 +1516,7 @@ int main(int argc, char** argv) {
         test_audio_mastering_and_voice_isolation();
         test_fcpxml_and_reframe_export(gpu);
         test_mcp_server_44_tools_and_sandbox(gpu);
+        test_phase4_magic_fastpath_and_swarm(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {

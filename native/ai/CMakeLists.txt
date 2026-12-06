@@ -1,6 +1,7 @@
 add_library(openeditroom_ai STATIC
     src/beat_and_quality.cpp
     src/media_intelligence.cpp
+    src/magic_fastpath.cpp
 )
 
 target_include_directories(openeditroom_ai PUBLIC
