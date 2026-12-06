@@ -135,7 +135,11 @@ let cachedStatus: NativeEngineStatus | null = null
 function locateAddonPath(): string | null {
   const candidates = [
     resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
+    resolve(app.getAppPath(), '..', '..', '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
     resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'addon', 'Release', 'openeditroom_core.node'),
+    resolve(__dirname, '..', '..', '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
+    resolve(process.cwd(), 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
+    resolve(process.cwd(), '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
     resolve(process.resourcesPath, 'native', 'openeditroom_core.node')
   ]
   for (const p of candidates) {

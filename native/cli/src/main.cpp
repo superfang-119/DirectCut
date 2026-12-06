@@ -1106,7 +1106,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"0.4.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"0.5.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1257,8 +1257,15 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     // 64-bin Luma Histogram Scope & BS.1770-4 Loudness Meter
     const auto r_hist = rpc_tool("get_histogram", {{"time", 0.3}});
     const auto hist_j = nlohmann::json::parse(r_hist["content"][0]["text"].get<std::string>());
+    const double h_mean = hist_j.value("mean_luma", -1.0);
+    const double h_p5 = hist_j.value("p5", -1.0);
+    const double h_p50 = hist_j.value("p50", -1.0);
+    const double h_p95 = hist_j.value("p95", -1.0);
     check("MCP_TOOLS.get_histogram_64bin",
-          !r_hist.value("isError", true) && hist_j["bins_64"].size() == 64 && hist_j.contains("p50"));
+          !r_hist.value("isError", true) && hist_j["bins_64"].size() == 64 &&
+          h_mean >= 0.0 && h_mean <= 1.0 && h_p5 <= h_p50 && h_p50 <= h_p95 &&
+          hist_j.value("clipped_black_pct", 999.0) <= 100.0 && hist_j.value("clipped_white_pct", 999.0) <= 100.0,
+          "mean=" + std::to_string(h_mean) + " p50=" + std::to_string(h_p50));
 
     const auto r_loud = rpc_tool("measure_loudness", nlohmann::json::object());
     const auto loud_j = nlohmann::json::parse(r_loud["content"][0]["text"].get<std::string>());
@@ -1280,14 +1287,14 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.draft_session_lifecycle",
           !dtok2.empty() && !r_dedit.value("isError", true) && !r_ddiff.value("isError", true) && !r_dcommit.value("isError", true));
 
-    // Bidirectional UI control & workspace state inspection
-    const auto r_ui = rpc_tool("set_ui_state", {{"theme", "amber"}, {"tool", "blade"}, {"media_filter", "video"}, {"toast", "AI Active"}});
+    // Bidirectional UI control & workspace state inspection (including Phase 4 modal:"magic")
+    const auto r_ui = rpc_tool("set_ui_state", {{"theme", "amber"}, {"tool", "blade"}, {"media_filter", "video"}, {"modal", "magic"}, {"toast", "AI Active"}});
     const auto r_ws = rpc_tool("get_workspace_state", nlohmann::json::object());
     const auto ws_j = nlohmann::json::parse(r_ws["content"][0]["text"].get<std::string>());
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j.value("tool_count", 0) == 56);
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 56);
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1437,6 +1444,62 @@ void test_phase4_magic_fastpath_and_swarm(WgpuCompositor& gpu) {
     const bool applied_ok = engine.snapshot_project().clips.size() == 3;
     check("MAGIC_DRAFT.fastpath_execute_diff_commit", isolated_ok && committed && applied_ok,
           "added=" + std::to_string(diff["added"].size()) + ", liveAfterCommit=" + std::to_string(engine.snapshot_project().clips.size()));
+
+    // 7. Regression guard for QA-discovered P0 Bug: still image clip rendered at multiple non-zero timeline timestamps
+    {
+        const fs::path tmp_img_dir = fs::temp_directory_path() / "openeditroom_selftest_img";
+        std::error_code ec;
+        fs::create_directories(tmp_img_dir, ec);
+        // Generate a bright green 64x64 BMP still image (lossless, zero external deps)
+        const fs::path bmp_path = tmp_img_dir / "green_still.bmp";
+        {
+            const uint32_t w = 64, h = 64, row_bytes = w * 3, img_bytes = row_bytes * h, file_size = 54 + img_bytes;
+            std::vector<uint8_t> bmp(file_size, 0);
+            bmp[0] = 'B'; bmp[1] = 'M';
+            std::memcpy(&bmp[2], &file_size, 4);
+            const uint32_t off = 54, bih = 40;
+            const uint16_t planes = 1, bpp = 24;
+            std::memcpy(&bmp[10], &off, 4);
+            std::memcpy(&bmp[14], &bih, 4);
+            std::memcpy(&bmp[18], &w, 4);
+            std::memcpy(&bmp[22], &h, 4);
+            std::memcpy(&bmp[26], &planes, 2);
+            std::memcpy(&bmp[28], &bpp, 2);
+            std::memcpy(&bmp[34], &img_bytes, 4);
+            for (uint32_t i = 0; i < w * h; ++i) {
+                bmp[54 + i * 3 + 0] = 20;  // B
+                bmp[54 + i * 3 + 1] = 230; // G
+                bmp[54 + i * 3 + 2] = 30;  // R
+            }
+            std::ofstream ofs(bmp_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
+        }
+        Project ip = Project::make_default();
+        ip.width = 160; ip.height = 90;
+        const auto pr = probe_media_file(path_to_generic_utf8(bmp_path));
+        if (pr.ok) {
+            ip.assets.push_back(pr.asset);
+            Clip ic;
+            ic.id = "still_1";
+            ic.track_id = ip.video_tracks[0].id;
+            ic.kind = ClipKind::Image;
+            ic.asset_id = pr.asset.id;
+            ic.start = 1.0;
+            ic.duration = 4.0;
+            ip.clips.push_back(ic);
+            DecoderPool img_pool(2);
+            const auto f1 = render_project_frame(ip, 1.5, 160, 90, img_pool, gpu);
+            const auto f2 = render_project_frame(ip, 3.2, 160, 90, img_pool, gpu);
+            const size_t mid = (45 * 160 + 80) * 4;
+            const bool f1_ok = f1.size() > mid + 2 && f1[mid + 1] > 200 && f1[mid + 0] < 60;
+            const bool f2_ok = f2.size() > mid + 2 && f2[mid + 1] > 200 && f2[mid + 0] < 60;
+            check("IMAGE_OVERLAY.still_image_at_nonzero_time", f1_ok && f2_ok,
+                  "t1.5_rgb=(" + std::to_string(f1[mid]) + "," + std::to_string(f1[mid + 1]) + "," + std::to_string(f1[mid + 2]) + ") "
+                  "t3.2_rgb=(" + std::to_string(f2[mid]) + "," + std::to_string(f2[mid + 1]) + "," + std::to_string(f2[mid + 2]) + ")");
+        } else {
+            check("IMAGE_OVERLAY.still_image_at_nonzero_time", false, "probe failed: " + pr.error);
+        }
+    }
 }
 
 } // namespace

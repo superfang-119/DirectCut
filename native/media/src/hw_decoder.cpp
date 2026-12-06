@@ -69,6 +69,7 @@ struct VideoDecoderStream::Impl {
     int video_stream_idx = -1;
     AVPixelFormat hw_pix_fmt = AV_PIX_FMT_NONE;
     bool using_hw = false;
+    bool is_still_image = false;
     uint32_t out_w = 0; // pre-rotation sws output width
     uint32_t out_h = 0; // pre-rotation sws output height
     int rotation_deg = 0; // 0, 90, 180, 270 clockwise
@@ -92,6 +93,7 @@ struct VideoDecoderStream::Impl {
         if (fmt)           { avformat_close_input(&fmt); }
         video_stream_idx = -1;
         using_hw = false;
+        is_still_image = false;
         rotation_deg = 0;
         last_pts = -1e9;
         last_sws_fmt = AV_PIX_FMT_NONE;
@@ -273,9 +275,21 @@ bool VideoDecoderStream::open(const std::string& file_path, uint32_t max_long_ed
         return true;
     };
 
+    // Detect single-frame still image streams (image2 / jpeg_pipe / png_pipe / webp_pipe etc.).
+    // Still images must NOT use av_seek_frame (which breaks image2 demuxers) and should cache frame 0 permanently.
+    {
+        const std::string fmt_name = (impl_->fmt->iformat && impl_->fmt->iformat->name) ? impl_->fmt->iformat->name : "";
+        const AVCodecID cid = vs->codecpar->codec_id;
+        const bool image_codec = (cid == AV_CODEC_ID_MJPEG || cid == AV_CODEC_ID_PNG ||
+                                  cid == AV_CODEC_ID_WEBP || cid == AV_CODEC_ID_BMP ||
+                                  cid == AV_CODEC_ID_TIFF);
+        const bool image_demux = (fmt_name.find("image2") != std::string::npos || fmt_name.find("_pipe") != std::string::npos);
+        impl_->is_still_image = image_demux || (image_codec && vs->nb_frames <= 1);
+    }
+
     bool opened = false;
-    if (prefer_hw) opened = try_open(true);
-    if (!opened)   opened = try_open(false);
+    if (prefer_hw && !impl_->is_still_image) opened = try_open(true);
+    if (!opened) opened = try_open(false);
     if (!opened) {
         impl_->reset();
         return false;
@@ -309,22 +323,33 @@ bool VideoDecoderStream::open(const std::string& file_path, uint32_t max_long_ed
 
 bool VideoDecoderStream::decode_at(double target_sec, VideoFrameRGBA& out_frame) {
     if (!is_open()) return false;
-    target_sec = std::max(0.0, target_sec);
-    if (impl_->duration_sec > 0.0) {
-        target_sec = std::min(target_sec, std::max(0.0, impl_->duration_sec - 1e-3));
-    }
 
-    // Reuse cached frame when requesting the exact same timestamp.
-    if (impl_->last_pts >= 0.0 && std::abs(target_sec - impl_->last_pts) < 0.008 && !impl_->last_frame.rgba.empty()) {
-        out_frame = impl_->last_frame;
-        return true;
+    // Fast path for still images: once frame 0 is decoded, serve it at any timeline timestamp without seeking.
+    if (impl_->is_still_image) {
+        if (!impl_->last_frame.rgba.empty()) {
+            out_frame = impl_->last_frame;
+            return true;
+        }
+        target_sec = 0.0;
+    } else {
+        target_sec = std::max(0.0, target_sec);
+        if (impl_->duration_sec > 0.0) {
+            target_sec = std::min(target_sec, std::max(0.0, impl_->duration_sec - 1e-3));
+        }
+
+        // Reuse cached frame when requesting the exact same timestamp.
+        if (impl_->last_pts >= 0.0 && std::abs(target_sec - impl_->last_pts) < 0.008 && !impl_->last_frame.rgba.empty()) {
+            out_frame = impl_->last_frame;
+            return true;
+        }
     }
 
     AVStream* vs = impl_->fmt->streams[impl_->video_stream_idx];
     const double tb = av_q2d(vs->time_base);
 
-    // Avoid costly long-GOP seek when stepping forward within 1.5 seconds.
-    const bool need_seek = (impl_->last_pts < 0.0) || (target_sec < impl_->last_pts) || (target_sec - impl_->last_pts > 1.5);
+    // Avoid costly long-GOP seek when stepping forward within 1.5 seconds, and never seek still image demuxers.
+    const bool need_seek = !impl_->is_still_image &&
+        ((impl_->last_pts < 0.0) || (target_sec < impl_->last_pts) || (target_sec - impl_->last_pts > 1.5));
     if (need_seek) {
         const int64_t seek_ts = static_cast<int64_t>(target_sec / tb);
         av_seek_frame(impl_->fmt, impl_->video_stream_idx, seek_ts, AVSEEK_FLAG_BACKWARD);

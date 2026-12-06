@@ -377,6 +377,8 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
     if (clip_uses_source(c.kind)) {
         d["source_start"] = round3(c.source_start);
         d["asset_id"] = c.asset_id.value_or("");
+    } else if (c.kind == ClipKind::Image && c.asset_id.has_value()) {
+        d["asset_id"] = *c.asset_id;
     }
     if (std::abs(c.speed - 1.0) > 1e-6) d["speed"] = c.speed;
     if (c.is_ramped()) {
@@ -714,8 +716,26 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         nlohmann::json imported = nlohmann::json::array();
         int failed = 0;
+        int deduplicated = 0;
+        auto norm_path = [](std::string s) {
+            for (char& ch : s) {
+                if (ch == '\\') ch = '/';
+                if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            return s;
+        };
         for (const auto& fp : files) {
             const std::string utf8p = path_to_generic_utf8(fp);
+            const std::string key = norm_path(utf8p);
+            const MediaAsset* existing = nullptr;
+            for (const auto& a : active.project().assets) {
+                if (norm_path(a.path) == key) { existing = &a; break; }
+            }
+            if (existing) {
+                ++deduplicated;
+                imported.push_back(asset_to_mcp_json_locked(*existing, false));
+                continue;
+            }
             const auto probed = probe_media_file(utf8p);
             if (!probed.ok) { ++failed; continue; }
             MediaAsset asset = probed.asset;
@@ -723,7 +743,7 @@ nlohmann::json McpEngine::execute_tool_locked(
             meta.live_project_mutated = true;
             imported.push_back(asset_to_mcp_json_locked(asset, false));
         }
-        return json_content({{"imported", imported}, {"failed", failed}});
+        return json_content({{"imported", imported}, {"failed", failed}, {"deduplicated", deduplicated}});
     }
 
     // ---- 5. download_media ----
@@ -2531,20 +2551,28 @@ nlohmann::json McpEngine::execute_tool_locked(
         const auto rgba = render_project_frame(p, t, out_w, out_h, decoders_, gpu_);
         const auto bins = compute_histogram_64(rgba.data(), out_w, out_h);
 
+        // compute_histogram_64() is peak-normalized (max bin == 1.0) for UI scope drawing;
+        // normalize to a true PMF (sum == 1.0) before computing mean_luma, percentiles, and clipping percentages.
+        double bin_sum = 0.0;
+        for (size_t i = 0; i < 64; ++i) bin_sum += std::max(0.0, static_cast<double>(bins[i]));
+
         double cdf = 0.0, mean_luma = 0.0;
         double p5 = 0.0, p50 = 0.0, p95 = 1.0;
         bool got_p5 = false, got_p50 = false, got_p95 = false;
         nlohmann::json bins_j = nlohmann::json::array();
         for (size_t i = 0; i < 64; ++i) {
-            const double frac = static_cast<double>(bins[i]);
+            const double raw_h = std::max(0.0, static_cast<double>(bins[i]));
+            const double prob = (bin_sum > 1e-9) ? (raw_h / bin_sum) : (i == 0 ? 1.0 : 0.0);
             const double center = (static_cast<double>(i) + 0.5) / 64.0;
-            bins_j.push_back(std::round(frac * 10000.0) / 10000.0);
-            mean_luma += frac * center;
-            cdf += frac;
+            bins_j.push_back(std::round(raw_h * 10000.0) / 10000.0);
+            mean_luma += prob * center;
+            cdf += prob;
             if (!got_p5 && cdf >= 0.05) { p5 = center; got_p5 = true; }
             if (!got_p50 && cdf >= 0.50) { p50 = center; got_p50 = true; }
             if (!got_p95 && cdf >= 0.95) { p95 = center; got_p95 = true; }
         }
+        const double clip_black_pct = (bin_sum > 1e-9) ? (std::max(0.0, static_cast<double>(bins[0])) / bin_sum * 100.0) : 100.0;
+        const double clip_white_pct = (bin_sum > 1e-9) ? (std::max(0.0, static_cast<double>(bins[63])) / bin_sum * 100.0) : 0.0;
         return json_content({
             {"time", round3(t)},
             {"size", std::to_string(out_w) + "x" + std::to_string(out_h)},
@@ -2552,8 +2580,8 @@ nlohmann::json McpEngine::execute_tool_locked(
             {"p5", round3(p5)},
             {"p50", round3(p50)},
             {"p95", round3(p95)},
-            {"clipped_black_pct", std::round(static_cast<double>(bins[0]) * 10000.0) / 100.0},
-            {"clipped_white_pct", std::round(static_cast<double>(bins[63]) * 10000.0) / 100.0},
+            {"clipped_black_pct", std::round(clip_black_pct * 100.0) / 100.0},
+            {"clipped_white_pct", std::round(clip_white_pct * 100.0) / 100.0},
             {"bins_64", bins_j}
         });
     }
@@ -2692,7 +2720,7 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         if (args.contains("modal") && args["modal"].is_string()) {
             const std::string v = to_lower(args["modal"].get<std::string>());
-            if (v != "none" && v != "export" && v != "mcp") throw ToolError("modal is none, export or mcp.");
+            if (v != "none" && v != "export" && v != "mcp" && v != "magic") throw ToolError("modal is none, export, mcp or magic.");
             patch["modal"] = v;
         }
         if (args.contains("toast") && args["toast"].is_string()) {
@@ -2712,7 +2740,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "0.4.0"},
+            {"version", "0.5.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},

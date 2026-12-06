@@ -272,9 +272,12 @@ std::vector<uint8_t> render_project_frame(
                 const MediaAsset* asset = project.find_asset(*c.asset_id);
                 if (!asset) continue;
                 const std::string& path = asset->playable_path.value_or(asset->path);
-                double src_t = c.is_freeze() ? c.source_start : std::max(0.0, c.source_time_at(time_sec));
-                if (c.reversed.value_or(false) && asset->duration > 0.0) {
-                    src_t = std::clamp(asset->duration - src_t, 0.0, asset->duration);
+                double src_t = 0.0;
+                if (c.kind != ClipKind::Image) {
+                    src_t = c.is_freeze() ? c.source_start : std::max(0.0, c.source_time_at(time_sec));
+                    if (c.reversed.value_or(false) && asset->duration > 0.0) {
+                        src_t = std::clamp(asset->duration - src_t, 0.0, asset->duration);
+                    }
                 }
                 VideoFrameRGBA frame;
                 if (decoder_pool.decode_frame(path, src_t, std::max(out_width, out_height), frame)) {

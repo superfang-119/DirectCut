@@ -556,7 +556,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"sticky", bool_prop("Toggle Sticky Edges downstream ripple trim.")},
             {"media_filter", {{"type", "string"}, {"enum", {"all", "video", "image", "audio"}}}},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic"}}}},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
         }));
 
@@ -622,7 +622,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "0.4.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "0.5.0"}}},
             {"instructions", instructions()}
         });
     }

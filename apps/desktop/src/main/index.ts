@@ -102,7 +102,10 @@ app.whenReady().then(() => {
   ipcMain.handle('media:sample-files', () => {
     const candidates = [
       resolve(app.getAppPath(), '..', '..', 'samples', 'media'),
+      resolve(app.getAppPath(), '..', '..', '..', '..', 'samples', 'media'),
+      resolve(__dirname, '..', '..', '..', '..', 'samples', 'media'),
       resolve(process.cwd(), 'samples', 'media'),
+      resolve(process.cwd(), '..', '..', 'samples', 'media'),
       resolve(process.resourcesPath, 'samples', 'media')
     ]
     const allowed = new Set(['.mp4', '.mov', '.mkv', '.webm', '.jpg', '.jpeg', '.png', '.webp', '.wav', '.m4a', '.mp3', '.flac'])
@@ -380,7 +383,10 @@ app.whenReady().then(() => {
   if (addon?.setSamplesDir) {
     const sampleCandidates = [
       resolve(app.getAppPath(), '..', '..', 'samples', 'media'),
+      resolve(app.getAppPath(), '..', '..', '..', '..', 'samples', 'media'),
+      resolve(__dirname, '..', '..', '..', '..', 'samples', 'media'),
       resolve(process.cwd(), 'samples', 'media'),
+      resolve(process.cwd(), '..', '..', 'samples', 'media'),
       resolve(process.resourcesPath, 'samples', 'media')
     ]
     for (const dir of sampleCandidates) {

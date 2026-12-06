@@ -102,7 +102,10 @@ export const App: React.FC = () => {
   const undoStackRef = useRef<Project[]>([])
   const redoStackRef = useRef<Project[]>([])
   const liveBaseRef = useRef<Project | null>(null)
-  const skipNextSyncRef = useRef(false)
+  // Monotonic local-edit version guard: only UI-originated edits sync back to C++ McpEngine.
+  // MCP-originated updates NEVER echo stale React snapshots back into native memory (fixes 0ms burst race).
+  const localSyncSeqRef = useRef(1)
+  const syncedSeqRef = useRef(0)
   const assetsRef = useRef<MediaAsset[]>(project.assets)
   assetsRef.current = project.assets
   const thumbRequestedRef = useRef<Set<string>>(new Set())
@@ -210,7 +213,7 @@ export const App: React.FC = () => {
       try {
         const parsed = JSON.parse(roomJson)
         const nextProj = (parsed.project ?? parsed) as Project
-        skipNextSyncRef.current = true
+        syncedSeqRef.current = localSyncSeqRef.current
         setProject((prev) => {
           undoStackRef.current.push(prev)
           if (undoStackRef.current.length > 200) undoStackRef.current.shift()
@@ -277,7 +280,7 @@ export const App: React.FC = () => {
       }
     })
     const offMeta = window.openEditroom.onMcpProjectMeta?.(({ title, filePath }) => {
-      skipNextSyncRef.current = true
+      syncedSeqRef.current = localSyncSeqRef.current
       if (title) setProjectTitle(title)
       setProjectPath(filePath || '')
     })
@@ -308,14 +311,14 @@ export const App: React.FC = () => {
     })
   }, [theme, tool, stripMode, snapOn, stickyOn, mediaFilter, searchQuery, showExport, showMcpModal, showMagicBar, selectedClipId])
 
-  // Sync project JSON to C++20 engine (AudioMixerCore + DecoderPool + McpEngine) and repaint current frame.
+  // Sync project JSON to C++20 engine ONLY when local UI edits advanced localSyncSeqRef.
   useEffect(() => {
     if (!window.openEditroom) return
-    if (skipNextSyncRef.current) {
-      skipNextSyncRef.current = false
+    if (localSyncSeqRef.current === syncedSeqRef.current) {
       void paintPreviewAt(playheadRef.current)
       return
     }
+    syncedSeqRef.current = localSyncSeqRef.current
     const json = JSON.stringify({ version: 1, project })
     void window.openEditroom.syncProject(json, projectTitle, projectPath).then(() => paintPreviewAt(playheadRef.current))
   }, [project, projectTitle, projectPath, paintPreviewAt])
@@ -349,6 +352,7 @@ export const App: React.FC = () => {
   }, [project.fps])
 
   const mutateProject = useCallback((fn: (prev: Project) => Project) => {
+    localSyncSeqRef.current += 1
     setProject((prev) => {
       const next = fn(prev)
       if (next === prev) return prev
@@ -360,6 +364,7 @@ export const App: React.FC = () => {
   }, [])
 
   const liveProject = useCallback((fn: (prev: Project) => Project) => {
+    localSyncSeqRef.current += 1
     setProject((prev) => {
       if (!liveBaseRef.current) liveBaseRef.current = prev
       return fn(prev)
@@ -379,6 +384,7 @@ export const App: React.FC = () => {
     liveBaseRef.current = null
     const prev = undoStackRef.current.pop()
     if (!prev) return
+    localSyncSeqRef.current += 1
     setProject((cur) => {
       redoStackRef.current.push(cur)
       return { ...prev, assets: cur.assets }
@@ -389,6 +395,7 @@ export const App: React.FC = () => {
     liveBaseRef.current = null
     const next = redoStackRef.current.pop()
     if (!next) return
+    localSyncSeqRef.current += 1
     setProject((cur) => {
       undoStackRef.current.push(cur)
       return { ...next, assets: cur.assets }
@@ -588,6 +595,7 @@ export const App: React.FC = () => {
     if (newAssets.length === 0) return
 
     // Immediately populate the MEDIA bin so the user can browse/edit with zero waiting.
+    localSyncSeqRef.current += 1
     setProject((prev) => {
       const next = { ...prev, assets: [...prev.assets, ...newAssets] }
       if (!prev.settingsLocked) {
@@ -709,6 +717,7 @@ export const App: React.FC = () => {
       const proj = (parsed.project ?? parsed) as Project
       undoStackRef.current = []
       redoStackRef.current = []
+      localSyncSeqRef.current += 1
       setProject(proj)
       setProjectPath(res.filePath)
       const parts = res.filePath.split(/[\\/]/)
@@ -723,6 +732,7 @@ export const App: React.FC = () => {
     const json = JSON.stringify({ version: 1, project }, null, 2) + '\n'
     const saved = await window.openEditroom?.saveRoomDialog(json, projectTitle)
     if (saved) {
+      localSyncSeqRef.current += 1
       setProjectPath(saved)
       const parts = saved.split(/[\\/]/)
       setProjectTitle(parts[parts.length - 1] || projectTitle)
@@ -738,8 +748,13 @@ export const App: React.FC = () => {
       if (res.ok && res.roomJson) {
         const parsed = JSON.parse(res.roomJson)
         const nextProj = (parsed.project ?? parsed) as Project
-        skipNextSyncRef.current = true
-        mutateProject(() => nextProj)
+        syncedSeqRef.current = localSyncSeqRef.current
+        setProject((prev) => {
+          undoStackRef.current.push(prev)
+          if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+          redoStackRef.current = []
+          return nextProj
+        })
         playheadRef.current = 0
         void paintPreviewAt(0)
         setStatusToast('Auto Edit completed (Ctrl+Z to undo)')
@@ -1522,6 +1537,7 @@ export const App: React.FC = () => {
         onSwarmEnabledChange={setSwarmEnabled}
         onClose={() => setShowMagicBar(false)}
         onRecordHistory={(entry: MagicHistoryEntry) => {
+          localSyncSeqRef.current += 1
           setProject((prev) => ({
             ...prev,
             magicHistory: [entry, ...(prev.magicHistory || [])].slice(0, 20)
