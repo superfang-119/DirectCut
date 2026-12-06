@@ -1,0 +1,7 @@
+For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.
+
+integrated_multimodal_description: [Shot 1] The camera tracks laterally to the right at fast speed at low eye level following the bounding golden retriever across the sunlit park lawn. The dog surges forward in powerful athletic strides, kicking up glistening blades of grass and morning dew droplets, leaps high into the warm morning air, snaps the bright orange flying disc cleanly out of midair with its jaws, and lands nimbly on the lush grass with ears and golden coat flying.
+
+overall_soundscape: Brisk paw thuds racing over damp green grass, rapid excited dog panting, a crisp playful bark before the leap, the sharp plastic snap of jaws catching the flying disc, and cheerful distant park birdsong.
+
+non_diegetic_music: N/A

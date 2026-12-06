@@ -47,3 +47,5 @@ Thumbs.db
 # User test media & generated rooms
 test-output/
 tmp/
+*.cache.json
+*.scrub

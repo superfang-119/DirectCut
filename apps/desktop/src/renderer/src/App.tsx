@@ -556,6 +556,15 @@ export const App: React.FC = () => {
     }
   }, [loadThumbnailsForAssets, showToast])
 
+  const handleLoadSamples = useCallback(async () => {
+    const paths = await window.openEditroom?.getSampleMediaPaths?.()
+    if (!paths || paths.length === 0) {
+      showToast('No built-in sample media found in samples/media', 2800)
+      return
+    }
+    await importFiles(paths)
+  }, [importFiles, showToast])
+
   const appendAssetToTimeline = useCallback((asset: MediaAsset) => {
     mutateProject((prev) => {
       const start = projectDuration(prev) > 0.11 ? prev.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
@@ -897,13 +906,22 @@ export const App: React.FC = () => {
             <span className="section-label">
               MEDIA{project.assets.length > 0 ? ` (${filteredAssets.length}/${project.assets.length})` : ''}
             </span>
-            <button
-              className="tool-btn active"
-              onClick={() => void window.openEditroom?.openImportDialog().then(importFiles)}
-              title="Import local media (Ctrl+I)"
-            >
-              + Import
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <button
+                className="tool-btn"
+                onClick={() => void handleLoadSamples()}
+                title="Load built-in MiniMax H3 & H3-Image demo media"
+              >
+                Demo
+              </button>
+              <button
+                className="tool-btn active"
+                onClick={() => void window.openEditroom?.openImportDialog().then(importFiles)}
+                title="Import local media (Ctrl+I)"
+              >
+                + Import
+              </button>
+            </div>
           </div>
           <input
             className="search-box"
@@ -935,9 +953,18 @@ export const App: React.FC = () => {
             {filteredAssets.length === 0 ? (
               <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
                 {project.assets.length === 0 ? (
-                  <>
-                    Drop video, audio, or images anywhere<br />or click <strong>+ Import</strong> (Ctrl+I)
-                  </>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                    <div>
+                      Drop video, audio, or images anywhere<br />or click <strong>+ Import</strong> (Ctrl+I)
+                    </div>
+                    <button
+                      className="pill-btn"
+                      onClick={() => void handleLoadSamples()}
+                      title="Load built-in MiniMax H3 & H3-Image sample media pack"
+                    >
+                      + Load Demo Media
+                    </button>
+                  </div>
                 ) : (
                   'No matching media'
                 )}

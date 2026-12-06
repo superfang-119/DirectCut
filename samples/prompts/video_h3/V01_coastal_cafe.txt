@@ -1,0 +1,7 @@
+For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.
+
+integrated_multimodal_description: [Shot 1] The camera pushes in with small amplitude at slow speed across the sunlit wooden terrace table toward the sparkling turquoise ocean bay. Wisps of translucent white steam curl gently upward from the ceramic coffee mug, the linen napkin corner flutters lightly in the coastal breeze, and sunlit waves roll rhythmically onto the shore with glinting specular ripples.
+
+overall_soundscape: Gentle rhythmic ocean waves lapping softly against the rocky coastline, a light coastal sea breeze rustling quietly across the wooden terrace, and distant soft seagull calls in the open morning air.
+
+non_diegetic_music: N/A

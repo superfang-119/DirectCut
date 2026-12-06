@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 const api = {
   getEngineStatus: () => ipcRenderer.invoke('engine:status'),
   openImportDialog: () => ipcRenderer.invoke('media:import-dialog'),
+  getSampleMediaPaths: () => ipcRenderer.invoke('media:sample-files'),
   probeMedia: (filePath: string) => ipcRenderer.invoke('media:probe', filePath),
   probeMediaBatch: (filePaths: string[]) => ipcRenderer.invoke('media:probe-batch', filePaths),
   renderThumbnail: (filePath: string, timeSec = 0.5, maxEdge = 320) =>

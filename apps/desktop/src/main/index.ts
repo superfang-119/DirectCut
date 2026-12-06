@@ -1,6 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron'
-import { readFileSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'fs'
+import { extname, join, resolve } from 'path'
 import {
   connectAgentClient,
   disconnectAgentClient,
@@ -86,6 +86,28 @@ app.whenReady().then(() => {
       properties: ['openFile', 'multiSelections']
     })
     return res.canceled ? [] : res.filePaths
+  })
+
+  ipcMain.handle('media:sample-files', () => {
+    const candidates = [
+      resolve(app.getAppPath(), '..', '..', 'samples', 'media'),
+      resolve(process.cwd(), 'samples', 'media'),
+      resolve(process.resourcesPath, 'samples', 'media')
+    ]
+    const allowed = new Set(['.mp4', '.mov', '.mkv', '.webm', '.jpg', '.jpeg', '.png', '.webp', '.wav', '.m4a', '.mp3', '.flac'])
+    for (const dir of candidates) {
+      if (!existsSync(dir)) continue
+      try {
+        const files = readdirSync(dir)
+          .filter((f) => allowed.has(extname(f).toLowerCase()))
+          .sort((a, b) => a.localeCompare(b))
+          .map((f) => join(dir, f))
+        if (files.length > 0) return files
+      } catch {
+        // try next candidate
+      }
+    }
+    return []
   })
 
   ipcMain.handle('media:probe', (_ev, filePath: string) => {

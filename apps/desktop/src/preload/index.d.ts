@@ -130,6 +130,7 @@ export interface WaveformResult {
 export interface OpenEditroomBridge {
   getEngineStatus: () => Promise<EngineStatus>
   openImportDialog: () => Promise<string[]>
+  getSampleMediaPaths: () => Promise<string[]>
   probeMedia: (filePath: string) => Promise<ProbedMedia>
   probeMediaBatch: (filePaths: string[]) => Promise<ProbedMedia[]>
   renderThumbnail: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<RenderedFrame | null>

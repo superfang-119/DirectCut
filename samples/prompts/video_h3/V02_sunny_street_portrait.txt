@@ -1,0 +1,7 @@
+For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.
+
+integrated_multimodal_description: [Shot 1] The camera tracks backward at slow speed with slight breathing handheld motion, keeping the woman's head and upper body cleanly framed. She walks forward cheerfully along the sunlit tree-lined street, lifting her iced coffee slightly while turning toward the lens with a bright genuine smile and natural blinks, her chestnut hair swaying softly in the breeze. With a warm, clear, cheerful voice (S1) she says: <d>[English] Good morning! What a bright, sunny day to start editing.</d>
+
+overall_soundscape: Soft rhythmic footsteps on sunlit pavement, gentle morning breeze rustling sycamore leaves overhead, faint clinking of ice cubes inside the plastic cup, and crisp outdoor voice acoustics.
+
+non_diegetic_music: N/A
