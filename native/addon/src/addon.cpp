@@ -755,6 +755,25 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
         obj.Set("swarmEventJson", sw.dump());
         if (committed_show_diff.is_object() && committed_show_diff.value("ok", false) && res.live_project_mutated) {
             obj.Set("committedShowDiffJson", committed_show_diff.dump());
+        } else if (tname == "case_library" && targs.value("action", "") == "load" &&
+                   targs.value("animate", false) && res.live_project_mutated && !tool_err) {
+            openeditroom::Project base_empty = st.project;
+            base_empty.clips.clear();
+            base_empty.markers.reset();
+            base_empty.captions.reset();
+            openeditroom::SavedDocument base_doc;
+            base_doc.version = 1;
+            base_doc.project = base_empty;
+            const auto show_diff = openeditroom::build_magic_show_diff(base_empty, st.project);
+            nlohmann::json case_diff = {
+                {"ok", true},
+                {"caseId", targs.value("case_id", "")},
+                {"baseRoomJson", openeditroom::serialize_room(base_doc)},
+                {"finalRoomJson", st.mcp.serialize_project_json()},
+                {"planOps", show_diff["planOps"]},
+                {"ghostClips", show_diff["ghostClips"]}
+            };
+            obj.Set("committedShowDiffJson", case_diff.dump());
         }
     }
     return obj;
@@ -1321,6 +1340,21 @@ Napi::Value TranscribeMediaNative(const Napi::CallbackInfo& info) {
     return out;
 }
 
+Napi::Value BuildMagicShowDiffNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString()) {
+        return Napi::String::New(env, R"({"planOps":[],"ghostClips":[]})");
+    }
+    try {
+        const auto base_doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const auto final_doc = openeditroom::parse_room(info[1].As<Napi::String>().Utf8Value());
+        const auto diff = openeditroom::build_magic_show_diff(base_doc.project, final_doc.project);
+        return Napi::String::New(env, diff.dump());
+    } catch (...) {
+        return Napi::String::New(env, R"({"planOps":[],"ghostClips":[]})");
+    }
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("getCoreInfo", Napi::Function::New(env, GetCoreInfo));
     exports.Set("initEngine", Napi::Function::New(env, InitEngine));
@@ -1365,6 +1399,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("exportCaptionsFile", Napi::Function::New(env, ExportCaptionsFileNative));
     exports.Set("runProjectHealthCheck", Napi::Function::New(env, RunProjectHealthCheckNative));
     exports.Set("transcribeMedia", Napi::Function::New(env, TranscribeMediaNative));
+    exports.Set("buildMagicShowDiff", Napi::Function::New(env, BuildMagicShowDiffNative));
     return exports;
 }
 

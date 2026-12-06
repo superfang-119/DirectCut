@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "case1_kiwi_vertical",
+      "template": "templates/case1_kiwi_vertical.room.json",
+      "thumb": "thumbs/case1_kiwi_vertical.jpg",
+      "aspect": "9:16",
+      "width": 1080,
+      "height": 1920,
+      "fps": 30,
+      "durationSec": 6.8,
+      "author": "@KiwiCoderWu",
+      "category": "shorts",
+      "title": {
+        "en": "9:16 Vertical Promo · Anti-Blind-Cut",
+        "zh-CN": "9:16 竖屏小游戏买量 · 五步防盲剪",
+        "ja": "9:16 縦型ショート広告・5ステップ精密編集",
+        "fr": "Promo verticale 9:16 · Montage anti-aveugle",
+        "de": "9:16 Hochformat-Promo · 5-Schritte-Schnitt",
+        "ko": "9:16 세로형 숏폼 프로모 · 5단계 정밀 편집"
+      },
+      "subtitle": {
+        "en": "WSOLA 1.65x pitch-preserved speed-up, wipe transitions, safe-area titles & 3-track auto-ducking.",
+        "zh-CN": "WSOLA 1.65× 变速不变调、划像转场、安全区爆款标题与三轨配音闪避混音。",
+        "ja": "WSOLA 1.65倍ピッチ維持加速、ワイプ遷移、安全領域タイトル＆3トラック自動ダッキング。",
+        "fr": "Accélération WSOLA 1,65× sans distorsion, transitions wipe, titres sûrs et ducking 3 pistes.",
+        "de": "WSOLA 1,65× ohne Tonhöhenverlust, Wipe-Übergänge, sichere Titel & 3-Spur-Ducking.",
+        "ko": "WSOLA 1.65배 음정 유지 배속, 와이프 전환, 안전 영역 타이틀 및 3트랙 오토 더킹."
+      },
+      "prompt": "Build a punchy 9:16 vertical mobile-game promo: inspect contact sheets first, speed up clips to 1.25x & 1.65x with pitch preserved, add wipe cuts, safe-area Chinese captions, and duck BGM under voiceover.",
+      "highlights": [
+        "9:16 Shorts",
+        "WSOLA 1.65×",
+        "Wipe Cut",
+        "3-Track Ducking",
+        "-14 LUFS"
+      ],
+      "clipCount": 9,
+      "assetCount": 4,
+      "recommendedExport": "MP4 H.264 · 1080×1920 · -14 LUFS"
+    },
+    {
+      "id": "case2_kobin_kintsugi",
+      "template": "templates/case2_kobin_kintsugi.room.json",
+      "thumb": "thumbs/case2_kobin_kintsugi.jpg",
+      "aspect": "16:9",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationSec": 13.57,
+      "author": "@KobinFlow",
+      "category": "cinema",
+      "title": {
+        "en": "Time Kintsugi · Multi-Track Cinema",
+        "zh-CN": "黑金《Time Kintsugi》· 多轨电影感精剪",
+        "ja": "Time Kintsugi・マルチトラック映画編集",
+        "fr": "Time Kintsugi · Cinéma multipiste",
+        "de": "Time Kintsugi · Mehrspur-Kinomontage",
+        "ko": "Time Kintsugi · 멀티트랙 시네마 편집"
+      },
+      "subtitle": {
+        "en": "2.39:1 transparent PNG letterbox overlay, 0.45x SpeedRamp, unified Film Print grade & 12 colored beat markers.",
+        "zh-CN": "2.39:1 透明 PNG 黑金遮幅、0.45× 曲线变速、统一胶片调色与 12 枚彩色节拍标记。",
+        "ja": "2.39:1 透過PNGシネスコ枠、0.45倍スピードランプ、統一フィルム調色＆12色のビートマーカー。",
+        "fr": "Cache 2.39:1 PNG transparent, SpeedRamp 0,45×, étalonnage Film Print unifié et 12 marqueurs rythmiques.",
+        "de": "Transparenter 2.39:1-PNG-Rahmen, 0,45× SpeedRamp, Film-Print-Look & 12 farbige Beat-Marker.",
+        "ko": "2.39:1 투명 PNG 레터박스, 0.45배 스피드 램프, 필름 프린트 색보정 및 12개 비트 마커."
+      },
+      "prompt": "Assemble a black-and-gold Time Kintsugi cinematic edit with Film Print grade copied across shots, 0.45x slow-mo SpeedRamp on watch gears, 2.39:1 transparent PNG frame on V2, dramatic 0.8s audio drop & 12 beat markers.",
+      "highlights": [
+        "2.39:1 PNG",
+        "0.45× SpeedRamp",
+        "Film Print LUT",
+        "12 Beat Markers",
+        "Audio Drop"
+      ],
+      "clipCount": 11,
+      "assetCount": 5,
+      "recommendedExport": "MP4 H.264 · 1920×1080 · -14 LUFS"
+    },
+    {
+      "id": "case3_birthday_montage",
+      "template": "templates/case3_birthday_montage.room.json",
+      "thumb": "thumbs/case3_birthday_montage.jpg",
+      "aspect": "16:9",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationSec": 5.45,
+      "author": "@robbietilton",
+      "category": "montage",
+      "title": {
+        "en": "Birthday Party · Beat-Synced Montage",
+        "zh-CN": "官方经典 Prompt · 生日派对卡点混剪",
+        "ja": "バースデー・ビート同期モンタージュ",
+        "fr": "Montage rythmique · Fête d’anniversaire",
+        "de": "Geburtstagsparty · Beat-Sync-Montage",
+        "ko": "생일 파티 · 비트 싱크 몽타주"
+      },
+      "subtitle": {
+        "en": "Beat-synced Auto Edit + Draft Sandbox slow-mo (0.55x) & smooth ZoomMove on the mid-air cake throw.",
+        "zh-CN": "124 BPM 自动卡点混剪 + 沙箱慢动作（0.55×）与平滑推镜聚焦抛蛋糕瞬间。",
+        "ja": "124 BPM ビート自動編集＋ドラフト沙箱0.55倍スロー＆ケーキ投げへの滑らかなズームイン。",
+        "fr": "Montage auto 124 BPM + ralenti 0,55× en bac à sable Draft et zoom fluide sur le lancer de gâteau.",
+        "de": "124-BPM Auto-Schnitt + Draft-Sandbox 0,55× Zeitlupe & sanfter Zoom auf den Kuchenwurf.",
+        "ko": "124 BPM 자동 비트 편집 + 드래프트 0.55배 슬로우 모션 및 부드러운 줌인 연출."
+      },
+      "prompt": "Make a beat-synced montage of @birthday-party clips, slow down the cake throw moment to 0.55x with smooth zoom-in, and add a bold title overlay.",
+      "highlights": [
+        "124 BPM Auto Edit",
+        "0.55× Slow-Mo",
+        "ZoomMove In",
+        "Draft Sandbox"
+      ],
+      "clipCount": 8,
+      "assetCount": 4,
+      "recommendedExport": "MP4 H.264 · 1920×1080 · -14 LUFS"
+    },
+    {
+      "id": "case4_podcast_greenscreen",
+      "template": "templates/case4_podcast_greenscreen.room.json",
+      "thumb": "thumbs/case4_podcast_greenscreen.jpg",
+      "aspect": "16:9",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationSec": 10.77,
+      "author": "YouTube & Podcast",
+      "category": "podcast",
+      "title": {
+        "en": "Podcast Host · Green Screen & Jump-Cut",
+        "zh-CN": "播客口播全流程 · 绿幕抠像与自动去气口",
+        "ja": "ポッドキャスト収録・グリーンバック＆無音カット",
+        "fr": "Podcast · Fond vert, débruitage & coupe silences",
+        "de": "Podcast-Studio · Greenscreen & Stille-Schnitt",
+        "ko": "팟캐스트 진행자 · 크로마키 & 무음 점프컷"
+      },
+      "subtitle": {
+        "en": "48³ GPU Chroma Key over sunlit studio, 85% MMSE-LSA voice isolation, silence jump-cut & fixed captions.",
+        "zh-CN": "48³ GPU 绿幕抠像叠阳光演播室、85% MMSE-LSA 降噪、自动去气口与词表纠偏字幕。",
+        "ja": "48³ GPUクロマキー合成、85% MMSE-LSA音声分離、無音ジャンプカット＆用語補正字幕。",
+        "fr": "Incrustation GPU 48³, isolation vocale MMSE-LSA 85 %, suppression des silences et sous-titres corrigés.",
+        "de": "48³ GPU-Chroma-Key, 85 % MMSE-LSA Stimmisolation, Stille-Jump-Cut & korrigierte Untertitel.",
+        "ko": "48³ GPU 크로마키, 85% MMSE-LSA 보이스 분리, 무음 자동 컷 및 교정 자막."
+      },
+      "prompt": "Key the green-screen host cleanly over the sunlit podcast studio, enable 85% voice isolation, remove awkward silence pauses, apply captionFixes (OpenEditRoom -> OpenEditroom), and duck BGM under speech.",
+      "highlights": [
+        "48³ Chroma Key",
+        "MMSE-LSA 85%",
+        "Silence Jump-Cut",
+        "SRT/VTT + Fixes"
+      ],
+      "clipCount": 8,
+      "assetCount": 3,
+      "recommendedExport": "MP4 H.264 + WAV 24-bit · -14 LUFS"
+    },
+    {
+      "id": "case5_alpine_hdr_headless",
+      "template": "templates/case5_alpine_hdr_headless.room.json",
+      "thumb": "thumbs/case5_alpine_hdr_headless.jpg",
+      "aspect": "16:9",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationSec": 4.8,
+      "author": "Jarlan Perez",
+      "category": "hdr",
+      "title": {
+        "en": "Alpine Sunset · ProRes & 10-bit HDR Master",
+        "zh-CN": "阿尔卑斯日落 · 无头 CLI ProRes 与 HDR 母带",
+        "ja": "アルプス夕景・ProRes ＆ 10bit HDR マスター",
+        "fr": "Coucher alpin · Master ProRes & HDR 10 bits",
+        "de": "Alpen-Sonnenuntergang · ProRes & 10-Bit HDR",
+        "ko": "알프스 일몰 · ProRes & 10비트 HDR 마스터"
+      },
+      "subtitle": {
+        "en": "100/100 Health-checked HDR sequence ready for ProRes 422 HQ (.mov), HEVC 10-bit HLG & DaVinci FCPXML.",
+        "zh-CN": "体检满分 100 的 HDR 序列，一键输出 ProRes 422 HQ、HEVC 10-bit HLG 与 DaVinci FCPXML。",
+        "ja": "ヘルススコア100点のHDRシーケンス。ProRes 422 HQ・HEVC 10bit HLG・FCPXML出力対応。",
+        "fr": "Séquence HDR validée 100/100 prête pour ProRes 422 HQ (.mov), HEVC 10 bits HLG et FCPXML.",
+        "de": "100/100 Health-geprüfte HDR-Sequenz für ProRes 422 HQ, HEVC 10-Bit HLG & DaVinci FCPXML.",
+        "ko": "헬스체크 100점 HDR 시퀀스 — ProRes 422 HQ, HEVC 10비트 HLG 및 FCPXML 출력 지원."
+      },
+      "prompt": "Relink offline Alpine sunset footage, auto-fix timeline gaps & safe-area title bounds to score 100/100, apply Golden Hour HDR finish, and master to ProRes 422 HQ, HEVC 10-bit HLG & FCPXML 1.10.",
+      "highlights": [
+        "ProRes 422 HQ",
+        "HEVC 10-bit HLG",
+        "FCPXML 1.10",
+        "Health 100/100"
+      ],
+      "clipCount": 4,
+      "assetCount": 2,
+      "recommendedExport": "MOV ProRes 422 HQ / MP4 HEVC 10-bit HLG"
+    }
+  ]
+}

@@ -235,6 +235,27 @@ export interface ExtraTranslationDict {
   magicNoteSpaceHint: string
   magicShowToggle: string
   magicQuickPrompts: Array<{ label: string; prompt: string }>
+
+  // Case Library Modal
+  casesModalTitle: string
+  casesModalSubtitle: string
+  casesAllFilter: string
+  casesCategoryShorts: string
+  casesCategoryCinema: string
+  casesCategoryMontage: string
+  casesCategoryPodcast: string
+  casesCategoryHdr: string
+  casesOpenDirect: string
+  casesPlayMagicShow: string
+  casesLoading: string
+  casesEmpty: string
+  casesClipsLabel: string
+  casesAssetsLabel: string
+  casesExportHint: string
+  casesImportBasicDemo: string
+  casesFooterHint: string
+  casesLoadedToast: string
+  casesLoadFailed: string
 }
 
 const EN_EXTRA: ExtraTranslationDict = {
@@ -470,7 +491,27 @@ const EN_EXTRA: ExtraTranslationDict = {
     { label: 'Cut Silences', prompt: 'Remove silences' },
     { label: 'Show Guides', prompt: 'Show safe guides' },
     { label: 'Add Title', prompt: 'Add title "OpenEditroom" at @playhead' }
-  ]
+  ],
+
+  casesModalTitle: 'Community Case Library',
+  casesModalSubtitle: '5 real Editroom production timelines — open directly or replay live with Magic Show swarm choreography',
+  casesAllFilter: 'All',
+  casesCategoryShorts: '9:16 Shorts',
+  casesCategoryCinema: 'Cinema',
+  casesCategoryMontage: 'Montage',
+  casesCategoryPodcast: 'Podcast',
+  casesCategoryHdr: 'HDR / Pro',
+  casesOpenDirect: 'Open Project',
+  casesPlayMagicShow: 'AI Magic Replay',
+  casesLoading: 'Loading case library...',
+  casesEmpty: 'No built-in cases found in samples/cases',
+  casesClipsLabel: 'clips',
+  casesAssetsLabel: 'assets',
+  casesExportHint: 'Export',
+  casesImportBasicDemo: 'Import Basic Demo Pack (7 items)',
+  casesFooterHint: 'All cases are 100% local & controllable via MCP case_library (#65) · Ctrl+Z undoes any load',
+  casesLoadedToast: 'Loaded case template',
+  casesLoadFailed: 'Failed to load case template'
 }
 
 const ZH_CN_EXTRA: ExtraTranslationDict = {
@@ -706,7 +747,27 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
     { label: '去静音', prompt: '去静音' },
     { label: '开启参考线', prompt: '显示参考线' },
     { label: '加标题', prompt: '在 @playhead 加标题 "OpenEditroom"' }
-  ]
+  ],
+
+  casesModalTitle: '社区实战案例库',
+  casesModalSubtitle: '内置 5 大真实 Editroom 社区剪辑工程 —— 支持一键直接打开或触发 AI 蜂群演出复现',
+  casesAllFilter: '全部',
+  casesCategoryShorts: '竖屏口播',
+  casesCategoryCinema: '电影感',
+  casesCategoryMontage: '节拍混剪',
+  casesCategoryPodcast: '播客抠像',
+  casesCategoryHdr: 'HDR / 无头',
+  casesOpenDirect: '打开工程',
+  casesPlayMagicShow: 'AI 演出复现',
+  casesLoading: '正在加载案例库...',
+  casesEmpty: '未在 samples/cases 中找到内置案例',
+  casesClipsLabel: '片段',
+  casesAssetsLabel: '素材',
+  casesExportHint: '推荐导出',
+  casesImportBasicDemo: '导入基础 Demo 素材包（7 项）',
+  casesFooterHint: '全部案例本地免外网可播，支持 MCP case_library (#65) 驱动 · Ctrl+Z 可一步撤销',
+  casesLoadedToast: '已载入案例工程',
+  casesLoadFailed: '载入案例工程失败'
 }
 
 const JA_EXTRA: ExtraTranslationDict = {
@@ -942,7 +1003,27 @@ const JA_EXTRA: ExtraTranslationDict = {
     { label: '無音カット', prompt: 'Remove silences' },
     { label: 'ガイド表示', prompt: 'Show safe guides' },
     { label: 'タイトル追加', prompt: 'Add title "OpenEditroom" at @playhead' }
-  ]
+  ],
+
+  casesModalTitle: 'コミュニティ事例ライブラリ',
+  casesModalSubtitle: '5つの実戦 Editroom テンプレート — 即座に開くか Magic Show スウォーム演出で再現',
+  casesAllFilter: 'すべて',
+  casesCategoryShorts: '9:16 縦動画',
+  casesCategoryCinema: 'シネマ',
+  casesCategoryMontage: 'モンタージュ',
+  casesCategoryPodcast: 'ポッドキャスト',
+  casesCategoryHdr: 'HDR / Pro',
+  casesOpenDirect: 'プロジェクトを開く',
+  casesPlayMagicShow: 'AI 演出で再現',
+  casesLoading: '事例ライブラリを読み込み中...',
+  casesEmpty: 'samples/cases に事例が見つかりません',
+  casesClipsLabel: 'クリップ',
+  casesAssetsLabel: '素材',
+  casesExportHint: '推奨出力',
+  casesImportBasicDemo: '基本デモ素材パックを読み込む (7点)',
+  casesFooterHint: '全事例がローカル完結・MCP case_library (#65) 対応 · Ctrl+Z で元に戻せます',
+  casesLoadedToast: '事例プロジェクトを読み込みました',
+  casesLoadFailed: '事例プロジェクトの読み込みに失敗しました'
 }
 
 const FR_EXTRA: ExtraTranslationDict = {
@@ -1178,7 +1259,27 @@ const FR_EXTRA: ExtraTranslationDict = {
     { label: 'Couper silences', prompt: 'Remove silences' },
     { label: 'Repères', prompt: 'Show safe guides' },
     { label: 'Ajouter titre', prompt: 'Add title "OpenEditroom" at @playhead' }
-  ]
+  ],
+
+  casesModalTitle: 'Bibliothèque de Cas Communautaires',
+  casesModalSubtitle: '5 montages Editroom réels — ouverture instantanée ou rejeu en direct via Magic Show',
+  casesAllFilter: 'Tous',
+  casesCategoryShorts: '9:16 Shorts',
+  casesCategoryCinema: 'Cinéma',
+  casesCategoryMontage: 'Montage',
+  casesCategoryPodcast: 'Podcast',
+  casesCategoryHdr: 'HDR / Pro',
+  casesOpenDirect: 'Ouvrir le projet',
+  casesPlayMagicShow: 'Rejeu Magic AI',
+  casesLoading: 'Chargement des cas...',
+  casesEmpty: 'Aucun cas trouvé dans samples/cases',
+  casesClipsLabel: 'plans',
+  casesAssetsLabel: 'médias',
+  casesExportHint: 'Export',
+  casesImportBasicDemo: 'Importer le pack Démo de base (7 fichiers)',
+  casesFooterHint: '100 % local et pilotable via MCP case_library (#65) · Ctrl+Z annule le chargement',
+  casesLoadedToast: 'Modèle de cas chargé',
+  casesLoadFailed: 'Échec du chargement du modèle'
 }
 
 const DE_EXTRA: ExtraTranslationDict = {
@@ -1414,7 +1515,27 @@ const DE_EXTRA: ExtraTranslationDict = {
     { label: 'Stille entfernen', prompt: 'Remove silences' },
     { label: 'Hilfslinien', prompt: 'Show safe guides' },
     { label: 'Titel einfügen', prompt: 'Add title "OpenEditroom" at @playhead' }
-  ]
+  ],
+
+  casesModalTitle: 'Community-Fallstudien',
+  casesModalSubtitle: '5 echte Editroom-Produktionen — direkt öffnen oder per Magic Show Swarm live abspielen',
+  casesAllFilter: 'Alle',
+  casesCategoryShorts: '9:16 Shorts',
+  casesCategoryCinema: 'Kino',
+  casesCategoryMontage: 'Montage',
+  casesCategoryPodcast: 'Podcast',
+  casesCategoryHdr: 'HDR / Pro',
+  casesOpenDirect: 'Projekt öffnen',
+  casesPlayMagicShow: 'AI-Show abspielen',
+  casesLoading: 'Fallstudien werden geladen...',
+  casesEmpty: 'Keine integrierten Fälle in samples/cases gefunden',
+  casesClipsLabel: 'Clips',
+  casesAssetsLabel: 'Medien',
+  casesExportHint: 'Export',
+  casesImportBasicDemo: 'Basis-Demopaket importieren (7 Dateien)',
+  casesFooterHint: '100 % lokal & per MCP case_library (#65) steuerbar · Ctrl+Z macht das Laden rückgängig',
+  casesLoadedToast: 'Fallstudie geladen',
+  casesLoadFailed: 'Fallstudie konnte nicht geladen werden'
 }
 
 const KO_EXTRA: ExtraTranslationDict = {
@@ -1650,7 +1771,27 @@ const KO_EXTRA: ExtraTranslationDict = {
     { label: '무음 제거', prompt: 'Remove silences' },
     { label: '가이드 표시', prompt: 'Show safe guides' },
     { label: '타이틀 추가', prompt: 'Add title "OpenEditroom" at @playhead' }
-  ]
+  ],
+
+  casesModalTitle: '커뮤니티 실전 사례 라이브러리',
+  casesModalSubtitle: '5가지 실제 Editroom 타임라인 — 즉시 열기 또는 Magic Show 스웜 연출로 라이브 재현',
+  casesAllFilter: '전체',
+  casesCategoryShorts: '9:16 쇼츠',
+  casesCategoryCinema: '시네마',
+  casesCategoryMontage: '몽타주',
+  casesCategoryPodcast: '팟캐스트',
+  casesCategoryHdr: 'HDR / Pro',
+  casesOpenDirect: '프로젝트 열기',
+  casesPlayMagicShow: 'AI 연출 재현',
+  casesLoading: '사례 라이브러리 불러오는 중...',
+  casesEmpty: 'samples/cases 에서 내장 사례를 찾을 수 없습니다',
+  casesClipsLabel: '클립',
+  casesAssetsLabel: '미디어',
+  casesExportHint: '권장 내보내기',
+  casesImportBasicDemo: '기본 데모 미디어 팩 가져오기 (7개)',
+  casesFooterHint: '100% 로컬 실행 및 MCP case_library (#65) 지원 · Ctrl+Z 로 실행 취소 가능',
+  casesLoadedToast: '사례 템플릿을 불러왔습니다',
+  casesLoadFailed: '사례 템플릿 불러오기 실패'
 }
 
 const EXTRA_DICT: Record<AppLanguage, ExtraTranslationDict> = {

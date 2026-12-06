@@ -7,6 +7,7 @@ import {
   SelectIcon,
   SparkIcon
 } from './components/Icons'
+import { CaseLibraryModal } from './components/CaseLibraryModal'
 import { ColorWheel } from './components/ColorWheel'
 import { ContextMenu, type ContextMenuItem } from './components/ContextMenu'
 import { ExportModal } from './components/ExportModal'
@@ -23,6 +24,11 @@ import { SettingsModal } from './components/SettingsModal'
 import { ShortcutsModal } from './components/ShortcutsModal'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import { ViewerOverlay } from './components/ViewerOverlay'
+import {
+  getCaseLibraryBridge,
+  pickLocalizedCaseText,
+  type CaseLibraryItem
+} from './types/caseLibrary'
 import {
   agentColor,
   parseProjectSafe,
@@ -223,6 +229,10 @@ export const App: React.FC = () => {
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showHealthModal, setShowHealthModal] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [showCases, setShowCases] = useState(false)
+  const [caseLoadingId, setCaseLoadingId] = useState<string | null>(null)
+  const [caseLoadingMode, setCaseLoadingMode] = useState<'direct' | 'animated' | null>(null)
+  const caseAnimTimerRef = useRef<number | null>(null)
   const [showGuides, setShowGuides] = useState(false)
   const [overlayEnabled, setOverlayEnabled] = useState(true)
   const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
@@ -604,7 +614,8 @@ export const App: React.FC = () => {
         patch.modal === 'magic' ||
         patch.modal === 'shortcuts' ||
         patch.modal === 'health' ||
-        patch.modal === 'settings'
+        patch.modal === 'settings' ||
+        patch.modal === 'cases'
       ) {
         pendingMcpUiRef.current.set('modal', patch.modal)
         setShowExport(patch.modal === 'export')
@@ -613,6 +624,7 @@ export const App: React.FC = () => {
         setShowShortcuts(patch.modal === 'shortcuts')
         setShowHealthModal(patch.modal === 'health')
         setShowSettings(patch.modal === 'settings')
+        setShowCases(patch.modal === 'cases')
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
         showToast(patch.toast, 3600)
@@ -678,7 +690,9 @@ export const App: React.FC = () => {
               ? 'health'
               : showSettings
                 ? 'settings'
-                : 'none'
+                : showCases
+                  ? 'cases'
+                  : 'none'
     const currentUi: Record<string, unknown> = {
       theme,
       language,
@@ -728,6 +742,7 @@ export const App: React.FC = () => {
     showShortcuts,
     showHealthModal,
     showSettings,
+    showCases,
     scopeMode,
     selectedClipId,
     activeFolderId,
@@ -1565,8 +1580,13 @@ export const App: React.FC = () => {
       const pendingFinal = pendingFinalProjectRef.current
       pendingFinalProjectRef.current = null
       const finalProj = pendingFinal ?? parseProjectSafe(plan.finalRoomJson)
+      const isResetPlan =
+        plan.source === 'auto_edit' ||
+        plan.agent === 'Case Library' ||
+        Boolean(plan.id?.startsWith('case-'))
       if (finalProj) {
-        applyShowFinalProject(finalProj, plan.source === 'auto_edit')
+        applyShowFinalProject(finalProj, isResetPlan)
+        if (isResetPlan) setFitSignal((n) => n + 1)
       } else {
         void paintPreviewAt(playheadRef.current)
       }
@@ -1600,6 +1620,19 @@ export const App: React.FC = () => {
       if (ev.ghostClips !== undefined) setMagicGhostClips(ev.ghostClips)
 
       if (ev.state === 'editing' && ev.showPlan) {
+        // When external MCP triggers case_library(animate:true), stage the media-loaded empty base project first
+        // so library cards and thumbnails exist on screen before the swarm drags them onto the timeline.
+        const stageBase = parseProjectSafe(ev.showPlan.baseRoomJson)
+        if (stageBase && stageBase.assets.length > 0) {
+          const curAssetIds = new Set(projectRef.current.assets.map((a) => a.id))
+          const missingBaseAssets = stageBase.assets.some((a) => !curAssetIds.has(a.id))
+          if (missingBaseAssets) {
+            syncedSeqRef.current = localSyncSeqRef.current
+            setProject(stageBase)
+            selectSingleClip(null)
+            void loadThumbnailsForAssets(stageBase.assets)
+          }
+        }
         triggerShowPlan(ev.showPlan)
         return
       }
@@ -1640,25 +1673,38 @@ export const App: React.FC = () => {
 
       setMagicStage(ev.state)
     },
-    [clearPendingNoteTimer, scheduleMagicNote, triggerShowPlan]
+    [clearPendingNoteTimer, loadThumbnailsForAssets, scheduleMagicNote, selectSingleClip, triggerShowPlan]
   )
   handleMagicStageEventRef.current = handleMagicStageEvent
+
+  const clearCaseAnimTimer = useCallback(() => {
+    if (caseAnimTimerRef.current !== null) {
+      window.clearTimeout(caseAnimTimerRef.current)
+      caseAnimTimerRef.current = null
+    }
+  }, [])
 
   const handleAbortMagic = useCallback(() => {
     void window.openEditroom?.abortMagic?.()
     clearPendingNoteTimer()
+    clearCaseAnimTimer()
     magicMarksRef.current = null
     landedClipIdsRef.current.clear()
     const inFlightPlan = activeShowPlanRef.current
     const committedFinal =
       pendingFinalProjectRef.current ??
       (inFlightPlan &&
-      (inFlightPlan.source === 'draft' || inFlightPlan.source === 'mcp' || inFlightPlan.source === 'auto_edit')
+      (inFlightPlan.source === 'draft' ||
+        inFlightPlan.source === 'mcp' ||
+        inFlightPlan.source === 'auto_edit' ||
+        inFlightPlan.agent === 'Case Library')
         ? parseProjectSafe(inFlightPlan.finalRoomJson)
         : null)
     pendingFinalProjectRef.current = null
     if (committedFinal) {
-      applyShowFinalProject(committedFinal, inFlightPlan?.source === 'auto_edit')
+      const shouldReset = inFlightPlan?.source === 'auto_edit' || inFlightPlan?.agent === 'Case Library'
+      applyShowFinalProject(committedFinal, shouldReset)
+      if (shouldReset) setFitSignal((n) => n + 1)
     }
     setAbortSeq((n) => n + 1)
     setActiveShowPlan(null)
@@ -1669,13 +1715,144 @@ export const App: React.FC = () => {
     setMagicBtnHover(false)
     showToast(`${ex.magicStop} Magic AI`, 2000)
     window.setTimeout(() => setMagicStage((cur) => (cur === 'aborted' ? 'idle' : cur)), 240)
-  }, [applyShowFinalProject, clearPendingNoteTimer, ex.magicStop, showToast])
+  }, [applyShowFinalProject, clearCaseAnimTimer, clearPendingNoteTimer, ex.magicStop, showToast])
 
   useEffect(() => {
     return () => {
       clearPendingNoteTimer()
+      clearCaseAnimTimer()
     }
-  }, [clearPendingNoteTimer])
+  }, [clearCaseAnimTimer, clearPendingNoteTimer])
+
+  const handleLoadCase = useCallback(
+    async (item: CaseLibraryItem, requestedMode: 'direct' | 'animated') => {
+      if (caseLoadingId) return
+      const bridge = getCaseLibraryBridge()
+      if (!bridge?.loadCaseTemplate) {
+        showToast(ex.casesLoadFailed, 3200)
+        return
+      }
+      const effectiveMode: 'direct' | 'animated' =
+        requestedMode === 'animated' && swarmEnabledRef.current && !prefersReducedMotion()
+          ? 'animated'
+          : 'direct'
+      const localizedTitle = pickLocalizedCaseText(item.title, language, item.id)
+
+      setCaseLoadingId(item.id)
+      setCaseLoadingMode(effectiveMode)
+      clearPendingNoteTimer()
+      clearCaseAnimTimer()
+      setMagicNote(null)
+
+      try {
+        const res = await bridge.loadCaseTemplate(item.id, effectiveMode)
+        if (!res?.ok) {
+          showToast(res?.error || ex.casesLoadFailed, 3400)
+          return
+        }
+
+        setShowCases(false)
+        setProjectTitle(localizedTitle)
+        setProjectPath('')
+        selectSingleClip(null)
+
+        const finalProj = parseProjectSafe(res.roomJson) ?? parseProjectSafe(res.showPlan?.finalRoomJson)
+        const summary = res.summary || `${ex.casesLoadedToast}: ${localizedTitle}`
+
+        if (effectiveMode === 'direct') {
+          if (finalProj) {
+            applyShowFinalProject(finalProj, true)
+            setFitSignal((n) => n + 1)
+          }
+          showToast(`${ex.casesLoadedToast}: ${localizedTitle}`, 3200)
+          return
+        }
+
+        // Animated Magic Show replay: stage media-only base project first, scan briefly, then run swarm choreography
+        const baseProj = parseProjectSafe(res.baseRoomJson) ?? parseProjectSafe(res.showPlan?.baseRoomJson)
+        if (baseProj) {
+          // CRITICAL: Never increment localSyncSeqRef — C++ already holds the committed template.
+          syncedSeqRef.current = localSyncSeqRef.current
+          setProject(baseProj)
+          void loadThumbnailsForAssets(baseProj.assets)
+        }
+
+        let plan: MagicShowPlan | null = res.showPlan ?? null
+        if ((!plan || !plan.ops || plan.ops.length === 0) && baseProj && finalProj) {
+          plan = synthesizeShowPlanFromProjects(baseProj, finalProj, {
+            worker: 'Magic AI',
+            color: agentColor('Magic AI'),
+            summary,
+            detail: item.highlights?.length ? `${item.author} · ${item.highlights.join(' · ')}` : item.prompt
+          })
+          plan.id = `case-${item.id}-${Date.now()}`
+          plan.source = 'magic'
+        }
+
+        if (!plan || !plan.ops || plan.ops.length === 0) {
+          if (finalProj) {
+            applyShowFinalProject(finalProj, true)
+            setFitSignal((n) => n + 1)
+          }
+          showToast(summary, 3200)
+          return
+        }
+
+        const enrichedPlan: MagicShowPlan = {
+          ...plan,
+          summary: plan.summary || summary,
+          detail:
+            plan.detail ||
+            (item.highlights?.length ? `${item.author} · ${item.highlights.join(' · ')}` : item.prompt)
+        }
+
+        if (enrichedPlan.id && lastShowPlanIdRef.current === enrichedPlan.id) {
+          // Backend onMagicStage already launched this exact show plan; stash finalProj for seamless landing
+          if (finalProj) pendingFinalProjectRef.current = finalProj
+          return
+        }
+
+        // Brief 650ms MagicThinking scan + marching-ant ghost preview before handing over to Swarm MagicShow
+        const worker = enrichedPlan.agent || enrichedPlan.worker || 'Magic AI'
+        const color = enrichedPlan.color || agentColor(worker)
+        setMagicWorker(worker)
+        setMagicColor(color)
+        setMagicActivity(ex.magicStatusLooking)
+        setMagicGhostClips(enrichedPlan.ghostClips ?? [])
+        setMagicStage('thinking')
+        if (finalProj) {
+          pendingFinalProjectRef.current = finalProj
+        }
+
+        caseAnimTimerRef.current = window.setTimeout(() => {
+          caseAnimTimerRef.current = null
+          triggerShowPlan(enrichedPlan, finalProj)
+        }, 650)
+      } catch (err) {
+        setMagicStage('idle')
+        setMagicActivity('')
+        setMagicGhostClips([])
+        showToast(err instanceof Error ? err.message : ex.casesLoadFailed, 3400)
+      } finally {
+        setCaseLoadingId(null)
+        setCaseLoadingMode(null)
+      }
+    },
+    [
+      applyShowFinalProject,
+      caseLoadingId,
+      clearCaseAnimTimer,
+      clearPendingNoteTimer,
+      ex.casesLoadedToast,
+      ex.casesLoadFailed,
+      ex.magicStatusLooking,
+      language,
+      loadThumbnailsForAssets,
+      selectSingleClip,
+      showToast,
+      triggerShowPlan
+    ]
+  )
 
   const handleAutoEdit = useCallback(async () => {
     if (!window.openEditroom || autoEditBusy) return
@@ -2555,11 +2732,11 @@ export const App: React.FC = () => {
           <button
             className="pill-btn mono"
             onClick={() => setShowMcpModal(true)}
-            title={`Configure local ${mcpStatus?.toolCount ?? 64}-tool full-software MCP Server (:${mcpStatus?.port || 47920})`}
+            title={`Configure local ${mcpStatus?.toolCount ?? 65}-tool full-software MCP Server (:${mcpStatus?.port || 47920})`}
           >
             <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
             <span>
-              MCP {mcpStatus?.toolCount ?? 64}
+              MCP {mcpStatus?.toolCount ?? 65}
               <span className="titlebar-mcp-port"> · :{mcpStatus?.port || 47920}</span>
               {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
             </span>
@@ -2710,8 +2887,17 @@ export const App: React.FC = () => {
             <span className="section-label">
               {tr.mediaHeader}{project.assets.length > 0 ? ` (${filteredAssets.length}/${project.assets.length})` : ''}
             </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <div className="library-header-actions">
               <button
+                type="button"
+                className={`tool-btn library-cases-btn ${showCases ? 'active' : ''}`}
+                onClick={() => setShowCases(true)}
+                title={tr.browseCasesCta}
+              >
+                {tr.casesBtn}
+              </button>
+              <button
+                type="button"
                 className="tool-btn"
                 onClick={() => void handleLoadSamples()}
                 title="Load built-in MiniMax H3 & H3-Image demo media"
@@ -2719,6 +2905,7 @@ export const App: React.FC = () => {
                 {tr.demo}
               </button>
               <button
+                type="button"
                 className="tool-btn active"
                 onClick={() => void window.openEditroom?.openImportDialog().then(importFiles)}
                 title={`${tr.importBtn} (Ctrl+I)`}
@@ -2850,13 +3037,25 @@ export const App: React.FC = () => {
                 {project.assets.length === 0 ? (
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
                     <div>{tr.dropMediaHint}</div>
-                    <button
-                      className="pill-btn"
-                      onClick={() => void handleLoadSamples()}
-                      title="Load built-in MiniMax H3 & H3-Image sample media pack"
-                    >
-                      {tr.loadDemoMedia}
-                    </button>
+                    <div className="empty-cta-stack">
+                      <button
+                        type="button"
+                        className="pill-btn prominent"
+                        onClick={() => setShowCases(true)}
+                        title={ex.casesModalSubtitle}
+                      >
+                        <SparkIcon />
+                        <span>{tr.browseCasesCta}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={() => void handleLoadSamples()}
+                        title="Load built-in MiniMax H3 & H3-Image sample media pack"
+                      >
+                        {tr.loadDemoMedia}
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   tr.noMatchingMedia
@@ -3670,7 +3869,7 @@ export const App: React.FC = () => {
           resolvedTheme={resolvedTheme}
           swarmEnabled={swarmEnabled}
           mcpPort={mcpStatus?.port || 47920}
-          mcpToolCount={mcpStatus?.toolCount ?? 64}
+          mcpToolCount={mcpStatus?.toolCount ?? 65}
           onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
           onChangeTheme={handleChangeTheme}
           onToggleSwarm={(next) => {
@@ -3680,6 +3879,17 @@ export const App: React.FC = () => {
           onOpenMcp={() => setShowMcpModal(true)}
           onOpenShortcuts={() => setShowShortcuts(true)}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showCases && (
+        <CaseLibraryModal
+          language={language}
+          loadingCaseId={caseLoadingId}
+          loadingMode={caseLoadingMode}
+          onLoadCase={(item, mode) => void handleLoadCase(item, mode)}
+          onImportDemoPack={() => void handleLoadSamples()}
+          onClose={() => setShowCases(false)}
         />
       )}
 

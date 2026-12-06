@@ -225,7 +225,7 @@ async function runSuite(endpoint) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.2.0, 64 tools)
+    // 1. Handshake & Tool Surface Count (v1.2.0, 65 tools including #65 case_library)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
       clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.2.0' }
@@ -245,12 +245,13 @@ async function runSuite(endpoint) {
       'copy_attributes',
       'project_health_check',
       'relink_media',
-      'transcribe_media'
+      'transcribe_media',
+      'case_library'
     ]
     const missingTools = requiredV12Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_64',
-      toolCount >= 64 && missingTools.length === 0,
+      'MCP.tools_list_65',
+      toolCount >= 65 && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
 
@@ -969,6 +970,61 @@ async function runSuite(endpoint) {
         Number(rlDir.parsed?.relinked_count || 0) === 1 &&
         !stillMissing,
       `relinked=${rlDir.parsed?.relinked_count} score=${hcMissing.parsed?.score}->${hcRecovered.parsed?.score}`
+    )
+
+    // 11g. Built-in 5 Community Case Library (#65 case_library + modal:"cases" + GPU render + undo)
+    const casesListRes = await callTool('case_library', { action: 'list' })
+    const casesArr = Array.isArray(casesListRes.parsed?.cases)
+      ? casesListRes.parsed.cases
+      : Array.isArray(casesListRes.parsed)
+        ? casesListRes.parsed
+        : []
+    const expectedCaseIds = [
+      'case1_kiwi_vertical',
+      'case2_kobin_kintsugi',
+      'case3_birthday_montage',
+      'case4_podcast_greenscreen',
+      'case5_alpine_hdr_headless'
+    ]
+    const listedIds = new Set(casesArr.map((c) => c.id))
+    const all5Listed = expectedCaseIds.every((id) => listedIds.has(id))
+
+    const openCasesModal = await callTool('set_ui_state', { modal: 'cases' })
+    const wsCasesModal = (await callTool('get_workspace_state', {})).parsed
+    await callTool('set_ui_state', { modal: 'none' })
+
+    const projBeforeCase = (await callTool('get_project', {})).parsed
+    const clipsBeforeCase = projBeforeCase?.clips?.length ?? -1
+    const loadCase2 = await callTool('case_library', { action: 'load', case_id: 'case2_kobin_kintsugi' })
+    const projCase2 = (await callTool('get_project', {})).parsed
+    const case2Clips = projCase2?.clips?.length ?? 0
+    const case2Markers = projCase2?.markers?.length ?? 0
+    const case2Frame = await callTool('get_frame', { time: 1.5 })
+    const case2Png = case2Frame.image?.data ? Buffer.from(case2Frame.image.data, 'base64') : Buffer.alloc(0)
+    const case2Hist = (await callTool('get_histogram', { time: 1.5 })).parsed
+    const case2NonBlack = Number(case2Hist?.mean_luma ?? 0) > 0.02
+    const undoCase2 = await callTool('history', { action: 'undo' })
+    const clipsAfterUndoCase = (await callTool('get_project', {})).parsed?.clips?.length ?? -2
+
+    assertCheck(
+      'CASE_LIBRARY.list_5_load_render_and_modal',
+      !casesListRes.isError &&
+        all5Listed &&
+        !openCasesModal.isError &&
+        wsCasesModal?.ui?.modal === 'cases' &&
+        wsCasesModal?.tool_count >= 65 &&
+        !loadCase2.isError &&
+        loadCase2.parsed?.loaded === true &&
+        case2Clips >= 6 &&
+        case2Markers >= 12 &&
+        !case2Frame.isError &&
+        case2Png.length > 10000 &&
+        case2Png[0] === 0x89 &&
+        case2Png[1] === 0x50 &&
+        case2NonBlack &&
+        !undoCase2.isError &&
+        clipsAfterUndoCase === clipsBeforeCase,
+      `cases=${casesArr.length} clips=${case2Clips} markers=${case2Markers} png=${case2Png.length}B luma=${Number(case2Hist?.mean_luma ?? 0).toFixed(3)} undo=${case2Clips}->${clipsAfterUndoCase}`
     )
 
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, Non-HTTPS Download)

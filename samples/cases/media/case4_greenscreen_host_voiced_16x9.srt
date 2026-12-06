@@ -1,0 +1,11 @@
+1
+00:00:00,120 --> 00:00:03,952
+Welcome to OpenEditRoom on Windows, the free open-source AI video editor.
+
+2
+00:00:04,802 --> 00:00:08,346
+Awkward silences are cut and studio voice is isolated automatically.
+
+3
+00:00:09,196 --> 00:00:12,446
+Exported at minus 14 LUFS, ready for YouTube.

@@ -65,6 +65,8 @@ export interface TranslationDict {
 
   // Media Library
   mediaHeader: string
+  casesBtn: string
+  browseCasesCta: string
   demo: string
   importBtn: string
   loadDemoMedia: string
@@ -167,6 +169,8 @@ const EN: TranslationDict = {
   shortcuts: 'Shortcuts',
 
   mediaHeader: 'MEDIA',
+  casesBtn: 'Cases',
+  browseCasesCta: 'Browse 5 Case Library',
   demo: 'Demo',
   importBtn: '+ Import',
   loadDemoMedia: '+ Load Demo Media',
@@ -264,6 +268,8 @@ const ZH_CN: TranslationDict = {
   shortcuts: '快捷键',
 
   mediaHeader: '素材库',
+  casesBtn: '案例库',
+  browseCasesCta: '浏览 5 大社区案例库',
   demo: '示例',
   importBtn: '+ 导入',
   loadDemoMedia: '+ 加载示例素材',
@@ -361,6 +367,8 @@ const JA: TranslationDict = {
   shortcuts: 'ショートカット',
 
   mediaHeader: 'メディア',
+  casesBtn: '事例集',
+  browseCasesCta: '5つの事例ライブラリを見る',
   demo: 'デモ',
   importBtn: '+ 読み込み',
   loadDemoMedia: '+ デモ素材を読み込む',
@@ -458,6 +466,8 @@ const FR: TranslationDict = {
   shortcuts: 'Raccourcis',
 
   mediaHeader: 'MÉDIAS',
+  casesBtn: 'Cas',
+  browseCasesCta: 'Explorer les 5 modèles',
   demo: 'Démo',
   importBtn: '+ Importer',
   loadDemoMedia: '+ Charger médias démo',
@@ -555,6 +565,8 @@ const DE: TranslationDict = {
   shortcuts: 'Tastenkürzel',
 
   mediaHeader: 'MEDIEN',
+  casesBtn: 'Fälle',
+  browseCasesCta: '5 Fallstudien durchsuchen',
   demo: 'Demo',
   importBtn: '+ Import',
   loadDemoMedia: '+ Demo-Medien laden',
@@ -652,6 +664,8 @@ const KO: TranslationDict = {
   shortcuts: '단축키',
 
   mediaHeader: '미디어',
+  casesBtn: '사례집',
+  browseCasesCta: '5가지 사례 라이브러리 보기',
   demo: '데모',
   importBtn: '+ 가져오기',
   loadDemoMedia: '+ 데모 미디어 불러오기',

@@ -341,6 +341,44 @@ export interface MagicStageEvent {
   note?: MagicStageNote
 }
 
+export type CaseLibraryId =
+  | 'case1_kiwi_vertical'
+  | 'case2_kobin_kintsugi'
+  | 'case3_birthday_montage'
+  | 'case4_podcast_greenscreen'
+  | 'case5_alpine_hdr_headless'
+
+export interface CaseLibraryItem {
+  id: CaseLibraryId
+  aspect: '9:16' | '16:9'
+  width: number
+  height: number
+  fps: number
+  durationSec: number
+  author: string
+  category: 'shorts' | 'cinema' | 'montage' | 'podcast' | 'hdr'
+  title: Record<string, string>
+  subtitle: Record<string, string>
+  prompt: string
+  highlights: string[]
+  thumbDataUrl: string
+  clipCount: number
+  assetCount: number
+  recommendedExport: string
+}
+
+export interface LoadCaseResult {
+  ok: boolean
+  caseId: string
+  title: string
+  mode: 'direct' | 'animated'
+  roomJson?: string
+  baseRoomJson?: string
+  showPlan?: MagicShowPlan
+  summary?: string
+  error?: string
+}
+
 export type MagicProviderKind = 'auto' | 'fastpath' | 'ollama' | 'lmstudio' | 'openai'
 
 export interface MagicConfig {
@@ -534,6 +572,8 @@ export interface OpenEditroomBridge {
   abortMagic: () => Promise<{ ok: boolean; aborted: boolean }>
   commitMagicDraft: (token: string) => Promise<{ ok: boolean; roomJson?: string; showPlan?: MagicShowPlan }>
   discardMagicDraft: (token: string) => Promise<boolean>
+  listCaseLibrary: () => Promise<CaseLibraryItem[]>
+  loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated') => Promise<LoadCaseResult>
 }
 
 declare global {

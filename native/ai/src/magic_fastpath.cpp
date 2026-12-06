@@ -628,6 +628,14 @@ MagicFastPathPlan plan_magic_fast_path(
             return plan;
         }
     }
+    if (contains_any(low, {"case library", "open cases", "\xE6\xA1\x88\xE4\xBE\x8B\xE5\xBA\x93", "\xE7\xA4\xBE\xE5\x8C\xBA\xE6\xA1\x88\xE4\xBE\x8B"})) {
+        plan.matched = true;
+        plan.route = "open_cases";
+        plan.summary = "Open Community Case Library";
+        plan.mutates_project = false;
+        plan.steps.push_back({"set_ui_state", {{"modal", "cases"}}, "media", "Case Library"});
+        return plan;
+    }
     if (contains_any(low, {"open settings", "preferences", "\xE6\x89\x93\xE5\xBC\x80\xE8\xAE\xBE\xE7\xBD\xAE", "\xE5\x81\x8F\xE5\xA5\xBD\xE8\xAE\xBE\xE7\xBD\xAE"})) {
         plan.matched = true;
         plan.route = "open_settings";
@@ -782,7 +790,7 @@ nlohmann::json describe_swarm_event_for_tool(
     if (tool_name == "import_media" || tool_name == "load_demo_media" || tool_name == "remove_media" ||
         tool_name == "list_media" || tool_name == "search_media" || tool_name == "download_media" ||
         tool_name == "look_at_media" || tool_name == "note_media" || tool_name == "analyze_media" ||
-        tool_name == "organize_media" || tool_name == "relink_media") {
+        tool_name == "organize_media" || tool_name == "relink_media" || tool_name == "case_library") {
         zone = "media";
         icon = "media";
     } else if (tool_name == "set_grade" || tool_name == "set_effects" || tool_name == "set_transform" ||
@@ -841,6 +849,8 @@ nlohmann::json describe_swarm_event_for_tool(
         label = "Health Check";
     } else if (tool_name == "relink_media") {
         label = "Relink Media";
+    } else if (tool_name == "case_library") {
+        label = "Case Library";
     } else if (tool_name == "transcribe_media") {
         label = "Auto Captions";
     } else if (tool_name == "set_ui_state" && args.is_object() && args.contains("language") && args["language"].is_string()) {

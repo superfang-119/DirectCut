@@ -44,6 +44,10 @@ extraResources:
     to: samples/media
     filter:
       - "**/*"
+  - from: ../../samples/cases
+    to: samples/cases
+    filter:
+      - "**/*"
   - from: ../..
     to: licenses
     filter:

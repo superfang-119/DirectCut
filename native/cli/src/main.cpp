@@ -1108,7 +1108,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
-    // 2. Real JSON-RPC initialize + tools/list == 64 full-software tools
+    // 2. Real JSON-RPC initialize + tools/list == 65 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
@@ -1127,7 +1127,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_64", tool_count == 64, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_65", tool_count == 65, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1303,7 +1303,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 64 &&
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 65 &&
           ws_j.value("version", "") == "1.2.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
@@ -1961,7 +1961,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.2.0" && ws_j.value("tool_count", 0) == 64 &&
+              ws_j.value("version", "") == "1.2.0" && ws_j.value("tool_count", 0) == 65 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -3088,6 +3088,65 @@ void test_magic_animation_contracts_suite(WgpuCompositor& gpu) {
           ghost_ok && !diff.value("baseRoomJson", "").empty() && !diff.value("finalRoomJson", "").empty(),
           "ops=" + std::to_string(diff["planOps"].size()) + " ghosts=" + std::to_string(diff["ghostClips"].size()));
     eng.close_draft(dtok);
+
+    // 4. Built-in 5-Case Community Case Library (#65 case_library + modal:"cases" + undo)
+    {
+        const fs::path sdir = find_samples_media_dir(fs::current_path());
+        if (!sdir.empty()) eng.set_samples_dir(path_to_generic_utf8(sdir));
+
+        const auto ui_cases = eng.call_tool("set_ui_state", {{"modal", "cases"}});
+        const auto list_r = eng.call_tool("case_library", {{"action", "list"}});
+        bool all_loaded_ok = !ui_cases.value("isError", true) && !list_r.value("isError", true);
+        int loaded_cases = 0;
+        int total_verified_assets = 0;
+        std::string fail_note;
+
+        if (all_loaded_ok) {
+            const auto lj = nlohmann::json::parse(list_r["content"][0].value("text", "{}"));
+            const auto& cases_arr = lj["cases"];
+            if (!cases_arr.is_array() || cases_arr.size() != 5) {
+                all_loaded_ok = false;
+                fail_note = "expected 5 cases, got " + std::to_string(cases_arr.is_array() ? cases_arr.size() : 0);
+            } else {
+                std::error_code ec;
+                for (const auto& item : cases_arr) {
+                    const std::string cid = item.value("id", "");
+                    const auto lr = eng.call_tool("case_library", {{"action", "load"}, {"case_id", cid}, {"animate", true}});
+                    if (lr.value("isError", true)) {
+                        all_loaded_ok = false;
+                        fail_note = "load failed for " + cid;
+                        break;
+                    }
+                    const Project loaded_proj = eng.snapshot_project();
+                    if (loaded_proj.clips.empty() || loaded_proj.assets.empty()) {
+                        all_loaded_ok = false;
+                        fail_note = "empty clips/assets for " + cid;
+                        break;
+                    }
+                    for (const auto& ma : loaded_proj.assets) {
+                        if (!fs::exists(utf8_to_path(ma.path), ec)) {
+                            all_loaded_ok = false;
+                            fail_note = "missing asset for " + cid + ": " + ma.path;
+                            break;
+                        }
+                        ++total_verified_assets;
+                    }
+                    if (!all_loaded_ok) break;
+                    ++loaded_cases;
+                }
+                if (all_loaded_ok) {
+                    const auto undo_r = eng.call_tool("history", {{"action", "undo"}});
+                    if (undo_r.value("isError", true)) {
+                        all_loaded_ok = false;
+                        fail_note = "undo after load failed";
+                    }
+                }
+            }
+        }
+        check("CASE_LIBRARY.list_and_load_all_5", all_loaded_ok && loaded_cases == 5,
+              "loaded=" + std::to_string(loaded_cases) + "/5 verified_assets=" + std::to_string(total_verified_assets) +
+              (fail_note.empty() ? "" : " err=" + fail_note));
+    }
 }
 
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {

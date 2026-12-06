@@ -146,7 +146,10 @@ const api = {
     ipcRenderer.invoke('magic:run', req),
   abortMagic: () => ipcRenderer.invoke('magic:abort'),
   commitMagicDraft: (token: string) => ipcRenderer.invoke('magic:commit-draft', token),
-  discardMagicDraft: (token: string) => ipcRenderer.invoke('magic:discard-draft', token)
+  discardMagicDraft: (token: string) => ipcRenderer.invoke('magic:discard-draft', token),
+  listCaseLibrary: () => ipcRenderer.invoke('cases:list'),
+  loadCaseTemplate: (caseId: string, mode: 'direct' | 'animated' = 'direct') =>
+    ipcRenderer.invoke('cases:load', caseId, mode)
 }
 
 contextBridge.exposeInMainWorld('openEditroom', api)

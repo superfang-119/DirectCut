@@ -52,7 +52,7 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (62 MCP tools) are agent-controllable. Times are in seconds. "
+        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (65 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
@@ -565,7 +565,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
             {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases"}}}},
             {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
             {"show_guides", bool_prop("Show 90% title safe-area & rule-of-thirds overlay guides on the preview canvas.")},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
@@ -677,6 +677,16 @@ nlohmann::json McpEngine::tool_definitions() {
             {"max_chars_per_line", int_prop("Max characters per generated caption cue (12..96, default 36).")},
             {"replace_existing", bool_prop("Replace existing caption overrides when applying (default true).")}
         }));
+
+    // 65: Built-in Real-World Community Case Library
+    arr.push_back(make_tool("case_library", "Browse & load built-in community case templates",
+        "Lists the 5 built-in real-world community editing case templates or loads a complete multi-track case project (with optional MagicShow AI swarm playback animation).",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list", "load"}}}},
+            {"case_id", str_prop("Case template id to load (e.g. case1_kiwi_vertical, case2_kobin_kintsugi, case3_birthday_montage, case4_podcast_greenscreen, case5_alpine_hdr_headless).")},
+            {"animate", bool_prop("When loading in the desktop UI, trigger MagicThinking -> MagicShow swarm playback animation (default false).")}
+        },
+        {"action"}));
 
     return arr;
 }

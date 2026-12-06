@@ -316,7 +316,7 @@ export class DesktopMcpServer {
     } catch {
       // fallback
     }
-    return 64
+    return 65
   }
 
   getStatus(): McpServerStatus {
@@ -601,6 +601,55 @@ export class DesktopMcpServer {
             this.onMagicStage({ state: 'idle', worker: clientName, color })
           }
         }
+      } else if (
+        toolName === 'case_library' &&
+        toolArgs.action === 'load' &&
+        Boolean(toolArgs.animate) &&
+        result.committedShowDiffJson
+      ) {
+        try {
+          const diffObj = JSON.parse(result.committedShowDiffJson) as {
+            caseId?: string
+            baseRoomJson?: string
+            finalRoomJson?: string
+            planOps?: MagicShowOp[]
+            ghostClips?: MagicGhostClip[]
+          }
+          const ops = Array.isArray(diffObj.planOps) ? diffObj.planOps : []
+          const ghosts = Array.isArray(diffObj.ghostClips) ? diffObj.ghostClips : []
+          const caseLabel = diffObj.caseId || (typeof toolArgs.case_id === 'string' ? toolArgs.case_id : 'case')
+          if (diffObj.baseRoomJson && diffObj.finalRoomJson && ops.length > 0) {
+            const showPlan: MagicShowPlan = {
+              id: randomUUID(),
+              agent: clientName,
+              color,
+              summary: `${clientName} replayed ${caseLabel} (${ops.length} edits)`,
+              detail: `${clientName} · Case Library`,
+              baseRoomJson: diffObj.baseRoomJson,
+              finalRoomJson: diffObj.finalRoomJson,
+              ops,
+              ghostClips: ghosts,
+              source: 'mcp'
+            }
+            deferredMutationToShow = true
+            this.onMagicStage({
+              state: 'editing',
+              worker: clientName,
+              color,
+              activity: `Replaying ${caseLabel}...`,
+              ghostClips: ghosts,
+              showPlan,
+              note: {
+                agent: clientName,
+                text: showPlan.summary,
+                detail: showPlan.detail || clientName,
+                changed: true
+              }
+            })
+          }
+        } catch {
+          // fall through to normal project mutation
+        }
       }
     }
 
@@ -621,7 +670,7 @@ export class DesktopMcpServer {
     if (result.playbackChanged) {
       this.onPlaybackChanged(result.playbackAction, result.playbackTime)
     }
-    if (parsedSwarm && !isDraftFlow) {
+    if (parsedSwarm && !isDraftFlow && !deferredMutationToShow) {
       this.onSwarmEvent?.(parsedSwarm)
     }
 

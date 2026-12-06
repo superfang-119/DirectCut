@@ -2919,8 +2919,8 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         if (args.contains("modal") && args["modal"].is_string()) {
             const std::string v = to_lower(args["modal"].get<std::string>());
-            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" && v != "health" && v != "settings") {
-                throw ToolError("modal is none, export, mcp, magic, shortcuts, health or settings.");
+            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" && v != "health" && v != "settings" && v != "cases") {
+                throw ToolError("modal is none, export, mcp, magic, shortcuts, health, settings or cases.");
             }
             patch["modal"] = v;
         }
@@ -3728,6 +3728,152 @@ nlohmann::json McpEngine::execute_tool_locked(
             {"cues_written", cues_written},
             {"full_text", tres.transcript.full_text()},
             {"words", words_j}
+        });
+    }
+
+    // ---- 65. case_library ----
+    if (name == "case_library") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "list" && action != "load") {
+            throw ToolError("action is list or load.");
+        }
+
+        std::error_code ec;
+        auto resolve_cases_dir = [&]() -> fs::path {
+            if (!samples_dir_.empty()) {
+                const fs::path cand = utf8_to_path(samples_dir_).parent_path() / "cases";
+                if (fs::exists(cand / "catalog.json", ec)) return fs::weakly_canonical(cand, ec);
+            }
+            fs::path cur_dir = fs::current_path(ec);
+            for (int up = 0; up < 7 && !cur_dir.empty(); ++up) {
+                const fs::path cand = cur_dir / "samples" / "cases";
+                if (fs::exists(cand / "catalog.json", ec)) return fs::weakly_canonical(cand, ec);
+                if (!cur_dir.has_parent_path() || cur_dir.parent_path() == cur_dir) break;
+                cur_dir = cur_dir.parent_path();
+            }
+            return {};
+        };
+
+        const fs::path cases_dir = resolve_cases_dir();
+        if (cases_dir.empty()) {
+            throw ToolError("Built-in case library directory (samples/cases/catalog.json) not found.");
+        }
+
+        std::ifstream cat_ifs(cases_dir / "catalog.json", std::ios::binary);
+        if (!cat_ifs) throw ToolError("Failed to read samples/cases/catalog.json.");
+        std::ostringstream cat_oss;
+        cat_oss << cat_ifs.rdbuf();
+        nlohmann::json catalog;
+        try {
+            catalog = nlohmann::json::parse(cat_oss.str());
+        } catch (const std::exception& ex) {
+            throw ToolError(std::string("Invalid catalog.json: ") + ex.what());
+        }
+        const auto& cases_arr = (catalog.contains("cases") && catalog["cases"].is_array())
+            ? catalog["cases"] : nlohmann::json::array();
+
+        if (action == "list") {
+            nlohmann::json items = nlohmann::json::array();
+            for (const auto& item : cases_arr) {
+                if (!item.is_object()) continue;
+                items.push_back({
+                    {"id", item.value("id", "")},
+                    {"aspect", item.value("aspect", "16:9")},
+                    {"width", item.value("width", 1920)},
+                    {"height", item.value("height", 1080)},
+                    {"fps", item.value("fps", 30)},
+                    {"durationSec", item.value("durationSec", 0.0)},
+                    {"author", item.value("author", "")},
+                    {"category", item.value("category", "")},
+                    {"title", item.contains("title") ? item["title"] : nlohmann::json::object()},
+                    {"subtitle", item.contains("subtitle") ? item["subtitle"] : nlohmann::json::object()},
+                    {"prompt", item.value("prompt", "")},
+                    {"highlights", item.contains("highlights") ? item["highlights"] : nlohmann::json::array()},
+                    {"clipCount", item.value("clipCount", 0)},
+                    {"assetCount", item.value("assetCount", 0)},
+                    {"recommendedExport", item.value("recommendedExport", "")}
+                });
+            }
+            return json_content({
+                {"count", items.size()},
+                {"cases_dir", path_to_generic_utf8(cases_dir)},
+                {"cases", items}
+            });
+        }
+
+        // action == "load"
+        const std::string req_id = trim_str(args.value("case_id", ""));
+        if (req_id.empty()) throw ToolError("case_id is required when action is load.");
+        const bool animate = args.value("animate", false);
+
+        const nlohmann::json* matched = nullptr;
+        for (const auto& item : cases_arr) {
+            if (item.is_object() && item.value("id", "") == req_id) {
+                matched = &item;
+                break;
+            }
+        }
+        if (!matched) throw ToolError("Unknown case_id: " + req_id);
+
+        const std::string tpl_rel = matched->value("template", "templates/" + req_id + ".room.json");
+        const fs::path tpl_path = cases_dir / utf8_to_path(tpl_rel);
+        std::ifstream tpl_ifs(tpl_path, std::ios::binary);
+        if (!tpl_ifs) throw ToolError("Case template file not found: " + path_to_generic_utf8(tpl_path));
+        std::ostringstream tpl_oss;
+        tpl_oss << tpl_ifs.rdbuf();
+        std::string raw_room = tpl_oss.str();
+
+        const std::string cases_media_dir = path_to_generic_utf8(cases_dir / "media");
+        fs::path demo_media_p = !samples_dir_.empty()
+            ? utf8_to_path(samples_dir_)
+            : (cases_dir.parent_path() / "media");
+        if (!fs::exists(demo_media_p, ec)) demo_media_p = cases_dir.parent_path() / "media";
+        const std::string demo_media_dir = path_to_generic_utf8(fs::weakly_canonical(demo_media_p, ec));
+
+        auto replace_all = [](std::string& str, const std::string& from, const std::string& to) {
+            if (from.empty()) return;
+            size_t pos = 0;
+            while ((pos = str.find(from, pos)) != std::string::npos) {
+                str.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        };
+        replace_all(raw_room, "{{CASES_MEDIA}}", cases_media_dir);
+        replace_all(raw_room, "{{DEMO_MEDIA}}", demo_media_dir);
+
+        SavedDocument doc = parse_room(raw_room);
+        doc.project.sanitize();
+
+        mutate([&](Project& q) {
+            q = doc.project;
+        });
+
+        std::string display_title = req_id + ".room";
+        if (matched->contains("title") && (*matched)["title"].is_object() && (*matched)["title"].contains("en")) {
+            display_title = (*matched)["title"]["en"].get<std::string>();
+        }
+        if (!draft) {
+            project_title_ = req_id + ".room";
+            project_file_path_.clear();
+            playhead_ = 0.0;
+            meta.project_meta_changed = true;
+            meta.project_title = project_title_;
+            meta.project_file_path = "";
+        }
+
+        const Project& cur = active.project();
+        return json_content({
+            {"loaded", true},
+            {"case_id", req_id},
+            {"title", display_title},
+            {"animate", animate},
+            {"clips", cur.clips.size()},
+            {"assets", cur.assets.size()},
+            {"width", cur.width},
+            {"height", cur.height},
+            {"fps", cur.fps},
+            {"hdr", cur.hdr.value_or(false)},
+            {"duration", round3(cur.duration())}
         });
     }
 

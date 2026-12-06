@@ -1,0 +1,273 @@
+{
+  "version": 1,
+  "project": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "hdr": true,
+    "settingsLocked": true,
+    "videoTracks": [
+      {
+        "id": "C5-V1-HDR",
+        "kind": "video",
+        "hidden": false,
+        "muted": false,
+        "gainDB": 0,
+        "solo": false,
+        "locked": false,
+        "duckDB": -12
+      },
+      {
+        "id": "C5-V2-TITLE",
+        "kind": "video",
+        "hidden": false,
+        "muted": false,
+        "gainDB": 0,
+        "solo": false,
+        "locked": false,
+        "duckDB": -12
+      }
+    ],
+    "audioTracks": [
+      {
+        "id": "C5-A1-AMB",
+        "kind": "audio",
+        "hidden": false,
+        "muted": false,
+        "gainDB": -4,
+        "solo": false,
+        "locked": false,
+        "duckDB": -12
+      },
+      {
+        "id": "C5-A2-SCORE",
+        "kind": "audio",
+        "hidden": false,
+        "muted": false,
+        "gainDB": -10,
+        "solo": false,
+        "locked": false,
+        "duckDB": -12
+      }
+    ],
+    "assets": [
+      {
+        "id": "C5-ASSET-ALPINE",
+        "name": "case5_hdr_alpine_sunset_16x9.mp4",
+        "path": "{{CASES_MEDIA}}/case5_hdr_alpine_sunset_16x9.mp4",
+        "kind": "video",
+        "duration": 5.184,
+        "width": 1280,
+        "height": 720,
+        "fps": 24,
+        "hasAudio": true
+      },
+      {
+        "id": "C5-ASSET-SCORE",
+        "name": "07_upbeat_124bpm_demo.m4a",
+        "path": "{{DEMO_MEDIA}}/07_upbeat_124bpm_demo.m4a",
+        "kind": "audio",
+        "duration": 15.484,
+        "width": 0,
+        "height": 0,
+        "fps": 30,
+        "hasAudio": true
+      }
+    ],
+    "clips": [
+      {
+        "id": "C5-CLIP-V1",
+        "trackID": "C5-V1-HDR",
+        "kind": "video",
+        "assetID": "C5-ASSET-ALPINE",
+        "linkID": "C5-LINK-1",
+        "start": 0,
+        "duration": 4.8,
+        "sourceStart": 0,
+        "speed": 1,
+        "fadeIn": 0.25,
+        "fadeOut": 0.4,
+        "gainDB": 0,
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        },
+        "transform": {
+          "scale": 1.02,
+          "x": 0,
+          "y": 0
+        },
+        "grade": {
+          "look": "Golden hour",
+          "lookIntensity": 0.55,
+          "exposure": 0.08,
+          "contrast": 10,
+          "saturation": 6,
+          "temperature": 6,
+          "tint": 0,
+          "shadows": {
+            "x": 0,
+            "y": 0
+          },
+          "midtones": {
+            "x": 0,
+            "y": 0
+          },
+          "highlights": {
+            "x": 0,
+            "y": 0
+          },
+          "shadowsLevel": 0,
+          "midtonesLevel": 0,
+          "highlightsLevel": 0,
+          "off": false
+        }
+      },
+      {
+        "id": "C5-CLIP-A1",
+        "trackID": "C5-A1-AMB",
+        "kind": "audio",
+        "assetID": "C5-ASSET-ALPINE",
+        "linkID": "C5-LINK-1",
+        "start": 0,
+        "duration": 4.8,
+        "sourceStart": 0,
+        "speed": 1,
+        "fadeIn": 0.25,
+        "fadeOut": 0.4,
+        "gainDB": 0,
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        }
+      },
+      {
+        "id": "C5-CLIP-T1",
+        "trackID": "C5-V2-TITLE",
+        "kind": "text",
+        "start": 0.35,
+        "duration": 3.8,
+        "sourceStart": 0,
+        "speed": 1,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "text": {
+          "string": "ALPINE HDR · HEADLESS PRORES MASTER",
+          "fontName": "Helvetica",
+          "bold": true,
+          "size": 58,
+          "color": {
+            "r": 1,
+            "g": 1,
+            "b": 1,
+            "a": 1
+          },
+          "x": 0.5,
+          "y": 0.14,
+          "outline": {
+            "on": true,
+            "color": {
+              "r": 0,
+              "g": 0,
+              "b": 0,
+              "a": 1
+            },
+            "width": 6
+          }
+        }
+      },
+      {
+        "id": "C5-CLIP-SCORE",
+        "trackID": "C5-A2-SCORE",
+        "kind": "audio",
+        "assetID": "C5-ASSET-SCORE",
+        "start": 0,
+        "duration": 4.8,
+        "sourceStart": 0,
+        "speed": 1,
+        "fadeIn": 0.4,
+        "fadeOut": 0.8,
+        "gainDB": 0,
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        }
+      }
+    ],
+    "markers": [
+      {
+        "id": "C5-MK-1",
+        "time": 0.35,
+        "name": "HDR Title In",
+        "tint": "yellow"
+      },
+      {
+        "id": "C5-MK-2",
+        "time": 2.4,
+        "name": "Peak Sunset",
+        "tint": "red"
+      },
+      {
+        "id": "C5-MK-3",
+        "time": 4.15,
+        "name": "Master Tail",
+        "tint": "blue"
+      }
+    ]
+  }
+}

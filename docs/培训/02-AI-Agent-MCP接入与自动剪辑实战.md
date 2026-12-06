@@ -1,6 +1,6 @@
 # Editroom 社区真实用法调研与 OpenEditroom AI Agent 实战手册（`v1.2.0`）
 
-本手册汇总了 **2026 年 11–12 月全网（X / GitHub / shattered.io / Reddit / 中文创作者社区）** 真实用户使用原版 `robbietilton/Editroom` 的五大高频工作流与避坑守则，并在 Windows 原生 **OpenEditroom `v1.2.0`（64 MCP 工具）** 上逐一完成真机实测与一键复现脚本沉淀。
+本手册汇总了 **2026 年 11–12 月全网（X / GitHub / shattered.io / Reddit / 中文创作者社区）** 真实用户使用原版 `robbietilton/Editroom` 的五大高频工作流与避坑守则，并在 Windows 原生 **OpenEditroom `v1.2.0`（65 MCP 工具 + 软件内置 5 大案例库）** 上逐一完成真机实测、内置开箱模板与一键复现脚本沉淀。
 
 > **一键在本地复跑全部 5 大真实案例**：
 > ```bash
@@ -61,3 +61,35 @@
 2. **顺序上轨变速**：涉及变速镜头时，按 **`add_clip` → 立即 `set_speed(..., preserve_pitch: true)` → 读取新尾点再 `add_clip` 下一段** 的顺序执行，彻底杜绝后续时间轴偏移。
 3. **视觉闭环自检**：加完花字、绿幕抠像或跨比例素材后，强制调 `get_frame` 抽查头/中/尾关键帧（如发现横屏素材在 9:16 竖屏里留有上下黑边，立即调 `set_transform(scale: 3.16)` 铺满，文字安全区保持 `y ∈ [0.15, 0.85]`）。
 4. **交付前体检兜底**：每次导出前调用一次 `project_health_check`（含失联检测、黑场检测、标题安全区与响度风险）与 `get_scopes`（防过曝/偏色），高危复杂改动先走 `draft_session` 审阅 Diff 再 Commit。
+
+---
+
+## 四、软件内置 5 大案例库与 MCP `#65 case_library` 一键复现
+
+上述 5 大真实社区案例的专属轻量高清素材（25 文件、`9.47 MB`，已随 `electron-builder.yml` 随包分发）与零路径硬编码 `.room.json` 工程模板已直接内置于 **`samples/cases/`**（索引见 [samples/INDEX.md](../../samples/INDEX.md)），无需命令行或手动准备素材，打开软件即可开箱体验：
+
+### 4.1 桌面端一键打开与「✨ AI 演出复现」
+- **双入口直达**：在左侧 MEDIA 面板头部点击 **`案例库 / Cases`**，或在空白工程引导区点击 **`✨ 浏览 5 大社区案例库`**（支持 6 语种切换与 5 套主题高对比，支持分类筛选与 `1280×720` 小屏自适应滚动）。
+- **两种加载模式**：
+  1. **「打开工程（Open Project）」**：瞬间载入完整多轨时间轴、调色、绿幕抠像、字幕与节拍标记，支持直接按 `Space` 实时预览与单步 `Ctrl+Z` 撤回（清空模板磁盘路径，绝不误覆盖内置模板）。
+  2. **「✨ AI 演出复现（AI Magic Replay）」**：静默铺好素材库与缩略图后，自动串联完整 1:1 Editroom 动画管线——`MagicThinking`（挖孔暗幕 + 媒体扫描 + `DotField` 点阵 + 蚂蚁线幽灵槽）→ `MagicShow`（14–64 只黄金角蜂群拖曳真实缩略图上轨、检查器堆叠调色卡推拉、切口模拟右键转场菜单与预览快闪选镜）→ 落定后弹出 `MagicNotePopover`（`Undo` / `Done`）。
+
+### 4.2 MCP `#65 case_library` 与 `set_ui_state({ modal: "cases" })` 全自动调用
+任何接入 `http://127.0.0.1:47920/mcp` 或 `openeditroom-cli --mcp` 的 AI Agent（Claude Code / Codex / Antigravity）均可通过新增的第 **65** 号工具直接列举、打开或以蜂群动画复现全部 5 大案例：
+
+```json
+// 1. 打开桌面端「案例库」弹窗
+{ "name": "set_ui_state", "arguments": { "modal": "cases" } }
+
+// 2. 枚举内置 5 大社区案例清单（含 6 语种元数据、高亮标签与推荐导出规格）
+{ "name": "case_library", "arguments": { "action": "list" } }
+
+// 3. 直接加载 Case 4 绿幕播客工程（记录干净 Undo 点，支持随时撤回）
+{ "name": "case_library", "arguments": { "action": "load", "case_id": "case4_podcast_greenscreen" } }
+
+// 4. 以 AI 蜂群演出模式复现 Case 2《Time Kintsugi》（同步触发 MagicThinking -> MagicShow -> MagicNotePopover）
+{ "name": "case_library", "arguments": { "action": "load", "case_id": "case2_kobin_kintsugi", "animate": true } }
+```
+
+- **可用 `case_id` 枚举**：`case1_kiwi_vertical`、`case2_kobin_kintsugi`、`case3_birthday_montage`、`case4_podcast_greenscreen`、`case5_alpine_hdr_headless`。
+- **验收报告**：全量双轨自测（`pnpm selftest` 159/159、`pnpm test:mcp` 36/36 `7.24s`）与 6 帧原图目视审片详见 [08-内置5大社区案例库双轨自测与视觉审片报告.md](../测试/08-内置5大社区案例库双轨自测与视觉审片报告.md)。

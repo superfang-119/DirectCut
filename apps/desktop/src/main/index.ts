@@ -31,6 +31,7 @@ import {
   type MagicDispatchCallbacks,
   type MagicRunRequest
 } from './magicOrchestrator'
+import { listCaseLibrary, loadCaseTemplate } from './caseLibrary'
 import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeBridge'
 
 let mainWin: BrowserWindow | null = null
@@ -959,6 +960,10 @@ app.whenReady().then(() => {
   ipcMain.handle('magic:abort', () => abortMagic(magicCallbacks))
   ipcMain.handle('magic:commit-draft', (_ev, token: string) => commitMagicDraft(token, magicCallbacks))
   ipcMain.handle('magic:discard-draft', (_ev, token: string) => discardMagicDraft(token, magicCallbacks))
+  ipcMain.handle('cases:list', () => listCaseLibrary())
+  ipcMain.handle('cases:load', (_ev, caseId: string, mode: 'direct' | 'animated' = 'direct') =>
+    loadCaseTemplate(caseId, mode)
+  )
 
   mainWin = createWindow()
   mainWin.on('closed', () => {

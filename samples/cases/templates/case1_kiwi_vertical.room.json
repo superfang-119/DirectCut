@@ -1,0 +1,414 @@
+{
+  "project": {
+    "assets": [
+      {
+        "duration": 5.184,
+        "fps": 24,
+        "hasAudio": true,
+        "height": 960,
+        "id": "9669D8B0-E1F7-4941-A336-DA17E708BFAC",
+        "kind": "video",
+        "name": "case1_game_slice_01_9x16.mp4",
+        "path": "{{CASES_MEDIA}}/case1_game_slice_01_9x16.mp4",
+        "width": 540
+      },
+      {
+        "duration": 5.184,
+        "fps": 24,
+        "hasAudio": true,
+        "height": 960,
+        "id": "345768B5-4DA2-4B15-A067-00A7A3181FEF",
+        "kind": "video",
+        "name": "case1_game_slice_02_9x16.mp4",
+        "path": "{{CASES_MEDIA}}/case1_game_slice_02_9x16.mp4",
+        "width": 540
+      },
+      {
+        "duration": 5.666,
+        "fps": 30,
+        "hasAudio": true,
+        "height": 0,
+        "id": "87A37325-6D8A-4229-8A1F-3556487AEF9B",
+        "kind": "audio",
+        "name": "case1_kiwi_vo_zh.m4a",
+        "path": "{{CASES_MEDIA}}/case1_kiwi_vo_zh.m4a",
+        "width": 0
+      },
+      {
+        "duration": 15.484,
+        "fps": 30,
+        "hasAudio": true,
+        "height": 0,
+        "id": "103FAD66-7BD9-4744-8428-E678FDD05CED",
+        "kind": "audio",
+        "name": "07_upbeat_124bpm_demo.m4a",
+        "path": "{{DEMO_MEDIA}}/07_upbeat_124bpm_demo.m4a",
+        "width": 0
+      }
+    ],
+    "audioTracks": [
+      {
+        "duckDB": -12,
+        "gainDB": -9,
+        "hidden": false,
+        "id": "2275FD28-B6D1-49A5-92CF-F61FF67CB964",
+        "kind": "audio",
+        "locked": false,
+        "muted": false,
+        "solo": false
+      },
+      {
+        "duckDB": -12,
+        "gainDB": 2,
+        "hidden": false,
+        "id": "8551877C-6AD0-48CA-9140-89FFD31AAE95",
+        "kind": "audio",
+        "locked": false,
+        "muted": false,
+        "solo": false
+      },
+      {
+        "duckDB": -10,
+        "duckUnder": "8551877C-6AD0-48CA-9140-89FFD31AAE95",
+        "gainDB": -8,
+        "hidden": false,
+        "id": "5F6870DF-9FA7-45FC-8B48-C1A7BCAF2F41",
+        "kind": "audio",
+        "locked": false,
+        "muted": false,
+        "solo": false
+      }
+    ],
+    "clips": [
+      {
+        "assetID": "9669D8B0-E1F7-4941-A336-DA17E708BFAC",
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 3.8333333333333335,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "DB82CCDD-2267-44A4-A5C2-3CE37F2B3D4B",
+        "kind": "video",
+        "linkID": "2733C700-EE1A-493D-94A8-F342E6548789",
+        "sourceStart": 0,
+        "speed": 1.25,
+        "start": 0,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        },
+        "trackID": "5359D7D6-A6F3-4E07-98ED-8902FFFDD6E7"
+      },
+      {
+        "assetID": "9669D8B0-E1F7-4941-A336-DA17E708BFAC",
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 3.8333333333333335,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "4B96C030-3F93-4317-ADE1-E3253D2ABEDC",
+        "kind": "audio",
+        "linkID": "2733C700-EE1A-493D-94A8-F342E6548789",
+        "sourceStart": 0,
+        "speed": 1.25,
+        "start": 0,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        },
+        "trackID": "2275FD28-B6D1-49A5-92CF-F61FF67CB964"
+      },
+      {
+        "assetID": "345768B5-4DA2-4B15-A067-00A7A3181FEF",
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 2.909090909090909,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "4D68EB49-EF70-46E5-9C68-2BC13442AC20",
+        "kind": "video",
+        "linkID": "F050DD9E-5133-41AB-93C9-A698518EC56E",
+        "sourceStart": 0,
+        "speed": 1.65,
+        "start": 3.8333333333333335,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        },
+        "trackID": "5359D7D6-A6F3-4E07-98ED-8902FFFDD6E7",
+        "transitionIn": {
+          "duration": 0.25,
+          "kind": "wipe"
+        }
+      },
+      {
+        "assetID": "345768B5-4DA2-4B15-A067-00A7A3181FEF",
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 2.909090909090909,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "803C42E1-DDBE-49D0-94EF-6D9D357987B9",
+        "kind": "audio",
+        "linkID": "F050DD9E-5133-41AB-93C9-A698518EC56E",
+        "sourceStart": 0,
+        "speed": 1.65,
+        "start": 3.8333333333333335,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        },
+        "trackID": "2275FD28-B6D1-49A5-92CF-F61FF67CB964"
+      },
+      {
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 3.5,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "63DB4358-F295-4CE0-90E7-39B16327D937",
+        "kind": "text",
+        "sourceStart": 0,
+        "speed": 1,
+        "start": 0.16666666666666666,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 64,
+          "string": "顺手切瓜瓜 · 摸鱼超解压",
+          "x": 0.5,
+          "y": 0.84
+        },
+        "trackID": "561951BB-7EC3-4FA8-83B1-8D19F5FD2B3C"
+      },
+      {
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 1.6,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "A446A7F4-CC7E-4D38-A5D7-5561033003BD",
+        "kind": "text",
+        "sourceStart": 0,
+        "speed": 1,
+        "start": 4,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 64,
+          "string": "连切爆汁 · 1.65x 变速不变调",
+          "x": 0.5,
+          "y": 0.84
+        },
+        "trackID": "561951BB-7EC3-4FA8-83B1-8D19F5FD2B3C"
+      },
+      {
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 1.4666666666666666,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "C4FA1360-29AC-4966-B4ED-B96D0FB5D9FA",
+        "kind": "text",
+        "sourceStart": 0,
+        "speed": 1,
+        "start": 5.633333333333334,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 64,
+          "string": "OpenEditroom 免费开源自动剪",
+          "x": 0.5,
+          "y": 0.84
+        },
+        "trackID": "561951BB-7EC3-4FA8-83B1-8D19F5FD2B3C"
+      },
+      {
+        "assetID": "87A37325-6D8A-4229-8A1F-3556487AEF9B",
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 5.666666666666667,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "4C0D7CEE-EBBA-4B36-8231-EA8BA7B9274D",
+        "kind": "audio",
+        "sourceStart": 0,
+        "speed": 1,
+        "start": 0.1,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        },
+        "trackID": "8551877C-6AD0-48CA-9140-89FFD31AAE95"
+      },
+      {
+        "assetID": "103FAD66-7BD9-4744-8428-E678FDD05CED",
+        "color": {
+          "a": 1,
+          "b": 0.2,
+          "g": 0.16,
+          "r": 0.16
+        },
+        "duration": 6.8,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "gainDB": 0,
+        "id": "D87A3336-B6ED-4549-9E55-D7D132B9C1E3",
+        "kind": "audio",
+        "sourceStart": 0,
+        "speed": 1,
+        "start": 0,
+        "text": {
+          "bold": true,
+          "color": {
+            "a": 1,
+            "b": 1,
+            "g": 1,
+            "r": 1
+          },
+          "fontName": "Helvetica",
+          "size": 110,
+          "string": "Text",
+          "x": 0.5,
+          "y": 0.5
+        },
+        "trackID": "5F6870DF-9FA7-45FC-8B48-C1A7BCAF2F41"
+      }
+    ],
+    "fps": 30,
+    "height": 1920,
+    "settingsLocked": true,
+    "videoTracks": [
+      {
+        "duckDB": -12,
+        "gainDB": 0,
+        "hidden": false,
+        "id": "5359D7D6-A6F3-4E07-98ED-8902FFFDD6E7",
+        "kind": "video",
+        "locked": false,
+        "muted": false,
+        "solo": false
+      },
+      {
+        "duckDB": -12,
+        "gainDB": 0,
+        "hidden": false,
+        "id": "561951BB-7EC3-4FA8-83B1-8D19F5FD2B3C",
+        "kind": "video",
+        "locked": false,
+        "muted": false,
+        "solo": false
+      }
+    ],
+    "width": 1080
+  },
+  "version": 1
+}

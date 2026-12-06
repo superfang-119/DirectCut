@@ -155,6 +155,7 @@ interface CoreAddonModule {
     fullText?: string
     roomJson?: string
   }
+  buildMagicShowDiff?: (baseRoomJson: string, finalRoomJson: string) => string
 }
 
 let loadedAddon: CoreAddonModule | null = null
