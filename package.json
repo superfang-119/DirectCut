@@ -9,6 +9,8 @@
     "build:native": "cmake -S native -B native/build -A x64 && cmake --build native/build --config Release --parallel",
     "build:addon": "cmake-js compile -d native -O native/build-addon --CDOPENEDITROOM_BUILD_ADDON=ON --CDOPENEDITROOM_BUILD_CLI=OFF",
     "selftest": "native\\build\\cli\\Release\\openeditroom-cli.exe --selftest",
+    "test:mcp": "node scripts/mcp-e2e-selftest.mjs",
+    "test:mcp:full": "node scripts/mcp-e2e-selftest.mjs --full",
     "dev": "pnpm --filter @openeditroom/desktop dev",
     "typecheck": "pnpm --filter @openeditroom/desktop typecheck",
     "build": "pnpm --filter @openeditroom/desktop build"
