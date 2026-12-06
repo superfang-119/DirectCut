@@ -87,6 +87,28 @@ interface ActiveContextMenu {
 const PREVIEW_MAX_EDGE = 854
 const PREVIEW_MAX_PIXELS = 854 * 480
 
+const isWindowsPlatform = typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent)
+
+function computeInitialLibWidth(): number {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1480
+  return Math.round(Math.max(200, Math.min(284, vw * 0.19)))
+}
+
+function computeInitialTimelineHeight(): number {
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 940
+  return Math.round(Math.max(176, Math.min(340, vh * 0.34)))
+}
+
+function clampLibWidth(w: number, vw: number): number {
+  const maxW = Math.max(184, Math.min(420, Math.floor(vw * 0.30)))
+  return Math.round(Math.max(184, Math.min(maxW, w)))
+}
+
+function clampTimelineHeight(h: number, vh: number): number {
+  const maxH = Math.max(164, Math.min(Math.floor(vh * 0.52), vh - 290))
+  return Math.round(Math.max(164, Math.min(maxH, h)))
+}
+
 function computePreviewRenderSize(projW: number, projH: number): { w: number; h: number } {
   const sw = Math.max(2, projW || 1920)
   const sh = Math.max(2, projH || 1080)
@@ -193,8 +215,8 @@ export const App: React.FC = () => {
   const [statusToast, setStatusToast] = useState<string>('')
   const [assetBpm, setAssetBpm] = useState<Record<string, number>>({})
   const [aiSearchIds, setAiSearchIds] = useState<Set<string> | null>(null)
-  const [libWidth, setLibWidth] = useState(276)
-  const [timelineHeight, setTimelineHeight] = useState(324)
+  const [libWidth, setLibWidth] = useState<number>(() => computeInitialLibWidth())
+  const [timelineHeight, setTimelineHeight] = useState<number>(() => computeInitialTimelineHeight())
   const [searchQuery, setSearchQuery] = useState('')
   const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all')
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null)
@@ -293,6 +315,19 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.lang = language
   }, [language])
+
+  // Clamp side library width & timeline height smoothly whenever the window resizes across displays/DPIs.
+  useEffect(() => {
+    const onResize = (): void => {
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      setLibWidth((cur) => clampLibWidth(cur, vw))
+      setTimelineHeight((cur) => clampTimelineHeight(cur, vh))
+    }
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   // Keep active tab metadata synced in the top tab strip.
   useEffect(() => {
@@ -2114,7 +2149,7 @@ export const App: React.FC = () => {
         if (paths.length > 0) void importFiles(paths)
       }}
     >
-      <header className="titlebar" data-swarm-zone="topbar">
+      <header className={`titlebar ${isWindowsPlatform ? '' : 'titlebar-no-win-overlay'}`} data-swarm-zone="topbar">
         <div className="tab-strip">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId
@@ -2165,95 +2200,107 @@ export const App: React.FC = () => {
           )}
         </div>
 
-        <div className="gpu-badge mono" title={engineStatus?.gpuError || 'wgpu-native WGSL + FFmpeg 9.1 LGPL + WASAPI'}>
-          <span className={`gpu-dot ${engineStatus?.addonLoaded && engineStatus?.gpuAvailable ? '' : 'warn'}`} />
-          <span>
-            {engineStatus?.addonLoaded
-              ? `${engineStatus.deviceName} [${engineStatus.backendName}]${engineStatus.audioAvailable ? ' · WASAPI' : ''}`
-              : 'Loading native engine...'}
-          </span>
+        <div className="titlebar-actions">
+          <div
+            className="gpu-badge mono"
+            title={
+              engineStatus?.addonLoaded
+                ? `${engineStatus.deviceName} [${engineStatus.backendName}]${engineStatus.audioAvailable ? ' · WASAPI' : ''}`
+                : engineStatus?.gpuError || 'wgpu-native WGSL + FFmpeg 9.1 LGPL + WASAPI'
+            }
+          >
+            <span className={`gpu-dot ${engineStatus?.addonLoaded && engineStatus?.gpuAvailable ? '' : 'warn'}`} />
+            <span className="gpu-badge-full">
+              {engineStatus?.addonLoaded
+                ? `${engineStatus.deviceName} [${engineStatus.backendName}]${engineStatus.audioAvailable ? ' · WASAPI' : ''}`
+                : 'Loading native engine...'}
+            </span>
+            <span className="gpu-badge-short">GPU</span>
+          </div>
+
+          <button
+            className="pill-btn titlebar-theme-btn"
+            onClick={() => {
+              const order: ThemeMode[] = ['dark', 'grey', 'amber', 'light', 'system']
+              handleChangeTheme(order[(order.indexOf(theme) + 1) % order.length])
+            }}
+            title="Cycle 5 themes (dark / grey / amber / light / system)"
+          >
+            <span className="titlebar-theme-prefix">{tr.themeLabel}: </span>
+            {theme === 'dark'
+              ? tr.themeDark
+              : theme === 'grey'
+                ? tr.themeGrey
+                : theme === 'amber'
+                  ? tr.themeAmber
+                  : theme === 'light'
+                    ? tr.themeLight
+                    : `${tr.themeSystem} (${resolvedTheme})`}
+          </button>
+
+          <button
+            className="pill-btn mono"
+            onClick={() => setShowMcpModal(true)}
+            title={`Configure local ${mcpStatus?.toolCount ?? 62}-tool full-software MCP Server (:${mcpStatus?.port || 47920})`}
+          >
+            <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
+            <span>
+              MCP {mcpStatus?.toolCount ?? 62}
+              <span className="titlebar-mcp-port"> · :{mcpStatus?.port || 47920}</span>
+              {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
+            </span>
+          </button>
+
+          <button
+            className={`pill-btn ${showHealthModal ? 'active' : ''}`}
+            onClick={() => setShowHealthModal(true)}
+            title="Run 7-point Project Health Check & one-click safe auto-fix"
+          >
+            <span>{tr.health}</span>
+          </button>
+
+          <button
+            className={`pill-btn ${showMagicBar ? 'active' : ''}`}
+            onClick={() => setShowMagicBar((v) => !v)}
+            title="Open Magic AI Command Bar with @mentions, Draft Diff & Swarm Cursors (Ctrl+K)"
+          >
+            <SparkIcon />
+            <span>{tr.magicAi}</span>
+            <span className="mono titlebar-kbd-hint" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
+          </button>
+
+          <button
+            className="pill-btn"
+            disabled={autoEditBusy}
+            onClick={() => void handleAutoEdit()}
+            title="Build an automatic beat-synced cut from library media (local STFT + 7-dim quality)"
+          >
+            <SparkIcon />
+            <span>{autoEditBusy ? tr.cutting : tr.autoEdit}</span>
+          </button>
+
+          <button
+            className={`tool-btn titlebar-settings-btn ${showSettings ? 'active' : ''}`}
+            onClick={() => setShowSettings((v) => !v)}
+            title={`${tr.settings} (Ctrl+,)`}
+          >
+            <span>⚙</span>
+            <span className="titlebar-settings-label">{tr.settings}</span>
+          </button>
+
+          <button
+            className="tool-btn mono"
+            style={{ padding: '0 7px' }}
+            onClick={() => setShowShortcuts(true)}
+            title={`${tr.shortcuts} (?)`}
+          >
+            ?
+          </button>
+
+          <button className="pill-btn prominent" onClick={() => setShowExport(true)}>
+            {tr.exportBtn}
+          </button>
         </div>
-
-        <button
-          className="pill-btn"
-          onClick={() => {
-            const order: ThemeMode[] = ['dark', 'grey', 'amber', 'light', 'system']
-            handleChangeTheme(order[(order.indexOf(theme) + 1) % order.length])
-          }}
-          title="Cycle 5 themes (dark / grey / amber / light / system)"
-        >
-          {tr.themeLabel}:{' '}
-          {theme === 'dark'
-            ? tr.themeDark
-            : theme === 'grey'
-              ? tr.themeGrey
-              : theme === 'amber'
-                ? tr.themeAmber
-                : theme === 'light'
-                  ? tr.themeLight
-                  : `${tr.themeSystem} (${resolvedTheme})`}
-        </button>
-
-        <button
-          className="pill-btn mono"
-          onClick={() => setShowMcpModal(true)}
-          title={`Configure local ${mcpStatus?.toolCount ?? 62}-tool full-software MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)`}
-        >
-          <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
-          <span>
-            MCP {mcpStatus?.toolCount ?? 62} · :{mcpStatus?.port || 47920}
-            {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
-          </span>
-        </button>
-
-        <button
-          className={`pill-btn ${showHealthModal ? 'active' : ''}`}
-          onClick={() => setShowHealthModal(true)}
-          title="Run 7-point Project Health Check & one-click safe auto-fix"
-        >
-          <span>{tr.health}</span>
-        </button>
-
-        <button
-          className={`pill-btn ${showMagicBar ? 'active' : ''}`}
-          onClick={() => setShowMagicBar((v) => !v)}
-          title="Open Magic AI Command Bar with @mentions, Draft Diff & Swarm Cursors (Ctrl+K)"
-        >
-          <SparkIcon />
-          <span>{tr.magicAi}</span>
-          <span className="mono" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
-        </button>
-
-        <button
-          className="pill-btn"
-          disabled={autoEditBusy}
-          onClick={() => void handleAutoEdit()}
-          title="Build an automatic beat-synced cut from library media (local STFT + 7-dim quality)"
-        >
-          <SparkIcon />
-          <span>{autoEditBusy ? tr.cutting : tr.autoEdit}</span>
-        </button>
-
-        <button
-          className={`tool-btn ${showSettings ? 'active' : ''}`}
-          onClick={() => setShowSettings((v) => !v)}
-          title={`${tr.settings} (Ctrl+,)`}
-        >
-          ⚙ {tr.settings}
-        </button>
-
-        <button
-          className="tool-btn mono"
-          style={{ padding: '0 7px' }}
-          onClick={() => setShowShortcuts(true)}
-          title={`${tr.shortcuts} (?)`}
-        >
-          ?
-        </button>
-
-        <button className="pill-btn prominent" onClick={() => setShowExport(true)}>
-          {tr.exportBtn}
-        </button>
       </header>
 
       {statusToast && (
@@ -2519,7 +2566,7 @@ export const App: React.FC = () => {
           onMouseDown={(e) => {
             const startX = e.clientX
             const startW = libWidth
-            const onMove = (ev: MouseEvent): void => setLibWidth(Math.max(196, Math.min(440, startW + (ev.clientX - startX))))
+            const onMove = (ev: MouseEvent): void => setLibWidth(clampLibWidth(startW + (ev.clientX - startX), window.innerWidth))
             const onUp = (): void => {
               window.removeEventListener('mousemove', onMove)
               window.removeEventListener('mouseup', onUp)
@@ -2541,7 +2588,7 @@ export const App: React.FC = () => {
           </div>
 
           <div className="transport-bar">
-            <div style={{ display: 'flex', alignItems: 'baseline' }}>
+            <div className="transport-tc-group">
               <span ref={tcDomRef} className="timecode-main mono">
                 00:00:00:00
               </span>
@@ -2555,7 +2602,7 @@ export const App: React.FC = () => {
               {isPlaying ? <PauseIcon /> : <PlayIcon />}
             </button>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 12 }}>
+            <div className="transport-right-group">
               <div className="meter-wrap" title="Master L/R Peak Meter (WASAPI 48kHz)">
                 <div className="meter-bar">
                   <div ref={meterLRef} className="meter-fill" style={{ height: '0%' }} />
@@ -2564,7 +2611,7 @@ export const App: React.FC = () => {
                   <div ref={meterRRef} className="meter-fill" style={{ height: '0%' }} />
                 </div>
               </div>
-              <span className="tool-btn active mono">
+              <span className="tool-btn active mono transport-res-badge">
                 {project.width}×{project.height}
               </span>
             </div>
@@ -2573,7 +2620,20 @@ export const App: React.FC = () => {
 
         <aside className="inspector-pane" data-swarm-zone="inspector">
           <div className="pane-header">
-            <span style={{ fontSize: 13, fontWeight: 600 }}>
+            <span
+              className="inspector-header-title"
+              title={
+                selectedClipIds.size > 1
+                  ? `${selectedClipIds.size} Clips Selected`
+                  : selectedClip
+                    ? selectedClip.kind === 'text'
+                      ? 'Title'
+                      : selectedClip.kind === 'solid'
+                        ? 'Solid'
+                        : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip'
+                    : tr.sequence
+              }
+            >
               {selectedClipIds.size > 1
                 ? `${selectedClipIds.size} Clips Selected`
                 : selectedClip
@@ -2582,9 +2642,9 @@ export const App: React.FC = () => {
                     : selectedClip.kind === 'solid'
                       ? 'Solid'
                       : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip'
-                  : 'Sequence'}
+                  : tr.sequence}
             </span>
-            <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10 }}>
+            <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10, flexShrink: 0 }}>
               {selectedClip
                 ? selectedClip.kind === 'text'
                   ? 'Title Overlay'
@@ -2862,8 +2922,7 @@ export const App: React.FC = () => {
           const startY = e.clientY
           const startH = timelineHeight
           const onMove = (ev: MouseEvent): void => {
-            const maxH = Math.max(200, window.innerHeight - 280)
-            setTimelineHeight(Math.max(170, Math.min(maxH, startH - (ev.clientY - startY))))
+            setTimelineHeight(clampTimelineHeight(startH - (ev.clientY - startY), window.innerHeight))
           }
           const onUp = (): void => {
             window.removeEventListener('mousemove', onMove)

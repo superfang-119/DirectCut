@@ -123,33 +123,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
 
   return (
     <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'rgba(0,0,0,0.68)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        zIndex: 100
-      }}
+      className="modal-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !exporting) onClose()
       }}
     >
-      <div
-        style={{
-          width: 470,
-          background: 'var(--sheet)',
-          border: '1px solid var(--stroke)',
-          borderRadius: 12,
-          padding: 20,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-          boxShadow: '0 24px 64px rgba(0,0,0,0.6)'
-        }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div className="modal-sheet export-modal">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
           <span style={{ fontSize: 14, fontWeight: 600 }}>Export &amp; Mastering</span>
           <button className="tool-btn" onClick={onClose} disabled={exporting}>
             ✕

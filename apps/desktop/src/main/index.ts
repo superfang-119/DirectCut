@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen } from 'electron'
 import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { extname, join, resolve } from 'path'
 import {
@@ -64,11 +64,15 @@ function saveAppPrefs(patch: Partial<AppPrefs>): AppPrefs {
 }
 
 function createWindow(): BrowserWindow {
+  const workArea = screen.getPrimaryDisplay().workAreaSize
+  const initialWidth = Math.min(1480, Math.max(960, Math.floor(workArea.width * 0.94)))
+  const initialHeight = Math.min(940, Math.max(600, Math.floor(workArea.height * 0.92)))
+
   const mainWindow = new BrowserWindow({
-    width: 1480,
-    height: 940,
-    minWidth: 1080,
-    minHeight: 680,
+    width: initialWidth,
+    height: initialHeight,
+    minWidth: 960,
+    minHeight: 600,
     show: true,
     backgroundColor: '#0A0A0A',
     titleBarStyle: 'hidden',

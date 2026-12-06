@@ -71,35 +71,9 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
   }
 
   return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'rgba(0,0,0,0.68)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        zIndex: 100
-      }}
-      onClick={onClose}
-    >
-      <div
-        style={{
-          width: 560,
-          maxHeight: '86vh',
-          overflowY: 'auto',
-          background: 'var(--bg-panel)',
-          border: '1px solid var(--border-strong)',
-          borderRadius: 10,
-          padding: 18,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 14,
-          boxShadow: '0 24px 64px rgba(0,0,0,0.6)'
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-sheet mcp-modal" onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>AI Agents &amp; MCP Platform</div>
             <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
@@ -114,18 +88,20 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
         <div
           style={{
             display: 'flex',
+            flexWrap: 'wrap',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: 10,
             padding: '10px 12px',
-            background: 'var(--bg-elevated)',
-            border: '1px solid var(--border)',
+            background: 'var(--panel)',
+            border: '1px solid var(--stroke)',
             borderRadius: 8
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <span className={`gpu-dot ${status?.running ? '' : 'warn'}`} />
-            <div>
-              <div className="mono" style={{ fontSize: 12 }}>
+            <div style={{ minWidth: 0 }}>
+              <div className="mono" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 {endpoint}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
@@ -135,7 +111,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
               </div>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
             <button className="tool-btn" onClick={() => void handleCopy('HTTP endpoint', endpoint)}>
               Copy URL
             </button>
@@ -160,14 +136,15 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  gap: 10,
                   padding: '9px 12px',
-                  background: 'var(--bg-elevated)',
-                  border: '1px solid var(--border)',
+                  background: 'var(--panel)',
+                  border: '1px solid var(--stroke)',
                   borderRadius: 8
                 }}
               >
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span>{c.title}</span>
                     <span
                       className="mono"
@@ -175,14 +152,14 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
                         fontSize: 10,
                         padding: '1px 6px',
                         borderRadius: 4,
-                        background: c.connected ? 'rgba(46,204,113,0.18)' : 'var(--bg-panel)',
+                        background: c.connected ? 'rgba(46,204,113,0.18)' : 'var(--field)',
                         color: c.connected ? '#2ecc71' : 'var(--text-dim)'
                       }}
                     >
                       {c.connected ? 'Connected' : c.installed ? 'Ready' : 'Not Detected'}
                     </span>
                   </div>
-                  <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', marginTop: 2 }}>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', marginTop: 2, wordBreak: 'break-all' }}>
                     {c.note}
                   </div>
                 </div>
@@ -211,8 +188,8 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
               margin: 0,
               padding: 10,
               fontSize: 11,
-              background: 'var(--bg-app)',
-              border: '1px solid var(--border)',
+              background: 'var(--field)',
+              border: '1px solid var(--stroke)',
               borderRadius: 6,
               overflowX: 'auto',
               color: 'var(--text-dim)'
@@ -230,8 +207,8 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
             <div
               className="mono"
               style={{
-                background: 'var(--bg-app)',
-                border: '1px solid var(--border)',
+                background: 'var(--field)',
+                border: '1px solid var(--stroke)',
                 borderRadius: 6,
                 padding: '6px 10px',
                 maxHeight: 120,
