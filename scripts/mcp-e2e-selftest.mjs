@@ -1027,13 +1027,57 @@ async function runSuite(endpoint) {
       `cases=${casesArr.length} clips=${case2Clips} markers=${case2Markers} png=${case2Png.length}B luma=${Number(case2Hist?.mean_luma ?? 0).toFixed(3)} undo=${case2Clips}->${clipsAfterUndoCase}`
     )
 
-    // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, Non-HTTPS Download)
+    // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badMethod = await rawHttpRequest(endpoint, { method: 'GET' })
     const badPath = await rawHttpRequest(endpoint.replace('/mcp', '/nope'), { headers: { 'Content-Type': 'application/json' }, body: '{}' })
     const badJson = await rawHttpRequest(endpoint, { headers: { 'Content-Type': 'application/json' }, body: '{bad json' })
     const badDl = await callTool('download_media', { url: 'http://example.com/untrusted.mp3' })
+
+    // Stream >32 MiB chunked payload and stop as soon as 413 response headers arrive
+    const tooLargeStatus = await new Promise((resolveStatus) => {
+      const u = new URL(endpoint)
+      let settled = false
+      const done = (code) => {
+        if (!settled) {
+          settled = true
+          resolveStatus(code)
+        }
+      }
+      const req = http.request(
+        {
+          hostname: u.hostname,
+          port: u.port,
+          path: u.pathname,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' }
+        },
+        (res) => {
+          res.resume()
+          done(res.statusCode || 0)
+        }
+      )
+      req.on('error', () => done(0))
+      req.setTimeout(5000, () => {
+        req.destroy()
+        done(0)
+      })
+      const chunk = Buffer.alloc(512 * 1024, 0x20)
+      let sent = 0
+      const target = 33 * 1024 * 1024
+      const pump = () => {
+        while (!settled && sent < target) {
+          sent += chunk.length
+          if (!req.write(chunk)) {
+            req.once('drain', pump)
+            return
+          }
+        }
+        if (!settled) req.end()
+      }
+      pump()
+    })
 
     assertCheck(
       'SECURITY.http_and_protocol_guards',
@@ -1042,8 +1086,9 @@ async function runSuite(endpoint) {
         badMethod.status === 405 &&
         badPath.status === 404 &&
         badJson.body.includes('-32700') &&
+        tooLargeStatus === 413 &&
         badDl.isError,
-      `host=${badHost.status} origin=${badOrigin.status} get=${badMethod.status} path=${badPath.status}`
+      `host=${badHost.status} origin=${badOrigin.status} get=${badMethod.status} path=${badPath.status} large=${tooLargeStatus}`
     )
   } finally {
     if (!KEEP_ARTIFACTS) {

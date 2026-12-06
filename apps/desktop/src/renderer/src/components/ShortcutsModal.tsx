@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react'
+import React from 'react'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 
@@ -15,17 +16,7 @@ interface ShortcutGroup {
 export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ language, onClose }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  const dialogRef = useDialogA11y(true, onClose)
 
   const groups: ShortcutGroup[] = [
     {
@@ -80,7 +71,14 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ language, onClos
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      <div className="modal-sheet shortcuts-sheet">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ex.shortcutsTitle}
+        className="modal-sheet shortcuts-sheet"
+      >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
             <div style={{ fontSize: 14, fontWeight: 600 }}>{ex.shortcutsTitle}</div>

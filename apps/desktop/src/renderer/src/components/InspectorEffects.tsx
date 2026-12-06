@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import type {
@@ -11,10 +11,10 @@ import type {
   LevelsAdjust,
   ScopeMode,
   SpeedRamp,
-  VideoScopesData,
   VoiceIsolation
 } from '../types/project'
 import { CurveEditor, type CurveHandle } from './CurveEditor'
+import { VideoScopesPanel } from './VideoScopesPanel'
 
 const BUILTIN_LOOKS = [
   'Warm film',
@@ -41,8 +41,6 @@ interface InspectorEffectsProps {
   clip: Clip
   grade: ColorGrade
   language: AppLanguage
-  histogram64: number[]
-  scopes: VideoScopesData | null
   scopeMode: ScopeMode
   onScopeModeChange: (mode: ScopeMode) => void
   onUpdateGrade: (patch: Partial<ColorGrade>) => void
@@ -50,12 +48,10 @@ interface InspectorEffectsProps {
   onCommit: () => void
 }
 
-export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
+export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   clip,
   grade,
   language,
-  histogram64,
-  scopes,
   scopeMode,
   onScopeModeChange,
   onUpdateGrade,
@@ -65,7 +61,6 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
   const [hueRange, setHueRange] = useState<string>('master')
-  const scopeCanvasRef = useRef<HTMLCanvasElement>(null)
   const isVisual = clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid'
   const hasAudio = clip.kind === 'video' || clip.kind === 'audio'
 
@@ -143,100 +138,6 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
         { id: 'outTo', x: Math.min(1, Math.max(0, (ramp.outTo - clip.sourceStart) / rampSpan)), y: speedToNorm(ramp.endSpeed) }
       ]
     : []
-
-  const maxHist = Math.max(0.001, ...(scopes?.histogram64 ?? histogram64))
-
-  // Draw 3-in-1 real-time Video Scope canvas (Histogram | Luma Waveform | RGB Parade)
-  useEffect(() => {
-    const canvas = scopeCanvasRef.current
-    if (!canvas || !isVisual) return
-    const dpr = window.devicePixelRatio || 1
-    const cssW = canvas.clientWidth || 280
-    const cssH = canvas.clientHeight || 76
-    const tw = Math.max(1, Math.round(cssW * dpr))
-    const th = Math.max(1, Math.round(cssH * dpr))
-    if (canvas.width !== tw || canvas.height !== th) {
-      canvas.width = tw
-      canvas.height = th
-    }
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, cssW, cssH)
-
-    // Subtle darkroom graticule (0 / 50 / 100 IRE)
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)'
-    ctx.lineWidth = 1
-    for (const frac of [0.25, 0.5, 0.75]) {
-      const gy = Math.round(cssH * frac) + 0.5
-      ctx.beginPath()
-      ctx.moveTo(0, gy)
-      ctx.lineTo(cssW, gy)
-      ctx.stroke()
-    }
-
-    if (scopeMode === 'histogram') {
-      const bins = scopes?.histogram64?.length === 64 ? scopes.histogram64 : histogram64.length === 64 ? histogram64 : new Array(64).fill(0.05)
-      const bw = cssW / 64
-      ctx.fillStyle = levels.on ? 'rgba(242,242,240,0.72)' : 'rgba(180,180,176,0.44)'
-      for (let i = 0; i < 64; i++) {
-        const bh = Math.max(1, (bins[i] / maxHist) * (cssH - 6))
-        ctx.fillRect(i * bw, cssH - bh, Math.max(1, bw - 0.7), bh)
-      }
-      if (levels.on) {
-        ctx.fillStyle = '#ff6b4a'
-        ctx.fillRect((levels.black / 255) * cssW, 0, 1.5, cssH)
-        ctx.fillStyle = '#ffffff'
-        ctx.fillRect((levels.white / 255) * cssW, 0, 1.5, cssH)
-      }
-      return
-    }
-
-    if (!scopes) return
-    const { cols, rows } = scopes
-
-    if (scopeMode === 'waveform') {
-      const cw = cssW / cols
-      const ch = cssH / rows
-      for (let ry = 0; ry < rows; ry++) {
-        const py = cssH - (ry + 1) * ch
-        const rowOff = ry * cols
-        for (let cx = 0; cx < cols; cx++) {
-          const val = scopes.waveformLuma[rowOff + cx]
-          if (val === 0) continue
-          const a = Math.min(1, val / 255)
-          ctx.fillStyle = `rgba(116, 232, 168, ${(0.18 + a * 0.82).toFixed(2)})`
-          ctx.fillRect(cx * cw, py, Math.ceil(cw), Math.ceil(ch))
-        }
-      }
-      return
-    }
-
-    // RGB Parade: 3 side-by-side channel columns
-    const gap = 4
-    const panelW = (cssW - gap * 2) / 3
-    const panels: Array<{ grid: Uint8Array; color: [number, number, number]; offsetX: number }> = [
-      { grid: scopes.paradeR, color: [255, 86, 76], offsetX: 0 },
-      { grid: scopes.paradeG, color: [98, 224, 136], offsetX: panelW + gap },
-      { grid: scopes.paradeB, color: [86, 168, 255], offsetX: (panelW + gap) * 2 }
-    ]
-    const cw = panelW / cols
-    const ch = cssH / rows
-    for (const p of panels) {
-      const [cr, cg, cb] = p.color
-      for (let ry = 0; ry < rows; ry++) {
-        const py = cssH - (ry + 1) * ch
-        const rowOff = ry * cols
-        for (let cx = 0; cx < cols; cx++) {
-          const val = p.grid[rowOff + cx]
-          if (val === 0) continue
-          const a = Math.min(1, val / 255)
-          ctx.fillStyle = `rgba(${cr},${cg},${cb},${(0.18 + a * 0.82).toFixed(2)})`
-          ctx.fillRect(p.offsetX + cx * cw, py, Math.max(1, Math.ceil(cw)), Math.max(1, Math.ceil(ch)))
-        }
-      }
-    }
-  }, [isVisual, scopeMode, scopes, histogram64, maxHist, levels.on, levels.black, levels.white])
 
   return (
     <>
@@ -344,19 +245,12 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                 </label>
               </div>
             </div>
-            <div className="scope-canvas-box" title="Live GPU Video Scopes (Histogram / Luma Waveform / RGB Parade)">
-              <canvas ref={scopeCanvasRef} className="scope-canvas" />
-            </div>
-            {scopes && (
-              <div className="scope-stats-bar mono">
-                <span>Y {Math.round(scopes.stats.meanLuma * 100)}%</span>
-                <span>Blk {scopes.stats.clippedBlackPct.toFixed(1)}%</span>
-                <span>Wht {scopes.stats.clippedWhitePct.toFixed(1)}%</span>
-                <span style={{ color: scopes.stats.colorCast === 'Neutral' ? 'var(--text-dim)' : 'var(--snap)' }}>
-                  {scopes.stats.colorCast}
-                </span>
-              </div>
-            )}
+            <VideoScopesPanel
+              scopeMode={scopeMode}
+              levelsOn={levels.on}
+              levelsBlack={levels.black}
+              levelsWhite={levels.white}
+            />
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblBlack}</span>
               <input
@@ -811,4 +705,6 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
       )}
     </>
   )
-}
+})
+
+InspectorEffects.displayName = 'InspectorEffects'

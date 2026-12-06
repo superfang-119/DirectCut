@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace openeditroom {
 
@@ -13,12 +14,96 @@ double db_to_linear(double db) {
     return std::pow(10.0, db / 20.0);
 }
 
+std::string make_stretch_key(const std::string& asset_id, double clip_speed, bool vi_on, double vi_amount) {
+    const int sp_key = static_cast<int>(std::lround(clip_speed * 1000.0));
+    const int vi_key = vi_on ? static_cast<int>(std::lround(vi_amount)) : -1;
+    return asset_id + "|" + std::to_string(sp_key) + "|" + std::to_string(vi_key);
+}
+
 } // namespace
+
+AudioMixerCore::AudioMixerCore()
+    : rt_snapshot_(std::make_shared<RealtimeSnapshot>()) {}
+
+AudioMixerCore::~AudioMixerCore() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        dsp_stop_ = true;
+    }
+    dsp_cv_.notify_all();
+    if (dsp_worker_.joinable()) {
+        dsp_worker_.join();
+    }
+}
+
+void AudioMixerCore::set_cache_budget_bytes(size_t budget_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    cache_budget_bytes_ = std::max<size_t>(1024ULL * 1024ULL, budget_bytes);
+    enforce_cache_budget_locked();
+    publish_realtime_snapshot_locked();
+}
+
+size_t AudioMixerCore::cache_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_cache_bytes_locked();
+}
+
+size_t AudioMixerCore::total_cache_bytes_locked() const {
+    size_t total = 0;
+    for (const auto& [_, e] : pcm_cache_) total += e.bytes;
+    for (const auto& [_, e] : voice_stems_cache_) total += e.bytes;
+    for (const auto& [_, e] : stretched_cache_) total += e.bytes;
+    return total;
+}
+
+void AudioMixerCore::enforce_cache_budget_locked() const {
+    size_t total = total_cache_bytes_locked();
+    if (total <= cache_budget_bytes_) return;
+
+    auto evict_oldest = [&](auto& map, size_t min_keep) {
+        while (total > cache_budget_bytes_ && map.size() > min_keep) {
+            auto victim = map.begin();
+            for (auto it = map.begin(); it != map.end(); ++it) {
+                if (it->second.last_used < victim->second.last_used) victim = it;
+            }
+            total = (total > victim->second.bytes) ? (total - victim->second.bytes) : 0;
+            map.erase(victim);
+        }
+    };
+
+    // Evict derived caches first (stretched WSOLA, then voice stems), then raw PCM.
+    evict_oldest(stretched_cache_, 0);
+    evict_oldest(voice_stems_cache_, 0);
+    evict_oldest(pcm_cache_, 1);
+}
 
 void AudioMixerCore::set_project(const Project& project) {
     std::lock_guard<std::mutex> lk(mu_);
     active_clips_.clear();
     activity_cache_.clear();
+
+    // Reclaim cached PCM/DSP buffers for assets no longer referenced by the current project.
+    std::unordered_set<std::string> keep_assets;
+    for (const auto& a : project.assets) keep_assets.insert(a.id);
+    for (const auto& c : project.clips) {
+        if (c.asset_id.has_value()) keep_assets.insert(*c.asset_id);
+    }
+    if (!keep_assets.empty()) {
+        for (auto it = pcm_cache_.begin(); it != pcm_cache_.end(); ) {
+            if (keep_assets.find(it->first) == keep_assets.end()) it = pcm_cache_.erase(it);
+            else ++it;
+        }
+        for (auto it = voice_stems_cache_.begin(); it != voice_stems_cache_.end(); ) {
+            if (keep_assets.find(it->first) == keep_assets.end()) it = voice_stems_cache_.erase(it);
+            else ++it;
+        }
+        for (auto it = stretched_cache_.begin(); it != stretched_cache_.end(); ) {
+            const auto bar = it->first.find('|');
+            const std::string aid = (bar == std::string::npos) ? it->first : it->first.substr(0, bar);
+            if (keep_assets.find(aid) == keep_assets.end()) it = stretched_cache_.erase(it);
+            else ++it;
+        }
+    }
 
     bool any_solo = false;
     std::unordered_map<std::string, const Track*> track_map;
@@ -91,17 +176,28 @@ void AudioMixerCore::set_project(const Project& project) {
 
         for (auto& mc : mclips) active_clips_.push_back(std::move(mc));
     }
+
+    publish_realtime_snapshot_locked();
+    schedule_background_dsp_locked();
 }
 
 void AudioMixerCore::register_pcm_asset(const std::string& asset_id, std::vector<float> interleaved_48k_stereo) {
     std::lock_guard<std::mutex> lk(mu_);
-    pcm_cache_[asset_id] = std::make_shared<std::vector<float>>(std::move(interleaved_48k_stereo));
+    const size_t bytes = interleaved_48k_stereo.size() * sizeof(float);
+    pcm_cache_[asset_id] = {
+        std::make_shared<std::vector<float>>(std::move(interleaved_48k_stereo)),
+        bytes,
+        ++lru_tick_
+    };
     voice_stems_cache_.erase(asset_id);
     for (auto it = stretched_cache_.begin(); it != stretched_cache_.end(); ) {
         if (it->first.rfind(asset_id + "|", 0) == 0) it = stretched_cache_.erase(it);
         else ++it;
     }
     activity_cache_.clear();
+    enforce_cache_budget_locked();
+    publish_realtime_snapshot_locked();
+    schedule_background_dsp_locked();
 }
 
 void AudioMixerCore::clear_assets() {
@@ -110,18 +206,20 @@ void AudioMixerCore::clear_assets() {
     voice_stems_cache_.clear();
     stretched_cache_.clear();
     activity_cache_.clear();
+    publish_realtime_snapshot_locked();
 }
 
-const std::vector<AudioMixerCore::ActivitySpan>& AudioMixerCore::get_track_activity_locked(const std::string& track_id) const {
-    auto it = activity_cache_.find(track_id);
-    if (it != activity_cache_.end()) return it->second;
-
+std::vector<AudioMixerCore::ActivitySpan> AudioMixerCore::compute_track_activity(
+    const std::vector<MixClip>& active_clips,
+    const std::unordered_map<std::string, std::shared_ptr<const std::vector<float>>>& pcm_map,
+    const std::string& track_id
+) {
     std::vector<ActivitySpan> spans;
     constexpr double kStep = 0.05; // 50ms windows matching Editroom Loudness.swift
-    for (const auto& mc : active_clips_) {
+    for (const auto& mc : active_clips) {
         if (mc.clip.track_id != track_id || !mc.clip.asset_id.has_value()) continue;
-        auto pit = pcm_cache_.find(*mc.clip.asset_id);
-        if (pit == pcm_cache_.end() || !pit->second || pit->second->empty()) continue;
+        auto pit = pcm_map.find(*mc.clip.asset_id);
+        if (pit == pcm_map.end() || !pit->second || pit->second->empty()) continue;
         const auto& pcm = *pit->second;
         const size_t total_frames = pcm.size() / 2;
         const double clip_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
@@ -156,87 +254,260 @@ const std::vector<AudioMixerCore::ActivitySpan>& AudioMixerCore::get_track_activ
             merged.push_back(s);
         }
     }
-    auto [ins, _] = activity_cache_.emplace(track_id, std::move(merged));
-    return ins->second;
+    return merged;
 }
 
-void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, size_t frame_count, AudioMeterSnapshot* meter_out) const {
-    std::fill(out_interleaved, out_interleaved + frame_count * kChannels, 0.0f);
+std::shared_ptr<const std::vector<AudioMixerCore::ActivitySpan>> AudioMixerCore::get_track_activity_locked(
+    const std::string& track_id
+) const {
+    auto it = activity_cache_.find(track_id);
+    if (it != activity_cache_.end()) return it->second;
 
-    std::lock_guard<std::mutex> lk(mu_);
-    const double block_t0 = static_cast<double>(start_sample) / kSampleRate;
-    const double block_t1 = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+    std::unordered_map<std::string, std::shared_ptr<const std::vector<float>>> pcm_map;
+    for (const auto& [k, v] : pcm_cache_) pcm_map.emplace(k, v.value);
+    auto merged = std::make_shared<const std::vector<ActivitySpan>>(
+        compute_track_activity(active_clips_, pcm_map, track_id)
+    );
+    activity_cache_[track_id] = merged;
+    return merged;
+}
+
+void AudioMixerCore::publish_realtime_snapshot_locked() const {
+    auto snap = std::make_shared<RealtimeSnapshot>();
+    snap->clips.reserve(active_clips_.size());
 
     for (const auto& mc : active_clips_) {
-        const double eff_start = (mc.fade_in_x_start >= 0.0) ? std::min(mc.clip.start, mc.fade_in_x_start) : mc.clip.start;
-        const double eff_end   = (mc.fade_out_x_end >= 0.0)  ? std::max(mc.clip.end(), mc.fade_out_x_end) : mc.clip.end();
-        if (eff_end <= block_t0 || eff_start >= block_t1) continue;
-
+        if (!mc.clip.asset_id.has_value()) continue;
         auto pit = pcm_cache_.find(*mc.clip.asset_id);
-        if (pit == pcm_cache_.end() || !pit->second || pit->second->empty()) continue;
-        const auto& pcm = *pit->second;
-        const size_t total_src_frames = pcm.size() / 2;
-        if (total_src_frames < 2) continue;
-
-        const bool vi_on = mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
-        std::shared_ptr<VoiceIsolationStems> vi_stems;
-        float vi_bg_gain = 1.0f;
-        if (vi_on) {
-            auto vit = voice_stems_cache_.find(*mc.clip.asset_id);
-            if (vit == voice_stems_cache_.end()) {
-                vi_stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems(pcm));
-                voice_stems_cache_[*mc.clip.asset_id] = vi_stems;
-            } else {
-                vi_stems = vit->second;
-            }
-            vi_bg_gain = static_cast<float>(1.0 - std::clamp(mc.clip.voice_isolation->amount / 100.0, 0.0, 1.0));
-        }
-
-        // Pitch-preserving WSOLA cache for constant non-1x speeds when preserve_pitch is enabled.
-        const double clip_speed = std::clamp(mc.clip.speed, 0.25, 4.0);
-        const bool use_wsola = mc.clip.preserve_pitch && !mc.clip.ramp.has_value() && std::abs(clip_speed - 1.0) > 0.01;
-        std::shared_ptr<std::vector<float>> wsola_pcm;
-        if (use_wsola) {
-            const int sp_key = static_cast<int>(std::lround(clip_speed * 1000.0));
-            const int vi_key = vi_on ? static_cast<int>(std::lround(mc.clip.voice_isolation->amount)) : -1;
-            const std::string skey = *mc.clip.asset_id + "|" + std::to_string(sp_key) + "|" + std::to_string(vi_key);
-            auto sit = stretched_cache_.find(skey);
-            if (sit == stretched_cache_.end()) {
-                std::vector<float> src_for_stretch;
-                if (vi_stems && vi_stems->voice.size() == pcm.size() && vi_stems->rest.size() == pcm.size()) {
-                    src_for_stretch = mix_voice_isolation_stems(*vi_stems, mc.clip.voice_isolation->amount);
-                }
-                const auto& base_buf = src_for_stretch.empty() ? pcm : src_for_stretch;
-                wsola_pcm = std::make_shared<std::vector<float>>(time_stretch_wsola(base_buf, clip_speed, static_cast<int>(kSampleRate)));
-                stretched_cache_[skey] = wsola_pcm;
-            } else {
-                wsola_pcm = sit->second;
-            }
-        }
+        if (pit == pcm_cache_.end() || !pit->second.value || pit->second.value->size() < 4) continue;
 
         const double base_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
         if (base_gain <= 0.0) continue;
 
-        const std::vector<ActivitySpan>* duck_spans = nullptr;
+        ResolvedRealtimeClip rc;
+        rc.mc = mc;
+        rc.pcm = pit->second.value;
+        rc.base_gain = base_gain;
+        rc.clip_speed = std::clamp(mc.clip.speed, 0.25, 4.0);
+        rc.vi_on = mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
+        if (rc.vi_on) {
+            auto vit = voice_stems_cache_.find(*mc.clip.asset_id);
+            if (vit != voice_stems_cache_.end()) {
+                rc.vi_stems = vit->second.value;
+            }
+            rc.vi_bg_gain = static_cast<float>(1.0 - std::clamp(mc.clip.voice_isolation->amount / 100.0, 0.0, 1.0));
+        }
+        const bool use_wsola = mc.clip.preserve_pitch && !mc.clip.ramp.has_value() && std::abs(rc.clip_speed - 1.0) > 0.01;
+        if (use_wsola) {
+            const std::string skey = make_stretch_key(
+                *mc.clip.asset_id, rc.clip_speed, rc.vi_on, rc.vi_on ? mc.clip.voice_isolation->amount : 0.0
+            );
+            auto sit = stretched_cache_.find(skey);
+            if (sit != stretched_cache_.end()) {
+                rc.wsola_pcm = sit->second.value;
+            }
+        }
         if (!mc.duck_under_track_id.empty() && mc.duck_low_linear < 0.999) {
-            const auto& sp = get_track_activity_locked(mc.duck_under_track_id);
-            if (!sp.empty()) duck_spans = &sp;
+            auto ait = activity_cache_.find(mc.duck_under_track_id);
+            if (ait != activity_cache_.end() && ait->second && !ait->second->empty()) {
+                rc.duck_spans = ait->second;
+            }
+        }
+        snap->clips.push_back(std::move(rc));
+    }
+
+    std::lock_guard<std::mutex> rlk(rt_snap_mu_);
+    rt_snapshot_ = std::move(snap);
+}
+
+void AudioMixerCore::schedule_background_dsp_locked() {
+    bool needs_work = false;
+    for (const auto& mc : active_clips_) {
+        if (!mc.clip.asset_id.has_value()) continue;
+        if (pcm_cache_.find(*mc.clip.asset_id) == pcm_cache_.end()) continue;
+        const bool vi_on = mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
+        if (vi_on && voice_stems_cache_.find(*mc.clip.asset_id) == voice_stems_cache_.end()) {
+            needs_work = true;
+            break;
+        }
+        const double sp = std::clamp(mc.clip.speed, 0.25, 4.0);
+        if (mc.clip.preserve_pitch && !mc.clip.ramp.has_value() && std::abs(sp - 1.0) > 0.01) {
+            const std::string skey = make_stretch_key(*mc.clip.asset_id, sp, vi_on, vi_on ? mc.clip.voice_isolation->amount : 0.0);
+            if (stretched_cache_.find(skey) == stretched_cache_.end()) {
+                needs_work = true;
+                break;
+            }
+        }
+        if (!mc.duck_under_track_id.empty() && mc.duck_low_linear < 0.999 &&
+            activity_cache_.find(mc.duck_under_track_id) == activity_cache_.end()) {
+            needs_work = true;
+            break;
+        }
+    }
+    if (!needs_work) return;
+    dsp_pending_ = true;
+    if (!dsp_worker_.joinable()) {
+        dsp_worker_ = std::thread([this]() { dsp_worker_loop(); });
+    }
+    dsp_cv_.notify_one();
+}
+
+void AudioMixerCore::dsp_worker_loop() {
+    while (true) {
+        enum class TaskKind { None, VoiceIso, Wsola, DuckActivity };
+        TaskKind kind = TaskKind::None;
+        std::string asset_id;
+        std::string stretch_key;
+        std::string duck_track_id;
+        double speed = 1.0;
+        double vi_amount = 0.0;
+        std::shared_ptr<const std::vector<float>> pcm;
+        std::shared_ptr<const VoiceIsolationStems> vi_stems;
+        std::vector<MixClip> clips_copy;
+        std::unordered_map<std::string, std::shared_ptr<const std::vector<float>>> pcm_map;
+
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            dsp_cv_.wait(lk, [this]() { return dsp_stop_ || dsp_pending_; });
+            if (dsp_stop_) return;
+
+            for (const auto& mc : active_clips_) {
+                if (!mc.clip.asset_id.has_value()) continue;
+                auto pit = pcm_cache_.find(*mc.clip.asset_id);
+                if (pit == pcm_cache_.end() || !pit->second.value || pit->second.value->empty()) continue;
+
+                const bool vi_on = mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
+                if (vi_on && voice_stems_cache_.find(*mc.clip.asset_id) == voice_stems_cache_.end()) {
+                    kind = TaskKind::VoiceIso;
+                    asset_id = *mc.clip.asset_id;
+                    pcm = pit->second.value;
+                    break;
+                }
+                const double sp = std::clamp(mc.clip.speed, 0.25, 4.0);
+                if (mc.clip.preserve_pitch && !mc.clip.ramp.has_value() && std::abs(sp - 1.0) > 0.01) {
+                    const std::string skey = make_stretch_key(*mc.clip.asset_id, sp, vi_on, vi_on ? mc.clip.voice_isolation->amount : 0.0);
+                    if (stretched_cache_.find(skey) == stretched_cache_.end()) {
+                        kind = TaskKind::Wsola;
+                        asset_id = *mc.clip.asset_id;
+                        stretch_key = skey;
+                        speed = sp;
+                        pcm = pit->second.value;
+                        if (vi_on) {
+                            vi_amount = mc.clip.voice_isolation->amount;
+                            auto vit = voice_stems_cache_.find(asset_id);
+                            if (vit != voice_stems_cache_.end()) vi_stems = vit->second.value;
+                        }
+                        break;
+                    }
+                }
+                if (!mc.duck_under_track_id.empty() && mc.duck_low_linear < 0.999 &&
+                    activity_cache_.find(mc.duck_under_track_id) == activity_cache_.end()) {
+                    kind = TaskKind::DuckActivity;
+                    duck_track_id = mc.duck_under_track_id;
+                    clips_copy = active_clips_;
+                    for (const auto& [k, v] : pcm_cache_) pcm_map.emplace(k, v.value);
+                    break;
+                }
+            }
+
+            if (kind == TaskKind::None) {
+                dsp_pending_ = false;
+                continue;
+            }
         }
 
+        // Execute heavy DSP completely unlocked so neither the audio thread nor UI/MCP are blocked.
+        if (kind == TaskKind::VoiceIso && pcm) {
+            auto stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems(*pcm));
+            const size_t bytes = (stems->voice.size() + stems->rest.size()) * sizeof(float);
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pcm_cache_.find(asset_id) != pcm_cache_.end()) {
+                voice_stems_cache_[asset_id] = {std::move(stems), bytes, ++lru_tick_};
+                enforce_cache_budget_locked();
+                publish_realtime_snapshot_locked();
+            }
+        } else if (kind == TaskKind::Wsola && pcm) {
+            std::vector<float> src_for_stretch;
+            if (vi_stems && vi_stems->voice.size() == pcm->size() && vi_stems->rest.size() == pcm->size()) {
+                src_for_stretch = mix_voice_isolation_stems(*vi_stems, vi_amount);
+            }
+            const auto& base_buf = src_for_stretch.empty() ? *pcm : src_for_stretch;
+            auto stretched = std::make_shared<std::vector<float>>(
+                time_stretch_wsola(base_buf, speed, static_cast<int>(kSampleRate))
+            );
+            const size_t bytes = stretched->size() * sizeof(float);
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pcm_cache_.find(asset_id) != pcm_cache_.end()) {
+                stretched_cache_[stretch_key] = {std::move(stretched), bytes, ++lru_tick_};
+                enforce_cache_budget_locked();
+                publish_realtime_snapshot_locked();
+            }
+        } else if (kind == TaskKind::DuckActivity) {
+            auto merged = std::make_shared<const std::vector<ActivitySpan>>(
+                compute_track_activity(clips_copy, pcm_map, duck_track_id)
+            );
+            std::lock_guard<std::mutex> lk(mu_);
+            activity_cache_[duck_track_id] = std::move(merged);
+            publish_realtime_snapshot_locked();
+        }
+    }
+}
+
+void AudioMixerCore::render_resolved_clips(
+    const std::vector<ResolvedRealtimeClip>& clips,
+    int64_t start_sample,
+    float* out_interleaved,
+    size_t frame_count,
+    AudioMeterSnapshot* meter_out
+) {
+    const double block_t0 = static_cast<double>(start_sample) / kSampleRate;
+    const double block_t1 = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+
+    constexpr double kAttack = 0.15;
+    constexpr double kRelease = 0.50;
+
+    for (const auto& rc : clips) {
+        const auto& mc = rc.mc;
+        const double eff_start = (mc.fade_in_x_start >= 0.0) ? std::min(mc.clip.start, mc.fade_in_x_start) : mc.clip.start;
+        const double eff_end   = (mc.fade_out_x_end >= 0.0)  ? std::max(mc.clip.end(), mc.fade_out_x_end) : mc.clip.end();
+        if (eff_end <= block_t0 || eff_start >= block_t1) continue;
+        if (!rc.pcm || rc.pcm->size() < 4) continue;
+
+        const auto& pcm = *rc.pcm;
+        const size_t total_src_frames = pcm.size() / 2;
         const FadeCurve in_c = mc.clip.fade_in_curve.value_or(FadeCurve::Linear);
         const FadeCurve out_c = mc.clip.fade_out_curve.value_or(FadeCurve::Linear);
+
+        // Block-level cursor into sorted ducking activity spans (O(1) amortized per sample).
+        const auto* duck_spans = (rc.duck_spans && !rc.duck_spans->empty()) ? rc.duck_spans.get() : nullptr;
+        size_t span_cursor = 0;
+        if (duck_spans) {
+            auto it = std::lower_bound(
+                duck_spans->begin(),
+                duck_spans->end(),
+                block_t0 - kRelease,
+                [](const ActivitySpan& s, double key) { return s.end < key; }
+            );
+            span_cursor = static_cast<size_t>(it - duck_spans->begin());
+        }
+
+        const bool has_vi_stems = rc.vi_stems && rc.vi_stems->voice.size() == pcm.size() && rc.vi_stems->rest.size() == pcm.size();
+        const bool has_wsola = rc.wsola_pcm && rc.wsola_pcm->size() >= 4;
 
         for (size_t i = 0; i < frame_count; ++i) {
             const double t = static_cast<double>(start_sample + static_cast<int64_t>(i)) / kSampleRate;
             if (t < eff_start || t >= eff_end) continue;
 
-            double g = base_gain;
+            double g = rc.base_gain;
             if (duck_spans) {
-                constexpr double kAttack = 0.15;
-                constexpr double kRelease = 0.50;
+                const size_t nspans = duck_spans->size();
+                while (span_cursor < nspans && (*duck_spans)[span_cursor].end + kRelease < t) {
+                    ++span_cursor;
+                }
                 double dg = 1.0;
-                for (const auto& s : *duck_spans) {
-                    if (t < s.start - kAttack || t > s.end + kRelease) continue;
+                for (size_t k = span_cursor; k < nspans; ++k) {
+                    const auto& s = (*duck_spans)[k];
+                    if (s.start - kAttack > t) break;
                     double f = 0.0;
                     if (t < s.start) f = (s.start - t) / kAttack;
                     else if (t > s.end) f = (t - s.end) / kRelease;
@@ -261,13 +532,13 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
 
             const double src_sec = mc.clip.source_time_at(t);
             float l = 0.0f, r = 0.0f;
-            if (wsola_pcm && wsola_pcm->size() >= 4) {
-                const size_t w_frames = wsola_pcm->size() / 2;
-                const double w_pos = (src_sec / clip_speed) * kSampleRate;
+            if (has_wsola) {
+                const auto& wb = *rc.wsola_pcm;
+                const size_t w_frames = wb.size() / 2;
+                const double w_pos = (src_sec / rc.clip_speed) * kSampleRate;
                 if (w_pos < 0.0 || w_pos >= static_cast<double>(w_frames - 1)) continue;
                 const size_t w0 = static_cast<size_t>(w_pos);
                 const float frac = static_cast<float>(w_pos - static_cast<double>(w0));
-                const auto& wb = *wsola_pcm;
                 l = wb[w0 * 2] * (1.0f - frac) + wb[(w0 + 1) * 2] * frac;
                 r = wb[w0 * 2 + 1] * (1.0f - frac) + wb[(w0 + 1) * 2 + 1] * frac;
             } else {
@@ -275,11 +546,12 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
                 if (src_pos < 0.0 || src_pos >= static_cast<double>(total_src_frames - 1)) continue;
                 const size_t s0 = static_cast<size_t>(src_pos);
                 const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
-                if (vi_stems && vi_stems->voice.size() == pcm.size() && vi_stems->rest.size() == pcm.size()) {
-                    const float l0 = vi_stems->voice[s0 * 2] + vi_stems->rest[s0 * 2] * vi_bg_gain;
-                    const float l1 = vi_stems->voice[(s0 + 1) * 2] + vi_stems->rest[(s0 + 1) * 2] * vi_bg_gain;
-                    const float r0 = vi_stems->voice[s0 * 2 + 1] + vi_stems->rest[s0 * 2 + 1] * vi_bg_gain;
-                    const float r1 = vi_stems->voice[(s0 + 1) * 2 + 1] + vi_stems->rest[(s0 + 1) * 2 + 1] * vi_bg_gain;
+                if (has_vi_stems) {
+                    const float bg = rc.vi_bg_gain;
+                    const float l0 = rc.vi_stems->voice[s0 * 2] + rc.vi_stems->rest[s0 * 2] * bg;
+                    const float l1 = rc.vi_stems->voice[(s0 + 1) * 2] + rc.vi_stems->rest[(s0 + 1) * 2] * bg;
+                    const float r0 = rc.vi_stems->voice[s0 * 2 + 1] + rc.vi_stems->rest[s0 * 2 + 1] * bg;
+                    const float r1 = rc.vi_stems->voice[(s0 + 1) * 2 + 1] + rc.vi_stems->rest[(s0 + 1) * 2 + 1] * bg;
                     l = l0 * (1.0f - frac) + l1 * frac;
                     r = r0 * (1.0f - frac) + r1 * frac;
                 } else {
@@ -318,6 +590,127 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
         meter_out->clipped = clipped;
         meter_out->timeline_sec = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
     }
+}
+
+void AudioMixerCore::render_block_realtime(
+    int64_t start_sample,
+    float* out_interleaved,
+    size_t frame_count,
+    AudioMeterSnapshot* meter_out
+) const {
+    std::fill(out_interleaved, out_interleaved + frame_count * kChannels, 0.0f);
+
+    std::shared_ptr<const RealtimeSnapshot> snap;
+    {
+        std::unique_lock<std::mutex> rlk(rt_snap_mu_, std::try_to_lock);
+        if (!rlk.owns_lock()) {
+            if (meter_out) {
+                *meter_out = {};
+                meter_out->timeline_sec = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+            }
+            return;
+        }
+        snap = rt_snapshot_;
+    }
+
+    if (!snap || snap->clips.empty()) {
+        if (meter_out) {
+            *meter_out = {};
+            meter_out->timeline_sec = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+        }
+        return;
+    }
+    render_resolved_clips(snap->clips, start_sample, out_interleaved, frame_count, meter_out);
+}
+
+void AudioMixerCore::render_block(
+    int64_t start_sample,
+    float* out_interleaved,
+    size_t frame_count,
+    AudioMeterSnapshot* meter_out
+) const {
+    std::fill(out_interleaved, out_interleaved + frame_count * kChannels, 0.0f);
+
+    std::lock_guard<std::mutex> lk(mu_);
+    const double block_t0 = static_cast<double>(start_sample) / kSampleRate;
+    const double block_t1 = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+
+    std::vector<ResolvedRealtimeClip> resolved;
+    resolved.reserve(active_clips_.size());
+    bool cache_updated = false;
+
+    for (const auto& mc : active_clips_) {
+        const double eff_start = (mc.fade_in_x_start >= 0.0) ? std::min(mc.clip.start, mc.fade_in_x_start) : mc.clip.start;
+        const double eff_end   = (mc.fade_out_x_end >= 0.0)  ? std::max(mc.clip.end(), mc.fade_out_x_end) : mc.clip.end();
+        if (eff_end <= block_t0 || eff_start >= block_t1) continue;
+
+        auto pit = pcm_cache_.find(*mc.clip.asset_id);
+        if (pit == pcm_cache_.end() || !pit->second.value || pit->second.value->size() < 4) continue;
+        pit->second.last_used = ++lru_tick_;
+        const auto& pcm = *pit->second.value;
+
+        const double base_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
+        if (base_gain <= 0.0) continue;
+
+        ResolvedRealtimeClip rc;
+        rc.mc = mc;
+        rc.pcm = pit->second.value;
+        rc.base_gain = base_gain;
+        rc.clip_speed = std::clamp(mc.clip.speed, 0.25, 4.0);
+        rc.vi_on = mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
+
+        if (rc.vi_on) {
+            auto vit = voice_stems_cache_.find(*mc.clip.asset_id);
+            if (vit == voice_stems_cache_.end()) {
+                auto stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems(pcm));
+                const size_t bytes = (stems->voice.size() + stems->rest.size()) * sizeof(float);
+                voice_stems_cache_[*mc.clip.asset_id] = {stems, bytes, ++lru_tick_};
+                rc.vi_stems = stems;
+                cache_updated = true;
+            } else {
+                vit->second.last_used = ++lru_tick_;
+                rc.vi_stems = vit->second.value;
+            }
+            rc.vi_bg_gain = static_cast<float>(1.0 - std::clamp(mc.clip.voice_isolation->amount / 100.0, 0.0, 1.0));
+        }
+
+        const bool use_wsola = mc.clip.preserve_pitch && !mc.clip.ramp.has_value() && std::abs(rc.clip_speed - 1.0) > 0.01;
+        if (use_wsola) {
+            const std::string skey = make_stretch_key(
+                *mc.clip.asset_id, rc.clip_speed, rc.vi_on, rc.vi_on ? mc.clip.voice_isolation->amount : 0.0
+            );
+            auto sit = stretched_cache_.find(skey);
+            if (sit == stretched_cache_.end()) {
+                std::vector<float> src_for_stretch;
+                if (rc.vi_stems && rc.vi_stems->voice.size() == pcm.size() && rc.vi_stems->rest.size() == pcm.size()) {
+                    src_for_stretch = mix_voice_isolation_stems(*rc.vi_stems, mc.clip.voice_isolation->amount);
+                }
+                const auto& base_buf = src_for_stretch.empty() ? pcm : src_for_stretch;
+                auto wsola_pcm = std::make_shared<std::vector<float>>(
+                    time_stretch_wsola(base_buf, rc.clip_speed, static_cast<int>(kSampleRate))
+                );
+                const size_t bytes = wsola_pcm->size() * sizeof(float);
+                stretched_cache_[skey] = {wsola_pcm, bytes, ++lru_tick_};
+                rc.wsola_pcm = wsola_pcm;
+                cache_updated = true;
+            } else {
+                sit->second.last_used = ++lru_tick_;
+                rc.wsola_pcm = sit->second.value;
+            }
+        }
+
+        if (!mc.duck_under_track_id.empty() && mc.duck_low_linear < 0.999) {
+            rc.duck_spans = get_track_activity_locked(mc.duck_under_track_id);
+        }
+        resolved.push_back(std::move(rc));
+    }
+
+    if (cache_updated) {
+        enforce_cache_budget_locked();
+        publish_realtime_snapshot_locked();
+    }
+
+    render_resolved_clips(resolved, start_sample, out_interleaved, frame_count, meter_out);
 }
 
 } // namespace openeditroom

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import type { HealthCheckReport, HealthIssue } from '../../../preload/index.d'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import type { Project } from '../types/project'
@@ -76,16 +77,7 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
     void runScan(checkLoudness)
   }, [runScan, checkLoudness])
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !fixing) {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [fixing, onClose])
+  const dialogRef = useDialogA11y(true, onClose, { busy: fixing })
 
   const handleAutoFix = async (fixCodes?: string[]): Promise<void> => {
     if (!window.openEditroom?.runProjectHealthCheck || fixing) return
@@ -188,7 +180,14 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
         if (e.target === e.currentTarget && !fixing) onClose()
       }}
     >
-      <div className="modal-sheet health-sheet">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ex.healthTitle}
+        className="modal-sheet health-sheet"
+      >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
             <div style={{ fontSize: 14, fontWeight: 600 }}>{ex.healthTitle}</div>

@@ -1,0 +1,904 @@
+#include "mcp_internal.hpp"
+
+namespace fs = std::filesystem;
+
+namespace openeditroom {
+
+using namespace mcp_detail;
+
+std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
+    const std::string& name,
+    const nlohmann::json& args,
+    const std::string& client_name,
+    DraftSession* draft,
+    DispatchResult& meta
+) {
+    (void)client_name;
+    EditorModel& active = draft ? draft->model : model_;
+    const Project& p = active.project();
+
+    auto not_in_draft = [&]() {
+        if (draft) throw ToolError(name + " isn't available while making a Magic edit.");
+    };
+    (void)not_in_draft;
+
+    auto mutate = [&](const std::function<void(Project&)>& fn) -> bool {
+        const bool changed = active.mutate(fn);
+        if (changed && !draft) meta.live_project_mutated = true;
+        return changed;
+    };
+    (void)mutate;
+
+    auto clips_json_by_ids = [&](const std::vector<std::string>& ids) {
+        nlohmann::json arr = nlohmann::json::array();
+        const Project& cur = active.project();
+        for (const auto& cid : ids) {
+            if (const auto* c = cur.find_clip(cid)) arr.push_back(clip_to_mcp_json_locked(*c, cur));
+        }
+        return arr;
+    };
+    (void)clips_json_by_ids;
+
+    // ---- 11. add_clip ----
+    if (name == "add_clip") {
+        const auto& a = find_asset_arg(args, p);
+        const bool audio_only = (a.kind == MediaKind::Audio);
+        const std::string track_id = resolve_track_id(args.value("track", audio_only ? "A1" : "V1"), p,
+                                                      audio_only ? TrackKind::Audio : TrackKind::Video);
+        double default_start = 0.0;
+        for (const auto& c : p.clips) if (c.track_id == track_id) default_start = std::max(default_start, c.end());
+        const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(default_start)));
+        const double src_start = std::max(0.0, opt_num(args, "source_start").value_or(0.0));
+        if (a.kind != MediaKind::Image && a.duration > 0.0 && src_start >= a.duration - 0.05) {
+            throw ToolError("source_start is past the end of " + a.name + ".");
+        }
+        const double rest = (a.kind == MediaKind::Image) ? 5.0 : std::max(0.1, a.duration - src_start);
+        const double req_len = opt_num(args, "duration").value_or(rest);
+        const double dur = p.snap_frame(std::clamp(req_len, 1.0 / std::max(1.0, p.fps), a.kind == MediaKind::Image ? 3600.0 : rest));
+
+        std::vector<std::string> created_ids;
+        mutate([&](Project& q) {
+            std::set<std::string> keeping;
+            if (audio_only) {
+                Clip ac;
+                ac.id = generate_uuid();
+                ac.track_id = track_id;
+                ac.kind = ClipKind::Audio;
+                ac.asset_id = a.id;
+                ac.start = start;
+                ac.duration = dur;
+                ac.source_start = src_start;
+                created_ids.push_back(ac.id);
+                keeping.insert(ac.id);
+                q.clips.push_back(std::move(ac));
+            } else {
+                Clip vc;
+                vc.id = generate_uuid();
+                vc.track_id = track_id;
+                vc.kind = (a.kind == MediaKind::Image) ? ClipKind::Image : ClipKind::Video;
+                vc.asset_id = a.id;
+                vc.start = start;
+                vc.duration = dur;
+                vc.source_start = (a.kind == MediaKind::Image) ? 0.0 : src_start;
+                if (a.kind == MediaKind::Video && a.has_audio) {
+                    const std::string link = generate_uuid();
+                    vc.link_id = link;
+                    std::string atr = q.free_track(TrackKind::Audio, start, dur).value_or("");
+                    if (atr.empty()) {
+                        Track nt = Track::make(TrackKind::Audio);
+                        atr = nt.id;
+                        q.audio_tracks.push_back(std::move(nt));
+                    }
+                    Clip ac;
+                    ac.id = generate_uuid();
+                    ac.track_id = atr;
+                    ac.kind = ClipKind::Audio;
+                    ac.asset_id = a.id;
+                    ac.start = start;
+                    ac.duration = dur;
+                    ac.source_start = src_start;
+                    ac.link_id = link;
+                    created_ids.push_back(vc.id);
+                    created_ids.push_back(ac.id);
+                    keeping.insert(vc.id);
+                    keeping.insert(ac.id);
+                    q.clips.push_back(std::move(vc));
+                    q.clips.push_back(std::move(ac));
+                } else {
+                    created_ids.push_back(vc.id);
+                    keeping.insert(vc.id);
+                    q.clips.push_back(std::move(vc));
+                }
+            }
+            q.resolve_overlaps(keeping);
+        });
+
+        nlohmann::json added = nlohmann::json::array();
+        const Project& cur = active.project();
+        for (const auto& cid : created_ids) {
+            if (const auto* c = cur.find_clip(cid)) {
+                added.push_back({{"id", c->id}, {"track", cur.track_name(c->track_id)}, {"start", round3(c->start)}, {"end", round3(c->end())}});
+            }
+        }
+        return json_content({{"added", added}});
+    }
+
+    // ---- 12. add_title ----
+    if (name == "add_title") {
+        const std::string words = trim_str(args.value("text", ""));
+        if (words.empty()) throw ToolError("The title needs some text.");
+        const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(0.0)));
+        const double dur = p.snap_frame(std::max(0.2, opt_num(args, "duration").value_or(3.0)));
+        std::string explicit_track;
+        if (args.contains("track") && args["track"].is_string()) {
+            explicit_track = resolve_track_id(args["track"].get<std::string>(), p, TrackKind::Video);
+        }
+        std::string new_id = generate_uuid();
+        mutate([&](Project& q) {
+            std::string tid = explicit_track;
+            if (tid.empty()) {
+                if (auto f = q.free_track(TrackKind::Video, start, dur, true)) {
+                    tid = *f;
+                } else {
+                    Track nt = Track::make(TrackKind::Video);
+                    tid = nt.id;
+                    q.video_tracks.push_back(std::move(nt));
+                }
+            }
+            Clip tc;
+            tc.id = new_id;
+            tc.track_id = tid;
+            tc.kind = ClipKind::Text;
+            tc.start = start;
+            tc.duration = dur;
+            tc.text.text = words;
+            q.clips.push_back(std::move(tc));
+            q.resolve_overlaps({new_id});
+        });
+        const auto* c = active.project().find_clip(new_id);
+        return json_content({{"added", {{"id", c->id}, {"track", active.project().track_name(c->track_id)}, {"start", round3(c->start)}, {"end", round3(c->end())}}}});
+    }
+
+    // ---- 13. add_solid ----
+    if (name == "add_solid") {
+        const RGBA color = parse_hex_color(args.value("color", nlohmann::json("#000000"))).value_or(RGBA::black());
+        const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(0.0)));
+        const double dur = p.snap_frame(std::max(1.0 / std::max(1.0, p.fps), opt_num(args, "duration").value_or(3.0)));
+        std::string explicit_track;
+        if (args.contains("track") && args["track"].is_string()) {
+            explicit_track = resolve_track_id(args["track"].get<std::string>(), p, TrackKind::Video);
+        }
+        std::string new_id = generate_uuid();
+        mutate([&](Project& q) {
+            std::string tid = explicit_track;
+            if (tid.empty()) {
+                if (auto f = q.free_track(TrackKind::Video, start, dur, false)) {
+                    tid = *f;
+                } else {
+                    Track nt = Track::make(TrackKind::Video);
+                    tid = nt.id;
+                    q.video_tracks.push_back(std::move(nt));
+                }
+            }
+            Clip sc;
+            sc.id = new_id;
+            sc.track_id = tid;
+            sc.kind = ClipKind::Solid;
+            sc.start = start;
+            sc.duration = dur;
+            sc.color = color;
+            q.clips.push_back(std::move(sc));
+            q.resolve_overlaps({new_id});
+        });
+        return json_content(clips_json_by_ids({new_id}));
+    }
+
+    // ---- 14. set_solid_color ----
+    if (name == "set_solid_color") {
+        const auto& c = find_clip_arg(args, p);
+        if (c.kind != ClipKind::Solid) throw ToolError("That clip isn't a solid.");
+        auto col = parse_hex_color(args.value("color", nlohmann::json()));
+        if (!col.has_value()) throw ToolError("color is needed, like #000000.");
+        const std::string cid = c.id;
+        mutate([&](Project& q) {
+            if (auto* cm = q.find_clip_mut(cid)) cm->color = *col;
+        });
+        return json_content(clips_json_by_ids({cid}));
+    }
+
+    // ---- 15. move_clip ----
+    if (name == "move_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const double new_start = p.snap_frame(std::max(0.0, req_num(args, "start")));
+        const double delta = new_start - c.start;
+        std::string target_track;
+        if (args.contains("track") && args["track"].is_string()) {
+            target_track = resolve_track_id(args["track"].get<std::string>(), p, clip_track_kind(c.kind));
+        }
+        const std::string cid = c.id;
+        const auto ids = p.unlocked_ids(p.linked_ids({cid}));
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                clip.start = q.snap_frame(std::max(0.0, clip.start + delta));
+                if (clip.id == cid && !target_track.empty()) clip.track_id = target_track;
+            }
+            q.resolve_overlaps(ids);
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 16. trim_clip ----
+    if (name == "trim_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const std::string cid = c.id;
+        const auto ids = p.unlocked_ids(p.linked_ids({cid}));
+        const auto start_opt = opt_num(args, "start");
+        const auto end_opt = opt_num(args, "end");
+        const bool ripple = args.value("ripple", false);
+        if (ripple) {
+            if (!start_opt.has_value() && !end_opt.has_value()) {
+                throw ToolError("Give start and/or end for ripple trim.");
+            }
+            bool any_changed = false;
+            if (start_opt.has_value()) {
+                if (active.ripple_trim_head(cid, *start_opt)) any_changed = true;
+            }
+            if (end_opt.has_value()) {
+                if (active.ripple_trim_tail(cid, *end_opt)) any_changed = true;
+            }
+            if (any_changed && !draft) meta.live_project_mutated = true;
+            return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+        }
+
+        double ns = c.start;
+        double ne = c.end();
+        if (start_opt) {
+            const double earliest = c.plays_source() ? (c.start - c.source_start / std::max(0.05, c.speed)) : 0.0;
+            ns = p.snap_frame(std::max(std::max(0.0, earliest), *start_opt));
+        }
+        if (end_opt) {
+            double latest = 1e12;
+            if (c.plays_source() && c.asset_id.has_value()) {
+                if (const auto* a = p.find_asset(*c.asset_id)) {
+                    latest = c.start + std::max(0.0, a->duration - c.source_start) / std::max(0.05, c.speed);
+                }
+            }
+            ne = p.snap_frame(std::min(latest, *end_opt));
+        }
+        if (ne - ns < 1.0 / std::max(1.0, p.fps)) throw ToolError("That would leave the clip with no length.");
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                if (std::abs(ns - clip.start) > 1e-6) clip.trim_head_to(ns);
+                if (std::abs(ne - clip.end()) > 1e-6) clip.trim_tail_to(ne);
+            }
+            q.resolve_overlaps(ids);
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 17. split_clip ----
+    if (name == "split_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const double at = p.snap_frame(req_num(args, "at"));
+        if (at <= c.start + 0.5 / std::max(1.0, p.fps) || at >= c.end() - 0.5 / std::max(1.0, p.fps)) {
+            throw ToolError("Split time isn't inside the clip.");
+        }
+        const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
+        const auto created = active.split_at(at, ids);
+        if (!created.empty() && !draft) meta.live_project_mutated = true;
+        return json_content({{"left", clips_json_by_ids({ids.begin(), ids.end()})}, {"right", clips_json_by_ids(created)}});
+    }
+
+    // ---- 18. delete_clips ----
+    if (name == "delete_clips") {
+        if (!args.contains("clip_ids") || !args["clip_ids"].is_array()) throw ToolError("clip_ids array is required.");
+        std::set<std::string> seed;
+        for (const auto& cj : args["clip_ids"]) {
+            if (!cj.is_string()) continue;
+            const std::string qu = to_upper(cj.get<std::string>());
+            const Clip* found = nullptr;
+            for (const auto& c : p.clips) if (to_upper(c.id) == qu) { found = &c; break; }
+            if (!found) throw ToolError("No clip with id " + cj.get<std::string>() + ".");
+            seed.insert(found->id);
+        }
+        const auto all = p.unlocked_ids(p.linked_ids(seed));
+        if (all.empty()) throw ToolError("Nothing to delete (locked tracks?).");
+        const bool ripple = args.value("ripple", false);
+        if (active.remove_clips(all, ripple) && !draft) meta.live_project_mutated = true;
+        return text_content("Deleted " + std::to_string(all.size()) + " clip" + (all.size() == 1 ? "." : "s."));
+    }
+
+    // ---- 19. set_speed ----
+    if (name == "set_speed") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.plays_source()) throw ToolError("Only video and sound clips have a speed.");
+        const double speed = std::clamp(req_num(args, "speed"), 0.05, 100.0);
+        const std::optional<bool> preserve_pitch =
+            (args.contains("preserve_pitch") && args["preserve_pitch"].is_boolean())
+                ? std::optional<bool>(args["preserve_pitch"].get<bool>())
+                : std::nullopt;
+        const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                const double old_end = clip.end();
+                const double src_len = clip.source_length();
+                clip.ramp.reset();
+                clip.speed = speed;
+                if (preserve_pitch.has_value()) clip.preserve_pitch = *preserve_pitch;
+                clip.duration = std::max(1.0 / std::max(1.0, q.fps), src_len / speed);
+                const double delta = clip.end() - old_end;
+                for (auto& other : q.clips) {
+                    if (!ids.count(other.id) && other.track_id == clip.track_id && other.start >= old_end - 1e-3) {
+                        other.start = std::max(0.0, other.start + delta);
+                    }
+                }
+            }
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 20. set_speed_ramp ----
+    if (name == "set_speed_ramp") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.plays_source()) throw ToolError("Only video and sound clips have a speed.");
+        const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
+        if (args.value("remove", false)) {
+            mutate([&](Project& q) {
+                for (auto& clip : q.clips) {
+                    if (!ids.count(clip.id)) continue;
+                    const double src_len = clip.source_length();
+                    clip.ramp.reset();
+                    clip.duration = std::max(1.0 / std::max(1.0, q.fps), src_len / std::max(0.05, clip.speed));
+                }
+            });
+            return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+        }
+        auto speed_opt = opt_num(args, "speed");
+        if (!speed_opt.has_value()) throw ToolError("speed is needed (or remove: true).");
+        const double speed = std::clamp(*speed_opt, 0.05, 100.0);
+        const double s0 = c.source_start;
+        const double L = std::max(1e-6, c.source_length());
+        const double s1 = s0 + L;
+        const double ease = std::max(0.04, opt_num(args, "ease").value_or(0.4));
+        const double around = std::clamp(opt_num(args, "around").value_or(1.0), 0.05, 100.0);
+        auto from_v = opt_num(args, "from");
+        auto to_v = opt_num(args, "to");
+        if (!from_v.has_value() && !to_v.has_value()) {
+            throw ToolError("Give from and/or to (seconds in the file); for constant speed use set_speed.");
+        }
+        const double in_to = from_v.has_value() ? std::clamp(*from_v, s0, s1) : s0;
+        const double in_from = from_v.has_value() ? std::max(s0, in_to - ease) : s0;
+        const double out_from = to_v.has_value() ? std::clamp(*to_v, in_to, s1) : s1;
+        const double out_to = to_v.has_value() ? std::min(s1, out_from + ease) : s1;
+        SpeedRamp ramp{in_from, in_to, out_from, out_to, around, around};
+
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!ids.count(clip.id)) continue;
+                const double old_end = clip.end();
+                const double src_end = clip.source_start + clip.source_length();
+                clip.speed = speed;
+                clip.ramp = ramp;
+                clip.duration = std::max(1.0 / std::max(1.0, q.fps), ramp.span(clip.source_start, src_end, speed));
+                const double delta = clip.end() - old_end;
+                for (auto& other : q.clips) {
+                    if (!ids.count(other.id) && other.track_id == clip.track_id && other.start >= old_end - 1e-3) {
+                        other.start = std::max(0.0, other.start + delta);
+                    }
+                }
+            }
+        });
+        return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+    }
+
+    // ---- 25. add_track ----
+    if (name == "add_track") {
+        const bool is_audio = (args.value("kind", "video") == "audio");
+        const TrackKind tk = is_audio ? TrackKind::Audio : TrackKind::Video;
+        mutate([&](Project& q) {
+            if (tk == TrackKind::Video) q.video_tracks.push_back(Track::make(TrackKind::Video));
+            else q.audio_tracks.push_back(Track::make(TrackKind::Audio));
+        });
+        const size_t cnt = is_audio ? active.project().audio_tracks.size() : active.project().video_tracks.size();
+        return text_content(std::string("Added ") + (is_audio ? "A" : "V") + std::to_string(cnt) + ".");
+    }
+
+    // ---- 26. set_track ----
+    if (name == "set_track") {
+        const std::string tn = to_upper(trim_str(args.value("track", "")));
+        if (tn.size() < 2 || (tn[0] != 'V' && tn[0] != 'A')) throw ToolError("track is needed (V1, A1...).");
+        const bool is_v = (tn[0] == 'V');
+        int idx = 0;
+        try { idx = std::stoi(tn.substr(1)); } catch (...) { idx = 0; }
+        const size_t cnt = is_v ? p.video_tracks.size() : p.audio_tracks.size();
+        if (idx < 1 || idx > static_cast<int>(cnt)) throw ToolError("There's no " + tn + ".");
+
+        const bool has_any = args.contains("hidden") || args.contains("muted") || args.contains("solo")
+                          || args.contains("locked") || args.contains("gain_db")
+                          || args.contains("duck_under") || args.contains("duck_db");
+        if (!has_any) throw ToolError("Give hidden, muted, solo, locked, gain_db, duck_under or duck_db.");
+
+        // Pre-validate duck_under target if provided.
+        std::optional<std::optional<std::string>> next_duck_under;
+        if (args.contains("duck_under")) {
+            if (is_v) throw ToolError("duck_under only applies to audio tracks.");
+            if (args["duck_under"].is_null()) {
+                next_duck_under = std::optional<std::string>{std::nullopt};
+            } else if (args["duck_under"].is_string()) {
+                const std::string du = to_upper(trim_str(args["duck_under"].get<std::string>()));
+                if (du.empty() || du == "NONE" || du == "OFF") {
+                    next_duck_under = std::optional<std::string>{std::nullopt};
+                } else {
+                    if (du.size() < 2 || du[0] != 'A') throw ToolError("duck_under must be an audio track name like A1, or \"none\".");
+                    int didx = 0;
+                    try { didx = std::stoi(du.substr(1)); } catch (...) { didx = 0; }
+                    if (didx < 1 || didx > static_cast<int>(p.audio_tracks.size())) throw ToolError("There's no " + du + ".");
+                    if (didx == idx) throw ToolError("A track cannot duck under itself.");
+                    next_duck_under = std::optional<std::string>{p.audio_tracks[static_cast<size_t>(didx - 1)].id};
+                }
+            }
+        }
+
+        mutate([&](Project& q) {
+            Track& tr = is_v ? q.video_tracks[static_cast<size_t>(idx - 1)] : q.audio_tracks[static_cast<size_t>(idx - 1)];
+            if (args.contains("hidden") && args["hidden"].is_boolean()) tr.hidden = args["hidden"].get<bool>();
+            if (args.contains("muted") && args["muted"].is_boolean()) tr.muted = args["muted"].get<bool>();
+            if (args.contains("solo") && args["solo"].is_boolean()) tr.solo = args["solo"].get<bool>();
+            if (args.contains("locked") && args["locked"].is_boolean()) tr.locked = args["locked"].get<bool>();
+            if (auto g = opt_num(args, "gain_db")) tr.gain_db = std::clamp(*g, -60.0, 12.0);
+            if (next_duck_under.has_value()) tr.duck_under = *next_duck_under;
+            if (auto ddb = opt_num(args, "duck_db")) tr.duck_db = std::clamp(*ddb, -40.0, 0.0);
+        });
+        const Project& cur = active.project();
+        const Track& tr = is_v ? cur.video_tracks[static_cast<size_t>(idx - 1)]
+                               : cur.audio_tracks[static_cast<size_t>(idx - 1)];
+        nlohmann::json out = {
+            {"track", tn}, {"hidden", tr.hidden}, {"muted", tr.muted},
+            {"solo", tr.solo}, {"locked", tr.locked}, {"gain_db", round3(tr.gain_db)}
+        };
+        if (!is_v && tr.duck_under.has_value()) {
+            out["duck_under"] = cur.track_name(*tr.duck_under);
+            out["duck_db"] = round3(tr.duck_db);
+        }
+        return json_content(out);
+    }
+
+    // ---- 27. set_sequence ----
+    if (name == "set_sequence") {
+        std::optional<std::pair<int, int>> sz;
+        if (args.contains("width") && args.contains("height") && args["width"].is_number() && args["height"].is_number()) {
+            const int w = args["width"].get<int>();
+            const int h = args["height"].get<int>();
+            if (w < 16 || h < 16 || w > 8192 || h > 8192) throw ToolError("Width and height are 16..8192.");
+            sz = {w, h};
+        }
+        auto fps = opt_num(args, "fps");
+        std::optional<bool> hdr;
+        if (args.contains("hdr") && args["hdr"].is_boolean()) hdr = args["hdr"].get<bool>();
+        mutate([&](Project& q) {
+            if (sz) { q.width = sz->first; q.height = sz->second; }
+            if (fps) q.fps = standard_fps(*fps);
+            if (hdr) q.hdr = *hdr ? std::optional<bool>(true) : std::nullopt;
+            q.settings_locked = true;
+        });
+        const Project& cur = active.project();
+        return json_content({{"width", cur.width}, {"height", cur.height}, {"fps", cur.fps}, {"hdr", cur.hdr.value_or(false)}});
+    }
+
+    // ---- 35. set_marker ----
+    if (name == "set_marker") {
+        static const std::set<std::string> kTints = {"white", "yellow", "green", "blue", "purple", "red"};
+        std::optional<std::string> tint;
+        if (args.contains("color") && args["color"].is_string()) {
+            const std::string col = args["color"].get<std::string>();
+            if (!kTints.count(col)) throw ToolError("color is white, yellow, green, blue, purple or red.");
+            tint = col;
+        }
+        auto t_opt = opt_num(args, "time");
+        std::optional<std::string> label;
+        if (args.contains("name") && args["name"].is_string()) label = args["name"].get<std::string>();
+
+        std::string mid;
+        if (args.contains("marker_id") && args["marker_id"].is_string()) {
+            const std::string qu = to_upper(args["marker_id"].get<std::string>());
+            bool exists = false;
+            if (p.markers.has_value()) {
+                for (const auto& m : *p.markers) if (to_upper(m.id) == qu) { mid = m.id; exists = true; break; }
+            }
+            if (!exists) throw ToolError("No marker " + args["marker_id"].get<std::string>() + ".");
+            mutate([&](Project& q) {
+                if (!q.markers.has_value()) return;
+                for (auto& m : *q.markers) {
+                    if (m.id == mid) {
+                        if (t_opt) m.time = q.snap_frame(std::max(0.0, *t_opt));
+                        if (label) m.name = *label;
+                        if (tint) m.tint = *tint;
+                    }
+                }
+            });
+        } else {
+            if (!t_opt.has_value()) throw ToolError("time is needed for a new marker.");
+            mid = generate_uuid();
+            const size_t next_idx = (p.markers.has_value() ? p.markers->size() : 0) + 1;
+            Marker m;
+            m.id = mid;
+            m.time = p.snap_frame(std::max(0.0, *t_opt));
+            m.name = label.value_or("Marker " + std::to_string(next_idx));
+            m.tint = tint.value_or("yellow");
+            mutate([&](Project& q) {
+                if (!q.markers.has_value()) q.markers = std::vector<Marker>{};
+                q.markers->push_back(m);
+            });
+        }
+        for (const auto& m : active.project().markers.value_or(std::vector<Marker>{})) {
+            if (m.id == mid) {
+                return json_content({{"id", m.id}, {"time", round3(m.time)}, {"name", m.name}, {"color", m.tint}});
+            }
+        }
+        throw ToolError("The marker didn't stick.");
+    }
+
+    // ---- 36. delete_markers ----
+    if (name == "delete_markers") {
+        std::set<std::string> ids;
+        if (args.value("all", false)) {
+            if (p.markers.has_value()) for (const auto& m : *p.markers) ids.insert(m.id);
+        } else if (args.contains("marker_ids") && args["marker_ids"].is_array()) {
+            for (const auto& x : args["marker_ids"]) if (x.is_string()) ids.insert(to_upper(x.get<std::string>()));
+        }
+        if (ids.empty()) throw ToolError("Give marker_ids, or all: true.");
+        mutate([&](Project& q) {
+            if (!q.markers.has_value()) return;
+            auto& ms = *q.markers;
+            ms.erase(std::remove_if(ms.begin(), ms.end(), [&](const Marker& m) {
+                return ids.count(m.id) || ids.count(to_upper(m.id));
+            }), ms.end());
+            if (ms.empty()) q.markers.reset();
+        });
+        const size_t left = active.project().markers.has_value() ? active.project().markers->size() : 0;
+        return text_content(std::to_string(left) + " marker" + (left == 1 ? "" : "s") + " left.");
+    }
+
+    // ---- 37. set_in_out ----
+    if (name == "set_in_out") {
+        if (args.value("clear", false)) {
+            mutate([](Project& q) { q.in_point.reset(); q.out_point.reset(); });
+            return text_content("No in/out range.");
+        }
+        auto in_v = opt_num(args, "in");
+        auto out_v = opt_num(args, "out");
+        if (!in_v && !out_v) throw ToolError("Give in and/or out, or clear: true.");
+        if (in_v && out_v && *out_v <= *in_v) throw ToolError("out has to be after in.");
+        mutate([&](Project& q) {
+            if (in_v) {
+                q.in_point = q.snap_frame(std::max(0.0, *in_v));
+                if (q.out_point.has_value() && *q.out_point <= *q.in_point) q.out_point.reset();
+            }
+            if (out_v) {
+                q.out_point = q.snap_frame(std::max(0.0, *out_v));
+                if (q.in_point.has_value() && *q.in_point >= *q.out_point) q.in_point.reset();
+            }
+        });
+        const auto& cur = active.project();
+        return json_content({
+            {"in", cur.in_point.has_value() ? nlohmann::json(round3(*cur.in_point)) : nlohmann::json(nullptr)},
+            {"out", cur.out_point.has_value() ? nlohmann::json(round3(*cur.out_point)) : nlohmann::json(nullptr)}
+        });
+    }
+
+    // ---- 41. freeze_frame ----
+    if (name == "freeze_frame") {
+        const auto& c = find_clip_arg(args, p);
+        if (c.kind != ClipKind::Video || c.is_freeze()) throw ToolError("Freeze frames are made from a video clip.");
+        const double t = p.snap_frame(opt_num(args, "at").value_or(c.start + c.duration * 0.5));
+        if (t <= c.start || t >= c.end()) throw ToolError("at has to be inside the clip.");
+        const double hold = std::max(1.0 / std::max(1.0, p.fps), opt_num(args, "seconds").value_or(2.0));
+        double src_t = c.source_time_at(t);
+        if (c.is_reversed() && c.asset_id.has_value()) {
+            if (const auto* a = p.find_asset(*c.asset_id)) src_t = std::max(0.0, a->duration - src_t - 0.001);
+        }
+        const std::string cid = c.id;
+        const std::string freeze_id = generate_uuid();
+        mutate([&](Project& q) {
+            const auto group = q.linked_ids({cid});
+            std::set<std::string> tracks;
+            std::vector<Clip> right_pieces;
+            std::unordered_map<std::string, std::string> new_links;
+            for (auto& clip : q.clips) {
+                if (!group.count(clip.id)) continue;
+                tracks.insert(clip.track_id);
+                if (t > clip.start + 1e-4 && t < clip.end() - 1e-4) {
+                    Clip r = clip;
+                    r.id = generate_uuid();
+                    if (clip.link_id.has_value()) {
+                        auto& nl = new_links[*clip.link_id];
+                        if (nl.empty()) nl = generate_uuid();
+                        r.link_id = nl;
+                    }
+                    r.trim_head_to(t);
+                    r.transition_in.reset();
+                    clip.trim_tail_to(t);
+                    right_pieces.push_back(std::move(r));
+                }
+            }
+            for (auto& r : right_pieces) q.clips.push_back(std::move(r));
+
+            std::set<std::string> shifting;
+            for (const auto& clip : q.clips) {
+                if (tracks.count(clip.track_id) && clip.start >= t - 1e-5) shifting.insert(clip.id);
+            }
+            shifting = q.unlocked_ids(q.linked_ids(shifting));
+            for (auto& clip : q.clips) {
+                if (shifting.count(clip.id)) clip.start += hold;
+            }
+            const auto* orig = q.find_clip(cid);
+            Clip f;
+            f.id = freeze_id;
+            f.track_id = orig ? orig->track_id : q.video_tracks[0].id;
+            f.kind = ClipKind::Video;
+            f.asset_id = orig ? orig->asset_id : std::nullopt;
+            f.start = t;
+            f.duration = hold;
+            f.source_start = src_t;
+            f.freeze = true;
+            if (orig) {
+                f.grade = orig->grade;
+                f.transform = orig->transform;
+            }
+            q.clips.push_back(std::move(f));
+            shifting.insert(freeze_id);
+            q.resolve_overlaps(shifting);
+        });
+        return json_content(clips_json_by_ids({freeze_id}));
+    }
+
+    // ---- 42. reverse_clip ----
+    if (name == "reverse_clip") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.plays_source()) throw ToolError("Only video and sound from a file can be reversed.");
+        const auto group = p.unlocked_ids(p.linked_ids({c.id}));
+        const bool backwards = !c.is_reversed();
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) {
+                if (!group.count(clip.id) || !clip.plays_source() || !clip.asset_id.has_value()) continue;
+                if (const auto* a = q.find_asset(*clip.asset_id)) {
+                    clip.source_start = std::max(0.0, a->duration - (clip.source_start + clip.source_length()));
+                    if (clip.ramp.has_value()) clip.ramp = clip.ramp->mirrored(a->duration);
+                    if (backwards) clip.reversed = true; else clip.reversed.reset();
+                }
+            }
+        });
+        return json_content(clips_json_by_ids({group.begin(), group.end()}));
+    }
+
+    // ---- 43. detach_audio ----
+    if (name == "detach_audio") {
+        const auto& c = find_clip_arg(args, p);
+        if (!c.link_id.has_value()) throw ToolError("That clip isn't linked to anything.");
+        const auto group = p.linked_ids({c.id});
+        mutate([&](Project& q) {
+            for (auto& clip : q.clips) if (group.count(clip.id)) clip.link_id.reset();
+        });
+        return json_content(clips_json_by_ids({group.begin(), group.end()}));
+    }
+
+    // ---- 44. duplicate_clip ----
+    if (name == "duplicate_clip") {
+        const auto& c = find_clip_arg(args, p);
+        const auto group = p.linked_ids({c.id});
+        double t0 = c.start;
+        double tend = c.end();
+        for (const auto& clip : p.clips) {
+            if (group.count(clip.id)) {
+                t0 = std::min(t0, clip.start);
+                tend = std::max(tend, clip.end());
+            }
+        }
+        const double at = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(tend)));
+        std::vector<std::string> copy_ids;
+        mutate([&](Project& q) {
+            std::unordered_map<std::string, std::string> new_links;
+            std::vector<Clip> copies;
+            std::set<std::string> keeping;
+            for (const auto& orig : q.clips) {
+                if (!group.count(orig.id)) continue;
+                Clip n = orig;
+                n.id = generate_uuid();
+                if (n.link_id.has_value()) {
+                    auto& nl = new_links[*n.link_id];
+                    if (nl.empty()) nl = generate_uuid();
+                    n.link_id = nl;
+                }
+                n.start = q.snap_frame(at + (orig.start - t0));
+                copy_ids.push_back(n.id);
+                keeping.insert(n.id);
+                copies.push_back(std::move(n));
+            }
+            for (auto& cp : copies) q.clips.push_back(std::move(cp));
+            q.resolve_overlaps(keeping);
+        });
+        return json_content(clips_json_by_ids(copy_ids));
+    }
+
+    // ---- 49. delete_track ----
+    if (name == "delete_track") {
+        const std::string tn = to_upper(trim_str(args.value("track", "")));
+        if (tn.size() < 2 || (tn[0] != 'V' && tn[0] != 'A')) throw ToolError("track is needed (V2, A2...).");
+        const bool is_v = (tn[0] == 'V');
+        int idx = 0;
+        try { idx = std::stoi(tn.substr(1)); } catch (...) { idx = 0; }
+        const auto& list = is_v ? p.video_tracks : p.audio_tracks;
+        if (idx < 1 || idx > static_cast<int>(list.size())) throw ToolError("There's no " + tn + ".");
+        if (list.size() <= 1) throw ToolError("Cannot delete the last remaining " + std::string(is_v ? "video" : "audio") + " track.");
+        const Track& target = list[static_cast<size_t>(idx - 1)];
+        if (target.locked) throw ToolError(tn + " is locked.");
+
+        const bool force = args.value("force", false);
+        size_t clips_on_track = 0;
+        for (const auto& c : p.clips) if (c.track_id == target.id) ++clips_on_track;
+        if (clips_on_track > 0 && !force) {
+            throw ToolError(tn + " still has " + std::to_string(clips_on_track) + " clip(s); pass force: true to delete them too.");
+        }
+        const std::string tid = target.id;
+        mutate([&](Project& q) {
+            q.clips.erase(std::remove_if(q.clips.begin(), q.clips.end(), [&](const Clip& c) {
+                return c.track_id == tid;
+            }), q.clips.end());
+            if (is_v) {
+                q.video_tracks.erase(q.video_tracks.begin() + (idx - 1));
+            } else {
+                q.audio_tracks.erase(q.audio_tracks.begin() + (idx - 1));
+                for (auto& at : q.audio_tracks) {
+                    if (at.duck_under.has_value() && *at.duck_under == tid) at.duck_under.reset();
+                }
+            }
+        });
+        return json_content({{"deleted_track", tn}, {"removed_clips", clips_on_track}});
+    }
+
+    // ---- 50. close_gaps ----
+    if (name == "close_gaps") {
+        bool any_closed = false;
+        nlohmann::json affected = nlohmann::json::array();
+        if (args.contains("track") && args["track"].is_string() && !trim_str(args["track"].get<std::string>()).empty()) {
+            const std::string tn = to_upper(trim_str(args["track"].get<std::string>()));
+            const TrackKind tk = (!tn.empty() && tn[0] == 'A') ? TrackKind::Audio : TrackKind::Video;
+            const std::string tid = resolve_track_id(tn, p, tk);
+            if (active.close_all_gaps(tid)) {
+                any_closed = true;
+                affected.push_back(tn);
+            }
+        } else {
+            std::vector<std::pair<std::string, std::string>> to_close;
+            for (size_t i = 0; i < p.video_tracks.size(); ++i) {
+                if (!p.video_tracks[i].locked) to_close.emplace_back("V" + std::to_string(i + 1), p.video_tracks[i].id);
+            }
+            for (size_t i = 0; i < p.audio_tracks.size(); ++i) {
+                if (!p.audio_tracks[i].locked) to_close.emplace_back("A" + std::to_string(i + 1), p.audio_tracks[i].id);
+            }
+            for (const auto& [label, tid] : to_close) {
+                if (active.close_all_gaps(tid)) {
+                    any_closed = true;
+                    affected.push_back(label);
+                }
+            }
+        }
+        if (any_closed && !draft) meta.live_project_mutated = true;
+        return json_content({
+            {"closed_any", any_closed},
+            {"tracks_compacted", affected},
+            {"duration", round3(active.project().duration())}
+        });
+    }
+
+    // ---- 61. copy_attributes ----
+    if (name == "copy_attributes") {
+        if (!args.contains("source_clip_id") || !args["source_clip_id"].is_string()) {
+            throw ToolError("source_clip_id is required.");
+        }
+        if (!args.contains("target_clip_ids") || !args["target_clip_ids"].is_array() || args["target_clip_ids"].empty()) {
+            throw ToolError("target_clip_ids array is required.");
+        }
+
+        const std::string src_q = to_upper(args["source_clip_id"].get<std::string>());
+        const Clip* src_ptr = nullptr;
+        for (const auto& c : p.clips) {
+            if (to_upper(c.id) == src_q) { src_ptr = &c; break; }
+        }
+        if (!src_ptr) throw ToolError("No source clip with id " + args["source_clip_id"].get<std::string>() + ".");
+        const Clip src = *src_ptr;
+
+        std::set<std::string> attr_set;
+        if (args.contains("attributes") && args["attributes"].is_array() && !args["attributes"].empty()) {
+            for (const auto& a : args["attributes"]) {
+                if (!a.is_string()) continue;
+                const std::string v = to_lower(trim_str(a.get<std::string>()));
+                if (v != "grade" && v != "effects" && v != "transform" && v != "audio") {
+                    throw ToolError("attributes values must be grade, effects, transform or audio.");
+                }
+                attr_set.insert(v);
+            }
+        } else {
+            attr_set = {"grade", "effects", "transform", "audio"};
+        }
+
+        std::vector<std::string> target_raw;
+        for (const auto& t : args["target_clip_ids"]) {
+            if (t.is_string()) target_raw.push_back(t.get<std::string>());
+        }
+
+        std::vector<std::string> updated_ids;
+        std::vector<std::string> skipped_ids;
+        mutate([&](Project& q) {
+            std::set<std::string> seen;
+            for (const auto& raw_tid : target_raw) {
+                const std::string tqu = to_upper(raw_tid);
+                Clip* dst = nullptr;
+                for (auto& c : q.clips) {
+                    if (to_upper(c.id) == tqu) { dst = &c; break; }
+                }
+                if (!dst || !seen.insert(dst->id).second) {
+                    skipped_ids.push_back(raw_tid);
+                    continue;
+                }
+                if (dst->id == src.id || q.is_track_locked(dst->track_id)) {
+                    skipped_ids.push_back(dst->id);
+                    continue;
+                }
+
+                bool applied_any = false;
+                if (attr_set.count("grade") &&
+                    (dst->kind == ClipKind::Video || dst->kind == ClipKind::Image) &&
+                    (src.kind == ClipKind::Video || src.kind == ClipKind::Image)) {
+                    dst->grade = src.grade;
+                    applied_any = true;
+                }
+                if (attr_set.count("effects") && dst->is_transformable() && src.is_transformable()) {
+                    dst->hue_saturation = src.hue_saturation;
+                    dst->levels = src.levels;
+                    dst->mask = src.mask;
+                    dst->green_screen = src.green_screen;
+                    dst->drop_shadow = src.drop_shadow;
+                    applied_any = true;
+                }
+                if (attr_set.count("transform") && dst->is_transformable() && src.is_transformable()) {
+                    dst->transform = src.transform;
+                    applied_any = true;
+                }
+                if (attr_set.count("audio")) {
+                    const bool dst_has_audio = (dst->kind == ClipKind::Audio || dst->kind == ClipKind::Video);
+                    const bool src_has_audio = (src.kind == ClipKind::Audio || src.kind == ClipKind::Video);
+                    if (dst_has_audio && src_has_audio) {
+                        dst->gain_db = src.gain_db;
+                        dst->fade_in = src.fade_in;
+                        dst->fade_out = src.fade_out;
+                        dst->fade_in_curve = src.fade_in_curve;
+                        dst->fade_out_curve = src.fade_out_curve;
+                        dst->voice_isolation = src.voice_isolation;
+                        dst->clamp_fades();
+                        applied_any = true;
+                    }
+                }
+                if (applied_any) updated_ids.push_back(dst->id);
+                else skipped_ids.push_back(dst->id);
+            }
+        });
+
+        nlohmann::json attrs_j = nlohmann::json::array();
+        for (const auto& a : attr_set) attrs_j.push_back(a);
+        return json_content({
+            {"source_clip_id", src.id},
+            {"attributes", attrs_j},
+            {"updated_ids", updated_ids},
+            {"skipped_ids", skipped_ids},
+            {"updated_count", updated_ids.size()}
+        });
+    }
+
+    return std::nullopt;
+}
+
+} // namespace openeditroom

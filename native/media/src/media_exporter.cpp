@@ -177,28 +177,48 @@ bool write_packets(AVFormatContext* fmt, AVCodecContext* ctx, AVStream* st, AVPa
 
 enum class RenderLayerScope { All, VisualOnly, OverlayOnly };
 
+struct PreparedTrackClips {
+    const Track* track = nullptr;
+    std::vector<const Clip*> clips;
+};
+
+std::vector<PreparedTrackClips> prepare_video_tracks(const Project& project) {
+    std::vector<PreparedTrackClips> out;
+    out.reserve(project.video_tracks.size());
+    for (const auto& track : project.video_tracks) {
+        if (track.hidden) continue;
+        PreparedTrackClips pt;
+        pt.track = &track;
+        for (const auto& c : project.clips) {
+            if (c.track_id == track.id && c.kind != ClipKind::Audio) {
+                pt.clips.push_back(&c);
+            }
+        }
+        std::sort(pt.clips.begin(), pt.clips.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+        out.push_back(std::move(pt));
+    }
+    return out;
+}
+
+struct FramePinStorage {
+    std::vector<std::shared_ptr<const VideoFrameRGBA>> decoded_frames;
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> text_buffers;
+};
+
 void build_project_layers(
     const Project& project,
+    const std::vector<PreparedTrackClips>& prepared_tracks,
     double time_sec,
     uint32_t out_width,
     uint32_t out_height,
     DecoderPool& decoder_pool,
     RenderLayerScope scope,
-    std::vector<VideoFrameRGBA>& decoded_storage,
+    FramePinStorage& pin_storage,
     std::vector<CompositeLayer>& layers
 ) {
-    // Video tracks are ordered bottom-to-top (index 0 = V1).
-    for (const auto& track : project.video_tracks) {
-        if (track.hidden) continue;
-
-        // Collect clips on this track sorted by start to evaluate transitions.
-        std::vector<const Clip*> tclips;
-        for (const auto& c : project.clips) {
-            if (c.track_id == track.id && c.kind != ClipKind::Audio) {
-                tclips.push_back(&c);
-            }
-        }
-        std::sort(tclips.begin(), tclips.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+    // Video tracks are ordered bottom-to-top (index 0 = V1), clips pre-sorted by start.
+    for (const auto& pt : prepared_tracks) {
+        const auto& tclips = pt.clips;
 
         for (size_t i = 0; i < tclips.size(); ++i) {
             const Clip& c = *tclips[i];
@@ -319,18 +339,16 @@ void build_project_layers(
                 layers.push_back(std::move(layer));
             } else if (c.kind == ClipKind::Text) {
                 if (!c.text.text.empty()) {
-                    VideoFrameRGBA text_frame;
-                    text_frame.width = out_width;
-                    text_frame.height = out_height;
-                    text_frame.rgba = render_text_layer_rgba(c.text, out_width, out_height);
-                    decoded_storage.push_back(std::move(text_frame));
-                    const auto& stored = decoded_storage.back();
-                    layer.is_solid = false;
-                    layer.has_alpha = true;
-                    layer.src_width = stored.width;
-                    layer.src_height = stored.height;
-                    layer.src_rgba = stored.rgba.data();
-                    layers.push_back(std::move(layer));
+                    auto buf = render_text_layer_rgba_shared(c.text, out_width, out_height);
+                    if (buf && !buf->empty()) {
+                        layer.is_solid = false;
+                        layer.has_alpha = true;
+                        layer.src_width = out_width;
+                        layer.src_height = out_height;
+                        layer.src_rgba = buf->data();
+                        pin_storage.text_buffers.push_back(std::move(buf));
+                        layers.push_back(std::move(layer));
+                    }
                 }
             } else if ((c.kind == ClipKind::Video || c.kind == ClipKind::Image) && c.asset_id.has_value()) {
                 const MediaAsset* asset = project.find_asset(*c.asset_id);
@@ -343,15 +361,14 @@ void build_project_layers(
                         src_t = std::clamp(asset->duration - src_t, 0.0, asset->duration);
                     }
                 }
-                VideoFrameRGBA frame;
-                if (decoder_pool.decode_frame(path, src_t, std::max(out_width, out_height), frame)) {
-                    decoded_storage.push_back(std::move(frame));
-                    const auto& stored = decoded_storage.back();
+                std::shared_ptr<const VideoFrameRGBA> frame;
+                if (decoder_pool.decode_frame_shared(path, src_t, std::max(out_width, out_height), frame) && frame) {
                     layer.is_solid = false;
                     layer.has_alpha = (c.kind == ClipKind::Image);
-                    layer.src_width = stored.width;
-                    layer.src_height = stored.height;
-                    layer.src_rgba = stored.rgba.data();
+                    layer.src_width = frame->width;
+                    layer.src_height = frame->height;
+                    layer.src_rgba = frame->rgba.data();
+                    pin_storage.decoded_frames.push_back(std::move(frame));
                     layers.push_back(std::move(layer));
                 }
             }
@@ -362,25 +379,24 @@ void build_project_layers(
     if (scope != RenderLayerScope::VisualOnly && project.captions.has_value() && !project.captions->hidden) {
         const std::string cap_text = resolve_caption_text_at(project, time_sec);
         if (!cap_text.empty()) {
-            VideoFrameRGBA cap_frame;
-            cap_frame.width = out_width;
-            cap_frame.height = out_height;
-            cap_frame.rgba = render_caption_layer_rgba(cap_text, project.captions->style, out_width, out_height);
-            decoded_storage.push_back(std::move(cap_frame));
-            const auto& stored = decoded_storage.back();
-            CompositeLayer cap_layer;
-            cap_layer.is_solid = false;
-            cap_layer.has_alpha = true;
-            cap_layer.src_width = stored.width;
-            cap_layer.src_height = stored.height;
-            cap_layer.src_rgba = stored.rgba.data();
-            layers.push_back(std::move(cap_layer));
+            auto buf = render_caption_layer_rgba_shared(cap_text, project.captions->style, out_width, out_height);
+            if (buf && !buf->empty()) {
+                CompositeLayer cap_layer;
+                cap_layer.is_solid = false;
+                cap_layer.has_alpha = true;
+                cap_layer.src_width = out_width;
+                cap_layer.src_height = out_height;
+                cap_layer.src_rgba = buf->data();
+                pin_storage.text_buffers.push_back(std::move(buf));
+                layers.push_back(std::move(cap_layer));
+            }
         }
     }
 }
 
-std::vector<uint8_t> render_project_frame_scoped(
+std::vector<uint8_t> render_project_frame_prepared(
     const Project& project,
+    const std::vector<PreparedTrackClips>& prepared_tracks,
     double time_sec,
     uint32_t out_width,
     uint32_t out_height,
@@ -391,19 +407,10 @@ std::vector<uint8_t> render_project_frame_scoped(
     out_width = even_dim(out_width);
     out_height = even_dim(out_height);
 
-    // Hold decoded frames alive until gpu.compose_frame() finishes.
-    std::vector<VideoFrameRGBA> decoded_storage;
+    // Pin immutable shared_ptr frame & text buffers alive until gpu.compose_frame() finishes (zero copies).
+    FramePinStorage pin_storage;
     std::vector<CompositeLayer> layers;
-    build_project_layers(project, time_sec, out_width, out_height, decoder_pool, scope, decoded_storage, layers);
-
-    // Re-bind pointers safely (vector reallocation protection if decoded_storage grew).
-    size_t media_idx = 0;
-    for (auto& l : layers) {
-        if (!l.is_solid && media_idx < decoded_storage.size()) {
-            l.src_rgba = decoded_storage[media_idx].rgba.data();
-            ++media_idx;
-        }
-    }
+    build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope, pin_storage, layers);
 
     return gpu.compose_frame(layers, out_width, out_height);
 }
@@ -418,7 +425,8 @@ std::vector<uint8_t> render_project_frame(
     DecoderPool& decoder_pool,
     WgpuCompositor& gpu
 ) {
-    return render_project_frame_scoped(project, time_sec, out_width, out_height, decoder_pool, gpu, RenderLayerScope::All);
+    const auto prepared = prepare_video_tracks(project);
+    return render_project_frame_prepared(project, prepared, time_sec, out_width, out_height, decoder_pool, gpu, RenderLayerScope::All);
 }
 
 ExportResult export_project(
@@ -665,6 +673,11 @@ ExportResult export_project(
         }
     }
 
+    const auto prepared_tracks = prepare_video_tracks(project);
+    SwsContext* rsws = nullptr;
+    uint32_t rsws_cw = 0, rsws_ch = 0;
+    std::vector<uint8_t> cropped;
+
     for (uint64_t fi = 0; fi < total_frames; ++fi) {
         const double t = t_start + static_cast<double>(fi) / fps;
         std::vector<uint8_t> rgba;
@@ -673,8 +686,8 @@ ExportResult export_project(
             // then scale to (out_w, out_h). Text titles & captions are separated out so narrow vertical/square exports never clip letters.
             const uint32_t rw = proj_w;
             const uint32_t rh = proj_h;
-            const auto full = render_project_frame_scoped(
-                project, t, rw, rh, pool, gpu,
+            const auto full = render_project_frame_prepared(
+                project, prepared_tracks, t, rw, rh, pool, gpu,
                 has_text_or_captions ? RenderLayerScope::VisualOnly : RenderLayerScope::All
             );
             uint32_t crop_w = rw;
@@ -689,7 +702,7 @@ ExportResult export_project(
             const uint32_t x0 = static_cast<uint32_t>(std::llround((rw - crop_w) * fx));
             const uint32_t y0 = static_cast<uint32_t>(std::llround((rh - crop_h) * fy));
 
-            std::vector<uint8_t> cropped(static_cast<size_t>(crop_w) * crop_h * 4);
+            cropped.resize(static_cast<size_t>(crop_w) * crop_h * 4);
             for (uint32_t y = 0; y < crop_h; ++y) {
                 std::memcpy(
                     cropped.data() + static_cast<size_t>(y) * crop_w * 4,
@@ -698,30 +711,34 @@ ExportResult export_project(
                 );
             }
             if (crop_w == out_w && crop_h == out_h) {
-                rgba = std::move(cropped);
+                rgba = cropped;
             } else if (options.upscale_fsr1 && (out_w > crop_w || out_h > crop_h)) {
                 rgba = gpu.upscale_fsr1(cropped, crop_w, crop_h, out_w, out_h, 0.25f);
             } else {
                 rgba.resize(static_cast<size_t>(out_w) * out_h * 4);
-                SwsContext* rsws = sws_getContext(
-                    static_cast<int>(crop_w), static_cast<int>(crop_h), AV_PIX_FMT_RGBA,
-                    static_cast<int>(out_w), static_cast<int>(out_h), AV_PIX_FMT_RGBA,
-                    SWS_BICUBIC, nullptr, nullptr, nullptr
-                );
+                if (!rsws || rsws_cw != crop_w || rsws_ch != crop_h) {
+                    if (rsws) sws_freeContext(rsws);
+                    rsws = sws_getContext(
+                        static_cast<int>(crop_w), static_cast<int>(crop_h), AV_PIX_FMT_RGBA,
+                        static_cast<int>(out_w), static_cast<int>(out_h), AV_PIX_FMT_RGBA,
+                        SWS_BICUBIC, nullptr, nullptr, nullptr
+                    );
+                    rsws_cw = crop_w;
+                    rsws_ch = crop_h;
+                }
                 if (rsws) {
                     const uint8_t* sp[4] = {cropped.data(), nullptr, nullptr, nullptr};
                     int ss[4] = {static_cast<int>(crop_w * 4), 0, 0, 0};
                     uint8_t* dp[4] = {rgba.data(), nullptr, nullptr, nullptr};
                     int ds[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
                     sws_scale(rsws, sp, ss, 0, static_cast<int>(crop_h), dp, ds);
-                    sws_freeContext(rsws);
                 }
             }
 
             // Pass 2: Rasterize active Text titles & CaptionTrack natively at target (out_w, out_h)
             // with 88% safe-area auto-wrap/shrink and GPU alpha-composite onto the reframed canvas.
             if (has_text_or_captions) {
-                std::vector<VideoFrameRGBA> ov_storage;
+                FramePinStorage ov_pins;
                 std::vector<CompositeLayer> ov_layers;
                 CompositeLayer base_layer;
                 base_layer.is_solid = false;
@@ -731,24 +748,16 @@ ExportResult export_project(
                 base_layer.src_rgba = rgba.data();
                 ov_layers.push_back(base_layer);
 
-                build_project_layers(project, t, out_w, out_h, pool, RenderLayerScope::OverlayOnly, ov_storage, ov_layers);
+                build_project_layers(project, prepared_tracks, t, out_w, out_h, pool, RenderLayerScope::OverlayOnly, ov_pins, ov_layers);
                 if (ov_layers.size() > 1) {
-                    ov_layers[0].src_rgba = rgba.data();
-                    size_t storage_idx = 0;
-                    for (size_t li = 1; li < ov_layers.size(); ++li) {
-                        if (!ov_layers[li].is_solid && storage_idx < ov_storage.size()) {
-                            ov_layers[li].src_rgba = ov_storage[storage_idx].rgba.data();
-                            ++storage_idx;
-                        }
-                    }
                     rgba = gpu.compose_frame(ov_layers, out_w, out_h);
                 }
             }
         } else if (needs_upscale) {
-            const auto base = render_project_frame(project, t, proj_w, proj_h, pool, gpu);
+            const auto base = render_project_frame_prepared(project, prepared_tracks, t, proj_w, proj_h, pool, gpu, RenderLayerScope::All);
             rgba = gpu.upscale_fsr1(base, proj_w, proj_h, out_w, out_h, 0.25f);
         } else {
-            rgba = render_project_frame(project, t, out_w, out_h, pool, gpu);
+            rgba = render_project_frame_prepared(project, prepared_tracks, t, out_w, out_h, pool, gpu, RenderLayerScope::All);
         }
         av_frame_make_writable(vframe);
         const uint8_t* src_planes[4] = {rgba.data(), nullptr, nullptr, nullptr};
@@ -763,6 +772,7 @@ ExportResult export_project(
             options.on_progress(static_cast<double>(fi + 1) / total_frames * (actx ? 0.9 : 1.0), "Encoding video (" + chosen_enc + ")");
         }
     }
+    if (rsws) sws_freeContext(rsws);
     avcodec_send_frame(vctx, nullptr);
     write_packets(fmt, vctx, vst, pkt);
 

@@ -1,6 +1,6 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, session } from 'electron'
 import { randomUUID } from 'crypto'
-import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
+import { existsSync, promises as fsp, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { extname, join, resolve } from 'path'
 import {
   connectAgentClient,
@@ -123,6 +123,16 @@ function createWindow(): BrowserWindow {
     }
   })
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  mainWindow.webContents.on('will-navigate', (ev, targetUrl) => {
+    const devUrl = process.env['ELECTRON_RENDERER_URL']?.replace('://localhost:', '://127.0.0.1:')
+    const allowedDev = devUrl && targetUrl.startsWith(devUrl)
+    const allowedFile = targetUrl.startsWith('file://')
+    if (!allowedDev && !allowedFile) {
+      ev.preventDefault()
+    }
+  })
+
   if (process.env['ELECTRON_RENDERER_URL']) {
     const devUrl = process.env['ELECTRON_RENDERER_URL'].replace('://localhost:', '://127.0.0.1:')
     console.log('[OpenEditroom] loading dev URL:', devUrl)
@@ -208,7 +218,11 @@ app.whenReady().then(() => {
     if (!addon) return null
     const thumb = addon.renderThumbnail(filePath, timeSec, maxEdge)
     if (!thumb) return null
-    return { width: thumb.width, height: thumb.height, rgba: new Uint8Array(thumb.rgba) }
+    return {
+      width: thumb.width,
+      height: thumb.height,
+      rgba: new Uint8Array(thumb.rgba.buffer, thumb.rgba.byteOffset, thumb.rgba.byteLength)
+    }
   })
 
   ipcMain.handle('media:thumbnail-jpeg', async (_ev, filePath: string, timeSec: number, maxEdge: number) => {
@@ -231,11 +245,18 @@ app.whenReady().then(() => {
     return addon.setProjectJson(roomJson, title, filePath)
   })
 
-  ipcMain.handle('project:render-frame', (_ev, timeSec: number, width: number, height: number) => {
+  ipcMain.handle('project:render-frame', async (_ev, timeSec: number, width: number, height: number) => {
     const addon = getNativeAddon()
     if (!addon) return null
-    const frame = addon.renderFrame(timeSec, width, height)
-    return { width: frame.width, height: frame.height, rgba: new Uint8Array(frame.rgba) }
+    const frame = addon.renderFrameAsync
+      ? await addon.renderFrameAsync(timeSec, width, height)
+      : addon.renderFrame(timeSec, width, height)
+    if (!frame || !frame.rgba) return null
+    return {
+      width: frame.width,
+      height: frame.height,
+      rgba: new Uint8Array(frame.rgba.buffer, frame.rgba.byteOffset, frame.rgba.byteLength)
+    }
   })
 
   ipcMain.handle('audio:control', (_ev, cmd: string, ...args: unknown[]) => {
@@ -280,17 +301,21 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('project:save-silent', async (_ev, filePath: string, roomJson: string) => {
-    if (!filePath || typeof filePath !== 'string') {
-      return { ok: false, error: 'Missing filePath' }
+    if (!filePath || typeof filePath !== 'string' || typeof roomJson !== 'string') {
+      return { ok: false, error: 'Missing filePath or invalid project content' }
+    }
+    const ext = extname(filePath).toLowerCase()
+    if (ext !== '.room' && ext !== '.cutplay') {
+      return { ok: false, error: 'Silent save only allows .room or .cutplay files' }
     }
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
     try {
-      writeFileSync(tmpPath, roomJson, 'utf-8')
-      renameSync(tmpPath, filePath)
+      await fsp.writeFile(tmpPath, roomJson, 'utf-8')
+      await fsp.rename(tmpPath, filePath)
       return { ok: true, savedAt: Date.now() }
     } catch (err) {
       try {
-        if (existsSync(tmpPath)) unlinkSync(tmpPath)
+        await fsp.unlink(tmpPath)
       } catch {
         // ignore cleanup error
       }
@@ -341,7 +366,9 @@ app.whenReady().then(() => {
       if (typeof opts.targetLufs === 'number') nativeOpts.targetLufs = opts.targetLufs
       if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
       if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
-      return addon.exportProject(roomJson, nativeOpts)
+      return addon.exportProjectAsync
+        ? await addon.exportProjectAsync(roomJson, nativeOpts)
+        : addon.exportProject(roomJson, nativeOpts)
     }
   )
 
@@ -414,7 +441,7 @@ app.whenReady().then(() => {
     }
   })
 
-  ipcMain.handle('ai:auto-edit', () => {
+  ipcMain.handle('ai:auto-edit', async () => {
     const addon = getNativeAddon()
     if (!addon) return { ok: false, error: 'Native addon not loaded' }
     const worker = 'Auto Edit'
@@ -431,7 +458,7 @@ app.whenReady().then(() => {
       color,
       activity: 'Analyzing footage & beats...'
     })
-    const res = addon.autoEdit()
+    const res = addon.autoEditAsync ? await addon.autoEditAsync() : addon.autoEdit()
     if (!res.ok) {
       sendStage({ state: 'idle', worker, color })
       return res
@@ -595,7 +622,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'ai:remove-silences',
-    (
+    async (
       _ev,
       opts: {
         clipId?: string
@@ -617,9 +644,12 @@ app.whenReady().then(() => {
       if (opts?.clipId) payload.clip_id = opts.clipId
       if (opts?.track) payload.track = opts.track
 
-      if (addon.removeSilences) {
+      if (addon.removeSilencesAsync || addon.removeSilences) {
         try {
-          const raw = addon.removeSilences(JSON.stringify(payload))
+          const payloadStr = JSON.stringify(payload)
+          const raw = addon.removeSilencesAsync
+            ? await addon.removeSilencesAsync(payloadStr)
+            : addon.removeSilences!(payloadStr)
           const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>
           const report =
             typeof obj.reportJson === 'string'
@@ -738,7 +768,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'project:health-check',
-    (
+    async (
       _ev,
       roomJson: string,
       opts?: {
@@ -756,9 +786,12 @@ app.whenReady().then(() => {
         check_loudness: Boolean(opts?.check_loudness)
       }
 
-      if (addon?.runProjectHealthCheck) {
+      if (addon?.runProjectHealthCheckAsync || addon?.runProjectHealthCheck) {
         try {
-          const raw = addon.runProjectHealthCheck(roomJson, JSON.stringify(payload))
+          const payloadStr = JSON.stringify(payload)
+          const raw = addon.runProjectHealthCheckAsync
+            ? await addon.runProjectHealthCheckAsync(roomJson, payloadStr)
+            : addon.runProjectHealthCheck!(roomJson, payloadStr)
           const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>
           const report =
             typeof obj.reportJson === 'string'
@@ -845,7 +878,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'ai:transcribe-media',
-    (
+    async (
       _ev,
       roomJson: string,
       opts?: {
@@ -873,9 +906,12 @@ app.whenReady().then(() => {
         maxCharsPerLine: opts?.maxCharsPerLine ?? 36,
         replaceExisting: opts?.replaceExisting ?? true
       }
-      if (addon?.transcribeMedia) {
+      if (addon?.transcribeMediaAsync || addon?.transcribeMedia) {
         try {
-          return addon.transcribeMedia(roomJson, JSON.stringify(merged))
+          const mergedStr = JSON.stringify(merged)
+          return addon.transcribeMediaAsync
+            ? await addon.transcribeMediaAsync(roomJson, mergedStr)
+            : addon.transcribeMedia!(roomJson, mergedStr)
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) }
         }
@@ -965,43 +1001,59 @@ app.whenReady().then(() => {
     loadCaseTemplate(caseId, mode)
   )
 
+  if (!process.env['ELECTRON_RENDERER_URL']) {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      const csp =
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'"
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [csp]
+        }
+      })
+    })
+  }
+
   mainWin = createWindow()
   mainWin.on('closed', () => {
     mainWin = null
   })
 
-  // Pre-warm native addon, configure built-in samples path, and start local 127.0.0.1:47920/mcp Streamable HTTP Server.
-  const addon = getNativeAddon()
-  if (addon?.setSamplesDir) {
-    const sampleCandidates = [
-      resolve(app.getAppPath(), '..', '..', 'samples', 'media'),
-      resolve(app.getAppPath(), '..', '..', '..', '..', 'samples', 'media'),
-      resolve(__dirname, '..', '..', '..', '..', 'samples', 'media'),
-      resolve(process.cwd(), 'samples', 'media'),
-      resolve(process.cwd(), '..', '..', 'samples', 'media'),
-      resolve(process.resourcesPath, 'samples', 'media')
-    ]
-    for (const dir of sampleCandidates) {
-      if (existsSync(dir)) {
-        addon.setSamplesDir(dir)
-        break
+  // Defer native addon GPU shader compilation & MCP startup by one tick via setImmediate
+  // so BrowserWindow shell and renderer HTML start loading immediately.
+  setImmediate(() => {
+    const addon = getNativeAddon()
+    if (addon?.setSamplesDir) {
+      const sampleCandidates = [
+        resolve(app.getAppPath(), '..', '..', 'samples', 'media'),
+        resolve(app.getAppPath(), '..', '..', '..', '..', 'samples', 'media'),
+        resolve(__dirname, '..', '..', '..', '..', 'samples', 'media'),
+        resolve(process.cwd(), 'samples', 'media'),
+        resolve(process.cwd(), '..', '..', 'samples', 'media'),
+        resolve(process.resourcesPath, 'samples', 'media')
+      ]
+      for (const dir of sampleCandidates) {
+        if (existsSync(dir)) {
+          addon.setSamplesDir(dir)
+          break
+        }
       }
     }
-  }
-  mcpServer = new DesktopMcpServer(
-    magicCallbacks.onProjectMutated,
-    magicCallbacks.onPlaybackChanged,
-    (status: McpServerStatus) => {
-      if (mainWin && !mainWin.isDestroyed()) {
-        mainWin.webContents.send('mcp:status-changed', status)
-      }
-    },
-    magicCallbacks.onUiStatePatched,
-    magicCallbacks.onProjectMetaChanged,
-    magicCallbacks.onSwarmEvent,
-    magicCallbacks.onMagicStage
-  )
-  mcpServer.start()
+    mcpServer = new DesktopMcpServer(
+      magicCallbacks.onProjectMutated,
+      magicCallbacks.onPlaybackChanged,
+      (status: McpServerStatus) => {
+        if (mainWin && !mainWin.isDestroyed()) {
+          mainWin.webContents.send('mcp:status-changed', status)
+        }
+      },
+      magicCallbacks.onUiStatePatched,
+      magicCallbacks.onProjectMetaChanged,
+      magicCallbacks.onSwarmEvent,
+      magicCallbacks.onMagicStage
+    )
+    mcpServer.start()
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) mainWin = createWindow()

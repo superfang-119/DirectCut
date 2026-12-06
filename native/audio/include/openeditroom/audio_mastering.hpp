@@ -1,10 +1,11 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace openeditroom {
@@ -52,6 +53,8 @@ public:
 
 private:
     static constexpr size_t kAhead = 240; // 5ms @ 48kHz
+    static constexpr size_t kWindowRingCap = 512; // power of 2 (> kAhead + 2)
+    static constexpr size_t kWindowRingMask = kWindowRingCap - 1;
 
     void step(float l, float r, float& out_l, float& out_r);
 
@@ -62,7 +65,9 @@ private:
     std::vector<float> delay_r_;
     size_t delay_head_ = 0;
 
-    std::deque<std::pair<int64_t, float>> window_;
+    std::array<std::pair<int64_t, float>, kWindowRingCap> window_ring_{};
+    size_t win_head_ = 0;
+    size_t win_tail_ = 0;
     int64_t frame_index_ = 0;
 
     std::vector<double> held_;

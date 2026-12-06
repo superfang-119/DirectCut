@@ -12,6 +12,7 @@ interface TimelineCanvasProps {
   stripMode: boolean
   snapOn: boolean
   stickyOn: boolean
+  isPlaying?: boolean
   themeKey: string
   pps: number
   onPpsChange: (nextPps: number) => void
@@ -75,7 +76,36 @@ interface DropGhost {
   trackId: string
 }
 
-export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasProps>(({
+interface ThemePalette {
+  bg: string
+  lane: string
+  stroke: string
+  textDim: string
+  textFaint: string
+  accent: string
+  clipVideo: string
+  clipAudio: string
+  clipText: string
+  clipStroke: string
+}
+
+function readThemePalette(): ThemePalette {
+  const cs = getComputedStyle(document.documentElement)
+  return {
+    bg: cs.getPropertyValue('--bg').trim() || '#0a0a0a',
+    lane: cs.getPropertyValue('--lane').trim() || '#111111',
+    stroke: cs.getPropertyValue('--stroke').trim() || '#2a2a2a',
+    textDim: cs.getPropertyValue('--text-dim').trim() || '#9a9a96',
+    textFaint: cs.getPropertyValue('--text-faint').trim() || '#666662',
+    accent: cs.getPropertyValue('--accent').trim() || '#ff4a1c',
+    clipVideo: cs.getPropertyValue('--clip-video').trim() || '#1e3a5f',
+    clipAudio: cs.getPropertyValue('--clip-audio').trim() || '#1f4e3d',
+    clipText: cs.getPropertyValue('--clip-text').trim() || '#4b3b6b',
+    clipStroke: cs.getPropertyValue('--clip-stroke').trim() || '#484846'
+  }
+}
+
+const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps>(({
   project,
   thumbs,
   waveforms,
@@ -85,6 +115,7 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
   stripMode,
   snapOn,
   stickyOn,
+  isPlaying = false,
   themeKey,
   pps,
   onPpsChange,
@@ -117,6 +148,11 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
   const fitAnimBaseRef = useRef<{ pps: number; scrollX: number } | null>(null)
   const magicMarksPropRef = useRef<MagicMarks | null>(magicMarks ?? null)
   magicMarksPropRef.current = magicMarks ?? null
+  const isPlayingRef = useRef<boolean>(isPlaying)
+  isPlayingRef.current = isPlaying
+  const requestDynamicFrameRef = useRef<() => void>(() => {})
+  const themePaletteRef = useRef<ThemePalette | null>(null)
+  const paletteKeyRef = useRef<string>('')
 
   const [imgVersion, setImgVersion] = useState(0)
   const [hoverClipId, setHoverClipId] = useState<string | null>(null)
@@ -204,14 +240,21 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
         if (u >= 0.999) {
           fitAnimBaseRef.current = null
         }
+      },
+      invalidateDynamic: () => {
+        requestDynamicFrameRef.current()
       }
     }),
     [onPpsChange]
   )
 
-  // Maintain HTMLImageElement cache for filmstrip thumbnails.
+  // Maintain bounded HTMLImageElement cache for filmstrip thumbnails (prunes removed/replaced assets).
   useEffect(() => {
     const cache = imgCacheRef.current
+    const activeIds = new Set(Object.keys(thumbs))
+    for (const id of Array.from(cache.keys())) {
+      if (!activeIds.has(id)) cache.delete(id)
+    }
     for (const [assetId, url] of Object.entries(thumbs)) {
       const existing = cache.get(assetId)
       if (existing && existing.url === url) continue
@@ -312,23 +355,24 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
       const dpr = window.devicePixelRatio || 1
       const w = wrap.clientWidth
       const h = wrap.clientHeight
-      canvas.width = Math.max(1, Math.floor(w * dpr))
-      canvas.height = Math.max(1, Math.floor(h * dpr))
+      const tw = Math.max(1, Math.floor(w * dpr))
+      const th = Math.max(1, Math.floor(h * dpr))
+      if (canvas.width !== tw || canvas.height !== th) {
+        canvas.width = tw
+        canvas.height = th
+      }
       const ctx = canvas.getContext('2d')
       if (!ctx) return
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
-      const cs = getComputedStyle(document.documentElement)
-      const bg = cs.getPropertyValue('--bg').trim()
-      const lane = cs.getPropertyValue('--lane').trim()
-      const stroke = cs.getPropertyValue('--stroke').trim()
-      const textDim = cs.getPropertyValue('--text-dim').trim()
-      const textFaint = cs.getPropertyValue('--text-faint').trim()
-      const accent = cs.getPropertyValue('--accent').trim() || '#ff4a1c'
-      const clipVideo = cs.getPropertyValue('--clip-video').trim()
-      const clipAudio = cs.getPropertyValue('--clip-audio').trim()
-      const clipText = cs.getPropertyValue('--clip-text').trim()
-      const clipStroke = cs.getPropertyValue('--clip-stroke').trim()
+      const domTheme = typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') ?? '' : ''
+      const palKey = `${themeKey}:${domTheme}`
+      if (!themePaletteRef.current || paletteKeyRef.current !== palKey) {
+        paletteKeyRef.current = palKey
+        themePaletteRef.current = readThemePalette()
+      }
+      const pal = themePaletteRef.current
+      const { bg, lane, stroke, textDim, textFaint, accent, clipVideo, clipAudio, clipText, clipStroke } = pal
 
       ctx.fillStyle = bg
       ctx.fillRect(0, 0, w, h)
@@ -625,15 +669,23 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
     }
 
     drawStatic()
+    requestDynamicFrameRef.current()
     const obs = new ResizeObserver(drawStatic)
     if (wrapRef.current) obs.observe(wrapRef.current)
     return () => obs.disconnect()
   }, [project, waveforms, selectedClipId, selectedClipIds, hoverClipId, stripMode, themeKey, pps, scrollX, imgVersion])
 
-  // Dynamic 60Hz overlay: playhead, skim/blade line, snap indicator, Marquee box, Fade tooltip, Media Drop ghost.
+  // Demand-driven dynamic overlay: 0Hz idle, 60Hz while playing, dragging, or running MagicShow marks.
   useEffect(() => {
     let raf = 0
+
+    const scheduleDynamic = (): void => {
+      if (raf !== 0) return
+      raf = requestAnimationFrame(renderDynamic)
+    }
+
     const renderDynamic = (): void => {
+      raf = 0
       const wrap = wrapRef.current
       const canvas = dynamicCanvasRef.current
       if (wrap && canvas) {
@@ -650,7 +702,7 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
         if (ctx) {
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
           ctx.clearRect(0, 0, w, h)
-          const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#ff4a1c'
+          const accent = themePaletteRef.current?.accent || '#ff4a1c'
 
           // Marquee multi-select rectangle
           const drag = dragRef.current
@@ -906,11 +958,22 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
           }
         }
       }
-      raf = requestAnimationFrame(renderDynamic)
+      const hasActiveMarks = Boolean(magicMarksRef?.current ?? magicMarksPropRef.current)
+      if (isPlayingRef.current || dragRef.current !== null || hasActiveMarks) {
+        scheduleDynamic()
+      }
     }
-    raf = requestAnimationFrame(renderDynamic)
-    return () => cancelAnimationFrame(raf)
-  }, [playheadRef, pps, scrollX, tool, project, themeKey, magicMarksRef])
+
+    requestDynamicFrameRef.current = scheduleDynamic
+    scheduleDynamic()
+    const obs = new ResizeObserver(scheduleDynamic)
+    if (wrapRef.current) obs.observe(wrapRef.current)
+    return () => {
+      requestDynamicFrameRef.current = () => {}
+      obs.disconnect()
+      if (raf !== 0) cancelAnimationFrame(raf)
+    }
+  }, [playheadRef, pps, scrollX, tool, project, themeKey, isPlaying, magicMarksRef])
 
   const handleMouseDown = (e: React.MouseEvent): void => {
     if (e.button !== 0) return
@@ -1042,6 +1105,7 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
     skimXRef.current = x
+    requestDynamicFrameRef.current()
 
     const d = dragRef.current
     if (!d) {
@@ -1182,6 +1246,7 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
     }
     dragRef.current = null
     snapLineXRef.current = null
+    requestDynamicFrameRef.current()
   }
 
   // Cursor-anchored Ctrl/Alt/Meta + Wheel zoom & horizontal scroll
@@ -1257,11 +1322,13 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
       trackRow: resolved.row,
       trackId: resolved.trackId
     }
+    requestDynamicFrameRef.current()
   }
 
   const handleDragLeave = (): void => {
     dropGhostRef.current = null
     snapLineXRef.current = null
+    requestDynamicFrameRef.current()
   }
 
   const handleDrop = (e: React.DragEvent): void => {
@@ -1283,6 +1350,7 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
     dropGhostRef.current = null
     snapLineXRef.current = null
     draggingAssetRef.current = null
+    requestDynamicFrameRef.current()
     onDropAssetAt(assetId, startSec, trackId)
   }
 
@@ -1293,7 +1361,10 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
       ref={wrapRef}
       className="timeline-canvas-wrap"
       style={{ cursor: cursorStyle, minHeight: contentMinHeight }}
-      onMouseDown={handleMouseDown}
+      onMouseDown={(e) => {
+        handleMouseDown(e)
+        requestDynamicFrameRef.current()
+      }}
       onContextMenu={handleContextMenu}
       onMouseMove={handleMouseMove}
       onMouseUp={endDrag}
@@ -1313,4 +1384,6 @@ export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasPro
   )
 })
 
-TimelineCanvas.displayName = 'TimelineCanvas'
+TimelineCanvasInner.displayName = 'TimelineCanvas'
+
+export const TimelineCanvas = React.memo(TimelineCanvasInner)

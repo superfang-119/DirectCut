@@ -89,32 +89,41 @@ public:
     bool using_hw() const;
     double duration() const;
 
-    /// Decodes the closest video frame at or before target_sec; uses sequential reading when advancing forward.
+    /// Decodes the closest video frame at or before target_sec; uses sequential reading & GOP reverse cache.
     bool decode_at(double target_sec, VideoFrameRGBA& out_frame);
+
+    /// Zero-copy variant returning an immutable shared_ptr to the decoded RGBA frame.
+    bool decode_at_shared(double target_sec, std::shared_ptr<const VideoFrameRGBA>& out_frame);
+
+    /// Current GOP reverse-cache bytes held by this stream (diagnostic / selftest).
+    size_t cached_bytes() const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-/// Pool of up to N persistent VideoDecoderStreams per active project (bounded LRU to avoid GPU session exhaustion).
+/// Pool of up to N persistent VideoDecoderStreams per active project (bounded LRU, fine-grained per-stream lock).
 class DecoderPool {
 public:
     explicit DecoderPool(size_t max_streams = 8);
     ~DecoderPool();
 
     bool decode_frame(const std::string& file_path, double target_sec, uint32_t max_long_edge, VideoFrameRGBA& out);
+    bool decode_frame_shared(const std::string& file_path, double target_sec, uint32_t max_long_edge, std::shared_ptr<const VideoFrameRGBA>& out);
     void clear();
 
 private:
     size_t max_streams_;
     std::mutex mu_;
-    struct Entry {
+    struct StreamSlot {
         std::string key;
         uint64_t last_used = 0;
+        std::mutex stream_mu;
         std::unique_ptr<VideoDecoderStream> stream;
+        bool opened = false;
     };
-    std::vector<Entry> entries_;
+    std::vector<std::shared_ptr<StreamSlot>> entries_;
     uint64_t tick_ = 0;
 };
 

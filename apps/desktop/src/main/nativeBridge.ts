@@ -118,9 +118,11 @@ interface CoreAddonModule {
   analyzeMediaAsync?: (filePath: string, kind: string) => Promise<string>
   setProjectJson: (roomJson: string, title?: string, filePath?: string) => boolean
   renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
+  renderFrameAsync?: (timeSec: number, width: number, height: number) => Promise<NativeRenderedFrame>
   renderThumbnail: (filePath: string, timeSec: number, maxEdge: number) => NativeRenderedFrame | null
   audioControl: (cmd: string, ...args: unknown[]) => NativeAudioSnapshot
   exportProject: (roomJson: string, options: Record<string, unknown>) => NativeExportResult
+  exportProjectAsync?: (roomJson: string, options: Record<string, unknown>) => Promise<NativeExportResult>
   exportFcpxml: (roomJson: string, title: string, outputPath: string) => NativeFcpxmlResult
   computeFrameHistogram64: (timeSec: number) => Float32Array
   getBuiltInLooks: () => string[]
@@ -130,6 +132,7 @@ interface CoreAddonModule {
   setSamplesDir?: (dir: string) => boolean
   analyzeMedia: (filePath: string, kind: string) => string
   autoEdit: () => NativeAutoEditResult
+  autoEditAsync?: () => Promise<NativeAutoEditResult>
   searchMedia: (shows: string, said: string) => string
   planMagicFastPath?: (prompt: string, playheadSec: number, selectedClipId: string) => string
   openDraft?: () => string
@@ -139,10 +142,12 @@ interface CoreAddonModule {
   describeSwarmEvent?: (clientName: string, toolName: string, argsJson: string) => string
   // v1.1.0 & v1.2.0 Surpass APIs
   removeSilences?: (optsJson: string) => unknown
+  removeSilencesAsync?: (optsJson: string) => Promise<unknown>
   computeVideoScopes?: (timeSec: number) => unknown
   importCaptionsFile?: (roomJson: string, filePath: string, replace?: boolean) => unknown
   exportCaptionsFile?: (roomJson: string, filePath: string, format?: string) => unknown
   runProjectHealthCheck?: (roomJson: string, optsJson?: string) => unknown
+  runProjectHealthCheckAsync?: (roomJson: string, optsJson?: string) => Promise<unknown>
   transcribeMedia?: (roomJson: string, optsJson?: string) => {
     ok: boolean
     error?: string
@@ -155,6 +160,18 @@ interface CoreAddonModule {
     fullText?: string
     roomJson?: string
   }
+  transcribeMediaAsync?: (roomJson: string, optsJson?: string) => Promise<{
+    ok: boolean
+    error?: string
+    status?: string
+    backend?: string
+    note?: string
+    language?: string
+    wordCount?: number
+    cueCount?: number
+    fullText?: string
+    roomJson?: string
+  }>
   buildMagicShowDiff?: (baseRoomJson: string, finalRoomJson: string) => string
 }
 

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -42,91 +43,147 @@ struct ScrubHeader {
 };
 #pragma pack(pop)
 
-bool encode_rgba_to_jpeg(const VideoFrameRGBA& src, std::vector<uint8_t>& out_jpeg) {
-    const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
-    if (!enc) return false;
+// Reusable MJPEG encoder context across all frames of ScrubCache::build (eliminates per-frame codec open/close).
+struct MjpegEncoderSession {
+    AVCodecContext* ctx = nullptr;
+    AVFrame* yuv = nullptr;
+    SwsContext* sws = nullptr;
+    AVPacket* pkt = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int64_t pts = 0;
 
-    AVCodecContext* ctx = avcodec_alloc_context3(enc);
-    if (!ctx) return false;
-    ctx->width = static_cast<int>(src.width);
-    ctx->height = static_cast<int>(src.height);
-    ctx->time_base = {1, 25};
-    ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;
-    ctx->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
-    ctx->flags |= AV_CODEC_FLAG_QSCALE;
-    ctx->global_quality = FF_QP2LAMBDA * 4; // ~86% visual quality
+    ~MjpegEncoderSession() { reset(); }
 
-    if (avcodec_open2(ctx, enc, nullptr) < 0) {
-        avcodec_free_context(&ctx);
-        return false;
+    void reset() {
+        if (pkt) { av_packet_free(&pkt); }
+        if (sws) { sws_freeContext(sws); sws = nullptr; }
+        if (yuv) { av_frame_free(&yuv); }
+        if (ctx) { avcodec_free_context(&ctx); }
+        width = 0; height = 0; pts = 0;
     }
 
-    AVFrame* yuv = av_frame_alloc();
-    yuv->format = ctx->pix_fmt;
-    yuv->width = ctx->width;
-    yuv->height = ctx->height;
-    av_frame_get_buffer(yuv, 32);
+    bool ensure(uint32_t w, uint32_t h) {
+        if (ctx && width == w && height == h) return true;
+        reset();
+        const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+        if (!enc) return false;
+        ctx = avcodec_alloc_context3(enc);
+        if (!ctx) return false;
+        ctx->width = static_cast<int>(w);
+        ctx->height = static_cast<int>(h);
+        ctx->time_base = {1, 25};
+        ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;
+        ctx->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+        ctx->flags |= AV_CODEC_FLAG_QSCALE;
+        ctx->global_quality = FF_QP2LAMBDA * 4; // ~86% visual quality
+        if (avcodec_open2(ctx, enc, nullptr) < 0) { reset(); return false; }
 
-    SwsContext* sws = sws_getContext(
-        ctx->width, ctx->height, AV_PIX_FMT_RGBA,
-        ctx->width, ctx->height, ctx->pix_fmt,
-        SWS_BILINEAR, nullptr, nullptr, nullptr
-    );
-    const uint8_t* src_planes[4] = {src.rgba.data(), nullptr, nullptr, nullptr};
-    int src_stride[4] = {ctx->width * 4, 0, 0, 0};
-    sws_scale(sws, src_planes, src_stride, 0, ctx->height, yuv->data, yuv->linesize);
-    yuv->pts = 0;
+        yuv = av_frame_alloc();
+        yuv->format = ctx->pix_fmt;
+        yuv->width = ctx->width;
+        yuv->height = ctx->height;
+        if (av_frame_get_buffer(yuv, 32) < 0) { reset(); return false; }
 
-    AVPacket* pkt = av_packet_alloc();
-    bool ok = false;
-    if (avcodec_send_frame(ctx, yuv) >= 0 && avcodec_receive_packet(ctx, pkt) >= 0) {
-        out_jpeg.assign(pkt->data, pkt->data + pkt->size);
-        ok = true;
-    }
-
-    av_packet_free(&pkt);
-    sws_freeContext(sws);
-    av_frame_free(&yuv);
-    avcodec_free_context(&ctx);
-    return ok;
-}
-
-bool decode_jpeg_to_rgba(const uint8_t* bytes, size_t size, VideoFrameRGBA& out) {
-    const AVCodec* dec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
-    if (!dec) return false;
-    AVCodecContext* ctx = avcodec_alloc_context3(dec);
-    if (!ctx || avcodec_open2(ctx, dec, nullptr) < 0) {
-        if (ctx) avcodec_free_context(&ctx);
-        return false;
-    }
-
-    AVPacket* pkt = av_packet_alloc();
-    pkt->data = const_cast<uint8_t*>(bytes);
-    pkt->size = static_cast<int>(size);
-    AVFrame* f = av_frame_alloc();
-
-    bool ok = false;
-    if (avcodec_send_packet(ctx, pkt) >= 0 && avcodec_receive_frame(ctx, f) >= 0) {
-        out.width = static_cast<uint32_t>(f->width);
-        out.height = static_cast<uint32_t>(f->height);
-        out.rgba.resize(static_cast<size_t>(out.width) * out.height * 4);
-        SwsContext* sws = sws_getContext(
-            f->width, f->height, static_cast<AVPixelFormat>(f->format),
-            f->width, f->height, AV_PIX_FMT_RGBA,
-            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
+        sws = sws_getContext(
+            ctx->width, ctx->height, AV_PIX_FMT_RGBA,
+            ctx->width, ctx->height, ctx->pix_fmt,
+            SWS_BILINEAR, nullptr, nullptr, nullptr
         );
-        uint8_t* dst[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
-        int stride[4] = {f->width * 4, 0, 0, 0};
-        sws_scale(sws, f->data, f->linesize, 0, f->height, dst, stride);
-        sws_freeContext(sws);
-        ok = true;
+        pkt = av_packet_alloc();
+        if (!sws || !pkt) { reset(); return false; }
+        width = w; height = h; pts = 0;
+        return true;
     }
 
-    av_frame_free(&f);
-    av_packet_free(&pkt);
-    avcodec_free_context(&ctx);
-    return ok;
-}
+    bool encode(const VideoFrameRGBA& src, std::vector<uint8_t>& out_jpeg) {
+        if (!ensure(src.width, src.height)) return false;
+        av_frame_make_writable(yuv);
+        const uint8_t* src_planes[4] = {src.rgba.data(), nullptr, nullptr, nullptr};
+        int src_stride[4] = {static_cast<int>(src.width * 4), 0, 0, 0};
+        sws_scale(sws, src_planes, src_stride, 0, static_cast<int>(src.height), yuv->data, yuv->linesize);
+        yuv->pts = pts++;
+
+        av_packet_unref(pkt);
+        if (avcodec_send_frame(ctx, yuv) >= 0 && avcodec_receive_packet(ctx, pkt) >= 0) {
+            out_jpeg.assign(pkt->data, pkt->data + pkt->size);
+            av_packet_unref(pkt);
+            return true;
+        }
+        return false;
+    }
+};
+
+// Reusable MJPEG decoder + SwsContext for sub-millisecond ScrubCache::read_frame_at.
+struct MjpegDecoderSession {
+    AVCodecContext* ctx = nullptr;
+    AVFrame* frame = nullptr;
+    AVPacket* pkt = nullptr;
+    SwsContext* sws = nullptr;
+    int last_w = 0;
+    int last_h = 0;
+    AVPixelFormat last_fmt = AV_PIX_FMT_NONE;
+
+    ~MjpegDecoderSession() { reset(); }
+
+    void reset() {
+        if (sws) { sws_freeContext(sws); sws = nullptr; }
+        if (frame) { av_frame_free(&frame); }
+        if (pkt) { av_packet_free(&pkt); }
+        if (ctx) { avcodec_free_context(&ctx); }
+        last_w = 0; last_h = 0; last_fmt = AV_PIX_FMT_NONE;
+    }
+
+    bool ensure_open() {
+        if (ctx) return true;
+        const AVCodec* dec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
+        if (!dec) return false;
+        ctx = avcodec_alloc_context3(dec);
+        if (!ctx || avcodec_open2(ctx, dec, nullptr) < 0) { reset(); return false; }
+        frame = av_frame_alloc();
+        pkt = av_packet_alloc();
+        if (!frame || !pkt) { reset(); return false; }
+        return true;
+    }
+
+    bool decode(const uint8_t* bytes, size_t size, VideoFrameRGBA& out) {
+        if (!ensure_open()) return false;
+        av_packet_unref(pkt);
+        pkt->data = const_cast<uint8_t*>(bytes);
+        pkt->size = static_cast<int>(size);
+        av_frame_unref(frame);
+
+        if (avcodec_send_packet(ctx, pkt) < 0 || avcodec_receive_frame(ctx, frame) < 0) {
+            pkt->data = nullptr;
+            pkt->size = 0;
+            return false;
+        }
+        pkt->data = nullptr;
+        pkt->size = 0;
+
+        const auto fmt = static_cast<AVPixelFormat>(frame->format);
+        if (!sws || last_w != frame->width || last_h != frame->height || last_fmt != fmt) {
+            if (sws) sws_freeContext(sws);
+            sws = sws_getContext(
+                frame->width, frame->height, fmt,
+                frame->width, frame->height, AV_PIX_FMT_RGBA,
+                SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
+            );
+            last_w = frame->width;
+            last_h = frame->height;
+            last_fmt = fmt;
+        }
+        if (!sws) return false;
+
+        out.width = static_cast<uint32_t>(frame->width);
+        out.height = static_cast<uint32_t>(frame->height);
+        out.rgba.resize(static_cast<size_t>(out.width) * out.height * 4);
+        uint8_t* dst[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
+        int stride[4] = {frame->width * 4, 0, 0, 0};
+        sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst, stride);
+        return true;
+    }
+};
 
 } // namespace
 
@@ -135,6 +192,9 @@ struct ScrubCache::Impl {
     size_t file_size = 0;
     ScrubHeader header{};
     const uint64_t* offsets = nullptr;
+
+    mutable std::mutex dec_mu;
+    mutable MjpegDecoderSession decoder;
 
 #ifdef _WIN32
     HANDLE file_handle = INVALID_HANDLE_VALUE;
@@ -146,6 +206,10 @@ struct ScrubCache::Impl {
     ~Impl() { close(); }
 
     void close() {
+        {
+            std::lock_guard<std::mutex> lk(dec_mu);
+            decoder.reset();
+        }
 #ifdef _WIN32
         if (base) { UnmapViewOfFile(base); base = nullptr; }
         if (map_handle) { CloseHandle(map_handle); map_handle = nullptr; }
@@ -178,16 +242,17 @@ bool ScrubCache::build(
     std::vector<std::vector<uint8_t>> jpegs;
     jpegs.reserve(count);
     uint32_t w = 0, h = 0;
-    VideoFrameRGBA frame;
+    MjpegEncoderSession enc;
 
     for (uint32_t i = 0; i < count; ++i) {
         PlaybackGate::shared().wait_until_idle();
         const double t = static_cast<double>(i) / target_fps;
-        if (!dec.decode_at(t, frame)) break;
-        w = frame.width;
-        h = frame.height;
+        std::shared_ptr<const VideoFrameRGBA> frame;
+        if (!dec.decode_at_shared(t, frame) || !frame) break;
+        w = frame->width;
+        h = frame->height;
         std::vector<uint8_t> jpg;
-        if (!encode_rgba_to_jpeg(frame, jpg)) return false;
+        if (!enc.encode(*frame, jpg)) return false;
         jpegs.push_back(std::move(jpg));
     }
     if (jpegs.empty()) return false;
@@ -287,7 +352,8 @@ bool ScrubCache::read_frame_at(double time_sec, VideoFrameRGBA& out_frame) const
     if (end <= begin || end > impl_->file_size) return false;
     out_frame.pts = static_cast<double>(idx) / impl_->header.fps;
     out_frame.hw_decoded = false;
-    return decode_jpeg_to_rgba(impl_->base + begin, static_cast<size_t>(end - begin), out_frame);
+    std::lock_guard<std::mutex> lk(impl_->dec_mu);
+    return impl_->decoder.decode(impl_->base + begin, static_cast<size_t>(end - begin), out_frame);
 }
 
 } // namespace openeditroom

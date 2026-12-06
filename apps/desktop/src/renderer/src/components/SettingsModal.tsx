@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
   getTranslations,
   LANGUAGE_OPTIONS,
@@ -50,16 +51,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     })
   }, [])
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  const dialogRef = useDialogA11y(true, onClose)
 
   const themeItems: Array<{ id: ThemePreference; label: string }> = [
     { id: 'dark', label: tr.themeDark },
@@ -88,8 +80,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="modal-sheet settings-modal"
         role="dialog"
+        aria-modal="true"
         aria-label={tr.settingsTitle}
         onClick={(e) => e.stopPropagation()}
       >

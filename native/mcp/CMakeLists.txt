@@ -1,6 +1,9 @@
 add_library(openeditroom_mcp STATIC
     src/mcp_schemas.cpp
     src/mcp_engine.cpp
+    src/mcp_tools_timeline.cpp
+    src/mcp_tools_media_ai.cpp
+    src/mcp_tools_effects_export.cpp
     src/mcp_transport.cpp
 )
 

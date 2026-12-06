@@ -34,6 +34,11 @@ namespace {
 using SockType = SOCKET;
 constexpr SockType kInvalidSock = INVALID_SOCKET;
 void close_sock(SockType s) { if (s != INVALID_SOCKET) closesocket(s); }
+void set_sock_timeouts(SockType s, int timeout_ms) {
+    DWORD tv = static_cast<DWORD>(std::max(1000, timeout_ms));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+}
 void ensure_wsa() {
     static const bool ok = []() {
         WSADATA wsa{};
@@ -45,6 +50,13 @@ void ensure_wsa() {
 using SockType = int;
 constexpr SockType kInvalidSock = -1;
 void close_sock(SockType s) { if (s >= 0) close(s); }
+void set_sock_timeouts(SockType s, int timeout_ms) {
+    timeval tv{};
+    tv.tv_sec = std::max(1, timeout_ms / 1000);
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
 void ensure_wsa() {}
 #endif
 
@@ -228,15 +240,22 @@ void McpHttpServer::accept_loop() {
 
 void McpHttpServer::handle_client(intptr_t client_fd) {
     SockType fd = static_cast<SockType>(client_fd);
+    set_sock_timeouts(fd, 15000); // 15s recv/send guard against stalled clients
+    constexpr size_t kMaxHttpBytes = 32u << 20;
     std::string buf;
     buf.reserve(4096);
     char chunk[4096];
     size_t header_end = std::string::npos;
     size_t content_len = 0;
+    bool payload_too_large = false;
 
-    while (buf.size() < (32u << 20)) {
+    while (true) {
         const int n = static_cast<int>(recv(fd, chunk, sizeof(chunk), 0));
         if (n <= 0) break;
+        if (buf.size() + static_cast<size_t>(n) > kMaxHttpBytes) {
+            payload_too_large = true;
+            break;
+        }
         buf.append(chunk, static_cast<size_t>(n));
         if (header_end == std::string::npos) {
             header_end = buf.find("\r\n\r\n");
@@ -251,11 +270,20 @@ void McpHttpServer::handle_client(intptr_t client_fd) {
                         try { content_len = static_cast<size_t>(std::stoul(trim_ws(line.substr(colon + 1)))); } catch (...) {}
                     }
                 }
+                if (header_end + 4 + content_len > kMaxHttpBytes) {
+                    payload_too_large = true;
+                    break;
+                }
             }
         }
         if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
     }
 
+    if (payload_too_large) {
+        send_http(fd, "413 Payload Too Large");
+        close_sock(fd);
+        return;
+    }
     if (header_end == std::string::npos) {
         close_sock(fd);
         return;
@@ -328,6 +356,7 @@ void McpHttpServer::handle_client(intptr_t client_fd) {
         client_name = display_client_name(raw_name);
         if (draft_tok.empty()) {
             std::lock_guard<std::mutex> lk(clients_mu_);
+            if (session_clients_.size() >= 128) session_clients_.erase(session_clients_.begin());
             session_clients_[session] = client_name;
         }
     } else if (!session.empty()) {
@@ -368,6 +397,7 @@ LoopbackHttpResponse loopback_http_request(
 
     SockType s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == kInvalidSock) return res;
+    set_sock_timeouts(s, 30000);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;

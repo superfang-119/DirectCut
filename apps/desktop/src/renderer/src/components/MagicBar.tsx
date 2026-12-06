@@ -5,6 +5,7 @@ import type {
   MagicProviderKind,
   MagicRunResult
 } from '../../../preload/index.d'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import {
@@ -95,6 +96,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   const inputRef = useRef<HTMLInputElement>(null)
   const isComposingRef = useRef(false)
   const activeDraftRef = useRef<string>('')
+  const dialogRef = useDialogA11y(open, onClose, { busy, focusContainer: false })
 
   useEffect(() => {
     if (!open) return
@@ -401,7 +403,14 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   const diff = result?.diff
 
   return (
-    <div className="magic-bar-shell" role="dialog" aria-label="Magic AI Command Bar">
+    <div
+      ref={dialogRef}
+      tabIndex={-1}
+      className="magic-bar-shell"
+      role="dialog"
+      aria-modal="true"
+      aria-label={ex.magicTitle}
+    >
       <div className="magic-bar-header">
         <div className="magic-bar-title">
           <SparkIcon />

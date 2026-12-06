@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import type { AgentClientStatus, McpServerStatus } from '../../../preload/index.d'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 
@@ -17,6 +18,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
   const [cliPath, setCliPath] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
   const [toast, setToast] = useState<string>('')
+  const dialogRef = useDialogA11y(true, onClose, { busy: Boolean(busyId) })
 
   const refresh = useCallback(async () => {
     if (!window.openEditroom) return
@@ -76,13 +78,21 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-sheet mcp-modal" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={() => { if (!busyId) onClose() }}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ex.mcpTitle}
+        className="modal-sheet mcp-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>{ex.mcpTitle}</div>
             <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
-              {ex.mcpSubtitle} ({status?.toolCount ?? 64} MCP)
+              {ex.mcpSubtitle} ({status?.toolCount ?? 65} MCP)
             </div>
           </div>
           <button className="tool-btn" onClick={onClose} title={tr.close}>

@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import type { Project } from '../types/project'
@@ -52,6 +53,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
   const [rangeOnly, setRangeOnly] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
+  const dialogRef = useDialogA11y(true, onClose, { busy: exporting })
 
   const heightPresets = [
     { label: ex.exportSource, h: HEIGHT_VALUES[0] },
@@ -152,7 +154,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
         if (e.target === e.currentTarget && !exporting) onClose()
       }}
     >
-      <div className="modal-sheet export-modal">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ex.exportTitle}
+        className="modal-sheet export-modal"
+      >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
           <span style={{ fontSize: 14, fontWeight: 600 }}>{ex.exportTitle}</span>
           <button className="tool-btn" onClick={onClose} disabled={exporting} title={tr.close}>

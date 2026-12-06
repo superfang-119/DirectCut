@@ -209,6 +209,10 @@ std::vector<uint8_t> encode_rgba_codec(
         ctx->flags |= AV_CODEC_FLAG_QSCALE;
         ctx->global_quality = FF_QP2LAMBDA * std::clamp(quality, 2, 15);
         ctx->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+    } else if (codec_id == AV_CODEC_ID_PNG) {
+        // Fast deflate level 1 with single-threaded immediate frame output (avoids frame-thread pool startup & EAGAIN delay).
+        ctx->compression_level = 1;
+        ctx->thread_count = 1;
     }
 
     if (avcodec_open2(ctx, codec, nullptr) < 0) {
@@ -226,22 +230,45 @@ std::vector<uint8_t> encode_rgba_codec(
         return out;
     }
 
-    SwsContext* sws = sws_getContext(
-        ctx->width, ctx->height, AV_PIX_FMT_RGBA,
-        ctx->width, ctx->height, dst_fmt,
-        SWS_BILINEAR, nullptr, nullptr, nullptr
-    );
-    if (sws) {
-        const uint8_t* src_data[1] = {rgba};
-        const int src_linesize[1] = {static_cast<int>(width * 4)};
-        sws_scale(sws, src_data, src_linesize, 0, ctx->height, frame->data, frame->linesize);
-        sws_freeContext(sws);
+    if (dst_fmt == AV_PIX_FMT_RGBA) {
+        // Direct row copy avoids redundant RGBA -> RGBA sws_getContext + sws_scale overhead.
+        const size_t row_bytes = static_cast<size_t>(width) * 4;
+        if (frame->linesize[0] == static_cast<int>(row_bytes)) {
+            std::memcpy(frame->data[0], rgba, row_bytes * height);
+        } else {
+            for (uint32_t y = 0; y < height; ++y) {
+                std::memcpy(
+                    frame->data[0] + static_cast<size_t>(y) * static_cast<size_t>(frame->linesize[0]),
+                    rgba + static_cast<size_t>(y) * row_bytes,
+                    row_bytes
+                );
+            }
+        }
+    } else {
+        SwsContext* sws = sws_getContext(
+            ctx->width, ctx->height, AV_PIX_FMT_RGBA,
+            ctx->width, ctx->height, dst_fmt,
+            SWS_BILINEAR, nullptr, nullptr, nullptr
+        );
+        if (sws) {
+            const uint8_t* src_data[1] = {rgba};
+            const int src_linesize[1] = {static_cast<int>(width * 4)};
+            sws_scale(sws, src_data, src_linesize, 0, ctx->height, frame->data, frame->linesize);
+            sws_freeContext(sws);
+        }
     }
     frame->pts = 0;
 
     AVPacket* pkt = av_packet_alloc();
-    if (avcodec_send_frame(ctx, frame) >= 0 && avcodec_receive_packet(ctx, pkt) >= 0) {
-        out.assign(pkt->data, pkt->data + pkt->size);
+    if (avcodec_send_frame(ctx, frame) >= 0) {
+        int r = avcodec_receive_packet(ctx, pkt);
+        if (r == AVERROR(EAGAIN)) {
+            avcodec_send_frame(ctx, nullptr);
+            r = avcodec_receive_packet(ctx, pkt);
+        }
+        if (r >= 0) {
+            out.assign(pkt->data, pkt->data + pkt->size);
+        }
     }
 
     av_packet_free(&pkt);

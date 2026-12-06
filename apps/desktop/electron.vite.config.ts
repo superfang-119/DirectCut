@@ -19,6 +19,26 @@ export default defineConfig({
         '@renderer': resolve('src/renderer/src')
       }
     },
-    plugins: [react()]
+    plugins: [react()],
+    build: {
+      minify: 'esbuild',
+      target: 'es2022',
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/react') || id.includes('node_modules/react-dom') || id.includes('node_modules/scheduler')) {
+              return 'vendor-react'
+            }
+            if (id.includes('i18nExtra')) {
+              return 'i18n-extra'
+            }
+            if (id.includes('i18n.ts')) {
+              return 'i18n-core'
+            }
+            return undefined
+          }
+        }
+      }
+    }
   }
 })

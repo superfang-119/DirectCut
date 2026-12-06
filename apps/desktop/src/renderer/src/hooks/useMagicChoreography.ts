@@ -1,0 +1,550 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
+import { getCaseLibraryBridge, pickLocalizedCaseText, type CaseLibraryItem } from '../types/caseLibrary'
+import {
+  agentColor,
+  parseProjectSafe,
+  prefersReducedMotion,
+  synthesizeShowPlanFromProjects,
+  type MagicGhostClip,
+  type MagicMarks,
+  type MagicNotePayload,
+  type MagicShowPlan,
+  type MagicStageEvent,
+  type MagicStageState,
+  type TimelineCanvasHandle
+} from '../types/magicAnim'
+import type { MediaAsset, Project } from '../types/project'
+
+interface UseMagicChoreographyOptions {
+  language: AppLanguage
+  swarmEnabled: boolean
+  projectRef: React.MutableRefObject<Project>
+  playheadRef: React.MutableRefObject<number>
+  localSyncSeqRef: React.MutableRefObject<number>
+  syncedSeqRef: React.MutableRefObject<number>
+  undoStackRef: React.MutableRefObject<Project[]>
+  redoStackRef: React.MutableRefObject<Project[]>
+  timelineRef: React.RefObject<TimelineCanvasHandle | null>
+  setProject: React.Dispatch<React.SetStateAction<Project>>
+  setProjectTitle: (t: string) => void
+  setProjectPath: (p: string) => void
+  setShowCases: (v: boolean) => void
+  setFitSignal: React.Dispatch<React.SetStateAction<number>>
+  setStatusToast: (msg: string) => void
+  selectSingleClip: (id: string | null) => void
+  loadThumbnailsForAssets: (assets: MediaAsset[]) => Promise<void>
+  markDirty: () => void
+  paintPreviewAt: (t: number) => Promise<void>
+  showToast: (msg: string, ms?: number) => void
+}
+
+export function useMagicChoreography({
+  language,
+  swarmEnabled,
+  projectRef,
+  playheadRef,
+  localSyncSeqRef,
+  syncedSeqRef,
+  undoStackRef,
+  redoStackRef,
+  timelineRef,
+  setProject,
+  setProjectTitle,
+  setProjectPath,
+  setShowCases,
+  setFitSignal,
+  setStatusToast,
+  selectSingleClip,
+  loadThumbnailsForAssets,
+  markDirty,
+  paintPreviewAt,
+  showToast
+}: UseMagicChoreographyOptions) {
+  const ex = getExtraTranslations(language)
+
+  const magicMarksRef = useRef<MagicMarks | null>(null)
+  const landedClipIdsRef = useRef<Set<string>>(new Set())
+  const pendingNoteTimerRef = useRef<number | null>(null)
+  const caseAnimTimerRef = useRef<number | null>(null)
+  const lastShowPlanIdRef = useRef<string>('')
+  const pendingFinalProjectRef = useRef<Project | null>(null)
+
+  const [magicStage, setMagicStage] = useState<MagicStageState>('idle')
+  const [magicWorker, setMagicWorker] = useState<string>('Magic AI')
+  const [magicColor, setMagicColor] = useState<string>('#FF5B2E')
+  const [magicActivity, setMagicActivity] = useState<string>('')
+  const [magicFocusAssetId, setMagicFocusAssetId] = useState<string | undefined>(undefined)
+  const [magicGhostClips, setMagicGhostClips] = useState<MagicGhostClip[]>([])
+  const [activeShowPlan, setActiveShowPlan] = useState<MagicShowPlan | null>(null)
+  const [showTriggerSeq, setShowTriggerSeq] = useState(0)
+  const [abortSeq, setAbortSeq] = useState(0)
+  const [magicNote, setMagicNote] = useState<MagicNotePayload | null>(null)
+  const [magicBtnHover, setMagicBtnHover] = useState(false)
+  const [autoEditBusy, setAutoEditBusy] = useState(false)
+  const [caseLoadingId, setCaseLoadingId] = useState<string | null>(null)
+  const [caseLoadingMode, setCaseLoadingMode] = useState<'direct' | 'animated' | null>(null)
+
+  const swarmEnabledRef = useRef(swarmEnabled)
+  swarmEnabledRef.current = swarmEnabled
+  const activeShowPlanRef = useRef<MagicShowPlan | null>(activeShowPlan)
+  activeShowPlanRef.current = activeShowPlan
+  const handleMagicStageEventRef = useRef<(ev: MagicStageEvent) => void>(() => {})
+
+  const clearPendingNoteTimer = useCallback(() => {
+    if (pendingNoteTimerRef.current !== null) {
+      window.clearTimeout(pendingNoteTimerRef.current)
+      pendingNoteTimerRef.current = null
+    }
+  }, [])
+
+  const clearCaseAnimTimer = useCallback(() => {
+    if (caseAnimTimerRef.current !== null) {
+      window.clearTimeout(caseAnimTimerRef.current)
+      caseAnimTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleMagicNote = useCallback(
+    (note: MagicNotePayload, delayMs = 350) => {
+      clearPendingNoteTimer()
+      pendingNoteTimerRef.current = window.setTimeout(() => {
+        pendingNoteTimerRef.current = null
+        setMagicNote(note)
+      }, delayMs)
+    },
+    [clearPendingNoteTimer]
+  )
+
+  const applyShowFinalProject = useCallback(
+    (nextProj: Project, resetPlayhead = false) => {
+      // CRITICAL: C++ engine already holds this committed state; keep syncedSeqRef aligned without incrementing localSyncSeqRef.
+      syncedSeqRef.current = localSyncSeqRef.current
+      setProject((prev) => {
+        undoStackRef.current.push(prev)
+        if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+        redoStackRef.current = []
+        return nextProj
+      })
+      markDirty()
+      if (resetPlayhead) {
+        playheadRef.current = 0
+        timelineRef.current?.invalidateDynamic()
+      }
+      void paintPreviewAt(playheadRef.current)
+    },
+    [localSyncSeqRef, markDirty, paintPreviewAt, playheadRef, redoStackRef, setProject, syncedSeqRef, timelineRef, undoStackRef]
+  )
+
+  const triggerShowPlan = useCallback(
+    (plan: MagicShowPlan, pendingFinalProj?: Project | null) => {
+      if (plan.id && lastShowPlanIdRef.current === plan.id) {
+        if (pendingFinalProj) pendingFinalProjectRef.current = pendingFinalProj
+        return
+      }
+      if (plan.id) lastShowPlanIdRef.current = plan.id
+      clearPendingNoteTimer()
+      setMagicNote(null)
+      const worker = plan.agent || plan.worker || 'Magic AI'
+      const color = plan.color || agentColor(worker)
+      setMagicWorker(worker)
+      setMagicColor(color)
+      setMagicActivity(plan.summary || ex.magicStatusEditing)
+      setMagicStage('editing')
+      if (plan.ghostClips && plan.ghostClips.length > 0) {
+        setMagicGhostClips(plan.ghostClips)
+      }
+      landedClipIdsRef.current.clear()
+      pendingFinalProjectRef.current = pendingFinalProj ?? null
+      setActiveShowPlan(plan)
+      setShowTriggerSeq((n) => n + 1)
+    },
+    [clearPendingNoteTimer, ex.magicStatusEditing]
+  )
+
+  const handleShowComplete = useCallback(
+    (plan: MagicShowPlan) => {
+      magicMarksRef.current = null
+      timelineRef.current?.invalidateDynamic()
+      setActiveShowPlan(null)
+      setMagicStage('idle')
+      setMagicActivity('')
+      setMagicGhostClips([])
+      setMagicFocusAssetId(undefined)
+      setMagicBtnHover(false)
+
+      const pendingFinal = pendingFinalProjectRef.current
+      pendingFinalProjectRef.current = null
+      const finalProj = pendingFinal ?? parseProjectSafe(plan.finalRoomJson)
+      const isResetPlan =
+        plan.source === 'auto_edit' ||
+        plan.agent === 'Case Library' ||
+        Boolean(plan.id?.startsWith('case-'))
+      if (finalProj) {
+        applyShowFinalProject(finalProj, isResetPlan)
+        if (isResetPlan) setFitSignal((n) => n + 1)
+      } else {
+        void paintPreviewAt(playheadRef.current)
+      }
+
+      const summary = (plan.summary || '').trim()
+      if (summary || plan.detail) {
+        const worker = plan.agent || plan.worker || 'Magic AI'
+        scheduleMagicNote(
+          {
+            agent: worker,
+            text: summary || ex.magicStatusEditing,
+            detail: plan.detail,
+            changed: plan.changed ?? true,
+            color: plan.color || agentColor(worker)
+          },
+          350
+        )
+      }
+    },
+    [applyShowFinalProject, ex.magicStatusEditing, paintPreviewAt, playheadRef, scheduleMagicNote, setFitSignal, timelineRef]
+  )
+
+  const handleMagicStageEvent = useCallback(
+    (ev: MagicStageEvent) => {
+      const worker = ev.worker || 'Magic AI'
+      const color = ev.color || agentColor(worker)
+      setMagicWorker(worker)
+      setMagicColor(color)
+      if (ev.activity !== undefined) setMagicActivity(ev.activity)
+      if (ev.focusAssetId !== undefined) setMagicFocusAssetId(ev.focusAssetId)
+      if (ev.ghostClips !== undefined) setMagicGhostClips(ev.ghostClips)
+
+      if (ev.state === 'editing' && ev.showPlan) {
+        const stageBase = parseProjectSafe(ev.showPlan.baseRoomJson)
+        if (stageBase && stageBase.assets.length > 0) {
+          const curAssetIds = new Set(projectRef.current.assets.map((a) => a.id))
+          if (stageBase.assets.some((a) => !curAssetIds.has(a.id))) {
+            syncedSeqRef.current = localSyncSeqRef.current
+            setProject(stageBase)
+            selectSingleClip(null)
+            void loadThumbnailsForAssets(stageBase.assets)
+          }
+        }
+        triggerShowPlan(ev.showPlan)
+        return
+      }
+
+      if (ev.state === 'looking' || ev.state === 'analyzing' || ev.state === 'thinking') {
+        clearPendingNoteTimer()
+        setMagicNote(null)
+        setMagicStage(ev.state)
+        return
+      }
+
+      if (ev.state === 'done') {
+        if (!activeShowPlanRef.current) {
+          setMagicStage('idle')
+          setMagicActivity('')
+          setMagicFocusAssetId(undefined)
+          if (ev.note) scheduleMagicNote({ ...ev.note, color: ev.note.color || color }, 350)
+        }
+        return
+      }
+
+      if (ev.state === 'aborted' || ev.state === 'idle') {
+        magicMarksRef.current = null
+        timelineRef.current?.invalidateDynamic()
+        pendingFinalProjectRef.current = null
+        setActiveShowPlan(null)
+        setMagicStage(ev.state === 'aborted' ? 'aborted' : 'idle')
+        setMagicActivity('')
+        setMagicGhostClips([])
+        setMagicFocusAssetId(undefined)
+        setMagicBtnHover(false)
+        if (ev.state === 'aborted') {
+          window.setTimeout(() => setMagicStage((cur) => (cur === 'aborted' ? 'idle' : cur)), 240)
+        }
+        return
+      }
+
+      setMagicStage(ev.state)
+    },
+    [
+      clearPendingNoteTimer,
+      loadThumbnailsForAssets,
+      localSyncSeqRef,
+      projectRef,
+      scheduleMagicNote,
+      selectSingleClip,
+      setProject,
+      syncedSeqRef,
+      timelineRef,
+      triggerShowPlan
+    ]
+  )
+  handleMagicStageEventRef.current = handleMagicStageEvent
+
+  const handleAbortMagic = useCallback(() => {
+    void window.openEditroom?.abortMagic?.()
+    clearPendingNoteTimer()
+    clearCaseAnimTimer()
+    magicMarksRef.current = null
+    timelineRef.current?.invalidateDynamic()
+    landedClipIdsRef.current.clear()
+    const inFlightPlan = activeShowPlanRef.current
+    const committedFinal =
+      pendingFinalProjectRef.current ??
+      (inFlightPlan &&
+      (inFlightPlan.source === 'draft' ||
+        inFlightPlan.source === 'mcp' ||
+        inFlightPlan.source === 'auto_edit' ||
+        inFlightPlan.agent === 'Case Library')
+        ? parseProjectSafe(inFlightPlan.finalRoomJson)
+        : null)
+    pendingFinalProjectRef.current = null
+    if (committedFinal) {
+      const shouldReset = inFlightPlan?.source === 'auto_edit' || inFlightPlan?.agent === 'Case Library'
+      applyShowFinalProject(committedFinal, shouldReset)
+      if (shouldReset) setFitSignal((n) => n + 1)
+    }
+    setAbortSeq((n) => n + 1)
+    setActiveShowPlan(null)
+    setMagicStage('aborted')
+    setMagicActivity('')
+    setMagicGhostClips([])
+    setMagicFocusAssetId(undefined)
+    setMagicBtnHover(false)
+    showToast(`${ex.magicStop} Magic AI`, 2000)
+    window.setTimeout(() => setMagicStage((cur) => (cur === 'aborted' ? 'idle' : cur)), 240)
+  }, [applyShowFinalProject, clearCaseAnimTimer, clearPendingNoteTimer, ex.magicStop, setFitSignal, showToast, timelineRef])
+
+  useEffect(() => {
+    return () => {
+      clearPendingNoteTimer()
+      clearCaseAnimTimer()
+    }
+  }, [clearCaseAnimTimer, clearPendingNoteTimer])
+
+  const handleLoadCase = useCallback(
+    async (item: CaseLibraryItem, requestedMode: 'direct' | 'animated') => {
+      if (caseLoadingId) return
+      const bridge = getCaseLibraryBridge()
+      if (!bridge?.loadCaseTemplate) {
+        showToast(ex.casesLoadFailed, 3200)
+        return
+      }
+      const effectiveMode: 'direct' | 'animated' =
+        requestedMode === 'animated' && swarmEnabledRef.current && !prefersReducedMotion()
+          ? 'animated'
+          : 'direct'
+      const localizedTitle = pickLocalizedCaseText(item.title, language, item.id)
+
+      setCaseLoadingId(item.id)
+      setCaseLoadingMode(effectiveMode)
+      clearPendingNoteTimer()
+      clearCaseAnimTimer()
+      setMagicNote(null)
+
+      try {
+        const res = await bridge.loadCaseTemplate(item.id, effectiveMode)
+        if (!res?.ok) {
+          showToast(res?.error || ex.casesLoadFailed, 3400)
+          return
+        }
+
+        setShowCases(false)
+        setProjectTitle(localizedTitle)
+        setProjectPath('')
+        selectSingleClip(null)
+
+        const finalProj = parseProjectSafe(res.roomJson) ?? parseProjectSafe(res.showPlan?.finalRoomJson)
+        const summary = res.summary || `${ex.casesLoadedToast}: ${localizedTitle}`
+
+        if (effectiveMode === 'direct') {
+          if (finalProj) {
+            applyShowFinalProject(finalProj, true)
+            setFitSignal((n) => n + 1)
+          }
+          showToast(`${ex.casesLoadedToast}: ${localizedTitle}`, 3200)
+          return
+        }
+
+        const baseProj = parseProjectSafe(res.baseRoomJson) ?? parseProjectSafe(res.showPlan?.baseRoomJson)
+        if (baseProj) {
+          syncedSeqRef.current = localSyncSeqRef.current
+          setProject(baseProj)
+          void loadThumbnailsForAssets(baseProj.assets)
+        }
+
+        let plan: MagicShowPlan | null = res.showPlan ?? null
+        if ((!plan || !plan.ops || plan.ops.length === 0) && baseProj && finalProj) {
+          plan = synthesizeShowPlanFromProjects(baseProj, finalProj, {
+            worker: 'Magic AI',
+            color: agentColor('Magic AI'),
+            summary,
+            detail: item.highlights?.length ? `${item.author} · ${item.highlights.join(' · ')}` : item.prompt
+          })
+          plan.id = `case-${item.id}-${Date.now()}`
+          plan.source = 'magic'
+        }
+
+        if (!plan || !plan.ops || plan.ops.length === 0) {
+          if (finalProj) {
+            applyShowFinalProject(finalProj, true)
+            setFitSignal((n) => n + 1)
+          }
+          showToast(summary, 3200)
+          return
+        }
+
+        const enrichedPlan: MagicShowPlan = {
+          ...plan,
+          summary: plan.summary || summary,
+          detail:
+            plan.detail ||
+            (item.highlights?.length ? `${item.author} · ${item.highlights.join(' · ')}` : item.prompt)
+        }
+
+        if (enrichedPlan.id && lastShowPlanIdRef.current === enrichedPlan.id) {
+          if (finalProj) pendingFinalProjectRef.current = finalProj
+          return
+        }
+
+        const worker = enrichedPlan.agent || enrichedPlan.worker || 'Magic AI'
+        const color = enrichedPlan.color || agentColor(worker)
+        setMagicWorker(worker)
+        setMagicColor(color)
+        setMagicActivity(ex.magicStatusLooking)
+        setMagicGhostClips(enrichedPlan.ghostClips ?? [])
+        setMagicStage('thinking')
+        if (finalProj) pendingFinalProjectRef.current = finalProj
+
+        caseAnimTimerRef.current = window.setTimeout(() => {
+          caseAnimTimerRef.current = null
+          triggerShowPlan(enrichedPlan, finalProj)
+        }, 650)
+      } catch (err) {
+        setMagicStage('idle')
+        setMagicActivity('')
+        setMagicGhostClips([])
+        showToast(err instanceof Error ? err.message : ex.casesLoadFailed, 3400)
+      } finally {
+        setCaseLoadingId(null)
+        setCaseLoadingMode(null)
+      }
+    },
+    [
+      applyShowFinalProject,
+      caseLoadingId,
+      clearCaseAnimTimer,
+      clearPendingNoteTimer,
+      ex.casesLoadedToast,
+      ex.casesLoadFailed,
+      ex.magicStatusLooking,
+      language,
+      loadThumbnailsForAssets,
+      localSyncSeqRef,
+      selectSingleClip,
+      setFitSignal,
+      setProject,
+      setProjectPath,
+      setProjectTitle,
+      setShowCases,
+      showToast,
+      syncedSeqRef,
+      triggerShowPlan
+    ]
+  )
+
+  const handleAutoEdit = useCallback(async () => {
+    if (!window.openEditroom || autoEditBusy) return
+    const baseProjSnapshot = projectRef.current
+    setAutoEditBusy(true)
+    setStatusToast('')
+    clearPendingNoteTimer()
+    setMagicNote(null)
+    setMagicWorker('Magic AI')
+    setMagicColor(agentColor('Magic AI'))
+    setMagicActivity(ex.magicStatusAnalyzing)
+    setMagicStage('analyzing')
+    try {
+      const res = await window.openEditroom.autoEdit()
+      if (res.ok && res.roomJson) {
+        const parsed = JSON.parse(res.roomJson)
+        const nextProj = (parsed.project ?? parsed) as Project
+        const summary = res.summary || ex.toastAutoEditDone
+        const useShow = swarmEnabledRef.current && !prefersReducedMotion()
+        if (useShow) {
+          let plan: MagicShowPlan | null = res.showPlan ?? null
+          if (!plan || !plan.ops || plan.ops.length === 0) {
+            const baseParsed = parseProjectSafe(res.baseRoomJson) ?? baseProjSnapshot
+            plan = synthesizeShowPlanFromProjects(baseParsed, nextProj, {
+              worker: 'Magic AI',
+              color: agentColor('Magic AI'),
+              summary
+            })
+            if (res.showOps && res.showOps.length > 0) plan.ops = res.showOps
+            if (res.ghostClips && res.ghostClips.length > 0) plan.ghostClips = res.ghostClips
+          }
+          triggerShowPlan(plan, nextProj)
+        } else {
+          setMagicStage('idle')
+          setMagicActivity('')
+          setMagicGhostClips([])
+          applyShowFinalProject(nextProj, true)
+          scheduleMagicNote({ agent: 'Magic AI', text: summary, changed: true, color: agentColor('Magic AI') }, 200)
+        }
+        showToast(summary, 3600)
+      } else {
+        setMagicStage('idle')
+        setMagicActivity('')
+        setMagicGhostClips([])
+        showToast(res.error || ex.toastAutoEditEmpty, 3200)
+      }
+    } catch {
+      setMagicStage('idle')
+      setMagicActivity('')
+      setMagicGhostClips([])
+    } finally {
+      setAutoEditBusy(false)
+    }
+  }, [
+    applyShowFinalProject,
+    autoEditBusy,
+    clearPendingNoteTimer,
+    ex.magicStatusAnalyzing,
+    ex.toastAutoEditDone,
+    ex.toastAutoEditEmpty,
+    projectRef,
+    scheduleMagicNote,
+    setStatusToast,
+    showToast,
+    triggerShowPlan
+  ])
+
+  return {
+    magicMarksRef,
+    landedClipIdsRef,
+    magicStage,
+    magicWorker,
+    magicColor,
+    magicActivity,
+    magicFocusAssetId,
+    magicGhostClips,
+    activeShowPlan,
+    showTriggerSeq,
+    abortSeq,
+    magicNote,
+    setMagicNote,
+    magicBtnHover,
+    setMagicBtnHover,
+    autoEditBusy,
+    caseLoadingId,
+    caseLoadingMode,
+    handleMagicStageEventRef,
+    handleMagicStageEvent,
+    triggerShowPlan,
+    scheduleMagicNote,
+    handleShowComplete,
+    handleAbortMagic,
+    handleLoadCase,
+    handleAutoEdit
+  }
+}

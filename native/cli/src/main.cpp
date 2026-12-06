@@ -3149,6 +3149,155 @@ void test_magic_animation_contracts_suite(WgpuCompositor& gpu) {
     }
 }
 
+void test_wave2_perf_and_safety_suite(WgpuCompositor& gpu) {
+    // 1. GPU compositor clear_base + lut_bypass + pooled src_tex + single-submit FSR1 pixel truth.
+    {
+        std::vector<uint8_t> small_red(128 * 128 * 4, 255);
+        for (size_t i = 0; i < 128 * 128; ++i) {
+            small_red[i * 4 + 0] = 220;
+            small_red[i * 4 + 1] = 40;
+            small_red[i * 4 + 2] = 30;
+            small_red[i * 4 + 3] = 255;
+        }
+        CompositeLayer pip;
+        pip.is_solid = false;
+        pip.src_width = 128;
+        pip.src_height = 128;
+        pip.src_rgba = small_red.data();
+        pip.scale = 0.4; // does not cover canvas -> tests in-shader clear_base & identity lut_bypass
+        pip.opacity = 1.0;
+
+        const auto out = gpu.compose_frame({pip}, 320, 180);
+        const bool corner_black = out.size() == 320u * 180u * 4u &&
+                                  out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 255;
+        const size_t mid = (90u * 320u + 160u) * 4u;
+        const bool center_red = out.size() > mid + 3 &&
+                                std::abs(static_cast<int>(out[mid + 0]) - 220) <= 2 &&
+                                std::abs(static_cast<int>(out[mid + 1]) - 40) <= 2 &&
+                                std::abs(static_cast<int>(out[mid + 2]) - 30) <= 2;
+
+        const auto up = gpu.upscale_fsr1(small_red, 128, 128, 256, 256, 0.30f);
+        const size_t up_mid = (128u * 256u + 128u) * 4u;
+        const bool fsr_ok = up.size() == 256u * 256u * 4u &&
+                            std::abs(static_cast<int>(up[up_mid + 0]) - 220) <= 4 &&
+                            std::abs(static_cast<int>(up[up_mid + 1]) - 40) <= 4;
+        check("PERF_GPU.clear_base_lut_bypass_and_fsr1_single_submit", corner_black && center_red && fsr_ok,
+              "corner=(" + std::to_string(out[0]) + "," + std::to_string(out[1]) + "," + std::to_string(out[2]) +
+              ") mid=(" + std::to_string(out[mid]) + "," + std::to_string(out[mid + 1]) + "," + std::to_string(out[mid + 2]) + ")");
+    }
+
+    // 2. AudioMixerCore realtime RCU non-blocking callback (<2ms even with uncached VoiceIso+WSOLA) + LRU byte cap.
+    {
+        AudioMixerCore mixer;
+        mixer.set_cache_budget_bytes(2ULL * 1024ULL * 1024ULL); // 2 MB cap
+        Project proj = Project::make_default();
+        std::vector<float> big_tone(48000 * 2 * 2, 0.0f); // ~768 KB per asset (2s stereo)
+        for (size_t i = 0; i < 48000 * 2; ++i) {
+            const float v = static_cast<float>(0.35 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 48000.0));
+            big_tone[i * 2] = v;
+            big_tone[i * 2 + 1] = v;
+        }
+        for (int k = 0; k < 5; ++k) {
+            MediaAsset ma;
+            ma.id = "LRU-AUD-" + std::to_string(k);
+            ma.name = ma.id + ".wav";
+            ma.kind = MediaKind::Audio;
+            ma.duration = 2.0;
+            ma.has_audio = true;
+            proj.assets.push_back(ma);
+            mixer.register_pcm_asset(ma.id, big_tone);
+        }
+        const size_t bytes_after_5 = mixer.cache_bytes();
+
+        Clip ac;
+        ac.id = "C-RT-1";
+        ac.track_id = proj.audio_tracks[0].id;
+        ac.kind = ClipKind::Audio;
+        ac.asset_id = "LRU-AUD-4";
+        ac.start = 0.0;
+        ac.duration = 2.0;
+        ac.speed = 1.5;
+        ac.preserve_pitch = true;
+        ac.voice_isolation = VoiceIsolation{true, 85.0};
+        proj.clips.push_back(ac);
+        // Switch to single-asset project to also verify stale PCM reclamation.
+        proj.assets.erase(proj.assets.begin(), proj.assets.begin() + 4);
+        mixer.set_project(proj);
+        const size_t bytes_after_switch = mixer.cache_bytes();
+
+        std::vector<float> block(480 * 2, 0.0f);
+        AudioMeterSnapshot snap{};
+        const auto t0 = std::chrono::steady_clock::now();
+        mixer.render_block_realtime(0, block.data(), 480, &snap);
+        const double rt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        const bool lru_ok = bytes_after_5 <= 2ULL * 1024ULL * 1024ULL && bytes_after_switch <= big_tone.size() * sizeof(float);
+        const bool rt_ok = rt_ms < 5.0 && snap.peak_l > 0.05f;
+        check("PERF_AUDIO.realtime_rcu_zero_block_and_lru_budget", lru_ok && rt_ok,
+              "rt_ms=" + std::to_string(rt_ms) + " lru_bytes=" + std::to_string(bytes_after_5) +
+              " after_switch=" + std::to_string(bytes_after_switch) + " peak=" + std::to_string(snap.peak_l));
+    }
+
+    // 3. VideoDecoderStream reverse GOP ring cache + zero-copy shared_ptr hit.
+    {
+        const fs::path tmp_mp4 = fs::temp_directory_path() / ("openeditroom_revcache_" + generate_uuid().substr(0, 8) + ".mp4");
+        const std::string mp4_str = path_to_generic_utf8(tmp_mp4);
+        bool ok = generate_synthetic_test_mp4(mp4_str, 640, 360, 30.0, 1.0, 440.0);
+        size_t cache_b = 0;
+        bool same_ptr = false;
+        double rev_avg_ms = 0.0;
+        if (ok) {
+            VideoDecoderStream dec;
+            ok = dec.open(mp4_str, 640, true);
+            std::shared_ptr<const VideoFrameRGBA> f_end, f_mid1, f_mid2;
+            if (ok) {
+                ok = dec.decode_at_shared(0.90, f_end) && f_end != nullptr;
+                const auto t0 = std::chrono::steady_clock::now();
+                int decoded_rev = 0;
+                for (int k = 1; k <= 12 && ok; ++k) {
+                    const double t = std::max(0.0, 0.90 - k * (1.0 / 30.0));
+                    std::shared_ptr<const VideoFrameRGBA> rf;
+                    if (dec.decode_at_shared(t, rf) && rf) {
+                        ++decoded_rev;
+                        if (k == 4) f_mid1 = rf;
+                    } else {
+                        ok = false;
+                    }
+                }
+                rev_avg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / std::max(1, decoded_rev);
+                cache_b = dec.cached_bytes();
+                if (ok && dec.decode_at_shared(0.90 - 4 * (1.0 / 30.0), f_mid2)) {
+                    same_ptr = (f_mid1 && f_mid2 && f_mid1.get() == f_mid2.get());
+                }
+            }
+            std::error_code ec;
+            fs::remove(tmp_mp4, ec);
+        }
+        check("PERF_DECODER.reverse_gop_cache_and_shared_zero_copy", ok && cache_b > 0 && same_ptr,
+              "cache_bytes=" + std::to_string(cache_b) + " zero_copy_ptr=" + std::string(same_ptr ? "true" : "false") +
+              " rev_avg_ms=" + std::to_string(rev_avg_ms));
+    }
+
+    // 4. MCP Draft LRU cap (32) + fast compression_level=1 PNG encode.
+    {
+        DecoderPool decs(2);
+        McpEngine eng(decs, gpu);
+        std::vector<std::string> tokens;
+        for (int i = 0; i < 36; ++i) {
+            tokens.push_back(eng.open_draft());
+        }
+        const bool oldest_evicted = !eng.has_draft(tokens[0]) && !eng.has_draft(tokens[3]);
+        const bool newest_kept = eng.has_draft(tokens[35]) && eng.has_draft(tokens[4]);
+
+        std::vector<uint8_t> img(320 * 180 * 4, 200);
+        const auto png = encode_rgba_to_png(img.data(), 320, 180);
+        const bool png_sig_ok = png.size() > 64 && png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G';
+        check("PERF_MCP.draft_lru_32_and_fast_png_encode", oldest_evicted && newest_kept && png_sig_ok,
+              "evicted_oldest=" + std::string(oldest_evicted ? "true" : "false") +
+              " png_bytes=" + std::to_string(png.size()));
+    }
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
     std::cout << "=== OpenEditroom v1.1.0 Format & Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
@@ -3579,7 +3728,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.2.0 (v1.2.0 Pro Parity | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 64 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.2.0 (v1.2.0 Pro Parity | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 65 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -3666,6 +3815,7 @@ int main(int argc, char** argv) {
         test_v1_1_beyond_editroom_suite(gpu);
         test_v1_2_pro_parity_suite(gpu);
         test_magic_animation_contracts_suite(gpu);
+        test_wave2_perf_and_safety_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {

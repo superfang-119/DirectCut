@@ -9,6 +9,21 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <unordered_map>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 namespace openeditroom {
 
@@ -111,27 +126,69 @@ double linear_to_db(double v) {
     return v > 1e-12 ? 20.0 * std::log10(v) : -120.0;
 }
 
-// Self-contained radix-2 FFT / IFFT (power-of-two size, zero external dependencies).
+// Cached radix-2 FFT plan with precomputed bit-reversal permutation and twiddle factors.
+struct FftPlan {
+    size_t n = 0;
+    std::vector<size_t> bitrev;
+    std::vector<std::vector<std::complex<double>>> fwd_twiddles;
+    std::vector<std::vector<std::complex<double>>> inv_twiddles;
+
+    explicit FftPlan(size_t size) : n(size), bitrev(size, 0) {
+        for (size_t i = 1, j = 0; i < n; ++i) {
+            size_t bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            bitrev[i] = j;
+        }
+        for (size_t len = 2; len <= n; len <<= 1) {
+            const size_t half = len >> 1;
+            std::vector<std::complex<double>> ft(half), it(half);
+            const double step = 2.0 * kPiD / static_cast<double>(len);
+            for (size_t j = 0; j < half; ++j) {
+                const double a = step * static_cast<double>(j);
+                const double c = std::cos(a);
+                const double s = std::sin(a);
+                ft[j] = std::complex<double>(c, -s);
+                it[j] = std::complex<double>(c, s);
+            }
+            fwd_twiddles.push_back(std::move(ft));
+            inv_twiddles.push_back(std::move(it));
+        }
+    }
+};
+
+const FftPlan& get_fft_plan(size_t n) {
+    static const FftPlan plan_1024(1024);
+    static const FftPlan plan_4096(4096);
+    if (n == 1024) return plan_1024;
+    if (n == 4096) return plan_4096;
+    thread_local std::unordered_map<size_t, FftPlan> extra;
+    auto it = extra.find(n);
+    if (it == extra.end()) {
+        it = extra.emplace(n, FftPlan(n)).first;
+    }
+    return it->second;
+}
+
+// Self-contained radix-2 FFT / IFFT with cached twiddle factors (zero per-frame trig calls).
 void fft_radix2(std::vector<std::complex<double>>& a, bool inverse) {
     const size_t n = a.size();
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
+    const FftPlan& plan = get_fft_plan(n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t j = plan.bitrev[i];
         if (i < j) std::swap(a[i], a[j]);
     }
-    for (size_t len = 2; len <= n; len <<= 1) {
-        const double ang = 2.0 * kPiD / static_cast<double>(len) * (inverse ? 1.0 : -1.0);
-        const std::complex<double> wlen(std::cos(ang), std::sin(ang));
+    const auto& tw_stages = inverse ? plan.inv_twiddles : plan.fwd_twiddles;
+    size_t stage = 0;
+    for (size_t len = 2; len <= n; len <<= 1, ++stage) {
+        const size_t half = len >> 1;
+        const auto& tw = tw_stages[stage];
         for (size_t i = 0; i < n; i += len) {
-            std::complex<double> w(1.0, 0.0);
-            const size_t half = len >> 1;
             for (size_t j = 0; j < half; ++j) {
                 const auto u = a[i + j];
-                const auto v = a[i + j + half] * w;
+                const auto v = a[i + j + half] * tw[j];
                 a[i + j] = u + v;
                 a[i + j + half] = u - v;
-                w *= wlen;
             }
         }
     }
@@ -285,7 +342,8 @@ std::vector<float> native_spectral_voice_isolation(const std::vector<float>& inp
 
     std::vector<double> prev_gain(kBins, 0.25);
     std::vector<double> prev_gamma(kBins, 1.0);
-    std::vector<std::complex<double>> spec_l(kN), spec_r(kN);
+    // Pack stereo real channels (L + i*R) into a single complex FFT so 1 forward + 1 inverse FFT processes both channels.
+    std::vector<std::complex<double>> spec_lr(kN);
     const double hz_per_bin = kMasterRate / static_cast<double>(kN);
 
     for (size_t f = 0; f < num_frames; ++f) {
@@ -294,17 +352,19 @@ std::vector<float> native_spectral_voice_isolation(const std::vector<float>& inp
             const size_t idx = pos + i;
             const double lv = (idx < total_frames) ? static_cast<double>(input[idx * 2]) : 0.0;
             const double rv = (idx < total_frames) ? static_cast<double>(input[idx * 2 + 1]) : 0.0;
-            spec_l[i] = std::complex<double>(lv * win[i], 0.0);
-            spec_r[i] = std::complex<double>(rv * win[i], 0.0);
+            const double w = win[i];
+            spec_lr[i] = std::complex<double>(lv * w, rv * w);
         }
-        fft_radix2(spec_l, false);
-        fft_radix2(spec_r, false);
+        fft_radix2(spec_lr, false);
 
         for (size_t b = 0; b < kBins; ++b) {
             const double freq = static_cast<double>(b) * hz_per_bin;
-            const double pl = spec_l[b].real() * spec_l[b].real() + spec_l[b].imag() * spec_l[b].imag();
-            const double pr = spec_r[b].real() * spec_r[b].real() + spec_r[b].imag() * spec_r[b].imag();
-            const double p_mid = 0.5 * (pl + pr);
+            const auto zb = spec_lr[b];
+            const auto zm = (b == 0 || b == kN / 2) ? zb : spec_lr[kN - b];
+            // |L[b]|^2 + |R[b]|^2 = 0.5 * (|Z[b]|^2 + |Z[N-b]|^2) for complex-packed real stereo.
+            const double pz_b = zb.real() * zb.real() + zb.imag() * zb.imag();
+            const double pz_m = zm.real() * zm.real() + zm.imag() * zm.imag();
+            const double p_mid = 0.25 * (pz_b + pz_m);
 
             // Speech band prior: strong attenuation of sub-90Hz rumble & >8.5kHz hiss (air recovered in Stage 6).
             double band_prior = 1.0;
@@ -327,21 +387,19 @@ std::vector<float> native_spectral_voice_isolation(const std::vector<float>& inp
             prev_gain[b] = g;
             prev_gamma[b] = gamma;
 
-            spec_l[b] *= g;
-            spec_r[b] *= g;
+            // Real even gain g[b] == g[N-b] scales L[b] and R[b] identically in packed Z[b] = L[b] + i*R[b].
+            spec_lr[b] *= g;
             if (b > 0 && b < kN / 2) {
-                spec_l[kN - b] = std::conj(spec_l[b]);
-                spec_r[kN - b] = std::conj(spec_r[b]);
+                spec_lr[kN - b] *= g;
             }
         }
 
-        fft_radix2(spec_l, true);
-        fft_radix2(spec_r, true);
+        fft_radix2(spec_lr, true);
 
         for (size_t i = 0; i < kN; ++i) {
             const double w = win[i];
-            out_l[pos + i] += spec_l[i].real() * w;
-            out_r[pos + i] += spec_r[i].real() * w;
+            out_l[pos + i] += spec_lr[i].real() * w;
+            out_r[pos + i] += spec_lr[i].imag() * w;
             norm[pos + i] += w * w;
         }
     }
@@ -540,20 +598,23 @@ void TruePeakDetector::reset() {
 }
 
 float TruePeakDetector::push(float l, float r) {
+    static_assert((kTaps & (kTaps - 1)) == 0, "kTaps must be a power of two");
+    constexpr size_t kMask = kTaps - 1;
     left_[head_] = l;
     right_[head_] = r;
-    head_ = (head_ + 1) % kTaps;
+    head_ = (head_ + 1) & kMask;
 
-    const size_t at = (head_ + kHalf - 1) % kTaps;
+    const size_t at = (head_ + kHalf - 1) & kMask;
     float peak = std::max(std::abs(left_[at]), std::abs(right_[at]));
 
     const auto& phases = true_peak_phases();
     for (size_t p = 0; p < 3; ++p) {
+        const auto& ph = phases[p];
         float a = 0.0f, b = 0.0f;
         for (size_t j = 0; j < kTaps; ++j) {
-            const size_t k = (head_ + j) % kTaps;
-            a += phases[p][j] * left_[k];
-            b += phases[p][j] * right_[k];
+            const size_t k = (head_ + j) & kMask;
+            a += ph[j] * left_[k];
+            b += ph[j] * right_[k];
         }
         peak = std::max({peak, std::abs(a), std::abs(b)});
     }
@@ -578,20 +639,26 @@ void PeakLimiter::step(float l, float r, float& out_l, float& out_r) {
     const float peak = detector_.push(l, r);
     const float allowed = (peak > ceiling_ && peak > 1e-9f) ? (ceiling_ / peak) : 1.0f;
 
-    while (!window_.empty() && window_.back().second >= allowed) {
-        window_.pop_back();
+    while (win_head_ != win_tail_) {
+        const size_t back_idx = (win_tail_ - 1) & kWindowRingMask;
+        if (window_ring_[back_idx].second >= allowed) {
+            win_tail_ = back_idx;
+        } else {
+            break;
+        }
     }
-    window_.emplace_back(frame_index_, allowed);
+    window_ring_[win_tail_] = {frame_index_, allowed};
+    win_tail_ = (win_tail_ + 1) & kWindowRingMask;
     const int64_t expire = frame_index_ - static_cast<int64_t>(kAhead + 1);
-    while (!window_.empty() && window_.front().first <= expire) {
-        window_.pop_front();
+    while (win_head_ != win_tail_ && window_ring_[win_head_].first <= expire) {
+        win_head_ = (win_head_ + 1) & kWindowRingMask;
     }
     ++frame_index_;
 
-    const double low = window_.empty() ? 1.0 : static_cast<double>(window_.front().second);
+    const double low = (win_head_ == win_tail_) ? 1.0 : static_cast<double>(window_ring_[win_head_].second);
     held_sum_ += low - held_[held_head_];
     held_[held_head_] = low;
-    held_head_ = (held_head_ + 1) % held_.size();
+    if (++held_head_ == held_.size()) held_head_ = 0;
     const double target = std::min(1.0, std::max(0.0, held_sum_ / static_cast<double>(held_.size())));
 
     gain_ = (target < gain_) ? target : (target - (target - gain_) * release_);
@@ -600,7 +667,7 @@ void PeakLimiter::step(float l, float r, float& out_l, float& out_r) {
     const float dr = delay_r_[delay_head_];
     delay_l_[delay_head_] = l;
     delay_r_[delay_head_] = r;
-    delay_head_ = (delay_head_ + 1) % delay_l_.size();
+    if (++delay_head_ == delay_l_.size()) delay_head_ = 0;
 
     const float g = static_cast<float>(gain_);
     out_l = std::clamp(dl * g, -ceiling_, ceiling_);
@@ -626,23 +693,32 @@ void apply_true_peak_limiter_inplace(std::vector<float>& interleaved_48k_stereo,
     const size_t total_frames = interleaved_48k_stereo.size() / 2;
     if (total_frames == 0) return;
 
+    // Truly in-place latency-compensated limiting (0 full-track copies; saves 100% of temporary track buffer).
     PeakLimiter limiter(ceiling_dbtp);
     const size_t lat = limiter.latency();
-    std::vector<float> work = interleaved_48k_stereo;
-    limiter.process_inplace(work.data(), total_frames);
-    const auto tail = limiter.flush();
-
-    // Strip leading `lat` latency frames and append `tail` so total frame count & phase stay exact.
     size_t write_idx = 0;
-    for (size_t i = lat; i < total_frames && write_idx < total_frames; ++i, ++write_idx) {
-        interleaved_48k_stereo[write_idx * 2] = work[i * 2];
-        interleaved_48k_stereo[write_idx * 2 + 1] = work[i * 2 + 1];
+    float* data = interleaved_48k_stereo.data();
+
+    // Process all input frames; once `i >= lat`, output corresponds to `i - lat` which has already been read.
+    for (size_t i = 0; i < total_frames; ++i) {
+        float sample_pair[2] = {data[i * 2], data[i * 2 + 1]};
+        limiter.process_inplace(sample_pair, 1);
+        if (i >= lat) {
+            data[write_idx * 2] = sample_pair[0];
+            data[write_idx * 2 + 1] = sample_pair[1];
+            ++write_idx;
+        }
     }
+    // Drain remaining latency tail frames directly into the remaining output slots.
     const size_t tail_skip = (lat > total_frames) ? (lat - total_frames) : 0;
-    const size_t tail_frames = tail.size() / 2;
-    for (size_t i = tail_skip; i < tail_frames && write_idx < total_frames; ++i, ++write_idx) {
-        interleaved_48k_stereo[write_idx * 2] = tail[i * 2];
-        interleaved_48k_stereo[write_idx * 2 + 1] = tail[i * 2 + 1];
+    for (size_t i = 0; i < lat; ++i) {
+        float zero_pair[2] = {0.0f, 0.0f};
+        limiter.process_inplace(zero_pair, 1);
+        if (i >= tail_skip && write_idx < total_frames) {
+            data[write_idx * 2] = zero_pair[0];
+            data[write_idx * 2 + 1] = zero_pair[1];
+            ++write_idx;
+        }
     }
 }
 
@@ -774,16 +850,17 @@ LoudnessResult normalize_loudness_lufs(
         return initial;
     }
 
+    // Reuse `interleaved_48k_stereo` in-place as the single trial buffer (peak memory 2x instead of 4x-5x).
     const std::vector<float> source = interleaved_48k_stereo;
-    std::vector<float> best_buf = source;
     LoudnessResult best_res = initial;
 
     double gain_db = std::clamp(target_lufs - initial.lufs, -30.0, 30.0);
     for (int iter = 0; iter < 4; ++iter) {
-        std::vector<float> trial = source;
-        scale_and_limit_inplace(trial, gain_db, ceiling_dbtp);
-        const LoudnessResult m = measure_loudness_bs1770(trial.data(), total_frames);
-        best_buf = std::move(trial);
+        if (iter > 0) {
+            std::memcpy(interleaved_48k_stereo.data(), source.data(), source.size() * sizeof(float));
+        }
+        scale_and_limit_inplace(interleaved_48k_stereo, gain_db, ceiling_dbtp);
+        const LoudnessResult m = measure_loudness_bs1770(interleaved_48k_stereo.data(), total_frames);
         best_res = m;
         if (!m.valid) break;
         const double err = target_lufs - m.lufs;
@@ -793,7 +870,6 @@ LoudnessResult normalize_loudness_lufs(
         gain_db = next_gain;
     }
 
-    interleaved_48k_stereo = std::move(best_buf);
     return best_res;
 }
 
@@ -845,8 +921,55 @@ std::optional<std::vector<float>> try_external_neural_denoise(const std::vector<
         ofs.write(reinterpret_cast<const char*>(s16.data()), static_cast<std::streamsize>(s16.size() * 2));
     }
 
-    const std::string cmd = "\"" + exe_path.string() + "\" -o \"" + out_dir.string() + "\" \"" + in_wav.string() + "\"";
-    const int rc = std::system(cmd.c_str());
+    int rc = -1;
+#ifdef _WIN32
+    {
+        auto quote_warg = [](const std::wstring& s) -> std::wstring {
+            std::wstring out = L"\"";
+            for (wchar_t ch : s) {
+                if (ch == L'"') out += L"\\\"";
+                else out.push_back(ch);
+            }
+            out += L"\"";
+            return out;
+        };
+        std::wstring cmdline = quote_warg(exe_path.wstring()) + L" -o " +
+                               quote_warg(out_dir.wstring()) + L" " +
+                               quote_warg(in_wav.wstring());
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(
+                exe_path.wstring().c_str(),
+                cmdline.data(),
+                nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW,
+                nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 120000);
+            DWORD exit_code = 1;
+            if (GetExitCodeProcess(pi.hProcess, &exit_code)) {
+                rc = static_cast<int>(exit_code);
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+#else
+    {
+        std::string exe_s = exe_path.string();
+        std::string flag_s = "-o";
+        std::string out_s = out_dir.string();
+        std::string in_s = in_wav.string();
+        char* argv[] = {exe_s.data(), flag_s.data(), out_s.data(), in_s.data(), nullptr};
+        pid_t pid = 0;
+        if (posix_spawn(&pid, exe_s.c_str(), nullptr, nullptr, argv, environ) == 0) {
+            int status = 0;
+            if (waitpid(pid, &status, 0) >= 0 && WIFEXITED(status)) {
+                rc = WEXITSTATUS(status);
+            }
+        }
+    }
+#endif
     std::filesystem::remove(in_wav, ec);
 
     std::optional<std::vector<float>> result;

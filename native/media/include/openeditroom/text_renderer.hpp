@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -8,9 +9,16 @@
 
 namespace openeditroom {
 
+/// Zero-copy cached title rasterizer returning an immutable shared_ptr (128MB LRU budget).
+std::shared_ptr<const std::vector<uint8_t>> render_text_layer_rgba_shared(
+    const TextStyle& style,
+    uint32_t out_width,
+    uint32_t out_height
+);
+
 /// Renders a TextStyle title into a full-canvas straight-alpha RGBA8 buffer (out_width x out_height).
 /// Uses native Windows GDI+ (full CJK/Unicode anti-aliased vector glyphs + rounded outline + soft shadow)
-/// with an internal LRU cache so static titles hit cache in <0.02ms during 60fps playback.
+/// with an internal byte-bounded LRU cache so static titles hit cache in <0.02ms during 60fps playback.
 std::vector<uint8_t> render_text_layer_rgba(
     const TextStyle& style,
     uint32_t out_width,
@@ -20,6 +28,14 @@ std::vector<uint8_t> render_text_layer_rgba(
 /// Resolves active caption text at timeline `time_sec` from CaptionTrack overrides or sidecar .srt/.vtt
 /// belonging to active clips at `time_sec`. Returns empty string if no caption is active.
 std::string resolve_caption_text_at(const Project& project, double time_sec);
+
+/// Zero-copy cached caption rasterizer returning an immutable shared_ptr (128MB LRU budget).
+std::shared_ptr<const std::vector<uint8_t>> render_caption_layer_rgba_shared(
+    const std::string& text,
+    const CaptionStyle& style,
+    uint32_t out_width,
+    uint32_t out_height
+);
 
 /// Renders an active CaptionTrack line at the bottom of the frame using broadcast styling.
 std::vector<uint8_t> render_caption_layer_rgba(

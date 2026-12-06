@@ -142,7 +142,7 @@ function drawRoundedRectPartialStroke(
   ctx.restore()
 }
 
-export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = ({
+export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.memo(({
   stage,
   worker,
   color,
@@ -158,9 +158,10 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = ({
   onTogglePlay
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const backdropSvgRef = useRef<SVGSVGElement>(null)
+  const backdropPathRef = useRef<SVGPathElement>(null)
+  const lastHoleKeyRef = useRef<string>('')
   const [visible, setVisible] = useState(false)
-  const [holeRect, setHoleRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
-  const [dimOpacity, setDimOpacity] = useState(0)
 
   const stageRef = useRef<MagicStageState>(stage)
   stageRef.current = stage
@@ -221,7 +222,7 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = ({
     if (!shouldRender) {
       activeRef.current = false
       setVisible(false)
-      setDimOpacity(0)
+      if (backdropSvgRef.current) backdropSvgRef.current.style.opacity = '0'
       return
     }
     const now = performance.now()
@@ -323,32 +324,54 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = ({
       const handOverAt = handOverAtRef.current
       const isLight = themeRef.current === 'light'
 
-      // Compute dim backdrop opacity (350ms fade-in, 600ms fade-out)
+      // Compute dim backdrop opacity (350ms fade-in, 600ms fade-out) directly on SVG DOM — zero React re-renders!
       let backdropAlpha = 0
       if (handOverAt !== null) {
         backdropAlpha = Math.max(0, 1 - (now - handOverAt) / 600)
       } else if (inThinking) {
         backdropAlpha = Math.min(1, (now - startTsRef.current) / 350)
       }
-      setDimOpacity(backdropAlpha)
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const svgEl = backdropSvgRef.current
+      const pathEl = backdropPathRef.current
+      if (svgEl) {
+        svgEl.style.opacity = backdropAlpha > 0.005 ? backdropAlpha.toFixed(3) : '0'
+      }
 
-      // Track magic-button cutout hole expanded by 3px
-      const btnRect = getAnchorRect('magic-button')
-      if (btnRect) {
-        setHoleRect((prev) => {
-          const nx = Math.round(btnRect.left - 3)
-          const ny = Math.round(btnRect.top - 3)
-          const nw = Math.round(btnRect.width + 6)
-          const nh = Math.round(btnRect.height + 6)
-          if (prev && prev.x === nx && prev.y === ny && prev.w === nw && prev.h === nh) return prev
-          return { x: nx, y: ny, w: nw, h: nh }
-        })
+      // Track magic-button cutout hole expanded by 3px directly via SVG path attribute (zero React state churn)
+      if (pathEl && svgEl) {
+        const btnRect = getAnchorRect('magic-button')
+        const holeKey = btnRect
+          ? `${vw}x${vh}:${Math.round(btnRect.left - 3)},${Math.round(btnRect.top - 3)},${Math.round(btnRect.width + 6)},${Math.round(btnRect.height + 6)}`
+          : `${vw}x${vh}:none`
+        if (holeKey !== lastHoleKeyRef.current) {
+          lastHoleKeyRef.current = holeKey
+          svgEl.setAttribute('viewBox', `0 0 ${vw} ${vh}`)
+          let d = `M0 0 H${vw} V${vh} H0 Z`
+          if (btnRect) {
+            const x = Math.round(btnRect.left - 3)
+            const y = Math.round(btnRect.top - 3)
+            const w = Math.round(btnRect.width + 6)
+            const h = Math.round(btnRect.height + 6)
+            const r = Math.min(16, h * 0.5)
+            d +=
+              ` M${x + r} ${y}` +
+              ` H${x + w - r}` +
+              ` A${r} ${r} 0 0 1 ${x + w} ${y + r}` +
+              ` V${y + h - r}` +
+              ` A${r} ${r} 0 0 1 ${x + w - r} ${y + h}` +
+              ` H${x + r}` +
+              ` A${r} ${r} 0 0 1 ${x} ${y + h - r}` +
+              ` V${y + r}` +
+              ` A${r} ${r} 0 0 1 ${x + r} ${y} Z`
+          }
+          pathEl.setAttribute('d', d)
+        }
       }
 
       const canvas = canvasRef.current
       if (canvas) {
-        const vw = window.innerWidth
-        const vh = window.innerHeight
         const dpr = window.devicePixelRatio || 1
         const tw = Math.max(1, Math.floor(vw * dpr))
         const th = Math.max(1, Math.floor(vh * dpr))
@@ -363,7 +386,7 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = ({
 
           const viewerRect = getAnchorRect('viewer')
 
-          // 1. Preview DotField (3-frequency trigonometric noise drifting point field)
+          // 1. Preview DotField (3-frequency trigonometric noise drifting point field — 10-bucket batched fill, <=10 draw calls!)
           const wantDotField =
             inThinking && (curStage === 'thinking' || now - lastEventAtRef.current > 2500)
           if (wantDotField && handOverAt === null) {
@@ -396,33 +419,56 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = ({
             const baseG = ag + (255 - ag) * 0.55
             const baseB = ab + (255 - ab) * 0.55
 
+            const BUCKETS = 10
+            const buckets: number[][] = Array.from({ length: BUCKETS }, () => [])
             const cols = Math.ceil(vwBox / spacing)
             const rows = Math.ceil(vhBox / spacing)
+            const invRows = rows > 1 ? 1 / (rows - 1) : 0
+            const invCols = cols > 1 ? 1 / (cols - 1) : 0
+            const radScale = spacing * 0.16
+
             for (let r = 0; r < rows; r++) {
-              const v = rows > 1 ? r / (rows - 1) : 0.5
+              const v = rows > 1 ? r * invRows : 0.5
               const py = vy + (r + 0.5) * spacing
               const b = v * 3.2 - tSec * 0.44
               const sinB13 = Math.sin(b * 1.3)
+              const b21 = b * 2.1
               for (let c = 0; c < cols; c++) {
-                const u = cols > 1 ? c / (cols - 1) : 0.5
+                const u = cols > 1 ? c * invCols : 0.5
                 const px = vx + (c + 0.5) * spacing
                 const a = u * 4.0 + tSec * 0.6
                 const noise =
                   Math.sin(a * 1.7 + sinB13) * 0.5 +
-                  Math.sin(b * 2.1 - a * 0.6) * 0.3 +
+                  Math.sin(b21 - a * 0.6) * 0.3 +
                   Math.sin((a + b) * 0.9) * 0.2
                 const n = Math.min(1, Math.pow(noise * 0.5 + 0.5, 2.6) * 1.2) * 0.65
                 const level = n * dl
-                const rad = 0.35 + level * spacing * 0.16
-                const cr = Math.min(255, Math.round(baseR + (255 - baseR) * level * 0.45))
-                const cg = Math.min(255, Math.round(baseG + (255 - baseG) * level * 0.45))
-                const cb = Math.min(255, Math.round(baseB + (255 - baseB) * level * 0.45))
-                const alpha = (0.05 + 0.6 * level) * dl
-                ctx.fillStyle = `rgba(${cr},${cg},${cb},${alpha.toFixed(3)})`
-                ctx.beginPath()
-                ctx.arc(px, py, rad, 0, Math.PI * 2)
-                ctx.fill()
+                const bi = Math.min(BUCKETS - 1, Math.max(0, Math.floor((n / 0.65) * BUCKETS)))
+                const rad = 0.35 + level * radScale
+                buckets[bi].push(px, py, rad)
               }
+            }
+
+            const PI2 = Math.PI * 2
+            for (let bi = 0; bi < BUCKETS; bi++) {
+              const pts = buckets[bi]
+              if (pts.length === 0) continue
+              const midN = ((bi + 0.5) / BUCKETS) * 0.65
+              const midLevel = midN * dl
+              const cr = Math.min(255, Math.round(baseR + (255 - baseR) * midLevel * 0.45))
+              const cg = Math.min(255, Math.round(baseG + (255 - baseG) * midLevel * 0.45))
+              const cb = Math.min(255, Math.round(baseB + (255 - baseB) * midLevel * 0.45))
+              const alpha = (0.05 + 0.6 * midLevel) * dl
+              ctx.fillStyle = `rgba(${cr},${cg},${cb},${alpha.toFixed(3)})`
+              ctx.beginPath()
+              for (let k = 0; k < pts.length; k += 3) {
+                const px = pts[k]
+                const py = pts[k + 1]
+                const rad = pts[k + 2]
+                ctx.moveTo(px + rad, py)
+                ctx.arc(px, py, rad, 0, PI2)
+              }
+              ctx.fill()
             }
             ctx.restore()
           }
@@ -725,42 +771,24 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = ({
   const vh = typeof window !== 'undefined' ? window.innerHeight : 940
   const dimFill = resolvedTheme === 'light' ? 'rgba(14, 16, 20, 0.34)' : 'rgba(0, 0, 0, 0.45)'
 
-  // Build SVG evenodd cutout path around the topbar magic-button capsule
-  let holePath = `M0 0 H${vw} V${vh} H0 Z`
-  if (holeRect) {
-    const r = Math.min(16, holeRect.h * 0.5)
-    const { x, y, w, h } = holeRect
-    holePath +=
-      ` M${x + r} ${y}` +
-      ` H${x + w - r}` +
-      ` A${r} ${r} 0 0 1 ${x + w} ${y + r}` +
-      ` V${y + h - r}` +
-      ` A${r} ${r} 0 0 1 ${x + w - r} ${y + h}` +
-      ` H${x + r}` +
-      ` A${r} ${r} 0 0 1 ${x} ${y + h - r}` +
-      ` V${y + r}` +
-      ` A${r} ${r} 0 0 1 ${x + r} ${y} Z`
-  }
-
   return (
     <div
       className="magic-thinking-layer"
       aria-hidden="true"
       style={{ pointerEvents: isThinkingStage ? 'auto' : 'none' }}
     >
-      {dimOpacity > 0.005 && (
-        <svg
-          className="magic-thinking-backdrop"
-          width="100%"
-          height="100%"
-          viewBox={`0 0 ${vw} ${vh}`}
-          preserveAspectRatio="none"
-          style={{ opacity: dimOpacity, pointerEvents: 'none' }}
-        >
-          <path d={holePath} fill={dimFill} fillRule="evenodd" />
-        </svg>
-      )}
+      <svg
+        ref={backdropSvgRef}
+        className="magic-thinking-backdrop"
+        width="100%"
+        height="100%"
+        viewBox={`0 0 ${vw} ${vh}`}
+        preserveAspectRatio="none"
+        style={{ opacity: 0, pointerEvents: 'none' }}
+      >
+        <path ref={backdropPathRef} d={`M0 0 H${vw} V${vh} H0 Z`} fill={dimFill} fillRule="evenodd" />
+      </svg>
       <canvas ref={canvasRef} className="magic-thinking-canvas" />
     </div>
   )
-}
+})

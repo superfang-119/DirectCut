@@ -36,16 +36,18 @@ struct DraftSession {
     double playhead = 0.0;
     int calls = 0;
     std::string last_tool;
+    uint64_t last_used = 0;
 
     explicit DraftSession(std::string tok, Project initial)
         : token(std::move(tok)), base(initial), model(std::move(initial)) {}
 };
 
-/// Single-source-of-truth C++20 MCP engine implementing all 62 full-software OpenEditroom tools,
+/// Single-source-of-truth C++20 MCP engine implementing all 65 full-software OpenEditroom tools,
 /// `?draft=<token>` isolated sandbox + semantic diff, bidirectional UI control, and JSON-RPC 2.0 dispatch.
 class McpEngine {
 public:
     static constexpr uint16_t kDefaultPort = 47920;
+    static constexpr size_t kMaxDrafts = 32;
 
     McpEngine(DecoderPool& decoders, WgpuCompositor& gpu);
 
@@ -136,8 +138,33 @@ private:
     };
     std::vector<ExportJobRecord> exports_;
     std::unordered_map<std::string, DraftSession> drafts_;
+    uint64_t draft_tick_ = 0;
 
     nlohmann::json execute_tool_locked(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name,
+        DraftSession* draft,
+        DispatchResult& meta
+    );
+
+    std::optional<nlohmann::json> dispatch_timeline_tools_locked(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name,
+        DraftSession* draft,
+        DispatchResult& meta
+    );
+
+    std::optional<nlohmann::json> dispatch_media_ai_tools_locked(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name,
+        DraftSession* draft,
+        DispatchResult& meta
+    );
+
+    std::optional<nlohmann::json> dispatch_effects_export_tools_locked(
         const std::string& name,
         const nlohmann::json& args,
         const std::string& client_name,

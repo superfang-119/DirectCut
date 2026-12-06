@@ -256,6 +256,42 @@ export interface ExtraTranslationDict {
   casesFooterHint: string
   casesLoadedToast: string
   casesLoadFailed: string
+
+  // Inspector metadata & App toasts (6-language complete)
+  inspFrame: string
+  inspRate: string
+  inspClips: string
+  inspRange: string
+  inspTitle: string
+  inspSolid: string
+  inspClip: string
+  inspClipsSelected: string
+  inspTitleOverlay: string
+  inspSolidColor: string
+  inspStateOn: string
+  inspStateOff: string
+  inspStateHidden: string
+  toastNoDemoMedia: string
+  toastTrackLocked: string
+  toastAddedVideoTrack: string
+  toastAddedAudioTrack: string
+  toastOpened: string
+  toastSaved: string
+  toastAutoEditDone: string
+  toastAutoEditEmpty: string
+  toastCopiedAttrs: string
+  toastCopyAttrsFirst: string
+  toastNoCompatibleClips: string
+  toastPastedAttrs: string
+  toastNoSilences: string
+  toastCutSilencesDone: string
+  toastNoGaps: string
+  toastClosedGaps: string
+  toastImportedCount: string
+  toastLoadingEngine: string
+  toastUnsaved: string
+  toastNewFolderPlaceholder: string
+  toastRenameFolderPlaceholder: string
 }
 
 const EN_EXTRA: ExtraTranslationDict = {
@@ -511,7 +547,42 @@ const EN_EXTRA: ExtraTranslationDict = {
   casesImportBasicDemo: 'Import Basic Demo Pack (7 items)',
   casesFooterHint: 'All cases are 100% local & controllable via MCP case_library (#65) · Ctrl+Z undoes any load',
   casesLoadedToast: 'Loaded case template',
-  casesLoadFailed: 'Failed to load case template'
+  casesLoadFailed: 'Failed to load case template',
+
+  inspFrame: 'Frame',
+  inspRate: 'Rate',
+  inspClips: 'Clips',
+  inspRange: 'Range',
+  inspTitle: 'Title',
+  inspSolid: 'Solid',
+  inspClip: 'Clip',
+  inspClipsSelected: 'Clips Selected',
+  inspTitleOverlay: 'Title Overlay',
+  inspSolidColor: 'Solid Color',
+  inspStateOn: 'On',
+  inspStateOff: 'Off',
+  inspStateHidden: 'Hidden',
+  toastNoDemoMedia: 'No built-in sample media found in samples/media',
+  toastTrackLocked: 'Target track is locked',
+  toastAddedVideoTrack: 'Added video track',
+  toastAddedAudioTrack: 'Added audio track',
+  toastOpened: 'Opened',
+  toastSaved: 'Saved',
+  toastAutoEditDone: 'Auto Edit completed (Ctrl+Z to undo)',
+  toastAutoEditEmpty: 'Import videos/photos first to run Auto Edit',
+  toastCopiedAttrs: 'Copied attributes from',
+  toastCopyAttrsFirst: 'Copy clip attributes first (Ctrl+Shift+C)',
+  toastNoCompatibleClips: 'No compatible unlocked clips to paste attributes',
+  toastPastedAttrs: 'Pasted attributes to',
+  toastNoSilences: 'No silences above 0.45s detected',
+  toastCutSilencesDone: 'Cut silences',
+  toastNoGaps: 'No empty gaps on unlocked tracks',
+  toastClosedGaps: 'Closed gaps',
+  toastImportedCount: 'Imported',
+  toastLoadingEngine: 'Loading native engine...',
+  toastUnsaved: 'unsaved',
+  toastNewFolderPlaceholder: 'New folder name...',
+  toastRenameFolderPlaceholder: 'Rename folder...'
 }
 
 const ZH_CN_EXTRA: ExtraTranslationDict = {
@@ -767,7 +838,42 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
   casesImportBasicDemo: '导入基础 Demo 素材包（7 项）',
   casesFooterHint: '全部案例本地免外网可播，支持 MCP case_library (#65) 驱动 · Ctrl+Z 可一步撤销',
   casesLoadedToast: '已载入案例工程',
-  casesLoadFailed: '载入案例工程失败'
+  casesLoadFailed: '载入案例工程失败',
+
+  inspFrame: '画幅',
+  inspRate: '帧率',
+  inspClips: '片段',
+  inspRange: '选区',
+  inspTitle: '标题',
+  inspSolid: '色块',
+  inspClip: '片段',
+  inspClipsSelected: '个片段已选中',
+  inspTitleOverlay: '标题叠加',
+  inspSolidColor: '纯色背景',
+  inspStateOn: '已开启',
+  inspStateOff: '未开启',
+  inspStateHidden: '已隐藏',
+  toastNoDemoMedia: '未在 samples/media 中找到内置示例素材',
+  toastTrackLocked: '目标轨道已锁定',
+  toastAddedVideoTrack: '已新增视频轨',
+  toastAddedAudioTrack: '已新增音频轨',
+  toastOpened: '已打开',
+  toastSaved: '已保存',
+  toastAutoEditDone: '一键混剪完成（Ctrl+Z 可撤销）',
+  toastAutoEditEmpty: '请先导入视频或图片后再运行一键混剪',
+  toastCopiedAttrs: '已复制属性：',
+  toastCopyAttrsFirst: '请先复制片段属性（Ctrl+Shift+C）',
+  toastNoCompatibleClips: '没有可粘贴属性的未锁定片段',
+  toastPastedAttrs: '已粘贴属性至',
+  toastNoSilences: '未检测到超过 0.45 秒的静音段',
+  toastCutSilencesDone: '已切除静音段',
+  toastNoGaps: '未锁定轨道上没有空隙黑场',
+  toastClosedGaps: '已消除空隙黑场',
+  toastImportedCount: '已导入素材',
+  toastLoadingEngine: '正在初始化原生引擎...',
+  toastUnsaved: '未保存',
+  toastNewFolderPlaceholder: '新建文件夹名称...',
+  toastRenameFolderPlaceholder: '重命名文件夹...'
 }
 
 const JA_EXTRA: ExtraTranslationDict = {
@@ -1023,7 +1129,42 @@ const JA_EXTRA: ExtraTranslationDict = {
   casesImportBasicDemo: '基本デモ素材パックを読み込む (7点)',
   casesFooterHint: '全事例がローカル完結・MCP case_library (#65) 対応 · Ctrl+Z で元に戻せます',
   casesLoadedToast: '事例プロジェクトを読み込みました',
-  casesLoadFailed: '事例プロジェクトの読み込みに失敗しました'
+  casesLoadFailed: '事例プロジェクトの読み込みに失敗しました',
+
+  inspFrame: '解像度',
+  inspRate: 'フレームレート',
+  inspClips: 'クリップ数',
+  inspRange: '範囲',
+  inspTitle: 'タイトル',
+  inspSolid: '単色',
+  inspClip: 'クリップ',
+  inspClipsSelected: '件のクリップを選択',
+  inspTitleOverlay: 'タイトル合成',
+  inspSolidColor: '単色クリップ',
+  inspStateOn: 'オン',
+  inspStateOff: 'オフ',
+  inspStateHidden: '非表示',
+  toastNoDemoMedia: 'samples/media にデモ素材が見つかりません',
+  toastTrackLocked: '対象トラックがロックされています',
+  toastAddedVideoTrack: 'ビデオトラックを追加しました',
+  toastAddedAudioTrack: 'オーディオトラックを追加しました',
+  toastOpened: '開きました',
+  toastSaved: '保存しました',
+  toastAutoEditDone: '自動編集が完了しました（Ctrl+Z で戻す）',
+  toastAutoEditEmpty: '自動編集の前に動画または画像を読み込んでください',
+  toastCopiedAttrs: '属性をコピーしました:',
+  toastCopyAttrsFirst: '先にクリップ属性をコピーしてください (Ctrl+Shift+C)',
+  toastNoCompatibleClips: '貼り付け可能な未ロッククリップがありません',
+  toastPastedAttrs: '属性を貼り付けました:',
+  toastNoSilences: '0.45秒以上の無音区間は検出されませんでした',
+  toastCutSilencesDone: '無音区間をカットしました',
+  toastNoGaps: '未ロックトラックに空きギャップはありません',
+  toastClosedGaps: 'ギャップを削除しました',
+  toastImportedCount: '読み込み完了',
+  toastLoadingEngine: 'ネイティブエンジン起動中...',
+  toastUnsaved: '未保存',
+  toastNewFolderPlaceholder: '新しいフォルダ名...',
+  toastRenameFolderPlaceholder: 'フォルダ名を変更...'
 }
 
 const FR_EXTRA: ExtraTranslationDict = {
@@ -1279,7 +1420,42 @@ const FR_EXTRA: ExtraTranslationDict = {
   casesImportBasicDemo: 'Importer le pack Démo de base (7 fichiers)',
   casesFooterHint: '100 % local et pilotable via MCP case_library (#65) · Ctrl+Z annule le chargement',
   casesLoadedToast: 'Modèle de cas chargé',
-  casesLoadFailed: 'Échec du chargement du modèle'
+  casesLoadFailed: 'Échec du chargement du modèle',
+
+  inspFrame: 'Format',
+  inspRate: 'Cadence',
+  inspClips: 'Plans',
+  inspRange: 'Plage',
+  inspTitle: 'Titre',
+  inspSolid: 'Fond uni',
+  inspClip: 'Plan',
+  inspClipsSelected: 'plans sélectionnés',
+  inspTitleOverlay: 'Titre superposé',
+  inspSolidColor: 'Couleur unie',
+  inspStateOn: 'Activé',
+  inspStateOff: 'Désactivé',
+  inspStateHidden: 'Masqué',
+  toastNoDemoMedia: 'Aucun média démo trouvé dans samples/media',
+  toastTrackLocked: 'La piste cible est verrouillée',
+  toastAddedVideoTrack: 'Piste vidéo ajoutée',
+  toastAddedAudioTrack: 'Piste audio ajoutée',
+  toastOpened: 'Ouvert',
+  toastSaved: 'Enregistré',
+  toastAutoEditDone: 'Montage auto terminé (Ctrl+Z pour annuler)',
+  toastAutoEditEmpty: 'Importez d’abord des vidéos ou photos pour le montage auto',
+  toastCopiedAttrs: 'Attributs copiés depuis',
+  toastCopyAttrsFirst: 'Copiez d’abord les attributs d’un plan (Ctrl+Shift+C)',
+  toastNoCompatibleClips: 'Aucun plan déverrouillé compatible',
+  toastPastedAttrs: 'Attributs collés sur',
+  toastNoSilences: 'Aucun silence > 0,45s détecté',
+  toastCutSilencesDone: 'Silences supprimés',
+  toastNoGaps: 'Aucun espace vide sur les pistes déverrouillées',
+  toastClosedGaps: 'Espaces supprimés',
+  toastImportedCount: 'Importé(s)',
+  toastLoadingEngine: 'Initialisation du moteur natif...',
+  toastUnsaved: 'non enregistré',
+  toastNewFolderPlaceholder: 'Nom du dossier...',
+  toastRenameFolderPlaceholder: 'Renommer le dossier...'
 }
 
 const DE_EXTRA: ExtraTranslationDict = {
@@ -1535,7 +1711,42 @@ const DE_EXTRA: ExtraTranslationDict = {
   casesImportBasicDemo: 'Basis-Demopaket importieren (7 Dateien)',
   casesFooterHint: '100 % lokal & per MCP case_library (#65) steuerbar · Ctrl+Z macht das Laden rückgängig',
   casesLoadedToast: 'Fallstudie geladen',
-  casesLoadFailed: 'Fallstudie konnte nicht geladen werden'
+  casesLoadFailed: 'Fallstudie konnte nicht geladen werden',
+
+  inspFrame: 'Bildgröße',
+  inspRate: 'Bildrate',
+  inspClips: 'Clips',
+  inspRange: 'Bereich',
+  inspTitle: 'Titel',
+  inspSolid: 'Farbfläche',
+  inspClip: 'Clip',
+  inspClipsSelected: 'Clips ausgewählt',
+  inspTitleOverlay: 'Titel-Overlay',
+  inspSolidColor: 'Volltonfarbe',
+  inspStateOn: 'An',
+  inspStateOff: 'Aus',
+  inspStateHidden: 'Verborgen',
+  toastNoDemoMedia: 'Keine Demomedien in samples/media gefunden',
+  toastTrackLocked: 'Zielspur ist gesperrt',
+  toastAddedVideoTrack: 'Videospur hinzugefügt',
+  toastAddedAudioTrack: 'Audiospur hinzugefügt',
+  toastOpened: 'Geöffnet',
+  toastSaved: 'Gespeichert',
+  toastAutoEditDone: 'Auto-Schnitt fertig (Ctrl+Z zum Rückgängigmachen)',
+  toastAutoEditEmpty: 'Bitte zuerst Videos/Fotos für den Auto-Schnitt importieren',
+  toastCopiedAttrs: 'Attribute kopiert von',
+  toastCopyAttrsFirst: 'Zuerst Clip-Attribute kopieren (Ctrl+Shift+C)',
+  toastNoCompatibleClips: 'Keine kompatiblen entsperrten Clips',
+  toastPastedAttrs: 'Attribute eingefügt auf',
+  toastNoSilences: 'Keine Stille über 0,45s erkannt',
+  toastCutSilencesDone: 'Stille geschnitten',
+  toastNoGaps: 'Keine leeren Lücken auf entsperrten Spuren',
+  toastClosedGaps: 'Lücken geschlossen',
+  toastImportedCount: 'Importiert',
+  toastLoadingEngine: 'Native Engine wird geladen...',
+  toastUnsaved: 'ungespeichert',
+  toastNewFolderPlaceholder: 'Neuer Ordnername...',
+  toastRenameFolderPlaceholder: 'Ordner umbenennen...'
 }
 
 const KO_EXTRA: ExtraTranslationDict = {
@@ -1791,7 +2002,42 @@ const KO_EXTRA: ExtraTranslationDict = {
   casesImportBasicDemo: '기본 데모 미디어 팩 가져오기 (7개)',
   casesFooterHint: '100% 로컬 실행 및 MCP case_library (#65) 지원 · Ctrl+Z 로 실행 취소 가능',
   casesLoadedToast: '사례 템플릿을 불러왔습니다',
-  casesLoadFailed: '사례 템플릿 불러오기 실패'
+  casesLoadFailed: '사례 템플릿 불러오기 실패',
+
+  inspFrame: '해상도',
+  inspRate: '프레임률',
+  inspClips: '클립 수',
+  inspRange: '범위',
+  inspTitle: '타이틀',
+  inspSolid: '단색',
+  inspClip: '클립',
+  inspClipsSelected: '개 클립 선택됨',
+  inspTitleOverlay: '타이틀 오버레이',
+  inspSolidColor: '단색 배경',
+  inspStateOn: '켜짐',
+  inspStateOff: '꺼짐',
+  inspStateHidden: '숨김',
+  toastNoDemoMedia: 'samples/media 에서 내장 데모 미디어를 찾을 수 없습니다',
+  toastTrackLocked: '대상 트랙이 잠겨 있습니다',
+  toastAddedVideoTrack: '비디오 트랙이 추가되었습니다',
+  toastAddedAudioTrack: '오디오 트랙이 추가되었습니다',
+  toastOpened: '열었습니다',
+  toastSaved: '저장했습니다',
+  toastAutoEditDone: '자동 편집 완료 (Ctrl+Z 실행 취소)',
+  toastAutoEditEmpty: '자동 편집 전에 동영상이나 사진을 먼저 가져오세요',
+  toastCopiedAttrs: '속성 복사됨:',
+  toastCopyAttrsFirst: '먼저 클립 속성을 복사하세요 (Ctrl+Shift+C)',
+  toastNoCompatibleClips: '속성을 붙여넣을 수 있는 잠금 해제 클립이 없습니다',
+  toastPastedAttrs: '속성 붙여넣기 완료:',
+  toastNoSilences: '0.45초 이상의 무음 구간이 감지되지 않았습니다',
+  toastCutSilencesDone: '무음 구간 제거 완료',
+  toastNoGaps: '잠금 해제된 트랙에 빈틈이 없습니다',
+  toastClosedGaps: '빈틈 제거 완료',
+  toastImportedCount: '가져오기 완료',
+  toastLoadingEngine: '네이티브 엔진 초기화 중...',
+  toastUnsaved: '저장 안 됨',
+  toastNewFolderPlaceholder: '새 폴더 이름...',
+  toastRenameFolderPlaceholder: '폴더 이름 변경...'
 }
 
 const EXTRA_DICT: Record<AppLanguage, ExtraTranslationDict> = {

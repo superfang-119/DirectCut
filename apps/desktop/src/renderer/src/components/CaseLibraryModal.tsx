@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import {
@@ -68,17 +69,8 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
     }
   }, [ex.casesEmpty, ex.casesLoadFailed])
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [onClose])
+  const isBusy = Boolean(loadingCaseId)
+  const dialogRef = useDialogA11y(true, onClose, { busy: isBusy })
 
   const categoryLabels = useMemo<Record<'all' | CaseLibraryCategory, string>>(
     () => ({
@@ -110,17 +102,22 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
     return items.filter((item) => item.category === categoryFilter)
   }, [items, categoryFilter])
 
-  const isBusy = Boolean(loadingCaseId)
-
   return (
     <div
       className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={ex.casesModalTitle}
-      onClick={onClose}
+      onClick={() => {
+        if (!isBusy) onClose()
+      }}
     >
-      <div className="modal-sheet case-library-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ex.casesModalTitle}
+        className="modal-sheet case-library-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="case-library-header">
           <div className="case-library-heading">
             <div className="case-library-title-row">

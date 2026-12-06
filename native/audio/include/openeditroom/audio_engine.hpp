@@ -1,10 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -24,20 +26,35 @@ struct AudioMeterSnapshot {
 };
 
 /// Pure deterministic 48kHz stereo float32 multi-track audio mixer shared by:
-/// 1) miniaudio WASAPI realtime playback callback,
-/// 2) MediaExporter offline MP4/WAV export,
+/// 1) miniaudio WASAPI realtime playback callback (lock-free RCU snapshot, zero blocking DSP),
+/// 2) MediaExporter offline MP4/WAV export (deterministic exact DSP),
 /// 3) openeditroom-cli --selftest DSP verification.
 class AudioMixerCore {
 public:
     static constexpr uint32_t kSampleRate = 48000;
     static constexpr uint32_t kChannels = 2;
+    static constexpr size_t kDefaultCacheBudgetBytes = 512ULL * 1024ULL * 1024ULL;
+
+    AudioMixerCore();
+    ~AudioMixerCore();
+
+    AudioMixerCore(const AudioMixerCore&) = delete;
+    AudioMixerCore& operator=(const AudioMixerCore&) = delete;
 
     void set_project(const Project& project);
     void register_pcm_asset(const std::string& asset_id, std::vector<float> interleaved_48k_stereo);
     void clear_assets();
 
-    /// Renders `frame_count` stereo frames starting at `start_sample` into `out_interleaved`.
+    /// Configures byte budget for PCM / voice-isolation stems / WSOLA stretched LRU caches.
+    void set_cache_budget_bytes(size_t budget_bytes);
+    size_t cache_bytes() const;
+
+    /// Offline deterministic render (synchronously ensures WSOLA / Voice Isolation / Ducking).
     void render_block(int64_t start_sample, float* out_interleaved, size_t frame_count, AudioMeterSnapshot* meter_out = nullptr) const;
+
+    /// Realtime audio-thread safe render: uses immutable RCU snapshot + try_lock fallback (never blocks,
+    /// never runs STFT/WSOLA/activity scans on the audio thread; uncached DSP passes through raw PCM until ready).
+    void render_block_realtime(int64_t start_sample, float* out_interleaved, size_t frame_count, AudioMeterSnapshot* meter_out = nullptr) const;
 
     /// Computes equal-power or dip-to-black crossfade gain for a clip at timeline time `t`.
     static double equal_power_gain(double k) {
@@ -64,14 +81,69 @@ private:
         double end = 0.0;
     };
 
-    const std::vector<ActivitySpan>& get_track_activity_locked(const std::string& track_id) const;
+    struct ResolvedRealtimeClip {
+        MixClip mc;
+        std::shared_ptr<const std::vector<float>> pcm;
+        std::shared_ptr<const VoiceIsolationStems> vi_stems;
+        std::shared_ptr<const std::vector<float>> wsola_pcm;
+        std::shared_ptr<const std::vector<ActivitySpan>> duck_spans;
+        double base_gain = 1.0;
+        double clip_speed = 1.0;
+        float vi_bg_gain = 1.0f;
+        bool vi_on = false;
+    };
+
+    struct RealtimeSnapshot {
+        std::vector<ResolvedRealtimeClip> clips;
+    };
+
+    template <typename T>
+    struct LruEntry {
+        std::shared_ptr<T> value;
+        size_t bytes = 0;
+        uint64_t last_used = 0;
+    };
+
+    static void render_resolved_clips(
+        const std::vector<ResolvedRealtimeClip>& clips,
+        int64_t start_sample,
+        float* out_interleaved,
+        size_t frame_count,
+        AudioMeterSnapshot* meter_out
+    );
+
+    static std::vector<ActivitySpan> compute_track_activity(
+        const std::vector<MixClip>& active_clips,
+        const std::unordered_map<std::string, std::shared_ptr<const std::vector<float>>>& pcm_map,
+        const std::string& track_id
+    );
+
+    std::shared_ptr<const std::vector<ActivitySpan>> get_track_activity_locked(const std::string& track_id) const;
+    void publish_realtime_snapshot_locked() const;
+    void enforce_cache_budget_locked() const;
+    size_t total_cache_bytes_locked() const;
+    void schedule_background_dsp_locked();
+    void dsp_worker_loop();
 
     mutable std::mutex mu_;
     std::vector<MixClip> active_clips_;
-    std::unordered_map<std::string, std::shared_ptr<std::vector<float>>> pcm_cache_;
-    mutable std::unordered_map<std::string, std::shared_ptr<VoiceIsolationStems>> voice_stems_cache_;
-    mutable std::unordered_map<std::string, std::shared_ptr<std::vector<float>>> stretched_cache_;
-    mutable std::unordered_map<std::string, std::vector<ActivitySpan>> activity_cache_;
+    mutable uint64_t lru_tick_ = 0;
+    size_t cache_budget_bytes_ = kDefaultCacheBudgetBytes;
+
+    mutable std::unordered_map<std::string, LruEntry<std::vector<float>>> pcm_cache_;
+    mutable std::unordered_map<std::string, LruEntry<VoiceIsolationStems>> voice_stems_cache_;
+    mutable std::unordered_map<std::string, LruEntry<std::vector<float>>> stretched_cache_;
+    mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<ActivitySpan>>> activity_cache_;
+
+    // Tiny swap-only mutex for publishing/acquiring immutable realtime snapshots (try_lock on audio thread).
+    mutable std::mutex rt_snap_mu_;
+    mutable std::shared_ptr<const RealtimeSnapshot> rt_snapshot_;
+
+    // Lazy-started single background DSP worker for realtime WSOLA / VoiceIsolation / Duck precomputation.
+    std::condition_variable dsp_cv_;
+    std::thread dsp_worker_;
+    bool dsp_stop_ = false;
+    bool dsp_pending_ = false;
 };
 
 /// Realtime WASAPI / CoreAudio / PipeWire audio master clock engine powered by miniaudio.

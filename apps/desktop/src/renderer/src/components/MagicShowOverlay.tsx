@@ -423,7 +423,7 @@ function labelForOp(op: MagicShowOp, progress: number): string {
   }
 }
 
-export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
+export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
   enabled,
   project,
   thumbs,
@@ -455,10 +455,34 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
   const performerMenusRef = useRef<TransitionMenuProp[]>([])
   const performerCardsRef = useRef<GradeCardProp[]>([])
   const presenceMapRef = useRef<Map<string, PresenceSlot>>(new Map())
+  const cachedAnchorsRef = useRef<{ inspector: DOMRect | null; magicButton: DOMRect | null }>({
+    inspector: null,
+    magicButton: null
+  })
+  const ensureLoopRef = useRef<() => void>(() => {})
 
-  // Maintain image cache for real thumbnail drag ghosts
+  const refreshCachedAnchors = (): void => {
+    cachedAnchorsRef.current = {
+      inspector: getAnchorRect('inspector'),
+      magicButton: getAnchorRect('magic-button')
+    }
+  }
+
+  // Keep cached anchor rects fresh on viewport resize (zero per-frame getBoundingClientRect reflows)
+  useEffect(() => {
+    refreshCachedAnchors()
+    const onResize = (): void => refreshCachedAnchors()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  // Maintain bounded image cache for real thumbnail drag ghosts (prunes removed assets immediately)
   useEffect(() => {
     const cache = thumbImgsRef.current
+    const activeIds = new Set(Object.keys(thumbs))
+    for (const id of Array.from(cache.keys())) {
+      if (!activeIds.has(id)) cache.delete(id)
+    }
     for (const [id, url] of Object.entries(thumbs)) {
       const existing = cache.get(id)
       if (existing && existing.url === url) continue
@@ -474,6 +498,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
     swarmSessionRef.current = null
     magicMarksRef.current = null
     timelineRef.current?.resetFitAnimationBase()
+    timelineRef.current?.invalidateDynamic()
+    ensureLoopRef.current()
   }, [abortSeq, magicMarksRef, timelineRef])
 
   // Build and launch a 1:1 Swarm Show session when activeShowPlan arrives
@@ -807,6 +833,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
       nextFlashMs: 700, // First flash after 700ms, then every 300ms
       flashIdx: 0
     }
+    refreshCachedAnchors()
+    ensureLoopRef.current()
   }, [activeShowPlan, showTriggerSeq, magicMarksRef, timelineRef])
 
   // Listen to live external MCP SwarmEvent -> Performer (4x speed) + AgentPresence (12s bobbing linger)
@@ -966,6 +994,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
       const trimmedQueue = existingQueue.length >= 6 ? existingQueue.slice(-5) : existingQueue
       trimmedQueue.push(item)
       performerQueuesRef.current.set(agent, trimmedQueue)
+      refreshCachedAnchors()
+      ensureLoopRef.current()
     })
 
     return () => off?.()
@@ -1004,11 +1034,17 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
     }
   }, [])
 
-  // Single 60fps RAF compositor driving Swarm + Performer + AgentPresence
+  // Demand-driven 60fps RAF compositor driving Swarm + Performer + AgentPresence (0Hz idle when nothing is active!)
   useEffect(() => {
     let raf = 0
 
+    const scheduleNext = (): void => {
+      if (raf !== 0) return
+      raf = requestAnimationFrame(render)
+    }
+
     const render = (now: number): void => {
+      raf = 0
       const canvas = canvasRef.current
       const session = swarmSessionRef.current
       const hasPerformers = performerQueuesRef.current.size > 0
@@ -1021,8 +1057,9 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
         }
         if (!session && !hasPerformers && magicMarksRef.current) {
           magicMarksRef.current = null
+          timelineRef.current?.invalidateDynamic()
         }
-        raf = requestAnimationFrame(render)
+        // Sleep at 0Hz until a new show plan or MCP swarm event wakes ensureLoopRef!
         return
       }
 
@@ -1036,15 +1073,14 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
         canvas.height = th
       }
       const ctx = canvas.getContext('2d')
-      if (!ctx) {
-        raf = requestAnimationFrame(render)
-        return
-      }
+      if (!ctx) return
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       ctx.clearRect(0, 0, vw, vh)
 
       const marks = createEmptyMagicMarks()
       let hasAnyMarks = false
+      const cachedInspector = cachedAnchorsRef.current.inspector ?? getAnchorRect('inspector')
+      const cachedMagicBtn = cachedAnchorsRef.current.magicButton ?? getAnchorRect('magic-button')
 
       // ================================================================
       // MODE A: Swarm Show (14–64 golden-angle cursors + 4 props + Fit)
@@ -1073,7 +1109,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
 
         // Prop 2: Inspector stacked GRADE cards backdrop (up to 4 cards, 96px tall)
         const knobBySlot = new Map<number, Point>()
-        const inspectorRect = getAnchorRect('inspector')
+        const inspectorRect = cachedInspector
         if (inspectorRect && session.gradeCards.length > 0 && relMs >= session.gradeStartMs && relMs <= session.gradeEndMs) {
           const bgIn = Math.min(1, (relMs - session.gradeStartMs) / 180)
           const bgOut = Math.min(1, (session.gradeEndMs - relMs) / 180)
@@ -1107,7 +1143,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
           if (hit) menuHitPoints.set(m, hit)
         }
 
-        const btnRect = getAnchorRect('magic-button')
+        const btnRect = cachedMagicBtn
         const home: Point = btnRect
           ? { x: btnRect.left + btnRect.width * 0.5, y: btnRect.top + btnRect.height * 0.5 }
           : { x: vw * 0.65, y: 20 }
@@ -1282,7 +1318,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
       for (const m of performerMenusRef.current) {
         drawTransitionMenu(ctx, m, now)
       }
-      const inspRect = getAnchorRect('inspector')
+      const inspRect = cachedInspector
       performerCardsRef.current = performerCardsRef.current.filter((c) => now <= c.flyEndMs)
       if (inspRect) {
         const cw = Math.max(180, inspRect.width - 24)
@@ -1397,13 +1433,29 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
         drawVectorPointer(ctx, slot.x, slot.y + bobY, slot.color, 1.0, alpha, agent)
       }
 
+      const hadMarks = magicMarksRef.current !== null
       magicMarksRef.current = hasAnyMarks ? marks : null
-      raf = requestAnimationFrame(render)
+      if (hasAnyMarks || hadMarks) {
+        timelineRef.current?.invalidateDynamic()
+      }
+
+      if (swarmSessionRef.current || performerQueuesRef.current.size > 0 || presenceMapRef.current.size > 0) {
+        scheduleNext()
+      } else {
+        // Schedule one final cleanup pass to ensure cleared canvas if last presence just expired
+        scheduleNext()
+      }
     }
 
-    raf = requestAnimationFrame(render)
-    return () => cancelAnimationFrame(raf)
+    ensureLoopRef.current = scheduleNext
+    if (swarmSessionRef.current || performerQueuesRef.current.size > 0 || presenceMapRef.current.size > 0) {
+      scheduleNext()
+    }
+    return () => {
+      ensureLoopRef.current = () => {}
+      if (raf !== 0) cancelAnimationFrame(raf)
+    }
   }, [magicMarksRef, timelineRef, landedClipIdsRef])
 
   return <canvas ref={canvasRef} className="magic-show-canvas" aria-hidden="true" />
-}
+})

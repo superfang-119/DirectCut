@@ -47,7 +47,7 @@ struct AudioEngine::Impl {
         if (self->playing.load(std::memory_order_acquire)) {
             int64_t pos = self->playhead_samples.load(std::memory_order_relaxed);
             AudioMeterSnapshot snap{};
-            self->mixer->render_block(pos, out, frame_count, &snap);
+            self->mixer->render_block_realtime(pos, out, frame_count, &snap);
             pos += frame_count;
 
             if (self->loop_enabled.load(std::memory_order_relaxed)) {
@@ -71,7 +71,7 @@ struct AudioEngine::Impl {
         if (stotal > 0 && spos < stotal) {
             const int32_t take = std::min<int32_t>(static_cast<int32_t>(frame_count), stotal - spos);
             const int64_t origin = self->scrub_origin.load(std::memory_order_relaxed);
-            self->mixer->render_block(origin + spos, out, static_cast<size_t>(take), nullptr);
+            self->mixer->render_block_realtime(origin + spos, out, static_cast<size_t>(take), nullptr);
             for (int32_t i = 0; i < take; ++i) {
                 const int32_t idx = spos + i;
                 float env = 1.0f;

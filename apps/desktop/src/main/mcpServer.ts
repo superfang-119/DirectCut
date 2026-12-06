@@ -272,6 +272,36 @@ export class DesktopMcpServer {
   private clients = new Map<string, McpClientInfo>()
   private draftOwners = new Map<string, string>()
   private logs: McpActivityLog[] = []
+  private cachedToolCount: number | null = null
+  private static readonly MAX_CLIENTS = 64
+  private static readonly MAX_DRAFT_OWNERS = 64
+  private static readonly MAX_BODY_BYTES = 32 * 1024 * 1024
+
+  private pruneClientsIfNeeded(): void {
+    while (this.clients.size > DesktopMcpServer.MAX_CLIENTS) {
+      let oldestKey: string | null = null
+      let oldestTs = Infinity
+      for (const [k, info] of this.clients.entries()) {
+        if (info.lastSeen < oldestTs) {
+          oldestTs = info.lastSeen
+          oldestKey = k
+        }
+      }
+      if (!oldestKey) break
+      this.clients.delete(oldestKey)
+    }
+  }
+
+  private trackDraftOwner(token: string, owner: string): void {
+    if (!token) return
+    if (this.draftOwners.has(token)) this.draftOwners.delete(token)
+    this.draftOwners.set(token, owner)
+    while (this.draftOwners.size > DesktopMcpServer.MAX_DRAFT_OWNERS) {
+      const firstKey = this.draftOwners.keys().next().value
+      if (!firstKey) break
+      this.draftOwners.delete(firstKey)
+    }
+  }
 
   constructor(
     private readonly onProjectMutated: (roomJson: string) => void,
@@ -307,11 +337,15 @@ export class DesktopMcpServer {
   }
 
   private resolveToolCount(): number {
+    if (this.cachedToolCount !== null) return this.cachedToolCount
     try {
       const addon = getNativeAddon()
       if (addon?.mcpToolList) {
         const list = JSON.parse(addon.mcpToolList())
-        if (Array.isArray(list)) return list.length
+        if (Array.isArray(list) && list.length > 0) {
+          this.cachedToolCount = list.length
+          return this.cachedToolCount
+        }
       }
     } catch {
       // fallback
@@ -398,11 +432,30 @@ export class DesktopMcpServer {
 
     const chunks: Buffer[] = []
     let total = 0
+    let rejectedTooLarge = false
     req.on('data', (chunk: Buffer) => {
+      if (rejectedTooLarge) return
       total += chunk.length
-      if (total <= 32 * 1024 * 1024) chunks.push(chunk)
+      if (total > DesktopMcpServer.MAX_BODY_BYTES) {
+        rejectedTooLarge = true
+        chunks.length = 0
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32600, message: 'Payload Too Large (max 32 MB)' }
+            })
+          )
+        }
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
     })
     req.on('end', () => {
+      if (rejectedTooLarge) return
       const body = Buffer.concat(chunks).toString('utf8')
       this.dispatchBody(rawUrl, req.headers, body, res)
     })
@@ -442,6 +495,7 @@ export class DesktopMcpServer {
       const info = (params.clientInfo as Record<string, unknown>) || {}
       clientName = normalizeClientName(typeof info.name === 'string' ? info.name : 'Agent')
       this.clients.set(sessionId, { id: sessionId, name: clientName, lastSeen: Date.now(), calls: 0 })
+      this.pruneClientsIfNeeded()
     } else if (sessionId) {
       const existing = this.clients.get(sessionId)
       if (existing) {
@@ -449,6 +503,7 @@ export class DesktopMcpServer {
         clientName = existing.name
       } else if (!draftToken) {
         this.clients.set(sessionId, { id: sessionId, name: 'Agent', lastSeen: Date.now(), calls: 0 })
+        this.pruneClientsIfNeeded()
       }
     }
     if (draftToken && clientName === 'Agent') {
@@ -536,7 +591,7 @@ export class DesktopMcpServer {
             const txt = respObj.result?.content?.[0]?.text
             if (txt) {
               const opened = JSON.parse(txt) as { token?: string }
-              if (opened.token) this.draftOwners.set(opened.token, clientName)
+              if (opened.token) this.trackDraftOwner(opened.token, clientName)
             }
           } catch {
             // ignore

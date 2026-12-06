@@ -58,31 +58,45 @@ std::string build_cache_key(const TextStyle& s, uint32_t w, uint32_t h) {
 
 struct TextRenderCache {
     static constexpr size_t kMaxEntries = 48;
+    static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL; // 128 MB byte cap (prevents 4K 1.59GB blowup)
+    using Payload = std::shared_ptr<const std::vector<uint8_t>>;
+    struct Item {
+        std::string key;
+        Payload data;
+        size_t bytes = 0;
+    };
     std::mutex mu;
-    std::list<std::pair<std::string, std::vector<uint8_t>>> lru;
+    std::list<Item> lru;
     std::unordered_map<std::string, decltype(lru)::iterator> index;
+    size_t total_bytes = 0;
 
-    bool find(const std::string& key, std::vector<uint8_t>& out) {
+    Payload find(const std::string& key) {
         std::lock_guard<std::mutex> lk(mu);
         auto it = index.find(key);
-        if (it == index.end()) return false;
+        if (it == index.end()) return nullptr;
         lru.splice(lru.begin(), lru, it->second);
-        out = it->second->second;
-        return true;
+        return it->second->data;
     }
 
-    void put(const std::string& key, const std::vector<uint8_t>& val) {
+    void put(const std::string& key, const Payload& val) {
+        if (!val) return;
+        const size_t bytes = val->size();
         std::lock_guard<std::mutex> lk(mu);
         auto it = index.find(key);
         if (it != index.end()) {
-            it->second->second = val;
+            total_bytes = (total_bytes >= it->second->bytes) ? (total_bytes - it->second->bytes) : 0;
+            it->second->data = val;
+            it->second->bytes = bytes;
+            total_bytes += bytes;
             lru.splice(lru.begin(), lru, it->second);
-            return;
+        } else {
+            lru.push_front({key, val, bytes});
+            index[key] = lru.begin();
+            total_bytes += bytes;
         }
-        lru.emplace_front(key, val);
-        index[key] = lru.begin();
-        while (lru.size() > kMaxEntries) {
-            index.erase(lru.back().first);
+        while (lru.size() > 1 && (lru.size() > kMaxEntries || total_bytes > kMaxBytes)) {
+            total_bytes = (total_bytes >= lru.back().bytes) ? (total_bytes - lru.back().bytes) : 0;
+            index.erase(lru.back().key);
             lru.pop_back();
         }
     }
@@ -636,17 +650,25 @@ std::vector<SrtCue> load_sidecar_srt_cached(const std::string& media_path) {
 
 } // namespace
 
-std::vector<uint8_t> render_text_layer_rgba(const TextStyle& style, uint32_t out_width, uint32_t out_height) {
+std::shared_ptr<const std::vector<uint8_t>> render_text_layer_rgba_shared(
+    const TextStyle& style,
+    uint32_t out_width,
+    uint32_t out_height
+) {
     if (style.text.empty() || out_width == 0 || out_height == 0) {
-        return std::vector<uint8_t>(static_cast<size_t>(out_width) * out_height * 4, 0);
+        return std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(out_width) * out_height * 4, 0);
     }
     const std::string key = build_cache_key(style, out_width, out_height);
-    std::vector<uint8_t> cached;
-    if (text_cache().find(key, cached)) return cached;
+    if (auto cached = text_cache().find(key)) return cached;
 
-    auto rendered = rasterize_text_gdiplus(style, out_width, out_height);
+    auto rendered = std::make_shared<std::vector<uint8_t>>(rasterize_text_gdiplus(style, out_width, out_height));
     text_cache().put(key, rendered);
     return rendered;
+}
+
+std::vector<uint8_t> render_text_layer_rgba(const TextStyle& style, uint32_t out_width, uint32_t out_height) {
+    auto shared = render_text_layer_rgba_shared(style, out_width, out_height);
+    return shared ? *shared : std::vector<uint8_t>{};
 }
 
 std::string apply_caption_fixes_text(const Project& project, std::string text) {
@@ -708,7 +730,7 @@ std::string resolve_caption_text_at(const Project& project, double time_sec) {
     return "";
 }
 
-std::vector<uint8_t> render_caption_layer_rgba(
+std::shared_ptr<const std::vector<uint8_t>> render_caption_layer_rgba_shared(
     const std::string& text,
     const CaptionStyle& style,
     uint32_t out_width,
@@ -724,7 +746,17 @@ std::vector<uint8_t> render_caption_layer_rgba(
     ts.y = std::clamp(style.y, 0.1, 0.95);
     ts.outline = TextOutline{true, RGBA::black(), std::max(3.0, ts.size * 0.08)};
     ts.shadow = TextShadow{true, RGBA::black(), 0.72, 10.0, 4.0};
-    return render_text_layer_rgba(ts, out_width, out_height);
+    return render_text_layer_rgba_shared(ts, out_width, out_height);
+}
+
+std::vector<uint8_t> render_caption_layer_rgba(
+    const std::string& text,
+    const CaptionStyle& style,
+    uint32_t out_width,
+    uint32_t out_height
+) {
+    auto shared = render_caption_layer_rgba_shared(text, style, out_width, out_height);
+    return shared ? *shared : std::vector<uint8_t>{};
 }
 
 namespace {

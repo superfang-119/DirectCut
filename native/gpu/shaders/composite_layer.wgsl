@@ -31,7 +31,7 @@ struct LayerUniforms {
     mask_corners : f32,  // 0..100
     mask_feather : f32,  // normalized fraction of height
     mask_shadow : f32,   // 0..100
-    _pad0 : f32,
+    flags : u32,         // bit0 = clear_base (skip base_tex load), bit1 = lut_bypass (skip 3D LUT sample)
 };
 
 @group(0) @binding(0) var base_tex : texture_2d<f32>;
@@ -64,7 +64,12 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         return;
     }
 
-    var out_px = textureLoad(base_tex, vec2<i32>(gid.xy), 0);
+    var out_px : vec4<f32>;
+    if ((u.flags & 1u) != 0u) {
+        out_px = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    } else {
+        out_px = textureLoad(base_tex, vec2<i32>(gid.xy), 0);
+    }
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let aspect = f32(dims.x) / max(1.0, f32(dims.y));
 
@@ -127,12 +132,15 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         mask_alpha = eval_mask_alpha(src_uv, aspect);
     }
 
-    // Apply unified 32x32x32 3D LUT (Look/.cube + Grade + Hue/Sat + Levels)
-    let lut_n = 32.0;
-    let l_scale = (lut_n - 1.0) / lut_n;
-    let l_off = 0.5 / lut_n;
-    let lut_uvw = clamp(layer_px.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * l_scale + vec3<f32>(l_off);
-    let graded = textureSampleLevel(lut_tex, lin_sampler, lut_uvw, 0.0).rgb;
+    // Apply unified 32x32x32 3D LUT (Look/.cube + Grade + Hue/Sat + Levels), bypassed when identity
+    var graded = layer_px.rgb;
+    if ((u.flags & 2u) == 0u) {
+        let lut_n = 32.0;
+        let l_scale = (lut_n - 1.0) / lut_n;
+        let l_off = 0.5 / lut_n;
+        let lut_uvw = clamp(layer_px.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * l_scale + vec3<f32>(l_off);
+        graded = textureSampleLevel(lut_tex, lin_sampler, lut_uvw, 0.0).rgb;
+    }
 
     let alpha = clamp(layer_px.a * key_alpha * mask_alpha * u.opacity, 0.0, 1.0);
     let out_rgb = graded * alpha + out_px.rgb * (1.0 - alpha);

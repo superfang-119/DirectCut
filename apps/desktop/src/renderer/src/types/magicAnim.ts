@@ -81,6 +81,7 @@ export interface TimelineCanvasHandle {
   getTimelineBodyRect: () => DOMRect | null
   fitTimelineAnimated: (targetDuration: number, progress: number) => void
   resetFitAnimationBase: () => void
+  invalidateDynamic: () => void
 }
 
 export function createEmptyMagicMarks(): MagicMarks {
