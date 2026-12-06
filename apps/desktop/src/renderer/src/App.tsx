@@ -71,9 +71,10 @@ export const App: React.FC = () => {
   const [assetBpm, setAssetBpm] = useState<Record<string, number>>({})
   const [aiSearchIds, setAiSearchIds] = useState<Set<string> | null>(null)
   const [projectPath, setProjectPath] = useState<string>('')
-  const [libWidth, setLibWidth] = useState(252)
+  const [libWidth, setLibWidth] = useState(268)
   const [timelineHeight, setTimelineHeight] = useState(320)
   const [searchQuery, setSearchQuery] = useState('')
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all')
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null)
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [waveforms, setWaveforms] = useState<Record<string, number[]>>({})
@@ -595,6 +596,7 @@ export const App: React.FC = () => {
   }, [togglePlayback, doUndo, doRedo, handleSaveRoom, handleOpenRoom, importFiles, mutateProject, selectedClipId, project.clips])
 
   const filteredAssets = project.assets.filter((a) => {
+    if (mediaFilter !== 'all' && a.kind !== mediaFilter) return false
     const q = searchQuery.trim().toLowerCase()
     if (!q) return true
     if (a.name.toLowerCase().includes(q.replace(/"/g, ''))) return true
@@ -691,7 +693,7 @@ export const App: React.FC = () => {
             padding: '6px 12px',
             borderRadius: 6,
             fontSize: 11,
-            background: 'var(--bg-elevated)',
+            background: 'var(--raised)',
             border: '1px solid var(--accent)',
             color: 'var(--text)'
           }}
@@ -710,7 +712,9 @@ export const App: React.FC = () => {
           }}
         >
           <div className="pane-header">
-            <span className="section-label">MEDIA</span>
+            <span className="section-label">
+              MEDIA{project.assets.length > 0 ? ` (${filteredAssets.length}/${project.assets.length})` : ''}
+            </span>
             <button
               className="tool-btn active"
               onClick={() => void window.openEditroom?.openImportDialog().then(importFiles)}
@@ -725,44 +729,89 @@ export const App: React.FC = () => {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
+          {project.assets.length > 0 && (
+            <div className="media-filter-bar">
+              {(
+                [
+                  ['all', 'All'],
+                  ['video', 'Video'],
+                  ['image', 'Image'],
+                  ['audio', 'Audio']
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  className={`media-filter-pill ${mediaFilter === k ? 'active' : ''}`}
+                  onClick={() => setMediaFilter(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="media-grid">
             {filteredAssets.length === 0 ? (
               <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
-                Drop video, audio, or images anywhere<br />or click <strong>+ Import</strong> (Ctrl+I)
+                {project.assets.length === 0 ? (
+                  <>
+                    Drop video, audio, or images anywhere<br />or click <strong>+ Import</strong> (Ctrl+I)
+                  </>
+                ) : (
+                  'No matching media'
+                )}
               </div>
             ) : (
-              filteredAssets.map((a) => (
-                <div
-                  key={a.id}
-                  className="media-card"
-                  onDoubleClick={() => appendAssetToTimeline(a)}
-                  title="Double-click to append to timeline"
-                >
+              filteredAssets.map((a) => {
+                const durSec = Math.max(0, Math.floor(a.duration || 0))
+                const durLabel = `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}`
+                const metaTitle =
+                  a.kind === 'image'
+                    ? `${a.name} (${a.width}×${a.height}) — Double-click or click + to add`
+                    : `${a.name} (${durLabel}${a.width ? ` · ${a.width}×${a.height}` : ''}) — Double-click or click + to add`
+                return (
                   <div
-                    className="media-thumb"
-                    style={{
-                      background: thumbs[a.id]
-                        ? `url(${thumbs[a.id]}) center/cover no-repeat`
-                        : a.kind === 'audio'
-                          ? 'linear-gradient(135deg,#244d35,#132319)'
-                          : 'linear-gradient(135deg,#2b3a4a,#141920)'
-                    }}
+                    key={a.id}
+                    className="media-card"
+                    onDoubleClick={() => appendAssetToTimeline(a)}
+                    title={metaTitle}
                   >
-                    {assetBpm[a.id] && (
-                      <span
-                        className="media-duration mono"
-                        style={{ left: 4, right: 'auto', background: 'rgba(255,74,28,0.85)', color: '#fff' }}
+                    <div
+                      className="media-thumb"
+                      style={
+                        thumbs[a.id]
+                          ? undefined
+                          : {
+                              background:
+                                a.kind === 'audio'
+                                  ? 'linear-gradient(135deg,#244d35,#132319)'
+                                  : 'linear-gradient(135deg,#2b3a4a,#141920)'
+                            }
+                      }
+                    >
+                      {thumbs[a.id] && <img className="media-thumb-img" src={thumbs[a.id]} alt={a.name} draggable={false} />}
+                      {assetBpm[a.id] ? (
+                        <span className="media-badge-tl bpm mono">{assetBpm[a.id]} BPM</span>
+                      ) : a.kind === 'image' ? (
+                        <span className="media-badge-tl mono">IMG</span>
+                      ) : a.kind === 'audio' ? (
+                        <span className="media-badge-tl mono">AUD</span>
+                      ) : null}
+                      <button
+                        className="media-add-btn"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          appendAssetToTimeline(a)
+                        }}
+                        title="Add to timeline"
                       >
-                        {assetBpm[a.id]} BPM
-                      </span>
-                    )}
-                    <span className="media-duration mono">
-                      {Math.floor(a.duration / 60)}:{String(Math.floor(a.duration % 60)).padStart(2, '0')}
-                    </span>
+                        +
+                      </button>
+                      {a.kind !== 'image' && <span className="media-duration mono">{durLabel}</span>}
+                    </div>
+                    <span className="media-name">{a.name}</span>
                   </div>
-                  <span className="media-name">{a.name}</span>
-                </div>
-              ))
+                )
+              })
             )}
           </div>
         </aside>

@@ -124,6 +124,24 @@
   user-select: none;
 }
 
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(140, 140, 136, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(140, 140, 136, 0.5);
+}
+
 html,
 body,
 #root {
@@ -278,6 +296,9 @@ body,
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   border-right: 1px solid var(--stroke);
 }
 
@@ -293,8 +314,9 @@ body,
 }
 
 .search-box {
-  margin: 8px 12px;
+  margin: 8px 10px 6px;
   height: 28px;
+  flex-shrink: 0;
   background: var(--field);
   border: 1px solid var(--stroke);
   border-radius: 6px;
@@ -308,12 +330,55 @@ body,
   border-color: var(--accent);
 }
 
+.media-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px 6px;
+  flex-shrink: 0;
+}
+
+.media-filter-pill {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 100ms ease-out, color 100ms ease-out;
+}
+
+.media-filter-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.media-filter-pill.active {
+  background: var(--raised);
+  border-color: var(--stroke);
+  color: var(--text);
+  font-weight: 500;
+}
+
 .media-grid {
-  padding: 4px 12px 12px;
+  flex: 1;
+  min-height: 0;
+  padding: 4px 10px 12px;
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
   gap: 8px;
+  align-content: start;
+  align-items: start;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
 
 .media-card {
@@ -321,33 +386,113 @@ body,
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  width: 100%;
+  padding: 4px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 100ms ease-out, border-color 100ms ease-out;
+}
+
+.media-card:hover {
+  background: var(--hover);
+  border-color: var(--stroke);
 }
 
 .media-thumb {
+  width: 100%;
   aspect-ratio: 16 / 9;
-  border-radius: 6px;
+  border-radius: 5px;
   border: 1px solid var(--stroke);
+  background: var(--field);
   position: relative;
   overflow: hidden;
+  flex-shrink: 0;
+}
+
+.media-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.media-badge-tl {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #e4e4e0;
+  font-size: 9px;
+  line-height: 1.3;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+}
+
+.media-badge-tl.bpm {
+  background: rgba(255, 74, 28, 0.88);
+  color: #ffffff;
 }
 
 .media-duration {
   position: absolute;
   right: 4px;
   bottom: 4px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.72);
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.76);
   color: #f2f2f0;
-  font-size: 10px;
+  font-size: 9.5px;
+  line-height: 1.3;
+  pointer-events: none;
+}
+
+.media-add-btn {
+  position: absolute;
+  right: 4px;
+  top: 4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 100ms ease-out, background 100ms ease-out;
+}
+
+.media-card:hover .media-add-btn {
+  opacity: 1;
+}
+
+.media-add-btn:hover {
+  background: var(--accent);
+  border-color: var(--accent);
 }
 
 .media-name {
+  display: block;
+  width: 100%;
+  min-width: 0;
   font-size: 11px;
+  line-height: 1.35;
   color: var(--text-dim);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.media-card:hover .media-name {
+  color: var(--text);
 }
 
 .splitter-v {
