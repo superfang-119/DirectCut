@@ -1,0 +1,342 @@
+import React from 'react'
+import type { Clip, RGBA, TextOutline, TextShadow, TextStyle } from '../types/project'
+
+const SWATCH_COLORS: Array<{ label: string; rgba: RGBA; hex: string }> = [
+  { label: 'Black', rgba: { r: 0.04, g: 0.04, b: 0.05, a: 1 }, hex: '#0a0a0d' },
+  { label: 'Charcoal', rgba: { r: 0.14, g: 0.14, b: 0.16, a: 1 }, hex: '#242429' },
+  { label: 'Slate Blue', rgba: { r: 0.16, g: 0.28, b: 0.42, a: 1 }, hex: '#29476b' },
+  { label: 'Warm Amber', rgba: { r: 0.54, g: 0.34, b: 0.19, a: 1 }, hex: '#8a5730' },
+  { label: 'Crimson', rgba: { r: 0.68, g: 0.18, b: 0.18, a: 1 }, hex: '#ad2e2e' },
+  { label: 'Forest', rgba: { r: 0.15, g: 0.38, b: 0.26, a: 1 }, hex: '#266142' },
+  { label: 'Accent Orange', rgba: { r: 1, g: 0.29, b: 0.11, a: 1 }, hex: '#ff4a1c' },
+  { label: 'Pure White', rgba: { r: 1, g: 1, b: 1, a: 1 }, hex: '#ffffff' },
+  { label: 'Chroma Green', rgba: { r: 0, g: 0.694, b: 0.251, a: 1 }, hex: '#00b140' },
+  { label: 'Chroma Blue', rgba: { r: 0, g: 0.278, b: 0.733, a: 1 }, hex: '#0047bb' }
+]
+
+const FONT_OPTIONS = [
+  'Helvetica',
+  'Segoe UI',
+  'Microsoft YaHei',
+  'Arial',
+  'Georgia',
+  'Impact',
+  'Consolas'
+]
+
+export function rgbaToHex(c: RGBA): string {
+  const ch = (v: number): string =>
+    Math.max(0, Math.min(255, Math.round(v * 255)))
+      .toString(16)
+      .padStart(2, '0')
+  return `#${ch(c.r)}${ch(c.g)}${ch(c.b)}`
+}
+
+export function hexToRgba(hex: string, alpha = 1): RGBA {
+  const clean = hex.replace('#', '')
+  if (clean.length !== 6) return { r: 1, g: 1, b: 1, a: alpha }
+  const r = parseInt(clean.slice(0, 2), 16) / 255
+  const g = parseInt(clean.slice(2, 4), 16) / 255
+  const b = parseInt(clean.slice(4, 6), 16) / 255
+  return { r, g, b, a: alpha }
+}
+
+interface TextInspectorProps {
+  clip: Clip
+  onUpdateClipLive: (patch: Partial<Clip>) => void
+  onCommit: () => void
+}
+
+export const TextInspectorSection: React.FC<TextInspectorProps> = ({
+  clip,
+  onUpdateClipLive,
+  onCommit
+}) => {
+  const text: TextStyle = clip.text ?? {
+    string: 'Title',
+    fontName: 'Helvetica',
+    bold: true,
+    size: 110,
+    color: { r: 1, g: 1, b: 1, a: 1 },
+    x: 0.5,
+    y: 0.5
+  }
+  const outline: TextOutline = text.outline ?? {
+    on: false,
+    color: { r: 0, g: 0, b: 0, a: 1 },
+    width: 6
+  }
+  const shadow: TextShadow = text.shadow ?? {
+    on: false,
+    color: { r: 0, g: 0, b: 0, a: 1 },
+    opacity: 0.6,
+    blur: 14,
+    distance: 5
+  }
+
+  const updateText = (patch: Partial<TextStyle>, commit = false): void => {
+    onUpdateClipLive({ text: { ...text, ...patch } })
+    if (commit) onCommit()
+  }
+
+  return (
+    <div className="inspector-section">
+      <div className="section-label" style={{ marginBottom: 8 }}>TITLE TEXT</div>
+      <textarea
+        className="inspector-textarea"
+        rows={2}
+        value={text.string}
+        placeholder="Enter title text..."
+        onChange={(e) => updateText({ string: e.target.value })}
+        onBlur={onCommit}
+      />
+
+      <div className="param-row" style={{ gridTemplateColumns: '64px 1fr auto', marginTop: 6 }}>
+        <span style={{ color: 'var(--text-dim)' }}>Font</span>
+        <select
+          className="search-box"
+          style={{ margin: 0, height: 24, fontSize: 11 }}
+          value={FONT_OPTIONS.includes(text.fontName) ? text.fontName : 'Helvetica'}
+          onChange={(e) => updateText({ fontName: e.target.value }, true)}
+        >
+          {FONT_OPTIONS.map((f) => (
+            <option key={f} value={f}>{f}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className={`tool-btn ${text.bold ? 'active' : ''}`}
+          style={{ height: 24, padding: '0 8px', fontWeight: 700 }}
+          onClick={() => updateText({ bold: !text.bold }, true)}
+          title="Toggle Bold"
+        >
+          B
+        </button>
+      </div>
+
+      <div className="param-row">
+        <span style={{ color: 'var(--text-dim)' }}>Size</span>
+        <input
+          type="range"
+          min={18}
+          max={260}
+          step={1}
+          value={text.size}
+          onChange={(e) => updateText({ size: Number(e.target.value) })}
+          onMouseUp={onCommit}
+        />
+        <span className="param-val mono">{Math.round(text.size)}</span>
+      </div>
+
+      <div className="param-row" style={{ gridTemplateColumns: '76px 34px 1fr' }}>
+        <span style={{ color: 'var(--text-dim)' }}>Color</span>
+        <input
+          type="color"
+          className="color-picker-input"
+          value={rgbaToHex(text.color)}
+          onChange={(e) => updateText({ color: hexToRgba(e.target.value, text.color.a) })}
+          onBlur={onCommit}
+        />
+        <span className="param-val mono">{rgbaToHex(text.color).toUpperCase()}</span>
+      </div>
+
+      <div className="param-row">
+        <span style={{ color: 'var(--text-dim)' }}>Pos X</span>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          value={text.x}
+          onChange={(e) => updateText({ x: Number(e.target.value) })}
+          onMouseUp={onCommit}
+        />
+        <span className="param-val mono">{Math.round(text.x * 100)}%</span>
+      </div>
+
+      <div className="param-row">
+        <span style={{ color: 'var(--text-dim)' }}>Pos Y</span>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          value={text.y}
+          onChange={(e) => updateText({ y: Number(e.target.value) })}
+          onMouseUp={onCommit}
+        />
+        <span className="param-val mono">{Math.round(text.y * 100)}%</span>
+      </div>
+
+      <div style={{ display: 'flex', gap: 4, marginTop: 4, marginBottom: 8 }}>
+        <button
+          type="button"
+          className="tool-btn"
+          style={{ flex: 1, height: 22, fontSize: 10, justifyContent: 'center' }}
+          onClick={() => updateText({ x: 0.5, y: 0.5 }, true)}
+        >
+          Center
+        </button>
+        <button
+          type="button"
+          className="tool-btn"
+          style={{ flex: 1, height: 22, fontSize: 10, justifyContent: 'center' }}
+          onClick={() => updateText({ x: 0.5, y: 0.82 }, true)}
+        >
+          Lower 3rd
+        </button>
+        <button
+          type="button"
+          className="tool-btn"
+          style={{ flex: 1, height: 22, fontSize: 10, justifyContent: 'center' }}
+          onClick={() => updateText({ x: 0.5, y: 0.18 }, true)}
+        >
+          Top
+        </button>
+      </div>
+
+      <div className="inspector-subrow">
+        <label className="inspector-check">
+          <input
+            type="checkbox"
+            checked={outline.on}
+            onChange={(e) => updateText({ outline: { ...outline, on: e.target.checked } }, true)}
+          />
+          <span>Outline</span>
+        </label>
+        {outline.on && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input
+              type="color"
+              className="color-picker-input"
+              value={rgbaToHex(outline.color)}
+              onChange={(e) => updateText({ outline: { ...outline, on: true, color: hexToRgba(e.target.value, 1) } })}
+              onBlur={onCommit}
+            />
+            <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)' }}>{Math.round(outline.width)}px</span>
+          </div>
+        )}
+      </div>
+      {outline.on && (
+        <div className="param-row">
+          <span style={{ color: 'var(--text-dim)' }}>Width</span>
+          <input
+            type="range"
+            min={1}
+            max={24}
+            step={1}
+            value={outline.width}
+            onChange={(e) => updateText({ outline: { ...outline, on: true, width: Number(e.target.value) } })}
+            onMouseUp={onCommit}
+          />
+          <span className="param-val mono">{Math.round(outline.width)}px</span>
+        </div>
+      )}
+
+      <div className="inspector-subrow" style={{ marginTop: 4 }}>
+        <label className="inspector-check">
+          <input
+            type="checkbox"
+            checked={shadow.on}
+            onChange={(e) => updateText({ shadow: { ...shadow, on: e.target.checked } }, true)}
+          />
+          <span>Drop Shadow</span>
+        </label>
+        {shadow.on && (
+          <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)' }}>
+            {Math.round(shadow.opacity * 100)}%
+          </span>
+        )}
+      </div>
+      {shadow.on && (
+        <>
+          <div className="param-row">
+            <span style={{ color: 'var(--text-dim)' }}>Opacity</span>
+            <input
+              type="range"
+              min={0.1}
+              max={1}
+              step={0.05}
+              value={shadow.opacity}
+              onChange={(e) => updateText({ shadow: { ...shadow, on: true, opacity: Number(e.target.value) } })}
+              onMouseUp={onCommit}
+            />
+            <span className="param-val mono">{Math.round(shadow.opacity * 100)}%</span>
+          </div>
+          <div className="param-row">
+            <span style={{ color: 'var(--text-dim)' }}>Blur</span>
+            <input
+              type="range"
+              min={0}
+              max={40}
+              step={1}
+              value={shadow.blur}
+              onChange={(e) => updateText({ shadow: { ...shadow, on: true, blur: Number(e.target.value) } })}
+              onMouseUp={onCommit}
+            />
+            <span className="param-val mono">{Math.round(shadow.blur)}</span>
+          </div>
+          <div className="param-row">
+            <span style={{ color: 'var(--text-dim)' }}>Distance</span>
+            <input
+              type="range"
+              min={0}
+              max={30}
+              step={1}
+              value={shadow.distance}
+              onChange={(e) => updateText({ shadow: { ...shadow, on: true, distance: Number(e.target.value) } })}
+              onMouseUp={onCommit}
+            />
+            <span className="param-val mono">{Math.round(shadow.distance)}</span>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+interface SolidInspectorProps {
+  clip: Clip
+  onUpdateClipLive: (patch: Partial<Clip>) => void
+  onCommit: () => void
+}
+
+export const SolidInspectorSection: React.FC<SolidInspectorProps> = ({
+  clip,
+  onUpdateClipLive,
+  onCommit
+}) => {
+  const hex = rgbaToHex(clip.color)
+
+  return (
+    <div className="inspector-section">
+      <div className="section-label" style={{ marginBottom: 8 }}>SOLID COLOR</div>
+      <div className="param-row" style={{ gridTemplateColumns: '76px 34px 1fr' }}>
+        <span style={{ color: 'var(--text-dim)' }}>Fill</span>
+        <input
+          type="color"
+          className="color-picker-input"
+          value={hex}
+          onChange={(e) => onUpdateClipLive({ color: hexToRgba(e.target.value, clip.color.a ?? 1) })}
+          onBlur={onCommit}
+        />
+        <span className="param-val mono">{hex.toUpperCase()}</span>
+      </div>
+      <div className="swatch-grid">
+        {SWATCH_COLORS.map((s) => (
+          <button
+            key={s.label}
+            type="button"
+            className={`swatch-btn ${hex.toLowerCase() === s.hex ? 'active' : ''}`}
+            style={{ background: s.hex }}
+            title={`${s.label} (${s.hex.toUpperCase()})`}
+            onClick={() => {
+              onUpdateClipLive({ color: { ...s.rgba } })
+              onCommit()
+            }}
+          />
+        ))}
+      </div>
+    </div>
+  )
+}

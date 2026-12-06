@@ -562,7 +562,8 @@ MagicFastPathPlan plan_magic_fast_path(
     }
     if (contains_any(low, {"theme", "\xE4\xB8\xBB\xE9\xA2\x98"})) {
         std::string th;
-        if (contains_any(low, {"amber", "\xE7\x90\xA5\xE7\x8F\x80"})) th = "amber";
+        if (contains_any(low, {"system", "\xE8\xB7\x9F\xE9\x9A\x8F\xE7\xB3\xBB\xE7\xBB\x9F", "\xE7\xB3\xBB\xE7\xBB\x9F"})) th = "system";
+        else if (contains_any(low, {"amber", "\xE7\x90\xA5\xE7\x8F\x80"})) th = "amber";
         else if (contains_any(low, {"light", "\xE4\xBA\xAE\xE8\x89\xB2", "\xE6\xB5\x85\xE8\x89\xB2"})) th = "light";
         else if (contains_any(low, {"grey", "gray", "\xE7\x81\xB0\xE8\x89\xB2"})) th = "grey";
         else if (contains_any(low, {"dark", "\xE6\x9A\x97\xE8\x89\xB2", "\xE6\xB7\xB1\xE8\x89\xB2"})) th = "dark";
@@ -590,7 +591,8 @@ nlohmann::json describe_swarm_event_for_tool(
 
     if (tool_name == "import_media" || tool_name == "load_demo_media" || tool_name == "remove_media" ||
         tool_name == "list_media" || tool_name == "search_media" || tool_name == "download_media" ||
-        tool_name == "look_at_media" || tool_name == "note_media" || tool_name == "analyze_media") {
+        tool_name == "look_at_media" || tool_name == "note_media" || tool_name == "analyze_media" ||
+        tool_name == "organize_media") {
         zone = "media";
         icon = "media";
     } else if (tool_name == "set_grade" || tool_name == "set_effects" || tool_name == "set_transform" ||

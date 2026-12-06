@@ -1,5 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron'
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { extname, join, resolve } from 'path'
 import {
   connectAgentClient,
@@ -204,8 +204,38 @@ app.whenReady().then(() => {
       filters: [{ name: 'Editroom Project', extensions: ['room'] }]
     })
     if (res.canceled || !res.filePath) return null
-    writeFileSync(res.filePath, roomJson, 'utf-8')
+    const tmpPath = `${res.filePath}.${process.pid}.${Date.now()}.tmp`
+    try {
+      writeFileSync(tmpPath, roomJson, 'utf-8')
+      renameSync(tmpPath, res.filePath)
+    } catch {
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath)
+      } catch {
+        // ignore cleanup error
+      }
+      writeFileSync(res.filePath, roomJson, 'utf-8')
+    }
     return res.filePath
+  })
+
+  ipcMain.handle('project:save-silent', async (_ev, filePath: string, roomJson: string) => {
+    if (!filePath || typeof filePath !== 'string') {
+      return { ok: false, error: 'Missing filePath' }
+    }
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
+    try {
+      writeFileSync(tmpPath, roomJson, 'utf-8')
+      renameSync(tmpPath, filePath)
+      return { ok: true, savedAt: Date.now() }
+    } catch (err) {
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath)
+      } catch {
+        // ignore cleanup error
+      }
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
   })
 
   ipcMain.handle(

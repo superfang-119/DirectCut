@@ -226,6 +226,17 @@ double EditorModel::sticky_trim_tail(const std::string& clip_id, double target_e
         auto fits_delta = [&](double d, std::set<std::string>* blockers) -> bool {
             if (blockers) blockers->clear();
             bool ok = true;
+            if (d > 0.0) {
+                const double new_end = old_end + d;
+                for (const auto& st : p.clips) {
+                    if (st.id == clip_id || carried.count(st.id)) continue;
+                    if (st.track_id != it->track_id) continue;
+                    if (st.start >= old_end - kTouchEps && new_end > st.start + kTouchEps) {
+                        ok = false;
+                        if (blockers) blockers->insert(st.id);
+                    }
+                }
+            }
             for (const auto& moved : p.clips) {
                 if (!carried.count(moved.id)) continue;
                 const double ns = moved.start + d;
@@ -269,6 +280,200 @@ double EditorModel::sticky_trim_tail(const std::string& clip_id, double target_e
     });
 
     return applied_end;
+}
+
+namespace {
+
+/// Collects the full transitive downstream closure (same-track clips to the right of any
+/// affected clip + their unlocked linked partners + downstream clips on newly reached tracks).
+std::set<std::string> collect_ripple_downstream(
+    const Project& p,
+    const std::set<std::string>& group,
+    double touch_eps
+) {
+    std::unordered_map<std::string, double> track_pivot_end;
+    for (const auto& c : p.clips) {
+        if (!group.count(c.id)) continue;
+        auto it = track_pivot_end.find(c.track_id);
+        if (it == track_pivot_end.end() || c.end() > it->second) {
+            track_pivot_end[c.track_id] = c.end();
+        }
+    }
+
+    std::set<std::string> downstream;
+    std::queue<size_t> q;
+    for (size_t i = 0; i < p.clips.size(); ++i) {
+        const auto& c = p.clips[i];
+        if (group.count(c.id) || p.is_track_locked(c.track_id)) continue;
+        auto it = track_pivot_end.find(c.track_id);
+        if (it != track_pivot_end.end() && c.start >= it->second - touch_eps) {
+            if (downstream.insert(c.id).second) q.push(i);
+        }
+    }
+
+    while (!q.empty()) {
+        const Clip cur = p.clips[q.front()];
+        q.pop();
+        for (size_t i = 0; i < p.clips.size(); ++i) {
+            const auto& cand = p.clips[i];
+            if (group.count(cand.id) || downstream.count(cand.id) || p.is_track_locked(cand.track_id)) continue;
+            const bool is_linked = (cur.link_id.has_value() && cand.link_id == cur.link_id);
+            const bool is_right_on_track = (cand.track_id == cur.track_id && cand.start >= cur.end() - touch_eps);
+            if (is_linked || is_right_on_track) {
+                downstream.insert(cand.id);
+                q.push(i);
+            }
+        }
+    }
+    return downstream;
+}
+
+/// Validates and, if blocked by any static/locked clip, 24-step bisects `desired_shift`
+/// so that applying `end += shift` to `group` and `start += shift` to `downstream` is
+/// guaranteed free of negative starts, sub-minimum durations, or same-track overlaps.
+double solve_safe_ripple_shift(
+    const Project& p,
+    const std::set<std::string>& group,
+    const std::set<std::string>& downstream,
+    double desired_shift,
+    double min_dur,
+    double touch_eps
+) {
+    auto is_safe = [&](double sh) -> bool {
+        struct Span { double s; double e; };
+        std::unordered_map<std::string, std::vector<Span>> by_track;
+        for (const auto& c : p.clips) {
+            double ns = c.start;
+            double ne = c.end();
+            if (group.count(c.id)) {
+                ne = c.end() + sh;
+                if (ne - ns < min_dur - 1e-6) return false;
+            } else if (downstream.count(c.id)) {
+                ns = c.start + sh;
+                ne = c.end() + sh;
+                if (ns < -1e-6) return false;
+            }
+            by_track[c.track_id].push_back({ns, ne});
+        }
+        for (auto& kv : by_track) {
+            auto& spans = kv.second;
+            if (spans.size() < 2) continue;
+            std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+                return a.s < b.s;
+            });
+            for (size_t i = 1; i < spans.size(); ++i) {
+                if (spans[i - 1].e > spans[i].s + touch_eps) return false;
+            }
+        }
+        return true;
+    };
+
+    if (is_safe(desired_shift)) return desired_shift;
+
+    double lo = 0.0;
+    double hi = desired_shift;
+    for (int iter = 0; iter < 24; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        if (is_safe(mid)) lo = mid;
+        else hi = mid;
+    }
+
+    const double fps = std::max(1.0, p.fps);
+    const double snapped = (lo >= 0.0)
+        ? (std::floor(lo * fps + 1e-6) / fps)
+        : (std::ceil(lo * fps - 1e-6) / fps);
+    if (std::abs(snapped) > 1e-6 && is_safe(snapped)) return snapped;
+    return is_safe(lo) ? lo : 0.0;
+}
+
+} // namespace
+
+bool EditorModel::ripple_trim_head(const std::string& clip_id, double target_start) {
+    return mutate([&](Project& p) {
+        const Clip* main = p.find_clip(clip_id);
+        if (!main || p.is_track_locked(main->track_id)) return;
+
+        const double min_dur = std::max(kMinClipDuration, 1.0 / std::max(1.0, p.fps));
+        const auto group = p.unlocked_ids(p.linked_ids({clip_id}));
+        if (group.empty()) return;
+
+        // Compute allowable delta = target_start - main->start bounded by source bounds and min duration across linked group.
+        double desired_delta = p.snap_frame(target_start) - main->start;
+        double min_delta = -1e12;
+        double max_delta = 1e12;
+        for (const auto& c : p.clips) {
+            if (!group.count(c.id)) continue;
+            max_delta = std::min(max_delta, c.duration - min_dur);
+            if (c.plays_source()) {
+                min_delta = std::max(min_delta, -c.source_start / std::max(0.05, c.speed));
+            }
+        }
+        const double bounded_delta = std::clamp(desired_delta, min_delta, max_delta);
+        if (std::abs(bounded_delta) < 1e-6) return;
+
+        const auto downstream = collect_ripple_downstream(p, group, kTouchEps);
+        // Shortening head by +delta shifts group end & downstream by shift = -delta.
+        const double safe_shift = solve_safe_ripple_shift(p, group, downstream, -bounded_delta, min_dur, kTouchEps);
+        const double applied_delta = -safe_shift;
+        if (std::abs(applied_delta) < 1e-6) return;
+
+        // Trim head of each clip in group, then keep left edge flush (zero gap).
+        for (auto& c : p.clips) {
+            if (!group.count(c.id)) continue;
+            const double orig_start = c.start;
+            c.trim_head_to(orig_start + applied_delta);
+            c.start = std::max(0.0, orig_start);
+        }
+
+        for (auto& c : p.clips) {
+            if (downstream.count(c.id)) {
+                c.start = std::max(0.0, c.start + safe_shift);
+            }
+        }
+    });
+}
+
+bool EditorModel::ripple_trim_tail(const std::string& clip_id, double target_end) {
+    return mutate([&](Project& p) {
+        const Clip* main = p.find_clip(clip_id);
+        if (!main || p.is_track_locked(main->track_id)) return;
+
+        const double min_dur = std::max(kMinClipDuration, 1.0 / std::max(1.0, p.fps));
+        const auto group = p.unlocked_ids(p.linked_ids({clip_id}));
+        if (group.empty()) return;
+
+        double desired_delta = p.snap_frame(target_end) - main->end();
+        double min_delta = -1e12;
+        double max_delta = 1e12;
+        for (const auto& c : p.clips) {
+            if (!group.count(c.id)) continue;
+            min_delta = std::max(min_delta, min_dur - c.duration);
+            if (c.plays_source() && c.asset_id.has_value() && !c.is_ramped()) {
+                if (const auto* asset = p.find_asset(*c.asset_id)) {
+                    const double avail_src = std::max(0.0, asset->duration - c.source_start);
+                    const double max_c_dur = avail_src / std::max(0.05, c.speed);
+                    max_delta = std::min(max_delta, max_c_dur - c.duration);
+                }
+            }
+        }
+        const double bounded_delta = std::clamp(desired_delta, min_delta, max_delta);
+        if (std::abs(bounded_delta) < 1e-6) return;
+
+        const auto downstream = collect_ripple_downstream(p, group, kTouchEps);
+        const double safe_shift = solve_safe_ripple_shift(p, group, downstream, bounded_delta, min_dur, kTouchEps);
+        if (std::abs(safe_shift) < 1e-6) return;
+
+        for (auto& c : p.clips) {
+            if (!group.count(c.id)) continue;
+            c.trim_tail_to(c.end() + safe_shift);
+        }
+
+        for (auto& c : p.clips) {
+            if (downstream.count(c.id)) {
+                c.start = std::max(0.0, c.start + safe_shift);
+            }
+        }
+    });
 }
 
 bool EditorModel::close_all_gaps(const std::string& track_id) {

@@ -203,6 +203,7 @@ export interface OpenEditroomBridge {
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
   openRoomDialog: () => Promise<{ filePath: string; content: string } | null>
   saveRoomDialog: (roomJson: string, suggestedName: string) => Promise<string | null>
+  saveRoomSilent: (filePath: string, roomJson: string) => Promise<{ ok: boolean; savedAt?: number; error?: string }>
   exportProject: (
     roomJson: string,
     opts: {

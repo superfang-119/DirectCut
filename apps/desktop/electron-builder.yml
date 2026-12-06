@@ -1,0 +1,155 @@
+# OpenEditroom — Electron Builder Distribution Configuration (MIT License)
+# Build command (from repository root, after native CLI + addon + desktop build):
+#   npx --yes electron-builder --config apps/desktop/electron-builder.yml --projectDir apps/desktop --win nsis portable
+# Or inside apps/desktop/:
+#   npx --yes electron-builder --config electron-builder.yml --win nsis portable
+
+appId: io.openeditroom.desktop
+productName: OpenEditroom
+copyright: "Copyright (c) 2026 OpenEditroom Contributors (MIT License)"
+asar: true
+compression: maximum
+electronVersion: 35.2.0
+
+directories:
+  output: ../../dist
+  buildResources: build
+
+files:
+  - out/**/*
+  - package.json
+  - "!**/*.map"
+  - "!**/*.tsbuildinfo"
+
+fileAssociations:
+  - ext: room
+    name: OpenEditroom Project
+    description: OpenEditroom / Editroom Single-File Video Project (.room)
+    role: Editor
+  - ext: cutplay
+    name: Legacy Editroom Project
+    description: Legacy Editroom Video Project (.cutplay)
+    role: Editor
+
+# Shared cross-platform resources placed under process.resourcesPath:
+#   - resources/native/shaders/*.wgsl      (loaded by nativeBridge.ts beside openeditroom_core.node)
+#   - resources/samples/media/*            (loaded by main/index.ts & openeditroom-cli)
+#   - resources/licenses/*                 (MIT + FFmpeg dynamic-link LGPL 2.1+ notice)
+extraResources:
+  - from: ../../native/gpu/shaders
+    to: native/shaders
+    filter:
+      - "*.wgsl"
+  - from: ../../samples/media
+    to: samples/media
+    filter:
+      - "**/*"
+  - from: ../..
+    to: licenses
+    filter:
+      - LICENSE
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  signAndEditExecutable: false
+  # Matches runtime lookups in:
+  #   - nativeBridge.ts : path.resolve(process.resourcesPath, "native", "openeditroom_core.node")
+  #   - agentConnect.ts : path.resolve(process.resourcesPath, "native", "openeditroom-cli.exe")
+  # Sharing one resources/native directory allows both addon and CLI to reuse wgpu_native.dll,
+  # FFmpeg 9.1 LGPL DLLs, and WGSL shaders without duplicating ~90 MB of native runtime libraries.
+  extraResources:
+    - from: ../../native/build-addon/Release
+      to: native
+      filter:
+        - openeditroom_core.node
+        - wgpu_native.dll
+        - "avcodec-*.dll"
+        - "avdevice-*.dll"
+        - "avfilter-*.dll"
+        - "avformat-*.dll"
+        - "avutil-*.dll"
+        - "swresample-*.dll"
+        - "swscale-*.dll"
+    - from: ../../native/build/cli/Release
+      to: native
+      filter:
+        - openeditroom-cli.exe
+    - from: ../../third_party/ffmpeg
+      to: licenses/ffmpeg-lgpl
+      filter:
+        - LICENSE.txt
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: OpenEditroom
+  license: ../../LICENSE
+  deleteAppDataOnUninstall: false
+  artifactName: "${productName}-${version}-win-${arch}-setup.${ext}"
+
+portable:
+  artifactName: "${productName}-${version}-win-${arch}-portable.${ext}"
+
+mac:
+  category: public.app-category.video
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  extraResources:
+    - from: ../../native/build-addon/Release
+      to: native
+      filter:
+        - openeditroom_core.node
+        - "libwgpu_native.dylib"
+    - from: ../../native/build/cli
+      to: native
+      filter:
+        - openeditroom-cli
+
+dmg:
+  artifactName: "${productName}-${version}-mac-${arch}.${ext}"
+
+linux:
+  category: AudioVideo;Video;AudioVideoEditing
+  maintainer: OpenEditroom Contributors
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  artifactName: "${productName}-${version}-linux-${arch}.${ext}"
+  extraResources:
+    - from: ../../native/build-addon/Release
+      to: native
+      filter:
+        - openeditroom_core.node
+        - "libwgpu_native.so"
+    - from: ../../native/build/cli
+      to: native
+      filter:
+        - openeditroom-cli
+
+publish:
+  provider: github
+  owner: superfang-119
+  repo: OpenEditroom
+  releaseType: release

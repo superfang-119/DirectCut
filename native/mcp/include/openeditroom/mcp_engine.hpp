@@ -41,7 +41,7 @@ struct DraftSession {
         : token(std::move(tok)), base(initial), model(std::move(initial)) {}
 };
 
-/// Single-source-of-truth C++20 MCP engine implementing all 56 full-software OpenEditroom tools,
+/// Single-source-of-truth C++20 MCP engine implementing all 57 full-software OpenEditroom tools,
 /// `?draft=<token>` isolated sandbox + semantic diff, bidirectional UI control, and JSON-RPC 2.0 dispatch.
 class McpEngine {
 public:
@@ -49,7 +49,7 @@ public:
 
     McpEngine(DecoderPool& decoders, WgpuCompositor& gpu);
 
-    // Static handshake & 56-tool catalog (usable headless without opening the editor).
+    // Static handshake & 57-tool catalog (usable headless without opening the editor).
     static const std::string& instructions();
     static nlohmann::json tool_definitions();
     static std::optional<nlohmann::json> handle_handshake(const nlohmann::json& req);
@@ -126,7 +126,9 @@ private:
         {"media_filter", "all"},
         {"search_query", ""},
         {"modal", "none"},
-        {"selected_clip_id", nullptr}
+        {"selected_clip_id", nullptr},
+        {"active_folder", nullptr},
+        {"show_hidden_media", false}
     };
     std::vector<ExportJobRecord> exports_;
     std::unordered_map<std::string, DraftSession> drafts_;
@@ -142,7 +144,7 @@ private:
     nlohmann::json compute_draft_diff_locked(const std::string& token) const;
     nlohmann::json project_to_mcp_json_locked(const Project& p, double ph) const;
     nlohmann::json clip_to_mcp_json_locked(const Clip& c, const Project& p) const;
-    nlohmann::json asset_to_mcp_json_locked(const MediaAsset& a, bool rich) const;
+    nlohmann::json asset_to_mcp_json_locked(const MediaAsset& a, bool rich, const Project* project_ctx = nullptr) const;
 };
 
 /// Cross-platform loopback-only HTTP/1.1 Streamable MCP server (Winsock2 / POSIX)

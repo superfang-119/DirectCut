@@ -20,6 +20,8 @@ const api = {
   openRoomDialog: () => ipcRenderer.invoke('project:open-dialog'),
   saveRoomDialog: (roomJson: string, suggestedName: string) =>
     ipcRenderer.invoke('project:save-dialog', roomJson, suggestedName),
+  saveRoomSilent: (filePath: string, roomJson: string) =>
+    ipcRenderer.invoke('project:save-silent', filePath, roomJson),
   exportProject: (
     roomJson: string,
     opts: {

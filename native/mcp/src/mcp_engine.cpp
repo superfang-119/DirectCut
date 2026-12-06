@@ -325,7 +325,7 @@ void McpEngine::close_draft(const std::string& token) {
 // JSON View Serializers for MCP Responses
 // ============================================================================
 
-nlohmann::json McpEngine::asset_to_mcp_json_locked(const MediaAsset& a, bool rich) const {
+nlohmann::json McpEngine::asset_to_mcp_json_locked(const MediaAsset& a, bool rich, const Project* project_ctx) const {
     const std::string kind = (a.kind == MediaKind::Audio) ? "audio" : (a.kind == MediaKind::Image ? "image" : "video");
     nlohmann::json d = {{"id", a.id}, {"name", a.name}, {"kind", kind}, {"path", a.path}};
     if (a.kind != MediaKind::Image) d["duration"] = round3(a.duration);
@@ -336,6 +336,27 @@ nlohmann::json McpEngine::asset_to_mcp_json_locked(const MediaAsset& a, bool ric
     if (a.kind == MediaKind::Video) {
         d["fps"] = round3(a.fps);
         d["has_audio"] = a.has_audio;
+    }
+    if (project_ctx) {
+        nlohmann::json fid = nullptr;
+        nlohmann::json fname = nullptr;
+        if (project_ctx->folders.has_value()) {
+            for (const auto& f : *project_ctx->folders) {
+                if (std::find(f.asset_ids.begin(), f.asset_ids.end(), a.id) != f.asset_ids.end()) {
+                    fid = f.id;
+                    fname = f.name;
+                    break;
+                }
+            }
+        }
+        bool is_hidden = false;
+        if (project_ctx->hidden_media.has_value()) {
+            is_hidden = std::find(project_ctx->hidden_media->begin(), project_ctx->hidden_media->end(), a.id)
+                != project_ctx->hidden_media->end();
+        }
+        d["folder_id"] = fid;
+        d["folder_name"] = fname;
+        d["hidden"] = is_hidden;
     }
     if (rich) {
         if (auto note = load_media_note(a.path)) d["notes"] = *note;
@@ -549,17 +570,39 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
         };
     }
 
+    nlohmann::json cap_fixes_j = nlohmann::json::object();
+    if (p.caption_fixes.has_value()) {
+        for (const auto& [fk, fv] : *p.caption_fixes) cap_fixes_j[fk] = fv;
+    }
+
     nlohmann::json cap_j = nullptr;
     if (p.captions.has_value()) {
         nlohmann::json cids = nlohmann::json::array();
         for (const auto& c : p.clips) if (c.captioned.value_or(false)) cids.push_back(c.id);
+        nlohmann::json ovs = nlohmann::json::array();
+        for (const auto& ov : p.captions->overrides) {
+            ovs.push_back({{"at", round3(ov.time)}, {"text", ov.text}});
+        }
         cap_j = {
             {"hidden", p.captions->hidden},
             {"size", p.captions->style.size},
             {"position", p.captions->style.y},
             {"highlight", p.captions->style.highlight},
-            {"clip_ids", cids}
+            {"clip_ids", cids},
+            {"overrides", ovs},
+            {"fixes", cap_fixes_j}
         };
+    }
+
+    nlohmann::json folders_j = nlohmann::json::array();
+    if (p.folders.has_value()) {
+        for (const auto& f : *p.folders) {
+            folders_j.push_back({{"id", f.id}, {"name", f.name}, {"assetIDs", f.asset_ids}});
+        }
+    }
+    nlohmann::json hidden_j = nlohmann::json::array();
+    if (p.hidden_media.has_value()) {
+        for (const auto& hid : *p.hidden_media) hidden_j.push_back(hid);
     }
 
     return {
@@ -570,7 +613,10 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
         {"clips", clips_j},
         {"markers", markers_j},
         {"in_out", in_out},
-        {"captions", cap_j}
+        {"captions", cap_j},
+        {"folders", folders_j},
+        {"hidden_media", hidden_j},
+        {"caption_fixes", cap_fixes_j}
     };
 }
 
@@ -686,7 +732,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     // ---- 2. list_media ----
     if (name == "list_media") {
         nlohmann::json arr = nlohmann::json::array();
-        for (const auto& a : p.assets) arr.push_back(asset_to_mcp_json_locked(a, true));
+        for (const auto& a : p.assets) arr.push_back(asset_to_mcp_json_locked(a, true, &p));
         return json_content(arr);
     }
 
@@ -1132,20 +1178,38 @@ nlohmann::json McpEngine::execute_tool_locked(
         const auto& c = find_clip_arg(args, p);
         const std::string cid = c.id;
         const auto ids = p.unlocked_ids(p.linked_ids({cid}));
+        const auto start_opt = opt_num(args, "start");
+        const auto end_opt = opt_num(args, "end");
+        const bool ripple = args.value("ripple", false);
+        if (ripple) {
+            if (!start_opt.has_value() && !end_opt.has_value()) {
+                throw ToolError("Give start and/or end for ripple trim.");
+            }
+            bool any_changed = false;
+            if (start_opt.has_value()) {
+                if (active.ripple_trim_head(cid, *start_opt)) any_changed = true;
+            }
+            if (end_opt.has_value()) {
+                if (active.ripple_trim_tail(cid, *end_opt)) any_changed = true;
+            }
+            if (any_changed && !draft) meta.live_project_mutated = true;
+            return json_content(clips_json_by_ids({ids.begin(), ids.end()}));
+        }
+
         double ns = c.start;
         double ne = c.end();
-        if (auto s = opt_num(args, "start")) {
+        if (start_opt) {
             const double earliest = c.plays_source() ? (c.start - c.source_start / std::max(0.05, c.speed)) : 0.0;
-            ns = p.snap_frame(std::max(std::max(0.0, earliest), *s));
+            ns = p.snap_frame(std::max(std::max(0.0, earliest), *start_opt));
         }
-        if (auto e = opt_num(args, "end")) {
+        if (end_opt) {
             double latest = 1e12;
             if (c.plays_source() && c.asset_id.has_value()) {
                 if (const auto* a = p.find_asset(*c.asset_id)) {
                     latest = c.start + std::max(0.0, a->duration - c.source_start) / std::max(0.05, c.speed);
                 }
             }
-            ne = p.snap_frame(std::min(latest, *e));
+            ne = p.snap_frame(std::min(latest, *end_opt));
         }
         if (ne - ns < 1.0 / std::max(1.0, p.fps)) throw ToolError("That would leave the clip with no length.");
         mutate([&](Project& q) {
@@ -1289,6 +1353,7 @@ nlohmann::json McpEngine::execute_tool_locked(
                 } else {
                     for (auto& c : q.clips) if (given.count(c.id)) c.captioned.reset();
                 }
+                if (args.value("clear_fixes", false)) q.caption_fixes.reset();
             });
         } else {
             mutate([&](Project& q) {
@@ -1302,27 +1367,78 @@ nlohmann::json McpEngine::execute_tool_locked(
                 if (auto pos = opt_num(args, "position")) q.captions->style.y = std::clamp(*pos, 0.1, 0.95);
                 if (args.contains("highlight") && args["highlight"].is_boolean()) q.captions->style.highlight = args["highlight"].get<bool>();
                 if (args.contains("hidden") && args["hidden"].is_boolean()) q.captions->hidden = args["hidden"].get<bool>();
-                if (args.contains("edit") && args["edit"].is_array()) {
-                    for (const auto& ej : args["edit"]) {
-                        if (ej.is_object() && ej.contains("at") && ej.contains("text")) {
-                            q.captions->overrides.push_back({ej["at"].get<double>(), ej["text"].get<std::string>()});
+
+                auto apply_edit_arr = [&](const nlohmann::json& arr) {
+                    for (const auto& ej : arr) {
+                        if (!ej.is_object() || !ej.contains("text") || !ej["text"].is_string()) continue;
+                        double at_sec = -1.0;
+                        if (ej.contains("at") && ej["at"].is_number()) at_sec = ej["at"].get<double>();
+                        else if (ej.contains("time") && ej["time"].is_number()) at_sec = ej["time"].get<double>();
+                        if (at_sec < 0.0) continue;
+                        const std::string txt = ej["text"].get<std::string>();
+                        auto& ovs = q.captions->overrides;
+                        if (txt.empty()) {
+                            ovs.erase(std::remove_if(ovs.begin(), ovs.end(), [&](const CaptionOverride& o) {
+                                return std::abs(o.time - at_sec) <= 0.05;
+                            }), ovs.end());
+                        } else {
+                            bool updated = false;
+                            for (auto& o : ovs) {
+                                if (std::abs(o.time - at_sec) <= 0.05) {
+                                    o.time = at_sec;
+                                    o.text = txt;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (!updated) ovs.push_back({at_sec, txt});
                         }
                     }
+                    std::sort(q.captions->overrides.begin(), q.captions->overrides.end(),
+                              [](const CaptionOverride& a, const CaptionOverride& b) { return a.time < b.time; });
+                };
+                if (args.contains("edit") && args["edit"].is_array()) apply_edit_arr(args["edit"]);
+                if (args.contains("overrides") && args["overrides"].is_array()) apply_edit_arr(args["overrides"]);
+
+                if (args.value("clear_fixes", false)) {
+                    q.caption_fixes.reset();
+                }
+                if (args.contains("fixes") && args["fixes"].is_object()) {
+                    if (!q.caption_fixes.has_value()) q.caption_fixes = std::map<std::string, std::string>{};
+                    for (auto it = args["fixes"].begin(); it != args["fixes"].end(); ++it) {
+                        if (!it.value().is_string()) continue;
+                        const std::string val = it.value().get<std::string>();
+                        if (val.empty()) {
+                            q.caption_fixes->erase(it.key());
+                        } else if (!it.key().empty()) {
+                            (*q.caption_fixes)[it.key()] = val;
+                        }
+                    }
+                    if (q.caption_fixes->empty()) q.caption_fixes.reset();
                 }
             });
         }
         const Project& cur = active.project();
-        if (!cur.captions.has_value()) return json_content({{"captions", nullptr}});
+        nlohmann::json fixes_j = nlohmann::json::object();
+        if (cur.caption_fixes.has_value()) {
+            for (const auto& [fk, fv] : *cur.caption_fixes) fixes_j[fk] = fv;
+        }
+        if (!cur.captions.has_value()) return json_content({{"captions", nullptr}, {"fixes", fixes_j}});
         nlohmann::json cids = nlohmann::json::array();
         for (const auto& c : cur.clips) if (c.captioned.value_or(false)) cids.push_back(c.id);
+        nlohmann::json ovs = nlohmann::json::array();
+        for (const auto& ov : cur.captions->overrides) {
+            ovs.push_back({{"at", round3(ov.time)}, {"text", ov.text}});
+        }
         return json_content({{"captions", {
             {"hidden", cur.captions->hidden},
             {"size", cur.captions->style.size},
             {"position", cur.captions->style.y},
             {"highlight", cur.captions->style.highlight},
             {"clip_ids", cids},
-            {"overrides", cur.captions->overrides.size()}
-        }}});
+            {"overrides", ovs},
+            {"fixes", fixes_j}
+        }}, {"fixes", fixes_j}});
     }
 
     // ---- 22. set_grade ----
@@ -2456,6 +2572,19 @@ nlohmann::json McpEngine::execute_tool_locked(
             q.assets.erase(std::remove_if(q.assets.begin(), q.assets.end(), [&](const MediaAsset& a) {
                 return target_ids.count(a.id) > 0;
             }), q.assets.end());
+            if (q.folders.has_value()) {
+                for (auto& f : *q.folders) {
+                    f.asset_ids.erase(std::remove_if(f.asset_ids.begin(), f.asset_ids.end(), [&](const std::string& aid) {
+                        return target_ids.count(aid) > 0;
+                    }), f.asset_ids.end());
+                }
+            }
+            if (q.hidden_media.has_value()) {
+                q.hidden_media->erase(std::remove_if(q.hidden_media->begin(), q.hidden_media->end(), [&](const std::string& aid) {
+                    return target_ids.count(aid) > 0;
+                }), q.hidden_media->end());
+                if (q.hidden_media->empty()) q.hidden_media.reset();
+            }
         });
         return json_content({
             {"removed_assets", target_ids.size()},
@@ -2704,7 +2833,9 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         if (args.contains("theme") && args["theme"].is_string()) {
             const std::string v = to_lower(args["theme"].get<std::string>());
-            if (v != "dark" && v != "grey" && v != "amber" && v != "light") throw ToolError("theme is dark, grey, amber or light.");
+            if (v != "dark" && v != "grey" && v != "amber" && v != "light" && v != "system") {
+                throw ToolError("theme is dark, grey, amber, light or system.");
+            }
             patch["theme"] = v;
         }
         if (args.contains("strip_mode") && args["strip_mode"].is_boolean()) patch["strip_mode"] = args["strip_mode"].get<bool>();
@@ -2715,12 +2846,26 @@ nlohmann::json McpEngine::execute_tool_locked(
             if (v != "all" && v != "video" && v != "image" && v != "audio") throw ToolError("media_filter is all, video, image or audio.");
             patch["media_filter"] = v;
         }
+        if (args.contains("active_folder")) {
+            if (args["active_folder"].is_null()) {
+                patch["active_folder"] = nullptr;
+            } else if (args["active_folder"].is_string()) {
+                const std::string v = trim_str(args["active_folder"].get<std::string>());
+                if (v.empty() || to_lower(v) == "none" || to_lower(v) == "all") patch["active_folder"] = nullptr;
+                else patch["active_folder"] = v;
+            }
+        }
+        if (args.contains("show_hidden_media") && args["show_hidden_media"].is_boolean()) {
+            patch["show_hidden_media"] = args["show_hidden_media"].get<bool>();
+        }
         if (args.contains("search_query") && args["search_query"].is_string()) {
             patch["search_query"] = args["search_query"].get<std::string>();
         }
         if (args.contains("modal") && args["modal"].is_string()) {
             const std::string v = to_lower(args["modal"].get<std::string>());
-            if (v != "none" && v != "export" && v != "mcp" && v != "magic") throw ToolError("modal is none, export, mcp or magic.");
+            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts") {
+                throw ToolError("modal is none, export, mcp, magic or shortcuts.");
+            }
             patch["modal"] = v;
         }
         if (args.contains("toast") && args["toast"].is_string()) {
@@ -2740,7 +2885,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "0.5.0"},
+            {"version", "1.0.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},
@@ -2849,6 +2994,157 @@ nlohmann::json McpEngine::execute_tool_locked(
             {"total", steps.size()},
             {"results", results}
         });
+    }
+
+    // ---- 57. organize_media ----
+    if (name == "organize_media") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action.empty()) {
+            throw ToolError("action is create_folder, rename_folder, delete_folder, move_to_folder, hide or unhide.");
+        }
+
+        auto resolve_asset_ids = [&](bool required) -> std::vector<std::string> {
+            std::vector<std::string> out;
+            if (!args.contains("asset_ids") || !args["asset_ids"].is_array()) {
+                if (required) throw ToolError("asset_ids array is required for " + action + ".");
+                return out;
+            }
+            for (const auto& x : args["asset_ids"]) {
+                if (!x.is_string()) continue;
+                const std::string q = x.get<std::string>();
+                const std::string qu = to_upper(q);
+                bool matched = false;
+                for (const auto& a : p.assets) {
+                    if (to_upper(a.id) == qu || a.name == q) {
+                        if (std::find(out.begin(), out.end(), a.id) == out.end()) out.push_back(a.id);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) throw ToolError("No library item matching " + q + ".");
+            }
+            if (required && out.empty()) throw ToolError("asset_ids must contain at least one valid asset.");
+            return out;
+        };
+
+        auto find_folder_idx = [&](const std::vector<MediaFolder>& fs_list, const std::string& fid, const std::string& fname) -> int {
+            const std::string fidu = to_upper(fid);
+            if (!fidu.empty()) {
+                for (size_t i = 0; i < fs_list.size(); ++i) {
+                    if (to_upper(fs_list[i].id) == fidu) return static_cast<int>(i);
+                }
+            }
+            if (!fname.empty()) {
+                for (size_t i = 0; i < fs_list.size(); ++i) {
+                    if (fs_list[i].name == fname) return static_cast<int>(i);
+                }
+            }
+            return -1;
+        };
+
+        const std::string req_fid = (args.contains("folder_id") && args["folder_id"].is_string())
+            ? trim_str(args["folder_id"].get<std::string>()) : "";
+        const std::string req_fname = (args.contains("folder_name") && args["folder_name"].is_string())
+            ? trim_str(args["folder_name"].get<std::string>()) : "";
+
+        if (action == "create_folder") {
+            if (req_fname.empty()) throw ToolError("folder_name is required for create_folder.");
+            const auto aids = resolve_asset_ids(false);
+            mutate([&](Project& q) {
+                if (!q.folders.has_value()) q.folders = std::vector<MediaFolder>{};
+                if (!aids.empty()) {
+                    for (auto& existing : *q.folders) {
+                        existing.asset_ids.erase(std::remove_if(existing.asset_ids.begin(), existing.asset_ids.end(),
+                            [&](const std::string& id) { return std::find(aids.begin(), aids.end(), id) != aids.end(); }),
+                            existing.asset_ids.end());
+                    }
+                }
+                MediaFolder nf;
+                nf.id = generate_uuid();
+                nf.name = req_fname;
+                nf.asset_ids = aids;
+                q.folders->push_back(std::move(nf));
+            });
+        } else if (action == "rename_folder") {
+            if (req_fid.empty()) throw ToolError("folder_id is required for rename_folder.");
+            if (req_fname.empty()) throw ToolError("folder_name is required for rename_folder.");
+            const auto& cur_fs = p.folders.value_or(std::vector<MediaFolder>{});
+            const int idx = find_folder_idx(cur_fs, req_fid, "");
+            if (idx < 0) throw ToolError("No folder with id " + req_fid + ".");
+            mutate([&](Project& q) {
+                if (q.folders.has_value() && static_cast<size_t>(idx) < q.folders->size()) {
+                    (*q.folders)[static_cast<size_t>(idx)].name = req_fname;
+                }
+            });
+        } else if (action == "delete_folder") {
+            if (req_fid.empty() && req_fname.empty()) throw ToolError("folder_id or folder_name is required for delete_folder.");
+            const auto& cur_fs = p.folders.value_or(std::vector<MediaFolder>{});
+            const int idx = find_folder_idx(cur_fs, req_fid, req_fname);
+            if (idx < 0) throw ToolError("Folder not found.");
+            mutate([&](Project& q) {
+                if (q.folders.has_value() && static_cast<size_t>(idx) < q.folders->size()) {
+                    q.folders->erase(q.folders->begin() + idx);
+                    if (q.folders->empty()) q.folders.reset();
+                }
+            });
+        } else if (action == "move_to_folder") {
+            const auto aids = resolve_asset_ids(true);
+            const bool to_root = req_fid.empty() && req_fname.empty();
+            int target_idx = -1;
+            if (!to_root) {
+                const auto& cur_fs = p.folders.value_or(std::vector<MediaFolder>{});
+                target_idx = find_folder_idx(cur_fs, req_fid, req_fname);
+                if (target_idx < 0) throw ToolError("Target folder not found.");
+            }
+            mutate([&](Project& q) {
+                if (!q.folders.has_value()) return;
+                for (auto& f : *q.folders) {
+                    f.asset_ids.erase(std::remove_if(f.asset_ids.begin(), f.asset_ids.end(),
+                        [&](const std::string& id) { return std::find(aids.begin(), aids.end(), id) != aids.end(); }),
+                        f.asset_ids.end());
+                }
+                if (!to_root && target_idx >= 0 && static_cast<size_t>(target_idx) < q.folders->size()) {
+                    auto& dst = (*q.folders)[static_cast<size_t>(target_idx)].asset_ids;
+                    for (const auto& id : aids) {
+                        if (std::find(dst.begin(), dst.end(), id) == dst.end()) dst.push_back(id);
+                    }
+                }
+            });
+        } else if (action == "hide") {
+            const auto aids = resolve_asset_ids(true);
+            mutate([&](Project& q) {
+                if (!q.hidden_media.has_value()) q.hidden_media = std::vector<std::string>{};
+                for (const auto& id : aids) {
+                    if (std::find(q.hidden_media->begin(), q.hidden_media->end(), id) == q.hidden_media->end()) {
+                        q.hidden_media->push_back(id);
+                    }
+                }
+            });
+        } else if (action == "unhide") {
+            const auto aids = resolve_asset_ids(true);
+            mutate([&](Project& q) {
+                if (!q.hidden_media.has_value()) return;
+                q.hidden_media->erase(std::remove_if(q.hidden_media->begin(), q.hidden_media->end(),
+                    [&](const std::string& id) { return std::find(aids.begin(), aids.end(), id) != aids.end(); }),
+                    q.hidden_media->end());
+                if (q.hidden_media->empty()) q.hidden_media.reset();
+            });
+        } else {
+            throw ToolError("action is create_folder, rename_folder, delete_folder, move_to_folder, hide or unhide.");
+        }
+
+        const Project& cur = active.project();
+        nlohmann::json folders_j = nlohmann::json::array();
+        if (cur.folders.has_value()) {
+            for (const auto& f : *cur.folders) {
+                folders_j.push_back({{"id", f.id}, {"name", f.name}, {"assetIDs", f.asset_ids}});
+            }
+        }
+        nlohmann::json hidden_j = nlohmann::json::array();
+        if (cur.hidden_media.has_value()) {
+            for (const auto& id : *cur.hidden_media) hidden_j.push_back(id);
+        }
+        return json_content({{"folders", folders_j}, {"hidden_media", hidden_j}});
     }
 
     throw ToolError("No tool called " + name + ".");

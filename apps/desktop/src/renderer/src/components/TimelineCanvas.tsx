@@ -16,6 +16,7 @@ interface TimelineCanvasProps {
   onSplitAt: (timeSec: number, clipId?: string) => void
   onMoveOrTrimClip: (clipId: string, nextStart: number, nextDuration: number, nextSourceStart: number, nextTrackID: string, stickyDelta?: number) => void
   onCommitEdit: () => void
+  onClipContextMenu?: (clip: Clip, clientX: number, clientY: number) => void
 }
 
 const RULER_H = 26
@@ -43,7 +44,8 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   onSelectClip,
   onSplitAt,
   onMoveOrTrimClip,
-  onCommitEdit
+  onCommitEdit,
+  onClipContextMenu
 }) => {
   const wrapRef = useRef<HTMLDivElement>(null)
   const staticCanvasRef = useRef<HTMLCanvasElement>(null)
@@ -96,11 +98,11 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return Math.max(0, bestT)
   }
 
-  const hitTestClip = (x: number, y: number): { clip: Clip; edge: 'left' | 'right' | 'body' } | null => {
+  const hitTestClip = (x: number, y: number, allowLocked = false): { clip: Clip; edge: 'left' | 'right' | 'body' } | null => {
     const rowIdx = Math.floor((y - RULER_H) / ROW_H)
     if (rowIdx < 0 || rowIdx >= orderedTracks.length) return null
     const track = orderedTracks[rowIdx]
-    if (track.locked) return null
+    if (track.locked && !allowLocked) return null
 
     for (const c of project.clips) {
       if (c.trackID !== track.id) continue
@@ -149,6 +151,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         const y = RULER_H + i * ROW_H
         ctx.fillStyle = i % 2 === 0 ? lane : bg
         ctx.fillRect(0, y, w, ROW_H)
+        if (orderedTracks[i].locked) {
+          ctx.fillStyle = 'rgba(255, 74, 28, 0.05)'
+          ctx.fillRect(0, y, w, ROW_H)
+        }
         ctx.strokeStyle = stroke
         ctx.beginPath()
         ctx.moveTo(0, y + ROW_H - 0.5)
@@ -265,6 +271,26 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         ctx.fillStyle = '#F2F2F0'
         ctx.font = '500 11px "Segoe UI", sans-serif'
         ctx.fillText(label, x + 7, y + 14)
+
+        // Status badges: reversed / freeze / muted / speed
+        const badges: string[] = []
+        if (c.reversed) badges.push('REV')
+        if (c.freeze) badges.push('FRZ')
+        if (c.gainDB <= -59.5 && (c.kind === 'audio' || c.kind === 'video')) badges.push('MUTE')
+        if (Math.abs(c.speed - 1) > 0.02) badges.push(`${c.speed.toFixed(1)}×`)
+        if (badges.length > 0 && cw > 38) {
+          ctx.font = '600 9px "Cascadia Mono", Consolas, monospace'
+          let bx = x + 7
+          for (const b of badges) {
+            const bw = ctx.measureText(b).width + 8
+            if (bx + bw > x + cw - 4) break
+            ctx.fillStyle = b === 'MUTE' ? 'rgba(240,80,60,0.75)' : 'rgba(0,0,0,0.58)'
+            ctx.fillRect(bx, y + ch - 16, bw, 12)
+            ctx.fillStyle = '#F2F2F0'
+            ctx.fillText(b, bx + 4, y + ch - 7)
+            bx += bw + 4
+          }
+        }
         ctx.restore()
 
         const isSel = c.id === selectedClipId
@@ -403,6 +429,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   }, [playheadRef, pps, scrollX, tool])
 
   const handleMouseDown = (e: React.MouseEvent): void => {
+    if (e.button !== 0) return
     const rect = wrapRef.current?.getBoundingClientRect()
     if (!rect) return
     const x = e.clientX - rect.left
@@ -533,12 +560,29 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     }
   }
 
+  const handleContextMenu = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    if (!onClipContextMenu) return
+    const rect = wrapRef.current?.getBoundingClientRect()
+    if (!rect) return
+    const x = e.clientX - rect.left
+    const y = e.clientY - rect.top
+    if (y <= RULER_H) return
+    const hit = hitTestClip(x, y, true)
+    if (!hit) return
+    onSelectClip(hit.clip.id)
+    onClipContextMenu(hit.clip, e.clientX, e.clientY)
+  }
+
+  const contentMinHeight = RULER_H + orderedTracks.length * ROW_H
+
   return (
     <div
       ref={wrapRef}
       className="timeline-canvas-wrap"
-      style={{ cursor: cursorStyle }}
+      style={{ cursor: cursorStyle, minHeight: contentMinHeight }}
       onMouseDown={handleMouseDown}
+      onContextMenu={handleContextMenu}
       onMouseMove={handleMouseMove}
       onMouseUp={endDrag}
       onMouseLeave={() => {

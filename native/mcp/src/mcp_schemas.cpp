@@ -52,14 +52,14 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (56 MCP tools) are agent-controllable. Times are in seconds. "
+        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (57 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
-        "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath. "
+        "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
         "Start with get_workspace_state, get_project and list_media (or call load_demo_media for built-in MiniMax H3 samples). "
-        "Use analyze_media, look_at_media, get_frame, get_histogram (64-bin luma scope) and measure_loudness (ITU-R BS.1770-4 LUFS/dBTP) to inspect media and cuts objectively. "
+        "Use organize_media to manage media folders and hidden assets, analyze_media, look_at_media, get_frame, get_histogram (64-bin luma scope) and measure_loudness (ITU-R BS.1770-4 LUFS/dBTP) to inspect media and cuts objectively. "
         "Use batch_edit to execute multi-step edits atomically in one call, draft_session for isolated speculative editing + diff before committing, "
-        "set_ui_state to control desktop selection/tools/theme/filters/modals/toast feedback live, and export (MP4/WAV/FCPXML 1.10 with optional FSR 1.0 & LUFS mastering) to deliver.";
+        "set_ui_state to control desktop selection/tools/5 themes/filters/folders/modals/toast feedback live, and export (MP4/WAV/FCPXML 1.10 with optional FSR 1.0 & LUFS mastering) to deliver.";
     return kInstructions;
 }
 
@@ -158,11 +158,12 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_id", "start"}));
 
     arr.push_back(make_tool("trim_clip", "Trim clip",
-        "Moves a clip's start and/or end edge on the timeline (and its linked clip's).",
+        "Moves a clip's start and/or end edge on the timeline (and its linked clip's), optionally rippling downstream clips.",
         {
             {"clip_id", str_prop("A clip's id.")},
             {"start", num_prop("New start edge.")},
-            {"end", num_prop("New end edge.")}
+            {"end", num_prop("New end edge.")},
+            {"ripple", bool_prop("Ripple-trim and shift downstream clips on affected unlocked tracks (default false).")}
         },
         {"clip_id"}));
 
@@ -188,7 +189,7 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_id"}));
 
     arr.push_back(make_tool("set_captions", "Set captions",
-        "Adds, styles, edits or removes speech captions synced to captioned clips.",
+        "Adds, styles, edits, word-fixes or removes speech captions synced to captioned clips.",
         {
             {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Clips to caption or un-caption."}}},
             {"remove", bool_prop("Remove captions instead.")},
@@ -196,11 +197,13 @@ nlohmann::json McpEngine::tool_definitions() {
             {"position", num_prop("Vertical position 0.1..0.95 (default 0.78).")},
             {"highlight", bool_prop("Highlight active word (default true).")},
             {"hidden", bool_prop("Hide or show the caption track.")},
-            {"edit", {{"type", "array"}, {"description", "Caption overrides by timeline time."}, {"items", {
+            {"edit", {{"type", "array"}, {"description", "Caption overrides by timeline time (pass empty text \"\" to delete override at that timestamp)."}, {"items", {
                 {"type", "object"},
-                {"properties", {{"at", num_prop("Timeline seconds.")}, {"text", str_prop("Replacement text.")}}},
+                {"properties", {{"at", num_prop("Timeline seconds.")}, {"text", str_prop("Replacement text, or empty string to remove.")}}},
                 {"required", nlohmann::json::array({"at", "text"})}
-            }}}}
+            }}}},
+            {"fixes", {{"type", "object"}, {"description", "Global caption word replacement map {wrong: right}; set value to \"\" to delete an entry."}}},
+            {"clear_fixes", bool_prop("Clear all caption word fixes.")}
         }));
 
     arr.push_back(make_tool("split_clip", "Split clip",
@@ -546,17 +549,19 @@ nlohmann::json McpEngine::tool_definitions() {
         {"action"}));
 
     arr.push_back(make_tool("set_ui_state", "Control desktop UI state",
-        "Controls the live OpenEditroom desktop workspace UI: clip selection, active tool, theme, strip/snap/sticky modes, media filter, search box, modals and status toast.",
+        "Controls the live OpenEditroom desktop workspace UI: clip selection, active tool, theme, strip/snap/sticky modes, media filter, active folder, hidden media visibility, search box, modals and status toast.",
         {
             {"selected_clip_id", str_prop("Clip id to select in timeline & inspector, or \"none\" to clear selection.")},
             {"tool", {{"type", "string"}, {"enum", {"select", "blade"}}}},
-            {"theme", {{"type", "string"}, {"enum", {"dark", "grey", "amber", "light"}}}},
+            {"theme", {{"type", "string"}, {"enum", {"dark", "grey", "amber", "light", "system"}}}},
             {"strip_mode", bool_prop("Toggle minimal monochrome strip mode on timeline.")},
             {"snap", bool_prop("Toggle timeline magnetic snapping.")},
             {"sticky", bool_prop("Toggle Sticky Edges downstream ripple trim.")},
             {"media_filter", {{"type", "string"}, {"enum", {"all", "video", "image", "audio"}}}},
+            {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
+            {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts"}}}},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
         }));
 
@@ -582,6 +587,16 @@ nlohmann::json McpEngine::tool_definitions() {
             {"stop_on_error", bool_prop("Stop and rollback on first error (default true).")}
         },
         {"steps"}));
+
+    arr.push_back(make_tool("organize_media", "Organize media folders & hidden items",
+        "Creates, renames, or deletes media folders, moves assets into/out of folders, and hides or unhides media assets in the library.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"create_folder", "rename_folder", "delete_folder", "move_to_folder", "hide", "unhide"}}}},
+            {"folder_id", str_prop("Existing folder id (for rename_folder, delete_folder, move_to_folder).")},
+            {"folder_name", str_prop("Folder name (for create_folder, rename_folder, or target folder lookup; empty/null in move_to_folder moves back to root).")},
+            {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Asset IDs or names to move, hide, unhide, or place in a new folder."}}}
+        },
+        {"action"}));
 
     return arr;
 }
@@ -622,7 +637,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "0.5.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.0.0"}}},
             {"instructions", instructions()}
         });
     }

@@ -5,26 +5,47 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WGPU_VERSION: v29.0.1.1
+  JSON_VERSION: v3.12.0
+  MINIAUDIO_VERSION: 0.11.26
 
 jobs:
-  windows-core-and-desktop:
+  windows-x64:
+    name: Windows x64 (Primary — Native C++20 + CLI + Addon + Desktop)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch native prebuilt dependencies (wgpu-native, FFmpeg 9.1 LGPL, miniaudio, nlohmann/json)
+      - name: Cache Windows native third_party dependencies
+        uses: actions/cache@v4
+        with:
+          path: third_party
+          key: win-x64-third-party-${{ env.WGPU_VERSION }}-${{ hashFiles('scripts/fetch-deps.ps1') }}
+
+      - name: Fetch Windows native prebuilt dependencies (wgpu-native, FFmpeg 9.1 LGPL, miniaudio, nlohmann/json)
         shell: pwsh
         run: pwsh -File scripts/fetch-deps.ps1
 
-      - name: Configure & Build C++20 Core + Media + Audio + GPU + CLI
+      - name: Configure & Build C++20 Core + Media + Audio + GPU + AI + MCP + CLI
         shell: pwsh
         run: |
           cmake -S native -B native/build -A x64 -DOPENEDITROOM_BUILD_ADDON=OFF
-          cmake --build native/build --config Release --parallel
+          cmake --build native/build --config Release --target openeditroom-cli -j 4
 
-      - name: Run Phase 0-3 Headless Self-Test (87 checks; CPU fallback if headless runner lacks GPU)
+      - name: Run Headless Self-Test (--selftest --allow-no-gpu)
         shell: pwsh
         run: .\native\build\cli\Release\openeditroom-cli.exe --selftest --allow-no-gpu
+
+      - name: Run Color Card & Multi-Format Regression (--format-check --allow-no-gpu)
+        shell: pwsh
+        run: .\native\build\cli\Release\openeditroom-cli.exe --format-check --allow-no-gpu
 
       - name: Setup Node & pnpm
         uses: pnpm/action-setup@v4
@@ -46,3 +67,184 @@ jobs:
         run: |
           pnpm --filter @openeditroom/desktop typecheck
           pnpm --filter @openeditroom/desktop build
+
+      - name: Verify Distribution Packaging Layout (electron-builder.yml + Native Runtime Artifacts)
+        shell: pwsh
+        run: |
+          $required = @(
+            "apps/desktop/electron-builder.yml",
+            "apps/desktop/out/main/index.js",
+            "apps/desktop/out/preload/index.js",
+            "apps/desktop/out/renderer/index.html",
+            "native/build/cli/Release/openeditroom-cli.exe",
+            "native/build-addon/Release/openeditroom_core.node",
+            "native/build-addon/Release/wgpu_native.dll",
+            "native/gpu/shaders/composite_layer.wgsl",
+            "native/gpu/shaders/grade_lut.wgsl",
+            "native/gpu/shaders/fsr1_upscale.wgsl"
+          )
+          foreach ($f in $required) {
+            if (!(Test-Path $f)) { throw "Missing required distribution artifact: $f" }
+          }
+          Write-Host "All Windows x64 distribution inputs verified."
+
+  macos-arm64:
+    name: macOS arm64 (Apple Silicon — Native C++20 + Desktop)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache macOS arm64 third_party headers & wgpu-native
+        id: cache-mac-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/wgpu-native
+            third_party/nlohmann
+            third_party/miniaudio
+          key: macos-arm64-third-party-${{ env.WGPU_VERSION }}-${{ env.JSON_VERSION }}-${{ env.MINIAUDIO_VERSION }}
+
+      - name: Install Homebrew FFmpeg & CMake
+        run: |
+          brew update
+          brew install ffmpeg cmake
+          FFMPEG_PREFIX="$(brew --prefix ffmpeg)"
+          mkdir -p third_party/ffmpeg
+          ln -sfn "${FFMPEG_PREFIX}/include" third_party/ffmpeg/include
+          ln -sfn "${FFMPEG_PREFIX}/lib" third_party/ffmpeg/lib
+          echo "FFMPEG_PREFIX=${FFMPEG_PREFIX}" >> "$GITHUB_ENV"
+
+      - name: Fetch macOS arm64 wgpu-native, nlohmann/json & miniaudio
+        if: steps.cache-mac-deps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p third_party/wgpu-native third_party/nlohmann third_party/miniaudio
+          curl -fL --retry 3 -o third_party/wgpu.zip \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-macos-aarch64-release.zip"
+          unzip -o third_party/wgpu.zip -d third_party/wgpu-native
+          rm -f third_party/wgpu.zip
+          curl -fL --retry 3 -o third_party/nlohmann/json.hpp \
+            "https://github.com/nlohmann/json/releases/download/${JSON_VERSION}/json.hpp"
+          curl -fL --retry 3 -o third_party/miniaudio/miniaudio.h \
+            "https://raw.githubusercontent.com/mackron/miniaudio/${MINIAUDIO_VERSION}/miniaudio.h"
+
+      - name: Configure & Build C++20 CLI (macOS arm64)
+        continue-on-error: true
+        id: mac-native
+        run: |
+          cmake -S native -B native/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENEDITROOM_BUILD_ADDON=OFF \
+            -DCMAKE_LIBRARY_PATH="${FFMPEG_PREFIX}/lib"
+          cmake --build native/build --target openeditroom-cli -j 4
+
+      - name: Run Headless Self-Test on macOS arm64 (if native build succeeded)
+        if: steps.mac-native.outcome == 'success'
+        continue-on-error: true
+        env:
+          DYLD_LIBRARY_PATH: "${{ github.workspace }}/third_party/wgpu-native/lib:${{ env.FFMPEG_PREFIX }}/lib"
+        run: |
+          ./native/build/cli/openeditroom-cli --selftest --allow-no-gpu
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies, Typecheck & Build Electron Desktop App
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm --filter @openeditroom/desktop typecheck
+          pnpm --filter @openeditroom/desktop build
+
+      - name: Build macOS Node-API Addon (when native toolchain succeeded)
+        if: steps.mac-native.outcome == 'success'
+        continue-on-error: true
+        env:
+          LIBRARY_PATH: "${{ env.FFMPEG_PREFIX }}/lib"
+        run: |
+          pnpm build:addon
+
+  linux-x64:
+    name: Linux x64 (Ubuntu 24.04 — Native C++20 + Desktop)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Linux x64 third_party headers & wgpu-native
+        id: cache-linux-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/wgpu-native
+            third_party/nlohmann
+            third_party/miniaudio
+          key: linux-x64-third-party-${{ env.WGPU_VERSION }}-${{ env.JSON_VERSION }}-${{ env.MINIAUDIO_VERSION }}
+
+      - name: Install FFmpeg Dev SDK, Ninja & Audio Headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config unzip curl \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libasound2-dev
+          mkdir -p third_party/ffmpeg
+          if [ -d /usr/include/x86_64-linux-gnu/libavcodec ]; then
+            ln -sfn /usr/include/x86_64-linux-gnu third_party/ffmpeg/include
+          else
+            ln -sfn /usr/include third_party/ffmpeg/include
+          fi
+
+      - name: Fetch Linux x64 wgpu-native, nlohmann/json & miniaudio
+        if: steps.cache-linux-deps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p third_party/wgpu-native third_party/nlohmann third_party/miniaudio
+          curl -fL --retry 3 -o third_party/wgpu.zip \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
+          unzip -o third_party/wgpu.zip -d third_party/wgpu-native
+          rm -f third_party/wgpu.zip
+          curl -fL --retry 3 -o third_party/nlohmann/json.hpp \
+            "https://github.com/nlohmann/json/releases/download/${JSON_VERSION}/json.hpp"
+          curl -fL --retry 3 -o third_party/miniaudio/miniaudio.h \
+            "https://raw.githubusercontent.com/mackron/miniaudio/${MINIAUDIO_VERSION}/miniaudio.h"
+
+      - name: Configure & Build C++20 CLI (Linux x64)
+        continue-on-error: true
+        id: linux-native
+        run: |
+          cmake -S native -B native/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENEDITROOM_BUILD_ADDON=OFF
+          cmake --build native/build --target openeditroom-cli -j 4
+
+      - name: Run Headless Self-Test on Linux x64 (if native build succeeded)
+        if: steps.linux-native.outcome == 'success'
+        continue-on-error: true
+        env:
+          LD_LIBRARY_PATH: "${{ github.workspace }}/third_party/wgpu-native/lib:${{ github.workspace }}/native/build/cli"
+        run: |
+          ./native/build/cli/openeditroom-cli --selftest --allow-no-gpu
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies, Typecheck & Build Electron Desktop App
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm --filter @openeditroom/desktop typecheck
+          pnpm --filter @openeditroom/desktop build
+
+      - name: Build Linux Node-API Addon (when native toolchain succeeded)
+        if: steps.linux-native.outcome == 'success'
+        continue-on-error: true
+        run: |
+          pnpm build:addon

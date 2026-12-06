@@ -527,6 +527,49 @@ Marker marker_from_json(const nlohmann::json& j) {
     return m;
 }
 
+nlohmann::json folder_to_json(const MediaFolder& f) {
+    nlohmann::json j = {{"id", f.id}, {"name", f.name}, {"assetIDs", f.asset_ids}};
+    merge_extra(j, f.extra_fields);
+    return j;
+}
+
+MediaFolder folder_from_json(const nlohmann::json& j) {
+    MediaFolder f;
+    if (!j.is_object()) return f;
+    f.id = j.value("id", generate_uuid());
+    f.name = j.value("name", "");
+    const char* key = j.contains("assetIDs") ? "assetIDs" : (j.contains("assetIds") ? "assetIds" : nullptr);
+    if (key && j[key].is_array()) {
+        for (const auto& item : j[key]) {
+            if (item.is_string()) f.asset_ids.push_back(item.get<std::string>());
+        }
+    }
+    f.extra_fields = extract_unknown(j, {"id", "name", "assetIDs", "assetIds"});
+    return f;
+}
+
+nlohmann::json magic_history_to_json(const MagicHistoryEntry& e) {
+    nlohmann::json j = {{"prompt", e.prompt}};
+    if (!e.id.empty()) j["id"] = e.id;
+    if (e.time != 0.0 || !e.id.empty()) j["time"] = e.time;
+    if (!e.mode.empty()) j["mode"] = e.mode;
+    if (!e.summary.empty()) j["summary"] = e.summary;
+    merge_extra(j, e.extra_fields);
+    return j;
+}
+
+MagicHistoryEntry magic_history_from_json(const nlohmann::json& j) {
+    MagicHistoryEntry e;
+    if (!j.is_object()) return e;
+    e.id = j.value("id", "");
+    e.time = j.value("time", 0.0);
+    e.prompt = j.value("prompt", "");
+    e.mode = j.value("mode", "");
+    e.summary = j.value("summary", "");
+    e.extra_fields = extract_unknown(j, {"id", "time", "prompt", "mode", "summary"});
+    return e;
+}
+
 } // namespace
 
 void Project::sanitize() {
@@ -609,6 +652,22 @@ nlohmann::json to_json_doc(const SavedDocument& doc) {
         merge_extra(cj, cap.extra_fields);
         pj["captions"] = cj;
     }
+    if (doc.project.folders.has_value()) {
+        pj["folders"] = nlohmann::json::array();
+        for (const auto& f : *doc.project.folders) pj["folders"].push_back(folder_to_json(f));
+    }
+    if (doc.project.hidden_media.has_value()) {
+        pj["hiddenMedia"] = *doc.project.hidden_media;
+    }
+    if (doc.project.caption_fixes.has_value()) {
+        nlohmann::json cf = nlohmann::json::object();
+        for (const auto& [k, v] : *doc.project.caption_fixes) cf[k] = v;
+        pj["captionFixes"] = std::move(cf);
+    }
+    if (doc.project.magic_history.has_value()) {
+        pj["magicHistory"] = nlohmann::json::array();
+        for (const auto& mh : *doc.project.magic_history) pj["magicHistory"].push_back(magic_history_to_json(mh));
+    }
     merge_extra(pj, doc.project.extra_fields);
 
     nlohmann::json root = {{"version", doc.version}, {"project", pj}};
@@ -671,9 +730,38 @@ SavedDocument from_json_doc(const nlohmann::json& root) {
         cap.extra_fields = extract_unknown(cj, {"hidden", "style", "overrides"});
         p.captions = std::move(cap);
     }
+    if (pj.contains("folders") && pj["folders"].is_array()) {
+        std::vector<MediaFolder> fs;
+        for (const auto& fj : pj["folders"]) {
+            if (fj.is_object()) fs.push_back(folder_from_json(fj));
+        }
+        p.folders = std::move(fs);
+    }
+    if (pj.contains("hiddenMedia") && pj["hiddenMedia"].is_array()) {
+        std::vector<std::string> hm;
+        for (const auto& x : pj["hiddenMedia"]) {
+            if (x.is_string()) hm.push_back(x.get<std::string>());
+        }
+        p.hidden_media = std::move(hm);
+    }
+    if (pj.contains("captionFixes") && pj["captionFixes"].is_object()) {
+        std::map<std::string, std::string> cf;
+        for (auto it = pj["captionFixes"].begin(); it != pj["captionFixes"].end(); ++it) {
+            if (it.value().is_string()) cf[it.key()] = it.value().get<std::string>();
+        }
+        p.caption_fixes = std::move(cf);
+    }
+    if (pj.contains("magicHistory") && pj["magicHistory"].is_array()) {
+        std::vector<MagicHistoryEntry> mh;
+        for (const auto& mj : pj["magicHistory"]) {
+            if (mj.is_object()) mh.push_back(magic_history_from_json(mj));
+        }
+        p.magic_history = std::move(mh);
+    }
     p.extra_fields = extract_unknown(pj, {
         "width", "height", "fps", "hdr", "settingsLocked", "videoTracks", "audioTracks",
-        "clips", "assets", "exportName", "exportDir", "markers", "inPoint", "outPoint", "captions"
+        "clips", "assets", "exportName", "exportDir", "markers", "inPoint", "outPoint", "captions",
+        "folders", "hiddenMedia", "captionFixes", "magicHistory"
     });
     p.sanitize();
     doc.project = std::move(p);

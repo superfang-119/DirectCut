@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BladeIcon,
   FolderOpenIcon,
@@ -8,28 +8,65 @@ import {
   SparkIcon
 } from './components/Icons'
 import { ColorWheel } from './components/ColorWheel'
+import { ContextMenu, type ContextMenuItem } from './components/ContextMenu'
 import { ExportModal } from './components/ExportModal'
+import { InspectorCaptions } from './components/InspectorCaptions'
 import { InspectorEffects } from './components/InspectorEffects'
+import { SolidInspectorSection, TextInspectorSection } from './components/InspectorTextSolid'
 import { MagicBar } from './components/MagicBar'
 import { McpAgentsModal } from './components/McpAgentsModal'
+import { ShortcutsModal } from './components/ShortcutsModal'
 import { SwarmOverlay } from './components/SwarmOverlay'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import {
   Clip,
+  closeAllGaps,
   ColorGrade,
   defaultColorGrade,
+  defaultTextStyle,
+  duplicateClipInProject,
+  isTrackLocked,
   MagicHistoryEntry,
   makeDefaultProject,
   makeUuid,
   MediaAsset,
+  MediaFolder,
+  normalizeFolderAssetIds,
   Project,
   projectDuration,
   removeClipsFromProject,
-  splitProjectAt
+  rippleTrimHead,
+  rippleTrimTail,
+  splitProjectAt,
+  Track
 } from './types/project'
 import type { EngineStatus, McpServerStatus } from '../../preload/index.d'
 
-type ThemeMode = 'dark' | 'grey' | 'amber' | 'light'
+type ThemeMode = 'dark' | 'grey' | 'amber' | 'light' | 'system'
+type ResolvedTheme = 'dark' | 'grey' | 'amber' | 'light'
+type ShuttleRate = -4 | -2 | -1 | 0 | 1 | 2 | 4
+
+interface ProjectTabMeta {
+  id: string
+  title: string
+  filePath: string
+  dirty: boolean
+  lastSavedAt: number | null
+}
+
+interface TabSnapshot extends ProjectTabMeta {
+  project: Project
+  undoStack: Project[]
+  redoStack: Project[]
+  selectedClipId: string | null
+  playhead: number
+}
+
+interface ActiveContextMenu {
+  x: number
+  y: number
+  items: ContextMenuItem[]
+}
 
 const PREVIEW_MAX_EDGE = 854
 const PREVIEW_MAX_PIXELS = 854 * 480
@@ -57,6 +94,11 @@ function formatTimecode(sec: number, fps = 30): string {
   return [h, m, s, f].map((v) => String(v).padStart(2, '0')).join(':')
 }
 
+function formatClock(ts: number): string {
+  const d = new Date(ts)
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((v) => String(v).padStart(2, '0')).join(':')
+}
+
 function rgbaToDataUrl(rgba: Uint8Array, w: number, h: number): string {
   const c = document.createElement('canvas')
   c.width = w
@@ -68,46 +110,114 @@ function rgbaToDataUrl(rgba: Uint8Array, w: number, h: number): string {
   return c.toDataURL('image/jpeg', 0.82)
 }
 
+function findAvailableVideoTrack(p: Project, start: number, duration: number, preferOverlay = false): string {
+  const tracks = p.videoTracks
+  const startIdx = preferOverlay && tracks.length > 1 ? 1 : 0
+  for (let i = startIdx; i < tracks.length; i++) {
+    const tr = tracks[i]
+    if (tr.locked) continue
+    const busy = p.clips.some((c) => c.trackID === tr.id && c.start < start + duration - 1e-4 && c.start + c.duration > start + 1e-4)
+    if (!busy) return tr.id
+  }
+  const fallback = tracks.find((t) => !t.locked) ?? tracks[0]
+  return fallback.id
+}
+
 export const App: React.FC = () => {
+  const initialTabIdRef = useRef<string>(makeUuid())
+
   const [theme, setTheme] = useState<ThemeMode>('dark')
+  const [systemLight, setSystemLight] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)').matches : false
+  )
+
+  const [tabs, setTabs] = useState<ProjectTabMeta[]>(() => [
+    {
+      id: initialTabIdRef.current,
+      title: 'Untitled.room',
+      filePath: '',
+      dirty: false,
+      lastSavedAt: null
+    }
+  ])
+  const [activeTabId, setActiveTabId] = useState<string>(initialTabIdRef.current)
   const [project, setProject] = useState<Project>(() => makeDefaultProject())
   const [projectTitle, setProjectTitle] = useState('Untitled.room')
+  const [projectPath, setProjectPath] = useState<string>('')
+  const [activeDirty, setActiveDirty] = useState(false)
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null)
+  const [autoSaveTick, setAutoSaveTick] = useState(0)
+
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null)
   const [tool, setTool] = useState<'select' | 'blade'>('select')
   const [stripMode, setStripMode] = useState(true)
   const [snapOn, setSnapOn] = useState(true)
   const [stickyOn, setStickyOn] = useState(true)
   const [isPlaying, setIsPlaying] = useState(false)
+  const [shuttleRate, setShuttleRate] = useState<ShuttleRate>(0)
+
   const [showExport, setShowExport] = useState(false)
   const [showMcpModal, setShowMcpModal] = useState(false)
   const [showMagicBar, setShowMagicBar] = useState(false)
+  const [showShortcuts, setShowShortcuts] = useState(false)
+  const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
   const [swarmEnabled, setSwarmEnabled] = useState(true)
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
   const [autoEditBusy, setAutoEditBusy] = useState(false)
   const [statusToast, setStatusToast] = useState<string>('')
   const [assetBpm, setAssetBpm] = useState<Record<string, number>>({})
   const [aiSearchIds, setAiSearchIds] = useState<Set<string> | null>(null)
-  const [projectPath, setProjectPath] = useState<string>('')
-  const [libWidth, setLibWidth] = useState(268)
-  const [timelineHeight, setTimelineHeight] = useState(320)
+  const [libWidth, setLibWidth] = useState(276)
+  const [timelineHeight, setTimelineHeight] = useState(324)
   const [searchQuery, setSearchQuery] = useState('')
   const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all')
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null)
+  const [showHiddenMedia, setShowHiddenMedia] = useState(false)
+  const [folderDraftMode, setFolderDraftMode] = useState<{ kind: 'create'; moveAssetId?: string } | { kind: 'rename'; folderId: string } | null>(null)
+  const [folderDraftName, setFolderDraftName] = useState('')
+  const [contextMenu, setContextMenu] = useState<ActiveContextMenu | null>(null)
+
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null)
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [waveforms, setWaveforms] = useState<Record<string, ArrayLike<number>>>({})
   const [histogram64, setHistogram64] = useState<number[]>([])
   const [dragHover, setDragHover] = useState(false)
 
-  // 200-step value-snapshot Undo/Redo stacks.
+  // 200-step value-snapshot Undo/Redo stacks for active tab + snapshots for inactive tabs.
   const undoStackRef = useRef<Project[]>([])
   const redoStackRef = useRef<Project[]>([])
   const liveBaseRef = useRef<Project | null>(null)
+  const tabSnapshotsRef = useRef<Map<string, TabSnapshot>>(new Map())
+  const tabCounterRef = useRef(1)
+  const mutedGainRestoreRef = useRef<Map<string, number>>(new Map())
+
   // Monotonic local-edit version guard: only UI-originated edits sync back to C++ McpEngine.
   // MCP-originated updates NEVER echo stale React snapshots back into native memory (fixes 0ms burst race).
   const localSyncSeqRef = useRef(1)
   const syncedSeqRef = useRef(0)
+  const editVersionRef = useRef(0)
+
+  const tabsRef = useRef<ProjectTabMeta[]>(tabs)
+  tabsRef.current = tabs
+  const projectRef = useRef<Project>(project)
+  projectRef.current = project
+  const projectTitleRef = useRef<string>(projectTitle)
+  projectTitleRef.current = projectTitle
+  const projectPathRef = useRef<string>(projectPath)
+  projectPathRef.current = projectPath
+  const activeTabIdRef = useRef<string>(activeTabId)
+  activeTabIdRef.current = activeTabId
+  const activeDirtyRef = useRef<boolean>(activeDirty)
+  activeDirtyRef.current = activeDirty
+  const lastSavedAtRef = useRef<number | null>(lastSavedAt)
+  lastSavedAtRef.current = lastSavedAt
+  const selectedClipIdRef = useRef<string | null>(selectedClipId)
+  selectedClipIdRef.current = selectedClipId
+  const shuttleRateRef = useRef<ShuttleRate>(shuttleRate)
+  shuttleRateRef.current = shuttleRate
   const assetsRef = useRef<MediaAsset[]>(project.assets)
   assetsRef.current = project.assets
+
   const thumbRequestedRef = useRef<Set<string>>(new Set())
   const thumbUrlsRef = useRef<string[]>([])
   const waveformRequestedRef = useRef<Set<string>>(new Set())
@@ -125,12 +235,42 @@ export const App: React.FC = () => {
   projectDimsRef.current = { width: project.width, height: project.height }
   const [viewerCssSize, setViewerCssSize] = useState<{ w: number; h: number }>({ w: 640, h: 360 })
 
+  const resolvedTheme: ResolvedTheme = theme === 'system' ? (systemLight ? 'light' : 'dark') : theme
   const totalDur = projectDuration(project)
   const selectedClip = project.clips.find((c) => c.id === selectedClipId) ?? null
+  const folders: MediaFolder[] = project.folders ?? []
+  const hiddenSet = useMemo(() => new Set<string>(project.hiddenMedia ?? []), [project.hiddenMedia])
+
+  // Follow OS prefers-color-scheme when theme === 'system'.
+  useEffect(() => {
+    if (!window.matchMedia) return
+    const mq = window.matchMedia('(prefers-color-scheme: light)')
+    const onChange = (ev: MediaQueryListEvent): void => setSystemLight(ev.matches)
+    setSystemLight(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme)
-  }, [theme])
+    document.documentElement.setAttribute('data-theme', resolvedTheme)
+  }, [resolvedTheme])
+
+  // Keep active tab metadata synced in the top tab strip.
+  useEffect(() => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTabId
+          ? { ...t, title: projectTitle, filePath: projectPath, dirty: activeDirty, lastSavedAt }
+          : t
+      )
+    )
+  }, [activeTabId, projectTitle, projectPath, activeDirty, lastSavedAt])
+
+  const markDirty = useCallback(() => {
+    editVersionRef.current += 1
+    setActiveDirty(true)
+    setAutoSaveTick((v) => v + 1)
+  }, [])
 
   // Keep preview canvas display box strictly locked to project aspect ratio with black stage letterboxing.
   useEffect(() => {
@@ -181,7 +321,7 @@ export const App: React.FC = () => {
         // Compute 64-bin Rec.709 luma histogram directly from rendered GPU frame (zero extra IPC).
         const bins = new Array<number>(64).fill(0)
         const d = frame.rgba
-        const stride = 16 // sample every 4th pixel for <0.2ms update
+        const stride = 16
         let sampled = 0
         for (let i = 0; i + 3 < d.length; i += stride) {
           const luma = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255
@@ -204,6 +344,15 @@ export const App: React.FC = () => {
     }
   }, [])
 
+  const showToast = useCallback((msg: string, ms = 3200) => {
+    setStatusToast(msg)
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = window.setTimeout(() => {
+      setStatusToast('')
+      toastTimerRef.current = null
+    }, ms)
+  }, [])
+
   useEffect(() => {
     if (!window.openEditroom) return
     void window.openEditroom.getEngineStatus().then(setEngineStatus)
@@ -213,6 +362,7 @@ export const App: React.FC = () => {
       try {
         const parsed = JSON.parse(roomJson)
         const nextProj = (parsed.project ?? parsed) as Project
+        // CRITICAL: Never increment localSyncSeqRef on MCP-originated updates!
         syncedSeqRef.current = localSyncSeqRef.current
         setProject((prev) => {
           undoStackRef.current.push(prev)
@@ -220,6 +370,7 @@ export const App: React.FC = () => {
           redoStackRef.current = []
           return nextProj
         })
+        markDirty()
         void paintPreviewAt(playheadRef.current)
       } catch {
         // ignore
@@ -232,9 +383,11 @@ export const App: React.FC = () => {
         void paintPreviewAt(time)
       } else if (action === 'play') {
         void window.openEditroom.audioControl('play')
+        setShuttleRate(1)
         setIsPlaying(true)
       } else if (action === 'pause') {
         void window.openEditroom.audioControl('pause')
+        setShuttleRate(0)
         setIsPlaying(false)
       }
     })
@@ -245,7 +398,13 @@ export const App: React.FC = () => {
         setSelectedClipId(typeof sid === 'string' ? sid : null)
       }
       if (patch.tool === 'select' || patch.tool === 'blade') setTool(patch.tool)
-      if (patch.theme === 'dark' || patch.theme === 'grey' || patch.theme === 'amber' || patch.theme === 'light') {
+      if (
+        patch.theme === 'dark' ||
+        patch.theme === 'grey' ||
+        patch.theme === 'amber' ||
+        patch.theme === 'light' ||
+        patch.theme === 'system'
+      ) {
         setTheme(patch.theme)
       }
       if (typeof patch.strip_mode === 'boolean') setStripMode(patch.strip_mode)
@@ -255,34 +414,45 @@ export const App: React.FC = () => {
         setMediaFilter(patch.media_filter)
       }
       if (typeof patch.search_query === 'string') setSearchQuery(patch.search_query)
+      if ('active_folder' in patch) {
+        setActiveFolderId(typeof patch.active_folder === 'string' && patch.active_folder ? patch.active_folder : null)
+      }
+      if (typeof patch.show_hidden_media === 'boolean') setShowHiddenMedia(patch.show_hidden_media)
       if (patch.modal === 'none') {
         setShowExport(false)
         setShowMcpModal(false)
         setShowMagicBar(false)
+        setShowShortcuts(false)
       } else if (patch.modal === 'export') {
         setShowMcpModal(false)
+        setShowShortcuts(false)
         setShowExport(true)
       } else if (patch.modal === 'mcp') {
         setShowExport(false)
+        setShowShortcuts(false)
         setShowMcpModal(true)
       } else if (patch.modal === 'magic') {
         setShowExport(false)
         setShowMcpModal(false)
+        setShowShortcuts(false)
         setShowMagicBar(true)
+      } else if (patch.modal === 'shortcuts') {
+        setShowExport(false)
+        setShowMcpModal(false)
+        setShowMagicBar(false)
+        setShowShortcuts(true)
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
-        setStatusToast(patch.toast)
-        if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
-        toastTimerRef.current = window.setTimeout(() => {
-          setStatusToast('')
-          toastTimerRef.current = null
-        }, 3600)
+        showToast(patch.toast, 3600)
       }
     })
     const offMeta = window.openEditroom.onMcpProjectMeta?.(({ title, filePath }) => {
+      // CRITICAL: Never increment localSyncSeqRef on MCP-originated metadata updates!
       syncedSeqRef.current = localSyncSeqRef.current
       if (title) setProjectTitle(title)
       setProjectPath(filePath || '')
+      setActiveDirty(false)
+      if (filePath) setLastSavedAt(Date.now())
     })
     void window.openEditroom.getMagicConfig?.().then((cfg) => {
       if (cfg && typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
@@ -294,10 +464,19 @@ export const App: React.FC = () => {
       offUi?.()
       offMeta?.()
     }
-  }, [paintPreviewAt])
+  }, [paintPreviewAt, markDirty, showToast])
 
   // Mirror desktop UI state back to C++ McpEngine so get_workspace_state always reflects live UI.
   useEffect(() => {
+    const activeModal = showExport
+      ? 'export'
+      : showMcpModal
+        ? 'mcp'
+        : showMagicBar
+          ? 'magic'
+          : showShortcuts
+            ? 'shortcuts'
+            : 'none'
     void window.openEditroom?.syncUiState?.({
       theme,
       tool,
@@ -306,10 +485,27 @@ export const App: React.FC = () => {
       sticky: stickyOn,
       media_filter: mediaFilter,
       search_query: searchQuery,
-      modal: showExport ? 'export' : showMcpModal ? 'mcp' : showMagicBar ? 'magic' : 'none',
-      selected_clip_id: selectedClipId
+      modal: activeModal,
+      selected_clip_id: selectedClipId,
+      active_folder: activeFolderId,
+      show_hidden_media: showHiddenMedia
     })
-  }, [theme, tool, stripMode, snapOn, stickyOn, mediaFilter, searchQuery, showExport, showMcpModal, showMagicBar, selectedClipId])
+  }, [
+    theme,
+    tool,
+    stripMode,
+    snapOn,
+    stickyOn,
+    mediaFilter,
+    searchQuery,
+    showExport,
+    showMcpModal,
+    showMagicBar,
+    showShortcuts,
+    selectedClipId,
+    activeFolderId,
+    showHiddenMedia
+  ])
 
   // Sync project JSON to C++20 engine ONLY when local UI edits advanced localSyncSeqRef.
   useEffect(() => {
@@ -322,6 +518,30 @@ export const App: React.FC = () => {
     const json = JSON.stringify({ version: 1, project })
     void window.openEditroom.syncProject(json, projectTitle, projectPath).then(() => paintPreviewAt(playheadRef.current))
   }, [project, projectTitle, projectPath, paintPreviewAt])
+
+  // 2-second debounced atomic auto-save when current tab has a filePath and unsaved edits.
+  useEffect(() => {
+    if (!projectPath || !activeDirty || !window.openEditroom?.saveRoomSilent) return
+    const tabIdAtSchedule = activeTabId
+    const pathAtSchedule = projectPath
+    const versionAtSchedule = editVersionRef.current
+
+    const timer = window.setTimeout(() => {
+      if (activeTabIdRef.current !== tabIdAtSchedule || projectPathRef.current !== pathAtSchedule) return
+      const json = JSON.stringify({ version: 1, project: projectRef.current }, null, 2) + '\n'
+      void window.openEditroom.saveRoomSilent(pathAtSchedule, json).then((res) => {
+        if (!res?.ok) return
+        if (activeTabIdRef.current === tabIdAtSchedule) {
+          setLastSavedAt(res.savedAt ?? Date.now())
+          if (editVersionRef.current === versionAtSchedule) {
+            setActiveDirty(false)
+          }
+        }
+      })
+    }, 2000)
+
+    return () => window.clearTimeout(timer)
+  }, [autoSaveTick, projectPath, activeDirty, activeTabId])
 
   // Debounced semantic & quoted-speech media search via C++20 native/ai engine.
   useEffect(() => {
@@ -351,8 +571,18 @@ export const App: React.FC = () => {
     }
   }, [project.fps])
 
+  const seekTo = useCallback((timeSec: number, scrubAudio = false) => {
+    const clamped = Math.max(0, Math.min(Math.max(0.1, projectDuration(projectRef.current)), timeSec))
+    playheadRef.current = clamped
+    updateReadout(clamped, 0, 0)
+    void window.openEditroom?.audioControl('seek', clamped)
+    if (scrubAudio && !isPlaying) void window.openEditroom?.audioControl('scrub', clamped)
+    void paintPreviewAt(clamped)
+  }, [isPlaying, paintPreviewAt, updateReadout])
+
   const mutateProject = useCallback((fn: (prev: Project) => Project) => {
     localSyncSeqRef.current += 1
+    markDirty()
     setProject((prev) => {
       const next = fn(prev)
       if (next === prev) return prev
@@ -361,7 +591,7 @@ export const App: React.FC = () => {
       redoStackRef.current = []
       return next
     })
-  }, [])
+  }, [markDirty])
 
   const liveProject = useCallback((fn: (prev: Project) => Project) => {
     localSyncSeqRef.current += 1
@@ -378,7 +608,8 @@ export const App: React.FC = () => {
     undoStackRef.current.push(base)
     if (undoStackRef.current.length > 200) undoStackRef.current.shift()
     redoStackRef.current = []
-  }, [])
+    markDirty()
+  }, [markDirty])
 
   const doUndo = useCallback(() => {
     liveBaseRef.current = null
@@ -389,7 +620,8 @@ export const App: React.FC = () => {
       redoStackRef.current.push(cur)
       return { ...prev, assets: cur.assets }
     })
-  }, [])
+    markDirty()
+  }, [markDirty])
 
   const doRedo = useCallback(() => {
     liveBaseRef.current = null
@@ -400,42 +632,93 @@ export const App: React.FC = () => {
       undoStackRef.current.push(cur)
       return { ...next, assets: cur.assets }
     })
-  }, [])
+    markDirty()
+  }, [markDirty])
+
+  const stopPlayback = useCallback(async () => {
+    setShuttleRate(0)
+    setIsPlaying(false)
+    await window.openEditroom?.audioControl('pause')
+    updateReadout(playheadRef.current, 0, 0)
+  }, [updateReadout])
 
   const togglePlayback = useCallback(async () => {
     if (!window.openEditroom) return
-    if (isPlaying) {
-      await window.openEditroom.audioControl('pause')
-      setIsPlaying(false)
-      updateReadout(playheadRef.current, 0, 0)
+    if (isPlaying || shuttleRateRef.current !== 0) {
+      await stopPlayback()
     } else {
       await window.openEditroom.audioControl('seek', playheadRef.current)
       await window.openEditroom.audioControl('loop', true, project.inPoint ?? 0, project.outPoint ?? totalDur)
       await window.openEditroom.audioControl('play')
+      setShuttleRate(1)
       setIsPlaying(true)
     }
-  }, [isPlaying, project.inPoint, project.outPoint, totalDur, updateReadout])
+  }, [isPlaying, project.inPoint, project.outPoint, totalDur, stopPlayback])
 
-  // Audio-master clock playback polling loop (zero React re-renders).
+  const stepShuttle = useCallback(async (direction: 'reverse' | 'stop' | 'forward') => {
+    if (!window.openEditroom) return
+    if (direction === 'stop') {
+      await stopPlayback()
+      return
+    }
+    const cur = shuttleRateRef.current
+    let next: ShuttleRate = 0
+    if (direction === 'forward') {
+      next = cur <= 0 ? 1 : cur === 1 ? 2 : 4
+    } else {
+      next = cur >= 0 ? -1 : cur === -1 ? -2 : -4
+    }
+    setShuttleRate(next)
+    if (next === 1) {
+      await window.openEditroom.audioControl('seek', playheadRef.current)
+      await window.openEditroom.audioControl('loop', true, project.inPoint ?? 0, project.outPoint ?? totalDur)
+      await window.openEditroom.audioControl('play')
+      setIsPlaying(true)
+    } else {
+      await window.openEditroom.audioControl('pause')
+      setIsPlaying(true)
+    }
+  }, [project.inPoint, project.outPoint, totalDur, stopPlayback])
+
+  // Audio-master clock (1x) + high-speed/reverse shuttle loop (J/K/L, zero React re-renders).
   useEffect(() => {
     if (!isPlaying) return
     let alive = true
-    let lastFallback = performance.now()
+    let lastTs = performance.now()
     let raf = 0
 
     const loop = async (): Promise<void> => {
       if (!alive) return
       const now = performance.now()
-      const dt = (now - lastFallback) / 1000
-      lastFallback = now
+      const dt = Math.min(0.1, (now - lastTs) / 1000)
+      lastTs = now
+      const rate = shuttleRateRef.current || 1
+      const maxT = Math.max(0.1, totalDur)
 
-      if (window.openEditroom && engineStatus?.audioAvailable) {
+      if (rate === 1 && window.openEditroom && engineStatus?.audioAvailable) {
         const snap = await window.openEditroom.audioControl('poll')
-        playheadRef.current = snap.timelineSec % Math.max(0.1, totalDur)
+        playheadRef.current = snap.timelineSec % maxT
         updateReadout(playheadRef.current, snap.peakL, snap.peakR)
       } else {
-        playheadRef.current = (playheadRef.current + dt) % Math.max(0.1, totalDur)
-        updateReadout(playheadRef.current, 0.35, 0.32)
+        const nextT = playheadRef.current + dt * rate
+        if (rate < 0 && nextT <= 0) {
+          playheadRef.current = 0
+          updateReadout(0, 0, 0)
+          void paintPreviewAt(0)
+          setShuttleRate(0)
+          setIsPlaying(false)
+          return
+        }
+        if (rate > 1 && nextT >= maxT) {
+          playheadRef.current = maxT
+          updateReadout(maxT, 0, 0)
+          void paintPreviewAt(maxT)
+          setShuttleRate(0)
+          setIsPlaying(false)
+          return
+        }
+        playheadRef.current = ((nextT % maxT) + maxT) % maxT
+        updateReadout(playheadRef.current, rate === 1 ? 0.35 : 0, rate === 1 ? 0.32 : 0)
       }
       void paintPreviewAt(playheadRef.current)
       if (alive) raf = requestAnimationFrame(() => void loop())
@@ -447,14 +730,120 @@ export const App: React.FC = () => {
     }
   }, [isPlaying, engineStatus?.audioAvailable, totalDur, updateReadout, paintPreviewAt])
 
-  const showToast = useCallback((msg: string, ms = 3200) => {
-    setStatusToast(msg)
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
-    toastTimerRef.current = window.setTimeout(() => {
-      setStatusToast('')
-      toastTimerRef.current = null
-    }, ms)
+  // Multi-tab snapshot helpers
+  const saveCurrentTabSnapshot = useCallback(() => {
+    const id = activeTabIdRef.current
+    tabSnapshotsRef.current.set(id, {
+      id,
+      title: projectTitleRef.current,
+      filePath: projectPathRef.current,
+      dirty: activeDirtyRef.current,
+      lastSavedAt: lastSavedAtRef.current,
+      project: projectRef.current,
+      undoStack: [...undoStackRef.current],
+      redoStack: [...redoStackRef.current],
+      selectedClipId: selectedClipIdRef.current,
+      playhead: playheadRef.current
+    })
   }, [])
+
+  const activateTabSnapshot = useCallback((snap: TabSnapshot) => {
+    void stopPlayback()
+    liveBaseRef.current = null
+    undoStackRef.current = [...snap.undoStack]
+    redoStackRef.current = [...snap.redoStack]
+    playheadRef.current = snap.playhead
+    updateReadout(snap.playhead, 0, 0)
+    void window.openEditroom?.audioControl('seek', snap.playhead)
+    // CRITICAL: Tab switch is a local UI project switch -> increment localSyncSeqRef to push to C++ engine.
+    localSyncSeqRef.current += 1
+    setActiveTabId(snap.id)
+    setProject(snap.project)
+    setProjectTitle(snap.title)
+    setProjectPath(snap.filePath)
+    setActiveDirty(snap.dirty)
+    setLastSavedAt(snap.lastSavedAt)
+    setSelectedClipId(snap.selectedClipId)
+    setActiveFolderId(null)
+    setContextMenu(null)
+  }, [stopPlayback, updateReadout])
+
+  const switchTab = useCallback((targetId: string) => {
+    if (targetId === activeTabIdRef.current) return
+    saveCurrentTabSnapshot()
+    const snap = tabSnapshotsRef.current.get(targetId)
+    if (!snap) return
+    activateTabSnapshot(snap)
+  }, [saveCurrentTabSnapshot, activateTabSnapshot])
+
+  const createNewTab = useCallback((opts?: { title?: string; filePath?: string; project?: Project; dirty?: boolean }) => {
+    saveCurrentTabSnapshot()
+    tabCounterRef.current += 1
+    const newId = makeUuid()
+    const title = opts?.title ?? `Untitled ${tabCounterRef.current}.room`
+    const nextSnap: TabSnapshot = {
+      id: newId,
+      title,
+      filePath: opts?.filePath ?? '',
+      dirty: opts?.dirty ?? false,
+      lastSavedAt: opts?.filePath ? Date.now() : null,
+      project: opts?.project ?? makeDefaultProject(),
+      undoStack: [],
+      redoStack: [],
+      selectedClipId: null,
+      playhead: 0
+    }
+    tabSnapshotsRef.current.set(newId, nextSnap)
+    setTabs((prev) => [
+      ...prev,
+      {
+        id: newId,
+        title: nextSnap.title,
+        filePath: nextSnap.filePath,
+        dirty: nextSnap.dirty,
+        lastSavedAt: nextSnap.lastSavedAt
+      }
+    ])
+    activateTabSnapshot(nextSnap)
+  }, [saveCurrentTabSnapshot, activateTabSnapshot])
+
+  const closeTab = useCallback((targetId: string) => {
+    const prevTabs = tabsRef.current
+    if (prevTabs.length <= 1) {
+      const freshId = makeUuid()
+      const freshSnap: TabSnapshot = {
+        id: freshId,
+        title: 'Untitled.room',
+        filePath: '',
+        dirty: false,
+        lastSavedAt: null,
+        project: makeDefaultProject(),
+        undoStack: [],
+        redoStack: [],
+        selectedClipId: null,
+        playhead: 0
+      }
+      tabSnapshotsRef.current.clear()
+      tabSnapshotsRef.current.set(freshId, freshSnap)
+      setTabs([{ id: freshId, title: freshSnap.title, filePath: '', dirty: false, lastSavedAt: null }])
+      activateTabSnapshot(freshSnap)
+      return
+    }
+
+    const idx = prevTabs.findIndex((t) => t.id === targetId)
+    if (idx < 0) return
+    const remaining = prevTabs.filter((t) => t.id !== targetId)
+    tabSnapshotsRef.current.delete(targetId)
+    setTabs(remaining)
+
+    if (targetId === activeTabIdRef.current) {
+      const nextMeta = remaining[Math.max(0, idx - 1)]
+      const nextSnap = tabSnapshotsRef.current.get(nextMeta.id)
+      if (nextSnap) {
+        activateTabSnapshot(nextSnap)
+      }
+    }
+  }, [activateTabSnapshot])
 
   // Revoke generated thumbnail ObjectURLs on unmount.
   useEffect(() => {
@@ -571,7 +960,6 @@ export const App: React.FC = () => {
     }
 
     const t0 = performance.now()
-    // Stage 1: Multi-threaded C++ header-only batch probe (< 100ms for dozens of files).
     const probedList = api.probeMediaBatch
       ? await api.probeMediaBatch(uniquePaths)
       : await Promise.all(uniquePaths.map((p) => api.probeMedia(p)))
@@ -594,7 +982,6 @@ export const App: React.FC = () => {
     }
     if (newAssets.length === 0) return
 
-    // Immediately populate the MEDIA bin so the user can browse/edit with zero waiting.
     localSyncSeqRef.current += 1
     setProject((prev) => {
       const next = { ...prev, assets: [...prev.assets, ...newAssets] }
@@ -609,14 +996,13 @@ export const App: React.FC = () => {
       }
       return next
     })
+    markDirty()
 
     const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2)
     showToast(`Imported ${newAssets.length} ${newAssets.length === 1 ? 'file' : 'files'} in ${elapsedSec}s`, 2600)
 
-    // Stage 2: Stream thumbnails concurrently in background (4 native JPEG workers).
     void loadThumbnailsForAssets(newAssets)
 
-    // Stage 3: Only compute background BPM for pure audio tracks (video AI runs on-demand in Auto Edit / Search).
     const audioAssets = newAssets.filter((a) => a.kind === 'audio')
     if (audioAssets.length > 0) {
       void (async () => {
@@ -632,7 +1018,7 @@ export const App: React.FC = () => {
         }
       })()
     }
-  }, [loadThumbnailsForAssets, showToast])
+  }, [loadThumbnailsForAssets, showToast, markDirty])
 
   const handleLoadSamples = useCallback(async () => {
     const paths = await window.openEditroom?.getSampleMediaPaths?.()
@@ -644,16 +1030,17 @@ export const App: React.FC = () => {
   }, [importFiles, showToast])
 
   const appendAssetToTimeline = useCallback((asset: MediaAsset) => {
+    const primaryClipId = makeUuid()
     mutateProject((prev) => {
       const start = projectDuration(prev) > 0.11 ? prev.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
-      const v1 = prev.videoTracks[0].id
-      const a1 = prev.audioTracks[0].id
+      const v1 = (prev.videoTracks.find((t) => !t.locked) ?? prev.videoTracks[0]).id
+      const a1 = (prev.audioTracks.find((t) => !t.locked) ?? prev.audioTracks[0]).id
       const linkId = asset.kind === 'video' && asset.hasAudio ? makeUuid() : undefined
       const added: Clip[] = []
 
       if (asset.kind === 'audio') {
         added.push({
-          id: makeUuid(),
+          id: primaryClipId,
           trackID: a1,
           kind: 'audio',
           assetID: asset.id,
@@ -665,11 +1052,11 @@ export const App: React.FC = () => {
           fadeOut: 0,
           gainDB: 0,
           color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
-          text: { string: 'Text', fontName: 'Helvetica', bold: true, size: 110, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 }
+          text: defaultTextStyle('Text')
         })
       } else {
         added.push({
-          id: makeUuid(),
+          id: primaryClipId,
           trackID: v1,
           kind: asset.kind,
           assetID: asset.id,
@@ -682,7 +1069,7 @@ export const App: React.FC = () => {
           gainDB: 0,
           linkID: linkId,
           color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
-          text: { string: 'Text', fontName: 'Helvetica', bold: true, size: 110, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 },
+          text: defaultTextStyle('Text'),
           grade: defaultColorGrade()
         })
         if (linkId) {
@@ -700,14 +1087,112 @@ export const App: React.FC = () => {
             gainDB: 0,
             linkID: linkId,
             color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
-            text: { string: 'Text', fontName: 'Helvetica', bold: true, size: 110, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 }
+            text: defaultTextStyle('Text')
           })
         }
       }
-      setSelectedClipId(added[0].id)
       return { ...prev, clips: [...prev.clips, ...added] }
     })
+    setSelectedClipId(primaryClipId)
   }, [mutateProject])
+
+  const handleAddTitle = useCallback(() => {
+    const start = Math.max(0, playheadRef.current)
+    const duration = 3.0
+    const newId = makeUuid()
+    mutateProject((prev) => {
+      const trackID = findAvailableVideoTrack(prev, start, duration, true)
+      const clip: Clip = {
+        id: newId,
+        trackID,
+        kind: 'text',
+        start,
+        duration,
+        sourceStart: 0,
+        speed: 1,
+        fadeIn: 0.2,
+        fadeOut: 0.2,
+        gainDB: 0,
+        color: { r: 0, g: 0, b: 0, a: 0 },
+        text: defaultTextStyle('New Title')
+      }
+      return { ...prev, clips: [...prev.clips, clip] }
+    })
+    setSelectedClipId(newId)
+  }, [mutateProject])
+
+  const handleAddSolid = useCallback(() => {
+    const start = Math.max(0, playheadRef.current)
+    const duration = 3.0
+    const newId = makeUuid()
+    mutateProject((prev) => {
+      const trackID = findAvailableVideoTrack(prev, start, duration, false)
+      const clip: Clip = {
+        id: newId,
+        trackID,
+        kind: 'solid',
+        start,
+        duration,
+        sourceStart: 0,
+        speed: 1,
+        fadeIn: 0.2,
+        fadeOut: 0.2,
+        gainDB: 0,
+        color: { r: 0.16, g: 0.28, b: 0.42, a: 1 },
+        text: defaultTextStyle('Text'),
+        grade: defaultColorGrade()
+      }
+      return { ...prev, clips: [...prev.clips, clip] }
+    })
+    setSelectedClipId(newId)
+  }, [mutateProject])
+
+  const handleAddTrack = useCallback((kind: 'video' | 'audio') => {
+    const tr: Track = {
+      id: makeUuid(),
+      kind,
+      hidden: false,
+      muted: false,
+      gainDB: 0,
+      solo: false,
+      locked: false,
+      duckDB: -12
+    }
+    mutateProject((prev) =>
+      kind === 'video'
+        ? { ...prev, videoTracks: [...prev.videoTracks, tr] }
+        : { ...prev, audioTracks: [...prev.audioTracks, tr] }
+    )
+    showToast(`Added ${kind === 'video' ? 'video' : 'audio'} track`, 1800)
+  }, [mutateProject, showToast])
+
+  const handleDeleteTrack = useCallback((track: Track) => {
+    mutateProject((prev) => {
+      const list = track.kind === 'video' ? prev.videoTracks : prev.audioTracks
+      if (list.length <= 1 || list[0].id === track.id) return prev
+      const nextClips = prev.clips.filter((c) => c.trackID !== track.id)
+      if (track.kind === 'video') {
+        return { ...prev, videoTracks: prev.videoTracks.filter((t) => t.id !== track.id), clips: nextClips }
+      }
+      return {
+        ...prev,
+        audioTracks: prev.audioTracks
+          .filter((t) => t.id !== track.id)
+          .map((t) => (t.duckUnder === track.id ? { ...t, duckUnder: undefined } : t)),
+        clips: nextClips
+      }
+    })
+  }, [mutateProject])
+
+  const handleCloseGaps = useCallback(() => {
+    const res = closeAllGaps(projectRef.current)
+    if (!res.changed) {
+      showToast('No gaps to close', 2000)
+      return
+    }
+    mutateProject(() => res.project)
+    showToast('Closed all timeline gaps', 2000)
+  }, [mutateProject, showToast])
 
   const handleOpenRoom = useCallback(async () => {
     const res = await window.openEditroom?.openRoomDialog()
@@ -715,29 +1200,53 @@ export const App: React.FC = () => {
     try {
       const parsed = JSON.parse(res.content)
       const proj = (parsed.project ?? parsed) as Project
-      undoStackRef.current = []
-      redoStackRef.current = []
-      localSyncSeqRef.current += 1
-      setProject(proj)
-      setProjectPath(res.filePath)
       const parts = res.filePath.split(/[\\/]/)
-      setProjectTitle(parts[parts.length - 1] || 'Project.room')
-      setSelectedClipId(null)
-    } catch {
-      // ignore invalid json
-    }
-  }, [])
+      const title = parts[parts.length - 1] || 'Project.room'
 
-  const handleSaveRoom = useCallback(async () => {
-    const json = JSON.stringify({ version: 1, project }, null, 2) + '\n'
-    const saved = await window.openEditroom?.saveRoomDialog(json, projectTitle)
+      if (!projectPathRef.current && !activeDirtyRef.current) {
+        undoStackRef.current = []
+        redoStackRef.current = []
+        playheadRef.current = 0
+        localSyncSeqRef.current += 1
+        setProject(proj)
+        setProjectPath(res.filePath)
+        setProjectTitle(title)
+        setActiveDirty(false)
+        setLastSavedAt(Date.now())
+        setSelectedClipId(null)
+        setActiveFolderId(null)
+      } else {
+        createNewTab({ title, filePath: res.filePath, project: proj, dirty: false })
+      }
+    } catch {
+      showToast('Invalid .room JSON file', 2800)
+    }
+  }, [createNewTab, showToast])
+
+  const handleSaveRoom = useCallback(async (forceSaveAs = false) => {
+    const json = JSON.stringify({ version: 1, project: projectRef.current }, null, 2) + '\n'
+    const existingPath = projectPathRef.current
+    if (!forceSaveAs && existingPath && window.openEditroom?.saveRoomSilent) {
+      const res = await window.openEditroom.saveRoomSilent(existingPath, json)
+      if (res?.ok) {
+        setActiveDirty(false)
+        setLastSavedAt(res.savedAt ?? Date.now())
+        showToast(`Saved ${projectTitleRef.current}`, 1800)
+        return
+      }
+    }
+    const saved = await window.openEditroom?.saveRoomDialog(json, projectTitleRef.current)
     if (saved) {
       localSyncSeqRef.current += 1
       setProjectPath(saved)
       const parts = saved.split(/[\\/]/)
-      setProjectTitle(parts[parts.length - 1] || projectTitle)
+      const nextTitle = parts[parts.length - 1] || projectTitleRef.current
+      setProjectTitle(nextTitle)
+      setActiveDirty(false)
+      setLastSavedAt(Date.now())
+      showToast(`Saved ${nextTitle}`, 2000)
     }
-  }, [project, projectTitle])
+  }, [showToast])
 
   const handleAutoEdit = useCallback(async () => {
     if (!window.openEditroom || autoEditBusy) return
@@ -755,17 +1264,305 @@ export const App: React.FC = () => {
           redoStackRef.current = []
           return nextProj
         })
+        markDirty()
         playheadRef.current = 0
         void paintPreviewAt(0)
-        setStatusToast('Auto Edit completed (Ctrl+Z to undo)')
+        showToast('Auto Edit completed (Ctrl+Z to undo)', 3600)
       } else {
-        setStatusToast(res.error || 'Import videos/photos first to run Auto Edit')
+        showToast(res.error || 'Import videos/photos first to run Auto Edit', 3200)
       }
     } finally {
       setAutoEditBusy(false)
-      window.setTimeout(() => setStatusToast(''), 4000)
     }
-  }, [autoEditBusy, mutateProject, paintPreviewAt])
+  }, [autoEditBusy, markDirty, paintPreviewAt, showToast])
+
+  // Clip actions shared by keyboard shortcuts & timeline right-click context menu
+  const handleDuplicateClip = useCallback((clipId: string) => {
+    const res = duplicateClipInProject(projectRef.current, clipId)
+    if (!res.newClipId) return
+    mutateProject(() => res.project)
+    setSelectedClipId(res.newClipId)
+  }, [mutateProject])
+
+  const handleToggleMuteClip = useCallback((clipId: string) => {
+    mutateProject((prev) => {
+      const target = prev.clips.find((c) => c.id === clipId)
+      if (!target || isTrackLocked(prev, target.trackID)) return prev
+      const groupIds = new Set<string>([target.id])
+      if (target.linkID) {
+        for (const c of prev.clips) {
+          if (c.linkID === target.linkID && !isTrackLocked(prev, c.trackID)) groupIds.add(c.id)
+        }
+      }
+      const isMuted = target.gainDB <= -59.5
+      return {
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (!groupIds.has(c.id)) return c
+          if (isMuted) {
+            const restored = mutedGainRestoreRef.current.get(c.id) ?? 0
+            return { ...c, gainDB: restored }
+          }
+          mutedGainRestoreRef.current.set(c.id, c.gainDB)
+          return { ...c, gainDB: -60 }
+        })
+      }
+    })
+  }, [mutateProject])
+
+  const handleDeleteClip = useCallback((clipId: string, ripple: boolean) => {
+    mutateProject((prev) => {
+      const target = prev.clips.find((c) => c.id === clipId)
+      if (!target) return prev
+      const ids = new Set<string>([clipId])
+      if (target.linkID) {
+        prev.clips.filter((c) => c.linkID === target.linkID).forEach((c) => ids.add(c.id))
+      }
+      return removeClipsFromProject(prev, ids, ripple)
+    })
+    if (selectedClipIdRef.current === clipId) setSelectedClipId(null)
+  }, [mutateProject])
+
+  const handleRippleTrim = useCallback((side: 'head' | 'tail') => {
+    const t = playheadRef.current
+    const curProj = projectRef.current
+    const minDur = 1 / Math.max(1, curProj.fps)
+    let target = selectedClipIdRef.current ? curProj.clips.find((c) => c.id === selectedClipIdRef.current) : undefined
+    if (!target || t <= target.start + minDur || t >= target.start + target.duration - minDur) {
+      target = curProj.clips.find(
+        (c) => !isTrackLocked(curProj, c.trackID) && t > c.start + minDur && t < c.start + c.duration - minDur
+      )
+    }
+    if (!target) return
+    if (side === 'head') {
+      const res = rippleTrimHead(curProj, target.id, t)
+      if (!res.trimmed) return
+      mutateProject(() => res.project)
+      seekTo(res.newPlayhead)
+    } else {
+      const res = rippleTrimTail(curProj, target.id, t)
+      if (!res.trimmed) return
+      mutateProject(() => res.project)
+    }
+  }, [mutateProject, seekTo])
+
+  // Media folder & hidden media helpers
+  const handleMoveAssetToFolder = useCallback((assetId: string, folderId: string | null) => {
+    mutateProject((prev) => {
+      const nextFolders = (prev.folders ?? []).map((f) => {
+        const ids = normalizeFolderAssetIds(f).filter((id) => id !== assetId)
+        if (folderId && f.id === folderId) ids.push(assetId)
+        return { ...f, assetIDs: ids }
+      })
+      return { ...prev, folders: nextFolders }
+    })
+  }, [mutateProject])
+
+  const handleToggleHideAsset = useCallback((assetId: string) => {
+    mutateProject((prev) => {
+      const cur = new Set(prev.hiddenMedia ?? [])
+      if (cur.has(assetId)) cur.delete(assetId)
+      else cur.add(assetId)
+      const list = Array.from(cur)
+      return { ...prev, hiddenMedia: list.length > 0 ? list : undefined }
+    })
+  }, [mutateProject])
+
+  const handleCommitFolderDraft = useCallback(() => {
+    const name = folderDraftName.trim()
+    const mode = folderDraftMode
+    setFolderDraftMode(null)
+    setFolderDraftName('')
+    if (!name || !mode) return
+
+    if (mode.kind === 'create') {
+      const newFolderId = makeUuid()
+      mutateProject((prev) => {
+        const cleaned = (prev.folders ?? []).map((f) =>
+          mode.moveAssetId
+            ? { ...f, assetIDs: normalizeFolderAssetIds(f).filter((id) => id !== mode.moveAssetId) }
+            : f
+        )
+        const nextFolder: MediaFolder = {
+          id: newFolderId,
+          name,
+          assetIDs: mode.moveAssetId ? [mode.moveAssetId] : []
+        }
+        return { ...prev, folders: [...cleaned, nextFolder] }
+      })
+      setActiveFolderId(newFolderId)
+    } else if (mode.kind === 'rename') {
+      mutateProject((prev) => ({
+        ...prev,
+        folders: (prev.folders ?? []).map((f) => (f.id === mode.folderId ? { ...f, name } : f))
+      }))
+    }
+  }, [folderDraftMode, folderDraftName, mutateProject])
+
+  const handleDeleteFolder = useCallback((folderId: string) => {
+    mutateProject((prev) => {
+      const next = (prev.folders ?? []).filter((f) => f.id !== folderId)
+      return { ...prev, folders: next.length > 0 ? next : undefined }
+    })
+    if (activeFolderId === folderId) setActiveFolderId(null)
+  }, [mutateProject, activeFolderId])
+
+  const openClipContextMenu = useCallback((clip: Clip, clientX: number, clientY: number) => {
+    const locked = isTrackLocked(projectRef.current, clip.trackID)
+    const ph = playheadRef.current
+    const minDur = 1 / Math.max(1, projectRef.current.fps)
+    const canSplit = !locked && ph > clip.start + minDur && ph < clip.start + clip.duration - minDur
+    const isVisual = clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid'
+    const isMuted = clip.gainDB <= -59.5
+    const hasDissolve = Boolean(clip.transitionIn && clip.transitionIn.duration > 0)
+
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Split at Playhead',
+        shortcut: 'B',
+        disabled: !canSplit,
+        onSelect: () => mutateProject((prev) => splitProjectAt(prev, playheadRef.current, new Set([clip.id])))
+      },
+      {
+        label: 'Duplicate Clip',
+        shortcut: 'Ctrl+D',
+        disabled: locked,
+        onSelect: () => handleDuplicateClip(clip.id)
+      },
+      {
+        label: 'Detach Audio (Unlink)',
+        disabled: locked || !clip.linkID,
+        onSelect: () => {
+          const link = clip.linkID
+          if (!link) return
+          mutateProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) => (c.linkID === link ? { ...c, linkID: undefined } : c))
+          }))
+          showToast('Detached linked audio & video', 1800)
+        }
+      },
+      { type: 'separator' },
+      {
+        label: 'Reverse Playback',
+        checked: Boolean(clip.reversed),
+        disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio'),
+        onSelect: () =>
+          mutateProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) => (c.id === clip.id ? { ...c, reversed: !c.reversed } : c))
+          }))
+      },
+      {
+        label: 'Freeze Frame',
+        checked: Boolean(clip.freeze),
+        disabled: locked || clip.kind !== 'video',
+        onSelect: () =>
+          mutateProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) => (c.id === clip.id ? { ...c, freeze: !c.freeze } : c))
+          }))
+      },
+      {
+        label: isMuted ? 'Unmute Clip' : 'Mute Clip',
+        shortcut: 'D',
+        checked: isMuted,
+        disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio'),
+        onSelect: () => handleToggleMuteClip(clip.id)
+      },
+      { type: 'separator' },
+      {
+        label: hasDissolve ? 'Clear Transition' : 'Add Dissolve Transition',
+        checked: hasDissolve,
+        disabled: locked || !isVisual,
+        onSelect: () =>
+          mutateProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) =>
+              c.id === clip.id
+                ? { ...c, transitionIn: hasDissolve ? undefined : { kind: 'dissolve', duration: Math.min(0.5, c.duration * 0.4) } }
+                : c
+            )
+          }))
+      },
+      { type: 'separator' },
+      {
+        label: 'Delete',
+        shortcut: 'Del',
+        danger: true,
+        disabled: locked,
+        onSelect: () => handleDeleteClip(clip.id, false)
+      },
+      {
+        label: 'Ripple Delete',
+        shortcut: 'Shift+Del',
+        danger: true,
+        disabled: locked,
+        onSelect: () => handleDeleteClip(clip.id, true)
+      }
+    ]
+    setContextMenu({ x: clientX, y: clientY, items })
+  }, [mutateProject, handleDuplicateClip, handleToggleMuteClip, handleDeleteClip, showToast])
+
+  const openMediaContextMenu = useCallback((asset: MediaAsset, clientX: number, clientY: number) => {
+    const curFolders = projectRef.current.folders ?? []
+    const isHidden = (projectRef.current.hiddenMedia ?? []).includes(asset.id)
+    const currentFolder = curFolders.find((f) => normalizeFolderAssetIds(f).includes(asset.id))
+
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Add to Timeline',
+        onSelect: () => appendAssetToTimeline(asset)
+      },
+      { type: 'separator' },
+      ...(currentFolder
+        ? [
+            {
+              label: 'Move to Root (No Folder)',
+              onSelect: () => handleMoveAssetToFolder(asset.id, null)
+            } as ContextMenuItem
+          ]
+        : []),
+      ...curFolders.map(
+        (f): ContextMenuItem => ({
+          label: `Move to "${f.name}"`,
+          checked: currentFolder?.id === f.id,
+          onSelect: () => handleMoveAssetToFolder(asset.id, f.id)
+        })
+      ),
+      {
+        label: '+ New Folder with Media...',
+        onSelect: () => {
+          setFolderDraftMode({ kind: 'create', moveAssetId: asset.id })
+          setFolderDraftName('')
+        }
+      },
+      { type: 'separator' },
+      {
+        label: isHidden ? 'Unhide Media' : 'Hide Media',
+        onSelect: () => handleToggleHideAsset(asset.id)
+      }
+    ]
+    setContextMenu({ x: clientX, y: clientY, items })
+  }, [appendAssetToTimeline, handleMoveAssetToFolder, handleToggleHideAsset])
+
+  const openFolderContextMenu = useCallback((folder: MediaFolder, clientX: number, clientY: number) => {
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Rename Folder...',
+        onSelect: () => {
+          setFolderDraftMode({ kind: 'rename', folderId: folder.id })
+          setFolderDraftName(folder.name)
+        }
+      },
+      {
+        label: 'Delete Folder',
+        danger: true,
+        onSelect: () => handleDeleteFolder(folder.id)
+      }
+    ]
+    setContextMenu({ x: clientX, y: clientY, items })
+  }, [handleDeleteFolder])
 
   const updateSelectedGrade = (patch: Partial<ColorGrade>, commit = false): void => {
     if (!selectedClipId) return
@@ -800,65 +1597,123 @@ export const App: React.FC = () => {
     }))
   }
 
-  // Global keyboard shortcuts (strictly isolated from text inputs, except Ctrl+K Magic toggle).
+  // Global keyboard shortcuts (strictly isolated from text inputs & CJK IME composition).
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return
+
       const mod = e.ctrlKey || e.metaKey
-      if (mod && !e.isComposing && e.key.toLowerCase() === 'k') {
+      if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setShowMagicBar((v) => !v)
         return
       }
-      const tag = (e.target as HTMLElement | null)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
 
-      if (mod && e.key.toLowerCase() === 'z') {
+      const targetEl = e.target as HTMLElement | null
+      const tag = targetEl?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) return
+
+      const keyLower = e.key.toLowerCase()
+
+      if (mod && keyLower === 'z') {
         e.preventDefault()
         if (e.shiftKey) doRedo()
         else doUndo()
         return
       }
-      if (mod && e.key.toLowerCase() === 's') {
+      if (mod && keyLower === 's') {
         e.preventDefault()
-        void handleSaveRoom()
+        void handleSaveRoom(e.shiftKey)
         return
       }
-      if (mod && e.key.toLowerCase() === 'o') {
+      if (mod && keyLower === 'o') {
         e.preventDefault()
         void handleOpenRoom()
         return
       }
-      if (mod && e.key.toLowerCase() === 'i') {
+      if (mod && keyLower === 'i') {
         e.preventDefault()
         void window.openEditroom?.openImportDialog().then(importFiles)
         return
       }
+      if (mod && keyLower === 'n') {
+        e.preventDefault()
+        createNewTab()
+        return
+      }
+      if (mod && keyLower === 'd') {
+        e.preventDefault()
+        if (selectedClipId) handleDuplicateClip(selectedClipId)
+        return
+      }
 
-      if (e.code === 'Space') {
+      // Skip remaining bare-key bindings if Ctrl/Meta/Alt are held.
+      if (mod || e.altKey) return
+
+      if (e.key === '?') {
+        e.preventDefault()
+        setShowShortcuts((v) => !v)
+      } else if (e.code === 'Space') {
         e.preventDefault()
         void togglePlayback()
-      } else if (e.key.toLowerCase() === 'v') {
+      } else if (keyLower === 'j') {
+        e.preventDefault()
+        void stepShuttle('reverse')
+      } else if (keyLower === 'k') {
+        e.preventDefault()
+        void stepShuttle('stop')
+      } else if (keyLower === 'l') {
+        e.preventDefault()
+        void stepShuttle('forward')
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        void stopPlayback()
+        const delta = e.shiftKey ? 1.0 : 1 / Math.max(1, projectRef.current.fps || 30)
+        seekTo(playheadRef.current - delta)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        void stopPlayback()
+        const delta = e.shiftKey ? 1.0 : 1 / Math.max(1, projectRef.current.fps || 30)
+        seekTo(playheadRef.current + delta)
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        void stopPlayback()
+        seekTo(0)
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        void stopPlayback()
+        seekTo(projectDuration(projectRef.current))
+      } else if (keyLower === 'q') {
+        e.preventDefault()
+        handleRippleTrim('head')
+      } else if (keyLower === 'w') {
+        e.preventDefault()
+        handleRippleTrim('tail')
+      } else if (keyLower === 'd') {
+        if (selectedClipId) {
+          e.preventDefault()
+          handleToggleMuteClip(selectedClipId)
+        }
+      } else if (keyLower === 'x') {
+        e.preventDefault()
+        mutateProject((prev) => ({ ...prev, inPoint: undefined, outPoint: undefined }))
+        showToast('Cleared In / Out points', 1600)
+      } else if (keyLower === 'v') {
         setTool('select')
-      } else if (e.key.toLowerCase() === 'c') {
+      } else if (keyLower === 'c') {
         setTool('blade')
-      } else if (e.key.toLowerCase() === 's') {
+      } else if (keyLower === 's') {
         setSnapOn((v) => !v)
-      } else if (e.key.toLowerCase() === 'r') {
+      } else if (keyLower === 'r') {
         setStickyOn((v) => !v)
-      } else if (e.key.toLowerCase() === 'b') {
+      } else if (keyLower === 'b') {
         mutateProject((prev) => splitProjectAt(prev, playheadRef.current, selectedClipId ? new Set([selectedClipId]) : undefined))
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedClipId) {
           e.preventDefault()
-          const target = project.clips.find((c) => c.id === selectedClipId)
-          const ids = new Set<string>([selectedClipId])
-          if (target?.linkID) {
-            project.clips.filter((c) => c.linkID === target.linkID).forEach((c) => ids.add(c.id))
-          }
-          mutateProject((prev) => removeClipsFromProject(prev, ids, e.shiftKey))
-          setSelectedClipId(null)
+          handleDeleteClip(selectedClipId, e.shiftKey)
         }
-      } else if (e.key.toLowerCase() === 'm') {
+      } else if (keyLower === 'm') {
         mutateProject((prev) => ({
           ...prev,
           markers: [
@@ -866,17 +1721,44 @@ export const App: React.FC = () => {
             { id: makeUuid(), time: playheadRef.current, name: `Marker ${(prev.markers?.length ?? 0) + 1}`, tint: 'yellow' }
           ]
         }))
-      } else if (e.key.toLowerCase() === 'i') {
+      } else if (keyLower === 'i') {
         mutateProject((prev) => ({ ...prev, inPoint: playheadRef.current }))
-      } else if (e.key.toLowerCase() === 'o') {
+      } else if (keyLower === 'o') {
         mutateProject((prev) => ({ ...prev, outPoint: playheadRef.current }))
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [togglePlayback, doUndo, doRedo, handleSaveRoom, handleOpenRoom, importFiles, mutateProject, selectedClipId, project.clips])
+  }, [
+    togglePlayback,
+    stepShuttle,
+    stopPlayback,
+    seekTo,
+    doUndo,
+    doRedo,
+    handleSaveRoom,
+    handleOpenRoom,
+    importFiles,
+    createNewTab,
+    handleDuplicateClip,
+    handleToggleMuteClip,
+    handleDeleteClip,
+    handleRippleTrim,
+    mutateProject,
+    selectedClipId,
+    showToast
+  ])
+
+  const activeFolder = activeFolderId ? folders.find((f) => f.id === activeFolderId) ?? null : null
+  const activeFolderAssetSet = useMemo(
+    () => (activeFolder ? new Set(normalizeFolderAssetIds(activeFolder)) : null),
+    [activeFolder]
+  )
 
   const filteredAssets = project.assets.filter((a) => {
+    const isHidden = hiddenSet.has(a.id)
+    if (isHidden && !showHiddenMedia) return false
+    if (activeFolderAssetSet && !activeFolderAssetSet.has(a.id)) return false
     if (mediaFilter !== 'all' && a.kind !== mediaFilter) return false
     const q = searchQuery.trim().toLowerCase()
     if (!q) return true
@@ -888,9 +1770,11 @@ export const App: React.FC = () => {
   const grade = selectedClip?.grade ?? defaultColorGrade()
 
   const orderedTrackLabels = [
-    ...project.videoTracks.map((t, i) => ({ track: t, label: `V${i + 1}` })).reverse(),
-    ...project.audioTracks.map((t, i) => ({ track: t, label: `A${i + 1}` }))
+    ...project.videoTracks.map((t, i) => ({ track: t, label: `V${i + 1}`, index: i })).reverse(),
+    ...project.audioTracks.map((t, i) => ({ track: t, label: `A${i + 1}`, index: i }))
   ]
+
+  const a1TrackId = project.audioTracks[0]?.id
 
   return (
     <div
@@ -910,13 +1794,53 @@ export const App: React.FC = () => {
     >
       <header className="titlebar" data-swarm-zone="topbar">
         <div className="tab-strip">
-          <button className="tab-pill active" onClick={() => void handleOpenRoom()} title="Open .room project (Ctrl+O)">
-            <FolderOpenIcon />
-            <span>{projectTitle}</span>
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTabId
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={isActive}
+                className={`tab-pill ${isActive ? 'active' : ''}`}
+                onClick={() => switchTab(tab.id)}
+                title={tab.filePath || `${tab.title} (unsaved)`}
+              >
+                <FolderOpenIcon size={12} />
+                <span className="tab-title">{tab.title}</span>
+                {tab.dirty && <span className="tab-dirty-dot" title="Unsaved changes" />}
+                <button
+                  type="button"
+                  className="tab-close"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    closeTab(tab.id)
+                  }}
+                  title="Close tab"
+                >
+                  ×
+                </button>
+              </div>
+            )
+          })}
+          <button
+            type="button"
+            className="tab-add-btn"
+            onClick={() => createNewTab()}
+            title="New project tab (Ctrl+N)"
+          >
+            +
           </button>
-          <button className="tool-btn" onClick={() => void handleSaveRoom()} title="Save .room (Ctrl+S)">
+          <button className="tool-btn" onClick={() => void handleOpenRoom()} title="Open .room project (Ctrl+O)">
+            Open
+          </button>
+          <button className="tool-btn" onClick={() => void handleSaveRoom(false)} title="Save .room (Ctrl+S, Shift for Save As)">
             Save
           </button>
+          {projectPath && (
+            <span className="autosave-indicator mono" title={projectPath}>
+              {activeDirty ? 'Auto-saving…' : lastSavedAt ? `Saved ${formatClock(lastSavedAt)}` : 'Synced'}
+            </span>
+          )}
         </div>
 
         <div className="gpu-badge mono" title={engineStatus?.gpuError || 'wgpu-native WGSL + FFmpeg 9.1 LGPL + WASAPI'}>
@@ -931,21 +1855,22 @@ export const App: React.FC = () => {
         <button
           className="pill-btn"
           onClick={() => {
-            const order: ThemeMode[] = ['dark', 'grey', 'amber', 'light']
+            const order: ThemeMode[] = ['dark', 'grey', 'amber', 'light', 'system']
             setTheme(order[(order.indexOf(theme) + 1) % order.length])
           }}
+          title="Cycle 5 themes (dark / grey / amber / light / system)"
         >
-          Theme: {theme}
+          Theme: {theme === 'system' ? `system (${resolvedTheme})` : theme}
         </button>
 
         <button
           className="pill-btn mono"
           onClick={() => setShowMcpModal(true)}
-          title={`Configure local ${mcpStatus?.toolCount ?? 56}-tool full-software MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)`}
+          title={`Configure local ${mcpStatus?.toolCount ?? 57}-tool full-software MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)`}
         >
           <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
           <span>
-            MCP {mcpStatus?.toolCount ?? 56} · :{mcpStatus?.port || 47920}
+            MCP {mcpStatus?.toolCount ?? 57} · :{mcpStatus?.port || 47920}
             {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
           </span>
         </button>
@@ -969,10 +1894,21 @@ export const App: React.FC = () => {
           <SparkIcon />
           <span>{autoEditBusy ? 'Cutting...' : 'Auto Edit'}</span>
         </button>
+
+        <button
+          className="tool-btn mono"
+          style={{ padding: '0 7px' }}
+          onClick={() => setShowShortcuts(true)}
+          title="Keyboard Shortcuts (?)"
+        >
+          ?
+        </button>
+
         <button className="pill-btn prominent" onClick={() => setShowExport(true)}>
           Export
         </button>
       </header>
+
       {statusToast && (
         <div
           className="mono"
@@ -1024,12 +1960,14 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+
           <input
             className="search-box"
             placeholder='Search media, tags, or "spoken words"...'
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
+
           {project.assets.length > 0 && (
             <div className="media-filter-bar">
               {(
@@ -1050,6 +1988,95 @@ export const App: React.FC = () => {
               ))}
             </div>
           )}
+
+          {/* Media folders & hidden toggle bar */}
+          <div className="media-folder-bar">
+            <button
+              type="button"
+              className={`media-folder-pill ${activeFolderId === null ? 'active' : ''}`}
+              onClick={() => setActiveFolderId(null)}
+            >
+              All
+            </button>
+            {folders.map((f) => {
+              const count = normalizeFolderAssetIds(f).length
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  className={`media-folder-pill ${activeFolderId === f.id ? 'active' : ''}`}
+                  onClick={() => setActiveFolderId(activeFolderId === f.id ? null : f.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    openFolderContextMenu(f, e.clientX, e.clientY)
+                  }}
+                  title={`${f.name} (${count}) — Right-click to rename or delete`}
+                >
+                  <span>{f.name}</span>
+                  <span className="mono" style={{ opacity: 0.65 }}>{count}</span>
+                </button>
+              )
+            })}
+            <button
+              type="button"
+              className="media-folder-pill"
+              onClick={() => {
+                setFolderDraftMode({ kind: 'create' })
+                setFolderDraftName('')
+              }}
+              title="Create new media folder"
+            >
+              + Folder
+            </button>
+            {hiddenSet.size > 0 && (
+              <button
+                type="button"
+                className={`media-folder-pill hidden-toggle ${showHiddenMedia ? 'active' : ''}`}
+                onClick={() => setShowHiddenMedia((v) => !v)}
+                title="Show / hide hidden media items"
+              >
+                Hidden ({hiddenSet.size})
+              </button>
+            )}
+          </div>
+
+          {folderDraftMode && (
+            <div className="media-folder-input-row">
+              <input
+                type="text"
+                autoFocus
+                className="inspector-input"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder={folderDraftMode.kind === 'rename' ? 'Rename folder...' : 'New folder name...'}
+                value={folderDraftName}
+                onChange={(e) => setFolderDraftName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    handleCommitFolderDraft()
+                  } else if (e.key === 'Escape') {
+                    setFolderDraftMode(null)
+                    setFolderDraftName('')
+                  }
+                }}
+              />
+              <button type="button" className="tool-btn active" style={{ height: 24, padding: '0 7px' }} onClick={handleCommitFolderDraft}>
+                OK
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                style={{ height: 24, padding: '0 6px' }}
+                onClick={() => {
+                  setFolderDraftMode(null)
+                  setFolderDraftName('')
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
           <div className="media-grid">
             {filteredAssets.length === 0 ? (
               <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
@@ -1074,15 +2101,20 @@ export const App: React.FC = () => {
               filteredAssets.map((a) => {
                 const durSec = Math.max(0, Math.floor(a.duration || 0))
                 const durLabel = `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}`
+                const isHidden = hiddenSet.has(a.id)
                 const metaTitle =
                   a.kind === 'image'
-                    ? `${a.name} (${a.width}×${a.height}) — Double-click or click + to add`
-                    : `${a.name} (${durLabel}${a.width ? ` · ${a.width}×${a.height}` : ''}) — Double-click or click + to add`
+                    ? `${a.name} (${a.width}×${a.height}) — Double-click to add, Right-click to organize`
+                    : `${a.name} (${durLabel}${a.width ? ` · ${a.width}×${a.height}` : ''}) — Double-click to add, Right-click to organize`
                 return (
                   <div
                     key={a.id}
-                    className="media-card"
+                    className={`media-card ${isHidden ? 'is-hidden' : ''}`}
                     onDoubleClick={() => appendAssetToTimeline(a)}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      openMediaContextMenu(a, e.clientX, e.clientY)
+                    }}
                     title={metaTitle}
                   >
                     <div
@@ -1099,7 +2131,9 @@ export const App: React.FC = () => {
                       }
                     >
                       {thumbs[a.id] && <img className="media-thumb-img" src={thumbs[a.id]} alt={a.name} draggable={false} />}
-                      {assetBpm[a.id] ? (
+                      {isHidden ? (
+                        <span className="media-badge-tl mono">HIDDEN</span>
+                      ) : assetBpm[a.id] ? (
                         <span className="media-badge-tl bpm mono">{assetBpm[a.id]} BPM</span>
                       ) : a.kind === 'image' ? (
                         <span className="media-badge-tl mono">IMG</span>
@@ -1131,7 +2165,7 @@ export const App: React.FC = () => {
           onMouseDown={(e) => {
             const startX = e.clientX
             const startW = libWidth
-            const onMove = (ev: MouseEvent): void => setLibWidth(Math.max(190, Math.min(440, startW + (ev.clientX - startX))))
+            const onMove = (ev: MouseEvent): void => setLibWidth(Math.max(196, Math.min(440, startW + (ev.clientX - startX))))
             const onUp = (): void => {
               window.removeEventListener('mousemove', onMove)
               window.removeEventListener('mouseup', onUp)
@@ -1153,14 +2187,17 @@ export const App: React.FC = () => {
           </div>
 
           <div className="transport-bar">
-            <div>
+            <div style={{ display: 'flex', alignItems: 'baseline' }}>
               <span ref={tcDomRef} className="timecode-main mono">
                 00:00:00:00
               </span>
               <span className="timecode-total mono">/ {formatTimecode(totalDur, project.fps)}</span>
+              {shuttleRate !== 0 && shuttleRate !== 1 && (
+                <span className="shuttle-badge mono">{shuttleRate > 0 ? `${shuttleRate}×` : `${shuttleRate}×`}</span>
+              )}
             </div>
 
-            <button className="play-btn" onClick={() => void togglePlayback()} title="Play / Pause (Space)">
+            <button className="play-btn" onClick={() => void togglePlayback()} title="Play / Pause (Space, J/K/L Shuttle)">
               {isPlaying ? <PauseIcon /> : <PlayIcon />}
             </button>
 
@@ -1183,122 +2220,193 @@ export const App: React.FC = () => {
         <aside className="inspector-pane" data-swarm-zone="inspector">
           <div className="pane-header">
             <span style={{ fontSize: 13, fontWeight: 600 }}>
-              {selectedClip ? (selectedClip.kind === 'solid' ? 'Solid' : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip') : 'Sequence'}
+              {selectedClip
+                ? selectedClip.kind === 'text'
+                  ? 'Title'
+                  : selectedClip.kind === 'solid'
+                    ? 'Solid'
+                    : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip'
+                : 'Sequence'}
             </span>
             <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10 }}>
-              {selectedClip ? '32³ WGSL LUT' : `${project.fps} fps`}
+              {selectedClip
+                ? selectedClip.kind === 'text'
+                  ? 'Title Overlay'
+                  : selectedClip.kind === 'solid'
+                    ? 'Solid Color'
+                    : '32³ WGSL LUT'
+                : `${project.fps} fps`}
             </span>
           </div>
 
           <div className="inspector-body">
             {!selectedClip ? (
-              <div style={{ color: 'var(--text-dim)', lineHeight: 1.7 }}>
-                <div className="section-label" style={{ marginBottom: 8 }}>SEQUENCE</div>
-                <div className="mono" style={{ fontSize: 11 }}>Frame: {project.width} × {project.height}</div>
-                <div className="mono" style={{ fontSize: 11 }}>Rate: {project.fps} fps</div>
-                <div className="mono" style={{ fontSize: 11 }}>Clips: {project.clips.length}</div>
-                <div style={{ marginTop: 14, color: 'var(--text-faint)' }}>
-                  Click any clip on the timeline to grade with the real GPU 32³ 3D LUT shader, adjust fades, transitions, or transform.
+              <>
+                <div className="inspector-section" style={{ color: 'var(--text-dim)', lineHeight: 1.7 }}>
+                  <div className="section-label" style={{ marginBottom: 6 }}>SEQUENCE</div>
+                  <div className="mono" style={{ fontSize: 11 }}>Frame: {project.width} × {project.height}</div>
+                  <div className="mono" style={{ fontSize: 11 }}>Rate: {project.fps} fps</div>
+                  <div className="mono" style={{ fontSize: 11 }}>Clips: {project.clips.length}</div>
+                  {(project.inPoint !== undefined || project.outPoint !== undefined) && (
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
+                      Range: {(project.inPoint ?? 0).toFixed(2)}s – {(project.outPoint ?? totalDur).toFixed(2)}s
+                    </div>
+                  )}
                 </div>
-              </div>
+
+                <InspectorCaptions
+                  project={project}
+                  playheadRef={playheadRef}
+                  onMutateProject={mutateProject}
+                  onLiveProject={liveProject}
+                  onCommit={commitLive}
+                  onSeek={(t) => seekTo(t)}
+                />
+              </>
             ) : (
               <>
+                {/* Collapsible Captions quick access at top of Inspector */}
                 <div>
-                  <div className="section-label" style={{ marginBottom: 10 }}>GRADE (GPU WGSL)</div>
-                  <div className="wheels-row">
-                    <ColorWheel
-                      label="Shadows"
-                      value={grade.shadows}
-                      onChange={(pt) => updateSelectedGrade({ shadows: pt })}
-                      onCommit={commitLive}
-                    />
-                    <ColorWheel
-                      label="Midtones"
-                      value={grade.midtones}
-                      onChange={(pt) => updateSelectedGrade({ midtones: pt })}
-                      onCommit={commitLive}
-                    />
-                    <ColorWheel
-                      label="Highlights"
-                      value={grade.highlights}
-                      onChange={(pt) => updateSelectedGrade({ highlights: pt })}
-                      onCommit={commitLive}
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Exposure</span>
-                    <input
-                      type="range"
-                      min={-2}
-                      max={2}
-                      step={0.05}
-                      value={grade.exposure}
-                      onChange={(e) => updateSelectedGrade({ exposure: Number(e.target.value) })}
-                      onMouseUp={commitLive}
-                    />
-                    <span className="param-val mono">
-                      {grade.exposure >= 0 ? `+${grade.exposure.toFixed(2)}` : grade.exposure.toFixed(2)}
+                  <button
+                    type="button"
+                    className="inspector-captions-toggle"
+                    onClick={() => setShowInspectorCaptions((v) => !v)}
+                  >
+                    <span className="section-label" style={{ color: 'inherit' }}>
+                      CAPTIONS {project.captions ? (project.captions.hidden ? '(Hidden)' : '(On)') : '(Off)'}
                     </span>
-                  </div>
-                  <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Contrast</span>
-                    <input
-                      type="range"
-                      min={-50}
-                      max={50}
-                      step={1}
-                      value={grade.contrast}
-                      onChange={(e) => updateSelectedGrade({ contrast: Number(e.target.value) })}
-                      onMouseUp={commitLive}
-                    />
-                    <span className="param-val mono">{grade.contrast}</span>
-                  </div>
-                  <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Saturate</span>
-                    <input
-                      type="range"
-                      min={-100}
-                      max={100}
-                      step={1}
-                      value={grade.saturation}
-                      onChange={(e) => updateSelectedGrade({ saturation: Number(e.target.value) })}
-                      onMouseUp={commitLive}
-                    />
-                    <span className="param-val mono">{grade.saturation}</span>
-                  </div>
-                  <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Temp</span>
-                    <input
-                      type="range"
-                      min={-50}
-                      max={50}
-                      step={1}
-                      value={grade.temperature}
-                      onChange={(e) => updateSelectedGrade({ temperature: Number(e.target.value) })}
-                      onMouseUp={commitLive}
-                    />
-                    <span className="param-val mono">{grade.temperature}</span>
-                  </div>
-                  <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Tint</span>
-                    <input
-                      type="range"
-                      min={-50}
-                      max={50}
-                      step={1}
-                      value={grade.tint}
-                      onChange={(e) => updateSelectedGrade({ tint: Number(e.target.value) })}
-                      onMouseUp={commitLive}
-                    />
-                    <span className="param-val mono">{grade.tint}</span>
-                  </div>
+                    <span className="mono" style={{ fontSize: 10 }}>{showInspectorCaptions ? '▾' : '▸'}</span>
+                  </button>
+                  {showInspectorCaptions && (
+                    <div style={{ marginTop: 10 }}>
+                      <InspectorCaptions
+                        project={project}
+                        playheadRef={playheadRef}
+                        onMutateProject={mutateProject}
+                        onLiveProject={liveProject}
+                        onCommit={commitLive}
+                        onSeek={(t) => seekTo(t)}
+                      />
+                    </div>
+                  )}
                 </div>
 
+                {selectedClip.kind === 'text' && (
+                  <TextInspectorSection
+                    clip={selectedClip}
+                    onUpdateClipLive={updateSelectedClipLive}
+                    onCommit={commitLive}
+                  />
+                )}
+
+                {selectedClip.kind === 'solid' && (
+                  <SolidInspectorSection
+                    clip={selectedClip}
+                    onUpdateClipLive={updateSelectedClipLive}
+                    onCommit={commitLive}
+                  />
+                )}
+
+                {selectedClip.kind !== 'text' && selectedClip.kind !== 'audio' && (
+                  <>
+                    <div>
+                      <div className="section-label" style={{ marginBottom: 10 }}>GRADE (GPU WGSL)</div>
+                      <div className="wheels-row">
+                        <ColorWheel
+                          label="Shadows"
+                          value={grade.shadows}
+                          onChange={(pt) => updateSelectedGrade({ shadows: pt })}
+                          onCommit={commitLive}
+                        />
+                        <ColorWheel
+                          label="Midtones"
+                          value={grade.midtones}
+                          onChange={(pt) => updateSelectedGrade({ midtones: pt })}
+                          onCommit={commitLive}
+                        />
+                        <ColorWheel
+                          label="Highlights"
+                          value={grade.highlights}
+                          onChange={(pt) => updateSelectedGrade({ highlights: pt })}
+                          onCommit={commitLive}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="param-row">
+                        <span style={{ color: 'var(--text-dim)' }}>Exposure</span>
+                        <input
+                          type="range"
+                          min={-2}
+                          max={2}
+                          step={0.05}
+                          value={grade.exposure}
+                          onChange={(e) => updateSelectedGrade({ exposure: Number(e.target.value) })}
+                          onMouseUp={commitLive}
+                        />
+                        <span className="param-val mono">
+                          {grade.exposure >= 0 ? `+${grade.exposure.toFixed(2)}` : grade.exposure.toFixed(2)}
+                        </span>
+                      </div>
+                      <div className="param-row">
+                        <span style={{ color: 'var(--text-dim)' }}>Contrast</span>
+                        <input
+                          type="range"
+                          min={-50}
+                          max={50}
+                          step={1}
+                          value={grade.contrast}
+                          onChange={(e) => updateSelectedGrade({ contrast: Number(e.target.value) })}
+                          onMouseUp={commitLive}
+                        />
+                        <span className="param-val mono">{grade.contrast}</span>
+                      </div>
+                      <div className="param-row">
+                        <span style={{ color: 'var(--text-dim)' }}>Saturate</span>
+                        <input
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={grade.saturation}
+                          onChange={(e) => updateSelectedGrade({ saturation: Number(e.target.value) })}
+                          onMouseUp={commitLive}
+                        />
+                        <span className="param-val mono">{grade.saturation}</span>
+                      </div>
+                      <div className="param-row">
+                        <span style={{ color: 'var(--text-dim)' }}>Temp</span>
+                        <input
+                          type="range"
+                          min={-50}
+                          max={50}
+                          step={1}
+                          value={grade.temperature}
+                          onChange={(e) => updateSelectedGrade({ temperature: Number(e.target.value) })}
+                          onMouseUp={commitLive}
+                        />
+                        <span className="param-val mono">{grade.temperature}</span>
+                      </div>
+                      <div className="param-row">
+                        <span style={{ color: 'var(--text-dim)' }}>Tint</span>
+                        <input
+                          type="range"
+                          min={-50}
+                          max={50}
+                          step={1}
+                          value={grade.tint}
+                          onChange={(e) => updateSelectedGrade({ tint: Number(e.target.value) })}
+                          onMouseUp={commitLive}
+                        />
+                        <span className="param-val mono">{grade.tint}</span>
+                      </div>
+                    </div>
+                  </>
+                )}
+
                 <div>
-                  <div className="section-label" style={{ marginBottom: 8 }}>FADE & TRANSITION</div>
+                  <div className="section-label" style={{ marginBottom: 8 }}>FADE &amp; TRANSITION</div>
                   <div className="param-row">
                     <span style={{ color: 'var(--text-dim)' }}>Fade In</span>
                     <input
@@ -1323,18 +2431,20 @@ export const App: React.FC = () => {
                     />
                     <span className="param-val mono">{selectedClip.fadeOut.toFixed(2)}s</span>
                   </div>
-                  <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Volume</span>
-                    <input
-                      type="range"
-                      min={-60}
-                      max={12}
-                      step={0.5}
-                      value={selectedClip.gainDB}
-                      onChange={(e) => updateSelectedClip({ gainDB: Number(e.target.value) })}
-                    />
-                    <span className="param-val mono">{selectedClip.gainDB.toFixed(1)}dB</span>
-                  </div>
+                  {(selectedClip.kind === 'video' || selectedClip.kind === 'audio') && (
+                    <div className="param-row">
+                      <span style={{ color: 'var(--text-dim)' }}>Volume</span>
+                      <input
+                        type="range"
+                        min={-60}
+                        max={12}
+                        step={0.5}
+                        value={selectedClip.gainDB}
+                        onChange={(e) => updateSelectedClip({ gainDB: Number(e.target.value) })}
+                      />
+                      <span className="param-val mono">{selectedClip.gainDB.toFixed(1)}dB</span>
+                    </div>
+                  )}
                 </div>
 
                 <InspectorEffects
@@ -1392,8 +2502,7 @@ export const App: React.FC = () => {
               disabled={!selectedClipId}
               onClick={() => {
                 if (!selectedClipId) return
-                mutateProject((prev) => removeClipsFromProject(prev, new Set([selectedClipId]), false))
-                setSelectedClipId(null)
+                handleDeleteClip(selectedClipId, false)
               }}
               title="Delete (Del / Shift+Del for Ripple)"
             >
@@ -1401,63 +2510,140 @@ export const App: React.FC = () => {
             </button>
             <button className="tool-btn" onClick={doUndo} title="Undo (Ctrl+Z)">Undo</button>
             <button className="tool-btn" onClick={doRedo} title="Redo (Ctrl+Shift+Z)">Redo</button>
+
+            <span className="tool-sep" />
+
+            <button className="tool-btn" onClick={handleAddTitle} title="Add text title at playhead">
+              + Title
+            </button>
+            <button className="tool-btn" onClick={handleAddSolid} title="Add solid color clip at playhead">
+              + Solid
+            </button>
+            <button className="tool-btn mono" onClick={() => handleAddTrack('video')} title="Add new video track">
+              + V
+            </button>
+            <button className="tool-btn mono" onClick={() => handleAddTrack('audio')} title="Add new audio track">
+              + A
+            </button>
+            <button className="tool-btn" onClick={handleCloseGaps} title="Close all empty gaps on unlocked tracks">
+              Close Gaps
+            </button>
           </div>
 
           <div className="tool-group">
             <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={() => setStripMode((v) => !v)}>Strip</button>
-            <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={() => setSnapOn((v) => !v)}>Snap</button>
-            <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={() => setStickyOn((v) => !v)}>Sticky</button>
+            <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={() => setSnapOn((v) => !v)} title="Toggle Snapping (S)">Snap</button>
+            <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={() => setStickyOn((v) => !v)} title="Toggle Sticky Edges (R)">Sticky</button>
           </div>
         </div>
 
         <div className="timeline-body">
           <div className="track-headers">
-            {orderedTrackLabels.map(({ track, label }) => (
-              <div key={track.id} className="track-header-row">
-                <span style={{ fontWeight: 600, color: 'var(--text-dim)' }}>{label}</span>
-                {track.kind === 'audio' ? (
-                  <div style={{ display: 'flex', gap: 4 }}>
+            {orderedTrackLabels.map(({ track, label, index }) => {
+              const isEmpty = !project.clips.some((c) => c.trackID === track.id)
+              const canDelete = index > 0 && (isEmpty || index >= 2)
+              const isDucked = Boolean(track.duckUnder)
+
+              return (
+                <div key={track.id} className={`track-header-row ${track.locked ? 'locked' : ''}`}>
+                  <span className="mono" style={{ fontWeight: 600, color: track.locked ? 'var(--accent)' : 'var(--text-dim)', fontSize: 11 }}>
+                    {label}
+                  </span>
+                  <div className="track-controls">
+                    {track.kind === 'audio' ? (
+                      <>
+                        <button
+                          type="button"
+                          className={`track-btn ${track.muted ? 'active' : ''}`}
+                          onClick={() =>
+                            mutateProject((prev) => ({
+                              ...prev,
+                              audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, muted: !t.muted } : t))
+                            }))
+                          }
+                          title="Mute track"
+                        >
+                          M
+                        </button>
+                        <button
+                          type="button"
+                          className={`track-btn ${track.solo ? 'active' : ''}`}
+                          onClick={() =>
+                            mutateProject((prev) => ({
+                              ...prev,
+                              audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, solo: !t.solo } : t))
+                            }))
+                          }
+                          title="Solo track"
+                        >
+                          S
+                        </button>
+                        {index > 0 && a1TrackId && (
+                          <button
+                            type="button"
+                            className={`track-btn ${isDucked ? 'duck-on' : ''}`}
+                            onClick={() =>
+                              mutateProject((prev) => ({
+                                ...prev,
+                                audioTracks: prev.audioTracks.map((t) =>
+                                  t.id === track.id
+                                    ? { ...t, duckUnder: t.duckUnder ? undefined : a1TrackId, duckDB: t.duckDB || -12 }
+                                    : t
+                                )
+                              }))
+                            }
+                            title={isDucked ? `Ducking under A1 (${track.duckDB}dB) — click to turn off` : 'Auto-duck this track under A1'}
+                          >
+                            Duck
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`track-btn ${track.hidden ? 'active' : ''}`}
+                        onClick={() =>
+                          mutateProject((prev) => ({
+                            ...prev,
+                            videoTracks: prev.videoTracks.map((t) => (t.id === track.id ? { ...t, hidden: !t.hidden } : t))
+                          }))
+                        }
+                        title={track.hidden ? 'Show track' : 'Hide track'}
+                      >
+                        {track.hidden ? 'Off' : 'Eye'}
+                      </button>
+                    )}
+
                     <button
-                      className={`tool-btn ${track.muted ? 'active' : ''}`}
-                      style={{ padding: '0 5px', height: 20, fontSize: 10 }}
+                      type="button"
+                      className={`track-btn ${track.locked ? 'locked-on' : ''}`}
                       onClick={() =>
-                        mutateProject((prev) => ({
-                          ...prev,
-                          audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, muted: !t.muted } : t))
-                        }))
+                        mutateProject((prev) =>
+                          track.kind === 'video'
+                            ? { ...prev, videoTracks: prev.videoTracks.map((t) => (t.id === track.id ? { ...t, locked: !t.locked } : t)) }
+                            : { ...prev, audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, locked: !t.locked } : t)) }
+                        )
                       }
+                      title={track.locked ? 'Unlock track' : 'Lock track'}
                     >
-                      M
+                      L
                     </button>
-                    <button
-                      className={`tool-btn ${track.solo ? 'active' : ''}`}
-                      style={{ padding: '0 5px', height: 20, fontSize: 10 }}
-                      onClick={() =>
-                        mutateProject((prev) => ({
-                          ...prev,
-                          audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, solo: !t.solo } : t))
-                        }))
-                      }
-                    >
-                      S
-                    </button>
+
+                    {index > 0 && (
+                      <button
+                        type="button"
+                        className="track-btn danger-hover"
+                        disabled={!canDelete}
+                        onClick={() => handleDeleteTrack(track)}
+                        title={canDelete ? `Delete track ${label}` : 'Empty track first to delete V2/A2'}
+                      >
+                        ×
+                      </button>
+                    )}
                   </div>
-                ) : (
-                  <button
-                    className={`tool-btn ${track.hidden ? 'active' : ''}`}
-                    style={{ padding: '0 6px', height: 20, fontSize: 10 }}
-                    onClick={() =>
-                      mutateProject((prev) => ({
-                        ...prev,
-                        videoTracks: prev.videoTracks.map((t) => (t.id === track.id ? { ...t, hidden: !t.hidden } : t))
-                      }))
-                    }
-                  >
-                    {track.hidden ? 'Hidden' : 'Eye'}
-                  </button>
-                )}
-              </div>
-            ))}
+                </div>
+              )
+            })}
           </div>
 
           <TimelineCanvas
@@ -1468,15 +2654,9 @@ export const App: React.FC = () => {
             stripMode={stripMode}
             snapOn={snapOn}
             stickyOn={stickyOn}
-            themeKey={theme}
+            themeKey={resolvedTheme}
             playheadRef={playheadRef}
-            onSeek={(t, scrubAudio) => {
-              playheadRef.current = t
-              updateReadout(t, 0, 0)
-              void window.openEditroom?.audioControl('seek', t)
-              if (scrubAudio && !isPlaying) void window.openEditroom?.audioControl('scrub', t)
-              void paintPreviewAt(t)
-            }}
+            onSeek={(t, scrubAudio) => seekTo(t, Boolean(scrubAudio))}
             onSelectClip={setSelectedClipId}
             onSplitAt={(t, clipId) =>
               mutateProject((prev) => splitProjectAt(prev, t, clipId ? new Set([clipId]) : undefined))
@@ -1484,7 +2664,7 @@ export const App: React.FC = () => {
             onMoveOrTrimClip={(clipId, nextStart, nextDuration, nextSourceStart, nextTrackID, stickyDelta) => {
               liveProject((prev) => {
                 const orig = prev.clips.find((c) => c.id === clipId)
-                if (!orig) return prev
+                if (!orig || isTrackLocked(prev, orig.trackID)) return prev
                 const oldEnd = orig.start + orig.duration
                 const delta = stickyDelta !== undefined ? (nextStart + nextDuration) - oldEnd : 0
                 return {
@@ -1499,7 +2679,7 @@ export const App: React.FC = () => {
                         trackID: nextTrackID || c.trackID
                       }
                     }
-                    if (stickyDelta !== undefined && c.trackID === orig.trackID && c.start >= oldEnd - 0.02) {
+                    if (stickyDelta !== undefined && c.trackID === orig.trackID && !isTrackLocked(prev, c.trackID) && c.start >= oldEnd - 0.02) {
                       return { ...c, start: Math.max(0, c.start + delta) }
                     }
                     return c
@@ -1508,9 +2688,21 @@ export const App: React.FC = () => {
               })
             }}
             onCommitEdit={commitLive}
+            onClipContextMenu={openClipContextMenu}
           />
         </div>
       </section>
+
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenu.items}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+
+      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
 
       {showExport && (
         <ExportModal
@@ -1542,6 +2734,7 @@ export const App: React.FC = () => {
             ...prev,
             magicHistory: [entry, ...(prev.magicHistory || [])].slice(0, 20)
           }))
+          markDirty()
         }}
         onToast={(msg) => showToast(msg, 3200)}
       />

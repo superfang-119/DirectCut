@@ -156,6 +156,148 @@ std::unique_ptr<Gdiplus::FontFamily> resolve_font_family(const std::string& requ
     return std::unique_ptr<Gdiplus::FontFamily>(Gdiplus::FontFamily::GenericSansSerif()->Clone());
 }
 
+bool is_cjk_or_breakable(wchar_t ch) {
+    return (ch >= 0x2E80 && ch <= 0x9FFF) ||
+           (ch >= 0xF900 && ch <= 0xFAFF) ||
+           (ch >= 0x3000 && ch <= 0x30FF) ||
+           (ch >= 0xFF00 && ch <= 0xFFEF) ||
+           (ch >= 0xAC00 && ch <= 0xD7AF);
+}
+
+bool is_no_line_start_punct(wchar_t ch) {
+    switch (ch) {
+        case L',': case L'.': case L'!': case L'?': case L';': case L':':
+        case L')': case L']': case L'}': case L'%':
+        case 0xFF0C: case 0x3002: case 0xFF01: case 0xFF1F:
+        case 0x3001: case 0xFF1B: case 0xFF1A: case 0xFF09:
+        case 0x300B: case 0x300D: case 0x300F: case 0x3011:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct WideToken {
+    std::wstring text;
+    bool space_before = false;
+};
+
+std::vector<WideToken> tokenize_wide_line(const std::wstring& line) {
+    std::vector<WideToken> tokens;
+    size_t i = 0;
+    bool pending_space = false;
+    while (i < line.size()) {
+        if (line[i] == L' ' || line[i] == L'\t') {
+            pending_space = true;
+            ++i;
+            continue;
+        }
+        if (is_cjk_or_breakable(line[i])) {
+            std::wstring tok(1, line[i]);
+            ++i;
+            while (i < line.size() && is_no_line_start_punct(line[i])) {
+                tok.push_back(line[i]);
+                ++i;
+            }
+            if (!tokens.empty() && tok.size() == 1 && is_no_line_start_punct(tok[0]) && !pending_space) {
+                tokens.back().text += tok;
+            } else {
+                tokens.push_back({std::move(tok), pending_space});
+            }
+            pending_space = false;
+        } else {
+            size_t start = i;
+            ++i;
+            while (i < line.size() && line[i] != L' ' && line[i] != L'\t' && !is_cjk_or_breakable(line[i])) {
+                ++i;
+            }
+            while (i < line.size() && is_no_line_start_punct(line[i])) {
+                ++i;
+            }
+            tokens.push_back({line.substr(start, i - start), pending_space});
+            pending_space = false;
+        }
+    }
+    return tokens;
+}
+
+float measure_line_width(
+    const std::wstring& line,
+    const Gdiplus::FontFamily* family,
+    INT font_style,
+    float em_size
+) {
+    if (line.empty()) return 0.0f;
+    Gdiplus::GraphicsPath p(Gdiplus::FillModeWinding);
+    Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    p.AddString(line.c_str(), static_cast<INT>(line.size()), family, font_style, em_size, Gdiplus::PointF(0.0f, 0.0f), &sf);
+    Gdiplus::RectF rc{};
+    if (p.GetBounds(&rc) != Gdiplus::Ok) return 0.0f;
+    return std::max(0.0f, std::max(rc.Width, rc.X + rc.Width));
+}
+
+std::vector<std::wstring> wrap_paragraphs(
+    const std::vector<std::wstring>& raw_lines,
+    const Gdiplus::FontFamily* family,
+    INT font_style,
+    float em_size,
+    float max_w,
+    float& out_max_line_w,
+    bool& out_had_oversize_token
+) {
+    std::vector<std::wstring> result;
+    out_max_line_w = 0.0f;
+    out_had_oversize_token = false;
+
+    for (const auto& raw : raw_lines) {
+        if (raw.empty()) {
+            result.push_back(L"");
+            continue;
+        }
+        const float full_w = measure_line_width(raw, family, font_style, em_size);
+        if (full_w <= max_w) {
+            result.push_back(raw);
+            out_max_line_w = std::max(out_max_line_w, full_w);
+            continue;
+        }
+
+        const auto tokens = tokenize_wide_line(raw);
+        if (tokens.empty()) {
+            result.push_back(L"");
+            continue;
+        }
+
+        std::wstring cur;
+        float cur_w = 0.0f;
+        for (const auto& tok : tokens) {
+            if (cur.empty()) {
+                cur = tok.text;
+                cur_w = measure_line_width(cur, family, font_style, em_size);
+                if (cur_w > max_w) out_had_oversize_token = true;
+            } else {
+                const std::wstring cand = cur + (tok.space_before ? L" " : L"") + tok.text;
+                const float cand_w = measure_line_width(cand, family, font_style, em_size);
+                if (cand_w <= max_w) {
+                    cur = cand;
+                    cur_w = cand_w;
+                } else {
+                    result.push_back(cur);
+                    out_max_line_w = std::max(out_max_line_w, cur_w);
+                    cur = tok.text;
+                    cur_w = measure_line_width(cur, family, font_style, em_size);
+                    if (cur_w > max_w) out_had_oversize_token = true;
+                }
+            }
+        }
+        if (!cur.empty()) {
+            result.push_back(cur);
+            out_max_line_w = std::max(out_max_line_w, cur_w);
+        }
+    }
+    return result;
+}
+
 std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out_w, uint32_t out_h) {
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
@@ -175,24 +317,84 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-    const double scale = static_cast<double>(out_h) / 1080.0;
-    const float em_size = static_cast<float>(std::clamp(style.size * scale, 8.0, static_cast<double>(out_h) * 0.85));
+    const double base_scale = static_cast<double>(out_h) / 1080.0;
+    const double out_aspect = static_cast<double>(out_w) / std::max<double>(1.0, static_cast<double>(out_h));
+    // Adapt base em-size gracefully for narrow aspect ratios (e.g., 9:16 vertical, 4:5 portrait, 1:1 square)
+    // while keeping 16:9 landscape layout untouched.
+    const double narrow_factor = (out_aspect < 1.35)
+        ? std::clamp(std::sqrt(out_aspect / (16.0 / 9.0)), 0.56, 1.0)
+        : 1.0;
+    const double initial_scale = base_scale * narrow_factor;
+    const float initial_em = static_cast<float>(std::clamp(style.size * initial_scale, 8.0, static_cast<double>(out_h) * 0.80));
     const INT font_style = style.bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular;
     auto family = resolve_font_family(style.font_name, contains_non_ascii(style.text));
     if (!family || !family->IsAvailable()) return rgba;
 
-    // Split multi-line text on '\n' so each line is centered cleanly around (style.x, style.y).
-    std::vector<std::wstring> lines;
+    // Split explicit user paragraphs on '\n'.
+    std::vector<std::wstring> raw_lines;
     {
         std::istringstream iss(style.text);
         std::string line;
         while (std::getline(iss, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            lines.push_back(utf8_to_wide(line));
+            raw_lines.push_back(utf8_to_wide(line));
         }
-        if (lines.empty()) lines.push_back(utf8_to_wide(style.text));
+        if (raw_lines.empty()) raw_lines.push_back(utf8_to_wide(style.text));
     }
 
+    const float safe_w = static_cast<float>(out_w) * 0.88f;
+    const float safe_h = static_cast<float>(out_h) * 0.86f;
+    const float margin_x = static_cast<float>(out_w) * 0.055f;
+    const float margin_y = static_cast<float>(out_h) * 0.045f;
+
+    auto compute_effect_pad = [&](double eff_scale, float& pad_x, float& pad_y) {
+        float ox = 0.0f, oy = 0.0f;
+        if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
+            const float pen_w = static_cast<float>(std::max(1.0, style.outline->width * eff_scale * 2.0));
+            ox += pen_w + 2.0f;
+            oy += pen_w + 2.0f;
+        }
+        if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
+            const float dist = static_cast<float>(std::max(0.0, style.shadow->distance) * eff_scale);
+            const float blur = static_cast<float>(std::max(0.0, style.shadow->blur) * eff_scale);
+            ox += dist * 0.65f + blur * 0.55f + 2.0f;
+            oy += dist * 0.95f + blur * 0.55f + 2.0f;
+        }
+        pad_x = ox;
+        pad_y = oy;
+    };
+
+    // Iteratively word/CJK-wrap and proportionally shrink font size until all lines fit inside safe area.
+    float em_size = initial_em;
+    std::vector<std::wstring> lines;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        const double eff_scale = initial_scale * (static_cast<double>(em_size) / std::max(1.0f, initial_em));
+        float pad_x = 0.0f, pad_y = 0.0f;
+        compute_effect_pad(eff_scale, pad_x, pad_y);
+        const float max_glyph_w = std::max(12.0f, safe_w - pad_x);
+
+        float max_line_w = 0.0f;
+        bool had_oversize = false;
+        lines = wrap_paragraphs(raw_lines, family.get(), font_style, em_size, max_glyph_w, max_line_w, had_oversize);
+
+        const float line_h = em_size * 1.24f;
+        const float total_h = line_h * static_cast<float>(lines.size()) + pad_y;
+        const bool w_ok = (!had_oversize) && (max_line_w <= max_glyph_w + 0.5f);
+        const bool h_ok = (total_h <= safe_h + 0.5f);
+        if (w_ok && h_ok) break;
+        if (em_size <= 8.05f) break;
+
+        float shrink = 0.88f;
+        if (max_line_w > max_glyph_w && max_line_w > 1.0f) {
+            shrink = std::min(shrink, (max_glyph_w / max_line_w) * 0.94f);
+        }
+        if (total_h > safe_h && total_h > 1.0f) {
+            shrink = std::min(shrink, (safe_h / total_h) * 0.94f);
+        }
+        em_size = std::max(8.0f, em_size * std::clamp(shrink, 0.50f, 0.92f));
+    }
+
+    const double final_scale = initial_scale * (static_cast<double>(em_size) / std::max(1.0f, initial_em));
     const float line_height = em_size * 1.24f;
     const float total_h = line_height * static_cast<float>(lines.size());
     const float cx = static_cast<float>(style.x * static_cast<double>(out_w));
@@ -200,24 +402,79 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
     const float top_y = cy - total_h * 0.5f;
 
     Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
-    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoClip | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
 
     Gdiplus::GraphicsPath path(Gdiplus::FillModeWinding);
     for (size_t i = 0; i < lines.size(); ++i) {
         if (lines[i].empty()) continue;
+        Gdiplus::GraphicsPath line_path(Gdiplus::FillModeWinding);
+        line_path.AddString(lines[i].c_str(), static_cast<INT>(lines[i].size()), family.get(), font_style, em_size, Gdiplus::PointF(0.0f, 0.0f), &sf);
+        Gdiplus::RectF lrc{};
+        if (line_path.GetBounds(&lrc) != Gdiplus::Ok || lrc.Width <= 0.0f) continue;
         const float ly = top_y + (static_cast<float>(i) + 0.5f) * line_height;
-        const Gdiplus::RectF rect(cx - static_cast<float>(out_w) * 0.48f, ly - line_height * 0.6f,
-                                  static_cast<float>(out_w) * 0.96f, line_height * 1.2f);
-        path.AddString(lines[i].c_str(), static_cast<INT>(lines[i].size()), family.get(), font_style, em_size, rect, &sf);
+        const float dx = cx - (lrc.X + lrc.Width * 0.5f);
+        const float dy = ly - (lrc.Y + lrc.Height * 0.5f);
+        Gdiplus::Matrix lm;
+        lm.Translate(dx, dy);
+        line_path.Transform(&lm);
+        path.AddPath(&line_path, FALSE);
+    }
+
+    // Hard safety-box guarantee: account for outline stroke + drop shadow halo so no pixel is clipped at canvas edges.
+    float outline_half = 0.0f;
+    if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
+        outline_half = static_cast<float>(std::max(1.0, style.outline->width * final_scale * 2.0)) * 0.5f + 1.0f;
+    }
+    float sh_left = 0.0f, sh_right = 0.0f, sh_top = 0.0f, sh_bottom = 0.0f;
+    if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
+        const float dist = static_cast<float>(std::max(0.0, style.shadow->distance) * final_scale);
+        const float blur = static_cast<float>(std::max(0.0, style.shadow->blur) * final_scale);
+        const float bdx = dist * 0.55f;
+        const float bdy = dist * 0.85f;
+        const float halo = blur * 0.25f;
+        sh_left = std::max(0.0f, -(bdx - halo));
+        sh_right = std::max(0.0f, bdx + halo);
+        sh_top = std::max(0.0f, -(bdy - halo));
+        sh_bottom = std::max(0.0f, bdy + halo);
+    }
+
+    Gdiplus::RectF bounds{};
+    if (path.GetBounds(&bounds) == Gdiplus::Ok && bounds.Width > 0.5f && bounds.Height > 0.5f) {
+        const float max_inner_w = std::max(8.0f, static_cast<float>(out_w) - 2.0f * margin_x - 2.0f * outline_half - sh_left - sh_right);
+        const float max_inner_h = std::max(8.0f, static_cast<float>(out_h) - 2.0f * margin_y - 2.0f * outline_half - sh_top - sh_bottom);
+        if (bounds.Width > max_inner_w || bounds.Height > max_inner_h) {
+            const float s = std::min(max_inner_w / bounds.Width, max_inner_h / bounds.Height);
+            const float bcx = bounds.X + bounds.Width * 0.5f;
+            const float bcy = bounds.Y + bounds.Height * 0.5f;
+            Gdiplus::Matrix sm;
+            sm.Translate(bcx, bcy);
+            sm.Scale(s, s);
+            sm.Translate(-bcx, -bcy);
+            path.Transform(&sm);
+            path.GetBounds(&bounds);
+        }
+        const float eff_left = bounds.X - outline_half - sh_left;
+        const float eff_right = bounds.X + bounds.Width + outline_half + sh_right;
+        const float eff_top = bounds.Y - outline_half - sh_top;
+        const float eff_bottom = bounds.Y + bounds.Height + outline_half + sh_bottom;
+        float shift_x = 0.0f;
+        float shift_y = 0.0f;
+        if (eff_left < margin_x) shift_x = margin_x - eff_left;
+        else if (eff_right > static_cast<float>(out_w) - margin_x) shift_x = (static_cast<float>(out_w) - margin_x) - eff_right;
+        if (eff_top < margin_y) shift_y = margin_y - eff_top;
+        else if (eff_bottom > static_cast<float>(out_h) - margin_y) shift_y = (static_cast<float>(out_h) - margin_y) - eff_bottom;
+        if (std::abs(shift_x) > 0.25f || std::abs(shift_y) > 0.25f) {
+            Gdiplus::Matrix tm;
+            tm.Translate(shift_x, shift_y);
+            path.Transform(&tm);
+        }
     }
 
     // 1. Optional drop shadow (multi-tap soft halo + offset)
     if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
         const auto& sh = *style.shadow;
-        const float dist = static_cast<float>(std::max(0.0, sh.distance) * scale);
-        const float blur = static_cast<float>(std::max(0.0, sh.blur) * scale);
+        const float dist = static_cast<float>(std::max(0.0, sh.distance) * final_scale);
+        const float blur = static_cast<float>(std::max(0.0, sh.blur) * final_scale);
         const float base_dx = dist * 0.55f;
         const float base_dy = dist * 0.85f;
         const int taps = blur > 1.5f ? 5 : 1;
@@ -243,7 +500,7 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
     // 2. Optional rounded vector outline (drawn before fill so interior stays sharp)
     if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
         const auto& o = *style.outline;
-        const float pen_w = static_cast<float>(std::max(1.0, o.width * scale * 2.0));
+        const float pen_w = static_cast<float>(std::max(1.0, o.width * final_scale * 2.0));
         Gdiplus::Pen pen(Gdiplus::Color(to_u8(o.color.a), to_u8(o.color.r), to_u8(o.color.g), to_u8(o.color.b)), pen_w);
         pen.SetLineJoin(Gdiplus::LineJoinRound);
         g.DrawPath(&pen, &path);
@@ -293,18 +550,22 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
 
 #else
 
-// Portable minimal fallback for non-Windows headless builds.
+// Portable minimal fallback for non-Windows headless builds (respects 88% safe width).
 std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out_w, uint32_t out_h) {
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
-    const int cx = static_cast<int>(style.x * out_w);
-    const int cy = static_cast<int>(style.y * out_h);
-    const int bw = std::max(8, std::min<int>(static_cast<int>(out_w) - 4, static_cast<int>(style.text.size() * style.size * 0.25)));
-    const int bh = std::max(6, std::min<int>(static_cast<int>(out_h) - 4, static_cast<int>(style.size * out_h / 1080.0)));
-    const int x0 = std::max(0, cx - bw / 2);
-    const int x1 = std::min<int>(static_cast<int>(out_w), cx + bw / 2);
-    const int y0 = std::max(0, cy - bh / 2);
-    const int y1 = std::min<int>(static_cast<int>(out_h), cy + bh / 2);
+    const int margin_x = std::max(2, static_cast<int>(std::lround(out_w * 0.06)));
+    const int margin_y = std::max(2, static_cast<int>(std::lround(out_h * 0.05)));
+    const int max_bw = std::max(8, static_cast<int>(out_w) - 2 * margin_x);
+    const int max_bh = std::max(6, static_cast<int>(out_h) - 2 * margin_y);
+    const int bw = std::max(8, std::min<int>(max_bw, static_cast<int>(style.text.size() * style.size * 0.25)));
+    const int bh = std::max(6, std::min<int>(max_bh, static_cast<int>(style.size * out_h / 1080.0)));
+    const int cx = std::clamp(static_cast<int>(style.x * out_w), margin_x + bw / 2, static_cast<int>(out_w) - margin_x - bw / 2);
+    const int cy = std::clamp(static_cast<int>(style.y * out_h), margin_y + bh / 2, static_cast<int>(out_h) - margin_y - bh / 2);
+    const int x0 = std::max(margin_x, cx - bw / 2);
+    const int x1 = std::min<int>(static_cast<int>(out_w) - margin_x, cx + bw / 2);
+    const int y0 = std::max(margin_y, cy - bh / 2);
+    const int y1 = std::min<int>(static_cast<int>(out_h) - margin_y, cy + bh / 2);
     const uint8_t r = static_cast<uint8_t>(std::clamp(style.color.r * 255.0, 0.0, 255.0));
     const uint8_t g = static_cast<uint8_t>(std::clamp(style.color.g * 255.0, 0.0, 255.0));
     const uint8_t b = static_cast<uint8_t>(std::clamp(style.color.b * 255.0, 0.0, 255.0));
@@ -387,11 +648,33 @@ std::vector<uint8_t> render_text_layer_rgba(const TextStyle& style, uint32_t out
     return rendered;
 }
 
+std::string apply_caption_fixes_text(const Project& project, std::string text) {
+    if (text.empty() || !project.caption_fixes.has_value() || project.caption_fixes->empty()) {
+        return text;
+    }
+    // Sort keys longest-first so longer phrases replace before shorter substrings.
+    std::vector<std::pair<std::string, std::string>> rules(
+        project.caption_fixes->begin(), project.caption_fixes->end()
+    );
+    std::sort(rules.begin(), rules.end(), [](const auto& a, const auto& b) {
+        return a.first.size() > b.first.size();
+    });
+    for (const auto& [from, to] : rules) {
+        if (from.empty() || from == to) continue;
+        size_t pos = 0;
+        while ((pos = text.find(from, pos)) != std::string::npos) {
+            text.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    }
+    return text;
+}
+
 std::string resolve_caption_text_at(const Project& project, double time_sec) {
     if (!project.captions.has_value() || project.captions->hidden) return "";
     const auto& cap = *project.captions;
 
-    // 1. Check explicit CaptionOverride entries (exact match within [ov.time, ov.time + 2.5s] or next override).
+    // 1. Check explicit CaptionOverride entries (exact match within [ov.time, ov.time + 3.0s] or next override).
     if (!cap.overrides.empty()) {
         std::vector<const CaptionOverride*> sorted;
         for (const auto& ov : cap.overrides) sorted.push_back(&ov);
@@ -400,7 +683,7 @@ std::string resolve_caption_text_at(const Project& project, double time_sec) {
             const double st = sorted[i]->time;
             const double en = (i + 1 < sorted.size()) ? std::min(st + 3.0, sorted[i + 1]->time) : (st + 3.0);
             if (time_sec >= st && time_sec < en) {
-                return sorted[i]->text;
+                return apply_caption_fixes_text(project, sorted[i]->text);
             }
         }
     }
@@ -417,7 +700,7 @@ std::string resolve_caption_text_at(const Project& project, double time_sec) {
             if (cues.empty()) continue;
             const double src_t = c.source_time_at(time_sec);
             for (const auto& cue : cues) {
-                if (src_t >= cue.start && src_t < cue.end) return cue.text;
+                if (src_t >= cue.start && src_t < cue.end) return apply_caption_fixes_text(project, cue.text);
             }
         }
     }

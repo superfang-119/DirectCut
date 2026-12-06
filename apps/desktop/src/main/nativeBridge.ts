@@ -184,7 +184,7 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: 'None',
       gpuError: err instanceof Error ? err.message : String(err),
       audioAvailable: false,
-      version: '0.2.0'
+      version: '1.0.0'
     }
     return null
   }
@@ -202,7 +202,7 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '0.3.0'
+      version: '1.0.0'
     }
   )
 }

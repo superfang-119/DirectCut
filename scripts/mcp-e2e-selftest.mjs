@@ -4,13 +4,14 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 56-tool MCP surface + regression guards (0ms sync race, still-image
- * overlay rendering, histogram PMF math, Draft sandbox, batch_edit rollback, export, security),
- * then tears down only the spawned test process.
+ * verification across the 57-tool MCP surface (v1.0.0) + regression guards (0ms sync race,
+ * still-image overlay rendering, histogram PMF math, organize_media folders/hidden, captionFixes,
+ * ripple trim, 5-theme system/shortcuts UI, Draft sandbox, batch_edit rollback, 9:16 vertical
+ * safe-margin title/caption export, security), then tears down only the spawned test process.
  */
 
 import { spawn, execSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -25,6 +26,8 @@ const FULL_MODE = argv.includes('--full')
 const KEEP_ARTIFACTS = argv.includes('--keep')
 const epIdx = argv.indexOf('--endpoint')
 const EXTERNAL_ENDPOINT = epIdx >= 0 && argv[epIdx + 1] ? argv[epIdx + 1] : ''
+const sfIdx = argv.indexOf('--save-frames')
+const SAVE_FRAMES_DIR = sfIdx >= 0 && argv[sfIdx + 1] ? resolve(argv[sfIdx + 1]) : ''
 
 const results = []
 let passed = 0
@@ -183,17 +186,19 @@ async function runSuite(endpoint) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count
+    // 1. Handshake & Tool Surface Count (v1.0.0, 57 tools)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
       clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.0.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize', init.status === 200 && Boolean(sessionId) && serverVer.length > 0, `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1', init.status === 200 && Boolean(sessionId) && serverVer === '1.0.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
-    const toolCount = listTools.data?.result?.tools?.length || 0
-    assertCheck('MCP.tools_list_56', toolCount >= 56, `count=${toolCount}`)
+    const toolList = listTools.data?.result?.tools || []
+    const toolCount = toolList.length
+    const hasOrganizeMedia = toolList.some((t) => t.name === 'organize_media')
+    assertCheck('MCP.tools_list_57', toolCount >= 57 && hasOrganizeMedia, `count=${toolCount} organize_media=${hasOrganizeMedia}`)
 
     // 2. Regression Guard: 0ms burst new_project -> load_demo_media -> list_media (P0 sync race)
     let raceAll7 = true
@@ -253,6 +258,45 @@ async function runSuite(endpoint) {
     const afterRedo = (await callTool('get_project', {})).parsed?.clips?.length ?? -1
     assertCheck('HISTORY.undo_redo', afterUndo === 0 && afterRedo === autoClipCount, `${autoClipCount}->${afterUndo}->${afterRedo}`)
 
+    // 4b. v1.0.0 Media Organization (folders CRUD + hiddenMedia + list_media/get_project sync)
+    const orgCreate = await callTool('organize_media', {
+      action: 'create_folder',
+      folder_name: 'B-Roll',
+      asset_ids: [videoAsset.id]
+    })
+    const folderId = orgCreate.parsed?.folders?.[0]?.id || ''
+    const orgRename = await callTool('organize_media', {
+      action: 'rename_folder',
+      folder_id: folderId,
+      folder_name: 'Hero B-Roll'
+    })
+    const orgMove = await callTool('organize_media', {
+      action: 'move_to_folder',
+      folder_id: folderId,
+      asset_ids: [gsAsset.id]
+    })
+    const orgHide = await callTool('organize_media', { action: 'hide', asset_ids: [gsAsset.id] })
+    const lmOrg = (await callTool('list_media', {})).parsed || []
+    const vidMeta = Array.isArray(lmOrg) ? lmOrg.find((m) => m.id === videoAsset.id) : null
+    const gsMeta = Array.isArray(lmOrg) ? lmOrg.find((m) => m.id === gsAsset.id) : null
+    const projOrg = (await callTool('get_project', {})).parsed
+    const orgUnhide = await callTool('organize_media', { action: 'unhide', asset_ids: [gsAsset.id] })
+    assertCheck(
+      'V1.organize_media_folders_and_hidden',
+      !orgCreate.isError &&
+        Boolean(folderId) &&
+        !orgRename.isError &&
+        !orgMove.isError &&
+        !orgHide.isError &&
+        !orgUnhide.isError &&
+        vidMeta?.folder_name === 'Hero B-Roll' &&
+        gsMeta?.folder_id === folderId &&
+        gsMeta?.hidden === true &&
+        (projOrg?.folders?.length || 0) >= 1 &&
+        (projOrg?.hidden_media || []).includes(gsAsset.id),
+      `folder=${folderId}`
+    )
+
     // 5. Regression Guard: V2 Still Image overlay at non-zero time + image asset_id serialization
     const addGs = await callTool('add_clip', { asset_id: gsAsset.id, track: 'V2', start: 0.5, duration: 3.0 })
     const gsClipId = addGs.parsed?.added?.[0]?.id || ''
@@ -295,16 +339,78 @@ async function runSuite(endpoint) {
       `mean ${histBefore.mean_luma} -> ${histAfter.mean_luma}`
     )
 
-    // 7. Chroma Key, Transform, Title, Captions, Audio Ducking & Loudness
+    // 7. Chroma Key, Transform, Long CJK/EN Title, Captions + Fixes, Ripple Trim, Audio Ducking & Loudness
     const fxGs = await callTool('set_effects', {
       clip_id: gsClipId,
       green_screen: { on: true, screen: 'green', threshold: 45, feather: 14 }
     })
     const tfGs = await callTool('set_transform', { clip_id: gsClipId, scale: 0.72, x: 0.22, y: 0.08, zoom: 'in' })
     await callTool('add_track', { kind: 'video' })
-    const titleRes = await callTool('add_title', { track: 'V3', start: 0.5, duration: 2.5, text: 'MCP 自动化自测' })
-    const capRes = await callTool('set_captions', { size: 52, highlight: true, overrides: [{ at: 1.0, text: '56 Tools Ready' }] })
-    assertCheck('FX.chroma_transform_title_captions', !fxGs.isError && !tfGs.isError && !titleRes.isError && !capRes.isError)
+    const titleRes = await callTool('add_title', {
+      track: 'V3',
+      start: 0.5,
+      duration: 2.5,
+      text: 'OpenEditroom v1.0.0 竖屏安全区自动换行实测标题'
+    })
+    const capRes1 = await callTool('set_captions', {
+      size: 52,
+      highlight: true,
+      edit: [
+        { at: 1.0, text: 'OpenEditRoom 57 Tools 竖屏字幕安全区实测' },
+        { at: 2.5, text: 'Temp Override To Remove' }
+      ],
+      fixes: { OpenEditRoom: 'OpenEditroom', 错词测试: '正确词' }
+    })
+    const capRes2 = await callTool('set_captions', {
+      edit: [{ at: 2.5, text: '' }],
+      fixes: { 错词测试: '' }
+    })
+    const projCap = (await callTool('get_project', {})).parsed
+    assertCheck(
+      'FX.chroma_transform_title_captions_fixes',
+      !fxGs.isError &&
+        !tfGs.isError &&
+        !titleRes.isError &&
+        !capRes1.isError &&
+        !capRes2.isError &&
+        (capRes2.parsed?.captions?.overrides?.length ?? 0) === 1 &&
+        projCap?.caption_fixes?.OpenEditRoom === 'OpenEditroom' &&
+        !projCap?.caption_fixes?.['错词测试'],
+      `fixes=${JSON.stringify(projCap?.caption_fixes || {})}`
+    )
+
+    // v1.0.0 Ripple Trim (Q/W) via MCP trim_clip(ripple: true), then undo to preserve timeline
+    const v1ClipsSorted = (projCap?.clips || [])
+      .filter((c) => c.track === 'V1')
+      .sort((a, b) => a.start - b.start)
+    let rippleOk = false
+    let rippleDetail = 'skipped'
+    if (v1ClipsSorted.length >= 2 && v1ClipsSorted[0].duration >= 0.8) {
+      const c0 = v1ClipsSorted[0]
+      const c1 = v1ClipsSorted[1]
+      const newEnd = Number((c0.start + c0.duration - 0.3).toFixed(3))
+      const ripRes = await callTool('trim_clip', { clip_id: c0.id, end: newEnd, ripple: true })
+      const projAfterRip = (await callTool('get_project', {})).parsed
+      const c1After = (projAfterRip?.clips || []).find((c) => c.id === c1.id)
+      const expectedStart = c1.start - 0.3
+      rippleOk = !ripRes.isError && Boolean(c1After) && Math.abs(c1After.start - expectedStart) < 0.05
+      rippleDetail = `c1_start ${c1.start.toFixed(3)}->${c1After ? c1After.start.toFixed(3) : 'missing'}`
+      await callTool('history', { action: 'undo' })
+    }
+    assertCheck('V1.trim_clip_ripple_mode', rippleOk, rippleDetail)
+
+    // Capture full composite preview frame (LUT + Chroma Key + Title + Captions) for visual truth verification
+    const compFrame = await callTool('get_frame', { time: 1.2 })
+    const compPng = compFrame.image?.data ? Buffer.from(compFrame.image.data, 'base64') : Buffer.alloc(0)
+    assertCheck(
+      'VISUAL.composite_preview_frame_png',
+      !compFrame.isError && compPng.length > 5000 && compPng[0] === 0x89 && compPng[1] === 0x50,
+      `bytes=${compPng.length}`
+    )
+    if (SAVE_FRAMES_DIR && compPng.length > 0) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'preview_16x9_composite.png'), compPng)
+    }
 
     // 0ms burst track mutations (regression against state rollback)
     await callTool('set_track', { track: 'A2', duck_under: 'A1', duck_db: -14 })
@@ -325,14 +431,32 @@ async function runSuite(endpoint) {
       `lufs=${loudRes.parsed?.integrated_lufs}`
     )
 
-    // 8. UI Bidirectional Control (including Phase 4 modal:"magic") & Playback
+    // 8. UI Bidirectional Control (v1.0.0 5-theme system, shortcuts modal, folder/hidden toggles, magic modal) & Playback
+    const uiSys = await callTool('set_ui_state', {
+      theme: 'system',
+      modal: 'shortcuts',
+      active_folder: folderId,
+      show_hidden_media: true,
+      toast: 'v1.0.0 System Theme & Shortcuts'
+    })
+    const wsSys = (await callTool('get_workspace_state', {})).parsed
     const uiMagic = await callTool('set_ui_state', { theme: 'amber', modal: 'magic', toast: 'MCP SelfTest Running' })
-    const wsState = (await callTool('get_workspace_state', {})).parsed
-    await callTool('set_ui_state', { theme: 'dark', modal: 'none' })
+    const wsMagic = (await callTool('get_workspace_state', {})).parsed
+    await callTool('set_ui_state', { theme: 'dark', modal: 'none', active_folder: 'none', show_hidden_media: false })
     const pbSeek = await callTool('playback', { action: 'seek', time: 1.2 })
     assertCheck(
-      'UI.bidirectional_and_modal_magic',
-      !uiMagic.isError && wsState?.ui?.modal === 'magic' && wsState?.tool_count >= 56 && !pbSeek.isError
+      'UI.v1_system_theme_shortcuts_and_magic',
+      !uiSys.isError &&
+        !uiMagic.isError &&
+        wsSys?.version === '1.0.0' &&
+        wsSys?.tool_count >= 57 &&
+        wsSys?.ui?.theme === 'system' &&
+        wsSys?.ui?.modal === 'shortcuts' &&
+        wsSys?.ui?.active_folder === folderId &&
+        wsSys?.ui?.show_hidden_media === true &&
+        wsMagic?.ui?.modal === 'magic' &&
+        !pbSeek.isError,
+      `ver=${wsSys?.version} tools=${wsSys?.tool_count} theme=${wsSys?.ui?.theme} modal=${wsSys?.ui?.modal}`
     )
 
     // 9. Draft Sandbox Lifecycle & Export Guard
@@ -363,17 +487,23 @@ async function runSuite(endpoint) {
     const clipsAfterBadBatch = (await callTool('get_project', {})).parsed?.clips?.length || 0
     assertCheck('TX.batch_edit_atomic_rollback', badBatch.isError && clipsAfterBadBatch === clipsBeforeBadBatch)
 
-    // 11. Project Save / Reload & Export Verification
+    // 11. Project Save / Reload (with v1.0.0 folders/captionFixes) & Export Verification
     const roomFile = join(outDir, 'selftest.room')
     const fcpFile = join(outDir, 'selftest.fcpxml')
     const wavFile = join(outDir, 'selftest.wav')
 
     const saveRes = await callTool('save_project', { path: roomFile })
+    const roomJsonText = existsSync(roomFile) ? readFileSync(roomFile, 'utf8') : ''
+    const roomHasV1Fields = roomJsonText.includes('"folders"') && roomJsonText.includes('"captionFixes"')
     const fcpRes = await callTool('export', { format: 'fcpxml', output_path: fcpFile })
     const wavRes = await callTool('export', { format: 'audio', loudness: -14, output_path: wavFile })
     const fcpOk = !fcpRes.isError && existsSync(fcpFile) && readFileSync(fcpFile, 'utf8').includes('<fcpxml version="1.10">')
     const wavOk = !wavRes.isError && existsSync(wavFile) && statSync(wavFile).size > 44000
-    assertCheck('EXPORT.save_fcpxml_wav', !saveRes.isError && fcpOk && wavOk, `wav=${existsSync(wavFile) ? statSync(wavFile).size : 0}B`)
+    assertCheck(
+      'EXPORT.save_v1_room_fcpxml_wav',
+      !saveRes.isError && roomHasV1Fields && fcpOk && wavOk,
+      `v1Room=${roomHasV1Fields} wav=${existsSync(wavFile) ? statSync(wavFile).size : 0}B`
+    )
 
     if (FULL_MODE) {
       const mp4File = join(outDir, 'selftest_720p.mp4')
@@ -385,7 +515,11 @@ async function runSuite(endpoint) {
         output_path: mp4File
       })
       const mp4Size = existsSync(mp4File) ? statSync(mp4File).size : 0
-      assertCheck('EXPORT.full_nvenc_mp4_720p', !mp4Res.isError && mp4Size > 100000, `bytes=${mp4Size}`)
+      assertCheck(
+        'EXPORT.full_nvenc_mp4_720p',
+        !mp4Res.isError && mp4Size > 100000 && mp4Res.parsed?.size === '1280x720',
+        `size=${mp4Res.parsed?.size} enc=${mp4Res.parsed?.encoder} bytes=${mp4Size}`
+      )
 
       const vertFile = join(outDir, 'selftest_9x16.mp4')
       const vertRes = await callTool('export', {
@@ -396,7 +530,17 @@ async function runSuite(endpoint) {
         output_path: vertFile
       })
       const vertSize = existsSync(vertFile) ? statSync(vertFile).size : 0
-      assertCheck('EXPORT.full_vertical_9x16', !vertRes.isError && vertSize > 100000, `bytes=${vertSize}`)
+      assertCheck(
+        'EXPORT.full_vertical_9x16_safe_title',
+        !vertRes.isError && vertSize > 100000 && vertRes.parsed?.size === '540x960',
+        `size=${vertRes.parsed?.size} enc=${vertRes.parsed?.encoder} lufs=${vertRes.parsed?.loudness_lufs} bytes=${vertSize}`
+      )
+
+      if (SAVE_FRAMES_DIR) {
+        mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+        if (existsSync(mp4File)) copyFileSync(mp4File, join(SAVE_FRAMES_DIR, 'selftest_720p.mp4'))
+        if (existsSync(vertFile)) copyFileSync(vertFile, join(SAVE_FRAMES_DIR, 'selftest_9x16.mp4'))
+      }
     }
 
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, Non-HTTPS Download)

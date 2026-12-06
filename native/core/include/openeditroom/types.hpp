@@ -499,6 +499,26 @@ struct Marker {
     bool operator==(const Marker&) const = default;
 };
 
+struct MediaFolder {
+    std::string id;
+    std::string name;
+    std::vector<std::string> asset_ids;
+    nlohmann::json extra_fields = nlohmann::json::object();
+
+    bool operator==(const MediaFolder&) const = default;
+};
+
+struct MagicHistoryEntry {
+    std::string id;
+    double time = 0.0;
+    std::string prompt;
+    std::string mode;
+    std::string summary;
+    nlohmann::json extra_fields = nlohmann::json::object();
+
+    bool operator==(const MagicHistoryEntry&) const = default;
+};
+
 struct Clip {
     std::string id;
     std::string track_id;
@@ -588,6 +608,10 @@ struct Project {
     std::optional<double> in_point;
     std::optional<double> out_point;
     std::optional<CaptionTrack> captions;
+    std::optional<std::vector<MediaFolder>> folders;
+    std::optional<std::vector<std::string>> hidden_media;
+    std::optional<std::map<std::string, std::string>> caption_fixes;
+    std::optional<std::vector<MagicHistoryEntry>> magic_history;
     nlohmann::json extra_fields = nlohmann::json::object();
 
     static Project make_default() {
@@ -688,48 +712,147 @@ struct Project {
     }
 
     /// Overwrites / splits underlying clips on the same track covered by `keeping` (matching Editroom resolveOverlaps).
+    /// When a linked video clip is trimmed, split, or completely overwritten by a same-track keeper,
+    /// its linked audio clip (if not in `keeping` and on an unlocked track) is trimmed, split with paired linkIDs,
+    /// or deleted in lockstep so no orphan audio remains.
     void resolve_overlaps(const std::set<std::string>& keeping) {
         std::vector<Clip> keepers;
         for (const auto& c : clips) {
             if (keeping.count(c.id)) keepers.push_back(c);
         }
         if (keepers.empty()) return;
+
+        const double min_dur = 1.0 / std::max(1.0, fps);
+        auto subtract_intervals = [&](double s0, double s1, const std::vector<std::pair<double, double>>& cuts) {
+            std::vector<std::pair<double, double>> spans = {{s0, s1}};
+            for (const auto& cut_iv : cuts) {
+                if (cut_iv.second <= cut_iv.first + 1e-6) continue;
+                std::vector<std::pair<double, double>> next_spans;
+                for (const auto& sp : spans) {
+                    if (cut_iv.second <= sp.first + 1e-6 || cut_iv.first >= sp.second - 1e-6) {
+                        next_spans.push_back(sp);
+                    } else {
+                        if (cut_iv.first - sp.first >= min_dur) next_spans.push_back({sp.first, cut_iv.first});
+                        if (sp.second - cut_iv.second >= min_dur) next_spans.push_back({cut_iv.second, sp.second});
+                    }
+                }
+                spans = std::move(next_spans);
+                if (spans.empty()) break;
+            }
+            return spans;
+        };
+
+        // Pass 1: Detect same-track overlaps on linked non-audio clips so linked audio partners
+        // receive the exact same cut intervals and paired split link_ids.
+        struct LinkedSplitSpan {
+            double start = 0.0;
+            double end = 0.0;
+            std::string link_id;
+        };
+        std::map<std::string, std::vector<std::pair<double, double>>> linked_audio_cuts;
+        std::map<std::string, std::vector<LinkedSplitSpan>> linked_split_map;
+
+        for (const auto& c : clips) {
+            if (keeping.count(c.id) || c.kind == ClipKind::Audio || !c.link_id.has_value()) continue;
+            std::vector<std::pair<double, double>> cuts;
+            for (const auto& k : keepers) {
+                if (k.track_id != c.track_id) continue;
+                const double ov_a = std::max(c.start, k.start);
+                const double ov_b = std::min(c.end(), k.end());
+                if (ov_b > ov_a + 1e-6) cuts.push_back({ov_a, ov_b});
+            }
+            if (cuts.empty()) continue;
+
+            const std::string& orig_link = *c.link_id;
+            auto& dst_cuts = linked_audio_cuts[orig_link];
+            dst_cuts.insert(dst_cuts.end(), cuts.begin(), cuts.end());
+
+            const auto spans = subtract_intervals(c.start, c.end(), cuts);
+            auto& split_entries = linked_split_map[orig_link];
+            split_entries.clear();
+            for (size_t si = 0; si < spans.size(); ++si) {
+                const std::string piece_link = (si == 0) ? orig_link : generate_uuid();
+                split_entries.push_back({spans[si].first, spans[si].second, piece_link});
+            }
+        }
+
+        // Pass 2: Apply same-track and propagated linked-audio interval subtractions to all non-keepers.
         std::vector<Clip> next;
         next.reserve(clips.size() + 4);
-        const double min_dur = 1.0 / std::max(1.0, fps);
+        std::set<std::string> touched_links;
+        for (const auto& kv : linked_audio_cuts) touched_links.insert(kv.first);
+
         for (const auto& c : clips) {
             if (keeping.count(c.id)) {
                 next.push_back(c);
                 continue;
             }
-            // Clip intervals of `c` that survive subtraction of every same-track keeper.
-            std::vector<std::pair<double, double>> spans = {{c.start, c.end()}};
+            std::vector<std::pair<double, double>> cuts;
             for (const auto& k : keepers) {
-                if (k.track_id != c.track_id) continue;
-                std::vector<std::pair<double, double>> cut;
-                for (const auto& sp : spans) {
-                    if (k.end() <= sp.first + 1e-6 || k.start >= sp.second - 1e-6) {
-                        cut.push_back(sp);
-                    } else {
-                        if (k.start - sp.first >= min_dur) cut.push_back({sp.first, k.start});
-                        if (sp.second - k.end() >= min_dur) cut.push_back({k.end(), sp.second});
-                    }
-                }
-                spans = std::move(cut);
-                if (spans.empty()) break;
+                if (k.track_id == c.track_id) cuts.push_back({k.start, k.end()});
             }
+            const bool linked_from_video =
+                (c.kind == ClipKind::Audio && c.link_id.has_value() && !is_track_locked(c.track_id) &&
+                 linked_audio_cuts.count(*c.link_id) > 0);
+            if (linked_from_video) {
+                const auto& extra = linked_audio_cuts[*c.link_id];
+                cuts.insert(cuts.end(), extra.begin(), extra.end());
+            }
+
+            if (cuts.empty()) {
+                next.push_back(c);
+                continue;
+            }
+
+            const auto spans = subtract_intervals(c.start, c.end(), cuts);
             for (size_t si = 0; si < spans.size(); ++si) {
                 Clip piece = c;
                 if (si > 0) {
                     piece.id = generate_uuid();
-                    piece.link_id.reset();
                     piece.transition_in.reset();
                 }
+
+                if (c.link_id.has_value() && linked_split_map.count(*c.link_id) > 0) {
+                    const auto& split_entries = linked_split_map[*c.link_id];
+                    std::optional<std::string> matched_link;
+                    for (const auto& se : split_entries) {
+                        const double ov = std::min(spans[si].second, se.end) - std::max(spans[si].first, se.start);
+                        if (ov >= min_dur * 0.5) {
+                            matched_link = se.link_id;
+                            break;
+                        }
+                    }
+                    if (matched_link.has_value()) {
+                        piece.link_id = *matched_link;
+                        touched_links.insert(*matched_link);
+                    } else {
+                        piece.link_id.reset();
+                    }
+                } else if (si > 0) {
+                    piece.link_id.reset();
+                }
+
                 if (spans[si].first > c.start + 1e-6) piece.trim_head_to(spans[si].first);
                 if (spans[si].second < piece.end() - 1e-6) piece.trim_tail_to(spans[si].second);
                 if (piece.duration >= min_dur * 0.5) next.push_back(std::move(piece));
             }
         }
+
+        // Clean up any dangling single-member link_id created during overlap resolution (e.g. locked audio track).
+        if (!touched_links.empty()) {
+            std::map<std::string, int> link_counts;
+            for (const auto& c : next) {
+                if (c.link_id.has_value() && touched_links.count(*c.link_id) > 0) {
+                    link_counts[*c.link_id] += 1;
+                }
+            }
+            for (auto& c : next) {
+                if (c.link_id.has_value() && touched_links.count(*c.link_id) > 0 && link_counts[*c.link_id] < 2) {
+                    c.link_id.reset();
+                }
+            }
+        }
+
         clips = std::move(next);
     }
 

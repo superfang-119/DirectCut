@@ -60,6 +60,14 @@ public:
     /// 24-step bisection to stop cleanly before blocking static clips.
     double sticky_trim_tail(const std::string& clip_id, double target_end);
 
+    /// Ripple trim head (Q): trims clip (and linked partner) head to `target_start`, pulls the clip back
+    /// to its original start, and shifts downstream clips on affected unlocked tracks to eliminate/open gaps.
+    bool ripple_trim_head(const std::string& clip_id, double target_start);
+
+    /// Ripple trim tail (W): trims clip (and linked partner) tail to `target_end` and shifts downstream
+    /// clips on affected unlocked tracks by the exact duration delta without overlaps.
+    bool ripple_trim_tail(const std::string& clip_id, double target_end);
+
     /// Closes all empty gaps on the specified track by pulling downstream clips left.
     bool close_all_gaps(const std::string& track_id);
 

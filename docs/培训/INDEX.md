@@ -1,8 +1,8 @@
-# 培训与使用指南索引
+# 培训与使用指南索引（`v1.0.0`）
 
 ## 已完成
-- [01-Windows开发与构建指南.md](01-Windows开发与构建指南.md) — Windows 10/11 本地拉取依赖、编译 C++20/WGSL、运行自测与启动 Electron 指南
+- [01-Windows开发与构建指南.md](01-Windows开发与构建指南.md) — `v1.0.0` Windows 10/11 本地拉取依赖、串行编译 C++20/WGSL 与 Node-API 插件、运行双轨自测/压测与 `electron-builder` NSIS/Portable 发行打包指南
 
 ## 未完成
-- [ ] `02-AI-Agent-MCP接入与自动剪辑实战.md`（Phase 2 完成后编写）
-- [ ] `03-全部48项快捷键速查卡.md`（Phase 1 完成后编写）
+- [ ] `02-AI-Agent-MCP接入与自动剪辑实战.md`（后续面向社区用户的 57 工具 Agent 实战手册）
+- [ ] `03-全部快捷键速查卡.md`（当前规格见 [docs/需求/03-快捷键与中文IME交互规格.md](../需求/03-快捷键与中文IME交互规格.md)，应用内按 `?` 可随时查看）
