@@ -528,6 +528,7 @@ struct Clip {
     double duration = 0.0;
     double source_start = 0.0;
     double speed = 1.0;
+    bool preserve_pitch = true;
     double fade_in = 0.0;
     double fade_out = 0.0;
     std::optional<FadeCurve> fade_in_curve;

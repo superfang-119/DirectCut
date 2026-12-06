@@ -229,6 +229,32 @@ export interface MagicConfig {
 export interface AppPrefs {
   language?: string
   theme?: string
+  whisperBin?: string
+  whisperModel?: string
+}
+
+export interface RelinkMediaResponse {
+  ok: boolean
+  canceled?: boolean
+  error?: string
+  relinkedCount?: number
+  remainingMissing?: number
+  newPath?: string
+  searchDir?: string
+  roomJson?: string
+}
+
+export interface TranscribeMediaResponse {
+  ok: boolean
+  error?: string
+  status?: string
+  backend?: string
+  note?: string
+  language?: string
+  wordCount?: number
+  cueCount?: number
+  fullText?: string
+  roomJson?: string
 }
 
 export interface DetectedLocalModels {
@@ -287,8 +313,9 @@ export interface OpenEditroomBridge {
   exportProject: (
     roomJson: string,
     opts: {
-      format: 'mp4' | 'wav'
-      codec: 'h264' | 'hevc'
+      format: 'mp4' | 'mov' | 'wav'
+      codec: 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
+      colorSpace?: 'sdr' | 'hlg' | 'pq'
       width: number
       height: number
       rangeOnly: boolean
@@ -335,6 +362,23 @@ export interface OpenEditroomBridge {
       check_loudness?: boolean
     }
   ) => Promise<HealthCheckResponse>
+  relinkMediaFileDialog: (assetId: string) => Promise<RelinkMediaResponse>
+  relinkMediaDirDialog: () => Promise<RelinkMediaResponse>
+  transcribeMedia: (
+    roomJson: string,
+    opts?: {
+      assetId?: string
+      language?: string
+      whisperBin?: string
+      modelPath?: string
+      force?: boolean
+      vadFallback?: boolean
+      applyToCaptions?: boolean
+      maxCharsPerLine?: number
+      replaceExisting?: boolean
+    }
+  ) => Promise<TranscribeMediaResponse>
+  pickSettingsFile: (kind: 'whisperBin' | 'whisperModel') => Promise<string | null>
 
   onMcpProjectUpdated: (cb: (roomJson: string) => void) => () => void
   onMcpPlayback: (cb: (payload: { action: string; time: number }) => void) => () => void

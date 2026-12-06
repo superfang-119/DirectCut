@@ -127,12 +127,24 @@ interface CoreAddonModule {
   commitDraft?: (token: string) => NativeCommitDraftResult
   discardDraft?: (token: string) => boolean
   describeSwarmEvent?: (clientName: string, toolName: string, argsJson: string) => string
-  // v1.1.0 Surpass APIs (aligned with #20 contract)
+  // v1.1.0 & v1.2.0 Surpass APIs
   removeSilences?: (optsJson: string) => unknown
   computeVideoScopes?: (timeSec: number) => unknown
   importCaptionsFile?: (roomJson: string, filePath: string, replace?: boolean) => unknown
   exportCaptionsFile?: (roomJson: string, filePath: string, format?: string) => unknown
   runProjectHealthCheck?: (roomJson: string, optsJson?: string) => unknown
+  transcribeMedia?: (roomJson: string, optsJson?: string) => {
+    ok: boolean
+    error?: string
+    status?: string
+    backend?: string
+    note?: string
+    language?: string
+    wordCount?: number
+    cueCount?: number
+    fullText?: string
+    roomJson?: string
+  }
 }
 
 let loadedAddon: CoreAddonModule | null = null
@@ -190,7 +202,7 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: 'None',
       gpuError: err instanceof Error ? err.message : String(err),
       audioAvailable: false,
-      version: '1.1.0'
+      version: '1.2.0'
     }
     return null
   }
@@ -208,7 +220,7 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '1.1.0'
+      version: '1.2.0'
     }
   )
 }

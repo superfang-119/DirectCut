@@ -338,7 +338,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "1.1.0");
+    obj.Set("version", "1.2.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
@@ -561,11 +561,25 @@ Napi::Value ExportProjectNative(const Napi::CallbackInfo& info) {
 
     openeditroom::ExportOptions opts;
     opts.output_path = opts_obj.Get("outputPath").As<Napi::String>().Utf8Value();
-    if (opts_obj.Has("format") && opts_obj.Get("format").As<Napi::String>().Utf8Value() == "wav") {
-        opts.format = openeditroom::ExportFormat::Wav;
+    if (opts_obj.Has("format") && opts_obj.Get("format").IsString()) {
+        const std::string fmt_s = opts_obj.Get("format").As<Napi::String>().Utf8Value();
+        if (fmt_s == "wav") opts.format = openeditroom::ExportFormat::Wav;
+        else if (fmt_s == "mov") opts.format = openeditroom::ExportFormat::Mov;
+        else opts.format = openeditroom::ExportFormat::Mp4;
     }
-    if (opts_obj.Has("codec") && opts_obj.Get("codec").As<Napi::String>().Utf8Value() == "hevc") {
-        opts.codec = openeditroom::ExportCodec::Hevc;
+    if (opts_obj.Has("codec") && opts_obj.Get("codec").IsString()) {
+        const std::string c_s = opts_obj.Get("codec").As<Napi::String>().Utf8Value();
+        if (c_s == "hevc10") opts.codec = openeditroom::ExportCodec::Hevc10;
+        else if (c_s == "prores422hq") { opts.codec = openeditroom::ExportCodec::ProRes422HQ; opts.format = openeditroom::ExportFormat::Mov; }
+        else if (c_s == "prores4444") { opts.codec = openeditroom::ExportCodec::ProRes4444; opts.format = openeditroom::ExportFormat::Mov; }
+        else if (c_s == "hevc") opts.codec = openeditroom::ExportCodec::Hevc;
+        else opts.codec = openeditroom::ExportCodec::H264;
+    }
+    if (opts_obj.Has("colorSpace") && opts_obj.Get("colorSpace").IsString()) {
+        const std::string cs_s = opts_obj.Get("colorSpace").As<Napi::String>().Utf8Value();
+        if (cs_s == "hlg") opts.color_space = openeditroom::ExportColorSpace::HdrHlg;
+        else if (cs_s == "pq") opts.color_space = openeditroom::ExportColorSpace::HdrPq;
+        else opts.color_space = openeditroom::ExportColorSpace::Sdr709;
     }
     if (opts_obj.Has("width") && opts_obj.Get("width").IsNumber())  opts.width = opts_obj.Get("width").As<Napi::Number>().Uint32Value();
     if (opts_obj.Has("height") && opts_obj.Get("height").IsNumber()) opts.height = opts_obj.Get("height").As<Napi::Number>().Uint32Value();
@@ -1169,6 +1183,86 @@ Napi::Value RunProjectHealthCheckNative(const Napi::CallbackInfo& info) {
     return out;
 }
 
+Napi::Value TranscribeMediaNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Object out = Napi::Object::New(env);
+    if (info.Length() < 1 || !info[0].IsString()) {
+        out.Set("ok", false);
+        out.Set("error", "Expected (roomJson, optsJson?)");
+        return out;
+    }
+    try {
+        auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        nlohmann::json opts_j = nlohmann::json::object();
+        if (info.Length() >= 2 && info[1].IsString()) {
+            try { opts_j = nlohmann::json::parse(info[1].As<Napi::String>().Utf8Value()); } catch (...) {}
+        }
+        std::string target_asset_id = opts_j.value("assetId", "");
+        std::string target_file;
+        if (!target_asset_id.empty()) {
+            if (const auto* a = doc.project.find_asset(target_asset_id)) {
+                target_file = a->playable_path.value_or(a->path);
+            }
+        }
+        if (target_file.empty()) {
+            for (const auto& c : doc.project.clips) {
+                if ((c.kind == openeditroom::ClipKind::Video || c.kind == openeditroom::ClipKind::Audio) && c.asset_id.has_value()) {
+                    if (const auto* a = doc.project.find_asset(*c.asset_id); a && (a->has_audio || a->kind == openeditroom::MediaKind::Audio)) {
+                        target_asset_id = a->id;
+                        target_file = a->playable_path.value_or(a->path);
+                        break;
+                    }
+                }
+            }
+        }
+        if (target_file.empty()) {
+            for (const auto& a : doc.project.assets) {
+                if (a.has_audio || a.kind == openeditroom::MediaKind::Audio) {
+                    target_asset_id = a.id;
+                    target_file = a.playable_path.value_or(a.path);
+                    break;
+                }
+            }
+        }
+        if (target_file.empty()) {
+            out.Set("ok", false);
+            out.Set("error", "No audio-bearing media asset found in project.");
+            return out;
+        }
+
+        openeditroom::AsrOptions aopts;
+        aopts.language = opts_j.value("language", "auto");
+        aopts.whisper_bin = opts_j.value("whisperBin", "");
+        aopts.model_path = opts_j.value("modelPath", "");
+        aopts.force = opts_j.value("force", false);
+        aopts.vad_fallback = opts_j.value("vadFallback", true);
+        const bool apply_caps = opts_j.value("applyToCaptions", true);
+        const int max_chars = opts_j.value("maxCharsPerLine", 36);
+        const bool replace_existing = opts_j.value("replaceExisting", true);
+
+        const auto tres = openeditroom::transcribe_media_offline(target_file, aopts);
+        int cues = 0;
+        if (tres.ok && !tres.transcript.empty() && apply_caps) {
+            cues = openeditroom::apply_transcript_to_captions(doc.project, target_asset_id, tres.transcript, max_chars, replace_existing);
+        }
+        out.Set("ok", tres.ok);
+        out.Set("status", tres.status);
+        out.Set("backend", tres.backend);
+        out.Set("note", tres.note);
+        out.Set("language", tres.transcript.language);
+        out.Set("wordCount", static_cast<uint32_t>(tres.transcript.words.size()));
+        out.Set("cueCount", cues);
+        out.Set("fullText", tres.transcript.full_text());
+        if (cues > 0) {
+            out.Set("roomJson", openeditroom::serialize_room(doc));
+        }
+    } catch (const std::exception& ex) {
+        out.Set("ok", false);
+        out.Set("error", ex.what());
+    }
+    return out;
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("getCoreInfo", Napi::Function::New(env, GetCoreInfo));
     exports.Set("initEngine", Napi::Function::New(env, InitEngine));
@@ -1212,6 +1306,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("importCaptionsFile", Napi::Function::New(env, ImportCaptionsFileNative));
     exports.Set("exportCaptionsFile", Napi::Function::New(env, ExportCaptionsFileNative));
     exports.Set("runProjectHealthCheck", Napi::Function::New(env, RunProjectHealthCheckNative));
+    exports.Set("transcribeMedia", Napi::Function::New(env, TranscribeMediaNative));
     return exports;
 }
 

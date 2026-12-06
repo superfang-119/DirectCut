@@ -5,6 +5,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -266,12 +267,24 @@ std::vector<float> native_spectral_voice_isolation(const std::vector<float>& inp
         noise_floor[b] = std::max(1e-12, static_cast<double>(v[pct_idx]) * 1.45);
     }
 
-    // Pass 2: Apply smooth Wiener + speech-band harmonic gain mask independently per stereo channel (COLA overlap-add).
+    // Pass 2: Ephraim-Malah MMSE-LSA (Decision-Directed a-priori SNR) + speech-band harmonic gain mask (COLA overlap-add).
+    auto expint_e1 = [](double v) -> double {
+        // Accurate piecewise approximation of exponential integral E1(v) for v > 0 (Abramowitz & Stegun).
+        if (v <= 1e-6) return 13.2;
+        if (v < 1.0) {
+            return -std::log(v) - 0.5772156649 + v * (0.99999193 - v * (0.24991055 - v * (0.05519968 - v * (0.00976004 - v * 0.00107857))));
+        }
+        const double num = v * (v * (v * (v + 8.5733287401) + 18.0590169730) + 8.6347608925) + 0.2677737343;
+        const double den = v * (v * (v * (v + 9.5733223454) + 25.6329561486) + 21.0996530827) + 3.9584969228;
+        return (std::exp(-v) / v) * (num / den);
+    };
+
     std::vector<double> out_l(total_frames + kN, 0.0);
     std::vector<double> out_r(total_frames + kN, 0.0);
     std::vector<double> norm(total_frames + kN, 0.0);
 
-    std::vector<double> prev_gain(kBins, 0.2);
+    std::vector<double> prev_gain(kBins, 0.25);
+    std::vector<double> prev_gamma(kBins, 1.0);
     std::vector<std::complex<double>> spec_l(kN), spec_r(kN);
     const double hz_per_bin = kMasterRate / static_cast<double>(kN);
 
@@ -293,20 +306,26 @@ std::vector<float> native_spectral_voice_isolation(const std::vector<float>& inp
             const double pr = spec_r[b].real() * spec_r[b].real() + spec_r[b].imag() * spec_r[b].imag();
             const double p_mid = 0.5 * (pl + pr);
 
-            // Speech band prior: strong attenuation of sub-90Hz rumble & >9.5kHz hiss (air recovered in Stage 6).
+            // Speech band prior: strong attenuation of sub-90Hz rumble & >8.5kHz hiss (air recovered in Stage 6).
             double band_prior = 1.0;
             if (freq < 90.0) {
-                band_prior = std::clamp((freq / 90.0) * 0.25, 0.02, 0.25);
+                band_prior = std::clamp((freq / 90.0) * 0.22, 0.02, 0.22);
             } else if (freq > 8500.0) {
-                band_prior = std::clamp(1.0 - (freq - 8500.0) / 5000.0, 0.05, 1.0);
+                band_prior = std::clamp(1.0 - (freq - 8500.0) / 4800.0, 0.04, 1.0);
             }
 
-            // A-posteriori SNR -> over-subtracted Wiener gain.
-            const double snr = p_mid / std::max(1e-12, noise_floor[b]);
-            const double xi = std::max(0.0, snr - 1.35);
-            const double raw_g = (xi / (xi + 1.0)) * band_prior;
-            const double g = std::clamp(0.65 * raw_g + 0.35 * prev_gain[b], 0.03, 1.0);
+            // Decision-Directed a-priori SNR + Ephraim-Malah MMSE-LSA gain (suppresses musical noise cleanly).
+            const double gamma = std::clamp(p_mid / std::max(1e-12, noise_floor[b]), 1e-4, 1000.0);
+            constexpr double kAlpha = 0.96;
+            const double xi = std::max(
+                0.005,
+                kAlpha * (prev_gain[b] * prev_gain[b] * prev_gamma[b]) + (1.0 - kAlpha) * std::max(gamma - 1.0, 0.0)
+            );
+            const double v = std::clamp((xi / (1.0 + xi)) * gamma, 1e-5, 25.0);
+            const double lsa_g = (xi / (1.0 + xi)) * std::exp(0.5 * expint_e1(v));
+            const double g = std::clamp(lsa_g * band_prior, 0.025, 1.0);
             prev_gain[b] = g;
+            prev_gamma[b] = gamma;
 
             spec_l[b] *= g;
             spec_r[b] *= g;
@@ -782,13 +801,110 @@ LoudnessResult normalize_loudness_lufs(
 // 7-Stage Voice Isolation & Studio Vocal Polish
 // ============================================================================
 
+// Optional external neural denoiser hook (DeepFilterNet3 / dpdfnet CLI via OPENEDITROOM_DEEPFILTER_EXE).
+std::optional<std::vector<float>> try_external_neural_denoise(const std::vector<float>& input_48k_stereo) {
+    const char* exe_env = std::getenv("OPENEDITROOM_DEEPFILTER_EXE");
+    if (!exe_env || !*exe_env) return std::nullopt;
+    const std::filesystem::path exe_path(exe_env);
+    std::error_code ec;
+    if (!std::filesystem::exists(exe_path, ec)) return std::nullopt;
+
+    const size_t total_frames = input_48k_stereo.size() / 2;
+    if (total_frames == 0) return std::nullopt;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path(ec) / "openeditroom_denoise";
+    std::filesystem::create_directories(tmp_dir, ec);
+    const std::string tag = std::to_string(std::hash<size_t>{}(total_frames ^ reinterpret_cast<uintptr_t>(input_48k_stereo.data())));
+    const auto in_wav = tmp_dir / ("in_" + tag + ".wav");
+    const auto out_dir = tmp_dir / ("out_" + tag);
+    std::filesystem::create_directories(out_dir, ec);
+    const auto out_wav = out_dir / ("in_" + tag + ".wav");
+
+    // Write 48kHz 16-bit stereo WAV
+    {
+        const uint32_t data_bytes = static_cast<uint32_t>(total_frames * 4u);
+        const uint32_t riff_size = 36u + data_bytes;
+        const uint32_t sr = 48000u, byte_rate = 192000u, fmt_sz = 16u;
+        const uint16_t pcm_fmt = 1u, ch = 2u, align = 4u, bits = 16u;
+        std::ofstream ofs(in_wav, std::ios::binary | std::ios::trunc);
+        if (!ofs) return std::nullopt;
+        ofs.write("RIFF", 4); ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+        ofs.write("WAVE", 4); ofs.write("fmt ", 4);
+        ofs.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+        ofs.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+        ofs.write(reinterpret_cast<const char*>(&ch), 2);
+        ofs.write(reinterpret_cast<const char*>(&sr), 4);
+        ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+        ofs.write(reinterpret_cast<const char*>(&align), 2);
+        ofs.write(reinterpret_cast<const char*>(&bits), 2);
+        ofs.write("data", 4); ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+        std::vector<int16_t> s16(input_48k_stereo.size());
+        for (size_t i = 0; i < input_48k_stereo.size(); ++i) {
+            s16[i] = static_cast<int16_t>(std::lround(std::clamp(static_cast<double>(input_48k_stereo[i]), -1.0, 1.0) * 32767.0));
+        }
+        ofs.write(reinterpret_cast<const char*>(s16.data()), static_cast<std::streamsize>(s16.size() * 2));
+    }
+
+    const std::string cmd = "\"" + exe_path.string() + "\" -o \"" + out_dir.string() + "\" \"" + in_wav.string() + "\"";
+    const int rc = std::system(cmd.c_str());
+    std::filesystem::remove(in_wav, ec);
+
+    std::optional<std::vector<float>> result;
+    if (rc == 0 && std::filesystem::exists(out_wav, ec)) {
+        std::ifstream ifs(out_wav, std::ios::binary);
+        if (ifs) {
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            // Scan WAV chunks to locate "data"
+            size_t pos = 12;
+            uint16_t channels = 2, bits = 16;
+            while (pos + 8 <= bytes.size()) {
+                const uint32_t csz = static_cast<uint32_t>(bytes[pos + 4]) |
+                                     (static_cast<uint32_t>(bytes[pos + 5]) << 8) |
+                                     (static_cast<uint32_t>(bytes[pos + 6]) << 16) |
+                                     (static_cast<uint32_t>(bytes[pos + 7]) << 24);
+                if (std::memcmp(&bytes[pos], "fmt ", 4) == 0 && pos + 24 <= bytes.size()) {
+                    channels = static_cast<uint16_t>(bytes[pos + 10] | (bytes[pos + 11] << 8));
+                    bits = static_cast<uint16_t>(bytes[pos + 22] | (bytes[pos + 23] << 8));
+                } else if (std::memcmp(&bytes[pos], "data", 4) == 0 && bits == 16 && (channels == 1 || channels == 2)) {
+                    const size_t data_off = pos + 8;
+                    const size_t avail = std::min<size_t>(csz, bytes.size() - data_off);
+                    const size_t n_frames = avail / (2u * channels);
+                    std::vector<float> out_pcm(total_frames * 2, 0.0f);
+                    const auto* s16 = reinterpret_cast<const int16_t*>(bytes.data() + data_off);
+                    for (size_t i = 0; i < std::min(total_frames, n_frames); ++i) {
+                        if (channels == 2) {
+                            out_pcm[i * 2] = static_cast<float>(s16[i * 2]) / 32768.0f;
+                            out_pcm[i * 2 + 1] = static_cast<float>(s16[i * 2 + 1]) / 32768.0f;
+                        } else {
+                            const float m = static_cast<float>(s16[i]) / 32768.0f;
+                            out_pcm[i * 2] = m;
+                            out_pcm[i * 2 + 1] = m;
+                        }
+                    }
+                    result = std::move(out_pcm);
+                    break;
+                }
+                pos += 8u + csz + (csz & 1u);
+            }
+        }
+    }
+    std::filesystem::remove_all(out_dir, ec);
+    return result;
+}
+
 VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& original_48k_stereo) {
     VoiceIsolationStems out;
     const size_t total_frames = original_48k_stereo.size() / 2;
     if (total_frames == 0) return out;
 
-    // Stage 1: Voice isolation (native STFT Wiener spectral separator; external DeepFilterNet3 hook reserved).
-    std::vector<float> unaligned = native_spectral_voice_isolation(original_48k_stereo);
+    // Stage 1: Voice isolation (external neural denoiser if OPENEDITROOM_DEEPFILTER_EXE is configured, else native MMSE-LSA).
+    std::vector<float> unaligned;
+    if (auto neural = try_external_neural_denoise(original_48k_stereo)) {
+        unaligned = std::move(*neural);
+        out.used_external_neural = true;
+    } else {
+        unaligned = native_spectral_voice_isolation(original_48k_stereo);
+    }
 
     // Stage 2: 2nd-difference cross-correlation latency alignment.
     const int lag = estimate_offset_frames(original_48k_stereo, unaligned);
@@ -846,6 +962,119 @@ std::vector<float> process_voice_isolation(const std::vector<float>& original_48
     if (amount_0_100 <= 0.5 || original_48k_stereo.empty()) return original_48k_stereo;
     const auto stems = build_voice_isolation_stems(original_48k_stereo);
     return mix_voice_isolation_stems(stems, amount_0_100);
+}
+
+// ============================================================================
+// Pure C++20 Stereo-Coherent WSOLA Pitch-Preserving Time-Stretcher
+// ============================================================================
+
+std::vector<float> time_stretch_wsola(
+    const std::vector<float>& interleaved_48k_stereo,
+    double speed,
+    int sample_rate
+) {
+    const double clamped_speed = std::clamp(speed, 0.25, 4.0);
+    const size_t in_frames = interleaved_48k_stereo.size() / 2;
+    if (in_frames == 0 || std::abs(clamped_speed - 1.0) < 1e-4) {
+        return interleaved_48k_stereo;
+    }
+
+    // Window ~42.7ms @ 48kHz (even, power-of-2-friendly), Hs = W/2 guarantees exact Hann COLA == 1.0.
+    const size_t W = std::max<size_t>(512, static_cast<size_t>(std::lround(sample_rate * 0.0426667)) & ~static_cast<size_t>(1));
+    const size_t Hs = W / 2;
+    const size_t delta = std::max<size_t>(128, static_cast<size_t>(std::lround(sample_rate * 0.0085)));
+    if (in_frames < W + Hs) {
+        return interleaved_48k_stereo;
+    }
+
+    const size_t out_frames = std::max<size_t>(1, static_cast<size_t>(std::lround(static_cast<double>(in_frames) / clamped_speed)));
+    std::vector<float> win(W);
+    for (size_t i = 0; i < W; ++i) {
+        win[i] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPiD * static_cast<double>(i) / static_cast<double>(W)));
+    }
+
+    std::vector<float> out((out_frames + W) * 2, 0.0f);
+    std::vector<float> weight(out_frames + W, 0.0f);
+
+    const double ha_step = static_cast<double>(Hs) * clamped_speed;
+    size_t prev_src = 0;
+
+    // Seed first frame directly at origin.
+    for (size_t i = 0; i < W && i < in_frames; ++i) {
+        const float w = win[i];
+        out[i * 2] += interleaved_48k_stereo[i * 2] * w;
+        out[i * 2 + 1] += interleaved_48k_stereo[i * 2 + 1] * w;
+        weight[i] += w;
+    }
+
+    const size_t num_hops = (out_frames + Hs - 1) / Hs;
+    const size_t max_valid_start = in_frames - W;
+
+    auto corr_score = [&](size_t nat, size_t cand, size_t stride) -> double {
+        double dot = 0.0, e_nat = 1e-12, e_cand = 1e-12;
+        for (size_t i = 0; i < Hs; i += stride) {
+            const double nl = interleaved_48k_stereo[(nat + i) * 2];
+            const double nr = interleaved_48k_stereo[(nat + i) * 2 + 1];
+            const double cl = interleaved_48k_stereo[(cand + i) * 2];
+            const double cr = interleaved_48k_stereo[(cand + i) * 2 + 1];
+            dot += nl * cl + nr * cr;
+            e_nat += nl * nl + nr * nr;
+            e_cand += cl * cl + cr * cr;
+        }
+        return dot / std::sqrt(e_nat * e_cand);
+    };
+
+    for (size_t k = 1; k <= num_hops; ++k) {
+        const size_t out_pos = k * Hs;
+        if (out_pos >= out_frames) break;
+
+        const size_t target = std::min(max_valid_start, static_cast<size_t>(std::lround(static_cast<double>(k) * ha_step)));
+        const size_t natural_pos = std::min(max_valid_start, prev_src + Hs);
+
+        const size_t lo = (target > delta) ? (target - delta) : 0;
+        const size_t hi = std::min(max_valid_start, target + delta);
+
+        size_t best_src = target;
+        if (hi > lo && natural_pos + Hs <= in_frames) {
+            // Coarse-to-fine stereo-coherent normalized cross-correlation search.
+            double best_s = -2.0;
+            size_t coarse_best = target;
+            for (size_t cand = lo; cand <= hi; cand += 4) {
+                const double sc = corr_score(natural_pos, cand, 4);
+                if (sc > best_s) {
+                    best_s = sc;
+                    coarse_best = cand;
+                }
+            }
+            const size_t rlo = (coarse_best > lo + 4) ? (coarse_best - 4) : lo;
+            const size_t rhi = std::min(hi, coarse_best + 4);
+            best_s = -2.0;
+            best_src = coarse_best;
+            for (size_t cand = rlo; cand <= rhi; ++cand) {
+                const double sc = corr_score(natural_pos, cand, 2);
+                if (sc > best_s) {
+                    best_s = sc;
+                    best_src = cand;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < W; ++i) {
+            const float w = win[i];
+            out[(out_pos + i) * 2] += interleaved_48k_stereo[(best_src + i) * 2] * w;
+            out[(out_pos + i) * 2 + 1] += interleaved_48k_stereo[(best_src + i) * 2 + 1] * w;
+            weight[out_pos + i] += w;
+        }
+        prev_src = best_src;
+    }
+
+    std::vector<float> res(out_frames * 2, 0.0f);
+    for (size_t i = 0; i < out_frames; ++i) {
+        const float inv = (weight[i] > 1e-4f) ? (1.0f / weight[i]) : 1.0f;
+        res[i * 2] = std::clamp(out[i * 2] * inv, -1.0f, 1.0f);
+        res[i * 2 + 1] = std::clamp(out[i * 2 + 1] * inv, -1.0f, 1.0f);
+    }
+    return res;
 }
 
 } // namespace openeditroom

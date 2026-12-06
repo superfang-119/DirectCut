@@ -397,6 +397,9 @@ nlohmann::json clip_to_json(const Clip& c) {
     if (c.voice_isolation.has_value()) {
         j["voiceIsolation"] = {{"on", c.voice_isolation->on}, {"amount", c.voice_isolation->amount}};
     }
+    if (!c.preserve_pitch) {
+        j["preservePitch"] = false;
+    }
     merge_extra(j, c.extra_fields);
     return j;
 }
@@ -411,6 +414,7 @@ Clip clip_from_json(const nlohmann::json& j) {
     c.duration = j.value("duration", 0.0);
     c.source_start = j.value("sourceStart", 0.0);
     c.speed = j.value("speed", 1.0);
+    c.preserve_pitch = j.value("preservePitch", true);
     c.fade_in = j.value("fadeIn", 0.0);
     c.fade_out = j.value("fadeOut", 0.0);
     if (j.contains("fadeInCurve") && j["fadeInCurve"].is_string())   c.fade_in_curve = parse_fade_curve(j["fadeInCurve"].get<std::string>());
@@ -503,7 +507,7 @@ Clip clip_from_json(const nlohmann::json& j) {
         c.voice_isolation = VoiceIsolation{vi.value("on", true), vi.value("amount", 100.0)};
     }
     c.extra_fields = extract_unknown(j, {
-        "id", "trackID", "kind", "assetID", "start", "duration", "sourceStart", "speed",
+        "id", "trackID", "kind", "assetID", "start", "duration", "sourceStart", "speed", "preservePitch",
         "fadeIn", "fadeOut", "fadeInCurve", "fadeOutCurve", "gainDB", "linkID", "color", "text",
         "grade", "transform", "transitionIn", "freeze", "reversed", "ramp", "captioned",
         "mask", "hueSaturation", "levels", "dropShadow", "greenScreen", "voiceIsolation"

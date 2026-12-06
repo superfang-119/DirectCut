@@ -1,27 +1,21 @@
 import React, { useState } from 'react'
+import { getTranslations, type AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 import type { Project } from '../types/project'
 
 interface ExportModalProps {
   project: Project
   projectName: string
+  language: AppLanguage
   onClose: () => void
 }
 
 type ExportShape = 'original' | 'vertical' | 'square' | 'portrait'
+type ExportFormatUI = 'mp4' | 'mov' | 'wav' | 'fcpxml' | 'srt' | 'vtt'
+type ExportCodecUI = 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
+type ExportColorSpaceUI = 'sdr' | 'hlg' | 'pq'
 
-const HEIGHT_PRESETS = [
-  { label: 'Source', h: 0 },
-  { label: '4K (2160p)', h: 2160 },
-  { label: '1080p', h: 1080 },
-  { label: '720p', h: 720 }
-]
-
-const LOUDNESS_PRESETS = [
-  { label: 'Off (Original mix)', lufs: null as number | null },
-  { label: 'YouTube / Bilibili (-14 LUFS · -1 dBTP)', lufs: -14 },
-  { label: 'Apple Podcasts (-16 LUFS · -1 dBTP)', lufs: -16 },
-  { label: 'Broadcast EBU R128 (-23 LUFS · -1 dBTP)', lufs: -23 }
-]
+const HEIGHT_VALUES = [0, 2160, 1080, 720] as const
 
 function computeDimensions(project: Project, shape: ExportShape, heightPreset: number): { w: number; h: number } {
   const baseH = heightPreset > 0 ? heightPreset : project.height
@@ -42,22 +36,51 @@ function computeDimensions(project: Project, shape: ExportShape, heightPreset: n
   return { w: Math.max(2, Math.floor(w / 2) * 2), h: Math.max(2, Math.floor(h / 2) * 2) }
 }
 
-export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, onClose }) => {
-  const [format, setFormat] = useState<'mp4' | 'wav' | 'fcpxml' | 'srt' | 'vtt'>('mp4')
-  const [codec, setCodec] = useState<'h264' | 'hevc'>('h264')
+export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, language, onClose }) => {
+  const tr = getTranslations(language)
+  const ex = getExtraTranslations(language)
+
+  const [format, setFormat] = useState<ExportFormatUI>('mp4')
+  const [codec, setCodec] = useState<ExportCodecUI>('h264')
+  const [colorSpace, setColorSpace] = useState<ExportColorSpaceUI>('sdr')
   const [shape, setShape] = useState<ExportShape>('original')
   const [heightIdx, setHeightIdx] = useState(0)
   const [reframeX, setReframeX] = useState(0.5)
   const [reframeY, setReframeY] = useState(0.5)
   const [upscaleFsr1, setUpscaleFsr1] = useState(true)
-  const [loudnessIdx, setLoudnessIdx] = useState(1) // Default YouTube -14 LUFS
+  const [loudnessIdx, setLoudnessIdx] = useState(1) // Default -14 LUFS
   const [rangeOnly, setRangeOnly] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
 
+  const heightPresets = [
+    { label: ex.exportSource, h: HEIGHT_VALUES[0] },
+    { label: '4K (2160p)', h: HEIGHT_VALUES[1] },
+    { label: '1080p', h: HEIGHT_VALUES[2] },
+    { label: '720p', h: HEIGHT_VALUES[3] }
+  ]
+
+  const loudnessPresets = [
+    { label: ex.exportLoudOff, lufs: null as number | null },
+    { label: ex.exportLoudYt, lufs: -14 },
+    { label: ex.exportLoudPodcast, lufs: -16 },
+    { label: ex.exportLoudBroadcast, lufs: -23 }
+  ]
+
   const hasRange = project.inPoint !== undefined || project.outPoint !== undefined
-  const dims = computeDimensions(project, shape, HEIGHT_PRESETS[heightIdx].h)
+  const dims = computeDimensions(project, shape, heightPresets[heightIdx].h)
   const isReframed = shape !== 'original'
+  const isVideoContainer = format === 'mp4' || format === 'mov'
+  const supportsHdrColorSpace = format === 'mov' || codec === 'hevc10' || codec === 'hevc'
+
+  const handleFormatChange = (nextFmt: ExportFormatUI): void => {
+    setFormat(nextFmt)
+    if (nextFmt === 'mov' && codec !== 'prores422hq' && codec !== 'prores4444' && codec !== 'hevc10') {
+      setCodec('prores422hq')
+    } else if (nextFmt === 'mp4' && (codec === 'prores422hq' || codec === 'prores4444')) {
+      setCodec('h264')
+    }
+  }
 
   const handleExport = async (): Promise<void> => {
     setExporting(true)
@@ -87,17 +110,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
         return
       }
 
-      const targetLufs = LOUDNESS_PRESETS[loudnessIdx].lufs
+      const targetLufs = loudnessPresets[loudnessIdx].lufs
       setStatusMsg(
         format === 'wav'
           ? 'Mastering 48kHz 24-bit WAV via ITU-R BS.1770-4 + 4× True-Peak Limiter...'
-          : `Encoding ${dims.w}×${dims.h} via wgpu-native WGSL${upscaleFsr1 ? ' + FSR 1.0' : ''} + FFmpeg...`
+          : `Encoding ${dims.w}×${dims.h} (${codec.toUpperCase()}${supportsHdrColorSpace && colorSpace !== 'sdr' ? ` · ${colorSpace.toUpperCase()}` : ''}) via wgpu-native WGSL...`
       )
       const res = await window.openEditroom.exportProject(roomJson, {
         format,
         codec,
-        width: format === 'mp4' ? dims.w : 0,
-        height: format === 'mp4' ? dims.h : 0,
+        colorSpace: supportsHdrColorSpace ? colorSpace : 'sdr',
+        width: isVideoContainer ? dims.w : 0,
+        height: isVideoContainer ? dims.h : 0,
         rangeOnly: hasRange && rangeOnly,
         suggestedName: baseName,
         targetLufs,
@@ -130,54 +154,55 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
     >
       <div className="modal-sheet export-modal">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-          <span style={{ fontSize: 14, fontWeight: 600 }}>Export &amp; Mastering</span>
-          <button className="tool-btn" onClick={onClose} disabled={exporting}>
+          <span style={{ fontSize: 14, fontWeight: 600 }}>{ex.exportTitle}</span>
+          <button className="tool-btn" onClick={onClose} disabled={exporting} title={tr.close}>
             ✕
           </button>
         </div>
 
-        <div className="param-row" style={{ gridTemplateColumns: '104px 1fr' }}>
-          <span style={{ color: 'var(--text-dim)' }}>Format</span>
+        <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+          <span style={{ color: 'var(--text-dim)' }}>{ex.exportFormat}</span>
           <select
             className="search-box"
             style={{ margin: 0 }}
             value={format}
-            onChange={(e) => setFormat(e.target.value as 'mp4' | 'wav' | 'fcpxml' | 'srt' | 'vtt')}
+            onChange={(e) => handleFormatChange(e.target.value as ExportFormatUI)}
           >
-            <option value="mp4">MP4 Video (NVENC / QSV / AMF + AAC)</option>
-            <option value="wav">WAV Audio (48kHz 24-bit Stereo PCM)</option>
-            <option value="fcpxml">FCPXML 1.10 (Final Cut Pro / DaVinci Resolve)</option>
-            <option value="srt">SRT Subtitles (.srt)</option>
-            <option value="vtt">WebVTT Subtitles (.vtt)</option>
+            <option value="mp4">{ex.exportFmtMp4}</option>
+            <option value="mov">{ex.exportFmtMov}</option>
+            <option value="wav">{ex.exportFmtWav}</option>
+            <option value="fcpxml">{ex.exportFmtFcpxml}</option>
+            <option value="srt">{ex.exportFmtSrt}</option>
+            <option value="vtt">{ex.exportFmtVtt}</option>
           </select>
         </div>
 
-        {format === 'mp4' && (
+        {isVideoContainer && (
           <>
-            <div className="param-row" style={{ gridTemplateColumns: '104px 1fr' }}>
-              <span style={{ color: 'var(--text-dim)' }}>Shape</span>
+            <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.exportShape}</span>
               <select
                 className="search-box"
                 style={{ margin: 0 }}
                 value={shape}
                 onChange={(e) => setShape(e.target.value as ExportShape)}
               >
-                <option value="original">Original ({project.width}×{project.height})</option>
-                <option value="vertical">Vertical 9:16 (Shorts / Reels / Douyin)</option>
-                <option value="square">Square 1:1</option>
-                <option value="portrait">Portrait 4:5 (X / Instagram)</option>
+                <option value="original">{ex.exportShapeOriginal} ({project.width}×{project.height})</option>
+                <option value="vertical">{ex.exportShapeVertical}</option>
+                <option value="square">{ex.exportShapeSquare}</option>
+                <option value="portrait">{ex.exportShapePortrait}</option>
               </select>
             </div>
 
-            <div className="param-row" style={{ gridTemplateColumns: '104px 1fr' }}>
-              <span style={{ color: 'var(--text-dim)' }}>Resolution</span>
+            <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.exportResolution}</span>
               <select
                 className="search-box"
                 style={{ margin: 0 }}
                 value={heightIdx}
                 onChange={(e) => setHeightIdx(Number(e.target.value))}
               >
-                {HEIGHT_PRESETS.map((p, i) => {
+                {heightPresets.map((p, i) => {
                   const d = computeDimensions(project, shape, p.h)
                   return (
                     <option key={p.label} value={i}>
@@ -188,28 +213,55 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
               </select>
             </div>
 
-            <div className="param-row" style={{ gridTemplateColumns: '104px 1fr' }}>
-              <span style={{ color: 'var(--text-dim)' }}>Codec</span>
+            <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.exportCodec}</span>
               <select
                 className="search-box"
                 style={{ margin: 0 }}
                 value={codec}
-                onChange={(e) => setCodec(e.target.value as 'h264' | 'hevc')}
+                onChange={(e) => setCodec(e.target.value as ExportCodecUI)}
               >
-                <option value="h264">H.264 (Maximum compatibility)</option>
-                <option value="hevc">HEVC / H.265 (Smaller file size)</option>
+                {format === 'mov' ? (
+                  <>
+                    <option value="prores422hq">{ex.exportCodecProRes422HQ}</option>
+                    <option value="prores4444">{ex.exportCodecProRes4444}</option>
+                    <option value="hevc10">{ex.exportCodecHevc10}</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="h264">{ex.exportCodecH264}</option>
+                    <option value="hevc">{ex.exportCodecHevc}</option>
+                    <option value="hevc10">{ex.exportCodecHevc10}</option>
+                  </>
+                )}
               </select>
             </div>
 
+            {supportsHdrColorSpace && (
+              <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+                <span style={{ color: 'var(--text-dim)' }}>{ex.exportColorSpace}</span>
+                <select
+                  className="search-box"
+                  style={{ margin: 0 }}
+                  value={colorSpace}
+                  onChange={(e) => setColorSpace(e.target.value as ExportColorSpaceUI)}
+                >
+                  <option value="sdr">{ex.exportCsSdr}</option>
+                  <option value="hlg">{ex.exportCsHlg}</option>
+                  <option value="pq">{ex.exportCsPq}</option>
+                </select>
+              </div>
+            )}
+
             {isReframed && (
               <>
-                <div className="param-row" style={{ gridTemplateColumns: '104px 1fr 44px' }}>
-                  <span style={{ color: 'var(--text-dim)' }}>Reframe X</span>
+                <div className="param-row" style={{ gridTemplateColumns: '108px 1fr 44px' }}>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.exportReframeX}</span>
                   <input type="range" min={0} max={1} step={0.01} value={reframeX} onChange={(e) => setReframeX(Number(e.target.value))} />
                   <span className="param-val mono">{Math.round(reframeX * 100)}%</span>
                 </div>
-                <div className="param-row" style={{ gridTemplateColumns: '104px 1fr 44px' }}>
-                  <span style={{ color: 'var(--text-dim)' }}>Reframe Y</span>
+                <div className="param-row" style={{ gridTemplateColumns: '108px 1fr 44px' }}>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.exportReframeY}</span>
                   <input type="range" min={0} max={1} step={0.01} value={reframeY} onChange={(e) => setReframeY(Number(e.target.value))} />
                   <span className="param-val mono">{Math.round(reframeY * 100)}%</span>
                 </div>
@@ -218,21 +270,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
               <input type="checkbox" checked={upscaleFsr1} onChange={(e) => setUpscaleFsr1(e.target.checked)} />
-              <span>AMD FidelityFX FSR 1.0 GPU upscale (EASU + RCAS) when enlarging</span>
+              <span>{ex.exportFsr1}</span>
             </label>
           </>
         )}
 
         {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && (
-          <div className="param-row" style={{ gridTemplateColumns: '104px 1fr' }}>
-            <span style={{ color: 'var(--text-dim)' }}>Loudness</span>
+          <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+            <span style={{ color: 'var(--text-dim)' }}>{ex.exportLoudness}</span>
             <select
               className="search-box"
               style={{ margin: 0 }}
               value={loudnessIdx}
               onChange={(e) => setLoudnessIdx(Number(e.target.value))}
             >
-              {LOUDNESS_PRESETS.map((p, i) => (
+              {loudnessPresets.map((p, i) => (
                 <option key={p.label} value={i}>
                   {p.label}
                 </option>
@@ -244,7 +296,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
         {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && hasRange && (
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
             <input type="checkbox" checked={rangeOnly} onChange={(e) => setRangeOnly(e.target.checked)} />
-            <span>Export In / Out range only</span>
+            <span>{ex.exportRangeOnly}</span>
           </label>
         )}
 
@@ -267,18 +319,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
           <button className="pill-btn" onClick={onClose} disabled={exporting}>
-            Close
+            {tr.close}
           </button>
           <button className="pill-btn prominent" onClick={handleExport} disabled={exporting}>
             {exporting
-              ? 'Exporting…'
+              ? ex.exporting
               : format === 'fcpxml'
-                ? 'Export FCPXML…'
+                ? 'FCPXML…'
                 : format === 'srt'
-                  ? 'Export SRT…'
+                  ? 'SRT…'
                   : format === 'vtt'
-                    ? 'Export VTT…'
-                    : 'Export…'}
+                    ? 'VTT…'
+                    : ex.exportAction}
           </button>
         </div>
       </div>

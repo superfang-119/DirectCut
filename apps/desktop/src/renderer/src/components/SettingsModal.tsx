@@ -1,9 +1,10 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   getTranslations,
   LANGUAGE_OPTIONS,
   type AppLanguage
 } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 
 export type ThemePreference = 'dark' | 'grey' | 'amber' | 'light' | 'system'
 
@@ -37,6 +38,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose
 }) => {
   const tr = getTranslations(language)
+  const ex = getExtraTranslations(language)
+  const [whisperBin, setWhisperBin] = useState('')
+  const [whisperModel, setWhisperModel] = useState('')
+
+  useEffect(() => {
+    void window.openEditroom?.getAppPrefs?.().then((prefs) => {
+      if (!prefs) return
+      if (typeof prefs.whisperBin === 'string') setWhisperBin(prefs.whisperBin)
+      if (typeof prefs.whisperModel === 'string') setWhisperModel(prefs.whisperModel)
+    })
+  }, [])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -56,6 +68,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'light', label: tr.themeLight },
     { id: 'system', label: `${tr.themeSystem} (${resolvedTheme})` }
   ]
+
+  const saveWhisperPrefs = (bin: string, model: string): void => {
+    void window.openEditroom?.setAppPrefs?.({ whisperBin: bin, whisperModel: model })
+  }
+
+  const handleBrowse = async (kind: 'whisperBin' | 'whisperModel'): Promise<void> => {
+    const picked = await window.openEditroom?.pickSettingsFile?.(kind)
+    if (!picked) return
+    if (kind === 'whisperBin') {
+      setWhisperBin(picked)
+      saveWhisperPrefs(picked, whisperModel)
+    } else {
+      setWhisperModel(picked)
+      saveWhisperPrefs(whisperBin, picked)
+    }
+  }
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -113,6 +141,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {item.label}
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="settings-section">
+          <div className="section-label">{ex.settingsAsrSection}</div>
+          <div className="settings-hint">{ex.settingsAsrHint}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ width: 130, fontSize: 11, color: 'var(--text-dim)', flexShrink: 0 }}>
+                {ex.settingsWhisperBin}
+              </span>
+              <input
+                type="text"
+                className="inspector-input mono"
+                style={{ flex: 1, minWidth: 0, fontSize: 11 }}
+                value={whisperBin}
+                placeholder={ex.autoDetectPlaceholder}
+                onChange={(e) => setWhisperBin(e.target.value)}
+                onBlur={() => saveWhisperPrefs(whisperBin, whisperModel)}
+              />
+              <button type="button" className="tool-btn" onClick={() => void handleBrowse('whisperBin')}>
+                {ex.browse}
+              </button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ width: 130, fontSize: 11, color: 'var(--text-dim)', flexShrink: 0 }}>
+                {ex.settingsWhisperModel}
+              </span>
+              <input
+                type="text"
+                className="inspector-input mono"
+                style={{ flex: 1, minWidth: 0, fontSize: 11 }}
+                value={whisperModel}
+                placeholder="ggml-base.bin / ggml-large-v3-turbo.bin"
+                onChange={(e) => setWhisperModel(e.target.value)}
+                onBlur={() => saveWhisperPrefs(whisperBin, whisperModel)}
+              />
+              <button type="button" className="tool-btn" onClick={() => void handleBrowse('whisperModel')}>
+                {ex.browse}
+              </button>
+            </div>
           </div>
         </div>
 

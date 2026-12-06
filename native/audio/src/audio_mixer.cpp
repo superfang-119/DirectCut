@@ -97,6 +97,10 @@ void AudioMixerCore::register_pcm_asset(const std::string& asset_id, std::vector
     std::lock_guard<std::mutex> lk(mu_);
     pcm_cache_[asset_id] = std::make_shared<std::vector<float>>(std::move(interleaved_48k_stereo));
     voice_stems_cache_.erase(asset_id);
+    for (auto it = stretched_cache_.begin(); it != stretched_cache_.end(); ) {
+        if (it->first.rfind(asset_id + "|", 0) == 0) it = stretched_cache_.erase(it);
+        else ++it;
+    }
     activity_cache_.clear();
 }
 
@@ -104,6 +108,7 @@ void AudioMixerCore::clear_assets() {
     std::lock_guard<std::mutex> lk(mu_);
     pcm_cache_.clear();
     voice_stems_cache_.clear();
+    stretched_cache_.clear();
     activity_cache_.clear();
 }
 
@@ -187,6 +192,28 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
             vi_bg_gain = static_cast<float>(1.0 - std::clamp(mc.clip.voice_isolation->amount / 100.0, 0.0, 1.0));
         }
 
+        // Pitch-preserving WSOLA cache for constant non-1x speeds when preserve_pitch is enabled.
+        const double clip_speed = std::clamp(mc.clip.speed, 0.25, 4.0);
+        const bool use_wsola = mc.clip.preserve_pitch && !mc.clip.ramp.has_value() && std::abs(clip_speed - 1.0) > 0.01;
+        std::shared_ptr<std::vector<float>> wsola_pcm;
+        if (use_wsola) {
+            const int sp_key = static_cast<int>(std::lround(clip_speed * 1000.0));
+            const int vi_key = vi_on ? static_cast<int>(std::lround(mc.clip.voice_isolation->amount)) : -1;
+            const std::string skey = *mc.clip.asset_id + "|" + std::to_string(sp_key) + "|" + std::to_string(vi_key);
+            auto sit = stretched_cache_.find(skey);
+            if (sit == stretched_cache_.end()) {
+                std::vector<float> src_for_stretch;
+                if (vi_stems && vi_stems->voice.size() == pcm.size() && vi_stems->rest.size() == pcm.size()) {
+                    src_for_stretch = mix_voice_isolation_stems(*vi_stems, mc.clip.voice_isolation->amount);
+                }
+                const auto& base_buf = src_for_stretch.empty() ? pcm : src_for_stretch;
+                wsola_pcm = std::make_shared<std::vector<float>>(time_stretch_wsola(base_buf, clip_speed, static_cast<int>(kSampleRate)));
+                stretched_cache_[skey] = wsola_pcm;
+            } else {
+                wsola_pcm = sit->second;
+            }
+        }
+
         const double base_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
         if (base_gain <= 0.0) continue;
 
@@ -233,22 +260,32 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
             }
 
             const double src_sec = mc.clip.source_time_at(t);
-            const double src_pos = src_sec * kSampleRate;
-            if (src_pos < 0.0 || src_pos >= static_cast<double>(total_src_frames - 1)) continue;
-
-            const size_t s0 = static_cast<size_t>(src_pos);
-            const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
             float l = 0.0f, r = 0.0f;
-            if (vi_stems && vi_stems->voice.size() == pcm.size() && vi_stems->rest.size() == pcm.size()) {
-                const float l0 = vi_stems->voice[s0 * 2] + vi_stems->rest[s0 * 2] * vi_bg_gain;
-                const float l1 = vi_stems->voice[(s0 + 1) * 2] + vi_stems->rest[(s0 + 1) * 2] * vi_bg_gain;
-                const float r0 = vi_stems->voice[s0 * 2 + 1] + vi_stems->rest[s0 * 2 + 1] * vi_bg_gain;
-                const float r1 = vi_stems->voice[(s0 + 1) * 2 + 1] + vi_stems->rest[(s0 + 1) * 2 + 1] * vi_bg_gain;
-                l = l0 * (1.0f - frac) + l1 * frac;
-                r = r0 * (1.0f - frac) + r1 * frac;
+            if (wsola_pcm && wsola_pcm->size() >= 4) {
+                const size_t w_frames = wsola_pcm->size() / 2;
+                const double w_pos = (src_sec / clip_speed) * kSampleRate;
+                if (w_pos < 0.0 || w_pos >= static_cast<double>(w_frames - 1)) continue;
+                const size_t w0 = static_cast<size_t>(w_pos);
+                const float frac = static_cast<float>(w_pos - static_cast<double>(w0));
+                const auto& wb = *wsola_pcm;
+                l = wb[w0 * 2] * (1.0f - frac) + wb[(w0 + 1) * 2] * frac;
+                r = wb[w0 * 2 + 1] * (1.0f - frac) + wb[(w0 + 1) * 2 + 1] * frac;
             } else {
-                l = pcm[s0 * 2] * (1.0f - frac) + pcm[(s0 + 1) * 2] * frac;
-                r = pcm[s0 * 2 + 1] * (1.0f - frac) + pcm[(s0 + 1) * 2 + 1] * frac;
+                const double src_pos = src_sec * kSampleRate;
+                if (src_pos < 0.0 || src_pos >= static_cast<double>(total_src_frames - 1)) continue;
+                const size_t s0 = static_cast<size_t>(src_pos);
+                const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
+                if (vi_stems && vi_stems->voice.size() == pcm.size() && vi_stems->rest.size() == pcm.size()) {
+                    const float l0 = vi_stems->voice[s0 * 2] + vi_stems->rest[s0 * 2] * vi_bg_gain;
+                    const float l1 = vi_stems->voice[(s0 + 1) * 2] + vi_stems->rest[(s0 + 1) * 2] * vi_bg_gain;
+                    const float r0 = vi_stems->voice[s0 * 2 + 1] + vi_stems->rest[s0 * 2 + 1] * vi_bg_gain;
+                    const float r1 = vi_stems->voice[(s0 + 1) * 2 + 1] + vi_stems->rest[(s0 + 1) * 2 + 1] * vi_bg_gain;
+                    l = l0 * (1.0f - frac) + l1 * frac;
+                    r = r0 * (1.0f - frac) + r1 * frac;
+                } else {
+                    l = pcm[s0 * 2] * (1.0f - frac) + pcm[(s0 + 1) * 2] * frac;
+                    r = pcm[s0 * 2 + 1] * (1.0f - frac) + pcm[(s0 + 1) * 2 + 1] * frac;
+                }
             }
 
             out_interleaved[i * 2]     += static_cast<float>(l * g);

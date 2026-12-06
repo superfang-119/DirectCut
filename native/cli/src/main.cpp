@@ -1108,14 +1108,14 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
-    // 2. Real JSON-RPC initialize + tools/list == 62 full-software tools
+    // 2. Real JSON-RPC initialize + tools/list == 64 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.1.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.2.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1127,7 +1127,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_62", tool_count == 62, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_64", tool_count == 64, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1303,8 +1303,8 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 62 &&
-          ws_j.value("version", "") == "1.1.0");
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 64 &&
+          ws_j.value("version", "") == "1.2.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1961,7 +1961,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.1.0" && ws_j.value("tool_count", 0) == 62 &&
+              ws_j.value("version", "") == "1.2.0" && ws_j.value("tool_count", 0) == 64 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -2666,6 +2666,314 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_v1_2_pro_parity_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v12_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    // Helper: estimate dominant frequency via coarse-to-fine Goertzel/DFT scan on stereo PCM left channel.
+    auto estimate_peak_freq = [](const std::vector<float>& stereo, int sr, double min_hz, double max_hz, double step_hz) -> double {
+        const size_t n_frames = stereo.size() / 2;
+        if (n_frames < 2048) return 0.0;
+        const size_t start = n_frames / 4;
+        const size_t win = std::min<size_t>(8192, n_frames - start);
+        double best_hz = 0.0;
+        double best_mag = -1.0;
+        for (double hz = min_hz; hz <= max_hz; hz += step_hz) {
+            double re = 0.0, im = 0.0;
+            const double w = 2.0 * kPi * hz / static_cast<double>(sr);
+            for (size_t i = 0; i < win; ++i) {
+                const double hann = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(win - 1)));
+                const double x = static_cast<double>(stereo[(start + i) * 2]) * hann;
+                re += x * std::cos(w * static_cast<double>(i));
+                im -= x * std::sin(w * static_cast<double>(i));
+            }
+            const double mag = re * re + im * im;
+            if (mag > best_mag) { best_mag = mag; best_hz = hz; }
+        }
+        return best_hz;
+    };
+
+    // ---- 1. Pure C++20 WSOLA Pitch-Preserving Time-Stretch (440Hz @ 1.5x & 0.75x + Mixer integration) ----
+    {
+        constexpr int kSR = 48000;
+        const size_t frames = static_cast<size_t>(kSR) * 2u; // 2.0s 440Hz sine
+        std::vector<float> sine440(frames * 2u, 0.0f);
+        for (size_t i = 0; i < frames; ++i) {
+            const float s = 0.5f * static_cast<float>(std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / kSR));
+            sine440[i * 2u] = s;
+            sine440[i * 2u + 1u] = s;
+        }
+        const auto fast = time_stretch_wsola(sine440, 1.5, kSR);
+        const auto slow = time_stretch_wsola(sine440, 0.75, kSR);
+        const double fast_hz = estimate_peak_freq(fast, kSR, 250.0, 750.0, 2.0);
+        const double slow_hz = estimate_peak_freq(slow, kSR, 250.0, 750.0, 2.0);
+        const size_t fast_frames = fast.size() / 2;
+        const size_t slow_frames = slow.size() / 2;
+
+        // Also test AudioMixerCore preserve_pitch=true vs false at 1.5x
+        Project mp = Project::make_default();
+        Clip c_on; c_on.id = "W-ON"; c_on.track_id = mp.audio_tracks[0].id; c_on.kind = ClipKind::Audio;
+        c_on.asset_id = "SINE440"; c_on.start = 0.0; c_on.duration = 1.0; c_on.speed = 1.5; c_on.preserve_pitch = true;
+        mp.clips = {c_on};
+        AudioMixerCore mix_on;
+        mix_on.register_pcm_asset("SINE440", sine440);
+        mix_on.set_project(mp);
+        std::vector<float> mix_buf_on(static_cast<size_t>(kSR) * 2u, 0.0f);
+        mix_on.render_block(0, mix_buf_on.data(), kSR);
+        const double mix_on_hz = estimate_peak_freq(mix_buf_on, kSR, 250.0, 750.0, 2.0);
+
+        mp.clips[0].preserve_pitch = false;
+        AudioMixerCore mix_off;
+        mix_off.register_pcm_asset("SINE440", sine440);
+        mix_off.set_project(mp);
+        std::vector<float> mix_buf_off(static_cast<size_t>(kSR) * 2u, 0.0f);
+        mix_off.render_block(0, mix_buf_off.data(), kSR);
+        const double mix_off_hz = estimate_peak_freq(mix_buf_off, kSR, 250.0, 750.0, 2.0);
+
+        // Verify preservePitch JSON roundtrip
+        SavedDocument sd; sd.version = 1; sd.project = mp;
+        const std::string jstr = serialize_room(sd);
+        const SavedDocument rt = parse_room(jstr);
+        const bool json_rt_ok = (jstr.find("\"preservePitch\"") != std::string::npos) &&
+                                (!rt.project.clips.empty() && rt.project.clips[0].preserve_pitch == false);
+
+        check("AUDIO_V1_2.wsola_pitch_preserved_440hz",
+              std::abs(static_cast<double>(fast_frames) - static_cast<double>(frames) / 1.5) < 64.0 &&
+              std::abs(static_cast<double>(slow_frames) - static_cast<double>(frames) / 0.75) < 64.0 &&
+              std::abs(fast_hz - 440.0) <= 10.0 &&
+              std::abs(slow_hz - 440.0) <= 10.0 &&
+              std::abs(mix_on_hz - 440.0) <= 10.0 &&
+              std::abs(mix_off_hz - 660.0) <= 12.0 &&
+              json_rt_ok,
+              "1.5x=" + std::to_string(fast_hz) + "Hz 0.75x=" + std::to_string(slow_hz) +
+              "Hz mix_on=" + std::to_string(mix_on_hz) + "Hz mix_off=" + std::to_string(mix_off_hz) + "Hz");
+    }
+
+    // ---- 2. Ephraim-Malah MMSE-LSA Voice Isolation SNR Improvement ----
+    {
+        constexpr int kSR = 48000;
+        const size_t frames = static_cast<size_t>(kSR) * 3u;
+        std::vector<float> noisy(frames * 2u, 0.0f);
+        std::mt19937 rng(20261206u);
+        std::uniform_real_distribution<float> dist(-0.08f, 0.08f);
+        for (size_t i = 0; i < frames; ++i) {
+            const double t = static_cast<double>(i) / kSR;
+            const float n = dist(rng);
+            float voice = 0.0f;
+            if (t >= 1.0 && t < 2.2) {
+                voice = 0.35f * static_cast<float>(std::sin(2.0 * kPi * 260.0 * t) + 0.5 * std::sin(2.0 * kPi * 520.0 * t));
+            }
+            noisy[i * 2u] = voice + n;
+            noisy[i * 2u + 1u] = voice + n;
+        }
+        const auto cleaned = process_voice_isolation(noisy, 85.0);
+        auto rms_range = [](const std::vector<float>& buf, size_t f0, size_t f1) {
+            double s = 0.0;
+            for (size_t i = f0; i < f1; ++i) { const double v = buf[i * 2u]; s += v * v; }
+            return std::sqrt(s / std::max<size_t>(1, f1 - f0));
+        };
+        const double noise_before = rms_range(noisy, 4800, 40000);
+        const double noise_after = rms_range(cleaned, 4800, 40000);
+        const double voice_before = rms_range(noisy, 55000, 95000);
+        const double voice_after = rms_range(cleaned, 55000, 95000);
+        const double snr_before = voice_before / std::max(1e-6, noise_before);
+        const double snr_after = voice_after / std::max(1e-6, noise_after);
+        check("AUDIO_V1_2.mmse_lsa_voice_isolation_snr",
+              cleaned.size() == noisy.size() &&
+              noise_after < noise_before * 0.55 &&
+              snr_after > snr_before * 1.6,
+              "noise=" + std::to_string(noise_before) + "->" + std::to_string(noise_after) +
+              " snr=" + std::to_string(snr_before) + "->" + std::to_string(snr_after));
+    }
+
+    // ---- 3. Offline ASR Pipeline (16kHz WAV + VAD speech slots + sidecar .srt + apply_transcript_to_captions) ----
+    {
+        constexpr int kSR = 48000;
+        const fs::path speech_wav = tmp_dir / "asr_demo.wav";
+        std::vector<float> wav_pcm(static_cast<size_t>(kSR) * 4u * 2u, 0.0f);
+        for (size_t i = 0; i < static_cast<size_t>(kSR) * 4u; ++i) {
+            const double t = static_cast<double>(i) / kSR;
+            if ((t >= 0.3 && t < 1.3) || (t >= 2.1 && t < 3.4)) {
+                const float s = 0.4f * static_cast<float>(std::sin(2.0 * kPi * 330.0 * t));
+                wav_pcm[i * 2u] = s;
+                wav_pcm[i * 2u + 1u] = s;
+            }
+        }
+        write_pcm_stereo_wav_16bit(speech_wav, wav_pcm, static_cast<uint32_t>(kSR));
+
+        const fs::path out_16k = tmp_dir / "asr_16k.wav";
+        const bool wav16_ok = write_pcm_16k_mono_wav(path_to_generic_utf8(speech_wav), path_to_generic_utf8(out_16k)) &&
+                              fs::exists(out_16k) && fs::file_size(out_16k) > 100000;
+
+        // Run with nonexistent whisper binary to exercise pure C++ VAD fallback deterministically
+        AsrOptions vad_opts;
+        vad_opts.whisper_bin = "__nonexistent_whisper_cli__";
+        vad_opts.force = true;
+        vad_opts.vad_fallback = true;
+        const auto vad_res = transcribe_media_offline(path_to_generic_utf8(speech_wav), vad_opts);
+
+        // Now write a sidecar .srt alongside a second copy to verify sidecar transcription + caption mapping
+        const fs::path sidecar_wav = tmp_dir / "asr_sidecar.wav";
+        fs::copy_file(speech_wav, sidecar_wav, fs::copy_options::overwrite_existing, ec);
+        const fs::path sidecar_srt = tmp_dir / "asr_sidecar.srt";
+        {
+            std::ofstream ofs(sidecar_srt, std::ios::binary | std::ios::trunc);
+            ofs << "1\n00:00:00,300 --> 00:00:01,300\nHello OpenEditroom\n\n"
+                << "2\n00:00:02,100 --> 00:00:03,400\nProRes and WSOLA ready\n";
+        }
+        AsrOptions sc_opts;
+        sc_opts.force = true;
+        const auto sc_res = transcribe_media_offline(path_to_generic_utf8(sidecar_wav), sc_opts);
+
+        Project tp = Project::make_default();
+        MediaAsset ta; ta.id = "ASR-A1"; ta.name = "asr_sidecar.wav"; ta.path = path_to_generic_utf8(sidecar_wav);
+        ta.kind = MediaKind::Audio; ta.duration = 4.0; ta.has_audio = true;
+        tp.assets.push_back(ta);
+        Clip tc; tc.id = "ASR-C1"; tc.track_id = tp.audio_tracks[0].id; tc.kind = ClipKind::Audio;
+        tc.asset_id = ta.id; tc.start = 1.0; tc.duration = 4.0; tc.source_start = 0.0;
+        tp.clips.push_back(tc);
+        const int cues = apply_transcript_to_captions(tp, ta.id, sc_res.transcript, 36, true);
+
+        check("ASR_V1_2.wav16k_sidecar_and_vad_auto_captions",
+              wav16_ok &&
+              vad_res.ok && vad_res.backend == "vad_segments" && vad_res.transcript.words.size() == 2 &&
+              sc_res.ok && sc_res.backend == "sidecar" && sc_res.transcript.words.size() >= 5 &&
+              cues >= 2 && tp.captions.has_value() && tp.captions->overrides.size() >= 2 &&
+              std::abs(tp.captions->overrides[0].time - 1.3) < 0.05,
+              "vad_segs=" + std::to_string(vad_res.transcript.words.size()) + " cues=" + std::to_string(cues));
+    }
+
+    // ---- 4. ProRes 422 HQ (.mov + pcm_s24le) & HEVC 10-bit HDR HLG (.mp4) Real Export ----
+    {
+        Project ep = Project::make_default();
+        ep.width = 640; ep.height = 360; ep.fps = 24.0;
+        Clip sc; sc.id = "E-SOLID"; sc.track_id = ep.video_tracks[0].id; sc.kind = ClipKind::Solid;
+        sc.color = RGBA{0.16, 0.53, 0.85, 1.0}; sc.start = 0.0; sc.duration = 0.5;
+        ep.clips.push_back(sc);
+
+        const fs::path mov_path = tmp_dir / "master_prores422hq.mov";
+        ExportOptions mov_opts;
+        mov_opts.output_path = path_to_generic_utf8(mov_path);
+        mov_opts.format = ExportFormat::Mov;
+        mov_opts.codec = ExportCodec::ProRes422HQ;
+        mov_opts.width = 640; mov_opts.height = 360; mov_opts.fps = 24.0;
+        mov_opts.include_audio = true;
+        const auto mov_res = export_project(ep, gpu, mov_opts);
+        const auto mov_probe = probe_media_file(mov_opts.output_path);
+
+        const fs::path hdr_path = tmp_dir / "master_hevc10_hlg.mp4";
+        ExportOptions hdr_opts;
+        hdr_opts.output_path = path_to_generic_utf8(hdr_path);
+        hdr_opts.format = ExportFormat::Mp4;
+        hdr_opts.codec = ExportCodec::Hevc10;
+        hdr_opts.color_space = ExportColorSpace::HdrHlg;
+        hdr_opts.width = 640; hdr_opts.height = 360; hdr_opts.fps = 24.0;
+        hdr_opts.include_audio = true;
+        const auto hdr_res = export_project(ep, gpu, hdr_opts);
+        const auto hdr_probe = probe_media_file(hdr_opts.output_path);
+
+        check("EXPORT_V1_2.prores422hq_mov_and_hevc10_hdr",
+              mov_res.ok && mov_probe.ok && mov_probe.video_codec == "prores" &&
+              mov_probe.audio_codec.find("pcm_s24") != std::string::npos &&
+              hdr_res.ok && hdr_probe.ok && hdr_probe.video_codec == "hevc",
+              "mov=" + mov_res.video_encoder_used + "(" + mov_probe.video_codec + "/" + mov_probe.audio_codec + ") " +
+              "hdr=" + hdr_res.video_encoder_used + "(" + hdr_probe.video_codec + ")" +
+              (mov_res.ok ? "" : " mov_err=" + mov_res.error) +
+              (hdr_res.ok ? "" : " hdr_err=" + hdr_res.error));
+    }
+
+    // ---- 5. MCP #63 relink_media (single-file + recursive directory scan) & Health Score Recovery ----
+    {
+        const fs::path relink_sub = tmp_dir / "recovered_media" / "day1";
+        fs::create_directories(relink_sub, ec);
+        const fs::path real_clip1 = relink_sub / "missing_a.wav";
+        const fs::path real_clip2 = relink_sub / "missing_b.wav";
+        std::vector<float> short_pcm(48000u * 2u, 0.0f);
+        for (size_t i = 0; i < 48000u; ++i) {
+            const float s = 0.25f * static_cast<float>(std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 48000.0));
+            short_pcm[i * 2u] = s; short_pcm[i * 2u + 1u] = s;
+        }
+        write_pcm_stereo_wav_16bit(real_clip1, short_pcm, 48000u);
+        write_pcm_stereo_wav_16bit(real_clip2, short_pcm, 48000u);
+
+        Project rp = Project::make_default();
+        MediaAsset m1; m1.id = "MISS-1"; m1.name = "missing_a.wav"; m1.path = "/nonexistent_dir_v12/missing_a.wav"; m1.kind = MediaKind::Audio; m1.duration = 1.0; m1.has_audio = true;
+        MediaAsset m2; m2.id = "MISS-2"; m2.name = "missing_b.wav"; m2.path = "/nonexistent_dir_v12/missing_b.wav"; m2.kind = MediaKind::Audio; m2.duration = 1.0; m2.has_audio = true;
+        rp.assets = {m1, m2};
+        Clip rc1; rc1.id = "RC-1"; rc1.track_id = rp.audio_tracks[0].id; rc1.kind = ClipKind::Audio; rc1.asset_id = "MISS-1"; rc1.start = 0.0; rc1.duration = 1.0;
+        Clip rc2; rc2.id = "RC-2"; rc2.track_id = rp.audio_tracks[0].id; rc2.kind = ClipKind::Audio; rc2.asset_id = "MISS-2"; rc2.start = 1.0; rc2.duration = 1.0;
+        rp.clips = {rc1, rc2};
+
+        DecoderPool rdec(2);
+        McpEngine reng(rdec, gpu);
+        reng.load_project(rp);
+        auto call_r = [&](const std::string& tname, const nlohmann::json& args) -> std::pair<bool, nlohmann::json> {
+            const auto r = reng.call_tool(tname, args);
+            nlohmann::json parsed;
+            if (r.contains("content") && r["content"].is_array() && !r["content"].empty()) {
+                try { parsed = nlohmann::json::parse(r["content"][0].value("text", "{}")); } catch (...) {}
+            }
+            return {!r.value("isError", true), parsed};
+        };
+
+        auto [hb_ok, hb_j] = call_r("project_health_check", nlohmann::json::object());
+        auto [rl1_ok, rl1_j] = call_r("relink_media", {{"asset_id", "MISS-1"}, {"new_path", path_to_generic_utf8(real_clip1)}});
+        auto [rl2_ok, rl2_j] = call_r("relink_media", {{"search_dir", path_to_generic_utf8(tmp_dir / "recovered_media")}});
+        auto [ha_ok, ha_j] = call_r("project_health_check", nlohmann::json::object());
+        const int err_before = hb_j.contains("summary") ? hb_j["summary"].value("errors", 0) : hb_j.value("errors", 0);
+        const int err_after = ha_j.contains("summary") ? ha_j["summary"].value("errors", -1) : ha_j.value("errors", -1);
+        check("MCP_V1_2.relink_media_file_and_dir_scan",
+              hb_ok && err_before >= 2 &&
+              rl1_ok && rl1_j.value("relinked_count", 0) == 1 &&
+              rl2_ok && rl2_j.value("relinked_count", 0) == 1 &&
+              ha_ok && err_after == 0 && ha_j.value("score", 0) > hb_j.value("score", 100),
+              "score=" + std::to_string(hb_j.value("score", 0)) + "->" + std::to_string(ha_j.value("score", 0)));
+    }
+
+    // ---- 6. MCP #64 transcribe_media, show_guides, set_speed(preserve_pitch), and Magic Fast-Paths ----
+    {
+        const fs::path speech_wav = tmp_dir / "asr_sidecar.wav";
+        DecoderPool mdec(2);
+        McpEngine meng(mdec, gpu);
+        auto call_m = [&](const std::string& tname, const nlohmann::json& args) -> std::pair<bool, nlohmann::json> {
+            const auto r = meng.call_tool(tname, args);
+            nlohmann::json parsed;
+            if (r.contains("content") && r["content"].is_array() && !r["content"].empty()) {
+                try { parsed = nlohmann::json::parse(r["content"][0].value("text", "{}")); } catch (...) {}
+            }
+            return {!r.value("isError", true), parsed};
+        };
+
+        auto [imp_ok, imp_j] = call_m("import_media", {{"paths", {path_to_generic_utf8(speech_wav)}}});
+        const std::string aid = (imp_ok && !imp_j["imported"].empty()) ? imp_j["imported"][0].value("id", "") : "";
+        auto [add_ok, add_j] = call_m("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"duration", 4.0}, {"track", "A1"}});
+        const std::string cid = (add_ok && add_j.contains("added") && !add_j["added"].empty()) ? add_j["added"][0].value("id", "") : "";
+        auto [spd_ok, spd_j] = call_m("set_speed", {{"clip_id", cid}, {"speed", 1.5}, {"preserve_pitch", false}});
+        (void)spd_j;
+        auto [tr_ok, tr_j] = call_m("transcribe_media", {{"asset_id", aid}, {"apply_to_captions", true}, {"force", true}});
+        auto [gd_ok, gd_j] = call_m("set_ui_state", {{"show_guides", true}});
+        (void)gd_j;
+        auto [ws_ok, ws_j] = call_m("get_workspace_state", nlohmann::json::object());
+
+        const Project snap = meng.snapshot_project();
+        const Clip* sc = snap.find_clip(cid);
+        const auto fp_asr = plan_magic_fast_path(snap, "\xE8\x87\xAA\xE5\x8A\xA8\xE5\xAD\x97\xE5\xB9\x95", MagicContext{0.0, ""});
+        const auto fp_gds = plan_magic_fast_path(snap, "show guides", MagicContext{0.0, ""});
+        const auto fp_pro = plan_magic_fast_path(snap, "export prores 4444", MagicContext{0.0, ""});
+        check("MCP_V1_2.transcribe_guides_and_fastpath",
+              imp_ok && add_ok && spd_ok && sc != nullptr && sc->preserve_pitch == false &&
+              tr_ok && tr_j.value("cues_written", 0) >= 2 &&
+              gd_ok && ws_ok && ws_j["ui"].value("show_guides", false) == true &&
+              fp_asr.matched && fp_asr.route == "transcribe_media" &&
+              fp_gds.matched && fp_gds.route == "toggle_guides" &&
+              fp_pro.matched && fp_pro.route == "export_prores",
+              "cues=" + std::to_string(tr_j.value("cues_written", 0)));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
     std::cout << "=== OpenEditroom v1.1.0 Format & Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
@@ -3096,7 +3404,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.1.0 (v1.1.0 Beyond Editroom | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 62 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.2.0 (v1.2.0 Pro Parity | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 64 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -3159,7 +3467,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.1.0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.2.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -3181,6 +3489,7 @@ int main(int argc, char** argv) {
         test_phase4_magic_fastpath_and_swarm(gpu);
         test_phase5_v1_contracts_and_invariants(gpu);
         test_v1_1_beyond_editroom_suite(gpu);
+        test_v1_2_pro_parity_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -3191,7 +3500,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.1.0\n"
+    std::cout << "OpenEditroom Native CLI v1.2.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --format-check [--allow-no-gpu]\n"

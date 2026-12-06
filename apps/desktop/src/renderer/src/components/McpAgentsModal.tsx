@@ -1,13 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import type { AgentClientStatus, McpServerStatus } from '../../../preload/index.d'
+import { getTranslations, type AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 
 interface McpAgentsModalProps {
   status: McpServerStatus | null
+  language: AppLanguage
   onStatusChange: (next: McpServerStatus | null) => void
   onClose: () => void
 }
 
-export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatusChange, onClose }) => {
+export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language, onStatusChange, onClose }) => {
+  const tr = getTranslations(language)
+  const ex = getExtraTranslations(language)
   const [clients, setClients] = useState<AgentClientStatus[]>([])
   const [cliPath, setCliPath] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -67,7 +72,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
 
   const handleCopy = async (label: string, text: string): Promise<void> => {
     await window.openEditroom?.copyText(text)
-    setToast(`Copied ${label}`)
+    setToast(`✓ ${label}`)
   }
 
   return (
@@ -75,12 +80,12 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
       <div className="modal-sheet mcp-modal" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
           <div>
-            <div style={{ fontWeight: 600, fontSize: 15 }}>AI Agents &amp; MCP Platform</div>
+            <div style={{ fontWeight: 600, fontSize: 15 }}>{ex.mcpTitle}</div>
             <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
-              Local loopback-only Streamable HTTP server with {status?.toolCount ?? 62} full-software control tools
+              {ex.mcpSubtitle} ({status?.toolCount ?? 64} MCP)
             </div>
           </div>
-          <button className="tool-btn" onClick={onClose}>
+          <button className="tool-btn" onClick={onClose} title={tr.close}>
             ✕
           </button>
         </div>
@@ -107,26 +112,26 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
               <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
                 {status?.running
                   ? `Online · ${status.toolCount} MCP Tools · Host/Origin DNS-Rebinding Guard`
-                  : status?.problem || 'Stopped'}
+                  : status?.problem || ex.mcpStopped}
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-            <button className="tool-btn" onClick={() => void handleCopy('HTTP endpoint', endpoint)}>
-              Copy URL
+            <button className="tool-btn" onClick={() => void handleCopy(ex.mcpCopyUrl, endpoint)}>
+              {ex.mcpCopyUrl}
             </button>
             <button
               className={`tool-btn ${status?.enabled ? 'active' : ''}`}
               onClick={() => void handleToggleServer()}
             >
-              {status?.enabled ? 'Enabled' : 'Disabled'}
+              {status?.enabled ? ex.mcpEnabled : ex.mcpDisabled}
             </button>
           </div>
         </div>
 
         <div>
           <div className="section-label" style={{ marginBottom: 8 }}>
-            ONE-CLICK WINDOWS CLIENT SETUP
+            {ex.mcpOneClickSetup}
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {clients.map((c) => (
@@ -156,7 +161,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
                         color: c.connected ? '#2ecc71' : 'var(--text-dim)'
                       }}
                     >
-                      {c.connected ? 'Connected' : c.installed ? 'Ready' : 'Not Detected'}
+                      {c.connected ? ex.mcpConnected : c.installed ? ex.mcpReady : ex.mcpNotDetected}
                     </span>
                   </div>
                   <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', marginTop: 2, wordBreak: 'break-all' }}>
@@ -168,7 +173,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
                   disabled={busyId === c.id}
                   onClick={() => void handleToggleClient(c)}
                 >
-                  {busyId === c.id ? '...' : c.connected ? 'Disconnect' : 'Connect'}
+                  {busyId === c.id ? '...' : c.connected ? ex.mcpDisconnect : ex.mcpConnect}
                 </button>
               </div>
             ))}
@@ -177,9 +182,9 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
 
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <span className="section-label">ANTIGRAVITY / CURSOR / GENERIC STDIO CONFIG</span>
-            <button className="tool-btn" onClick={() => void handleCopy('Stdio MCP JSON', stdioSnippet)}>
-              Copy JSON
+            <span className="section-label">{ex.mcpStdioTitle}</span>
+            <button className="tool-btn" onClick={() => void handleCopy(ex.mcpCopyJson, stdioSnippet)}>
+              {ex.mcpCopyJson}
             </button>
           </div>
           <pre
@@ -202,7 +207,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
         {status && status.recentLogs.length > 0 && (
           <div>
             <div className="section-label" style={{ marginBottom: 6 }}>
-              RECENT AGENT TOOL ACTIVITY
+              {ex.mcpRecentActivity}
             </div>
             <div
               className="mono"

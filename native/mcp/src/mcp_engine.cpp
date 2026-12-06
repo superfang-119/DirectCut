@@ -1263,6 +1263,10 @@ nlohmann::json McpEngine::execute_tool_locked(
         const auto& c = find_clip_arg(args, p);
         if (!c.plays_source()) throw ToolError("Only video and sound clips have a speed.");
         const double speed = std::clamp(req_num(args, "speed"), 0.05, 100.0);
+        const std::optional<bool> preserve_pitch =
+            (args.contains("preserve_pitch") && args["preserve_pitch"].is_boolean())
+                ? std::optional<bool>(args["preserve_pitch"].get<bool>())
+                : std::nullopt;
         const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
         mutate([&](Project& q) {
             for (auto& clip : q.clips) {
@@ -1271,6 +1275,7 @@ nlohmann::json McpEngine::execute_tool_locked(
                 const double src_len = clip.source_length();
                 clip.ramp.reset();
                 clip.speed = speed;
+                if (preserve_pitch.has_value()) clip.preserve_pitch = *preserve_pitch;
                 clip.duration = std::max(1.0 / std::max(1.0, q.fps), src_len / speed);
                 const double delta = clip.end() - old_end;
                 for (auto& other : q.clips) {
@@ -1820,8 +1825,23 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
 
         ExportOptions opts;
-        opts.format = (fmt == "audio") ? ExportFormat::Wav : ExportFormat::Mp4;
-        opts.codec = (args.value("codec", "h264") == "hevc") ? ExportCodec::Hevc : ExportCodec::H264;
+        const std::string codec_str = to_lower(args.value("codec", "h264"));
+        if (codec_str == "prores4444" || codec_str == "prores_4444") opts.codec = ExportCodec::ProRes4444;
+        else if (codec_str == "prores422hq" || codec_str == "prores" || codec_str == "prores_422_hq") opts.codec = ExportCodec::ProRes422HQ;
+        else if (codec_str == "hevc10" || codec_str == "hevc_10bit" || codec_str == "h265_10bit") opts.codec = ExportCodec::Hevc10;
+        else if (codec_str == "hevc" || codec_str == "h265") opts.codec = ExportCodec::Hevc;
+        else opts.codec = ExportCodec::H264;
+
+        const bool prores_codec = (opts.codec == ExportCodec::ProRes422HQ || opts.codec == ExportCodec::ProRes4444);
+        if (fmt == "audio" || fmt == "wav") opts.format = ExportFormat::Wav;
+        else if (fmt == "mov" || prores_codec) opts.format = ExportFormat::Mov;
+        else opts.format = ExportFormat::Mp4;
+
+        const std::string cs_str = to_lower(args.value("color_space", p.hdr.value_or(false) ? "hlg" : "sdr"));
+        if (cs_str == "hlg" || cs_str == "hdr_hlg") opts.color_space = ExportColorSpace::HdrHlg;
+        else if (cs_str == "pq" || cs_str == "hdr10" || cs_str == "hdr_pq") opts.color_space = ExportColorSpace::HdrPq;
+        else opts.color_space = ExportColorSpace::Sdr709;
+
         opts.include_audio = args.value("include_audio", true);
         opts.upscale_fsr1 = args.value("upscale_fsr1", true);
         opts.range_only = args.value("range_only", false);
@@ -1854,7 +1874,8 @@ nlohmann::json McpEngine::execute_tool_locked(
         opts.width = static_cast<uint32_t>((w / 2) * 2);
         opts.height = static_cast<uint32_t>((h / 2) * 2);
         opts.fps = p.fps;
-        opts.output_path = resolve_export_file((opts.format == ExportFormat::Wav) ? ".wav" : ".mp4");
+        const std::string ext = (opts.format == ExportFormat::Wav) ? ".wav" : (opts.format == ExportFormat::Mov ? ".mov" : ".mp4");
+        opts.output_path = resolve_export_file(ext);
 
         const auto res = export_project(p, gpu_, opts);
         ExportJobRecord rec;
@@ -2890,6 +2911,9 @@ nlohmann::json McpEngine::execute_tool_locked(
             }
             patch["scope_mode"] = v;
         }
+        if (args.contains("show_guides") && args["show_guides"].is_boolean()) {
+            patch["show_guides"] = args["show_guides"].get<bool>();
+        }
         if (args.contains("toast") && args["toast"].is_string()) {
             patch["toast"] = args["toast"].get<std::string>();
         }
@@ -2907,7 +2931,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "1.1.0"},
+            {"version", "1.2.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},
@@ -3514,6 +3538,177 @@ nlohmann::json McpEngine::execute_tool_locked(
             });
         }
         return json_content(rep.to_json());
+    }
+
+    // ---- 63. relink_media ----
+    if (name == "relink_media") {
+        const std::string asset_q = trim_str(args.value("asset_id", ""));
+        const std::string new_path_str = trim_str(args.value("new_path", ""));
+        const std::string search_dir_str = trim_str(args.value("search_dir", ""));
+        if (new_path_str.empty() && search_dir_str.empty()) {
+            throw ToolError("Provide either (asset_id + new_path) or search_dir.");
+        }
+
+        std::error_code ec;
+        nlohmann::json relinked = nlohmann::json::array();
+        nlohmann::json still_missing = nlohmann::json::array();
+
+        if (!new_path_str.empty()) {
+            if (asset_q.empty()) throw ToolError("asset_id is required when specifying new_path.");
+            const auto& target_a = find_asset_arg(args, p);
+            const fs::path np = utf8_to_path(new_path_str);
+            if (!fs::exists(np, ec) || !fs::is_regular_file(np, ec)) {
+                throw ToolError("Target file does not exist: " + new_path_str);
+            }
+            const std::string canonical = path_to_generic_utf8(fs::weakly_canonical(np, ec));
+            const auto pr = probe_media_file(canonical);
+            const std::string aid = target_a.id;
+            mutate([&](Project& q) {
+                for (auto& a : q.assets) {
+                    if (a.id != aid) continue;
+                    a.path = canonical;
+                    a.playable_path.reset();
+                    a.name = path_to_utf8(np.filename());
+                    if (pr.ok) {
+                        a.duration = pr.asset.duration;
+                        a.width = pr.asset.width;
+                        a.height = pr.asset.height;
+                        a.fps = pr.asset.fps;
+                        a.has_audio = pr.asset.has_audio;
+                        a.kind = pr.asset.kind;
+                    }
+                    break;
+                }
+            });
+            relinked.push_back({{"id", aid}, {"new_path", canonical}});
+        } else {
+            const fs::path sdir = utf8_to_path(search_dir_str);
+            if (!fs::exists(sdir, ec) || !fs::is_directory(sdir, ec)) {
+                throw ToolError("search_dir is not an existing directory: " + search_dir_str);
+            }
+            // Build lowercase filename -> full path map (bounded depth scan).
+            std::unordered_map<std::string, fs::path> index;
+            for (const auto& entry : fs::recursive_directory_iterator(sdir, fs::directory_options::skip_permission_denied, ec)) {
+                if (entry.is_regular_file(ec)) {
+                    const std::string key = to_lower(path_to_utf8(entry.path().filename()));
+                    if (!index.count(key)) index.emplace(key, entry.path());
+                }
+            }
+            std::vector<std::pair<std::string, std::string>> matches;
+            for (const auto& a : p.assets) {
+                const fs::path cur_p = utf8_to_path(a.playable_path.value_or(a.path));
+                if (fs::exists(cur_p, ec)) continue;
+                const std::string fname_key = to_lower(a.name.empty() ? path_to_utf8(cur_p.filename()) : a.name);
+                auto it = index.find(fname_key);
+                if (it != index.end()) {
+                    matches.emplace_back(a.id, path_to_generic_utf8(fs::weakly_canonical(it->second, ec)));
+                } else {
+                    still_missing.push_back({{"id", a.id}, {"name", a.name}, {"old_path", a.path}});
+                }
+            }
+            if (!matches.empty()) {
+                mutate([&](Project& q) {
+                    for (const auto& [aid, found_path] : matches) {
+                        const auto pr = probe_media_file(found_path);
+                        for (auto& a : q.assets) {
+                            if (a.id != aid) continue;
+                            a.path = found_path;
+                            a.playable_path.reset();
+                            if (pr.ok) {
+                                a.duration = pr.asset.duration;
+                                a.width = pr.asset.width;
+                                a.height = pr.asset.height;
+                                a.fps = pr.asset.fps;
+                                a.has_audio = pr.asset.has_audio;
+                            }
+                            break;
+                        }
+                    }
+                });
+                for (const auto& [aid, found_path] : matches) {
+                    relinked.push_back({{"id", aid}, {"new_path", found_path}});
+                }
+            }
+        }
+        return json_content({
+            {"relinked_count", relinked.size()},
+            {"relinked", relinked},
+            {"still_missing", still_missing}
+        });
+    }
+
+    // ---- 64. transcribe_media ----
+    if (name == "transcribe_media") {
+        std::string target_asset_id;
+        std::string target_file;
+        if (args.contains("asset_id") && args["asset_id"].is_string() && !trim_str(args["asset_id"].get<std::string>()).empty()) {
+            const auto& a = find_asset_arg(args, p);
+            target_asset_id = a.id;
+            target_file = a.playable_path.value_or(a.path);
+        } else if (args.contains("clip_id") && args["clip_id"].is_string() && !trim_str(args["clip_id"].get<std::string>()).empty()) {
+            const auto& c = find_clip_arg(args, p);
+            if (!c.asset_id.has_value()) throw ToolError("That clip does not reference a media file.");
+            const auto* a = p.find_asset(*c.asset_id);
+            if (!a) throw ToolError("Referenced media asset not found.");
+            target_asset_id = a->id;
+            target_file = a->playable_path.value_or(a->path);
+        } else {
+            // Auto-pick first audio-bearing asset used on timeline, or first audio-bearing library asset.
+            for (const auto& c : p.clips) {
+                if ((c.kind == ClipKind::Audio || c.kind == ClipKind::Video) && c.asset_id.has_value()) {
+                    if (const auto* a = p.find_asset(*c.asset_id); a && (a->has_audio || a->kind == MediaKind::Audio)) {
+                        target_asset_id = a->id;
+                        target_file = a->playable_path.value_or(a->path);
+                        break;
+                    }
+                }
+            }
+            if (target_file.empty()) {
+                for (const auto& a : p.assets) {
+                    if (a.has_audio || a.kind == MediaKind::Audio) {
+                        target_asset_id = a.id;
+                        target_file = a.playable_path.value_or(a.path);
+                        break;
+                    }
+                }
+            }
+            if (target_file.empty()) throw ToolError("Provide asset_id or clip_id with audio to transcribe.");
+        }
+
+        AsrOptions aopts;
+        aopts.language = args.value("language", "auto");
+        aopts.whisper_bin = args.value("whisper_bin", "");
+        aopts.model_path = args.value("model_path", "");
+        aopts.force = args.value("force", false);
+        aopts.vad_fallback = args.value("vad_fallback", true);
+        const bool apply_caps = args.value("apply_to_captions", true);
+        const int max_chars = args.value("max_chars_per_line", 36);
+        const bool replace_existing = args.value("replace_existing", true);
+
+        const auto tres = transcribe_media_offline(target_file, aopts);
+        int cues_written = 0;
+        if (tres.ok && !tres.transcript.empty() && apply_caps) {
+            mutate([&](Project& q) {
+                cues_written = apply_transcript_to_captions(q, target_asset_id, tres.transcript, max_chars, replace_existing);
+            });
+        }
+        nlohmann::json words_j = nlohmann::json::array();
+        for (size_t i = 0; i < std::min<size_t>(tres.transcript.words.size(), 200); ++i) {
+            const auto& w = tres.transcript.words[i];
+            words_j.push_back({{"start", round3(w.start)}, {"end", round3(w.end)}, {"text", w.text}});
+        }
+        return json_content({
+            {"ok", tres.ok},
+            {"status", tres.status},
+            {"backend", tres.backend},
+            {"note", tres.note},
+            {"asset_id", target_asset_id},
+            {"language", tres.transcript.language},
+            {"word_count", tres.transcript.words.size()},
+            {"cues_written", cues_written},
+            {"full_text", tres.transcript.full_text()},
+            {"words", words_j}
+        });
     }
 
     throw ToolError("No tool called " + name + ".");

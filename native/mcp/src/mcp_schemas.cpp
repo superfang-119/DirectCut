@@ -169,10 +169,11 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_id"}));
 
     arr.push_back(make_tool("set_speed", "Set speed",
-        "Changes playback speed of a clip and its linked sound (0.05..100).",
+        "Changes playback speed of a clip and its linked sound (0.05..100), with optional WSOLA pitch preservation.",
         {
             {"clip_id", str_prop("A clip's id.")},
-            {"speed", num_prop("0.05...100; 1 is normal.")}
+            {"speed", num_prop("0.05...100; 1 is normal.")},
+            {"preserve_pitch", bool_prop("Preserve vocal/musical pitch via WSOLA time-stretching (default true).")}
         },
         {"clip_id", "speed"}));
 
@@ -307,14 +308,15 @@ nlohmann::json McpEngine::tool_definitions() {
 
     // 29..44 (matching Editroom MCPTools.moreDefinitions)
     arr.push_back(make_tool("export", "Export",
-        "Exports the cut to MP4 video, 24-bit WAV audio, or FCPXML 1.10 project interchange.",
+        "Exports the cut to MP4/MOV video (H.264, HEVC, 10-bit HEVC HDR, Apple ProRes 422 HQ / 4444), 24-bit WAV audio, or FCPXML 1.10 project interchange.",
         {
             {"name", str_prop("Output filename without extension.")},
             {"output_path", str_prop("Optional exact absolute output file path.")},
-            {"format", {{"type", "string"}, {"enum", {"video", "audio", "fcpxml"}}}},
+            {"format", {{"type", "string"}, {"enum", {"video", "mp4", "mov", "audio", "wav", "fcpxml"}}}},
             {"shape", {{"type", "string"}, {"enum", {"original", "vertical", "square", "portrait"}}}},
             {"height", int_prop("Output height or short side (144..4320).")},
-            {"codec", {{"type", "string"}, {"enum", {"h264", "hevc"}}}},
+            {"codec", {{"type", "string"}, {"enum", {"h264", "hevc", "hevc10", "prores422hq", "prores4444"}}}},
+            {"color_space", {{"type", "string"}, {"enum", {"sdr", "hlg", "pq"}}}},
             {"quality", {{"type", "string"}, {"enum", {"high", "web"}}}},
             {"include_audio", bool_prop("Default true.")},
             {"upscale_fsr1", bool_prop("Use GPU AMD FidelityFX FSR 1.0 when enlarging (default true).")},
@@ -565,6 +567,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"search_query", str_prop("Set media library search query.")},
             {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings"}}}},
             {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
+            {"show_guides", bool_prop("Show 90% title safe-area & rule-of-thirds overlay guides on the preview canvas.")},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
         }));
 
@@ -651,6 +654,30 @@ nlohmann::json McpEngine::tool_definitions() {
             {"check_loudness", bool_prop("Run ITU-R BS.1770-4 loudness risk audit across timeline audio (default false).")}
         }));
 
+    // 63..64: OpenEditroom v1.2.0 Offline ASR Auto-Captions & Missing Media Relink
+    arr.push_back(make_tool("relink_media", "Relink missing or moved media files",
+        "Relinks a specific missing media asset to a new file path, or recursively scans a search directory to automatically relink all offline media assets by filename.",
+        {
+            {"asset_id", str_prop("Specific asset id or name to relink (used with new_path).")},
+            {"new_path", str_prop("New absolute file path for asset_id.")},
+            {"search_dir", str_prop("Directory path to recursively scan and relink all missing project assets by filename.")}
+        }));
+
+    arr.push_back(make_tool("transcribe_media", "Offline speech transcription & auto-captions",
+        "Runs offline speech-to-text transcription (disk cache, sidecar .srt/.vtt, local whisper.cpp CLI, or pure C++ VAD speech-segment fallback) and optionally writes aligned cues directly onto the project caption track.",
+        {
+            {"asset_id", str_prop("Optional library asset id/name to transcribe (auto-picks first audio-bearing timeline clip if omitted).")},
+            {"clip_id", str_prop("Optional timeline clip id to transcribe.")},
+            {"language", str_prop("ISO language hint: auto, en, zh, ja, fr, de, ko (default auto).")},
+            {"whisper_bin", str_prop("Optional explicit path to local whisper-cli executable.")},
+            {"model_path", str_prop("Optional explicit path to local ggml whisper model (.bin).")},
+            {"force", bool_prop("Bypass transcript cache and re-run transcription (default false).")},
+            {"vad_fallback", bool_prop("If whisper.cpp is not installed, generate accurate speech-activity caption slots via pure C++ VAD (default true).")},
+            {"apply_to_captions", bool_prop("Write aligned transcript cues directly onto project.captions.overrides (default true).")},
+            {"max_chars_per_line", int_prop("Max characters per generated caption cue (12..96, default 36).")},
+            {"replace_existing", bool_prop("Replace existing caption overrides when applying (default true).")}
+        }));
+
     return arr;
 }
 
@@ -690,7 +717,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.1.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.2.0"}}},
             {"instructions", instructions()}
         });
     }

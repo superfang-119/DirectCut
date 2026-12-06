@@ -28,6 +28,8 @@ let mcpServer: DesktopMcpServer | null = null
 interface AppPrefs {
   language?: string
   theme?: string
+  whisperBin?: string
+  whisperModel?: string
 }
 
 function appPrefsPath(): string {
@@ -42,6 +44,8 @@ function loadAppPrefs(): AppPrefs {
     const out: AppPrefs = {}
     if (typeof parsed.language === 'string' && parsed.language.trim()) out.language = parsed.language.trim()
     if (typeof parsed.theme === 'string' && parsed.theme.trim()) out.theme = parsed.theme.trim()
+    if (typeof parsed.whisperBin === 'string') out.whisperBin = parsed.whisperBin.trim()
+    if (typeof parsed.whisperModel === 'string') out.whisperModel = parsed.whisperModel.trim()
     return out
   } catch {
     return {}
@@ -52,6 +56,8 @@ function saveAppPrefs(patch: Partial<AppPrefs>): AppPrefs {
   const next: AppPrefs = { ...loadAppPrefs() }
   if (typeof patch.language === 'string' && patch.language.trim()) next.language = patch.language.trim()
   if (typeof patch.theme === 'string' && patch.theme.trim()) next.theme = patch.theme.trim()
+  if (typeof patch.whisperBin === 'string') next.whisperBin = patch.whisperBin.trim()
+  if (typeof patch.whisperModel === 'string') next.whisperModel = patch.whisperModel.trim()
   try {
     const p = appPrefsPath()
     const tmp = `${p}.${process.pid}.${Date.now()}.tmp`
@@ -286,8 +292,9 @@ app.whenReady().then(() => {
       _ev,
       roomJson: string,
       opts: {
-        format: 'mp4' | 'wav'
-        codec: 'h264' | 'hevc'
+        format: 'mp4' | 'mov' | 'wav'
+        codec: 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
+        colorSpace?: 'sdr' | 'hlg' | 'pq'
         width: number
         height: number
         rangeOnly: boolean
@@ -300,7 +307,7 @@ app.whenReady().then(() => {
     ) => {
       const addon = getNativeAddon()
       if (!addon) return { ok: false, error: 'Native addon not loaded', encoder: '', framesWritten: 0, durationSec: 0 }
-      const ext = opts.format === 'wav' ? 'wav' : 'mp4'
+      const ext = opts.format === 'wav' ? 'wav' : opts.format === 'mov' ? 'mov' : 'mp4'
       const saveRes = await dialog.showSaveDialog({
         title: `Export ${ext.toUpperCase()}`,
         defaultPath: `${opts.suggestedName}.${ext}`,
@@ -313,6 +320,7 @@ app.whenReady().then(() => {
         outputPath: saveRes.filePath,
         format: opts.format,
         codec: opts.codec,
+        colorSpace: opts.colorSpace ?? 'sdr',
         width: opts.width,
         height: opts.height,
         rangeOnly: opts.rangeOnly,
@@ -707,6 +715,135 @@ app.whenReady().then(() => {
       return { ok: false, error: mcpRes.error || 'Health check unavailable' }
     }
   )
+
+  ipcMain.handle('media:relink-file-dialog', async (_ev, assetId: string) => {
+    const res = await dialog.showOpenDialog({
+      title: 'Relink Missing Media File',
+      filters: [
+        {
+          name: 'Media Files',
+          extensions: [
+            'mp4', 'mov', 'mkv', 'webm', 'avi', 'mxf', 'ts', 'mts', 'm2ts',
+            'wav', 'mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus',
+            'png', 'jpg', 'jpeg', 'webp'
+          ]
+        }
+      ],
+      properties: ['openFile']
+    })
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, canceled: true, error: 'Canceled' }
+    }
+    const newPath = res.filePaths[0]
+    const mcpRes = callNativeMcpTool('relink_media', { asset_id: assetId, new_path: newPath })
+    if (!mcpRes.ok) {
+      return { ok: false, error: mcpRes.error || 'Relink failed' }
+    }
+    return {
+      ok: true,
+      relinkedCount: Number(mcpRes.data?.relinked_count ?? 0),
+      remainingMissing: Number(mcpRes.data?.remaining_missing ?? 0),
+      newPath,
+      roomJson: mcpRes.updatedRoomJson
+    }
+  })
+
+  ipcMain.handle('media:relink-dir-dialog', async () => {
+    const res = await dialog.showOpenDialog({
+      title: 'Select Folder to Auto-Relink Missing Media',
+      properties: ['openDirectory']
+    })
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, canceled: true, error: 'Canceled' }
+    }
+    const searchDir = res.filePaths[0]
+    const mcpRes = callNativeMcpTool('relink_media', { search_dir: searchDir })
+    if (!mcpRes.ok) {
+      return { ok: false, error: mcpRes.error || 'Folder scan relink failed' }
+    }
+    return {
+      ok: true,
+      relinkedCount: Number(mcpRes.data?.relinked_count ?? 0),
+      remainingMissing: Number(mcpRes.data?.remaining_missing ?? 0),
+      searchDir,
+      roomJson: mcpRes.updatedRoomJson
+    }
+  })
+
+  ipcMain.handle(
+    'ai:transcribe-media',
+    (
+      _ev,
+      roomJson: string,
+      opts?: {
+        assetId?: string
+        language?: string
+        whisperBin?: string
+        modelPath?: string
+        force?: boolean
+        vadFallback?: boolean
+        applyToCaptions?: boolean
+        maxCharsPerLine?: number
+        replaceExisting?: boolean
+      }
+    ) => {
+      const addon = getNativeAddon()
+      const prefs = loadAppPrefs()
+      const merged = {
+        assetId: opts?.assetId ?? '',
+        language: opts?.language ?? 'auto',
+        whisperBin: opts?.whisperBin || prefs.whisperBin || '',
+        modelPath: opts?.modelPath || prefs.whisperModel || '',
+        force: Boolean(opts?.force),
+        vadFallback: opts?.vadFallback ?? true,
+        applyToCaptions: opts?.applyToCaptions ?? true,
+        maxCharsPerLine: opts?.maxCharsPerLine ?? 36,
+        replaceExisting: opts?.replaceExisting ?? true
+      }
+      if (addon?.transcribeMedia) {
+        try {
+          return addon.transcribeMedia(roomJson, JSON.stringify(merged))
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+      const mcpRes = callNativeMcpTool('transcribe_media', {
+        ...(merged.assetId ? { asset_id: merged.assetId } : {}),
+        language: merged.language,
+        ...(merged.whisperBin ? { whisper_bin: merged.whisperBin } : {}),
+        ...(merged.modelPath ? { model_path: merged.modelPath } : {}),
+        force: merged.force,
+        vad_fallback: merged.vadFallback,
+        apply_to_captions: merged.applyToCaptions,
+        max_chars_per_line: merged.maxCharsPerLine,
+        replace_existing: merged.replaceExisting
+      })
+      if (!mcpRes.ok) return { ok: false, error: mcpRes.error || 'Transcription unavailable' }
+      return {
+        ok: true,
+        status: String(mcpRes.data?.status ?? 'ready'),
+        backend: String(mcpRes.data?.backend ?? 'unknown'),
+        note: String(mcpRes.data?.note ?? ''),
+        language: String(mcpRes.data?.language ?? merged.language),
+        wordCount: Number(mcpRes.data?.word_count ?? 0),
+        cueCount: Number(mcpRes.data?.cues_written ?? 0),
+        fullText: String(mcpRes.data?.full_text ?? ''),
+        roomJson: mcpRes.updatedRoomJson
+      }
+    }
+  )
+
+  ipcMain.handle('settings:pick-file-dialog', async (_ev, kind: 'whisperBin' | 'whisperModel') => {
+    const isBin = kind === 'whisperBin'
+    const res = await dialog.showOpenDialog({
+      title: isBin ? 'Select whisper.cpp CLI Executable' : 'Select Whisper GGML Model (.bin)',
+      filters: isBin
+        ? [{ name: 'Executable', extensions: process.platform === 'win32' ? ['exe', 'cmd', 'bat'] : ['*'] }]
+        : [{ name: 'Whisper GGML Model', extensions: ['bin', 'gguf'] }],
+      properties: ['openFile']
+    })
+    return res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0]
+  })
 
   const magicCallbacks: MagicDispatchCallbacks = {
     onProjectMutated: (updatedRoomJson: string) => {

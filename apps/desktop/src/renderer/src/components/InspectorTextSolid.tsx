@@ -1,4 +1,6 @@
 import React from 'react'
+import type { AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 import type { Clip, RGBA, TextOutline, TextShadow, TextStyle } from '../types/project'
 
 const SWATCH_COLORS: Array<{ label: string; rgba: RGBA; hex: string }> = [
@@ -43,15 +45,18 @@ export function hexToRgba(hex: string, alpha = 1): RGBA {
 
 interface TextInspectorProps {
   clip: Clip
+  language: AppLanguage
   onUpdateClipLive: (patch: Partial<Clip>) => void
   onCommit: () => void
 }
 
 export const TextInspectorSection: React.FC<TextInspectorProps> = ({
   clip,
+  language,
   onUpdateClipLive,
   onCommit
 }) => {
+  const ex = getExtraTranslations(language)
   const text: TextStyle = clip.text ?? {
     string: 'Title',
     fontName: 'Helvetica',
@@ -81,18 +86,18 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
 
   return (
     <div className="inspector-section">
-      <div className="section-label" style={{ marginBottom: 8 }}>TITLE TEXT</div>
+      <div className="section-label" style={{ marginBottom: 8 }}>{ex.secTitleText}</div>
       <textarea
         className="inspector-textarea"
         rows={2}
         value={text.string}
-        placeholder="Enter title text..."
+        placeholder={ex.txtPlaceholder}
         onChange={(e) => updateText({ string: e.target.value })}
         onBlur={onCommit}
       />
 
       <div className="param-row" style={{ gridTemplateColumns: '64px 1fr auto', marginTop: 6 }}>
-        <span style={{ color: 'var(--text-dim)' }}>Font</span>
+        <span style={{ color: 'var(--text-dim)' }}>{ex.lblFont}</span>
         <select
           className="search-box"
           style={{ margin: 0, height: 24, fontSize: 11 }}
@@ -108,14 +113,14 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           className={`tool-btn ${text.bold ? 'active' : ''}`}
           style={{ height: 24, padding: '0 8px', fontWeight: 700 }}
           onClick={() => updateText({ bold: !text.bold }, true)}
-          title="Toggle Bold"
+          title="Bold"
         >
           B
         </button>
       </div>
 
       <div className="param-row">
-        <span style={{ color: 'var(--text-dim)' }}>Size</span>
+        <span style={{ color: 'var(--text-dim)' }}>{ex.capSize}</span>
         <input
           type="range"
           min={18}
@@ -129,7 +134,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
       </div>
 
       <div className="param-row" style={{ gridTemplateColumns: '76px 34px 1fr' }}>
-        <span style={{ color: 'var(--text-dim)' }}>Color</span>
+        <span style={{ color: 'var(--text-dim)' }}>{ex.lblColor}</span>
         <input
           type="color"
           className="color-picker-input"
@@ -141,7 +146,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
       </div>
 
       <div className="param-row">
-        <span style={{ color: 'var(--text-dim)' }}>Pos X</span>
+        <span style={{ color: 'var(--text-dim)' }}>{ex.lblPosX}</span>
         <input
           type="range"
           min={0}
@@ -155,7 +160,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
       </div>
 
       <div className="param-row">
-        <span style={{ color: 'var(--text-dim)' }}>Pos Y</span>
+        <span style={{ color: 'var(--text-dim)' }}>{ex.lblPosY}</span>
         <input
           type="range"
           min={0}
@@ -175,7 +180,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           style={{ flex: 1, height: 22, fontSize: 10, justifyContent: 'center' }}
           onClick={() => updateText({ x: 0.5, y: 0.5 }, true)}
         >
-          Center
+          {ex.lblCenter}
         </button>
         <button
           type="button"
@@ -183,7 +188,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           style={{ flex: 1, height: 22, fontSize: 10, justifyContent: 'center' }}
           onClick={() => updateText({ x: 0.5, y: 0.82 }, true)}
         >
-          Lower 3rd
+          {ex.lblLower3rd}
         </button>
         <button
           type="button"
@@ -191,7 +196,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           style={{ flex: 1, height: 22, fontSize: 10, justifyContent: 'center' }}
           onClick={() => updateText({ x: 0.5, y: 0.18 }, true)}
         >
-          Top
+          {ex.lblTop}
         </button>
       </div>
 
@@ -202,7 +207,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
             checked={outline.on}
             onChange={(e) => updateText({ outline: { ...outline, on: e.target.checked } }, true)}
           />
-          <span>Outline</span>
+          <span>{ex.lblOutline}</span>
         </label>
         {outline.on && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -219,7 +224,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
       </div>
       {outline.on && (
         <div className="param-row">
-          <span style={{ color: 'var(--text-dim)' }}>Width</span>
+          <span style={{ color: 'var(--text-dim)' }}>{ex.lblWidth}</span>
           <input
             type="range"
             min={1}
@@ -240,7 +245,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
             checked={shadow.on}
             onChange={(e) => updateText({ shadow: { ...shadow, on: e.target.checked } }, true)}
           />
-          <span>Drop Shadow</span>
+          <span>{ex.lblDropShadow}</span>
         </label>
         {shadow.on && (
           <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)' }}>
@@ -251,7 +256,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
       {shadow.on && (
         <>
           <div className="param-row">
-            <span style={{ color: 'var(--text-dim)' }}>Opacity</span>
+            <span style={{ color: 'var(--text-dim)' }}>{ex.lblOpacity}</span>
             <input
               type="range"
               min={0.1}
@@ -264,7 +269,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
             <span className="param-val mono">{Math.round(shadow.opacity * 100)}%</span>
           </div>
           <div className="param-row">
-            <span style={{ color: 'var(--text-dim)' }}>Blur</span>
+            <span style={{ color: 'var(--text-dim)' }}>{ex.lblBlur}</span>
             <input
               type="range"
               min={0}
@@ -277,7 +282,7 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
             <span className="param-val mono">{Math.round(shadow.blur)}</span>
           </div>
           <div className="param-row">
-            <span style={{ color: 'var(--text-dim)' }}>Distance</span>
+            <span style={{ color: 'var(--text-dim)' }}>{ex.lblDistance}</span>
             <input
               type="range"
               min={0}
@@ -297,22 +302,25 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
 
 interface SolidInspectorProps {
   clip: Clip
+  language: AppLanguage
   onUpdateClipLive: (patch: Partial<Clip>) => void
   onCommit: () => void
 }
 
 export const SolidInspectorSection: React.FC<SolidInspectorProps> = ({
   clip,
+  language,
   onUpdateClipLive,
   onCommit
 }) => {
+  const ex = getExtraTranslations(language)
   const hex = rgbaToHex(clip.color)
 
   return (
     <div className="inspector-section">
-      <div className="section-label" style={{ marginBottom: 8 }}>SOLID COLOR</div>
+      <div className="section-label" style={{ marginBottom: 8 }}>{ex.secSolidColor}</div>
       <div className="param-row" style={{ gridTemplateColumns: '76px 34px 1fr' }}>
-        <span style={{ color: 'var(--text-dim)' }}>Fill</span>
+        <span style={{ color: 'var(--text-dim)' }}>{ex.lblFill}</span>
         <input
           type="color"
           className="color-picker-input"

@@ -150,13 +150,15 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-enum class ExportFormat { Mp4, Wav };
-enum class ExportCodec { H264, Hevc };
+enum class ExportFormat { Mp4, Mov, Wav };
+enum class ExportCodec { H264, Hevc, Hevc10, ProRes422HQ, ProRes4444 };
+enum class ExportColorSpace { Sdr709, HdrHlg, HdrPq };
 
 struct ExportOptions {
     std::string output_path;
     ExportFormat format = ExportFormat::Mp4;
     ExportCodec codec = ExportCodec::H264;
+    ExportColorSpace color_space = ExportColorSpace::Sdr709;
     uint32_t width = 0;   // 0 = project width
     uint32_t height = 0;  // 0 = project height
     double fps = 0.0;     // 0 = project fps

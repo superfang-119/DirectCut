@@ -130,7 +130,8 @@ private:
         {"selected_clip_id", nullptr},
         {"active_folder", nullptr},
         {"show_hidden_media", false},
-        {"scope_mode", "histogram"}
+        {"scope_mode", "histogram"},
+        {"show_guides", false}
     };
     std::vector<ExportJobRecord> exports_;
     std::unordered_map<std::string, DraftSession> drafts_;

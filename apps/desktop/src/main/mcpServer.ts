@@ -128,7 +128,7 @@ export class DesktopMcpServer {
     } catch {
       // fallback
     }
-    return 62
+    return 64
   }
 
   getStatus(): McpServerStatus {

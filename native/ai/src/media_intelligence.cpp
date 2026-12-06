@@ -627,10 +627,156 @@ void store_transcript_cache(const std::string& file_path, const Transcript& t) {
     }
 }
 
-TranscriptLookup get_or_create_transcript(const std::string& file_path, bool /*allow_external_whisper*/) {
-    // 1. Check disk cache.
+// Forward-declared in ai_engine.hpp; helper implementation below.
+namespace {
+
+std::string find_whisper_binary(const std::string& explicit_bin) {
+    if (explicit_bin == "__disabled__") return {};
+    std::error_code ec;
+    if (!explicit_bin.empty() && fs::exists(utf8_to_path(explicit_bin), ec)) return explicit_bin;
+    if (const char* env_bin = std::getenv("OPENEDITROOM_WHISPER_BIN"); env_bin && *env_bin) {
+        if (fs::exists(utf8_to_path(env_bin), ec)) return env_bin;
+    }
+    const fs::path cache_bin_dir = utf8_to_path(ai_cache_root()) / "bin";
+    const std::vector<fs::path> candidates = {
+        cache_bin_dir / "whisper-cli.exe",
+        cache_bin_dir / "whisper.exe",
+        cache_bin_dir / "whisper-cli",
+        fs::current_path(ec) / "third_party" / "whisper" / "whisper-cli.exe",
+        fs::current_path(ec) / "whisper-cli.exe"
+    };
+    for (const auto& c : candidates) {
+        if (fs::exists(c, ec)) return path_to_utf8(c);
+    }
+    return {};
+}
+
+std::string find_whisper_model(const std::string& explicit_model) {
+    std::error_code ec;
+    if (!explicit_model.empty() && fs::exists(utf8_to_path(explicit_model), ec)) return explicit_model;
+    if (const char* env_m = std::getenv("OPENEDITROOM_WHISPER_MODEL"); env_m && *env_m) {
+        if (fs::exists(utf8_to_path(env_m), ec)) return env_m;
+    }
+    const std::vector<fs::path> dirs = {
+        utf8_to_path(ai_cache_root()) / "models",
+        fs::current_path(ec) / "models"
+    };
+    for (const auto& d : dirs) {
+        if (!fs::exists(d, ec) || !fs::is_directory(d, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(d, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string ext = to_lower_ascii(entry.path().extension().string());
+            const std::string fname = to_lower_ascii(entry.path().filename().string());
+            if ((ext == ".bin" || ext == ".gguf") && (fname.find("ggml") != std::string::npos || fname.find("whisper") != std::string::npos)) {
+                return path_to_utf8(entry.path());
+            }
+        }
+    }
+    return {};
+}
+
+std::optional<Transcript> parse_whisper_json_output(const fs::path& json_path, const std::string& fallback_lang) {
+    std::ifstream ifs(json_path, std::ios::binary);
+    if (!ifs) return std::nullopt;
+    try {
+        nlohmann::json j = nlohmann::json::parse(ifs);
+        Transcript t;
+        t.language = fallback_lang == "auto" ? "en" : fallback_lang;
+        if (j.contains("result") && j["result"].is_object() && j["result"].contains("language") && j["result"]["language"].is_string()) {
+            t.language = j["result"]["language"].get<std::string>();
+        }
+        auto push_word = [&](double s, double e, const std::string& raw) {
+            std::string w = raw;
+            while (!w.empty() && std::isspace(static_cast<unsigned char>(w.front()))) w.erase(w.begin());
+            while (!w.empty() && std::isspace(static_cast<unsigned char>(w.back()))) w.pop_back();
+            if (w.empty()) return;
+            if (w.front() == '[' && w.back() == ']') return; // skip special whisper control tokens like [_BEG_]
+            t.words.push_back({std::max(0.0, s), std::max(s + 0.05, e), std::move(w)});
+        };
+
+        if (j.contains("transcription") && j["transcription"].is_array()) {
+            for (const auto& seg : j["transcription"]) {
+                if (!seg.is_object()) continue;
+                bool added_tokens = false;
+                if (seg.contains("tokens") && seg["tokens"].is_array()) {
+                    for (const auto& tok : seg["tokens"]) {
+                        if (!tok.is_object() || !tok.contains("offsets")) continue;
+                        const auto& off = tok["offsets"];
+                        const double s = off.value("from", 0.0) / 1000.0;
+                        const double e = off.value("to", 0.0) / 1000.0;
+                        const std::string txt = tok.value("text", "");
+                        if (!txt.empty() && txt.front() != '[') {
+                            push_word(s, e, txt);
+                            added_tokens = true;
+                        }
+                    }
+                }
+                if (!added_tokens && seg.contains("offsets") && seg.contains("text")) {
+                    const auto& off = seg["offsets"];
+                    const double s = off.value("from", 0.0) / 1000.0;
+                    const double e = off.value("to", 0.0) / 1000.0;
+                    const std::string txt = seg.value("text", "");
+                    std::istringstream iss(txt);
+                    std::vector<std::string> parts;
+                    std::string tok;
+                    while (iss >> tok) parts.push_back(tok);
+                    if (parts.empty() && !txt.empty()) parts.push_back(txt);
+                    const double span = std::max(0.1, e - s);
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        const double ws = s + span * (static_cast<double>(i) / static_cast<double>(parts.size()));
+                        const double we = s + span * (static_cast<double>(i + 1) / static_cast<double>(parts.size()));
+                        push_word(ws, we, parts[i]);
+                    }
+                }
+            }
+        }
+        if (t.empty()) return std::nullopt;
+        return t;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+} // namespace
+
+bool write_pcm_16k_mono_wav(const std::string& media_path, const std::string& wav_out_path, double max_seconds) {
+    const auto mono = decode_audio_mono(media_path, 16000, max_seconds);
+    if (mono.empty()) return false;
+
+    const uint32_t num_samples = static_cast<uint32_t>(mono.size());
+    const uint32_t data_bytes = num_samples * 2u;
+    const uint32_t riff_size = 36u + data_bytes;
+    const uint32_t fmt_sz = 16u, sr = 16000u, byte_rate = 32000u;
+    const uint16_t pcm_fmt = 1u, channels = 1u, align = 2u, bits = 16u;
+
+    std::ofstream ofs(utf8_to_path(wav_out_path), std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write("RIFF", 4); ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+    ofs.write("WAVE", 4); ofs.write("fmt ", 4);
+    ofs.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+    ofs.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+    ofs.write(reinterpret_cast<const char*>(&channels), 2);
+    ofs.write(reinterpret_cast<const char*>(&sr), 4);
+    ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+    ofs.write(reinterpret_cast<const char*>(&align), 2);
+    ofs.write(reinterpret_cast<const char*>(&bits), 2);
+    ofs.write("data", 4); ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+
+    std::vector<int16_t> s16(num_samples);
+    for (size_t i = 0; i < num_samples; ++i) {
+        s16[i] = static_cast<int16_t>(std::lround(std::clamp(static_cast<double>(mono[i]), -1.0, 1.0) * 32767.0));
+    }
+    ofs.write(reinterpret_cast<const char*>(s16.data()), static_cast<std::streamsize>(s16.size() * 2));
+    return ofs.good();
+}
+
+AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const AsrOptions& opts) {
+    AsrTranscribeResult res;
+    std::error_code ec;
+
+    // 1. Check disk cache unless force=true.
     const fs::path cache = transcript_cache_file(file_path);
-    if (fs::exists(cache)) {
+    if (!opts.force && fs::exists(cache, ec)) {
         try {
             std::ifstream ifs(cache, std::ios::binary);
             nlohmann::json j = nlohmann::json::parse(ifs);
@@ -641,30 +787,221 @@ TranscriptLookup get_or_create_transcript(const std::string& file_path, bool /*a
                     t.words.push_back({wj.value("start", 0.0), wj.value("end", 0.0), wj.value("text", "")});
                 }
             }
-            return {t.empty() ? "no_speech" : "ready", "", t};
+            res.ok = true;
+            res.status = t.empty() ? "no_speech" : "ready";
+            res.backend = "cache";
+            res.transcript = std::move(t);
+            return res;
         } catch (...) {
         }
     }
 
-    // 2. Check sidecar .srt / .vtt next to source media.
+    // 2. Check sidecar .srt / .vtt beside source media.
     const fs::path src = utf8_to_path(file_path);
     for (const char* ext : {".srt", ".vtt"}) {
         fs::path sidecar = src;
         sidecar.replace_extension(ext);
-        if (fs::exists(sidecar)) {
+        if (fs::exists(sidecar, ec)) {
             if (auto parsed = parse_sidecar_subtitles(sidecar)) {
                 store_transcript_cache(file_path, *parsed);
-                return {"ready", "Imported sidecar subtitles.", *parsed};
+                res.ok = true;
+                res.status = parsed->empty() ? "no_speech" : "ready";
+                res.backend = "sidecar";
+                res.note = "Imported sidecar subtitles.";
+                res.transcript = std::move(*parsed);
+                return res;
             }
         }
     }
 
-    // 3. Report pluggable local ASR setup guidance cleanly (zero crash, zero external network).
-    return {
-        "unavailable",
-        "No cached transcript or sidecar .srt/.vtt found. Place a whisper.cpp model (OPENEDITROOM_WHISPER_MODEL) or sidecar .srt beside the media to enable offline word-level transcription.",
-        std::nullopt
-    };
+    // 3. Try local whisper.cpp CLI if both binary & model are configured/discovered.
+    const std::string bin = find_whisper_binary(opts.whisper_bin);
+    const std::string model = find_whisper_model(opts.model_path);
+    if (!bin.empty() && !model.empty()) {
+        const fs::path work_dir = fs::temp_directory_path(ec) / ("openeditroom_asr_" + fnv1a_cache_key(file_path));
+        fs::create_directories(work_dir, ec);
+        const fs::path wav_path = work_dir / "audio_16k.wav";
+        const fs::path out_prefix = work_dir / "whisper_out";
+        const fs::path out_json = work_dir / "whisper_out.json";
+
+        if (write_pcm_16k_mono_wav(file_path, path_to_utf8(wav_path), opts.max_seconds)) {
+            const std::string lang_flag = (opts.language.empty() || opts.language == "auto") ? "auto" : opts.language;
+            const std::string cmd =
+                "\"" + bin + "\" -m \"" + model + "\" -f \"" + path_to_utf8(wav_path) +
+                "\" -l " + lang_flag + " -ojf -of \"" + path_to_utf8(out_prefix) + "\"";
+            const int rc = std::system(cmd.c_str());
+            if (rc == 0 && fs::exists(out_json, ec)) {
+                if (auto parsed = parse_whisper_json_output(out_json, opts.language)) {
+                    store_transcript_cache(file_path, *parsed);
+                    fs::remove_all(work_dir, ec);
+                    res.ok = true;
+                    res.status = "ready";
+                    res.backend = "whisper.cpp";
+                    res.note = "Transcribed offline via whisper.cpp.";
+                    res.transcript = std::move(*parsed);
+                    return res;
+                }
+            }
+        }
+        fs::remove_all(work_dir, ec);
+    }
+
+    // 4. Optional pure C++20 VAD speech-segment caption slot fallback (zero external dependencies).
+    if (opts.vad_fallback) {
+        const auto mono = decode_audio_mono(file_path, 16000, opts.max_seconds);
+        if (mono.empty()) {
+            res.ok = false;
+            res.status = "no_speech";
+            res.backend = "vad_segments";
+            res.note = "No audio stream decoded from media.";
+            return res;
+        }
+        // Compute 20ms RMS frames (10ms hop) and extract speech intervals above -34 dBFS.
+        constexpr size_t kWin = 320;
+        constexpr size_t kHop = 160;
+        constexpr double kThreshLin = 0.020; // ~ -34 dBFS
+        std::vector<std::pair<double, double>> spans;
+        double seg_start = -1.0;
+        for (size_t pos = 0; pos + kWin <= mono.size(); pos += kHop) {
+            double sq = 0.0;
+            for (size_t i = 0; i < kWin; ++i) sq += static_cast<double>(mono[pos + i]) * mono[pos + i];
+            const double rms = std::sqrt(sq / static_cast<double>(kWin));
+            const double t = static_cast<double>(pos) / 16000.0;
+            if (rms >= kThreshLin) {
+                if (seg_start < 0.0) seg_start = t;
+            } else if (seg_start >= 0.0) {
+                if (t - seg_start >= 0.25) spans.emplace_back(seg_start, t);
+                seg_start = -1.0;
+            }
+        }
+        if (seg_start >= 0.0) {
+            const double end_t = static_cast<double>(mono.size()) / 16000.0;
+            if (end_t - seg_start >= 0.25) spans.emplace_back(seg_start, end_t);
+        }
+        // Merge gaps < 0.40s into natural speech phrases.
+        std::vector<std::pair<double, double>> merged;
+        for (const auto& s : spans) {
+            if (!merged.empty() && (s.first - merged.back().second) < 0.40) {
+                merged.back().second = s.second;
+            } else {
+                merged.push_back(s);
+            }
+        }
+
+        Transcript t;
+        t.language = (opts.language.empty() || opts.language == "auto") ? "en" : opts.language;
+        for (size_t i = 0; i < merged.size(); ++i) {
+            t.words.push_back({
+                std::round(merged[i].first * 100.0) / 100.0,
+                std::round(merged[i].second * 100.0) / 100.0,
+                "[Speech " + std::to_string(i + 1) + "]"
+            });
+        }
+        res.ok = true;
+        res.status = t.empty() ? "no_speech" : "ready";
+        res.backend = "vad_segments";
+        res.note = t.empty()
+            ? "No active speech detected above -34 dBFS."
+            : "Generated " + std::to_string(t.words.size()) + " speech-activity caption slots (configure OPENEDITROOM_WHISPER_BIN + OPENEDITROOM_WHISPER_MODEL for full word-level ASR).";
+        res.transcript = std::move(t);
+        return res;
+    }
+
+    res.ok = false;
+    res.status = "unavailable";
+    res.backend = "none";
+    res.note = "No cached transcript, sidecar .srt/.vtt, or whisper.cpp binary+model found. Configure OPENEDITROOM_WHISPER_BIN & OPENEDITROOM_WHISPER_MODEL or enable vad_fallback.";
+    return res;
+}
+
+TranscriptLookup get_or_create_transcript(const std::string& file_path, bool allow_external_whisper) {
+    AsrOptions opts;
+    opts.force = false;
+    opts.vad_fallback = false;
+    if (!allow_external_whisper) {
+        opts.whisper_bin = "__disabled__";
+    }
+    const auto r = transcribe_media_offline(file_path, opts);
+    if (r.ok && !r.transcript.empty()) {
+        return {r.status, r.note, r.transcript};
+    }
+    return {r.status, r.note, std::nullopt};
+}
+
+int apply_transcript_to_captions(
+    Project& project,
+    const std::string& asset_id,
+    const Transcript& transcript,
+    int max_chars_per_line,
+    bool replace_existing
+) {
+    if (transcript.empty()) return 0;
+    const int max_chars = std::clamp(max_chars_per_line, 12, 96);
+
+    // Group words into concise readable caption cues respecting max_chars & pause gaps.
+    struct Cue { double start; double end; std::string text; };
+    std::vector<Cue> cues;
+    Cue cur{0.0, 0.0, ""};
+    for (const auto& w : transcript.words) {
+        if (w.text.empty()) continue;
+        const bool gap_break = !cur.text.empty() && (w.start - cur.end > 0.65);
+        const bool len_break = !cur.text.empty() && (static_cast<int>(cur.text.size() + 1 + w.text.size()) > max_chars);
+        if (gap_break || len_break) {
+            cues.push_back(cur);
+            cur = {w.start, w.end, w.text};
+        } else {
+            if (cur.text.empty()) cur.start = w.start;
+            else cur.text.push_back(' ');
+            cur.text += w.text;
+            cur.end = w.end;
+        }
+    }
+    if (!cur.text.empty()) cues.push_back(cur);
+    if (cues.empty()) return 0;
+
+    // Collect clips referencing `asset_id` (dedupe linked A/V pairs by choosing primary video/first clip).
+    std::vector<const Clip*> matching_clips;
+    std::set<std::string> seen_links;
+    for (const auto& c : project.clips) {
+        if (!asset_id.empty() && (!c.asset_id.has_value() || *c.asset_id != asset_id)) continue;
+        if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio) continue;
+        if (c.link_id.has_value()) {
+            if (seen_links.count(*c.link_id)) continue;
+            seen_links.insert(*c.link_id);
+        }
+        matching_clips.push_back(&c);
+    }
+
+    CaptionTrack ct = project.captions.value_or(CaptionTrack{});
+    ct.hidden = false;
+    if (replace_existing) ct.overrides.clear();
+
+    int added = 0;
+    if (matching_clips.empty()) {
+        for (const auto& q : cues) {
+            ct.overrides.push_back({std::round(q.start * 1000.0) / 1000.0, q.text});
+            ++added;
+        }
+    } else {
+        for (const Clip* c : matching_clips) {
+            const double sp = std::max(0.1, c->speed);
+            const double src_lo = c->source_start;
+            const double src_hi = c->source_start + c->duration * sp;
+            for (const auto& q : cues) {
+                if (q.end < src_lo + 0.02 || q.start > src_hi - 0.02) continue;
+                const double clamped_s = std::max(src_lo, q.start);
+                const double tl_t = c->start + (clamped_s - src_lo) / sp;
+                ct.overrides.push_back({std::round(tl_t * 1000.0) / 1000.0, q.text});
+                ++added;
+            }
+        }
+    }
+
+    std::sort(ct.overrides.begin(), ct.overrides.end(), [](const CaptionOverride& a, const CaptionOverride& b) {
+        return a.time < b.time;
+    });
+    project.captions = std::move(ct);
+    return added;
 }
 
 // ============================================================================

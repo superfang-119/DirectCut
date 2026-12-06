@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import type { HealthCheckReport, HealthIssue } from '../../../preload/index.d'
+import { getTranslations, type AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 import type { Project } from '../types/project'
 
 interface HealthCheckModalProps {
   project: Project
+  language: AppLanguage
   onApplyFixedProject: (nextProject: Project, summaryMsg: string) => void
   onClose: () => void
 }
@@ -26,9 +29,13 @@ function severityBadgeStyle(severity: HealthIssue['severity']): React.CSSPropert
 
 export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
   project,
+  language,
   onApplyFixedProject,
   onClose
 }) => {
+  const tr = getTranslations(language)
+  const ex = getExtraTranslations(language)
+
   const [report, setReport] = useState<HealthCheckReport | null>(null)
   const [loading, setLoading] = useState(false)
   const [fixing, setFixing] = useState(false)
@@ -115,9 +122,64 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
     }
   }
 
+  const handleRelinkFile = async (assetId: string): Promise<void> => {
+    if (!window.openEditroom?.relinkMediaFileDialog || fixing) return
+    setFixing(true)
+    setError('')
+    setStatusMsg('')
+    try {
+      const res = await window.openEditroom.relinkMediaFileDialog(assetId)
+      if (res.canceled) return
+      if (!res.ok) {
+        setError(res.error || 'Relink failed')
+        return
+      }
+      if (res.roomJson) {
+        const parsed = JSON.parse(res.roomJson) as { project?: Project }
+        const nextProj = (parsed.project ?? parsed) as Project
+        const msg = `${ex.relinkFile}: ${res.relinkedCount ?? 1} OK`
+        setStatusMsg(msg)
+        onApplyFixedProject(nextProj, msg)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setFixing(false)
+    }
+  }
+
+  const handleRelinkFolder = async (): Promise<void> => {
+    if (!window.openEditroom?.relinkMediaDirDialog || fixing) return
+    setFixing(true)
+    setError('')
+    setStatusMsg('')
+    try {
+      const res = await window.openEditroom.relinkMediaDirDialog()
+      if (res.canceled) return
+      if (!res.ok) {
+        setError(res.error || 'Relink folder failed')
+        return
+      }
+      if (res.roomJson && (res.relinkedCount ?? 0) > 0) {
+        const parsed = JSON.parse(res.roomJson) as { project?: Project }
+        const nextProj = (parsed.project ?? parsed) as Project
+        const msg = `${ex.relinkFolder}: ${res.relinkedCount} OK`
+        setStatusMsg(msg)
+        onApplyFixedProject(nextProj, msg)
+      } else {
+        setStatusMsg(`${ex.relinkFolder}: 0 matched`)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setFixing(false)
+    }
+  }
+
   const score = report ? Math.max(0, Math.min(100, Math.round(report.score))) : 100
   const issues = report?.issues ?? []
   const fixableCount = report?.summary?.auto_fixable ?? issues.filter((i) => i.auto_fixable).length
+  const hasMissingMedia = issues.some((i) => i.code === 'MISSING_MEDIA')
 
   return (
     <div
@@ -129,17 +191,14 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
       <div className="modal-sheet health-sheet">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
-            <div style={{ fontSize: 14, fontWeight: 600 }}>Project Health Check</div>
-            <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
-              7-point timeline &amp; media diagnostics with one-click safe auto-fix
-            </div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>{ex.healthTitle}</div>
+            <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>{ex.healthSubtitle}</div>
           </div>
-          <button className="tool-btn" onClick={onClose} disabled={fixing} title="Close (Esc)">
+          <button className="tool-btn" onClick={onClose} disabled={fixing} title={`${tr.close} (Esc)`}>
             ✕
           </button>
         </div>
 
-        {/* Health Score Header Card */}
         <div className="health-score-card">
           <div className="health-score-ring mono" style={{ borderColor: scoreColor(score), color: scoreColor(score) }}>
             {loading ? '…' : score}
@@ -147,30 +206,36 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 13, fontWeight: 600 }}>
               {loading
-                ? 'Scanning project...'
+                ? ex.healthScanning
                 : issues.length === 0
-                  ? 'All clear — ready to master'
-                  : `${issues.length} diagnostic ${issues.length === 1 ? 'item' : 'items'} found`}
+                  ? ex.healthAllClear
+                  : `${issues.length} ${ex.healthItemsFound}`}
             </div>
             <div className="health-summary-pills mono">
-              <span style={{ color: '#ff6b5b' }}>Errors: {report?.summary?.errors ?? 0}</span>
-              <span style={{ color: '#f2c14e' }}>Warnings: {report?.summary?.warnings ?? 0}</span>
-              <span style={{ color: '#6ba8f8' }}>Info: {report?.summary?.info ?? 0}</span>
-              <span style={{ color: '#46d997' }}>Auto-fixable: {fixableCount}</span>
+              <span style={{ color: '#ff6b5b' }}>{ex.healthErrors}: {report?.summary?.errors ?? 0}</span>
+              <span style={{ color: '#f2c14e' }}>{ex.healthWarnings}: {report?.summary?.warnings ?? 0}</span>
+              <span style={{ color: '#6ba8f8' }}>{ex.healthInfo}: {report?.summary?.info ?? 0}</span>
+              <span style={{ color: '#46d997' }}>{ex.healthAutoFixable}: {fixableCount}</span>
             </div>
             {report?.loudness && typeof report.loudness.integrated_lufs === 'number' && (
               <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-dim)', marginTop: 4 }}>
-                Loudness: {report.loudness.integrated_lufs.toFixed(1)} LUFS · True Peak:{' '}
+                {ex.exportLoudness}: {report.loudness.integrated_lufs.toFixed(1)} LUFS · True Peak:{' '}
                 {(report.loudness.true_peak_dbtp ?? -1).toFixed(2)} dBTP
               </div>
             )}
           </div>
-          <button className="tool-btn" disabled={loading || fixing} onClick={() => void runScan(checkLoudness)}>
-            Re-scan
-          </button>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            {hasMissingMedia && (
+              <button className="tool-btn active" disabled={loading || fixing} onClick={() => void handleRelinkFolder()}>
+                {ex.relinkFolder}
+              </button>
+            )}
+            <button className="tool-btn" disabled={loading || fixing} onClick={() => void runScan(checkLoudness)}>
+              {ex.healthRescan}
+            </button>
+          </div>
         </div>
 
-        {/* Options */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
           <label className="inspector-check">
             <input
@@ -179,7 +244,7 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
               onChange={(e) => setCheckLoudness(e.target.checked)}
               disabled={loading || fixing}
             />
-            <span>Include loudness risk check (ITU-R BS.1770)</span>
+            <span>{ex.healthIncludeLoudness}</span>
           </label>
           <label className="inspector-check">
             <input
@@ -188,11 +253,10 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
               onChange={(e) => setPruneUnused(e.target.checked)}
               disabled={fixing}
             />
-            <span>Allow pruning unused media on Fix All</span>
+            <span>{ex.healthAllowPrune}</span>
           </label>
         </div>
 
-        {/* Issue list */}
         <div className="health-issue-list">
           {error && (
             <div className="mono" style={{ color: '#ff6b5b', fontSize: 11, padding: '8px 10px' }}>
@@ -201,7 +265,7 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
           )}
           {!loading && !error && issues.length === 0 && (
             <div style={{ textAlign: 'center', color: 'var(--text-faint)', padding: '22px 10px' }}>
-              No missing media, gaps, orphan links, or title safe-area issues detected.
+              {ex.healthEmptyOk}
             </div>
           )}
           {issues.map((issue) => (
@@ -222,15 +286,35 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--text)', lineHeight: 1.4 }}>{issue.message}</div>
               </div>
+              {issue.code === 'MISSING_MEDIA' && issue.targets && issue.targets.length > 0 && (
+                <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="tool-btn active"
+                    disabled={fixing}
+                    onClick={() => void handleRelinkFile(issue.targets![0])}
+                  >
+                    {ex.relinkFile}
+                  </button>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    disabled={fixing}
+                    onClick={() => void handleRelinkFolder()}
+                  >
+                    {ex.relinkFolder}
+                  </button>
+                </div>
+              )}
               {issue.auto_fixable && (
                 <button
                   type="button"
                   className="tool-btn active"
                   disabled={fixing}
                   onClick={() => void handleAutoFix([issue.code])}
-                  title={issue.fix_action || `Fix ${issue.code}`}
+                  title={issue.fix_action || `${ex.healthFix} ${issue.code}`}
                 >
-                  Fix
+                  {ex.healthFix}
                 </button>
               )}
             </div>
@@ -245,14 +329,14 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
           <button className="pill-btn" onClick={onClose} disabled={fixing}>
-            Close
+            {tr.close}
           </button>
           <button
             className="pill-btn prominent"
             disabled={fixing || loading || fixableCount === 0}
             onClick={() => void handleAutoFix(undefined)}
           >
-            {fixing ? 'Fixing…' : `Fix All (${fixableCount})`}
+            {fixing ? ex.healthFixing : `${ex.healthFixAll} (${fixableCount})`}
           </button>
         </div>
       </div>

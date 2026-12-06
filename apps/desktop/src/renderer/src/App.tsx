@@ -20,6 +20,7 @@ import { SettingsModal } from './components/SettingsModal'
 import { ShortcutsModal } from './components/ShortcutsModal'
 import { SwarmOverlay } from './components/SwarmOverlay'
 import { TimelineCanvas } from './components/TimelineCanvas'
+import { ViewerOverlay } from './components/ViewerOverlay'
 import {
   detectInitialLanguage,
   getTranslations,
@@ -27,6 +28,7 @@ import {
   normalizeLanguage,
   type AppLanguage
 } from './i18n'
+import { getExtraTranslations } from './i18nExtra'
 import {
   applyClipAttributesToProject,
   Clip,
@@ -206,6 +208,8 @@ export const App: React.FC = () => {
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showHealthModal, setShowHealthModal] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [showGuides, setShowGuides] = useState(false)
+  const [overlayEnabled, setOverlayEnabled] = useState(true)
   const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
   const [swarmEnabled, setSwarmEnabled] = useState(true)
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
@@ -293,6 +297,7 @@ export const App: React.FC = () => {
 
   const resolvedTheme: ResolvedTheme = theme === 'system' ? (systemLight ? 'light' : 'dark') : theme
   const tr = useMemo(() => getTranslations(language), [language])
+  const ex = useMemo(() => getExtraTranslations(language), [language])
   const totalDur = projectDuration(project)
   const selectedClip = project.clips.find((c) => c.id === selectedClipId) ?? null
   const folders: MediaFolder[] = project.folders ?? []
@@ -549,6 +554,10 @@ export const App: React.FC = () => {
         pendingMcpUiRef.current.set('show_hidden_media', patch.show_hidden_media)
         setShowHiddenMedia(patch.show_hidden_media)
       }
+      if (typeof patch.show_guides === 'boolean') {
+        pendingMcpUiRef.current.set('show_guides', patch.show_guides)
+        setShowGuides(patch.show_guides)
+      }
       if (
         patch.modal === 'none' ||
         patch.modal === 'export' ||
@@ -640,7 +649,8 @@ export const App: React.FC = () => {
       scope_mode: scopeMode,
       selected_clip_id: selectedClipId,
       active_folder: activeFolderId,
-      show_hidden_media: showHiddenMedia
+      show_hidden_media: showHiddenMedia,
+      show_guides: showGuides
     }
     const prev = prevRenderedUiRef.current
     const delta: Record<string, unknown> = {}
@@ -678,7 +688,8 @@ export const App: React.FC = () => {
     scopeMode,
     selectedClipId,
     activeFolderId,
-    showHiddenMedia
+    showHiddenMedia,
+    showGuides
   ])
 
   // Sync project JSON to C++20 engine ONLY when local UI edits advanced localSyncSeqRef.
@@ -1819,6 +1830,22 @@ export const App: React.FC = () => {
     tr
   ])
 
+  const handleRelinkMediaFile = useCallback(async (assetId: string) => {
+    if (!window.openEditroom?.relinkMediaFileDialog) return
+    const res = await window.openEditroom.relinkMediaFileDialog(assetId)
+    if (res.canceled) return
+    if (!res.ok) {
+      showToast(res.error || 'Relink failed', 3000)
+      return
+    }
+    if (res.roomJson) {
+      const parsed = JSON.parse(res.roomJson) as { project?: Project }
+      const nextProj = (parsed.project ?? parsed) as Project
+      mutateProject(() => nextProj)
+      showToast(`${ex.relinkFile}: ${res.newPath?.split(/[\\/]/).pop() ?? 'OK'}`, 2600)
+    }
+  }, [ex.relinkFile, mutateProject, showToast])
+
   const openMediaContextMenu = useCallback((asset: MediaAsset, clientX: number, clientY: number) => {
     const curFolders = projectRef.current.folders ?? []
     const isHidden = (projectRef.current.hiddenMedia ?? []).includes(asset.id)
@@ -1826,27 +1853,31 @@ export const App: React.FC = () => {
 
     const items: ContextMenuItem[] = [
       {
-        label: 'Add to Timeline',
+        label: ex.ctxAddToTimeline,
         onSelect: () => appendAssetToTimeline(asset)
+      },
+      {
+        label: ex.ctxRelinkMedia,
+        onSelect: () => void handleRelinkMediaFile(asset.id)
       },
       { type: 'separator' },
       ...(currentFolder
         ? [
             {
-              label: 'Move to Root (No Folder)',
+              label: ex.ctxMoveToRoot,
               onSelect: () => handleMoveAssetToFolder(asset.id, null)
             } as ContextMenuItem
           ]
         : []),
       ...curFolders.map(
         (f): ContextMenuItem => ({
-          label: `Move to "${f.name}"`,
+          label: `${ex.ctxMoveToFolder} "${f.name}"`,
           checked: currentFolder?.id === f.id,
           onSelect: () => handleMoveAssetToFolder(asset.id, f.id)
         })
       ),
       {
-        label: '+ New Folder with Media...',
+        label: ex.ctxNewFolderWithMedia,
         onSelect: () => {
           setFolderDraftMode({ kind: 'create', moveAssetId: asset.id })
           setFolderDraftName('')
@@ -1854,30 +1885,30 @@ export const App: React.FC = () => {
       },
       { type: 'separator' },
       {
-        label: isHidden ? 'Unhide Media' : 'Hide Media',
+        label: isHidden ? ex.ctxUnhideMedia : ex.ctxHideMedia,
         onSelect: () => handleToggleHideAsset(asset.id)
       }
     ]
     setContextMenu({ x: clientX, y: clientY, items })
-  }, [appendAssetToTimeline, handleMoveAssetToFolder, handleToggleHideAsset])
+  }, [appendAssetToTimeline, ex, handleMoveAssetToFolder, handleRelinkMediaFile, handleToggleHideAsset])
 
   const openFolderContextMenu = useCallback((folder: MediaFolder, clientX: number, clientY: number) => {
     const items: ContextMenuItem[] = [
       {
-        label: 'Rename Folder...',
+        label: ex.ctxRenameFolder,
         onSelect: () => {
           setFolderDraftMode({ kind: 'rename', folderId: folder.id })
           setFolderDraftName(folder.name)
         }
       },
       {
-        label: 'Delete Folder',
+        label: ex.ctxDeleteFolder,
         danger: true,
         onSelect: () => handleDeleteFolder(folder.id)
       }
     ]
     setContextMenu({ x: clientX, y: clientY, items })
-  }, [handleDeleteFolder])
+  }, [ex, handleDeleteFolder])
 
   const updateSelectedGrade = (patch: Partial<ColorGrade>, commit = false): void => {
     const targets = selectedClipIdsRef.current.size > 0
@@ -2241,11 +2272,11 @@ export const App: React.FC = () => {
           <button
             className="pill-btn mono"
             onClick={() => setShowMcpModal(true)}
-            title={`Configure local ${mcpStatus?.toolCount ?? 62}-tool full-software MCP Server (:${mcpStatus?.port || 47920})`}
+            title={`Configure local ${mcpStatus?.toolCount ?? 64}-tool full-software MCP Server (:${mcpStatus?.port || 47920})`}
           >
             <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
             <span>
-              MCP {mcpStatus?.toolCount ?? 62}
+              MCP {mcpStatus?.toolCount ?? 64}
               <span className="titlebar-mcp-port"> · :{mcpStatus?.port || 47920}</span>
               {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
             </span>
@@ -2578,13 +2609,51 @@ export const App: React.FC = () => {
 
         <main className="preview-pane" data-swarm-zone="preview">
           <div ref={viewerStageRef} className="viewer-stage">
-            <canvas
-              ref={previewCanvasRef}
-              width={computePreviewRenderSize(project.width, project.height).w}
-              height={computePreviewRenderSize(project.width, project.height).h}
-              className="viewer-frame"
-              style={{ width: viewerCssSize.w, height: viewerCssSize.h }}
-            />
+            <div className="viewer-stage-controls">
+              <button
+                type="button"
+                className={`tool-btn ${showGuides ? 'active' : ''}`}
+                style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                onClick={() => setShowGuides((v) => !v)}
+                title={ex.guidesBtn}
+              >
+                ⊞ {ex.guidesBtn}
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${overlayEnabled ? 'active' : ''}`}
+                style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                onClick={() => setOverlayEnabled((v) => !v)}
+                title={ex.overlayBtn}
+              >
+                ✥ {ex.overlayBtn}
+              </button>
+            </div>
+            <div className="viewer-canvas-wrap" style={{ width: viewerCssSize.w, height: viewerCssSize.h }}>
+              <canvas
+                ref={previewCanvasRef}
+                width={computePreviewRenderSize(project.width, project.height).w}
+                height={computePreviewRenderSize(project.width, project.height).h}
+                className="viewer-frame"
+                style={{ width: viewerCssSize.w, height: viewerCssSize.h }}
+              />
+              <ViewerOverlay
+                width={viewerCssSize.w}
+                height={viewerCssSize.h}
+                selectedClip={selectedClip}
+                showGuides={showGuides}
+                overlayEnabled={overlayEnabled}
+                onUpdateClipLive={updateSelectedClipLive}
+                onCommit={commitLive}
+                labels={{
+                  guides: ex.guidesBtn,
+                  overlay: ex.overlayBtn,
+                  maskMode: ex.overlayMask,
+                  transformMode: ex.overlayTransform,
+                  resetHint: tr.reset
+                }}
+              />
+            </div>
           </div>
 
           <div className="transport-bar">
@@ -2674,6 +2743,7 @@ export const App: React.FC = () => {
                 <InspectorCaptions
                   project={project}
                   projectName={projectTitle}
+                  language={language}
                   playheadRef={playheadRef}
                   onMutateProject={mutateProject}
                   onLiveProject={liveProject}
@@ -2701,6 +2771,7 @@ export const App: React.FC = () => {
                       <InspectorCaptions
                         project={project}
                         projectName={projectTitle}
+                        language={language}
                         playheadRef={playheadRef}
                         onMutateProject={mutateProject}
                         onLiveProject={liveProject}
@@ -2715,6 +2786,7 @@ export const App: React.FC = () => {
                 {selectedClip.kind === 'text' && (
                   <TextInspectorSection
                     clip={selectedClip}
+                    language={language}
                     onUpdateClipLive={updateSelectedClipLive}
                     onCommit={commitLive}
                   />
@@ -2723,6 +2795,7 @@ export const App: React.FC = () => {
                 {selectedClip.kind === 'solid' && (
                   <SolidInspectorSection
                     clip={selectedClip}
+                    language={language}
                     onUpdateClipLive={updateSelectedClipLive}
                     onCommit={commitLive}
                   />
@@ -2902,6 +2975,7 @@ export const App: React.FC = () => {
                 <InspectorEffects
                   clip={selectedClip}
                   grade={grade}
+                  language={language}
                   histogram64={histogram64}
                   scopes={videoScopes}
                   scopeMode={scopeMode}
@@ -3238,7 +3312,7 @@ export const App: React.FC = () => {
         />
       )}
 
-      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+      {showShortcuts && <ShortcutsModal language={language} onClose={() => setShowShortcuts(false)} />}
 
       {showSettings && (
         <SettingsModal
@@ -3247,7 +3321,7 @@ export const App: React.FC = () => {
           resolvedTheme={resolvedTheme}
           swarmEnabled={swarmEnabled}
           mcpPort={mcpStatus?.port || 47920}
-          mcpToolCount={mcpStatus?.toolCount ?? 62}
+          mcpToolCount={mcpStatus?.toolCount ?? 64}
           onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
           onChangeTheme={handleChangeTheme}
           onToggleSwarm={(next) => {
@@ -3263,6 +3337,7 @@ export const App: React.FC = () => {
       {showHealthModal && (
         <HealthCheckModal
           project={project}
+          language={language}
           onApplyFixedProject={(nextProj, summaryMsg) => {
             mutateProject(() => nextProj)
             showToast(summaryMsg, 3200)
@@ -3275,6 +3350,7 @@ export const App: React.FC = () => {
         <ExportModal
           project={project}
           projectName={projectTitle}
+          language={language}
           onClose={() => setShowExport(false)}
         />
       )}
@@ -3282,6 +3358,7 @@ export const App: React.FC = () => {
       {showMcpModal && (
         <McpAgentsModal
           status={mcpStatus}
+          language={language}
           onStatusChange={setMcpStatus}
           onClose={() => setShowMcpModal(false)}
         />
@@ -3290,6 +3367,7 @@ export const App: React.FC = () => {
       <MagicBar
         open={showMagicBar}
         project={project}
+        language={language}
         playheadRef={playheadRef}
         selectedClipId={selectedClipId}
         swarmEnabled={swarmEnabled}

@@ -48,6 +48,7 @@ const AVCodec* pick_video_encoder(ExportCodec codec, std::string& chosen_name) {
 
 AVCodecContext* open_working_video_encoder(
     ExportCodec codec,
+    ExportColorSpace color_space,
     uint32_t width,
     uint32_t height,
     double fps,
@@ -55,16 +56,60 @@ AVCodecContext* open_working_video_encoder(
     bool global_header,
     std::string& chosen_name
 ) {
-    std::vector<const char*> candidates;
-    if (codec == ExportCodec::Hevc) {
-        candidates = {"hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264", "mpeg4"};
+    struct Candidate {
+        const char* name;
+        AVPixelFormat pix_fmt;
+        const char* profile;
+    };
+    std::vector<Candidate> candidates;
+    if (codec == ExportCodec::ProRes4444) {
+        candidates = {
+            {"prores_ks", AV_PIX_FMT_YUVA444P10LE, "4"},
+            {"prores_ks", AV_PIX_FMT_YUV422P10LE,  "3"},
+            {"prores_aw", AV_PIX_FMT_YUV422P10LE,  "3"},
+            {"prores",    AV_PIX_FMT_YUV422P10LE,  "3"}
+        };
+    } else if (codec == ExportCodec::ProRes422HQ) {
+        candidates = {
+            {"prores_ks", AV_PIX_FMT_YUV422P10LE, "3"},
+            {"prores_aw", AV_PIX_FMT_YUV422P10LE, "3"},
+            {"prores",    AV_PIX_FMT_YUV422P10LE, "3"}
+        };
+    } else if (codec == ExportCodec::Hevc10) {
+        candidates = {
+            {"hevc_nvenc", AV_PIX_FMT_P010LE,       "main10"},
+            {"hevc_qsv",   AV_PIX_FMT_P010LE,       "main10"},
+            {"hevc_amf",   AV_PIX_FMT_P010LE,       "main10"},
+            {"hevc_nvenc", AV_PIX_FMT_YUV420P,      nullptr},
+            {"hevc_mf",    AV_PIX_FMT_YUV420P,      nullptr},
+            {"h264_nvenc", AV_PIX_FMT_YUV420P,      nullptr},
+            {"mpeg4",      AV_PIX_FMT_YUV420P,      nullptr}
+        };
+    } else if (codec == ExportCodec::Hevc) {
+        candidates = {
+            {"hevc_nvenc", AV_PIX_FMT_YUV420P, nullptr},
+            {"hevc_qsv",   AV_PIX_FMT_YUV420P, nullptr},
+            {"hevc_amf",   AV_PIX_FMT_YUV420P, nullptr},
+            {"hevc_mf",    AV_PIX_FMT_YUV420P, nullptr},
+            {"h264_nvenc", AV_PIX_FMT_YUV420P, nullptr},
+            {"h264_mf",    AV_PIX_FMT_YUV420P, nullptr},
+            {"libopenh264", AV_PIX_FMT_YUV420P, nullptr},
+            {"mpeg4",      AV_PIX_FMT_YUV420P, nullptr}
+        };
     } else {
-        candidates = {"h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264", "mpeg4"};
+        candidates = {
+            {"h264_nvenc", AV_PIX_FMT_YUV420P, nullptr},
+            {"h264_qsv",   AV_PIX_FMT_YUV420P, nullptr},
+            {"h264_amf",   AV_PIX_FMT_YUV420P, nullptr},
+            {"h264_mf",    AV_PIX_FMT_YUV420P, nullptr},
+            {"libopenh264", AV_PIX_FMT_YUV420P, nullptr},
+            {"mpeg4",      AV_PIX_FMT_YUV420P, nullptr}
+        };
     }
 
     const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
-    for (const char* name : candidates) {
-        const AVCodec* enc = avcodec_find_encoder_by_name(name);
+    for (const auto& cand : candidates) {
+        const AVCodec* enc = avcodec_find_encoder_by_name(cand.name);
         if (!enc) continue;
         AVCodecContext* ctx = avcodec_alloc_context3(enc);
         if (!ctx) continue;
@@ -73,19 +118,41 @@ AVCodecContext* open_working_video_encoder(
         ctx->height = static_cast<int>(height);
         ctx->time_base = {1, fps_i};
         ctx->framerate = {fps_i, 1};
-        ctx->gop_size = fps_i * 2;
+        ctx->gop_size = (std::strncmp(cand.name, "prores", 6) == 0) ? 1 : (fps_i * 2);
         ctx->max_b_frames = 0;
-        ctx->pix_fmt = AV_PIX_FMT_YUV420P;
-        ctx->bit_rate = static_cast<int64_t>(bitrate_kbps) * 1000;
+        ctx->pix_fmt = cand.pix_fmt;
+        if (std::strncmp(cand.name, "prores", 6) != 0) {
+            ctx->bit_rate = static_cast<int64_t>(bitrate_kbps) * 1000;
+        }
+        ctx->color_range = AVCOL_RANGE_MPEG;
+        if (color_space == ExportColorSpace::HdrHlg) {
+            ctx->color_primaries = AVCOL_PRI_BT2020;
+            ctx->colorspace = AVCOL_SPC_BT2020_NCL;
+            ctx->color_trc = AVCOL_TRC_ARIB_STD_B67;
+        } else if (color_space == ExportColorSpace::HdrPq) {
+            ctx->color_primaries = AVCOL_PRI_BT2020;
+            ctx->colorspace = AVCOL_SPC_BT2020_NCL;
+            ctx->color_trc = AVCOL_TRC_SMPTE2084;
+        } else {
+            ctx->color_primaries = AVCOL_PRI_BT709;
+            ctx->colorspace = AVCOL_SPC_BT709;
+            ctx->color_trc = AVCOL_TRC_BT709;
+        }
         if (global_header) ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
-        if (std::strstr(name, "nvenc") != nullptr) {
+        if (std::strstr(cand.name, "nvenc") != nullptr) {
             av_opt_set(ctx->priv_data, "preset", "p4", 0);
             av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+            if (cand.profile) av_opt_set(ctx->priv_data, "profile", cand.profile, 0);
+        } else if (std::strncmp(cand.name, "prores", 6) == 0) {
+            if (cand.profile) av_opt_set(ctx->priv_data, "profile", cand.profile, 0);
+            av_opt_set(ctx->priv_data, "vendor", "apl0", 0);
+        } else if (cand.profile) {
+            av_opt_set(ctx->priv_data, "profile", cand.profile, 0);
         }
 
         if (avcodec_open2(ctx, enc, nullptr) >= 0) {
-            chosen_name = name;
+            chosen_name = cand.name;
             return ctx;
         }
         avcodec_free_context(&ctx);
@@ -480,19 +547,22 @@ ExportResult export_project(
         return res;
     }
 
-    // MP4 hardware/LGPL video + AAC audio export path.
+    // MP4 / MOV (H.264 / HEVC 8&10-bit HDR / ProRes 422HQ & 4444) video + AAC/PCM24 audio export path.
+    const bool is_prores = (options.codec == ExportCodec::ProRes422HQ || options.codec == ExportCodec::ProRes4444);
+    const bool use_mov = (options.format == ExportFormat::Mov) || is_prores;
+    const char* container_fmt = use_mov ? "mov" : "mp4";
     AVFormatContext* fmt = nullptr;
-    if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", options.output_path.c_str()) < 0 || !fmt) {
-        res.error = "Failed to allocate MP4 output context";
+    if (avformat_alloc_output_context2(&fmt, nullptr, container_fmt, options.output_path.c_str()) < 0 || !fmt) {
+        res.error = std::string("Failed to allocate ") + container_fmt + " output context";
         return res;
     }
 
-    const int auto_kbps = std::max(1500, static_cast<int>((static_cast<double>(out_w) * out_h * std::min(fps, 60.0) * 0.2) / 1000.0));
+    const int auto_kbps = std::max(1500, static_cast<int>((static_cast<double>(out_w) * out_h * std::min(fps, 60.0) * (options.codec == ExportCodec::Hevc10 ? 0.24 : 0.20)) / 1000.0));
     const int target_kbps = options.video_bitrate_kbps > 0 ? options.video_bitrate_kbps : auto_kbps;
     const bool global_hdr = (fmt->oformat->flags & AVFMT_GLOBALHEADER) != 0;
 
     std::string chosen_enc;
-    AVCodecContext* vctx = open_working_video_encoder(options.codec, out_w, out_h, fps, target_kbps, global_hdr, chosen_enc);
+    AVCodecContext* vctx = open_working_video_encoder(options.codec, options.color_space, out_w, out_h, fps, target_kbps, global_hdr, chosen_enc);
     if (!vctx) {
         avformat_free_context(fmt);
         res.error = "No usable video encoder available";
@@ -506,24 +576,31 @@ ExportResult export_project(
     AVCodecContext* actx = nullptr;
     AVStream* ast = nullptr;
     SwrContext* aswr = nullptr;
+    bool audio_is_pcm24 = false;
     if (options.include_audio) {
-        const AVCodec* aenc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        const AVCodec* aenc = is_prores
+            ? avcodec_find_encoder(AV_CODEC_ID_PCM_S24LE)
+            : avcodec_find_encoder(AV_CODEC_ID_AAC);
+        if (!aenc) aenc = avcodec_find_encoder(AV_CODEC_ID_AAC);
         if (aenc) {
+            audio_is_pcm24 = (aenc->id == AV_CODEC_ID_PCM_S24LE);
             actx = avcodec_alloc_context3(aenc);
             actx->sample_rate = AudioMixerCore::kSampleRate;
             AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
             av_channel_layout_copy(&actx->ch_layout, &ch);
-            actx->sample_fmt = AV_SAMPLE_FMT_FLTP;
-            actx->bit_rate = static_cast<int64_t>(options.audio_bitrate_kbps) * 1000;
+            actx->sample_fmt = audio_is_pcm24 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_FLTP;
+            if (!audio_is_pcm24) actx->bit_rate = static_cast<int64_t>(options.audio_bitrate_kbps) * 1000;
             actx->time_base = {1, static_cast<int>(AudioMixerCore::kSampleRate)};
             if (global_hdr) actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             if (avcodec_open2(actx, aenc, nullptr) >= 0) {
                 ast = avformat_new_stream(fmt, nullptr);
                 avcodec_parameters_from_context(ast->codecpar, actx);
                 ast->time_base = actx->time_base;
-                swr_alloc_set_opts2(&aswr, &ch, AV_SAMPLE_FMT_FLTP, AudioMixerCore::kSampleRate,
-                                    &ch, AV_SAMPLE_FMT_FLT, AudioMixerCore::kSampleRate, 0, nullptr);
-                swr_init(aswr);
+                if (!audio_is_pcm24) {
+                    swr_alloc_set_opts2(&aswr, &ch, AV_SAMPLE_FMT_FLTP, AudioMixerCore::kSampleRate,
+                                        &ch, AV_SAMPLE_FMT_FLT, AudioMixerCore::kSampleRate, 0, nullptr);
+                    swr_init(aswr);
+                }
             } else {
                 avcodec_free_context(&actx);
             }
@@ -535,7 +612,7 @@ ExportResult export_project(
         if (actx) avcodec_free_context(&actx);
         avcodec_free_context(&vctx);
         avformat_free_context(fmt);
-        res.error = "Failed to open MP4 output file for writing";
+        res.error = "Failed to open output file for writing";
         return res;
     }
 
@@ -555,13 +632,17 @@ ExportResult export_project(
 
     SwsContext* vsws = sws_getContext(
         static_cast<int>(out_w), static_cast<int>(out_h), AV_PIX_FMT_RGBA,
-        static_cast<int>(out_w), static_cast<int>(out_h), AV_PIX_FMT_YUV420P,
+        static_cast<int>(out_w), static_cast<int>(out_h), vctx->pix_fmt,
         SWS_BILINEAR, nullptr, nullptr, nullptr
     );
     AVFrame* vframe = av_frame_alloc();
-    vframe->format = AV_PIX_FMT_YUV420P;
+    vframe->format = vctx->pix_fmt;
     vframe->width = static_cast<int>(out_w);
     vframe->height = static_cast<int>(out_h);
+    vframe->color_range = vctx->color_range;
+    vframe->color_primaries = vctx->color_primaries;
+    vframe->colorspace = vctx->colorspace;
+    vframe->color_trc = vctx->color_trc;
     av_frame_get_buffer(vframe, 32);
 
     AVPacket* pkt = av_packet_alloc();
@@ -685,8 +766,8 @@ ExportResult export_project(
     avcodec_send_frame(vctx, nullptr);
     write_packets(fmt, vctx, vst, pkt);
 
-    // 2. Render & encode AAC audio track from mastered_audio buffer.
-    if (actx && ast && aswr) {
+    // 2. Render & encode AAC (MP4) or lossless 24-bit PCM (MOV/ProRes) audio track from mastered_audio buffer.
+    if (actx && ast && (audio_is_pcm24 || aswr)) {
         const int frame_sz = actx->frame_size > 0 ? actx->frame_size : 1024;
         AVFrame* aframe = av_frame_alloc();
         AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
@@ -695,13 +776,21 @@ ExportResult export_project(
         while (written < audio_total_samples) {
             const int n = static_cast<int>(std::min<int64_t>(frame_sz, audio_total_samples - written));
             const float* src_ptr = mastered_audio.data() + static_cast<size_t>(written) * 2;
-            aframe->format = AV_SAMPLE_FMT_FLTP;
+            aframe->format = audio_is_pcm24 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_FLTP;
             av_channel_layout_copy(&aframe->ch_layout, &ch);
             aframe->sample_rate = AudioMixerCore::kSampleRate;
             aframe->nb_samples = n;
             av_frame_get_buffer(aframe, 0);
-            const uint8_t* in_ptrs[1] = {reinterpret_cast<const uint8_t*>(src_ptr)};
-            swr_convert(aswr, aframe->extended_data, n, in_ptrs, n);
+            if (audio_is_pcm24) {
+                auto* dst = reinterpret_cast<int32_t*>(aframe->data[0]);
+                for (int i = 0; i < n * 2; ++i) {
+                    const double clamped = std::clamp(static_cast<double>(src_ptr[i]), -1.0, 1.0);
+                    dst[i] = static_cast<int32_t>(std::llround(clamped * 2147483392.0));
+                }
+            } else {
+                const uint8_t* in_ptrs[1] = {reinterpret_cast<const uint8_t*>(src_ptr)};
+                swr_convert(aswr, aframe->extended_data, n, in_ptrs, n);
+            }
             aframe->pts = written;
             avcodec_send_frame(actx, aframe);
             write_packets(fmt, actx, ast, pkt);
@@ -749,7 +838,7 @@ bool generate_synthetic_test_mp4(
 
     const bool global_hdr = (fmt->oformat->flags & AVFMT_GLOBALHEADER) != 0;
     std::string enc_name;
-    AVCodecContext* vctx = open_working_video_encoder(ExportCodec::H264, width, height, fps_i, 4000, global_hdr, enc_name);
+    AVCodecContext* vctx = open_working_video_encoder(ExportCodec::H264, ExportColorSpace::Sdr709, width, height, fps_i, 4000, global_hdr, enc_name);
     if (!vctx) {
         avformat_free_context(fmt);
         return false;

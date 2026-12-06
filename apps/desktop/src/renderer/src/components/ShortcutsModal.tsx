@@ -1,6 +1,9 @@
 import React, { useEffect } from 'react'
+import { getTranslations, type AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 
 interface ShortcutsModalProps {
+  language: AppLanguage
   onClose: () => void
 }
 
@@ -9,53 +12,10 @@ interface ShortcutGroup {
   items: Array<{ keys: string; desc: string }>
 }
 
-const SHORTCUT_GROUPS: ShortcutGroup[] = [
-  {
-    title: 'PLAYBACK & SHUTTLE',
-    items: [
-      { keys: 'Space', desc: 'Play / Pause' },
-      { keys: 'J', desc: 'Shuttle reverse (1× / 2× / 4×)' },
-      { keys: 'K', desc: 'Pause / Stop shuttle' },
-      { keys: 'L', desc: 'Shuttle forward (1× / 2× / 4×)' },
-      { keys: '← / →', desc: 'Step 1 frame backward / forward' },
-      { keys: 'Shift + ← / →', desc: 'Jump ±1 second' },
-      { keys: 'Home / End', desc: 'Jump to timeline start / end' }
-    ]
-  },
-  {
-    title: 'TIMELINE EDITING',
-    items: [
-      { keys: 'V / C', desc: 'Select tool / Blade tool' },
-      { keys: 'B', desc: 'Split clip(s) at playhead' },
-      { keys: 'Q / W', desc: 'Ripple trim head / tail to playhead' },
-      { keys: 'Ctrl + D', desc: 'Duplicate selected clip(s)' },
-      { keys: 'Ctrl + Shift + C / V', desc: 'Copy / Paste clip attributes' },
-      { keys: 'D', desc: 'Mute / Unmute selected clip(s)' },
-      { keys: 'Del / Shift+Del', desc: 'Delete / Ripple delete selected clip(s)' },
-      { keys: 'Z', desc: 'Zoom timeline to fit full sequence' },
-      { keys: 'Shift/Ctrl+Click & Drag', desc: 'Multi-select clips / Marquee box select' },
-      { keys: 'Corner Handles', desc: 'Drag clip top corners for Fade In / Out' },
-      { keys: 'S / R', desc: 'Toggle Snapping / Sticky edges' },
-      { keys: 'I / O / X', desc: 'Set In / Set Out / Clear In & Out' },
-      { keys: 'M', desc: 'Add marker at playhead' }
-    ]
-  },
-  {
-    title: 'PROJECT & AI WORKSPACE',
-    items: [
-      { keys: 'Ctrl + N', desc: 'New project tab' },
-      { keys: 'Ctrl + O', desc: 'Open .room project' },
-      { keys: 'Ctrl + S', desc: 'Save .room project' },
-      { keys: 'Ctrl + I', desc: 'Import local media' },
-      { keys: 'Ctrl + Z / Shift+Z', desc: 'Undo / Redo (200 steps)' },
-      { keys: 'Ctrl + K', desc: 'Toggle Magic AI Command Bar' },
-      { keys: 'Ctrl + ,', desc: 'Open / Close Settings (Language & Theme)' },
-      { keys: '?', desc: 'Open / Close keyboard shortcuts' }
-    ]
-  }
-]
+export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ language, onClose }) => {
+  const tr = getTranslations(language)
+  const ex = getExtraTranslations(language)
 
-export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ onClose }) => {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
@@ -67,6 +27,52 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ onClose }) => {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
+  const groups: ShortcutGroup[] = [
+    {
+      title: ex.scGroupPlayback,
+      items: [
+        { keys: 'Space', desc: ex.scPlayPause },
+        { keys: 'J', desc: ex.scShuttleRev },
+        { keys: 'K', desc: ex.scShuttleStop },
+        { keys: 'L', desc: ex.scShuttleFwd },
+        { keys: '← / →', desc: ex.scStepFrame },
+        { keys: 'Shift + ← / →', desc: ex.scJumpSec },
+        { keys: 'Home / End', desc: ex.scHomeEnd }
+      ]
+    },
+    {
+      title: ex.scGroupTimeline,
+      items: [
+        { keys: 'V / C', desc: ex.scSelectBlade },
+        { keys: 'B', desc: ex.scSplit },
+        { keys: 'Q / W', desc: ex.scRippleTrim },
+        { keys: 'Ctrl + D', desc: ex.scDuplicate },
+        { keys: 'Ctrl + Shift + C / V', desc: ex.scCopyPasteAttr },
+        { keys: 'D', desc: ex.scMute },
+        { keys: 'Del / Shift+Del', desc: ex.scDeleteRipple },
+        { keys: 'Z', desc: ex.scZoomFit },
+        { keys: 'Shift/Ctrl+Click', desc: ex.scMultiSelect },
+        { keys: 'Corner Handles', desc: ex.scFadeHandles },
+        { keys: 'S / R', desc: ex.scSnapSticky },
+        { keys: 'I / O / X', desc: ex.scInOutClear },
+        { keys: 'M', desc: ex.scAddMarker }
+      ]
+    },
+    {
+      title: ex.scGroupWorkspace,
+      items: [
+        { keys: 'Ctrl + N', desc: ex.scNewTab },
+        { keys: 'Ctrl + O', desc: ex.scOpenProj },
+        { keys: 'Ctrl + S', desc: ex.scSaveProj },
+        { keys: 'Ctrl + I', desc: ex.scImportMedia },
+        { keys: 'Ctrl + Z / Shift+Z', desc: ex.scUndoRedo },
+        { keys: 'Ctrl + K', desc: ex.scMagicBar },
+        { keys: 'Ctrl + ,', desc: ex.scSettings },
+        { keys: '?', desc: ex.scToggleShortcuts }
+      ]
+    }
+  ]
+
   return (
     <div
       className="modal-backdrop"
@@ -77,18 +83,16 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ onClose }) => {
       <div className="modal-sheet shortcuts-sheet">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
-            <div style={{ fontSize: 14, fontWeight: 600 }}>Keyboard Shortcuts</div>
-            <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
-              Editroom-compatible darkroom shortcuts · CJK IME &amp; text inputs safely isolated
-            </div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>{ex.shortcutsTitle}</div>
+            <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>{ex.shortcutsSubtitle}</div>
           </div>
-          <button className="tool-btn" onClick={onClose} title="Close (Esc)">
+          <button className="tool-btn" onClick={onClose} title={`${tr.close} (Esc)`}>
             ✕
           </button>
         </div>
 
         <div className="shortcuts-grid">
-          {SHORTCUT_GROUPS.map((g) => (
+          {groups.map((g) => (
             <div key={g.title} className="shortcuts-group">
               <div className="section-label" style={{ marginBottom: 8 }}>{g.title}</div>
               <div className="shortcuts-list">
@@ -105,7 +109,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ onClose }) => {
 
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
           <button className="pill-btn" onClick={onClose}>
-            Done
+            {ex.shortcutsDone}
           </button>
         </div>
       </div>

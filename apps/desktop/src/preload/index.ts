@@ -25,8 +25,9 @@ const api = {
   exportProject: (
     roomJson: string,
     opts: {
-      format: 'mp4' | 'wav'
-      codec: 'h264' | 'hevc'
+      format: 'mp4' | 'mov' | 'wav'
+      codec: 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
+      colorSpace?: 'sdr' | 'hlg' | 'pq'
       width: number
       height: number
       rangeOnly: boolean
@@ -79,6 +80,24 @@ const api = {
       check_loudness?: boolean
     }
   ) => ipcRenderer.invoke('project:health-check', roomJson, opts),
+  relinkMediaFileDialog: (assetId: string) => ipcRenderer.invoke('media:relink-file-dialog', assetId),
+  relinkMediaDirDialog: () => ipcRenderer.invoke('media:relink-dir-dialog'),
+  transcribeMedia: (
+    roomJson: string,
+    opts?: {
+      assetId?: string
+      language?: string
+      whisperBin?: string
+      modelPath?: string
+      force?: boolean
+      vadFallback?: boolean
+      applyToCaptions?: boolean
+      maxCharsPerLine?: number
+      replaceExisting?: boolean
+    }
+  ) => ipcRenderer.invoke('ai:transcribe-media', roomJson, opts),
+  pickSettingsFile: (kind: 'whisperBin' | 'whisperModel') =>
+    ipcRenderer.invoke('settings:pick-file-dialog', kind),
 
   onMcpProjectUpdated: (cb: (roomJson: string) => void) => {
     const fn = (_ev: Electron.IpcRendererEvent, roomJson: string): void => cb(roomJson)
@@ -115,7 +134,8 @@ const api = {
   getMagicConfig: () => ipcRenderer.invoke('magic:get-config'),
   setMagicConfig: (patch: Record<string, unknown>) => ipcRenderer.invoke('magic:set-config', patch),
   getAppPrefs: () => ipcRenderer.invoke('settings:get-prefs'),
-  setAppPrefs: (patch: { language?: string; theme?: string }) => ipcRenderer.invoke('settings:set-prefs', patch),
+  setAppPrefs: (patch: { language?: string; theme?: string; whisperBin?: string; whisperModel?: string }) =>
+    ipcRenderer.invoke('settings:set-prefs', patch),
   detectLocalModels: () => ipcRenderer.invoke('magic:detect-models'),
   runMagic: (req: { prompt: string; playhead: number; selectedClipId?: string; previewInDraft?: boolean }) =>
     ipcRenderer.invoke('magic:run', req),

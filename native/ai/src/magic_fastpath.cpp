@@ -519,6 +519,18 @@ MagicFastPathPlan plan_magic_fast_path(
         plan.steps.push_back({"add_title", {{"text", text}, {"start", rc.target_time}, {"duration", 3.0}}, "preview", "Title: " + utf8_truncate(text, 24)});
         return plan;
     }
+    if (contains_any(low, {"transcribe", "auto caption", "generate caption", "\xE7\x94\x9F\xE6\x88\x90\xE5\xAD\x97\xE5\xB9\x95", "\xE8\x87\xAA\xE5\x8A\xA8\xE5\xAD\x97\xE5\xB9\x95", "\xE8\xAF\xAD\xE9\x9F\xB3\xE8\xBD\xAC\xE6\x96\x87\xE5\xAD\x97"})) {
+        plan.matched = true;
+        plan.route = "transcribe_media";
+        plan.summary = "Run offline speech transcription & auto-captions";
+        plan.mutates_project = true;
+        nlohmann::json a = {{"apply_to_captions", true}, {"vad_fallback", true}};
+        if (!rc.mentioned_asset_ids.empty()) a["asset_id"] = rc.mentioned_asset_ids.front();
+        else if (!rc.mentioned_clip_ids.empty()) a["clip_id"] = rc.mentioned_clip_ids.front();
+        else if (!ctx.selected_clip_id.empty()) a["clip_id"] = ctx.selected_clip_id;
+        plan.steps.push_back({"transcribe_media", std::move(a), "preview", "Auto Captions"});
+        return plan;
+    }
     if (contains_any(low, {"caption", "subtitle", "\xE5\xAD\x97\xE5\xB9\x95"})) {
         const bool rm = contains_any(low, {"remove", "delete", "\xE5\x88\xA0\xE9\x99\xA4", "\xE7\xA7\xBB\xE9\x99\xA4"});
         const bool hide = contains_any(low, {"hide", "\xE9\x9A\x90\xE8\x97\x8F"});
@@ -621,6 +633,24 @@ MagicFastPathPlan plan_magic_fast_path(
         plan.steps.push_back({"set_ui_state", {{"modal", "settings"}}, "topbar", "Settings"});
         return plan;
     }
+    if (contains_any(low, {"safe guide", "show guide", "hide guide", "safe area", "\xE5\x8F\x82\xE8\x80\x83\xE7\xBA\xBF", "\xE5\xAE\x89\xE5\x85\xA8\xE6\xA1\x86"})) {
+        const bool show = !contains_any(low, {"hide", "off", "\xE9\x9A\x90\xE8\x97\x8F", "\xE5\x85\xB3\xE9\x97\xAD"});
+        plan.matched = true;
+        plan.route = "toggle_guides";
+        plan.summary = show ? "Show safe-area & thirds guides" : "Hide canvas guides";
+        plan.mutates_project = false;
+        plan.steps.push_back({"set_ui_state", {{"show_guides", show}}, "preview", show ? "Guides ON" : "Guides OFF"});
+        return plan;
+    }
+    if (contains_any(low, {"prores"})) {
+        const bool is_4444 = contains_any(low, {"4444"});
+        plan.matched = true;
+        plan.route = "export_prores";
+        plan.summary = is_4444 ? "Export Apple ProRes 4444 (.mov)" : "Export Apple ProRes 422 HQ (.mov)";
+        plan.mutates_project = false;
+        plan.steps.push_back({"export", {{"format", "mov"}, {"codec", is_4444 ? "prores4444" : "prores422hq"}}, "topbar", is_4444 ? "ProRes 4444" : "ProRes 422 HQ"});
+        return plan;
+    }
 
     return plan;
 }
@@ -637,7 +667,7 @@ nlohmann::json describe_swarm_event_for_tool(
     if (tool_name == "import_media" || tool_name == "load_demo_media" || tool_name == "remove_media" ||
         tool_name == "list_media" || tool_name == "search_media" || tool_name == "download_media" ||
         tool_name == "look_at_media" || tool_name == "note_media" || tool_name == "analyze_media" ||
-        tool_name == "organize_media") {
+        tool_name == "organize_media" || tool_name == "relink_media") {
         zone = "media";
         icon = "media";
     } else if (tool_name == "set_grade" || tool_name == "set_effects" || tool_name == "set_transform" ||
@@ -647,7 +677,8 @@ nlohmann::json describe_swarm_event_for_tool(
         zone = "inspector";
         icon = "grade";
     } else if (tool_name == "get_frame" || tool_name == "playback" || tool_name == "measure_loudness" ||
-               tool_name == "set_captions" || tool_name == "import_export_captions" || tool_name == "add_title") {
+               tool_name == "set_captions" || tool_name == "import_export_captions" || tool_name == "add_title" ||
+               tool_name == "transcribe_media") {
         zone = "preview";
         icon = "preview";
     } else if (tool_name == "export" || tool_name == "export_status" || tool_name == "save_project" ||
@@ -685,6 +716,10 @@ nlohmann::json describe_swarm_event_for_tool(
         label = "Copy Attributes";
     } else if (tool_name == "project_health_check") {
         label = "Health Check";
+    } else if (tool_name == "relink_media") {
+        label = "Relink Media";
+    } else if (tool_name == "transcribe_media") {
+        label = "Auto Captions";
     } else if (tool_name == "set_ui_state" && args.is_object() && args.contains("language") && args["language"].is_string()) {
         label = "Lang: " + args["language"].get<std::string>();
     } else if (tool_name == "set_ui_state" && args.is_object() && args.contains("theme") && args["theme"].is_string()) {

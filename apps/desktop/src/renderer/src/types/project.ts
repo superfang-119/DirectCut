@@ -204,6 +204,7 @@ export interface Clip {
   duration: number
   sourceStart: number
   speed: number
+  preservePitch?: boolean
   fadeIn: number
   fadeOut: number
   fadeInCurve?: 'linear' | 'easeIn' | 'easeOut' | 'smooth'

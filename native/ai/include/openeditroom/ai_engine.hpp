@@ -217,6 +217,39 @@ struct TranscriptLookup {
 TranscriptLookup get_or_create_transcript(const std::string& file_path, bool allow_external_whisper = true);
 void store_transcript_cache(const std::string& file_path, const Transcript& t);
 
+struct AsrOptions {
+    std::string language = "auto"; // "auto", "en", "zh", "ja", "fr", "de", "ko"
+    std::string whisper_bin;       // Optional explicit path to whisper-cli.exe
+    std::string model_path;        // Optional explicit path to ggml-*.bin model
+    bool force = false;            // Ignore cache and re-run transcription
+    bool vad_fallback = false;     // If no local ASR model is installed, generate speech-activity caption slots via pure C++ VAD
+    double max_seconds = 600.0;
+};
+
+struct AsrTranscribeResult {
+    bool ok = false;
+    std::string status;   // "ready", "no_speech", "unavailable", "failed"
+    std::string backend;  // "cache", "sidecar", "whisper.cpp", "vad_segments", "none"
+    std::string note;
+    Transcript transcript;
+};
+
+/// Writes a 16kHz 16-bit mono PCM WAV extracted from any audio/video file (ready for whisper.cpp / ASR).
+bool write_pcm_16k_mono_wav(const std::string& media_path, const std::string& wav_out_path, double max_seconds = 600.0);
+
+/// Runs offline speech-to-text transcription (cache -> sidecar .srt/.vtt -> whisper.cpp CLI -> optional C++ VAD fallback).
+AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const AsrOptions& opts = {});
+
+/// Maps a Transcript onto `project.captions.overrides` aligned with timeline clips referencing `asset_id`.
+/// Returns number of caption cues written to the timeline.
+int apply_transcript_to_captions(
+    Project& project,
+    const std::string& asset_id,
+    const Transcript& transcript,
+    int max_chars_per_line = 36,
+    bool replace_existing = true
+);
+
 /// Local scene tagger (cached JSON + heuristic colour/sky/foliage/indoor/screen tags + optional external ONNX hook).
 std::optional<SceneTags> get_or_create_scene_tags(
     const std::string& file_path,

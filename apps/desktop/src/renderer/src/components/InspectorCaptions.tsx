@@ -1,4 +1,6 @@
 import React, { useState } from 'react'
+import { getTranslations, type AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 import {
   defaultCaptionTrack,
   type CaptionOverride,
@@ -9,6 +11,7 @@ import {
 interface InspectorCaptionsProps {
   project: Project
   projectName?: string
+  language: AppLanguage
   playheadRef: React.MutableRefObject<number>
   onMutateProject: (fn: (prev: Project) => Project) => void
   onLiveProject: (fn: (prev: Project) => Project) => void
@@ -20,6 +23,7 @@ interface InspectorCaptionsProps {
 export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   project,
   projectName = 'Captions',
+  language,
   playheadRef,
   onMutateProject,
   onLiveProject,
@@ -27,10 +31,15 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   onSeek,
   onToast
 }) => {
+  const tr = getTranslations(language)
+  const ex = getExtraTranslations(language)
+
   const [overrideTimeStr, setOverrideTimeStr] = useState('0.00')
   const [overrideText, setOverrideText] = useState('')
   const [fixFrom, setFixFrom] = useState('')
   const [fixTo, setFixTo] = useState('')
+  const [asrLang, setAsrLang] = useState<string>('auto')
+  const [asrBusy, setAsrBusy] = useState(false)
 
   const captions: CaptionTrack | undefined = project.captions
   const overrides: CaptionOverride[] = captions?.overrides ?? []
@@ -120,6 +129,38 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
     })
   }
 
+  const handleAutoTranscribe = async (): Promise<void> => {
+    if (!window.openEditroom?.transcribeMedia || asrBusy) return
+    setAsrBusy(true)
+    try {
+      const roomJson = JSON.stringify({ version: 1, project })
+      const res = await window.openEditroom.transcribeMedia(roomJson, {
+        language: asrLang,
+        vadFallback: true,
+        applyToCaptions: true,
+        replaceExisting: true
+      })
+      if (!res?.ok) {
+        onToast?.(res?.error || res?.note || 'Auto transcription failed')
+        return
+      }
+      if (res.roomJson) {
+        const parsed = JSON.parse(res.roomJson) as { project?: Project }
+        const nextProj = (parsed.project ?? parsed) as Project
+        onMutateProject(() => nextProj)
+        onToast?.(
+          `${ex.capAutoTranscribe}: ${res.cueCount ?? 0} cues (${res.backend ?? 'asr'})${res.note ? ` · ${res.note.slice(0, 48)}` : ''}`
+        )
+      } else {
+        onToast?.(res.note || 'No speech detected')
+      }
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : String(err))
+    } finally {
+      setAsrBusy(false)
+    }
+  }
+
   const handleImportSubtitles = async (): Promise<void> => {
     if (!window.openEditroom?.importCaptionsDialog) return
     const roomJson = JSON.stringify({ version: 1, project })
@@ -154,9 +195,9 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
 
   return (
     <div className="inspector-section">
-      <div className="section-label" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span>CAPTIONS</span>
-        <div style={{ display: 'flex', gap: 3 }}>
+      <div className="section-label" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+        <span>{tr.captions}</span>
+        <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           <button
             type="button"
             className="tool-btn"
@@ -164,7 +205,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
             onClick={() => void handleImportSubtitles()}
             title="Import .srt or .vtt subtitle file"
           >
-            Import
+            {ex.capImport}
           </button>
           <button
             type="button"
@@ -173,7 +214,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
             onClick={() => void handleExportSubtitles('srt')}
             title="Export captions to .srt"
           >
-            Export
+            {ex.capExport}
           </button>
           {captions && (
             <button
@@ -189,7 +230,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
               }
               title="Remove caption track"
             >
-              Clear
+              {ex.capClear}
             </button>
           )}
           <button
@@ -198,15 +239,43 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
             style={{ height: 18, fontSize: 10, padding: '0 5px' }}
             onClick={ensureEnabled}
           >
-            {!captions ? '+ On' : captions.hidden ? 'Hidden' : 'On'}
+            {!captions ? `+ ${ex.lblOn}` : captions.hidden ? ex.capHide : ex.lblOn}
           </button>
         </div>
+      </div>
+
+      {/* Offline ASR Auto-Transcribe Bar */}
+      <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+        <select
+          className="search-box"
+          style={{ margin: 0, width: 72, height: 24, fontSize: 10.5, padding: '0 4px', flexShrink: 0 }}
+          value={asrLang}
+          onChange={(e) => setAsrLang(e.target.value)}
+          disabled={asrBusy}
+        >
+          <option value="auto">{ex.capLangAuto}</option>
+          <option value="zh">中文</option>
+          <option value="en">EN</option>
+          <option value="ja">日本語</option>
+          <option value="fr">FR</option>
+          <option value="de">DE</option>
+          <option value="ko">한국어</option>
+        </select>
+        <button
+          type="button"
+          className="tool-btn active"
+          style={{ flex: 1, height: 24, fontSize: 10.5, justifyContent: 'center' }}
+          disabled={asrBusy}
+          onClick={() => void handleAutoTranscribe()}
+        >
+          {asrBusy ? ex.capTranscribing : `🎙 ${ex.capAutoTranscribe}`}
+        </button>
       </div>
 
       {captions && (
         <>
           <div className="param-row">
-            <span style={{ color: 'var(--text-dim)' }}>Size</span>
+            <span style={{ color: 'var(--text-dim)' }}>{ex.capSize}</span>
             <input
               type="range"
               min={28}
@@ -219,7 +288,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
             <span className="param-val mono">{Math.round(captions.style.size)}</span>
           </div>
           <div className="param-row">
-            <span style={{ color: 'var(--text-dim)' }}>Pos Y</span>
+            <span style={{ color: 'var(--text-dim)' }}>{ex.lblPosY}</span>
             <input
               type="range"
               min={0.1}
@@ -238,7 +307,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
                 checked={captions.style.highlight}
                 onChange={(e) => updateStyleLive({ highlight: e.target.checked }, true)}
               />
-              <span>Word Highlight</span>
+              <span>{ex.capWordHighlight}</span>
             </label>
             <label className="inspector-check">
               <input
@@ -251,7 +320,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
                   }))
                 }
               />
-              <span>Hide</span>
+              <span>{ex.capHide}</span>
             </label>
           </div>
         </>
@@ -260,7 +329,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
       {/* Timed Caption Overrides */}
       <div className="caption-subblock">
         <div className="caption-subhead">
-          <span>Timed Overrides ({overrides.length})</span>
+          <span>{ex.capTimedOverrides} ({overrides.length})</span>
           <button
             type="button"
             className="tool-btn"
@@ -268,7 +337,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
             onClick={() => setOverrideTimeStr(playheadRef.current.toFixed(2))}
             title="Capture current playhead time"
           >
-            @ Playhead
+            {ex.capAtPlayhead}
           </button>
         </div>
         <div className="caption-add-row">
@@ -293,7 +362,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
                 handleAddOverride()
               }
             }}
-            placeholder="Override text at time..."
+            placeholder={ex.capOverridePlaceholder}
           />
           <button type="button" className="tool-btn active" style={{ height: 24, padding: '0 7px' }} onClick={handleAddOverride}>
             +
@@ -329,7 +398,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
       {/* Caption Fixes Dictionary (captionFixes) */}
       <div className="caption-subblock" style={{ marginTop: 8 }}>
         <div className="caption-subhead">
-          <span>Word Fixes ({fixesEntries.length})</span>
+          <span>{ex.capWordFixes} ({fixesEntries.length})</span>
         </div>
         <div className="caption-add-row">
           <input
@@ -338,7 +407,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
             style={{ flex: 1, minWidth: 0 }}
             value={fixFrom}
             onChange={(e) => setFixFrom(e.target.value)}
-            placeholder="Wrong..."
+            placeholder={ex.capWrongPlaceholder}
           />
           <input
             type="text"
@@ -352,7 +421,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
                 handleAddFix()
               }
             }}
-            placeholder="Right..."
+            placeholder={ex.capRightPlaceholder}
           />
           <button type="button" className="tool-btn active" style={{ height: 24, padding: '0 7px' }} onClick={handleAddFix}>
             +

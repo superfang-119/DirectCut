@@ -70,6 +70,7 @@ private:
     std::vector<MixClip> active_clips_;
     std::unordered_map<std::string, std::shared_ptr<std::vector<float>>> pcm_cache_;
     mutable std::unordered_map<std::string, std::shared_ptr<VoiceIsolationStems>> voice_stems_cache_;
+    mutable std::unordered_map<std::string, std::shared_ptr<std::vector<float>>> stretched_cache_;
     mutable std::unordered_map<std::string, std::vector<ActivitySpan>> activity_cache_;
 };
 

@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { getTranslations, type AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 import type {
   ChromaKey,
   Clip,
@@ -38,6 +40,7 @@ const HUE_RANGES = [
 interface InspectorEffectsProps {
   clip: Clip
   grade: ColorGrade
+  language: AppLanguage
   histogram64: number[]
   scopes: VideoScopesData | null
   scopeMode: ScopeMode
@@ -50,6 +53,7 @@ interface InspectorEffectsProps {
 export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
   clip,
   grade,
+  language,
   histogram64,
   scopes,
   scopeMode,
@@ -58,6 +62,8 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
   onUpdateClipLive,
   onCommit
 }) => {
+  const tr = getTranslations(language)
+  const ex = getExtraTranslations(language)
   const [hueRange, setHueRange] = useState<string>('master')
   const scopeCanvasRef = useRef<HTMLCanvasElement>(null)
   const isVisual = clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid'
@@ -239,7 +245,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
           {/* Look & .cube 3D LUT */}
           <div>
             <div className="section-label" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>LOOK &amp; 3D LUT</span>
+              <span>{ex.secLookLut}</span>
               <div style={{ display: 'flex', gap: 3 }}>
                 {grade.look && (
                   <button
@@ -260,7 +266,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               </div>
             </div>
             <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
-              <span style={{ color: 'var(--text-dim)' }}>Look</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblLook}</span>
               <select
                 className="search-box"
                 style={{ margin: 0, height: 24, fontSize: 11 }}
@@ -272,7 +278,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                   onCommit()
                 }}
               >
-                <option value="">None (Rec.709)</option>
+                <option value="">{ex.lblNoneRec709}</option>
                 {BUILTIN_LOOKS.map((l) => (
                   <option key={l} value={l}>
                     {l}
@@ -287,7 +293,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
             </div>
             {grade.look && (
               <div className="param-row">
-                <span style={{ color: 'var(--text-dim)' }}>Intensity</span>
+                <span style={{ color: 'var(--text-dim)' }}>{ex.lblIntensity}</span>
                 <input
                   type="range"
                   min={0}
@@ -305,14 +311,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
           {/* Levels + 3-in-1 Live Video Scopes (Histogram / Luma Waveform / RGB Parade) */}
           <div>
             <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>SCOPES &amp; LEVELS</span>
+              <span>{ex.secScopesLevels}</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <div className="scope-mode-tabs">
                   {(
                     [
-                      ['histogram', 'Hist'],
-                      ['waveform', 'Wave'],
-                      ['parade', 'Parade']
+                      ['histogram', ex.tabHist],
+                      ['waveform', ex.tabWave],
+                      ['parade', ex.tabParade]
                     ] as const
                   ).map(([modeId, label]) => (
                     <button
@@ -352,7 +358,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               </div>
             )}
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Black</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblBlack}</span>
               <input
                 type="range"
                 min={0}
@@ -365,7 +371,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               <span className="param-val mono">{Math.round(levels.black)}</span>
             </div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Midtones</span>
+              <span style={{ color: 'var(--text-dim)' }}>{tr.midtones}</span>
               <input
                 type="range"
                 min={0.05}
@@ -378,7 +384,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               <span className="param-val mono">{levels.midtones.toFixed(2)}</span>
             </div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>White</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblWhite}</span>
               <input
                 type="range"
                 min={15}
@@ -395,7 +401,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
           {/* 7-Range Hue / Saturation */}
           <div>
             <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>HUE / SATURATION</span>
+              <span>{ex.secHueSat}</span>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -405,7 +411,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                     onCommit()
                   }}
                 />
-                On
+                {ex.lblOn}
               </label>
             </div>
             <div style={{ display: 'flex', gap: 3, marginBottom: 6 }}>
@@ -421,7 +427,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               ))}
             </div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Hue</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblHue}</span>
               <input
                 type="range"
                 min={-180}
@@ -434,7 +440,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               <span className="param-val mono">{Math.round(activeShift.hue)}°</span>
             </div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Sat</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblSat}</span>
               <input
                 type="range"
                 min={-100}
@@ -447,7 +453,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               <span className="param-val mono">{Math.round(activeShift.saturation)}</span>
             </div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Light</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblLight}</span>
               <input
                 type="range"
                 min={-100}
@@ -464,7 +470,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
           {/* Green / Blue Screen Chroma Key */}
           <div>
             <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>CHROMA KEY</span>
+              <span>{ex.secChromaKey}</span>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -474,7 +480,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                     onCommit()
                   }}
                 />
-                On
+                {ex.lblOn}
               </label>
             </div>
             {chroma.on && (
@@ -488,7 +494,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                       onCommit()
                     }}
                   >
-                    Green Screen
+                    {ex.lblGreenScreen}
                   </button>
                   <button
                     className={`tool-btn ${chroma.blue ? 'active' : ''}`}
@@ -498,11 +504,11 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                       onCommit()
                     }}
                   >
-                    Blue Screen
+                    {ex.lblBlueScreen}
                   </button>
                 </div>
                 <div className="param-row">
-                  <span style={{ color: 'var(--text-dim)' }}>Threshold</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblThreshold}</span>
                   <input
                     type="range"
                     min={0}
@@ -515,7 +521,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                   <span className="param-val mono">{Math.round(chroma.threshold)}</span>
                 </div>
                 <div className="param-row">
-                  <span style={{ color: 'var(--text-dim)' }}>Feather</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblFeather}</span>
                   <input
                     type="range"
                     min={0}
@@ -534,7 +540,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
           {/* Rounded Feather Mask */}
           <div>
             <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>MASK (SDF ROUNDED)</span>
+              <span>{ex.secMask}</span>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -544,33 +550,33 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                     onCommit()
                   }}
                 />
-                On
+                {ex.lblOn}
               </label>
             </div>
             {mask.on && (
               <>
                 <div className="param-row">
-                  <span style={{ color: 'var(--text-dim)' }}>Width</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblWidth}</span>
                   <input type="range" min={0.05} max={1.5} step={0.01} value={mask.width} onChange={(e) => updateMask({ width: Number(e.target.value) })} onMouseUp={onCommit} />
                   <span className="param-val mono">{Math.round(mask.width * 100)}%</span>
                 </div>
                 <div className="param-row">
-                  <span style={{ color: 'var(--text-dim)' }}>Height</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblHeight}</span>
                   <input type="range" min={0.05} max={1.5} step={0.01} value={mask.height} onChange={(e) => updateMask({ height: Number(e.target.value) })} onMouseUp={onCommit} />
                   <span className="param-val mono">{Math.round(mask.height * 100)}%</span>
                 </div>
                 <div className="param-row">
-                  <span style={{ color: 'var(--text-dim)' }}>Corners</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblCorners}</span>
                   <input type="range" min={0} max={100} step={1} value={mask.corners} onChange={(e) => updateMask({ corners: Number(e.target.value) })} onMouseUp={onCommit} />
                   <span className="param-val mono">{Math.round(mask.corners)}%</span>
                 </div>
                 <div className="param-row">
-                  <span style={{ color: 'var(--text-dim)' }}>Feather</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblFeather}</span>
                   <input type="range" min={0} max={150} step={1} value={mask.feather} onChange={(e) => updateMask({ feather: Number(e.target.value) })} onMouseUp={onCommit} />
                   <span className="param-val mono">{Math.round(mask.feather)}</span>
                 </div>
                 <div className="param-row">
-                  <span style={{ color: 'var(--text-dim)' }}>Shadow</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblShadow}</span>
                   <input type="range" min={0} max={100} step={1} value={mask.shadow} onChange={(e) => updateMask({ shadow: Number(e.target.value) })} onMouseUp={onCommit} />
                   <span className="param-val mono">{Math.round(mask.shadow)}</span>
                 </div>
@@ -580,19 +586,19 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
 
           {/* Transform + 76pt Zoom Curve */}
           <div>
-            <div className="section-label" style={{ marginBottom: 6 }}>TRANSFORM &amp; ZOOM CURVE</div>
+            <div className="section-label" style={{ marginBottom: 6 }}>{ex.secTransformZoom}</div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Scale</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblScale}</span>
               <input type="range" min={0.1} max={4} step={0.02} value={tf.scale} onChange={(e) => updateTransform({ scale: Number(e.target.value) })} onMouseUp={onCommit} />
               <span className="param-val mono">{tf.scale.toFixed(2)}×</span>
             </div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Pos X</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblPosX}</span>
               <input type="range" min={-1} max={1} step={0.01} value={tf.x} onChange={(e) => updateTransform({ x: Number(e.target.value) })} onMouseUp={onCommit} />
               <span className="param-val mono">{tf.x.toFixed(2)}</span>
             </div>
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Pos Y</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblPosY}</span>
               <input type="range" min={-1} max={1} step={0.01} value={tf.y} onChange={(e) => updateTransform({ y: Number(e.target.value) })} onMouseUp={onCommit} />
               <span className="param-val mono">{tf.y.toFixed(2)}</span>
             </div>
@@ -631,7 +637,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
             {zoom && (
               <>
                 <div className="param-row" style={{ gridTemplateColumns: '64px 1fr 48px' }}>
-                  <span style={{ color: 'var(--text-dim)' }}>From</span>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblFrom}</span>
                   <input
                     type="range"
                     min={0.5}
@@ -653,7 +659,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                         onCommit()
                       }}
                     />
-                    <span>Smooth Ease</span>
+                    <span>{ex.lblSmoothEase}</span>
                   </label>
                 </div>
                 <CurveEditor
@@ -679,11 +685,11 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
         </>
       )}
 
-      {/* Speed & 76pt SpeedRamp Curve */}
+      {/* Speed & 76pt SpeedRamp Curve + WSOLA Pitch Preservation */}
       {(clip.kind === 'video' || clip.kind === 'audio') && (
         <div>
           <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span>SPEED &amp; RAMP</span>
+            <span>{ex.secSpeedRamp}</span>
             <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -706,11 +712,11 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                   onCommit()
                 }}
               />
-              Ramp
+              {ex.lblRamp}
             </label>
           </div>
           <div className="param-row">
-            <span style={{ color: 'var(--text-dim)' }}>Speed</span>
+            <span style={{ color: 'var(--text-dim)' }}>{ex.lblSpeed}</span>
             <input
               type="range"
               min={0.25}
@@ -721,6 +727,19 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               onMouseUp={onCommit}
             />
             <span className="param-val mono">{clip.speed.toFixed(2)}×</span>
+          </div>
+          <div className="inspector-subrow" style={{ marginTop: 4, marginBottom: 4 }}>
+            <label className="inspector-check">
+              <input
+                type="checkbox"
+                checked={clip.preservePitch !== false}
+                onChange={(e) => {
+                  onUpdateClipLive({ preservePitch: e.target.checked })
+                  onCommit()
+                }}
+              />
+              <span>{ex.lblPreservePitch}</span>
+            </label>
           </div>
           {ramp && (
             <CurveEditor
@@ -756,11 +775,11 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
         </div>
       )}
 
-      {/* Voice Isolation (7-Stage Studio Vocal Polish) */}
+      {/* Voice Isolation (Ephraim-Malah MMSE-LSA + DeepFilterNet3 Hook) */}
       {hasAudio && (
         <div>
           <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span>VOICE ISOLATION</span>
+            <span>{ex.secVoiceIso}</span>
             <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -770,12 +789,12 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
                   onCommit()
                 }}
               />
-              On
+              {ex.lblOn}
             </label>
           </div>
           {voiceIso.on && (
             <div className="param-row">
-              <span style={{ color: 'var(--text-dim)' }}>Amount</span>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblAmount}</span>
               <input
                 type="range"
                 min={0}

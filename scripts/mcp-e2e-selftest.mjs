@@ -13,7 +13,7 @@
  */
 
 import { spawn, execSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -225,30 +225,32 @@ async function runSuite(endpoint) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.1.0, 62 tools)
+    // 1. Handshake & Tool Surface Count (v1.2.0, 64 tools)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.1.0' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.2.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_1', init.status === 200 && Boolean(sessionId) && serverVer === '1.1.0', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_2', init.status === 200 && Boolean(sessionId) && serverVer === '1.2.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
     const toolNames = new Set(toolList.map((t) => t.name))
     const toolCount = toolList.length
-    const requiredV11Tools = [
+    const requiredV12Tools = [
       'organize_media',
       'remove_silences',
       'get_scopes',
       'import_export_captions',
       'copy_attributes',
-      'project_health_check'
+      'project_health_check',
+      'relink_media',
+      'transcribe_media'
     ]
-    const missingTools = requiredV11Tools.filter((n) => !toolNames.has(n))
+    const missingTools = requiredV12Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_62',
-      toolCount >= 62 && missingTools.length === 0,
+      'MCP.tools_list_64',
+      toolCount >= 64 && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
 
@@ -603,8 +605,8 @@ async function runSuite(endpoint) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.1.0' &&
-        wsSys?.tool_count >= 62 &&
+        wsSys?.version === '1.2.0' &&
+        wsSys?.tool_count >= 64 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -722,6 +724,35 @@ async function runSuite(endpoint) {
         `size=${vertRes.parsed?.size} enc=${vertRes.parsed?.encoder} lufs=${vertRes.parsed?.loudness_lufs} bytes=${vertSize}`
       )
 
+      const proresFile = join(outDir, 'selftest_prores422hq.mov')
+      const proresRes = await callTool('export', {
+        format: 'mov',
+        codec: 'prores422hq',
+        height: 360,
+        output_path: proresFile
+      })
+      const proresSize = existsSync(proresFile) ? statSync(proresFile).size : 0
+
+      const hevc10File = join(outDir, 'selftest_hevc10_hlg.mp4')
+      const hevc10Res = await callTool('export', {
+        format: 'video',
+        codec: 'hevc10',
+        color_space: 'hlg',
+        height: 360,
+        output_path: hevc10File
+      })
+      const hevc10Size = existsSync(hevc10File) ? statSync(hevc10File).size : 0
+      assertCheck(
+        'V1_2.export_prores_mov_and_hevc10_hdr',
+        !proresRes.isError &&
+          proresSize > 50000 &&
+          String(proresRes.parsed?.encoder || '').includes('prores') &&
+          !hevc10Res.isError &&
+          hevc10Size > 20000 &&
+          String(hevc10Res.parsed?.encoder || '').includes('hevc'),
+        `prores=${proresRes.parsed?.encoder}(${proresSize}B) hdr=${hevc10Res.parsed?.encoder}(${hevc10Size}B)`
+      )
+
       if (SAVE_FRAMES_DIR) {
         mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
         if (existsSync(mp4File)) copyFileSync(mp4File, join(SAVE_FRAMES_DIR, 'selftest_720p.mp4'))
@@ -805,6 +836,111 @@ async function runSuite(endpoint) {
         scoreAfter > scoreBefore &&
         mediaAfterHealth === mediaBeforeHealth,
       `score=${scoreBefore}->${scoreAfter} fixed=${fixedActions.join(',')} mediaPreserved=${mediaAfterHealth}/${mediaBeforeHealth}`
+    )
+
+    // 11d. v1.2.0 set_speed(preserve_pitch) & set_ui_state(show_guides) stability guard
+    const a3FirstClipId = a3ClipsAfterCut[0]?.id || ''
+    const spRes = a3FirstClipId
+      ? await callTool('set_speed', { clip_id: a3FirstClipId, speed: 1.5, preserve_pitch: false })
+      : { isError: true }
+    const gdOn = await callTool('set_ui_state', { show_guides: true })
+    await sleep(220)
+    const wsGd = (await callTool('get_workspace_state', {})).parsed
+    await callTool('set_ui_state', { show_guides: false })
+    assertCheck(
+      'V1_2.preserve_pitch_and_show_guides_ui',
+      !spRes.isError && !gdOn.isError && wsGd?.ui?.show_guides === true,
+      `show_guides=${wsGd?.ui?.show_guides}`
+    )
+
+    // 11e. v1.2.0 #64 transcribe_media (sidecar SRT + auto-align onto timeline captions)
+    const asrWavPath = join(outDir, 'asr_e2e_demo.wav')
+    const asrSrtPath = join(outDir, 'asr_e2e_demo.srt')
+    writeSilenceTestWav(asrWavPath)
+    writeFileSync(
+      asrSrtPath,
+      '1\n00:00:00,200 --> 00:00:01,100\nOpenEditroom v1.2.0 live ASR\n\n2\n00:00:01,800 --> 00:00:02,900\nWSOLA and ProRes verified\n',
+      'utf8'
+    )
+    const impAsr = await callTool('import_media', { paths: [asrWavPath] })
+    const asrAssetId = impAsr.parsed?.imported?.[0]?.id || ''
+    await callTool('add_clip', { asset_id: asrAssetId, track: 'A3', start: 4.0, duration: 3.5 })
+    const trRes = await callTool('transcribe_media', {
+      asset_id: asrAssetId,
+      apply_to_captions: true,
+      force: true
+    })
+    assertCheck(
+      'V1_2.transcribe_media_auto_captions',
+      !impAsr.isError &&
+        !trRes.isError &&
+        trRes.parsed?.backend === 'sidecar' &&
+        Number(trRes.parsed?.cues_written || 0) >= 2,
+      `backend=${trRes.parsed?.backend} cues=${trRes.parsed?.cues_written}`
+    )
+
+    // 11f. v1.2.0 #63 relink_media (open project with offline media -> folder recursive scan recovery)
+    const relinkVault = join(outDir, 'relink_vault', 'nested')
+    mkdirSync(relinkVault, { recursive: true })
+    const relinkTargetWav = join(relinkVault, 'relink_me_v12.wav')
+    writeSilenceTestWav(relinkTargetWav)
+    const offlineRoomPath = join(outDir, 'offline_media_case.room')
+    const offlineRoomDoc = {
+      version: 1,
+      project: {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        settingsLocked: false,
+        videoTracks: [{ id: 'V1-RELINK', kind: 'video', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 }],
+        audioTracks: [{ id: 'A1-RELINK', kind: 'audio', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 }],
+        assets: [
+          {
+            id: 'ASSET-OFFLINE-1',
+            path: '/nonexistent_v12_drive/moved_shoot/relink_me_v12.wav',
+            name: 'relink_me_v12.wav',
+            kind: 'audio',
+            duration: 3.8,
+            width: 0,
+            height: 0,
+            fps: 0,
+            hasAudio: true
+          }
+        ],
+        clips: [
+          {
+            id: 'CLIP-OFFLINE-1',
+            trackID: 'A1-RELINK',
+            kind: 'audio',
+            assetID: 'ASSET-OFFLINE-1',
+            start: 0.0,
+            duration: 3.0,
+            sourceStart: 0.0,
+            speed: 1.0,
+            fadeIn: 0.0,
+            fadeOut: 0.0,
+            gainDB: 0.0,
+            color: { r: 0, g: 0, b: 0, a: 1 },
+            text: { string: '', fontName: 'Helvetica', bold: true, size: 64, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 }
+          }
+        ]
+      }
+    }
+    writeFileSync(offlineRoomPath, JSON.stringify(offlineRoomDoc, null, 2), 'utf8')
+    const openOff = await callTool('open_project', { path: offlineRoomPath })
+    const hcMissing = await callTool('project_health_check', { auto_fix: false })
+    const hadMissing = (hcMissing.parsed?.issues || []).some((i) => i.code === 'MISSING_MEDIA')
+    const rlDir = await callTool('relink_media', { search_dir: join(outDir, 'relink_vault') })
+    const hcRecovered = await callTool('project_health_check', { auto_fix: false })
+    const stillMissing = (hcRecovered.parsed?.issues || []).some((i) => i.code === 'MISSING_MEDIA')
+    assertCheck(
+      'V1_2.relink_media_folder_scan_recovery',
+      !openOff.isError &&
+        hadMissing &&
+        !rlDir.isError &&
+        Number(rlDir.parsed?.relinked_count || 0) === 1 &&
+        !stillMissing,
+      `relinked=${rlDir.parsed?.relinked_count} score=${hcMissing.parsed?.score}->${hcRecovered.parsed?.score}`
     )
 
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, Non-HTTPS Download)

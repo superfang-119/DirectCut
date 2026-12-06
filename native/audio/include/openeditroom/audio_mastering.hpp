@@ -111,4 +111,12 @@ std::vector<float> mix_voice_isolation_stems(const VoiceIsolationStems& stems, d
 /// Convenience single-shot processor for clips with Voice Isolation enabled.
 std::vector<float> process_voice_isolation(const std::vector<float>& original_48k_stereo, double amount_0_100);
 
+/// Pure C++20 stereo-coherent WSOLA (Waveform Similarity Overlap-Add) pitch-preserving time-stretcher.
+/// Speed > 1.0 shortens duration while preserving pitch; speed < 1.0 lengthens duration while preserving pitch.
+std::vector<float> time_stretch_wsola(
+    const std::vector<float>& interleaved_48k_stereo,
+    double speed,
+    int sample_rate = 48000
+);
+
 } // namespace openeditroom

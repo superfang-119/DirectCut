@@ -5,6 +5,8 @@ import type {
   MagicProviderKind,
   MagicRunResult
 } from '../../../preload/index.d'
+import type { AppLanguage } from '../i18n'
+import { getExtraTranslations } from '../i18nExtra'
 import type { MagicHistoryEntry, Project } from '../types/project'
 import { SparkIcon } from './Icons'
 
@@ -17,6 +19,7 @@ interface MentionCandidate {
 interface MagicBarProps {
   open: boolean
   project: Project
+  language: AppLanguage
   playheadRef: React.MutableRefObject<number>
   selectedClipId: string | null
   swarmEnabled: boolean
@@ -25,17 +28,6 @@ interface MagicBarProps {
   onRecordHistory: (entry: MagicHistoryEntry) => void
   onToast: (msg: string) => void
 }
-
-const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
-  { label: '加载示例素材', prompt: '加载示例素材' },
-  { label: '一键混剪', prompt: '一键混剪' },
-  { label: '全片电影感', prompt: '全片加电影感调色' },
-  { label: '全部叠化转场', prompt: '全部加叠化转场 0.5s' },
-  { label: '绿幕抠像', prompt: '开启绿幕抠像' },
-  { label: '去黑场', prompt: '去黑场' },
-  { label: '测响度', prompt: '测响度' },
-  { label: '加标题', prompt: '在 @playhead 加标题 "OpenEditroom"' }
-]
 
 function extractAtQuery(text: string, caret: number): { start: number; query: string } | null {
   const before = text.slice(0, caret)
@@ -59,6 +51,7 @@ function summarizeDiffItem(item: Record<string, unknown>): string {
 export const MagicBar: React.FC<MagicBarProps> = ({
   open,
   project,
+  language,
   playheadRef,
   selectedClipId,
   swarmEnabled,
@@ -67,6 +60,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   onRecordHistory,
   onToast
 }) => {
+  const ex = getExtraTranslations(language)
   const [prompt, setPrompt] = useState('')
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<MagicRunResult | null>(null)
@@ -292,7 +286,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       <div className="magic-bar-header">
         <div className="magic-bar-title">
           <SparkIcon />
-          <span>Magic AI 导演栏</span>
+          <span>{ex.magicTitle}</span>
           <span className="magic-kbd mono">Ctrl+K</span>
           <span className="magic-pill-meta mono">
             {config.provider === 'fastpath'
@@ -307,7 +301,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             type="button"
             className={`tool-btn ${swarmEnabled ? 'active' : ''}`}
             onClick={() => void handleSaveConfig({ swarmEnabled: !swarmEnabled })}
-            title="开关全窗透明蜂群光标演出层"
+            title="Swarm Cursors"
           >
             Swarm {swarmEnabled ? 'ON' : 'OFF'}
           </button>
@@ -315,18 +309,18 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             type="button"
             className={`tool-btn ${config.previewInDraft ? 'active' : ''}`}
             onClick={() => void handleSaveConfig({ previewInDraft: !config.previewInDraft })}
-            title="开启后所有编辑先在独立 Draft 沙箱执行，审阅 Diff 后再 Apply"
+            title={ex.magicDraftReview}
           >
-            Draft 审阅
+            {ex.magicDraftReview}
           </button>
           <button
             type="button"
             className={`tool-btn ${showSettings ? 'active' : ''}`}
             onClick={() => setShowSettings((v) => !v)}
           >
-            模型设置
+            {ex.magicModelSettings}
           </button>
-          <button type="button" className="tool-btn" onClick={onClose} title="收起 (Esc)">
+          <button type="button" className="tool-btn" onClick={onClose} title="Esc">
             ✕
           </button>
         </div>
@@ -339,7 +333,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           type="text"
           value={prompt}
           disabled={busy}
-          placeholder='输入剪辑指令，支持 @playhead / @selected / @marker: / @clip: / @track: ...（回车运行）'
+          placeholder={ex.magicPlaceholder}
           onCompositionStart={() => {
             isComposingRef.current = true
           }}
@@ -403,7 +397,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           disabled={busy || !prompt.trim()}
           onClick={() => void runPromptText(prompt)}
         >
-          {busy ? '执行中...' : '运行'}
+          {busy ? ex.magicRunning : ex.magicRun}
         </button>
 
         {mentionState && mentionCandidates.length > 0 && (
@@ -427,7 +421,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       </div>
 
       <div className="magic-quick-row">
-        {QUICK_PROMPTS.map((q) => (
+        {ex.magicQuickPrompts.map((q) => (
           <button
             key={q.label}
             type="button"
@@ -447,44 +441,44 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         <div className="magic-settings-panel">
           <div className="magic-settings-grid">
             <label className="magic-field">
-              <span>模型提供方</span>
+              <span>{ex.magicProvider}</span>
               <select
                 value={config.provider}
                 onChange={(e) => void handleSaveConfig({ provider: e.target.value as MagicProviderKind })}
               >
-                <option value="auto">Auto（本地快路径 + 自动探测）</option>
-                <option value="fastpath">Fast-Path Only（纯零延迟本地规则）</option>
-                <option value="ollama">Ollama（127.0.0.1:11434）</option>
-                <option value="lmstudio">LM Studio（127.0.0.1:1234）</option>
-                <option value="openai">OpenAI-Compatible（自定义 API）</option>
+                <option value="auto">Auto (Fast-Path + Auto LLM)</option>
+                <option value="fastpath">Fast-Path Only (0ms Local Rules)</option>
+                <option value="ollama">Ollama (127.0.0.1:11434)</option>
+                <option value="lmstudio">LM Studio (127.0.0.1:1234)</option>
+                <option value="openai">OpenAI-Compatible API</option>
               </select>
             </label>
             <label className="magic-field">
-              <span>Model 名称</span>
+              <span>{ex.magicModelName}</span>
               <input
                 type="text"
                 value={config.model}
-                placeholder="如 qwen2.5:14b / gpt-4o-mini"
+                placeholder="qwen2.5:14b / gpt-4o-mini"
                 onChange={(e) => setConfig((prev) => ({ ...prev, model: e.target.value }))}
                 onBlur={() => void handleSaveConfig({ model: config.model })}
               />
             </label>
             <label className="magic-field">
-              <span>Base URL（可选）</span>
+              <span>{ex.magicBaseUrl}</span>
               <input
                 type="text"
                 value={config.baseUrl}
-                placeholder="http://127.0.0.1:11434/v1 或 https://api.openai.com/v1"
+                placeholder="http://127.0.0.1:11434/v1"
                 onChange={(e) => setConfig((prev) => ({ ...prev, baseUrl: e.target.value }))}
                 onBlur={() => void handleSaveConfig({ baseUrl: config.baseUrl })}
               />
             </label>
             <label className="magic-field">
-              <span>API Key（本地可留空）</span>
+              <span>{ex.magicApiKey}</span>
               <input
                 type="password"
                 value={config.apiKey}
-                placeholder="仅存本机 userData/magic-config.json"
+                placeholder="userData/magic-config.json"
                 onChange={(e) => setConfig((prev) => ({ ...prev, apiKey: e.target.value }))}
                 onBlur={() => void handleSaveConfig({ apiKey: config.apiKey })}
               />
@@ -497,11 +491,11 @@ export const MagicBar: React.FC<MagicBarProps> = ({
               disabled={detectBusy}
               onClick={() => void handleDetectLocal()}
             >
-              {detectBusy ? '探测中...' : '一键探测本地 Ollama / LM Studio'}
+              {detectBusy ? ex.magicDetecting : ex.magicDetectBtn}
             </button>
             {detected && (
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-dim)' }}>
-                Ollama: {detected.ollama.length} 个 · LM Studio: {detected.lmstudio.length} 个
+                Ollama: {detected.ollama.length} · LM Studio: {detected.lmstudio.length}
               </span>
             )}
           </div>
@@ -565,10 +559,10 @@ export const MagicBar: React.FC<MagicBarProps> = ({
               </div>
               <div className="magic-diff-actions">
                 <button type="button" className="pill-btn prominent" onClick={() => void handleApplyDraft()}>
-                  Apply 应用至时间轴
+                  {ex.magicApplyDraft}
                 </button>
                 <button type="button" className="pill-btn" onClick={() => void handleDiscardDraft()}>
-                  Discard 丢弃草稿
+                  {ex.magicDiscardDraft}
                 </button>
               </div>
             </div>
@@ -578,7 +572,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
 
       {recentHistory.length > 0 && !result && !showSettings && (
         <div className="magic-history-row">
-          <span className="mono" style={{ fontSize: 10, color: 'var(--text-faint)' }}>RECENT:</span>
+          <span className="mono" style={{ fontSize: 10, color: 'var(--text-faint)' }}>{ex.magicRecent}</span>
           {recentHistory.map((h) => (
             <button
               key={h.id}
