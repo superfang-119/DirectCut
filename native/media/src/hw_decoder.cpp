@@ -120,6 +120,11 @@ void VideoDecoderStream::close() { impl_->reset(); }
 bool VideoDecoderStream::open(const std::string& file_path, uint32_t max_long_edge, bool prefer_hw) {
     impl_->reset();
 
+    impl_->fmt = avformat_alloc_context();
+    if (!impl_->fmt) return false;
+    impl_->fmt->probesize = 262144;
+    impl_->fmt->max_analyze_duration = 500000;
+
     if (avformat_open_input(&impl_->fmt, file_path.c_str(), nullptr, nullptr) < 0 || !impl_->fmt) {
         return false;
     }

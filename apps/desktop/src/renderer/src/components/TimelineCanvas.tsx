@@ -3,7 +3,7 @@ import type { Clip, Project } from '../types/project'
 
 interface TimelineCanvasProps {
   project: Project
-  waveforms: Record<string, number[]>
+  waveforms: Record<string, ArrayLike<number>>
   selectedClipId: string | null
   tool: 'select' | 'blade'
   stripMode: boolean

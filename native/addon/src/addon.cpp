@@ -1,10 +1,16 @@
 #include <napi.h>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_set>
+#include <vector>
 
 #include "openeditroom/ai_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
@@ -25,10 +31,59 @@ struct EngineState {
     openeditroom::AudioEngine audio;
     openeditroom::McpEngine mcp;
     openeditroom::Project project = openeditroom::Project::make_default();
-    std::unordered_set<std::string> audio_loaded_assets;
     bool initialized = false;
 
+    // Background lazy audio loader: only decodes PCM for assets actually placed on the timeline.
+    // Never acquires `mu` from worker thread so there is zero lock inversion or UI stall.
+    std::mutex audio_q_mu;
+    std::condition_variable audio_q_cv;
+    std::deque<std::pair<std::string, std::string>> audio_q;
+    std::unordered_set<std::string> audio_loaded_assets;
+    std::unordered_set<std::string> audio_queued_assets;
+    bool audio_stop = false;
+    std::thread audio_worker;
+
     EngineState() : mcp(decoders, gpu) {}
+
+    void start_audio_worker_q_locked() {
+        if (audio_worker.joinable()) return;
+        audio_stop = false;
+        audio_worker = std::thread([this]() {
+            for (;;) {
+                std::pair<std::string, std::string> job;
+                {
+                    std::unique_lock<std::mutex> lk(audio_q_mu);
+                    audio_q_cv.wait(lk, [this]() { return audio_stop || !audio_q.empty(); });
+                    if (audio_stop) break;
+                    job = std::move(audio_q.front());
+                    audio_q.pop_front();
+                }
+
+                auto pcm = openeditroom::decode_audio_48k_stereo(job.second, 600.0);
+
+                std::lock_guard<std::mutex> lk(audio_q_mu);
+                audio_queued_assets.erase(job.first);
+                if (audio_stop) break;
+                if (!pcm.empty()) {
+                    audio.mixer().register_pcm_asset(job.first, std::move(pcm));
+                    audio_loaded_assets.insert(job.first);
+                }
+            }
+        });
+    }
+
+    void stop_audio_loader() {
+        {
+            std::lock_guard<std::mutex> lk(audio_q_mu);
+            audio_stop = true;
+            audio_q.clear();
+            audio_queued_assets.clear();
+        }
+        audio_q_cv.notify_all();
+        if (audio_worker.joinable()) {
+            audio_worker.join();
+        }
+    }
 };
 
 EngineState& state() {
@@ -39,17 +94,237 @@ EngineState& state() {
     return *s;
 }
 
-void ensure_audio_assets_loaded_locked(EngineState& st) {
-    for (const auto& a : st.project.assets) {
-        if (!a.has_audio && a.kind != openeditroom::MediaKind::Audio) continue;
-        if (st.audio_loaded_assets.count(a.id)) continue;
-        auto pcm = openeditroom::decode_audio_48k_stereo(a.playable_path.value_or(a.path), 600.0);
-        if (!pcm.empty()) {
-            st.audio.mixer().register_pcm_asset(a.id, std::move(pcm));
-            st.audio_loaded_assets.insert(a.id);
+void enqueue_timeline_audio_assets_locked(EngineState& st) {
+    // Only decode audio for assets actually referenced by clips on the timeline (0ms overhead on import).
+    std::unordered_set<std::string> used_asset_ids;
+    used_asset_ids.reserve(st.project.clips.size());
+    for (const auto& c : st.project.clips) {
+        if (c.asset_id.has_value()) used_asset_ids.insert(*c.asset_id);
+    }
+    if (used_asset_ids.empty()) return;
+
+    bool added_any = false;
+    {
+        std::lock_guard<std::mutex> qlk(st.audio_q_mu);
+        for (const auto& a : st.project.assets) {
+            if (!used_asset_ids.count(a.id)) continue;
+            if (!a.has_audio && a.kind != openeditroom::MediaKind::Audio) continue;
+            if (st.audio_loaded_assets.count(a.id) || st.audio_queued_assets.count(a.id)) continue;
+            st.audio_queued_assets.insert(a.id);
+            st.audio_q.emplace_back(a.id, a.playable_path.value_or(a.path));
+            added_any = true;
+        }
+        if (added_any) {
+            st.start_audio_worker_q_locked();
         }
     }
+    if (added_any) {
+        st.audio_q_cv.notify_one();
+    }
 }
+
+Napi::Object probe_result_to_js(Napi::Env env, const openeditroom::MediaProbeResult& res) {
+    Napi::Object obj = Napi::Object::New(env);
+    obj.Set("ok", res.ok);
+    obj.Set("error", res.error);
+    if (!res.ok) return obj;
+
+    obj.Set("id", res.asset.id);
+    obj.Set("path", res.asset.path);
+    obj.Set("name", res.asset.name);
+    obj.Set("kind", res.asset.kind == openeditroom::MediaKind::Audio ? "audio"
+        : (res.asset.kind == openeditroom::MediaKind::Image ? "image" : "video"));
+    obj.Set("duration", res.asset.duration);
+    obj.Set("width", res.asset.width);
+    obj.Set("height", res.asset.height);
+    obj.Set("fps", res.asset.fps);
+    obj.Set("hasAudio", res.asset.has_audio);
+    obj.Set("videoCodec", res.video_codec);
+    obj.Set("audioCodec", res.audio_codec);
+    return obj;
+}
+
+class ProbeBatchWorker : public Napi::AsyncWorker {
+public:
+    ProbeBatchWorker(Napi::Env env, std::vector<std::string> paths)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          paths_(std::move(paths)) {}
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        const size_t n = paths_.size();
+        results_.resize(n);
+        if (n == 0) return;
+        if (n == 1) {
+            results_[0] = openeditroom::probe_media_file(paths_[0]);
+            return;
+        }
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t num_threads = std::min<size_t>({n, 8, std::max<size_t>(2, hw ? hw : 4)});
+        std::atomic<size_t> next_idx{0};
+        std::vector<std::thread> workers;
+        workers.reserve(num_threads);
+        for (size_t t = 0; t < num_threads; ++t) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= n) break;
+                    results_[i] = openeditroom::probe_media_file(paths_[i]);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    }
+
+    void OnOK() override {
+        Napi::Env env = Env();
+        Napi::Array arr = Napi::Array::New(env, results_.size());
+        for (size_t i = 0; i < results_.size(); ++i) {
+            arr.Set(static_cast<uint32_t>(i), probe_result_to_js(env, results_[i]));
+        }
+        deferred_.Resolve(arr);
+    }
+
+    void OnError(const Napi::Error& e) override {
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    std::vector<std::string> paths_;
+    std::vector<openeditroom::MediaProbeResult> results_;
+};
+
+class ThumbnailJpegWorker : public Napi::AsyncWorker {
+public:
+    ThumbnailJpegWorker(Napi::Env env, std::string path, double time_sec, uint32_t max_edge)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          path_(std::move(path)),
+          time_sec_(time_sec),
+          max_edge_(max_edge) {}
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        jpeg_ = openeditroom::render_thumbnail_jpeg(path_, time_sec_, max_edge_, 6);
+    }
+
+    void OnOK() override {
+        Napi::Env env = Env();
+        if (jpeg_.empty()) {
+            deferred_.Resolve(env.Null());
+            return;
+        }
+        deferred_.Resolve(Napi::Buffer<uint8_t>::Copy(env, jpeg_.data(), jpeg_.size()));
+    }
+
+    void OnError(const Napi::Error& e) override {
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    std::string path_;
+    double time_sec_;
+    uint32_t max_edge_;
+    std::vector<uint8_t> jpeg_;
+};
+
+class WaveformWorker : public Napi::AsyncWorker {
+public:
+    WaveformWorker(Napi::Env env, std::string path, int peaks_per_sec)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          path_(std::move(path)),
+          peaks_per_sec_(peaks_per_sec) {}
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        wf_ = openeditroom::extract_waveform(path_, peaks_per_sec_);
+    }
+
+    void OnOK() override {
+        Napi::Env env = Env();
+        Napi::Object obj = Napi::Object::New(env);
+        auto arr = Napi::Float32Array::New(env, wf_.rms.size());
+        if (!wf_.rms.empty()) {
+            std::memcpy(arr.Data(), wf_.rms.data(), wf_.rms.size() * sizeof(float));
+        }
+        obj.Set("waveformRms", arr);
+        obj.Set("waveformRate", wf_.peaks_per_sec);
+        deferred_.Resolve(obj);
+    }
+
+    void OnError(const Napi::Error& e) override {
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    std::string path_;
+    int peaks_per_sec_;
+    openeditroom::WaveformData wf_;
+};
+
+class AnalyzeMediaWorker : public Napi::AsyncWorker {
+public:
+    AnalyzeMediaWorker(Napi::Env env, std::string path, std::string kind)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          path_(std::move(path)),
+          kind_(std::move(kind)) {}
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        if (kind_ == "audio") {
+            auto m = openeditroom::analyze_music_file(path_, true);
+            if (!m.has_value()) {
+                result_json_ = R"({"ok":false})";
+                return;
+            }
+            nlohmann::json j = {
+                {"ok", true},
+                {"kind", "audio"},
+                {"bpm", m->bpm},
+                {"beatCount", m->beats.size()},
+                {"barPhase", m->bar_phase}
+            };
+            result_json_ = j.dump();
+            return;
+        }
+        openeditroom::DecoderPool local_decoders{2};
+        const auto mk = (kind_ == "image") ? openeditroom::MediaKind::Image : openeditroom::MediaKind::Video;
+        auto ca = openeditroom::analyze_clip_file(path_, mk, local_decoders, true);
+        if (!ca.has_value()) {
+            result_json_ = R"({"ok":false})";
+            return;
+        }
+        const auto moments = openeditroom::find_best_moments(*ca, ca->duration, 2.0, 5);
+        nlohmann::json mj = nlohmann::json::array();
+        for (const auto& m : moments) mj.push_back({{"start", m.start}, {"end", m.end}, {"score", m.score}});
+        nlohmann::json j = {{"ok", true}, {"kind", kind_}, {"samples", ca->samples.size()}, {"bestMoments", mj}};
+        result_json_ = j.dump();
+    }
+
+    void OnOK() override {
+        deferred_.Resolve(Napi::String::New(Env(), result_json_));
+    }
+
+    void OnError(const Napi::Error& e) override {
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    std::string path_;
+    std::string kind_;
+    std::string result_json_;
+};
 
 Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -87,6 +362,7 @@ Napi::Value InitEngine(const Napi::CallbackInfo& info) {
 
 Napi::Value ShutdownEngine(const Napi::CallbackInfo& info) {
     auto& st = state();
+    st.stop_audio_loader();
     std::lock_guard<std::mutex> lk(st.mu);
     st.audio.shutdown();
     st.decoders.clear();
@@ -102,33 +378,70 @@ Napi::Value ProbeMedia(const Napi::CallbackInfo& info) {
     }
     const std::string path = info[0].As<Napi::String>().Utf8Value();
     const auto res = openeditroom::probe_media_file(path);
+    return probe_result_to_js(env, res);
+}
 
-    Napi::Object obj = Napi::Object::New(env);
-    obj.Set("ok", res.ok);
-    obj.Set("error", res.error);
-    if (!res.ok) return obj;
-
-    obj.Set("id", res.asset.id);
-    obj.Set("path", res.asset.path);
-    obj.Set("name", res.asset.name);
-    obj.Set("kind", res.asset.kind == openeditroom::MediaKind::Audio ? "audio"
-        : (res.asset.kind == openeditroom::MediaKind::Image ? "image" : "video"));
-    obj.Set("duration", res.asset.duration);
-    obj.Set("width", res.asset.width);
-    obj.Set("height", res.asset.height);
-    obj.Set("fps", res.asset.fps);
-    obj.Set("hasAudio", res.asset.has_audio);
-    obj.Set("videoCodec", res.video_codec);
-    obj.Set("audioCodec", res.audio_codec);
-
-    if (res.asset.has_audio || res.asset.kind == openeditroom::MediaKind::Audio) {
-        const auto wf = openeditroom::extract_waveform(path, 50);
-        auto arr = Napi::Float32Array::New(env, wf.rms.size());
-        for (size_t i = 0; i < wf.rms.size(); ++i) arr[i] = wf.rms[i];
-        obj.Set("waveformRms", arr);
-        obj.Set("waveformRate", wf.peaks_per_sec);
+Napi::Value ProbeMediaBatchAsync(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsArray()) {
+        Napi::TypeError::New(env, "Expected string[] filePaths").ThrowAsJavaScriptException();
+        return env.Null();
     }
-    return obj;
+    const auto arr = info[0].As<Napi::Array>();
+    std::vector<std::string> paths;
+    paths.reserve(arr.Length());
+    for (uint32_t i = 0; i < arr.Length(); ++i) {
+        const auto v = arr.Get(i);
+        if (v.IsString()) paths.push_back(v.As<Napi::String>().Utf8Value());
+    }
+    auto* worker = new ProbeBatchWorker(env, std::move(paths));
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
+Napi::Value RenderThumbnailJpegAsync(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        Napi::TypeError::New(env, "Expected filePath string").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    const double time_sec = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().DoubleValue() : 0.5;
+    const uint32_t max_edge = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().Uint32Value() : 240;
+    auto* worker = new ThumbnailJpegWorker(env, path, time_sec, max_edge);
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
+Napi::Value ExtractWaveformAsync(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        Napi::TypeError::New(env, "Expected filePath string").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    const int peaks_per_sec = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().Int32Value() : 50;
+    auto* worker = new WaveformWorker(env, path, peaks_per_sec);
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
+Napi::Value AnalyzeMediaAsyncNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        Napi::TypeError::New(env, "Expected filePath string").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    const std::string kind = (info.Length() >= 2 && info[1].IsString())
+        ? info[1].As<Napi::String>().Utf8Value() : "video";
+    auto* worker = new AnalyzeMediaWorker(env, path, kind);
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
 }
 
 Napi::Value SetProjectJson(const Napi::CallbackInfo& info) {
@@ -147,7 +460,7 @@ Napi::Value SetProjectJson(const Napi::CallbackInfo& info) {
         st.project = std::move(doc.project);
         st.audio.mixer().set_project(st.project);
         st.mcp.load_project(st.project, title, file_path);
-        ensure_audio_assets_loaded_locked(st);
+        enqueue_timeline_audio_assets_locked(st);
         return Napi::Boolean::New(env, true);
     } catch (const std::exception& ex) {
         Napi::Error::New(env, ex.what()).ThrowAsJavaScriptException();
@@ -359,7 +672,7 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
     if (res.live_project_mutated) {
         st.project = st.mcp.snapshot_project();
         st.audio.mixer().set_project(st.project);
-        ensure_audio_assets_loaded_locked(st);
+        enqueue_timeline_audio_assets_locked(st);
         obj.Set("updatedRoomJson", st.mcp.serialize_project_json());
     }
     return obj;
@@ -415,7 +728,7 @@ Napi::Value AutoEditNative(const Napi::CallbackInfo& info) {
     } else {
         st.project = st.mcp.snapshot_project();
         st.audio.mixer().set_project(st.project);
-        ensure_audio_assets_loaded_locked(st);
+        enqueue_timeline_audio_assets_locked(st);
         out.Set("roomJson", st.mcp.serialize_project_json());
     }
     return out;
@@ -441,10 +754,15 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("initEngine", Napi::Function::New(env, InitEngine));
     exports.Set("shutdownEngine", Napi::Function::New(env, ShutdownEngine));
     exports.Set("probeMedia", Napi::Function::New(env, ProbeMedia));
+    exports.Set("probeMediaBatchAsync", Napi::Function::New(env, ProbeMediaBatchAsync));
+    exports.Set("renderThumbnailJpegAsync", Napi::Function::New(env, RenderThumbnailJpegAsync));
+    exports.Set("extractWaveformAsync", Napi::Function::New(env, ExtractWaveformAsync));
+    exports.Set("analyzeMediaAsync", Napi::Function::New(env, AnalyzeMediaAsyncNative));
 
-    // Also stop WASAPI audio threads cleanly before Node tears down the environment.
+    // Also stop background audio loader & WASAPI audio threads cleanly before Node tears down the environment.
     env.AddCleanupHook([]() {
         auto& st = state();
+        st.stop_audio_loader();
         st.audio.shutdown();
         st.decoders.clear();
     });

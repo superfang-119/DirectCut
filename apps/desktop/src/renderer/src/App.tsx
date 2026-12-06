@@ -77,7 +77,7 @@ export const App: React.FC = () => {
   const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all')
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null)
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
-  const [waveforms, setWaveforms] = useState<Record<string, number[]>>({})
+  const [waveforms, setWaveforms] = useState<Record<string, ArrayLike<number>>>({})
   const [histogram64, setHistogram64] = useState<number[]>([])
   const [dragHover, setDragHover] = useState(false)
 
@@ -86,6 +86,12 @@ export const App: React.FC = () => {
   const redoStackRef = useRef<Project[]>([])
   const liveBaseRef = useRef<Project | null>(null)
   const skipNextSyncRef = useRef(false)
+  const assetsRef = useRef<MediaAsset[]>(project.assets)
+  assetsRef.current = project.assets
+  const thumbRequestedRef = useRef<Set<string>>(new Set())
+  const thumbUrlsRef = useRef<string[]>([])
+  const waveformRequestedRef = useRef<Set<string>>(new Set())
+  const toastTimerRef = useRef<number | null>(null)
 
   const playheadRef = useRef(0)
   const tcDomRef = useRef<HTMLSpanElement>(null)
@@ -322,15 +328,142 @@ export const App: React.FC = () => {
     }
   }, [isPlaying, engineStatus?.audioAvailable, totalDur, updateReadout, paintPreviewAt])
 
+  const showToast = useCallback((msg: string, ms = 3200) => {
+    setStatusToast(msg)
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = window.setTimeout(() => {
+      setStatusToast('')
+      toastTimerRef.current = null
+    }, ms)
+  }, [])
+
+  // Revoke generated thumbnail ObjectURLs on unmount.
+  useEffect(() => {
+    return () => {
+      for (const u of thumbUrlsRef.current) URL.revokeObjectURL(u)
+      thumbUrlsRef.current = []
+    }
+  }, [])
+
+  // Concurrent streaming thumbnail loader (4 parallel C++ JPEG workers + micro-batched state flush).
+  const loadThumbnailsForAssets = useCallback(async (assets: MediaAsset[]) => {
+    const api = window.openEditroom
+    if (!api) return
+    const queue = assets.filter((a) => a.kind !== 'audio' && !thumbRequestedRef.current.has(a.id))
+    if (queue.length === 0) return
+    for (const a of queue) thumbRequestedRef.current.add(a.id)
+
+    let pendingBatch: Record<string, string> = {}
+    let flushTimer: number | null = null
+    const flush = (): void => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer)
+        flushTimer = null
+      }
+      const keys = Object.keys(pendingBatch)
+      if (keys.length === 0) return
+      const batch = pendingBatch
+      pendingBatch = {}
+      setThumbs((prev) => ({ ...prev, ...batch }))
+    }
+
+    let nextIdx = 0
+    const concurrency = Math.min(4, queue.length)
+    const runWorker = async (): Promise<void> => {
+      while (nextIdx < queue.length) {
+        const asset = queue[nextIdx++]
+        const sampleSec = asset.kind === 'image' ? 0 : Math.min(0.5, Math.max(0, asset.duration * 0.25))
+        try {
+          let url = ''
+          const jpeg = await api.renderThumbnailJpeg?.(asset.path, sampleSec, 240)
+          if (jpeg && jpeg.byteLength > 0) {
+            url = URL.createObjectURL(new Blob([new Uint8Array(jpeg)], { type: 'image/jpeg' }))
+            thumbUrlsRef.current.push(url)
+          } else {
+            const th = await api.renderThumbnail(asset.path, sampleSec, 240)
+            if (th) url = rgbaToDataUrl(th.rgba, th.width, th.height)
+          }
+          if (url) {
+            pendingBatch[asset.id] = url
+            if (Object.keys(pendingBatch).length >= 4) {
+              flush()
+            } else if (flushTimer === null) {
+              flushTimer = window.setTimeout(flush, 40)
+            }
+          }
+        } catch {
+          // ignore unreadable thumbnail for corrupt media
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()))
+    flush()
+  }, [])
+
+  // Auto-populate thumbnails for assets loaded via .room files or MCP import_media.
+  useEffect(() => {
+    if (project.assets.length > 0) {
+      void loadThumbnailsForAssets(project.assets)
+    }
+  }, [project.assets, loadThumbnailsForAssets])
+
+  // Lazy on-demand waveform extraction ONLY for audio clips actually placed on the timeline.
+  useEffect(() => {
+    const api = window.openEditroom
+    if (!api?.extractWaveform || project.clips.length === 0) return
+    const assetById = new Map(project.assets.map((a) => [a.id, a]))
+    const needed: MediaAsset[] = []
+    for (const c of project.clips) {
+      if (c.kind !== 'audio' || !c.assetID) continue
+      if (waveformRequestedRef.current.has(c.assetID)) continue
+      const asset = assetById.get(c.assetID)
+      if (!asset) continue
+      waveformRequestedRef.current.add(asset.id)
+      needed.push(asset)
+    }
+    if (needed.length === 0) return
+    for (const asset of needed) {
+      void api.extractWaveform(asset.path, 50).then((res) => {
+        if (res?.waveformRms && res.waveformRms.length > 0) {
+          setWaveforms((prev) => ({ ...prev, [asset.id]: res.waveformRms }))
+        }
+      })
+    }
+  }, [project.clips, project.assets])
+
   const importFiles = useCallback(async (paths: string[]) => {
-    if (!window.openEditroom || paths.length === 0) return
+    const api = window.openEditroom
+    if (!api || paths.length === 0) return
+
+    const existingPaths = new Set(assetsRef.current.map((a) => a.path.toLowerCase()))
+    const seen = new Set<string>()
+    const uniquePaths: string[] = []
+    for (const p of paths) {
+      if (!p) continue
+      const key = p.toLowerCase()
+      if (existingPaths.has(key) || seen.has(key)) continue
+      seen.add(key)
+      uniquePaths.push(p)
+    }
+    if (uniquePaths.length === 0) {
+      showToast('Selected media already in library', 2200)
+      return
+    }
+
+    const t0 = performance.now()
+    // Stage 1: Multi-threaded C++ header-only batch probe (< 100ms for dozens of files).
+    const probedList = api.probeMediaBatch
+      ? await api.probeMediaBatch(uniquePaths)
+      : await Promise.all(uniquePaths.map((p) => api.probeMedia(p)))
+
     const newAssets: MediaAsset[] = []
-    for (const filePath of paths) {
-      const probed = await window.openEditroom.probeMedia(filePath)
-      if (!probed.ok || !probed.id || !probed.name || !probed.kind) continue
-      const asset: MediaAsset = {
+    for (let i = 0; i < probedList.length; i++) {
+      const probed = probedList[i]
+      if (!probed?.ok || !probed.id || !probed.name || !probed.kind) continue
+      newAssets.push({
         id: probed.id,
-        path: filePath,
+        path: uniquePaths[i],
         name: probed.name,
         kind: probed.kind,
         duration: probed.duration || 5.0,
@@ -338,41 +471,48 @@ export const App: React.FC = () => {
         height: probed.height || 0,
         fps: probed.fps || 30,
         hasAudio: Boolean(probed.hasAudio)
-      }
-      newAssets.push(asset)
-      if (probed.waveformRms && probed.waveformRms.length > 0) {
-        setWaveforms((prev) => ({ ...prev, [asset.id]: probed.waveformRms! }))
-      }
-      if (asset.kind !== 'audio') {
-        const th = await window.openEditroom.renderThumbnail(filePath, Math.min(0.5, asset.duration * 0.25), 320)
-        if (th) {
-          const url = rgbaToDataUrl(th.rgba, th.width, th.height)
-          setThumbs((prev) => ({ ...prev, [asset.id]: url }))
-        }
-      }
-      // Background local AI analysis (STFT BPM for music / 7-dim quality for video)
-      void window.openEditroom.analyzeMedia(filePath, asset.kind).then((ana) => {
-        if (ana?.ok && ana.kind === 'audio' && typeof ana.bpm === 'number') {
-          setAssetBpm((prev) => ({ ...prev, [asset.id]: Math.round(ana.bpm!) }))
-        }
       })
     }
-    if (newAssets.length > 0) {
-      setProject((prev) => {
-        const next = { ...prev, assets: [...prev.assets, ...newAssets] }
-        if (!prev.settingsLocked) {
-          const firstVid = newAssets.find((a) => a.kind === 'video' && a.width > 0)
-          if (firstVid) {
-            next.width = firstVid.width
-            next.height = firstVid.height
-            next.fps = Math.round(firstVid.fps * 1000) / 1000
-            next.settingsLocked = true
+    if (newAssets.length === 0) return
+
+    // Immediately populate the MEDIA bin so the user can browse/edit with zero waiting.
+    setProject((prev) => {
+      const next = { ...prev, assets: [...prev.assets, ...newAssets] }
+      if (!prev.settingsLocked) {
+        const firstVid = newAssets.find((a) => a.kind === 'video' && a.width > 0)
+        if (firstVid) {
+          next.width = firstVid.width
+          next.height = firstVid.height
+          next.fps = Math.round(firstVid.fps * 1000) / 1000
+          next.settingsLocked = true
+        }
+      }
+      return next
+    })
+
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2)
+    showToast(`Imported ${newAssets.length} ${newAssets.length === 1 ? 'file' : 'files'} in ${elapsedSec}s`, 2600)
+
+    // Stage 2: Stream thumbnails concurrently in background (4 native JPEG workers).
+    void loadThumbnailsForAssets(newAssets)
+
+    // Stage 3: Only compute background BPM for pure audio tracks (video AI runs on-demand in Auto Edit / Search).
+    const audioAssets = newAssets.filter((a) => a.kind === 'audio')
+    if (audioAssets.length > 0) {
+      void (async () => {
+        for (const a of audioAssets) {
+          try {
+            const ana = await api.analyzeMedia(a.path, 'audio')
+            if (ana?.ok && ana.kind === 'audio' && typeof ana.bpm === 'number') {
+              setAssetBpm((prev) => ({ ...prev, [a.id]: Math.round(ana.bpm!) }))
+            }
+          } catch {
+            // ignore
           }
         }
-        return next
-      })
+      })()
     }
-  }, [])
+  }, [loadThumbnailsForAssets, showToast])
 
   const appendAssetToTimeline = useCallback((asset: MediaAsset) => {
     mutateProject((prev) => {

@@ -4,8 +4,13 @@ const api = {
   getEngineStatus: () => ipcRenderer.invoke('engine:status'),
   openImportDialog: () => ipcRenderer.invoke('media:import-dialog'),
   probeMedia: (filePath: string) => ipcRenderer.invoke('media:probe', filePath),
+  probeMediaBatch: (filePaths: string[]) => ipcRenderer.invoke('media:probe-batch', filePaths),
   renderThumbnail: (filePath: string, timeSec = 0.5, maxEdge = 320) =>
     ipcRenderer.invoke('media:thumbnail', filePath, timeSec, maxEdge),
+  renderThumbnailJpeg: (filePath: string, timeSec = 0.5, maxEdge = 240) =>
+    ipcRenderer.invoke('media:thumbnail-jpeg', filePath, timeSec, maxEdge),
+  extractWaveform: (filePath: string, peaksPerSec = 50) =>
+    ipcRenderer.invoke('media:waveform', filePath, peaksPerSec),
   syncProject: (roomJson: string, title?: string, filePath?: string) =>
     ipcRenderer.invoke('project:sync', roomJson, title, filePath),
   renderFrame: (timeSec: number, width: number, height: number) =>

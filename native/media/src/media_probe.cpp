@@ -2,8 +2,11 @@
 #include "openeditroom/room_io.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -13,6 +16,7 @@ extern "C" {
 #include <libavutil/mathematics.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
 }
 
 namespace fs = std::filesystem;
@@ -53,13 +57,170 @@ bool is_still_image_ext(const std::string& ext_lower) {
            ext_lower == ".webp" || ext_lower == ".bmp" || ext_lower == ".tif" || ext_lower == ".tiff";
 }
 
+uint16_t rd_be16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t rd_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+uint32_t rd_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+/// Zero-FFmpeg header-only dimension probe for PNG / JPEG / WebP / BMP (~0.05ms per image).
+bool fast_probe_image_header(const fs::path& p, int& out_w, int& out_h, std::string& out_codec) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) return false;
+
+    std::array<uint8_t, 65536> buf{};
+    ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    const size_t n = static_cast<size_t>(ifs.gcount());
+    if (n < 24) return false;
+
+    // PNG: 8-byte signature + IHDR chunk
+    static constexpr uint8_t kPngSig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (std::memcmp(buf.data(), kPngSig, 8) == 0 && std::memcmp(buf.data() + 12, "IHDR", 4) == 0) {
+        const uint32_t w = rd_be32(buf.data() + 16);
+        const uint32_t h = rd_be32(buf.data() + 20);
+        if (w > 0 && h > 0 && w <= 65536 && h <= 65536) {
+            out_w = static_cast<int>(w);
+            out_h = static_cast<int>(h);
+            out_codec = "png";
+            return true;
+        }
+    }
+
+    // BMP: 'BM' + BITMAPINFOHEADER
+    if (n >= 26 && buf[0] == 'B' && buf[1] == 'M' && rd_le32(buf.data() + 14) >= 40) {
+        const int32_t w = static_cast<int32_t>(rd_le32(buf.data() + 18));
+        const int32_t h = std::abs(static_cast<int32_t>(rd_le32(buf.data() + 22)));
+        if (w > 0 && h > 0 && w <= 65536 && h <= 65536) {
+            out_w = w;
+            out_h = h;
+            out_codec = "bmp";
+            return true;
+        }
+    }
+
+    // WebP: RIFF....WEBP (VP8X / VP8 / VP8L)
+    if (n >= 30 && std::memcmp(buf.data(), "RIFF", 4) == 0 && std::memcmp(buf.data() + 8, "WEBP", 4) == 0) {
+        if (std::memcmp(buf.data() + 12, "VP8X", 4) == 0) {
+            const uint32_t w = 1u + (buf[24] | (static_cast<uint32_t>(buf[25]) << 8) | (static_cast<uint32_t>(buf[26]) << 16));
+            const uint32_t h = 1u + (buf[27] | (static_cast<uint32_t>(buf[28]) << 8) | (static_cast<uint32_t>(buf[29]) << 16));
+            if (w > 0 && h > 0) { out_w = static_cast<int>(w); out_h = static_cast<int>(h); out_codec = "webp"; return true; }
+        } else if (std::memcmp(buf.data() + 12, "VP8 ", 4) == 0 && buf[23] == 0x9D && buf[24] == 0x01 && buf[25] == 0x2A) {
+            const uint32_t w = (buf[26] | (static_cast<uint32_t>(buf[27]) << 8)) & 0x3FFFu;
+            const uint32_t h = (buf[28] | (static_cast<uint32_t>(buf[29]) << 8)) & 0x3FFFu;
+            if (w > 0 && h > 0) { out_w = static_cast<int>(w); out_h = static_cast<int>(h); out_codec = "webp"; return true; }
+        } else if (std::memcmp(buf.data() + 12, "VP8L", 4) == 0 && buf[20] == 0x2F) {
+            const uint32_t bits = rd_le32(buf.data() + 21);
+            const uint32_t w = (bits & 0x3FFFu) + 1u;
+            const uint32_t h = ((bits >> 14) & 0x3FFFu) + 1u;
+            if (w > 0 && h > 0) { out_w = static_cast<int>(w); out_h = static_cast<int>(h); out_codec = "webp"; return true; }
+        }
+    }
+
+    // JPEG: SOI (FF D8) + scan for SOF0..SOF15
+    if (buf[0] == 0xFF && buf[1] == 0xD8) {
+        size_t pos = 2;
+        while (pos + 4 <= n) {
+            while (pos < n && buf[pos] != 0xFF) ++pos;
+            while (pos < n && buf[pos] == 0xFF) ++pos;
+            if (pos >= n) break;
+            const uint8_t marker = buf[pos++];
+            if (marker == 0xD9 || marker == 0xDA) break; // EOI or SOS
+            if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) continue;
+            if (pos + 2 > n) break;
+            const uint16_t seg_len = rd_be16(buf.data() + pos);
+            if (seg_len < 2 || pos + seg_len > n) break;
+            const bool is_sof =
+                (marker >= 0xC0 && marker <= 0xC3) ||
+                (marker >= 0xC5 && marker <= 0xC7) ||
+                (marker >= 0xC9 && marker <= 0xCB) ||
+                (marker >= 0xCD && marker <= 0xCF);
+            if (is_sof && seg_len >= 7) {
+                const uint16_t h = rd_be16(buf.data() + pos + 3);
+                const uint16_t w = rd_be16(buf.data() + pos + 5);
+                if (w > 0 && h > 0) {
+                    out_w = static_cast<int>(w);
+                    out_h = static_cast<int>(h);
+                    out_codec = "mjpeg";
+                    return true;
+                }
+            }
+            pos += seg_len;
+        }
+    }
+    return false;
+}
+
+AVFormatContext* open_fast_format(const std::string& file_path, int* err_out = nullptr) {
+    AVFormatContext* fmt = avformat_alloc_context();
+    if (!fmt) {
+        if (err_out) *err_out = AVERROR(ENOMEM);
+        return nullptr;
+    }
+    // Cap header probe window so long multi-gigabyte MP4/MKV files open in ~1-3ms.
+    fmt->probesize = 262144;
+    fmt->max_analyze_duration = 500000;
+    const int err = avformat_open_input(&fmt, file_path.c_str(), nullptr, nullptr);
+    if (err < 0 || !fmt) {
+        if (err_out) *err_out = err;
+        return nullptr;
+    }
+    if (err_out) *err_out = 0;
+    return fmt;
+}
+
+uint32_t make_even_dim(uint32_t v) {
+    return std::max<uint32_t>(2, (v / 2) * 2);
+}
+
+bool pix_fmt_has_alpha(AVPixelFormat fmt) {
+    return fmt == AV_PIX_FMT_RGBA || fmt == AV_PIX_FMT_BGRA ||
+           fmt == AV_PIX_FMT_ARGB || fmt == AV_PIX_FMT_ABGR ||
+           fmt == AV_PIX_FMT_YA8 || fmt == AV_PIX_FMT_YUVA420P ||
+           fmt == AV_PIX_FMT_YUVA444P || fmt == AV_PIX_FMT_RGBA64LE ||
+           fmt == AV_PIX_FMT_RGBA64BE || fmt == AV_PIX_FMT_PAL8;
+}
+
 } // namespace
 
 MediaProbeResult probe_media_file(const std::string& file_path) {
     MediaProbeResult res;
-    AVFormatContext* fmt = nullptr;
-    int err = avformat_open_input(&fmt, file_path.c_str(), nullptr, nullptr);
-    if (err < 0 || !fmt) {
+    const fs::path p = utf8_to_path(file_path);
+    std::string ext = path_to_utf8(p.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    // Fast header-only path for common still images (avoids FFmpeg init entirely).
+    if (is_still_image_ext(ext)) {
+        int img_w = 0, img_h = 0;
+        std::string img_codec;
+        if (fast_probe_image_header(p, img_w, img_h, img_codec)) {
+            MediaAsset asset;
+            asset.id = generate_uuid();
+            asset.path = file_path;
+            asset.name = path_to_utf8(p.filename());
+            asset.kind = MediaKind::Image;
+            asset.duration = 5.0;
+            asset.width = img_w;
+            asset.height = img_h;
+            asset.fps = 30.0;
+            asset.has_audio = false;
+            res.video_codec = std::move(img_codec);
+            res.asset = std::move(asset);
+            res.ok = true;
+            return res;
+        }
+    }
+
+    int err = 0;
+    AVFormatContext* fmt = open_fast_format(file_path, &err);
+    if (!fmt) {
         res.error = "avformat_open_input failed: " + av_err_str(err);
         return res;
     }
@@ -70,10 +231,6 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
         res.error = "avformat_find_stream_info failed: " + av_err_str(err);
         return res;
     }
-
-    const fs::path p = utf8_to_path(file_path);
-    std::string ext = path_to_utf8(p.extension());
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
     int v_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     int a_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
@@ -147,10 +304,207 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
     return res;
 }
 
+std::vector<uint8_t> render_thumbnail_jpeg(
+    const std::string& file_path,
+    double time_sec,
+    uint32_t max_long_edge,
+    int quality
+) {
+    std::vector<uint8_t> jpeg;
+    AVFormatContext* fmt = open_fast_format(file_path);
+    if (!fmt) return jpeg;
+
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return jpeg;
+    }
+
+    const int v_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (v_idx < 0 || (fmt->streams[v_idx]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+        avformat_close_input(&fmt);
+        return jpeg;
+    }
+
+    AVStream* vs = fmt->streams[v_idx];
+    const AVCodec* dec_codec = avcodec_find_decoder(vs->codecpar->codec_id);
+    if (!dec_codec) {
+        avformat_close_input(&fmt);
+        return jpeg;
+    }
+
+    AVCodecContext* dec = avcodec_alloc_context3(dec_codec);
+    if (!dec || avcodec_parameters_to_context(dec, vs->codecpar) < 0) {
+        if (dec) avcodec_free_context(&dec);
+        avformat_close_input(&fmt);
+        return jpeg;
+    }
+    // Bound per-decoder threads so 4 concurrent thumbnail workers don't oversubscribe CPU.
+    dec->thread_count = 2;
+    if (avcodec_open2(dec, dec_codec, nullptr) < 0) {
+        avcodec_free_context(&dec);
+        avformat_close_input(&fmt);
+        return jpeg;
+    }
+
+    const double duration_sec = (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0)
+        ? static_cast<double>(fmt->duration) / AV_TIME_BASE
+        : 0.0;
+    const double tb = av_q2d(vs->time_base);
+    double target = std::max(0.0, time_sec);
+    if (duration_sec > 0.1) {
+        target = std::min(target, std::max(0.0, duration_sec - 0.05));
+        if (target > 0.05 && tb > 0.0) {
+            const int64_t seek_ts = static_cast<int64_t>(target / tb);
+            av_seek_frame(fmt, v_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
+            avcodec_flush_buffers(dec);
+        }
+    } else {
+        target = 0.0;
+    }
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    AVFrame* best = av_frame_alloc();
+    bool got_frame = false;
+    int decoded_frames = 0;
+    constexpr int kMaxThumbFrames = 12;
+
+    auto consume = [&]() -> bool {
+        while (avcodec_receive_frame(dec, frame) >= 0) {
+            const int64_t raw_pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                ? frame->best_effort_timestamp
+                : frame->pts;
+            const double pts = (raw_pts != AV_NOPTS_VALUE && tb > 0.0) ? (raw_pts * tb) : 0.0;
+            ++decoded_frames;
+
+            if (!got_frame || pts >= target - 0.05 || decoded_frames >= kMaxThumbFrames) {
+                av_frame_unref(best);
+                if (av_frame_ref(best, frame) == 0) got_frame = true;
+            }
+            av_frame_unref(frame);
+
+            if (got_frame && (target <= 0.05 || pts >= target - 0.05 || decoded_frames >= kMaxThumbFrames)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == v_idx) {
+            if (avcodec_send_packet(dec, pkt) >= 0 && consume()) {
+                av_packet_unref(pkt);
+                break;
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    if (!got_frame) {
+        avcodec_send_packet(dec, nullptr);
+        consume();
+    }
+
+    if (got_frame && best->width > 0 && best->height > 0) {
+        uint32_t out_w = static_cast<uint32_t>(best->width);
+        uint32_t out_h = static_cast<uint32_t>(best->height);
+        const uint32_t long_edge = std::max(out_w, out_h);
+        if (max_long_edge > 0 && long_edge > max_long_edge) {
+            const double scale = static_cast<double>(max_long_edge) / long_edge;
+            out_w = make_even_dim(static_cast<uint32_t>(std::lround(out_w * scale)));
+            out_h = make_even_dim(static_cast<uint32_t>(std::lround(out_h * scale)));
+        } else {
+            out_w = make_even_dim(out_w);
+            out_h = make_even_dim(out_h);
+        }
+
+        const AVCodec* mjpeg = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+        AVCodecContext* enc = mjpeg ? avcodec_alloc_context3(mjpeg) : nullptr;
+        if (enc) {
+            enc->width = static_cast<int>(out_w);
+            enc->height = static_cast<int>(out_h);
+            enc->time_base = AVRational{1, 25};
+            enc->pix_fmt = AV_PIX_FMT_YUVJ420P;
+            enc->flags |= AV_CODEC_FLAG_QSCALE;
+            enc->global_quality = FF_QP2LAMBDA * std::clamp(quality, 2, 15);
+            enc->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+
+            if (avcodec_open2(enc, mjpeg, nullptr) >= 0) {
+                AVFrame* yuv = av_frame_alloc();
+                yuv->format = AV_PIX_FMT_YUVJ420P;
+                yuv->width = enc->width;
+                yuv->height = enc->height;
+                if (av_frame_get_buffer(yuv, 0) >= 0) {
+                    const auto src_fmt = static_cast<AVPixelFormat>(best->format);
+                    if (pix_fmt_has_alpha(src_fmt)) {
+                        // Composite transparent images over dark studio matte (#181818) before JPEG encoding.
+                        std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4);
+                        SwsContext* to_rgba = sws_getContext(
+                            best->width, best->height, src_fmt,
+                            enc->width, enc->height, AV_PIX_FMT_RGBA,
+                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
+                        );
+                        if (to_rgba) {
+                            uint8_t* dst[1] = {rgba.data()};
+                            int dst_ls[1] = {static_cast<int>(out_w * 4)};
+                            sws_scale(to_rgba, best->data, best->linesize, 0, best->height, dst, dst_ls);
+                            sws_freeContext(to_rgba);
+                            for (size_t i = 0; i < rgba.size(); i += 4) {
+                                const uint32_t a = rgba[i + 3];
+                                const uint32_t bg = 24u * (255u - a);
+                                rgba[i + 0] = static_cast<uint8_t>((rgba[i + 0] * a + bg) / 255u);
+                                rgba[i + 1] = static_cast<uint8_t>((rgba[i + 1] * a + bg) / 255u);
+                                rgba[i + 2] = static_cast<uint8_t>((rgba[i + 2] * a + bg) / 255u);
+                                rgba[i + 3] = 255;
+                            }
+                            SwsContext* to_yuv = sws_getContext(
+                                enc->width, enc->height, AV_PIX_FMT_RGBA,
+                                enc->width, enc->height, AV_PIX_FMT_YUVJ420P,
+                                SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
+                            );
+                            if (to_yuv) {
+                                const uint8_t* src_p[1] = {rgba.data()};
+                                int src_ls[1] = {static_cast<int>(out_w * 4)};
+                                sws_scale(to_yuv, src_p, src_ls, 0, enc->height, yuv->data, yuv->linesize);
+                                sws_freeContext(to_yuv);
+                            }
+                        }
+                    } else {
+                        SwsContext* sws = sws_getContext(
+                            best->width, best->height, src_fmt,
+                            enc->width, enc->height, AV_PIX_FMT_YUVJ420P,
+                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
+                        );
+                        if (sws) {
+                            sws_scale(sws, best->data, best->linesize, 0, best->height, yuv->data, yuv->linesize);
+                            sws_freeContext(sws);
+                        }
+                    }
+
+                    yuv->pts = 0;
+                    AVPacket* enc_pkt = av_packet_alloc();
+                    if (avcodec_send_frame(enc, yuv) >= 0 && avcodec_receive_packet(enc, enc_pkt) >= 0) {
+                        jpeg.assign(enc_pkt->data, enc_pkt->data + enc_pkt->size);
+                    }
+                    av_packet_free(&enc_pkt);
+                }
+                av_frame_free(&yuv);
+            }
+            avcodec_free_context(&enc);
+        }
+    }
+
+    av_frame_free(&best);
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec);
+    avformat_close_input(&fmt);
+    return jpeg;
+}
+
 std::vector<float> decode_audio_48k_stereo(const std::string& file_path, double max_seconds) {
     std::vector<float> pcm;
-    AVFormatContext* fmt = nullptr;
-    if (avformat_open_input(&fmt, file_path.c_str(), nullptr, nullptr) < 0 || !fmt) return pcm;
+    AVFormatContext* fmt = open_fast_format(file_path);
+    if (!fmt) return pcm;
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
         avformat_close_input(&fmt);
         return pcm;
@@ -193,6 +547,11 @@ std::vector<float> decode_audio_48k_stereo(const std::string& file_path, double 
     }
 
     const size_t max_frames = static_cast<size_t>(std::max(1.0, max_seconds) * 48000.0);
+    if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+        const double est_sec = std::min(max_seconds, static_cast<double>(fmt->duration) / AV_TIME_BASE);
+        pcm.reserve(static_cast<size_t>(std::max(1.0, est_sec) * 48000.0) * 2 + 4096);
+    }
+
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     std::vector<float> tmp;
@@ -241,29 +600,125 @@ std::vector<float> decode_audio_48k_stereo(const std::string& file_path, double 
 WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec) {
     WaveformData wf;
     wf.peaks_per_sec = std::max(10, peaks_per_sec);
-    const auto pcm = decode_audio_48k_stereo(file_path, 600.0);
-    if (pcm.empty()) return wf;
 
-    const size_t total_frames = pcm.size() / 2;
-    const size_t bucket_frames = std::max<size_t>(1, 48000 / static_cast<size_t>(wf.peaks_per_sec));
-    const size_t num_buckets = (total_frames + bucket_frames - 1) / bucket_frames;
-    wf.peak.resize(num_buckets, 0.0f);
-    wf.rms.resize(num_buckets, 0.0f);
-
-    for (size_t b = 0; b < num_buckets; ++b) {
-        const size_t f0 = b * bucket_frames;
-        const size_t f1 = std::min(total_frames, f0 + bucket_frames);
-        float mx = 0.0f;
-        double sum_sq = 0.0;
-        for (size_t f = f0; f < f1; ++f) {
-            const float mono = 0.5f * (pcm[f * 2] + pcm[f * 2 + 1]);
-            const float a = std::abs(mono);
-            if (a > mx) mx = a;
-            sum_sq += static_cast<double>(mono) * mono;
-        }
-        wf.peak[b] = mx;
-        wf.rms[b] = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(std::max<size_t>(1, f1 - f0))));
+    AVFormatContext* fmt = open_fast_format(file_path);
+    if (!fmt) return wf;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return wf;
     }
+
+    const int a_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (a_idx < 0) {
+        avformat_close_input(&fmt);
+        return wf;
+    }
+
+    AVStream* as = fmt->streams[a_idx];
+    const AVCodec* dec = avcodec_find_decoder(as->codecpar->codec_id);
+    if (!dec) {
+        avformat_close_input(&fmt);
+        return wf;
+    }
+
+    AVCodecContext* ctx = avcodec_alloc_context3(dec);
+    if (!ctx || avcodec_parameters_to_context(ctx, as->codecpar) < 0 || avcodec_open2(ctx, dec, nullptr) < 0) {
+        if (ctx) avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+        return wf;
+    }
+
+    // Stream directly to 48kHz stereo float32 and accumulate 0.5*(L+R) buckets on the fly (< 64 KB RAM).
+    SwrContext* swr = nullptr;
+    AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
+    AVChannelLayout in_ch = ctx->ch_layout;
+    if (in_ch.nb_channels <= 0) {
+        av_channel_layout_default(&in_ch, 2);
+    }
+
+    if (swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_FLT, 48000,
+                            &in_ch, ctx->sample_fmt, ctx->sample_rate, 0, nullptr) < 0 ||
+        swr_init(swr) < 0) {
+        if (swr) swr_free(&swr);
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+        return wf;
+    }
+
+    constexpr size_t kMaxFrames = 600u * 48000u;
+    const size_t bucket_frames = std::max<size_t>(1, 48000 / static_cast<size_t>(wf.peaks_per_sec));
+    if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+        const double est_sec = std::min(600.0, static_cast<double>(fmt->duration) / AV_TIME_BASE);
+        const size_t est_buckets = static_cast<size_t>(std::ceil(est_sec * wf.peaks_per_sec)) + 8;
+        wf.peak.reserve(est_buckets);
+        wf.rms.reserve(est_buckets);
+    }
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    std::vector<float> tmp;
+
+    size_t total_frames = 0;
+    size_t in_bucket = 0;
+    float cur_peak = 0.0f;
+    double cur_sum_sq = 0.0;
+
+    auto feed_stereo = [&](AVFrame* f) {
+        const int out_cap = swr_get_out_samples(swr, f ? f->nb_samples : 0) + 64;
+        if (out_cap <= 0) return;
+        tmp.resize(static_cast<size_t>(out_cap) * 2);
+        uint8_t* out_ptrs[1] = {reinterpret_cast<uint8_t*>(tmp.data())};
+        const uint8_t** in_ptrs = f ? const_cast<const uint8_t**>(f->extended_data) : nullptr;
+        const int got = swr_convert(swr, out_ptrs, out_cap, in_ptrs, f ? f->nb_samples : 0);
+        if (got <= 0) return;
+
+        const size_t take = std::min(static_cast<size_t>(got), kMaxFrames > total_frames ? kMaxFrames - total_frames : 0);
+        for (size_t i = 0; i < take; ++i) {
+            const float mono = 0.5f * (tmp[i * 2] + tmp[i * 2 + 1]);
+            const float a = std::abs(mono);
+            if (a > cur_peak) cur_peak = a;
+            cur_sum_sq += static_cast<double>(mono) * mono;
+            ++in_bucket;
+            if (in_bucket == bucket_frames) {
+                wf.peak.push_back(cur_peak);
+                wf.rms.push_back(static_cast<float>(std::sqrt(cur_sum_sq / static_cast<double>(bucket_frames))));
+                in_bucket = 0;
+                cur_peak = 0.0f;
+                cur_sum_sq = 0.0;
+            }
+        }
+        total_frames += take;
+    };
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == a_idx) {
+            if (avcodec_send_packet(ctx, pkt) >= 0) {
+                while (avcodec_receive_frame(ctx, frame) >= 0) {
+                    feed_stereo(frame);
+                    av_frame_unref(frame);
+                }
+            }
+        }
+        av_packet_unref(pkt);
+        if (total_frames >= kMaxFrames) break;
+    }
+    avcodec_send_packet(ctx, nullptr);
+    while (avcodec_receive_frame(ctx, frame) >= 0) {
+        feed_stereo(frame);
+        av_frame_unref(frame);
+    }
+    feed_stereo(nullptr);
+
+    if (in_bucket > 0) {
+        wf.peak.push_back(cur_peak);
+        wf.rms.push_back(static_cast<float>(std::sqrt(cur_sum_sq / static_cast<double>(in_bucket))));
+    }
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    swr_free(&swr);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
     return wf;
 }
 

@@ -98,12 +98,35 @@ app.whenReady().then(() => {
     }
   })
 
+  ipcMain.handle('media:probe-batch', async (_ev, filePaths: string[]) => {
+    const addon = getNativeAddon()
+    if (!addon) return filePaths.map(() => ({ ok: false, error: 'Native addon not loaded' }))
+    if (addon.probeMediaBatchAsync) {
+      return await addon.probeMediaBatchAsync(filePaths)
+    }
+    return filePaths.map((p) => addon.probeMedia(p))
+  })
+
   ipcMain.handle('media:thumbnail', (_ev, filePath: string, timeSec: number, maxEdge: number) => {
     const addon = getNativeAddon()
     if (!addon) return null
     const thumb = addon.renderThumbnail(filePath, timeSec, maxEdge)
     if (!thumb) return null
     return { width: thumb.width, height: thumb.height, rgba: new Uint8Array(thumb.rgba) }
+  })
+
+  ipcMain.handle('media:thumbnail-jpeg', async (_ev, filePath: string, timeSec: number, maxEdge: number) => {
+    const addon = getNativeAddon()
+    if (!addon || !addon.renderThumbnailJpegAsync) return null
+    const buf = await addon.renderThumbnailJpegAsync(filePath, timeSec, maxEdge)
+    if (!buf || buf.length === 0) return null
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  })
+
+  ipcMain.handle('media:waveform', async (_ev, filePath: string, peaksPerSec = 50) => {
+    const addon = getNativeAddon()
+    if (!addon || !addon.extractWaveformAsync) return { waveformRms: new Float32Array(0), waveformRate: peaksPerSec }
+    return await addon.extractWaveformAsync(filePath, peaksPerSec)
   })
 
   ipcMain.handle('project:sync', (_ev, roomJson: string, title?: string, filePath?: string) => {
@@ -245,11 +268,14 @@ app.whenReady().then(() => {
     return true
   })
 
-  ipcMain.handle('ai:analyze-media', (_ev, filePath: string, kind: string) => {
+  ipcMain.handle('ai:analyze-media', async (_ev, filePath: string, kind: string) => {
     const addon = getNativeAddon()
     if (!addon) return { ok: false }
     try {
-      return JSON.parse(addon.analyzeMedia(filePath, kind))
+      const json = addon.analyzeMediaAsync
+        ? await addon.analyzeMediaAsync(filePath, kind)
+        : addon.analyzeMedia(filePath, kind)
+      return JSON.parse(json)
     } catch {
       return { ok: false }
     }

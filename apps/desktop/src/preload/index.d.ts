@@ -122,11 +122,19 @@ export interface MediaSearchResponse {
   note?: string
 }
 
+export interface WaveformResult {
+  waveformRms: Float32Array
+  waveformRate: number
+}
+
 export interface OpenEditroomBridge {
   getEngineStatus: () => Promise<EngineStatus>
   openImportDialog: () => Promise<string[]>
   probeMedia: (filePath: string) => Promise<ProbedMedia>
+  probeMediaBatch: (filePaths: string[]) => Promise<ProbedMedia[]>
   renderThumbnail: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<RenderedFrame | null>
+  renderThumbnailJpeg: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<Uint8Array | null>
+  extractWaveform: (filePath: string, peaksPerSec?: number) => Promise<WaveformResult>
   syncProject: (roomJson: string, title?: string, filePath?: string) => Promise<boolean>
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>

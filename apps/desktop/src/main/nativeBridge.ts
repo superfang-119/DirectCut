@@ -91,6 +91,10 @@ interface CoreAddonModule {
   }
   shutdownEngine?: () => boolean
   probeMedia: (filePath: string) => NativeProbeMedia
+  probeMediaBatchAsync?: (filePaths: string[]) => Promise<NativeProbeMedia[]>
+  renderThumbnailJpegAsync?: (filePath: string, timeSec: number, maxEdge: number) => Promise<Buffer | null>
+  extractWaveformAsync?: (filePath: string, peaksPerSec: number) => Promise<{ waveformRms: Float32Array; waveformRate: number }>
+  analyzeMediaAsync?: (filePath: string, kind: string) => Promise<string>
   setProjectJson: (roomJson: string, title?: string, filePath?: string) => boolean
   renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
   renderThumbnail: (filePath: string, timeSec: number, maxEdge: number) => NativeRenderedFrame | null

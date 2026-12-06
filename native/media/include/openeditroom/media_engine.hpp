@@ -56,10 +56,18 @@ struct VideoFrameRGBA {
     bool hw_decoded = false;
 };
 
-/// Probes any local video/audio/image supported by FFmpeg 9.1 LGPL.
+/// Probes any local video/audio/image supported by FFmpeg 9.1 LGPL (fast header-only path).
 MediaProbeResult probe_media_file(const std::string& file_path);
 
-/// Extracts 200 peaks/sec waveform (peak & RMS) from the audio stream of a media file.
+/// Fast thread-safe single-frame thumbnail renderer that outputs compact JPEG bytes directly (no GPU/D3D11VA init).
+std::vector<uint8_t> render_thumbnail_jpeg(
+    const std::string& file_path,
+    double time_sec = 0.5,
+    uint32_t max_long_edge = 240,
+    int quality = 6
+);
+
+/// Extracts streaming peaks/sec waveform (peak & RMS) from the audio stream without buffering full PCM in RAM.
 WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec = 200);
 
 /// Decodes full audio track (up to max_seconds) into interleaved 48kHz stereo float32 PCM.
