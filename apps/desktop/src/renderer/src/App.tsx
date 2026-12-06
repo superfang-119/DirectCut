@@ -231,12 +231,69 @@ export const App: React.FC = () => {
       }
     })
     const offStatus = window.openEditroom.onMcpStatusChanged(setMcpStatus)
+    const offUi = window.openEditroom.onMcpUiPatched?.((patch) => {
+      if ('selected_clip_id' in patch) {
+        const sid = patch.selected_clip_id
+        setSelectedClipId(typeof sid === 'string' ? sid : null)
+      }
+      if (patch.tool === 'select' || patch.tool === 'blade') setTool(patch.tool)
+      if (patch.theme === 'dark' || patch.theme === 'grey' || patch.theme === 'amber' || patch.theme === 'light') {
+        setTheme(patch.theme)
+      }
+      if (typeof patch.strip_mode === 'boolean') setStripMode(patch.strip_mode)
+      if (typeof patch.snap === 'boolean') setSnapOn(patch.snap)
+      if (typeof patch.sticky === 'boolean') setStickyOn(patch.sticky)
+      if (patch.media_filter === 'all' || patch.media_filter === 'video' || patch.media_filter === 'image' || patch.media_filter === 'audio') {
+        setMediaFilter(patch.media_filter)
+      }
+      if (typeof patch.search_query === 'string') setSearchQuery(patch.search_query)
+      if (patch.modal === 'none') {
+        setShowExport(false)
+        setShowMcpModal(false)
+      } else if (patch.modal === 'export') {
+        setShowMcpModal(false)
+        setShowExport(true)
+      } else if (patch.modal === 'mcp') {
+        setShowExport(false)
+        setShowMcpModal(true)
+      }
+      if (typeof patch.toast === 'string' && patch.toast.length > 0) {
+        setStatusToast(patch.toast)
+        if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+        toastTimerRef.current = window.setTimeout(() => {
+          setStatusToast('')
+          toastTimerRef.current = null
+        }, 3600)
+      }
+    })
+    const offMeta = window.openEditroom.onMcpProjectMeta?.(({ title, filePath }) => {
+      skipNextSyncRef.current = true
+      if (title) setProjectTitle(title)
+      setProjectPath(filePath || '')
+    })
     return () => {
       offProj()
       offPlay()
       offStatus()
+      offUi?.()
+      offMeta?.()
     }
   }, [paintPreviewAt])
+
+  // Mirror desktop UI state back to C++ McpEngine so get_workspace_state always reflects live UI.
+  useEffect(() => {
+    void window.openEditroom?.syncUiState?.({
+      theme,
+      tool,
+      strip_mode: stripMode,
+      snap: snapOn,
+      sticky: stickyOn,
+      media_filter: mediaFilter,
+      search_query: searchQuery,
+      modal: showExport ? 'export' : showMcpModal ? 'mcp' : 'none',
+      selected_clip_id: selectedClipId
+    })
+  }, [theme, tool, stripMode, snapOn, stickyOn, mediaFilter, searchQuery, showExport, showMcpModal, selectedClipId])
 
   // Sync project JSON to C++20 engine (AudioMixerCore + DecoderPool + McpEngine) and repaint current frame.
   useEffect(() => {
@@ -851,11 +908,11 @@ export const App: React.FC = () => {
         <button
           className="pill-btn mono"
           onClick={() => setShowMcpModal(true)}
-          title="Configure local 44-tool MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)"
+          title={`Configure local ${mcpStatus?.toolCount ?? 56}-tool full-software MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)`}
         >
           <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
           <span>
-            MCP :{mcpStatus?.port || 47920}
+            MCP {mcpStatus?.toolCount ?? 56} · :{mcpStatus?.port || 47920}
             {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
           </span>
         </button>

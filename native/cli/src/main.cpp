@@ -1098,14 +1098,14 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
-    // 2. Real JSON-RPC initialize + tools/list == 44 tools
+    // 2. Real JSON-RPC initialize + tools/list == 56 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"0.3.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"0.4.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1117,7 +1117,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_44", tool_count == 44, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_56", tool_count == 56, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1172,9 +1172,9 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     ++edit_steps;
     check("MCP_TOOLS.add_solid", !rpc_tool("add_solid", {{"color", "#FF4A1C"}, {"start", 2.5}, {"duration", 1.0}, {"track", "V1"}}).value("isError", true));
     ++edit_steps;
-    check("MCP_TOOLS.set_grade", !rpc_tool("set_grade", {{"clip_ids", {clip_id}}, {"look", "Warm film"}, {"exposure", 0.4}}).value("isError", true));
+    check("MCP_TOOLS.set_grade", !rpc_tool("set_grade", {{"clip_ids", {clip_id}}, {"look", "Warm film"}, {"exposure", 0.4}, {"shadows", {{"x", 0.2}, {"y", -0.1}}}}).value("isError", true));
     ++edit_steps;
-    check("MCP_TOOLS.set_transform", !rpc_tool("set_transform", {{"clip_id", clip_id}, {"scale", 1.25}, {"zoom", "in"}}).value("isError", true));
+    check("MCP_TOOLS.set_transform", !rpc_tool("set_transform", {{"clip_id", clip_id}, {"scale", 1.25}, {"zoom", "in"}, {"x_move", "in"}, {"x_from", -0.15}}).value("isError", true));
     ++edit_steps;
     check("MCP_TOOLS.set_effects", !rpc_tool("set_effects", {{"clip_id", clip_id}, {"mask", {{"corners", 40}, {"shadow", 25}}}}).value("isError", true));
     ++edit_steps;
@@ -1226,6 +1226,80 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           "undone=" + std::to_string(undone) + "/" + std::to_string(edit_steps) +
           ", clips_left=" + std::to_string(engine.snapshot_project().clips.size()));
 
+    // 7. Full-Software AI Control Suite checks (tools 45..56 + FCPXML + Scopes + Loudness + Batch + UI)
+    const auto r_batch_ok = rpc_tool("batch_edit", {
+        {"steps", nlohmann::json::array({
+            {{"tool", "add_track"}, {"arguments", {{"kind", "video"}}}},
+            {{"tool", "add_clip"}, {"arguments", {{"asset_id", asset_id}, {"start", 0.0}, {"duration", 1.5}}}},
+            {{"tool", "add_solid"}, {"arguments", {{"color", "#1144AA"}, {"start", 3.0}, {"duration", 1.0}, {"track", "V1"}}}},
+            {{"tool", "close_gaps"}, {"arguments", {{"track", "V1"}}}},
+            {{"tool", "delete_track"}, {"arguments", {{"track", "V3"}}}}
+        })}
+    });
+    const auto batch_j = nlohmann::json::parse(r_batch_ok["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.batch_edit_and_close_gaps",
+          !r_batch_ok.value("isError", true) && batch_j.value("completed", 0) == 5 &&
+          engine.snapshot_project().duration() < 2.6,
+          "dur=" + std::to_string(engine.snapshot_project().duration()));
+
+    // Verify batch_edit atomic rollback on mid-batch error
+    const size_t clips_before_bad_batch = engine.snapshot_project().clips.size();
+    const auto r_batch_fail = rpc_tool("batch_edit", {
+        {"steps", nlohmann::json::array({
+            {{"tool", "add_title"}, {"arguments", {{"text", "Should Rollback"}, {"start", 0.0}, {"duration", 1.0}}}},
+            {{"tool", "delete_track"}, {"arguments", {{"track", "V99"}}}}
+        })}
+    });
+    check("MCP_TOOLS.batch_edit_atomic_rollback",
+          r_batch_fail.value("isError", false) && engine.snapshot_project().clips.size() == clips_before_bad_batch);
+
+    // 64-bin Luma Histogram Scope & BS.1770-4 Loudness Meter
+    const auto r_hist = rpc_tool("get_histogram", {{"time", 0.3}});
+    const auto hist_j = nlohmann::json::parse(r_hist["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.get_histogram_64bin",
+          !r_hist.value("isError", true) && hist_j["bins_64"].size() == 64 && hist_j.contains("p50"));
+
+    const auto r_loud = rpc_tool("measure_loudness", nlohmann::json::object());
+    const auto loud_j = nlohmann::json::parse(r_loud["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.measure_loudness_bs1770",
+          !r_loud.value("isError", true) && loud_j.value("valid", false) && loud_j["integrated_lufs"].is_number(),
+          "lufs=" + loud_j["integrated_lufs"].dump());
+
+    // FCPXML export via MCP export tool
+    const std::string mcp_fcpxml = path_to_generic_utf8(tmp_dir / "mcp_out.fcpxml");
+    const auto r_fcp = rpc_tool("export", {{"format", "fcpxml"}, {"output_path", mcp_fcpxml}});
+    check("MCP_TOOLS.export_fcpxml", !r_fcp.value("isError", true) && fs::exists(utf8_to_path(mcp_fcpxml)));
+
+    // Draft sandbox managed purely through MCP draft_session tool
+    const auto r_dopen = rpc_tool("draft_session", {{"action", "open"}});
+    const std::string dtok2 = nlohmann::json::parse(r_dopen["content"][0]["text"].get<std::string>()).value("token", "");
+    const auto r_dedit = rpc_tool("add_title", {{"text", "Draft Committed"}, {"start", 0.0}, {"duration", 1.0}}, dtok2);
+    const auto r_ddiff = rpc_tool("draft_session", {{"action", "diff"}, {"token", dtok2}});
+    const auto r_dcommit = rpc_tool("draft_session", {{"action", "commit"}, {"token", dtok2}});
+    check("MCP_TOOLS.draft_session_lifecycle",
+          !dtok2.empty() && !r_dedit.value("isError", true) && !r_ddiff.value("isError", true) && !r_dcommit.value("isError", true));
+
+    // Bidirectional UI control & workspace state inspection
+    const auto r_ui = rpc_tool("set_ui_state", {{"theme", "amber"}, {"tool", "blade"}, {"media_filter", "video"}, {"toast", "AI Active"}});
+    const auto r_ws = rpc_tool("get_workspace_state", nlohmann::json::object());
+    const auto ws_j = nlohmann::json::parse(r_ws["content"][0]["text"].get<std::string>());
+    check("MCP_TOOLS.ui_and_workspace_state",
+          !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
+          ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
+          ws_j.value("tool_count", 0) == 56);
+
+    // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
+    const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
+    const auto r_save = rpc_tool("save_project", {{"path", saved_room}});
+    const auto r_new = rpc_tool("new_project", {{"title", "Fresh.room"}, {"width", 1080}, {"height", 1920}, {"fps", 60}});
+    const bool new_ok = !r_new.value("isError", true) && engine.snapshot_project().width == 1080 && engine.snapshot_project().clips.empty();
+    const auto r_open = rpc_tool("open_project", {{"path", saved_room}});
+    const bool open_ok = !r_open.value("isError", true) && !engine.snapshot_project().clips.empty();
+    const auto r_rm = rpc_tool("remove_media", {{"asset_ids", {asset_id}}, {"remove_clips", true}});
+    check("MCP_TOOLS.project_lifecycle_and_remove_media",
+          !r_save.value("isError", true) && new_ok && open_ok &&
+          !r_rm.value("isError", true) && engine.snapshot_project().assets.empty());
+
     server.stop();
 }
 
@@ -1244,7 +1318,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 0.3.0 (Phase 2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 44 MCP Tools)\n";
+            std::cout << "openeditroom-cli 0.4.0 (Full AI Control | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 56 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;

@@ -41,15 +41,15 @@ struct DraftSession {
         : token(std::move(tok)), base(initial), model(std::move(initial)) {}
 };
 
-/// Single-source-of-truth C++20 MCP engine implementing all 44 Editroom tools,
-/// `?draft=<token>` isolated sandbox + semantic diff, and JSON-RPC 2.0 dispatch.
+/// Single-source-of-truth C++20 MCP engine implementing all 56 full-software OpenEditroom tools,
+/// `?draft=<token>` isolated sandbox + semantic diff, bidirectional UI control, and JSON-RPC 2.0 dispatch.
 class McpEngine {
 public:
     static constexpr uint16_t kDefaultPort = 47920;
 
     McpEngine(DecoderPool& decoders, WgpuCompositor& gpu);
 
-    // Static handshake & 44-tool catalog (usable headless without opening the editor).
+    // Static handshake & 56-tool catalog (usable headless without opening the editor).
     static const std::string& instructions();
     static nlohmann::json tool_definitions();
     static std::optional<nlohmann::json> handle_handshake(const nlohmann::json& req);
@@ -57,13 +57,18 @@ public:
     static nlohmann::json jsonrpc_error(const nlohmann::json& id, int code, const std::string& message);
     static nlohmann::json tool_failure(const std::string& message);
 
-    // Project state synchronization with Electron / CLI host.
+    // Project & workspace state synchronization with Electron / CLI host.
     void load_project(Project p, const std::string& title = "Untitled", const std::string& file_path = "");
     Project snapshot_project() const;
     std::string serialize_project_json() const;
+    std::string project_title() const;
+    std::string project_file_path() const;
     bool set_playhead(double sec, bool playing = false);
     double playhead() const;
     bool is_playing() const;
+    void set_ui_state_from_host(const nlohmann::json& state);
+    nlohmann::json ui_state() const;
+    void set_samples_dir(const std::string& dir);
 
     // Draft sandbox lifecycle (?draft=<token>).
     std::string open_draft();
@@ -80,6 +85,11 @@ public:
         bool playback_changed = false;
         std::string playback_action;
         double playback_time = 0.0;
+        bool ui_changed = false;
+        nlohmann::json ui_patch = nlohmann::json::object();
+        bool project_meta_changed = false;
+        std::string project_title;
+        std::string project_file_path;
     };
 
     DispatchResult dispatch_jsonrpc(
@@ -103,8 +113,21 @@ private:
     EditorModel model_;
     std::string project_title_ = "Untitled";
     std::string project_file_path_;
+    std::string samples_dir_;
     double playhead_ = 0.0;
     bool playing_ = false;
+    bool in_batch_ = false;
+    nlohmann::json ui_state_ = {
+        {"theme", "dark"},
+        {"tool", "select"},
+        {"strip_mode", true},
+        {"snap", true},
+        {"sticky", true},
+        {"media_filter", "all"},
+        {"search_query", ""},
+        {"modal", "none"},
+        {"selected_clip_id", nullptr}
+    };
     std::vector<ExportJobRecord> exports_;
     std::unordered_map<std::string, DraftSession> drafts_;
 
@@ -116,6 +139,7 @@ private:
         DispatchResult& meta
     );
 
+    nlohmann::json compute_draft_diff_locked(const std::string& token) const;
     nlohmann::json project_to_mcp_json_locked(const Project& p, double ph) const;
     nlohmann::json clip_to_mcp_json_locked(const Clip& c, const Project& p) const;
     nlohmann::json asset_to_mcp_json_locked(const MediaAsset& a, bool rich) const;

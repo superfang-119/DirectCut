@@ -1,4 +1,7 @@
+#include "openeditroom/audio_engine.hpp"
+#include "openeditroom/audio_mastering.hpp"
 #include "openeditroom/color_grade.hpp"
+#include "openeditroom/fcpxml_exporter.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/room_io.hpp"
 
@@ -193,6 +196,34 @@ bool McpEngine::is_playing() const {
     return playing_;
 }
 
+std::string McpEngine::project_title() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return project_title_;
+}
+
+std::string McpEngine::project_file_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return project_file_path_;
+}
+
+void McpEngine::set_ui_state_from_host(const nlohmann::json& state) {
+    if (!state.is_object()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = state.begin(); it != state.end(); ++it) {
+        ui_state_[it.key()] = it.value();
+    }
+}
+
+nlohmann::json McpEngine::ui_state() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ui_state_;
+}
+
+void McpEngine::set_samples_dir(const std::string& dir) {
+    std::lock_guard<std::mutex> lk(mu_);
+    samples_dir_ = dir;
+}
+
 // ============================================================================
 // Draft Sandbox Lifecycle (?draft=<token>)
 // ============================================================================
@@ -213,6 +244,10 @@ bool McpEngine::has_draft(const std::string& token) const {
 
 nlohmann::json McpEngine::compute_draft_diff(const std::string& token) const {
     std::lock_guard<std::mutex> lk(mu_);
+    return compute_draft_diff_locked(token);
+}
+
+nlohmann::json McpEngine::compute_draft_diff_locked(const std::string& token) const {
     auto it = drafts_.find(token);
     if (it == drafts_.end()) return {{"ok", false}, {"error", "Unknown draft token"}};
 
@@ -353,8 +388,18 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
         }
     }
     if (c.kind == ClipKind::Audio || std::abs(c.gain_db) > 1e-6) d["gain_db"] = round3(c.gain_db);
+    auto curve_str = [](FadeCurve fc) -> const char* {
+        switch (fc) {
+            case FadeCurve::EaseIn:  return "easeIn";
+            case FadeCurve::EaseOut: return "easeOut";
+            case FadeCurve::Smooth:  return "smooth";
+            default:                 return "linear";
+        }
+    };
     if (c.fade_in > 0.0) d["fade_in"] = round3(c.fade_in);
+    if (c.fade_in_curve.has_value()) d["fade_in_curve"] = curve_str(*c.fade_in_curve);
     if (c.fade_out > 0.0) d["fade_out"] = round3(c.fade_out);
+    if (c.fade_out_curve.has_value()) d["fade_out_curve"] = curve_str(*c.fade_out_curve);
     if (c.transition_in.has_value()) {
         const std::string tk = (c.transition_in->kind == TransitionKind::DipToBlack) ? "dipToBlack"
             : (c.transition_in->kind == TransitionKind::Wipe ? "wipe" : "dissolve");
@@ -386,6 +431,14 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
             if (z.mode != "in") zj["out"] = {round3(z.p3), round3(z.p4)};
             tj["zoom"] = zj;
         }
+        auto axis_json = [](const AxisMove& am) {
+            nlohmann::json aj = {{"mode", am.mode}, {"from", round3(am.from)}, {"smooth", am.smooth}};
+            if (am.mode != "out") aj["in"] = {round3(am.p1), round3(am.p2)};
+            if (am.mode != "in") aj["out"] = {round3(am.p3), round3(am.p4)};
+            return aj;
+        };
+        if (c.transform->x_move.has_value()) tj["x_move"] = axis_json(*c.transform->x_move);
+        if (c.transform->y_move.has_value()) tj["y_move"] = axis_json(*c.transform->y_move);
         d["transform"] = tj;
     }
     if (c.mask.has_value()) {
@@ -426,6 +479,9 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
         if (std::abs(g.saturation) > 1e-6) gd["saturation"] = round3(g.saturation);
         if (std::abs(g.temperature) > 1e-6) gd["temperature"] = round3(g.temperature);
         if (std::abs(g.tint) > 1e-6) gd["tint"] = round3(g.tint);
+        if (std::abs(g.shadows.x) > 1e-6 || std::abs(g.shadows.y) > 1e-6) gd["shadows"] = {{"x", round3(g.shadows.x)}, {"y", round3(g.shadows.y)}};
+        if (std::abs(g.midtones.x) > 1e-6 || std::abs(g.midtones.y) > 1e-6) gd["midtones"] = {{"x", round3(g.midtones.x)}, {"y", round3(g.midtones.y)}};
+        if (std::abs(g.highlights.x) > 1e-6 || std::abs(g.highlights.y) > 1e-6) gd["highlights"] = {{"x", round3(g.highlights.x)}, {"y", round3(g.highlights.y)}};
         if (std::abs(g.shadows_level) > 1e-6) gd["shadows_level"] = round3(g.shadows_level);
         if (std::abs(g.midtones_level) > 1e-6) gd["midtones_level"] = round3(g.midtones_level);
         if (std::abs(g.highlights_level) > 1e-6) gd["highlights_level"] = round3(g.highlights_level);
@@ -1272,11 +1328,18 @@ nlohmann::json McpEngine::execute_tool_locked(
             }
         }
 
+        auto parse_wheel = [](const nlohmann::json& j, WheelPoint& wp) {
+            if (!j.is_object()) return;
+            if (j.contains("x") && j["x"].is_number()) wp.x = std::clamp(j["x"].get<double>(), -1.0, 1.0);
+            if (j.contains("y") && j["y"].is_number()) wp.y = std::clamp(j["y"].get<double>(), -1.0, 1.0);
+        };
+        const bool do_reset = args.value("reset", false);
+
         mutate([&](Project& q) {
             for (const auto& tid : targets) {
                 auto* cm = q.find_clip_mut(tid);
                 if (!cm) continue;
-                ColorGrade g = cm->grade.value_or(ColorGrade{});
+                ColorGrade g = do_reset ? ColorGrade{} : cm->grade.value_or(ColorGrade{});
                 if (args.contains("look") && args["look"].is_string()) {
                     const std::string lk = args["look"].get<std::string>();
                     if (to_lower(lk) == "none") g.look.reset();
@@ -1288,6 +1351,9 @@ nlohmann::json McpEngine::execute_tool_locked(
                 if (auto v = opt_num(args, "saturation")) g.saturation = std::clamp(*v, -100.0, 100.0);
                 if (auto v = opt_num(args, "temperature")) g.temperature = std::clamp(*v, -50.0, 50.0);
                 if (auto v = opt_num(args, "tint")) g.tint = std::clamp(*v, -50.0, 50.0);
+                if (args.contains("shadows")) parse_wheel(args["shadows"], g.shadows);
+                if (args.contains("midtones")) parse_wheel(args["midtones"], g.midtones);
+                if (args.contains("highlights")) parse_wheel(args["highlights"], g.highlights);
                 if (auto v = opt_num(args, "shadows_level")) g.shadows_level = std::clamp(*v, -100.0, 100.0);
                 if (auto v = opt_num(args, "midtones_level")) g.midtones_level = std::clamp(*v, -100.0, 100.0);
                 if (auto v = opt_num(args, "highlights_level")) g.highlights_level = std::clamp(*v, -100.0, 100.0);
@@ -1305,12 +1371,25 @@ nlohmann::json McpEngine::execute_tool_locked(
         auto g = opt_num(args, "gain_db");
         auto fi = opt_num(args, "fade_in");
         auto fo = opt_num(args, "fade_out");
-        if (!g && !fi && !fo) throw ToolError("Give gain_db, fade_in or fade_out.");
+        auto parse_curve = [&](const std::string& key) -> std::optional<FadeCurve> {
+            if (!args.contains(key) || !args[key].is_string()) return std::nullopt;
+            const std::string cv = to_lower(args[key].get<std::string>());
+            if (cv == "linear") return FadeCurve::Linear;
+            if (cv == "easein" || cv == "ease_in") return FadeCurve::EaseIn;
+            if (cv == "easeout" || cv == "ease_out") return FadeCurve::EaseOut;
+            if (cv == "smooth") return FadeCurve::Smooth;
+            throw ToolError(key + " is linear, easeIn, easeOut or smooth.");
+        };
+        auto fic = parse_curve("fade_in_curve");
+        auto foc = parse_curve("fade_out_curve");
+        if (!g && !fi && !fo && !fic && !foc) throw ToolError("Give gain_db, fade_in, fade_out, fade_in_curve or fade_out_curve.");
         mutate([&](Project& q) {
             if (auto* cm = q.find_clip_mut(cid)) {
                 if (g) cm->gain_db = std::clamp(*g, -60.0, 12.0);
                 if (fi) cm->fade_in = std::clamp(*fi, 0.0, cm->duration);
                 if (fo) cm->fade_out = std::clamp(*fo, 0.0, cm->duration);
+                if (fic) cm->fade_in_curve = *fic;
+                if (foc) cm->fade_out_curve = *foc;
                 cm->clamp_fades();
             }
         });
@@ -1518,25 +1597,85 @@ nlohmann::json McpEngine::execute_tool_locked(
     // ---- 31. save_project ----
     if (name == "save_project") {
         not_in_draft();
-        if (project_file_path_.empty()) {
-            throw ToolError("This project has never been saved; ask the person to save it (File > Save).");
+        std::string target_path = project_file_path_;
+        if (args.contains("path") && args["path"].is_string()) {
+            std::string req_p = trim_str(args["path"].get<std::string>());
+            if (!req_p.empty()) {
+                if (to_lower(fs::path(utf8_to_path(req_p)).extension().string()) != ".room") {
+                    req_p += ".room";
+                }
+                target_path = req_p;
+            }
         }
+        if (target_path.empty()) {
+            throw ToolError("Pass `path` (e.g. D:/Projects/demo.room) to save a new project.");
+        }
+        const fs::path tp = utf8_to_path(target_path);
+        std::error_code ec;
+        if (tp.has_parent_path()) fs::create_directories(tp.parent_path(), ec);
         SavedDocument doc;
         doc.version = 1;
         doc.project = active.project();
-        save_room_file(project_file_path_, std::move(doc));
-        return text_content("Saved.");
+        save_room_file(target_path, std::move(doc));
+        project_file_path_ = path_to_generic_utf8(tp);
+        project_title_ = path_to_utf8(tp.filename());
+        meta.project_meta_changed = true;
+        meta.project_title = project_title_;
+        meta.project_file_path = project_file_path_;
+        return json_content({{"saved", true}, {"path", project_file_path_}, {"title", project_title_}});
     }
 
     // ---- 32. export ----
     if (name == "export") {
         not_in_draft();
         if (p.clips.empty()) throw ToolError("The timeline is empty.");
+        const std::string fmt = to_lower(args.value("format", "video"));
+
+        auto resolve_export_file = [&](const std::string& ext) -> std::string {
+            if (args.contains("output_path") && args["output_path"].is_string()) {
+                std::string explicit_p = trim_str(args["output_path"].get<std::string>());
+                if (!explicit_p.empty()) {
+                    const fs::path ep = utf8_to_path(explicit_p);
+                    std::error_code ec;
+                    if (ep.has_parent_path()) fs::create_directories(ep.parent_path(), ec);
+                    return path_to_generic_utf8(ep);
+                }
+            }
+            fs::path out_dir = !project_file_path_.empty()
+                ? utf8_to_path(project_file_path_).parent_path()
+                : (utf8_to_path(ai_cache_root()) / "Exports");
+            std::error_code ec;
+            fs::create_directories(out_dir, ec);
+            std::string base = trim_str(args.value("name", project_title_));
+            if (base.empty()) base = "Export";
+            fs::path out_file = out_dir / utf8_to_path(base + ext);
+            for (int n = 2; fs::exists(out_file); ++n) {
+                out_file = out_dir / utf8_to_path(base + " " + std::to_string(n) + ext);
+            }
+            return path_to_generic_utf8(out_file);
+        };
+
+        if (fmt == "fcpxml") {
+            const std::string out_path = resolve_export_file(".fcpxml");
+            const std::string base = trim_str(args.value("name", project_title_));
+            std::string err;
+            const bool ok = export_fcpxml_1_10(p, base.empty() ? "OpenEditroom" : base, out_path, &err);
+            ExportJobRecord rec;
+            rec.output_path = out_path;
+            rec.size_label = "fcpxml-1.10";
+            rec.status = ok ? "done" : "failed";
+            rec.error = err;
+            rec.progress = ok ? 1.0 : 0.0;
+            exports_.push_back(rec);
+            if (!ok) throw ToolError("FCPXML export failed: " + err);
+            return json_content({{"file", out_path}, {"format", "fcpxml"}, {"status", "done"}});
+        }
+
         ExportOptions opts;
-        const std::string fmt = args.value("format", "video");
         opts.format = (fmt == "audio") ? ExportFormat::Wav : ExportFormat::Mp4;
         opts.codec = (args.value("codec", "h264") == "hevc") ? ExportCodec::Hevc : ExportCodec::H264;
         opts.include_audio = args.value("include_audio", true);
+        opts.upscale_fsr1 = args.value("upscale_fsr1", true);
         opts.range_only = args.value("range_only", false);
         if (auto lu = opt_num(args, "loudness")) {
             opts.target_lufs = std::clamp(*lu, -40.0, -5.0);
@@ -1567,20 +1706,7 @@ nlohmann::json McpEngine::execute_tool_locked(
         opts.width = static_cast<uint32_t>((w / 2) * 2);
         opts.height = static_cast<uint32_t>((h / 2) * 2);
         opts.fps = p.fps;
-
-        fs::path out_dir = !project_file_path_.empty()
-            ? utf8_to_path(project_file_path_).parent_path()
-            : (utf8_to_path(ai_cache_root()) / "Exports");
-        std::error_code ec;
-        fs::create_directories(out_dir, ec);
-        std::string base = trim_str(args.value("name", project_title_));
-        if (base.empty()) base = "Export";
-        const std::string ext = (opts.format == ExportFormat::Wav) ? ".wav" : ".mp4";
-        fs::path out_file = out_dir / utf8_to_path(base + ext);
-        for (int n = 2; fs::exists(out_file); ++n) {
-            out_file = out_dir / utf8_to_path(base + " " + std::to_string(n) + ext);
-        }
-        opts.output_path = path_to_generic_utf8(out_file);
+        opts.output_path = resolve_export_file((opts.format == ExportFormat::Wav) ? ".wav" : ".mp4");
 
         const auto res = export_project(p, gpu_, opts);
         ExportJobRecord rec;
@@ -1910,6 +2036,36 @@ nlohmann::json McpEngine::execute_tool_locked(
         if (auto fx = opt_num(args, "focus_x")) tf.x = std::clamp(-(std::clamp(*fx, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
         if (auto fy = opt_num(args, "focus_y")) tf.y = std::clamp(-(std::clamp(*fy, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
 
+        auto apply_axis_move = [&](const std::string& axis_key, const std::string& from_key, const std::string& focus_from_key,
+                                   const std::string& sec_key, const std::string& start_key, const std::string& smooth_key,
+                                   std::optional<AxisMove>& dst) {
+            if (!args.contains(axis_key) || !args[axis_key].is_string()) return;
+            const std::string mode = args[axis_key].get<std::string>();
+            if (mode == "off") {
+                dst.reset();
+                return;
+            }
+            if (mode != "in" && mode != "out" && mode != "in_out") {
+                throw ToolError(axis_key + " is in, in_out, out or off.");
+            }
+            AxisMove am;
+            am.mode = mode;
+            if (auto f = opt_num(args, from_key)) {
+                am.from = std::clamp(*f, -5.0, 5.0);
+            } else if (auto ff = opt_num(args, focus_from_key)) {
+                am.from = std::clamp(-(std::clamp(*ff, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
+            }
+            const double span = std::clamp(opt_num(args, sec_key).value_or(std::clamp(c.duration * 0.25, 0.5, 2.0)), 0.05, c.duration);
+            const double st = opt_num(args, start_key).value_or(mode == "out" ? std::max(0.0, c.duration - span) : 0.0);
+            if (mode == "in") { am.p1 = st; am.p2 = std::min(c.duration, st + span); am.p3 = c.duration; am.p4 = c.duration; }
+            else if (mode == "out") { am.p1 = 0.0; am.p2 = 0.0; am.p3 = st; am.p4 = std::min(c.duration, st + span); }
+            else { am.p1 = st; am.p2 = std::min(c.duration, st + span); am.p3 = std::max(am.p2, c.duration - span); am.p4 = c.duration; }
+            am.smooth = args.value(smooth_key, true);
+            dst = am;
+        };
+        apply_axis_move("x_move", "x_from", "from_focus_x", "x_seconds", "x_start", "x_smooth", tf.x_move);
+        apply_axis_move("y_move", "y_from", "from_focus_y", "y_seconds", "y_start", "y_smooth", tf.y_move);
+
         mutate([&](Project& q) {
             if (auto* cm = q.find_clip_mut(cid)) {
                 if (tf.is_identity()) cm->transform.reset(); else cm->transform = tf;
@@ -2092,6 +2248,570 @@ nlohmann::json McpEngine::execute_tool_locked(
             q.resolve_overlaps(keeping);
         });
         return json_content(clips_json_by_ids(copy_ids));
+    }
+
+    // ---- 45. new_project ----
+    if (name == "new_project") {
+        not_in_draft();
+        Project np = Project::make_default();
+        if (args.contains("width") && args["width"].is_number()) {
+            const int w = args["width"].get<int>();
+            if (w < 16 || w > 8192) throw ToolError("width is 16..8192.");
+            np.width = w;
+            np.settings_locked = true;
+        }
+        if (args.contains("height") && args["height"].is_number()) {
+            const int h = args["height"].get<int>();
+            if (h < 16 || h > 8192) throw ToolError("height is 16..8192.");
+            np.height = h;
+            np.settings_locked = true;
+        }
+        if (auto f = opt_num(args, "fps")) {
+            np.fps = standard_fps(*f);
+            np.settings_locked = true;
+        }
+        if (args.contains("hdr") && args["hdr"].is_boolean()) {
+            if (args["hdr"].get<bool>()) np.hdr = true; else np.hdr.reset();
+        }
+        const std::string title = trim_str(args.value("title", "Untitled.room"));
+        active.set_project_direct(std::move(np));
+        active.clear_history();
+        playhead_ = 0.0;
+        playing_ = false;
+        project_title_ = title.empty() ? "Untitled.room" : title;
+        project_file_path_.clear();
+        ui_state_["selected_clip_id"] = nullptr;
+
+        meta.live_project_mutated = true;
+        meta.project_meta_changed = true;
+        meta.project_title = project_title_;
+        meta.project_file_path = project_file_path_;
+        meta.playback_changed = true;
+        meta.playback_action = "seek";
+        meta.playback_time = 0.0;
+        meta.ui_changed = true;
+        meta.ui_patch["selected_clip_id"] = nullptr;
+        return json_content(project_to_mcp_json_locked(active.project(), playhead_));
+    }
+
+    // ---- 46. open_project ----
+    if (name == "open_project") {
+        not_in_draft();
+        const std::string path = trim_str(args.value("path", ""));
+        if (path.empty()) throw ToolError("path is required.");
+        const fs::path fp = utf8_to_path(path);
+        if (!fs::exists(fp)) throw ToolError("Project file not found: " + path);
+        SavedDocument doc = load_room_file(path);
+        active.set_project_direct(std::move(doc.project));
+        active.clear_history();
+        playhead_ = 0.0;
+        playing_ = false;
+        project_file_path_ = path_to_generic_utf8(fp);
+        project_title_ = path_to_utf8(fp.filename());
+        ui_state_["selected_clip_id"] = nullptr;
+
+        meta.live_project_mutated = true;
+        meta.project_meta_changed = true;
+        meta.project_title = project_title_;
+        meta.project_file_path = project_file_path_;
+        meta.playback_changed = true;
+        meta.playback_action = "seek";
+        meta.playback_time = 0.0;
+        meta.ui_changed = true;
+        meta.ui_patch["selected_clip_id"] = nullptr;
+        return json_content(project_to_mcp_json_locked(active.project(), playhead_));
+    }
+
+    // ---- 47. load_demo_media ----
+    if (name == "load_demo_media") {
+        std::vector<fs::path> candidates;
+        if (!samples_dir_.empty()) candidates.push_back(utf8_to_path(samples_dir_));
+        std::error_code ec;
+        fs::path cur_dir = fs::current_path(ec);
+        for (int up = 0; up < 5 && !cur_dir.empty(); ++up) {
+            candidates.push_back(cur_dir / "samples" / "media");
+            if (!cur_dir.has_parent_path() || cur_dir.parent_path() == cur_dir) break;
+            cur_dir = cur_dir.parent_path();
+        }
+        fs::path found_dir;
+        for (const auto& cdir : candidates) {
+            if (fs::exists(cdir, ec) && fs::is_directory(cdir, ec)) {
+                found_dir = cdir;
+                break;
+            }
+        }
+        if (found_dir.empty()) throw ToolError("Built-in samples/media directory not found.");
+
+        std::vector<fs::path> media_files;
+        for (const auto& ent : fs::directory_iterator(found_dir, ec)) {
+            if (ent.is_regular_file(ec) && is_supported_media_ext(ent.path())) {
+                media_files.push_back(ent.path());
+            }
+        }
+        std::sort(media_files.begin(), media_files.end(), [](const fs::path& a, const fs::path& b) {
+            return path_to_utf8(a.filename()) < path_to_utf8(b.filename());
+        });
+        if (media_files.empty()) throw ToolError("No supported demo media files found in " + path_to_generic_utf8(found_dir));
+
+        std::set<std::string> existing;
+        for (const auto& a : active.project().assets) existing.insert(to_lower(a.path));
+
+        nlohmann::json imported = nlohmann::json::array();
+        bool any_added = false;
+        const MediaAsset* first_video_meta = nullptr;
+        MediaAsset first_video_copy;
+
+        for (const auto& fp : media_files) {
+            const std::string utf8_p = path_to_generic_utf8(fp);
+            if (existing.count(to_lower(utf8_p))) continue;
+            auto pr = probe_media_file(utf8_p);
+            if (!pr.ok) continue;
+            if (!first_video_meta && pr.asset.kind == MediaKind::Video && pr.asset.width > 0) {
+                first_video_copy = pr.asset;
+                first_video_meta = &first_video_copy;
+            }
+            const MediaAsset saved_a = pr.asset;
+            active.add_asset(std::move(pr.asset));
+            imported.push_back(asset_to_mcp_json_locked(saved_a, false));
+            existing.insert(to_lower(utf8_p));
+            any_added = true;
+        }
+        if (any_added) {
+            if (!active.project().settings_locked && first_video_meta) {
+                Project next_p = active.project();
+                next_p.width = first_video_meta->width;
+                next_p.height = first_video_meta->height;
+                next_p.fps = standard_fps(first_video_meta->fps);
+                next_p.settings_locked = true;
+                active.set_project_direct(std::move(next_p));
+            }
+            if (!draft) meta.live_project_mutated = true;
+        }
+        return json_content({{"imported", imported}, {"total_assets", active.project().assets.size()}, {"samples_dir", path_to_generic_utf8(found_dir)}});
+    }
+
+    // ---- 48. remove_media ----
+    if (name == "remove_media") {
+        if (!args.contains("asset_ids") || !args["asset_ids"].is_array() || args["asset_ids"].empty()) {
+            throw ToolError("asset_ids array is required.");
+        }
+        const bool remove_clips = args.value("remove_clips", true);
+        std::set<std::string> target_ids;
+        for (const auto& x : args["asset_ids"]) {
+            if (!x.is_string()) continue;
+            const std::string q = x.get<std::string>();
+            const std::string qu = to_upper(q);
+            bool matched = false;
+            for (const auto& a : p.assets) {
+                if (to_upper(a.id) == qu || a.name == q) {
+                    target_ids.insert(a.id);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) throw ToolError("No library item matching " + q + ".");
+        }
+        size_t removed_clips = 0;
+        mutate([&](Project& q) {
+            if (remove_clips) {
+                std::set<std::string> cids;
+                for (const auto& c : q.clips) {
+                    if (c.asset_id.has_value() && target_ids.count(*c.asset_id)) cids.insert(c.id);
+                }
+                cids = q.linked_ids(cids);
+                removed_clips = cids.size();
+                q.clips.erase(std::remove_if(q.clips.begin(), q.clips.end(), [&](const Clip& c) {
+                    return cids.count(c.id) > 0;
+                }), q.clips.end());
+            }
+            q.assets.erase(std::remove_if(q.assets.begin(), q.assets.end(), [&](const MediaAsset& a) {
+                return target_ids.count(a.id) > 0;
+            }), q.assets.end());
+        });
+        return json_content({
+            {"removed_assets", target_ids.size()},
+            {"removed_clips", removed_clips},
+            {"remaining_assets", active.project().assets.size()}
+        });
+    }
+
+    // ---- 49. delete_track ----
+    if (name == "delete_track") {
+        const std::string tn = to_upper(trim_str(args.value("track", "")));
+        if (tn.size() < 2 || (tn[0] != 'V' && tn[0] != 'A')) throw ToolError("track is needed (V2, A2...).");
+        const bool is_v = (tn[0] == 'V');
+        int idx = 0;
+        try { idx = std::stoi(tn.substr(1)); } catch (...) { idx = 0; }
+        const auto& list = is_v ? p.video_tracks : p.audio_tracks;
+        if (idx < 1 || idx > static_cast<int>(list.size())) throw ToolError("There's no " + tn + ".");
+        if (list.size() <= 1) throw ToolError("Cannot delete the last remaining " + std::string(is_v ? "video" : "audio") + " track.");
+        const Track& target = list[static_cast<size_t>(idx - 1)];
+        if (target.locked) throw ToolError(tn + " is locked.");
+
+        const bool force = args.value("force", false);
+        size_t clips_on_track = 0;
+        for (const auto& c : p.clips) if (c.track_id == target.id) ++clips_on_track;
+        if (clips_on_track > 0 && !force) {
+            throw ToolError(tn + " still has " + std::to_string(clips_on_track) + " clip(s); pass force: true to delete them too.");
+        }
+        const std::string tid = target.id;
+        mutate([&](Project& q) {
+            q.clips.erase(std::remove_if(q.clips.begin(), q.clips.end(), [&](const Clip& c) {
+                return c.track_id == tid;
+            }), q.clips.end());
+            if (is_v) {
+                q.video_tracks.erase(q.video_tracks.begin() + (idx - 1));
+            } else {
+                q.audio_tracks.erase(q.audio_tracks.begin() + (idx - 1));
+                for (auto& at : q.audio_tracks) {
+                    if (at.duck_under.has_value() && *at.duck_under == tid) at.duck_under.reset();
+                }
+            }
+        });
+        return json_content({{"deleted_track", tn}, {"removed_clips", clips_on_track}});
+    }
+
+    // ---- 50. close_gaps ----
+    if (name == "close_gaps") {
+        bool any_closed = false;
+        nlohmann::json affected = nlohmann::json::array();
+        if (args.contains("track") && args["track"].is_string() && !trim_str(args["track"].get<std::string>()).empty()) {
+            const std::string tn = to_upper(trim_str(args["track"].get<std::string>()));
+            const TrackKind tk = (!tn.empty() && tn[0] == 'A') ? TrackKind::Audio : TrackKind::Video;
+            const std::string tid = resolve_track_id(tn, p, tk);
+            if (active.close_all_gaps(tid)) {
+                any_closed = true;
+                affected.push_back(tn);
+            }
+        } else {
+            std::vector<std::pair<std::string, std::string>> to_close;
+            for (size_t i = 0; i < p.video_tracks.size(); ++i) {
+                if (!p.video_tracks[i].locked) to_close.emplace_back("V" + std::to_string(i + 1), p.video_tracks[i].id);
+            }
+            for (size_t i = 0; i < p.audio_tracks.size(); ++i) {
+                if (!p.audio_tracks[i].locked) to_close.emplace_back("A" + std::to_string(i + 1), p.audio_tracks[i].id);
+            }
+            for (const auto& [label, tid] : to_close) {
+                if (active.close_all_gaps(tid)) {
+                    any_closed = true;
+                    affected.push_back(label);
+                }
+            }
+        }
+        if (any_closed && !draft) meta.live_project_mutated = true;
+        return json_content({
+            {"closed_any", any_closed},
+            {"tracks_compacted", affected},
+            {"duration", round3(active.project().duration())}
+        });
+    }
+
+    // ---- 51. get_histogram ----
+    if (name == "get_histogram") {
+        const double t = opt_num(args, "time").value_or(draft ? draft->playhead : playhead_);
+        const double aspect = static_cast<double>(std::max(1, p.width)) / static_cast<double>(std::max(1, p.height));
+        uint32_t out_w = 320;
+        uint32_t out_h = 180;
+        if (aspect >= 1.0) {
+            out_w = 320;
+            out_h = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(320.0 / aspect)) / 2) * 2);
+        } else {
+            out_h = 320;
+            out_w = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(320.0 * aspect)) / 2) * 2);
+        }
+        const auto rgba = render_project_frame(p, t, out_w, out_h, decoders_, gpu_);
+        const auto bins = compute_histogram_64(rgba.data(), out_w, out_h);
+
+        double cdf = 0.0, mean_luma = 0.0;
+        double p5 = 0.0, p50 = 0.0, p95 = 1.0;
+        bool got_p5 = false, got_p50 = false, got_p95 = false;
+        nlohmann::json bins_j = nlohmann::json::array();
+        for (size_t i = 0; i < 64; ++i) {
+            const double frac = static_cast<double>(bins[i]);
+            const double center = (static_cast<double>(i) + 0.5) / 64.0;
+            bins_j.push_back(std::round(frac * 10000.0) / 10000.0);
+            mean_luma += frac * center;
+            cdf += frac;
+            if (!got_p5 && cdf >= 0.05) { p5 = center; got_p5 = true; }
+            if (!got_p50 && cdf >= 0.50) { p50 = center; got_p50 = true; }
+            if (!got_p95 && cdf >= 0.95) { p95 = center; got_p95 = true; }
+        }
+        return json_content({
+            {"time", round3(t)},
+            {"size", std::to_string(out_w) + "x" + std::to_string(out_h)},
+            {"mean_luma", round3(mean_luma)},
+            {"p5", round3(p5)},
+            {"p50", round3(p50)},
+            {"p95", round3(p95)},
+            {"clipped_black_pct", std::round(static_cast<double>(bins[0]) * 10000.0) / 100.0},
+            {"clipped_white_pct", std::round(static_cast<double>(bins[63]) * 10000.0) / 100.0},
+            {"bins_64", bins_j}
+        });
+    }
+
+    // ---- 52. measure_loudness ----
+    if (name == "measure_loudness") {
+        const bool range_only = args.value("range_only", false);
+        const double t_start = (range_only && p.in_point.has_value()) ? std::max(0.0, *p.in_point) : 0.0;
+        const double proj_end = p.duration();
+        const double t_end = (range_only && p.out_point.has_value()) ? std::min(proj_end, *p.out_point) : proj_end;
+        const double span = t_end - t_start;
+        if (span <= 0.05) throw ToolError("Timeline audio span is empty.");
+
+        AudioMixerCore mixer;
+        mixer.set_project(p);
+        std::set<std::string> used_ids;
+        for (const auto& c : p.clips) {
+            if ((c.kind == ClipKind::Audio || c.kind == ClipKind::Video) && c.asset_id.has_value()) {
+                used_ids.insert(*c.asset_id);
+            }
+        }
+        for (const auto& a : p.assets) {
+            if (!used_ids.count(a.id)) continue;
+            if (!a.has_audio && a.kind != MediaKind::Audio) continue;
+            auto pcm = decode_audio_48k_stereo(a.playable_path.value_or(a.path), 600.0);
+            if (!pcm.empty()) mixer.register_pcm_asset(a.id, std::move(pcm));
+        }
+
+        const double clamped_span = std::min(span, 600.0);
+        const int64_t start_sample = static_cast<int64_t>(std::llround(t_start * AudioMixerCore::kSampleRate));
+        const int64_t total_samples = static_cast<int64_t>(std::llround(clamped_span * AudioMixerCore::kSampleRate));
+        std::vector<float> buf(static_cast<size_t>(total_samples) * 2, 0.0f);
+        constexpr int64_t kChunk = 8192;
+        for (int64_t off = 0; off < total_samples; off += kChunk) {
+            const size_t n = static_cast<size_t>(std::min<int64_t>(kChunk, total_samples - off));
+            mixer.render_block(start_sample + off, buf.data() + static_cast<size_t>(off) * 2, n);
+        }
+        const auto lu = measure_loudness_bs1770(buf.data(), static_cast<size_t>(total_samples));
+        return json_content({
+            {"valid", lu.valid},
+            {"duration_sec", round3(clamped_span)},
+            {"integrated_lufs", lu.valid ? nlohmann::json(std::round(lu.lufs * 100.0) / 100.0) : nlohmann::json(nullptr)},
+            {"true_peak_dbtp", lu.valid ? nlohmann::json(std::round(lu.true_peak_dbtp * 100.0) / 100.0) : nlohmann::json(nullptr)},
+            {"youtube_target_lufs", -14.0},
+            {"broadcast_ebu_r128_lufs", -23.0}
+        });
+    }
+
+    // ---- 53. draft_session ----
+    if (name == "draft_session") {
+        not_in_draft();
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action == "open") {
+            std::string raw = generate_uuid();
+            std::string tok;
+            for (char ch : raw) if (ch != '-') tok.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+            drafts_.emplace(tok, DraftSession(tok, model_.project()));
+            return json_content({
+                {"ok", true},
+                {"token", tok},
+                {"endpoint_query", "?draft=" + tok},
+                {"active_drafts", drafts_.size()}
+            });
+        }
+        if (action == "list") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& [tok, ds] : drafts_) {
+                arr.push_back({{"token", tok}, {"calls", ds.calls}, {"last_tool", ds.last_tool}, {"clips", ds.model.project().clips.size()}});
+            }
+            return json_content({{"drafts", arr}});
+        }
+        const std::string tok = trim_str(args.value("token", ""));
+        if (tok.empty()) throw ToolError("token is required for " + action + ".");
+        if (action == "diff") {
+            return json_content(compute_draft_diff_locked(tok));
+        }
+        if (action == "commit") {
+            auto it = drafts_.find(tok);
+            if (it == drafts_.end()) throw ToolError("Unknown draft token: " + tok);
+            const auto diff = compute_draft_diff_locked(tok);
+            Project final_proj = it->second.model.project();
+            model_.mutate([&](Project& q) { q = final_proj; });
+            drafts_.erase(it);
+            meta.live_project_mutated = true;
+            return json_content({{"committed", true}, {"token", tok}, {"diff", diff}});
+        }
+        if (action == "discard") {
+            const size_t erased = drafts_.erase(tok);
+            if (erased == 0) throw ToolError("Unknown draft token: " + tok);
+            return json_content({{"discarded", true}, {"token", tok}, {"active_drafts", drafts_.size()}});
+        }
+        throw ToolError("action is open, diff, commit, discard or list.");
+    }
+
+    // ---- 54. set_ui_state ----
+    if (name == "set_ui_state") {
+        not_in_draft();
+        nlohmann::json patch = nlohmann::json::object();
+
+        if (args.contains("selected_clip_id")) {
+            if (args["selected_clip_id"].is_null()) {
+                patch["selected_clip_id"] = nullptr;
+            } else if (args["selected_clip_id"].is_string()) {
+                const std::string raw_id = trim_str(args["selected_clip_id"].get<std::string>());
+                if (raw_id.empty() || to_lower(raw_id) == "none") {
+                    patch["selected_clip_id"] = nullptr;
+                } else {
+                    const std::string qu = to_upper(raw_id);
+                    const Clip* found = nullptr;
+                    for (const auto& c : p.clips) if (to_upper(c.id) == qu) { found = &c; break; }
+                    if (!found) throw ToolError("No clip with id " + raw_id + ".");
+                    patch["selected_clip_id"] = found->id;
+                }
+            }
+        }
+        if (args.contains("tool") && args["tool"].is_string()) {
+            const std::string v = to_lower(args["tool"].get<std::string>());
+            if (v != "select" && v != "blade") throw ToolError("tool is select or blade.");
+            patch["tool"] = v;
+        }
+        if (args.contains("theme") && args["theme"].is_string()) {
+            const std::string v = to_lower(args["theme"].get<std::string>());
+            if (v != "dark" && v != "grey" && v != "amber" && v != "light") throw ToolError("theme is dark, grey, amber or light.");
+            patch["theme"] = v;
+        }
+        if (args.contains("strip_mode") && args["strip_mode"].is_boolean()) patch["strip_mode"] = args["strip_mode"].get<bool>();
+        if (args.contains("snap") && args["snap"].is_boolean()) patch["snap"] = args["snap"].get<bool>();
+        if (args.contains("sticky") && args["sticky"].is_boolean()) patch["sticky"] = args["sticky"].get<bool>();
+        if (args.contains("media_filter") && args["media_filter"].is_string()) {
+            const std::string v = to_lower(args["media_filter"].get<std::string>());
+            if (v != "all" && v != "video" && v != "image" && v != "audio") throw ToolError("media_filter is all, video, image or audio.");
+            patch["media_filter"] = v;
+        }
+        if (args.contains("search_query") && args["search_query"].is_string()) {
+            patch["search_query"] = args["search_query"].get<std::string>();
+        }
+        if (args.contains("modal") && args["modal"].is_string()) {
+            const std::string v = to_lower(args["modal"].get<std::string>());
+            if (v != "none" && v != "export" && v != "mcp") throw ToolError("modal is none, export or mcp.");
+            patch["modal"] = v;
+        }
+        if (args.contains("toast") && args["toast"].is_string()) {
+            patch["toast"] = args["toast"].get<std::string>();
+        }
+        if (patch.empty()) throw ToolError("Provide at least one UI field to update.");
+
+        for (auto it = patch.begin(); it != patch.end(); ++it) {
+            if (it.key() != "toast") ui_state_[it.key()] = it.value();
+            meta.ui_patch[it.key()] = it.value();
+        }
+        meta.ui_changed = true;
+        return json_content({{"applied", patch}, {"ui_state", ui_state_}});
+    }
+
+    // ---- 55. get_workspace_state ----
+    if (name == "get_workspace_state") {
+        const auto& gs = gpu_.summary();
+        return json_content({
+            {"version", "0.4.0"},
+            {"tool_count", tool_definitions().size()},
+            {"engine", {
+                {"gpu_available", gs.available},
+                {"device_name", gs.device_name},
+                {"backend_name", gs.backend_name}
+            }},
+            {"project", {
+                {"title", project_title_},
+                {"file_path", project_file_path_},
+                {"width", p.width},
+                {"height", p.height},
+                {"fps", p.fps},
+                {"hdr", p.hdr.value_or(false)},
+                {"duration", round3(p.duration())},
+                {"asset_count", p.assets.size()},
+                {"clip_count", p.clips.size()},
+                {"video_tracks", p.video_tracks.size()},
+                {"audio_tracks", p.audio_tracks.size()}
+            }},
+            {"playback", {
+                {"playhead", round3(draft ? draft->playhead : playhead_)},
+                {"playing", draft ? false : playing_}
+            }},
+            {"history", {
+                {"can_undo", active.can_undo()},
+                {"can_redo", active.can_redo()},
+                {"undo_steps", active.undo_count()},
+                {"redo_steps", active.redo_count()}
+            }},
+            {"active_drafts", drafts_.size()},
+            {"ui", ui_state_}
+        });
+    }
+
+    // ---- 56. batch_edit ----
+    if (name == "batch_edit") {
+        if (in_batch_) throw ToolError("batch_edit cannot be nested inside another batch_edit.");
+        if (!args.contains("steps") || !args["steps"].is_array() || args["steps"].empty()) {
+            throw ToolError("steps array (1..64 items) is required.");
+        }
+        const auto& steps = args["steps"];
+        if (steps.size() > 64) throw ToolError("batch_edit supports at most 64 steps per call.");
+        const bool stop_on_error = args.value("stop_on_error", true);
+
+        const Project rollback_proj = active.project();
+        const double rollback_ph = draft ? draft->playhead : playhead_;
+        const bool rollback_playing = playing_;
+        const nlohmann::json rollback_ui = ui_state_;
+        const std::string rollback_title = project_title_;
+        const std::string rollback_path = project_file_path_;
+
+        struct BatchGuard {
+            bool& flag;
+            explicit BatchGuard(bool& f) : flag(f) { flag = true; }
+            ~BatchGuard() { flag = false; }
+        } guard(in_batch_);
+
+        nlohmann::json results = nlohmann::json::array();
+        size_t ok_count = 0;
+
+        for (size_t idx = 0; idx < steps.size(); ++idx) {
+            const auto& st = steps[idx];
+            if (!st.is_object() || !st.contains("tool") || !st["tool"].is_string()) {
+                if (stop_on_error) {
+                    active.set_project_direct(rollback_proj);
+                    if (draft) draft->playhead = rollback_ph; else { playhead_ = rollback_ph; playing_ = rollback_playing; }
+                    ui_state_ = rollback_ui;
+                    project_title_ = rollback_title;
+                    project_file_path_ = rollback_path;
+                    meta.live_project_mutated = false;
+                    meta.ui_changed = false;
+                    meta.ui_patch = nlohmann::json::object();
+                    throw ToolError("batch_edit rolled back at step " + std::to_string(idx) + ": missing tool name.");
+                }
+                results.push_back({{"step", idx}, {"ok", false}, {"error", "missing tool name"}});
+                continue;
+            }
+            const std::string step_tool = st["tool"].get<std::string>();
+            const nlohmann::json step_args = (st.contains("arguments") && st["arguments"].is_object())
+                ? st["arguments"] : nlohmann::json::object();
+            try {
+                auto content = execute_tool_locked(step_tool, step_args, client_name, draft, meta);
+                ++ok_count;
+                std::string summary;
+                if (content.is_array() && !content.empty() && content[0].is_object() && content[0].contains("text")) {
+                    summary = content[0]["text"].get<std::string>();
+                }
+                results.push_back({{"step", idx}, {"tool", step_tool}, {"ok", true}, {"text", summary}});
+            } catch (const std::exception& ex) {
+                if (stop_on_error) {
+                    active.set_project_direct(rollback_proj);
+                    if (draft) draft->playhead = rollback_ph; else { playhead_ = rollback_ph; playing_ = rollback_playing; }
+                    ui_state_ = rollback_ui;
+                    project_title_ = rollback_title;
+                    project_file_path_ = rollback_path;
+                    meta.live_project_mutated = false;
+                    meta.ui_changed = false;
+                    meta.ui_patch = nlohmann::json::object();
+                    throw ToolError("batch_edit rolled back at step " + std::to_string(idx) + " (" + step_tool + "): " + ex.what());
+                }
+                results.push_back({{"step", idx}, {"tool", step_tool}, {"ok", false}, {"error", ex.what()}});
+            }
+        }
+        return json_content({
+            {"completed", ok_count},
+            {"total", steps.size()},
+            {"results", results}
+        });
     }
 
     throw ToolError("No tool called " + name + ".");

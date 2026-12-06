@@ -42,9 +42,10 @@ const api = {
   getBuiltInLooks: () => ipcRenderer.invoke('color:builtin-looks'),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
 
-  // Phase 2: MCP 44-Tool Platform & Local AI Analysis
+  // Phase 2+: Full-Software 56-Tool MCP Platform & Local AI Analysis
   getMcpStatus: () => ipcRenderer.invoke('mcp:status'),
   setMcpEnabled: (enabled: boolean) => ipcRenderer.invoke('mcp:set-enabled', enabled),
+  syncUiState: (uiState: Record<string, unknown>) => ipcRenderer.invoke('mcp:sync-ui-state', uiState),
   getAgentClients: () => ipcRenderer.invoke('mcp:agents-status'),
   connectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') =>
     ipcRenderer.invoke('mcp:connect-agent', id),
@@ -70,6 +71,16 @@ const api = {
     const fn = (_ev: Electron.IpcRendererEvent, status: unknown): void => cb(status)
     ipcRenderer.on('mcp:status-changed', fn)
     return () => ipcRenderer.removeListener('mcp:status-changed', fn)
+  },
+  onMcpUiPatched: (cb: (patch: Record<string, unknown>) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, patch: Record<string, unknown>): void => cb(patch)
+    ipcRenderer.on('mcp:ui-patched', fn)
+    return () => ipcRenderer.removeListener('mcp:ui-patched', fn)
+  },
+  onMcpProjectMeta: (cb: (meta: { title: string; filePath: string }) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, meta: { title: string; filePath: string }): void => cb(meta)
+    ipcRenderer.on('mcp:project-meta', fn)
+    return () => ipcRenderer.removeListener('mcp:project-meta', fn)
   }
 }
 

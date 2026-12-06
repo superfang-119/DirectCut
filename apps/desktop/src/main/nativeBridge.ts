@@ -72,6 +72,11 @@ export interface NativeMcpDispatchResult {
   playbackChanged: boolean
   playbackAction: string
   playbackTime: number
+  uiChanged?: boolean
+  uiPatchJson?: string
+  projectMetaChanged?: boolean
+  projectTitle?: string
+  projectFilePath?: string
 }
 
 export interface NativeAutoEditResult {
@@ -105,6 +110,8 @@ interface CoreAddonModule {
   getBuiltInLooks: () => string[]
   mcpDispatch: (reqJson: string, clientName?: string, draftToken?: string) => NativeMcpDispatchResult
   mcpToolList: () => string
+  syncUiState?: (uiStateJson: string) => boolean
+  setSamplesDir?: (dir: string) => boolean
   analyzeMedia: (filePath: string, kind: string) => string
   autoEdit: () => NativeAutoEditResult
   searchMedia: (shows: string, said: string) => string

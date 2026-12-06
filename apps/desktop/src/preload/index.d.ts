@@ -164,6 +164,7 @@ export interface OpenEditroomBridge {
 
   getMcpStatus: () => Promise<McpServerStatus | null>
   setMcpEnabled: (enabled: boolean) => Promise<McpServerStatus | null>
+  syncUiState: (uiState: Record<string, unknown>) => Promise<boolean>
   getAgentClients: () => Promise<AgentClientStatus[]>
   connectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') => Promise<{ ok: boolean; message: string }>
   disconnectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') => Promise<{ ok: boolean; message: string }>
@@ -176,6 +177,8 @@ export interface OpenEditroomBridge {
   onMcpProjectUpdated: (cb: (roomJson: string) => void) => () => void
   onMcpPlayback: (cb: (payload: { action: string; time: number }) => void) => () => void
   onMcpStatusChanged: (cb: (status: McpServerStatus) => void) => () => void
+  onMcpUiPatched: (cb: (patch: Record<string, unknown>) => void) => () => void
+  onMcpProjectMeta: (cb: (meta: { title: string; filePath: string }) => void) => () => void
 }
 
 declare global {

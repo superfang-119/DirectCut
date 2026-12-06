@@ -76,7 +76,9 @@ export class DesktopMcpServer {
   constructor(
     private readonly onProjectMutated: (roomJson: string) => void,
     private readonly onPlaybackChanged: (action: string, time: number) => void,
-    private readonly onStatusChanged: (status: McpServerStatus) => void
+    private readonly onStatusChanged: (status: McpServerStatus) => void,
+    private readonly onUiStatePatched?: (patch: Record<string, unknown>) => void,
+    private readonly onProjectMetaChanged?: (title: string, filePath: string) => void
   ) {}
 
   start(preferredPort = DesktopMcpServer.DEFAULT_PORT): void {
@@ -102,6 +104,19 @@ export class DesktopMcpServer {
     return this.getStatus()
   }
 
+  private resolveToolCount(): number {
+    try {
+      const addon = getNativeAddon()
+      if (addon?.mcpToolList) {
+        const list = JSON.parse(addon.mcpToolList())
+        if (Array.isArray(list)) return list.length
+      }
+    } catch {
+      // fallback
+    }
+    return 56
+  }
+
   getStatus(): McpServerStatus {
     return {
       enabled: this.enabled,
@@ -109,7 +124,7 @@ export class DesktopMcpServer {
       port: this.port,
       endpoint: this.port > 0 ? `http://127.0.0.1:${this.port}/mcp` : `http://127.0.0.1:${DesktopMcpServer.DEFAULT_PORT}/mcp`,
       problem: this.problem,
-      toolCount: 44,
+      toolCount: this.resolveToolCount(),
       clients: Array.from(this.clients.values()).sort((a, b) => b.lastSeen - a.lastSeen),
       recentLogs: this.logs.slice(0, 15)
     }
@@ -143,7 +158,7 @@ export class DesktopMcpServer {
       this.running = true
       this.port = typeof addr === 'object' && addr ? addr.port : portNumber
       if (portNumber === DesktopMcpServer.DEFAULT_PORT) this.problem = ''
-      console.log(`[OpenEditroom] MCP Server listening at http://127.0.0.1:${this.port}/mcp (44 tools)`)
+      console.log(`[OpenEditroom] MCP Server listening at http://127.0.0.1:${this.port}/mcp (${this.resolveToolCount()} tools)`)
       this.emitStatus()
     })
   }
@@ -260,6 +275,17 @@ export class DesktopMcpServer {
 
     if (result.liveProjectMutated && result.updatedRoomJson) {
       this.onProjectMutated(result.updatedRoomJson)
+    }
+    if (result.projectMetaChanged) {
+      this.onProjectMetaChanged?.(result.projectTitle || 'Untitled.room', result.projectFilePath || '')
+    }
+    if (result.uiChanged && result.uiPatchJson) {
+      try {
+        const patch = JSON.parse(result.uiPatchJson) as Record<string, unknown>
+        this.onUiStatePatched?.(patch)
+      } catch {
+        // ignore invalid json
+      }
     }
     if (result.playbackChanged) {
       this.onPlaybackChanged(result.playbackAction, result.playbackTime)

@@ -52,14 +52,14 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "OpenEditroom is a cross-platform video editor (Editroom-compatible). Times are in seconds. "
+        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (56 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath. "
-        "Start with get_project and list_media; analyze_media finds a clip's best moments or a song's beats; "
-        "look_at_media shows you a clip or photo, and get_frame shows you the cut; search_media finds shots by what they show or what's said. "
-        "After looking at a clip, save what you saw with note_media; list_media gives those notes back next time. "
-        "Each edit can be undone with history. auto_edit builds a whole cut on its own, and export delivers it to a file.";
+        "Start with get_workspace_state, get_project and list_media (or call load_demo_media for built-in MiniMax H3 samples). "
+        "Use analyze_media, look_at_media, get_frame, get_histogram (64-bin luma scope) and measure_loudness (ITU-R BS.1770-4 LUFS/dBTP) to inspect media and cuts objectively. "
+        "Use batch_edit to execute multi-step edits atomically in one call, draft_session for isolated speculative editing + diff before committing, "
+        "set_ui_state to control desktop selection/tools/theme/filters/modals/toast feedback live, and export (MP4/WAV/FCPXML 1.10 with optional FSR 1.0 & LUFS mastering) to deliver.";
     return kInstructions;
 }
 
@@ -220,7 +220,7 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_ids"}));
 
     arr.push_back(make_tool("set_grade", "Color",
-        "Adjusts Color Grade (look, exposure, contrast, saturation, temperature, tint, tonal levels) for video/image clips.",
+        "Adjusts Color Grade (look, .cube 3D LUT, exposure, contrast, saturation, temperature, tint, 3-way color wheels and tonal levels) for video/image clips.",
         {
             {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}}},
             {"look", str_prop("A look from list_looks, a .cube path, or \"none\".")},
@@ -230,10 +230,14 @@ nlohmann::json McpEngine::tool_definitions() {
             {"saturation", num_prop("-100...100.")},
             {"temperature", num_prop("-50...50.")},
             {"tint", num_prop("-50...50.")},
+            {"shadows", {{"type", "object"}, {"description", "Shadows color wheel point {x, y} in -1..1."}, {"properties", {{"x", num_prop("-1..1")}, {"y", num_prop("-1..1")}}}}},
+            {"midtones", {{"type", "object"}, {"description", "Midtones color wheel point {x, y} in -1..1."}, {"properties", {{"x", num_prop("-1..1")}, {"y", num_prop("-1..1")}}}}},
+            {"highlights", {{"type", "object"}, {"description", "Highlights color wheel point {x, y} in -1..1."}, {"properties", {{"x", num_prop("-1..1")}, {"y", num_prop("-1..1")}}}}},
             {"shadows_level", num_prop("-100...100.")},
             {"midtones_level", num_prop("-100...100.")},
             {"highlights_level", num_prop("-100...100.")},
-            {"enabled", bool_prop("false disables grade without losing settings.")}
+            {"enabled", bool_prop("false disables grade without losing settings.")},
+            {"reset", bool_prop("true resets all grade parameters to neutral.")}
         },
         {"clip_ids"}));
 
@@ -241,12 +245,14 @@ nlohmann::json McpEngine::tool_definitions() {
         "The built-in looks for set_grade.", nlohmann::json::object(), {}, true));
 
     arr.push_back(make_tool("set_audio", "Set level and fades",
-        "Sets a clip's gain_db (-60..12) and fade_in / fade_out durations.",
+        "Sets a clip's gain_db (-60..12), fade_in / fade_out durations and fade curves.",
         {
             {"clip_id", str_prop("A clip's id.")},
             {"gain_db", num_prop("Sound level in dB, -60...12.")},
             {"fade_in", num_prop("Seconds.")},
-            {"fade_out", num_prop("Seconds.")}
+            {"fade_out", num_prop("Seconds.")},
+            {"fade_in_curve", {{"type", "string"}, {"enum", {"linear", "easeIn", "easeOut", "smooth"}}}},
+            {"fade_out_curve", {{"type", "string"}, {"enum", {"linear", "easeIn", "easeOut", "smooth"}}}}
         },
         {"clip_id"}));
 
@@ -290,19 +296,24 @@ nlohmann::json McpEngine::tool_definitions() {
         "Builds a whole cut automatically from library media: best moments, exposure matched, cut to song beats if present."));
 
     arr.push_back(make_tool("save_project", "Save project",
-        "Saves the project to its existing .room file path."));
+        "Saves the project to its existing .room path, or saves as a new .room file when `path` is provided.",
+        {
+            {"path", str_prop("Optional destination .room file path (Save As).")}
+        }));
 
     // 29..44 (matching Editroom MCPTools.moreDefinitions)
     arr.push_back(make_tool("export", "Export",
-        "Exports the cut to MP4 or WAV.",
+        "Exports the cut to MP4 video, 24-bit WAV audio, or FCPXML 1.10 project interchange.",
         {
             {"name", str_prop("Output filename without extension.")},
-            {"format", {{"type", "string"}, {"enum", {"video", "audio"}}}},
+            {"output_path", str_prop("Optional exact absolute output file path.")},
+            {"format", {{"type", "string"}, {"enum", {"video", "audio", "fcpxml"}}}},
             {"shape", {{"type", "string"}, {"enum", {"original", "vertical", "square", "portrait"}}}},
             {"height", int_prop("Output height or short side (144..4320).")},
             {"codec", {{"type", "string"}, {"enum", {"h264", "hevc"}}}},
             {"quality", {{"type", "string"}, {"enum", {"high", "web"}}}},
             {"include_audio", bool_prop("Default true.")},
+            {"upscale_fsr1", bool_prop("Use GPU AMD FidelityFX FSR 1.0 when enlarging (default true).")},
             {"loudness", num_prop("Target LUFS (-40..-5, e.g. -14).")},
             {"range_only", bool_prop("Export only the in/out range.")},
             {"reframe_x", num_prop("Crop focus X 0..1 (default 0.5).")},
@@ -468,6 +479,110 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"clip_id", "color"}));
 
+    // 45..56: Full-Software AI Control Suite (100% UI, Lifecycle, Scopes, Metering, Sandbox & Batch Orchestration)
+    arr.push_back(make_tool("new_project", "New project",
+        "Creates a fresh empty project (clears timeline, assets and history) with optional sequence resolution, fps, hdr and title.",
+        {
+            {"title", str_prop("Project title (default \"Untitled.room\").")},
+            {"width", int_prop("Sequence width 16..8192 (default 1920).")},
+            {"height", int_prop("Sequence height 16..8192 (default 1080).")},
+            {"fps", num_prop("Frame rate 23.976..120 (default 30).")},
+            {"hdr", bool_prop("Enable HDR HLG (default false).")}
+        }));
+
+    arr.push_back(make_tool("open_project", "Open project",
+        "Loads an existing .room or .cutplay project file from disk into the live editor.",
+        {
+            {"path", str_prop("Absolute path to the .room or .cutplay project file.")}
+        },
+        {"path"}));
+
+    arr.push_back(make_tool("load_demo_media", "Load built-in demo media",
+        "Imports the built-in MiniMax H3 & H3-Image sample media pack (16:9/9:16/2:3/1:1 videos, images, green screen & 124 BPM music).",
+        nlohmann::json::object(), {}));
+
+    arr.push_back(make_tool("remove_media", "Remove media",
+        "Removes assets from the media library (and optionally removes timeline clips referencing them).",
+        {
+            {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Asset IDs or names to remove."}}},
+            {"remove_clips", bool_prop("Also delete timeline clips referencing removed assets (default true).")}
+        },
+        {"asset_ids"}));
+
+    arr.push_back(make_tool("delete_track", "Delete track",
+        "Deletes a video or audio track (V1..Vn, A1..An). Keeps at least one video track and one audio track.",
+        {
+            {"track", str_prop("Track name like V2 or A2.")},
+            {"force", bool_prop("Allow deleting non-empty tracks along with their clips (default false).")}
+        },
+        {"track"}));
+
+    arr.push_back(make_tool("close_gaps", "Close timeline gaps",
+        "Closes all empty black/silent gaps on a specific track or across all unlocked tracks.",
+        {
+            {"track", str_prop("Optional track name (V1, A1...). Omit to close gaps on all unlocked tracks.")}
+        }));
+
+    arr.push_back(make_tool("get_histogram", "Get luma histogram scope",
+        "Computes the 64-bin Rec.709 luma histogram and exposure percentiles (p5, p50, p95, clipped black/white %) at a timeline time.",
+        {
+            {"time", num_prop("Timeline seconds (default: current playhead).")}
+        },
+        {}, true));
+
+    arr.push_back(make_tool("measure_loudness", "Measure BS.1770-4 loudness",
+        "Measures integrated loudness (LUFS) and 4x oversampled True Peak (dBTP) of the current timeline mix via ITU-R BS.1770-4.",
+        {
+            {"range_only", bool_prop("Measure only the in/out range (default false).")}
+        },
+        {}, true));
+
+    arr.push_back(make_tool("draft_session", "Manage AI draft sandbox",
+        "Opens, inspects semantic diff, commits, discards or lists isolated Magic AI draft sandboxes for safe speculative edits.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"open", "diff", "commit", "discard", "list"}}}},
+            {"token", str_prop("Draft session token (required for diff, commit and discard).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("set_ui_state", "Control desktop UI state",
+        "Controls the live OpenEditroom desktop workspace UI: clip selection, active tool, theme, strip/snap/sticky modes, media filter, search box, modals and status toast.",
+        {
+            {"selected_clip_id", str_prop("Clip id to select in timeline & inspector, or \"none\" to clear selection.")},
+            {"tool", {{"type", "string"}, {"enum", {"select", "blade"}}}},
+            {"theme", {{"type", "string"}, {"enum", {"dark", "grey", "amber", "light"}}}},
+            {"strip_mode", bool_prop("Toggle minimal monochrome strip mode on timeline.")},
+            {"snap", bool_prop("Toggle timeline magnetic snapping.")},
+            {"sticky", bool_prop("Toggle Sticky Edges downstream ripple trim.")},
+            {"media_filter", {{"type", "string"}, {"enum", {"all", "video", "image", "audio"}}}},
+            {"search_query", str_prop("Set media library search query.")},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp"}}}},
+            {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
+        }));
+
+    arr.push_back(make_tool("get_workspace_state", "Get full workspace & UI state",
+        "Returns hardware engine summary, project metadata, playhead/playback status, undo/redo history depth, active draft count and live desktop UI state.",
+        nlohmann::json::object(), {}, true));
+
+    arr.push_back(make_tool("batch_edit", "Atomic multi-step batch edit",
+        "Executes an ordered sequence of MCP tool calls atomically in one request. Automatically rolls back all project changes if any step fails (unless stop_on_error is false).",
+        {
+            {"steps", {
+                {"type", "array"},
+                {"description", "Ordered list of {tool, arguments} tool calls (max 64, cannot nest batch_edit)."},
+                {"items", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"tool", str_prop("MCP tool name to execute.")},
+                        {"arguments", {{"type", "object"}, {"description", "Arguments object for the tool."}}}
+                    }},
+                    {"required", nlohmann::json::array({"tool"})}
+                }}
+            }},
+            {"stop_on_error", bool_prop("Stop and rollback on first error (default true).")}
+        },
+        {"steps"}));
+
     return arr;
 }
 
@@ -507,7 +622,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "0.3.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "0.4.0"}}},
             {"instructions", instructions()}
         });
     }

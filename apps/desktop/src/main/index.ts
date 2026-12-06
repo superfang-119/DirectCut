@@ -278,6 +278,11 @@ app.whenReady().then(() => {
 
   ipcMain.handle('mcp:status', () => mcpServer?.getStatus() ?? null)
   ipcMain.handle('mcp:set-enabled', (_ev, enabled: boolean) => mcpServer?.setEnabled(enabled) ?? null)
+  ipcMain.handle('mcp:sync-ui-state', (_ev, uiState: Record<string, unknown>) => {
+    const addon = getNativeAddon()
+    if (!addon?.syncUiState) return false
+    return addon.syncUiState(JSON.stringify(uiState))
+  })
   ipcMain.handle('mcp:agents-status', () => getAgentClientsStatus())
   ipcMain.handle('mcp:connect-agent', (_ev, id: AgentClientId) => {
     const endpoint = mcpServer?.getStatus().endpoint || 'http://127.0.0.1:47920/mcp'
@@ -324,8 +329,21 @@ app.whenReady().then(() => {
     mainWin = null
   })
 
-  // Pre-warm native addon and start local 127.0.0.1:47920/mcp Streamable HTTP Server.
-  getNativeAddon()
+  // Pre-warm native addon, configure built-in samples path, and start local 127.0.0.1:47920/mcp Streamable HTTP Server.
+  const addon = getNativeAddon()
+  if (addon?.setSamplesDir) {
+    const sampleCandidates = [
+      resolve(app.getAppPath(), '..', '..', 'samples', 'media'),
+      resolve(process.cwd(), 'samples', 'media'),
+      resolve(process.resourcesPath, 'samples', 'media')
+    ]
+    for (const dir of sampleCandidates) {
+      if (existsSync(dir)) {
+        addon.setSamplesDir(dir)
+        break
+      }
+    }
+  }
   mcpServer = new DesktopMcpServer(
     (updatedRoomJson: string) => {
       if (mainWin && !mainWin.isDestroyed()) {
@@ -340,6 +358,16 @@ app.whenReady().then(() => {
     (status: McpServerStatus) => {
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.webContents.send('mcp:status-changed', status)
+      }
+    },
+    (patch: Record<string, unknown>) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:ui-patched', patch)
+      }
+    },
+    (title: string, filePath: string) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:project-meta', { title, filePath })
       }
     }
   )

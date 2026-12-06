@@ -330,12 +330,12 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "0.3.0");
+    obj.Set("version", "0.4.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
     obj.Set("audioEngine", "miniaudio (WASAPI 48kHz)");
-    obj.Set("mcpTools", 44);
+    obj.Set("mcpTools", static_cast<uint32_t>(openeditroom::McpEngine::tool_definitions().size()));
     return obj;
 }
 
@@ -668,6 +668,15 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
     obj.Set("playbackChanged", res.playback_changed);
     obj.Set("playbackAction", res.playback_action);
     obj.Set("playbackTime", res.playback_time);
+    obj.Set("uiChanged", res.ui_changed);
+    if (res.ui_changed) {
+        obj.Set("uiPatchJson", res.ui_patch.dump());
+    }
+    obj.Set("projectMetaChanged", res.project_meta_changed);
+    if (res.project_meta_changed) {
+        obj.Set("projectTitle", res.project_title);
+        obj.Set("projectFilePath", res.project_file_path);
+    }
 
     if (res.live_project_mutated) {
         st.project = st.mcp.snapshot_project();
@@ -676,6 +685,27 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
         obj.Set("updatedRoomJson", st.mcp.serialize_project_json());
     }
     return obj;
+}
+
+Napi::Value SyncUiStateNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
+    try {
+        auto j = nlohmann::json::parse(info[0].As<Napi::String>().Utf8Value());
+        auto& st = state();
+        st.mcp.set_ui_state_from_host(j);
+        return Napi::Boolean::New(env, true);
+    } catch (...) {
+        return Napi::Boolean::New(env, false);
+    }
+}
+
+Napi::Value SetSamplesDirNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
+    auto& st = state();
+    st.mcp.set_samples_dir(info[0].As<Napi::String>().Utf8Value());
+    return Napi::Boolean::New(env, true);
 }
 
 Napi::Value McpToolList(const Napi::CallbackInfo& info) {
@@ -776,6 +806,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("getBuiltInLooks", Napi::Function::New(env, GetBuiltInLooks));
     exports.Set("mcpDispatch", Napi::Function::New(env, McpDispatch));
     exports.Set("mcpToolList", Napi::Function::New(env, McpToolList));
+    exports.Set("syncUiState", Napi::Function::New(env, SyncUiStateNative));
+    exports.Set("setSamplesDir", Napi::Function::New(env, SetSamplesDirNative));
     exports.Set("analyzeMedia", Napi::Function::New(env, AnalyzeMediaNative));
     exports.Set("autoEdit", Napi::Function::New(env, AutoEditNative));
     exports.Set("searchMedia", Napi::Function::New(env, SearchMediaNative));
