@@ -71,9 +71,10 @@
 | `Ctrl + O` | `⌘ + O` | 打开 `.room` / `.cutplay` 工程 | 弹出文件选择框，在新 Tab 或当前空白 Tab 载入并解析相对路径 |
 | `Ctrl + S` | `⌘ + S` | 保存工程 | 已绑定磁盘路径时经 `project:save-silent` 原子静默写盘（`.tmp` + `renameSync`）；未绑定路径时弹“另存为”对话框 |
 | `Ctrl + I` | `⌘ + I` | 导入本地媒体文件 | 弹出多选对话框，经 C++ 多线程 `probeMediaBatchAsync` 毫秒级入库 |
-| `Ctrl + K` | `⌘ + K` | 唤起 / 收起 Magic AI 导演栏 | **唯一允许在任意焦点（非 IME 组合态）下全局生效的快捷开关**；同步至 MCP `uiState.modal = "magic"` |
+| `Ctrl + K` | `⌘ + K` | 唤起 / 收起 Magic AI 导演栏 | 允许在任意焦点（非 IME 组合态）下全局生效；同步至 MCP `uiState.modal = "magic"` |
+| `Ctrl + ,` | `⌘ + ,` | 打开 / 关闭偏好设置弹窗（6 国语言、5 主题与蜂群光标） | 允许在任意焦点（非 IME 组合态）下全局生效；支持 `en`/`zh-CN`/`ja`/`fr`/`de`/`ko` 实时切换并持久化至 `userData/app-settings.json`，同步至 MCP `uiState.modal = "settings"` 与 `uiState.language` |
 | `?`（即 `Shift + /`） | `?` | 打开 / 关闭快捷键速查弹窗 | 展示完整分组快捷键速查卡，同步至 MCP `uiState.modal = "shortcuts"` |
-| `Esc` | `Esc` | 层级关闭 / 取消 | 优先级：① 关闭 `@` 提及补全菜单 → ② 关闭活动弹窗（工程体检/快捷键/导出/MCP/MagicBar/右键菜单）→ ③ 取消当前选集 |
+| `Esc` | `Esc` | 层级关闭 / 取消 | 优先级：① 关闭 `@` 提及补全菜单 → ② 关闭活动弹窗（设置/工程体检/快捷键/导出/MCP/MagicBar/右键菜单）→ ③ 取消当前选集 |
 
 ---
 
@@ -132,4 +133,4 @@ Windows 微软拼音、搜狗、小狼毫（Rime）、macOS 简体拼音及 Linu
 | **素材库条目** (`Media Bin`) | 添加至时间轴末尾、移入文件夹（或移回根目录）、隐藏/取消隐藏 | 全部写操作递增 `localSyncSeqRef`，与 MCP `organize_media` 完全同源 |
 | **轨道头** (`Track Header`) | 隐藏/显示 (`V`)、静音 (`A`)、独奏 (`S`)、锁定/解锁 (`L`)、A2+ 自动闪避 (`duckUnder`)、删除空轨 | 锁定轨道对所有剪辑、跳剪与属性粘贴完全免疫 |
 
-- **MCP 双向状态同步**：UI 侧变更 `theme`（5 主题）、`tool`、`snap`、`sticky`、`scope_mode`（`histogram` / `waveform` / `parade`）、`modal`（`none` / `export` / `mcp` / `magic` / `shortcuts` / `health`）、`active_folder`、`show_hidden_media` 时经 `mcp:sync-ui-state` 写回 C++ `McpEngine`；反向接收 `mcp:ui-patched` / `mcp:project-updated` 时**严禁递增 `localSyncSeqRef`**，杜绝滞后快照回灌。
+- **MCP 双向状态同步**：UI 侧变更 `theme`（5 主题）、`language`（6 国语言：`en`/`zh-CN`/`ja`/`fr`/`de`/`ko`）、`tool`、`snap`、`sticky`、`scope_mode`（`histogram` / `waveform` / `parade`）、`modal`（`none` / `export` / `mcp` / `magic` / `shortcuts` / `health` / `settings`）、`active_folder`、`show_hidden_media` 时经 `mcp:sync-ui-state` 增量写回 C++ `McpEngine`；反向接收 `mcp:ui-patched` / `mcp:project-updated` 时采用 `pendingMcpUiRef / prevRenderedUiRef` 按字段防回灌状态机且**严禁递增 `localSyncSeqRef`**，杜绝滞后快照回灌。

@@ -49,6 +49,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: 'Ctrl + I', desc: 'Import local media' },
       { keys: 'Ctrl + Z / Shift+Z', desc: 'Undo / Redo (200 steps)' },
       { keys: 'Ctrl + K', desc: 'Toggle Magic AI Command Bar' },
+      { keys: 'Ctrl + ,', desc: 'Open / Close Settings (Language & Theme)' },
       { keys: '?', desc: 'Open / Close keyboard shortcuts' }
     ]
   }

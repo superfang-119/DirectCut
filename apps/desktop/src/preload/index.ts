@@ -114,6 +114,8 @@ const api = {
   // Phase 4: Magic AI Orchestrator & Draft Sandbox
   getMagicConfig: () => ipcRenderer.invoke('magic:get-config'),
   setMagicConfig: (patch: Record<string, unknown>) => ipcRenderer.invoke('magic:set-config', patch),
+  getAppPrefs: () => ipcRenderer.invoke('settings:get-prefs'),
+  setAppPrefs: (patch: { language?: string; theme?: string }) => ipcRenderer.invoke('settings:set-prefs', patch),
   detectLocalModels: () => ipcRenderer.invoke('magic:detect-models'),
   runMagic: (req: { prompt: string; playhead: number; selectedClipId?: string; previewInDraft?: boolean }) =>
     ipcRenderer.invoke('magic:run', req),

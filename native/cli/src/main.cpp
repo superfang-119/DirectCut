@@ -2617,6 +2617,52 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
               sw_hc.value("zone", "") == "topbar");
     }
 
+    // ---- 6. 6-Language UI i18n & Settings Modal (2 checks) ----
+    {
+        DecoderPool ldec(1);
+        McpEngine leng(ldec, gpu);
+        bool all_langs_ok = true;
+        const std::vector<std::pair<std::string, std::string>> lang_cases = {
+            {"zh", "zh-CN"}, {"zh-CN", "zh-CN"}, {"jp", "ja"}, {"ja", "ja"},
+            {"fr", "fr"}, {"de", "de"}, {"kr", "ko"}, {"ko", "ko"}, {"en", "en"}
+        };
+        for (const auto& [inp, expected] : lang_cases) {
+            const auto r = leng.call_tool("set_ui_state", {{"language", inp}});
+            if (r.value("isError", true) || leng.ui_state().value("language", "") != expected) {
+                all_langs_ok = false;
+                break;
+            }
+        }
+        const auto bad_lang = leng.call_tool("set_ui_state", {{"language", "es"}});
+        const auto open_set = leng.call_tool("set_ui_state", {{"modal", "settings"}});
+        const auto ws_r = leng.call_tool("get_workspace_state", nlohmann::json::object());
+        const auto ws_j = nlohmann::json::parse(ws_r["content"][0].value("text", "{}"));
+        check("UI_I18N.set_ui_language_and_settings_modal",
+              all_langs_ok && bad_lang.value("isError", false) &&
+              !open_set.value("isError", true) &&
+              ws_j["ui"].value("language", "") == "en" &&
+              ws_j["ui"].value("modal", "") == "settings");
+
+        const Project empty_p = Project::make_default();
+        const auto fp_zh = plan_magic_fast_path(empty_p, "\xE5\x88\x87\xE6\x8D\xA2\xE4\xB8\xAD\xE6\x96\x87", MagicContext{0.0, ""});
+        const auto fp_ja = plan_magic_fast_path(empty_p, "switch to japanese", MagicContext{0.0, ""});
+        const auto fp_fr = plan_magic_fast_path(empty_p, "language french", MagicContext{0.0, ""});
+        const auto fp_de = plan_magic_fast_path(empty_p, "\xE5\x88\x87\xE6\x8D\xA2\xE5\xBE\xB7\xE8\xAF\xAD", MagicContext{0.0, ""});
+        const auto fp_ko = plan_magic_fast_path(empty_p, "switch to korean", MagicContext{0.0, ""});
+        const auto fp_en = plan_magic_fast_path(empty_p, "\xE5\x88\x87\xE6\x8D\xA2\xE8\x8B\xB1\xE6\x96\x87", MagicContext{0.0, ""});
+        const auto fp_set = plan_magic_fast_path(empty_p, "open settings", MagicContext{0.0, ""});
+        const auto sw_lang = describe_swarm_event_for_tool("Magic AI", "set_ui_state", {{"language", "ja"}});
+        check("UI_I18N.magic_fastpath_6_languages",
+              fp_zh.matched && fp_zh.route == "set_language" && fp_zh.steps[0].arguments.value("language", "") == "zh-CN" &&
+              fp_ja.matched && fp_ja.steps[0].arguments.value("language", "") == "ja" &&
+              fp_fr.matched && fp_fr.steps[0].arguments.value("language", "") == "fr" &&
+              fp_de.matched && fp_de.steps[0].arguments.value("language", "") == "de" &&
+              fp_ko.matched && fp_ko.steps[0].arguments.value("language", "") == "ko" &&
+              fp_en.matched && fp_en.steps[0].arguments.value("language", "") == "en" &&
+              fp_set.matched && fp_set.route == "open_settings" &&
+              sw_lang.value("label", "") == "Lang: ja");
+    }
+
     fs::remove_all(tmp_dir, ec);
 }
 

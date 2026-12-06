@@ -16,9 +16,17 @@ import { InspectorEffects } from './components/InspectorEffects'
 import { SolidInspectorSection, TextInspectorSection } from './components/InspectorTextSolid'
 import { MagicBar } from './components/MagicBar'
 import { McpAgentsModal } from './components/McpAgentsModal'
+import { SettingsModal } from './components/SettingsModal'
 import { ShortcutsModal } from './components/ShortcutsModal'
 import { SwarmOverlay } from './components/SwarmOverlay'
 import { TimelineCanvas } from './components/TimelineCanvas'
+import {
+  detectInitialLanguage,
+  getTranslations,
+  LANGUAGE_STORAGE_KEY,
+  normalizeLanguage,
+  type AppLanguage
+} from './i18n'
 import {
   applyClipAttributesToProject,
   Clip,
@@ -135,6 +143,7 @@ export const App: React.FC = () => {
   const initialTabIdRef = useRef<string>(makeUuid())
 
   const [theme, setTheme] = useState<ThemeMode>('dark')
+  const [language, setLanguage] = useState<AppLanguage>(() => detectInitialLanguage())
   const [systemLight, setSystemLight] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)').matches : false
   )
@@ -174,6 +183,7 @@ export const App: React.FC = () => {
   const [showMagicBar, setShowMagicBar] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showHealthModal, setShowHealthModal] = useState(false)
+  const [showSettings, setShowSettings] = useState(false)
   const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
   const [swarmEnabled, setSwarmEnabled] = useState(true)
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
@@ -260,6 +270,7 @@ export const App: React.FC = () => {
   const [viewerCssSize, setViewerCssSize] = useState<{ w: number; h: number }>({ w: 640, h: 360 })
 
   const resolvedTheme: ResolvedTheme = theme === 'system' ? (systemLight ? 'light' : 'dark') : theme
+  const tr = useMemo(() => getTranslations(language), [language])
   const totalDur = projectDuration(project)
   const selectedClip = project.clips.find((c) => c.id === selectedClipId) ?? null
   const folders: MediaFolder[] = project.folders ?? []
@@ -278,6 +289,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', resolvedTheme)
   }, [resolvedTheme])
+
+  useEffect(() => {
+    document.documentElement.lang = language
+  }, [language])
 
   // Keep active tab metadata synced in the top tab strip.
   useEffect(() => {
@@ -378,6 +393,27 @@ export const App: React.FC = () => {
     }, ms)
   }, [])
 
+  const handleChangeLanguage = useCallback(
+    (nextLang: AppLanguage, fromMcp = false) => {
+      setLanguage(nextLang)
+      try {
+        window.localStorage.setItem(LANGUAGE_STORAGE_KEY, nextLang)
+      } catch {
+        // ignore storage errors
+      }
+      void window.openEditroom?.setAppPrefs?.({ language: nextLang })
+      if (!fromMcp) {
+        showToast(getTranslations(nextLang).languageSwitched, 2200)
+      }
+    },
+    [showToast]
+  )
+
+  const handleChangeTheme = useCallback((nextTheme: ThemeMode) => {
+    setTheme(nextTheme)
+    void window.openEditroom?.setAppPrefs?.({ theme: nextTheme })
+  }, [])
+
   useEffect(() => {
     if (!window.openEditroom) return
     void window.openEditroom.getEngineStatus().then(setEngineStatus)
@@ -436,6 +472,14 @@ export const App: React.FC = () => {
       ) {
         pendingMcpUiRef.current.set('theme', patch.theme)
         setTheme(patch.theme)
+        void window.openEditroom?.setAppPrefs?.({ theme: patch.theme })
+      }
+      if (typeof patch.language === 'string') {
+        const normLang = normalizeLanguage(patch.language)
+        if (normLang) {
+          pendingMcpUiRef.current.set('language', normLang)
+          handleChangeLanguage(normLang, true)
+        }
       }
       if (patch.scope_mode === 'histogram' || patch.scope_mode === 'waveform' || patch.scope_mode === 'parade') {
         pendingMcpUiRef.current.set('scope_mode', patch.scope_mode)
@@ -476,7 +520,8 @@ export const App: React.FC = () => {
         patch.modal === 'mcp' ||
         patch.modal === 'magic' ||
         patch.modal === 'shortcuts' ||
-        patch.modal === 'health'
+        patch.modal === 'health' ||
+        patch.modal === 'settings'
       ) {
         pendingMcpUiRef.current.set('modal', patch.modal)
         setShowExport(patch.modal === 'export')
@@ -484,6 +529,7 @@ export const App: React.FC = () => {
         setShowMagicBar(patch.modal === 'magic')
         setShowShortcuts(patch.modal === 'shortcuts')
         setShowHealthModal(patch.modal === 'health')
+        setShowSettings(patch.modal === 'settings')
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
         showToast(patch.toast, 3600)
@@ -500,6 +546,28 @@ export const App: React.FC = () => {
     void window.openEditroom.getMagicConfig?.().then((cfg) => {
       if (cfg && typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
     })
+    void window.openEditroom.getAppPrefs?.().then((prefs) => {
+      if (!prefs) return
+      const savedLang = normalizeLanguage(prefs.language)
+      if (savedLang && !pendingMcpUiRef.current.has('language')) {
+        setLanguage(savedLang)
+        try {
+          window.localStorage.setItem(LANGUAGE_STORAGE_KEY, savedLang)
+        } catch {
+          // ignore
+        }
+      }
+      if (
+        !pendingMcpUiRef.current.has('theme') &&
+        (prefs.theme === 'dark' ||
+          prefs.theme === 'grey' ||
+          prefs.theme === 'amber' ||
+          prefs.theme === 'light' ||
+          prefs.theme === 'system')
+      ) {
+        setTheme(prefs.theme)
+      }
+    })
     return () => {
       offProj()
       offPlay()
@@ -507,7 +575,7 @@ export const App: React.FC = () => {
       offUi?.()
       offMeta?.()
     }
-  }, [paintPreviewAt, markDirty, showToast, selectSingleClip])
+  }, [paintPreviewAt, markDirty, showToast, selectSingleClip, handleChangeLanguage])
 
   // Mirror local desktop UI changes back to C++ McpEngine incrementally, never echoing stale MCP-driven frames.
   useEffect(() => {
@@ -521,9 +589,12 @@ export const App: React.FC = () => {
             ? 'shortcuts'
             : showHealthModal
               ? 'health'
-              : 'none'
+              : showSettings
+                ? 'settings'
+                : 'none'
     const currentUi: Record<string, unknown> = {
       theme,
+      language,
       tool,
       strip_mode: stripMode,
       snap: snapOn,
@@ -556,6 +627,7 @@ export const App: React.FC = () => {
     }
   }, [
     theme,
+    language,
     tool,
     stripMode,
     snapOn,
@@ -567,6 +639,7 @@ export const App: React.FC = () => {
     showMagicBar,
     showShortcuts,
     showHealthModal,
+    showSettings,
     scopeMode,
     selectedClipId,
     activeFolderId,
@@ -1594,21 +1667,22 @@ export const App: React.FC = () => {
       : new Set([clip.id])
     const countSuffix = activeSet.size > 1 ? ` (${activeSet.size})` : ''
 
+    const cleanCtx = (s: string): string => s.replace(/\s*\([^)]*\)\s*$/, '')
     const items: ContextMenuItem[] = [
       {
-        label: 'Split at Playhead',
+        label: cleanCtx(tr.ctxSplitAtPlayhead),
         shortcut: 'B',
         disabled: !canSplit,
         onSelect: () => mutateProject((prev) => splitProjectAt(prev, playheadRef.current, activeSet))
       },
       {
-        label: `Duplicate${countSuffix}`,
+        label: `${cleanCtx(tr.ctxDuplicate)}${countSuffix}`,
         shortcut: 'Ctrl+D',
         disabled: locked,
         onSelect: () => handleDuplicateClips(activeSet)
       },
       {
-        label: 'Detach Audio (Unlink)',
+        label: tr.ctxDetachAudio,
         disabled: locked || !clip.linkID,
         onSelect: () => {
           const link = clip.linkID
@@ -1622,24 +1696,24 @@ export const App: React.FC = () => {
       },
       { type: 'separator' },
       {
-        label: 'Copy Attributes',
+        label: cleanCtx(tr.ctxCopyAttributes),
         shortcut: 'Ctrl+Shift+C',
         onSelect: () => handleCopyAttributes(clip.id)
       },
       {
-        label: `Paste Attributes${countSuffix}`,
+        label: `${cleanCtx(tr.ctxPasteAttributes)}${countSuffix}`,
         shortcut: 'Ctrl+Shift+V',
         disabled: locked || !copiedAttrsRef.current,
         onSelect: () => handlePasteAttributes(activeSet)
       },
       {
-        label: 'Cut Silences (Jump Cut)',
+        label: tr.ctxCutSilences,
         disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio') || silenceCutBusy,
         onSelect: () => void handleRemoveSilences(clip.id)
       },
       { type: 'separator' },
       {
-        label: 'Reverse Playback',
+        label: tr.ctxToggleReverse,
         checked: Boolean(clip.reversed),
         disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio'),
         onSelect: () =>
@@ -1649,7 +1723,7 @@ export const App: React.FC = () => {
           }))
       },
       {
-        label: 'Freeze Frame',
+        label: tr.ctxInsertFreeze,
         checked: Boolean(clip.freeze),
         disabled: locked || clip.kind !== 'video',
         onSelect: () =>
@@ -1659,7 +1733,7 @@ export const App: React.FC = () => {
           }))
       },
       {
-        label: isMuted ? `Unmute${countSuffix}` : `Mute${countSuffix}`,
+        label: `${cleanCtx(tr.ctxToggleMute)}${countSuffix}`,
         shortcut: 'D',
         checked: isMuted,
         disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio'),
@@ -1667,7 +1741,7 @@ export const App: React.FC = () => {
       },
       { type: 'separator' },
       {
-        label: hasDissolve ? 'Clear Transition' : 'Add Dissolve Transition',
+        label: tr.ctxToggleDissolve,
         checked: hasDissolve,
         disabled: locked || !isVisual,
         onSelect: () =>
@@ -1682,14 +1756,14 @@ export const App: React.FC = () => {
       },
       { type: 'separator' },
       {
-        label: `Delete${countSuffix}`,
+        label: `${cleanCtx(tr.ctxDelete)}${countSuffix}`,
         shortcut: 'Del',
         danger: true,
         disabled: locked,
         onSelect: () => handleDeleteClips(activeSet, false)
       },
       {
-        label: `Ripple Delete${countSuffix}`,
+        label: `${cleanCtx(tr.ctxRippleDelete)}${countSuffix}`,
         shortcut: 'Shift+Del',
         danger: true,
         disabled: locked,
@@ -1706,7 +1780,8 @@ export const App: React.FC = () => {
     silenceCutBusy,
     handleToggleMuteClips,
     handleDeleteClips,
-    showToast
+    showToast,
+    tr
   ])
 
   const openMediaContextMenu = useCallback((asset: MediaAsset, clientX: number, clientY: number) => {
@@ -1817,6 +1892,11 @@ export const App: React.FC = () => {
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setShowMagicBar((v) => !v)
+        return
+      }
+      if (mod && (e.key === ',' || e.code === 'Comma')) {
+        e.preventDefault()
+        setShowSettings((v) => !v)
         return
       }
 
@@ -2072,15 +2152,15 @@ export const App: React.FC = () => {
           >
             +
           </button>
-          <button className="tool-btn" onClick={() => void handleOpenRoom()} title="Open .room project (Ctrl+O)">
-            Open
+          <button className="tool-btn" onClick={() => void handleOpenRoom()} title={`${tr.open} .room (Ctrl+O)`}>
+            {tr.open}
           </button>
-          <button className="tool-btn" onClick={() => void handleSaveRoom(false)} title="Save .room (Ctrl+S, Shift for Save As)">
-            Save
+          <button className="tool-btn" onClick={() => void handleSaveRoom(false)} title={`${tr.save} .room (Ctrl+S)`}>
+            {tr.save}
           </button>
           {projectPath && (
             <span className="autosave-indicator mono" title={projectPath}>
-              {activeDirty ? 'Auto-saving…' : lastSavedAt ? `Saved ${formatClock(lastSavedAt)}` : 'Synced'}
+              {activeDirty ? tr.autoSaving : lastSavedAt ? `${tr.savedAt} ${formatClock(lastSavedAt)}` : tr.synced}
             </span>
           )}
         </div>
@@ -2098,11 +2178,20 @@ export const App: React.FC = () => {
           className="pill-btn"
           onClick={() => {
             const order: ThemeMode[] = ['dark', 'grey', 'amber', 'light', 'system']
-            setTheme(order[(order.indexOf(theme) + 1) % order.length])
+            handleChangeTheme(order[(order.indexOf(theme) + 1) % order.length])
           }}
           title="Cycle 5 themes (dark / grey / amber / light / system)"
         >
-          Theme: {theme === 'system' ? `system (${resolvedTheme})` : theme}
+          {tr.themeLabel}:{' '}
+          {theme === 'dark'
+            ? tr.themeDark
+            : theme === 'grey'
+              ? tr.themeGrey
+              : theme === 'amber'
+                ? tr.themeAmber
+                : theme === 'light'
+                  ? tr.themeLight
+                  : `${tr.themeSystem} (${resolvedTheme})`}
         </button>
 
         <button
@@ -2122,7 +2211,7 @@ export const App: React.FC = () => {
           onClick={() => setShowHealthModal(true)}
           title="Run 7-point Project Health Check & one-click safe auto-fix"
         >
-          <span>Health</span>
+          <span>{tr.health}</span>
         </button>
 
         <button
@@ -2131,7 +2220,7 @@ export const App: React.FC = () => {
           title="Open Magic AI Command Bar with @mentions, Draft Diff & Swarm Cursors (Ctrl+K)"
         >
           <SparkIcon />
-          <span>Magic AI</span>
+          <span>{tr.magicAi}</span>
           <span className="mono" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
         </button>
 
@@ -2142,20 +2231,28 @@ export const App: React.FC = () => {
           title="Build an automatic beat-synced cut from library media (local STFT + 7-dim quality)"
         >
           <SparkIcon />
-          <span>{autoEditBusy ? 'Cutting...' : 'Auto Edit'}</span>
+          <span>{autoEditBusy ? tr.cutting : tr.autoEdit}</span>
+        </button>
+
+        <button
+          className={`tool-btn ${showSettings ? 'active' : ''}`}
+          onClick={() => setShowSettings((v) => !v)}
+          title={`${tr.settings} (Ctrl+,)`}
+        >
+          ⚙ {tr.settings}
         </button>
 
         <button
           className="tool-btn mono"
           style={{ padding: '0 7px' }}
           onClick={() => setShowShortcuts(true)}
-          title="Keyboard Shortcuts (?)"
+          title={`${tr.shortcuts} (?)`}
         >
           ?
         </button>
 
         <button className="pill-btn prominent" onClick={() => setShowExport(true)}>
-          Export
+          {tr.exportBtn}
         </button>
       </header>
 
@@ -2191,7 +2288,7 @@ export const App: React.FC = () => {
         >
           <div className="pane-header">
             <span className="section-label">
-              MEDIA{project.assets.length > 0 ? ` (${filteredAssets.length}/${project.assets.length})` : ''}
+              {tr.mediaHeader}{project.assets.length > 0 ? ` (${filteredAssets.length}/${project.assets.length})` : ''}
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <button
@@ -2199,21 +2296,21 @@ export const App: React.FC = () => {
                 onClick={() => void handleLoadSamples()}
                 title="Load built-in MiniMax H3 & H3-Image demo media"
               >
-                Demo
+                {tr.demo}
               </button>
               <button
                 className="tool-btn active"
                 onClick={() => void window.openEditroom?.openImportDialog().then(importFiles)}
-                title="Import local media (Ctrl+I)"
+                title={`${tr.importBtn} (Ctrl+I)`}
               >
-                + Import
+                {tr.importBtn}
               </button>
             </div>
           </div>
 
           <input
             className="search-box"
-            placeholder='Search media, tags, or "spoken words"...'
+            placeholder={tr.searchPlaceholder}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -2222,10 +2319,10 @@ export const App: React.FC = () => {
             <div className="media-filter-bar">
               {(
                 [
-                  ['all', 'All'],
-                  ['video', 'Video'],
-                  ['image', 'Image'],
-                  ['audio', 'Audio']
+                  ['all', tr.filterAll],
+                  ['video', tr.filterVideo],
+                  ['image', tr.filterImage],
+                  ['audio', tr.filterAudio]
                 ] as const
               ).map(([k, label]) => (
                 <button
@@ -2246,7 +2343,7 @@ export const App: React.FC = () => {
               className={`media-folder-pill ${activeFolderId === null ? 'active' : ''}`}
               onClick={() => setActiveFolderId(null)}
             >
-              All
+              {tr.allItems}
             </button>
             {folders.map((f) => {
               const count = normalizeFolderAssetIds(f).length
@@ -2276,7 +2373,7 @@ export const App: React.FC = () => {
               }}
               title="Create new media folder"
             >
-              + Folder
+              {tr.newFolder}
             </button>
             {hiddenSet.size > 0 && (
               <button
@@ -2285,7 +2382,7 @@ export const App: React.FC = () => {
                 onClick={() => setShowHiddenMedia((v) => !v)}
                 title="Show / hide hidden media items"
               >
-                Hidden ({hiddenSet.size})
+                {tr.hiddenItems} ({hiddenSet.size})
               </button>
             )}
           </div>
@@ -2332,19 +2429,17 @@ export const App: React.FC = () => {
               <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
                 {project.assets.length === 0 ? (
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
-                    <div>
-                      Drop video, audio, or images anywhere<br />or click <strong>+ Import</strong> (Ctrl+I)
-                    </div>
+                    <div>{tr.dropMediaHint}</div>
                     <button
                       className="pill-btn"
                       onClick={() => void handleLoadSamples()}
                       title="Load built-in MiniMax H3 & H3-Image sample media pack"
                     >
-                      + Load Demo Media
+                      {tr.loadDemoMedia}
                     </button>
                   </div>
                 ) : (
-                  'No matching media'
+                  tr.noMatchingMedia
                 )}
               </div>
             ) : (
@@ -2504,7 +2599,7 @@ export const App: React.FC = () => {
             {!selectedClip ? (
               <>
                 <div className="inspector-section" style={{ color: 'var(--text-dim)', lineHeight: 1.7 }}>
-                  <div className="section-label" style={{ marginBottom: 6 }}>SEQUENCE</div>
+                  <div className="section-label" style={{ marginBottom: 6 }}>{tr.sequence}</div>
                   <div className="mono" style={{ fontSize: 11 }}>Frame: {project.width} × {project.height}</div>
                   <div className="mono" style={{ fontSize: 11 }}>Rate: {project.fps} fps</div>
                   <div className="mono" style={{ fontSize: 11 }}>Clips: {project.clips.length}</div>
@@ -2513,6 +2608,7 @@ export const App: React.FC = () => {
                       Range: {(project.inPoint ?? 0).toFixed(2)}s – {(project.outPoint ?? totalDur).toFixed(2)}s
                     </div>
                   )}
+                  <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 6 }}>{tr.noClipHint}</div>
                 </div>
 
                 <InspectorCaptions
@@ -2536,7 +2632,7 @@ export const App: React.FC = () => {
                     onClick={() => setShowInspectorCaptions((v) => !v)}
                   >
                     <span className="section-label" style={{ color: 'inherit' }}>
-                      CAPTIONS {project.captions ? (project.captions.hidden ? '(Hidden)' : '(On)') : '(Off)'}
+                      {tr.captions} {project.captions ? (project.captions.hidden ? '(Hidden)' : '(On)') : '(Off)'}
                     </span>
                     <span className="mono" style={{ fontSize: 10 }}>{showInspectorCaptions ? '▾' : '▸'}</span>
                   </button>
@@ -2579,7 +2675,7 @@ export const App: React.FC = () => {
                         className="section-label"
                         style={{ marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
                       >
-                        <span>GRADE (GPU WGSL)</span>
+                        <span>{tr.gradeHeader}</span>
                         <div style={{ display: 'flex', gap: 4 }}>
                           <button
                             type="button"
@@ -2594,7 +2690,7 @@ export const App: React.FC = () => {
                             onClick={() => updateSelectedGrade({ off: !grade.off }, true)}
                             title="A/B Bypass color grade comparison"
                           >
-                            {grade.off ? 'A/B Off' : 'A/B'}
+                            {grade.off ? `${tr.abBypass} Off` : tr.abBypass}
                           </button>
                           <button
                             type="button"
@@ -2603,25 +2699,25 @@ export const App: React.FC = () => {
                             onClick={() => updateSelectedGrade(defaultColorGrade(), true)}
                             title="Reset color grade to neutral"
                           >
-                            Reset
+                            {tr.reset}
                           </button>
                         </div>
                       </div>
                       <div className="wheels-row">
                         <ColorWheel
-                          label="Shadows"
+                          label={tr.shadows}
                           value={grade.shadows}
                           onChange={(pt) => updateSelectedGrade({ shadows: pt })}
                           onCommit={commitLive}
                         />
                         <ColorWheel
-                          label="Midtones"
+                          label={tr.midtones}
                           value={grade.midtones}
                           onChange={(pt) => updateSelectedGrade({ midtones: pt })}
                           onCommit={commitLive}
                         />
                         <ColorWheel
-                          label="Highlights"
+                          label={tr.highlights}
                           value={grade.highlights}
                           onChange={(pt) => updateSelectedGrade({ highlights: pt })}
                           onCommit={commitLive}
@@ -2631,7 +2727,7 @@ export const App: React.FC = () => {
 
                     <div>
                       <div className="param-row">
-                        <span style={{ color: 'var(--text-dim)' }}>Exposure</span>
+                        <span style={{ color: 'var(--text-dim)' }}>{tr.exposure}</span>
                         <input
                           type="range"
                           min={-2}
@@ -2646,7 +2742,7 @@ export const App: React.FC = () => {
                         </span>
                       </div>
                       <div className="param-row">
-                        <span style={{ color: 'var(--text-dim)' }}>Contrast</span>
+                        <span style={{ color: 'var(--text-dim)' }}>{tr.contrast}</span>
                         <input
                           type="range"
                           min={-50}
@@ -2659,7 +2755,7 @@ export const App: React.FC = () => {
                         <span className="param-val mono">{grade.contrast}</span>
                       </div>
                       <div className="param-row">
-                        <span style={{ color: 'var(--text-dim)' }}>Saturate</span>
+                        <span style={{ color: 'var(--text-dim)' }}>{tr.saturate}</span>
                         <input
                           type="range"
                           min={-100}
@@ -2672,7 +2768,7 @@ export const App: React.FC = () => {
                         <span className="param-val mono">{grade.saturation}</span>
                       </div>
                       <div className="param-row">
-                        <span style={{ color: 'var(--text-dim)' }}>Temp</span>
+                        <span style={{ color: 'var(--text-dim)' }}>{tr.temp}</span>
                         <input
                           type="range"
                           min={-50}
@@ -2685,7 +2781,7 @@ export const App: React.FC = () => {
                         <span className="param-val mono">{grade.temperature}</span>
                       </div>
                       <div className="param-row">
-                        <span style={{ color: 'var(--text-dim)' }}>Tint</span>
+                        <span style={{ color: 'var(--text-dim)' }}>{tr.tint}</span>
                         <input
                           type="range"
                           min={-50}
@@ -2702,9 +2798,9 @@ export const App: React.FC = () => {
                 )}
 
                 <div>
-                  <div className="section-label" style={{ marginBottom: 8 }}>FADE &amp; TRANSITION</div>
+                  <div className="section-label" style={{ marginBottom: 8 }}>{tr.fadeAndTransition}</div>
                   <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Fade In</span>
+                    <span style={{ color: 'var(--text-dim)' }}>{tr.fadeIn}</span>
                     <input
                       type="range"
                       min={0}
@@ -2716,7 +2812,7 @@ export const App: React.FC = () => {
                     <span className="param-val mono">{selectedClip.fadeIn.toFixed(2)}s</span>
                   </div>
                   <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>Fade Out</span>
+                    <span style={{ color: 'var(--text-dim)' }}>{tr.fadeOut}</span>
                     <input
                       type="range"
                       min={0}
@@ -2729,7 +2825,7 @@ export const App: React.FC = () => {
                   </div>
                   {(selectedClip.kind === 'video' || selectedClip.kind === 'audio') && (
                     <div className="param-row">
-                      <span style={{ color: 'var(--text-dim)' }}>Volume</span>
+                      <span style={{ color: 'var(--text-dim)' }}>{tr.volume}</span>
                       <input
                         type="range"
                         min={-60}
@@ -2800,7 +2896,7 @@ export const App: React.FC = () => {
               }
               title="Split at playhead (B)"
             >
-              Split
+              {tr.split}
             </button>
             <button
               className="tool-btn"
@@ -2812,18 +2908,18 @@ export const App: React.FC = () => {
               }}
               title="Delete (Del / Shift+Del for Ripple)"
             >
-              Delete
+              {tr.deleteBtn}
             </button>
-            <button className="tool-btn" onClick={doUndo} title="Undo (Ctrl+Z)">Undo</button>
-            <button className="tool-btn" onClick={doRedo} title="Redo (Ctrl+Shift+Z)">Redo</button>
+            <button className="tool-btn" onClick={doUndo} title="Undo (Ctrl+Z)">{tr.undo}</button>
+            <button className="tool-btn" onClick={doRedo} title="Redo (Ctrl+Shift+Z)">{tr.redo}</button>
 
             <span className="tool-sep" />
 
             <button className="tool-btn" onClick={handleAddTitle} title="Add text title at playhead">
-              + Title
+              {tr.addTitle}
             </button>
             <button className="tool-btn" onClick={handleAddSolid} title="Add solid color clip at playhead">
-              + Solid
+              {tr.addSolid}
             </button>
             <button className="tool-btn mono" onClick={() => handleAddTrack('video')} title="Add new video track">
               + V
@@ -2832,7 +2928,7 @@ export const App: React.FC = () => {
               + A
             </button>
             <button className="tool-btn" onClick={handleCloseGaps} title="Close all empty gaps on unlocked tracks">
-              Close Gaps
+              {tr.closeGaps}
             </button>
             <button
               className="tool-btn"
@@ -2840,7 +2936,7 @@ export const App: React.FC = () => {
               onClick={() => void handleRemoveSilences(selectedClipId ?? undefined)}
               title="Detect & ripple-cut audio silences (-36dB, >=0.45s)"
             >
-              {silenceCutBusy ? 'Cutting…' : 'Cut Silences'}
+              {silenceCutBusy ? tr.cutting : tr.cutSilences}
             </button>
           </div>
 
@@ -2879,13 +2975,13 @@ export const App: React.FC = () => {
                 onClick={() => setFitSignal((v) => v + 1)}
                 title="Zoom to Fit full timeline (Z)"
               >
-                Fit
+                {tr.fit}
               </button>
             </div>
             <span className="tool-sep" />
-            <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={() => setStripMode((v) => !v)}>Strip</button>
-            <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={() => setSnapOn((v) => !v)} title="Toggle Snapping (S)">Snap</button>
-            <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={() => setStickyOn((v) => !v)} title="Toggle Sticky Edges (R)">Sticky</button>
+            <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={() => setStripMode((v) => !v)}>{tr.strip}</button>
+            <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={() => setSnapOn((v) => !v)} title="Toggle Snapping (S)">{tr.snap}</button>
+            <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={() => setStickyOn((v) => !v)} title="Toggle Sticky Edges (R)">{tr.sticky}</button>
           </div>
         </div>
 
@@ -3084,6 +3180,26 @@ export const App: React.FC = () => {
       )}
 
       {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+
+      {showSettings && (
+        <SettingsModal
+          language={language}
+          theme={theme}
+          resolvedTheme={resolvedTheme}
+          swarmEnabled={swarmEnabled}
+          mcpPort={mcpStatus?.port || 47920}
+          mcpToolCount={mcpStatus?.toolCount ?? 62}
+          onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
+          onChangeTheme={handleChangeTheme}
+          onToggleSwarm={(next) => {
+            setSwarmEnabled(next)
+            void window.openEditroom?.setMagicConfig?.({ swarmEnabled: next })
+          }}
+          onOpenMcp={() => setShowMcpModal(true)}
+          onOpenShortcuts={() => setShowShortcuts(true)}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
 
       {showHealthModal && (
         <HealthCheckModal

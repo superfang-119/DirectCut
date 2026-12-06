@@ -119,6 +119,7 @@ private:
     bool in_batch_ = false;
     nlohmann::json ui_state_ = {
         {"theme", "dark"},
+        {"language", "en"},
         {"tool", "select"},
         {"strip_mode", true},
         {"snap", true},

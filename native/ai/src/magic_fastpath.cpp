@@ -596,6 +596,31 @@ MagicFastPathPlan plan_magic_fast_path(
             return plan;
         }
     }
+    if (contains_any(low, {"language", "lang", "locale", "switch to", "set ui", "\xE8\xAF\xAD\xE8\xA8\x80", "\xE5\x88\x87\xE6\x8D\xA2"})) {
+        std::string lang;
+        if (contains_any(low, {"zh-cn", "chinese", "\xE4\xB8\xAD\xE6\x96\x87"})) lang = "zh-CN";
+        else if (contains_any(low, {"japanese", "\xE6\x97\xA5\xE6\x96\x87", "\xE6\x97\xA5\xE8\xAF\xAD", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"})) lang = "ja";
+        else if (contains_any(low, {"french", "fran\xC3\xA7" "ais", "francais", "\xE6\xB3\x95\xE6\x96\x87", "\xE6\xB3\x95\xE8\xAF\xAD"})) lang = "fr";
+        else if (contains_any(low, {"german", "deutsch", "\xE5\xBE\xB7\xE6\x96\x87", "\xE5\xBE\xB7\xE8\xAF\xAD"})) lang = "de";
+        else if (contains_any(low, {"korean", "\xE9\x9F\xA9\xE6\x96\x87", "\xE9\x9F\xA9\xE8\xAF\xAD", "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4"})) lang = "ko";
+        else if (contains_any(low, {"english", "\xE8\x8B\xB1\xE6\x96\x87", "\xE8\x8B\xB1\xE8\xAF\xAD"})) lang = "en";
+        if (!lang.empty()) {
+            plan.matched = true;
+            plan.route = "set_language";
+            plan.summary = "Switch language to " + lang;
+            plan.mutates_project = false;
+            plan.steps.push_back({"set_ui_state", {{"language", lang}}, "topbar", "Lang: " + lang});
+            return plan;
+        }
+    }
+    if (contains_any(low, {"open settings", "preferences", "\xE6\x89\x93\xE5\xBC\x80\xE8\xAE\xBE\xE7\xBD\xAE", "\xE5\x81\x8F\xE5\xA5\xBD\xE8\xAE\xBE\xE7\xBD\xAE"})) {
+        plan.matched = true;
+        plan.route = "open_settings";
+        plan.summary = "Open Settings dialog";
+        plan.mutates_project = false;
+        plan.steps.push_back({"set_ui_state", {{"modal", "settings"}}, "topbar", "Settings"});
+        return plan;
+    }
 
     return plan;
 }
@@ -660,6 +685,8 @@ nlohmann::json describe_swarm_event_for_tool(
         label = "Copy Attributes";
     } else if (tool_name == "project_health_check") {
         label = "Health Check";
+    } else if (tool_name == "set_ui_state" && args.is_object() && args.contains("language") && args["language"].is_string()) {
+        label = "Lang: " + args["language"].get<std::string>();
     } else if (tool_name == "set_ui_state" && args.is_object() && args.contains("theme") && args["theme"].is_string()) {
         label = "Theme: " + args["theme"].get<std::string>();
     }

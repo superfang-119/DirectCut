@@ -550,11 +550,12 @@ nlohmann::json McpEngine::tool_definitions() {
         {"action"}));
 
     arr.push_back(make_tool("set_ui_state", "Control desktop UI state",
-        "Controls the live OpenEditroom desktop workspace UI: clip selection, active tool, theme, strip/snap/sticky modes, media filter, active folder, hidden media visibility, search box, modals and status toast.",
+        "Controls the live OpenEditroom desktop workspace UI: clip selection, active tool, theme, interface language (en/zh-CN/ja/fr/de/ko), strip/snap/sticky modes, media filter, active folder, hidden media visibility, search box, modals and status toast.",
         {
             {"selected_clip_id", str_prop("Clip id to select in timeline & inspector, or \"none\" to clear selection.")},
             {"tool", {{"type", "string"}, {"enum", {"select", "blade"}}}},
             {"theme", {{"type", "string"}, {"enum", {"dark", "grey", "amber", "light", "system"}}}},
+            {"language", {{"type", "string"}, {"enum", {"en", "zh-CN", "ja", "fr", "de", "ko"}}}},
             {"strip_mode", bool_prop("Toggle minimal monochrome strip mode on timeline.")},
             {"snap", bool_prop("Toggle timeline magnetic snapping.")},
             {"sticky", bool_prop("Toggle Sticky Edges downstream ripple trim.")},
@@ -562,7 +563,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
             {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings"}}}},
             {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
         }));

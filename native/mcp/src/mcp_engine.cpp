@@ -2841,6 +2841,18 @@ nlohmann::json McpEngine::execute_tool_locked(
             }
             patch["theme"] = v;
         }
+        if (args.contains("language") && args["language"].is_string()) {
+            const std::string raw = to_lower(trim_str(args["language"].get<std::string>()));
+            std::string norm;
+            if (raw == "en" || raw == "en-us" || raw == "en-gb" || raw == "english") norm = "en";
+            else if (raw == "zh" || raw == "zh-cn" || raw == "zh_cn" || raw == "zh-hans" || raw == "cn" || raw == "chinese") norm = "zh-CN";
+            else if (raw == "ja" || raw == "ja-jp" || raw == "jp" || raw == "japanese") norm = "ja";
+            else if (raw == "fr" || raw == "fr-fr" || raw == "french") norm = "fr";
+            else if (raw == "de" || raw == "de-de" || raw == "german") norm = "de";
+            else if (raw == "ko" || raw == "ko-kr" || raw == "kr" || raw == "korean") norm = "ko";
+            else throw ToolError("language is en, zh-CN, ja, fr, de or ko.");
+            patch["language"] = norm;
+        }
         if (args.contains("strip_mode") && args["strip_mode"].is_boolean()) patch["strip_mode"] = args["strip_mode"].get<bool>();
         if (args.contains("snap") && args["snap"].is_boolean()) patch["snap"] = args["snap"].get<bool>();
         if (args.contains("sticky") && args["sticky"].is_boolean()) patch["sticky"] = args["sticky"].get<bool>();
@@ -2866,8 +2878,8 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         if (args.contains("modal") && args["modal"].is_string()) {
             const std::string v = to_lower(args["modal"].get<std::string>());
-            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" && v != "health") {
-                throw ToolError("modal is none, export, mcp, magic, shortcuts or health.");
+            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" && v != "health" && v != "settings") {
+                throw ToolError("modal is none, export, mcp, magic, shortcuts, health or settings.");
             }
             patch["modal"] = v;
         }

@@ -226,6 +226,11 @@ export interface MagicConfig {
   swarmEnabled: boolean
 }
 
+export interface AppPrefs {
+  language?: string
+  theme?: string
+}
+
 export interface DetectedLocalModels {
   ollama: string[]
   lmstudio: string[]
@@ -340,6 +345,8 @@ export interface OpenEditroomBridge {
 
   getMagicConfig: () => Promise<MagicConfig>
   setMagicConfig: (patch: Partial<MagicConfig>) => Promise<MagicConfig>
+  getAppPrefs: () => Promise<AppPrefs>
+  setAppPrefs: (patch: Partial<AppPrefs>) => Promise<AppPrefs>
   detectLocalModels: () => Promise<DetectedLocalModels>
   runMagic: (req: {
     prompt: string

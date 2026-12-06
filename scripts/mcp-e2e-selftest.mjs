@@ -617,6 +617,34 @@ async function runSuite(endpoint) {
       `ver=${wsSys?.version} tools=${wsSys?.tool_count} theme=${wsSys?.ui?.theme} scope=${wsSys?.ui?.scope_mode} modal=${wsHealth?.ui?.modal}`
     )
 
+    // 8b. 6-Language UI i18n (en / zh-CN / ja / fr / de / ko) & Settings Modal 0ms Burst Guard
+    const origLang = wsSys?.ui?.language || 'en'
+    const langSeq = ['zh-CN', 'ja', 'fr', 'de', 'ko', 'en']
+    let allLangsApplied = true
+    const seenLangs = []
+    for (const lg of langSeq) {
+      const r = await callTool('set_ui_state', { language: lg, modal: 'settings' })
+      const wsLg = (await callTool('get_workspace_state', {})).parsed
+      const actual = wsLg?.ui?.language
+      seenLangs.push(actual)
+      if (r.isError || actual !== lg || wsLg?.ui?.modal !== 'settings') {
+        allLangsApplied = false
+      }
+    }
+    await callTool('set_ui_state', { language: 'ja', modal: 'settings' })
+    const badLangRes = await callTool('set_ui_state', { language: 'es' })
+    await sleep(220)
+    const wsLangStable = (await callTool('get_workspace_state', {})).parsed
+    await callTool('set_ui_state', { language: origLang, modal: 'none' })
+    assertCheck(
+      'UI.6_languages_and_settings_modal',
+      allLangsApplied &&
+        badLangRes.isError &&
+        wsLangStable?.ui?.language === 'ja' &&
+        wsLangStable?.ui?.modal === 'settings',
+      `seq=${seenLangs.join(',')} stable=${wsLangStable?.ui?.language}/${wsLangStable?.ui?.modal}`
+    )
+
     // 9. Draft Sandbox Lifecycle & Export Guard
     const liveClipsBeforeDraft = (await callTool('get_project', {})).parsed?.clips?.length || 0
     const dOpen = await callTool('draft_session', { action: 'open' })

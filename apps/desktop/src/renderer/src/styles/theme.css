@@ -1888,3 +1888,127 @@ input[type='range'] {
 .media-card[draggable='true']:active {
   cursor: grabbing;
 }
+
+/* Settings Modal & 6-Language Selector */
+.settings-modal {
+  width: min(600px, calc(100vw - 48px));
+  max-height: 86vh;
+  overflow-y: auto;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-section {
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  border-radius: 9px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.settings-lang-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.settings-lang-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--stroke);
+  background: var(--field);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 110ms ease-out, background 110ms ease-out, transform 90ms ease-out;
+}
+
+.settings-lang-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--stroke));
+  background: var(--raised);
+}
+
+.settings-lang-card.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--raised));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent) inset;
+}
+
+.settings-lang-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.settings-lang-native {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-lang-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--well);
+  color: var(--text-dim);
+  border: 1px solid var(--hairline);
+}
+
+.settings-lang-card.active .settings-lang-badge {
+  background: color-mix(in srgb, var(--accent) 22%, var(--well));
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+.settings-lang-en {
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+
+.settings-theme-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.settings-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-links-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.settings-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}

@@ -25,6 +25,44 @@ import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeB
 let mainWin: BrowserWindow | null = null
 let mcpServer: DesktopMcpServer | null = null
 
+interface AppPrefs {
+  language?: string
+  theme?: string
+}
+
+function appPrefsPath(): string {
+  return join(app.getPath('userData'), 'app-settings.json')
+}
+
+function loadAppPrefs(): AppPrefs {
+  try {
+    const p = appPrefsPath()
+    if (!existsSync(p)) return {}
+    const parsed = JSON.parse(readFileSync(p, 'utf-8')) as Record<string, unknown>
+    const out: AppPrefs = {}
+    if (typeof parsed.language === 'string' && parsed.language.trim()) out.language = parsed.language.trim()
+    if (typeof parsed.theme === 'string' && parsed.theme.trim()) out.theme = parsed.theme.trim()
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveAppPrefs(patch: Partial<AppPrefs>): AppPrefs {
+  const next: AppPrefs = { ...loadAppPrefs() }
+  if (typeof patch.language === 'string' && patch.language.trim()) next.language = patch.language.trim()
+  if (typeof patch.theme === 'string' && patch.theme.trim()) next.theme = patch.theme.trim()
+  try {
+    const p = appPrefsPath()
+    const tmp = `${p}.${process.pid}.${Date.now()}.tmp`
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf-8')
+    renameSync(tmp, p)
+  } catch {
+    // ignore preference write failure in read-only environments
+  }
+  return next
+}
+
 function createWindow(): BrowserWindow {
   const mainWindow = new BrowserWindow({
     width: 1480,
@@ -696,6 +734,8 @@ app.whenReady().then(() => {
 
   ipcMain.handle('magic:get-config', () => loadMagicConfig())
   ipcMain.handle('magic:set-config', (_ev, patch: Partial<MagicConfig>) => saveMagicConfig(patch))
+  ipcMain.handle('settings:get-prefs', () => loadAppPrefs())
+  ipcMain.handle('settings:set-prefs', (_ev, patch: Partial<AppPrefs>) => saveAppPrefs(patch))
   ipcMain.handle('magic:detect-models', () => detectLocalModels())
   ipcMain.handle('magic:run', (_ev, req: MagicRunRequest) => runMagicPrompt(req, magicCallbacks))
   ipcMain.handle('magic:commit-draft', (_ev, token: string) => commitMagicDraft(token, magicCallbacks))
