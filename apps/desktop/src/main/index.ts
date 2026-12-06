@@ -8,7 +8,18 @@ import {
   locateCliBinary,
   type AgentClientId
 } from './agentConnect'
-import { DesktopMcpServer, type McpServerStatus } from './mcpServer'
+import { DesktopMcpServer, type McpServerStatus, type SwarmEvent } from './mcpServer'
+import {
+  commitMagicDraft,
+  detectLocalModels,
+  discardMagicDraft,
+  loadMagicConfig,
+  runMagicPrompt,
+  saveMagicConfig,
+  type MagicConfig,
+  type MagicDispatchCallbacks,
+  type MagicRunRequest
+} from './magicOrchestrator'
 import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeBridge'
 
 let mainWin: BrowserWindow | null = null
@@ -324,6 +335,41 @@ app.whenReady().then(() => {
     }
   })
 
+  const magicCallbacks: MagicDispatchCallbacks = {
+    onProjectMutated: (updatedRoomJson: string) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:project-updated', updatedRoomJson)
+      }
+    },
+    onPlaybackChanged: (action: string, time: number) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:playback', { action, time })
+      }
+    },
+    onUiStatePatched: (patch: Record<string, unknown>) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:ui-patched', patch)
+      }
+    },
+    onProjectMetaChanged: (title: string, filePath: string) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:project-meta', { title, filePath })
+      }
+    },
+    onSwarmEvent: (ev: SwarmEvent) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:swarm-event', ev)
+      }
+    }
+  }
+
+  ipcMain.handle('magic:get-config', () => loadMagicConfig())
+  ipcMain.handle('magic:set-config', (_ev, patch: Partial<MagicConfig>) => saveMagicConfig(patch))
+  ipcMain.handle('magic:detect-models', () => detectLocalModels())
+  ipcMain.handle('magic:run', (_ev, req: MagicRunRequest) => runMagicPrompt(req, magicCallbacks))
+  ipcMain.handle('magic:commit-draft', (_ev, token: string) => commitMagicDraft(token, magicCallbacks))
+  ipcMain.handle('magic:discard-draft', (_ev, token: string) => discardMagicDraft(token))
+
   mainWin = createWindow()
   mainWin.on('closed', () => {
     mainWin = null
@@ -345,31 +391,16 @@ app.whenReady().then(() => {
     }
   }
   mcpServer = new DesktopMcpServer(
-    (updatedRoomJson: string) => {
-      if (mainWin && !mainWin.isDestroyed()) {
-        mainWin.webContents.send('mcp:project-updated', updatedRoomJson)
-      }
-    },
-    (action: string, time: number) => {
-      if (mainWin && !mainWin.isDestroyed()) {
-        mainWin.webContents.send('mcp:playback', { action, time })
-      }
-    },
+    magicCallbacks.onProjectMutated,
+    magicCallbacks.onPlaybackChanged,
     (status: McpServerStatus) => {
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.webContents.send('mcp:status-changed', status)
       }
     },
-    (patch: Record<string, unknown>) => {
-      if (mainWin && !mainWin.isDestroyed()) {
-        mainWin.webContents.send('mcp:ui-patched', patch)
-      }
-    },
-    (title: string, filePath: string) => {
-      if (mainWin && !mainWin.isDestroyed()) {
-        mainWin.webContents.send('mcp:project-meta', { title, filePath })
-      }
-    }
+    magicCallbacks.onUiStatePatched,
+    magicCallbacks.onProjectMetaChanged,
+    magicCallbacks.onSwarmEvent
   )
   mcpServer.start()
 

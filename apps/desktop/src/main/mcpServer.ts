@@ -18,6 +18,19 @@ export interface McpActivityLog {
   ok: boolean
 }
 
+export type SwarmZone = 'media' | 'preview' | 'inspector' | 'timeline' | 'topbar'
+
+export interface SwarmEvent {
+  id: string
+  timestamp: number
+  agent: string
+  tool: string
+  zone: SwarmZone
+  icon: string
+  label: string
+  draft?: boolean
+}
+
 export interface McpServerStatus {
   enabled: boolean
   running: boolean
@@ -78,7 +91,8 @@ export class DesktopMcpServer {
     private readonly onPlaybackChanged: (action: string, time: number) => void,
     private readonly onStatusChanged: (status: McpServerStatus) => void,
     private readonly onUiStatePatched?: (patch: Record<string, unknown>) => void,
-    private readonly onProjectMetaChanged?: (title: string, filePath: string) => void
+    private readonly onProjectMetaChanged?: (title: string, filePath: string) => void,
+    private readonly onSwarmEvent?: (ev: SwarmEvent) => void
   ) {}
 
   start(preferredPort = DesktopMcpServer.DEFAULT_PORT): void {
@@ -289,6 +303,24 @@ export class DesktopMcpServer {
     }
     if (result.playbackChanged) {
       this.onPlaybackChanged(result.playbackAction, result.playbackTime)
+    }
+    if (result.swarmEventJson && this.onSwarmEvent) {
+      try {
+        const parsedSwarm = JSON.parse(result.swarmEventJson) as Partial<SwarmEvent>
+        const zone = (parsedSwarm.zone || 'timeline') as SwarmZone
+        this.onSwarmEvent({
+          id: randomUUID(),
+          timestamp: Date.now(),
+          agent: parsedSwarm.agent || clientName,
+          tool: parsedSwarm.tool || '',
+          zone,
+          icon: parsedSwarm.icon || 'edit',
+          label: parsedSwarm.label || parsedSwarm.tool || 'Edit',
+          draft: Boolean(parsedSwarm.draft)
+        })
+      } catch {
+        // ignore invalid swarm payload
+      }
     }
 
     this.emitStatus()

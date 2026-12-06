@@ -81,7 +81,21 @@ const api = {
     const fn = (_ev: Electron.IpcRendererEvent, meta: { title: string; filePath: string }): void => cb(meta)
     ipcRenderer.on('mcp:project-meta', fn)
     return () => ipcRenderer.removeListener('mcp:project-meta', fn)
-  }
+  },
+  onSwarmEvent: (cb: (ev: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, ev: unknown): void => cb(ev)
+    ipcRenderer.on('mcp:swarm-event', fn)
+    return () => ipcRenderer.removeListener('mcp:swarm-event', fn)
+  },
+
+  // Phase 4: Magic AI Orchestrator & Draft Sandbox
+  getMagicConfig: () => ipcRenderer.invoke('magic:get-config'),
+  setMagicConfig: (patch: Record<string, unknown>) => ipcRenderer.invoke('magic:set-config', patch),
+  detectLocalModels: () => ipcRenderer.invoke('magic:detect-models'),
+  runMagic: (req: { prompt: string; playhead: number; selectedClipId?: string; previewInDraft?: boolean }) =>
+    ipcRenderer.invoke('magic:run', req),
+  commitMagicDraft: (token: string) => ipcRenderer.invoke('magic:commit-draft', token),
+  discardMagicDraft: (token: string) => ipcRenderer.invoke('magic:discard-draft', token)
 }
 
 contextBridge.exposeInMainWorld('openEditroom', api)

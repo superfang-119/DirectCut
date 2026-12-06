@@ -127,6 +127,68 @@ export interface WaveformResult {
   waveformRate: number
 }
 
+export type SwarmZone = 'media' | 'preview' | 'inspector' | 'timeline' | 'topbar'
+
+export interface SwarmEvent {
+  id: string
+  timestamp: number
+  agent: string
+  tool: string
+  zone: SwarmZone
+  icon: string
+  label: string
+  draft?: boolean
+}
+
+export type MagicProviderKind = 'auto' | 'fastpath' | 'ollama' | 'lmstudio' | 'openai'
+
+export interface MagicConfig {
+  provider: MagicProviderKind
+  baseUrl: string
+  apiKey: string
+  model: string
+  previewInDraft: boolean
+  swarmEnabled: boolean
+}
+
+export interface DetectedLocalModels {
+  ollama: string[]
+  lmstudio: string[]
+  recommended?: {
+    provider: 'ollama' | 'lmstudio'
+    baseUrl: string
+    model: string
+  }
+}
+
+export interface MagicDraftDiff {
+  added: Array<Record<string, unknown>>
+  modified: Array<Record<string, unknown>>
+  removed: Array<Record<string, unknown>>
+  summary?: string
+  [key: string]: unknown
+}
+
+export interface MagicStepOutput {
+  tool: string
+  label: string
+  ok: boolean
+  text: string
+}
+
+export interface MagicRunResult {
+  ok: boolean
+  mode: 'fastpath' | 'llm' | 'none'
+  route?: string
+  reply: string
+  needsConfig?: boolean
+  appliedImmediately?: boolean
+  draftToken?: string
+  diff?: MagicDraftDiff
+  stepOutputs?: MagicStepOutput[]
+  resolvedMentions?: Record<string, unknown>
+}
+
 export interface OpenEditroomBridge {
   getEngineStatus: () => Promise<EngineStatus>
   openImportDialog: () => Promise<string[]>
@@ -179,6 +241,19 @@ export interface OpenEditroomBridge {
   onMcpStatusChanged: (cb: (status: McpServerStatus) => void) => () => void
   onMcpUiPatched: (cb: (patch: Record<string, unknown>) => void) => () => void
   onMcpProjectMeta: (cb: (meta: { title: string; filePath: string }) => void) => () => void
+  onSwarmEvent: (cb: (ev: SwarmEvent) => void) => () => void
+
+  getMagicConfig: () => Promise<MagicConfig>
+  setMagicConfig: (patch: Partial<MagicConfig>) => Promise<MagicConfig>
+  detectLocalModels: () => Promise<DetectedLocalModels>
+  runMagic: (req: {
+    prompt: string
+    playhead: number
+    selectedClipId?: string
+    previewInDraft?: boolean
+  }) => Promise<MagicRunResult>
+  commitMagicDraft: (token: string) => Promise<{ ok: boolean; roomJson?: string }>
+  discardMagicDraft: (token: string) => Promise<boolean>
 }
 
 declare global {

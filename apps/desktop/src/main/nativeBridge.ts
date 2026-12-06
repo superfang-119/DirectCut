@@ -77,6 +77,12 @@ export interface NativeMcpDispatchResult {
   projectMetaChanged?: boolean
   projectTitle?: string
   projectFilePath?: string
+  swarmEventJson?: string
+}
+
+export interface NativeCommitDraftResult {
+  ok: boolean
+  updatedRoomJson?: string
 }
 
 export interface NativeAutoEditResult {
@@ -115,6 +121,12 @@ interface CoreAddonModule {
   analyzeMedia: (filePath: string, kind: string) => string
   autoEdit: () => NativeAutoEditResult
   searchMedia: (shows: string, said: string) => string
+  planMagicFastPath?: (prompt: string, playheadSec: number, selectedClipId: string) => string
+  openDraft?: () => string
+  computeDraftDiff?: (token: string) => string
+  commitDraft?: (token: string) => NativeCommitDraftResult
+  discardDraft?: (token: string) => boolean
+  describeSwarmEvent?: (clientName: string, toolName: string, argsJson: string) => string
 }
 
 let loadedAddon: CoreAddonModule | null = null
