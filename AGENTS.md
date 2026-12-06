@@ -10,7 +10,7 @@
 2. **前端类型检查与构建**（改动 `apps/desktop/` 时必跑）：
    - 运行 `pnpm typecheck && pnpm build` 零错误通过。
 3. **真实 HTTP MCP 接口端到端自测（每次功能开发完毕强制必跑！）**：
-   - 常规功能变动：运行 **`pnpm test:mcp`**（自动拉起隔离的最新版 Electron 实例，经真实 Streamable HTTP JSON-RPC 2.0 端点校验 57 MCP 工具——含 `organize_media`、`theme:"system"`、`captionFixes` 与 `trim_clip(ripple)`——以及 0ms 高频同步竞态、静图非零时间渲染、64-bin 示波器 PMF 算法、绿幕/调色/标题/字幕/闪避响度、Draft 沙箱、原子回滚、FCPXML/WAV 导出与 DNS Rebinding 安全门禁，结束后自动销毁临时测试进程）。
+   - 常规功能变动：运行 **`pnpm test:mcp`**（自动拉起隔离的最新版 Electron 实例，经真实 Streamable HTTP JSON-RPC 2.0 端点校验 **62 MCP 工具**——含 `organize_media`、`theme:"system"`、`captionFixes`、`trim_clip(ripple)` 及 `v1.1.0` 五大引擎 `remove_silences`、`get_scopes`、`import_export_captions`、`copy_attributes`、`project_health_check`——以及 0ms 高频同步竞态、静图非零时间渲染、三合一示波器与 64-bin PMF 算法、绿幕/调色/标题/字幕/闪避响度、Draft 沙箱、原子回滚、FCPXML/WAV 导出与 DNS Rebinding 安全门禁，结束后自动销毁临时测试进程）。
    - 涉及视频编码/渲染管线/导出格式变更：运行 **`pnpm test:mcp:full`**（额外验证 `h264_nvenc` MP4 与 `9:16` 竖屏 Reframe 安全区自动换行导出），并对关键 `get_frame` / 导出抽帧进行目视核验。
 
 ## 2. 100% AI 可控与回归沉淀原则

@@ -8,20 +8,24 @@ import {
 
 interface InspectorCaptionsProps {
   project: Project
+  projectName?: string
   playheadRef: React.MutableRefObject<number>
   onMutateProject: (fn: (prev: Project) => Project) => void
   onLiveProject: (fn: (prev: Project) => Project) => void
   onCommit: () => void
   onSeek?: (timeSec: number) => void
+  onToast?: (msg: string) => void
 }
 
 export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   project,
+  projectName = 'Captions',
   playheadRef,
   onMutateProject,
   onLiveProject,
   onCommit,
-  onSeek
+  onSeek,
+  onToast
 }) => {
   const [overrideTimeStr, setOverrideTimeStr] = useState('0.00')
   const [overrideText, setOverrideText] = useState('')
@@ -116,16 +120,66 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
     })
   }
 
+  const handleImportSubtitles = async (): Promise<void> => {
+    if (!window.openEditroom?.importCaptionsDialog) return
+    const roomJson = JSON.stringify({ version: 1, project })
+    const res = await window.openEditroom.importCaptionsDialog(roomJson, true)
+    if (!res?.ok) {
+      if (res?.error && res.error !== 'Canceled') onToast?.(`Import captions failed: ${res.error}`)
+      return
+    }
+    if (res.roomJson) {
+      try {
+        const parsed = JSON.parse(res.roomJson) as { project?: Project }
+        const nextProj = (parsed.project ?? parsed) as Project
+        onMutateProject(() => nextProj)
+        onToast?.(`Imported ${res.cueCount ?? 0} ${String(res.format || 'srt').toUpperCase()} captions`)
+      } catch {
+        onToast?.('Failed to parse imported captions')
+      }
+    }
+  }
+
+  const handleExportSubtitles = async (format: 'srt' | 'vtt'): Promise<void> => {
+    if (!window.openEditroom?.exportCaptionsDialog) return
+    const roomJson = JSON.stringify({ version: 1, project })
+    const baseName = projectName.replace(/\.(room|cutplay)$/i, '') || 'OpenEditroom_Captions'
+    const res = await window.openEditroom.exportCaptionsDialog(roomJson, format, baseName)
+    if (res?.ok) {
+      onToast?.(`Exported ${res.cueCount ?? 0} cues to ${format.toUpperCase()}`)
+    } else if (res?.error && res.error !== 'Canceled') {
+      onToast?.(`Export captions failed: ${res.error}`)
+    }
+  }
+
   return (
     <div className="inspector-section">
       <div className="section-label" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <span>CAPTIONS</span>
-        <div style={{ display: 'flex', gap: 4 }}>
+        <div style={{ display: 'flex', gap: 3 }}>
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ height: 18, fontSize: 10, padding: '0 5px' }}
+            onClick={() => void handleImportSubtitles()}
+            title="Import .srt or .vtt subtitle file"
+          >
+            Import
+          </button>
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ height: 18, fontSize: 10, padding: '0 5px' }}
+            onClick={() => void handleExportSubtitles('srt')}
+            title="Export captions to .srt"
+          >
+            Export
+          </button>
           {captions && (
             <button
               type="button"
               className="tool-btn"
-              style={{ height: 18, fontSize: 10, padding: '0 6px' }}
+              style={{ height: 18, fontSize: 10, padding: '0 5px' }}
               onClick={() =>
                 onMutateProject((prev) => ({
                   ...prev,
@@ -141,10 +195,10 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
           <button
             type="button"
             className={`tool-btn ${captions && !captions.hidden ? 'active' : ''}`}
-            style={{ height: 18, fontSize: 10, padding: '0 6px' }}
+            style={{ height: 18, fontSize: 10, padding: '0 5px' }}
             onClick={ensureEnabled}
           >
-            {!captions ? '+ Enable' : captions.hidden ? 'Hidden' : 'Visible'}
+            {!captions ? '+ On' : captions.hidden ? 'Hidden' : 'On'}
           </button>
         </div>
       </div>

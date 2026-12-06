@@ -43,7 +43,7 @@ function computeDimensions(project: Project, shape: ExportShape, heightPreset: n
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, onClose }) => {
-  const [format, setFormat] = useState<'mp4' | 'wav' | 'fcpxml'>('mp4')
+  const [format, setFormat] = useState<'mp4' | 'wav' | 'fcpxml' | 'srt' | 'vtt'>('mp4')
   const [codec, setCodec] = useState<'h264' | 'hevc'>('h264')
   const [shape, setShape] = useState<ExportShape>('original')
   const [heightIdx, setHeightIdx] = useState(0)
@@ -70,6 +70,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
         const res = await window.openEditroom.exportFcpxml(roomJson, baseName, baseName)
         if (res.ok) {
           setStatusMsg(`Exported FCPXML 1.10 to ${res.outputPath}`)
+        } else {
+          setStatusMsg(res.error === 'Canceled' ? 'Export canceled' : `Export failed: ${res.error}`)
+        }
+        return
+      }
+
+      if (format === 'srt' || format === 'vtt') {
+        setStatusMsg(`Generating ${format.toUpperCase()} subtitles (applying caption fixes)...`)
+        const res = await window.openEditroom.exportCaptionsDialog(roomJson, format, baseName)
+        if (res.ok) {
+          setStatusMsg(`Exported ${res.cueCount ?? 0} ${format.toUpperCase()} cues to ${res.outputPath}`)
         } else {
           setStatusMsg(res.error === 'Canceled' ? 'Export canceled' : `Export failed: ${res.error}`)
         }
@@ -151,11 +162,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
             className="search-box"
             style={{ margin: 0 }}
             value={format}
-            onChange={(e) => setFormat(e.target.value as 'mp4' | 'wav' | 'fcpxml')}
+            onChange={(e) => setFormat(e.target.value as 'mp4' | 'wav' | 'fcpxml' | 'srt' | 'vtt')}
           >
             <option value="mp4">MP4 Video (NVENC / QSV / AMF + AAC)</option>
             <option value="wav">WAV Audio (48kHz 24-bit Stereo PCM)</option>
             <option value="fcpxml">FCPXML 1.10 (Final Cut Pro / DaVinci Resolve)</option>
+            <option value="srt">SRT Subtitles (.srt)</option>
+            <option value="vtt">WebVTT Subtitles (.vtt)</option>
           </select>
         </div>
 
@@ -230,7 +243,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
           </>
         )}
 
-        {format !== 'fcpxml' && (
+        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && (
           <div className="param-row" style={{ gridTemplateColumns: '104px 1fr' }}>
             <span style={{ color: 'var(--text-dim)' }}>Loudness</span>
             <select
@@ -248,7 +261,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
           </div>
         )}
 
-        {format !== 'fcpxml' && hasRange && (
+        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && hasRange && (
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
             <input type="checkbox" checked={rangeOnly} onChange={(e) => setRangeOnly(e.target.checked)} />
             <span>Export In / Out range only</span>
@@ -277,7 +290,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
             Close
           </button>
           <button className="pill-btn prominent" onClick={handleExport} disabled={exporting}>
-            {exporting ? 'Exporting…' : format === 'fcpxml' ? 'Export FCPXML…' : 'Export…'}
+            {exporting
+              ? 'Exporting…'
+              : format === 'fcpxml'
+                ? 'Export FCPXML…'
+                : format === 'srt'
+                  ? 'Export SRT…'
+                  : format === 'vtt'
+                    ? 'Export VTT…'
+                    : 'Export…'}
           </button>
         </div>
       </div>

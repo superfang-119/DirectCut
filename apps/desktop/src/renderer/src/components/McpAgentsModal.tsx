@@ -103,7 +103,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, onStatus
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>AI Agents &amp; MCP Platform</div>
             <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
-              Local loopback-only Streamable HTTP server with {status?.toolCount ?? 57} full-software control tools
+              Local loopback-only Streamable HTTP server with {status?.toolCount ?? 62} full-software control tools
             </div>
           </div>
           <button className="tool-btn" onClick={onClose}>

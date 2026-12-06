@@ -122,6 +122,81 @@ export interface MediaSearchResponse {
   note?: string
 }
 
+export interface SilenceSegment {
+  start: number
+  end: number
+  duration: number
+  avg_db: number
+}
+
+export interface SilenceCutReport {
+  dry_run?: boolean
+  threshold_db?: number
+  min_silence_sec?: number
+  padding_sec?: number
+  clips_processed?: number
+  segments_removed?: number
+  removed_seconds?: number
+  silences?: SilenceSegment[]
+}
+
+export interface RemoveSilencesResponse {
+  ok: boolean
+  error?: string
+  roomJson?: string
+  report?: SilenceCutReport
+}
+
+export interface CaptionsImportResponse {
+  ok: boolean
+  error?: string
+  roomJson?: string
+  cueCount?: number
+  format?: string
+  path?: string
+}
+
+export interface CaptionsExportResponse {
+  ok: boolean
+  error?: string
+  outputPath?: string
+  cueCount?: number
+  format?: string
+}
+
+export interface HealthIssue {
+  id: string
+  code: string
+  severity: 'error' | 'warning' | 'info'
+  message: string
+  targets?: string[]
+  auto_fixable: boolean
+  fix_action?: string
+}
+
+export interface HealthCheckReport {
+  score: number
+  summary: {
+    errors: number
+    warnings: number
+    info: number
+    auto_fixable: number
+  }
+  issues: HealthIssue[]
+  fixed_actions?: string[]
+  loudness?: {
+    integrated_lufs?: number
+    true_peak_dbtp?: number
+  }
+}
+
+export interface HealthCheckResponse {
+  ok: boolean
+  error?: string
+  report?: HealthCheckReport
+  roomJson?: string
+}
+
 export interface WaveformResult {
   waveformRms: Float32Array
   waveformRate: number
@@ -236,6 +311,25 @@ export interface OpenEditroomBridge {
   analyzeMedia: (filePath: string, kind: string) => Promise<MediaAnalysisSummary>
   autoEdit: () => Promise<AutoEditResponse>
   searchMedia: (shows: string, said: string) => Promise<MediaSearchResponse>
+  removeSilences: (opts: {
+    clipId?: string
+    track?: string
+    thresholdDb?: number
+    minSilenceSec?: number
+    paddingSec?: number
+    dryRun?: boolean
+  }) => Promise<RemoveSilencesResponse>
+  importCaptionsDialog: (roomJson: string, replace?: boolean) => Promise<CaptionsImportResponse>
+  exportCaptionsDialog: (roomJson: string, format: 'srt' | 'vtt', suggestedName: string) => Promise<CaptionsExportResponse>
+  runProjectHealthCheck: (
+    roomJson: string,
+    opts?: {
+      auto_fix?: boolean
+      fix_codes?: string[]
+      prune_unused_media?: boolean
+      check_loudness?: boolean
+    }
+  ) => Promise<HealthCheckResponse>
 
   onMcpProjectUpdated: (cb: (roomJson: string) => void) => () => void
   onMcpPlayback: (cb: (payload: { action: string; time: number }) => void) => () => void

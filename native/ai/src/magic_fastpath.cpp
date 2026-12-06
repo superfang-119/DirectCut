@@ -305,7 +305,27 @@ MagicFastPathPlan plan_magic_fast_path(
         return plan;
     }
 
-    // 4. Close timeline gaps
+    // 4. Close timeline gaps / Silence jump-cut / Project Health Check
+    if (contains_any(low, {"remove silence", "cut silence", "jump cut", "silence cut", "\xE5\x8E\xBB\xE9\x9D\x99\xE9\x9F\xB3", "\xE5\x8E\xBB\xE6\x8E\x89\xE9\x9D\x99\xE9\x9F\xB3", "\xE5\x88\x87\xE6\xB0\x94\xE5\x8F\xA3", "\xE5\x88\xA0\xE5\x81\x9C\xE9\xA1\xBF", "\xE5\x88\xA0\xE9\x99\xA4\xE5\x81\x9C\xE9\xA1\xBF", "\xE9\x9D\x99\xE9\x9F\xB3\xE8\xB7\xB3\xE5\x89\xAA"})) {
+        plan.matched = true;
+        plan.route = "remove_silences";
+        plan.summary = "Detect & ripple-cut silent pauses";
+        plan.mutates_project = true;
+        nlohmann::json sa = {{"threshold_db", -36.0}, {"min_silence_sec", 0.45}, {"padding_sec", 0.08}};
+        if (!rc.mentioned_clip_ids.empty()) sa["clip_id"] = rc.mentioned_clip_ids[0];
+        else if (!rc.target_track.empty()) sa["track"] = rc.target_track;
+        plan.steps.push_back({"remove_silences", sa, "timeline", "Cut Silences"});
+        return plan;
+    }
+    if (contains_any(low, {"health check", "project health", "audit project", "\xE5\xB7\xA5\xE7\xA8\x8B\xE4\xBD\x93\xE6\xA3\x80", "\xE9\xA1\xB9\xE7\x9B\xAE\xE4\xBD\x93\xE6\xA3\x80", "\xE4\xBD\x93\xE6\xA3\x80", "\xE5\x81\xA5\xE5\xBA\xB7\xE6\xA3\x80\xE6\x9F\xA5"})) {
+        const bool do_fix = contains_any(low, {"fix", "\xE4\xBF\xAE\xE5\xA4\x8D", "\xE4\xB8\x80\xE9\x94\xAE\xE4\xBF\xAE"});
+        plan.matched = true;
+        plan.route = "project_health_check";
+        plan.summary = do_fix ? "Run project health check & safe auto-fix" : "Run 7-category project health check";
+        plan.mutates_project = do_fix;
+        plan.steps.push_back({"project_health_check", {{"auto_fix", do_fix}}, "topbar", do_fix ? "Health Check & Fix" : "Project Health Check"});
+        return plan;
+    }
     if (contains_any(low, {"close gap", "remove gap", "delete gap", "\xE5\x8E\xBB\xE9\xBB\x91\xE5\x9C\xBA", "\xE5\x8E\xBB\xE6\x8E\x89\xE9\xBB\x91\xE5\x9C\xBA", "\xE6\xB6\x88\xE9\x99\xA4\xE7\xA9\xBA\xE9\x9A\x99", "\xE5\x88\xA0\xE9\x99\xA4\xE7\xA9\xBA\xE9\x9A\x99", "\xE5\x8E\xBB\xE7\xA9\xBA\xE9\x9A\x99"})) {
         plan.matched = true;
         plan.route = "close_gaps";
@@ -597,16 +617,17 @@ nlohmann::json describe_swarm_event_for_tool(
         icon = "media";
     } else if (tool_name == "set_grade" || tool_name == "set_effects" || tool_name == "set_transform" ||
                tool_name == "set_audio" || tool_name == "set_speed" || tool_name == "set_speed_ramp" ||
-               tool_name == "get_histogram" || tool_name == "set_title_style" || tool_name == "set_solid_color") {
+               tool_name == "get_histogram" || tool_name == "get_scopes" || tool_name == "copy_attributes" ||
+               tool_name == "set_title_style" || tool_name == "set_solid_color") {
         zone = "inspector";
         icon = "grade";
     } else if (tool_name == "get_frame" || tool_name == "playback" || tool_name == "measure_loudness" ||
-               tool_name == "set_captions" || tool_name == "add_title") {
+               tool_name == "set_captions" || tool_name == "import_export_captions" || tool_name == "add_title") {
         zone = "preview";
         icon = "preview";
     } else if (tool_name == "export" || tool_name == "export_status" || tool_name == "save_project" ||
                tool_name == "open_project" || tool_name == "new_project" || tool_name == "auto_edit" ||
-               tool_name == "set_ui_state" || tool_name == "get_workspace_state") {
+               tool_name == "set_ui_state" || tool_name == "get_workspace_state" || tool_name == "project_health_check") {
         zone = "topbar";
         icon = "topbar";
     }
@@ -629,6 +650,16 @@ nlohmann::json describe_swarm_event_for_tool(
         label = "Load Demo Media";
     } else if (tool_name == "close_gaps") {
         label = "Close Gaps";
+    } else if (tool_name == "remove_silences") {
+        label = "Cut Silences";
+    } else if (tool_name == "get_scopes") {
+        label = "Video Scopes";
+    } else if (tool_name == "import_export_captions") {
+        label = "Captions SRT/VTT";
+    } else if (tool_name == "copy_attributes") {
+        label = "Copy Attributes";
+    } else if (tool_name == "project_health_check") {
+        label = "Health Check";
     } else if (tool_name == "set_ui_state" && args.is_object() && args.contains("theme") && args["theme"].is_string()) {
         label = "Theme: " + args["theme"].get<std::string>();
     }

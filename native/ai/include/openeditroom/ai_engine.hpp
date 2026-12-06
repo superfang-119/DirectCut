@@ -227,4 +227,52 @@ std::optional<SceneTags> get_or_create_scene_tags(
 );
 void store_scene_tags_cache(const std::string& file_path, const SceneTags& tags);
 
+// ============================================================================
+// 5. Pure Local C++20 Silence / Breath Detection & Ripple Jump-Cutter (v1.1.0)
+// ============================================================================
+
+struct SilenceSpan {
+    double start = 0.0;
+    double end = 0.0;
+    double duration = 0.0;
+    double avg_db = -96.0;
+};
+
+struct SilenceCutOptions {
+    std::string clip_id;
+    std::string track_id;
+    double threshold_db = -36.0;
+    double min_silence_sec = 0.45;
+    double padding_sec = 0.08;
+    bool dry_run = false;
+};
+
+struct SilenceCutReport {
+    bool dry_run = false;
+    double threshold_db = -36.0;
+    double min_silence_sec = 0.45;
+    double padding_sec = 0.08;
+    int clips_processed = 0;
+    int segments_removed = 0;
+    double removed_seconds = 0.0;
+    std::vector<SilenceSpan> silences;
+};
+
+/// Pure local 48kHz stereo interleaved PCM silence detector (20ms RMS window, 10ms hop).
+std::vector<SilenceSpan> detect_silences_pcm(
+    const std::vector<float>& stereo_48k,
+    double threshold_db = -36.0,
+    double min_silence_sec = 0.45,
+    double padding_sec = 0.08,
+    int sample_rate = 48000
+);
+
+/// Detects and optionally ripple-cuts silent pauses across target clip(s)/track/project.
+/// Preserves A/V sync via paired link_ids, shifts downstream unlocked clips, and skips locked tracks.
+SilenceCutReport remove_silences_in_project(
+    Project& project,
+    const SilenceCutOptions& opts = {},
+    const std::unordered_map<std::string, std::vector<float>>* predecoded_pcm = nullptr
+);
+
 } // namespace openeditroom

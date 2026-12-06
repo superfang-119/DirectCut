@@ -29,4 +29,20 @@ std::vector<uint8_t> render_caption_layer_rgba(
     uint32_t out_height
 );
 
+/// Standard subtitle cue used for SRT / WebVTT bidirectional import & export.
+struct SubtitleCue {
+    double start = 0.0;
+    double end = 0.0;
+    std::string text;
+};
+
+/// Parses standard SRT (comma decimals) and WebVTT (dot decimals, WEBVTT header, UTF-8 BOM) subtitle text.
+std::vector<SubtitleCue> parse_subtitle_text(const std::string& content);
+
+/// Serializes project captions into standard SubRip (.srt) format, optionally applying project.caption_fixes.
+std::string serialize_captions_srt(const Project& project, bool apply_fixes = true);
+
+/// Serializes project captions into standard WebVTT (.vtt) format, optionally applying project.caption_fixes.
+std::string serialize_captions_vtt(const Project& project, bool apply_fixes = true);
+
 } // namespace openeditroom

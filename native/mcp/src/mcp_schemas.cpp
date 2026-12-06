@@ -52,14 +52,15 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (57 MCP tools) are agent-controllable. Times are in seconds. "
+        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (62 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
         "Start with get_workspace_state, get_project and list_media (or call load_demo_media for built-in MiniMax H3 samples). "
-        "Use organize_media to manage media folders and hidden assets, analyze_media, look_at_media, get_frame, get_histogram (64-bin luma scope) and measure_loudness (ITU-R BS.1770-4 LUFS/dBTP) to inspect media and cuts objectively. "
-        "Use batch_edit to execute multi-step edits atomically in one call, draft_session for isolated speculative editing + diff before committing, "
-        "set_ui_state to control desktop selection/tools/5 themes/filters/folders/modals/toast feedback live, and export (MP4/WAV/FCPXML 1.10 with optional FSR 1.0 & LUFS mastering) to deliver.";
+        "Use organize_media for folders/hidden media, remove_silences for pure local ripple jump-cutting of silent pauses, "
+        "get_scopes (Histogram + 128x64 Luma Waveform + RGB Parade + color cast), import_export_captions (.srt/.vtt), "
+        "copy_attributes (batch grade/effects/transform/audio copy-paste), and project_health_check (7-category diagnostics + safe auto-fix). "
+        "Use batch_edit for atomic multi-step edits, draft_session for speculative diffing, set_ui_state for live UI/theme/scope/modal control, and export (MP4/WAV/FCPXML 1.10).";
     return kInstructions;
 }
 
@@ -561,7 +562,8 @@ nlohmann::json McpEngine::tool_definitions() {
             {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
             {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health"}}}},
+            {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
         }));
 
@@ -597,6 +599,56 @@ nlohmann::json McpEngine::tool_definitions() {
             {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Asset IDs or names to move, hide, unhide, or place in a new folder."}}}
         },
         {"action"}));
+
+    // 58..62: OpenEditroom v1.1.0 Signature Beyond-Editroom Superpowers
+    arr.push_back(make_tool("remove_silences", "Detect & ripple-cut silent pauses",
+        "Pure local C++20 48kHz RMS silence/breath detector and ripple jump-cutter. Keeps linked video+audio pairs synced with paired linkIDs and skips locked tracks.",
+        {
+            {"clip_id", str_prop("Optional specific clip id (video or linked audio) to analyze and cut.")},
+            {"track", str_prop("Optional track name (V1, A1...) to restrict silence cutting.")},
+            {"threshold_db", num_prop("Silence RMS threshold in dBFS (-90..-3, default -36).")},
+            {"min_silence_sec", num_prop("Minimum silence duration in seconds to cut (default 0.45).")},
+            {"padding_sec", num_prop("Breath padding kept on each side in seconds (default 0.08).")},
+            {"dry_run", bool_prop("Detect and report silence spans without modifying timeline (default false).")}
+        }));
+
+    arr.push_back(make_tool("get_scopes", "3-in-1 video scopes (Histogram, Waveform & RGB Parade)",
+        "Computes 64-bin Luma Histogram, 128x64 Luma Waveform, 128x64 RGB Parade, exposure percentiles, per-channel clipping and color-cast diagnosis.",
+        {
+            {"time", num_prop("Timeline seconds (default: current playhead).")},
+            {"mode", {{"type", "string"}, {"enum", {"all", "histogram", "waveform", "parade"}}}},
+            {"include_grids", bool_prop("Include base64-encoded 128x64 density grids for waveform/parade (default false to save tokens).")}
+        },
+        {}, true));
+
+    arr.push_back(make_tool("import_export_captions", "Import or export SRT / WebVTT captions",
+        "Imports standard .srt/.vtt subtitle files (UTF-8 BOM supported) into project captions or exports current captions to .srt/.vtt with optional captionFixes.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"import", "export"}}}},
+            {"path", str_prop("Absolute path to the .srt or .vtt file.")},
+            {"format", {{"type", "string"}, {"enum", {"srt", "vtt"}}}},
+            {"replace", bool_prop("On import, replace existing caption overrides (default true).")},
+            {"apply_fixes", bool_prop("Apply project.captionFixes word replacements (default true).")}
+        },
+        {"action", "path"}));
+
+    arr.push_back(make_tool("copy_attributes", "Copy & paste clip attributes",
+        "Batch-copies color grade, effects, transform and/or audio attributes from one source clip onto multiple target clips (skipping locked tracks and incompatible clip kinds).",
+        {
+            {"source_clip_id", str_prop("Source clip id to copy attributes from.")},
+            {"target_clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Target clip ids to paste attributes onto."}}},
+            {"attributes", {{"type", "array"}, {"items", {{"type", "string"}, {"enum", {"grade", "effects", "transform", "audio"}}}}, {"description", "Attribute groups to copy (default all four)."}}}
+        },
+        {"source_clip_id", "target_clip_ids"}));
+
+    arr.push_back(make_tool("project_health_check", "AI project health check & safe auto-fix",
+        "Audits the project across 7 diagnostic categories (missing/unused media, timeline gaps, orphan/desynced links, muted tracks/clips, title safe area, loudness risk) and optionally runs safe auto-fixes.",
+        {
+            {"auto_fix", bool_prop("Apply safe automatic fixes (close gaps, clear orphan links, clamp title safe area; never prunes unused media unless explicitly requested). Default false.")},
+            {"fix_codes", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional list of specific issue codes to fix (e.g. TIMELINE_GAP, ORPHAN_LINK, TITLE_SAFE_AREA, UNUSED_MEDIA)."}}},
+            {"prune_unused_media", bool_prop("Explicitly allow removing UNUSED_MEDIA from the library during auto_fix (default false).")},
+            {"check_loudness", bool_prop("Run ITU-R BS.1770-4 loudness risk audit across timeline audio (default false).")}
+        }));
 
     return arr;
 }
@@ -637,7 +689,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.0.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.1.0"}}},
             {"instructions", instructions()}
         });
     }

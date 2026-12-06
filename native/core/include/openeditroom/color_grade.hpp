@@ -75,4 +75,35 @@ std::vector<uint8_t> bake_chroma_key_lut48_rgba8(const ChromaKey& key);
 /// Computes a normalized 64-bin Rec.709 luminance histogram [0..1] from RGBA8 pixels.
 std::array<float, 64> compute_histogram_64(const uint8_t* rgba, uint32_t width, uint32_t height);
 
+/// Professional 3-in-1 video scopes: 64-bin Luma Histogram + 128x64 Luma Waveform + 128x64 RGB Parade
+/// plus statistical exposure/color-cast diagnostics.
+struct VideoScopes {
+    static constexpr uint32_t kCols = 128;
+    static constexpr uint32_t kRows = 64;
+
+    std::array<float, 64> histogram_luma{}; // peak-normalized [0..1]
+    // 128x64 density grids (row 0 = top/brightest 255, row 63 = bottom/darkest 0), values [0..255]
+    std::vector<uint8_t> waveform_luma;
+    std::vector<uint8_t> parade_r;
+    std::vector<uint8_t> parade_g;
+    std::vector<uint8_t> parade_b;
+
+    double mean_luma = 0.0;
+    double mean_r = 0.0;
+    double mean_g = 0.0;
+    double mean_b = 0.0;
+    double p5 = 0.0;
+    double p50 = 0.0;
+    double p95 = 0.0;
+    double clipped_black_pct = 0.0;
+    double clipped_white_pct = 0.0;
+    double clipped_r_pct = 0.0;
+    double clipped_g_pct = 0.0;
+    double clipped_b_pct = 0.0;
+    std::string color_cast = "neutral";
+};
+
+/// Computes 3-in-1 VideoScopes (Histogram + 128x64 Waveform + 128x64 RGB Parade + RGB/cast stats) in a single pass.
+VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t height);
+
 } // namespace openeditroom

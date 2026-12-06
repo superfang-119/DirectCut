@@ -4,10 +4,12 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 57-tool MCP surface (v1.0.0) + regression guards (0ms sync race,
+ * verification across the 62-tool MCP surface (v1.1.0) + regression guards (0ms sync race,
  * still-image overlay rendering, histogram PMF math, organize_media folders/hidden, captionFixes,
- * ripple trim, 5-theme system/shortcuts UI, Draft sandbox, batch_edit rollback, 9:16 vertical
- * safe-margin title/caption export, security), then tears down only the spawned test process.
+ * ripple trim, 5-theme system/shortcuts/health/scope_mode UI, remove_silences, get_scopes 3-in-1,
+ * import_export_captions SRT/VTT, copy_attributes, project_health_check safe auto-fix, Draft
+ * sandbox, batch_edit rollback, 9:16 vertical safe-margin title/caption export, security),
+ * then tears down only the spawned test process.
  */
 
 import { spawn, execSync } from 'node:child_process'
@@ -46,6 +48,43 @@ function assertCheck(name, ok, detail = '') {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+function writeSilenceTestWav(filePath) {
+  const sampleRate = 48000
+  const channels = 2
+  const bitsPerSample = 16
+  const totalSec = 3.8
+  const totalFrames = Math.floor(sampleRate * totalSec)
+  const dataSize = totalFrames * channels * (bitsPerSample / 8)
+  const buf = Buffer.alloc(44 + dataSize)
+  buf.write('RIFF', 0)
+  buf.writeUInt32LE(36 + dataSize, 4)
+  buf.write('WAVE', 8)
+  buf.write('fmt ', 12)
+  buf.writeUInt32LE(16, 16)
+  buf.writeUInt16LE(1, 20) // PCM
+  buf.writeUInt16LE(channels, 22)
+  buf.writeUInt32LE(sampleRate, 24)
+  buf.writeUInt32LE(sampleRate * channels * (bitsPerSample / 8), 28)
+  buf.writeUInt16LE(channels * (bitsPerSample / 8), 32)
+  buf.writeUInt16LE(bitsPerSample, 34)
+  buf.write('data', 36)
+  buf.writeUInt32LE(dataSize, 40)
+
+  let offset = 44
+  for (let i = 0; i < totalFrames; i++) {
+    const t = i / sampleRate
+    let amp = 0
+    if (t < 0.8) amp = Math.sin(2 * Math.PI * 440 * t) * 0.45
+    else if (t >= 1.5 && t < 2.3) amp = Math.sin(2 * Math.PI * 660 * t) * 0.45
+    else if (t >= 3.0) amp = Math.sin(2 * Math.PI * 880 * t) * 0.45
+    const s = Math.max(-32767, Math.min(32767, Math.round(amp * 32767)))
+    buf.writeInt16LE(s, offset)
+    buf.writeInt16LE(s, offset + 2)
+    offset += 4
+  }
+  writeFileSync(filePath, buf)
 }
 
 function rawHttpRequest(urlStr, { method = 'POST', headers = {}, body = '' } = {}) {
@@ -186,19 +225,32 @@ async function runSuite(endpoint) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.0.0, 57 tools)
+    // 1. Handshake & Tool Surface Count (v1.1.0, 62 tools)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.0.0' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.1.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1', init.status === 200 && Boolean(sessionId) && serverVer === '1.0.0', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_1', init.status === 200 && Boolean(sessionId) && serverVer === '1.1.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
+    const toolNames = new Set(toolList.map((t) => t.name))
     const toolCount = toolList.length
-    const hasOrganizeMedia = toolList.some((t) => t.name === 'organize_media')
-    assertCheck('MCP.tools_list_57', toolCount >= 57 && hasOrganizeMedia, `count=${toolCount} organize_media=${hasOrganizeMedia}`)
+    const requiredV11Tools = [
+      'organize_media',
+      'remove_silences',
+      'get_scopes',
+      'import_export_captions',
+      'copy_attributes',
+      'project_health_check'
+    ]
+    const missingTools = requiredV11Tools.filter((n) => !toolNames.has(n))
+    assertCheck(
+      'MCP.tools_list_62',
+      toolCount >= 62 && missingTools.length === 0,
+      `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
+    )
 
     // 2. Regression Guard: 0ms burst new_project -> load_demo_media -> list_media (P0 sync race)
     let raceAll7 = true
@@ -339,6 +391,60 @@ async function runSuite(endpoint) {
       `mean ${histBefore.mean_luma} -> ${histAfter.mean_luma}`
     )
 
+    // 6b. v1.1.0 #59 get_scopes (3-in-1 Histogram + 128x64 Luma Waveform + RGB Parade + color cast)
+    const scopesRes = await callTool('get_scopes', { time: 0.2, mode: 'all', include_grids: true })
+    const sc = scopesRes.parsed || {}
+    const wfBuf = sc.grids?.waveform_luma_b64 ? Buffer.from(sc.grids.waveform_luma_b64, 'base64') : Buffer.alloc(0)
+    const prBuf = sc.grids?.parade_r_b64 ? Buffer.from(sc.grids.parade_r_b64, 'base64') : Buffer.alloc(0)
+    const pgBuf = sc.grids?.parade_g_b64 ? Buffer.from(sc.grids.parade_g_b64, 'base64') : Buffer.alloc(0)
+    const pbBuf = sc.grids?.parade_b_b64 ? Buffer.from(sc.grids.parade_b_b64, 'base64') : Buffer.alloc(0)
+    const wfNonZero = wfBuf.some((b) => b > 0)
+    assertCheck(
+      'V1_1.get_scopes_3in1_grids',
+      !scopesRes.isError &&
+        Array.isArray(sc.histogram_64) &&
+        sc.histogram_64.length === 64 &&
+        typeof sc.stats?.mean_luma === 'number' &&
+        typeof sc.stats?.color_cast === 'string' &&
+        sc.grids?.cols === 128 &&
+        sc.grids?.rows === 64 &&
+        wfBuf.length === 8192 &&
+        prBuf.length === 8192 &&
+        pgBuf.length === 8192 &&
+        pbBuf.length === 8192 &&
+        wfNonZero,
+      `cast=${sc.stats?.color_cast} rgb=(${sc.stats?.mean_r?.toFixed?.(3)},${sc.stats?.mean_g?.toFixed?.(3)},${sc.stats?.mean_b?.toFixed?.(3)})`
+    )
+
+    // 6c. v1.1.0 #61 copy_attributes (batch copy grade/transform & skip incompatible audio clip)
+    const aClips = (projWithGs?.clips || []).filter((c) => c.kind === 'audio')
+    let copyAttrOk = false
+    let copyAttrDetail = 'skipped'
+    if (v1Ids.length >= 2) {
+      await callTool('set_grade', { clip_ids: [v1Ids[0]], look: 'Film print', exposure: 0.6, contrast: 12 })
+      await callTool('set_grade', { clip_ids: [v1Ids[1]], reset: true })
+      const targets = aClips.length > 0 ? [v1Ids[1], aClips[0].id] : [v1Ids[1]]
+      const cpRes = await callTool('copy_attributes', {
+        source_clip_id: v1Ids[0],
+        target_clip_ids: targets,
+        attributes: ['grade', 'transform']
+      })
+      const updatedIds = cpRes.parsed?.updated_ids || []
+      const skippedIds = cpRes.parsed?.skipped_ids || []
+      const audioSkippedOk = aClips.length === 0 || skippedIds.includes(aClips[0].id)
+      copyAttrOk = !cpRes.isError && updatedIds.includes(v1Ids[1]) && audioSkippedOk
+      copyAttrDetail = `updated=${updatedIds.length} skipped=${skippedIds.length}`
+      // Restore uniform V1 grade for consistent export
+      await callTool('set_grade', {
+        clip_ids: v1Ids,
+        look: 'Film print',
+        look_intensity: 0.85,
+        exposure: 0.5,
+        shadows: { x: -0.1, y: 0.05 }
+      })
+    }
+    assertCheck('V1_1.copy_attributes_batch_and_skip', copyAttrOk, copyAttrDetail)
+
     // 7. Chroma Key, Transform, Long CJK/EN Title, Captions + Fixes, Ripple Trim, Audio Ducking & Loudness
     const fxGs = await callTool('set_effects', {
       clip_id: gsClipId,
@@ -350,13 +456,13 @@ async function runSuite(endpoint) {
       track: 'V3',
       start: 0.5,
       duration: 2.5,
-      text: 'OpenEditroom v1.0.0 竖屏安全区自动换行实测标题'
+      text: 'OpenEditroom v1.1.0 竖屏安全区自动换行实测标题'
     })
     const capRes1 = await callTool('set_captions', {
       size: 52,
       highlight: true,
       edit: [
-        { at: 1.0, text: 'OpenEditRoom 57 Tools 竖屏字幕安全区实测' },
+        { at: 1.0, text: 'OpenEditRoom 62 Tools 竖屏字幕安全区实测' },
         { at: 2.5, text: 'Temp Override To Remove' }
       ],
       fixes: { OpenEditRoom: 'OpenEditroom', 错词测试: '正确词' }
@@ -377,6 +483,45 @@ async function runSuite(endpoint) {
         projCap?.caption_fixes?.OpenEditRoom === 'OpenEditroom' &&
         !projCap?.caption_fixes?.['错词测试'],
       `fixes=${JSON.stringify(projCap?.caption_fixes || {})}`
+    )
+
+    // 7b. v1.1.0 #60 import_export_captions (SRT & WebVTT roundtrip + UTF-8 BOM + captionFixes)
+    const srtOut = join(outDir, 'selftest_caps.srt')
+    const vttOut = join(outDir, 'selftest_caps.vtt')
+    const bomVttIn = join(outDir, 'bom_import.vtt')
+    const expSrt = await callTool('import_export_captions', { action: 'export', path: srtOut, format: 'srt', apply_fixes: true })
+    const expVtt = await callTool('import_export_captions', { action: 'export', path: vttOut, format: 'vtt', apply_fixes: true })
+    const srtText = existsSync(srtOut) ? readFileSync(srtOut, 'utf8') : ''
+    const vttText = existsSync(vttOut) ? readFileSync(vttOut, 'utf8') : ''
+    writeFileSync(
+      bomVttIn,
+      '\uFEFFWEBVTT\n\n00:00:01.000 --> 00:00:02.500\nOpenEditRoom 62 Tools 竖屏字幕安全区实测\n\n00:00:04.000 --> 00:00:05.200\nSecond VTT Cue\n',
+      'utf8'
+    )
+    const impVtt = await callTool('import_export_captions', {
+      action: 'import',
+      path: bomVttIn,
+      format: 'vtt',
+      replace: true,
+      apply_fixes: true
+    })
+    const projAfterImp = (await callTool('get_project', {})).parsed
+    const importedOverrides = projAfterImp?.captions?.overrides || []
+    const importedFixed = importedOverrides.some((o) => String(o.text || '').includes('OpenEditroom 62 Tools'))
+    // Undo back to single clean caption override for consistent export
+    await callTool('history', { action: 'undo' })
+    assertCheck(
+      'V1_1.import_export_captions_srt_vtt_bom',
+      !expSrt.isError &&
+        !expVtt.isError &&
+        !impVtt.isError &&
+        srtText.includes('-->') &&
+        srtText.includes('OpenEditroom 62 Tools') &&
+        vttText.startsWith('WEBVTT') &&
+        vttText.includes('OpenEditroom 62 Tools') &&
+        impVtt.parsed?.cue_count === 2 &&
+        importedFixed,
+      `srt=${srtText.length}B vtt=${vttText.length}B cues=${impVtt.parsed?.cue_count}`
     )
 
     // v1.0.0 Ripple Trim (Q/W) via MCP trim_clip(ripple: true), then undo to preserve timeline
@@ -431,32 +576,45 @@ async function runSuite(endpoint) {
       `lufs=${loudRes.parsed?.integrated_lufs}`
     )
 
-    // 8. UI Bidirectional Control (v1.0.0 5-theme system, shortcuts modal, folder/hidden toggles, magic modal) & Playback
+    // 8. UI Bidirectional Control (v1.1.0 5-theme system, shortcuts/health/magic modals, scope_mode, folder/hidden) & Playback
     const uiSys = await callTool('set_ui_state', {
       theme: 'system',
       modal: 'shortcuts',
+      scope_mode: 'parade',
       active_folder: folderId,
       show_hidden_media: true,
-      toast: 'v1.0.0 System Theme & Shortcuts'
+      toast: 'v1.1.0 System Theme, Parade & Shortcuts'
     })
     const wsSys = (await callTool('get_workspace_state', {})).parsed
+    const uiHealth = await callTool('set_ui_state', { modal: 'health', scope_mode: 'waveform' })
+    const wsHealth = (await callTool('get_workspace_state', {})).parsed
     const uiMagic = await callTool('set_ui_state', { theme: 'amber', modal: 'magic', toast: 'MCP SelfTest Running' })
     const wsMagic = (await callTool('get_workspace_state', {})).parsed
-    await callTool('set_ui_state', { theme: 'dark', modal: 'none', active_folder: 'none', show_hidden_media: false })
+    await callTool('set_ui_state', {
+      theme: 'dark',
+      modal: 'none',
+      scope_mode: 'histogram',
+      active_folder: 'none',
+      show_hidden_media: false
+    })
     const pbSeek = await callTool('playback', { action: 'seek', time: 1.2 })
     assertCheck(
-      'UI.v1_system_theme_shortcuts_and_magic',
+      'UI.v1_1_system_theme_health_scope_and_magic',
       !uiSys.isError &&
+        !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.0.0' &&
-        wsSys?.tool_count >= 57 &&
+        wsSys?.version === '1.1.0' &&
+        wsSys?.tool_count >= 62 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
+        wsSys?.ui?.scope_mode === 'parade' &&
         wsSys?.ui?.active_folder === folderId &&
         wsSys?.ui?.show_hidden_media === true &&
+        wsHealth?.ui?.modal === 'health' &&
+        wsHealth?.ui?.scope_mode === 'waveform' &&
         wsMagic?.ui?.modal === 'magic' &&
         !pbSeek.isError,
-      `ver=${wsSys?.version} tools=${wsSys?.tool_count} theme=${wsSys?.ui?.theme} modal=${wsSys?.ui?.modal}`
+      `ver=${wsSys?.version} tools=${wsSys?.tool_count} theme=${wsSys?.ui?.theme} scope=${wsSys?.ui?.scope_mode} modal=${wsHealth?.ui?.modal}`
     )
 
     // 9. Draft Sandbox Lifecycle & Export Guard
@@ -542,6 +700,84 @@ async function runSuite(endpoint) {
         if (existsSync(vertFile)) copyFileSync(vertFile, join(SAVE_FRAMES_DIR, 'selftest_9x16.mp4'))
       }
     }
+
+    // 11b. v1.1.0 #58 remove_silences (synthetic 48kHz stereo WAV with two 0.7s silent pauses)
+    const silWavPath = join(outDir, 'silence_test_48k.wav')
+    writeSilenceTestWav(silWavPath)
+    const impSil = await callTool('import_media', { paths: [silWavPath] })
+    const silAssetId = impSil.parsed?.imported?.[0]?.id || ''
+    await callTool('add_track', { kind: 'audio' })
+    const addSilClip = await callTool('add_clip', { asset_id: silAssetId, track: 'A3', start: 0.0, duration: 3.8 })
+    const silClipId = addSilClip.parsed?.added?.[0]?.id || ''
+    const silDry = await callTool('remove_silences', {
+      clip_id: silClipId,
+      threshold_db: -36,
+      min_silence_sec: 0.45,
+      padding_sec: 0.08,
+      dry_run: true
+    })
+    const a3ClipsAfterDry = ((await callTool('get_project', {})).parsed?.clips || []).filter((c) => c.track === 'A3').length
+    const silCut = await callTool('remove_silences', {
+      clip_id: silClipId,
+      threshold_db: -36,
+      min_silence_sec: 0.45,
+      padding_sec: 0.08,
+      dry_run: false
+    })
+    const a3ClipsAfterCut = ((await callTool('get_project', {})).parsed?.clips || []).filter((c) => c.track === 'A3')
+    assertCheck(
+      'V1_1.remove_silences_dry_and_ripple_cut',
+      !impSil.isError &&
+        Boolean(silClipId) &&
+        !silDry.isError &&
+        silDry.parsed?.dry_run === true &&
+        (silDry.parsed?.silences?.length || 0) === 2 &&
+        a3ClipsAfterDry === 1 &&
+        !silCut.isError &&
+        silCut.parsed?.dry_run === false &&
+        silCut.parsed?.segments_removed === 2 &&
+        Number(silCut.parsed?.removed_seconds || 0) > 0.8 &&
+        a3ClipsAfterCut.length === 3,
+      `spans=${silDry.parsed?.silences?.length} removed=${Number(silCut.parsed?.removed_seconds || 0).toFixed(2)}s parts=${a3ClipsAfterCut.length}`
+    )
+
+    // 11c. v1.1.0 #62 project_health_check (diagnose + safe auto_fix preserving unused media by default)
+    const outTitleRes = await callTool('add_title', {
+      track: 'V3',
+      start: 5.0,
+      duration: 1.5,
+      text: 'Out of Safe Area Title'
+    })
+    const outTitleId = outTitleRes.parsed?.added?.id || ''
+    if (outTitleId) {
+      await callTool('set_title_style', { clip_id: outTitleId, x: 0.99, y: 0.02 })
+    }
+    const mediaBeforeHealth = ((await callTool('list_media', {})).parsed || []).length
+    const hcBefore = await callTool('project_health_check', { auto_fix: false, check_loudness: true })
+    const issuesBefore = hcBefore.parsed?.issues || []
+    const hasSafeAreaIssue = issuesBefore.some((i) => i.code === 'TITLE_SAFE_AREA')
+    const hasGapIssue = issuesBefore.some((i) => i.code === 'TIMELINE_GAP')
+    const hcFix = await callTool('project_health_check', { auto_fix: true })
+    const mediaAfterHealth = ((await callTool('list_media', {})).parsed || []).length
+    const scoreBefore = Number(hcBefore.parsed?.score ?? -1)
+    const scoreAfter = Number(hcFix.parsed?.score ?? -1)
+    const fixedActions = hcFix.parsed?.fixed_actions || []
+    const clampedSafeArea = fixedActions.some((a) => String(a).includes('clamp_title_safe_area'))
+    assertCheck(
+      'V1_1.project_health_check_and_safe_autofix',
+      !hcBefore.isError &&
+        !hcFix.isError &&
+        scoreBefore >= 0 &&
+        scoreBefore <= 100 &&
+        hasSafeAreaIssue &&
+        hasGapIssue &&
+        clampedSafeArea &&
+        Boolean(hcBefore.parsed?.loudness) &&
+        fixedActions.length >= 2 &&
+        scoreAfter > scoreBefore &&
+        mediaAfterHealth === mediaBeforeHealth,
+      `score=${scoreBefore}->${scoreAfter} fixed=${fixedActions.join(',')} mediaPreserved=${mediaAfterHealth}/${mediaBeforeHealth}`
+    )
 
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })

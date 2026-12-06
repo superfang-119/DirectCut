@@ -10,6 +10,7 @@ import {
 import { ColorWheel } from './components/ColorWheel'
 import { ContextMenu, type ContextMenuItem } from './components/ContextMenu'
 import { ExportModal } from './components/ExportModal'
+import { HealthCheckModal } from './components/HealthCheckModal'
 import { InspectorCaptions } from './components/InspectorCaptions'
 import { InspectorEffects } from './components/InspectorEffects'
 import { SolidInspectorSection, TextInspectorSection } from './components/InspectorTextSolid'
@@ -19,12 +20,17 @@ import { ShortcutsModal } from './components/ShortcutsModal'
 import { SwarmOverlay } from './components/SwarmOverlay'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import {
+  applyClipAttributesToProject,
   Clip,
   closeAllGaps,
   ColorGrade,
+  computeScopesFromRgba,
+  CopiedClipAttributes,
   defaultColorGrade,
   defaultTextStyle,
-  duplicateClipInProject,
+  dropAssetOntoTimeline,
+  duplicateClipsInProject,
+  extractClipAttributes,
   isTrackLocked,
   MagicHistoryEntry,
   makeDefaultProject,
@@ -37,8 +43,10 @@ import {
   removeClipsFromProject,
   rippleTrimHead,
   rippleTrimTail,
+  ScopeMode,
   splitProjectAt,
-  Track
+  Track,
+  VideoScopesData
 } from './types/project'
 import type { EngineStatus, McpServerStatus } from '../../preload/index.d'
 
@@ -149,10 +157,15 @@ export const App: React.FC = () => {
   const [autoSaveTick, setAutoSaveTick] = useState(0)
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null)
+  const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set())
   const [tool, setTool] = useState<'select' | 'blade'>('select')
   const [stripMode, setStripMode] = useState(true)
   const [snapOn, setSnapOn] = useState(true)
   const [stickyOn, setStickyOn] = useState(true)
+  const [timelinePps, setTimelinePps] = useState(72)
+  const [fitSignal, setFitSignal] = useState(0)
+  const [scopeMode, setScopeMode] = useState<ScopeMode>('histogram')
+  const [videoScopes, setVideoScopes] = useState<VideoScopesData | null>(null)
   const [isPlaying, setIsPlaying] = useState(false)
   const [shuttleRate, setShuttleRate] = useState<ShuttleRate>(0)
 
@@ -160,10 +173,13 @@ export const App: React.FC = () => {
   const [showMcpModal, setShowMcpModal] = useState(false)
   const [showMagicBar, setShowMagicBar] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)
+  const [showHealthModal, setShowHealthModal] = useState(false)
   const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
   const [swarmEnabled, setSwarmEnabled] = useState(true)
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
   const [autoEditBusy, setAutoEditBusy] = useState(false)
+  const [silenceCutBusy, setSilenceCutBusy] = useState(false)
+  const [copiedAttrs, setCopiedAttrs] = useState<CopiedClipAttributes | null>(null)
   const [statusToast, setStatusToast] = useState<string>('')
   const [assetBpm, setAssetBpm] = useState<Record<string, number>>({})
   const [aiSearchIds, setAiSearchIds] = useState<Set<string> | null>(null)
@@ -213,6 +229,11 @@ export const App: React.FC = () => {
   lastSavedAtRef.current = lastSavedAt
   const selectedClipIdRef = useRef<string | null>(selectedClipId)
   selectedClipIdRef.current = selectedClipId
+  const selectedClipIdsRef = useRef<Set<string>>(selectedClipIds)
+  selectedClipIdsRef.current = selectedClipIds
+  const copiedAttrsRef = useRef<CopiedClipAttributes | null>(copiedAttrs)
+  copiedAttrsRef.current = copiedAttrs
+  const draggingAssetRef = useRef<MediaAsset | null>(null)
   const shuttleRateRef = useRef<ShuttleRate>(shuttleRate)
   shuttleRateRef.current = shuttleRate
   const assetsRef = useRef<MediaAsset[]>(project.assets)
@@ -266,6 +287,18 @@ export const App: React.FC = () => {
     )
   }, [activeTabId, projectTitle, projectPath, activeDirty, lastSavedAt])
 
+  const updateSelection = useCallback((ids: Set<string>, primaryId: string | null) => {
+    const clean = new Set(ids)
+    const primary = primaryId && clean.has(primaryId) ? primaryId : (Array.from(clean)[0] ?? null)
+    setSelectedClipIds(clean)
+    setSelectedClipId(primary)
+  }, [])
+
+  const selectSingleClip = useCallback((id: string | null) => {
+    setSelectedClipId(id)
+    setSelectedClipIds(id ? new Set([id]) : new Set())
+  }, [])
+
   const markDirty = useCallback(() => {
     editVersionRef.current += 1
     setActiveDirty(true)
@@ -318,21 +351,10 @@ export const App: React.FC = () => {
           const img = new ImageData(new Uint8ClampedArray(frame.rgba), frame.width, frame.height)
           ctx.putImageData(img, 0, 0)
         }
-        // Compute 64-bin Rec.709 luma histogram directly from rendered GPU frame (zero extra IPC).
-        const bins = new Array<number>(64).fill(0)
-        const d = frame.rgba
-        const stride = 16
-        let sampled = 0
-        for (let i = 0; i + 3 < d.length; i += stride) {
-          const luma = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255
-          const b = Math.min(63, Math.max(0, Math.floor(luma * 64)))
-          bins[b] += 1
-          sampled += 1
-        }
-        if (sampled > 0) {
-          for (let b = 0; b < 64; b++) bins[b] /= sampled
-          setHistogram64(bins)
-        }
+        // Compute 3-in-1 real-time Video Scopes (64-bin Histogram + 128x64 Luma Waveform + RGB Parade) from GPU frame (zero extra IPC).
+        const computedScopes = computeScopesFromRgba(frame.rgba, frame.width, frame.height)
+        setHistogram64(computedScopes.histogram64)
+        setVideoScopes(computedScopes)
       }
     } finally {
       renderInFlightRef.current = false
@@ -395,7 +417,7 @@ export const App: React.FC = () => {
     const offUi = window.openEditroom.onMcpUiPatched?.((patch) => {
       if ('selected_clip_id' in patch) {
         const sid = patch.selected_clip_id
-        setSelectedClipId(typeof sid === 'string' ? sid : null)
+        selectSingleClip(typeof sid === 'string' ? sid : null)
       }
       if (patch.tool === 'select' || patch.tool === 'blade') setTool(patch.tool)
       if (
@@ -406,6 +428,9 @@ export const App: React.FC = () => {
         patch.theme === 'system'
       ) {
         setTheme(patch.theme)
+      }
+      if (patch.scope_mode === 'histogram' || patch.scope_mode === 'waveform' || patch.scope_mode === 'parade') {
+        setScopeMode(patch.scope_mode)
       }
       if (typeof patch.strip_mode === 'boolean') setStripMode(patch.strip_mode)
       if (typeof patch.snap === 'boolean') setSnapOn(patch.snap)
@@ -423,24 +448,35 @@ export const App: React.FC = () => {
         setShowMcpModal(false)
         setShowMagicBar(false)
         setShowShortcuts(false)
+        setShowHealthModal(false)
       } else if (patch.modal === 'export') {
         setShowMcpModal(false)
         setShowShortcuts(false)
+        setShowHealthModal(false)
         setShowExport(true)
       } else if (patch.modal === 'mcp') {
         setShowExport(false)
         setShowShortcuts(false)
+        setShowHealthModal(false)
         setShowMcpModal(true)
       } else if (patch.modal === 'magic') {
         setShowExport(false)
         setShowMcpModal(false)
         setShowShortcuts(false)
+        setShowHealthModal(false)
         setShowMagicBar(true)
       } else if (patch.modal === 'shortcuts') {
         setShowExport(false)
         setShowMcpModal(false)
         setShowMagicBar(false)
+        setShowHealthModal(false)
         setShowShortcuts(true)
+      } else if (patch.modal === 'health') {
+        setShowExport(false)
+        setShowMcpModal(false)
+        setShowMagicBar(false)
+        setShowShortcuts(false)
+        setShowHealthModal(true)
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
         showToast(patch.toast, 3600)
@@ -464,7 +500,7 @@ export const App: React.FC = () => {
       offUi?.()
       offMeta?.()
     }
-  }, [paintPreviewAt, markDirty, showToast])
+  }, [paintPreviewAt, markDirty, showToast, selectSingleClip])
 
   // Mirror desktop UI state back to C++ McpEngine so get_workspace_state always reflects live UI.
   useEffect(() => {
@@ -476,7 +512,9 @@ export const App: React.FC = () => {
           ? 'magic'
           : showShortcuts
             ? 'shortcuts'
-            : 'none'
+            : showHealthModal
+              ? 'health'
+              : 'none'
     void window.openEditroom?.syncUiState?.({
       theme,
       tool,
@@ -486,6 +524,7 @@ export const App: React.FC = () => {
       media_filter: mediaFilter,
       search_query: searchQuery,
       modal: activeModal,
+      scope_mode: scopeMode,
       selected_clip_id: selectedClipId,
       active_folder: activeFolderId,
       show_hidden_media: showHiddenMedia
@@ -502,6 +541,8 @@ export const App: React.FC = () => {
     showMcpModal,
     showMagicBar,
     showShortcuts,
+    showHealthModal,
+    scopeMode,
     selectedClipId,
     activeFolderId,
     showHiddenMedia
@@ -764,6 +805,7 @@ export const App: React.FC = () => {
     setActiveDirty(snap.dirty)
     setLastSavedAt(snap.lastSavedAt)
     setSelectedClipId(snap.selectedClipId)
+    setSelectedClipIds(snap.selectedClipId ? new Set([snap.selectedClipId]) : new Set())
     setActiveFolderId(null)
     setContextMenu(null)
   }, [stopPlayback, updateReadout])
@@ -1093,8 +1135,20 @@ export const App: React.FC = () => {
       }
       return { ...prev, clips: [...prev.clips, ...added] }
     })
-    setSelectedClipId(primaryClipId)
-  }, [mutateProject])
+    selectSingleClip(primaryClipId)
+  }, [mutateProject, selectSingleClip])
+
+  const handleDropAssetAt = useCallback((assetId: string, startSec: number, trackId?: string) => {
+    const asset = projectRef.current.assets.find((a) => a.id === assetId)
+    if (!asset) return
+    const res = dropAssetOntoTimeline(projectRef.current, asset, startSec, trackId)
+    if (!res.primaryClipId) {
+      showToast('Target track is locked', 2000)
+      return
+    }
+    mutateProject(() => res.project)
+    selectSingleClip(res.primaryClipId)
+  }, [mutateProject, selectSingleClip, showToast])
 
   const handleAddTitle = useCallback(() => {
     const start = Math.max(0, playheadRef.current)
@@ -1118,8 +1172,8 @@ export const App: React.FC = () => {
       }
       return { ...prev, clips: [...prev.clips, clip] }
     })
-    setSelectedClipId(newId)
-  }, [mutateProject])
+    selectSingleClip(newId)
+  }, [mutateProject, selectSingleClip])
 
   const handleAddSolid = useCallback(() => {
     const start = Math.max(0, playheadRef.current)
@@ -1144,8 +1198,8 @@ export const App: React.FC = () => {
       }
       return { ...prev, clips: [...prev.clips, clip] }
     })
-    setSelectedClipId(newId)
-  }, [mutateProject])
+    selectSingleClip(newId)
+  }, [mutateProject, selectSingleClip])
 
   const handleAddTrack = useCallback((kind: 'video' | 'audio') => {
     const tr: Track = {
@@ -1213,7 +1267,7 @@ export const App: React.FC = () => {
         setProjectTitle(title)
         setActiveDirty(false)
         setLastSavedAt(Date.now())
-        setSelectedClipId(null)
+        selectSingleClip(null)
         setActiveFolderId(null)
       } else {
         createNewTab({ title, filePath: res.filePath, project: proj, dirty: false })
@@ -1221,7 +1275,7 @@ export const App: React.FC = () => {
     } catch {
       showToast('Invalid .room JSON file', 2800)
     }
-  }, [createNewTab, showToast])
+  }, [createNewTab, selectSingleClip, showToast])
 
   const handleSaveRoom = useCallback(async (forceSaveAs = false) => {
     const json = JSON.stringify({ version: 1, project: projectRef.current }, null, 2) + '\n'
@@ -1276,25 +1330,46 @@ export const App: React.FC = () => {
     }
   }, [autoEditBusy, markDirty, paintPreviewAt, showToast])
 
-  // Clip actions shared by keyboard shortcuts & timeline right-click context menu
-  const handleDuplicateClip = useCallback((clipId: string) => {
-    const res = duplicateClipInProject(projectRef.current, clipId)
-    if (!res.newClipId) return
+  // Clip actions shared by keyboard shortcuts & timeline right-click context menu (multi-select aware)
+  const handleDuplicateClips = useCallback((clipIds?: Set<string>) => {
+    const targets = clipIds && clipIds.size > 0
+      ? clipIds
+      : selectedClipIdsRef.current.size > 0
+        ? selectedClipIdsRef.current
+        : selectedClipIdRef.current
+          ? new Set([selectedClipIdRef.current])
+          : new Set<string>()
+    if (targets.size === 0) return
+    const res = duplicateClipsInProject(projectRef.current, targets)
+    if (res.newClipIds.length === 0) return
     mutateProject(() => res.project)
-    setSelectedClipId(res.newClipId)
-  }, [mutateProject])
+    updateSelection(new Set(res.newClipIds), res.primaryNewId)
+  }, [mutateProject, updateSelection])
 
-  const handleToggleMuteClip = useCallback((clipId: string) => {
+  const handleToggleMuteClips = useCallback((clipIds?: Set<string>) => {
+    const targets = clipIds && clipIds.size > 0
+      ? clipIds
+      : selectedClipIdsRef.current.size > 0
+        ? selectedClipIdsRef.current
+        : selectedClipIdRef.current
+          ? new Set([selectedClipIdRef.current])
+          : new Set<string>()
+    if (targets.size === 0) return
     mutateProject((prev) => {
-      const target = prev.clips.find((c) => c.id === clipId)
-      if (!target || isTrackLocked(prev, target.trackID)) return prev
-      const groupIds = new Set<string>([target.id])
-      if (target.linkID) {
-        for (const c of prev.clips) {
-          if (c.linkID === target.linkID && !isTrackLocked(prev, c.trackID)) groupIds.add(c.id)
+      const groupIds = new Set<string>()
+      let primaryClip: Clip | undefined
+      for (const c of prev.clips) {
+        if (!targets.has(c.id) || isTrackLocked(prev, c.trackID)) continue
+        if (!primaryClip) primaryClip = c
+        groupIds.add(c.id)
+        if (c.linkID) {
+          for (const other of prev.clips) {
+            if (other.linkID === c.linkID && !isTrackLocked(prev, other.trackID)) groupIds.add(other.id)
+          }
         }
       }
-      const isMuted = target.gainDB <= -59.5
+      if (!primaryClip || groupIds.size === 0) return prev
+      const isMuted = primaryClip.gainDB <= -59.5
       return {
         ...prev,
         clips: prev.clips.map((c) => {
@@ -1310,18 +1385,92 @@ export const App: React.FC = () => {
     })
   }, [mutateProject])
 
-  const handleDeleteClip = useCallback((clipId: string, ripple: boolean) => {
+  const handleDeleteClips = useCallback((clipIds: Set<string>, ripple: boolean) => {
+    if (clipIds.size === 0) return
     mutateProject((prev) => {
-      const target = prev.clips.find((c) => c.id === clipId)
-      if (!target) return prev
-      const ids = new Set<string>([clipId])
-      if (target.linkID) {
-        prev.clips.filter((c) => c.linkID === target.linkID).forEach((c) => ids.add(c.id))
+      const ids = new Set<string>()
+      for (const c of prev.clips) {
+        if (!clipIds.has(c.id)) continue
+        ids.add(c.id)
+        if (c.linkID) {
+          prev.clips.filter((o) => o.linkID === c.linkID).forEach((o) => ids.add(o.id))
+        }
       }
       return removeClipsFromProject(prev, ids, ripple)
     })
-    if (selectedClipIdRef.current === clipId) setSelectedClipId(null)
-  }, [mutateProject])
+    updateSelection(new Set(), null)
+  }, [mutateProject, updateSelection])
+
+  const handleCopyAttributes = useCallback((clipId?: string) => {
+    const id = clipId ?? selectedClipIdRef.current
+    if (!id) return
+    const clip = projectRef.current.clips.find((c) => c.id === id)
+    if (!clip) return
+    const name =
+      clip.kind === 'text'
+        ? clip.text.string || 'Title'
+        : clip.kind === 'solid'
+          ? 'Solid'
+          : projectRef.current.assets.find((a) => a.id === clip.assetID)?.name ?? 'Clip'
+    const extracted = extractClipAttributes(clip, name)
+    setCopiedAttrs(extracted)
+    showToast(`Copied attributes from ${name}`, 2000)
+  }, [showToast])
+
+  const handlePasteAttributes = useCallback((targetIds?: Set<string>) => {
+    const copied = copiedAttrsRef.current
+    if (!copied) {
+      showToast('Copy clip attributes first (Ctrl+Shift+C)', 2200)
+      return
+    }
+    const ids = targetIds && targetIds.size > 0
+      ? targetIds
+      : selectedClipIdsRef.current.size > 0
+        ? selectedClipIdsRef.current
+        : selectedClipIdRef.current
+          ? new Set([selectedClipIdRef.current])
+          : new Set<string>()
+    if (ids.size === 0) return
+    const res = applyClipAttributesToProject(projectRef.current, ids, copied)
+    if (res.updatedCount === 0) {
+      showToast('No compatible unlocked clips to paste attributes', 2200)
+      return
+    }
+    mutateProject(() => res.project)
+    showToast(`Pasted attributes to ${res.updatedCount} ${res.updatedCount === 1 ? 'clip' : 'clips'}`, 2200)
+  }, [mutateProject, showToast])
+
+  const handleRemoveSilences = useCallback(async (clipId?: string) => {
+    if (!window.openEditroom?.removeSilences || silenceCutBusy) return
+    setSilenceCutBusy(true)
+    try {
+      const res = await window.openEditroom.removeSilences({
+        clipId,
+        thresholdDb: -36,
+        minSilenceSec: 0.45,
+        paddingSec: 0.08,
+        dryRun: false
+      })
+      if (!res.ok) {
+        showToast(res.error || 'Silence removal failed', 3200)
+        return
+      }
+      const removedCount = res.report?.segments_removed ?? 0
+      const removedSec = res.report?.removed_seconds ?? 0
+      if (res.roomJson && removedCount > 0) {
+        const parsed = JSON.parse(res.roomJson) as { project?: Project }
+        const nextProj = (parsed.project ?? parsed) as Project
+        mutateProject(() => nextProj)
+        showToast(`Cut ${removedCount} silences (−${removedSec.toFixed(2)}s · Ctrl+Z to undo)`, 3600)
+      } else {
+        showToast('No silences above 0.45s detected', 2600)
+      }
+    } catch (err) {
+      showToast(`Cut silences error: ${err instanceof Error ? err.message : String(err)}`, 3200)
+    } finally {
+      setSilenceCutBusy(false)
+    }
+  }, [silenceCutBusy, mutateProject, showToast])
 
   const handleRippleTrim = useCallback((side: 'head' | 'tail') => {
     const t = playheadRef.current
@@ -1415,19 +1564,23 @@ export const App: React.FC = () => {
     const isVisual = clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid'
     const isMuted = clip.gainDB <= -59.5
     const hasDissolve = Boolean(clip.transitionIn && clip.transitionIn.duration > 0)
+    const activeSet = selectedClipIdsRef.current.has(clip.id) && selectedClipIdsRef.current.size > 1
+      ? selectedClipIdsRef.current
+      : new Set([clip.id])
+    const countSuffix = activeSet.size > 1 ? ` (${activeSet.size})` : ''
 
     const items: ContextMenuItem[] = [
       {
         label: 'Split at Playhead',
         shortcut: 'B',
         disabled: !canSplit,
-        onSelect: () => mutateProject((prev) => splitProjectAt(prev, playheadRef.current, new Set([clip.id])))
+        onSelect: () => mutateProject((prev) => splitProjectAt(prev, playheadRef.current, activeSet))
       },
       {
-        label: 'Duplicate Clip',
+        label: `Duplicate${countSuffix}`,
         shortcut: 'Ctrl+D',
         disabled: locked,
-        onSelect: () => handleDuplicateClip(clip.id)
+        onSelect: () => handleDuplicateClips(activeSet)
       },
       {
         label: 'Detach Audio (Unlink)',
@@ -1441,6 +1594,23 @@ export const App: React.FC = () => {
           }))
           showToast('Detached linked audio & video', 1800)
         }
+      },
+      { type: 'separator' },
+      {
+        label: 'Copy Attributes',
+        shortcut: 'Ctrl+Shift+C',
+        onSelect: () => handleCopyAttributes(clip.id)
+      },
+      {
+        label: `Paste Attributes${countSuffix}`,
+        shortcut: 'Ctrl+Shift+V',
+        disabled: locked || !copiedAttrsRef.current,
+        onSelect: () => handlePasteAttributes(activeSet)
+      },
+      {
+        label: 'Cut Silences (Jump Cut)',
+        disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio') || silenceCutBusy,
+        onSelect: () => void handleRemoveSilences(clip.id)
       },
       { type: 'separator' },
       {
@@ -1464,11 +1634,11 @@ export const App: React.FC = () => {
           }))
       },
       {
-        label: isMuted ? 'Unmute Clip' : 'Mute Clip',
+        label: isMuted ? `Unmute${countSuffix}` : `Mute${countSuffix}`,
         shortcut: 'D',
         checked: isMuted,
         disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio'),
-        onSelect: () => handleToggleMuteClip(clip.id)
+        onSelect: () => handleToggleMuteClips(activeSet)
       },
       { type: 'separator' },
       {
@@ -1487,22 +1657,32 @@ export const App: React.FC = () => {
       },
       { type: 'separator' },
       {
-        label: 'Delete',
+        label: `Delete${countSuffix}`,
         shortcut: 'Del',
         danger: true,
         disabled: locked,
-        onSelect: () => handleDeleteClip(clip.id, false)
+        onSelect: () => handleDeleteClips(activeSet, false)
       },
       {
-        label: 'Ripple Delete',
+        label: `Ripple Delete${countSuffix}`,
         shortcut: 'Shift+Del',
         danger: true,
         disabled: locked,
-        onSelect: () => handleDeleteClip(clip.id, true)
+        onSelect: () => handleDeleteClips(activeSet, true)
       }
     ]
     setContextMenu({ x: clientX, y: clientY, items })
-  }, [mutateProject, handleDuplicateClip, handleToggleMuteClip, handleDeleteClip, showToast])
+  }, [
+    mutateProject,
+    handleDuplicateClips,
+    handleCopyAttributes,
+    handlePasteAttributes,
+    handleRemoveSilences,
+    silenceCutBusy,
+    handleToggleMuteClips,
+    handleDeleteClips,
+    showToast
+  ])
 
   const openMediaContextMenu = useCallback((asset: MediaAsset, clientX: number, clientY: number) => {
     const curFolders = projectRef.current.folders ?? []
@@ -1565,11 +1745,17 @@ export const App: React.FC = () => {
   }, [handleDeleteFolder])
 
   const updateSelectedGrade = (patch: Partial<ColorGrade>, commit = false): void => {
-    if (!selectedClipId) return
+    const targets = selectedClipIdsRef.current.size > 0
+      ? selectedClipIdsRef.current
+      : selectedClipId
+        ? new Set([selectedClipId])
+        : new Set<string>()
+    if (targets.size === 0) return
     const updater = (prev: Project): Project => ({
       ...prev,
       clips: prev.clips.map((c) => {
-        if (c.id !== selectedClipId) return c
+        if (!targets.has(c.id) || isTrackLocked(prev, c.trackID)) return c
+        if (c.kind === 'audio' || c.kind === 'text') return c
         return { ...c, grade: { ...(c.grade ?? defaultColorGrade()), ...patch } }
       })
     })
@@ -1643,7 +1829,17 @@ export const App: React.FC = () => {
       }
       if (mod && keyLower === 'd') {
         e.preventDefault()
-        if (selectedClipId) handleDuplicateClip(selectedClipId)
+        handleDuplicateClips()
+        return
+      }
+      if (mod && e.shiftKey && keyLower === 'c') {
+        e.preventDefault()
+        handleCopyAttributes()
+        return
+      }
+      if (mod && e.shiftKey && keyLower === 'v') {
+        e.preventDefault()
+        handlePasteAttributes()
         return
       }
 
@@ -1656,6 +1852,9 @@ export const App: React.FC = () => {
       } else if (e.code === 'Space') {
         e.preventDefault()
         void togglePlayback()
+      } else if (keyLower === 'z') {
+        e.preventDefault()
+        setFitSignal((v) => v + 1)
       } else if (keyLower === 'j') {
         e.preventDefault()
         void stepShuttle('reverse')
@@ -1690,9 +1889,9 @@ export const App: React.FC = () => {
         e.preventDefault()
         handleRippleTrim('tail')
       } else if (keyLower === 'd') {
-        if (selectedClipId) {
+        if (selectedClipIdsRef.current.size > 0 || selectedClipId) {
           e.preventDefault()
-          handleToggleMuteClip(selectedClipId)
+          handleToggleMuteClips()
         }
       } else if (keyLower === 'x') {
         e.preventDefault()
@@ -1707,11 +1906,21 @@ export const App: React.FC = () => {
       } else if (keyLower === 'r') {
         setStickyOn((v) => !v)
       } else if (keyLower === 'b') {
-        mutateProject((prev) => splitProjectAt(prev, playheadRef.current, selectedClipId ? new Set([selectedClipId]) : undefined))
+        const targets = selectedClipIdsRef.current.size > 0
+          ? selectedClipIdsRef.current
+          : selectedClipId
+            ? new Set([selectedClipId])
+            : undefined
+        mutateProject((prev) => splitProjectAt(prev, playheadRef.current, targets))
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedClipId) {
+        const targets = selectedClipIdsRef.current.size > 0
+          ? selectedClipIdsRef.current
+          : selectedClipId
+            ? new Set([selectedClipId])
+            : new Set<string>()
+        if (targets.size > 0) {
           e.preventDefault()
-          handleDeleteClip(selectedClipId, e.shiftKey)
+          handleDeleteClips(targets, e.shiftKey)
         }
       } else if (keyLower === 'm') {
         mutateProject((prev) => ({
@@ -1740,9 +1949,11 @@ export const App: React.FC = () => {
     handleOpenRoom,
     importFiles,
     createNewTab,
-    handleDuplicateClip,
-    handleToggleMuteClip,
-    handleDeleteClip,
+    handleDuplicateClips,
+    handleCopyAttributes,
+    handlePasteAttributes,
+    handleToggleMuteClips,
+    handleDeleteClips,
     handleRippleTrim,
     mutateProject,
     selectedClipId,
@@ -1780,11 +1991,17 @@ export const App: React.FC = () => {
     <div
       className="app-shell"
       onDragOver={(e) => {
+        if (draggingAssetRef.current || e.dataTransfer.types.includes('application/x-openeditroom-asset')) return
         e.preventDefault()
         setDragHover(true)
       }}
       onDragLeave={() => setDragHover(false)}
       onDrop={(e) => {
+        if (draggingAssetRef.current || e.dataTransfer.types.includes('application/x-openeditroom-asset')) {
+          draggingAssetRef.current = null
+          setDragHover(false)
+          return
+        }
         e.preventDefault()
         setDragHover(false)
         const files = Array.from(e.dataTransfer.files)
@@ -1866,13 +2083,21 @@ export const App: React.FC = () => {
         <button
           className="pill-btn mono"
           onClick={() => setShowMcpModal(true)}
-          title={`Configure local ${mcpStatus?.toolCount ?? 57}-tool full-software MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)`}
+          title={`Configure local ${mcpStatus?.toolCount ?? 62}-tool full-software MCP Server (Claude Code / Codex / Claude Desktop / Antigravity)`}
         >
           <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
           <span>
-            MCP {mcpStatus?.toolCount ?? 57} · :{mcpStatus?.port || 47920}
+            MCP {mcpStatus?.toolCount ?? 62} · :{mcpStatus?.port || 47920}
             {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
           </span>
+        </button>
+
+        <button
+          className={`pill-btn ${showHealthModal ? 'active' : ''}`}
+          onClick={() => setShowHealthModal(true)}
+          title="Run 7-point Project Health Check & one-click safe auto-fix"
+        >
+          <span>Health</span>
         </button>
 
         <button
@@ -2109,6 +2334,15 @@ export const App: React.FC = () => {
                 return (
                   <div
                     key={a.id}
+                    draggable
+                    onDragStart={(e) => {
+                      draggingAssetRef.current = a
+                      e.dataTransfer.setData('application/x-openeditroom-asset', a.id)
+                      e.dataTransfer.effectAllowed = 'copy'
+                    }}
+                    onDragEnd={() => {
+                      draggingAssetRef.current = null
+                    }}
                     className={`media-card ${isHidden ? 'is-hidden' : ''}`}
                     onDoubleClick={() => appendAssetToTimeline(a)}
                     onContextMenu={(e) => {
@@ -2220,13 +2454,15 @@ export const App: React.FC = () => {
         <aside className="inspector-pane" data-swarm-zone="inspector">
           <div className="pane-header">
             <span style={{ fontSize: 13, fontWeight: 600 }}>
-              {selectedClip
-                ? selectedClip.kind === 'text'
-                  ? 'Title'
-                  : selectedClip.kind === 'solid'
-                    ? 'Solid'
-                    : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip'
-                : 'Sequence'}
+              {selectedClipIds.size > 1
+                ? `${selectedClipIds.size} Clips Selected`
+                : selectedClip
+                  ? selectedClip.kind === 'text'
+                    ? 'Title'
+                    : selectedClip.kind === 'solid'
+                      ? 'Solid'
+                      : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip'
+                  : 'Sequence'}
             </span>
             <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10 }}>
               {selectedClip
@@ -2256,11 +2492,13 @@ export const App: React.FC = () => {
 
                 <InspectorCaptions
                   project={project}
+                  projectName={projectTitle}
                   playheadRef={playheadRef}
                   onMutateProject={mutateProject}
                   onLiveProject={liveProject}
                   onCommit={commitLive}
                   onSeek={(t) => seekTo(t)}
+                  onToast={(msg) => showToast(msg, 2600)}
                 />
               </>
             ) : (
@@ -2281,11 +2519,13 @@ export const App: React.FC = () => {
                     <div style={{ marginTop: 10 }}>
                       <InspectorCaptions
                         project={project}
+                        projectName={projectTitle}
                         playheadRef={playheadRef}
                         onMutateProject={mutateProject}
                         onLiveProject={liveProject}
                         onCommit={commitLive}
                         onSeek={(t) => seekTo(t)}
+                        onToast={(msg) => showToast(msg, 2600)}
                       />
                     </div>
                   )}
@@ -2310,7 +2550,38 @@ export const App: React.FC = () => {
                 {selectedClip.kind !== 'text' && selectedClip.kind !== 'audio' && (
                   <>
                     <div>
-                      <div className="section-label" style={{ marginBottom: 10 }}>GRADE (GPU WGSL)</div>
+                      <div
+                        className="section-label"
+                        style={{ marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                      >
+                        <span>GRADE (GPU WGSL)</span>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          <button
+                            type="button"
+                            className={`tool-btn ${grade.off ? 'active' : ''}`}
+                            style={{
+                              height: 18,
+                              fontSize: 10,
+                              padding: '0 6px',
+                              borderColor: grade.off ? 'var(--accent)' : undefined,
+                              color: grade.off ? 'var(--accent)' : undefined
+                            }}
+                            onClick={() => updateSelectedGrade({ off: !grade.off }, true)}
+                            title="A/B Bypass color grade comparison"
+                          >
+                            {grade.off ? 'A/B Off' : 'A/B'}
+                          </button>
+                          <button
+                            type="button"
+                            className="tool-btn"
+                            style={{ height: 18, fontSize: 10, padding: '0 6px' }}
+                            onClick={() => updateSelectedGrade(defaultColorGrade(), true)}
+                            title="Reset color grade to neutral"
+                          >
+                            Reset
+                          </button>
+                        </div>
+                      </div>
                       <div className="wheels-row">
                         <ColorWheel
                           label="Shadows"
@@ -2451,6 +2722,9 @@ export const App: React.FC = () => {
                   clip={selectedClip}
                   grade={grade}
                   histogram64={histogram64}
+                  scopes={videoScopes}
+                  scopeMode={scopeMode}
+                  onScopeModeChange={setScopeMode}
                   onUpdateGrade={(patch) => updateSelectedGrade(patch)}
                   onUpdateClipLive={updateSelectedClipLive}
                   onCommit={commitLive}
@@ -2491,7 +2765,13 @@ export const App: React.FC = () => {
             <button
               className="tool-btn"
               onClick={() =>
-                mutateProject((prev) => splitProjectAt(prev, playheadRef.current, selectedClipId ? new Set([selectedClipId]) : undefined))
+                mutateProject((prev) =>
+                  splitProjectAt(
+                    prev,
+                    playheadRef.current,
+                    selectedClipIds.size > 0 ? selectedClipIds : selectedClipId ? new Set([selectedClipId]) : undefined
+                  )
+                )
               }
               title="Split at playhead (B)"
             >
@@ -2499,10 +2779,11 @@ export const App: React.FC = () => {
             </button>
             <button
               className="tool-btn"
-              disabled={!selectedClipId}
+              disabled={selectedClipIds.size === 0 && !selectedClipId}
               onClick={() => {
-                if (!selectedClipId) return
-                handleDeleteClip(selectedClipId, false)
+                const targets = selectedClipIds.size > 0 ? selectedClipIds : selectedClipId ? new Set([selectedClipId]) : new Set<string>()
+                if (targets.size === 0) return
+                handleDeleteClips(targets, false)
               }}
               title="Delete (Del / Shift+Del for Ripple)"
             >
@@ -2528,9 +2809,55 @@ export const App: React.FC = () => {
             <button className="tool-btn" onClick={handleCloseGaps} title="Close all empty gaps on unlocked tracks">
               Close Gaps
             </button>
+            <button
+              className="tool-btn"
+              disabled={silenceCutBusy}
+              onClick={() => void handleRemoveSilences(selectedClipId ?? undefined)}
+              title="Detect & ripple-cut audio silences (-36dB, >=0.45s)"
+            >
+              {silenceCutBusy ? 'Cutting…' : 'Cut Silences'}
+            </button>
           </div>
 
           <div className="tool-group">
+            <div className="timeline-zoom-group" title="Timeline zoom (Ctrl+Wheel or Z to Fit)">
+              <button
+                type="button"
+                className="tool-btn mono"
+                style={{ padding: '0 6px' }}
+                onClick={() => setTimelinePps((p) => Math.max(12, Math.round(p / 1.35)))}
+                title="Zoom Out"
+              >
+                −
+              </button>
+              <input
+                type="range"
+                className="timeline-zoom-slider"
+                min={12}
+                max={360}
+                step={2}
+                value={Math.min(360, Math.round(timelinePps))}
+                onChange={(e) => setTimelinePps(Number(e.target.value))}
+              />
+              <button
+                type="button"
+                className="tool-btn mono"
+                style={{ padding: '0 6px' }}
+                onClick={() => setTimelinePps((p) => Math.min(600, Math.round(p * 1.35)))}
+                title="Zoom In"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                onClick={() => setFitSignal((v) => v + 1)}
+                title="Zoom to Fit full timeline (Z)"
+              >
+                Fit
+              </button>
+            </div>
+            <span className="tool-sep" />
             <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={() => setStripMode((v) => !v)}>Strip</button>
             <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={() => setSnapOn((v) => !v)} title="Toggle Snapping (S)">Snap</button>
             <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={() => setStickyOn((v) => !v)} title="Toggle Sticky Edges (R)">Sticky</button>
@@ -2648,16 +2975,22 @@ export const App: React.FC = () => {
 
           <TimelineCanvas
             project={project}
+            thumbs={thumbs}
             waveforms={waveforms}
             selectedClipId={selectedClipId}
+            selectedClipIds={selectedClipIds}
             tool={tool}
             stripMode={stripMode}
             snapOn={snapOn}
             stickyOn={stickyOn}
             themeKey={resolvedTheme}
+            pps={timelinePps}
+            onPpsChange={setTimelinePps}
+            fitSignal={fitSignal}
+            draggingAssetRef={draggingAssetRef}
             playheadRef={playheadRef}
             onSeek={(t, scrubAudio) => seekTo(t, Boolean(scrubAudio))}
-            onSelectClip={setSelectedClipId}
+            onSelectionChange={updateSelection}
             onSplitAt={(t, clipId) =>
               mutateProject((prev) => splitProjectAt(prev, t, clipId ? new Set([clipId]) : undefined))
             }
@@ -2687,6 +3020,29 @@ export const App: React.FC = () => {
                 }
               })
             }}
+            onMoveClips={(moves) => {
+              const map = new Map(moves.map((m) => [m.clipId, m]))
+              liveProject((prev) => ({
+                ...prev,
+                clips: prev.clips.map((c) => {
+                  const mv = map.get(c.id)
+                  if (!mv || isTrackLocked(prev, c.trackID)) return c
+                  return { ...c, start: Math.max(0, mv.start), trackID: mv.trackID || c.trackID }
+                })
+              }))
+            }}
+            onFadeClip={(clipId, side, nextFadeSec) => {
+              liveProject((prev) => ({
+                ...prev,
+                clips: prev.clips.map((c) => {
+                  if (c.id !== clipId || isTrackLocked(prev, c.trackID)) return c
+                  return side === 'in'
+                    ? { ...c, fadeIn: Math.max(0, Math.min(c.duration - c.fadeOut, nextFadeSec)) }
+                    : { ...c, fadeOut: Math.max(0, Math.min(c.duration - c.fadeIn, nextFadeSec)) }
+                })
+              }))
+            }}
+            onDropAssetAt={handleDropAssetAt}
             onCommitEdit={commitLive}
             onClipContextMenu={openClipContextMenu}
           />
@@ -2703,6 +3059,17 @@ export const App: React.FC = () => {
       )}
 
       {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+
+      {showHealthModal && (
+        <HealthCheckModal
+          project={project}
+          onApplyFixedProject={(nextProj, summaryMsg) => {
+            mutateProject(() => nextProj)
+            showToast(summaryMsg, 3200)
+          }}
+          onClose={() => setShowHealthModal(false)}
+        />
+      )}
 
       {showExport && (
         <ExportModal

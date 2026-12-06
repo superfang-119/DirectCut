@@ -33,6 +33,7 @@
 #include "openeditroom/magic_fastpath.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
+#include "openeditroom/project_health.hpp"
 #include "openeditroom/room_io.hpp"
 #include "openeditroom/text_renderer.hpp"
 
@@ -1107,14 +1108,14 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
-    // 2. Real JSON-RPC initialize + tools/list == 57 full-software tools
+    // 2. Real JSON-RPC initialize + tools/list == 62 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.0.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.1.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1126,7 +1127,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_57", tool_count == 57, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_62", tool_count == 62, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1302,8 +1303,8 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 57 &&
-          ws_j.value("version", "") == "1.0.0");
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 62 &&
+          ws_j.value("version", "") == "1.1.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1960,7 +1961,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.0.0" && ws_j.value("tool_count", 0) == 57 &&
+              ws_j.value("version", "") == "1.1.0" && ws_j.value("tool_count", 0) == 62 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -2178,8 +2179,449 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
     }
 }
 
+void write_pcm_stereo_wav_16bit(const fs::path& wav_path, const std::vector<float>& stereo_48k, uint32_t sample_rate = 48000) {
+    const uint32_t num_frames = static_cast<uint32_t>(stereo_48k.size() / 2);
+    const uint16_t channels = 2;
+    const uint16_t bits = 16;
+    const uint32_t byte_rate = sample_rate * channels * (bits / 8);
+    const uint16_t block_align = static_cast<uint16_t>(channels * (bits / 8));
+    const uint32_t data_bytes = num_frames * block_align;
+    const uint32_t riff_size = 36 + data_bytes;
+
+    std::ofstream ofs(wav_path, std::ios::binary | std::ios::trunc);
+    auto write_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+    auto write_u16 = [&](uint16_t v) { ofs.write(reinterpret_cast<const char*>(&v), 2); };
+
+    ofs.write("RIFF", 4); write_u32(riff_size); ofs.write("WAVE", 4);
+    ofs.write("fmt ", 4); write_u32(16); write_u16(1); write_u16(channels);
+    write_u32(sample_rate); write_u32(byte_rate); write_u16(block_align); write_u16(bits);
+    ofs.write("data", 4); write_u32(data_bytes);
+
+    std::vector<int16_t> samples(stereo_48k.size());
+    for (size_t i = 0; i < stereo_48k.size(); ++i) {
+        const double clamped = std::clamp(static_cast<double>(stereo_48k[i]), -1.0, 1.0);
+        samples[i] = static_cast<int16_t>(std::lround(clamped * 32767.0));
+    }
+    ofs.write(reinterpret_cast<const char*>(samples.data()), static_cast<std::streamsize>(samples.size() * sizeof(int16_t)));
+}
+
+void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v11_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    // ---- 1. #58 remove_silences (4 checks) ----
+    {
+        // Build 6.0s 48kHz stereo PCM: [0,1.5] tone, [1.5,2.7] silence, [2.7,4.0] tone, [4.0,5.0] silence, [5.0,6.0] tone
+        constexpr int kSR = 48000;
+        const size_t total_frames = static_cast<size_t>(kSR) * 6u;
+        std::vector<float> pcm(total_frames * 2u, 0.0f);
+        for (size_t i = 0; i < total_frames; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kSR);
+            const bool active = (t < 1.5) || (t >= 2.7 && t < 4.0) || (t >= 5.0);
+            if (active) {
+                const float s = 0.35f * static_cast<float>(std::sin(2.0 * kPi * 440.0 * t));
+                pcm[i * 2u] = s;
+                pcm[i * 2u + 1u] = s;
+            }
+        }
+
+        const auto spans = detect_silences_pcm(pcm, -36.0, 0.45, 0.08, kSR);
+        check("SILENCE.pcm_detect_two_pauses",
+              spans.size() == 2 &&
+              spans[0].start > 1.50 && spans[0].end < 2.68 && spans[0].duration > 0.90 &&
+              spans[1].start > 4.00 && spans[1].end < 4.98 && spans[1].duration > 0.70,
+              "spans=" + std::to_string(spans.size()));
+
+        // Linked A/V pair + downstream clip ripple cut with predecoded PCM injection
+        auto make_silence_proj = []() {
+            Project p = Project::make_default();
+            p.fps = 30.0;
+            MediaAsset a;
+            a.id = "SIL-ASSET-1";
+            a.name = "talk.mp4";
+            a.path = "/tmp/talk.mp4";
+            a.kind = MediaKind::Video;
+            a.duration = 6.0;
+            a.has_audio = true;
+            p.assets.push_back(a);
+
+            Clip v1; v1.id = "SV1"; v1.track_id = p.video_tracks[0].id; v1.kind = ClipKind::Video;
+            v1.asset_id = a.id; v1.link_id = "LINK-TALK-01"; v1.start = 0.0; v1.duration = 6.0; v1.source_start = 0.0;
+            Clip a1; a1.id = "SA1"; a1.track_id = p.audio_tracks[0].id; a1.kind = ClipKind::Audio;
+            a1.asset_id = a.id; a1.link_id = "LINK-TALK-01"; a1.start = 0.0; a1.duration = 6.0; a1.source_start = 0.0;
+            Clip v2; v2.id = "SV2"; v2.track_id = p.video_tracks[0].id; v2.kind = ClipKind::Solid;
+            v2.start = 6.0; v2.duration = 2.0;
+            p.clips = {v1, a1, v2};
+            return p;
+        };
+
+        std::unordered_map<std::string, std::vector<float>> predecoded;
+        predecoded["SIL-ASSET-1"] = pcm;
+
+        Project sp = make_silence_proj();
+        SilenceCutOptions sopts;
+        sopts.threshold_db = -36.0;
+        sopts.min_silence_sec = 0.45;
+        sopts.padding_sec = 0.08;
+        sopts.dry_run = false;
+        const auto srep = remove_silences_in_project(sp, sopts, &predecoded);
+
+        std::vector<const Clip*> v_parts, a_parts;
+        const Clip* sv2_after = nullptr;
+        for (const auto& c : sp.clips) {
+            if (c.id == "SV2") { sv2_after = &c; continue; }
+            if (c.kind == ClipKind::Video) v_parts.push_back(&c);
+            else if (c.kind == ClipKind::Audio) a_parts.push_back(&c);
+        }
+        std::sort(v_parts.begin(), v_parts.end(), [](const Clip* x, const Clip* y) { return x->start < y->start; });
+        std::sort(a_parts.begin(), a_parts.end(), [](const Clip* x, const Clip* y) { return x->start < y->start; });
+        bool pairs_ok = (v_parts.size() == 3 && a_parts.size() == 3);
+        std::set<std::string> uniq_links;
+        if (pairs_ok) {
+            for (size_t i = 0; i < 3; ++i) {
+                if (!v_parts[i]->link_id.has_value() || v_parts[i]->link_id != a_parts[i]->link_id) pairs_ok = false;
+                else uniq_links.insert(*v_parts[i]->link_id);
+                if (std::abs(v_parts[i]->start - a_parts[i]->start) > 1e-3 ||
+                    std::abs(v_parts[i]->duration - a_parts[i]->duration) > 1e-3) pairs_ok = false;
+            }
+            if (uniq_links.size() != 3) pairs_ok = false;
+        }
+        std::string inv_err;
+        const bool inv_ok = verify_project_invariants(sp, inv_err);
+        const bool sv2_rippled = sv2_after != nullptr && std::abs(sv2_after->start - (6.0 - srep.removed_seconds)) < 0.08;
+        check("SILENCE.ripple_cut_linked_av_and_invariants",
+              srep.segments_removed == 2 && srep.removed_seconds > 1.6 && srep.removed_seconds < 2.2 &&
+              pairs_ok && sv2_rippled && inv_ok,
+              "removed=" + std::to_string(srep.removed_seconds) + "s sv2=" + std::to_string(sv2_after ? sv2_after->start : -1.0) +
+              (inv_err.empty() ? "" : " err=" + inv_err));
+
+        // Dry run leaves project untouched; locked track skips silence cutting
+        Project sp_dry = make_silence_proj();
+        SilenceCutOptions dry_opts = sopts;
+        dry_opts.dry_run = true;
+        const auto dry_rep = remove_silences_in_project(sp_dry, dry_opts, &predecoded);
+
+        Project sp_lock = make_silence_proj();
+        sp_lock.audio_tracks[0].locked = true;
+        const auto lock_rep = remove_silences_in_project(sp_lock, sopts, &predecoded);
+        check("SILENCE.dry_run_and_locked_track_skip",
+              dry_rep.dry_run && dry_rep.segments_removed == 2 && sp_dry.clips.size() == 3 &&
+              lock_rep.segments_removed == 0 && sp_lock.clips.size() == 3);
+
+        // End-to-end real WAV file via MCP remove_silences + Magic Fast-Path + Swarm mapping
+        const fs::path wav_file = tmp_dir / "speech_with_pause.wav";
+        std::vector<float> wav_pcm(static_cast<size_t>(kSR) * 4u * 2u, 0.0f);
+        for (size_t i = 0; i < static_cast<size_t>(kSR) * 4u; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kSR);
+            if (t < 1.2 || t >= 2.8) {
+                const float s = 0.4f * static_cast<float>(std::sin(2.0 * kPi * 520.0 * t));
+                wav_pcm[i * 2u] = s;
+                wav_pcm[i * 2u + 1u] = s;
+            }
+        }
+        write_pcm_stereo_wav_16bit(wav_file, wav_pcm, static_cast<uint32_t>(kSR));
+
+        DecoderPool sdec(2);
+        McpEngine seng(sdec, gpu);
+        auto call_j = [&](const std::string& tname, const nlohmann::json& args) -> std::pair<bool, nlohmann::json> {
+            const auto r = seng.call_tool(tname, args);
+            const bool ok = !r.value("isError", true);
+            nlohmann::json parsed;
+            if (r.contains("content") && r["content"].is_array() && !r["content"].empty()) {
+                try { parsed = nlohmann::json::parse(r["content"][0].value("text", "{}")); } catch (...) {}
+            }
+            return {ok, parsed};
+        };
+        auto [imp_ok, imp_j] = call_j("import_media", {{"paths", {path_to_generic_utf8(wav_file)}}});
+        const std::string waid = (imp_ok && !imp_j["imported"].empty()) ? imp_j["imported"][0].value("id", "") : "";
+        auto [add_ok, add_j] = call_j("add_clip", {{"asset_id", waid}, {"start", 0.0}, {"duration", 4.0}, {"track", "A1"}});
+        (void)add_j;
+        auto [cut_ok, cut_j] = call_j("remove_silences", {{"threshold_db", -36.0}, {"min_silence_sec", 0.45}, {"padding_sec", 0.08}});
+        const auto fp_sil_zh = plan_magic_fast_path(seng.snapshot_project(), "\xE5\x8E\xBB\xE9\x9D\x99\xE9\x9F\xB3\xE5\x88\x87\xE6\xB0\x94\xE5\x8F\xA3", MagicContext{0.0, ""});
+        const auto fp_sil_en = plan_magic_fast_path(seng.snapshot_project(), "Remove silence pauses", MagicContext{0.0, ""});
+        const auto sw_sil = describe_swarm_event_for_tool("Magic AI", "remove_silences", nlohmann::json::object());
+        check("SILENCE.mcp_and_magic_fastpath",
+              imp_ok && add_ok && cut_ok &&
+              cut_j.value("segments_removed", 0) == 1 && cut_j.value("removed_seconds", 0.0) > 1.2 &&
+              seng.snapshot_project().clips.size() == 2 &&
+              fp_sil_zh.matched && fp_sil_zh.route == "remove_silences" &&
+              fp_sil_en.matched && fp_sil_en.route == "remove_silences" &&
+              sw_sil.value("zone", "") == "timeline",
+              "removed=" + std::to_string(cut_j.value("removed_seconds", 0.0)));
+    }
+
+    // ---- 2. #59 get_scopes 3-in-1 Video Scopes (4 checks) ----
+    {
+        auto make_solid_img = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
+            std::vector<uint8_t> img(static_cast<size_t>(w) * h * 4u, 255);
+            for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+                img[i * 4u + 0u] = r;
+                img[i * 4u + 1u] = g;
+                img[i * 4u + 2u] = b;
+            }
+            return img;
+        };
+
+        const auto img_r = make_solid_img(128, 64, 240, 12, 12);
+        const auto img_g = make_solid_img(128, 64, 12, 240, 12);
+        const auto img_b = make_solid_img(128, 64, 12, 12, 240);
+        const auto sc_r = compute_video_scopes(img_r.data(), 128, 64);
+        const auto sc_g = compute_video_scopes(img_g.data(), 128, 64);
+        const auto sc_b = compute_video_scopes(img_b.data(), 128, 64);
+        // 240 >> 2 == 60 -> row 63 - 60 = 3; 12 >> 2 == 3 -> row 63 - 3 = 60
+        check("SCOPES.pure_red_green_blue_channel_truth",
+              sc_r.color_cast == "red" && sc_r.parade_r[3u * 128u + 64u] == 255 && sc_r.parade_g[60u * 128u + 64u] == 255 &&
+              sc_g.color_cast == "green" && sc_g.parade_g[3u * 128u + 64u] == 255 &&
+              sc_b.color_cast == "blue" && sc_b.parade_b[3u * 128u + 64u] == 255 &&
+              sc_r.mean_r > 0.92 && sc_g.mean_g > 0.92 && sc_b.mean_b > 0.92,
+              "casts=" + sc_r.color_cast + "/" + sc_g.color_cast + "/" + sc_b.color_cast);
+
+        const auto img_gray = make_solid_img(128, 64, 128, 128, 128);
+        const auto sc_gray = compute_video_scopes(img_gray.data(), 128, 64);
+        // luma=128 -> l_bin=32 -> row=63-32=31
+        check("SCOPES.neutral_gray_and_waveform_row",
+              sc_gray.color_cast == "neutral" &&
+              sc_gray.histogram_luma[32] > 0.99f &&
+              sc_gray.waveform_luma[31u * 128u + 64u] == 255 &&
+              sc_gray.waveform_luma[0u * 128u + 64u] == 0 &&
+              std::abs(sc_gray.mean_luma - (128.0 / 255.0)) < 0.01);
+
+        DecoderPool scdec(2);
+        McpEngine sceng(scdec, gpu);
+        sceng.call_tool("add_solid", {{"color", "#E63020"}, {"start", 0.0}, {"duration", 2.0}, {"track", "V1"}});
+        auto call_sc = [&](const nlohmann::json& args) -> std::pair<bool, nlohmann::json> {
+            const auto r = sceng.call_tool("get_scopes", args);
+            const bool ok = !r.value("isError", true);
+            nlohmann::json parsed;
+            if (r.contains("content") && r["content"].is_array() && !r["content"].empty()) {
+                try { parsed = nlohmann::json::parse(r["content"][0].value("text", "{}")); } catch (...) {}
+            }
+            return {ok, parsed};
+        };
+        auto [c1_ok, c1_j] = call_sc({{"time", 0.5}, {"mode", "all"}, {"include_grids", false}});
+        auto [c2_ok, c2_j] = call_sc({{"time", 0.5}, {"mode", "parade"}, {"include_grids", true}});
+        check("SCOPES.mcp_get_scopes_compact_and_grids",
+              c1_ok && !c1_j.contains("grids") && c1_j["histogram_64"].size() == 64 &&
+              c1_j["stats"].value("color_cast", "") == "red" &&
+              c2_ok && c2_j.contains("grids") &&
+              c2_j["grids"].value("cols", 0) == 128 && c2_j["grids"].value("rows", 0) == 64 &&
+              c2_j["grids"].value("waveform_luma_b64", "").size() == 10924 &&
+              c2_j["grids"].value("parade_r_b64", "").size() == 10924);
+
+        const auto ui_r = sceng.call_tool("set_ui_state", {{"scope_mode", "parade"}, {"modal", "health"}});
+        const auto ws_r = sceng.call_tool("get_workspace_state", nlohmann::json::object());
+        const auto ws_j = nlohmann::json::parse(ws_r["content"][0].value("text", "{}"));
+        const auto sw_sc = describe_swarm_event_for_tool("Claude", "get_scopes", nlohmann::json::object());
+        check("SCOPES.ui_scope_mode_and_health_modal",
+              !ui_r.value("isError", true) && !ws_r.value("isError", true) &&
+              ws_j["ui"].value("scope_mode", "") == "parade" &&
+              ws_j["ui"].value("modal", "") == "health" &&
+              sw_sc.value("zone", "") == "inspector");
+    }
+
+    // ---- 3. #60 import_export_captions SRT / WebVTT (3 checks) ----
+    {
+        const std::string vtt_bom =
+            "\xEF\xBB\xBFWEBVTT\r\n\r\n"
+            "NOTE sample comment block\r\n"
+            "should be skipped\r\n\r\n"
+            "00:01.250 --> 00:03.500 align:center position:50%\r\n"
+            "Hello WebVTT\r\nSecond line\r\n\r\n"
+            "00:00:04.000 --> 00:00:06.200\r\n"
+            "\xE4\xBD\xA0\xE5\xA5\xBD OpenEditroom\r\n";
+        const auto vtt_cues = parse_subtitle_text(vtt_bom);
+
+        const std::string srt_sample =
+            "1\n00:00:00,500 --> 00:00:02,000\nFirst cue\n\n"
+            "2\n00:00:02,500 --> 00:00:04,750\nSecond cue\n";
+        const auto srt_cues = parse_subtitle_text(srt_sample);
+        check("CAPTIONS_IO.parse_srt_and_vtt_with_bom",
+              vtt_cues.size() == 2 &&
+              std::abs(vtt_cues[0].start - 1.25) < 1e-4 &&
+              vtt_cues[0].text == "Hello WebVTT\nSecond line" &&
+              std::abs(vtt_cues[1].start - 4.0) < 1e-4 &&
+              vtt_cues[1].text == "\xE4\xBD\xA0\xE5\xA5\xBD OpenEditroom" &&
+              srt_cues.size() == 2 && std::abs(srt_cues[1].end - 4.75) < 1e-4);
+
+        Project cp = Project::make_default();
+        cp.caption_fixes = std::map<std::string, std::string>{{"OpenEditRoom", "OpenEditroom"}, {"剪及", "剪辑"}};
+        CaptionTrack ct;
+        ct.hidden = false;
+        ct.overrides = {{0.5, "OpenEditRoom 自动剪及"}, {3.0, "Second subtitle"}};
+        cp.captions = ct;
+        const std::string out_srt = serialize_captions_srt(cp, true);
+        const std::string out_vtt = serialize_captions_vtt(cp, true);
+        const auto rt_srt = parse_subtitle_text(out_srt);
+        const auto rt_vtt = parse_subtitle_text(out_vtt);
+        check("CAPTIONS_IO.serialize_srt_vtt_with_fixes",
+              out_vtt.rfind("WEBVTT", 0) == 0 &&
+              out_srt.find("00:00:00,500 --> 00:00:03,000") != std::string::npos &&
+              rt_srt.size() == 2 && rt_srt[0].text == "OpenEditroom 自动剪辑" &&
+              rt_vtt.size() == 2 && rt_vtt[0].text == "OpenEditroom 自动剪辑");
+
+        DecoderPool cdec(2);
+        McpEngine ceng(cdec, gpu);
+        ceng.load_project(cp);
+        const std::string vtt_path = path_to_generic_utf8(tmp_dir / "roundtrip.vtt");
+        const std::string srt_path = path_to_generic_utf8(tmp_dir / "roundtrip.srt");
+        const auto r_exp_vtt = ceng.call_tool("import_export_captions", {{"action", "export"}, {"path", vtt_path}});
+        const auto r_exp_srt = ceng.call_tool("import_export_captions", {{"action", "export"}, {"path", srt_path}});
+        ceng.call_tool("set_captions", {{"remove", true}});
+        const auto r_imp_vtt = ceng.call_tool("import_export_captions", {{"action", "import"}, {"path", vtt_path}, {"replace", true}});
+        const Project after_imp = ceng.snapshot_project();
+        const auto sw_cap = describe_swarm_event_for_tool("Claude", "import_export_captions", nlohmann::json::object());
+        check("CAPTIONS_IO.mcp_import_export_roundtrip",
+              !r_exp_vtt.value("isError", true) && !r_exp_srt.value("isError", true) && !r_imp_vtt.value("isError", true) &&
+              fs::exists(utf8_to_path(vtt_path)) && fs::exists(utf8_to_path(srt_path)) &&
+              after_imp.captions.has_value() && after_imp.captions->overrides.size() == 2 &&
+              after_imp.captions->overrides[0].text == "OpenEditroom 自动剪辑" &&
+              sw_cap.value("zone", "") == "preview");
+    }
+
+    // ---- 4. #61 copy_attributes (2 checks) ----
+    {
+        Project ap = Project::make_default();
+        ap.video_tracks.push_back(Track::make(TrackKind::Video)); // V3 locked track
+        ap.video_tracks[2].locked = true;
+
+        Clip src; src.id = "CA-SRC"; src.track_id = ap.video_tracks[0].id; src.kind = ClipKind::Video;
+        src.start = 0.0; src.duration = 4.0;
+        ColorGrade sg; sg.look = "Film print"; sg.exposure = 0.65; sg.contrast = 18.0;
+        src.grade = sg;
+        ClipTransform st; st.scale = 1.35; st.x = 0.12;
+        src.transform = st;
+        src.mask = ClipMask{true, 0.5, 0.5, 0.8, 0.8, 12.0, 24.0, 15.0};
+        src.gain_db = -6.0; src.fade_in = 0.4; src.fade_out = 0.5;
+        src.voice_isolation = VoiceIsolation{true, 80.0};
+
+        Clip dst1; dst1.id = "CA-DST1"; dst1.track_id = ap.video_tracks[0].id; dst1.kind = ClipKind::Video;
+        dst1.start = 4.0; dst1.duration = 3.0;
+        Clip dst2; dst2.id = "CA-DST2"; dst2.track_id = ap.video_tracks[0].id; dst2.kind = ClipKind::Video;
+        dst2.start = 7.0; dst2.duration = 3.0;
+        Clip locked_dst; locked_dst.id = "CA-LOCK"; locked_dst.track_id = ap.video_tracks[2].id; locked_dst.kind = ClipKind::Video;
+        locked_dst.start = 0.0; locked_dst.duration = 3.0;
+        Clip aud_dst; aud_dst.id = "CA-AUD"; aud_dst.track_id = ap.audio_tracks[0].id; aud_dst.kind = ClipKind::Audio;
+        aud_dst.start = 0.0; aud_dst.duration = 3.0;
+
+        ap.clips = {src, dst1, dst2, locked_dst, aud_dst};
+        DecoderPool adec(2);
+        McpEngine aeng(adec, gpu);
+        aeng.load_project(ap);
+
+        const auto r1 = aeng.call_tool("copy_attributes", {
+            {"source_clip_id", "CA-SRC"},
+            {"target_clip_ids", {"CA-DST1", "CA-DST2"}}
+        });
+        const auto j1 = nlohmann::json::parse(r1["content"][0].value("text", "{}"));
+        const Project p1 = aeng.snapshot_project();
+        const Clip* c1 = p1.find_clip("CA-DST1");
+        const Clip* c2 = p1.find_clip("CA-DST2");
+        check("COPY_ATTRS.batch_paste_all_and_selective",
+              !r1.value("isError", true) && j1.value("updated_count", 0) == 2 &&
+              c1 != nullptr && c2 != nullptr &&
+              c1->grade.has_value() && c1->grade->look.value_or("") == "Film print" && std::abs(c1->grade->exposure - 0.65) < 1e-6 &&
+              c2->transform.has_value() && std::abs(c2->transform->scale - 1.35) < 1e-6 && std::abs(c2->transform->x - 0.12) < 1e-6 &&
+              c1->mask.has_value() && c1->mask->on &&
+              std::abs(c1->gain_db - (-6.0)) < 1e-6 &&
+              c2->voice_isolation.has_value() && c2->voice_isolation->on);
+
+        const auto r2 = aeng.call_tool("copy_attributes", {
+            {"source_clip_id", "CA-SRC"},
+            {"target_clip_ids", {"CA-LOCK", "CA-AUD"}},
+            {"attributes", {"grade", "transform"}}
+        });
+        const auto j2 = nlohmann::json::parse(r2["content"][0].value("text", "{}"));
+        const Project p2 = aeng.snapshot_project();
+        const Clip* lk = p2.find_clip("CA-LOCK");
+        const Clip* au = p2.find_clip("CA-AUD");
+        const auto sw_ca = describe_swarm_event_for_tool("Claude", "copy_attributes", nlohmann::json::object());
+        check("COPY_ATTRS.skips_locked_track_and_incompatible_audio",
+              !r2.value("isError", true) && j2.value("updated_count", -1) == 0 &&
+              j2["skipped_ids"].size() == 2 &&
+              lk != nullptr && !lk->grade.has_value() &&
+              au != nullptr && std::abs(au->gain_db) < 1e-6 &&
+              sw_ca.value("zone", "") == "inspector");
+    }
+
+    // ---- 5. #62 project_health_check 7-Category Audit & Safe Auto-Fix (3 checks) ----
+    {
+        const fs::path ok_file = tmp_dir / "unused_valid.bin";
+        {
+            std::ofstream ofs(ok_file, std::ios::binary | std::ios::trunc);
+            ofs << "valid";
+        }
+
+        Project hp = Project::make_default();
+        hp.fps = 30.0;
+        hp.audio_tracks[0].muted = true; // MUTED_CLIP_OR_TRACK
+
+        MediaAsset a_off; a_off.id = "H-OFF"; a_off.name = "missing.mp4"; a_off.path = "/nonexistent_openeditroom_v11/missing.mp4"; a_off.kind = MediaKind::Video; a_off.duration = 5.0;
+        MediaAsset a_unu; a_unu.id = "H-UNU"; a_unu.name = "unused.bin"; a_unu.path = path_to_generic_utf8(ok_file); a_unu.kind = MediaKind::Video; a_unu.duration = 5.0;
+        hp.assets = {a_off, a_unu};
+        hp.hidden_media = std::vector<std::string>{"H-UNU"};
+
+        Clip c_off; c_off.id = "HC-1"; c_off.track_id = hp.video_tracks[0].id; c_off.kind = ClipKind::Video; c_off.asset_id = "H-OFF"; c_off.start = 0.0; c_off.duration = 2.0;
+        Clip c_gap; c_gap.id = "HC-2"; c_gap.track_id = hp.video_tracks[0].id; c_gap.kind = ClipKind::Solid; c_gap.start = 4.0; c_gap.duration = 2.0; c_gap.link_id = "ORPHAN-LINK-99";
+        Clip c_mut; c_mut.id = "HC-3"; c_mut.track_id = hp.audio_tracks[0].id; c_mut.kind = ClipKind::Audio; c_mut.start = 0.0; c_mut.duration = 2.0;
+        Clip c_tit; c_tit.id = "HC-4"; c_tit.track_id = hp.video_tracks[1].id; c_tit.kind = ClipKind::Text; c_tit.start = 0.0; c_tit.duration = 2.0;
+        c_tit.text.text = "Out of Safe Zone"; c_tit.text.x = 0.02; c_tit.text.y = 0.98;
+        hp.clips = {c_off, c_gap, c_mut, c_tit};
+
+        HealthCheckOptions hopts;
+        hopts.auto_fix = false;
+        hopts.check_loudness = true;
+        hopts.measured_lufs = -8.2;
+        hopts.measured_true_peak_dbtp = -0.2;
+        const auto hrep = run_project_health_check(hp, hopts);
+
+        std::set<std::string> codes;
+        for (const auto& hi : hrep.issues) codes.insert(hi.code);
+        check("HEALTH.diagnose_7_categories",
+              codes.count("MISSING_MEDIA") && codes.count("UNUSED_MEDIA") &&
+              codes.count("TIMELINE_GAP") && codes.count("ORPHAN_LINK") &&
+              codes.count("MUTED_CLIP_OR_TRACK") && codes.count("TITLE_SAFE_AREA") &&
+              codes.count("LOUDNESS_RISK") && hrep.score < 70 && hrep.errors >= 1,
+              "score=" + std::to_string(hrep.score) + " categories=" + std::to_string(codes.size()));
+
+        // Safe auto_fix must close gaps, clear orphan links, clamp title safe area, raise score,
+        // and MUST preserve UNUSED_MEDIA by default!
+        HealthCheckOptions fix_opts;
+        fix_opts.auto_fix = true;
+        fix_opts.prune_unused_media = false;
+        const auto frep = run_project_health_check(hp, fix_opts);
+        const Clip* c2_after = hp.find_clip("HC-2");
+        const Clip* ct_after = hp.find_clip("HC-4");
+        check("HEALTH.auto_fix_preserves_unused_media_by_default",
+              frep.project_mutated && frep.score > hrep.score &&
+              c2_after != nullptr && std::abs(c2_after->start - 2.0) < 1e-4 && !c2_after->link_id.has_value() &&
+              ct_after != nullptr && ct_after->text.x >= 0.1 && ct_after->text.y <= 0.9 &&
+              hp.find_asset("H-UNU") != nullptr,
+              "score_before=" + std::to_string(hrep.score) + " score_after=" + std::to_string(frep.score));
+
+        // Explicit prune_unused_media via MCP + Magic Fast-Path + Swarm mapping
+        DecoderPool hdec(2);
+        McpEngine heng(hdec, gpu);
+        heng.load_project(hp);
+        const auto r_prune = heng.call_tool("project_health_check", {{"auto_fix", true}, {"prune_unused_media", true}});
+        const Project after_prune = heng.snapshot_project();
+        const auto fp_hc_zh = plan_magic_fast_path(after_prune, "\xE5\xB7\xA5\xE7\xA8\x8B\xE4\xBD\x93\xE6\xA3\x80", MagicContext{0.0, ""});
+        const auto fp_hc_en = plan_magic_fast_path(after_prune, "Run health check and fix", MagicContext{0.0, ""});
+        const auto sw_hc = describe_swarm_event_for_tool("Magic AI", "project_health_check", nlohmann::json::object());
+        check("HEALTH.explicit_prune_and_magic_fastpath",
+              !r_prune.value("isError", true) &&
+              after_prune.find_asset("H-UNU") == nullptr &&
+              !after_prune.hidden_media.has_value() &&
+              fp_hc_zh.matched && fp_hc_zh.route == "project_health_check" && !fp_hc_zh.mutates_project &&
+              fp_hc_en.matched && fp_hc_en.route == "project_health_check" && fp_hc_en.mutates_project &&
+              sw_hc.value("zone", "") == "topbar");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.0.0 Format & Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== OpenEditroom v1.1.0 Format & Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -2409,7 +2851,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.0.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== OpenEditroom v1.1.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -2608,7 +3050,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.0.0 (Phase 5 v1.0.0 Full Editroom Parity | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 57 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.1.0 (v1.1.0 Beyond Editroom | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + miniaudio + 62 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -2671,7 +3113,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.0.0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.1.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -2692,6 +3134,7 @@ int main(int argc, char** argv) {
         test_mcp_server_44_tools_and_sandbox(gpu);
         test_phase4_magic_fastpath_and_swarm(gpu);
         test_phase5_v1_contracts_and_invariants(gpu);
+        test_v1_1_beyond_editroom_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -2702,7 +3145,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.0.0\n"
+    std::cout << "OpenEditroom Native CLI v1.1.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --format-check [--allow-no-gpu]\n"

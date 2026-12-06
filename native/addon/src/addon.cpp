@@ -1,12 +1,16 @@
 #include <napi.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -14,6 +18,7 @@
 
 #include "openeditroom/ai_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
+#include "openeditroom/audio_mastering.hpp"
 #include "openeditroom/color_grade.hpp"
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/fcpxml_exporter.hpp"
@@ -21,7 +26,9 @@
 #include "openeditroom/magic_fastpath.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/media_engine.hpp"
+#include "openeditroom/project_health.hpp"
 #include "openeditroom/room_io.hpp"
+#include "openeditroom/text_renderer.hpp"
 
 namespace {
 
@@ -331,7 +338,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "1.0.0");
+    obj.Set("version", "1.1.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
@@ -883,6 +890,285 @@ Napi::Value DescribeSwarmEventNative(const Napi::CallbackInfo& info) {
     return Napi::String::New(env, openeditroom::describe_swarm_event_for_tool(client, tool, args).dump());
 }
 
+Napi::Value json_to_napi(Napi::Env env, const nlohmann::json& j) {
+    if (j.is_null()) return env.Null();
+    if (j.is_boolean()) return Napi::Boolean::New(env, j.get<bool>());
+    if (j.is_number_integer()) return Napi::Number::New(env, static_cast<double>(j.get<int64_t>()));
+    if (j.is_number_unsigned()) return Napi::Number::New(env, static_cast<double>(j.get<uint64_t>()));
+    if (j.is_number_float()) return Napi::Number::New(env, j.get<double>());
+    if (j.is_string()) return Napi::String::New(env, j.get<std::string>());
+    if (j.is_array()) {
+        Napi::Array arr = Napi::Array::New(env, j.size());
+        for (size_t i = 0; i < j.size(); ++i) arr.Set(static_cast<uint32_t>(i), json_to_napi(env, j[i]));
+        return arr;
+    }
+    if (j.is_object()) {
+        Napi::Object obj = Napi::Object::New(env);
+        for (auto it = j.begin(); it != j.end(); ++it) obj.Set(it.key(), json_to_napi(env, it.value()));
+        return obj;
+    }
+    return env.Null();
+}
+
+Napi::Value ComputeVideoScopesNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const double time_sec = (info.Length() >= 1 && info[0].IsNumber()) ? info[0].As<Napi::Number>().DoubleValue() : 0.0;
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const double aspect = static_cast<double>(std::max(1, st.project.width)) / static_cast<double>(std::max(1, st.project.height));
+    uint32_t out_w = 320, out_h = 180;
+    if (aspect >= 1.0) {
+        out_w = 320;
+        out_h = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(320.0 / aspect)) / 2) * 2);
+    } else {
+        out_h = 320;
+        out_w = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(320.0 * aspect)) / 2) * 2);
+    }
+    const auto rgba = openeditroom::render_project_frame(st.project, time_sec, out_w, out_h, st.decoders, st.gpu);
+    const auto sc = openeditroom::compute_video_scopes(rgba.data(), out_w, out_h);
+
+    auto make_u8 = [&](const std::vector<uint8_t>& v) {
+        auto arr = Napi::Uint8Array::New(env, v.size());
+        if (!v.empty()) std::memcpy(arr.Data(), v.data(), v.size());
+        return arr;
+    };
+    auto hist = Napi::Float32Array::New(env, 64);
+    for (size_t i = 0; i < 64; ++i) hist[i] = sc.histogram_luma[i];
+
+    Napi::Object stats = Napi::Object::New(env);
+    stats.Set("meanLuma", sc.mean_luma);
+    stats.Set("meanR", sc.mean_r);
+    stats.Set("meanG", sc.mean_g);
+    stats.Set("meanB", sc.mean_b);
+    stats.Set("p5", sc.p5);
+    stats.Set("p50", sc.p50);
+    stats.Set("p95", sc.p95);
+    stats.Set("clippedBlackPct", sc.clipped_black_pct);
+    stats.Set("clippedWhitePct", sc.clipped_white_pct);
+    stats.Set("clippedRPct", sc.clipped_r_pct);
+    stats.Set("clippedGPct", sc.clipped_g_pct);
+    stats.Set("clippedBPct", sc.clipped_b_pct);
+    stats.Set("colorCast", sc.color_cast);
+    // Snake_case aliases aligned with MCP get_scopes
+    stats.Set("mean_luma", sc.mean_luma);
+    stats.Set("mean_r", sc.mean_r);
+    stats.Set("mean_g", sc.mean_g);
+    stats.Set("mean_b", sc.mean_b);
+    stats.Set("clipped_black_pct", sc.clipped_black_pct);
+    stats.Set("clipped_white_pct", sc.clipped_white_pct);
+    stats.Set("clipped_r_pct", sc.clipped_r_pct);
+    stats.Set("clipped_g_pct", sc.clipped_g_pct);
+    stats.Set("clipped_b_pct", sc.clipped_b_pct);
+    stats.Set("color_cast", sc.color_cast);
+
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("width", out_w);
+    out.Set("height", out_h);
+    out.Set("cols", openeditroom::VideoScopes::kCols);
+    out.Set("rows", openeditroom::VideoScopes::kRows);
+    out.Set("histogram", hist);
+    out.Set("waveformLuma", make_u8(sc.waveform_luma));
+    out.Set("paradeR", make_u8(sc.parade_r));
+    out.Set("paradeG", make_u8(sc.parade_g));
+    out.Set("paradeB", make_u8(sc.parade_b));
+    out.Set("stats", stats);
+    return out;
+}
+
+Napi::Value RemoveSilencesNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    nlohmann::json args = nlohmann::json::object();
+    if (info.Length() >= 1 && info[0].IsString()) {
+        try { args = nlohmann::json::parse(info[0].As<Napi::String>().Utf8Value()); } catch (...) {}
+    }
+
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto res = st.mcp.call_tool("remove_silences", args, "OpenEditroomUI", "");
+    const bool is_err = res.value("isError", false);
+    const std::string txt = (res.contains("content") && res["content"].is_array() && !res["content"].empty())
+        ? res["content"][0].value("text", "{}") : "{}";
+
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("ok", !is_err);
+    if (is_err) {
+        out.Set("error", txt);
+        return out;
+    }
+    if (!args.value("dry_run", false)) {
+        st.project = st.mcp.snapshot_project();
+        st.audio.mixer().set_project(st.project);
+        enqueue_timeline_audio_assets_locked(st);
+    }
+    out.Set("roomJson", st.mcp.serialize_project_json());
+    try {
+        out.Set("report", json_to_napi(env, nlohmann::json::parse(txt)));
+    } catch (...) {
+        out.Set("report", Napi::Object::New(env));
+    }
+    return out;
+}
+
+Napi::Value ImportCaptionsFileNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Object out = Napi::Object::New(env);
+    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString()) {
+        out.Set("ok", false);
+        out.Set("error", "Expected (roomJson, filePath, replace?)");
+        return out;
+    }
+    try {
+        auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const std::string path_str = info[1].As<Napi::String>().Utf8Value();
+        const bool replace = (info.Length() >= 3 && info[2].IsBoolean()) ? info[2].As<Napi::Boolean>().Value() : true;
+
+        std::ifstream ifs(openeditroom::utf8_to_path(path_str), std::ios::binary);
+        if (!ifs) {
+            out.Set("ok", false);
+            out.Set("error", "Cannot open subtitle file: " + path_str);
+            return out;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const auto cues = openeditroom::parse_subtitle_text(oss.str());
+        if (!doc.project.captions.has_value()) doc.project.captions = openeditroom::CaptionTrack{};
+        doc.project.captions->hidden = false;
+        if (replace) doc.project.captions->overrides.clear();
+        for (const auto& cue : cues) {
+            std::string body = cue.text;
+            if (doc.project.caption_fixes.has_value() && !doc.project.caption_fixes->empty()) {
+                std::vector<std::pair<std::string, std::string>> rules(
+                    doc.project.caption_fixes->begin(), doc.project.caption_fixes->end()
+                );
+                std::sort(rules.begin(), rules.end(), [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+                for (const auto& [from, to] : rules) {
+                    if (from.empty() || from == to) continue;
+                    size_t pos = 0;
+                    while ((pos = body.find(from, pos)) != std::string::npos) {
+                        body.replace(pos, from.size(), to);
+                        pos += to.size();
+                    }
+                }
+            }
+            doc.project.captions->overrides.push_back({cue.start, std::move(body)});
+        }
+        std::sort(doc.project.captions->overrides.begin(), doc.project.captions->overrides.end(),
+                  [](const openeditroom::CaptionOverride& a, const openeditroom::CaptionOverride& b) { return a.time < b.time; });
+
+        out.Set("ok", true);
+        out.Set("cueCount", static_cast<uint32_t>(cues.size()));
+        out.Set("roomJson", openeditroom::serialize_room(doc));
+    } catch (const std::exception& ex) {
+        out.Set("ok", false);
+        out.Set("error", ex.what());
+    }
+    return out;
+}
+
+Napi::Value ExportCaptionsFileNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Object out = Napi::Object::New(env);
+    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString()) {
+        out.Set("ok", false);
+        out.Set("error", "Expected (roomJson, filePath, format?)");
+        return out;
+    }
+    try {
+        const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const std::string path_str = info[1].As<Napi::String>().Utf8Value();
+        std::string fmt = (info.Length() >= 3 && info[2].IsString()) ? info[2].As<Napi::String>().Utf8Value() : "";
+        const auto fp = openeditroom::utf8_to_path(path_str);
+        if (fmt.empty()) {
+            std::string ext = fp.extension().string();
+            for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            fmt = (ext == ".vtt") ? "vtt" : "srt";
+        }
+        std::error_code ec;
+        if (fp.has_parent_path()) std::filesystem::create_directories(fp.parent_path(), ec);
+        const std::string payload = (fmt == "vtt")
+            ? openeditroom::serialize_captions_vtt(doc.project, true)
+            : openeditroom::serialize_captions_srt(doc.project, true);
+        std::ofstream ofs(fp, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            out.Set("ok", false);
+            out.Set("error", "Cannot open output subtitle file: " + path_str);
+            return out;
+        }
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        ofs.flush();
+        const size_t cue_count = openeditroom::parse_subtitle_text(payload).size();
+        out.Set("ok", true);
+        out.Set("format", fmt);
+        out.Set("path", path_str);
+        out.Set("cueCount", static_cast<uint32_t>(cue_count));
+    } catch (const std::exception& ex) {
+        out.Set("ok", false);
+        out.Set("error", ex.what());
+    }
+    return out;
+}
+
+Napi::Value RunProjectHealthCheckNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Object out = Napi::Object::New(env);
+    if (info.Length() < 1 || !info[0].IsString()) {
+        out.Set("ok", false);
+        out.Set("error", "Expected (roomJson, optsJson?)");
+        return out;
+    }
+    try {
+        auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        nlohmann::json opts_j = nlohmann::json::object();
+        if (info.Length() >= 2 && info[1].IsString()) {
+            try { opts_j = nlohmann::json::parse(info[1].As<Napi::String>().Utf8Value()); } catch (...) {}
+        }
+        openeditroom::HealthCheckOptions opts;
+        opts.auto_fix = opts_j.value("auto_fix", false);
+        opts.prune_unused_media = opts_j.value("prune_unused_media", false);
+        opts.check_loudness = opts_j.value("check_loudness", false);
+        if (opts_j.contains("fix_codes") && opts_j["fix_codes"].is_array()) {
+            for (const auto& fc : opts_j["fix_codes"]) {
+                if (fc.is_string()) opts.fix_codes.insert(fc.get<std::string>());
+            }
+        }
+        if (opts.check_loudness && doc.project.duration() > 0.05) {
+            openeditroom::AudioMixerCore mixer;
+            mixer.set_project(doc.project);
+            for (const auto& a : doc.project.assets) {
+                if (!a.has_audio && a.kind != openeditroom::MediaKind::Audio) continue;
+                auto pcm = openeditroom::decode_audio_48k_stereo(a.playable_path.value_or(a.path), 180.0);
+                if (!pcm.empty()) mixer.register_pcm_asset(a.id, std::move(pcm));
+            }
+            const double span = std::min(doc.project.duration(), 180.0);
+            const int64_t total_samples = static_cast<int64_t>(std::llround(span * openeditroom::AudioMixerCore::kSampleRate));
+            if (total_samples > 0) {
+                std::vector<float> buf(static_cast<size_t>(total_samples) * 2, 0.0f);
+                constexpr int64_t kChunk = 8192;
+                for (int64_t off = 0; off < total_samples; off += kChunk) {
+                    const size_t n = static_cast<size_t>(std::min<int64_t>(kChunk, total_samples - off));
+                    mixer.render_block(off, buf.data() + static_cast<size_t>(off) * 2, n);
+                }
+                const auto lu = openeditroom::measure_loudness_bs1770(buf.data(), static_cast<size_t>(total_samples));
+                if (lu.valid) {
+                    opts.measured_lufs = lu.lufs;
+                    opts.measured_true_peak_dbtp = lu.true_peak_dbtp;
+                }
+            }
+        }
+
+        const auto rep = openeditroom::run_project_health_check(doc.project, opts);
+        const auto rep_j = rep.to_json();
+        out.Set("ok", true);
+        out.Set("mutated", rep.project_mutated);
+        out.Set("roomJson", openeditroom::serialize_room(doc));
+        out.Set("report", json_to_napi(env, rep_j));
+    } catch (const std::exception& ex) {
+        out.Set("ok", false);
+        out.Set("error", ex.what());
+    }
+    return out;
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("getCoreInfo", Napi::Function::New(env, GetCoreInfo));
     exports.Set("initEngine", Napi::Function::New(env, InitEngine));
@@ -921,6 +1207,11 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("commitDraft", Napi::Function::New(env, CommitDraftNative));
     exports.Set("discardDraft", Napi::Function::New(env, DiscardDraftNative));
     exports.Set("describeSwarmEvent", Napi::Function::New(env, DescribeSwarmEventNative));
+    exports.Set("computeVideoScopes", Napi::Function::New(env, ComputeVideoScopesNative));
+    exports.Set("removeSilences", Napi::Function::New(env, RemoveSilencesNative));
+    exports.Set("importCaptionsFile", Napi::Function::New(env, ImportCaptionsFileNative));
+    exports.Set("exportCaptionsFile", Napi::Function::New(env, ExportCaptionsFileNative));
+    exports.Set("runProjectHealthCheck", Napi::Function::New(env, RunProjectHealthCheckNative));
     return exports;
 }
 

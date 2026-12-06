@@ -634,3 +634,421 @@ export function duplicateClipInProject(p: Project, clipId: string): { project: P
     newClipId: primaryNewId
   }
 }
+
+export type ClipAttributeCategory = 'grade' | 'effects' | 'transform' | 'audio'
+
+export interface CopiedClipAttributes {
+  sourceKind: Clip['kind']
+  sourceName: string
+  grade?: ColorGrade
+  effects?: {
+    hueSaturation?: HueSaturation
+    levels?: LevelsAdjust
+    mask?: ClipMask
+    greenScreen?: ChromaKey
+    dropShadow?: DropShadow
+  }
+  transform?: ClipTransform
+  audio?: {
+    gainDB: number
+    fadeIn: number
+    fadeOut: number
+    fadeInCurve?: Clip['fadeInCurve']
+    fadeOutCurve?: Clip['fadeOutCurve']
+    voiceIsolation?: VoiceIsolation
+  }
+}
+
+export function extractClipAttributes(
+  clip: Clip,
+  sourceName = 'Clip',
+  categories: ClipAttributeCategory[] = ['grade', 'effects', 'transform', 'audio']
+): CopiedClipAttributes {
+  const catSet = new Set(categories)
+  const out: CopiedClipAttributes = { sourceKind: clip.kind, sourceName }
+  if (catSet.has('grade') && clip.grade) {
+    out.grade = JSON.parse(JSON.stringify(clip.grade)) as ColorGrade
+  }
+  if (catSet.has('effects')) {
+    out.effects = {
+      hueSaturation: clip.hueSaturation ? (JSON.parse(JSON.stringify(clip.hueSaturation)) as HueSaturation) : undefined,
+      levels: clip.levels ? { ...clip.levels } : undefined,
+      mask: clip.mask ? { ...clip.mask } : undefined,
+      greenScreen: clip.greenScreen ? { ...clip.greenScreen } : undefined,
+      dropShadow: clip.dropShadow ? { ...clip.dropShadow, color: { ...clip.dropShadow.color } } : undefined
+    }
+  }
+  if (catSet.has('transform') && clip.transform) {
+    out.transform = JSON.parse(JSON.stringify(clip.transform)) as ClipTransform
+  }
+  if (catSet.has('audio')) {
+    out.audio = {
+      gainDB: clip.gainDB,
+      fadeIn: clip.fadeIn,
+      fadeOut: clip.fadeOut,
+      fadeInCurve: clip.fadeInCurve,
+      fadeOutCurve: clip.fadeOutCurve,
+      voiceIsolation: clip.voiceIsolation ? { ...clip.voiceIsolation } : undefined
+    }
+  }
+  return out
+}
+
+export function applyClipAttributesToProject(
+  p: Project,
+  targetIds: Set<string>,
+  copied: CopiedClipAttributes,
+  categories: ClipAttributeCategory[] = ['grade', 'effects', 'transform', 'audio']
+): { project: Project; updatedCount: number; skippedCount: number } {
+  if (targetIds.size === 0) return { project: p, updatedCount: 0, skippedCount: 0 }
+  const catSet = new Set(categories)
+  let updatedCount = 0
+  let skippedCount = 0
+
+  const nextClips = p.clips.map((c) => {
+    if (!targetIds.has(c.id)) return c
+    if (isTrackLocked(p, c.trackID)) {
+      skippedCount += 1
+      return c
+    }
+    const isVisual = c.kind === 'video' || c.kind === 'image' || c.kind === 'solid'
+    const hasAudio = c.kind === 'video' || c.kind === 'audio'
+    let changed = false
+    const next: Clip = { ...c }
+
+    if (catSet.has('grade') && isVisual && copied.grade) {
+      next.grade = JSON.parse(JSON.stringify(copied.grade)) as ColorGrade
+      changed = true
+    }
+    if (catSet.has('effects') && isVisual && copied.effects) {
+      next.hueSaturation = copied.effects.hueSaturation
+        ? (JSON.parse(JSON.stringify(copied.effects.hueSaturation)) as HueSaturation)
+        : undefined
+      next.levels = copied.effects.levels ? { ...copied.effects.levels } : undefined
+      next.mask = copied.effects.mask ? { ...copied.effects.mask } : undefined
+      next.greenScreen = copied.effects.greenScreen ? { ...copied.effects.greenScreen } : undefined
+      next.dropShadow = copied.effects.dropShadow
+        ? { ...copied.effects.dropShadow, color: { ...copied.effects.dropShadow.color } }
+        : undefined
+      changed = true
+    }
+    if (catSet.has('transform') && isVisual && copied.transform) {
+      next.transform = JSON.parse(JSON.stringify(copied.transform)) as ClipTransform
+      changed = true
+    }
+    if (catSet.has('audio') && copied.audio) {
+      if (hasAudio) {
+        next.gainDB = copied.audio.gainDB
+        next.fadeIn = Math.min(copied.audio.fadeIn, c.duration)
+        next.fadeOut = Math.min(copied.audio.fadeOut, Math.max(0, c.duration - next.fadeIn))
+        next.fadeInCurve = copied.audio.fadeInCurve
+        next.fadeOutCurve = copied.audio.fadeOutCurve
+        next.voiceIsolation = copied.audio.voiceIsolation ? { ...copied.audio.voiceIsolation } : undefined
+        changed = true
+      } else if (isVisual || c.kind === 'text') {
+        next.fadeIn = Math.min(copied.audio.fadeIn, c.duration)
+        next.fadeOut = Math.min(copied.audio.fadeOut, Math.max(0, c.duration - next.fadeIn))
+        changed = true
+      }
+    }
+
+    if (changed) {
+      updatedCount += 1
+      return clampClipFades(next)
+    }
+    skippedCount += 1
+    return c
+  })
+
+  return {
+    project: updatedCount > 0 ? { ...p, clips: nextClips } : p,
+    updatedCount,
+    skippedCount
+  }
+}
+
+export function duplicateClipsInProject(
+  p: Project,
+  clipIds: Set<string>
+): { project: Project; newClipIds: string[]; primaryNewId: string | null } {
+  if (clipIds.size === 0) return { project: p, newClipIds: [], primaryNewId: null }
+  const expanded = new Set<string>()
+  for (const c of p.clips) {
+    if (!clipIds.has(c.id) || isTrackLocked(p, c.trackID)) continue
+    expanded.add(c.id)
+    if (c.linkID) {
+      for (const other of p.clips) {
+        if (other.linkID === c.linkID && !isTrackLocked(p, other.trackID)) {
+          expanded.add(other.id)
+        }
+      }
+    }
+  }
+  const targets = p.clips.filter((c) => expanded.has(c.id))
+  if (targets.length === 0) return { project: p, newClipIds: [], primaryNewId: null }
+
+  const minStart = Math.min(...targets.map((c) => c.start))
+  const maxEnd = Math.max(...targets.map((c) => c.start + c.duration))
+  const offset = Math.max(0.1, maxEnd - minStart)
+  const linkRemap = new Map<string, string>()
+
+  const clones: Clip[] = []
+  const newClipIds: string[] = []
+  let primaryNewId: string | null = null
+
+  for (const c of targets) {
+    const newId = makeUuid()
+    if (!primaryNewId && clipIds.has(c.id)) primaryNewId = newId
+    let newLink: string | undefined
+    if (c.linkID) {
+      if (!linkRemap.has(c.linkID)) linkRemap.set(c.linkID, makeUuid())
+      newLink = linkRemap.get(c.linkID)
+    }
+    newClipIds.push(newId)
+    clones.push({
+      ...c,
+      id: newId,
+      linkID: newLink,
+      start: c.start + offset,
+      transitionIn: undefined,
+      color: { ...c.color },
+      text: {
+        ...c.text,
+        color: { ...c.text.color },
+        outline: c.text.outline ? { ...c.text.outline, color: { ...c.text.outline.color } } : undefined,
+        shadow: c.text.shadow ? { ...c.text.shadow, color: { ...c.text.shadow.color } } : undefined
+      },
+      grade: c.grade
+        ? {
+            ...c.grade,
+            shadows: { ...c.grade.shadows },
+            midtones: { ...c.grade.midtones },
+            highlights: { ...c.grade.highlights }
+          }
+        : undefined
+    })
+  }
+
+  return {
+    project: { ...p, clips: [...p.clips, ...clones] },
+    newClipIds,
+    primaryNewId: primaryNewId ?? newClipIds[0] ?? null
+  }
+}
+
+export function dropAssetOntoTimeline(
+  p: Project,
+  asset: MediaAsset,
+  startSec: number,
+  preferredTrackId?: string
+): { project: Project; primaryClipId: string | null } {
+  const start = Math.max(0, startSec)
+  const duration = Math.max(0.2, asset.duration || (asset.kind === 'image' ? 4.0 : 5.0))
+
+  if (asset.kind === 'audio') {
+    const targetTrack =
+      p.audioTracks.find((t) => t.id === preferredTrackId && !t.locked) ??
+      p.audioTracks.find((t) => !t.locked)
+    if (!targetTrack) return { project: p, primaryClipId: null }
+    const id = makeUuid()
+    const clip: Clip = {
+      id,
+      trackID: targetTrack.id,
+      kind: 'audio',
+      assetID: asset.id,
+      start,
+      duration,
+      sourceStart: 0,
+      speed: 1,
+      fadeIn: 0,
+      fadeOut: 0,
+      gainDB: 0,
+      color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+      text: defaultTextStyle('Text')
+    }
+    return { project: { ...p, clips: [...p.clips, clip] }, primaryClipId: id }
+  }
+
+  const videoTrack =
+    p.videoTracks.find((t) => t.id === preferredTrackId && !t.locked) ??
+    p.videoTracks.find((t) => !t.locked)
+  if (!videoTrack) return { project: p, primaryClipId: null }
+
+  const audioTrack = p.audioTracks.find((t) => !t.locked)
+  const linkID = asset.kind === 'video' && asset.hasAudio && audioTrack ? makeUuid() : undefined
+  const vidId = makeUuid()
+  const added: Clip[] = [
+    {
+      id: vidId,
+      trackID: videoTrack.id,
+      kind: asset.kind,
+      assetID: asset.id,
+      start,
+      duration,
+      sourceStart: 0,
+      speed: 1,
+      fadeIn: 0,
+      fadeOut: 0,
+      gainDB: 0,
+      linkID,
+      color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+      text: defaultTextStyle('Text'),
+      grade: defaultColorGrade()
+    }
+  ]
+
+  if (linkID && audioTrack) {
+    added.push({
+      id: makeUuid(),
+      trackID: audioTrack.id,
+      kind: 'audio',
+      assetID: asset.id,
+      start,
+      duration,
+      sourceStart: 0,
+      speed: 1,
+      fadeIn: 0,
+      fadeOut: 0,
+      gainDB: 0,
+      linkID,
+      color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+      text: defaultTextStyle('Text')
+    })
+  }
+
+  return { project: { ...p, clips: [...p.clips, ...added] }, primaryClipId: vidId }
+}
+
+export type ScopeMode = 'histogram' | 'waveform' | 'parade'
+
+export interface VideoScopesData {
+  cols: number
+  rows: number
+  histogram64: number[]
+  waveformLuma: Uint8Array
+  paradeR: Uint8Array
+  paradeG: Uint8Array
+  paradeB: Uint8Array
+  stats: {
+    meanLuma: number
+    meanR: number
+    meanG: number
+    meanB: number
+    clippedBlackPct: number
+    clippedWhitePct: number
+    colorCast: string
+  }
+}
+
+export function computeScopesFromRgba(rgba: Uint8Array, width: number, height: number): VideoScopesData {
+  const cols = 128
+  const rows = 64
+  const hist = new Array<number>(64).fill(0)
+  const waveCounts = new Uint32Array(cols * rows)
+  const rCounts = new Uint32Array(cols * rows)
+  const gCounts = new Uint32Array(cols * rows)
+  const bCounts = new Uint32Array(cols * rows)
+
+  const stepX = Math.max(1, Math.floor(width / 256))
+  const stepY = Math.max(1, Math.floor(height / 144))
+
+  let sumL = 0
+  let sumR = 0
+  let sumG = 0
+  let sumB = 0
+  let clipBlack = 0
+  let clipWhite = 0
+  let sampled = 0
+
+  for (let y = 0; y < height; y += stepY) {
+    const rowOff = y * width * 4
+    for (let x = 0; x < width; x += stepX) {
+      const idx = rowOff + x * 4
+      if (idx + 2 >= rgba.length) continue
+      const r = rgba[idx]
+      const g = rgba[idx + 1]
+      const b = rgba[idx + 2]
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+      const lNorm = luma / 255
+
+      const hb = Math.min(63, Math.max(0, Math.floor(lNorm * 64)))
+      hist[hb] += 1
+
+      const cx = Math.min(cols - 1, Math.floor((x * cols) / Math.max(1, width)))
+      const ly = Math.min(rows - 1, Math.max(0, Math.floor((luma * rows) / 256)))
+      const ry = Math.min(rows - 1, Math.max(0, Math.floor((r * rows) / 256)))
+      const gy = Math.min(rows - 1, Math.max(0, Math.floor((g * rows) / 256)))
+      const by = Math.min(rows - 1, Math.max(0, Math.floor((b * rows) / 256)))
+
+      waveCounts[ly * cols + cx] += 1
+      rCounts[ry * cols + cx] += 1
+      gCounts[gy * cols + cx] += 1
+      bCounts[by * cols + cx] += 1
+
+      sumL += lNorm
+      sumR += r / 255
+      sumG += g / 255
+      sumB += b / 255
+      if (luma <= 3) clipBlack += 1
+      if (luma >= 252) clipWhite += 1
+      sampled += 1
+    }
+  }
+
+  if (sampled > 0) {
+    for (let i = 0; i < 64; i++) hist[i] /= sampled
+  }
+
+  const normalizeGrid = (src: Uint32Array): Uint8Array => {
+    const out = new Uint8Array(cols * rows)
+    for (let cx = 0; cx < cols; cx++) {
+      let colMax = 1
+      for (let ry = 0; ry < rows; ry++) {
+        const v = src[ry * cols + cx]
+        if (v > colMax) colMax = v
+      }
+      for (let ry = 0; ry < rows; ry++) {
+        const v = src[ry * cols + cx]
+        if (v === 0) continue
+        // Gamma-boosted density so subtle traces remain visible on darkroom scope.
+        const norm = Math.pow(v / colMax, 0.52)
+        out[ry * cols + cx] = Math.min(255, Math.max(24, Math.round(norm * 255)))
+      }
+    }
+    return out
+  }
+
+  const inv = sampled > 0 ? 1 / sampled : 0
+  const meanR = sumR * inv
+  const meanG = sumG * inv
+  const meanB = sumB * inv
+  const meanLuma = sumL * inv
+
+  let colorCast = 'Neutral'
+  const diffRB = meanR - meanB
+  const diffGM = meanG - (meanR + meanB) * 0.5
+  if (Math.abs(diffRB) >= 0.045) {
+    colorCast = diffRB > 0 ? 'Warm' : 'Cool'
+  } else if (Math.abs(diffGM) >= 0.045) {
+    colorCast = diffGM > 0 ? 'Green' : 'Magenta'
+  }
+
+  return {
+    cols,
+    rows,
+    histogram64: hist,
+    waveformLuma: normalizeGrid(waveCounts),
+    paradeR: normalizeGrid(rCounts),
+    paradeG: normalizeGrid(gCounts),
+    paradeB: normalizeGrid(bCounts),
+    stats: {
+      meanLuma,
+      meanR,
+      meanG,
+      meanB,
+      clippedBlackPct: clipBlack * inv * 100,
+      clippedWhitePct: clipWhite * inv * 100,
+      colorCast
+    }
+  }
+}

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <list>
 #include <mutex>
 #include <sstream>
@@ -724,6 +725,184 @@ std::vector<uint8_t> render_caption_layer_rgba(
     ts.outline = TextOutline{true, RGBA::black(), std::max(3.0, ts.size * 0.08)};
     ts.shadow = TextShadow{true, RGBA::black(), 0.72, 10.0, 4.0};
     return render_text_layer_rgba(ts, out_width, out_height);
+}
+
+namespace {
+
+double parse_subtitle_timestamp(std::string s) {
+    auto trim = [](std::string& x) {
+        const auto a = x.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) { x.clear(); return; }
+        const auto b = x.find_last_not_of(" \t\r\n");
+        x = x.substr(a, b - a + 1);
+    };
+    trim(s);
+    // Strip optional trailing WebVTT cue settings (e.g. "00:00:03.500 align:center position:50%")
+    const auto sp = s.find_first_of(" \t");
+    if (sp != std::string::npos) s.resize(sp);
+    if (s.empty()) return -1.0;
+
+    // Normalize decimal separator ',' -> '.'
+    for (char& ch : s) if (ch == ',') ch = '.';
+
+    // Split by ':' -> supports HH:MM:SS.mmm and MM:SS.mmm
+    std::vector<std::string> parts;
+    std::istringstream iss(s);
+    std::string tok;
+    while (std::getline(iss, tok, ':')) parts.push_back(tok);
+    try {
+        if (parts.size() == 3) {
+            const double h = std::stod(parts[0]);
+            const double m = std::stod(parts[1]);
+            const double sec = std::stod(parts[2]);
+            if (h < 0.0 || m < 0.0 || sec < 0.0) return -1.0;
+            return h * 3600.0 + m * 60.0 + sec;
+        }
+        if (parts.size() == 2) {
+            const double m = std::stod(parts[0]);
+            const double sec = std::stod(parts[1]);
+            if (m < 0.0 || sec < 0.0) return -1.0;
+            return m * 60.0 + sec;
+        }
+    } catch (...) {
+        return -1.0;
+    }
+    return -1.0;
+}
+
+std::string format_subtitle_timestamp(double sec, char decimal_sep) {
+    sec = std::max(0.0, sec);
+    const int64_t total_ms = static_cast<int64_t>(std::llround(sec * 1000.0));
+    const int64_t ms = total_ms % 1000;
+    const int64_t total_s = total_ms / 1000;
+    const int64_t s = total_s % 60;
+    const int64_t m = (total_s / 60) % 60;
+    const int64_t h = total_s / 3600;
+    std::ostringstream oss;
+    oss << std::setfill('0')
+        << std::setw(2) << h << ':'
+        << std::setw(2) << m << ':'
+        << std::setw(2) << s << decimal_sep
+        << std::setw(3) << ms;
+    return oss.str();
+}
+
+std::vector<SubtitleCue> collect_project_export_cues(const Project& project, bool apply_fixes) {
+    std::vector<SubtitleCue> cues;
+    if (project.captions.has_value() && !project.captions->overrides.empty()) {
+        std::vector<CaptionOverride> sorted = project.captions->overrides;
+        std::sort(sorted.begin(), sorted.end(), [](const CaptionOverride& a, const CaptionOverride& b) {
+            return a.time < b.time;
+        });
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            const double st = std::max(0.0, sorted[i].time);
+            double en = st + 3.0;
+            if (i + 1 < sorted.size()) {
+                en = std::max(st + 0.25, std::min(st + 3.0, sorted[i + 1].time));
+            }
+            std::string body = apply_fixes ? apply_caption_fixes_text(project, sorted[i].text) : sorted[i].text;
+            if (!body.empty()) cues.push_back({st, en, std::move(body)});
+        }
+        return cues;
+    }
+
+    // Fallback: project timeline cues from sidecar .srt files of active media clips.
+    for (const auto& c : project.clips) {
+        if (!c.asset_id.has_value() || !clip_uses_source(c.kind)) continue;
+        const auto* asset = project.find_asset(*c.asset_id);
+        if (!asset) continue;
+        const auto sidecar = load_sidecar_srt_cached(asset->path);
+        const double sp = std::max(0.05, c.speed);
+        const double src_end = c.source_start + c.duration * sp;
+        for (const auto& sc : sidecar) {
+            if (sc.end <= c.source_start || sc.start >= src_end) continue;
+            const double s0 = std::max(sc.start, c.source_start);
+            const double s1 = std::min(sc.end, src_end);
+            const double tl_s = c.start + (s0 - c.source_start) / sp;
+            const double tl_e = c.start + (s1 - c.source_start) / sp;
+            if (tl_e > tl_s + 0.05) {
+                std::string body = apply_fixes ? apply_caption_fixes_text(project, sc.text) : sc.text;
+                if (!body.empty()) cues.push_back({tl_s, tl_e, std::move(body)});
+            }
+        }
+    }
+    std::sort(cues.begin(), cues.end(), [](const SubtitleCue& a, const SubtitleCue& b) { return a.start < b.start; });
+    return cues;
+}
+
+} // namespace
+
+std::vector<SubtitleCue> parse_subtitle_text(const std::string& content) {
+    std::string text = content;
+    // Strip UTF-8 BOM if present
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+
+    std::vector<SubtitleCue> cues;
+    std::istringstream iss(text);
+    std::string line;
+    bool skipping_vtt_block = false;
+
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (skipping_vtt_block) {
+            if (line.empty()) skipping_vtt_block = false;
+            continue;
+        }
+        if (line.rfind("WEBVTT", 0) == 0) continue;
+        if (line.rfind("NOTE", 0) == 0 || line.rfind("STYLE", 0) == 0 || line.rfind("REGION", 0) == 0) {
+            skipping_vtt_block = true;
+            continue;
+        }
+        const size_t arrow = line.find("-->");
+        if (arrow == std::string::npos) continue;
+
+        const double st = parse_subtitle_timestamp(line.substr(0, arrow));
+        const double en = parse_subtitle_timestamp(line.substr(arrow + 3));
+        if (st < 0.0 || en <= st) continue;
+
+        std::string body;
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) break;
+            if (!body.empty()) body += "\n";
+            body += line;
+        }
+        if (!body.empty()) {
+            cues.push_back({st, en, std::move(body)});
+        }
+    }
+
+    std::sort(cues.begin(), cues.end(), [](const SubtitleCue& a, const SubtitleCue& b) { return a.start < b.start; });
+    return cues;
+}
+
+std::string serialize_captions_srt(const Project& project, bool apply_fixes) {
+    const auto cues = collect_project_export_cues(project, apply_fixes);
+    std::ostringstream oss;
+    for (size_t i = 0; i < cues.size(); ++i) {
+        oss << (i + 1) << "\n"
+            << format_subtitle_timestamp(cues[i].start, ',') << " --> "
+            << format_subtitle_timestamp(cues[i].end, ',') << "\n"
+            << cues[i].text << "\n\n";
+    }
+    return oss.str();
+}
+
+std::string serialize_captions_vtt(const Project& project, bool apply_fixes) {
+    const auto cues = collect_project_export_cues(project, apply_fixes);
+    std::ostringstream oss;
+    oss << "WEBVTT\n\n";
+    for (size_t i = 0; i < cues.size(); ++i) {
+        oss << format_subtitle_timestamp(cues[i].start, '.') << " --> "
+            << format_subtitle_timestamp(cues[i].end, '.') << "\n"
+            << cues[i].text << "\n\n";
+    }
+    return oss.str();
 }
 
 } // namespace openeditroom

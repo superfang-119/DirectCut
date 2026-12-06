@@ -1,12 +1,12 @@
-# OpenEditroom 文档总索引（`v1.0.0`）
+# OpenEditroom 文档总索引（`v1.1.0`）
 
 本项目严格按**需求、计划、模块设计、测试、总结、培训**六大目录分类维护文档；每个子目录下均维护独立 `INDEX.md`，持续追踪已完成与待完成内容。
 
 | 目录 | 职责 | 索引入口 | 当前状态 |
 |---|---|---|---|
-| **需求** | 产品规格、`.room` v1 兼容契约、57 全软件 MCP 工具规格、快捷键与中文 IME 规格 | [docs/需求/INDEX.md](需求/INDEX.md) | 已全部落盘（`v1.0.0` 产品规格 + **57 工具**全软件 MCP 契约 + 快捷键与中文 IME 四重防线） |
-| **计划** | Windows 优先总路线图、阶段里程碑与任务分解 | [docs/计划/INDEX.md](计划/INDEX.md) | **Phase 0–5 全部完成（`v1.0.0` Editroom 完整复刻收官）** |
+| **需求** | 产品规格、`.room` v1 兼容契约、62 全软件 MCP 工具规格、快捷键/高密度时间轴与中文 IME 规格 | [docs/需求/INDEX.md](需求/INDEX.md) | 已全部落盘（`v1.1.0` 产品规格 + **62 工具**全软件 MCP 契约 + 快捷键/Marquee/Fade Handles 与中文 IME 四重防线） |
+| **计划** | Windows 优先总路线图、阶段里程碑与任务分解 | [docs/计划/INDEX.md](计划/INDEX.md) | **Phase 0–5 (`v1.0.0`) 与 `v1.1.0` 超越版全部完成验收** |
 | **模块设计** | 总体架构、Electron 零拷贝、C++20 核心与 NLE 状态机、`wgpu-native` WGSL、音频与 AI 设计 | [docs/模块设计/INDEX.md](模块设计/INDEX.md) | 5 篇核心架构与模块设计文档全部落盘归档 |
-| **测试** | 无头 `--selftest` 断言基线、多智能体 MCP 验收、色卡回归与 4K60 基准压测 | [docs/测试/INDEX.md](测试/INDEX.md) | **131/131** 无头断言全绿 + **26/26** `test:mcp:full` 全绿 + 色卡 `1/255` + 4K60 实测达标 |
-| **总结** | 阶段复盘、性能优化实测与架构演进记录 | [docs/总结/INDEX.md](总结/INDEX.md) | 已归档 Phase 0 / 1 / 2 / 3 / 4 / 5（`v1.0.0` 收官）全部 6 篇实测复盘 |
-| **培训** | Windows 开发环境配置、编译压测、发行打包与 AI Agent 接入指南 | [docs/培训/INDEX.md](培训/INDEX.md) | 已更新 `v1.0.0` Windows 开发、双轨自测与 NSIS/Portable 打包指南 |
+| **测试** | 无头 `--selftest` 断言基线、多智能体 MCP 验收、色卡回归与 4K60 基准压测 | [docs/测试/INDEX.md](测试/INDEX.md) | **147/147** 无头断言全绿 + **31/31** `test:mcp:full` 全绿 + 色卡 `1/255` + 4K 3 层 **`92.25 fps`** |
+| **总结** | 阶段复盘、性能优化实测与架构演进记录 | [docs/总结/INDEX.md](总结/INDEX.md) | 已归档 Phase 0–5（`v1.0.0`）与 **`v1.1.0` 超越版** 全部 7 篇实测复盘 |
+| **培训** | Windows 开发环境配置、编译压测、发行打包与 AI Agent 接入指南 | [docs/培训/INDEX.md](培训/INDEX.md) | 已更新 `v1.1.0` Windows 开发、双轨自测与 NSIS/Portable 打包指南 |

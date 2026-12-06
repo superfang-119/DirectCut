@@ -368,6 +368,304 @@ app.whenReady().then(() => {
     }
   })
 
+  // Helper: invoke a native MCP tool synchronously inside the main process as a universal bridge.
+  const callNativeMcpTool = (
+    toolName: string,
+    args: Record<string, unknown>
+  ): { ok: boolean; data?: Record<string, unknown>; updatedRoomJson?: string; error?: string } => {
+    const addon = getNativeAddon()
+    if (!addon?.mcpDispatch) return { ok: false, error: 'Native addon not loaded' }
+    try {
+      const req = JSON.stringify({
+        jsonrpc: '2.0',
+        id: Date.now(),
+        method: 'tools/call',
+        params: { name: toolName, arguments: args }
+      })
+      const res = addon.mcpDispatch(req, 'OpenEditroomUI', '')
+      const parsed = JSON.parse(res.responseJson) as {
+        error?: { message?: string }
+        result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> }
+      }
+      if (parsed.error) return { ok: false, error: parsed.error.message || 'MCP error' }
+      const text = parsed.result?.content?.find((c) => typeof c.text === 'string')?.text ?? '{}'
+      if (parsed.result?.isError) return { ok: false, error: text }
+      let data: Record<string, unknown> = {}
+      try {
+        data = JSON.parse(text) as Record<string, unknown>
+      } catch {
+        data = { message: text }
+      }
+      return { ok: true, data, updatedRoomJson: res.updatedRoomJson }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  // Helper: UTF-8 BOM safe SRT/VTT fallback parser & serializer.
+  const parseSubtitleFallback = (rawText: string): Array<{ time: number; text: string }> => {
+    const clean = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    const blocks = clean.split(/\n{2,}/)
+    const cues: Array<{ time: number; text: string }> = []
+    const tsRe = /(\d{1,2}:)?(\d{2}):(\d{2})[.,](\d{3})\s*-->/
+    for (const block of blocks) {
+      const lines = block.split('\n').map((l) => l.trim()).filter(Boolean)
+      const tsIdx = lines.findIndex((l) => tsRe.test(l))
+      if (tsIdx < 0) continue
+      const m = lines[tsIdx].match(tsRe)
+      if (!m) continue
+      const h = m[1] ? parseInt(m[1].replace(':', ''), 10) : 0
+      const min = parseInt(m[2], 10)
+      const sec = parseInt(m[3], 10)
+      const ms = parseInt(m[4], 10)
+      const time = Math.round((h * 3600 + min * 60 + sec + ms / 1000) * 1000) / 1000
+      const text = lines.slice(tsIdx + 1).join(' ').replace(/<[^>]+>/g, '').trim()
+      if (text) cues.push({ time, text })
+    }
+    return cues.sort((a, b) => a.time - b.time)
+  }
+
+  const formatCueTs = (sec: number, sep: ',' | '.'): string => {
+    const clamped = Math.max(0, sec)
+    const totalMs = Math.round(clamped * 1000)
+    const ms = totalMs % 1000
+    const totalS = Math.floor(totalMs / 1000)
+    const s = totalS % 60
+    const m = Math.floor(totalS / 60) % 60
+    const h = Math.floor(totalS / 3600)
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}${sep}${String(ms).padStart(3, '0')}`
+  }
+
+  const serializeSubtitlesFallback = (
+    roomJson: string,
+    format: 'srt' | 'vtt'
+  ): { text: string; cueCount: number } => {
+    const parsed = JSON.parse(roomJson) as { project?: Record<string, unknown> }
+    const proj = (parsed.project ?? parsed) as Record<string, unknown>
+    const caps = (proj.captions as { overrides?: Array<{ time: number; text: string }> } | undefined)
+    const fixes = (proj.captionFixes as Record<string, string> | undefined) ?? {}
+    const fixKeys = Object.keys(fixes).sort((a, b) => b.length - a.length)
+    const applyFixes = (s: string): string => {
+      let out = s
+      for (const k of fixKeys) {
+        if (k) out = out.split(k).join(fixes[k])
+      }
+      return out
+    }
+    const overrides = [...(caps?.overrides ?? [])].sort((a, b) => a.time - b.time)
+    const sep: ',' | '.' = format === 'vtt' ? '.' : ','
+    const parts: string[] = []
+    if (format === 'vtt') parts.push('WEBVTT\n')
+    for (let i = 0; i < overrides.length; i++) {
+      const start = overrides[i].time
+      const nextStart = i + 1 < overrides.length ? overrides[i + 1].time : start + 2.5
+      const end = Math.max(start + 0.5, Math.min(start + 4.0, nextStart - 0.05))
+      const line = applyFixes(overrides[i].text)
+      if (format === 'srt') {
+        parts.push(`${i + 1}\n${formatCueTs(start, sep)} --> ${formatCueTs(end, sep)}\n${line}\n`)
+      } else {
+        parts.push(`${formatCueTs(start, sep)} --> ${formatCueTs(end, sep)}\n${line}\n`)
+      }
+    }
+    return { text: parts.join('\n'), cueCount: overrides.length }
+  }
+
+  ipcMain.handle(
+    'ai:remove-silences',
+    (
+      _ev,
+      opts: {
+        clipId?: string
+        track?: string
+        thresholdDb?: number
+        minSilenceSec?: number
+        paddingSec?: number
+        dryRun?: boolean
+      }
+    ) => {
+      const addon = getNativeAddon()
+      if (!addon) return { ok: false, error: 'Native addon not loaded' }
+      const payload: Record<string, unknown> = {
+        threshold_db: opts?.thresholdDb ?? -36,
+        min_silence_sec: opts?.minSilenceSec ?? 0.45,
+        padding_sec: opts?.paddingSec ?? 0.08,
+        dry_run: Boolean(opts?.dryRun)
+      }
+      if (opts?.clipId) payload.clip_id = opts.clipId
+      if (opts?.track) payload.track = opts.track
+
+      if (addon.removeSilences) {
+        try {
+          const raw = addon.removeSilences(JSON.stringify(payload))
+          const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>
+          const report =
+            typeof obj.reportJson === 'string'
+              ? JSON.parse(obj.reportJson)
+              : (obj.report ?? obj)
+          return {
+            ok: obj.ok !== false,
+            error: typeof obj.error === 'string' ? obj.error : undefined,
+            roomJson: typeof obj.roomJson === 'string' ? obj.roomJson : undefined,
+            report
+          }
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+
+      const mcpRes = callNativeMcpTool('remove_silences', payload)
+      if (!mcpRes.ok) return { ok: false, error: mcpRes.error }
+      return { ok: true, roomJson: mcpRes.updatedRoomJson, report: mcpRes.data }
+    }
+  )
+
+  ipcMain.handle('captions:import-dialog', async (_ev, roomJson: string, replace = true) => {
+    const res = await dialog.showOpenDialog({
+      title: 'Import Subtitles (.srt / .vtt)',
+      filters: [{ name: 'Subtitles', extensions: ['srt', 'vtt'] }],
+      properties: ['openFile']
+    })
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, error: 'Canceled' }
+    }
+    const filePath = res.filePaths[0]
+    const format = extname(filePath).toLowerCase() === '.vtt' ? 'vtt' : 'srt'
+    const addon = getNativeAddon()
+
+    if (addon?.importCaptionsFile) {
+      try {
+        const raw = addon.importCaptionsFile(roomJson, filePath, replace)
+        const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>
+        if (obj.ok !== false && typeof obj.roomJson === 'string') {
+          return {
+            ok: true,
+            roomJson: obj.roomJson,
+            cueCount: Number(obj.cueCount ?? obj.cue_count ?? 0),
+            format: String(obj.format ?? format),
+            path: filePath
+          }
+        }
+        if (obj.error) return { ok: false, error: String(obj.error) }
+      } catch {
+        // fall through to JS parser fallback
+      }
+    }
+
+    try {
+      const content = readFileSync(filePath, 'utf-8')
+      const cues = parseSubtitleFallback(content)
+      const parsed = JSON.parse(roomJson) as { version?: number; project?: Record<string, unknown> }
+      const proj = (parsed.project ?? parsed) as Record<string, unknown>
+      const existing = (proj.captions as { hidden?: boolean; style?: Record<string, unknown>; overrides?: Array<{ time: number; text: string }> } | undefined)
+      const merged = replace ? cues : [...(existing?.overrides ?? []), ...cues].sort((a, b) => a.time - b.time)
+      proj.captions = {
+        hidden: existing?.hidden ?? false,
+        style: existing?.style ?? { size: 64, y: 0.78, highlight: true },
+        overrides: merged
+      }
+      const nextJson = JSON.stringify(parsed.project ? parsed : { version: 1, project: proj })
+      return { ok: true, roomJson: nextJson, cueCount: cues.length, format, path: filePath }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  ipcMain.handle(
+    'captions:export-dialog',
+    async (_ev, roomJson: string, format: 'srt' | 'vtt', suggestedName: string) => {
+      const ext = format === 'vtt' ? 'vtt' : 'srt'
+      const saveRes = await dialog.showSaveDialog({
+        title: `Export ${ext.toUpperCase()} Subtitles`,
+        defaultPath: `${suggestedName}.${ext}`,
+        filters: [{ name: `${ext.toUpperCase()} Subtitles`, extensions: [ext] }]
+      })
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, error: 'Canceled' }
+      }
+      const addon = getNativeAddon()
+      if (addon?.exportCaptionsFile) {
+        try {
+          const raw = addon.exportCaptionsFile(roomJson, saveRes.filePath, ext)
+          const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>
+          if (obj.ok !== false) {
+            return {
+              ok: true,
+              outputPath: saveRes.filePath,
+              cueCount: Number(obj.cueCount ?? obj.cue_count ?? 0),
+              format: ext
+            }
+          }
+          if (obj.error) return { ok: false, error: String(obj.error) }
+        } catch {
+          // fall through to JS serializer fallback
+        }
+      }
+
+      try {
+        const { text, cueCount } = serializeSubtitlesFallback(roomJson, ext)
+        const tmpPath = `${saveRes.filePath}.${process.pid}.${Date.now()}.tmp`
+        writeFileSync(tmpPath, text, 'utf-8')
+        renameSync(tmpPath, saveRes.filePath)
+        return { ok: true, outputPath: saveRes.filePath, cueCount, format: ext }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'project:health-check',
+    (
+      _ev,
+      roomJson: string,
+      opts?: {
+        auto_fix?: boolean
+        fix_codes?: string[]
+        prune_unused_media?: boolean
+        check_loudness?: boolean
+      }
+    ) => {
+      const addon = getNativeAddon()
+      const payload = {
+        auto_fix: Boolean(opts?.auto_fix),
+        ...(opts?.fix_codes ? { fix_codes: opts.fix_codes } : {}),
+        prune_unused_media: Boolean(opts?.prune_unused_media),
+        check_loudness: Boolean(opts?.check_loudness)
+      }
+
+      if (addon?.runProjectHealthCheck) {
+        try {
+          const raw = addon.runProjectHealthCheck(roomJson, JSON.stringify(payload))
+          const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>
+          const report =
+            typeof obj.reportJson === 'string'
+              ? JSON.parse(obj.reportJson)
+              : (obj.report ?? obj)
+          const nextRoom =
+            typeof obj.roomJson === 'string'
+              ? obj.roomJson
+              : typeof obj.updatedRoomJson === 'string'
+                ? obj.updatedRoomJson
+                : undefined
+          return {
+            ok: obj.ok !== false,
+            error: typeof obj.error === 'string' ? obj.error : undefined,
+            report,
+            roomJson: nextRoom
+          }
+        } catch {
+          // fall through to MCP bridge
+        }
+      }
+
+      const mcpRes = callNativeMcpTool('project_health_check', payload)
+      if (mcpRes.ok) {
+        return { ok: true, report: mcpRes.data, roomJson: mcpRes.updatedRoomJson }
+      }
+      return { ok: false, error: mcpRes.error || 'Health check unavailable' }
+    }
+  )
+
   const magicCallbacks: MagicDispatchCallbacks = {
     onProjectMutated: (updatedRoomJson: string) => {
       if (mainWin && !mainWin.isDestroyed()) {

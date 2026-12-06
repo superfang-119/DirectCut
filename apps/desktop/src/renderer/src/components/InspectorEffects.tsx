@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import type {
   ChromaKey,
   Clip,
@@ -7,7 +7,9 @@ import type {
   ColorGrade,
   HueSaturation,
   LevelsAdjust,
+  ScopeMode,
   SpeedRamp,
+  VideoScopesData,
   VoiceIsolation
 } from '../types/project'
 import { CurveEditor, type CurveHandle } from './CurveEditor'
@@ -37,6 +39,9 @@ interface InspectorEffectsProps {
   clip: Clip
   grade: ColorGrade
   histogram64: number[]
+  scopes: VideoScopesData | null
+  scopeMode: ScopeMode
+  onScopeModeChange: (mode: ScopeMode) => void
   onUpdateGrade: (patch: Partial<ColorGrade>) => void
   onUpdateClipLive: (patch: Partial<Clip>) => void
   onCommit: () => void
@@ -46,11 +51,15 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
   clip,
   grade,
   histogram64,
+  scopes,
+  scopeMode,
+  onScopeModeChange,
   onUpdateGrade,
   onUpdateClipLive,
   onCommit
 }) => {
   const [hueRange, setHueRange] = useState<string>('master')
+  const scopeCanvasRef = useRef<HTMLCanvasElement>(null)
   const isVisual = clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid'
   const hasAudio = clip.kind === 'video' || clip.kind === 'audio'
 
@@ -129,7 +138,99 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
       ]
     : []
 
-  const maxHist = Math.max(0.001, ...histogram64)
+  const maxHist = Math.max(0.001, ...(scopes?.histogram64 ?? histogram64))
+
+  // Draw 3-in-1 real-time Video Scope canvas (Histogram | Luma Waveform | RGB Parade)
+  useEffect(() => {
+    const canvas = scopeCanvasRef.current
+    if (!canvas || !isVisual) return
+    const dpr = window.devicePixelRatio || 1
+    const cssW = canvas.clientWidth || 280
+    const cssH = canvas.clientHeight || 76
+    const tw = Math.max(1, Math.round(cssW * dpr))
+    const th = Math.max(1, Math.round(cssH * dpr))
+    if (canvas.width !== tw || canvas.height !== th) {
+      canvas.width = tw
+      canvas.height = th
+    }
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, cssW, cssH)
+
+    // Subtle darkroom graticule (0 / 50 / 100 IRE)
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)'
+    ctx.lineWidth = 1
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const gy = Math.round(cssH * frac) + 0.5
+      ctx.beginPath()
+      ctx.moveTo(0, gy)
+      ctx.lineTo(cssW, gy)
+      ctx.stroke()
+    }
+
+    if (scopeMode === 'histogram') {
+      const bins = scopes?.histogram64?.length === 64 ? scopes.histogram64 : histogram64.length === 64 ? histogram64 : new Array(64).fill(0.05)
+      const bw = cssW / 64
+      ctx.fillStyle = levels.on ? 'rgba(242,242,240,0.72)' : 'rgba(180,180,176,0.44)'
+      for (let i = 0; i < 64; i++) {
+        const bh = Math.max(1, (bins[i] / maxHist) * (cssH - 6))
+        ctx.fillRect(i * bw, cssH - bh, Math.max(1, bw - 0.7), bh)
+      }
+      if (levels.on) {
+        ctx.fillStyle = '#ff6b4a'
+        ctx.fillRect((levels.black / 255) * cssW, 0, 1.5, cssH)
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect((levels.white / 255) * cssW, 0, 1.5, cssH)
+      }
+      return
+    }
+
+    if (!scopes) return
+    const { cols, rows } = scopes
+
+    if (scopeMode === 'waveform') {
+      const cw = cssW / cols
+      const ch = cssH / rows
+      for (let ry = 0; ry < rows; ry++) {
+        const py = cssH - (ry + 1) * ch
+        const rowOff = ry * cols
+        for (let cx = 0; cx < cols; cx++) {
+          const val = scopes.waveformLuma[rowOff + cx]
+          if (val === 0) continue
+          const a = Math.min(1, val / 255)
+          ctx.fillStyle = `rgba(116, 232, 168, ${(0.18 + a * 0.82).toFixed(2)})`
+          ctx.fillRect(cx * cw, py, Math.ceil(cw), Math.ceil(ch))
+        }
+      }
+      return
+    }
+
+    // RGB Parade: 3 side-by-side channel columns
+    const gap = 4
+    const panelW = (cssW - gap * 2) / 3
+    const panels: Array<{ grid: Uint8Array; color: [number, number, number]; offsetX: number }> = [
+      { grid: scopes.paradeR, color: [255, 86, 76], offsetX: 0 },
+      { grid: scopes.paradeG, color: [98, 224, 136], offsetX: panelW + gap },
+      { grid: scopes.paradeB, color: [86, 168, 255], offsetX: (panelW + gap) * 2 }
+    ]
+    const cw = panelW / cols
+    const ch = cssH / rows
+    for (const p of panels) {
+      const [cr, cg, cb] = p.color
+      for (let ry = 0; ry < rows; ry++) {
+        const py = cssH - (ry + 1) * ch
+        const rowOff = ry * cols
+        for (let cx = 0; cx < cols; cx++) {
+          const val = p.grid[rowOff + cx]
+          if (val === 0) continue
+          const a = Math.min(1, val / 255)
+          ctx.fillStyle = `rgba(${cr},${cg},${cb},${(0.18 + a * 0.82).toFixed(2)})`
+          ctx.fillRect(p.offsetX + cx * cw, py, Math.max(1, Math.ceil(cw)), Math.max(1, Math.ceil(ch)))
+        }
+      }
+    }
+  }, [isVisual, scopeMode, scopes, histogram64, maxHist, levels.on, levels.black, levels.white])
 
   return (
     <>
@@ -137,11 +238,26 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
         <>
           {/* Look & .cube 3D LUT */}
           <div>
-            <div className="section-label" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between' }}>
+            <div className="section-label" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>LOOK &amp; 3D LUT</span>
-              <button className="tool-btn" style={{ height: 18, fontSize: 10, padding: '0 6px' }} onClick={() => void handlePickCube()}>
-                +.cube
-              </button>
+              <div style={{ display: 'flex', gap: 3 }}>
+                {grade.look && (
+                  <button
+                    className="tool-btn"
+                    style={{ height: 18, fontSize: 10, padding: '0 6px', color: '#ff6b5b' }}
+                    onClick={() => {
+                      onUpdateGrade({ look: undefined })
+                      onCommit()
+                    }}
+                    title="Clear active Look / .cube LUT"
+                  >
+                    ×
+                  </button>
+                )}
+                <button className="tool-btn" style={{ height: 18, fontSize: 10, padding: '0 6px' }} onClick={() => void handlePickCube()}>
+                  +.cube
+                </button>
+              </div>
             </div>
             <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
               <span style={{ color: 'var(--text-dim)' }}>Look</span>
@@ -186,57 +302,55 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
             )}
           </div>
 
-          {/* Levels + Live 64-bin Histogram */}
+          {/* Levels + 3-in-1 Live Video Scopes (Histogram / Luma Waveform / RGB Parade) */}
           <div>
             <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>LEVELS (64-BIN)</span>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={levels.on}
-                  onChange={(e) => {
-                    updateLevels({ on: e.target.checked })
-                    onCommit()
-                  }}
-                />
-                On
-              </label>
+              <span>SCOPES &amp; LEVELS</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div className="scope-mode-tabs">
+                  {(
+                    [
+                      ['histogram', 'Hist'],
+                      ['waveform', 'Wave'],
+                      ['parade', 'Parade']
+                    ] as const
+                  ).map(([modeId, label]) => (
+                    <button
+                      key={modeId}
+                      type="button"
+                      className={`scope-tab-btn ${scopeMode === modeId ? 'active' : ''}`}
+                      onClick={() => onScopeModeChange(modeId)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 10, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={levels.on}
+                    onChange={(e) => {
+                      updateLevels({ on: e.target.checked })
+                      onCommit()
+                    }}
+                  />
+                  Lv
+                </label>
+              </div>
             </div>
-            <div
-              style={{
-                height: 46,
-                borderRadius: 5,
-                background: 'var(--field)',
-                border: '1px solid var(--stroke)',
-                display: 'flex',
-                alignItems: 'flex-end',
-                gap: 1,
-                padding: '4px 3px 0',
-                marginBottom: 6,
-                position: 'relative',
-                overflow: 'hidden'
-              }}
-              title="Live 64-bin Rec.709 luma histogram from GPU compositor"
-            >
-              {(histogram64.length === 64 ? histogram64 : new Array(64).fill(0.05)).map((v, idx) => (
-                <div
-                  key={idx}
-                  style={{
-                    flex: 1,
-                    height: `${Math.max(4, Math.round((v / maxHist) * 100))}%`,
-                    background: 'var(--text-dim)',
-                    opacity: levels.on ? 0.72 : 0.3,
-                    borderRadius: '1px 1px 0 0'
-                  }}
-                />
-              ))}
-              {levels.on && (
-                <>
-                  <div style={{ position: 'absolute', top: 0, bottom: 0, left: `${(levels.black / 255) * 100}%`, width: 1, background: '#ff6b4a' }} />
-                  <div style={{ position: 'absolute', top: 0, bottom: 0, left: `${(levels.white / 255) * 100}%`, width: 1, background: '#ffffff' }} />
-                </>
-              )}
+            <div className="scope-canvas-box" title="Live GPU Video Scopes (Histogram / Luma Waveform / RGB Parade)">
+              <canvas ref={scopeCanvasRef} className="scope-canvas" />
             </div>
+            {scopes && (
+              <div className="scope-stats-bar mono">
+                <span>Y {Math.round(scopes.stats.meanLuma * 100)}%</span>
+                <span>Blk {scopes.stats.clippedBlackPct.toFixed(1)}%</span>
+                <span>Wht {scopes.stats.clippedWhitePct.toFixed(1)}%</span>
+                <span style={{ color: scopes.stats.colorCast === 'Neutral' ? 'var(--text-dim)' : 'var(--snap)' }}>
+                  {scopes.stats.colorCast}
+                </span>
+              </div>
+            )}
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>Black</span>
               <input
@@ -515,23 +629,51 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = ({
               ))}
             </div>
             {zoom && (
-              <CurveEditor
-                height={76}
-                handles={zoomHandles}
-                smooth={zoom.smooth}
-                baselineY={0.15}
-                yLabels={[`${tf.scale.toFixed(2)}×`, `${(zoom.from ?? 1).toFixed(2)}×`]}
-                onChange={(id, nx) => {
-                  const t = nx * clip.duration
-                  const next = { ...zoom }
-                  if (id === 'p1') next.p1 = Math.min(t, next.p2)
-                  else if (id === 'p2') next.p2 = Math.max(next.p1, Math.min(t, next.p3))
-                  else if (id === 'p3') next.p3 = Math.max(next.p2, Math.min(t, next.p4))
-                  else if (id === 'p4') next.p4 = Math.max(next.p3, t)
-                  updateTransform({ zoom: next })
-                }}
-                onCommit={onCommit}
-              />
+              <>
+                <div className="param-row" style={{ gridTemplateColumns: '64px 1fr 48px' }}>
+                  <span style={{ color: 'var(--text-dim)' }}>From</span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.5}
+                    step={0.02}
+                    value={zoom.from ?? 1.0}
+                    onChange={(e) => updateTransform({ zoom: { ...zoom, from: Number(e.target.value) } })}
+                    onMouseUp={onCommit}
+                  />
+                  <span className="param-val mono">{(zoom.from ?? 1.0).toFixed(2)}×</span>
+                </div>
+                <div className="inspector-subrow" style={{ marginBottom: 4 }}>
+                  <label className="inspector-check">
+                    <input
+                      type="checkbox"
+                      checked={zoom.smooth}
+                      onChange={(e) => {
+                        updateTransform({ zoom: { ...zoom, smooth: e.target.checked } })
+                        onCommit()
+                      }}
+                    />
+                    <span>Smooth Ease</span>
+                  </label>
+                </div>
+                <CurveEditor
+                  height={76}
+                  handles={zoomHandles}
+                  smooth={zoom.smooth}
+                  baselineY={0.15}
+                  yLabels={[`${tf.scale.toFixed(2)}×`, `${(zoom.from ?? 1).toFixed(2)}×`]}
+                  onChange={(id, nx) => {
+                    const t = nx * clip.duration
+                    const next = { ...zoom }
+                    if (id === 'p1') next.p1 = Math.min(t, next.p2)
+                    else if (id === 'p2') next.p2 = Math.max(next.p1, Math.min(t, next.p3))
+                    else if (id === 'p3') next.p3 = Math.max(next.p2, Math.min(t, next.p4))
+                    else if (id === 'p4') next.p4 = Math.max(next.p3, t)
+                    updateTransform({ zoom: next })
+                  }}
+                  onCommit={onCommit}
+                />
+              </>
             )}
           </div>
         </>

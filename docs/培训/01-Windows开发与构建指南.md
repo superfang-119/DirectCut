@@ -1,4 +1,4 @@
-# Windows 开发、验证与发行构建指南（v1.0.0）
+# Windows 开发、验证与发行构建指南（v1.1.0）
 
 ## 1. 环境前置要求
 - Windows 10/11 x64
@@ -30,7 +30,7 @@ pnpm build:addon
 
 ## 4. 全套双轨自测与性能压测
 ```powershell
-# C++20 无头自测（131 项全量断言）
+# C++20 无头自测（147 项全量断言）
 pnpm selftest
 
 # 色卡误差（Film print 32³ LUT）与 H.264/HEVC 16:9 & 9:16 往返校验
@@ -43,7 +43,7 @@ pnpm bench
 pnpm typecheck
 pnpm build
 
-# 真实 HTTP MCP 全量端到端验证（自动拉起隔离 Electron 实例，覆盖 57 MCP 工具与 NVENC/9:16 导出）
+# 真实 HTTP MCP 全量端到端验证（自动拉起隔离 Electron 实例，覆盖 62 MCP 工具与 NVENC/9:16 导出）
 pnpm test:mcp:full
 ```
 

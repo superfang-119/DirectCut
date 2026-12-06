@@ -3,6 +3,7 @@ add_library(openeditroom_core STATIC
     src/editor_model.cpp
     src/color_grade.cpp
     src/fcpxml_exporter.cpp
+    src/project_health.cpp
 )
 
 target_include_directories(openeditroom_core PUBLIC

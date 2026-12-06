@@ -760,4 +760,133 @@ std::array<float, 64> compute_histogram_64(const uint8_t* rgba, uint32_t width, 
     return hist;
 }
 
+VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t height) {
+    VideoScopes sc;
+    constexpr uint32_t kCols = VideoScopes::kCols;
+    constexpr uint32_t kRows = VideoScopes::kRows;
+    constexpr size_t kGridSize = static_cast<size_t>(kCols) * kRows;
+    sc.waveform_luma.assign(kGridSize, 0);
+    sc.parade_r.assign(kGridSize, 0);
+    sc.parade_g.assign(kGridSize, 0);
+    sc.parade_b.assign(kGridSize, 0);
+    if (!rgba || width == 0 || height == 0) return sc;
+
+    const uint32_t step_x = (width > 384) ? std::max<uint32_t>(1, width / 256) : 1;
+    const uint32_t step_y = (height > 216) ? std::max<uint32_t>(1, height / 144) : 1;
+
+    std::array<uint32_t, 64> hist_counts{};
+    std::vector<uint32_t> wf_cnt(kGridSize, 0);
+    std::vector<uint32_t> pr_cnt(kGridSize, 0);
+    std::vector<uint32_t> pg_cnt(kGridSize, 0);
+    std::vector<uint32_t> pb_cnt(kGridSize, 0);
+
+    uint64_t sampled = 0;
+    double sum_l = 0.0, sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
+    uint64_t clip_blk = 0, clip_wht = 0, clip_r = 0, clip_g = 0, clip_b = 0;
+
+    for (uint32_t y = 0; y < height; y += step_y) {
+        const uint8_t* row = rgba + static_cast<size_t>(y) * width * 4u;
+        for (uint32_t x = 0; x < width; x += step_x) {
+            const uint8_t r = row[x * 4u + 0u];
+            const uint8_t g = row[x * 4u + 1u];
+            const uint8_t b = row[x * 4u + 2u];
+            const double lum = std::clamp(0.2126 * r + 0.7152 * g + 0.0722 * b, 0.0, 255.0);
+            const uint32_t l_bin = static_cast<uint32_t>(std::clamp(static_cast<int>(lum / 4.0), 0, 63));
+            const uint32_t r_bin = static_cast<uint32_t>(r >> 2);
+            const uint32_t g_bin = static_cast<uint32_t>(g >> 2);
+            const uint32_t b_bin = static_cast<uint32_t>(b >> 2);
+            const uint32_t col = std::min<uint32_t>(kCols - 1, static_cast<uint32_t>((static_cast<uint64_t>(x) * kCols) / width));
+
+            ++hist_counts[l_bin];
+            ++wf_cnt[static_cast<size_t>(63u - l_bin) * kCols + col];
+            ++pr_cnt[static_cast<size_t>(63u - r_bin) * kCols + col];
+            ++pg_cnt[static_cast<size_t>(63u - g_bin) * kCols + col];
+            ++pb_cnt[static_cast<size_t>(63u - b_bin) * kCols + col];
+
+            sum_l += lum;
+            sum_r += static_cast<double>(r);
+            sum_g += static_cast<double>(g);
+            sum_b += static_cast<double>(b);
+
+            if (lum <= 4.0) ++clip_blk;
+            if (lum >= 251.0) ++clip_wht;
+            if (r >= 252) ++clip_r;
+            if (g >= 252) ++clip_g;
+            if (b >= 252) ++clip_b;
+            ++sampled;
+        }
+    }
+
+    if (sampled == 0) return sc;
+    const double n_d = static_cast<double>(sampled);
+
+    uint32_t max_h = 1;
+    for (uint32_t c : hist_counts) max_h = std::max(max_h, c);
+    double cdf = 0.0;
+    bool got_p5 = false, got_p50 = false, got_p95 = false;
+    for (size_t i = 0; i < 64; ++i) {
+        sc.histogram_luma[i] = static_cast<float>(hist_counts[i]) / static_cast<float>(max_h);
+        const double prob = static_cast<double>(hist_counts[i]) / n_d;
+        const double center = (static_cast<double>(i) + 0.5) / 64.0;
+        cdf += prob;
+        if (!got_p5 && cdf >= 0.05) { sc.p5 = center; got_p5 = true; }
+        if (!got_p50 && cdf >= 0.50) { sc.p50 = center; got_p50 = true; }
+        if (!got_p95 && cdf >= 0.95) { sc.p95 = center; got_p95 = true; }
+    }
+
+    auto normalize_grid = [](const std::vector<uint32_t>& src, std::vector<uint8_t>& dst) {
+        for (uint32_t col = 0; col < kCols; ++col) {
+            uint32_t col_max = 0;
+            for (uint32_t row = 0; row < kRows; ++row) {
+                col_max = std::max(col_max, src[static_cast<size_t>(row) * kCols + col]);
+            }
+            if (col_max == 0) continue;
+            const double inv = 1.0 / static_cast<double>(col_max);
+            for (uint32_t row = 0; row < kRows; ++row) {
+                const uint32_t v = src[static_cast<size_t>(row) * kCols + col];
+                if (v == 0) continue;
+                const double norm = std::sqrt(static_cast<double>(v) * inv);
+                dst[static_cast<size_t>(row) * kCols + col] =
+                    static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(norm * 255.0)), 1, 255));
+            }
+        }
+    };
+    normalize_grid(wf_cnt, sc.waveform_luma);
+    normalize_grid(pr_cnt, sc.parade_r);
+    normalize_grid(pg_cnt, sc.parade_g);
+    normalize_grid(pb_cnt, sc.parade_b);
+
+    sc.mean_luma = sum_l / (n_d * 255.0);
+    sc.mean_r = sum_r / (n_d * 255.0);
+    sc.mean_g = sum_g / (n_d * 255.0);
+    sc.mean_b = sum_b / (n_d * 255.0);
+    sc.clipped_black_pct = static_cast<double>(clip_blk) / n_d * 100.0;
+    sc.clipped_white_pct = static_cast<double>(clip_wht) / n_d * 100.0;
+    sc.clipped_r_pct = static_cast<double>(clip_r) / n_d * 100.0;
+    sc.clipped_g_pct = static_cast<double>(clip_g) / n_d * 100.0;
+    sc.clipped_b_pct = static_cast<double>(clip_b) / n_d * 100.0;
+
+    const double avg_rgb = (sc.mean_r + sc.mean_g + sc.mean_b) / 3.0;
+    const double dr = sc.mean_r - avg_rgb;
+    const double dg = sc.mean_g - avg_rgb;
+    const double db = sc.mean_b - avg_rgb;
+    const double max_dev = std::max({std::abs(dr), std::abs(dg), std::abs(db)});
+    if (max_dev < 0.035) {
+        sc.color_cast = "neutral";
+    } else if (dr > 0.035 && dg > 0.02 && db < -0.035) {
+        sc.color_cast = "yellow";
+    } else if (dr > 0.035 && db > 0.02 && dg < -0.035) {
+        sc.color_cast = "magenta";
+    } else if (dg > 0.035 && db > 0.02 && dr < -0.035) {
+        sc.color_cast = "cyan";
+    } else if (dr >= dg && dr >= db) {
+        sc.color_cast = (dr > 0.12) ? "red" : "warm";
+    } else if (dg >= dr && dg >= db) {
+        sc.color_cast = "green";
+    } else {
+        sc.color_cast = (db > 0.12) ? "blue" : "cool";
+    }
+    return sc;
+}
+
 } // namespace openeditroom

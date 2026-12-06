@@ -58,6 +58,27 @@ const api = {
   analyzeMedia: (filePath: string, kind: string) => ipcRenderer.invoke('ai:analyze-media', filePath, kind),
   autoEdit: () => ipcRenderer.invoke('ai:auto-edit'),
   searchMedia: (shows: string, said: string) => ipcRenderer.invoke('ai:search-media', shows, said),
+  removeSilences: (opts: {
+    clipId?: string
+    track?: string
+    thresholdDb?: number
+    minSilenceSec?: number
+    paddingSec?: number
+    dryRun?: boolean
+  }) => ipcRenderer.invoke('ai:remove-silences', opts),
+  importCaptionsDialog: (roomJson: string, replace = true) =>
+    ipcRenderer.invoke('captions:import-dialog', roomJson, replace),
+  exportCaptionsDialog: (roomJson: string, format: 'srt' | 'vtt', suggestedName: string) =>
+    ipcRenderer.invoke('captions:export-dialog', roomJson, format, suggestedName),
+  runProjectHealthCheck: (
+    roomJson: string,
+    opts?: {
+      auto_fix?: boolean
+      fix_codes?: string[]
+      prune_unused_media?: boolean
+      check_loudness?: boolean
+    }
+  ) => ipcRenderer.invoke('project:health-check', roomJson, opts),
 
   onMcpProjectUpdated: (cb: (roomJson: string) => void) => {
     const fn = (_ev: Electron.IpcRendererEvent, roomJson: string): void => cb(roomJson)
