@@ -202,11 +202,16 @@ body,
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: 1 1 160px;
-  min-width: 112px;
+  flex: 1 1 236px;
+  min-width: 224px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+}
+
+.tab-strip > .tool-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .titlebar-actions {
@@ -223,8 +228,8 @@ body,
 
 .tab-pill {
   height: 26px;
-  max-width: 196px;
-  min-width: 78px;
+  max-width: 184px;
+  min-width: 66px;
   padding: 0 6px 0 8px;
   border-radius: 6px;
   border: 1px solid transparent;
@@ -235,7 +240,7 @@ body,
   gap: 5px;
   font-size: 11.5px;
   cursor: pointer;
-  flex-shrink: 0;
+  flex: 0 1 auto;
   transition: background 100ms ease-out, color 100ms ease-out, border-color 100ms ease-out;
 }
 
@@ -1062,7 +1067,7 @@ input[type='range'] {
   bottom: 24px;
   transform: translateX(-50%);
   width: min(760px, calc(100vw - 48px));
-  z-index: 75;
+  z-index: 96;
   background: color-mix(in srgb, var(--sheet) 96%, transparent);
   backdrop-filter: blur(14px);
   border: 1px solid var(--stroke);
@@ -1149,7 +1154,7 @@ input[type='range'] {
   gap: 2px;
   max-height: 220px;
   overflow-y: auto;
-  z-index: 95;
+  z-index: 97;
 }
 
 .magic-mention-item {
@@ -2404,4 +2409,254 @@ input[type='range'] {
   font-size: 10.5px;
   pointer-events: none;
   white-space: nowrap;
+}
+
+/* ==========================================================================
+   Editroom 1:1 AI Choreography: MagicThinking + MagicShow + Live Topbar + Note
+   ========================================================================== */
+
+.magic-thinking-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 92;
+}
+
+.magic-thinking-backdrop {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  display: block;
+}
+
+.magic-thinking-canvas {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  display: block;
+}
+
+.magic-show-canvas {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 95;
+  display: block;
+}
+
+.magic-btn-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.magic-activity-stream {
+  max-width: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateX(4px);
+  transition: opacity 200ms ease-out, transform 200ms ease-out, max-width 200ms ease-out;
+}
+
+.magic-activity-stream.visible {
+  max-width: 156px;
+  opacity: 0.92;
+  transform: translateX(0);
+}
+
+.titlebar.magic-working .gpu-badge {
+  max-width: 128px;
+}
+
+@media (max-width: 1520px) {
+  .gpu-badge {
+    max-width: 168px;
+  }
+  .titlebar.magic-working .gpu-badge {
+    max-width: 76px;
+  }
+  .titlebar.magic-working .gpu-badge-full {
+    display: none;
+  }
+  .titlebar.magic-working .gpu-badge-short {
+    display: inline;
+  }
+}
+
+.magic-live-btn {
+  position: relative;
+  transition: background 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out, box-shadow 120ms ease-out;
+}
+
+.magic-live-btn.is-working {
+  z-index: 94;
+  min-width: 104px;
+  justify-content: center;
+  border-color: color-mix(in srgb, var(--magic-accent, var(--accent)) 65%, var(--stroke));
+  background: color-mix(in srgb, var(--magic-accent, var(--accent)) 18%, var(--raised));
+  color: var(--text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--magic-accent, var(--accent)) 35%, transparent);
+}
+
+.magic-live-btn.is-working.is-stop {
+  border-color: rgba(255, 69, 58, 0.78);
+  background: rgba(255, 69, 58, 0.18);
+  color: #ff6961;
+  box-shadow: 0 0 0 1px rgba(255, 69, 58, 0.35);
+}
+
+[data-theme='light'] .magic-live-btn.is-working.is-stop {
+  color: #c92a22;
+  background: rgba(255, 69, 58, 0.14);
+}
+
+.magic-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.6px solid color-mix(in srgb, var(--magic-accent, var(--accent)) 28%, transparent);
+  border-top-color: var(--magic-accent, var(--accent));
+  flex-shrink: 0;
+  animation: magic-spin 0.8s linear infinite;
+}
+
+@keyframes magic-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.magic-stop-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ff453a;
+  box-shadow: 0 0 6px rgba(255, 69, 58, 0.65);
+  flex-shrink: 0;
+}
+
+.magic-worker-label {
+  max-width: 92px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* MagicNotePopover — anchored below Magic button */
+.magic-note-popover {
+  position: fixed;
+  width: 340px;
+  max-width: calc(100vw - 24px);
+  z-index: 98;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--sheet);
+  border: 1px solid var(--stroke);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--top-light) inset;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: magic-popover-in 120ms ease-out;
+}
+
+[data-theme='light'] .magic-note-popover {
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+@keyframes magic-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.magic-note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.magic-note-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.magic-note-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.magic-note-space {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.magic-note-body {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.magic-note-detail {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--field);
+  border: 1px solid var(--hairline);
+  max-height: 96px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.magic-note-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .magic-spinner {
+    animation: none;
+  }
+  .magic-note-popover {
+    animation: none;
+  }
+  .magic-activity-stream,
+  .magic-live-btn {
+    transition: none;
+  }
+}
+
+@media (max-width: 1180px) {
+  .magic-activity-stream {
+    display: none;
+  }
 }

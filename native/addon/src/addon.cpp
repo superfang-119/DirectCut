@@ -656,6 +656,8 @@ Napi::Value GetBuiltInLooks(const Napi::CallbackInfo& info) {
     return arr;
 }
 
+Napi::Value json_to_napi(Napi::Env env, const nlohmann::json& j);
+
 Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 1 || !info[0].IsString()) {
@@ -680,6 +682,31 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
 
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
+
+    const bool is_tool_call = req.is_object() && req.value("method", "") == "tools/call" &&
+        req.contains("params") && req["params"].is_object();
+    const std::string tname = is_tool_call ? req["params"].value("name", "") : "";
+    const nlohmann::json targs = (is_tool_call && req["params"].contains("arguments") && req["params"]["arguments"].is_object())
+        ? req["params"]["arguments"] : nlohmann::json::object();
+
+    std::optional<openeditroom::Project> before_proj;
+    nlohmann::json committed_show_diff;
+    if (is_tool_call && !tname.empty()) {
+        if (!draft_token.empty()) {
+            before_proj = st.mcp.snapshot_draft_project(draft_token);
+        }
+        if (!before_proj.has_value()) {
+            before_proj = st.mcp.snapshot_project();
+        }
+        if (tname == "draft_session" && targs.value("action", "") == "commit" &&
+            targs.contains("token") && targs["token"].is_string()) {
+            const std::string ctok = targs["token"].get<std::string>();
+            if (!ctok.empty() && st.mcp.has_draft(ctok)) {
+                committed_show_diff = st.mcp.compute_draft_diff(ctok);
+            }
+        }
+    }
+
     const auto res = st.mcp.dispatch_jsonrpc(req, client_name, draft_token);
 
     Napi::Object obj = Napi::Object::New(env);
@@ -707,14 +734,27 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
         obj.Set("updatedRoomJson", st.mcp.serialize_project_json());
     }
 
-    if (req.is_object() && req.value("method", "") == "tools/call" && req.contains("params") && req["params"].is_object()) {
-        const std::string tname = req["params"].value("name", "");
-        const nlohmann::json targs = req["params"].contains("arguments") && req["params"]["arguments"].is_object()
-            ? req["params"]["arguments"] : nlohmann::json::object();
-        if (!tname.empty()) {
-            auto sw = openeditroom::describe_swarm_event_for_tool(client_name, tname, targs);
-            sw["draft"] = !draft_token.empty();
-            obj.Set("swarmEventJson", sw.dump());
+    if (is_tool_call && !tname.empty()) {
+        std::optional<openeditroom::Project> after_proj;
+        if (!draft_token.empty()) {
+            after_proj = st.mcp.snapshot_draft_project(draft_token);
+        }
+        if (!after_proj.has_value()) {
+            after_proj = st.mcp.snapshot_project();
+        }
+        auto sw = openeditroom::describe_swarm_event_for_tool(
+            client_name, tname, targs,
+            before_proj.has_value() ? &(*before_proj) : nullptr,
+            after_proj.has_value() ? &(*after_proj) : nullptr
+        );
+        sw["draft"] = !draft_token.empty();
+        const bool tool_err = res.response.is_object() &&
+            res.response.contains("result") && res.response["result"].is_object() &&
+            res.response["result"].value("isError", false);
+        if (tool_err) sw["phase"] = "error";
+        obj.Set("swarmEventJson", sw.dump());
+        if (committed_show_diff.is_object() && committed_show_diff.value("ok", false) && res.live_project_mutated) {
+            obj.Set("committedShowDiffJson", committed_show_diff.dump());
         }
     }
     return obj;
@@ -780,6 +820,9 @@ Napi::Value AutoEditNative(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
+    const openeditroom::Project base_proj = st.mcp.snapshot_project();
+    const std::string base_room = st.mcp.serialize_project_json();
+
     const auto res = st.mcp.call_tool("auto_edit", nlohmann::json::object(), "OpenEditroomUI", "");
     const bool is_err = res.value("isError", false);
     Napi::Object out = Napi::Object::New(env);
@@ -792,7 +835,14 @@ Napi::Value AutoEditNative(const Napi::CallbackInfo& info) {
         st.project = st.mcp.snapshot_project();
         st.audio.mixer().set_project(st.project);
         enqueue_timeline_audio_assets_locked(st);
-        out.Set("roomJson", st.mcp.serialize_project_json());
+        const std::string final_room = st.mcp.serialize_project_json();
+        const auto show_diff = openeditroom::build_magic_show_diff(base_proj, st.project);
+        out.Set("roomJson", final_room);
+        out.Set("baseRoomJson", base_room);
+        out.Set("finalRoomJson", final_room);
+        out.Set("showOps", json_to_napi(env, show_diff["planOps"]));
+        out.Set("ghostClips", json_to_napi(env, show_diff["ghostClips"]));
+        out.Set("summary", "Auto Edit: " + std::to_string(st.project.clips.size()) + " clips synced to beat");
     }
     return out;
 }
@@ -872,13 +922,21 @@ Napi::Value CommitDraftNative(const Napi::CallbackInfo& info) {
     const std::string tok = info[0].As<Napi::String>().Utf8Value();
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
+    const auto pre_diff = st.mcp.has_draft(tok) ? st.mcp.compute_draft_diff(tok) : nlohmann::json::object();
     const bool ok = st.mcp.commit_draft(tok);
     out.Set("ok", ok);
     if (ok) {
         st.project = st.mcp.snapshot_project();
         st.audio.mixer().set_project(st.project);
         enqueue_timeline_audio_assets_locked(st);
-        out.Set("updatedRoomJson", st.mcp.serialize_project_json());
+        const std::string final_room = st.mcp.serialize_project_json();
+        out.Set("updatedRoomJson", final_room);
+        if (pre_diff.is_object() && pre_diff.value("ok", false)) {
+            out.Set("baseRoomJson", pre_diff.value("baseRoomJson", final_room));
+            out.Set("finalRoomJson", pre_diff.value("finalRoomJson", final_room));
+            if (pre_diff.contains("planOps")) out.Set("planOps", json_to_napi(env, pre_diff["planOps"]));
+            if (pre_diff.contains("ghostClips")) out.Set("ghostClips", json_to_napi(env, pre_diff["ghostClips"]));
+        }
     }
     return out;
 }

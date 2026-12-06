@@ -78,17 +78,27 @@ export interface NativeMcpDispatchResult {
   projectTitle?: string
   projectFilePath?: string
   swarmEventJson?: string
+  committedShowDiffJson?: string
 }
 
 export interface NativeCommitDraftResult {
   ok: boolean
   updatedRoomJson?: string
+  baseRoomJson?: string
+  finalRoomJson?: string
+  planOps?: Array<Record<string, unknown>>
+  ghostClips?: Array<Record<string, unknown>>
 }
 
 export interface NativeAutoEditResult {
   ok: boolean
   error?: string
   roomJson?: string
+  baseRoomJson?: string
+  finalRoomJson?: string
+  showOps?: Array<Record<string, unknown>>
+  ghostClips?: Array<Record<string, unknown>>
+  summary?: string
 }
 
 interface CoreAddonModule {

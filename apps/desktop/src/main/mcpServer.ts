@@ -20,15 +20,201 @@ export interface McpActivityLog {
 
 export type SwarmZone = 'media' | 'preview' | 'inspector' | 'timeline' | 'topbar'
 
+export type SwarmPhase = 'start' | 'thinking' | 'acting' | 'done' | 'error'
+
+export type SwarmActionKind =
+  | 'place'
+  | 'trim_head'
+  | 'trim_tail'
+  | 'move'
+  | 'blade'
+  | 'remove'
+  | 'grade'
+  | 'look'
+  | 'transition'
+  | 'fade_in'
+  | 'fade_out'
+  | 'gain'
+  | 'type'
+  | 'analyze'
+  | 'inspect'
+  | 'sequence'
+  | 'other'
+
+export interface SwarmGradeDelta {
+  look?: string
+  exposure?: number
+  contrast?: number
+  saturation?: number
+}
+
 export interface SwarmEvent {
   id: string
   timestamp: number
   agent: string
+  color?: string
   tool: string
   zone: SwarmZone
   icon: string
   label: string
+  activityText?: string
   draft?: boolean
+  phase?: SwarmPhase
+  actionKind?: SwarmActionKind
+  targetClipIds?: string[]
+  targetAssetId?: string
+  targetTrack?: string
+  fromTime?: number
+  toTime?: number
+  duration?: number
+  transitionKind?: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  gradeDelta?: SwarmGradeDelta
+  typedText?: string
+  gainDb?: number
+  fadeSec?: number
+}
+
+export interface MagicGhostClip {
+  id: string
+  trackID: string
+  trackName?: string
+  kind: 'video' | 'audio' | 'image' | 'solid' | 'text'
+  start: number
+  duration: number
+  linkID?: string
+  assetID?: string
+  name?: string
+}
+
+export interface MagicShowOp {
+  id?: string
+  kind: SwarmActionKind
+  clipId?: string
+  targetClipIds?: string[]
+  assetId?: string
+  trackID?: string
+  trackName?: string
+  clipKind?: 'video' | 'audio' | 'image' | 'solid' | 'text'
+  name?: string
+  linkID?: string
+  fromTime?: number
+  toTime?: number
+  start?: number
+  duration?: number
+  sourceStart?: number
+  transitionKind?: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  gradeDelta?: SwarmGradeDelta
+  typedText?: string
+  gainDb?: number
+  fadeSec?: number
+  label?: string
+}
+
+export interface MagicShowPlan {
+  id: string
+  agent: string
+  color: string
+  summary: string
+  detail?: string
+  baseRoomJson: string
+  finalRoomJson: string
+  ops: MagicShowOp[]
+  ghostClips: MagicGhostClip[]
+  source?: 'magic' | 'auto_edit' | 'draft' | 'mcp'
+}
+
+export type MagicStageState =
+  | 'idle'
+  | 'looking'
+  | 'analyzing'
+  | 'thinking'
+  | 'editing'
+  | 'done'
+  | 'aborted'
+
+export interface MagicStageNote {
+  agent: string
+  text: string
+  detail: string
+  changed: boolean
+}
+
+export interface MagicStageEvent {
+  state: MagicStageState
+  worker: string
+  color: string
+  activity?: string
+  focusAssetId?: string
+  progress?: { done: number; total: number }
+  ghostClips?: MagicGhostClip[]
+  showPlan?: MagicShowPlan
+  note?: MagicStageNote
+}
+
+export function resolveAgentColor(name: string): string {
+  const low = (name || '').toLowerCase()
+  if (low.includes('claude')) return '#D97757'
+  if (low.includes('codex') || low.includes('chatgpt') || low.includes('openai')) return '#10A37F'
+  if (low.includes('antigravity')) return '#4EA1FF'
+  if (low.includes('magic') || low.includes('auto edit') || low === 'local') return '#F59E0B'
+  // 32-bit FNV-1a -> golden-angle HSB (s=0.68, v=0.96)
+  let h = 2166136261 >>> 0
+  for (let i = 0; i < low.length; i++) {
+    h ^= low.charCodeAt(i)
+    h = Math.imul(h, 16777619) >>> 0
+  }
+  const hue = ((h % 360000) * 0.61803398875) % 360
+  const s = 0.68
+  const v = 0.96
+  const c = v * s
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1))
+  const m = v - c
+  let r = 0
+  let g = 0
+  let b = 0
+  if (hue < 60) [r, g, b] = [c, x, 0]
+  else if (hue < 120) [r, g, b] = [x, c, 0]
+  else if (hue < 180) [r, g, b] = [0, c, x]
+  else if (hue < 240) [r, g, b] = [0, x, c]
+  else if (hue < 300) [r, g, b] = [x, 0, c]
+  else [r, g, b] = [c, 0, x]
+  const hex = (n: number): string =>
+    Math.max(0, Math.min(255, Math.round((n + m) * 255)))
+      .toString(16)
+      .toUpperCase()
+      .padStart(2, '0')
+  return `#${hex(r)}${hex(g)}${hex(b)}`
+}
+
+export function normalizeSwarmEvent(raw: Partial<SwarmEvent>, fallbackAgent: string): SwarmEvent {
+  const agent = raw.agent || fallbackAgent || 'Agent'
+  const zone = (raw.zone || 'timeline') as SwarmZone
+  const ev: SwarmEvent = {
+    id: raw.id || randomUUID(),
+    timestamp: raw.timestamp || Date.now(),
+    agent,
+    color: raw.color || resolveAgentColor(agent),
+    tool: raw.tool || '',
+    zone,
+    icon: raw.icon || 'edit',
+    label: raw.label || raw.tool || 'Edit',
+    draft: Boolean(raw.draft),
+    phase: raw.phase || 'acting'
+  }
+  if (raw.activityText) ev.activityText = raw.activityText
+  if (raw.actionKind) ev.actionKind = raw.actionKind
+  if (Array.isArray(raw.targetClipIds) && raw.targetClipIds.length > 0) ev.targetClipIds = raw.targetClipIds
+  if (raw.targetAssetId) ev.targetAssetId = raw.targetAssetId
+  if (raw.targetTrack) ev.targetTrack = raw.targetTrack
+  if (typeof raw.fromTime === 'number') ev.fromTime = raw.fromTime
+  if (typeof raw.toTime === 'number') ev.toTime = raw.toTime
+  if (typeof raw.duration === 'number') ev.duration = raw.duration
+  if (raw.transitionKind) ev.transitionKind = raw.transitionKind
+  if (raw.gradeDelta && typeof raw.gradeDelta === 'object') ev.gradeDelta = raw.gradeDelta
+  if (typeof raw.typedText === 'string') ev.typedText = raw.typedText
+  if (typeof raw.gainDb === 'number') ev.gainDb = raw.gainDb
+  if (typeof raw.fadeSec === 'number') ev.fadeSec = raw.fadeSec
+  return ev
 }
 
 export interface McpServerStatus {
@@ -84,6 +270,7 @@ export class DesktopMcpServer {
   private port = 0
   private problem = ''
   private clients = new Map<string, McpClientInfo>()
+  private draftOwners = new Map<string, string>()
   private logs: McpActivityLog[] = []
 
   constructor(
@@ -92,7 +279,8 @@ export class DesktopMcpServer {
     private readonly onStatusChanged: (status: McpServerStatus) => void,
     private readonly onUiStatePatched?: (patch: Record<string, unknown>) => void,
     private readonly onProjectMetaChanged?: (title: string, filePath: string) => void,
-    private readonly onSwarmEvent?: (ev: SwarmEvent) => void
+    private readonly onSwarmEvent?: (ev: SwarmEvent) => void,
+    private readonly onMagicStage?: (ev: MagicStageEvent) => void
   ) {}
 
   start(preferredPort = DesktopMcpServer.DEFAULT_PORT): void {
@@ -253,24 +441,29 @@ export class DesktopMcpServer {
       const params = (parsed?.params as Record<string, unknown>) || {}
       const info = (params.clientInfo as Record<string, unknown>) || {}
       clientName = normalizeClientName(typeof info.name === 'string' ? info.name : 'Agent')
-      if (!draftToken) {
-        this.clients.set(sessionId, { id: sessionId, name: clientName, lastSeen: Date.now(), calls: 0 })
-      }
-    } else if (sessionId && !draftToken) {
+      this.clients.set(sessionId, { id: sessionId, name: clientName, lastSeen: Date.now(), calls: 0 })
+    } else if (sessionId) {
       const existing = this.clients.get(sessionId)
       if (existing) {
         existing.lastSeen = Date.now()
         clientName = existing.name
-      } else {
+      } else if (!draftToken) {
         this.clients.set(sessionId, { id: sessionId, name: 'Agent', lastSeen: Date.now(), calls: 0 })
       }
+    }
+    if (draftToken && clientName === 'Agent') {
+      const owner = this.draftOwners.get(draftToken)
+      if (owner) clientName = owner
     }
 
     const result = addon.mcpDispatch(body, clientName, draftToken)
 
+    let toolName = ''
+    let toolArgs: Record<string, unknown> = {}
     if (method === 'tools/call') {
       const params = (parsed?.params as Record<string, unknown>) || {}
-      const toolName = typeof params.name === 'string' ? params.name : ''
+      toolName = typeof params.name === 'string' ? params.name : ''
+      toolArgs = (params.arguments as Record<string, unknown>) || {}
       if (sessionId && this.clients.has(sessionId)) {
         const c = this.clients.get(sessionId)!
         c.calls += 1
@@ -287,7 +480,131 @@ export class DesktopMcpServer {
       if (this.logs.length > 30) this.logs.length = 30
     }
 
-    if (result.liveProjectMutated && result.updatedRoomJson) {
+    let parsedSwarm: SwarmEvent | null = null
+    if (result.swarmEventJson) {
+      try {
+        parsedSwarm = normalizeSwarmEvent(
+          JSON.parse(result.swarmEventJson) as Partial<SwarmEvent>,
+          clientName
+        )
+      } catch {
+        // ignore invalid swarm payload
+      }
+    }
+
+    const isDraftFlow = Boolean(draftToken) || toolName === 'draft_session'
+    let deferredMutationToShow = false
+
+    // Emit non-blocking Editroom-style MagicThinking / MagicShow stage events for external draft sessions.
+    if (this.onMagicStage && method === 'tools/call') {
+      const color = parsedSwarm?.color || resolveAgentColor(clientName)
+
+      if (draftToken) {
+        const readTools = new Set(['list_media', 'search_media', 'get_project', 'get_workspace_state'])
+        const analyzeTools = new Set(['analyze_media', 'look_at_media', 'get_transcript', 'transcribe_media', 'note_media'])
+        let stageState: MagicStageState = 'thinking'
+        if (readTools.has(toolName)) stageState = 'looking'
+        else if (analyzeTools.has(toolName)) stageState = 'analyzing'
+
+        let ghostClips: MagicGhostClip[] | undefined
+        if (stageState === 'thinking' && addon.computeDraftDiff) {
+          try {
+            const diffObj = JSON.parse(addon.computeDraftDiff(draftToken)) as { ghostClips?: MagicGhostClip[] }
+            if (Array.isArray(diffObj.ghostClips) && diffObj.ghostClips.length > 0) {
+              ghostClips = diffObj.ghostClips
+            }
+          } catch {
+            // ignore
+          }
+        }
+        this.onMagicStage({
+          state: stageState,
+          worker: clientName,
+          color,
+          activity: parsedSwarm?.activityText || parsedSwarm?.label || toolName,
+          ...(parsedSwarm?.targetAssetId ? { focusAssetId: parsedSwarm.targetAssetId } : {}),
+          ...(ghostClips ? { ghostClips } : {})
+        })
+      } else if (toolName === 'draft_session') {
+        const action = typeof toolArgs.action === 'string' ? toolArgs.action : ''
+        const argTok = typeof toolArgs.token === 'string' ? toolArgs.token : ''
+        if (action === 'open') {
+          try {
+            const respObj = JSON.parse(result.responseJson) as {
+              result?: { content?: Array<{ text?: string }> }
+            }
+            const txt = respObj.result?.content?.[0]?.text
+            if (txt) {
+              const opened = JSON.parse(txt) as { token?: string }
+              if (opened.token) this.draftOwners.set(opened.token, clientName)
+            }
+          } catch {
+            // ignore
+          }
+          this.onMagicStage({
+            state: 'looking',
+            worker: clientName,
+            color,
+            activity: `${clientName} opened draft sandbox`
+          })
+        } else if (action === 'discard') {
+          if (argTok) this.draftOwners.delete(argTok)
+          this.onMagicStage({ state: 'idle', worker: clientName, color })
+        } else if (action === 'commit' && result.committedShowDiffJson) {
+          if (argTok) this.draftOwners.delete(argTok)
+          try {
+            const diffObj = JSON.parse(result.committedShowDiffJson) as {
+              baseRoomJson?: string
+              finalRoomJson?: string
+              planOps?: MagicShowOp[]
+              ghostClips?: MagicGhostClip[]
+            }
+            const ops = Array.isArray(diffObj.planOps) ? diffObj.planOps : []
+            const ghosts = Array.isArray(diffObj.ghostClips) ? diffObj.ghostClips : []
+            if (diffObj.baseRoomJson && diffObj.finalRoomJson && ops.length > 0) {
+              const showPlan: MagicShowPlan = {
+                id: randomUUID(),
+                agent: clientName,
+                color,
+                summary: `${clientName} applied ${ops.length} edit(s)`,
+                detail: `${clientName} · MCP Draft`,
+                baseRoomJson: diffObj.baseRoomJson,
+                finalRoomJson: diffObj.finalRoomJson,
+                ops,
+                ghostClips: ghosts,
+                source: 'mcp'
+              }
+              deferredMutationToShow = true
+              this.onMagicStage({
+                state: 'editing',
+                worker: clientName,
+                color,
+                activity: 'Applying edits...',
+                ghostClips: ghosts,
+                showPlan,
+                note: {
+                  agent: clientName,
+                  text: showPlan.summary,
+                  detail: showPlan.detail || clientName,
+                  changed: true
+                }
+              })
+            } else {
+              this.onMagicStage({
+                state: 'done',
+                worker: clientName,
+                color,
+                note: { agent: clientName, text: `${clientName} committed draft`, detail: 'MCP', changed: Boolean(result.liveProjectMutated) }
+              })
+            }
+          } catch {
+            this.onMagicStage({ state: 'idle', worker: clientName, color })
+          }
+        }
+      }
+    }
+
+    if (result.liveProjectMutated && result.updatedRoomJson && !deferredMutationToShow) {
       this.onProjectMutated(result.updatedRoomJson)
     }
     if (result.projectMetaChanged) {
@@ -304,23 +621,8 @@ export class DesktopMcpServer {
     if (result.playbackChanged) {
       this.onPlaybackChanged(result.playbackAction, result.playbackTime)
     }
-    if (result.swarmEventJson && this.onSwarmEvent) {
-      try {
-        const parsedSwarm = JSON.parse(result.swarmEventJson) as Partial<SwarmEvent>
-        const zone = (parsedSwarm.zone || 'timeline') as SwarmZone
-        this.onSwarmEvent({
-          id: randomUUID(),
-          timestamp: Date.now(),
-          agent: parsedSwarm.agent || clientName,
-          tool: parsedSwarm.tool || '',
-          zone,
-          icon: parsedSwarm.icon || 'edit',
-          label: parsedSwarm.label || parsedSwarm.tool || 'Edit',
-          draft: Boolean(parsedSwarm.draft)
-        })
-      } catch {
-        // ignore invalid swarm payload
-      }
+    if (parsedSwarm && !isDraftFlow) {
+      this.onSwarmEvent?.(parsedSwarm)
     }
 
     this.emitStatus()

@@ -15,12 +15,27 @@ import { InspectorCaptions } from './components/InspectorCaptions'
 import { InspectorEffects } from './components/InspectorEffects'
 import { SolidInspectorSection, TextInspectorSection } from './components/InspectorTextSolid'
 import { MagicBar } from './components/MagicBar'
+import { MagicNotePopover } from './components/MagicNotePopover'
+import { MagicShowOverlay } from './components/MagicShowOverlay'
+import { MagicThinkingOverlay } from './components/MagicThinkingOverlay'
 import { McpAgentsModal } from './components/McpAgentsModal'
 import { SettingsModal } from './components/SettingsModal'
 import { ShortcutsModal } from './components/ShortcutsModal'
-import { SwarmOverlay } from './components/SwarmOverlay'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import { ViewerOverlay } from './components/ViewerOverlay'
+import {
+  agentColor,
+  parseProjectSafe,
+  prefersReducedMotion,
+  synthesizeShowPlanFromProjects,
+  type MagicGhostClip,
+  type MagicMarks,
+  type MagicNotePayload,
+  type MagicShowPlan,
+  type MagicStageEvent,
+  type MagicStageState,
+  type TimelineCanvasHandle
+} from './types/magicAnim'
 import {
   detectInitialLanguage,
   getTranslations,
@@ -294,6 +309,30 @@ export const App: React.FC = () => {
   const projectDimsRef = useRef({ width: project.width, height: project.height })
   projectDimsRef.current = { width: project.width, height: project.height }
   const [viewerCssSize, setViewerCssSize] = useState<{ w: number; h: number }>({ w: 640, h: 360 })
+
+  // Editroom 1:1 AI Choreography state (MagicThinking + MagicShow + Live Topbar + MagicNote)
+  const timelineRef = useRef<TimelineCanvasHandle | null>(null)
+  const magicMarksRef = useRef<MagicMarks | null>(null)
+  const landedClipIdsRef = useRef<Set<string>>(new Set())
+  const pendingNoteTimerRef = useRef<number | null>(null)
+  const lastShowPlanIdRef = useRef<string>('')
+  const pendingFinalProjectRef = useRef<Project | null>(null)
+  const [magicStage, setMagicStage] = useState<MagicStageState>('idle')
+  const [magicWorker, setMagicWorker] = useState<string>('Magic AI')
+  const [magicColor, setMagicColor] = useState<string>('#FF5B2E')
+  const [magicActivity, setMagicActivity] = useState<string>('')
+  const [magicFocusAssetId, setMagicFocusAssetId] = useState<string | undefined>(undefined)
+  const [magicGhostClips, setMagicGhostClips] = useState<MagicGhostClip[]>([])
+  const [activeShowPlan, setActiveShowPlan] = useState<MagicShowPlan | null>(null)
+  const [showTriggerSeq, setShowTriggerSeq] = useState(0)
+  const [abortSeq, setAbortSeq] = useState(0)
+  const [magicNote, setMagicNote] = useState<MagicNotePayload | null>(null)
+  const [magicBtnHover, setMagicBtnHover] = useState(false)
+  const swarmEnabledRef = useRef(swarmEnabled)
+  swarmEnabledRef.current = swarmEnabled
+  const activeShowPlanRef = useRef<MagicShowPlan | null>(activeShowPlan)
+  activeShowPlanRef.current = activeShowPlan
+  const handleMagicStageEventRef = useRef<(ev: MagicStageEvent) => void>(() => {})
 
   const resolvedTheme: ResolvedTheme = theme === 'system' ? (systemLight ? 'light' : 'dark') : theme
   const tr = useMemo(() => getTranslations(language), [language])
@@ -587,6 +626,9 @@ export const App: React.FC = () => {
       setActiveDirty(false)
       if (filePath) setLastSavedAt(Date.now())
     })
+    const offMagicStage = window.openEditroom.onMagicStage?.((ev) => {
+      handleMagicStageEventRef.current(ev)
+    })
     void window.openEditroom.getMagicConfig?.().then((cfg) => {
       if (cfg && typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
     })
@@ -618,6 +660,7 @@ export const App: React.FC = () => {
       offStatus()
       offUi?.()
       offMeta?.()
+      offMagicStage?.()
     }
   }, [paintPreviewAt, markDirty, showToast, selectSingleClip, handleChangeLanguage])
 
@@ -1446,33 +1489,263 @@ export const App: React.FC = () => {
     }
   }, [showToast])
 
+  const clearPendingNoteTimer = useCallback(() => {
+    if (pendingNoteTimerRef.current !== null) {
+      window.clearTimeout(pendingNoteTimerRef.current)
+      pendingNoteTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleMagicNote = useCallback(
+    (note: MagicNotePayload, delayMs = 350) => {
+      clearPendingNoteTimer()
+      pendingNoteTimerRef.current = window.setTimeout(() => {
+        pendingNoteTimerRef.current = null
+        setMagicNote(note)
+      }, delayMs)
+    },
+    [clearPendingNoteTimer]
+  )
+
+  const applyShowFinalProject = useCallback(
+    (nextProj: Project, resetPlayhead = false) => {
+      // CRITICAL: C++ engine already holds this committed state; keep syncedSeqRef aligned without incrementing localSyncSeqRef.
+      syncedSeqRef.current = localSyncSeqRef.current
+      setProject((prev) => {
+        undoStackRef.current.push(prev)
+        if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+        redoStackRef.current = []
+        return nextProj
+      })
+      markDirty()
+      if (resetPlayhead) {
+        playheadRef.current = 0
+      }
+      void paintPreviewAt(playheadRef.current)
+    },
+    [markDirty, paintPreviewAt]
+  )
+
+  const triggerShowPlan = useCallback(
+    (plan: MagicShowPlan, pendingFinalProj?: Project | null) => {
+      if (plan.id && lastShowPlanIdRef.current === plan.id) {
+        if (pendingFinalProj) pendingFinalProjectRef.current = pendingFinalProj
+        return
+      }
+      if (plan.id) lastShowPlanIdRef.current = plan.id
+      clearPendingNoteTimer()
+      setMagicNote(null)
+      const worker = plan.agent || plan.worker || 'Magic AI'
+      const color = plan.color || agentColor(worker)
+      setMagicWorker(worker)
+      setMagicColor(color)
+      setMagicActivity(plan.summary || ex.magicStatusEditing)
+      setMagicStage('editing')
+      if (plan.ghostClips && plan.ghostClips.length > 0) {
+        setMagicGhostClips(plan.ghostClips)
+      }
+      landedClipIdsRef.current.clear()
+      pendingFinalProjectRef.current = pendingFinalProj ?? null
+      setActiveShowPlan(plan)
+      setShowTriggerSeq((n) => n + 1)
+    },
+    [clearPendingNoteTimer, ex.magicStatusEditing]
+  )
+
+  const handleShowComplete = useCallback(
+    (plan: MagicShowPlan) => {
+      magicMarksRef.current = null
+      setActiveShowPlan(null)
+      setMagicStage('idle')
+      setMagicActivity('')
+      setMagicGhostClips([])
+      setMagicFocusAssetId(undefined)
+      setMagicBtnHover(false)
+
+      const pendingFinal = pendingFinalProjectRef.current
+      pendingFinalProjectRef.current = null
+      const finalProj = pendingFinal ?? parseProjectSafe(plan.finalRoomJson)
+      if (finalProj) {
+        applyShowFinalProject(finalProj, plan.source === 'auto_edit')
+      } else {
+        void paintPreviewAt(playheadRef.current)
+      }
+
+      const summary = (plan.summary || '').trim()
+      if (summary || plan.detail) {
+        const worker = plan.agent || plan.worker || 'Magic AI'
+        scheduleMagicNote(
+          {
+            agent: worker,
+            text: summary || ex.magicStatusEditing,
+            detail: plan.detail,
+            changed: plan.changed ?? true,
+            color: plan.color || agentColor(worker)
+          },
+          350
+        )
+      }
+    },
+    [applyShowFinalProject, ex.magicStatusEditing, paintPreviewAt, scheduleMagicNote]
+  )
+
+  const handleMagicStageEvent = useCallback(
+    (ev: MagicStageEvent) => {
+      const worker = ev.worker || 'Magic AI'
+      const color = ev.color || agentColor(worker)
+      setMagicWorker(worker)
+      setMagicColor(color)
+      if (ev.activity !== undefined) setMagicActivity(ev.activity)
+      if (ev.focusAssetId !== undefined) setMagicFocusAssetId(ev.focusAssetId)
+      if (ev.ghostClips !== undefined) setMagicGhostClips(ev.ghostClips)
+
+      if (ev.state === 'editing' && ev.showPlan) {
+        triggerShowPlan(ev.showPlan)
+        return
+      }
+
+      if (ev.state === 'looking' || ev.state === 'analyzing' || ev.state === 'thinking') {
+        clearPendingNoteTimer()
+        setMagicNote(null)
+        setMagicStage(ev.state)
+        return
+      }
+
+      if (ev.state === 'done') {
+        if (!activeShowPlanRef.current) {
+          setMagicStage('idle')
+          setMagicActivity('')
+          setMagicFocusAssetId(undefined)
+          if (ev.note) {
+            scheduleMagicNote({ ...ev.note, color: ev.note.color || color }, 350)
+          }
+        }
+        return
+      }
+
+      if (ev.state === 'aborted' || ev.state === 'idle') {
+        magicMarksRef.current = null
+        pendingFinalProjectRef.current = null
+        setActiveShowPlan(null)
+        setMagicStage(ev.state === 'aborted' ? 'aborted' : 'idle')
+        setMagicActivity('')
+        setMagicGhostClips([])
+        setMagicFocusAssetId(undefined)
+        setMagicBtnHover(false)
+        if (ev.state === 'aborted') {
+          window.setTimeout(() => setMagicStage((cur) => (cur === 'aborted' ? 'idle' : cur)), 240)
+        }
+        return
+      }
+
+      setMagicStage(ev.state)
+    },
+    [clearPendingNoteTimer, scheduleMagicNote, triggerShowPlan]
+  )
+  handleMagicStageEventRef.current = handleMagicStageEvent
+
+  const handleAbortMagic = useCallback(() => {
+    void window.openEditroom?.abortMagic?.()
+    clearPendingNoteTimer()
+    magicMarksRef.current = null
+    landedClipIdsRef.current.clear()
+    const inFlightPlan = activeShowPlanRef.current
+    const committedFinal =
+      pendingFinalProjectRef.current ??
+      (inFlightPlan &&
+      (inFlightPlan.source === 'draft' || inFlightPlan.source === 'mcp' || inFlightPlan.source === 'auto_edit')
+        ? parseProjectSafe(inFlightPlan.finalRoomJson)
+        : null)
+    pendingFinalProjectRef.current = null
+    if (committedFinal) {
+      applyShowFinalProject(committedFinal, inFlightPlan?.source === 'auto_edit')
+    }
+    setAbortSeq((n) => n + 1)
+    setActiveShowPlan(null)
+    setMagicStage('aborted')
+    setMagicActivity('')
+    setMagicGhostClips([])
+    setMagicFocusAssetId(undefined)
+    setMagicBtnHover(false)
+    showToast(`${ex.magicStop} Magic AI`, 2000)
+    window.setTimeout(() => setMagicStage((cur) => (cur === 'aborted' ? 'idle' : cur)), 240)
+  }, [applyShowFinalProject, clearPendingNoteTimer, ex.magicStop, showToast])
+
+  useEffect(() => {
+    return () => {
+      clearPendingNoteTimer()
+    }
+  }, [clearPendingNoteTimer])
+
   const handleAutoEdit = useCallback(async () => {
     if (!window.openEditroom || autoEditBusy) return
+    const baseProjSnapshot = projectRef.current
     setAutoEditBusy(true)
     setStatusToast('')
+    clearPendingNoteTimer()
+    setMagicNote(null)
+    setMagicWorker('Magic AI')
+    setMagicColor(agentColor('Magic AI'))
+    setMagicActivity(ex.magicStatusAnalyzing)
+    setMagicStage('analyzing')
     try {
       const res = await window.openEditroom.autoEdit()
       if (res.ok && res.roomJson) {
         const parsed = JSON.parse(res.roomJson)
         const nextProj = (parsed.project ?? parsed) as Project
-        syncedSeqRef.current = localSyncSeqRef.current
-        setProject((prev) => {
-          undoStackRef.current.push(prev)
-          if (undoStackRef.current.length > 200) undoStackRef.current.shift()
-          redoStackRef.current = []
-          return nextProj
-        })
-        markDirty()
-        playheadRef.current = 0
-        void paintPreviewAt(0)
-        showToast('Auto Edit completed (Ctrl+Z to undo)', 3600)
+        const summary = res.summary || 'Auto Edit completed (Ctrl+Z to undo)'
+        const useShow = swarmEnabledRef.current && !prefersReducedMotion()
+        if (useShow) {
+          let plan: MagicShowPlan | null = res.showPlan ?? null
+          if (!plan || !plan.ops || plan.ops.length === 0) {
+            const baseParsed = parseProjectSafe(res.baseRoomJson) ?? baseProjSnapshot
+            plan = synthesizeShowPlanFromProjects(baseParsed, nextProj, {
+              worker: 'Magic AI',
+              color: agentColor('Magic AI'),
+              summary
+            })
+            if (res.showOps && res.showOps.length > 0) plan.ops = res.showOps
+            if (res.ghostClips && res.ghostClips.length > 0) plan.ghostClips = res.ghostClips
+          }
+          triggerShowPlan(plan, nextProj)
+        } else {
+          setMagicStage('idle')
+          setMagicActivity('')
+          setMagicGhostClips([])
+          applyShowFinalProject(nextProj, true)
+          scheduleMagicNote(
+            {
+              agent: 'Magic AI',
+              text: summary,
+              changed: true,
+              color: agentColor('Magic AI')
+            },
+            200
+          )
+        }
+        showToast(summary, 3600)
       } else {
+        setMagicStage('idle')
+        setMagicActivity('')
+        setMagicGhostClips([])
         showToast(res.error || 'Import videos/photos first to run Auto Edit', 3200)
       }
+    } catch {
+      setMagicStage('idle')
+      setMagicActivity('')
+      setMagicGhostClips([])
     } finally {
       setAutoEditBusy(false)
     }
-  }, [autoEditBusy, markDirty, paintPreviewAt, showToast])
+  }, [
+    applyShowFinalProject,
+    autoEditBusy,
+    clearPendingNoteTimer,
+    ex.magicStatusAnalyzing,
+    scheduleMagicNote,
+    showToast,
+    triggerShowPlan
+  ])
 
   // Clip actions shared by keyboard shortcuts & timeline right-click context menu (multi-select aware)
   const handleDuplicateClips = useCallback((clipIds?: Set<string>) => {
@@ -2180,7 +2453,17 @@ export const App: React.FC = () => {
         if (paths.length > 0) void importFiles(paths)
       }}
     >
-      <header className={`titlebar ${isWindowsPlatform ? '' : 'titlebar-no-win-overlay'}`} data-swarm-zone="topbar">
+      <header
+        className={`titlebar ${isWindowsPlatform ? '' : 'titlebar-no-win-overlay'} ${
+          magicStage === 'looking' ||
+          magicStage === 'analyzing' ||
+          magicStage === 'thinking' ||
+          magicStage === 'editing'
+            ? 'magic-working'
+            : ''
+        }`}
+        data-swarm-zone="topbar"
+      >
         <div className="tab-strip">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId
@@ -2290,15 +2573,73 @@ export const App: React.FC = () => {
             <span>{tr.health}</span>
           </button>
 
-          <button
-            className={`pill-btn ${showMagicBar ? 'active' : ''}`}
-            onClick={() => setShowMagicBar((v) => !v)}
-            title="Open Magic AI Command Bar with @mentions, Draft Diff & Swarm Cursors (Ctrl+K)"
-          >
-            <SparkIcon />
-            <span>{tr.magicAi}</span>
-            <span className="mono titlebar-kbd-hint" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
-          </button>
+          {(() => {
+            const isWorking =
+              magicStage === 'looking' ||
+              magicStage === 'analyzing' ||
+              magicStage === 'thinking' ||
+              magicStage === 'editing'
+            const stageFallback =
+              magicStage === 'looking'
+                ? ex.magicStatusLooking
+                : magicStage === 'analyzing'
+                  ? ex.magicStatusAnalyzing
+                  : magicStage === 'thinking'
+                    ? ex.magicStatusThinking
+                    : magicStage === 'editing'
+                      ? ex.magicStatusEditing
+                      : ''
+            const liveVerb = magicActivity || stageFallback
+            return (
+              <div className="magic-btn-wrap">
+                <span className={`magic-activity-stream ${isWorking && liveVerb ? 'visible' : ''}`} title={liveVerb}>
+                  {liveVerb}
+                </span>
+                <button
+                  data-magic-anchor="magic-button"
+                  className={`pill-btn magic-live-btn ${showMagicBar ? 'active' : ''} ${isWorking ? 'is-working' : ''} ${isWorking && magicBtnHover ? 'is-stop' : ''}`}
+                  style={{ '--magic-accent': magicColor } as React.CSSProperties}
+                  onMouseEnter={() => {
+                    if (isWorking) setMagicBtnHover(true)
+                  }}
+                  onMouseLeave={() => setMagicBtnHover(false)}
+                  onClick={() => {
+                    if (isWorking) {
+                      handleAbortMagic()
+                    } else {
+                      setMagicNote(null)
+                      setShowMagicBar((v) => !v)
+                    }
+                  }}
+                  title={
+                    isWorking
+                      ? `${ex.magicStop} ${magicWorker} (Esc)`
+                      : 'Open Magic AI Command Bar with @mentions, Draft Diff & Magic Show (Ctrl+K)'
+                  }
+                >
+                  {isWorking ? (
+                    magicBtnHover ? (
+                      <>
+                        <span className="magic-stop-dot" />
+                        <span>{ex.magicStop}</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="magic-spinner" />
+                        <span className="magic-worker-label">{magicWorker}</span>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <SparkIcon />
+                      <span>{tr.magicAi}</span>
+                      <span className="mono titlebar-kbd-hint" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )
+          })()}
 
           <button
             className="pill-btn"
@@ -2358,6 +2699,7 @@ export const App: React.FC = () => {
         <aside
           className="library-pane"
           data-swarm-zone="media"
+          data-magic-anchor="library"
           style={{
             width: libWidth,
             outline: dragHover ? '2px solid var(--accent)' : 'none',
@@ -2502,7 +2844,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div className="media-grid">
+          <div className="media-grid" data-magic-anchor="library-list">
             {filteredAssets.length === 0 ? (
               <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
                 {project.assets.length === 0 ? (
@@ -2532,6 +2874,7 @@ export const App: React.FC = () => {
                 return (
                   <div
                     key={a.id}
+                    data-magic-asset-id={a.id}
                     draggable
                     onDragStart={(e) => {
                       draggingAssetRef.current = a
@@ -2629,7 +2972,11 @@ export const App: React.FC = () => {
                 ✥ {ex.overlayBtn}
               </button>
             </div>
-            <div className="viewer-canvas-wrap" style={{ width: viewerCssSize.w, height: viewerCssSize.h }}>
+            <div
+              className="viewer-canvas-wrap"
+              data-magic-anchor="viewer"
+              style={{ width: viewerCssSize.w, height: viewerCssSize.h }}
+            >
               <canvas
                 ref={previewCanvasRef}
                 width={computePreviewRenderSize(project.width, project.height).w}
@@ -2687,7 +3034,7 @@ export const App: React.FC = () => {
           </div>
         </main>
 
-        <aside className="inspector-pane" data-swarm-zone="inspector">
+        <aside className="inspector-pane" data-swarm-zone="inspector" data-magic-anchor="inspector">
           <div className="pane-header">
             <span
               className="inspector-header-title"
@@ -3048,10 +3395,10 @@ export const App: React.FC = () => {
 
             <span className="tool-sep" />
 
-            <button className="tool-btn" onClick={handleAddTitle} title="Add text title at playhead">
+            <button className="tool-btn" data-magic-anchor="add-title" onClick={handleAddTitle} title="Add text title at playhead">
               {tr.addTitle}
             </button>
-            <button className="tool-btn" onClick={handleAddSolid} title="Add solid color clip at playhead">
+            <button className="tool-btn" data-magic-anchor="add-solid" onClick={handleAddSolid} title="Add solid color clip at playhead">
               {tr.addSolid}
             </button>
             <button className="tool-btn mono" onClick={() => handleAddTrack('video')} title="Add new video track">
@@ -3228,6 +3575,7 @@ export const App: React.FC = () => {
           </div>
 
           <TimelineCanvas
+            ref={timelineRef}
             project={project}
             thumbs={thumbs}
             waveforms={waveforms}
@@ -3243,6 +3591,7 @@ export const App: React.FC = () => {
             fitSignal={fitSignal}
             draggingAssetRef={draggingAssetRef}
             playheadRef={playheadRef}
+            magicMarksRef={magicMarksRef}
             onSeek={(t, scrubAudio) => seekTo(t, Boolean(scrubAudio))}
             onSelectionChange={updateSelection}
             onSplitAt={(t, clipId) =>
@@ -3382,9 +3731,55 @@ export const App: React.FC = () => {
           markDirty()
         }}
         onToast={(msg) => showToast(msg, 3200)}
+        onMagicStageChange={handleMagicStageEvent}
+        onStartShowPlan={(plan) => triggerShowPlan(plan)}
+        onMagicNote={(note) => scheduleMagicNote(note, 350)}
       />
 
-      <SwarmOverlay enabled={swarmEnabled} />
+      <MagicThinkingOverlay
+        stage={magicStage}
+        worker={magicWorker}
+        color={magicColor}
+        focusAssetId={magicFocusAssetId}
+        ghostClips={magicGhostClips}
+        landedClipIdsRef={landedClipIdsRef}
+        project={project}
+        timelineRef={timelineRef}
+        resolvedTheme={resolvedTheme}
+        enabled={swarmEnabled}
+        cancelHintText={ex.magicEscCancel}
+        onAbort={handleAbortMagic}
+        onTogglePlay={() => void togglePlayback()}
+      />
+
+      <MagicShowOverlay
+        enabled={swarmEnabled}
+        project={project}
+        thumbs={thumbs}
+        resolvedTheme={resolvedTheme}
+        timelineRef={timelineRef}
+        magicMarksRef={magicMarksRef}
+        landedClipIdsRef={landedClipIdsRef}
+        activeShowPlan={activeShowPlan}
+        showTriggerSeq={showTriggerSeq}
+        abortSeq={abortSeq}
+        onShowComplete={handleShowComplete}
+        onPreviewFlash={(t) => {
+          void paintPreviewAt(t)
+        }}
+      />
+
+      <MagicNotePopover
+        note={magicNote}
+        doneLabel={ex.magicNoteDone}
+        undoLabel={ex.magicNoteUndo}
+        spaceHint={ex.magicNoteSpaceHint}
+        onUndo={() => {
+          setMagicNote(null)
+          doUndo()
+        }}
+        onDone={() => setMagicNote(null)}
+      />
     </div>
   )
 }

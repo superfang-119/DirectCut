@@ -129,6 +129,11 @@ const api = {
     ipcRenderer.on('mcp:swarm-event', fn)
     return () => ipcRenderer.removeListener('mcp:swarm-event', fn)
   },
+  onMagicStage: (cb: (ev: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, ev: unknown): void => cb(ev)
+    ipcRenderer.on('mcp:magic-stage', fn)
+    return () => ipcRenderer.removeListener('mcp:magic-stage', fn)
+  },
 
   // Phase 4: Magic AI Orchestrator & Draft Sandbox
   getMagicConfig: () => ipcRenderer.invoke('magic:get-config'),
@@ -139,6 +144,7 @@ const api = {
   detectLocalModels: () => ipcRenderer.invoke('magic:detect-models'),
   runMagic: (req: { prompt: string; playhead: number; selectedClipId?: string; previewInDraft?: boolean }) =>
     ipcRenderer.invoke('magic:run', req),
+  abortMagic: () => ipcRenderer.invoke('magic:abort'),
   commitMagicDraft: (token: string) => ipcRenderer.invoke('magic:commit-draft', token),
   discardMagicDraft: (token: string) => ipcRenderer.invoke('magic:discard-draft', token)
 }

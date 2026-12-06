@@ -1,0 +1,1409 @@
+import React, { useEffect, useRef } from 'react'
+import {
+  agentColor,
+  computeArcControlPoint,
+  createEmptyMagicMarks,
+  fnv1a32,
+  getAnchorRect,
+  getAssetCardRect,
+  getZoneRect,
+  goldenAngleColor,
+  inferActionKindFromTool,
+  magicEaseInOut,
+  magicEaseOut,
+  mixHexColor,
+  parseProjectSafe,
+  prefersReducedMotion,
+  quadBezierClamped,
+  type MagicActionKind,
+  type MagicMarks,
+  type MagicShowOp,
+  type MagicShowPlan,
+  type RichSwarmEvent,
+  type TimelineCanvasHandle
+} from '../types/magicAnim'
+import { projectDuration, type Project } from '../types/project'
+
+interface MagicShowOverlayProps {
+  enabled: boolean
+  project: Project
+  thumbs: Record<string, string>
+  resolvedTheme: 'dark' | 'grey' | 'amber' | 'light'
+  timelineRef: React.RefObject<TimelineCanvasHandle | null>
+  magicMarksRef: React.MutableRefObject<MagicMarks | null>
+  landedClipIdsRef: React.MutableRefObject<Set<string>>
+  activeShowPlan: MagicShowPlan | null
+  showTriggerSeq: number
+  abortSeq: number
+  onShowComplete: (plan: MagicShowPlan) => void
+  onPreviewFlash?: (timeSec: number) => void
+}
+
+// 7-vertex Editroom vector pointer geometry (18x24, anchor at (2, 2))
+const POINTER_VERTICES: ReadonlyArray<[number, number]> = [
+  [2, 2],
+  [2, 18.5],
+  [6.2, 14.6],
+  [9.1, 21],
+  [11.6, 19.9],
+  [8.8, 13.6],
+  [14.4, 13.6]
+]
+
+interface Point {
+  x: number
+  y: number
+}
+
+interface SwarmTask {
+  op: MagicShowOp
+  startMs: number
+  flyMs: number
+  actMs: number
+  from: Point
+  to: Point
+  ctrl: Point
+  dragFrom?: Point
+  dragTo?: Point
+  sourceRect?: DOMRect
+  targetRect?: DOMRect
+  cardSlot?: number
+  cardFlyOutStartMs?: number
+  landedNotified?: boolean
+}
+
+interface SwarmCursorActor {
+  id: number
+  color: string
+  birthMs: number
+  returnStartMs: number
+  returnEndMs: number
+  tasks: SwarmTask[]
+  seed: number
+}
+
+interface GradeCardProp {
+  slot: number
+  clipId: string
+  color: string
+  look?: string
+  exposure: number
+  contrast: number
+  saturation: number
+  enterMs: number
+  actStartMs: number
+  actEndMs: number
+  flyEndMs: number
+  targetCenter: Point
+}
+
+interface TransitionMenuProp {
+  x: number
+  y: number
+  kind: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  color: string
+  startMs: number
+  endMs: number
+}
+
+interface ActiveSwarmSession {
+  plan: MagicShowPlan
+  finalProject: Project | null
+  startWallMs: number
+  endMs: number
+  fitStartMs: number
+  fitDurationSec: number
+  cursors: SwarmCursorActor[]
+  gradeCards: GradeCardProp[]
+  gradeClipCount: number
+  gradeStartMs: number
+  gradeEndMs: number
+  menus: TransitionMenuProp[]
+  flashTimes: number[]
+  nextFlashMs: number
+  flashIdx: number
+}
+
+interface PerformerItem {
+  ev: RichSwarmEvent
+  kind: MagicActionKind
+  color: string
+  startMs: number
+  flyMs: number
+  actMs: number
+  from: Point
+  to: Point
+  ctrl: Point
+  dragFrom?: Point
+  dragTo?: Point
+  sourceRect?: DOMRect
+  targetRect?: DOMRect
+  label: string
+}
+
+interface PresenceSlot {
+  agent: string
+  color: string
+  x: number
+  y: number
+  hash: number
+  parkedAtMs: number
+  lingerMs: number // 12,000ms
+  fadeMs: number // 500ms
+}
+
+function drawVectorPointer(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  color: string,
+  scale: number,
+  alpha: number,
+  label: string
+): void {
+  if (alpha <= 0.01) return
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.translate(x, y)
+
+  // Pointer scaled around tip anchor (2, 2)
+  ctx.save()
+  ctx.scale(scale, scale)
+  ctx.translate(-2, -2)
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.48)'
+  ctx.shadowBlur = 2.5
+  ctx.shadowOffsetX = 0
+  ctx.shadowOffsetY = 1.5
+  ctx.fillStyle = color
+  ctx.strokeStyle = '#ffffff'
+  ctx.lineWidth = 1.3
+  ctx.lineJoin = 'round'
+  ctx.beginPath()
+  ctx.moveTo(POINTER_VERTICES[0][0], POINTER_VERTICES[0][1])
+  for (let i = 1; i < POINTER_VERTICES.length; i++) {
+    ctx.lineTo(POINTER_VERTICES[i][0], POINTER_VERTICES[i][1])
+  }
+  ctx.closePath()
+  ctx.fill()
+  ctx.stroke()
+  ctx.restore()
+
+  // Label pill (+10, +26), h=16px, r=4px, cursor color mixed with 18% black, 10px semibold white
+  if (label) {
+    ctx.font = '600 10px "Segoe UI", -apple-system, sans-serif'
+    const textW = ctx.measureText(label).width
+    const pw = Math.min(180, Math.ceil(textW) + 10)
+    const ph = 16
+    const px = 10
+    const py = 26
+    ctx.fillStyle = mixHexColor(color, '#000000', 0.18)
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.35)'
+    ctx.shadowBlur = 4
+    ctx.beginPath()
+    ctx.roundRect(px, py, pw, ph, 4)
+    ctx.fill()
+    ctx.shadowBlur = 0
+    ctx.fillStyle = '#ffffff'
+    ctx.textBaseline = 'middle'
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(px + 4, py, pw - 8, ph)
+    ctx.clip()
+    ctx.fillText(label, px + 5, py + ph * 0.5 + 0.5)
+    ctx.restore()
+  }
+
+  ctx.restore()
+}
+
+function drawGradeCard(
+  ctx: CanvasRenderingContext2D,
+  card: GradeCardProp,
+  baseX: number,
+  baseY: number,
+  cardW: number,
+  nowRelMs: number
+): Point | null {
+  const cardH = 96
+  if (nowRelMs < card.enterMs || nowRelMs > card.flyEndMs) return null
+
+  let x = baseX
+  let y = baseY
+  let scale = 1
+  let alpha = 1
+  let sliderP = 0
+
+  if (nowRelMs < card.enterMs + 160) {
+    // 160ms slide in from +40px right
+    const u = magicEaseOut((nowRelMs - card.enterMs) / 160)
+    x = baseX + (1 - u) * 40
+    alpha = u
+  } else if (nowRelMs <= card.actEndMs) {
+    sliderP = magicEaseInOut(
+      (nowRelMs - card.actStartMs) / Math.max(120, card.actEndMs - card.actStartMs)
+    )
+  } else {
+    // 160ms shrink to 0.3x and fly into target timeline clip center
+    const u = magicEaseInOut((nowRelMs - card.actEndMs) / Math.max(80, card.flyEndMs - card.actEndMs))
+    const startCx = baseX + cardW * 0.5
+    const startCy = baseY + cardH * 0.5
+    const curCx = startCx + (card.targetCenter.x - startCx) * u
+    const curCy = startCy + (card.targetCenter.y - startCy) * u
+    scale = 1 - 0.7 * u
+    alpha = 1 - u * 0.92
+    x = curCx - (cardW * 0.5) * scale
+    y = curCy - (cardH * 0.5) * scale
+    sliderP = 1
+  }
+
+  ctx.save()
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha))
+  ctx.translate(x, y)
+  ctx.scale(scale, scale)
+
+  ctx.fillStyle = 'rgba(22, 22, 24, 0.94)'
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)'
+  ctx.lineWidth = 1
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.45)'
+  ctx.shadowBlur = 14
+  ctx.beginPath()
+  ctx.roundRect(0, 0, cardW, cardH, 8)
+  ctx.fill()
+  ctx.shadowBlur = 0
+  ctx.stroke()
+
+  // Header + Look chip
+  ctx.fillStyle = 'rgba(242, 242, 240, 0.72)'
+  ctx.font = '600 9.5px "Cascadia Mono", Consolas, monospace'
+  ctx.fillText('GRADE', 10, 16)
+  if (card.look) {
+    ctx.font = '600 9.5px "Segoe UI", sans-serif'
+    const lw = Math.min(cardW - 72, ctx.measureText(card.look).width + 12)
+    ctx.fillStyle = mixHexColor(card.color, '#000000', 0.25)
+    ctx.beginPath()
+    ctx.roundRect(cardW - lw - 8, 6, lw, 16, 4)
+    ctx.fill()
+    ctx.fillStyle = '#ffffff'
+    ctx.fillText(card.look, cardW - lw - 2, 17)
+  }
+
+  // 3 live animated sliders: Exposure / Contrast / Saturation
+  const rows: Array<{ name: string; targetNorm: number }> = [
+    { name: 'Exposure', targetNorm: Math.max(0.1, Math.min(0.9, 0.5 + (card.exposure / 2) * 0.4)) },
+    { name: 'Contrast', targetNorm: Math.max(0.1, Math.min(0.9, 0.5 + (card.contrast / 50) * 0.4)) },
+    { name: 'Saturate', targetNorm: Math.max(0.1, Math.min(0.9, 0.5 + (card.saturation / 100) * 0.4)) }
+  ]
+  let activeKnob: Point | null = null
+  const trackX = 66
+  const trackW = Math.max(60, cardW - 78)
+
+  rows.forEach((row, idx) => {
+    const ry = 36 + idx * 22
+    const norm = 0.5 + (row.targetNorm - 0.5) * sliderP
+    const kx = trackX + trackW * norm
+    ctx.fillStyle = 'rgba(200, 200, 196, 0.78)'
+    ctx.font = '500 10px "Segoe UI", sans-serif'
+    ctx.fillText(row.name, 10, ry + 3)
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)'
+    ctx.beginPath()
+    ctx.roundRect(trackX, ry - 1.5, trackW, 3, 1.5)
+    ctx.fill()
+
+    ctx.fillStyle = card.color
+    const fx0 = Math.min(trackX + trackW * 0.5, kx)
+    ctx.fillRect(fx0, ry - 1.5, Math.abs(kx - (trackX + trackW * 0.5)), 3)
+
+    ctx.fillStyle = '#ffffff'
+    ctx.beginPath()
+    ctx.arc(kx, ry, 4.2, 0, Math.PI * 2)
+    ctx.fill()
+
+    if (idx === Math.min(2, Math.floor(sliderP * 3))) {
+      activeKnob = { x: x + kx * scale, y: y + ry * scale }
+    }
+  })
+
+  ctx.restore()
+  return activeKnob
+}
+
+function drawTransitionMenu(
+  ctx: CanvasRenderingContext2D,
+  menu: TransitionMenuProp,
+  nowRelMs: number
+): Point | null {
+  if (nowRelMs < menu.startMs || nowRelMs > menu.endMs) return null
+  const dur = Math.max(120, menu.endMs - menu.startMs)
+  const p = (nowRelMs - menu.startMs) / dur
+  const enterU = Math.min(1, p / 0.25)
+  const exitU = p > 0.8 ? Math.max(0, 1 - (p - 0.8) / 0.2) : 1
+  const scale = 0.85 + 0.15 * magicEaseOut(enterU)
+  const alpha = enterU * exitU
+  const mw = 116
+  const mh = 70
+  const mx = Math.max(10, Math.min(window.innerWidth - mw - 10, menu.x - 12))
+  const my = Math.max(46, Math.min(window.innerHeight - mh - 10, menu.y - mh - 8))
+
+  const rows: Array<{ id: string; label: string }> = [
+    { id: 'dissolve', label: 'Dissolve' },
+    { id: 'dipToBlack', label: 'Dip to Black' },
+    { id: 'wipe', label: 'Wipe' }
+  ]
+  const activeIdx = menu.kind === 'dipToBlack' ? 1 : menu.kind === 'wipe' ? 2 : 0
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.translate(mx + mw * 0.5, my + mh * 0.5)
+  ctx.scale(scale, scale)
+  ctx.translate(-mw * 0.5, -mh * 0.5)
+
+  ctx.fillStyle = 'rgba(20, 20, 22, 0.95)'
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)'
+  ctx.lineWidth = 1
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.5)'
+  ctx.shadowBlur = 12
+  ctx.beginPath()
+  ctx.roundRect(0, 0, mw, mh, 7)
+  ctx.fill()
+  ctx.shadowBlur = 0
+  ctx.stroke()
+
+  rows.forEach((r, idx) => {
+    const ry = 5 + idx * 20
+    const isHit = idx === activeIdx && p >= 0.3
+    if (isHit) {
+      ctx.fillStyle = menu.color
+      ctx.beginPath()
+      ctx.roundRect(4, ry, mw - 8, 19, 4)
+      ctx.fill()
+    }
+    ctx.fillStyle = isHit ? '#ffffff' : 'rgba(235, 235, 232, 0.82)'
+    ctx.font = isHit ? '600 10.5px "Segoe UI", sans-serif' : '500 10.5px "Segoe UI", sans-serif'
+    ctx.fillText(r.label, 11, ry + 13)
+  })
+  ctx.restore()
+
+  return { x: mx + mw * 0.62, y: my + 14 + activeIdx * 20 }
+}
+
+function labelForOp(op: MagicShowOp, progress: number): string {
+  if (op.kind === 'type') {
+    const full = op.typedText || op.label || 'Title'
+    const chars = Math.max(1, Math.ceil(full.length * Math.max(0.05, Math.min(1, progress))))
+    return `${full.slice(0, chars)}|`
+  }
+  if (op.label) return op.label
+  switch (op.kind) {
+    case 'place':
+      return 'Place'
+    case 'trim_head':
+    case 'trim_tail':
+      return 'Trim'
+    case 'move':
+      return 'Move'
+    case 'blade':
+      return '✂ Cut'
+    case 'remove':
+      return 'Remove'
+    case 'grade':
+      return 'Grade'
+    case 'look':
+      return op.gradeDelta?.look || 'Look'
+    case 'transition':
+      return op.transitionKind === 'dipToBlack' ? 'Dip to Black' : op.transitionKind === 'wipe' ? 'Wipe' : 'Dissolve'
+    case 'fade_in':
+      return 'Fade in'
+    case 'fade_out':
+      return 'Fade out'
+    case 'gain':
+      return typeof op.gainDb === 'number' ? `${op.gainDb >= 0 ? '+' : ''}${Math.round(op.gainDb)} dB` : 'Gain'
+    default:
+      return 'Edit'
+  }
+}
+
+export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = ({
+  enabled,
+  project,
+  thumbs,
+  resolvedTheme,
+  timelineRef,
+  magicMarksRef,
+  landedClipIdsRef,
+  activeShowPlan,
+  showTriggerSeq,
+  abortSeq,
+  onShowComplete,
+  onPreviewFlash
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
+  const projectRef = useRef(project)
+  projectRef.current = project
+  const resolvedThemeRef = useRef(resolvedTheme)
+  resolvedThemeRef.current = resolvedTheme
+  const onShowCompleteRef = useRef(onShowComplete)
+  onShowCompleteRef.current = onShowComplete
+  const onPreviewFlashRef = useRef(onPreviewFlash)
+  onPreviewFlashRef.current = onPreviewFlash
+
+  const thumbImgsRef = useRef<Map<string, { url: string; img: HTMLImageElement }>>(new Map())
+  const swarmSessionRef = useRef<ActiveSwarmSession | null>(null)
+  const performerQueuesRef = useRef<Map<string, PerformerItem[]>>(new Map())
+  const performerMenusRef = useRef<TransitionMenuProp[]>([])
+  const performerCardsRef = useRef<GradeCardProp[]>([])
+  const presenceMapRef = useRef<Map<string, PresenceSlot>>(new Map())
+
+  // Maintain image cache for real thumbnail drag ghosts
+  useEffect(() => {
+    const cache = thumbImgsRef.current
+    for (const [id, url] of Object.entries(thumbs)) {
+      const existing = cache.get(id)
+      if (existing && existing.url === url) continue
+      const img = new Image()
+      img.src = url
+      cache.set(id, { url, img })
+    }
+  }, [thumbs])
+
+  // Abort active swarm show immediately when Stop/Esc is triggered
+  useEffect(() => {
+    if (abortSeq <= 0) return
+    swarmSessionRef.current = null
+    magicMarksRef.current = null
+    timelineRef.current?.resetFitAnimationBase()
+  }, [abortSeq, magicMarksRef, timelineRef])
+
+  // Build and launch a 1:1 Swarm Show session when activeShowPlan arrives
+  useEffect(() => {
+    if (!activeShowPlan || showTriggerSeq <= 0) return
+
+    // Clear stale single-cursor performer/presence entries for this agent (or fallback "Agent")
+    // so swarm choreography never overlaps with an orphan lingering cursor.
+    const planAgent = (activeShowPlan.agent || activeShowPlan.worker || 'Magic AI').toLowerCase()
+    for (const key of Array.from(performerQueuesRef.current.keys())) {
+      const low = key.toLowerCase()
+      if (low === planAgent || low === 'agent' || low.includes('magic')) {
+        performerQueuesRef.current.delete(key)
+      }
+    }
+    for (const key of Array.from(presenceMapRef.current.keys())) {
+      const low = key.toLowerCase()
+      if (low === planAgent || low === 'agent' || low.includes('magic')) {
+        presenceMapRef.current.delete(key)
+      }
+    }
+    performerMenusRef.current = []
+    performerCardsRef.current = []
+
+    // Accessibility / user toggle downgrade: skip visual show and finish immediately
+    if (!enabledRef.current || prefersReducedMotion()) {
+      magicMarksRef.current = null
+      onShowCompleteRef.current(activeShowPlan)
+      return
+    }
+
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const btnRect = getAnchorRect('magic-button')
+    const home: Point = btnRect
+      ? { x: btnRect.left + btnRect.width * 0.5, y: btnRect.top + btnRect.height * 0.5 }
+      : { x: vw * 0.65, y: 20 }
+
+    const finalProject = parseProjectSafe(activeShowPlan.finalRoomJson)
+    const refProj = finalProject ?? projectRef.current
+    const ops = activeShowPlan.ops.length > 0
+      ? activeShowPlan.ops
+      : [{ kind: 'sequence' as MagicActionKind, label: activeShowPlan.agent || activeShowPlan.worker || 'Magic' }]
+
+    // Cursor count formula: small edits (<=3 ops) use 1..3 cursors; batch plans use clamp(ops/2.4, 14, 64)
+    const cursorCount =
+      ops.length <= 3
+        ? Math.max(1, ops.length)
+        : Math.max(14, Math.min(64, Math.round(ops.length / 2.4)))
+
+    const inspectorRect = getAnchorRect('inspector')
+    const timelineRect = timelineRef.current?.getTimelineBodyRect()
+    const addTitleRect = getAnchorRect('add-title')
+    const addSolidRect = getAnchorRect('add-solid')
+    const viewerRect = getAnchorRect('viewer')
+
+    const resolveOpGeometry = (op: MagicShowOp): {
+      from: Point
+      to: Point
+      dragFrom?: Point
+      dragTo?: Point
+      sourceRect?: DOMRect
+      targetRect?: DOMRect
+    } => {
+      const resolvedClipId = op.clipId ?? op.targetClipIds?.[0] ?? op.clipIds?.[0]
+      const trackHint = op.trackName || op.track
+      let resolvedTrackId = op.trackID
+      if (!resolvedTrackId && trackHint) {
+        const m = /^([VA])(\d+)$/i.exec(trackHint.trim())
+        if (m) {
+          const idx = Math.max(0, Number(m[2]) - 1)
+          const list = m[1].toUpperCase() === 'V' ? refProj.videoTracks : refProj.audioTracks
+          resolvedTrackId = list[idx]?.id ?? list[0]?.id
+        } else {
+          resolvedTrackId =
+            refProj.videoTracks.find((t) => t.id === trackHint)?.id ??
+            refProj.audioTracks.find((t) => t.id === trackHint)?.id
+        }
+      }
+      const clipRect =
+        (resolvedClipId ? timelineRef.current?.getClipScreenRect(resolvedClipId, refProj) : null) ??
+        (resolvedTrackId && typeof op.start === 'number'
+          ? timelineRef.current?.getClipScreenRect(
+              { trackID: resolvedTrackId, start: op.start, duration: op.duration ?? 2 },
+              refProj
+            )
+          : null) ??
+        (timelineRect
+          ? new DOMRect(
+              timelineRect.left + 80 + ((fnv1a32(op.id || op.label || 'c') % 100) / 100) * Math.max(120, timelineRect.width - 180),
+              timelineRect.top + 38,
+              90,
+              44
+            )
+          : new DOMRect(vw * 0.35, vh * 0.78, 90, 44))
+
+      const center: Point = { x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 }
+
+      if (op.kind === 'place') {
+        const srcRect = op.assetId
+          ? getAssetCardRect(op.assetId)
+          : addSolidRect ?? getAnchorRect('library')
+        const dragFrom: Point = srcRect
+          ? { x: srcRect.left + srcRect.width * 0.5, y: srcRect.top + srcRect.height * 0.5 }
+          : { x: 140, y: vh * 0.35 }
+        return {
+          from: home,
+          to: dragFrom,
+          dragFrom,
+          dragTo: center,
+          sourceRect: srcRect ?? new DOMRect(dragFrom.x - 45, dragFrom.y - 25, 90, 50),
+          targetRect: clipRect
+        }
+      }
+
+      if (op.kind === 'type') {
+        const src = addTitleRect
+          ? { x: addTitleRect.left + addTitleRect.width * 0.5, y: addTitleRect.top + addTitleRect.height * 0.5 }
+          : center
+        return { from: home, to: src, dragFrom: src, dragTo: center, targetRect: clipRect }
+      }
+
+      if (op.kind === 'trim_head') {
+        const leftPt = { x: clipRect.left + 2, y: center.y }
+        const fromX = typeof op.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(op.fromTime) ?? leftPt.x - 32 : leftPt.x - 32
+        return { from: home, to: { x: fromX, y: center.y }, dragFrom: { x: fromX, y: center.y }, dragTo: leftPt, targetRect: clipRect }
+      }
+
+      if (op.kind === 'trim_tail') {
+        const rightPt = { x: clipRect.right - 2, y: center.y }
+        const fromX = typeof op.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(op.fromTime) ?? rightPt.x + 32 : rightPt.x + 32
+        return { from: home, to: { x: fromX, y: center.y }, dragFrom: { x: fromX, y: center.y }, dragTo: rightPt, targetRect: clipRect }
+      }
+
+      if (op.kind === 'move') {
+        const fromX = typeof op.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(op.fromTime) ?? center.x - 40 : center.x - 40
+        const dragFrom = { x: fromX + clipRect.width * 0.3, y: center.y }
+        return { from: home, to: dragFrom, dragFrom, dragTo: center, targetRect: clipRect }
+      }
+
+      if (op.kind === 'blade') {
+        const cutX = typeof op.toTime === 'number' ? timelineRef.current?.getTimeScreenX(op.toTime) ?? center.x : center.x
+        return { from: home, to: { x: cutX, y: center.y }, targetRect: clipRect }
+      }
+
+      if (op.kind === 'transition') {
+        return { from: home, to: { x: clipRect.left + 4, y: center.y }, targetRect: clipRect }
+      }
+
+      if (op.kind === 'fade_in') {
+        return {
+          from: home,
+          to: { x: clipRect.left + 4, y: clipRect.top + 6 },
+          dragFrom: { x: clipRect.left + 4, y: clipRect.top + 6 },
+          dragTo: { x: clipRect.left + Math.min(clipRect.width * 0.35, 36), y: clipRect.top + 6 },
+          targetRect: clipRect
+        }
+      }
+
+      if (op.kind === 'fade_out') {
+        return {
+          from: home,
+          to: { x: clipRect.right - 4, y: clipRect.top + 6 },
+          dragFrom: { x: clipRect.right - 4, y: clipRect.top + 6 },
+          dragTo: { x: clipRect.right - Math.min(clipRect.width * 0.35, 36), y: clipRect.top + 6 },
+          targetRect: clipRect
+        }
+      }
+
+      if (op.kind === 'grade' || op.kind === 'look') {
+        const inspPt: Point = inspectorRect
+          ? { x: inspectorRect.left + inspectorRect.width * 0.55, y: inspectorRect.top + 120 }
+          : { x: vw - 160, y: vh * 0.35 }
+        return { from: home, to: inspPt, targetRect: clipRect }
+      }
+
+      if (op.kind === 'inspect' && viewerRect) {
+        return { from: home, to: { x: viewerRect.left + viewerRect.width * 0.5, y: viewerRect.top + viewerRect.height * 0.5 } }
+      }
+
+      return { from: home, to: center, targetRect: clipRect }
+    }
+
+    // Group ops into staggered swarm tasks
+    const cursors: SwarmCursorActor[] = []
+    for (let i = 0; i < cursorCount; i++) {
+      const jitter = (((fnv1a32(`birth:${i}:${showTriggerSeq}`) % 120) - 60)) // ±60ms
+      const birthMs =
+        cursorCount === 1
+          ? 0
+          : Math.max(0, Math.round(2400 * Math.pow(i / Math.max(1, cursorCount), 0.7) + jitter))
+      cursors.push({
+        id: i,
+        color: cursorCount <= 3 && activeShowPlan.color ? activeShowPlan.color : goldenAngleColor(i),
+        birthMs,
+        returnStartMs: birthMs + 700,
+        returnEndMs: birthMs + 1250,
+        tasks: [],
+        seed: i + 1
+      })
+    }
+
+    const gradeCards: GradeCardProp[] = []
+    const menus: TransitionMenuProp[] = []
+    const flashTimes: number[] = []
+    let gradeClipCount = 0
+
+    ops.forEach((op, idx) => {
+      const cursor = cursors[idx % cursors.length]
+      const prevTask = cursor.tasks[cursor.tasks.length - 1]
+      const startMs = prevTask ? prevTask.startMs + prevTask.flyMs + prevTask.actMs + 90 : cursor.birthMs + 110
+      const flyMs = op.kind === 'place' ? 420 : 340
+      const actMs = op.kind === 'place' ? 540 : op.kind === 'grade' || op.kind === 'look' ? 680 : op.kind === 'transition' ? 520 : 420
+      const geom = resolveOpGeometry(op)
+      const fromPt = prevTask ? (prevTask.dragTo ?? prevTask.to) : home
+
+      let cardSlot: number | undefined
+      if (op.kind === 'grade' || op.kind === 'look') {
+        gradeClipCount += 1
+        if (gradeCards.length < 4) {
+          cardSlot = gradeCards.length
+          const targetCenter = geom.targetRect
+            ? { x: geom.targetRect.left + geom.targetRect.width * 0.5, y: geom.targetRect.top + geom.targetRect.height * 0.5 }
+            : { x: vw * 0.45, y: vh * 0.78 }
+          gradeCards.push({
+            slot: cardSlot,
+            clipId: op.clipId || `g-${idx}`,
+            color: cursor.color,
+            look: op.gradeDelta?.look,
+            exposure: op.gradeDelta?.exposure ?? 0.35,
+            contrast: op.gradeDelta?.contrast ?? 12,
+            saturation: op.gradeDelta?.saturation ?? 10,
+            enterMs: startMs + flyMs - 160,
+            actStartMs: startMs + flyMs,
+            actEndMs: startMs + flyMs + actMs,
+            flyEndMs: startMs + flyMs + actMs + 160,
+            targetCenter
+          })
+        }
+      }
+
+      if (op.kind === 'transition') {
+        menus.push({
+          x: geom.to.x,
+          y: geom.to.y,
+          kind: op.transitionKind || 'dissolve',
+          color: cursor.color,
+          startMs: startMs + flyMs - 60,
+          endMs: startMs + flyMs + actMs
+        })
+      }
+
+      if (op.kind === 'place' && typeof op.start === 'number') {
+        flashTimes.push(op.start + (op.duration ?? 2) * 0.6)
+      }
+
+      cursor.tasks.push({
+        op,
+        startMs,
+        flyMs,
+        actMs,
+        from: fromPt,
+        to: geom.to,
+        ctrl: computeArcControlPoint(fromPt, geom.to, cursor.seed + idx, vw, vh),
+        dragFrom: geom.dragFrom,
+        dragTo: geom.dragTo,
+        sourceRect: geom.sourceRect,
+        targetRect: geom.targetRect,
+        cardSlot
+      })
+    })
+
+    // Compute raw total duration; stretch long plans (>6 ops) cleanly toward Editroom targetLength = 7.0s
+    let rawEndMs = 900
+    for (const c of cursors) {
+      const last = c.tasks[c.tasks.length - 1]
+      const doneAt = last ? last.startMs + last.flyMs + last.actMs + 180 : c.birthMs + 500
+      if (doneAt > rawEndMs) rawEndMs = doneAt
+    }
+
+    const scaleTime = ops.length > 6 ? Math.max(0.85, Math.min(1.85, 6350 / Math.max(1200, rawEndMs))) : 1.0
+    if (Math.abs(scaleTime - 1) > 0.02) {
+      for (const c of cursors) {
+        c.birthMs *= scaleTime
+        for (const t of c.tasks) {
+          t.startMs *= scaleTime
+          t.flyMs *= scaleTime
+          t.actMs *= scaleTime
+        }
+      }
+      for (const gc of gradeCards) {
+        gc.enterMs *= scaleTime
+        gc.actStartMs *= scaleTime
+        gc.actEndMs *= scaleTime
+        gc.flyEndMs = gc.actEndMs + 160
+      }
+      for (const m of menus) {
+        m.startMs *= scaleTime
+        m.endMs *= scaleTime
+      }
+      rawEndMs *= scaleTime
+    }
+
+    const returnDur = 550
+    for (const c of cursors) {
+      const last = c.tasks[c.tasks.length - 1]
+      c.returnStartMs = last ? last.startMs + last.flyMs + last.actMs + 60 : c.birthMs + 420
+      c.returnEndMs = c.returnStartMs + returnDur
+    }
+
+    const endMs = rawEndMs + returnDur + 120
+    const fitStartMs = Math.max(200, endMs - 650)
+    const gradeStartMs = gradeCards.length > 0 ? Math.min(...gradeCards.map((g) => g.enterMs)) : Infinity
+    const gradeEndMs = gradeCards.length > 0 ? Math.max(...gradeCards.map((g) => g.flyEndMs)) : 0
+
+    timelineRef.current?.resetFitAnimationBase()
+    swarmSessionRef.current = {
+      plan: activeShowPlan,
+      finalProject,
+      startWallMs: performance.now(),
+      endMs,
+      fitStartMs,
+      fitDurationSec: Math.max(1.0, projectDuration(refProj)),
+      cursors,
+      gradeCards,
+      gradeClipCount,
+      gradeStartMs,
+      gradeEndMs,
+      menus,
+      flashTimes,
+      nextFlashMs: 700, // First flash after 700ms, then every 300ms
+      flashIdx: 0
+    }
+  }, [activeShowPlan, showTriggerSeq, magicMarksRef, timelineRef])
+
+  // Listen to live external MCP SwarmEvent -> Performer (4x speed) + AgentPresence (12s bobbing linger)
+  useEffect(() => {
+    const off = window.openEditroom?.onSwarmEvent?.((rawEv) => {
+      if (!enabledRef.current || prefersReducedMotion()) return
+      const ev = rawEv as RichSwarmEvent
+      // Strict defense-in-depth: never render live single-cursor Performer for draft sandbox or draft_session calls
+      if (ev.draft || ev.tool === 'draft_session') return
+      const agent = ev.agent || 'Agent'
+      // During a full Swarm Show, suppress duplicate performer cursors for the active swarm agent or fallback "Agent"
+      if (swarmSessionRef.current) {
+        const activePlanAgent = (
+          swarmSessionRef.current.plan.agent ||
+          swarmSessionRef.current.plan.worker ||
+          'Magic AI'
+        ).toLowerCase()
+        const low = agent.toLowerCase()
+        if (low === activePlanAgent || low === 'agent' || low.includes('magic')) return
+      }
+
+      const now = performance.now()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const color = agentColor(agent, ev.color)
+      const kind: MagicActionKind = ev.actionKind || inferActionKindFromTool(ev.tool)
+
+      // AgentPresence.take(agent): seamlessly continue from parked position if present
+      const parked = presenceMapRef.current.get(agent)
+      let startPt: Point
+      if (parked && now - parked.parkedAtMs < parked.lingerMs + parked.fadeMs) {
+        const bob = Math.sin((now / 1000) * 2.2 + (parked.hash % 7)) * 2
+        startPt = { x: parked.x, y: parked.y + bob }
+        presenceMapRef.current.delete(agent)
+      } else {
+        const queue = performerQueuesRef.current.get(agent)
+        const prev = queue && queue.length > 0 ? queue[queue.length - 1] : null
+        if (prev) {
+          startPt = prev.dragTo ?? prev.to
+        } else {
+          const btnRect = getAnchorRect('magic-button')
+          startPt = btnRect
+            ? { x: btnRect.left + btnRect.width * 0.5, y: btnRect.top + btnRect.height * 0.5 }
+            : { x: vw * 0.65, y: 20 }
+        }
+      }
+
+      // Compute exact target screen rect from rich event targetClipIds / targetAssetId / zone
+      const primaryClipId = ev.targetClipIds?.[0]
+      const clipRect = primaryClipId
+        ? timelineRef.current?.getClipScreenRect(primaryClipId, projectRef.current)
+        : null
+      const assetRect = ev.targetAssetId ? getAssetCardRect(ev.targetAssetId) : null
+      const zoneRect = getZoneRect(ev.zone || 'timeline')
+      const inspectorRect = getAnchorRect('inspector')
+
+      let toPt: Point
+      let dragFrom: Point | undefined
+      let dragTo: Point | undefined
+      let sourceRect: DOMRect | undefined
+      let targetRect: DOMRect | undefined = clipRect ?? undefined
+
+      if (kind === 'place' && assetRect && clipRect) {
+        toPt = { x: assetRect.left + assetRect.width * 0.5, y: assetRect.top + assetRect.height * 0.5 }
+        dragFrom = toPt
+        dragTo = { x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 }
+        sourceRect = assetRect
+      } else if (kind === 'blade' && typeof ev.toTime === 'number') {
+        const tx = timelineRef.current?.getTimeScreenX(ev.toTime)
+        const cy = clipRect ? clipRect.top + clipRect.height * 0.5 : (zoneRect ? zoneRect.top + 56 : vh * 0.78)
+        toPt = { x: tx ?? (clipRect ? clipRect.left + clipRect.width * 0.5 : vw * 0.45), y: cy }
+      } else if ((kind === 'trim_head' || kind === 'trim_tail') && clipRect) {
+        const edgeX = kind === 'trim_head' ? clipRect.left + 2 : clipRect.right - 2
+        const cy = clipRect.top + clipRect.height * 0.5
+        const fx = typeof ev.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(ev.fromTime) ?? edgeX : edgeX + (kind === 'trim_head' ? -24 : 24)
+        toPt = { x: fx, y: cy }
+        dragFrom = toPt
+        dragTo = { x: edgeX, y: cy }
+      } else if (kind === 'move' && clipRect) {
+        const cy = clipRect.top + clipRect.height * 0.5
+        const fx = typeof ev.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(ev.fromTime) ?? clipRect.left - 24 : clipRect.left - 24
+        toPt = { x: fx + clipRect.width * 0.35, y: cy }
+        dragFrom = toPt
+        dragTo = { x: clipRect.left + clipRect.width * 0.5, y: cy }
+      } else if ((kind === 'grade' || kind === 'look') && inspectorRect) {
+        toPt = { x: inspectorRect.left + inspectorRect.width * 0.52, y: inspectorRect.top + 115 }
+      } else if (clipRect) {
+        toPt = { x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 }
+      } else if (assetRect) {
+        toPt = { x: assetRect.left + assetRect.width * 0.5, y: assetRect.top + assetRect.height * 0.5 }
+      } else if (zoneRect) {
+        const h = fnv1a32(`${agent}:${ev.id}`)
+        toPt = {
+          x: zoneRect.left + zoneRect.width * (0.32 + ((h % 360) / 1000)),
+          y: zoneRect.top + zoneRect.height * (0.34 + (((h >> 9) % 320) / 1000))
+        }
+      } else {
+        toPt = { x: vw * 0.5, y: vh * 0.5 }
+      }
+
+      // 4.0x fast Performer timing (total ~240-360ms per external MCP tool call)
+      const flyMs = 135
+      const actMs = kind === 'transition' || kind === 'grade' || kind === 'look' ? 210 : 145
+      const existingQueue = performerQueuesRef.current.get(agent) ?? []
+      const lastItem = existingQueue[existingQueue.length - 1]
+      const itemStart = lastItem ? Math.max(now, lastItem.startMs + lastItem.flyMs + lastItem.actMs) : now
+
+      if (kind === 'transition') {
+        performerMenusRef.current.push({
+          x: toPt.x,
+          y: toPt.y,
+          kind: ev.transitionKind || 'dissolve',
+          color,
+          startMs: itemStart + flyMs - 20,
+          endMs: itemStart + flyMs + actMs
+        })
+      }
+
+      if ((kind === 'grade' || kind === 'look') && inspectorRect) {
+        const targetCenter = clipRect
+          ? { x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 }
+          : { x: vw * 0.45, y: vh * 0.78 }
+        performerCardsRef.current.push({
+          slot: 0,
+          clipId: primaryClipId || ev.id,
+          color,
+          look: ev.gradeDelta?.look,
+          exposure: ev.gradeDelta?.exposure ?? 0.3,
+          contrast: ev.gradeDelta?.contrast ?? 10,
+          saturation: ev.gradeDelta?.saturation ?? 8,
+          enterMs: itemStart,
+          actStartMs: itemStart + flyMs,
+          actEndMs: itemStart + flyMs + actMs,
+          flyEndMs: itemStart + flyMs + actMs + 150,
+          targetCenter
+        })
+      }
+
+      const shortVerb = ev.label || ev.tool || 'Edit'
+      const item: PerformerItem = {
+        ev,
+        kind,
+        color,
+        startMs: itemStart,
+        flyMs,
+        actMs,
+        from: startPt,
+        to: toPt,
+        ctrl: computeArcControlPoint(startPt, toPt, fnv1a32(ev.id), vw, vh),
+        dragFrom,
+        dragTo,
+        sourceRect,
+        targetRect,
+        label: `${agent} · ${shortVerb}`
+      }
+      // Keep queue bounded so bursts stay snappy
+      const trimmedQueue = existingQueue.length >= 6 ? existingQueue.slice(-5) : existingQueue
+      trimmedQueue.push(item)
+      performerQueuesRef.current.set(agent, trimmedQueue)
+    })
+
+    return () => off?.()
+  }, [timelineRef])
+
+  // Fast-forward active external MCP Performer queue on any user pointer or key interaction
+  useEffect(() => {
+    const fastForward = (): void => {
+      if (performerQueuesRef.current.size === 0) return
+      const now = performance.now()
+      for (const [agent, queue] of performerQueuesRef.current.entries()) {
+        const last = queue[queue.length - 1]
+        if (last) {
+          const endPt = last.dragTo ?? last.to
+          presenceMapRef.current.set(agent, {
+            agent,
+            color: last.color,
+            x: endPt.x,
+            y: endPt.y,
+            hash: fnv1a32(agent),
+            parkedAtMs: now,
+            lingerMs: 12000,
+            fadeMs: 500
+          })
+        }
+      }
+      performerQueuesRef.current.clear()
+      performerMenusRef.current = []
+      performerCardsRef.current = []
+    }
+    window.addEventListener('mousedown', fastForward, true)
+    window.addEventListener('keydown', fastForward, true)
+    return () => {
+      window.removeEventListener('mousedown', fastForward, true)
+      window.removeEventListener('keydown', fastForward, true)
+    }
+  }, [])
+
+  // Single 60fps RAF compositor driving Swarm + Performer + AgentPresence
+  useEffect(() => {
+    let raf = 0
+
+    const render = (now: number): void => {
+      const canvas = canvasRef.current
+      const session = swarmSessionRef.current
+      const hasPerformers = performerQueuesRef.current.size > 0
+      const hasPresence = presenceMapRef.current.size > 0
+
+      if (!canvas || (!session && !hasPerformers && !hasPresence)) {
+        if (canvas && canvas.width > 0) {
+          const ctx = canvas.getContext('2d')
+          ctx?.clearRect(0, 0, canvas.width, canvas.height)
+        }
+        if (!session && !hasPerformers && magicMarksRef.current) {
+          magicMarksRef.current = null
+        }
+        raf = requestAnimationFrame(render)
+        return
+      }
+
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const dpr = window.devicePixelRatio || 1
+      const tw = Math.max(1, Math.floor(vw * dpr))
+      const th = Math.max(1, Math.floor(vh * dpr))
+      if (canvas.width !== tw || canvas.height !== th) {
+        canvas.width = tw
+        canvas.height = th
+      }
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        raf = requestAnimationFrame(render)
+        return
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.clearRect(0, 0, vw, vh)
+
+      const marks = createEmptyMagicMarks()
+      let hasAnyMarks = false
+
+      // ================================================================
+      // MODE A: Swarm Show (14–64 golden-angle cursors + 4 props + Fit)
+      // ================================================================
+      if (session) {
+        const relMs = now - session.startWallMs
+
+        // Preview flash every 300ms (starting at 700ms) while placing clips
+        if (
+          onPreviewFlashRef.current &&
+          session.flashTimes.length > 0 &&
+          relMs >= session.nextFlashMs &&
+          relMs < session.fitStartMs
+        ) {
+          const ft = session.flashTimes[session.flashIdx % session.flashTimes.length]
+          session.flashIdx += 1
+          session.nextFlashMs = relMs + 300
+          onPreviewFlashRef.current(ft)
+        }
+
+        // Smooth Fit timeline zoom at finale
+        if (relMs >= session.fitStartMs) {
+          const fitP = magicEaseInOut((relMs - session.fitStartMs) / Math.max(120, session.endMs - session.fitStartMs))
+          timelineRef.current?.fitTimelineAnimated(session.fitDurationSec, fitP)
+        }
+
+        // Prop 2: Inspector stacked GRADE cards backdrop (up to 4 cards, 96px tall)
+        const knobBySlot = new Map<number, Point>()
+        const inspectorRect = getAnchorRect('inspector')
+        if (inspectorRect && session.gradeCards.length > 0 && relMs >= session.gradeStartMs && relMs <= session.gradeEndMs) {
+          const bgIn = Math.min(1, (relMs - session.gradeStartMs) / 180)
+          const bgOut = Math.min(1, (session.gradeEndMs - relMs) / 180)
+          const bgAlpha = Math.max(0, Math.min(bgIn, bgOut))
+          const isLightTheme = resolvedThemeRef.current === 'light'
+
+          ctx.save()
+          ctx.globalAlpha = bgAlpha
+          ctx.fillStyle = isLightTheme ? 'rgba(244, 244, 242, 0.97)' : 'rgba(14, 14, 15, 0.97)'
+          ctx.fillRect(inspectorRect.left - 1, inspectorRect.top - 1, inspectorRect.width + 2, inspectorRect.height + 2)
+          ctx.fillStyle = isLightTheme ? '#18181b' : '#f2f2f0'
+          ctx.font = '600 13px "Segoe UI", sans-serif'
+          ctx.fillText('Color', inspectorRect.left + 14, inspectorRect.top + 26)
+          ctx.fillStyle = isLightTheme ? 'rgba(24, 24, 27, 0.62)' : 'rgba(242, 242, 240, 0.6)'
+          ctx.font = '500 11px "Cascadia Mono", Consolas, monospace'
+          ctx.fillText(`${session.gradeClipCount} clips`, inspectorRect.left + 58, inspectorRect.top + 26)
+          ctx.restore()
+
+          const cardW = Math.max(180, inspectorRect.width - 24)
+          for (const gc of session.gradeCards) {
+            const cardY = inspectorRect.top + 44 + gc.slot * 106
+            const knob = drawGradeCard(ctx, gc, inspectorRect.left + 12, cardY, cardW, relMs)
+            if (knob) knobBySlot.set(gc.slot, knob)
+          }
+        }
+
+        // Prop 3: Simulated transition context menus (116x70 r=7)
+        const menuHitPoints = new Map<TransitionMenuProp, Point>()
+        for (const m of session.menus) {
+          const hit = drawTransitionMenu(ctx, m, relMs)
+          if (hit) menuHitPoints.set(m, hit)
+        }
+
+        const btnRect = getAnchorRect('magic-button')
+        const home: Point = btnRect
+          ? { x: btnRect.left + btnRect.width * 0.5, y: btnRect.top + btnRect.height * 0.5 }
+          : { x: vw * 0.65, y: 20 }
+
+        // Render all swarm cursors + Prop 1 (drag thumbnail ghosts) + MagicMarks
+        for (const actor of session.cursors) {
+          if (relMs < actor.birthMs || relMs > actor.returnEndMs) continue
+
+          const birthScale = Math.min(1, 0.45 + 0.55 * magicEaseOut((relMs - actor.birthMs) / 120))
+          let cx = home.x
+          let cy = home.y
+          let pressed = false
+          let alpha = 1
+          let label = ''
+
+          // Find current active task
+          let activeTask: SwarmTask | null = null
+          for (const t of actor.tasks) {
+            if (relMs >= t.startMs && relMs <= t.startMs + t.flyMs + t.actMs) {
+              activeTask = t
+              break
+            }
+          }
+
+          if (activeTask) {
+            const localT = relMs - activeTask.startMs
+            const op = activeTask.op
+
+            if (localT <= activeTask.flyMs) {
+              // Bezier arc approach
+              const u = magicEaseInOut(localT / Math.max(1, activeTask.flyMs))
+              const pt = quadBezierClamped(activeTask.from, activeTask.ctrl, activeTask.to, u, vw, vh)
+              cx = pt.x
+              cy = pt.y
+              label = labelForOp(op, 0.15)
+            } else {
+              // Action execution phase
+              const actU = Math.max(0, Math.min(1, (localT - activeTask.flyMs) / Math.max(1, activeTask.actMs)))
+              const eased = magicEaseInOut(actU)
+              pressed = true
+              label = labelForOp(op, actU)
+
+              if (op.clipId) {
+                marks.selected.add(op.clipId)
+                hasAnyMarks = true
+              }
+
+              if (op.kind === 'place' && activeTask.dragFrom && activeTask.dragTo) {
+                const ctrl = computeArcControlPoint(activeTask.dragFrom, activeTask.dragTo, actor.seed + 7, vw, vh)
+                const pt = quadBezierClamped(activeTask.dragFrom, ctrl, activeTask.dragTo, eased, vw, vh)
+                cx = pt.x
+                cy = pt.y
+
+                // Prop 1: Dragged real thumbnail ghost morphing from media card to timeline clip rect
+                const sr = activeTask.sourceRect
+                const tr = activeTask.targetRect
+                if (sr && tr) {
+                  const gw = sr.width + (tr.width - sr.width) * eased
+                  const gh = sr.height + (tr.height - sr.height) * eased
+                  const gx = cx - gw * 0.5
+                  const gy = cy - gh * 0.5
+                  ctx.save()
+                  ctx.globalAlpha = 0.9 * (1 - Math.max(0, (actU - 0.88) / 0.12))
+                  ctx.beginPath()
+                  ctx.roundRect(gx, gy, gw, gh, 4)
+                  ctx.clip()
+                  const cached = op.assetId ? thumbImgsRef.current.get(op.assetId) : undefined
+                  if (cached?.img && cached.img.complete && cached.img.naturalWidth > 0) {
+                    ctx.drawImage(cached.img, gx, gy, gw, gh)
+                  } else {
+                    ctx.fillStyle = mixHexColor(actor.color, '#121216', 0.65)
+                    ctx.fillRect(gx, gy, gw, gh)
+                  }
+                  ctx.restore()
+                  ctx.save()
+                  ctx.globalAlpha = 0.9 * (1 - Math.max(0, (actU - 0.88) / 0.12))
+                  ctx.strokeStyle = actor.color
+                  ctx.lineWidth = 1.5
+                  ctx.beginPath()
+                  ctx.roundRect(gx, gy, gw, gh, 4)
+                  ctx.stroke()
+                  ctx.restore()
+                }
+                if (typeof op.start === 'number' && actU > 0.72) {
+                  marks.snaps.push(op.start)
+                  hasAnyMarks = true
+                }
+                if (actU >= 0.85 && op.clipId && !activeTask.landedNotified) {
+                  activeTask.landedNotified = true
+                  landedClipIdsRef.current.add(op.clipId)
+                }
+              } else if ((op.kind === 'move' || op.kind === 'trim_head' || op.kind === 'trim_tail' || op.kind === 'fade_in' || op.kind === 'fade_out') && activeTask.dragFrom && activeTask.dragTo) {
+                cx = activeTask.dragFrom.x + (activeTask.dragTo.x - activeTask.dragFrom.x) * eased
+                cy = activeTask.dragFrom.y + (activeTask.dragTo.y - activeTask.dragFrom.y) * eased
+                if (op.clipId) {
+                  if (op.kind === 'trim_head') marks.left.add(op.clipId)
+                  if (op.kind === 'trim_tail') marks.right.add(op.clipId)
+                  if (op.kind === 'fade_in') marks.fadeIn.add(op.clipId)
+                  if (op.kind === 'fade_out') marks.fadeOut.add(op.clipId)
+                  hasAnyMarks = true
+                }
+                if (typeof op.toTime === 'number' && actU > 0.5) {
+                  marks.snaps.push(op.toTime)
+                  hasAnyMarks = true
+                }
+              } else if (op.kind === 'blade') {
+                cx = activeTask.to.x
+                cy = activeTask.to.y - 10 + 20 * eased
+                if (typeof op.toTime === 'number') {
+                  marks.cuts.push(op.toTime)
+                  hasAnyMarks = true
+                }
+              } else if (op.kind === 'gain' && op.clipId) {
+                cx = activeTask.to.x
+                cy = activeTask.to.y + (0.5 - eased) * 14
+                marks.gain.set(op.clipId, op.gainDb ?? -6)
+                hasAnyMarks = true
+              } else if ((op.kind === 'grade' || op.kind === 'look') && activeTask.cardSlot !== undefined) {
+                const knob = knobBySlot.get(activeTask.cardSlot)
+                if (knob) {
+                  cx = knob.x
+                  cy = knob.y
+                } else {
+                  cx = activeTask.to.x
+                  cy = activeTask.to.y
+                }
+              } else if (op.kind === 'transition') {
+                const matchMenu = session.menus.find((m) => relMs >= m.startMs && relMs <= m.endMs && Math.abs(m.x - activeTask.to.x) < 4)
+                const hit = matchMenu ? menuHitPoints.get(matchMenu) : undefined
+                cx = hit ? hit.x : activeTask.to.x
+                cy = hit ? hit.y : activeTask.to.y
+              } else {
+                cx = activeTask.to.x
+                cy = activeTask.to.y
+              }
+            }
+          } else if (relMs >= actor.returnStartMs) {
+            // Return flight to magic-button and fade out
+            const last = actor.tasks[actor.tasks.length - 1]
+            const startPt = last ? (last.dragTo ?? last.to) : home
+            const u = magicEaseInOut((relMs - actor.returnStartMs) / Math.max(1, actor.returnEndMs - actor.returnStartMs))
+            const ctrl = computeArcControlPoint(startPt, home, actor.seed + 31, vw, vh)
+            const pt = quadBezierClamped(startPt, ctrl, home, u, vw, vh)
+            cx = pt.x
+            cy = pt.y
+            alpha = Math.max(0, 1 - u * 1.15)
+          } else {
+            // Brief hover between tasks
+            const prev = [...actor.tasks].reverse().find((t) => relMs > t.startMs + t.flyMs + t.actMs)
+            const pt = prev ? (prev.dragTo ?? prev.to) : home
+            cx = pt.x
+            cy = pt.y
+          }
+
+          const finalScale = birthScale * (pressed ? 0.88 : 1)
+          drawVectorPointer(ctx, cx, cy, actor.color, finalScale, alpha, label)
+        }
+
+        if (relMs >= session.endMs) {
+          const finishedPlan = session.plan
+          swarmSessionRef.current = null
+          magicMarksRef.current = null
+          timelineRef.current?.resetFitAnimationBase()
+          onShowCompleteRef.current(finishedPlan)
+        }
+      }
+
+      // ================================================================
+      // MODE B: External MCP 4.0x Performer + Props
+      // ================================================================
+      performerMenusRef.current = performerMenusRef.current.filter((m) => now <= m.endMs)
+      for (const m of performerMenusRef.current) {
+        drawTransitionMenu(ctx, m, now)
+      }
+      const inspRect = getAnchorRect('inspector')
+      performerCardsRef.current = performerCardsRef.current.filter((c) => now <= c.flyEndMs)
+      if (inspRect) {
+        const cw = Math.max(180, inspRect.width - 24)
+        for (const gc of performerCardsRef.current) {
+          drawGradeCard(ctx, gc, inspRect.left + 12, inspRect.top + 44, cw, now)
+        }
+      }
+
+      for (const [agent, queue] of performerQueuesRef.current.entries()) {
+        // Drop completed items and park cursor into AgentPresence when queue finishes
+        while (queue.length > 0 && now > queue[0].startMs + queue[0].flyMs + queue[0].actMs) {
+          const doneItem = queue.shift()!
+          if (queue.length === 0) {
+            const parkPt = doneItem.dragTo ?? doneItem.to
+            presenceMapRef.current.set(agent, {
+              agent,
+              color: doneItem.color,
+              x: parkPt.x,
+              y: parkPt.y,
+              hash: fnv1a32(agent),
+              parkedAtMs: now,
+              lingerMs: 12000,
+              fadeMs: 500
+            })
+          }
+        }
+        if (queue.length === 0) {
+          performerQueuesRef.current.delete(agent)
+          continue
+        }
+
+        const item = queue[0]
+        if (now < item.startMs) continue
+        const localT = now - item.startMs
+        let cx = item.from.x
+        let cy = item.from.y
+        let pressed = false
+
+        if (localT <= item.flyMs) {
+          const u = magicEaseInOut(localT / Math.max(1, item.flyMs))
+          const pt = quadBezierClamped(item.from, item.ctrl, item.to, u, vw, vh)
+          cx = pt.x
+          cy = pt.y
+        } else {
+          const actU = Math.max(0, Math.min(1, (localT - item.flyMs) / Math.max(1, item.actMs)))
+          const eased = magicEaseInOut(actU)
+          pressed = true
+          if (item.dragFrom && item.dragTo) {
+            cx = item.dragFrom.x + (item.dragTo.x - item.dragFrom.x) * eased
+            cy = item.dragFrom.y + (item.dragTo.y - item.dragFrom.y) * eased
+            if (item.kind === 'place' && item.sourceRect && item.targetRect) {
+              const gw = item.sourceRect.width + (item.targetRect.width - item.sourceRect.width) * eased
+              const gh = item.sourceRect.height + (item.targetRect.height - item.sourceRect.height) * eased
+              ctx.save()
+              ctx.globalAlpha = 0.88
+              ctx.strokeStyle = item.color
+              ctx.lineWidth = 1.5
+              const cached = item.ev.targetAssetId ? thumbImgsRef.current.get(item.ev.targetAssetId) : undefined
+              if (cached?.img && cached.img.complete && cached.img.naturalWidth > 0) {
+                ctx.drawImage(cached.img, cx - gw * 0.5, cy - gh * 0.5, gw, gh)
+              } else {
+                ctx.fillStyle = mixHexColor(item.color, '#121216', 0.65)
+                ctx.fillRect(cx - gw * 0.5, cy - gh * 0.5, gw, gh)
+              }
+              ctx.strokeRect(cx - gw * 0.5, cy - gh * 0.5, gw, gh)
+              ctx.restore()
+            }
+          } else {
+            cx = item.to.x
+            cy = item.to.y
+          }
+
+          // Timeline marks during Performer action
+          for (const cid of item.ev.targetClipIds ?? []) {
+            marks.selected.add(cid)
+            if (item.kind === 'trim_head') marks.left.add(cid)
+            if (item.kind === 'trim_tail') marks.right.add(cid)
+            if (item.kind === 'fade_in') marks.fadeIn.add(cid)
+            if (item.kind === 'fade_out') marks.fadeOut.add(cid)
+            if (item.kind === 'gain') marks.gain.set(cid, item.ev.gainDb ?? -6)
+            hasAnyMarks = true
+          }
+          if (item.kind === 'blade' && typeof item.ev.toTime === 'number') {
+            marks.cuts.push(item.ev.toTime)
+            hasAnyMarks = true
+          }
+          if ((item.kind === 'move' || item.kind === 'place') && typeof item.ev.toTime === 'number') {
+            marks.snaps.push(item.ev.toTime)
+            hasAnyMarks = true
+          }
+        }
+
+        const typedLabel =
+          item.kind === 'type' && item.ev.typedText
+            ? `${agent} · ${item.ev.typedText.slice(0, Math.max(1, Math.ceil(item.ev.typedText.length * Math.min(1, localT / (item.flyMs + item.actMs)))))}|`
+            : item.label
+        drawVectorPointer(ctx, cx, cy, item.color, pressed ? 0.88 : 1.0, 1.0, typedLabel)
+      }
+
+      // ================================================================
+      // MODE C: AgentPresence (12s gentle bobbing linger + 500ms fade)
+      // ================================================================
+      const nowSec = now / 1000
+      for (const [agent, slot] of presenceMapRef.current.entries()) {
+        const age = now - slot.parkedAtMs
+        if (age >= slot.lingerMs + slot.fadeMs) {
+          presenceMapRef.current.delete(agent)
+          continue
+        }
+        const alpha = age <= slot.lingerMs ? 1 : Math.max(0, 1 - (age - slot.lingerMs) / slot.fadeMs)
+        const bobY = Math.sin(nowSec * 2.2 + (slot.hash % 7)) * 2
+        drawVectorPointer(ctx, slot.x, slot.y + bobY, slot.color, 1.0, alpha, agent)
+      }
+
+      magicMarksRef.current = hasAnyMarks ? marks : null
+      raf = requestAnimationFrame(render)
+    }
+
+    raf = requestAnimationFrame(render)
+    return () => cancelAnimationFrame(raf)
+  }, [magicMarksRef, timelineRef, landedClipIdsRef])
+
+  return <canvas ref={canvasRef} className="magic-show-canvas" aria-hidden="true" />
+}

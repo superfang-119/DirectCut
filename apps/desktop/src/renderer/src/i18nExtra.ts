@@ -224,6 +224,16 @@ export interface ExtraTranslationDict {
   magicApplyDraft: string
   magicDiscardDraft: string
   magicRecent: string
+  magicEscCancel: string
+  magicStop: string
+  magicStatusLooking: string
+  magicStatusAnalyzing: string
+  magicStatusThinking: string
+  magicStatusEditing: string
+  magicNoteDone: string
+  magicNoteUndo: string
+  magicNoteSpaceHint: string
+  magicShowToggle: string
   magicQuickPrompts: Array<{ label: string; prompt: string }>
 }
 
@@ -441,6 +451,16 @@ const EN_EXTRA: ExtraTranslationDict = {
   magicApplyDraft: 'Apply to Timeline',
   magicDiscardDraft: 'Discard Draft',
   magicRecent: 'RECENT:',
+  magicEscCancel: 'Press esc to cancel',
+  magicStop: 'Stop',
+  magicStatusLooking: 'Looking over the footage…',
+  magicStatusAnalyzing: 'Analyzing media…',
+  magicStatusThinking: 'Planning the edit…',
+  magicStatusEditing: 'Editing…',
+  magicNoteDone: 'Done',
+  magicNoteUndo: 'Undo',
+  magicNoteSpaceHint: 'Space to preview',
+  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: 'Load Demo Media', prompt: 'Load demo media' },
     { label: 'Auto Edit', prompt: 'Auto edit' },
@@ -667,6 +687,16 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
   magicApplyDraft: '应用至时间轴',
   magicDiscardDraft: '丢弃草稿',
   magicRecent: '最近记录：',
+  magicEscCancel: '按 Esc 取消',
+  magicStop: '停止',
+  magicStatusLooking: '正在审阅素材…',
+  magicStatusAnalyzing: '正在分析媒体…',
+  magicStatusThinking: '正在规划剪辑…',
+  magicStatusEditing: '正在剪辑…',
+  magicNoteDone: '完成',
+  magicNoteUndo: '撤销',
+  magicNoteSpaceHint: '按空格预览',
+  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: '加载示例素材', prompt: '加载示例素材' },
     { label: '一键混剪', prompt: '一键混剪' },
@@ -893,6 +923,16 @@ const JA_EXTRA: ExtraTranslationDict = {
   magicApplyDraft: 'タイムラインへ適用',
   magicDiscardDraft: '下書きを破棄',
   magicRecent: '履歴:',
+  magicEscCancel: 'Esc でキャンセル',
+  magicStop: '停止',
+  magicStatusLooking: '素材を確認中…',
+  magicStatusAnalyzing: 'メディアを解析中…',
+  magicStatusThinking: '編集を計画中…',
+  magicStatusEditing: '編集中…',
+  magicNoteDone: '完了',
+  magicNoteUndo: '元に戻す',
+  magicNoteSpaceHint: 'Space でプレビュー',
+  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: 'デモ素材読込', prompt: 'Load demo media' },
     { label: '自動編集', prompt: 'Auto edit' },
@@ -1119,6 +1159,16 @@ const FR_EXTRA: ExtraTranslationDict = {
   magicApplyDraft: 'Appliquer à la timeline',
   magicDiscardDraft: 'Ignorer le brouillon',
   magicRecent: 'RÉCENT :',
+  magicEscCancel: 'Appuyez sur Échap pour annuler',
+  magicStop: 'Arrêter',
+  magicStatusLooking: 'Examen des rushs…',
+  magicStatusAnalyzing: 'Analyse des médias…',
+  magicStatusThinking: 'Planification du montage…',
+  magicStatusEditing: 'Montage en cours…',
+  magicNoteDone: 'Terminé',
+  magicNoteUndo: 'Annuler',
+  magicNoteSpaceHint: 'Espace pour lire',
+  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: 'Médias démo', prompt: 'Load demo media' },
     { label: 'Montage auto', prompt: 'Auto edit' },
@@ -1345,6 +1395,16 @@ const DE_EXTRA: ExtraTranslationDict = {
   magicApplyDraft: 'Auf Timeline anwenden',
   magicDiscardDraft: 'Entwurf verwerfen',
   magicRecent: 'ZULETZT:',
+  magicEscCancel: 'Esc zum Abbrechen',
+  magicStop: 'Stopp',
+  magicStatusLooking: 'Sichtet Material…',
+  magicStatusAnalyzing: 'Analysiert Medien…',
+  magicStatusThinking: 'Plant den Schnitt…',
+  magicStatusEditing: 'Schneidet…',
+  magicNoteDone: 'Fertig',
+  magicNoteUndo: 'Rückgängig',
+  magicNoteSpaceHint: 'Leertaste = Vorschau',
+  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: 'Demomedien', prompt: 'Load demo media' },
     { label: 'Auto-Schnitt', prompt: 'Auto edit' },
@@ -1571,6 +1631,16 @@ const KO_EXTRA: ExtraTranslationDict = {
   magicApplyDraft: '타임라인에 적용',
   magicDiscardDraft: '초안 버리기',
   magicRecent: '최근 기록:',
+  magicEscCancel: 'Esc 키로 취소',
+  magicStop: '중지',
+  magicStatusLooking: '푸티지 확인 중…',
+  magicStatusAnalyzing: '미디어 분석 중…',
+  magicStatusThinking: '편집 계획 중…',
+  magicStatusEditing: '편집 중…',
+  magicNoteDone: '완료',
+  magicNoteUndo: '실행 취소',
+  magicNoteSpaceHint: 'Space 미리보기',
+  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: '데모 미디어', prompt: 'Load demo media' },
     { label: '자동 편집', prompt: 'Auto edit' },

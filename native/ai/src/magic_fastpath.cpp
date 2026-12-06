@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <iomanip>
 #include <regex>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace openeditroom {
 
@@ -655,11 +658,123 @@ MagicFastPathPlan plan_magic_fast_path(
     return plan;
 }
 
+namespace {
+
+double round3_fp(double v) {
+    return std::round(v * 1000.0) / 1000.0;
+}
+
+std::string clip_kind_str(ClipKind k) {
+    switch (k) {
+        case ClipKind::Video: return "video";
+        case ClipKind::Audio: return "audio";
+        case ClipKind::Image: return "image";
+        case ClipKind::Solid: return "solid";
+        case ClipKind::Text:  return "text";
+    }
+    return "video";
+}
+
+std::string transition_kind_str(TransitionKind k) {
+    switch (k) {
+        case TransitionKind::Dissolve:   return "dissolve";
+        case TransitionKind::DipToBlack: return "dipToBlack";
+        case TransitionKind::Wipe:       return "wipe";
+    }
+    return "dissolve";
+}
+
+std::string hsb_to_hex(double h_deg, double s, double v) {
+    h_deg = std::fmod(h_deg, 360.0);
+    if (h_deg < 0.0) h_deg += 360.0;
+    const double c = v * s;
+    const double x = c * (1.0 - std::abs(std::fmod(h_deg / 60.0, 2.0) - 1.0));
+    const double m = v - c;
+    double r = 0.0, g = 0.0, b = 0.0;
+    if (h_deg < 60.0)       { r = c; g = x; b = 0.0; }
+    else if (h_deg < 120.0) { r = x; g = c; b = 0.0; }
+    else if (h_deg < 180.0) { r = 0.0; g = c; b = x; }
+    else if (h_deg < 240.0) { r = 0.0; g = x; b = c; }
+    else if (h_deg < 300.0) { r = x; g = 0.0; b = c; }
+    else                    { r = c; g = 0.0; b = x; }
+    auto to_u8 = [](double f) {
+        return static_cast<int>(std::clamp(std::lround(f * 255.0), 0L, 255L));
+    };
+    std::ostringstream oss;
+    oss << '#' << std::uppercase << std::hex << std::setfill('0')
+        << std::setw(2) << to_u8(r + m)
+        << std::setw(2) << to_u8(g + m)
+        << std::setw(2) << to_u8(b + m);
+    return oss.str();
+}
+
+nlohmann::json grade_delta_json(const ColorGrade* before_g, const ColorGrade* after_g, const nlohmann::json& args) {
+    nlohmann::json d = nlohmann::json::object();
+    if (after_g) {
+        const std::string b_look = before_g ? before_g->look.value_or("") : "";
+        const std::string a_look = after_g->look.value_or("");
+        if (!a_look.empty() && a_look != b_look) d["look"] = a_look;
+        const double b_exp = before_g ? before_g->exposure : 0.0;
+        const double b_con = before_g ? before_g->contrast : 0.0;
+        const double b_sat = before_g ? before_g->saturation : 0.0;
+        if (std::abs(after_g->exposure - b_exp) > 1e-4) d["exposure"] = round3_fp(after_g->exposure);
+        if (std::abs(after_g->contrast - b_con) > 1e-4) d["contrast"] = round3_fp(after_g->contrast);
+        if (std::abs(after_g->saturation - b_sat) > 1e-4) d["saturation"] = round3_fp(after_g->saturation);
+    }
+    if (args.is_object()) {
+        if (!d.contains("look") && args.contains("look") && args["look"].is_string() && !args["look"].get<std::string>().empty()) {
+            d["look"] = args["look"].get<std::string>();
+        }
+        if (!d.contains("exposure") && args.contains("exposure") && args["exposure"].is_number()) {
+            d["exposure"] = round3_fp(args["exposure"].get<double>());
+        }
+        if (!d.contains("contrast") && args.contains("contrast") && args["contrast"].is_number()) {
+            d["contrast"] = round3_fp(args["contrast"].get<double>());
+        }
+        if (!d.contains("saturation") && args.contains("saturation") && args["saturation"].is_number()) {
+            d["saturation"] = round3_fp(args["saturation"].get<double>());
+        }
+    }
+    return d;
+}
+
+std::string resolve_asset_display_name(const Project* p, const std::string& aid) {
+    if (!p || aid.empty()) return "";
+    if (const auto* a = p->find_asset(aid)) return a->name;
+    return "";
+}
+
+} // namespace
+
+std::string agent_color_hex(const std::string& agent_name) {
+    const std::string low = to_lower_ascii(agent_name);
+    if (low.find("claude") != std::string::npos) return "#D97757";
+    if (low.find("codex") != std::string::npos || low.find("chatgpt") != std::string::npos || low.find("openai") != std::string::npos) {
+        return "#10A37F";
+    }
+    if (low.find("antigravity") != std::string::npos) return "#4EA1FF";
+    if (low.find("magic") != std::string::npos || low.find("auto edit") != std::string::npos || low == "local") {
+        return "#F59E0B";
+    }
+    // 64-bit FNV-1a hash -> golden-angle hue with HSB (s=0.68, v=0.96)
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : low) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    const double hue = std::fmod(static_cast<double>(h % 360000ULL) * 0.61803398875, 360.0);
+    return hsb_to_hex(hue, 0.68, 0.96);
+}
+
 nlohmann::json describe_swarm_event_for_tool(
     const std::string& client_name,
     const std::string& tool_name,
-    const nlohmann::json& args
+    const nlohmann::json& args,
+    const Project* before,
+    const Project* after
 ) {
+    const std::string agent = client_name.empty() ? "Agent" : client_name;
+    const std::string color = agent_color_hex(agent);
     std::string zone = "timeline";
     std::string icon = "edit";
     std::string label = tool_name;
@@ -698,6 +813,14 @@ nlohmann::json describe_swarm_event_for_tool(
         label = "Speed " + fmt_num(args["speed"].get<double>()) + "x";
     } else if (tool_name == "split_clip") {
         label = "Blade Split";
+    } else if (tool_name == "add_clip") {
+        label = "Place";
+    } else if (tool_name == "trim_clip") {
+        label = "Trim";
+    } else if (tool_name == "move_clip") {
+        label = "Move";
+    } else if (tool_name == "remove_clip") {
+        label = "Remove";
     } else if (tool_name == "auto_edit") {
         label = "Auto Edit";
     } else if (tool_name == "batch_edit" && args.is_object() && args.contains("steps") && args["steps"].is_array()) {
@@ -726,12 +849,569 @@ nlohmann::json describe_swarm_event_for_tool(
         label = "Theme: " + args["theme"].get<std::string>();
     }
 
-    return {
-        {"agent", client_name.empty() ? "Agent" : client_name},
+    // Diff before / after snapshots to resolve exact clip/asset IDs and geometry
+    std::vector<const Clip*> added_clips;
+    std::vector<const Clip*> removed_clips;
+    std::vector<std::pair<const Clip*, const Clip*>> modified_clips;
+    if (before && after) {
+        std::unordered_map<std::string, const Clip*> bmap;
+        std::unordered_map<std::string, const Clip*> amap;
+        for (const auto& c : before->clips) bmap[c.id] = &c;
+        for (const auto& c : after->clips) amap[c.id] = &c;
+        for (const auto& c : after->clips) {
+            auto it = bmap.find(c.id);
+            if (it == bmap.end()) added_clips.push_back(&c);
+            else if (!(*it->second == c)) modified_clips.push_back({it->second, &c});
+        }
+        for (const auto& c : before->clips) {
+            if (!amap.count(c.id)) removed_clips.push_back(&c);
+        }
+    }
+
+    std::vector<std::string> target_clip_ids;
+    auto push_clip_id = [&](const std::string& cid) {
+        if (!cid.empty() && std::find(target_clip_ids.begin(), target_clip_ids.end(), cid) == target_clip_ids.end()) {
+            target_clip_ids.push_back(cid);
+        }
+    };
+    for (const auto* c : added_clips) push_clip_id(c->id);
+    for (const auto& pr : modified_clips) push_clip_id(pr.second->id);
+    for (const auto* c : removed_clips) push_clip_id(c->id);
+    if (target_clip_ids.empty() && args.is_object()) {
+        if (args.contains("clip_id") && args["clip_id"].is_string()) push_clip_id(args["clip_id"].get<std::string>());
+        if (args.contains("clip_ids") && args["clip_ids"].is_array()) {
+            for (const auto& x : args["clip_ids"]) if (x.is_string()) push_clip_id(x.get<std::string>());
+        }
+        if (args.contains("target_clip_ids") && args["target_clip_ids"].is_array()) {
+            for (const auto& x : args["target_clip_ids"]) if (x.is_string()) push_clip_id(x.get<std::string>());
+        }
+    }
+
+    std::string target_asset_id;
+    if (args.is_object() && args.contains("asset_id") && args["asset_id"].is_string()) {
+        target_asset_id = args["asset_id"].get<std::string>();
+    }
+    if (target_asset_id.empty()) {
+        for (const auto* c : added_clips) {
+            if (c->asset_id.has_value() && !c->asset_id->empty()) { target_asset_id = *c->asset_id; break; }
+        }
+    }
+    if (target_asset_id.empty()) {
+        for (const auto& pr : modified_clips) {
+            if (pr.second->asset_id.has_value() && !pr.second->asset_id->empty()) { target_asset_id = *pr.second->asset_id; break; }
+        }
+    }
+
+    // Pick primary anchor clip for timing/track metadata
+    const Clip* primary_after = !added_clips.empty() ? added_clips.front()
+        : (!modified_clips.empty() ? modified_clips.front().second : nullptr);
+    const Clip* primary_before = !modified_clips.empty() ? modified_clips.front().first
+        : (!removed_clips.empty() ? removed_clips.front() : nullptr);
+    if (!primary_after && after && !target_clip_ids.empty()) {
+        primary_after = after->find_clip(target_clip_ids.front());
+    }
+    if (!primary_before && before && !target_clip_ids.empty()) {
+        primary_before = before->find_clip(target_clip_ids.front());
+    }
+
+    std::string target_track;
+    if (primary_after && after) target_track = after->track_name(primary_after->track_id);
+    else if (primary_before && before) target_track = before->track_name(primary_before->track_id);
+    else if (args.is_object() && args.contains("track") && args["track"].is_string()) target_track = args["track"].get<std::string>();
+
+    // Determine actionKind & rich action parameters
+    std::string action_kind = "other";
+    std::optional<double> from_time;
+    std::optional<double> to_time;
+    std::optional<double> dur_val;
+    std::string transition_kind;
+    nlohmann::json grade_delta = nlohmann::json::object();
+    std::string typed_text;
+    std::optional<double> gain_db;
+    std::optional<double> fade_sec;
+
+    if (tool_name == "add_clip" || tool_name == "add_solid" || tool_name == "duplicate_clip") {
+        action_kind = "place";
+        if (primary_after) { to_time = primary_after->start; dur_val = primary_after->duration; }
+        else if (args.is_object()) {
+            if (args.contains("start") && args["start"].is_number()) to_time = args["start"].get<double>();
+            if (args.contains("duration") && args["duration"].is_number()) dur_val = args["duration"].get<double>();
+        }
+    } else if (tool_name == "add_title" || tool_name == "set_title_style") {
+        action_kind = "type";
+        if (args.is_object() && args.contains("text") && args["text"].is_string()) typed_text = args["text"].get<std::string>();
+        else if (primary_after && primary_after->kind == ClipKind::Text) typed_text = primary_after->text.text;
+        if (primary_after) { to_time = primary_after->start; dur_val = primary_after->duration; }
+    } else if (tool_name == "trim_clip") {
+        bool is_head = false;
+        if (primary_before && primary_after) {
+            if (std::abs(primary_after->start - primary_before->start) > 1e-4) {
+                is_head = true;
+                from_time = primary_before->start;
+                to_time = primary_after->start;
+            } else {
+                from_time = primary_before->end();
+                to_time = primary_after->end();
+            }
+            dur_val = primary_after->duration;
+        } else if (args.is_object()) {
+            is_head = args.contains("start") && args["start"].is_number() && !args.contains("end");
+            if (is_head) to_time = args["start"].get<double>();
+            else if (args.contains("end") && args["end"].is_number()) to_time = args["end"].get<double>();
+        }
+        action_kind = is_head ? "trim_head" : "trim_tail";
+    } else if (tool_name == "move_clip" || tool_name == "close_gaps") {
+        action_kind = "move";
+        if (primary_before && primary_after) {
+            from_time = primary_before->start;
+            to_time = primary_after->start;
+            dur_val = primary_after->duration;
+        } else if (args.is_object() && args.contains("start") && args["start"].is_number()) {
+            to_time = args["start"].get<double>();
+        }
+    } else if (tool_name == "split_clip" || tool_name == "remove_silences" || tool_name == "freeze_frame") {
+        action_kind = "blade";
+        if (args.is_object() && args.contains("at") && args["at"].is_number()) {
+            to_time = args["at"].get<double>();
+        } else if (!added_clips.empty()) {
+            to_time = added_clips.front()->start;
+            dur_val = added_clips.front()->duration;
+        } else if (primary_after) {
+            to_time = primary_after->end();
+        }
+    } else if (tool_name == "remove_clip") {
+        action_kind = "remove";
+        if (primary_before) {
+            from_time = primary_before->start;
+            to_time = primary_before->end();
+            dur_val = primary_before->duration;
+        }
+    } else if (tool_name == "set_grade") {
+        const ColorGrade* bg = (primary_before && primary_before->grade.has_value()) ? &(*primary_before->grade) : nullptr;
+        const ColorGrade* ag = (primary_after && primary_after->grade.has_value()) ? &(*primary_after->grade) : nullptr;
+        grade_delta = grade_delta_json(bg, ag, args);
+        const bool only_look = grade_delta.contains("look") &&
+                               !grade_delta.contains("exposure") &&
+                               !grade_delta.contains("contrast") &&
+                               !grade_delta.contains("saturation");
+        action_kind = only_look ? "look" : "grade";
+        if (primary_after) { to_time = primary_after->start; dur_val = primary_after->duration; }
+    } else if (tool_name == "set_transition") {
+        action_kind = "transition";
+        if (args.is_object() && args.contains("kind") && args["kind"].is_string()) {
+            transition_kind = args["kind"].get<std::string>();
+        } else if (primary_after && primary_after->transition_in.has_value()) {
+            transition_kind = transition_kind_str(primary_after->transition_in->kind);
+        } else {
+            transition_kind = "none";
+        }
+        if (primary_after) {
+            to_time = primary_after->start;
+            dur_val = primary_after->transition_in.has_value() ? primary_after->transition_in->duration : 0.5;
+        }
+    } else if (tool_name == "set_audio") {
+        const bool has_fi = (args.is_object() && args.contains("fade_in") && args["fade_in"].is_number()) ||
+            (primary_before && primary_after && std::abs(primary_after->fade_in - primary_before->fade_in) > 1e-4);
+        const bool has_fo = (args.is_object() && args.contains("fade_out") && args["fade_out"].is_number()) ||
+            (primary_before && primary_after && std::abs(primary_after->fade_out - primary_before->fade_out) > 1e-4);
+        const bool has_g = (args.is_object() && args.contains("gain_db") && args["gain_db"].is_number()) ||
+            (primary_before && primary_after && std::abs(primary_after->gain_db - primary_before->gain_db) > 1e-3);
+        if (has_fi && !has_g) {
+            action_kind = "fade_in";
+            fade_sec = primary_after ? primary_after->fade_in : args.value("fade_in", 0.0);
+        } else if (has_fo && !has_g) {
+            action_kind = "fade_out";
+            fade_sec = primary_after ? primary_after->fade_out : args.value("fade_out", 0.0);
+        } else {
+            action_kind = "gain";
+            gain_db = primary_after ? primary_after->gain_db : args.value("gain_db", 0.0);
+        }
+        if (primary_after) { to_time = primary_after->start; dur_val = primary_after->duration; }
+    } else if (tool_name == "analyze_media" || tool_name == "look_at_media" || tool_name == "list_media" ||
+               tool_name == "search_media" || tool_name == "get_transcript" || tool_name == "transcribe_media" ||
+               tool_name == "note_media" || tool_name == "import_media" || tool_name == "load_demo_media") {
+        action_kind = "analyze";
+    } else if (tool_name == "get_frame" || tool_name == "get_scopes" || tool_name == "get_histogram" ||
+               tool_name == "measure_loudness" || tool_name == "project_health_check" || tool_name == "get_project" ||
+               tool_name == "get_workspace_state") {
+        action_kind = "inspect";
+        if (args.is_object() && args.contains("time") && args["time"].is_number()) to_time = args["time"].get<double>();
+    } else if (tool_name == "set_sequence" || tool_name == "auto_edit" || tool_name == "add_track" ||
+               tool_name == "delete_track" || tool_name == "set_track") {
+        action_kind = "sequence";
+    }
+
+    // Natural-language activity text matching Editroom MCPServer.describe (<= 40 chars)
+    std::string asset_name = resolve_asset_display_name(after ? after : before, target_asset_id);
+    std::string clip_label = (primary_after && after) ? after->clip_name(*primary_after)
+        : ((primary_before && before) ? before->clip_name(*primary_before) : "");
+    std::string activity;
+    if (tool_name == "list_media" || tool_name == "search_media") activity = "Looking through library";
+    else if (tool_name == "look_at_media") activity = asset_name.empty() ? "Looking at media" : ("Looking at " + asset_name);
+    else if (tool_name == "analyze_media") activity = asset_name.empty() ? "Analyzing media" : ("Analyzing " + asset_name);
+    else if (tool_name == "transcribe_media" || tool_name == "get_transcript") activity = asset_name.empty() ? "Transcribing audio" : ("Transcribing " + asset_name);
+    else if (tool_name == "get_frame") activity = to_time ? ("Checking frame at " + fmt_num(*to_time) + "s") : "Checking preview frame";
+    else if (tool_name == "add_clip") activity = clip_label.empty() ? "Placing clip" : ("Placing " + clip_label);
+    else if (tool_name == "add_title") activity = typed_text.empty() ? "Adding title" : ("Typing \"" + utf8_truncate(typed_text, 18) + "\"");
+    else if (tool_name == "add_solid") activity = "Placing color clip";
+    else if (tool_name == "split_clip") activity = to_time ? ("Cutting at " + fmt_num(*to_time) + "s") : "Splitting clip";
+    else if (tool_name == "trim_clip") activity = clip_label.empty() ? "Trimming clip" : ("Trimming " + clip_label);
+    else if (tool_name == "move_clip") activity = clip_label.empty() ? "Moving clip" : ("Moving " + clip_label);
+    else if (tool_name == "remove_clip") activity = clip_label.empty() ? "Removing clip" : ("Removing " + clip_label);
+    else if (tool_name == "set_grade") {
+        if (grade_delta.contains("look")) activity = "Applying " + grade_delta["look"].get<std::string>();
+        else if (target_clip_ids.size() > 1) activity = "Grading " + std::to_string(target_clip_ids.size()) + " clips";
+        else activity = "Grading color";
+    } else if (tool_name == "set_transition") activity = transition_kind.empty() ? "Updating transition" : ("Adding " + transition_kind);
+    else if (tool_name == "set_audio") activity = action_kind == "fade_in" ? "Setting fade in" : (action_kind == "fade_out" ? "Setting fade out" : "Adjusting audio level");
+    else if (tool_name == "remove_silences") activity = "Cutting silences";
+    else if (tool_name == "project_health_check") activity = "Auditing project health";
+    else if (tool_name == "auto_edit") activity = "Building beat-synced cut";
+    else if (tool_name == "get_scopes" || tool_name == "get_histogram") activity = "Reading video scopes";
+    else activity = label;
+    activity = utf8_truncate(activity, 40);
+
+    nlohmann::json ev = {
+        {"agent", agent},
+        {"color", color},
         {"tool", tool_name},
         {"zone", zone},
         {"icon", icon},
-        {"label", label}
+        {"label", label},
+        {"activityText", activity},
+        {"phase", "acting"},
+        {"actionKind", action_kind}
+    };
+    if (!target_clip_ids.empty()) ev["targetClipIds"] = target_clip_ids;
+    if (!target_asset_id.empty()) ev["targetAssetId"] = target_asset_id;
+    if (!target_track.empty()) ev["targetTrack"] = target_track;
+    if (from_time.has_value()) ev["fromTime"] = round3_fp(*from_time);
+    if (to_time.has_value()) ev["toTime"] = round3_fp(*to_time);
+    if (dur_val.has_value()) ev["duration"] = round3_fp(*dur_val);
+    if (!transition_kind.empty()) ev["transitionKind"] = transition_kind;
+    if (!grade_delta.empty()) ev["gradeDelta"] = grade_delta;
+    if (!typed_text.empty()) ev["typedText"] = typed_text;
+    if (gain_db.has_value()) ev["gainDb"] = round3_fp(*gain_db);
+    if (fade_sec.has_value()) ev["fadeSec"] = round3_fp(*fade_sec);
+    return ev;
+}
+
+nlohmann::json describe_swarm_event_for_tool(
+    const std::string& client_name,
+    const std::string& tool_name,
+    const nlohmann::json& args
+) {
+    return describe_swarm_event_for_tool(client_name, tool_name, args, nullptr, nullptr);
+}
+
+nlohmann::json build_magic_show_diff(
+    const Project& base,
+    const Project& cur
+) {
+    std::unordered_map<std::string, const Clip*> base_map;
+    std::unordered_map<std::string, const Clip*> cur_map;
+    for (const auto& c : base.clips) base_map[c.id] = &c;
+    for (const auto& c : cur.clips) cur_map[c.id] = &c;
+
+    nlohmann::json ghost_clips = nlohmann::json::array();
+    nlohmann::json remove_ops = nlohmann::json::array();
+    nlohmann::json place_ops = nlohmann::json::array();
+    nlohmann::json edit_ops = nlohmann::json::array();
+    nlohmann::json grade_ops = nlohmann::json::array();
+    nlohmann::json trans_ops = nlohmann::json::array();
+    nlohmann::json audio_ops = nlohmann::json::array();
+
+    // 1. Removed clips
+    for (const auto& b : base.clips) {
+        if (!cur_map.count(b.id)) {
+            remove_ops.push_back({
+                {"kind", "remove"},
+                {"clipId", b.id},
+                {"trackID", b.track_id},
+                {"trackName", base.track_name(b.track_id)},
+                {"clipKind", clip_kind_str(b.kind)},
+                {"name", base.clip_name(b)},
+                {"fromTime", round3_fp(b.start)},
+                {"toTime", round3_fp(b.end())},
+                {"start", round3_fp(b.start)},
+                {"duration", round3_fp(b.duration)},
+                {"label", "Remove"}
+            });
+        }
+    }
+
+    // 2. Added & modified clips
+    std::vector<const Clip*> sorted_cur;
+    sorted_cur.reserve(cur.clips.size());
+    for (const auto& c : cur.clips) sorted_cur.push_back(&c);
+    std::sort(sorted_cur.begin(), sorted_cur.end(), [](const Clip* a, const Clip* b) {
+        if (std::abs(a->start - b->start) > 1e-4) return a->start < b->start;
+        return a->id < b->id;
+    });
+
+    for (const auto* cp : sorted_cur) {
+        const Clip& c = *cp;
+        const std::string tname = cur.track_name(c.track_id);
+        const std::string cname = cur.clip_name(c);
+        const std::string ckind = clip_kind_str(c.kind);
+        auto bit = base_map.find(c.id);
+
+        if (bit == base_map.end()) {
+            nlohmann::json ghost = {
+                {"id", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"kind", ckind},
+                {"start", round3_fp(c.start)},
+                {"duration", round3_fp(c.duration)},
+                {"name", cname}
+            };
+            if (c.link_id.has_value() && !c.link_id->empty()) ghost["linkID"] = *c.link_id;
+            if (c.asset_id.has_value() && !c.asset_id->empty()) ghost["assetID"] = *c.asset_id;
+            ghost_clips.push_back(std::move(ghost));
+
+            if (c.kind == ClipKind::Text) {
+                place_ops.push_back({
+                    {"kind", "type"},
+                    {"clipId", c.id},
+                    {"trackID", c.track_id},
+                    {"trackName", tname},
+                    {"clipKind", ckind},
+                    {"name", cname},
+                    {"start", round3_fp(c.start)},
+                    {"toTime", round3_fp(c.start)},
+                    {"duration", round3_fp(c.duration)},
+                    {"typedText", c.text.text},
+                    {"label", utf8_truncate(c.text.text, 20)}
+                });
+            } else {
+                nlohmann::json pop = {
+                    {"kind", "place"},
+                    {"clipId", c.id},
+                    {"trackID", c.track_id},
+                    {"trackName", tname},
+                    {"clipKind", ckind},
+                    {"name", cname},
+                    {"start", round3_fp(c.start)},
+                    {"toTime", round3_fp(c.start)},
+                    {"duration", round3_fp(c.duration)},
+                    {"sourceStart", round3_fp(c.source_start)},
+                    {"label", "Place"}
+                };
+                if (c.asset_id.has_value() && !c.asset_id->empty()) pop["assetId"] = *c.asset_id;
+                if (c.link_id.has_value() && !c.link_id->empty()) pop["linkID"] = *c.link_id;
+                place_ops.push_back(std::move(pop));
+            }
+
+            if (c.grade.has_value() && !c.grade->is_neutral()) {
+                const auto gd = grade_delta_json(nullptr, &(*c.grade), nlohmann::json::object());
+                if (!gd.empty()) {
+                    const bool only_look = gd.contains("look") && !gd.contains("exposure") && !gd.contains("contrast") && !gd.contains("saturation");
+                    grade_ops.push_back({
+                        {"kind", only_look ? "look" : "grade"},
+                        {"clipId", c.id},
+                        {"trackID", c.track_id},
+                        {"trackName", tname},
+                        {"start", round3_fp(c.start)},
+                        {"duration", round3_fp(c.duration)},
+                        {"gradeDelta", gd},
+                        {"label", gd.contains("look") ? gd["look"].get<std::string>() : "Grade"}
+                    });
+                }
+            }
+            if (c.transition_in.has_value()) {
+                const std::string tk = transition_kind_str(c.transition_in->kind);
+                trans_ops.push_back({
+                    {"kind", "transition"},
+                    {"clipId", c.id},
+                    {"trackID", c.track_id},
+                    {"trackName", tname},
+                    {"start", round3_fp(c.start)},
+                    {"toTime", round3_fp(c.start)},
+                    {"duration", round3_fp(c.transition_in->duration)},
+                    {"transitionKind", tk},
+                    {"label", tk}
+                });
+            }
+            continue;
+        }
+
+        const Clip& b = *bit->second;
+        if (b == c) continue;
+
+        const bool geom_changed = std::abs(b.start - c.start) > 1e-4 ||
+                                  std::abs(b.duration - c.duration) > 1e-4 ||
+                                  b.track_id != c.track_id;
+        if (geom_changed) {
+            nlohmann::json ghost = {
+                {"id", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"kind", ckind},
+                {"start", round3_fp(c.start)},
+                {"duration", round3_fp(c.duration)},
+                {"name", cname}
+            };
+            if (c.link_id.has_value() && !c.link_id->empty()) ghost["linkID"] = *c.link_id;
+            if (c.asset_id.has_value() && !c.asset_id->empty()) ghost["assetID"] = *c.asset_id;
+            ghost_clips.push_back(std::move(ghost));
+
+            const bool start_changed = std::abs(b.start - c.start) > 1e-4;
+            const bool end_changed = std::abs(b.end() - c.end()) > 1e-4;
+            const bool dur_changed = std::abs(b.duration - c.duration) > 1e-4;
+            if (b.track_id != c.track_id || (start_changed && !dur_changed)) {
+                edit_ops.push_back({
+                    {"kind", "move"},
+                    {"clipId", c.id},
+                    {"trackID", c.track_id},
+                    {"trackName", tname},
+                    {"name", cname},
+                    {"fromTime", round3_fp(b.start)},
+                    {"toTime", round3_fp(c.start)},
+                    {"start", round3_fp(c.start)},
+                    {"duration", round3_fp(c.duration)},
+                    {"label", "Move"}
+                });
+            } else if (start_changed && !end_changed) {
+                edit_ops.push_back({
+                    {"kind", "trim_head"},
+                    {"clipId", c.id},
+                    {"trackID", c.track_id},
+                    {"trackName", tname},
+                    {"name", cname},
+                    {"fromTime", round3_fp(b.start)},
+                    {"toTime", round3_fp(c.start)},
+                    {"start", round3_fp(c.start)},
+                    {"duration", round3_fp(c.duration)},
+                    {"label", "Trim"}
+                });
+            } else if (end_changed) {
+                // Detect split pattern: shortened tail immediately followed by a newly added right sibling of the same asset
+                bool looks_like_split = false;
+                if (c.duration < b.duration - 1e-4 && c.asset_id.has_value()) {
+                    for (const auto& nc : cur.clips) {
+                        if (!base_map.count(nc.id) && nc.track_id == c.track_id &&
+                            nc.asset_id == c.asset_id && std::abs(nc.start - c.end()) < 0.03) {
+                            looks_like_split = true;
+                            break;
+                        }
+                    }
+                }
+                edit_ops.push_back({
+                    {"kind", looks_like_split ? "blade" : "trim_tail"},
+                    {"clipId", c.id},
+                    {"trackID", c.track_id},
+                    {"trackName", tname},
+                    {"name", cname},
+                    {"fromTime", round3_fp(b.end())},
+                    {"toTime", round3_fp(c.end())},
+                    {"start", round3_fp(c.start)},
+                    {"duration", round3_fp(c.duration)},
+                    {"label", looks_like_split ? "Cut" : "Trim"}
+                });
+            }
+        }
+
+        if (b.grade != c.grade) {
+            const ColorGrade* bg = b.grade.has_value() ? &(*b.grade) : nullptr;
+            const ColorGrade* ag = c.grade.has_value() ? &(*c.grade) : nullptr;
+            const auto gd = grade_delta_json(bg, ag, nlohmann::json::object());
+            const bool only_look = gd.contains("look") && !gd.contains("exposure") && !gd.contains("contrast") && !gd.contains("saturation");
+            nlohmann::json gop = {
+                {"kind", only_look ? "look" : "grade"},
+                {"clipId", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"name", cname},
+                {"start", round3_fp(c.start)},
+                {"duration", round3_fp(c.duration)},
+                {"label", gd.contains("look") ? gd["look"].get<std::string>() : "Grade"}
+            };
+            if (!gd.empty()) gop["gradeDelta"] = gd;
+            grade_ops.push_back(std::move(gop));
+        }
+
+        if (b.transition_in != c.transition_in) {
+            const std::string tk = c.transition_in.has_value() ? transition_kind_str(c.transition_in->kind) : "none";
+            trans_ops.push_back({
+                {"kind", "transition"},
+                {"clipId", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"name", cname},
+                {"start", round3_fp(c.start)},
+                {"toTime", round3_fp(c.start)},
+                {"duration", c.transition_in.has_value() ? round3_fp(c.transition_in->duration) : 0.0},
+                {"transitionKind", tk},
+                {"label", tk}
+            });
+        }
+
+        if (std::abs(b.fade_in - c.fade_in) > 1e-4) {
+            audio_ops.push_back({
+                {"kind", "fade_in"},
+                {"clipId", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"start", round3_fp(c.start)},
+                {"duration", round3_fp(c.duration)},
+                {"fadeSec", round3_fp(c.fade_in)},
+                {"label", "Fade in"}
+            });
+        }
+        if (std::abs(b.fade_out - c.fade_out) > 1e-4) {
+            audio_ops.push_back({
+                {"kind", "fade_out"},
+                {"clipId", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"start", round3_fp(c.start)},
+                {"duration", round3_fp(c.duration)},
+                {"fadeSec", round3_fp(c.fade_out)},
+                {"label", "Fade out"}
+            });
+        }
+        if (std::abs(b.gain_db - c.gain_db) > 0.05) {
+            audio_ops.push_back({
+                {"kind", "gain"},
+                {"clipId", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"start", round3_fp(c.start)},
+                {"duration", round3_fp(c.duration)},
+                {"gainDb", round3_fp(c.gain_db)},
+                {"label", fmt_num(c.gain_db) + " dB"}
+            });
+        }
+        if (c.kind == ClipKind::Text && b.text.text != c.text.text) {
+            edit_ops.push_back({
+                {"kind", "type"},
+                {"clipId", c.id},
+                {"trackID", c.track_id},
+                {"trackName", tname},
+                {"start", round3_fp(c.start)},
+                {"toTime", round3_fp(c.start)},
+                {"duration", round3_fp(c.duration)},
+                {"typedText", c.text.text},
+                {"label", utf8_truncate(c.text.text, 20)}
+            });
+        }
+    }
+
+    nlohmann::json plan_ops = nlohmann::json::array();
+    auto append_all = [&](const nlohmann::json& src) {
+        for (const auto& item : src) plan_ops.push_back(item);
+    };
+    append_all(remove_ops);
+    append_all(place_ops);
+    append_all(edit_ops);
+    append_all(grade_ops);
+    append_all(trans_ops);
+    append_all(audio_ops);
+
+    return {
+        {"planOps", std::move(plan_ops)},
+        {"ghostClips", std::move(ghost_clips)}
     };
 }
 

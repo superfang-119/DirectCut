@@ -109,6 +109,12 @@ export interface AutoEditResponse {
   ok: boolean
   error?: string
   roomJson?: string
+  baseRoomJson?: string
+  finalRoomJson?: string
+  showOps?: MagicShowOp[]
+  ghostClips?: MagicGhostClip[]
+  summary?: string
+  showPlan?: MagicShowPlan
 }
 
 export interface MediaSearchResponse {
@@ -204,15 +210,135 @@ export interface WaveformResult {
 
 export type SwarmZone = 'media' | 'preview' | 'inspector' | 'timeline' | 'topbar'
 
+export type SwarmPhase = 'start' | 'thinking' | 'acting' | 'done' | 'error'
+
+export type SwarmActionKind =
+  | 'place'
+  | 'trim_head'
+  | 'trim_tail'
+  | 'move'
+  | 'blade'
+  | 'remove'
+  | 'grade'
+  | 'look'
+  | 'transition'
+  | 'fade_in'
+  | 'fade_out'
+  | 'gain'
+  | 'type'
+  | 'analyze'
+  | 'inspect'
+  | 'sequence'
+  | 'other'
+
+export interface SwarmGradeDelta {
+  look?: string
+  exposure?: number
+  contrast?: number
+  saturation?: number
+}
+
 export interface SwarmEvent {
   id: string
   timestamp: number
   agent: string
+  color?: string
   tool: string
   zone: SwarmZone
   icon: string
   label: string
+  activityText?: string
   draft?: boolean
+  phase?: SwarmPhase
+  actionKind?: SwarmActionKind
+  targetClipIds?: string[]
+  targetAssetId?: string
+  targetTrack?: string
+  fromTime?: number
+  toTime?: number
+  duration?: number
+  transitionKind?: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  gradeDelta?: SwarmGradeDelta
+  typedText?: string
+  gainDb?: number
+  fadeSec?: number
+}
+
+export interface MagicGhostClip {
+  id: string
+  trackID: string
+  trackName?: string
+  kind: 'video' | 'audio' | 'image' | 'solid' | 'text'
+  start: number
+  duration: number
+  linkID?: string
+  assetID?: string
+  name?: string
+}
+
+export interface MagicShowOp {
+  id?: string
+  kind: SwarmActionKind
+  clipId?: string
+  targetClipIds?: string[]
+  assetId?: string
+  trackID?: string
+  trackName?: string
+  clipKind?: 'video' | 'audio' | 'image' | 'solid' | 'text'
+  name?: string
+  linkID?: string
+  fromTime?: number
+  toTime?: number
+  start?: number
+  duration?: number
+  sourceStart?: number
+  transitionKind?: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  gradeDelta?: SwarmGradeDelta
+  typedText?: string
+  gainDb?: number
+  fadeSec?: number
+  label?: string
+}
+
+export interface MagicShowPlan {
+  id: string
+  agent: string
+  color: string
+  summary: string
+  detail?: string
+  baseRoomJson: string
+  finalRoomJson: string
+  ops: MagicShowOp[]
+  ghostClips: MagicGhostClip[]
+  source?: 'magic' | 'auto_edit' | 'draft' | 'mcp'
+}
+
+export type MagicStageState =
+  | 'idle'
+  | 'looking'
+  | 'analyzing'
+  | 'thinking'
+  | 'editing'
+  | 'done'
+  | 'aborted'
+
+export interface MagicStageNote {
+  agent: string
+  text: string
+  detail: string
+  changed: boolean
+}
+
+export interface MagicStageEvent {
+  state: MagicStageState
+  worker: string
+  color: string
+  activity?: string
+  focusAssetId?: string
+  progress?: { done: number; total: number }
+  ghostClips?: MagicGhostClip[]
+  showPlan?: MagicShowPlan
+  note?: MagicStageNote
 }
 
 export type MagicProviderKind = 'auto' | 'fastpath' | 'ollama' | 'lmstudio' | 'openai'
@@ -271,6 +397,10 @@ export interface MagicDraftDiff {
   added: Array<Record<string, unknown>>
   modified: Array<Record<string, unknown>>
   removed: Array<Record<string, unknown>>
+  planOps?: MagicShowOp[]
+  ghostClips?: MagicGhostClip[]
+  baseRoomJson?: string
+  finalRoomJson?: string
   summary?: string
   [key: string]: unknown
 }
@@ -289,8 +419,10 @@ export interface MagicRunResult {
   reply: string
   needsConfig?: boolean
   appliedImmediately?: boolean
+  aborted?: boolean
   draftToken?: string
   diff?: MagicDraftDiff
+  showPlan?: MagicShowPlan
   stepOutputs?: MagicStepOutput[]
   resolvedMentions?: Record<string, unknown>
 }
@@ -386,6 +518,7 @@ export interface OpenEditroomBridge {
   onMcpUiPatched: (cb: (patch: Record<string, unknown>) => void) => () => void
   onMcpProjectMeta: (cb: (meta: { title: string; filePath: string }) => void) => () => void
   onSwarmEvent: (cb: (ev: SwarmEvent) => void) => () => void
+  onMagicStage: (cb: (ev: MagicStageEvent) => void) => () => void
 
   getMagicConfig: () => Promise<MagicConfig>
   setMagicConfig: (patch: Partial<MagicConfig>) => Promise<MagicConfig>
@@ -398,7 +531,8 @@ export interface OpenEditroomBridge {
     selectedClipId?: string
     previewInDraft?: boolean
   }) => Promise<MagicRunResult>
-  commitMagicDraft: (token: string) => Promise<{ ok: boolean; roomJson?: string }>
+  abortMagic: () => Promise<{ ok: boolean; aborted: boolean }>
+  commitMagicDraft: (token: string) => Promise<{ ok: boolean; roomJson?: string; showPlan?: MagicShowPlan }>
   discardMagicDraft: (token: string) => Promise<boolean>
 }
 

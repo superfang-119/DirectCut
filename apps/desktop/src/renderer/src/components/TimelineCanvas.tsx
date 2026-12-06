@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { projectDuration, type Clip, type MediaAsset, type Project } from '../types/project'
+import type { MagicMarks, TimelineCanvasHandle, TimelineClipSpec } from '../types/magicAnim'
 
 interface TimelineCanvasProps {
   project: Project
@@ -17,6 +18,8 @@ interface TimelineCanvasProps {
   fitSignal: number
   draggingAssetRef: React.MutableRefObject<MediaAsset | null>
   playheadRef: React.MutableRefObject<number>
+  magicMarks?: MagicMarks | null
+  magicMarksRef?: React.MutableRefObject<MagicMarks | null>
   onSeek: (timeSec: number, scrubAudio?: boolean) => void
   onSelectionChange: (ids: Set<string>, primaryId: string | null) => void
   onSplitAt: (timeSec: number, clipId?: string) => void
@@ -72,7 +75,7 @@ interface DropGhost {
   trackId: string
 }
 
-export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
+export const TimelineCanvas = forwardRef<TimelineCanvasHandle, TimelineCanvasProps>(({
   project,
   thumbs,
   waveforms,
@@ -88,6 +91,8 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   fitSignal,
   draggingAssetRef,
   playheadRef,
+  magicMarks,
+  magicMarksRef,
   onSeek,
   onSelectionChange,
   onSplitAt,
@@ -97,12 +102,22 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   onDropAssetAt,
   onCommitEdit,
   onClipContextMenu
-}) => {
+}, ref) => {
   const wrapRef = useRef<HTMLDivElement>(null)
   const staticCanvasRef = useRef<HTMLCanvasElement>(null)
   const dynamicCanvasRef = useRef<HTMLCanvasElement>(null)
 
   const [scrollX, setScrollX] = useState(0)
+  const scrollXRef = useRef(0)
+  scrollXRef.current = scrollX
+  const ppsRef = useRef(pps)
+  ppsRef.current = pps
+  const projectRef = useRef(project)
+  projectRef.current = project
+  const fitAnimBaseRef = useRef<{ pps: number; scrollX: number } | null>(null)
+  const magicMarksPropRef = useRef<MagicMarks | null>(magicMarks ?? null)
+  magicMarksPropRef.current = magicMarks ?? null
+
   const [imgVersion, setImgVersion] = useState(0)
   const [hoverClipId, setHoverClipId] = useState<string | null>(null)
   const skimXRef = useRef<number | null>(null)
@@ -123,6 +138,76 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
   const timeToX = (t: number): number => t * pps - scrollX
   const xToTime = (x: number): number => Math.max(0, (x + scrollX) / pps)
+
+  // Expose exact screen-coordinate geometry handle for MagicThinkingOverlay & MagicShowOverlay.
+  useImperativeHandle(
+    ref,
+    () => ({
+      getClipScreenRect: (clipIdOrSpec: string | TimelineClipSpec, projectOverride?: Project): DOMRect | null => {
+        const wrap = wrapRef.current
+        if (!wrap) return null
+        const wrapRect = wrap.getBoundingClientRect()
+        if (wrapRect.width < 4 || wrapRect.height < 4) return null
+        const p = projectOverride ?? projectRef.current
+        const tracks = [...[...p.videoTracks].reverse(), ...p.audioTracks]
+        let spec: TimelineClipSpec | null = null
+        if (typeof clipIdOrSpec === 'string') {
+          const c = p.clips.find((cl) => cl.id === clipIdOrSpec)
+          if (!c) return null
+          spec = { trackID: c.trackID, start: c.start, duration: c.duration }
+        } else {
+          spec = clipIdOrSpec
+        }
+        let rowIdx = tracks.findIndex((t) => t.id === spec.trackID)
+        if (rowIdx < 0) {
+          rowIdx = Math.max(0, p.videoTracks.length - 1)
+        }
+        const curPps = ppsRef.current
+        const curScroll = scrollXRef.current
+        const localX = spec.start * curPps - curScroll
+        const localW = Math.max(10, spec.duration * curPps)
+        const localY = RULER_H + rowIdx * ROW_H + 5
+        const localH = ROW_H - 10
+        const sx = wrapRect.left + localX
+        const sy = wrapRect.top + localY
+        return new DOMRect(sx, sy, localW, localH)
+      },
+      getTimeScreenX: (timeSec: number): number | null => {
+        const wrap = wrapRef.current
+        if (!wrap) return null
+        const wrapRect = wrap.getBoundingClientRect()
+        return wrapRect.left + (timeSec * ppsRef.current - scrollXRef.current)
+      },
+      getTimelineBodyRect: (): DOMRect | null => {
+        const wrap = wrapRef.current
+        if (!wrap) return null
+        return wrap.getBoundingClientRect()
+      },
+      resetFitAnimationBase: (): void => {
+        fitAnimBaseRef.current = null
+      },
+      fitTimelineAnimated: (targetDuration: number, progress: number): void => {
+        const wrap = wrapRef.current
+        if (!wrap) return
+        if (!fitAnimBaseRef.current) {
+          fitAnimBaseRef.current = { pps: ppsRef.current, scrollX: scrollXRef.current }
+        }
+        const w = Math.max(240, wrap.clientWidth - 40)
+        const dur = Math.max(1.0, targetDuration)
+        const targetPps = Math.max(12, Math.min(320, w / dur))
+        const u = Math.max(0, Math.min(1, progress))
+        const base = fitAnimBaseRef.current
+        const nextPps = base.pps + (targetPps - base.pps) * u
+        const nextScroll = base.scrollX * (1 - u)
+        onPpsChange(Math.round(nextPps * 10) / 10)
+        setScrollX(Math.max(0, nextScroll))
+        if (u >= 0.999) {
+          fitAnimBaseRef.current = null
+        }
+      }
+    }),
+    [onPpsChange]
+  )
 
   // Maintain HTMLImageElement cache for filmstrip thumbnails.
   useEffect(() => {
@@ -659,6 +744,146 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             ctx.stroke()
           }
 
+          // MagicShow / Performer live timeline marks (white focus outline, glowing trim edges, gain level, fade handles, snaps & razor cuts)
+          const marks = magicMarksRef?.current ?? magicMarksPropRef.current
+          if (marks) {
+            const isLight = themeKey === 'light'
+            const markColor = isLight ? '#18181b' : '#ffffff'
+            const glowColor = isLight ? 'rgba(255, 74, 28, 0.85)' : 'rgba(255, 255, 255, 0.92)'
+
+            for (const c of project.clips) {
+              const row = trackIndexById.get(c.trackID)
+              if (row === undefined) continue
+              const isSelectedMark = marks.selected.has(c.id)
+              const isLeftMark = marks.left.has(c.id)
+              const isRightMark = marks.right.has(c.id)
+              const gainVal = marks.gain.get(c.id)
+              const isFadeInMark = marks.fadeIn.has(c.id)
+              const isFadeOutMark = marks.fadeOut.has(c.id)
+              if (!isSelectedMark && !isLeftMark && !isRightMark && gainVal === undefined && !isFadeInMark && !isFadeOutMark) {
+                continue
+              }
+              const cx = timeToX(c.start)
+              const cw = Math.max(8, c.duration * pps)
+              if (cx + cw < -4 || cx > w + 4) continue
+              const cy = RULER_H + row * ROW_H + 5
+              const ch = ROW_H - 10
+
+              ctx.save()
+              if (isSelectedMark) {
+                ctx.strokeStyle = markColor
+                ctx.lineWidth = 2
+                ctx.shadowColor = glowColor
+                ctx.shadowBlur = 8
+                ctx.beginPath()
+                ctx.roundRect(cx + 0.5, cy + 0.5, cw - 1, ch - 1, 6)
+                ctx.stroke()
+              }
+              if (isLeftMark) {
+                ctx.strokeStyle = glowColor
+                ctx.lineWidth = 3
+                ctx.shadowColor = glowColor
+                ctx.shadowBlur = 10
+                ctx.beginPath()
+                ctx.moveTo(cx + 1, cy + 2)
+                ctx.lineTo(cx + 1, cy + ch - 2)
+                ctx.stroke()
+              }
+              if (isRightMark) {
+                ctx.strokeStyle = glowColor
+                ctx.lineWidth = 3
+                ctx.shadowColor = glowColor
+                ctx.shadowBlur = 10
+                ctx.beginPath()
+                ctx.moveTo(cx + cw - 1, cy + 2)
+                ctx.lineTo(cx + cw - 1, cy + ch - 2)
+                ctx.stroke()
+              }
+              if (gainVal !== undefined) {
+                const norm = Math.max(0.08, Math.min(0.92, (gainVal + 36) / 48))
+                const gy = cy + ch * (1 - norm)
+                ctx.strokeStyle = '#ffffff'
+                ctx.lineWidth = 2
+                ctx.shadowColor = accent
+                ctx.shadowBlur = 6
+                ctx.beginPath()
+                ctx.moveTo(cx + 4, gy)
+                ctx.lineTo(cx + cw - 4, gy)
+                ctx.stroke()
+              }
+              if (isFadeInMark) {
+                const fx = cx + Math.min(cw - 8, Math.max(4, c.fadeIn * pps)) + 4
+                ctx.strokeStyle = glowColor
+                ctx.lineWidth = 1.6
+                ctx.beginPath()
+                ctx.moveTo(cx, cy + ch)
+                ctx.lineTo(fx, cy + 6)
+                ctx.stroke()
+                ctx.fillStyle = '#ffffff'
+                ctx.beginPath()
+                ctx.arc(fx, cy + 6, 4.5, 0, Math.PI * 2)
+                ctx.fill()
+              }
+              if (isFadeOutMark) {
+                const fx = cx + cw - Math.min(cw - 8, Math.max(4, c.fadeOut * pps)) - 4
+                ctx.strokeStyle = glowColor
+                ctx.lineWidth = 1.6
+                ctx.beginPath()
+                ctx.moveTo(fx, cy + 6)
+                ctx.lineTo(cx + cw, cy + ch)
+                ctx.stroke()
+                ctx.fillStyle = '#ffffff'
+                ctx.beginPath()
+                ctx.arc(fx, cy + 6, 4.5, 0, Math.PI * 2)
+                ctx.fill()
+              }
+              ctx.restore()
+            }
+
+            // Magic snap vertical lines with 6px (r=3) end dots
+            for (const snapT of marks.snaps) {
+              const sx = Math.round(timeToX(snapT)) + 0.5
+              if (sx < -4 || sx > w + 4) continue
+              ctx.save()
+              ctx.strokeStyle = isLight ? 'rgba(24,24,27,0.82)' : 'rgba(255,255,255,0.9)'
+              ctx.lineWidth = 1.2
+              ctx.beginPath()
+              ctx.moveTo(sx, RULER_H)
+              ctx.lineTo(sx, h)
+              ctx.stroke()
+              ctx.fillStyle = isLight ? '#18181b' : '#ffffff'
+              ctx.beginPath()
+              ctx.arc(sx, RULER_H + 3, 3, 0, Math.PI * 2)
+              ctx.arc(sx, h - 4, 3, 0, Math.PI * 2)
+              ctx.fill()
+              ctx.restore()
+            }
+
+            // Magic 1.5px pure white razor cut lines
+            for (const cutT of marks.cuts) {
+              const cx = Math.round(timeToX(cutT)) + 0.5
+              if (cx < -4 || cx > w + 4) continue
+              ctx.save()
+              if (isLight) {
+                ctx.strokeStyle = 'rgba(0,0,0,0.45)'
+                ctx.lineWidth = 3.2
+                ctx.beginPath()
+                ctx.moveTo(cx, RULER_H)
+                ctx.lineTo(cx, h)
+                ctx.stroke()
+              }
+              ctx.strokeStyle = '#ffffff'
+              ctx.lineWidth = 1.5
+              ctx.shadowColor = 'rgba(255,255,255,0.95)'
+              ctx.shadowBlur = 6
+              ctx.beginPath()
+              ctx.moveTo(cx, RULER_H)
+              ctx.lineTo(cx, h)
+              ctx.stroke()
+              ctx.restore()
+            }
+          }
+
           // Playhead flag + 1.25px line
           const px = Math.round(timeToX(playheadRef.current)) + 0.5
           if (px >= -12 && px <= w + 12) {
@@ -685,7 +910,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     }
     raf = requestAnimationFrame(renderDynamic)
     return () => cancelAnimationFrame(raf)
-  }, [playheadRef, pps, scrollX, tool, project])
+  }, [playheadRef, pps, scrollX, tool, project, themeKey, magicMarksRef])
 
   const handleMouseDown = (e: React.MouseEvent): void => {
     if (e.button !== 0) return
@@ -1086,4 +1311,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       <canvas ref={dynamicCanvasRef} style={{ pointerEvents: 'none' }} />
     </div>
   )
-}
+})
+
+TimelineCanvas.displayName = 'TimelineCanvas'

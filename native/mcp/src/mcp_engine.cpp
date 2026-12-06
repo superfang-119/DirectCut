@@ -2,6 +2,7 @@
 #include "openeditroom/audio_mastering.hpp"
 #include "openeditroom/color_grade.hpp"
 #include "openeditroom/fcpxml_exporter.hpp"
+#include "openeditroom/magic_fastpath.hpp"
 #include "openeditroom/mcp_engine.hpp"
 #include "openeditroom/project_health.hpp"
 #include "openeditroom/room_io.hpp"
@@ -246,6 +247,13 @@ bool McpEngine::has_draft(const std::string& token) const {
     return drafts_.count(token) > 0;
 }
 
+std::optional<Project> McpEngine::snapshot_draft_project(const std::string& token) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = drafts_.find(token);
+    if (it == drafts_.end()) return std::nullopt;
+    return it->second.model.project();
+}
+
 nlohmann::json McpEngine::compute_draft_diff(const std::string& token) const {
     std::lock_guard<std::mutex> lk(mu_);
     return compute_draft_diff_locked(token);
@@ -298,6 +306,14 @@ nlohmann::json McpEngine::compute_draft_diff_locked(const std::string& token) co
         }
     }
 
+    const auto show_diff = build_magic_show_diff(base, cur);
+    SavedDocument base_doc;
+    base_doc.version = 1;
+    base_doc.project = base;
+    SavedDocument cur_doc;
+    cur_doc.version = 1;
+    cur_doc.project = cur;
+
     return {
         {"ok", true},
         {"token", token},
@@ -305,7 +321,11 @@ nlohmann::json McpEngine::compute_draft_diff_locked(const std::string& token) co
         {"lastTool", it->second.last_tool},
         {"removed", removed},
         {"added", added},
-        {"modified", modified}
+        {"modified", modified},
+        {"planOps", show_diff["planOps"]},
+        {"ghostClips", show_diff["ghostClips"]},
+        {"baseRoomJson", serialize_room(base_doc)},
+        {"finalRoomJson", serialize_room(cur_doc)}
     };
 }
 

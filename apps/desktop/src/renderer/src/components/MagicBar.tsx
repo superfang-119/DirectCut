@@ -7,6 +7,14 @@ import type {
 } from '../../../preload/index.d'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import {
+  agentColor,
+  parseProjectSafe,
+  synthesizeShowPlanFromProjects,
+  type MagicNotePayload,
+  type MagicShowPlan,
+  type MagicStageEvent
+} from '../types/magicAnim'
 import type { MagicHistoryEntry, Project } from '../types/project'
 import { SparkIcon } from './Icons'
 
@@ -27,6 +35,9 @@ interface MagicBarProps {
   onClose: () => void
   onRecordHistory: (entry: MagicHistoryEntry) => void
   onToast: (msg: string) => void
+  onMagicStageChange?: (ev: MagicStageEvent) => void
+  onStartShowPlan?: (plan: MagicShowPlan) => void
+  onMagicNote?: (note: MagicNotePayload) => void
 }
 
 function extractAtQuery(text: string, caret: number): { start: number; query: string } | null {
@@ -58,7 +69,10 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   onSwarmEnabledChange,
   onClose,
   onRecordHistory,
-  onToast
+  onToast,
+  onMagicStageChange,
+  onStartShowPlan,
+  onMagicNote
 }) => {
   const ex = getExtraTranslations(language)
   const [prompt, setPrompt] = useState('')
@@ -211,8 +225,15 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         await window.openEditroom?.discardMagicDraft?.(activeDraftRef.current)
         activeDraftRef.current = ''
       }
+      const baseProjSnapshot = project
       setBusy(true)
       setMentionState(null)
+      onMagicStageChange?.({
+        state: 'thinking',
+        worker: 'Magic AI',
+        color: agentColor('Magic AI'),
+        activity: text.slice(0, 48)
+      })
       try {
         const res = await window.openEditroom?.runMagic?.({
           prompt: text,
@@ -220,34 +241,99 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           selectedClipId: selectedClipId || undefined,
           previewInDraft: config.previewInDraft
         })
-        if (!res) return
+        if (!res) {
+          onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+          return
+        }
+        if (res.aborted) {
+          onMagicStageChange?.({ state: 'aborted', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+          return
+        }
         setResult(res)
         if (res.draftToken) {
           activeDraftRef.current = res.draftToken
+          if (res.diff?.ghostClips && res.diff.ghostClips.length > 0) {
+            onMagicStageChange?.({
+              state: 'thinking',
+              worker: 'Magic AI',
+              color: agentColor('Magic AI'),
+              activity: ex.magicDraftReview,
+              ghostClips: res.diff.ghostClips
+            })
+          } else {
+            onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+          }
         }
         if (res.needsConfig) {
           setShowSettings(true)
+          onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
         }
         if (res.ok && res.appliedImmediately) {
+          const summary = res.reply.split('\n')[0].slice(0, 120)
           onRecordHistory({
             id: crypto.randomUUID(),
             time: Date.now(),
             prompt: text,
             mode: res.mode,
-            summary: res.reply.split('\n')[0].slice(0, 120)
+            summary
           })
-          onToast(`Magic AI: ${res.reply.split('\n')[0].slice(0, 60)}`)
+          if (res.showPlan && res.showPlan.ops && res.showPlan.ops.length > 0) {
+            onStartShowPlan?.(res.showPlan)
+          } else if (res.diff?.finalRoomJson) {
+            const finalProj = parseProjectSafe(res.diff.finalRoomJson)
+            if (finalProj) {
+              const synth = synthesizeShowPlanFromProjects(baseProjSnapshot, finalProj, {
+                worker: 'Magic AI',
+                color: agentColor('Magic AI'),
+                summary,
+                detail: res.reply
+              })
+              if (res.diff.planOps && res.diff.planOps.length > 0) {
+                synth.ops = res.diff.planOps
+              }
+              if (res.diff.ghostClips && res.diff.ghostClips.length > 0) {
+                synth.ghostClips = res.diff.ghostClips
+              }
+              onStartShowPlan?.(synth)
+            } else {
+              onMagicStageChange?.({ state: 'done', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+              onMagicNote?.({ agent: 'Magic AI', text: summary, detail: res.reply, changed: true, color: agentColor('Magic AI') })
+            }
+          } else {
+            onMagicStageChange?.({ state: 'done', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+            onMagicNote?.({ agent: 'Magic AI', text: summary, detail: res.reply, changed: true, color: agentColor('Magic AI') })
+          }
+          onToast(`Magic AI: ${summary.slice(0, 60)}`)
+        } else if (!res.ok && !res.draftToken) {
+          onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
         }
+      } catch {
+        onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
       } finally {
         setBusy(false)
       }
     },
-    [busy, config.previewInDraft, onRecordHistory, onToast, playheadRef, selectedClipId]
+    [
+      busy,
+      config.previewInDraft,
+      ex.magicDraftReview,
+      onMagicNote,
+      onMagicStageChange,
+      onRecordHistory,
+      onStartShowPlan,
+      onToast,
+      playheadRef,
+      project,
+      selectedClipId
+    ]
   )
 
   const handleApplyDraft = useCallback(async () => {
     const token = result?.draftToken
     if (!token) return
+    const baseProjSnapshot = project
+    const draftDiff = result?.diff
+    const summaryText = result.reply.split('\n')[0].slice(0, 120)
     const res = await window.openEditroom?.commitMagicDraft?.(token)
     activeDraftRef.current = ''
     if (res?.ok) {
@@ -256,15 +342,47 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         time: Date.now(),
         prompt: prompt.trim() || result.route || 'Magic Edit',
         mode: result.mode,
-        summary: result.reply.split('\n')[0].slice(0, 120)
+        summary: summaryText
       })
       setResult(null)
       setPrompt('')
+      onClose()
+      if (res.showPlan && res.showPlan.ops && res.showPlan.ops.length > 0) {
+        onStartShowPlan?.(res.showPlan)
+      } else {
+        const finalJson = res.roomJson || draftDiff?.finalRoomJson
+        const finalProj = parseProjectSafe(finalJson)
+        if (finalProj) {
+          const synth = synthesizeShowPlanFromProjects(baseProjSnapshot, finalProj, {
+            worker: 'Magic AI',
+            color: agentColor('Magic AI'),
+            summary: summaryText,
+            detail: result.reply
+          })
+          if (draftDiff?.planOps && draftDiff.planOps.length > 0) {
+            synth.ops = draftDiff.planOps
+          }
+          if (draftDiff?.ghostClips && draftDiff.ghostClips.length > 0) {
+            synth.ghostClips = draftDiff.ghostClips
+          }
+          onStartShowPlan?.(synth)
+        } else {
+          onMagicStageChange?.({ state: 'done', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+          onMagicNote?.({
+            agent: 'Magic AI',
+            text: summaryText,
+            detail: result.reply,
+            changed: true,
+            color: agentColor('Magic AI')
+          })
+        }
+      }
       onToast('Magic Draft 已正式写入时间轴（Ctrl+Z 可一步撤销）')
     } else {
+      onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
       onToast('Draft 提交失败或已过期')
     }
-  }, [onRecordHistory, onToast, prompt, result])
+  }, [onClose, onMagicNote, onMagicStageChange, onRecordHistory, onStartShowPlan, onToast, project, prompt, result])
 
   const handleDiscardDraft = useCallback(async () => {
     const token = result?.draftToken
@@ -273,8 +391,9 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       activeDraftRef.current = ''
     }
     setResult(null)
+    onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
     onToast('已丢弃 Magic 沙箱草稿')
-  }, [onToast, result])
+  }, [onMagicStageChange, onToast, result])
 
   if (!open) return null
 
@@ -301,9 +420,9 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             type="button"
             className={`tool-btn ${swarmEnabled ? 'active' : ''}`}
             onClick={() => void handleSaveConfig({ swarmEnabled: !swarmEnabled })}
-            title="Swarm Cursors"
+            title={ex.magicShowToggle}
           >
-            Swarm {swarmEnabled ? 'ON' : 'OFF'}
+            {ex.magicShowToggle} {swarmEnabled ? 'ON' : 'OFF'}
           </button>
           <button
             type="button"

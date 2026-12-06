@@ -3,7 +3,17 @@ import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { getNativeAddon, type NativeMcpDispatchResult } from './nativeBridge'
-import type { SwarmEvent, SwarmZone } from './mcpServer'
+import {
+  normalizeSwarmEvent,
+  resolveAgentColor,
+  type MagicGhostClip,
+  type MagicShowOp,
+  type MagicShowPlan,
+  type MagicStageEvent,
+  type MagicStageState,
+  type SwarmEvent,
+  type SwarmZone
+} from './mcpServer'
 
 export type MagicProviderKind = 'auto' | 'fastpath' | 'ollama' | 'lmstudio' | 'openai'
 
@@ -37,6 +47,10 @@ export interface MagicDraftDiff {
   added: Array<Record<string, unknown>>
   modified: Array<Record<string, unknown>>
   removed: Array<Record<string, unknown>>
+  planOps?: MagicShowOp[]
+  ghostClips?: MagicGhostClip[]
+  baseRoomJson?: string
+  finalRoomJson?: string
   summary?: string
   [key: string]: unknown
 }
@@ -55,8 +69,10 @@ export interface MagicRunResult {
   reply: string
   needsConfig?: boolean
   appliedImmediately?: boolean
+  aborted?: boolean
   draftToken?: string
   diff?: MagicDraftDiff
+  showPlan?: MagicShowPlan
   stepOutputs?: MagicStepOutput[]
   resolvedMentions?: Record<string, unknown>
 }
@@ -67,6 +83,7 @@ export interface MagicDispatchCallbacks {
   onUiStatePatched: (patch: Record<string, unknown>) => void
   onProjectMetaChanged: (title: string, filePath: string) => void
   onSwarmEvent: (ev: SwarmEvent) => void
+  onMagicStage?: (ev: MagicStageEvent) => void
 }
 
 interface FastPathStep {
@@ -186,12 +203,41 @@ function extractMcpToolText(responseJson: string): { ok: boolean; text: string }
   }
 }
 
+let activeRunAbort: AbortController | null = null
+let activeRunDraftToken = ''
+let activeRunWorker = 'Magic AI'
+let activeRunColor = '#F59E0B'
+let activeRunSummary = ''
+let activeRunDetail = ''
+
+export function abortMagic(cb?: MagicDispatchCallbacks): { ok: boolean; aborted: boolean } {
+  let didAbort = false
+  if (activeRunAbort) {
+    activeRunAbort.abort()
+    activeRunAbort = null
+    didAbort = true
+  }
+  if (activeRunDraftToken) {
+    const addon = getNativeAddon()
+    addon?.discardDraft?.(activeRunDraftToken)
+    activeRunDraftToken = ''
+    didAbort = true
+  }
+  cb?.onMagicStage?.({
+    state: 'aborted',
+    worker: activeRunWorker,
+    color: activeRunColor,
+    activity: 'Canceled'
+  })
+  return { ok: true, aborted: didAbort }
+}
+
 function applyNativeSideEffects(
   res: NativeMcpDispatchResult,
   cb: MagicDispatchCallbacks,
   fallbackZone?: string,
   fallbackLabel?: string
-): void {
+): SwarmEvent | null {
   if (res.liveProjectMutated && res.updatedRoomJson) {
     cb.onProjectMutated(res.updatedRoomJson)
   }
@@ -210,21 +256,24 @@ function applyNativeSideEffects(
   }
   if (res.swarmEventJson) {
     try {
-      const sw = JSON.parse(res.swarmEventJson) as Partial<SwarmEvent>
-      cb.onSwarmEvent({
-        id: randomUUID(),
-        timestamp: Date.now(),
-        agent: sw.agent || 'Magic AI',
-        tool: sw.tool || '',
-        zone: (fallbackZone || sw.zone || 'timeline') as SwarmZone,
-        icon: sw.icon || 'edit',
-        label: fallbackLabel || sw.label || sw.tool || 'Edit',
-        draft: Boolean(sw.draft)
-      })
+      const raw = JSON.parse(res.swarmEventJson) as Partial<SwarmEvent>
+      const ev = normalizeSwarmEvent(
+        {
+          ...raw,
+          zone: (fallbackZone || raw.zone || 'timeline') as SwarmZone,
+          label: fallbackLabel || raw.label || raw.tool || 'Edit'
+        },
+        'Magic AI'
+      )
+      if (!ev.draft && ev.tool !== 'draft_session') {
+        cb.onSwarmEvent(ev)
+      }
+      return ev
     } catch {
       // ignore
     }
   }
+  return null
 }
 
 function callNativeMcpTool(
@@ -234,9 +283,9 @@ function callNativeMcpTool(
   cb: MagicDispatchCallbacks,
   fallbackZone?: string,
   fallbackLabel?: string
-): { ok: boolean; text: string } {
+): { ok: boolean; text: string; swarmEvent: SwarmEvent | null } {
   const addon = getNativeAddon()
-  if (!addon?.mcpDispatch) return { ok: false, text: 'Native MCP engine not loaded.' }
+  if (!addon?.mcpDispatch) return { ok: false, text: 'Native MCP engine not loaded.', swarmEvent: null }
   const reqBody = JSON.stringify({
     jsonrpc: '2.0',
     id: Date.now(),
@@ -244,23 +293,25 @@ function callNativeMcpTool(
     params: { name: tool, arguments: args }
   })
   const res = addon.mcpDispatch(reqBody, 'Magic AI', draftToken)
-  applyNativeSideEffects(res, cb, fallbackZone, fallbackLabel)
-  return extractMcpToolText(res.responseJson)
+  const swarmEvent = applyNativeSideEffects(res, cb, fallbackZone, fallbackLabel)
+  return { ...extractMcpToolText(res.responseJson), swarmEvent }
 }
 
 function parseDraftDiff(token: string): MagicDraftDiff {
   const addon = getNativeAddon()
-  if (!addon?.computeDraftDiff || !token) return { added: [], modified: [], removed: [] }
+  if (!addon?.computeDraftDiff || !token) return { added: [], modified: [], removed: [], planOps: [], ghostClips: [] }
   try {
     const parsed = JSON.parse(addon.computeDraftDiff(token)) as Partial<MagicDraftDiff>
     return {
       ...parsed,
       added: Array.isArray(parsed.added) ? parsed.added : [],
       modified: Array.isArray(parsed.modified) ? parsed.modified : [],
-      removed: Array.isArray(parsed.removed) ? parsed.removed : []
+      removed: Array.isArray(parsed.removed) ? parsed.removed : [],
+      planOps: Array.isArray(parsed.planOps) ? parsed.planOps : [],
+      ghostClips: Array.isArray(parsed.ghostClips) ? parsed.ghostClips : []
     }
   } catch {
-    return { added: [], modified: [], removed: [] }
+    return { added: [], modified: [], removed: [], planOps: [], ghostClips: [] }
   }
 }
 
@@ -386,6 +437,39 @@ export async function runMagicPrompt(
   const playhead = Number.isFinite(req.playhead) ? Math.max(0, req.playhead) : 0
   const selectedClipId = req.selectedClipId || ''
 
+  // Cancel any prior in-flight Magic session cleanly.
+  if (activeRunAbort) {
+    activeRunAbort.abort()
+    activeRunAbort = null
+  }
+  if (activeRunDraftToken) {
+    addon.discardDraft?.(activeRunDraftToken)
+    activeRunDraftToken = ''
+  }
+
+  const runAbort = new AbortController()
+  activeRunAbort = runAbort
+  activeRunWorker = 'Magic AI'
+  activeRunColor = resolveAgentColor('Magic AI')
+  activeRunSummary = ''
+  activeRunDetail = ''
+  const startedAt = Date.now()
+
+  const emitStage = (ev: Omit<MagicStageEvent, 'worker' | 'color'> & { worker?: string; color?: string }): void => {
+    cb.onMagicStage?.({
+      ...ev,
+      worker: ev.worker || activeRunWorker,
+      color: ev.color || activeRunColor
+    })
+  }
+
+  const formatElapsed = (): string => {
+    const ms = Math.max(1, Date.now() - startedAt)
+    return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`
+  }
+
+  emitStage({ state: 'looking', activity: 'Looking at project...' })
+
   // Tier 1: Zero-latency C++ deterministic fast-path (< 5ms, 0 LLM tokens)
   let plan: FastPathPlan = { matched: false }
   try {
@@ -395,12 +479,26 @@ export async function runMagicPrompt(
   }
 
   if (plan.matched && Array.isArray(plan.steps) && plan.steps.length > 0) {
-    const shouldDraft = Boolean(plan.mutatesProject && useDraft && addon.openDraft)
-    const draftToken = shouldDraft ? addon.openDraft!() : ''
+    const canSandbox = Boolean(plan.mutatesProject && addon.openDraft && addon.commitDraft)
+    const shouldHoldDraft = Boolean(canSandbox && useDraft)
+    const draftToken = canSandbox ? addon.openDraft!() : ''
+    if (shouldHoldDraft && draftToken) activeRunDraftToken = draftToken
     const stepOutputs: MagicStepOutput[] = []
     let allOk = true
 
-    for (const step of plan.steps) {
+    for (let i = 0; i < plan.steps.length; i++) {
+      if (runAbort.signal.aborted) {
+        if (draftToken) addon.discardDraft?.(draftToken)
+        activeRunDraftToken = ''
+        if (activeRunAbort === runAbort) activeRunAbort = null
+        return { ok: false, aborted: true, mode: 'fastpath', reply: 'Canceled.' }
+      }
+      const step = plan.steps[i]
+      emitStage({
+        state: 'analyzing',
+        activity: step.swarmLabel || step.tool,
+        progress: { done: i, total: plan.steps.length }
+      })
       const out = callNativeMcpTool(
         step.tool,
         step.arguments || {},
@@ -418,10 +516,17 @@ export async function runMagicPrompt(
       if (!out.ok) allOk = false
     }
 
-    if (shouldDraft && draftToken) {
+    if (activeRunAbort === runAbort) activeRunAbort = null
+    const detail = `${formatElapsed()} · Fast-Path`
+    activeRunSummary = plan.summary || 'Fast-Path edit'
+    activeRunDetail = detail
+
+    if (draftToken) {
       const diff = parseDraftDiff(draftToken)
       if (!allOk && !hasDiffChanges(diff)) {
         addon.discardDraft?.(draftToken)
+        activeRunDraftToken = ''
+        emitStage({ state: 'idle' })
         return {
           ok: false,
           mode: 'fastpath',
@@ -431,13 +536,38 @@ export async function runMagicPrompt(
           resolvedMentions: plan.resolvedMentions
         }
       }
+
+      if (shouldHoldDraft) {
+        emitStage({
+          state: 'thinking',
+          activity: plan.summary || 'Plan ready — review draft',
+          ghostClips: diff.ghostClips || []
+        })
+        return {
+          ok: allOk,
+          mode: 'fastpath',
+          route: plan.route,
+          reply: `${plan.summary || '快路径计划已就绪'}（隔离沙箱预览，点击 Apply 正式写入时间轴）`,
+          draftToken,
+          diff,
+          stepOutputs,
+          resolvedMentions: plan.resolvedMentions
+        }
+      }
+
+      // Immediate apply with full MagicShow choreography plan!
+      const committed = commitMagicDraft(draftToken, cb, {
+        summary: plan.summary || 'Applied fast-path edits',
+        detail,
+        source: 'magic'
+      })
       return {
-        ok: allOk,
+        ok: allOk && committed.ok,
         mode: 'fastpath',
         route: plan.route,
-        reply: `${plan.summary || '快路径计划已就绪'}（隔离沙箱预览，点击 Apply 正式写入时间轴）`,
-        draftToken,
-        diff,
+        reply: plan.summary || '已完成快路径操作',
+        appliedImmediately: true,
+        showPlan: committed.showPlan,
         stepOutputs,
         resolvedMentions: plan.resolvedMentions
       }
@@ -447,6 +577,15 @@ export async function runMagicPrompt(
       !plan.mutatesProject && stepOutputs.length === 1 && stepOutputs[0].text.length <= 280
         ? `\n${stepOutputs[0].text}`
         : ''
+    emitStage({
+      state: 'done',
+      note: {
+        agent: 'Magic AI',
+        text: plan.summary || 'Done',
+        detail,
+        changed: Boolean(plan.mutatesProject)
+      }
+    })
     return {
       ok: allOk,
       mode: 'fastpath',
@@ -460,7 +599,13 @@ export async function runMagicPrompt(
 
   // Tier 2: OpenAI-Compatible Function Calling Loop (Ollama / LM Studio / OpenAI / DeepSeek / OpenRouter)
   const endpoint = await resolveLlmEndpoint(cfg)
+  if (runAbort.signal.aborted) {
+    if (activeRunAbort === runAbort) activeRunAbort = null
+    return { ok: false, aborted: true, mode: 'none', reply: 'Canceled.' }
+  }
   if (!endpoint) {
+    if (activeRunAbort === runAbort) activeRunAbort = null
+    emitStage({ state: 'idle' })
     return {
       ok: false,
       mode: 'none',
@@ -469,13 +614,20 @@ export async function runMagicPrompt(
       reply:
         '该复杂编排指令未命中确定性快路径，且未检测到本地 Ollama / LM Studio 或远程 API 配置。\n' +
         '你可以：① 点击右上角「模型设置」一键探测本地 Ollama / LM Studio 或填入 OpenAI-Compatible API；' +
-        '② 直接通过外接 MCP（127.0.0.1:47920/mcp）由 Claude Code / Codex / Antigravity 编排 56 项全能工具；' +
+        '② 直接通过外接 MCP（127.0.0.1:47920/mcp）由 Claude Code / Codex / Antigravity 编排 64 项全能工具；' +
         '③ 使用快捷快路径指令（如「加载示例素材」「一键混剪」「全片电影感」「全部加叠化转场」「开启绿幕抠像」「去黑场」「测响度」）。'
     }
   }
 
+  activeRunWorker = endpoint.model || 'Magic AI'
+  activeRunColor = resolveAgentColor(endpoint.model || 'Magic AI')
+  emitStage({ state: 'thinking', activity: `Thinking with ${endpoint.model}...` })
+
   const tools = buildOpenAiTools()
-  const draftToken = useDraft && addon.openDraft ? addon.openDraft() : ''
+  const canSandbox = Boolean(addon.openDraft && addon.commitDraft)
+  const shouldHoldDraft = Boolean(canSandbox && useDraft)
+  const draftToken = canSandbox ? addon.openDraft!() : ''
+  if (draftToken) activeRunDraftToken = draftToken
   const stepOutputs: MagicStepOutput[] = []
   const workspaceCtx = summarizeWorkspaceForPrompt(playhead, selectedClipId, plan.resolvedMentions || {})
 
@@ -501,28 +653,49 @@ export async function runMagicPrompt(
     { role: 'user', content: prompt }
   ]
 
+  const readTools = new Set(['list_media', 'search_media', 'get_project', 'get_workspace_state'])
+  const analyzeTools = new Set(['analyze_media', 'look_at_media', 'get_transcript', 'transcribe_media', 'note_media'])
+
   let finalReply = ''
   try {
     for (let turn = 0; turn < 8; turn++) {
-      const resp = await fetch(`${endpoint.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${endpoint.apiKey}`
-        },
-        body: JSON.stringify({
-          model: endpoint.model,
-          messages,
-          tools,
-          tool_choice: 'auto',
-          temperature: 0.2
-        }),
-        signal: AbortSignal.timeout(45000)
-      })
+      if (runAbort.signal.aborted) throw new Error('ABORTED')
+
+      const timeoutCtrl = new AbortController()
+      const timeoutId = setTimeout(() => timeoutCtrl.abort(), 45000)
+      const onUserAbort = (): void => timeoutCtrl.abort()
+      runAbort.signal.addEventListener('abort', onUserAbort, { once: true })
+
+      let resp: Response
+      try {
+        resp = await fetch(`${endpoint.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${endpoint.apiKey}`
+          },
+          body: JSON.stringify({
+            model: endpoint.model,
+            messages,
+            tools,
+            tool_choice: 'auto',
+            temperature: 0.2
+          }),
+          signal: timeoutCtrl.signal
+        })
+      } finally {
+        clearTimeout(timeoutId)
+        runAbort.signal.removeEventListener('abort', onUserAbort)
+      }
+
+      if (runAbort.signal.aborted) throw new Error('ABORTED')
 
       if (!resp.ok) {
         const errBody = (await resp.text()).slice(0, 300)
         if (draftToken) addon.discardDraft?.(draftToken)
+        activeRunDraftToken = ''
+        if (activeRunAbort === runAbort) activeRunAbort = null
+        emitStage({ state: 'idle' })
         return {
           ok: false,
           mode: 'llm',
@@ -553,7 +726,9 @@ export async function runMagicPrompt(
         tool_calls: toolCalls
       })
 
-      for (const tc of toolCalls) {
+      for (let ti = 0; ti < toolCalls.length; ti++) {
+        if (runAbort.signal.aborted) throw new Error('ABORTED')
+        const tc = toolCalls[ti]
         let parsedArgs: Record<string, unknown> = {}
         try {
           parsedArgs = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {}
@@ -563,7 +738,7 @@ export async function runMagicPrompt(
         const out = callNativeMcpTool(tc.function.name, parsedArgs, draftToken, cb)
         stepOutputs.push({
           tool: tc.function.name,
-          label: tc.function.name,
+          label: out.swarmEvent?.label || tc.function.name,
           ok: out.ok,
           text: out.text.slice(0, 300)
         })
@@ -573,10 +748,29 @@ export async function runMagicPrompt(
           name: tc.function.name,
           content: out.text.slice(0, 3500)
         })
+
+        let nextState: MagicStageState = 'thinking'
+        if (readTools.has(tc.function.name)) nextState = 'looking'
+        else if (analyzeTools.has(tc.function.name)) nextState = 'analyzing'
+        const interimGhosts = draftToken && nextState === 'thinking' ? parseDraftDiff(draftToken).ghostClips : undefined
+        emitStage({
+          state: nextState,
+          activity: out.swarmEvent?.activityText || out.swarmEvent?.label || tc.function.name,
+          ...(out.swarmEvent?.targetAssetId ? { focusAssetId: out.swarmEvent.targetAssetId } : {}),
+          progress: { done: ti + 1, total: toolCalls.length },
+          ...(interimGhosts && interimGhosts.length > 0 ? { ghostClips: interimGhosts } : {})
+        })
       }
     }
   } catch (err) {
     if (draftToken) addon.discardDraft?.(draftToken)
+    activeRunDraftToken = ''
+    if (activeRunAbort === runAbort) activeRunAbort = null
+    if (runAbort.signal.aborted || (err instanceof Error && err.message === 'ABORTED')) {
+      emitStage({ state: 'aborted', activity: 'Canceled' })
+      return { ok: false, aborted: true, mode: 'llm', reply: 'Canceled.' }
+    }
+    emitStage({ state: 'idle' })
     return {
       ok: false,
       mode: 'llm',
@@ -584,22 +778,58 @@ export async function runMagicPrompt(
     }
   }
 
+  if (activeRunAbort === runAbort) activeRunAbort = null
+  const detail = `${formatElapsed()} · ${endpoint.label}`
+  activeRunSummary = finalReply || `${endpoint.label} completed ${stepOutputs.length} step(s)`
+  activeRunDetail = detail
+
   if (draftToken) {
     const diff = parseDraftDiff(draftToken)
     if (hasDiffChanges(diff)) {
+      if (shouldHoldDraft) {
+        emitStage({
+          state: 'thinking',
+          activity: 'Plan ready — review draft',
+          ghostClips: diff.ghostClips || []
+        })
+        return {
+          ok: true,
+          mode: 'llm',
+          reply: finalReply || `${endpoint.label} 已生成沙箱修改计划（执行 ${stepOutputs.length} 步工具），请审阅 Diff 后点击 Apply 应用。`,
+          draftToken,
+          diff,
+          stepOutputs,
+          resolvedMentions: plan.resolvedMentions
+        }
+      }
+      const committed = commitMagicDraft(draftToken, cb, {
+        summary: activeRunSummary,
+        detail,
+        source: 'magic'
+      })
       return {
-        ok: true,
+        ok: committed.ok,
         mode: 'llm',
-        reply: finalReply || `${endpoint.label} 已生成沙箱修改计划（执行 ${stepOutputs.length} 步工具），请审阅 Diff 后点击 Apply 应用。`,
-        draftToken,
-        diff,
+        reply: finalReply || `${endpoint.label} 已完成执行（${stepOutputs.length} 步工具）。`,
+        appliedImmediately: true,
+        showPlan: committed.showPlan,
         stepOutputs,
         resolvedMentions: plan.resolvedMentions
       }
     }
     addon.discardDraft?.(draftToken)
+    activeRunDraftToken = ''
   }
 
+  emitStage({
+    state: 'done',
+    note: {
+      agent: activeRunWorker,
+      text: finalReply || `${endpoint.label} completed (${stepOutputs.length} steps)`,
+      detail,
+      changed: false
+    }
+  })
   return {
     ok: true,
     mode: 'llm',
@@ -612,29 +842,90 @@ export async function runMagicPrompt(
 
 export function commitMagicDraft(
   token: string,
-  cb: MagicDispatchCallbacks
-): { ok: boolean; roomJson?: string } {
+  cb: MagicDispatchCallbacks,
+  meta?: { summary?: string; detail?: string; source?: MagicShowPlan['source'] }
+): { ok: boolean; roomJson?: string; showPlan?: MagicShowPlan } {
   const addon = getNativeAddon()
   if (!addon?.commitDraft || !token) return { ok: false }
   const res = addon.commitDraft(token)
+  if (activeRunDraftToken === token) activeRunDraftToken = ''
+
+  let showPlan: MagicShowPlan | undefined
   if (res.ok && res.updatedRoomJson) {
-    cb.onProjectMutated(res.updatedRoomJson)
-    cb.onSwarmEvent({
-      id: randomUUID(),
-      timestamp: Date.now(),
-      agent: 'Magic AI',
-      tool: 'commit_draft',
-      zone: 'timeline',
-      icon: 'edit',
-      label: 'Applied Draft',
-      draft: false
-    })
+    const ops = (Array.isArray(res.planOps) ? res.planOps : []) as unknown as MagicShowOp[]
+    const ghosts = (Array.isArray(res.ghostClips) ? res.ghostClips : []) as unknown as MagicGhostClip[]
+    const summary = meta?.summary || activeRunSummary || `Applied ${ops.length || 1} edit(s)`
+    const detail = meta?.detail || activeRunDetail || activeRunWorker
+    let deferredMutationToShow = false
+    if (res.baseRoomJson && res.finalRoomJson && ops.length > 0 && cb.onMagicStage) {
+      showPlan = {
+        id: randomUUID(),
+        agent: activeRunWorker,
+        color: activeRunColor,
+        summary,
+        detail,
+        baseRoomJson: res.baseRoomJson,
+        finalRoomJson: res.finalRoomJson,
+        ops,
+        ghostClips: ghosts,
+        source: meta?.source || 'draft'
+      }
+      deferredMutationToShow = true
+      cb.onMagicStage({
+        state: 'editing',
+        worker: activeRunWorker,
+        color: activeRunColor,
+        activity: 'Applying edits...',
+        ghostClips: ghosts,
+        showPlan,
+        note: {
+          agent: activeRunWorker,
+          text: summary,
+          detail,
+          changed: true
+        }
+      })
+    } else {
+      cb.onMagicStage?.({
+        state: 'done',
+        worker: activeRunWorker,
+        color: activeRunColor,
+        note: {
+          agent: activeRunWorker,
+          text: summary,
+          detail,
+          changed: true
+        }
+      })
+    }
+
+    if (!deferredMutationToShow) {
+      cb.onProjectMutated(res.updatedRoomJson)
+      cb.onSwarmEvent(
+        normalizeSwarmEvent(
+          {
+            agent: activeRunWorker,
+            color: activeRunColor,
+            tool: 'commit_draft',
+            zone: 'timeline',
+            icon: 'edit',
+            label: 'Applied Draft',
+            activityText: summary,
+            phase: 'done',
+            draft: false
+          },
+          'Magic AI'
+        )
+      )
+    }
   }
-  return { ok: res.ok, roomJson: res.updatedRoomJson }
+  return { ok: res.ok, roomJson: res.updatedRoomJson, showPlan }
 }
 
-export function discardMagicDraft(token: string): boolean {
+export function discardMagicDraft(token: string, cb?: MagicDispatchCallbacks): boolean {
   const addon = getNativeAddon()
+  if (activeRunDraftToken === token) activeRunDraftToken = ''
+  cb?.onMagicStage?.({ state: 'idle', worker: activeRunWorker, color: activeRunColor })
   if (!addon?.discardDraft || !token) return false
   return addon.discardDraft(token)
 }

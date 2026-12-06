@@ -73,6 +73,7 @@ public:
     // Draft sandbox lifecycle (?draft=<token>).
     std::string open_draft();
     bool has_draft(const std::string& token) const;
+    std::optional<Project> snapshot_draft_project(const std::string& token) const;
     nlohmann::json compute_draft_diff(const std::string& token) const;
     bool commit_draft(const std::string& token);
     void close_draft(const std::string& token);

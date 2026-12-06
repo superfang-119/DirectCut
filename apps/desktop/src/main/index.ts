@@ -1,4 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen } from 'electron'
+import { randomUUID } from 'crypto'
 import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { extname, join, resolve } from 'path'
 import {
@@ -8,8 +9,18 @@ import {
   locateCliBinary,
   type AgentClientId
 } from './agentConnect'
-import { DesktopMcpServer, type McpServerStatus, type SwarmEvent } from './mcpServer'
 import {
+  DesktopMcpServer,
+  resolveAgentColor,
+  type MagicGhostClip,
+  type MagicShowOp,
+  type MagicShowPlan,
+  type MagicStageEvent,
+  type McpServerStatus,
+  type SwarmEvent
+} from './mcpServer'
+import {
+  abortMagic,
   commitMagicDraft,
   detectLocalModels,
   discardMagicDraft,
@@ -405,7 +416,68 @@ app.whenReady().then(() => {
   ipcMain.handle('ai:auto-edit', () => {
     const addon = getNativeAddon()
     if (!addon) return { ok: false, error: 'Native addon not loaded' }
-    return addon.autoEdit()
+    const worker = 'Auto Edit'
+    const color = resolveAgentColor(worker)
+    const startedAt = Date.now()
+    const sendStage = (ev: MagicStageEvent): void => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:magic-stage', ev)
+      }
+    }
+    sendStage({
+      state: 'analyzing',
+      worker,
+      color,
+      activity: 'Analyzing footage & beats...'
+    })
+    const res = addon.autoEdit()
+    if (!res.ok) {
+      sendStage({ state: 'idle', worker, color })
+      return res
+    }
+    const elapsedMs = Math.max(1, Date.now() - startedAt)
+    const detail = elapsedMs < 1000 ? `${elapsedMs}ms · Beat-Sync AI` : `${(elapsedMs / 1000).toFixed(1)}s · Beat-Sync AI`
+    const ops = (Array.isArray(res.showOps) ? res.showOps : []) as unknown as MagicShowOp[]
+    const ghosts = (Array.isArray(res.ghostClips) ? res.ghostClips : []) as unknown as MagicGhostClip[]
+    const summary = res.summary || `Auto Edit placed ${ghosts.length} clip(s)`
+
+    let showPlan: MagicShowPlan | undefined
+    if (res.baseRoomJson && res.finalRoomJson && ops.length > 0) {
+      showPlan = {
+        id: randomUUID(),
+        agent: worker,
+        color,
+        summary,
+        detail,
+        baseRoomJson: res.baseRoomJson,
+        finalRoomJson: res.finalRoomJson,
+        ops,
+        ghostClips: ghosts,
+        source: 'auto_edit'
+      }
+      sendStage({
+        state: 'editing',
+        worker,
+        color,
+        activity: 'Assembling beat-synced cut...',
+        ghostClips: ghosts,
+        showPlan,
+        note: {
+          agent: worker,
+          text: summary,
+          detail,
+          changed: true
+        }
+      })
+    } else {
+      sendStage({
+        state: 'done',
+        worker,
+        color,
+        note: { agent: worker, text: summary, detail, changed: true }
+      })
+    }
+    return { ...res, showPlan }
   })
 
   ipcMain.handle('ai:search-media', (_ev, shows: string, said: string) => {
@@ -870,6 +942,11 @@ app.whenReady().then(() => {
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.webContents.send('mcp:swarm-event', ev)
       }
+    },
+    onMagicStage: (ev: MagicStageEvent) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('mcp:magic-stage', ev)
+      }
     }
   }
 
@@ -879,8 +956,9 @@ app.whenReady().then(() => {
   ipcMain.handle('settings:set-prefs', (_ev, patch: Partial<AppPrefs>) => saveAppPrefs(patch))
   ipcMain.handle('magic:detect-models', () => detectLocalModels())
   ipcMain.handle('magic:run', (_ev, req: MagicRunRequest) => runMagicPrompt(req, magicCallbacks))
+  ipcMain.handle('magic:abort', () => abortMagic(magicCallbacks))
   ipcMain.handle('magic:commit-draft', (_ev, token: string) => commitMagicDraft(token, magicCallbacks))
-  ipcMain.handle('magic:discard-draft', (_ev, token: string) => discardMagicDraft(token))
+  ipcMain.handle('magic:discard-draft', (_ev, token: string) => discardMagicDraft(token, magicCallbacks))
 
   mainWin = createWindow()
   mainWin.on('closed', () => {
@@ -915,7 +993,8 @@ app.whenReady().then(() => {
     },
     magicCallbacks.onUiStatePatched,
     magicCallbacks.onProjectMetaChanged,
-    magicCallbacks.onSwarmEvent
+    magicCallbacks.onSwarmEvent,
+    magicCallbacks.onMagicStage
   )
   mcpServer.start()
 

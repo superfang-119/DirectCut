@@ -2974,6 +2974,122 @@ void test_v1_2_pro_parity_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_magic_animation_contracts_suite(WgpuCompositor& gpu) {
+    // 1. Agent color mapping (exact brand colors + deterministic FNV-1a fallback)
+    const std::string c_claude = agent_color_hex("Claude Code");
+    const std::string c_codex = agent_color_hex("Codex CLI");
+    const std::string c_gpt = agent_color_hex("ChatGPT");
+    const std::string c_agy = agent_color_hex("Antigravity");
+    const std::string c_custom1 = agent_color_hex("CustomBot");
+    const std::string c_custom2 = agent_color_hex("CustomBot");
+    check("MAGIC_ANIM.agent_colors_and_fnv1a",
+          c_claude == "#D97757" && c_codex == "#10A37F" && c_gpt == "#10A37F" &&
+          c_agy == "#4EA1FF" && c_custom1.size() == 7 && c_custom1[0] == '#' && c_custom1 == c_custom2,
+          "claude=" + c_claude + " codex=" + c_codex + " agy=" + c_agy + " custom=" + c_custom1);
+
+    // 2. describe_swarm_event_for_tool 5-arg diff enrichment (place / trim_head / trim_tail / grade / look / transition / type / audio)
+    Project p0 = Project::make_default();
+    p0.fps = 30.0;
+    MediaAsset a;
+    a.id = "MA-ANIM-1";
+    a.name = "01_coastal_cafe.mp4";
+    a.path = "/tmp/01_coastal_cafe.mp4";
+    a.kind = MediaKind::Video;
+    a.duration = 10.0;
+    a.has_audio = true;
+    p0.assets.push_back(a);
+
+    Project p1 = p0;
+    Clip c1;
+    c1.id = "CLIP-ANIM-1";
+    c1.track_id = p1.video_tracks[0].id;
+    c1.kind = ClipKind::Video;
+    c1.asset_id = a.id;
+    c1.start = 1.5;
+    c1.duration = 4.0;
+    p1.clips.push_back(c1);
+
+    const auto ev_place = describe_swarm_event_for_tool("Claude", "add_clip", {{"asset_id", a.id}}, &p0, &p1);
+
+    Project p2 = p1;
+    p2.clips[0].trim_head_to(2.0);
+    const auto ev_trim_head = describe_swarm_event_for_tool("Claude", "trim_clip", {{"clip_id", c1.id}, {"start", 2.0}}, &p1, &p2);
+
+    Project p3 = p2;
+    ColorGrade g;
+    g.look = "Film print";
+    g.exposure = 0.4;
+    g.contrast = 12.0;
+    p3.clips[0].grade = g;
+    const auto ev_grade = describe_swarm_event_for_tool("Codex", "set_grade", {{"clip_id", c1.id}, {"look", "Film print"}, {"exposure", 0.4}}, &p2, &p3);
+
+    Project p4 = p3;
+    p4.clips[0].transition_in = Transition{TransitionKind::Dissolve, 0.6};
+    const auto ev_trans = describe_swarm_event_for_tool("Antigravity", "set_transition", {{"clip_id", c1.id}, {"kind", "dissolve"}, {"duration", 0.6}}, &p3, &p4);
+
+    check("MAGIC_ANIM.swarm_event_rich_target_fields",
+          ev_place.value("color", "") == "#D97757" &&
+          ev_place.value("actionKind", "") == "place" &&
+          ev_place.contains("targetClipIds") && ev_place["targetClipIds"].size() == 1 &&
+          ev_place["targetClipIds"][0] == "CLIP-ANIM-1" &&
+          ev_place.value("targetAssetId", "") == "MA-ANIM-1" &&
+          ev_place.value("targetTrack", "") == "V1" &&
+          std::abs(ev_place.value("toTime", -1.0) - 1.5) < 1e-3 &&
+          std::abs(ev_place.value("duration", -1.0) - 4.0) < 1e-3 &&
+          !ev_place.value("activityText", "").empty() &&
+          ev_trim_head.value("actionKind", "") == "trim_head" &&
+          std::abs(ev_trim_head.value("fromTime", -1.0) - 1.5) < 1e-3 &&
+          std::abs(ev_trim_head.value("toTime", -1.0) - 2.0) < 1e-3 &&
+          ev_grade.value("actionKind", "") == "grade" &&
+          ev_grade["gradeDelta"].value("look", "") == "Film print" &&
+          std::abs(ev_grade["gradeDelta"].value("exposure", 0.0) - 0.4) < 1e-3 &&
+          ev_trans.value("actionKind", "") == "transition" &&
+          ev_trans.value("transitionKind", "") == "dissolve",
+          ev_place.dump());
+
+    // 3. compute_draft_diff returns planOps + ghostClips + baseRoomJson + finalRoomJson
+    DecoderPool dpool(2);
+    McpEngine eng(dpool, gpu);
+    eng.load_project(p0);
+    const std::string dtok = eng.open_draft();
+    eng.call_tool("add_clip", {{"asset_id", a.id}, {"start", 0.0}, {"duration", 2.0}, {"track", "V1"}}, "Magic AI", dtok);
+    eng.call_tool("add_clip", {{"asset_id", a.id}, {"start", 2.0}, {"duration", 2.0}, {"track", "V1"}}, "Magic AI", dtok);
+    eng.call_tool("add_title", {{"text", "Hello Magic"}, {"start", 0.5}, {"duration", 2.0}}, "Magic AI", dtok);
+    const auto dsnap = eng.snapshot_draft_project(dtok);
+    std::string second_vid_id;
+    if (dsnap.has_value()) {
+        for (const auto& c : dsnap->clips) {
+            if (c.kind == ClipKind::Video && c.start >= 1.9) { second_vid_id = c.id; break; }
+        }
+    }
+    if (!second_vid_id.empty()) {
+        eng.call_tool("set_grade", {{"clip_ids", {second_vid_id}}, {"look", "Warm film"}, {"saturation", 14.0}}, "Magic AI", dtok);
+        eng.call_tool("set_transition", {{"clip_id", second_vid_id}, {"kind", "wipe"}, {"duration", 0.5}}, "Magic AI", dtok);
+    }
+    const auto diff = eng.compute_draft_diff(dtok);
+    bool has_place = false, has_type = false, has_grade = false, has_trans = false;
+    if (diff.contains("planOps") && diff["planOps"].is_array()) {
+        for (const auto& op : diff["planOps"]) {
+            const std::string k = op.value("kind", "");
+            if (k == "place") has_place = true;
+            if (k == "type" && op.value("typedText", "") == "Hello Magic") has_type = true;
+            if ((k == "grade" || k == "look") && op.contains("gradeDelta")) has_grade = true;
+            if (k == "transition" && op.value("transitionKind", "") == "wipe") has_trans = true;
+        }
+    }
+    bool ghost_ok = diff.contains("ghostClips") && diff["ghostClips"].is_array() && diff["ghostClips"].size() >= 2;
+    if (ghost_ok) {
+        const auto& g0 = diff["ghostClips"][0];
+        ghost_ok = g0.contains("id") && g0.contains("trackID") && g0.contains("kind") &&
+                   g0.contains("start") && g0.contains("duration");
+    }
+    check("MAGIC_ANIM.draft_diff_plan_ops_and_ghost_clips",
+          diff.value("ok", false) && has_place && has_type && has_grade && has_trans &&
+          ghost_ok && !diff.value("baseRoomJson", "").empty() && !diff.value("finalRoomJson", "").empty(),
+          "ops=" + std::to_string(diff["planOps"].size()) + " ghosts=" + std::to_string(diff["ghostClips"].size()));
+    eng.close_draft(dtok);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
     std::cout << "=== OpenEditroom v1.1.0 Format & Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
@@ -3490,6 +3606,7 @@ int main(int argc, char** argv) {
         test_phase5_v1_contracts_and_invariants(gpu);
         test_v1_1_beyond_editroom_suite(gpu);
         test_v1_2_pro_parity_suite(gpu);
+        test_magic_animation_contracts_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {

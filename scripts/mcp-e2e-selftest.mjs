@@ -647,7 +647,7 @@ async function runSuite(endpoint) {
       `seq=${seenLangs.join(',')} stable=${wsLangStable?.ui?.language}/${wsLangStable?.ui?.modal}`
     )
 
-    // 9. Draft Sandbox Lifecycle & Export Guard
+    // 9. Draft Sandbox Lifecycle, Magic Animation planOps/ghostClips & Export Guard
     const liveClipsBeforeDraft = (await callTool('get_project', {})).parsed?.clips?.length || 0
     const dOpen = await callTool('draft_session', { action: 'open' })
     const dTok = dOpen.parsed?.token || ''
@@ -662,6 +662,34 @@ async function runSuite(endpoint) {
         dBlockedExport.isError &&
         liveClipsDuringDraft === liveClipsBeforeDraft &&
         (dDiff.parsed?.added?.length || 0) >= 1
+    )
+
+    const diffPlanOps = Array.isArray(dDiff.parsed?.planOps) ? dDiff.parsed.planOps : []
+    const diffGhostClips = Array.isArray(dDiff.parsed?.ghostClips) ? dDiff.parsed.ghostClips : []
+    const ghostValid = diffGhostClips.some(
+      (g) => Boolean(g?.id) && Boolean(g?.trackID) && typeof g?.start === 'number' && typeof g?.duration === 'number'
+    )
+    assertCheck(
+      'MAGIC_ANIM.draft_diff_planOps_and_ghostClips',
+      diffPlanOps.length >= 1 && diffGhostClips.length >= 1 && ghostValid,
+      `planOps=${diffPlanOps.length} ghostClips=${diffGhostClips.length}`
+    )
+
+    // 9b. Regression Guard: Non-blocking external MCP animation event burst (< 2000ms for 5 live mutations)
+    const burstT0 = Date.now()
+    const bTitle = await callTool('add_title', { track: 'V3', start: 6.0, duration: 1.8, text: 'Agent Burst Test' })
+    const bTitleId = bTitle.parsed?.added?.id || ''
+    const bStyle = bTitleId ? await callTool('set_title_style', { clip_id: bTitleId, size: 72, x: 0.5, y: 0.45 }) : { isError: true }
+    const bSplit = bTitleId ? await callTool('split_clip', { clip_id: bTitleId, at: 6.9 }) : { isError: true }
+    const splitRightId = bSplit.parsed?.right?.id || bSplit.parsed?.[1]?.id || ''
+    const bMove = splitRightId ? await callTool('move_clip', { clip_id: splitRightId, start: 7.0 }) : { isError: false }
+    const delIds = [bTitleId, splitRightId].filter(Boolean)
+    const bDel = delIds.length > 0 ? await callTool('delete_clips', { clip_ids: delIds }) : { isError: true }
+    const burstMs = Date.now() - burstT0
+    assertCheck(
+      'MAGIC_ANIM.non_blocking_burst_mcp_calls',
+      !bTitle.isError && !bStyle.isError && !bSplit.isError && !bMove.isError && !bDel.isError && burstMs < 2000,
+      `elapsed=${burstMs}ms`
     )
 
     // 10. Atomic batch_edit Rollback
