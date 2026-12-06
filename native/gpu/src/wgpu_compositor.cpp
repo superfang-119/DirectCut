@@ -448,7 +448,7 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     const double dst_aspect = static_cast<double>(out_width) / std::max<uint32_t>(1, out_height);
     for (size_t i = layers.size(); i > 0; --i) {
         const auto& l = layers[i - 1];
-        if (l.wipe_enabled || l.opacity < 0.999) continue;
+        if (l.has_alpha || l.wipe_enabled || l.opacity < 0.999) continue;
         if (l.green_screen.has_value() && l.green_screen->on) continue;
         if (l.mask.has_value() && l.mask->on) continue;
         if (std::abs(l.offset_x) > 1e-4 || std::abs(l.offset_y) > 1e-4) continue;

@@ -445,7 +445,9 @@ nlohmann::json McpEngine::tool_definitions() {
             {"muted", bool_prop("Audio tracks.")},
             {"solo", bool_prop("Audio tracks.")},
             {"locked", bool_prop("Lock/unlock track.")},
-            {"gain_db", num_prop("Audio track gain -60..12.")}
+            {"gain_db", num_prop("Audio track gain -60..12.")},
+            {"duck_under", str_prop("Audio track to duck under (e.g. A1), or \"none\" to clear.")},
+            {"duck_db", num_prop("Ducking reduction in dB (-40..0, default -12).")}
         },
         {"track"}));
 
@@ -505,7 +507,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "0.2.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "0.3.0"}}},
             {"instructions", instructions()}
         });
     }

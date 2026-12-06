@@ -18,6 +18,7 @@ double db_to_linear(double db) {
 void AudioMixerCore::set_project(const Project& project) {
     std::lock_guard<std::mutex> lk(mu_);
     active_clips_.clear();
+    activity_cache_.clear();
 
     bool any_solo = false;
     std::unordered_map<std::string, const Track*> track_map;
@@ -49,10 +50,14 @@ void AudioMixerCore::set_project(const Project& project) {
 
         std::vector<MixClip> mclips;
         mclips.reserve(list.size());
+        const std::string duck_under = tr->duck_under.value_or("");
+        const double duck_low = !duck_under.empty() ? db_to_linear(std::clamp(tr->duck_db, -40.0, 0.0)) : 1.0;
         for (const auto& c : list) {
             MixClip mc;
             mc.clip = c;
             mc.track_gain_linear = track_gain;
+            mc.duck_under_track_id = duck_under;
+            mc.duck_low_linear = duck_low;
             mclips.push_back(std::move(mc));
         }
 
@@ -92,12 +97,62 @@ void AudioMixerCore::register_pcm_asset(const std::string& asset_id, std::vector
     std::lock_guard<std::mutex> lk(mu_);
     pcm_cache_[asset_id] = std::make_shared<std::vector<float>>(std::move(interleaved_48k_stereo));
     voice_stems_cache_.erase(asset_id);
+    activity_cache_.clear();
 }
 
 void AudioMixerCore::clear_assets() {
     std::lock_guard<std::mutex> lk(mu_);
     pcm_cache_.clear();
     voice_stems_cache_.clear();
+    activity_cache_.clear();
+}
+
+const std::vector<AudioMixerCore::ActivitySpan>& AudioMixerCore::get_track_activity_locked(const std::string& track_id) const {
+    auto it = activity_cache_.find(track_id);
+    if (it != activity_cache_.end()) return it->second;
+
+    std::vector<ActivitySpan> spans;
+    constexpr double kStep = 0.05; // 50ms windows matching Editroom Loudness.swift
+    for (const auto& mc : active_clips_) {
+        if (mc.clip.track_id != track_id || !mc.clip.asset_id.has_value()) continue;
+        auto pit = pcm_cache_.find(*mc.clip.asset_id);
+        if (pit == pcm_cache_.end() || !pit->second || pit->second->empty()) continue;
+        const auto& pcm = *pit->second;
+        const size_t total_frames = pcm.size() / 2;
+        const double clip_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
+        if (clip_gain <= 0.0) continue;
+
+        double open_start = -1.0;
+        for (double t = mc.clip.start; t < mc.clip.end(); t += kStep) {
+            const double s0 = mc.clip.source_time_at(t);
+            const double s1 = mc.clip.source_time_at(std::min(mc.clip.end(), t + kStep));
+            const size_t lo = static_cast<size_t>(std::max(0.0, s0 * kSampleRate));
+            const size_t hi = std::min(total_frames, static_cast<size_t>(std::max(0.0, s1 * kSampleRate)));
+            float peak = 0.0f;
+            for (size_t k = lo; k < hi; k += 8) {
+                peak = std::max({peak, std::abs(pcm[k * 2]), std::abs(pcm[k * 2 + 1])});
+            }
+            const bool active = (static_cast<double>(peak) * clip_gain) > 0.03;
+            if (active && open_start < 0.0) open_start = t;
+            if (!active && open_start >= 0.0) {
+                spans.push_back({open_start, t});
+                open_start = -1.0;
+            }
+        }
+        if (open_start >= 0.0) spans.push_back({open_start, mc.clip.end()});
+    }
+
+    std::sort(spans.begin(), spans.end(), [](const ActivitySpan& a, const ActivitySpan& b) { return a.start < b.start; });
+    std::vector<ActivitySpan> merged;
+    for (const auto& s : spans) {
+        if (!merged.empty() && (s.start - merged.back().end) < 0.35) {
+            merged.back().end = std::max(merged.back().end, s.end);
+        } else {
+            merged.push_back(s);
+        }
+    }
+    auto [ins, _] = activity_cache_.emplace(track_id, std::move(merged));
+    return ins->second;
 }
 
 void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, size_t frame_count, AudioMeterSnapshot* meter_out) const {
@@ -135,6 +190,12 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
         const double base_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
         if (base_gain <= 0.0) continue;
 
+        const std::vector<ActivitySpan>* duck_spans = nullptr;
+        if (!mc.duck_under_track_id.empty() && mc.duck_low_linear < 0.999) {
+            const auto& sp = get_track_activity_locked(mc.duck_under_track_id);
+            if (!sp.empty()) duck_spans = &sp;
+        }
+
         const FadeCurve in_c = mc.clip.fade_in_curve.value_or(FadeCurve::Linear);
         const FadeCurve out_c = mc.clip.fade_out_curve.value_or(FadeCurve::Linear);
 
@@ -143,6 +204,19 @@ void AudioMixerCore::render_block(int64_t start_sample, float* out_interleaved, 
             if (t < eff_start || t >= eff_end) continue;
 
             double g = base_gain;
+            if (duck_spans) {
+                constexpr double kAttack = 0.15;
+                constexpr double kRelease = 0.50;
+                double dg = 1.0;
+                for (const auto& s : *duck_spans) {
+                    if (t < s.start - kAttack || t > s.end + kRelease) continue;
+                    double f = 0.0;
+                    if (t < s.start) f = (s.start - t) / kAttack;
+                    else if (t > s.end) f = (t - s.end) / kRelease;
+                    dg = std::min(dg, mc.duck_low_linear + (1.0 - mc.duck_low_linear) * f);
+                }
+                g *= dg;
+            }
             if (mc.clip.fade_in > 1e-6 && t < mc.clip.start + mc.clip.fade_in) {
                 g *= apply_fade_curve(in_c, (t - mc.clip.start) / mc.clip.fade_in);
             }

@@ -1,6 +1,7 @@
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
 #include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/text_renderer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -252,6 +253,21 @@ std::vector<uint8_t> render_project_frame(
                 layer.is_solid = true;
                 layer.solid_color = c.color;
                 layers.push_back(std::move(layer));
+            } else if (c.kind == ClipKind::Text) {
+                if (!c.text.text.empty()) {
+                    VideoFrameRGBA text_frame;
+                    text_frame.width = out_width;
+                    text_frame.height = out_height;
+                    text_frame.rgba = render_text_layer_rgba(c.text, out_width, out_height);
+                    decoded_storage.push_back(std::move(text_frame));
+                    const auto& stored = decoded_storage.back();
+                    layer.is_solid = false;
+                    layer.has_alpha = true;
+                    layer.src_width = stored.width;
+                    layer.src_height = stored.height;
+                    layer.src_rgba = stored.rgba.data();
+                    layers.push_back(std::move(layer));
+                }
             } else if ((c.kind == ClipKind::Video || c.kind == ClipKind::Image) && c.asset_id.has_value()) {
                 const MediaAsset* asset = project.find_asset(*c.asset_id);
                 if (!asset) continue;
@@ -265,12 +281,33 @@ std::vector<uint8_t> render_project_frame(
                     decoded_storage.push_back(std::move(frame));
                     const auto& stored = decoded_storage.back();
                     layer.is_solid = false;
+                    layer.has_alpha = (c.kind == ClipKind::Image);
                     layer.src_width = stored.width;
                     layer.src_height = stored.height;
                     layer.src_rgba = stored.rgba.data();
                     layers.push_back(std::move(layer));
                 }
             }
+        }
+    }
+
+    // Optional top-most CaptionTrack overlay (overrides + sidecar .srt cues).
+    if (project.captions.has_value() && !project.captions->hidden) {
+        const std::string cap_text = resolve_caption_text_at(project, time_sec);
+        if (!cap_text.empty()) {
+            VideoFrameRGBA cap_frame;
+            cap_frame.width = out_width;
+            cap_frame.height = out_height;
+            cap_frame.rgba = render_caption_layer_rgba(cap_text, project.captions->style, out_width, out_height);
+            decoded_storage.push_back(std::move(cap_frame));
+            const auto& stored = decoded_storage.back();
+            CompositeLayer cap_layer;
+            cap_layer.is_solid = false;
+            cap_layer.has_alpha = true;
+            cap_layer.src_width = stored.width;
+            cap_layer.src_height = stored.height;
+            cap_layer.src_rgba = stored.rgba.data();
+            layers.push_back(std::move(cap_layer));
         }
     }
 

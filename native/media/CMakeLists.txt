@@ -2,6 +2,7 @@ add_library(openeditroom_media STATIC
     src/media_probe.cpp
     src/hw_decoder.cpp
     src/scrub_cache.cpp
+    src/text_renderer.cpp
     src/media_exporter.cpp
 )
 
@@ -15,6 +16,10 @@ target_link_libraries(openeditroom_media PUBLIC
     openeditroom_audio
     ffmpeg_libs
 )
+
+if(WIN32)
+    target_link_libraries(openeditroom_media PRIVATE gdiplus)
+endif()
 
 if(MSVC)
     target_compile_options(openeditroom_media PRIVATE /W4 /utf-8 /EHsc /wd4244)

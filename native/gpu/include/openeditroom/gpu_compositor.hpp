@@ -20,6 +20,7 @@ struct GpuAdapterSummary {
 /// Single visual layer fed into the cross-platform WGSL multi-track compositor.
 struct CompositeLayer {
     bool is_solid = false;
+    bool has_alpha = false; // true for titles, captions, or transparent overlays (disables opaque occlusion culling)
     RGBA solid_color = RGBA::black();
     uint32_t src_width = 0;
     uint32_t src_height = 0;

@@ -49,6 +49,8 @@ private:
     struct MixClip {
         Clip clip;
         double track_gain_linear = 1.0;
+        std::string duck_under_track_id;
+        double duck_low_linear = 1.0;
         double fade_in_x_start = -1.0;
         double fade_in_x_end = -1.0;
         bool fade_in_power = true;
@@ -57,10 +59,18 @@ private:
         bool fade_out_power = true;
     };
 
+    struct ActivitySpan {
+        double start = 0.0;
+        double end = 0.0;
+    };
+
+    const std::vector<ActivitySpan>& get_track_activity_locked(const std::string& track_id) const;
+
     mutable std::mutex mu_;
     std::vector<MixClip> active_clips_;
     std::unordered_map<std::string, std::shared_ptr<std::vector<float>>> pcm_cache_;
     mutable std::unordered_map<std::string, std::shared_ptr<VoiceIsolationStems>> voice_stems_cache_;
+    mutable std::unordered_map<std::string, std::vector<ActivitySpan>> activity_cache_;
 };
 
 /// Realtime WASAPI / CoreAudio / PipeWire audio master clock engine powered by miniaudio.

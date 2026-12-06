@@ -917,6 +917,122 @@ void test_fcpxml_and_reframe_export(WgpuCompositor& gpu) {
           "dim=" + std::to_string(probed.asset.width) + "x" + std::to_string(probed.asset.height) +
           " lufs=" + std::to_string(exp.measured_lufs.value_or(-999.0)) +
           " tp=" + std::to_string(exp.true_peak_dbtp.value_or(-999.0)));
+
+    // 3. CJK + Latin title & caption RGBA rasterization + WGSL alpha overlay (no occlusion culling!).
+    Project tproj = Project::make_default();
+    tproj.width = 640;
+    tproj.height = 360;
+    tproj.fps = 30.0;
+
+    Clip bg;
+    bg.id = generate_uuid();
+    bg.track_id = tproj.video_tracks[0].id;
+    bg.kind = ClipKind::Solid;
+    bg.start = 0.0;
+    bg.duration = 2.0;
+    bg.color = RGBA{0.08, 0.16, 0.35, 1.0}; // deep blue background
+    tproj.clips.push_back(bg);
+
+    Clip tc;
+    tc.id = generate_uuid();
+    tc.track_id = tproj.video_tracks[1].id;
+    tc.kind = ClipKind::Text;
+    tc.start = 0.0;
+    tc.duration = 2.0;
+    tc.text.text = "OpenEditroom 中文字幕";
+    tc.text.size = 110.0;
+    tc.text.bold = true;
+    tc.text.color = RGBA{1.0, 0.29, 0.11, 1.0}; // vivid #FF4A1C orange
+    tc.text.x = 0.5;
+    tc.text.y = 0.45;
+    tc.text.outline = TextOutline{true, RGBA::black(), 6.0};
+    tc.text.shadow = TextShadow{true, RGBA::black(), 0.7, 10.0, 5.0};
+    tproj.clips.push_back(tc);
+
+    CaptionTrack cap;
+    cap.hidden = false;
+    cap.style.size = 64.0;
+    cap.style.y = 0.82;
+    cap.overrides = {CaptionOverride{0.0, "底部广播级字幕渲染验收"}};
+    tproj.captions = cap;
+
+    DecoderPool tpool(2);
+    const auto frame = render_project_frame(tproj, 0.5, 640, 360, tpool, gpu);
+    // Corner pixel (4, 4) must remain deep blue background; center band must contain vivid orange title pixels;
+    // lower caption band must contain bright white caption pixels.
+    const size_t c0 = (4u * 640u + 4u) * 4u;
+    const bool bg_intact = frame[c0 + 2] > 75 && frame[c0 + 0] < 35;
+    int orange_px = 0;
+    for (uint32_t y = 110; y < 220; ++y) {
+        for (uint32_t x = 60; x < 580; ++x) {
+            const size_t o = (static_cast<size_t>(y) * 640u + x) * 4u;
+            if (frame[o + 0] > 180 && frame[o + 2] < 80) ++orange_px;
+        }
+    }
+    int white_cap_px = 0;
+    for (uint32_t y = 260; y < 340; ++y) {
+        for (uint32_t x = 80; x < 560; ++x) {
+            const size_t o = (static_cast<size_t>(y) * 640u + x) * 4u;
+            if (frame[o + 0] > 200 && frame[o + 1] > 200 && frame[o + 2] > 200) ++white_cap_px;
+        }
+    }
+    check("TEXT_RENDER.cjk_title_and_caption_pixels",
+          bg_intact && orange_px > 200 && white_cap_px > 80,
+          "bg=(" + std::to_string(frame[c0]) + "," + std::to_string(frame[c0 + 1]) + "," + std::to_string(frame[c0 + 2]) +
+          ") title_px=" + std::to_string(orange_px) + " caption_px=" + std::to_string(white_cap_px));
+
+    // 4. AudioMixerCore track auto-ducking (A2 duck_under A1 by -12 dB).
+    Project dproj = Project::make_default();
+    dproj.audio_tracks[1].duck_under = dproj.audio_tracks[0].id;
+    dproj.audio_tracks[1].duck_db = -12.0;
+
+    Clip voice_c;
+    voice_c.id = generate_uuid();
+    voice_c.track_id = dproj.audio_tracks[0].id;
+    voice_c.kind = ClipKind::Audio;
+    voice_c.asset_id = "DUCK_VOICE";
+    voice_c.start = 0.0;
+    voice_c.duration = 1.0;
+    dproj.clips.push_back(voice_c);
+
+    Clip music_c;
+    music_c.id = generate_uuid();
+    music_c.track_id = dproj.audio_tracks[1].id;
+    music_c.kind = ClipKind::Audio;
+    music_c.asset_id = "DUCK_MUSIC";
+    music_c.start = 0.0;
+    music_c.duration = 3.0;
+    dproj.clips.push_back(music_c);
+
+    // Register voice (constant 0.4 DC on 0..1s) and music (constant 0.5 DC on 0..3s) — mute A1? No, measure delta.
+    // To isolate A2's ducked gain cleanly, set voice = 0.4 sine @ 1kHz, music = 0.5 DC, then average (eliminates sine).
+    AudioMixerCore dmix;
+    dmix.set_project(dproj);
+    std::vector<float> v_pcm(48000 * 2, 0.0f);
+    for (size_t i = 0; i < 48000; ++i) {
+        const float s = 0.4f * static_cast<float>(std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / 48000.0));
+        v_pcm[i * 2] = s;
+        v_pcm[i * 2 + 1] = s;
+    }
+    std::vector<float> m_pcm(48000 * 3 * 2, 0.5f);
+    dmix.register_pcm_asset("DUCK_VOICE", std::move(v_pcm));
+    dmix.register_pcm_asset("DUCK_MUSIC", std::move(m_pcm));
+
+    std::vector<float> blk_ducked(4800 * 2, 0.0f);
+    std::vector<float> blk_full(4800 * 2, 0.0f);
+    dmix.render_block(24000, blk_ducked.data(), 4800);       // t = 0.5s (voice active -> A2 ducked by -12 dB -> ~0.1255)
+    dmix.render_block(48000 * 2, blk_full.data(), 4800);     // t = 2.0s (voice silent >0.5s release -> A2 full -> ~0.5)
+    double mean_ducked = 0.0, mean_full = 0.0;
+    for (size_t i = 0; i < 4800; ++i) {
+        mean_ducked += blk_ducked[i * 2];
+        mean_full += blk_full[i * 2];
+    }
+    mean_ducked /= 4800.0;
+    mean_full /= 4800.0;
+    const double duck_ratio_db = 20.0 * std::log10(std::max(1e-6, mean_ducked) / std::max(1e-6, mean_full));
+    check("AUDIO_MIXER.duck_under_auto_ducking",
+          std::abs(mean_full - 0.5) < 0.02 && std::abs(duck_ratio_db - (-12.0)) < 0.6,
+          "full=" + std::to_string(mean_full) + " ducked=" + std::to_string(mean_ducked) + " delta_db=" + std::to_string(duck_ratio_db));
 }
 
 void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
@@ -958,7 +1074,10 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
         "127.0.0.1:" + std::to_string(port));
-    check("MCP_HTTP.initialize", init_resp.status_code == 200 && !init_resp.session_id.empty(), "session=" + init_resp.session_id.substr(0, 8));
+    check("MCP_HTTP.initialize",
+          init_resp.status_code == 200 && !init_resp.session_id.empty() &&
+          init_resp.body.find("\"version\":\"0.3.0\"") != std::string::npos,
+          "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
         port, "POST", "/mcp",
@@ -1045,6 +1164,13 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.set_captions", !rpc_tool("set_captions", {{"size", 56}, {"highlight", true}}).value("isError", true));
     ++edit_steps;
     check("MCP_TOOLS.set_sequence", !rpc_tool("set_sequence", {{"width", 1920}, {"height", 1080}, {"fps", 60}}).value("isError", true));
+    ++edit_steps;
+    const auto r_duck = rpc_tool("set_track", {{"track", "A2"}, {"duck_under", "A1"}, {"duck_db", -14.0}});
+    const std::string duck_txt = r_duck.contains("content") && r_duck["content"].is_array() && !r_duck["content"].empty()
+        ? r_duck["content"][0].value("text", "") : "";
+    check("MCP_TOOLS.set_track_duck_under",
+          !r_duck.value("isError", true) && duck_txt.find("\"duck_under\": \"A1\"") != std::string::npos,
+          duck_txt);
     ++edit_steps;
 
     // 5. Draft sandbox isolation test (?draft=<token>)

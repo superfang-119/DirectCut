@@ -442,7 +442,18 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
     }
     for (size_t i = 0; i < p.audio_tracks.size(); ++i) {
         const auto& t = p.audio_tracks[i];
-        tracks.push_back({{"name", "A" + std::to_string(i + 1)}, {"kind", "audio"}, {"muted", t.muted}, {"solo", t.solo}, {"locked", t.locked}, {"gain_db", round3(t.gain_db)}});
+        nlohmann::json tj = {
+            {"name", "A" + std::to_string(i + 1)}, {"kind", "audio"},
+            {"muted", t.muted}, {"solo", t.solo}, {"locked", t.locked}, {"gain_db", round3(t.gain_db)}
+        };
+        if (t.duck_under.has_value()) {
+            const std::string under_name = p.track_name(*t.duck_under);
+            if (!under_name.empty()) {
+                tj["duck_under"] = under_name;
+                tj["duck_db"] = round3(t.duck_db);
+            }
+        }
+        tracks.push_back(std::move(tj));
     }
 
     std::vector<const Clip*> sorted;
@@ -1361,8 +1372,30 @@ nlohmann::json McpEngine::execute_tool_locked(
         if (idx < 1 || idx > static_cast<int>(cnt)) throw ToolError("There's no " + tn + ".");
 
         const bool has_any = args.contains("hidden") || args.contains("muted") || args.contains("solo")
-                          || args.contains("locked") || args.contains("gain_db");
-        if (!has_any) throw ToolError("Give hidden, muted, solo, locked or gain_db.");
+                          || args.contains("locked") || args.contains("gain_db")
+                          || args.contains("duck_under") || args.contains("duck_db");
+        if (!has_any) throw ToolError("Give hidden, muted, solo, locked, gain_db, duck_under or duck_db.");
+
+        // Pre-validate duck_under target if provided.
+        std::optional<std::optional<std::string>> next_duck_under;
+        if (args.contains("duck_under")) {
+            if (is_v) throw ToolError("duck_under only applies to audio tracks.");
+            if (args["duck_under"].is_null()) {
+                next_duck_under = std::optional<std::string>{std::nullopt};
+            } else if (args["duck_under"].is_string()) {
+                const std::string du = to_upper(trim_str(args["duck_under"].get<std::string>()));
+                if (du.empty() || du == "NONE" || du == "OFF") {
+                    next_duck_under = std::optional<std::string>{std::nullopt};
+                } else {
+                    if (du.size() < 2 || du[0] != 'A') throw ToolError("duck_under must be an audio track name like A1, or \"none\".");
+                    int didx = 0;
+                    try { didx = std::stoi(du.substr(1)); } catch (...) { didx = 0; }
+                    if (didx < 1 || didx > static_cast<int>(p.audio_tracks.size())) throw ToolError("There's no " + du + ".");
+                    if (didx == idx) throw ToolError("A track cannot duck under itself.");
+                    next_duck_under = std::optional<std::string>{p.audio_tracks[static_cast<size_t>(didx - 1)].id};
+                }
+            }
+        }
 
         mutate([&](Project& q) {
             Track& tr = is_v ? q.video_tracks[static_cast<size_t>(idx - 1)] : q.audio_tracks[static_cast<size_t>(idx - 1)];
@@ -1371,10 +1404,21 @@ nlohmann::json McpEngine::execute_tool_locked(
             if (args.contains("solo") && args["solo"].is_boolean()) tr.solo = args["solo"].get<bool>();
             if (args.contains("locked") && args["locked"].is_boolean()) tr.locked = args["locked"].get<bool>();
             if (auto g = opt_num(args, "gain_db")) tr.gain_db = std::clamp(*g, -60.0, 12.0);
+            if (next_duck_under.has_value()) tr.duck_under = *next_duck_under;
+            if (auto ddb = opt_num(args, "duck_db")) tr.duck_db = std::clamp(*ddb, -40.0, 0.0);
         });
-        const Track& tr = is_v ? active.project().video_tracks[static_cast<size_t>(idx - 1)]
-                               : active.project().audio_tracks[static_cast<size_t>(idx - 1)];
-        return json_content({{"track", tn}, {"hidden", tr.hidden}, {"muted", tr.muted}, {"solo", tr.solo}, {"locked", tr.locked}, {"gain_db", round3(tr.gain_db)}});
+        const Project& cur = active.project();
+        const Track& tr = is_v ? cur.video_tracks[static_cast<size_t>(idx - 1)]
+                               : cur.audio_tracks[static_cast<size_t>(idx - 1)];
+        nlohmann::json out = {
+            {"track", tn}, {"hidden", tr.hidden}, {"muted", tr.muted},
+            {"solo", tr.solo}, {"locked", tr.locked}, {"gain_db", round3(tr.gain_db)}
+        };
+        if (!is_v && tr.duck_under.has_value()) {
+            out["duck_under"] = cur.track_name(*tr.duck_under);
+            out["duck_db"] = round3(tr.duck_db);
+        }
+        return json_content(out);
     }
 
     // ---- 27. set_sequence ----
