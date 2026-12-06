@@ -13,6 +13,7 @@
     "bench": "native\\build\\cli\\Release\\openeditroom-cli.exe --bench",
     "test:mcp": "node scripts/mcp-e2e-selftest.mjs",
     "test:mcp:full": "node scripts/mcp-e2e-selftest.mjs --full",
+    "demo:cases": "node scripts/run-community-cases.mjs",
     "dev": "pnpm --filter @openeditroom/desktop dev",
     "typecheck": "pnpm --filter @openeditroom/desktop typecheck",
     "build": "pnpm --filter @openeditroom/desktop build",
