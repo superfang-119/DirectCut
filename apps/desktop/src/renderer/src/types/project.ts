@@ -180,6 +180,14 @@ export interface Marker {
   tint: 'white' | 'yellow' | 'green' | 'blue' | 'purple' | 'red'
 }
 
+export interface MagicHistoryEntry {
+  id: string
+  time: number
+  prompt: string
+  mode: string
+  summary: string
+}
+
 export interface Project {
   width: number
   height: number
@@ -193,6 +201,7 @@ export interface Project {
   markers?: Marker[]
   inPoint?: number
   outPoint?: number
+  magicHistory?: MagicHistoryEntry[]
   [extra: string]: unknown
 }
 

@@ -10,12 +10,15 @@ import {
 import { ColorWheel } from './components/ColorWheel'
 import { ExportModal } from './components/ExportModal'
 import { InspectorEffects } from './components/InspectorEffects'
+import { MagicBar } from './components/MagicBar'
 import { McpAgentsModal } from './components/McpAgentsModal'
+import { SwarmOverlay } from './components/SwarmOverlay'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import {
   Clip,
   ColorGrade,
   defaultColorGrade,
+  MagicHistoryEntry,
   makeDefaultProject,
   makeUuid,
   MediaAsset,
@@ -77,6 +80,8 @@ export const App: React.FC = () => {
   const [isPlaying, setIsPlaying] = useState(false)
   const [showExport, setShowExport] = useState(false)
   const [showMcpModal, setShowMcpModal] = useState(false)
+  const [showMagicBar, setShowMagicBar] = useState(false)
+  const [swarmEnabled, setSwarmEnabled] = useState(true)
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
   const [autoEditBusy, setAutoEditBusy] = useState(false)
   const [statusToast, setStatusToast] = useState<string>('')
@@ -250,12 +255,17 @@ export const App: React.FC = () => {
       if (patch.modal === 'none') {
         setShowExport(false)
         setShowMcpModal(false)
+        setShowMagicBar(false)
       } else if (patch.modal === 'export') {
         setShowMcpModal(false)
         setShowExport(true)
       } else if (patch.modal === 'mcp') {
         setShowExport(false)
         setShowMcpModal(true)
+      } else if (patch.modal === 'magic') {
+        setShowExport(false)
+        setShowMcpModal(false)
+        setShowMagicBar(true)
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
         setStatusToast(patch.toast)
@@ -270,6 +280,9 @@ export const App: React.FC = () => {
       skipNextSyncRef.current = true
       if (title) setProjectTitle(title)
       setProjectPath(filePath || '')
+    })
+    void window.openEditroom.getMagicConfig?.().then((cfg) => {
+      if (cfg && typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
     })
     return () => {
       offProj()
@@ -290,10 +303,10 @@ export const App: React.FC = () => {
       sticky: stickyOn,
       media_filter: mediaFilter,
       search_query: searchQuery,
-      modal: showExport ? 'export' : showMcpModal ? 'mcp' : 'none',
+      modal: showExport ? 'export' : showMcpModal ? 'mcp' : showMagicBar ? 'magic' : 'none',
       selected_clip_id: selectedClipId
     })
-  }, [theme, tool, stripMode, snapOn, stickyOn, mediaFilter, searchQuery, showExport, showMcpModal, selectedClipId])
+  }, [theme, tool, stripMode, snapOn, stickyOn, mediaFilter, searchQuery, showExport, showMcpModal, showMagicBar, selectedClipId])
 
   // Sync project JSON to C++20 engine (AudioMixerCore + DecoderPool + McpEngine) and repaint current frame.
   useEffect(() => {
@@ -772,13 +785,18 @@ export const App: React.FC = () => {
     }))
   }
 
-  // Global keyboard shortcuts (strictly isolated from text inputs).
+  // Global keyboard shortcuts (strictly isolated from text inputs, except Ctrl+K Magic toggle).
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      const mod = e.ctrlKey || e.metaKey
+      if (mod && !e.isComposing && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setShowMagicBar((v) => !v)
+        return
+      }
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
 
-      const mod = e.ctrlKey || e.metaKey
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (e.shiftKey) doRedo()
@@ -875,7 +893,7 @@ export const App: React.FC = () => {
         if (paths.length > 0) void importFiles(paths)
       }}
     >
-      <header className="titlebar">
+      <header className="titlebar" data-swarm-zone="topbar">
         <div className="tab-strip">
           <button className="tab-pill active" onClick={() => void handleOpenRoom()} title="Open .room project (Ctrl+O)">
             <FolderOpenIcon />
@@ -918,6 +936,16 @@ export const App: React.FC = () => {
         </button>
 
         <button
+          className={`pill-btn ${showMagicBar ? 'active' : ''}`}
+          onClick={() => setShowMagicBar((v) => !v)}
+          title="Open Magic AI Command Bar with @mentions, Draft Diff & Swarm Cursors (Ctrl+K)"
+        >
+          <SparkIcon />
+          <span>Magic AI</span>
+          <span className="mono" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
+        </button>
+
+        <button
           className="pill-btn"
           disabled={autoEditBusy}
           onClick={() => void handleAutoEdit()}
@@ -953,6 +981,7 @@ export const App: React.FC = () => {
       <div className="workspace-top">
         <aside
           className="library-pane"
+          data-swarm-zone="media"
           style={{
             width: libWidth,
             outline: dragHover ? '2px solid var(--accent)' : 'none',
@@ -1097,7 +1126,7 @@ export const App: React.FC = () => {
           }}
         />
 
-        <main className="preview-pane">
+        <main className="preview-pane" data-swarm-zone="preview">
           <div ref={viewerStageRef} className="viewer-stage">
             <canvas
               ref={previewCanvasRef}
@@ -1136,7 +1165,7 @@ export const App: React.FC = () => {
           </div>
         </main>
 
-        <aside className="inspector-pane">
+        <aside className="inspector-pane" data-swarm-zone="inspector">
           <div className="pane-header">
             <span style={{ fontSize: 13, fontWeight: 600 }}>
               {selectedClip ? (selectedClip.kind === 'solid' ? 'Solid' : project.assets.find((a) => a.id === selectedClip.assetID)?.name ?? 'Clip') : 'Sequence'}
@@ -1325,7 +1354,7 @@ export const App: React.FC = () => {
         }}
       />
 
-      <section className="timeline-pane" style={{ height: timelineHeight }}>
+      <section className="timeline-pane" data-swarm-zone="timeline" style={{ height: timelineHeight }}>
         <div className="timeline-toolbar">
           <div className="tool-group">
             <button className={`tool-btn ${tool === 'select' ? 'active' : ''}`} onClick={() => setTool('select')} title="Select (V)">
@@ -1483,6 +1512,25 @@ export const App: React.FC = () => {
           onClose={() => setShowMcpModal(false)}
         />
       )}
+
+      <MagicBar
+        open={showMagicBar}
+        project={project}
+        playheadRef={playheadRef}
+        selectedClipId={selectedClipId}
+        swarmEnabled={swarmEnabled}
+        onSwarmEnabledChange={setSwarmEnabled}
+        onClose={() => setShowMagicBar(false)}
+        onRecordHistory={(entry: MagicHistoryEntry) => {
+          setProject((prev) => ({
+            ...prev,
+            magicHistory: [entry, ...(prev.magicHistory || [])].slice(0, 20)
+          }))
+        }}
+        onToast={(msg) => showToast(msg, 3200)}
+      />
+
+      <SwarmOverlay enabled={swarmEnabled} />
     </div>
   )
 }
