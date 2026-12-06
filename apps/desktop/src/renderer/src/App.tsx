@@ -212,6 +212,9 @@ export const App: React.FC = () => {
   const localSyncSeqRef = useRef(1)
   const syncedSeqRef = useRef(0)
   const editVersionRef = useRef(0)
+  // Per-field MCP UI echo guard: prevents stale React renders from echoing old modal/theme/scope values back into C++.
+  const pendingMcpUiRef = useRef<Map<string, unknown>>(new Map())
+  const prevRenderedUiRef = useRef<Record<string, unknown> | null>(null)
 
   const tabsRef = useRef<ProjectTabMeta[]>(tabs)
   tabsRef.current = tabs
@@ -416,10 +419,14 @@ export const App: React.FC = () => {
     const offStatus = window.openEditroom.onMcpStatusChanged(setMcpStatus)
     const offUi = window.openEditroom.onMcpUiPatched?.((patch) => {
       if ('selected_clip_id' in patch) {
-        const sid = patch.selected_clip_id
-        selectSingleClip(typeof sid === 'string' ? sid : null)
+        const sid = typeof patch.selected_clip_id === 'string' ? patch.selected_clip_id : null
+        pendingMcpUiRef.current.set('selected_clip_id', sid)
+        selectSingleClip(sid)
       }
-      if (patch.tool === 'select' || patch.tool === 'blade') setTool(patch.tool)
+      if (patch.tool === 'select' || patch.tool === 'blade') {
+        pendingMcpUiRef.current.set('tool', patch.tool)
+        setTool(patch.tool)
+      }
       if (
         patch.theme === 'dark' ||
         patch.theme === 'grey' ||
@@ -427,56 +434,56 @@ export const App: React.FC = () => {
         patch.theme === 'light' ||
         patch.theme === 'system'
       ) {
+        pendingMcpUiRef.current.set('theme', patch.theme)
         setTheme(patch.theme)
       }
       if (patch.scope_mode === 'histogram' || patch.scope_mode === 'waveform' || patch.scope_mode === 'parade') {
+        pendingMcpUiRef.current.set('scope_mode', patch.scope_mode)
         setScopeMode(patch.scope_mode)
       }
-      if (typeof patch.strip_mode === 'boolean') setStripMode(patch.strip_mode)
-      if (typeof patch.snap === 'boolean') setSnapOn(patch.snap)
-      if (typeof patch.sticky === 'boolean') setStickyOn(patch.sticky)
+      if (typeof patch.strip_mode === 'boolean') {
+        pendingMcpUiRef.current.set('strip_mode', patch.strip_mode)
+        setStripMode(patch.strip_mode)
+      }
+      if (typeof patch.snap === 'boolean') {
+        pendingMcpUiRef.current.set('snap', patch.snap)
+        setSnapOn(patch.snap)
+      }
+      if (typeof patch.sticky === 'boolean') {
+        pendingMcpUiRef.current.set('sticky', patch.sticky)
+        setStickyOn(patch.sticky)
+      }
       if (patch.media_filter === 'all' || patch.media_filter === 'video' || patch.media_filter === 'image' || patch.media_filter === 'audio') {
+        pendingMcpUiRef.current.set('media_filter', patch.media_filter)
         setMediaFilter(patch.media_filter)
       }
-      if (typeof patch.search_query === 'string') setSearchQuery(patch.search_query)
-      if ('active_folder' in patch) {
-        setActiveFolderId(typeof patch.active_folder === 'string' && patch.active_folder ? patch.active_folder : null)
+      if (typeof patch.search_query === 'string') {
+        pendingMcpUiRef.current.set('search_query', patch.search_query)
+        setSearchQuery(patch.search_query)
       }
-      if (typeof patch.show_hidden_media === 'boolean') setShowHiddenMedia(patch.show_hidden_media)
-      if (patch.modal === 'none') {
-        setShowExport(false)
-        setShowMcpModal(false)
-        setShowMagicBar(false)
-        setShowShortcuts(false)
-        setShowHealthModal(false)
-      } else if (patch.modal === 'export') {
-        setShowMcpModal(false)
-        setShowShortcuts(false)
-        setShowHealthModal(false)
-        setShowExport(true)
-      } else if (patch.modal === 'mcp') {
-        setShowExport(false)
-        setShowShortcuts(false)
-        setShowHealthModal(false)
-        setShowMcpModal(true)
-      } else if (patch.modal === 'magic') {
-        setShowExport(false)
-        setShowMcpModal(false)
-        setShowShortcuts(false)
-        setShowHealthModal(false)
-        setShowMagicBar(true)
-      } else if (patch.modal === 'shortcuts') {
-        setShowExport(false)
-        setShowMcpModal(false)
-        setShowMagicBar(false)
-        setShowHealthModal(false)
-        setShowShortcuts(true)
-      } else if (patch.modal === 'health') {
-        setShowExport(false)
-        setShowMcpModal(false)
-        setShowMagicBar(false)
-        setShowShortcuts(false)
-        setShowHealthModal(true)
+      if ('active_folder' in patch) {
+        const af = typeof patch.active_folder === 'string' && patch.active_folder ? patch.active_folder : null
+        pendingMcpUiRef.current.set('active_folder', af)
+        setActiveFolderId(af)
+      }
+      if (typeof patch.show_hidden_media === 'boolean') {
+        pendingMcpUiRef.current.set('show_hidden_media', patch.show_hidden_media)
+        setShowHiddenMedia(patch.show_hidden_media)
+      }
+      if (
+        patch.modal === 'none' ||
+        patch.modal === 'export' ||
+        patch.modal === 'mcp' ||
+        patch.modal === 'magic' ||
+        patch.modal === 'shortcuts' ||
+        patch.modal === 'health'
+      ) {
+        pendingMcpUiRef.current.set('modal', patch.modal)
+        setShowExport(patch.modal === 'export')
+        setShowMcpModal(patch.modal === 'mcp')
+        setShowMagicBar(patch.modal === 'magic')
+        setShowShortcuts(patch.modal === 'shortcuts')
+        setShowHealthModal(patch.modal === 'health')
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
         showToast(patch.toast, 3600)
@@ -502,7 +509,7 @@ export const App: React.FC = () => {
     }
   }, [paintPreviewAt, markDirty, showToast, selectSingleClip])
 
-  // Mirror desktop UI state back to C++ McpEngine so get_workspace_state always reflects live UI.
+  // Mirror local desktop UI changes back to C++ McpEngine incrementally, never echoing stale MCP-driven frames.
   useEffect(() => {
     const activeModal = showExport
       ? 'export'
@@ -515,7 +522,7 @@ export const App: React.FC = () => {
             : showHealthModal
               ? 'health'
               : 'none'
-    void window.openEditroom?.syncUiState?.({
+    const currentUi: Record<string, unknown> = {
       theme,
       tool,
       strip_mode: stripMode,
@@ -528,7 +535,25 @@ export const App: React.FC = () => {
       selected_clip_id: selectedClipId,
       active_folder: activeFolderId,
       show_hidden_media: showHiddenMedia
-    })
+    }
+    const prev = prevRenderedUiRef.current
+    const delta: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(currentUi)) {
+      if (pendingMcpUiRef.current.has(k)) {
+        if (pendingMcpUiRef.current.get(k) === v) {
+          pendingMcpUiRef.current.delete(k)
+        }
+        // Still catching up to MCP-originated update; never echo back to C++.
+        continue
+      }
+      if (!prev || prev[k] !== v) {
+        delta[k] = v
+      }
+    }
+    prevRenderedUiRef.current = currentUi
+    if (Object.keys(delta).length > 0) {
+      void window.openEditroom?.syncUiState?.(delta)
+    }
   }, [
     theme,
     tool,
