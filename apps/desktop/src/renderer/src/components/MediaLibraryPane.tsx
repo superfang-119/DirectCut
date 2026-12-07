@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
@@ -10,11 +10,31 @@ export type FolderDraftMode =
   | { kind: 'rename'; folderId: string }
   | null
 
+function normalizeDirPath(p: string): string {
+  const norm = (p || '').replace(/\\/g, '/')
+  const idx = norm.lastIndexOf('/')
+  return idx > 0 ? norm.slice(0, idx) : ''
+}
+
+function splitBreadcrumbSegments(dir: string): Array<{ label: string; fullPath: string }> {
+  const clean = dir.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!clean) return []
+  const parts = clean.split('/').filter(Boolean)
+  const out: Array<{ label: string; fullPath: string }> = []
+  let acc = clean.startsWith('/') ? '/' : ''
+  for (let i = 0; i < parts.length; i++) {
+    acc = acc === '' ? parts[i] : acc === '/' ? `/${parts[i]}` : `${acc}/${parts[i]}`
+    out.push({ label: parts[i], fullPath: acc })
+  }
+  return out
+}
+
 interface MediaLibraryPaneProps {
   language: AppLanguage
   libWidth: number
   dragHover: boolean
   totalAssetsCount: number
+  allAssets?: MediaAsset[]
   filteredAssets: MediaAsset[]
   folders: MediaFolder[]
   hiddenSet: Set<string>
@@ -26,6 +46,7 @@ interface MediaLibraryPaneProps {
   searchQuery: string
   mediaFilter: 'all' | 'video' | 'image' | 'audio'
   activeFolderId: string | null
+  activeDiskDir?: string | null
   showHiddenMedia: boolean
   showCases: boolean
   folderDraftMode: FolderDraftMode
@@ -36,6 +57,8 @@ interface MediaLibraryPaneProps {
   onSearchQueryChange: (q: string) => void
   onMediaFilterChange: (filter: 'all' | 'video' | 'image' | 'audio') => void
   onActiveFolderChange: (id: string | null) => void
+  onActiveDiskDirChange?: (dir: string | null) => void
+  onPruneFolders?: () => void
   onToggleShowHidden: () => void
   onFolderDraftModeChange: (mode: FolderDraftMode) => void
   onFolderDraftNameChange: (name: string) => void
@@ -64,6 +87,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   libWidth,
   dragHover,
   totalAssetsCount,
+  allAssets,
   filteredAssets,
   folders,
   hiddenSet,
@@ -75,6 +99,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   searchQuery,
   mediaFilter,
   activeFolderId,
+  activeDiskDir = null,
   showHiddenMedia,
   showCases,
   folderDraftMode,
@@ -85,6 +110,8 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   onSearchQueryChange,
   onMediaFilterChange,
   onActiveFolderChange,
+  onActiveDiskDirChange,
+  onPruneFolders,
   onToggleShowHidden,
   onFolderDraftModeChange,
   onFolderDraftNameChange,
@@ -104,9 +131,30 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   const wb = getWaveBTranslations(language)
 
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => readViewModePref())
+  const [browseDiskMode, setBrowseDiskMode] = useState(false)
   const [selectedAssetIds, setSelectedAssetIds] = useState<Set<string>>(() => new Set())
   const [scrubState, setScrubState] = useState<{ assetId: string; frac: number } | null>(null)
   const [flashAssetId, setFlashAssetId] = useState<string | null>(null)
+  const zh = language === 'zh-CN'
+
+  const diskDirs = useMemo(() => {
+    const source = allAssets ?? filteredAssets
+    const counts = new Map<string, number>()
+    for (const a of source) {
+      const d = normalizeDirPath(a.path)
+      if (!d) continue
+      counts.set(d, (counts.get(d) ?? 0) + 1)
+    }
+    return Array.from(counts.entries())
+      .map(([dir, count]) => ({
+        dir,
+        label: dir.split('/').pop() || dir,
+        count
+      }))
+      .sort((a, b) => a.dir.localeCompare(b.dir))
+  }, [allAssets, filteredAssets])
+
+  const breadcrumbs = useMemo(() => (activeDiskDir ? splitBreadcrumbSegments(activeDiskDir) : []), [activeDiskDir])
 
   const lastClickedIdRef = useRef<string | null>(null)
   const lastPreviewTsRef = useRef<number>(0)
@@ -345,6 +393,30 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         >
           {tr.newFolder}
         </button>
+        {onActiveDiskDirChange && diskDirs.length > 0 && (
+          <button
+            type="button"
+            className={`media-folder-pill ${browseDiskMode || activeDiskDir ? 'active' : ''}`}
+            onClick={() => {
+              const next = !browseDiskMode
+              setBrowseDiskMode(next)
+              if (!next && activeDiskDir) onActiveDiskDirChange(null)
+            }}
+            title={zh ? '按真实磁盘目录层级浏览素材' : 'Browse media by real disk folder hierarchy'}
+          >
+            📁 {zh ? '磁盘目录' : 'Disk'}
+          </button>
+        )}
+        {onPruneFolders && folders.length > 0 && (
+          <button
+            type="button"
+            className="media-folder-pill"
+            onClick={onPruneFolders}
+            title={zh ? '同步清理空分组及已失效/离线素材引用 (pruneFolders)' : 'Sync & prune empty or stale virtual folders'}
+          >
+            🧹 {zh ? '清理目录' : 'Prune'}
+          </button>
+        )}
         {hiddenSet.size > 0 && (
           <button
             type="button"
@@ -356,6 +428,47 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
           </button>
         )}
       </div>
+
+      {(browseDiskMode || activeDiskDir) && onActiveDiskDirChange && diskDirs.length > 0 && (
+        <div className="disk-breadcrumb-panel">
+          <div className="disk-breadcrumb-bar mono">
+            <button
+              type="button"
+              className={`disk-crumb-btn ${!activeDiskDir ? 'active' : ''}`}
+              onClick={() => onActiveDiskDirChange(null)}
+            >
+              {zh ? '全部磁盘目录' : 'All Disk Folders'}
+            </button>
+            {breadcrumbs.map((seg) => (
+              <React.Fragment key={seg.fullPath}>
+                <span className="disk-crumb-sep">/</span>
+                <button
+                  type="button"
+                  className={`disk-crumb-btn ${activeDiskDir === seg.fullPath ? 'active' : ''}`}
+                  onClick={() => onActiveDiskDirChange(seg.fullPath)}
+                  title={seg.fullPath}
+                >
+                  {seg.label}
+                </button>
+              </React.Fragment>
+            ))}
+          </div>
+          <div className="disk-dir-chips">
+            {diskDirs.map((d) => (
+              <button
+                key={d.dir}
+                type="button"
+                className={`media-folder-pill ${activeDiskDir === d.dir ? 'active' : ''}`}
+                onClick={() => onActiveDiskDirChange(activeDiskDir === d.dir ? null : d.dir)}
+                title={d.dir}
+              >
+                <span>📂 {d.label}</span>
+                <span className="mono" style={{ opacity: 0.65 }}>{d.count}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {folderDraftMode && (
         <div className="media-folder-input-row">

@@ -888,15 +888,333 @@ export function hasCustomColorGrade(g: ColorGrade | undefined): boolean {
  * Ensures enough duration & neighbor clearance on the same track so a centered transition
  * of `desiredDuration` can sit cleanly across the cut boundary.
  */
+export interface TransitionHandleRoom {
+  prevTailSec: number
+  prevTailFrames: number
+  prevUnlimited: boolean
+  nextHeadSec: number
+  nextHeadFrames: number
+  nextUnlimited: boolean
+  requestedDuration: number
+  halfRequested: number
+  maxSafeDuration: number
+  status: 'ok' | 'tight' | 'insufficient'
+}
+
+/**
+ * Computes symmetric transition handle headroom (seconds & frames) for two adjacent clips,
+ * accurately handling normal playback, reversed clips, constant speed, SpeedRamp, and infinite generators.
+ */
+export function computeTransitionHandleRoom(
+  prevClip: Clip | null | undefined,
+  nextClip: Clip | null | undefined,
+  assetMap: Map<string, MediaAsset> | Record<string, MediaAsset>,
+  requestedDuration: number,
+  fps = 30
+): TransitionHandleRoom {
+  const safeFps = Math.max(1, Number.isFinite(fps) ? fps : 30)
+  const req = Math.max(0, Number.isFinite(requestedDuration) ? requestedDuration : 0)
+  const halfReq = req * 0.5
+  const lookupAsset = (id?: string): MediaAsset | undefined => {
+    if (!id) return undefined
+    return assetMap instanceof Map ? assetMap.get(id) : assetMap[id]
+  }
+
+  const calcSide = (clip: Clip | null | undefined, side: 'tail' | 'head'): { sec: number; unlimited: boolean } => {
+    if (!clip) return { sec: 0, unlimited: false }
+    if (!clipPlaysSource(clip)) {
+      // Generators (solid/text), still images, and frozen frames have unlimited media handles
+      return { sec: Math.max(0, clip.duration), unlimited: true }
+    }
+    const asset = lookupAsset(clip.assetID)
+    if (!asset || !Number.isFinite(asset.duration) || asset.duration <= 0) {
+      return { sec: Math.max(0, clip.duration * 0.5), unlimited: false }
+    }
+    const baseSpeed = Math.max(0.05, Math.abs(clip.speed || 1))
+    const srcLen = clipSourceLength(clip)
+    if (side === 'head') {
+      // Both forward & reversed clips use sourceStart as their true head handle before clip.start
+      const headSrcRoom = Math.max(0, clip.sourceStart)
+      const boundarySpeed = clip.ramp
+        ? Math.max(0.05, speedRampSpeedAt(clip.ramp, clip.sourceStart, baseSpeed))
+        : baseSpeed
+      return { sec: headSrcRoom / boundarySpeed, unlimited: false }
+    }
+    const tailSrcRoom = Math.max(0, asset.duration - (clip.sourceStart + srcLen))
+    const boundarySpeed = clip.ramp
+      ? Math.max(0.05, speedRampSpeedAt(clip.ramp, clip.sourceStart + srcLen, baseSpeed))
+      : baseSpeed
+    return { sec: tailSrcRoom / boundarySpeed, unlimited: false }
+  }
+
+  const prevInfo = calcSide(prevClip, 'tail')
+  const nextInfo = calcSide(nextClip, 'head')
+
+  const clipDurCap = Math.min(
+    prevClip ? prevClip.duration * 0.9 : 4.0,
+    nextClip ? nextClip.duration * 0.9 : 4.0,
+    4.0
+  )
+  const handleSymCap =
+    prevClip && nextClip
+      ? Math.min(
+          prevInfo.unlimited ? clipDurCap : prevInfo.sec * 2,
+          nextInfo.unlimited ? clipDurCap : nextInfo.sec * 2
+        )
+      : nextClip
+        ? nextInfo.unlimited
+          ? clipDurCap
+          : nextInfo.sec * 2
+        : 0
+  const maxSafeDuration = Math.max(0, Math.round(Math.min(clipDurCap, handleSymCap) * 100) / 100)
+
+  const prevOk = !prevClip || prevInfo.unlimited || prevInfo.sec >= halfReq - 1e-4
+  const nextOk = !nextClip || nextInfo.unlimited || nextInfo.sec >= halfReq - 1e-4
+  let status: TransitionHandleRoom['status'] = 'ok'
+  if (!prevOk || !nextOk) {
+    status = 'insufficient'
+  } else if (
+    (prevClip && !prevInfo.unlimited && prevInfo.sec < halfReq * 1.25) ||
+    (nextClip && !nextInfo.unlimited && nextInfo.sec < halfReq * 1.25)
+  ) {
+    status = 'tight'
+  }
+
+  return {
+    prevTailSec: Number(prevInfo.sec.toFixed(3)),
+    prevTailFrames: Math.floor(prevInfo.sec * safeFps + 1e-6),
+    prevUnlimited: prevInfo.unlimited,
+    nextHeadSec: Number(nextInfo.sec.toFixed(3)),
+    nextHeadFrames: Math.floor(nextInfo.sec * safeFps + 1e-6),
+    nextUnlimited: nextInfo.unlimited,
+    requestedDuration: req,
+    halfRequested: halfReq,
+    maxSafeDuration,
+    status
+  }
+}
+
+/**
+ * Collects unlocked overlay clips (higher video tracks whose start falls inside any primary clip's
+ * timeline span, plus their unlocked linked partners) that should be carried along with primary edits.
+ */
+export function collectCarriedClipIds(p: Project, primaryIds: Iterable<string>): Set<string> {
+  const primaries = new Set(primaryIds)
+  const carried = new Set<string>()
+  if (primaries.size === 0) return carried
+
+  const vTrackRank = new Map<string, number>()
+  p.videoTracks.forEach((t, idx) => vTrackRank.set(t.id, idx))
+
+  const primarySpans: Array<{ start: number; end: number; minRank: number }> = []
+  for (const c of p.clips) {
+    if (!primaries.has(c.id)) continue
+    const rank = vTrackRank.get(c.trackID)
+    if (rank === undefined) continue
+    primarySpans.push({ start: c.start, end: c.start + c.duration, minRank: rank })
+  }
+  if (primarySpans.length === 0) return carried
+
+  for (const c of p.clips) {
+    if (primaries.has(c.id) || isTrackLocked(p, c.trackID)) continue
+    const rank = vTrackRank.get(c.trackID)
+    if (rank === undefined) continue
+    const hit = primarySpans.some(
+      (sp) => rank > sp.minRank && c.start >= sp.start - 0.02 && c.start < sp.end - 0.01
+    )
+    if (hit) carried.add(c.id)
+  }
+
+  if (carried.size === 0) return carried
+  const expanded = expandLinkedClipIds(p, carried, false)
+  for (const id of primaries) expanded.delete(id)
+  return expanded
+}
+
+/**
+ * Pulls a set of clips on `trackId` left by up to `deltaSec` (>0), stepping up to `maxSteps`
+ * to resolve collisions against locked/stationary obstacle clips on the same track with zero overlap.
+ */
+export function pullLeftAvoidingObstacles(
+  p: Project,
+  trackId: string,
+  movingIds: Iterable<string>,
+  deltaSec: number,
+  maxSteps = 30
+): { project: Project; appliedDelta: number; hitObstacle: boolean; stepsUsed: number } {
+  const reqDelta = Math.max(0, Number.isFinite(deltaSec) ? deltaSec : 0)
+  const moveSet = new Set(movingIds)
+  if (reqDelta <= 1e-5 || moveSet.size === 0 || isTrackLocked(p, trackId)) {
+    return { project: p, appliedDelta: 0, hitObstacle: false, stepsUsed: 0 }
+  }
+
+  const moving = p.clips
+    .filter((c) => c.trackID === trackId && moveSet.has(c.id))
+    .sort((a, b) => a.start - b.start)
+  if (moving.length === 0) {
+    return { project: p, appliedDelta: 0, hitObstacle: false, stepsUsed: 0 }
+  }
+
+  const obstacles = p.clips
+    .filter((c) => c.trackID === trackId && !moveSet.has(c.id))
+    .sort((a, b) => a.start - b.start)
+
+  const limit = Math.max(1, Math.min(30, Math.floor(maxSteps)))
+  // Iterative collision resolution: shrink candidate shift whenever any moving clip would overlap an obstacle or < 0
+  let candidateDelta = Math.min(reqDelta, moving[0].start)
+  let hitObstacle = candidateDelta < reqDelta - 1e-5
+  let stepsUsed = 0
+
+  for (let step = 0; step < limit; step++) {
+    stepsUsed = step + 1
+    let maxBlockedDelta = candidateDelta
+    let collided = false
+
+    for (const mc of moving) {
+      const targetStart = mc.start - candidateDelta
+      const targetEnd = targetStart + mc.duration
+      if (targetStart < -1e-6) {
+        maxBlockedDelta = Math.min(maxBlockedDelta, mc.start)
+        collided = true
+      }
+      for (const obs of obstacles) {
+        const obsEnd = obs.start + obs.duration
+        // Check if obstacle overlaps [targetStart, targetEnd] or lies strictly between targetStart and mc.start
+        const sweptOver = obs.start < mc.start + 1e-5 && obsEnd > targetStart + 1e-5
+        const overlapsTarget = targetStart < obsEnd - 1e-5 && targetEnd > obs.start + 1e-5
+        if (sweptOver || overlapsTarget) {
+          const safeDelta = Math.max(0, mc.start - obsEnd)
+          if (safeDelta < maxBlockedDelta - 1e-6) {
+            maxBlockedDelta = safeDelta
+            collided = true
+          }
+        }
+      }
+    }
+
+    if (!collided || Math.abs(maxBlockedDelta - candidateDelta) <= 1e-6) {
+      candidateDelta = Math.max(0, maxBlockedDelta)
+      break
+    }
+    candidateDelta = Math.max(0, maxBlockedDelta)
+    hitObstacle = true
+    if (candidateDelta <= 1e-5) break
+  }
+
+  if (candidateDelta <= 1e-5) {
+    return { project: p, appliedDelta: 0, hitObstacle: true, stepsUsed }
+  }
+
+  const nextClips = p.clips.map((c) =>
+    c.trackID === trackId && moveSet.has(c.id) ? { ...c, start: Math.max(0, c.start - candidateDelta) } : c
+  )
+  return {
+    project: { ...p, clips: nextClips },
+    appliedDelta: candidateDelta,
+    hitObstacle,
+    stepsUsed
+  }
+}
+
+export interface UndoAmendMeta {
+  tag: string
+  timeMs: number
+}
+
+/**
+ * Coalesces rapid repeated edits of the same action tag within `windowMs` (default 1200ms)
+ * into the last Undo snapshot (amendLastStep) instead of flooding the undo stack.
+ */
+export function amendUndoStep(
+  undoStack: Project[],
+  prevSnapshot: Project,
+  lastMeta: UndoAmendMeta | null,
+  tag: string,
+  nowMs: number,
+  windowMs = 1200,
+  maxEntries = 200
+): { amended: boolean; nextMeta: UndoAmendMeta } {
+  const canAmend = Boolean(tag && undoStack.length > 0 && lastMeta && lastMeta.tag === tag && nowMs - lastMeta.timeMs <= windowMs)
+  if (canAmend) {
+    return { amended: true, nextMeta: { tag, timeMs: nowMs } }
+  }
+  undoStack.push(prevSnapshot)
+  if (undoStack.length > maxEntries) undoStack.shift()
+  return { amended: false, nextMeta: { tag, timeMs: nowMs } }
+}
+
+export interface NormalizedModelRegistry {
+  version: number
+  active: Partial<Record<'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx', string>>
+  installed: Record<
+    string,
+    {
+      id: string
+      kind: 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx'
+      filename: string
+      path: string
+      bytes: number
+      sha256: string
+      installedAt: string
+    }
+  >
+}
+
+const VALID_MODEL_KINDS = new Set(['whisper', 'face_onnx', 'vision_onnx', 'aesthetic_onnx'])
+
+export function normalizeModelRegistryData(raw: unknown): NormalizedModelRegistry {
+  const out: NormalizedModelRegistry = { version: 1, active: {}, installed: {} }
+  if (!raw || typeof raw !== 'object') return out
+  const obj = raw as Record<string, unknown>
+  if (obj.installed && typeof obj.installed === 'object') {
+    for (const [id, val] of Object.entries(obj.installed as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue
+      const rec = val as Record<string, unknown>
+      const kind = String(rec.kind || '')
+      const filePath = typeof rec.path === 'string' ? rec.path.trim() : ''
+      if (!VALID_MODEL_KINDS.has(kind) || !filePath) continue
+      const cleanId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : id
+      const rawAt = rec.installedAt ?? rec.installed_at
+      const installedAt =
+        typeof rawAt === 'string' && rawAt.trim()
+          ? rawAt.trim()
+          : typeof rawAt === 'number' && Number.isFinite(rawAt)
+            ? new Date(rawAt).toISOString()
+            : ''
+      out.installed[cleanId] = {
+        id: cleanId,
+        kind: kind as 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx',
+        filename: typeof rec.filename === 'string' ? rec.filename : '',
+        path: filePath.replace(/\\/g, '/'),
+        bytes: typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? rec.bytes : 0,
+        sha256: typeof rec.sha256 === 'string' ? rec.sha256 : '',
+        installedAt
+      }
+    }
+  }
+  if (obj.active && typeof obj.active === 'object') {
+    for (const [k, v] of Object.entries(obj.active as Record<string, unknown>)) {
+      if (!VALID_MODEL_KINDS.has(k) || typeof v !== 'string') continue
+      const rec = out.installed[v]
+      if (rec && rec.kind === k) {
+        out.active[k as keyof NormalizedModelRegistry['active']] = v
+      }
+    }
+  }
+  return out
+}
+
 export function applyTimelineTrimClipsToProject(
   prev: Project,
   edits: Array<{ clipId: string; start: number; duration: number; sourceStart: number }>,
   originClips: Map<string, Clip>,
   stickyTrackId?: string,
-  stickySide: 'left' | 'right' = 'right'
+  stickySide: 'left' | 'right' = 'right',
+  carryOverlays = false
 ): { project: Project; shiftedClipIds: string[] } {
   if (edits.length === 0) return { project: prev, shiftedClipIds: [] }
   const map = new Map(edits.map((e) => [e.clipId, e]))
+  const editedIds = new Set(edits.map((e) => e.clipId))
   const shiftedClipIds: string[] = []
 
   const stickyShifts: Array<{ trackID: string; boundary: number; delta: number; side: 'left' | 'right' }> = []
@@ -923,9 +1241,12 @@ export function applyTimelineTrimClipsToProject(
     }
   }
 
-  const nextClips = prev.clips.map((c) => {
-    const ed = map.get(c.id)
-    if (ed && !isTrackLocked(prev, c.trackID)) {
+  // Pass 1: apply the direct trim edits to the edited clips first so obstacle avoidance sees updated clip bounds
+  let working: Project = {
+    ...prev,
+    clips: prev.clips.map((c) => {
+      const ed = map.get(c.id)
+      if (!ed || isTrackLocked(prev, c.trackID)) return c
       const origin = originClips.get(c.id) ?? c
       const nextDur = Math.max(1e-3, ed.duration)
       const isHead =
@@ -950,22 +1271,69 @@ export function applyTimelineTrimClipsToProject(
         sourceStart: computedSource,
         transform: nextTf
       })
-    }
-    if (stickyShifts.length > 0 && !isTrackLocked(prev, c.trackID)) {
-      let shift = 0
-      for (const ss of stickyShifts) {
-        if (ss.trackID !== c.trackID) continue
-        if (c.start >= ss.boundary - 0.02) shift += ss.delta
-      }
-      if (Math.abs(shift) > 1e-4) {
-        shiftedClipIds.push(c.id)
-        return { ...c, start: Math.max(0, c.start + shift) }
-      }
-    }
-    return c
-  })
+    })
+  }
 
-  return { project: { ...prev, clips: nextClips }, shiftedClipIds }
+  // Pass 2: apply magnetic sticky shifts to downstream clips (using 30-step obstacle avoidance when pulling left)
+  const carriedMovedSet = new Set<string>()
+  for (const ss of stickyShifts) {
+    if (isTrackLocked(working, ss.trackID)) continue
+    const downstreamIds = working.clips
+      .filter((c) => c.trackID === ss.trackID && !editedIds.has(c.id) && c.start >= ss.boundary - 0.02)
+      .map((c) => c.id)
+    if (downstreamIds.length === 0) continue
+
+    const carriedIds = carryOverlays ? collectCarriedClipIds(working, downstreamIds) : new Set<string>()
+    for (const eid of editedIds) carriedIds.delete(eid)
+    for (const did of downstreamIds) carriedIds.delete(did)
+
+    let effectiveDelta = ss.delta
+    if (ss.delta < -1e-4) {
+      const pullRes = pullLeftAvoidingObstacles(working, ss.trackID, downstreamIds, -ss.delta, 30)
+      working = pullRes.project
+      effectiveDelta = -pullRes.appliedDelta
+      if (pullRes.appliedDelta > 1e-5) {
+        for (const id of downstreamIds) shiftedClipIds.push(id)
+      }
+    } else if (ss.delta > 1e-4) {
+      const downSet = new Set(downstreamIds)
+      working = {
+        ...working,
+        clips: working.clips.map((c) => (downSet.has(c.id) ? { ...c, start: Math.max(0, c.start + ss.delta) } : c))
+      }
+      for (const id of downstreamIds) shiftedClipIds.push(id)
+    }
+
+    // Carry unlocked upper-track overlays along with the shifted downstream clips
+    if (carryOverlays && carriedIds.size > 0 && Math.abs(effectiveDelta) > 1e-4) {
+      const byTrack = new Map<string, string[]>()
+      for (const cid of carriedIds) {
+        if (carriedMovedSet.has(cid)) continue
+        const clip = working.clips.find((cl) => cl.id === cid)
+        if (!clip || clip.trackID === ss.trackID || isTrackLocked(working, clip.trackID)) continue
+        carriedMovedSet.add(cid)
+        const arr = byTrack.get(clip.trackID) ?? []
+        arr.push(cid)
+        byTrack.set(clip.trackID, arr)
+      }
+      for (const [tid, cids] of byTrack.entries()) {
+        if (effectiveDelta < 0) {
+          const pullCarried = pullLeftAvoidingObstacles(working, tid, cids, -effectiveDelta, 30)
+          working = pullCarried.project
+          if (pullCarried.appliedDelta > 1e-5) shiftedClipIds.push(...cids)
+        } else {
+          const cSet = new Set(cids)
+          working = {
+            ...working,
+            clips: working.clips.map((c) => (cSet.has(c.id) ? { ...c, start: Math.max(0, c.start + effectiveDelta) } : c))
+          }
+          shiftedClipIds.push(...cids)
+        }
+      }
+    }
+  }
+
+  return { project: working, shiftedClipIds }
 }
 
 export function makeRoomForTransitions(

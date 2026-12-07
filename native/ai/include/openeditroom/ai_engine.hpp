@@ -145,6 +145,27 @@ std::optional<AutoEditDecision> plan_auto_edit(
 /// Applies an AutoEditDecision directly onto a Project (replacing clips on V1/A1/A2).
 void apply_auto_edit_to_project(Project& project, const AutoEditDecision& decision);
 
+struct Transcript;
+
+/// Snaps a candidate source cut timestamp away from active transcript speech words to the nearest
+/// inter-sentence pause / silence boundary (within `max_shift_sec`), preventing mid-word speech cuts.
+double snap_cut_avoid_speech_midword(
+    double target_sec,
+    const Transcript& transcript,
+    double clip_duration,
+    double max_shift_sec = 0.75
+);
+
+/// Multi-slot free-combination recipe for LocalRecipe / AutoPlanner orchestration.
+struct AutoEditRecipe {
+    std::string style;        // e.g. "vlog", "cinematic", "fast", "calm", "documentary"
+    std::string look;         // e.g. "Film print", "Warm film", "Golden hour", ...
+    bool beat_sync = true;
+    bool captions = false;
+    bool sfx = false;
+    double target_seconds = 0.0;
+};
+
 // ============================================================================
 // 4. Local Transcripts, Scene Tags, Media Notes & Contact Sheet / Frame Encoding
 // ============================================================================
@@ -245,6 +266,7 @@ struct AsrTranscribeResult {
     std::string status;   // "ready", "no_speech", "unavailable", "failed"
     std::string backend;  // "cache", "sidecar", "whisper.cpp", "vad_segments", "none"
     std::string note;
+    std::string model_used;
     Transcript transcript;
 };
 
@@ -321,5 +343,103 @@ SilenceCutReport remove_silences_in_project(
     const SilenceCutOptions& opts = {},
     const std::unordered_map<std::string, std::vector<float>>* predecoded_pcm = nullptr
 );
+
+// ============================================================================
+// 6. Unified Local AI Model Registry & Inference Router (v1.5.0)
+// ============================================================================
+
+struct BuiltinModelSpec {
+    std::string id;
+    std::string kind;        // "whisper" | "face_onnx" | "vision_onnx" | "aesthetic_onnx"
+    std::string filename;
+    std::string display_name;
+    std::string hf_path;     // relative path under huggingface.co / hf-mirror.com
+    uint64_t approx_bytes = 0;
+    bool recommended = false;
+};
+
+struct InstalledModelEntry {
+    std::string id;
+    std::string kind;
+    std::string filename;
+    std::string path;
+    uint64_t bytes = 0;
+    std::string sha256;
+    std::string installed_at;
+};
+
+struct ModelRegistrySnapshot {
+    int version = 1;
+    std::string models_dir;
+    std::string registry_path;
+    std::unordered_map<std::string, std::string> active; // kind -> model id
+    std::unordered_map<std::string, InstalledModelEntry> installed; // id -> entry
+};
+
+struct ModelOperationResult {
+    bool ok = false;
+    std::string error;
+    std::string model_id;
+    std::string path;
+    std::string sha256;
+    uint64_t bytes = 0;
+    std::string url;
+};
+
+struct VisionModelRoutingInfo {
+    std::string model_used;     // active model id or "builtin_cv"
+    std::string model_source;   // "onnx_runtime" | "registered_model_fallback_cv" | "builtin_cv"
+    std::string face_model;
+    std::string vision_model;
+    std::string aesthetic_model;
+    bool onnx_runtime_loaded = false;
+};
+
+/// Returns `<ai_cache_root>/Models` (auto-created).
+std::string models_cache_dir();
+
+/// Computes lowercase hex SHA-256 digest of a local file (streaming 64KB chunks, zero external deps).
+std::string compute_file_sha256_hex(const std::string& file_path);
+
+/// Returns the 7 built-in model specs shared 1:1 with the desktop UI ModelManager.
+const std::vector<BuiltinModelSpec>& builtin_model_catalog();
+
+/// Finds a built-in spec by id (returns nullptr if unknown).
+const BuiltinModelSpec* find_builtin_model_spec(const std::string& model_id);
+
+/// Reads `<ai_cache_root>/Models/registry.json` (and reconciles missing files on disk cleanly).
+ModelRegistrySnapshot load_model_registry();
+
+/// Atomically writes `<ai_cache_root>/Models/registry.json`.
+bool save_model_registry(const ModelRegistrySnapshot& snap);
+
+/// Returns the verified on-disk path of the currently active model for `kind` ("whisper", "face_onnx", "vision_onnx", "aesthetic_onnx"), or empty string.
+std::string resolve_active_model_path(const std::string& kind, std::string* out_model_id = nullptr);
+
+/// Registers an existing local `.bin`/`.onnx` file into the registry under `model_id` (optionally copying into Models/ dir).
+ModelOperationResult register_local_model(
+    const std::string& model_id,
+    const std::string& local_file_path,
+    bool copy_into_models_dir = false,
+    bool activate = true
+);
+
+/// Sets an installed model as active for its kind.
+ModelOperationResult activate_installed_model(const std::string& model_id);
+
+/// Deletes an installed model entry (and optionally removes its file if located inside Models/ dir).
+ModelOperationResult delete_installed_model(const std::string& model_id, bool remove_file = true);
+
+/// Downloads a built-in model to `<Models>/<filename>` via safe curl subprocess (honors `OPENEDITROOM_MODEL_BASE_URL`
+/// and `mirror`), verifies optional SHA-256, cleans `.part` on failure, and registers into `registry.json`.
+ModelOperationResult download_builtin_model(
+    const std::string& model_id,
+    const std::string& mirror = "official",
+    const std::string& expected_sha256 = "",
+    bool activate = true
+);
+
+/// Probes registered active ONNX vision/face/aesthetic models and optional ONNX Runtime session capability.
+VisionModelRoutingInfo probe_vision_model_routing();
 
 } // namespace openeditroom

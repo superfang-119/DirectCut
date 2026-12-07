@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import type { AgentClientStatus, McpServerStatus, UpdaterStatus } from '../../../preload/index.d'
+import type {
+  AgentClientStatus,
+  McpServerStatus,
+  ModelDownloadProgress,
+  ModelListItem,
+  ModelManagerSnapshot,
+  ModelMirrorMode,
+  UpdaterStatus
+} from '../../../preload/index.d'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { setShortcutRecordingActive } from '../hooks/useEditorShortcuts'
 import {
@@ -24,14 +32,23 @@ import {
 } from '../utils/shortcuts'
 
 export type ThemePreference = 'dark' | 'grey' | 'amber' | 'light' | 'system'
-export type SettingsTabId = 'general' | 'shortcuts' | 'ai' | 'updates'
+export type SettingsTabId = 'general' | 'shortcuts' | 'ai' | 'models' | 'updates'
 export type TimeDisplayStyle = 'timecode' | 'seconds'
+
+function formatBytesHuman(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${Math.round(bytes)} B`
+}
 
 interface SettingsModalProps {
   language: AppLanguage
   theme: ThemePreference
   resolvedTheme: 'dark' | 'grey' | 'amber' | 'light'
   initialTab?: SettingsTabId
+  onActiveTabChange?: (tab: SettingsTabId) => void
   timeStyle?: TimeDisplayStyle
   autoSaveEnabled?: boolean
   hideMagic?: boolean
@@ -145,6 +162,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   theme,
   resolvedTheme,
   initialTab = 'general',
+  onActiveTabChange,
   timeStyle = 'timecode',
   autoSaveEnabled = true,
   hideMagic = false,
@@ -180,6 +198,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [agentClients, setAgentClients] = useState<AgentClientStatus[]>([])
   const [cliPath, setCliPath] = useState('')
   const [agentBusyId, setAgentBusyId] = useState<string | null>(null)
+
+  // Models tab state
+  const [modelsSnap, setModelsSnap] = useState<ModelManagerSnapshot | null>(null)
+  const [modelProgressMap, setModelProgressMap] = useState<Record<string, ModelDownloadProgress>>({})
+  const [modelBusyId, setModelBusyId] = useState<string | null>(null)
 
   // Updates tab state
   const [updater, setUpdater] = useState<UpdaterStatus | null>(null)
@@ -236,6 +259,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     void window.openEditroom?.getMcpStatus?.().then((st) => st && setMcpStatus(st))
     void window.openEditroom?.getAgentClients?.().then((list) => Array.isArray(list) && setAgentClients(list))
     void window.openEditroom?.getCliPath?.().then((p) => typeof p === 'string' && setCliPath(p))
+  }, [activeTab])
+
+  // Load & subscribe Model Manager snapshot when Models tab is opened
+  useEffect(() => {
+    if (activeTab !== 'models') return
+    void window.openEditroom?.listModels?.().then((snap) => {
+      if (snap) setModelsSnap(snap)
+    })
+    const off = window.openEditroom?.onModelProgress?.((ev) => {
+      setModelProgressMap((prev) => ({ ...prev, [ev.id]: ev }))
+      if (ev.state === 'done' || ev.state === 'cancelled' || ev.state === 'error') {
+        void window.openEditroom?.listModels?.().then((snap) => {
+          if (snap) setModelsSnap(snap)
+        })
+      }
+    })
+    return () => off?.()
   }, [activeTab])
 
   // Load & subscribe updater status when Updates tab is opened
@@ -380,12 +420,166 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (st) setUpdater(st)
   }
 
+  const handleModelDownload = async (id: string): Promise<void> => {
+    setModelBusyId(id)
+    try {
+      const res = await window.openEditroom?.downloadModel?.(id)
+      if (res?.snapshot) setModelsSnap(res.snapshot)
+      if (res && !res.ok && res.error && res.error !== 'Download cancelled') {
+        onToast?.(res.error, 3200)
+      } else if (res?.ok) {
+        onToast?.(zh ? `模型 ${id} 已下载并验证` : `Model ${id} installed`, 2400)
+      }
+    } finally {
+      setModelBusyId(null)
+    }
+  }
+
+  const handleModelCancel = async (id: string): Promise<void> => {
+    await window.openEditroom?.cancelModelDownload?.(id)
+  }
+
+  const handleModelActivate = async (id: string): Promise<void> => {
+    const res = await window.openEditroom?.activateModel?.(id)
+    if (res?.snapshot) setModelsSnap(res.snapshot)
+    if (res?.ok) onToast?.(zh ? `已设为默认激活模型：${id}` : `Activated model: ${id}`, 2000)
+  }
+
+  const handleModelImport = async (id: string): Promise<void> => {
+    setModelBusyId(id)
+    try {
+      const res = await window.openEditroom?.importLocalModel?.(id)
+      if (res?.snapshot) setModelsSnap(res.snapshot)
+      if (res?.ok) {
+        onToast?.(zh ? `已导入本地模型：${id}` : `Imported local model: ${id}`, 2400)
+      } else if (res && !res.canceled && res.error) {
+        onToast?.(res.error, 3000)
+      }
+    } finally {
+      setModelBusyId(null)
+    }
+  }
+
+  const handleModelDelete = async (id: string): Promise<void> => {
+    const res = await window.openEditroom?.deleteModel?.(id)
+    if (res?.snapshot) setModelsSnap(res.snapshot)
+    if (res?.ok) onToast?.(zh ? `已删除模型释放磁盘：${id}` : `Deleted model: ${id}`, 2200)
+  }
+
+  const handleSwitchMirror = async (mirror: ModelMirrorMode): Promise<void> => {
+    const snap = await window.openEditroom?.setModelMirror?.(mirror)
+    if (snap) setModelsSnap(snap)
+  }
+
   const tabs: Array<{ id: SettingsTabId; label: string }> = [
     { id: 'general', label: zh ? '常规与外观' : 'General' },
     { id: 'shortcuts', label: zh ? '快捷键' : 'Shortcuts' },
     { id: 'ai', label: zh ? 'AI 与代理' : 'AI & Agents' },
+    { id: 'models', label: zh ? '模型管理' : 'Models' },
     { id: 'updates', label: zh ? '更新与关于' : 'Updates' }
   ]
+
+  const renderModelCard = (item: ModelListItem): React.ReactElement => {
+    const liveProg = modelProgressMap[item.id] ?? item.downloading
+    const isDownloading = liveProg?.state === 'downloading' || liveProg?.state === 'verifying'
+    const pct = Math.max(0, Math.min(100, Math.round((liveProg?.progress ?? 0) * 100)))
+    const sizeText = item.installed && item.bytesOnDisk ? formatBytesHuman(item.bytesOnDisk) : `~${formatBytesHuman(item.approxBytes)}`
+
+    return (
+      <div key={item.id} className={`model-card ${item.active ? 'is-active' : item.installed ? 'is-installed' : ''}`}>
+        <div className="model-card-top">
+          <div style={{ minWidth: 0 }}>
+            <div className="model-card-title-row">
+              <span className="model-card-name">{item.name}</span>
+              {item.recommended && (
+                <span className="model-badge is-rec">{zh ? '推荐' : 'Recommended'}</span>
+              )}
+              {item.active && (
+                <span className="model-badge is-active">{zh ? '当前默认' : 'Active'}</span>
+              )}
+              {item.installed && !item.active && (
+                <span className="model-badge is-installed">{zh ? '已安装' : 'Installed'}</span>
+              )}
+            </div>
+            <div className="model-card-meta mono">
+              <span>{item.filename}</span>
+              <span>·</span>
+              <span>{sizeText}</span>
+              {item.sha256 && (
+                <>
+                  <span>·</span>
+                  <span title={item.sha256}>sha256:{item.sha256.slice(0, 8)}</span>
+                </>
+              )}
+            </div>
+            <div className="settings-hint" style={{ marginTop: 3 }}>
+              {zh ? item.descriptionZh : item.descriptionEn}
+            </div>
+          </div>
+          <div className="model-card-actions">
+            {isDownloading ? (
+              <button type="button" className="tool-btn" onClick={() => void handleModelCancel(item.id)}>
+                {zh ? '取消' : 'Cancel'}
+              </button>
+            ) : item.installed ? (
+              <>
+                {!item.active && (
+                  <button type="button" className="pill-btn active" onClick={() => void handleModelActivate(item.id)}>
+                    {zh ? '设为默认' : 'Activate'}
+                  </button>
+                )}
+                <button type="button" className="tool-btn" onClick={() => void handleModelDelete(item.id)}>
+                  {zh ? '删除' : 'Delete'}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="pill-btn prominent"
+                  disabled={modelBusyId === item.id}
+                  onClick={() => void handleModelDownload(item.id)}
+                >
+                  {zh ? '下载' : 'Download'}
+                </button>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  disabled={modelBusyId === item.id}
+                  onClick={() => void handleModelImport(item.id)}
+                  title={zh ? '导入本地已有的 .bin / .onnx 模型文件' : 'Import local .bin / .onnx model file'}
+                >
+                  {zh ? '导入本地' : 'Import'}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        {isDownloading && liveProg && (
+          <div className="model-progress-wrap">
+            <div className="export-progress-track">
+              <div className="export-progress-fill" style={{ width: `${Math.max(3, pct)}%` }} />
+            </div>
+            <div className="model-progress-meta mono">
+              <span>
+                {liveProg.state === 'verifying'
+                  ? zh
+                    ? '校验 SHA-256 中…'
+                    : 'Verifying SHA-256…'
+                  : `${pct}% · ${formatBytesHuman(liveProg.downloadedBytes)} / ${formatBytesHuman(liveProg.totalBytes)}`}
+              </span>
+              {liveProg.speedBps > 0 && <span>{formatBytesHuman(liveProg.speedBps)}/s</span>}
+            </div>
+          </div>
+        )}
+        {liveProg?.state === 'error' && liveProg.error && (
+          <div className="mono" style={{ fontSize: 10.5, color: '#ff6b5b', marginTop: 4 }}>
+            {liveProg.error}
+          </div>
+        )}
+      </div>
+    )
+  }
 
   const updaterStateLabel = (st: UpdaterStatus | null): string => {
     if (!st) return zh ? '尚未检查更新' : 'Not checked yet'
@@ -452,6 +646,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => {
                 setRecordingId(null)
                 setActiveTab(tab.id)
+                onActiveTabChange?.(tab.id)
               }}
             >
               {tab.label}
@@ -795,6 +990,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </>
           )}
 
+          {activeTab === 'models' && (
+            <>
+              <div className="settings-section">
+                <div className="section-label">{zh ? '本地 AI 模型存储与下载源' : 'Local AI Model Storage & Mirror'}</div>
+                <div className="models-summary-bar">
+                  <div style={{ minWidth: 0 }}>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--text)', wordBreak: 'break-all' }}>
+                      {modelsSnap?.modelsDir || 'Models/'}
+                    </div>
+                    <div className="settings-hint" style={{ marginTop: 2 }}>
+                      {zh ? '总磁盘占用：' : 'Disk Usage: '}
+                      <strong className="mono">{formatBytesHuman(modelsSnap?.totalBytes ?? 0)}</strong>
+                      {modelsSnap?.customBaseUrl && (
+                        <span className="mono" style={{ marginLeft: 8, color: 'var(--accent)' }}>
+                          [Custom Base URL]
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                    <div className="settings-seg-group">
+                      <button
+                        type="button"
+                        className={`pill-btn ${modelsSnap?.mirror !== 'hf-mirror' ? 'active' : ''}`}
+                        onClick={() => void handleSwitchMirror('official')}
+                      >
+                        HuggingFace
+                      </button>
+                      <button
+                        type="button"
+                        className={`pill-btn ${modelsSnap?.mirror === 'hf-mirror' ? 'active' : ''}`}
+                        onClick={() => void handleSwitchMirror('hf-mirror')}
+                      >
+                        HF-Mirror
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => void window.openEditroom?.openModelsFolder?.()}
+                    >
+                      {zh ? '打开目录' : 'Open Folder'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="section-label">{zh ? '语音转写模型 (whisper.cpp GGML)' : 'Speech Transcription (whisper.cpp GGML)'}</div>
+                <div className="models-card-list">
+                  {(modelsSnap?.items ?? []).filter((m) => m.kind === 'whisper').map(renderModelCard)}
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="section-label">{zh ? '视觉 / 人脸 / 美学模型 (ONNX Runtime)' : 'Vision / Face / Aesthetics (ONNX Runtime)'}</div>
+                <div className="models-card-list">
+                  {(modelsSnap?.items ?? []).filter((m) => m.kind !== 'whisper').map(renderModelCard)}
+                </div>
+              </div>
+            </>
+          )}
+
           {activeTab === 'updates' && (
             <>
               <div className="settings-section">
@@ -803,7 +1061,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.4.0'}</span>
+                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.5.0'}</span>
                       </div>
                       <div className="settings-hint" style={{ marginTop: 3 }}>
                         {updaterStateLabel(updater)}

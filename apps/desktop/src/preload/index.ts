@@ -12,8 +12,8 @@ const api = {
     ipcRenderer.invoke('media:thumbnail-jpeg', filePath, timeSec, maxEdge),
   renderAssetFrame: (filePath: string, timeSec: number, width: number, height: number) =>
     ipcRenderer.invoke('media:render-asset-frame', filePath, timeSec, width, height),
-  extractFilmstrip: (filePath: string, timesSec: number[], maxEdge = 160) =>
-    ipcRenderer.invoke('media:extract-filmstrip', filePath, timesSec, maxEdge),
+  extractFilmstrip: (filePath: string, timesSec: number[], maxEdge = 160, gradeJson?: string) =>
+    ipcRenderer.invoke('media:extract-filmstrip', filePath, timesSec, maxEdge, gradeJson),
   checkFilesExist: (paths: string[]) => ipcRenderer.invoke('media:check-exists', paths),
   fileExists: (filePath: string) => ipcRenderer.invoke('fs:file-exists', filePath),
   statFiles: (paths: string[]) => ipcRenderer.invoke('fs:stat-files', paths),
@@ -241,11 +241,33 @@ const api = {
     lastExportDir?: string
   }) => ipcRenderer.invoke('settings:set-prefs', patch),
   detectLocalModels: () => ipcRenderer.invoke('magic:detect-models'),
-  runMagic: (req: { prompt: string; playhead: number; selectedClipId?: string; previewInDraft?: boolean }) =>
-    ipcRenderer.invoke('magic:run', req),
+  launchMagicLogin: (provider: 'claude-cli' | 'codex-cli') => ipcRenderer.invoke('magic:launch-login', provider),
+  runMagic: (req: {
+    prompt: string
+    playhead: number
+    selectedClipId?: string
+    previewInDraft?: boolean
+    effort?: 'low' | 'medium' | 'high'
+  }) => ipcRenderer.invoke('magic:run', req),
   abortMagic: () => ipcRenderer.invoke('magic:abort'),
   commitMagicDraft: (token: string, skipShow = false) => ipcRenderer.invoke('magic:commit-draft', token, skipShow),
   discardMagicDraft: (token: string) => ipcRenderer.invoke('magic:discard-draft', token),
+
+  // v1.5.0: In-App Local Model Manager (shared <ai_cache_root>/Models/registry.json)
+  listModels: () => ipcRenderer.invoke('models:list'),
+  downloadModel: (id: string) => ipcRenderer.invoke('models:download', id),
+  cancelModelDownload: (id: string) => ipcRenderer.invoke('models:cancel', id),
+  activateModel: (id: string) => ipcRenderer.invoke('models:activate', id),
+  deleteModel: (id: string) => ipcRenderer.invoke('models:delete', id),
+  setModelMirror: (mirror: 'official' | 'hf-mirror') => ipcRenderer.invoke('models:set-mirror', mirror),
+  openModelsFolder: () => ipcRenderer.invoke('models:open-folder'),
+  importLocalModel: (id: string, explicitPath?: string) => ipcRenderer.invoke('models:import-local', id, explicitPath),
+  onModelProgress: (cb: (ev: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, progress: unknown): void => cb(progress)
+    ipcRenderer.on('models:progress', fn)
+    return () => ipcRenderer.removeListener('models:progress', fn)
+  },
+
   listCaseLibrary: () => ipcRenderer.invoke('cases:list'),
   loadCaseTemplate: (caseId: string, mode: 'direct' | 'animated' = 'direct') =>
     ipcRenderer.invoke('cases:load', caseId, mode)

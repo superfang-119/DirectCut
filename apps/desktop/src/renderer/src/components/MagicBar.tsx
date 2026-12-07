@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   DetectedLocalModels,
+  MagicAuthRequired,
   MagicConfig,
+  MagicEffort,
   MagicProviderKind,
   MagicRunResult
 } from '../../../preload/index.d'
@@ -29,6 +31,26 @@ interface MentionCandidate {
 
 // Preserves MagicBar draft text cleanly across close / reopen cycles
 let persistedMagicDraft = ''
+
+const EFFORT_STORAGE_KEY = 'openeditroom.magicEffort.v1'
+
+function loadStoredEffort(): MagicEffort {
+  try {
+    const v = window.localStorage.getItem(EFFORT_STORAGE_KEY)
+    if (v === 'low' || v === 'high') return v
+  } catch {
+    // ignore
+  }
+  return 'medium'
+}
+
+type MagicEngineTier = 'local' | 'cli' | 'api'
+
+function providerToEngineTier(p: MagicProviderKind): MagicEngineTier {
+  if (p === 'fastpath') return 'local'
+  if (p === 'claude-cli' || p === 'codex-cli') return 'cli'
+  return 'api'
+}
 
 const MENTION_TOKEN_RE = /@(?:playhead|selected|in-out|(?:track|folder|marker|clip|media):[^\s]+)/g
 
@@ -236,8 +258,11 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     apiKey: '',
     model: '',
     previewInDraft: true,
-    swarmEnabled: true
+    swarmEnabled: true,
+    effort: loadStoredEffort()
   })
+  const [effort, setEffort] = useState<MagicEffort>(() => loadStoredEffort())
+  const [authPending, setAuthPending] = useState<(MagicAuthRequired & { pendingPrompt: string; loginLaunched?: boolean }) | null>(null)
   const [detected, setDetected] = useState<DetectedLocalModels | null>(null)
   const [detectBusy, setDetectBusy] = useState(false)
   const [mentionState, setMentionState] = useState<{ start: number; query: string } | null>(null)
@@ -299,9 +324,17 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     void window.openEditroom?.getMagicConfig?.().then((cfg) => {
       if (cfg) {
         setConfig(cfg)
+        if (cfg.effort === 'low' || cfg.effort === 'medium' || cfg.effort === 'high') {
+          setEffort(cfg.effort)
+        }
         onSwarmEnabledChange(cfg.swarmEnabled)
       }
     })
+    if (!detected) {
+      void window.openEditroom?.detectLocalModels?.().then((res) => {
+        if (res) setDetected(res)
+      })
+    }
     window.setTimeout(() => {
       const el = inputRef.current
       if (!el) return
@@ -458,6 +491,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       }
       dismissedRef.current = false
       setShowIdeas(false)
+      setAuthPending(null)
       // Discard any stale unapplied draft before starting a new plan.
       if (activeDraftRef.current) {
         await window.openEditroom?.discardMagicDraft?.(activeDraftRef.current)
@@ -477,7 +511,8 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           prompt: text,
           playhead: playheadRef.current,
           selectedClipId: selectedClipId || undefined,
-          previewInDraft: config.previewInDraft
+          previewInDraft: config.previewInDraft,
+          effort
         })
         // Esc / dismissed guard: if user dismissed MagicBar while awaiting response, discard cleanly!
         if (dismissedRef.current) {
@@ -510,11 +545,19 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
           }
         }
+        if (res.authRequired) {
+          setAuthPending({ ...res.authRequired, pendingPrompt: text })
+          if (res.authRequired.provider === 'api') {
+            setShowSettings(true)
+          }
+          onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+        }
         if (res.needsConfig) {
           setShowSettings(true)
           onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
         }
         if (res.ok && res.appliedImmediately) {
+          setAuthPending(null)
           updatePromptValue('')
           const summary = res.reply.split('\n')[0].slice(0, 120)
           const pendingHistory = { prompt: text, mode: res.mode, summary }
@@ -522,7 +565,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
 
           if (canShow && res.showPlan && res.showPlan.ops && res.showPlan.ops.length > 0) {
             onClose()
-            onStartShowPlan?.({ ...res.showPlan, historyEntry: pendingHistory })
+            onStartShowPlan?.({ ...res.showPlan, ...(res.dag ? { dag: res.dag } : {}), historyEntry: pendingHistory })
           } else if (canShow && res.diff?.finalRoomJson) {
             const finalProj = parseProjectSafe(res.diff.finalRoomJson)
             if (finalProj) {
@@ -538,6 +581,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
               if (res.diff.ghostClips && res.diff.ghostClips.length > 0) {
                 synth.ghostClips = res.diff.ghostClips
               }
+              if (res.dag) synth.dag = res.dag
               synth.historyEntry = pendingHistory
               onClose()
               onStartShowPlan?.(synth)
@@ -564,6 +608,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     [
       busy,
       config.previewInDraft,
+      effort,
       ex.magicDraftReview,
       handleDismiss,
       onAutoEdit,
@@ -580,6 +625,76 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       updatePromptValue
     ]
   )
+
+  const handleSelectEffort = useCallback(
+    (next: MagicEffort) => {
+      setEffort(next)
+      try {
+        window.localStorage.setItem(EFFORT_STORAGE_KEY, next)
+      } catch {
+        // ignore
+      }
+      void handleSaveConfig({ effort: next })
+    },
+    [handleSaveConfig]
+  )
+
+  const handleSelectEngineTier = useCallback(
+    async (tier: MagicEngineTier) => {
+      if (tier === 'local') {
+        await handleSaveConfig({ provider: 'fastpath' })
+        return
+      }
+      if (tier === 'cli') {
+        const curCli = config.provider === 'claude-cli' || config.provider === 'codex-cli' ? config.provider : null
+        if (curCli && detected?.claudeCli && detected?.codexCli) {
+          const nextCli = curCli === 'claude-cli' ? 'codex-cli' : 'claude-cli'
+          await handleSaveConfig({ provider: nextCli, baseUrl: '', model: nextCli === 'claude-cli' ? 'claude' : 'codex' })
+          return
+        }
+        if (detected?.claudeCli) {
+          await handleSaveConfig({ provider: 'claude-cli', baseUrl: '', model: 'claude' })
+          return
+        }
+        if (detected?.codexCli) {
+          await handleSaveConfig({ provider: 'codex-cli', baseUrl: '', model: 'codex' })
+          return
+        }
+        await handleSaveConfig({ provider: 'claude-cli', baseUrl: '', model: 'claude' })
+        setShowSettings(true)
+        return
+      }
+      // API & Ollama tier
+      if (detected && detected.ollama.length > 0 && !config.apiKey) {
+        await handleSaveConfig({ provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: detected.ollama[0] })
+      } else if (detected && detected.lmstudio.length > 0 && !config.apiKey) {
+        await handleSaveConfig({ provider: 'lmstudio', baseUrl: 'http://127.0.0.1:1234/v1', model: detected.lmstudio[0] })
+      } else {
+        await handleSaveConfig({ provider: config.apiKey ? 'openai' : 'auto' })
+        if (!config.apiKey && !config.model) setShowSettings(true)
+      }
+    },
+    [config.apiKey, config.model, config.provider, detected, handleSaveConfig]
+  )
+
+  const handleLaunchAuthLogin = useCallback(async () => {
+    if (!authPending) return
+    if (authPending.provider === 'api') {
+      setShowSettings(true)
+      return
+    }
+    const res = await window.openEditroom?.launchMagicLogin?.(authPending.provider)
+    setAuthPending((prev) => (prev ? { ...prev, loginLaunched: true } : null))
+    if (res?.message) onToast(res.message)
+  }, [authPending, onToast])
+
+  const handleRetryAfterAuth = useCallback(() => {
+    if (!authPending) return
+    const replay = authPending.pendingPrompt
+    setAuthPending(null)
+    updatePromptValue(replay)
+    void runPromptText(replay)
+  }, [authPending, runPromptText, updatePromptValue])
 
   const handleApplyDraft = useCallback(async () => {
     const token = result?.draftToken
@@ -624,6 +739,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           activeDraftRef.current = ''
           const planWithHistory: MagicShowPlan = {
             ...plan,
+            ...(result.dag ? { dag: result.dag } : {}),
             historyEntry: {
               prompt: promptText,
               mode: modeText,
@@ -695,6 +811,19 @@ export const MagicBar: React.FC<MagicBarProps> = ({
 
   const recentHistory = (project.magicHistory || []).slice(0, 5)
   const diff = result?.diff
+  const activeTier = providerToEngineTier(config.provider)
+  const cliAvailable = Boolean(detected?.claudeCli || detected?.codexCli)
+  const apiAvailable = Boolean((detected?.ollama?.length ?? 0) > 0 || (detected?.lmstudio?.length ?? 0) > 0 || config.apiKey)
+  const cliStatusLabel =
+    config.provider === 'codex-cli'
+      ? 'Codex CLI'
+      : config.provider === 'claude-cli'
+        ? 'Claude CLI'
+        : detected?.claudeCli && detected?.codexCli
+          ? 'Claude / Codex'
+          : detected?.codexCli
+            ? 'Codex CLI'
+            : 'Claude CLI'
 
   return (
     <div
@@ -710,15 +839,70 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           <SparkIcon />
           <span>{ex.magicTitle}</span>
           <span className="magic-kbd mono">Ctrl+K</span>
-          <span className="magic-pill-meta mono">
-            {config.provider === 'fastpath'
-              ? 'Fast-Path 0ms'
-              : config.model
-                ? `${config.provider} · ${config.model}`
-                : 'Fast-Path + Auto LLM'}
-          </span>
+          <div className="magic-tier-switcher" role="group" aria-label={zh ? 'Magic 引擎模式' : 'Magic engine mode'}>
+            <button
+              type="button"
+              className={`magic-tier-btn ${activeTier === 'local' ? 'active' : ''}`}
+              onClick={() => void handleSelectEngineTier('local')}
+              title={zh ? '纯本地 0ms 确定性规划与 DAG 编排' : 'Zero-latency local Fast-Path & DAG planner'}
+            >
+              <span className="magic-tier-dot on" />
+              <span>{zh ? '本地 Fastpath' : 'Local'}</span>
+            </button>
+            <button
+              type="button"
+              className={`magic-tier-btn ${activeTier === 'cli' ? 'active' : ''}`}
+              onClick={() => void handleSelectEngineTier('cli')}
+              title={
+                cliAvailable
+                  ? zh
+                    ? '本机已检测到订阅 CLI，点击切换（双 CLI 存在时再点切换 Claude/Codex）'
+                    : 'Local subscription CLI detected; click to use or toggle Claude/Codex'
+                  : zh
+                    ? '未检测到 claude / codex CLI，点击打开配置'
+                    : 'No local claude/codex CLI detected yet'
+              }
+            >
+              <span className={`magic-tier-dot ${cliAvailable ? 'on' : 'off'}`} />
+              <span>{cliStatusLabel}</span>
+            </button>
+            <button
+              type="button"
+              className={`magic-tier-btn ${activeTier === 'api' ? 'active' : ''}`}
+              onClick={() => void handleSelectEngineTier('api')}
+              title={zh ? '本地 Ollama / LM Studio 或 OpenAI 兼容 API' : 'Local Ollama / LM Studio or OpenAI-compatible API'}
+            >
+              <span className={`magic-tier-dot ${apiAvailable ? 'on' : 'off'}`} />
+              <span>{config.provider === 'ollama' ? 'Ollama' : config.provider === 'lmstudio' ? 'LM Studio' : 'API / Ollama'}</span>
+            </button>
+          </div>
         </div>
         <div className="magic-bar-actions">
+          <div className="magic-effort-chip" role="group" aria-label={zh ? '规划思考深度' : 'Planning effort'}>
+            {(['low', 'medium', 'high'] as const).map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                className={`magic-effort-btn mono ${effort === lvl ? 'active' : ''}`}
+                onClick={() => handleSelectEffort(lvl)}
+                title={
+                  lvl === 'low'
+                    ? zh
+                      ? 'Low：极速轻量规划'
+                      : 'Low: fast lightweight planning'
+                    : lvl === 'medium'
+                      ? zh
+                        ? 'Med：平衡规划深度（默认）'
+                        : 'Med: balanced planning depth'
+                      : zh
+                        ? 'High：深度多步推理与精细剪辑'
+                        : 'High: deep multi-step planning'
+                }
+              >
+                {lvl === 'low' ? 'Low' : lvl === 'medium' ? 'Med' : 'High'}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className={`tool-btn ${swarmEnabled ? 'active' : ''}`}
@@ -1082,12 +1266,50 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         </div>
       )}
 
+      {authPending && (
+        <div className="magic-auth-banner">
+          <div className="magic-auth-info">
+            <span className="magic-mode-badge mono">AUTH 401</span>
+            <span className="magic-auth-text">
+              {authPending.provider === 'api'
+                ? zh
+                  ? 'API 鉴权失败（401/未授权）。请在上方设置中更新 API Key 后点击「立即续跑」，原指令已自动保留。'
+                  : 'API authentication failed (401). Update your API key above and click Resume — your prompt is preserved.'
+                : zh
+                  ? `${authPending.provider === 'claude-cli' ? 'Claude CLI' : 'Codex CLI'} 尚未登录或凭证过期。一键打开终端登录后点击「我已登录，立即续跑」自动重放原指令。`
+                  : `${authPending.provider === 'claude-cli' ? 'Claude CLI' : 'Codex CLI'} requires login. Sign in via terminal, then click Resume to replay your exact prompt.`}
+            </span>
+          </div>
+          <div className="magic-auth-actions">
+            {authPending.provider !== 'api' && (
+              <button type="button" className="pill-btn" onClick={() => void handleLaunchAuthLogin()}>
+                {authPending.loginLaunched
+                  ? zh
+                    ? '重新打开登录终端'
+                    : 'Reopen Login Terminal'
+                  : zh
+                    ? '一键登录 CLI'
+                    : 'Launch CLI Login'}
+              </button>
+            )}
+            <button type="button" className="pill-btn prominent" disabled={busy} onClick={handleRetryAfterAuth}>
+              {zh ? '已登录，立即续跑' : 'Signed In · Resume Prompt'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {result && (
         <div className={`magic-result-card ${result.ok ? 'ok' : 'warn'}`}>
           <div className="magic-result-top">
             <span className="magic-mode-badge mono">
               {result.mode === 'fastpath' ? 'FAST-PATH <5ms' : result.mode === 'llm' ? 'LLM TOOLS' : 'GUIDE'}
             </span>
+            {result.dag && result.dag.tasks.length > 0 && (
+              <span className="magic-dag-badge mono">
+                DAG · {Math.max(...result.dag.tasks.map((t) => t.wave)) + 1}W · {result.dag.tasks.length}T
+              </span>
+            )}
             <span className="magic-result-text">{result.reply}</span>
           </div>
 

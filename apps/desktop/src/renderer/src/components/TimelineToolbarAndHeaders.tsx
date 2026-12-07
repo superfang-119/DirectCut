@@ -72,6 +72,7 @@ interface TimelineToolbarProps {
   stripMode: boolean
   snapOn: boolean
   stickyOn: boolean
+  carryOverlays?: boolean
   skimOn: boolean
   audioScrubOn?: boolean
   inPoint?: number
@@ -92,6 +93,7 @@ interface TimelineToolbarProps {
   onToggleStrip: () => void
   onToggleSnap: () => void
   onToggleSticky: () => void
+  onToggleCarryOverlays?: () => void
   onToggleSkim: () => void
   onToggleAudioScrub?: () => void
   onSeekTo?: (sec: number) => void
@@ -107,6 +109,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   stripMode,
   snapOn,
   stickyOn,
+  carryOverlays = false,
   skimOn,
   audioScrubOn = true,
   inPoint,
@@ -127,6 +130,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   onToggleStrip,
   onToggleSnap,
   onToggleSticky,
+  onToggleCarryOverlays,
   onToggleSkim,
   onToggleAudioScrub,
   onSeekTo,
@@ -294,6 +298,19 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
         <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={onToggleStrip}>{tr.strip}</button>
         <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={onToggleSnap} title={`${tr.snap} (S)`}>{tr.snap}</button>
         <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={onToggleSticky} title={`${tr.sticky} (R)`}>{tr.sticky}</button>
+        {onToggleCarryOverlays && (
+          <button
+            className={`tool-btn ${carryOverlays ? 'active' : ''}`}
+            onClick={onToggleCarryOverlays}
+            title={
+              language === 'zh-CN'
+                ? '携带叠层：移动或磁性裁边主轨片段时同步携带上方标题/贴片叠加层'
+                : 'Carry Overlays: move or magnetic-trim upper-track titles/B-roll together with main clips'
+            }
+          >
+            {language === 'zh-CN' ? '带叠层' : 'Carry'}
+          </button>
+        )}
       </div>
     </div>
   )

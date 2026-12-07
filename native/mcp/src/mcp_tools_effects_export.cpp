@@ -247,7 +247,16 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         if (raw.empty()) throw ToolError("Give clip_ids and at least one grade setting.");
 
         std::vector<std::string> targets;
+        std::set<std::string> seen_targets;
         for (const auto& s : raw) {
+            if (s == "*") {
+                for (const auto& c : p.clips) {
+                    if ((c.kind == ClipKind::Video || c.kind == ClipKind::Image) && !p.is_track_locked(c.track_id)) {
+                        if (seen_targets.insert(c.id).second) targets.push_back(c.id);
+                    }
+                }
+                continue;
+            }
             const std::string qu = to_upper(s);
             const Clip* found = nullptr;
             for (const auto& c : p.clips) if (to_upper(c.id) == qu) { found = &c; break; }
@@ -256,8 +265,9 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             if (found->kind != ClipKind::Video && found->kind != ClipKind::Image) {
                 throw ToolError(p.clip_name(*found) + " cannot be graded with set_grade.");
             }
-            targets.push_back(found->id);
+            if (seen_targets.insert(found->id).second) targets.push_back(found->id);
         }
+        if (targets.empty()) throw ToolError("No unlocked video or image clips on the timeline to grade.");
 
         if (args.contains("look") && args["look"].is_string()) {
             const std::string lk = args["look"].get<std::string>();

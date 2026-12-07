@@ -36,6 +36,7 @@ import { getExtraTranslations } from './i18nExtra'
 import { getWaveBTranslations } from './i18nWaveB'
 import type { TimelineCanvasHandle } from './types/magicAnim'
 import {
+  amendUndoStep,
   defaultColorGrade,
   makeDefaultProject,
   makeUuid,
@@ -48,7 +49,8 @@ import {
   type MediaAsset,
   type MediaFolder,
   type Project,
-  type ScopeMode
+  type ScopeMode,
+  type UndoAmendMeta
 } from './types/project'
 
 // Lazy-loaded heavy modals & command bar (split into on-demand async chunks to slash startup JS)
@@ -160,6 +162,7 @@ export function App(): React.ReactElement {
   const [stripMode, setStripMode] = useState(true)
   const [snapOn, setSnapOn] = useState(true)
   const [stickyOn, setStickyOn] = useState(true)
+  const [carryOverlays, setCarryOverlays] = useState(false)
   const [skimOn, setSkimOn] = useState(false)
   const [isLooping, setIsLooping] = useState(true)
   const [fullscreenViewer, setFullscreenViewer] = useState(false)
@@ -202,6 +205,7 @@ export function App(): React.ReactElement {
   const [searchQuery, setSearchQuery] = useState('')
   const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all')
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null)
+  const [activeDiskDir, setActiveDiskDir] = useState<string | null>(null)
   const [showHiddenMedia, setShowHiddenMedia] = useState(false)
   const [folderDraftMode, setFolderDraftMode] = useState<FolderDraftMode>(null)
   const [folderDraftName, setFolderDraftName] = useState('')
@@ -214,9 +218,10 @@ export function App(): React.ReactElement {
     clipCount: number
   } | null>(null)
 
-  // Undo/Redo & live-drag throttle refs
+  // Undo/Redo & live-drag throttle refs (with 1.2s amendLastStep coalescing)
   const undoStackRef = useRef<Project[]>([])
   const redoStackRef = useRef<Project[]>([])
+  const undoAmendMetaRef = useRef<UndoAmendMeta | null>(null)
   const liveBaseRef = useRef<Project | null>(null)
   const isLiveDraggingRef = useRef(false)
   const syncThrottleTimerRef = useRef<number | null>(null)
@@ -647,10 +652,11 @@ export function App(): React.ReactElement {
     [markDirty]
   )
 
-  // Media assets hook with automatic ObjectURL / filmstrip / waveform GC & offline detection across all open tabs
+  // Media assets hook with automatic ObjectURL / filmstrip / LUT-graded LRU / waveform GC & background prewarm
   const {
     thumbs,
     filmstrips,
+    gradedFilmstrips,
     waveforms,
     assetBpm,
     offlinePaths,
@@ -661,6 +667,7 @@ export function App(): React.ReactElement {
     pruneUnusedAssetCaches
   } = useMediaAssets({
     project,
+    isPlaying,
     getAllActiveAssetIds,
     onAssetsImported: useCallback(
       (addedAssets: MediaAsset[]) => {
@@ -865,6 +872,7 @@ export function App(): React.ReactElement {
         patch.modal === 'shortcuts' ||
         patch.modal === 'health' ||
         patch.modal === 'settings' ||
+        patch.modal === 'models' ||
         patch.modal === 'cases'
       ) {
         pendingMcpUiRef.current.set('modal', patch.modal)
@@ -873,7 +881,15 @@ export function App(): React.ReactElement {
         setShowMagicBar(patch.modal === 'magic')
         setShowShortcuts(patch.modal === 'shortcuts')
         setShowHealthModal(patch.modal === 'health')
-        setShowSettings(patch.modal === 'settings')
+        if (patch.modal === 'models') {
+          setSettingsInitialTab('models')
+          setShowSettings(true)
+        } else if (patch.modal === 'settings') {
+          setSettingsInitialTab('general')
+          setShowSettings(true)
+        } else {
+          setShowSettings(false)
+        }
         setShowCases(patch.modal === 'cases')
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
@@ -951,7 +967,9 @@ export function App(): React.ReactElement {
             : showHealthModal
               ? 'health'
               : showSettings
-                ? 'settings'
+                ? settingsInitialTab === 'models'
+                  ? 'models'
+                  : 'settings'
                 : showCases
                   ? 'cases'
                   : 'none'
@@ -999,6 +1017,7 @@ export function App(): React.ReactElement {
     showShortcuts,
     showHealthModal,
     showSettings,
+    settingsInitialTab,
     showCases,
     scopeMode,
     selectedClipId,
@@ -1093,15 +1112,21 @@ export function App(): React.ReactElement {
   )
 
   const mutateProject = useCallback(
-    (fn: (prev: Project) => Project) => {
+    (fn: (prev: Project) => Project, amendTag?: string) => {
       isLiveDraggingRef.current = false
       localSyncSeqRef.current += 1
       markDirty()
       setProject((prev) => {
         const next = fn(prev)
         if (next === prev) return prev
-        undoStackRef.current.push(prev)
-        if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+        if (amendTag) {
+          const res = amendUndoStep(undoStackRef.current, prev, undoAmendMetaRef.current, amendTag, Date.now(), 1200, 200)
+          undoAmendMetaRef.current = res.nextMeta
+        } else {
+          undoAmendMetaRef.current = null
+          undoStackRef.current.push(prev)
+          if (undoStackRef.current.length > 200) undoStackRef.current.shift()
+        }
         redoStackRef.current = []
         return next
       })
@@ -1124,6 +1149,7 @@ export function App(): React.ReactElement {
     if (!liveBaseRef.current) return
     const base = liveBaseRef.current
     liveBaseRef.current = null
+    undoAmendMetaRef.current = null
     undoStackRef.current.push(base)
     if (undoStackRef.current.length > 200) undoStackRef.current.shift()
     redoStackRef.current = []
@@ -1133,6 +1159,7 @@ export function App(): React.ReactElement {
   const doUndo = useCallback(() => {
     liveBaseRef.current = null
     isLiveDraggingRef.current = false
+    undoAmendMetaRef.current = null
     const prev = undoStackRef.current.pop()
     if (!prev) return
     localSyncSeqRef.current += 1
@@ -1146,6 +1173,7 @@ export function App(): React.ReactElement {
   const doRedo = useCallback(() => {
     liveBaseRef.current = null
     isLiveDraggingRef.current = false
+    undoAmendMetaRef.current = null
     const next = redoStackRef.current.pop()
     if (!next) return
     localSyncSeqRef.current += 1
@@ -1428,8 +1456,41 @@ export function App(): React.ReactElement {
     selectSingleClip,
     updateSelection,
     seekTo,
-    showToast
+    showToast,
+    carryOverlays
   })
+
+  const handlePruneFolders = useCallback(() => {
+    const cur = projectRef.current
+    const validIds = new Set(cur.assets.filter((a) => !offlinePaths.has(a.path)).map((a) => a.id))
+    let removedFolders = 0
+    let removedRefs = 0
+    const nextFolders: MediaFolder[] = []
+    for (const f of cur.folders ?? []) {
+      const curIds = normalizeFolderAssetIds(f)
+      const keptIds = curIds.filter((id) => validIds.has(id))
+      removedRefs += curIds.length - keptIds.length
+      if (keptIds.length > 0) {
+        nextFolders.push({ ...f, assetIDs: keptIds })
+      } else {
+        removedFolders += 1
+      }
+    }
+    if (removedFolders === 0 && removedRefs === 0) {
+      showToast(language === 'zh-CN' ? '所有目录均有效，无需清理' : 'All folders are clean', 2400)
+      return
+    }
+    mutateProject((prev) => ({ ...prev, folders: nextFolders }))
+    if (activeFolderId && !nextFolders.some((f) => f.id === activeFolderId)) {
+      setActiveFolderId(null)
+    }
+    showToast(
+      language === 'zh-CN'
+        ? `已清理 ${removedFolders} 个空目录与 ${removedRefs} 条失效引用`
+        : `Pruned ${removedFolders} empty folder(s) and ${removedRefs} stale ref(s)`,
+      2400
+    )
+  }, [activeFolderId, language, mutateProject, offlinePaths, showToast])
 
   // Confirm before deleting media assets currently referenced by timeline clips
   const requestDeleteMediaAssets = useCallback(
@@ -1802,6 +1863,11 @@ export function App(): React.ReactElement {
         const isHidden = hiddenSet.has(a.id)
         if (isHidden && !showHiddenMedia) return false
         if (activeFolderAssetSet && !activeFolderAssetSet.has(a.id)) return false
+        if (activeDiskDir) {
+          const normAssetDir = a.path.replace(/\\/g, '/')
+          const prefix = activeDiskDir.replace(/\/+$/, '') + '/'
+          if (!normAssetDir.toLowerCase().startsWith(prefix.toLowerCase())) return false
+        }
         if (mediaFilter !== 'all' && a.kind !== mediaFilter) return false
         const q = searchQuery.trim().toLowerCase()
         if (!q) return true
@@ -1809,7 +1875,7 @@ export function App(): React.ReactElement {
         if (aiSearchIds && aiSearchIds.has(a.id)) return true
         return false
       }),
-    [project.assets, hiddenSet, showHiddenMedia, activeFolderAssetSet, mediaFilter, searchQuery, aiSearchIds]
+    [project.assets, hiddenSet, showHiddenMedia, activeFolderAssetSet, activeDiskDir, mediaFilter, searchQuery, aiSearchIds]
   )
 
   const grade = selectedClip?.grade ?? defaultColorGrade()
@@ -2001,6 +2067,7 @@ export function App(): React.ReactElement {
           libWidth={libWidth}
           dragHover={dragHover}
           totalAssetsCount={project.assets.length}
+          allAssets={project.assets}
           filteredAssets={filteredAssets}
           folders={folders}
           hiddenSet={hiddenSet}
@@ -2012,6 +2079,7 @@ export function App(): React.ReactElement {
           searchQuery={searchQuery}
           mediaFilter={mediaFilter}
           activeFolderId={activeFolderId}
+          activeDiskDir={activeDiskDir}
           showHiddenMedia={showHiddenMedia}
           showCases={showCases}
           folderDraftMode={folderDraftMode}
@@ -2022,6 +2090,8 @@ export function App(): React.ReactElement {
           onSearchQueryChange={setSearchQuery}
           onMediaFilterChange={setMediaFilter}
           onActiveFolderChange={setActiveFolderId}
+          onActiveDiskDirChange={setActiveDiskDir}
+          onPruneFolders={handlePruneFolders}
           onToggleShowHidden={() => setShowHiddenMedia((v) => !v)}
           onFolderDraftModeChange={setFolderDraftMode}
           onFolderDraftNameChange={setFolderDraftName}
@@ -2155,6 +2225,7 @@ export function App(): React.ReactElement {
           stripMode={stripMode}
           snapOn={snapOn}
           stickyOn={stickyOn}
+          carryOverlays={carryOverlays}
           skimOn={skimOn}
           audioScrubOn={audioScrubOn}
           inPoint={project.inPoint}
@@ -2175,6 +2246,7 @@ export function App(): React.ReactElement {
           onToggleStrip={() => setStripMode((v) => !v)}
           onToggleSnap={() => setSnapOn((v) => !v)}
           onToggleSticky={() => setStickyOn((v) => !v)}
+          onToggleCarryOverlays={() => setCarryOverlays((v) => !v)}
           onToggleSkim={() => setSkimOn((v) => !v)}
           onToggleAudioScrub={toggleAudioScrubbing}
           onSeekTo={(sec) => seekTo(sec)}
@@ -2210,6 +2282,7 @@ export function App(): React.ReactElement {
             project={project}
             thumbs={thumbs}
             filmstrips={filmstrips}
+            gradedFilmstrips={gradedFilmstrips}
             waveforms={waveforms}
             selectedClipId={selectedClipId}
             selectedClipIds={selectedClipIds}
@@ -2217,6 +2290,7 @@ export function App(): React.ReactElement {
             stripMode={stripMode}
             snapOn={snapOn}
             stickyOn={stickyOn}
+            carryOverlays={carryOverlays}
             skimOn={skimOn}
             audioScrubOn={audioScrubOn}
             isPlaying={isPlaying}
@@ -2301,12 +2375,13 @@ export function App(): React.ReactElement {
             theme={theme}
             resolvedTheme={resolvedTheme}
             initialTab={settingsInitialTab}
+            onActiveTabChange={setSettingsInitialTab}
             timeStyle={timeStyle}
             autoSaveEnabled={autoSaveEnabled}
             hideMagic={hideMagic}
             swarmEnabled={swarmEnabled}
             mcpPort={mcpStatus?.port || 47920}
-            mcpToolCount={mcpStatus?.toolCount ?? 65}
+            mcpToolCount={mcpStatus?.toolCount ?? 66}
             onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
             onChangeTheme={handleChangeTheme}
             onChangeTimeStyle={handleChangeTimeStyle}

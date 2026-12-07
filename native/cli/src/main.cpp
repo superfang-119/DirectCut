@@ -1119,7 +1119,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.4.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.5.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1131,7 +1131,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_65", tool_count == 65, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_66", tool_count == 66, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1307,8 +1307,8 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 65 &&
-          ws_j.value("version", "") == "1.4.0");
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 66 &&
+          ws_j.value("version", "") == "1.5.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1965,7 +1965,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.4.0" && ws_j.value("tool_count", 0) == 65 &&
+              ws_j.value("version", "") == "1.5.0" && ws_j.value("tool_count", 0) == 66 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -4848,7 +4848,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "1.4.0") version_131_ok = true;
+                if (wj.value("version", "") == "1.5.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -5416,8 +5416,517 @@ void test_v140_deep_parity_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_v150_deep_magic_stability_models_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v150_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    // Helper: create solid-color PNG (fast & deterministic for bright/dark CV discrimination)
+    auto write_solid_png = [&](const std::string& fname, uint8_t r, uint8_t g, uint8_t b) -> std::string {
+        constexpr uint32_t W = 160, H = 90;
+        std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4, 255);
+        for (size_t i = 0; i < rgba.size(); i += 4) {
+            rgba[i + 0] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+        }
+        const auto png = encode_rgba_to_png(rgba.data(), W, H);
+        const fs::path p = tmp_dir / utf8_to_path(fname);
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        return path_to_generic_utf8(p);
+    };
+
+    // Helper: create 128 BPM kick-pulse 48kHz stereo WAV for Beat-Sync verification
+    auto write_128bpm_wav = [&](const std::string& fname, double dur_sec) -> std::string {
+        constexpr uint32_t kSr = 48000;
+        const uint32_t frames = static_cast<uint32_t>(std::lround(dur_sec * kSr));
+        std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2, 0);
+        const double beat_period = 60.0 / 128.0;
+        for (uint32_t i = 0; i < frames; ++i) {
+            const double t = static_cast<double>(i) / kSr;
+            const double local = std::fmod(t, beat_period);
+            double v = 0.0;
+            if (local < 0.08) {
+                const double env = std::exp(-local * 45.0);
+                v = 0.85 * env * std::sin(2.0 * 3.14159265 * (65.0 + 90.0 * env) * local);
+            }
+            const int16_t s = static_cast<int16_t>(std::lround(std::clamp(v, -1.0, 1.0) * 32000.0));
+            pcm[i * 2] = s; pcm[i * 2 + 1] = s;
+        }
+        const uint32_t data_bytes = static_cast<uint32_t>(pcm.size() * sizeof(int16_t));
+        const uint32_t riff_size = 36u + data_bytes, fmt_sz = 16u, byte_rate = kSr * 4u;
+        const uint16_t pcm_fmt = 1u, ch = 2u, align = 4u, bits = 16u;
+        const fs::path p = tmp_dir / utf8_to_path(fname);
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write("RIFF", 4); ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+        ofs.write("WAVE", 4); ofs.write("fmt ", 4);
+        ofs.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+        ofs.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+        ofs.write(reinterpret_cast<const char*>(&ch), 2);
+        ofs.write(reinterpret_cast<const char*>(&kSr), 4);
+        ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+        ofs.write(reinterpret_cast<const char*>(&align), 2);
+        ofs.write(reinterpret_cast<const char*>(&bits), 2);
+        ofs.write("data", 4); ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+        ofs.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(data_bytes));
+        return path_to_generic_utf8(p);
+    };
+
+    const std::string bright_png = write_solid_png("bright_scene.png", 230, 210, 185);
+    const std::string dark_png   = write_solid_png("dark_scene.png", 18, 20, 24);
+    const std::string mid_mp4    = path_to_generic_utf8(tmp_dir / "color_motion.mp4");
+    (void)generate_synthetic_test_mp4(mid_mp4, 320, 180, 30.0, 3.0, 440.0);
+    const std::string beat_wav   = write_128bpm_wav("beat_128.wav", 8.0);
+
+    // 1. Speech mid-word cut protection (`snap_cut_avoid_speech_midword`) + multi-slot `LocalRecipe` + `effort`
+    {
+        Transcript tr;
+        tr.language = "en";
+        tr.words = {
+            {0.20, 0.55, "Hello"}, {0.58, 1.00, "everyone"}, {1.03, 1.35, "today."},
+            {2.05, 2.45, "Welcome"}, {2.48, 3.15, "back."}
+        };
+        const double snapped = snap_cut_avoid_speech_midword(0.85, tr, 4.0, 0.75);
+        bool lands_in_word = false;
+        for (const auto& w : tr.words) {
+            if (snapped > w.start + 0.015 && snapped < w.end - 0.015) lands_in_word = true;
+        }
+        const bool snap_ok = (!lands_in_word && std::abs(snapped - 0.85) <= 0.75 && std::abs(snapped - 0.85) > 0.05);
+
+        Project rp = Project::make_default();
+        const auto pr = probe_media_file(mid_mp4);
+        if (pr.ok) {
+            rp.assets.push_back(pr.asset);
+            Clip vc; vc.id = "C_REC_1"; vc.track_id = rp.video_tracks[0].id; vc.kind = ClipKind::Video;
+            vc.asset_id = pr.asset.id; vc.start = 0.0; vc.duration = 2.5;
+            rp.clips.push_back(vc);
+        }
+        MagicContext mctx{0.0, "", "high"};
+        const auto rec_plan = plan_magic_fast_path(
+            rp, "Make a cinematic vlog edit with Film print look, captions and sfx \"Summer\"", mctx
+        );
+        bool has_look = false, has_cap = false, has_sfx = false, has_title = false, has_health = false;
+        for (const auto& st : rec_plan.steps) {
+            if (st.tool == "set_grade") has_look = true;
+            if (st.tool == "set_captions") has_cap = true;
+            if (st.tool == "import_media" || st.tool == "add_clip") has_sfx = true;
+            if (st.tool == "add_title") has_title = true;
+            if (st.tool == "project_health_check") has_health = true;
+        }
+        const auto dag_j = magic_dag_to_json(rec_plan.dag_tasks);
+        const bool recipe_ok = rec_plan.matched && rec_plan.route == "local_recipe" &&
+                               rec_plan.effort == "high" && has_look && has_cap && has_sfx && has_title && has_health &&
+                               dag_j["tasks"].is_array() && dag_j["tasks"].size() == rec_plan.steps.size();
+
+        // Empty-timeline LocalRecipe must still schedule `set_grade(["*"])` after `auto_edit` and never fabricate `, sfx`.
+        Project empty_rp = Project::make_default();
+        if (pr.ok) empty_rp.assets.push_back(pr.asset);
+        const auto empty_rec = plan_magic_fast_path(
+            empty_rp, "Make a cinematic edit with Film print look and sfx", MagicContext{0.0, "", "medium"}
+        );
+        bool empty_has_star_grade = false;
+        bool empty_summary_honest = (empty_rec.summary.find("sfx") == std::string::npos &&
+                                     empty_rec.summary.find("Film print") != std::string::npos);
+        for (const auto& st : empty_rec.steps) {
+            if (st.tool == "set_grade" && st.arguments.contains("clip_ids") &&
+                st.arguments["clip_ids"].is_array() && !st.arguments["clip_ids"].empty() &&
+                st.arguments["clip_ids"][0] == "*") {
+                empty_has_star_grade = true;
+            }
+        }
+        // Verify wildcard set_grade(["*"]) actually grades clips via MCP.
+        DecoderPool sdp(2);
+        McpEngine seng(sdp, gpu);
+        seng.load_project(rp);
+        const auto star_resp = seng.call_tool("set_grade", {{"clip_ids", {"*"}}, {"look", "Film print"}}, "V150", "");
+        const auto star_snap = seng.snapshot_project();
+        const bool star_grade_exec_ok = !star_resp.value("isError", true) && !star_snap.clips.empty() &&
+                                        star_snap.clips[0].grade.has_value() &&
+                                        star_snap.clips[0].grade->look.value_or("") == "Film print";
+
+        check("V150_MAGIC.speech_safe_cut_and_local_recipe",
+              snap_ok && recipe_ok && empty_has_star_grade && empty_summary_honest && star_grade_exec_ok,
+              "snap=" + std::to_string(snapped) + " recipe_steps=" + std::to_string(rec_plan.steps.size()) +
+              " star_grade=" + std::string(empty_has_star_grade && star_grade_exec_ok ? "1" : "0"));
+    }
+
+    // 2. LocalImprover: keepOnly / takeOut + Beat-Sync cuts + procedural 48kHz stereo SFX placement
+    {
+        Project ip = Project::make_default();
+        if (ip.audio_tracks.size() < 2) ip.audio_tracks.push_back(Track::make(TrackKind::Audio));
+        const auto p_bright = probe_media_file(bright_png);
+        const auto p_dark   = probe_media_file(dark_png);
+        const auto p_vid    = probe_media_file(mid_mp4);
+        const auto p_mus    = probe_media_file(beat_wav);
+        if (p_bright.ok) ip.assets.push_back(p_bright.asset);
+        if (p_dark.ok)   ip.assets.push_back(p_dark.asset);
+        if (p_vid.ok)    ip.assets.push_back(p_vid.asset);
+        if (p_mus.ok)    ip.assets.push_back(p_mus.asset);
+
+        Clip c_b; c_b.id = "C_BRIGHT"; c_b.track_id = ip.video_tracks[0].id; c_b.kind = ClipKind::Image;
+        c_b.asset_id = p_bright.asset.id; c_b.start = 0.0; c_b.duration = 2.1;
+        Clip c_d; c_d.id = "C_DARK"; c_d.track_id = ip.video_tracks[0].id; c_d.kind = ClipKind::Image;
+        c_d.asset_id = p_dark.asset.id; c_d.start = 2.1; c_d.duration = 2.0;
+        Clip c_v; c_v.id = "C_VID"; c_v.track_id = ip.video_tracks[0].id; c_v.kind = ClipKind::Video;
+        c_v.asset_id = p_vid.asset.id; c_v.start = 4.1; c_v.duration = 2.2;
+        Clip c_m; c_m.id = "C_MUS"; c_m.track_id = ip.audio_tracks[1].id; c_m.kind = ClipKind::Audio;
+        c_m.asset_id = p_mus.asset.id; c_m.start = 0.0; c_m.duration = 7.0;
+        ip.clips = {c_b, c_d, c_v, c_m};
+
+        const auto p_take = plan_magic_fast_path(ip, "take out dark shots", MagicContext{0.0, ""});
+        bool take_ok = p_take.matched && !p_take.steps.empty() && p_take.steps[0].tool == "delete_clips";
+        if (take_ok) {
+            const auto& ids = p_take.steps[0].arguments["clip_ids"];
+            take_ok = ids.is_array() && ids.size() == 1 && ids[0] == "C_DARK";
+        }
+
+        const auto p_keep = plan_magic_fast_path(ip, "keep only bright shots", MagicContext{0.0, ""});
+        bool keep_ok = p_keep.matched && !p_keep.steps.empty() && p_keep.steps[0].tool == "delete_clips";
+        if (keep_ok) {
+            bool dropped_dark = false, dropped_bright = false;
+            for (const auto& id : p_keep.steps[0].arguments["clip_ids"]) {
+                if (id == "C_DARK") dropped_dark = true;
+                if (id == "C_BRIGHT") dropped_bright = true;
+            }
+            keep_ok = dropped_dark && !dropped_bright;
+        }
+
+        const auto p_beat = plan_magic_fast_path(ip, "sync cuts to the beat", MagicContext{0.0, ""});
+        bool beat_has_trim = false;
+        bool beat_all_ripple = true;
+        for (const auto& st : p_beat.steps) {
+            if (st.tool == "trim_clip") {
+                beat_has_trim = true;
+                if (!st.arguments.value("ripple", false)) beat_all_ripple = false;
+            }
+        }
+        // Execute Beat-Sync plan on MCP engine and confirm all 3 visual shots survive intact with zero overlap.
+        bool beat_exec_intact = false;
+        if (p_beat.matched && beat_has_trim && beat_all_ripple) {
+            DecoderPool bdp(2);
+            McpEngine beng(bdp, gpu);
+            beng.load_project(ip);
+            bool steps_ok = true;
+            for (const auto& st : p_beat.steps) {
+                if (beng.call_tool(st.tool, st.arguments, "V150", "").value("isError", true)) { steps_ok = false; break; }
+            }
+            const auto bsnap = beng.snapshot_project();
+            std::vector<Clip> bvis;
+            for (const auto& c : bsnap.clips) if (c.track_id == bsnap.video_tracks[0].id) bvis.push_back(c);
+            std::sort(bvis.begin(), bvis.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
+            beat_exec_intact = steps_ok && bvis.size() == 3 &&
+                               bvis[0].id == "C_BRIGHT" && bvis[1].id == "C_DARK" && bvis[2].id == "C_VID" &&
+                               bvis[1].start >= bvis[0].end() - 1e-3 && bvis[2].start >= bvis[1].end() - 1e-3;
+        }
+        const bool beat_ok = p_beat.matched && p_beat.route == "local_improver_beat_sync" &&
+                             beat_has_trim && beat_all_ripple && beat_exec_intact;
+
+        const auto p_sfx = plan_magic_fast_path(ip, "add sfx on cuts", MagicContext{0.0, "", "medium"});
+        std::string sfx_wav_path;
+        int sfx_add_cnt = 0;
+        for (const auto& st : p_sfx.steps) {
+            if (st.tool == "import_media" && st.arguments.contains("paths") && !st.arguments["paths"].empty()) {
+                sfx_wav_path = st.arguments["paths"][0].get<std::string>();
+            }
+            if (st.tool == "add_clip") ++sfx_add_cnt;
+        }
+        bool sfx_wav_valid = false;
+        if (!sfx_wav_path.empty()) {
+            const auto sp = probe_media_file(sfx_wav_path);
+            sfx_wav_valid = sp.ok && sp.asset.kind == MediaKind::Audio && sp.asset.duration >= 0.4;
+        }
+        // Verify add_clip(gain_db: -8.0) persists onto the created audio clip.
+        bool add_clip_gain_ok = false;
+        {
+            DecoderPool gdp(2);
+            McpEngine geng(gdp, gpu);
+            geng.load_project(ip);
+            const auto gr = geng.call_tool("add_clip", {
+                {"asset_id", p_mus.asset.id}, {"track", "A1"}, {"start", 0.0}, {"duration", 1.0}, {"gain_db", -8.0}
+            }, "V150", "");
+            if (!gr.value("isError", true)) {
+                const auto gj = nlohmann::json::parse(gr["content"][0].value("text", "{}"));
+                const std::string new_cid = (gj.contains("added") && gj["added"].is_array() && !gj["added"].empty())
+                    ? gj["added"][0].value("id", "") : "";
+                const auto gsnap = geng.snapshot_project();
+                if (const auto* nc = gsnap.find_clip(new_cid)) {
+                    add_clip_gain_ok = (std::abs(nc->gain_db - (-8.0)) < 1e-4);
+                }
+            }
+        }
+        const bool sfx_ok = p_sfx.matched && sfx_add_cnt >= 1 && sfx_wav_valid && add_clip_gain_ok;
+
+        check("V150_MAGIC.keep_only_take_out_beat_sync_and_sfx",
+              take_ok && keep_ok && beat_ok && sfx_ok,
+              "take=" + std::string(take_ok ? "1" : "0") + " keep=" + std::string(keep_ok ? "1" : "0") +
+              " beat=" + std::string(beat_ok ? "1" : "0") + " sfx=" + std::to_string(sfx_add_cnt) +
+              " gain_db=" + std::string(add_clip_gain_ok ? "1" : "0"));
+    }
+
+    // 3. Exclusion selector (`except`), natural-language `reorder()`, and DAG toposort + cycle detection
+    {
+        Project op = Project::make_default();
+        const auto p1 = probe_media_file(bright_png);
+        const auto p2 = probe_media_file(dark_png);
+        const auto p3 = probe_media_file(mid_mp4);
+        MediaAsset a1 = p1.asset; a1.id = "MA_INTRO"; a1.name = "intro.png";
+        MediaAsset a2 = p2.asset; a2.id = "MA_MID";   a2.name = "middle.png";
+        MediaAsset a3 = p3.asset; a3.id = "MA_OUTRO"; a3.name = "outro.mp4";
+        op.assets = {a1, a2, a3};
+        Clip c1; c1.id = "CL_1"; c1.track_id = op.video_tracks[0].id; c1.kind = ClipKind::Image; c1.asset_id = a1.id; c1.start = 0.0; c1.duration = 2.0;
+        Clip c2; c2.id = "CL_2"; c2.track_id = op.video_tracks[0].id; c2.kind = ClipKind::Image; c2.asset_id = a2.id; c2.start = 2.0; c2.duration = 1.5;
+        Clip c3; c3.id = "CL_3"; c3.track_id = op.video_tracks[0].id; c3.kind = ClipKind::Video; c3.asset_id = a3.id; c3.start = 3.5; c3.duration = 2.0;
+        op.clips = {c1, c2, c3};
+
+        const auto p_excl = plan_magic_fast_path(op, "Apply Film print look to all clips except @clip:intro", MagicContext{0.0, ""});
+        bool excl_ok = p_excl.matched && !p_excl.steps.empty() && p_excl.steps[0].tool == "set_grade";
+        if (excl_ok) {
+            const auto& cids = p_excl.steps[0].arguments["clip_ids"];
+            bool has1 = false, has2 = false, has3 = false;
+            for (const auto& x : cids) {
+                if (x == "CL_1") has1 = true;
+                if (x == "CL_2") has2 = true;
+                if (x == "CL_3") has3 = true;
+            }
+            excl_ok = (!has1 && has2 && has3);
+        }
+
+        const auto p_swap = plan_magic_fast_path(op, "swap clip 1 and clip 3", MagicContext{0.0, ""});
+        bool swap_ok = p_swap.matched && p_swap.route == "local_reorder" && p_swap.steps.size() == 6 &&
+                       p_swap.dag_tasks.size() == 6;
+        bool swap_dag_barrier_ok = false;
+        if (swap_ok) {
+            // Every Phase-2 Place task (t4..t6) must strictly depend on ALL Phase-1 Stage tasks (t1..t3).
+            std::vector<std::string> stage_ids;
+            std::vector<const MagicDagTask*> place_tasks;
+            for (const auto& dt : p_swap.dag_tasks) {
+                if (dt.wave == 1) stage_ids.push_back(dt.id);
+                else if (dt.wave == 2) place_tasks.push_back(&dt);
+            }
+            swap_dag_barrier_ok = (stage_ids.size() == 3 && place_tasks.size() == 3);
+            for (const auto* pt : place_tasks) {
+                for (const auto& sid : stage_ids) {
+                    if (std::find(pt->after.begin(), pt->after.end(), sid) == pt->after.end()) {
+                        swap_dag_barrier_ok = false;
+                    }
+                }
+            }
+            DecoderPool rdp(2);
+            McpEngine eng(rdp, gpu);
+            eng.load_project(op);
+            for (const auto& st : p_swap.steps) {
+                const auto r = eng.call_tool(st.tool, st.arguments, "V150", "");
+                if (r.value("isError", true)) { swap_ok = false; break; }
+            }
+            if (swap_ok) {
+                auto snap = eng.snapshot_project();
+                std::vector<Clip> vis;
+                for (const auto& c : snap.clips) if (c.track_id == snap.video_tracks[0].id) vis.push_back(c);
+                std::sort(vis.begin(), vis.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
+                swap_ok = swap_dag_barrier_ok && (vis.size() == 3 && vis[0].id == "CL_3" && vis[1].id == "CL_2" && vis[2].id == "CL_1" &&
+                           vis[1].start >= vis[0].end() - 1e-3 && vis[2].start >= vis[1].end() - 1e-3);
+            }
+        }
+
+        std::vector<MagicDagTask> diamond = {
+            {"t4", {"t2", "t3"}, 0, "close_gaps", nlohmann::json::object(), "Close", "timeline"},
+            {"t2", {"t1"}, 0, "set_grade", nlohmann::json::object(), "Grade", "inspector"},
+            {"t3", {"t1"}, 0, "set_audio", nlohmann::json::object(), "Audio", "inspector"},
+            {"t1", {}, 0, "auto_edit", nlohmann::json::object(), "AutoEdit", "timeline"}
+        };
+        std::vector<MagicDagTask> sorted;
+        const bool topo_ok = toposort_magic_dag(diamond, sorted) && sorted.size() == 4 &&
+                             sorted[0].id == "t1" && sorted[0].wave == 1 &&
+                             sorted[1].wave == 2 && sorted[2].wave == 2 &&
+                             sorted[3].id == "t4" && sorted[3].wave == 3;
+        std::vector<MagicDagTask> cyclic = {
+            {"a", {"b"}, 0, "move_clip", nlohmann::json::object(), "A", "timeline"},
+            {"b", {"a"}, 0, "move_clip", nlohmann::json::object(), "B", "timeline"}
+        };
+        std::vector<MagicDagTask> cyc_out;
+        const bool cycle_rejected = !toposort_magic_dag(cyclic, cyc_out);
+
+        check("V150_MAGIC.exclude_selector_reorder_and_dag_toposort",
+              excl_ok && swap_ok && topo_ok && cycle_rejected,
+              "excl=" + std::string(excl_ok ? "1" : "0") + " swap=" + std::string(swap_ok ? "1" : "0") +
+              " topo=" + std::string(topo_ok ? "1" : "0") + " cyc_rej=" + std::string(cycle_rejected ? "1" : "0"));
+    }
+
+    // 4. Filmstrip real-time LUT pixel diff + grade cache key isolation + thumb backoff + warm_asset_cache + AudioMixer prebuffer
+    {
+        const auto strip_raw = extract_adaptive_filmstrip_cached(mid_mp4, 3.0, 160, 5, "");
+        const std::string mono_grade = R"({"look":"Mono","lookIntensity":1.0})";
+        const auto strip_mono = extract_adaptive_filmstrip_cached(mid_mp4, 3.0, 160, 5, mono_grade);
+
+        bool lut_diff_ok = (!strip_raw.empty() && strip_raw.size() == strip_mono.size() &&
+                            !strip_raw[0].empty() && !strip_mono[0].empty());
+        int raw_chroma = 0, mono_chroma = 0;
+        if (lut_diff_ok) {
+            const fs::path j_raw = tmp_dir / "fs_raw.jpg";
+            const fs::path j_mon = tmp_dir / "fs_mono.jpg";
+            { std::ofstream o1(j_raw, std::ios::binary); o1.write(reinterpret_cast<const char*>(strip_raw[0].data()), static_cast<std::streamsize>(strip_raw[0].size())); }
+            { std::ofstream o2(j_mon, std::ios::binary); o2.write(reinterpret_cast<const char*>(strip_mono[0].data()), static_cast<std::streamsize>(strip_mono[0].size())); }
+            DecoderPool dp_fs(2);
+            VideoFrameRGBA f_raw, f_mon;
+            if (dp_fs.decode_frame(path_to_generic_utf8(j_raw), 0.0, 160, f_raw) &&
+                dp_fs.decode_frame(path_to_generic_utf8(j_mon), 0.0, 160, f_mon)) {
+                const size_t mid_i = (static_cast<size_t>(f_raw.height / 2) * f_raw.width + f_raw.width / 2) * 4u;
+                raw_chroma = std::abs(int(f_raw.rgba[mid_i + 0]) - int(f_raw.rgba[mid_i + 2]));
+                mono_chroma = std::abs(int(f_mon.rgba[mid_i + 0]) - int(f_mon.rgba[mid_i + 2]));
+                lut_diff_ok = (raw_chroma > 80 && mono_chroma < 12);
+            } else {
+                lut_diff_ok = false;
+            }
+        }
+
+        const std::string missing_f = path_to_generic_utf8(tmp_dir / "does_not_exist_150.mp4");
+        reset_thumbnail_backoff(missing_f);
+        const bool miss1 = render_thumbnail_jpeg(missing_f, 0.0, 160, 6).empty();
+        const auto t_bo0 = std::chrono::steady_clock::now();
+        const bool miss2 = render_thumbnail_jpeg(missing_f, 0.0, 160, 6).empty();
+        const double bo_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_bo0).count();
+        reset_thumbnail_backoff(missing_f);
+        const bool backoff_ok = (miss1 && miss2 && bo_ms < 50.0);
+
+        PlaybackGate::shared().begin_playback();
+        const bool yield_during_play = !warm_asset_cache(mid_mp4, MediaKind::Video, 3.0);
+        PlaybackGate::shared().end_playback();
+        const bool warm_idle_ok = warm_asset_cache(mid_mp4, MediaKind::Video, 3.0);
+
+        Project ap = Project::make_default();
+        MediaAsset aa; aa.id = "MA_PB"; aa.kind = MediaKind::Audio; aa.duration = 2.0; aa.has_audio = true;
+        ap.assets.push_back(aa);
+        Clip ac; ac.id = "CA_PB"; ac.track_id = ap.audio_tracks[0].id; ac.kind = ClipKind::Audio;
+        ac.asset_id = aa.id; ac.start = 0.0; ac.duration = 1.0;
+        ap.clips.push_back(ac);
+        std::vector<float> sine_pcm(48000 * 2, 0.0f);
+        for (size_t i = 0; i < 48000; ++i) {
+            const float v = 0.4f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+            sine_pcm[i * 2] = v; sine_pcm[i * 2 + 1] = v;
+        }
+        AudioMixerCore mixer;
+        mixer.set_project(ap);
+        mixer.register_pcm_asset(aa.id, std::move(sine_pcm));
+        const size_t pre_frames = mixer.prebuffer_window(0.0, 0.25);
+        std::vector<float> buf_rt(512 * 2, 0.0f), buf_ref(512 * 2, 0.0f);
+        RealtimeMeterBlock rt_blk{};
+        mixer.render_block_realtime_fast(1024, buf_rt.data(), 512, &rt_blk);
+        mixer.render_block(1024, buf_ref.data(), 512, nullptr);
+        float max_diff = 0.0f, peak = 0.0f;
+        for (size_t i = 0; i < buf_rt.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(buf_rt[i] - buf_ref[i]));
+            peak = std::max(peak, std::abs(buf_rt[i]));
+        }
+        const bool meter_hit_ok = (rt_blk.peak_l > 0.35f && rt_blk.rms_l > 0.20f &&
+                                   rt_blk.track_count == 1 && rt_blk.track_peak_l[0] > 0.35f);
+        // Updating the project must immediately invalidate stale prebuffered frames.
+        Project empty_ap = Project::make_default();
+        mixer.set_project(empty_ap);
+        const bool invalidated_ok = (mixer.prebuffered_frames() == 0);
+        std::vector<float> buf_after(512 * 2, 1.0f);
+        RealtimeMeterBlock rt_after{};
+        mixer.render_block_realtime_fast(1024, buf_after.data(), 512, &rt_after);
+        float peak_after = 0.0f;
+        for (float v : buf_after) peak_after = std::max(peak_after, std::abs(v));
+        const bool prebuf_ok = (pre_frames == 12000 && peak > 0.35f && max_diff < 1e-5f &&
+                                meter_hit_ok && invalidated_ok && peak_after < 1e-6f);
+
+        check("V150_MEDIA.filmstrip_lut_hash_backoff_warm_and_audio_prebuffer",
+              lut_diff_ok && backoff_ok && yield_during_play && warm_idle_ok && prebuf_ok,
+              "chroma=" + std::to_string(raw_chroma) + "->" + std::to_string(mono_chroma) +
+              " bo=" + std::string(backoff_ok ? "1" : "0") + " warm=" + std::string(yield_during_play && warm_idle_ok ? "1" : "0") +
+              " prebuf=" + std::to_string(pre_frames));
+    }
+
+    // 5. Unified ModelRegistry + SHA-256 + MCP #66 model_manager + set_ui_state(modal:"models") + inference routing
+    {
+        const fs::path abc_file = tmp_dir / "sha256_abc.bin";
+        { std::ofstream o(abc_file, std::ios::binary); o.write("abc", 3); }
+        const std::string sha_abc = compute_file_sha256_hex(path_to_generic_utf8(abc_file));
+        const bool sha_ok = (sha_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        const auto orig_reg = load_model_registry();
+
+        const fs::path fake_whisper = tmp_dir / "ggml-base.bin";
+        const fs::path fake_yunet   = tmp_dir / "face_detection_yunet_2023mar.onnx";
+        { std::ofstream o(fake_whisper, std::ios::binary); o << "GGML_TEST_MODEL_V150"; }
+        { std::ofstream o(fake_yunet, std::ios::binary); o << "ONNX_YUNET_TEST_V150"; }
+
+        DecoderPool mdp(2);
+        McpEngine meng(mdp, gpu);
+        Project mp = Project::make_default();
+        const auto pv = probe_media_file(mid_mp4);
+        if (pv.ok) {
+            mp.assets.push_back(pv.asset);
+            Clip vc; vc.id = "CV_MOD"; vc.track_id = mp.video_tracks[0].id; vc.kind = ClipKind::Video;
+            vc.asset_id = pv.asset.id; vc.start = 0.0; vc.duration = 2.0;
+            mp.clips.push_back(vc);
+        }
+        meng.load_project(mp);
+
+        auto call_j = [&](const std::string& t, const nlohmann::json& a) -> std::pair<bool, nlohmann::json> {
+            const auto r = meng.call_tool(t, a, "V150", "");
+            if (r.value("isError", true)) return {false, nlohmann::json::object()};
+            try { return {true, nlohmann::json::parse(r["content"][0].value("text", "{}"))}; }
+            catch (...) { return {false, nlohmann::json::object()}; }
+        };
+
+        const auto [um_ok, um_j] = call_j("set_ui_state", {{"modal", "models"}});
+        const bool modal_models_ok = um_ok && um_j["ui_state"].value("modal", "") == "models";
+
+        const auto [ls_ok, ls_j] = call_j("model_manager", {{"action", "list"}});
+        const bool list7_ok = ls_ok && ls_j.contains("models") && ls_j["models"].is_array() && ls_j["models"].size() == 7;
+
+        const auto [rw_ok, rw_j] = call_j("model_manager", {{"action", "register_local"}, {"model_id", "whisper-base"}, {"path", path_to_generic_utf8(fake_whisper)}, {"copy", false}, {"activate", true}});
+        const auto [rf_ok, rf_j] = call_j("model_manager", {{"action", "register_local"}, {"model_id", "onnx-yunet-face"}, {"path", path_to_generic_utf8(fake_yunet)}, {"copy", false}, {"activate", true}});
+        const auto [ac_ok, ac_j] = call_j("model_manager", {{"action", "activate"}, {"model_id", "onnx-yunet-face"}});
+
+        const auto [an_ok, an_j] = call_j("analyze_media", {{"asset_id", pv.asset.id}});
+        const std::string an_used = an_j.value("model_used", "");
+        const std::string an_src  = an_j.value("model_source", "");
+        const bool an_route_ok = an_ok && an_used.find("onnx-yunet-face") != std::string::npos &&
+                                 (an_src == "registered_model_fallback_cv" || an_src == "onnx_runtime");
+
+        const auto [tr_ok, tr_j] = call_j("transcribe_media", {{"asset_id", pv.asset.id}, {"force", true}, {"vad_fallback", true}, {"apply_to_captions", false}});
+        const bool tr_route_ok = tr_ok && tr_j.value("model_used", "") == "whisper-base";
+
+        const auto [dw_ok, dw_j] = call_j("model_manager", {{"action", "delete"}, {"model_id", "whisper-base"}, {"remove_file", false}});
+        const auto [df_ok, df_j] = call_j("model_manager", {{"action", "delete"}, {"model_id", "onnx-yunet-face"}, {"remove_file", false}});
+        (void)dw_j; (void)df_j; (void)rw_j; (void)rf_j; (void)ac_j;
+
+        // Security guard: plain HTTP non-loopback host spoofs must be rejected before invoking curl.
+        const char* prev_base_env = std::getenv("OPENEDITROOM_MODEL_BASE_URL");
+        const std::string saved_base_env = prev_base_env ? std::string(prev_base_env) : std::string();
+        auto set_env_base = [](const char* val) {
+#ifdef _WIN32
+            _putenv_s("OPENEDITROOM_MODEL_BASE_URL", val ? val : "");
+#else
+            if (val && *val) setenv("OPENEDITROOM_MODEL_BASE_URL", val, 1);
+            else unsetenv("OPENEDITROOM_MODEL_BASE_URL");
+#endif
+        };
+        set_env_base("http://localhost.evil.com");
+        const auto dl_evil1 = download_builtin_model("whisper-tiny", "official", "", false);
+        set_env_base("http://localhost@evil.com");
+        const auto dl_evil2 = download_builtin_model("whisper-tiny", "official", "", false);
+        set_env_base(saved_base_env.empty() ? nullptr : saved_base_env.c_str());
+        const bool ssrf_blocked_ok = (!dl_evil1.ok && dl_evil1.error.find("Rejected unsafe") != std::string::npos &&
+                                      !dl_evil2.ok && dl_evil2.error.find("Rejected unsafe") != std::string::npos);
+
+        save_model_registry(orig_reg);
+
+        check("V150_MODELS.registry_sha256_mcp66_and_inference_routing",
+              sha_ok && modal_models_ok && list7_ok && rw_ok && rf_ok && ac_ok &&
+              an_route_ok && tr_route_ok && dw_ok && df_ok && ssrf_blocked_ok,
+              "sha=" + std::string(sha_ok ? "1" : "0") + " list7=" + std::string(list7_ok ? "1" : "0") +
+              " ssrf_blk=" + std::string(ssrf_blocked_ok ? "1" : "0") +
+              " analyze=" + an_used + "/" + an_src + " tr_model=" + tr_j.value("model_used", ""));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
-    std::cout << "=== OpenEditroom v1.4.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== OpenEditroom v1.5.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -5748,7 +6257,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.4.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== OpenEditroom v1.5.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -5931,7 +6440,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
-    std::cout << "=== OpenEditroom v1.4.0 Real-Media Benchmark (--bench-files) ===\n";
+    std::cout << "=== OpenEditroom v1.5.0 Real-Media Benchmark (--bench-files) ===\n";
     if (files.empty()) {
         std::cerr << "Usage: openeditroom-cli --bench-files <file1> [file2 ...]\n";
         return 1;
@@ -5969,7 +6478,7 @@ int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) 
 }
 
 int run_enhance_check(const std::string& file_path) {
-    std::cout << "=== OpenEditroom v1.4.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    std::cout << "=== OpenEditroom v1.5.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
     if (file_path.empty()) {
         std::cerr << "Usage: openeditroom-cli --enhance-check <audio_or_video_file>\n";
         return 1;
@@ -6054,7 +6563,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.4.0 (v1.4.0 Deep Quality & Cross-Platform Commercial | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 65 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.5.0 (v1.5.0 Deep Magic DAG, Stability & Model Manager | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 66 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -6133,7 +6642,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.4.0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.5.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -6162,6 +6671,7 @@ int main(int argc, char** argv) {
         test_wave_b_p1_parity_suite(gpu);
         test_v131_hotfix_and_p1_parity_suite(gpu);
         test_v140_deep_parity_suite(gpu);
+        test_v150_deep_magic_stability_models_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -6172,7 +6682,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.4.0\n"
+    std::cout << "OpenEditroom Native CLI v1.5.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"

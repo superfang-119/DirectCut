@@ -374,11 +374,11 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         <button
           className="pill-btn mono"
           onClick={onOpenMcpModal}
-          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 65} · :${mcpStatus?.port || 47920})`}
+          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 66} · :${mcpStatus?.port || 47920})`}
         >
           <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
           <span>
-            MCP {mcpStatus?.toolCount ?? 65}
+            MCP {mcpStatus?.toolCount ?? 66}
             <span className="titlebar-mcp-port"> · :{mcpStatus?.port || 47920}</span>
             {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
           </span>

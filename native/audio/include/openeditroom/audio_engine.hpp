@@ -98,6 +98,12 @@ public:
     /// Yields background DSP threads while realtime playback is active.
     void set_realtime_playback_active(bool active);
 
+    /// Pre-renders upcoming timeline audio blocks into a lock-free lookahead slot ring to eliminate multi-track cut jitter.
+    size_t prebuffer_window(double start_sec, double duration_sec = 0.5);
+
+    /// Returns number of prepared lookahead PCM frames currently cached in the prebuffer ring.
+    size_t prebuffered_frames() const;
+
 private:
     struct MixClip {
         Clip clip;
@@ -136,6 +142,21 @@ private:
         std::vector<ResolvedRealtimeClip> clips;
     };
 
+    struct PreparedTrackChunk {
+        float peak_l[RealtimeMeterBlock::kMaxTracks]{};
+        float peak_r[RealtimeMeterBlock::kMaxTracks]{};
+        bool clipped[RealtimeMeterBlock::kMaxTracks]{};
+    };
+
+    struct PreparedAudioRing {
+        static constexpr size_t kMeterChunkFrames = 256;
+        int64_t start_sample = 0;
+        size_t frame_count = 0;
+        std::vector<float> interleaved; // frame_count * 2
+        std::vector<std::string> track_ids;
+        std::vector<PreparedTrackChunk> track_chunks;
+    };
+
     template <typename T>
     struct LruEntry {
         std::shared_ptr<T> value;
@@ -159,6 +180,12 @@ private:
         const std::string& track_id
     );
 
+    void resolve_clips_for_range_locked(
+        double block_t0,
+        double block_t1,
+        std::vector<ResolvedRealtimeClip>& out_resolved,
+        std::vector<std::string>& out_track_ids
+    ) const;
     std::shared_ptr<const std::vector<ActivitySpan>> get_track_activity_locked(const std::string& track_id) const;
     void publish_realtime_snapshot_locked() const;
     void enforce_cache_budget_locked() const;
@@ -179,6 +206,8 @@ private:
     // Tiny swap-only mutex for publishing/acquiring immutable realtime snapshots (try_lock on audio thread).
     mutable std::mutex rt_snap_mu_;
     mutable std::shared_ptr<const RealtimeSnapshot> rt_snapshot_;
+    mutable std::shared_ptr<const PreparedAudioRing> rt_prebuffer_;
+    mutable std::atomic<uint64_t> rt_gen_{0};
 
     // Lazy-started single background DSP worker for realtime WSOLA / VoiceIsolation / Duck precomputation.
     std::condition_variable dsp_cv_;

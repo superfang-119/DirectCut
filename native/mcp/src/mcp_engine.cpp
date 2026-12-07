@@ -933,8 +933,8 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         if (args.contains("modal") && args["modal"].is_string()) {
             const std::string v = to_lower(args["modal"].get<std::string>());
-            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" && v != "health" && v != "settings" && v != "cases") {
-                throw ToolError("modal is none, export, mcp, magic, shortcuts, health, settings or cases.");
+            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" && v != "health" && v != "settings" && v != "cases" && v != "models") {
+                throw ToolError("modal is none, export, mcp, magic, shortcuts, health, settings, cases or models.");
             }
             patch["modal"] = v;
         }
@@ -965,7 +965,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "1.4.0"},
+            {"version", "1.5.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},

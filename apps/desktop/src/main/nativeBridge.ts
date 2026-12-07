@@ -144,7 +144,8 @@ interface CoreAddonModule {
   extractFilmstripAsync?: (
     filePath: string,
     timesSec: number[],
-    maxEdge: number
+    maxEdge: number,
+    gradeJson?: string
   ) => Promise<Array<Buffer | null>>
   extractWaveformAsync?: (
     filePath: string,
@@ -188,7 +189,12 @@ interface CoreAddonModule {
   autoEdit: () => NativeAutoEditResult
   autoEditAsync?: () => Promise<NativeAutoEditResult>
   searchMedia: (shows: string, said: string) => string
-  planMagicFastPath?: (prompt: string, playheadSec: number, selectedClipId: string) => string
+  planMagicFastPath?: (
+    prompt: string,
+    playheadSec: number,
+    selectedClipId: string,
+    effort?: 'low' | 'medium' | 'high'
+  ) => string
   openDraft?: () => string
   computeDraftDiff?: (token: string) => string
   commitDraft?: (token: string) => NativeCommitDraftResult
@@ -284,7 +290,7 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: 'None',
       gpuError: err instanceof Error ? err.message : String(err),
       audioAvailable: false,
-      version: '1.4.0'
+      version: '1.5.0'
     }
     return null
   }
@@ -302,7 +308,7 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '1.4.0'
+      version: '1.5.0'
     }
   )
 }

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,8 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+
+#include <nlohmann/json.hpp>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -564,13 +567,9 @@ const std::vector<uint8_t>& get_source_color_lut64(SourceColorSpace cs) {
     return lut;
 }
 
-void apply_source_color_rgba_inplace(std::vector<uint8_t>& rgba, SourceColorSpace cs) {
-    if (cs == SourceColorSpace::Standard || rgba.size() < 4) return;
-    const auto& lut = get_source_color_lut64(cs);
-    constexpr int N = 64;
-    if (lut.size() < static_cast<size_t>(N) * N * N * 4) return;
-    constexpr float kScale = static_cast<float>(N - 1) / 255.0f;
-
+void apply_lut_rgba_inplace(std::vector<uint8_t>& rgba, const std::vector<uint8_t>& lut, int N) {
+    if (N < 2 || rgba.size() < 4 || lut.size() < static_cast<size_t>(N) * N * N * 4) return;
+    const float kScale = static_cast<float>(N - 1) / 255.0f;
     const size_t total = rgba.size();
     for (size_t i = 0; i + 3 < total; i += 4) {
         const float fr = static_cast<float>(rgba[i + 0]) * kScale;
@@ -586,7 +585,7 @@ void apply_source_color_rgba_inplace(std::vector<uint8_t>& rgba, SourceColorSpac
         const float dg = fg - static_cast<float>(g0);
         const float db = fb - static_cast<float>(b0);
 
-        auto idx = [](int r, int g, int b) -> size_t {
+        auto idx = [N](int r, int g, int b) -> size_t {
             return (static_cast<size_t>(b * N + g) * N + static_cast<size_t>(r)) * 4u;
         };
         const size_t i000 = idx(r0, g0, b0), i100 = idx(r1, g0, b0);
@@ -605,6 +604,133 @@ void apply_source_color_rgba_inplace(std::vector<uint8_t>& rgba, SourceColorSpac
             rgba[i + ch] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(v)), 0, 255));
         }
     }
+}
+
+void apply_source_color_rgba_inplace(std::vector<uint8_t>& rgba, SourceColorSpace cs) {
+    if (cs == SourceColorSpace::Standard || rgba.size() < 4) return;
+    apply_lut_rgba_inplace(rgba, get_source_color_lut64(cs), 64);
+}
+
+std::string fnv1a64_hex(const std::string& payload) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : payload) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0') << std::setw(16) << h;
+    return oss.str();
+}
+
+std::optional<ColorGrade> parse_filmstrip_grade_json(const std::string& grade_json) {
+    if (grade_json.empty()) return std::nullopt;
+    try {
+        nlohmann::json j = nlohmann::json::parse(grade_json);
+        if (!j.is_object()) return std::nullopt;
+        ColorGrade g;
+        g.off = j.value("off", false);
+        if (g.off) return std::nullopt;
+
+        auto read_str = [&](const char* k) -> std::string {
+            return (j.contains(k) && j[k].is_string()) ? j[k].get<std::string>() : "";
+        };
+        const std::string lut_p = !read_str("lutPath").empty() ? read_str("lutPath") : read_str("lut_path");
+        const std::string look_s = read_str("look");
+        if (!lut_p.empty()) g.look = lut_p;
+        else if (!look_s.empty()) g.look = look_s;
+
+        if (j.contains("lookIntensity") && j["lookIntensity"].is_number()) g.look_intensity = j["lookIntensity"].get<double>();
+        else if (j.contains("look_intensity") && j["look_intensity"].is_number()) g.look_intensity = j["look_intensity"].get<double>();
+
+        if (j.contains("exposure") && j["exposure"].is_number()) g.exposure = j["exposure"].get<double>();
+        if (j.contains("contrast") && j["contrast"].is_number()) g.contrast = j["contrast"].get<double>();
+        if (j.contains("saturation") && j["saturation"].is_number()) g.saturation = j["saturation"].get<double>();
+        if (j.contains("temperature") && j["temperature"].is_number()) g.temperature = j["temperature"].get<double>();
+        if (j.contains("tint") && j["tint"].is_number()) g.tint = j["tint"].get<double>();
+
+        if (j.contains("shadowsLevel") && j["shadowsLevel"].is_number()) g.shadows_level = j["shadowsLevel"].get<double>();
+        else if (j.contains("shadows_level") && j["shadows_level"].is_number()) g.shadows_level = j["shadows_level"].get<double>();
+        if (j.contains("midtonesLevel") && j["midtonesLevel"].is_number()) g.midtones_level = j["midtonesLevel"].get<double>();
+        else if (j.contains("midtones_level") && j["midtones_level"].is_number()) g.midtones_level = j["midtones_level"].get<double>();
+        if (j.contains("highlightsLevel") && j["highlightsLevel"].is_number()) g.highlights_level = j["highlightsLevel"].get<double>();
+        else if (j.contains("highlights_level") && j["highlights_level"].is_number()) g.highlights_level = j["highlights_level"].get<double>();
+
+        auto read_wheel_or_level = [&](const char* k, WheelPoint& w, double& lvl) {
+            if (!j.contains(k)) return;
+            const auto& v = j[k];
+            if (v.is_number()) {
+                lvl = v.get<double>();
+            } else if (v.is_object()) {
+                if (v.contains("x") && v["x"].is_number()) w.x = v["x"].get<double>();
+                if (v.contains("y") && v["y"].is_number()) w.y = v["y"].get<double>();
+            } else if (v.is_array() && v.size() >= 2 && v[0].is_number() && v[1].is_number()) {
+                w.x = v[0].get<double>();
+                w.y = v[1].get<double>();
+            }
+        };
+        read_wheel_or_level("shadows", g.shadows, g.shadows_level);
+        read_wheel_or_level("midtones", g.midtones, g.midtones_level);
+        read_wheel_or_level("highlights", g.highlights, g.highlights_level);
+
+        if (g.is_neutral()) return std::nullopt;
+        return g;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+struct ThumbBackoffEntry {
+    int failures = 0;
+    int64_t mtime = -1;
+    std::chrono::steady_clock::time_point next_allowed{};
+};
+
+std::mutex& thumb_backoff_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<std::string, ThumbBackoffEntry>& thumb_backoff_map() {
+    static std::unordered_map<std::string, ThumbBackoffEntry> m;
+    return m;
+}
+
+int64_t file_mtime_safe(const std::string& file_path) {
+    std::error_code ec;
+    const fs::path fp = utf8_to_path(file_path);
+    return fs::exists(fp, ec) ? fs::last_write_time(fp, ec).time_since_epoch().count() : -1;
+}
+
+bool thumb_is_backed_off(const std::string& file_path) {
+    const int64_t mtime = file_mtime_safe(file_path);
+    std::lock_guard<std::mutex> lk(thumb_backoff_mutex());
+    auto it = thumb_backoff_map().find(file_path);
+    if (it == thumb_backoff_map().end()) return false;
+    if (it->second.mtime != mtime) {
+        thumb_backoff_map().erase(it);
+        return false;
+    }
+    return std::chrono::steady_clock::now() < it->second.next_allowed;
+}
+
+void thumb_record_outcome(const std::string& file_path, bool ok) {
+    const int64_t mtime = file_mtime_safe(file_path);
+    std::lock_guard<std::mutex> lk(thumb_backoff_mutex());
+    auto& m = thumb_backoff_map();
+    if (ok) {
+        m.erase(file_path);
+        return;
+    }
+    if (m.size() > 512) m.clear();
+    auto& e = m[file_path];
+    if (e.mtime != mtime) {
+        e.failures = 0;
+        e.mtime = mtime;
+    }
+    e.failures = std::min(5, e.failures + 1);
+    // Exponential backoff: 500ms, 1000ms, 2000ms, 4000ms, 8000ms (max 5 retries cap).
+    const int ms = 500 << (e.failures - 1);
+    e.next_allowed = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
 }
 
 SourceColorSpace detect_file_source_color_cached(const std::string& file_path) {
@@ -652,22 +778,28 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     uint32_t max_long_edge,
     int quality
 ) {
+    if (thumb_is_backed_off(file_path)) return {};
     auto permit = BlockingWork::shared().acquire();
     PlaybackGate::shared().wait_until_idle();
     StallGuard guard(15.0);
 
     std::vector<uint8_t> jpeg;
     AVFormatContext* fmt = open_fast_format(file_path);
-    if (!fmt) return jpeg;
+    if (!fmt) {
+        thumb_record_outcome(file_path, false);
+        return jpeg;
+    }
 
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
         avformat_close_input(&fmt);
+        thumb_record_outcome(file_path, false);
         return jpeg;
     }
 
     const int v_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (v_idx < 0 || (fmt->streams[v_idx]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
         avformat_close_input(&fmt);
+        thumb_record_outcome(file_path, false);
         return jpeg;
     }
 
@@ -865,6 +997,7 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     av_packet_free(&pkt);
     avcodec_free_context(&dec);
     avformat_close_input(&fmt);
+    thumb_record_outcome(file_path, !jpeg.empty());
     return jpeg;
 }
 
@@ -872,7 +1005,8 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     const std::string& file_path,
     const std::vector<double>& times_sec,
     uint32_t max_edge,
-    int quality
+    int quality,
+    const std::string& grade_json
 ) {
     std::vector<std::vector<uint8_t>> results(times_sec.size());
     if (times_sec.empty()) return results;
@@ -881,10 +1015,14 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     PlaybackGate::shared().wait_until_idle();
     StallGuard guard(15.0);
 
+    const auto parsed_grade = parse_filmstrip_grade_json(grade_json);
+    const bool has_grade = parsed_grade.has_value();
+
     const fs::path fp = utf8_to_path(file_path);
     std::string ext = path_to_utf8(fp.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (is_still_image_ext(ext)) {
+    if (is_still_image_ext(ext) && !has_grade) {
+        permit.release();
         const auto single = render_thumbnail_jpeg(file_path, 0.0, max_edge, quality);
         if (!single.empty()) {
             for (auto& slot : results) slot = single;
@@ -907,6 +1045,10 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
 
     AVStream* vs = fmt->streams[v_idx];
     const SourceColorSpace src_cs = detect_source_color_space(fmt, vs);
+    std::vector<uint8_t> grade_lut32;
+    if (has_grade) {
+        grade_lut32 = bake_combined_lut32_rgba8(*parsed_grade, std::nullopt, std::nullopt, src_cs);
+    }
     const AVCodec* dec_codec = avcodec_find_decoder(vs->codecpar->codec_id);
     if (!dec_codec) {
         avformat_close_input(&fmt);
@@ -970,7 +1112,7 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     auto encode_avframe_to_jpeg = [&](const AVFrame* src, std::vector<uint8_t>& out_jpeg) -> bool {
         if (!src || src->width <= 0 || src->height <= 0) return false;
         const auto sfmt = static_cast<AVPixelFormat>(src->format);
-        const bool need_rgba = pix_fmt_has_alpha(sfmt) || cw_rot != 0 || src_cs != SourceColorSpace::Standard;
+        const bool need_rgba = pix_fmt_has_alpha(sfmt) || cw_rot != 0 || src_cs != SourceColorSpace::Standard || !grade_lut32.empty();
 
         if (!enc || src->width != enc_src_w || src->height != enc_src_h || sfmt != enc_src_fmt) {
             reset_encoder();
@@ -1035,7 +1177,10 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
             uint8_t* dst[1] = {rgba.data()};
             int dst_ls[1] = {static_cast<int>(pre_w * 4)};
             sws_scale(sws_to_rgba, src->data, src->linesize, 0, src->height, dst, dst_ls);
-            if (src_cs != SourceColorSpace::Standard) {
+            if (!grade_lut32.empty()) {
+                // `grade_lut32` already fuses `src_cs` + Look / .cube LUT + ColorGrade adjustments.
+                apply_lut_rgba_inplace(rgba, grade_lut32, 32);
+            } else if (src_cs != SourceColorSpace::Standard) {
                 apply_source_color_rgba_inplace(rgba, src_cs);
             }
             if (pix_fmt_has_alpha(sfmt)) {
@@ -1164,7 +1309,8 @@ std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(
     const std::string& file_path,
     double duration_sec,
     uint32_t max_edge,
-    int quality
+    int quality,
+    const std::string& grade_json
 ) {
     const double dur = std::max(0.1, duration_sec);
     const int count = std::clamp(static_cast<int>(std::lround(dur * 1.5)), 24, 60);
@@ -1172,9 +1318,10 @@ std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(
     const fs::path dir = utf8_to_path(media_cache_root()) / "strip";
     std::error_code ec;
     fs::create_directories(dir, ec);
-    const fs::path cache_file = dir / (media_file_stamp_key(file_path) + "_" + std::to_string(max_edge) + ".strip");
+    const std::string grade_suffix = grade_json.empty() ? "" : ("_g" + fnv1a64_hex(grade_json));
+    const fs::path cache_file = dir / (media_file_stamp_key(file_path) + "_" + std::to_string(max_edge) + grade_suffix + ".strip");
 
-    // 1. Try persistent `.strip` cache keyed by (path, mtime, size, max_edge).
+    // 1. Try persistent `.strip` cache keyed by (path, mtime, size, max_edge[, fnv1a64(grade_json)]).
     if (fs::exists(cache_file, ec)) {
         std::ifstream ifs(cache_file, std::ios::binary);
         if (ifs) {
@@ -1208,9 +1355,12 @@ std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(
         const double frac = (count > 1) ? (static_cast<double>(i) / static_cast<double>(count - 1)) : 0.0;
         times.push_back(frac * std::max(0.0, dur - 0.04));
     }
-    auto jpegs = extract_filmstrip_jpegs(file_path, times, max_edge, quality);
+    auto jpegs = extract_filmstrip_jpegs(file_path, times, max_edge, quality, grade_json);
     if (!jpegs.empty()) {
-        const fs::path tmp_file = utf8_to_path(path_to_generic_utf8(cache_file) + ".tmp");
+        static std::atomic<uint64_t> strip_tmp_seq{0};
+        fs::path tmp_file = cache_file;
+        tmp_file += ".tmp." + std::to_string(strip_tmp_seq.fetch_add(1, std::memory_order_relaxed)) + "." +
+                    std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
         std::ofstream ofs(tmp_file, std::ios::binary | std::ios::trunc);
         if (ofs) {
             const uint32_t ver = 1;
@@ -1237,6 +1387,32 @@ std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(
         }
     }
     return jpegs;
+}
+
+void reset_thumbnail_backoff(const std::string& file_path) {
+    std::lock_guard<std::mutex> lk(thumb_backoff_mutex());
+    if (file_path.empty()) thumb_backoff_map().clear();
+    else thumb_backoff_map().erase(file_path);
+}
+
+bool warm_asset_cache(const std::string& file_path, MediaKind kind, double duration_sec) {
+    if (file_path.empty() || PlaybackGate::shared().is_playing()) return false;
+    auto permit = BlockingWork::shared().try_acquire_for(std::chrono::milliseconds(50));
+    if (!permit.acquired() || PlaybackGate::shared().is_playing()) return false;
+    // Release before calling sub-helpers that acquire BlockingWork themselves to avoid nested permit deadlock!
+    permit.release();
+
+    bool warmed = false;
+    if (kind != MediaKind::Audio) {
+        const auto thumb = render_thumbnail_jpeg(file_path, std::min(0.5, std::max(0.0, duration_sec * 0.1)), 240, 6);
+        if (!thumb.empty()) warmed = true;
+    }
+    if (PlaybackGate::shared().is_playing()) return warmed;
+    if (kind == MediaKind::Audio || kind == MediaKind::Video) {
+        const auto wf = extract_waveform(file_path, 200, false);
+        if (!wf.peak.empty()) warmed = true;
+    }
+    return warmed;
 }
 
 bool render_asset_frame_rgba(

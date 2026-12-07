@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { MediaAsset, Project } from '../types/project'
+import { hasCustomColorGrade, type MediaAsset, type Project } from '../types/project'
+
+const GRADED_STRIP_LRU_LIMIT = 24
+const THUMB_MAX_RETRIES = 5
 
 function rgbaToDataUrl(rgba: Uint8Array, w: number, h: number): string {
   const c = document.createElement('canvas')
@@ -18,6 +21,7 @@ function rgbaToDataUrl(rgba: Uint8Array, w: number, h: number): string {
 
 interface UseMediaAssetsOptions {
   project: Project
+  isPlaying?: boolean
   getAllActiveAssetIds: () => Set<string>
   onAssetsImported: (added: MediaAsset[]) => void
   onAssetReloaded?: (updated: MediaAsset) => void
@@ -27,6 +31,7 @@ interface UseMediaAssetsOptions {
 
 export function useMediaAssets({
   project,
+  isPlaying = false,
   getAllActiveAssetIds,
   onAssetsImported,
   onAssetReloaded,
@@ -35,12 +40,15 @@ export function useMediaAssets({
 }: UseMediaAssetsOptions) {
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [filmstrips, setFilmstrips] = useState<Record<string, string[]>>({})
+  const [gradedFilmstrips, setGradedFilmstrips] = useState<Record<string, string[]>>({})
   const [waveforms, setWaveforms] = useState<Record<string, ArrayLike<number>>>({})
   const [assetBpm, setAssetBpm] = useState<Record<string, number>>({})
   const [offlinePaths, setOfflinePaths] = useState<Set<string>>(() => new Set())
 
   const assetsRef = useRef<MediaAsset[]>(project.assets)
   assetsRef.current = project.assets
+  const isPlayingRef = useRef<boolean>(isPlaying)
+  isPlayingRef.current = isPlaying
   const getAllActiveAssetIdsRef = useRef(getAllActiveAssetIds)
   getAllActiveAssetIdsRef.current = getAllActiveAssetIds
   const onAssetsImportedRef = useRef(onAssetsImported)
@@ -54,13 +62,19 @@ export function useMediaAssets({
 
   const thumbRequestedRef = useRef<Set<string>>(new Set())
   const thumbObjectUrlsRef = useRef<Map<string, string>>(new Map())
+  const thumbRetryRef = useRef<Map<string, { attempts: number; timerId: number | null }>>(new Map())
   const filmstripRequestedRef = useRef<Set<string>>(new Set())
   const filmstripObjectUrlsRef = useRef<Map<string, string[]>>(new Map())
+  const gradedStripLruRef = useRef<Map<string, { sig: string; urls: string[] }>>(new Map())
   const waveformRequestedRef = useRef<Set<string>>(new Set())
 
-  // Revoke all generated ObjectURLs cleanly on unmount
+  // Revoke all generated ObjectURLs & pending retry timers cleanly on unmount
   useEffect(() => {
     return () => {
+      for (const slot of thumbRetryRef.current.values()) {
+        if (slot.timerId !== null) window.clearTimeout(slot.timerId)
+      }
+      thumbRetryRef.current.clear()
       for (const u of thumbObjectUrlsRef.current.values()) {
         URL.revokeObjectURL(u)
       }
@@ -69,6 +83,10 @@ export function useMediaAssets({
         for (const u of list) URL.revokeObjectURL(u)
       }
       filmstripObjectUrlsRef.current.clear()
+      for (const entry of gradedStripLruRef.current.values()) {
+        for (const u of entry.urls) URL.revokeObjectURL(u)
+      }
+      gradedStripLruRef.current.clear()
     }
   }, [])
 
@@ -86,6 +104,12 @@ export function useMediaAssets({
     }
     for (const id of Array.from(thumbRequestedRef.current)) {
       if (!keepIds.has(id)) thumbRequestedRef.current.delete(id)
+    }
+    for (const [id, slot] of Array.from(thumbRetryRef.current.entries())) {
+      if (!keepIds.has(id)) {
+        if (slot.timerId !== null) window.clearTimeout(slot.timerId)
+        thumbRetryRef.current.delete(id)
+      }
     }
 
     const revokedFilmstrips: string[] = []
@@ -231,6 +255,28 @@ export function useMediaAssets({
       setThumbs((prev) => ({ ...prev, ...batch }))
     }
 
+    const scheduleThumbRetry = (asset: MediaAsset, consumeAttempt = true): void => {
+      const prev = thumbRetryRef.current.get(asset.id)
+      const prevAttempts = prev?.attempts ?? 0
+      const nextAttempts = consumeAttempt ? prevAttempts + 1 : prevAttempts
+      if (nextAttempts > THUMB_MAX_RETRIES) return
+      if (prev?.timerId !== null && prev?.timerId !== undefined) window.clearTimeout(prev.timerId)
+      const delayMs = consumeAttempt ? Math.min(8000, 500 * Math.pow(2, Math.max(0, nextAttempts - 1))) : 1500
+      thumbRequestedRef.current.delete(asset.id)
+      const timerId = window.setTimeout(() => {
+        const cur = thumbRetryRef.current.get(asset.id)
+        if (cur) cur.timerId = null
+        // Yield to active playback without consuming retry quota
+        if (isPlayingRef.current) {
+          scheduleThumbRetry(asset, false)
+          return
+        }
+        const latest = assetsRef.current.find((a) => a.id === asset.id)
+        if (latest) void loadThumbnailsForAssets([latest])
+      }, delayMs)
+      thumbRetryRef.current.set(asset.id, { attempts: nextAttempts, timerId })
+    }
+
     let nextIdx = 0
     const concurrency = Math.min(4, queue.length)
     const runWorker = async (): Promise<void> => {
@@ -249,6 +295,11 @@ export function useMediaAssets({
             if (th) url = rgbaToDataUrl(th.rgba, th.width, th.height)
           }
           if (url) {
+            const prevRetry = thumbRetryRef.current.get(asset.id)
+            if (prevRetry?.timerId !== null && prevRetry?.timerId !== undefined) {
+              window.clearTimeout(prevRetry.timerId)
+            }
+            thumbRetryRef.current.delete(asset.id)
             if (isBlobUrl) {
               const old = thumbObjectUrlsRef.current.get(asset.id)
               if (old && old !== url) URL.revokeObjectURL(old)
@@ -260,9 +311,11 @@ export function useMediaAssets({
             } else if (flushTimer === null) {
               flushTimer = window.setTimeout(flush, 40)
             }
+          } else {
+            scheduleThumbRetry(asset)
           }
         } catch {
-          // ignore unreadable thumbnail for corrupt media
+          scheduleThumbRetry(asset)
         }
       }
     }
@@ -317,6 +370,143 @@ export function useMediaAssets({
       })()
     }
   }, [project.clips, project.assets, loadFilmstripForAsset])
+
+  // 250ms debounced LUT-graded filmstrip preview for graded video clips (bounded LRU=24 with ObjectURL cleanup)
+  useEffect(() => {
+    const api = window.openEditroom
+    if (!api?.extractFilmstrip) return
+    const assetById = new Map(project.assets.map((a) => [a.id, a]))
+    const activeGradedTargets: Array<{ clipId: string; asset: MediaAsset; gradeJson: string; sig: string }> = []
+    const activeClipIds = new Set<string>()
+
+    for (const c of project.clips) {
+      if (c.kind !== 'video' || !c.assetID || !hasCustomColorGrade(c.grade)) continue
+      const asset = assetById.get(c.assetID)
+      if (!asset || asset.kind !== 'video') continue
+      const gradeJson = JSON.stringify(c.grade)
+      const sig = `${asset.id}|${gradeJson}`
+      activeClipIds.add(c.id)
+      activeGradedTargets.push({ clipId: c.id, asset, gradeJson, sig })
+    }
+
+    setGradedFilmstrips((prev) => {
+      let changed = false
+      const next: Record<string, string[]> = {}
+      for (const [cid, urls] of Object.entries(prev)) {
+        if (activeClipIds.has(cid)) next[cid] = urls
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+
+    if (activeGradedTargets.length === 0) return
+
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const lru = gradedStripLruRef.current
+        for (const target of activeGradedTargets) {
+          if (cancelled) return
+          const cached = lru.get(target.sig)
+          if (cached) {
+            lru.delete(target.sig)
+            lru.set(target.sig, cached)
+            setGradedFilmstrips((prev) => (prev[target.clipId] === cached.urls ? prev : { ...prev, [target.clipId]: cached.urls }))
+            continue
+          }
+          const dur = Math.max(0.2, target.asset.duration || 1)
+          const count = 6
+          const times = Array.from({ length: count }, (_, i) => Math.min(Math.max(0, dur - 0.04), (dur * (i + 0.5)) / count))
+          try {
+            const buffers = await api.extractFilmstrip?.(target.asset.path, times, 140, target.gradeJson)
+            if (cancelled || !Array.isArray(buffers) || buffers.length === 0) continue
+            const urls: string[] = []
+            for (const buf of buffers) {
+              if (buf && buf.byteLength > 0) {
+                urls.push(URL.createObjectURL(new Blob([new Uint8Array(buf)], { type: 'image/jpeg' })))
+              }
+            }
+            if (urls.length === 0) continue
+            if (cancelled) {
+              for (const u of urls) URL.revokeObjectURL(u)
+              continue
+            }
+            const evictedUrlRefs = new Set<string[]>()
+            while (lru.size >= GRADED_STRIP_LRU_LIMIT) {
+              const oldestKey = lru.keys().next().value as string | undefined
+              if (!oldestKey) break
+              const evicted = lru.get(oldestKey)
+              lru.delete(oldestKey)
+              if (evicted) {
+                evictedUrlRefs.add(evicted.urls)
+                for (const u of evicted.urls) URL.revokeObjectURL(u)
+              }
+            }
+            lru.set(target.sig, { sig: target.sig, urls })
+            setGradedFilmstrips((prev) => {
+              const next: Record<string, string[]> = {}
+              for (const [cid, arr] of Object.entries(prev)) {
+                if (!evictedUrlRefs.has(arr)) next[cid] = arr
+              }
+              next[target.clipId] = urls
+              return next
+            })
+          } catch {
+            // ignore individual filmstrip failure
+          }
+        }
+      })()
+    }, 250)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [project.clips, project.assets])
+
+  // Silent low-priority background prewarm 3 seconds after opening a project (pauses gracefully during playback)
+  const prewarmKey = project.assets.map((a) => a.id).join(',')
+  useEffect(() => {
+    const api = window.openEditroom
+    if (!api || !prewarmKey) return
+    let cancelled = false
+    const sleep = (ms: number): Promise<void> => new Promise((res) => window.setTimeout(res, ms))
+
+    const startTimer = window.setTimeout(() => {
+      void (async () => {
+        const snapshot = [...assetsRef.current]
+        for (const asset of snapshot) {
+          if (cancelled) return
+          while (isPlayingRef.current && !cancelled) {
+            await sleep(500)
+          }
+          if (cancelled) return
+          if (asset.kind === 'video' && !filmstripRequestedRef.current.has(asset.id)) {
+            await loadFilmstripForAsset(asset, 8)
+            await sleep(160)
+          }
+          if (cancelled) return
+          if ((asset.kind === 'audio' || (asset.kind === 'video' && asset.hasAudio)) && !waveformRequestedRef.current.has(asset.id)) {
+            waveformRequestedRef.current.add(asset.id)
+            try {
+              const res = await api.extractWaveform?.(asset.path, 50)
+              if (!cancelled && res?.waveformRms && res.waveformRms.length > 0) {
+                setWaveforms((prev) => ({ ...prev, [asset.id]: res.waveformRms }))
+              }
+            } catch {
+              waveformRequestedRef.current.delete(asset.id)
+            }
+            await sleep(140)
+          }
+        }
+      })()
+    }, 3000)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(startTimer)
+    }
+  }, [prewarmKey, loadFilmstripForAsset])
 
   // FileStamp watcher: lightweight periodic & focus stat check auto-reloads modified disk assets
   const fileStampsRef = useRef<Map<string, { mtimeMs: number; size: number }>>(new Map())
@@ -480,6 +670,7 @@ export function useMediaAssets({
   return {
     thumbs,
     filmstrips,
+    gradedFilmstrips,
     waveforms,
     assetBpm,
     offlinePaths,

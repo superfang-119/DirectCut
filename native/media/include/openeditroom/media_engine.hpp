@@ -173,20 +173,29 @@ std::vector<uint8_t> render_thumbnail_jpeg(
 
 /// Extracts multiple JPEG thumbnails in a single sequential decoder + reusable MJPEG encoder session
 /// (ordered by ascending timestamps internally, returned in original `times_sec` order; target <80ms for 10 frames).
+/// Optional `grade_json` applies real-time 32^3 ColorGrade / Look / .cube LUT during extraction.
 std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     const std::string& file_path,
     const std::vector<double>& times_sec,
     uint32_t max_edge = 160,
-    int quality = 6
+    int quality = 6,
+    const std::string& grade_json = ""
 );
 
-/// Extracts adaptive 24..60-frame filmstrip with persistent `.strip` disk cache keyed by (path, mtime, size, max_edge).
+/// Extracts adaptive 24..60-frame filmstrip with persistent `.strip` disk cache keyed by (path, mtime, size, max_edge[, fnv1a64(grade_json)]).
 std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(
     const std::string& file_path,
     double duration_sec,
     uint32_t max_edge = 160,
-    int quality = 6
+    int quality = 6,
+    const std::string& grade_json = ""
 );
+
+/// Low-priority background cache warmer (thumbnail + waveform / filmstrip) that yields immediately if PlaybackGate is active.
+bool warm_asset_cache(const std::string& file_path, MediaKind kind, double duration_sec);
+
+/// Clears per-file thumbnail failure exponential backoff state (used in tests or after asset relink).
+void reset_thumbnail_backoff(const std::string& file_path = "");
 
 class DecoderPool;
 

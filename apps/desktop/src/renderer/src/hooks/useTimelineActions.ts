@@ -76,13 +76,14 @@ interface UseTimelineActionsOptions {
   setActiveFolderId: (id: string | null) => void
   setFolderDraftMode: (mode: FolderDraftMode) => void
   setFolderDraftName: (name: string) => void
-  mutateProject: (fn: (prev: Project) => Project) => void
+  mutateProject: (fn: (prev: Project) => Project, amendTag?: string) => void
   liveProject: (fn: (prev: Project) => Project) => void
   commitLive: () => void
   selectSingleClip: (id: string | null) => void
   updateSelection: (ids: Set<string>, primaryId: string | null) => void
   seekTo: (t: number, scrubAudio?: boolean) => void
   showToast: (msg: string, ms?: number) => void
+  carryOverlays?: boolean
 }
 
 export function useTimelineActions({
@@ -105,8 +106,11 @@ export function useTimelineActions({
   selectSingleClip,
   updateSelection,
   seekTo,
-  showToast
+  showToast,
+  carryOverlays = false
 }: UseTimelineActionsOptions) {
+  const carryOverlaysRef = useRef(carryOverlays)
+  carryOverlaysRef.current = carryOverlays
   const ex = getExtraTranslations(language)
   const wb = getWaveBTranslations(language)
   const [silenceCutBusy, setSilenceCutBusy] = useState(false)
@@ -860,7 +864,8 @@ export function useTimelineActions({
       const targets = getSelectionSet()
       if (targets.size === 0) return
       retimeOriginProjectRef.current = null
-      mutateProject((prev) => applyClipPatchToProject(prev, targets, patch, false))
+      const amendTag = `clip:${Array.from(targets).sort().join(',')}:${Object.keys(patch).sort().join(',')}`
+      mutateProject((prev) => applyClipPatchToProject(prev, targets, patch, false), amendTag)
     },
     [applyClipPatchToProject, getSelectionSet, mutateProject]
   )
@@ -987,7 +992,8 @@ export function useTimelineActions({
           edits,
           trimOriginClipsRef.current,
           stickyTrackId,
-          stickySide
+          stickySide,
+          carryOverlaysRef.current
         )
         for (const sid of shiftedClipIds) pendingOverlapKeepIdsRef.current.add(sid)
         return nextProj

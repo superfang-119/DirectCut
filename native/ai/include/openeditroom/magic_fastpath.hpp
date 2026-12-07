@@ -13,6 +13,7 @@ namespace openeditroom {
 struct MagicContext {
     double playhead = 0.0;
     std::string selected_clip_id;
+    std::string effort = "medium"; // "low" | "medium" | "high"
 };
 
 struct MagicPlanStep {
@@ -22,14 +23,36 @@ struct MagicPlanStep {
     std::string swarm_label;
 };
 
+struct MagicDagTask {
+    std::string id;
+    std::vector<std::string> after;
+    int wave = 1; // 1-based DAG execution wave
+    std::string tool;
+    nlohmann::json args = nlohmann::json::object();
+    std::string label;
+    std::string zone = "timeline";
+};
+
 struct MagicFastPathPlan {
     bool matched = false;
     std::string route;
     std::string summary;
+    std::string effort = "medium";
     bool mutates_project = false;
     std::vector<MagicPlanStep> steps;
+    std::vector<MagicDagTask> dag_tasks;
     nlohmann::json resolved_mentions = nlohmann::json::object();
 };
+
+/// Topologically sorts a list of MagicDagTask nodes by their `after` dependency edges and computes 1-based `wave` indices.
+/// Returns false if a cycle is detected (leaving `out_sorted` empty).
+bool toposort_magic_dag(
+    const std::vector<MagicDagTask>& tasks,
+    std::vector<MagicDagTask>& out_sorted
+);
+
+/// Serializes `plan.dag_tasks` to the shared v1.5.0 JSON schema `{ "tasks": [{ id, after, wave, tool, args, label }] }`.
+nlohmann::json magic_dag_to_json(const std::vector<MagicDagTask>& tasks);
 
 /// Resolves @playhead, @selected, @clip:<name>, @marker:<name>, @track:<name>, @media:<name> mentions
 /// and matches high-frequency deterministic Chinese/English editing commands in < 5ms (0 LLM tokens).

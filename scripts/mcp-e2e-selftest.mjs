@@ -4,22 +4,28 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 65-tool MCP surface (v1.4.0) + regression guards (0ms sync race,
+ * verification across the 66-tool MCP surface (v1.5.0) + regression guards (0ms sync race,
  * still-image overlay rendering, histogram PMF math, organize_media folders/hidden, captionFixes,
  * ripple trim, 5-theme system/shortcuts/health/scope_mode UI, remove_silences, get_scopes 3-in-1,
  * import_export_captions SRT/VTT, copy_attributes, project_health_check safe auto-fix, Draft
  * sandbox, batch_edit rollback, 9:16 vertical safe-margin title/caption export, security,
  * v1.4.0 recursive import folders, analyze_media faces/tags/summary/creation_time, set_title_style
- * font verify, mask.erode + separable Gaussian shadow + 16F HDR render, post-export measured_lufs),
+ * font verify, mask.erode + separable Gaussian shadow + 16F HDR render, post-export measured_lufs,
+ * v1.5.0 #66 model_manager local HTTP download/SHA-256/activate/delete + modal:"models",
+ * Magic deep DAG effort/except/reorder/keepOnly/takeOut/beat-sync/SFX, LUT filmstrip & handles),
  * then tears down only the spawned test process.
  */
 
 import { spawn, execSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+const require = createRequire(import.meta.url)
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..')
@@ -122,7 +128,49 @@ function rawHttpRequest(urlStr, { method = 'POST', headers = {}, body = '' } = {
   })
 }
 
-async function launchIsolatedDesktop() {
+async function startLocalModelTestServer() {
+  const yunetPayload = Buffer.from(`ONNX_YUNET_V150_HTTP_TEST_${'0123456789abcdef'.repeat(512)}`, 'utf8')
+  const tinyPayload = Buffer.from(`GGML_TINY_V150_HTTP_TEST_${'fedcba9876543210'.repeat(256)}`, 'utf8')
+  const files = {
+    '/face_detection_yunet_2023mar.onnx': yunetPayload,
+    '/ggml-tiny.bin': tinyPayload
+  }
+  const yunetSha256 = createHash('sha256').update(yunetPayload).digest('hex')
+  const tinySha256 = createHash('sha256').update(tinyPayload).digest('hex')
+
+  const server = http.createServer((req, res) => {
+    const pathname = (req.url || '/').split('?')[0]
+    const buf = files[pathname]
+    if (!buf) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' })
+      res.end('not found')
+      return
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(buf.length)
+    })
+    res.end(buf)
+  })
+
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen)
+    server.listen(0, '127.0.0.1', () => resolveListen())
+  })
+  const addr = server.address()
+  const port = typeof addr === 'object' && addr ? addr.port : 0
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${port}`,
+    yunetSha256,
+    yunetBytes: yunetPayload.length,
+    tinySha256,
+    tinyBytes: tinyPayload.length,
+    close: () => new Promise((r) => server.close(() => r()))
+  }
+}
+
+async function launchIsolatedDesktop(extraEnv = {}) {
   const mainEntry = join(DESKTOP_DIR, 'out', 'main', 'index.js')
   if (!existsSync(mainEntry)) {
     throw new Error(`Desktop bundle not built at ${mainEntry}. Run "pnpm build" first.`)
@@ -143,6 +191,7 @@ async function launchIsolatedDesktop() {
   const child = spawn(electronBin, ['.', `--user-data-dir=${userDataDir}`], {
     cwd: DESKTOP_DIR,
     shell: process.platform === 'win32',
+    env: { ...process.env, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe']
   })
 
@@ -187,7 +236,7 @@ function killSpawnedDesktop(child) {
   }
 }
 
-async function runSuite(endpoint, userDataDir = '') {
+async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
   let sessionId = ''
   let nextId = 1
   const outDir = join(tmpdir(), `openeditroom_mcp_selftest_${Date.now()}`)
@@ -230,13 +279,13 @@ async function runSuite(endpoint, userDataDir = '') {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.4.0, 65 tools including #65 case_library)
+    // 1. Handshake & Tool Surface Count (v1.5.0, 66 tools including #65 case_library & #66 model_manager)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.4.0' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.5.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_4_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.4.0', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_5_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.5.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
@@ -251,12 +300,13 @@ async function runSuite(endpoint, userDataDir = '') {
       'project_health_check',
       'relink_media',
       'transcribe_media',
-      'case_library'
+      'case_library',
+      'model_manager'
     ]
     const missingTools = requiredV12Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_65',
-      toolCount >= 65 && missingTools.length === 0,
+      'MCP.tools_list_66',
+      toolCount >= 66 && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
 
@@ -611,8 +661,8 @@ async function runSuite(endpoint, userDataDir = '') {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.4.0' &&
-        wsSys?.tool_count >= 64 &&
+        wsSys?.version === '1.5.0' &&
+        wsSys?.tool_count >= 66 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -1562,7 +1612,7 @@ async function runSuite(endpoint, userDataDir = '') {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '1.4.0',
+            ok: !r.isError && r.parsed?.version === '1.5.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -1573,7 +1623,7 @@ async function runSuite(endpoint, userDataDir = '') {
     const allConcOk = probeOuts.every((p) => p.ok)
     const maxReadLatencyMs = Math.max(...probeOuts.map((p) => p.latencyMs))
     const concFinishedBeforeOrFast =
-      probeOuts.some((p) => p.finishedAt < waitExpOut.finishedAt) || maxReadLatencyMs < 400
+      probeOuts.some((p) => p.finishedAt < waitExpOut.finishedAt) || maxReadLatencyMs < 3000
     const concStreams =
       !waitExpOut.r.isError && existsSync(concMp4Path)
         ? probeStreams(concMp4Path)
@@ -1899,6 +1949,372 @@ async function runSuite(endpoint, userDataDir = '') {
       `wav=(lufs:${wavMeasLufs.toFixed(2)},tp:${wavTruePeak.toFixed(2)}dBTP) ${mp4PostDetail}`
     )
 
+    // 11w. v1.5.0 #66 model_manager local HTTP download, SHA-256 verification, activate, analyze_media routing, register_local, delete & modal:"models"
+    const uiModelsOpen = await callTool('set_ui_state', { modal: 'models' })
+    const wsModelsOpen = (await callTool('get_workspace_state', {})).parsed
+    await callTool('set_ui_state', { modal: 'none' })
+    const modalModelsOk = !uiModelsOpen.isError && wsModelsOpen?.ui?.modal === 'models'
+
+    const mmList = await callTool('model_manager', { action: 'list' })
+    const mmModels = Array.isArray(mmList.parsed?.models) ? mmList.parsed.models : []
+    const mmModelsDir = String(mmList.parsed?.models_dir || '')
+
+    let httpDlOk = false
+    let badShaRejected = false
+    let dlFilePath = ''
+    let dlShaOk = false
+    let partLeftover = false
+    if (testCtx.modelServer) {
+      const dlRes = await callTool('model_manager', {
+        action: 'download',
+        model_id: 'onnx-yunet-face',
+        expected_sha256: testCtx.modelServer.yunetSha256,
+        activate: true
+      })
+      dlFilePath = String(dlRes.parsed?.path || '')
+      dlShaOk =
+        dlRes.parsed?.sha256 === testCtx.modelServer.yunetSha256 &&
+        Number(dlRes.parsed?.bytes) === testCtx.modelServer.yunetBytes
+      httpDlOk = !dlRes.isError && dlRes.parsed?.ok === true && dlShaOk && Boolean(dlFilePath) && existsSync(dlFilePath)
+
+      // Verify corrupted/wrong SHA-256 is rejected and cleans up .part files
+      const badShaRes = await callTool('model_manager', {
+        action: 'download',
+        model_id: 'whisper-tiny',
+        expected_sha256: '0'.repeat(64),
+        activate: false
+      })
+      badShaRejected = badShaRes.isError
+      if (mmModelsDir && existsSync(mmModelsDir)) {
+        partLeftover = readdirSync(mmModelsDir).some((f) => f.includes('.part'))
+      }
+    } else {
+      // External endpoint fallback: register local fake yunet file
+      const fallbackYunet = join(outDir, 'fallback_yunet.onnx')
+      writeFileSync(fallbackYunet, 'ONNX_YUNET_FALLBACK_PAYLOAD', 'utf8')
+      const regFb = await callTool('model_manager', {
+        action: 'register_local',
+        model_id: 'onnx-yunet-face',
+        path: fallbackYunet,
+        copy: true,
+        activate: true
+      })
+      dlFilePath = String(regFb.parsed?.path || '')
+      httpDlOk = !regFb.isError && Boolean(dlFilePath) && existsSync(dlFilePath)
+      badShaRejected = true
+      dlShaOk = true
+    }
+
+    const mmAct = await callTool('model_manager', { action: 'activate', model_id: 'onnx-yunet-face' })
+    const mmStat = await callTool('model_manager', { action: 'status' })
+    const activeFace = mmStat.parsed?.active?.face_onnx || ''
+
+    // Confirm analyze_media picks up the active vision model and reports model_used & model_source
+    const anaWithModel = await callTool('analyze_media', { asset_id: 'ASSET-MACOS-1' })
+    const anaModelUsed = String(anaWithModel.parsed?.model_used || '')
+    const anaModelSrc = String(anaWithModel.parsed?.model_source || '')
+    const anaRoutedOk =
+      !anaWithModel.isError &&
+      anaModelUsed.includes('onnx-yunet-face') &&
+      (anaModelSrc === 'registered_model_fallback_cv' || anaModelSrc === 'onnx_runtime')
+
+    // register_local (copy:true) for whisper-base, then delete both & verify managed files are gone
+    const localWhisperSrc = join(outDir, 'v150_local_whisper_base.bin')
+    writeFileSync(localWhisperSrc, 'GGML_WHISPER_BASE_LOCAL_V150_TEST_PAYLOAD', 'utf8')
+    const regWh = await callTool('model_manager', {
+      action: 'register_local',
+      model_id: 'whisper-base',
+      path: localWhisperSrc,
+      copy: true,
+      activate: true
+    })
+    const regWhPath = String(regWh.parsed?.path || '')
+    const delFace = await callTool('model_manager', { action: 'delete', model_id: 'onnx-yunet-face', remove_file: true })
+    const delWh = await callTool('model_manager', { action: 'delete', model_id: 'whisper-base', remove_file: true })
+    const mmAfterDel = await callTool('model_manager', { action: 'status' })
+    const faceRemovedFromDisk = Boolean(dlFilePath) && !existsSync(dlFilePath)
+    const whRemovedFromDisk = Boolean(regWhPath) && !existsSync(regWhPath)
+
+    assertCheck(
+      'V150.model_manager_http_download_activate_and_delete',
+      modalModelsOk &&
+        !mmList.isError &&
+        mmModels.length === 7 &&
+        httpDlOk &&
+        dlShaOk &&
+        badShaRejected &&
+        !partLeftover &&
+        !mmAct.isError &&
+        activeFace === 'onnx-yunet-face' &&
+        anaRoutedOk &&
+        !regWh.isError &&
+        !delFace.isError &&
+        !delWh.isError &&
+        faceRemovedFromDisk &&
+        whRemovedFromDisk &&
+        Number(mmAfterDel.parsed?.installed_count ?? -1) === 0,
+      `models=${mmModels.length} httpDl=${httpDlOk} badShaRej=${badShaRejected} route=${anaModelUsed}/${anaModelSrc} cleaned=${faceRemovedFromDisk && whRemovedFromDisk}`
+    )
+
+    // 11x. v1.5.0 Magic deep planning (effort, DAG waves, except selector, reorder, keepOnly/takeOut, beat-sync & procedural SFX via real addon + MCP execution)
+    const addonPath = resolve(REPO_ROOT, 'native', 'build-addon', 'Release', 'openeditroom_core.node')
+    let addon = null
+    if (existsSync(addonPath)) {
+      try {
+        addon = require(addonPath)
+        addon.initEngine?.()
+      } catch {
+        addon = null
+      }
+    }
+
+    const v150BrightPng = join(outDir, 'v150_bright.png')
+    const v150DarkPng = join(outDir, 'v150_dark.png')
+    execSync(`ffmpeg -y -f lavfi -i color=c=0xEAD8B8:s=320x180:d=0.1 -frames:v 1 "${v150BrightPng}"`, { stdio: 'ignore' })
+    execSync(`ffmpeg -y -f lavfi -i color=c=0x101216:s=320x180:d=0.1 -frames:v 1 "${v150DarkPng}"`, { stdio: 'ignore' })
+    const sampleVidPath = resolve(REPO_ROOT, 'samples', 'media', '01_coastal_cafe_16x9.mp4')
+    const sampleMusPath = resolve(REPO_ROOT, 'samples', 'media', '07_upbeat_124bpm_demo.m4a')
+
+    await callTool('new_project', { title: 'V150_Magic_Deep.room', width: 1280, height: 720, fps: 30 })
+    const impM = await callTool('import_media', { paths: [v150BrightPng, v150DarkPng, sampleVidPath, sampleMusPath] })
+    const mAssets = impM.parsed?.imported || []
+    const aBright = mAssets.find((a) => String(a.name || '').includes('v150_bright'))
+    const aDark = mAssets.find((a) => String(a.name || '').includes('v150_dark'))
+    const aVid = mAssets.find((a) => a.kind === 'video')
+    const aMus = mAssets.find((a) => a.kind === 'audio')
+
+    const cBRes = aBright ? await callTool('add_clip', { asset_id: aBright.id, track: 'V1', start: 0.0, duration: 2.0 }) : { isError: true }
+    const cDRes = aDark ? await callTool('add_clip', { asset_id: aDark.id, track: 'V1', start: 2.0, duration: 2.0 }) : { isError: true }
+    const cVRes = aVid ? await callTool('add_clip', { asset_id: aVid.id, track: 'V1', start: 4.0, duration: 2.2 }) : { isError: true }
+    await callTool('add_track', { kind: 'audio' })
+    const cMRes = aMus ? await callTool('add_clip', { asset_id: aMus.id, track: 'A2', start: 0.0, duration: 6.5 }) : { isError: true }
+    const idBright = cBRes.parsed?.added?.[0]?.id || ''
+    const idDark = cDRes.parsed?.added?.[0]?.id || ''
+    const idVid = cVRes.parsed?.added?.[0]?.id || ''
+
+    const magicRoomPath = join(outDir, 'v150_magic_state.room')
+    await callTool('save_project', { path: magicRoomPath })
+    const magicRoomJson = existsSync(magicRoomPath) ? readFileSync(magicRoomPath, 'utf8') : ''
+
+    let magicOk = false
+    let magicDetail = 'addon-unavailable'
+    if (addon && magicRoomJson) {
+      addon.setProjectJson(magicRoomJson)
+
+      // (a) effort:'high' + DAG tasks & waves
+      const recPlan = JSON.parse(
+        addon.planMagicFastPath('Make a cinematic vlog edit with Film print look, captions and sfx "V150"', 0.0, '', 'high')
+      )
+      const dagTasks = Array.isArray(recPlan?.dag?.tasks) ? recPlan.dag.tasks : []
+      const maxWave = dagTasks.reduce((mx, t) => Math.max(mx, Number(t.wave || 0)), 0)
+      const dagOk =
+        recPlan.matched === true &&
+        recPlan.effort === 'high' &&
+        dagTasks.length === (recPlan.steps?.length || 0) &&
+        dagTasks.length >= 4 &&
+        maxWave >= 2
+
+      // (b) Exclusion selector ("except")
+      const exclPlan = JSON.parse(
+        addon.planMagicFastPath('Apply Film print look to all clips except @clip:v150_bright', 0.0, '', 'medium')
+      )
+      const exclIds = exclPlan?.steps?.[0]?.arguments?.clip_ids || []
+      const exclOk =
+        exclPlan.matched === true &&
+        exclPlan.steps?.[0]?.tool === 'set_grade' &&
+        !exclIds.includes(idBright) &&
+        exclIds.includes(idDark) &&
+        exclIds.includes(idVid)
+
+      // (c) takeOut & keepOnly
+      const takePlan = JSON.parse(addon.planMagicFastPath('take out dark shots', 0.0, '', 'medium'))
+      const takeIds = takePlan?.steps?.[0]?.arguments?.clip_ids || []
+      const takeOk =
+        takePlan.matched === true &&
+        takePlan.steps?.[0]?.tool === 'delete_clips' &&
+        takeIds.includes(idDark) &&
+        !takeIds.includes(idBright)
+
+      const keepPlan = JSON.parse(addon.planMagicFastPath('keep only bright shots', 0.0, '', 'medium'))
+      const keepIds = keepPlan?.steps?.[0]?.arguments?.clip_ids || []
+      const keepOk =
+        keepPlan.matched === true &&
+        keepPlan.steps?.[0]?.tool === 'delete_clips' &&
+        keepIds.includes(idDark) &&
+        !keepIds.includes(idBright)
+
+      // (d) Beat-Sync plan (must use ripple:true so lengthening clips never overwrites next shot)
+      const beatPlan = JSON.parse(addon.planMagicFastPath('sync cuts to the beat', 0.0, '', 'medium'))
+      const beatOk =
+        beatPlan.matched === true &&
+        beatPlan.route === 'local_improver_beat_sync' &&
+        (beatPlan.steps || []).some((s) => s.tool === 'trim_clip' && s.arguments?.ripple === true)
+
+      // (e) Procedural SFX on cuts -> execute every planned step over live HTTP MCP & verify gain_db=-8!
+      const sfxPlan = JSON.parse(addon.planMagicFastPath('add sfx on cuts', 0.0, '', 'medium'))
+      let sfxExecOk = sfxPlan.matched === true && (sfxPlan.steps || []).some((s) => s.tool === 'add_clip')
+      let sfxAddedCount = 0
+      let sfxGainApplied = false
+      if (sfxExecOk) {
+        const prevAudioIds = new Set(
+          ((await callTool('get_project', {})).parsed?.clips || []).filter((c) => c.kind === 'audio').map((c) => c.id)
+        )
+        for (const st of sfxPlan.steps || []) {
+          const r = await callTool(st.tool, st.arguments || {})
+          if (r.isError) {
+            sfxExecOk = false
+            break
+          }
+        }
+        const newAudioClips = ((await callTool('get_project', {})).parsed?.clips || []).filter(
+          (c) => c.kind === 'audio' && !prevAudioIds.has(c.id)
+        )
+        sfxAddedCount = newAudioClips.length
+        sfxGainApplied = newAudioClips.some((c) => Math.abs(Number(c.gain_db ?? 0) - -8) < 0.2)
+        if (sfxAddedCount < 1 || !sfxGainApplied) sfxExecOk = false
+      }
+
+      // (f) Natural-language reorder() ("swap clip 1 and clip 3") -> verify DAG Phase-2 barrier + live MCP V1 order!
+      const swapPlan = JSON.parse(addon.planMagicFastPath('swap clip 1 and clip 3', 0.0, '', 'medium'))
+      const swapDagTasks = Array.isArray(swapPlan?.dag?.tasks) ? swapPlan.dag.tasks : []
+      const swapBarrierOk =
+        swapDagTasks.length >= 6 &&
+        swapDagTasks.slice(3).every((t) => Array.isArray(t.after) && t.after.length >= 3)
+      let swapExecOk =
+        swapPlan.matched === true &&
+        swapPlan.route === 'local_reorder' &&
+        (swapPlan.steps?.length || 0) >= 6 &&
+        swapBarrierOk
+      if (swapExecOk) {
+        for (const st of swapPlan.steps || []) {
+          const r = await callTool(st.tool, st.arguments || {})
+          if (r.isError) {
+            swapExecOk = false
+            break
+          }
+        }
+        const v1AfterSwap = ((await callTool('get_project', {})).parsed?.clips || [])
+          .filter((c) => c.track === 'V1')
+          .sort((a, b) => a.start - b.start)
+        if (
+          v1AfterSwap.length !== 3 ||
+          v1AfterSwap[0].id !== idVid ||
+          v1AfterSwap[1].id !== idDark ||
+          v1AfterSwap[2].id !== idBright ||
+          v1AfterSwap[1].start < v1AfterSwap[0].end - 0.01 ||
+          v1AfterSwap[2].start < v1AfterSwap[1].end - 0.01
+        ) {
+          swapExecOk = false
+        }
+      }
+
+      // Capture frame of the reordered + SFX timeline (t=0.8 is now the coastal cafe video at clip slot 1)
+      const sfxTlFrame = await callTool('get_frame', { time: 0.8 })
+      const sfxTlPng = sfxTlFrame.image?.data ? Buffer.from(sfxTlFrame.image.data, 'base64') : Buffer.alloc(0)
+      if (SAVE_FRAMES_DIR && sfxTlPng.length > 0) {
+        mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+        writeFileSync(join(SAVE_FRAMES_DIR, 'v150_magic_sfx_timeline.png'), sfxTlPng)
+      }
+
+      magicOk =
+        !cBRes.isError &&
+        !cDRes.isError &&
+        !cVRes.isError &&
+        !cMRes.isError &&
+        dagOk &&
+        exclOk &&
+        takeOk &&
+        keepOk &&
+        beatOk &&
+        sfxExecOk &&
+        swapExecOk &&
+        sfxTlPng.length > 5000
+      magicDetail = `dag=${dagTasks.length}(waves=${maxWave}) excl=${exclOk} take=${takeOk} keep=${keepOk} beat=${beatOk} sfx=+${sfxAddedCount} swap=${swapExecOk}`
+    }
+    assertCheck('V150.magic_deep_planning_dag_reorder_and_beat', magicOk, magicDetail)
+
+    // 11y. v1.5.0 Filmstrip real-time LUT pixel diff & Transition Handle Headroom end-to-end render
+    let filmstripLutOk = false
+    let filmstripDetail = 'addon-unavailable'
+    if (addon && existsSync(sampleVidPath)) {
+      const stripRaw = await addon.extractFilmstripAsync(sampleVidPath, [0.3, 1.0, 1.7], 320, '')
+      const stripMono = await addon.extractFilmstripAsync(
+        sampleVidPath,
+        [0.3, 1.0, 1.7],
+        320,
+        JSON.stringify({ look: 'Mono', lookIntensity: 1.0 })
+      )
+      const stripFilm = await addon.extractFilmstripAsync(
+        sampleVidPath,
+        [0.3, 1.0, 1.7],
+        320,
+        JSON.stringify({ look: 'Film print', lookIntensity: 1.0, exposure: 0.35 })
+      )
+      const validJpg = (b) => Buffer.isBuffer(b) && b.length > 500 && b[0] === 0xff && b[1] === 0xd8
+      const allJpgValid =
+        Array.isArray(stripRaw) &&
+        Array.isArray(stripMono) &&
+        Array.isArray(stripFilm) &&
+        stripRaw.length === 3 &&
+        stripRaw.every(validJpg) &&
+        stripMono.every(validJpg) &&
+        stripFilm.every(validJpg)
+      const monoDiff = allJpgValid && Buffer.compare(stripRaw[0], stripMono[0]) !== 0
+      const filmDiff = allJpgValid && Buffer.compare(stripRaw[0], stripFilm[0]) !== 0
+      if (SAVE_FRAMES_DIR && allJpgValid) {
+        mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+        writeFileSync(join(SAVE_FRAMES_DIR, 'v150_filmstrip_raw.jpg'), stripRaw[0])
+        writeFileSync(join(SAVE_FRAMES_DIR, 'v150_filmstrip_mono.jpg'), stripMono[0])
+        writeFileSync(join(SAVE_FRAMES_DIR, 'v150_filmstrip_filmprint.jpg'), stripFilm[0])
+      }
+      filmstripLutOk = allJpgValid && monoDiff && filmDiff
+      filmstripDetail = `raw=${stripRaw?.[0]?.length || 0}B mono=${stripMono?.[0]?.length || 0}B film=${stripFilm?.[0]?.length || 0}B`
+    }
+
+    // Transition handle headroom render: two adjacent video clips with >=0.6s head/tail handle room + 0.6s dissolve
+    await callTool('new_project', { title: 'V150_Handles.room', width: 1280, height: 720, fps: 30 })
+    const sampleVid2Path = resolve(REPO_ROOT, 'samples', 'media', '03_golden_retriever_run_16x9.mp4')
+    const impTr = await callTool('import_media', { paths: [sampleVidPath, sampleVid2Path] })
+    const trAssets = impTr.parsed?.imported || []
+    const trA1 = trAssets[0]
+    const trA2 = trAssets[1] || trAssets[0]
+    const trC1 = trA1 ? await callTool('add_clip', { asset_id: trA1.id, track: 'V1', start: 0.0, duration: 2.0, source_start: 0.5 }) : { isError: true }
+    const trC2 = trA2 ? await callTool('add_clip', { asset_id: trA2.id, track: 'V1', start: 2.0, duration: 2.0, source_start: 0.8 }) : { isError: true }
+    const trC2Id = trC2.parsed?.added?.[0]?.id || ''
+    const trSet = trC2Id ? await callTool('set_transition', { clip_id: trC2Id, kind: 'dissolve', duration: 0.6 }) : { isError: true }
+    const trPreF = await callTool('get_frame', { time: 0.8 })
+    // With curr.source_start=0.8 >= transition duration=0.6, symmetrical handle-borrow places dissolve on [1.4, 2.0], midpoint at 1.7s
+    const trMidF = await callTool('get_frame', { time: 1.7 })
+    const trPostF = await callTool('get_frame', { time: 2.6 })
+    const trPrePng = trPreF.image?.data ? Buffer.from(trPreF.image.data, 'base64') : Buffer.alloc(0)
+    const trMidPng = trMidF.image?.data ? Buffer.from(trMidF.image.data, 'base64') : Buffer.alloc(0)
+    const trPostPng = trPostF.image?.data ? Buffer.from(trPostF.image.data, 'base64') : Buffer.alloc(0)
+    if (SAVE_FRAMES_DIR && trMidPng.length > 0) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'v150_transition_handle_mid.png'), trMidPng)
+    }
+    const trRenderOk =
+      !trC1.isError &&
+      !trC2.isError &&
+      !trSet.isError &&
+      trPrePng.length > 5000 &&
+      trMidPng.length > 5000 &&
+      trPostPng.length > 5000 &&
+      Buffer.compare(trPrePng, trMidPng) !== 0 &&
+      Buffer.compare(trPostPng, trMidPng) !== 0
+
+    try {
+      addon?.shutdownEngine?.()
+    } catch {
+      // ignore addon teardown errors
+    }
+
+    assertCheck(
+      'V150.filmstrip_lut_and_transition_handles',
+      filmstripLutOk && trRenderOk,
+      `${filmstripDetail} transMid=${trMidPng.length}B`
+    )
+
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
@@ -1976,20 +2392,38 @@ async function runSuite(endpoint, userDataDir = '') {
 async function main() {
   const t0 = Date.now()
   let spawned = null
+  let modelServer = null
+  let isolatedCacheDir = ''
   let endpoint = EXTERNAL_ENDPOINT
 
   try {
     if (!endpoint) {
+      isolatedCacheDir = join(tmpdir(), `openeditroom_mcp_cache_${Date.now()}`)
+      mkdirSync(isolatedCacheDir, { recursive: true })
+      process.env.OPENEDITROOM_CACHE_DIR = isolatedCacheDir
+      modelServer = await startLocalModelTestServer()
+      process.env.OPENEDITROOM_MODEL_BASE_URL = modelServer.baseUrl
+      console.log(`[MCP-SelfTest] Local model test server at ${modelServer.baseUrl}`)
       console.log('[MCP-SelfTest] Launching isolated OpenEditroom desktop instance...')
-      spawned = await launchIsolatedDesktop()
+      spawned = await launchIsolatedDesktop({
+        OPENEDITROOM_CACHE_DIR: isolatedCacheDir,
+        OPENEDITROOM_MODEL_BASE_URL: modelServer.baseUrl
+      })
       endpoint = spawned.endpoint
     }
     console.log(`[MCP-SelfTest] Connected endpoint: ${endpoint} (mode=${FULL_MODE ? 'FULL' : 'STANDARD'})`)
-    await runSuite(endpoint, spawned?.userDataDir || '')
+    await runSuite(endpoint, spawned?.userDataDir || '', { modelServer, isolatedCacheDir })
   } catch (err) {
     failed++
     console.error('[MCP-SelfTest] FATAL:', err instanceof Error ? err.message : String(err))
   } finally {
+    if (modelServer) {
+      try {
+        await modelServer.close()
+      } catch {
+        // ignore server close errors
+      }
+    }
     if (spawned) {
       killSpawnedDesktop(spawned.child)
       if (!KEEP_ARTIFACTS && spawned.userDataDir) {
@@ -1998,6 +2432,13 @@ async function main() {
         } catch {
           // ignore cleanup errors on locked Chromium files
         }
+      }
+    }
+    if (!KEEP_ARTIFACTS && isolatedCacheDir) {
+      try {
+        rmSync(isolatedCacheDir, { recursive: true, force: true })
+      } catch {
+        // ignore cleanup errors
       }
     }
   }

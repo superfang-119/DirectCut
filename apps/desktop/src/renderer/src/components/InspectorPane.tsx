@@ -3,13 +3,15 @@ import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
+  computeTransitionHandleRoom,
   defaultColorGrade,
   type Clip,
   type ColorGrade,
   type Project,
   type ScopeMode,
   type SpeedRamp,
-  type Transition
+  type Transition,
+  type TransitionHandleRoom
 } from '../types/project'
 import { ColorWheel } from './ColorWheel'
 import { InspectorCaptions } from './InspectorCaptions'
@@ -74,6 +76,71 @@ function isGradeModified(g: ColorGrade): boolean {
     g.shadowsLevel !== 0 ||
     g.midtonesLevel !== 0 ||
     g.highlightsLevel !== 0
+  )
+}
+
+const TransitionHeadroomBar: React.FC<{
+  room: TransitionHandleRoom
+  language: AppLanguage
+  onApplySafeMax: (safeSec: number) => void
+}> = ({ room, language, onApplySafeMax }) => {
+  const zh = language === 'zh-CN'
+  const needHalf = Math.max(0.05, room.halfRequested)
+  const prevPct = room.prevUnlimited ? 100 : Math.min(100, Math.round((room.prevTailSec / needHalf) * 100))
+  const nextPct = room.nextUnlimited ? 100 : Math.min(100, Math.round((room.nextHeadSec / needHalf) * 100))
+  const badgeText =
+    room.status === 'ok'
+      ? zh
+        ? '余量充足'
+        : 'Handles OK'
+      : room.status === 'tight'
+        ? zh
+          ? '余量偏紧'
+          : 'Tight'
+        : zh
+          ? '余量不足'
+          : 'Short'
+  const fmtSide = (sec: number, frames: number, unlimited: boolean): string =>
+    unlimited ? '∞' : `${sec.toFixed(2)}s (${frames}f)`
+
+  return (
+    <div className={`trans-headroom-box is-${room.status}`}>
+      <div className="trans-headroom-head">
+        <span>{zh ? '可借帧余量' : 'Handle Room'}</span>
+        <span className={`trans-headroom-badge is-${room.status}`}>{badgeText}</span>
+      </div>
+      <div className="trans-headroom-bars">
+        <div className="trans-headroom-side">
+          <div className="trans-headroom-meta mono">
+            <span>{zh ? '前片尾' : 'Prev Tail'}</span>
+            <span>{fmtSide(room.prevTailSec, room.prevTailFrames, room.prevUnlimited)}</span>
+          </div>
+          <div className="trans-headroom-track">
+            <div className={`trans-headroom-fill is-${prevPct >= 100 ? 'ok' : prevPct >= 75 ? 'tight' : 'insufficient'}`} style={{ width: `${prevPct}%` }} />
+          </div>
+        </div>
+        <div className="trans-headroom-side">
+          <div className="trans-headroom-meta mono">
+            <span>{zh ? '后片头' : 'Next Head'}</span>
+            <span>{fmtSide(room.nextHeadSec, room.nextHeadFrames, room.nextUnlimited)}</span>
+          </div>
+          <div className="trans-headroom-track">
+            <div className={`trans-headroom-fill is-${nextPct >= 100 ? 'ok' : nextPct >= 75 ? 'tight' : 'insufficient'}`} style={{ width: `${nextPct}%` }} />
+          </div>
+        </div>
+      </div>
+      {room.status === 'insufficient' && room.maxSafeDuration >= 0.08 && room.maxSafeDuration < room.requestedDuration - 0.01 && (
+        <button
+          type="button"
+          className="tool-btn trans-headroom-fix-btn mono"
+          onClick={() => onApplySafeMax(room.maxSafeDuration)}
+        >
+          {zh
+            ? `设为最大安全时长 (${room.maxSafeDuration.toFixed(2)}s)`
+            : `Clamp to Safe Max (${room.maxSafeDuration.toFixed(2)}s)`}
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -144,6 +211,20 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   }, [project.width, project.height])
 
   // Adjacent next clip on the same track for Out transition editing
+  const assetMap = useMemo(() => new Map(project.assets.map((a) => [a.id, a])), [project.assets])
+
+  const prevAdjacentClip = useMemo(() => {
+    if (!selectedClip) return null
+    return (
+      project.clips.find(
+        (c) =>
+          c.id !== selectedClip.id &&
+          c.trackID === selectedClip.trackID &&
+          Math.abs(c.start + c.duration - selectedClip.start) < 0.06
+      ) ?? null
+    )
+  }, [project.clips, selectedClip])
+
   const nextAdjacentClip = useMemo(() => {
     if (!selectedClip) return null
     const end = selectedClip.start + selectedClip.duration
@@ -152,10 +233,32 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
         (c) =>
           c.id !== selectedClip.id &&
           c.trackID === selectedClip.trackID &&
-          Math.abs(c.start - end) < 0.05
+          Math.abs(c.start - end) < 0.06
       ) ?? null
     )
   }, [project.clips, selectedClip])
+
+  const transitionInRoom = useMemo(() => {
+    if (!selectedClip?.transitionIn) return null
+    return computeTransitionHandleRoom(
+      prevAdjacentClip,
+      selectedClip,
+      assetMap,
+      selectedClip.transitionIn.duration,
+      project.fps
+    )
+  }, [assetMap, prevAdjacentClip, project.fps, selectedClip])
+
+  const transitionOutRoom = useMemo(() => {
+    if (!selectedClip || !nextAdjacentClip?.transitionIn) return null
+    return computeTransitionHandleRoom(
+      selectedClip,
+      nextAdjacentClip,
+      assetMap,
+      nextAdjacentClip.transitionIn.duration,
+      project.fps
+    )
+  }, [assetMap, nextAdjacentClip, project.fps, selectedClip])
 
   const updateTransition = (clipId: string, kind: Transition['kind'] | 'none', duration?: number): void => {
     onMutateProject((prev) => ({
@@ -766,33 +869,46 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                   </select>
                 </div>
                 {selectedClip.transitionIn && (
-                  <div className="param-row">
-                    <span style={{ color: 'var(--text-dim)' }}>{wb.lblDuration}</span>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={Math.max(0.2, Math.min(3.0, selectedClip.duration * 0.45))}
-                      step={0.05}
-                      value={selectedClip.transitionIn.duration}
-                      onChange={(e) =>
-                        onUpdateSelectedClipLive({
-                          transitionIn: { ...selectedClip.transitionIn!, duration: Number(e.target.value) }
-                        })
-                      }
-                      onMouseUp={onCommit}
-                    />
-                    <ParamValueInput
-                      value={selectedClip.transitionIn.duration}
-                      min={0.1}
-                      max={Math.max(0.2, Math.min(3.0, selectedClip.duration * 0.45))}
-                      step={0.05}
-                      display={`${selectedClip.transitionIn.duration.toFixed(2)}s`}
-                      language={language}
-                      onChange={(v) =>
-                        onUpdateSelectedClip({ transitionIn: { ...selectedClip.transitionIn!, duration: v } })
-                      }
-                    />
-                  </div>
+                  <>
+                    <div className="param-row">
+                      <span style={{ color: 'var(--text-dim)' }}>{wb.lblDuration}</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={Math.max(0.2, Math.min(3.0, selectedClip.duration * 0.45))}
+                        step={0.05}
+                        value={selectedClip.transitionIn.duration}
+                        onChange={(e) =>
+                          onUpdateSelectedClipLive({
+                            transitionIn: { ...selectedClip.transitionIn!, duration: Number(e.target.value) }
+                          })
+                        }
+                        onMouseUp={onCommit}
+                      />
+                      <ParamValueInput
+                        value={selectedClip.transitionIn.duration}
+                        min={0.1}
+                        max={Math.max(0.2, Math.min(3.0, selectedClip.duration * 0.45))}
+                        step={0.05}
+                        display={`${selectedClip.transitionIn.duration.toFixed(2)}s`}
+                        language={language}
+                        onChange={(v) =>
+                          onUpdateSelectedClip({ transitionIn: { ...selectedClip.transitionIn!, duration: v } })
+                        }
+                      />
+                    </div>
+                    {transitionInRoom && (
+                      <TransitionHeadroomBar
+                        room={transitionInRoom}
+                        language={language}
+                        onApplySafeMax={(safeSec) =>
+                          onUpdateSelectedClip({
+                            transitionIn: { ...selectedClip.transitionIn!, duration: safeSec }
+                          })
+                        }
+                      />
+                    )}
+                  </>
                 )}
 
                 {nextAdjacentClip && (
@@ -814,37 +930,48 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                       </select>
                     </div>
                     {nextAdjacentClip.transitionIn && (
-                      <div className="param-row">
-                        <span style={{ color: 'var(--text-dim)' }}>{wb.lblDuration}</span>
-                        <input
-                          type="range"
-                          min={0.1}
-                          max={Math.max(0.2, Math.min(3.0, nextAdjacentClip.duration * 0.45))}
-                          step={0.05}
-                          value={nextAdjacentClip.transitionIn.duration}
-                          onChange={(e) => {
-                            const dur = Number(e.target.value)
-                            onLiveProject((prev) => ({
-                              ...prev,
-                              clips: prev.clips.map((c) =>
-                                c.id === nextAdjacentClip.id && c.transitionIn
-                                  ? { ...c, transitionIn: { ...c.transitionIn, duration: dur } }
-                                  : c
-                              )
-                            }))
-                          }}
-                          onMouseUp={onCommit}
-                        />
-                        <ParamValueInput
-                          value={nextAdjacentClip.transitionIn.duration}
-                          min={0.1}
-                          max={Math.max(0.2, Math.min(3.0, nextAdjacentClip.duration * 0.45))}
-                          step={0.05}
-                          display={`${nextAdjacentClip.transitionIn.duration.toFixed(2)}s`}
-                          language={language}
-                          onChange={(v) => updateTransition(nextAdjacentClip.id, nextAdjacentClip.transitionIn!.kind, v)}
-                        />
-                      </div>
+                      <>
+                        <div className="param-row">
+                          <span style={{ color: 'var(--text-dim)' }}>{wb.lblDuration}</span>
+                          <input
+                            type="range"
+                            min={0.1}
+                            max={Math.max(0.2, Math.min(3.0, nextAdjacentClip.duration * 0.45))}
+                            step={0.05}
+                            value={nextAdjacentClip.transitionIn.duration}
+                            onChange={(e) => {
+                              const dur = Number(e.target.value)
+                              onLiveProject((prev) => ({
+                                ...prev,
+                                clips: prev.clips.map((c) =>
+                                  c.id === nextAdjacentClip.id && c.transitionIn
+                                    ? { ...c, transitionIn: { ...c.transitionIn, duration: dur } }
+                                    : c
+                                )
+                              }))
+                            }}
+                            onMouseUp={onCommit}
+                          />
+                          <ParamValueInput
+                            value={nextAdjacentClip.transitionIn.duration}
+                            min={0.1}
+                            max={Math.max(0.2, Math.min(3.0, nextAdjacentClip.duration * 0.45))}
+                            step={0.05}
+                            display={`${nextAdjacentClip.transitionIn.duration.toFixed(2)}s`}
+                            language={language}
+                            onChange={(v) => updateTransition(nextAdjacentClip.id, nextAdjacentClip.transitionIn!.kind, v)}
+                          />
+                        </div>
+                        {transitionOutRoom && (
+                          <TransitionHeadroomBar
+                            room={transitionOutRoom}
+                            language={language}
+                            onApplySafeMax={(safeSec) =>
+                              updateTransition(nextAdjacentClip.id, nextAdjacentClip.transitionIn!.kind, safeSec)
+                            }
+                          />
+                        )}
+                      </>
                     )}
                   </>
                 )}

@@ -788,13 +788,31 @@ std::string find_whisper_binary(const std::string& explicit_bin) {
     return {};
 }
 
-std::string find_whisper_model(const std::string& explicit_model) {
+std::string find_whisper_model(const std::string& explicit_model, std::string* out_model_id = nullptr) {
     std::error_code ec;
-    if (!explicit_model.empty() && fs::exists(utf8_to_path(explicit_model), ec)) return explicit_model;
-    if (const char* env_m = std::getenv("OPENEDITROOM_WHISPER_MODEL"); env_m && *env_m) {
-        if (fs::exists(utf8_to_path(env_m), ec)) return env_m;
+    if (!explicit_model.empty() && fs::exists(utf8_to_path(explicit_model), ec)) {
+        if (out_model_id) *out_model_id = explicit_model;
+        return explicit_model;
     }
+    // 1. Prefer active whisper model registered in shared `<ai_cache_root>/Models/registry.json`.
+    {
+        std::string reg_id;
+        const std::string reg_path = resolve_active_model_path("whisper", &reg_id);
+        if (!reg_path.empty() && fs::exists(utf8_to_path(reg_path), ec)) {
+            if (out_model_id) *out_model_id = reg_id.empty() ? reg_path : reg_id;
+            return reg_path;
+        }
+    }
+    // 2. Fallback to environment variable.
+    if (const char* env_m = std::getenv("OPENEDITROOM_WHISPER_MODEL"); env_m && *env_m) {
+        if (fs::exists(utf8_to_path(env_m), ec)) {
+            if (out_model_id) *out_model_id = env_m;
+            return env_m;
+        }
+    }
+    // 3. Fallback directory scan (`Models/`, `models/`, `./models/`).
     const std::vector<fs::path> dirs = {
+        utf8_to_path(ai_cache_root()) / "Models",
         utf8_to_path(ai_cache_root()) / "models",
         fs::current_path(ec) / "models"
     };
@@ -805,10 +823,12 @@ std::string find_whisper_model(const std::string& explicit_model) {
             const std::string ext = to_lower_ascii(entry.path().extension().string());
             const std::string fname = to_lower_ascii(entry.path().filename().string());
             if ((ext == ".bin" || ext == ".gguf") && (fname.find("ggml") != std::string::npos || fname.find("whisper") != std::string::npos)) {
+                if (out_model_id) *out_model_id = path_to_utf8(entry.path().filename());
                 return path_to_utf8(entry.path());
             }
         }
     }
+    if (out_model_id) out_model_id->clear();
     return {};
 }
 
@@ -972,7 +992,11 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
 
     // 3. Try local whisper.cpp CLI if both binary & model are configured/discovered.
     const std::string bin = find_whisper_binary(opts.whisper_bin);
-    const std::string model = find_whisper_model(opts.model_path);
+    std::string resolved_model_id;
+    const std::string model = find_whisper_model(opts.model_path, &resolved_model_id);
+    if (!resolved_model_id.empty()) {
+        res.model_used = resolved_model_id;
+    }
     if (!bin.empty() && !model.empty()) {
         auto permit = BlockingWork::shared().acquire();
         PlaybackGate::shared().wait_until_idle();
@@ -1083,7 +1107,8 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
                     res.ok = true;
                     res.status = "ready";
                     res.backend = "whisper.cpp";
-                    res.note = "Transcribed offline via whisper.cpp.";
+                    res.model_used = resolved_model_id.empty() ? model : resolved_model_id;
+                    res.note = "Transcribed offline via whisper.cpp (" + res.model_used + ").";
                     res.transcript = std::move(*parsed);
                     return res;
                 }

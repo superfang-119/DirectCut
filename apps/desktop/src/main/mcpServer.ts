@@ -111,6 +111,15 @@ export interface MagicShowOp {
   label?: string
 }
 
+export interface MagicDagTask {
+  id: string
+  after: string[]
+  wave: number
+  tool: string
+  args?: Record<string, unknown>
+  label?: string
+}
+
 export interface MagicShowPlan {
   id: string
   agent: string
@@ -122,6 +131,7 @@ export interface MagicShowPlan {
   draftToken?: string
   ops: MagicShowOp[]
   ghostClips: MagicGhostClip[]
+  dag?: { tasks: MagicDagTask[] }
   source?: 'magic' | 'auto_edit' | 'draft' | 'mcp'
 }
 

@@ -597,6 +597,73 @@ void AudioMixerCore::publish_realtime_snapshot_locked() const {
 
     std::lock_guard<std::mutex> rlk(rt_snap_mu_);
     rt_snapshot_ = std::move(snap);
+    rt_prebuffer_.reset();
+    rt_gen_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+size_t AudioMixerCore::prebuffer_window(double start_sec, double duration_sec) {
+    const double clamped_dur = std::clamp(duration_sec, 0.05, 4.0);
+    const int64_t s0 = std::max<int64_t>(0, static_cast<int64_t>(std::llround(std::max(0.0, start_sec) * kSampleRate)));
+    const size_t nframes = static_cast<size_t>(std::llround(clamped_dur * kSampleRate));
+    if (nframes == 0) return 0;
+
+    auto ring = std::make_shared<PreparedAudioRing>();
+    ring->start_sample = s0;
+    ring->frame_count = nframes;
+    ring->interleaved.assign(nframes * kChannels, 0.0f);
+    const size_t nchunks = (nframes + PreparedAudioRing::kMeterChunkFrames - 1) / PreparedAudioRing::kMeterChunkFrames;
+    ring->track_chunks.resize(nchunks);
+
+    // Resolve immutable clip snapshots under `mu_`, capture snapshot generation, then render lock-free off `mu_`.
+    std::vector<ResolvedRealtimeClip> resolved;
+    std::vector<std::string> track_ids;
+    uint64_t gen_rendered = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const double t0 = static_cast<double>(s0) / kSampleRate;
+        const double t1 = static_cast<double>(s0 + static_cast<int64_t>(nframes)) / kSampleRate;
+        resolve_clips_for_range_locked(t0, t1, resolved, track_ids);
+        gen_rendered = rt_gen_.load(std::memory_order_acquire);
+    }
+    ring->track_ids = track_ids;
+
+    // Pre-render in 256-frame slices so realtime callbacks can copy audio and reconstruct per-track meters zero-alloc.
+    for (size_t c = 0; c < nchunks; ++c) {
+        const size_t pos = c * PreparedAudioRing::kMeterChunkFrames;
+        const size_t take = std::min(PreparedAudioRing::kMeterChunkFrames, nframes - pos);
+        RealtimeMeterBlock blk{};
+        render_resolved_clips(
+            resolved,
+            track_ids,
+            s0 + static_cast<int64_t>(pos),
+            ring->interleaved.data() + pos * kChannels,
+            take,
+            nullptr,
+            &blk
+        );
+        auto& tc = ring->track_chunks[c];
+        const size_t nt = std::min<size_t>(blk.track_count, RealtimeMeterBlock::kMaxTracks);
+        for (size_t s = 0; s < nt; ++s) {
+            tc.peak_l[s] = blk.track_peak_l[s];
+            tc.peak_r[s] = blk.track_peak_r[s];
+            tc.clipped[s] = blk.track_clipped[s];
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> rlk(rt_snap_mu_);
+        // Guard against ABA stale overwrite if set_project / register_pcm_asset / clear_assets ran while rendering.
+        if (rt_gen_.load(std::memory_order_acquire) != gen_rendered) {
+            return 0;
+        }
+        rt_prebuffer_ = std::move(ring);
+    }
+    return nframes;
+}
+
+size_t AudioMixerCore::prebuffered_frames() const {
+    std::lock_guard<std::mutex> rlk(rt_snap_mu_);
+    return rt_prebuffer_ ? rt_prebuffer_->frame_count : 0;
 }
 
 void AudioMixerCore::schedule_background_dsp_locked() {
@@ -957,10 +1024,56 @@ void AudioMixerCore::render_block_realtime_fast(
     if (rt_meter) *rt_meter = {};
 
     std::shared_ptr<const RealtimeSnapshot> snap;
+    std::shared_ptr<const PreparedAudioRing> prebuf;
     {
         std::unique_lock<std::mutex> rlk(rt_snap_mu_, std::try_to_lock);
         if (!rlk.owns_lock()) return;
         snap = rt_snapshot_;
+        prebuf = rt_prebuffer_;
+    }
+    if (prebuf &&
+        start_sample >= prebuf->start_sample &&
+        start_sample + static_cast<int64_t>(frame_count) <= prebuf->start_sample + static_cast<int64_t>(prebuf->frame_count)) {
+        const size_t rel_frame = static_cast<size_t>(start_sample - prebuf->start_sample);
+        const size_t off = rel_frame * kChannels;
+        std::memcpy(out_interleaved, prebuf->interleaved.data() + off, frame_count * kChannels * sizeof(float));
+        if (rt_meter) {
+            float peak_l = 0.0f, peak_r = 0.0f;
+            double sq_l = 0.0, sq_r = 0.0;
+            bool clipped = false;
+            for (size_t i = 0; i < frame_count; ++i) {
+                const float l = out_interleaved[i * 2];
+                const float r = out_interleaved[i * 2 + 1];
+                const float al = std::abs(l);
+                const float ar = std::abs(r);
+                if (al >= 0.99f || ar >= 0.99f) clipped = true;
+                if (al > peak_l) peak_l = al;
+                if (ar > peak_r) peak_r = ar;
+                sq_l += static_cast<double>(l) * l;
+                sq_r += static_cast<double>(r) * r;
+            }
+            rt_meter->peak_l = peak_l;
+            rt_meter->peak_r = peak_r;
+            rt_meter->rms_l = frame_count > 0 ? static_cast<float>(std::sqrt(sq_l / frame_count)) : 0.0f;
+            rt_meter->rms_r = frame_count > 0 ? static_cast<float>(std::sqrt(sq_r / frame_count)) : 0.0f;
+            rt_meter->clipped = clipped;
+            const size_t nt = std::min<size_t>(prebuf->track_ids.size(), RealtimeMeterBlock::kMaxTracks);
+            rt_meter->track_count = nt;
+            if (nt > 0 && !prebuf->track_chunks.empty() && frame_count > 0) {
+                const size_t c0 = rel_frame / PreparedAudioRing::kMeterChunkFrames;
+                const size_t c1 = std::min(prebuf->track_chunks.size() - 1,
+                                           (rel_frame + frame_count - 1) / PreparedAudioRing::kMeterChunkFrames);
+                for (size_t c = c0; c <= c1; ++c) {
+                    const auto& tc = prebuf->track_chunks[c];
+                    for (size_t s = 0; s < nt; ++s) {
+                        if (tc.peak_l[s] > rt_meter->track_peak_l[s]) rt_meter->track_peak_l[s] = tc.peak_l[s];
+                        if (tc.peak_r[s] > rt_meter->track_peak_r[s]) rt_meter->track_peak_r[s] = tc.peak_r[s];
+                        if (tc.clipped[s]) rt_meter->track_clipped[s] = true;
+                    }
+                }
+            }
+        }
+        return;
     }
     if (!snap || snap->clips.empty()) return;
     render_resolved_clips(snap->clips, snap->track_ids, start_sample, out_interleaved, frame_count, nullptr, rt_meter);
@@ -981,6 +1094,7 @@ void AudioMixerCore::render_block_realtime(
     std::fill(out_interleaved, out_interleaved + frame_count * kChannels, 0.0f);
 
     std::shared_ptr<const RealtimeSnapshot> snap;
+    std::shared_ptr<const PreparedAudioRing> prebuf;
     {
         std::unique_lock<std::mutex> rlk(rt_snap_mu_, std::try_to_lock);
         if (!rlk.owns_lock()) {
@@ -991,6 +1105,63 @@ void AudioMixerCore::render_block_realtime(
             return;
         }
         snap = rt_snapshot_;
+        prebuf = rt_prebuffer_;
+    }
+    if (prebuf &&
+        start_sample >= prebuf->start_sample &&
+        start_sample + static_cast<int64_t>(frame_count) <= prebuf->start_sample + static_cast<int64_t>(prebuf->frame_count)) {
+        const size_t rel_frame = static_cast<size_t>(start_sample - prebuf->start_sample);
+        const size_t off = rel_frame * kChannels;
+        std::memcpy(out_interleaved, prebuf->interleaved.data() + off, frame_count * kChannels * sizeof(float));
+        if (meter_out) {
+            float peak_l = 0.0f, peak_r = 0.0f;
+            double sq_l = 0.0, sq_r = 0.0;
+            bool clipped = false;
+            for (size_t i = 0; i < frame_count; ++i) {
+                const float l = out_interleaved[i * 2];
+                const float r = out_interleaved[i * 2 + 1];
+                const float al = std::abs(l);
+                const float ar = std::abs(r);
+                if (al >= 0.99f || ar >= 0.99f) clipped = true;
+                if (al > peak_l) peak_l = al;
+                if (ar > peak_r) peak_r = ar;
+                sq_l += static_cast<double>(l) * l;
+                sq_r += static_cast<double>(r) * r;
+            }
+            auto to_db = [](float p) -> float {
+                if (p <= 1e-5f) return -96.0f;
+                return std::max(-96.0f, 20.0f * std::log10(p));
+            };
+            meter_out->peak_l = peak_l;
+            meter_out->peak_r = peak_r;
+            meter_out->rms_l = frame_count > 0 ? static_cast<float>(std::sqrt(sq_l / frame_count)) : 0.0f;
+            meter_out->rms_r = frame_count > 0 ? static_cast<float>(std::sqrt(sq_r / frame_count)) : 0.0f;
+            meter_out->db_l = to_db(peak_l);
+            meter_out->db_r = to_db(peak_r);
+            meter_out->peak_hold_db_l = meter_out->db_l;
+            meter_out->peak_hold_db_r = meter_out->db_r;
+            meter_out->clipped = clipped;
+            meter_out->timeline_sec = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+            meter_out->tracks.clear();
+            const size_t nt = std::min<size_t>(prebuf->track_ids.size(), RealtimeMeterBlock::kMaxTracks);
+            if (nt > 0 && !prebuf->track_chunks.empty() && frame_count > 0) {
+                const size_t c0 = rel_frame / PreparedAudioRing::kMeterChunkFrames;
+                const size_t c1 = std::min(prebuf->track_chunks.size() - 1,
+                                           (rel_frame + frame_count - 1) / PreparedAudioRing::kMeterChunkFrames);
+                for (size_t s = 0; s < nt; ++s) {
+                    TrackMeterLevel tl;
+                    for (size_t c = c0; c <= c1; ++c) {
+                        const auto& tc = prebuf->track_chunks[c];
+                        tl.peak_l = std::max(tl.peak_l, tc.peak_l[s]);
+                        tl.peak_r = std::max(tl.peak_r, tc.peak_r[s]);
+                        if (tc.clipped[s]) tl.clipped = true;
+                    }
+                    tl.peak_db = to_db(std::max(tl.peak_l, tl.peak_r));
+                    meter_out->tracks[prebuf->track_ids[s]] = tl;
+                }
+            }
+        }
+        return;
     }
 
     if (!snap || snap->clips.empty()) {
@@ -1003,21 +1174,15 @@ void AudioMixerCore::render_block_realtime(
     render_resolved_clips(snap->clips, snap->track_ids, start_sample, out_interleaved, frame_count, meter_out, nullptr);
 }
 
-void AudioMixerCore::render_block(
-    int64_t start_sample,
-    float* out_interleaved,
-    size_t frame_count,
-    AudioMeterSnapshot* meter_out
+void AudioMixerCore::resolve_clips_for_range_locked(
+    double block_t0,
+    double block_t1,
+    std::vector<ResolvedRealtimeClip>& resolved,
+    std::vector<std::string>& track_ids
 ) const {
-    std::fill(out_interleaved, out_interleaved + frame_count * kChannels, 0.0f);
-
-    std::lock_guard<std::mutex> lk(mu_);
-    const double block_t0 = static_cast<double>(start_sample) / kSampleRate;
-    const double block_t1 = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
-
-    std::vector<ResolvedRealtimeClip> resolved;
+    resolved.clear();
     resolved.reserve(active_clips_.size());
-    std::vector<std::string> track_ids;
+    track_ids.clear();
     std::unordered_map<std::string, uint8_t> track_slot_map;
     bool cache_updated = false;
 
@@ -1108,6 +1273,24 @@ void AudioMixerCore::render_block(
     if (cache_updated) {
         enforce_cache_budget_locked();
         publish_realtime_snapshot_locked();
+    }
+}
+
+void AudioMixerCore::render_block(
+    int64_t start_sample,
+    float* out_interleaved,
+    size_t frame_count,
+    AudioMeterSnapshot* meter_out
+) const {
+    std::fill(out_interleaved, out_interleaved + frame_count * kChannels, 0.0f);
+
+    std::vector<ResolvedRealtimeClip> resolved;
+    std::vector<std::string> track_ids;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const double block_t0 = static_cast<double>(start_sample) / kSampleRate;
+        const double block_t1 = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+        resolve_clips_for_range_locked(block_t0, block_t1, resolved, track_ids);
     }
 
     render_resolved_clips(resolved, track_ids, start_sample, out_interleaved, frame_count, meter_out, nullptr);

@@ -27,6 +27,7 @@ import {
   commitMagicDraft,
   detectLocalModels,
   discardMagicDraft,
+  launchMagicCliLogin,
   loadMagicConfig,
   runMagicPrompt,
   saveMagicConfig,
@@ -35,6 +36,7 @@ import {
   type MagicRunRequest
 } from './magicOrchestrator'
 import { listCaseLibrary, loadCaseTemplate } from './caseLibrary'
+import { DesktopModelManager, type ModelDownloadProgress, type ModelMirrorMode } from './modelManager'
 import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeBridge'
 import { DesktopUpdater, type UpdaterStatus } from './updater'
 
@@ -42,6 +44,7 @@ let mainWin: BrowserWindow | null = null
 let mcpServer: DesktopMcpServer | null = null
 let exportQueue: DesktopExportQueue | null = null
 let desktopUpdater: DesktopUpdater | null = null
+let modelManager: DesktopModelManager | null = null
 let forceClosingWindow = false
 let quitPromptInFlight = false
 let dirtyState: { hasDirty: boolean; dirtyTitles: string[] } = { hasDirty: false, dirtyTitles: [] }
@@ -634,13 +637,16 @@ app.whenReady().then(() => {
     }
   })
 
-  ipcMain.handle('media:extract-filmstrip', async (_ev, filePath: string, timesSec: number[], maxEdge = 160) => {
+  ipcMain.handle('media:extract-filmstrip', async (_ev, filePath: string, timesSec: number[], maxEdge = 160, gradeJson?: string) => {
     const addon = getNativeAddon()
     if (!addon || !filePath || !Array.isArray(timesSec) || timesSec.length === 0) return []
     const clampedTimes = timesSec.slice(0, 32).map((t) => Math.max(0, Number(t) || 0))
+    const cleanGrade = typeof gradeJson === 'string' && gradeJson.trim().length > 0 ? gradeJson : undefined
     try {
       if (addon.extractFilmstripAsync) {
-        const frames = await addon.extractFilmstripAsync(filePath, clampedTimes, maxEdge)
+        const frames = cleanGrade
+          ? await addon.extractFilmstripAsync(filePath, clampedTimes, maxEdge, cleanGrade)
+          : await addon.extractFilmstripAsync(filePath, clampedTimes, maxEdge)
         return frames.map((buf) =>
           buf && buf.byteLength > 0 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null
         )
@@ -2047,12 +2053,44 @@ app.whenReady().then(() => {
     return saved
   })
   ipcMain.handle('magic:detect-models', () => detectLocalModels())
+  ipcMain.handle('magic:launch-login', (_ev, provider: 'claude-cli' | 'codex-cli') => launchMagicCliLogin(provider))
   ipcMain.handle('magic:run', (_ev, req: MagicRunRequest) => runMagicPrompt(req, magicCallbacks))
   ipcMain.handle('magic:abort', () => abortMagic(magicCallbacks))
   ipcMain.handle('magic:commit-draft', (_ev, token: string, skipShow = false) =>
     commitMagicDraft(token, magicCallbacks, { skipShow: Boolean(skipShow) })
   )
   ipcMain.handle('magic:discard-draft', (_ev, token: string) => discardMagicDraft(token, magicCallbacks))
+
+  modelManager = new DesktopModelManager((ev: ModelDownloadProgress) => {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send('models:progress', ev)
+    }
+  })
+  ipcMain.handle('models:list', () => modelManager!.getSnapshot())
+  ipcMain.handle('models:download', (_ev, id: string) => modelManager!.downloadModel(id))
+  ipcMain.handle('models:cancel', (_ev, id: string) => modelManager!.cancelDownload(id))
+  ipcMain.handle('models:activate', (_ev, id: string) => modelManager!.activateModel(id))
+  ipcMain.handle('models:delete', (_ev, id: string) => modelManager!.deleteModel(id))
+  ipcMain.handle('models:set-mirror', (_ev, mirror: ModelMirrorMode) => modelManager!.setMirror(mirror))
+  ipcMain.handle('models:open-folder', () => modelManager!.openModelsFolder())
+  ipcMain.handle('models:import-local', async (_ev, id: string, explicitPath?: string) => {
+    let sourcePath = explicitPath
+    if (!sourcePath) {
+      const isOnnx = id.startsWith('onnx-')
+      const picked = await dialog.showOpenDialog({
+        title: isOnnx ? 'Import Local ONNX Model (.onnx)' : 'Import Local Whisper GGML Model (.bin / .gguf)',
+        filters: isOnnx
+          ? [{ name: 'ONNX Model', extensions: ['onnx'] }]
+          : [{ name: 'Whisper GGML Model', extensions: ['bin', 'gguf'] }],
+        properties: ['openFile']
+      })
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { ok: false, canceled: true, snapshot: modelManager!.getSnapshot() }
+      }
+      sourcePath = picked.filePaths[0]
+    }
+    return modelManager!.importLocalModel(id, sourcePath)
+  })
   ipcMain.handle('cases:list', () => listCaseLibrary())
   ipcMain.handle('cases:load', (_ev, caseId: string, mode: 'direct' | 'animated' = 'direct') =>
     loadCaseTemplate(caseId, mode)
@@ -2187,12 +2225,14 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  modelManager?.cancelAll()
   mcpServer?.stop()
   shutdownNativeEngine()
 })
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    modelManager?.cancelAll()
     mcpServer?.stop()
     shutdownNativeEngine()
     app.quit()

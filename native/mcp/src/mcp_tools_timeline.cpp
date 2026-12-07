@@ -70,6 +70,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
         }
         const double req_len = opt_num(args, "duration").value_or(max_timeline_dur);
         const double dur = p.snap_frame(std::clamp(req_len, 1.0 / std::max(1.0, p.fps), max_timeline_dur));
+        const std::optional<double> gain_db_opt = opt_num(args, "gain_db");
 
         // Optional explicit pre-shifted ClipTransform snapshot (preserves right-half curves even after left-half trim).
         std::optional<ClipTransform> explicit_transform;
@@ -165,6 +166,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                 ac.duration = dur;
                 ac.source_start = src_start;
                 apply_copied_props(ac, src_clip, true);
+                if (gain_db_opt.has_value()) ac.gain_db = std::clamp(*gain_db_opt, -60.0, 24.0);
                 created_ids.push_back(ac.id);
                 keeping.insert(ac.id);
                 q.clips.push_back(std::move(ac));
@@ -197,6 +199,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                     ac.source_start = src_start;
                     ac.link_id = link;
                     apply_copied_props(ac, src_linked_audio ? src_linked_audio : src_clip, true);
+                    if (gain_db_opt.has_value()) ac.gain_db = std::clamp(*gain_db_opt, -60.0, 24.0);
                     created_ids.push_back(vc.id);
                     created_ids.push_back(ac.id);
                     keeping.insert(vc.id);

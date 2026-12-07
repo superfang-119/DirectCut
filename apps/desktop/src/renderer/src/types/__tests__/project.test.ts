@@ -1,10 +1,13 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  amendUndoStep,
   applyTimelineTrimClipsToProject,
   buildDynamicCaptionBlocks,
   clampTransformOffsets,
   closeAllGaps,
+  collectCarriedClipIds,
+  computeTransitionHandleRoom,
   defaultCaptionTrack,
   defaultColorGrade,
   defaultTextStyle,
@@ -15,6 +18,8 @@ import {
   makeRoomForTransitions,
   normalizeCaptionStyle,
   normalizeLoadedProject,
+  normalizeModelRegistryData,
+  pullLeftAvoidingObstacles,
   resolveCaptionOutline,
   resolveOverlapsInProject,
   retimeClipDuration,
@@ -28,8 +33,10 @@ import {
   trimClipHeadTo,
   trimClipTailTo,
   type Clip,
+  type MediaAsset,
   type Project,
-  type SpeedRamp
+  type SpeedRamp,
+  type UndoAmendMeta
 } from '../project.ts'
 
 function approx(actual: number, expected: number, eps = 1e-4, msg?: string): void {
@@ -420,5 +427,185 @@ describe('Timeline split, ripple trim, and closeAllGaps', () => {
     approx(proj.clips.find((c) => c.id === 'C1')?.duration ?? -1, 4.0, 1e-4)
     approx(proj.clips.find((c) => c.id === 'C2')?.start ?? -1, 9.0, 1e-4)
     approx(proj.clips.find((c) => c.id === 'C3')?.start ?? -1, 13.0, 1e-4)
+  })
+})
+
+describe('v1.5.0 computeTransitionHandleRoom (forward, reversed, speed & SpeedRamp)', () => {
+  const asset: MediaAsset = {
+    id: 'A1',
+    name: 'shot.mp4',
+    path: '/media/shot.mp4',
+    kind: 'video',
+    duration: 10.0,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: true
+  }
+  const assetMap = new Map<string, MediaAsset>([['A1', asset]])
+
+  it('computes ok vs insufficient handle room for forward and reversed clips', () => {
+    const prev = makeVideoClip({ id: 'P', assetID: 'A1', start: 0, duration: 4, sourceStart: 1, speed: 1 })
+    const next = makeVideoClip({ id: 'N', assetID: 'A1', start: 4, duration: 4, sourceStart: 2, speed: 1 })
+    // prev tail handle = 10 - (1+4) = 5s (150f); next head handle = 2s (60f)
+    const okRoom = computeTransitionHandleRoom(prev, next, assetMap, 1.0, 30)
+    assert.equal(okRoom.status, 'ok')
+    approx(okRoom.prevTailSec, 5.0)
+    assert.equal(okRoom.prevTailFrames, 150)
+    approx(okRoom.nextHeadSec, 2.0)
+    assert.equal(okRoom.nextHeadFrames, 60)
+
+    // Reversed next clip starting at sourceStart=0.15s only has 0.15s head handle -> insufficient for 0.8s transition (needs 0.4s)
+    const revShort = makeVideoClip({ id: 'R', assetID: 'A1', start: 4, duration: 3, sourceStart: 0.15, speed: 1, reversed: true })
+    const shortRoom = computeTransitionHandleRoom(prev, revShort, assetMap, 0.8, 30)
+    assert.equal(shortRoom.status, 'insufficient')
+    approx(shortRoom.nextHeadSec, 0.15)
+    assert.equal(shortRoom.nextHeadFrames, 4)
+    approx(shortRoom.maxSafeDuration, 0.3, 1e-2)
+  })
+
+  it('scales handle room by constant speed, SpeedRamp boundary speed, and treats solids/freeze as unlimited', () => {
+    // At 2x speed, 2s of source headroom corresponds to 1.0s of timeline handle
+    const fastNext = makeVideoClip({ id: 'F', assetID: 'A1', start: 4, duration: 2, sourceStart: 2.0, speed: 2.0 })
+    const prev = makeVideoClip({ id: 'P', assetID: 'A1', start: 0, duration: 4, sourceStart: 0, speed: 1.0 })
+    const fastRoom = computeTransitionHandleRoom(prev, fastNext, assetMap, 1.0, 30)
+    approx(fastRoom.nextHeadSec, 1.0)
+    assert.equal(fastRoom.status, 'ok')
+
+    const ramp: SpeedRamp = { inFrom: 0, inTo: 1, outFrom: 3, outTo: 4, startSpeed: 0.5, endSpeed: 2.0 }
+    const rampNext = makeVideoClip({ id: 'RN', assetID: 'A1', start: 4, duration: 2, sourceStart: 0.5, speed: 1.0, ramp })
+    const rampRoom = computeTransitionHandleRoom(prev, rampNext, assetMap, 1.0, 30)
+    assert.ok(rampRoom.nextHeadSec > 0.5, `expected slowed ramp start speed (<1x) to stretch handle room, got ${rampRoom.nextHeadSec}`)
+
+    const solid = makeVideoClip({ id: 'S', kind: 'solid', assetID: undefined, start: 0, duration: 4 })
+    const solidRoom = computeTransitionHandleRoom(solid, fastNext, assetMap, 0.6, 30)
+    assert.equal(solidRoom.prevUnlimited, true)
+    assert.equal(solidRoom.nextUnlimited, false)
+  })
+})
+
+describe('v1.5.0 collectCarriedClipIds & pullLeftAvoidingObstacles', () => {
+  it('collects unlocked upper-track overlays inside primary span while skipping locked tracks and outside overlays', () => {
+    const proj: Project = {
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      settingsLocked: false,
+      videoTracks: [
+        { id: 'V1', kind: 'video', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 },
+        { id: 'V2', kind: 'video', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 },
+        { id: 'V3', kind: 'video', hidden: false, muted: false, gainDB: 0, solo: false, locked: true, duckDB: -12 }
+      ],
+      audioTracks: [
+        { id: 'A1', kind: 'audio', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 }
+      ],
+      clips: [
+        makeVideoClip({ id: 'MAIN', trackID: 'V1', start: 2.0, duration: 4.0 }),
+        makeVideoClip({ id: 'TITLE_IN', trackID: 'V2', kind: 'text', start: 3.0, duration: 2.0, linkID: 'OL1' }),
+        makeVideoClip({ id: 'SFX_IN', trackID: 'A1', kind: 'audio', start: 3.0, duration: 2.0, linkID: 'OL1' }),
+        makeVideoClip({ id: 'TITLE_OUT', trackID: 'V2', kind: 'text', start: 8.0, duration: 1.5 }),
+        makeVideoClip({ id: 'LOCKED_IN', trackID: 'V3', kind: 'text', start: 3.0, duration: 1.5 })
+      ],
+      assets: []
+    }
+
+    const carried = collectCarriedClipIds(proj, ['MAIN'])
+    assert.deepEqual(Array.from(carried).sort(), ['SFX_IN', 'TITLE_IN'])
+  })
+
+  it('pulls clips left cleanly and stops without overlapping stationary obstacles (up to 30 steps)', () => {
+    const obs = makeVideoClip({ id: 'OBS', trackID: 'V1', start: 0.0, duration: 3.0 })
+    const m1 = makeVideoClip({ id: 'M1', trackID: 'V1', start: 4.5, duration: 2.0 })
+    const m2 = makeVideoClip({ id: 'M2', trackID: 'V1', start: 7.0, duration: 2.0 })
+    const proj = makeMinimalProject([obs, m1, m2])
+
+    // Requesting 2.5s left pull would collide with OBS ending at 3.0s; safe pull is exactly 1.5s
+    const res = pullLeftAvoidingObstacles(proj, 'V1', ['M1', 'M2'], 2.5, 30)
+    assert.equal(res.hitObstacle, true)
+    assert.ok(res.stepsUsed >= 1 && res.stepsUsed <= 30)
+    approx(res.appliedDelta, 1.5)
+    approx(res.project.clips.find((c) => c.id === 'M1')?.start ?? -1, 3.0)
+    approx(res.project.clips.find((c) => c.id === 'M2')?.start ?? -1, 5.5)
+
+    // Unobstructed pull of 1.0s succeeds fully with hitObstacle=false
+    const freeRes = pullLeftAvoidingObstacles(proj, 'V1', ['M1', 'M2'], 1.0, 30)
+    assert.equal(freeRes.hitObstacle, false)
+    approx(freeRes.appliedDelta, 1.0)
+    approx(freeRes.project.clips.find((c) => c.id === 'M1')?.start ?? -1, 3.5)
+  })
+})
+
+describe('v1.5.0 amendUndoStep & normalizeModelRegistryData', () => {
+  it('coalesces repeated rapid micro-edits within 1200ms and pushes new entries after timeout or tag change', () => {
+    const p0 = makeDefaultProject()
+    const p1 = { ...p0, fps: 24 }
+    const p2 = { ...p0, fps: 25 }
+    const p3 = { ...p0, fps: 60 }
+    const stack: Project[] = []
+    let meta: UndoAmendMeta | null = null
+
+    const r1 = amendUndoStep(stack, p0, meta, 'clip:C1:gainDB', 1000, 1200)
+    assert.equal(r1.amended, false)
+    assert.equal(stack.length, 1)
+    meta = r1.nextMeta
+
+    // 400ms later, same tag -> amends in place, preserving original p0 snapshot
+    const r2 = amendUndoStep(stack, p1, meta, 'clip:C1:gainDB', 1400, 1200)
+    assert.equal(r2.amended, true)
+    assert.equal(stack.length, 1)
+    assert.equal(stack[0], p0)
+    meta = r2.nextMeta
+
+    // 1500ms later -> exceeds 1200ms window -> pushes new entry
+    const r3 = amendUndoStep(stack, p2, meta, 'clip:C1:gainDB', 2900, 1200)
+    assert.equal(r3.amended, false)
+    assert.equal(stack.length, 2)
+    meta = r3.nextMeta
+
+    // Different tag immediately -> pushes new entry
+    const r4 = amendUndoStep(stack, p3, meta, 'clip:C1:transform', 3000, 1200)
+    assert.equal(r4.amended, false)
+    assert.equal(stack.length, 3)
+  })
+
+  it('normalizes shared Models/registry.json and strips invalid kinds and dangling active pointers', () => {
+    const raw = {
+      version: 99,
+      active: {
+        whisper: 'whisper-base',
+        face_onnx: 'missing-id',
+        vision_onnx: 'whisper-base', // wrong kind mismatch -> must be stripped
+        bogus_kind: 'whisper-base'
+      },
+      installed: {
+        'whisper-base': {
+          id: 'whisper-base',
+          kind: 'whisper',
+          filename: 'ggml-base.bin',
+          path: 'C:\\Models\\ggml-base.bin',
+          bytes: 147950000,
+          sha256: 'abc123',
+          installedAt: '2026-12-07T11:30:00Z'
+        },
+        'bad-empty': {
+          id: 'bad-empty',
+          kind: 'face_onnx',
+          filename: 'x.onnx',
+          path: '   ',
+          bytes: 100
+        },
+        'bad-kind': {
+          id: 'bad-kind',
+          kind: 'unknown',
+          path: '/tmp/foo.bin'
+        }
+      }
+    }
+    const norm = normalizeModelRegistryData(raw)
+    assert.equal(norm.version, 1)
+    assert.deepEqual(Object.keys(norm.installed), ['whisper-base'])
+    assert.equal(norm.installed['whisper-base'].path, 'C:/Models/ggml-base.bin')
+    assert.equal(norm.installed['whisper-base'].installedAt, '2026-12-07T11:30:00Z')
+    assert.deepEqual(norm.active, { whisper: 'whisper-base' })
   })
 })

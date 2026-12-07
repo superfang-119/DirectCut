@@ -138,6 +138,10 @@ bool is_readonly_mcp_tool(const std::string& name, const nlohmann::json& args) {
     };
     if (kPureReadOnly.count(name) > 0) return true;
     if (name == "case_library" && args.value("action", "") == "list") return true;
+    if (name == "model_manager") {
+        const std::string act = args.value("action", "");
+        if (act == "list" || act == "status") return true;
+    }
     if (name == "draft_session") {
         const std::string act = args.value("action", "");
         if (act == "list" || act == "diff") return true;
@@ -400,7 +404,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "1.4.0");
+    obj.Set("version", "1.5.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
@@ -692,18 +696,19 @@ Napi::Value RenderAssetFrameAsync(const Napi::CallbackInfo& info) {
 
 class ExtractFilmstripWorker : public Napi::AsyncWorker {
 public:
-    ExtractFilmstripWorker(Napi::Env env, std::string path, std::vector<double> times, uint32_t max_edge)
+    ExtractFilmstripWorker(Napi::Env env, std::string path, std::vector<double> times, uint32_t max_edge, std::string grade_json)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           path_(std::move(path)),
           times_(std::move(times)),
-          max_edge_(max_edge) {}
+          max_edge_(max_edge),
+          grade_json_(std::move(grade_json)) {}
 
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
         try {
-            jpegs_ = openeditroom::extract_filmstrip_jpegs(path_, times_, max_edge_, 6);
+            jpegs_ = openeditroom::extract_filmstrip_jpegs(path_, times_, max_edge_, 6, grade_json_);
         } catch (...) {
             jpegs_.assign(times_.size(), {});
         }
@@ -735,13 +740,14 @@ private:
     std::string path_;
     std::vector<double> times_;
     uint32_t max_edge_ = 160;
+    std::string grade_json_;
     std::vector<std::vector<uint8_t>> jpegs_;
 };
 
 Napi::Value ExtractFilmstripAsync(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 2 || !info[0].IsString() || !info[1].IsArray()) {
-        Napi::TypeError::New(env, "Expected (filePath, timesSec[], maxEdge?)").ThrowAsJavaScriptException();
+        Napi::TypeError::New(env, "Expected (filePath, timesSec[], maxEdge?, gradeJson?)").ThrowAsJavaScriptException();
         return env.Null();
     }
     const std::string path = info[0].As<Napi::String>().Utf8Value();
@@ -756,7 +762,46 @@ Napi::Value ExtractFilmstripAsync(const Napi::CallbackInfo& info) {
     const uint32_t max_edge = (info.Length() >= 3 && info[2].IsNumber())
         ? std::clamp<uint32_t>(info[2].As<Napi::Number>().Uint32Value(), 32u, 640u)
         : 160u;
-    auto* worker = new ExtractFilmstripWorker(env, path, std::move(times), max_edge);
+    const std::string grade_json = (info.Length() >= 4 && info[3].IsString())
+        ? info[3].As<Napi::String>().Utf8Value()
+        : "";
+    auto* worker = new ExtractFilmstripWorker(env, path, std::move(times), max_edge, grade_json);
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
+class WarmAssetCacheWorker : public Napi::AsyncWorker {
+public:
+    WarmAssetCacheWorker(Napi::Env env, std::string path, openeditroom::MediaKind kind, double duration)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          path_(std::move(path)),
+          kind_(kind),
+          duration_(duration) {}
+    Napi::Promise Promise() { return deferred_.Promise(); }
+    void Execute() override {
+        try { warmed_ = openeditroom::warm_asset_cache(path_, kind_, duration_); } catch (...) { warmed_ = false; }
+    }
+    void OnOK() override { deferred_.Resolve(Napi::Boolean::New(Env(), warmed_)); }
+    void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
+private:
+    Napi::Promise::Deferred deferred_;
+    std::string path_;
+    openeditroom::MediaKind kind_ = openeditroom::MediaKind::Video;
+    double duration_ = 0.0;
+    bool warmed_ = false;
+};
+
+Napi::Value WarmAssetCacheAsync(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    const std::string kind_s = (info.Length() >= 2 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : "video";
+    const double dur = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().DoubleValue() : 0.0;
+    const auto kind = (kind_s == "audio") ? openeditroom::MediaKind::Audio
+        : (kind_s == "image" ? openeditroom::MediaKind::Image : openeditroom::MediaKind::Video);
+    auto* worker = new WarmAssetCacheWorker(env, path, kind, dur);
     auto promise = worker->Promise();
     worker->Queue();
     return promise;
@@ -1659,6 +1704,7 @@ Napi::Value PlanMagicFastPathNative(const Napi::CallbackInfo& info) {
     openeditroom::MagicContext ctx;
     if (info.Length() >= 2 && info[1].IsNumber()) ctx.playhead = info[1].As<Napi::Number>().DoubleValue();
     if (info.Length() >= 3 && info[2].IsString()) ctx.selected_clip_id = info[2].As<Napi::String>().Utf8Value();
+    if (info.Length() >= 4 && info[3].IsString()) ctx.effort = info[3].As<Napi::String>().Utf8Value();
 
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -1677,8 +1723,10 @@ Napi::Value PlanMagicFastPathNative(const Napi::CallbackInfo& info) {
         {"matched", plan.matched},
         {"route", plan.route},
         {"summary", plan.summary},
+        {"effort", plan.effort},
         {"mutatesProject", plan.mutates_project},
         {"steps", steps},
+        {"dag", openeditroom::magic_dag_to_json(plan.dag_tasks)},
         {"resolvedMentions", plan.resolved_mentions}
     };
     return Napi::String::New(env, out.dump());
@@ -2138,6 +2186,7 @@ struct TranscribeOutcome {
     std::string error;
     std::string status;
     std::string backend;
+    std::string model_used;
     std::string note;
     std::string language;
     uint32_t word_count = 0;
@@ -2205,6 +2254,7 @@ TranscribeOutcome run_transcribe_core(const std::string& room_json, const std::s
         out.ok = tres.ok;
         out.status = tres.status;
         out.backend = tres.backend;
+        out.model_used = tres.model_used;
         out.note = tres.note;
         out.language = tres.transcript.language;
         out.word_count = static_cast<uint32_t>(tres.transcript.words.size());
@@ -2229,6 +2279,7 @@ Napi::Object transcribe_outcome_to_js(Napi::Env env, const TranscribeOutcome& o)
     }
     out.Set("status", o.status);
     out.Set("backend", o.backend);
+    if (!o.model_used.empty()) out.Set("modelUsed", o.model_used);
     out.Set("note", o.note);
     out.Set("language", o.language);
     out.Set("wordCount", o.word_count);
@@ -2326,6 +2377,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("renderFrameAsync", Napi::Function::New(env, RenderFrameAsync));
     exports.Set("renderAssetFrameAsync", Napi::Function::New(env, RenderAssetFrameAsync));
     exports.Set("extractFilmstripAsync", Napi::Function::New(env, ExtractFilmstripAsync));
+    exports.Set("warmAssetCacheAsync", Napi::Function::New(env, WarmAssetCacheAsync));
     exports.Set("renderThumbnail", Napi::Function::New(env, RenderThumbnail));
     exports.Set("audioControl", Napi::Function::New(env, AudioControl));
     exports.Set("getAudioMeters", Napi::Function::New(env, GetAudioMeters));

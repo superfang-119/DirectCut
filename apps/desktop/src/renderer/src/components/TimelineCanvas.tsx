@@ -5,6 +5,7 @@ import {
   buildDynamicCaptionBlocks,
   clipDisplaySourceTimeAt,
   clipSourceTimeAt,
+  collectCarriedClipIds,
   expandLinkedClipIds,
   hasCustomColorGrade,
   projectDuration,
@@ -22,6 +23,7 @@ interface TimelineCanvasProps {
   project: Project
   thumbs: Record<string, string>
   filmstrips?: Record<string, string[]>
+  gradedFilmstrips?: Record<string, string[]>
   waveforms: Record<string, ArrayLike<number>>
   selectedClipId: string | null
   selectedClipIds: Set<string>
@@ -29,6 +31,7 @@ interface TimelineCanvasProps {
   stripMode: boolean
   snapOn: boolean
   stickyOn: boolean
+  carryOverlays?: boolean
   skimOn?: boolean
   audioScrubOn?: boolean
   isPlaying?: boolean
@@ -224,6 +227,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   project,
   thumbs,
   filmstrips,
+  gradedFilmstrips,
   waveforms,
   selectedClipId,
   selectedClipIds,
@@ -231,6 +235,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   stripMode,
   snapOn,
   stickyOn,
+  carryOverlays = false,
   skimOn = false,
   audioScrubOn = true,
   isPlaying = false,
@@ -315,6 +320,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   const dropGhostRef = useRef<DropGhost | null>(null)
   const imgCacheRef = useRef<Map<string, { url: string; img: HTMLImageElement }>>(new Map())
   const imgStripCacheRef = useRef<Map<string, { urls: string[]; imgs: HTMLImageElement[] }>>(new Map())
+  const gradedStripCacheRef = useRef<Map<string, { urls: string[]; imgs: HTMLImageElement[] }>>(new Map())
   const lastSkimTsRef = useRef<number>(0)
   const lastTrimPreviewTsRef = useRef<number>(0)
   const [cursorStyle, setCursorStyle] = useState<string>('default')
@@ -480,6 +486,29 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       cache.set(assetId, { urls, imgs })
     }
   }, [filmstrips])
+
+  useEffect(() => {
+    const cache = gradedStripCacheRef.current
+    if (!gradedFilmstrips) {
+      cache.clear()
+      return
+    }
+    const activeIds = new Set(Object.keys(gradedFilmstrips))
+    for (const id of Array.from(cache.keys())) {
+      if (!activeIds.has(id)) cache.delete(id)
+    }
+    for (const [clipId, urls] of Object.entries(gradedFilmstrips)) {
+      const existing = cache.get(clipId)
+      if (existing && existing.urls.length === urls.length && existing.urls[0] === urls[0]) continue
+      const imgs = urls.map((u) => {
+        const im = new Image()
+        im.onload = () => setImgVersion((v) => v + 1)
+        im.src = u
+        return im
+      })
+      cache.set(clipId, { urls, imgs })
+    }
+  }, [gradedFilmstrips])
 
   // Respond to Zoom-to-Fit (Z hotkey or Fit button) signal.
   useEffect(() => {
@@ -690,29 +719,69 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         ctx.stroke()
       }
 
-      // Ruler ticks (adaptive stride based on pps)
-      const stepSec = pps >= 140 ? 0.5 : pps >= 45 ? 1 : pps >= 20 ? 2 : 5
-      const firstTick = Math.floor(xToTime(0) / stepSec) * stepSec
-      const endTime = xToTime(w) + stepSec
-      ctx.fillStyle = textFaint
-      ctx.font = '10px "Cascadia Mono", Consolas, monospace'
-      for (let s = firstTick; s <= endTime; s += stepSec) {
-        const x = Math.round(timeToX(s)) + 0.5
-        if (x < -20 || x > w + 20) continue
+      // Ruler ticks: fine per-frame ticks & SS:FF labels when pps >= 90, folding smoothly at lower zoom
+      const fps = Math.max(1, Math.round(project.fps || 30))
+      const drawRulerBand = (yBase: number): void => {
+        const startT = xToTime(0)
+        const endT = xToTime(w)
+        ctx.fillStyle = textFaint
+        ctx.font = '10px "Cascadia Mono", Consolas, monospace'
+
+        if (pps >= 90) {
+          // Fine frame subdivision ticks + SS:FF labels
+          const frameDur = 1 / fps
+          const pxPerFrame = pps * frameDur
+          const minorFrameStride = pxPerFrame >= 8 ? 1 : pxPerFrame >= 4 ? 2 : 5
+          const majorFrameStride = pxPerFrame >= 16 ? 5 : pxPerFrame >= 8 ? 10 : Math.max(1, Math.round(fps / 2))
+          const firstFrame = Math.max(0, Math.floor(startT * fps))
+          const lastFrame = Math.ceil(endT * fps) + majorFrameStride
+          for (let f = firstFrame; f <= lastFrame; f++) {
+            const isSec = f % fps === 0
+            const isMajor = isSec || f % majorFrameStride === 0
+            if (!isMajor && f % minorFrameStride !== 0) continue
+            const tx = Math.round(timeToX(f * frameDur)) + 0.5
+            if (tx < -24 || tx > w + 24) continue
+            ctx.strokeStyle = isSec ? textDim : stroke
+            ctx.beginPath()
+            ctx.moveTo(tx, yBase + RULER_H - (isSec ? 10 : isMajor ? 7 : 4))
+            ctx.lineTo(tx, yBase + RULER_H)
+            ctx.stroke()
+            if (isMajor) {
+              const secWhole = Math.floor(f / fps)
+              const fRem = f % fps
+              const mins = Math.floor(secWhole / 60)
+              const secs = secWhole % 60
+              const lbl =
+                mins > 0
+                  ? `${mins}:${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
+                  : `${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
+              ctx.fillText(lbl, tx + 3, yBase + 13)
+            }
+          }
+        } else {
+          const stepSec = pps >= 45 ? 1 : pps >= 20 ? 2 : pps >= 10 ? 5 : 10
+          const firstTick = Math.floor(startT / stepSec) * stepSec
+          const endTime = endT + stepSec
+          for (let s = firstTick; s <= endTime; s += stepSec) {
+            const tx = Math.round(timeToX(s)) + 0.5
+            if (tx < -20 || tx > w + 20) continue
+            ctx.strokeStyle = stroke
+            ctx.beginPath()
+            ctx.moveTo(tx, yBase + RULER_H - 8)
+            ctx.lineTo(tx, yBase + RULER_H)
+            ctx.stroke()
+            const mins = Math.floor(Math.max(0, s) / 60)
+            const secs = Math.floor(Math.max(0, s) % 60)
+            ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, tx + 4, yBase + 15)
+          }
+        }
         ctx.strokeStyle = stroke
         ctx.beginPath()
-        ctx.moveTo(x, RULER_H - 8)
-        ctx.lineTo(x, RULER_H)
+        ctx.moveTo(0, yBase + RULER_H - 0.5)
+        ctx.lineTo(w, yBase + RULER_H - 0.5)
         ctx.stroke()
-        const mins = Math.floor(s / 60)
-        const secs = Math.floor(s % 60)
-        ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, x + 4, 15)
       }
-      ctx.strokeStyle = stroke
-      ctx.beginPath()
-      ctx.moveTo(0, RULER_H - 0.5)
-      ctx.lineTo(w, RULER_H - 0.5)
-      ctx.stroke()
+      drawRulerBand(0)
 
       const assetMap = new Map(project.assets.map((a) => [a.id, a]))
 
@@ -752,10 +821,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
         ctx.fillRect(x, y, cw, ch)
 
-        // Multi-frame Filmstrip (falls back cleanly to single thumbnail)
+        // Multi-frame Filmstrip (prefers live LUT-graded filmstrip for graded video clips; falls back cleanly to raw strip/thumb)
         if (stripMode && (c.kind === 'video' || c.kind === 'image') && c.assetID) {
+          const gradedEntry = c.kind === 'video' ? gradedStripCacheRef.current.get(c.id) : undefined
+          const readyGraded = gradedEntry?.imgs.filter((im) => im.complete && im.naturalWidth > 0) ?? []
           const stripEntry = c.kind === 'video' ? imgStripCacheRef.current.get(c.assetID) : undefined
-          const readyStrip = stripEntry?.imgs.filter((im) => im.complete && im.naturalWidth > 0) ?? []
+          const readyStrip = readyGraded.length > 0 ? readyGraded : (stripEntry?.imgs.filter((im) => im.complete && im.naturalWidth > 0) ?? [])
           const fallbackImg = imgCacheRef.current.get(c.assetID)?.img
           const refImg = readyStrip[0] ?? (fallbackImg && fallbackImg.complete && fallbackImg.naturalWidth > 0 ? fallbackImg : null)
 
@@ -1506,23 +1577,55 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.lineTo(w, stY + RULER_H - 0.5)
             ctx.stroke()
 
-            const stepSec = pps >= 140 ? 0.5 : pps >= 45 ? 1 : pps >= 20 ? 2 : 5
-            const firstTick = Math.floor(xToTime(0) / stepSec) * stepSec
-            const endTime = xToTime(w) + stepSec
+            const fpsSticky = Math.max(1, Math.round(project.fps || 30))
             ctx.fillStyle = pal.textFaint
             ctx.font = '10px "Cascadia Mono", Consolas, monospace'
-            for (let s = firstTick; s <= endTime; s += stepSec) {
-              const tx = Math.round(timeToX(s)) + 0.5
-              if (tx < -20 || tx > w + 20) continue
-              ctx.strokeStyle = pal.stroke
-              ctx.beginPath()
-              ctx.moveTo(tx, stY + RULER_H - 6)
-              ctx.lineTo(tx, stY + RULER_H)
-              ctx.stroke()
-              const mins = Math.floor(Math.max(0, s) / 60)
-              const secs = Math.max(0, s) % 60
-              const label = mins > 0 ? `${mins}:${secs.toFixed(stepSec < 1 ? 1 : 0).padStart(stepSec < 1 ? 4 : 2, '0')}` : `${secs.toFixed(stepSec < 1 ? 1 : 0)}s`
-              ctx.fillText(label, tx + 3, stY + 13)
+            if (pps >= 90) {
+              const frameDur = 1 / fpsSticky
+              const pxPerFrame = pps * frameDur
+              const minorFrameStride = pxPerFrame >= 8 ? 1 : pxPerFrame >= 4 ? 2 : 5
+              const majorFrameStride = pxPerFrame >= 16 ? 5 : pxPerFrame >= 8 ? 10 : Math.max(1, Math.round(fpsSticky / 2))
+              const firstF = Math.max(0, Math.floor(xToTime(0) * fpsSticky))
+              const lastF = Math.ceil(xToTime(w) * fpsSticky) + majorFrameStride
+              for (let f = firstF; f <= lastF; f++) {
+                const isSec = f % fpsSticky === 0
+                const isMajor = isSec || f % majorFrameStride === 0
+                if (!isMajor && f % minorFrameStride !== 0) continue
+                const tx = Math.round(timeToX(f * frameDur)) + 0.5
+                if (tx < -24 || tx > w + 24) continue
+                ctx.strokeStyle = isSec ? pal.textDim : pal.stroke
+                ctx.beginPath()
+                ctx.moveTo(tx, stY + RULER_H - (isSec ? 10 : isMajor ? 7 : 4))
+                ctx.lineTo(tx, stY + RULER_H)
+                ctx.stroke()
+                if (isMajor) {
+                  const secWhole = Math.floor(f / fpsSticky)
+                  const fRem = f % fpsSticky
+                  const mins = Math.floor(secWhole / 60)
+                  const secs = secWhole % 60
+                  const lbl =
+                    mins > 0
+                      ? `${mins}:${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
+                      : `${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
+                  ctx.fillText(lbl, tx + 3, stY + 13)
+                }
+              }
+            } else {
+              const stepSec = pps >= 45 ? 1 : pps >= 20 ? 2 : pps >= 10 ? 5 : 10
+              const firstTick = Math.floor(xToTime(0) / stepSec) * stepSec
+              const endTime = xToTime(w) + stepSec
+              for (let s = firstTick; s <= endTime; s += stepSec) {
+                const tx = Math.round(timeToX(s)) + 0.5
+                if (tx < -20 || tx > w + 20) continue
+                ctx.strokeStyle = pal.stroke
+                ctx.beginPath()
+                ctx.moveTo(tx, stY + RULER_H - 6)
+                ctx.lineTo(tx, stY + RULER_H)
+                ctx.stroke()
+                const mins = Math.floor(Math.max(0, s) / 60)
+                const secs = Math.floor(Math.max(0, s) % 60)
+                ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, tx + 3, stY + 13)
+              }
             }
 
             if (project.inPoint !== undefined || project.outPoint !== undefined) {
@@ -1805,6 +1908,10 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       onSelectionChange(rawActiveIds, hit.clip.id)
     }
     const expandedIds = expandLinkedClipIds(project, rawActiveIds)
+    if (carryOverlays && !e.altKey) {
+      const carried = collectCarriedClipIds(project, expandedIds)
+      for (const cid of carried) expandedIds.add(cid)
+    }
     const group = project.clips
       .filter((c) => expandedIds.has(c.id))
       .map((c) => ({

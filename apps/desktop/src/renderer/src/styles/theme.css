@@ -5033,3 +5033,388 @@ input[type='range'] {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+
+/* ==========================================================================
+   v1.5.0 Magic 3-Tier Switcher, EffortChip, Auth Resume, Transition Headroom,
+   Disk Breadcrumbs & Local Model Manager Tab
+   ========================================================================== */
+
+.magic-tier-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--field);
+  border: 1px solid var(--hairline);
+  margin-left: 4px;
+}
+
+.magic-tier-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 100ms ease-out, color 100ms ease-out;
+}
+
+.magic-tier-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.magic-tier-btn.active {
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.magic-tier-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.magic-tier-dot.on {
+  background: #38d37b;
+}
+
+.magic-tier-dot.off {
+  background: rgba(160, 160, 168, 0.45);
+}
+
+.magic-effort-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--field);
+  border: 1px solid var(--hairline);
+}
+
+.magic-effort-btn {
+  height: 20px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.magic-effort-btn:hover {
+  color: var(--text);
+}
+
+.magic-effort-btn.active {
+  background: color-mix(in srgb, var(--accent) 24%, var(--raised));
+  color: var(--text);
+}
+
+.magic-auth-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, #f5a623 14%, var(--panel));
+  border: 1px solid color-mix(in srgb, #f5a623 65%, var(--stroke));
+}
+
+.magic-auth-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.magic-auth-text {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.magic-auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.magic-dag-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, #5b9bf0 20%, var(--field));
+  border: 1px solid color-mix(in srgb, #5b9bf0 45%, var(--stroke));
+  color: #82b6ff;
+  flex-shrink: 0;
+}
+
+/* Transition Handle Headroom Bar (InspectorPane) */
+.trans-headroom-box {
+  margin-top: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: var(--field);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.trans-headroom-box.is-insufficient {
+  border-color: rgba(255, 79, 68, 0.55);
+}
+
+.trans-headroom-box.is-tight {
+  border-color: rgba(245, 166, 35, 0.5);
+}
+
+.trans-headroom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.trans-headroom-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.trans-headroom-badge.is-ok {
+  background: rgba(56, 211, 123, 0.16);
+  color: #38d37b;
+}
+
+.trans-headroom-badge.is-tight {
+  background: rgba(245, 166, 35, 0.18);
+  color: #f5a623;
+}
+
+.trans-headroom-badge.is-insufficient {
+  background: rgba(255, 69, 58, 0.18);
+  color: #ff6961;
+}
+
+.trans-headroom-bars {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.trans-headroom-side {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.trans-headroom-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--text-dim);
+}
+
+.trans-headroom-track {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(128, 128, 128, 0.22);
+  overflow: hidden;
+}
+
+.trans-headroom-fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 100ms ease-out;
+}
+
+.trans-headroom-fill.is-ok {
+  background: #38d37b;
+}
+
+.trans-headroom-fill.is-tight {
+  background: #f5a623;
+}
+
+.trans-headroom-fill.is-insufficient {
+  background: #ff453a;
+}
+
+.trans-headroom-fix-btn {
+  align-self: flex-end;
+  height: 20px;
+  font-size: 10px;
+  padding: 0 7px;
+  border-color: rgba(255, 79, 68, 0.55);
+  color: var(--text);
+}
+
+/* MediaLibrary Disk Breadcrumb Browser */
+.disk-breadcrumb-panel {
+  margin: 4px 8px 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--field);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.disk-breadcrumb-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.disk-crumb-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  padding: 1px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.disk-crumb-btn:hover,
+.disk-crumb-btn.active {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.disk-crumb-sep {
+  opacity: 0.45;
+}
+
+.disk-dir-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* SettingsModal Models Tab */
+.models-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--field);
+  border: 1px solid var(--stroke);
+  margin-top: 6px;
+}
+
+.models-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 6px;
+}
+
+.model-card {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--field);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-card.is-active {
+  border-color: color-mix(in srgb, #38d37b 55%, var(--stroke));
+  background: color-mix(in srgb, #38d37b 7%, var(--field));
+}
+
+.model-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.model-card-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.model-card-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.model-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--text-faint);
+  margin-top: 2px;
+}
+
+.model-badge {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.model-badge.is-rec {
+  background: color-mix(in srgb, var(--accent) 18%, var(--raised));
+  color: var(--accent);
+}
+
+.model-badge.is-active {
+  background: rgba(56, 211, 123, 0.18);
+  color: #38d37b;
+}
+
+.model-badge.is-installed {
+  background: rgba(91, 155, 240, 0.16);
+  color: #82b6ff;
+}
+
+.model-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.model-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.model-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-dim);
+}

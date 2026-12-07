@@ -1,4 +1,5 @@
 import type {
+  MagicDagTask as PreloadMagicDagTask,
   MagicGhostClip as PreloadMagicGhostClip,
   MagicShowOp as PreloadMagicShowOp,
   MagicShowPlan as PreloadMagicShowPlan,
@@ -11,6 +12,8 @@ import type {
   SwarmZone
 } from '../../../preload/index.d'
 import { normalizeLoadedProject, type Clip, type Project } from './project'
+
+export type MagicDagTask = PreloadMagicDagTask
 
 export type MagicActionKind = SwarmActionKind
 
@@ -46,6 +49,7 @@ export interface MagicShowPlan extends Partial<Omit<PreloadMagicShowPlan, 'ops' 
   draftToken?: string
   ops: MagicShowOp[]
   ghostClips?: MagicGhostClip[]
+  dag?: { tasks: MagicDagTask[] }
   summary?: string
   detail?: string
   changed?: boolean

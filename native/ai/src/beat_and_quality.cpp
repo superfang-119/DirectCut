@@ -995,10 +995,106 @@ std::optional<AutoEditDecision> plan_auto_edit(
 
     for (auto& sh : decision.shots) {
         if (sh.asset.kind == MediaKind::Video && sh.asset.duration > 0.0) {
+            // Avoid cutting mid-word when a cached transcript or sidecar subtitle exists for this asset.
+            const std::string src_path = sh.asset.playable_path.value_or(sh.asset.path);
+            const auto tr = get_or_create_transcript(src_path, false);
+            if (tr.transcript.has_value() && !tr.transcript->empty()) {
+                const double safe_in = snap_cut_avoid_speech_midword(sh.source_start, *tr.transcript, sh.asset.duration, 0.75);
+                const double cand_out = safe_in + sh.duration;
+                const double safe_out = snap_cut_avoid_speech_midword(cand_out, *tr.transcript, sh.asset.duration, 0.65);
+                if (safe_out > safe_in + 0.45) {
+                    sh.source_start = safe_in;
+                    // Preserve beat grid when music is active; shift source_start to keep duration if needed.
+                    if (!music.has_value()) {
+                        sh.duration = safe_out - safe_in;
+                    }
+                } else {
+                    sh.source_start = safe_in;
+                }
+            }
             sh.source_start = std::clamp(sh.source_start, 0.0, std::max(0.0, sh.asset.duration - sh.duration - 0.02));
         }
     }
     return decision;
+}
+
+double snap_cut_avoid_speech_midword(
+    double target_sec,
+    const Transcript& transcript,
+    double clip_duration,
+    double max_shift_sec
+) {
+    const double limit = std::max(0.0, clip_duration);
+    const double t = std::clamp(target_sec, 0.0, limit > 0.0 ? limit : std::max(0.0, target_sec));
+    if (transcript.empty() || max_shift_sec <= 0.0) return t;
+
+    // 1. Check whether `t` falls inside an active spoken word or contiguous speech phrase (gap < 0.35s).
+    bool inside_word = false;
+    for (const auto& w : transcript.words) {
+        if (t > w.start + 0.015 && t < w.end - 0.015) {
+            inside_word = true;
+            break;
+        }
+    }
+    const auto spans = transcript.speech_spans(0.35);
+    bool inside_span = false;
+    for (const auto& sp : spans) {
+        if (t > sp.first + 0.025 && t < sp.second - 0.025) {
+            inside_span = true;
+            break;
+        }
+    }
+    if (!inside_word && !inside_span) return t;
+
+    // 2. Collect safe candidate pause boundaries (prefer inter-sentence pauses over tight inter-word gaps).
+    struct Candidate { double time; double priority_bonus; };
+    std::vector<Candidate> cands;
+    cands.push_back({0.0, 0.05});
+    if (limit > 0.0) cands.push_back({limit, 0.05});
+
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const double pre = std::max(0.0, spans[i].first - 0.04);
+        const double post = (limit > 0.0) ? std::min(limit, spans[i].second + 0.04) : (spans[i].second + 0.04);
+        cands.push_back({pre, 0.12});
+        cands.push_back({post, 0.12});
+        if (i + 1 < spans.size()) {
+            const double gap = spans[i + 1].first - spans[i].second;
+            if (gap >= 0.25) {
+                cands.push_back({0.5 * (spans[i].second + spans[i + 1].first), 0.18});
+            }
+        }
+    }
+    // Also consider word boundaries if no sentence pause lies within max_shift_sec.
+    for (size_t i = 0; i < transcript.words.size(); ++i) {
+        const double wpre = std::max(0.0, transcript.words[i].start - 0.01);
+        const double wpost = (limit > 0.0) ? std::min(limit, transcript.words[i].end + 0.01) : (transcript.words[i].end + 0.01);
+        const bool gap_before = (i == 0) || (transcript.words[i].start - transcript.words[i - 1].end >= 0.05);
+        const bool gap_after = (i + 1 >= transcript.words.size()) || (transcript.words[i + 1].start - transcript.words[i].end >= 0.05);
+        if (gap_before) cands.push_back({wpre, 0.0});
+        if (gap_after) cands.push_back({wpost, 0.0});
+    }
+
+    auto hits_word = [&](double x) -> bool {
+        for (const auto& w : transcript.words) {
+            if (x > w.start + 0.015 && x < w.end - 0.015) return true;
+        }
+        return false;
+    };
+
+    double best_t = t;
+    double best_cost = 1e9;
+    for (const auto& c : cands) {
+        if (limit > 0.0 && (c.time < 0.0 || c.time > limit)) continue;
+        const double dist = std::abs(c.time - t);
+        if (dist > max_shift_sec + 1e-6) continue;
+        if (hits_word(c.time)) continue;
+        const double cost = dist - c.priority_bonus;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_t = c.time;
+        }
+    }
+    return best_t;
 }
 
 void apply_auto_edit_to_project(Project& project, const AutoEditDecision& decision) {

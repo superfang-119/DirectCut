@@ -152,6 +152,75 @@ interface PresenceSlot {
   fadeMs: number // 500ms
 }
 
+function drawDagWaveBanner(
+  ctx: CanvasRenderingContext2D,
+  vw: number,
+  plan: MagicShowPlan,
+  relMs: number,
+  endMs: number
+): void {
+  const tasks = plan.dag?.tasks
+  if (!tasks || tasks.length === 0) return
+
+  const waveNumbers = Array.from(new Set(tasks.map((t) => Math.max(0, Math.floor(Number(t.wave) || 0))))).sort(
+    (a, b) => a - b
+  )
+  const totalWaves = Math.max(1, waveNumbers.length)
+  const progress = Math.max(0, Math.min(0.9999, relMs / Math.max(1, endMs)))
+  const waveIdx = Math.min(totalWaves - 1, Math.floor(progress * totalWaves))
+  const curWaveNum = waveNumbers[waveIdx]
+  const curTasks = tasks.filter((t) => Math.max(0, Math.floor(Number(t.wave) || 0)) === curWaveNum)
+  const labels = curTasks
+    .map((t) => (t.label || t.tool || '').trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(' + ')
+  const waveTitle = `Wave ${waveIdx + 1}/${totalWaves}`
+  const detailText = labels ? `${waveTitle} · ${labels}` : `${waveTitle} · ${curTasks.length} task(s)`
+
+  ctx.save()
+  ctx.font = '600 11px "Cascadia Mono", Consolas, monospace'
+  const textW = ctx.measureText(detailText).width
+  const dotsW = totalWaves * 10 + 6
+  const pillW = Math.min(Math.max(196, Math.ceil(textW) + dotsW + 34), Math.max(220, vw - 48))
+  const pillH = 26
+  const px = Math.round((vw - pillW) * 0.5)
+  const py = 48
+
+  ctx.fillStyle = 'rgba(18, 18, 22, 0.88)'
+  ctx.strokeStyle = plan.color || '#FF5B2E'
+  ctx.lineWidth = 1.2
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.45)'
+  ctx.shadowBlur = 12
+  ctx.beginPath()
+  ctx.roundRect(px, py, pillW, pillH, 13)
+  ctx.fill()
+  ctx.shadowBlur = 0
+  ctx.stroke()
+
+  // Wave indicator dots
+  const dotStartX = px + 12
+  const dotY = py + pillH * 0.5
+  for (let i = 0; i < totalWaves; i++) {
+    ctx.beginPath()
+    ctx.arc(dotStartX + i * 10, dotY, i === waveIdx ? 3.5 : 2.5, 0, Math.PI * 2)
+    ctx.fillStyle =
+      i < waveIdx ? '#38d37b' : i === waveIdx ? plan.color || '#FF5B2E' : 'rgba(255, 255, 255, 0.25)'
+    ctx.fill()
+  }
+
+  ctx.fillStyle = '#f2f2f0'
+  ctx.textBaseline = 'middle'
+  const textX = dotStartX + dotsW + 4
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(textX, py, pillW - (textX - px) - 10, pillH)
+  ctx.clip()
+  ctx.fillText(detailText, textX, dotY + 0.5)
+  ctx.restore()
+  ctx.restore()
+}
+
 function drawVectorPointer(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -1334,6 +1403,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           const finalScale = birthScale * (pressed ? 0.88 : 1)
           drawVectorPointer(ctx, cx, cy, actor.color, finalScale, alpha, label)
         }
+
+        drawDagWaveBanner(ctx, vw, session.plan, relMs, session.endMs)
 
         if (relMs >= session.endMs) {
           clearFallbackTimer()

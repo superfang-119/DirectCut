@@ -8,6 +8,7 @@ import { getNativeAddon, type NativeMcpDispatchResult } from './nativeBridge'
 import {
   normalizeSwarmEvent,
   resolveAgentColor,
+  type MagicDagTask,
   type MagicGhostClip,
   type MagicShowOp,
   type MagicShowPlan,
@@ -16,6 +17,8 @@ import {
   type SwarmEvent,
   type SwarmZone
 } from './mcpServer'
+
+export type MagicEffort = 'low' | 'medium' | 'high'
 
 export type MagicProviderKind =
   | 'auto'
@@ -33,6 +36,7 @@ export interface MagicConfig {
   model: string
   previewInDraft: boolean
   swarmEnabled: boolean
+  effort?: MagicEffort
 }
 
 export interface DetectedLocalModels {
@@ -52,6 +56,7 @@ export interface MagicRunRequest {
   playhead: number
   selectedClipId?: string
   previewInDraft?: boolean
+  effort?: MagicEffort
 }
 
 export interface MagicDraftDiff {
@@ -73,17 +78,24 @@ export interface MagicStepOutput {
   text: string
 }
 
+export interface MagicAuthRequired {
+  provider: 'claude-cli' | 'codex-cli' | 'api'
+  message: string
+}
+
 export interface MagicRunResult {
   ok: boolean
   mode: 'fastpath' | 'llm' | 'none'
   route?: string
   reply: string
   needsConfig?: boolean
+  authRequired?: MagicAuthRequired
   appliedImmediately?: boolean
   aborted?: boolean
   draftToken?: string
   diff?: MagicDraftDiff
   showPlan?: MagicShowPlan
+  dag?: { tasks: MagicDagTask[] }
   stepOutputs?: MagicStepOutput[]
   resolvedMentions?: Record<string, unknown>
 }
@@ -111,6 +123,7 @@ interface FastPathPlan {
   summary?: string
   mutatesProject?: boolean
   steps?: FastPathStep[]
+  dag?: { tasks?: MagicDagTask[] }
   resolvedMentions?: Record<string, unknown>
 }
 
@@ -120,7 +133,68 @@ const DEFAULT_CONFIG: MagicConfig = {
   apiKey: '',
   model: '',
   previewInDraft: true,
-  swarmEnabled: true
+  swarmEnabled: true,
+  effort: 'medium'
+}
+
+function normalizeEffort(val: unknown): MagicEffort {
+  return val === 'low' || val === 'high' ? val : 'medium'
+}
+
+function isAuthFailureText(text: string): boolean {
+  const s = (text || '').toLowerCase()
+  return (
+    /\b401\b/.test(s) ||
+    s.includes('unauthorized') ||
+    s.includes('not logged in') ||
+    s.includes('please login') ||
+    s.includes('please log in') ||
+    s.includes('login required') ||
+    s.includes('invalid api key') ||
+    s.includes('incorrect api key') ||
+    s.includes('authentication_error') ||
+    s.includes('authentication failed') ||
+    s.includes('expired token')
+  )
+}
+
+export async function launchMagicCliLogin(provider: 'claude-cli' | 'codex-cli'): Promise<{ ok: boolean; message: string }> {
+  const cmdName = provider === 'claude-cli' ? 'claude' : 'codex'
+  const binPath = await resolveCliExecutable(cmdName)
+  if (!binPath) {
+    return { ok: false, message: `${cmdName} CLI not found on PATH` }
+  }
+  if (/[\r\n\0]/.test(binPath)) {
+    return { ok: false, message: `Invalid ${cmdName} executable path` }
+  }
+  const loginSubcmd = 'login'
+  try {
+    if (process.platform === 'win32') {
+      // Pass executable path strictly via env var to eliminate cmd/PowerShell quoting & injection hazards
+      const child = spawn('powershell.exe', ['-NoExit', '-Command', '& $env:OER_CLI_BIN login'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+        env: { ...process.env, OER_CLI_BIN: binPath }
+      })
+      child.unref()
+      return { ok: true, message: `Opened terminal for ${cmdName} ${loginSubcmd}` }
+    }
+    if (process.platform === 'darwin') {
+      const shBin = `'${binPath.replace(/'/g, "'\\''")}'`
+      const shCmd = `${shBin} ${loginSubcmd}`
+      const appleEscaped = shCmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+      const script = `tell application "Terminal" to do script "${appleEscaped}"`
+      const child = spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore' })
+      child.unref()
+      return { ok: true, message: `Opened Terminal for ${cmdName} ${loginSubcmd}` }
+    }
+    const child = spawn('x-terminal-emulator', ['-e', binPath, loginSubcmd], { detached: true, stdio: 'ignore' })
+    child.unref()
+    return { ok: true, message: `Opened terminal for ${cmdName} ${loginSubcmd}` }
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) }
+  }
 }
 
 function configPath(): string {
@@ -138,7 +212,8 @@ export function loadMagicConfig(): MagicConfig {
       apiKey: typeof raw.apiKey === 'string' ? raw.apiKey : '',
       model: typeof raw.model === 'string' ? raw.model : '',
       previewInDraft: typeof raw.previewInDraft === 'boolean' ? raw.previewInDraft : true,
-      swarmEnabled: typeof raw.swarmEnabled === 'boolean' ? raw.swarmEnabled : true
+      swarmEnabled: typeof raw.swarmEnabled === 'boolean' ? raw.swarmEnabled : true,
+      effort: normalizeEffort(raw.effort)
     }
   } catch {
     return { ...DEFAULT_CONFIG }
@@ -527,6 +602,7 @@ async function runLocalCliAgent(
   brief: string,
   mcpUrl: string,
   modelOverride: string,
+  effort: MagicEffort,
   runAbort: AbortController,
   emitStage: (ev: Omit<MagicStageEvent, 'worker' | 'color'> & { worker?: string; color?: string }) => void
 ): Promise<{ ok: boolean; reply: string; error?: string; steps: MagicStepOutput[] }> {
@@ -555,7 +631,9 @@ async function runLocalCliAgent(
       'mcp__openeditroom',
       '--disallowedTools',
       'mcp__openeditroom__export',
-      'mcp__openeditroom__save_project'
+      'mcp__openeditroom__save_project',
+      '--effort',
+      effort
     )
     if (modelOverride.trim() && modelOverride.trim().toLowerCase() !== 'claude') {
       args.push('--model', modelOverride.trim())
@@ -577,7 +655,9 @@ async function runLocalCliAgent(
       '-c',
       'mcp_servers.openeditroom.startup_timeout_sec=30',
       '-c',
-      'approval_policy="never"'
+      'approval_policy="never"',
+      '-c',
+      `model_reasoning_effort="${effort}"`
     )
     if (modelOverride.trim() && modelOverride.trim().toLowerCase() !== 'codex') {
       args.push('-m', modelOverride.trim())
@@ -733,6 +813,7 @@ export async function runMagicPrompt(
 
   const cfg = loadMagicConfig()
   const useDraft = typeof req.previewInDraft === 'boolean' ? req.previewInDraft : cfg.previewInDraft
+  const effort = normalizeEffort(req.effort ?? cfg.effort)
   const playhead = Number.isFinite(req.playhead) ? Math.max(0, req.playhead) : 0
   const selectedClipId = req.selectedClipId || ''
 
@@ -772,10 +853,14 @@ export async function runMagicPrompt(
   // Tier 1: Zero-latency C++ deterministic fast-path (< 5ms, 0 LLM tokens)
   let plan: FastPathPlan = { matched: false }
   try {
-    plan = JSON.parse(addon.planMagicFastPath(prompt, playhead, selectedClipId)) as FastPathPlan
+    plan = JSON.parse(addon.planMagicFastPath(prompt, playhead, selectedClipId, effort)) as FastPathPlan
   } catch {
     plan = { matched: false }
   }
+  const planDag =
+    plan.dag && Array.isArray(plan.dag.tasks) && plan.dag.tasks.length > 0
+      ? { tasks: plan.dag.tasks }
+      : undefined
 
   if (plan.matched && Array.isArray(plan.steps) && plan.steps.length > 0) {
     const canSandbox = Boolean(plan.mutatesProject && addon.openDraft && addon.commitDraft)
@@ -849,6 +934,7 @@ export async function runMagicPrompt(
           reply: `${plan.summary || '快路径计划已就绪'}（隔离沙箱预览，点击 Apply 正式写入时间轴）`,
           draftToken,
           diff,
+          dag: planDag,
           stepOutputs,
           resolvedMentions: plan.resolvedMentions
         }
@@ -858,7 +944,8 @@ export async function runMagicPrompt(
       const deferredShow = prepareDeferredDraftShow(draftToken, diff, cfg.swarmEnabled, cb, {
         summary: plan.summary || 'Applied fast-path edits',
         detail,
-        source: 'magic'
+        source: 'magic',
+        dag: planDag
       })
       if (deferredShow) {
         return {
@@ -868,6 +955,7 @@ export async function runMagicPrompt(
           reply: plan.summary || 'Fast-path edits ready',
           appliedImmediately: true,
           showPlan: deferredShow,
+          dag: planDag,
           stepOutputs,
           resolvedMentions: plan.resolvedMentions
         }
@@ -885,7 +973,8 @@ export async function runMagicPrompt(
         route: plan.route,
         reply: plan.summary || 'Fast-path edits applied',
         appliedImmediately: true,
-        showPlan: committed.showPlan,
+        showPlan: committed.showPlan ? { ...committed.showPlan, ...(planDag ? { dag: planDag } : {}) } : undefined,
+        dag: planDag,
         stepOutputs,
         resolvedMentions: plan.resolvedMentions
       }
@@ -941,7 +1030,7 @@ export async function runMagicPrompt(
       const workspaceCtx = summarizeWorkspaceForPrompt(playhead, selectedClipId, plan.resolvedMentions || {})
       const brief = buildProfessionalEditorSystemPrompt(workspaceCtx, prompt)
       const mcpUrl = draftToken ? `${mcpBase}?draft=${encodeURIComponent(draftToken)}` : mcpBase
-      const cliRes = await runLocalCliAgent(localCli, brief, mcpUrl, cfg.model, runAbort, emitStage)
+      const cliRes = await runLocalCliAgent(localCli, brief, mcpUrl, cfg.model, effort, runAbort, emitStage)
       if (activeRunAbort === runAbort) activeRunAbort = null
 
       if (cliRes.error === 'ABORTED' || runAbort.signal.aborted) {
@@ -954,10 +1043,20 @@ export async function runMagicPrompt(
         if (draftToken) addon.discardDraft?.(draftToken)
         activeRunDraftToken = ''
         emitStage({ state: 'idle' })
+        const errMsg = cliRes.error || 'CLI execution failed'
+        const needsAuth = isAuthFailureText(errMsg) || isAuthFailureText(cliRes.reply)
         return {
           ok: false,
           mode: 'llm',
-          reply: `${localCli.label}: ${cliRes.error || 'CLI execution failed'}`
+          reply: `${localCli.label}: ${errMsg}`,
+          ...(needsAuth
+            ? {
+                authRequired: {
+                  provider: localCli.kind === 'claude' ? 'claude-cli' : 'codex-cli',
+                  message: errMsg
+                }
+              }
+            : {})
         }
       }
 
@@ -1122,10 +1221,19 @@ export async function runMagicPrompt(
         activeRunDraftToken = ''
         if (activeRunAbort === runAbort) activeRunAbort = null
         emitStage({ state: 'idle' })
+        const isAuthErr = resp.status === 401 || resp.status === 403 || isAuthFailureText(errBody)
         return {
           ok: false,
           mode: 'llm',
-          reply: `${endpoint.label} 请求失败 (HTTP ${resp.status}): ${errBody}`
+          reply: `${endpoint.label} 请求失败 (HTTP ${resp.status}): ${errBody}`,
+          ...(isAuthErr
+            ? {
+                authRequired: {
+                  provider: 'api',
+                  message: `HTTP ${resp.status}: ${errBody || 'Authentication required'}`
+                }
+              }
+            : {})
         }
       }
 
@@ -1288,7 +1396,7 @@ function prepareDeferredDraftShow(
   diff: MagicDraftDiff,
   swarmEnabled: boolean,
   cb: MagicDispatchCallbacks,
-  meta: { summary: string; detail: string; source: MagicShowPlan['source'] }
+  meta: { summary: string; detail: string; source: MagicShowPlan['source']; dag?: { tasks: MagicDagTask[] } }
 ): MagicShowPlan | null {
   if (!swarmEnabled || !cb.onMagicStage) return null
   const ops = Array.isArray(diff.planOps) ? diff.planOps : []
@@ -1307,6 +1415,7 @@ function prepareDeferredDraftShow(
     draftToken: token,
     ops,
     ghostClips: ghosts,
+    ...(meta.dag ? { dag: meta.dag } : {}),
     source: meta.source
   }
   cb.onMagicStage({

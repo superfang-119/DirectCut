@@ -390,6 +390,15 @@ export interface MagicShowOp {
   label?: string
 }
 
+export interface MagicDagTask {
+  id: string
+  after: string[]
+  wave: number
+  tool: string
+  args?: Record<string, unknown>
+  label?: string
+}
+
 export interface MagicShowPlan {
   id: string
   agent: string
@@ -401,6 +410,7 @@ export interface MagicShowPlan {
   draftToken?: string
   ops: MagicShowOp[]
   ghostClips: MagicGhostClip[]
+  dag?: { tasks: MagicDagTask[] }
   source?: 'magic' | 'auto_edit' | 'draft' | 'mcp'
 }
 
@@ -479,6 +489,8 @@ export type MagicProviderKind =
   | 'lmstudio'
   | 'openai'
 
+export type MagicEffort = 'low' | 'medium' | 'high'
+
 export interface MagicConfig {
   provider: MagicProviderKind
   baseUrl: string
@@ -486,6 +498,55 @@ export interface MagicConfig {
   model: string
   previewInDraft: boolean
   swarmEnabled: boolean
+  effort?: MagicEffort
+}
+
+export interface MagicAuthRequired {
+  provider: 'claude-cli' | 'codex-cli' | 'api'
+  message: string
+}
+
+export type ModelKind = 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx'
+export type ModelMirrorMode = 'official' | 'hf-mirror'
+
+export interface ModelDownloadProgress {
+  id: string
+  state: 'downloading' | 'verifying' | 'done' | 'cancelled' | 'error'
+  downloadedBytes: number
+  totalBytes: number
+  speedBps: number
+  progress: number
+  error?: string
+}
+
+export interface ModelListItem {
+  id: string
+  kind: ModelKind
+  name: string
+  filename: string
+  approxBytes: number
+  recommended?: boolean
+  repo: string
+  repoFile: string
+  descriptionZh: string
+  descriptionEn: string
+  installed: boolean
+  active: boolean
+  localPath?: string
+  bytesOnDisk?: number
+  sha256?: string
+  installedAt?: string
+  downloading?: ModelDownloadProgress
+}
+
+export interface ModelManagerSnapshot {
+  modelsDir: string
+  registryPath: string
+  mirror: ModelMirrorMode
+  customBaseUrl?: string
+  totalBytes: number
+  active: Partial<Record<ModelKind, string>>
+  items: ModelListItem[]
 }
 
 export interface AppPrefs {
@@ -561,11 +622,13 @@ export interface MagicRunResult {
   route?: string
   reply: string
   needsConfig?: boolean
+  authRequired?: MagicAuthRequired
   appliedImmediately?: boolean
   aborted?: boolean
   draftToken?: string
   diff?: MagicDraftDiff
   showPlan?: MagicShowPlan
+  dag?: { tasks: MagicDagTask[] }
   stepOutputs?: MagicStepOutput[]
   resolvedMentions?: Record<string, unknown>
 }
@@ -579,7 +642,12 @@ export interface OpenEditroomBridge {
   renderThumbnail: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<RenderedFrame | null>
   renderThumbnailJpeg: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<Uint8Array | null>
   renderAssetFrame?: (filePath: string, timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
-  extractFilmstrip?: (filePath: string, timesSec: number[], maxEdge?: number) => Promise<Array<Uint8Array | null>>
+  extractFilmstrip?: (
+    filePath: string,
+    timesSec: number[],
+    maxEdge?: number,
+    gradeJson?: string
+  ) => Promise<Array<Uint8Array | null>>
   checkFilesExist?: (paths: string[]) => Promise<Record<string, boolean>>
   fileExists?: (filePath: string) => Promise<boolean>
   statFiles?: (paths: string[]) => Promise<Record<string, { exists: boolean; mtimeMs: number; size: number }>>
@@ -729,15 +797,31 @@ export interface OpenEditroomBridge {
   getAppPrefs: () => Promise<AppPrefs>
   setAppPrefs: (patch: Partial<AppPrefs>) => Promise<AppPrefs>
   detectLocalModels: () => Promise<DetectedLocalModels>
+  launchMagicLogin?: (provider: 'claude-cli' | 'codex-cli') => Promise<{ ok: boolean; message: string }>
   runMagic: (req: {
     prompt: string
     playhead: number
     selectedClipId?: string
     previewInDraft?: boolean
+    effort?: MagicEffort
   }) => Promise<MagicRunResult>
   abortMagic: () => Promise<{ ok: boolean; aborted: boolean }>
   commitMagicDraft: (token: string, skipShow?: boolean) => Promise<{ ok: boolean; roomJson?: string; showPlan?: MagicShowPlan }>
   discardMagicDraft: (token: string) => Promise<boolean>
+
+  listModels?: () => Promise<ModelManagerSnapshot>
+  downloadModel?: (id: string) => Promise<{ ok: boolean; error?: string; snapshot: ModelManagerSnapshot }>
+  cancelModelDownload?: (id: string) => Promise<boolean>
+  activateModel?: (id: string) => Promise<{ ok: boolean; error?: string; snapshot: ModelManagerSnapshot }>
+  deleteModel?: (id: string) => Promise<{ ok: boolean; error?: string; snapshot: ModelManagerSnapshot }>
+  setModelMirror?: (mirror: ModelMirrorMode) => Promise<ModelManagerSnapshot>
+  openModelsFolder?: () => Promise<boolean>
+  importLocalModel?: (
+    id: string,
+    explicitPath?: string
+  ) => Promise<{ ok: boolean; canceled?: boolean; error?: string; snapshot: ModelManagerSnapshot }>
+  onModelProgress?: (cb: (ev: ModelDownloadProgress) => void) => () => void
+
   listCaseLibrary: () => Promise<CaseLibraryItem[]>
   loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated') => Promise<LoadCaseResult>
 }

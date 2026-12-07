@@ -509,12 +509,20 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
         for (const auto& m : moments) {
             mj.push_back({{"start", round3(m.start)}, {"end", round3(m.end)}, {"score", round3(m.score)}, {"faces", m.faces}});
         }
+        const auto vision_routing = probe_vision_model_routing();
         nlohmann::json out = {
             {"duration", round3(std::min(ca->duration, a.duration > 0.0 ? a.duration : ca->duration))},
             {"best_moments", mj},
             {"average_brightness", round3(luma_sum / static_cast<double>(std::max<size_t>(1, ca->samples.size())))},
             {"has_faces", has_faces},
-            {"faces", max_faces}
+            {"faces", max_faces},
+            {"model_used", vision_routing.model_used},
+            {"model_source", vision_routing.model_source},
+            {"active_models", {
+                {"face_onnx", vision_routing.face_model},
+                {"vision_onnx", vision_routing.vision_model},
+                {"aesthetic_onnx", vision_routing.aesthetic_model}
+            }}
         };
         if (auto stags = get_or_create_scene_tags(src, a.kind, a.duration, decoders_, true)) {
             out["tags"] = stags->top(8);
@@ -1243,6 +1251,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             {"ok", tres.ok},
             {"status", tres.status},
             {"backend", tres.backend},
+            {"model_used", tres.model_used},
             {"note", tres.note},
             {"asset_id", target_asset_id},
             {"language", tres.transcript.language},
@@ -1251,6 +1260,130 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             {"full_text", tres.transcript.full_text()},
             {"words", words_j}
         });
+    }
+
+    // ---- 66. model_manager ----
+    if (name == "model_manager") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action.empty()) {
+            throw ToolError("action is list, status, activate, register_local, delete or download.");
+        }
+
+        auto build_status_json = []() -> nlohmann::json {
+            const auto snap = load_model_registry();
+            const auto& catalog = builtin_model_catalog();
+            nlohmann::json models_arr = nlohmann::json::array();
+            uint64_t total_bytes = 0;
+            for (const auto& spec : catalog) {
+                auto iit = snap.installed.find(spec.id);
+                const bool is_inst = (iit != snap.installed.end());
+                auto ait = snap.active.find(spec.kind);
+                const bool is_act = (ait != snap.active.end() && ait->second == spec.id);
+                if (is_inst) total_bytes += iit->second.bytes;
+                nlohmann::json item = {
+                    {"id", spec.id},
+                    {"kind", spec.kind},
+                    {"filename", spec.filename},
+                    {"display_name", spec.display_name},
+                    {"approx_bytes", spec.approx_bytes},
+                    {"recommended", spec.recommended},
+                    {"installed", is_inst},
+                    {"active", is_act}
+                };
+                if (is_inst) {
+                    item["path"] = iit->second.path;
+                    item["bytes"] = iit->second.bytes;
+                    item["sha256"] = iit->second.sha256;
+                    item["installedAt"] = iit->second.installed_at;
+                }
+                models_arr.push_back(std::move(item));
+            }
+            nlohmann::json active_j = {
+                {"whisper", ""},
+                {"face_onnx", ""},
+                {"vision_onnx", ""},
+                {"aesthetic_onnx", ""}
+            };
+            for (const auto& [k, v] : snap.active) active_j[k] = v;
+
+            const auto vrouting = probe_vision_model_routing();
+            return {
+                {"version", snap.version},
+                {"models_dir", snap.models_dir},
+                {"registry_path", snap.registry_path},
+                {"onnx_runtime_available", vrouting.onnx_runtime_loaded},
+                {"vision_model_source", vrouting.model_source},
+                {"total_bytes", total_bytes},
+                {"installed_count", snap.installed.size()},
+                {"active", active_j},
+                {"models", models_arr}
+            };
+        };
+
+        if (action == "list" || action == "status") {
+            return json_content(build_status_json());
+        }
+
+        const std::string model_id = trim_str(args.value("model_id", ""));
+        if (model_id.empty()) throw ToolError("model_id is required for action " + action + ".");
+
+        if (action == "register_local") {
+            const std::string local_path = trim_str(args.value("path", ""));
+            if (local_path.empty()) throw ToolError("path is required for register_local.");
+            const bool copy_in = args.value("copy", false);
+            const bool do_act = args.value("activate", true);
+            const auto r = register_local_model(model_id, local_path, copy_in, do_act);
+            if (!r.ok) throw ToolError(r.error);
+            nlohmann::json resp = build_status_json();
+            resp["action"] = action;
+            resp["ok"] = true;
+            resp["model_id"] = r.model_id;
+            resp["path"] = r.path;
+            resp["bytes"] = r.bytes;
+            resp["sha256"] = r.sha256;
+            return json_content(resp);
+        }
+
+        if (action == "activate") {
+            const auto r = activate_installed_model(model_id);
+            if (!r.ok) throw ToolError(r.error);
+            nlohmann::json resp = build_status_json();
+            resp["action"] = action;
+            resp["ok"] = true;
+            resp["model_id"] = r.model_id;
+            resp["path"] = r.path;
+            return json_content(resp);
+        }
+
+        if (action == "delete") {
+            const bool rm_file = args.value("remove_file", true);
+            const auto r = delete_installed_model(model_id, rm_file);
+            if (!r.ok) throw ToolError(r.error);
+            nlohmann::json resp = build_status_json();
+            resp["action"] = action;
+            resp["ok"] = true;
+            resp["model_id"] = r.model_id;
+            return json_content(resp);
+        }
+
+        if (action == "download") {
+            const std::string mirror = trim_str(args.value("mirror", "official"));
+            const std::string exp_sha = trim_str(args.value("expected_sha256", ""));
+            const bool do_act = args.value("activate", true);
+            const auto r = download_builtin_model(model_id, mirror, exp_sha, do_act);
+            if (!r.ok) throw ToolError(r.error);
+            nlohmann::json resp = build_status_json();
+            resp["action"] = action;
+            resp["ok"] = true;
+            resp["model_id"] = r.model_id;
+            resp["path"] = r.path;
+            resp["bytes"] = r.bytes;
+            resp["sha256"] = r.sha256;
+            resp["url"] = r.url;
+            return json_content(resp);
+        }
+
+        throw ToolError("action is list, status, activate, register_local, delete or download.");
     }
 
     return std::nullopt;

@@ -135,7 +135,8 @@ nlohmann::json McpEngine::tool_definitions() {
             {"start", num_prop("Timeline start (default: end of track).")},
             {"track", str_prop("V1, V2... for video/image; A1, A2... for audio.")},
             {"source_start", num_prop("Where in the file to start (default 0).")},
-            {"duration", num_prop("How long (default: rest of file; 5 for image).")}
+            {"duration", num_prop("How long (default: rest of file; 5 for image).")},
+            {"gain_db", num_prop("Optional initial audio gain in dB (-60...24, default 0).")}
         },
         {"asset_id"}));
 
@@ -235,7 +236,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("set_grade", "Color",
         "Adjusts Color Grade (look, .cube 3D LUT, exposure, contrast, saturation, temperature, tint, 3-way color wheels and tonal levels) for video/image clips.",
         {
-            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Clip ids to grade, or [\"*\"] for all unlocked video/image clips."}}},
             {"look", str_prop("A look from list_looks, a .cube path, or \"none\".")},
             {"look_intensity", num_prop("0...1.")},
             {"exposure", num_prop("Stops, -2...2.")},
@@ -578,7 +579,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
             {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models"}}}},
             {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
             {"show_guides", bool_prop("Show 90% title safe-area & rule-of-thirds overlay guides on the preview canvas.")},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
@@ -701,6 +702,21 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"action"}));
 
+    // 66: Unified In-App Local AI Model Manager (whisper.cpp GGML + ONNX Vision/Face/Aesthetic)
+    arr.push_back(make_tool("model_manager", "Manage local AI models (whisper.cpp & ONNX)",
+        "Lists, checks status, downloads (with mirror & OPENEDITROOM_MODEL_BASE_URL support and SHA-256 verification), registers local files, activates, or deletes local AI models in the shared <ai_cache_root>/Models/registry.json registry.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list", "status", "activate", "register_local", "delete", "download"}}}},
+            {"model_id", str_prop("Built-in model id: whisper-tiny, whisper-base, whisper-small, whisper-large-v3-turbo-q5, onnx-yunet-face, onnx-clip-vit-b32-visual, onnx-aesthetic-v2.")},
+            {"path", str_prop("Local .bin/.onnx file path (required for register_local).")},
+            {"copy", bool_prop("When registering a local model file, copy it into the managed Models/ folder (default false).")},
+            {"activate", bool_prop("Set this model as active for its kind after register_local or download (default true).")},
+            {"remove_file", bool_prop("When deleting a model, also remove its file if stored inside the managed Models/ folder (default true).")},
+            {"mirror", {{"type", "string"}, {"enum", {"official", "hf-mirror"}}}},
+            {"expected_sha256", str_prop("Optional lowercase hex SHA-256 digest to verify after download.")}
+        },
+        {"action"}));
+
     return arr;
 }
 
@@ -740,7 +756,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.4.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.5.0"}}},
             {"instructions", instructions()}
         });
     }
