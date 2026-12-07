@@ -240,6 +240,32 @@ export interface McpServerStatus {
   recentLogs: McpActivityLog[]
 }
 
+export interface DesktopMcpToolResult {
+  ok: boolean
+  data: Record<string, unknown>
+}
+
+export interface DesktopMcpAugmentResult {
+  data: Record<string, unknown>
+  /** When true (e.g. a live desktop export job resolved an error returned by the headless native queue), clears result.isError. */
+  clearError?: boolean
+}
+
+export interface DesktopMcpToolDelegate {
+  interceptToolCall?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: { clientName: string; draftToken: string }
+  ) => Promise<DesktopMcpToolResult | null>
+  augmentToolResult?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    nativeData: Record<string, unknown> | null,
+    nativeIsError: boolean,
+    ctx: { clientName: string; draftToken: string }
+  ) => Promise<DesktopMcpAugmentResult | null>
+}
+
 function isLoopbackHost(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false
   let h = hostHeader.trim().toLowerCase()
@@ -285,6 +311,7 @@ export class DesktopMcpServer {
   private draftOwners = new Map<string, string>()
   private logs: McpActivityLog[] = []
   private cachedToolCount: number | null = null
+  private toolDelegate: DesktopMcpToolDelegate | null = null
   private static readonly MAX_CLIENTS = 64
   private static readonly MAX_DRAFT_OWNERS = 64
   private static readonly MAX_BODY_BYTES = 32 * 1024 * 1024
@@ -350,6 +377,10 @@ export class DesktopMcpServer {
     return this.getStatus()
   }
 
+  setToolDelegate(delegate: DesktopMcpToolDelegate | null): void {
+    this.toolDelegate = delegate
+  }
+
   private resolveToolCount(): number {
     if (this.cachedToolCount !== null) return this.cachedToolCount
     try {
@@ -364,7 +395,7 @@ export class DesktopMcpServer {
     } catch {
       // fallback
     }
-    return 65
+    return 72
   }
 
   getStatus(): McpServerStatus {
@@ -498,16 +529,28 @@ export class DesktopMcpServer {
     req.on('end', () => {
       if (rejectedTooLarge) return
       const body = Buffer.concat(chunks).toString('utf8')
-      this.dispatchBody(rawUrl, req.headers, body, res)
+      void this.dispatchBody(rawUrl, req.headers, body, res).catch((err) => {
+        if (!res.headersSent) {
+          const msg = err instanceof Error ? err.message : String(err)
+          res.writeHead(500, { 'Content-Type': 'application/json', Connection: 'close' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32603, message: `Desktop MCP internal error: ${msg}` }
+            })
+          )
+        }
+      })
     })
   }
 
-  private dispatchBody(
+  private async dispatchBody(
     rawUrl: string,
     headers: http.IncomingHttpHeaders,
     body: string,
     res: http.ServerResponse
-  ): void {
+  ): Promise<void> {
     const addon = getNativeAddon()
     if (!addon || !addon.mcpDispatch) {
       res.writeHead(503, { 'Content-Type': 'application/json', Connection: 'close' })
@@ -573,14 +616,70 @@ export class DesktopMcpServer {
       if (owner) clientName = owner
     }
 
-    const result = addon.mcpDispatch(body, clientName, draftToken)
-
     let toolName = ''
     let toolArgs: Record<string, unknown> = {}
     if (method === 'tools/call') {
       const params = (parsed?.params as Record<string, unknown>) || {}
       toolName = typeof params.name === 'string' ? params.name : ''
       toolArgs = (params.arguments as Record<string, unknown>) || {}
+    }
+
+    // Desktop-exclusive / bidirectional Electron tool interception (tabs, shortcuts, updater, magic config)
+    if (method === 'tools/call' && toolName && !draftToken && this.toolDelegate?.interceptToolCall) {
+      let intercepted: DesktopMcpToolResult | null = null
+      try {
+        intercepted = await this.toolDelegate.interceptToolCall(toolName, toolArgs, { clientName, draftToken })
+      } catch (err) {
+        intercepted = {
+          ok: false,
+          data: { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+      if (intercepted) {
+        if (sessionId && this.clients.has(sessionId)) {
+          const c = this.clients.get(sessionId)!
+          c.calls += 1
+          c.lastSeen = Date.now()
+          c.lastTool = toolName
+        }
+        this.logs.unshift({
+          time: Date.now(),
+          client: clientName,
+          method,
+          tool: toolName,
+          ok: intercepted.ok
+        })
+        if (this.logs.length > 30) this.logs.length = 30
+        this.emitStatus()
+
+        if (parsed?.id === undefined) {
+          res.writeHead(202, { Connection: 'close' })
+          res.end()
+          return
+        }
+        const rpcResp = JSON.stringify({
+          jsonrpc: '2.0',
+          id: parsed.id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(intercepted.data) }],
+            ...(intercepted.ok ? {} : { isError: true })
+          }
+        })
+        const outHeaders: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(rpcResp, 'utf8')),
+          Connection: 'close'
+        }
+        if (sessionId) outHeaders['Mcp-Session-Id'] = sessionId
+        res.writeHead(200, outHeaders)
+        res.end(rpcResp)
+        return
+      }
+    }
+
+    const result = addon.mcpDispatch(body, clientName, draftToken)
+
+    if (method === 'tools/call') {
       if (sessionId && this.clients.has(sessionId)) {
         const c = this.clients.get(sessionId)!
         c.calls += 1
@@ -799,7 +898,40 @@ export class DesktopMcpServer {
       return
     }
 
-    const payload = result.responseJson
+    let payload = result.responseJson
+    if (method === 'tools/call' && toolName && this.toolDelegate?.augmentToolResult) {
+      try {
+        const respObj = JSON.parse(payload) as {
+          result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> }
+        }
+        const firstText = respObj.result?.content?.[0]?.text
+        let nativeData: Record<string, unknown> | null = null
+        if (typeof firstText === 'string' && firstText.trim().startsWith('{')) {
+          try {
+            nativeData = JSON.parse(firstText) as Record<string, unknown>
+          } catch {
+            nativeData = null
+          }
+        }
+        const augmented = await this.toolDelegate.augmentToolResult(
+          toolName,
+          toolArgs,
+          nativeData,
+          Boolean(respObj.result?.isError),
+          { clientName, draftToken }
+        )
+        if (augmented && respObj.result && Array.isArray(respObj.result.content) && respObj.result.content[0]) {
+          respObj.result.content[0].text = JSON.stringify(augmented.data)
+          if (augmented.clearError) {
+            delete respObj.result.isError
+          }
+          payload = JSON.stringify(respObj)
+        }
+      } catch {
+        // preserve native payload on augmentation error
+      }
+    }
+
     const outHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       'Content-Length': String(Buffer.byteLength(payload, 'utf8')),

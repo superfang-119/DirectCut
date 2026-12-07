@@ -52,15 +52,16 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (65 MCP tools) are agent-controllable. Times are in seconds. "
+        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (72 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
         "Start with get_workspace_state, get_project and list_media (or call load_demo_media for built-in MiniMax H3 samples). "
-        "Use organize_media for folders/hidden media, remove_silences for pure local ripple jump-cutting of silent pauses, "
-        "get_scopes (Histogram + 128x64 Luma Waveform + RGB Parade + color cast), import_export_captions (.srt/.vtt), "
-        "copy_attributes (batch grade/effects/transform/audio copy-paste), and project_health_check (7-category diagnostics + safe auto-fix). "
-        "Use batch_edit for atomic multi-step edits, draft_session for speculative diffing, set_ui_state for live UI/theme/scope/modal control, and export (MP4/WAV/FCPXML 1.10).";
+        "Use organize_media for folders/hidden media/disk watchers, magic_director for offline fast-path & Choreographer V2 DAG cuts, "
+        "quick_timeline_ops for loudness leveling/crop_project/reverse_copy, remove_silences for ripple jump-cutting, "
+        "get_scopes & get_telemetry for video scopes/audio meters/staging ring stats, import_export_captions (.srt/.vtt), "
+        "copy_attributes, project_health_check, manage_tabs, manage_shortcuts, model_manager, and app_updater. "
+        "Use batch_edit for atomic multi-step edits, draft_session for speculative diffing, set_ui_state for full live UI preference control, and export (MP4/WAV/FCPXML 1.10).";
     return kInstructions;
 }
 
@@ -341,12 +342,13 @@ nlohmann::json McpEngine::tool_definitions() {
             {"wait", bool_prop("Wait until export finishes.")}
         }));
 
-    arr.push_back(make_tool("export_status", "Export status",
-        "Lists recent and running export jobs with realtime progress, and optionally cancels a running export.",
+    arr.push_back(make_tool("export_status", "Export status & queue",
+        "Lists recent and running export jobs with realtime progress, cancels a running export, or clears finished/cancelled queue items.",
         {
+            {"action", {{"type", "string"}, {"enum", {"status", "list", "cancel", "clear_finished"}}}},
             {"job_id", str_prop("Optional export job_id to filter or cancel.")},
             {"cancel", bool_prop("Set true to cancel matching running export job(s).")}
-        }, {}, true));
+        }));
 
     arr.push_back(make_tool("search_media", "Search media",
         "Finds library items by what they show (scene tags/notes) and/or what is said in them (transcripts).",
@@ -586,6 +588,14 @@ nlohmann::json McpEngine::tool_definitions() {
             {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models"}}}},
             {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
             {"show_guides", bool_prop("Show 90% title safe-area & rule-of-thirds overlay guides on the preview canvas.")},
+            {"time_style", {{"type", "string"}, {"enum", {"timecode", "seconds"}}}},
+            {"auto_save", bool_prop("Toggle automatic project saving.")},
+            {"hide_magic", bool_prop("Hide or show the Magic AI bar in the desktop UI.")},
+            {"audio_scrub", bool_prop("Toggle real-time audio scrubbing while dragging playhead.")},
+            {"carry_overlays", bool_prop("Toggle carrying upper overlay clips when moving/rippling V1 clips.")},
+            {"fullscreen", bool_prop("Toggle preview stage fullscreen mode.")},
+            {"magic_engine", {{"type", "string"}, {"enum", {"local", "cli", "api"}}}},
+            {"magic_effort", {{"type", "string"}, {"enum", {"low", "medium", "high"}}}},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
         }));
 
@@ -612,13 +622,14 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"steps"}));
 
-    arr.push_back(make_tool("organize_media", "Organize media folders & hidden items",
-        "Creates, renames, deletes, or disk-syncs media folders, moves assets into/out of folders, and hides or unhides media assets in the library.",
+    arr.push_back(make_tool("organize_media", "Organize media folders, watchers & hidden items",
+        "Creates, renames, deletes, disk-syncs, or starts/stops real-time disk watchers for media folders, moves assets into/out of folders, and hides or unhides media assets in the library.",
         {
-            {"action", {{"type", "string"}, {"enum", {"create_folder", "rename_folder", "delete_folder", "move_to_folder", "hide", "unhide", "sync_folders"}}}},
-            {"folder_id", str_prop("Existing folder id (for rename_folder, delete_folder, move_to_folder, or targeted sync_folders).")},
-            {"folder_name", str_prop("Folder name (for create_folder, rename_folder, target folder lookup, or targeted sync_folders; empty/null in move_to_folder moves back to root).")},
-            {"disk_path", str_prop("Optional local filesystem directory path bound to a folder on create_folder for two-way sync_folders.")},
+            {"action", {{"type", "string"}, {"enum", {"create_folder", "rename_folder", "delete_folder", "move_to_folder", "hide", "unhide", "sync_folders", "watch_disk", "unwatch_disk", "list_watched"}}}},
+            {"folder_id", str_prop("Existing folder id (for rename_folder, delete_folder, move_to_folder, sync_folders, watch_disk or unwatch_disk).")},
+            {"folder_name", str_prop("Folder name (for create_folder, rename_folder, target folder lookup, sync_folders, watch_disk or unwatch_disk; empty/null in move_to_folder moves back to root).")},
+            {"disk_path", str_prop("Optional local filesystem directory path bound to a folder on create_folder or watch_disk for real-time watching and two-way sync_folders.")},
+            {"all", bool_prop("For unwatch_disk: set true to stop watching all disk-bound folders at once.")},
             {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Asset IDs or names to move, hide, unhide, or place in a new folder."}}}
         },
         {"action"}));
@@ -709,16 +720,85 @@ nlohmann::json McpEngine::tool_definitions() {
 
     // 66: Unified In-App Local AI Model Manager (whisper.cpp GGML + ONNX Vision/Face/Aesthetic)
     arr.push_back(make_tool("model_manager", "Manage local AI models (whisper.cpp & ONNX)",
-        "Lists, checks status, downloads (with mirror & OPENEDITROOM_MODEL_BASE_URL support and SHA-256 verification), registers local files, activates, or deletes local AI models in the shared <ai_cache_root>/Models/registry.json registry.",
+        "Lists, checks status, downloads (with mirror & OPENEDITROOM_MODEL_BASE_URL support and SHA-256 verification), registers local files, activates, deletes local AI models, configures HuggingFace mirror, or hot-switches the ONNX Runtime library path.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list", "status", "activate", "register_local", "delete", "download"}}}},
+            {"action", {{"type", "string"}, {"enum", {"list", "status", "activate", "register_local", "delete", "download", "set_mirror", "set_onnx_runtime"}}}},
             {"model_id", str_prop("Built-in model id: whisper-tiny, whisper-base, whisper-small, whisper-large-v3-turbo-q5, onnx-yunet-face, onnx-clip-vit-b32-visual, onnx-aesthetic-v2.")},
             {"path", str_prop("Local .bin/.onnx file path (required for register_local).")},
+            {"dll_path", str_prop("Absolute path to onnxruntime.dll / libonnxruntime.dylib / libonnxruntime.so for set_onnx_runtime (empty string restores auto-probing).")},
             {"copy", bool_prop("When registering a local model file, copy it into the managed Models/ folder (default false).")},
             {"activate", bool_prop("Set this model as active for its kind after register_local or download (default true).")},
             {"remove_file", bool_prop("When deleting a model, also remove its file if stored inside the managed Models/ folder (default true).")},
             {"mirror", {{"type", "string"}, {"enum", {"official", "hf-mirror"}}}},
             {"expected_sha256", str_prop("Optional lowercase hex SHA-256 digest to verify after download.")}
+        },
+        {"action"}));
+
+    // 67..72: OpenEditroom v1.8.0 100% Full-Software MCP Parity Tools
+    arr.push_back(make_tool("magic_director", "Magic Director fast-path, DAG & slot compiler",
+        "Plans or executes offline Magic Fast-Path / Choreographer V2 multi-wave DAG edits, compiles structured LocalBrain intent slots deterministically, or reads/writes Magic engine configuration.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"plan", "run", "compile_slots", "get_config", "set_config"}}}},
+            {"prompt", str_prop("Natural-language editing instruction (required for plan and run).")},
+            {"effort", {{"type", "string"}, {"enum", {"low", "medium", "high"}}}},
+            {"playhead", num_prop("Optional playhead time override in seconds.")},
+            {"selected_clip_id", str_prop("Optional selected clip id context.")},
+            {"slots", {{"type", "object"}, {"description", "Structured LocalBrain intent slot JSON object (for compile_slots)."}}},
+            {"execute", bool_prop("Execute compiled steps atomically in the engine (default false for plan/compile_slots, true for run).")},
+            {"engine_mode", {{"type", "string"}, {"enum", {"local", "cli", "api"}}}},
+            {"model", str_prop("Optional Magic LLM model identifier (for set_config).")},
+            {"base_url", str_prop("Optional Magic API base URL (for set_config).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("manage_tabs", "Manage project tabs & crash recovery",
+        "Lists, creates, switches, or closes multi-project tabs in the desktop workspace, and inspects or clears crash recovery snapshots.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list", "new", "switch", "close", "close_others", "list_recovery", "clear_recovery"}}}},
+            {"tab_id", str_prop("Target tab id (for switch, close or close_others).")},
+            {"index", int_prop("Optional 0-based tab index (for switch or close).")},
+            {"title", str_prop("Optional title for a newly created tab (for new).")},
+            {"force", bool_prop("Force-close dirty tabs without confirmation (default false).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("get_telemetry", "Live audio meters, voice enhance & preview transport telemetry",
+        "Reads live master & per-track 32-slot audio meters, voice isolation progress, dual-slot GPU Staging Ring / OS SharedFrameRing / WebGL2-PBO transport metrics, or toggles 16F linear HDR preview.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"all", "audio_meters", "enhance_progress", "preview_transport", "set_preview_options"}}}},
+            {"asset_id", str_prop("Optional asset_id filter for enhance_progress.")},
+            {"hdr16f_preview", bool_prop("Enable or disable 16-bit floating-point linear HDR preview (for set_preview_options).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("quick_timeline_ops", "One-click timeline macros (even out audio, crop project, reverse copy)",
+        "Executes high-level NLE timeline macros: BS.1770-4 loudness leveling across clips (expanding linked audio), cropping the entire project to [start, end], or creating an independent reversed copy of a clip.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"even_out_audio", "crop_project", "reverse_copy"}}}},
+            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional clip ids for even_out_audio (defaults to all unlocked audio-bearing clips)."}}},
+            {"target_lufs", num_prop("Target loudness in LUFS for even_out_audio (-40..-5, default -16.0).")},
+            {"start", num_prop("Crop range start in seconds for crop_project (defaults to project in_point).")},
+            {"end", num_prop("Crop range end in seconds for crop_project (defaults to project out_point).")},
+            {"clip_id", str_prop("Source clip id to duplicate and reverse (for reverse_copy).")},
+            {"insert_at", num_prop("Optional timeline insertion start in seconds for reverse_copy (defaults to immediately after source clip).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("manage_shortcuts", "Inspect, rebind & reset keyboard shortcuts",
+        "Lists all editor keyboard shortcut bindings, rebinds an action with automatic conflict resolution, or resets one or all bindings to factory defaults.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list", "set", "reset"}}}},
+            {"action_id", str_prop("Shortcut action identifier (e.g. playback.toggle, edit.split, tool.blade).")},
+            {"shortcut", str_prop("New key combo string (e.g. \"Ctrl+Shift+B\", \"K\", or empty string to unbind).")},
+            {"all", bool_prop("When action is reset, reset every shortcut back to factory defaults.")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("app_updater", "Application updater & FFmpeg LGPL about info",
+        "Queries updater state, safely triggers update checks, toggles auto-check preference, initiates download/install when packaged, or returns OpenEditroom version and FFmpeg LGPL compliance metadata.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"status", "check", "set_auto_check", "download", "install", "about"}}}},
+            {"enabled", bool_prop("Enable or disable automatic update checks (for set_auto_check).")}
         },
         {"action"}));
 
@@ -761,7 +841,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.7.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.8.0"}}},
             {"instructions", instructions()}
         });
     }

@@ -1119,7 +1119,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.7.0'}</span>
+                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.8.0'}</span>
                       </div>
                       <div className="settings-hint" style={{ marginTop: 3 }}>
                         {updaterStateLabel(updater)}

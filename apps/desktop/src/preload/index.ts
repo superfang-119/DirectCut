@@ -33,6 +33,8 @@ const api = {
   renderFrame: (timeSec: number, width: number, height: number) =>
     ipcRenderer.invoke('project:render-frame', timeSec, width, height),
   getPreviewTransportStats: () => ipcRenderer.invoke('preview:transport-stats'),
+  reportPreviewBackend: (backend: 'webgl2-pbo' | 'webgl2' | '2d') =>
+    ipcRenderer.invoke('preview:report-backend', backend),
   audioControl: (cmd: string, ...args: unknown[]) => ipcRenderer.invoke('audio:control', cmd, ...args),
   getAudioMeters: () => ipcRenderer.invoke('audio:meters'),
   getEnhanceProgress: (assetId?: string) => ipcRenderer.invoke('ai:enhance-progress', assetId),
@@ -174,6 +176,13 @@ const api = {
     ipcRenderer.on('mcp:ui-patched', fn)
     return () => ipcRenderer.removeListener('mcp:ui-patched', fn)
   },
+  onMcpDesktopRequest: (cb: (req: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, req: unknown): void => cb(req)
+    ipcRenderer.on('mcp:desktop-request', fn)
+    return () => ipcRenderer.removeListener('mcp:desktop-request', fn)
+  },
+  respondMcpDesktopRequest: (resp: { requestId: string; ok: boolean; data?: Record<string, unknown>; error?: string }) =>
+    ipcRenderer.invoke('mcp:desktop-response', resp),
   onMcpProjectMeta: (cb: (meta: { title: string; filePath: string }) => void) => {
     const fn = (_ev: Electron.IpcRendererEvent, meta: { title: string; filePath: string }): void => cb(meta)
     ipcRenderer.on('mcp:project-meta', fn)

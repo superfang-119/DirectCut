@@ -71,6 +71,15 @@ import {
   inspectSigningEnv,
   resolveLatestYmlFilename
 } from '../../../../../../../scripts/release.mjs'
+import {
+  buildMcpAboutPayload,
+  mapMagicEngineToProvider,
+  mapProviderToMagicEngine,
+  mergeExportQueueSnapshots,
+  normalizeMagicEffort,
+  normalizePreviewBackendLabel,
+  resolveShortcutActionId
+} from '../../../../shared/mcpBridgeHelpers.ts'
 
 function approx(actual: number, expected: number, eps = 1e-4, msg?: string): void {
   assert.ok(
@@ -963,5 +972,83 @@ describe('v1.7.0 release.mjs version parity, signing gate & update metadata gene
     assert.equal(resolveLatestYmlFilename('all'), 'latest.yml')
     assert.equal(resolveLatestYmlFilename('mac'), 'latest-mac.yml')
     assert.equal(resolveLatestYmlFilename('linux'), 'latest-linux.yml')
+  })
+})
+
+describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
+  it('maps Magic engine modes <-> providers, merges export queue snapshots with desktop precedence, and builds About payload', () => {
+    assert.equal(mapMagicEngineToProvider('local'), 'fastpath')
+    assert.equal(mapMagicEngineToProvider('cli'), 'claude-cli')
+    assert.equal(mapMagicEngineToProvider('cli', 'codex-cli'), 'codex-cli')
+    assert.equal(mapMagicEngineToProvider('api'), 'ollama')
+    assert.equal(mapMagicEngineToProvider('api', 'lmstudio'), 'lmstudio')
+
+    assert.equal(mapProviderToMagicEngine('fastpath'), 'local')
+    assert.equal(mapProviderToMagicEngine('auto'), 'local')
+    assert.equal(mapProviderToMagicEngine('claude-cli'), 'cli')
+    assert.equal(mapProviderToMagicEngine('codex-cli'), 'cli')
+    assert.equal(mapProviderToMagicEngine('ollama'), 'api')
+
+    assert.equal(normalizeMagicEffort('high'), 'high')
+    assert.equal(normalizeMagicEffort('invalid'), 'medium')
+    assert.equal(normalizePreviewBackendLabel('webgl2-pbo'), 'webgl2-pbo')
+    assert.equal(normalizePreviewBackendLabel('unknown'), '2d')
+
+    const merged = mergeExportQueueSnapshots(
+      [
+        { job_id: 'j1', status: 'running', progress: 0.2 },
+        { job_id: 'j2', status: 'done', progress: 1.0 }
+      ],
+      [
+        { jobId: 'j1', status: 'running', progress: 0.75, filename: 'cut.mp4' },
+        { jobId: 'j3', status: 'queued', progress: 0 }
+      ]
+    )
+    assert.equal(merged.length, 3)
+    const j1 = merged.find((j) => j.job_id === 'j1')
+    assert.equal(j1?.progress, 0.75)
+    assert.equal(j1?.filename, 'cut.mp4')
+
+    const about = buildMcpAboutPayload('1.8.0', { addonLoaded: true, version: '1.8.0' })
+    assert.equal(about.ok, true)
+    assert.equal(about.app_name, 'OpenEditroom')
+    assert.equal(about.version, '1.8.0')
+    assert.equal(about.mcp_tools, 72)
+    assert.equal(about.ffmpeg_lgpl_dynamic, true)
+
+    const validShortcutIds = new Set([
+      'playPause',
+      'split',
+      'toolBlade',
+      'saveProject',
+      'toggleMagicBar',
+      'copyAttrs',
+      'toggleSkim',
+      'openProject'
+    ])
+    assert.equal(resolveShortcutActionId('split', validShortcutIds), 'split')
+    assert.equal(resolveShortcutActionId('edit.split', validShortcutIds), 'split')
+    assert.equal(resolveShortcutActionId('playback.toggle', validShortcutIds), 'playPause')
+    assert.equal(resolveShortcutActionId('playback.stop', validShortcutIds), 'playPause')
+    assert.equal(resolveShortcutActionId('view.skim', validShortcutIds), 'toggleSkim')
+    assert.equal(resolveShortcutActionId('edit.copyAttrs', validShortcutIds), 'copyAttrs')
+    assert.equal(resolveShortcutActionId('file.open', validShortcutIds), 'openProject')
+    assert.equal(resolveShortcutActionId('TOOL.BLADE', validShortcutIds), 'toolBlade')
+    assert.equal(resolveShortcutActionId('ai.magic', validShortcutIds), 'toggleMagicBar')
+    // Must never mis-map unimplemented selectAll onto copyAttrs
+    assert.equal(resolveShortcutActionId('edit.selectAll', validShortcutIds), null)
+    assert.equal(resolveShortcutActionId('unknown.action', validShortcutIds), null)
+  })
+
+  it('preserves shared mirror field in normalizeModelRegistryData', () => {
+    const reg = normalizeModelRegistryData({
+      version: 1,
+      mirror: 'hf-mirror',
+      active: {},
+      installed: {}
+    })
+    assert.equal(reg.mirror, 'hf-mirror')
+    const defReg = normalizeModelRegistryData({ version: 1, mirror: 'bogus', active: {}, installed: {} })
+    assert.equal(defReg.mirror, 'official')
   })
 })

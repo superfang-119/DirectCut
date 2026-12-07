@@ -232,9 +232,11 @@ export function useProjectTabs({
       timelineRef.current?.invalidateDynamic()
       updateReadout(snap.playhead, 0, 0)
       void window.openEditroom?.audioControl('seek', snap.playhead)
-      // CRITICAL: Tab switch is a local UI project switch -> increment localSyncSeqRef.
+      // CRITICAL: Tab switch is a local UI project switch -> increment localSyncSeqRef and update refs synchronously
+      // so immediate MCP syncProject flushes never serialize the previous tab's stale projectRef.
       localSyncSeqRef.current += 1
       activeTabIdRef.current = snap.id
+      projectRef.current = snap.project
       projectTitleRef.current = snap.title
       projectPathRef.current = snap.filePath
       activeDirtyRef.current = snap.dirty
@@ -252,6 +254,7 @@ export function useProjectTabs({
       liveBaseRef,
       localSyncSeqRef,
       playheadRef,
+      projectRef,
       redoStackRef,
       selectSingleClip,
       setActiveFolderId,
@@ -533,7 +536,7 @@ export function useProjectTabs({
   )
 
   const closeOtherTabs = useCallback(
-    (keepId: string) => {
+    (keepId: string, force = false) => {
       if (tabSwitchLockedRef?.current) {
         showToast(language === 'zh-CN' ? 'Magic AI 运行期间无法关闭其他标签' : 'Cannot close tabs while Magic AI is running', 2200)
         return
@@ -550,7 +553,7 @@ export function useProjectTabs({
       const cleanIds = new Set<string>()
       const dirtyTabs: ProjectTabMeta[] = []
       for (const t of others) {
-        if (t.dirty) dirtyTabs.push(t)
+        if (t.dirty && !force) dirtyTabs.push(t)
         else cleanIds.add(t.id)
       }
 
@@ -691,7 +694,9 @@ export function useProjectTabs({
 
   return {
     tabs,
+    tabsRef,
     activeTabId,
+    activeTabIdRef,
     projectTitle,
     projectPath,
     projectTitleRef,

@@ -348,6 +348,10 @@ ModelRegistrySnapshot load_registry_unlocked() {
         nlohmann::json j = nlohmann::json::parse(ifs);
         if (!j.is_object()) return snap;
         snap.version = j.value("version", 1);
+        if (j.contains("mirror") && j["mirror"].is_string()) {
+            const std::string m = to_lower_ascii(trim_ascii(j["mirror"].get<std::string>()));
+            snap.mirror = (m == "hf-mirror" || m == "mirror" || m == "china") ? "hf-mirror" : "official";
+        }
 
         if (j.contains("installed") && j["installed"].is_object()) {
             for (auto it = j["installed"].begin(); it != j["installed"].end(); ++it) {
@@ -415,8 +419,10 @@ bool save_registry_unlocked(const ModelRegistrySnapshot& snap) {
         };
     }
 
+    const std::string norm_mirror = (to_lower_ascii(trim_ascii(snap.mirror)) == "hf-mirror") ? "hf-mirror" : "official";
     nlohmann::json root = {
         {"version", 1},
+        {"mirror", norm_mirror},
         {"active", active_j},
         {"installed", installed_j}
     };
@@ -724,6 +730,25 @@ ModelOperationResult delete_installed_model(const std::string& model_id, bool re
     return res;
 }
 
+ModelOperationResult set_model_registry_mirror(const std::string& mirror) {
+    ModelOperationResult res;
+    const std::string mlow = to_lower_ascii(trim_ascii(mirror));
+    if (mlow != "official" && mlow != "hf-mirror") {
+        res.error = "mirror must be \"official\" or \"hf-mirror\".";
+        return res;
+    }
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    auto snap = load_registry_unlocked();
+    snap.mirror = mlow;
+    if (!save_registry_unlocked(snap)) {
+        res.error = "Failed to persist mirror in registry.json.";
+        return res;
+    }
+    res.ok = true;
+    res.path = snap.registry_path;
+    return res;
+}
+
 ModelOperationResult download_builtin_model(
     const std::string& model_id,
     const std::string& mirror,
@@ -736,6 +761,11 @@ ModelOperationResult download_builtin_model(
     if (!spec) {
         res.error = "Unknown model_id: " + model_id;
         return res;
+    }
+
+    std::string eff_mirror = to_lower_ascii(trim_ascii(mirror));
+    if (eff_mirror.empty()) {
+        eff_mirror = load_model_registry().mirror;
     }
 
     std::vector<std::string> candidate_urls;
@@ -751,8 +781,7 @@ ModelOperationResult download_builtin_model(
             candidate_urls.push_back(base + "/" + spec->hf_path);
         }
     } else {
-        const std::string mlow = to_lower_ascii(trim_ascii(mirror));
-        const std::string host = (mlow == "hf-mirror" || mlow == "mirror" || mlow == "china")
+        const std::string host = (eff_mirror == "hf-mirror" || eff_mirror == "mirror" || eff_mirror == "china")
             ? "https://hf-mirror.com"
             : "https://huggingface.co";
         candidate_urls.push_back(host + "/" + spec->hf_path);

@@ -384,58 +384,67 @@ async function launchIsolatedDesktopForCdp() {
   })
 
   let logs = ''
-  const cdpPort = await new Promise((resolvePort, rejectPort) => {
-    const timer = setTimeout(() => {
-      rejectPort(new Error(`Timed out waiting for Electron CDP DevTools port.\nLogs:\n${logs}`))
-    }, 25000)
+  try {
+    const cdpPort = await new Promise((resolvePort, rejectPort) => {
+      const timer = setTimeout(() => {
+        rejectPort(new Error(`Timed out waiting for Electron CDP DevTools port.\nLogs:\n${logs}`))
+      }, 25000)
 
-    const onChunk = (buf) => {
-      const text = buf.toString('utf8')
-      logs += text
-      const m = logs.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//i)
-      if (m) {
-        clearTimeout(timer)
-        resolvePort(Number(m[1]))
-      }
-    }
-    child.stdout.on('data', onChunk)
-    child.stderr.on('data', onChunk)
-    child.on('exit', (code) => {
-      clearTimeout(timer)
-      rejectPort(new Error(`Electron exited prematurely with code ${code}.\nLogs:\n${logs}`))
-    })
-  })
-
-  // Poll /json/list until main renderer page target is ready
-  const deadline = Date.now() + 20000
-  let pageWsUrl = ''
-  while (Date.now() < deadline) {
-    try {
-      const targets = await httpGetJson(`http://127.0.0.1:${cdpPort}/json/list`, 3000)
-      if (Array.isArray(targets)) {
-        const page = targets.find(
-          (t) =>
-            t &&
-            t.type === 'page' &&
-            typeof t.webSocketDebuggerUrl === 'string' &&
-            !String(t.url || '').startsWith('devtools://')
-        )
-        if (page) {
-          pageWsUrl = page.webSocketDebuggerUrl
-          break
+      const onChunk = (buf) => {
+        const text = buf.toString('utf8')
+        logs += text
+        const m = logs.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//i)
+        if (m) {
+          clearTimeout(timer)
+          resolvePort(Number(m[1]))
         }
       }
-    } catch {
-      // retry
+      child.stdout.on('data', onChunk)
+      child.stderr.on('data', onChunk)
+      child.on('exit', (code) => {
+        clearTimeout(timer)
+        rejectPort(new Error(`Electron exited prematurely with code ${code}.\nLogs:\n${logs}`))
+      })
+    })
+
+    // Poll /json/list until main renderer page target is ready
+    const deadline = Date.now() + 20000
+    let pageWsUrl = ''
+    while (Date.now() < deadline) {
+      try {
+        const targets = await httpGetJson(`http://127.0.0.1:${cdpPort}/json/list`, 3000)
+        if (Array.isArray(targets)) {
+          const page = targets.find(
+            (t) =>
+              t &&
+              t.type === 'page' &&
+              typeof t.webSocketDebuggerUrl === 'string' &&
+              !String(t.url || '').startsWith('devtools://')
+          )
+          if (page) {
+            pageWsUrl = page.webSocketDebuggerUrl
+            break
+          }
+        }
+      } catch {
+        // retry
+      }
+      await sleep(200)
     }
-    await sleep(200)
-  }
 
-  if (!pageWsUrl) {
-    throw new Error(`Could not discover renderer page target on CDP port ${cdpPort}.\nLogs:\n${logs}`)
-  }
+    if (!pageWsUrl) {
+      throw new Error(`Could not discover renderer page target on CDP port ${cdpPort}.\nLogs:\n${logs}`)
+    }
 
-  return { child, cdpPort, pageWsUrl, userDataDir, isolatedCacheDir, getLogs: () => logs }
+    return { child, cdpPort, pageWsUrl, userDataDir, isolatedCacheDir, getLogs: () => logs }
+  } catch (err) {
+    killSpawnedDesktop(child)
+    if (!KEEP_ARTIFACTS) {
+      await rmDirWithRetry(userDataDir)
+      await rmDirWithRetry(isolatedCacheDir)
+    }
+    throw err
+  }
 }
 
 function killSpawnedDesktop(child) {

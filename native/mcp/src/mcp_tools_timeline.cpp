@@ -1015,6 +1015,254 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
         });
     }
 
+    // ---- 70. quick_timeline_ops ----
+    if (name == "quick_timeline_ops") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "even_out_audio" && action != "crop_project" && action != "reverse_copy") {
+            throw ToolError("action is even_out_audio, crop_project or reverse_copy.");
+        }
+
+        if (action == "even_out_audio") {
+            const double target_lufs = std::clamp(opt_num(args, "target_lufs").value_or(-16.0), -40.0, -5.0);
+
+            // Build lookup of linked audio clips per link_id so passing a video clip_id expands to its linked A-track clip.
+            std::unordered_map<std::string, std::vector<const Clip*>> linked_audio_by_lid;
+            for (const auto& c : p.clips) {
+                if (c.kind == ClipKind::Audio && c.link_id.has_value() && !c.link_id->empty()) {
+                    linked_audio_by_lid[*c.link_id].push_back(&c);
+                }
+            }
+
+            std::vector<const Clip*> targets;
+            std::unordered_set<std::string> seen_ids;
+            auto add_audio_target = [&](const Clip& c) {
+                if (p.is_track_locked(c.track_id)) return;
+                if (c.kind == ClipKind::Video && c.link_id.has_value()) {
+                    auto lit = linked_audio_by_lid.find(*c.link_id);
+                    if (lit != linked_audio_by_lid.end() && !lit->second.empty()) {
+                        for (const Clip* ac : lit->second) {
+                            if (!p.is_track_locked(ac->track_id) && seen_ids.insert(ac->id).second) {
+                                targets.push_back(ac);
+                            }
+                        }
+                        return;
+                    }
+                }
+                if ((c.kind == ClipKind::Audio || c.kind == ClipKind::Video) && c.asset_id.has_value()) {
+                    const MediaAsset* a = p.find_asset(*c.asset_id);
+                    if (a && (a->kind == MediaKind::Audio || a->has_audio) && seen_ids.insert(c.id).second) {
+                        targets.push_back(&c);
+                    }
+                }
+            };
+
+            if (args.contains("clip_ids") && args["clip_ids"].is_array() && !args["clip_ids"].empty()) {
+                for (const auto& cid_j : args["clip_ids"]) {
+                    if (!cid_j.is_string()) continue;
+                    const std::string qu = to_upper(cid_j.get<std::string>());
+                    for (const auto& c : p.clips) {
+                        if (to_upper(c.id) == qu) {
+                            add_audio_target(c);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (const auto& c : p.clips) {
+                    if (c.kind == ClipKind::Audio || c.kind == ClipKind::Video) {
+                        add_audio_target(c);
+                    }
+                }
+            }
+            if (targets.empty()) {
+                throw ToolError("No unlocked audio-bearing clips found to even out.");
+            }
+
+            // Decode each distinct asset once and measure per-clip BS.1770-4 loudness (with RMS fallback for very short clips).
+            std::unordered_map<std::string, std::vector<float>> pcm_cache;
+            struct GainAdj {
+                std::string clip_id;
+                double measured_lufs = 0.0;
+                double old_gain_db = 0.0;
+                double new_gain_db = 0.0;
+                bool measured = false;
+            };
+            std::vector<GainAdj> plan;
+            plan.reserve(targets.size());
+
+            for (const Clip* c : targets) {
+                const MediaAsset* a = p.find_asset(*c->asset_id);
+                if (!a) continue;
+                auto& pcm = pcm_cache[a->id];
+                if (pcm.empty()) {
+                    pcm = decode_audio_48k_stereo(a->playable_path.value_or(a->path), 600.0);
+                }
+                if (pcm.size() < 4) continue;
+                const size_t total_frames = pcm.size() / 2;
+                const size_t s0 = std::min(total_frames, static_cast<size_t>(std::max<long long>(0LL, std::llround(c->source_start * 48000.0))));
+                const size_t want_frames = std::max<size_t>(1, static_cast<size_t>(std::max<long long>(1LL, std::llround(std::max(0.05, c->source_length()) * 48000.0))));
+                const size_t s1 = std::min(total_frames, s0 + want_frames);
+                if (s1 <= s0 + 16) continue;
+                const size_t nframes = s1 - s0;
+
+                // Measure with the clip's current gain applied so delta converges cleanly on repeated calls.
+                const float cur_lin = static_cast<float>(std::pow(10.0, c->gain_db / 20.0));
+                std::vector<float> seg(nframes * 2);
+                double sq_sum = 0.0;
+                for (size_t i = 0; i < nframes * 2; ++i) {
+                    const float v = pcm[s0 * 2 + i] * cur_lin;
+                    seg[i] = v;
+                    sq_sum += static_cast<double>(v) * v;
+                }
+                const auto lu = measure_loudness_bs1770(seg.data(), nframes);
+                double meas = 0.0;
+                bool valid = false;
+                if (lu.valid && std::isfinite(lu.lufs)) {
+                    meas = lu.lufs;
+                    valid = true;
+                } else {
+                    const double rms = std::sqrt(sq_sum / std::max<size_t>(1, nframes * 2));
+                    if (rms > 1e-5) {
+                        meas = -0.691 + 20.0 * std::log10(rms);
+                        valid = true;
+                    }
+                }
+                if (!valid) continue;
+                const double delta = std::clamp(target_lufs - meas, -24.0, 24.0);
+                const double next_gain = std::clamp(c->gain_db + delta, -60.0, 24.0);
+                plan.push_back({c->id, meas, c->gain_db, next_gain, true});
+            }
+
+            if (plan.empty()) {
+                throw ToolError("Could not measure audible loudness on the selected clips.");
+            }
+
+            mutate([&](Project& q) {
+                for (const auto& adj : plan) {
+                    for (auto& c : q.clips) {
+                        if (c.id == adj.clip_id) {
+                            c.gain_db = std::round(adj.new_gain_db * 100.0) / 100.0;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            nlohmann::json adjs = nlohmann::json::array();
+            for (const auto& adj : plan) {
+                adjs.push_back({
+                    {"clip_id", adj.clip_id},
+                    {"measured_lufs", std::round(adj.measured_lufs * 100.0) / 100.0},
+                    {"old_gain_db", std::round(adj.old_gain_db * 100.0) / 100.0},
+                    {"new_gain_db", std::round(adj.new_gain_db * 100.0) / 100.0}
+                });
+            }
+            return json_content({
+                {"action", "even_out_audio"},
+                {"target_lufs", std::round(target_lufs * 100.0) / 100.0},
+                {"adjusted_count", plan.size()},
+                {"adjustments", adjs}
+            });
+        }
+
+        if (action == "crop_project") {
+            const auto st_opt = opt_num(args, "start");
+            const auto en_opt = opt_num(args, "end");
+            const double st = st_opt.has_value() ? *st_opt : p.in_point.value_or(0.0);
+            const double en = en_opt.has_value() ? *en_opt : p.out_point.value_or(p.duration());
+            if (!st_opt.has_value() && !en_opt.has_value() && !p.in_point.has_value() && !p.out_point.has_value()) {
+                throw ToolError("Provide start/end seconds or set project in_point/out_point first.");
+            }
+            if (st < 0.0 || en <= st + 0.05) {
+                throw ToolError("crop_project requires 0 <= start and end > start + 0.05.");
+            }
+            mutate([&](Project& q) {
+                q = q.cropped_to(st, en);
+            });
+            const Project& cur = active.project();
+            const double new_dur = cur.duration();
+            if (draft) {
+                draft->playhead = std::clamp(draft->playhead, 0.0, new_dur);
+            } else {
+                playhead_ = std::clamp(playhead_, 0.0, new_dur);
+            }
+            return json_content({
+                {"action", "crop_project"},
+                {"range", nlohmann::json::array({round3(st), round3(en)})},
+                {"duration", round3(new_dur)},
+                {"clip_count", cur.clips.size()}
+            });
+        }
+
+        // action == "reverse_copy"
+        const Clip src = find_clip_arg(args, p);
+        if (p.is_track_locked(src.track_id)) {
+            throw ToolError("Source clip's track is locked.");
+        }
+        if (!src.plays_source() || !src.asset_id.has_value()) {
+            throw ToolError("reverse_copy requires a video or audio clip referencing media.");
+        }
+        const MediaAsset* asset = p.find_asset(*src.asset_id);
+        if (!asset || asset->duration <= 0.0) {
+            throw ToolError("Referenced media asset not found or has zero duration.");
+        }
+        const double insert_at = std::max(0.0, opt_num(args, "insert_at").value_or(src.end()));
+
+        Clip rev_main = src.reversed_from(asset->duration);
+        rev_main.id = generate_uuid();
+        rev_main.start = insert_at;
+        rev_main.link_id.reset();
+
+        std::optional<Clip> rev_partner;
+        if (src.link_id.has_value() && !src.link_id->empty()) {
+            for (const auto& other : p.clips) {
+                if (other.id != src.id && other.link_id == src.link_id &&
+                    !p.is_track_locked(other.track_id) && other.plays_source() && other.asset_id.has_value()) {
+                    const MediaAsset* pa = p.find_asset(*other.asset_id);
+                    if (pa && pa->duration > 0.0) {
+                        Clip rp = other.reversed_from(pa->duration);
+                        rp.id = generate_uuid();
+                        rp.start = insert_at + (other.start - src.start);
+                        if (rp.start < 0.0) rp.start = insert_at;
+                        const std::string new_lid = generate_uuid();
+                        rev_main.link_id = new_lid;
+                        rp.link_id = new_lid;
+                        rev_partner = std::move(rp);
+                    }
+                    break;
+                }
+            }
+        }
+
+        const std::string new_main_id = rev_main.id;
+        const std::string new_partner_id = rev_partner.has_value() ? rev_partner->id : "";
+        const bool is_rev = rev_main.is_reversed();
+        const double rev_start = rev_main.start;
+        const double rev_dur = rev_main.duration;
+
+        mutate([&](Project& q) {
+            std::set<std::string> keeping;
+            keeping.insert(rev_main.id);
+            q.clips.push_back(rev_main);
+            if (rev_partner.has_value()) {
+                keeping.insert(rev_partner->id);
+                q.clips.push_back(*rev_partner);
+            }
+            q.resolve_overlaps(keeping);
+        });
+
+        nlohmann::json out = {
+            {"action", "reverse_copy"},
+            {"source_clip_id", src.id},
+            {"new_clip_id", new_main_id},
+            {"start", round3(rev_start)},
+            {"duration", round3(rev_dur)},
+            {"reversed", is_rev}
+        };
+        if (!new_partner_id.empty()) out["linked_clip_id"] = new_partner_id;
+        return json_content(out);
+    }
+
     return std::nullopt;
 }
 

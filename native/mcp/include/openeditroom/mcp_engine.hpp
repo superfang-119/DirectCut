@@ -14,9 +14,12 @@
 #include <nlohmann/json.hpp>
 
 #include "openeditroom/ai_engine.hpp"
+#include "openeditroom/audio_engine.hpp"
 #include "openeditroom/editor_model.hpp"
 #include "openeditroom/gpu_compositor.hpp"
 #include "openeditroom/media_engine.hpp"
+
+#include <unordered_set>
 
 namespace openeditroom {
 
@@ -49,7 +52,15 @@ struct DraftSession {
         : token(std::move(tok)), base(initial), model(std::move(initial)) {}
 };
 
-/// Single-source-of-truth C++20 MCP engine implementing all 65 full-software OpenEditroom tools,
+/// Optional host telemetry hooks so `get_telemetry` returns live AudioEngine meters,
+/// SharedFrameRing/preview transport telemetry, and HDR16F preview toggle in both Addon & CLI modes.
+struct McpTelemetryHooks {
+    std::function<AudioMeterSnapshot()> get_audio_meters;
+    std::function<nlohmann::json()> get_preview_transport;
+    std::function<bool(bool)> set_hdr16f_preview;
+};
+
+/// Single-source-of-truth C++20 MCP engine implementing all 72 full-software OpenEditroom tools,
 /// `?draft=<token>` isolated sandbox + semantic diff, bidirectional UI control, and JSON-RPC 2.0 dispatch.
 class McpEngine {
 public:
@@ -59,7 +70,7 @@ public:
     McpEngine(DecoderPool& decoders, WgpuCompositor& gpu);
     ~McpEngine();
 
-    // Static handshake & 62-tool catalog (usable headless without opening the editor).
+    // Static handshake & 72-tool catalog (usable headless without opening the editor).
     static const std::string& instructions();
     static nlohmann::json tool_definitions();
     static std::optional<nlohmann::json> handle_handshake(const nlohmann::json& req);
@@ -86,6 +97,7 @@ public:
     void set_ui_state_from_host(const nlohmann::json& state);
     nlohmann::json ui_state() const;
     void set_samples_dir(const std::string& dir);
+    void set_telemetry_hooks(McpTelemetryHooks hooks);
 
     // Draft sandbox lifecycle (?draft=<token>).
     std::string open_draft();
@@ -149,8 +161,27 @@ private:
         {"active_folder", nullptr},
         {"show_hidden_media", false},
         {"scope_mode", "histogram"},
-        {"show_guides", false}
+        {"show_guides", false},
+        {"time_style", "timecode"},
+        {"auto_save", true},
+        {"hide_magic", false},
+        {"audio_scrub", true},
+        {"carry_overlays", true},
+        {"fullscreen", false},
+        {"magic_engine", "local"},
+        {"magic_effort", "medium"}
     };
+    McpTelemetryHooks telemetry_hooks_;
+    bool hdr16f_preview_ = false;
+    bool updater_auto_check_ = true;
+    nlohmann::json magic_config_ = {
+        {"engine_mode", "local"},
+        {"effort", "medium"},
+        {"model", ""},
+        {"base_url", ""}
+    };
+    nlohmann::json shortcut_overrides_ = nlohmann::json::object();
+    std::unordered_set<std::string> unwatched_folders_;
     mutable std::mutex exports_mu_;
     std::vector<ExportJobRecord> exports_;
     std::vector<std::thread> export_threads_;

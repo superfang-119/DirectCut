@@ -346,7 +346,24 @@ export const MagicBar: React.FC<MagicBarProps> = ({
 
   // Discard unapplied draft cleanly if bar unmounts.
   useEffect(() => {
+    const onExternalSync = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ engine?: string; effort?: string; fromLocal?: boolean }>).detail
+      if (!detail || detail.fromLocal) return
+      void window.openEditroom?.getMagicConfig?.().then((cfg) => {
+        if (cfg) {
+          setConfig(cfg)
+          if (cfg.effort === 'low' || cfg.effort === 'medium' || cfg.effort === 'high') {
+            setEffort(cfg.effort)
+          }
+        }
+      })
+      if (detail.effort === 'low' || detail.effort === 'medium' || detail.effort === 'high') {
+        setEffort(detail.effort)
+      }
+    }
+    window.addEventListener('openeditroom:magic-config-sync', onExternalSync)
     return () => {
+      window.removeEventListener('openeditroom:magic-config-sync', onExternalSync)
       if (activeDraftRef.current) {
         void window.openEditroom?.discardMagicDraft?.(activeDraftRef.current)
         activeDraftRef.current = ''
@@ -635,12 +652,14 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         // ignore
       }
       void handleSaveConfig({ effort: next })
+      window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { effort: next, fromLocal: true } }))
     },
     [handleSaveConfig]
   )
 
   const handleSelectEngineTier = useCallback(
     async (tier: MagicEngineTier) => {
+      window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { engine: tier, fromLocal: true } }))
       if (tier === 'local') {
         await handleSaveConfig({ provider: 'fastpath' })
         return

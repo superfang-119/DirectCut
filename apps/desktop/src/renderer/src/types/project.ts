@@ -1363,6 +1363,7 @@ export function amendUndoStep(
 
 export interface NormalizedModelRegistry {
   version: number
+  mirror?: 'official' | 'hf-mirror'
   active: Partial<Record<'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx', string>>
   installed: Record<
     string,
@@ -1381,9 +1382,12 @@ export interface NormalizedModelRegistry {
 const VALID_MODEL_KINDS = new Set(['whisper', 'face_onnx', 'vision_onnx', 'aesthetic_onnx'])
 
 export function normalizeModelRegistryData(raw: unknown): NormalizedModelRegistry {
-  const out: NormalizedModelRegistry = { version: 1, active: {}, installed: {} }
+  const out: NormalizedModelRegistry = { version: 1, mirror: 'official', active: {}, installed: {} }
   if (!raw || typeof raw !== 'object') return out
   const obj = raw as Record<string, unknown>
+  if (obj.mirror === 'hf-mirror' || obj.mirror === 'official') {
+    out.mirror = obj.mirror
+  }
   if (obj.installed && typeof obj.installed === 'object') {
     for (const [id, val] of Object.entries(obj.installed as Record<string, unknown>)) {
       if (!val || typeof val !== 'object') continue

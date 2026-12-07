@@ -22,6 +22,8 @@ import {
   type McpServerStatus,
   type SwarmEvent
 } from './mcpServer'
+import { createDesktopMcpBridge, type DesktopMcpRendererResponse } from './mcpDesktopBridge'
+import type { PreviewBackendLabel } from '../shared/mcpBridgeHelpers'
 import {
   abortMagic,
   commitMagicDraft,
@@ -53,6 +55,7 @@ let exportQueue: DesktopExportQueue | null = null
 let desktopUpdater: DesktopUpdater | null = null
 let modelManager: DesktopModelManager | null = null
 let folderWatcher: DesktopFolderWatcher | null = null
+let mcpDesktopBridge: ReturnType<typeof createDesktopMcpBridge> | null = null
 let forceClosingWindow = false
 let quitPromptInFlight = false
 let dirtyState: { hasDirty: boolean; dirtyTitles: string[] } = { hasDirty: false, dirtyTitles: [] }
@@ -1107,8 +1110,12 @@ app.whenReady().then(() => {
   let wasMaximizedBeforeFullscreen = false
   ipcMain.handle('window:set-fullscreen', (_ev, flag: boolean) => {
     if (!mainWin || mainWin.isDestroyed()) return false
+    const target = Boolean(flag)
+    // In automated headless/MCP test sessions keep native OS fullscreen untouched so window geometry stays deterministic
+    if (process.env.OPENEDITROOM_TEST_MODE === '1' || process.env.OPENEDITROOM_NO_QUIT_PROMPT === '1') {
+      return target
+    }
     try {
-      const target = Boolean(flag)
       if (target && !mainWin.isFullScreen()) {
         wasMaximizedBeforeFullscreen = mainWin.isMaximized()
         mainWin.setFullScreen(true)
@@ -1172,6 +1179,16 @@ app.whenReady().then(() => {
     } catch {
       return null
     }
+  })
+
+  ipcMain.handle('preview:report-backend', (_ev, backend: PreviewBackendLabel) => {
+    mcpDesktopBridge?.setRendererPreviewBackend(backend)
+    return true
+  })
+
+  ipcMain.handle('mcp:desktop-response', (_ev, resp: DesktopMcpRendererResponse) => {
+    mcpDesktopBridge?.handleRendererResponse(resp)
+    return true
   })
 
   ipcMain.handle('audio:control', (_ev, cmd: string, ...args: unknown[]) => {
@@ -2385,6 +2402,7 @@ app.whenReady().then(() => {
       })
   })
   mainWin.on('closed', () => {
+    mcpDesktopBridge?.cancelAllPending()
     mainWin = null
     forceClosingWindow = false
   })
@@ -2409,6 +2427,15 @@ app.whenReady().then(() => {
         }
       }
     }
+    mcpDesktopBridge = createDesktopMcpBridge({
+      getMainWindow: () => mainWin,
+      getRecoveryDir: () => recoveryDir(),
+      getExportQueue: () => exportQueue,
+      getModelManager: () => modelManager,
+      getFolderWatcher: () => folderWatcher,
+      getUpdater: () => desktopUpdater,
+      onUiStatePatched: magicCallbacks.onUiStatePatched
+    })
     mcpServer = new DesktopMcpServer(
       magicCallbacks.onProjectMutated,
       magicCallbacks.onPlaybackChanged,
@@ -2422,6 +2449,7 @@ app.whenReady().then(() => {
       magicCallbacks.onSwarmEvent,
       magicCallbacks.onMagicStage
     )
+    mcpServer.setToolDelegate(mcpDesktopBridge.delegate)
     mcpServer.start()
     desktopUpdater?.maybeCheckOnStartup()
   })
@@ -2432,6 +2460,7 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  mcpDesktopBridge?.cancelAllPending()
   folderWatcher?.unwatchAll()
   modelManager?.cancelAll()
   mcpServer?.stop()
@@ -2440,6 +2469,7 @@ app.on('before-quit', () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    mcpDesktopBridge?.cancelAllPending()
     folderWatcher?.unwatchAll()
     modelManager?.cancelAll()
     mcpServer?.stop()

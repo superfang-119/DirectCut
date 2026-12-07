@@ -384,6 +384,7 @@ struct ModelRegistrySnapshot {
     int version = 1;
     std::string models_dir;
     std::string registry_path;
+    std::string mirror = "official"; // "official" | "hf-mirror"
     std::unordered_map<std::string, std::string> active; // kind -> model id
     std::unordered_map<std::string, InstalledModelEntry> installed; // id -> entry
 };
@@ -516,11 +517,15 @@ ModelOperationResult activate_installed_model(const std::string& model_id);
 /// Deletes an installed model entry (and optionally removes its file if located inside Models/ dir).
 ModelOperationResult delete_installed_model(const std::string& model_id, bool remove_file = true);
 
+/// Persists the preferred HuggingFace download mirror ("official" | "hf-mirror") in shared `registry.json`.
+ModelOperationResult set_model_registry_mirror(const std::string& mirror);
+
 /// Downloads a built-in model to `<Models>/<filename>` via safe curl subprocess (honors `OPENEDITROOM_MODEL_BASE_URL`
-/// and `mirror`), verifies optional SHA-256, cleans `.part` on failure, and registers into `registry.json`.
+/// and `mirror`; empty mirror falls back to the persisted mirror in `registry.json`), verifies optional SHA-256,
+/// cleans `.part` on failure, and registers into `registry.json`.
 ModelOperationResult download_builtin_model(
     const std::string& model_id,
-    const std::string& mirror = "official",
+    const std::string& mirror = "",
     const std::string& expected_sha256 = "",
     bool activate = true
 );

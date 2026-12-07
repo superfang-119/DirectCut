@@ -681,6 +681,19 @@ export interface MagicRunResult {
   resolvedMentions?: Record<string, unknown>
 }
 
+export interface McpDesktopRequest {
+  requestId: string
+  kind: 'manage_tabs' | 'manage_shortcuts'
+  payload: Record<string, unknown>
+}
+
+export interface McpDesktopResponse {
+  requestId: string
+  ok: boolean
+  data?: Record<string, unknown>
+  error?: string
+}
+
 export interface OpenEditroomBridge {
   getEngineStatus: () => Promise<EngineStatus>
   openImportDialog: () => Promise<string[]>
@@ -711,6 +724,7 @@ export interface OpenEditroomBridge {
   syncProject: (roomJson: string, title?: string, filePath?: string) => Promise<boolean>
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
   getPreviewTransportStats?: () => Promise<PreviewTransportStats | null>
+  reportPreviewBackend?: (backend: 'webgl2-pbo' | 'webgl2' | '2d') => Promise<boolean>
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
   getAudioMeters?: () => Promise<AudioSnapshot>
   getEnhanceProgress?: (assetId?: string) => Promise<EnhanceProgressSnapshot>
@@ -825,6 +839,8 @@ export interface OpenEditroomBridge {
   onMcpPlayback: (cb: (payload: { action: string; time: number }) => void) => () => void
   onMcpStatusChanged: (cb: (status: McpServerStatus) => void) => () => void
   onMcpUiPatched: (cb: (patch: Record<string, unknown>) => void) => () => void
+  onMcpDesktopRequest?: (cb: (req: McpDesktopRequest) => void) => () => void
+  respondMcpDesktopRequest?: (resp: McpDesktopResponse) => Promise<boolean>
   onMcpProjectMeta: (cb: (meta: { title: string; filePath: string }) => void) => () => void
   onSwarmEvent: (cb: (ev: SwarmEvent) => void) => () => void
   onMagicStage: (cb: (ev: MagicStageEvent) => void) => () => void

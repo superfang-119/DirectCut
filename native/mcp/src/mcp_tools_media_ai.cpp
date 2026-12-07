@@ -1222,8 +1222,131 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                     q.hidden_media->end());
                 if (q.hidden_media->empty()) q.hidden_media.reset();
             });
+        } else if (action == "watch_disk" || action == "unwatch_disk" || action == "list_watched") {
+            const std::string req_disk = (args.contains("disk_path") && args["disk_path"].is_string())
+                ? trim_str(args["disk_path"].get<std::string>())
+                : ((args.contains("diskPath") && args["diskPath"].is_string()) ? trim_str(args["diskPath"].get<std::string>()) : "");
+
+            auto build_watched_json = [&](const Project& pr) -> nlohmann::json {
+                nlohmann::json w = nlohmann::json::array();
+                if (pr.folders.has_value()) {
+                    for (const auto& f : *pr.folders) {
+                        if (!f.disk_path.has_value() || f.disk_path->empty()) continue;
+                        const bool is_watching = (unwatched_folders_.count(f.id) == 0);
+                        w.push_back({
+                            {"folder_id", f.id},
+                            {"folder_name", f.name},
+                            {"disk_path", *f.disk_path},
+                            {"watching", is_watching},
+                            {"asset_count", f.asset_ids.size()}
+                        });
+                    }
+                }
+                return w;
+            };
+
+            if (action == "list_watched") {
+                const auto w = build_watched_json(p);
+                size_t active_w = 0;
+                for (const auto& item : w) if (item.value("watching", false)) ++active_w;
+                return json_content({
+                    {"action", "list_watched"},
+                    {"active_count", active_w},
+                    {"watched", w}
+                });
+            }
+
+            const auto& cur_fs = p.folders.value_or(std::vector<MediaFolder>{});
+            int idx = find_folder_idx(cur_fs, req_fid, req_fname);
+            if (idx < 0 && !req_disk.empty()) {
+                for (size_t i = 0; i < cur_fs.size(); ++i) {
+                    if (cur_fs[i].disk_path.has_value() && *cur_fs[i].disk_path == req_disk) {
+                        idx = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+
+            std::string target_fid;
+            std::string target_disk = req_disk;
+            bool unwatched_all = false;
+            if (action == "watch_disk") {
+                not_in_draft();
+                if (idx >= 0) {
+                    target_fid = cur_fs[static_cast<size_t>(idx)].id;
+                    if (target_disk.empty() && cur_fs[static_cast<size_t>(idx)].disk_path.has_value()) {
+                        target_disk = *cur_fs[static_cast<size_t>(idx)].disk_path;
+                    }
+                    if (target_disk.empty()) throw ToolError("disk_path is required for watch_disk when folder has no diskPath.");
+                    std::error_code ec;
+                    const fs::path dp = utf8_to_path(target_disk);
+                    if (!fs::exists(dp, ec) || !fs::is_directory(dp, ec)) {
+                        throw ToolError("watch_disk directory does not exist: " + target_disk);
+                    }
+                    const fs::path canon = fs::weakly_canonical(dp, ec);
+                    const std::string norm_disk = path_to_generic_utf8(ec ? dp : canon);
+                    mutate([&](Project& q) {
+                        if (q.folders.has_value() && static_cast<size_t>(idx) < q.folders->size()) {
+                            (*q.folders)[static_cast<size_t>(idx)].disk_path = norm_disk;
+                        }
+                    });
+                    target_disk = norm_disk;
+                    unwatched_folders_.erase(target_fid);
+                } else {
+                    if (target_disk.empty()) throw ToolError("folder_id, folder_name or disk_path is required for watch_disk.");
+                    std::error_code ec;
+                    const fs::path dp = utf8_to_path(target_disk);
+                    if (!fs::exists(dp, ec) || !fs::is_directory(dp, ec)) {
+                        throw ToolError("watch_disk directory does not exist: " + target_disk);
+                    }
+                    const fs::path canon = fs::weakly_canonical(dp, ec);
+                    const std::string norm_disk = path_to_generic_utf8(ec ? dp : canon);
+                    const std::string fname = !req_fname.empty() ? req_fname
+                        : (!dp.filename().empty() ? path_to_utf8(dp.filename()) : "Watched Folder");
+                    target_fid = generate_uuid();
+                    mutate([&](Project& q) {
+                        if (!q.folders.has_value()) q.folders = std::vector<MediaFolder>{};
+                        MediaFolder nf;
+                        nf.id = target_fid;
+                        nf.name = fname;
+                        nf.disk_path = norm_disk;
+                        q.folders->push_back(std::move(nf));
+                    });
+                    target_disk = norm_disk;
+                    unwatched_folders_.erase(target_fid);
+                }
+            } else { // unwatch_disk
+                not_in_draft();
+                if (args.value("all", false)) {
+                    for (const auto& f : cur_fs) {
+                        if (f.disk_path.has_value() && !f.disk_path->empty()) {
+                            unwatched_folders_.insert(f.id);
+                        }
+                    }
+                    unwatched_all = true;
+                } else {
+                    if (idx < 0) throw ToolError("No matching watched folder found for unwatch_disk.");
+                    target_fid = cur_fs[static_cast<size_t>(idx)].id;
+                    if (cur_fs[static_cast<size_t>(idx)].disk_path.has_value()) {
+                        target_disk = *cur_fs[static_cast<size_t>(idx)].disk_path;
+                    }
+                    unwatched_folders_.insert(target_fid);
+                }
+            }
+
+            const Project& cur = active.project();
+            nlohmann::json wresp = {
+                {"action", action},
+                {"ok", true},
+                {"folder_id", target_fid},
+                {"disk_path", target_disk},
+                {"watching", action == "watch_disk"},
+                {"watched", build_watched_json(cur)}
+            };
+            if (unwatched_all) wresp["unwatched_all"] = true;
+            return json_content(wresp);
         } else {
-            throw ToolError("action is create_folder, rename_folder, delete_folder, move_to_folder, hide, unhide or sync_folders.");
+            throw ToolError("action is create_folder, rename_folder, delete_folder, move_to_folder, hide, unhide, sync_folders, watch_disk, unwatch_disk or list_watched.");
         }
 
         const Project& cur = active.project();
@@ -1523,7 +1646,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     if (name == "model_manager") {
         const std::string action = to_lower(trim_str(args.value("action", "")));
         if (action.empty()) {
-            throw ToolError("action is list, status, activate, register_local, delete or download.");
+            throw ToolError("action is list, status, activate, register_local, delete, download, set_mirror or set_onnx_runtime.");
         }
 
         auto build_status_json = []() -> nlohmann::json {
@@ -1566,6 +1689,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             const auto vrouting = probe_vision_model_routing();
             return {
                 {"version", snap.version},
+                {"mirror", snap.mirror},
                 {"models_dir", snap.models_dir},
                 {"registry_path", snap.registry_path},
                 {"onnx_runtime_available", vrouting.onnx_runtime_loaded},
@@ -1585,6 +1709,58 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
 
         if (action == "list" || action == "status") {
             return json_content(build_status_json());
+        }
+
+        if (action == "set_mirror") {
+            not_in_draft();
+            const std::string mirror = to_lower(trim_str(args.value("mirror", "")));
+            if (mirror != "official" && mirror != "hf-mirror") {
+                throw ToolError("mirror must be \"official\" or \"hf-mirror\".");
+            }
+            const auto r = set_model_registry_mirror(mirror);
+            if (!r.ok) throw ToolError(r.error);
+            nlohmann::json resp = build_status_json();
+            resp["action"] = action;
+            resp["ok"] = true;
+            resp["mirror"] = mirror;
+            return json_content(resp);
+        }
+
+        if (action == "set_onnx_runtime") {
+            not_in_draft();
+            if (!args.contains("dll_path") || !args["dll_path"].is_string()) {
+                throw ToolError("dll_path string is required for set_onnx_runtime (pass empty string to restore auto-probe).");
+            }
+            const std::string dll_path = trim_str(args["dll_path"].get<std::string>());
+            const auto prev_ort = get_onnx_runtime_status();
+            std::string want_norm;
+            if (!dll_path.empty()) {
+                std::error_code ec;
+                const fs::path p_dll = utf8_to_path(dll_path);
+                if (!fs::exists(p_dll, ec) || !fs::is_regular_file(p_dll, ec)) {
+                    throw ToolError("ONNX Runtime library file not found: " + dll_path);
+                }
+                const fs::path canon = fs::weakly_canonical(p_dll, ec);
+                want_norm = to_lower(path_to_generic_utf8(ec ? p_dll : canon));
+            }
+            set_onnx_runtime_dll_override(dll_path);
+            if (!dll_path.empty()) {
+                const auto after_ort = get_onnx_runtime_status();
+                std::error_code ec2;
+                const fs::path loaded_p = utf8_to_path(after_ort.path);
+                const fs::path loaded_canon = after_ort.path.empty() ? fs::path{} : fs::weakly_canonical(loaded_p, ec2);
+                const std::string loaded_norm = after_ort.path.empty() ? std::string{} : to_lower(path_to_generic_utf8(ec2 ? loaded_p : loaded_canon));
+                if (!after_ort.available || loaded_norm != want_norm) {
+                    set_onnx_runtime_dll_override(prev_ort.available ? prev_ort.path : std::string{});
+                    throw ToolError("Failed to load ONNX Runtime library from " + dll_path +
+                                    " (invalid shared library or missing OrtGetApiBase symbol).");
+                }
+            }
+            nlohmann::json resp = build_status_json();
+            resp["action"] = action;
+            resp["ok"] = true;
+            resp["dll_path"] = dll_path;
+            return json_content(resp);
         }
 
         const std::string model_id = trim_str(args.value("model_id", ""));
@@ -1630,7 +1806,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
         }
 
         if (action == "download") {
-            const std::string mirror = trim_str(args.value("mirror", "official"));
+            const std::string mirror = (args.contains("mirror") && args["mirror"].is_string())
+                ? trim_str(args["mirror"].get<std::string>()) : "";
             const std::string exp_sha = trim_str(args.value("expected_sha256", ""));
             const bool do_act = args.value("activate", true);
             const auto r = download_builtin_model(model_id, mirror, exp_sha, do_act);
@@ -1646,7 +1823,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             return json_content(resp);
         }
 
-        throw ToolError("action is list, status, activate, register_local, delete or download.");
+        throw ToolError("action is list, status, activate, register_local, delete, download, set_mirror or set_onnx_runtime.");
     }
 
     return std::nullopt;

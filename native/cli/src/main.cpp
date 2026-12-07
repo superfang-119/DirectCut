@@ -1113,14 +1113,14 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
-    // 2. Real JSON-RPC initialize + tools/list == 65 full-software tools
+    // 2. Real JSON-RPC initialize + tools/list == 72 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.7.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.8.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1132,7 +1132,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_66", tool_count == 66, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_72", tool_count == 72, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1308,8 +1308,8 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 66 &&
-          ws_j.value("version", "") == "1.7.0");
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 72 &&
+          ws_j.value("version", "") == "1.8.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1966,7 +1966,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.7.0" && ws_j.value("tool_count", 0) == 66 &&
+              ws_j.value("version", "") == "1.8.0" && ws_j.value("tool_count", 0) == 72 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -4849,7 +4849,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "1.7.0") version_131_ok = true;
+                if (wj.value("version", "") == "1.8.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -6827,8 +6827,432 @@ void test_v170_finale_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
+    std::cerr << "--- OpenEditroom v1.8.0 100% Full-App MCP Parity (72 Tools) Suite ---\n";
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v180_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    DecoderPool decoders(4);
+    McpEngine engine(decoders, gpu);
+
+    // Helper to dispatch tools/call directly on McpEngine and parse JSON text payload.
+    auto call_tool_json = [&](const std::string& name, const nlohmann::json& args) -> std::pair<bool, nlohmann::json> {
+        const nlohmann::json req = {
+            {"jsonrpc", "2.0"}, {"id", 180}, {"method", "tools/call"},
+            {"params", {{"name", name}, {"arguments", args}}}
+        };
+        const auto res = engine.dispatch_jsonrpc(req, "V180-Test");
+        if (!res.response.contains("result")) return {false, res.response};
+        const auto& r = res.response["result"];
+        const bool ok = !r.value("isError", true);
+        if (r.contains("content") && r["content"].is_array() && !r["content"].empty() &&
+            r["content"][0].is_object() && r["content"][0].contains("text")) {
+            const std::string txt = r["content"][0]["text"].get<std::string>();
+            try { return {ok, nlohmann::json::parse(txt)}; } catch (...) { return {ok, nlohmann::json{{"text", txt}}}; }
+        }
+        return {ok, r};
+    };
+
+    // 1. Exact 72 tools + initialize version 1.8.0 + instructions mentions 72 MCP tools
+    {
+        const auto init = engine.dispatch_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+            {"params", {{"protocolVersion", "2025-06-18"}, {"clientInfo", {{"name", "v180-client"}, {"version", "1.0"}}}}}
+        }, "V180-Test").response;
+        const auto list = engine.dispatch_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"}, {"params", nlohmann::json::object()}
+        }, "V180-Test").response;
+        std::unordered_set<std::string> names;
+        if (list.contains("result") && list["result"].contains("tools")) {
+            for (const auto& t : list["result"]["tools"]) {
+                if (t.contains("name") && t["name"].is_string()) names.insert(t["name"].get<std::string>());
+            }
+        }
+        const std::string ver = init.contains("result") ? init["result"]["serverInfo"].value("version", "") : "";
+        const std::string inst = init.contains("result") ? init["result"].value("instructions", "") : "";
+        const bool has_new6 = names.count("magic_director") && names.count("manage_tabs") &&
+                              names.count("get_telemetry") && names.count("quick_timeline_ops") &&
+                              names.count("manage_shortcuts") && names.count("app_updater");
+        check("V180_MCP72.tools_list_and_version_180",
+              names.size() == 72 && ver == "1.8.0" && inst.find("72 MCP tools") != std::string::npos && has_new6,
+              "count=" + std::to_string(names.size()) + " ver=" + ver);
+    }
+
+    // Prepare real audio+video synthetic MP4 for timeline, magic_director & export_status tests.
+    const std::string synth_mp4 = path_to_generic_utf8(tmp_dir / "v180_av.mp4");
+    const bool made_mp4 = generate_synthetic_test_mp4(synth_mp4, 320, 180, 30.0, 2.5, 440.0);
+    auto [imp_ok, imp_j] = call_tool_json("import_media", {{"paths", nlohmann::json::array({synth_mp4})}});
+    std::string aid;
+    if (imp_ok && imp_j.contains("imported") && imp_j["imported"].is_array() && !imp_j["imported"].empty()) {
+        aid = imp_j["imported"][0].value("id", "");
+    }
+    auto [add_ok, add_j] = call_tool_json("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"duration", 2.0}});
+    std::string vid_cid;
+    if (add_ok && add_j.contains("added") && add_j["added"].is_array() && !add_j["added"].empty()) {
+        vid_cid = add_j["added"][0].value("id", "");
+    }
+
+    // 2. #67 magic_director: get_config / set_config / plan / run / compile_slots(execute:true)
+    {
+        auto [gc_ok, gc_j] = call_tool_json("magic_director", {{"action", "get_config"}});
+        auto [sc_ok, sc_j] = call_tool_json("magic_director", {
+            {"action", "set_config"}, {"engine_mode", "api"}, {"effort", "high"},
+            {"model", "claude-sonnet-4-5"}, {"base_url", "https://api.example.invalid/v1"}
+        });
+        auto [ws_ok, ws_j] = call_tool_json("get_workspace_state", nlohmann::json::object());
+        auto [pl_ok, pl_j] = call_tool_json("magic_director", {
+            {"action", "plan"}, {"prompt", "Switch to amber theme"}
+        });
+        auto [rn_ok, rn_j] = call_tool_json("magic_director", {
+            {"action", "run"}, {"prompt", "Switch to amber theme"}
+        });
+        auto [ws2_ok, ws2_j] = call_tool_json("get_workspace_state", nlohmann::json::object());
+        auto [cs_ok, cs_j] = call_tool_json("magic_director", {
+            {"action", "compile_slots"},
+            {"slots", {{"intent", "grade"}, {"targets", nlohmann::json::array({"all"})}, {"look", "Film print"}}},
+            {"execute", true}
+        });
+        const auto proj_after = engine.snapshot_project();
+        bool look_applied = false;
+        for (const auto& c : proj_after.clips) {
+            if (c.id == vid_cid && c.grade.has_value() && c.grade->look.has_value() && *c.grade->look == "Film print") look_applied = true;
+        }
+        check("V180_MCP72.magic_director_config_plan_run_and_slots",
+              made_mp4 && imp_ok && add_ok && gc_ok && sc_ok && ws_ok && pl_ok && rn_ok && ws2_ok && cs_ok &&
+              ws_j["ui"].value("magic_engine", "") == "api" && ws_j["ui"].value("magic_effort", "") == "high" &&
+              pl_j.value("matched", false) && !pl_j.value("executed", true) &&
+              rn_j.value("executed", false) && ws2_j["ui"].value("theme", "") == "amber" &&
+              cs_j.value("executed", false) && look_applied,
+              "look_applied=" + std::string(look_applied ? "1" : "0") +
+              " theme=" + ws2_j["ui"].value("theme", ""));
+    }
+
+    // 3. #70 quick_timeline_ops: even_out_audio (auto-expands linked audio + converges toward target LUFS)
+    {
+        auto [ev1_ok, ev1_j] = call_tool_json("quick_timeline_ops", {
+            {"action", "even_out_audio"}, {"clip_ids", nlohmann::json::array({vid_cid})}, {"target_lufs", -16.0}
+        });
+        double first_gain = 0.0;
+        std::string adjusted_cid;
+        if (ev1_ok && ev1_j.contains("adjustments") && ev1_j["adjustments"].is_array() && !ev1_j["adjustments"].empty()) {
+            adjusted_cid = ev1_j["adjustments"][0].value("clip_id", "");
+            first_gain = ev1_j["adjustments"][0].value("new_gain_db", 0.0);
+        }
+        // Second call should converge so |new_gain - old_gain| <= 0.35 dB
+        auto [ev2_ok, ev2_j] = call_tool_json("quick_timeline_ops", {
+            {"action", "even_out_audio"}, {"clip_ids", nlohmann::json::array({vid_cid})}, {"target_lufs", -16.0}
+        });
+        double second_delta = 999.0;
+        if (ev2_ok && ev2_j.contains("adjustments") && ev2_j["adjustments"].is_array() && !ev2_j["adjustments"].empty()) {
+            second_delta = std::abs(ev2_j["adjustments"][0].value("new_gain_db", 0.0) -
+                                    ev2_j["adjustments"][0].value("old_gain_db", 0.0));
+        }
+        check("V180_MCP72.quick_timeline_ops_even_out_audio",
+              ev1_ok && ev2_ok && ev1_j.value("adjusted_count", 0) >= 1 &&
+              !adjusted_cid.empty() && std::abs(first_gain) > 0.1 && second_delta <= 0.35,
+              "cid=" + adjusted_cid + " gain=" + std::to_string(first_gain) + " d2=" + std::to_string(second_delta));
+    }
+
+    // 4. #70 quick_timeline_ops: reverse_copy (independent reversed video + paired linked reversed audio + overlap resolution + locked track guard)
+    {
+        const size_t before_cnt = engine.snapshot_project().clips.size();
+        auto [rv_ok, rv_j] = call_tool_json("quick_timeline_ops", {
+            {"action", "reverse_copy"}, {"clip_id", vid_cid}
+        });
+        const std::string new_cid = rv_ok ? rv_j.value("new_clip_id", "") : "";
+        const std::string linked_cid = rv_ok ? rv_j.value("linked_clip_id", "") : "";
+        const auto proj_now = engine.snapshot_project();
+        bool rev_v_ok = false, rev_a_ok = false;
+        std::string v_lid, a_lid;
+        for (const auto& c : proj_now.clips) {
+            if (c.id == new_cid && c.is_reversed()) { rev_v_ok = true; v_lid = c.link_id.value_or(""); }
+            if (!linked_cid.empty() && c.id == linked_cid && c.is_reversed()) { rev_a_ok = true; a_lid = c.link_id.value_or(""); }
+        }
+        // Adjacent overlap overwrite: insert_at overlapping existing reversed copy at 2.5s must resolve overlaps cleanly (zero same-track overlap)
+        auto [rv2_ok, rv2_j] = call_tool_json("quick_timeline_ops", {
+            {"action", "reverse_copy"}, {"clip_id", vid_cid}, {"insert_at", 2.5}
+        });
+        const auto proj_ov = engine.snapshot_project();
+        bool zero_same_track_overlap = true;
+        for (size_t i = 0; i < proj_ov.clips.size(); ++i) {
+            for (size_t j = i + 1; j < proj_ov.clips.size(); ++j) {
+                const auto& a = proj_ov.clips[i];
+                const auto& b = proj_ov.clips[j];
+                if (a.track_id == b.track_id && std::max(a.start, b.start) + 1e-4 < std::min(a.end(), b.end())) {
+                    zero_same_track_overlap = false;
+                }
+            }
+        }
+        // Undo the overlap test copy so timeline stays at clean 4.0s for crop_project test
+        (void)call_tool_json("history", {{"action", "undo"}});
+        // Locked source track must reject reverse_copy
+        (void)call_tool_json("set_track", {{"track", "V1"}, {"locked", true}});
+        auto [rv_lock_ok, rv_lock_j] = call_tool_json("quick_timeline_ops", {
+            {"action", "reverse_copy"}, {"clip_id", vid_cid}
+        });
+        (void)call_tool_json("set_track", {{"track", "V1"}, {"locked", false}});
+
+        check("V180_MCP72.quick_timeline_ops_reverse_copy",
+              rv_ok && rv_j.value("reversed", false) && rev_v_ok && rev_a_ok &&
+              !v_lid.empty() && v_lid == a_lid && proj_now.clips.size() == before_cnt + 2 &&
+              rv2_ok && zero_same_track_overlap && !rv_lock_ok,
+              "before=" + std::to_string(before_cnt) + " after=" + std::to_string(proj_now.clips.size()) +
+              " no_overlap=" + std::string(zero_same_track_overlap ? "1" : "0") +
+              " lock_blk=" + std::string(!rv_lock_ok ? "1" : "0"));
+    }
+
+    // 5. #70 quick_timeline_ops: crop_project + undo restoration
+    {
+        const double dur_before = engine.snapshot_project().duration();
+        auto [cp_ok, cp_j] = call_tool_json("quick_timeline_ops", {
+            {"action", "crop_project"}, {"start", 0.5}, {"end", 1.5}
+        });
+        const double dur_cropped = engine.snapshot_project().duration();
+        auto [un_ok, un_j] = call_tool_json("history", {{"action", "undo"}});
+        const double dur_restored = engine.snapshot_project().duration();
+        check("V180_MCP72.quick_timeline_ops_crop_project_and_undo",
+              cp_ok && un_ok && std::abs(dur_cropped - 1.0) < 0.05 &&
+              std::abs(dur_restored - dur_before) < 0.05,
+              "before=" + std::to_string(dur_before) + " cropped=" + std::to_string(dur_cropped) +
+              " restored=" + std::to_string(dur_restored));
+    }
+
+    // 6. #30 export_status: list + clear_finished after a real WAV export
+    {
+        const std::string out_wav = path_to_generic_utf8(tmp_dir / "v180_out.wav");
+        auto [ex_ok, ex_j] = call_tool_json("export", {
+            {"output_path", out_wav}, {"format", "wav"}, {"wait", true}
+        });
+        auto [ls_ok, ls_j] = call_tool_json("export_status", {{"action", "list"}});
+        auto [cl_ok, cl_j] = call_tool_json("export_status", {{"action", "clear_finished"}});
+        auto [ls2_ok, ls2_j] = call_tool_json("export_status", {{"action", "list"}});
+        check("V180_MCP72.export_status_list_and_clear_finished",
+              ex_ok && ls_ok && cl_ok && ls2_ok &&
+              ls_j.value("count", 0) >= 1 &&
+              ls_j.contains("jobs") && ls_j["jobs"].is_array() && ls_j["jobs"] == ls_j["exports"] &&
+              cl_j.contains("jobs") && cl_j["jobs"].is_array() && cl_j["jobs"] == cl_j["exports"] &&
+              cl_j.value("cleared", 0) >= 1 &&
+              cl_j.value("remaining", 99) == 0 && ls2_j.value("count", 99) == 0,
+              "before_cnt=" + std::to_string(ls_j.value("count", 0)) +
+              " cleared=" + std::to_string(cl_j.value("cleared", 0)));
+    }
+
+    // 7. #69 get_telemetry: custom hooks passthrough + set_preview_options(hdr16f_preview)
+    {
+        bool hook_hdr = false;
+        McpTelemetryHooks hooks;
+        hooks.get_audio_meters = []() -> AudioMeterSnapshot {
+            AudioMeterSnapshot s;
+            s.peak_l = 0.75f; s.peak_r = 0.50f; s.db_l = -2.5f; s.db_r = -6.0f; s.timeline_sec = 1.25;
+            return s;
+        };
+        hooks.get_preview_transport = [&]() -> nlohmann::json {
+            return {
+                {"transportMode", "shared_ring"},
+                {"sharedRingAvailable", true},
+                {"useHdr16fPreview", hook_hdr},
+                {"hdr16fReady", gpu.is_hdr16f_ready()}
+            };
+        };
+        hooks.set_hdr16f_preview = [&](bool en) -> bool { hook_hdr = en; return hook_hdr; };
+        engine.set_telemetry_hooks(std::move(hooks));
+
+        auto [t_all_ok, t_all] = call_tool_json("get_telemetry", {{"action", "all"}});
+        auto [t_set_ok, t_set] = call_tool_json("get_telemetry", {
+            {"action", "set_preview_options"}, {"hdr16f_preview", true}
+        });
+        auto [t_pt_ok, t_pt] = call_tool_json("get_telemetry", {{"action", "preview_transport"}});
+        auto [t_rst_ok, t_rst] = call_tool_json("get_telemetry", {
+            {"action", "set_preview_options"}, {"hdr16f_preview", false}
+        });
+        engine.set_telemetry_hooks(McpTelemetryHooks{});
+        check("V180_MCP72.get_telemetry_and_preview_options",
+              t_all_ok && t_set_ok && t_pt_ok && t_rst_ok &&
+              std::abs(t_all["audio_meters"].value("peak_l", 0.0) - 0.75) < 0.01 &&
+              t_all["preview_transport"].value("sharedRingAvailable", false) &&
+              t_set.value("hdr16f_preview", false) == true &&
+              t_pt["preview_transport"].value("useHdr16fPreview", false) == true &&
+              t_rst.value("hdr16f_preview", true) == false && !hook_hdr);
+    }
+
+    // 8. #71 manage_shortcuts: list + set with case-insensitive conflict preemption + reset
+    {
+        auto [sl_ok, sl_j] = call_tool_json("manage_shortcuts", {{"action", "list"}});
+        auto [ss_ok, ss_j] = call_tool_json("manage_shortcuts", {
+            {"action", "set"}, {"action_id", "edit.split"}, {"shortcut", "q"}
+        });
+        bool conflict_captured = false;
+        if (ss_ok && ss_j.contains("reassigned_conflicts") && ss_j["reassigned_conflicts"].is_array()) {
+            for (const auto& c : ss_j["reassigned_conflicts"]) {
+                if (c.is_string() && c.get<std::string>() == "edit.trimHead") conflict_captured = true;
+            }
+        }
+        auto [sr1_ok, sr1_j] = call_tool_json("manage_shortcuts", {
+            {"action", "reset"}, {"action_id", "edit.split"}
+        });
+        auto [sra_ok, sra_j] = call_tool_json("manage_shortcuts", {
+            {"action", "reset"}, {"all", true}
+        });
+        check("V180_MCP72.manage_shortcuts_conflict_and_reset",
+              sl_ok && ss_ok && sr1_ok && sra_ok &&
+              sl_j.value("count", 0) >= 28 && conflict_captured &&
+              ss_j["shortcuts"].value("edit.trimHead", "X").empty() &&
+              sr1_j["shortcuts"].value("edit.split", "") == "S" &&
+              sra_j["shortcuts"].value("edit.trimHead", "") == "Q" &&
+              sra_j["overrides"].empty());
+    }
+
+    // 9. #72 app_updater: status / set_auto_check / check / download / install / about (headless-safe)
+    {
+        auto [u1_ok, u1_j] = call_tool_json("app_updater", {{"action", "status"}});
+        auto [u2_ok, u2_j] = call_tool_json("app_updater", {{"action", "set_auto_check"}, {"enabled", false}});
+        auto [u3_ok, u3_j] = call_tool_json("app_updater", {{"action", "check"}});
+        auto [u4_ok, u4_j] = call_tool_json("app_updater", {{"action", "download"}});
+        auto [u5_ok, u5_j] = call_tool_json("app_updater", {{"action", "install"}});
+        auto [u6_ok, u6_j] = call_tool_json("app_updater", {{"action", "about"}});
+        check("V180_MCP72.app_updater_all_actions",
+              u1_ok && u2_ok && u3_ok && u4_ok && u5_ok && u6_ok &&
+              u1_j.value("current_version", "") == "1.8.0" &&
+              u2_j.value("auto_check", true) == false &&
+              u6_j.value("version", "") == "1.8.0" &&
+              u6_j.value("mcp_tools", 0) == 72 &&
+              u6_j.value("license", "") == "MIT");
+    }
+
+    // 10. #54 set_ui_state & #55 get_workspace_state: all 8 new UI preference keys
+    {
+        auto [su_ok, su_j] = call_tool_json("set_ui_state", {
+            {"time_style", "timecode"},
+            {"auto_save", false},
+            {"hide_magic", true},
+            {"audio_scrub", false},
+            {"carry_overlays", false},
+            {"fullscreen", true},
+            {"magic_engine", "local"},
+            {"magic_effort", "low"}
+        });
+        auto [ws_ok, ws_j] = call_tool_json("get_workspace_state", nlohmann::json::object());
+        const auto& u = ws_j["ui"];
+        // Atomic validation check: invalid magic_effort must NOT partially mutate magic_config_.engine_mode
+        auto [bad_ui_ok, bad_ui_j] = call_tool_json("set_ui_state", {
+            {"magic_engine", "api"}, {"magic_effort", "bogus_invalid"}
+        });
+        auto [mc_after_ok, mc_after_j] = call_tool_json("magic_director", {{"action", "get_config"}});
+        const bool atomic_magic_cfg = !bad_ui_ok && mc_after_ok &&
+                                      mc_after_j["config"].value("engine_mode", "") == "local";
+        check("V180_MCP72.ui_state_8_new_prefs",
+              su_ok && ws_ok && atomic_magic_cfg &&
+              u.value("time_style", "") == "timecode" &&
+              u.value("auto_save", true) == false &&
+              u.value("hide_magic", false) == true &&
+              u.value("audio_scrub", true) == false &&
+              u.value("carry_overlays", true) == false &&
+              u.value("fullscreen", false) == true &&
+              u.value("magic_engine", "") == "local" &&
+              u.value("magic_effort", "") == "low");
+    }
+
+    // 11. #57 organize_media watch_disk / list_watched / unwatch_disk + #66 model_manager set_mirror / set_onnx_runtime
+    {
+        const fs::path watch_dir = tmp_dir / "watch_footage";
+        fs::create_directories(watch_dir, ec);
+        const std::string watch_str = path_to_generic_utf8(watch_dir);
+        // Missing directory & regular file must be rejected by watch_disk
+        const fs::path dummy_file = tmp_dir / "not_a_dir.txt";
+        { std::ofstream ofs(dummy_file, std::ios::binary); ofs << "not a dll or dir"; }
+        auto [w_missing_ok, w_missing_j] = call_tool_json("organize_media", {
+            {"action", "watch_disk"}, {"disk_path", path_to_generic_utf8(tmp_dir / "does_not_exist_dir")}
+        });
+        auto [w_file_ok, w_file_j] = call_tool_json("organize_media", {
+            {"action", "watch_disk"}, {"disk_path", path_to_generic_utf8(dummy_file)}
+        });
+        auto [w1_ok, w1_j] = call_tool_json("organize_media", {
+            {"action", "watch_disk"}, {"name", "WatchBin"}, {"disk_path", watch_str}
+        });
+        const std::string wfid = w1_ok ? w1_j.value("folder_id", "") : "";
+        auto [w2_ok, w2_j] = call_tool_json("organize_media", {{"action", "list_watched"}});
+        auto [w3_ok, w3_j] = call_tool_json("organize_media", {
+            {"action", "unwatch_disk"}, {"folder_id", wfid}
+        });
+        auto [w4_ok, w4_j] = call_tool_json("organize_media", {{"action", "list_watched"}});
+        // Re-watch and verify unwatch_disk(all:true) stops all watchers
+        auto [w5_ok, w5_j] = call_tool_json("organize_media", {
+            {"action", "watch_disk"}, {"folder_id", wfid}
+        });
+        auto [w6_ok, w6_j] = call_tool_json("organize_media", {
+            {"action", "unwatch_disk"}, {"all", true}
+        });
+        auto [w7_ok, w7_j] = call_tool_json("organize_media", {{"action", "list_watched"}});
+
+        // Preserve user's existing mirror preference across the test
+        const std::string orig_mirror = load_model_registry().mirror;
+        auto [m1_ok, m1_j] = call_tool_json("model_manager", {{"action", "set_mirror"}, {"mirror", "hf-mirror"}});
+        auto [m2_ok, m2_j] = call_tool_json("model_manager", {{"action", "list"}});
+        const std::string persisted_mirror = load_model_registry().mirror;
+        auto [m3_ok, m3_j] = call_tool_json("model_manager", {{"action", "set_mirror"}, {"mirror", orig_mirror.empty() ? "official" : orig_mirror}});
+        auto [m4_ok, m4_j] = call_tool_json("model_manager", {{"action", "set_onnx_runtime"}, {"dll_path", ""}});
+        auto [m5_ok, m5_j] = call_tool_json("model_manager", {{"action", "set_onnx_runtime"}, {"dll_path", path_to_generic_utf8(tmp_dir / "no_such_ort.dll")}});
+        // Existing non-DLL plain text file must be rejected (never falsely return ok:true)
+        auto [m6_ok, m6_j] = call_tool_json("model_manager", {{"action", "set_onnx_runtime"}, {"dll_path", path_to_generic_utf8(dummy_file)}});
+
+        check("V180_MCP72.watch_disk_and_model_manager_mirror_ort",
+              !w_missing_ok && !w_file_ok &&
+              w1_ok && w2_ok && w3_ok && w4_ok && w5_ok && w6_ok && w7_ok && !wfid.empty() &&
+              w2_j.value("active_count", 0) == 1 && w4_j.value("active_count", 99) == 0 && w7_j.value("active_count", 99) == 0 &&
+              m1_ok && m2_ok && m3_ok && m4_ok && !m5_ok && !m6_ok &&
+              m2_j.value("mirror", "") == "hf-mirror" && persisted_mirror == "hf-mirror",
+              "watch_active=" + std::to_string(w2_j.value("active_count", -1)) + "->" +
+              std::to_string(w4_j.value("active_count", -1)) + " mirror=" + persisted_mirror +
+              " nondll_rej=" + std::string(!m6_ok ? "1" : "0"));
+    }
+
+    // 12. #68 manage_tabs: list / new / switch / close / list_recovery (safe, non-destructive)
+    {
+        auto [tb1_ok, tb1_j] = call_tool_json("manage_tabs", {{"action", "list"}});
+        auto [tb2_ok, tb2_j] = call_tool_json("manage_tabs", {{"action", "new"}, {"title", "V180 Tab"}});
+        auto [tb3_ok, tb3_j] = call_tool_json("manage_tabs", {{"action", "switch"}, {"tab_id", "tab-primary"}});
+        auto [tb4_ok, tb4_j] = call_tool_json("manage_tabs", {{"action", "list_recovery"}});
+        const auto post_proj = engine.snapshot_project();
+        check("V180_MCP72.manage_tabs_and_recovery",
+              tb1_ok && tb2_ok && tb3_ok && tb4_ok &&
+              tb1_j.value("count", 0) == 1 &&
+              tb2_j["tabs"][0].value("title", "") == "V180 Tab" &&
+              post_proj.clips.empty() && tb4_j.contains("recovery_files") && tb4_j["recovery_files"].is_array());
+    }
+
+    // 13. Draft sandbox isolation guard for v1.8.0 global-side-effect tools
+    {
+        auto [db_ok, db_j] = call_tool_json("draft_session", {{"action", "open"}});
+        const std::string dtok = db_ok ? db_j.value("token", "") : "";
+        auto call_draft_err = [&](const std::string& name, const nlohmann::json& args) -> bool {
+            const nlohmann::json req = {
+                {"jsonrpc", "2.0"}, {"id", 181}, {"method", "tools/call"},
+                {"params", {{"name", name}, {"arguments", args}}}
+            };
+            const auto res = engine.dispatch_jsonrpc(req, "V180-Draft", dtok);
+            return res.response.contains("result") && res.response["result"].value("isError", false);
+        };
+        const bool blk_sc = call_draft_err("manage_shortcuts", {{"action", "set"}, {"action_id", "edit.split"}, {"shortcut", "X"}});
+        const bool blk_up = call_draft_err("app_updater", {{"action", "set_auto_check"}, {"enabled", true}});
+        const bool blk_mg = call_draft_err("magic_director", {{"action", "set_config"}, {"effort", "low"}});
+        const bool blk_mm = call_draft_err("model_manager", {{"action", "set_mirror"}, {"mirror", "hf-mirror"}});
+        const bool blk_ex = call_draft_err("export_status", {{"action", "clear_finished"}});
+        const bool blk_tb = call_draft_err("manage_tabs", {{"action", "close"}});
+        const bool blk_pt = call_draft_err("get_telemetry", {{"action", "set_preview_options"}, {"hdr16f_preview", true}});
+        const bool allow_ro = !call_draft_err("get_telemetry", {{"action", "all"}}) &&
+                              !call_draft_err("manage_shortcuts", {{"action", "list"}}) &&
+                              !call_draft_err("manage_tabs", {{"action", "list"}});
+        (void)call_tool_json("draft_session", {{"action", "discard"}, {"token", dtok}});
+        check("V180_MCP72.draft_sandbox_isolation",
+              db_ok && !dtok.empty() && blk_sc && blk_up && blk_mg && blk_mm && blk_ex && blk_tb && blk_pt && allow_ro);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
-    std::cout << "=== OpenEditroom v1.7.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== OpenEditroom v1.8.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -7159,7 +7583,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.7.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== OpenEditroom v1.8.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -7375,7 +7799,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
-    std::cout << "=== OpenEditroom v1.7.0 Real-Media Benchmark (--bench-files) ===\n";
+    std::cout << "=== OpenEditroom v1.8.0 Real-Media Benchmark (--bench-files) ===\n";
     if (files.empty()) {
         std::cerr << "Usage: openeditroom-cli --bench-files <file1> [file2 ...]\n";
         return 1;
@@ -7413,7 +7837,7 @@ int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) 
 }
 
 int run_enhance_check(const std::string& file_path) {
-    std::cout << "=== OpenEditroom v1.7.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    std::cout << "=== OpenEditroom v1.8.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
     if (file_path.empty()) {
         std::cerr << "Usage: openeditroom-cli --enhance-check <audio_or_video_file>\n";
         return 1;
@@ -7501,7 +7925,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.7.0 (v1.7.0 Dual-Slot Staging Ring, OS SharedFrameRing, Active-Window Segmented Decode, Tri-OS Text Parity, Real ONNX OrtSession::Run & Choreographer V2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 66 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.8.0 (v1.8.0 100% Full-App MCP Parity [72 Tools], Dual-Slot Staging Ring, OS SharedFrameRing, Active-Window Segmented Decode, Tri-OS Text Parity, Real ONNX OrtSession::Run & Choreographer V2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 72 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -7595,7 +8019,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.7.0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.8.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -7627,6 +8051,7 @@ int main(int argc, char** argv) {
         test_v150_deep_magic_stability_models_suite(gpu);
         test_v160_deep_tech_suite(gpu);
         test_v170_finale_suite(gpu);
+        test_v180_mcp72_parity_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -7637,7 +8062,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.7.0\n"
+    std::cout << "OpenEditroom Native CLI v1.8.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"

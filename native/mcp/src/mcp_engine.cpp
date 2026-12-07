@@ -86,6 +86,11 @@ void McpEngine::set_samples_dir(const std::string& dir) {
     samples_dir_ = dir;
 }
 
+void McpEngine::set_telemetry_hooks(McpTelemetryHooks hooks) {
+    std::lock_guard<std::mutex> lk(mu_);
+    telemetry_hooks_ = std::move(hooks);
+}
+
 // ============================================================================
 // Draft Sandbox Lifecycle (?draft=<token>)
 // ============================================================================
@@ -948,6 +953,36 @@ nlohmann::json McpEngine::execute_tool_locked(
         if (args.contains("show_guides") && args["show_guides"].is_boolean()) {
             patch["show_guides"] = args["show_guides"].get<bool>();
         }
+        if (args.contains("time_style") && args["time_style"].is_string()) {
+            const std::string v = to_lower(trim_str(args["time_style"].get<std::string>()));
+            if (v != "timecode" && v != "seconds") throw ToolError("time_style is timecode or seconds.");
+            patch["time_style"] = v;
+        }
+        if (args.contains("auto_save") && args["auto_save"].is_boolean()) {
+            patch["auto_save"] = args["auto_save"].get<bool>();
+        }
+        if (args.contains("hide_magic") && args["hide_magic"].is_boolean()) {
+            patch["hide_magic"] = args["hide_magic"].get<bool>();
+        }
+        if (args.contains("audio_scrub") && args["audio_scrub"].is_boolean()) {
+            patch["audio_scrub"] = args["audio_scrub"].get<bool>();
+        }
+        if (args.contains("carry_overlays") && args["carry_overlays"].is_boolean()) {
+            patch["carry_overlays"] = args["carry_overlays"].get<bool>();
+        }
+        if (args.contains("fullscreen") && args["fullscreen"].is_boolean()) {
+            patch["fullscreen"] = args["fullscreen"].get<bool>();
+        }
+        if (args.contains("magic_engine") && args["magic_engine"].is_string()) {
+            const std::string v = to_lower(trim_str(args["magic_engine"].get<std::string>()));
+            if (v != "local" && v != "cli" && v != "api") throw ToolError("magic_engine is local, cli or api.");
+            patch["magic_engine"] = v;
+        }
+        if (args.contains("magic_effort") && args["magic_effort"].is_string()) {
+            const std::string v = to_lower(trim_str(args["magic_effort"].get<std::string>()));
+            if (v != "low" && v != "medium" && v != "high") throw ToolError("magic_effort is low, medium or high.");
+            patch["magic_effort"] = v;
+        }
         if (args.contains("toast") && args["toast"].is_string()) {
             patch["toast"] = args["toast"].get<std::string>();
         }
@@ -957,6 +992,8 @@ nlohmann::json McpEngine::execute_tool_locked(
             if (it.key() != "toast") ui_state_[it.key()] = it.value();
             meta.ui_patch[it.key()] = it.value();
         }
+        if (patch.contains("magic_engine")) magic_config_["engine_mode"] = patch["magic_engine"];
+        if (patch.contains("magic_effort")) magic_config_["effort"] = patch["magic_effort"];
         meta.ui_changed = true;
         return json_content({{"applied", patch}, {"ui_state", ui_state_}});
     }
@@ -965,7 +1002,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "1.7.0"},
+            {"version", "1.8.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},
@@ -1219,6 +1256,539 @@ nlohmann::json McpEngine::execute_tool_locked(
             {"fps", cur.fps},
             {"hdr", cur.hdr.value_or(false)},
             {"duration", round3(cur.duration())}
+        });
+    }
+
+    // ---- 67. magic_director ----
+    if (name == "magic_director") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "plan" && action != "run" && action != "compile_slots" &&
+            action != "get_config" && action != "set_config") {
+            throw ToolError("action is plan, run, compile_slots, get_config or set_config.");
+        }
+
+        if (action == "get_config") {
+            return json_content({
+                {"action", "get_config"},
+                {"config", magic_config_},
+                {"magic_engine", ui_state_.value("magic_engine", "local")},
+                {"magic_effort", ui_state_.value("magic_effort", "medium")}
+            });
+        }
+
+        if (action == "set_config") {
+            not_in_draft();
+            nlohmann::json applied = nlohmann::json::object();
+            if (args.contains("engine_mode") && args["engine_mode"].is_string()) {
+                const std::string v = to_lower(trim_str(args["engine_mode"].get<std::string>()));
+                if (v != "local" && v != "cli" && v != "api") throw ToolError("engine_mode is local, cli or api.");
+                magic_config_["engine_mode"] = v;
+                ui_state_["magic_engine"] = v;
+                meta.ui_patch["magic_engine"] = v;
+                meta.ui_changed = true;
+                applied["engine_mode"] = v;
+            }
+            if (args.contains("effort") && args["effort"].is_string()) {
+                const std::string v = to_lower(trim_str(args["effort"].get<std::string>()));
+                if (v != "low" && v != "medium" && v != "high") throw ToolError("effort is low, medium or high.");
+                magic_config_["effort"] = v;
+                ui_state_["magic_effort"] = v;
+                meta.ui_patch["magic_effort"] = v;
+                meta.ui_changed = true;
+                applied["effort"] = v;
+            }
+            if (args.contains("model") && args["model"].is_string()) {
+                const std::string v = trim_str(args["model"].get<std::string>());
+                magic_config_["model"] = v;
+                applied["model"] = v;
+            }
+            if (args.contains("base_url") && args["base_url"].is_string()) {
+                const std::string v = trim_str(args["base_url"].get<std::string>());
+                magic_config_["base_url"] = v;
+                applied["base_url"] = v;
+            }
+            if (applied.empty()) throw ToolError("Provide engine_mode, effort, model or base_url for set_config.");
+            return json_content({
+                {"action", "set_config"},
+                {"ok", true},
+                {"applied", applied},
+                {"config", magic_config_}
+            });
+        }
+
+        MagicContext mctx;
+        mctx.playhead = opt_num(args, "playhead").value_or(draft ? draft->playhead : playhead_);
+        if (args.contains("selected_clip_id") && args["selected_clip_id"].is_string()) {
+            mctx.selected_clip_id = trim_str(args["selected_clip_id"].get<std::string>());
+        } else if (ui_state_.contains("selected_clip_id") && ui_state_["selected_clip_id"].is_string()) {
+            mctx.selected_clip_id = ui_state_["selected_clip_id"].get<std::string>();
+        }
+        mctx.effort = (args.contains("effort") && args["effort"].is_string())
+            ? to_lower(trim_str(args["effort"].get<std::string>()))
+            : magic_config_.value("effort", "medium");
+
+        MagicFastPathPlan plan;
+        if (action == "compile_slots") {
+            if (!args.contains("slots")) throw ToolError("slots JSON object is required for compile_slots.");
+            const std::string slots_str = args["slots"].is_string()
+                ? args["slots"].get<std::string>() : args["slots"].dump();
+            plan = compile_structured_intent_slots(p, slots_str, mctx);
+        } else {
+            const std::string prompt = args.contains("prompt") && args["prompt"].is_string()
+                ? trim_str(args["prompt"].get<std::string>()) : "";
+            if (prompt.empty()) throw ToolError("prompt is required for magic_director plan/run.");
+            plan = plan_magic_fast_path(p, prompt, mctx);
+        }
+
+        nlohmann::json steps_j = nlohmann::json::array();
+        for (const auto& s : plan.steps) {
+            steps_j.push_back({
+                {"tool", s.tool},
+                {"arguments", s.arguments},
+                {"swarmZone", s.swarm_zone},
+                {"swarmLabel", s.swarm_label}
+            });
+        }
+        const nlohmann::json dag_j = magic_dag_to_json(plan.dag_tasks);
+
+        const bool should_exec = (action == "run") || args.value("execute", false);
+        nlohmann::json resp = {
+            {"action", action},
+            {"matched", plan.matched},
+            {"route", plan.route},
+            {"summary", plan.summary},
+            {"effort", plan.effort},
+            {"mutates_project", plan.mutates_project},
+            {"resolved_mentions", plan.resolved_mentions},
+            {"steps", steps_j},
+            {"dag", dag_j},
+            {"executed", false}
+        };
+
+        if (should_exec && plan.matched && (!plan.steps.empty() || !plan.dag_tasks.empty())) {
+            if (in_batch_) throw ToolError("magic_director execute cannot nest inside batch_edit.");
+            // Build topological execution list from DAG tasks when available, else fall back to linear steps.
+            struct ExecStep { std::string tool; nlohmann::json args; };
+            std::vector<ExecStep> exec_list;
+            std::vector<MagicDagTask> sorted_dag;
+            if (!plan.dag_tasks.empty() && toposort_magic_dag(plan.dag_tasks, sorted_dag)) {
+                exec_list.reserve(sorted_dag.size());
+                for (const auto& dt : sorted_dag) {
+                    exec_list.push_back({dt.tool, dt.args});
+                }
+            } else {
+                exec_list.reserve(plan.steps.size());
+                for (const auto& s : plan.steps) {
+                    exec_list.push_back({s.tool, s.arguments});
+                }
+            }
+
+            for (const auto& st : exec_list) {
+                if (st.tool == "magic_director" || st.tool == "batch_edit" || st.tool == "draft_session") {
+                    throw ToolError("magic_director cannot execute nested " + st.tool + ".");
+                }
+            }
+
+            const EditorModel rollback_model = active;
+            const double rollback_ph = draft ? draft->playhead : playhead_;
+            const nlohmann::json rollback_ui = ui_state_;
+            const nlohmann::json rollback_magic_cfg = magic_config_;
+            struct ExecGuard {
+                bool& flag;
+                explicit ExecGuard(bool& f) : flag(f) { flag = true; }
+                ~ExecGuard() { flag = false; }
+            } eguard(in_batch_);
+
+            nlohmann::json step_results = nlohmann::json::array();
+            for (size_t idx = 0; idx < exec_list.size(); ++idx) {
+                const auto& st = exec_list[idx];
+                try {
+                    (void)execute_tool_locked(st.tool, st.args, client_name, draft, meta);
+                    step_results.push_back({{"step_index", idx}, {"tool", st.tool}, {"ok", true}});
+                } catch (const std::exception& ex) {
+                    active = rollback_model;
+                    if (draft) draft->playhead = rollback_ph; else playhead_ = rollback_ph;
+                    ui_state_ = rollback_ui;
+                    magic_config_ = rollback_magic_cfg;
+                    meta.live_project_mutated = false;
+                    meta.ui_changed = false;
+                    meta.ui_patch = nlohmann::json::object();
+                    throw ToolError("magic_director rolled back at step " + std::to_string(idx) + " (" + st.tool + "): " + ex.what());
+                }
+            }
+            resp["executed"] = true;
+            resp["executed_steps"] = step_results.size();
+            resp["step_results"] = step_results;
+        }
+        return json_content(resp);
+    }
+
+    // ---- 68. manage_tabs ----
+    if (name == "manage_tabs") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "list" && action != "new" && action != "switch" && action != "close" &&
+            action != "close_others" && action != "list_recovery" && action != "clear_recovery") {
+            throw ToolError("action is list, new, switch, close, close_others, list_recovery or clear_recovery.");
+        }
+
+        const fs::path rec_dir = utf8_to_path(ai_cache_root()) / "Recovery";
+        if (action == "list_recovery" || action == "clear_recovery") {
+            if (action == "clear_recovery") not_in_draft();
+            std::error_code ec;
+            nlohmann::json files = nlohmann::json::array();
+            size_t cleared = 0;
+            if (fs::exists(rec_dir, ec) && fs::is_directory(rec_dir, ec)) {
+                for (const auto& ent : fs::directory_iterator(rec_dir, ec)) {
+                    if (!ent.is_regular_file(ec)) continue;
+                    const std::string fname = path_to_utf8(ent.path().filename());
+                    const std::string fpath = path_to_generic_utf8(ent.path());
+                    if (action == "clear_recovery") {
+                        if (fs::remove(ent.path(), ec)) ++cleared;
+                    } else {
+                        files.push_back({{"name", fname}, {"path", fpath}, {"bytes", fs::file_size(ent.path(), ec)}});
+                    }
+                }
+            }
+            return json_content({
+                {"action", action},
+                {"ok", true},
+                {"mode", "headless"},
+                {"recovery_dir", path_to_generic_utf8(rec_dir)},
+                {"recovery_files", files},
+                {"cleared", cleared}
+            });
+        }
+
+        if (action != "list") not_in_draft();
+        if (action == "new") {
+            const std::string title = args.contains("title") && args["title"].is_string() && !trim_str(args["title"].get<std::string>()).empty()
+                ? trim_str(args["title"].get<std::string>()) : "Untitled";
+            model_.set_project_direct(Project::make_default());
+            model_.clear_history();
+            project_title_ = title;
+            project_file_path_.clear();
+            playhead_ = 0.0;
+            playing_ = false;
+            meta.live_project_mutated = true;
+            meta.project_meta_changed = true;
+            meta.project_title = project_title_;
+            meta.project_file_path = "";
+        }
+
+        nlohmann::json tab_item = {
+            {"id", "tab-primary"},
+            {"index", 0},
+            {"title", project_title_},
+            {"file_path", project_file_path_},
+            {"dirty", active.can_undo()},
+            {"active", true}
+        };
+        return json_content({
+            {"action", action},
+            {"ok", true},
+            {"mode", "headless"},
+            {"active_tab_id", "tab-primary"},
+            {"count", 1},
+            {"tabs", nlohmann::json::array({tab_item})}
+        });
+    }
+
+    // ---- 69. get_telemetry ----
+    if (name == "get_telemetry") {
+        const std::string action = to_lower(trim_str(args.value("action", "all")));
+        if (action != "all" && action != "audio_meters" && action != "enhance_progress" &&
+            action != "preview_transport" && action != "set_preview_options") {
+            throw ToolError("action is all, audio_meters, enhance_progress, preview_transport or set_preview_options.");
+        }
+
+        if (action == "set_preview_options") {
+            not_in_draft();
+            bool has_opt = false;
+            bool enabled = hdr16f_preview_;
+            if (args.contains("hdr16f_preview") && args["hdr16f_preview"].is_boolean()) {
+                enabled = args["hdr16f_preview"].get<bool>();
+                has_opt = true;
+            } else if (args.contains("use_hdr16f_preview") && args["use_hdr16f_preview"].is_boolean()) {
+                enabled = args["use_hdr16f_preview"].get<bool>();
+                has_opt = true;
+            } else if (args.contains("useHdr16fPreview") && args["useHdr16fPreview"].is_boolean()) {
+                enabled = args["useHdr16fPreview"].get<bool>();
+                has_opt = true;
+            }
+            if (!has_opt) throw ToolError("hdr16f_preview boolean is required for set_preview_options.");
+            hdr16f_preview_ = enabled;
+            if (telemetry_hooks_.set_hdr16f_preview) {
+                hdr16f_preview_ = telemetry_hooks_.set_hdr16f_preview(enabled);
+            }
+            return json_content({
+                {"action", "set_preview_options"},
+                {"ok", true},
+                {"hdr16f_preview", hdr16f_preview_},
+                {"hdr16f_ready", gpu_.is_hdr16f_ready()}
+            });
+        }
+
+        auto build_audio_meters = [&]() -> nlohmann::json {
+            AudioMeterSnapshot snap = telemetry_hooks_.get_audio_meters
+                ? telemetry_hooks_.get_audio_meters() : AudioMeterSnapshot{};
+            nlohmann::json tracks_j = nlohmann::json::object();
+            for (const auto& [tid, tm] : snap.tracks) {
+                tracks_j[tid] = {
+                    {"peak_l", round3(tm.peak_l)},
+                    {"peak_r", round3(tm.peak_r)},
+                    {"peak_db", round3(tm.peak_db)},
+                    {"clipped", tm.clipped}
+                };
+            }
+            return {
+                {"peak_l", round3(snap.peak_l)},
+                {"peak_r", round3(snap.peak_r)},
+                {"rms_l", round3(snap.rms_l)},
+                {"rms_r", round3(snap.rms_r)},
+                {"db_l", round3(snap.db_l)},
+                {"db_r", round3(snap.db_r)},
+                {"clipped", snap.clipped},
+                {"timeline_sec", round3(snap.timeline_sec)},
+                {"tracks", tracks_j}
+            };
+        };
+
+        auto build_enhance_progress = [&]() -> nlohmann::json {
+            const std::string aid = args.contains("asset_id") && args["asset_id"].is_string()
+                ? trim_str(args["asset_id"].get<std::string>()) : "";
+            const auto ep = get_voice_enhance_progress(aid);
+            return {
+                {"active", ep.active},
+                {"progress", round3(ep.progress)},
+                {"stage", ep.stage},
+                {"asset_id", ep.asset_id},
+                {"done", ep.done},
+                {"from_cache", ep.from_cache},
+                {"cancelled", ep.cancelled}
+            };
+        };
+
+        auto build_preview_transport = [&]() -> nlohmann::json {
+            if (telemetry_hooks_.get_preview_transport) {
+                return telemetry_hooks_.get_preview_transport();
+            }
+            const auto rs = gpu_.staging_ring_stats();
+            const auto tc = gpu_.probe_shared_texture_support();
+            return {
+                {"transportMode", "staging_ring_zero_alloc"},
+                {"stagingRingAllocs", rs.allocations},
+                {"stagingRingReuses", rs.reuses},
+                {"stagingSlotBytes", rs.slot_bytes},
+                {"stagingRingSlots", rs.ring_slots},
+                {"sharedRingAvailable", false},
+                {"sharedTextureSupport", tc.supported},
+                {"sharedTextureInfo", {
+                    {"supported", tc.supported},
+                    {"backend", tc.backend},
+                    {"handleKind", tc.handle_kind},
+                    {"deviceName", tc.device_name},
+                    {"reason", tc.reason}
+                }},
+                {"useHdr16fPreview", hdr16f_preview_},
+                {"hdr16fReady", gpu_.is_hdr16f_ready()},
+                {"activeDecoders", decoders_.active_decoder_count()},
+                {"peakDecoders", decoders_.peak_decoder_count()}
+            };
+        };
+
+        if (action == "audio_meters") {
+            return json_content({{"action", action}, {"audio_meters", build_audio_meters()}});
+        }
+        if (action == "enhance_progress") {
+            return json_content({{"action", action}, {"enhance_progress", build_enhance_progress()}});
+        }
+        if (action == "preview_transport") {
+            return json_content({{"action", action}, {"preview_transport", build_preview_transport()}});
+        }
+        return json_content({
+            {"action", "all"},
+            {"audio_meters", build_audio_meters()},
+            {"enhance_progress", build_enhance_progress()},
+            {"preview_transport", build_preview_transport()}
+        });
+    }
+
+    // ---- 71. manage_shortcuts ----
+    if (name == "manage_shortcuts") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "list" && action != "set" && action != "reset") {
+            throw ToolError("action is list, set or reset.");
+        }
+        static const nlohmann::json kDefaultShortcuts = {
+            {"playback.toggle", "Space"},
+            {"playback.back", "J"},
+            {"playback.stop", "K"},
+            {"playback.forward", "L"},
+            {"playback.stepBack", "ArrowLeft"},
+            {"playback.stepForward", "ArrowRight"},
+            {"edit.split", "S"},
+            {"edit.delete", "Delete"},
+            {"edit.rippleDelete", "Shift+Delete"},
+            {"edit.trimHead", "Q"},
+            {"edit.trimTail", "W"},
+            {"edit.undo", "Ctrl+Z"},
+            {"edit.redo", "Ctrl+Shift+Z"},
+            {"edit.copy", "Ctrl+C"},
+            {"edit.paste", "Ctrl+V"},
+            {"edit.duplicate", "Ctrl+D"},
+            {"edit.selectAll", "Ctrl+A"},
+            {"tool.select", "V"},
+            {"tool.blade", "B"},
+            {"view.zoomIn", "Ctrl+="},
+            {"view.zoomOut", "Ctrl+-"},
+            {"view.zoomFit", "Shift+Z"},
+            {"view.fullscreen", "F"},
+            {"view.snap", "N"},
+            {"view.marker", "M"},
+            {"view.inPoint", "I"},
+            {"view.outPoint", "O"},
+            {"file.save", "Ctrl+S"},
+            {"file.export", "Ctrl+E"},
+            {"ai.magic", "Ctrl+K"}
+        };
+
+        auto effective_shortcuts = [&]() -> nlohmann::json {
+            nlohmann::json cur = kDefaultShortcuts;
+            for (auto it = shortcut_overrides_.begin(); it != shortcut_overrides_.end(); ++it) {
+                cur[it.key()] = it.value();
+            }
+            return cur;
+        };
+
+        if (action == "list") {
+            const auto eff = effective_shortcuts();
+            return json_content({
+                {"action", "list"},
+                {"count", eff.size()},
+                {"shortcuts", eff},
+                {"overrides", shortcut_overrides_}
+            });
+        }
+
+        if (action == "reset") {
+            not_in_draft();
+            const bool reset_all = args.value("all", false);
+            const std::string aid = args.contains("action_id") && args["action_id"].is_string()
+                ? trim_str(args["action_id"].get<std::string>()) : "";
+            if (reset_all || aid.empty()) {
+                shortcut_overrides_ = nlohmann::json::object();
+            } else {
+                shortcut_overrides_.erase(aid);
+            }
+            const auto eff = effective_shortcuts();
+            return json_content({
+                {"action", "reset"},
+                {"ok", true},
+                {"reset_all", reset_all || aid.empty()},
+                {"action_id", aid},
+                {"shortcuts", eff},
+                {"overrides", shortcut_overrides_}
+            });
+        }
+
+        // action == "set"
+        not_in_draft();
+        const std::string aid = args.contains("action_id") && args["action_id"].is_string()
+            ? trim_str(args["action_id"].get<std::string>()) : "";
+        if (aid.empty()) throw ToolError("action_id is required for manage_shortcuts(set).");
+        if (!args.contains("shortcut") || !args["shortcut"].is_string()) {
+            throw ToolError("shortcut string is required for manage_shortcuts(set).");
+        }
+        const std::string combo = trim_str(args["shortcut"].get<std::string>());
+        const std::string combo_low = to_lower(combo);
+
+        nlohmann::json conflicts = nlohmann::json::array();
+        if (!combo_low.empty()) {
+            const auto cur = effective_shortcuts();
+            for (auto it = cur.begin(); it != cur.end(); ++it) {
+                if (it.key() == aid || !it.value().is_string()) continue;
+                if (to_lower(trim_str(it.value().get<std::string>())) == combo_low) {
+                    shortcut_overrides_[it.key()] = "";
+                    conflicts.push_back(it.key());
+                }
+            }
+        }
+        shortcut_overrides_[aid] = combo;
+        const auto eff = effective_shortcuts();
+        return json_content({
+            {"action", "set"},
+            {"ok", true},
+            {"action_id", aid},
+            {"shortcut", combo},
+            {"reassigned_conflicts", conflicts},
+            {"shortcuts", eff},
+            {"overrides", shortcut_overrides_}
+        });
+    }
+
+    // ---- 72. app_updater ----
+    if (name == "app_updater") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "status" && action != "check" && action != "set_auto_check" &&
+            action != "download" && action != "install" && action != "about") {
+            throw ToolError("action is status, check, set_auto_check, download, install or about.");
+        }
+        if (action == "set_auto_check") {
+            not_in_draft();
+            if (!args.contains("enabled") || !args["enabled"].is_boolean()) {
+                throw ToolError("enabled boolean is required for set_auto_check.");
+            }
+            updater_auto_check_ = args["enabled"].get<bool>();
+            return json_content({
+                {"action", "set_auto_check"},
+                {"ok", true},
+                {"auto_check", updater_auto_check_}
+            });
+        }
+        if (action == "about") {
+            return json_content({
+                {"action", "about"},
+                {"app_name", "OpenEditroom"},
+                {"version", "1.8.0"},
+                {"license", "MIT"},
+                {"mcp_tools", tool_definitions().size()},
+                {"engine", "C++20 + wgpu-native WGSL + FFmpeg 9.1 LGPL 2.1+ + miniaudio + dynamic ONNX Runtime"},
+                {"ffmpeg_compliance", "Dynamically linked LGPL 2.1+ shared FFmpeg libraries (no GPL/libx264/libx265 bundled)."},
+                {"repository", "https://github.com/superfang-119/OpenEditroom"}
+            });
+        }
+        if (action == "check") {
+            return json_content({
+                {"action", "check"},
+                {"ok", true},
+                {"checked", true},
+                {"packaged", false},
+                {"current_version", "1.8.0"},
+                {"update_available", false},
+                {"auto_check", updater_auto_check_},
+                {"note", "Headless/unpackaged mode skips remote update network polling."}
+            });
+        }
+        if (action == "download" || action == "install") {
+            not_in_draft();
+            return json_content({
+                {"action", action},
+                {"ok", false},
+                {"packaged", false},
+                {"state", "idle"},
+                {"reason", "No downloaded update package available in headless/unpackaged mode."}
+            });
+        }
+        // status
+        return json_content({
+            {"action", "status"},
+            {"version", "1.8.0"},
+            {"current_version", "1.8.0"},
+            {"auto_check", updater_auto_check_},
+            {"state", "idle"},
+            {"update_available", false},
+            {"packaged", false},
+            {"mode", "headless"}
         });
     }
 

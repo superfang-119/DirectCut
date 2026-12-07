@@ -267,6 +267,26 @@ export class DesktopFolderWatcher {
     }
   }
 
+  getWatchedFolders(): Array<{ id: string; name: string; diskPath: string; active: boolean }> {
+    return Array.from(this.slots.values()).map((s) => ({
+      id: s.id,
+      name: s.name,
+      diskPath: s.diskPath.replace(/\\/g, '/'),
+      active: s.watcher !== null
+    }))
+  }
+
+  addWatchedFolder(entry: WatchedFolderDescriptor): { watched: number; activeIds: string[] } {
+    const merged: WatchedFolderDescriptor[] = []
+    for (const s of this.slots.values()) {
+      if (s.id !== entry.id) {
+        merged.push({ id: s.id, name: s.name, diskPath: s.diskPath })
+      }
+    }
+    merged.push(entry)
+    return this.watchFolders(merged)
+  }
+
   unwatchFolder(folderId: string): boolean {
     const slot = this.slots.get(folderId)
     if (!slot) return false

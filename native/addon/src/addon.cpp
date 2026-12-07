@@ -113,7 +113,71 @@ struct EngineState {
         }
     }
 
-    EngineState() : mcp(decoders, gpu) {}
+    nlohmann::json build_preview_transport_json() {
+        const auto ring_stats = gpu.staging_ring_stats();
+        const auto tex_cap = gpu.probe_shared_texture_support();
+        const uint64_t frames = preview_frames_rendered.load(std::memory_order_relaxed);
+        const uint64_t total_us = preview_total_compose_us.load(std::memory_order_relaxed);
+        const uint64_t last_us = preview_last_compose_us.load(std::memory_order_relaxed);
+        const double avg_ms = frames > 0 ? (static_cast<double>(total_us) / 1000.0 / static_cast<double>(frames)) : 0.0;
+        const double last_ms = static_cast<double>(last_us) / 1000.0;
+
+        bool shared_open = false;
+        std::string shared_name;
+        uint64_t shared_seq = 0;
+        {
+            std::lock_guard<std::mutex> rlk(preview_ring_mu);
+            if (preview_ring_handle && preview_ring_handle->ring.is_open()) {
+                shared_open = true;
+                shared_name = preview_ring_handle->ring.name();
+                shared_seq = preview_ring_handle->ring.latest_seq();
+            }
+        }
+
+        return {
+            {"transportMode", preview_last_transport_mode.load(std::memory_order_relaxed) == 1 ? "shared_ring" : "staging_ring_zero_alloc"},
+            {"stagingRingAllocs", ring_stats.allocations},
+            {"stagingRingReuses", ring_stats.reuses},
+            {"stagingSlotBytes", ring_stats.slot_bytes},
+            {"stagingRingSlots", ring_stats.ring_slots},
+            {"sharedRingAvailable", shared_open},
+            {"sharedRingName", shared_name},
+            {"sharedRingSeq", shared_seq},
+            {"sharedTextureSupport", tex_cap.supported},
+            {"sharedTextureInfo", {
+                {"supported", tex_cap.supported},
+                {"backend", tex_cap.backend},
+                {"handleKind", tex_cap.handle_kind},
+                {"deviceName", tex_cap.device_name},
+                {"reason", tex_cap.reason}
+            }},
+            {"useHdr16fPreview", use_hdr16f_preview.load(std::memory_order_acquire)},
+            {"hdr16fReady", gpu.is_hdr16f_ready()},
+            {"framesRendered", frames},
+            {"sharedRingFrames", preview_shared_ring_frames.load(std::memory_order_relaxed)},
+            {"hdr16fFrames", preview_hdr16f_frames.load(std::memory_order_relaxed)},
+            {"lastComposeMs", std::round(last_ms * 100.0) / 100.0},
+            {"avgComposeMs", std::round(avg_ms * 100.0) / 100.0},
+            {"activeDecoders", decoders.active_decoder_count()},
+            {"peakDecoders", decoders.peak_decoder_count()}
+        };
+    }
+
+    EngineState() : mcp(decoders, gpu) {
+        // Lock-free telemetry bridge for MCP tool #69 `get_telemetry` (never acquires EngineState::mu).
+        openeditroom::McpTelemetryHooks hooks;
+        hooks.get_audio_meters = [this]() -> openeditroom::AudioMeterSnapshot {
+            return audio.meter_snapshot();
+        };
+        hooks.get_preview_transport = [this]() -> nlohmann::json {
+            return build_preview_transport_json();
+        };
+        hooks.set_hdr16f_preview = [this](bool enabled) -> bool {
+            use_hdr16f_preview.store(enabled, std::memory_order_release);
+            return use_hdr16f_preview.load(std::memory_order_acquire);
+        };
+        mcp.set_telemetry_hooks(std::move(hooks));
+    }
 
     void start_audio_worker_q_locked() {
         if (audio_worker.joinable()) return;
@@ -180,13 +244,24 @@ bool is_readonly_mcp_tool(const std::string& name, const nlohmann::json& args) {
         "get_project", "list_media", "list_looks", "analyze_media",
         "get_transcript", "look_at_media", "get_frame", "export_status",
         "search_media", "get_histogram", "measure_loudness",
-        "get_workspace_state", "get_scopes"
+        "get_workspace_state", "get_scopes",
+        "get_telemetry", "manage_shortcuts", "app_updater"
     };
     if (kPureReadOnly.count(name) > 0) return true;
     if (name == "case_library" && args.value("action", "") == "list") return true;
     if (name == "model_manager") {
         const std::string act = args.value("action", "");
-        if (act == "list" || act == "status") return true;
+        if (act == "list" || act == "status" || act == "set_mirror" || act == "set_onnx_runtime") return true;
+    }
+    if (name == "organize_media" && args.value("action", "") == "list_watched") return true;
+    if (name == "magic_director") {
+        const std::string act = args.value("action", "");
+        if (act == "get_config" || act == "set_config" || act == "plan") return true;
+        if (act == "compile_slots" && !args.value("execute", false)) return true;
+    }
+    if (name == "manage_tabs") {
+        const std::string act = args.value("action", "");
+        if (act == "list" || act == "list_recovery" || act == "clear_recovery") return true;
     }
     if (name == "draft_session") {
         const std::string act = args.value("action", "");
@@ -450,7 +525,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "1.7.0");
+    obj.Set("version", "1.8.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");

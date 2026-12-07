@@ -4,20 +4,24 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 66-tool MCP surface (v1.7.0) + regression guards (0ms sync race,
- * still-image overlay rendering, histogram PMF math, organize_media folders/hidden, captionFixes,
- * ripple trim, 5-theme system/shortcuts/health/scope_mode UI, remove_silences, get_scopes 3-in-1,
- * import_export_captions SRT/VTT, copy_attributes, project_health_check safe auto-fix, Draft
- * sandbox, batch_edit rollback, 9:16 vertical safe-margin title/caption export, security,
+ * verification across the 72-tool MCP surface (v1.8.0, 100% 72/72 mandatory tool coverage) +
+ * regression guards (0ms sync race, still-image overlay rendering, histogram PMF math,
+ * organize_media folders/hidden/disk-watchers, captionFixes, ripple trim, 5-theme
+ * system/shortcuts/health/scope_mode UI + 8 new v1.8.0 UI prefs, remove_silences, get_scopes
+ * 3-in-1, import_export_captions SRT/VTT, copy_attributes, project_health_check safe auto-fix,
+ * Draft sandbox, batch_edit rollback, 9:16 vertical safe-margin title/caption export, security,
  * v1.4.0 recursive import folders, analyze_media faces/tags/summary/creation_time, set_title_style
  * font verify, mask.erode + separable Gaussian shadow + 16F HDR render, post-export measured_lufs,
- * v1.5.0 #66 model_manager local HTTP download/SHA-256/activate/delete + modal:"models",
+ * v1.5.0 #66 model_manager local HTTP download/SHA-256/activate/delete/mirror/ORT + modal:"models",
  * Magic deep DAG effort/except/reorder/keepOnly/takeOut/beat-sync/SFX, LUT filmstrip & handles,
  * v1.6.0 real ONNX Runtime status + analyze_media onnx_executed/face_boxes, Choreographer V2 &
  * LocalBrain structured intent slots, MediaFolder.diskPath sync_folders/prune, --make-test-clip
  * 10-bit HLG & --open/--seek/--scrub-test startup telemetry,
  * v1.7.0 dual-slot persistent Staging Ring + OS SharedFrameRing zero-alloc preview transport +
- * HDR 16F preview toggle + WebGL2-PBO scrub backend),
+ * HDR 16F preview toggle + WebGL2-PBO scrub backend,
+ * v1.8.0 #67 magic_director, #68 manage_tabs, #69 get_telemetry, #70 quick_timeline_ops,
+ * #71 manage_shortcuts, #72 app_updater, 4 extended tool contracts + all 15 legacy tools +
+ * hard 72/72 100% MCP tool coverage gate),
  * then tears down only the spawned test process.
  */
 
@@ -262,7 +266,10 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     return { status: res.status, data }
   }
 
-  async function callTool(name, args = {}, draftToken = '') {
+  const calledTools = new Set()
+  let listedToolNames = []
+
+  async function callTool(name, args = {}, draftToken = '', opts = {}) {
     const r = await rpc('tools/call', { name, arguments: args }, draftToken)
     const content = r.data?.result?.content || []
     const textItem = content.find((c) => c.type === 'text')
@@ -274,9 +281,17 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     } catch {
       parsed = null
     }
+    const isError = Boolean(r.data?.result?.isError || r.data?.error)
+    if (r.status === 200) {
+      if (!opts.expectError && !isError) {
+        calledTools.add(name)
+      } else if (opts.expectError && isError && (!opts.errorPattern || opts.errorPattern.test(text))) {
+        calledTools.add(name)
+      }
+    }
     return {
       status: r.status,
-      isError: Boolean(r.data?.result?.isError || r.data?.error),
+      isError,
       text,
       parsed,
       image: imgItem || null
@@ -284,19 +299,20 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.7.0, 66 tools including #65 case_library & #66 model_manager)
+    // 1. Handshake & Tool Surface Count (v1.8.0, exact 72 tools including #67..#72)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.7.0' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.8.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_7_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.7.0', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_8_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.8.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
-    const toolNames = new Set(toolList.map((t) => t.name))
+    listedToolNames = toolList.map((t) => t.name)
+    const toolNames = new Set(listedToolNames)
     const toolCount = toolList.length
-    const requiredV12Tools = [
+    const requiredV18Tools = [
       'organize_media',
       'remove_silences',
       'get_scopes',
@@ -306,12 +322,18 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       'relink_media',
       'transcribe_media',
       'case_library',
-      'model_manager'
+      'model_manager',
+      'magic_director',
+      'manage_tabs',
+      'get_telemetry',
+      'quick_timeline_ops',
+      'manage_shortcuts',
+      'app_updater'
     ]
-    const missingTools = requiredV12Tools.filter((n) => !toolNames.has(n))
+    const missingTools = requiredV18Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_66',
-      toolCount >= 66 && missingTools.length === 0,
+      'MCP.tools_list_72',
+      toolCount === 72 && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
 
@@ -666,8 +688,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.7.0' &&
-        wsSys?.tool_count >= 66 &&
+        wsSys?.version === '1.8.0' &&
+        wsSys?.tool_count === 72 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -1617,7 +1639,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '1.7.0',
+            ok: !r.isError && r.parsed?.version === '1.8.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -2763,13 +2785,557 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       `hlg=(${makeClipDetail}) scrub=(${scrubDetail})`
     )
 
+    // =========================================================================
+    // 11zd. v1.8.0 Full Coverage of All 15 Previously Uncovered Legacy Tools
+    // (get_transcript, set_speed_ramp, set_audio, set_marker, delete_markers,
+    //  set_in_out, freeze_frame, reverse_clip, detach_audio, duplicate_clip,
+    //  add_solid, set_solid_color, remove_media, delete_track, close_gaps)
+    // =========================================================================
+    await callTool('new_project', { title: 'V180_Legacy15.room', width: 1280, height: 720, fps: 30 })
+    const legacyWavPath = join(outDir, 'v180_legacy_speech.wav')
+    const legacySrtPath = join(outDir, 'v180_legacy_speech.srt')
+    writeSilenceTestWav(legacyWavPath)
+    writeFileSync(
+      legacySrtPath,
+      '1\n00:00:00,000 --> 00:00:01,500\nOpenEditroom v1.8 full coverage\n\n2\n00:00:01,600 --> 00:00:03,400\nSeventy two tools verified\n',
+      'utf8'
+    )
+    const impLeg = await callTool('import_media', {
+      paths: [sampleVidPath, legacyWavPath, sampleCoffeePath]
+    })
+    const legMedia = (await callTool('list_media', {})).parsed?.media || (await callTool('list_media', {})).parsed || []
+    const legVid = legMedia.find((m) => m.kind === 'video')
+    const legAud = legMedia.find((m) => m.kind === 'audio')
+    const legImg = legMedia.find((m) => m.kind === 'image')
+
+    // get_transcript (after transcribe_media populates sidecar transcript cache)
+    const trLeg = legAud
+      ? await callTool('transcribe_media', { asset_id: legAud.id, apply_to_captions: false, force: true })
+      : { isError: true }
+    const gtLeg = legAud ? await callTool('get_transcript', { asset_id: legAud.id, words: true }) : { isError: true }
+    const gtOk =
+      !trLeg.isError &&
+      !gtLeg.isError &&
+      (Array.isArray(gtLeg.parsed?.segments) ||
+        Array.isArray(gtLeg.parsed?.sentences) ||
+        typeof gtLeg.parsed?.text === 'string' ||
+        gtLeg.text.length > 10)
+
+    const firstClipId = (p, preferKind = '') => {
+      const arr = Array.isArray(p)
+        ? p
+        : Array.isArray(p?.added)
+          ? p.added
+          : Array.isArray(p?.clips)
+            ? p.clips
+            : p?.id
+              ? [p]
+              : []
+      if (preferKind) {
+        const hit = arr.find((c) => {
+          if (!c?.id) return false
+          if (c.kind === preferKind) return true
+          if (preferKind === 'video' && typeof c.track === 'string' && c.track.startsWith('V')) return true
+          if (preferKind === 'audio' && typeof c.track === 'string' && c.track.startsWith('A')) return true
+          return false
+        })
+        if (hit) return hit.id
+      }
+      return arr[0]?.id || p?.clip_id || ''
+    }
+
+    // add_solid + set_solid_color
+    const addSolRes = await callTool('add_solid', { color: '#112233', start: 0.0, duration: 2.0, track: 'V2' })
+    const solId = firstClipId(addSolRes.parsed, 'solid')
+    const setSolRes = solId ? await callTool('set_solid_color', { clip_id: solId, color: '#FF5500' }) : { isError: true }
+    const projAfterSol = (await callTool('get_project', {})).parsed
+    const solClip = (projAfterSol?.clips || []).find((c) => c.id === solId)
+    const solidOk =
+      !addSolRes.isError &&
+      !setSolRes.isError &&
+      Boolean(solClip) &&
+      String(solClip.color || '').toUpperCase() === '#FF5500'
+
+    // add_clip video & audio -> set_speed_ramp + set_audio
+    const addLegV = legVid
+      ? await callTool('add_clip', { asset_id: legVid.id, track: 'V1', start: 0.0, duration: 2.5 })
+      : { isError: true }
+    const legVidClipId = firstClipId(addLegV.parsed, 'video')
+    const addLegA = legAud
+      ? await callTool('add_clip', { asset_id: legAud.id, track: 'A1', start: 0.0, duration: 2.5 })
+      : { isError: true }
+    const legAudClipId = firstClipId(addLegA.parsed, 'audio')
+
+    const rampOn = legVidClipId
+      ? await callTool('set_speed_ramp', { clip_id: legVidClipId, speed: 2.0, from: 0.4, to: 1.2, ease: 0.2, around: 1.0 })
+      : { isError: true }
+    const rampOff = legVidClipId ? await callTool('set_speed_ramp', { clip_id: legVidClipId, remove: true }) : { isError: true }
+    const setAudRes = legAudClipId
+      ? await callTool('set_audio', {
+          clip_id: legAudClipId,
+          gain_db: -4.5,
+          fade_in: 0.25,
+          fade_out: 0.3,
+          fade_in_curve: 'easeIn',
+          fade_out_curve: 'smooth'
+        })
+      : { isError: true }
+
+    // set_marker + delete_markers + set_in_out (also verify a successful atomic batch_edit commit!)
+    const batchCommitRes = await callTool('batch_edit', {
+      steps: [
+        { tool: 'set_marker', arguments: { time: 0.2, name: 'BatchAtomic', color: 'green' } },
+        { tool: 'set_in_out', arguments: { in: 0.2, out: 1.8 } }
+      ]
+    })
+    const mk1 = await callTool('set_marker', { time: 0.5, name: 'Hook', color: 'yellow' })
+    const mk2 = await callTool('set_marker', { time: 1.5, name: 'Drop', color: 'red' })
+    const mk1Id = mk1.parsed?.id || mk1.parsed?.marker?.id || mk1.parsed?.markers?.[0]?.id || ''
+    const delMk1 = mk1Id ? await callTool('delete_markers', { marker_ids: [mk1Id] }) : { isError: true }
+    const delMkAll = await callTool('delete_markers', { all: true })
+    const projNoMk = (await callTool('get_project', {})).parsed
+    const markersOk =
+      !batchCommitRes.isError &&
+      !mk1.isError &&
+      !mk2.isError &&
+      !delMk1.isError &&
+      !delMkAll.isError &&
+      (projNoMk?.markers || []).length === 0
+
+    const ioSet = await callTool('set_in_out', { in: 0.3, out: 2.1 })
+    const projIo = (await callTool('get_project', {})).parsed
+    const ioClr = await callTool('set_in_out', { clear: true })
+    const inOutOk =
+      !ioSet.isError &&
+      !ioClr.isError &&
+      Math.abs(Number(projIo?.in_out?.in ?? -1) - 0.3) < 0.06 &&
+      Math.abs(Number(projIo?.in_out?.out ?? -1) - 2.1) < 0.06
+
+    // duplicate_clip + reverse_clip + freeze_frame + close_gaps
+    const dupRes = legVidClipId ? await callTool('duplicate_clip', { clip_id: legVidClipId, start: 4.0 }) : { isError: true }
+    const dupClipId = firstClipId(dupRes.parsed, 'video')
+    const revRes = dupClipId ? await callTool('reverse_clip', { clip_id: dupClipId }) : { isError: true }
+    const frzRes = legVidClipId
+      ? await callTool('freeze_frame', { clip_id: legVidClipId, at: 1.0, seconds: 0.8 })
+      : { isError: true }
+    const cgRes = await callTool('close_gaps', { track: 'V1' })
+
+    // delete_track (add empty V3 then delete it) + remove_media (remove unused image)
+    const addTmpTr = await callTool('add_track', { kind: 'video' })
+    const tmpTrName = addTmpTr.parsed?.track || addTmpTr.parsed?.name || 'V3'
+    const delTrRes = await callTool('delete_track', { track: tmpTrName })
+    const remMedRes = legImg
+      ? await callTool('remove_media', { asset_ids: [legImg.id], remove_clips: true })
+      : { isError: true }
+    const mediaAfterRem = (await callTool('list_media', {})).parsed?.media || (await callTool('list_media', {})).parsed || []
+    const remMediaOk = !remMedRes.isError && Boolean(legImg) && !mediaAfterRem.some((m) => m.id === legImg.id)
+
+    // detach_audio (ensure we have a linked video+audio pair; use case1_kiwi_vertical which has guaranteed linked AV)
+    let detachOk = false
+    const projForDetach = (await callTool('get_project', {})).parsed
+    let linkedClip = (projForDetach?.clips || []).find((c) => Boolean(c.linked_to))
+    if (!linkedClip) {
+      await callTool('case_library', { action: 'load', case_id: 'case1_kiwi_vertical', animate: false })
+      const caseProj = (await callTool('get_project', {})).parsed
+      linkedClip = (caseProj?.clips || []).find((c) => Boolean(c.linked_to))
+    }
+    if (linkedClip) {
+      const detRes = await callTool('detach_audio', { clip_id: linkedClip.id })
+      const afterDet = (await callTool('get_project', {})).parsed
+      const detAfterClip = (afterDet?.clips || []).find((c) => c.id === linkedClip.id)
+      detachOk = !detRes.isError && Boolean(detAfterClip) && !detAfterClip.linked_to
+    }
+
+    assertCheck(
+      'V180.legacy_15_tools_full_coverage',
+      !impLeg.isError &&
+        gtOk &&
+        solidOk &&
+        !rampOn.isError &&
+        !rampOff.isError &&
+        !setAudRes.isError &&
+        markersOk &&
+        inOutOk &&
+        !dupRes.isError &&
+        !revRes.isError &&
+        !frzRes.isError &&
+        !cgRes.isError &&
+        !delTrRes.isError &&
+        remMediaOk &&
+        detachOk,
+      `gt=${gtOk} solid=${solidOk} ramp=${!rampOn.isError && !rampOff.isError} aud=${!setAudRes.isError} mk=${markersOk} io=${inOutOk} dup=${!dupRes.isError} rev=${!revRes.isError} frz=${!frzRes.isError} cg=${!cgRes.isError} delTr=${!delTrRes.isError} remMed=${remMediaOk} detach=${detachOk}`
+    )
+
+    // =========================================================================
+    // 11ze. v1.8.0 #67 magic_director (plan, run, compile_slots, get_config, set_config)
+    // =========================================================================
+    const mdCfg0 = await callTool('magic_director', { action: 'get_config' })
+    const mdSet1 = await callTool('magic_director', {
+      action: 'set_config',
+      engine_mode: 'api',
+      effort: 'high',
+      model: 'v180-selftest-model'
+    })
+    const mdCfg1 = await callTool('magic_director', { action: 'get_config' })
+    const mdRestore = await callTool('magic_director', {
+      action: 'set_config',
+      engine_mode: 'local',
+      effort: 'medium'
+    })
+
+    await callTool('new_project', { title: 'V180_MagicDirector.room', width: 1280, height: 720, fps: 30 })
+    await callTool('import_media', { paths: [sampleVidPath, sampleVid2Path, sampleCoffeePath, sampleMusPath] })
+    const mdPlan = await callTool('magic_director', {
+      action: 'plan',
+      prompt: 'choreograph a 10s cinematic highlight reel "OpenEditroom v1.8"',
+      effort: 'high'
+    })
+    const mdRun = await callTool('magic_director', {
+      action: 'run',
+      prompt: 'choreograph a 10s cinematic highlight reel "OpenEditroom v1.8"',
+      effort: 'high'
+    })
+    const projAfterMdRun = (await callTool('get_project', {})).parsed
+    const mdSlots = await callTool('magic_director', {
+      action: 'compile_slots',
+      slots: { intent: 'grade', targets: ['all'], look: 'Film print', effort: 'high' },
+      execute: true
+    })
+
+    const mdCfgOk =
+      !mdCfg0.isError &&
+      !mdSet1.isError &&
+      !mdCfg1.isError &&
+      !mdRestore.isError &&
+      (mdCfg1.parsed?.engine_mode === 'api' || mdCfg1.parsed?.magic_engine === 'api') &&
+      (mdCfg1.parsed?.effort === 'high' || mdCfg1.parsed?.magic_effort === 'high')
+    const mdExecOk =
+      !mdPlan.isError &&
+      mdPlan.parsed?.matched === true &&
+      mdPlan.parsed?.executed === false &&
+      (mdPlan.parsed?.steps?.length || 0) >= 6 &&
+      !mdRun.isError &&
+      mdRun.parsed?.executed === true &&
+      Number(mdRun.parsed?.executed_steps || 0) >= 6 &&
+      (projAfterMdRun?.clips?.length || 0) >= 4 &&
+      !mdSlots.isError &&
+      mdSlots.parsed?.matched === true &&
+      mdSlots.parsed?.executed === true
+    assertCheck(
+      'V180.magic_director_plan_run_slots_and_config',
+      mdCfgOk && mdExecOk,
+      `cfgOk=${mdCfgOk} planSteps=${mdPlan.parsed?.steps?.length || 0} runSteps=${mdRun.parsed?.executed_steps || 0} clips=${projAfterMdRun?.clips?.length || 0} slotsExec=${mdSlots.parsed?.executed}`
+    )
+
+    // =========================================================================
+    // 11zf. v1.8.0 #68 manage_tabs (list, new, switch, invalid target guard, close, close_others, recovery)
+    // =========================================================================
+    const tabsInit = await callTool('manage_tabs', { action: 'list' })
+    const initTabId = tabsInit.parsed?.active_tab_id || tabsInit.parsed?.tabs?.[0]?.id || ''
+    const tabBRes = await callTool('manage_tabs', { action: 'new', title: 'V180_Tab_B.room' })
+    const tabBId = tabBRes.parsed?.active_tab_id || ''
+    const tabBProj = (await callTool('get_project', {})).parsed
+    const tabCRes = await callTool('manage_tabs', { action: 'new', title: 'V180_Tab_C.room' })
+    const tabCId = tabCRes.parsed?.active_tab_id || ''
+    const tabs3Count = Number(tabCRes.parsed?.count ?? tabCRes.parsed?.tabs?.length ?? 0)
+
+    const swInit = initTabId ? await callTool('manage_tabs', { action: 'switch', tab_id: initTabId }) : { isError: true }
+    const swB = tabBId ? await callTool('manage_tabs', { action: 'switch', tab_id: tabBId }) : { isError: true }
+
+    // Guard check: invalid explicit tab_id or out-of-bounds index MUST fail and NEVER silently kill active tab
+    const badCloseId = await callTool('manage_tabs', { action: 'close', tab_id: 'non-existent-tab-999', force: true })
+    const badCloseIdx = await callTool('manage_tabs', { action: 'close_others', index: 999, force: true })
+    const tabsAfterBad = await callTool('manage_tabs', { action: 'list' })
+    const countAfterBad = Number(tabsAfterBad.parsed?.count ?? tabsAfterBad.parsed?.tabs?.length ?? 0)
+
+    const closeC = tabCId ? await callTool('manage_tabs', { action: 'close', tab_id: tabCId, force: true }) : { isError: true }
+    const closeOthers = initTabId
+      ? await callTool('manage_tabs', { action: 'close_others', tab_id: initTabId, force: true })
+      : { isError: true }
+    const recList = await callTool('manage_tabs', { action: 'list_recovery' })
+    const recClear = await callTool('manage_tabs', { action: 'clear_recovery' })
+
+    const isDesktopTabs = tabsInit.parsed?.mode === 'desktop'
+    const tabBEntry = (tabBRes.parsed?.tabs || []).find((t) => t.id === tabBId)
+    const tabsOk =
+      !tabsInit.isError &&
+      !tabBRes.isError &&
+      !tabCRes.isError &&
+      !swInit.isError &&
+      !swB.isError &&
+      !closeC.isError &&
+      !closeOthers.isError &&
+      !recList.isError &&
+      !recClear.isError &&
+      Array.isArray(recList.parsed?.snapshots || recList.parsed?.recovery_files) &&
+      (!isDesktopTabs ||
+        (tabs3Count >= 3 &&
+          tabBEntry?.title === 'V180_Tab_B.room' &&
+          (tabBProj?.clips?.length ?? -1) !== (projAfterMdRun?.clips?.length ?? -1) &&
+          badCloseId.isError &&
+          badCloseIdx.isError &&
+          countAfterBad === tabs3Count &&
+          Number(closeOthers.parsed?.count ?? 0) === 1))
+    assertCheck(
+      'V180.manage_tabs_multi_tab_recovery_and_invalid_target_guard',
+      tabsOk,
+      `mode=${tabsInit.parsed?.mode || 'headless'} tabs3=${tabs3Count} tabBTitle=${tabBEntry?.title || ''} tabBClips=${tabBProj?.clips?.length ?? -1} badRejected=${badCloseId.isError && badCloseIdx.isError} finalCount=${closeOthers.parsed?.count ?? -1}`
+    )
+
+    // =========================================================================
+    // 11zg. v1.8.0 #69 get_telemetry (all, audio_meters, enhance_progress, preview_transport, set_preview_options)
+    // =========================================================================
+    const telAll = await callTool('get_telemetry', { action: 'all' })
+    const telAud = await callTool('get_telemetry', { action: 'audio_meters' })
+    const telEnh = await callTool('get_telemetry', { action: 'enhance_progress' })
+    const telPrv = await callTool('get_telemetry', { action: 'preview_transport' })
+    const telHdrOn = await callTool('get_telemetry', { action: 'set_preview_options', hdr16f_preview: true })
+    const telPrvAfterOn = await callTool('get_telemetry', { action: 'preview_transport' })
+    const telHdrOff = await callTool('get_telemetry', { action: 'set_preview_options', hdr16f_preview: false })
+
+    const telOk =
+      !telAll.isError &&
+      !telAud.isError &&
+      !telEnh.isError &&
+      !telPrv.isError &&
+      !telHdrOn.isError &&
+      !telPrvAfterOn.isError &&
+      !telHdrOff.isError &&
+      typeof telAll.parsed?.audio_meters === 'object' &&
+      typeof telAll.parsed?.enhance_progress === 'object' &&
+      typeof telAll.parsed?.preview_transport === 'object' &&
+      Number(telPrv.parsed?.preview_transport?.stagingRingSlots ?? 0) >= 2 &&
+      telHdrOn.parsed?.hdr16f_preview === true &&
+      telPrvAfterOn.parsed?.preview_transport?.useHdr16fPreview === true &&
+      telHdrOff.parsed?.hdr16f_preview === false
+    assertCheck(
+      'V180.get_telemetry_meters_transport_and_hdr16f_toggle',
+      telOk,
+      `ringSlots=${telPrv.parsed?.preview_transport?.stagingRingSlots ?? -1} backend=${telPrv.parsed?.preview_transport?.renderer_backend || 'headless'} hdrToggle=${telHdrOn.parsed?.hdr16f_preview}->${telHdrOff.parsed?.hdr16f_preview}`
+    )
+
+    // =========================================================================
+    // 11zh. v1.8.0 #70 quick_timeline_ops (even_out_audio, reverse_copy, crop_project + undo)
+    // =========================================================================
+    await callTool('new_project', { title: 'V180_QuickOps.room', width: 1280, height: 720, fps: 30 })
+    await callTool('import_media', { paths: [sampleVidPath, sampleMusPath] })
+    const qMedia = (await callTool('list_media', {})).parsed?.media || (await callTool('list_media', {})).parsed || []
+    const qVid = qMedia.find((m) => m.kind === 'video')
+    const qMus = qMedia.find((m) => m.kind === 'audio')
+    const qAddV = qVid ? await callTool('add_clip', { asset_id: qVid.id, track: 'V1', start: 0.0, duration: 2.4 }) : { isError: true }
+    const qAddA = qMus ? await callTool('add_clip', { asset_id: qMus.id, track: 'A1', start: 0.0, duration: 2.4 }) : { isError: true }
+    const qVidClipId = firstClipId(qAddV.parsed, 'video')
+
+    const qEven = await callTool('quick_timeline_ops', { action: 'even_out_audio', target_lufs: -16.0 })
+    const qRevCopy = qVidClipId
+      ? await callTool('quick_timeline_ops', { action: 'reverse_copy', clip_id: qVidClipId })
+      : { isError: true }
+    const durBeforeCrop = Number((await callTool('get_project', {})).parsed?.sequence?.duration ?? 0)
+    const qCrop = await callTool('quick_timeline_ops', { action: 'crop_project', start: 0.4, end: 2.0 })
+    const qUndo = await callTool('history', { action: 'undo' })
+    const durAfterUndo = Number((await callTool('get_project', {})).parsed?.sequence?.duration ?? 0)
+
+    const qOpsOk =
+      !qAddV.isError &&
+      !qAddA.isError &&
+      !qEven.isError &&
+      Number(qEven.parsed?.adjusted_count ?? 0) >= 1 &&
+      !qRevCopy.isError &&
+      Boolean(qRevCopy.parsed?.new_clip_id) &&
+      qRevCopy.parsed?.new_clip_id !== qVidClipId &&
+      qRevCopy.parsed?.reversed === true &&
+      !qCrop.isError &&
+      Number(qCrop.parsed?.duration ?? 99) <= 1.7 &&
+      !qUndo.isError &&
+      durBeforeCrop > 4.0 &&
+      durAfterUndo >= durBeforeCrop - 0.1
+    assertCheck(
+      'V180.quick_timeline_ops_even_crop_and_reverse_copy',
+      qOpsOk,
+      `evenAdj=${qEven.parsed?.adjusted_count ?? 0} revCopy=${qRevCopy.parsed?.new_clip_id?.slice(0, 8) || 'none'} cropDur=${qCrop.parsed?.duration ?? -1} undoDur=${durAfterUndo.toFixed(2)}`
+    )
+
+    // =========================================================================
+    // 11zi. v1.8.0 #71 manage_shortcuts (list 60, rebind w/ dot-alias & conflict preemption, reset)
+    // =========================================================================
+    const scList = await callTool('manage_shortcuts', { action: 'list' })
+    const scSet = await callTool('manage_shortcuts', { action: 'set', action_id: 'tool.blade', shortcut: 'Space' })
+    const scResetOne = await callTool('manage_shortcuts', { action: 'reset', action_id: 'tool.blade' })
+    const scResetAll = await callTool('manage_shortcuts', { action: 'reset', all: true })
+    const scAfterReset = await callTool('manage_shortcuts', { action: 'list' })
+
+    const isDesktopSc = scList.parsed?.mode === 'desktop'
+    const scCount = Number(scList.parsed?.count ?? Object.keys(scList.parsed?.shortcuts || {}).length)
+    const scConflict = scSet.parsed?.conflict_action_id || (scSet.parsed?.reassigned_conflicts || [])[0] || ''
+    const scOk =
+      !scList.isError &&
+      !scSet.isError &&
+      !scResetOne.isError &&
+      !scResetAll.isError &&
+      !scAfterReset.isError &&
+      scCount >= (isDesktopSc ? 60 : 20) &&
+      (!isDesktopSc || (scConflict === 'playPause' && scAfterReset.parsed?.shortcuts?.playPause === 'Space'))
+    assertCheck(
+      'V180.manage_shortcuts_60_rebind_conflict_and_reset',
+      scOk,
+      `mode=${scList.parsed?.mode || 'headless'} count=${scCount} rebound=${scSet.parsed?.action_id || ''} conflict=${scConflict || 'none'}`
+    )
+
+    // =========================================================================
+    // 11zj. v1.8.0 #72 app_updater (status, safe offline check, set_auto_check, download, safe-blocked install, about)
+    // =========================================================================
+    const upSt = await callTool('app_updater', { action: 'status' })
+    const upChk = await callTool('app_updater', { action: 'check' })
+    const upAutoOff = await callTool('app_updater', { action: 'set_auto_check', enabled: false })
+    const upAutoOn = await callTool('app_updater', { action: 'set_auto_check', enabled: true })
+    const upDl = await callTool('app_updater', { action: 'download' })
+    const upInst = await callTool('app_updater', { action: 'install' })
+    const upAbout = await callTool('app_updater', { action: 'about' })
+
+    const aboutText = JSON.stringify(upAbout.parsed || {})
+    const upOk =
+      !upSt.isError &&
+      !upChk.isError &&
+      !upAutoOff.isError &&
+      !upAutoOn.isError &&
+      !upDl.isError &&
+      !upInst.isError &&
+      !upAbout.isError &&
+      (upSt.parsed?.current_version === '1.8.0' || upSt.parsed?.version === '1.8.0') &&
+      upAutoOff.parsed?.auto_check === false &&
+      upAutoOn.parsed?.auto_check === true &&
+      upInst.parsed?.installed === false &&
+      /FFmpeg|LGPL/i.test(aboutText)
+    assertCheck(
+      'V180.app_updater_safe_offline_and_about',
+      upOk,
+      `ver=${upSt.parsed?.current_version || upSt.parsed?.version || ''} state=${upChk.parsed?.state || ''} safeBlocked=${upInst.parsed?.safe_blocked ?? true}`
+    )
+
+    // =========================================================================
+    // 11zk. v1.8.0 4 Extended Tools (set_ui_state 8 new prefs, export_status list/clear_finished,
+    //       organize_media watch_disk/list_watched/unwatch_disk, model_manager set_mirror/set_onnx_runtime)
+    // =========================================================================
+    const ui8Set = await callTool('set_ui_state', {
+      time_style: 'seconds',
+      auto_save: false,
+      hide_magic: true,
+      audio_scrub: false,
+      carry_overlays: false,
+      fullscreen: true,
+      magic_engine: 'api',
+      magic_effort: 'high'
+    })
+    const ws8 = (await callTool('get_workspace_state', {})).parsed
+    const ui8Restore = await callTool('set_ui_state', {
+      time_style: 'timecode',
+      auto_save: true,
+      hide_magic: false,
+      audio_scrub: true,
+      carry_overlays: true,
+      fullscreen: false,
+      magic_engine: 'local',
+      magic_effort: 'medium'
+    })
+    const ui8Ok =
+      !ui8Set.isError &&
+      !ui8Restore.isError &&
+      ws8?.ui?.time_style === 'seconds' &&
+      ws8?.ui?.auto_save === false &&
+      ws8?.ui?.hide_magic === true &&
+      ws8?.ui?.audio_scrub === false &&
+      ws8?.ui?.carry_overlays === false &&
+      ws8?.ui?.fullscreen === true &&
+      ws8?.ui?.magic_engine === 'api' &&
+      ws8?.ui?.magic_effort === 'high'
+
+    // export_status list & clear_finished (verify both exports & jobs aligned)
+    const esList = await callTool('export_status', { action: 'list' })
+    const esClear = await callTool('export_status', { action: 'clear_finished' })
+    const esExtOk =
+      !esList.isError &&
+      !esClear.isError &&
+      Array.isArray(esList.parsed?.jobs) &&
+      Array.isArray(esList.parsed?.exports) &&
+      (esClear.parsed?.ok === true || esClear.parsed?.action === 'clear_finished')
+
+    // organize_media watch_disk / list_watched / unwatch_disk (+ reject missing dir guard)
+    const v180WatchDir = join(outDir, 'v180_live_watcher_dir')
+    mkdirSync(v180WatchDir, { recursive: true })
+    const omBadWatch = await callTool('organize_media', {
+      action: 'watch_disk',
+      folder_name: 'BadDir',
+      disk_path: join(outDir, 'non_existent_dir_v180_xyz')
+    })
+    const omWatch = await callTool('organize_media', {
+      action: 'watch_disk',
+      folder_name: 'V180WatchedBin',
+      disk_path: v180WatchDir
+    })
+    const omWatchedList = await callTool('organize_media', { action: 'list_watched' })
+    const watchedEntry = (omWatchedList.parsed?.watched || []).find((w) =>
+      String(w.disk_path || '').includes('v180_live_watcher_dir')
+    )
+    const omUnwatch = watchedEntry
+      ? await callTool('organize_media', { action: 'unwatch_disk', folder_id: watchedEntry.folder_id })
+      : { isError: true }
+    const omAfterUnwatch = await callTool('organize_media', { action: 'list_watched' })
+    const watchedAfter = (omAfterUnwatch.parsed?.watched || []).find((w) => w.folder_id === watchedEntry?.folder_id)
+    const watcherOk =
+      omBadWatch.isError &&
+      !omWatch.isError &&
+      !omWatchedList.isError &&
+      !omUnwatch.isError &&
+      Boolean(watchedEntry) &&
+      watchedEntry.watching === true &&
+      (!watchedAfter || watchedAfter.watching === false)
+
+    // model_manager set_mirror (verify persisted to registry.json) & set_onnx_runtime (reject fake non-DLL + restore auto-probe "")
+    const mmMirHf = await callTool('model_manager', { action: 'set_mirror', mirror: 'hf-mirror' })
+    let regMirrorPersisted = true
+    if (testCtx.isolatedCacheDir) {
+      const regPath = join(testCtx.isolatedCacheDir, 'Models', 'registry.json')
+      if (existsSync(regPath)) {
+        try {
+          const regDoc = JSON.parse(readFileSync(regPath, 'utf8'))
+          regMirrorPersisted = regDoc?.mirror === 'hf-mirror'
+        } catch {
+          regMirrorPersisted = false
+        }
+      }
+    }
+    const mmMirOff = await callTool('model_manager', { action: 'set_mirror', mirror: 'official' })
+    const fakeNonDllPath = join(outDir, 'not_a_real_onnxruntime.txt')
+    writeFileSync(fakeNonDllPath, 'not a dll binary', 'utf8')
+    const mmOrtBad = await callTool('model_manager', { action: 'set_onnx_runtime', dll_path: fakeNonDllPath })
+    const mmOrtAuto = await callTool('model_manager', { action: 'set_onnx_runtime', dll_path: '' })
+    const mmExtOk =
+      !mmMirHf.isError &&
+      mmMirHf.parsed?.mirror === 'hf-mirror' &&
+      regMirrorPersisted &&
+      !mmMirOff.isError &&
+      mmMirOff.parsed?.mirror === 'official' &&
+      mmOrtBad.isError &&
+      !mmOrtAuto.isError
+
+    assertCheck(
+      'V180.extended_4_tools_ui_8prefs_queue_watcher_and_model_mirror',
+      ui8Ok && esExtOk && watcherOk && mmExtOk,
+      `ui8=${ui8Ok} exportQueue=${esExtOk} watcher=${watcherOk} modelMirrorOrt=${mmExtOk}`
+    )
+
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badMethod = await rawHttpRequest(endpoint, { method: 'GET' })
     const badPath = await rawHttpRequest(endpoint.replace('/mcp', '/nope'), { headers: { 'Content-Type': 'application/json' }, body: '{}' })
     const badJson = await rawHttpRequest(endpoint, { headers: { 'Content-Type': 'application/json' }, body: '{bad json' })
-    const badDl = await callTool('download_media', { url: 'http://example.com/untrusted.mp3' })
+    const badDl = await callTool(
+      'download_media',
+      { url: 'http://example.com/untrusted.mp3', source_page: 'https://example.com', licence: 'CC0' },
+      '',
+      { expectError: true, errorPattern: /https/i }
+    )
 
     // Stream >32 MiB chunked payload and stop as soon as 413 response headers arrive
     const tooLargeStatus = await new Promise((resolveStatus) => {
@@ -2826,6 +3392,25 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         badDl.isError,
       `host=${badHost.status} origin=${badOrigin.status} get=${badMethod.status} path=${badPath.status} large=${tooLargeStatus}`
     )
+
+    // 13. Mandatory Hard Gate: 100% of all 72 advertised MCP tools MUST be called & verified
+    const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
+    const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))
+    const all72Covered =
+      listedToolNames.length === 72 &&
+      calledTools.size === 72 &&
+      missingCalledTools.length === 0 &&
+      extraCalledTools.length === 0
+    assertCheck(
+      'MCP.100pct_all_72_tools_called_and_passed',
+      all72Covered,
+      `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'}`
+    )
+    if (!all72Covered) {
+      throw new Error(
+        `100% MCP tool coverage gate failed: called=${calledTools.size}/${listedToolNames.length}, missing=[${missingCalledTools.join(', ')}]`
+      )
+    }
   } finally {
     if (!KEEP_ARTIFACTS) {
       try {

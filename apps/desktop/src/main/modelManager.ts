@@ -46,6 +46,7 @@ export interface InstalledModelRecord {
 
 export interface ModelRegistryFile {
   version: number
+  mirror?: ModelMirrorMode
   active: Partial<Record<ModelKind, string>>
   installed: Record<string, InstalledModelRecord>
 }
@@ -308,6 +309,7 @@ export function readModelRegistry(): ModelRegistryFile {
     const parsed = JSON.parse(readFileSync(regPath, 'utf-8')) as Partial<ModelRegistryFile>
     const reg: ModelRegistryFile = {
       version: 1,
+      ...(parsed.mirror === 'hf-mirror' || parsed.mirror === 'official' ? { mirror: parsed.mirror } : {}),
       active: {},
       installed: {}
     }
@@ -367,7 +369,13 @@ export function writeModelRegistry(reg: ModelRegistryFile): void {
     vision_onnx: reg.active.vision_onnx || '',
     aesthetic_onnx: reg.active.aesthetic_onnx || ''
   }
-  writeFileSync(tmpPath, JSON.stringify({ version: 1, active: activePayload, installed: reg.installed }, null, 2) + '\n', 'utf-8')
+  const payload: Record<string, unknown> = {
+    version: 1,
+    mirror: reg.mirror === 'hf-mirror' ? 'hf-mirror' : 'official',
+    active: activePayload,
+    installed: reg.installed
+  }
+  writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', 'utf-8')
   renameSync(tmpPath, regPath)
 }
 
@@ -467,6 +475,9 @@ export class DesktopModelManager {
     const modelsDir = resolveModelsDir()
     const registryPath = resolveRegistryPath()
     const reg = readModelRegistry()
+    if (reg.mirror === 'hf-mirror' || reg.mirror === 'official') {
+      this.mirror = reg.mirror
+    }
     const customBase = process.env.OPENEDITROOM_MODEL_BASE_URL?.trim() || undefined
     const onnxRuntime = detectOnnxRuntimeStatus(this.customOnnxRuntimePath)
 
@@ -507,6 +518,13 @@ export class DesktopModelManager {
       mirror: this.mirror,
       ...(this.customOnnxRuntimePath ? { onnxRuntimePath: this.customOnnxRuntimePath } : {})
     })
+    try {
+      const reg = readModelRegistry()
+      reg.mirror = this.mirror
+      writeModelRegistry(reg)
+    } catch {
+      // ignore registry write error when cache dir is unavailable
+    }
     return this.getSnapshot()
   }
 
@@ -605,7 +623,7 @@ export class DesktopModelManager {
       const resp = await fetch(url, {
         signal: ac.signal,
         redirect: 'follow',
-        headers: { 'User-Agent': 'OpenEditroom/1.7.0' }
+        headers: { 'User-Agent': 'OpenEditroom/1.8.0' }
       })
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`)
@@ -738,6 +756,7 @@ export class DesktopModelManager {
       const finalBytes = statSync(targetPath).size
 
       const reg = readModelRegistry()
+      reg.mirror = this.mirror
       reg.installed[spec.id] = {
         id: spec.id,
         kind: spec.kind,
@@ -827,6 +846,7 @@ export class DesktopModelManager {
         bytes = statSync(targetPath).size
       }
       const reg = readModelRegistry()
+      reg.mirror = this.mirror
       reg.installed[spec.id] = {
         id: spec.id,
         kind: spec.kind,

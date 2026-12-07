@@ -61,6 +61,16 @@ import {
   type UndoAmendMeta
 } from './types/project'
 import { WebGL2PreviewPresenter, type PreviewRenderBackend } from './utils/webglPreview'
+import {
+  getResolvedShortcuts,
+  loadShortcutOverrides,
+  rebindShortcut,
+  resetAllShortcuts,
+  resetOneShortcut,
+  SHORTCUT_DEFS,
+  type ShortcutActionId
+} from './utils/shortcuts'
+import { mapProviderToMagicEngine, resolveShortcutActionId } from '../../shared/mcpBridgeHelpers'
 
 // Lazy-loaded heavy modals & command bar (split into on-demand async chunks to slash startup JS)
 const CaseLibraryModal = React.lazy(() => import('./components/CaseLibraryModal').then((m) => ({ default: m.CaseLibraryModal })))
@@ -198,6 +208,15 @@ export function App(): React.ReactElement {
   const [timeStyle, setTimeStyle] = useState<TimeDisplayStyle>('timecode')
   const [autoSaveEnabled, setAutoSaveEnabled] = useState(true)
   const [hideMagic, setHideMagic] = useState(false)
+  const [magicEngine, setMagicEngine] = useState<'local' | 'cli' | 'api'>('local')
+  const [magicEffort, setMagicEffort] = useState<'low' | 'medium' | 'high'>(() => {
+    try {
+      const saved = window.localStorage.getItem('openeditroom.magicEffort.v1')
+      return saved === 'low' || saved === 'high' ? saved : 'medium'
+    } catch {
+      return 'medium'
+    }
+  })
   const [showGuides, setShowGuides] = useState(false)
   const [overlayEnabled, setOverlayEnabled] = useState(true)
   const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
@@ -378,6 +397,10 @@ export function App(): React.ReactElement {
     ro.observe(stage)
     return () => ro.disconnect()
   }, [project.width, project.height, fullscreenViewer])
+
+  useEffect(() => {
+    void window.openEditroom?.reportPreviewBackend?.(previewBackend)
+  }, [previewBackend])
 
   useEffect(() => {
     return () => {
@@ -619,7 +642,9 @@ export function App(): React.ReactElement {
   // Multi-tab state, .room file open/save, and 2s atomic auto-save
   const {
     tabs,
+    tabsRef,
     activeTabId,
+    activeTabIdRef,
     projectTitle,
     projectPath,
     projectTitleRef,
@@ -634,6 +659,7 @@ export function App(): React.ReactElement {
     getAllActiveAssetIds,
     switchTab,
     createNewTab,
+    closeTab,
     requestCloseTab,
     closeOtherTabs,
     confirmCloseTab,
@@ -887,6 +913,48 @@ export function App(): React.ReactElement {
         pendingMcpUiRef.current.set('show_guides', patch.show_guides)
         setShowGuides(patch.show_guides)
       }
+      if (patch.time_style === 'timecode' || patch.time_style === 'seconds') {
+        pendingMcpUiRef.current.set('time_style', patch.time_style)
+        setTimeStyle(patch.time_style)
+        void window.openEditroom?.setAppPrefs?.({ timeStyle: patch.time_style })
+      }
+      if (typeof patch.auto_save === 'boolean') {
+        pendingMcpUiRef.current.set('auto_save', patch.auto_save)
+        setAutoSaveEnabled(patch.auto_save)
+        void window.openEditroom?.setAppPrefs?.({ autoSave: patch.auto_save })
+      }
+      if (typeof patch.hide_magic === 'boolean') {
+        pendingMcpUiRef.current.set('hide_magic', patch.hide_magic)
+        setHideMagic(patch.hide_magic)
+        void window.openEditroom?.setAppPrefs?.({ hideMagic: patch.hide_magic })
+      }
+      if (typeof patch.audio_scrub === 'boolean') {
+        pendingMcpUiRef.current.set('audio_scrub', patch.audio_scrub)
+        setAudioScrubOn(patch.audio_scrub)
+      }
+      if (typeof patch.carry_overlays === 'boolean') {
+        pendingMcpUiRef.current.set('carry_overlays', patch.carry_overlays)
+        setCarryOverlays(patch.carry_overlays)
+      }
+      if (typeof patch.fullscreen === 'boolean') {
+        pendingMcpUiRef.current.set('fullscreen', patch.fullscreen)
+        applyFullscreenViewer(patch.fullscreen)
+      }
+      if (patch.magic_engine === 'local' || patch.magic_engine === 'cli' || patch.magic_engine === 'api') {
+        pendingMcpUiRef.current.set('magic_engine', patch.magic_engine)
+        setMagicEngine(patch.magic_engine)
+        window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { engine: patch.magic_engine } }))
+      }
+      if (patch.magic_effort === 'low' || patch.magic_effort === 'medium' || patch.magic_effort === 'high') {
+        pendingMcpUiRef.current.set('magic_effort', patch.magic_effort)
+        setMagicEffort(patch.magic_effort)
+        try {
+          window.localStorage.setItem('openeditroom.magicEffort.v1', patch.magic_effort)
+        } catch {
+          // ignore
+        }
+        window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { effort: patch.magic_effort } }))
+      }
       if (
         patch.modal === 'none' ||
         patch.modal === 'export' ||
@@ -932,7 +1000,17 @@ export function App(): React.ReactElement {
       setFullscreenViewer(flag)
     })
     void window.openEditroom.getMagicConfig?.().then((cfg) => {
-      if (cfg && typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
+      if (!cfg) return
+      if (typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
+      if (!pendingMcpUiRef.current.has('magic_engine')) {
+        setMagicEngine(mapProviderToMagicEngine(cfg.provider))
+      }
+      if (
+        !pendingMcpUiRef.current.has('magic_effort') &&
+        (cfg.effort === 'low' || cfg.effort === 'medium' || cfg.effort === 'high')
+      ) {
+        setMagicEffort(cfg.effort)
+      }
     })
     void window.openEditroom.getAppPrefs?.().then((prefs) => {
       if (!prefs) return
@@ -975,7 +1053,7 @@ export function App(): React.ReactElement {
       offExportQueue?.()
       offFullscreen?.()
     }
-  }, [applyMcpProjectMeta, handleChangeLanguage, handleMagicStageEventRef, markDirty, paintPreviewAt, selectSingleClip, showToast])
+  }, [applyFullscreenViewer, applyMcpProjectMeta, handleChangeLanguage, handleMagicStageEventRef, markDirty, paintPreviewAt, selectSingleClip, showToast])
 
   // Mirror local UI state deltas incrementally back to C++ McpEngine
   useEffect(() => {
@@ -1010,7 +1088,15 @@ export function App(): React.ReactElement {
       selected_clip_id: selectedClipId,
       active_folder: activeFolderId,
       show_hidden_media: showHiddenMedia,
-      show_guides: showGuides
+      show_guides: showGuides,
+      time_style: timeStyle,
+      auto_save: autoSaveEnabled,
+      hide_magic: hideMagic,
+      audio_scrub: audioScrubOn,
+      carry_overlays: carryOverlays,
+      fullscreen: fullscreenViewer,
+      magic_engine: magicEngine,
+      magic_effort: magicEffort
     }
     const prev = prevRenderedUiRef.current
     const delta: Record<string, unknown> = {}
@@ -1046,10 +1132,18 @@ export function App(): React.ReactElement {
     selectedClipId,
     activeFolderId,
     showHiddenMedia,
-    showGuides
+    showGuides,
+    timeStyle,
+    autoSaveEnabled,
+    hideMagic,
+    audioScrubOn,
+    carryOverlays,
+    fullscreenViewer,
+    magicEngine,
+    magicEffort
   ])
 
-  const flushSyncProjectToNative = useCallback(() => {
+  const flushSyncProjectToNative = useCallback(async (): Promise<void> => {
     if (syncThrottleTimerRef.current !== null) {
       window.clearTimeout(syncThrottleTimerRef.current)
       syncThrottleTimerRef.current = null
@@ -1058,10 +1152,255 @@ export function App(): React.ReactElement {
     if (localSyncSeqRef.current === syncedSeqRef.current) return
     syncedSeqRef.current = localSyncSeqRef.current
     const json = JSON.stringify({ version: 1, project: projectRef.current })
-    void window.openEditroom
-      .syncProject(json, projectTitleRef.current, projectPathRef.current)
-      .then(() => paintPreviewAt(playheadRef.current))
+    await window.openEditroom.syncProject(json, projectTitleRef.current, projectPathRef.current)
+    void paintPreviewAt(playheadRef.current)
   }, [paintPreviewAt, projectPathRef, projectTitleRef])
+
+  // Bidirectional Desktop MCP RPC handler for multi-tab management (#68) & 60-shortcut registry (#71)
+  useEffect(() => {
+    const api = window.openEditroom
+    if (!api?.onMcpDesktopRequest || !api.respondMcpDesktopRequest) return
+    const serializeTabs = (): Array<Record<string, unknown>> =>
+      tabsRef.current.map((t, index) => ({
+        id: t.id,
+        index,
+        title: t.title,
+        file_path: t.filePath,
+        dirty: t.dirty,
+        active: t.id === activeTabIdRef.current
+      }))
+
+    const off = api.onMcpDesktopRequest((req) => {
+      const reply = (ok: boolean, data?: Record<string, unknown>, error?: string): void => {
+        void api.respondMcpDesktopRequest?.({ requestId: req.requestId, ok, data, error })
+      }
+      void (async () => {
+        try {
+          if (req.kind === 'manage_tabs') {
+            const args = req.payload || {}
+            const action = typeof args.action === 'string' ? args.action : 'list'
+            const hasExplicitTarget =
+              (args.tab_id !== undefined && args.tab_id !== null && String(args.tab_id).trim() !== '') ||
+              (args.index !== undefined && args.index !== null)
+            const findTabId = (): string | null => {
+              if (typeof args.tab_id === 'string' && args.tab_id.trim()) {
+                const found = tabsRef.current.find((t) => t.id === args.tab_id)
+                return found ? found.id : null
+              }
+              if (typeof args.index === 'number' && Number.isInteger(args.index)) {
+                const found = tabsRef.current[args.index]
+                return found ? found.id : null
+              }
+              return null
+            }
+
+            if (action === 'list') {
+              reply(true, {
+                ok: true,
+                action: 'list',
+                mode: 'desktop',
+                active_tab_id: activeTabIdRef.current,
+                count: tabsRef.current.length,
+                tab_count: tabsRef.current.length,
+                tabs: serializeTabs()
+              })
+              return
+            }
+            if (action === 'new') {
+              const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined
+              createNewTab(title ? { title } : undefined)
+              await flushSyncProjectToNative()
+              reply(true, {
+                ok: true,
+                action: 'new',
+                mode: 'desktop',
+                active_tab_id: activeTabIdRef.current,
+                count: tabsRef.current.length,
+                tab_count: tabsRef.current.length,
+                tabs: serializeTabs()
+              })
+              return
+            }
+            if (action === 'switch') {
+              const tid = findTabId()
+              if (!tid) {
+                reply(false, { ok: false, action: 'switch', error: 'Target tab not found' }, 'Target tab not found')
+                return
+              }
+              switchTab(tid)
+              await flushSyncProjectToNative()
+              reply(true, {
+                ok: true,
+                action: 'switch',
+                mode: 'desktop',
+                active_tab_id: activeTabIdRef.current,
+                count: tabsRef.current.length,
+                tab_count: tabsRef.current.length,
+                tabs: serializeTabs()
+              })
+              return
+            }
+            if (action === 'close') {
+              const resolvedId = findTabId()
+              if (hasExplicitTarget && !resolvedId) {
+                reply(false, { ok: false, action: 'close', error: 'Target tab not found' }, 'Target tab not found')
+                return
+              }
+              const tid = resolvedId ?? activeTabIdRef.current
+              const force = args.force !== false
+              if (force) {
+                closeTab(tid)
+                await flushSyncProjectToNative()
+              } else {
+                requestCloseTab(tid)
+                if (localSyncSeqRef.current !== syncedSeqRef.current) {
+                  await flushSyncProjectToNative()
+                }
+              }
+              reply(true, {
+                ok: true,
+                action: 'close',
+                mode: 'desktop',
+                closed_tab_id: tid,
+                active_tab_id: activeTabIdRef.current,
+                count: tabsRef.current.length,
+                tab_count: tabsRef.current.length,
+                tabs: serializeTabs()
+              })
+              return
+            }
+            if (action === 'close_others') {
+              const resolvedId = findTabId()
+              if (hasExplicitTarget && !resolvedId) {
+                reply(false, { ok: false, action: 'close_others', error: 'Target tab not found' }, 'Target tab not found')
+                return
+              }
+              const keepId = resolvedId ?? activeTabIdRef.current
+              const force = args.force !== false
+              closeOtherTabs(keepId, force)
+              if (localSyncSeqRef.current !== syncedSeqRef.current) {
+                await flushSyncProjectToNative()
+              }
+              reply(true, {
+                ok: true,
+                action: 'close_others',
+                mode: 'desktop',
+                active_tab_id: activeTabIdRef.current,
+                count: tabsRef.current.length,
+                tab_count: tabsRef.current.length,
+                tabs: serializeTabs()
+              })
+              return
+            }
+            reply(false, { ok: false, action, error: `Unsupported manage_tabs action: ${action}` })
+            return
+          }
+
+          if (req.kind === 'manage_shortcuts') {
+            const args = req.payload || {}
+            const action = typeof args.action === 'string' ? args.action : 'list'
+            const validIds = new Set<string>(SHORTCUT_DEFS.map((d) => d.id))
+
+            if (action === 'list') {
+              const resolved = getResolvedShortcuts()
+              const overrides = loadShortcutOverrides()
+              reply(true, {
+                ok: true,
+                action: 'list',
+                mode: 'desktop',
+                count: SHORTCUT_DEFS.length,
+                shortcuts: resolved,
+                overrides
+              })
+              return
+            }
+            if (action === 'set') {
+              const rawActionId = typeof args.action_id === 'string' ? args.action_id.trim() : ''
+              const resolvedId = resolveShortcutActionId(rawActionId, validIds)
+              const combo = typeof args.shortcut === 'string' ? args.shortcut.trim() : ''
+              if (!resolvedId) {
+                reply(false, { ok: false, action: 'set', error: `Unknown shortcut action_id: ${rawActionId}` })
+                return
+              }
+              const res = rebindShortcut(resolvedId as ShortcutActionId, combo)
+              reply(true, {
+                ok: true,
+                action: 'set',
+                mode: 'desktop',
+                action_id: resolvedId,
+                requested_action_id: rawActionId,
+                shortcut: combo,
+                conflict_action_id: res.conflictActionId,
+                reassigned_conflicts: res.conflictActionId ? [res.conflictActionId] : [],
+                shortcuts: getResolvedShortcuts(),
+                overrides: loadShortcutOverrides()
+              })
+              return
+            }
+            if (action === 'reset') {
+              const resetAll = Boolean(args.all) || !args.action_id
+              if (resetAll) {
+                resetAllShortcuts()
+                reply(true, {
+                  ok: true,
+                  action: 'reset',
+                  mode: 'desktop',
+                  all: true,
+                  reset_all: true,
+                  count: SHORTCUT_DEFS.length,
+                  shortcuts: getResolvedShortcuts(),
+                  overrides: loadShortcutOverrides()
+                })
+                return
+              }
+              const rawActionId = typeof args.action_id === 'string' ? args.action_id.trim() : ''
+              const resolvedId = resolveShortcutActionId(rawActionId, validIds)
+              if (!resolvedId) {
+                reply(false, { ok: false, action: 'reset', error: `Unknown shortcut action_id: ${rawActionId}` })
+                return
+              }
+              resetOneShortcut(resolvedId as ShortcutActionId)
+              reply(true, {
+                ok: true,
+                action: 'reset',
+                mode: 'desktop',
+                reset_all: false,
+                action_id: resolvedId,
+                requested_action_id: rawActionId,
+                shortcuts: getResolvedShortcuts(),
+                overrides: loadShortcutOverrides()
+              })
+              return
+            }
+            reply(false, { ok: false, action, error: `Unsupported manage_shortcuts action: ${action}` })
+            return
+          }
+
+          reply(false, { ok: false, error: `Unsupported desktop MCP request: ${String(req.kind)}` })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          reply(false, { ok: false, error: msg }, msg)
+        }
+      })()
+    })
+    return () => off()
+  }, [activeTabIdRef, closeOtherTabs, closeTab, createNewTab, flushSyncProjectToNative, requestCloseTab, switchTab, tabsRef])
+
+  // Sync local MagicBar effort/engine selections back into App UI state for get_workspace_state
+  useEffect(() => {
+    const onMagicUiSync = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ engine?: string; effort?: string; fromLocal?: boolean }>).detail
+      if (!detail?.fromLocal) return
+      if (detail.engine === 'local' || detail.engine === 'cli' || detail.engine === 'api') {
+        setMagicEngine(detail.engine)
+      }
+      if (detail.effort === 'low' || detail.effort === 'medium' || detail.effort === 'high') {
+        setMagicEffort(detail.effort)
+      }
+    }
+    window.addEventListener('openeditroom:magic-config-sync', onMagicUiSync)
+    return () => window.removeEventListener('openeditroom:magic-config-sync', onMagicUiSync)
+  }, [])
 
   // Sync local edits to C++20 engine (throttled 33ms during continuous slider drags; immediate for discrete edits)
   useEffect(() => {
@@ -1074,12 +1413,12 @@ export function App(): React.ReactElement {
       if (syncThrottleTimerRef.current === null) {
         syncThrottleTimerRef.current = window.setTimeout(() => {
           syncThrottleTimerRef.current = null
-          flushSyncProjectToNative()
+          void flushSyncProjectToNative()
         }, LIVE_SYNC_THROTTLE_MS)
       }
       return
     }
-    flushSyncProjectToNative()
+    void flushSyncProjectToNative()
   }, [project, projectTitle, projectPath, paintPreviewAt, flushSyncProjectToNative])
 
   useEffect(() => {
@@ -2717,7 +3056,7 @@ export function App(): React.ReactElement {
             hideMagic={hideMagic}
             swarmEnabled={swarmEnabled}
             mcpPort={mcpStatus?.port || 47920}
-            mcpToolCount={mcpStatus?.toolCount ?? 66}
+            mcpToolCount={mcpStatus?.toolCount ?? 72}
             onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
             onChangeTheme={handleChangeTheme}
             onChangeTimeStyle={handleChangeTimeStyle}

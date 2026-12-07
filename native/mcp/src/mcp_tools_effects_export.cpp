@@ -676,9 +676,53 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
 
     // ---- 33. export_status ----
     if (name == "export_status") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (!action.empty() && action != "status" && action != "list" && action != "cancel" && action != "clear_finished") {
+            throw ToolError("action is status, list, cancel or clear_finished.");
+        }
         const std::string filter_id = args.contains("job_id") && args["job_id"].is_string()
             ? trim_str(args["job_id"].get<std::string>()) : "";
-        const bool do_cancel = args.value("cancel", false);
+        const bool do_cancel = args.value("cancel", false) || (action == "cancel");
+        const bool do_clear = (action == "clear_finished");
+        if (do_cancel || do_clear) not_in_draft();
+
+        auto serialize_job = [](const ExportJobRecord& e) -> nlohmann::json {
+            nlohmann::json item = {
+                {"job_id", e.job_id},
+                {"file", e.output_path},
+                {"status", e.status == "failed" ? ("failed: " + e.error) : e.status},
+                {"raw_status", e.status},
+                {"progress", round3(e.progress)},
+                {"stage", e.stage},
+                {"size", e.size_label}
+            };
+            if (!e.encoder.empty()) item["encoder"] = e.encoder;
+            if (e.loudness_lufs.has_value()) item["loudness_lufs"] = std::round(*e.loudness_lufs * 100.0) / 100.0;
+            if (e.true_peak_dbtp.has_value()) item["true_peak_dbtp"] = std::round(*e.true_peak_dbtp * 100.0) / 100.0;
+            if (!e.note.empty()) item["note"] = e.note;
+            return item;
+        };
+
+        if (do_clear) {
+            size_t cleared_count = 0;
+            nlohmann::json remaining = nlohmann::json::array();
+            {
+                std::lock_guard<std::mutex> elk(exports_mu_);
+                const size_t before = exports_.size();
+                exports_.erase(std::remove_if(exports_.begin(), exports_.end(), [](const ExportJobRecord& e) {
+                    return e.status != "running" && e.status != "waiting";
+                }), exports_.end());
+                cleared_count = before - exports_.size();
+                for (const auto& e : exports_) remaining.push_back(serialize_job(e));
+            }
+            return json_content({
+                {"action", "clear_finished"},
+                {"cleared", cleared_count},
+                {"remaining", remaining.size()},
+                {"exports", remaining},
+                {"jobs", remaining}
+            });
+        }
 
         nlohmann::json items = nlohmann::json::array();
         int cancelled_count = 0;
@@ -692,22 +736,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     e.stage = "Cancelling";
                     ++cancelled_count;
                 }
-                nlohmann::json item = {
-                    {"job_id", e.job_id},
-                    {"file", e.output_path},
-                    {"status", e.status == "failed" ? ("failed: " + e.error) : e.status},
-                    {"progress", round3(e.progress)},
-                    {"stage", e.stage},
-                    {"size", e.size_label}
-                };
-                if (!e.encoder.empty()) item["encoder"] = e.encoder;
-                if (e.loudness_lufs.has_value()) item["loudness_lufs"] = std::round(*e.loudness_lufs * 100.0) / 100.0;
-                if (e.true_peak_dbtp.has_value()) item["true_peak_dbtp"] = std::round(*e.true_peak_dbtp * 100.0) / 100.0;
-                if (!e.note.empty()) item["note"] = e.note;
-                items.push_back(std::move(item));
+                items.push_back(serialize_job(e));
             }
         }
-        nlohmann::json out = {{"exports", items}};
+        nlohmann::json out = {
+            {"action", action.empty() ? (do_cancel ? "cancel" : "status") : action},
+            {"count", items.size()},
+            {"exports", items},
+            {"jobs", items}
+        };
         if (do_cancel) out["cancelled_count"] = cancelled_count;
         if (items.empty()) out["note"] = "Nothing exporting, and nothing finished recently.";
         return json_content(out);
