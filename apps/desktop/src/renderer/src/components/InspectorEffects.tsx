@@ -1,8 +1,10 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
+  clampTransformOffsets,
+  clipSourceLength,
   normalizeMoveMode,
   type AxisMove,
   type ChromaKey,
@@ -66,9 +68,11 @@ interface InspectorEffectsProps {
   grade: ColorGrade
   language: AppLanguage
   scopeMode: ScopeMode
+  playheadRef?: React.MutableRefObject<number>
   onScopeModeChange: (mode: ScopeMode) => void
   onUpdateGrade: (patch: Partial<ColorGrade>) => void
   onUpdateClipLive: (patch: Partial<Clip>) => void
+  onRetimeClips?: (patch: { speed?: number; ramp?: SpeedRamp | undefined; preservePitch?: boolean }, live?: boolean) => void
   onCommit: () => void
 }
 
@@ -77,9 +81,11 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   grade,
   language,
   scopeMode,
+  playheadRef,
   onScopeModeChange,
   onUpdateGrade,
   onUpdateClipLive,
+  onRetimeClips,
   onCommit
 }) => {
   const tr = getTranslations(language)
@@ -151,8 +157,41 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   }
 
   const updateTransform = (patch: Partial<ClipTransform>): void => {
-    onUpdateClipLive({ transform: { ...tf, ...patch } })
+    onUpdateClipLive({ transform: clampTransformOffsets({ ...tf, ...patch }, Boolean(mask.on)) })
   }
+
+  const applyRetime = (
+    patch: { speed?: number; ramp?: SpeedRamp | undefined; preservePitch?: boolean },
+    live = true
+  ): void => {
+    if (onRetimeClips) {
+      onRetimeClips(patch, live)
+    } else {
+      onUpdateClipLive(patch)
+      if (!live) onCommit()
+    }
+  }
+
+  const hasActiveCurve = Boolean(tf.zoom || tf.xMove || tf.yMove || clip.ramp)
+  const [playheadSec, setPlayheadSec] = useState<number>(() => playheadRef?.current ?? 0)
+  useEffect(() => {
+    if (!hasActiveCurve || !playheadRef) return
+    let last = playheadRef.current
+    setPlayheadSec(last)
+    const timer = window.setInterval(() => {
+      const cur = playheadRef.current
+      if (Math.abs(cur - last) > 1e-3) {
+        last = cur
+        setPlayheadSec(cur)
+      }
+    }, 66)
+    return () => window.clearInterval(timer)
+  }, [hasActiveCurve, playheadRef])
+
+  const clipPlayheadNorm: number | null =
+    playheadSec >= clip.start && playheadSec <= clip.start + clip.duration
+      ? (playheadSec - clip.start) / Math.max(0.05, clip.duration)
+      : null
 
   const handlePickCube = async (): Promise<void> => {
     const path = await window.openEditroom?.openCubeDialog()
@@ -162,25 +201,40 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
     }
   }
 
-  // ZoomMove 76pt curve handles
+  // ZoomMove 76pt curve handles (vertical axis maps 0.5x .. 4.0x)
+  const zoomToNorm = (sc: number): number => Math.max(0, Math.min(1, (sc - 0.5) / 3.5))
+  const normToZoom = (ny: number): number => Math.round((0.5 + Math.max(0, Math.min(1, ny)) * 3.5) * 50) / 50
   const zoom = tf.zoom
+  const zoomFromVal = zoom?.from ?? 1.0
+  const zoomScaleVal = tf.scale || 1.0
   const zoomHandles: CurveHandle[] = zoom
     ? [
-        { id: 'p1', x: zoom.p1 / Math.max(0.05, clip.duration), y: zoom.mode === 'out' ? 0.85 : 0.15 },
-        { id: 'p2', x: zoom.p2 / Math.max(0.05, clip.duration), y: 0.85 },
-        { id: 'p3', x: zoom.p3 / Math.max(0.05, clip.duration), y: 0.85 },
-        { id: 'p4', x: zoom.p4 / Math.max(0.05, clip.duration), y: zoom.mode === 'in' ? 0.85 : 0.15 }
+        {
+          id: 'p1',
+          x: zoom.p1 / Math.max(0.05, clip.duration),
+          y: normalizeMoveMode(zoom.mode) === 'out' ? zoomToNorm(zoomScaleVal) : zoomToNorm(zoomFromVal)
+        },
+        { id: 'p2', x: zoom.p2 / Math.max(0.05, clip.duration), y: zoomToNorm(zoomScaleVal) },
+        { id: 'p3', x: zoom.p3 / Math.max(0.05, clip.duration), y: zoomToNorm(zoomScaleVal) },
+        {
+          id: 'p4',
+          x: zoom.p4 / Math.max(0.05, clip.duration),
+          y: normalizeMoveMode(zoom.mode) === 'in' ? zoomToNorm(zoomScaleVal) : zoomToNorm(zoomFromVal)
+        }
       ]
     : []
 
-  const buildAxisHandles = (axis: AxisMove | undefined): CurveHandle[] => {
+  const axisToNorm = (v: number): number => Math.max(0, Math.min(1, (v + 1) * 0.5))
+  const normToAxis = (ny: number): number => Math.round((Math.max(0, Math.min(1, ny)) * 2 - 1) * 100) / 100
+  const buildAxisHandles = (axis: AxisMove | undefined, targetVal: number): CurveHandle[] => {
     if (!axis) return []
     const dur = Math.max(0.05, clip.duration)
+    const mode = normalizeMoveMode(axis.mode)
     return [
-      { id: 'p1', x: axis.p1 / dur, y: axis.mode === 'out' ? 0.85 : 0.15 },
-      { id: 'p2', x: axis.p2 / dur, y: 0.85 },
-      { id: 'p3', x: axis.p3 / dur, y: 0.85 },
-      { id: 'p4', x: axis.p4 / dur, y: axis.mode === 'in' ? 0.85 : 0.15 }
+      { id: 'p1', x: axis.p1 / dur, y: mode === 'out' ? axisToNorm(targetVal) : axisToNorm(axis.from) },
+      { id: 'p2', x: axis.p2 / dur, y: axisToNorm(targetVal) },
+      { id: 'p3', x: axis.p3 / dur, y: axisToNorm(targetVal) },
+      { id: 'p4', x: axis.p4 / dur, y: mode === 'in' ? axisToNorm(targetVal) : axisToNorm(axis.from) }
     ]
   }
 
@@ -262,18 +316,34 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             </div>
             <CurveEditor
               height={76}
-              handles={buildAxisHandles(axis)}
+              handles={buildAxisHandles(axis, targetVal)}
               smooth={axis.smooth}
-              baselineY={0.15}
-              yLabels={[targetVal.toFixed(2), axis.from.toFixed(2)]}
-              onChange={(id, nx) => {
+              baselineY={0.5}
+              yLabels={['+1.00', '−1.00']}
+              playheadNorm={clipPlayheadNorm}
+              onChange={(id, nx, ny) => {
                 const t = nx * clip.duration
+                const val = normToAxis(ny)
+                const mode = normalizeMoveMode(axis.mode)
                 const next = { ...axis }
-                if (id === 'p1') next.p1 = Math.min(t, next.p2)
-                else if (id === 'p2') next.p2 = Math.max(next.p1, Math.min(t, next.p3))
-                else if (id === 'p3') next.p3 = Math.max(next.p2, Math.min(t, next.p4))
-                else if (id === 'p4') next.p4 = Math.max(next.p3, t)
-                updateTransform({ [axisKey]: next })
+                const targetProp = axisKey === 'xMove' ? 'x' : 'y'
+                const patch: Partial<ClipTransform> = {}
+                if (id === 'p1') {
+                  next.p1 = Math.min(t, next.p2)
+                  if (mode === 'out') patch[targetProp] = val
+                  else next.from = val
+                } else if (id === 'p2') {
+                  next.p2 = Math.max(next.p1, Math.min(t, next.p3))
+                  patch[targetProp] = val
+                } else if (id === 'p3') {
+                  next.p3 = Math.max(next.p2, Math.min(t, next.p4))
+                  patch[targetProp] = val
+                } else if (id === 'p4') {
+                  next.p4 = Math.max(next.p3, t)
+                  if (mode === 'in') patch[targetProp] = val
+                  else next.from = val
+                }
+                updateTransform({ ...patch, [axisKey]: next })
               }}
               onCommit={onCommit}
             />
@@ -283,11 +353,11 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
     )
   }
 
-  // SpeedRamp 76pt curve handles (normalized against 0.25x .. 4.0x)
+  // SpeedRamp 76pt curve handles (normalized against 0.25x .. 4.0x; exact integral source span)
   const ramp = clip.ramp
   const speedToNorm = (sp: number): number => Math.max(0, Math.min(1, (sp - 0.25) / 3.75))
   const normToSpeed = (ny: number): number => Math.round((0.25 + ny * 3.75) * 20) / 20
-  const rampSpan = Math.max(0.1, clip.duration * Math.max(0.1, clip.speed))
+  const rampSpan = Math.max(0.1, clipSourceLength(clip))
   const rampHandles: CurveHandle[] = ramp
     ? [
         { id: 'inFrom', x: Math.min(1, Math.max(0, (ramp.inFrom - clip.sourceStart) / rampSpan)), y: speedToNorm(ramp.startSpeed) },
@@ -1122,16 +1192,31 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                   height={76}
                   handles={zoomHandles}
                   smooth={zoom.smooth}
-                  baselineY={0.15}
-                  yLabels={[`${tf.scale.toFixed(2)}×`, `${(zoom.from ?? 1).toFixed(2)}×`]}
-                  onChange={(id, nx) => {
+                  baselineY={zoomToNorm(1.0)}
+                  yLabels={['4.0×', '0.5×']}
+                  playheadNorm={clipPlayheadNorm}
+                  onChange={(id, nx, ny) => {
                     const t = nx * clip.duration
+                    const scVal = normToZoom(ny)
+                    const mode = normalizeMoveMode(zoom.mode)
                     const next = { ...zoom }
-                    if (id === 'p1') next.p1 = Math.min(t, next.p2)
-                    else if (id === 'p2') next.p2 = Math.max(next.p1, Math.min(t, next.p3))
-                    else if (id === 'p3') next.p3 = Math.max(next.p2, Math.min(t, next.p4))
-                    else if (id === 'p4') next.p4 = Math.max(next.p3, t)
-                    updateTransform({ zoom: next })
+                    let nextScale: number | undefined
+                    if (id === 'p1') {
+                      next.p1 = Math.min(t, next.p2)
+                      if (mode === 'out') nextScale = scVal
+                      else next.from = Math.max(0.5, Math.min(2.5, scVal))
+                    } else if (id === 'p2') {
+                      next.p2 = Math.max(next.p1, Math.min(t, next.p3))
+                      nextScale = scVal
+                    } else if (id === 'p3') {
+                      next.p3 = Math.max(next.p2, Math.min(t, next.p4))
+                      nextScale = scVal
+                    } else if (id === 'p4') {
+                      next.p4 = Math.max(next.p3, t)
+                      if (mode === 'in') nextScale = scVal
+                      else next.from = Math.max(0.5, Math.min(2.5, scVal))
+                    }
+                    updateTransform(nextScale !== undefined ? { scale: nextScale, zoom: next } : { zoom: next })
                   }}
                   onCommit={onCommit}
                 />
@@ -1156,8 +1241,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
           language={language}
           modified={speedModified}
           onResetSection={() => {
-            onUpdateClipLive({ speed: 1, ramp: undefined, preservePitch: true })
-            onCommit()
+            applyRetime({ speed: 1, ramp: undefined, preservePitch: true }, false)
           }}
           headerRight={
             <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
@@ -1175,11 +1259,10 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                       startSpeed: 1.0,
                       endSpeed: 1.0
                     }
-                    onUpdateClipLive({ ramp: sr })
+                    applyRetime({ ramp: sr }, false)
                   } else {
-                    onUpdateClipLive({ ramp: undefined })
+                    applyRetime({ ramp: undefined }, false)
                   }
-                  onCommit()
                 }}
               />
               {ex.lblRamp}
@@ -1194,7 +1277,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               max={1}
               step={0.005}
               value={speedToLogSlider(clip.speed)}
-              onChange={(e) => onUpdateClipLive({ speed: logSliderToSpeed(Number(e.target.value)) })}
+              onChange={(e) => applyRetime({ speed: logSliderToSpeed(Number(e.target.value)) }, true)}
               onMouseUp={onCommit}
             />
             <ParamValueInput
@@ -1213,7 +1296,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 const n = Number(s.replace(/%$/, ''))
                 return Number.isFinite(n) ? n : null
               }}
-              onChange={(pct) => onUpdateClipLive({ speed: Math.max(SPEED_MIN, Math.min(SPEED_MAX, pct / 100)) })}
+              onChange={(pct) => applyRetime({ speed: Math.max(SPEED_MIN, Math.min(SPEED_MAX, pct / 100)) }, true)}
               onCommit={onCommit}
             />
           </div>
@@ -1223,8 +1306,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 type="checkbox"
                 checked={clip.preservePitch !== false}
                 onChange={(e) => {
-                  onUpdateClipLive({ preservePitch: e.target.checked })
-                  onCommit()
+                  applyRetime({ preservePitch: e.target.checked }, false)
                 }}
               />
               <span>{ex.lblPreservePitch}</span>
@@ -1237,6 +1319,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               smooth
               baselineY={speedToNorm(1.0)}
               yLabels={['4.0×', '0.25×']}
+              playheadNorm={clipPlayheadNorm}
               onChange={(id, nx, ny) => {
                 const srcT = clip.sourceStart + nx * rampSpan
                 const sp = normToSpeed(ny)
@@ -1246,17 +1329,17 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                   next.startSpeed = sp
                 } else if (id === 'inTo') {
                   next.inTo = Math.max(next.inFrom, Math.min(srcT, next.outFrom))
-                  onUpdateClipLive({ speed: sp, ramp: next })
+                  applyRetime({ speed: sp, ramp: next }, true)
                   return
                 } else if (id === 'outFrom') {
                   next.outFrom = Math.max(next.inTo, Math.min(srcT, next.outTo))
-                  onUpdateClipLive({ speed: sp, ramp: next })
+                  applyRetime({ speed: sp, ramp: next }, true)
                   return
                 } else if (id === 'outTo') {
                   next.outTo = Math.max(next.outFrom, srcT)
                   next.endSpeed = sp
                 }
-                onUpdateClipLive({ ramp: next })
+                applyRetime({ ramp: next }, true)
               }}
               onCommit={onCommit}
             />

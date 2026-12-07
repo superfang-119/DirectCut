@@ -124,8 +124,29 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     if (cv.is_null()) q.captions->style.highlight_color.reset();
                     else if (auto c = parse_cap_color(cv)) q.captions->style.highlight_color = *c;
                 }
-                if (auto ow = opt_num(args, "outline")) {
-                    q.captions->style.outline = std::clamp(*ow, 0.0, 40.0);
+                if (auto ow = opt_num(args, "outline_width")) {
+                    const double w = std::clamp(*ow, 0.0, 40.0);
+                    q.captions->style.outline_width = w;
+                    if (!args.contains("outline")) q.captions->style.outline = (w > 0.05);
+                } else if (auto ow2 = opt_num(args, "outlineWidth")) {
+                    const double w = std::clamp(*ow2, 0.0, 40.0);
+                    q.captions->style.outline_width = w;
+                    if (!args.contains("outline")) q.captions->style.outline = (w > 0.05);
+                }
+                if (args.contains("outline")) {
+                    if (args["outline"].is_boolean()) {
+                        const bool on = args["outline"].get<bool>();
+                        q.captions->style.outline = on;
+                        if (!on) {
+                            q.captions->style.outline_width = 0.0;
+                        } else if (!q.captions->style.outline_width.has_value() || *q.captions->style.outline_width <= 0.05) {
+                            q.captions->style.outline_width = 5.0;
+                        }
+                    } else if (args["outline"].is_number()) {
+                        const double w = std::clamp(args["outline"].get<double>(), 0.0, 40.0);
+                        q.captions->style.outline = (w > 0.05);
+                        q.captions->style.outline_width = w;
+                    }
                 }
                 if (args.contains("outline_color") || args.contains("outlineColor")) {
                     const auto& cv = args.contains("outline_color") ? args["outline_color"] : args["outlineColor"];
@@ -195,15 +216,24 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         for (const auto& ov : cur.captions->overrides) {
             ovs.push_back({{"at", round3(ov.time)}, {"text", ov.text}});
         }
-        return json_content({{"captions", {
+        nlohmann::json cap_resp = {
             {"hidden", cur.captions->hidden},
             {"size", cur.captions->style.size},
             {"position", cur.captions->style.y},
             {"highlight", cur.captions->style.highlight},
+            {"outline", cur.captions->style.outline},
+            {"outline_width", cur.captions->style.outline ? round3(cur.captions->style.outline_width.value_or(5.0)) : 0.0},
             {"clip_ids", cids},
             {"overrides", ovs},
             {"fixes", fixes_j}
-        }}, {"fixes", fixes_j}});
+        };
+        auto rgba_resp = [](const RGBA& c) {
+            return nlohmann::json{{"r", round3(c.r)}, {"g", round3(c.g)}, {"b", round3(c.b)}, {"a", round3(c.a)}};
+        };
+        if (cur.captions->style.text_color.has_value())      cap_resp["text_color"] = rgba_resp(*cur.captions->style.text_color);
+        if (cur.captions->style.highlight_color.has_value()) cap_resp["highlight_color"] = rgba_resp(*cur.captions->style.highlight_color);
+        if (cur.captions->style.outline_color.has_value())   cap_resp["outline_color"] = rgba_resp(*cur.captions->style.outline_color);
+        return json_content({{"captions", cap_resp}, {"fixes", fixes_j}});
     }
 
     // ---- 22. set_grade ----
@@ -414,7 +444,19 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         }
         opts.quality = quality_str;
 
-        opts.include_audio = args.value("include_audio", true);
+        bool inc_audio = true;
+        if (args.contains("include_audio") && args["include_audio"].is_boolean()) {
+            inc_audio = args["include_audio"].get<bool>();
+        } else if (args.contains("includeAudio") && args["includeAudio"].is_boolean()) {
+            inc_audio = args["includeAudio"].get<bool>();
+        }
+        if (args.contains("no_audio") && args["no_audio"].is_boolean() && args["no_audio"].get<bool>()) {
+            inc_audio = false;
+        }
+        if (args.contains("noAudio") && args["noAudio"].is_boolean() && args["noAudio"].get<bool>()) {
+            inc_audio = false;
+        }
+        opts.include_audio = inc_audio;
         opts.upscale_fsr1 = args.value("upscale_fsr1", true);
         opts.range_only = args.value("range_only", false);
         if (auto lu = opt_num(args, "loudness")) {
@@ -534,37 +576,87 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             });
         }
 
-        const auto res = export_project(p, gpu_, opts);
-        ExportJobRecord rec;
-        rec.job_id = job_id;
-        rec.output_path = opts.output_path;
-        rec.size_label = size_label;
-        rec.status = res.cancelled ? "cancelled" : (res.ok ? "done" : "failed");
-        rec.stage = res.cancelled ? "Cancelled" : (res.ok ? "Done" : "Failed");
-        rec.encoder = res.video_encoder_used;
-        rec.error = res.error;
-        rec.progress = res.ok ? 1.0 : 0.0;
-        rec.target_lufs = opts.target_lufs;
-        rec.loudness_lufs = res.measured_lufs;
-        rec.true_peak_dbtp = res.true_peak_dbtp;
-        rec.note = build_loudness_note(opts.target_lufs, res.measured_lufs);
+        // Synchronous wait:true path: snapshot project, register running job, and release mu_ while exporting
+        // so concurrent read-only MCP calls (e.g. export_status / get_workspace_state / get_project) never stall.
+        auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        {
+            ExportJobRecord running_rec;
+            running_rec.job_id = job_id;
+            running_rec.output_path = opts.output_path;
+            running_rec.size_label = size_label;
+            running_rec.status = "running";
+            running_rec.stage = "Exporting";
+            running_rec.progress = 0.0;
+            running_rec.target_lufs = opts.target_lufs;
+            running_rec.cancel_flag = cancel_flag;
+            std::lock_guard<std::mutex> elk(exports_mu_);
+            exports_.push_back(running_rec);
+        }
+        Project proj_snapshot = p;
+        opts.cancel_flag = cancel_flag.get();
+        opts.on_progress = [this, job_id](double prog, const std::string& stage) {
+            std::lock_guard<std::mutex> elk(exports_mu_);
+            for (auto& e : exports_) {
+                if (e.job_id == job_id) {
+                    e.progress = std::clamp(prog, 0.0, 1.0);
+                    e.stage = stage;
+                    break;
+                }
+            }
+        };
+
+        ExportResult res;
+        {
+            std::unique_lock<std::mutex>* held_lock = active_mu_lock_;
+            struct MuUnlockScope {
+                std::unique_lock<std::mutex>*& slot;
+                std::unique_lock<std::mutex>* ulk;
+                MuUnlockScope(std::unique_lock<std::mutex>*& s, std::unique_lock<std::mutex>* u) : slot(s), ulk(u) {
+                    if (ulk && ulk->owns_lock()) {
+                        slot = nullptr;
+                        ulk->unlock();
+                    }
+                }
+                ~MuUnlockScope() {
+                    if (ulk) {
+                        ulk->lock();
+                        slot = ulk;
+                    }
+                }
+            } unlock_scope(active_mu_lock_, held_lock);
+            res = export_project(proj_snapshot, gpu_, opts);
+        }
+
+        const std::string note_str = build_loudness_note(opts.target_lufs, res.measured_lufs);
         {
             std::lock_guard<std::mutex> elk(exports_mu_);
-            exports_.push_back(rec);
+            for (auto& e : exports_) {
+                if (e.job_id == job_id) {
+                    e.status = res.cancelled ? "cancelled" : (res.ok ? "done" : "failed");
+                    e.stage = res.cancelled ? "Cancelled" : (res.ok ? "Done" : "Failed");
+                    e.encoder = res.video_encoder_used;
+                    e.error = res.error;
+                    e.progress = res.ok ? 1.0 : e.progress;
+                    e.loudness_lufs = res.measured_lufs;
+                    e.true_peak_dbtp = res.true_peak_dbtp;
+                    e.note = note_str;
+                    break;
+                }
+            }
         }
 
         if (!res.ok) throw ToolError("The export failed: " + res.error);
         nlohmann::json out = {
-            {"job_id", rec.job_id},
-            {"file", rec.output_path},
-            {"size", rec.size_label},
+            {"job_id", job_id},
+            {"file", opts.output_path},
+            {"size", size_label},
             {"quality", opts.quality},
             {"status", "done"},
             {"encoder", res.video_encoder_used}
         };
         if (res.measured_lufs.has_value()) out["loudness_lufs"] = std::round(*res.measured_lufs * 100.0) / 100.0;
         if (res.true_peak_dbtp.has_value()) out["true_peak_dbtp"] = std::round(*res.true_peak_dbtp * 100.0) / 100.0;
-        if (!rec.note.empty()) out["note"] = rec.note;
+        if (!note_str.empty()) out["note"] = note_str;
         return json_content(out);
     }
 
@@ -714,9 +806,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 const auto& hj = args["hue_saturation"];
                 if (is_remove(hj)) cm->hue_saturation.reset();
                 else if (hj.is_object()) {
+                    const std::string rng = to_lower(hj.value("range", "master"));
+                    static const std::set<std::string> kValidHueRanges = {
+                        "master", "reds", "yellows", "greens", "cyans", "blues", "magentas"
+                    };
+                    if (kValidHueRanges.count(rng) == 0) {
+                        throw ToolError("hue_saturation range must be master, reds, yellows, greens, cyans, blues or magentas.");
+                    }
                     HueSaturation hs = cm->hue_saturation.value_or(HueSaturation{});
                     hs.on = hj.value("on", true);
-                    const std::string rng = to_lower(hj.value("range", "master"));
                     HueSatShift sh = hs.shifts[rng];
                     if (auto v = opt_num(hj, "hue")) sh.hue = std::clamp(*v, -180.0, 180.0);
                     if (auto v = opt_num(hj, "saturation")) sh.saturation = std::clamp(*v, -100.0, 100.0);
@@ -764,6 +862,11 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 const double st = opt_num(args, "zoom_start").value_or(z == "out" ? std::max(0.0, c.duration - span) : 0.0);
                 if (z == "in") { zm.p1 = st; zm.p2 = std::min(c.duration, st + span); zm.p3 = c.duration; zm.p4 = c.duration; }
                 else if (z == "out") { zm.p1 = 0.0; zm.p2 = 0.0; zm.p3 = st; zm.p4 = std::min(c.duration, st + span); }
+                else if (auto ze = opt_num(args, "zoom_end"); ze.has_value() && *ze > st + 0.05) {
+                    const double en = std::min(c.duration, *ze);
+                    const double ramp = std::clamp((en - st) * 0.25, 0.05, std::min(1.0, (en - st) * 0.45));
+                    zm.p1 = st; zm.p2 = st + ramp; zm.p3 = std::max(zm.p2, en - ramp); zm.p4 = en;
+                }
                 else { zm.p1 = st; zm.p2 = std::min(c.duration, st + span); zm.p3 = std::max(zm.p2, c.duration - span); zm.p4 = c.duration; }
                 zm.smooth = args.value("zoom_smooth", true);
                 if (auto zf = opt_num(args, "zoom_from")) zm.from = std::clamp(*zf, 0.05, 10.0);
@@ -805,6 +908,10 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         };
         apply_axis_move("x_move", "x_from", "from_focus_x", "x_seconds", "x_start", "x_smooth", tf.x_move);
         apply_axis_move("y_move", "y_from", "from_focus_y", "y_seconds", "y_start", "y_smooth", tf.y_move);
+        tf.fit(c.duration);
+        if (!c.mask.has_value() || !c.mask->on) {
+            tf.clamp_offsets();
+        }
 
         mutate([&](Project& q) {
             if (auto* cm = q.find_clip_mut(cid)) {

@@ -51,9 +51,54 @@ function claudeCodeConfigPath(): string {
   return join(homedir(), '.claude.json')
 }
 
+function agentConnectPrefsPath(): string {
+  return join(app.getPath('userData'), 'agent-connect.json')
+}
+
+export function isClaudeAppDisconnected(): boolean {
+  try {
+    const p = agentConnectPrefsPath()
+    if (!existsSync(p)) return false
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as { claudeAppOff?: boolean }
+    return Boolean(parsed.claudeAppOff)
+  } catch {
+    return false
+  }
+}
+
+export function setClaudeAppDisconnected(off: boolean): void {
+  try {
+    const p = agentConnectPrefsPath()
+    mkdirSync(dirname(p), { recursive: true })
+    const cur = existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>) : {}
+    cur.claudeAppOff = Boolean(off)
+    writeFileSync(p, JSON.stringify(cur, null, 2) + '\n', 'utf8')
+  } catch {
+    // ignore preference persistence errors
+  }
+}
+
 export function locateDesktopExe(): string {
   if (app.isPackaged) return process.execPath
+  // In development mode, prefer an existing packaged executable if present, otherwise return Electron binary.
+  const packagedName = process.platform === 'win32' ? 'OpenEditroom.exe' : 'OpenEditroom'
+  const devDistCandidates = [
+    resolve(app.getAppPath(), 'dist', 'win-unpacked', packagedName),
+    resolve(app.getAppPath(), 'release', 'win-unpacked', packagedName)
+  ]
+  for (const cand of devDistCandidates) {
+    if (existsSync(cand)) return cand
+  }
   return process.execPath
+}
+
+function buildBridgeLaunchArgs(from: 'codex' | 'claude-app'): string[] {
+  const desktopExe = locateDesktopExe()
+  if (app.isPackaged || desktopExe !== process.execPath) {
+    return ['--mcp', '--from', from, '--launch', desktopExe]
+  }
+  // Unpackaged Electron dev mode: avoid launching bare Electron shell without app entry.
+  return ['--mcp', '--from', from]
 }
 
 export async function resolveCliExecutable(cmd: 'claude' | 'codex'): Promise<string | null> {
@@ -99,6 +144,7 @@ function isCodexConnected(): boolean {
 }
 
 function isClaudeDesktopConnected(): boolean {
+  if (isClaudeAppDisconnected()) return false
   const path = claudeDesktopConfigPath()
   if (!existsSync(path)) return false
   try {
@@ -190,7 +236,7 @@ export async function connectAgentClient(
 
     if (id === 'codex') {
       const cfgPath = codexConfigPath()
-      const desktopExe = locateDesktopExe()
+      const bridgeArgs = buildBridgeLaunchArgs('codex')
       mkdirSync(dirname(cfgPath), { recursive: true })
       const backupPath = join(dirname(cfgPath), 'config.toml.before-editroom')
       if (existsSync(cfgPath) && !existsSync(backupPath)) {
@@ -202,10 +248,11 @@ export async function connectAgentClient(
       }
       const cur = existsSync(cfgPath) ? readFileSync(cfgPath, 'utf8') : ''
       const stripped = cur.replace(/\n?\[mcp_servers\.openeditroom\][\s\S]*?(?=\n\[|$)/gi, '').trimEnd()
+      const argsToml = bridgeArgs.map((a) => `"${tomlEscape(a)}"`).join(', ')
       const block = [
         '[mcp_servers.openeditroom]',
         `command = "${tomlEscape(cliPath)}"`,
-        `args = ["--mcp", "--from", "codex", "--launch", "${tomlEscape(desktopExe)}"]`,
+        `args = [${argsToml}]`,
         'tool_timeout_sec = 300',
         'startup_timeout_sec = 30'
       ].join('\n')
@@ -215,14 +262,15 @@ export async function connectAgentClient(
     }
 
     if (id === 'claudeDesktop') {
+      setClaudeAppDisconnected(false)
       const cfgPath = claudeDesktopConfigPath()
-      const desktopExe = locateDesktopExe()
+      const bridgeArgs = buildBridgeLaunchArgs('claude-app')
       mkdirSync(dirname(cfgPath), { recursive: true })
       const data = existsSync(cfgPath) ? (JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>) : {}
       const servers = ((data.mcpServers as Record<string, unknown>) || {})
       servers.openeditroom = {
         command: cliPath,
-        args: ['--mcp', '--from', 'claude-app', '--launch', desktopExe]
+        args: bridgeArgs
       }
       data.mcpServers = servers
       writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
@@ -238,15 +286,40 @@ export async function connectAgentClient(
 export async function disconnectAgentClient(id: AgentClientId): Promise<{ ok: boolean; message: string }> {
   try {
     if (id === 'claudeCode') {
-      const cfgPath = claudeCodeConfigPath()
-      if (existsSync(cfgPath)) {
-        const data = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers?: Record<string, unknown> }
-        if (data.mcpServers) {
-          delete data.mcpServers.openeditroom
-          writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
+      let removedViaCli = false
+      const claudeBin = await resolveCliExecutable('claude')
+      if (claudeBin) {
+        try {
+          if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(claudeBin)) {
+            await execFileAsync('cmd.exe', ['/d', '/s', '/c', claudeBin, 'mcp', 'remove', '--scope', 'user', 'openeditroom'], {
+              timeout: 10000
+            })
+          } else {
+            await execFileAsync(claudeBin, ['mcp', 'remove', '--scope', 'user', 'openeditroom'], {
+              timeout: 10000
+            })
+          }
+          removedViaCli = true
+        } catch {
+          // Fall back to cleaning ~/.claude.json directly
         }
       }
-      return { ok: true, message: 'Disconnected Claude Code.' }
+      const cfgPath = claudeCodeConfigPath()
+      if (existsSync(cfgPath)) {
+        try {
+          const data = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers?: Record<string, unknown> }
+          if (data.mcpServers && 'openeditroom' in data.mcpServers) {
+            delete data.mcpServers.openeditroom
+            writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
+          }
+        } catch {
+          // ignore json cleanup error if CLI already succeeded
+        }
+      }
+      return {
+        ok: true,
+        message: removedViaCli ? 'Disconnected via `claude mcp remove`.' : 'Disconnected Claude Code.'
+      }
     }
 
     if (id === 'codex') {
@@ -260,6 +333,7 @@ export async function disconnectAgentClient(id: AgentClientId): Promise<{ ok: bo
     }
 
     if (id === 'claudeDesktop') {
+      setClaudeAppDisconnected(true)
       const cfgPath = claudeDesktopConfigPath()
       if (existsSync(cfgPath)) {
         const data = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers?: Record<string, unknown> }

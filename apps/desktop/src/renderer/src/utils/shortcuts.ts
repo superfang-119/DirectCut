@@ -18,6 +18,7 @@ export type ShortcutActionId =
   | 'goHome'
   | 'goEnd'
   | 'toggleFullscreen'
+  | 'audioScrubbing'
   | 'toolSelect'
   | 'toolBlade'
   | 'split'
@@ -29,9 +30,18 @@ export type ShortcutActionId =
   | 'duplicateClips'
   | 'copyAttrs'
   | 'pasteAttrs'
+  | 'copyGrade'
+  | 'pasteGrade'
+  | 'addDissolve'
+  | 'detachAudio'
+  | 'freezeFrame'
+  | 'reverse'
+  | 'addText'
   | 'toggleMute'
   | 'deleteClips'
   | 'rippleDeleteClips'
+  | 'zoomIn'
+  | 'zoomOut'
   | 'zoomFit'
   | 'toggleSnap'
   | 'toggleSticky'
@@ -78,6 +88,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'goHome', group: 'playback', defaultCombo: 'Home' },
   { id: 'goEnd', group: 'playback', defaultCombo: 'End' },
   { id: 'toggleFullscreen', group: 'playback', defaultCombo: 'F' },
+  { id: 'audioScrubbing', group: 'playback', defaultCombo: 'Shift+S' },
 
   // Timeline
   { id: 'toolSelect', group: 'timeline', defaultCombo: 'V' },
@@ -91,9 +102,18 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'duplicateClips', group: 'timeline', defaultCombo: 'Mod+D' },
   { id: 'copyAttrs', group: 'timeline', defaultCombo: 'Mod+Shift+C' },
   { id: 'pasteAttrs', group: 'timeline', defaultCombo: 'Mod+Shift+V' },
+  { id: 'copyGrade', group: 'timeline', defaultCombo: 'Alt+C' },
+  { id: 'pasteGrade', group: 'timeline', defaultCombo: 'Alt+V' },
+  { id: 'addDissolve', group: 'timeline', defaultCombo: 'Mod+T' },
+  { id: 'detachAudio', group: 'timeline', defaultCombo: 'Mod+Alt+L' },
+  { id: 'freezeFrame', group: 'timeline', defaultCombo: 'Shift+H' },
+  { id: 'reverse', group: 'timeline', defaultCombo: 'Shift+R' },
+  { id: 'addText', group: 'timeline', defaultCombo: 'T' },
   { id: 'toggleMute', group: 'timeline', defaultCombo: 'D' },
   { id: 'deleteClips', group: 'timeline', defaultCombo: 'Delete' },
   { id: 'rippleDeleteClips', group: 'timeline', defaultCombo: 'Shift+Delete' },
+  { id: 'zoomIn', group: 'timeline', defaultCombo: '=' },
+  { id: 'zoomOut', group: 'timeline', defaultCombo: '-' },
   { id: 'zoomFit', group: 'timeline', defaultCombo: 'Z' },
   { id: 'toggleSnap', group: 'timeline', defaultCombo: 'S' },
   { id: 'toggleSticky', group: 'timeline', defaultCombo: 'R' },
@@ -217,6 +237,10 @@ export function eventToCombo(e: KeyboardEvent): string | null {
     mainKey = 'Space'
   } else if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     return '?'
+  } else if ((e.key === '=' || e.key === '+' || e.code === 'Equal' || e.code === 'NumpadAdd') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    return '='
+  } else if ((e.key === '-' || e.code === 'Minus' || e.code === 'NumpadSubtract') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    return '-'
   } else if (e.key === ',' || e.code === 'Comma') {
     mainKey = ','
   } else if (e.key === 'Backspace') {
@@ -253,6 +277,7 @@ export function formatComboDisplay(combo: string): string {
 export function getShortcutLabel(id: ShortcutActionId, language: AppLanguage): string {
   const ex = getExtraTranslations(language)
   const wb = getWaveBTranslations(language)
+  const zh = language === 'zh-CN'
   switch (id) {
     case 'playPause': return ex.scPlayPause
     case 'toggleLoop': return wb.scLoop
@@ -262,45 +287,55 @@ export function getShortcutLabel(id: ShortcutActionId, language: AppLanguage): s
     case 'nextEdit': return wb.viewerNextEdit
     case 'prevFrame': return wb.viewerPrevFrame
     case 'nextFrame': return wb.viewerNextFrame
-    case 'jumpBackSec': return `${ex.scJumpSec} (−1s)`
-    case 'jumpFwdSec': return `${ex.scJumpSec} (+1s)`
-    case 'goHome': return `${ex.scHomeEnd} (Start)`
-    case 'goEnd': return `${ex.scHomeEnd} (End)`
+    case 'jumpBackSec': return zh ? '后退 1 秒' : 'Jump Back 1s'
+    case 'jumpFwdSec': return zh ? '前进 1 秒' : 'Jump Forward 1s'
+    case 'goHome': return zh ? '跳至开头' : 'Go to Start'
+    case 'goEnd': return zh ? '跳至结尾' : 'Go to End'
     case 'toggleFullscreen': return wb.scFullscreen
-    case 'toolSelect': return `${ex.scSelectBlade} (Select)`
-    case 'toolBlade': return `${ex.scSelectBlade} (Blade)`
+    case 'audioScrubbing': return zh ? '开关音频擦洗' : 'Toggle Audio Scrubbing'
+    case 'toolSelect': return zh ? '选择工具' : 'Select Tool'
+    case 'toolBlade': return zh ? '剃刀切分工具' : 'Blade Tool'
     case 'split': return ex.scSplit
-    case 'rippleTrimHead': return `${ex.scRippleTrim} (Head)`
-    case 'rippleTrimTail': return `${ex.scRippleTrim} (Tail)`
+    case 'rippleTrimHead': return zh ? '波纹裁剪前端至播放头' : 'Ripple Trim Head'
+    case 'rippleTrimTail': return zh ? '波纹裁剪后端至播放头' : 'Ripple Trim Tail'
     case 'copyClips': return wb.ctxCopyClips
     case 'cutClips': return wb.ctxCutClips
     case 'pasteClips': return wb.ctxPasteClips
     case 'duplicateClips': return ex.scDuplicate
-    case 'copyAttrs': return ex.scCopyPasteAttr + ' (Copy)'
-    case 'pasteAttrs': return ex.scCopyPasteAttr + ' (Paste)'
+    case 'copyAttrs': return zh ? '复制片段属性' : 'Copy Clip Attributes'
+    case 'pasteAttrs': return zh ? '粘贴片段属性' : 'Paste Clip Attributes'
+    case 'copyGrade': return zh ? '复制调色参数' : 'Copy Color Grade'
+    case 'pasteGrade': return zh ? '粘贴调色参数' : 'Paste Color Grade'
+    case 'addDissolve': return zh ? '添加叠化转场' : 'Add Dissolve Transition'
+    case 'detachAudio': return zh ? '分离伴音' : 'Detach Audio'
+    case 'freezeFrame': return zh ? '定格帧' : 'Freeze Frame'
+    case 'reverse': return zh ? '切换倒放' : 'Reverse Clip'
+    case 'addText': return zh ? '添加标题文字' : 'Add Title Text'
     case 'toggleMute': return ex.scMute
-    case 'deleteClips': return ex.scDeleteRipple
-    case 'rippleDeleteClips': return `${ex.scDeleteRipple} (Ripple)`
+    case 'deleteClips': return zh ? '删除选中片段' : 'Delete Selected Clips'
+    case 'rippleDeleteClips': return zh ? '波纹删除选中片段' : 'Ripple Delete Clips'
+    case 'zoomIn': return zh ? '放大时间轴' : 'Zoom In Timeline'
+    case 'zoomOut': return zh ? '缩小时间轴' : 'Zoom Out Timeline'
     case 'zoomFit': return ex.scZoomFit
-    case 'toggleSnap': return `${ex.scSnapSticky} (Snap)`
-    case 'toggleSticky': return `${ex.scSnapSticky} (Sticky)`
+    case 'toggleSnap': return zh ? '开关磁吸对齐' : 'Toggle Snapping'
+    case 'toggleSticky': return zh ? '开关波纹吸附' : 'Toggle Sticky / Ripple'
     case 'toggleSkim': return wb.scSkim
-    case 'markIn': return `${ex.scInOutClear} (In)`
-    case 'markOut': return `${ex.scInOutClear} (Out)`
-    case 'clearInOut': return `${ex.scInOutClear} (Clear)`
+    case 'markIn': return zh ? '标记入点' : 'Mark In Point'
+    case 'markOut': return zh ? '标记出点' : 'Mark Out Point'
+    case 'clearInOut': return zh ? '清除入出点' : 'Clear In / Out'
     case 'addMarker': return ex.scAddMarker
     case 'revealInMedia': return wb.scRevealMedia
     case 'newTab': return ex.scNewTab
     case 'closeTab': return wb.scCloseTab
-    case 'nextTab': return `${wb.scNextTab} (+)`
-    case 'prevTab': return `${wb.scNextTab} (−)`
+    case 'nextTab': return zh ? '下一个标签页' : 'Next Tab'
+    case 'prevTab': return zh ? '上一个标签页' : 'Previous Tab'
     case 'openProject': return ex.scOpenProj
     case 'saveProject': return ex.scSaveProj
-    case 'saveProjectAs': return `${ex.scSaveProj} (As)`
+    case 'saveProjectAs': return zh ? '项目另存为' : 'Save Project As'
     case 'importMedia': return ex.scImportMedia
     case 'openExport': return wb.scExport
-    case 'undo': return `${ex.scUndoRedo} (Undo)`
-    case 'redo': return `${ex.scUndoRedo} (Redo)`
+    case 'undo': return zh ? '撤销' : 'Undo'
+    case 'redo': return zh ? '重做' : 'Redo'
     case 'toggleMagicBar': return ex.scMagicBar
     case 'toggleSettings': return ex.scSettings
     case 'toggleShortcuts': return ex.scToggleShortcuts

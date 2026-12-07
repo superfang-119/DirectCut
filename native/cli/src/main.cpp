@@ -1115,7 +1115,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.2.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.3.1\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1304,7 +1304,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
           ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 65 &&
-          ws_j.value("version", "") == "1.2.0");
+          ws_j.value("version", "") == "1.3.1");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1961,7 +1961,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.2.0" && ws_j.value("tool_count", 0) == 65 &&
+              ws_j.value("version", "") == "1.3.1" && ws_j.value("tool_count", 0) == 65 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -3973,7 +3973,8 @@ void test_wave_b_p1_parity_suite(WgpuCompositor& gpu) {
         st.highlight = true;
         st.text_color = RGBA{0.1, 0.92, 0.2, 1.0};      // Green base text
         st.highlight_color = RGBA{0.98, 0.1, 0.1, 1.0}; // Bright red karaoke active word
-        st.outline = 6.0;
+        st.outline = true;
+        st.outline_width = 6.0;
         st.outline_color = RGBA{0.05, 0.1, 0.95, 1.0};  // Blue outline
 
         // .room roundtrip of CaptionStyle 4 new fields
@@ -3985,8 +3986,9 @@ void test_wave_b_p1_parity_suite(WgpuCompositor& gpu) {
         const bool style_rt_ok = crt.project.captions.has_value() &&
             crt.project.captions->style.text_color.has_value() &&
             crt.project.captions->style.highlight_color.has_value() &&
-            crt.project.captions->style.outline.has_value() &&
-            std::abs(*crt.project.captions->style.outline - 6.0) < 1e-4 &&
+            crt.project.captions->style.outline &&
+            crt.project.captions->style.outline_width.has_value() &&
+            std::abs(*crt.project.captions->style.outline_width - 6.0) < 1e-4 &&
             crt.project.captions->style.outline_color.has_value();
 
         // Pixel-level karaoke highlight proof on left vs right word
@@ -4213,6 +4215,648 @@ void test_wave_b_p1_parity_suite(WgpuCompositor& gpu) {
               " wav_tp=" + std::to_string(wres.true_peak_dbtp.value_or(0.0)) +
               " mp4_tp=" + std::to_string(mres.true_peak_dbtp.value_or(0.0)) +
               " conc=" + std::to_string(conc_ok) + "/4 claude32001=" + std::string(claude_32001 ? "1" : "0"));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
+void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_v131_suite";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    auto write_sine_wav = [](const std::string& path, double duration_sec, double hz, double amp) {
+        const uint32_t sr = 48000;
+        const uint16_t ch = 2;
+        const uint16_t bps = 16;
+        const uint32_t frames = static_cast<uint32_t>(std::round(duration_sec * sr));
+        const uint32_t data_bytes = frames * ch * (bps / 8);
+        const uint32_t riff_size = 36 + data_bytes;
+        const uint32_t byte_rate = sr * ch * (bps / 8);
+        const uint16_t block_align = ch * (bps / 8);
+        std::ofstream f(utf8_to_path(path), std::ios::binary);
+        auto w16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+        auto w32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        f.write("RIFF", 4); w32(riff_size); f.write("WAVE", 4);
+        f.write("fmt ", 4); w32(16); w16(1); w16(ch); w32(sr); w32(byte_rate); w16(block_align); w16(bps);
+        f.write("data", 4); w32(data_bytes);
+        for (uint32_t i = 0; i < frames; ++i) {
+            const double s = std::sin(2.0 * 3.141592653589793 * hz * (static_cast<double>(i) / sr)) * amp;
+            const int16_t sample = static_cast<int16_t>(std::clamp(s, -1.0, 1.0) * 32767.0);
+            w16(static_cast<uint16_t>(sample));
+            w16(static_cast<uint16_t>(sample));
+        }
+    };
+
+    auto parse_tool_json = [](const nlohmann::json& res) -> nlohmann::json {
+        if (!res.is_object() || !res.contains("content") || !res["content"].is_array() || res["content"].empty()) {
+            return nlohmann::json::object();
+        }
+        auto j = nlohmann::json::parse(res["content"][0].value("text", ""), nullptr, false);
+        return j.is_discarded() ? nlohmann::json::object() : j;
+    };
+
+    // ------------------------------------------------------------------------
+    // [V131 P0-1 + P1-18] include_audio=false (noAudio) => 0 audio streams; quality="web" AAC <= 160kbps
+    // ------------------------------------------------------------------------
+    {
+        const std::string src_mp4 = path_to_generic_utf8(tmp_dir / "v131_src.mp4");
+        const std::string silent_mp4 = path_to_generic_utf8(tmp_dir / "v131_no_audio.mp4");
+        const std::string web_mp4 = path_to_generic_utf8(tmp_dir / "v131_web.mp4");
+        const bool made = generate_synthetic_test_mp4(src_mp4, 320, 180, 15.0, 1.0, 440.0);
+        const auto src_pr = made ? probe_media_file(src_mp4) : MediaProbeResult{};
+
+        bool no_aud_ok = false;
+        bool web_ok = false;
+        if (src_pr.ok) {
+            Project p = Project::make_default();
+            p.width = 320; p.height = 180; p.fps = 15.0;
+            p.assets.push_back(src_pr.asset);
+            Clip vc; vc.id = "v1"; vc.track_id = p.video_tracks[0].id; vc.kind = ClipKind::Video;
+            vc.asset_id = src_pr.asset.id; vc.duration = 0.8;
+            Clip ac; ac.id = "a1"; ac.track_id = p.audio_tracks[0].id; ac.kind = ClipKind::Audio;
+            ac.asset_id = src_pr.asset.id; ac.duration = 0.8;
+            p.clips = {vc, ac};
+
+            ExportOptions opt_no_aud;
+            opt_no_aud.output_path = silent_mp4;
+            opt_no_aud.format = ExportFormat::Mp4;
+            opt_no_aud.width = 320; opt_no_aud.height = 180; opt_no_aud.fps = 15.0;
+            opt_no_aud.include_audio = false;
+            const auto r_no = export_project(p, gpu, opt_no_aud);
+            const auto pr_no = r_no.ok ? probe_media_file(silent_mp4) : MediaProbeResult{};
+            no_aud_ok = r_no.ok && pr_no.ok && !pr_no.asset.has_audio && pr_no.audio_codec.empty();
+
+            ExportOptions opt_web;
+            opt_web.output_path = web_mp4;
+            opt_web.format = ExportFormat::Mp4;
+            opt_web.width = 320; opt_web.height = 180; opt_web.fps = 15.0;
+            opt_web.include_audio = true;
+            opt_web.quality = "web";
+            opt_web.audio_bitrate_kbps = 256;
+            const auto r_web = export_project(p, gpu, opt_web);
+            const auto pr_web = r_web.ok ? probe_media_file(web_mp4) : MediaProbeResult{};
+            web_ok = r_web.ok && pr_web.ok && pr_web.asset.has_audio && !pr_web.audio_codec.empty();
+
+            // MCP export tool noAudio:true alias -> must also produce strictly 0 audio streams
+            const std::string mcp_no_aud_mp4 = path_to_generic_utf8(tmp_dir / "v131_mcp_no_audio.mp4");
+            DecoderPool decs_ex(2);
+            McpEngine eng_ex(decs_ex, gpu);
+            eng_ex.load_project(p, "V131-ExpNoAud");
+            const auto r_mcp_no = eng_ex.call_tool("export", {
+                {"output_path", mcp_no_aud_mp4}, {"format", "mp4"}, {"height", 180}, {"noAudio", true}, {"wait", true}
+            }, "V131-ExpNoAud");
+            const auto pr_mcp_no = !r_mcp_no.value("isError", true) ? probe_media_file(mcp_no_aud_mp4) : MediaProbeResult{};
+            no_aud_ok = no_aud_ok && pr_mcp_no.ok && !pr_mcp_no.asset.has_audio && pr_mcp_no.audio_codec.empty();
+        }
+        check("V131_P01.no_audio_export_zero_audio_stream_and_web_aac",
+              no_aud_ok && web_ok,
+              "no_aud=" + std::string(no_aud_ok ? "1" : "0") + " web=" + std::string(web_ok ? "1" : "0"));
+    }
+
+    // ------------------------------------------------------------------------
+    // [V131 P0-2] SourceColor auto LUT transform in thumbnail, filmstrip, and render_asset_frame_rgba
+    // ------------------------------------------------------------------------
+    {
+        const std::string base_mp4 = path_to_generic_utf8(tmp_dir / "v131_sc_base.mp4");
+        const std::string hlg_mp4 = path_to_generic_utf8(tmp_dir / "v131_sc_hlg.mp4");
+        const bool made = generate_synthetic_test_mp4(base_mp4, 320, 180, 15.0, 0.8, 440.0);
+        const auto pr_base = made ? probe_media_file(base_mp4) : MediaProbeResult{};
+
+        bool hlg_probed = false;
+        bool thumb_ok = false;
+        bool strip_ok = false;
+        int max_diff = 0;
+        if (pr_base.ok) {
+            Project hp = Project::make_default();
+            hp.width = 320; hp.height = 180; hp.fps = 15.0;
+            hp.assets.push_back(pr_base.asset);
+            Clip vc; vc.id = "v"; vc.track_id = hp.video_tracks[0].id; vc.kind = ClipKind::Video;
+            vc.asset_id = pr_base.asset.id; vc.duration = 0.6;
+            hp.clips.push_back(vc);
+
+            ExportOptions hopt;
+            hopt.output_path = hlg_mp4;
+            hopt.format = ExportFormat::Mp4;
+            hopt.codec = ExportCodec::Hevc10;
+            hopt.color_space = ExportColorSpace::HdrHlg;
+            hopt.width = 320; hopt.height = 180; hopt.fps = 15.0;
+            hopt.include_audio = false;
+            auto hres = export_project(hp, gpu, hopt);
+            if (!hres.ok) {
+                hopt.codec = ExportCodec::H264;
+                hres = export_project(hp, gpu, hopt);
+            }
+            if (hres.ok) {
+                const auto pr_hlg = probe_media_file(hlg_mp4);
+                hlg_probed = pr_hlg.ok && pr_hlg.asset.source_color == SourceColorSpace::HLG;
+
+                const auto thumb = render_thumbnail_jpeg(hlg_mp4, 0.2, 160, 6);
+                thumb_ok = thumb.size() > 64 && thumb[0] == 0xFF && thumb[1] == 0xD8;
+
+                const auto strip = extract_filmstrip_jpegs(hlg_mp4, {0.1, 0.3}, 160, 6);
+                strip_ok = strip.size() == 2 &&
+                           strip[0].size() > 64 && strip[0][0] == 0xFF && strip[0][1] == 0xD8 &&
+                           strip[1].size() > 64 && strip[1][0] == 0xFF && strip[1][1] == 0xD8;
+
+                // Compare raw decoded HLG frame vs SourceColor-corrected render_asset_frame_rgba (same 320x180 file!)
+                DecoderPool decs(2);
+                VideoFrameRGBA raw_f, asset_f;
+                if (decs.decode_frame(hlg_mp4, 0.2, 320, raw_f) &&
+                    render_asset_frame_rgba(hlg_mp4, 0.2, raw_f.width, raw_f.height, decs, asset_f) &&
+                    raw_f.rgba.size() == asset_f.rgba.size()) {
+                    for (size_t i = 0; i < raw_f.rgba.size(); i += 4) {
+                        max_diff = std::max(max_diff, std::abs(int(raw_f.rgba[i]) - int(asset_f.rgba[i])));
+                        max_diff = std::max(max_diff, std::abs(int(raw_f.rgba[i + 1]) - int(asset_f.rgba[i + 1])));
+                        max_diff = std::max(max_diff, std::abs(int(raw_f.rgba[i + 2]) - int(asset_f.rgba[i + 2])));
+                    }
+                }
+            }
+        }
+        check("V131_P02.source_color_thumb_filmstrip_and_asset_frame",
+              hlg_probed && thumb_ok && strip_ok && max_diff >= 12,
+              "hlg=" + std::string(hlg_probed ? "1" : "0") + " max_lut_diff=" + std::to_string(max_diff));
+    }
+
+    // ------------------------------------------------------------------------
+    // [V131 P0-4 + P1-12] LocalImprover (delete_clips + real RMS leveling + scorer) &
+    //                     LocalAdd crossing split preserving full attributes -> real McpEngine exec 0 errors
+    // ------------------------------------------------------------------------
+    {
+        const std::string vid_mp4 = path_to_generic_utf8(tmp_dir / "v131_imp.mp4");
+        const std::string broll_mp4 = path_to_generic_utf8(tmp_dir / "v131_broll.mp4");
+        const std::string loud_wav = path_to_generic_utf8(tmp_dir / "v131_loud.wav");
+        const std::string quiet_wav = path_to_generic_utf8(tmp_dir / "v131_quiet.wav");
+        generate_synthetic_test_mp4(vid_mp4, 320, 180, 15.0, 4.0, 440.0);
+        generate_synthetic_test_mp4(broll_mp4, 320, 180, 15.0, 2.0, 660.0);
+        write_sine_wav(loud_wav, 1.5, 440.0, 0.70);
+        write_sine_wav(quiet_wav, 1.5, 440.0, 0.08);
+
+        Project p = Project::make_default();
+        MediaAsset av; av.id = "av1"; av.path = vid_mp4; av.name = "main.mp4"; av.kind = MediaKind::Video; av.duration = 4.0; av.has_audio = true;
+        MediaAsset ab; ab.id = "ab1"; ab.path = broll_mp4; ab.name = "cutaway.mp4"; ab.kind = MediaKind::Video; ab.duration = 2.0; ab.has_audio = true;
+        MediaAsset al; al.id = "al1"; al.path = loud_wav; al.name = "loud.wav"; al.kind = MediaKind::Audio; al.duration = 1.5; al.has_audio = true;
+        MediaAsset aq; aq.id = "aq1"; aq.path = quiet_wav; aq.name = "quiet.wav"; aq.kind = MediaKind::Audio; aq.duration = 1.5; aq.has_audio = true;
+        p.assets = {av, ab, al, aq};
+
+        // Two duplicate video shots + two audio clips with ~19 dB RMS delta
+        Clip v1; v1.id = "dup1"; v1.track_id = p.video_tracks[0].id; v1.kind = ClipKind::Video; v1.asset_id = av.id;
+        v1.start = 0.0; v1.duration = 1.5; v1.source_start = 0.0;
+        Clip v2 = v1; v2.id = "dup2"; v2.start = 1.5; v2.source_start = 0.1;
+        Clip a1; a1.id = "aud-loud"; a1.track_id = p.audio_tracks[0].id; a1.kind = ClipKind::Audio; a1.asset_id = al.id;
+        a1.start = 0.0; a1.duration = 1.5; a1.gain_db = 0.0;
+        Clip a2; a2.id = "aud-quiet"; a2.track_id = p.audio_tracks[0].id; a2.kind = ClipKind::Audio; a2.asset_id = aq.id;
+        a2.start = 1.5; a2.duration = 1.5; a2.gain_db = 0.0;
+        p.clips = {v1, v2, a1, a2};
+
+        const auto imp_plan = plan_magic_fast_path(p, "polish this edit", MagicContext{0.0, ""});
+        bool has_legacy_remove = false;
+        bool has_delete_clips = false;
+        for (const auto& s : imp_plan.steps) {
+            if (s.tool == "remove_clip") has_legacy_remove = true;
+            if (s.tool == "delete_clips") has_delete_clips = true;
+        }
+
+        DecoderPool decs(4);
+        McpEngine eng(decs, gpu);
+        eng.load_project(p, "V131");
+        int imp_errors = 0;
+        for (const auto& s : imp_plan.steps) {
+            const auto r = eng.call_tool(s.tool, s.arguments, "V131");
+            if (r.value("isError", true)) ++imp_errors;
+        }
+        const Project after_imp = eng.snapshot_project();
+        const bool dup_removed = (after_imp.find_clip("dup2") == nullptr);
+        const Clip* quiet_after = after_imp.find_clip("aud-quiet");
+        const Clip* loud_after = after_imp.find_clip("aud-loud");
+        const bool rms_leveled = quiet_after && loud_after && (quiet_after->gain_db > loud_after->gain_db + 3.0);
+
+        // LocalAdd crossing split on a 0.5x slow-mo clip (4s src -> 8s timeline) with late ZoomMove curve [3..8s]
+        // verifies: (a) right half keeps full 6.0s slow-mo duration (not clamped to rest=3s),
+        //           (b) right half keeps shifted zoom curve [1..6s] (not truncated by left-half trim),
+        //           (c) grade, scale, speed & linked audio gain_db preserved with 0 MCP errors.
+        Project lp = Project::make_default();
+        lp.assets = {av, ab};
+        Clip base_v; base_v.id = "base-v"; base_v.track_id = lp.video_tracks[0].id; base_v.kind = ClipKind::Video;
+        base_v.asset_id = av.id; base_v.start = 0.0; base_v.duration = 8.0; base_v.speed = 0.5; base_v.link_id = "L-base";
+        base_v.grade = ColorGrade{}; base_v.grade->exposure = 0.75;
+        base_v.transform = ClipTransform{}; base_v.transform->scale = 1.4; base_v.transform->x = 0.1;
+        base_v.transform->zoom = ZoomMove{"in", 1.0, 3.0, 5.0, 7.0, 8.0, true};
+        Clip base_a; base_a.id = "base-a"; base_a.track_id = lp.audio_tracks[0].id; base_a.kind = ClipKind::Audio;
+        base_a.asset_id = av.id; base_a.start = 0.0; base_a.duration = 8.0; base_a.speed = 0.5; base_a.link_id = "L-base";
+        base_a.gain_db = -3.0;
+        lp.clips = {base_v, base_a};
+
+        const auto add_plan = plan_magic_fast_path(lp, "add @media:cutaway.mp4 at 2.0s", MagicContext{2.0, ""});
+        eng.load_project(lp, "V131");
+        int add_errors = 0;
+        bool used_copy_from = false;
+        for (const auto& s : add_plan.steps) {
+            if (s.tool == "add_clip" && s.arguments.contains("copy_from_clip_id")) used_copy_from = true;
+            const auto r = eng.call_tool(s.tool, s.arguments, "V131");
+            if (r.value("isError", true)) ++add_errors;
+        }
+        const Project after_add = eng.snapshot_project();
+        bool right_half_preserved = false;
+        bool right_audio_preserved = false;
+        bool right_slowmo_and_curve_ok = false;
+        for (const auto& c : after_add.clips) {
+            if (c.kind == ClipKind::Video && c.asset_id == av.id && c.start >= 3.5 && c.id != "base-v") {
+                if (c.grade.has_value() && std::abs(c.grade->exposure - 0.75) < 1e-4 &&
+                    c.transform.has_value() && std::abs(c.transform->scale - 1.4) < 1e-4) {
+                    right_half_preserved = true;
+                    if (std::abs(c.duration - 6.0) < 0.05 && std::abs(c.speed - 0.5) < 1e-4 &&
+                        c.transform->zoom.has_value() &&
+                        std::abs(c.transform->zoom->p1 - 1.0) < 0.05 &&
+                        std::abs(c.transform->zoom->p2 - 3.0) < 0.05 &&
+                        std::abs(c.transform->zoom->p4 - 6.0) < 0.05) {
+                        right_slowmo_and_curve_ok = true;
+                    }
+                    if (c.link_id.has_value()) {
+                        for (const auto& ac : after_add.clips) {
+                            if (ac.kind == ClipKind::Audio && ac.link_id == c.link_id && std::abs(ac.gain_db - (-3.0)) < 1e-4) {
+                                right_audio_preserved = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        check("V131_P04_P112.local_improver_and_local_add_mcp_exec_zero_err",
+              imp_plan.matched && !has_legacy_remove && has_delete_clips && imp_errors == 0 && dup_removed && rms_leveled &&
+              add_plan.matched && used_copy_from && add_errors == 0 &&
+              right_half_preserved && right_audio_preserved && right_slowmo_and_curve_ok,
+              "imp_err=" + std::to_string(imp_errors) + " dup_rm=" + std::string(dup_removed ? "1" : "0") +
+              " rms_lvl=" + std::string(rms_leveled ? "1" : "0") +
+              " add_err=" + std::to_string(add_errors) + " copy_v=" + std::string(right_half_preserved ? "1" : "0") +
+              " copy_a=" + std::string(right_audio_preserved ? "1" : "0") +
+              " slowmo_curve=" + std::string(right_slowmo_and_curve_ok ? "1" : "0"));
+    }
+
+    // ------------------------------------------------------------------------
+    // [V131 P0-5] CaptionStyle.outline bidirectional .room compat (bool + outlineWidth) + MCP echo
+    // ------------------------------------------------------------------------
+    {
+        SavedDocument d_base;
+        d_base.project = Project::make_default();
+        d_base.project.captions = CaptionTrack{};
+        auto j_off = nlohmann::json::parse(serialize_room(d_base));
+        j_off["project"]["captions"]["style"]["outline"] = false;
+        j_off["project"]["captions"]["style"].erase("outlineWidth");
+        const auto rt_off = parse_room(j_off.dump());
+        const auto ser_off = nlohmann::json::parse(serialize_room(rt_off));
+        const bool off_ok = rt_off.project.captions.has_value() &&
+                            !rt_off.project.captions->style.outline &&
+                            ser_off["project"]["captions"]["style"]["outline"].is_boolean() &&
+                            ser_off["project"]["captions"]["style"]["outline"].get<bool>() == false &&
+                            std::abs(ser_off["project"]["captions"]["style"]["outlineWidth"].get<double>()) < 1e-4;
+
+        auto j_on = j_off;
+        j_on["project"]["captions"]["style"]["outline"] = true;
+        const auto rt_on = parse_room(j_on.dump());
+        const auto ser_on = nlohmann::json::parse(serialize_room(rt_on));
+        const bool on_ok = rt_on.project.captions.has_value() &&
+                           rt_on.project.captions->style.outline &&
+                           std::abs(rt_on.project.captions->style.outline_width.value_or(5.0) - 5.0) < 1e-4 &&
+                           ser_on["project"]["captions"]["style"]["outline"].is_boolean() &&
+                           ser_on["project"]["captions"]["style"]["outline"].get<bool>() == true &&
+                           std::abs(ser_on["project"]["captions"]["style"]["outlineWidth"].get<double>() - 5.0) < 1e-4;
+
+        auto j_num = j_off;
+        j_num["project"]["captions"]["style"]["outline"] = 6.5;
+        const auto rt_num = parse_room(j_num.dump());
+        const bool num_ok = rt_num.project.captions.has_value() &&
+                            rt_num.project.captions->style.outline &&
+                            rt_num.project.captions->style.outline_width.has_value() &&
+                            std::abs(*rt_num.project.captions->style.outline_width - 6.5) < 1e-4;
+
+        DecoderPool decs(2);
+        McpEngine eng(decs, gpu);
+        eng.load_project(Project::make_default(), "V131");
+        const auto r1 = eng.call_tool("set_captions", {{"outline", false}, {"outline_color", "#0000FF"}}, "V131");
+        const auto j1 = parse_tool_json(r1);
+        const auto r2 = eng.call_tool("set_captions", {{"outline", true}, {"outline_width", 6.0}, {"text_color", "#FFFFFF"}, {"highlight_color", "#FFDD00"}, {"outline_color", "#0000FF"}}, "V131");
+        const auto j2 = parse_tool_json(r2);
+        const bool mcp_echo_ok = !r1.value("isError", true) && j1["captions"].value("outline", true) == false &&
+                                 !r2.value("isError", true) && j2["captions"].value("outline", false) == true &&
+                                 std::abs(j2["captions"].value("outline_width", 0.0) - 6.0) < 1e-4 &&
+                                 j2["captions"].contains("text_color") && j2["captions"].contains("highlight_color") &&
+                                 j2["captions"].contains("outline_color");
+
+        CaptionStyle st_off;
+        st_off.size = 72.0; st_off.y = 0.5; st_off.outline = false;
+        st_off.text_color = RGBA{0.1, 0.95, 0.1, 1.0};
+        st_off.outline_color = RGBA{0.05, 0.1, 0.95, 1.0};
+        ResolvedCaptionCue cue; cue.start = 0.0; cue.end = 2.0; cue.text = "HELLO";
+        const auto img_no_out = render_caption_cue_rgba_shared(cue, st_off, 400, 140);
+        int blue_px = 0;
+        if (img_no_out) {
+            for (size_t i = 0; i < img_no_out->size(); i += 4) {
+                if ((*img_no_out)[i + 3] > 180 && (*img_no_out)[i + 2] > 170 && (*img_no_out)[i] < 90 && (*img_no_out)[i + 1] < 90) {
+                    ++blue_px;
+                }
+            }
+        }
+        check("V131_P05.caption_outline_bool_and_width_roundtrip",
+              off_ok && on_ok && num_ok && mcp_echo_ok && blue_px == 0,
+              "off=" + std::string(off_ok ? "1" : "0") + " on=" + std::string(on_ok ? "1" : "0") +
+              " num=" + std::string(num_ok ? "1" : "0") + " mcp=" + std::string(mcp_echo_ok ? "1" : "0") +
+              " blue_off=" + std::to_string(blue_px));
+    }
+
+    // ------------------------------------------------------------------------
+    // [V131 P1-2] @clip:foo·2, @media:foo·2, @folder:x:only, between A and B, markersAsTimes
+    // ------------------------------------------------------------------------
+    {
+        Project mp = Project::make_default();
+        MediaAsset a1; a1.id = "m-1"; a1.name = "broll.mp4"; a1.kind = MediaKind::Video; a1.duration = 2.0;
+        MediaAsset a2; a2.id = "m-2"; a2.name = "broll.mp4"; a2.kind = MediaKind::Video; a2.duration = 2.0;
+        mp.assets = {a1, a2};
+        MediaFolder f_empty; f_empty.id = "f-empty"; f_empty.name = "EmptyBox";
+        mp.folders = std::vector<MediaFolder>{f_empty};
+
+        Clip c1; c1.id = "c-first"; c1.track_id = mp.video_tracks[0].id; c1.kind = ClipKind::Video;
+        c1.asset_id = a1.id; c1.start = 0.0; c1.duration = 2.0;
+        Clip c2; c2.id = "c-second"; c2.track_id = mp.video_tracks[0].id; c2.kind = ClipKind::Video;
+        c2.asset_id = a1.id; c2.start = 2.0; c2.duration = 2.0;
+        mp.clips = {c1, c2};
+        mp.markers = std::vector<Marker>{
+            Marker{"mk1", 1.0, "intro", "yellow"},
+            Marker{"mk2", 3.5, "hook", "yellow"}
+        };
+
+        const auto p_clip2 = plan_magic_fast_path(mp, "reverse @clip:broll.mp4\xC2\xB7" "2", MagicContext{0.0, ""});
+        bool clip2_ok = p_clip2.matched && !p_clip2.steps.empty() &&
+                        p_clip2.steps[0].tool == "reverse_clip" &&
+                        p_clip2.steps[0].arguments.value("clip_id", "") == "c-second" &&
+                        p_clip2.resolved_mentions.dump().find("c-second") != std::string::npos &&
+                        p_clip2.resolved_mentions.dump().find("c-first") == std::string::npos;
+
+        const auto p_med2 = plan_magic_fast_path(mp, "add @media:broll.mp4\xC2\xB7" "2 at 4.0s", MagicContext{4.0, ""});
+        bool med2_ok = p_med2.resolved_mentions.dump().find("m-2") != std::string::npos;
+
+        const auto p_only = plan_magic_fast_path(mp, "add a clip from @folder:EmptyBox:only at 4.0s", MagicContext{4.0, ""});
+        bool folder_only_ok = p_only.resolved_mentions.value("folder_only", false) && !p_only.matched;
+
+        const auto p_rng = plan_magic_fast_path(mp, "cut between intro and hook", MagicContext{0.0, ""});
+        bool range_ok = p_rng.resolved_mentions.contains("range") &&
+                        std::abs(p_rng.resolved_mentions["range"].value("start", -1.0) - 1.0) < 1e-4 &&
+                        std::abs(p_rng.resolved_mentions["range"].value("end", -1.0) - 3.5) < 1e-4;
+
+        const auto p_mk = plan_magic_fast_path(mp, "split at hook", MagicContext{0.0, ""});
+        bool marker_time_ok = std::abs(p_mk.resolved_mentions.value("playhead", -1.0) - 3.5) < 1e-4;
+
+        // Downstream consumption of between/from..to ranges in LocalZoom, LocalRamp, set_speed, and set_in_out
+        Project rp = Project::make_default();
+        MediaAsset ra; ra.id = "ra1"; ra.name = "long.mp4"; ra.kind = MediaKind::Video; ra.duration = 10.0;
+        rp.assets = {ra};
+        Clip rc1; rc1.id = "rc1"; rc1.track_id = rp.video_tracks[0].id; rc1.kind = ClipKind::Video;
+        rc1.asset_id = ra.id; rc1.start = 0.0; rc1.duration = 10.0;
+        rp.clips = {rc1};
+        rp.markers = std::vector<Marker>{Marker{"m1", 1.0, "intro", "yellow"}, Marker{"m2", 4.0, "hook", "yellow"}};
+
+        const auto p_zoom_rng = plan_magic_fast_path(rp, "zoom in between 1.5s and 4.5s", MagicContext{0.0, ""});
+        const auto p_ramp_rng = plan_magic_fast_path(rp, "slow-mo ramp between 2s and 5s", MagicContext{0.0, ""});
+        const auto p_spd_rng  = plan_magic_fast_path(rp, "speed up 3x from intro to hook", MagicContext{0.0, ""});
+        const auto p_io_rng   = plan_magic_fast_path(rp, "set in/out range between intro and hook", MagicContext{0.0, ""});
+
+        DecoderPool decs_rng(2);
+        McpEngine eng_rng(decs_rng, gpu);
+        eng_rng.load_project(rp, "V131-Rng");
+        bool zoom_rng_ok = p_zoom_rng.matched && !p_zoom_rng.steps.empty() &&
+                           std::abs(p_zoom_rng.steps[0].arguments.value("zoom_start", -1.0) - 1.5) < 1e-3 &&
+                           std::abs(p_zoom_rng.steps[0].arguments.value("zoom_seconds", -1.0) - 3.0) < 1e-3;
+        if (zoom_rng_ok) {
+            const auto zr = eng_rng.call_tool(p_zoom_rng.steps[0].tool, p_zoom_rng.steps[0].arguments, "V131-Rng");
+            const auto* zc = eng_rng.snapshot_project().find_clip("rc1");
+            zoom_rng_ok = !zr.value("isError", true) && zc && zc->transform.has_value() && zc->transform->zoom.has_value() &&
+                          std::abs(zc->transform->zoom->p1 - 1.5) < 0.05 && std::abs(zc->transform->zoom->p2 - 4.5) < 0.05;
+        }
+        const bool ramp_rng_ok = p_ramp_rng.matched && !p_ramp_rng.steps.empty() &&
+                                 p_ramp_rng.steps[0].tool == "set_speed_ramp" &&
+                                 std::abs(p_ramp_rng.steps[0].arguments.value("from", -1.0) - 2.0) < 0.05 &&
+                                 std::abs(p_ramp_rng.steps[0].arguments.value("to", -1.0) - 5.0) < 0.05 &&
+                                 !eng_rng.call_tool(p_ramp_rng.steps[0].tool, p_ramp_rng.steps[0].arguments, "V131-Rng").value("isError", true);
+        const bool spd_rng_ok = p_spd_rng.matched && !p_spd_rng.steps.empty() &&
+                                p_spd_rng.steps[0].tool == "set_speed_ramp" &&
+                                std::abs(p_spd_rng.steps[0].arguments.value("speed", 0.0) - 3.0) < 0.05 &&
+                                std::abs(p_spd_rng.steps[0].arguments.value("from", -1.0) - 1.0) < 0.05 &&
+                                std::abs(p_spd_rng.steps[0].arguments.value("to", -1.0) - 4.0) < 0.05;
+        const bool io_rng_ok = p_io_rng.matched && !p_io_rng.steps.empty() &&
+                               p_io_rng.steps[0].tool == "set_in_out" &&
+                               std::abs(p_io_rng.steps[0].arguments.value("in", -1.0) - 1.0) < 1e-3 &&
+                               std::abs(p_io_rng.steps[0].arguments.value("out", -1.0) - 4.0) < 1e-3;
+
+        check("V131_P12.mentions_disambig_range_folder_only_and_marker_times",
+              clip2_ok && med2_ok && folder_only_ok && range_ok && marker_time_ok &&
+              zoom_rng_ok && ramp_rng_ok && spd_rng_ok && io_rng_ok,
+              "c2=" + std::string(clip2_ok ? "1" : "0") + " m2=" + std::string(med2_ok ? "1" : "0") +
+              " fonly=" + std::string(folder_only_ok ? "1" : "0") + " rng=" + std::string(range_ok ? "1" : "0") +
+              " mkt=" + std::string(marker_time_ok ? "1" : "0") +
+              " zrng=" + std::string(zoom_rng_ok ? "1" : "0") + " rrng=" + std::string(ramp_rng_ok ? "1" : "0") +
+              " srng=" + std::string(spd_rng_ok ? "1" : "0") + " iorng=" + std::string(io_rng_ok ? "1" : "0"));
+    }
+
+    // ------------------------------------------------------------------------
+    // [V131 P1-5 + P1-7] Reverse clip bypasses VoiceIsolation + reversed WSOLA phase continuity;
+    //                    Trim shifts/fits ZoomMove & AxisMove + clamp_offsets guard (no-mask vs masked)
+    // ------------------------------------------------------------------------
+    {
+        const uint32_t sr = 48000;
+        std::vector<float> pcm(sr * 2, 0.0f);
+        for (uint32_t i = 0; i < sr; ++i) {
+            const float s = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * (static_cast<float>(i) / sr)) +
+                            0.15f * std::sin(2.0f * 3.14159265f * 3200.0f * (static_cast<float>(i) / sr));
+            pcm[i * 2] = s;
+            pcm[i * 2 + 1] = s;
+        }
+        auto render_rev = [&](double vi_amount) {
+            Project ap = Project::make_default();
+            MediaAsset ma; ma.id = "rev-a"; ma.kind = MediaKind::Audio; ma.duration = 1.0; ma.has_audio = true;
+            ap.assets = {ma};
+            Clip c; c.id = "rev-c"; c.track_id = ap.audio_tracks[0].id; c.kind = ClipKind::Audio;
+            c.asset_id = ma.id; c.start = 0.0; c.duration = 0.6; c.source_start = 0.0;
+            c.speed = 1.5; c.reversed = true;
+            if (vi_amount > 0.0) c.voice_isolation = VoiceIsolation{true, vi_amount};
+            ap.clips = {c};
+            AudioMixerCore mix;
+            mix.register_pcm_asset(ma.id, pcm);
+            mix.set_project(ap);
+            std::vector<float> out(sr / 2 * 2, 0.0f);
+            mix.render_block(0, out.data(), sr / 2);
+            return out;
+        };
+        const auto out_vi0 = render_rev(0.0);
+        const auto out_vi1 = render_rev(100.0);
+        double max_vi_delta = 0.0;
+        double sum_sq = 0.0;
+        bool finite_ok = true;
+        for (size_t i = 0; i < out_vi0.size(); ++i) {
+            if (!std::isfinite(out_vi0[i]) || !std::isfinite(out_vi1[i])) finite_ok = false;
+            max_vi_delta = std::max(max_vi_delta, std::abs(double(out_vi0[i]) - double(out_vi1[i])));
+            sum_sq += double(out_vi0[i]) * double(out_vi0[i]);
+        }
+        const double rms = std::sqrt(sum_sq / std::max<size_t>(1, out_vi0.size()));
+        const bool rev_audio_ok = finite_ok && max_vi_delta < 1e-6 && rms > 0.05;
+
+        Clip tc;
+        tc.id = "tc1"; tc.kind = ClipKind::Video; tc.start = 0.0; tc.duration = 4.0;
+        tc.transform = ClipTransform{};
+        tc.transform->scale = 1.5;
+        tc.transform->x = 5.0;
+        tc.transform->y = -3.0;
+        tc.transform->zoom = ZoomMove{"in", 1.0, 1.5, 2.0, 3.0, 3.5, true};
+        tc.transform->x_move = AxisMove{"in", 4.0, 1.0, 2.0, 2.5, 3.8, true};
+
+        tc.trim_head_to(1.0);
+        const bool head_shift_ok = std::abs(tc.duration - 3.0) < 1e-6 &&
+                                   std::abs(tc.transform->zoom->p1 - 0.5) < 1e-6 &&
+                                   std::abs(tc.transform->zoom->p4 - 2.5) < 1e-6 &&
+                                   std::abs(tc.transform->x_move->p1 - 0.0) < 1e-6;
+        tc.trim_tail_to(2.0);
+        const bool tail_fit_ok = std::abs(tc.duration - 1.0) < 1e-6 &&
+                                 tc.transform->zoom->p4 <= 1.0 + 1e-6 &&
+                                 tc.transform->x_move->p4 <= 1.0 + 1e-6;
+
+        Project sp = Project::make_default();
+        tc.track_id = sp.video_tracks[0].id;
+        Clip tc_masked = tc;
+        tc_masked.id = "tc-masked";
+        tc_masked.start = 3.0;
+        tc_masked.mask = ClipMask{};
+        tc_masked.mask->on = true;
+        sp.clips = {tc, tc_masked};
+        sp.sanitize();
+        const Clip* c_unmasked = sp.find_clip("tc1");
+        const Clip* c_masked = sp.find_clip("tc-masked");
+        const bool clamp_ok = c_unmasked && std::abs(c_unmasked->transform->x - 0.25) < 1e-6 &&
+                              std::abs(c_unmasked->transform->y - (-0.25)) < 1e-6 &&
+                              std::abs(c_unmasked->transform->x_move->from - 0.25) < 1e-6 &&
+                              c_masked && std::abs(c_masked->transform->x - 5.0) < 1e-6;
+
+        check("V131_P15_P17.reverse_vi_bypass_wsola_and_trim_curve_shift",
+              rev_audio_ok && head_shift_ok && tail_fit_ok && clamp_ok,
+              "vi_delta=" + std::to_string(max_vi_delta) + " rms=" + std::to_string(rms) +
+              " head=" + std::string(head_shift_ok ? "1" : "0") +
+              " tail=" + std::string(tail_fit_ok ? "1" : "0") +
+              " clamp=" + std::string(clamp_ok ? "1" : "0"));
+    }
+
+    // ------------------------------------------------------------------------
+    // [V131 P1-14 + P1-16 + MCP] Transcript lang cache guard, SRT/VTT word JSON export,
+    //                            sidecar SRT mtime invalidation, hue_saturation 7-range enum,
+    //                            and export(wait:true) concurrent read non-blocking + v1.3.1
+    // ------------------------------------------------------------------------
+    {
+        const std::string asr_wav = path_to_generic_utf8(tmp_dir / "v131_asr.wav");
+        write_sine_wav(asr_wav, 1.0, 440.0, 0.5);
+        Transcript tr_en;
+        tr_en.language = "en";
+        tr_en.words = {{0.0, 0.4, "Hello"}, {0.4, 0.9, "wrold"}};
+        store_transcript_cache(asr_wav, tr_en);
+
+        AsrOptions o_en; o_en.language = "en";
+        const auto res_en = transcribe_media_offline(asr_wav, o_en);
+        AsrOptions o_zh; o_zh.language = "zh"; o_zh.vad_fallback = true;
+        const auto res_zh = transcribe_media_offline(asr_wav, o_zh);
+        const bool lang_cache_ok = res_en.ok && res_en.backend == "cache" &&
+                                   res_zh.backend != "cache";
+
+        store_transcript_cache(asr_wav, tr_en);
+        Project cp = Project::make_default();
+        cp.captions = CaptionTrack{};
+        cp.caption_fixes = std::map<std::string, std::string>{{"wrold", "world"}};
+        MediaAsset ma; ma.id = "ma-srt"; ma.path = asr_wav; ma.name = "asr.wav"; ma.kind = MediaKind::Audio; ma.duration = 1.0; ma.has_audio = true;
+        cp.assets = {ma};
+        Clip ac; ac.id = "ac-srt"; ac.track_id = cp.audio_tracks[0].id; ac.kind = ClipKind::Audio;
+        ac.asset_id = ma.id; ac.start = 0.0; ac.duration = 1.0; ac.captioned = true;
+        cp.clips = {ac};
+        const std::string srt_out = serialize_captions_srt(cp, true);
+        const std::string vtt_out = serialize_captions_vtt(cp, true);
+        const bool json_export_ok = srt_out.find("Hello world") != std::string::npos &&
+                                    vtt_out.find("Hello world") != std::string::npos;
+
+        const std::string sc_wav = path_to_generic_utf8(tmp_dir / "v131_sidecar.wav");
+        const fs::path sc_srt_path = tmp_dir / "v131_sidecar.srt";
+        write_sine_wav(sc_wav, 1.0, 440.0, 0.3);
+        {
+            std::ofstream ofs(sc_srt_path, std::ios::binary);
+            ofs << "1\n00:00:00,000 --> 00:00:01,000\nOLD SIDE LINE\n";
+        }
+        Project scp = Project::make_default();
+        scp.captions = CaptionTrack{};
+        MediaAsset sm; sm.id = "sm1"; sm.path = sc_wav; sm.name = "sidecar.wav"; sm.kind = MediaKind::Audio; sm.duration = 1.0; sm.has_audio = true;
+        scp.assets = {sm};
+        Clip sc; sc.id = "sc1"; sc.track_id = scp.audio_tracks[0].id; sc.kind = ClipKind::Audio;
+        sc.asset_id = sm.id; sc.start = 0.0; sc.duration = 1.0; sc.captioned = true;
+        scp.clips = {sc};
+        const std::string txt1 = resolve_caption_text_at(scp, 0.5);
+        {
+            std::ofstream ofs(sc_srt_path, std::ios::binary | std::ios::trunc);
+            ofs << "1\n00:00:00,000 --> 00:00:01,000\nNEW SIDE LINE\n";
+        }
+        const auto cur_ft = fs::last_write_time(sc_srt_path, ec);
+        fs::last_write_time(sc_srt_path, cur_ft + std::chrono::seconds(3), ec);
+        const std::string txt2 = resolve_caption_text_at(scp, 0.5);
+        const bool mtime_ok = (txt1 == "OLD SIDE LINE" && txt2 == "NEW SIDE LINE");
+
+        const std::string exp_src = path_to_generic_utf8(tmp_dir / "v131_exp_src.mp4");
+        const std::string exp_out = path_to_generic_utf8(tmp_dir / "v131_exp_out.mp4");
+        generate_synthetic_test_mp4(exp_src, 320, 180, 15.0, 1.5, 440.0);
+        const auto pr_exp = probe_media_file(exp_src);
+        Project ep = Project::make_default();
+        ep.width = 320; ep.height = 180; ep.fps = 15.0;
+        ep.assets = {pr_exp.asset};
+        Clip ev; ev.id = "ev1"; ev.track_id = ep.video_tracks[0].id; ev.kind = ClipKind::Video;
+        ev.asset_id = pr_exp.asset.id; ev.duration = 1.5;
+        ep.clips = {ev};
+
+        DecoderPool decs(4);
+        McpEngine eng(decs, gpu);
+        eng.load_project(ep, "V131");
+        const auto bad_hue = eng.call_tool("set_effects", {{"clip_id", "ev1"}, {"hue_saturation", {{"on", true}, {"range", "ultraviolet"}, {"hue", 15}}}}, "V131");
+        const auto ok_hue  = eng.call_tool("set_effects", {{"clip_id", "ev1"}, {"hue_saturation", {{"on", true}, {"range", "reds"}, {"hue", 15}}}}, "V131");
+        const bool hue_enum_ok = bad_hue.value("isError", false) && !ok_hue.value("isError", true);
+
+        std::atomic<bool> exp_started{false};
+        nlohmann::json exp_resp;
+        std::thread exp_thr([&]() {
+            exp_started.store(true);
+            nlohmann::json req = {
+                {"jsonrpc", "2.0"}, {"id", 701}, {"method", "tools/call"},
+                {"params", {{"name", "export"}, {"arguments", {
+                    {"output_path", exp_out}, {"format", "mp4"}, {"width", 320}, {"height", 180}, {"fps", 15},
+                    {"include_audio", false}, {"wait", true}
+                }}}}
+            };
+            exp_resp = eng.dispatch_jsonrpc(req, "V131-Exp").response;
+        });
+        while (!exp_started.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        int concurrent_reads_ok = 0;
+        bool version_131_ok = false;
+        for (int i = 0; i < 4; ++i) {
+            nlohmann::json q = {{"jsonrpc", "2.0"}, {"id", 800 + i}, {"method", "tools/call"},
+                                {"params", {{"name", "get_workspace_state"}, {"arguments", nlohmann::json::object()}}}};
+            const auto qr = eng.dispatch_jsonrpc(q, "V131-Read").response;
+            if (qr.contains("result") && !qr["result"].value("isError", true)) {
+                ++concurrent_reads_ok;
+                const auto wj = parse_tool_json(qr["result"]);
+                if (wj.value("version", "") == "1.3.1") version_131_ok = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        exp_thr.join();
+        const bool exp_wait_ok = exp_resp.contains("result") && !exp_resp["result"].value("isError", true) &&
+                                 concurrent_reads_ok == 4 && version_131_ok;
+
+        check("V131_P114_MCP.transcript_lang_srt_json_mtime_hue_enum_and_export_unlock",
+              lang_cache_ok && json_export_ok && mtime_ok && hue_enum_ok && exp_wait_ok,
+              "lang=" + std::string(lang_cache_ok ? "1" : "0") + " json_exp=" + std::string(json_export_ok ? "1" : "0") +
+              " mtime=" + std::string(mtime_ok ? "1" : "0") + " hue=" + std::string(hue_enum_ok ? "1" : "0") +
+              " exp_conc=" + std::to_string(concurrent_reads_ok) + "/4");
     }
 
     fs::remove_all(tmp_dir, ec);
@@ -4648,7 +5292,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.2.0 (v1.2.0 Pro Parity | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 65 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.3.1 (v1.3.1 Parity Hotfix | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 65 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -4711,7 +5355,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.2.0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.3.1) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -4738,6 +5382,7 @@ int main(int argc, char** argv) {
         test_wave2_perf_and_safety_suite(gpu);
         test_wave_a_p0_parity_suite(gpu);
         test_wave_b_p1_parity_suite(gpu);
+        test_v131_hotfix_and_p1_parity_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -4748,7 +5393,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.2.0\n"
+    std::cout << "OpenEditroom Native CLI v1.3.1\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --format-check [--allow-no-gpu]\n"

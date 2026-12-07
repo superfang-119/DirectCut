@@ -135,7 +135,10 @@ async function launchIsolatedDesktop() {
     throw new Error(`Electron binary not found at ${electronBin}`)
   }
 
-  const child = spawn(electronBin, ['.'], {
+  const userDataDir = join(tmpdir(), `openeditroom_mcp_userdata_${Date.now()}`)
+  mkdirSync(userDataDir, { recursive: true })
+
+  const child = spawn(electronBin, ['.', `--user-data-dir=${userDataDir}`], {
     cwd: DESKTOP_DIR,
     shell: process.platform === 'win32',
     stdio: ['ignore', 'pipe', 'pipe']
@@ -166,7 +169,7 @@ async function launchIsolatedDesktop() {
 
   // Allow renderer window to finish mounting IPC handlers before firing 0ms burst tests.
   await sleep(1200)
-  return { child, endpoint }
+  return { child, endpoint, userDataDir }
 }
 
 function killSpawnedDesktop(child) {
@@ -182,7 +185,7 @@ function killSpawnedDesktop(child) {
   }
 }
 
-async function runSuite(endpoint) {
+async function runSuite(endpoint, userDataDir = '') {
   let sessionId = ''
   let nextId = 1
   const outDir = join(tmpdir(), `openeditroom_mcp_selftest_${Date.now()}`)
@@ -225,13 +228,13 @@ async function runSuite(endpoint) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.2.0, 65 tools including #65 case_library)
+    // 1. Handshake & Tool Surface Count (v1.3.1, 65 tools including #65 case_library)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.2.0' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.3.1' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_2', init.status === 200 && Boolean(sessionId) && serverVer === '1.2.0', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_3_1', init.status === 200 && Boolean(sessionId) && serverVer === '1.3.1', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
@@ -606,7 +609,7 @@ async function runSuite(endpoint) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.2.0' &&
+        wsSys?.version === '1.3.1' &&
         wsSys?.tool_count >= 64 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
@@ -1350,6 +1353,306 @@ async function runSuite(endpoint) {
     }
     assertCheck('WAVEB.list_media_and_analyze_filmed_contract', filmedOk, `filmed=${filmedVal}`)
 
+    // 11m. v1.3.1 R2-P0-1: export(noAudio:true & include_audio:false) -> ffprobe strictly 0 audio streams
+    const noAudMp4Path = join(outDir, 'v131_no_audio_360p.mp4')
+    const noAudExp = await callTool('export', {
+      format: 'video',
+      height: 360,
+      quality: 'web',
+      noAudio: true,
+      wait: true,
+      output_path: noAudMp4Path
+    })
+    const probeStreams = (mp4Path) => {
+      const out = execSync(
+        `ffprobe -v error -show_entries stream=codec_type,codec_name -of json "${mp4Path}"`,
+        { encoding: 'utf8' }
+      )
+      const parsed = JSON.parse(out)
+      const streams = Array.isArray(parsed?.streams) ? parsed.streams : []
+      return {
+        video: streams.filter((s) => s.codec_type === 'video').length,
+        audio: streams.filter((s) => s.codec_type === 'audio').length
+      }
+    }
+    let noAudStreams = { video: 0, audio: -1 }
+    if (!noAudExp.isError && existsSync(noAudMp4Path)) {
+      noAudStreams = probeStreams(noAudMp4Path)
+    }
+    let incFalseStreams = { video: 1, audio: 0 }
+    if (FULL_MODE) {
+      const incFalseMp4Path = join(outDir, 'v131_include_audio_false_360p.mp4')
+      const incFalseExp = await callTool('export', {
+        format: 'video',
+        height: 360,
+        quality: 'web',
+        include_audio: false,
+        wait: true,
+        output_path: incFalseMp4Path
+      })
+      incFalseStreams =
+        !incFalseExp.isError && existsSync(incFalseMp4Path)
+          ? probeStreams(incFalseMp4Path)
+          : { video: 0, audio: -1 }
+    }
+    assertCheck(
+      'V131.no_audio_export_zero_streams',
+      !noAudExp.isError &&
+        existsSync(noAudMp4Path) &&
+        statSync(noAudMp4Path).size > 3000 &&
+        noAudStreams.video === 1 &&
+        noAudStreams.audio === 0 &&
+        incFalseStreams.video === 1 &&
+        incFalseStreams.audio === 0,
+      `noAudio(v=${noAudStreams.video},a=${noAudStreams.audio}) incFalse(v=${incFalseStreams.video},a=${incFalseStreams.audio})`
+    )
+
+    // 11n. v1.3.1 R2-P0-5: CaptionStyle outline (bool) + outlineWidth bidirectional save + 4-color echo + render diff
+    const capOffRes = await callTool('set_captions', {
+      size: 68,
+      position: 0.82,
+      highlight: true,
+      text_color: '#F5F5F5',
+      highlight_color: '#FFDC2E',
+      outline: false,
+      outline_color: '#1030A0',
+      edit: [{ at: 0.0, text: 'OpenEditroom v131 Outline Check' }]
+    })
+    const capOffRoomPath = join(outDir, 'v131_cap_outline_off.room')
+    await callTool('save_project', { path: capOffRoomPath })
+    const capOffSaved = existsSync(capOffRoomPath) ? JSON.parse(readFileSync(capOffRoomPath, 'utf8')) : null
+    const capOffStyle = capOffSaved?.project?.captions?.style || {}
+    const capOffFrame = await callTool('get_frame', { time: 0.3 })
+    const capOffPng = capOffFrame.image?.data ? Buffer.from(capOffFrame.image.data, 'base64') : Buffer.alloc(0)
+
+    const capOnRes = await callTool('set_captions', {
+      outline: true,
+      outline_width: 8,
+      outline_color: '#1030A0'
+    })
+    const capOnRoomPath = join(outDir, 'v131_cap_outline_on.room')
+    await callTool('save_project', { path: capOnRoomPath })
+    const capOnSaved = existsSync(capOnRoomPath) ? JSON.parse(readFileSync(capOnRoomPath, 'utf8')) : null
+    const capOnStyle = capOnSaved?.project?.captions?.style || {}
+    const capOnFrame = await callTool('get_frame', { time: 0.3 })
+    const capOnPng = capOnFrame.image?.data ? Buffer.from(capOnFrame.image.data, 'base64') : Buffer.alloc(0)
+
+    if (SAVE_FRAMES_DIR) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      if (capOffPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v131_caption_outline_off.png'), capOffPng)
+      if (capOnPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v131_caption_outline_on.png'), capOnPng)
+    }
+
+    const capOffEcho = capOffRes.parsed?.captions || {}
+    const capOnEcho = capOnRes.parsed?.captions || {}
+    assertCheck(
+      'V131.caption_outline_bool_width_and_4colors',
+      !capOffRes.isError &&
+        !capOnRes.isError &&
+        capOffEcho.outline === false &&
+        Number(capOffEcho.outline_width) === 0 &&
+        Boolean(capOffEcho.text_color) &&
+        Boolean(capOffEcho.highlight_color) &&
+        Boolean(capOffEcho.outline_color) &&
+        typeof capOffStyle.outline === 'boolean' &&
+        capOffStyle.outline === false &&
+        Number(capOffStyle.outlineWidth ?? -1) === 0 &&
+        capOnEcho.outline === true &&
+        Number(capOnEcho.outline_width) === 8 &&
+        typeof capOnStyle.outline === 'boolean' &&
+        capOnStyle.outline === true &&
+        Number(capOnStyle.outlineWidth ?? -1) === 8 &&
+        capOffPng.length > 5000 &&
+        capOnPng.length > 5000 &&
+        Buffer.compare(capOffPng, capOnPng) !== 0,
+      `off=(${capOffEcho.outline},${capOffEcho.outline_width}) on=(${capOnEcho.outline},${capOnEcho.outline_width}) pngDiff=${Buffer.compare(capOffPng, capOnPng) !== 0}`
+    )
+
+    // 11o. v1.3.1 R2-P0-6: ColorWheel levels (-100..100) visual & histogram verification (no 100x scale bug)
+    await callTool('set_effects', { clip_id: 'CLIP-MAC-FG', mask: false, drop_shadow: false })
+    const darkWheelRes = await callTool('set_grade', {
+      clip_ids: ['CLIP-MAC-FG'],
+      look: 'none',
+      exposure: 0,
+      contrast: 0,
+      saturation: 0,
+      shadows_level: -90,
+      midtones_level: -75,
+      highlights_level: -60
+    })
+    const darkWheelHist = (await callTool('get_histogram', { time: 0.5 })).parsed
+    const darkWheelFrame = await callTool('get_frame', { time: 0.5 })
+    const darkWheelPng = darkWheelFrame.image?.data ? Buffer.from(darkWheelFrame.image.data, 'base64') : Buffer.alloc(0)
+
+    const brightWheelRes = await callTool('set_grade', {
+      clip_ids: ['CLIP-MAC-FG'],
+      look: 'none',
+      shadows_level: 90,
+      midtones_level: 75,
+      highlights_level: 60
+    })
+    const brightWheelHist = (await callTool('get_histogram', { time: 0.5 })).parsed
+    const brightWheelFrame = await callTool('get_frame', { time: 0.5 })
+    const brightWheelPng = brightWheelFrame.image?.data ? Buffer.from(brightWheelFrame.image.data, 'base64') : Buffer.alloc(0)
+    const wheelRoomPath = join(outDir, 'v131_wheel_levels.room')
+    await callTool('save_project', { path: wheelRoomPath })
+    const wheelSaved = existsSync(wheelRoomPath) ? JSON.parse(readFileSync(wheelRoomPath, 'utf8')) : null
+    const wheelSavedClip = (wheelSaved?.project?.clips || []).find((c) => c.id === 'CLIP-MAC-FG')
+
+    if (SAVE_FRAMES_DIR) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      if (darkWheelPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v131_wheel_level_dark.png'), darkWheelPng)
+      if (brightWheelPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v131_wheel_level_bright.png'), brightWheelPng)
+    }
+
+    const lumaDark = Number(darkWheelHist?.mean_luma ?? 0)
+    const lumaBright = Number(brightWheelHist?.mean_luma ?? 0)
+    assertCheck(
+      'V131.color_wheel_levels_minus100_to_100',
+      !darkWheelRes.isError &&
+        !brightWheelRes.isError &&
+        Number(wheelSavedClip?.grade?.shadowsLevel) === 90 &&
+        Number(wheelSavedClip?.grade?.midtonesLevel) === 75 &&
+        Number(wheelSavedClip?.grade?.highlightsLevel) === 60 &&
+        lumaBright - lumaDark > 0.15 &&
+        darkWheelPng.length > 5000 &&
+        brightWheelPng.length > 5000 &&
+        Buffer.compare(darkWheelPng, brightWheelPng) !== 0,
+      `lumaDark=${lumaDark.toFixed(3)} lumaBright=${lumaBright.toFixed(3)} delta=${(lumaBright - lumaDark).toFixed(3)} saved=(${wheelSavedClip?.grade?.shadowsLevel},${wheelSavedClip?.grade?.midtonesLevel},${wheelSavedClip?.grade?.highlightsLevel})`
+    )
+
+    // 11p. v1.3.1 set_effects hue_saturation 7-enum validation (invalid rejected, all 7 valid accepted)
+    const badHueRes = await callTool('set_effects', {
+      clip_id: 'CLIP-MAC-FG',
+      hue_saturation: { on: true, range: 'ultraviolet', hue: 30 }
+    })
+    const validRanges = ['master', 'reds', 'yellows', 'greens', 'cyans', 'blues', 'magentas']
+    let validRangesOk = true
+    for (const rg of validRanges) {
+      const r = await callTool('set_effects', {
+        clip_id: 'CLIP-MAC-FG',
+        hue_saturation: { on: true, range: rg, hue: 12, saturation: 10, lightness: 0 }
+      })
+      if (r.isError) validRangesOk = false
+    }
+    assertCheck(
+      'V131.set_effects_hue_range_7_enum_guard',
+      badHueRes.isError && validRangesOk,
+      `invalidRejected=${badHueRes.isError} all7Valid=${validRangesOk}`
+    )
+
+    // 11q. v1.3.1 export(wait:true) non-blocking concurrency + X-Editroom-From: claude-app -32001 soft-disconnect & ?draft= bypass
+    const concMp4Path = join(outDir, 'v131_concurrent_wait_export.mp4')
+    const exportStartMs = Date.now()
+    const waitExpPromise = callTool('export', {
+      format: 'video',
+      height: 360,
+      quality: 'web',
+      noAudio: true,
+      wait: true,
+      output_path: concMp4Path
+    }).then((r) => ({ r, finishedAt: Date.now() }))
+
+    const readProbes = []
+    for (const delayMs of [30, 80, 140, 200]) {
+      readProbes.push(
+        sleep(delayMs).then(async () => {
+          const tReq = Date.now()
+          const r = await callTool('get_workspace_state', {})
+          return {
+            ok: !r.isError && r.parsed?.version === '1.3.1',
+            latencyMs: Date.now() - tReq,
+            finishedAt: Date.now()
+          }
+        })
+      )
+    }
+    const [waitExpOut, probeOuts] = await Promise.all([waitExpPromise, Promise.all(readProbes)])
+    const allConcOk = probeOuts.every((p) => p.ok)
+    const maxReadLatencyMs = Math.max(...probeOuts.map((p) => p.latencyMs))
+    const concFinishedBeforeOrFast =
+      probeOuts.some((p) => p.finishedAt < waitExpOut.finishedAt) || maxReadLatencyMs < 400
+    const concStreams =
+      !waitExpOut.r.isError && existsSync(concMp4Path)
+        ? probeStreams(concMp4Path)
+        : { video: 0, audio: -1 }
+
+    let claudeSoftDcOk = true
+    let claudeSoftDcDetail = 'skipped-external-endpoint'
+    if (userDataDir) {
+      const prefsPath = join(userDataDir, 'agent-connect.json')
+      writeFileSync(prefsPath, JSON.stringify({ claudeAppOff: true }), 'utf8')
+      const dcReq = await rawHttpRequest(endpoint, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Mcp-Session-Id': sessionId,
+          'X-Editroom-From': 'claude-app'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: nextId++,
+          method: 'tools/call',
+          params: { name: 'get_workspace_state', arguments: {} }
+        })
+      })
+      const dcJson = JSON.parse(dcReq.body || '{}')
+      const blocked32001 = dcReq.status === 200 && dcJson?.error?.code === -32001
+
+      // Verify internal ?draft=<token> channel still bypasses soft disconnect
+      const openDraftRes = await callTool('draft_session', { action: 'open' })
+      const softDraftTok = openDraftRes.parsed?.token || ''
+      let draftBypassOk = false
+      if (softDraftTok) {
+        const draftReq = await rawHttpRequest(`${endpoint}?draft=${encodeURIComponent(softDraftTok)}`, {
+          headers: {
+            'Content-Type': 'application/json',
+            'Mcp-Session-Id': sessionId,
+            'X-Editroom-From': 'claude-app'
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: nextId++,
+            method: 'tools/call',
+            params: { name: 'get_workspace_state', arguments: {} }
+          })
+        })
+        const draftJson = JSON.parse(draftReq.body || '{}')
+        draftBypassOk = draftReq.status === 200 && !draftJson?.error
+        await callTool('draft_session', { action: 'discard', token: softDraftTok })
+      }
+
+      // Restore connected state and confirm claude-app header succeeds again
+      writeFileSync(prefsPath, JSON.stringify({ claudeAppOff: false }), 'utf8')
+      const reReq = await rawHttpRequest(endpoint, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Mcp-Session-Id': sessionId,
+          'X-Editroom-From': 'claude-app'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: nextId++,
+          method: 'tools/call',
+          params: { name: 'get_workspace_state', arguments: {} }
+        })
+      })
+      const reJson = JSON.parse(reReq.body || '{}')
+      const reconnectedOk = reReq.status === 200 && !reJson?.error
+      claudeSoftDcOk = blocked32001 && draftBypassOk && reconnectedOk
+      claudeSoftDcDetail = `blocked32001=${blocked32001} draftBypass=${draftBypassOk} reconnected=${reconnectedOk}`
+    }
+
+    assertCheck(
+      'V131.export_wait_concurrent_and_claude_soft_dc',
+      !waitExpOut.r.isError &&
+        concStreams.video === 1 &&
+        concStreams.audio === 0 &&
+        allConcOk &&
+        concFinishedBeforeOrFast &&
+        claudeSoftDcOk,
+      `exportMs=${waitExpOut.finishedAt - exportStartMs} reads=4/4(max=${maxReadLatencyMs}ms) ${claudeSoftDcDetail}`
+    )
+
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
@@ -1436,12 +1739,21 @@ async function main() {
       endpoint = spawned.endpoint
     }
     console.log(`[MCP-SelfTest] Connected endpoint: ${endpoint} (mode=${FULL_MODE ? 'FULL' : 'STANDARD'})`)
-    await runSuite(endpoint)
+    await runSuite(endpoint, spawned?.userDataDir || '')
   } catch (err) {
     failed++
     console.error('[MCP-SelfTest] FATAL:', err instanceof Error ? err.message : String(err))
   } finally {
-    if (spawned) killSpawnedDesktop(spawned.child)
+    if (spawned) {
+      killSpawnedDesktop(spawned.child)
+      if (!KEEP_ARTIFACTS && spawned.userDataDir) {
+        try {
+          rmSync(spawned.userDataDir, { recursive: true, force: true })
+        } catch {
+          // ignore cleanup errors on locked Chromium files
+        }
+      }
+    }
   }
 
   const sec = ((Date.now() - t0) / 1000).toFixed(2)

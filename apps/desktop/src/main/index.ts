@@ -251,6 +251,17 @@ function createWindow(): BrowserWindow {
     }
   })
 
+  mainWindow.on('enter-full-screen', () => {
+    if (!mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:fullscreen-changed', true)
+    }
+  })
+  mainWindow.on('leave-full-screen', () => {
+    if (!mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:fullscreen-changed', false)
+    }
+  })
+
   mainWindow.on('ready-to-show', () => {
     console.log('[OpenEditroom] ready-to-show')
     mainWindow.show()
@@ -520,10 +531,41 @@ app.whenReady().then(() => {
     return cachedSystemFonts
   })
 
-  ipcMain.handle('media:waveform', async (_ev, filePath: string, peaksPerSec = 50) => {
+  ipcMain.handle('media:waveform', async (_ev, filePath: string, peaksPerSec = 50, reversed = false) => {
     const addon = getNativeAddon()
     if (!addon || !addon.extractWaveformAsync) return { waveformRms: new Float32Array(0), waveformRate: peaksPerSec }
-    return await addon.extractWaveformAsync(filePath, peaksPerSec)
+    const res = await addon.extractWaveformAsync(filePath, peaksPerSec, Boolean(reversed))
+    return res
+  })
+
+  let wasMaximizedBeforeFullscreen = false
+  ipcMain.handle('window:set-fullscreen', (_ev, flag: boolean) => {
+    if (!mainWin || mainWin.isDestroyed()) return false
+    try {
+      const target = Boolean(flag)
+      if (target && !mainWin.isFullScreen()) {
+        wasMaximizedBeforeFullscreen = mainWin.isMaximized()
+        mainWin.setFullScreen(true)
+      } else if (!target && mainWin.isFullScreen()) {
+        mainWin.setFullScreen(false)
+        if (wasMaximizedBeforeFullscreen && !mainWin.isMaximized()) {
+          mainWin.maximize()
+        }
+        wasMaximizedBeforeFullscreen = false
+      }
+      return mainWin.isFullScreen()
+    } catch {
+      return false
+    }
+  })
+
+  ipcMain.handle('window:is-fullscreen', () => {
+    if (!mainWin || mainWin.isDestroyed()) return false
+    try {
+      return mainWin.isFullScreen()
+    } catch {
+      return false
+    }
   })
 
   ipcMain.handle('project:sync', (_ev, roomJson: string, title?: string, filePath?: string) => {
@@ -749,6 +791,8 @@ app.whenReady().then(() => {
         reframeX?: number
         reframeY?: number
         upscaleFsr1?: boolean
+        quality?: 'high' | 'web'
+        noAudio?: boolean
       }
     ) => {
       const addon = getNativeAddon()
@@ -762,6 +806,7 @@ app.whenReady().then(() => {
       if (saveRes.canceled || !saveRes.filePath) {
         return { ok: false, error: 'Canceled', encoder: '', framesWritten: 0, durationSec: 0 }
       }
+      const noAudio = Boolean(opts.noAudio)
       const nativeOpts: Record<string, unknown> = {
         outputPath: saveRes.filePath,
         format: opts.format,
@@ -770,11 +815,14 @@ app.whenReady().then(() => {
         width: opts.width,
         height: opts.height,
         rangeOnly: opts.rangeOnly,
-        upscaleFsr1: opts.upscaleFsr1 ?? true
+        upscaleFsr1: opts.upscaleFsr1 ?? true,
+        includeAudio: !noAudio,
+        noAudio
       }
       if (typeof opts.targetLufs === 'number') nativeOpts.targetLufs = opts.targetLufs
       if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
       if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
+      if (opts.quality) nativeOpts.quality = opts.quality
       return addon.exportProjectAsync
         ? await addon.exportProjectAsync(roomJson, nativeOpts)
         : addon.exportProject(roomJson, nativeOpts)
@@ -819,6 +867,7 @@ app.whenReady().then(() => {
       if (saveRes.canceled || !saveRes.filePath) {
         return { ok: false, canceled: true, error: 'Canceled' }
       }
+      const noAudio = Boolean(opts.noAudio)
       const nativeOpts: Record<string, unknown> = {
         outputPath: saveRes.filePath,
         format: opts.format,
@@ -827,13 +876,14 @@ app.whenReady().then(() => {
         width: opts.width,
         height: opts.height,
         rangeOnly: opts.rangeOnly,
-        upscaleFsr1: opts.upscaleFsr1 ?? true
+        upscaleFsr1: opts.upscaleFsr1 ?? true,
+        includeAudio: !noAudio,
+        noAudio
       }
       if (typeof opts.targetLufs === 'number') nativeOpts.targetLufs = opts.targetLufs
       if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
       if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
       if (opts.quality) nativeOpts.quality = opts.quality
-      if (opts.noAudio) nativeOpts.noAudio = true
 
       const job = exportQueue.enqueue(roomJson, nativeOpts, {
         outputPath: saveRes.filePath,

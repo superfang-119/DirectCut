@@ -166,7 +166,9 @@ export interface CaptionStyle {
   highlight: boolean
   textColor?: RGBA
   highlightColor?: RGBA
-  outline?: number
+  /** Original Editroom .room schema stores boolean `outline`, paired with extended `outlineWidth` */
+  outline?: boolean | number
+  outlineWidth?: number
   outlineColor?: RGBA
 }
 
@@ -340,9 +342,38 @@ export function defaultCaptionTrack(): CaptionTrack {
     style: {
       size: 64,
       y: 0.78,
-      highlight: true
+      highlight: true,
+      outline: true,
+      outlineWidth: 5
     },
     overrides: []
+  }
+}
+
+export function resolveCaptionOutline(style: CaptionStyle | undefined): { enabled: boolean; width: number } {
+  if (!style) return { enabled: true, width: 5 }
+  const rawOutline = style.outline
+  const rawWidth = typeof style.outlineWidth === 'number' && Number.isFinite(style.outlineWidth) ? Math.max(0, style.outlineWidth) : undefined
+  if (typeof rawOutline === 'boolean') {
+    if (!rawOutline) return { enabled: false, width: 0 }
+    return { enabled: true, width: rawWidth !== undefined && rawWidth > 0 ? rawWidth : 5 }
+  }
+  if (typeof rawOutline === 'number' && Number.isFinite(rawOutline)) {
+    const w = Math.max(0, rawOutline)
+    return { enabled: w > 0, width: w }
+  }
+  if (rawWidth !== undefined) {
+    return { enabled: rawWidth > 0, width: rawWidth }
+  }
+  return { enabled: true, width: 5 }
+}
+
+export function normalizeCaptionStyle(raw: CaptionStyle): CaptionStyle {
+  const { enabled, width } = resolveCaptionOutline(raw)
+  return {
+    ...raw,
+    outline: enabled,
+    outlineWidth: enabled ? width : 0
   }
 }
 
@@ -544,6 +575,115 @@ export function clipSourceLength(c: Clip): number {
   if (!clipPlaysSource(c)) return c.duration * safeSpeed(c.speed)
   if (c.ramp) return Math.max(0, clipSourceTimeAt(c, c.start + c.duration) - c.sourceStart)
   return Math.max(0, c.duration * safeSpeed(c.speed))
+}
+
+export function clipDisplaySourceTimeAt(
+  c: Clip,
+  assetDuration: number | undefined,
+  timelineSec: number
+): number {
+  const src = clipSourceTimeAt(c, timelineSec)
+  if (c.reversed && assetDuration && assetDuration > 0) {
+    return Math.max(0, Math.min(assetDuration, assetDuration - src))
+  }
+  return Math.max(0, src)
+}
+
+export function retimeClipDuration(
+  c: Clip,
+  nextSpeed: number,
+  nextRamp: SpeedRamp | undefined,
+  fps: number
+): number {
+  const minDur = 1 / Math.max(1, fps || 30)
+  if (!clipPlaysSource(c)) return Math.max(minDur, c.duration)
+  const srcLen = Math.max(1e-4, clipSourceLength(c))
+  const sp = Math.max(0.05, Math.min(100, nextSpeed))
+  const rawDur = nextRamp
+    ? speedRampSpan(nextRamp, c.sourceStart, c.sourceStart + srcLen, sp)
+    : srcLen / sp
+  return Math.max(minDur, Number.isFinite(rawDur) ? rawDur : c.duration)
+}
+
+export function expandLinkedClipIds(
+  p: Project,
+  ids: Iterable<string>,
+  includeLocked = false
+): Set<string> {
+  const seed = new Set(ids)
+  const out = new Set<string>()
+  const linkIds = new Set<string>()
+  for (const c of p.clips) {
+    if (!seed.has(c.id)) continue
+    if (!includeLocked && isTrackLocked(p, c.trackID)) continue
+    out.add(c.id)
+    if (c.linkID) linkIds.add(c.linkID)
+  }
+  if (linkIds.size > 0) {
+    for (const c of p.clips) {
+      if (c.linkID && linkIds.has(c.linkID)) {
+        if (!includeLocked && isTrackLocked(p, c.trackID)) continue
+        out.add(c.id)
+      }
+    }
+  }
+  return out
+}
+
+export function ensureUnlockedTrack(
+  p: Project,
+  kind: 'video' | 'audio',
+  preferredTrackId?: string
+): { project: Project; trackId: string } {
+  const list = kind === 'video' ? p.videoTracks : p.audioTracks
+  if (preferredTrackId) {
+    const pref = list.find((t) => t.id === preferredTrackId && !t.locked)
+    if (pref) return { project: p, trackId: pref.id }
+  }
+  const existing = list.find((t) => !t.locked)
+  if (existing) return { project: p, trackId: existing.id }
+  const created: Track = {
+    id: makeUuid(),
+    kind,
+    hidden: false,
+    muted: false,
+    gainDB: 0,
+    solo: false,
+    locked: false,
+    duckDB: -12
+  }
+  const nextProj: Project =
+    kind === 'video'
+      ? { ...p, videoTracks: [...p.videoTracks, created] }
+      : { ...p, audioTracks: [...p.audioTracks, created] }
+  return { project: nextProj, trackId: created.id }
+}
+
+export function clampTransformOffsets(tf: ClipTransform, hasMask = false): ClipTransform {
+  const scale = Math.max(0.1, tf.scale || 1)
+  if (hasMask || scale <= 1.0001) {
+    const clampFull = (v: number): number => Number(Math.max(-1, Math.min(1, v)).toFixed(4))
+    const next: ClipTransform = {
+      ...tf,
+      scale,
+      x: clampFull(tf.x || 0),
+      y: clampFull(tf.y || 0)
+    }
+    if (tf.xMove) next.xMove = { ...tf.xMove, from: clampFull(tf.xMove.from) }
+    if (tf.yMove) next.yMove = { ...tf.yMove, from: clampFull(tf.yMove.from) }
+    return next
+  }
+  const maxOff = (scale - 1) * 0.5
+  const clampVal = (v: number): number => Math.max(-maxOff, Math.min(maxOff, v))
+  const next: ClipTransform = {
+    ...tf,
+    scale,
+    x: Number(clampVal(tf.x || 0).toFixed(4)),
+    y: Number(clampVal(tf.y || 0).toFixed(4))
+  }
+  if (tf.xMove) next.xMove = { ...tf.xMove, from: Number(clampVal(tf.xMove.from).toFixed(4)) }
+  if (tf.yMove) next.yMove = { ...tf.yMove, from: Number(clampVal(tf.yMove.from).toFixed(4)) }
+  return next
 }
 
 // ---------- ZoomMove / AxisMove keyframe fit & shift on trim/split ----------
@@ -758,9 +898,16 @@ export function normalizeLoadedProject(raw: Project): Project {
   })
 
   const nextHistory = normalizeMagicHistory(raw.magicHistory)
+  const nextCaptions = raw.captions
+    ? {
+        ...raw.captions,
+        style: normalizeCaptionStyle(raw.captions.style)
+      }
+    : undefined
   return {
     ...raw,
     clips: nextClips,
+    ...(nextCaptions ? { captions: nextCaptions } : {}),
     ...(nextHistory ? { magicHistory: nextHistory } : raw.magicHistory ? { magicHistory: undefined } : {})
   }
 }

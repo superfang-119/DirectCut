@@ -1,7 +1,17 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import type { AppLanguage } from '../i18n'
 import { getWaveBTranslations } from '../i18nWaveB'
-import { projectDuration, type CaptionOverride, type Clip, type Marker, type MediaAsset, type Project } from '../types/project'
+import {
+  clipDisplaySourceTimeAt,
+  clipSourceTimeAt,
+  expandLinkedClipIds,
+  projectDuration,
+  type CaptionOverride,
+  type Clip,
+  type Marker,
+  type MediaAsset,
+  type Project
+} from '../types/project'
 import type { MagicMarks, TimelineCanvasHandle, TimelineClipSpec } from '../types/magicAnim'
 import { CAPTION_ROW_H } from './TimelineToolbarAndHeaders'
 
@@ -36,11 +46,12 @@ interface TimelineCanvasProps {
   onSelectionChange: (ids: Set<string>, primaryId: string | null) => void
   onSplitAt: (timeSec: number, clipId?: string) => void
   onMoveOrTrimClip: (clipId: string, nextStart: number, nextDuration: number, nextSourceStart: number, nextTrackID: string, stickyDelta?: number) => void
+  onTrimClips?: (edits: Array<{ clipId: string; start: number; duration: number; sourceStart: number }>, stickyTrackId?: string) => void
   onMoveClips: (moves: Array<{ clipId: string; start: number; trackID: string }>) => void
   onFadeClip: (clipId: string, side: 'in' | 'out', nextFadeSec: number) => void
   onSetClipGainLive?: (clipId: string, nextGainDb: number) => void
   onSetClipTransitionDurationLive?: (clipId: string, nextDur: number) => void
-  onAltCloneMove?: (clipId: string, targetStart: number, targetTrackId: string) => void
+  onAltCloneMove?: (moves: Array<{ clipId: string; start: number; trackID: string }>) => void
   onMutateProject?: (fn: (prev: Project) => Project) => void
   onLiveProject?: (fn: (prev: Project) => Project) => void
   onDropAssetAt: (assetId: string, startSec: number, trackId?: string) => void
@@ -107,10 +118,31 @@ type DragMode =
       altClone: boolean
       cloneStart: number
       cloneTrackID: string
-      group: Array<{ clipId: string; origStart: number; origTrackID: string }>
+      group: Array<{ clipId: string; origStart: number; origTrackID: string; origDuration: number; kind: Clip['kind'] }>
+      cloneMoves: Array<{ clipId: string; start: number; trackID: string; duration: number }>
     }
-  | { kind: 'trim-left'; clipId: string; origStart: number; origDuration: number; origSourceStart: number; speed: number; startX: number }
-  | { kind: 'trim-right'; clipId: string; origStart: number; origDuration: number; origSourceStart: number; speed: number; startX: number }
+  | {
+      kind: 'trim-left'
+      clipId: string
+      trackID: string
+      origStart: number
+      origDuration: number
+      origSourceStart: number
+      speed: number
+      startX: number
+      group: Array<{ clipId: string; origStart: number; origDuration: number; origSourceStart: number; speed: number }>
+    }
+  | {
+      kind: 'trim-right'
+      clipId: string
+      trackID: string
+      origStart: number
+      origDuration: number
+      origSourceStart: number
+      speed: number
+      startX: number
+      group: Array<{ clipId: string; origStart: number; origDuration: number; origSourceStart: number; speed: number }>
+    }
   | { kind: 'fade-in'; clipId: string; origStart: number; origDuration: number; origFadeOut: number; curFade: number }
   | { kind: 'fade-out'; clipId: string; origStart: number; origDuration: number; origFadeIn: number; curFade: number }
   | { kind: 'gain'; clipId: string; origGainDB: number; startY: number; curGainDB: number }
@@ -196,6 +228,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   onSelectionChange,
   onSplitAt,
   onMoveOrTrimClip,
+  onTrimClips,
   onMoveClips,
   onFadeClip,
   onSetClipGainLive,
@@ -669,7 +702,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             for (let tx = x + firstIdx * tileW; tx < visEnd; tx += tileW) {
               let drawIm = refImg
               if (readyStrip.length > 1) {
-                const srcT = c.sourceStart + ((tx - x + tileW * 0.5) / pps) * Math.max(0.1, c.speed)
+                const localSec = (tx - x + tileW * 0.5) / pps
+                const srcT = clipDisplaySourceTimeAt(c, assetDur, c.start + localSec)
                 const frac = Math.max(0, Math.min(0.999, srcT / assetDur))
                 drawIm = readyStrip[Math.floor(frac * readyStrip.length)] ?? refImg
               }
@@ -691,8 +725,9 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           ctx.beginPath()
           ctx.moveTo(x, y + ch)
           const wfRate = 50
+          const assetDur = asset?.duration
           for (let px = 0; px <= cw; px += 2) {
-            const srcT = c.sourceStart + (px / pps) * c.speed
+            const srcT = clipDisplaySourceTimeAt(c, assetDur, c.start + px / pps)
             const idx = Math.min(wf.length - 1, Math.max(0, Math.floor(srcT * wfRate)))
             const v = Math.min(1, wf[idx] * 2.2)
             ctx.lineTo(x + px, y + ch - Math.max(1, v * (ch - 6)))
@@ -967,12 +1002,16 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.strokeRect(x0 + 0.5, y0 + 0.5, mw, mh)
           }
 
-          // Alt-drag clone ghost preview
+          // Alt-drag clone ghost preview (supports single, linked A/V pair, or multi-select group)
           if (drag && drag.kind === 'move' && drag.altClone && drag.moved) {
-            const row = trackIndexById.get(drag.cloneTrackID)
-            if (row !== undefined) {
-              const gx = timeToX(drag.cloneStart)
-              const gw = Math.max(16, drag.origDuration * pps)
+            const ghosts = drag.cloneMoves.length > 0
+              ? drag.cloneMoves
+              : [{ clipId: drag.clipId, start: drag.cloneStart, trackID: drag.cloneTrackID, duration: drag.origDuration }]
+            for (const g of ghosts) {
+              const row = trackIndexById.get(g.trackID)
+              if (row === undefined) continue
+              const gx = timeToX(g.start)
+              const gw = Math.max(16, g.duration * pps)
               const gy = tracksTop + row * rowHeight + 5
               const gh = rowHeight - 10
               ctx.save()
@@ -985,9 +1024,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
               ctx.fill()
               ctx.stroke()
               ctx.setLineDash([])
-              ctx.fillStyle = '#ffffff'
-              ctx.font = '600 10px "Cascadia Mono", Consolas, monospace'
-              ctx.fillText(`+ Copy @ ${drag.cloneStart.toFixed(2)}s`, gx + 6, gy + 16)
+              if (g.clipId === drag.clipId) {
+                ctx.fillStyle = '#ffffff'
+                ctx.font = '600 10px "Cascadia Mono", Consolas, monospace'
+                const countTag = ghosts.length > 1 ? ` (${ghosts.length})` : ''
+                ctx.fillText(`+ Copy${countTag} @ ${g.start.toFixed(2)}s`, gx + 6, gy + 16)
+              }
               ctx.restore()
             }
           }
@@ -1385,41 +1427,76 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     }
 
     if (hit.edge === 'left') {
-      onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+      const keepMulti = selectedClipIds.size > 1 && selectedClipIds.has(hit.clip.id)
+      const seedIds = keepMulti ? selectedClipIds : new Set([hit.clip.id])
+      if (!keepMulti) onSelectionChange(seedIds, hit.clip.id)
+      const linkedIds = expandLinkedClipIds(project, seedIds)
+      const trimGroup = project.clips
+        .filter((c) => linkedIds.has(c.id))
+        .map((c) => ({
+          clipId: c.id,
+          origStart: c.start,
+          origDuration: c.duration,
+          origSourceStart: c.sourceStart,
+          speed: c.speed
+        }))
       dragRef.current = {
         kind: 'trim-left',
         clipId: hit.clip.id,
+        trackID: hit.clip.trackID,
         origStart: hit.clip.start,
         origDuration: hit.clip.duration,
         origSourceStart: hit.clip.sourceStart,
         speed: hit.clip.speed,
-        startX: e.clientX
+        startX: e.clientX,
+        group: trimGroup
       }
       return
     }
 
     if (hit.edge === 'right') {
-      onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+      const keepMulti = selectedClipIds.size > 1 && selectedClipIds.has(hit.clip.id)
+      const seedIds = keepMulti ? selectedClipIds : new Set([hit.clip.id])
+      if (!keepMulti) onSelectionChange(seedIds, hit.clip.id)
+      const linkedIds = expandLinkedClipIds(project, seedIds)
+      const trimGroup = project.clips
+        .filter((c) => linkedIds.has(c.id))
+        .map((c) => ({
+          clipId: c.id,
+          origStart: c.start,
+          origDuration: c.duration,
+          origSourceStart: c.sourceStart,
+          speed: c.speed
+        }))
       dragRef.current = {
         kind: 'trim-right',
         clipId: hit.clip.id,
+        trackID: hit.clip.trackID,
         origStart: hit.clip.start,
         origDuration: hit.clip.duration,
         origSourceStart: hit.clip.sourceStart,
         speed: hit.clip.speed,
-        startX: e.clientX
+        startX: e.clientX,
+        group: trimGroup
       }
       return
     }
 
     const wasAlreadyMulti = selectedClipIds.size > 1 && selectedClipIds.has(hit.clip.id)
-    const activeIds = wasAlreadyMulti ? selectedClipIds : new Set([hit.clip.id])
+    const rawActiveIds = wasAlreadyMulti ? selectedClipIds : new Set([hit.clip.id])
     if (!wasAlreadyMulti) {
-      onSelectionChange(activeIds, hit.clip.id)
+      onSelectionChange(rawActiveIds, hit.clip.id)
     }
+    const expandedIds = expandLinkedClipIds(project, rawActiveIds)
     const group = project.clips
-      .filter((c) => activeIds.has(c.id))
-      .map((c) => ({ clipId: c.id, origStart: c.start, origTrackID: c.trackID }))
+      .filter((c) => expandedIds.has(c.id))
+      .map((c) => ({
+        clipId: c.id,
+        origStart: c.start,
+        origTrackID: c.trackID,
+        origDuration: c.duration,
+        kind: c.kind
+      }))
 
     dragRef.current = {
       kind: 'move',
@@ -1430,10 +1507,16 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       startX: e.clientX,
       moved: false,
       wasAlreadyMulti,
-      altClone: e.altKey && !wasAlreadyMulti,
+      altClone: e.altKey,
       cloneStart: hit.clip.start,
       cloneTrackID: hit.clip.trackID,
-      group
+      group,
+      cloneMoves: group.map((g) => ({
+        clipId: g.clipId,
+        start: g.origStart,
+        trackID: g.origTrackID,
+        duration: g.origDuration
+      }))
     }
   }
 
@@ -1623,78 +1706,125 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     if (d.kind === 'move') {
       if (Math.abs(e.clientX - d.startX) > 2) d.moved = true
       const exclude = d.altClone ? undefined : new Set(d.group.map((g) => g.clipId))
+      const minOrig = Math.min(...d.group.map((g) => g.origStart))
+      const snappedPrimary = snapTime(Math.max(0, d.origStart + dt), exclude)
+      const appliedDt = Math.max(-minOrig, snappedPrimary - d.origStart)
+
+      // Determine target track for primary clip (and any group peers on the same original track)
+      const rowIdx = Math.floor((y - tracksTop) / rowHeight)
+      let targetTrackID = d.origTrackID
+      if (rowIdx >= 0 && rowIdx < orderedTracks.length) {
+        const candTrack = orderedTracks[rowIdx]
+        const clip = project.clips.find((c) => c.id === d.clipId)
+        const needKind = clip?.kind === 'audio' ? 'audio' : 'video'
+        if (candTrack.kind === needKind && !candTrack.locked) targetTrackID = candTrack.id
+      }
+
+      const computedMoves = d.group.map((g) => ({
+        clipId: g.clipId,
+        start: Math.max(0, g.origStart + appliedDt),
+        trackID: g.origTrackID === d.origTrackID ? targetTrackID : g.origTrackID,
+        duration: g.origDuration
+      }))
+
       if (d.altClone) {
-        const targetStart = snapTime(Math.max(0, d.origStart + dt), exclude)
-        const rowIdx = Math.floor((y - tracksTop) / rowHeight)
-        let targetTrackID = d.origTrackID
-        if (rowIdx >= 0 && rowIdx < orderedTracks.length) {
-          const candTrack = orderedTracks[rowIdx]
-          const clip = project.clips.find((c) => c.id === d.clipId)
-          const needKind = clip?.kind === 'audio' ? 'audio' : 'video'
-          if (candTrack.kind === needKind && !candTrack.locked) targetTrackID = candTrack.id
-        }
-        d.cloneStart = targetStart
+        d.cloneStart = Math.max(0, d.origStart + appliedDt)
         d.cloneTrackID = targetTrackID
+        d.cloneMoves = computedMoves
         return
       }
       if (d.group.length > 1) {
-        const minOrig = Math.min(...d.group.map((g) => g.origStart))
-        const snappedPrimary = snapTime(Math.max(0, d.origStart + dt), exclude)
-        const appliedDt = Math.max(-minOrig, snappedPrimary - d.origStart)
-        onMoveClips(
-          d.group.map((g) => ({
-            clipId: g.clipId,
-            start: Math.max(0, g.origStart + appliedDt),
-            trackID: g.origTrackID
-          }))
-        )
+        onMoveClips(computedMoves.map((m) => ({ clipId: m.clipId, start: m.start, trackID: m.trackID })))
       } else {
-        const targetStart = snapTime(Math.max(0, d.origStart + dt), exclude)
-        const rowIdx = Math.floor((y - tracksTop) / rowHeight)
-        let targetTrackID = d.origTrackID
-        if (rowIdx >= 0 && rowIdx < orderedTracks.length) {
-          const candTrack = orderedTracks[rowIdx]
-          const clip = project.clips.find((c) => c.id === d.clipId)
-          const needKind = clip?.kind === 'audio' ? 'audio' : 'video'
-          if (candTrack.kind === needKind && !candTrack.locked) targetTrackID = candTrack.id
-        }
-        onMoveOrTrimClip(d.clipId, targetStart, d.origDuration, -1, targetTrackID)
+        onMoveOrTrimClip(d.clipId, Math.max(0, d.origStart + appliedDt), d.origDuration, -1, targetTrackID)
       }
     } else if (d.kind === 'trim-left') {
       const minDur = 0.1
-      const maxStart = d.origStart + d.origDuration - minDur
-      const rawStart = Math.max(0, Math.min(maxStart, d.origStart + dt))
-      const snappedStart = Math.min(maxStart, snapTime(rawStart, new Set([d.clipId])))
+      const groupExclude = new Set(d.group.map((g) => g.clipId))
+      let minAllowedDelta = -d.origStart
+      let maxAllowedDelta = d.origDuration - minDur
+      for (const g of d.group) {
+        minAllowedDelta = Math.max(minAllowedDelta, -g.origStart)
+        maxAllowedDelta = Math.min(maxAllowedDelta, g.origDuration - minDur)
+      }
+      const rawStart = Math.max(d.origStart + minAllowedDelta, Math.min(d.origStart + maxAllowedDelta, d.origStart + dt))
+      const snappedStart = Math.max(
+        d.origStart + minAllowedDelta,
+        Math.min(d.origStart + maxAllowedDelta, snapTime(rawStart, groupExclude))
+      )
       const delta = snappedStart - d.origStart
-      const nextSource = Math.max(0, d.origSourceStart + delta * d.speed)
-      onMoveOrTrimClip(d.clipId, snappedStart, d.origDuration - delta, nextSource, '')
-      // Live source-frame trim preview in main viewer
+
+      const edits = d.group.map((g) => {
+        const nextStart = Math.max(0, g.origStart + delta)
+        const nextDur = Math.max(minDur, g.origDuration - delta)
+        const nextSource = Math.max(0, g.origSourceStart + delta * g.speed)
+        return { clipId: g.clipId, start: nextStart, duration: nextDur, sourceStart: nextSource }
+      })
+      if (onTrimClips) {
+        onTrimClips(edits)
+      } else {
+        const primaryEdit = edits.find((ed) => ed.clipId === d.clipId) ?? edits[0]
+        if (primaryEdit) onMoveOrTrimClip(primaryEdit.clipId, primaryEdit.start, primaryEdit.duration, primaryEdit.sourceStart, '')
+      }
+      // Live source-frame trim preview in main viewer (respects reversed & SpeedRamp)
       if (onTrimSourcePreview) {
         const now = performance.now()
         if (now - lastTrimPreviewTsRef.current >= 50) {
           lastTrimPreviewTsRef.current = now
           const clip = project.clips.find((c) => c.id === d.clipId)
           const asset = clip?.assetID ? project.assets.find((a) => a.id === clip.assetID) : undefined
-          if (asset && asset.kind === 'video') {
-            onTrimSourcePreview(asset, nextSource, `${asset.name} IN ${nextSource.toFixed(2)}s`)
+          if (clip && asset && asset.kind === 'video') {
+            const virtualClip: Clip = { ...clip, start: d.origStart, duration: d.origDuration, sourceStart: d.origSourceStart }
+            const previewSrc = clipDisplaySourceTimeAt(virtualClip, asset.duration, snappedStart)
+            onTrimSourcePreview(asset, previewSrc, `${asset.name} IN ${previewSrc.toFixed(2)}s`)
           }
         }
       }
     } else if (d.kind === 'trim-right') {
       const minDur = 0.1
-      const rawEnd = Math.max(d.origStart + minDur, d.origStart + d.origDuration + dt)
-      const snappedEnd = Math.max(d.origStart + minDur, snapTime(rawEnd, new Set([d.clipId])))
-      const nextDur = snappedEnd - d.origStart
-      const stickyDelta = stickyOn ? nextDur - d.origDuration : undefined
-      onMoveOrTrimClip(d.clipId, d.origStart, nextDur, -1, '', stickyDelta)
+      const groupExclude = new Set(d.group.map((g) => g.clipId))
+      let minAllowedDelta = minDur - d.origDuration
+      for (const g of d.group) {
+        minAllowedDelta = Math.max(minAllowedDelta, minDur - g.origDuration)
+      }
+      const rawEnd = Math.max(d.origStart + d.origDuration + minAllowedDelta, d.origStart + d.origDuration + dt)
+      const snappedEnd = Math.max(
+        d.origStart + d.origDuration + minAllowedDelta,
+        snapTime(rawEnd, groupExclude)
+      )
+      const delta = snappedEnd - (d.origStart + d.origDuration)
+      const nextDur = Math.max(minDur, d.origDuration + delta)
+
+      const edits = d.group.map((g) => ({
+        clipId: g.clipId,
+        start: g.origStart,
+        duration: Math.max(minDur, g.origDuration + delta),
+        sourceStart: -1
+      }))
+      if (onTrimClips) {
+        onTrimClips(edits, stickyOn ? d.trackID : undefined)
+      } else {
+        const stickyDelta = stickyOn ? nextDur - d.origDuration : undefined
+        onMoveOrTrimClip(d.clipId, d.origStart, nextDur, -1, '', stickyDelta)
+      }
       if (onTrimSourcePreview) {
         const now = performance.now()
         if (now - lastTrimPreviewTsRef.current >= 50) {
           lastTrimPreviewTsRef.current = now
           const clip = project.clips.find((c) => c.id === d.clipId)
           const asset = clip?.assetID ? project.assets.find((a) => a.id === clip.assetID) : undefined
-          if (asset && asset.kind === 'video') {
-            const outSrc = Math.max(0, d.origSourceStart + nextDur * d.speed - 0.04)
+          if (clip && asset && asset.kind === 'video') {
+            const virtualClip: Clip = { ...clip, start: d.origStart, duration: nextDur, sourceStart: d.origSourceStart }
+            const outTimelineT = Math.max(d.origStart, d.origStart + nextDur - 0.04)
+            const outSrc = clip.ramp
+              ? clipDisplaySourceTimeAt(virtualClip, asset.duration, outTimelineT)
+              : clipDisplaySourceTimeAt(
+                  { ...virtualClip, sourceStart: d.origSourceStart },
+                  asset.duration,
+                  outTimelineT
+                )
+            // Keep clipSourceTimeAt referenced cleanly
+            void clipSourceTimeAt
             onTrimSourcePreview(asset, outSrc, `${asset.name} OUT ${outSrc.toFixed(2)}s`)
           }
         }
@@ -1729,7 +1859,10 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
       } else if (d.kind === 'move') {
         if (d.altClone && d.moved) {
-          onAltCloneMove?.(d.clipId, d.cloneStart, d.cloneTrackID)
+          const moves = d.cloneMoves.length > 0
+            ? d.cloneMoves.map((m) => ({ clipId: m.clipId, start: m.start, trackID: m.trackID }))
+            : [{ clipId: d.clipId, start: d.cloneStart, trackID: d.cloneTrackID }]
+          onAltCloneMove?.(moves)
         } else if (!d.moved && d.wasAlreadyMulti) {
           onSelectionChange(new Set([d.clipId]), d.clipId)
         } else if (d.moved) {

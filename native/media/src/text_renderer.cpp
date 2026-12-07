@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <list>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -767,30 +768,54 @@ std::vector<CachedTranscriptWord> load_cached_transcript_words(const std::string
 }
 
 std::vector<SrtCue> load_sidecar_srt_cached(const std::string& media_path) {
+    struct Entry {
+        std::string found_path;
+        int64_t mtime = -1;
+        std::vector<SrtCue> cues;
+    };
     static std::mutex mu;
-    static std::unordered_map<std::string, std::vector<SrtCue>> cache;
-    std::lock_guard<std::mutex> lk(mu);
-    auto it = cache.find(media_path);
-    if (it != cache.end()) return it->second;
+    static std::unordered_map<std::string, Entry> cache;
 
-    std::vector<SrtCue> cues;
     const std::filesystem::path mp = utf8_to_path(media_path);
     std::error_code ec;
+    std::filesystem::path chosen;
+    int64_t cur_mtime = -1;
     for (const char* ext : {".srt", ".vtt"}) {
         std::filesystem::path sub_path = mp;
         sub_path.replace_extension(ext);
-        if (!std::filesystem::exists(sub_path, ec)) continue;
-        std::ifstream ifs(sub_path, std::ios::binary);
-        if (!ifs) continue;
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        const auto parsed = parse_subtitle_text(oss.str());
-        for (const auto& sc : parsed) {
-            cues.push_back({sc.start, sc.end, sc.text});
+        if (std::filesystem::exists(sub_path, ec)) {
+            chosen = sub_path;
+            cur_mtime = std::filesystem::last_write_time(sub_path, ec).time_since_epoch().count();
+            break;
         }
-        if (!cues.empty()) break;
     }
-    cache[media_path] = cues;
+    const std::string chosen_utf8 = chosen.empty() ? "" : path_to_utf8(chosen);
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = cache.find(media_path);
+        if (it != cache.end() && it->second.found_path == chosen_utf8 && it->second.mtime == cur_mtime) {
+            return it->second.cues;
+        }
+    }
+
+    std::vector<SrtCue> cues;
+    if (!chosen.empty()) {
+        std::ifstream ifs(chosen, std::ios::binary);
+        if (ifs) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            const auto parsed = parse_subtitle_text(oss.str());
+            for (const auto& sc : parsed) {
+                cues.push_back({sc.start, sc.end, sc.text});
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        cache[media_path] = {chosen_utf8, cur_mtime, cues};
+    }
     return cues;
 }
 
@@ -1028,9 +1053,9 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     ts.x = 0.5;
     ts.y = std::clamp(style.y, 0.1, 0.95);
 
-    const double out_w_px = style.outline.has_value()
-        ? std::clamp(*style.outline, 0.0, 40.0)
-        : std::max(3.0, ts.size * 0.08);
+    const double out_w_px = !style.outline
+        ? 0.0
+        : std::clamp(style.outline_width.value_or(std::max(3.0, ts.size * 0.08)), 0.0, 40.0);
     if (out_w_px > 0.05) {
         ts.outline = TextOutline{true, style.outline_color.value_or(RGBA::black()), out_w_px};
     } else {
@@ -1162,20 +1187,80 @@ std::vector<SubtitleCue> collect_project_export_cues(const Project& project, boo
         return cues;
     }
 
-    // Fallback: project timeline cues from sidecar .srt files of active media clips.
+    // Dynamic clip-bound captions: prefer disk word-level Transcripts/*.json, falling back to sidecar .srt/.vtt.
+    bool any_captioned = false;
     for (const auto& c : project.clips) {
-        if (!c.asset_id.has_value() || !clip_uses_source(c.kind)) continue;
+        if (c.captioned.value_or(false)) { any_captioned = true; break; }
+    }
+    std::set<std::string> seen_links;
+    for (const auto& c : project.clips) {
+        if (!c.asset_id.has_value() || !clip_uses_source(c.kind) || c.is_reversed()) continue;
+        if (any_captioned && !c.captioned.value_or(false)) continue;
+        // Avoid duplicating cues when linked video + audio share the same source interval.
+        if (c.link_id.has_value()) {
+            if (seen_links.count(*c.link_id)) continue;
+            seen_links.insert(*c.link_id);
+        }
         const auto* asset = project.find_asset(*c.asset_id);
         if (!asset) continue;
-        const auto sidecar = load_sidecar_srt_cached(asset->path);
         const double sp = std::max(0.05, c.speed);
-        const double src_end = c.source_start + c.duration * sp;
+        const double src_start = c.source_start;
+        const double src_end = c.source_start + c.source_length();
+
+        const auto twords = load_cached_transcript_words(asset->path);
+        if (!twords.empty()) {
+            // Collect transcript words overlapping this clip's source span.
+            std::vector<CachedTranscriptWord> in_span;
+            for (const auto& w : twords) {
+                const double mid = 0.5 * (w.start + w.end);
+                if (mid >= src_start && mid < src_end) in_span.push_back(w);
+            }
+            size_t ps = 0;
+            for (size_t i = 0; i < in_span.size(); ++i) {
+                const bool gap_break = (i + 1 < in_span.size()) && ((in_span[i + 1].start - in_span[i].end) > 0.65);
+                const char last_ch = in_span[i].text.empty() ? '\0' : in_span[i].text.back();
+                const bool punct_break = (last_ch == '.' || last_ch == '!' || last_ch == '?');
+                const bool len_break = (i - ps + 1 >= 7);
+                if (gap_break || punct_break || len_break || i + 1 == in_span.size()) {
+                    const double s0 = std::max(in_span[ps].start, src_start);
+                    const double s1 = std::min(in_span[i].end, src_end);
+                    const double tl_s = c.start + (s0 - src_start) / sp;
+                    const double tl_e = std::min(c.end(), std::max(tl_s + 0.15, c.start + (s1 - src_start) / sp));
+                    std::string joined;
+                    if (apply_fixes && project.asset_caption_fixes.has_value()) {
+                        auto fit = project.asset_caption_fixes->find(asset->id);
+                        if (fit != project.asset_caption_fixes->end()) {
+                            for (const auto& afx : fit->second) {
+                                if (std::abs(afx.start - in_span[ps].start) < 0.25 && !afx.text.empty()) {
+                                    joined = afx.text;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (joined.empty()) {
+                        for (size_t wi = ps; wi <= i; ++wi) {
+                            if (!joined.empty()) joined.push_back(' ');
+                            joined += in_span[wi].text;
+                        }
+                    }
+                    std::string body = apply_fixes ? apply_caption_fixes_text(project, joined) : joined;
+                    if (!body.empty() && tl_e > tl_s + 0.05) {
+                        cues.push_back({tl_s, tl_e, std::move(body)});
+                    }
+                    ps = i + 1;
+                }
+            }
+            continue;
+        }
+
+        const auto sidecar = load_sidecar_srt_cached(asset->path);
         for (const auto& sc : sidecar) {
-            if (sc.end <= c.source_start || sc.start >= src_end) continue;
-            const double s0 = std::max(sc.start, c.source_start);
+            if (sc.end <= src_start || sc.start >= src_end) continue;
+            const double s0 = std::max(sc.start, src_start);
             const double s1 = std::min(sc.end, src_end);
-            const double tl_s = c.start + (s0 - c.source_start) / sp;
-            const double tl_e = c.start + (s1 - c.source_start) / sp;
+            const double tl_s = c.start + (s0 - src_start) / sp;
+            const double tl_e = c.start + (s1 - src_start) / sp;
             if (tl_e > tl_s + 0.05) {
                 std::string body = apply_fixes ? apply_caption_fixes_text(project, sc.text) : sc.text;
                 if (!body.empty()) cues.push_back({tl_s, tl_e, std::move(body)});

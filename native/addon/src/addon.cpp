@@ -868,6 +868,10 @@ openeditroom::ExportOptions parse_export_options_json(const nlohmann::json& j) {
     if (j.contains("fps") && j["fps"].is_number()) opts.fps = j["fps"].get<double>();
     if (j.contains("includeAudio") && j["includeAudio"].is_boolean()) opts.include_audio = j["includeAudio"].get<bool>();
     else if (j.contains("include_audio") && j["include_audio"].is_boolean()) opts.include_audio = j["include_audio"].get<bool>();
+    if ((j.contains("noAudio") && j["noAudio"].is_boolean() && j["noAudio"].get<bool>()) ||
+        (j.contains("no_audio") && j["no_audio"].is_boolean() && j["no_audio"].get<bool>())) {
+        opts.include_audio = false;
+    }
     if (j.contains("rangeOnly") && j["rangeOnly"].is_boolean()) opts.range_only = j["rangeOnly"].get<bool>();
     else if (j.contains("range_only") && j["range_only"].is_boolean()) opts.range_only = j["range_only"].get<bool>();
     if (j.contains("targetLufs") && j["targetLufs"].is_number()) {
@@ -913,6 +917,11 @@ openeditroom::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
     if (opts_obj.Has("height") && opts_obj.Get("height").IsNumber()) opts.height = opts_obj.Get("height").As<Napi::Number>().Uint32Value();
     if (opts_obj.Has("fps") && opts_obj.Get("fps").IsNumber())      opts.fps = opts_obj.Get("fps").As<Napi::Number>().DoubleValue();
     if (opts_obj.Has("includeAudio") && opts_obj.Get("includeAudio").IsBoolean()) opts.include_audio = opts_obj.Get("includeAudio").As<Napi::Boolean>().Value();
+    else if (opts_obj.Has("include_audio") && opts_obj.Get("include_audio").IsBoolean()) opts.include_audio = opts_obj.Get("include_audio").As<Napi::Boolean>().Value();
+    if ((opts_obj.Has("noAudio") && opts_obj.Get("noAudio").IsBoolean() && opts_obj.Get("noAudio").As<Napi::Boolean>().Value()) ||
+        (opts_obj.Has("no_audio") && opts_obj.Get("no_audio").IsBoolean() && opts_obj.Get("no_audio").As<Napi::Boolean>().Value())) {
+        opts.include_audio = false;
+    }
     if (opts_obj.Has("rangeOnly") && opts_obj.Get("rangeOnly").IsBoolean()) opts.range_only = opts_obj.Get("rangeOnly").As<Napi::Boolean>().Value();
     if (opts_obj.Has("targetLufs") && opts_obj.Get("targetLufs").IsNumber()) {
         opts.target_lufs = std::clamp(opts_obj.Get("targetLufs").As<Napi::Number>().DoubleValue(), -40.0, -5.0);

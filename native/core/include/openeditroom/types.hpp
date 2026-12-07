@@ -360,6 +360,21 @@ struct ZoomMove {
     double p3 = 1.0;
     double p4 = 1.0;
     bool smooth = true;
+
+    void fit(double length) {
+        const double L = std::max(0.0, length);
+        auto cl = [L](double v) { return std::clamp(v, 0.0, L); };
+        p1 = cl(p1);
+        p2 = std::max(p1, cl(p2));
+        p3 = std::max(p2, cl(p3));
+        p4 = std::max(p3, cl(p4));
+    }
+
+    void shift(double delta, double length) {
+        p1 -= delta; p2 -= delta; p3 -= delta; p4 -= delta;
+        fit(length);
+    }
+
     bool operator==(const ZoomMove&) const = default;
 };
 
@@ -371,6 +386,21 @@ struct AxisMove {
     double p3 = 1.0;
     double p4 = 1.0;
     bool smooth = true;
+
+    void fit(double length) {
+        const double L = std::max(0.0, length);
+        auto cl = [L](double v) { return std::clamp(v, 0.0, L); };
+        p1 = cl(p1);
+        p2 = std::max(p1, cl(p2));
+        p3 = std::max(p2, cl(p3));
+        p4 = std::max(p3, cl(p4));
+    }
+
+    void shift(double delta, double length) {
+        p1 -= delta; p2 -= delta; p3 -= delta; p4 -= delta;
+        fit(length);
+    }
+
     bool operator==(const AxisMove&) const = default;
 };
 
@@ -382,6 +412,34 @@ struct ClipTransform {
     std::optional<AxisMove> x_move;
     std::optional<AxisMove> y_move;
     nlohmann::json extra_fields = nlohmann::json::object();
+
+    bool fills() const { return scale > 1.001; }
+
+    double clamped_axis(double v) const {
+        if (!fills()) return v;
+        const double m = (scale - 1.0) * 0.5;
+        return std::clamp(v, -m, m);
+    }
+
+    void clamp_offsets() {
+        if (!fills()) return;
+        x = clamped_axis(x);
+        y = clamped_axis(y);
+        if (x_move.has_value()) x_move->from = clamped_axis(x_move->from);
+        if (y_move.has_value()) y_move->from = clamped_axis(y_move->from);
+    }
+
+    void fit(double length) {
+        if (zoom.has_value()) zoom->fit(length);
+        if (x_move.has_value()) x_move->fit(length);
+        if (y_move.has_value()) y_move->fit(length);
+    }
+
+    void shift(double delta, double length) {
+        if (zoom.has_value()) zoom->shift(delta, length);
+        if (x_move.has_value()) x_move->shift(delta, length);
+        if (y_move.has_value()) y_move->shift(delta, length);
+    }
 
     bool is_identity() const {
         return std::abs(scale - 1.0) < 1e-6 && std::abs(x) < 1e-6 && std::abs(y) < 1e-6
@@ -464,7 +522,8 @@ struct CaptionStyle {
     bool highlight = true;
     std::optional<RGBA> text_color;      // default white {1,1,1,1}
     std::optional<RGBA> highlight_color; // default amber yellow {1.0, 0.86, 0.18, 1.0}
-    std::optional<double> outline;       // px outline width (0 = none; unset = auto)
+    bool outline = true;                 // Editroom-compatible Bool ("outline": true/false)
+    std::optional<double> outline_width; // Extension px width ("outlineWidth": 5.0; 0 when outline==false)
     std::optional<RGBA> outline_color;   // default black {0,0,0,1}
     nlohmann::json extra_fields = nlohmann::json::object();
     bool operator==(const CaptionStyle&) const = default;
@@ -651,11 +710,13 @@ struct Clip {
         start = t;
         duration -= d;
         if (plays_source()) source_start = std::max(0.0, new_source);
+        if (transform.has_value()) transform->shift(d, duration);
         clamp_fades();
     }
 
     void trim_tail_to(double t) {
         duration = t - start;
+        if (transform.has_value()) transform->fit(duration);
         clamp_fades();
     }
 

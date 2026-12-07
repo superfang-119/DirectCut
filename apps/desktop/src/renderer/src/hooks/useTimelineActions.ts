@@ -6,15 +6,21 @@ import { getWaveBTranslations } from '../i18nWaveB'
 import {
   applyClipAttributesToProject,
   clampClipFades,
+  clampTransformOffsets,
   clipPlaysSource,
+  clipSourceLength,
   clipSourceTimeAt,
+  cloneClipDeep,
   closeAllGaps,
   defaultColorGrade,
   defaultTextStyle,
   dropAssetOntoTimeline,
   duplicateClipsInProject,
+  ensureUnlockedTrack,
+  expandLinkedClipIds,
   extractClipAttributes,
   fitClipTransform,
+  freezeClipAtPlayhead,
   isTrackLocked,
   makeUuid,
   normalizeFolderAssetIds,
@@ -22,6 +28,8 @@ import {
   projectDuration,
   removeClipsFromProject,
   resolveOverlapsInProject,
+  retimeClipDuration,
+  reverseClipsInProject,
   rippleTrimHead,
   rippleTrimTail,
   shiftClipTransform,
@@ -31,6 +39,7 @@ import {
   type CopiedClipAttributes,
   type MediaAsset,
   type Project,
+  type SpeedRamp,
   type Track
 } from '../types/project'
 
@@ -105,20 +114,23 @@ export function useTimelineActions({
   const copiedGradeRef = useRef<ColorGrade | null>(null)
   const mutedGainRestoreRef = useRef<Map<string, number>>(new Map())
   const pendingOverlapKeepIdsRef = useRef<Set<string>>(new Set())
+  const trimOriginClipsRef = useRef<Map<string, Clip>>(new Map())
+  const retimeOriginProjectRef = useRef<Project | null>(null)
 
   const appendAssetToTimeline = useCallback((asset: MediaAsset) => {
     const primaryClipId = makeUuid()
     mutateProject((prev) => {
-      const start = projectDuration(prev) > 0.11 ? prev.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
-      const v1 = (prev.videoTracks.find((t) => !t.locked) ?? prev.videoTracks[0]).id
-      const a1 = (prev.audioTracks.find((t) => !t.locked) ?? prev.audioTracks[0]).id
+      let nextProj = prev
+      const start = projectDuration(nextProj) > 0.11 ? nextProj.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
       const linkId = asset.kind === 'video' && asset.hasAudio ? makeUuid() : undefined
       const added: Clip[] = []
 
       if (asset.kind === 'audio') {
+        const aRes = ensureUnlockedTrack(nextProj, 'audio')
+        nextProj = aRes.project
         added.push({
           id: primaryClipId,
-          trackID: a1,
+          trackID: aRes.trackId,
           kind: 'audio',
           assetID: asset.id,
           start,
@@ -132,9 +144,11 @@ export function useTimelineActions({
           text: defaultTextStyle('Text')
         })
       } else {
+        const vRes = ensureUnlockedTrack(nextProj, 'video')
+        nextProj = vRes.project
         added.push({
           id: primaryClipId,
-          trackID: v1,
+          trackID: vRes.trackId,
           kind: asset.kind,
           assetID: asset.id,
           start,
@@ -150,9 +164,11 @@ export function useTimelineActions({
           grade: defaultColorGrade()
         })
         if (linkId) {
+          const aRes = ensureUnlockedTrack(nextProj, 'audio')
+          nextProj = aRes.project
           added.push({
             id: makeUuid(),
-            trackID: a1,
+            trackID: aRes.trackId,
             kind: 'audio',
             assetID: asset.id,
             start,
@@ -168,7 +184,7 @@ export function useTimelineActions({
           })
         }
       }
-      return { ...prev, clips: [...prev.clips, ...added] }
+      return { ...nextProj, clips: [...nextProj.clips, ...added] }
     })
     selectSingleClip(primaryClipId)
   }, [mutateProject, selectSingleClip])
@@ -532,23 +548,237 @@ export function useTimelineActions({
     [commitLive, liveProject, selectedClipIdRef, selectedClipIdsRef]
   )
 
-  const updateSelectedClip = useCallback((patch: Partial<Clip>) => {
-    const sid = selectedClipIdRef.current
-    if (!sid) return
-    mutateProject((prev) => ({
-      ...prev,
-      clips: prev.clips.map((c) => (c.id === sid ? { ...c, ...patch } : c))
-    }))
-  }, [mutateProject, selectedClipIdRef])
+  const getSelectionSet = useCallback((): Set<string> => {
+    if (selectedClipIdsRef.current.size > 0) return new Set(selectedClipIdsRef.current)
+    if (selectedClipIdRef.current) return new Set([selectedClipIdRef.current])
+    return new Set<string>()
+  }, [selectedClipIdRef, selectedClipIdsRef])
 
-  const updateSelectedClipLive = useCallback((patch: Partial<Clip>) => {
-    const sid = selectedClipIdRef.current
-    if (!sid) return
-    liveProject((prev) => ({
-      ...prev,
-      clips: prev.clips.map((c) => (c.id === sid ? { ...c, ...patch } : c))
-    }))
-  }, [liveProject, selectedClipIdRef])
+  const applyClipPatchToProject = useCallback(
+    (prev: Project, targets: Set<string>, patch: Partial<Clip>, isLive = false): Project => {
+      if (targets.size === 0) return prev
+      const hasSpeedMutation = patch.speed !== undefined || 'ramp' in patch
+      const hasAudioFields =
+        patch.gainDB !== undefined ||
+        patch.fadeIn !== undefined ||
+        patch.fadeOut !== undefined ||
+        patch.fadeInCurve !== undefined ||
+        patch.fadeOutCurve !== undefined ||
+        'voiceIsolation' in patch ||
+        patch.preservePitch !== undefined
+
+      // Speed / SpeedRamp mutation:
+      // 1) Use lossless drag-origin snapshot during live scrub so clamping at minDur/0 never corrupts source length or positions.
+      // 2) Accumulate same-track prefix deltas across ALL subsequent clips (including multi-selected adjacent clips).
+      // 3) Synchronize linked audio/video partners of shifted downstream clips without double-shifting tracks already covered.
+      if (hasSpeedMutation) {
+        let baseProj: Project
+        if (isLive) {
+          if (!retimeOriginProjectRef.current) {
+            retimeOriginProjectRef.current = {
+              ...prev,
+              clips: prev.clips.map((c) => cloneClipDeep(c))
+            }
+          }
+          baseProj = retimeOriginProjectRef.current
+        } else {
+          retimeOriginProjectRef.current = null
+          baseProj = prev
+        }
+
+        const groupIds = expandLinkedClipIds(baseProj, targets)
+        if (groupIds.size === 0) return prev
+
+        const retimedMap = new Map<
+          string,
+          { nextSpeed: number; nextRamp: SpeedRamp | undefined; nextDur: number; delta: number }
+        >()
+        const trackDeltas: Array<{ clipId: string; trackID: string; origEnd: number; delta: number }> = []
+
+        for (const c of baseProj.clips) {
+          if (!groupIds.has(c.id) || !clipPlaysSource(c)) continue
+          const nextSpeed = patch.speed !== undefined ? Math.max(0.05, Math.min(100, patch.speed)) : c.speed
+          const nextRamp: SpeedRamp | undefined = 'ramp' in patch ? patch.ramp : c.ramp
+          const origEnd = c.start + c.duration
+          const nextDur = retimeClipDuration(c, nextSpeed, nextRamp, baseProj.fps)
+          const delta = nextDur - c.duration
+          retimedMap.set(c.id, { nextSpeed, nextRamp, nextDur, delta })
+          if (Math.abs(delta) > 1e-4) {
+            trackDeltas.push({ clipId: c.id, trackID: c.trackID, origEnd, delta })
+          }
+        }
+
+        // Compute per-clip same-track prefix shift (covers both non-selected downstream clips AND later multi-selected clips).
+        const shiftByClipId = new Map<string, number>()
+        if (trackDeltas.length > 0) {
+          for (const c of baseProj.clips) {
+            if (isTrackLocked(baseProj, c.trackID)) continue
+            let totalShift = 0
+            for (const td of trackDeltas) {
+              if (td.trackID === c.trackID && td.clipId !== c.id && c.start >= td.origEnd - 1e-3) {
+                totalShift += td.delta
+              }
+            }
+            if (Math.abs(totalShift) > 1e-4) {
+              shiftByClipId.set(c.id, totalShift)
+            }
+          }
+
+          // Propagate shift to linked partners whose own track had zero delta (e.g., unlinked V1 clip pushing downstream V1+A1 pair).
+          const byLinkId = new Map<string, Clip[]>()
+          for (const c of baseProj.clips) {
+            if (!c.linkID || isTrackLocked(baseProj, c.trackID)) continue
+            let list = byLinkId.get(c.linkID)
+            if (!list) {
+              list = []
+              byLinkId.set(c.linkID, list)
+            }
+            list.push(c)
+          }
+          for (const peers of byLinkId.values()) {
+            if (peers.length < 2) continue
+            let refShift = 0
+            for (const p of peers) {
+              const s = shiftByClipId.get(p.id) ?? 0
+              if (Math.abs(s) > 1e-4 && p.kind !== 'audio') {
+                refShift = s
+                break
+              }
+            }
+            if (Math.abs(refShift) <= 1e-4) {
+              for (const p of peers) {
+                const s = shiftByClipId.get(p.id) ?? 0
+                if (Math.abs(s) > Math.abs(refShift)) refShift = s
+              }
+            }
+            if (Math.abs(refShift) > 1e-4) {
+              for (const p of peers) {
+                const existing = shiftByClipId.get(p.id) ?? 0
+                if (Math.abs(existing) <= 1e-4) {
+                  shiftByClipId.set(p.id, refShift)
+                }
+              }
+            }
+          }
+        }
+
+        const nextClips = baseProj.clips.map((c) => {
+          const shift = shiftByClipId.get(c.id) ?? 0
+          const nextStart = Math.max(0, c.start + shift)
+          const rt = retimedMap.get(c.id)
+          if (rt) {
+            return clampClipFades({
+              ...cloneClipDeep(c),
+              start: nextStart,
+              speed: rt.nextSpeed,
+              ramp: rt.nextRamp,
+              ...(patch.preservePitch !== undefined ? { preservePitch: patch.preservePitch } : {}),
+              duration: rt.nextDur,
+              transform: fitClipTransform(c.transform, rt.nextDur)
+            })
+          }
+          if (Math.abs(shift) > 1e-4) {
+            return { ...cloneClipDeep(c), start: nextStart }
+          }
+          return cloneClipDeep(c)
+        })
+
+        return { ...prev, clips: nextClips }
+      }
+
+      const linkedAudioIds = hasAudioFields ? expandLinkedClipIds(prev, targets) : targets
+      const visualKeys = new Set(['grade', 'transform', 'mask', 'hueSaturation', 'levels', 'greenScreen', 'dropShadow'])
+      const audioKeys = new Set(['gainDB', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'voiceIsolation', 'preservePitch'])
+      const patchEntries = Object.entries(patch) as Array<[keyof Clip, unknown]>
+
+      return {
+        ...prev,
+        clips: prev.clips.map((c) => {
+          const isDirect = targets.has(c.id)
+          const isLinkedPartner = !isDirect && linkedAudioIds.has(c.id)
+          if (!isDirect && !isLinkedPartner) return c
+          if (isTrackLocked(prev, c.trackID)) return c
+
+          const isVisual = c.kind === 'video' || c.kind === 'image' || c.kind === 'solid'
+          const hasAudio = c.kind === 'video' || c.kind === 'audio'
+          const effectiveMaskOn = 'mask' in patch ? Boolean(patch.mask?.on) : Boolean(c.mask?.on)
+          const next: Clip = { ...c }
+          let changed = false
+
+          for (const [k, v] of patchEntries) {
+            if (isLinkedPartner) {
+              // Propagate only audio/fade fields to linked partner clips so visual properties never leak onto audio clips.
+              if (!audioKeys.has(k)) continue
+              if (k === 'gainDB' || k === 'voiceIsolation' || k === 'preservePitch') {
+                if (!hasAudio) continue
+              }
+              ;(next as unknown as Record<string, unknown>)[k] = v
+              changed = true
+              continue
+            }
+
+            if (k === 'text' && c.kind !== 'text') continue
+            if (k === 'color' && c.kind !== 'solid') continue
+            if (visualKeys.has(k) && !isVisual) continue
+            if (k === 'transitionIn' && c.kind === 'audio') continue
+            if ((k === 'gainDB' || k === 'voiceIsolation' || k === 'preservePitch') && !hasAudio) continue
+
+            if (k === 'transform' && v && typeof v === 'object') {
+              ;(next as unknown as Record<string, unknown>)[k] = clampTransformOffsets(
+                v as Clip['transform'] & object,
+                effectiveMaskOn
+              )
+            } else {
+              ;(next as unknown as Record<string, unknown>)[k] = v
+            }
+            changed = true
+          }
+
+          return changed ? clampClipFades(next) : c
+        })
+      }
+    },
+    []
+  )
+
+  const updateSelectedClip = useCallback(
+    (patch: Partial<Clip>) => {
+      const targets = getSelectionSet()
+      if (targets.size === 0) return
+      retimeOriginProjectRef.current = null
+      mutateProject((prev) => applyClipPatchToProject(prev, targets, patch, false))
+    },
+    [applyClipPatchToProject, getSelectionSet, mutateProject]
+  )
+
+  const updateSelectedClipLive = useCallback(
+    (patch: Partial<Clip>) => {
+      const targets = getSelectionSet()
+      if (targets.size === 0) return
+      liveProject((prev) => applyClipPatchToProject(prev, targets, patch, true))
+    },
+    [applyClipPatchToProject, getSelectionSet, liveProject]
+  )
+
+  const retimeSelectedClips = useCallback(
+    (patch: { speed?: number; ramp?: SpeedRamp | undefined; preservePitch?: boolean }, live = false) => {
+      const targets = getSelectionSet()
+      if (targets.size === 0) return
+      if (live) {
+        liveProject((prev) => applyClipPatchToProject(prev, targets, patch, true))
+      } else {
+        retimeOriginProjectRef.current = null
+        mutateProject((prev) => applyClipPatchToProject(prev, targets, patch, false))
+      }
+    },
+    [applyClipPatchToProject, getSelectionSet, liveProject, mutateProject]
+  )
+
+  const handleCommitInspectorEdit = useCallback(() => {
+    retimeOriginProjectRef.current = null
+    trimOriginClipsRef.current.clear()
+    commitLive()
+  }, [commitLive])
 
   const handleTimelineSplit = useCallback(() => {
     mutateProject((prev) =>
@@ -577,27 +807,34 @@ export function useTimelineActions({
     (clipId: string, nextStart: number, nextDuration: number, nextSourceStart: number, nextTrackID: string, stickyDelta?: number) => {
       pendingOverlapKeepIdsRef.current.add(clipId)
       liveProject((prev) => {
-        const orig = prev.clips.find((c) => c.id === clipId)
-        if (!orig || isTrackLocked(prev, orig.trackID)) return prev
-        const oldEnd = orig.start + orig.duration
+        const current = prev.clips.find((c) => c.id === clipId)
+        if (!current || isTrackLocked(prev, current.trackID)) return prev
+
+        // Capture lossless drag-start snapshot once so back-and-forth head/tail trims never crush curve keyframes.
+        if (!trimOriginClipsRef.current.has(clipId)) {
+          trimOriginClipsRef.current.set(clipId, cloneClipDeep(current))
+        }
+        const origin = trimOriginClipsRef.current.get(clipId) ?? current
+
+        const oldEnd = current.start + current.duration
         const nextEnd = nextStart + nextDuration
         const delta = stickyDelta !== undefined ? nextEnd - oldEnd : 0
         const isHeadTrim =
-          Math.abs(nextEnd - oldEnd) < 0.02 && Math.abs(nextStart - orig.start) > 1e-4
+          Math.abs(nextEnd - (origin.start + origin.duration)) < 0.02 && Math.abs(nextStart - origin.start) > 1e-4
         const isTailTrim =
-          Math.abs(nextStart - orig.start) < 1e-4 && Math.abs(nextDuration - orig.duration) > 1e-4
+          Math.abs(nextStart - origin.start) < 1e-4 && Math.abs(nextDuration - origin.duration) > 1e-4
 
         return {
           ...prev,
           clips: prev.clips.map((c) => {
             if (c.id === clipId) {
               let computedSource = nextSourceStart >= 0 ? nextSourceStart : c.sourceStart
-              if (isHeadTrim && clipPlaysSource(c) && c.ramp) {
-                computedSource = Math.max(0, clipSourceTimeAt(c, nextStart))
+              if (isHeadTrim && clipPlaysSource(origin) && origin.ramp) {
+                computedSource = Math.max(0, clipSourceTimeAt(origin, nextStart))
               }
-              let nextTf = c.transform
+              let nextTf = origin.transform
               if (isHeadTrim && nextTf) {
-                nextTf = shiftClipTransform(nextTf, nextStart - c.start, nextDuration)
+                nextTf = shiftClipTransform(nextTf, nextStart - origin.start, nextDuration)
               } else if (isTailTrim && nextTf) {
                 nextTf = fitClipTransform(nextTf, nextDuration)
               }
@@ -610,9 +847,77 @@ export function useTimelineActions({
                 transform: nextTf
               })
             }
-            if (stickyDelta !== undefined && c.trackID === orig.trackID && !isTrackLocked(prev, c.trackID) && c.start >= oldEnd - 0.02) {
+            if (stickyDelta !== undefined && c.trackID === current.trackID && !isTrackLocked(prev, c.trackID) && c.start >= oldEnd - 0.02) {
               pendingOverlapKeepIdsRef.current.add(c.id)
               return { ...c, start: Math.max(0, c.start + delta) }
+            }
+            return c
+          })
+        }
+      })
+    },
+    [liveProject]
+  )
+
+  const handleTimelineTrimClips = useCallback(
+    (
+      edits: Array<{ clipId: string; start: number; duration: number; sourceStart: number }>,
+      stickyTrackId?: string
+    ) => {
+      if (edits.length === 0) return
+      const map = new Map(edits.map((e) => [e.clipId, e]))
+      for (const e of edits) pendingOverlapKeepIdsRef.current.add(e.clipId)
+      liveProject((prev) => {
+        const stickyShifts: Array<{ trackID: string; oldEnd: number; delta: number }> = []
+        for (const e of edits) {
+          const cur = prev.clips.find((c) => c.id === e.clipId)
+          if (!cur || isTrackLocked(prev, cur.trackID)) continue
+          if (!trimOriginClipsRef.current.has(e.clipId)) {
+            trimOriginClipsRef.current.set(e.clipId, cloneClipDeep(cur))
+          }
+          if (stickyTrackId && (cur.trackID === stickyTrackId || edits.length > 1)) {
+            const oldEnd = cur.start + cur.duration
+            const delta = e.start + e.duration - oldEnd
+            if (Math.abs(delta) > 1e-4) {
+              stickyShifts.push({ trackID: cur.trackID, oldEnd, delta })
+            }
+          }
+        }
+        return {
+          ...prev,
+          clips: prev.clips.map((c) => {
+            const ed = map.get(c.id)
+            if (ed && !isTrackLocked(prev, c.trackID)) {
+              const origin = trimOriginClipsRef.current.get(c.id) ?? c
+              const isHead =
+                Math.abs(ed.start + ed.duration - (origin.start + origin.duration)) < 0.02 &&
+                Math.abs(ed.start - origin.start) > 1e-4
+              const isTail =
+                Math.abs(ed.start - origin.start) < 1e-4 && Math.abs(ed.duration - origin.duration) > 1e-4
+              let computedSource = ed.sourceStart >= 0 ? ed.sourceStart : c.sourceStart
+              if (isHead && clipPlaysSource(origin) && origin.ramp) {
+                computedSource = Math.max(0, clipSourceTimeAt(origin, ed.start))
+              }
+              let nextTf = origin.transform
+              if (isHead && nextTf) nextTf = shiftClipTransform(nextTf, ed.start - origin.start, ed.duration)
+              else if (isTail && nextTf) nextTf = fitClipTransform(nextTf, ed.duration)
+              return clampClipFades({
+                ...c,
+                start: Math.max(0, ed.start),
+                duration: Math.max(1e-3, ed.duration),
+                sourceStart: computedSource,
+                transform: nextTf
+              })
+            }
+            if (stickyShifts.length > 0 && !isTrackLocked(prev, c.trackID)) {
+              let shift = 0
+              for (const ss of stickyShifts) {
+                if (ss.trackID === c.trackID && c.start >= ss.oldEnd - 0.02) shift += ss.delta
+              }
+              if (Math.abs(shift) > 1e-4) {
+                pendingOverlapKeepIdsRef.current.add(c.id)
+                return { ...c, start: Math.max(0, c.start + shift) }
+              }
             }
             return c
           })
@@ -639,6 +944,8 @@ export function useTimelineActions({
   )
 
   const handleCommitTimelineEdit = useCallback(() => {
+    retimeOriginProjectRef.current = null
+    trimOriginClipsRef.current.clear()
     const keepIds = new Set(pendingOverlapKeepIdsRef.current)
     pendingOverlapKeepIdsRef.current.clear()
     if (keepIds.size > 0) {
@@ -649,15 +956,18 @@ export function useTimelineActions({
 
   const handleTimelineFadeClip = useCallback(
     (clipId: string, side: 'in' | 'out', nextFadeSec: number) => {
-      liveProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) => {
-          if (c.id !== clipId || isTrackLocked(prev, c.trackID)) return c
-          return side === 'in'
-            ? { ...c, fadeIn: Math.max(0, Math.min(c.duration - c.fadeOut, nextFadeSec)) }
-            : { ...c, fadeOut: Math.max(0, Math.min(c.duration - c.fadeIn, nextFadeSec)) }
-        })
-      }))
+      liveProject((prev) => {
+        const groupIds = expandLinkedClipIds(prev, [clipId])
+        return {
+          ...prev,
+          clips: prev.clips.map((c) => {
+            if (!groupIds.has(c.id)) return c
+            return side === 'in'
+              ? { ...c, fadeIn: Math.max(0, Math.min(c.duration - c.fadeOut, nextFadeSec)) }
+              : { ...c, fadeOut: Math.max(0, Math.min(c.duration - c.fadeIn, nextFadeSec)) }
+          })
+        }
+      })
     },
     [liveProject]
   )
@@ -665,10 +975,15 @@ export function useTimelineActions({
   const handleSetClipGainLive = useCallback(
     (clipId: string, nextGainDb: number) => {
       const clamped = Math.max(-60, Math.min(12, Math.round(nextGainDb * 2) / 2))
-      liveProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) => (c.id === clipId && !isTrackLocked(prev, c.trackID) ? { ...c, gainDB: clamped } : c))
-      }))
+      liveProject((prev) => {
+        const groupIds = expandLinkedClipIds(prev, [clipId])
+        return {
+          ...prev,
+          clips: prev.clips.map((c) =>
+            groupIds.has(c.id) && (c.kind === 'audio' || c.kind === 'video') ? { ...c, gainDB: clamped } : c
+          )
+        }
+      })
     },
     [liveProject]
   )
@@ -688,26 +1003,47 @@ export function useTimelineActions({
   )
 
   const handleAltCloneMove = useCallback(
-    (clipId: string, targetStart: number, targetTrackId: string) => {
-      const orig = projectRef.current.clips.find((c) => c.id === clipId)
-      if (!orig) return
-      const cloneId = makeUuid()
-      const clone: Clip = {
-        ...JSON.parse(JSON.stringify(orig)),
-        id: cloneId,
-        start: Math.max(0, targetStart),
-        trackID: targetTrackId || orig.trackID,
-        linkID: undefined
+    (moves: Array<{ clipId: string; start: number; trackID: string }>) => {
+      if (moves.length === 0) return
+      const cur = projectRef.current
+      const moveMap = new Map(moves.map((m) => [m.clipId, m]))
+      const expandedIds = expandLinkedClipIds(cur, moves.map((m) => m.clipId))
+      const primarySource = cur.clips.find((c) => c.id === moves[0].clipId)
+      if (!primarySource || expandedIds.size === 0) return
+      const baseDt = moves[0].start - primarySource.start
+
+      const linkRemap = new Map<string, string>()
+      const clones: Clip[] = []
+      const newIds: string[] = []
+      let primaryNewId: string | null = null
+
+      for (const orig of cur.clips) {
+        if (!expandedIds.has(orig.id)) continue
+        const mv = moveMap.get(orig.id)
+        const cloneId = makeUuid()
+        if (!primaryNewId && orig.id === primarySource.id) primaryNewId = cloneId
+        let nextLink: string | undefined
+        if (orig.linkID) {
+          nextLink = linkRemap.get(orig.linkID) ?? makeUuid()
+          linkRemap.set(orig.linkID, nextLink)
+        }
+        const clone = cloneClipDeep(orig)
+        clone.id = cloneId
+        clone.linkID = nextLink
+        clone.start = Math.max(0, mv ? mv.start : orig.start + baseDt)
+        clone.trackID = mv?.trackID || orig.trackID
+        clone.transitionIn = undefined
+        clones.push(clone)
+        newIds.push(cloneId)
       }
+
+      if (clones.length === 0) return
       mutateProject((prev) =>
-        resolveOverlapsInProject(
-          { ...prev, clips: [...prev.clips, clone] },
-          new Set([cloneId])
-        )
+        resolveOverlapsInProject({ ...prev, clips: [...prev.clips, ...clones] }, new Set(newIds))
       )
-      selectSingleClip(cloneId)
+      updateSelection(new Set(newIds), primaryNewId ?? newIds[0])
     },
-    [mutateProject, projectRef, selectSingleClip]
+    [mutateProject, projectRef, updateSelection]
   )
 
   const appendAssetsToTimeline = useCallback(
@@ -715,19 +1051,20 @@ export function useTimelineActions({
       if (assets.length === 0) return
       let lastPrimary: string | null = null
       mutateProject((prev) => {
+        let nextProj = prev
         let curStart =
-          projectDuration(prev) > 0.11 ? prev.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
-        const v1 = (prev.videoTracks.find((t) => !t.locked) ?? prev.videoTracks[0]).id
-        const a1 = (prev.audioTracks.find((t) => !t.locked) ?? prev.audioTracks[0]).id
+          projectDuration(nextProj) > 0.11 ? nextProj.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
         const added: Clip[] = []
         for (const asset of assets) {
           const cid = makeUuid()
           lastPrimary = cid
           const dur = Math.max(0.2, asset.duration || (asset.kind === 'image' ? 4 : 5))
           if (asset.kind === 'audio') {
+            const aRes = ensureUnlockedTrack(nextProj, 'audio')
+            nextProj = aRes.project
             added.push({
               id: cid,
-              trackID: a1,
+              trackID: aRes.trackId,
               kind: 'audio',
               assetID: asset.id,
               start: curStart,
@@ -741,10 +1078,12 @@ export function useTimelineActions({
               text: defaultTextStyle('Text')
             })
           } else {
+            const vRes = ensureUnlockedTrack(nextProj, 'video')
+            nextProj = vRes.project
             const linkId = asset.kind === 'video' && asset.hasAudio ? makeUuid() : undefined
             added.push({
               id: cid,
-              trackID: v1,
+              trackID: vRes.trackId,
               kind: asset.kind,
               assetID: asset.id,
               start: curStart,
@@ -760,9 +1099,11 @@ export function useTimelineActions({
               grade: defaultColorGrade()
             })
             if (linkId) {
+              const aRes = ensureUnlockedTrack(nextProj, 'audio')
+              nextProj = aRes.project
               added.push({
                 id: makeUuid(),
-                trackID: a1,
+                trackID: aRes.trackId,
                 kind: 'audio',
                 assetID: asset.id,
                 start: curStart,
@@ -780,7 +1121,7 @@ export function useTimelineActions({
           }
           curStart += dur
         }
-        return { ...prev, clips: [...prev.clips, ...added] }
+        return { ...nextProj, clips: [...nextProj.clips, ...added] }
       })
       if (lastPrimary) selectSingleClip(lastPrimary)
     },
@@ -818,6 +1159,9 @@ export function useTimelineActions({
     (assetIds: string[]) => {
       if (assetIds.length === 0) return
       const idSet = new Set(assetIds)
+      const removedClipIds = new Set(
+        projectRef.current.clips.filter((c) => c.assetID && idSet.has(c.assetID)).map((c) => c.id)
+      )
       mutateProject((prev) => ({
         ...prev,
         assets: prev.assets.filter((a) => !idSet.has(a.id)),
@@ -828,9 +1172,22 @@ export function useTimelineActions({
         })),
         hiddenMedia: prev.hiddenMedia?.filter((id) => !idSet.has(id))
       }))
+      if (removedClipIds.size > 0) {
+        const curSel = selectedClipIdsRef.current
+        const curPrimary = selectedClipIdRef.current
+        const needsPrune =
+          (curPrimary !== null && removedClipIds.has(curPrimary)) ||
+          Array.from(curSel).some((cid) => removedClipIds.has(cid))
+        if (needsPrune) {
+          const nextSel = new Set(Array.from(curSel).filter((cid) => !removedClipIds.has(cid)))
+          const nextPrimary =
+            curPrimary && nextSel.has(curPrimary) ? curPrimary : (Array.from(nextSel)[0] ?? null)
+          updateSelection(nextSel, nextPrimary)
+        }
+      }
       showToast(`${wb.toastDeletedMedia} (${assetIds.length})`, 2000)
     },
-    [mutateProject, showToast, wb.toastDeletedMedia]
+    [mutateProject, projectRef, selectedClipIdRef, selectedClipIdsRef, showToast, updateSelection, wb.toastDeletedMedia]
   )
 
   const handleMatchSequenceToAsset = useCallback(
@@ -884,7 +1241,7 @@ export function useTimelineActions({
 
   const handleEvenOutAudioLevels = useCallback(
     (clipIds?: Set<string>) => {
-      const ids =
+      const seedIds =
         clipIds && clipIds.size > 0
           ? clipIds
           : selectedClipIdsRef.current.size > 0
@@ -892,38 +1249,89 @@ export function useTimelineActions({
             : selectedClipIdRef.current
               ? new Set([selectedClipIdRef.current])
               : new Set<string>()
-      if (ids.size === 0) return
+      if (seedIds.size === 0) return
       const wfs = waveformsRef?.current ?? {}
       const targetRms = 0.2 // ~ -14 dBFS
-      mutateProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) => {
-          if (!ids.has(c.id) || isTrackLocked(prev, c.trackID) || (c.kind !== 'audio' && c.kind !== 'video')) return c
-          const wf = c.assetID ? wfs[c.assetID] : undefined
-          if (!wf || wf.length === 0) return { ...c, gainDB: 0 }
-          const wfRate = 50
-          const i0 = Math.max(0, Math.floor(c.sourceStart * wfRate))
-          const i1 = Math.min(wf.length, Math.ceil((c.sourceStart + c.duration * Math.max(0.1, c.speed)) * wfRate))
-          let sumSq = 0
-          let count = 0
-          for (let i = i0; i < i1; i++) {
-            const v = wf[i]
-            if (v > 0.008) {
-              sumSq += v * v
-              count += 1
+      mutateProject((prev) => {
+        // Expand linkID so selecting a V1 video clip updates both the video and its linked A1 audio partner!
+        const expanded = expandLinkedClipIds(prev, seedIds)
+        return {
+          ...prev,
+          clips: prev.clips.map((c) => {
+            if (!expanded.has(c.id) || (c.kind !== 'audio' && c.kind !== 'video')) return c
+            const wf = c.assetID ? wfs[c.assetID] : undefined
+            if (!wf || wf.length === 0) return { ...c, gainDB: 0 }
+            const wfRate = 50
+            const srcLen = clipSourceLength(c)
+            const assetDur = prev.assets.find((a) => a.id === c.assetID)?.duration
+            const rawStart = c.reversed && assetDur && assetDur > 0 ? Math.max(0, assetDur - (c.sourceStart + srcLen)) : c.sourceStart
+            const i0 = Math.max(0, Math.floor(rawStart * wfRate))
+            const i1 = Math.min(wf.length, Math.ceil((rawStart + srcLen) * wfRate))
+            let sumSq = 0
+            let count = 0
+            for (let i = i0; i < i1; i++) {
+              const v = wf[i]
+              if (v > 0.008) {
+                sumSq += v * v
+                count += 1
+              }
             }
-          }
-          if (count === 0) return c
-          const avgRms = Math.sqrt(sumSq / count)
-          const dbDelta = 20 * Math.log10(targetRms / Math.max(1e-4, avgRms))
-          const nextGain = Math.max(-24, Math.min(12, Math.round(dbDelta * 2) / 2))
-          return { ...c, gainDB: nextGain }
-        })
-      }))
+            if (count === 0) return c
+            const avgRms = Math.sqrt(sumSq / count)
+            const dbDelta = 20 * Math.log10(targetRms / Math.max(1e-4, avgRms))
+            const nextGain = Math.max(-24, Math.min(12, Math.round(dbDelta * 2) / 2))
+            return { ...c, gainDB: nextGain }
+          })
+        }
+      })
       showToast(wb.toastEvenOutDone, 2000)
     },
     [mutateProject, selectedClipIdRef, selectedClipIdsRef, showToast, waveformsRef, wb.toastEvenOutDone]
   )
+
+  const handleAddDissolveToSelected = useCallback(() => {
+    const targets = getSelectionSet()
+    if (targets.size === 0) return
+    mutateProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => {
+        if (!targets.has(c.id) || c.kind === 'audio' || isTrackLocked(prev, c.trackID)) return c
+        return { ...c, transitionIn: c.transitionIn ? undefined : { kind: 'dissolve', duration: 0.5 } }
+      })
+    }))
+  }, [getSelectionSet, mutateProject])
+
+  const handleDetachAudioSelected = useCallback(() => {
+    const targets = getSelectionSet()
+    if (targets.size === 0) return
+    mutateProject((prev) => {
+      const linkSet = new Set<string>()
+      for (const c of prev.clips) {
+        if (targets.has(c.id) && c.linkID) linkSet.add(c.linkID)
+      }
+      if (linkSet.size === 0) return prev
+      return {
+        ...prev,
+        clips: prev.clips.map((c) => (c.linkID && linkSet.has(c.linkID) ? { ...c, linkID: undefined } : c))
+      }
+    })
+  }, [getSelectionSet, mutateProject])
+
+  const handleFreezeFrameSelected = useCallback(() => {
+    const sid = selectedClipIdRef.current
+    if (!sid) return
+    const cur = projectRef.current
+    const res = freezeClipAtPlayhead(cur, sid, playheadRef.current, 2.0)
+    if (!res.freezeClipId) return
+    mutateProject(() => res.project)
+    selectSingleClip(res.freezeClipId)
+  }, [mutateProject, playheadRef, projectRef, selectSingleClip, selectedClipIdRef])
+
+  const handleReverseSelected = useCallback(() => {
+    const targets = getSelectionSet()
+    if (targets.size === 0) return
+    mutateProject((prev) => reverseClipsInProject(prev, targets))
+  }, [getSelectionSet, mutateProject])
 
   const handleDeleteGapAt = useCallback(
     (trackId: string, timeSec: number) => {
@@ -1058,10 +1466,9 @@ export function useTimelineActions({
           }
         }
 
+        let nextProj: Project = { ...prev, assets: nextAssets }
         const linkRemap = new Map<string, string>()
-        const validTrackIds = new Set([...prev.videoTracks, ...prev.audioTracks].map((t) => t.id))
-        const defaultV = (prev.videoTracks.find((t) => !t.locked) ?? prev.videoTracks[0]).id
-        const defaultA = (prev.audioTracks.find((t) => !t.locked) ?? prev.audioTracks[0]).id
+        const validTrackIds = new Set([...nextProj.videoTracks, ...nextProj.audioTracks].map((t) => t.id))
 
         const pasted: Clip[] = board.clips.map((orig) => {
           const id = makeUuid()
@@ -1072,12 +1479,14 @@ export function useTimelineActions({
             nextLink = linkRemap.get(orig.linkID) ?? makeUuid()
             linkRemap.set(orig.linkID, nextLink)
           }
-          const targetTrack =
-            validTrackIds.has(orig.trackID) && !isTrackLocked(prev, orig.trackID)
-              ? orig.trackID
-              : orig.kind === 'audio'
-                ? defaultA
-                : defaultV
+          let targetTrack: string
+          if (validTrackIds.has(orig.trackID) && !isTrackLocked(nextProj, orig.trackID)) {
+            targetTrack = orig.trackID
+          } else {
+            const res = ensureUnlockedTrack(nextProj, orig.kind === 'audio' ? 'audio' : 'video')
+            nextProj = res.project
+            targetTrack = res.trackId
+          }
           return {
             ...(JSON.parse(JSON.stringify(orig)) as Clip),
             id,
@@ -1089,7 +1498,7 @@ export function useTimelineActions({
         })
 
         return resolveOverlapsInProject(
-          { ...prev, assets: nextAssets, clips: [...prev.clips, ...pasted] },
+          { ...nextProj, clips: [...nextProj.clips, ...pasted] },
           new Set(newIds)
         )
       })
@@ -1139,14 +1548,21 @@ export function useTimelineActions({
     updateSelectedGrade,
     updateSelectedClip,
     updateSelectedClipLive,
+    retimeSelectedClips,
+    handleCommitInspectorEdit,
     handleTimelineSplit,
     handleTimelineDelete,
     handleTimelineMoveOrTrim,
+    handleTimelineTrimClips,
     handleTimelineMoveClips,
     handleCommitTimelineEdit,
     handleTimelineFadeClip,
     handleSetClipGainLive,
     handleSetClipTransitionDurationLive,
-    handleAltCloneMove
+    handleAltCloneMove,
+    handleAddDissolveToSelected,
+    handleDetachAudioSelected,
+    handleFreezeFrameSelected,
+    handleReverseSelected
   }
 }

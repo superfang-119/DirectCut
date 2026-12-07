@@ -703,7 +703,10 @@ ExportResult export_project(
             AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
             av_channel_layout_copy(&actx->ch_layout, &ch);
             actx->sample_fmt = audio_is_pcm24 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_FLTP;
-            if (!audio_is_pcm24) actx->bit_rate = static_cast<int64_t>(options.audio_bitrate_kbps) * 1000;
+            const int effective_audio_kbps = (options.quality == "web")
+                ? std::min(options.audio_bitrate_kbps, 160)
+                : options.audio_bitrate_kbps;
+            if (!audio_is_pcm24) actx->bit_rate = static_cast<int64_t>(effective_audio_kbps) * 1000;
             actx->time_base = {1, static_cast<int>(AudioMixerCore::kSampleRate)};
             if (global_hdr) actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             if (avcodec_open2(actx, aenc, nullptr) >= 0) {

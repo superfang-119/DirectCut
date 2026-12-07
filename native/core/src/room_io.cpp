@@ -657,6 +657,12 @@ void Project::sanitize() {
         c.start = std::max(0.0, c.start);
         c.duration = std::max(1.0 / std::max(1.0, fps), c.duration);
         c.speed = std::clamp(c.speed, 0.05, 100.0);
+        if (c.transform.has_value()) {
+            c.transform->fit(c.duration);
+            if (!c.mask.has_value() || !c.mask->on) {
+                c.transform->clamp_offsets();
+            }
+        }
         c.clamp_fades();
     }
 }
@@ -719,10 +725,16 @@ nlohmann::json to_json_doc(const SavedDocument& doc) {
     }
     if (doc.project.captions.has_value()) {
         const auto& cap = *doc.project.captions;
-        nlohmann::json st = {{"size", cap.style.size}, {"y", cap.style.y}, {"highlight", cap.style.highlight}};
+        const double out_width = cap.style.outline ? std::clamp(cap.style.outline_width.value_or(5.0), 0.0, 40.0) : 0.0;
+        nlohmann::json st = {
+            {"size", cap.style.size},
+            {"y", cap.style.y},
+            {"highlight", cap.style.highlight},
+            {"outline", cap.style.outline},
+            {"outlineWidth", out_width}
+        };
         if (cap.style.text_color.has_value())      st["textColor"] = rgba_to_json(*cap.style.text_color);
         if (cap.style.highlight_color.has_value()) st["highlightColor"] = rgba_to_json(*cap.style.highlight_color);
-        if (cap.style.outline.has_value())         st["outline"] = *cap.style.outline;
         if (cap.style.outline_color.has_value())   st["outlineColor"] = rgba_to_json(*cap.style.outline_color);
         merge_extra(st, cap.style.extra_fields);
         nlohmann::json cj = {{"hidden", cap.hidden}, {"style", st}};
@@ -819,13 +831,35 @@ SavedDocument from_json_doc(const nlohmann::json& root) {
             if (st.contains("highlightColor") && st["highlightColor"].is_object()) {
                 cap.style.highlight_color = rgba_from_json(st["highlightColor"], RGBA{1.0, 0.86, 0.18, 1.0});
             }
-            if (st.contains("outline") && st["outline"].is_number()) {
-                cap.style.outline = std::clamp(st["outline"].get<double>(), 0.0, 40.0);
+            if (st.contains("outlineWidth") && st["outlineWidth"].is_number()) {
+                cap.style.outline_width = std::clamp(st["outlineWidth"].get<double>(), 0.0, 40.0);
+            } else if (st.contains("outline_width") && st["outline_width"].is_number()) {
+                cap.style.outline_width = std::clamp(st["outline_width"].get<double>(), 0.0, 40.0);
+            }
+            if (st.contains("outline")) {
+                if (st["outline"].is_boolean()) {
+                    cap.style.outline = st["outline"].get<bool>();
+                    if (!cap.style.outline) {
+                        cap.style.outline_width = 0.0;
+                    } else if (!cap.style.outline_width.has_value() || *cap.style.outline_width <= 0.0) {
+                        cap.style.outline_width = 5.0;
+                    }
+                } else if (st["outline"].is_number()) {
+                    // Legacy v1.3.0 numeric outline compatibility: >0 enables outline with px width.
+                    const double w = std::clamp(st["outline"].get<double>(), 0.0, 40.0);
+                    cap.style.outline = (w > 0.05);
+                    cap.style.outline_width = w;
+                }
+            } else if (cap.style.outline_width.has_value()) {
+                cap.style.outline = (*cap.style.outline_width > 0.05);
             }
             if (st.contains("outlineColor") && st["outlineColor"].is_object()) {
                 cap.style.outline_color = rgba_from_json(st["outlineColor"], RGBA::black());
             }
-            cap.style.extra_fields = extract_unknown(st, {"size", "y", "highlight", "textColor", "highlightColor", "outline", "outlineColor"});
+            cap.style.extra_fields = extract_unknown(st, {
+                "size", "y", "highlight", "textColor", "highlightColor",
+                "outline", "outlineWidth", "outline_width", "outlineColor"
+            });
         }
         if (cj.contains("overrides") && cj["overrides"].is_array()) {
             for (const auto& ov : cj["overrides"]) {

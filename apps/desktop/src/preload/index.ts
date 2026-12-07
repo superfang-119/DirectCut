@@ -17,8 +17,10 @@ const api = {
   checkFilesExist: (paths: string[]) => ipcRenderer.invoke('media:check-exists', paths),
   showMediaInFolder: (filePath: string) => ipcRenderer.invoke('media:show-in-folder', filePath),
   listSystemFonts: () => ipcRenderer.invoke('system:list-fonts'),
-  extractWaveform: (filePath: string, peaksPerSec = 50) =>
-    ipcRenderer.invoke('media:waveform', filePath, peaksPerSec),
+  extractWaveform: (filePath: string, peaksPerSec = 50, reversed = false) =>
+    ipcRenderer.invoke('media:waveform', filePath, peaksPerSec, reversed),
+  setWindowFullscreen: (flag: boolean) => ipcRenderer.invoke('window:set-fullscreen', flag),
+  isWindowFullscreen: () => ipcRenderer.invoke('window:is-fullscreen'),
   syncProject: (roomJson: string, title?: string, filePath?: string) =>
     ipcRenderer.invoke('project:sync', roomJson, title, filePath),
   renderFrame: (timeSec: number, width: number, height: number) =>
@@ -53,6 +55,8 @@ const api = {
       reframeX?: number
       reframeY?: number
       upscaleFsr1?: boolean
+      quality?: 'high' | 'web'
+      noAudio?: boolean
     }
   ) => ipcRenderer.invoke('project:export', roomJson, opts),
   enqueueExport: (
@@ -187,6 +191,11 @@ const api = {
     const fn = (): void => cb()
     ipcRenderer.on('project:request-save-all-before-quit', fn)
     return () => ipcRenderer.removeListener('project:request-save-all-before-quit', fn)
+  },
+  onWindowFullscreenChanged: (cb: (isFullscreen: boolean) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, flag: boolean): void => cb(Boolean(flag))
+    ipcRenderer.on('window:fullscreen-changed', fn)
+    return () => ipcRenderer.removeListener('window:fullscreen-changed', fn)
   },
 
   // Phase 4: Magic AI Orchestrator & Draft Sandbox

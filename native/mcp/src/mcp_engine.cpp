@@ -502,7 +502,10 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
         };
         if (p.captions->style.text_color.has_value())      cap_j["text_color"] = rgba_j(*p.captions->style.text_color);
         if (p.captions->style.highlight_color.has_value()) cap_j["highlight_color"] = rgba_j(*p.captions->style.highlight_color);
-        if (p.captions->style.outline.has_value())         cap_j["outline"] = round3(*p.captions->style.outline);
+        cap_j["outline"] = p.captions->style.outline;
+        cap_j["outline_width"] = p.captions->style.outline
+            ? round3(p.captions->style.outline_width.value_or(5.0))
+            : 0.0;
         if (p.captions->style.outline_color.has_value())   cap_j["outline_color"] = rgba_j(*p.captions->style.outline_color);
     }
 
@@ -565,7 +568,12 @@ McpEngine::DispatchResult McpEngine::dispatch_jsonrpc(
     const nlohmann::json args = (params.contains("arguments") && params["arguments"].is_object())
         ? params["arguments"] : nlohmann::json::object();
 
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
+    struct ActiveLockGuard {
+        std::unique_lock<std::mutex>*& slot;
+        ActiveLockGuard(std::unique_lock<std::mutex>*& s, std::unique_lock<std::mutex>* cur) : slot(s) { slot = cur; }
+        ~ActiveLockGuard() { slot = nullptr; }
+    } active_lock_guard(active_mu_lock_, &lk);
     DraftSession* draft = nullptr;
     if (!draft_token.empty()) {
         auto it = drafts_.find(draft_token);
@@ -957,7 +965,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "1.2.0"},
+            {"version", "1.3.1"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},

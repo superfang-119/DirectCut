@@ -1,5 +1,6 @@
 import http from 'http'
 import { randomUUID } from 'crypto'
+import { isClaudeAppDisconnected } from './agentConnect'
 import { getNativeAddon } from './nativeBridge'
 
 export interface McpClientInfo {
@@ -315,7 +316,7 @@ export class DesktopMcpServer {
   ) {}
 
   start(preferredPort = DesktopMcpServer.DEFAULT_PORT): void {
-    if (this.server || !this.enabled) return
+    if (this.server) return
     this.listenOn(preferredPort)
   }
 
@@ -332,8 +333,10 @@ export class DesktopMcpServer {
 
   setEnabled(next: boolean): McpServerStatus {
     this.enabled = next
-    if (next) this.start()
-    else this.stop()
+    // Keep loopback HTTP listener alive even when external agents are disabled so internal
+    // Magic ?draft=<token> sessions (Claude Code / Codex CLI) continue working uninterrupted.
+    if (!this.server) this.start()
+    this.emitStatus()
     return this.getStatus()
   }
 
@@ -414,6 +417,33 @@ export class DesktopMcpServer {
       return
     }
 
+    const parsedReqUrl = new URL(rawUrl, 'http://127.0.0.1')
+    const reqDraftToken = parsedReqUrl.searchParams.get('draft') || ''
+    if (!this.enabled) {
+      // With external AI Agents off, only permit active internal Magic ?draft=<token> runs.
+      const addon = getNativeAddon()
+      let validDraft = false
+      if (reqDraftToken && addon?.computeDraftDiff) {
+        try {
+          const diff = JSON.parse(addon.computeDraftDiff(reqDraftToken)) as { ok?: boolean }
+          validDraft = Boolean(diff.ok)
+        } catch {
+          validDraft = false
+        }
+      }
+      if (!validDraft) {
+        res.writeHead(403, { 'Content-Type': 'application/json', Connection: 'close' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32001, message: 'OpenEditroom external AI agents are currently disabled.' }
+          })
+        )
+        return
+      }
+    }
+
     if (req.method === 'DELETE') {
       const sid = req.headers['mcp-session-id']
       if (typeof sid === 'string') {
@@ -486,6 +516,27 @@ export class DesktopMcpServer {
 
     const parsedUrl = new URL(rawUrl, 'http://127.0.0.1')
     const draftToken = parsedUrl.searchParams.get('draft') || ''
+    const fromHeader = String(headers['x-editroom-from'] || '').trim().toLowerCase()
+    if (fromHeader === 'claude-app' && !draftToken && isClaudeAppDisconnected()) {
+      if (parsed?.id === undefined) {
+        res.writeHead(202, { Connection: 'close' })
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' })
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: parsed.id ?? null,
+          error: {
+            code: -32001,
+            message: 'OpenEditroom is disconnected from Claude Desktop. Reconnect Claude in Settings > AI Agents.'
+          }
+        })
+      )
+      return
+    }
+
     const method = typeof parsed?.method === 'string' ? parsed.method : ''
     let sessionId = typeof headers['mcp-session-id'] === 'string' ? headers['mcp-session-id'] : ''
     let clientName = 'Agent'

@@ -4646,3 +4646,8 @@ input[type='range'] {
   flex-direction: column;
   gap: 2px;
 }
+
+.magic-editing-lock {
+  pointer-events: none;
+  user-select: none;
+}

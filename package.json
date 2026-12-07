@@ -1,7 +1,7 @@
 {
   "name": "openeditroom",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.3.1",
   "description": "Fast, open-source, AI-native cross-platform video editor (Windows-first)",
   "license": "MIT",
   "scripts": {

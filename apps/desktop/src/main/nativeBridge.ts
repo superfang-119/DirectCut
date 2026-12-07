@@ -27,6 +27,7 @@ export interface NativeProbeMedia {
   hasAudio?: boolean
   videoCodec?: string
   audioCodec?: string
+  sourceColor?: string
   waveformRms?: Float32Array
   waveformRate?: number
 }
@@ -129,7 +130,11 @@ interface CoreAddonModule {
     timesSec: number[],
     maxEdge: number
   ) => Promise<Array<Buffer | null>>
-  extractWaveformAsync?: (filePath: string, peaksPerSec: number) => Promise<{ waveformRms: Float32Array; waveformRate: number }>
+  extractWaveformAsync?: (
+    filePath: string,
+    peaksPerSec: number,
+    reversed?: boolean
+  ) => Promise<{ waveformRms: Float32Array; waveformRate: number }>
   analyzeMediaAsync?: (filePath: string, kind: string) => Promise<string>
   setProjectJson: (roomJson: string, title?: string, filePath?: string) => boolean
   renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
@@ -149,6 +154,7 @@ interface CoreAddonModule {
     bytes?: number
     encoder?: string
     loudnessLufs?: number
+    truePeakDbtp?: number
     error?: string
   }>
   cancelExport?: (jobId: string) => boolean
@@ -259,7 +265,7 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: 'None',
       gpuError: err instanceof Error ? err.message : String(err),
       audioAvailable: false,
-      version: '1.2.0'
+      version: '1.3.1'
     }
     return null
   }
@@ -277,7 +283,7 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '1.2.0'
+      version: '1.3.1'
     }
   )
 }

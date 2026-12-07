@@ -82,7 +82,7 @@ export const ColorWheel: React.FC<ColorWheelProps> = ({
       {onLevelChange && (
         <div
           className="wheel-level-wrap"
-          title={`${levelTitle || label}: ${((level ?? 0) * 100).toFixed(0)}% (double-click to reset)`}
+          title={`${levelTitle || label}: ${Math.round(level ?? 0)}% (double-click to reset)`}
           onDoubleClick={() => {
             onLevelChange(0)
             onCommit?.()
@@ -91,15 +91,15 @@ export const ColorWheel: React.FC<ColorWheelProps> = ({
           <input
             type="range"
             className="wheel-level-slider"
-            min={-1}
-            max={1}
-            step={0.02}
-            value={level ?? 0}
+            min={-100}
+            max={100}
+            step={1}
+            value={Math.max(-100, Math.min(100, Math.round(level ?? 0)))}
             onChange={(e) => onLevelChange(Number(e.target.value))}
             onMouseUp={() => onCommit?.()}
           />
           <span className="wheel-level-val mono">
-            {(level ?? 0) >= 0 ? `+${Math.round((level ?? 0) * 100)}` : Math.round((level ?? 0) * 100)}
+            {Math.round(level ?? 0) >= 0 ? `+${Math.round(level ?? 0)}` : Math.round(level ?? 0)}
           </span>
         </div>
       )}

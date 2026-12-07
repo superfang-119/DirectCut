@@ -40,6 +40,13 @@ export interface EditorShortcutsHandlers {
   handleDuplicateClips: () => void
   handleCopyAttributes: () => void
   handlePasteAttributes: () => void
+  handleCopyGrade?: () => void
+  handlePasteGrade?: () => void
+  handleAddDissolve?: () => void
+  handleDetachAudio?: () => void
+  handleFreezeFrame?: () => void
+  handleReverse?: () => void
+  handleAddText?: () => void
   handleToggleMuteClips: () => void
   handleDeleteClips: (ids: Set<string>, ripple: boolean) => void
   handleRippleTrim: (side: 'head' | 'tail') => void
@@ -47,10 +54,13 @@ export interface EditorShortcutsHandlers {
   mutateProject: (fn: (prev: Project) => Project) => void
   onToggleFullscreen: () => void
   onExitFullscreen: () => void
+  onToggleAudioScrubbing?: () => void
   onOpenExport: () => void
   onToggleMagicBar: () => void
   onToggleSettings: () => void
   onToggleShortcuts: () => void
+  onZoomIn?: () => void
+  onZoomOut?: () => void
   onZoomFit: () => void
   onSetTool: (t: 'select' | 'blade') => void
   onToggleSnap: () => void
@@ -104,7 +114,9 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
       const tag = targetEl?.tagName
       const inInput =
         tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(targetEl?.isContentEditable)
-      if (inInput && !allowInInputSet.has(action)) return
+      // Never steal printable text-entry keys (e.g. rebound single letters/symbols without Ctrl/Cmd/Alt) from text fields
+      const typesText = !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1
+      if (inInput && (!allowInInputSet.has(action) || typesText)) return
 
       const dispatch = (act: ShortcutActionId): void => {
         switch (act) {
@@ -166,6 +178,10 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
             e.preventDefault()
             h.onToggleFullscreen()
             break
+          case 'audioScrubbing':
+            e.preventDefault()
+            h.onToggleAudioScrubbing?.()
+            break
           case 'toolSelect':
             h.onSetTool('select')
             break
@@ -214,6 +230,34 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
             e.preventDefault()
             h.handlePasteAttributes()
             break
+          case 'copyGrade':
+            e.preventDefault()
+            h.handleCopyGrade?.()
+            break
+          case 'pasteGrade':
+            e.preventDefault()
+            h.handlePasteGrade?.()
+            break
+          case 'addDissolve':
+            e.preventDefault()
+            h.handleAddDissolve?.()
+            break
+          case 'detachAudio':
+            e.preventDefault()
+            h.handleDetachAudio?.()
+            break
+          case 'freezeFrame':
+            e.preventDefault()
+            h.handleFreezeFrame?.()
+            break
+          case 'reverse':
+            e.preventDefault()
+            h.handleReverse?.()
+            break
+          case 'addText':
+            e.preventDefault()
+            h.handleAddText?.()
+            break
           case 'toggleMute':
             if (h.selectedClipIdsRef.current.size > 0 || h.selectedClipIdRef.current) {
               e.preventDefault()
@@ -234,6 +278,14 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
             }
             break
           }
+          case 'zoomIn':
+            e.preventDefault()
+            h.onZoomIn?.()
+            break
+          case 'zoomOut':
+            e.preventDefault()
+            h.onZoomOut?.()
+            break
           case 'zoomFit':
             e.preventDefault()
             h.onZoomFit()

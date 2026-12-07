@@ -203,6 +203,7 @@ export class DesktopExportQueue {
           if (res.outputPath) job.outputPath = res.outputPath
           if (res.encoder) job.encoder = res.encoder
           if (typeof res.loudnessLufs === 'number') job.loudnessLufs = res.loudnessLufs
+          if (typeof res.truePeakDbtp === 'number') job.truePeakDbtp = res.truePeakDbtp
           if (typeof res.bytes === 'number') job.bytes = res.bytes
         } else {
           job.status = 'failed'

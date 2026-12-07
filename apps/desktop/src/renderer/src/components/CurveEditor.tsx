@@ -16,6 +16,8 @@ interface CurveEditorProps {
   smooth?: boolean
   baselineY?: number
   yLabels?: [string, string]
+  /** Optional normalized playhead position [0..1] inside clip duration */
+  playheadNorm?: number | null
   onChange: (handleId: string, nextX: number, nextY: number) => void
   onCommit?: () => void
 }
@@ -30,6 +32,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
   smooth = true,
   baselineY = 0.25,
   yLabels = ['Max', 'Min'],
+  playheadNorm = null,
   onChange,
   onCommit
 }) => {
@@ -127,6 +130,23 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
         />
         <path d={buildFillPath()} fill="rgba(255,74,28,0.14)" />
         <path d={buildPath()} fill="none" stroke="var(--accent)" strokeWidth={1.75} />
+        {typeof playheadNorm === 'number' && Number.isFinite(playheadNorm) && playheadNorm >= 0 && playheadNorm <= 1 && (
+          <g style={{ pointerEvents: 'none' }}>
+            <line
+              x1={toSvgX(playheadNorm)}
+              x2={toSvgX(playheadNorm)}
+              y1={2}
+              y2={vbH - 2}
+              stroke="#ff4a1c"
+              strokeWidth={1.25}
+              opacity={0.9}
+            />
+            <polygon
+              points={`${(toSvgX(playheadNorm) - 3.2).toFixed(1)},2 ${(toSvgX(playheadNorm) + 3.2).toFixed(1)},2 ${toSvgX(playheadNorm).toFixed(1)},6.5`}
+              fill="#ff4a1c"
+            />
+          </g>
+        )}
         {sorted.map((h) => {
           const cx = toSvgX(h.x)
           const cy = toSvgY(h.y)

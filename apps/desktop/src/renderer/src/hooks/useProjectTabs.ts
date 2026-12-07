@@ -45,6 +45,7 @@ interface UseProjectTabsOptions {
   updateReadout: (sec: number, peakL: number, peakR: number) => void
   showToast: (msg: string, ms?: number) => void
   onTabsPruned?: () => void
+  tabSwitchLockedRef?: React.MutableRefObject<boolean>
 }
 
 export function useProjectTabs({
@@ -65,7 +66,8 @@ export function useProjectTabs({
   stopPlayback,
   updateReadout,
   showToast,
-  onTabsPruned
+  onTabsPruned,
+  tabSwitchLockedRef
 }: UseProjectTabsOptions) {
   const ex = getExtraTranslations(language)
   const initialTabIdRef = useRef<string>(makeUuid())
@@ -80,6 +82,7 @@ export function useProjectTabs({
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null)
   const [autoSaveTick, setAutoSaveTick] = useState(0)
   const [pendingCloseTab, setPendingCloseTab] = useState<ProjectTabMeta | null>(null)
+  const pendingCloseQueueRef = useRef<ProjectTabMeta[]>([])
 
   const tabSnapshotsRef = useRef<Map<string, TabSnapshot>>(new Map())
   const tabCounterRef = useRef(1)
@@ -229,6 +232,10 @@ export function useProjectTabs({
       void window.openEditroom?.audioControl('seek', snap.playhead)
       // CRITICAL: Tab switch is a local UI project switch -> increment localSyncSeqRef.
       localSyncSeqRef.current += 1
+      activeTabIdRef.current = snap.id
+      projectTitleRef.current = snap.title
+      projectPathRef.current = snap.filePath
+      activeDirtyRef.current = snap.dirty
       setActiveTabId(snap.id)
       setProject(snap.project)
       setProjectTitle(snap.title)
@@ -256,16 +263,24 @@ export function useProjectTabs({
 
   const switchTab = useCallback(
     (targetId: string) => {
+      if (tabSwitchLockedRef?.current) {
+        showToast(language === 'zh-CN' ? 'Magic AI 运行期间无法切换工程标签' : 'Cannot switch tabs while Magic AI is running', 2200)
+        return
+      }
       if (targetId === activeTabIdRef.current) return
       saveCurrentTabSnapshot()
       const snap = tabSnapshotsRef.current.get(targetId)
       if (snap) activateTabSnapshot(snap)
     },
-    [saveCurrentTabSnapshot, activateTabSnapshot]
+    [language, saveCurrentTabSnapshot, activateTabSnapshot, showToast, tabSwitchLockedRef]
   )
 
   const createNewTab = useCallback(
     (opts?: { id?: string; title?: string; filePath?: string; project?: Project; dirty?: boolean }) => {
+      if (tabSwitchLockedRef?.current) {
+        showToast(language === 'zh-CN' ? 'Magic AI 运行期间无法新建工程标签' : 'Cannot open new tab while Magic AI is running', 2200)
+        return
+      }
       saveCurrentTabSnapshot()
       tabCounterRef.current += 1
       const newId = opts?.id || makeUuid()
@@ -283,13 +298,15 @@ export function useProjectTabs({
         playhead: 0
       }
       tabSnapshotsRef.current.set(newId, nextSnap)
-      setTabs((prev) => [
-        ...prev,
+      const nextTabs: ProjectTabMeta[] = [
+        ...tabsRef.current,
         { id: newId, title: nextSnap.title, filePath: nextSnap.filePath, dirty: nextSnap.dirty, lastSavedAt: nextSnap.lastSavedAt }
-      ])
+      ]
+      tabsRef.current = nextTabs
+      setTabs(nextTabs)
       activateTabSnapshot(nextSnap)
     },
-    [saveCurrentTabSnapshot, activateTabSnapshot]
+    [language, saveCurrentTabSnapshot, activateTabSnapshot, showToast, tabSwitchLockedRef]
   )
 
   const closeTab = useCallback(
@@ -312,7 +329,9 @@ export function useProjectTabs({
         }
         tabSnapshotsRef.current.clear()
         tabSnapshotsRef.current.set(freshId, freshSnap)
-        setTabs([{ id: freshId, title: freshSnap.title, filePath: '', dirty: false, lastSavedAt: null }])
+        const onlyList: ProjectTabMeta[] = [{ id: freshId, title: freshSnap.title, filePath: '', dirty: false, lastSavedAt: null }]
+        tabsRef.current = onlyList
+        setTabs(onlyList)
         activateTabSnapshot(freshSnap)
         window.setTimeout(() => onTabsPrunedRef.current?.(), 0)
         return
@@ -321,6 +340,7 @@ export function useProjectTabs({
       if (idx < 0) return
       const remaining = prevTabs.filter((t) => t.id !== targetId)
       tabSnapshotsRef.current.delete(targetId)
+      tabsRef.current = remaining
       setTabs(remaining)
       if (targetId === activeTabIdRef.current) {
         const nextSnap = tabSnapshotsRef.current.get(remaining[Math.max(0, idx - 1)].id)
@@ -445,21 +465,39 @@ export function useProjectTabs({
         }
       }
 
-      if (!isActive) switchTab(targetId)
+      // Save untitled/background tabs directly without stealing active tab focus.
       const saved = await window.openEditroom?.saveRoomDialog(json, curTitle)
       if (!saved) return false
+      const savedAt = Date.now()
       void window.openEditroom?.deleteRecoverySnapshot?.(targetId)
       const parts = saved.split(/[\\/]/)
       const nextTitle = parts[parts.length - 1] || curTitle
-      localSyncSeqRef.current += 1
-      setProjectPath(saved)
-      setProjectTitle(nextTitle)
-      setActiveDirty(false)
-      setLastSavedAt(Date.now())
+      if (targetId === activeTabIdRef.current) {
+        localSyncSeqRef.current += 1
+        projectPathRef.current = saved
+        projectTitleRef.current = nextTitle
+        activeDirtyRef.current = false
+        setProjectPath(saved)
+        setProjectTitle(nextTitle)
+        setActiveDirty(false)
+        setLastSavedAt(savedAt)
+      } else {
+        if (snap) {
+          snap.filePath = saved
+          snap.title = nextTitle
+          snap.dirty = false
+          snap.lastSavedAt = savedAt
+        }
+        const nextTabs = tabsRef.current.map((t) =>
+          t.id === targetId ? { ...t, filePath: saved, title: nextTitle, dirty: false, lastSavedAt: savedAt } : t
+        )
+        tabsRef.current = nextTabs
+        setTabs(nextTabs)
+      }
       showToast(`${ex.toastSaved} ${nextTitle}`, 2000)
       return true
     },
-    [ex.toastSaved, localSyncSeqRef, projectRef, showToast, switchTab]
+    [ex.toastSaved, localSyncSeqRef, projectRef, showToast]
   )
 
   const handleSaveRoom = useCallback(
@@ -471,14 +509,69 @@ export function useProjectTabs({
 
   const requestCloseTab = useCallback(
     (targetId: string) => {
+      if (tabSwitchLockedRef?.current) {
+        showToast(language === 'zh-CN' ? 'Magic AI 运行期间无法关闭工程标签' : 'Cannot close tabs while Magic AI is running', 2200)
+        return
+      }
       const target = tabsRef.current.find((t) => t.id === targetId)
-      if (target?.dirty) {
+      if (!target) return
+      if (target.dirty) {
+        if (pendingCloseTab && pendingCloseTab.id !== target.id) {
+          if (!pendingCloseQueueRef.current.some((q) => q.id === target.id)) {
+            pendingCloseQueueRef.current.push(target)
+          }
+          return
+        }
         setPendingCloseTab(target)
         return
       }
       closeTab(targetId)
     },
-    [closeTab]
+    [closeTab, language, pendingCloseTab, showToast, tabSwitchLockedRef]
+  )
+
+  const closeOtherTabs = useCallback(
+    (keepId: string) => {
+      if (tabSwitchLockedRef?.current) {
+        showToast(language === 'zh-CN' ? 'Magic AI 运行期间无法关闭其他标签' : 'Cannot close tabs while Magic AI is running', 2200)
+        return
+      }
+      const currentTabs = tabsRef.current
+      const others = currentTabs.filter((t) => t.id !== keepId)
+      if (others.length === 0) return
+      if (activeTabIdRef.current !== keepId) {
+        saveCurrentTabSnapshot()
+        const keepSnap = tabSnapshotsRef.current.get(keepId)
+        if (keepSnap) activateTabSnapshot(keepSnap)
+      }
+
+      const cleanIds = new Set<string>()
+      const dirtyTabs: ProjectTabMeta[] = []
+      for (const t of others) {
+        if (t.dirty) dirtyTabs.push(t)
+        else cleanIds.add(t.id)
+      }
+
+      // Close all clean tabs atomically in one state update (prevents stale closure skipping).
+      if (cleanIds.size > 0) {
+        for (const cid of cleanIds) {
+          void window.openEditroom?.deleteRecoverySnapshot?.(cid)
+          tabSnapshotsRef.current.delete(cid)
+        }
+        const remaining = tabsRef.current.filter((t) => !cleanIds.has(t.id))
+        tabsRef.current = remaining
+        setTabs(remaining)
+        window.setTimeout(() => onTabsPrunedRef.current?.(), 0)
+      }
+
+      // Enqueue all dirty tabs sequentially so every unsaved project gets its own confirmation prompt.
+      if (dirtyTabs.length > 0) {
+        const [first, ...rest] = dirtyTabs
+        pendingCloseQueueRef.current = rest
+        setPendingCloseTab(first)
+      }
+    },
+    [activateTabSnapshot, language, saveCurrentTabSnapshot, showToast, tabSwitchLockedRef]
   )
 
   const confirmCloseTab = useCallback(
@@ -486,15 +579,30 @@ export function useProjectTabs({
       const target = pendingCloseTab
       if (!target) return
       if (decision === 'cancel') {
+        pendingCloseQueueRef.current = []
         setPendingCloseTab(null)
         return
       }
       if (decision === 'save') {
         const ok = await saveTabById(target.id, false)
-        if (!ok) return
+        if (!ok) {
+          pendingCloseQueueRef.current = []
+          setPendingCloseTab(null)
+          return
+        }
       }
-      setPendingCloseTab(null)
       closeTab(target.id)
+      // Advance queued dirty close prompts (skip any already closed)
+      let nextPending: ProjectTabMeta | null = null
+      while (pendingCloseQueueRef.current.length > 0) {
+        const cand = pendingCloseQueueRef.current.shift()!
+        const live = tabsRef.current.find((t) => t.id === cand.id)
+        if (live) {
+          nextPending = live
+          break
+        }
+      }
+      setPendingCloseTab(nextPending)
     },
     [closeTab, pendingCloseTab, saveTabById]
   )
@@ -597,6 +705,7 @@ export function useProjectTabs({
     switchTab,
     createNewTab,
     closeTab,
+    closeOtherTabs,
     requestCloseTab,
     confirmCloseTab,
     openExternalRoomFile,

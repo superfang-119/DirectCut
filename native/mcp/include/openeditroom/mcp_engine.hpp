@@ -156,6 +156,7 @@ private:
     std::vector<std::thread> export_threads_;
     std::unordered_map<std::string, DraftSession> drafts_;
     uint64_t draft_tick_ = 0;
+    std::unique_lock<std::mutex>* active_mu_lock_ = nullptr;
 
     nlohmann::json execute_tool_locked(
         const std::string& name,

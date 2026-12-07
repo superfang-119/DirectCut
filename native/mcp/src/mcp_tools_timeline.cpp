@@ -52,12 +52,108 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
         if (a.kind != MediaKind::Image && a.duration > 0.0 && src_start >= a.duration - 0.05) {
             throw ToolError("source_start is past the end of " + a.name + ".");
         }
-        const double rest = (a.kind == MediaKind::Image) ? 5.0 : std::max(0.1, a.duration - src_start);
-        const double req_len = opt_num(args, "duration").value_or(rest);
-        const double dur = p.snap_frame(std::clamp(req_len, 1.0 / std::max(1.0, p.fps), a.kind == MediaKind::Image ? 3600.0 : rest));
+        const std::string copy_from_id = (args.contains("copy_from_clip_id") && args["copy_from_clip_id"].is_string())
+            ? trim_str(args["copy_from_clip_id"].get<std::string>())
+            : "";
+        const std::optional<double> copy_offset_opt = opt_num(args, "copy_transform_offset");
+        const Clip* pre_src_clip = copy_from_id.empty() ? nullptr : p.find_clip(copy_from_id);
+
+        const double rest_src = (a.kind == MediaKind::Image) ? 5.0 : std::max(0.1, a.duration - src_start);
+        double max_timeline_dur = (a.kind == MediaKind::Image) ? 3600.0 : rest_src;
+        if (a.kind != MediaKind::Image && pre_src_clip) {
+            const double sp = std::max(0.05, std::abs(pre_src_clip->speed));
+            max_timeline_dur = std::max(max_timeline_dur, rest_src / sp);
+            if (pre_src_clip->ramp.has_value() && a.duration > src_start) {
+                const double ramp_dur = std::abs(pre_src_clip->ramp->span(src_start, a.duration, sp));
+                max_timeline_dur = std::max(max_timeline_dur, ramp_dur + 0.05);
+            }
+        }
+        const double req_len = opt_num(args, "duration").value_or(max_timeline_dur);
+        const double dur = p.snap_frame(std::clamp(req_len, 1.0 / std::max(1.0, p.fps), max_timeline_dur));
+
+        // Optional explicit pre-shifted ClipTransform snapshot (preserves right-half curves even after left-half trim).
+        std::optional<ClipTransform> explicit_transform;
+        if (args.contains("copy_transform") && args["copy_transform"].is_object()) {
+            const auto& tj = args["copy_transform"];
+            ClipTransform tf;
+            tf.scale = std::clamp(tj.value("scale", 1.0), 0.05, 10.0);
+            tf.x = std::clamp(tj.value("x", 0.0), -5.0, 5.0);
+            tf.y = std::clamp(tj.value("y", 0.0), -5.0, 5.0);
+            if (tj.contains("zoom") && tj["zoom"].is_object()) {
+                const auto& zj = tj["zoom"];
+                ZoomMove zm;
+                zm.mode = normalize_move_mode(zj.value("mode", "in"));
+                if (zj.contains("from") && zj["from"].is_number()) zm.from = std::clamp(zj["from"].get<double>(), 0.05, 10.0);
+                zm.p1 = zj.value("p1", 0.0);
+                zm.p2 = zj.value("p2", 0.5);
+                zm.p3 = zj.value("p3", 1.0);
+                zm.p4 = zj.value("p4", 1.0);
+                zm.smooth = zj.value("smooth", true);
+                tf.zoom = zm;
+            }
+            auto parse_axis = [](const nlohmann::json& obj, const char* key) -> std::optional<AxisMove> {
+                if (!obj.contains(key) || !obj[key].is_object()) return std::nullopt;
+                const auto& aj = obj[key];
+                AxisMove am;
+                am.mode = normalize_move_mode(aj.value("mode", "in"));
+                am.from = std::clamp(aj.value("from", 0.0), -5.0, 5.0);
+                am.p1 = aj.value("p1", 0.0);
+                am.p2 = aj.value("p2", 0.5);
+                am.p3 = aj.value("p3", 1.0);
+                am.p4 = aj.value("p4", 1.0);
+                am.smooth = aj.value("smooth", true);
+                return am;
+            };
+            tf.x_move = parse_axis(tj, "x_move");
+            tf.y_move = parse_axis(tj, "y_move");
+            tf.fit(dur);
+            explicit_transform = std::move(tf);
+        }
 
         std::vector<std::string> created_ids;
         mutate([&](Project& q) {
+            const Clip* src_clip = copy_from_id.empty() ? nullptr : q.find_clip(copy_from_id);
+            const Clip* src_linked_audio = nullptr;
+            if (src_clip && src_clip->link_id.has_value()) {
+                for (const auto& oc : q.clips) {
+                    if (oc.id != src_clip->id && oc.kind == ClipKind::Audio && oc.link_id == src_clip->link_id) {
+                        src_linked_audio = &oc;
+                        break;
+                    }
+                }
+            }
+            auto apply_copied_props = [&](Clip& dst, const Clip* ref, bool is_audio_partner) {
+                if (!ref) return;
+                dst.speed = ref->speed;
+                dst.preserve_pitch = ref->preserve_pitch;
+                dst.ramp = ref->ramp;
+                dst.reversed = ref->reversed;
+                dst.gain_db = ref->gain_db;
+                dst.fade_out = std::min(ref->fade_out, dst.duration);
+                dst.fade_out_curve = ref->fade_out_curve;
+                dst.captioned = ref->captioned;
+                dst.voice_isolation = ref->voice_isolation;
+                if (!is_audio_partner) {
+                    dst.grade = ref->grade;
+                    if (explicit_transform.has_value()) {
+                        dst.transform = explicit_transform;
+                        dst.transform->fit(dst.duration);
+                    } else {
+                        dst.transform = ref->transform;
+                        if (dst.transform.has_value()) {
+                            if (copy_offset_opt.has_value()) dst.transform->shift(*copy_offset_opt, dst.duration);
+                            else dst.transform->fit(dst.duration);
+                        }
+                    }
+                    dst.mask = ref->mask;
+                    dst.hue_saturation = ref->hue_saturation;
+                    dst.levels = ref->levels;
+                    dst.drop_shadow = ref->drop_shadow;
+                    dst.green_screen = ref->green_screen;
+                }
+                dst.clamp_fades();
+            };
+
             std::set<std::string> keeping;
             if (audio_only) {
                 Clip ac;
@@ -68,6 +164,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                 ac.start = start;
                 ac.duration = dur;
                 ac.source_start = src_start;
+                apply_copied_props(ac, src_clip, true);
                 created_ids.push_back(ac.id);
                 keeping.insert(ac.id);
                 q.clips.push_back(std::move(ac));
@@ -80,6 +177,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                 vc.start = start;
                 vc.duration = dur;
                 vc.source_start = (a.kind == MediaKind::Image) ? 0.0 : src_start;
+                apply_copied_props(vc, src_clip, false);
                 if (a.kind == MediaKind::Video && a.has_audio) {
                     const std::string link = generate_uuid();
                     vc.link_id = link;
@@ -98,6 +196,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                     ac.duration = dur;
                     ac.source_start = src_start;
                     ac.link_id = link;
+                    apply_copied_props(ac, src_linked_audio ? src_linked_audio : src_clip, true);
                     created_ids.push_back(vc.id);
                     created_ids.push_back(ac.id);
                     keeping.insert(vc.id);

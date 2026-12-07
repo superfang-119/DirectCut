@@ -451,6 +451,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
 
   const thumbImgsRef = useRef<Map<string, { url: string; img: HTMLImageElement }>>(new Map())
   const swarmSessionRef = useRef<ActiveSwarmSession | null>(null)
+  const fallbackTimerRef = useRef<number | null>(null)
   const performerQueuesRef = useRef<Map<string, PerformerItem[]>>(new Map())
   const performerMenusRef = useRef<TransitionMenuProp[]>([])
   const performerCardsRef = useRef<GradeCardProp[]>([])
@@ -492,15 +493,25 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
     }
   }, [thumbs])
 
+  const clearFallbackTimer = (): void => {
+    if (fallbackTimerRef.current !== null) {
+      window.clearTimeout(fallbackTimerRef.current)
+      fallbackTimerRef.current = null
+    }
+  }
+
   // Abort active swarm show immediately when Stop/Esc is triggered
   useEffect(() => {
     if (abortSeq <= 0) return
+    clearFallbackTimer()
     swarmSessionRef.current = null
     magicMarksRef.current = null
     timelineRef.current?.resetFitAnimationBase()
     timelineRef.current?.invalidateDynamic()
     ensureLoopRef.current()
   }, [abortSeq, magicMarksRef, timelineRef])
+
+  useEffect(() => () => clearFallbackTimer(), [])
 
   // Build and launch a 1:1 Swarm Show session when activeShowPlan arrives
   useEffect(() => {
@@ -705,12 +716,13 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
     const gradeCards: GradeCardProp[] = []
     const menus: TransitionMenuProp[] = []
     const flashTimes: number[] = []
+    const slotBusyUntil = [0, 0, 0, 0]
     let gradeClipCount = 0
 
     ops.forEach((op, idx) => {
       const cursor = cursors[idx % cursors.length]
       const prevTask = cursor.tasks[cursor.tasks.length - 1]
-      const startMs = prevTask ? prevTask.startMs + prevTask.flyMs + prevTask.actMs + 90 : cursor.birthMs + 110
+      let startMs = prevTask ? prevTask.startMs + prevTask.flyMs + prevTask.actMs + 90 : cursor.birthMs + 110
       const flyMs = op.kind === 'place' ? 420 : 340
       const actMs = op.kind === 'place' ? 540 : op.kind === 'grade' || op.kind === 'look' ? 680 : op.kind === 'transition' ? 520 : 420
       const geom = resolveOpGeometry(op)
@@ -719,26 +731,34 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       let cardSlot: number | undefined
       if (op.kind === 'grade' || op.kind === 'look') {
         gradeClipCount += 1
-        if (gradeCards.length < 4) {
-          cardSlot = gradeCards.length
-          const targetCenter = geom.targetRect
-            ? { x: geom.targetRect.left + geom.targetRect.width * 0.5, y: geom.targetRect.top + geom.targetRect.height * 0.5 }
-            : { x: vw * 0.45, y: vh * 0.78 }
-          gradeCards.push({
-            slot: cardSlot,
-            clipId: op.clipId || `g-${idx}`,
-            color: cursor.color,
-            look: op.gradeDelta?.look,
-            exposure: op.gradeDelta?.exposure ?? 0.35,
-            contrast: op.gradeDelta?.contrast ?? 12,
-            saturation: op.gradeDelta?.saturation ?? 10,
-            enterMs: startMs + flyMs - 160,
-            actStartMs: startMs + flyMs,
-            actEndMs: startMs + flyMs + actMs,
-            flyEndMs: startMs + flyMs + actMs + 160,
-            targetCenter
-          })
+        // 4-slot cycling grade cards: never drop cards beyond 4 clips; queue into next free slot time
+        cardSlot = (gradeClipCount - 1) % 4
+        const desiredEnter = startMs + flyMs - 160
+        if (slotBusyUntil[cardSlot] > desiredEnter) {
+          startMs += slotBusyUntil[cardSlot] - desiredEnter + 40
         }
+        const enterMs = startMs + flyMs - 160
+        const actStartMs = startMs + flyMs
+        const actEndMs = startMs + flyMs + actMs
+        const flyEndMs = actEndMs + 160
+        slotBusyUntil[cardSlot] = flyEndMs
+        const targetCenter = geom.targetRect
+          ? { x: geom.targetRect.left + geom.targetRect.width * 0.5, y: geom.targetRect.top + geom.targetRect.height * 0.5 }
+          : { x: vw * 0.45, y: vh * 0.78 }
+        gradeCards.push({
+          slot: cardSlot,
+          clipId: op.clipId || `g-${idx}`,
+          color: cursor.color,
+          look: op.gradeDelta?.look,
+          exposure: op.gradeDelta?.exposure ?? 0.35,
+          contrast: op.gradeDelta?.contrast ?? 12,
+          saturation: op.gradeDelta?.saturation ?? 10,
+          enterMs,
+          actStartMs,
+          actEndMs,
+          flyEndMs,
+          targetCenter
+        })
       }
 
       if (op.kind === 'transition') {
@@ -815,8 +835,9 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
     const gradeStartMs = gradeCards.length > 0 ? Math.min(...gradeCards.map((g) => g.enterMs)) : Infinity
     const gradeEndMs = gradeCards.length > 0 ? Math.max(...gradeCards.map((g) => g.flyEndMs)) : 0
 
+    clearFallbackTimer()
     timelineRef.current?.resetFitAnimationBase()
-    swarmSessionRef.current = {
+    const launchedSession: ActiveSwarmSession = {
       plan: activeShowPlan,
       finalProject,
       startWallMs: performance.now(),
@@ -833,6 +854,18 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       nextFlashMs: 700, // First flash after 700ms, then every 300ms
       flashIdx: 0
     }
+    swarmSessionRef.current = launchedSession
+    // Background-tab safety fallback: if requestAnimationFrame is throttled while hidden, finish deterministically.
+    fallbackTimerRef.current = window.setTimeout(() => {
+      fallbackTimerRef.current = null
+      if (swarmSessionRef.current !== launchedSession) return
+      const finishedPlan = launchedSession.plan
+      swarmSessionRef.current = null
+      magicMarksRef.current = null
+      timelineRef.current?.resetFitAnimationBase()
+      timelineRef.current?.invalidateDynamic()
+      onShowCompleteRef.current(finishedPlan)
+    }, Math.ceil(endMs) + 150)
     refreshCachedAnchors()
     ensureLoopRef.current()
   }, [activeShowPlan, showTriggerSeq, magicMarksRef, timelineRef])
@@ -1303,6 +1336,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
         }
 
         if (relMs >= session.endMs) {
+          clearFallbackTimer()
           const finishedPlan = session.plan
           swarmSessionRef.current = null
           magicMarksRef.current = null

@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react'
-import type { Clip, ClipMask, ClipTransform } from '../types/project'
+import { clampTransformOffsets, type Clip, type ClipMask, type ClipTransform } from '../types/project'
 
 interface ViewerOverlayProps {
   width: number
@@ -47,6 +47,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
 }) => {
   const [preferMask, setPreferMask] = useState(true)
   const [snapState, setSnapState] = useState<{ cx: boolean; cy: boolean }>({ cx: false, cy: false })
+  const [squareSnap, setSquareSnap] = useState(false)
   const [hudBadge, setHudBadge] = useState<string>('')
   const dragRef = useRef<DragKind | null>(null)
 
@@ -101,6 +102,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
       window.removeEventListener('pointercancel', handleUp)
       dragRef.current = null
       setSnapState({ cx: false, cy: false })
+      setSquareSnap(false)
       setHudBadge('')
       onCommit()
     }
@@ -120,6 +122,8 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
   const maskCy = (0.5 + (tf.y || 0) + (mask.y - 0.5) * tfScale) * height
   const maskW = Math.max(24, mask.width * tfScale * width)
   const maskH = Math.max(24, mask.height * tfScale * height)
+  const maskRotDeg = mask.rotation ?? 0
+  const maskRotRad = (maskRotDeg * Math.PI) / 180
 
   const textCx = (clip?.text.x ?? 0.5) * width
   const textCy = (clip?.text.y ?? 0.5) * height
@@ -151,16 +155,25 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
     const initY = tf.y || 0
     const startX = e.clientX
     const startY = e.clientY
+    const maxOff = !hasMask && tfScale > 1.0001 ? (tfScale - 1) * 0.5 : 1.0
     startPointerSession(e, { kind: 'tf-move', startX, startY, initX, initY }, (ev) => {
-      let nx = Math.max(-1.0, Math.min(1.0, initX + (ev.clientX - startX) / Math.max(1, width)))
-      let ny = Math.max(-1.0, Math.min(1.0, initY + (ev.clientY - startY) / Math.max(1, height)))
+      let nx = Math.max(-maxOff, Math.min(maxOff, initX + (ev.clientX - startX) / Math.max(1, width)))
+      let ny = Math.max(-maxOff, Math.min(maxOff, initY + (ev.clientY - startY) / Math.max(1, height)))
       const sx = !ev.altKey && Math.abs(nx) < SNAP_EPS
       const sy = !ev.altKey && Math.abs(ny) < SNAP_EPS
       if (sx) nx = 0
       if (sy) ny = 0
+      const clampedTf = clampTransformOffsets(
+        {
+          ...tf,
+          x: Number(nx.toFixed(4)),
+          y: Number(ny.toFixed(4))
+        },
+        hasMask
+      )
       setSnapState({ cx: sx, cy: sy })
-      setHudBadge(`${tfScale.toFixed(2)}× · (${nx.toFixed(2)}, ${ny.toFixed(2)})`)
-      onUpdateClipLive({ transform: { ...tf, x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) } })
+      setHudBadge(`${tfScale.toFixed(2)}× · (${clampedTf.x.toFixed(2)}, ${clampedTf.y.toFixed(2)})`)
+      onUpdateClipLive({ transform: clampedTf })
     })
   }
 
@@ -179,8 +192,9 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
         const curDist = Math.max(8, Math.hypot(ev.clientX - cx, ev.clientY - cy))
         let nextScale = Math.max(0.15, Math.min(4.0, initScale * (curDist / initDist)))
         if (!ev.altKey && Math.abs(nextScale - 1.0) < 0.03) nextScale = 1.0
-        setHudBadge(`Scale ${nextScale.toFixed(2)}×`)
-        onUpdateClipLive({ transform: { ...tf, scale: Number(nextScale.toFixed(3)) } })
+        const clampedTf = clampTransformOffsets({ ...tf, scale: Number(nextScale.toFixed(3)) }, hasMask)
+        setHudBadge(`Scale ${clampedTf.scale.toFixed(2)}×`)
+        onUpdateClipLive({ transform: clampedTf })
       }
     )
   }
@@ -212,15 +226,38 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
     const startY = e.clientY
     const signX = corner === 'ne' || corner === 'se' ? 1 : -1
     const signY = corner === 'sw' || corner === 'se' ? 1 : -1
+    const cosInv = Math.cos(-maskRotRad)
+    const sinInv = Math.sin(-maskRotRad)
     startPointerSession(
       e,
       { kind: 'mask-resize', corner, startX, startY, initW, initH, scale: tfScale },
       (ev) => {
-        const dx = ((ev.clientX - startX) * signX * 2) / Math.max(1, width * tfScale)
-        const dy = ((ev.clientY - startY) * signY * 2) / Math.max(1, height * tfScale)
-        const nw = Math.max(0.06, Math.min(1.0, initW + dx))
-        const nh = Math.max(0.06, Math.min(1.0, initH + dy))
-        setHudBadge(`Mask ${Math.round(nw * 100)}% × ${Math.round(nh * 100)}%`)
+        const rawDx = ev.clientX - startX
+        const rawDy = ev.clientY - startY
+        // Inverse-rotate pointer delta into mask local frame when mask.rotation != 0
+        const locDx = rawDx * cosInv - rawDy * sinInv
+        const locDy = rawDx * sinInv + rawDy * cosInv
+        const dx = (locDx * signX * 2) / Math.max(1, width * tfScale)
+        const dy = (locDy * signY * 2) / Math.max(1, height * tfScale)
+        let nw = Math.max(0.06, Math.min(1.0, initW + dx))
+        let nh = Math.max(0.06, Math.min(1.0, initH + dy))
+        const denomW = Math.max(1, width * tfScale)
+        const denomH = Math.max(1, height * tfScale)
+        const curPxW = nw * denomW
+        const curPxH = nh * denomH
+        let snappedSq = false
+        if (!ev.altKey && Math.abs(curPxW - curPxH) <= 6) {
+          const sqPx = Math.min(Math.min(denomW, denomH), Math.max(24, (curPxW + curPxH) * 0.5))
+          nw = Math.max(0.06, Math.min(1.0, sqPx / denomW))
+          nh = Math.max(0.06, Math.min(1.0, sqPx / denomH))
+          snappedSq = true
+        }
+        setSquareSnap(snappedSq)
+        setHudBadge(
+          snappedSq
+            ? `Mask ${Math.round(nw * 100)}% × ${Math.round(nh * 100)}% · 1:1`
+            : `Mask ${Math.round(nw * 100)}% × ${Math.round(nh * 100)}%`
+        )
         onUpdateClipLive({ mask: { ...mask, on: true, width: Number(nw.toFixed(4)), height: Number(nh.toFixed(4)) } })
       }
     )
@@ -308,7 +345,10 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
             top: maskCy - maskH / 2,
             width: maskW,
             height: maskH,
-            borderRadius: `${Math.round((Math.min(maskW, maskH) * 0.5 * Math.min(100, mask.corners)) / 100)}px`
+            borderRadius: `${Math.round((Math.min(maskW, maskH) * 0.5 * Math.min(100, mask.corners)) / 100)}px`,
+            transform: Math.abs(maskRotDeg) > 1e-3 ? `rotate(${maskRotDeg}deg)` : undefined,
+            borderColor: squareSnap ? '#f5c542' : undefined,
+            boxShadow: squareSnap ? '0 0 0 1px rgba(245, 197, 66, 0.6)' : undefined
           }}
           onPointerDown={onMaskMoveDown}
           onDoubleClick={resetActiveOverlay}

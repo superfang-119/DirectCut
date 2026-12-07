@@ -22,6 +22,7 @@ export interface ProbedMedia {
   hasAudio?: boolean
   videoCodec?: string
   audioCodec?: string
+  sourceColor?: string
   waveformRms?: number[]
   waveformRate?: number
 }
@@ -522,7 +523,9 @@ export interface OpenEditroomBridge {
   checkFilesExist?: (paths: string[]) => Promise<Record<string, boolean>>
   showMediaInFolder?: (filePath: string) => Promise<boolean>
   listSystemFonts?: () => Promise<string[]>
-  extractWaveform: (filePath: string, peaksPerSec?: number) => Promise<WaveformResult>
+  extractWaveform: (filePath: string, peaksPerSec?: number, reversed?: boolean) => Promise<WaveformResult>
+  setWindowFullscreen?: (flag: boolean) => Promise<boolean>
+  isWindowFullscreen?: () => Promise<boolean>
   syncProject: (roomJson: string, title?: string, filePath?: string) => Promise<boolean>
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
@@ -551,6 +554,8 @@ export interface OpenEditroomBridge {
       reframeX?: number
       reframeY?: number
       upscaleFsr1?: boolean
+      quality?: 'high' | 'web'
+      noAudio?: boolean
     }
   ) => Promise<ExportResult>
   enqueueExport?: (
@@ -639,6 +644,7 @@ export interface OpenEditroomBridge {
   onExportQueueUpdated?: (cb: (jobs: ExportQueueJob[]) => void) => () => void
   onOpenExternalFile?: (cb: (filePath: string) => void) => () => void
   onRequestSaveAllBeforeQuit?: (cb: () => void) => () => void
+  onWindowFullscreenChanged?: (cb: (isFullscreen: boolean) => void) => () => void
 
   getMagicConfig: () => Promise<MagicConfig>
   setMagicConfig: (patch: Partial<MagicConfig>) => Promise<MagicConfig>

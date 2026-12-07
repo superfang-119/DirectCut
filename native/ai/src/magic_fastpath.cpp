@@ -1,9 +1,13 @@
 #include "openeditroom/magic_fastpath.hpp"
+#include "openeditroom/ai_engine.hpp"
+#include "openeditroom/media_engine.hpp"
+#include "openeditroom/room_io.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <iomanip>
 #include <regex>
 #include <set>
@@ -89,11 +93,104 @@ std::optional<double> extract_first_number(const std::string& s) {
 struct ResolvedContext {
     double target_time = 0.0;
     bool has_explicit_time = false;
+    std::optional<double> range_start;
+    std::optional<double> range_end;
+    bool folder_only = false;
     std::string target_track;
     std::vector<std::string> mentioned_clip_ids;
     std::vector<std::string> mentioned_asset_ids;
     nlohmann::json summary = nlohmann::json::object();
 };
+
+// Splits optional UTF-8 middle-dot disambiguator `name·2` (or ASCII `name#2`) into {base, 1-based index (0 if none)}.
+std::pair<std::string, int> split_disambig_name(const std::string& raw) {
+    static const std::string kMidDot = "\xC2\xB7"; // UTF-8 '·' (U+00B7)
+    const size_t pos = raw.rfind(kMidDot);
+    if (pos != std::string::npos && pos > 0 && pos + kMidDot.size() < raw.size()) {
+        const std::string tail = raw.substr(pos + kMidDot.size());
+        bool all_digits = !tail.empty();
+        for (char ch : tail) {
+            if (!std::isdigit(static_cast<unsigned char>(ch))) { all_digits = false; break; }
+        }
+        if (all_digits) {
+            try {
+                const int idx = std::stoi(tail);
+                if (idx >= 1) return {raw.substr(0, pos), idx};
+            } catch (...) {}
+        }
+    }
+    return {raw, 0};
+}
+
+std::optional<double> parse_single_time_expr(const Project& p, const std::string& raw_expr) {
+    std::string s = raw_expr;
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && (std::isspace(static_cast<unsigned char>(s.back())) || s.back() == ',' || s.back() == '.' || s.back() == ';')) {
+        s.pop_back();
+    }
+    if (s.empty()) return std::nullopt;
+    if (s.front() == '@') s.erase(s.begin());
+    const std::string low = to_lower_ascii(s);
+    if (low.rfind("marker:", 0) == 0) {
+        const std::string mq = low.substr(7);
+        if (p.markers.has_value()) {
+            for (const auto& mk : *p.markers) {
+                if (to_lower_ascii(mk.name).find(mq) != std::string::npos) return mk.time;
+            }
+        }
+    }
+    if (p.markers.has_value()) {
+        for (const auto& mk : *p.markers) {
+            if (!mk.name.empty() && to_lower_ascii(mk.name) == low) return mk.time;
+        }
+    }
+    try {
+        std::regex re_tc(R"(^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?$)");
+        std::smatch m;
+        if (std::regex_match(s, m, re_tc)) {
+            const double a = std::stod(m[1].str());
+            const double b = std::stod(m[2].str());
+            double sec = m[3].matched ? (a * 3600.0 + b * 60.0 + std::stod(m[3].str())) : (a * 60.0 + b);
+            if (m[4].matched) sec += std::stod("0." + m[4].str());
+            return sec;
+        }
+        std::regex re_num(R"(^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds|\xE7\xA7\x92)?$)", std::regex::icase);
+        if (std::regex_match(s, m, re_num)) {
+            return std::stod(m[1].str());
+        }
+    } catch (...) {}
+    return std::nullopt;
+}
+
+std::optional<std::pair<double, double>> parse_prompt_time_range(const Project& p, const std::string& prompt) {
+    try {
+        // Matches: "between 2s and 8s", "between 0:02 and 0:10", "between Intro and Outro", "from 1.5s to 6s", "从 2秒 到 8秒"
+        std::regex re_en(R"(\b(?:between|from)\s+([^\s,;]+(?:\s+[^\s,;]+)?)\s+(?:and|to)\s+([^\s,;]+))", std::regex::icase);
+        std::smatch m;
+        if (std::regex_search(prompt, m, re_en)) {
+            auto a = parse_single_time_expr(p, m[1].str());
+            auto b = parse_single_time_expr(p, m[2].str());
+            if (a.has_value() && b.has_value()) {
+                double lo = std::max(0.0, *a);
+                double hi = std::max(0.0, *b);
+                if (hi < lo) std::swap(lo, hi);
+                return std::make_pair(lo, hi);
+            }
+        }
+        std::regex re_zh(R"(\xE4\xBB\x8E\s*([^\s,;\xEF\xBC\x8C]+)\s*\xE5\x88\xB0\s*([^\s,;\xEF\xBC\x8C]+))");
+        if (std::regex_search(prompt, m, re_zh)) {
+            auto a = parse_single_time_expr(p, m[1].str());
+            auto b = parse_single_time_expr(p, m[2].str());
+            if (a.has_value() && b.has_value()) {
+                double lo = std::max(0.0, *a);
+                double hi = std::max(0.0, *b);
+                if (hi < lo) std::swap(lo, hi);
+                return std::make_pair(lo, hi);
+            }
+        }
+    } catch (...) {}
+    return std::nullopt;
+}
 
 std::optional<double> parse_prompt_timecode(const std::string& prompt) {
     try {
@@ -110,7 +207,7 @@ std::optional<double> parse_prompt_timecode(const std::string& prompt) {
             return sec;
         }
         // 2. "at 12s" / "12.5 sec" / "12秒"
-        std::regex re_sec(R"((?:at\s+|@\s*|\xE5\x9C\xA8\s*|\xE7\xAC\xAC\s*)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds|\xE7\xA7\x92)\b?)", std::regex::icase);
+        std::regex re_sec(R"((?:at\s+|@\s*|\xE5\x9C\xA8\s*|\xE7\xAC\xAC\s*)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds|\xE7\xA7\x92)(?:\b|$|\s|,|\.|!|\xEF\xBC\x8C|\xE3\x80\x82))", std::regex::icase);
         if (std::regex_search(prompt, m, re_sec)) {
             return std::stod(m[1].str());
         }
@@ -226,13 +323,21 @@ ResolvedContext resolve_mentions(const Project& p, const std::string& prompt, co
             }
             continue;
         }
-        // @folder:<name>
+        // @folder:<name> or @folder:<name>:only
         if (low.rfind("folder:", 0) == 0 && p.folders.has_value()) {
-            const std::string fq = to_lower_ascii(raw.substr(7));
+            std::string fq_raw = raw.substr(7);
+            std::string fq_low = to_lower_ascii(fq_raw);
+            bool only_flag = false;
+            if (fq_low.size() > 5 && fq_low.substr(fq_low.size() - 5) == ":only") {
+                only_flag = true;
+                fq_raw = fq_raw.substr(0, fq_raw.size() - 5);
+                fq_low = to_lower_ascii(fq_raw);
+            }
             for (const auto& f : *p.folders) {
-                if (to_lower_ascii(f.name).find(fq) != std::string::npos) {
+                if (to_lower_ascii(f.name).find(fq_low) != std::string::npos) {
+                    if (only_flag) rc.folder_only = true;
                     for (const auto& aid : f.asset_ids) rc.mentioned_asset_ids.push_back(aid);
-                    m_arr.push_back({{"mention", "@" + raw}, {"kind", "folder"}, {"name", f.name}, {"count", f.asset_ids.size()}});
+                    m_arr.push_back({{"mention", "@" + raw}, {"kind", "folder"}, {"name", f.name}, {"only", only_flag}, {"count", f.asset_ids.size()}});
                     break;
                 }
             }
@@ -249,46 +354,72 @@ ResolvedContext resolve_mentions(const Project& p, const std::string& prompt, co
         }
         // @marker:<name>
         if (low.rfind("marker:", 0) == 0 && p.markers.has_value()) {
-            const std::string mq = to_lower_ascii(raw.substr(7));
+            const auto [mbase, midx] = split_disambig_name(raw.substr(7));
+            const std::string mq = to_lower_ascii(mbase);
+            std::vector<const Marker*> matches;
             for (const auto& mk : *p.markers) {
-                if (to_lower_ascii(mk.name).find(mq) != std::string::npos) {
-                    rc.target_time = mk.time;
-                    rc.has_explicit_time = true;
-                    m_arr.push_back({{"mention", "@" + raw}, {"kind", "marker"}, {"name", mk.name}, {"time", mk.time}});
-                    break;
-                }
+                if (to_lower_ascii(mk.name).find(mq) != std::string::npos) matches.push_back(&mk);
+            }
+            if (!matches.empty()) {
+                const size_t pick = (midx >= 1) ? std::min<size_t>(static_cast<size_t>(midx - 1), matches.size() - 1) : 0u;
+                const auto* mk = matches[pick];
+                rc.target_time = mk->time;
+                rc.has_explicit_time = true;
+                m_arr.push_back({{"mention", "@" + raw}, {"kind", "marker"}, {"name", mk->name}, {"time", mk->time}});
             }
             continue;
         }
-        // @clip:<name_or_id>
+        // @clip:<name_or_id>[·N]
         if (low.rfind("clip:", 0) == 0) {
-            const std::string cq = to_lower_ascii(raw.substr(5));
+            const auto [cbase, cidx] = split_disambig_name(raw.substr(5));
+            const std::string cq = to_lower_ascii(cbase);
+            std::vector<const Clip*> exact_matches;
+            std::vector<const Clip*> substr_matches;
             for (const auto& c : p.clips) {
-                if (to_lower_ascii(c.id) == cq || to_lower_ascii(p.clip_name(c)).find(cq) != std::string::npos) {
-                    rc.mentioned_clip_ids.push_back(c.id);
-                    m_arr.push_back({{"mention", "@" + raw}, {"kind", "clip"}, {"id", c.id}, {"name", p.clip_name(c)}});
-                    break;
-                }
+                const std::string cname = to_lower_ascii(p.clip_name(c));
+                if (to_lower_ascii(c.id) == cq || cname == cq) exact_matches.push_back(&c);
+                else if (!cq.empty() && cname.find(cq) != std::string::npos) substr_matches.push_back(&c);
+            }
+            auto& pool = !exact_matches.empty() ? exact_matches : substr_matches;
+            std::sort(pool.begin(), pool.end(), [](const Clip* a, const Clip* b) {
+                if (std::abs(a->start - b->start) > 1e-6) return a->start < b->start;
+                return a->id < b->id;
+            });
+            if (!pool.empty()) {
+                const size_t pick = (cidx >= 1) ? std::min<size_t>(static_cast<size_t>(cidx - 1), pool.size() - 1) : 0u;
+                const auto* c = pool[pick];
+                rc.mentioned_clip_ids.push_back(c->id);
+                m_arr.push_back({{"mention", "@" + raw}, {"kind", "clip"}, {"id", c->id}, {"name", p.clip_name(*c)}, {"index", pick + 1}});
             }
             continue;
         }
-        // @media:<name_or_id>
+        // @media:<name_or_id>[·N]
         if (low.rfind("media:", 0) == 0) {
-            const std::string aq = to_lower_ascii(raw.substr(6));
+            const auto [abase, aidx] = split_disambig_name(raw.substr(6));
+            const std::string aq = to_lower_ascii(abase);
+            std::vector<const MediaAsset*> exact_matches;
+            std::vector<const MediaAsset*> substr_matches;
             for (const auto& a : p.assets) {
-                if (to_lower_ascii(a.id) == aq || to_lower_ascii(a.name).find(aq) != std::string::npos) {
-                    rc.mentioned_asset_ids.push_back(a.id);
-                    m_arr.push_back({{"mention", "@" + raw}, {"kind", "media"}, {"id", a.id}, {"name", a.name}});
-                    break;
-                }
+                const std::string aname = to_lower_ascii(a.name);
+                if (to_lower_ascii(a.id) == aq || aname == aq) exact_matches.push_back(&a);
+                else if (!aq.empty() && aname.find(aq) != std::string::npos) substr_matches.push_back(&a);
+            }
+            const auto& pool = !exact_matches.empty() ? exact_matches : substr_matches;
+            if (!pool.empty()) {
+                const size_t pick = (aidx >= 1) ? std::min<size_t>(static_cast<size_t>(aidx - 1), pool.size() - 1) : 0u;
+                const auto* a = pool[pick];
+                rc.mentioned_asset_ids.push_back(a->id);
+                m_arr.push_back({{"mention", "@" + raw}, {"kind", "media"}, {"id", a->id}, {"name", a->name}, {"index", pick + 1}});
             }
             continue;
         }
-        // Fallback: match marker, asset, or clip name directly
+        // Fallback: match marker, asset, or clip name directly (supporting ·N disambiguation)
+        const auto [fbase, fidx] = split_disambig_name(raw);
+        const std::string flow = to_lower_ascii(fbase);
         bool matched_any = false;
         if (p.markers.has_value()) {
             for (const auto& mk : *p.markers) {
-                if (to_lower_ascii(mk.name) == low) {
+                if (to_lower_ascii(mk.name) == flow) {
                     rc.target_time = mk.time;
                     rc.has_explicit_time = true;
                     m_arr.push_back({{"mention", "@" + raw}, {"kind", "marker"}, {"name", mk.name}, {"time", mk.time}});
@@ -298,23 +429,40 @@ ResolvedContext resolve_mentions(const Project& p, const std::string& prompt, co
             }
         }
         if (!matched_any) {
+            std::vector<const MediaAsset*> matches;
             for (const auto& a : p.assets) {
-                if (to_lower_ascii(a.name).find(low) != std::string::npos) {
-                    rc.mentioned_asset_ids.push_back(a.id);
-                    m_arr.push_back({{"mention", "@" + raw}, {"kind", "media"}, {"id", a.id}, {"name", a.name}});
-                    matched_any = true;
-                    break;
-                }
+                if (!flow.empty() && to_lower_ascii(a.name).find(flow) != std::string::npos) matches.push_back(&a);
+            }
+            if (!matches.empty()) {
+                const size_t pick = (fidx >= 1) ? std::min<size_t>(static_cast<size_t>(fidx - 1), matches.size() - 1) : 0u;
+                const auto* a = matches[pick];
+                rc.mentioned_asset_ids.push_back(a->id);
+                m_arr.push_back({{"mention", "@" + raw}, {"kind", "media"}, {"id", a->id}, {"name", a->name}, {"index", pick + 1}});
+                matched_any = true;
             }
         }
         if (!matched_any) {
+            std::vector<const Clip*> matches;
             for (const auto& c : p.clips) {
-                if (to_lower_ascii(p.clip_name(c)).find(low) != std::string::npos) {
-                    rc.mentioned_clip_ids.push_back(c.id);
-                    m_arr.push_back({{"mention", "@" + raw}, {"kind", "clip"}, {"id", c.id}, {"name", p.clip_name(c)}});
-                    break;
-                }
+                if (!flow.empty() && to_lower_ascii(p.clip_name(c)).find(flow) != std::string::npos) matches.push_back(&c);
             }
+            std::sort(matches.begin(), matches.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+            if (!matches.empty()) {
+                const size_t pick = (fidx >= 1) ? std::min<size_t>(static_cast<size_t>(fidx - 1), matches.size() - 1) : 0u;
+                const auto* c = matches[pick];
+                rc.mentioned_clip_ids.push_back(c->id);
+                m_arr.push_back({{"mention", "@" + raw}, {"kind", "clip"}, {"id", c->id}, {"name", p.clip_name(*c)}, {"index", pick + 1}});
+            }
+        }
+    }
+
+    // Parse "between A and B" / "from A to B" ranges (supporting timestamps & marker names as times).
+    if (auto rng = parse_prompt_time_range(p, prompt)) {
+        rc.range_start = rng->first;
+        rc.range_end = rng->second;
+        if (!rc.has_explicit_time) {
+            rc.target_time = rng->first;
+            rc.has_explicit_time = true;
         }
     }
 
@@ -325,10 +473,37 @@ ResolvedContext resolve_mentions(const Project& p, const std::string& prompt, co
         }
     }
 
+    // markersAsTimes: treat named project markers mentioned in natural prompt text as timeline timestamps.
+    if (!rc.has_explicit_time && p.markers.has_value() && !p.markers->empty()) {
+        const std::string prompt_low = to_lower_ascii(prompt);
+        const Marker* best_mk = nullptr;
+        for (const auto& mk : *p.markers) {
+            if (mk.name.size() < 2) continue;
+            const std::string ml = to_lower_ascii(mk.name);
+            const size_t pos = prompt_low.find(ml);
+            if (pos != std::string::npos) {
+                const bool left_ok = (pos == 0) || !std::isalnum(static_cast<unsigned char>(prompt_low[pos - 1]));
+                const bool right_ok = (pos + ml.size() >= prompt_low.size()) || !std::isalnum(static_cast<unsigned char>(prompt_low[pos + ml.size()]));
+                if (left_ok && right_ok) {
+                    if (!best_mk || mk.name.size() > best_mk->name.size()) best_mk = &mk;
+                }
+            }
+        }
+        if (best_mk) {
+            rc.target_time = best_mk->time;
+            rc.has_explicit_time = true;
+            m_arr.push_back({{"mention", best_mk->name}, {"kind", "marker_time"}, {"name", best_mk->name}, {"time", best_mk->time}});
+        }
+    }
+
     rc.summary = {
         {"playhead", rc.target_time},
         {"mentions", m_arr}
     };
+    if (rc.folder_only) rc.summary["folder_only"] = true;
+    if (rc.range_start.has_value() && rc.range_end.has_value()) {
+        rc.summary["range"] = {{"start", *rc.range_start}, {"end", *rc.range_end}};
+    }
     return rc;
 }
 
@@ -416,8 +591,18 @@ std::optional<MagicFastPathPlan> try_plan_local_zoom(
     });
     const auto asked_scale = parse_zoom_scale_factor(prompt);
 
+    const bool has_range = rc.range_start.has_value() && rc.range_end.has_value() && (*rc.range_end > *rc.range_start + 0.05);
     const bool apply_all = contains_any(low, {"all ", "every ", "\xE5\x85\xA8\xE9\x83\xA8", "\xE6\x89\x80\xE6\x9C\x89"});
-    std::vector<std::string> targets = select_visual_clips(project, rc, ctx, apply_all);
+    std::vector<std::string> targets;
+    if (has_range && rc.mentioned_clip_ids.empty() && ctx.selected_clip_id.empty() && !apply_all) {
+        for (const auto& c : project.clips) {
+            if ((c.kind == ClipKind::Video || c.kind == ClipKind::Image) &&
+                c.end() > *rc.range_start + 0.05 && c.start < *rc.range_end - 0.05) {
+                targets.push_back(c.id);
+            }
+        }
+    }
+    if (targets.empty()) targets = select_visual_clips(project, rc, ctx, apply_all);
     if (targets.empty()) return std::nullopt;
 
     MagicFastPathPlan plan;
@@ -436,6 +621,17 @@ std::optional<MagicFastPathPlan> try_plan_local_zoom(
             const double sc = asked_scale.value_or(cur_s <= 1.01 ? 2.0 : cur_s);
             args["scale"] = std::clamp(sc, 1.05, 10.0);
             args["zoom_smooth"] = !linear_pace;
+            if (has_range) {
+                const double local_s = std::clamp(*rc.range_start - c->start, 0.0, c->duration);
+                const double local_e = std::clamp(*rc.range_end - c->start, 0.0, c->duration);
+                if (local_e > local_s + 0.05) {
+                    args["zoom_start"] = std::round(local_s * 1000.0) / 1000.0;
+                    args["zoom_seconds"] = std::round((local_e - local_s) * 1000.0) / 1000.0;
+                    if (mode == "inOut") {
+                        args["zoom_end"] = std::round(local_e * 1000.0) / 1000.0;
+                    }
+                }
+            }
         }
         plan.steps.push_back({
             "set_transform",
@@ -489,8 +685,9 @@ std::optional<MagicFastPathPlan> try_plan_local_ramp(
     std::sort(shots.begin(), shots.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
     if (shots.empty()) return std::nullopt;
 
+    const bool has_range = rc.range_start.has_value() && rc.range_end.has_value() && (*rc.range_end > *rc.range_start + 0.05);
     const auto asked_sp = parse_speed_factor(prompt);
-    const bool at_cuts = contains_any(low, {
+    const bool at_cuts = !has_range && contains_any(low, {
         "cut", "transition", "between", "into each", "into the next", "whip",
         "\xE5\x88\x87\xE7\x82\xB9", "\xE8\xBD\xAC\xE5\x9C\xBA", "\xE8\xA1\x94\xE6\x8E\xA5"
     });
@@ -543,6 +740,13 @@ std::optional<MagicFastPathPlan> try_plan_local_ramp(
             targets.push_back(c);
         }
     }
+    if (targets.empty() && has_range) {
+        for (const auto* c : shots) {
+            if (c->end() > *rc.range_start + 0.05 && c->start < *rc.range_end - 0.05) {
+                targets.push_back(c);
+            }
+        }
+    }
     if (targets.empty()) {
         for (const auto* c : shots) {
             if (rc.target_time >= c->start - 1e-4 && rc.target_time <= c->end() + 1e-4) {
@@ -561,13 +765,28 @@ std::optional<MagicFastPathPlan> try_plan_local_ramp(
     for (const auto* c : targets) {
         const double s0 = c->source_start;
         const double L = std::max(0.08, c->source_length());
-        double mid_frac = 0.5;
-        if (rc.target_time > c->start && rc.target_time < c->end()) {
-            mid_frac = std::clamp((c->source_time_at(rc.target_time) - s0) / L, 0.2, 0.8);
+        double from_s = s0 + L * 0.4;
+        double to_s = s0 + L * 0.6;
+        double ease = std::max(0.04, L * 0.10);
+        if (has_range) {
+            const double tl_a = std::clamp(*rc.range_start, c->start, c->end());
+            const double tl_b = std::clamp(*rc.range_end, c->start, c->end());
+            if (tl_b > tl_a + 0.05) {
+                double sa = c->source_time_at(tl_a);
+                double sb = c->source_time_at(tl_b);
+                if (sb < sa) std::swap(sa, sb);
+                from_s = std::clamp(sa, s0, s0 + L);
+                to_s = std::clamp(sb, from_s + 0.02, s0 + L);
+                ease = std::clamp((to_s - from_s) * 0.2, 0.04, 0.5);
+            }
+        } else {
+            double mid_frac = 0.5;
+            if (rc.target_time > c->start && rc.target_time < c->end()) {
+                mid_frac = std::clamp((c->source_time_at(rc.target_time) - s0) / L, 0.2, 0.8);
+            }
+            from_s = s0 + L * std::max(0.05, mid_frac - 0.10);
+            to_s = s0 + L * std::min(0.95, mid_frac + 0.10);
         }
-        const double from_s = s0 + L * std::max(0.05, mid_frac - 0.10);
-        const double to_s = s0 + L * std::min(0.95, mid_frac + 0.10);
-        const double ease = std::max(0.04, L * 0.10);
         plan.steps.push_back({
             "set_speed_ramp",
             {
@@ -603,7 +822,7 @@ std::optional<MagicFastPathPlan> try_plan_local_add(
     const bool thing = contains_any(padded, {
         " clip", " shot", " video", " photo", " picture", " image",
         "\xE7\x89\x87\xE6\xAE\xB5", "\xE9\x95\x9C\xE5\xA4\xB4", "\xE8\xA7\x86\xE9\xA2\x91", "\xE7\x85\xA7\xE7\x89\x87", "\xE5\x9B\xBE\xE7\x89\x87", "\xE7\xB4\xA0\xE6\x9D\x90"
-    });
+    }) || !rc.mentioned_asset_ids.empty() || rc.folder_only;
     const bool loc_or_qty = contains_any(padded, {
         " more ", " another ", " extra ", " end", " start", " beginning", " begin", " front",
         " last", " first", " second", " third", " fourth", " fifth", " after ", " before ",
@@ -717,12 +936,12 @@ std::optional<MagicFastPathPlan> try_plan_local_add(
             pool.push_back(a);
         }
     }
-    if (pool.empty()) {
+    if (pool.empty() && !rc.folder_only) {
         for (const auto& a : project.assets) {
             if (a.kind != MediaKind::Audio && !used_assets.count(a.id)) pool.push_back(&a);
         }
     }
-    if (pool.empty()) {
+    if (pool.empty() && !rc.folder_only) {
         for (const auto& a : project.assets) {
             if (a.kind != MediaKind::Audio) pool.push_back(&a);
         }
@@ -816,14 +1035,40 @@ std::optional<MagicFastPathPlan> try_plan_local_add(
     if (crossing && crossing->asset_id.has_value()) {
         const double right_dur = crossing->end() - insert_at;
         if (right_dur > 0.04) {
+            const std::string crossing_track_name = project.track_name(crossing->track_id);
             nlohmann::json rargs = {
                 {"asset_id", *crossing->asset_id},
-                {"track", "V1"},
+                {"track", crossing_track_name.empty() ? "V1" : crossing_track_name},
                 {"start", std::round(cursor * 1000.0) / 1000.0},
-                {"duration", std::round(right_dur * 1000.0) / 1000.0}
+                {"duration", std::round(right_dur * 1000.0) / 1000.0},
+                {"copy_from_clip_id", crossing->id},
+                {"copy_transform_offset", std::round((insert_at - crossing->start) * 1000.0) / 1000.0}
             };
             if (crossing->plays_source()) {
                 rargs["source_start"] = std::round(crossing->source_time_at(insert_at) * 1000.0) / 1000.0;
+            }
+            // Pre-shift original un-trimmed crossing->transform so left-half trim_clip never truncates right-half curves.
+            if (crossing->transform.has_value()) {
+                ClipTransform rtf = *crossing->transform;
+                rtf.shift(insert_at - crossing->start, right_dur);
+                nlohmann::json tj = {{"scale", rtf.scale}, {"x", rtf.x}, {"y", rtf.y}};
+                if (rtf.zoom.has_value()) {
+                    nlohmann::json zj = {
+                        {"mode", rtf.zoom->mode}, {"p1", rtf.zoom->p1}, {"p2", rtf.zoom->p2},
+                        {"p3", rtf.zoom->p3}, {"p4", rtf.zoom->p4}, {"smooth", rtf.zoom->smooth}
+                    };
+                    if (rtf.zoom->from.has_value()) zj["from"] = *rtf.zoom->from;
+                    tj["zoom"] = std::move(zj);
+                }
+                auto ser_axis = [](const AxisMove& am) {
+                    return nlohmann::json{
+                        {"mode", am.mode}, {"from", am.from},
+                        {"p1", am.p1}, {"p2", am.p2}, {"p3", am.p3}, {"p4", am.p4}, {"smooth", am.smooth}
+                    };
+                };
+                if (rtf.x_move.has_value()) tj["x_move"] = ser_axis(*rtf.x_move);
+                if (rtf.y_move.has_value()) tj["y_move"] = ser_axis(*rtf.y_move);
+                rargs["copy_transform"] = std::move(tj);
             }
             plan.steps.push_back({"add_clip", std::move(rargs), "timeline", "Restore Right Half"});
         }
@@ -879,32 +1124,112 @@ std::optional<MagicFastPathPlan> try_plan_local_improver(
 
     std::vector<std::string> summary_parts;
 
-    // Fast branch: audio level matching only.
+    // Measure actual source RMS level (in dBFS) for an audio clip over its active source range.
+    std::unordered_map<std::string, WaveformData> wf_cache;
+    auto measure_clip_rms_db = [&](const Clip& a) -> std::optional<double> {
+        if (!a.asset_id.has_value()) return std::nullopt;
+        const auto* asset = project.find_asset(*a.asset_id);
+        if (!asset || asset->path.empty()) return std::nullopt;
+        std::error_code ec;
+        if (!std::filesystem::exists(utf8_to_path(asset->path), ec)) return std::nullopt;
+        auto it = wf_cache.find(asset->id);
+        if (it == wf_cache.end()) {
+            it = wf_cache.emplace(asset->id, extract_waveform(asset->path, 50, false)).first;
+        }
+        const auto& wf = it->second;
+        if (wf.rms.empty() || wf.peaks_per_sec <= 0) return std::nullopt;
+        double s0 = a.source_start;
+        double s1 = a.source_start + a.source_length();
+        if (a.is_reversed() && asset->duration > 0.0) {
+            const double r0 = std::max(0.0, asset->duration - s1);
+            const double r1 = std::max(r0, asset->duration - s0);
+            s0 = r0; s1 = r1;
+        }
+        const size_t i0 = static_cast<size_t>(std::max(0.0, std::floor(s0 * wf.peaks_per_sec)));
+        const size_t i1 = std::min(wf.rms.size(), static_cast<size_t>(std::ceil(std::max(s0 + 0.02, s1) * wf.peaks_per_sec)));
+        double sum_sq = 0.0;
+        size_t active_bins = 0;
+        for (size_t i = i0; i < i1; ++i) {
+            const double v = static_cast<double>(wf.rms[i]);
+            if (v > 0.008) {
+                sum_sq += v * v;
+                ++active_bins;
+            }
+        }
+        if (active_bins == 0) return std::nullopt;
+        const double mean_rms = std::sqrt(sum_sq / static_cast<double>(active_bins));
+        return 20.0 * std::log10(std::max(1e-5, mean_rms)) + a.gain_db;
+    };
+
+    // Fast branch: audio level matching only (real waveform RMS leveling with gain_db fallback).
     if (only_levels) {
         std::vector<const Clip*> auds;
         for (const auto& c : project.clips) {
             if (c.kind == ClipKind::Audio && !project.is_track_locked(c.track_id)) auds.push_back(&c);
         }
         if (auds.empty()) return std::nullopt;
-        std::vector<double> gains;
-        for (const auto* a : auds) gains.push_back(a->gain_db);
-        std::sort(gains.begin(), gains.end());
-        const double target_db = std::clamp(gains[gains.size() / 2], -18.0, 0.0);
-        int changed = 0;
+
+        std::vector<std::optional<double>> meas;
+        std::vector<double> valid_levels;
+        meas.reserve(auds.size());
         for (const auto* a : auds) {
-            if (std::abs(a->gain_db - target_db) > 0.25) {
-                plan.steps.push_back({"set_audio", {{"clip_id", a->id}, {"gain_db", std::round(target_db * 10.0) / 10.0}}, "inspector", "Level Audio"});
-                ++changed;
+            auto m = measure_clip_rms_db(*a);
+            meas.push_back(m);
+            if (m.has_value()) valid_levels.push_back(*m);
+        }
+
+        int changed = 0;
+        double reported_target = -14.0;
+        if (!valid_levels.empty()) {
+            std::sort(valid_levels.begin(), valid_levels.end());
+            const double target_rms_db = (valid_levels.size() >= 2)
+                ? std::clamp(valid_levels[valid_levels.size() / 2], -24.0, -10.0)
+                : -14.0;
+            reported_target = target_rms_db;
+            for (size_t i = 0; i < auds.size(); ++i) {
+                if (!meas[i].has_value()) continue;
+                const double delta = target_rms_db - *meas[i];
+                const double next_gain = std::clamp(std::round((auds[i]->gain_db + delta) * 2.0) / 2.0, -24.0, 12.0);
+                if (std::abs(next_gain - auds[i]->gain_db) > 0.25) {
+                    plan.steps.push_back({"set_audio", {{"clip_id", auds[i]->id}, {"gain_db", next_gain}}, "inspector", "Level Audio"});
+                    ++changed;
+                }
+            }
+            if (changed == 0) {
+                // Already even relative to each other -> gently normalize toward -14 dBFS RMS broadcast baseline.
+                reported_target = -14.0;
+                for (size_t i = 0; i < auds.size(); ++i) {
+                    if (!meas[i].has_value()) continue;
+                    const double delta = -14.0 - *meas[i];
+                    const double next_gain = std::clamp(std::round((auds[i]->gain_db + delta) * 2.0) / 2.0, -24.0, 12.0);
+                    if (std::abs(next_gain - auds[i]->gain_db) > 0.25) {
+                        plan.steps.push_back({"set_audio", {{"clip_id", auds[i]->id}, {"gain_db", next_gain}}, "inspector", "Normalize Audio -14dBFS"});
+                        ++changed;
+                    }
+                }
             }
         }
-        if (changed == 0) {
-            // Pull every loud clip gently to -6 dB broadcast baseline if all were at 0 dB or higher.
+        if (changed == 0 && valid_levels.empty()) {
+            std::vector<double> gains;
+            for (const auto* a : auds) gains.push_back(a->gain_db);
+            std::sort(gains.begin(), gains.end());
+            const double target_db = std::clamp(gains[gains.size() / 2], -18.0, 0.0);
+            reported_target = target_db;
             for (const auto* a : auds) {
-                plan.steps.push_back({"set_audio", {{"clip_id", a->id}, {"gain_db", -6.0}}, "inspector", "Level Audio -6dB"});
-                ++changed;
+                if (std::abs(a->gain_db - target_db) > 0.25) {
+                    plan.steps.push_back({"set_audio", {{"clip_id", a->id}, {"gain_db", std::round(target_db * 10.0) / 10.0}}, "inspector", "Level Audio"});
+                    ++changed;
+                }
+            }
+            if (changed == 0) {
+                reported_target = -6.0;
+                for (const auto* a : auds) {
+                    plan.steps.push_back({"set_audio", {{"clip_id", a->id}, {"gain_db", -6.0}}, "inspector", "Level Audio -6dB"});
+                    ++changed;
+                }
             }
         }
-        plan.summary = "Leveled " + std::to_string(changed) + " audio clip(s) to " + fmt_num(changed > 0 ? target_db : -6.0) + " dB";
+        plan.summary = "Leveled " + std::to_string(changed) + " audio clip(s) to " + fmt_num(reported_target) + " dBFS";
         return plan;
     }
 
@@ -937,14 +1262,49 @@ std::optional<MagicFastPathPlan> try_plan_local_improver(
         }
     }
 
-    // Heuristic shot quality score (penalizes very short fragments, un-trimmed sprawling shots, and duplicates).
+    // MediaAnalyzer 7-dim visual quality scorer blended with duration & edit cues.
+    DecoderPool analyzer_pool(2);
+    std::unordered_map<std::string, ClipAnalysis> clip_analyses;
+    std::vector<ClipSample> all_samples;
+    for (const auto& c : shots) {
+        if (!c.asset_id.has_value() || clip_analyses.count(*c.asset_id)) continue;
+        const auto* asset = project.find_asset(*c.asset_id);
+        if (!asset || asset->path.empty()) continue;
+        std::error_code ec;
+        if (!std::filesystem::exists(utf8_to_path(asset->path), ec)) continue;
+        if (auto ana = analyze_clip_file(asset->path, asset->kind, analyzer_pool, true)) {
+            all_samples.insert(all_samples.end(), ana->samples.begin(), ana->samples.end());
+            clip_analyses.emplace(asset->id, std::move(*ana));
+        }
+    }
+    const auto visual_scorer = !all_samples.empty() ? make_clip_scorer(all_samples) : std::function<double(const ClipSample&)>{};
+
     auto shot_score = [&](const Clip& c) -> double {
-        double sc = 0.70;
-        if (c.duration < 0.7) sc -= 0.35;
-        else if (c.duration > 8.0) sc -= 0.15;
-        else if (c.duration >= 1.8 && c.duration <= 4.5) sc += 0.15;
-        if (c.grade.has_value() && !c.grade->is_neutral()) sc += 0.08;
-        if (c.transform.has_value() && !c.transform->is_identity()) sc += 0.05;
+        double sc = 0.55;
+        if (visual_scorer && c.asset_id.has_value()) {
+            auto it = clip_analyses.find(*c.asset_id);
+            if (it != clip_analyses.end() && !it->second.samples.empty()) {
+                const double s0 = c.source_start;
+                const double s1 = c.source_start + c.source_length();
+                double sum = 0.0;
+                int cnt = 0;
+                for (const auto& smp : it->second.samples) {
+                    if (smp.time >= s0 - 0.5 && smp.time <= s1 + 0.5) {
+                        sum += visual_scorer(smp);
+                        ++cnt;
+                    }
+                }
+                if (cnt == 0) {
+                    for (const auto& smp : it->second.samples) { sum += visual_scorer(smp); ++cnt; }
+                }
+                if (cnt > 0) sc = 0.25 + 0.65 * (sum / static_cast<double>(cnt));
+            }
+        }
+        if (c.duration < 0.7) sc -= 0.28;
+        else if (c.duration > 8.0) sc -= 0.12;
+        else if (c.duration >= 1.8 && c.duration <= 4.5) sc += 0.10;
+        if (c.grade.has_value() && !c.grade->is_neutral()) sc += 0.06;
+        if (c.transform.has_value() && !c.transform->is_identity()) sc += 0.04;
         return sc;
     };
 
@@ -1003,7 +1363,7 @@ std::optional<MagicFastPathPlan> try_plan_local_improver(
     std::sort(keep.begin(), keep.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
 
     for (const auto& dc : dropped) {
-        plan.steps.push_back({"remove_clip", {{"clip_id", dc.id}, {"ripple", false}}, "timeline", "Drop " + project.clip_name(dc)});
+        plan.steps.push_back({"delete_clips", {{"clip_ids", nlohmann::json::array({dc.id})}, {"ripple", false}}, "timeline", "Drop " + project.clip_name(dc)});
     }
     if (repeats_out > 0) summary_parts.push_back(std::to_string(repeats_out) + " repeat(s) out");
     if (weak_out > 0) summary_parts.push_back(std::to_string(weak_out) + " weak shot(s) out");
@@ -1141,25 +1501,28 @@ std::optional<MagicFastPathPlan> try_plan_local_improver(
             if (titles[i]->text.text == titles[j]->text.text &&
                 titles[j]->start < titles[i]->end() && titles[j]->end() > titles[i]->start) {
                 dropped_titles.insert(titles[j]->id);
-                plan.steps.push_back({"remove_clip", {{"clip_id", titles[j]->id}}, "timeline", "Drop Duplicate Title"});
+                plan.steps.push_back({"delete_clips", {{"clip_ids", nlohmann::json::array({titles[j]->id})}, {"ripple", false}}, "timeline", "Drop Duplicate Title"});
             }
         }
     }
     for (const auto& c : project.clips) {
         if (c.track_id == main_track || c.kind == ClipKind::Audio || project.is_track_locked(c.track_id) || dropped_titles.count(c.id)) continue;
         if (c.start >= new_end - 0.15) {
-            plan.steps.push_back({"remove_clip", {{"clip_id", c.id}}, "timeline", "Drop Trailing Overlay"});
+            plan.steps.push_back({"delete_clips", {{"clip_ids", nlohmann::json::array({c.id})}, {"ripple", false}}, "timeline", "Drop Trailing Overlay"});
         } else if (c.end() > new_end + 0.05) {
             plan.steps.push_back({"trim_clip", {{"clip_id", c.id}, {"end", std::round(new_end * 1000.0) / 1000.0}}, "timeline", "Fit Overlay"});
         }
     }
 
-    // Step 6: Audio leveling & linked speech polish under music.
+    // Step 6: Audio leveling & linked/standalone speech polish under music.
     std::set<std::string> kept_links;
     for (const auto& k : keep) if (k.link_id.has_value()) kept_links.insert(*k.link_id);
     std::vector<const Clip*> kept_audio;
     for (const auto& c : project.clips) {
-        if (c.kind == ClipKind::Audio && c.link_id.has_value() && kept_links.count(*c.link_id) && !project.is_track_locked(c.track_id)) {
+        if (c.kind != ClipKind::Audio || project.is_track_locked(c.track_id) || &c == bg_song) continue;
+        if (c.link_id.has_value()) {
+            if (kept_links.count(*c.link_id)) kept_audio.push_back(&c);
+        } else {
             kept_audio.push_back(&c);
         }
     }
@@ -1180,16 +1543,40 @@ std::optional<MagicFastPathPlan> try_plan_local_improver(
         if (kept_audio.back()->fade_out < 0.3) {
             plan.steps.push_back({"set_audio", {{"clip_id", kept_audio.back()->id}, {"fade_out", 0.6}}, "inspector", "Audio Fade Out"});
         }
-        // Level uneven gain offsets across audio clips.
-        std::vector<double> gs;
-        for (const auto* a : kept_audio) gs.push_back(a->gain_db);
-        std::sort(gs.begin(), gs.end());
-        const double med = gs[gs.size() / 2];
-        int leveled = 0;
+        // Level uneven audio clips via real waveform RMS measurement (fallback to gain_db median if undecodable).
+        std::vector<std::optional<double>> meas;
+        std::vector<double> valid_levels;
+        meas.reserve(kept_audio.size());
         for (const auto* a : kept_audio) {
-            if (std::abs(a->gain_db - med) > 1.5) {
-                plan.steps.push_back({"set_audio", {{"clip_id", a->id}, {"gain_db", std::round(med * 10.0) / 10.0}}, "inspector", "Level Audio"});
-                ++leveled;
+            auto m = measure_clip_rms_db(*a);
+            meas.push_back(m);
+            if (m.has_value()) valid_levels.push_back(*m);
+        }
+        int leveled = 0;
+        if (valid_levels.size() >= 2) {
+            std::sort(valid_levels.begin(), valid_levels.end());
+            const double med_rms = std::clamp(valid_levels[valid_levels.size() / 2], -24.0, -10.0);
+            for (size_t i = 0; i < kept_audio.size(); ++i) {
+                if (!meas[i].has_value()) continue;
+                const double delta = med_rms - *meas[i];
+                if (std::abs(delta) > 1.5) {
+                    const double next_gain = std::clamp(std::round((kept_audio[i]->gain_db + delta) * 2.0) / 2.0, -24.0, 12.0);
+                    if (std::abs(next_gain - kept_audio[i]->gain_db) > 0.25) {
+                        plan.steps.push_back({"set_audio", {{"clip_id", kept_audio[i]->id}, {"gain_db", next_gain}}, "inspector", "Level Audio"});
+                        ++leveled;
+                    }
+                }
+            }
+        } else {
+            std::vector<double> gs;
+            for (const auto* a : kept_audio) gs.push_back(a->gain_db);
+            std::sort(gs.begin(), gs.end());
+            const double med = gs[gs.size() / 2];
+            for (const auto* a : kept_audio) {
+                if (std::abs(a->gain_db - med) > 1.5) {
+                    plan.steps.push_back({"set_audio", {{"clip_id", a->id}, {"gain_db", std::round(med * 10.0) / 10.0}}, "inspector", "Level Audio"});
+                    ++leveled;
+                }
             }
         }
         if (leveled > 0) summary_parts.push_back("leveled " + std::to_string(leveled) + " audio clip(s)");
@@ -1464,9 +1851,44 @@ MagicFastPathPlan plan_magic_single_intent(
         }
     }
     if (contains_any(low, {"speed", "slow mo", "slow-mo", "fast forward", "\xE5\x80\x8D\xE9\x80\x9F", "\xE6\x85\xA2\xE6\x94\xBE", "\xE5\x8A\xA0\xE9\x80\x9F", "\xE5\x8F\x98\xE9\x80\x9F"})) {
+        const bool has_range = rc.range_start.has_value() && rc.range_end.has_value() && (*rc.range_end > *rc.range_start + 0.05);
         if (auto cid = pick_single_clip(project, rc, ctx, false)) {
-            double sp = extract_first_number(prompt).value_or(contains_any(low, {"slow", "\xE6\x85\xA2"}) ? 0.5 : 2.0);
+            const double default_sp = contains_any(low, {"slow", "\xE6\x85\xA2"}) ? 0.5 : 2.0;
+            double sp = parse_speed_factor(prompt).value_or(has_range ? default_sp : extract_first_number(prompt).value_or(default_sp));
             sp = std::clamp(sp, 0.1, 16.0);
+            const Clip* c = project.find_clip(*cid);
+            if (has_range && c && c->kind == ClipKind::Video && c->plays_source()) {
+                const double tl_a = std::clamp(*rc.range_start, c->start, c->end());
+                const double tl_b = std::clamp(*rc.range_end, c->start, c->end());
+                if (tl_b > tl_a + 0.05 && (tl_a > c->start + 0.05 || tl_b < c->end() - 0.05)) {
+                    double sa = c->source_time_at(tl_a);
+                    double sb = c->source_time_at(tl_b);
+                    if (sb < sa) std::swap(sa, sb);
+                    const double s0 = c->source_start;
+                    const double L = std::max(0.08, c->source_length());
+                    const double from_s = std::clamp(sa, s0, s0 + L);
+                    const double to_s = std::clamp(sb, from_s + 0.02, s0 + L);
+                    const double ease = std::clamp((to_s - from_s) * 0.2, 0.04, 0.5);
+                    plan.matched = true;
+                    plan.route = "local_ramp";
+                    plan.summary = "Set speed ramp (" + fmt_num(sp) + "x) for range";
+                    plan.mutates_project = true;
+                    plan.steps.push_back({
+                        "set_speed_ramp",
+                        {
+                            {"clip_id", *cid},
+                            {"speed", sp},
+                            {"around", c->speed},
+                            {"from", std::round(from_s * 1000.0) / 1000.0},
+                            {"to", std::round(to_s * 1000.0) / 1000.0},
+                            {"ease", std::round(ease * 1000.0) / 1000.0}
+                        },
+                        "inspector",
+                        "Range Speed " + fmt_num(sp) + "x"
+                    });
+                    return plan;
+                }
+            }
             plan.matched = true;
             plan.route = "set_speed";
             plan.summary = "Set playback speed to " + fmt_num(sp) + "x";
@@ -1474,6 +1896,15 @@ MagicFastPathPlan plan_magic_single_intent(
             plan.steps.push_back({"set_speed", {{"clip_id", *cid}, {"speed", sp}}, "inspector", "Speed " + fmt_num(sp) + "x"});
             return plan;
         }
+    }
+    if (rc.range_start.has_value() && rc.range_end.has_value() && (*rc.range_end > *rc.range_start + 0.05) &&
+        contains_any(low, {"in/out", "in and out", "in out", "range", "mark ", "\xE5\x87\xBA\xE5\x85\xA5\xE7\x82\xB9", "\xE5\x8C\xBA\xE9\x97\xB4", "\xE9\x80\x89\xE5\x8C\xBA"})) {
+        plan.matched = true;
+        plan.route = "set_in_out";
+        plan.summary = "Set in/out range " + fmt_num(*rc.range_start) + "s.." + fmt_num(*rc.range_end) + "s";
+        plan.mutates_project = true;
+        plan.steps.push_back({"set_in_out", {{"in", std::round(*rc.range_start * 1000.0) / 1000.0}, {"out", std::round(*rc.range_end * 1000.0) / 1000.0}}, "timeline", "In/Out Range"});
+        return plan;
     }
 
     // 9. Voice Isolation / Audio Ducking / Audio Fades
@@ -1698,6 +2129,17 @@ std::vector<std::string> split_combined_clauses(const std::string& prompt) {
             pos += tok.size();
         }
     }
+    // Protect "between <A> and <B>" time ranges so " and " does not split them into broken clauses.
+    try {
+        std::regex re_between(R"(\bbetween\s+[^\s,;]+(?:\s+[^\s,;]+)?\s+and\s+[^\s,;]+)", std::regex::icase);
+        std::smatch m;
+        int bidx = 0;
+        while (std::regex_search(work, m, re_between)) {
+            const std::string tok = "\x01" "PB" + std::to_string(bidx++) + "\x01";
+            restore_map.push_back({tok, m.str(0)});
+            work.replace(static_cast<size_t>(m.position(0)), static_cast<size_t>(m.length(0)), tok);
+        }
+    } catch (...) {}
 
     static const std::vector<std::string> kSeps = {
         ", and then ",
@@ -2020,7 +2462,7 @@ nlohmann::json describe_swarm_event_for_tool(
         label = "Trim";
     } else if (tool_name == "move_clip") {
         label = "Move";
-    } else if (tool_name == "remove_clip") {
+    } else if (tool_name == "delete_clips" || tool_name == "remove_clip") {
         label = "Remove";
     } else if (tool_name == "auto_edit") {
         label = "Auto Edit";
@@ -2182,7 +2624,7 @@ nlohmann::json describe_swarm_event_for_tool(
         } else if (primary_after) {
             to_time = primary_after->end();
         }
-    } else if (tool_name == "remove_clip") {
+    } else if (tool_name == "delete_clips" || tool_name == "remove_clip") {
         action_kind = "remove";
         if (primary_before) {
             from_time = primary_before->start;
@@ -2260,7 +2702,7 @@ nlohmann::json describe_swarm_event_for_tool(
     else if (tool_name == "split_clip") activity = to_time ? ("Cutting at " + fmt_num(*to_time) + "s") : "Splitting clip";
     else if (tool_name == "trim_clip") activity = clip_label.empty() ? "Trimming clip" : ("Trimming " + clip_label);
     else if (tool_name == "move_clip") activity = clip_label.empty() ? "Moving clip" : ("Moving " + clip_label);
-    else if (tool_name == "remove_clip") activity = clip_label.empty() ? "Removing clip" : ("Removing " + clip_label);
+    else if (tool_name == "delete_clips" || tool_name == "remove_clip") activity = clip_label.empty() ? "Removing clip" : ("Removing " + clip_label);
     else if (tool_name == "set_grade") {
         if (grade_delta.contains("look")) activity = "Applying " + grade_delta["look"].get<std::string>();
         else if (target_clip_ids.size() > 1) activity = "Grading " + std::to_string(target_clip_ids.size()) + " clips";

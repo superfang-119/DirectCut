@@ -8,6 +8,7 @@ import {
   type ColorGrade,
   type Project,
   type ScopeMode,
+  type SpeedRamp,
   type Transition
 } from '../types/project'
 import { ColorWheel } from './ColorWheel'
@@ -44,6 +45,7 @@ interface InspectorPaneProps {
   onUpdateSelectedGrade: (patch: Partial<ColorGrade>, immediate?: boolean) => void
   onUpdateSelectedClip: (patch: Partial<Clip>) => void
   onUpdateSelectedClipLive: (patch: Partial<Clip>) => void
+  onRetimeClips?: (patch: { speed?: number; ramp?: SpeedRamp | undefined; preservePitch?: boolean }, live?: boolean) => void
   onMutateProject: (fn: (prev: Project) => Project) => void
   onLiveProject: (fn: (prev: Project) => Project) => void
   onCommit: () => void
@@ -87,6 +89,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   onUpdateSelectedGrade,
   onUpdateSelectedClip,
   onUpdateSelectedClipLive,
+  onRetimeClips,
   onMutateProject,
   onLiveProject,
   onCommit,
@@ -749,9 +752,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               grade={grade}
               language={language}
               scopeMode={scopeMode}
+              playheadRef={playheadRef}
               onScopeModeChange={onScopeModeChange}
               onUpdateGrade={(patch) => onUpdateSelectedGrade(patch)}
               onUpdateClipLive={onUpdateSelectedClipLive}
+              onRetimeClips={onRetimeClips}
               onCommit={onCommit}
             />
           </>

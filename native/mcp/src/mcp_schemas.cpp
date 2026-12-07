@@ -200,7 +200,8 @@ nlohmann::json McpEngine::tool_definitions() {
             {"highlight", bool_prop("Highlight active word (default true).")},
             {"text_color", str_prop("Caption base text hex color, e.g. #FFFFFF.")},
             {"highlight_color", str_prop("Karaoke active-word highlight hex color, e.g. #FFDC2E.")},
-            {"outline", num_prop("Caption outline stroke width in px (0 = off, default auto).")},
+            {"outline", bool_prop("Enable/disable caption outline (also accepts legacy numeric stroke width).")},
+            {"outline_width", num_prop("Caption outline stroke width in px (0..40, default 5 when outline is on).")},
             {"outline_color", str_prop("Caption outline hex color, e.g. #000000.")},
             {"hidden", bool_prop("Hide or show the caption track.")},
             {"edit", {{"type", "array"}, {"description", "Caption overrides by timeline time (pass empty text \"\" to delete override at that timestamp)."}, {"items", {
@@ -322,7 +323,8 @@ nlohmann::json McpEngine::tool_definitions() {
             {"codec", {{"type", "string"}, {"enum", {"h264", "hevc", "hevc10", "prores422hq", "prores4444"}}}},
             {"color_space", {{"type", "string"}, {"enum", {"sdr", "hlg", "pq"}}}},
             {"quality", {{"type", "string"}, {"enum", {"high", "web"}}}},
-            {"include_audio", bool_prop("Default true.")},
+            {"include_audio", bool_prop("Default true. Set false to omit audio track.")},
+            {"no_audio", bool_prop("Set true to export video with zero audio tracks (alias of include_audio=false; also accepts noAudio).")},
             {"upscale_fsr1", bool_prop("Use GPU AMD FidelityFX FSR 1.0 when enlarging (default true).")},
             {"loudness", num_prop("Target LUFS (-40..-5, e.g. -14).")},
             {"range_only", bool_prop("Export only the in/out range.")},
@@ -735,7 +737,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.2.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.3.1"}}},
             {"instructions", instructions()}
         });
     }

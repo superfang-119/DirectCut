@@ -348,7 +348,8 @@ export function useMediaAssets({
         width: info.width ?? asset.width,
         height: info.height ?? asset.height,
         fps: info.fps ?? asset.fps,
-        hasAudio: info.hasAudio ?? asset.hasAudio
+        hasAudio: info.hasAudio ?? asset.hasAudio,
+        ...(info.sourceColor ? { sourceColor: info.sourceColor } : {})
       }
       onAssetReloadedRef.current?.(updated)
       if (info.waveformRms && info.waveformRms.length > 0) {
@@ -392,7 +393,8 @@ export function useMediaAssets({
           width: info.width ?? 1920,
           height: info.height ?? 1080,
           fps: info.fps ?? 30,
-          hasAudio: info.hasAudio ?? false
+          hasAudio: info.hasAudio ?? false,
+          ...(info.sourceColor ? { sourceColor: info.sourceColor } : {})
         }
         addedAssets.push(asset)
         if (info.waveformRms && info.waveformRms.length > 0) {

@@ -63,15 +63,36 @@ type ShuttleRate = -4 | -2 | -1 | 0 | 1 | 2 | 4
 const PREVIEW_MAX_EDGE = 1280
 const PREVIEW_MAX_PIXELS = 1280 * 720
 const LIVE_SYNC_THROTTLE_MS = 33
+const LAYOUT_STORAGE_KEY = 'openeditroom.layout.v1'
 const isWindowsPlatform = typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent)
+
+function loadPersistedLayout(): { libWidth?: number; timelineHeight?: number } {
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const out: { libWidth?: number; timelineHeight?: number } = {}
+    if (typeof parsed.libWidth === 'number' && Number.isFinite(parsed.libWidth)) out.libWidth = parsed.libWidth
+    if (typeof parsed.timelineHeight === 'number' && Number.isFinite(parsed.timelineHeight)) {
+      out.timelineHeight = parsed.timelineHeight
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
 
 function computeInitialLibWidth(): number {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1480
+  const saved = typeof window !== 'undefined' ? loadPersistedLayout().libWidth : undefined
+  if (typeof saved === 'number') return clampLibWidth(saved, vw)
   return Math.round(Math.max(200, Math.min(284, vw * 0.19)))
 }
 
 function computeInitialTimelineHeight(): number {
   const vh = typeof window !== 'undefined' ? window.innerHeight : 940
+  const saved = typeof window !== 'undefined' ? loadPersistedLayout().timelineHeight : undefined
+  if (typeof saved === 'number') return clampTimelineHeight(saved, vh)
   return Math.round(Math.max(176, Math.min(340, vh * 0.34)))
 }
 
@@ -171,6 +192,12 @@ export function App(): React.ReactElement {
   const [folderDraftName, setFolderDraftName] = useState('')
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null)
   const [dragHover, setDragHover] = useState(false)
+  const [audioScrubOn, setAudioScrubOn] = useState(true)
+  const [pendingDeleteMedia, setPendingDeleteMedia] = useState<{
+    assetIds: string[]
+    assetNames: string[]
+    clipCount: number
+  } | null>(null)
 
   // Undo/Redo & live-drag throttle refs
   const undoStackRef = useRef<Project[]>([])
@@ -196,6 +223,9 @@ export function App(): React.ReactElement {
   const clipClipboardRef = useRef<SharedClipClipboard | null>(null)
   const fullscreenViewerRef = useRef<boolean>(fullscreenViewer)
   fullscreenViewerRef.current = fullscreenViewer
+  const audioScrubOnRef = useRef<boolean>(audioScrubOn)
+  audioScrubOnRef.current = audioScrubOn
+  const tabSwitchLockedRef = useRef<boolean>(false)
   const isLoopingRef = useRef<boolean>(isLooping)
   isLoopingRef.current = isLooping
   const shuttleRateRef = useRef<ShuttleRate>(shuttleRate)
@@ -261,6 +291,27 @@ export function App(): React.ReactElement {
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
+
+  // Persist splitter layout dimensions (debounced) across launches
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ libWidth, timelineHeight }))
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 200)
+    return () => window.clearTimeout(timer)
+  }, [libWidth, timelineHeight])
+
+  const applyFullscreenViewer = useCallback((next: boolean) => {
+    setFullscreenViewer(next)
+    void window.openEditroom?.setWindowFullscreen?.(next)
+  }, [])
+
+  const toggleFullscreenViewer = useCallback(() => {
+    applyFullscreenViewer(!fullscreenViewerRef.current)
+  }, [applyFullscreenViewer])
 
   const updateSelection = useCallback((ids: Set<string>, primaryId: string | null) => {
     const clean = new Set(ids)
@@ -513,6 +564,7 @@ export function App(): React.ReactElement {
     switchTab,
     createNewTab,
     requestCloseTab,
+    closeOtherTabs,
     confirmCloseTab,
     openExternalRoomFile,
     handleOpenRoom,
@@ -535,7 +587,8 @@ export function App(): React.ReactElement {
     stopPlayback,
     updateReadout,
     showToast,
-    onTabsPruned: () => pruneUnusedAssetCachesRef.current()
+    onTabsPruned: () => pruneUnusedAssetCachesRef.current(),
+    tabSwitchLockedRef
   })
 
   // Media assets hook with automatic ObjectURL / filmstrip / waveform GC & offline detection across all open tabs
@@ -631,6 +684,9 @@ export function App(): React.ReactElement {
     paintPreviewAt,
     showToast
   })
+
+  const magicEditingLock = magicStage === 'editing' || activeShowPlan !== null
+  tabSwitchLockedRef.current = magicStage !== 'idle' || activeShowPlan !== null
 
   // Native engine & MCP IPC subscriptions
   useEffect(() => {
@@ -775,6 +831,9 @@ export function App(): React.ReactElement {
     const offExportQueue = window.openEditroom.onExportQueueUpdated?.((jobs) => {
       if (Array.isArray(jobs)) setExportJobs(jobs)
     })
+    const offFullscreen = window.openEditroom.onWindowFullscreenChanged?.((flag) => {
+      setFullscreenViewer(flag)
+    })
     void window.openEditroom.getMagicConfig?.().then((cfg) => {
       if (cfg && typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
     })
@@ -808,6 +867,7 @@ export function App(): React.ReactElement {
       offMeta?.()
       offMagicStage?.()
       offExportQueue?.()
+      offFullscreen?.()
     }
   }, [applyMcpProjectMeta, handleChangeLanguage, handleMagicStageEventRef, markDirty, paintPreviewAt, selectSingleClip, showToast])
 
@@ -946,7 +1006,7 @@ export function App(): React.ReactElement {
       timelineRef.current?.invalidateDynamic()
       updateReadout(clamped, 0, 0)
       void window.openEditroom?.audioControl('seek', clamped)
-      if (scrubAudio && !isPlaying) void window.openEditroom?.audioControl('scrub', clamped)
+      if (scrubAudio && audioScrubOnRef.current && !isPlaying) void window.openEditroom?.audioControl('scrub', clamped)
       void paintPreviewAt(clamped)
     },
     [isPlaying, paintPreviewAt, updateReadout]
@@ -1198,18 +1258,6 @@ export function App(): React.ReactElement {
     [tabs, activeTabId, switchTab]
   )
 
-  const closeOtherTabs = useCallback(
-    (keepId: string) => {
-      const others = tabs.filter((t) => t.id !== keepId)
-      if (others.length === 0) return
-      if (activeTabId !== keepId) switchTab(keepId)
-      for (const t of others) {
-        requestCloseTab(t.id)
-      }
-    },
-    [tabs, activeTabId, switchTab, requestCloseTab]
-  )
-
   const handleLoadSamples = useCallback(async () => {
     const paths = await window.openEditroom?.getSampleMediaPaths?.()
     if (!paths || paths.length === 0) {
@@ -1257,15 +1305,22 @@ export function App(): React.ReactElement {
     updateSelectedGrade,
     updateSelectedClip,
     updateSelectedClipLive,
+    retimeSelectedClips,
+    handleCommitInspectorEdit,
     handleTimelineSplit,
     handleTimelineDelete,
     handleTimelineMoveOrTrim,
+    handleTimelineTrimClips,
     handleTimelineMoveClips,
     handleCommitTimelineEdit,
     handleTimelineFadeClip,
     handleSetClipGainLive,
     handleSetClipTransitionDurationLive,
-    handleAltCloneMove
+    handleAltCloneMove,
+    handleAddDissolveToSelected,
+    handleDetachAudioSelected,
+    handleFreezeFrameSelected,
+    handleReverseSelected
   } = useTimelineActions({
     language,
     projectRef,
@@ -1288,6 +1343,23 @@ export function App(): React.ReactElement {
     seekTo,
     showToast
   })
+
+  // Confirm before deleting media assets currently referenced by timeline clips
+  const requestDeleteMediaAssets = useCallback(
+    (assetIds: string[]) => {
+      const idSet = new Set(assetIds)
+      if (idSet.size === 0) return
+      const p = projectRef.current
+      const clipCount = p.clips.filter((c) => c.assetID && idSet.has(c.assetID)).length
+      if (clipCount > 0) {
+        const assetNames = p.assets.filter((a) => idSet.has(a.id)).map((a) => a.name)
+        setPendingDeleteMedia({ assetIds: Array.from(idSet), assetNames, clipCount })
+        return
+      }
+      handleDeleteMediaAssets(assetIds)
+    },
+    [handleDeleteMediaAssets]
+  )
 
   const handleDropExternalFilesAt = useCallback(
     async (paths: string[], startSec: number, trackId?: string) => {
@@ -1339,7 +1411,7 @@ export function App(): React.ReactElement {
     handleAddTrack,
     appendAssetToTimeline,
     appendAssetsToTimeline,
-    handleDeleteMediaAssets,
+    handleDeleteMediaAssets: requestDeleteMediaAssets,
     handleMatchSequenceToAsset,
     onReloadAssetFromDisk: reloadAssetFromDisk,
     onRevealAssetInMedia: handleRevealAssetInMedia,
@@ -1378,17 +1450,43 @@ export function App(): React.ReactElement {
     handleDuplicateClips,
     handleCopyAttributes,
     handlePasteAttributes,
+    handleCopyGrade: handleCopyColorGrade,
+    handlePasteGrade: handlePasteColorGrade,
+    handleAddDissolve: handleAddDissolveToSelected,
+    handleDetachAudio: handleDetachAudioSelected,
+    handleFreezeFrame: handleFreezeFrameSelected,
+    handleReverse: handleReverseSelected,
+    handleAddText: handleAddTitle,
     handleToggleMuteClips,
     handleDeleteClips,
     handleRippleTrim,
     onRevealSelectedInMedia: handleRevealSelectedInMedia,
     mutateProject,
-    onToggleFullscreen: () => setFullscreenViewer((v) => !v),
-    onExitFullscreen: () => setFullscreenViewer(false),
+    onToggleFullscreen: toggleFullscreenViewer,
+    onExitFullscreen: () => applyFullscreenViewer(false),
+    onToggleAudioScrubbing: () => {
+      setAudioScrubOn((prev) => {
+        const next = !prev
+        audioScrubOnRef.current = next
+        showToast(
+          language === 'zh-CN'
+            ? next
+              ? '音频擦洗：已开启'
+              : '音频擦洗：已关闭'
+            : next
+              ? 'Audio Scrubbing: On'
+              : 'Audio Scrubbing: Off',
+          1500
+        )
+        return next
+      })
+    },
     onOpenExport: () => setShowExport(true),
     onToggleMagicBar: () => setShowMagicBar((v) => !v),
     onToggleSettings: () => setShowSettings((v) => !v),
     onToggleShortcuts: () => setShowShortcuts((v) => !v),
+    onZoomIn: () => setTimelinePps((p) => Math.min(600, Math.round(p * 1.25))),
+    onZoomOut: () => setTimelinePps((p) => Math.max(12, Math.round(p / 1.25))),
     onZoomFit: () => setFitSignal((v) => v + 1),
     onSetTool: setTool,
     onToggleSnap: () => setSnapOn((v) => !v),
@@ -1458,6 +1556,18 @@ export function App(): React.ReactElement {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [confirmCloseTab, pendingCloseTab])
+
+  useEffect(() => {
+    if (!pendingDeleteMedia) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setPendingDeleteMedia(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [pendingDeleteMedia])
 
   return (
     <div
@@ -1560,7 +1670,7 @@ export function App(): React.ReactElement {
         </div>
       )}
 
-      <div className="workspace-top">
+      <div className={`workspace-top${magicEditingLock ? ' magic-editing-lock' : ''}`}>
         <MediaLibraryPane
           language={language}
           libWidth={libWidth}
@@ -1643,7 +1753,7 @@ export function App(): React.ReactElement {
           onResetMeterClip={resetMeterClip}
           onToggleGuides={() => setShowGuides((v) => !v)}
           onToggleOverlay={() => setOverlayEnabled((v) => !v)}
-          onToggleFullscreen={() => setFullscreenViewer((v) => !v)}
+          onToggleFullscreen={toggleFullscreenViewer}
           onToggleLoop={toggleLoop}
           onTogglePlayback={() => void togglePlayback()}
           onPrevEdit={() => jumpToAdjacentEdit('prev')}
@@ -1660,7 +1770,7 @@ export function App(): React.ReactElement {
           onOpenImport={handleOpenImport}
           onOpenCases={() => setShowCases(true)}
           onUpdateClipLive={updateSelectedClipLive}
-          onCommit={commitLive}
+          onCommit={handleCommitInspectorEdit}
         />
 
         <InspectorPane
@@ -1679,16 +1789,17 @@ export function App(): React.ReactElement {
           onUpdateSelectedGrade={updateSelectedGrade}
           onUpdateSelectedClip={updateSelectedClip}
           onUpdateSelectedClipLive={updateSelectedClipLive}
+          onRetimeClips={retimeSelectedClips}
           onMutateProject={mutateProject}
           onLiveProject={liveProject}
-          onCommit={commitLive}
+          onCommit={handleCommitInspectorEdit}
           onSeek={(t) => seekTo(t)}
           onToast={(msg) => showToast(msg, 2600)}
         />
       </div>
 
       <div
-        className="splitter-h"
+        className={`splitter-h${magicEditingLock ? ' magic-editing-lock' : ''}`}
         onMouseDown={(e) => {
           const startY = e.clientY
           const startH = timelineHeight
@@ -1704,7 +1815,7 @@ export function App(): React.ReactElement {
         }}
       />
 
-      <section className="timeline-pane" data-swarm-zone="timeline" style={{ height: timelineHeight }}>
+      <section className={`timeline-pane${magicEditingLock ? ' magic-editing-lock' : ''}`} data-swarm-zone="timeline" style={{ height: timelineHeight }}>
         <TimelineToolbar
           language={language}
           tool={tool}
@@ -1793,6 +1904,7 @@ export function App(): React.ReactElement {
               mutateProject((prev) => splitProjectAt(prev, t, clipId ? new Set([clipId]) : undefined))
             }
             onMoveOrTrimClip={handleTimelineMoveOrTrim}
+            onTrimClips={handleTimelineTrimClips}
             onMoveClips={handleTimelineMoveClips}
             onFadeClip={handleTimelineFadeClip}
             onSetClipGainLive={handleSetClipGainLive}
@@ -1965,6 +2077,55 @@ export function App(): React.ReactElement {
               </button>
               <button type="button" autoFocus className="pill-btn prominent" onClick={() => void confirmCloseTab('save')}>
                 {ex.unsavedSaveAndClose}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDeleteMedia && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPendingDeleteMedia(null)
+          }}
+        >
+          <div
+            className="modal-sheet unsaved-confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={language === 'zh-CN' ? '删除正在使用的素材？' : 'Delete media in use?'}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setPendingDeleteMedia(null)
+            }}
+          >
+            <div className="unsaved-confirm-title">
+              {language === 'zh-CN' ? '确认删除正在使用的素材？' : 'Delete media used on timeline?'}
+            </div>
+            <div className="unsaved-confirm-body">
+              {language === 'zh-CN'
+                ? `所选素材正在时间轴中被 ${pendingDeleteMedia.clipCount} 个片段使用。删除素材将同时移除这些片段（可撤销）。`
+                : `This media is referenced by ${pendingDeleteMedia.clipCount} clip(s) on the timeline. Removing it will also delete those clips (undoable).`}
+              <div className="unsaved-confirm-name mono">
+                {pendingDeleteMedia.assetNames.slice(0, 3).join(', ')}
+                {pendingDeleteMedia.assetNames.length > 3 ? ` (+${pendingDeleteMedia.assetNames.length - 3})` : ''}
+              </div>
+            </div>
+            <div className="unsaved-confirm-actions">
+              <button type="button" className="pill-btn" onClick={() => setPendingDeleteMedia(null)}>
+                {ex.unsavedCancel}
+              </button>
+              <button
+                type="button"
+                autoFocus
+                className="pill-btn danger"
+                onClick={() => {
+                  const ids = pendingDeleteMedia.assetIds
+                  setPendingDeleteMedia(null)
+                  handleDeleteMediaAssets(ids)
+                }}
+              >
+                {language === 'zh-CN' ? '删除素材及关联片段' : 'Delete Media & Clips'}
               </button>
             </div>
           </div>

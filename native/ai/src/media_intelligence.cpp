@@ -812,7 +812,18 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
     AsrTranscribeResult res;
     std::error_code ec;
 
-    // 1. Check disk cache unless force=true.
+    auto norm_lang_code = [](std::string s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        for (char& ch : s) {
+            if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ch == '_') ch = '-';
+        }
+        return s;
+    };
+    const std::string req_lang = norm_lang_code(opts.language);
+
+    // 1. Check disk cache unless force=true or requested language differs from cached language.
     const fs::path cache = transcript_cache_file(file_path);
     if (!opts.force && fs::exists(cache, ec)) {
         try {
@@ -820,16 +831,23 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
             nlohmann::json j = nlohmann::json::parse(ifs);
             Transcript t;
             t.language = j.value("language", "en");
-            if (j.contains("words") && j["words"].is_array()) {
-                for (const auto& wj : j["words"]) {
-                    t.words.push_back({wj.value("start", 0.0), wj.value("end", 0.0), wj.value("text", "")});
+            const std::string cached_lang = norm_lang_code(t.language);
+            const bool lang_matches = req_lang.empty() || req_lang == "auto" ||
+                                      cached_lang == req_lang ||
+                                      (cached_lang.size() >= 2 && req_lang.size() >= 2 &&
+                                       cached_lang.substr(0, 2) == req_lang.substr(0, 2));
+            if (lang_matches) {
+                if (j.contains("words") && j["words"].is_array()) {
+                    for (const auto& wj : j["words"]) {
+                        t.words.push_back({wj.value("start", 0.0), wj.value("end", 0.0), wj.value("text", "")});
+                    }
                 }
+                res.ok = true;
+                res.status = t.empty() ? "no_speech" : "ready";
+                res.backend = "cache";
+                res.transcript = std::move(t);
+                return res;
             }
-            res.ok = true;
-            res.status = t.empty() ? "no_speech" : "ready";
-            res.backend = "cache";
-            res.transcript = std::move(t);
-            return res;
         } catch (...) {
         }
     }
@@ -841,6 +859,7 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
         sidecar.replace_extension(ext);
         if (fs::exists(sidecar, ec)) {
             if (auto parsed = parse_sidecar_subtitles(sidecar)) {
+                if (!req_lang.empty() && req_lang != "auto") parsed->language = opts.language;
                 store_transcript_cache(file_path, *parsed);
                 res.ok = true;
                 res.status = parsed->empty() ? "no_speech" : "ready";

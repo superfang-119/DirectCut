@@ -4,6 +4,7 @@ import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
   defaultCaptionTrack,
+  resolveCaptionOutline,
   type CaptionOverride,
   type CaptionTrack,
   type Project
@@ -356,34 +357,58 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
               </span>
             </div>
           )}
-          <div className="param-row">
-            <span style={{ color: 'var(--text-dim)' }}>{wb.capOutlineWidth}</span>
-            <input
-              type="range"
-              min={0}
-              max={16}
-              step={0.5}
-              value={captions.style.outline ?? 4}
-              onChange={(e) => updateStyleLive({ outline: Number(e.target.value) })}
-              onMouseUp={onCommit}
-            />
-            <span className="param-val mono">{(captions.style.outline ?? 4).toFixed(1)}px</span>
-          </div>
-          {(captions.style.outline ?? 4) > 0 && (
-            <div className="param-row" style={{ gridTemplateColumns: '76px 30px 1fr', marginBottom: 8 }}>
-              <span style={{ color: 'var(--text-dim)' }}>{wb.capOutlineColor}</span>
-              <input
-                type="color"
-                className="color-picker-input"
-                value={rgbaToHex(captions.style.outlineColor ?? { r: 0, g: 0, b: 0, a: 1 })}
-                onChange={(e) => updateStyleLive({ outlineColor: hexToRgba(e.target.value, 1) })}
-                onBlur={onCommit}
-              />
-              <span className="param-val mono">
-                {rgbaToHex(captions.style.outlineColor ?? { r: 0, g: 0, b: 0, a: 1 }).toUpperCase()}
-              </span>
-            </div>
-          )}
+          {(() => {
+            const { enabled: outlineOn, width: outlineW } = resolveCaptionOutline(captions.style)
+            return (
+              <>
+                <div className="param-row">
+                  <label className="inspector-check" style={{ gap: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={outlineOn}
+                      onChange={(e) =>
+                        updateStyleLive(
+                          e.target.checked
+                            ? { outline: true, outlineWidth: outlineW > 0 ? outlineW : 5 }
+                            : { outline: false, outlineWidth: 0 },
+                          true
+                        )
+                      }
+                    />
+                    <span style={{ color: 'var(--text-dim)' }}>{wb.capOutlineWidth}</span>
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={16}
+                    step={0.5}
+                    value={outlineOn ? outlineW : 0}
+                    onChange={(e) => {
+                      const nextW = Number(e.target.value)
+                      updateStyleLive({ outline: nextW > 0, outlineWidth: nextW })
+                    }}
+                    onMouseUp={onCommit}
+                  />
+                  <span className="param-val mono">{(outlineOn ? outlineW : 0).toFixed(1)}px</span>
+                </div>
+                {outlineOn && outlineW > 0 && (
+                  <div className="param-row" style={{ gridTemplateColumns: '76px 30px 1fr', marginBottom: 8 }}>
+                    <span style={{ color: 'var(--text-dim)' }}>{wb.capOutlineColor}</span>
+                    <input
+                      type="color"
+                      className="color-picker-input"
+                      value={rgbaToHex(captions.style.outlineColor ?? { r: 0, g: 0, b: 0, a: 1 })}
+                      onChange={(e) => updateStyleLive({ outlineColor: hexToRgba(e.target.value, 1) })}
+                      onBlur={onCommit}
+                    />
+                    <span className="param-val mono">
+                      {rgbaToHex(captions.style.outlineColor ?? { r: 0, g: 0, b: 0, a: 1 }).toUpperCase()}
+                    </span>
+                  </div>
+                )}
+              </>
+            )
+          })()}
         </>
       )}
 

@@ -1,4 +1,5 @@
 #include "openeditroom/media_engine.hpp"
+#include "openeditroom/color_grade.hpp"
 #include "openeditroom/room_io.hpp"
 
 #include <algorithm>
@@ -7,6 +8,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -451,6 +454,101 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
     return res;
 }
 
+namespace {
+
+const std::vector<uint8_t>& get_source_color_lut64(SourceColorSpace cs) {
+    static std::mutex mu;
+    static std::unordered_map<int, std::vector<uint8_t>> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& lut = cache[static_cast<int>(cs)];
+    if (lut.empty()) {
+        lut = bake_source_color_lut64_rgba8(cs);
+    }
+    return lut;
+}
+
+void apply_source_color_rgba_inplace(std::vector<uint8_t>& rgba, SourceColorSpace cs) {
+    if (cs == SourceColorSpace::Standard || rgba.size() < 4) return;
+    const auto& lut = get_source_color_lut64(cs);
+    constexpr int N = 64;
+    if (lut.size() < static_cast<size_t>(N) * N * N * 4) return;
+    constexpr float kScale = static_cast<float>(N - 1) / 255.0f;
+
+    const size_t total = rgba.size();
+    for (size_t i = 0; i + 3 < total; i += 4) {
+        const float fr = static_cast<float>(rgba[i + 0]) * kScale;
+        const float fg = static_cast<float>(rgba[i + 1]) * kScale;
+        const float fb = static_cast<float>(rgba[i + 2]) * kScale;
+        const int r0 = std::min(N - 1, static_cast<int>(fr));
+        const int g0 = std::min(N - 1, static_cast<int>(fg));
+        const int b0 = std::min(N - 1, static_cast<int>(fb));
+        const int r1 = std::min(N - 1, r0 + 1);
+        const int g1 = std::min(N - 1, g0 + 1);
+        const int b1 = std::min(N - 1, b0 + 1);
+        const float dr = fr - static_cast<float>(r0);
+        const float dg = fg - static_cast<float>(g0);
+        const float db = fb - static_cast<float>(b0);
+
+        auto idx = [](int r, int g, int b) -> size_t {
+            return (static_cast<size_t>(b * N + g) * N + static_cast<size_t>(r)) * 4u;
+        };
+        const size_t i000 = idx(r0, g0, b0), i100 = idx(r1, g0, b0);
+        const size_t i010 = idx(r0, g1, b0), i110 = idx(r1, g1, b0);
+        const size_t i001 = idx(r0, g0, b1), i101 = idx(r1, g0, b1);
+        const size_t i011 = idx(r0, g1, b1), i111 = idx(r1, g1, b1);
+
+        for (int ch = 0; ch < 3; ++ch) {
+            const float c00 = lut[i000 + ch] * (1.0f - dr) + lut[i100 + ch] * dr;
+            const float c10 = lut[i010 + ch] * (1.0f - dr) + lut[i110 + ch] * dr;
+            const float c01 = lut[i001 + ch] * (1.0f - dr) + lut[i101 + ch] * dr;
+            const float c11 = lut[i011 + ch] * (1.0f - dr) + lut[i111 + ch] * dr;
+            const float c0 = c00 * (1.0f - dg) + c10 * dg;
+            const float c1 = c01 * (1.0f - dg) + c11 * dg;
+            const float v = c0 * (1.0f - db) + c1 * db;
+            rgba[i + ch] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(v)), 0, 255));
+        }
+    }
+}
+
+SourceColorSpace detect_file_source_color_cached(const std::string& file_path) {
+    struct Entry {
+        int64_t mtime = -1;
+        SourceColorSpace cs = SourceColorSpace::Standard;
+    };
+    static std::mutex mu;
+    static std::unordered_map<std::string, Entry> cache;
+
+    std::error_code ec;
+    const fs::path fp = utf8_to_path(file_path);
+    const int64_t mtime = fs::exists(fp, ec) ? fs::last_write_time(fp, ec).time_since_epoch().count() : -1;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = cache.find(file_path);
+        if (it != cache.end() && it->second.mtime == mtime) return it->second.cs;
+    }
+
+    SourceColorSpace cs = SourceColorSpace::Standard;
+    AVFormatContext* fmt = open_fast_format(file_path);
+    if (fmt) {
+        if (avformat_find_stream_info(fmt, nullptr) >= 0) {
+            const int v_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            if (v_idx >= 0) {
+                cs = detect_source_color_space(fmt, fmt->streams[v_idx]);
+            }
+        }
+        avformat_close_input(&fmt);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (cache.size() > 512) cache.clear();
+        cache[file_path] = {mtime, cs};
+    }
+    return cs;
+}
+
+} // namespace
+
 std::vector<uint8_t> render_thumbnail_jpeg(
     const std::string& file_path,
     double time_sec,
@@ -473,6 +571,7 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     }
 
     AVStream* vs = fmt->streams[v_idx];
+    const SourceColorSpace src_cs = detect_source_color_space(fmt, vs);
     const AVCodec* dec_codec = avcodec_find_decoder(vs->codecpar->codec_id);
     if (!dec_codec) {
         avformat_close_input(&fmt);
@@ -588,9 +687,9 @@ std::vector<uint8_t> render_thumbnail_jpeg(
                 yuv->height = enc->height;
                 if (av_frame_get_buffer(yuv, 0) >= 0) {
                     const auto src_fmt = static_cast<AVPixelFormat>(best->format);
-                    const bool need_rgba = pix_fmt_has_alpha(src_fmt) || cw_rot != 0;
+                    const bool need_rgba = pix_fmt_has_alpha(src_fmt) || cw_rot != 0 || src_cs != SourceColorSpace::Standard;
                     if (need_rgba) {
-                        // Scale to pre-rotation RGBA, composite alpha if needed, apply rotation, then convert to YUVJ420P.
+                        // Scale to pre-rotation RGBA, composite alpha if needed, apply SourceColor LUT & rotation, then convert to YUVJ420P.
                         std::vector<uint8_t> rgba(static_cast<size_t>(pre_w) * pre_h * 4);
                         SwsContext* to_rgba = sws_getContext(
                             best->width, best->height, src_fmt,
@@ -602,6 +701,9 @@ std::vector<uint8_t> render_thumbnail_jpeg(
                             int dst_ls[1] = {static_cast<int>(pre_w * 4)};
                             sws_scale(to_rgba, best->data, best->linesize, 0, best->height, dst, dst_ls);
                             sws_freeContext(to_rgba);
+                            if (src_cs != SourceColorSpace::Standard) {
+                                apply_source_color_rgba_inplace(rgba, src_cs);
+                            }
                             if (pix_fmt_has_alpha(src_fmt)) {
                                 for (size_t i = 0; i < rgba.size(); i += 4) {
                                     const uint32_t a = rgba[i + 3];
@@ -697,6 +799,7 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     }
 
     AVStream* vs = fmt->streams[v_idx];
+    const SourceColorSpace src_cs = detect_source_color_space(fmt, vs);
     const AVCodec* dec_codec = avcodec_find_decoder(vs->codecpar->codec_id);
     if (!dec_codec) {
         avformat_close_input(&fmt);
@@ -760,7 +863,7 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     auto encode_avframe_to_jpeg = [&](const AVFrame* src, std::vector<uint8_t>& out_jpeg) -> bool {
         if (!src || src->width <= 0 || src->height <= 0) return false;
         const auto sfmt = static_cast<AVPixelFormat>(src->format);
-        const bool need_rgba = pix_fmt_has_alpha(sfmt) || cw_rot != 0;
+        const bool need_rgba = pix_fmt_has_alpha(sfmt) || cw_rot != 0 || src_cs != SourceColorSpace::Standard;
 
         if (!enc || src->width != enc_src_w || src->height != enc_src_h || sfmt != enc_src_fmt) {
             reset_encoder();
@@ -825,6 +928,9 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
             uint8_t* dst[1] = {rgba.data()};
             int dst_ls[1] = {static_cast<int>(pre_w * 4)};
             sws_scale(sws_to_rgba, src->data, src->linesize, 0, src->height, dst, dst_ls);
+            if (src_cs != SourceColorSpace::Standard) {
+                apply_source_color_rgba_inplace(rgba, src_cs);
+            }
             if (pix_fmt_has_alpha(sfmt)) {
                 for (size_t i = 0; i < rgba.size(); i += 4) {
                     const uint32_t a = rgba[i + 3];
@@ -961,9 +1067,14 @@ bool render_asset_frame_rgba(
         return false;
     }
 
+    const SourceColorSpace src_cs = detect_file_source_color_cached(file_path);
+
     if (target_width == 0 || target_height == 0 ||
         (decoded->width == target_width && decoded->height == target_height)) {
         out_frame = *decoded;
+        if (src_cs != SourceColorSpace::Standard) {
+            apply_source_color_rgba_inplace(out_frame.rgba, src_cs);
+        }
         return true;
     }
 
@@ -998,6 +1109,9 @@ bool render_asset_frame_rgba(
     int dst_ls[1] = {static_cast<int>(fit_w * 4)};
     sws_scale(sws, src_p, src_ls, 0, static_cast<int>(decoded->height), dst_p, dst_ls);
     sws_freeContext(sws);
+    if (src_cs != SourceColorSpace::Standard) {
+        apply_source_color_rgba_inplace(scaled, src_cs);
+    }
 
     out_frame.width = dst_w;
     out_frame.height = dst_h;
