@@ -40,6 +40,7 @@ struct CompositeLayer {
     std::optional<LevelsAdjust> levels;
     std::optional<ChromaKey> green_screen;
     std::optional<ClipMask> mask;
+    std::optional<DropShadow> drop_shadow;
 };
 
 /// Cross-platform WebGPU compositor powered by wgpu-native + single-source WGSL shaders.
@@ -56,6 +57,9 @@ public:
 
     bool is_ready() const;
     const GpuAdapterSummary& summary() const;
+
+    /// Releases transient 4K ping-pong, source texture pools, and readback buffers after heavy export jobs.
+    void purge_transient_pools();
 
     /// Runs the cross-platform 32^3 3D LUT WGSL compute shader on an RGBA8 image on the GPU.
     std::vector<uint8_t> apply_grade_lut32(

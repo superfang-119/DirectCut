@@ -220,10 +220,15 @@ void McpHttpServer::stop() {
     listen_fd_ = -1;
     close_sock(s);
     if (accept_thread_.joinable()) accept_thread_.join();
+    {
+        std::unique_lock<std::mutex> lk(workers_mu_);
+        workers_cv_.wait_for(lk, std::chrono::seconds(3), [this]() { return active_workers_ == 0; });
+    }
     port_.store(0);
 }
 
 void McpHttpServer::accept_loop() {
+    constexpr int kMaxConcurrentClients = 16;
     while (running_.load()) {
         SockType s = static_cast<SockType>(listen_fd_);
         if (s == kInvalidSock) break;
@@ -234,7 +239,28 @@ void McpHttpServer::accept_loop() {
             if (!running_.load()) break;
             continue;
         }
-        handle_client(static_cast<intptr_t>(client));
+        {
+            std::unique_lock<std::mutex> lk(workers_mu_);
+            workers_cv_.wait(lk, [&]() { return !running_.load() || active_workers_ < kMaxConcurrentClients; });
+            if (!running_.load()) {
+                close_sock(client);
+                break;
+            }
+            ++active_workers_;
+        }
+        const intptr_t cfd = static_cast<intptr_t>(client);
+        std::thread([this, cfd]() {
+            try {
+                handle_client(cfd);
+            } catch (...) {
+                close_sock(static_cast<SockType>(cfd));
+            }
+            {
+                std::lock_guard<std::mutex> lk(workers_mu_);
+                if (active_workers_ > 0) --active_workers_;
+            }
+            workers_cv_.notify_all();
+        }).detach();
     }
 }
 
@@ -343,9 +369,21 @@ void McpHttpServer::handle_client(intptr_t client_fd) {
         return;
     }
 
+    const std::string from_hdr = to_lower_str(headers["x-editroom-from"]);
+    if (from_hdr == "claude-app" && !claude_app_enabled()) {
+        const nlohmann::json req_id = req_json.contains("id") ? req_json["id"] : nlohmann::json(nullptr);
+        send_http(
+            fd, "200 OK",
+            McpEngine::jsonrpc_error(req_id, -32001, "Claude Desktop connection is paused in OpenEditroom.").dump(),
+            {{"Content-Type", "application/json"}}
+        );
+        close_sock(fd);
+        return;
+    }
+
     const std::string draft_tok = extract_draft_query(path);
     std::string session = headers["mcp-session-id"];
-    std::string client_name = "Agent";
+    std::string client_name = from_hdr.empty() ? "Agent" : display_client_name(from_hdr);
     if (req_json.value("method", "") == "initialize") {
         session = generate_uuid();
         std::string raw_name = "Agent";

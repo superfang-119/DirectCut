@@ -1,6 +1,7 @@
-import React from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import { normalizeFolderAssetIds, type MediaAsset, type MediaFolder } from '../types/project'
 import { SparkIcon } from './Icons'
 
@@ -17,7 +18,9 @@ interface MediaLibraryPaneProps {
   filteredAssets: MediaAsset[]
   folders: MediaFolder[]
   hiddenSet: Set<string>
+  offlinePaths: Set<string>
   thumbs: Record<string, string>
+  filmstrips: Record<string, string[]>
   assetBpm: Record<string, number>
   searchQuery: string
   mediaFilter: 'all' | 'video' | 'image' | 'audio'
@@ -26,7 +29,9 @@ interface MediaLibraryPaneProps {
   showCases: boolean
   folderDraftMode: FolderDraftMode
   folderDraftName: string
+  revealTarget?: { assetId: string; seq: number } | null
   draggingAssetRef: React.MutableRefObject<MediaAsset | null>
+  draggingAssetsRef?: React.MutableRefObject<MediaAsset[]>
   onSearchQueryChange: (q: string) => void
   onMediaFilterChange: (filter: 'all' | 'video' | 'image' | 'audio') => void
   onActiveFolderChange: (id: string | null) => void
@@ -38,8 +43,19 @@ interface MediaLibraryPaneProps {
   onLoadSamples: () => void
   onOpenImport: () => void
   onAppendAsset: (asset: MediaAsset) => void
-  onOpenMediaContextMenu: (asset: MediaAsset, x: number, y: number) => void
+  onAppendAssets?: (assets: MediaAsset[]) => void
+  onEnsureFilmstrip?: (asset: MediaAsset) => void
+  onHoverSourcePreview?: (asset: MediaAsset | null, timeSec: number) => void
+  onOpenMediaContextMenu: (asset: MediaAsset, x: number, y: number, selectedAssets?: MediaAsset[]) => void
   onOpenFolderContextMenu: (folder: MediaFolder, x: number, y: number) => void
+}
+
+function readViewModePref(): 'grid' | 'list' {
+  try {
+    return window.localStorage.getItem('openeditroom.mediaViewMode') === 'list' ? 'list' : 'grid'
+  } catch {
+    return 'grid'
+  }
 }
 
 export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
@@ -50,7 +66,9 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   filteredAssets,
   folders,
   hiddenSet,
+  offlinePaths,
   thumbs,
+  filmstrips,
   assetBpm,
   searchQuery,
   mediaFilter,
@@ -59,7 +77,9 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   showCases,
   folderDraftMode,
   folderDraftName,
+  revealTarget,
   draggingAssetRef,
+  draggingAssetsRef,
   onSearchQueryChange,
   onMediaFilterChange,
   onActiveFolderChange,
@@ -71,11 +91,96 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   onLoadSamples,
   onOpenImport,
   onAppendAsset,
+  onAppendAssets,
+  onEnsureFilmstrip,
+  onHoverSourcePreview,
   onOpenMediaContextMenu,
   onOpenFolderContextMenu
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
+
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => readViewModePref())
+  const [selectedAssetIds, setSelectedAssetIds] = useState<Set<string>>(() => new Set())
+  const [scrubState, setScrubState] = useState<{ assetId: string; frac: number } | null>(null)
+  const [flashAssetId, setFlashAssetId] = useState<string | null>(null)
+
+  const lastClickedIdRef = useRef<string | null>(null)
+  const lastPreviewTsRef = useRef<number>(0)
+  const listContainerRef = useRef<HTMLDivElement>(null)
+
+  const toggleViewMode = (mode: 'grid' | 'list'): void => {
+    setViewMode(mode)
+    try {
+      window.localStorage.setItem('openeditroom.mediaViewMode', mode)
+    } catch {
+      // ignore
+    }
+  }
+
+  // Reveal in Media scroll + highlight flash
+  useEffect(() => {
+    if (!revealTarget?.assetId) return
+    const id = revealTarget.assetId
+    setSelectedAssetIds(new Set([id]))
+    setFlashAssetId(id)
+    const timer = window.setTimeout(() => {
+      const el = listContainerRef.current?.querySelector(`[data-magic-asset-id="${CSS.escape(id)}"]`) as HTMLElement | null
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }, 30)
+    const clearFlash = window.setTimeout(() => setFlashAssetId((cur) => (cur === id ? null : cur)), 1400)
+    return () => {
+      window.clearTimeout(timer)
+      window.clearTimeout(clearFlash)
+    }
+  }, [revealTarget])
+
+  // Clean stale selection when filter removes assets
+  const selectedFiltered = filteredAssets.filter((a) => selectedAssetIds.has(a.id))
+
+  const handleCardClick = (e: React.MouseEvent, asset: MediaAsset, idx: number): void => {
+    if (e.shiftKey && lastClickedIdRef.current) {
+      const anchorIdx = filteredAssets.findIndex((a) => a.id === lastClickedIdRef.current)
+      if (anchorIdx >= 0) {
+        const lo = Math.min(anchorIdx, idx)
+        const hi = Math.max(anchorIdx, idx)
+        const next = new Set(e.ctrlKey || e.metaKey ? selectedAssetIds : [])
+        for (let i = lo; i <= hi; i++) next.add(filteredAssets[i].id)
+        setSelectedAssetIds(next)
+        return
+      }
+    }
+    if (e.ctrlKey || e.metaKey) {
+      const next = new Set(selectedAssetIds)
+      if (next.has(asset.id)) next.delete(asset.id)
+      else next.add(asset.id)
+      setSelectedAssetIds(next)
+      lastClickedIdRef.current = asset.id
+      return
+    }
+    setSelectedAssetIds(new Set([asset.id]))
+    lastClickedIdRef.current = asset.id
+  }
+
+  const handleThumbMouseMove = (e: React.MouseEvent<HTMLDivElement>, asset: MediaAsset): void => {
+    if (asset.kind !== 'video' || offlinePaths.has(asset.path)) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    if (rect.width <= 4) return
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    setScrubState({ assetId: asset.id, frac })
+    onEnsureFilmstrip?.(asset)
+    const now = performance.now()
+    if (onHoverSourcePreview && now - lastPreviewTsRef.current >= 65) {
+      lastPreviewTsRef.current = now
+      onHoverSourcePreview(asset, frac * Math.max(0.05, asset.duration || 0))
+    }
+  }
+
+  const handleThumbMouseLeave = (asset: MediaAsset): void => {
+    if (scrubState?.assetId === asset.id) setScrubState(null)
+    if (asset.kind === 'video') onHoverSourcePreview?.(null, 0)
+  }
 
   return (
     <aside
@@ -120,12 +225,33 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         </div>
       </div>
 
-      <input
-        className="search-box"
-        placeholder={tr.searchPlaceholder}
-        value={searchQuery}
-        onChange={(e) => onSearchQueryChange(e.target.value)}
-      />
+      <div className="library-search-row">
+        <input
+          className="search-box"
+          style={{ margin: 0, flex: 1, minWidth: 0 }}
+          placeholder={tr.searchPlaceholder}
+          value={searchQuery}
+          onChange={(e) => onSearchQueryChange(e.target.value)}
+        />
+        <div className="media-view-toggle">
+          <button
+            type="button"
+            className={`media-view-btn ${viewMode === 'grid' ? 'active' : ''}`}
+            onClick={() => toggleViewMode('grid')}
+            title={wb.mediaViewGrid}
+          >
+            ⊞
+          </button>
+          <button
+            type="button"
+            className={`media-view-btn ${viewMode === 'list' ? 'active' : ''}`}
+            onClick={() => toggleViewMode('list')}
+            title={wb.mediaViewList}
+          >
+            ≡
+          </button>
+        </div>
+      </div>
 
       {totalAssetsCount > 0 && (
         <div className="media-filter-bar">
@@ -139,12 +265,43 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
           ).map(([k, label]) => (
             <button
               key={k}
+              type="button"
               className={`media-filter-pill ${mediaFilter === k ? 'active' : ''}`}
               onClick={() => onMediaFilterChange(k)}
             >
               {label}
             </button>
           ))}
+        </div>
+      )}
+
+      {selectedFiltered.length > 1 && (
+        <div className="media-multi-bar">
+          <span className="mono" style={{ fontSize: 10.5 }}>
+            {selectedFiltered.length} {wb.mediaSelectedCount}
+          </span>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              type="button"
+              className="tool-btn active"
+              style={{ height: 20, fontSize: 10, padding: '0 6px' }}
+              onClick={() => {
+                if (onAppendAssets) onAppendAssets(selectedFiltered)
+                else selectedFiltered.forEach((a) => onAppendAsset(a))
+              }}
+              title={ex.ctxAddToTimeline}
+            >
+              + {ex.ctxAddToTimeline}
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              style={{ height: 20, fontSize: 10, padding: '0 5px' }}
+              onClick={() => setSelectedAssetIds(new Set())}
+            >
+              ✕
+            </button>
+          </div>
         </div>
       )}
 
@@ -239,7 +396,11 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         </div>
       )}
 
-      <div className="media-grid" data-magic-anchor="library-list">
+      <div
+        ref={listContainerRef}
+        className={viewMode === 'list' ? 'media-list' : 'media-grid'}
+        data-magic-anchor="library-list"
+      >
         {filteredAssets.length === 0 ? (
           <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
             {totalAssetsCount === 0 ? (
@@ -270,39 +431,135 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
             )}
           </div>
         ) : (
-          filteredAssets.map((a) => {
+          filteredAssets.map((a, idx) => {
             const durSec = Math.max(0, Math.floor(a.duration || 0))
             const durLabel = `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}`
             const isHidden = hiddenSet.has(a.id)
+            const isOffline = offlinePaths.has(a.path)
+            const isSelected = selectedAssetIds.has(a.id)
+            const isFlashing = flashAssetId === a.id
+            const isScrubbing = scrubState?.assetId === a.id
+            const strip = filmstrips[a.id]
+            let displayImg = thumbs[a.id]
+            if (isScrubbing && strip && strip.length > 0) {
+              const frameIdx = Math.min(strip.length - 1, Math.floor(scrubState.frac * strip.length))
+              displayImg = strip[frameIdx] || displayImg
+            }
+
             const metaTitle =
               a.kind === 'image'
                 ? `${a.name} (${a.width}×${a.height})`
                 : `${a.name} (${durLabel}${a.width ? ` · ${a.width}×${a.height}` : ''})`
+
+            const handleDragStart = (e: React.DragEvent): void => {
+              const dragBatch =
+                selectedAssetIds.has(a.id) && selectedFiltered.length > 1
+                  ? selectedFiltered
+                  : [a]
+              draggingAssetRef.current = a
+              if (draggingAssetsRef) draggingAssetsRef.current = dragBatch
+              e.dataTransfer.setData('application/x-openeditroom-asset', a.id)
+              if (dragBatch.length > 1) {
+                e.dataTransfer.setData('application/x-openeditroom-assets', JSON.stringify(dragBatch.map((x) => x.id)))
+              }
+              e.dataTransfer.effectAllowed = 'copy'
+            }
+
+            const handleDragEnd = (): void => {
+              draggingAssetRef.current = null
+              if (draggingAssetsRef) draggingAssetsRef.current = []
+            }
+
+            const handleCtx = (e: React.MouseEvent): void => {
+              e.preventDefault()
+              const batch =
+                selectedAssetIds.has(a.id) && selectedFiltered.length > 1
+                  ? selectedFiltered
+                  : [a]
+              onOpenMediaContextMenu(a, e.clientX, e.clientY, batch)
+            }
+
+            if (viewMode === 'list') {
+              return (
+                <div
+                  key={a.id}
+                  data-magic-asset-id={a.id}
+                  draggable
+                  onDragStart={handleDragStart}
+                  onDragEnd={handleDragEnd}
+                  onClick={(e) => handleCardClick(e, a, idx)}
+                  onDoubleClick={() => onAppendAsset(a)}
+                  onContextMenu={handleCtx}
+                  className={`media-list-row ${isHidden ? 'is-hidden' : ''} ${isSelected ? 'selected' : ''} ${isFlashing ? 'flash-reveal' : ''}`}
+                  title={metaTitle}
+                >
+                  <div
+                    className="media-list-thumb"
+                    onMouseMove={(e) => handleThumbMouseMove(e, a)}
+                    onMouseLeave={() => handleThumbMouseLeave(a)}
+                    style={
+                      displayImg
+                        ? undefined
+                        : {
+                            background:
+                              a.kind === 'audio'
+                                ? 'linear-gradient(135deg,#244d35,#132319)'
+                                : 'linear-gradient(135deg,#2b3a4a,#141920)'
+                          }
+                    }
+                  >
+                    {displayImg && <img className="media-thumb-img" src={displayImg} alt={a.name} draggable={false} />}
+                    {isScrubbing && (
+                      <div className="media-scrub-bar">
+                        <div className="media-scrub-fill" style={{ width: `${Math.round(scrubState.frac * 100)}%` }} />
+                      </div>
+                    )}
+                  </div>
+                  <div className="media-list-info">
+                    <div className="media-list-name">{a.name}</div>
+                    <div className="media-list-meta mono">
+                      {isOffline && <span className="media-offline-pill">{wb.mediaOffline}</span>}
+                      <span>{a.kind.toUpperCase()}</span>
+                      {a.width > 0 && <span>{a.width}×{a.height}</span>}
+                      {a.kind !== 'image' && <span>{durLabel}</span>}
+                      {assetBpm[a.id] && <span>{assetBpm[a.id]} BPM</span>}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    style={{ height: 22, padding: '0 7px', flexShrink: 0 }}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onAppendAsset(a)
+                    }}
+                    title={ex.ctxAddToTimeline}
+                  >
+                    +
+                  </button>
+                </div>
+              )
+            }
+
             return (
               <div
                 key={a.id}
                 data-magic-asset-id={a.id}
                 draggable
-                onDragStart={(e) => {
-                  draggingAssetRef.current = a
-                  e.dataTransfer.setData('application/x-openeditroom-asset', a.id)
-                  e.dataTransfer.effectAllowed = 'copy'
-                }}
-                onDragEnd={() => {
-                  draggingAssetRef.current = null
-                }}
-                className={`media-card ${isHidden ? 'is-hidden' : ''}`}
+                onDragStart={handleDragStart}
+                onDragEnd={handleDragEnd}
+                onClick={(e) => handleCardClick(e, a, idx)}
+                className={`media-card ${isHidden ? 'is-hidden' : ''} ${isSelected ? 'selected' : ''} ${isFlashing ? 'flash-reveal' : ''}`}
                 onDoubleClick={() => onAppendAsset(a)}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  onOpenMediaContextMenu(a, e.clientX, e.clientY)
-                }}
+                onContextMenu={handleCtx}
                 title={metaTitle}
               >
                 <div
                   className="media-thumb"
+                  onMouseMove={(e) => handleThumbMouseMove(e, a)}
+                  onMouseLeave={() => handleThumbMouseLeave(a)}
                   style={
-                    thumbs[a.id]
+                    displayImg
                       ? undefined
                       : {
                           background:
@@ -312,8 +569,10 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
                         }
                   }
                 >
-                  {thumbs[a.id] && <img className="media-thumb-img" src={thumbs[a.id]} alt={a.name} draggable={false} />}
-                  {isHidden ? (
+                  {displayImg && <img className="media-thumb-img" src={displayImg} alt={a.name} draggable={false} />}
+                  {isOffline ? (
+                    <span className="media-badge-tl offline mono">{wb.mediaOffline}</span>
+                  ) : isHidden ? (
                     <span className="media-badge-tl mono">{ex.inspStateHidden}</span>
                   ) : assetBpm[a.id] ? (
                     <span className="media-badge-tl bpm mono">{assetBpm[a.id]} BPM</span>
@@ -323,6 +582,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
                     <span className="media-badge-tl mono">AUD</span>
                   ) : null}
                   <button
+                    type="button"
                     className="media-add-btn"
                     onClick={(e) => {
                       e.stopPropagation()
@@ -333,6 +593,11 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
                     +
                   </button>
                   {a.kind !== 'image' && <span className="media-duration mono">{durLabel}</span>}
+                  {isScrubbing && (
+                    <div className="media-scrub-bar">
+                      <div className="media-scrub-fill" style={{ width: `${Math.round(scrubState.frac * 100)}%` }} />
+                    </div>
+                  )}
                 </div>
                 <span className="media-name">{a.name}</span>
               </div>

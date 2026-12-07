@@ -1249,6 +1249,107 @@ async function runSuite(endpoint) {
       `job=${asyncJobId.slice(0, 8)} status=${polledStatus} enc=${polledEncoder} bytes=${asyncWebSize} ${cancelDetail}`
     )
 
+    // 11j. Wave B P1-1 & P2-9: GPU DropShadow render + pure-audio visual effect rejection guard
+    const noShadowFrame = await callTool('get_frame', { time: 0.5 })
+    const noShadowPng = noShadowFrame.image?.data ? Buffer.from(noShadowFrame.image.data, 'base64') : Buffer.alloc(0)
+    const setShadowRes = await callTool('set_effects', {
+      clip_id: 'CLIP-MAC-FG',
+      drop_shadow: { on: true, color: '#FF2020', opacity: 0.95, blur: 18, offset_x: 24, offset_y: 24 }
+    })
+    const withShadowFrame = await callTool('get_frame', { time: 0.5 })
+    const withShadowPng = withShadowFrame.image?.data ? Buffer.from(withShadowFrame.image.data, 'base64') : Buffer.alloc(0)
+
+    const impWaveBAud = await callTool('import_media', { paths: [silWavPath] })
+    const waveBAudAssetId = impWaveBAud.parsed?.imported?.[0]?.id || ''
+    const addWaveBAud = waveBAudAssetId
+      ? await callTool('add_clip', { asset_id: waveBAudAssetId, track: 'A1', start: 0.0, duration: 2.0 })
+      : { isError: true }
+    const waveBAudClipId = addWaveBAud.parsed?.added?.[0]?.id || ''
+    const badAudioFx = waveBAudClipId
+      ? await callTool('set_effects', { clip_id: waveBAudClipId, drop_shadow: { on: true, blur: 12 } })
+      : { isError: false }
+
+    if (SAVE_FRAMES_DIR && withShadowPng.length > 0) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'waveb_drop_shadow_gpu.png'), withShadowPng)
+    }
+
+    assertCheck(
+      'WAVEB.drop_shadow_gpu_and_audio_effect_guard',
+      !noShadowFrame.isError &&
+        !setShadowRes.isError &&
+        !withShadowFrame.isError &&
+        noShadowPng.length > 5000 &&
+        withShadowPng.length > 5000 &&
+        Buffer.compare(noShadowPng, withShadowPng) !== 0 &&
+        Boolean(waveBAudClipId) &&
+        badAudioFx.isError,
+      `noShd=${noShadowPng.length}B withShd=${withShadowPng.length}B audioFxRejected=${badAudioFx.isError}`
+    )
+
+    // 11k. Wave B P1-2: Karaoke word-by-word highlight + 4 custom CaptionStyle color/outline controls
+    const setKaraokeRes = await callTool('set_captions', {
+      size: 68,
+      position: 0.82,
+      highlight: true,
+      text_color: '#FFFFFF',
+      highlight_color: '#FFDC2E',
+      outline: 6,
+      outline_color: '#1030A0',
+      edit: [{ at: 0.0, text: 'OpenEditroom Wave B Karaoke' }]
+    })
+    const karEarly = await callTool('get_frame', { time: 0.25 })
+    const karLate = await callTool('get_frame', { time: 2.1 })
+    const karEarlyPng = karEarly.image?.data ? Buffer.from(karEarly.image.data, 'base64') : Buffer.alloc(0)
+    const karLatePng = karLate.image?.data ? Buffer.from(karLate.image.data, 'base64') : Buffer.alloc(0)
+    if (SAVE_FRAMES_DIR) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      if (karEarlyPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'waveb_karaoke_early.png'), karEarlyPng)
+      if (karLatePng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'waveb_karaoke_late.png'), karLatePng)
+    }
+    assertCheck(
+      'WAVEB.karaoke_captions_4colors_and_render',
+      !setKaraokeRes.isError &&
+        !karEarly.isError &&
+        !karLate.isError &&
+        karEarlyPng.length > 5000 &&
+        karLatePng.length > 5000 &&
+        Buffer.compare(karEarlyPng, karLatePng) !== 0,
+      `early=${karEarlyPng.length}B late=${karLatePng.length}B`
+    )
+
+    // 11l. Wave B P2-9: list_media & analyze_media filmed (creation_time) metadata contract
+    const filmedMp4Path = join(outDir, 'waveb_filmed_meta.mp4')
+    let filmedOk = false
+    let filmedVal = ''
+    try {
+      execSync(
+        `ffmpeg -y -f lavfi -i color=c=0x336699:s=320x180:d=1.2:r=24 -metadata creation_time=2026-06-15T09:30:00Z -c:v libx264 -pix_fmt yuv420p "${filmedMp4Path}"`,
+        { stdio: 'ignore' }
+      )
+      const impFilmed = await callTool('import_media', { paths: [filmedMp4Path] })
+      const filmedAssetId = impFilmed.parsed?.imported?.[0]?.id || ''
+      const lmFilmed = await callTool('list_media', {})
+      const lmArr = Array.isArray(lmFilmed.parsed) ? lmFilmed.parsed : lmFilmed.parsed?.media || []
+      const anaFilmed = filmedAssetId ? await callTool('analyze_media', { asset_id: filmedAssetId }) : { isError: true }
+      filmedVal = String(anaFilmed.parsed?.filmed || '')
+      filmedOk =
+        !impFilmed.isError &&
+        !lmFilmed.isError &&
+        !anaFilmed.isError &&
+        lmArr.some((m) => m.id === filmedAssetId) &&
+        filmedVal.includes('2026-06-15')
+    } catch {
+      // Fallback without ffmpeg CLI: verify analyze_media + list_media contract on existing sample asset
+      const lmFallback = await callTool('list_media', {})
+      const lmArr = Array.isArray(lmFallback.parsed) ? lmFallback.parsed : lmFallback.parsed?.media || []
+      const firstVid = lmArr.find((m) => m.kind === 'video' || m.kind === 'image')
+      const anaFallback = firstVid ? await callTool('analyze_media', { asset_id: firstVid.id }) : { isError: true }
+      filmedVal = String(anaFallback.parsed?.filmed || 'no-ffmpeg-fallback')
+      filmedOk = !lmFallback.isError && !anaFallback.isError && typeof anaFallback.parsed?.average_brightness === 'number'
+    }
+    assertCheck('WAVEB.list_media_and_analyze_filmed_contract', filmedOk, `filmed=${filmedVal}`)
+
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })

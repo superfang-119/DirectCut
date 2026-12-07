@@ -1,12 +1,14 @@
 import React, { useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import {
   defaultCaptionTrack,
   type CaptionOverride,
   type CaptionTrack,
   type Project
 } from '../types/project'
+import { hexToRgba, rgbaToHex } from './InspectorTextSolid'
 
 interface InspectorCaptionsProps {
   project: Project
@@ -33,6 +35,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
 
   const [overrideTimeStr, setOverrideTimeStr] = useState('0.00')
   const [overrideText, setOverrideText] = useState('')
@@ -302,7 +305,7 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
             />
             <span className="param-val mono">{Math.round(captions.style.y * 100)}%</span>
           </div>
-          <div className="inspector-subrow" style={{ marginTop: 2, marginBottom: 8 }}>
+          <div className="inspector-subrow" style={{ marginTop: 2, marginBottom: 6 }}>
             <label className="inspector-check">
               <input
                 type="checkbox"
@@ -325,6 +328,62 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
               <span>{ex.capHide}</span>
             </label>
           </div>
+          <div className="param-row" style={{ gridTemplateColumns: '76px 30px 1fr' }}>
+            <span style={{ color: 'var(--text-dim)' }}>{wb.capTextColor}</span>
+            <input
+              type="color"
+              className="color-picker-input"
+              value={rgbaToHex(captions.style.textColor ?? { r: 1, g: 1, b: 1, a: 1 })}
+              onChange={(e) => updateStyleLive({ textColor: hexToRgba(e.target.value, 1) })}
+              onBlur={onCommit}
+            />
+            <span className="param-val mono">
+              {rgbaToHex(captions.style.textColor ?? { r: 1, g: 1, b: 1, a: 1 }).toUpperCase()}
+            </span>
+          </div>
+          {captions.style.highlight && (
+            <div className="param-row" style={{ gridTemplateColumns: '76px 30px 1fr' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{wb.capHighlightColor}</span>
+              <input
+                type="color"
+                className="color-picker-input"
+                value={rgbaToHex(captions.style.highlightColor ?? { r: 1, g: 0.85, b: 0.2, a: 1 })}
+                onChange={(e) => updateStyleLive({ highlightColor: hexToRgba(e.target.value, 1) })}
+                onBlur={onCommit}
+              />
+              <span className="param-val mono">
+                {rgbaToHex(captions.style.highlightColor ?? { r: 1, g: 0.85, b: 0.2, a: 1 }).toUpperCase()}
+              </span>
+            </div>
+          )}
+          <div className="param-row">
+            <span style={{ color: 'var(--text-dim)' }}>{wb.capOutlineWidth}</span>
+            <input
+              type="range"
+              min={0}
+              max={16}
+              step={0.5}
+              value={captions.style.outline ?? 4}
+              onChange={(e) => updateStyleLive({ outline: Number(e.target.value) })}
+              onMouseUp={onCommit}
+            />
+            <span className="param-val mono">{(captions.style.outline ?? 4).toFixed(1)}px</span>
+          </div>
+          {(captions.style.outline ?? 4) > 0 && (
+            <div className="param-row" style={{ gridTemplateColumns: '76px 30px 1fr', marginBottom: 8 }}>
+              <span style={{ color: 'var(--text-dim)' }}>{wb.capOutlineColor}</span>
+              <input
+                type="color"
+                className="color-picker-input"
+                value={rgbaToHex(captions.style.outlineColor ?? { r: 0, g: 0, b: 0, a: 1 })}
+                onChange={(e) => updateStyleLive({ outlineColor: hexToRgba(e.target.value, 1) })}
+                onBlur={onCommit}
+              />
+              <span className="param-val mono">
+                {rgbaToHex(captions.style.outlineColor ?? { r: 0, g: 0, b: 0, a: 1 }).toUpperCase()}
+              </span>
+            </div>
+          )}
         </>
       )}
 

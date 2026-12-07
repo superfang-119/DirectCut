@@ -8,6 +8,7 @@ import type {
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import {
   agentColor,
   parseProjectSafe,
@@ -22,9 +23,14 @@ import { SparkIcon } from './Icons'
 
 interface MentionCandidate {
   token: string
-  kind: 'playhead' | 'selected' | 'track' | 'marker' | 'clip' | 'media'
+  kind: 'playhead' | 'selected' | 'inout' | 'track' | 'folder' | 'marker' | 'clip' | 'media'
   detail: string
 }
+
+// Preserves MagicBar draft text cleanly across close / reopen cycles
+let persistedMagicDraft = ''
+
+const MENTION_TOKEN_RE = /@(?:playhead|selected|in-out|(?:track|folder|marker|clip|media):[^\s]+)/g
 
 interface MagicBarProps {
   open: boolean
@@ -77,7 +83,9 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   onMagicNote
 }) => {
   const ex = getExtraTranslations(language)
-  const [prompt, setPrompt] = useState('')
+  const wb = getWaveBTranslations(language)
+  const [prompt, setPrompt] = useState(() => persistedMagicDraft)
+  const [historyNavIdx, setHistoryNavIdx] = useState<number>(-1)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<MagicRunResult | null>(null)
   const [showSettings, setShowSettings] = useState(false)
@@ -94,20 +102,45 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   const [mentionState, setMentionState] = useState<{ start: number; query: string } | null>(null)
   const [mentionIdx, setMentionIdx] = useState(0)
 
-  const inputRef = useRef<HTMLInputElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const isComposingRef = useRef(false)
   const activeDraftRef = useRef<string>('')
   const dialogRef = useDialogA11y(open, onClose, { busy, focusContainer: false })
 
+  const updatePromptValue = useCallback((next: string) => {
+    persistedMagicDraft = next
+    setPrompt(next)
+  }, [])
+
+  // Auto-resize multi-line textarea (2 to 6 rows smoothly)
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.max(42, Math.min(144, el.scrollHeight))}px`
+  }, [prompt, open])
+
   useEffect(() => {
     if (!open) return
+    if (!persistedMagicDraft.trim() && selectedClipId) {
+      updatePromptValue('@selected ')
+    } else if (persistedMagicDraft !== prompt) {
+      setPrompt(persistedMagicDraft)
+    }
+    setHistoryNavIdx(-1)
     void window.openEditroom?.getMagicConfig?.().then((cfg) => {
       if (cfg) {
         setConfig(cfg)
         onSwarmEnabledChange(cfg.swarmEnabled)
       }
     })
-    window.setTimeout(() => inputRef.current?.focus(), 30)
+    window.setTimeout(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      const end = el.value.length
+      el.setSelectionRange(end, end)
+    }, 30)
   }, [open, onSwarmEnabledChange])
 
   // Discard unapplied draft cleanly if bar unmounts.
@@ -119,6 +152,11 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       }
     }
   }, [])
+
+  const detectedMentionTokens = useMemo<string[]>(() => {
+    const matches = prompt.match(MENTION_TOKEN_RE)
+    return matches ? Array.from(new Set(matches)) : []
+  }, [prompt])
 
   const mentionCandidates = useMemo<MentionCandidate[]>(() => {
     if (!mentionState) return []
@@ -133,11 +171,23 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         : sel?.text?.string || sel?.kind || 'clip'
       all.push({ token: '@selected', kind: 'selected', detail: `${ex.magicMentionSelected} · ${selName}` })
     }
+    if (project.inPoint !== undefined || project.outPoint !== undefined) {
+      const i = (project.inPoint ?? 0).toFixed(1)
+      const o = project.outPoint !== undefined ? project.outPoint.toFixed(1) : 'end'
+      all.push({ token: '@in-out', kind: 'inout', detail: `${wb.magicInOutMention} · ${i}s–${o}s` })
+    }
     project.videoTracks.forEach((_, idx) => {
       all.push({ token: `@track:V${idx + 1}`, kind: 'track', detail: `${ex.magicMentionVideoTrack} V${idx + 1}` })
     })
     project.audioTracks.forEach((_, idx) => {
       all.push({ token: `@track:A${idx + 1}`, kind: 'track', detail: `${ex.magicMentionAudioTrack} A${idx + 1}` })
+    })
+    ;(project.folders || []).forEach((fld) => {
+      all.push({
+        token: `@folder:${fld.name.replace(/\s+/g, '_')}`,
+        kind: 'folder',
+        detail: `${wb.magicFolderMention} · ${fld.assetIDs?.length ?? 0}`
+      })
     })
     ;(project.markers || []).forEach((mk) => {
       all.push({
@@ -146,7 +196,8 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         detail: `${mk.time.toFixed(2)}s · ${ex.magicMentionMarker}`
       })
     })
-    const seenClip = new Set<string>()
+    // Disambiguate duplicate clip names with ·2 / ·3 suffixes
+    const clipCountMap = new Map<string, number>()
     project.clips.forEach((c) => {
       const name = c.assetID
         ? project.assets.find((a) => a.id === c.assetID)?.name || c.id.slice(0, 6)
@@ -154,19 +205,25 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           ? c.text.string || 'Title'
           : c.kind
       const clean = name.replace(/\s+/g, '_')
-      if (seenClip.has(clean)) return
-      seenClip.add(clean)
-      all.push({ token: `@clip:${clean}`, kind: 'clip', detail: `${c.start.toFixed(1)}s · ${c.duration.toFixed(1)}s` })
+      const cnt = (clipCountMap.get(clean) ?? 0) + 1
+      clipCountMap.set(clean, cnt)
+      const token = cnt > 1 ? `@clip:${clean}·${cnt}` : `@clip:${clean}`
+      all.push({ token, kind: 'clip', detail: `${c.start.toFixed(1)}s · ${c.duration.toFixed(1)}s` })
     })
-    project.assets.slice(0, 12).forEach((a) => {
-      all.push({ token: `@media:${a.name.replace(/\s+/g, '_')}`, kind: 'media', detail: `${a.kind} · ${a.duration.toFixed(1)}s` })
+    const mediaCountMap = new Map<string, number>()
+    project.assets.slice(0, 16).forEach((a) => {
+      const clean = a.name.replace(/\s+/g, '_')
+      const cnt = (mediaCountMap.get(clean) ?? 0) + 1
+      mediaCountMap.set(clean, cnt)
+      const token = cnt > 1 ? `@media:${clean}·${cnt}` : `@media:${clean}`
+      all.push({ token, kind: 'media', detail: `${a.kind} · ${a.duration.toFixed(1)}s` })
     })
 
-    if (!q) return all.slice(0, 8)
+    if (!q) return all.slice(0, 10)
     return all
       .filter((c) => c.token.toLowerCase().includes(q) || c.detail.toLowerCase().includes(q))
-      .slice(0, 8)
-  }, [ex, mentionState, project, playheadRef, selectedClipId])
+      .slice(0, 10)
+  }, [ex, wb, mentionState, project, playheadRef, selectedClipId])
 
   const insertMention = useCallback(
     (cand: MentionCandidate) => {
@@ -174,7 +231,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       if (!mentionState) return
       const caret = el?.selectionStart ?? prompt.length
       const next = `${prompt.slice(0, mentionState.start)}${cand.token} ${prompt.slice(caret)}`
-      setPrompt(next)
+      updatePromptValue(next)
       setMentionState(null)
       setMentionIdx(0)
       const nextPos = mentionState.start + cand.token.length + 1
@@ -183,7 +240,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         el?.setSelectionRange(nextPos, nextPos)
       }, 0)
     },
-    [mentionState, prompt]
+    [mentionState, prompt, updatePromptValue]
   )
 
   const handleSaveConfig = useCallback(
@@ -272,6 +329,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
         }
         if (res.ok && res.appliedImmediately) {
+          updatePromptValue('')
           const summary = res.reply.split('\n')[0].slice(0, 120)
           onRecordHistory({
             id: crypto.randomUUID(),
@@ -380,7 +438,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             summary: summaryText
           })
           setResult(null)
-          setPrompt('')
+          updatePromptValue('')
           onClose()
           onStartShowPlan?.(plan)
           return
@@ -399,7 +457,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         summary: summaryText
       })
       setResult(null)
-      setPrompt('')
+      updatePromptValue('')
       onClose()
       onMagicStageChange?.({ state: 'done', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
       onMagicNote?.({
@@ -497,74 +555,109 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         </div>
       </div>
 
-      <div className="magic-input-wrap">
-        <input
-          ref={inputRef}
-          className="magic-input"
-          type="text"
-          value={prompt}
-          disabled={busy}
-          placeholder={ex.magicPlaceholder}
-          onCompositionStart={() => {
-            isComposingRef.current = true
-          }}
-          onCompositionEnd={(e) => {
-            isComposingRef.current = false
-            const caret = e.currentTarget.selectionStart ?? e.currentTarget.value.length
-            setMentionState(extractAtQuery(e.currentTarget.value, caret))
-          }}
-          onChange={(e) => {
-            const val = e.target.value
-            setPrompt(val)
-            if (!isComposingRef.current) {
-              const caret = e.target.selectionStart ?? val.length
-              setMentionState(extractAtQuery(val, caret))
-              setMentionIdx(0)
-            }
-          }}
-          onClick={(e) => {
-            const caret = e.currentTarget.selectionStart ?? prompt.length
-            setMentionState(extractAtQuery(prompt, caret))
-          }}
-          onKeyDown={(e) => {
-            // Strict CJK IME guard: never intercept composition confirm keys.
-            if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
-              return
-            }
-            if (mentionState && mentionCandidates.length > 0) {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault()
-                setMentionIdx((i) => (i + 1) % mentionCandidates.length)
+      <div className="magic-input-wrap magic-input-wrap-multi">
+        <div className="magic-textarea-col">
+          <textarea
+            ref={inputRef}
+            className="magic-input magic-textarea"
+            rows={2}
+            value={prompt}
+            disabled={busy}
+            placeholder={ex.magicPlaceholder}
+            onCompositionStart={() => {
+              isComposingRef.current = true
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false
+              const caret = e.currentTarget.selectionStart ?? e.currentTarget.value.length
+              setMentionState(extractAtQuery(e.currentTarget.value, caret))
+            }}
+            onChange={(e) => {
+              const val = e.target.value
+              updatePromptValue(val)
+              setHistoryNavIdx(-1)
+              if (!isComposingRef.current) {
+                const caret = e.target.selectionStart ?? val.length
+                setMentionState(extractAtQuery(val, caret))
+                setMentionIdx(0)
+              }
+            }}
+            onClick={(e) => {
+              const caret = e.currentTarget.selectionStart ?? prompt.length
+              setMentionState(extractAtQuery(prompt, caret))
+            }}
+            onKeyDown={(e) => {
+              // Strict CJK IME guard: never intercept composition confirm keys.
+              if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
                 return
               }
-              if (e.key === 'ArrowUp') {
-                e.preventDefault()
-                setMentionIdx((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length)
-                return
+              if (mentionState && mentionCandidates.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  setMentionIdx((i) => (i + 1) % mentionCandidates.length)
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  setMentionIdx((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length)
+                  return
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault()
+                  insertMention(mentionCandidates[mentionIdx] || mentionCandidates[0])
+                  return
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setMentionState(null)
+                  return
+                }
               }
-              if (e.key === 'Enter' || e.key === 'Tab') {
-                e.preventDefault()
-                insertMention(mentionCandidates[mentionIdx] || mentionCandidates[0])
-                return
+              // ArrowUp / ArrowDown history cycling when input is empty or navigating history
+              const historyList = (project.magicHistory || []).map((h) => h.prompt).filter(Boolean)
+              if (historyList.length > 0 && (prompt.trim() === '' || historyNavIdx >= 0)) {
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  const nextIdx = Math.min(historyList.length - 1, historyNavIdx + 1)
+                  setHistoryNavIdx(nextIdx)
+                  updatePromptValue(historyList[nextIdx])
+                  return
+                }
+                if (e.key === 'ArrowDown' && historyNavIdx >= 0) {
+                  e.preventDefault()
+                  const nextIdx = historyNavIdx - 1
+                  setHistoryNavIdx(nextIdx)
+                  updatePromptValue(nextIdx < 0 ? '' : historyList[nextIdx])
+                  return
+                }
               }
-              if (e.key === 'Escape') {
+              if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
-                setMentionState(null)
-                return
+                void runPromptText(prompt)
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                onClose()
               }
-            }
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              void runPromptText(prompt)
-            } else if (e.key === 'Escape') {
-              e.preventDefault()
-              onClose()
-            }
-          }}
-        />
+            }}
+          />
+          <div className="magic-input-footer">
+            {detectedMentionTokens.length > 0 ? (
+              <div className="magic-mention-pills">
+                {detectedMentionTokens.map((tok) => (
+                  <span key={tok} className="magic-mention-pill mono">
+                    {tok}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="magic-input-hint mono">{wb.magicShiftEnterHint}</span>
+            )}
+          </div>
+        </div>
         <button
           type="button"
           className="pill-btn prominent"
+          style={{ alignSelf: 'flex-start', marginTop: 2 }}
           disabled={busy || !prompt.trim()}
           onClick={() => void runPromptText(prompt)}
         >
@@ -599,7 +692,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             className="magic-chip"
             disabled={busy}
             onClick={() => {
-              setPrompt(q.prompt)
+              updatePromptValue(q.prompt)
               void runPromptText(q.prompt)
             }}
           >
@@ -772,7 +865,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
               key={h.id}
               type="button"
               className="magic-history-item"
-              onClick={() => setPrompt(h.prompt)}
+              onClick={() => updatePromptValue(h.prompt)}
               title={h.summary}
             >
               {h.prompt}

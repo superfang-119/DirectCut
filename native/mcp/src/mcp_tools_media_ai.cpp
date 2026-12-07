@@ -103,6 +103,33 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     if (name == "list_media") {
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& a : p.assets) arr.push_back(asset_to_mcp_json_locked(a, true, &p));
+
+        // Filter out overly generic scene tags appearing in >= 60% of tagged assets (when >= 3 tagged assets exist).
+        std::unordered_map<std::string, size_t> tag_docs;
+        size_t tagged_assets = 0;
+        for (const auto& item : arr) {
+            if (!item.is_object() || !item.contains("shows") || !item["shows"].is_array() || item["shows"].empty()) continue;
+            ++tagged_assets;
+            std::unordered_set<std::string> seen;
+            for (const auto& tv : item["shows"]) {
+                if (tv.is_string()) {
+                    const std::string t = tv.get<std::string>();
+                    if (seen.insert(t).second) ++tag_docs[t];
+                }
+            }
+        }
+        if (tagged_assets >= 3) {
+            for (auto& item : arr) {
+                if (!item.is_object() || !item.contains("shows") || !item["shows"].is_array() || item["shows"].empty()) continue;
+                nlohmann::json filtered = nlohmann::json::array();
+                for (const auto& tv : item["shows"]) {
+                    if (!tv.is_string()) continue;
+                    const std::string t = tv.get<std::string>();
+                    if (tag_docs[t] * 10 < tagged_assets * 6) filtered.push_back(t);
+                }
+                if (!filtered.empty()) item["shows"] = std::move(filtered);
+            }
+        }
         return json_content(arr);
     }
 
@@ -439,6 +466,9 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             {"has_faces", has_faces}
         };
         if (has_utility) out["looks_like_a_screenshot_or_document"] = true;
+        if (const auto pr = probe_media_file(src); pr.ok && !pr.creation_time.empty()) {
+            out["filmed"] = pr.creation_time;
+        }
         return json_content(out);
     }
 

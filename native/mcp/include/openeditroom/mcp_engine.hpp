@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -210,12 +211,21 @@ public:
         return "http://127.0.0.1:" + std::to_string(port_.load()) + "/mcp";
     }
 
+    /// Soft-disconnect control for `X-Editroom-From: claude-app` (returns JSON-RPC -32001 when disabled,
+    /// matching Editroom MCPServer.swift without interrupting other concurrent MCP clients).
+    void set_claude_app_enabled(bool enabled) { claude_app_enabled_.store(enabled, std::memory_order_release); }
+    bool claude_app_enabled() const { return claude_app_enabled_.load(std::memory_order_acquire); }
+
 private:
     McpEngine& engine_;
     std::atomic<bool> running_{false};
     std::atomic<uint16_t> port_{0};
+    std::atomic<bool> claude_app_enabled_{true};
     intptr_t listen_fd_ = -1;
     std::thread accept_thread_;
+    std::mutex workers_mu_;
+    std::condition_variable workers_cv_;
+    int active_workers_ = 0;
     std::mutex clients_mu_;
     std::unordered_map<std::string, std::string> session_clients_;
 

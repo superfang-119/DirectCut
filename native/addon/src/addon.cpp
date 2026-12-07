@@ -204,6 +204,7 @@ Napi::Object probe_result_to_js(Napi::Env env, const openeditroom::MediaProbeRes
     obj.Set("sourceColor", openeditroom::source_color_to_string(res.asset.source_color));
     obj.Set("videoCodec", res.video_codec);
     obj.Set("audioCodec", res.audio_codec);
+    if (!res.creation_time.empty()) obj.Set("creationTime", res.creation_time);
     return obj;
 }
 
@@ -612,10 +613,150 @@ private:
 Napi::Value RenderFrameAsync(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     const double time_sec = info.Length() >= 1 ? info[0].As<Napi::Number>().DoubleValue() : 0.0;
-    const uint32_t width  = info.Length() >= 2 ? info[1].As<Napi::Number>().Uint32Value() : 960;
-    const uint32_t height = info.Length() >= 3 ? info[2].As<Napi::Number>().Uint32Value() : 540;
+    const uint32_t width  = std::clamp<uint32_t>(info.Length() >= 2 ? info[1].As<Napi::Number>().Uint32Value() : 1280u, 2u, 3840u);
+    const uint32_t height = std::clamp<uint32_t>(info.Length() >= 3 ? info[2].As<Napi::Number>().Uint32Value() : 720u, 2u, 2160u);
 
     auto* worker = new RenderFrameWorker(env, time_sec, width, height);
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
+class RenderAssetFrameWorker : public Napi::AsyncWorker {
+public:
+    RenderAssetFrameWorker(Napi::Env env, std::string path, double time_sec, uint32_t width, uint32_t height)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          path_(std::move(path)),
+          time_sec_(time_sec),
+          width_(width),
+          height_(height) {}
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        try {
+            auto& st = state();
+            ok_ = openeditroom::render_asset_frame_rgba(path_, time_sec_, width_, height_, st.decoders, frame_);
+        } catch (...) {
+            ok_ = false;
+        }
+    }
+
+    void OnOK() override {
+        Napi::Env env = Env();
+        try {
+            if (!ok_ || frame_.rgba.empty() || frame_.width == 0 || frame_.height == 0) {
+                deferred_.Resolve(env.Null());
+                return;
+            }
+            Napi::Object obj = Napi::Object::New(env);
+            obj.Set("width", frame_.width);
+            obj.Set("height", frame_.height);
+            obj.Set("rgba", Napi::Buffer<uint8_t>::Copy(env, frame_.rgba.data(), frame_.rgba.size()));
+            deferred_.Resolve(obj);
+        } catch (const std::exception& ex) {
+            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
+        }
+    }
+
+    void OnError(const Napi::Error& e) override {
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    std::string path_;
+    double time_sec_ = 0.0;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    bool ok_ = false;
+    openeditroom::VideoFrameRGBA frame_;
+};
+
+Napi::Value RenderAssetFrameAsync(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        Napi::TypeError::New(env, "Expected (filePath, timeSec?, width?, height?)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    const double time_sec = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().DoubleValue() : 0.0;
+    const uint32_t width  = (info.Length() >= 3 && info[2].IsNumber()) ? std::clamp<uint32_t>(info[2].As<Napi::Number>().Uint32Value(), 0u, 3840u) : 640u;
+    const uint32_t height = (info.Length() >= 4 && info[3].IsNumber()) ? std::clamp<uint32_t>(info[3].As<Napi::Number>().Uint32Value(), 0u, 2160u) : 360u;
+    auto* worker = new RenderAssetFrameWorker(env, path, time_sec, width, height);
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
+class ExtractFilmstripWorker : public Napi::AsyncWorker {
+public:
+    ExtractFilmstripWorker(Napi::Env env, std::string path, std::vector<double> times, uint32_t max_edge)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          path_(std::move(path)),
+          times_(std::move(times)),
+          max_edge_(max_edge) {}
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        try {
+            jpegs_ = openeditroom::extract_filmstrip_jpegs(path_, times_, max_edge_, 6);
+        } catch (...) {
+            jpegs_.assign(times_.size(), {});
+        }
+    }
+
+    void OnOK() override {
+        Napi::Env env = Env();
+        try {
+            Napi::Array arr = Napi::Array::New(env, jpegs_.size());
+            for (size_t i = 0; i < jpegs_.size(); ++i) {
+                if (jpegs_[i].empty()) {
+                    arr.Set(static_cast<uint32_t>(i), env.Null());
+                } else {
+                    arr.Set(static_cast<uint32_t>(i), Napi::Buffer<uint8_t>::Copy(env, jpegs_[i].data(), jpegs_[i].size()));
+                }
+            }
+            deferred_.Resolve(arr);
+        } catch (const std::exception& ex) {
+            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
+        }
+    }
+
+    void OnError(const Napi::Error& e) override {
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    std::string path_;
+    std::vector<double> times_;
+    uint32_t max_edge_ = 160;
+    std::vector<std::vector<uint8_t>> jpegs_;
+};
+
+Napi::Value ExtractFilmstripAsync(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsArray()) {
+        Napi::TypeError::New(env, "Expected (filePath, timesSec[], maxEdge?)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    const auto arr = info[1].As<Napi::Array>();
+    const uint32_t n = std::min<uint32_t>(arr.Length(), 120u);
+    std::vector<double> times;
+    times.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto v = arr.Get(i);
+        times.push_back(v.IsNumber() ? std::max(0.0, v.As<Napi::Number>().DoubleValue()) : 0.0);
+    }
+    const uint32_t max_edge = (info.Length() >= 3 && info[2].IsNumber())
+        ? std::clamp<uint32_t>(info[2].As<Napi::Number>().Uint32Value(), 32u, 640u)
+        : 160u;
+    auto* worker = new ExtractFilmstripWorker(env, path, std::move(times), max_edge);
     auto promise = worker->Promise();
     worker->Queue();
     return promise;
@@ -676,6 +817,10 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
     obj.Set("peakR", snap.peak_r);
     obj.Set("rmsL", snap.rms_l);
     obj.Set("rmsR", snap.rms_r);
+    obj.Set("dbL", snap.db_l);
+    obj.Set("dbR", snap.db_r);
+    obj.Set("peakHoldDbL", snap.peak_hold_db_l);
+    obj.Set("peakHoldDbR", snap.peak_hold_db_r);
     obj.Set("clipped", snap.clipped);
     return obj;
 }
@@ -2114,6 +2259,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("setProjectJson", Napi::Function::New(env, SetProjectJson));
     exports.Set("renderFrame", Napi::Function::New(env, RenderFrame));
     exports.Set("renderFrameAsync", Napi::Function::New(env, RenderFrameAsync));
+    exports.Set("renderAssetFrameAsync", Napi::Function::New(env, RenderAssetFrameAsync));
+    exports.Set("extractFilmstripAsync", Napi::Function::New(env, ExtractFilmstripAsync));
     exports.Set("renderThumbnail", Napi::Function::New(env, RenderThumbnail));
     exports.Set("audioControl", Napi::Function::New(env, AudioControl));
     exports.Set("exportProject", Napi::Function::New(env, ExportProjectNative));

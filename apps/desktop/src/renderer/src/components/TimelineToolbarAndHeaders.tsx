@@ -1,13 +1,23 @@
-import React from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import type { Clip, Project, Track } from '../types/project'
 import { BladeIcon, SelectIcon } from './Icons'
+
+export const CAPTION_ROW_H = 30
 
 export interface OrderedTrackLabel {
   track: Track
   label: string
   index: number
+}
+
+function fmtShortSec(sec: number): string {
+  const s = Math.max(0, sec)
+  const m = Math.floor(s / 60)
+  const r = s - m * 60
+  return m > 0 ? `${m}:${r.toFixed(1).padStart(4, '0')}` : `${r.toFixed(1)}s`
 }
 
 interface TimelineToolbarProps {
@@ -19,6 +29,10 @@ interface TimelineToolbarProps {
   stripMode: boolean
   snapOn: boolean
   stickyOn: boolean
+  skimOn: boolean
+  inPoint?: number
+  outPoint?: number
+  totalDuration: number
   onSelectTool: (t: 'select' | 'blade') => void
   onSplit: () => void
   onDelete: () => void
@@ -34,6 +48,9 @@ interface TimelineToolbarProps {
   onToggleStrip: () => void
   onToggleSnap: () => void
   onToggleSticky: () => void
+  onToggleSkim: () => void
+  onSeekTo?: (sec: number) => void
+  onClearInOut?: () => void
 }
 
 export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
@@ -45,6 +62,10 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   stripMode,
   snapOn,
   stickyOn,
+  skimOn,
+  inPoint,
+  outPoint,
+  totalDuration,
   onSelectTool,
   onSplit,
   onDelete,
@@ -59,10 +80,19 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   onZoomFit,
   onToggleStrip,
   onToggleSnap,
-  onToggleSticky
+  onToggleSticky,
+  onToggleSkim,
+  onSeekTo,
+  onClearInOut
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
+
+  const hasRange = inPoint !== undefined || outPoint !== undefined
+  const rangeIn = inPoint ?? 0
+  const rangeOut = outPoint ?? totalDuration
+  const rangeDur = Math.max(0, rangeOut - rangeIn)
 
   return (
     <div className="timeline-toolbar">
@@ -112,6 +142,35 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
         >
           {silenceCutBusy ? tr.cutting : tr.cutSilences}
         </button>
+
+        {hasRange && (
+          <div className="range-readout mono" title="In / Out Range">
+            <button
+              type="button"
+              className="range-readout-btn"
+              onClick={() => onSeekTo?.(rangeIn)}
+            >
+              I {fmtShortSec(rangeIn)}
+            </button>
+            <span style={{ opacity: 0.45 }}>–</span>
+            <button
+              type="button"
+              className="range-readout-btn"
+              onClick={() => onSeekTo?.(rangeOut)}
+            >
+              O {fmtShortSec(rangeOut)}
+            </button>
+            <span className="range-readout-dur">({fmtShortSec(rangeDur)})</span>
+            <button
+              type="button"
+              className="range-readout-clear"
+              onClick={() => onClearInOut?.()}
+              title="Clear In / Out (X)"
+            >
+              ×
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="tool-group">
@@ -153,6 +212,9 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
           </button>
         </div>
         <span className="tool-sep" />
+        <button className={`tool-btn ${skimOn ? 'active' : ''}`} onClick={onToggleSkim} title={`${wb.scSkim} (K)`}>
+          {wb.skimToggle}
+        </button>
         <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={onToggleStrip}>{tr.strip}</button>
         <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={onToggleSnap} title={`${tr.snap} (S)`}>{tr.snap}</button>
         <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={onToggleSticky} title={`${tr.sticky} (R)`}>{tr.sticky}</button>
@@ -164,32 +226,136 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
 TimelineToolbar.displayName = 'TimelineToolbar'
 
 interface TrackHeadersProps {
+  language: AppLanguage
   orderedTrackLabels: OrderedTrackLabel[]
   clips: Clip[]
-  a1TrackId?: string
+  rowHeight: number
+  showCaptionRow: boolean
+  onOpenCaptionInspector?: () => void
+  onToggleCaptionHidden?: () => void
   onMutateProject: (fn: (prev: Project) => Project) => void
+  onLiveProject?: (fn: (prev: Project) => Project) => void
+  onCommitLive?: () => void
   onDeleteTrack: (track: Track) => void
 }
 
+const DUCK_DEPTHS = [-6, -12, -18, -24]
+
 export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
+  language,
   orderedTrackLabels,
   clips,
-  a1TrackId,
+  rowHeight,
+  showCaptionRow,
+  onOpenCaptionInspector,
+  onToggleCaptionHidden,
   onMutateProject,
+  onLiveProject,
+  onCommitLive,
   onDeleteTrack
 }) => {
+  const wb = getWaveBTranslations(language)
+  const [duckMenuTrackId, setDuckMenuTrackId] = useState<string | null>(null)
+  const duckMenuRef = useRef<HTMLDivElement>(null)
+
+  const audioTrackItems = orderedTrackLabels.filter((o) => o.track.kind === 'audio')
+
+  useEffect(() => {
+    if (!duckMenuTrackId) return
+    const onDown = (e: MouseEvent): void => {
+      if (duckMenuRef.current && !duckMenuRef.current.contains(e.target as Node)) {
+        setDuckMenuTrackId(null)
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [duckMenuTrackId])
+
+  const startDragTrackGain = (e: React.MouseEvent, track: Track): void => {
+    e.preventDefault()
+    const startY = e.clientY
+    const startDb = track.gainDB || 0
+    const onMove = (ev: MouseEvent): void => {
+      const nextDb = Math.max(-36, Math.min(12, Math.round((startDb + (startY - ev.clientY) * 0.25) * 2) / 2))
+      const updater = onLiveProject ?? onMutateProject
+      updater((prev) => ({
+        ...prev,
+        audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, gainDB: nextDb } : t))
+      }))
+    }
+    const onUp = (): void => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      onCommitLive?.()
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+
   return (
     <div className="track-headers">
+      {showCaptionRow && (
+        <div className="track-header-row caption-header-row" style={{ height: CAPTION_ROW_H }}>
+          <span className="mono" style={{ fontWeight: 700, color: 'var(--accent)', fontSize: 11 }}>
+            {wb.capTrackLabel}
+          </span>
+          <div className="track-controls">
+            <button
+              type="button"
+              className="track-btn"
+              onClick={() => onOpenCaptionInspector?.()}
+              title={wb.capEditTitle}
+            >
+              CC
+            </button>
+            <button
+              type="button"
+              className="track-btn"
+              onClick={() => onToggleCaptionHidden?.()}
+              title="Hide Captions"
+            >
+              Eye
+            </button>
+          </div>
+        </div>
+      )}
+
       {orderedTrackLabels.map(({ track, label, index }) => {
         const isEmpty = !clips.some((c) => c.trackID === track.id)
         const canDelete = index > 0 && (isEmpty || index >= 2)
         const isDucked = Boolean(track.duckUnder)
+        const duckTargetLabel = audioTrackItems.find((a) => a.track.id === track.duckUnder)?.label
+        const gainVal = Number.isFinite(track.gainDB) ? track.gainDB : 0
+        const otherAudioTracks = audioTrackItems.filter((a) => a.track.id !== track.id)
 
         return (
-          <div key={track.id} className={`track-header-row ${track.locked ? 'locked' : ''}`}>
-            <span className="mono" style={{ fontWeight: 600, color: track.locked ? 'var(--accent)' : 'var(--text-dim)', fontSize: 11 }}>
-              {label}
-            </span>
+          <div
+            key={track.id}
+            className={`track-header-row ${track.locked ? 'locked' : ''}`}
+            style={{ height: rowHeight }}
+          >
+            <div className="track-header-top">
+              <span className="mono" style={{ fontWeight: 600, color: track.locked ? 'var(--accent)' : 'var(--text-dim)', fontSize: 11 }}>
+                {label}
+              </span>
+              {track.kind === 'audio' && (
+                <button
+                  type="button"
+                  className={`track-gain-pill mono ${Math.abs(gainVal) > 0.05 ? 'modified' : ''}`}
+                  onMouseDown={(e) => startDragTrackGain(e, track)}
+                  onDoubleClick={() =>
+                    onMutateProject((prev) => ({
+                      ...prev,
+                      audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, gainDB: 0 } : t))
+                    }))
+                  }
+                  title={wb.gainLineHint}
+                >
+                  {gainVal > 0 ? `+${gainVal.toFixed(0)}` : gainVal.toFixed(0)}dB
+                </button>
+              )}
+            </div>
+
             <div className="track-controls">
               {track.kind === 'audio' ? (
                 <>
@@ -219,24 +385,86 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
                   >
                     S
                   </button>
-                  {index > 0 && a1TrackId && (
-                    <button
-                      type="button"
-                      className={`track-btn ${isDucked ? 'duck-on' : ''}`}
-                      onClick={() =>
-                        onMutateProject((prev) => ({
-                          ...prev,
-                          audioTracks: prev.audioTracks.map((t) =>
-                            t.id === track.id
-                              ? { ...t, duckUnder: t.duckUnder ? undefined : a1TrackId, duckDB: t.duckDB || -12 }
-                              : t
-                          )
-                        }))
-                      }
-                      title={isDucked ? `Duck (${track.duckDB}dB)` : 'Auto-duck under A1'}
-                    >
-                      Duck
-                    </button>
+                  {otherAudioTracks.length > 0 && (
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        className={`track-btn ${isDucked ? 'duck-on' : ''}`}
+                        onClick={() => setDuckMenuTrackId((cur) => (cur === track.id ? null : track.id))}
+                        title={
+                          isDucked
+                            ? `${wb.duckUnderLabel}: ${duckTargetLabel ?? 'A1'} (${track.duckDB} dB)`
+                            : wb.duckUnderLabel
+                        }
+                      >
+                        {isDucked ? `${duckTargetLabel ?? 'D'}` : 'Dk'}
+                      </button>
+                      {duckMenuTrackId === track.id && (
+                        <div ref={duckMenuRef} className="track-duck-popover">
+                          <div className="track-duck-title">{wb.duckUnderLabel}</div>
+                          <button
+                            type="button"
+                            className={`insp-sec-menu-item ${!track.duckUnder ? 'active' : ''}`}
+                            onClick={() => {
+                              onMutateProject((prev) => ({
+                                ...prev,
+                                audioTracks: prev.audioTracks.map((t) =>
+                                  t.id === track.id ? { ...t, duckUnder: undefined } : t
+                                )
+                              }))
+                              setDuckMenuTrackId(null)
+                            }}
+                          >
+                            {wb.duckNone}
+                          </button>
+                          {otherAudioTracks.map((other) => (
+                            <button
+                              key={other.track.id}
+                              type="button"
+                              className={`insp-sec-menu-item ${track.duckUnder === other.track.id ? 'active' : ''}`}
+                              onClick={() => {
+                                onMutateProject((prev) => ({
+                                  ...prev,
+                                  audioTracks: prev.audioTracks.map((t) =>
+                                    t.id === track.id
+                                      ? { ...t, duckUnder: other.track.id, duckDB: t.duckDB || -12 }
+                                      : t
+                                  )
+                                }))
+                                setDuckMenuTrackId(null)
+                              }}
+                            >
+                              {other.label}
+                            </button>
+                          ))}
+                          {isDucked && (
+                            <>
+                              <div className="track-duck-title" style={{ marginTop: 4 }}>{wb.duckDepthLabel}</div>
+                              <div className="track-duck-depths">
+                                {DUCK_DEPTHS.map((d) => (
+                                  <button
+                                    key={d}
+                                    type="button"
+                                    className={`tool-btn mono ${(track.duckDB || -12) === d ? 'active' : ''}`}
+                                    style={{ height: 19, fontSize: 10, padding: '0 5px' }}
+                                    onClick={() => {
+                                      onMutateProject((prev) => ({
+                                        ...prev,
+                                        audioTracks: prev.audioTracks.map((t) =>
+                                          t.id === track.id ? { ...t, duckDB: d } : t
+                                        )
+                                      }))
+                                    }}
+                                  >
+                                    {d}
+                                  </button>
+                                ))}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </>
               ) : (

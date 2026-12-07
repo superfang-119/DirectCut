@@ -403,7 +403,9 @@ nlohmann::json clip_to_json(const Clip& c) {
     if (c.drop_shadow.has_value()) {
         j["dropShadow"] = {
             {"on", c.drop_shadow->on}, {"color", rgba_to_json(c.drop_shadow->color)},
-            {"opacity", c.drop_shadow->opacity}, {"blur", c.drop_shadow->blur}, {"distance", c.drop_shadow->distance}
+            {"opacity", c.drop_shadow->opacity}, {"blur", c.drop_shadow->blur},
+            {"offsetX", c.drop_shadow->offset_x}, {"offsetY", c.drop_shadow->offset_y},
+            {"distance", std::hypot(c.drop_shadow->offset_x, c.drop_shadow->offset_y)}
         };
     }
     if (c.green_screen.has_value()) {
@@ -532,11 +534,20 @@ Clip clip_from_json(const nlohmann::json& j) {
     }
     if (j.contains("dropShadow") && j["dropShadow"].is_object()) {
         const auto& ds = j["dropShadow"];
-        c.drop_shadow = DropShadow{
-            ds.value("on", true),
-            rgba_from_json(ds.value("color", nlohmann::json::object()), RGBA::black()),
-            ds.value("opacity", 0.6), ds.value("blur", 14.0), ds.value("distance", 5.0)
-        };
+        DropShadow d;
+        d.on = ds.value("on", true);
+        d.color = rgba_from_json(ds.value("color", nlohmann::json::object()), RGBA::black());
+        d.opacity = ds.value("opacity", 0.6);
+        d.blur = ds.value("blur", 14.0);
+        d.distance = ds.value("distance", 5.0);
+        if (ds.contains("offsetX") && ds["offsetX"].is_number()) d.offset_x = ds["offsetX"].get<double>();
+        else if (ds.contains("offset_x") && ds["offset_x"].is_number()) d.offset_x = ds["offset_x"].get<double>();
+        else d.offset_x = 0.0;
+        if (ds.contains("offsetY") && ds["offsetY"].is_number()) d.offset_y = ds["offsetY"].get<double>();
+        else if (ds.contains("offset_y") && ds["offset_y"].is_number()) d.offset_y = ds["offset_y"].get<double>();
+        else d.offset_y = d.distance;
+        d.distance = std::hypot(d.offset_x, d.offset_y);
+        c.drop_shadow = d;
     }
     if (j.contains("greenScreen") && j["greenScreen"].is_object()) {
         const auto& gs = j["greenScreen"];
@@ -709,6 +720,10 @@ nlohmann::json to_json_doc(const SavedDocument& doc) {
     if (doc.project.captions.has_value()) {
         const auto& cap = *doc.project.captions;
         nlohmann::json st = {{"size", cap.style.size}, {"y", cap.style.y}, {"highlight", cap.style.highlight}};
+        if (cap.style.text_color.has_value())      st["textColor"] = rgba_to_json(*cap.style.text_color);
+        if (cap.style.highlight_color.has_value()) st["highlightColor"] = rgba_to_json(*cap.style.highlight_color);
+        if (cap.style.outline.has_value())         st["outline"] = *cap.style.outline;
+        if (cap.style.outline_color.has_value())   st["outlineColor"] = rgba_to_json(*cap.style.outline_color);
         merge_extra(st, cap.style.extra_fields);
         nlohmann::json cj = {{"hidden", cap.hidden}, {"style", st}};
         if (!cap.overrides.empty()) {
@@ -798,7 +813,19 @@ SavedDocument from_json_doc(const nlohmann::json& root) {
             cap.style.size = st.value("size", 64.0);
             cap.style.y = st.value("y", 0.78);
             cap.style.highlight = st.value("highlight", true);
-            cap.style.extra_fields = extract_unknown(st, {"size", "y", "highlight"});
+            if (st.contains("textColor") && st["textColor"].is_object()) {
+                cap.style.text_color = rgba_from_json(st["textColor"], RGBA::white());
+            }
+            if (st.contains("highlightColor") && st["highlightColor"].is_object()) {
+                cap.style.highlight_color = rgba_from_json(st["highlightColor"], RGBA{1.0, 0.86, 0.18, 1.0});
+            }
+            if (st.contains("outline") && st["outline"].is_number()) {
+                cap.style.outline = std::clamp(st["outline"].get<double>(), 0.0, 40.0);
+            }
+            if (st.contains("outlineColor") && st["outlineColor"].is_object()) {
+                cap.style.outline_color = rgba_from_json(st["outlineColor"], RGBA::black());
+            }
+            cap.style.extra_fields = extract_unknown(st, {"size", "y", "highlight", "textColor", "highlightColor", "outline", "outlineColor"});
         }
         if (cj.contains("overrides") && cj["overrides"].is_array()) {
             for (const auto& ov : cj["overrides"]) {

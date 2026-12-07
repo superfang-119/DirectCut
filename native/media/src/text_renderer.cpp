@@ -1,7 +1,9 @@
 #include "openeditroom/text_renderer.hpp"
+#include "openeditroom/room_io.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -313,7 +315,13 @@ std::vector<std::wstring> wrap_paragraphs(
     return result;
 }
 
-std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out_w, uint32_t out_h) {
+std::vector<uint8_t> rasterize_text_gdiplus(
+    const TextStyle& style,
+    uint32_t out_w,
+    uint32_t out_h,
+    int highlight_word_idx = -1,
+    const RGBA* highlight_color = nullptr
+) {
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
 
@@ -419,7 +427,12 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
     Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
     sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
 
+    const bool use_karaoke = (highlight_word_idx >= 0 && highlight_color != nullptr);
     Gdiplus::GraphicsPath path(Gdiplus::FillModeWinding);
+    Gdiplus::GraphicsPath norm_path(Gdiplus::FillModeWinding);
+    Gdiplus::GraphicsPath hl_path(Gdiplus::FillModeWinding);
+    int global_tok_idx = 0;
+
     for (size_t i = 0; i < lines.size(); ++i) {
         if (lines[i].empty()) continue;
         Gdiplus::GraphicsPath line_path(Gdiplus::FillModeWinding);
@@ -429,10 +442,38 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
         const float ly = top_y + (static_cast<float>(i) + 0.5f) * line_height;
         const float dx = cx - (lrc.X + lrc.Width * 0.5f);
         const float dy = ly - (lrc.Y + lrc.Height * 0.5f);
-        Gdiplus::Matrix lm;
-        lm.Translate(dx, dy);
-        line_path.Transform(&lm);
-        path.AddPath(&line_path, FALSE);
+
+        if (!use_karaoke) {
+            Gdiplus::Matrix lm;
+            lm.Translate(dx, dy);
+            line_path.Transform(&lm);
+            path.AddPath(&line_path, FALSE);
+        } else {
+            const auto line_tokens = tokenize_wide_line(lines[i]);
+            std::wstring prefix;
+            for (const auto& tok : line_tokens) {
+                std::wstring with_space = prefix;
+                if (!with_space.empty() && tok.space_before) with_space.push_back(L' ');
+                const std::wstring prefix_and_tok = with_space + tok.text;
+                const float tok_w = measure_line_width(tok.text, family.get(), font_style, em_size);
+                const float end_w = measure_line_width(prefix_and_tok, family.get(), font_style, em_size);
+                const float x_off = with_space.empty() ? 0.0f : std::max(0.0f, end_w - tok_w);
+
+                Gdiplus::GraphicsPath tpath(Gdiplus::FillModeWinding);
+                tpath.AddString(tok.text.c_str(), static_cast<INT>(tok.text.size()), family.get(), font_style, em_size, Gdiplus::PointF(x_off, 0.0f), &sf);
+                Gdiplus::Matrix lm;
+                lm.Translate(dx, dy);
+                tpath.Transform(&lm);
+                path.AddPath(&tpath, FALSE);
+                if (global_tok_idx == highlight_word_idx) {
+                    hl_path.AddPath(&tpath, FALSE);
+                } else {
+                    norm_path.AddPath(&tpath, FALSE);
+                }
+                prefix = prefix_and_tok;
+                ++global_tok_idx;
+            }
+        }
     }
 
     // Hard safety-box guarantee: account for outline stroke + drop shadow halo so no pixel is clipped at canvas edges.
@@ -466,6 +507,10 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
             sm.Scale(s, s);
             sm.Translate(-bcx, -bcy);
             path.Transform(&sm);
+            if (use_karaoke) {
+                norm_path.Transform(&sm);
+                hl_path.Transform(&sm);
+            }
             path.GetBounds(&bounds);
         }
         const float eff_left = bounds.X - outline_half - sh_left;
@@ -482,6 +527,10 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
             Gdiplus::Matrix tm;
             tm.Translate(shift_x, shift_y);
             path.Transform(&tm);
+            if (use_karaoke) {
+                norm_path.Transform(&tm);
+                hl_path.Transform(&tm);
+            }
         }
     }
 
@@ -521,9 +570,18 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
         g.DrawPath(&pen, &path);
     }
 
-    // 3. Main crisp fill
+    // 3. Main crisp fill (splits active karaoke word into highlight_color when enabled)
     Gdiplus::SolidBrush brush(Gdiplus::Color(to_u8(style.color.a), to_u8(style.color.r), to_u8(style.color.g), to_u8(style.color.b)));
-    g.FillPath(&brush, &path);
+    if (use_karaoke) {
+        g.FillPath(&brush, &norm_path);
+        Gdiplus::SolidBrush hl_brush(Gdiplus::Color(
+            to_u8(highlight_color->a), to_u8(highlight_color->r),
+            to_u8(highlight_color->g), to_u8(highlight_color->b)
+        ));
+        g.FillPath(&hl_brush, &hl_path);
+    } else {
+        g.FillPath(&brush, &path);
+    }
 
     // 4. Lock bits and convert PARGB (BGRA premultiplied) -> Straight RGBA8 for WGSL compositor
     Gdiplus::BitmapData bd{};
@@ -566,7 +624,15 @@ std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out
 #else
 
 // Portable minimal fallback for non-Windows headless builds (respects 88% safe width).
-std::vector<uint8_t> rasterize_text_gdiplus(const TextStyle& style, uint32_t out_w, uint32_t out_h) {
+std::vector<uint8_t> rasterize_text_gdiplus(
+    const TextStyle& style,
+    uint32_t out_w,
+    uint32_t out_h,
+    int highlight_word_idx = -1,
+    const RGBA* highlight_color = nullptr
+) {
+    (void)highlight_word_idx;
+    (void)highlight_color;
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
     const int margin_x = std::max(2, static_cast<int>(std::lround(out_w * 0.06)));
@@ -602,14 +668,102 @@ struct SrtCue {
     std::string text;
 };
 
-double parse_srt_ts(const std::string& s) {
-    int h = 0, m = 0, sec = 0, ms = 0;
-    char sep1 = 0, sep2 = 0, sep3 = 0;
-    std::istringstream iss(s);
-    if (iss >> h >> sep1 >> m >> sep2 >> sec >> sep3 >> ms) {
-        return h * 3600.0 + m * 60.0 + sec + ms / 1000.0;
+struct CachedTranscriptWord {
+    double start = 0.0;
+    double end = 0.0;
+    std::string text;
+};
+
+std::string media_cache_root_local() {
+#ifdef _WIN32
+    auto get_env_str = [](const char* name) -> std::string {
+        char* val = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&val, &len, name) == 0 && val) {
+            std::string s(val);
+            free(val);
+            return s;
+        }
+        return "";
+    };
+    if (std::string env_dir = get_env_str("OPENEDITROOM_CACHE_DIR"); !env_dir.empty()) return env_dir;
+    if (std::string local = get_env_str("LOCALAPPDATA"); !local.empty()) {
+        return (std::filesystem::path(local) / "OpenEditroom").generic_string();
     }
-    return -1.0;
+#else
+    if (const char* env_dir = std::getenv("OPENEDITROOM_CACHE_DIR"); env_dir && *env_dir) return env_dir;
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return (std::filesystem::path(home) / ".cache" / "OpenEditroom").generic_string();
+    }
+#endif
+    return (std::filesystem::temp_directory_path() / "OpenEditroomCache").generic_string();
+}
+
+std::string media_fnv1a_key_local(const std::string& file_path) {
+    std::error_code ec;
+    const std::filesystem::path p = utf8_to_path(file_path);
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    if (std::filesystem::exists(p, ec)) {
+        size = std::filesystem::file_size(p, ec);
+        mtime = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+    }
+    const std::string stamp = file_path + "|" + std::to_string(size) + "|" + std::to_string(mtime);
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (unsigned char b : stamp) {
+        hash = (hash ^ b) * 0x100000001b3ULL;
+    }
+    std::ostringstream oss;
+    oss << std::hex << hash;
+    return oss.str();
+}
+
+std::vector<CachedTranscriptWord> load_cached_transcript_words(const std::string& media_path) {
+    struct Entry {
+        int64_t json_mtime = -1;
+        std::vector<CachedTranscriptWord> words;
+    };
+    static std::mutex mu;
+    static std::unordered_map<std::string, Entry> cache;
+
+    std::error_code ec;
+    const std::filesystem::path json_path =
+        utf8_to_path(media_cache_root_local()) / "Transcripts" / (media_fnv1a_key_local(media_path) + ".json");
+    if (!std::filesystem::exists(json_path, ec)) return {};
+    const int64_t mtime = std::filesystem::last_write_time(json_path, ec).time_since_epoch().count();
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = cache.find(media_path);
+        if (it != cache.end() && it->second.json_mtime == mtime) {
+            return it->second.words;
+        }
+    }
+
+    std::vector<CachedTranscriptWord> words;
+    try {
+        std::ifstream ifs(json_path, std::ios::binary);
+        if (ifs) {
+            const auto j = nlohmann::json::parse(ifs);
+            if (j.contains("words") && j["words"].is_array()) {
+                words.reserve(j["words"].size());
+                for (const auto& wj : j["words"]) {
+                    if (!wj.is_object()) continue;
+                    const std::string txt = wj.value("text", "");
+                    if (txt.empty()) continue;
+                    const double st = wj.value("start", 0.0);
+                    const double en = std::max(st + 0.04, wj.value("end", st + 0.25));
+                    words.push_back({st, en, txt});
+                }
+            }
+        }
+    } catch (...) {}
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        cache[media_path] = {mtime, words};
+    }
+    return words;
 }
 
 std::vector<SrtCue> load_sidecar_srt_cached(const std::string& media_path) {
@@ -620,32 +774,81 @@ std::vector<SrtCue> load_sidecar_srt_cached(const std::string& media_path) {
     if (it != cache.end()) return it->second;
 
     std::vector<SrtCue> cues;
-    std::filesystem::path mp(std::u8string_view(reinterpret_cast<const char8_t*>(media_path.data()), media_path.size()));
-    std::filesystem::path srt_path = mp;
-    srt_path.replace_extension(".srt");
+    const std::filesystem::path mp = utf8_to_path(media_path);
     std::error_code ec;
-    if (std::filesystem::exists(srt_path, ec)) {
-        std::ifstream ifs(srt_path);
-        std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            const size_t arrow = line.find("-->");
-            if (arrow == std::string::npos) continue;
-            const double st = parse_srt_ts(line.substr(0, arrow));
-            const double en = parse_srt_ts(line.substr(arrow + 3));
-            if (st < 0.0 || en <= st) continue;
-            std::string body;
-            while (std::getline(ifs, line)) {
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (line.empty()) break;
-                if (!body.empty()) body += "\n";
-                body += line;
-            }
-            if (!body.empty()) cues.push_back({st, en, body});
+    for (const char* ext : {".srt", ".vtt"}) {
+        std::filesystem::path sub_path = mp;
+        sub_path.replace_extension(ext);
+        if (!std::filesystem::exists(sub_path, ec)) continue;
+        std::ifstream ifs(sub_path, std::ios::binary);
+        if (!ifs) continue;
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const auto parsed = parse_subtitle_text(oss.str());
+        for (const auto& sc : parsed) {
+            cues.push_back({sc.start, sc.end, sc.text});
         }
+        if (!cues.empty()) break;
     }
     cache[media_path] = cues;
     return cues;
+}
+
+// Splits UTF-8 cue text into display tokens aligned with tokenize_wide_line() for uniform karaoke interpolation.
+std::vector<std::string> split_utf8_display_tokens(const std::string& text) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    const size_t n = text.size();
+    auto is_space = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (i < n) {
+        while (i < n && is_space(static_cast<unsigned char>(text[i]))) ++i;
+        if (i >= n) break;
+        const unsigned char b = static_cast<unsigned char>(text[i]);
+        if (b >= 0xE2) {
+            // Decode 3-byte or 4-byte UTF-8 CJK/symbol codepoint as its own karaoke token.
+            size_t len = (b >= 0xF0) ? 4 : 3;
+            if (i + len > n) len = n - i;
+            out.push_back(text.substr(i, len));
+            i += len;
+        } else {
+            const size_t st = i;
+            while (i < n && !is_space(static_cast<unsigned char>(text[i])) && static_cast<unsigned char>(text[i]) < 0xE2) {
+                ++i;
+            }
+            out.push_back(text.substr(st, i - st));
+        }
+    }
+    return out;
+}
+
+ResolvedCaptionCue make_interpolated_cue(
+    const std::string& text,
+    double cue_start,
+    double cue_end,
+    double time_sec
+) {
+    ResolvedCaptionCue cue;
+    cue.start = cue_start;
+    cue.end = cue_end;
+    cue.text = text;
+    const auto toks = split_utf8_display_tokens(text);
+    if (toks.empty()) return cue;
+    const double span = std::max(0.05, cue_end - cue_start);
+    const double step = span / static_cast<double>(toks.size());
+    cue.words.reserve(toks.size());
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const double ws = cue_start + step * static_cast<double>(i);
+        const double we = cue_start + step * static_cast<double>(i + 1);
+        cue.words.push_back({ws, we, toks[i]});
+        if (time_sec >= ws && time_sec < we) {
+            cue.active_word_index = static_cast<int>(i);
+        }
+    }
+    if (cue.active_word_index < 0 && time_sec >= cue_start && time_sec <= cue_end) {
+        const double frac = std::clamp((time_sec - cue_start) / span, 0.0, 0.9999);
+        cue.active_word_index = std::min<int>(static_cast<int>(toks.size()) - 1, static_cast<int>(frac * toks.size()));
+    }
+    return cue;
 }
 
 } // namespace
@@ -693,8 +896,8 @@ std::string apply_caption_fixes_text(const Project& project, std::string text) {
     return text;
 }
 
-std::string resolve_caption_text_at(const Project& project, double time_sec) {
-    if (!project.captions.has_value() || project.captions->hidden) return "";
+ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_sec) {
+    if (!project.captions.has_value() || project.captions->hidden) return {};
     const auto& cap = *project.captions;
 
     // 1. Check explicit CaptionOverride entries (exact match within [ov.time, ov.time + 3.0s] or next override).
@@ -706,12 +909,14 @@ std::string resolve_caption_text_at(const Project& project, double time_sec) {
             const double st = sorted[i]->time;
             const double en = (i + 1 < sorted.size()) ? std::min(st + 3.0, sorted[i + 1]->time) : (st + 3.0);
             if (time_sec >= st && time_sec < en) {
-                return apply_caption_fixes_text(project, sorted[i]->text);
+                const std::string fixed = apply_caption_fixes_text(project, sorted[i]->text);
+                return make_interpolated_cue(fixed, st, en, time_sec);
             }
         }
     }
 
-    // 2. Fall back to sidecar .srt of active clips at time_sec (prefer clips marked captioned, else any active media clip).
+    // 2. Dynamic clip-bound captions: follow active media clips across move, trim, sourceStart, speed & reverse.
+    //    Pass 0 prefers explicitly captioned clips; pass 1 falls back to any active media clip with transcript/sidecar.
     for (int pass = 0; pass < 2; ++pass) {
         for (const auto& c : project.clips) {
             if (!c.asset_id.has_value() || !clip_uses_source(c.kind)) continue;
@@ -719,15 +924,141 @@ std::string resolve_caption_text_at(const Project& project, double time_sec) {
             if (time_sec < c.start || time_sec >= c.end()) continue;
             const auto* asset = project.find_asset(*c.asset_id);
             if (!asset) continue;
+
+            double src_t = c.source_time_at(time_sec);
+            if (c.is_reversed() && asset->duration > 0.0) {
+                src_t = std::clamp(asset->duration - src_t, 0.0, asset->duration);
+            }
+            const double sp = std::max(0.05, c.speed);
+
+            // 2a. Cached word-level transcript JSON (true per-word karaoke timestamps)
+            const auto twords = load_cached_transcript_words(asset->path);
+            if (!twords.empty()) {
+                // Group transcript words into compact phrase windows (<= 7 words, split on >0.65s pause or sentence punctuation).
+                std::vector<std::pair<size_t, size_t>> phrases;
+                size_t ps = 0;
+                for (size_t i = 0; i < twords.size(); ++i) {
+                    const bool gap_break = (i + 1 < twords.size()) && ((twords[i + 1].start - twords[i].end) > 0.65);
+                    const char last_ch = twords[i].text.empty() ? '\0' : twords[i].text.back();
+                    const bool punct_break = (last_ch == '.' || last_ch == '!' || last_ch == '?');
+                    const bool len_break = (i - ps + 1 >= 7);
+                    if (gap_break || punct_break || len_break || i + 1 == twords.size()) {
+                        phrases.push_back({ps, i + 1});
+                        ps = i + 1;
+                    }
+                }
+                for (const auto& [b, e] : phrases) {
+                    const double win_src_start = twords[b].start;
+                    const double win_src_end = twords[e - 1].end;
+                    if (src_t >= win_src_start - 0.02 && src_t < win_src_end + 0.12) {
+                        const double tl_s = c.start + (win_src_start - c.source_start) / sp;
+                        const double tl_e = c.start + (win_src_end - c.source_start) / sp;
+
+                        // Check original Editroom per-asset captionFixes override first
+                        if (project.asset_caption_fixes.has_value()) {
+                            auto fit = project.asset_caption_fixes->find(asset->id);
+                            if (fit != project.asset_caption_fixes->end()) {
+                                for (const auto& afx : fit->second) {
+                                    if (std::abs(afx.start - win_src_start) < 0.25 && !afx.text.empty()) {
+                                        return make_interpolated_cue(apply_caption_fixes_text(project, afx.text), tl_s, tl_e, time_sec);
+                                    }
+                                }
+                            }
+                        }
+
+                        ResolvedCaptionCue cue;
+                        cue.start = tl_s;
+                        cue.end = tl_e;
+                        int active_idx = -1;
+                        std::string joined;
+                        for (size_t wi = b; wi < e; ++wi) {
+                            const std::string wtxt = apply_caption_fixes_text(project, twords[wi].text);
+                            if (!joined.empty()) joined.push_back(' ');
+                            joined += wtxt;
+                            const double w_tl_s = c.start + (twords[wi].start - c.source_start) / sp;
+                            const double w_tl_e = c.start + (twords[wi].end - c.source_start) / sp;
+                            cue.words.push_back({w_tl_s, w_tl_e, wtxt});
+                            if (src_t >= twords[wi].start - 0.02 && src_t <= twords[wi].end + 0.04) {
+                                active_idx = static_cast<int>(wi - b);
+                            } else if (src_t >= twords[wi].start) {
+                                active_idx = static_cast<int>(wi - b);
+                            }
+                        }
+                        cue.text = apply_caption_fixes_text(project, joined);
+                        cue.active_word_index = (active_idx >= 0) ? active_idx : 0;
+                        return cue;
+                    }
+                }
+            }
+
+            // 2b. Sidecar .srt / .vtt fallback bound dynamically to clip source_time_at()
             const auto cues = load_sidecar_srt_cached(asset->path);
-            if (cues.empty()) continue;
-            const double src_t = c.source_time_at(time_sec);
-            for (const auto& cue : cues) {
-                if (src_t >= cue.start && src_t < cue.end) return apply_caption_fixes_text(project, cue.text);
+            for (const auto& sc : cues) {
+                if (src_t >= sc.start && src_t < sc.end) {
+                    const double tl_s = c.start + (sc.start - c.source_start) / sp;
+                    const double tl_e = c.start + (sc.end - c.source_start) / sp;
+                    return make_interpolated_cue(apply_caption_fixes_text(project, sc.text), tl_s, tl_e, time_sec);
+                }
             }
         }
     }
-    return "";
+    return {};
+}
+
+std::string resolve_caption_text_at(const Project& project, double time_sec) {
+    return resolve_caption_cue_at(project, time_sec).text;
+}
+
+std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
+    const ResolvedCaptionCue& cue,
+    const CaptionStyle& style,
+    uint32_t out_width,
+    uint32_t out_height
+) {
+    if (cue.text.empty() || out_width == 0 || out_height == 0) {
+        return std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(out_width) * out_height * 4, 0);
+    }
+
+    TextStyle ts;
+    ts.text = cue.text;
+    ts.font_name = "Microsoft YaHei UI";
+    ts.bold = true;
+    ts.size = std::clamp(style.size, 20.0, 220.0);
+    ts.color = style.text_color.value_or(RGBA::white());
+    ts.x = 0.5;
+    ts.y = std::clamp(style.y, 0.1, 0.95);
+
+    const double out_w_px = style.outline.has_value()
+        ? std::clamp(*style.outline, 0.0, 40.0)
+        : std::max(3.0, ts.size * 0.08);
+    if (out_w_px > 0.05) {
+        ts.outline = TextOutline{true, style.outline_color.value_or(RGBA::black()), out_w_px};
+    } else {
+        ts.outline.reset();
+    }
+    ts.shadow = TextShadow{true, RGBA::black(), 0.72, 10.0, 4.0};
+
+    const RGBA hl_color = style.highlight_color.value_or(RGBA{1.0, 0.86, 0.18, 1.0});
+    const int hl_idx = (style.highlight && cue.active_word_index >= 0) ? cue.active_word_index : -1;
+    if (hl_idx < 0) {
+        return render_text_layer_rgba_shared(ts, out_width, out_height);
+    }
+
+    std::ostringstream key_oss;
+    key_oss << build_cache_key(ts, out_width, out_height)
+            << "|K:" << hl_idx << "|"
+            << static_cast<int>(std::lround(hl_color.r * 255)) << ","
+            << static_cast<int>(std::lround(hl_color.g * 255)) << ","
+            << static_cast<int>(std::lround(hl_color.b * 255)) << ","
+            << static_cast<int>(std::lround(hl_color.a * 255));
+    const std::string key = key_oss.str();
+    if (auto cached = text_cache().find(key)) return cached;
+
+    auto rendered = std::make_shared<std::vector<uint8_t>>(
+        rasterize_text_gdiplus(ts, out_width, out_height, hl_idx, &hl_color)
+    );
+    text_cache().put(key, rendered);
+    return rendered;
 }
 
 std::shared_ptr<const std::vector<uint8_t>> render_caption_layer_rgba_shared(
@@ -736,17 +1067,10 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_layer_rgba_shared(
     uint32_t out_width,
     uint32_t out_height
 ) {
-    TextStyle ts;
-    ts.text = text;
-    ts.font_name = "Microsoft YaHei UI";
-    ts.bold = true;
-    ts.size = std::clamp(style.size, 20.0, 220.0);
-    ts.color = RGBA::white();
-    ts.x = 0.5;
-    ts.y = std::clamp(style.y, 0.1, 0.95);
-    ts.outline = TextOutline{true, RGBA::black(), std::max(3.0, ts.size * 0.08)};
-    ts.shadow = TextShadow{true, RGBA::black(), 0.72, 10.0, 4.0};
-    return render_text_layer_rgba_shared(ts, out_width, out_height);
+    ResolvedCaptionCue cue;
+    cue.text = text;
+    cue.active_word_index = -1;
+    return render_caption_cue_rgba_shared(cue, style, out_width, out_height);
 }
 
 std::vector<uint8_t> render_caption_layer_rgba(

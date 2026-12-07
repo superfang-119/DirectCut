@@ -39,6 +39,10 @@ export interface AudioSnapshot {
   peakR: number
   rmsL: number
   rmsR: number
+  dbL?: number
+  dbR?: number
+  peakHoldDbL?: number
+  peakHoldDbR?: number
   clipped: boolean
 }
 
@@ -513,6 +517,11 @@ export interface OpenEditroomBridge {
   probeMediaBatch: (filePaths: string[]) => Promise<ProbedMedia[]>
   renderThumbnail: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<RenderedFrame | null>
   renderThumbnailJpeg: (filePath: string, timeSec?: number, maxEdge?: number) => Promise<Uint8Array | null>
+  renderAssetFrame?: (filePath: string, timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
+  extractFilmstrip?: (filePath: string, timesSec: number[], maxEdge?: number) => Promise<Array<Uint8Array | null>>
+  checkFilesExist?: (paths: string[]) => Promise<Record<string, boolean>>
+  showMediaInFolder?: (filePath: string) => Promise<boolean>
+  listSystemFonts?: () => Promise<string[]>
   extractWaveform: (filePath: string, peaksPerSec?: number) => Promise<WaveformResult>
   syncProject: (roomJson: string, title?: string, filePath?: string) => Promise<boolean>
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
@@ -558,6 +567,8 @@ export interface OpenEditroomBridge {
       reframeX?: number
       reframeY?: number
       upscaleFsr1?: boolean
+      quality?: 'high' | 'web'
+      noAudio?: boolean
     }
   ) => Promise<{ ok: boolean; canceled?: boolean; jobId?: string; outputPath?: string; job?: ExportQueueJob; error?: string }>
   getExportQueue?: () => Promise<ExportQueueJob[]>

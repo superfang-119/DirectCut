@@ -452,7 +452,9 @@ struct DropShadow {
     RGBA color = RGBA::black();
     double opacity = 0.6;
     double blur = 14.0;
-    double distance = 5.0;
+    double distance = 5.0; // legacy fallback when offsetX/offsetY omitted
+    double offset_x = 0.0;
+    double offset_y = 5.0;
     bool operator==(const DropShadow&) const = default;
 };
 
@@ -460,6 +462,10 @@ struct CaptionStyle {
     double size = 64.0;
     double y = 0.78;
     bool highlight = true;
+    std::optional<RGBA> text_color;      // default white {1,1,1,1}
+    std::optional<RGBA> highlight_color; // default amber yellow {1.0, 0.86, 0.18, 1.0}
+    std::optional<double> outline;       // px outline width (0 = none; unset = auto)
+    std::optional<RGBA> outline_color;   // default black {0,0,0,1}
     nlohmann::json extra_fields = nlohmann::json::object();
     bool operator==(const CaptionStyle&) const = default;
 };

@@ -52,6 +52,7 @@ struct MediaProbeResult {
     std::string video_codec;
     std::string audio_codec;
     int rotation_deg = 0;
+    std::string creation_time; // ISO-8601 `creation_time` from container/stream metadata (if present)
 };
 
 /// Decoded RGBA8 frame ready for WGSL compositing or Electron preview transfer.
@@ -72,6 +73,27 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     double time_sec = 0.5,
     uint32_t max_long_edge = 240,
     int quality = 6
+);
+
+/// Extracts multiple JPEG thumbnails in a single sequential decoder + reusable MJPEG encoder session
+/// (ordered by ascending timestamps internally, returned in original `times_sec` order; target <80ms for 10 frames).
+std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
+    const std::string& file_path,
+    const std::vector<double>& times_sec,
+    uint32_t max_edge = 160,
+    int quality = 6
+);
+
+class DecoderPool;
+
+/// Decodes and aspect-fits a single media file frame into an exact RGBA8 canvas for SourcePreview / trim preview.
+bool render_asset_frame_rgba(
+    const std::string& file_path,
+    double time_sec,
+    uint32_t target_width,
+    uint32_t target_height,
+    DecoderPool& decoder_pool,
+    VideoFrameRGBA& out_frame
 );
 
 /// Extracts streaming peaks/sec waveform (peak & RMS) from the audio stream without buffering full PCM in RAM.
@@ -185,8 +207,9 @@ struct ExportOptions {
     bool range_only = false;
     /// Optional ITU-R BS.1770-4 loudness target in LUFS (e.g., -14, -16, -23).
     std::optional<double> target_lufs;
-    /// True-peak brickwall ceiling in dBTP when loudness normalization or mastering is active.
-    double true_peak_ceiling_dbtp = -1.0;
+    /// True-peak brickwall ceiling in dBTP. Values >= 0.0 auto-select format defaults:
+    /// -1.1 dBTP for lossless WAV (PCM) and -1.5 dBTP for lossy MP4/MOV (AAC ISP headroom).
+    double true_peak_ceiling_dbtp = 0.0;
     /// Horizontal/vertical crop focus [0..1] when target aspect differs from project aspect (Reframe).
     double reframe_x = 0.5;
     double reframe_y = 0.5;

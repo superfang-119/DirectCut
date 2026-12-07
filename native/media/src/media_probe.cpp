@@ -432,6 +432,19 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
         if (adesc && adesc->name) res.audio_codec = adesc->name;
     }
 
+    auto read_creation_tag = [](const AVDictionary* dict) -> std::string {
+        if (!dict) return "";
+        if (const AVDictionaryEntry* e = av_dict_get(dict, "com.apple.quicktime.creationdate", nullptr, AV_DICT_IGNORE_SUFFIX)) {
+            if (e->value && *e->value) return e->value;
+        }
+        if (const AVDictionaryEntry* e = av_dict_get(dict, "creation_time", nullptr, AV_DICT_IGNORE_SUFFIX)) {
+            if (e->value && *e->value) return e->value;
+        }
+        return "";
+    };
+    if (v_idx >= 0) res.creation_time = read_creation_tag(fmt->streams[v_idx]->metadata);
+    if (res.creation_time.empty()) res.creation_time = read_creation_tag(fmt->metadata);
+
     avformat_close_input(&fmt);
     res.asset = std::move(asset);
     res.ok = true;
@@ -648,6 +661,361 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     avcodec_free_context(&dec);
     avformat_close_input(&fmt);
     return jpeg;
+}
+
+std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
+    const std::string& file_path,
+    const std::vector<double>& times_sec,
+    uint32_t max_edge,
+    int quality
+) {
+    std::vector<std::vector<uint8_t>> results(times_sec.size());
+    if (times_sec.empty()) return results;
+
+    const fs::path fp = utf8_to_path(file_path);
+    std::string ext = path_to_utf8(fp.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (is_still_image_ext(ext)) {
+        const auto single = render_thumbnail_jpeg(file_path, 0.0, max_edge, quality);
+        if (!single.empty()) {
+            for (auto& slot : results) slot = single;
+        }
+        return results;
+    }
+
+    AVFormatContext* fmt = open_fast_format(file_path);
+    if (!fmt) return results;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return results;
+    }
+
+    const int v_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (v_idx < 0 || (fmt->streams[v_idx]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+        avformat_close_input(&fmt);
+        return results;
+    }
+
+    AVStream* vs = fmt->streams[v_idx];
+    const AVCodec* dec_codec = avcodec_find_decoder(vs->codecpar->codec_id);
+    if (!dec_codec) {
+        avformat_close_input(&fmt);
+        return results;
+    }
+
+    AVCodecContext* dec = avcodec_alloc_context3(dec_codec);
+    if (!dec || avcodec_parameters_to_context(dec, vs->codecpar) < 0) {
+        if (dec) avcodec_free_context(&dec);
+        avformat_close_input(&fmt);
+        return results;
+    }
+    dec->thread_count = 4;
+    dec->skip_loop_filter = AVDISCARD_NONREF;
+    if (avcodec_open2(dec, dec_codec, nullptr) < 0) {
+        avcodec_free_context(&dec);
+        avformat_close_input(&fmt);
+        return results;
+    }
+
+    const double duration_sec = (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0)
+        ? static_cast<double>(fmt->duration) / AV_TIME_BASE
+        : 0.0;
+    const double tb = av_q2d(vs->time_base);
+    const double sar = extract_valid_sar(vs->sample_aspect_ratio, vs->codecpar->sample_aspect_ratio);
+    const int cw_rot = extract_cw_rotation_deg(vs->codecpar);
+
+    // Sort requests by ascending timestamp while keeping original slot indices.
+    struct Req { size_t orig_idx; double t; };
+    std::vector<Req> reqs;
+    reqs.reserve(times_sec.size());
+    for (size_t i = 0; i < times_sec.size(); ++i) {
+        double t = std::max(0.0, times_sec[i]);
+        if (duration_sec > 0.1) t = std::min(t, std::max(0.0, duration_sec - 0.04));
+        else t = 0.0;
+        reqs.push_back({i, t});
+    }
+    std::sort(reqs.begin(), reqs.end(), [](const Req& a, const Req& b) { return a.t < b.t; });
+
+    // Reusable MJPEG encoder & SwsContext across all requested filmstrip frames.
+    AVCodecContext* enc = nullptr;
+    AVFrame* yuv = nullptr;
+    SwsContext* sws_direct = nullptr;
+    SwsContext* sws_to_rgba = nullptr;
+    SwsContext* sws_to_yuv = nullptr;
+    AVPacket* enc_pkt = av_packet_alloc();
+    int enc_src_w = 0, enc_src_h = 0;
+    AVPixelFormat enc_src_fmt = AV_PIX_FMT_NONE;
+    uint32_t pre_w = 0, pre_h = 0;
+    int64_t enc_pts = 0;
+
+    auto reset_encoder = [&]() {
+        if (sws_to_yuv) { sws_freeContext(sws_to_yuv); sws_to_yuv = nullptr; }
+        if (sws_to_rgba) { sws_freeContext(sws_to_rgba); sws_to_rgba = nullptr; }
+        if (sws_direct) { sws_freeContext(sws_direct); sws_direct = nullptr; }
+        if (yuv) { av_frame_free(&yuv); }
+        if (enc) { avcodec_free_context(&enc); }
+        enc_src_w = 0; enc_src_h = 0; enc_src_fmt = AV_PIX_FMT_NONE;
+    };
+
+    auto encode_avframe_to_jpeg = [&](const AVFrame* src, std::vector<uint8_t>& out_jpeg) -> bool {
+        if (!src || src->width <= 0 || src->height <= 0) return false;
+        const auto sfmt = static_cast<AVPixelFormat>(src->format);
+        const bool need_rgba = pix_fmt_has_alpha(sfmt) || cw_rot != 0;
+
+        if (!enc || src->width != enc_src_w || src->height != enc_src_h || sfmt != enc_src_fmt) {
+            reset_encoder();
+            pre_w = static_cast<uint32_t>(std::max<long>(2, std::lround(src->width * sar)));
+            pre_h = static_cast<uint32_t>(std::max(2, src->height));
+            const uint32_t long_edge = std::max(pre_w, pre_h);
+            if (max_edge > 0 && long_edge > max_edge) {
+                const double sc = static_cast<double>(max_edge) / long_edge;
+                pre_w = make_even_dim(static_cast<uint32_t>(std::lround(pre_w * sc)));
+                pre_h = make_even_dim(static_cast<uint32_t>(std::lround(pre_h * sc)));
+            } else {
+                pre_w = make_even_dim(pre_w);
+                pre_h = make_even_dim(pre_h);
+            }
+            const uint32_t out_w = (cw_rot == 90 || cw_rot == 270) ? pre_h : pre_w;
+            const uint32_t out_h = (cw_rot == 90 || cw_rot == 270) ? pre_w : pre_h;
+
+            const AVCodec* mjpeg = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+            if (!mjpeg) return false;
+            enc = avcodec_alloc_context3(mjpeg);
+            if (!enc) return false;
+            enc->width = static_cast<int>(out_w);
+            enc->height = static_cast<int>(out_h);
+            enc->time_base = AVRational{1, 25};
+            enc->pix_fmt = AV_PIX_FMT_YUVJ420P;
+            enc->flags |= AV_CODEC_FLAG_QSCALE;
+            enc->global_quality = FF_QP2LAMBDA * std::clamp(quality, 2, 15);
+            enc->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+            if (avcodec_open2(enc, mjpeg, nullptr) < 0) { reset_encoder(); return false; }
+
+            yuv = av_frame_alloc();
+            yuv->format = AV_PIX_FMT_YUVJ420P;
+            yuv->width = enc->width;
+            yuv->height = enc->height;
+            if (av_frame_get_buffer(yuv, 0) < 0) { reset_encoder(); return false; }
+
+            if (need_rgba) {
+                sws_to_rgba = sws_getContext(
+                    src->width, src->height, sfmt,
+                    static_cast<int>(pre_w), static_cast<int>(pre_h), AV_PIX_FMT_RGBA,
+                    SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                sws_to_yuv = sws_getContext(
+                    enc->width, enc->height, AV_PIX_FMT_RGBA,
+                    enc->width, enc->height, AV_PIX_FMT_YUVJ420P,
+                    SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                if (!sws_to_rgba || !sws_to_yuv) { reset_encoder(); return false; }
+            } else {
+                sws_direct = sws_getContext(
+                    src->width, src->height, sfmt,
+                    enc->width, enc->height, AV_PIX_FMT_YUVJ420P,
+                    SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                if (!sws_direct) { reset_encoder(); return false; }
+            }
+            enc_src_w = src->width;
+            enc_src_h = src->height;
+            enc_src_fmt = sfmt;
+        }
+
+        av_frame_make_writable(yuv);
+        if (need_rgba) {
+            std::vector<uint8_t> rgba(static_cast<size_t>(pre_w) * pre_h * 4);
+            uint8_t* dst[1] = {rgba.data()};
+            int dst_ls[1] = {static_cast<int>(pre_w * 4)};
+            sws_scale(sws_to_rgba, src->data, src->linesize, 0, src->height, dst, dst_ls);
+            if (pix_fmt_has_alpha(sfmt)) {
+                for (size_t i = 0; i < rgba.size(); i += 4) {
+                    const uint32_t a = rgba[i + 3];
+                    const uint32_t bg = 24u * (255u - a);
+                    rgba[i + 0] = static_cast<uint8_t>((rgba[i + 0] * a + bg) / 255u);
+                    rgba[i + 1] = static_cast<uint8_t>((rgba[i + 1] * a + bg) / 255u);
+                    rgba[i + 2] = static_cast<uint8_t>((rgba[i + 2] * a + bg) / 255u);
+                    rgba[i + 3] = 255;
+                }
+            }
+            std::vector<uint8_t> rotated;
+            uint32_t rw = pre_w, rh = pre_h;
+            if (cw_rot != 0) rotate_rgba_cw(rgba, pre_w, pre_h, cw_rot, rotated, rw, rh);
+            const uint8_t* final_rgba = (cw_rot != 0) ? rotated.data() : rgba.data();
+            const uint8_t* sp[1] = {final_rgba};
+            int sls[1] = {static_cast<int>(rw * 4)};
+            sws_scale(sws_to_yuv, sp, sls, 0, enc->height, yuv->data, yuv->linesize);
+        } else {
+            sws_scale(sws_direct, src->data, src->linesize, 0, src->height, yuv->data, yuv->linesize);
+        }
+
+        yuv->pts = enc_pts++;
+        av_packet_unref(enc_pkt);
+        if (avcodec_send_frame(enc, yuv) >= 0 && avcodec_receive_packet(enc, enc_pkt) >= 0) {
+            out_jpeg.assign(enc_pkt->data, enc_pkt->data + enc_pkt->size);
+            av_packet_unref(enc_pkt);
+            return true;
+        }
+        return false;
+    };
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    AVFrame* last_frame = av_frame_alloc();
+    bool has_last = false;
+    double last_pts = -1e9;
+    std::vector<uint8_t> last_jpeg;
+    bool eof_reached = false;
+
+    for (const auto& req : reqs) {
+        // Reuse last encoded frame if target is already within 1 frame of last_pts.
+        if (has_last && !last_jpeg.empty() && std::abs(req.t - last_pts) <= 0.035) {
+            results[req.orig_idx] = last_jpeg;
+            continue;
+        }
+
+        // Seek only if jumping backward, starting past 0.5s, or skipping a wide gap (>1.5s).
+        const bool need_seek =
+            (!has_last && req.t > 0.25) ||
+            (has_last && (req.t < last_pts - 0.02 || req.t > last_pts + 1.5)) ||
+            eof_reached;
+        if (need_seek && duration_sec > 0.1 && tb > 0.0) {
+            const int64_t seek_ts = static_cast<int64_t>(req.t / tb);
+            av_seek_frame(fmt, v_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
+            avcodec_flush_buffers(dec);
+            has_last = false;
+            last_pts = -1e9;
+            last_jpeg.clear();
+            eof_reached = false;
+        }
+
+        bool found = false;
+        int steps = 0;
+        constexpr int kMaxStepFrames = 64;
+
+        auto drain = [&]() -> bool {
+            while (avcodec_receive_frame(dec, frame) >= 0) {
+                const int64_t raw_pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                    ? frame->best_effort_timestamp
+                    : frame->pts;
+                const double pts = (raw_pts != AV_NOPTS_VALUE && tb > 0.0) ? (raw_pts * tb) : 0.0;
+                av_frame_unref(last_frame);
+                if (av_frame_ref(last_frame, frame) == 0) {
+                    has_last = true;
+                    last_pts = pts;
+                    last_jpeg.clear();
+                }
+                av_frame_unref(frame);
+                ++steps;
+                if (pts >= req.t - 0.035 || req.t <= 0.04 || steps >= kMaxStepFrames) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        while (!found && av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == v_idx) {
+                if (avcodec_send_packet(dec, pkt) >= 0 && drain()) {
+                    found = true;
+                }
+            }
+            av_packet_unref(pkt);
+        }
+        if (!found) {
+            eof_reached = true;
+            avcodec_send_packet(dec, nullptr);
+            drain();
+        }
+        if (has_last) {
+            if (last_jpeg.empty()) {
+                encode_avframe_to_jpeg(last_frame, last_jpeg);
+            }
+            if (!last_jpeg.empty()) {
+                results[req.orig_idx] = last_jpeg;
+            }
+        }
+    }
+
+    reset_encoder();
+    av_packet_free(&enc_pkt);
+    av_frame_free(&last_frame);
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec);
+    avformat_close_input(&fmt);
+    return results;
+}
+
+bool render_asset_frame_rgba(
+    const std::string& file_path,
+    double time_sec,
+    uint32_t target_width,
+    uint32_t target_height,
+    DecoderPool& decoder_pool,
+    VideoFrameRGBA& out_frame
+) {
+    const uint32_t max_edge = (target_width > 0 || target_height > 0)
+        ? std::max(target_width, target_height)
+        : 1280u;
+    std::shared_ptr<const VideoFrameRGBA> decoded;
+    if (!decoder_pool.decode_frame_shared(file_path, std::max(0.0, time_sec), max_edge, decoded) ||
+        !decoded || decoded->rgba.empty() || decoded->width == 0 || decoded->height == 0) {
+        return false;
+    }
+
+    if (target_width == 0 || target_height == 0 ||
+        (decoded->width == target_width && decoded->height == target_height)) {
+        out_frame = *decoded;
+        return true;
+    }
+
+    const uint32_t dst_w = make_even_dim(target_width);
+    const uint32_t dst_h = make_even_dim(target_height);
+    const double src_aspect = static_cast<double>(decoded->width) / std::max<uint32_t>(1, decoded->height);
+    const double dst_aspect = static_cast<double>(dst_w) / std::max<uint32_t>(1, dst_h);
+
+    uint32_t fit_w = dst_w;
+    uint32_t fit_h = dst_h;
+    if (src_aspect >= dst_aspect) {
+        fit_w = dst_w;
+        fit_h = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(dst_w / src_aspect)));
+    } else {
+        fit_h = dst_h;
+        fit_w = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(dst_h * src_aspect)));
+    }
+    fit_w = std::min(fit_w, dst_w);
+    fit_h = std::min(fit_h, dst_h);
+
+    SwsContext* sws = sws_getContext(
+        static_cast<int>(decoded->width), static_cast<int>(decoded->height), AV_PIX_FMT_RGBA,
+        static_cast<int>(fit_w), static_cast<int>(fit_h), AV_PIX_FMT_RGBA,
+        SWS_BILINEAR, nullptr, nullptr, nullptr
+    );
+    if (!sws) return false;
+
+    std::vector<uint8_t> scaled(static_cast<size_t>(fit_w) * fit_h * 4);
+    const uint8_t* src_p[1] = {decoded->rgba.data()};
+    int src_ls[1] = {static_cast<int>(decoded->width * 4)};
+    uint8_t* dst_p[1] = {scaled.data()};
+    int dst_ls[1] = {static_cast<int>(fit_w * 4)};
+    sws_scale(sws, src_p, src_ls, 0, static_cast<int>(decoded->height), dst_p, dst_ls);
+    sws_freeContext(sws);
+
+    out_frame.width = dst_w;
+    out_frame.height = dst_h;
+    out_frame.pts = decoded->pts;
+    out_frame.hw_decoded = decoded->hw_decoded;
+    out_frame.rgba.assign(static_cast<size_t>(dst_w) * dst_h * 4, 0);
+    for (size_t i = 3; i < out_frame.rgba.size(); i += 4) out_frame.rgba[i] = 255;
+
+    const uint32_t off_x = (dst_w - fit_w) / 2;
+    const uint32_t off_y = (dst_h - fit_h) / 2;
+    for (uint32_t y = 0; y < fit_h; ++y) {
+        std::memcpy(
+            out_frame.rgba.data() + (static_cast<size_t>(y + off_y) * dst_w + off_x) * 4,
+            scaled.data() + static_cast<size_t>(y) * fit_w * 4,
+            static_cast<size_t>(fit_w) * 4
+        );
+    }
+    return true;
 }
 
 std::vector<float> decode_audio_48k_stereo(const std::string& file_path, double max_seconds) {

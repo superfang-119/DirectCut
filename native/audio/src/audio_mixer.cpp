@@ -757,10 +757,18 @@ void AudioMixerCore::render_resolved_clips(
     }
 
     if (meter_out) {
+        auto to_db = [](float p) -> float {
+            if (p <= 1e-5f) return -96.0f;
+            return std::max(-96.0f, 20.0f * std::log10(p));
+        };
         meter_out->peak_l = peak_l;
         meter_out->peak_r = peak_r;
         meter_out->rms_l = frame_count > 0 ? static_cast<float>(std::sqrt(sq_l / frame_count)) : 0.0f;
         meter_out->rms_r = frame_count > 0 ? static_cast<float>(std::sqrt(sq_r / frame_count)) : 0.0f;
+        meter_out->db_l = to_db(peak_l);
+        meter_out->db_r = to_db(peak_r);
+        meter_out->peak_hold_db_l = meter_out->db_l;
+        meter_out->peak_hold_db_r = meter_out->db_r;
         meter_out->clipped = clipped;
         meter_out->timeline_sec = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
     }

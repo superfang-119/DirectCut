@@ -38,6 +38,17 @@ struct LayerUniforms {
     mask_rot_sin : f32,
     mask_keep_outside : u32, // 0 = keep inside, 1 = keep outside
     _pad0 : u32,
+
+    // Clip-level DropShadow (active when flags bit2 = shadow_only_pass is set)
+    ds_r : f32,
+    ds_g : f32,
+    ds_b : f32,
+    ds_opacity : f32,
+
+    ds_offset_x : f32,       // canvas UV fraction (+right)
+    ds_offset_y : f32,       // canvas UV fraction (+down)
+    ds_blur : f32,           // canvas UV height fraction
+    _ds_pad : u32,
 };
 
 @group(0) @binding(0) var base_tex : texture_2d<f32>;
@@ -71,6 +82,32 @@ fn eval_mask_alpha(suv : vec2<f32>, aspect : f32) -> f32 {
     return select(inside_a, 1.0 - inside_a, u.mask_keep_outside != 0u);
 }
 
+fn sample_layer_alpha_at(canvas_uv : vec2<f32>, aspect : f32) -> f32 {
+    let centered = canvas_uv - vec2<f32>(0.5 + u.offset_x, 0.5 + u.offset_y);
+    let suv = vec2<f32>(centered.x / max(u.scale_x, 1e-5), centered.y / max(u.scale_y, 1e-5)) + vec2<f32>(0.5);
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+        return 0.0;
+    }
+    var lpx : vec4<f32>;
+    if (u.is_solid == 1u) {
+        lpx = vec4<f32>(u.solid_r, u.solid_g, u.solid_b, u.solid_a);
+    } else {
+        lpx = textureSampleLevel(src_tex, lin_sampler, suv, 0.0);
+    }
+    var ka = 1.0;
+    if (u.key_mode == 1u || u.key_mode == 2u) {
+        let screen = select(lpx.g, lpx.b, u.key_mode == 2u);
+        let others = select(max(lpx.r, lpx.b), max(lpx.r, lpx.g), u.key_mode == 2u);
+        let amount = screen - others;
+        ka = 1.0 - smoothstep(u.key_low, u.key_low + u.key_width, amount);
+    }
+    var ma = 1.0;
+    if (u.mask_on == 1u) {
+        ma = eval_mask_alpha(suv, aspect);
+    }
+    return clamp(lpx.a * ka * ma, 0.0, 1.0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let dims = textureDimensions(base_tex);
@@ -90,6 +127,43 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     // Wipe transition test
     if (u.wipe_mode == 1u && uv.x > u.wipe_progress) {
         textureStore(dst_tex, vec2<i32>(gid.xy), out_px);
+        return;
+    }
+
+    // Clip-level DropShadow pre-pass (flags bit2): 13-tap Gaussian blur of offset layer alpha
+    if ((u.flags & 4u) != 0u) {
+        let sh_center = uv - vec2<f32>(u.ds_offset_x, u.ds_offset_y);
+        let blur_y = max(0.0, u.ds_blur);
+        var acc_a = 0.0;
+        if (blur_y < 0.0005) {
+            acc_a = sample_layer_alpha_at(sh_center, aspect);
+        } else {
+            let rx = blur_y / max(aspect, 0.1);
+            let ry = blur_y;
+            let r_in_x = rx * 0.48;
+            let r_in_y = ry * 0.48;
+            let d = 0.70710678;
+            acc_a += sample_layer_alpha_at(sh_center, aspect) * 0.20;
+            // Inner 4-tap ring (weight 4 * 0.10 = 0.40)
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( r_in_x, 0.0), aspect) * 0.10;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-r_in_x, 0.0), aspect) * 0.10;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0,  r_in_y), aspect) * 0.10;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0, -r_in_y), aspect) * 0.10;
+            // Outer 8-tap ring (weight 8 * 0.05 = 0.40)
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx, 0.0), aspect) * 0.05;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx, 0.0), aspect) * 0.05;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0,  ry), aspect) * 0.05;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0, -ry), aspect) * 0.05;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx * d,  ry * d), aspect) * 0.05;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx * d,  ry * d), aspect) * 0.05;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx * d, -ry * d), aspect) * 0.05;
+            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx * d, -ry * d), aspect) * 0.05;
+        }
+        let sh_a = clamp(acc_a * u.ds_opacity * u.opacity, 0.0, 1.0);
+        let sh_rgb = vec3<f32>(u.ds_r, u.ds_g, u.ds_b);
+        let out_rgb = sh_rgb * sh_a + out_px.rgb * (1.0 - sh_a);
+        let out_a = sh_a + out_px.a * (1.0 - sh_a);
+        textureStore(dst_tex, vec2<i32>(gid.xy), vec4<f32>(out_rgb, out_a));
         return;
     }
 

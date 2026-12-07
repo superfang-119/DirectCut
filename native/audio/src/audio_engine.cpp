@@ -8,6 +8,7 @@
 #include "openeditroom/audio_engine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -35,6 +36,15 @@ struct AudioEngine::Impl {
     std::atomic<float> rms_l{0.0f};
     std::atomic<float> rms_r{0.0f};
     std::atomic<bool> clipped{false};
+
+    // Peak hold ballistics state (updated lock-free from audio thread; only touched inside meter_snapshot()).
+    mutable std::mutex meter_mu;
+    mutable float hold_db_l = -96.0f;
+    mutable float hold_db_r = -96.0f;
+    mutable double hold_rem_l = 0.0;
+    mutable double hold_rem_r = 0.0;
+    mutable std::chrono::steady_clock::time_point last_meter_tp{};
+    mutable bool has_meter_tp = false;
 
     static void data_callback(ma_device* dev, void* output, const void*, ma_uint32 frame_count) {
         auto* self = static_cast<Impl*>(dev->pUserData);
@@ -171,15 +181,77 @@ bool AudioEngine::is_playing() const {
     return impl_->playing.load(std::memory_order_acquire);
 }
 
+float AudioEngine::linear_to_dbfs(float peak) {
+    if (peak <= 1e-5f) return -96.0f;
+    return std::max(-96.0f, 20.0f * std::log10(peak));
+}
+
+void AudioEngine::advance_peak_hold_db(float cur_db, float& hold_db, double& hold_remaining_sec, double dt_sec) {
+    constexpr double kHoldWindowSec = 1.2;
+    constexpr double kDecayDbPerSec = 18.0;
+    const double dt = std::clamp(dt_sec, 0.0, 2.0);
+    if (cur_db >= hold_db && cur_db > -95.9f) {
+        hold_db = cur_db;
+        hold_remaining_sec = kHoldWindowSec;
+        return;
+    }
+    if (hold_remaining_sec > 0.0) {
+        const double consume = std::min(dt, hold_remaining_sec);
+        hold_remaining_sec -= consume;
+        const double extra = dt - consume;
+        if (extra > 0.0) {
+            hold_db = std::max(cur_db, hold_db - static_cast<float>(kDecayDbPerSec * extra));
+        }
+    } else {
+        hold_db = std::max(cur_db, hold_db - static_cast<float>(kDecayDbPerSec * dt));
+    }
+    if (hold_db < -96.0f) hold_db = -96.0f;
+}
+
 AudioMeterSnapshot AudioEngine::meter_snapshot() const {
     AudioMeterSnapshot s;
-    s.peak_l = impl_->peak_l.load(std::memory_order_relaxed);
-    s.peak_r = impl_->peak_r.load(std::memory_order_relaxed);
-    s.rms_l = impl_->rms_l.load(std::memory_order_relaxed);
-    s.rms_r = impl_->rms_r.load(std::memory_order_relaxed);
-    s.clipped = impl_->clipped.load(std::memory_order_relaxed);
+    const bool ready = impl_->device_ready;
+    const bool playing_now = is_playing();
     s.timeline_sec = timeline_time();
-    s.playing = is_playing();
+    s.playing = playing_now;
+
+    // Never emit synthetic/fake meter values when no audio output device is initialized or playback is idle.
+    if (ready && playing_now) {
+        s.peak_l = impl_->peak_l.load(std::memory_order_relaxed);
+        s.peak_r = impl_->peak_r.load(std::memory_order_relaxed);
+        s.rms_l = impl_->rms_l.load(std::memory_order_relaxed);
+        s.rms_r = impl_->rms_r.load(std::memory_order_relaxed);
+        s.clipped = impl_->clipped.load(std::memory_order_relaxed);
+    } else {
+        s.peak_l = 0.0f;
+        s.peak_r = 0.0f;
+        s.rms_l = 0.0f;
+        s.rms_r = 0.0f;
+        s.clipped = false;
+    }
+
+    s.db_l = linear_to_dbfs(s.peak_l);
+    s.db_r = linear_to_dbfs(s.peak_r);
+
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> mlk(impl_->meter_mu);
+    const double dt = impl_->has_meter_tp
+        ? std::chrono::duration<double>(now - impl_->last_meter_tp).count()
+        : 0.0;
+    impl_->last_meter_tp = now;
+    impl_->has_meter_tp = true;
+
+    if (!ready) {
+        impl_->hold_db_l = -96.0f;
+        impl_->hold_db_r = -96.0f;
+        impl_->hold_rem_l = 0.0;
+        impl_->hold_rem_r = 0.0;
+    } else {
+        advance_peak_hold_db(s.db_l, impl_->hold_db_l, impl_->hold_rem_l, dt);
+        advance_peak_hold_db(s.db_r, impl_->hold_db_r, impl_->hold_rem_r, dt);
+    }
+    s.peak_hold_db_l = impl_->hold_db_l;
+    s.peak_hold_db_r = impl_->hold_db_r;
     return s;
 }
 

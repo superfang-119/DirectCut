@@ -91,6 +91,7 @@ export interface LevelsAdjust {
   black: number
   white: number
   midtones: number
+  midtonesGamma?: boolean
 }
 
 export interface ClipMask {
@@ -111,7 +112,9 @@ export interface DropShadow {
   color: RGBA
   opacity: number
   blur: number
-  distance: number
+  offsetX?: number
+  offsetY?: number
+  distance?: number
 }
 
 export interface ChromaKey {
@@ -161,6 +164,10 @@ export interface CaptionStyle {
   size: number
   y: number
   highlight: boolean
+  textColor?: RGBA
+  highlightColor?: RGBA
+  outline?: number
+  outlineColor?: RGBA
 }
 
 export interface CaptionOverride {

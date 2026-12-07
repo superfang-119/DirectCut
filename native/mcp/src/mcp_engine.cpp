@@ -392,6 +392,17 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
             {"threshold", round3(c.green_screen->threshold)}, {"feather", round3(c.green_screen->feather)}
         };
     }
+    if (c.drop_shadow.has_value()) {
+        const auto& ds = *c.drop_shadow;
+        d["drop_shadow"] = {
+            {"on", ds.on},
+            {"color", {{"r", round3(ds.color.r)}, {"g", round3(ds.color.g)}, {"b", round3(ds.color.b)}, {"a", round3(ds.color.a)}}},
+            {"opacity", round3(ds.opacity)},
+            {"blur", round3(ds.blur)},
+            {"offset_x", round3(ds.offset_x)},
+            {"offset_y", round3(ds.offset_y)}
+        };
+    }
     if (c.voice_isolation.has_value()) {
         d["voice_isolation"] = {{"on", c.voice_isolation->on}, {"amount", c.voice_isolation->amount}};
     }
@@ -486,6 +497,13 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
             {"overrides", ovs},
             {"fixes", cap_fixes_j}
         };
+        auto rgba_j = [](const RGBA& c) {
+            return nlohmann::json{{"r", round3(c.r)}, {"g", round3(c.g)}, {"b", round3(c.b)}, {"a", round3(c.a)}};
+        };
+        if (p.captions->style.text_color.has_value())      cap_j["text_color"] = rgba_j(*p.captions->style.text_color);
+        if (p.captions->style.highlight_color.has_value()) cap_j["highlight_color"] = rgba_j(*p.captions->style.highlight_color);
+        if (p.captions->style.outline.has_value())         cap_j["outline"] = round3(*p.captions->style.outline);
+        if (p.captions->style.outline_color.has_value())   cap_j["outline_color"] = rgba_j(*p.captions->style.outline_color);
     }
 
     nlohmann::json folders_j = nlohmann::json::array();

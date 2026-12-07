@@ -52,8 +52,18 @@ struct alignas(16) LayerUniforms {
     float mask_rot_sin;
     uint32_t mask_keep_outside;
     uint32_t _pad0;
+
+    float ds_r;
+    float ds_g;
+    float ds_b;
+    float ds_opacity;
+
+    float ds_offset_x;
+    float ds_offset_y;
+    float ds_blur;
+    uint32_t _ds_pad;
 };
-static_assert(sizeof(LayerUniforms) == 112, "LayerUniforms must match WGSL 112-byte layout");
+static_assert(sizeof(LayerUniforms) == 144, "LayerUniforms must match WGSL 144-byte layout");
 
 constexpr uint32_t kUniformSlotStride = 256;
 
@@ -691,6 +701,22 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
     return out;
 }
 
+void WgpuCompositor::purge_transient_pools() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    for (auto& s : impl_->src_tex_pool) {
+        if (s.view) wgpuTextureViewRelease(s.view);
+        if (s.tex) wgpuTextureRelease(s.tex);
+    }
+    impl_->src_tex_pool.clear();
+    if (impl_->rb_buf) { wgpuBufferRelease(impl_->rb_buf); impl_->rb_buf = nullptr; impl_->rb_size = 0; }
+    if (impl_->pp_view_b) { wgpuTextureViewRelease(impl_->pp_view_b); impl_->pp_view_b = nullptr; }
+    if (impl_->pp_view_a) { wgpuTextureViewRelease(impl_->pp_view_a); impl_->pp_view_a = nullptr; }
+    if (impl_->pp_tex_b)  { wgpuTextureRelease(impl_->pp_tex_b); impl_->pp_tex_b = nullptr; }
+    if (impl_->pp_tex_a)  { wgpuTextureRelease(impl_->pp_tex_a); impl_->pp_tex_a = nullptr; }
+    impl_->pp_w = 0; impl_->pp_h = 0;
+}
+
 std::vector<uint8_t> WgpuCompositor::compose_frame(
     const std::vector<CompositeLayer>& layers,
     uint32_t out_width,
@@ -702,6 +728,10 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
         for (size_t i = 3; i < byte_count; i += 4) black[i] = 255;
         return black;
     }
+
+    auto has_clip_drop_shadow = [](const CompositeLayer& l) -> bool {
+        return l.drop_shadow.has_value() && l.drop_shadow->on && l.drop_shadow->opacity > 1e-4;
+    };
 
     // Opaque full-canvas occlusion culling (matches Editroom TimelineCompositor.compose):
     // walk top-to-bottom and stop at the highest fully opaque layer covering the whole frame.
@@ -742,6 +772,93 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
             const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
             const double sx = std::max(1e-5, fit_sx * l.scale);
             const double sy = std::max(1e-5, fit_sy * l.scale);
+
+            auto sample_layer_alpha_cpu = [&](double u, double v) -> double {
+                const double su = (u - (0.5 + l.offset_x)) / sx + 0.5;
+                const double sv = (v - (0.5 + l.offset_y)) / sy + 0.5;
+                if (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0) return 0.0;
+                double r = 0, g = 0, b = 0, a = 1;
+                if (l.is_solid) {
+                    r = l.solid_color.r; g = l.solid_color.g; b = l.solid_color.b; a = l.solid_color.a;
+                } else if (l.src_rgba) {
+                    const uint32_t px = std::min(l.src_width - 1, static_cast<uint32_t>(su * l.src_width));
+                    const uint32_t py = std::min(l.src_height - 1, static_cast<uint32_t>(sv * l.src_height));
+                    const size_t so = (static_cast<size_t>(py) * l.src_width + px) * 4;
+                    r = l.src_rgba[so] / 255.0; g = l.src_rgba[so + 1] / 255.0;
+                    b = l.src_rgba[so + 2] / 255.0; a = l.src_rgba[so + 3] / 255.0;
+                }
+                double key_alpha = 1.0;
+                if (l.green_screen.has_value() && l.green_screen->on) {
+                    key_alpha = evaluate_chroma_key({r, g, b}, *l.green_screen)[3];
+                }
+                double mask_alpha = 1.0;
+                if (l.mask.has_value() && l.mask->on) {
+                    const auto& mk = *l.mask;
+                    const double hw = std::max(0.01, mk.width * 0.5) * dst_aspect;
+                    const double hh = std::max(0.01, mk.height * 0.5);
+                    const double dx_m = (su - mk.x) * dst_aspect;
+                    const double dy_m = sv - mk.y;
+                    const double rad_rot = mk.rotation * kPi / 180.0;
+                    const double rc = std::cos(rad_rot), rs = std::sin(rad_rot);
+                    const double px_m = dx_m * rc + dy_m * rs;
+                    const double py_m = -dx_m * rs + dy_m * rc;
+                    const double rad = std::min(hw, hh) * std::clamp(mk.corners / 100.0, 0.0, 1.0);
+                    const double qx = std::abs(px_m) - hw + rad;
+                    const double qy = std::abs(py_m) - hh + rad;
+                    const double dist = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0) - rad;
+                    const double fth = std::max(0.001, mk.feather / 1080.0);
+                    const double t_m = std::clamp((dist + fth) / (0.001 + fth), 0.0, 1.0);
+                    const double inside_a = 1.0 - (t_m * t_m * (3.0 - 2.0 * t_m));
+                    mask_alpha = mk.keep_outside ? (1.0 - inside_a) : inside_a;
+                }
+                return std::clamp(a * key_alpha * mask_alpha, 0.0, 1.0);
+            };
+
+            // Optional clip-level DropShadow pre-pass on CPU fallback
+            if (has_clip_drop_shadow(l)) {
+                const auto& ds = *l.drop_shadow;
+                const double ds_ox = ds.offset_x / 1920.0;
+                const double ds_oy = ds.offset_y / 1080.0;
+                const double blur_y = std::clamp(ds.blur, 0.0, 200.0) / 1080.0;
+                const double ds_op = std::clamp(ds.opacity, 0.0, 1.0) * l.opacity;
+                const double rx = blur_y / std::max(dst_aspect, 0.1);
+                const double ry = blur_y;
+                const double r_in_x = rx * 0.48, r_in_y = ry * 0.48;
+                constexpr double d = 0.70710678;
+                for (uint32_t y = 0; y < out_height; ++y) {
+                    const double v = (y + 0.5) / out_height;
+                    for (uint32_t x = 0; x < out_width; ++x) {
+                        const double u = (x + 0.5) / out_width;
+                        if (l.wipe_enabled && u > l.wipe_progress) continue;
+                        const double cu = u - ds_ox;
+                        const double cv = v - ds_oy;
+                        double acc = 0.0;
+                        if (blur_y < 0.0005) {
+                            acc = sample_layer_alpha_cpu(cu, cv);
+                        } else {
+                            acc += sample_layer_alpha_cpu(cu, cv) * 0.20;
+                            acc += sample_layer_alpha_cpu(cu + r_in_x, cv) * 0.10;
+                            acc += sample_layer_alpha_cpu(cu - r_in_x, cv) * 0.10;
+                            acc += sample_layer_alpha_cpu(cu, cv + r_in_y) * 0.10;
+                            acc += sample_layer_alpha_cpu(cu, cv - r_in_y) * 0.10;
+                            acc += sample_layer_alpha_cpu(cu + rx, cv) * 0.05;
+                            acc += sample_layer_alpha_cpu(cu - rx, cv) * 0.05;
+                            acc += sample_layer_alpha_cpu(cu, cv + ry) * 0.05;
+                            acc += sample_layer_alpha_cpu(cu, cv - ry) * 0.05;
+                            acc += sample_layer_alpha_cpu(cu + rx * d, cv + ry * d) * 0.05;
+                            acc += sample_layer_alpha_cpu(cu - rx * d, cv + ry * d) * 0.05;
+                            acc += sample_layer_alpha_cpu(cu + rx * d, cv - ry * d) * 0.05;
+                            acc += sample_layer_alpha_cpu(cu - rx * d, cv - ry * d) * 0.05;
+                        }
+                        const double sh_a = std::clamp(acc * ds_op, 0.0, 1.0);
+                        if (sh_a <= 1e-5) continue;
+                        const size_t co = (static_cast<size_t>(y) * out_width + x) * 4;
+                        canvas[co]     = static_cast<uint8_t>(std::lround((ds.color.r * sh_a + (canvas[co] / 255.0) * (1.0 - sh_a)) * 255.0));
+                        canvas[co + 1] = static_cast<uint8_t>(std::lround((ds.color.g * sh_a + (canvas[co + 1] / 255.0) * (1.0 - sh_a)) * 255.0));
+                        canvas[co + 2] = static_cast<uint8_t>(std::lround((ds.color.b * sh_a + (canvas[co + 2] / 255.0) * (1.0 - sh_a)) * 255.0));
+                    }
+                }
+            }
 
             for (uint32_t y = 0; y < out_height; ++y) {
                 const double v = (y + 0.5) / out_height;
@@ -816,8 +933,13 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     // Collect visible layers after occlusion culling so we can batch-upload uniforms in a single write.
     std::vector<size_t> draw_indices;
     draw_indices.reserve(layers.size() - start_idx);
+    uint32_t total_passes = 0;
     for (size_t idx = start_idx; idx < layers.size(); ++idx) {
-        if (layers[idx].opacity > 1e-4) draw_indices.push_back(idx);
+        if (layers[idx].opacity > 1e-4) {
+            draw_indices.push_back(idx);
+            ++total_passes;
+            if (has_clip_drop_shadow(layers[idx])) ++total_passes;
+        }
     }
     if (draw_indices.empty()) {
         std::vector<uint8_t> black(byte_count, 0);
@@ -831,9 +953,8 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     impl_->ensure_ping_pong(out_width, out_height);
     impl_->reset_src_tex_pool();
 
-    const uint32_t draw_count = static_cast<uint32_t>(draw_indices.size());
-    WGPUBuffer layer_ubuf = impl_->ensure_layer_ubuf(draw_count);
-    impl_->uniform_staging.resize(static_cast<size_t>(draw_count) * kUniformSlotStride);
+    WGPUBuffer layer_ubuf = impl_->ensure_layer_ubuf(total_passes);
+    impl_->uniform_staging.resize(static_cast<size_t>(total_passes) * kUniformSlotStride);
 
     struct PreparedLayer {
         WGPUTextureView src_view = nullptr;
@@ -841,10 +962,11 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
         uint32_t slot = 0;
     };
     std::vector<PreparedLayer> prepared;
-    prepared.reserve(draw_count);
+    prepared.reserve(total_passes);
 
-    for (uint32_t slot = 0; slot < draw_count; ++slot) {
-        const auto& l = layers[draw_indices[slot]];
+    uint32_t pass_slot = 0;
+    for (size_t di = 0; di < draw_indices.size(); ++di) {
+        const auto& l = layers[draw_indices[di]];
 
         // Upload layer source texture into pooled texture slot if not solid.
         WGPUTextureView src_view = impl_->dummy_1x1_view;
@@ -916,11 +1038,29 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
             u.mask_rot_sin = 0.0f;
             u.mask_keep_outside = 0u;
         }
-        // First drawn layer clears base in-shader (flags bit0) instead of uploading a 33MB black frame.
-        u.flags = (slot == 0 ? 1u : 0u) | (bypass_lut ? 2u : 0u);
 
-        std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(slot) * kUniformSlotStride, &u, sizeof(u));
-        prepared.push_back({src_view, lut_view, slot});
+        // Optional Clip-level DropShadow pre-pass (13-tap Gaussian offset shadow in WGSL)
+        if (has_clip_drop_shadow(l)) {
+            const auto& ds = *l.drop_shadow;
+            LayerUniforms us = u;
+            us.ds_r = static_cast<float>(std::clamp(ds.color.r, 0.0, 1.0));
+            us.ds_g = static_cast<float>(std::clamp(ds.color.g, 0.0, 1.0));
+            us.ds_b = static_cast<float>(std::clamp(ds.color.b, 0.0, 1.0));
+            us.ds_opacity = static_cast<float>(std::clamp(ds.opacity, 0.0, 1.0));
+            us.ds_offset_x = static_cast<float>(ds.offset_x / 1920.0);
+            us.ds_offset_y = static_cast<float>(ds.offset_y / 1080.0);
+            us.ds_blur = static_cast<float>(std::clamp(ds.blur, 0.0, 200.0) / 1080.0);
+            us.flags = (pass_slot == 0 ? 1u : 0u) | 2u | 4u; // clear_base if first + lut_bypass + shadow_only
+            std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(pass_slot) * kUniformSlotStride, &us, sizeof(us));
+            prepared.push_back({src_view, impl_->dummy_lut_view, pass_slot});
+            ++pass_slot;
+        }
+
+        // First drawn pass clears base in-shader (flags bit0) instead of uploading a 33MB black frame.
+        u.flags = (pass_slot == 0 ? 1u : 0u) | (bypass_lut ? 2u : 0u);
+        std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(pass_slot) * kUniformSlotStride, &u, sizeof(u));
+        prepared.push_back({src_view, lut_view, pass_slot});
+        ++pass_slot;
     }
 
     wgpuQueueWriteBuffer(impl_->queue, layer_ubuf, 0, impl_->uniform_staging.data(), impl_->uniform_staging.size());
@@ -934,7 +1074,7 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(impl_->device, &ed);
 
     std::vector<WGPUBindGroup> temp_bgs;
-    temp_bgs.reserve(draw_count);
+    temp_bgs.reserve(prepared.size());
 
     for (const auto& p : prepared) {
         WGPUBindGroupEntry entries[6] = {

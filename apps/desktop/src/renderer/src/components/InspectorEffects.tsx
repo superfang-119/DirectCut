@@ -1,13 +1,16 @@
 import React, { useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import {
   normalizeMoveMode,
+  type AxisMove,
   type ChromaKey,
   type Clip,
   type ClipMask,
   type ClipTransform,
   type ColorGrade,
+  type DropShadow,
   type HueSaturation,
   type LevelsAdjust,
   type ScopeMode,
@@ -15,6 +18,8 @@ import {
   type VoiceIsolation
 } from '../types/project'
 import { CurveEditor, type CurveHandle } from './CurveEditor'
+import { CollapsibleSection, ParamValueInput } from './InspectorPrimitives'
+import { hexToRgba, rgbaToHex } from './InspectorTextSolid'
 import { VideoScopesPanel } from './VideoScopesPanel'
 
 const BUILTIN_LOOKS = [
@@ -25,7 +30,8 @@ const BUILTIN_LOOKS = [
   'Pastel',
   'Bleach bypass',
   'Mono',
-  'Cool night'
+  'Cool night',
+  'Faded'
 ]
 
 const HUE_RANGES = [
@@ -37,6 +43,23 @@ const HUE_RANGES = [
   { id: 'blues', label: 'B' },
   { id: 'magentas', label: 'M' }
 ]
+
+// 0.1x (10%) .. 50x (5000%) 对数滑杆映射
+const SPEED_MIN = 0.1
+const SPEED_MAX = 50
+const SPEED_LOG_SPAN = Math.log(SPEED_MAX / SPEED_MIN)
+
+function speedToLogSlider(speed: number): number {
+  const clamped = Math.max(SPEED_MIN, Math.min(SPEED_MAX, speed))
+  return Math.log(clamped / SPEED_MIN) / SPEED_LOG_SPAN
+}
+
+function logSliderToSpeed(t: number): number {
+  const raw = SPEED_MIN * Math.exp(Math.max(0, Math.min(1, t)) * SPEED_LOG_SPAN)
+  if (raw < 2) return Math.round(raw * 20) / 20
+  if (raw < 10) return Math.round(raw * 10) / 10
+  return Math.round(raw * 2) / 2
+}
 
 interface InspectorEffectsProps {
   clip: Clip
@@ -61,12 +84,13 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
   const [hueRange, setHueRange] = useState<string>('master')
   const isVisual = clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid'
   const hasAudio = clip.kind === 'video' || clip.kind === 'audio'
 
   const isCustomCube = Boolean(grade.look && !BUILTIN_LOOKS.includes(grade.look))
-  const levels: LevelsAdjust = clip.levels ?? { on: false, black: 0, white: 255, midtones: 1.0 }
+  const levels: LevelsAdjust = clip.levels ?? { on: false, black: 0, white: 255, midtones: 1.0, midtonesGamma: true }
   const hueSat: HueSaturation = clip.hueSaturation ?? { on: false, shifts: {} }
   const activeShift = hueSat.shifts[hueRange] ?? { hue: 0, saturation: 0, lightness: 0 }
   const chroma: ChromaKey = clip.greenScreen ?? { on: false, blue: false, threshold: 40, feather: 10 }
@@ -82,6 +106,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
     rotation: 0,
     keepOutside: false
   }
+  const dropShadow: DropShadow = {
+    on: clip.dropShadow?.on ?? false,
+    color: clip.dropShadow?.color ?? { r: 0, g: 0, b: 0, a: 1 },
+    opacity: clip.dropShadow?.opacity ?? 0.65,
+    blur: clip.dropShadow?.blur ?? 20,
+    offsetX: clip.dropShadow?.offsetX ?? 0,
+    offsetY: clip.dropShadow?.offsetY ?? (clip.dropShadow?.distance ?? 8)
+  }
   const tf: ClipTransform = clip.transform ?? { scale: 1, x: 0, y: 0 }
   const voiceIso: VoiceIsolation = clip.voiceIsolation ?? { on: false, amount: 85 }
 
@@ -92,13 +124,26 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   }
 
   const updateLevels = (patch: Partial<LevelsAdjust>): void => {
-    const next = { ...levels, ...patch }
+    const next: LevelsAdjust = { ...levels, ...patch, midtonesGamma: true }
     if (next.white <= next.black) next.white = Math.min(255, next.black + 1)
     onUpdateClipLive({ levels: next })
   }
 
   const updateMask = (patch: Partial<ClipMask>): void => {
     onUpdateClipLive({ mask: { ...mask, ...patch } })
+  }
+
+  const updateDropShadow = (patch: Partial<DropShadow>): void => {
+    const next: DropShadow = {
+      on: dropShadow.on,
+      color: dropShadow.color,
+      opacity: dropShadow.opacity,
+      blur: dropShadow.blur,
+      offsetX: dropShadow.offsetX ?? 0,
+      offsetY: dropShadow.offsetY ?? 8,
+      ...patch
+    }
+    onUpdateClipLive({ dropShadow: next })
   }
 
   const updateChroma = (patch: Partial<ChromaKey>): void => {
@@ -123,16 +168,126 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
     ? [
         { id: 'p1', x: zoom.p1 / Math.max(0.05, clip.duration), y: zoom.mode === 'out' ? 0.85 : 0.15 },
         { id: 'p2', x: zoom.p2 / Math.max(0.05, clip.duration), y: 0.85 },
-        { id: 'p3', x: zoom.p3 / Math.max(0.05, clip.duration), y: zoom.mode === 'in' ? 0.85 : 0.85 },
+        { id: 'p3', x: zoom.p3 / Math.max(0.05, clip.duration), y: 0.85 },
         { id: 'p4', x: zoom.p4 / Math.max(0.05, clip.duration), y: zoom.mode === 'in' ? 0.85 : 0.15 }
       ]
     : []
+
+  const buildAxisHandles = (axis: AxisMove | undefined): CurveHandle[] => {
+    if (!axis) return []
+    const dur = Math.max(0.05, clip.duration)
+    return [
+      { id: 'p1', x: axis.p1 / dur, y: axis.mode === 'out' ? 0.85 : 0.15 },
+      { id: 'p2', x: axis.p2 / dur, y: 0.85 },
+      { id: 'p3', x: axis.p3 / dur, y: 0.85 },
+      { id: 'p4', x: axis.p4 / dur, y: axis.mode === 'in' ? 0.85 : 0.15 }
+    ]
+  }
+
+  const renderAxisGraph = (axisKey: 'xMove' | 'yMove', label: string, targetVal: number): React.ReactNode => {
+    const axis = tf[axisKey]
+    const activeMode = axis ? normalizeMoveMode(axis.mode) : 'off'
+    return (
+      <div className="axis-move-block">
+        <div className="axis-move-head">
+          <span className="axis-move-label">{label}</span>
+          <div style={{ display: 'flex', gap: 3, flex: 1 }}>
+            {(['off', 'in', 'inOut', 'out'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                className={`tool-btn ${activeMode === m ? 'active' : ''}`}
+                style={{ flex: 1, height: 19, fontSize: 10, padding: 0 }}
+                onClick={() => {
+                  if (m === 'off') {
+                    updateTransform({ [axisKey]: undefined })
+                  } else {
+                    const d = Math.max(0.2, clip.duration)
+                    const span = Math.min(d * 0.3, 1.5)
+                    const nextAxis: AxisMove = {
+                      mode: m,
+                      from: axis?.from ?? (axisKey === 'xMove' ? -0.18 : 0.18),
+                      p1: 0,
+                      p2: m === 'out' ? 0 : span,
+                      p3: m === 'in' ? d : Math.max(span, d - span),
+                      p4: d,
+                      smooth: axis?.smooth ?? true
+                    }
+                    updateTransform({ [axisKey]: nextAxis })
+                  }
+                  onCommit()
+                }}
+              >
+                {m === 'inOut' ? 'In/Out' : m.toUpperCase()}
+              </button>
+            ))}
+          </div>
+        </div>
+        {axis && (
+          <>
+            <div className="param-row" style={{ gridTemplateColumns: '64px 1fr 48px' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{ex.lblFrom}</span>
+              <input
+                type="range"
+                min={-1}
+                max={1}
+                step={0.01}
+                value={axis.from}
+                onChange={(e) => updateTransform({ [axisKey]: { ...axis, from: Number(e.target.value) } })}
+                onMouseUp={onCommit}
+              />
+              <ParamValueInput
+                value={axis.from}
+                min={-1}
+                max={1}
+                step={0.01}
+                display={axis.from.toFixed(2)}
+                language={language}
+                onChange={(v) => updateTransform({ [axisKey]: { ...axis, from: v } })}
+                onCommit={onCommit}
+              />
+            </div>
+            <div className="inspector-subrow" style={{ marginBottom: 4 }}>
+              <label className="inspector-check">
+                <input
+                  type="checkbox"
+                  checked={axis.smooth}
+                  onChange={(e) => {
+                    updateTransform({ [axisKey]: { ...axis, smooth: e.target.checked } })
+                    onCommit()
+                  }}
+                />
+                <span>{ex.lblSmoothEase}</span>
+              </label>
+            </div>
+            <CurveEditor
+              height={76}
+              handles={buildAxisHandles(axis)}
+              smooth={axis.smooth}
+              baselineY={0.15}
+              yLabels={[targetVal.toFixed(2), axis.from.toFixed(2)]}
+              onChange={(id, nx) => {
+                const t = nx * clip.duration
+                const next = { ...axis }
+                if (id === 'p1') next.p1 = Math.min(t, next.p2)
+                else if (id === 'p2') next.p2 = Math.max(next.p1, Math.min(t, next.p3))
+                else if (id === 'p3') next.p3 = Math.max(next.p2, Math.min(t, next.p4))
+                else if (id === 'p4') next.p4 = Math.max(next.p3, t)
+                updateTransform({ [axisKey]: next })
+              }}
+              onCommit={onCommit}
+            />
+          </>
+        )}
+      </div>
+    )
+  }
 
   // SpeedRamp 76pt curve handles (normalized against 0.25x .. 4.0x)
   const ramp = clip.ramp
   const speedToNorm = (sp: number): number => Math.max(0, Math.min(1, (sp - 0.25) / 3.75))
   const normToSpeed = (ny: number): number => Math.round((0.25 + ny * 3.75) * 20) / 20
-  const rampSpan = Math.max(0.1, clip.duration * Math.max(0.25, clip.speed))
+  const rampSpan = Math.max(0.1, clip.duration * Math.max(0.1, clip.speed))
   const rampHandles: CurveHandle[] = ramp
     ? [
         { id: 'inFrom', x: Math.min(1, Math.max(0, (ramp.inFrom - clip.sourceStart) / rampSpan)), y: speedToNorm(ramp.startSpeed) },
@@ -142,17 +297,29 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
       ]
     : []
 
+  const hueSatModified = hueSat.on && Object.values(hueSat.shifts).some((s) => s.hue !== 0 || s.saturation !== 0 || s.lightness !== 0)
+  const tfModified = Math.abs(tf.scale - 1) > 1e-3 || Math.abs(tf.x) > 1e-3 || Math.abs(tf.y) > 1e-3 || Boolean(tf.zoom || tf.xMove || tf.yMove)
+  const speedModified = Math.abs(clip.speed - 1) > 1e-3 || Boolean(ramp)
+
   return (
     <>
       {isVisual && (
         <>
           {/* Look & .cube 3D LUT */}
-          <div>
-            <div className="section-label" style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>{ex.secLookLut}</span>
+          <CollapsibleSection
+            id="look"
+            title={ex.secLookLut}
+            language={language}
+            modified={Boolean(grade.look)}
+            onResetSection={() => {
+              onUpdateGrade({ look: undefined, lookIntensity: 1 })
+              onCommit()
+            }}
+            headerRight={
               <div style={{ display: 'flex', gap: 3 }}>
                 {grade.look && (
                   <button
+                    type="button"
                     className="tool-btn"
                     style={{ height: 18, fontSize: 10, padding: '0 6px', color: '#ff6b5b' }}
                     onClick={() => {
@@ -164,11 +331,12 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                     ×
                   </button>
                 )}
-                <button className="tool-btn" style={{ height: 18, fontSize: 10, padding: '0 6px' }} onClick={() => void handlePickCube()}>
+                <button type="button" className="tool-btn" style={{ height: 18, fontSize: 10, padding: '0 6px' }} onClick={() => void handlePickCube()}>
                   +.cube
                 </button>
               </div>
-            </div>
+            }
+          >
             <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblLook}</span>
               <select
@@ -207,16 +375,32 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                   onChange={(e) => onUpdateGrade({ lookIntensity: Number(e.target.value) })}
                   onMouseUp={onCommit}
                 />
-                <span className="param-val mono">{Math.round(grade.lookIntensity * 100)}%</span>
+                <ParamValueInput
+                  value={Math.round(grade.lookIntensity * 100)}
+                  min={0}
+                  max={100}
+                  step={1}
+                  display={`${Math.round(grade.lookIntensity * 100)}%`}
+                  language={language}
+                  onChange={(v) => onUpdateGrade({ lookIntensity: v / 100 })}
+                  onCommit={onCommit}
+                />
               </div>
             )}
-          </div>
+          </CollapsibleSection>
 
-          {/* Levels + 3-in-1 Live Video Scopes (Histogram / Luma Waveform / RGB Parade) */}
-          <div>
-            <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>{ex.secScopesLevels}</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {/* Levels + 3-in-1 Live Video Scopes */}
+          <CollapsibleSection
+            id="levels"
+            title={ex.secScopesLevels}
+            language={language}
+            modified={levels.on}
+            onResetSection={() => {
+              onUpdateClipLive({ levels: { on: false, black: 0, white: 255, midtones: 1.0, midtonesGamma: true } })
+              onCommit()
+            }}
+            headerRight={
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                 <div className="scope-mode-tabs">
                   {(
                     [
@@ -247,7 +431,8 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                   Lv
                 </label>
               </div>
-            </div>
+            }
+          >
             <VideoScopesPanel
               scopeMode={scopeMode}
               levelsOn={levels.on}
@@ -265,7 +450,16 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onChange={(e) => updateLevels({ on: true, black: Number(e.target.value) })}
                 onMouseUp={onCommit}
               />
-              <span className="param-val mono">{Math.round(levels.black)}</span>
+              <ParamValueInput
+                value={Math.round(levels.black)}
+                min={0}
+                max={240}
+                step={1}
+                display={`${Math.round(levels.black)}`}
+                language={language}
+                onChange={(v) => updateLevels({ on: true, black: v })}
+                onCommit={onCommit}
+              />
             </div>
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{tr.midtones}</span>
@@ -278,7 +472,16 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onChange={(e) => updateLevels({ on: true, midtones: Number(e.target.value) })}
                 onMouseUp={onCommit}
               />
-              <span className="param-val mono">{levels.midtones.toFixed(2)}</span>
+              <ParamValueInput
+                value={levels.midtones}
+                min={0.1}
+                max={4.0}
+                step={0.02}
+                display={levels.midtones.toFixed(2)}
+                language={language}
+                onChange={(v) => updateLevels({ on: true, midtones: v })}
+                onCommit={onCommit}
+              />
             </div>
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblWhite}</span>
@@ -291,14 +494,31 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onChange={(e) => updateLevels({ on: true, white: Number(e.target.value) })}
                 onMouseUp={onCommit}
               />
-              <span className="param-val mono">{Math.round(levels.white)}</span>
+              <ParamValueInput
+                value={Math.round(levels.white)}
+                min={15}
+                max={255}
+                step={1}
+                display={`${Math.round(levels.white)}`}
+                language={language}
+                onChange={(v) => updateLevels({ on: true, white: v })}
+                onCommit={onCommit}
+              />
             </div>
-          </div>
+          </CollapsibleSection>
 
           {/* 7-Range Hue / Saturation */}
-          <div>
-            <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>{ex.secHueSat}</span>
+          <CollapsibleSection
+            id="huesat"
+            title={ex.secHueSat}
+            language={language}
+            modified={hueSatModified}
+            defaultOpen={false}
+            onResetSection={() => {
+              onUpdateClipLive({ hueSaturation: { on: false, shifts: {} } })
+              onCommit()
+            }}
+            headerRight={
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -310,11 +530,13 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 />
                 {ex.lblOn}
               </label>
-            </div>
+            }
+          >
             <div style={{ display: 'flex', gap: 3, marginBottom: 6 }}>
               {HUE_RANGES.map((r) => (
                 <button
                   key={r.id}
+                  type="button"
                   className={`tool-btn ${hueRange === r.id ? 'active' : ''}`}
                   style={{ flex: 1, height: 20, fontSize: 10, padding: 0 }}
                   onClick={() => setHueRange(r.id)}
@@ -334,7 +556,16 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onChange={(e) => updateHueShift({ hue: Number(e.target.value) })}
                 onMouseUp={onCommit}
               />
-              <span className="param-val mono">{Math.round(activeShift.hue)}°</span>
+              <ParamValueInput
+                value={Math.round(activeShift.hue)}
+                min={-180}
+                max={180}
+                step={1}
+                display={`${Math.round(activeShift.hue)}°`}
+                language={language}
+                onChange={(v) => updateHueShift({ hue: v })}
+                onCommit={onCommit}
+              />
             </div>
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblSat}</span>
@@ -347,7 +578,16 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onChange={(e) => updateHueShift({ saturation: Number(e.target.value) })}
                 onMouseUp={onCommit}
               />
-              <span className="param-val mono">{Math.round(activeShift.saturation)}</span>
+              <ParamValueInput
+                value={Math.round(activeShift.saturation)}
+                min={-100}
+                max={100}
+                step={1}
+                display={`${Math.round(activeShift.saturation)}`}
+                language={language}
+                onChange={(v) => updateHueShift({ saturation: v })}
+                onCommit={onCommit}
+              />
             </div>
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblLight}</span>
@@ -360,14 +600,31 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onChange={(e) => updateHueShift({ lightness: Number(e.target.value) })}
                 onMouseUp={onCommit}
               />
-              <span className="param-val mono">{Math.round(activeShift.lightness)}</span>
+              <ParamValueInput
+                value={Math.round(activeShift.lightness)}
+                min={-100}
+                max={100}
+                step={1}
+                display={`${Math.round(activeShift.lightness)}`}
+                language={language}
+                onChange={(v) => updateHueShift({ lightness: v })}
+                onCommit={onCommit}
+              />
             </div>
-          </div>
+          </CollapsibleSection>
 
           {/* Green / Blue Screen Chroma Key */}
-          <div>
-            <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>{ex.secChromaKey}</span>
+          <CollapsibleSection
+            id="chroma"
+            title={ex.secChromaKey}
+            language={language}
+            modified={chroma.on}
+            defaultOpen={false}
+            onResetSection={() => {
+              onUpdateClipLive({ greenScreen: { on: false, blue: false, threshold: 40, feather: 10 } })
+              onCommit()
+            }}
+            headerRight={
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -379,11 +636,13 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 />
                 {ex.lblOn}
               </label>
-            </div>
+            }
+          >
             {chroma.on && (
               <>
                 <div style={{ display: 'flex', gap: 4, marginBottom: 6 }}>
                   <button
+                    type="button"
                     className={`tool-btn ${!chroma.blue ? 'active' : ''}`}
                     style={{ flex: 1, height: 22, fontSize: 11 }}
                     onClick={() => {
@@ -394,6 +653,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                     {ex.lblGreenScreen}
                   </button>
                   <button
+                    type="button"
                     className={`tool-btn ${chroma.blue ? 'active' : ''}`}
                     style={{ flex: 1, height: 22, fontSize: 11 }}
                     onClick={() => {
@@ -415,7 +675,16 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                     onChange={(e) => updateChroma({ threshold: Number(e.target.value) })}
                     onMouseUp={onCommit}
                   />
-                  <span className="param-val mono">{Math.round(chroma.threshold)}</span>
+                  <ParamValueInput
+                    value={Math.round(chroma.threshold)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(chroma.threshold)}`}
+                    language={language}
+                    onChange={(v) => updateChroma({ threshold: v })}
+                    onCommit={onCommit}
+                  />
                 </div>
                 <div className="param-row">
                   <span style={{ color: 'var(--text-dim)' }}>{ex.lblFeather}</span>
@@ -428,16 +697,46 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                     onChange={(e) => updateChroma({ feather: Number(e.target.value) })}
                     onMouseUp={onCommit}
                   />
-                  <span className="param-val mono">{Math.round(chroma.feather)}</span>
+                  <ParamValueInput
+                    value={Math.round(chroma.feather)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(chroma.feather)}`}
+                    language={language}
+                    onChange={(v) => updateChroma({ feather: v })}
+                    onCommit={onCommit}
+                  />
                 </div>
               </>
             )}
-          </div>
+          </CollapsibleSection>
 
-          {/* Rounded Feather Mask */}
-          <div>
-            <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>{ex.secMask}</span>
+          {/* Rounded Feather Mask (with Rotation + Keep Outside Invert) */}
+          <CollapsibleSection
+            id="mask"
+            title={ex.secMask}
+            language={language}
+            modified={mask.on}
+            defaultOpen={false}
+            onResetSection={() => {
+              onUpdateClipLive({
+                mask: {
+                  on: false,
+                  x: 0.5,
+                  y: 0.5,
+                  width: 0.65,
+                  height: 0.65,
+                  feather: 12,
+                  corners: 16,
+                  shadow: 20,
+                  rotation: 0,
+                  keepOutside: false
+                }
+              })
+              onCommit()
+            }}
+            headerRight={
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -449,60 +748,311 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 />
                 {ex.lblOn}
               </label>
-            </div>
+            }
+          >
             {mask.on && (
               <>
                 <div className="param-row">
                   <span style={{ color: 'var(--text-dim)' }}>{ex.lblWidth}</span>
                   <input type="range" min={0.05} max={1.5} step={0.01} value={mask.width} onChange={(e) => updateMask({ width: Number(e.target.value) })} onMouseUp={onCommit} />
-                  <span className="param-val mono">{Math.round(mask.width * 100)}%</span>
+                  <ParamValueInput
+                    value={Math.round(mask.width * 100)}
+                    min={5}
+                    max={150}
+                    step={1}
+                    display={`${Math.round(mask.width * 100)}%`}
+                    language={language}
+                    onChange={(v) => updateMask({ width: v / 100 })}
+                    onCommit={onCommit}
+                  />
                 </div>
                 <div className="param-row">
                   <span style={{ color: 'var(--text-dim)' }}>{ex.lblHeight}</span>
                   <input type="range" min={0.05} max={1.5} step={0.01} value={mask.height} onChange={(e) => updateMask({ height: Number(e.target.value) })} onMouseUp={onCommit} />
-                  <span className="param-val mono">{Math.round(mask.height * 100)}%</span>
+                  <ParamValueInput
+                    value={Math.round(mask.height * 100)}
+                    min={5}
+                    max={150}
+                    step={1}
+                    display={`${Math.round(mask.height * 100)}%`}
+                    language={language}
+                    onChange={(v) => updateMask({ height: v / 100 })}
+                    onCommit={onCommit}
+                  />
                 </div>
                 <div className="param-row">
                   <span style={{ color: 'var(--text-dim)' }}>{ex.lblCorners}</span>
                   <input type="range" min={0} max={100} step={1} value={mask.corners} onChange={(e) => updateMask({ corners: Number(e.target.value) })} onMouseUp={onCommit} />
-                  <span className="param-val mono">{Math.round(mask.corners)}%</span>
+                  <ParamValueInput
+                    value={Math.round(mask.corners)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(mask.corners)}%`}
+                    language={language}
+                    onChange={(v) => updateMask({ corners: v })}
+                    onCommit={onCommit}
+                  />
                 </div>
                 <div className="param-row">
                   <span style={{ color: 'var(--text-dim)' }}>{ex.lblFeather}</span>
                   <input type="range" min={0} max={150} step={1} value={mask.feather} onChange={(e) => updateMask({ feather: Number(e.target.value) })} onMouseUp={onCommit} />
-                  <span className="param-val mono">{Math.round(mask.feather)}</span>
+                  <ParamValueInput
+                    value={Math.round(mask.feather)}
+                    min={0}
+                    max={150}
+                    step={1}
+                    display={`${Math.round(mask.feather)}`}
+                    language={language}
+                    onChange={(v) => updateMask({ feather: v })}
+                    onCommit={onCommit}
+                  />
+                </div>
+                <div className="param-row">
+                  <span style={{ color: 'var(--text-dim)' }}>{wb.lblRotation}</span>
+                  <input
+                    type="range"
+                    min={-180}
+                    max={180}
+                    step={1}
+                    value={mask.rotation ?? 0}
+                    onChange={(e) => updateMask({ rotation: Number(e.target.value) })}
+                    onMouseUp={onCommit}
+                  />
+                  <ParamValueInput
+                    value={Math.round(mask.rotation ?? 0)}
+                    min={-180}
+                    max={180}
+                    step={1}
+                    display={`${Math.round(mask.rotation ?? 0)}°`}
+                    language={language}
+                    onChange={(v) => updateMask({ rotation: v })}
+                    onCommit={onCommit}
+                  />
                 </div>
                 <div className="param-row">
                   <span style={{ color: 'var(--text-dim)' }}>{ex.lblShadow}</span>
                   <input type="range" min={0} max={100} step={1} value={mask.shadow} onChange={(e) => updateMask({ shadow: Number(e.target.value) })} onMouseUp={onCommit} />
-                  <span className="param-val mono">{Math.round(mask.shadow)}</span>
+                  <ParamValueInput
+                    value={Math.round(mask.shadow)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(mask.shadow)}`}
+                    language={language}
+                    onChange={(v) => updateMask({ shadow: v })}
+                    onCommit={onCommit}
+                  />
+                </div>
+                <div className="inspector-subrow" style={{ marginTop: 4 }}>
+                  <label className="inspector-check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(mask.keepOutside)}
+                      onChange={(e) => {
+                        updateMask({ keepOutside: e.target.checked })
+                        onCommit()
+                      }}
+                    />
+                    <span>{wb.lblInvertMask}</span>
+                  </label>
                 </div>
               </>
             )}
-          </div>
+          </CollapsibleSection>
 
-          {/* Transform + 76pt Zoom Curve */}
-          <div>
-            <div className="section-label" style={{ marginBottom: 6 }}>{ex.secTransformZoom}</div>
+          {/* Standalone Drop Shadow (shared contract Clip.dropShadow) */}
+          <CollapsibleSection
+            id="dropShadow"
+            title={wb.secDropShadow}
+            language={language}
+            modified={dropShadow.on}
+            defaultOpen={false}
+            onResetSection={() => {
+              onUpdateClipLive({
+                dropShadow: { on: false, color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 0.65, blur: 20, offsetX: 0, offsetY: 8 }
+              })
+              onCommit()
+            }}
+            headerRight={
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={dropShadow.on}
+                  onChange={(e) => {
+                    updateDropShadow({ on: e.target.checked })
+                    onCommit()
+                  }}
+                />
+                {ex.lblOn}
+              </label>
+            }
+          >
+            {dropShadow.on && (
+              <>
+                <div className="param-row" style={{ gridTemplateColumns: '64px 1fr 48px' }}>
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblColor}</span>
+                  <input
+                    type="color"
+                    className="color-input-swatch"
+                    value={rgbaToHex(dropShadow.color)}
+                    onChange={(e) => {
+                      updateDropShadow({ color: hexToRgba(e.target.value, 1) })
+                      onCommit()
+                    }}
+                  />
+                  <span className="param-val mono">{rgbaToHex(dropShadow.color)}</span>
+                </div>
+                <div className="param-row">
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblOpacity}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={dropShadow.opacity}
+                    onChange={(e) => updateDropShadow({ opacity: Number(e.target.value) })}
+                    onMouseUp={onCommit}
+                  />
+                  <ParamValueInput
+                    value={Math.round(dropShadow.opacity * 100)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(dropShadow.opacity * 100)}%`}
+                    language={language}
+                    onChange={(v) => updateDropShadow({ opacity: v / 100 })}
+                    onCommit={onCommit}
+                  />
+                </div>
+                <div className="param-row">
+                  <span style={{ color: 'var(--text-dim)' }}>{ex.lblBlur}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={dropShadow.blur}
+                    onChange={(e) => updateDropShadow({ blur: Number(e.target.value) })}
+                    onMouseUp={onCommit}
+                  />
+                  <ParamValueInput
+                    value={Math.round(dropShadow.blur)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(dropShadow.blur)}`}
+                    language={language}
+                    onChange={(v) => updateDropShadow({ blur: v })}
+                    onCommit={onCommit}
+                  />
+                </div>
+                <div className="param-row">
+                  <span style={{ color: 'var(--text-dim)' }}>{wb.lblOffsetX}</span>
+                  <input
+                    type="range"
+                    min={-100}
+                    max={100}
+                    step={1}
+                    value={dropShadow.offsetX ?? 0}
+                    onChange={(e) => updateDropShadow({ offsetX: Number(e.target.value) })}
+                    onMouseUp={onCommit}
+                  />
+                  <ParamValueInput
+                    value={Math.round(dropShadow.offsetX ?? 0)}
+                    min={-100}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(dropShadow.offsetX ?? 0)}`}
+                    language={language}
+                    onChange={(v) => updateDropShadow({ offsetX: v })}
+                    onCommit={onCommit}
+                  />
+                </div>
+                <div className="param-row">
+                  <span style={{ color: 'var(--text-dim)' }}>{wb.lblOffsetY}</span>
+                  <input
+                    type="range"
+                    min={-100}
+                    max={100}
+                    step={1}
+                    value={dropShadow.offsetY ?? 8}
+                    onChange={(e) => updateDropShadow({ offsetY: Number(e.target.value) })}
+                    onMouseUp={onCommit}
+                  />
+                  <ParamValueInput
+                    value={Math.round(dropShadow.offsetY ?? 8)}
+                    min={-100}
+                    max={100}
+                    step={1}
+                    display={`${Math.round(dropShadow.offsetY ?? 8)}`}
+                    language={language}
+                    onChange={(v) => updateDropShadow({ offsetY: v })}
+                    onCommit={onCommit}
+                  />
+                </div>
+              </>
+            )}
+          </CollapsibleSection>
+
+          {/* Transform + 76pt Zoom Curve + X/Y AxisMove Curves */}
+          <CollapsibleSection
+            id="transform"
+            title={ex.secTransformZoom}
+            language={language}
+            modified={tfModified}
+            onResetSection={() => {
+              onUpdateClipLive({ transform: { scale: 1, x: 0, y: 0 } })
+              onCommit()
+            }}
+          >
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblScale}</span>
               <input type="range" min={0.1} max={4} step={0.02} value={tf.scale} onChange={(e) => updateTransform({ scale: Number(e.target.value) })} onMouseUp={onCommit} />
-              <span className="param-val mono">{tf.scale.toFixed(2)}×</span>
+              <ParamValueInput
+                value={tf.scale}
+                min={0.1}
+                max={4}
+                step={0.02}
+                display={`${tf.scale.toFixed(2)}×`}
+                language={language}
+                onChange={(v) => updateTransform({ scale: v })}
+                onCommit={onCommit}
+              />
             </div>
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblPosX}</span>
               <input type="range" min={-1} max={1} step={0.01} value={tf.x} onChange={(e) => updateTransform({ x: Number(e.target.value) })} onMouseUp={onCommit} />
-              <span className="param-val mono">{tf.x.toFixed(2)}</span>
+              <ParamValueInput
+                value={tf.x}
+                min={-1}
+                max={1}
+                step={0.01}
+                display={tf.x.toFixed(2)}
+                language={language}
+                onChange={(v) => updateTransform({ x: v })}
+                onCommit={onCommit}
+              />
             </div>
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblPosY}</span>
               <input type="range" min={-1} max={1} step={0.01} value={tf.y} onChange={(e) => updateTransform({ y: Number(e.target.value) })} onMouseUp={onCommit} />
-              <span className="param-val mono">{tf.y.toFixed(2)}</span>
+              <ParamValueInput
+                value={tf.y}
+                min={-1}
+                max={1}
+                step={0.01}
+                display={tf.y.toFixed(2)}
+                language={language}
+                onChange={(v) => updateTransform({ y: v })}
+                onCommit={onCommit}
+              />
             </div>
             <div style={{ display: 'flex', gap: 3, margin: '6px 0' }}>
               {(['off', 'in', 'inOut', 'out'] as const).map((m) => (
                 <button
                   key={m}
+                  type="button"
                   className={`tool-btn ${(zoom ? normalizeMoveMode(zoom.mode) : 'off') === m ? 'active' : ''}`}
                   style={{ flex: 1, height: 20, fontSize: 10, padding: 0 }}
                   onClick={() => {
@@ -544,7 +1094,16 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                     onChange={(e) => updateTransform({ zoom: { ...zoom, from: Number(e.target.value) } })}
                     onMouseUp={onCommit}
                   />
-                  <span className="param-val mono">{(zoom.from ?? 1.0).toFixed(2)}×</span>
+                  <ParamValueInput
+                    value={zoom.from ?? 1.0}
+                    min={0.5}
+                    max={2.5}
+                    step={0.02}
+                    display={`${(zoom.from ?? 1.0).toFixed(2)}×`}
+                    language={language}
+                    onChange={(v) => updateTransform({ zoom: { ...zoom, from: v } })}
+                    onCommit={onCommit}
+                  />
                 </div>
                 <div className="inspector-subrow" style={{ marginBottom: 4 }}>
                   <label className="inspector-check">
@@ -578,15 +1137,29 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 />
               </>
             )}
-          </div>
+
+            {/* X / Y AxisMove Motion Curves */}
+            <div className="axis-move-section">
+              <div className="axis-move-title">{wb.secAxisMove}</div>
+              {renderAxisGraph('xMove', wb.lblAxisX, tf.x)}
+              {renderAxisGraph('yMove', wb.lblAxisY, tf.y)}
+            </div>
+          </CollapsibleSection>
         </>
       )}
 
-      {/* Speed & 76pt SpeedRamp Curve + WSOLA Pitch Preservation */}
+      {/* Speed (10% - 5000% log slider) & 76pt SpeedRamp Curve + WSOLA Pitch Preservation */}
       {(clip.kind === 'video' || clip.kind === 'audio') && (
-        <div>
-          <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span>{ex.secSpeedRamp}</span>
+        <CollapsibleSection
+          id="speed"
+          title={ex.secSpeedRamp}
+          language={language}
+          modified={speedModified}
+          onResetSection={() => {
+            onUpdateClipLive({ speed: 1, ramp: undefined, preservePitch: true })
+            onCommit()
+          }}
+          headerRight={
             <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -611,19 +1184,38 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               />
               {ex.lblRamp}
             </label>
-          </div>
+          }
+        >
           <div className="param-row">
             <span style={{ color: 'var(--text-dim)' }}>{ex.lblSpeed}</span>
             <input
               type="range"
-              min={0.25}
-              max={4}
-              step={0.05}
-              value={clip.speed}
-              onChange={(e) => onUpdateClipLive({ speed: Number(e.target.value) })}
+              min={0}
+              max={1}
+              step={0.005}
+              value={speedToLogSlider(clip.speed)}
+              onChange={(e) => onUpdateClipLive({ speed: logSliderToSpeed(Number(e.target.value)) })}
               onMouseUp={onCommit}
             />
-            <span className="param-val mono">{clip.speed.toFixed(2)}×</span>
+            <ParamValueInput
+              value={Math.round(clip.speed * 100)}
+              min={10}
+              max={5000}
+              step={5}
+              display={`${Math.round(clip.speed * 100)}%`}
+              language={language}
+              parseDisplay={(raw) => {
+                const s = raw.trim().toLowerCase()
+                if (s.endsWith('x') || s.endsWith('×')) {
+                  const n = Number(s.slice(0, -1))
+                  return Number.isFinite(n) ? n * 100 : null
+                }
+                const n = Number(s.replace(/%$/, ''))
+                return Number.isFinite(n) ? n : null
+              }}
+              onChange={(pct) => onUpdateClipLive({ speed: Math.max(SPEED_MIN, Math.min(SPEED_MAX, pct / 100)) })}
+              onCommit={onCommit}
+            />
           </div>
           <div className="inspector-subrow" style={{ marginTop: 4, marginBottom: 4 }}>
             <label className="inspector-check">
@@ -669,14 +1261,22 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               onCommit={onCommit}
             />
           )}
-        </div>
+        </CollapsibleSection>
       )}
 
       {/* Voice Isolation (Ephraim-Malah MMSE-LSA + DeepFilterNet3 Hook) */}
       {hasAudio && (
-        <div>
-          <div className="section-label" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span>{ex.secVoiceIso}</span>
+        <CollapsibleSection
+          id="voiceIso"
+          title={ex.secVoiceIso}
+          language={language}
+          modified={voiceIso.on}
+          defaultOpen={false}
+          onResetSection={() => {
+            onUpdateClipLive({ voiceIsolation: { on: false, amount: 85 } })
+            onCommit()
+          }}
+          headerRight={
             <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -688,7 +1288,8 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               />
               {ex.lblOn}
             </label>
-          </div>
+          }
+        >
           {voiceIso.on && (
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblAmount}</span>
@@ -701,10 +1302,19 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onChange={(e) => onUpdateClipLive({ voiceIsolation: { on: true, amount: Number(e.target.value) } })}
                 onMouseUp={onCommit}
               />
-              <span className="param-val mono">{Math.round(voiceIso.amount)}%</span>
+              <ParamValueInput
+                value={Math.round(voiceIso.amount)}
+                min={0}
+                max={100}
+                step={1}
+                display={`${Math.round(voiceIso.amount)}%`}
+                language={language}
+                onChange={(v) => onUpdateClipLive({ voiceIsolation: { on: true, amount: v } })}
+                onCommit={onCommit}
+              />
             </div>
           )}
-        </div>
+        </CollapsibleSection>
       )}
     </>
   )

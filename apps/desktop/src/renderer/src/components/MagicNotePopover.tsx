@@ -10,6 +10,42 @@ interface MagicNotePopoverProps {
   onDone: () => void
 }
 
+const MD_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g
+
+/**
+ * 安全渲染含 Markdown 链接 [label](https://...) 的文本，严格仅允许 http/https 协议。
+ */
+function renderSafeRichText(text: string): React.ReactNode {
+  const nodes: React.ReactNode[] = []
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  MD_LINK_RE.lastIndex = 0
+  let keyIdx = 0
+  while ((match = MD_LINK_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index))
+    }
+    const label = match[1]
+    const href = match[2]
+    nodes.push(
+      <a
+        key={`lnk-${keyIdx++}`}
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="magic-note-link"
+      >
+        {label}
+      </a>
+    )
+    lastIndex = match.index + match[0].length
+  }
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex))
+  }
+  return nodes.length > 0 ? nodes : text
+}
+
 export const MagicNotePopover: React.FC<MagicNotePopoverProps> = ({
   note,
   undoLabel,
@@ -42,8 +78,10 @@ export const MagicNotePopover: React.FC<MagicNotePopoverProps> = ({
     if (!note) return
     const onKey = (e: KeyboardEvent): void => {
       if (e.isComposing || e.keyCode === 229) return
-      // Escape closes popover; Space intentionally falls through so user can play/pause preview while reviewing!
-      if (e.key === 'Escape') {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      // Escape and Return close popover; Space intentionally falls through so user can play/pause preview!
+      if (e.key === 'Escape' || e.key === 'Enter') {
         e.preventDefault()
         onDone()
       }
@@ -69,9 +107,9 @@ export const MagicNotePopover: React.FC<MagicNotePopoverProps> = ({
         <span className="magic-note-space mono">{spaceHint}</span>
       </div>
 
-      <div className="magic-note-body">{note.text}</div>
+      <div className="magic-note-body">{renderSafeRichText(note.text)}</div>
 
-      {note.detail && <div className="magic-note-detail mono">{note.detail}</div>}
+      {note.detail && <div className="magic-note-detail mono">{renderSafeRichText(note.detail)}</div>}
 
       <div className="magic-note-actions">
         {note.changed && (

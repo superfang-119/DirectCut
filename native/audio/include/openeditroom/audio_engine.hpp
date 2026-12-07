@@ -20,6 +20,10 @@ struct AudioMeterSnapshot {
     float peak_r = 0.0f;
     float rms_l = 0.0f;
     float rms_r = 0.0f;
+    float db_l = -96.0f;
+    float db_r = -96.0f;
+    float peak_hold_db_l = -96.0f;
+    float peak_hold_db_r = -96.0f;
     bool clipped = false;
     double timeline_sec = 0.0;
     bool playing = false;
@@ -173,6 +177,11 @@ public:
     double timeline_time() const;
     bool is_playing() const;
     AudioMeterSnapshot meter_snapshot() const;
+
+    /// Converts linear amplitude peak to dBFS (clamped at -96.0 dB noise floor).
+    static float linear_to_dbfs(float peak);
+    /// Advances broadcast peak-hold ballistics: 1.2s hold window followed by 18 dB/s smooth decay.
+    static void advance_peak_hold_db(float cur_db, float& hold_db, double& hold_remaining_sec, double dt_sec);
 
 private:
     struct Impl;

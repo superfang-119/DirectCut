@@ -3863,6 +3863,361 @@ void test_wave_a_p0_parity_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_wave_b_p1_parity_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_waveb_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    // ------------------------------------------------------------------------
+    // [P1-1a] Clip.drop_shadow real GPU shadow rendering + .room offsetX/Y roundtrip & legacy distance compat
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t W = 64, H = 64;
+        std::vector<uint8_t> white_bg(W * H * 4, 240);
+        for (size_t i = 3; i < white_bg.size(); i += 4) white_bg[i] = 255;
+
+        CompositeLayer l_bg;
+        l_bg.src_width = W; l_bg.src_height = H; l_bg.src_rgba = white_bg.data();
+
+        CompositeLayer l_card;
+        l_card.is_solid = true;
+        l_card.solid_color = RGBA{0.1, 0.2, 0.95, 1.0}; // Blue card centered at 0.4 scale -> [19..45, 19..45]
+        l_card.scale = 0.4;
+        DropShadow ds;
+        ds.on = true;
+        ds.color = RGBA{0.95, 0.05, 0.05, 1.0}; // Bright red shadow for unambiguous pixel proof
+        ds.opacity = 0.9;
+        ds.blur = 8.0;
+        ds.offset_x = 240.0; // +12.5% width (+8px right)
+        ds.offset_y = 135.0; // +12.5% height (+8px down)
+        l_card.drop_shadow = ds;
+
+        const auto out = gpu.compose_frame({l_bg, l_card}, W, H);
+        // Card center (32,32) is blue; shadow zone outside bottom-right edge (48,48) is red-tinted; top-left (6,6) stays white
+        const size_t ctr = (32u * W + 32u) * 4u;
+        const size_t shd = (48u * W + 48u) * 4u;
+        const size_t tlp = (6u * W + 6u) * 4u;
+        const bool gpu_ds_ok = !out.empty() &&
+            out[ctr + 2] > 200 && out[ctr + 0] < 60 &&
+            out[shd + 0] > out[shd + 2] + 80 && out[shd + 2] < 150 &&
+            out[tlp + 0] > 230 && out[tlp + 1] > 230 && out[tlp + 2] > 230;
+
+        // .room roundtrip + legacy `distance` fallback
+        Project dp = Project::make_default();
+        Clip c; c.id = "c-ds"; c.track_id = dp.video_tracks[0].id; c.kind = ClipKind::Solid; c.duration = 2.0;
+        c.drop_shadow = ds;
+        dp.clips.push_back(c);
+        SavedDocument doc; doc.project = dp;
+        const std::string saved = serialize_room(doc);
+        const SavedDocument rt = parse_room(saved);
+        const bool rt_ok = !rt.project.clips.empty() && rt.project.clips[0].drop_shadow.has_value() &&
+            std::abs(rt.project.clips[0].drop_shadow->offset_x - 240.0) < 1e-4 &&
+            std::abs(rt.project.clips[0].drop_shadow->offset_y - 135.0) < 1e-4;
+
+        auto legacy_j = nlohmann::json::parse(saved);
+        legacy_j["project"]["clips"][0]["dropShadow"].erase("offsetX");
+        legacy_j["project"]["clips"][0]["dropShadow"].erase("offsetY");
+        legacy_j["project"]["clips"][0]["dropShadow"]["distance"] = 12.0;
+        const SavedDocument legacy_rt = parse_room(legacy_j.dump());
+        const bool legacy_ok = !legacy_rt.project.clips.empty() && legacy_rt.project.clips[0].drop_shadow.has_value() &&
+            std::abs(legacy_rt.project.clips[0].drop_shadow->offset_x) < 1e-4 &&
+            std::abs(legacy_rt.project.clips[0].drop_shadow->offset_y - 12.0) < 1e-4;
+
+        check("WAVEB_P11.drop_shadow_gpu_pixels_and_room_roundtrip", gpu_ds_ok && rt_ok && legacy_ok,
+              "shd_rgb=(" + std::to_string(out[shd]) + "," + std::to_string(out[shd + 1]) + "," + std::to_string(out[shd + 2]) + ")");
+    }
+
+    // ------------------------------------------------------------------------
+    // [P1-1b] ZoomMove clampOffsets (no black edge on scale>1), Solid skips grade, & purge_transient_pools()
+    // ------------------------------------------------------------------------
+    {
+        Project zp = Project::make_default();
+        zp.width = 64; zp.height = 64; zp.fps = 30.0;
+        Clip sc; sc.id = "c-zoom"; sc.track_id = zp.video_tracks[0].id; sc.kind = ClipKind::Solid;
+        sc.start = 0.0; sc.duration = 2.0; sc.color = RGBA{0.1, 0.9, 0.2, 1.0};
+        ClipTransform tf;
+        tf.scale = 1.5;
+        tf.x = 0.95;   // Excessive offset that would expose black edge without clampOffsets
+        tf.y = -0.95;
+        sc.transform = tf;
+        // Also attach extreme negative exposure + Mono look -> Solid MUST bypass grade!
+        ColorGrade cg;
+        cg.exposure = -2.0;
+        cg.look = "Mono";
+        sc.grade = cg;
+        zp.clips.push_back(sc);
+
+        DecoderPool decs(2);
+        const auto f1 = render_project_frame(zp, 0.5, 64, 64, decs, gpu);
+        auto is_green = [&](uint32_t x, uint32_t y) {
+            const size_t o = (static_cast<size_t>(y) * 64u + x) * 4u;
+            return !f1.empty() && f1[o + 1] > 200 && f1[o + 0] < 60 && f1[o + 2] < 80;
+        };
+        const bool all_corners_green = is_green(1, 1) && is_green(62, 1) && is_green(1, 62) && is_green(62, 62);
+
+        // Purge transient 4K pools and re-render -> must recover seamlessly with identical output
+        gpu.purge_transient_pools();
+        const auto f2 = render_project_frame(zp, 0.5, 64, 64, decs, gpu);
+        const bool purge_recover_ok = (f1 == f2 && !f2.empty());
+        check("WAVEB_P11.zoom_clamp_no_black_edge_solid_skip_grade_and_purge",
+              all_corners_green && purge_recover_ok);
+    }
+
+    // ------------------------------------------------------------------------
+    // [P1-2] Caption karaoke word highlight + 4 custom colors/outline + clip-bound dynamic follow
+    // ------------------------------------------------------------------------
+    {
+        CaptionStyle st;
+        st.size = 76.0;
+        st.y = 0.5;
+        st.highlight = true;
+        st.text_color = RGBA{0.1, 0.92, 0.2, 1.0};      // Green base text
+        st.highlight_color = RGBA{0.98, 0.1, 0.1, 1.0}; // Bright red karaoke active word
+        st.outline = 6.0;
+        st.outline_color = RGBA{0.05, 0.1, 0.95, 1.0};  // Blue outline
+
+        // .room roundtrip of CaptionStyle 4 new fields
+        Project cp = Project::make_default();
+        CaptionTrack ct; ct.style = st;
+        cp.captions = ct;
+        SavedDocument cdoc; cdoc.project = cp;
+        const SavedDocument crt = parse_room(serialize_room(cdoc));
+        const bool style_rt_ok = crt.project.captions.has_value() &&
+            crt.project.captions->style.text_color.has_value() &&
+            crt.project.captions->style.highlight_color.has_value() &&
+            crt.project.captions->style.outline.has_value() &&
+            std::abs(*crt.project.captions->style.outline - 6.0) < 1e-4 &&
+            crt.project.captions->style.outline_color.has_value();
+
+        // Pixel-level karaoke highlight proof on left vs right word
+        ResolvedCaptionCue cue;
+        cue.start = 0.0; cue.end = 2.0; cue.text = "ALPHA OMEGA";
+        cue.active_word_index = 0;
+        const auto img0 = render_caption_cue_rgba_shared(cue, st, 640, 180);
+        cue.active_word_index = 1;
+        const auto img1 = render_caption_cue_rgba_shared(cue, st, 640, 180);
+
+        auto count_colors = [](const std::shared_ptr<const std::vector<uint8_t>>& buf, uint32_t x0, uint32_t x1, int& red_px, int& green_px, int& blue_px) {
+            red_px = green_px = blue_px = 0;
+            if (!buf || buf->empty()) return;
+            for (uint32_t y = 0; y < 180; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t o = (static_cast<size_t>(y) * 640u + x) * 4u;
+                    const uint8_t r = (*buf)[o], g = (*buf)[o + 1], b = (*buf)[o + 2], a = (*buf)[o + 3];
+                    if (a < 180) continue;
+                    if (r > 180 && g < 90 && b < 90) ++red_px;
+                    else if (g > 170 && r < 90 && b < 110) ++green_px;
+                    else if (b > 170 && r < 90 && g < 90) ++blue_px;
+                }
+            }
+        };
+        int l_r0 = 0, l_g0 = 0, l_b0 = 0, r_r0 = 0, r_g0 = 0, r_b0 = 0;
+        int l_r1 = 0, l_g1 = 0, l_b1 = 0, r_r1 = 0, r_g1 = 0, r_b1 = 0;
+        count_colors(img0, 0, 320, l_r0, l_g0, l_b0);
+        count_colors(img0, 320, 640, r_r0, r_g0, r_b0);
+        count_colors(img1, 0, 320, l_r1, l_g1, l_b1);
+        count_colors(img1, 320, 640, r_r1, r_g1, r_b1);
+        const bool karaoke_px_ok =
+            l_r0 > 120 && r_g0 > 120 && l_r0 > r_r0 * 3 &&
+            r_r1 > 120 && l_g1 > 120 && r_r1 > l_r1 * 3 &&
+            (l_b0 + r_b0) > 100;
+
+        // Clip-bound dynamic transcript following (move clip to t=2.0 + 2x speed -> source [0.8..1.6] maps to timeline [2.4..2.8])
+        const std::string fake_media = path_to_generic_utf8(tmp_dir / "p12_speech.wav");
+        {
+            std::ofstream ofs(utf8_to_path(fake_media), std::ios::binary);
+            ofs << "RIFF";
+        }
+        Transcript tr;
+        tr.language = "en";
+        tr.words = {{0.0, 0.8, "FIRST"}, {0.8, 1.6, "SECOND"}};
+        store_transcript_cache(fake_media, tr);
+
+        Project fp = Project::make_default();
+        fp.captions = CaptionTrack{};
+        MediaAsset ma; ma.id = "ma-cap"; ma.path = fake_media; ma.name = "speech.wav"; ma.kind = MediaKind::Audio; ma.duration = 2.0; ma.has_audio = true;
+        fp.assets = {ma};
+        Clip ac; ac.id = "ac-cap"; ac.track_id = fp.audio_tracks[0].id; ac.kind = ClipKind::Audio;
+        ac.asset_id = ma.id; ac.start = 2.0; ac.duration = 1.0; ac.source_start = 0.0; ac.speed = 2.0; ac.captioned = true;
+        fp.clips = {ac};
+        const ResolvedCaptionCue dyn_cue = resolve_caption_cue_at(fp, 2.6);
+        const bool dyn_follow_ok = dyn_cue.text == "FIRST SECOND" && dyn_cue.active_word_index == 1;
+
+        check("WAVEB_P12.karaoke_highlight_custom_colors_and_clip_follow",
+              style_rt_ok && karaoke_px_ok && dyn_follow_ok,
+              "active0(L_red=" + std::to_string(l_r0) + ",R_grn=" + std::to_string(r_g0) +
+              ") active1(L_grn=" + std::to_string(l_g1) + ",R_red=" + std::to_string(r_r1) +
+              ") blue_out=" + std::to_string(l_b0 + r_b0) + " dyn_idx=" + std::to_string(dyn_cue.active_word_index));
+    }
+
+    // ------------------------------------------------------------------------
+    // [P1-4] extract_filmstrip_jpegs (10 frames single-decoder fast path) + render_asset_frame_rgba
+    // ------------------------------------------------------------------------
+    {
+        const std::string film_mp4 = path_to_generic_utf8(tmp_dir / "p14_filmstrip.mp4");
+        generate_synthetic_test_mp4(film_mp4, 1280, 720, 30.0, 2.0, 440.0);
+        std::vector<double> times = {0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8};
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto strip = extract_filmstrip_jpegs(film_mp4, times, 160, 6);
+        const double strip_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        int valid_jpegs = 0;
+        for (const auto& j : strip) {
+            if (j.size() > 64 && j[0] == 0xFF && j[1] == 0xD8) ++valid_jpegs;
+        }
+
+        DecoderPool decs(2);
+        VideoFrameRGBA af;
+        const bool af_ok = render_asset_frame_rgba(film_mp4, 0.5, 320, 180, decs, af) &&
+                           af.width == 320 && af.height == 180 && af.rgba.size() == 320u * 180u * 4u;
+
+        check("WAVEB_P14.filmstrip_10frames_and_render_asset_frame",
+              valid_jpegs == 10 && af_ok && strip_ms < 1000.0,
+              "jpegs=" + std::to_string(valid_jpegs) + "/10 time_ms=" + std::to_string(strip_ms));
+    }
+
+    // ------------------------------------------------------------------------
+    // [P1-13] True dBFS + Peak Hold ballistics (1.2s hold + 18 dB/s decay) + zero fake meter when no device
+    // ------------------------------------------------------------------------
+    {
+        AudioEngine headless_audio;
+        headless_audio.play(); // intentionally NOT initialized -> must never emit fake 0.35/0.32 levels
+        const auto snap = headless_audio.meter_snapshot();
+        const bool no_fake_ok = snap.peak_l == 0.0f && snap.peak_r == 0.0f &&
+                                snap.db_l <= -95.9f && snap.db_r <= -95.9f &&
+                                snap.peak_hold_db_l <= -95.9f && !snap.clipped;
+
+        const bool dbfs_ok =
+            std::abs(AudioEngine::linear_to_dbfs(1.0f) - 0.0f) < 0.01f &&
+            std::abs(AudioEngine::linear_to_dbfs(0.5f) - (-6.0206f)) < 0.02f &&
+            AudioEngine::linear_to_dbfs(0.0f) == -96.0f;
+
+        float hold_db = -96.0f;
+        double hold_rem = 0.0;
+        AudioEngine::advance_peak_hold_db(-3.0f, hold_db, hold_rem, 0.016);
+        const bool latched = std::abs(hold_db - (-3.0f)) < 0.01f && std::abs(hold_rem - 1.2) < 0.01;
+        AudioEngine::advance_peak_hold_db(-96.0f, hold_db, hold_rem, 1.0); // still within 1.2s hold window
+        const bool held_1s = std::abs(hold_db - (-3.0f)) < 0.01f;
+        AudioEngine::advance_peak_hold_db(-96.0f, hold_db, hold_rem, 1.2); // 0.2s left in hold + 1.0s decay at 18 dB/s -> -21.0 dB
+        const bool decayed_ok = std::abs(hold_db - (-21.0f)) < 0.1f;
+
+        check("WAVEB_P113.true_dbfs_peak_hold_and_no_fake_meter",
+              no_fake_ok && dbfs_ok && latched && held_1s && decayed_ok,
+              "decayed_hold_db=" + std::to_string(hold_db));
+    }
+
+    // ------------------------------------------------------------------------
+    // [P2-9] MCP edge contracts: set_effects reject visual on audio, drop_shadow + caption colors,
+    //        list_media 60% common-tag filter, WAV/MP4 -1.1/-1.5 dBTP ceiling,
+    //        and McpHttpServer concurrent connections + claude-app -32001 soft disconnect
+    // ------------------------------------------------------------------------
+    {
+        auto parse_tool_json = [](const nlohmann::json& res) -> nlohmann::json {
+            if (!res.is_object() || !res.contains("content") || !res["content"].is_array() || res["content"].empty()) {
+                return nlohmann::json::object();
+            }
+            auto j = nlohmann::json::parse(res["content"][0].value("text", ""), nullptr, false);
+            return j.is_discarded() ? nlohmann::json::object() : j;
+        };
+
+        DecoderPool decs(4);
+        McpEngine eng(decs, gpu);
+        Project mp = Project::make_default();
+        const std::string p1 = path_to_generic_utf8(tmp_dir / "tag1.mp4");
+        const std::string p2 = path_to_generic_utf8(tmp_dir / "tag2.mp4");
+        const std::string p3 = path_to_generic_utf8(tmp_dir / "tag3.mp4");
+        generate_synthetic_test_mp4(p1, 320, 180, 30.0, 0.8, 440.0);
+        fs::copy_file(utf8_to_path(p1), utf8_to_path(p2), fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(utf8_to_path(p1), utf8_to_path(p3), fs::copy_options::overwrite_existing, ec);
+
+        store_scene_tags_cache(p1, SceneTags{{{"common_sky", 0.9, {0.1}}, {"beach", 0.8, {0.1}}}});
+        store_scene_tags_cache(p2, SceneTags{{{"common_sky", 0.9, {0.1}}, {"forest", 0.8, {0.1}}}});
+        store_scene_tags_cache(p3, SceneTags{{{"common_sky", 0.9, {0.1}}, {"city", 0.8, {0.1}}}});
+
+        MediaAsset m1; m1.id = "a1"; m1.path = p1; m1.name = "tag1.mp4"; m1.kind = MediaKind::Video; m1.duration = 0.8; m1.has_audio = true;
+        MediaAsset m2; m2.id = "a2"; m2.path = p2; m2.name = "tag2.mp4"; m2.kind = MediaKind::Video; m2.duration = 0.8; m2.has_audio = true;
+        MediaAsset m3; m3.id = "a3"; m3.path = p3; m3.name = "tag3.mp4"; m3.kind = MediaKind::Video; m3.duration = 0.8; m3.has_audio = true;
+        mp.assets = {m1, m2, m3};
+        Clip vc; vc.id = "vc1"; vc.track_id = mp.video_tracks[0].id; vc.kind = ClipKind::Video; vc.asset_id = m1.id; vc.duration = 0.8;
+        Clip ac; ac.id = "ac1"; ac.track_id = mp.audio_tracks[0].id; ac.kind = ClipKind::Audio; ac.asset_id = m1.id; ac.duration = 0.8;
+        mp.clips = {vc, ac};
+        eng.load_project(mp, "WaveB");
+
+        // 1. set_effects rejects visual effect on audio clip, accepts drop_shadow on video clip
+        const auto aud_rej = eng.call_tool("set_effects", {{"clip_id", "ac1"}, {"drop_shadow", {{"on", true}}}}, "WaveB");
+        const auto vid_ds  = eng.call_tool("set_effects", {{"clip_id", "vc1"}, {"drop_shadow", {{"on", true}, {"blur", 20}, {"offset_x", 10}, {"offset_y", 12}, {"color", "#FF0000"}}}}, "WaveB");
+        const auto cap_col = eng.call_tool("set_captions", {{"text_color", "#FFFFFF"}, {"highlight_color", "#FFDC2E"}, {"outline", 5}, {"outline_color", "#000000"}}, "WaveB");
+        const bool fx_cap_ok = aud_rej.value("isError", false) && !vid_ds.value("isError", true) && !cap_col.value("isError", true);
+
+        // 2. list_media filters out >=60% common tag ("common_sky") while keeping distinctive tags
+        const auto lm_j = parse_tool_json(eng.call_tool("list_media", nlohmann::json::object(), "WaveB"));
+        bool tag_filter_ok = lm_j.is_array() && lm_j.size() == 3;
+        if (tag_filter_ok) {
+            const std::string dumped = lm_j.dump();
+            tag_filter_ok = (dumped.find("common_sky") == std::string::npos) &&
+                            (dumped.find("beach") != std::string::npos) &&
+                            (dumped.find("forest") != std::string::npos) &&
+                            (dumped.find("city") != std::string::npos);
+        }
+
+        // 3. WAV vs MP4 auto true-peak ceiling (-1.1 dBTP vs -1.5 dBTP)
+        ExportOptions wopt;
+        wopt.output_path = path_to_generic_utf8(tmp_dir / "ceil.wav");
+        wopt.format = ExportFormat::Wav;
+        wopt.target_lufs = -1.0; // Pure 440Hz stereo sine at -1 LUFS peaks ~-0.3 dBTP -> engages -1.1 dBTP ceiling
+        const auto wres = export_project(mp, gpu, wopt);
+
+        ExportOptions mopt;
+        mopt.output_path = path_to_generic_utf8(tmp_dir / "ceil.mp4");
+        mopt.format = ExportFormat::Mp4;
+        mopt.width = 320; mopt.height = 180; mopt.fps = 15.0;
+        mopt.target_lufs = -1.0; // Same signal engages -1.5 dBTP lossy AAC ceiling
+        const auto mres = export_project(mp, gpu, mopt);
+        const bool ceil_ok = wres.ok && mres.ok && wres.true_peak_dbtp.has_value() && mres.true_peak_dbtp.has_value() &&
+                             (*wres.true_peak_dbtp <= -1.05) && (*mres.true_peak_dbtp <= -1.45) &&
+                             (*mres.true_peak_dbtp < *wres.true_peak_dbtp - 0.25);
+
+        // 4. McpHttpServer multi-connection concurrency + X-Editroom-From: claude-app -32001 soft disconnect
+        McpHttpServer srv(eng);
+        bool srv_ok = srv.start(0);
+        int conc_ok = 0;
+        bool claude_32001 = false;
+        bool codex_200 = false;
+        if (srv_ok) {
+            const uint16_t port = srv.listening_port();
+            const std::string host = "127.0.0.1:" + std::to_string(port);
+            const std::string list_req = R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})";
+            std::atomic<int> ok_cnt{0};
+            std::vector<std::thread> ths;
+            for (int i = 0; i < 4; ++i) {
+                ths.emplace_back([&, i]() {
+                    const auto r = loopback_http_request(port, "POST", "/mcp", list_req, host, "", "", "codex-" + std::to_string(i));
+                    if (r.status_code == 200 && r.body.find("\"tools\"") != std::string::npos) ok_cnt.fetch_add(1);
+                });
+            }
+            for (auto& t : ths) t.join();
+            conc_ok = ok_cnt.load();
+
+            srv.set_claude_app_enabled(false);
+            const auto r_claude = loopback_http_request(port, "POST", "/mcp", list_req, host, "", "", "claude-app");
+            const auto r_codex  = loopback_http_request(port, "POST", "/mcp", list_req, host, "", "", "codex");
+            claude_32001 = (r_claude.status_code == 200 && r_claude.body.find("-32001") != std::string::npos);
+            codex_200    = (r_codex.status_code == 200 && r_codex.body.find("\"tools\"") != std::string::npos);
+            srv.stop();
+        }
+
+        check("WAVEB_P29.mcp_edge_contracts_ceiling_and_concurrent_claude_soft_dc",
+              fx_cap_ok && tag_filter_ok && ceil_ok && conc_ok == 4 && claude_32001 && codex_200,
+              "fx=" + std::string(fx_cap_ok ? "1" : "0") +
+              " tags=" + std::string(tag_filter_ok ? "1" : "0") +
+              " wav_tp=" + std::to_string(wres.true_peak_dbtp.value_or(0.0)) +
+              " mp4_tp=" + std::to_string(mres.true_peak_dbtp.value_or(0.0)) +
+              " conc=" + std::to_string(conc_ok) + "/4 claude32001=" + std::string(claude_32001 ? "1" : "0"));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
     std::cout << "=== OpenEditroom v1.1.0 Format & Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
@@ -4382,6 +4737,7 @@ int main(int argc, char** argv) {
         test_magic_animation_contracts_suite(gpu);
         test_wave2_perf_and_safety_suite(gpu);
         test_wave_a_p0_parity_suite(gpu);
+        test_wave_b_p1_parity_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {

@@ -6,8 +6,15 @@ import { MagicNotePopover } from './components/MagicNotePopover'
 import { MagicShowOverlay } from './components/MagicShowOverlay'
 import { MagicThinkingOverlay } from './components/MagicThinkingOverlay'
 import { MediaLibraryPane, type FolderDraftMode } from './components/MediaLibraryPane'
-import { PreviewStagePane } from './components/PreviewStagePane'
+import {
+  drawLedAudioMeter,
+  linearToDbfs,
+  PreviewStagePane,
+  type AudioMeterReadings,
+  type SourcePreviewBadge
+} from './components/PreviewStagePane'
 import { TimelineCanvas } from './components/TimelineCanvas'
+import { RowScaleBar, ZoomScrollBar } from './components/TimelineScrollBars'
 import { TimelineToolbar, TrackHeaders } from './components/TimelineToolbarAndHeaders'
 import { TopTitleBar, type ResolvedTheme, type ThemeMode } from './components/TopTitleBar'
 import { videoScopeBus } from './components/VideoScopesPanel'
@@ -16,7 +23,7 @@ import { useEditorShortcuts } from './hooks/useEditorShortcuts'
 import { useMagicChoreography } from './hooks/useMagicChoreography'
 import { useMediaAssets } from './hooks/useMediaAssets'
 import { useProjectTabs } from './hooks/useProjectTabs'
-import { useTimelineActions } from './hooks/useTimelineActions'
+import { useTimelineActions, type SharedClipClipboard } from './hooks/useTimelineActions'
 import {
   detectInitialLanguage,
   getTranslations,
@@ -25,6 +32,7 @@ import {
   type AppLanguage
 } from './i18n'
 import { getExtraTranslations } from './i18nExtra'
+import { getWaveBTranslations } from './i18nWaveB'
 import type { TimelineCanvasHandle } from './types/magicAnim'
 import {
   defaultColorGrade,
@@ -52,8 +60,8 @@ const ShortcutsModal = React.lazy(() => import('./components/ShortcutsModal').th
 
 type ShuttleRate = -4 | -2 | -1 | 0 | 1 | 2 | 4
 
-const PREVIEW_MAX_EDGE = 854
-const PREVIEW_MAX_PIXELS = 854 * 480
+const PREVIEW_MAX_EDGE = 1280
+const PREVIEW_MAX_PIXELS = 1280 * 720
 const LIVE_SYNC_THROTTLE_MS = 33
 const isWindowsPlatform = typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent)
 
@@ -77,11 +85,20 @@ function clampTimelineHeight(h: number, vh: number): number {
   return Math.round(Math.max(164, Math.min(maxH, h)))
 }
 
-function computePreviewRenderSize(projW: number, projH: number): { w: number; h: number } {
+function computePreviewRenderSize(
+  projW: number,
+  projH: number,
+  viewerCssSize?: { w: number; h: number }
+): { w: number; h: number } {
   const sw = Math.max(2, projW || 1920)
   const sh = Math.max(2, projH || 1080)
+  const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1
+  const targetEdge = viewerCssSize
+    ? Math.max(480, Math.min(PREVIEW_MAX_EDGE, Math.round(Math.max(viewerCssSize.w, viewerCssSize.h) * dpr)))
+    : PREVIEW_MAX_EDGE
   const scale = Math.min(
-    PREVIEW_MAX_EDGE / Math.max(sw, sh),
+    1,
+    targetEdge / Math.max(sw, sh),
     Math.sqrt(PREVIEW_MAX_PIXELS / (sw * sh))
   )
   const w = Math.max(2, Math.floor((sw * scale) / 2) * 2)
@@ -114,7 +131,15 @@ export function App(): React.ReactElement {
   const [stripMode, setStripMode] = useState(true)
   const [snapOn, setSnapOn] = useState(true)
   const [stickyOn, setStickyOn] = useState(true)
+  const [skimOn, setSkimOn] = useState(false)
+  const [isLooping, setIsLooping] = useState(true)
+  const [fullscreenViewer, setFullscreenViewer] = useState(false)
+  const [sourcePreviewBadge, setSourcePreviewBadge] = useState<SourcePreviewBadge | null>(null)
   const [timelinePps, setTimelinePps] = useState(72)
+  const [timelineRowHeight, setTimelineRowHeight] = useState(56)
+  const [timelineScrollX, setTimelineScrollX] = useState(0)
+  const [timelineViewportW, setTimelineViewportW] = useState(800)
+  const [revealTarget, setRevealTarget] = useState<{ assetId: string; seq: number } | null>(null)
   const [fitSignal, setFitSignal] = useState(0)
   const [scopeMode, setScopeMode] = useState<ScopeMode>('histogram')
   const [isPlaying, setIsPlaying] = useState(false)
@@ -167,6 +192,12 @@ export function App(): React.ReactElement {
   const selectedClipIdsRef = useRef<Set<string>>(selectedClipIds)
   selectedClipIdsRef.current = selectedClipIds
   const draggingAssetRef = useRef<MediaAsset | null>(null)
+  const draggingAssetsRef = useRef<MediaAsset[]>([])
+  const clipClipboardRef = useRef<SharedClipClipboard | null>(null)
+  const fullscreenViewerRef = useRef<boolean>(fullscreenViewer)
+  fullscreenViewerRef.current = fullscreenViewer
+  const isLoopingRef = useRef<boolean>(isLooping)
+  isLoopingRef.current = isLooping
   const shuttleRateRef = useRef<ShuttleRate>(shuttleRate)
   shuttleRateRef.current = shuttleRate
   const toastTimerRef = useRef<number | null>(null)
@@ -175,18 +206,30 @@ export function App(): React.ReactElement {
   const playheadRef = useRef(0)
   const timelineRef = useRef<TimelineCanvasHandle | null>(null)
   const tcDomRef = useRef<HTMLSpanElement>(null)
-  const meterLRef = useRef<HTMLDivElement>(null)
-  const meterRRef = useRef<HTMLDivElement>(null)
+  const meterCanvasRef = useRef<HTMLCanvasElement>(null)
+  const meterDbRef = useRef<HTMLSpanElement>(null)
+  const meterClipRef = useRef<HTMLSpanElement>(null)
+  const meterHoldRef = useRef<{ holdL: number; holdR: number; holdTsL: number; holdTsR: number; clipLatched: boolean }>({
+    holdL: -96,
+    holdR: -96,
+    holdTsL: 0,
+    holdTsR: 0,
+    clipLatched: false
+  })
   const viewerStageRef = useRef<HTMLDivElement>(null)
   const previewCanvasRef = useRef<HTMLCanvasElement>(null)
   const renderInFlightRef = useRef(false)
   const pendingRenderTimeRef = useRef<number | null>(null)
+  const sourcePreviewSeqRef = useRef(0)
   const projectDimsRef = useRef({ width: project.width, height: project.height })
   projectDimsRef.current = { width: project.width, height: project.height }
   const [viewerCssSize, setViewerCssSize] = useState<{ w: number; h: number }>({ w: 640, h: 360 })
+  const viewerCssSizeRef = useRef<{ w: number; h: number }>(viewerCssSize)
+  viewerCssSizeRef.current = viewerCssSize
 
   const resolvedTheme: ResolvedTheme = theme === 'system' ? (systemLight ? 'light' : 'dark') : theme
   const ex = useMemo(() => getExtraTranslations(language), [language])
+  const wb = useMemo(() => getWaveBTranslations(language), [language])
   const totalDur = projectDuration(project)
   const selectedClip = useMemo(() => project.clips.find((c) => c.id === selectedClipId) ?? null, [project.clips, selectedClipId])
   const folders: MediaFolder[] = project.folders ?? []
@@ -247,9 +290,9 @@ export function App(): React.ReactElement {
     const ro = new ResizeObserver(updateSize)
     ro.observe(stage)
     return () => ro.disconnect()
-  }, [project.width, project.height])
+  }, [project.width, project.height, fullscreenViewer])
 
-  // Zero-React-re-render preview painter: zero-copy RGBA view + out-of-band throttled scope bus!
+  // Zero-React-re-render preview painter: adaptive up to 1280x720 + out-of-band throttled scope bus!
   const paintPreviewAt = useCallback(async (timeSec: number) => {
     if (!window.openEditroom) return
     if (renderInFlightRef.current) {
@@ -258,7 +301,11 @@ export function App(): React.ReactElement {
     }
     renderInFlightRef.current = true
     try {
-      const { w: reqW, h: reqH } = computePreviewRenderSize(projectDimsRef.current.width, projectDimsRef.current.height)
+      const { w: reqW, h: reqH } = computePreviewRenderSize(
+        projectDimsRef.current.width,
+        projectDimsRef.current.height,
+        viewerCssSizeRef.current
+      )
       const frame = await window.openEditroom.renderFrame(timeSec, reqW, reqH)
       const canvas = previewCanvasRef.current
       if (frame && canvas) {
@@ -286,6 +333,59 @@ export function App(): React.ReactElement {
       }
     }
   }, [])
+
+  // Source asset frame preview (used for MediaLibrary hover scrubbing & Timeline trim in/out source frames)
+  const paintSourcePreviewFrame = useCallback(
+    async (asset: MediaAsset | null, timeSec: number, kind: 'source' | 'trim', label?: string) => {
+      const seq = ++sourcePreviewSeqRef.current
+      if (!asset) {
+        setSourcePreviewBadge(null)
+        void paintPreviewAt(playheadRef.current)
+        return
+      }
+      setSourcePreviewBadge({ kind, label: label || `${asset.name} · ${timeSec.toFixed(2)}s` })
+      const api = window.openEditroom
+      if (!api?.renderAssetFrame) return
+      try {
+        const { w: reqW, h: reqH } = computePreviewRenderSize(
+          asset.width || projectDimsRef.current.width,
+          asset.height || projectDimsRef.current.height,
+          viewerCssSizeRef.current
+        )
+        const frame = await api.renderAssetFrame(asset.path, Math.max(0, timeSec), reqW, reqH)
+        if (seq !== sourcePreviewSeqRef.current || !frame) return
+        const canvas = previewCanvasRef.current
+        if (!canvas) return
+        if (canvas.width !== frame.width || canvas.height !== frame.height) {
+          canvas.width = frame.width
+          canvas.height = frame.height
+        }
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          const clamped = new Uint8ClampedArray(
+            frame.rgba.buffer as ArrayBuffer,
+            frame.rgba.byteOffset,
+            frame.rgba.byteLength
+          )
+          ctx.putImageData(new ImageData(clamped, frame.width, frame.height), 0, 0)
+        }
+      } catch {
+        // ignore unreadable source frame
+      }
+    },
+    [paintPreviewAt]
+  )
+
+  const handleSkimPreview = useCallback(
+    (timeSec: number | null) => {
+      if (timeSec === null) {
+        void paintPreviewAt(playheadRef.current)
+      } else {
+        void paintPreviewAt(timeSec)
+      }
+    },
+    [paintPreviewAt]
+  )
 
   const showToast = useCallback((msg: string, ms = 3200) => {
     setStatusToast(msg)
@@ -321,17 +421,71 @@ export function App(): React.ReactElement {
   }, [handleChangeTheme, theme])
 
   const updateReadout = useCallback(
-    (sec: number, peakL: number, peakR: number) => {
+    (
+      sec: number,
+      peakL: number,
+      peakR: number,
+      extra?: { dbL?: number; dbR?: number; peakHoldDbL?: number; peakHoldDbR?: number; clipped?: boolean }
+    ) => {
       if (tcDomRef.current) tcDomRef.current.textContent = formatTimecode(sec, project.fps)
-      if (meterLRef.current && meterRRef.current) {
-        meterLRef.current.style.height = `${Math.min(100, peakL * 100)}%`
-        meterRRef.current.style.height = `${Math.min(100, peakR * 100)}%`
+      const dbL = typeof extra?.dbL === 'number' && Number.isFinite(extra.dbL) ? extra.dbL : linearToDbfs(peakL)
+      const dbR = typeof extra?.dbR === 'number' && Number.isFinite(extra.dbR) ? extra.dbR : linearToDbfs(peakR)
+      const now = performance.now()
+      const hold = meterHoldRef.current
+      const incomingHoldL = typeof extra?.peakHoldDbL === 'number' ? extra.peakHoldDbL : dbL
+      const incomingHoldR = typeof extra?.peakHoldDbR === 'number' ? extra.peakHoldDbR : dbR
+      if (incomingHoldL >= hold.holdL || now - hold.holdTsL > 1200) {
+        hold.holdL = incomingHoldL
+        hold.holdTsL = now
+      }
+      if (incomingHoldR >= hold.holdR || now - hold.holdTsR > 1200) {
+        hold.holdR = incomingHoldR
+        hold.holdTsR = now
+      }
+      if (extra?.clipped || dbL >= -0.1 || dbR >= -0.1) {
+        hold.clipLatched = true
+      }
+
+      const readings: AudioMeterReadings = {
+        peakL,
+        peakR,
+        dbL,
+        dbR,
+        peakHoldDbL: hold.holdL,
+        peakHoldDbR: hold.holdR,
+        clipped: hold.clipLatched
+      }
+      drawLedAudioMeter(meterCanvasRef.current, readings)
+      const maxDb = Math.max(dbL, dbR)
+      if (meterDbRef.current) {
+        meterDbRef.current.textContent = maxDb <= -60 ? '-∞' : `${maxDb >= 0 ? '+' : ''}${maxDb.toFixed(0)}dB`
+      }
+      if (meterClipRef.current) {
+        meterClipRef.current.setAttribute('data-clipped', hold.clipLatched ? '1' : '0')
       }
     },
     [project.fps]
   )
   const updateReadoutRef = useRef(updateReadout)
   updateReadoutRef.current = updateReadout
+
+  const resetMeterClip = useCallback(() => {
+    meterHoldRef.current = { holdL: -96, holdR: -96, holdTsL: 0, holdTsR: 0, clipLatched: false }
+    updateReadout(playheadRef.current, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
+  }, [updateReadout])
+
+  // Draw initial idle LED meter cleanly on mount
+  useEffect(() => {
+    drawLedAudioMeter(meterCanvasRef.current, {
+      peakL: 0,
+      peakR: 0,
+      dbL: -96,
+      dbR: -96,
+      peakHoldDbL: -96,
+      peakHoldDbR: -96,
+      clipped: false
+    })
+  }, [])
 
   const stopPlayback = useCallback(async () => {
     setShuttleRate(0)
@@ -384,8 +538,19 @@ export function App(): React.ReactElement {
     onTabsPruned: () => pruneUnusedAssetCachesRef.current()
   })
 
-  // Media assets hook with automatic ObjectURL / waveform GC across all open tabs
-  const { thumbs, waveforms, assetBpm, loadThumbnailsForAssets, importFiles, pruneUnusedAssetCaches } = useMediaAssets({
+  // Media assets hook with automatic ObjectURL / filmstrip / waveform GC & offline detection across all open tabs
+  const {
+    thumbs,
+    filmstrips,
+    waveforms,
+    assetBpm,
+    offlinePaths,
+    loadThumbnailsForAssets,
+    loadFilmstripForAsset,
+    reloadAssetFromDisk,
+    importFiles,
+    pruneUnusedAssetCaches
+  } = useMediaAssets({
     project,
     getAllActiveAssetIds,
     onAssetsImported: useCallback(
@@ -396,9 +561,22 @@ export function App(): React.ReactElement {
       },
       [markDirty]
     ),
+    onAssetReloaded: useCallback(
+      (updated: MediaAsset) => {
+        localSyncSeqRef.current += 1
+        setProject((prev) => ({
+          ...prev,
+          assets: prev.assets.map((a) => (a.id === updated.id ? updated : a))
+        }))
+        markDirty()
+      },
+      [markDirty]
+    ),
     onToast: showToast,
     importedLabel: ex.toastImportedCount
   })
+  const waveformsRef = useRef<Record<string, ArrayLike<number>>>(waveforms)
+  waveformsRef.current = waveforms
   pruneUnusedAssetCachesRef.current = pruneUnusedAssetCaches
 
   // Editroom 1:1 AI Choreography, Auto-Edit & Case Library runner
@@ -844,12 +1022,21 @@ export function App(): React.ReactElement {
       await stopPlayback()
     } else {
       await window.openEditroom.audioControl('seek', playheadRef.current)
-      await window.openEditroom.audioControl('loop', true, project.inPoint ?? 0, project.outPoint ?? totalDur)
+      await window.openEditroom.audioControl('loop', isLoopingRef.current, project.inPoint ?? 0, project.outPoint ?? totalDur)
       await window.openEditroom.audioControl('play')
       setShuttleRate(1)
       setIsPlaying(true)
     }
   }, [isPlaying, project.inPoint, project.outPoint, totalDur, stopPlayback])
+
+  const toggleLoop = useCallback(() => {
+    setIsLooping((prev) => {
+      const next = !prev
+      isLoopingRef.current = next
+      void window.openEditroom?.audioControl('loop', next, projectRef.current.inPoint ?? 0, projectRef.current.outPoint ?? projectDuration(projectRef.current))
+      return next
+    })
+  }, [])
 
   const stepShuttle = useCallback(
     async (direction: 'reverse' | 'stop' | 'forward') => {
@@ -874,7 +1061,7 @@ export function App(): React.ReactElement {
       setShuttleRate(next)
       if (next === 1) {
         await window.openEditroom.audioControl('seek', playheadRef.current)
-        await window.openEditroom.audioControl('loop', true, project.inPoint ?? 0, project.outPoint ?? totalDur)
+        await window.openEditroom.audioControl('loop', isLoopingRef.current, project.inPoint ?? 0, project.outPoint ?? totalDur)
         await window.openEditroom.audioControl('play')
         setIsPlaying(true)
       } else {
@@ -885,7 +1072,7 @@ export function App(): React.ReactElement {
     [project.inPoint, project.outPoint, totalDur, stopPlayback]
   )
 
-  // Audio-master clock (1x) + high-speed/reverse shuttle loop (J/K/L, zero React re-renders)
+  // Audio-master clock (1x) + high-speed/reverse shuttle loop (zero React re-renders, zero fake audio meters!)
   useEffect(() => {
     if (!isPlaying) return
     let alive = true
@@ -899,31 +1086,53 @@ export function App(): React.ReactElement {
       lastTs = now
       const rate = shuttleRateRef.current || 1
       const maxT = Math.max(0.1, totalDur)
+      const rangeStart = projectRef.current.inPoint ?? 0
+      const rangeEnd = projectRef.current.outPoint ?? maxT
 
       if (rate === 1 && window.openEditroom && engineStatus?.audioAvailable) {
         const snap = await window.openEditroom.audioControl('poll')
-        playheadRef.current = snap.timelineSec % maxT
-        updateReadout(playheadRef.current, snap.peakL, snap.peakR)
+        if (!isLoopingRef.current && snap.timelineSec >= rangeEnd - 0.02) {
+          playheadRef.current = rangeEnd
+          updateReadout(rangeEnd, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
+          void paintPreviewAt(rangeEnd)
+          await window.openEditroom.audioControl('pause')
+          setShuttleRate(0)
+          setIsPlaying(false)
+          return
+        }
+        playheadRef.current = isLoopingRef.current ? snap.timelineSec % maxT : Math.min(maxT, snap.timelineSec)
+        updateReadout(playheadRef.current, snap.peakL, snap.peakR, {
+          dbL: snap.dbL,
+          dbR: snap.dbR,
+          peakHoldDbL: snap.peakHoldDbL,
+          peakHoldDbR: snap.peakHoldDbR,
+          clipped: snap.clipped
+        })
       } else {
         const nextT = playheadRef.current + dt * rate
         if (rate < 0 && nextT <= 0) {
           playheadRef.current = 0
-          updateReadout(0, 0, 0)
+          updateReadout(0, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
           void paintPreviewAt(0)
           setShuttleRate(0)
           setIsPlaying(false)
           return
         }
-        if (rate > 1 && nextT >= maxT) {
-          playheadRef.current = maxT
-          updateReadout(maxT, 0, 0)
-          void paintPreviewAt(maxT)
-          setShuttleRate(0)
-          setIsPlaying(false)
-          return
+        if (rate > 0 && nextT >= rangeEnd) {
+          if (!isLoopingRef.current || rate > 1) {
+            playheadRef.current = rangeEnd
+            updateReadout(rangeEnd, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
+            void paintPreviewAt(rangeEnd)
+            setShuttleRate(0)
+            setIsPlaying(false)
+            return
+          }
+          playheadRef.current = rangeStart
+        } else {
+          playheadRef.current = Math.max(0, nextT)
         }
-        playheadRef.current = ((nextT % maxT) + maxT) % maxT
-        updateReadout(playheadRef.current, rate === 1 ? 0.35 : 0, rate === 1 ? 0.32 : 0)
+        // Strictly report silence (0 / -96 dB) when audio engine is unavailable or shuttling off-1x
+        updateReadout(playheadRef.current, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
       }
       void paintPreviewAt(playheadRef.current)
       if (alive) raf = requestAnimationFrame(() => void loop())
@@ -934,6 +1143,72 @@ export function App(): React.ReactElement {
       cancelAnimationFrame(raf)
     }
   }, [isPlaying, engineStatus?.audioAvailable, totalDur, updateReadout, paintPreviewAt])
+
+  const jumpToAdjacentEdit = useCallback(
+    (dir: 'prev' | 'next') => {
+      void stopPlayback()
+      const cur = playheadRef.current
+      const p = projectRef.current
+      const points = new Set<number>([0, projectDuration(p)])
+      for (const c of p.clips) {
+        points.add(c.start)
+        points.add(c.start + c.duration)
+      }
+      for (const m of p.markers ?? []) points.add(m.time)
+      if (p.inPoint !== undefined) points.add(p.inPoint)
+      if (p.outPoint !== undefined) points.add(p.outPoint)
+      const sorted = Array.from(points).sort((a, b) => a - b)
+      const eps = 0.015
+      if (dir === 'prev') {
+        const target = [...sorted].reverse().find((t) => t < cur - eps) ?? 0
+        seekTo(target)
+      } else {
+        const target = sorted.find((t) => t > cur + eps) ?? projectDuration(p)
+        seekTo(target)
+      }
+    },
+    [seekTo, stopPlayback]
+  )
+
+  const handleRevealAssetInMedia = useCallback((assetId: string) => {
+    setActiveFolderId(null)
+    setMediaFilter('all')
+    setSearchQuery('')
+    if (projectRef.current.hiddenMedia?.includes(assetId)) {
+      setShowHiddenMedia(true)
+    }
+    setRevealTarget((prev) => ({ assetId, seq: (prev?.seq ?? 0) + 1 }))
+  }, [])
+
+  const handleRevealSelectedInMedia = useCallback(() => {
+    const sid = selectedClipIdRef.current
+    if (!sid) return
+    const clip = projectRef.current.clips.find((c) => c.id === sid)
+    if (clip?.assetID) handleRevealAssetInMedia(clip.assetID)
+  }, [handleRevealAssetInMedia])
+
+  const cycleTab = useCallback(
+    (delta: 1 | -1) => {
+      if (tabs.length <= 1) return
+      const idx = tabs.findIndex((t) => t.id === activeTabId)
+      if (idx < 0) return
+      const nextIdx = (idx + delta + tabs.length) % tabs.length
+      switchTab(tabs[nextIdx].id)
+    },
+    [tabs, activeTabId, switchTab]
+  )
+
+  const closeOtherTabs = useCallback(
+    (keepId: string) => {
+      const others = tabs.filter((t) => t.id !== keepId)
+      if (others.length === 0) return
+      if (activeTabId !== keepId) switchTab(keepId)
+      for (const t of others) {
+        requestCloseTab(t.id)
+      }
+    },
+    [tabs, activeTabId, switchTab, requestCloseTab]
+  )
 
   const handleLoadSamples = useCallback(async () => {
     const paths = await window.openEditroom?.getSampleMediaPaths?.()
@@ -948,18 +1223,31 @@ export function App(): React.ReactElement {
   const {
     silenceCutBusy,
     copiedAttrsRef,
+    copiedGradeRef,
     appendAssetToTimeline,
+    appendAssetsToTimeline,
     handleDropAssetAt,
+    handleDropAssetsAt,
+    handleDeleteMediaAssets,
+    handleMatchSequenceToAsset,
     handleAddTitle,
     handleAddSolid,
     handleAddTrack,
     handleDeleteTrack,
     handleCloseGaps,
+    handleDeleteGapAt,
+    handleCloseTrackGaps,
     handleDuplicateClips,
     handleToggleMuteClips,
     handleDeleteClips,
+    handleCopyClips,
+    handleCutClips,
+    handlePasteClips,
     handleCopyAttributes,
     handlePasteAttributes,
+    handleCopyColorGrade,
+    handlePasteColorGrade,
+    handleEvenOutAudioLevels,
     handleRemoveSilences,
     handleRippleTrim,
     handleMoveAssetToFolder,
@@ -974,13 +1262,18 @@ export function App(): React.ReactElement {
     handleTimelineMoveOrTrim,
     handleTimelineMoveClips,
     handleCommitTimelineEdit,
-    handleTimelineFadeClip
+    handleTimelineFadeClip,
+    handleSetClipGainLive,
+    handleSetClipTransitionDurationLive,
+    handleAltCloneMove
   } = useTimelineActions({
     language,
     projectRef,
     playheadRef,
     selectedClipIdRef,
     selectedClipIdsRef,
+    clipClipboardRef,
+    waveformsRef,
     activeFolderId,
     folderDraftMode,
     folderDraftName,
@@ -996,10 +1289,27 @@ export function App(): React.ReactElement {
     showToast
   })
 
+  const handleDropExternalFilesAt = useCallback(
+    async (paths: string[], startSec: number, trackId?: string) => {
+      const imported = await importFiles(paths)
+      if (!imported || imported.length === 0) return
+      // Allow React state ref to settle with new assets before dropping onto timeline
+      window.setTimeout(() => {
+        handleDropAssetsAt(
+          imported.map((a) => a.id),
+          startSec,
+          trackId
+        )
+      }, 20)
+    },
+    [importFiles, handleDropAssetsAt]
+  )
+
   const {
     contextMenu,
     closeContextMenu,
     openClipContextMenu,
+    openTrackGapContextMenu,
     openMediaContextMenu,
     openFolderContextMenu
   } = useContextMenus({
@@ -1008,15 +1318,31 @@ export function App(): React.ReactElement {
     playheadRef,
     selectedClipIdsRef,
     copiedAttrsRef,
+    copiedGradeRef,
+    clipClipboardRef,
     silenceCutBusy,
     mutateProject,
     handleDuplicateClips,
+    handleCopyClips,
+    handleCutClips,
+    handlePasteClips,
     handleCopyAttributes,
     handlePasteAttributes,
+    handleCopyColorGrade,
+    handlePasteColorGrade,
+    handleEvenOutAudioLevels,
     handleRemoveSilences,
     handleToggleMuteClips,
     handleDeleteClips,
+    handleDeleteGapAt,
+    handleCloseTrackGaps,
+    handleAddTrack,
     appendAssetToTimeline,
+    appendAssetsToTimeline,
+    handleDeleteMediaAssets,
+    handleMatchSequenceToAsset,
+    onReloadAssetFromDisk: reloadAssetFromDisk,
+    onRevealAssetInMedia: handleRevealAssetInMedia,
     handleMoveAssetToFolder,
     handleToggleHideAsset,
     handleDeleteFolder,
@@ -1031,23 +1357,35 @@ export function App(): React.ReactElement {
     playheadRef,
     selectedClipIdRef,
     selectedClipIdsRef,
+    fullscreenViewerRef,
     togglePlayback,
+    toggleLoop,
     stepShuttle,
     stopPlayback,
     seekTo,
+    jumpToAdjacentEdit,
     doUndo,
     doRedo,
     handleSaveRoom,
     handleOpenRoom,
     importFiles,
     createNewTab,
+    closeActiveTab: () => requestCloseTab(activeTabId),
+    cycleTab,
+    handleCopyClips,
+    handleCutClips,
+    handlePasteClips,
     handleDuplicateClips,
     handleCopyAttributes,
     handlePasteAttributes,
     handleToggleMuteClips,
     handleDeleteClips,
     handleRippleTrim,
+    onRevealSelectedInMedia: handleRevealSelectedInMedia,
     mutateProject,
+    onToggleFullscreen: () => setFullscreenViewer((v) => !v),
+    onExitFullscreen: () => setFullscreenViewer(false),
+    onOpenExport: () => setShowExport(true),
     onToggleMagicBar: () => setShowMagicBar((v) => !v),
     onToggleSettings: () => setShowSettings((v) => !v),
     onToggleShortcuts: () => setShowShortcuts((v) => !v),
@@ -1055,6 +1393,7 @@ export function App(): React.ReactElement {
     onSetTool: setTool,
     onToggleSnap: () => setSnapOn((v) => !v),
     onToggleSticky: () => setStickyOn((v) => !v),
+    onToggleSkim: () => setSkimOn((v) => !v),
     onClearedInOutToast: () => showToast(ex.scInOutClear, 1600)
   })
 
@@ -1088,11 +1427,20 @@ export function App(): React.ReactElement {
     ],
     [project.videoTracks, project.audioTracks]
   )
-  const a1TrackId = project.audioTracks[0]?.id
   const previewRenderDims = useMemo(
-    () => computePreviewRenderSize(project.width, project.height),
-    [project.width, project.height]
+    () => computePreviewRenderSize(project.width, project.height, viewerCssSize),
+    [project.width, project.height, viewerCssSize]
   )
+  const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
+
+  // Repaint preview canvas immediately whenever DOM canvas resolution or fullscreen state changes
+  // (HTMLCanvasElement clears its bitmap whenever width/height attributes mutate).
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      void paintPreviewAt(playheadRef.current)
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [previewRenderDims.w, previewRenderDims.h, fullscreenViewer, paintPreviewAt])
   const totalDurationFormatted = useMemo(() => formatTimecode(totalDur, project.fps), [totalDur, project.fps])
 
   const handleOpenImport = useCallback(() => {
@@ -1162,6 +1510,7 @@ export function App(): React.ReactElement {
         onMagicBtnHoverChange={setMagicBtnHover}
         onSwitchTab={switchTab}
         onCloseTab={requestCloseTab}
+        onCloseOtherTabs={closeOtherTabs}
         onCreateNewTab={() => createNewTab()}
         onOpenRoom={() => void handleOpenRoom()}
         onSaveRoom={() => void handleSaveRoom(false)}
@@ -1220,7 +1569,9 @@ export function App(): React.ReactElement {
           filteredAssets={filteredAssets}
           folders={folders}
           hiddenSet={hiddenSet}
+          offlinePaths={offlinePaths}
           thumbs={thumbs}
+          filmstrips={filmstrips}
           assetBpm={assetBpm}
           searchQuery={searchQuery}
           mediaFilter={mediaFilter}
@@ -1229,7 +1580,9 @@ export function App(): React.ReactElement {
           showCases={showCases}
           folderDraftMode={folderDraftMode}
           folderDraftName={folderDraftName}
+          revealTarget={revealTarget}
           draggingAssetRef={draggingAssetRef}
+          draggingAssetsRef={draggingAssetsRef}
           onSearchQueryChange={setSearchQuery}
           onMediaFilterChange={setMediaFilter}
           onActiveFolderChange={setActiveFolderId}
@@ -1241,6 +1594,9 @@ export function App(): React.ReactElement {
           onLoadSamples={() => void handleLoadSamples()}
           onOpenImport={handleOpenImport}
           onAppendAsset={appendAssetToTimeline}
+          onAppendAssets={appendAssetsToTimeline}
+          onEnsureFilmstrip={(asset) => void loadFilmstripForAsset(asset, 8)}
+          onHoverSourcePreview={(asset, t) => void paintSourcePreviewFrame(asset, t, 'source')}
           onOpenMediaContextMenu={openMediaContextMenu}
           onOpenFolderContextMenu={openFolderContextMenu}
         />
@@ -1273,15 +1629,36 @@ export function App(): React.ReactElement {
           showGuides={showGuides}
           overlayEnabled={overlayEnabled}
           isPlaying={isPlaying}
+          isLooping={isLooping}
+          fullscreenViewer={fullscreenViewer}
+          isTimelineEmpty={project.clips.length === 0}
+          sourcePreviewBadge={sourcePreviewBadge}
           shuttleRate={shuttleRate}
           viewerStageRef={viewerStageRef}
           previewCanvasRef={previewCanvasRef}
           tcDomRef={tcDomRef}
-          meterLRef={meterLRef}
-          meterRRef={meterRRef}
+          meterCanvasRef={meterCanvasRef}
+          meterDbRef={meterDbRef}
+          meterClipRef={meterClipRef}
+          onResetMeterClip={resetMeterClip}
           onToggleGuides={() => setShowGuides((v) => !v)}
           onToggleOverlay={() => setOverlayEnabled((v) => !v)}
+          onToggleFullscreen={() => setFullscreenViewer((v) => !v)}
+          onToggleLoop={toggleLoop}
           onTogglePlayback={() => void togglePlayback()}
+          onPrevEdit={() => jumpToAdjacentEdit('prev')}
+          onNextEdit={() => jumpToAdjacentEdit('next')}
+          onStepFrame={(deltaFrames) => {
+            void stopPlayback()
+            const dt = deltaFrames / Math.max(1, project.fps || 30)
+            seekTo(playheadRef.current + dt)
+          }}
+          onSeek={(sec) => {
+            void stopPlayback()
+            seekTo(sec)
+          }}
+          onOpenImport={handleOpenImport}
+          onOpenCases={() => setShowCases(true)}
           onUpdateClipLive={updateSelectedClipLive}
           onCommit={commitLive}
         />
@@ -1337,6 +1714,10 @@ export function App(): React.ReactElement {
           stripMode={stripMode}
           snapOn={snapOn}
           stickyOn={stickyOn}
+          skimOn={skimOn}
+          inPoint={project.inPoint}
+          outPoint={project.outPoint}
+          totalDuration={totalDur}
           onSelectTool={setTool}
           onSplit={handleTimelineSplit}
           onDelete={handleTimelineDelete}
@@ -1352,21 +1733,39 @@ export function App(): React.ReactElement {
           onToggleStrip={() => setStripMode((v) => !v)}
           onToggleSnap={() => setSnapOn((v) => !v)}
           onToggleSticky={() => setStickyOn((v) => !v)}
+          onToggleSkim={() => setSkimOn((v) => !v)}
+          onSeekTo={(sec) => seekTo(sec)}
+          onClearInOut={() => {
+            mutateProject((prev) => ({ ...prev, inPoint: undefined, outPoint: undefined }))
+            showToast(ex.scInOutClear, 1600)
+          }}
         />
 
         <div className="timeline-body">
           <TrackHeaders
+            language={language}
             orderedTrackLabels={orderedTrackLabels}
             clips={project.clips}
-            a1TrackId={a1TrackId}
+            rowHeight={timelineRowHeight}
+            showCaptionRow={showCaptionRow}
+            onOpenCaptionInspector={() => setShowInspectorCaptions(true)}
+            onToggleCaptionHidden={() =>
+              mutateProject((prev) =>
+                prev.captions ? { ...prev, captions: { ...prev.captions, hidden: !prev.captions.hidden } } : prev
+              )
+            }
             onMutateProject={mutateProject}
+            onLiveProject={liveProject}
+            onCommitLive={commitLive}
             onDeleteTrack={handleDeleteTrack}
           />
 
           <TimelineCanvas
             ref={timelineRef}
+            language={language}
             project={project}
             thumbs={thumbs}
+            filmstrips={filmstrips}
             waveforms={waveforms}
             selectedClipId={selectedClipId}
             selectedClipIds={selectedClipIds}
@@ -1374,12 +1773,18 @@ export function App(): React.ReactElement {
             stripMode={stripMode}
             snapOn={snapOn}
             stickyOn={stickyOn}
+            skimOn={skimOn}
             isPlaying={isPlaying}
             themeKey={resolvedTheme}
             pps={timelinePps}
+            rowHeight={timelineRowHeight}
+            scrollX={timelineScrollX}
+            onScrollXChange={setTimelineScrollX}
+            onViewportWidthChange={setTimelineViewportW}
             onPpsChange={setTimelinePps}
             fitSignal={fitSignal}
             draggingAssetRef={draggingAssetRef}
+            draggingAssetsRef={draggingAssetsRef}
             playheadRef={playheadRef}
             magicMarksRef={magicMarksRef}
             onSeek={(t, scrubAudio) => seekTo(t, Boolean(scrubAudio))}
@@ -1390,11 +1795,37 @@ export function App(): React.ReactElement {
             onMoveOrTrimClip={handleTimelineMoveOrTrim}
             onMoveClips={handleTimelineMoveClips}
             onFadeClip={handleTimelineFadeClip}
+            onSetClipGainLive={handleSetClipGainLive}
+            onSetClipTransitionDurationLive={handleSetClipTransitionDurationLive}
+            onAltCloneMove={handleAltCloneMove}
+            onMutateProject={mutateProject}
+            onLiveProject={liveProject}
             onDropAssetAt={handleDropAssetAt}
+            onDropAssetsAt={handleDropAssetsAt}
+            onDropExternalFilesAt={(paths, startSec, trackId) => void handleDropExternalFilesAt(paths, startSec, trackId)}
+            onOpenExternalRoomFile={(path) => void openExternalRoomFile(path, false)}
+            onSkimPreview={handleSkimPreview}
+            onTrimSourcePreview={(asset, srcSec, label) => void paintSourcePreviewFrame(asset, srcSec, 'trim', label)}
             onCommitEdit={handleCommitTimelineEdit}
             onClipContextMenu={openClipContextMenu}
+            onTrackGapContextMenu={openTrackGapContextMenu}
+          />
+
+          <RowScaleBar
+            rowHeight={timelineRowHeight}
+            title={wb.rowHeightHint}
+            onChange={setTimelineRowHeight}
           />
         </div>
+
+        <ZoomScrollBar
+          totalDuration={totalDur}
+          pps={timelinePps}
+          scrollX={timelineScrollX}
+          viewportWidth={timelineViewportW}
+          onPpsChange={setTimelinePps}
+          onScrollXChange={setTimelineScrollX}
+        />
       </section>
 
       {contextMenu && (
@@ -1407,7 +1838,13 @@ export function App(): React.ReactElement {
       )}
 
       <Suspense fallback={null}>
-        {showShortcuts && <ShortcutsModal language={language} onClose={() => setShowShortcuts(false)} />}
+        {showShortcuts && (
+          <ShortcutsModal
+            language={language}
+            onClose={() => setShowShortcuts(false)}
+            onToast={showToast}
+          />
+        )}
 
         {showSettings && (
           <SettingsModal
@@ -1457,6 +1894,7 @@ export function App(): React.ReactElement {
             project={project}
             projectName={projectTitle}
             language={language}
+            initialTimeSec={playheadRef.current}
             onClose={() => setShowExport(false)}
             onExportEnqueued={(filename) => showToast(`${ex.exportEnqueuedToast}: ${filename}`, 2800)}
           />

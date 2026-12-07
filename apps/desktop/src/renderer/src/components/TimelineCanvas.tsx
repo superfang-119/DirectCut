@@ -1,10 +1,15 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { projectDuration, type Clip, type MediaAsset, type Project } from '../types/project'
+import type { AppLanguage } from '../i18n'
+import { getWaveBTranslations } from '../i18nWaveB'
+import { projectDuration, type CaptionOverride, type Clip, type Marker, type MediaAsset, type Project } from '../types/project'
 import type { MagicMarks, TimelineCanvasHandle, TimelineClipSpec } from '../types/magicAnim'
+import { CAPTION_ROW_H } from './TimelineToolbarAndHeaders'
 
 interface TimelineCanvasProps {
+  language: AppLanguage
   project: Project
   thumbs: Record<string, string>
+  filmstrips?: Record<string, string[]>
   waveforms: Record<string, ArrayLike<number>>
   selectedClipId: string | null
   selectedClipIds: Set<string>
@@ -12,12 +17,18 @@ interface TimelineCanvasProps {
   stripMode: boolean
   snapOn: boolean
   stickyOn: boolean
+  skimOn?: boolean
   isPlaying?: boolean
   themeKey: string
   pps: number
+  rowHeight?: number
+  scrollX?: number
+  onScrollXChange?: (nextScrollX: number) => void
+  onViewportWidthChange?: (w: number) => void
   onPpsChange: (nextPps: number) => void
   fitSignal: number
   draggingAssetRef: React.MutableRefObject<MediaAsset | null>
+  draggingAssetsRef?: React.MutableRefObject<MediaAsset[]>
   playheadRef: React.MutableRefObject<number>
   magicMarks?: MagicMarks | null
   magicMarksRef?: React.MutableRefObject<MagicMarks | null>
@@ -27,21 +38,53 @@ interface TimelineCanvasProps {
   onMoveOrTrimClip: (clipId: string, nextStart: number, nextDuration: number, nextSourceStart: number, nextTrackID: string, stickyDelta?: number) => void
   onMoveClips: (moves: Array<{ clipId: string; start: number; trackID: string }>) => void
   onFadeClip: (clipId: string, side: 'in' | 'out', nextFadeSec: number) => void
+  onSetClipGainLive?: (clipId: string, nextGainDb: number) => void
+  onSetClipTransitionDurationLive?: (clipId: string, nextDur: number) => void
+  onAltCloneMove?: (clipId: string, targetStart: number, targetTrackId: string) => void
+  onMutateProject?: (fn: (prev: Project) => Project) => void
+  onLiveProject?: (fn: (prev: Project) => Project) => void
   onDropAssetAt: (assetId: string, startSec: number, trackId?: string) => void
+  onDropAssetsAt?: (assetIds: string[], startSec: number, trackId?: string) => void
+  onDropExternalFilesAt?: (paths: string[], startSec: number, trackId?: string) => void
+  onOpenExternalRoomFile?: (path: string) => void
+  onSkimPreview?: (timeSec: number | null) => void
+  onTrimSourcePreview?: (asset: MediaAsset | null, srcSec: number, label: string) => void
   onCommitEdit: () => void
   onClipContextMenu?: (clip: Clip, clientX: number, clientY: number) => void
+  onTrackGapContextMenu?: (trackId: string, timeSec: number, clientX: number, clientY: number) => void
 }
 
 const RULER_H = 26
-const ROW_H = 56
 const EDGE_HIT_PX = 7
 const FADE_HIT_PX = 9
 const SNAP_PX = 8
+const AUTOSCROLL_ZONE_PX = 36
 
-type HitEdge = 'fade-in' | 'fade-out' | 'left' | 'right' | 'body'
+const MARKER_TINTS: Array<{ id: Marker['tint']; color: string }> = [
+  { id: 'white', color: '#EDEDEA' },
+  { id: 'yellow', color: '#F2B33D' },
+  { id: 'green', color: '#6CC08B' },
+  { id: 'blue', color: '#5B9BF0' },
+  { id: 'purple', color: '#B07CF0' },
+  { id: 'red', color: '#F0503C' }
+]
+
+const TINT_COLORS: Record<string, string> = {
+  white: '#EDEDEA',
+  yellow: '#F2B33D',
+  green: '#6CC08B',
+  blue: '#5B9BF0',
+  purple: '#B07CF0',
+  red: '#F0503C'
+}
+
+type HitEdge = 'fade-in' | 'fade-out' | 'transition' | 'gain' | 'left' | 'right' | 'body'
 
 type DragMode =
   | { kind: 'scrub' }
+  | { kind: 'in-point' }
+  | { kind: 'out-point' }
+  | { kind: 'marker'; markerId: string; origTime: number; startX: number; moved: boolean }
   | {
       kind: 'marquee'
       startX: number
@@ -61,12 +104,17 @@ type DragMode =
       origDuration: number
       moved: boolean
       wasAlreadyMulti: boolean
+      altClone: boolean
+      cloneStart: number
+      cloneTrackID: string
       group: Array<{ clipId: string; origStart: number; origTrackID: string }>
     }
   | { kind: 'trim-left'; clipId: string; origStart: number; origDuration: number; origSourceStart: number; speed: number; startX: number }
-  | { kind: 'trim-right'; clipId: string; origStart: number; origDuration: number; startX: number }
+  | { kind: 'trim-right'; clipId: string; origStart: number; origDuration: number; origSourceStart: number; speed: number; startX: number }
   | { kind: 'fade-in'; clipId: string; origStart: number; origDuration: number; origFadeOut: number; curFade: number }
   | { kind: 'fade-out'; clipId: string; origStart: number; origDuration: number; origFadeIn: number; curFade: number }
+  | { kind: 'gain'; clipId: string; origGainDB: number; startY: number; curGainDB: number }
+  | { kind: 'transition'; clipId: string; origStart: number; origDuration: number; curDur: number }
 
 interface DropGhost {
   assetName: string
@@ -105,9 +153,23 @@ function readThemePalette(): ThemePalette {
   }
 }
 
+function gainDbToClipY(gainDB: number, clipY: number, clipH: number): number {
+  const norm = Math.max(0, Math.min(1, (Math.max(-36, Math.min(12, gainDB)) + 36) / 48))
+  const pad = Math.max(5, clipH * 0.14)
+  return clipY + pad + (1 - norm) * Math.max(4, clipH - pad * 2)
+}
+
+function clipYToGainDb(y: number, clipY: number, clipH: number): number {
+  const pad = Math.max(5, clipH * 0.14)
+  const norm = 1 - Math.max(0, Math.min(1, (y - (clipY + pad)) / Math.max(4, clipH - pad * 2)))
+  return Math.round((-36 + norm * 48) * 2) / 2
+}
+
 const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps>(({
+  language,
   project,
   thumbs,
+  filmstrips,
   waveforms,
   selectedClipId,
   selectedClipIds,
@@ -115,12 +177,18 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   stripMode,
   snapOn,
   stickyOn,
+  skimOn = false,
   isPlaying = false,
   themeKey,
   pps,
+  rowHeight = 56,
+  scrollX: controlledScrollX,
+  onScrollXChange,
+  onViewportWidthChange,
   onPpsChange,
   fitSignal,
   draggingAssetRef,
+  draggingAssetsRef,
   playheadRef,
   magicMarks,
   magicMarksRef,
@@ -130,19 +198,42 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   onMoveOrTrimClip,
   onMoveClips,
   onFadeClip,
+  onSetClipGainLive,
+  onSetClipTransitionDurationLive,
+  onAltCloneMove,
+  onMutateProject,
+  onLiveProject,
   onDropAssetAt,
+  onDropAssetsAt,
+  onDropExternalFilesAt,
+  onOpenExternalRoomFile,
+  onSkimPreview,
+  onTrimSourcePreview,
   onCommitEdit,
-  onClipContextMenu
+  onClipContextMenu,
+  onTrackGapContextMenu
 }, ref) => {
+  const wb = getWaveBTranslations(language)
   const wrapRef = useRef<HTMLDivElement>(null)
   const staticCanvasRef = useRef<HTMLCanvasElement>(null)
   const dynamicCanvasRef = useRef<HTMLCanvasElement>(null)
 
-  const [scrollX, setScrollX] = useState(0)
-  const scrollXRef = useRef(0)
+  const [internalScrollX, setInternalScrollX] = useState(0)
+  const scrollX = controlledScrollX ?? internalScrollX
+  const setScrollXSafe = (next: number | ((prev: number) => number)): void => {
+    const val = typeof next === 'function' ? next(scrollXRef.current) : next
+    const clamped = Math.max(0, val)
+    scrollXRef.current = clamped
+    if (onScrollXChange) onScrollXChange(clamped)
+    else setInternalScrollX(clamped)
+  }
+
+  const scrollXRef = useRef(scrollX)
   scrollXRef.current = scrollX
   const ppsRef = useRef(pps)
   ppsRef.current = pps
+  const rowHeightRef = useRef(rowHeight)
+  rowHeightRef.current = rowHeight
   const projectRef = useRef(project)
   projectRef.current = project
   const fitAnimBaseRef = useRef<{ pps: number; scrollX: number } | null>(null)
@@ -159,9 +250,21 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   const skimXRef = useRef<number | null>(null)
   const snapLineXRef = useRef<number | null>(null)
   const dragRef = useRef<DragMode | null>(null)
+  const pointerLocalXRef = useRef<number | null>(null)
   const dropGhostRef = useRef<DropGhost | null>(null)
   const imgCacheRef = useRef<Map<string, { url: string; img: HTMLImageElement }>>(new Map())
+  const imgStripCacheRef = useRef<Map<string, { urls: string[]; imgs: HTMLImageElement[] }>>(new Map())
+  const lastSkimTsRef = useRef<number>(0)
+  const lastTrimPreviewTsRef = useRef<number>(0)
   const [cursorStyle, setCursorStyle] = useState<string>('default')
+
+  // Inline popovers for Markers & C1 Caption cues
+  const [markerPopover, setMarkerPopover] = useState<{ markerId: string; x: number } | null>(null)
+  const [captionPopover, setCaptionPopover] = useState<{ origTime: number; draftTime: string; draftText: string; x: number } | null>(null)
+
+  const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
+  const captionH = showCaptionRow ? CAPTION_ROW_H : 0
+  const tracksTop = RULER_H + captionH
 
   // Visual row order: V2 (top video), V1, A1, A2 (matching Editroom).
   const orderedTracks = [
@@ -171,6 +274,10 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
 
   const trackIndexById = new Map<string, number>()
   orderedTracks.forEach((t, idx) => trackIndexById.set(t.id, idx))
+
+  const sortedCaptionCues: CaptionOverride[] = showCaptionRow
+    ? [...(project.captions?.overrides ?? [])].sort((a, b) => a.time - b.time)
+    : []
 
   const timeToX = (t: number): number => t * pps - scrollX
   const xToTime = (x: number): number => Math.max(0, (x + scrollX) / pps)
@@ -200,10 +307,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
         const curPps = ppsRef.current
         const curScroll = scrollXRef.current
+        const curRowH = rowHeightRef.current
+        const capOffset = p.captions && !p.captions.hidden ? CAPTION_ROW_H : 0
         const localX = spec.start * curPps - curScroll
         const localW = Math.max(10, spec.duration * curPps)
-        const localY = RULER_H + rowIdx * ROW_H + 5
-        const localH = ROW_H - 10
+        const localY = RULER_H + capOffset + rowIdx * curRowH + 5
+        const localH = curRowH - 10
         const sx = wrapRect.left + localX
         const sy = wrapRect.top + localY
         return new DOMRect(sx, sy, localW, localH)
@@ -236,7 +345,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         const nextPps = base.pps + (targetPps - base.pps) * u
         const nextScroll = base.scrollX * (1 - u)
         onPpsChange(Math.round(nextPps * 10) / 10)
-        setScrollX(Math.max(0, nextScroll))
+        setScrollXSafe(Math.max(0, nextScroll))
         if (u >= 0.999) {
           fitAnimBaseRef.current = null
         }
@@ -248,7 +357,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     [onPpsChange]
   )
 
-  // Maintain bounded HTMLImageElement cache for filmstrip thumbnails (prunes removed/replaced assets).
+  // Maintain bounded HTMLImageElement cache for thumbnails & multi-frame filmstrips
   useEffect(() => {
     const cache = imgCacheRef.current
     const activeIds = new Set(Object.keys(thumbs))
@@ -265,6 +374,26 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     }
   }, [thumbs])
 
+  useEffect(() => {
+    if (!filmstrips) return
+    const cache = imgStripCacheRef.current
+    const activeIds = new Set(Object.keys(filmstrips))
+    for (const id of Array.from(cache.keys())) {
+      if (!activeIds.has(id)) cache.delete(id)
+    }
+    for (const [assetId, urls] of Object.entries(filmstrips)) {
+      const existing = cache.get(assetId)
+      if (existing && existing.urls.length === urls.length && existing.urls[0] === urls[0]) continue
+      const imgs = urls.map((u) => {
+        const im = new Image()
+        im.onload = () => setImgVersion((v) => v + 1)
+        im.src = u
+        return im
+      })
+      cache.set(assetId, { urls, imgs })
+    }
+  }, [filmstrips])
+
   // Respond to Zoom-to-Fit (Z hotkey or Fit button) signal.
   useEffect(() => {
     if (fitSignal <= 0) return
@@ -274,7 +403,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     const dur = Math.max(1.0, projectDuration(project))
     const nextPps = Math.max(12, Math.min(320, w / dur))
     onPpsChange(Math.round(nextPps * 10) / 10)
-    setScrollX(0)
+    setScrollXSafe(0)
   }, [fitSignal])
 
   const snapTime = (rawTime: number, excludeIds?: Set<string>): number => {
@@ -284,6 +413,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     }
     const candidates: number[] = [0, playheadRef.current]
     for (const m of project.markers ?? []) candidates.push(m.time)
+    if (project.inPoint !== undefined) candidates.push(project.inPoint)
+    if (project.outPoint !== undefined) candidates.push(project.outPoint)
     for (const c of project.clips) {
       if (excludeIds?.has(c.id)) continue
       candidates.push(c.start, c.start + c.duration)
@@ -305,17 +436,37 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     return Math.max(0, bestT)
   }
 
+  const computeCaptionCueBox = (cue: CaptionOverride, nextCue?: CaptionOverride): { cx: number; cw: number } => {
+    const cx = timeToX(cue.time)
+    const dur = Math.min(3.0, nextCue ? Math.max(0.25, nextCue.time - cue.time - 0.05) : 2.5)
+    const cw = nextCue
+      ? Math.min(Math.max(18, dur * pps), Math.max(12, timeToX(nextCue.time) - cx - 2))
+      : Math.max(44, dur * pps)
+    return { cx, cw }
+  }
+
+  const hitTestCaptionCue = (x: number, y: number): CaptionOverride | null => {
+    if (!showCaptionRow || y < RULER_H || y > tracksTop) return null
+    for (let i = 0; i < sortedCaptionCues.length; i++) {
+      const cue = sortedCaptionCues[i]
+      const { cx, cw } = computeCaptionCueBox(cue, sortedCaptionCues[i + 1])
+      if (x >= cx && x <= cx + cw) return cue
+    }
+    return null
+  }
+
   const hitTestClip = (
     x: number,
     y: number,
     allowLocked = false
   ): { clip: Clip; edge: HitEdge } | null => {
-    const rowIdx = Math.floor((y - RULER_H) / ROW_H)
+    const rowIdx = Math.floor((y - tracksTop) / rowHeight)
     if (rowIdx < 0 || rowIdx >= orderedTracks.length) return null
     const track = orderedTracks[rowIdx]
     if (track.locked && !allowLocked) return null
 
-    const clipTop = RULER_H + rowIdx * ROW_H + 5
+    const clipTop = tracksTop + rowIdx * rowHeight + 5
+    const clipH = rowHeight - 10
 
     for (const c of project.clips) {
       if (c.trackID !== track.id) continue
@@ -336,9 +487,23 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             return { clip: c, edge: 'fade-out' }
           }
         }
+        // Priority 2: Transition bowtie right edge drag handle
+        if (!track.locked && c.transitionIn && c.transitionIn.duration > 0) {
+          const tw = Math.max(18, Math.min(cw * 0.5, c.transitionIn.duration * 0.5 * pps))
+          if (Math.abs(x - (cx0 + tw)) <= 6 && y >= clipTop && y <= clipTop + clipH) {
+            return { clip: c, edge: 'transition' }
+          }
+        }
         if (x >= cx0 - 2 && x <= cx1 + 2) {
           if (x - cx0 <= EDGE_HIT_PX) return { clip: c, edge: 'left' }
           if (cx1 - x <= EDGE_HIT_PX) return { clip: c, edge: 'right' }
+          // Priority 3: Inline audio Gain horizontal line
+          if (!track.locked && c.kind === 'audio' && cw >= 24) {
+            const gy = gainDbToClipY(c.gainDB, clipTop, clipH)
+            if (Math.abs(y - gy) <= 5) {
+              return { clip: c, edge: 'gain' }
+            }
+          }
           return { clip: c, edge: 'body' }
         }
       }
@@ -346,7 +511,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     return null
   }
 
-  // Static layer redraw: clips, filmstrip thumbs, waveforms, bowtie transitions, fade handles, markers, in/out range.
+  // Static layer redraw: C1 captions, clips, multi-frame filmstrip, waveforms, gain line, transitions, fade handles, markers, in/out range.
   useEffect(() => {
     const drawStatic = (): void => {
       const wrap = wrapRef.current
@@ -355,6 +520,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       const dpr = window.devicePixelRatio || 1
       const w = wrap.clientWidth
       const h = wrap.clientHeight
+      onViewportWidthChange?.(w)
       const tw = Math.max(1, Math.floor(w * dpr))
       const th = Math.max(1, Math.floor(h * dpr))
       if (canvas.width !== tw || canvas.height !== th) {
@@ -377,19 +543,50 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       ctx.fillStyle = bg
       ctx.fillRect(0, 0, w, h)
 
+      // Optional C1 Caption track lane directly beneath ruler
+      if (showCaptionRow) {
+        ctx.fillStyle = 'rgba(255, 160, 48, 0.06)'
+        ctx.fillRect(0, RULER_H, w, CAPTION_ROW_H)
+        ctx.strokeStyle = stroke
+        ctx.beginPath()
+        ctx.moveTo(0, tracksTop - 0.5)
+        ctx.lineTo(w, tracksTop - 0.5)
+        ctx.stroke()
+
+        const isLightTheme = themeKey === 'light'
+        for (let i = 0; i < sortedCaptionCues.length; i++) {
+          const cue = sortedCaptionCues[i]
+          const { cx, cw } = computeCaptionCueBox(cue, sortedCaptionCues[i + 1])
+          if (cx + cw < -4 || cx > w + 4) continue
+          ctx.save()
+          ctx.fillStyle = isLightTheme ? 'rgba(217, 134, 18, 0.22)' : 'rgba(245, 166, 35, 0.24)'
+          ctx.strokeStyle = isLightTheme ? 'rgba(180, 106, 12, 0.82)' : 'rgba(245, 166, 35, 0.78)'
+          ctx.lineWidth = 1
+          ctx.beginPath()
+          ctx.roundRect(cx, RULER_H + 4, cw, CAPTION_ROW_H - 8, 4)
+          ctx.fill()
+          ctx.stroke()
+          ctx.clip()
+          ctx.fillStyle = isLightTheme ? '#5c3b09' : '#f5e9d4'
+          ctx.font = '500 10.5px "Segoe UI", sans-serif'
+          ctx.fillText(cue.text || '…', cx + 5, RULER_H + 18)
+          ctx.restore()
+        }
+      }
+
       // Track lanes
       for (let i = 0; i < orderedTracks.length; i++) {
-        const y = RULER_H + i * ROW_H
+        const y = tracksTop + i * rowHeight
         ctx.fillStyle = i % 2 === 0 ? lane : bg
-        ctx.fillRect(0, y, w, ROW_H)
+        ctx.fillRect(0, y, w, rowHeight)
         if (orderedTracks[i].locked) {
           ctx.fillStyle = 'rgba(255, 74, 28, 0.05)'
-          ctx.fillRect(0, y, w, ROW_H)
+          ctx.fillRect(0, y, w, rowHeight)
         }
         ctx.strokeStyle = stroke
         ctx.beginPath()
-        ctx.moveTo(0, y + ROW_H - 0.5)
-        ctx.lineTo(w, y + ROW_H - 0.5)
+        ctx.moveTo(0, y + rowHeight - 0.5)
+        ctx.lineTo(w, y + rowHeight - 0.5)
         ctx.stroke()
       }
 
@@ -426,8 +623,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         const x = timeToX(c.start)
         const cw = Math.max(8, c.duration * pps)
         if (x + cw < -4 || x > w + 4) continue
-        const y = RULER_H + row * ROW_H + 5
-        const ch = ROW_H - 10
+        const y = tracksTop + row * rowHeight + 5
+        const ch = rowHeight - 10
         const asset = c.assetID ? assetMap.get(c.assetID) : undefined
         const label = c.kind === 'text' ? `Text: ${c.text.string}` : c.kind === 'solid' ? 'Solid' : asset?.name ?? 'Clip'
         const isSel = selectedClipIds.has(c.id)
@@ -455,20 +652,29 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
         ctx.fillRect(x, y, cw, ch)
 
-        // Filmstrip tiled thumbnails in stripMode for video & image clips
+        // Multi-frame Filmstrip (falls back cleanly to single thumbnail)
         if (stripMode && (c.kind === 'video' || c.kind === 'image') && c.assetID) {
-          const cached = imgCacheRef.current.get(c.assetID)
-          const img = cached?.img
-          if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
-            const aspect = Math.max(0.5, Math.min(2.4, img.naturalWidth / img.naturalHeight))
+          const stripEntry = c.kind === 'video' ? imgStripCacheRef.current.get(c.assetID) : undefined
+          const readyStrip = stripEntry?.imgs.filter((im) => im.complete && im.naturalWidth > 0) ?? []
+          const fallbackImg = imgCacheRef.current.get(c.assetID)?.img
+          const refImg = readyStrip[0] ?? (fallbackImg && fallbackImg.complete && fallbackImg.naturalWidth > 0 ? fallbackImg : null)
+
+          if (refImg) {
+            const aspect = Math.max(0.5, Math.min(2.4, refImg.naturalWidth / refImg.naturalHeight))
             const tileW = Math.max(26, Math.round(ch * aspect))
             const visStart = Math.max(x, -tileW)
             const visEnd = Math.min(x + cw, w + tileW)
             const firstIdx = Math.max(0, Math.floor((visStart - x) / tileW))
+            const assetDur = Math.max(0.1, asset?.duration || c.duration || 1)
             for (let tx = x + firstIdx * tileW; tx < visEnd; tx += tileW) {
-              ctx.drawImage(img, tx, y, tileW, ch)
+              let drawIm = refImg
+              if (readyStrip.length > 1) {
+                const srcT = c.sourceStart + ((tx - x + tileW * 0.5) / pps) * Math.max(0.1, c.speed)
+                const frac = Math.max(0, Math.min(0.999, srcT / assetDur))
+                drawIm = readyStrip[Math.floor(frac * readyStrip.length)] ?? refImg
+              }
+              ctx.drawImage(drawIm, tx, y, tileW, ch)
             }
-            // Subtle dark scrim so title text and badges stay legible over bright footage
             const grad = ctx.createLinearGradient(0, y, 0, y + ch)
             grad.addColorStop(0, 'rgba(0, 0, 0, 0.56)')
             grad.addColorStop(0.45, 'rgba(0, 0, 0, 0.14)')
@@ -496,7 +702,18 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           ctx.fill()
         }
 
-        // Bowtie double-triangle hatched transition badge + micro-label (DIS/DIP/WIPE)
+        // Inline interactive Gain horizontal line for audio clips
+        if (c.kind === 'audio' && cw >= 20) {
+          const gy = Math.round(gainDbToClipY(c.gainDB, y, ch)) + 0.5
+          ctx.strokeStyle = Math.abs(c.gainDB) > 0.1 ? '#f5c542' : 'rgba(255, 255, 255, 0.52)'
+          ctx.lineWidth = isSel || isHovered ? 1.6 : 1.1
+          ctx.beginPath()
+          ctx.moveTo(x + 2, gy)
+          ctx.lineTo(x + cw - 2, gy)
+          ctx.stroke()
+        }
+
+        // Bowtie double-triangle hatched transition badge + micro-label
         if (c.transitionIn && c.transitionIn.duration > 0) {
           const tw = Math.max(18, Math.min(cw * 0.5, c.transitionIn.duration * 0.5 * pps))
           ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
@@ -520,6 +737,14 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.moveTo(x + hx, y + ch)
             ctx.lineTo(x + hx + ch, y)
           }
+          ctx.stroke()
+
+          // Draggable transition edge line
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)'
+          ctx.lineWidth = 1.4
+          ctx.beginPath()
+          ctx.moveTo(x + tw, y)
+          ctx.lineTo(x + tw, y + ch)
           ctx.stroke()
 
           const trTag = c.transitionIn.kind === 'dipToBlack' ? 'DIP' : c.transitionIn.kind === 'wipe' ? 'WIPE' : 'DIS'
@@ -591,14 +816,14 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
         ctx.restore()
 
-        // Selection border (bright white for primary focus, accent tint for secondary multi-select)
+        // Selection border
         ctx.strokeStyle = isPrimarySel ? '#FFFFFF' : isSel ? accent : clipStroke
         ctx.lineWidth = isSel ? 1.7 : 1
         ctx.beginPath()
         ctx.roundRect(x + 0.5, y + 0.5, cw - 1, ch - 1, 6)
         ctx.stroke()
 
-        // Interactive Fade-In / Fade-Out top-corner circular handles on hover or selection
+        // Interactive Fade-In / Fade-Out handles on hover or selection
         const trackLocked = orderedTracks[row]?.locked
         if (!trackLocked && cw >= 26 && (isSel || isHovered)) {
           const handleY = y + 6
@@ -616,7 +841,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
       }
 
-      // In / Out range mask + 2px --accent top highlight bar on ruler
+      // In / Out range mask + draggable endpoint handles on ruler
       if (project.inPoint !== undefined || project.outPoint !== undefined) {
         const rangeStart = project.inPoint ?? 0
         const rangeEnd = project.outPoint ?? projectDuration(project)
@@ -624,44 +849,45 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         const rx1 = Math.min(w, timeToX(rangeEnd))
         if (rx1 > rx0) {
           ctx.fillStyle = accent
-          ctx.fillRect(rx0, 0, rx1 - rx0, 2.5)
+          ctx.fillRect(rx0, 0, rx1 - rx0, 3)
         }
         ctx.fillStyle = 'rgba(0,0,0,0.34)'
         if (project.inPoint !== undefined) {
           const ix = Math.max(0, timeToX(project.inPoint))
           ctx.fillRect(0, RULER_H, ix, h - RULER_H)
           ctx.fillStyle = '#FFFFFF'
-          ctx.fillRect(ix, 2, 2, RULER_H - 2)
+          ctx.fillRect(ix, 2, 3, RULER_H - 2)
+          ctx.fillRect(ix, 2, 7, 3)
         }
         if (project.outPoint !== undefined) {
           const ox = timeToX(project.outPoint)
           ctx.fillStyle = 'rgba(0,0,0,0.34)'
           ctx.fillRect(ox, RULER_H, Math.max(0, w - ox), h - RULER_H)
           ctx.fillStyle = '#FFFFFF'
-          ctx.fillRect(ox - 2, 2, 2, RULER_H - 2)
+          ctx.fillRect(ox - 3, 2, 3, RULER_H - 2)
+          ctx.fillRect(ox - 7, 2, 7, 3)
         }
       }
 
       // Markers
-      const tintColors: Record<string, string> = {
-        white: '#EDEDEA',
-        yellow: '#F2B33D',
-        green: '#6CC08B',
-        blue: '#5B9BF0',
-        purple: '#B07CF0',
-        red: '#F0503C'
-      }
       for (const m of project.markers ?? []) {
         const mx = Math.round(timeToX(m.time)) + 0.5
         if (mx < -20 || mx > w + 20) continue
-        const col = tintColors[m.tint] || '#F2B33D'
+        const col = TINT_COLORS[m.tint] || '#F2B33D'
         ctx.strokeStyle = col + '73'
         ctx.beginPath()
         ctx.moveTo(mx, RULER_H)
         ctx.lineTo(mx, h)
         ctx.stroke()
         ctx.fillStyle = col
-        ctx.fillRect(mx - 4, 4, 8, 10)
+        ctx.beginPath()
+        ctx.moveTo(mx - 4.5, 4)
+        ctx.lineTo(mx + 4.5, 4)
+        ctx.lineTo(mx + 4.5, 13)
+        ctx.lineTo(mx, 17)
+        ctx.lineTo(mx - 4.5, 13)
+        ctx.closePath()
+        ctx.fill()
         ctx.fillStyle = textDim
         ctx.font = '10px "Cascadia Mono", Consolas, monospace'
         ctx.fillText(m.name, mx + 7, 13)
@@ -673,9 +899,9 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     const obs = new ResizeObserver(drawStatic)
     if (wrapRef.current) obs.observe(wrapRef.current)
     return () => obs.disconnect()
-  }, [project, waveforms, selectedClipId, selectedClipIds, hoverClipId, stripMode, themeKey, pps, scrollX, imgVersion])
+  }, [project, waveforms, selectedClipId, selectedClipIds, hoverClipId, stripMode, themeKey, pps, rowHeight, scrollX, imgVersion, showCaptionRow])
 
-  // Demand-driven dynamic overlay: 0Hz idle, 60Hz while playing, dragging, or running MagicShow marks.
+  // Demand-driven dynamic overlay + drag edge autoscroll
   useEffect(() => {
     let raf = 0
 
@@ -703,9 +929,32 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
           ctx.clearRect(0, 0, w, h)
           const accent = themePaletteRef.current?.accent || '#ff4a1c'
+          const drag = dragRef.current
+
+          // Edge autoscroll while dragging near viewport borders
+          if (
+            drag &&
+            pointerLocalXRef.current !== null &&
+            (drag.kind === 'move' ||
+              drag.kind === 'trim-left' ||
+              drag.kind === 'trim-right' ||
+              drag.kind === 'marquee' ||
+              drag.kind === 'scrub' ||
+              drag.kind === 'marker' ||
+              drag.kind === 'in-point' ||
+              drag.kind === 'out-point')
+          ) {
+            const lx = pointerLocalXRef.current
+            if (lx > w - AUTOSCROLL_ZONE_PX) {
+              const speed = Math.min(18, 4 + ((lx - (w - AUTOSCROLL_ZONE_PX)) / AUTOSCROLL_ZONE_PX) * 14)
+              setScrollXSafe((s) => s + speed)
+            } else if (lx < AUTOSCROLL_ZONE_PX && scrollXRef.current > 0) {
+              const speed = Math.min(18, 4 + ((AUTOSCROLL_ZONE_PX - lx) / AUTOSCROLL_ZONE_PX) * 14)
+              setScrollXSafe((s) => Math.max(0, s - speed))
+            }
+          }
 
           // Marquee multi-select rectangle
-          const drag = dragRef.current
           if (drag && drag.kind === 'marquee' && drag.active) {
             const x0 = Math.min(drag.startX, drag.curX)
             const y0 = Math.min(drag.startY, drag.curY)
@@ -718,13 +967,38 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.strokeRect(x0 + 0.5, y0 + 0.5, mw, mh)
           }
 
-          // Media bin drag-over drop ghost preview
+          // Alt-drag clone ghost preview
+          if (drag && drag.kind === 'move' && drag.altClone && drag.moved) {
+            const row = trackIndexById.get(drag.cloneTrackID)
+            if (row !== undefined) {
+              const gx = timeToX(drag.cloneStart)
+              const gw = Math.max(16, drag.origDuration * pps)
+              const gy = tracksTop + row * rowHeight + 5
+              const gh = rowHeight - 10
+              ctx.save()
+              ctx.fillStyle = 'rgba(91, 155, 240, 0.24)'
+              ctx.strokeStyle = '#5b9bf0'
+              ctx.lineWidth = 1.5
+              ctx.setLineDash([4, 3])
+              ctx.beginPath()
+              ctx.roundRect(gx, gy, gw, gh, 6)
+              ctx.fill()
+              ctx.stroke()
+              ctx.setLineDash([])
+              ctx.fillStyle = '#ffffff'
+              ctx.font = '600 10px "Cascadia Mono", Consolas, monospace'
+              ctx.fillText(`+ Copy @ ${drag.cloneStart.toFixed(2)}s`, gx + 6, gy + 16)
+              ctx.restore()
+            }
+          }
+
+          // Media bin / external file drag-over drop ghost preview
           const ghost = dropGhostRef.current
           if (ghost) {
             const gx = timeToX(ghost.start)
             const gw = Math.max(18, ghost.duration * pps)
-            const gy = RULER_H + ghost.trackRow * ROW_H + 5
-            const gh = ROW_H - 10
+            const gy = tracksTop + ghost.trackRow * rowHeight + 5
+            const gh = rowHeight - 10
             ctx.save()
             ctx.fillStyle = 'rgba(255, 74, 28, 0.2)'
             ctx.strokeStyle = accent
@@ -741,19 +1015,28 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.restore()
           }
 
-          // Fade handle floating duration pill
-          if (drag && (drag.kind === 'fade-in' || drag.kind === 'fade-out')) {
+          // Floating pill for Fade / Gain / Transition drag
+          if (drag && (drag.kind === 'fade-in' || drag.kind === 'fade-out' || drag.kind === 'gain' || drag.kind === 'transition')) {
             const c = project.clips.find((cl) => cl.id === drag.clipId)
             const row = c ? trackIndexById.get(c.trackID) : undefined
             if (c && row !== undefined) {
               const cx = timeToX(c.start)
               const cw = Math.max(8, c.duration * pps)
-              const hx =
-                drag.kind === 'fade-in'
-                  ? cx + Math.min(cw - 8, drag.curFade * pps)
-                  : cx + cw - Math.min(cw - 8, drag.curFade * pps)
-              const hy = RULER_H + row * ROW_H - 2
-              const label = `${drag.kind === 'fade-in' ? 'Fade In' : 'Fade Out'} ${drag.curFade.toFixed(2)}s`
+              let hx = cx + cw * 0.5
+              let label = ''
+              if (drag.kind === 'fade-in') {
+                hx = cx + Math.min(cw - 8, drag.curFade * pps)
+                label = `Fade In ${drag.curFade.toFixed(2)}s`
+              } else if (drag.kind === 'fade-out') {
+                hx = cx + cw - Math.min(cw - 8, drag.curFade * pps)
+                label = `Fade Out ${drag.curFade.toFixed(2)}s`
+              } else if (drag.kind === 'gain') {
+                label = `${drag.curGainDB > 0 ? '+' : ''}${drag.curGainDB.toFixed(1)} dB`
+              } else if (drag.kind === 'transition') {
+                hx = cx + Math.min(cw * 0.5, drag.curDur * 0.5 * pps)
+                label = `Trans ${drag.curDur.toFixed(2)}s`
+              }
+              const hy = tracksTop + row * rowHeight - 2
               ctx.font = '600 10px "Cascadia Mono", Consolas, monospace'
               const twLabel = ctx.measureText(label).width + 12
               const bx = Math.max(4, Math.min(w - twLabel - 4, hx - twLabel * 0.5))
@@ -769,7 +1052,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             }
           }
 
-          // Snap indicator line (white with end dots)
+          // Snap indicator line
           if (snapLineXRef.current !== null) {
             const sx = Math.round(snapLineXRef.current) + 0.5
             ctx.strokeStyle = 'rgba(255,255,255,0.88)'
@@ -788,15 +1071,15 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           // Skim / Blade vertical line
           if (skimXRef.current !== null) {
             const sx = Math.round(skimXRef.current) + 0.5
-            ctx.strokeStyle = tool === 'blade' ? '#FFFFFF' : 'rgba(255,255,255,0.45)'
-            ctx.lineWidth = tool === 'blade' ? 1.5 : 1
+            ctx.strokeStyle = tool === 'blade' ? '#FFFFFF' : skimOn ? accent : 'rgba(255,255,255,0.42)'
+            ctx.lineWidth = tool === 'blade' || skimOn ? 1.4 : 1
             ctx.beginPath()
             ctx.moveTo(sx, RULER_H)
             ctx.lineTo(sx, h)
             ctx.stroke()
           }
 
-          // MagicShow / Performer live timeline marks (white focus outline, glowing trim edges, gain level, fade handles, snaps & razor cuts)
+          // MagicShow / Performer live timeline marks
           const marks = magicMarksRef?.current ?? magicMarksPropRef.current
           if (marks) {
             const isLight = themeKey === 'light'
@@ -818,8 +1101,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
               const cx = timeToX(c.start)
               const cw = Math.max(8, c.duration * pps)
               if (cx + cw < -4 || cx > w + 4) continue
-              const cy = RULER_H + row * ROW_H + 5
-              const ch = ROW_H - 10
+              const cy = tracksTop + row * rowHeight + 5
+              const ch = rowHeight - 10
 
               ctx.save()
               if (isSelectedMark) {
@@ -852,8 +1135,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
                 ctx.stroke()
               }
               if (gainVal !== undefined) {
-                const norm = Math.max(0.08, Math.min(0.92, (gainVal + 36) / 48))
-                const gy = cy + ch * (1 - norm)
+                const gy = gainDbToClipY(gainVal, cy, ch)
                 ctx.strokeStyle = '#ffffff'
                 ctx.lineWidth = 2
                 ctx.shadowColor = accent
@@ -892,7 +1174,6 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
               ctx.restore()
             }
 
-            // Magic snap vertical lines with 6px (r=3) end dots
             for (const snapT of marks.snaps) {
               const sx = Math.round(timeToX(snapT)) + 0.5
               if (sx < -4 || sx > w + 4) continue
@@ -911,7 +1192,6 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
               ctx.restore()
             }
 
-            // Magic 1.5px pure white razor cut lines
             for (const cutT of marks.cuts) {
               const cx = Math.round(timeToX(cutT)) + 0.5
               if (cx < -4 || cx > w + 4) continue
@@ -973,18 +1253,50 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       obs.disconnect()
       if (raf !== 0) cancelAnimationFrame(raf)
     }
-  }, [playheadRef, pps, scrollX, tool, project, themeKey, isPlaying, magicMarksRef])
+  }, [playheadRef, pps, rowHeight, scrollX, tool, skimOn, project, themeKey, isPlaying, magicMarksRef, showCaptionRow])
 
   const handleMouseDown = (e: React.MouseEvent): void => {
     if (e.button !== 0) return
+    if (markerPopover) setMarkerPopover(null)
+    if (captionPopover) setCaptionPopover(null)
     const rect = wrapRef.current?.getBoundingClientRect()
     if (!rect) return
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
+    pointerLocalXRef.current = x
 
     if (y <= RULER_H) {
+      // 1. Check In / Out ruler endpoint handles
+      if (project.inPoint !== undefined && Math.abs(x - timeToX(project.inPoint)) <= 8) {
+        dragRef.current = { kind: 'in-point' }
+        return
+      }
+      if (project.outPoint !== undefined && Math.abs(x - timeToX(project.outPoint)) <= 8) {
+        dragRef.current = { kind: 'out-point' }
+        return
+      }
+      // 2. Check Marker flag hit
+      for (const m of project.markers ?? []) {
+        const mx = timeToX(m.time)
+        if (Math.abs(x - mx) <= 9) {
+          dragRef.current = { kind: 'marker', markerId: m.id, origTime: m.time, startX: e.clientX, moved: false }
+          return
+        }
+      }
+      // 3. Default ruler scrub
       dragRef.current = { kind: 'scrub' }
       onSeek(snapTime(xToTime(x)), true)
+      return
+    }
+
+    // Check C1 Captions lane
+    if (showCaptionRow && y < tracksTop) {
+      const cue = hitTestCaptionCue(x, y)
+      if (cue) {
+        onSeek(cue.time, false)
+      } else {
+        onSeek(snapTime(xToTime(x)), false)
+      }
       return
     }
 
@@ -996,7 +1308,6 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     }
 
     if (!hit) {
-      // Begin potential Marquee box selection (clicks <4px degrade to seek + clear selection)
       dragRef.current = {
         kind: 'marquee',
         startX: x,
@@ -1010,7 +1321,6 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
 
-    // Shift/Ctrl/Meta click toggles multi-selection membership
     if (e.shiftKey || e.ctrlKey || e.metaKey) {
       const next = new Set(selectedClipIds)
       if (next.has(hit.clip.id)) {
@@ -1050,6 +1360,30 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
 
+    if (hit.edge === 'transition') {
+      onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+      dragRef.current = {
+        kind: 'transition',
+        clipId: hit.clip.id,
+        origStart: hit.clip.start,
+        origDuration: hit.clip.duration,
+        curDur: hit.clip.transitionIn?.duration ?? 0.5
+      }
+      return
+    }
+
+    if (hit.edge === 'gain') {
+      onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+      dragRef.current = {
+        kind: 'gain',
+        clipId: hit.clip.id,
+        origGainDB: hit.clip.gainDB,
+        startY: e.clientY,
+        curGainDB: hit.clip.gainDB
+      }
+      return
+    }
+
     if (hit.edge === 'left') {
       onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
       dragRef.current = {
@@ -1071,12 +1405,13 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         clipId: hit.clip.id,
         origStart: hit.clip.start,
         origDuration: hit.clip.duration,
+        origSourceStart: hit.clip.sourceStart,
+        speed: hit.clip.speed,
         startX: e.clientX
       }
       return
     }
 
-    // Body drag: preserve multi-selection group if clicking an already-selected clip in a multi-selection
     const wasAlreadyMulti = selectedClipIds.size > 1 && selectedClipIds.has(hit.clip.id)
     const activeIds = wasAlreadyMulti ? selectedClipIds : new Set([hit.clip.id])
     if (!wasAlreadyMulti) {
@@ -1095,7 +1430,38 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       startX: e.clientX,
       moved: false,
       wasAlreadyMulti,
+      altClone: e.altKey && !wasAlreadyMulti,
+      cloneStart: hit.clip.start,
+      cloneTrackID: hit.clip.trackID,
       group
+    }
+  }
+
+  const handleDoubleClick = (e: React.MouseEvent): void => {
+    const rect = wrapRef.current?.getBoundingClientRect()
+    if (!rect) return
+    const x = e.clientX - rect.left
+    const y = e.clientY - rect.top
+
+    // Double-click C1 caption cue -> open inline caption editor
+    if (showCaptionRow && y >= RULER_H && y < tracksTop) {
+      const cue = hitTestCaptionCue(x, y)
+      if (cue) {
+        setCaptionPopover({
+          origTime: cue.time,
+          draftTime: cue.time.toFixed(2),
+          draftText: cue.text,
+          x: Math.max(12, Math.min(rect.width - 240, x))
+        })
+      }
+      return
+    }
+
+    // Double-click audio clip gain line -> reset gainDB to 0 dB
+    const hit = hitTestClip(x, y)
+    if (hit && hit.edge === 'gain') {
+      onSetClipGainLive?.(hit.clip.id, 0)
+      onCommitEdit()
     }
   }
 
@@ -1104,23 +1470,49 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     if (!rect) return
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
+    pointerLocalXRef.current = x
     skimXRef.current = x
     requestDynamicFrameRef.current()
 
     const d = dragRef.current
     if (!d) {
+      // Skimming live preview when enabled and idle
+      if (skimOn && !isPlaying && y > RULER_H && onSkimPreview) {
+        const now = performance.now()
+        if (now - lastSkimTsRef.current >= 55) {
+          lastSkimTsRef.current = now
+          onSkimPreview(xToTime(x))
+        }
+      }
+
       if (tool === 'blade') {
         setCursorStyle('crosshair')
         snapTime(xToTime(x))
         if (hoverClipId !== null) setHoverClipId(null)
+      } else if (y <= RULER_H) {
+        const nearInOut =
+          (project.inPoint !== undefined && Math.abs(x - timeToX(project.inPoint)) <= 8) ||
+          (project.outPoint !== undefined && Math.abs(x - timeToX(project.outPoint)) <= 8)
+        const nearMarker = (project.markers ?? []).some((m) => Math.abs(x - timeToX(m.time)) <= 9)
+        setCursorStyle(nearInOut ? 'ew-resize' : nearMarker ? 'grab' : 'pointer')
+      } else if (showCaptionRow && y < tracksTop) {
+        setCursorStyle(hitTestCaptionCue(x, y) ? 'pointer' : 'default')
       } else {
         snapLineXRef.current = null
-        const hit = y > RULER_H ? hitTestClip(x, y) : null
+        const hit = hitTestClip(x, y)
         const nextHover = hit?.clip.id ?? null
         if (nextHover !== hoverClipId) setHoverClipId(nextHover)
         if (!hit) {
           setCursorStyle('default')
-        } else if (hit.edge === 'left' || hit.edge === 'right' || hit.edge === 'fade-in' || hit.edge === 'fade-out') {
+        } else if (hit.edge === 'gain') {
+          setCursorStyle('ns-resize')
+        } else if (
+          hit.edge === 'left' ||
+          hit.edge === 'right' ||
+          hit.edge === 'fade-in' ||
+          hit.edge === 'fade-out' ||
+          hit.edge === 'transition'
+        ) {
           setCursorStyle('ew-resize')
         } else {
           setCursorStyle('grab')
@@ -1131,6 +1523,32 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
 
     if (d.kind === 'scrub') {
       onSeek(snapTime(xToTime(x)), true)
+      return
+    }
+
+    if (d.kind === 'in-point') {
+      const t = snapTime(xToTime(x))
+      const maxIn = project.outPoint !== undefined ? Math.max(0, project.outPoint - 0.1) : Infinity
+      onLiveProject?.((prev) => ({ ...prev, inPoint: Math.min(maxIn, t) }))
+      return
+    }
+
+    if (d.kind === 'out-point') {
+      const t = snapTime(xToTime(x))
+      const minOut = project.inPoint !== undefined ? project.inPoint + 0.1 : 0.1
+      onLiveProject?.((prev) => ({ ...prev, outPoint: Math.max(minOut, t) }))
+      return
+    }
+
+    if (d.kind === 'marker') {
+      if (Math.abs(e.clientX - d.startX) > 3) d.moved = true
+      if (d.moved) {
+        const nextT = snapTime(Math.max(0, d.origTime + (e.clientX - d.startX) / pps))
+        onLiveProject?.((prev) => ({
+          ...prev,
+          markers: (prev.markers ?? []).map((m) => (m.id === d.markerId ? { ...m, time: nextT } : m))
+        }))
+      }
       return
     }
 
@@ -1151,8 +1569,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           if (row === undefined || orderedTracks[row]?.locked) continue
           const cx0 = timeToX(c.start)
           const cx1 = timeToX(c.start + c.duration)
-          const cy0 = RULER_H + row * ROW_H + 5
-          const cy1 = cy0 + ROW_H - 10
+          const cy0 = tracksTop + row * rowHeight + 5
+          const cy1 = cy0 + rowHeight - 10
           if (cx1 >= mx0 && cx0 <= mx1 && cy1 >= my0 && cy0 <= my1) {
             next.add(c.id)
           }
@@ -1181,10 +1599,44 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
 
+    if (d.kind === 'transition') {
+      const rawDur = Math.max(0.08, (xToTime(x) - d.origStart) * 2)
+      const clamped = Math.min(Math.min(4, d.origDuration * 0.9), Math.round(rawDur * 100) / 100)
+      d.curDur = clamped
+      onSetClipTransitionDurationLive?.(d.clipId, clamped)
+      return
+    }
+
+    if (d.kind === 'gain') {
+      const clip = project.clips.find((c) => c.id === d.clipId)
+      const row = clip ? trackIndexById.get(clip.trackID) : undefined
+      if (clip && row !== undefined) {
+        const clipTop = tracksTop + row * rowHeight + 5
+        const nextDb = clipYToGainDb(y, clipTop, rowHeight - 10)
+        d.curGainDB = nextDb
+        onSetClipGainLive?.(d.clipId, nextDb)
+      }
+      return
+    }
+
     const dt = (e.clientX - d.startX) / pps
     if (d.kind === 'move') {
       if (Math.abs(e.clientX - d.startX) > 2) d.moved = true
-      const exclude = new Set(d.group.map((g) => g.clipId))
+      const exclude = d.altClone ? undefined : new Set(d.group.map((g) => g.clipId))
+      if (d.altClone) {
+        const targetStart = snapTime(Math.max(0, d.origStart + dt), exclude)
+        const rowIdx = Math.floor((y - tracksTop) / rowHeight)
+        let targetTrackID = d.origTrackID
+        if (rowIdx >= 0 && rowIdx < orderedTracks.length) {
+          const candTrack = orderedTracks[rowIdx]
+          const clip = project.clips.find((c) => c.id === d.clipId)
+          const needKind = clip?.kind === 'audio' ? 'audio' : 'video'
+          if (candTrack.kind === needKind && !candTrack.locked) targetTrackID = candTrack.id
+        }
+        d.cloneStart = targetStart
+        d.cloneTrackID = targetTrackID
+        return
+      }
       if (d.group.length > 1) {
         const minOrig = Math.min(...d.group.map((g) => g.origStart))
         const snappedPrimary = snapTime(Math.max(0, d.origStart + dt), exclude)
@@ -1198,7 +1650,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         )
       } else {
         const targetStart = snapTime(Math.max(0, d.origStart + dt), exclude)
-        const rowIdx = Math.floor((y - RULER_H) / ROW_H)
+        const rowIdx = Math.floor((y - tracksTop) / rowHeight)
         let targetTrackID = d.origTrackID
         if (rowIdx >= 0 && rowIdx < orderedTracks.length) {
           const candTrack = orderedTracks[rowIdx]
@@ -1216,6 +1668,18 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       const delta = snappedStart - d.origStart
       const nextSource = Math.max(0, d.origSourceStart + delta * d.speed)
       onMoveOrTrimClip(d.clipId, snappedStart, d.origDuration - delta, nextSource, '')
+      // Live source-frame trim preview in main viewer
+      if (onTrimSourcePreview) {
+        const now = performance.now()
+        if (now - lastTrimPreviewTsRef.current >= 50) {
+          lastTrimPreviewTsRef.current = now
+          const clip = project.clips.find((c) => c.id === d.clipId)
+          const asset = clip?.assetID ? project.assets.find((a) => a.id === clip.assetID) : undefined
+          if (asset && asset.kind === 'video') {
+            onTrimSourcePreview(asset, nextSource, `${asset.name} IN ${nextSource.toFixed(2)}s`)
+          }
+        }
+      }
     } else if (d.kind === 'trim-right') {
       const minDur = 0.1
       const rawEnd = Math.max(d.origStart + minDur, d.origStart + d.origDuration + dt)
@@ -1223,19 +1687,50 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       const nextDur = snappedEnd - d.origStart
       const stickyDelta = stickyOn ? nextDur - d.origDuration : undefined
       onMoveOrTrimClip(d.clipId, d.origStart, nextDur, -1, '', stickyDelta)
+      if (onTrimSourcePreview) {
+        const now = performance.now()
+        if (now - lastTrimPreviewTsRef.current >= 50) {
+          lastTrimPreviewTsRef.current = now
+          const clip = project.clips.find((c) => c.id === d.clipId)
+          const asset = clip?.assetID ? project.assets.find((a) => a.id === clip.assetID) : undefined
+          if (asset && asset.kind === 'video') {
+            const outSrc = Math.max(0, d.origSourceStart + nextDur * d.speed - 0.04)
+            onTrimSourcePreview(asset, outSrc, `${asset.name} OUT ${outSrc.toFixed(2)}s`)
+          }
+        }
+      }
     }
   }
 
   const endDrag = (): void => {
     const d = dragRef.current
     if (d) {
-      if (d.kind === 'marquee') {
+      if (d.kind === 'trim-left' || d.kind === 'trim-right') {
+        onTrimSourcePreview?.(null, 0, '')
+      }
+      if (d.kind === 'marker') {
+        if (d.moved) {
+          onCommitEdit()
+        } else {
+          const wrapW = wrapRef.current?.clientWidth ?? 600
+          const m = (project.markers ?? []).find((mk) => mk.id === d.markerId)
+          if (m) {
+            onSeek(m.time, false)
+            setMarkerPopover({
+              markerId: m.id,
+              x: Math.max(12, Math.min(wrapW - 230, timeToX(m.time)))
+            })
+          }
+        }
+      } else if (d.kind === 'marquee') {
         if (!d.active) {
           if (!d.additive) onSelectionChange(new Set(), null)
           onSeek(snapTime(xToTime(d.startX)), true)
         }
       } else if (d.kind === 'move') {
-        if (!d.moved && d.wasAlreadyMulti) {
+        if (d.altClone && d.moved) {
+          onAltCloneMove?.(d.clipId, d.cloneStart, d.cloneTrackID)
+        } else if (!d.moved && d.wasAlreadyMulti) {
           onSelectionChange(new Set([d.clipId]), d.clipId)
         } else if (d.moved) {
           onCommitEdit()
@@ -1245,6 +1740,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       }
     }
     dragRef.current = null
+    pointerLocalXRef.current = null
     snapLineXRef.current = null
     requestDynamicFrameRef.current()
   }
@@ -1259,48 +1755,56 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       const factor = Math.exp(-e.deltaY * 0.0025)
       const nextPps = Math.max(12, Math.min(600, pps * factor))
       onPpsChange(nextPps)
-      setScrollX(Math.max(0, anchorTime * nextPps - mouseX))
+      setScrollXSafe(Math.max(0, anchorTime * nextPps - mouseX))
     } else {
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
-      setScrollX((prev) => Math.max(0, prev + delta * 0.6))
+      setScrollXSafe((prev) => Math.max(0, prev + delta * 0.6))
     }
   }
 
   const handleContextMenu = (e: React.MouseEvent): void => {
     e.preventDefault()
-    if (!onClipContextMenu) return
     const rect = wrapRef.current?.getBoundingClientRect()
     if (!rect) return
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
-    if (y <= RULER_H) return
+    if (y <= tracksTop) return
     const hit = hitTestClip(x, y, true)
-    if (!hit) return
-    if (!selectedClipIds.has(hit.clip.id)) {
-      onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+    if (hit) {
+      if (!selectedClipIds.has(hit.clip.id)) {
+        onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+      }
+      onClipContextMenu?.(hit.clip, e.clientX, e.clientY)
+      return
     }
-    onClipContextMenu(hit.clip, e.clientX, e.clientY)
+    // Right-click empty track gap
+    const rowIdx = Math.floor((y - tracksTop) / rowHeight)
+    if (rowIdx >= 0 && rowIdx < orderedTracks.length) {
+      onTrackGapContextMenu?.(orderedTracks[rowIdx].id, xToTime(x), e.clientX, e.clientY)
+    }
   }
 
   const resolveDropTrack = (y: number, assetKind: MediaAsset['kind']): { row: number; trackId: string } | null => {
     const needKind = assetKind === 'audio' ? 'audio' : 'video'
-    const rawRow = Math.floor((y - RULER_H) / ROW_H)
+    const rawRow = Math.floor((y - tracksTop) / rowHeight)
     if (rawRow >= 0 && rawRow < orderedTracks.length) {
       const cand = orderedTracks[rawRow]
       if (cand.kind === needKind && !cand.locked) {
         return { row: rawRow, trackId: cand.id }
       }
     }
-    // Fallback to nearest unlocked compatible track
     const idx = orderedTracks.findIndex((t) => t.kind === needKind && !t.locked)
     if (idx < 0) return null
     return { row: idx, trackId: orderedTracks[idx].id }
   }
 
   const handleDragOver = (e: React.DragEvent): void => {
-    const hasAssetType = e.dataTransfer.types.includes('application/x-openeditroom-asset')
+    const hasAssetType =
+      e.dataTransfer.types.includes('application/x-openeditroom-asset') ||
+      e.dataTransfer.types.includes('application/x-openeditroom-assets')
+    const hasExternalFiles = e.dataTransfer.types.includes('Files')
     const dragAsset = draggingAssetRef.current
-    if (!hasAssetType && !dragAsset) return
+    if (!hasAssetType && !dragAsset && !hasExternalFiles) return
     e.preventDefault()
     e.stopPropagation()
     e.dataTransfer.dropEffect = 'copy'
@@ -1309,16 +1813,24 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
     const snapped = snapTime(xToTime(x))
+    const batch = draggingAssetsRef?.current ?? []
     const kind = dragAsset?.kind ?? 'video'
     const resolved = resolveDropTrack(y, kind)
     if (!resolved) {
       dropGhostRef.current = null
       return
     }
+    const totalBatchDur =
+      batch.length > 1
+        ? batch.reduce((s, a) => s + Math.max(0.5, a.duration || (a.kind === 'image' ? 4 : 5)), 0)
+        : Math.max(0.5, dragAsset?.duration || (kind === 'image' ? 4 : 5))
     dropGhostRef.current = {
-      assetName: dragAsset?.name ?? 'Media',
+      assetName:
+        batch.length > 1
+          ? `${batch.length} items`
+          : dragAsset?.name ?? (hasExternalFiles ? 'External Media' : 'Media'),
       start: snapped,
-      duration: Math.max(0.5, dragAsset?.duration || (kind === 'image' ? 4 : 5)),
+      duration: totalBatchDur,
       trackRow: resolved.row,
       trackId: resolved.trackId
     }
@@ -1332,29 +1844,84 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   }
 
   const handleDrop = (e: React.DragEvent): void => {
-    const assetId = e.dataTransfer.getData('application/x-openeditroom-asset') || draggingAssetRef.current?.id
-    if (!assetId) return
-    e.preventDefault()
-    e.stopPropagation()
     const rect = wrapRef.current?.getBoundingClientRect()
-    const asset = project.assets.find((a) => a.id === assetId) ?? draggingAssetRef.current
-    let startSec = 0
-    let trackId: string | undefined
-    if (rect) {
+    const computePos = (kind: MediaAsset['kind'] = 'video'): { startSec: number; trackId?: string } => {
+      if (!rect) return { startSec: 0 }
       const x = e.clientX - rect.left
       const y = e.clientY - rect.top
-      startSec = snapTime(xToTime(x))
-      const resolved = resolveDropTrack(y, asset?.kind ?? 'video')
-      trackId = resolved?.trackId
+      const startSec = snapTime(xToTime(x))
+      const resolved = resolveDropTrack(y, kind)
+      return { startSec, trackId: resolved?.trackId }
     }
-    dropGhostRef.current = null
-    snapLineXRef.current = null
-    draggingAssetRef.current = null
-    requestDynamicFrameRef.current()
-    onDropAssetAt(assetId, startSec, trackId)
+
+    const multiRaw = e.dataTransfer.getData('application/x-openeditroom-assets')
+    const singleId = e.dataTransfer.getData('application/x-openeditroom-asset') || draggingAssetRef.current?.id
+
+    if (multiRaw) {
+      e.preventDefault()
+      e.stopPropagation()
+      dropGhostRef.current = null
+      snapLineXRef.current = null
+      draggingAssetRef.current = null
+      if (draggingAssetsRef) draggingAssetsRef.current = []
+      requestDynamicFrameRef.current()
+      try {
+        const ids = JSON.parse(multiRaw) as string[]
+        if (Array.isArray(ids) && ids.length > 0) {
+          const first = project.assets.find((a) => a.id === ids[0])
+          const pos = computePos(first?.kind ?? 'video')
+          if (onDropAssetsAt) onDropAssetsAt(ids, pos.startSec, pos.trackId)
+          else onDropAssetAt(ids[0], pos.startSec, pos.trackId)
+        }
+      } catch {
+        // ignore
+      }
+      return
+    }
+
+    if (singleId) {
+      e.preventDefault()
+      e.stopPropagation()
+      const asset = project.assets.find((a) => a.id === singleId) ?? draggingAssetRef.current
+      const pos = computePos(asset?.kind ?? 'video')
+      dropGhostRef.current = null
+      snapLineXRef.current = null
+      draggingAssetRef.current = null
+      if (draggingAssetsRef) draggingAssetsRef.current = []
+      requestDynamicFrameRef.current()
+      onDropAssetAt(singleId, pos.startSec, pos.trackId)
+      return
+    }
+
+    // External OS files dropped directly onto timeline
+    const files = Array.from(e.dataTransfer.files ?? [])
+    if (files.length > 0) {
+      e.preventDefault()
+      e.stopPropagation()
+      dropGhostRef.current = null
+      snapLineXRef.current = null
+      requestDynamicFrameRef.current()
+      const paths = files
+        .map((f) => window.openEditroom?.getPathForFile(f) || (f as File & { path?: string }).path || '')
+        .filter(Boolean)
+      const roomFile = paths.find((p) => /\.(room|cutplay)$/i.test(p))
+      if (roomFile) {
+        onOpenExternalRoomFile?.(roomFile)
+        return
+      }
+      if (paths.length > 0 && onDropExternalFilesAt) {
+        const isAud = /\.(wav|mp3|aac|m4a|flac|ogg|opus)$/i.test(paths[0])
+        const pos = computePos(isAud ? 'audio' : 'video')
+        onDropExternalFilesAt(paths, pos.startSec, pos.trackId)
+      }
+    }
   }
 
-  const contentMinHeight = RULER_H + orderedTracks.length * ROW_H
+  const activeMarker = markerPopover
+    ? (project.markers ?? []).find((m) => m.id === markerPopover.markerId) ?? null
+    : null
+
+  const contentMinHeight = tracksTop + orderedTracks.length * rowHeight
 
   return (
     <div
@@ -1365,12 +1932,14 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         handleMouseDown(e)
         requestDynamicFrameRef.current()
       }}
+      onDoubleClick={handleDoubleClick}
       onContextMenu={handleContextMenu}
       onMouseMove={handleMouseMove}
       onMouseUp={endDrag}
       onMouseLeave={() => {
         skimXRef.current = null
         setHoverClipId(null)
+        if (skimOn) onSkimPreview?.(null)
         endDrag()
       }}
       onWheel={handleWheel}
@@ -1380,6 +1949,192 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     >
       <canvas ref={staticCanvasRef} />
       <canvas ref={dynamicCanvasRef} style={{ pointerEvents: 'none' }} />
+
+      {/* Marker quick edit & jump popover */}
+      {markerPopover && activeMarker && (
+        <div
+          className="tl-inline-popover"
+          style={{ left: markerPopover.x, top: RULER_H + 4 }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="tl-inline-popover-head">
+            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600 }}>
+              {wb.markerEditTitle} · {activeMarker.time.toFixed(2)}s
+            </span>
+            <button type="button" className="tool-btn" style={{ height: 18, padding: '0 5px' }} onClick={() => setMarkerPopover(null)}>
+              ✕
+            </button>
+          </div>
+          <input
+            type="text"
+            autoFocus
+            className="inspector-input"
+            placeholder={wb.markerNamePlaceholder}
+            value={activeMarker.name}
+            onChange={(e) => {
+              const name = e.target.value
+              onMutateProject?.((prev) => ({
+                ...prev,
+                markers: (prev.markers ?? []).map((m) => (m.id === activeMarker.id ? { ...m, name } : m))
+              }))
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === 'Escape') setMarkerPopover(null)
+            }}
+          />
+          <div className="tl-marker-tints">
+            {MARKER_TINTS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`tl-marker-tint-dot ${activeMarker.tint === t.id ? 'active' : ''}`}
+                style={{ background: t.color }}
+                onClick={() =>
+                  onMutateProject?.((prev) => ({
+                    ...prev,
+                    markers: (prev.markers ?? []).map((m) => (m.id === activeMarker.id ? { ...m, tint: t.id } : m))
+                  }))
+                }
+              />
+            ))}
+            <button
+              type="button"
+              className="tool-btn danger-hover"
+              style={{ marginLeft: 'auto', height: 20, fontSize: 10, padding: '0 6px' }}
+              onClick={() => {
+                onMutateProject?.((prev) => ({
+                  ...prev,
+                  markers: (prev.markers ?? []).filter((m) => m.id !== activeMarker.id)
+                }))
+                setMarkerPopover(null)
+              }}
+            >
+              {wb.markerDelete}
+            </button>
+          </div>
+          {(project.markers?.length ?? 0) > 1 && (
+            <div className="tl-marker-jump-list">
+              <div className="tl-marker-jump-title">{wb.markerAllList}</div>
+              {[...(project.markers ?? [])]
+                .sort((a, b) => a.time - b.time)
+                .map((mk) => (
+                  <button
+                    key={mk.id}
+                    type="button"
+                    className={`tl-marker-jump-item ${mk.id === activeMarker.id ? 'active' : ''}`}
+                    onClick={() => {
+                      onSeek(mk.time, false)
+                      setMarkerPopover({ markerId: mk.id, x: markerPopover.x })
+                    }}
+                  >
+                    <span className="tl-marker-mini-dot" style={{ background: TINT_COLORS[mk.tint] || '#F2B33D' }} />
+                    <span className="tl-marker-jump-name">{mk.name || 'Marker'}</span>
+                    <span className="mono" style={{ opacity: 0.65 }}>{mk.time.toFixed(1)}s</span>
+                  </button>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* C1 Caption cue double-click inline editor popover */}
+      {captionPopover && (
+        <div
+          className="tl-inline-popover"
+          style={{ left: captionPopover.x, top: tracksTop + 4 }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="tl-inline-popover-head">
+            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600 }}>{wb.capEditTitle}</span>
+            <button type="button" className="tool-btn" style={{ height: 18, padding: '0 5px' }} onClick={() => setCaptionPopover(null)}>
+              ✕
+            </button>
+          </div>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <input
+              type="number"
+              step={0.05}
+              min={0}
+              className="inspector-input mono"
+              style={{ width: 72 }}
+              value={captionPopover.draftTime}
+              onChange={(e) => setCaptionPopover({ ...captionPopover, draftTime: e.target.value })}
+            />
+            <input
+              type="text"
+              autoFocus
+              className="inspector-input"
+              style={{ flex: 1, minWidth: 0 }}
+              value={captionPopover.draftText}
+              onChange={(e) => setCaptionPopover({ ...captionPopover, draftText: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                if (e.key === 'Escape') {
+                  setCaptionPopover(null)
+                } else if (e.key === 'Enter') {
+                  const nextT = Math.max(0, Number(captionPopover.draftTime) || captionPopover.origTime)
+                  onMutateProject?.((prev) => {
+                    if (!prev.captions) return prev
+                    const nextOverrides = (prev.captions.overrides ?? [])
+                      .map((o) =>
+                        Math.abs(o.time - captionPopover.origTime) < 1e-4
+                          ? { time: nextT, text: captionPopover.draftText.trim() || o.text }
+                          : o
+                      )
+                      .sort((a, b) => a.time - b.time)
+                    return { ...prev, captions: { ...prev.captions, overrides: nextOverrides } }
+                  })
+                  setCaptionPopover(null)
+                }
+              }}
+            />
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4 }}>
+            <button
+              type="button"
+              className="tool-btn danger-hover"
+              style={{ height: 21, fontSize: 10, padding: '0 8px' }}
+              onClick={() => {
+                onMutateProject?.((prev) => {
+                  if (!prev.captions) return prev
+                  return {
+                    ...prev,
+                    captions: {
+                      ...prev.captions,
+                      overrides: (prev.captions.overrides ?? []).filter((o) => Math.abs(o.time - captionPopover.origTime) >= 1e-4)
+                    }
+                  }
+                })
+                setCaptionPopover(null)
+              }}
+            >
+              {wb.capDeleteCue}
+            </button>
+            <button
+              type="button"
+              className="tool-btn active"
+              style={{ height: 21, fontSize: 10, padding: '0 10px' }}
+              onClick={() => {
+                const nextT = Math.max(0, Number(captionPopover.draftTime) || captionPopover.origTime)
+                onMutateProject?.((prev) => {
+                  if (!prev.captions) return prev
+                  const nextOverrides = (prev.captions.overrides ?? [])
+                    .map((o) =>
+                      Math.abs(o.time - captionPopover.origTime) < 1e-4
+                        ? { time: nextT, text: captionPopover.draftText.trim() || o.text }
+                        : o
+                    )
+                    .sort((a, b) => a.time - b.time)
+                  return { ...prev, captions: { ...prev.captions, overrides: nextOverrides } }
+                })
+                setCaptionPopover(null)
+              }}
+            >
+              {wb.capSaveCue}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 })

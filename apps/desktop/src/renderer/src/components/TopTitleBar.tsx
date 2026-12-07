@@ -1,6 +1,7 @@
-import React from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import type { EngineStatus, ExportQueueJob, McpServerStatus } from '../../../preload/index.d'
 import type { MagicStageState } from '../types/magicAnim'
 import { ExportProgressPill } from './ExportProgressPill'
@@ -46,6 +47,7 @@ interface TopTitleBarProps {
   onMagicBtnHoverChange: (hovered: boolean) => void
   onSwitchTab: (id: string) => void
   onCloseTab: (id: string) => void
+  onCloseOtherTabs?: (keepId: string) => void
   onCreateNewTab: () => void
   onOpenRoom: () => void
   onSaveRoom: () => void
@@ -88,6 +90,7 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
   onMagicBtnHoverChange,
   onSwitchTab,
   onCloseTab,
+  onCloseOtherTabs,
   onCreateNewTab,
   onOpenRoom,
   onSaveRoom,
@@ -107,6 +110,53 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
+
+  const tabStripRef = useRef<HTMLDivElement>(null)
+  const overflowRef = useRef<HTMLDivElement>(null)
+  const tabCtxRef = useRef<HTMLDivElement>(null)
+  const [maxVisibleTabs, setMaxVisibleTabs] = useState(4)
+  const [overflowOpen, setOverflowOpen] = useState(false)
+  const [tabCtxMenu, setTabCtxMenu] = useState<{ tabId: string; x: number; y: number } | null>(null)
+
+  useEffect(() => {
+    const el = tabStripRef.current
+    if (!el) return
+    const recompute = (): void => {
+      const avail = Math.max(120, el.clientWidth - 210)
+      const count = Math.max(1, Math.min(6, Math.floor(avail / 128)))
+      setMaxVisibleTabs(count)
+    }
+    recompute()
+    const obs = new ResizeObserver(recompute)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (!overflowOpen && !tabCtxMenu) return
+    const onDown = (e: MouseEvent): void => {
+      if (overflowRef.current && !overflowRef.current.contains(e.target as Node)) setOverflowOpen(false)
+      if (tabCtxRef.current && !tabCtxRef.current.contains(e.target as Node)) setTabCtxMenu(null)
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [overflowOpen, tabCtxMenu])
+
+  // Always keep activeTabId visible when overflowing into "N more" dropdown
+  const { visibleTabs, hiddenTabs } = useMemo(() => {
+    if (tabs.length <= maxVisibleTabs) return { visibleTabs: tabs, hiddenTabs: [] as ProjectTabMeta[] }
+    const activeIdx = tabs.findIndex((t) => t.id === activeTabId)
+    const vis = tabs.slice(0, maxVisibleTabs)
+    if (activeIdx >= maxVisibleTabs) {
+      vis[vis.length - 1] = tabs[activeIdx]
+    }
+    const visIds = new Set(vis.map((t) => t.id))
+    return {
+      visibleTabs: vis,
+      hiddenTabs: tabs.filter((t) => !visIds.has(t.id))
+    }
+  }, [tabs, maxVisibleTabs, activeTabId])
 
   const isWorking =
     magicStage === 'looking' ||
@@ -140,8 +190,8 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
       className={`titlebar ${isWindowsPlatform ? '' : 'titlebar-no-win-overlay'} ${isWorking ? 'magic-working' : ''}`}
       data-swarm-zone="topbar"
     >
-      <div className="tab-strip">
-        {tabs.map((tab) => {
+      <div ref={tabStripRef} className="tab-strip">
+        {visibleTabs.map((tab) => {
           const isActive = tab.id === activeTabId
           return (
             <div
@@ -150,6 +200,10 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
               aria-selected={isActive}
               className={`tab-pill ${isActive ? 'active' : ''}`}
               onClick={() => onSwitchTab(tab.id)}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                setTabCtxMenu({ tabId: tab.id, x: e.clientX, y: e.clientY })
+              }}
               title={tab.filePath || `${tab.title} (${ex.toastUnsaved})`}
             >
               <FolderOpenIcon size={12} />
@@ -169,6 +223,51 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
             </div>
           )
         })}
+
+        {hiddenTabs.length > 0 && (
+          <div ref={overflowRef} className="tab-overflow-wrap">
+            <button
+              type="button"
+              className={`tab-overflow-btn mono ${overflowOpen ? 'active' : ''}`}
+              onClick={() => setOverflowOpen((v) => !v)}
+            >
+              {hiddenTabs.length} {wb.tabMoreCount} ⌄
+            </button>
+            {overflowOpen && (
+              <div className="tab-overflow-menu">
+                {hiddenTabs.map((tab) => (
+                  <div
+                    key={tab.id}
+                    className="tab-overflow-item"
+                    onClick={() => {
+                      onSwitchTab(tab.id)
+                      setOverflowOpen(false)
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      setOverflowOpen(false)
+                      setTabCtxMenu({ tabId: tab.id, x: e.clientX, y: e.clientY })
+                    }}
+                  >
+                    <span className="tab-overflow-name">{tab.title}</span>
+                    {tab.dirty && <span className="tab-dirty-dot" />}
+                    <button
+                      type="button"
+                      className="tab-close"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onCloseTab(tab.id)
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           className="tab-add-btn"
@@ -189,6 +288,43 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           </span>
         )}
       </div>
+
+      {/* Tab Right-Click Menu (Close Tab / Close Other Tabs) */}
+      {tabCtxMenu && (
+        <div
+          ref={tabCtxRef}
+          className="tab-ctx-menu"
+          style={{ left: tabCtxMenu.x, top: tabCtxMenu.y }}
+        >
+          <button
+            type="button"
+            className="insp-sec-menu-item"
+            onClick={() => {
+              const id = tabCtxMenu.tabId
+              setTabCtxMenu(null)
+              onCloseTab(id)
+            }}
+          >
+            {wb.tabCloseOne}
+          </button>
+          <button
+            type="button"
+            className="insp-sec-menu-item"
+            disabled={tabs.length <= 1}
+            onClick={() => {
+              const id = tabCtxMenu.tabId
+              setTabCtxMenu(null)
+              if (onCloseOtherTabs) {
+                onCloseOtherTabs(id)
+              } else {
+                tabs.filter((t) => t.id !== id).forEach((t) => onCloseTab(t.id))
+              }
+            }}
+          >
+            {wb.tabCloseOthers}
+          </button>
+        </div>
+      )}
 
       <div className="titlebar-actions">
         <div
@@ -329,7 +465,7 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           onClearFinished={onClearFinishedExports}
         />
 
-        <button className="pill-btn prominent" onClick={onOpenExport}>
+        <button className="pill-btn prominent" onClick={onOpenExport} title={`${wb.scExport} (Ctrl+E)`}>
           {tr.exportBtn}
         </button>
       </div>

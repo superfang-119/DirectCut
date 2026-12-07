@@ -102,6 +102,36 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 if (auto pos = opt_num(args, "position")) q.captions->style.y = std::clamp(*pos, 0.1, 0.95);
                 if (args.contains("highlight") && args["highlight"].is_boolean()) q.captions->style.highlight = args["highlight"].get<bool>();
                 if (args.contains("hidden") && args["hidden"].is_boolean()) q.captions->hidden = args["hidden"].get<bool>();
+                auto parse_cap_color = [](const nlohmann::json& v) -> std::optional<RGBA> {
+                    if (v.is_string()) return parse_hex_color(v);
+                    if (v.is_object() && v.contains("r") && v.contains("g") && v.contains("b")) {
+                        return RGBA{
+                            std::clamp(v.value("r", 1.0), 0.0, 1.0),
+                            std::clamp(v.value("g", 1.0), 0.0, 1.0),
+                            std::clamp(v.value("b", 1.0), 0.0, 1.0),
+                            std::clamp(v.value("a", 1.0), 0.0, 1.0)
+                        };
+                    }
+                    return std::nullopt;
+                };
+                if (args.contains("text_color") || args.contains("textColor")) {
+                    const auto& cv = args.contains("text_color") ? args["text_color"] : args["textColor"];
+                    if (cv.is_null()) q.captions->style.text_color.reset();
+                    else if (auto c = parse_cap_color(cv)) q.captions->style.text_color = *c;
+                }
+                if (args.contains("highlight_color") || args.contains("highlightColor")) {
+                    const auto& cv = args.contains("highlight_color") ? args["highlight_color"] : args["highlightColor"];
+                    if (cv.is_null()) q.captions->style.highlight_color.reset();
+                    else if (auto c = parse_cap_color(cv)) q.captions->style.highlight_color = *c;
+                }
+                if (auto ow = opt_num(args, "outline")) {
+                    q.captions->style.outline = std::clamp(*ow, 0.0, 40.0);
+                }
+                if (args.contains("outline_color") || args.contains("outlineColor")) {
+                    const auto& cv = args.contains("outline_color") ? args["outline_color"] : args["outlineColor"];
+                    if (cv.is_null()) q.captions->style.outline_color.reset();
+                    else if (auto c = parse_cap_color(cv)) q.captions->style.outline_color = *c;
+                }
 
                 auto apply_edit_arr = [&](const nlohmann::json& arr) {
                     for (const auto& ej : arr) {
@@ -581,8 +611,27 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
     if (name == "set_effects") {
         const auto& c = find_clip_arg(args, p);
         const std::string cid = c.id;
+        const bool has_visual_effect =
+            args.contains("mask") || args.contains("green_screen") ||
+            args.contains("hue_saturation") || args.contains("levels") ||
+            args.contains("drop_shadow");
+        if (c.kind == ClipKind::Audio && has_visual_effect) {
+            throw ToolError("Audio clips do not support visual effects (mask, green_screen, hue_saturation, levels, drop_shadow); use voice_isolation or set_audio instead.");
+        }
         auto is_remove = [](const nlohmann::json& v) {
             return (v.is_boolean() && !v.get<bool>()) || (v.is_object() && v.value("remove", false));
+        };
+        auto parse_rgba_any = [](const nlohmann::json& v) -> std::optional<RGBA> {
+            if (v.is_string()) return parse_hex_color(v);
+            if (v.is_object() && v.contains("r") && v.contains("g") && v.contains("b")) {
+                return RGBA{
+                    std::clamp(v.value("r", 0.0), 0.0, 1.0),
+                    std::clamp(v.value("g", 0.0), 0.0, 1.0),
+                    std::clamp(v.value("b", 0.0), 0.0, 1.0),
+                    std::clamp(v.value("a", 1.0), 0.0, 1.0)
+                };
+            }
+            return std::nullopt;
         };
         mutate([&](Project& q) {
             if (args.contains("voice_isolation")) {
@@ -605,7 +654,30 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 }
             }
             auto* cm = q.find_clip_mut(cid);
-            if (!cm || !cm->is_transformable()) return;
+            if (!cm) return;
+
+            if (args.contains("drop_shadow") && cm->kind != ClipKind::Audio) {
+                const auto& dj = args["drop_shadow"];
+                if (is_remove(dj)) cm->drop_shadow.reset();
+                else if (dj.is_object()) {
+                    DropShadow ds = cm->drop_shadow.value_or(DropShadow{});
+                    ds.on = dj.value("on", true);
+                    if (dj.contains("color")) {
+                        if (auto col = parse_rgba_any(dj["color"])) ds.color = *col;
+                    }
+                    if (auto v = opt_num(dj, "opacity")) ds.opacity = std::clamp(*v, 0.0, 1.0);
+                    if (auto v = opt_num(dj, "blur")) ds.blur = std::clamp(*v, 0.0, 200.0);
+                    if (auto vx = opt_num(dj, "offset_x")) ds.offset_x = std::clamp(*vx, -400.0, 400.0);
+                    else if (auto vx2 = opt_num(dj, "offsetX")) ds.offset_x = std::clamp(*vx2, -400.0, 400.0);
+                    if (auto vy = opt_num(dj, "offset_y")) ds.offset_y = std::clamp(*vy, -400.0, 400.0);
+                    else if (auto vy2 = opt_num(dj, "offsetY")) ds.offset_y = std::clamp(*vy2, -400.0, 400.0);
+                    else if (auto vd = opt_num(dj, "distance")) ds.offset_y = std::clamp(*vd, -400.0, 400.0);
+                    ds.distance = std::hypot(ds.offset_x, ds.offset_y);
+                    cm->drop_shadow = ds;
+                }
+            }
+
+            if (!cm->is_transformable()) return;
 
             if (args.contains("mask")) {
                 const auto& mj = args["mask"];

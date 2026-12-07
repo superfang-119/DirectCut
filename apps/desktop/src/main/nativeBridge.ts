@@ -44,6 +44,10 @@ export interface NativeAudioSnapshot {
   peakR: number
   rmsL: number
   rmsR: number
+  dbL?: number
+  dbR?: number
+  peakHoldDbL?: number
+  peakHoldDbR?: number
   clipped: boolean
 }
 
@@ -114,6 +118,17 @@ interface CoreAddonModule {
   probeMedia: (filePath: string) => NativeProbeMedia
   probeMediaBatchAsync?: (filePaths: string[]) => Promise<NativeProbeMedia[]>
   renderThumbnailJpegAsync?: (filePath: string, timeSec: number, maxEdge: number) => Promise<Buffer | null>
+  renderAssetFrameAsync?: (
+    filePath: string,
+    timeSec: number,
+    width: number,
+    height: number
+  ) => Promise<NativeRenderedFrame | null>
+  extractFilmstripAsync?: (
+    filePath: string,
+    timesSec: number[],
+    maxEdge: number
+  ) => Promise<Array<Buffer | null>>
   extractWaveformAsync?: (filePath: string, peaksPerSec: number) => Promise<{ waveformRms: Float32Array; waveformRate: number }>
   analyzeMediaAsync?: (filePath: string, kind: string) => Promise<string>
   setProjectJson: (roomJson: string, title?: string, filePath?: string) => boolean

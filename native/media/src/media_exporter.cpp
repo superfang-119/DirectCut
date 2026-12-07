@@ -325,28 +325,52 @@ void build_project_layers(
                 } else {
                     layer.scale = tf.scale;
                 }
+                const double zoom_off_k = (tf.zoom.has_value() && tf.scale > 1.0001)
+                    ? std::clamp((layer.scale - 1.0) / std::max(1e-4, tf.scale - 1.0), 0.0, 1.0)
+                    : 1.0;
                 if (tf.x_move.has_value()) {
                     const auto& xm = *tf.x_move;
                     const double f = eval_curve(xm.mode, xm.p1, xm.p2, xm.p3, xm.p4, xm.smooth, local_t);
                     layer.offset_x = xm.from + (tf.x - xm.from) * f;
                 } else {
-                    layer.offset_x = tf.x;
+                    layer.offset_x = tf.x * zoom_off_k;
                 }
                 if (tf.y_move.has_value()) {
                     const auto& ym = *tf.y_move;
                     const double f = eval_curve(ym.mode, ym.p1, ym.p2, ym.p3, ym.p4, ym.smooth, local_t);
                     layer.offset_y = ym.from + (tf.y - ym.from) * f;
                 } else {
-                    layer.offset_y = tf.y;
+                    layer.offset_y = tf.y * zoom_off_k;
                 }
             }
-            if (c.grade.has_value())          layer.grade = *c.grade;
-            if (c.hue_saturation.has_value()) layer.hue_saturation = c.hue_saturation;
-            if (c.levels.has_value())         layer.levels = c.levels;
+            const bool is_media_visual = (c.kind == ClipKind::Video || c.kind == ClipKind::Image);
+            // Solid & Text clips strictly bypass color grade / hue-sat / levels (matching Editroom).
+            if (is_media_visual) {
+                if (c.grade.has_value())          layer.grade = *c.grade;
+                if (c.hue_saturation.has_value()) layer.hue_saturation = c.hue_saturation;
+                if (c.levels.has_value())         layer.levels = c.levels;
+            }
             if (c.green_screen.has_value())   layer.green_screen = c.green_screen;
             if (c.mask.has_value())           layer.mask = c.mask;
+            if (c.drop_shadow.has_value())    layer.drop_shadow = c.drop_shadow;
+
+            const double dst_aspect = static_cast<double>(out_width) / std::max<uint32_t>(1, out_height);
+            auto clamp_zoom_offsets = [&](double src_aspect) {
+                // Prevent black edges when zoomed in (scale > 1.0) without an explicit mask (matching ZoomMove.clampOffsets).
+                if (layer.scale <= 1.0001) return;
+                if (c.mask.has_value() && c.mask->on) return;
+                const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
+                const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
+                const double eff_sx = fit_sx * layer.scale;
+                const double eff_sy = fit_sy * layer.scale;
+                const double max_ox = std::max(0.0, 0.5 * (eff_sx - 1.0));
+                const double max_oy = std::max(0.0, 0.5 * (eff_sy - 1.0));
+                layer.offset_x = std::clamp(layer.offset_x, -max_ox, max_ox);
+                layer.offset_y = std::clamp(layer.offset_y, -max_oy, max_oy);
+            };
 
             if (c.kind == ClipKind::Solid) {
+                clamp_zoom_offsets(dst_aspect);
                 layer.is_solid = true;
                 layer.solid_color = c.color;
                 layers.push_back(std::move(layer));
@@ -376,6 +400,10 @@ void build_project_layers(
                 }
                 std::shared_ptr<const VideoFrameRGBA> frame;
                 if (decoder_pool.decode_frame_shared(path, src_t, std::max(out_width, out_height), frame) && frame) {
+                    const double src_aspect = (frame->height > 0)
+                        ? static_cast<double>(frame->width) / frame->height
+                        : dst_aspect;
+                    clamp_zoom_offsets(src_aspect);
                     layer.is_solid = false;
                     layer.has_alpha = (c.kind == ClipKind::Image);
                     layer.source_color = asset->source_color;
@@ -389,11 +417,11 @@ void build_project_layers(
         }
     }
 
-    // Optional top-most CaptionTrack overlay (overrides + sidecar .srt cues + captionFixes).
+    // Optional top-most CaptionTrack overlay (overrides + clip-bound cached transcripts + sidecar .srt/.vtt + karaoke highlight).
     if (scope != RenderLayerScope::VisualOnly && project.captions.has_value() && !project.captions->hidden) {
-        const std::string cap_text = resolve_caption_text_at(project, time_sec);
-        if (!cap_text.empty()) {
-            auto buf = render_caption_layer_rgba_shared(cap_text, project.captions->style, out_width, out_height);
+        const ResolvedCaptionCue cue = resolve_caption_cue_at(project, time_sec);
+        if (!cue.text.empty()) {
+            auto buf = render_caption_cue_rgba_shared(cue, project.captions->style, out_width, out_height);
             if (buf && !buf->empty()) {
                 CompositeLayer cap_layer;
                 cap_layer.is_solid = false;
@@ -519,7 +547,12 @@ ExportResult export_project(
             }
             LoudnessResult lu;
             if (options.target_lufs.has_value()) {
-                lu = normalize_loudness_lufs(mastered_audio, *options.target_lufs, options.true_peak_ceiling_dbtp);
+                // Auto format-specific true-peak ceiling when caller leaves default (>= 0.0):
+                // -1.1 dBTP for lossless WAV (PCM) vs -1.5 dBTP for lossy MP4/MOV (AAC ISP headroom).
+                const double ceiling_dbtp = (options.true_peak_ceiling_dbtp < 0.0)
+                    ? options.true_peak_ceiling_dbtp
+                    : (options.format == ExportFormat::Wav ? -1.1 : -1.5);
+                lu = normalize_loudness_lufs(mastered_audio, *options.target_lufs, ceiling_dbtp);
             } else {
                 lu = measure_loudness_bs1770(mastered_audio.data(), static_cast<size_t>(audio_total_samples));
             }
@@ -617,6 +650,11 @@ ExportResult export_project(
     }
 
     // MP4 / MOV (H.264 / HEVC 8&10-bit HDR / ProRes 422HQ & 4444) video + AAC/PCM24 audio export path.
+    struct GpuPoolPurgeGuard {
+        WgpuCompositor& compositor;
+        ~GpuPoolPurgeGuard() { compositor.purge_transient_pools(); }
+    } gpu_purge_guard{gpu};
+
     const bool is_prores = (options.codec == ExportCodec::ProRes422HQ || options.codec == ExportCodec::ProRes4444);
     const bool use_mov = (options.format == ExportFormat::Mov) || is_prores;
     const char* container_fmt = use_mov ? "mov" : "mp4";

@@ -2,6 +2,7 @@ import React from 'react'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import type { Clip, RGBA, TextOutline, TextShadow, TextStyle } from '../types/project'
+import { FontPicker, ParamValueInput } from './InspectorPrimitives'
 
 const SWATCH_COLORS: Array<{ label: string; rgba: RGBA; hex: string }> = [
   { label: 'Black', rgba: { r: 0.04, g: 0.04, b: 0.05, a: 1 }, hex: '#0a0a0d' },
@@ -14,16 +15,6 @@ const SWATCH_COLORS: Array<{ label: string; rgba: RGBA; hex: string }> = [
   { label: 'Pure White', rgba: { r: 1, g: 1, b: 1, a: 1 }, hex: '#ffffff' },
   { label: 'Chroma Green', rgba: { r: 0, g: 0.694, b: 0.251, a: 1 }, hex: '#00b140' },
   { label: 'Chroma Blue', rgba: { r: 0, g: 0.278, b: 0.733, a: 1 }, hex: '#0047bb' }
-]
-
-const FONT_OPTIONS = [
-  'Helvetica',
-  'Segoe UI',
-  'Microsoft YaHei',
-  'Arial',
-  'Georgia',
-  'Impact',
-  'Consolas'
 ]
 
 export function rgbaToHex(c: RGBA): string {
@@ -98,16 +89,11 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
 
       <div className="param-row" style={{ gridTemplateColumns: '64px 1fr auto', marginTop: 6 }}>
         <span style={{ color: 'var(--text-dim)' }}>{ex.lblFont}</span>
-        <select
-          className="search-box"
-          style={{ margin: 0, height: 24, fontSize: 11 }}
-          value={FONT_OPTIONS.includes(text.fontName) ? text.fontName : 'Helvetica'}
-          onChange={(e) => updateText({ fontName: e.target.value }, true)}
-        >
-          {FONT_OPTIONS.map((f) => (
-            <option key={f} value={f}>{f}</option>
-          ))}
-        </select>
+        <FontPicker
+          value={text.fontName || 'Helvetica'}
+          language={language}
+          onChange={(fontName) => updateText({ fontName }, true)}
+        />
         <button
           type="button"
           className={`tool-btn ${text.bold ? 'active' : ''}`}
@@ -123,14 +109,27 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
         <span style={{ color: 'var(--text-dim)' }}>{ex.capSize}</span>
         <input
           type="range"
-          min={18}
-          max={260}
-          step={1}
-          value={text.size}
-          onChange={(e) => updateText({ size: Number(e.target.value) })}
+          min={0}
+          max={1}
+          step={0.005}
+          value={Math.max(0, Math.min(1, Math.log(Math.max(12, text.size) / 12) / Math.log(600 / 12)))}
+          onChange={(e) => {
+            const norm = Number(e.target.value)
+            const px = Math.round(12 * Math.pow(600 / 12, norm))
+            updateText({ size: px })
+          }}
           onMouseUp={onCommit}
         />
-        <span className="param-val mono">{Math.round(text.size)}</span>
+        <ParamValueInput
+          value={Math.round(text.size)}
+          min={12}
+          max={600}
+          step={2}
+          display={`${Math.round(text.size)}`}
+          language={language}
+          onChange={(v) => updateText({ size: Math.round(v) })}
+          onCommit={onCommit}
+        />
       </div>
 
       <div className="param-row" style={{ gridTemplateColumns: '76px 34px 1fr' }}>
@@ -228,13 +227,22 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           <input
             type="range"
             min={1}
-            max={24}
+            max={40}
             step={1}
             value={outline.width}
             onChange={(e) => updateText({ outline: { ...outline, on: true, width: Number(e.target.value) } })}
             onMouseUp={onCommit}
           />
-          <span className="param-val mono">{Math.round(outline.width)}px</span>
+          <ParamValueInput
+            value={Math.round(outline.width)}
+            min={1}
+            max={40}
+            step={1}
+            display={`${Math.round(outline.width)}px`}
+            language={language}
+            onChange={(v) => updateText({ outline: { ...outline, on: true, width: v } })}
+            onCommit={onCommit}
+          />
         </div>
       )}
 
@@ -248,9 +256,18 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           <span>{ex.lblDropShadow}</span>
         </label>
         {shadow.on && (
-          <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)' }}>
-            {Math.round(shadow.opacity * 100)}%
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input
+              type="color"
+              className="color-picker-input"
+              value={rgbaToHex(shadow.color)}
+              onChange={(e) => updateText({ shadow: { ...shadow, on: true, color: hexToRgba(e.target.value, 1) } })}
+              onBlur={onCommit}
+            />
+            <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)' }}>
+              {Math.round(shadow.opacity * 100)}%
+            </span>
+          </div>
         )}
       </div>
       {shadow.on && (
@@ -266,7 +283,16 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
               onChange={(e) => updateText({ shadow: { ...shadow, on: true, opacity: Number(e.target.value) } })}
               onMouseUp={onCommit}
             />
-            <span className="param-val mono">{Math.round(shadow.opacity * 100)}%</span>
+            <ParamValueInput
+              value={Math.round(shadow.opacity * 100)}
+              min={10}
+              max={100}
+              step={5}
+              display={`${Math.round(shadow.opacity * 100)}%`}
+              language={language}
+              onChange={(v) => updateText({ shadow: { ...shadow, on: true, opacity: v / 100 } })}
+              onCommit={onCommit}
+            />
           </div>
           <div className="param-row">
             <span style={{ color: 'var(--text-dim)' }}>{ex.lblBlur}</span>
@@ -279,7 +305,16 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
               onChange={(e) => updateText({ shadow: { ...shadow, on: true, blur: Number(e.target.value) } })}
               onMouseUp={onCommit}
             />
-            <span className="param-val mono">{Math.round(shadow.blur)}</span>
+            <ParamValueInput
+              value={Math.round(shadow.blur)}
+              min={0}
+              max={40}
+              step={1}
+              display={`${Math.round(shadow.blur)}`}
+              language={language}
+              onChange={(v) => updateText({ shadow: { ...shadow, on: true, blur: v } })}
+              onCommit={onCommit}
+            />
           </div>
           <div className="param-row">
             <span style={{ color: 'var(--text-dim)' }}>{ex.lblDistance}</span>
@@ -292,7 +327,16 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
               onChange={(e) => updateText({ shadow: { ...shadow, on: true, distance: Number(e.target.value) } })}
               onMouseUp={onCommit}
             />
-            <span className="param-val mono">{Math.round(shadow.distance)}</span>
+            <ParamValueInput
+              value={Math.round(shadow.distance)}
+              min={0}
+              max={30}
+              step={1}
+              display={`${Math.round(shadow.distance)}`}
+              language={language}
+              onChange={(v) => updateText({ shadow: { ...shadow, on: true, distance: v } })}
+              onCommit={onCommit}
+            />
           </div>
         </>
       )}

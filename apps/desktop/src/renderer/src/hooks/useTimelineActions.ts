@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from 'react'
 import type { FolderDraftMode } from '../components/MediaLibraryPane'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import {
   applyClipAttributesToProject,
   clampClipFades,
@@ -33,6 +34,11 @@ import {
   type Track
 } from '../types/project'
 
+export interface SharedClipClipboard {
+  clips: Clip[]
+  assets: MediaAsset[]
+}
+
 function findAvailableVideoTrack(p: Project, start: number, duration: number, preferOverlay = false): string {
   const tracks = p.videoTracks
   const startIdx = preferOverlay && tracks.length > 1 ? 1 : 0
@@ -51,6 +57,8 @@ interface UseTimelineActionsOptions {
   playheadRef: React.MutableRefObject<number>
   selectedClipIdRef: React.MutableRefObject<string | null>
   selectedClipIdsRef: React.MutableRefObject<Set<string>>
+  clipClipboardRef: React.MutableRefObject<SharedClipClipboard | null>
+  waveformsRef?: React.MutableRefObject<Record<string, ArrayLike<number>>>
   activeFolderId: string | null
   folderDraftMode: FolderDraftMode
   folderDraftName: string
@@ -72,6 +80,8 @@ export function useTimelineActions({
   playheadRef,
   selectedClipIdRef,
   selectedClipIdsRef,
+  clipClipboardRef,
+  waveformsRef,
   activeFolderId,
   folderDraftMode,
   folderDraftName,
@@ -87,10 +97,12 @@ export function useTimelineActions({
   showToast
 }: UseTimelineActionsOptions) {
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
   const [silenceCutBusy, setSilenceCutBusy] = useState(false)
   const [copiedAttrs, setCopiedAttrs] = useState<CopiedClipAttributes | null>(null)
   const copiedAttrsRef = useRef<CopiedClipAttributes | null>(copiedAttrs)
   copiedAttrsRef.current = copiedAttrs
+  const copiedGradeRef = useRef<ColorGrade | null>(null)
   const mutedGainRestoreRef = useRef<Map<string, number>>(new Map())
   const pendingOverlapKeepIdsRef = useRef<Set<string>>(new Set())
 
@@ -650,21 +662,474 @@ export function useTimelineActions({
     [liveProject]
   )
 
+  const handleSetClipGainLive = useCallback(
+    (clipId: string, nextGainDb: number) => {
+      const clamped = Math.max(-60, Math.min(12, Math.round(nextGainDb * 2) / 2))
+      liveProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => (c.id === clipId && !isTrackLocked(prev, c.trackID) ? { ...c, gainDB: clamped } : c))
+      }))
+    },
+    [liveProject]
+  )
+
+  const handleSetClipTransitionDurationLive = useCallback(
+    (clipId: string, nextDur: number) => {
+      liveProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== clipId || !c.transitionIn || isTrackLocked(prev, c.trackID)) return c
+          const clamped = Math.max(0.08, Math.min(Math.min(4, c.duration * 0.9), Math.round(nextDur * 100) / 100))
+          return { ...c, transitionIn: { ...c.transitionIn, duration: clamped } }
+        })
+      }))
+    },
+    [liveProject]
+  )
+
+  const handleAltCloneMove = useCallback(
+    (clipId: string, targetStart: number, targetTrackId: string) => {
+      const orig = projectRef.current.clips.find((c) => c.id === clipId)
+      if (!orig) return
+      const cloneId = makeUuid()
+      const clone: Clip = {
+        ...JSON.parse(JSON.stringify(orig)),
+        id: cloneId,
+        start: Math.max(0, targetStart),
+        trackID: targetTrackId || orig.trackID,
+        linkID: undefined
+      }
+      mutateProject((prev) =>
+        resolveOverlapsInProject(
+          { ...prev, clips: [...prev.clips, clone] },
+          new Set([cloneId])
+        )
+      )
+      selectSingleClip(cloneId)
+    },
+    [mutateProject, projectRef, selectSingleClip]
+  )
+
+  const appendAssetsToTimeline = useCallback(
+    (assets: MediaAsset[]) => {
+      if (assets.length === 0) return
+      let lastPrimary: string | null = null
+      mutateProject((prev) => {
+        let curStart =
+          projectDuration(prev) > 0.11 ? prev.clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0) : 0
+        const v1 = (prev.videoTracks.find((t) => !t.locked) ?? prev.videoTracks[0]).id
+        const a1 = (prev.audioTracks.find((t) => !t.locked) ?? prev.audioTracks[0]).id
+        const added: Clip[] = []
+        for (const asset of assets) {
+          const cid = makeUuid()
+          lastPrimary = cid
+          const dur = Math.max(0.2, asset.duration || (asset.kind === 'image' ? 4 : 5))
+          if (asset.kind === 'audio') {
+            added.push({
+              id: cid,
+              trackID: a1,
+              kind: 'audio',
+              assetID: asset.id,
+              start: curStart,
+              duration: dur,
+              sourceStart: 0,
+              speed: 1,
+              fadeIn: 0,
+              fadeOut: 0,
+              gainDB: 0,
+              color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+              text: defaultTextStyle('Text')
+            })
+          } else {
+            const linkId = asset.kind === 'video' && asset.hasAudio ? makeUuid() : undefined
+            added.push({
+              id: cid,
+              trackID: v1,
+              kind: asset.kind,
+              assetID: asset.id,
+              start: curStart,
+              duration: dur,
+              sourceStart: 0,
+              speed: 1,
+              fadeIn: 0,
+              fadeOut: 0,
+              gainDB: 0,
+              linkID: linkId,
+              color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+              text: defaultTextStyle('Text'),
+              grade: defaultColorGrade()
+            })
+            if (linkId) {
+              added.push({
+                id: makeUuid(),
+                trackID: a1,
+                kind: 'audio',
+                assetID: asset.id,
+                start: curStart,
+                duration: dur,
+                sourceStart: 0,
+                speed: 1,
+                fadeIn: 0,
+                fadeOut: 0,
+                gainDB: 0,
+                linkID: linkId,
+                color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
+                text: defaultTextStyle('Text')
+              })
+            }
+          }
+          curStart += dur
+        }
+        return { ...prev, clips: [...prev.clips, ...added] }
+      })
+      if (lastPrimary) selectSingleClip(lastPrimary)
+    },
+    [mutateProject, selectSingleClip]
+  )
+
+  const handleDropAssetsAt = useCallback(
+    (assetIds: string[], startSec: number, trackId?: string) => {
+      if (assetIds.length === 0) return
+      let curProj = projectRef.current
+      let cursor = Math.max(0, startSec)
+      const addedIds: string[] = []
+      let primaryId: string | null = null
+      for (const id of assetIds) {
+        const asset = curProj.assets.find((a) => a.id === id)
+        if (!asset) continue
+        const res = dropAssetOntoTimeline(curProj, asset, cursor, trackId)
+        if (!res.primaryClipId) continue
+        curProj = res.project
+        addedIds.push(res.primaryClipId)
+        primaryId = res.primaryClipId
+        cursor += Math.max(0.2, asset.duration || (asset.kind === 'image' ? 4 : 5))
+      }
+      if (addedIds.length === 0) {
+        showToast(ex.toastTrackLocked, 2000)
+        return
+      }
+      mutateProject(() => curProj)
+      updateSelection(new Set(addedIds), primaryId)
+    },
+    [ex.toastTrackLocked, mutateProject, projectRef, showToast, updateSelection]
+  )
+
+  const handleDeleteMediaAssets = useCallback(
+    (assetIds: string[]) => {
+      if (assetIds.length === 0) return
+      const idSet = new Set(assetIds)
+      mutateProject((prev) => ({
+        ...prev,
+        assets: prev.assets.filter((a) => !idSet.has(a.id)),
+        clips: prev.clips.filter((c) => !c.assetID || !idSet.has(c.assetID)),
+        folders: prev.folders?.map((f) => ({
+          ...f,
+          assetIDs: normalizeFolderAssetIds(f).filter((id) => !idSet.has(id))
+        })),
+        hiddenMedia: prev.hiddenMedia?.filter((id) => !idSet.has(id))
+      }))
+      showToast(`${wb.toastDeletedMedia} (${assetIds.length})`, 2000)
+    },
+    [mutateProject, showToast, wb.toastDeletedMedia]
+  )
+
+  const handleMatchSequenceToAsset = useCallback(
+    (asset: MediaAsset) => {
+      if (!asset.width || !asset.height) return
+      const w = Math.max(64, Math.floor(asset.width / 2) * 2)
+      const h = Math.max(64, Math.floor(asset.height / 2) * 2)
+      const fps = asset.fps > 1 && asset.fps <= 120 ? Math.round(asset.fps * 1000) / 1000 : projectRef.current.fps
+      mutateProject((prev) => ({ ...prev, width: w, height: h, fps }))
+      showToast(`${wb.toastMatchedSequence} ${w}×${h} @ ${fps}fps`, 2400)
+    },
+    [mutateProject, projectRef, showToast, wb.toastMatchedSequence]
+  )
+
+  const handleCopyColorGrade = useCallback(
+    (clipId?: string) => {
+      const id = clipId ?? selectedClipIdRef.current
+      if (!id) return
+      const clip = projectRef.current.clips.find((c) => c.id === id)
+      if (!clip || clip.kind === 'audio' || clip.kind === 'text') return
+      copiedGradeRef.current = JSON.parse(JSON.stringify(clip.grade ?? defaultColorGrade())) as ColorGrade
+      showToast(wb.toastCopiedGrade, 1800)
+    },
+    [projectRef, selectedClipIdRef, showToast, wb.toastCopiedGrade]
+  )
+
+  const handlePasteColorGrade = useCallback(
+    (targetIds?: Set<string>) => {
+      const g = copiedGradeRef.current
+      if (!g) return
+      const ids =
+        targetIds && targetIds.size > 0
+          ? targetIds
+          : selectedClipIdsRef.current.size > 0
+            ? selectedClipIdsRef.current
+            : selectedClipIdRef.current
+              ? new Set([selectedClipIdRef.current])
+              : new Set<string>()
+      if (ids.size === 0) return
+      mutateProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (!ids.has(c.id) || isTrackLocked(prev, c.trackID) || c.kind === 'audio' || c.kind === 'text') return c
+          return { ...c, grade: JSON.parse(JSON.stringify(g)) as ColorGrade }
+        })
+      }))
+      showToast(wb.toastPastedGrade, 1800)
+    },
+    [mutateProject, selectedClipIdRef, selectedClipIdsRef, showToast, wb.toastPastedGrade]
+  )
+
+  const handleEvenOutAudioLevels = useCallback(
+    (clipIds?: Set<string>) => {
+      const ids =
+        clipIds && clipIds.size > 0
+          ? clipIds
+          : selectedClipIdsRef.current.size > 0
+            ? selectedClipIdsRef.current
+            : selectedClipIdRef.current
+              ? new Set([selectedClipIdRef.current])
+              : new Set<string>()
+      if (ids.size === 0) return
+      const wfs = waveformsRef?.current ?? {}
+      const targetRms = 0.2 // ~ -14 dBFS
+      mutateProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (!ids.has(c.id) || isTrackLocked(prev, c.trackID) || (c.kind !== 'audio' && c.kind !== 'video')) return c
+          const wf = c.assetID ? wfs[c.assetID] : undefined
+          if (!wf || wf.length === 0) return { ...c, gainDB: 0 }
+          const wfRate = 50
+          const i0 = Math.max(0, Math.floor(c.sourceStart * wfRate))
+          const i1 = Math.min(wf.length, Math.ceil((c.sourceStart + c.duration * Math.max(0.1, c.speed)) * wfRate))
+          let sumSq = 0
+          let count = 0
+          for (let i = i0; i < i1; i++) {
+            const v = wf[i]
+            if (v > 0.008) {
+              sumSq += v * v
+              count += 1
+            }
+          }
+          if (count === 0) return c
+          const avgRms = Math.sqrt(sumSq / count)
+          const dbDelta = 20 * Math.log10(targetRms / Math.max(1e-4, avgRms))
+          const nextGain = Math.max(-24, Math.min(12, Math.round(dbDelta * 2) / 2))
+          return { ...c, gainDB: nextGain }
+        })
+      }))
+      showToast(wb.toastEvenOutDone, 2000)
+    },
+    [mutateProject, selectedClipIdRef, selectedClipIdsRef, showToast, waveformsRef, wb.toastEvenOutDone]
+  )
+
+  const handleDeleteGapAt = useCallback(
+    (trackId: string, timeSec: number) => {
+      mutateProject((prev) => {
+        if (isTrackLocked(prev, trackId)) return prev
+        const trackClips = prev.clips
+          .filter((c) => c.trackID === trackId)
+          .sort((a, b) => a.start - b.start)
+        let prevEnd = 0
+        let nextStart: number | null = null
+        for (const c of trackClips) {
+          if (c.start + c.duration <= timeSec + 1e-4) {
+            prevEnd = Math.max(prevEnd, c.start + c.duration)
+          } else if (c.start >= timeSec - 1e-4) {
+            nextStart = c.start
+            break
+          } else {
+            return prev // inside a clip
+          }
+        }
+        if (nextStart === null || nextStart - prevEnd <= 0.01) return prev
+        const gap = nextStart - prevEnd
+        return {
+          ...prev,
+          clips: prev.clips.map((c) =>
+            c.trackID === trackId && c.start >= nextStart! - 1e-4
+              ? { ...c, start: Math.max(0, c.start - gap) }
+              : c
+          )
+        }
+      })
+      showToast(wb.toastDeletedGap, 1600)
+    },
+    [mutateProject, showToast, wb.toastDeletedGap]
+  )
+
+  const handleCloseTrackGaps = useCallback(
+    (trackId: string) => {
+      mutateProject((prev) => {
+        if (isTrackLocked(prev, trackId)) return prev
+        const trackClips = prev.clips
+          .filter((c) => c.trackID === trackId)
+          .sort((a, b) => a.start - b.start)
+        let cursor = 0
+        const nextStarts = new Map<string, number>()
+        for (const c of trackClips) {
+          nextStarts.set(c.id, cursor)
+          cursor += c.duration
+        }
+        return {
+          ...prev,
+          clips: prev.clips.map((c) => (nextStarts.has(c.id) ? { ...c, start: nextStarts.get(c.id)! } : c))
+        }
+      })
+      showToast(ex.toastClosedGaps, 1800)
+    },
+    [ex.toastClosedGaps, mutateProject, showToast]
+  )
+
+  // Cross-tab Clip Clipboard (Copy / Cut / Paste)
+  const handleCopyClips = useCallback(
+    (clipIds?: Set<string>) => {
+      const targets =
+        clipIds && clipIds.size > 0
+          ? clipIds
+          : selectedClipIdsRef.current.size > 0
+            ? selectedClipIdsRef.current
+            : selectedClipIdRef.current
+              ? new Set([selectedClipIdRef.current])
+              : new Set<string>()
+      if (targets.size === 0) return
+      const cur = projectRef.current
+      const groupIds = new Set<string>()
+      for (const c of cur.clips) {
+        if (!targets.has(c.id)) continue
+        groupIds.add(c.id)
+        if (c.linkID) {
+          for (const other of cur.clips) {
+            if (other.linkID === c.linkID) groupIds.add(other.id)
+          }
+        }
+      }
+      const clips = cur.clips.filter((c) => groupIds.has(c.id)).map((c) => JSON.parse(JSON.stringify(c)) as Clip)
+      if (clips.length === 0) return
+      const neededAssetIds = new Set(clips.map((c) => c.assetID).filter((x): x is string => Boolean(x)))
+      const assets = cur.assets
+        .filter((a) => neededAssetIds.has(a.id))
+        .map((a) => JSON.parse(JSON.stringify(a)) as MediaAsset)
+      clipClipboardRef.current = { clips, assets }
+      showToast(`${wb.toastCopiedClips} (${clips.length})`, 1800)
+    },
+    [clipClipboardRef, projectRef, selectedClipIdRef, selectedClipIdsRef, showToast, wb.toastCopiedClips]
+  )
+
+  const handleCutClips = useCallback(
+    (clipIds?: Set<string>) => {
+      const targets =
+        clipIds && clipIds.size > 0
+          ? clipIds
+          : selectedClipIdsRef.current.size > 0
+            ? selectedClipIdsRef.current
+            : selectedClipIdRef.current
+              ? new Set([selectedClipIdRef.current])
+              : new Set<string>()
+      if (targets.size === 0) return
+      handleCopyClips(targets)
+      handleDeleteClips(targets, false)
+    },
+    [handleCopyClips, handleDeleteClips, selectedClipIdRef, selectedClipIdsRef]
+  )
+
+  const handlePasteClips = useCallback(
+    (atTime?: number) => {
+      const board = clipClipboardRef.current
+      if (!board || board.clips.length === 0) return
+      const pasteStart = Math.max(0, atTime ?? playheadRef.current)
+      const minOrigStart = Math.min(...board.clips.map((c) => c.start))
+      const newIds: string[] = []
+      let primaryId: string | null = null
+
+      mutateProject((prev) => {
+        const assetIdRemap = new Map<string, string>()
+        const nextAssets = [...prev.assets]
+        for (const srcAsset of board.assets) {
+          const existing = nextAssets.find((a) => a.id === srcAsset.id || (srcAsset.path && a.path === srcAsset.path))
+          if (existing) {
+            assetIdRemap.set(srcAsset.id, existing.id)
+          } else {
+            const copy = JSON.parse(JSON.stringify(srcAsset)) as MediaAsset
+            nextAssets.push(copy)
+            assetIdRemap.set(srcAsset.id, copy.id)
+          }
+        }
+
+        const linkRemap = new Map<string, string>()
+        const validTrackIds = new Set([...prev.videoTracks, ...prev.audioTracks].map((t) => t.id))
+        const defaultV = (prev.videoTracks.find((t) => !t.locked) ?? prev.videoTracks[0]).id
+        const defaultA = (prev.audioTracks.find((t) => !t.locked) ?? prev.audioTracks[0]).id
+
+        const pasted: Clip[] = board.clips.map((orig) => {
+          const id = makeUuid()
+          newIds.push(id)
+          if (!primaryId) primaryId = id
+          let nextLink: string | undefined
+          if (orig.linkID) {
+            nextLink = linkRemap.get(orig.linkID) ?? makeUuid()
+            linkRemap.set(orig.linkID, nextLink)
+          }
+          const targetTrack =
+            validTrackIds.has(orig.trackID) && !isTrackLocked(prev, orig.trackID)
+              ? orig.trackID
+              : orig.kind === 'audio'
+                ? defaultA
+                : defaultV
+          return {
+            ...(JSON.parse(JSON.stringify(orig)) as Clip),
+            id,
+            trackID: targetTrack,
+            assetID: orig.assetID ? (assetIdRemap.get(orig.assetID) ?? orig.assetID) : undefined,
+            linkID: nextLink,
+            start: Math.max(0, pasteStart + (orig.start - minOrigStart))
+          }
+        })
+
+        return resolveOverlapsInProject(
+          { ...prev, assets: nextAssets, clips: [...prev.clips, ...pasted] },
+          new Set(newIds)
+        )
+      })
+
+      if (newIds.length > 0) {
+        updateSelection(new Set(newIds), primaryId)
+        showToast(`${wb.toastPastedClips} (${newIds.length})`, 1800)
+      }
+    },
+    [clipClipboardRef, mutateProject, playheadRef, showToast, updateSelection, wb.toastPastedClips]
+  )
+
   return {
     silenceCutBusy,
     copiedAttrsRef,
+    copiedGradeRef,
     appendAssetToTimeline,
+    appendAssetsToTimeline,
     handleDropAssetAt,
+    handleDropAssetsAt,
+    handleDeleteMediaAssets,
+    handleMatchSequenceToAsset,
     handleAddTitle,
     handleAddSolid,
     handleAddTrack,
     handleDeleteTrack,
     handleCloseGaps,
+    handleDeleteGapAt,
+    handleCloseTrackGaps,
     handleDuplicateClips,
     handleToggleMuteClips,
     handleDeleteClips,
+    handleCopyClips,
+    handleCutClips,
+    handlePasteClips,
     handleCopyAttributes,
     handlePasteAttributes,
+    handleCopyColorGrade,
+    handlePasteColorGrade,
+    handleEvenOutAudioLevels,
     handleRemoveSilences,
     handleRippleTrim,
     handleMoveAssetToFolder,
@@ -679,6 +1144,9 @@ export function useTimelineActions({
     handleTimelineMoveOrTrim,
     handleTimelineMoveClips,
     handleCommitTimelineEdit,
-    handleTimelineFadeClip
+    handleTimelineFadeClip,
+    handleSetClipGainLive,
+    handleSetClipTransitionDurationLive,
+    handleAltCloneMove
   }
 }

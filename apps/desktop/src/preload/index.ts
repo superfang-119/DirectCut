@@ -10,6 +10,13 @@ const api = {
     ipcRenderer.invoke('media:thumbnail', filePath, timeSec, maxEdge),
   renderThumbnailJpeg: (filePath: string, timeSec = 0.5, maxEdge = 240) =>
     ipcRenderer.invoke('media:thumbnail-jpeg', filePath, timeSec, maxEdge),
+  renderAssetFrame: (filePath: string, timeSec: number, width: number, height: number) =>
+    ipcRenderer.invoke('media:render-asset-frame', filePath, timeSec, width, height),
+  extractFilmstrip: (filePath: string, timesSec: number[], maxEdge = 160) =>
+    ipcRenderer.invoke('media:extract-filmstrip', filePath, timesSec, maxEdge),
+  checkFilesExist: (paths: string[]) => ipcRenderer.invoke('media:check-exists', paths),
+  showMediaInFolder: (filePath: string) => ipcRenderer.invoke('media:show-in-folder', filePath),
+  listSystemFonts: () => ipcRenderer.invoke('system:list-fonts'),
   extractWaveform: (filePath: string, peaksPerSec = 50) =>
     ipcRenderer.invoke('media:waveform', filePath, peaksPerSec),
   syncProject: (roomJson: string, title?: string, filePath?: string) =>
@@ -62,6 +69,8 @@ const api = {
       reframeX?: number
       reframeY?: number
       upscaleFsr1?: boolean
+      quality?: 'high' | 'web'
+      noAudio?: boolean
     }
   ) => ipcRenderer.invoke('export:enqueue', roomJson, opts),
   getExportQueue: () => ipcRenderer.invoke('export:queue-list'),

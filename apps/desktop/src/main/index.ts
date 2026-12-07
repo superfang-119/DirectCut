@@ -1,4 +1,5 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, session } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, session, shell } from 'electron'
+import { execFile } from 'child_process'
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, promises as fsp, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { basename, extname, join, resolve } from 'path'
@@ -379,6 +380,146 @@ app.whenReady().then(() => {
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
   })
 
+  ipcMain.handle('media:render-asset-frame', async (_ev, filePath: string, timeSec: number, width: number, height: number) => {
+    const addon = getNativeAddon()
+    if (!addon || !filePath) return null
+    try {
+      if (addon.renderAssetFrameAsync) {
+        const frame = await addon.renderAssetFrameAsync(filePath, timeSec, width, height)
+        if (!frame || !frame.rgba) return null
+        return {
+          width: frame.width,
+          height: frame.height,
+          rgba: new Uint8Array(frame.rgba.buffer, frame.rgba.byteOffset, frame.rgba.byteLength)
+        }
+      }
+      const fallback = addon.renderThumbnail(filePath, timeSec, Math.max(width, height))
+      if (!fallback || !fallback.rgba) return null
+      return {
+        width: fallback.width,
+        height: fallback.height,
+        rgba: new Uint8Array(fallback.rgba.buffer, fallback.rgba.byteOffset, fallback.rgba.byteLength)
+      }
+    } catch {
+      return null
+    }
+  })
+
+  ipcMain.handle('media:extract-filmstrip', async (_ev, filePath: string, timesSec: number[], maxEdge = 160) => {
+    const addon = getNativeAddon()
+    if (!addon || !filePath || !Array.isArray(timesSec) || timesSec.length === 0) return []
+    const clampedTimes = timesSec.slice(0, 32).map((t) => Math.max(0, Number(t) || 0))
+    try {
+      if (addon.extractFilmstripAsync) {
+        const frames = await addon.extractFilmstripAsync(filePath, clampedTimes, maxEdge)
+        return frames.map((buf) =>
+          buf && buf.byteLength > 0 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null
+        )
+      }
+      if (addon.renderThumbnailJpegAsync) {
+        const out: Array<Uint8Array | null> = []
+        for (const t of clampedTimes) {
+          const buf = await addon.renderThumbnailJpegAsync(filePath, t, maxEdge)
+          out.push(buf && buf.byteLength > 0 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null)
+        }
+        return out
+      }
+      return []
+    } catch {
+      return []
+    }
+  })
+
+  ipcMain.handle('media:check-exists', (_ev, paths: string[]) => {
+    const result: Record<string, boolean> = {}
+    if (!Array.isArray(paths)) return result
+    for (const p of paths) {
+      if (typeof p === 'string' && p.length > 0) {
+        result[p] = existsSync(p)
+      }
+    }
+    return result
+  })
+
+  ipcMain.handle('media:show-in-folder', (_ev, filePath: string) => {
+    if (!filePath || typeof filePath !== 'string') return false
+    try {
+      shell.showItemInFolder(filePath)
+      return true
+    } catch {
+      return false
+    }
+  })
+
+  let cachedSystemFonts: string[] | null = null
+  ipcMain.handle('system:list-fonts', async () => {
+    if (cachedSystemFonts) return cachedSystemFonts
+    const baseFonts = new Set<string>([
+      'Helvetica',
+      'Segoe UI',
+      'Microsoft YaHei',
+      'Arial',
+      'Georgia',
+      'Impact',
+      'Consolas',
+      'Times New Roman',
+      'Verdana',
+      'Trebuchet MS',
+      'Courier New',
+      'PingFang SC',
+      'SF Pro Display'
+    ])
+    try {
+      if (process.platform === 'win32') {
+        await new Promise<void>((resolveDone) => {
+          execFile(
+            'reg.exe',
+            ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'],
+            { timeout: 3500, maxBuffer: 2 * 1024 * 1024 },
+            (_err, stdout) => {
+              if (stdout) {
+                for (const line of stdout.split(/\r?\n/)) {
+                  const m = line.match(/^\s+(.+?)\s+REG_SZ\s+/i)
+                  if (!m) continue
+                  const rawName = m[1]
+                    .replace(/\s*\((TrueType|OpenType|All res)\)\s*$/i, '')
+                    .replace(/\s+(Regular|Bold|Italic|Light|Medium|Semibold|Black|Thin|ExtraLight|Heavy|Oblique|Narrow|Condensed)(\s+(Italic|Oblique))?$/i, '')
+                    .trim()
+                  if (rawName && !rawName.startsWith('@') && rawName.length <= 48) {
+                    baseFonts.add(rawName)
+                  }
+                }
+              }
+              resolveDone()
+            }
+          )
+        })
+      } else {
+        const dirs =
+          process.platform === 'darwin'
+            ? ['/System/Library/Fonts', '/Library/Fonts']
+            : ['/usr/share/fonts', '/usr/local/share/fonts']
+        for (const d of dirs) {
+          if (!existsSync(d)) continue
+          try {
+            for (const f of readdirSync(d)) {
+              if (/\.(ttf|otf|ttc)$/i.test(f)) {
+                const name = f.replace(/\.(ttf|otf|ttc)$/i, '').replace(/[-_](Regular|Bold|Italic)$/i, '').trim()
+                if (name) baseFonts.add(name)
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // fallback to base fonts
+    }
+    cachedSystemFonts = Array.from(baseFonts).sort((a, b) => a.localeCompare(b))
+    return cachedSystemFonts
+  })
+
   ipcMain.handle('media:waveform', async (_ev, filePath: string, peaksPerSec = 50) => {
     const addon = getNativeAddon()
     if (!addon || !addon.extractWaveformAsync) return { waveformRms: new Float32Array(0), waveformRate: peaksPerSec }
@@ -663,6 +804,8 @@ app.whenReady().then(() => {
         reframeX?: number
         reframeY?: number
         upscaleFsr1?: boolean
+        quality?: 'high' | 'web'
+        noAudio?: boolean
       }
     ) => {
       const addon = getNativeAddon()
@@ -689,6 +832,8 @@ app.whenReady().then(() => {
       if (typeof opts.targetLufs === 'number') nativeOpts.targetLufs = opts.targetLufs
       if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
       if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
+      if (opts.quality) nativeOpts.quality = opts.quality
+      if (opts.noAudio) nativeOpts.noAudio = true
 
       const job = exportQueue.enqueue(roomJson, nativeOpts, {
         outputPath: saveRes.filePath,

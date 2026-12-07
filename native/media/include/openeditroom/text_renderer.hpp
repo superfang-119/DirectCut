@@ -25,9 +25,36 @@ std::vector<uint8_t> render_text_layer_rgba(
     uint32_t out_height
 );
 
-/// Resolves active caption text at timeline `time_sec` from CaptionTrack overrides or sidecar .srt/.vtt
-/// belonging to active clips at `time_sec`. Returns empty string if no caption is active.
+/// Timeline-mapped word timing for karaoke caption highlighting.
+struct CaptionWord {
+    double start = 0.0;
+    double end = 0.0;
+    std::string text;
+};
+
+/// Fully resolved caption cue at a given timeline timestamp (supports dynamic clip-bound transcripts + karaoke word index).
+struct ResolvedCaptionCue {
+    double start = 0.0;
+    double end = 0.0;
+    std::string text;
+    std::vector<CaptionWord> words;
+    int active_word_index = -1;
+};
+
+/// Resolves active caption text at timeline `time_sec` from CaptionTrack overrides, cached word-level
+/// transcripts bound to active clips (following clip start/trim/speed), or sidecar .srt/.vtt.
 std::string resolve_caption_text_at(const Project& project, double time_sec);
+
+/// Resolves full caption cue including word-level timestamps & active karaoke word index at `time_sec`.
+ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_sec);
+
+/// Zero-copy cached karaoke caption rasterizer honoring textColor, highlightColor, outline, outlineColor & highlight.
+std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
+    const ResolvedCaptionCue& cue,
+    const CaptionStyle& style,
+    uint32_t out_width,
+    uint32_t out_height
+);
 
 /// Zero-copy cached caption rasterizer returning an immutable shared_ptr (128MB LRU budget).
 std::shared_ptr<const std::vector<uint8_t>> render_caption_layer_rgba_shared(

@@ -1,13 +1,15 @@
-import React, { useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
-import type { Project } from '../types/project'
+import { getWaveBTranslations } from '../i18nWaveB'
+import { projectDuration, type Project } from '../types/project'
 
 interface ExportModalProps {
   project: Project
   projectName: string
   language: AppLanguage
+  initialTimeSec?: number
   onClose: () => void
   onExportEnqueued?: (filename: string) => void
 }
@@ -16,8 +18,9 @@ type ExportShape = 'original' | 'vertical' | 'square' | 'portrait'
 type ExportFormatUI = 'mp4' | 'mov' | 'wav' | 'fcpxml' | 'srt' | 'vtt'
 type ExportCodecUI = 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
 type ExportColorSpaceUI = 'sdr' | 'hlg' | 'pq'
+type ExportQualityUI = 'high' | 'web'
 
-const HEIGHT_VALUES = [0, 2160, 1080, 720] as const
+const HEIGHT_VALUES = [0, 2160, 1440, 1080, 720] as const
 
 function computeDimensions(project: Project, shape: ExportShape, heightPreset: number): { w: number; h: number } {
   const baseH = heightPreset > 0 ? heightPreset : project.height
@@ -38,18 +41,56 @@ function computeDimensions(project: Project, shape: ExportShape, heightPreset: n
   return { w: Math.max(2, Math.floor(w / 2) * 2), h: Math.max(2, Math.floor(h / 2) * 2) }
 }
 
+function estimateExportSizeLabel(
+  format: ExportFormatUI,
+  codec: ExportCodecUI,
+  quality: ExportQualityUI,
+  noAudio: boolean,
+  w: number,
+  h: number,
+  fps: number,
+  durationSec: number
+): string {
+  const dur = Math.max(0.1, durationSec)
+  if (format === 'fcpxml' || format === 'srt' || format === 'vtt') return '< 0.1 MB'
+  if (format === 'wav') {
+    const bytes = dur * 48000 * 2 * 3 // 48kHz stereo 24-bit
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  }
+  const pixelRatio = (w * h) / (1920 * 1080)
+  const fpsScale = Math.max(0.5, (fps || 30) / 30)
+  let videoMbps = 12
+  if (codec === 'prores422hq') videoMbps = 180 * pixelRatio * fpsScale
+  else if (codec === 'prores4444') videoMbps = 280 * pixelRatio * fpsScale
+  else if (codec === 'hevc' || codec === 'hevc10') {
+    videoMbps = (quality === 'web' ? 5.5 : 14) * Math.pow(pixelRatio, 0.85) * Math.pow(fpsScale, 0.7)
+  } else {
+    videoMbps = (quality === 'web' ? 7.5 : 18) * Math.pow(pixelRatio, 0.85) * Math.pow(fpsScale, 0.7)
+  }
+  const audioMbps = noAudio ? 0 : 0.256
+  const mb = ((videoMbps + audioMbps) * dur) / 8
+  if (mb >= 1024) return `~${(mb / 1024).toFixed(2)} GB`
+  return `~${Math.max(0.1, mb).toFixed(1)} MB`
+}
+
 export const ExportModal: React.FC<ExportModalProps> = ({
   project,
   projectName,
   language,
+  initialTimeSec = 0,
   onClose,
   onExportEnqueued
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
+
+  const totalDur = useMemo(() => projectDuration(project), [project])
 
   const [format, setFormat] = useState<ExportFormatUI>('mp4')
   const [codec, setCodec] = useState<ExportCodecUI>('h264')
+  const [quality, setQuality] = useState<ExportQualityUI>('high')
+  const [noAudio, setNoAudio] = useState(false)
   const [colorSpace, setColorSpace] = useState<ExportColorSpaceUI>('sdr')
   const [shape, setShape] = useState<ExportShape>('original')
   const [heightIdx, setHeightIdx] = useState(0)
@@ -58,15 +99,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [upscaleFsr1, setUpscaleFsr1] = useState(true)
   const [loudnessIdx, setLoudnessIdx] = useState(1) // Default -14 LUFS
   const [rangeOnly, setRangeOnly] = useState(false)
+  const [previewTime, setPreviewTime] = useState(() => Math.max(0, Math.min(totalDur, initialTimeSec)))
   const [exporting, setExporting] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const dialogRef = useDialogA11y(true, onClose, { busy: exporting })
 
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null)
+  const previewBoxRef = useRef<HTMLDivElement>(null)
+
   const heightPresets = [
     { label: ex.exportSource, h: HEIGHT_VALUES[0] },
     { label: '4K (2160p)', h: HEIGHT_VALUES[1] },
-    { label: '1080p', h: HEIGHT_VALUES[2] },
-    { label: '720p', h: HEIGHT_VALUES[3] }
+    { label: '1440p', h: HEIGHT_VALUES[2] },
+    { label: '1080p', h: HEIGHT_VALUES[3] },
+    { label: '720p', h: HEIGHT_VALUES[4] }
   ]
 
   const loudnessPresets = [
@@ -81,6 +127,101 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const isReframed = shape !== 'original'
   const isVideoContainer = format === 'mp4' || format === 'mov'
   const supportsHdrColorSpace = format === 'mov' || codec === 'hevc10' || codec === 'hevc'
+  const effectiveDuration =
+    hasRange && rangeOnly
+      ? Math.max(0.1, (project.outPoint ?? totalDur) - (project.inPoint ?? 0))
+      : totalDur
+
+  const estSize = useMemo(
+    () => estimateExportSizeLabel(format, codec, quality, noAudio, dims.w, dims.h, project.fps, effectiveDuration),
+    [format, codec, quality, noAudio, dims.w, dims.h, project.fps, effectiveDuration]
+  )
+
+  // Compute source preview canvas size fitting inside a 320x168 container
+  const previewDims = useMemo(() => {
+    const sw = Math.max(1, project.width || 1920)
+    const sh = Math.max(1, project.height || 1080)
+    const scale = Math.min(340 / sw, 168 / sh)
+    const w = Math.max(64, Math.floor((sw * scale) / 2) * 2)
+    const h = Math.max(64, Math.floor((sh * scale) / 2) * 2)
+    return { w, h }
+  }, [project.width, project.height])
+
+  // Render live preview frame via native WGSL engine whenever previewTime changes
+  useEffect(() => {
+    if (!isVideoContainer) return
+    let alive = true
+    const run = async (): Promise<void> => {
+      const api = window.openEditroom
+      const canvas = previewCanvasRef.current
+      if (!api || !canvas) return
+      const frame = await api.renderFrame(previewTime, previewDims.w, previewDims.h)
+      if (!alive || !frame || !frame.rgba || frame.rgba.byteLength < frame.width * frame.height * 4) return
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      canvas.width = frame.width
+      canvas.height = frame.height
+      const img = new ImageData(
+        new Uint8ClampedArray(frame.rgba.buffer as ArrayBuffer, frame.rgba.byteOffset, frame.rgba.byteLength),
+        frame.width,
+        frame.height
+      )
+      ctx.putImageData(img, 0, 0)
+    }
+    void run()
+    return () => {
+      alive = false
+    }
+  }, [isVideoContainer, previewTime, previewDims.w, previewDims.h])
+
+  // Compute interactive WYSIWYG reframe box geometry inside previewDims
+  const reframeBox = useMemo(() => {
+    const srcAspect = (project.width || 1920) / Math.max(1, project.height || 1080)
+    const dstAspect = dims.w / Math.max(1, dims.h)
+    let boxW = previewDims.w
+    let boxH = previewDims.h
+    if (dstAspect < srcAspect) {
+      boxH = previewDims.h
+      boxW = Math.max(16, Math.round(boxH * dstAspect))
+    } else {
+      boxW = previewDims.w
+      boxH = Math.max(16, Math.round(boxW / dstAspect))
+    }
+    const maxOffsetX = Math.max(0, previewDims.w - boxW)
+    const maxOffsetY = Math.max(0, previewDims.h - boxH)
+    return {
+      w: boxW,
+      h: boxH,
+      left: Math.round(reframeX * maxOffsetX),
+      top: Math.round(reframeY * maxOffsetY),
+      maxOffsetX,
+      maxOffsetY
+    }
+  }, [project.width, project.height, dims.w, dims.h, previewDims.w, previewDims.h, reframeX, reframeY])
+
+  const startDragReframe = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startY = e.clientY
+    const origRx = reframeX
+    const origRy = reframeY
+    const onMove = (ev: MouseEvent): void => {
+      if (reframeBox.maxOffsetX > 0) {
+        const nextRx = Math.max(0, Math.min(1, origRx + (ev.clientX - startX) / reframeBox.maxOffsetX))
+        setReframeX(Math.round(nextRx * 100) / 100)
+      }
+      if (reframeBox.maxOffsetY > 0) {
+        const nextRy = Math.max(0, Math.min(1, origRy + (ev.clientY - startY) / reframeBox.maxOffsetY))
+        setReframeY(Math.round(nextRy * 100) / 100)
+      }
+    }
+    const onUp = (): void => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   const handleFormatChange = (nextFmt: ExportFormatUI): void => {
     setFormat(nextFmt)
@@ -123,6 +264,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       const exportOpts = {
         format,
         codec,
+        quality,
+        noAudio: isVideoContainer ? noAudio : false,
         colorSpace: supportsHdrColorSpace ? colorSpace : 'sdr',
         width: isVideoContainer ? dims.w : 0,
         height: isVideoContainer ? dims.h : 0,
@@ -153,7 +296,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setStatusMsg(
         format === 'wav'
           ? 'Mastering 48kHz 24-bit WAV via ITU-R BS.1770-4 + 4× True-Peak Limiter...'
-          : `Encoding ${dims.w}×${dims.h} (${codec.toUpperCase()}${supportsHdrColorSpace && colorSpace !== 'sdr' ? ` · ${colorSpace.toUpperCase()}` : ''}) via wgpu-native WGSL...`
+          : `Encoding ${dims.w}×${dims.h} (${codec.toUpperCase()}) via wgpu-native WGSL...`
       )
       const res = await window.openEditroom.exportProject(roomJson, exportOpts)
       if (res.ok) {
@@ -172,6 +315,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   }
 
+  const transitionCount = project.clips.filter((c) => Boolean(c.transitionIn)).length
+
   return (
     <div
       className="modal-backdrop"
@@ -188,11 +333,106 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         className="modal-sheet export-modal"
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-          <span style={{ fontSize: 14, fontWeight: 600 }}>{ex.exportTitle}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 14, fontWeight: 600 }}>{ex.exportTitle}</span>
+            <span className="export-est-badge mono">
+              {wb.exportEstSize}: {estSize}
+            </span>
+          </div>
           <button className="tool-btn" onClick={onClose} disabled={exporting} title={tr.close}>
             ✕
           </button>
         </div>
+
+        {/* Live Frame Preview + Draggable WYSIWYG Reframe Box */}
+        {isVideoContainer && (
+          <div className="export-preview-stage">
+            <div
+              ref={previewBoxRef}
+              className="export-preview-frame-box"
+              style={{ width: previewDims.w, height: previewDims.h }}
+            >
+              <canvas
+                ref={previewCanvasRef}
+                width={previewDims.w}
+                height={previewDims.h}
+                style={{ width: previewDims.w, height: previewDims.h, display: 'block' }}
+              />
+              {isReframed && (
+                <>
+                  {/* Darkened outside scrims */}
+                  <div className="export-reframe-scrim" style={{ left: 0, top: 0, width: reframeBox.left, height: previewDims.h }} />
+                  <div
+                    className="export-reframe-scrim"
+                    style={{
+                      left: reframeBox.left + reframeBox.w,
+                      top: 0,
+                      width: Math.max(0, previewDims.w - reframeBox.left - reframeBox.w),
+                      height: previewDims.h
+                    }}
+                  />
+                  <div
+                    className="export-reframe-scrim"
+                    style={{ left: reframeBox.left, top: 0, width: reframeBox.w, height: reframeBox.top }}
+                  />
+                  <div
+                    className="export-reframe-scrim"
+                    style={{
+                      left: reframeBox.left,
+                      top: reframeBox.top + reframeBox.h,
+                      width: reframeBox.w,
+                      height: Math.max(0, previewDims.h - reframeBox.top - reframeBox.h)
+                    }}
+                  />
+                  {/* Draggable Reframe Window */}
+                  <div
+                    className="export-reframe-box"
+                    style={{
+                      left: reframeBox.left,
+                      top: reframeBox.top,
+                      width: reframeBox.w,
+                      height: reframeBox.h
+                    }}
+                    onMouseDown={startDragReframe}
+                    title={wb.exportDragReframeHint}
+                  >
+                    <span className="export-reframe-tag mono">{dims.w}×{dims.h}</span>
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="export-preview-scrub">
+              <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)' }}>
+                {isReframed ? wb.exportDragReframeHint : wb.exportPreviewHint}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={Math.max(0.1, totalDur)}
+                step={0.05}
+                value={previewTime}
+                onChange={(e) => setPreviewTime(Number(e.target.value))}
+                style={{ flex: 1 }}
+              />
+              <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)', minWidth: 38, textAlign: 'right' }}>
+                {previewTime.toFixed(1)}s
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* FCPXML 1.10 Summary Card */}
+        {format === 'fcpxml' && (
+          <div className="export-fcpxml-card mono">
+            <div style={{ fontWeight: 600, marginBottom: 4, color: 'var(--text)' }}>{wb.exportFcpxmlSummary}</div>
+            <div>
+              {project.width}×{project.height} · {project.fps} fps · {totalDur.toFixed(2)}s
+            </div>
+            <div>
+              V: {project.videoTracks.length} · A: {project.audioTracks.length} · Clips: {project.clips.length} · Transitions: {transitionCount} · Markers: {project.markers?.length ?? 0}
+            </div>
+          </div>
+        )}
 
         <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
           <span style={{ color: 'var(--text-dim)' }}>{ex.exportFormat}</span>
@@ -271,6 +511,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </select>
             </div>
 
+            <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{wb.exportQuality}</span>
+              <select
+                className="search-box"
+                style={{ margin: 0 }}
+                value={quality}
+                onChange={(e) => setQuality(e.target.value as ExportQualityUI)}
+              >
+                <option value="high">{wb.exportQualityHigh}</option>
+                <option value="web">{wb.exportQualityWeb}</option>
+              </select>
+            </div>
+
             {supportsHdrColorSpace && (
               <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
                 <span style={{ color: 'var(--text-dim)' }}>{ex.exportColorSpace}</span>
@@ -302,14 +555,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </>
             )}
 
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
-              <input type="checkbox" checked={upscaleFsr1} onChange={(e) => setUpscaleFsr1(e.target.checked)} />
-              <span>{ex.exportFsr1}</span>
-            </label>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
+                <input type="checkbox" checked={upscaleFsr1} onChange={(e) => setUpscaleFsr1(e.target.checked)} />
+                <span>{ex.exportFsr1}</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
+                <input type="checkbox" checked={noAudio} onChange={(e) => setNoAudio(e.target.checked)} />
+                <span>{wb.exportNoAudio}</span>
+              </label>
+            </div>
           </>
         )}
 
-        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && (
+        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && !noAudio && (
           <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
             <span style={{ color: 'var(--text-dim)' }}>{ex.exportLoudness}</span>
             <select

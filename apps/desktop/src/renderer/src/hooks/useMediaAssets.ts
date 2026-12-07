@@ -20,6 +20,7 @@ interface UseMediaAssetsOptions {
   project: Project
   getAllActiveAssetIds: () => Set<string>
   onAssetsImported: (added: MediaAsset[]) => void
+  onAssetReloaded?: (updated: MediaAsset) => void
   onToast: (msg: string, ms?: number) => void
   importedLabel: string
 }
@@ -28,12 +29,15 @@ export function useMediaAssets({
   project,
   getAllActiveAssetIds,
   onAssetsImported,
+  onAssetReloaded,
   onToast,
   importedLabel
 }: UseMediaAssetsOptions) {
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
+  const [filmstrips, setFilmstrips] = useState<Record<string, string[]>>({})
   const [waveforms, setWaveforms] = useState<Record<string, ArrayLike<number>>>({})
   const [assetBpm, setAssetBpm] = useState<Record<string, number>>({})
+  const [offlinePaths, setOfflinePaths] = useState<Set<string>>(() => new Set())
 
   const assetsRef = useRef<MediaAsset[]>(project.assets)
   assetsRef.current = project.assets
@@ -41,6 +45,8 @@ export function useMediaAssets({
   getAllActiveAssetIdsRef.current = getAllActiveAssetIds
   const onAssetsImportedRef = useRef(onAssetsImported)
   onAssetsImportedRef.current = onAssetsImported
+  const onAssetReloadedRef = useRef(onAssetReloaded)
+  onAssetReloadedRef.current = onAssetReloaded
   const onToastRef = useRef(onToast)
   onToastRef.current = onToast
   const importedLabelRef = useRef(importedLabel)
@@ -48,6 +54,8 @@ export function useMediaAssets({
 
   const thumbRequestedRef = useRef<Set<string>>(new Set())
   const thumbObjectUrlsRef = useRef<Map<string, string>>(new Map())
+  const filmstripRequestedRef = useRef<Set<string>>(new Set())
+  const filmstripObjectUrlsRef = useRef<Map<string, string[]>>(new Map())
   const waveformRequestedRef = useRef<Set<string>>(new Set())
 
   // Revoke all generated ObjectURLs cleanly on unmount
@@ -57,10 +65,14 @@ export function useMediaAssets({
         URL.revokeObjectURL(u)
       }
       thumbObjectUrlsRef.current.clear()
+      for (const list of filmstripObjectUrlsRef.current.values()) {
+        for (const u of list) URL.revokeObjectURL(u)
+      }
+      filmstripObjectUrlsRef.current.clear()
     }
   }, [])
 
-  // Garbage-collect ObjectURLs, thumbnails, waveforms, and BPM entries for assets no longer referenced by any tab
+  // Garbage-collect ObjectURLs, thumbnails, filmstrips, waveforms, and BPM entries for unused assets
   const pruneUnusedAssetCaches = useCallback(() => {
     const keepIds = getAllActiveAssetIdsRef.current()
     const revokedIds: string[] = []
@@ -75,6 +87,20 @@ export function useMediaAssets({
     for (const id of Array.from(thumbRequestedRef.current)) {
       if (!keepIds.has(id)) thumbRequestedRef.current.delete(id)
     }
+
+    const revokedFilmstrips: string[] = []
+    for (const [assetId, urls] of Array.from(filmstripObjectUrlsRef.current.entries())) {
+      if (!keepIds.has(assetId)) {
+        for (const u of urls) URL.revokeObjectURL(u)
+        filmstripObjectUrlsRef.current.delete(assetId)
+        filmstripRequestedRef.current.delete(assetId)
+        revokedFilmstrips.push(assetId)
+      }
+    }
+    for (const id of Array.from(filmstripRequestedRef.current)) {
+      if (!keepIds.has(id)) filmstripRequestedRef.current.delete(id)
+    }
+
     const removedWaveIds: string[] = []
     for (const id of Array.from(waveformRequestedRef.current)) {
       if (!keepIds.has(id)) {
@@ -86,6 +112,17 @@ export function useMediaAssets({
       setThumbs((prev) => {
         let changed = false
         const next: Record<string, string> = {}
+        for (const [k, v] of Object.entries(prev)) {
+          if (keepIds.has(k)) next[k] = v
+          else changed = true
+        }
+        return changed ? next : prev
+      })
+    }
+    if (revokedFilmstrips.length > 0) {
+      setFilmstrips((prev) => {
+        let changed = false
+        const next: Record<string, string[]> = {}
         for (const [k, v] of Object.entries(prev)) {
           if (keepIds.has(k)) next[k] = v
           else changed = true
@@ -112,6 +149,63 @@ export function useMediaAssets({
         }
         return changed ? next : prev
       })
+    }
+  }, [])
+
+  // Offline media path verification (batch fs.existsSync on main process)
+  const recheckOfflineAssets = useCallback(async (assets?: MediaAsset[]) => {
+    const api = window.openEditroom
+    if (!api?.checkFilesExist) return
+    const list = assets ?? assetsRef.current
+    const paths = Array.from(new Set(list.map((a) => a.path).filter(Boolean)))
+    if (paths.length === 0) {
+      setOfflinePaths(new Set())
+      return
+    }
+    try {
+      const status = await api.checkFilesExist(paths)
+      const missing = new Set<string>()
+      for (const p of paths) {
+        if (status[p] === false) missing.add(p)
+      }
+      setOfflinePaths(missing)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  // Multi-frame filmstrip extraction (used by MediaLibrary hover scrubbing and Timeline filmstrips)
+  const loadFilmstripForAsset = useCallback(async (asset: MediaAsset, count = 8) => {
+    const api = window.openEditroom
+    if (!api?.extractFilmstrip || asset.kind !== 'video') return
+    if (filmstripRequestedRef.current.has(asset.id)) return
+    filmstripRequestedRef.current.add(asset.id)
+    const dur = Math.max(0.2, asset.duration || 1)
+    const times: number[] = []
+    for (let i = 0; i < count; i++) {
+      const frac = count === 1 ? 0.25 : (i + 0.5) / count
+      times.push(Math.min(Math.max(0, dur - 0.04), dur * frac))
+    }
+    try {
+      const buffers = await api.extractFilmstrip(asset.path, times, 160)
+      if (!Array.isArray(buffers) || buffers.length === 0) return
+      const urls: string[] = []
+      for (const buf of buffers) {
+        if (buf && buf.byteLength > 0) {
+          urls.push(URL.createObjectURL(new Blob([new Uint8Array(buf)], { type: 'image/jpeg' })))
+        }
+      }
+      if (urls.length > 0) {
+        const prev = filmstripObjectUrlsRef.current.get(asset.id)
+        if (prev) {
+          for (const u of prev) URL.revokeObjectURL(u)
+        }
+        filmstripObjectUrlsRef.current.set(asset.id, urls)
+        setFilmstrips((p) => ({ ...p, [asset.id]: urls }))
+      }
+    } catch {
+      // allow retry later if failed
+      filmstripRequestedRef.current.delete(asset.id)
     }
   }, [])
 
@@ -177,46 +271,109 @@ export function useMediaAssets({
     flush()
   }, [])
 
-  // Auto-populate thumbnails for assets loaded via .room files, Case Library, or MCP import_media,
-  // and prune ObjectURLs for removed/closed-tab assets.
+  // Auto-populate thumbnails, offline status, and prune ObjectURLs when project assets change
   useEffect(() => {
     if (project.assets.length > 0) {
       void loadThumbnailsForAssets(project.assets)
+      void recheckOfflineAssets(project.assets)
+    } else {
+      setOfflinePaths(new Set())
     }
     pruneUnusedAssetCaches()
-  }, [project.assets, loadThumbnailsForAssets, pruneUnusedAssetCaches])
+  }, [project.assets, loadThumbnailsForAssets, recheckOfflineAssets, pruneUnusedAssetCaches])
 
-  // Lazy on-demand waveform extraction ONLY for audio clips actually placed on the timeline.
+  // Lazy on-demand waveform & filmstrip extraction ONLY for clips placed on the timeline.
   useEffect(() => {
     const api = window.openEditroom
-    if (!api?.extractWaveform || project.clips.length === 0) return
+    if (!api || project.clips.length === 0) return
     const assetById = new Map(project.assets.map((a) => [a.id, a]))
-    const needed: MediaAsset[] = []
+    const neededWave: MediaAsset[] = []
+    const neededFilm: MediaAsset[] = []
     for (const c of project.clips) {
-      if (c.kind !== 'audio' || !c.assetID) continue
-      if (waveformRequestedRef.current.has(c.assetID)) continue
+      if (!c.assetID) continue
       const asset = assetById.get(c.assetID)
       if (!asset) continue
-      waveformRequestedRef.current.add(asset.id)
-      needed.push(asset)
+      if ((c.kind === 'audio' || (c.kind === 'video' && asset.hasAudio)) && !waveformRequestedRef.current.has(asset.id)) {
+        waveformRequestedRef.current.add(asset.id)
+        neededWave.push(asset)
+      }
+      if (c.kind === 'video' && asset.kind === 'video' && !filmstripRequestedRef.current.has(asset.id)) {
+        neededFilm.push(asset)
+      }
     }
-    if (needed.length === 0) return
-    for (const asset of needed) {
-      void api.extractWaveform(asset.path, 50).then((res) => {
+    for (const asset of neededWave) {
+      void api.extractWaveform?.(asset.path, 50).then((res) => {
         if (res?.waveformRms && res.waveformRms.length > 0) {
           setWaveforms((prev) => ({ ...prev, [asset.id]: res.waveformRms }))
         }
       })
     }
-  }, [project.clips, project.assets])
+    // Limit background timeline filmstrip extraction sequentially to avoid CPU saturation
+    if (neededFilm.length > 0) {
+      void (async () => {
+        for (const asset of neededFilm.slice(0, 6)) {
+          await loadFilmstripForAsset(asset, 8)
+        }
+      })()
+    }
+  }, [project.clips, project.assets, loadFilmstripForAsset])
+
+  const reloadAssetFromDisk = useCallback(
+    async (asset: MediaAsset): Promise<MediaAsset | null> => {
+      const api = window.openEditroom
+      if (!api) return null
+      // Invalidate caches for this asset
+      thumbRequestedRef.current.delete(asset.id)
+      const oldThumb = thumbObjectUrlsRef.current.get(asset.id)
+      if (oldThumb) {
+        URL.revokeObjectURL(oldThumb)
+        thumbObjectUrlsRef.current.delete(asset.id)
+      }
+      filmstripRequestedRef.current.delete(asset.id)
+      const oldStrip = filmstripObjectUrlsRef.current.get(asset.id)
+      if (oldStrip) {
+        for (const u of oldStrip) URL.revokeObjectURL(u)
+        filmstripObjectUrlsRef.current.delete(asset.id)
+      }
+      waveformRequestedRef.current.delete(asset.id)
+
+      const info = await api.probeMedia(asset.path)
+      if (!info || !info.ok) {
+        void recheckOfflineAssets()
+        return null
+      }
+      const updated: MediaAsset = {
+        ...asset,
+        duration: info.duration ?? asset.duration,
+        width: info.width ?? asset.width,
+        height: info.height ?? asset.height,
+        fps: info.fps ?? asset.fps,
+        hasAudio: info.hasAudio ?? asset.hasAudio
+      }
+      onAssetReloadedRef.current?.(updated)
+      if (info.waveformRms && info.waveformRms.length > 0) {
+        setWaveforms((prev) => ({ ...prev, [asset.id]: info.waveformRms! }))
+        waveformRequestedRef.current.add(asset.id)
+      }
+      void loadThumbnailsForAssets([updated])
+      if (updated.kind === 'video') void loadFilmstripForAsset(updated, 8)
+      void recheckOfflineAssets()
+      return updated
+    },
+    [loadThumbnailsForAssets, loadFilmstripForAsset, recheckOfflineAssets]
+  )
 
   const importFiles = useCallback(
-    async (paths: string[]) => {
+    async (paths: string[]): Promise<MediaAsset[]> => {
       const api = window.openEditroom
-      if (!api || paths.length === 0) return
-      const existingPaths = new Set(assetsRef.current.map((a) => a.path))
-      const uniqueNew = Array.from(new Set(paths)).filter((p) => p && !existingPaths.has(p))
-      if (uniqueNew.length === 0) return
+      if (!api || paths.length === 0) return []
+      const existingByPath = new Map(assetsRef.current.map((a) => [a.path, a]))
+      const uniquePaths = Array.from(new Set(paths)).filter(Boolean)
+      const uniqueNew = uniquePaths.filter((p) => !existingByPath.has(p))
+      const alreadyExisting = uniquePaths
+        .map((p) => existingByPath.get(p))
+        .filter((a): a is MediaAsset => Boolean(a))
+      if (uniqueNew.length === 0) return alreadyExisting
 
       const probedList = api.probeMediaBatch
         ? await api.probeMediaBatch(uniqueNew)
@@ -243,7 +400,7 @@ export function useMediaAssets({
           waveformRequestedRef.current.add(asset.id)
         }
       }
-      if (addedAssets.length === 0) return
+      if (addedAssets.length === 0) return alreadyExisting
 
       onAssetsImportedRef.current(addedAssets)
       if (Object.keys(newWaveforms).length > 0) {
@@ -268,15 +425,21 @@ export function useMediaAssets({
           }
         })()
       }
+      return [...alreadyExisting, ...addedAssets]
     },
     [loadThumbnailsForAssets]
   )
 
   return {
     thumbs,
+    filmstrips,
     waveforms,
     assetBpm,
+    offlinePaths,
     loadThumbnailsForAssets,
+    loadFilmstripForAsset,
+    recheckOfflineAssets,
+    reloadAssetFromDisk,
     importFiles,
     pruneUnusedAssetCaches
   }

@@ -198,6 +198,10 @@ nlohmann::json McpEngine::tool_definitions() {
             {"size", num_prop("Text size, 28...140 (default 64).")},
             {"position", num_prop("Vertical position 0.1..0.95 (default 0.78).")},
             {"highlight", bool_prop("Highlight active word (default true).")},
+            {"text_color", str_prop("Caption base text hex color, e.g. #FFFFFF.")},
+            {"highlight_color", str_prop("Karaoke active-word highlight hex color, e.g. #FFDC2E.")},
+            {"outline", num_prop("Caption outline stroke width in px (0 = off, default auto).")},
+            {"outline_color", str_prop("Caption outline hex color, e.g. #000000.")},
             {"hidden", bool_prop("Hide or show the caption track.")},
             {"edit", {{"type", "array"}, {"description", "Caption overrides by timeline time (pass empty text \"\" to delete override at that timestamp)."}, {"items", {
                 {"type", "object"},
@@ -366,14 +370,15 @@ nlohmann::json McpEngine::tool_definitions() {
             {"clear", bool_prop("Clear the range.")}
         }));
 
-    arr.push_back(make_tool("set_effects", "Hue/saturation, levels, mask, green screen and voice isolation",
-        "Configures or removes hue_saturation, levels, mask, green_screen and voice_isolation effects.",
+    arr.push_back(make_tool("set_effects", "Hue/saturation, levels, mask, green screen, drop shadow and voice isolation",
+        "Configures or removes hue_saturation, levels, mask, green_screen, drop_shadow and voice_isolation effects.",
         {
             {"clip_id", str_prop("Clip id.")},
             {"hue_saturation", {{"type", "object"}}},
             {"levels", {{"type", "object"}}},
             {"mask", {{"type", "object"}}},
             {"green_screen", {{"type", "object"}}},
+            {"drop_shadow", {{"type", "object"}}},
             {"voice_isolation", {{"type", "object"}}}
         },
         {"clip_id"}));

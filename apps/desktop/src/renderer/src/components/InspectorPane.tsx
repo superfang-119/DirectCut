@@ -1,17 +1,32 @@
-import React from 'react'
+import React, { useMemo, useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
 import {
   defaultColorGrade,
   type Clip,
   type ColorGrade,
   type Project,
-  type ScopeMode
+  type ScopeMode,
+  type Transition
 } from '../types/project'
 import { ColorWheel } from './ColorWheel'
 import { InspectorCaptions } from './InspectorCaptions'
 import { InspectorEffects } from './InspectorEffects'
+import { CollapsibleSection, ParamValueInput } from './InspectorPrimitives'
 import { SolidInspectorSection, TextInspectorSection } from './InspectorTextSolid'
+
+const SEQUENCE_PRESETS = [
+  { id: '1920x1080', label: '1080p 16:9 (1920×1080)', w: 1920, h: 1080 },
+  { id: '1080x1920', label: 'Vertical 9:16 (1080×1920)', w: 1080, h: 1920 },
+  { id: '3840x2160', label: '4K UHD 16:9 (3840×2160)', w: 3840, h: 2160 },
+  { id: '1080x1080', label: 'Square 1:1 (1080×1080)', w: 1080, h: 1080 },
+  { id: '1080x1350', label: 'Portrait 4:5 (1080×1350)', w: 1080, h: 1350 }
+]
+
+const FPS_OPTIONS = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60]
+
+type FadeCurve = 'linear' | 'easeIn' | 'easeOut' | 'smooth'
 
 interface InspectorPaneProps {
   project: Project
@@ -34,6 +49,26 @@ interface InspectorPaneProps {
   onCommit: () => void
   onSeek: (t: number) => void
   onToast: (msg: string) => void
+}
+
+function isGradeModified(g: ColorGrade): boolean {
+  return (
+    Boolean(g.look) ||
+    g.exposure !== 0 ||
+    g.contrast !== 0 ||
+    g.saturation !== 0 ||
+    g.temperature !== 0 ||
+    g.tint !== 0 ||
+    g.shadows.x !== 0 ||
+    g.shadows.y !== 0 ||
+    g.midtones.x !== 0 ||
+    g.midtones.y !== 0 ||
+    g.highlights.x !== 0 ||
+    g.highlights.y !== 0 ||
+    g.shadowsLevel !== 0 ||
+    g.midtonesLevel !== 0 ||
+    g.highlightsLevel !== 0
+  )
 }
 
 export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
@@ -60,6 +95,10 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
+
+  // Local section clipboard for per-section Copy / Paste (Color Grade)
+  const [copiedGrade, setCopiedGrade] = useState<ColorGrade | null>(null)
 
   const headerTitle =
     selectedClipCount > 1
@@ -86,6 +125,53 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
       : `(${ex.inspStateOn})`
     : `(${ex.inspStateOff})`
 
+  const currentSeqPreset = useMemo(() => {
+    const found = SEQUENCE_PRESETS.find((p) => p.w === project.width && p.h === project.height)
+    return found ? found.id : 'custom'
+  }, [project.width, project.height])
+
+  // Adjacent next clip on the same track for Out transition editing
+  const nextAdjacentClip = useMemo(() => {
+    if (!selectedClip) return null
+    const end = selectedClip.start + selectedClip.duration
+    return (
+      project.clips.find(
+        (c) =>
+          c.id !== selectedClip.id &&
+          c.trackID === selectedClip.trackID &&
+          Math.abs(c.start - end) < 0.05
+      ) ?? null
+    )
+  }, [project.clips, selectedClip])
+
+  const updateTransition = (clipId: string, kind: Transition['kind'] | 'none', duration?: number): void => {
+    onMutateProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => {
+        if (c.id !== clipId) return c
+        if (kind === 'none') return { ...c, transitionIn: undefined }
+        const maxDur = Math.max(0.1, Math.min(3.0, c.duration * 0.45))
+        const nextDur = Math.max(0.1, Math.min(maxDur, duration ?? c.transitionIn?.duration ?? 0.5))
+        return { ...c, transitionIn: { kind, duration: nextDur } }
+      })
+    }))
+  }
+
+  const updateSequence = (patch: Partial<Pick<Project, 'width' | 'height' | 'fps' | 'hdr'>>): void => {
+    onMutateProject((prev) => ({
+      ...prev,
+      ...patch,
+      settingsLocked: true
+    }))
+  }
+
+  const fadeCurves: Array<{ id: FadeCurve; label: string }> = [
+    { id: 'linear', label: wb.curveLinear },
+    { id: 'easeIn', label: wb.curveEaseIn },
+    { id: 'easeOut', label: wb.curveEaseOut },
+    { id: 'smooth', label: wb.curveSmooth }
+  ]
+
   return (
     <aside className="inspector-pane" data-swarm-zone="inspector" data-magic-anchor="inspector">
       <div className="pane-header">
@@ -100,16 +186,92 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
       <div className="inspector-body">
         {!selectedClip ? (
           <>
-            <div className="inspector-section" style={{ color: 'var(--text-dim)', lineHeight: 1.7 }}>
-              <div className="section-label" style={{ marginBottom: 6 }}>{tr.sequence}</div>
-              <div className="mono" style={{ fontSize: 11 }}>{ex.inspFrame}: {project.width} × {project.height}</div>
-              <div className="mono" style={{ fontSize: 11 }}>{ex.inspRate}: {project.fps} fps</div>
-              <div className="mono" style={{ fontSize: 11 }}>{ex.inspClips}: {project.clips.length}</div>
-              {(project.inPoint !== undefined || project.outPoint !== undefined) && (
-                <div className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
-                  {ex.inspRange}: {(project.inPoint ?? 0).toFixed(2)}s – {(project.outPoint ?? totalDur).toFixed(2)}s
-                </div>
-              )}
+            <div className="inspector-section" style={{ color: 'var(--text-dim)', lineHeight: 1.6 }}>
+              <div className="section-label" style={{ marginBottom: 8 }}>{tr.sequence}</div>
+
+              <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
+                <span style={{ color: 'var(--text-dim)' }}>{wb.seqPreset}</span>
+                <select
+                  className="search-box"
+                  style={{ margin: 0, height: 24, fontSize: 11 }}
+                  value={currentSeqPreset}
+                  onChange={(e) => {
+                    const p = SEQUENCE_PRESETS.find((x) => x.id === e.target.value)
+                    if (p) updateSequence({ width: p.w, height: p.h })
+                  }}
+                >
+                  {SEQUENCE_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>{p.label}</option>
+                  ))}
+                  <option value="custom">{wb.seqCustom} ({project.width}×{project.height})</option>
+                </select>
+              </div>
+
+              <div className="seq-dims-row">
+                <label className="seq-dim-field">
+                  <span>{wb.seqWidth}</span>
+                  <input
+                    type="number"
+                    className="inspector-input mono"
+                    min={160}
+                    max={7680}
+                    step={2}
+                    value={project.width}
+                    onChange={(e) => {
+                      const w = Math.max(160, Math.min(7680, Math.round(Number(e.target.value) / 2) * 2 || 1920))
+                      updateSequence({ width: w })
+                    }}
+                  />
+                </label>
+                <span className="mono" style={{ opacity: 0.5, fontSize: 11 }}>×</span>
+                <label className="seq-dim-field">
+                  <span>{wb.seqHeight}</span>
+                  <input
+                    type="number"
+                    className="inspector-input mono"
+                    min={160}
+                    max={7680}
+                    step={2}
+                    value={project.height}
+                    onChange={(e) => {
+                      const h = Math.max(160, Math.min(7680, Math.round(Number(e.target.value) / 2) * 2 || 1080))
+                      updateSequence({ height: h })
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
+                <span style={{ color: 'var(--text-dim)' }}>{wb.seqFps}</span>
+                <select
+                  className="search-box"
+                  style={{ margin: 0, height: 24, fontSize: 11 }}
+                  value={project.fps}
+                  onChange={(e) => updateSequence({ fps: Number(e.target.value) || 30 })}
+                >
+                  {FPS_OPTIONS.map((f) => (
+                    <option key={f} value={f}>{f} fps</option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="inspector-check" style={{ marginTop: 4, marginBottom: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(project.hdr)}
+                  onChange={(e) => updateSequence({ hdr: e.target.checked })}
+                />
+                <span>{wb.seqHdr}</span>
+              </label>
+
+              <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
+                {ex.inspClips}: {project.clips.length}
+                {(project.inPoint !== undefined || project.outPoint !== undefined) && (
+                  <span style={{ color: 'var(--accent)', marginLeft: 8 }}>
+                    {ex.inspRange}: {(project.inPoint ?? 0).toFixed(2)}s–{(project.outPoint ?? totalDur).toFixed(2)}s
+                  </span>
+                )}
+              </div>
               <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 6 }}>{tr.noClipHint}</div>
             </div>
 
@@ -174,63 +336,71 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
             )}
 
             {selectedClip.kind !== 'text' && selectedClip.kind !== 'audio' && (
-              <>
-                <div>
-                  <div
-                    className="section-label"
-                    style={{ marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+              <CollapsibleSection
+                id="color-grade"
+                title={tr.gradeHeader}
+                language={language}
+                modified={isGradeModified(grade)}
+                onCopySection={() => {
+                  setCopiedGrade(JSON.parse(JSON.stringify(grade)) as ColorGrade)
+                  onToast(wb.toastCopiedGrade)
+                }}
+                onPasteSection={() => {
+                  if (!copiedGrade) return
+                  onUpdateSelectedGrade(JSON.parse(JSON.stringify(copiedGrade)) as ColorGrade, true)
+                  onToast(wb.toastPastedGrade)
+                }}
+                canPasteSection={Boolean(copiedGrade)}
+                onResetSection={() => onUpdateSelectedGrade(defaultColorGrade(), true)}
+                headerRight={
+                  <button
+                    type="button"
+                    className={`tool-btn ${grade.off ? 'active' : ''}`}
+                    style={{
+                      height: 18,
+                      fontSize: 10,
+                      padding: '0 6px',
+                      borderColor: grade.off ? 'var(--accent)' : undefined,
+                      color: grade.off ? 'var(--accent)' : undefined
+                    }}
+                    onClick={() => onUpdateSelectedGrade({ off: !grade.off }, true)}
+                    title={tr.abBypass}
                   >
-                    <span>{tr.gradeHeader}</span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        type="button"
-                        className={`tool-btn ${grade.off ? 'active' : ''}`}
-                        style={{
-                          height: 18,
-                          fontSize: 10,
-                          padding: '0 6px',
-                          borderColor: grade.off ? 'var(--accent)' : undefined,
-                          color: grade.off ? 'var(--accent)' : undefined
-                        }}
-                        onClick={() => onUpdateSelectedGrade({ off: !grade.off }, true)}
-                        title={tr.abBypass}
-                      >
-                        {grade.off ? `${tr.abBypass} ${ex.inspStateOff}` : tr.abBypass}
-                      </button>
-                      <button
-                        type="button"
-                        className="tool-btn"
-                        style={{ height: 18, fontSize: 10, padding: '0 6px' }}
-                        onClick={() => onUpdateSelectedGrade(defaultColorGrade(), true)}
-                        title={tr.reset}
-                      >
-                        {tr.reset}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="wheels-row">
-                    <ColorWheel
-                      label={tr.shadows}
-                      value={grade.shadows}
-                      onChange={(pt) => onUpdateSelectedGrade({ shadows: pt })}
-                      onCommit={onCommit}
-                    />
-                    <ColorWheel
-                      label={tr.midtones}
-                      value={grade.midtones}
-                      onChange={(pt) => onUpdateSelectedGrade({ midtones: pt })}
-                      onCommit={onCommit}
-                    />
-                    <ColorWheel
-                      label={tr.highlights}
-                      value={grade.highlights}
-                      onChange={(pt) => onUpdateSelectedGrade({ highlights: pt })}
-                      onCommit={onCommit}
-                    />
-                  </div>
+                    {grade.off ? `${tr.abBypass} ${ex.inspStateOff}` : tr.abBypass}
+                  </button>
+                }
+              >
+                <div className="wheels-row">
+                  <ColorWheel
+                    label={tr.shadows}
+                    value={grade.shadows}
+                    level={grade.shadowsLevel}
+                    levelTitle={`${tr.shadows} ${wb.wheelLevel}`}
+                    onChange={(pt) => onUpdateSelectedGrade({ shadows: pt })}
+                    onLevelChange={(v) => onUpdateSelectedGrade({ shadowsLevel: v })}
+                    onCommit={onCommit}
+                  />
+                  <ColorWheel
+                    label={tr.midtones}
+                    value={grade.midtones}
+                    level={grade.midtonesLevel}
+                    levelTitle={`${tr.midtones} ${wb.wheelLevel}`}
+                    onChange={(pt) => onUpdateSelectedGrade({ midtones: pt })}
+                    onLevelChange={(v) => onUpdateSelectedGrade({ midtonesLevel: v })}
+                    onCommit={onCommit}
+                  />
+                  <ColorWheel
+                    label={tr.highlights}
+                    value={grade.highlights}
+                    level={grade.highlightsLevel}
+                    levelTitle={`${tr.highlights} ${wb.wheelLevel}`}
+                    onChange={(pt) => onUpdateSelectedGrade({ highlights: pt })}
+                    onLevelChange={(v) => onUpdateSelectedGrade({ highlightsLevel: v })}
+                    onCommit={onCommit}
+                  />
                 </div>
 
-                <div>
+                <div style={{ marginTop: 8 }}>
                   <div className="param-row">
                     <span style={{ color: 'var(--text-dim)' }}>{tr.exposure}</span>
                     <input
@@ -242,9 +412,16 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                       onChange={(e) => onUpdateSelectedGrade({ exposure: Number(e.target.value) })}
                       onMouseUp={onCommit}
                     />
-                    <span className="param-val mono">
-                      {grade.exposure >= 0 ? `+${grade.exposure.toFixed(2)}` : grade.exposure.toFixed(2)}
-                    </span>
+                    <ParamValueInput
+                      value={grade.exposure}
+                      min={-2}
+                      max={2}
+                      step={0.05}
+                      display={grade.exposure >= 0 ? `+${grade.exposure.toFixed(2)}` : grade.exposure.toFixed(2)}
+                      language={language}
+                      onChange={(v) => onUpdateSelectedGrade({ exposure: v })}
+                      onCommit={onCommit}
+                    />
                   </div>
                   <div className="param-row">
                     <span style={{ color: 'var(--text-dim)' }}>{tr.contrast}</span>
@@ -257,7 +434,16 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                       onChange={(e) => onUpdateSelectedGrade({ contrast: Number(e.target.value) })}
                       onMouseUp={onCommit}
                     />
-                    <span className="param-val mono">{grade.contrast}</span>
+                    <ParamValueInput
+                      value={grade.contrast}
+                      min={-50}
+                      max={50}
+                      step={1}
+                      display={`${Math.round(grade.contrast)}`}
+                      language={language}
+                      onChange={(v) => onUpdateSelectedGrade({ contrast: Math.round(v) })}
+                      onCommit={onCommit}
+                    />
                   </div>
                   <div className="param-row">
                     <span style={{ color: 'var(--text-dim)' }}>{tr.saturate}</span>
@@ -270,7 +456,16 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                       onChange={(e) => onUpdateSelectedGrade({ saturation: Number(e.target.value) })}
                       onMouseUp={onCommit}
                     />
-                    <span className="param-val mono">{grade.saturation}</span>
+                    <ParamValueInput
+                      value={grade.saturation}
+                      min={-100}
+                      max={100}
+                      step={1}
+                      display={`${Math.round(grade.saturation)}`}
+                      language={language}
+                      onChange={(v) => onUpdateSelectedGrade({ saturation: Math.round(v) })}
+                      onCommit={onCommit}
+                    />
                   </div>
                   <div className="param-row">
                     <span style={{ color: 'var(--text-dim)' }}>{tr.temp}</span>
@@ -283,7 +478,16 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                       onChange={(e) => onUpdateSelectedGrade({ temperature: Number(e.target.value) })}
                       onMouseUp={onCommit}
                     />
-                    <span className="param-val mono">{grade.temperature}</span>
+                    <ParamValueInput
+                      value={grade.temperature}
+                      min={-50}
+                      max={50}
+                      step={1}
+                      display={`${Math.round(grade.temperature)}`}
+                      language={language}
+                      onChange={(v) => onUpdateSelectedGrade({ temperature: Math.round(v) })}
+                      onCommit={onCommit}
+                    />
                   </div>
                   <div className="param-row">
                     <span style={{ color: 'var(--text-dim)' }}>{tr.tint}</span>
@@ -296,14 +500,149 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                       onChange={(e) => onUpdateSelectedGrade({ tint: Number(e.target.value) })}
                       onMouseUp={onCommit}
                     />
-                    <span className="param-val mono">{grade.tint}</span>
+                    <ParamValueInput
+                      value={grade.tint}
+                      min={-50}
+                      max={50}
+                      step={1}
+                      display={`${Math.round(grade.tint)}`}
+                      language={language}
+                      onChange={(v) => onUpdateSelectedGrade({ tint: Math.round(v) })}
+                      onCommit={onCommit}
+                    />
                   </div>
                 </div>
-              </>
+              </CollapsibleSection>
             )}
 
-            <div>
-              <div className="section-label" style={{ marginBottom: 8 }}>{tr.fadeAndTransition}</div>
+            {/* Dedicated Transitions (In / Out) section */}
+            {selectedClip.kind !== 'audio' && (
+              <CollapsibleSection
+                id="transitions"
+                title={wb.secTransitions}
+                language={language}
+                modified={Boolean(selectedClip.transitionIn || nextAdjacentClip?.transitionIn)}
+                onResetSection={() => {
+                  updateTransition(selectedClip.id, 'none')
+                  if (nextAdjacentClip) updateTransition(nextAdjacentClip.id, 'none')
+                }}
+              >
+                <div className="param-row" style={{ gridTemplateColumns: '52px 1fr' }}>
+                  <span style={{ color: 'var(--text-dim)' }}>{wb.lblTransIn}</span>
+                  <select
+                    className="search-box"
+                    style={{ margin: 0, height: 22, fontSize: 11 }}
+                    value={selectedClip.transitionIn?.kind ?? 'none'}
+                    onChange={(e) => updateTransition(selectedClip.id, e.target.value as Transition['kind'] | 'none')}
+                  >
+                    <option value="none">{wb.transNone}</option>
+                    <option value="dissolve">{wb.transDissolve}</option>
+                    <option value="dipToBlack">{wb.transDipBlack}</option>
+                    <option value="wipe">{wb.transWipe}</option>
+                  </select>
+                </div>
+                {selectedClip.transitionIn && (
+                  <div className="param-row">
+                    <span style={{ color: 'var(--text-dim)' }}>{wb.lblDuration}</span>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={Math.max(0.2, Math.min(3.0, selectedClip.duration * 0.45))}
+                      step={0.05}
+                      value={selectedClip.transitionIn.duration}
+                      onChange={(e) =>
+                        onUpdateSelectedClipLive({
+                          transitionIn: { ...selectedClip.transitionIn!, duration: Number(e.target.value) }
+                        })
+                      }
+                      onMouseUp={onCommit}
+                    />
+                    <ParamValueInput
+                      value={selectedClip.transitionIn.duration}
+                      min={0.1}
+                      max={Math.max(0.2, Math.min(3.0, selectedClip.duration * 0.45))}
+                      step={0.05}
+                      display={`${selectedClip.transitionIn.duration.toFixed(2)}s`}
+                      language={language}
+                      onChange={(v) =>
+                        onUpdateSelectedClip({ transitionIn: { ...selectedClip.transitionIn!, duration: v } })
+                      }
+                    />
+                  </div>
+                )}
+
+                {nextAdjacentClip && (
+                  <>
+                    <div className="param-row" style={{ gridTemplateColumns: '52px 1fr', marginTop: 4 }}>
+                      <span style={{ color: 'var(--text-dim)' }}>{wb.lblTransOut}</span>
+                      <select
+                        className="search-box"
+                        style={{ margin: 0, height: 22, fontSize: 11 }}
+                        value={nextAdjacentClip.transitionIn?.kind ?? 'none'}
+                        onChange={(e) =>
+                          updateTransition(nextAdjacentClip.id, e.target.value as Transition['kind'] | 'none')
+                        }
+                      >
+                        <option value="none">{wb.transNone}</option>
+                        <option value="dissolve">{wb.transDissolve}</option>
+                        <option value="dipToBlack">{wb.transDipBlack}</option>
+                        <option value="wipe">{wb.transWipe}</option>
+                      </select>
+                    </div>
+                    {nextAdjacentClip.transitionIn && (
+                      <div className="param-row">
+                        <span style={{ color: 'var(--text-dim)' }}>{wb.lblDuration}</span>
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={Math.max(0.2, Math.min(3.0, nextAdjacentClip.duration * 0.45))}
+                          step={0.05}
+                          value={nextAdjacentClip.transitionIn.duration}
+                          onChange={(e) => {
+                            const dur = Number(e.target.value)
+                            onLiveProject((prev) => ({
+                              ...prev,
+                              clips: prev.clips.map((c) =>
+                                c.id === nextAdjacentClip.id && c.transitionIn
+                                  ? { ...c, transitionIn: { ...c.transitionIn, duration: dur } }
+                                  : c
+                              )
+                            }))
+                          }}
+                          onMouseUp={onCommit}
+                        />
+                        <ParamValueInput
+                          value={nextAdjacentClip.transitionIn.duration}
+                          min={0.1}
+                          max={Math.max(0.2, Math.min(3.0, nextAdjacentClip.duration * 0.45))}
+                          step={0.05}
+                          display={`${nextAdjacentClip.transitionIn.duration.toFixed(2)}s`}
+                          language={language}
+                          onChange={(v) => updateTransition(nextAdjacentClip.id, nextAdjacentClip.transitionIn!.kind, v)}
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+              </CollapsibleSection>
+            )}
+
+            {/* Fade In / Fade Out with 4 curve modes + Volume */}
+            <CollapsibleSection
+              id="fade-audio"
+              title={tr.fadeAndTransition}
+              language={language}
+              modified={selectedClip.fadeIn > 0 || selectedClip.fadeOut > 0 || selectedClip.gainDB !== 0}
+              onResetSection={() =>
+                onUpdateSelectedClip({
+                  fadeIn: 0,
+                  fadeOut: 0,
+                  fadeInCurve: 'linear',
+                  fadeOutCurve: 'linear',
+                  gainDB: 0
+                })
+              }
+            >
               <div className="param-row">
                 <span style={{ color: 'var(--text-dim)' }}>{tr.fadeIn}</span>
                 <input
@@ -312,10 +651,36 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                   max={Math.min(5, selectedClip.duration)}
                   step={0.05}
                   value={selectedClip.fadeIn}
-                  onChange={(e) => onUpdateSelectedClip({ fadeIn: Number(e.target.value) })}
+                  onChange={(e) => onUpdateSelectedClipLive({ fadeIn: Number(e.target.value) })}
+                  onMouseUp={onCommit}
                 />
-                <span className="param-val mono">{selectedClip.fadeIn.toFixed(2)}s</span>
+                <ParamValueInput
+                  value={selectedClip.fadeIn}
+                  min={0}
+                  max={Math.min(5, selectedClip.duration)}
+                  step={0.05}
+                  display={`${selectedClip.fadeIn.toFixed(2)}s`}
+                  language={language}
+                  onChange={(v) => onUpdateSelectedClip({ fadeIn: v })}
+                />
               </div>
+              {selectedClip.fadeIn > 0 && (
+                <div className="curve-pill-row">
+                  <span className="curve-pill-label">{wb.lblFadeCurve}</span>
+                  {fadeCurves.map((fc) => (
+                    <button
+                      key={fc.id}
+                      type="button"
+                      className={`tool-btn ${(selectedClip.fadeInCurve ?? 'linear') === fc.id ? 'active' : ''}`}
+                      style={{ flex: 1, height: 18, fontSize: 9.5, padding: '0 3px', justifyContent: 'center' }}
+                      onClick={() => onUpdateSelectedClip({ fadeInCurve: fc.id })}
+                    >
+                      {fc.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div className="param-row">
                 <span style={{ color: 'var(--text-dim)' }}>{tr.fadeOut}</span>
                 <input
@@ -324,10 +689,36 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                   max={Math.min(5, selectedClip.duration)}
                   step={0.05}
                   value={selectedClip.fadeOut}
-                  onChange={(e) => onUpdateSelectedClip({ fadeOut: Number(e.target.value) })}
+                  onChange={(e) => onUpdateSelectedClipLive({ fadeOut: Number(e.target.value) })}
+                  onMouseUp={onCommit}
                 />
-                <span className="param-val mono">{selectedClip.fadeOut.toFixed(2)}s</span>
+                <ParamValueInput
+                  value={selectedClip.fadeOut}
+                  min={0}
+                  max={Math.min(5, selectedClip.duration)}
+                  step={0.05}
+                  display={`${selectedClip.fadeOut.toFixed(2)}s`}
+                  language={language}
+                  onChange={(v) => onUpdateSelectedClip({ fadeOut: v })}
+                />
               </div>
+              {selectedClip.fadeOut > 0 && (
+                <div className="curve-pill-row">
+                  <span className="curve-pill-label">{wb.lblFadeCurve}</span>
+                  {fadeCurves.map((fc) => (
+                    <button
+                      key={fc.id}
+                      type="button"
+                      className={`tool-btn ${(selectedClip.fadeOutCurve ?? 'linear') === fc.id ? 'active' : ''}`}
+                      style={{ flex: 1, height: 18, fontSize: 9.5, padding: '0 3px', justifyContent: 'center' }}
+                      onClick={() => onUpdateSelectedClip({ fadeOutCurve: fc.id })}
+                    >
+                      {fc.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {(selectedClip.kind === 'video' || selectedClip.kind === 'audio') && (
                 <div className="param-row">
                   <span style={{ color: 'var(--text-dim)' }}>{tr.volume}</span>
@@ -337,12 +728,21 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                     max={12}
                     step={0.5}
                     value={selectedClip.gainDB}
-                    onChange={(e) => onUpdateSelectedClip({ gainDB: Number(e.target.value) })}
+                    onChange={(e) => onUpdateSelectedClipLive({ gainDB: Number(e.target.value) })}
+                    onMouseUp={onCommit}
                   />
-                  <span className="param-val mono">{selectedClip.gainDB.toFixed(1)}dB</span>
+                  <ParamValueInput
+                    value={selectedClip.gainDB}
+                    min={-60}
+                    max={12}
+                    step={0.5}
+                    display={`${selectedClip.gainDB.toFixed(1)}dB`}
+                    language={language}
+                    onChange={(v) => onUpdateSelectedClip({ gainDB: v })}
+                  />
                 </div>
               )}
-            </div>
+            </CollapsibleSection>
 
             <InspectorEffects
               clip={selectedClip}

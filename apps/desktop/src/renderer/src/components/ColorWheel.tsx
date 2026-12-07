@@ -4,13 +4,24 @@ import type { WheelPoint } from '../types/project'
 interface ColorWheelProps {
   label: string
   value: WheelPoint
+  level?: number
+  levelTitle?: string
   onChange: (pt: WheelPoint) => void
+  onLevelChange?: (next: number) => void
   onCommit?: () => void
 }
 
 const RADIUS = 35
 
-export const ColorWheel: React.FC<ColorWheelProps> = ({ label, value, onChange, onCommit }) => {
+export const ColorWheel: React.FC<ColorWheelProps> = ({
+  label,
+  value,
+  level,
+  levelTitle,
+  onChange,
+  onLevelChange,
+  onCommit
+}) => {
   const wheelRef = useRef<HTMLDivElement>(null)
 
   const updateFromEvent = (clientX: number, clientY: number): void => {
@@ -68,6 +79,30 @@ export const ColorWheel: React.FC<ColorWheelProps> = ({ label, value, onChange, 
         />
       </div>
       <span style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>{label}</span>
+      {onLevelChange && (
+        <div
+          className="wheel-level-wrap"
+          title={`${levelTitle || label}: ${((level ?? 0) * 100).toFixed(0)}% (double-click to reset)`}
+          onDoubleClick={() => {
+            onLevelChange(0)
+            onCommit?.()
+          }}
+        >
+          <input
+            type="range"
+            className="wheel-level-slider"
+            min={-1}
+            max={1}
+            step={0.02}
+            value={level ?? 0}
+            onChange={(e) => onLevelChange(Number(e.target.value))}
+            onMouseUp={() => onCommit?.()}
+          />
+          <span className="wheel-level-val mono">
+            {(level ?? 0) >= 0 ? `+${Math.round((level ?? 0) * 100)}` : Math.round((level ?? 0) * 100)}
+          </span>
+        </div>
+      )}
     </div>
   )
 }
