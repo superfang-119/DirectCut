@@ -32,6 +32,12 @@ struct LayerUniforms {
     mask_feather : f32,  // normalized fraction of height
     mask_shadow : f32,   // 0..100
     flags : u32,         // bit0 = clear_base (skip base_tex load), bit1 = lut_bypass (skip 3D LUT sample)
+
+    // Mask rotation (clockwise degrees -> cos/sin) & invert flag (keepOutside)
+    mask_rot_cos : f32,
+    mask_rot_sin : f32,
+    mask_keep_outside : u32, // 0 = keep inside, 1 = keep outside
+    _pad0 : u32,
 };
 
 @group(0) @binding(0) var base_tex : texture_2d<f32>;
@@ -46,15 +52,23 @@ fn sd_rounded_box(p : vec2<f32>, half_size : vec2<f32>, radius : f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-fn eval_mask_alpha(suv : vec2<f32>, aspect : f32) -> f32 {
+fn eval_mask_dist(suv : vec2<f32>, aspect : f32) -> f32 {
     let half_w = max(0.01, u.mask_w * 0.5) * aspect;
     let half_h = max(0.01, u.mask_h * 0.5);
-    let p = vec2<f32>((suv.x - u.mask_x) * aspect, suv.y - u.mask_y);
+    let dx = (suv.x - u.mask_x) * aspect;
+    let dy = suv.y - u.mask_y;
+    let p = vec2<f32>(dx * u.mask_rot_cos + dy * u.mask_rot_sin,
+                      -dx * u.mask_rot_sin + dy * u.mask_rot_cos);
     let max_r = min(half_w, half_h);
     let rad = max_r * clamp(u.mask_corners / 100.0, 0.0, 1.0);
-    let dist = sd_rounded_box(p, vec2<f32>(half_w, half_h), rad);
+    return sd_rounded_box(p, vec2<f32>(half_w, half_h), rad);
+}
+
+fn eval_mask_alpha(suv : vec2<f32>, aspect : f32) -> f32 {
+    let dist = eval_mask_dist(suv, aspect);
     let feather = max(0.001, u.mask_feather);
-    return 1.0 - smoothstep(-feather, 0.001, dist);
+    let inside_a = 1.0 - smoothstep(-feather, 0.001, dist);
+    return select(inside_a, 1.0 - inside_a, u.mask_keep_outside != 0u);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -83,14 +97,10 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let src_uv = vec2<f32>(centered.x / max(u.scale_x, 1e-5), centered.y / max(u.scale_y, 1e-5)) + vec2<f32>(0.5);
 
     // Optional soft drop shadow under masked clip
-    if (u.mask_on == 1u && u.mask_shadow > 0.5) {
+    if (u.mask_on == 1u && u.mask_keep_outside == 0u && u.mask_shadow > 0.5) {
         let sh_uv = src_uv - vec2<f32>(0.0, 0.012);
         if (sh_uv.x >= -0.05 && sh_uv.x <= 1.05 && sh_uv.y >= -0.05 && sh_uv.y <= 1.05) {
-            let half_w = max(0.01, u.mask_w * 0.5) * aspect;
-            let half_h = max(0.01, u.mask_h * 0.5);
-            let p = vec2<f32>((sh_uv.x - u.mask_x) * aspect, sh_uv.y - u.mask_y);
-            let rad = min(half_w, half_h) * clamp(u.mask_corners / 100.0, 0.0, 1.0);
-            let dist = sd_rounded_box(p, vec2<f32>(half_w, half_h), rad);
+            let dist = eval_mask_dist(sh_uv, aspect);
             let blur = 0.02 + (u.mask_shadow / 100.0) * 0.04;
             let sh_a = (1.0 - smoothstep(-blur * 0.3, blur, dist)) * clamp(u.mask_shadow / 100.0 * 0.65, 0.0, 0.75) * u.opacity;
             out_px = vec4<f32>(out_px.rgb * (1.0 - sh_a), out_px.a);

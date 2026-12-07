@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -345,8 +346,14 @@ struct SpeedRamp {
     bool operator==(const SpeedRamp&) const = default;
 };
 
+inline std::string normalize_move_mode(const std::string& m) {
+    if (m == "out") return "out";
+    if (m == "inOut" || m == "in_out") return "inOut";
+    return "in";
+}
+
 struct ZoomMove {
-    std::string mode = "in"; // "in", "out", "in_out"
+    std::string mode = "in"; // "in", "out", "inOut" (also reads legacy "in_out")
     std::optional<double> from;
     double p1 = 0.0;
     double p2 = 0.5;
@@ -357,7 +364,7 @@ struct ZoomMove {
 };
 
 struct AxisMove {
-    std::string mode = "in"; // "in", "out", "in_out"
+    std::string mode = "in"; // "in", "out", "inOut" (also reads legacy "in_out")
     double from = 0.0;
     double p1 = 0.0;
     double p2 = 0.5;
@@ -393,6 +400,8 @@ struct ClipMask {
     double feather = 0.0;
     double corners = 0.0;
     double shadow = 0.0;
+    double rotation = 0.0;      // degrees clockwise (matching Editroom ClipMask.rotation)
+    bool keep_outside = false;  // invert mask (matching Editroom ClipMask.keepOutside)
     bool operator==(const ClipMask&) const = default;
 };
 
@@ -416,10 +425,24 @@ struct LevelsAdjust {
     bool on = true;
     double black = 0.0;
     double white = 255.0;
-    double midtones = 0.5; // normalized [0,1] between black and white
-    double mid_point() const { return black + (white - black) * midtones; }
+    /// Photoshop midtones gamma (0.01..9.99, default 1.0; >1 brightens, <1 darkens; matches Editroom LevelsAdjust).
+    double midtones = 1.0;
+
+    double gamma() const { return std::clamp(midtones, 0.01, 9.99); }
+    bool is_neutral() const {
+        return black <= 0.01 && white >= 254.99 && std::abs(gamma() - 1.0) < 0.005;
+    }
+    double mid_point() const { return black + (white - black) * std::pow(0.5, gamma()); }
     void set_mid_point(double v) {
-        if (white > black) midtones = std::clamp((v - black) / (white - black), 0.05, 0.95);
+        if (white <= black) return;
+        const double gap = std::min(2.0, (white - black) * 0.25);
+        const double clamped = std::clamp(v, black + gap, white - gap);
+        if (std::abs(clamped - (black + white) * 0.5) <= 0.5) {
+            midtones = 1.0;
+            return;
+        }
+        const double u = (clamped - black) / std::max(white - black, 1e-6);
+        midtones = std::clamp(std::log(u) / std::log(0.5), 0.01, 9.99);
     }
     bool operator==(const LevelsAdjust&) const = default;
 };
@@ -469,6 +492,38 @@ struct ChromaKey {
     bool operator==(const ChromaKey&) const = default;
 };
 
+/// Source color encoding detected from footage metadata (matching Editroom SourceColor.swift).
+enum class SourceColorSpace {
+    Standard,   // Rec.709 / sRGB
+    HLG,        // BT.2100 HLG (iPhone HDR / Dolby Vision 8.4)
+    PQ,         // SMPTE ST.2084 HDR10
+    AppleLog,   // iPhone 15/16 Pro Apple Log (Rec.2020 primaries)
+    AppleLog2   // iPhone 17 Pro Apple Log 2 (Apple Wide Gamut primaries)
+};
+
+inline std::string source_color_to_string(SourceColorSpace cs) {
+    switch (cs) {
+        case SourceColorSpace::HLG:       return "hlg";
+        case SourceColorSpace::PQ:        return "pq";
+        case SourceColorSpace::AppleLog:  return "appleLog";
+        case SourceColorSpace::AppleLog2: return "appleLog2";
+        case SourceColorSpace::Standard:
+        default:                          return "standard";
+    }
+}
+
+inline SourceColorSpace parse_source_color(const std::string& s) {
+    std::string low = s;
+    for (char& ch : low) {
+        if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (low == "hlg" || low == "bt2100_hlg" || low == "arib-std-b67") return SourceColorSpace::HLG;
+    if (low == "pq" || low == "hdr10" || low == "smpte2084") return SourceColorSpace::PQ;
+    if (low == "applelog2" || low == "apple_log2" || low == "apple-log2" || low == "apple_log_2") return SourceColorSpace::AppleLog2;
+    if (low == "applelog" || low == "apple_log" || low == "apple-log") return SourceColorSpace::AppleLog;
+    return SourceColorSpace::Standard;
+}
+
 enum class MediaKind { Video, Audio, Image };
 
 struct MediaAsset {
@@ -483,10 +538,18 @@ struct MediaAsset {
     int height = 0;
     double fps = 30.0;
     bool has_audio = false;
+    SourceColorSpace source_color = SourceColorSpace::Standard;
     std::optional<std::string> bookmark_base64; // Passthrough preservation for macOS .room files
     nlohmann::json extra_fields = nlohmann::json::object();
 
     bool operator==(const MediaAsset&) const = default;
+};
+
+struct AssetCaptionFix {
+    double start = 0.0;
+    std::string text;
+    std::optional<bool> merged;
+    bool operator==(const AssetCaptionFix&) const = default;
 };
 
 struct Marker {
@@ -612,6 +675,8 @@ struct Project {
     std::optional<std::vector<MediaFolder>> folders;
     std::optional<std::vector<std::string>> hidden_media;
     std::optional<std::map<std::string, std::string>> caption_fixes;
+    /// Original Editroom per-asset word-level caption fixes (`[AssetUUID: [CaptionFix]]`) preserved losslessly.
+    std::optional<std::map<std::string, std::vector<AssetCaptionFix>>> asset_caption_fixes;
     std::optional<std::vector<MagicHistoryEntry>> magic_history;
     nlohmann::json extra_fields = nlohmann::json::object();
 

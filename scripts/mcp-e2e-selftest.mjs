@@ -1027,6 +1027,228 @@ async function runSuite(endpoint) {
       `cases=${casesArr.length} clips=${case2Clips} markers=${case2Markers} png=${case2Png.length}B luma=${Number(case2Hist?.mean_luma ?? 0).toFixed(3)} undo=${case2Clips}->${clipsAfterUndoCase}`
     )
 
+    // 11h. Wave A P0-4: macOS Editroom .room dual-schema compatibility + rotated/inverted ClipMask GPU render + Faded look
+    const macosRoomPath = join(outDir, 'macos_compat_wavea.room')
+    const macosRoundtripPath = join(outDir, 'macos_compat_wavea_roundtrip.room')
+    const macosRoomDoc = {
+      version: 1,
+      project: {
+        width: 1280,
+        height: 720,
+        fps: 29.97,
+        settingsLocked: false,
+        videoTracks: [
+          { id: 'V1-MAC', kind: 'video', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 },
+          { id: 'V2-MAC', kind: 'video', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 }
+        ],
+        audioTracks: [
+          { id: 'A1-MAC', kind: 'audio', hidden: false, muted: false, gainDB: 0, solo: false, locked: false, duckDB: -12 }
+        ],
+        assets: [
+          {
+            id: 'ASSET-MACOS-1',
+            path: coffeePath.replace(/\\/g, '/'),
+            name: '04_sunlit_coffee_desk_16x9.jpg',
+            kind: 'image',
+            duration: 5.0,
+            width: 1920,
+            height: 1080,
+            fps: 0,
+            hasAudio: false
+          }
+        ],
+        clips: [
+          {
+            id: 'CLIP-MAC-BG',
+            trackID: 'V1-MAC',
+            kind: 'solid',
+            start: 0.0,
+            duration: 3.0,
+            sourceStart: 0.0,
+            speed: 1.0,
+            fadeIn: 0.0,
+            fadeOut: 0.0,
+            gainDB: 0.0,
+            color: { r: 0.12, g: 0.36, b: 0.78, a: 1.0 },
+            text: { string: '', fontName: 'Helvetica', bold: true, size: 64, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 }
+          },
+          {
+            id: 'CLIP-MAC-FG',
+            trackID: 'V2-MAC',
+            kind: 'image',
+            assetID: 'ASSET-MACOS-1',
+            start: 0.0,
+            duration: 3.0,
+            sourceStart: 0.0,
+            speed: 1.0,
+            fadeIn: 0.0,
+            fadeOut: 0.0,
+            gainDB: 0.0,
+            color: { r: 0, g: 0, b: 0, a: 1 },
+            text: { string: '', fontName: 'Helvetica', bold: true, size: 64, color: { r: 1, g: 1, b: 1, a: 1 }, x: 0.5, y: 0.5 },
+            levels: { on: true, black: 0, midtones: 1.0, white: 255 },
+            mask: {
+              on: true,
+              x: 0.5,
+              y: 0.5,
+              width: 0.52,
+              height: 0.52,
+              rotation: 22,
+              feather: 4,
+              corners: 18,
+              shadow: 0,
+              keepOutside: true
+            },
+            transform: {
+              scale: 1.15,
+              x: 0.0,
+              y: 0.0,
+              zoom: { mode: 'inOut', from: 1.0, p1: 0.0, p2: 0.4, p3: 0.6, p4: 1.0, smooth: true }
+            }
+          }
+        ],
+        captionFixes: {
+          'ASSET-MACOS-1': [{ start: 0.5, text: 'OpenEditroom', merged: false }]
+        },
+        magicHistory: [
+          { text: 'add cinematic look', tab: 'edit', date: 789436800 }
+        ]
+      }
+    }
+    writeFileSync(macosRoomPath, JSON.stringify(macosRoomDoc, null, 2), 'utf8')
+    const openMac = await callTool('open_project', { path: macosRoomPath })
+    const macSave = await callTool('save_project', { path: macosRoundtripPath })
+    const macRoundtripObj = existsSync(macosRoundtripPath) ? JSON.parse(readFileSync(macosRoundtripPath, 'utf8')) : null
+    const macFgClipSaved = (macRoundtripObj?.project?.clips || []).find((c) => c.id === 'CLIP-MAC-FG')
+    const macHistSaved = macRoundtripObj?.project?.magicHistory || []
+    const macFixesSaved = macRoundtripObj?.project?.captionFixes || {}
+
+    const maskOutFrame = await callTool('get_frame', { time: 0.5 })
+    const maskOutPng = maskOutFrame.image?.data ? Buffer.from(maskOutFrame.image.data, 'base64') : Buffer.alloc(0)
+    const maskOutHist = (await callTool('get_histogram', { time: 0.5 })).parsed
+
+    const toggleMaskIn = await callTool('set_effects', {
+      clip_id: 'CLIP-MAC-FG',
+      mask: {
+        on: true,
+        x: 0.5,
+        y: 0.5,
+        width: 0.52,
+        height: 0.52,
+        rotation: 22,
+        feather: 4,
+        corners: 18,
+        keep_outside: false
+      }
+    })
+    const maskInFrame = await callTool('get_frame', { time: 0.5 })
+    const maskInPng = maskInFrame.image?.data ? Buffer.from(maskInFrame.image.data, 'base64') : Buffer.alloc(0)
+    const tfInOutRes = await callTool('set_transform', { clip_id: 'CLIP-MAC-FG', scale: 1.2, zoom: 'inOut' })
+    const fadedGradeRes = await callTool('set_grade', { clip_ids: ['CLIP-MAC-FG'], look: 'Faded', look_intensity: 0.8 })
+
+    if (SAVE_FRAMES_DIR) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      if (maskOutPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'wavea_mask_rot22_keep_outside.png'), maskOutPng)
+      if (maskInPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'wavea_mask_rot22_keep_inside.png'), maskInPng)
+    }
+
+    assertCheck(
+      'WAVEA.macos_room_dual_schema_and_mask_render',
+      !openMac.isError &&
+        !macSave.isError &&
+        Math.abs(Number(macFgClipSaved?.levels?.midtones ?? -1) - 1.0) < 1e-4 &&
+        Number(macFgClipSaved?.mask?.rotation ?? -1) === 22 &&
+        macFgClipSaved?.mask?.keepOutside === true &&
+        macFgClipSaved?.transform?.zoom?.mode === 'inOut' &&
+        Array.isArray(macFixesSaved['ASSET-MACOS-1']) &&
+        macFixesSaved['ASSET-MACOS-1'].length === 1 &&
+        macHistSaved.some((h) => h.prompt === 'add cinematic look' || h.text === 'add cinematic look') &&
+        !maskOutFrame.isError &&
+        !toggleMaskIn.isError &&
+        !maskInFrame.isError &&
+        maskOutPng.length > 5000 &&
+        maskInPng.length > 5000 &&
+        Buffer.compare(maskOutPng, maskInPng) !== 0 &&
+        Number(maskOutHist?.mean_luma ?? 0) > 0.15 &&
+        !tfInOutRes.isError &&
+        !fadedGradeRes.isError,
+      `outPng=${maskOutPng.length}B inPng=${maskInPng.length}B luma=${Number(maskOutHist?.mean_luma ?? 0).toFixed(3)} mid=${macFgClipSaved?.levels?.midtones}`
+    )
+
+    // 11i. Wave A P0-7: Non-blocking MCP export(wait:false, quality:"web") + export_status polling & cancel
+    const asyncWebFile = join(outDir, 'wavea_async_web_360p.mp4')
+    const asyncExp = await callTool('export', {
+      format: 'video',
+      height: 360,
+      quality: 'web',
+      wait: false,
+      output_path: asyncWebFile
+    })
+    const asyncJobId = asyncExp.parsed?.job_id || ''
+    let polledStatus = asyncExp.parsed?.status || ''
+    let polledProgress = Number(asyncExp.parsed?.progress ?? 0)
+    let polledEncoder = ''
+    for (let i = 0; i < 120 && asyncJobId && polledStatus === 'running'; i++) {
+      await sleep(250)
+      const st = await callTool('export_status', { job_id: asyncJobId })
+      const rec = (st.parsed?.exports || []).find((e) => e.job_id === asyncJobId)
+      if (rec) {
+        polledStatus = rec.status
+        polledProgress = Number(rec.progress ?? 0)
+        polledEncoder = rec.encoder || ''
+      }
+    }
+    const asyncWebSize = existsSync(asyncWebFile) ? statSync(asyncWebFile).size : 0
+
+    let cancelStateOk = true
+    let cancelDetail = 'standard'
+    if (FULL_MODE) {
+      const cancelFile = join(outDir, 'wavea_async_cancel_1080p.mp4')
+      const cExp = await callTool('export', {
+        format: 'video',
+        height: 1080,
+        quality: 'high',
+        wait: false,
+        output_path: cancelFile
+      })
+      const cJobId = cExp.parsed?.job_id || ''
+      const cReq = cJobId ? await callTool('export_status', { job_id: cJobId, cancel: true }) : { isError: true }
+      let cFinalStatus = ''
+      let cFinalStage = ''
+      for (let i = 0; i < 80 && cJobId; i++) {
+        await sleep(150)
+        const st = await callTool('export_status', { job_id: cJobId })
+        const rec = (st.parsed?.exports || []).find((e) => e.job_id === cJobId)
+        cFinalStatus = rec?.status || ''
+        cFinalStage = rec?.stage || ''
+        if (
+          (cFinalStatus === 'cancelled' && cFinalStage !== 'Cancelling') ||
+          cFinalStatus === 'done' ||
+          cFinalStatus.startsWith('failed')
+        ) {
+          break
+        }
+      }
+      cancelStateOk =
+        !cExp.isError &&
+        !cReq.isError &&
+        (cFinalStatus === 'cancelled' || cFinalStatus === 'done') &&
+        (cFinalStatus !== 'cancelled' || !existsSync(cancelFile))
+      cancelDetail = `cancel_status=${cFinalStatus}(${cFinalStage}) leftover=${existsSync(cancelFile)}`
+    }
+
+    assertCheck(
+      'WAVEA.mcp_async_export_web_and_status',
+      !asyncExp.isError &&
+        asyncExp.parsed?.status === 'running' &&
+        Boolean(asyncJobId) &&
+        polledStatus === 'done' &&
+        polledProgress >= 0.99 &&
+        asyncWebSize > 5000 &&
+        cancelStateOk,
+      `job=${asyncJobId.slice(0, 8)} status=${polledStatus} enc=${polledEncoder} bytes=${asyncWebSize} ${cancelDetail}`
+    )
+
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })

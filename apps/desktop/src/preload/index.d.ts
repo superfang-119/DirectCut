@@ -52,6 +52,36 @@ export interface ExportResult {
   truePeakDbtp?: number
 }
 
+export type ExportJobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+
+export interface ExportQueueJob {
+  jobId: string
+  filename: string
+  outputPath: string
+  format: 'mp4' | 'mov' | 'wav'
+  codec: string
+  width: number
+  height: number
+  status: ExportJobStatus
+  progress: number
+  stage: string
+  etaSec?: number
+  encoder?: string
+  loudnessLufs?: number
+  truePeakDbtp?: number
+  bytes?: number
+  error?: string
+  createdAt: number
+  finishedAt?: number
+}
+
+export interface RecoverySnapshot {
+  tabId: string
+  title: string
+  content: string
+  updatedAt: number
+}
+
 export interface FcpxmlResult {
   ok: boolean
   error: string
@@ -308,6 +338,7 @@ export interface MagicShowPlan {
   detail?: string
   baseRoomJson: string
   finalRoomJson: string
+  draftToken?: string
   ops: MagicShowOp[]
   ghostClips: MagicGhostClip[]
   source?: 'magic' | 'auto_edit' | 'draft' | 'mcp'
@@ -379,7 +410,14 @@ export interface LoadCaseResult {
   error?: string
 }
 
-export type MagicProviderKind = 'auto' | 'fastpath' | 'ollama' | 'lmstudio' | 'openai'
+export type MagicProviderKind =
+  | 'auto'
+  | 'fastpath'
+  | 'claude-cli'
+  | 'codex-cli'
+  | 'ollama'
+  | 'lmstudio'
+  | 'openai'
 
 export interface MagicConfig {
   provider: MagicProviderKind
@@ -424,8 +462,10 @@ export interface TranscribeMediaResponse {
 export interface DetectedLocalModels {
   ollama: string[]
   lmstudio: string[]
+  claudeCli?: boolean
+  codexCli?: boolean
   recommended?: {
-    provider: 'ollama' | 'lmstudio'
+    provider: 'ollama' | 'lmstudio' | 'claude-cli' | 'codex-cli'
     baseUrl: string
     model: string
   }
@@ -478,6 +518,14 @@ export interface OpenEditroomBridge {
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
   openRoomDialog: () => Promise<{ filePath: string; content: string } | null>
+  readRoomFile?: (filePath: string) => Promise<{ filePath: string; content: string } | null>
+  consumePendingExternalFiles?: () => Promise<string[]>
+  setDirtyState?: (state: { hasDirty: boolean; dirtyTitles: string[] }) => Promise<boolean>
+  respondSaveAllBeforeQuit?: (ok: boolean) => Promise<boolean>
+  saveRecoverySnapshot?: (tabId: string, title: string, roomJson: string) => Promise<{ ok: boolean }>
+  deleteRecoverySnapshot?: (tabId: string) => Promise<{ ok: boolean }>
+  listRecoverySnapshots?: () => Promise<RecoverySnapshot[]>
+  clearAllRecoverySnapshots?: () => Promise<{ ok: boolean }>
   saveRoomDialog: (roomJson: string, suggestedName: string) => Promise<string | null>
   saveRoomSilent: (filePath: string, roomJson: string) => Promise<{ ok: boolean; savedAt?: number; error?: string }>
   exportProject: (
@@ -496,6 +544,26 @@ export interface OpenEditroomBridge {
       upscaleFsr1?: boolean
     }
   ) => Promise<ExportResult>
+  enqueueExport?: (
+    roomJson: string,
+    opts: {
+      format: 'mp4' | 'mov' | 'wav'
+      codec: 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
+      colorSpace?: 'sdr' | 'hlg' | 'pq'
+      width: number
+      height: number
+      rangeOnly: boolean
+      suggestedName: string
+      targetLufs?: number | null
+      reframeX?: number
+      reframeY?: number
+      upscaleFsr1?: boolean
+    }
+  ) => Promise<{ ok: boolean; canceled?: boolean; jobId?: string; outputPath?: string; job?: ExportQueueJob; error?: string }>
+  getExportQueue?: () => Promise<ExportQueueJob[]>
+  cancelExportJob?: (jobId: string) => Promise<boolean>
+  clearFinishedExports?: () => Promise<ExportQueueJob[]>
+  showExportInFolder?: (filePath: string) => Promise<boolean>
   exportFcpxml: (roomJson: string, title: string, suggestedName: string) => Promise<FcpxmlResult>
   openCubeDialog: () => Promise<string | null>
   computeHistogram64: (timeSec: number) => Promise<number[]>
@@ -557,6 +625,9 @@ export interface OpenEditroomBridge {
   onMcpProjectMeta: (cb: (meta: { title: string; filePath: string }) => void) => () => void
   onSwarmEvent: (cb: (ev: SwarmEvent) => void) => () => void
   onMagicStage: (cb: (ev: MagicStageEvent) => void) => () => void
+  onExportQueueUpdated?: (cb: (jobs: ExportQueueJob[]) => void) => () => void
+  onOpenExternalFile?: (cb: (filePath: string) => void) => () => void
+  onRequestSaveAllBeforeQuit?: (cb: () => void) => () => void
 
   getMagicConfig: () => Promise<MagicConfig>
   setMagicConfig: (patch: Partial<MagicConfig>) => Promise<MagicConfig>
@@ -570,7 +641,7 @@ export interface OpenEditroomBridge {
     previewInDraft?: boolean
   }) => Promise<MagicRunResult>
   abortMagic: () => Promise<{ ok: boolean; aborted: boolean }>
-  commitMagicDraft: (token: string) => Promise<{ ok: boolean; roomJson?: string; showPlan?: MagicShowPlan }>
+  commitMagicDraft: (token: string, skipShow?: boolean) => Promise<{ ok: boolean; roomJson?: string; showPlan?: MagicShowPlan }>
   discardMagicDraft: (token: string) => Promise<boolean>
   listCaseLibrary: () => Promise<CaseLibraryItem[]>
   loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated') => Promise<LoadCaseResult>

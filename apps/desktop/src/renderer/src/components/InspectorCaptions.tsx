@@ -43,7 +43,9 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
 
   const captions: CaptionTrack | undefined = project.captions
   const overrides: CaptionOverride[] = captions?.overrides ?? []
-  const fixesEntries = Object.entries(project.captionFixes ?? {})
+  const fixesEntries = Object.entries(project.captionFixes ?? {}).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string'
+  )
 
   const ensureEnabled = (): void => {
     onMutateProject((prev) => {

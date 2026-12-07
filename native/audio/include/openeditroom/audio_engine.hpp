@@ -65,6 +65,7 @@ public:
 private:
     struct MixClip {
         Clip clip;
+        double asset_duration = 0.0;
         double track_gain_linear = 1.0;
         std::string duck_under_track_id;
         double duck_low_linear = 1.0;

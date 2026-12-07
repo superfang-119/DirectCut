@@ -36,6 +36,13 @@ struct WaveformData {
     int peaks_per_sec = 200;
     std::vector<float> peak;
     std::vector<float> rms;
+
+    WaveformData mirrored() const {
+        WaveformData out = *this;
+        std::reverse(out.peak.begin(), out.peak.end());
+        std::reverse(out.rms.begin(), out.rms.end());
+        return out;
+    }
 };
 
 struct MediaProbeResult {
@@ -68,7 +75,8 @@ std::vector<uint8_t> render_thumbnail_jpeg(
 );
 
 /// Extracts streaming peaks/sec waveform (peak & RMS) from the audio stream without buffering full PCM in RAM.
-WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec = 200);
+/// Set `reversed = true` to mirror the waveform buckets for reversed audio clips.
+WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec = 200, bool reversed = false);
 
 /// Decodes full audio track (up to max_seconds) into interleaved 48kHz stereo float32 PCM.
 std::vector<float> decode_audio_48k_stereo(const std::string& file_path, double max_seconds = 600.0);
@@ -182,13 +190,18 @@ struct ExportOptions {
     /// Horizontal/vertical crop focus [0..1] when target aspect differs from project aspect (Reframe).
     double reframe_x = 0.5;
     double reframe_y = 0.5;
+    /// Quality tier: "high" (default) or "web" (smaller bitrate optimized for web delivery).
+    std::string quality = "high";
     /// Use GPU AMD FidelityFX FSR 1.0 (EASU + RCAS) when upscaling cropped/smaller source frames.
     bool upscale_fsr1 = true;
+    /// Optional atomic cancellation flag checked between audio/video frames; partial output is deleted on cancel.
+    std::atomic<bool>* cancel_flag = nullptr;
     std::function<void(double progress, const std::string& stage)> on_progress;
 };
 
 struct ExportResult {
     bool ok = false;
+    bool cancelled = false;
     std::string error;
     std::string video_encoder_used;
     uint64_t frames_written = 0;

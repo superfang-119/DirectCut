@@ -18,6 +18,16 @@ const api = {
     ipcRenderer.invoke('project:render-frame', timeSec, width, height),
   audioControl: (cmd: string, ...args: unknown[]) => ipcRenderer.invoke('audio:control', cmd, ...args),
   openRoomDialog: () => ipcRenderer.invoke('project:open-dialog'),
+  readRoomFile: (filePath: string) => ipcRenderer.invoke('project:read-file', filePath),
+  consumePendingExternalFiles: () => ipcRenderer.invoke('project:consume-external-files'),
+  setDirtyState: (state: { hasDirty: boolean; dirtyTitles: string[] }) =>
+    ipcRenderer.invoke('project:set-dirty-state', state),
+  respondSaveAllBeforeQuit: (ok: boolean) => ipcRenderer.invoke('project:save-all-response', ok),
+  saveRecoverySnapshot: (tabId: string, title: string, roomJson: string) =>
+    ipcRenderer.invoke('recovery:save', tabId, title, roomJson),
+  deleteRecoverySnapshot: (tabId: string) => ipcRenderer.invoke('recovery:delete', tabId),
+  listRecoverySnapshots: () => ipcRenderer.invoke('recovery:list'),
+  clearAllRecoverySnapshots: () => ipcRenderer.invoke('recovery:clear-all'),
   saveRoomDialog: (roomJson: string, suggestedName: string) =>
     ipcRenderer.invoke('project:save-dialog', roomJson, suggestedName),
   saveRoomSilent: (filePath: string, roomJson: string) =>
@@ -38,6 +48,26 @@ const api = {
       upscaleFsr1?: boolean
     }
   ) => ipcRenderer.invoke('project:export', roomJson, opts),
+  enqueueExport: (
+    roomJson: string,
+    opts: {
+      format: 'mp4' | 'mov' | 'wav'
+      codec: 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
+      colorSpace?: 'sdr' | 'hlg' | 'pq'
+      width: number
+      height: number
+      rangeOnly: boolean
+      suggestedName: string
+      targetLufs?: number | null
+      reframeX?: number
+      reframeY?: number
+      upscaleFsr1?: boolean
+    }
+  ) => ipcRenderer.invoke('export:enqueue', roomJson, opts),
+  getExportQueue: () => ipcRenderer.invoke('export:queue-list'),
+  cancelExportJob: (jobId: string) => ipcRenderer.invoke('export:cancel', jobId),
+  clearFinishedExports: () => ipcRenderer.invoke('export:clear-finished'),
+  showExportInFolder: (filePath: string) => ipcRenderer.invoke('export:show-in-folder', filePath),
   exportFcpxml: (roomJson: string, title: string, suggestedName: string) =>
     ipcRenderer.invoke('project:export-fcpxml', roomJson, title, suggestedName),
   openCubeDialog: () => ipcRenderer.invoke('color:pick-cube-dialog'),
@@ -134,6 +164,21 @@ const api = {
     ipcRenderer.on('mcp:magic-stage', fn)
     return () => ipcRenderer.removeListener('mcp:magic-stage', fn)
   },
+  onExportQueueUpdated: (cb: (jobs: unknown[]) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, jobs: unknown[]): void => cb(jobs)
+    ipcRenderer.on('export:queue-updated', fn)
+    return () => ipcRenderer.removeListener('export:queue-updated', fn)
+  },
+  onOpenExternalFile: (cb: (filePath: string) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, filePath: string): void => cb(filePath)
+    ipcRenderer.on('project:open-external-file', fn)
+    return () => ipcRenderer.removeListener('project:open-external-file', fn)
+  },
+  onRequestSaveAllBeforeQuit: (cb: () => void) => {
+    const fn = (): void => cb()
+    ipcRenderer.on('project:request-save-all-before-quit', fn)
+    return () => ipcRenderer.removeListener('project:request-save-all-before-quit', fn)
+  },
 
   // Phase 4: Magic AI Orchestrator & Draft Sandbox
   getMagicConfig: () => ipcRenderer.invoke('magic:get-config'),
@@ -145,7 +190,7 @@ const api = {
   runMagic: (req: { prompt: string; playhead: number; selectedClipId?: string; previewInDraft?: boolean }) =>
     ipcRenderer.invoke('magic:run', req),
   abortMagic: () => ipcRenderer.invoke('magic:abort'),
-  commitMagicDraft: (token: string) => ipcRenderer.invoke('magic:commit-draft', token),
+  commitMagicDraft: (token: string, skipShow = false) => ipcRenderer.invoke('magic:commit-draft', token, skipShow),
   discardMagicDraft: (token: string) => ipcRenderer.invoke('magic:discard-draft', token),
   listCaseLibrary: () => ipcRenderer.invoke('cases:list'),
   loadCaseTemplate: (caseId: string, mode: 'direct' | 'animated' = 'direct') =>

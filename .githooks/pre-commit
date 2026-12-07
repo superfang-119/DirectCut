@@ -1,0 +1,37 @@
+#!/bin/sh
+# OpenEditroom pre-commit security hook (P2-2)
+# Blocks committing personal AI/MCP settings, secrets/API keys, private keys, or personal home paths.
+# Enable for this clone with: git config core.hooksPath .githooks
+
+fail=0
+
+# 1. Block sensitive/personal configuration and credential files.
+bad_names=$(git diff --cached --name-only --diff-filter=ACMR | grep -iE '(^|/)(\.mcp\.json|\.env(\..*)?|claude_desktop_config\.json|settings\.local\.json)$|(^|/)\.(claude|codex)/|\.(pem|p12|key)$')
+if [ -n "$bad_names" ]; then
+  echo "Blocked: these files hold personal settings or credentials and shouldn't be committed:"
+  echo "$bad_names" | sed 's/^/  /'
+  fail=1
+fi
+
+# 2. Block API keys, tokens, and private key headers in added lines.
+added=$(git diff --cached -U0 --diff-filter=ACMR | grep '^+' | grep -v '^+++')
+keys=$(printf '%s\n' "$added" | grep -nE 'sk-ant-[A-Za-z0-9_-]{10,}|sk-(proj-|svcacct-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----')
+if [ -n "$keys" ]; then
+  echo "Blocked: this commit looks like it contains an API key, token, or private key."
+  fail=1
+fi
+
+# 3. Block personal home directory paths (POSIX $HOME and Windows $USERPROFILE).
+if [ -n "$HOME" ] && printf '%s\n' "$added" | grep -qF "$HOME"; then
+  echo "Blocked: this commit contains a path inside your home folder ($HOME)."
+  fail=1
+fi
+if [ -n "$USERPROFILE" ]; then
+  win_home_slash=$(printf '%s' "$USERPROFILE" | sed 's/\\/\//g')
+  if printf '%s\n' "$added" | grep -qF "$USERPROFILE" || printf '%s\n' "$added" | grep -qF "$win_home_slash"; then
+    echo "Blocked: this commit contains a path inside your Windows user profile ($USERPROFILE)."
+    fail=1
+  fi
+fi
+
+[ $fail -eq 0 ] || { echo "Nothing was committed."; exit 1; }

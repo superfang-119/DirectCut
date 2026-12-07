@@ -1,8 +1,9 @@
 import React from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
-import type { EngineStatus, McpServerStatus } from '../../../preload/index.d'
+import type { EngineStatus, ExportQueueJob, McpServerStatus } from '../../../preload/index.d'
 import type { MagicStageState } from '../types/magicAnim'
+import { ExportProgressPill } from './ExportProgressPill'
 import { FolderOpenIcon, SparkIcon } from './Icons'
 
 export type ThemeMode = 'dark' | 'grey' | 'amber' | 'light' | 'system'
@@ -57,6 +58,10 @@ interface TopTitleBarProps {
   onToggleSettings: () => void
   onOpenShortcuts: () => void
   onOpenExport: () => void
+  exportJobs: ExportQueueJob[]
+  onCancelExportJob: (jobId: string) => void
+  onShowExportInFolder: (filePath: string) => void
+  onClearFinishedExports: () => void
 }
 
 export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
@@ -94,7 +99,11 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
   onAutoEdit,
   onToggleSettings,
   onOpenShortcuts,
-  onOpenExport
+  onOpenExport,
+  exportJobs,
+  onCancelExportJob,
+  onShowExportInFolder,
+  onClearFinishedExports
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
@@ -311,6 +320,14 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         >
           ?
         </button>
+
+        <ExportProgressPill
+          jobs={exportJobs}
+          language={language}
+          onCancelJob={onCancelExportJob}
+          onShowInFolder={onShowExportInFolder}
+          onClearFinished={onClearFinishedExports}
+        />
 
         <button className="pill-btn prominent" onClick={onOpenExport}>
           {tr.exportBtn}

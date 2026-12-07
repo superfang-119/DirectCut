@@ -1,5 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { EngineStatus, McpServerStatus } from '../../preload/index.d'
+import type { EngineStatus, ExportQueueJob, McpServerStatus } from '../../preload/index.d'
 import { ContextMenu } from './components/ContextMenu'
 import { InspectorPane } from './components/InspectorPane'
 import { MagicNotePopover } from './components/MagicNotePopover'
@@ -30,6 +30,8 @@ import {
   defaultColorGrade,
   makeDefaultProject,
   normalizeFolderAssetIds,
+  normalizeLoadedProject,
+  normalizeMagicHistory,
   projectDuration,
   splitProjectAt,
   type MagicHistoryEntry,
@@ -131,6 +133,7 @@ export function App(): React.ReactElement {
   const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
   const [swarmEnabled, setSwarmEnabled] = useState(true)
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
+  const [exportJobs, setExportJobs] = useState<ExportQueueJob[]>([])
   const [statusToast, setStatusToast] = useState<string>('')
   const [aiSearchIds, setAiSearchIds] = useState<Set<string> | null>(null)
   const [libWidth, setLibWidth] = useState<number>(() => computeInitialLibWidth())
@@ -347,6 +350,7 @@ export function App(): React.ReactElement {
     projectPathRef,
     activeDirty,
     lastSavedAt,
+    pendingCloseTab,
     setProjectTitle,
     setProjectPath,
     markDirty,
@@ -354,7 +358,9 @@ export function App(): React.ReactElement {
     getAllActiveAssetIds,
     switchTab,
     createNewTab,
-    closeTab,
+    requestCloseTab,
+    confirmCloseTab,
+    openExternalRoomFile,
     handleOpenRoom,
     handleSaveRoom
   } = useProjectTabs({
@@ -427,6 +433,8 @@ export function App(): React.ReactElement {
     language,
     swarmEnabled,
     projectRef,
+    projectTitleRef,
+    projectPathRef,
     playheadRef,
     localSyncSeqRef,
     syncedSeqRef,
@@ -451,11 +459,14 @@ export function App(): React.ReactElement {
     if (!window.openEditroom) return
     void window.openEditroom.getEngineStatus().then(setEngineStatus)
     void window.openEditroom.getMcpStatus().then(setMcpStatus)
+    void window.openEditroom.getExportQueue?.().then((jobs) => {
+      if (Array.isArray(jobs)) setExportJobs(jobs)
+    })
 
     const offProj = window.openEditroom.onMcpProjectUpdated((roomJson) => {
       try {
         const parsed = JSON.parse(roomJson)
-        const nextProj = (parsed.project ?? parsed) as Project
+        const nextProj = normalizeLoadedProject((parsed.project ?? parsed) as Project)
         // CRITICAL: Never increment localSyncSeqRef on MCP-originated updates!
         syncedSeqRef.current = localSyncSeqRef.current
         setProject((prev) => {
@@ -583,6 +594,9 @@ export function App(): React.ReactElement {
     const offMagicStage = window.openEditroom.onMagicStage?.((ev) => {
       handleMagicStageEventRef.current(ev)
     })
+    const offExportQueue = window.openEditroom.onExportQueueUpdated?.((jobs) => {
+      if (Array.isArray(jobs)) setExportJobs(jobs)
+    })
     void window.openEditroom.getMagicConfig?.().then((cfg) => {
       if (cfg && typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
     })
@@ -615,6 +629,7 @@ export function App(): React.ReactElement {
       offUi?.()
       offMeta?.()
       offMagicStage?.()
+      offExportQueue?.()
     }
   }, [applyMcpProjectMeta, handleChangeLanguage, handleMagicStageEventRef, markDirty, paintPreviewAt, selectSingleClip, showToast])
 
@@ -958,6 +973,7 @@ export function App(): React.ReactElement {
     handleTimelineDelete,
     handleTimelineMoveOrTrim,
     handleTimelineMoveClips,
+    handleCommitTimelineEdit,
     handleTimelineFadeClip
   } = useTimelineActions({
     language,
@@ -1006,6 +1022,7 @@ export function App(): React.ReactElement {
     handleDeleteFolder,
     setFolderDraftMode,
     setFolderDraftName,
+    selectSingleClip,
     showToast
   })
 
@@ -1082,6 +1099,18 @@ export function App(): React.ReactElement {
     void window.openEditroom?.openImportDialog().then(importFiles)
   }, [importFiles])
 
+  useEffect(() => {
+    if (!pendingCloseTab) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        void confirmCloseTab('cancel')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [confirmCloseTab, pendingCloseTab])
+
   return (
     <div
       className="app-shell"
@@ -1101,7 +1130,12 @@ export function App(): React.ReactElement {
         setDragHover(false)
         const files = Array.from(e.dataTransfer.files)
         const paths = files.map((f) => window.openEditroom?.getPathForFile(f)).filter(Boolean)
-        if (paths.length > 0) void importFiles(paths)
+        if (paths.length > 0) {
+          const roomPaths = paths.filter((p) => /\.(room|cutplay)$/i.test(p))
+          const mediaPaths = paths.filter((p) => !/\.(room|cutplay)$/i.test(p))
+          for (const rp of roomPaths) void openExternalRoomFile(rp, false)
+          if (mediaPaths.length > 0) void importFiles(mediaPaths)
+        }
       }}
     >
       <TopTitleBar
@@ -1127,7 +1161,7 @@ export function App(): React.ReactElement {
         magicBtnHover={magicBtnHover}
         onMagicBtnHoverChange={setMagicBtnHover}
         onSwitchTab={switchTab}
-        onCloseTab={closeTab}
+        onCloseTab={requestCloseTab}
         onCreateNewTab={() => createNewTab()}
         onOpenRoom={() => void handleOpenRoom()}
         onSaveRoom={() => void handleSaveRoom(false)}
@@ -1143,6 +1177,18 @@ export function App(): React.ReactElement {
         onToggleSettings={() => setShowSettings((v) => !v)}
         onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenExport={() => setShowExport(true)}
+        exportJobs={exportJobs}
+        onCancelExportJob={(jobId) => {
+          void window.openEditroom?.cancelExportJob?.(jobId)
+        }}
+        onShowExportInFolder={(filePath) => {
+          void window.openEditroom?.showExportInFolder?.(filePath)
+        }}
+        onClearFinishedExports={() => {
+          void window.openEditroom?.clearFinishedExports?.().then((next) => {
+            if (Array.isArray(next)) setExportJobs(next)
+          })
+        }}
       />
 
       {statusToast && (
@@ -1345,7 +1391,7 @@ export function App(): React.ReactElement {
             onMoveClips={handleTimelineMoveClips}
             onFadeClip={handleTimelineFadeClip}
             onDropAssetAt={handleDropAssetAt}
-            onCommitEdit={commitLive}
+            onCommitEdit={handleCommitTimelineEdit}
             onClipContextMenu={openClipContextMenu}
           />
         </div>
@@ -1412,6 +1458,7 @@ export function App(): React.ReactElement {
             projectName={projectTitle}
             language={language}
             onClose={() => setShowExport(false)}
+            onExportEnqueued={(filename) => showToast(`${ex.exportEnqueuedToast}: ${filename}`, 2800)}
           />
         )}
 
@@ -1438,7 +1485,7 @@ export function App(): React.ReactElement {
               localSyncSeqRef.current += 1
               setProject((prev) => ({
                 ...prev,
-                magicHistory: [entry, ...(prev.magicHistory || [])].slice(0, 20)
+                magicHistory: normalizeMagicHistory([entry, ...(prev.magicHistory || [])])
               }))
               markDirty()
             }}
@@ -1449,6 +1496,42 @@ export function App(): React.ReactElement {
           />
         )}
       </Suspense>
+
+      {pendingCloseTab && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) void confirmCloseTab('cancel')
+          }}
+        >
+          <div
+            className="modal-sheet unsaved-confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={ex.unsavedCloseTitle}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') void confirmCloseTab('cancel')
+            }}
+          >
+            <div className="unsaved-confirm-title">{ex.unsavedCloseTitle}</div>
+            <div className="unsaved-confirm-body">
+              {ex.unsavedCloseBody}
+              <div className="unsaved-confirm-name mono">{pendingCloseTab.title}</div>
+            </div>
+            <div className="unsaved-confirm-actions">
+              <button type="button" className="pill-btn" onClick={() => void confirmCloseTab('cancel')}>
+                {ex.unsavedCancel}
+              </button>
+              <button type="button" className="pill-btn danger" onClick={() => void confirmCloseTab('discard')}>
+                {ex.unsavedDiscardClose}
+              </button>
+              <button type="button" autoFocus className="pill-btn prominent" onClick={() => void confirmCloseTab('save')}>
+                {ex.unsavedSaveAndClose}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <MagicThinkingOverlay
         stage={magicStage}

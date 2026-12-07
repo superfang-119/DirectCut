@@ -648,7 +648,7 @@ void test_gpu_effects_pipeline(WgpuCompositor& gpu) {
 
     // 2. Levels clipping & 64-bin histogram accuracy.
     LevelsAdjust lv;
-    lv.on = true; lv.black = 51.0; lv.white = 204.0; lv.midtones = 0.5;
+    lv.on = true; lv.black = 51.0; lv.white = 204.0; lv.midtones = 1.0;
     const auto lv_lo = apply_levels({0.15, 0.15, 0.15}, lv);
     const auto lv_hi = apply_levels({0.85, 0.85, 0.85}, lv);
     check("FX_LEVELS.black_white_clip", lv_lo[0] <= 1e-6 && lv_hi[0] >= 0.999);
@@ -3298,6 +3298,571 @@ void test_wave2_perf_and_safety_suite(WgpuCompositor& gpu) {
     }
 }
 
+void test_wave_a_p0_parity_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_wavea_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    // ------------------------------------------------------------------------
+    // [P0-1] Linked A/V no +6dB double-mix, Mute/Solo/Delete-A1 zero leak,
+    //        and linked video transition_in equal-power crossfade + borrow
+    // ------------------------------------------------------------------------
+    {
+        Project p = Project::make_default();
+        MediaAsset a1;
+        a1.id = "asset-p01-a";
+        a1.name = "clipA.mp4";
+        a1.kind = MediaKind::Video;
+        a1.duration = 4.0;
+        a1.has_audio = true;
+        MediaAsset a2;
+        a2.id = "asset-p01-b";
+        a2.name = "clipB.mp4";
+        a2.kind = MediaKind::Video;
+        a2.duration = 4.0;
+        a2.has_audio = true;
+        p.assets = {a1, a2};
+
+        Clip v1;
+        v1.id = "v1"; v1.track_id = p.video_tracks[0].id; v1.kind = ClipKind::Video;
+        v1.asset_id = a1.id; v1.start = 0.0; v1.duration = 2.0; v1.source_start = 0.0;
+        v1.link_id = "L1";
+        Clip au1;
+        au1.id = "a1"; au1.track_id = p.audio_tracks[0].id; au1.kind = ClipKind::Audio;
+        au1.asset_id = a1.id; au1.start = 0.0; au1.duration = 2.0; au1.source_start = 0.0;
+        au1.link_id = "L1";
+        p.clips = {v1, au1};
+
+        AudioMixerCore mixer;
+        std::vector<float> pcm_pos(48000u * 4u * 2u, 0.5f);
+        std::vector<float> pcm_neg(48000u * 4u * 2u, -0.5f);
+        mixer.register_pcm_asset(a1.id, pcm_pos);
+        mixer.register_pcm_asset(a2.id, pcm_neg);
+        mixer.set_project(p);
+
+        std::vector<float> buf(4800u * 2u, 0.0f);
+        mixer.render_block(24000, buf.data(), 4800);
+        float max_linked = 0.0f;
+        for (float s : buf) max_linked = std::max(max_linked, std::abs(s));
+        check("WAVEA_P01.linked_av_no_double_mix",
+              std::abs(max_linked - 0.5f) < 0.02f,
+              "peak=" + std::to_string(max_linked));
+
+        // Mute A1 -> zero leak from linked V1
+        p.audio_tracks[0].muted = true;
+        mixer.set_project(p);
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        mixer.render_block(24000, buf.data(), 4800);
+        float max_muted = 0.0f;
+        for (float s : buf) max_muted = std::max(max_muted, std::abs(s));
+
+        // Unmute A1, Solo A2 -> zero leak from A1/V1
+        p.audio_tracks[0].muted = false;
+        Track a2_tr; a2_tr.id = "a2-track"; a2_tr.kind = TrackKind::Audio; a2_tr.solo = true;
+        p.audio_tracks.push_back(a2_tr);
+        mixer.set_project(p);
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        mixer.render_block(24000, buf.data(), 4800);
+        float max_solo_other = 0.0f;
+        for (float s : buf) max_solo_other = std::max(max_solo_other, std::abs(s));
+
+        // Clear solo, delete A1 audio clip (keep linked V1) -> zero leak
+        p.audio_tracks.back().solo = false;
+        p.clips = {v1};
+        mixer.set_project(p);
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        mixer.render_block(24000, buf.data(), 4800);
+        float max_deleted_a1 = 0.0f;
+        for (float s : buf) max_deleted_a1 = std::max(max_deleted_a1, std::abs(s));
+
+        check("WAVEA_P01.mute_solo_delete_a1_zero_leak",
+              max_muted < 1e-5f && max_solo_other < 1e-5f && max_deleted_a1 < 1e-5f,
+              "muted=" + std::to_string(max_muted) +
+              " solo_other=" + std::to_string(max_solo_other) +
+              " del_a1=" + std::to_string(max_deleted_a1));
+
+        // Linked video transition_in -> equal-power crossfade + leadIn/tailOut borrow
+        // With v2 headRoom=1.0s >= want=1.0s, Editroom borrows leadIn across [1.0, 2.0]:
+        //   t=1.25s (k=0.25): +0.5*cos(pi/8) - 0.5*sin(pi/8) ≈ +0.2706
+        //   t=1.50s (k=0.50): +0.5*cos(pi/4) - 0.5*sin(pi/4) ≈  0.0000
+        //   t=1.75s (k=0.75): +0.5*cos(3pi/8) - 0.5*sin(3pi/8) ≈ -0.2706
+        Clip v2;
+        v2.id = "v2"; v2.track_id = p.video_tracks[0].id; v2.kind = ClipKind::Video;
+        v2.asset_id = a2.id; v2.start = 2.0; v2.duration = 2.0; v2.source_start = 1.0; // 1s headRoom!
+        v2.link_id = "L2";
+        v2.transition_in = Transition{TransitionKind::Dissolve, 1.0};
+        Clip au2;
+        au2.id = "a2"; au2.track_id = p.audio_tracks[0].id; au2.kind = ClipKind::Audio;
+        au2.asset_id = a2.id; au2.start = 2.0; au2.duration = 2.0; au2.source_start = 1.0;
+        au2.link_id = "L2";
+        // Note: au2.transition_in intentionally unset — must inherit from linked v2!
+        p.clips = {v1, au1, v2, au2};
+        mixer.set_project(p);
+
+        std::vector<float> q1_cut(64 * 2, 0.0f);
+        std::vector<float> mid_cut(64 * 2, 0.0f);
+        std::vector<float> q3_cut(64 * 2, 0.0f);
+        mixer.render_block(static_cast<int64_t>(1.25 * 48000.0), q1_cut.data(), 64);
+        mixer.render_block(static_cast<int64_t>(1.50 * 48000.0), mid_cut.data(), 64);
+        mixer.render_block(static_cast<int64_t>(1.75 * 48000.0), q3_cut.data(), 64);
+        const float v_q1 = q1_cut[0];
+        const float v_mid = mid_cut[0];
+        const float v_q3 = q3_cut[0];
+        check("WAVEA_P01.linked_video_transition_crossfade_borrow",
+              std::abs(v_q1 - 0.2706f) < 0.03f && std::abs(v_mid) < 0.03f && std::abs(v_q3 + 0.2706f) < 0.03f,
+              "t=1.25:" + std::to_string(v_q1) + " t=1.50:" + std::to_string(v_mid) + " t=1.75:" + std::to_string(v_q3));
+    }
+
+    // ------------------------------------------------------------------------
+    // [P0-2] Reverse audio PCM order + WaveformData::mirrored()
+    // ------------------------------------------------------------------------
+    {
+        Project p = Project::make_default();
+        MediaAsset ra;
+        ra.id = "asset-p02-rev";
+        ra.name = "ramp.wav";
+        ra.kind = MediaKind::Audio;
+        ra.duration = 2.0;
+        ra.has_audio = true;
+        p.assets = {ra};
+
+        constexpr size_t kFrames = 96000;
+        std::vector<float> ramp(kFrames * 2u, 0.0f);
+        for (size_t f = 0; f < kFrames; ++f) {
+            const float v = static_cast<float>(f) / static_cast<float>(kFrames);
+            ramp[f * 2u] = v;
+            ramp[f * 2u + 1u] = v;
+        }
+        Clip rc;
+        rc.id = "rev1"; rc.track_id = p.audio_tracks[0].id; rc.kind = ClipKind::Audio;
+        rc.asset_id = ra.id; rc.start = 0.0; rc.duration = 2.0; rc.source_start = 0.0;
+        rc.reversed = true;
+        p.clips = {rc};
+
+        AudioMixerCore mixer;
+        mixer.register_pcm_asset(ra.id, ramp);
+        mixer.set_project(p);
+
+        std::vector<float> early(64 * 2, 0.0f);
+        std::vector<float> late(64 * 2, 0.0f);
+        mixer.render_block(static_cast<int64_t>(0.2 * 48000.0), early.data(), 64);
+        mixer.render_block(static_cast<int64_t>(1.8 * 48000.0), late.data(), 64);
+
+        WaveformData wf;
+        wf.peaks_per_sec = 200;
+        wf.peak = {0.1f, 0.4f, 0.9f};
+        wf.rms = {0.05f, 0.2f, 0.5f};
+        const WaveformData mw = wf.mirrored();
+        const bool wf_ok = mw.peak.size() == 3 && std::abs(mw.peak[0] - 0.9f) < 1e-5f &&
+                           std::abs(mw.peak[2] - 0.1f) < 1e-5f && std::abs(mw.rms[0] - 0.5f) < 1e-5f;
+
+        check("WAVEA_P02.reverse_audio_and_mirrored_waveform",
+              std::abs(early[0] - 0.9f) < 0.02f && std::abs(late[0] - 0.1f) < 0.02f && wf_ok,
+              "early=" + std::to_string(early[0]) + " late=" + std::to_string(late[0]));
+    }
+
+    // ------------------------------------------------------------------------
+    // [P0-3] SourceColor HLG probe + .room roundtrip + render_project_frame pipeline
+    // ------------------------------------------------------------------------
+    {
+        const std::string src_mp4 = path_to_generic_utf8(tmp_dir / "p03_src.mp4");
+        const std::string hlg_mp4 = path_to_generic_utf8(tmp_dir / "p03_hlg.mp4");
+        const bool gen_ok = generate_synthetic_test_mp4(src_mp4, 320, 180, 15.0, 0.5, 440.0);
+        auto pr_src = gen_ok ? probe_media_file(src_mp4) : MediaProbeResult{};
+
+        bool hlg_detected = false;
+        std::string hlg_sc_str;
+        bool log_render_diff = false;
+        int max_diff = 0;
+
+        if (pr_src.ok) {
+            Project hp = Project::make_default();
+            hp.width = 320; hp.height = 180; hp.fps = 15.0;
+            hp.assets.push_back(pr_src.asset);
+            Clip vc;
+            vc.id = "p03-v"; vc.track_id = hp.video_tracks[0].id; vc.kind = ClipKind::Video;
+            vc.asset_id = pr_src.asset.id; vc.start = 0.0; vc.duration = 0.4;
+            hp.clips.push_back(vc);
+
+            ExportOptions hopt;
+            hopt.output_path = hlg_mp4;
+            hopt.format = ExportFormat::Mp4;
+            hopt.codec = ExportCodec::Hevc10;
+            hopt.color_space = ExportColorSpace::HdrHlg;
+            hopt.width = 320; hopt.height = 180; hopt.fps = 15.0;
+            hopt.include_audio = false;
+            auto hres = export_project(hp, gpu, hopt);
+            if (!hres.ok) {
+                // Fallback to H264 with HLG metadata if HEVC10 unavailable
+                hopt.codec = ExportCodec::H264;
+                hres = export_project(hp, gpu, hopt);
+            }
+            if (hres.ok) {
+                auto pr_hlg = probe_media_file(hlg_mp4);
+                hlg_sc_str = source_color_to_string(pr_hlg.asset.source_color);
+                hlg_detected = pr_hlg.ok && pr_hlg.asset.source_color == SourceColorSpace::HLG;
+            }
+
+            // Render same frame with Standard vs AppleLog2 -> must differ visibly
+            DecoderPool decs(2);
+            hp.assets[0].source_color = SourceColorSpace::Standard;
+            const auto f_std = render_project_frame(hp, 0.1, 64, 64, decs, gpu);
+            hp.assets[0].source_color = SourceColorSpace::AppleLog2;
+            const auto f_log = render_project_frame(hp, 0.1, 64, 64, decs, gpu);
+            if (f_std.size() == f_log.size() && !f_std.empty()) {
+                for (size_t i = 0; i < f_std.size(); i += 4) {
+                    max_diff = std::max(max_diff, std::abs(int(f_std[i]) - int(f_log[i])));
+                    max_diff = std::max(max_diff, std::abs(int(f_std[i + 1]) - int(f_log[i + 1])));
+                    max_diff = std::max(max_diff, std::abs(int(f_std[i + 2]) - int(f_log[i + 2])));
+                }
+                log_render_diff = (max_diff >= 15);
+            }
+        }
+        check("WAVEA_P03.hlg_probe_and_source_color_render_pipeline",
+              hlg_detected && log_render_diff,
+              "hlg_color=" + hlg_sc_str + " max_log_diff=" + std::to_string(max_diff));
+    }
+
+    // ------------------------------------------------------------------------
+    // [P0-4] .room 5-item bidirectional schema parity + rotation/keepOutside mask GPU truth
+    // ------------------------------------------------------------------------
+    {
+        // 4a. Levels Gamma math & legacy midtones=0.5 compat vs midtonesGamma=true
+        LevelsAdjust g_up; g_up.on = true; g_up.midtones = 2.0;
+        LevelsAdjust g_dn; g_dn.on = true; g_dn.midtones = 0.5;
+        LevelsAdjust g_neu; g_neu.on = true; g_neu.midtones = 1.0;
+        const auto up_rgb = apply_levels({0.5, 0.5, 0.5}, g_up);
+        const auto dn_rgb = apply_levels({0.5, 0.5, 0.5}, g_dn);
+        const auto neu_rgb = apply_levels({0.5, 0.5, 0.5}, g_neu);
+        const bool gamma_math_ok =
+            std::abs(up_rgb[0] - std::sqrt(0.5)) < 1e-3 &&
+            std::abs(dn_rgb[0] - 0.25) < 1e-3 &&
+            std::abs(neu_rgb[0] - 0.5) < 1e-3 &&
+            g_neu.is_neutral();
+
+        // Parse legacy .room JSON with midtones: 0.5 (no midtonesGamma) -> migrates to 1.0
+        Project lp = Project::make_default();
+        Clip c; c.id = "c-lv"; c.track_id = lp.video_tracks[0].id; c.kind = ClipKind::Solid; c.duration = 2.0;
+        LevelsAdjust lv_init; lv_init.on = true; lv_init.black = 0.0; lv_init.white = 255.0; lv_init.midtones = 0.5;
+        c.levels = lv_init;
+        lp.clips.push_back(c);
+        SavedDocument d1; d1.project = lp;
+        const std::string json_gamma = serialize_room(d1);
+        const SavedDocument d1_rt = parse_room(json_gamma);
+        const bool gamma_05_rt = !d1_rt.project.clips.empty() &&
+                                 d1_rt.project.clips[0].levels.has_value() &&
+                                 std::abs(d1_rt.project.clips[0].levels->midtones - 0.5) < 1e-5;
+        // Strip midtonesGamma from JSON to simulate legacy v1.2.0 .room
+        auto legacy_j = nlohmann::json::parse(json_gamma);
+        legacy_j["project"]["clips"][0]["levels"].erase("midtonesGamma");
+        const SavedDocument d_legacy = parse_room(legacy_j.dump());
+        const bool legacy_05_migrated = !d_legacy.project.clips.empty() &&
+                                        d_legacy.project.clips[0].levels.has_value() &&
+                                        std::abs(d_legacy.project.clips[0].levels->midtones - 1.0) < 1e-5;
+        check("WAVEA_P04.levels_gamma_and_legacy_05_compat",
+              gamma_math_ok && gamma_05_rt && legacy_05_migrated);
+
+        // 4b. Mask rotation=90 & keepOutside=true GPU pixel truth
+        constexpr uint32_t W = 64, H = 64;
+        std::vector<uint8_t> red_bg(W * H * 4, 255);
+        std::vector<uint8_t> green_fg(W * H * 4, 255);
+        for (size_t i = 0; i < W * H; ++i) {
+            red_bg[i * 4 + 0] = 240; red_bg[i * 4 + 1] = 20; red_bg[i * 4 + 2] = 20;
+            green_fg[i * 4 + 0] = 20; green_fg[i * 4 + 1] = 240; green_fg[i * 4 + 2] = 20;
+        }
+        CompositeLayer l_bg; l_bg.src_width = W; l_bg.src_height = H; l_bg.src_rgba = red_bg.data();
+        CompositeLayer l_fg; l_fg.src_width = W; l_fg.src_height = H; l_fg.src_rgba = green_fg.data();
+        ClipMask mrot;
+        mrot.on = true; mrot.x = 0.5; mrot.y = 0.5; mrot.width = 0.6; mrot.height = 0.2;
+        mrot.feather = 0.0; mrot.corners = 0.0; mrot.shadow = 0.0;
+        mrot.rotation = 90.0; mrot.keep_outside = false;
+        l_fg.mask = mrot;
+        const auto out_rot = gpu.compose_frame({l_bg, l_fg}, W, H);
+        // Rotated 90 deg: vertical bar -> (32,16) is GREEN, (48,32) is RED
+        const size_t top_i = (16u * W + 32u) * 4u;
+        const size_t right_i = (32u * W + 48u) * 4u;
+        const bool rot_ok = !out_rot.empty() && out_rot[top_i + 1] > 200 && out_rot[right_i + 0] > 200;
+
+        // Inverted mask keepOutside=true: center (32,32) is RED, corner (4,4) is GREEN
+        mrot.keep_outside = true;
+        l_fg.mask = mrot;
+        const auto out_inv = gpu.compose_frame({l_bg, l_fg}, W, H);
+        const size_t ctr_i = (32u * W + 32u) * 4u;
+        const size_t crn_i = (4u * W + 4u) * 4u;
+        const bool inv_ok = !out_inv.empty() && out_inv[ctr_i + 0] > 200 && out_inv[crn_i + 1] > 200;
+        check("WAVEA_P04.mask_rotation_and_keep_outside_gpu", rot_ok && inv_ok);
+
+        // 4c. ZoomMove in_out/inOut dual read + unified "inOut" write; captionFixes dual format; magicHistory dual format
+        nlohmann::json room_j = nlohmann::json::parse(serialize_room(d1));
+        room_j["project"]["clips"][0]["transform"] = {
+            {"scale", 1.5},
+            {"zoom", {{"mode", "in_out"}, {"smooth", true}}},
+            {"xMove", {{"mode", "in_out"}, {"from", 0.1}, {"smooth", true}}},
+            {"yMove", {{"mode", "inOut"}, {"from", -0.1}, {"smooth", true}}}
+        };
+        room_j["project"]["clips"][0]["mask"] = {
+            {"on", true}, {"x", 0.5}, {"y", 0.5}, {"width", 0.6}, {"height", 0.2},
+            {"rotation", 45.0}, {"keepOutside", true}
+        };
+        room_j["project"]["captionFixes"] = {
+            {"teh", "the"},
+            {"ASSET-UUID-1", nlohmann::json::array({{{"start", 1.25}, {"text", "hello world"}, {"merged", true}}})}
+        };
+        room_j["project"]["magicHistory"] = nlohmann::json::array({
+            {{"text", "make it cinematic"}, {"tab", "magic"}, {"date", 757382400.0}},
+            {{"id", "mh2"}, {"time", 1735689600.0}, {"prompt", "add captions"}, {"mode", "fast"}, {"summary", "Added"}}
+        });
+
+        const SavedDocument parsed = parse_room(room_j.dump());
+        const auto& prj = parsed.project;
+        const bool zm_ok = !prj.clips.empty() && prj.clips[0].transform.has_value() &&
+                           prj.clips[0].transform->zoom.has_value() &&
+                           prj.clips[0].transform->zoom->mode == "inOut" &&
+                           prj.clips[0].transform->x_move.has_value() &&
+                           prj.clips[0].transform->x_move->mode == "inOut";
+        const bool mk_ok = !prj.clips.empty() && prj.clips[0].mask.has_value() &&
+                           std::abs(prj.clips[0].mask->rotation - 45.0) < 1e-4 &&
+                           prj.clips[0].mask->keep_outside;
+        const bool cf_ok = prj.caption_fixes.has_value() && prj.caption_fixes->count("teh") &&
+                           prj.caption_fixes->at("teh") == "the" &&
+                           prj.asset_caption_fixes.has_value() && prj.asset_caption_fixes->count("ASSET-UUID-1") &&
+                           prj.asset_caption_fixes->at("ASSET-UUID-1").size() == 1 &&
+                           prj.asset_caption_fixes->at("ASSET-UUID-1")[0].merged;
+        const bool mh_ok = prj.magic_history.has_value() && prj.magic_history->size() == 2 &&
+                           (*prj.magic_history)[0].prompt == "make it cinematic" &&
+                           (*prj.magic_history)[0].mode == "magic" &&
+                           std::abs((*prj.magic_history)[0].time - (757382400.0 + 978307200.0)) < 1.0;
+
+        const std::string resaved = serialize_room(parsed);
+        const SavedDocument parsed2 = parse_room(resaved);
+        const bool rt_eq = (parsed.project == parsed2.project) &&
+                           resaved.find("\"mode\": \"inOut\"") != std::string::npos &&
+                           resaved.find("\"keepOutside\": true") != std::string::npos;
+        const bool schema_ok = zm_ok && mk_ok && cf_ok && mh_ok && rt_eq;
+        check("WAVEA_P04.room_inout_mask_captionfixes_magichistory_dual_schema", schema_ok);
+    }
+
+    // ------------------------------------------------------------------------
+    // [P0-7] PlaybackGate CAS no underflow, NTSC 29.97 rational fps,
+    //        cancel_flag partial cleanup, MCP async export(wait:false, quality:web)
+    // ------------------------------------------------------------------------
+    {
+        auto& gate = PlaybackGate::shared();
+        for (int i = 0; i < 10; ++i) gate.end_playback();
+        const bool idle_after_10 = !gate.is_playing();
+        gate.begin_playback();
+        const bool playing_after_1 = gate.is_playing();
+        gate.end_playback();
+        const bool idle_restored = !gate.is_playing();
+        check("WAVEA_P07.playback_gate_cas_no_underflow",
+              idle_after_10 && playing_after_1 && idle_restored);
+
+        // NTSC 29.97 rational fps export + cancel_flag cleanup
+        Project np = Project::make_default();
+        np.width = 320; np.height = 180; np.fps = 29.97;
+        Clip sc; sc.id = "ntsc-s"; sc.track_id = np.video_tracks[0].id; sc.kind = ClipKind::Solid;
+        sc.start = 0.0; sc.duration = 0.6; sc.color = RGBA{0.2, 0.4, 0.6, 1.0};
+        np.clips.push_back(sc);
+
+        const std::string ntsc_mp4 = path_to_generic_utf8(tmp_dir / "p07_ntsc_2997.mp4");
+        ExportOptions nopt;
+        nopt.output_path = ntsc_mp4;
+        nopt.format = ExportFormat::Mp4;
+        nopt.codec = ExportCodec::H264;
+        nopt.width = 320; nopt.height = 180; nopt.fps = 29.97;
+        nopt.quality = "web";
+        nopt.include_audio = false;
+        const auto nres = export_project(np, gpu, nopt);
+        double probed_fps = 0.0;
+        if (nres.ok) {
+            auto pr = probe_media_file(ntsc_mp4);
+            if (pr.ok) probed_fps = pr.asset.fps;
+        }
+        const bool ntsc_ok = nres.ok && std::abs(probed_fps - (30000.0 / 1001.0)) < 0.05;
+
+        // Immediate cancellation must abort cleanly and delete any partial output file
+        const std::string cancel_mp4 = path_to_generic_utf8(tmp_dir / "p07_cancelled.mp4");
+        std::atomic<bool> cancel_flag{true};
+        ExportOptions copt = nopt;
+        copt.output_path = cancel_mp4;
+        copt.cancel_flag = &cancel_flag;
+        const auto cres = export_project(np, gpu, copt);
+        const bool cancel_ok = !cres.ok && cres.cancelled && !fs::exists(cancel_mp4);
+
+        check("WAVEA_P07.ntsc_2997_rational_fps_and_cancel_cleanup",
+              ntsc_ok && cancel_ok,
+              "probed_fps=" + std::to_string(probed_fps) + " cancelled=" + std::string(cres.cancelled ? "true" : "false"));
+
+        // MCP async export(wait:false, quality:"web") + export_status polling + loudness note
+        auto parse_tool_json = [](const nlohmann::json& res) -> nlohmann::json {
+            if (!res.is_object() || !res.contains("content") || !res["content"].is_array() || res["content"].empty()) {
+                return nlohmann::json::object();
+            }
+            const std::string t = res["content"][0].value("text", "");
+            auto j = nlohmann::json::parse(t, nullptr, false);
+            return j.is_discarded() ? nlohmann::json({{"text", t}}) : j;
+        };
+        auto is_tool_err = [](const nlohmann::json& res) -> bool {
+            return !res.is_object() || res.value("isError", false);
+        };
+
+        DecoderPool decs(2);
+        McpEngine eng(decs, gpu);
+        eng.call_tool("add_solid", {{"color", "#224466"}, {"duration", 0.5}}, "WaveA-Test");
+        auto er = eng.call_tool("export", {
+            {"folder", path_to_generic_utf8(tmp_dir)}, {"name", "p07_async"},
+            {"format", "wav"}, {"quality", "web"},
+            {"wait", false}, {"loudness", -14.0}
+        }, "WaveA-Test");
+        const auto er_j = parse_tool_json(er);
+        const std::string job_id = er_j.value("job_id", "");
+        const std::string init_st = er_j.value("status", "");
+        const std::string wav_out = er_j.value("file", "");
+        bool async_done = false;
+        double final_prog = 0.0;
+        for (int tries = 0; tries < 100 && !job_id.empty(); ++tries) {
+            auto sr = eng.call_tool("export_status", {{"job_id", job_id}}, "WaveA-Test");
+            const auto sr_j = parse_tool_json(sr);
+            std::string st;
+            if (sr_j.contains("exports") && sr_j["exports"].is_array() && !sr_j["exports"].empty()) {
+                const auto& rec = sr_j["exports"][0];
+                st = rec.value("status", "");
+                final_prog = rec.value("progress", 0.0);
+            }
+            if (st == "done") {
+                async_done = true;
+                break;
+            }
+            if (st.rfind("failed", 0) == 0 || st == "error" || st == "cancelled") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check("WAVEA_P07.mcp_async_export_web_and_status",
+              !is_tool_err(er) && !job_id.empty() && (init_st == "running" || init_st == "done") &&
+              async_done && final_prog >= 0.99 && fs::exists(wav_out),
+              "job=" + job_id + " init=" + init_st + " prog=" + std::to_string(final_prog));
+    }
+
+    // ------------------------------------------------------------------------
+    // [P0-9] 5 Offline AI Modules (LocalZoom, LocalRamp, LocalAdd, LocalImprover,
+    //        LocalCombined) + Faded Look + Safe download_media URL validation
+    // ------------------------------------------------------------------------
+    {
+        auto is_tool_err = [](const nlohmann::json& res) -> bool {
+            return !res.is_object() || res.value("isError", false);
+        };
+        auto tool_text = [](const nlohmann::json& res) -> std::string {
+            if (!res.is_object() || !res.contains("content") || !res["content"].is_array() || res["content"].empty()) return "";
+            return res["content"][0].value("text", "");
+        };
+
+        const std::string mp4_a = path_to_generic_utf8(tmp_dir / "p09_a.mp4");
+        const std::string mp4_b = path_to_generic_utf8(tmp_dir / "p09_b.mp4");
+        generate_synthetic_test_mp4(mp4_a, 320, 180, 30.0, 2.5, 440.0);
+        generate_synthetic_test_mp4(mp4_b, 320, 180, 30.0, 2.5, 660.0);
+
+        DecoderPool decs(4);
+        McpEngine eng(decs, gpu);
+        eng.call_tool("import_media", {{"paths", nlohmann::json::array({mp4_a, mp4_b})}}, "WaveA-Test");
+        const auto proj0 = eng.snapshot_project();
+        const std::string aid_a = proj0.assets.size() >= 1 ? proj0.assets[0].id : "";
+
+        // Place 2 touching clips of asset A so LocalRamp, LocalZoom, LocalAdd (unused asset B), LocalImprover all have rich state
+        eng.call_tool("add_clip", {{"asset_id", aid_a}, {"track", "V1"}, {"start", 0.0}, {"duration", 2.0}}, "WaveA-Test");
+        eng.call_tool("add_clip", {{"asset_id", aid_a}, {"track", "V1"}, {"start", 2.0}, {"duration", 2.0}}, "WaveA-Test");
+        const auto p_base = eng.snapshot_project();
+        const std::string first_vid_id = p_base.clips.empty() ? "" : p_base.clips[0].id;
+        MagicContext mctx{1.0, first_vid_id};
+
+        const auto p_zoom = plan_magic_fast_path(p_base, "zoom in and out 2x", mctx);
+        const auto p_zoom_off = plan_magic_fast_path(p_base, "remove zoom", mctx);
+        const auto p_ramp_cuts = plan_magic_fast_path(p_base, "ramp into the cuts", mctx);
+        const auto p_ramp_slow = plan_magic_fast_path(p_base, "add a slow-mo moment", mctx);
+        const auto p_add_end = plan_magic_fast_path(p_base, "add one more clip to the end", mctx);
+        const auto p_add_mid = plan_magic_fast_path(p_base, "insert a clip at 0:01", mctx);
+        const auto p_improve = plan_magic_fast_path(p_base, "polish the edit and tighten pacing", mctx);
+        const auto p_faded = plan_magic_fast_path(p_base, "apply faded look to all", mctx);
+        const auto p_combo = plan_magic_fast_path(p_base, "add a clip to the end, add title \"Outro\" at the end, and add captions", mctx);
+
+        bool add_mid_has_blade = false;
+        for (const auto& st : p_add_mid.steps) {
+            if (st.tool == "trim_clip" || st.tool == "split_clip") add_mid_has_blade = true;
+        }
+        const bool routes_ok =
+            p_zoom.matched && p_zoom.route == "local_zoom" && !p_zoom.steps.empty() &&
+            p_zoom.steps[0].arguments.value("zoom", "") == "inOut" &&
+            p_zoom_off.matched && p_zoom_off.route == "local_zoom" &&
+            p_zoom_off.steps[0].arguments.value("zoom", "") == "off" &&
+            p_ramp_cuts.matched && p_ramp_cuts.route == "local_ramp" && !p_ramp_cuts.steps.empty() &&
+            p_ramp_slow.matched && p_ramp_slow.route == "local_ramp" && !p_ramp_slow.steps.empty() &&
+            p_add_end.matched && p_add_end.route == "local_add" && !p_add_end.steps.empty() &&
+            p_add_mid.matched && p_add_mid.route == "local_add" && p_add_mid.steps.size() >= 3 &&
+            add_mid_has_blade &&
+            p_improve.matched && p_improve.route == "local_improver" && !p_improve.steps.empty() &&
+            p_faded.matched && p_faded.route == "color_grade" &&
+            p_faded.steps[0].arguments.value("look", "") == "Faded" &&
+            p_combo.matched && p_combo.route == "local_combined" && p_combo.steps.size() >= 3;
+
+        // Execute LocalZoom + LocalRamp + Faded + LocalCombined steps against real McpEngine (0 tool errors)
+        int exec_errs = 0;
+        auto run_steps = [&](const MagicFastPathPlan& pl) {
+            for (const auto& st : pl.steps) {
+                auto r = eng.call_tool(st.tool, st.arguments, "Magic-FastPath");
+                if (is_tool_err(r)) ++exec_errs;
+            }
+        };
+        run_steps(p_zoom);
+        run_steps(p_ramp_cuts);
+        run_steps(p_faded);
+        run_steps(p_combo);
+
+        check("WAVEA_P09.offline_ai_5_modules_faded_and_mcp_exec",
+              routes_ok && exec_errs == 0,
+              "zoom=" + p_zoom.route + " ramp=" + p_ramp_cuts.route +
+              " add_mid=" + p_add_mid.route + "(" + std::to_string(p_add_mid.steps.size()) + ")" +
+              " imp=" + p_improve.route + " combo=" + p_combo.route + "(" + std::to_string(p_combo.steps.size()) + ")" +
+              " exec_errs=" + std::to_string(exec_errs));
+
+        // Safe download_media: reject non-https scheme, allow legitimate '&' query params through CreateProcessW (no shell error)
+        auto dl_bad = eng.call_tool("download_media", {{"url", "javascript:alert(1)"}}, "WaveA-Test");
+        auto dl_amp = eng.call_tool("download_media", {{"url", "https://127.0.0.1:1/test.mp3?a=1&b=2"}}, "WaveA-Test");
+        const std::string amp_txt = tool_text(dl_amp);
+        const bool amp_not_blocked = amp_txt.find("Invalid character") == std::string::npos &&
+                                     amp_txt.find("control") == std::string::npos &&
+                                     amp_txt.find("https link") == std::string::npos;
+        check("WAVEA_P09.download_media_safe_process_and_ampersand_url",
+              is_tool_err(dl_bad) && is_tool_err(dl_amp) && amp_not_blocked,
+              "amp_msg=" + amp_txt);
+
+        // Sources.txt provenance formatter: honors MCP schema `source_page` + British `licence`, plus legacy `license`/`credit`, and strips CRLF
+        const std::string src_uk = McpEngine::format_download_source_entry(
+            "sunset.mp3",
+            "https://cdn.example.org/sunset.mp3?token=a&b=1",
+            {{"source_page", "https://freemusicarchive.org/track/sunset\nINJECTED"},
+             {"licence", "CC BY 4.0"},
+             {"credit", "Artist X"}},
+            "2026-12-07T00:00:00Z"
+        );
+        const std::string src_us = McpEngine::format_download_source_entry(
+            "theme.wav",
+            "https://cdn.example.org/theme.wav",
+            {{"sourcePage", "https://example.org/theme"}, {"license", "MIT"}},
+            "2026-12-07T00:00:00Z"
+        );
+        const bool uk_ok =
+            src_uk.find("source: https://freemusicarchive.org/track/sunset INJECTED") != std::string::npos &&
+            src_uk.find("licence: CC BY 4.0") != std::string::npos &&
+            src_uk.find("credit: Artist X") != std::string::npos &&
+            std::count(src_uk.begin(), src_uk.end(), '\n') == 1;
+        const bool us_ok =
+            src_us.find("source: https://example.org/theme") != std::string::npos &&
+            src_us.find("licence: MIT") != std::string::npos &&
+            std::count(src_us.begin(), src_us.end(), '\n') == 1;
+        check("WAVEA_P09.download_media_sources_txt_schema_fields", uk_ok && us_ok);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
     std::cout << "=== OpenEditroom v1.1.0 Format & Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
@@ -3816,6 +4381,7 @@ int main(int argc, char** argv) {
         test_v1_2_pro_parity_suite(gpu);
         test_magic_animation_contracts_suite(gpu);
         test_wave2_perf_and_safety_suite(gpu);
+        test_wave_a_p0_parity_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {

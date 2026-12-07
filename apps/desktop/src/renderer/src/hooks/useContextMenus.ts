@@ -4,8 +4,11 @@ import type { FolderDraftMode } from '../components/MediaLibraryPane'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import {
+  freezeClipAtPlayhead,
   isTrackLocked,
   normalizeFolderAssetIds,
+  normalizeLoadedProject,
+  reverseClipsInProject,
   splitProjectAt,
   type Clip,
   type CopiedClipAttributes,
@@ -40,6 +43,7 @@ interface UseContextMenusOptions {
   handleDeleteFolder: (folderId: string) => void
   setFolderDraftMode: (mode: FolderDraftMode) => void
   setFolderDraftName: (name: string) => void
+  selectSingleClip?: (id: string | null) => void
   showToast: (msg: string, ms?: number) => void
 }
 
@@ -63,6 +67,7 @@ export function useContextMenus({
   handleDeleteFolder,
   setFolderDraftMode,
   setFolderDraftName,
+  selectSingleClip,
   showToast
 }: UseContextMenusOptions) {
   const [contextMenu, setContextMenu] = useState<ActiveContextMenu | null>(null)
@@ -80,7 +85,7 @@ export function useContextMenus({
       }
       if (res.roomJson) {
         const parsed = JSON.parse(res.roomJson) as { project?: Project }
-        const nextProj = (parsed.project ?? parsed) as Project
+        const nextProj = normalizeLoadedProject((parsed.project ?? parsed) as Project)
         mutateProject(() => nextProj)
         showToast(`${ex.relinkFile}: ${res.newPath?.split(/[\\/]/).pop() ?? 'OK'}`, 2600)
       }
@@ -151,22 +156,18 @@ export function useContextMenus({
         {
           label: tr.ctxToggleReverse,
           checked: Boolean(clip.reversed),
-          disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio'),
-          onSelect: () =>
-            mutateProject((prev) => ({
-              ...prev,
-              clips: prev.clips.map((c) => (c.id === clip.id ? { ...c, reversed: !c.reversed } : c))
-            }))
+          disabled: locked || (clip.kind !== 'video' && clip.kind !== 'audio') || Boolean(clip.freeze),
+          onSelect: () => mutateProject((prev) => reverseClipsInProject(prev, activeSet))
         },
         {
           label: tr.ctxInsertFreeze,
-          checked: Boolean(clip.freeze),
-          disabled: locked || clip.kind !== 'video',
-          onSelect: () =>
-            mutateProject((prev) => ({
-              ...prev,
-              clips: prev.clips.map((c) => (c.id === clip.id ? { ...c, freeze: !c.freeze } : c))
-            }))
+          disabled: locked || clip.kind !== 'video' || Boolean(clip.freeze),
+          onSelect: () => {
+            const res = freezeClipAtPlayhead(projectRef.current, clip.id, playheadRef.current, 2.0)
+            if (!res.freezeClipId) return
+            mutateProject(() => res.project)
+            selectSingleClip?.(res.freezeClipId)
+          }
         },
         {
           label: `${cleanCtx(tr.ctxToggleMute)}${countSuffix}`,
@@ -219,6 +220,7 @@ export function useContextMenus({
       mutateProject,
       playheadRef,
       projectRef,
+      selectSingleClip,
       selectedClipIdsRef,
       showToast,
       silenceCutBusy,

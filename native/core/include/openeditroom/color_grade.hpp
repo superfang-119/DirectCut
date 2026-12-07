@@ -43,15 +43,6 @@ RGB3 apply_hue_saturation(const RGB3& rgb, const HueSaturation& hs);
 /// Black/White/Midtones Levels adjustment.
 RGB3 apply_levels(const RGB3& rgb, const LevelsAdjust& lv);
 
-/// Source color encoding detected from footage metadata (matching Editroom SourceColor.swift).
-enum class SourceColorSpace {
-    Standard,   // Rec.709 / sRGB
-    HLG,        // BT.2100 HLG (iPhone HDR / Dolby Vision 8.4)
-    PQ,         // SMPTE ST.2084 HDR10
-    AppleLog,   // iPhone 15/16 Pro Apple Log (Rec.2020 primaries)
-    AppleLog2   // iPhone 17 Pro Apple Log 2 (Apple Wide Gamut primaries)
-};
-
 /// Converts an encoded pixel in `space` into Rec.709 [0..1] with smooth highlight roll-off.
 RGB3 convert_source_to_rec709(SourceColorSpace space, const RGB3& rgb);
 

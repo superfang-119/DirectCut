@@ -328,8 +328,11 @@ nlohmann::json McpEngine::tool_definitions() {
         }));
 
     arr.push_back(make_tool("export_status", "Export status",
-        "Lists recent and running export jobs with status and output file.",
-        nlohmann::json::object(), {}, true));
+        "Lists recent and running export jobs with realtime progress, and optionally cancels a running export.",
+        {
+            {"job_id", str_prop("Optional export job_id to filter or cancel.")},
+            {"cancel", bool_prop("Set true to cancel matching running export job(s).")}
+        }, {}, true));
 
     arr.push_back(make_tool("search_media", "Search media",
         "Finds library items by what they show (scene tags/notes) and/or what is said in them (transcripts).",
@@ -384,18 +387,18 @@ nlohmann::json McpEngine::tool_definitions() {
             {"y", num_prop("Vertical offset.")},
             {"focus_x", num_prop("Focus point X (0..1).")},
             {"focus_y", num_prop("Focus point Y (0..1).")},
-            {"zoom", {{"type", "string"}, {"enum", {"in", "in_out", "out", "off"}}}},
+            {"zoom", {{"type", "string"}, {"enum", {"in", "inOut", "in_out", "out", "off"}}}},
             {"zoom_from", num_prop("Start scale for animated zoom.")},
             {"zoom_seconds", num_prop("Duration of zoom move.")},
             {"zoom_start", num_prop("Start offset inside clip.")},
             {"zoom_smooth", bool_prop("Smooth eased zoom.")},
-            {"x_move", {{"type", "string"}, {"enum", {"in", "in_out", "out", "off"}}}},
+            {"x_move", {{"type", "string"}, {"enum", {"in", "inOut", "in_out", "out", "off"}}}},
             {"x_from", num_prop("Starting X offset.")},
             {"from_focus_x", num_prop("Starting focus X (0..1).")},
             {"x_seconds", num_prop("Duration of X move.")},
             {"x_start", num_prop("Start offset inside clip.")},
             {"x_smooth", bool_prop("Smooth eased X move.")},
-            {"y_move", {{"type", "string"}, {"enum", {"in", "in_out", "out", "off"}}}},
+            {"y_move", {{"type", "string"}, {"enum", {"in", "inOut", "in_out", "out", "off"}}}},
             {"y_from", num_prop("Starting Y offset.")},
             {"from_focus_y", num_prop("Starting focus Y (0..1).")},
             {"y_seconds", num_prop("Duration of Y move.")},

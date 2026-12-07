@@ -29,8 +29,16 @@ export interface ColorGrade {
   off: boolean
 }
 
+export type MoveMode = 'in' | 'out' | 'inOut' | 'in_out'
+
+export function normalizeMoveMode(mode: unknown): 'in' | 'out' | 'inOut' {
+  if (mode === 'out') return 'out'
+  if (mode === 'inOut' || mode === 'in_out') return 'inOut'
+  return 'in'
+}
+
 export interface ZoomMove {
-  mode: 'in' | 'out' | 'in_out'
+  mode: MoveMode
   from?: number
   p1: number
   p2: number
@@ -40,7 +48,7 @@ export interface ZoomMove {
 }
 
 export interface AxisMove {
-  mode: 'in' | 'out' | 'in_out'
+  mode: MoveMode
   from: number
   p1: number
   p2: number
@@ -94,6 +102,8 @@ export interface ClipMask {
   feather: number
   corners: number
   shadow: number
+  rotation?: number
+  keepOutside?: boolean
 }
 
 export interface DropShadow {
@@ -193,6 +203,7 @@ export interface MediaAsset {
   height: number
   fps: number
   hasAudio: boolean
+  sourceColor?: string
 }
 
 export interface Clip {
@@ -235,12 +246,23 @@ export interface Marker {
   tint: 'white' | 'yellow' | 'green' | 'blue' | 'purple' | 'red'
 }
 
+export interface CaptionFixItem {
+  start?: number
+  end?: number
+  text?: string
+  [extra: string]: unknown
+}
+
 export interface MagicHistoryEntry {
   id: string
   time: number
   prompt: string
   mode: string
   summary: string
+  // Original Editroom fields preserved for bidirectional .room compatibility
+  text?: string
+  tab?: string
+  date?: number | string
 }
 
 export interface Project {
@@ -257,7 +279,7 @@ export interface Project {
   inPoint?: number
   outPoint?: number
   captions?: CaptionTrack
-  captionFixes?: Record<string, string>
+  captionFixes?: Record<string, string | CaptionFixItem[]>
   folders?: MediaFolder[]
   hiddenMedia?: string[]
   magicHistory?: MagicHistoryEntry[]
@@ -395,8 +417,439 @@ export function clampClipFades(c: Clip): Clip {
   return { ...c, fadeIn, fadeOut }
 }
 
+// ---------- Exact Editroom SpeedRamp math (24-segment Simpson + 40-step bisection) ----------
+
+function safeSpeed(v: number): number {
+  return Number.isFinite(v) && v > 0.01 ? v : 0.01
+}
+
+function logSmoothBlend(a: number, b: number, u: number): number {
+  const clamped = Math.max(0, Math.min(1, u))
+  const e = clamped * clamped * (3 - 2 * clamped)
+  const sa = safeSpeed(a)
+  const sb = safeSpeed(b)
+  return Math.exp(Math.log(sa) + (Math.log(sb) - Math.log(sa)) * e)
+}
+
+export function speedRampSpeedAt(ramp: SpeedRamp, s: number, mid: number): number {
+  const m = safeSpeed(mid)
+  if (s < ramp.inTo) {
+    if (s <= ramp.inFrom) return safeSpeed(ramp.startSpeed)
+    const denom = ramp.inTo - ramp.inFrom
+    if (denom <= 1e-9) return m
+    return logSmoothBlend(ramp.startSpeed, m, (s - ramp.inFrom) / denom)
+  }
+  if (s > ramp.outFrom) {
+    if (s >= ramp.outTo) return safeSpeed(ramp.endSpeed)
+    const denom = ramp.outTo - ramp.outFrom
+    if (denom <= 1e-9) return safeSpeed(ramp.endSpeed)
+    return logSmoothBlend(m, ramp.endSpeed, (s - ramp.outFrom) / denom)
+  }
+  return m
+}
+
+function speedRampPiece(ramp: SpeedRamp, a: number, b: number, mid: number): number {
+  if (b <= a) return 0
+  const va = speedRampSpeedAt(ramp, a, mid)
+  const vb = speedRampSpeedAt(ramp, b, mid)
+  const vm = speedRampSpeedAt(ramp, (a + b) * 0.5, mid)
+  if (Math.abs(va - vb) < 1e-12 && Math.abs(va - vm) < 1e-12) {
+    return (b - a) / va
+  }
+  const n = 24
+  const h = (b - a) / n
+  let sum = 1 / va + 1 / vb
+  for (let i = 1; i < n; i++) {
+    sum += (i % 2 === 0 ? 2 : 4) / speedRampSpeedAt(ramp, a + i * h, mid)
+  }
+  return (sum * h) / 3
+}
+
+export function speedRampSpan(ramp: SpeedRamp, s0: number, s1: number, mid: number): number {
+  if (s1 < s0) return -speedRampSpan(ramp, s1, s0, mid)
+  const marks = [ramp.inFrom, ramp.inTo, ramp.outFrom, ramp.outTo, s1].sort((x, y) => x - y)
+  let total = 0
+  let a = s0
+  for (const m of marks) {
+    if (m <= a) continue
+    const b = Math.min(m, s1)
+    total += speedRampPiece(ramp, a, b, mid)
+    a = b
+    if (a >= s1) break
+  }
+  return total
+}
+
+function speedRampSolve(ramp: SpeedRamp, a: number, b: number, time: number, mid: number): number {
+  let lo = 0
+  let hi = 1
+  for (let i = 0; i < 40; i++) {
+    const m = (lo + hi) * 0.5
+    if (Math.abs(speedRampSpan(ramp, a, a + (b - a) * m, mid)) < time) lo = m
+    else hi = m
+  }
+  return a + (b - a) * ((lo + hi) * 0.5)
+}
+
+export function speedRampSourceAt(ramp: SpeedRamp, s0: number, dt: number, mid: number): number {
+  if (Math.abs(dt) < 1e-12) return s0
+  const forward = dt > 0
+  let left = Math.abs(dt)
+  let a = s0
+  const rawMarks = [ramp.inFrom, ramp.inTo, ramp.outFrom, ramp.outTo]
+  const stops = forward
+    ? rawMarks.filter((m) => m > s0).sort((x, y) => x - y)
+    : rawMarks.filter((m) => m < s0).sort((x, y) => y - x)
+
+  for (const m of stops) {
+    const t = Math.abs(speedRampSpan(ramp, a, m, mid))
+    if (t >= left) return speedRampSolve(ramp, a, m, left, mid)
+    left -= t
+    a = m
+  }
+  const v = speedRampSpeedAt(ramp, forward ? a + 1e-9 : a - 1e-9, mid)
+  return a + (forward ? 1 : -1) * left * v
+}
+
+export function speedRampMirrored(ramp: SpeedRamp, assetLength: number): SpeedRamp {
+  return {
+    inFrom: assetLength - ramp.outTo,
+    inTo: assetLength - ramp.outFrom,
+    outFrom: assetLength - ramp.inTo,
+    outTo: assetLength - ramp.inFrom,
+    startSpeed: ramp.endSpeed,
+    endSpeed: ramp.startSpeed
+  }
+}
+
+export function clipPlaysSource(c: Clip): boolean {
+  return (c.kind === 'video' || c.kind === 'audio') && !c.freeze
+}
+
+export function clipSourceTimeAt(c: Clip, timelineSec: number): number {
+  if (!clipPlaysSource(c)) return c.sourceStart
+  const dt = timelineSec - c.start
+  if (c.ramp) return speedRampSourceAt(c.ramp, c.sourceStart, dt, safeSpeed(c.speed))
+  return c.sourceStart + dt * safeSpeed(c.speed)
+}
+
+export function clipSourceLength(c: Clip): number {
+  if (!clipPlaysSource(c)) return c.duration * safeSpeed(c.speed)
+  if (c.ramp) return Math.max(0, clipSourceTimeAt(c, c.start + c.duration) - c.sourceStart)
+  return Math.max(0, c.duration * safeSpeed(c.speed))
+}
+
+// ---------- ZoomMove / AxisMove keyframe fit & shift on trim/split ----------
+
+function fitCurveMove<T extends ZoomMove | AxisMove>(mv: T, length: number): T {
+  const L = Math.max(0, length)
+  const clamp = (v: number): number => Math.min(Math.max(v, 0), L)
+  const p1 = clamp(mv.p1)
+  const p2 = Math.max(p1, clamp(mv.p2))
+  const p3 = Math.max(p2, clamp(mv.p3))
+  const p4 = Math.max(p3, clamp(mv.p4))
+  return { ...mv, mode: normalizeMoveMode(mv.mode), p1, p2, p3, p4 }
+}
+
+function shiftCurveMove<T extends ZoomMove | AxisMove>(mv: T, delta: number, length: number): T {
+  return fitCurveMove(
+    { ...mv, p1: mv.p1 - delta, p2: mv.p2 - delta, p3: mv.p3 - delta, p4: mv.p4 - delta },
+    length
+  )
+}
+
+export function fitClipTransform(tf: ClipTransform | undefined, length: number): ClipTransform | undefined {
+  if (!tf) return undefined
+  if (!tf.zoom && !tf.xMove && !tf.yMove) return { ...tf }
+  return {
+    ...tf,
+    zoom: tf.zoom ? fitCurveMove(tf.zoom, length) : undefined,
+    xMove: tf.xMove ? fitCurveMove(tf.xMove, length) : undefined,
+    yMove: tf.yMove ? fitCurveMove(tf.yMove, length) : undefined
+  }
+}
+
+export function shiftClipTransform(
+  tf: ClipTransform | undefined,
+  delta: number,
+  length: number
+): ClipTransform | undefined {
+  if (!tf) return undefined
+  if (!tf.zoom && !tf.xMove && !tf.yMove) return { ...tf }
+  return {
+    ...tf,
+    zoom: tf.zoom ? shiftCurveMove(tf.zoom, delta, length) : undefined,
+    xMove: tf.xMove ? shiftCurveMove(tf.xMove, delta, length) : undefined,
+    yMove: tf.yMove ? shiftCurveMove(tf.yMove, delta, length) : undefined
+  }
+}
+
+export function trimClipHeadTo(c: Clip, newStart: number): Clip {
+  const oldEnd = c.start + c.duration
+  const clampedStart = Math.max(0, Math.min(oldEnd - 1e-4, newStart))
+  const delta = clampedStart - c.start
+  const nextDur = Math.max(1e-4, oldEnd - clampedStart)
+  const nextSource = clipPlaysSource(c) ? Math.max(0, clipSourceTimeAt(c, clampedStart)) : c.sourceStart
+  return clampClipFades({
+    ...c,
+    start: clampedStart,
+    duration: nextDur,
+    sourceStart: nextSource,
+    transform: shiftClipTransform(c.transform, delta, nextDur)
+  })
+}
+
+export function trimClipTailTo(c: Clip, newEnd: number): Clip {
+  const nextDur = Math.max(1e-4, newEnd - c.start)
+  return clampClipFades({
+    ...c,
+    duration: nextDur,
+    transform: fitClipTransform(c.transform, nextDur)
+  })
+}
+
+export function cloneClipDeep(c: Clip): Clip {
+  return {
+    ...c,
+    color: { ...c.color },
+    text: {
+      ...c.text,
+      color: { ...c.text.color },
+      outline: c.text.outline ? { ...c.text.outline, color: { ...c.text.outline.color } } : undefined,
+      shadow: c.text.shadow ? { ...c.text.shadow, color: { ...c.text.shadow.color } } : undefined
+    },
+    grade: c.grade
+      ? {
+          ...c.grade,
+          shadows: { ...c.grade.shadows },
+          midtones: { ...c.grade.midtones },
+          highlights: { ...c.grade.highlights }
+        }
+      : undefined,
+    transform: c.transform
+      ? {
+          ...c.transform,
+          zoom: c.transform.zoom ? { ...c.transform.zoom, mode: normalizeMoveMode(c.transform.zoom.mode) } : undefined,
+          xMove: c.transform.xMove ? { ...c.transform.xMove, mode: normalizeMoveMode(c.transform.xMove.mode) } : undefined,
+          yMove: c.transform.yMove ? { ...c.transform.yMove, mode: normalizeMoveMode(c.transform.yMove.mode) } : undefined
+        }
+      : undefined,
+    transitionIn: c.transitionIn ? { ...c.transitionIn } : undefined,
+    ramp: c.ramp ? { ...c.ramp } : undefined,
+    mask: c.mask ? { ...c.mask } : undefined,
+    hueSaturation: c.hueSaturation
+      ? {
+          on: c.hueSaturation.on,
+          shifts: Object.fromEntries(
+            Object.entries(c.hueSaturation.shifts || {}).map(([k, v]) => [k, { ...v }])
+          )
+        }
+      : undefined,
+    levels: c.levels ? { ...c.levels } : undefined,
+    dropShadow: c.dropShadow ? { ...c.dropShadow, color: { ...c.dropShadow.color } } : undefined,
+    greenScreen: c.greenScreen ? { ...c.greenScreen } : undefined,
+    voiceIsolation: c.voiceIsolation ? { ...c.voiceIsolation } : undefined
+  }
+}
+
+// ---------- Bidirectional .room Schema Normalization ----------
+
+export function normalizeMagicHistory(raw: unknown): MagicHistoryEntry[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const seen = new Set<string>()
+  const normalized: MagicHistoryEntry[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i] as Record<string, unknown> | null
+    if (!item || typeof item !== 'object') continue
+    const promptText =
+      typeof item.prompt === 'string' && item.prompt.trim()
+        ? item.prompt.trim()
+        : typeof item.text === 'string' && item.text.trim()
+          ? item.text.trim()
+          : ''
+    if (!promptText) continue
+    const dedupKey = promptText.toLowerCase()
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    let timeMs = Date.now()
+    if (typeof item.time === 'number' && Number.isFinite(item.time)) {
+      timeMs = item.time
+    } else if (typeof item.date === 'number' && Number.isFinite(item.date)) {
+      // Apple Reference Date (2001-01-01) or Unix epoch seconds/ms
+      if (item.date > 1e12) timeMs = item.date
+      else if (item.date > 1e9) timeMs = item.date * 1000
+      else timeMs = (item.date + 978307200) * 1000
+    } else if (typeof item.date === 'string') {
+      const parsed = Date.parse(item.date)
+      if (!Number.isNaN(parsed)) timeMs = parsed
+    }
+    const mode =
+      typeof item.mode === 'string' && item.mode
+        ? item.mode
+        : typeof item.tab === 'string' && item.tab
+          ? item.tab
+          : 'magic'
+    const summary = typeof item.summary === 'string' ? item.summary : promptText
+    const id = typeof item.id === 'string' && item.id ? item.id : `mh-${Math.round(timeMs)}-${i}`
+    normalized.push({
+      id,
+      time: timeMs,
+      prompt: promptText,
+      mode,
+      summary,
+      ...(typeof item.text === 'string' ? { text: item.text } : {}),
+      ...(typeof item.tab === 'string' ? { tab: item.tab } : {}),
+      ...(item.date !== undefined ? { date: item.date as number | string } : {})
+    })
+  }
+  return normalized.length > 0 ? normalized.slice(0, 20) : undefined
+}
+
+export function normalizeLoadedProject(raw: Project): Project {
+  const nextClips = (raw.clips ?? []).map((c) => {
+    let changed = false
+    let nextTf = c.transform
+    if (nextTf) {
+      const zMode = nextTf.zoom ? normalizeMoveMode(nextTf.zoom.mode) : undefined
+      const xMode = nextTf.xMove ? normalizeMoveMode(nextTf.xMove.mode) : undefined
+      const yMode = nextTf.yMove ? normalizeMoveMode(nextTf.yMove.mode) : undefined
+      if (
+        (nextTf.zoom && zMode !== nextTf.zoom.mode) ||
+        (nextTf.xMove && xMode !== nextTf.xMove.mode) ||
+        (nextTf.yMove && yMode !== nextTf.yMove.mode)
+      ) {
+        nextTf = {
+          ...nextTf,
+          zoom: nextTf.zoom ? { ...nextTf.zoom, mode: zMode! } : undefined,
+          xMove: nextTf.xMove ? { ...nextTf.xMove, mode: xMode! } : undefined,
+          yMove: nextTf.yMove ? { ...nextTf.yMove, mode: yMode! } : undefined
+        }
+        changed = true
+      }
+    }
+    let nextMask = c.mask
+    if (nextMask) {
+      const legacyKeepOutside = (nextMask as unknown as { keep_outside?: boolean }).keep_outside
+      if (nextMask.keepOutside === undefined && typeof legacyKeepOutside === 'boolean') {
+        nextMask = { ...nextMask, keepOutside: legacyKeepOutside }
+        changed = true
+      }
+    }
+    let nextLevels = c.levels
+    if (nextLevels && !nextLevels.on && Math.abs(nextLevels.midtones - 0.5) < 1e-6) {
+      // Upgrade untouched legacy 0.5 neutral default to Editroom gamma 1.0 neutral default
+      nextLevels = { ...nextLevels, midtones: 1.0 }
+      changed = true
+    }
+    if (!changed) return c
+    return {
+      ...c,
+      ...(nextTf ? { transform: nextTf } : {}),
+      ...(nextMask ? { mask: nextMask } : {}),
+      ...(nextLevels ? { levels: nextLevels } : {})
+    }
+  })
+
+  const nextHistory = normalizeMagicHistory(raw.magicHistory)
+  return {
+    ...raw,
+    clips: nextClips,
+    ...(nextHistory ? { magicHistory: nextHistory } : raw.magicHistory ? { magicHistory: undefined } : {})
+  }
+}
+
+// ---------- Overwrite Overlap Resolution (1:1 Editroom Project.resolveOverlaps) ----------
+
+export function resolveOverlapsInProject(p: Project, keepingIds: Set<string>): Project {
+  if (keepingIds.size === 0) return p
+  const eps = 1e-6
+  let clips = p.clips.map((c) => c)
+  const rights = new Map<string, { link: string; from: number; to: number }>()
+
+  const winners = clips.filter((c) => keepingIds.has(c.id))
+  for (const m of winners) {
+    const mEnd = m.start + m.duration
+    const result: Clip[] = []
+    for (const c of clips) {
+      const cEnd = c.start + c.duration
+      if (
+        keepingIds.has(c.id) ||
+        c.trackID !== m.trackID ||
+        cEnd <= m.start + eps ||
+        c.start >= mEnd - eps
+      ) {
+        result.push(c)
+        continue
+      }
+      const hasHead = c.start < m.start - eps
+      const hasTail = cEnd > mEnd + eps
+      if (hasHead && hasTail) {
+        const rightBase = cloneClipDeep(c)
+        rightBase.id = makeUuid()
+        rightBase.linkID = undefined
+        rightBase.fadeIn = 0
+        rightBase.transitionIn = undefined
+        const right = trimClipHeadTo(rightBase, mEnd)
+        if (c.linkID) {
+          rights.set(right.id, { link: c.linkID, from: m.start, to: mEnd })
+        }
+        const leftBase: Clip = { ...c, fadeOut: 0 }
+        const left = trimClipTailTo(leftBase, m.start)
+        result.push(left, right)
+      } else if (hasHead) {
+        result.push(trimClipTailTo(c, m.start))
+      } else if (hasTail) {
+        const trimmed = trimClipHeadTo({ ...c, transitionIn: undefined }, mEnd)
+        result.push(trimmed)
+      }
+      // else completely covered by m -> removed
+    }
+    clips = result
+  }
+
+  // Re-link right-hand split pieces when both a video and audio partner were cut at the same boundary;
+  // leave single-side splits unlinked to avoid orphan linkIDs.
+  if (rights.size > 0) {
+    const groups = new Map<string, string[]>()
+    for (const [rightId, meta] of rights.entries()) {
+      const key = `${meta.link}|${Math.round(meta.from * 1000)}|${Math.round(meta.to * 1000)}`
+      const arr = groups.get(key) ?? []
+      arr.push(rightId)
+      groups.set(key, arr)
+    }
+    const clipById = new Map<string, number>()
+    clips.forEach((c, i) => clipById.set(c.id, i))
+    for (const ids of groups.values()) {
+      if (ids.length <= 1) continue
+      const trackKinds = new Set<string>()
+      for (const id of ids) {
+        const idx = clipById.get(id)
+        if (idx === undefined) continue
+        trackKinds.add(clips[idx].kind === 'audio' ? 'audio' : 'video')
+      }
+      if (trackKinds.size <= 1) continue
+      const sharedLink = makeUuid()
+      for (const id of ids) {
+        const idx = clipById.get(id)
+        if (idx !== undefined) {
+          clips[idx] = { ...clips[idx], linkID: sharedLink }
+        }
+      }
+    }
+  }
+
+  // Clear orphaned linkIDs when a partner was completely overwritten and only 1 clip retains that linkID.
+  const linkCounts = new Map<string, number>()
+  for (const c of clips) {
+    if (c.linkID) linkCounts.set(c.linkID, (linkCounts.get(c.linkID) ?? 0) + 1)
+  }
+  clips = clips.map((c) => (c.linkID && (linkCounts.get(c.linkID) ?? 0) <= 1 ? { ...c, linkID: undefined } : c))
+
+  return { ...p, clips }
+}
+
 export function splitProjectAt(p: Project, time: number, targetIds?: Set<string>): Project {
-  const minDur = 1 / Math.max(1, p.fps)
+  const minDur = 0.5 / Math.max(1, p.fps)
   const nextClips: Clip[] = []
   const linkMap = new Map<string, string>()
 
@@ -411,24 +864,18 @@ export function splitProjectAt(p: Project, time: number, targetIds?: Set<string>
       nextClips.push(c)
       continue
     }
-    const leftDur = time - c.start
-    const rightDur = end - time
     let rightLink = c.linkID
     if (c.linkID) {
       if (!linkMap.has(c.linkID)) linkMap.set(c.linkID, makeUuid())
       rightLink = linkMap.get(c.linkID)
     }
-    const left: Clip = { ...c, duration: leftDur, fadeOut: Math.min(c.fadeOut, leftDur) }
-    const right: Clip = {
-      ...c,
-      id: makeUuid(),
-      linkID: rightLink,
-      start: time,
-      duration: rightDur,
-      sourceStart: c.kind === 'video' || c.kind === 'audio' ? c.sourceStart + leftDur * c.speed : c.sourceStart,
-      fadeIn: Math.min(c.fadeIn, rightDur),
-      transitionIn: undefined
-    }
+    const left = trimClipTailTo({ ...c, fadeOut: 0 }, time)
+    const rightClone = cloneClipDeep(c)
+    rightClone.id = makeUuid()
+    rightClone.linkID = rightLink
+    rightClone.fadeIn = 0
+    rightClone.transitionIn = undefined
+    const right = trimClipHeadTo(rightClone, time)
     nextClips.push(left, right)
   }
 
@@ -494,15 +941,12 @@ export function rippleTrimHead(p: Project, clipId: string, time: number): { proj
   const trackShifts = new Map<string, { afterTime: number; delta: number }>()
   const nextClips = p.clips.map((c) => {
     if (!groupIds.has(c.id)) return { ...c }
-    const delta = time - c.start
-    trackShifts.set(c.trackID, { afterTime: c.start + c.duration, delta })
-    const playsSource = (c.kind === 'video' || c.kind === 'audio') && !c.freeze
-    const nextSource = playsSource ? Math.max(0, c.sourceStart + delta * c.speed) : c.sourceStart
-    return clampClipFades({
-      ...c,
-      duration: c.duration - delta,
-      sourceStart: nextSource
-    })
+    const origStart = c.start
+    const delta = time - origStart
+    trackShifts.set(c.trackID, { afterTime: origStart + c.duration, delta })
+    const trimmed = trimClipHeadTo(c, time)
+    // Ripple head pulls the trimmed clip back to its original start position.
+    return { ...trimmed, start: origStart }
   })
 
   for (const c of nextClips) {
@@ -545,10 +989,7 @@ export function rippleTrimTail(p: Project, clipId: string, time: number): { proj
     const oldEnd = c.start + c.duration
     const delta = oldEnd - time
     trackShifts.set(c.trackID, { oldEnd, delta })
-    return clampClipFades({
-      ...c,
-      duration: time - c.start
-    })
+    return trimClipTailTo(c, time)
   })
 
   for (const c of nextClips) {
@@ -560,6 +1001,128 @@ export function rippleTrimTail(p: Project, clipId: string, time: number): { proj
   }
 
   return { project: { ...p, clips: nextClips }, trimmed: true }
+}
+
+export function freezeClipAtPlayhead(
+  p: Project,
+  clipId: string,
+  playheadSec: number,
+  holdSec = 2.0
+): { project: Project; freezeClipId: string | null } {
+  const target = p.clips.find((c) => c.id === clipId)
+  if (!target || target.kind !== 'video' || target.freeze || isTrackLocked(p, target.trackID)) {
+    return { project: p, freezeClipId: null }
+  }
+
+  const fps = Math.max(1, p.fps || 30)
+  const snapFrame = (t: number): number => Math.round(t * fps) / fps
+  let cutT = snapFrame(playheadSec)
+  // If playhead is outside clip bounds, fall back cleanly to the clip midpoint so right-click always works.
+  if (cutT < target.start - 1e-4 || cutT >= target.start + target.duration - 1e-4) {
+    cutT = snapFrame(target.start + target.duration * 0.5)
+  }
+  cutT = Math.max(target.start, Math.min(target.start + target.duration - 1 / fps, cutT))
+
+  let source = clipSourceTimeAt(target, cutT)
+  if (target.reversed) {
+    const assetLen = p.assets.find((a) => a.id === target.assetID)?.duration
+    if (assetLen && assetLen > 0) {
+      source = Math.max(0, assetLen - source - 0.001)
+    }
+  }
+
+  // Expand linked video+audio group for synchronized splitting
+  const groupIds = new Set<string>([target.id])
+  if (target.linkID) {
+    for (const c of p.clips) {
+      if (c.linkID === target.linkID && !isTrackLocked(p, c.trackID)) groupIds.add(c.id)
+    }
+  }
+
+  let next = splitProjectAt(p, cutT, groupIds)
+  const affectedTracks = new Set<string>()
+  for (const c of next.clips) {
+    if (groupIds.has(c.id)) affectedTracks.add(c.trackID)
+  }
+  affectedTracks.add(target.trackID)
+
+  // Shift every clip starting at or after cutT on affected tracks (plus their unlocked linked partners)
+  const shifting = new Set<string>()
+  for (const c of next.clips) {
+    if (affectedTracks.has(c.trackID) && !isTrackLocked(next, c.trackID) && c.start >= cutT - 1e-5) {
+      shifting.add(c.id)
+    }
+  }
+  for (const c of next.clips) {
+    if (c.linkID && !isTrackLocked(next, c.trackID)) {
+      const partnerShifting = next.clips.some((o) => o.linkID === c.linkID && shifting.has(o.id))
+      if (partnerShifting) shifting.add(c.id)
+    }
+  }
+
+  const shiftedClips = next.clips.map((c) => (shifting.has(c.id) ? { ...c, start: c.start + holdSec } : c))
+  const freezeId = makeUuid()
+  const baseClone = cloneClipDeep(target)
+  const freezeClip: Clip = {
+    ...baseClone,
+    id: freezeId,
+    linkID: undefined,
+    start: cutT,
+    duration: holdSec,
+    sourceStart: Math.max(0, source),
+    speed: 1,
+    freeze: true,
+    reversed: undefined,
+    ramp: undefined,
+    fadeIn: 0,
+    fadeOut: 0,
+    transitionIn: undefined,
+    transform: baseClone.transform
+      ? { scale: baseClone.transform.scale, x: baseClone.transform.x, y: baseClone.transform.y }
+      : undefined
+  }
+
+  next = { ...next, clips: [...shiftedClips, freezeClip] }
+  const keeping = new Set<string>(shifting)
+  keeping.add(freezeId)
+  next = resolveOverlapsInProject(next, keeping)
+  return { project: next, freezeClipId: freezeId }
+}
+
+export function reverseClipsInProject(p: Project, clipIds: Set<string>): Project {
+  if (clipIds.size === 0) return p
+  let primary: Clip | undefined
+  const groupIds = new Set<string>()
+  for (const c of p.clips) {
+    if (!clipIds.has(c.id) || !clipPlaysSource(c) || isTrackLocked(p, c.trackID)) continue
+    if (!primary) primary = c
+    groupIds.add(c.id)
+    if (c.linkID) {
+      for (const o of p.clips) {
+        if (o.linkID === c.linkID && clipPlaysSource(o) && !isTrackLocked(p, o.trackID)) {
+          groupIds.add(o.id)
+        }
+      }
+    }
+  }
+  if (!primary || groupIds.size === 0) return p
+  const backwards = !primary.reversed
+
+  const nextClips = p.clips.map((c) => {
+    if (!groupIds.has(c.id)) return c
+    const assetLen = p.assets.find((a) => a.id === c.assetID)?.duration
+    const srcLen = clipSourceLength(c)
+    const totalLen = assetLen && assetLen > 0 ? assetLen : c.sourceStart + srcLen
+    const nextSourceStart = Math.max(0, totalLen - (c.sourceStart + srcLen))
+    const nextRamp = c.ramp ? speedRampMirrored(c.ramp, totalLen) : undefined
+    return {
+      ...c,
+      sourceStart: nextSourceStart,
+      ramp: nextRamp,
+      reversed: backwards ? true : undefined
+    }
+  })
+  return { ...p, clips: nextClips }
 }
 
 export function closeAllGaps(p: Project): { project: Project; changed: boolean } {
@@ -593,47 +1156,8 @@ export function closeAllGaps(p: Project): { project: Project; changed: boolean }
 }
 
 export function duplicateClipInProject(p: Project, clipId: string): { project: Project; newClipId: string | null } {
-  const orig = p.clips.find((c) => c.id === clipId)
-  if (!orig || isTrackLocked(p, orig.trackID)) return { project: p, newClipId: null }
-
-  const group = orig.linkID
-    ? p.clips.filter((c) => c.linkID === orig.linkID && !isTrackLocked(p, c.trackID))
-    : [orig]
-  const newLinkId = orig.linkID && group.length > 1 ? makeUuid() : undefined
-  const offset = orig.duration
-
-  let primaryNewId: string | null = null
-  const clones: Clip[] = group.map((c) => {
-    const clonedId = makeUuid()
-    if (c.id === orig.id) primaryNewId = clonedId
-    return {
-      ...c,
-      id: clonedId,
-      linkID: newLinkId,
-      start: c.start + offset,
-      transitionIn: undefined,
-      color: { ...c.color },
-      text: {
-        ...c.text,
-        color: { ...c.text.color },
-        outline: c.text.outline ? { ...c.text.outline, color: { ...c.text.outline.color } } : undefined,
-        shadow: c.text.shadow ? { ...c.text.shadow, color: { ...c.text.shadow.color } } : undefined
-      },
-      grade: c.grade
-        ? {
-            ...c.grade,
-            shadows: { ...c.grade.shadows },
-            midtones: { ...c.grade.midtones },
-            highlights: { ...c.grade.highlights }
-          }
-        : undefined
-    }
-  })
-
-  return {
-    project: { ...p, clips: [...p.clips, ...clones] },
-    newClipId: primaryNewId
-  }
+  const res = duplicateClipsInProject(p, new Set([clipId]))
+  return { project: res.project, newClipId: res.primaryNewId }
 }
 
 export type ClipAttributeCategory = 'grade' | 'effects' | 'transform' | 'audio'
@@ -806,32 +1330,18 @@ export function duplicateClipsInProject(
       newLink = linkRemap.get(c.linkID)
     }
     newClipIds.push(newId)
-    clones.push({
-      ...c,
-      id: newId,
-      linkID: newLink,
-      start: c.start + offset,
-      transitionIn: undefined,
-      color: { ...c.color },
-      text: {
-        ...c.text,
-        color: { ...c.text.color },
-        outline: c.text.outline ? { ...c.text.outline, color: { ...c.text.outline.color } } : undefined,
-        shadow: c.text.shadow ? { ...c.text.shadow, color: { ...c.text.shadow.color } } : undefined
-      },
-      grade: c.grade
-        ? {
-            ...c.grade,
-            shadows: { ...c.grade.shadows },
-            midtones: { ...c.grade.midtones },
-            highlights: { ...c.grade.highlights }
-          }
-        : undefined
-    })
+    const cloned = cloneClipDeep(c)
+    cloned.id = newId
+    cloned.linkID = newLink
+    cloned.start = c.start + offset
+    cloned.transitionIn = undefined
+    clones.push(cloned)
   }
 
+  const withClones: Project = { ...p, clips: [...p.clips, ...clones] }
+  const resolved = resolveOverlapsInProject(withClones, new Set(newClipIds))
   return {
-    project: { ...p, clips: [...p.clips, ...clones] },
+    project: resolved,
     newClipIds,
     primaryNewId: primaryNewId ?? newClipIds[0] ?? null
   }
@@ -867,7 +1377,8 @@ export function dropAssetOntoTimeline(
       color: { r: 0.16, g: 0.16, b: 0.2, a: 1 },
       text: defaultTextStyle('Text')
     }
-    return { project: { ...p, clips: [...p.clips, clip] }, primaryClipId: id }
+    const resolved = resolveOverlapsInProject({ ...p, clips: [...p.clips, clip] }, new Set([id]))
+    return { project: resolved, primaryClipId: id }
   }
 
   const videoTrack =
@@ -917,7 +1428,11 @@ export function dropAssetOntoTimeline(
     })
   }
 
-  return { project: { ...p, clips: [...p.clips, ...added] }, primaryClipId: vidId }
+  const resolved = resolveOverlapsInProject(
+    { ...p, clips: [...p.clips, ...added] },
+    new Set(added.map((c) => c.id))
+  )
+  return { project: resolved, primaryClipId: vidId }
 }
 
 export type ScopeMode = 'histogram' | 'waveform' | 'parade'

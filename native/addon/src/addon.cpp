@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -50,6 +52,20 @@ struct EngineState {
     std::unordered_set<std::string> audio_queued_assets;
     bool audio_stop = false;
     std::thread audio_worker;
+
+    // Guards PlaybackGate begin/end against redundant play/pause calls.
+    std::atomic<bool> playback_gate_held{false};
+
+    // Active cancellable export job tokens (jobId -> cancel_flag).
+    std::mutex export_cancel_mu;
+    std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> export_cancel_flags;
+
+    void cancel_all_exports() {
+        std::lock_guard<std::mutex> lk(export_cancel_mu);
+        for (auto& [_, flag] : export_cancel_flags) {
+            if (flag) flag->store(true, std::memory_order_release);
+        }
+    }
 
     EngineState() : mcp(decoders, gpu) {}
 
@@ -185,6 +201,7 @@ Napi::Object probe_result_to_js(Napi::Env env, const openeditroom::MediaProbeRes
     obj.Set("height", res.asset.height);
     obj.Set("fps", res.asset.fps);
     obj.Set("hasAudio", res.asset.has_audio);
+    obj.Set("sourceColor", openeditroom::source_color_to_string(res.asset.source_color));
     obj.Set("videoCodec", res.video_codec);
     obj.Set("audioCodec", res.audio_codec);
     return obj;
@@ -285,16 +302,17 @@ private:
 
 class WaveformWorker : public Napi::AsyncWorker {
 public:
-    WaveformWorker(Napi::Env env, std::string path, int peaks_per_sec)
+    WaveformWorker(Napi::Env env, std::string path, int peaks_per_sec, bool reversed = false)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           path_(std::move(path)),
-          peaks_per_sec_(peaks_per_sec) {}
+          peaks_per_sec_(peaks_per_sec),
+          reversed_(reversed) {}
 
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
-        wf_ = openeditroom::extract_waveform(path_, peaks_per_sec_);
+        wf_ = openeditroom::extract_waveform(path_, peaks_per_sec_, reversed_);
     }
 
     void OnOK() override {
@@ -317,6 +335,7 @@ private:
     Napi::Promise::Deferred deferred_;
     std::string path_;
     int peaks_per_sec_;
+    bool reversed_ = false;
     openeditroom::WaveformData wf_;
 };
 
@@ -412,7 +431,11 @@ Napi::Value InitEngine(const Napi::CallbackInfo& info) {
 
 Napi::Value ShutdownEngine(const Napi::CallbackInfo& info) {
     auto& st = state();
+    st.cancel_all_exports();
     st.stop_audio_loader();
+    if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
+        openeditroom::PlaybackGate::shared().end_playback();
+    }
     std::lock_guard<std::mutex> lk(st.mu);
     st.audio.shutdown();
     st.decoders.clear();
@@ -473,7 +496,8 @@ Napi::Value ExtractWaveformAsync(const Napi::CallbackInfo& info) {
     }
     const std::string path = info[0].As<Napi::String>().Utf8Value();
     const int peaks_per_sec = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().Int32Value() : 50;
-    auto* worker = new WaveformWorker(env, path, peaks_per_sec);
+    const bool reversed = (info.Length() >= 3 && info[2].IsBoolean()) ? info[2].As<Napi::Boolean>().Value() : false;
+    auto* worker = new WaveformWorker(env, path, peaks_per_sec, reversed);
     auto promise = worker->Promise();
     worker->Queue();
     return promise;
@@ -621,11 +645,15 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
     auto& st = state();
 
     if (cmd == "play") {
-        openeditroom::PlaybackGate::shared().begin_playback();
+        if (!st.playback_gate_held.exchange(true, std::memory_order_acq_rel)) {
+            openeditroom::PlaybackGate::shared().begin_playback();
+        }
         st.audio.play();
     } else if (cmd == "pause") {
         st.audio.pause();
-        openeditroom::PlaybackGate::shared().end_playback();
+        if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
+            openeditroom::PlaybackGate::shared().end_playback();
+        }
     } else if (cmd == "seek" && info.Length() >= 2) {
         st.audio.seek(info[1].As<Napi::Number>().DoubleValue());
     } else if (cmd == "scrub" && info.Length() >= 2) {
@@ -652,6 +680,62 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
     return obj;
 }
 
+openeditroom::ExportOptions parse_export_options_json(const nlohmann::json& j) {
+    openeditroom::ExportOptions opts;
+    if (!j.is_object()) return opts;
+    if (j.contains("outputPath") && j["outputPath"].is_string()) {
+        opts.output_path = j["outputPath"].get<std::string>();
+    } else if (j.contains("output_path") && j["output_path"].is_string()) {
+        opts.output_path = j["output_path"].get<std::string>();
+    }
+    if (j.contains("format") && j["format"].is_string()) {
+        const std::string fmt_s = j["format"].get<std::string>();
+        if (fmt_s == "wav" || fmt_s == "audio") opts.format = openeditroom::ExportFormat::Wav;
+        else if (fmt_s == "mov") opts.format = openeditroom::ExportFormat::Mov;
+        else opts.format = openeditroom::ExportFormat::Mp4;
+    }
+    if (j.contains("codec") && j["codec"].is_string()) {
+        const std::string c_s = j["codec"].get<std::string>();
+        if (c_s == "hevc10") opts.codec = openeditroom::ExportCodec::Hevc10;
+        else if (c_s == "prores422hq") { opts.codec = openeditroom::ExportCodec::ProRes422HQ; opts.format = openeditroom::ExportFormat::Mov; }
+        else if (c_s == "prores4444") { opts.codec = openeditroom::ExportCodec::ProRes4444; opts.format = openeditroom::ExportFormat::Mov; }
+        else if (c_s == "hevc") opts.codec = openeditroom::ExportCodec::Hevc;
+        else opts.codec = openeditroom::ExportCodec::H264;
+    }
+    if (j.contains("colorSpace") && j["colorSpace"].is_string()) {
+        const std::string cs_s = j["colorSpace"].get<std::string>();
+        if (cs_s == "hlg") opts.color_space = openeditroom::ExportColorSpace::HdrHlg;
+        else if (cs_s == "pq") opts.color_space = openeditroom::ExportColorSpace::HdrPq;
+        else opts.color_space = openeditroom::ExportColorSpace::Sdr709;
+    } else if (j.contains("color_space") && j["color_space"].is_string()) {
+        const std::string cs_s = j["color_space"].get<std::string>();
+        if (cs_s == "hlg") opts.color_space = openeditroom::ExportColorSpace::HdrHlg;
+        else if (cs_s == "pq") opts.color_space = openeditroom::ExportColorSpace::HdrPq;
+        else opts.color_space = openeditroom::ExportColorSpace::Sdr709;
+    }
+    if (j.contains("quality") && j["quality"].is_string()) {
+        const std::string q_s = j["quality"].get<std::string>();
+        if (q_s == "web" || q_s == "Web") opts.quality = "web";
+        else opts.quality = "high";
+    }
+    if (j.contains("width") && j["width"].is_number()) opts.width = j["width"].get<uint32_t>();
+    if (j.contains("height") && j["height"].is_number()) opts.height = j["height"].get<uint32_t>();
+    if (j.contains("fps") && j["fps"].is_number()) opts.fps = j["fps"].get<double>();
+    if (j.contains("includeAudio") && j["includeAudio"].is_boolean()) opts.include_audio = j["includeAudio"].get<bool>();
+    else if (j.contains("include_audio") && j["include_audio"].is_boolean()) opts.include_audio = j["include_audio"].get<bool>();
+    if (j.contains("rangeOnly") && j["rangeOnly"].is_boolean()) opts.range_only = j["rangeOnly"].get<bool>();
+    else if (j.contains("range_only") && j["range_only"].is_boolean()) opts.range_only = j["range_only"].get<bool>();
+    if (j.contains("targetLufs") && j["targetLufs"].is_number()) {
+        opts.target_lufs = std::clamp(j["targetLufs"].get<double>(), -40.0, -5.0);
+    } else if (j.contains("loudness") && j["loudness"].is_number()) {
+        opts.target_lufs = std::clamp(j["loudness"].get<double>(), -40.0, -5.0);
+    }
+    if (j.contains("reframeX") && j["reframeX"].is_number()) opts.reframe_x = std::clamp(j["reframeX"].get<double>(), 0.0, 1.0);
+    if (j.contains("reframeY") && j["reframeY"].is_number()) opts.reframe_y = std::clamp(j["reframeY"].get<double>(), 0.0, 1.0);
+    if (j.contains("upscaleFsr1") && j["upscaleFsr1"].is_boolean()) opts.upscale_fsr1 = j["upscaleFsr1"].get<bool>();
+    return opts;
+}
+
 openeditroom::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
     openeditroom::ExportOptions opts;
     opts.output_path = opts_obj.Get("outputPath").As<Napi::String>().Utf8Value();
@@ -675,9 +759,15 @@ openeditroom::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
         else if (cs_s == "pq") opts.color_space = openeditroom::ExportColorSpace::HdrPq;
         else opts.color_space = openeditroom::ExportColorSpace::Sdr709;
     }
+    if (opts_obj.Has("quality") && opts_obj.Get("quality").IsString()) {
+        const std::string q_s = opts_obj.Get("quality").As<Napi::String>().Utf8Value();
+        if (q_s == "web" || q_s == "Web") opts.quality = "web";
+        else opts.quality = "high";
+    }
     if (opts_obj.Has("width") && opts_obj.Get("width").IsNumber())  opts.width = opts_obj.Get("width").As<Napi::Number>().Uint32Value();
     if (opts_obj.Has("height") && opts_obj.Get("height").IsNumber()) opts.height = opts_obj.Get("height").As<Napi::Number>().Uint32Value();
     if (opts_obj.Has("fps") && opts_obj.Get("fps").IsNumber())      opts.fps = opts_obj.Get("fps").As<Napi::Number>().DoubleValue();
+    if (opts_obj.Has("includeAudio") && opts_obj.Get("includeAudio").IsBoolean()) opts.include_audio = opts_obj.Get("includeAudio").As<Napi::Boolean>().Value();
     if (opts_obj.Has("rangeOnly") && opts_obj.Get("rangeOnly").IsBoolean()) opts.range_only = opts_obj.Get("rangeOnly").As<Napi::Boolean>().Value();
     if (opts_obj.Has("targetLufs") && opts_obj.Get("targetLufs").IsNumber()) {
         opts.target_lufs = std::clamp(opts_obj.Get("targetLufs").As<Napi::Number>().DoubleValue(), -40.0, -5.0);
@@ -694,14 +784,27 @@ openeditroom::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
     return opts;
 }
 
-Napi::Object export_result_to_js(Napi::Env env, const openeditroom::ExportResult& res) {
+Napi::Object export_result_to_js(Napi::Env env, const openeditroom::ExportResult& res,
+                                 const std::string& job_id = "", const std::string& output_path = "") {
     Napi::Object out = Napi::Object::New(env);
     out.Set("ok", res.ok);
+    if (!job_id.empty()) out.Set("jobId", job_id);
+    out.Set("cancelled", res.cancelled);
+    if (!output_path.empty()) {
+        out.Set("outputPath", output_path);
+        std::error_code ec;
+        if (res.ok && std::filesystem::exists(openeditroom::utf8_to_path(output_path), ec)) {
+            out.Set("bytes", static_cast<double>(std::filesystem::file_size(openeditroom::utf8_to_path(output_path), ec)));
+        }
+    }
     out.Set("error", res.error);
     out.Set("encoder", res.video_encoder_used);
     out.Set("framesWritten", static_cast<double>(res.frames_written));
     out.Set("durationSec", res.duration_sec);
-    if (res.measured_lufs.has_value()) out.Set("measuredLufs", *res.measured_lufs);
+    if (res.measured_lufs.has_value()) {
+        out.Set("measuredLufs", *res.measured_lufs);
+        out.Set("loudnessLufs", *res.measured_lufs);
+    }
     if (res.true_peak_dbtp.has_value()) out.Set("truePeakDbtp", *res.true_peak_dbtp);
     return out;
 }
@@ -716,7 +819,7 @@ Napi::Value ExportProjectNative(const Napi::CallbackInfo& info) {
     const auto opts = parse_export_options(info[1].As<Napi::Object>());
     auto& st = state();
     const auto res = openeditroom::export_project(doc.project, st.gpu, opts);
-    return export_result_to_js(env, res);
+    return export_result_to_js(env, res, "", opts.output_path);
 }
 
 class ExportProjectWorker : public Napi::AsyncWorker {
@@ -743,7 +846,7 @@ public:
     void OnOK() override {
         Napi::Env env = Env();
         try {
-            deferred_.Resolve(export_result_to_js(env, res_));
+            deferred_.Resolve(export_result_to_js(env, res_, "", opts_.output_path));
         } catch (const std::exception& ex) {
             deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
         }
@@ -772,6 +875,242 @@ Napi::Value ExportProjectAsyncNative(const Napi::CallbackInfo& info) {
     auto promise = worker->Promise();
     worker->Queue();
     return promise;
+}
+
+struct ExportProgressPayload {
+    std::string job_id;
+    double progress = 0.0;
+    std::string stage;
+    double eta_sec = -1.0;
+};
+
+class ExportWithProgressWorker : public Napi::AsyncWorker {
+public:
+    ExportWithProgressWorker(
+        Napi::Env env,
+        std::string job_id,
+        openeditroom::Project project_snapshot,
+        openeditroom::ExportOptions opts,
+        std::shared_ptr<std::atomic<bool>> cancel_flag,
+        Napi::Function progress_cb,
+        bool has_cb
+    )
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          job_id_(std::move(job_id)),
+          project_(std::move(project_snapshot)),
+          opts_(std::move(opts)),
+          cancel_flag_(std::move(cancel_flag)),
+          has_cb_(has_cb) {
+        if (has_cb_) {
+            tsfn_ = Napi::ThreadSafeFunction::New(env, progress_cb, "ExportProgressTSFN", 0, 1);
+        }
+    }
+
+    ~ExportWithProgressWorker() override {
+        unregister_flag();
+    }
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        const auto t_start = std::chrono::steady_clock::now();
+        auto last_emit = t_start - std::chrono::milliseconds(100);
+        std::string last_stage;
+
+        opts_.cancel_flag = cancel_flag_.get();
+        opts_.on_progress = [&](double prog, const std::string& stage) {
+            if (!has_cb_) return;
+            const auto now = std::chrono::steady_clock::now();
+            const double clamped = std::clamp(prog, 0.0, 1.0);
+            const bool throttle_ok = (now - last_emit) >= std::chrono::milliseconds(40) ||
+                                     stage != last_stage || clamped >= 0.999 || clamped <= 0.02;
+            if (!throttle_ok) return;
+            last_emit = now;
+            last_stage = stage;
+
+            const double elapsed = std::chrono::duration<double>(now - t_start).count();
+            double eta = -1.0;
+            if (clamped > 0.02 && clamped < 0.999 && elapsed > 0.05) {
+                eta = std::max(0.0, elapsed * (1.0 - clamped) / clamped);
+            } else if (clamped >= 0.999) {
+                eta = 0.0;
+            }
+            auto* payload = new ExportProgressPayload{job_id_, clamped, stage, eta};
+            const auto status = tsfn_.NonBlockingCall(payload, [](Napi::Env env, Napi::Function js_cb, ExportProgressPayload* p) {
+                if (env != nullptr && js_cb != nullptr && p != nullptr) {
+                    Napi::Object ev = Napi::Object::New(env);
+                    ev.Set("jobId", p->job_id);
+                    ev.Set("progress", p->progress);
+                    ev.Set("stage", p->stage);
+                    if (p->eta_sec >= 0.0) ev.Set("etaSec", std::round(p->eta_sec * 10.0) / 10.0);
+                    js_cb.Call({ev});
+                }
+                delete p;
+            });
+            if (status != napi_ok) {
+                delete payload;
+            }
+        };
+
+        try {
+            auto& st = state();
+            res_ = openeditroom::export_project(project_, st.gpu, opts_);
+        } catch (const std::exception& ex) {
+            res_.ok = false;
+            res_.error = ex.what();
+        }
+        unregister_flag();
+        if (has_cb_) {
+            tsfn_.Release();
+            has_cb_ = false;
+        }
+    }
+
+    void OnOK() override {
+        Napi::Env env = Env();
+        try {
+            deferred_.Resolve(export_result_to_js(env, res_, job_id_, opts_.output_path));
+        } catch (const std::exception& ex) {
+            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
+        }
+    }
+
+    void OnError(const Napi::Error& e) override {
+        unregister_flag();
+        if (has_cb_) {
+            tsfn_.Release();
+            has_cb_ = false;
+        }
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    void unregister_flag() {
+        auto& st = state();
+        std::lock_guard<std::mutex> lk(st.export_cancel_mu);
+        auto it = st.export_cancel_flags.find(job_id_);
+        if (it != st.export_cancel_flags.end() && it->second == cancel_flag_) {
+            st.export_cancel_flags.erase(it);
+        }
+    }
+
+    Napi::Promise::Deferred deferred_;
+    std::string job_id_;
+    openeditroom::Project project_;
+    openeditroom::ExportOptions opts_;
+    std::shared_ptr<std::atomic<bool>> cancel_flag_;
+    Napi::ThreadSafeFunction tsfn_;
+    bool has_cb_ = false;
+    openeditroom::ExportResult res_;
+};
+
+Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    auto& st = state();
+    if (info.Length() < 1) {
+        Napi::TypeError::New(env, "Expected (optsJson, onProgress?) or (roomJson, opts, onProgress?)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    std::string job_id;
+    openeditroom::ExportOptions opts;
+    std::optional<openeditroom::Project> explicit_project;
+    Napi::Function progress_cb;
+    bool has_cb = false;
+
+    try {
+        // Support both shared contract:
+        //   1) (optsJson: string, onProgress?: fn) — optsJson may embed `roomJson` or `project`, else uses live engine project.
+        //   2) (roomJson: string, opts: string | object, onProgress?: fn)
+        if (info.Length() >= 2 && info[0].IsString() && (info[1].IsObject() && !info[1].IsFunction())) {
+            const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+            explicit_project = doc.project;
+            const auto obj = info[1].As<Napi::Object>();
+            opts = parse_export_options(obj);
+            if (obj.Has("jobId") && obj.Get("jobId").IsString()) job_id = obj.Get("jobId").As<Napi::String>().Utf8Value();
+            if (info.Length() >= 3 && info[2].IsFunction()) {
+                progress_cb = info[2].As<Napi::Function>();
+                has_cb = true;
+            }
+        } else if (info.Length() >= 2 && info[0].IsString() && info[1].IsString()) {
+            const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+            explicit_project = doc.project;
+            const auto j = nlohmann::json::parse(info[1].As<Napi::String>().Utf8Value());
+            opts = parse_export_options_json(j);
+            if (j.contains("jobId") && j["jobId"].is_string()) job_id = j["jobId"].get<std::string>();
+            if (info.Length() >= 3 && info[2].IsFunction()) {
+                progress_cb = info[2].As<Napi::Function>();
+                has_cb = true;
+            }
+        } else if (info[0].IsString()) {
+            const auto j = nlohmann::json::parse(info[0].As<Napi::String>().Utf8Value());
+            opts = parse_export_options_json(j);
+            if (j.contains("jobId") && j["jobId"].is_string()) job_id = j["jobId"].get<std::string>();
+            if (j.contains("roomJson") && j["roomJson"].is_string() && !j["roomJson"].get<std::string>().empty()) {
+                explicit_project = openeditroom::parse_room(j["roomJson"].get<std::string>()).project;
+            } else if (j.contains("project") && j["project"].is_object()) {
+                explicit_project = openeditroom::from_json_doc(j).project;
+            }
+            if (info.Length() >= 2 && info[1].IsFunction()) {
+                progress_cb = info[1].As<Napi::Function>();
+                has_cb = true;
+            }
+        } else if (info[0].IsObject()) {
+            const auto obj = info[0].As<Napi::Object>();
+            opts = parse_export_options(obj);
+            if (obj.Has("jobId") && obj.Get("jobId").IsString()) job_id = obj.Get("jobId").As<Napi::String>().Utf8Value();
+            if (obj.Has("roomJson") && obj.Get("roomJson").IsString()) {
+                explicit_project = openeditroom::parse_room(obj.Get("roomJson").As<Napi::String>().Utf8Value()).project;
+            }
+            if (info.Length() >= 2 && info[1].IsFunction()) {
+                progress_cb = info[1].As<Napi::Function>();
+                has_cb = true;
+            }
+        } else {
+            Napi::TypeError::New(env, "First argument must be optsJson string or options object").ThrowAsJavaScriptException();
+            return env.Null();
+        }
+    } catch (const std::exception& ex) {
+        auto deferred = Napi::Promise::Deferred::New(env);
+        Napi::Object err_obj = Napi::Object::New(env);
+        err_obj.Set("ok", false);
+        err_obj.Set("error", std::string("Invalid export arguments: ") + ex.what());
+        deferred.Resolve(err_obj);
+        return deferred.Promise();
+    }
+
+    if (job_id.empty()) job_id = openeditroom::generate_uuid();
+    openeditroom::Project proj_snap;
+    if (explicit_project.has_value()) {
+        proj_snap = std::move(*explicit_project);
+    } else {
+        std::lock_guard<std::mutex> lk(st.mu);
+        proj_snap = st.project;
+    }
+
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lk(st.export_cancel_mu);
+        st.export_cancel_flags[job_id] = cancel_flag;
+    }
+
+    auto* worker = new ExportWithProgressWorker(env, job_id, std::move(proj_snap), std::move(opts), cancel_flag, progress_cb, has_cb);
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
+Napi::Value CancelExportNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
+    const std::string job_id = info[0].As<Napi::String>().Utf8Value();
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.export_cancel_mu);
+    auto it = st.export_cancel_flags.find(job_id);
+    if (it == st.export_cancel_flags.end() || !it->second) return Napi::Boolean::New(env, false);
+    it->second->store(true, std::memory_order_release);
+    return Napi::Boolean::New(env, true);
 }
 
 Napi::Value ExportFcpxmlNative(const Napi::CallbackInfo& info) {
@@ -1764,7 +2103,11 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     // Also stop background audio loader & WASAPI audio threads cleanly before Node tears down the environment.
     env.AddCleanupHook([]() {
         auto& st = state();
+        st.cancel_all_exports();
         st.stop_audio_loader();
+        if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
+            openeditroom::PlaybackGate::shared().end_playback();
+        }
         st.audio.shutdown();
         st.decoders.clear();
     });
@@ -1775,6 +2118,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("audioControl", Napi::Function::New(env, AudioControl));
     exports.Set("exportProject", Napi::Function::New(env, ExportProjectNative));
     exports.Set("exportProjectAsync", Napi::Function::New(env, ExportProjectAsyncNative));
+    exports.Set("exportProjectWithProgress", Napi::Function::New(env, ExportProjectWithProgressNative));
+    exports.Set("cancelExport", Napi::Function::New(env, CancelExportNative));
     exports.Set("exportFcpxml", Napi::Function::New(env, ExportFcpxmlNative));
     exports.Set("computeFrameHistogram64", Napi::Function::New(env, ComputeFrameHistogram64));
     exports.Set("getBuiltInLooks", Napi::Function::New(env, GetBuiltInLooks));

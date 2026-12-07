@@ -1,17 +1,18 @@
 import React, { useState } from 'react'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
-import type {
-  ChromaKey,
-  Clip,
-  ClipMask,
-  ClipTransform,
-  ColorGrade,
-  HueSaturation,
-  LevelsAdjust,
-  ScopeMode,
-  SpeedRamp,
-  VoiceIsolation
+import {
+  normalizeMoveMode,
+  type ChromaKey,
+  type Clip,
+  type ClipMask,
+  type ClipTransform,
+  type ColorGrade,
+  type HueSaturation,
+  type LevelsAdjust,
+  type ScopeMode,
+  type SpeedRamp,
+  type VoiceIsolation
 } from '../types/project'
 import { CurveEditor, type CurveHandle } from './CurveEditor'
 import { VideoScopesPanel } from './VideoScopesPanel'
@@ -65,7 +66,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   const hasAudio = clip.kind === 'video' || clip.kind === 'audio'
 
   const isCustomCube = Boolean(grade.look && !BUILTIN_LOOKS.includes(grade.look))
-  const levels: LevelsAdjust = clip.levels ?? { on: false, black: 0, white: 255, midtones: 0.5 }
+  const levels: LevelsAdjust = clip.levels ?? { on: false, black: 0, white: 255, midtones: 1.0 }
   const hueSat: HueSaturation = clip.hueSaturation ?? { on: false, shifts: {} }
   const activeShift = hueSat.shifts[hueRange] ?? { hue: 0, saturation: 0, lightness: 0 }
   const chroma: ChromaKey = clip.greenScreen ?? { on: false, blue: false, threshold: 40, feather: 10 }
@@ -77,7 +78,9 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
     height: 0.65,
     feather: 12,
     corners: 16,
-    shadow: 20
+    shadow: 20,
+    rotation: 0,
+    keepOutside: false
   }
   const tf: ClipTransform = clip.transform ?? { scale: 1, x: 0, y: 0 }
   const voiceIso: VoiceIsolation = clip.voiceIsolation ?? { on: false, amount: 85 }
@@ -268,9 +271,9 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               <span style={{ color: 'var(--text-dim)' }}>{tr.midtones}</span>
               <input
                 type="range"
-                min={0.05}
-                max={0.95}
-                step={0.01}
+                min={0.1}
+                max={4.0}
+                step={0.02}
                 value={levels.midtones}
                 onChange={(e) => updateLevels({ on: true, midtones: Number(e.target.value) })}
                 onMouseUp={onCommit}
@@ -497,10 +500,10 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               <span className="param-val mono">{tf.y.toFixed(2)}</span>
             </div>
             <div style={{ display: 'flex', gap: 3, margin: '6px 0' }}>
-              {(['off', 'in', 'in_out', 'out'] as const).map((m) => (
+              {(['off', 'in', 'inOut', 'out'] as const).map((m) => (
                 <button
                   key={m}
-                  className={`tool-btn ${(zoom?.mode ?? 'off') === m ? 'active' : ''}`}
+                  className={`tool-btn ${(zoom ? normalizeMoveMode(zoom.mode) : 'off') === m ? 'active' : ''}`}
                   style={{ flex: 1, height: 20, fontSize: 10, padding: 0 }}
                   onClick={() => {
                     if (m === 'off') {
@@ -513,7 +516,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                         zoom: {
                           mode: m,
                           from: 1.0,
-                          p1: m === 'out' ? 0 : 0,
+                          p1: 0,
                           p2: m === 'out' ? 0 : span,
                           p3: m === 'in' ? d : Math.max(span, d - span),
                           p4: d,
@@ -524,7 +527,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                     onCommit()
                   }}
                 >
-                  {m === 'in_out' ? 'In/Out' : m.toUpperCase()}
+                  {m === 'inOut' ? 'In/Out' : m.toUpperCase()}
                 </button>
               ))}
             </div>

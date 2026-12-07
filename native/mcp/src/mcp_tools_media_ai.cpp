@@ -1,10 +1,70 @@
 #include "mcp_internal.hpp"
 
+#include <chrono>
+#include <ctime>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
+
 namespace fs = std::filesystem;
 
 namespace openeditroom {
 
 using namespace mcp_detail;
+
+std::string McpEngine::format_download_source_entry(
+    const std::string& filename,
+    const std::string& url,
+    const nlohmann::json& args,
+    const std::string& iso_utc_timestamp
+) {
+    auto sanitize_line = [](std::string s) {
+        for (char& ch : s) {
+            if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+        }
+        return trim_str(s);
+    };
+    auto opt_str = [&](const char* key) -> std::string {
+        if (!args.is_object() || !args.contains(key) || !args[key].is_string()) return "";
+        return sanitize_line(args[key].get<std::string>());
+    };
+
+    std::string ts = sanitize_line(iso_utc_timestamp);
+    if (ts.empty()) {
+        const auto now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        std::tm utc_tm{};
+#ifdef _WIN32
+        gmtime_s(&utc_tm, &now_t);
+#else
+        gmtime_r(&now_t, &utc_tm);
+#endif
+        char ts_buf[32]{};
+        std::strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+        ts = ts_buf;
+    }
+
+    const std::string source_page = !opt_str("source_page").empty() ? opt_str("source_page") : opt_str("sourcePage");
+    const std::string licence_uk = opt_str("licence");
+    const std::string licence_us = opt_str("license");
+    const std::string credit = opt_str("credit");
+    const std::string licence = !licence_uk.empty() ? licence_uk : (!licence_us.empty() ? licence_us : credit);
+
+    std::ostringstream oss;
+    oss << ts << " | " << sanitize_line(filename) << " | " << sanitize_line(url);
+    if (!source_page.empty()) oss << " | source: " << source_page;
+    if (!licence.empty()) oss << " | licence: " << licence;
+    if (!credit.empty() && credit != licence) oss << " | credit: " << credit;
+    oss << "\n";
+    return oss.str();
+}
 
 std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     const std::string& name,
@@ -101,37 +161,239 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     if (name == "download_media") {
         const std::string url = trim_str(args.value("url", ""));
         if (url.rfind("https://", 0) != 0) throw ToolError("url is needed: an https link to the audio file.");
-        for (char ch : url) {
-            if (ch == '"' || ch == '\'' || ch == ';' || ch == '&' || ch == '|' || ch == '\n' || ch == '\r') {
-                throw ToolError("Invalid character in url.");
+        for (unsigned char ch : url) {
+            if (ch <= 0x20 || ch == 0x7F || ch == '"' || ch == '\'' || ch == '\r' || ch == '\n') {
+                throw ToolError("Invalid control or quote character in url.");
             }
         }
         fs::path dl_dir = utf8_to_path(ai_cache_root()) / "Downloads";
         std::error_code ec;
         fs::create_directories(dl_dir, ec);
+
         std::string safe_name = trim_str(args.value("name", "audio-" + generate_uuid().substr(0, 8)));
         for (char& ch : safe_name) {
-            if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == '.' || ch == ' ')) ch = '_';
+            const unsigned char u = static_cast<unsigned char>(ch);
+            if (u < 0x20 || ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
+                ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*') {
+                ch = '_';
+            }
         }
+        if (safe_name.empty()) safe_name = "audio-" + generate_uuid().substr(0, 8);
+
         std::string ext = ".mp3";
-        if (to_lower(url).find(".wav") != std::string::npos) ext = ".wav";
-        else if (to_lower(url).find(".m4a") != std::string::npos) ext = ".m4a";
-        if (to_lower(safe_name).find(ext) == std::string::npos) safe_name += ext;
-        const fs::path dst = dl_dir / utf8_to_path(safe_name);
+        const std::string url_no_q = [&]() {
+            const auto qpos = url.find_first_of("?#");
+            return to_lower(qpos == std::string::npos ? url : url.substr(0, qpos));
+        }();
+        if (url_no_q.size() >= 4 && url_no_q.substr(url_no_q.size() - 4) == ".wav") ext = ".wav";
+        else if (url_no_q.size() >= 4 && url_no_q.substr(url_no_q.size() - 4) == ".m4a") ext = ".m4a";
+        else if (url_no_q.size() >= 5 && url_no_q.substr(url_no_q.size() - 5) == ".flac") ext = ".flac";
+        else if (url_no_q.size() >= 4 && url_no_q.substr(url_no_q.size() - 4) == ".ogg") ext = ".ogg";
+        else if (url_no_q.size() >= 4 && url_no_q.substr(url_no_q.size() - 4) == ".aac") ext = ".aac";
 
-        const std::string cmd = "curl -fLsS --retry 2 --connect-timeout 15 -o \"" + path_to_generic_utf8(dst) + "\" \"" + url + "\"";
-        const int rc = std::system(cmd.c_str());
-        if (rc != 0 || !fs::exists(dst)) throw ToolError("Couldn't download audio from " + url);
+        std::string stem = safe_name;
+        const std::string low_safe = to_lower(safe_name);
+        if (low_safe.size() > ext.size() && low_safe.substr(low_safe.size() - ext.size()) == ext) {
+            stem = safe_name.substr(0, safe_name.size() - ext.size());
+        }
+        if (stem.empty()) stem = "audio-" + generate_uuid().substr(0, 8);
 
-        const auto probed = probe_media_file(path_to_generic_utf8(dst));
-        if (!probed.ok) throw ToolError("Downloaded file is not readable audio.");
+        // Download to unique temp file first; clean up unconditionally on any error.
+        const std::string tmp_tag = generate_uuid().substr(0, 8);
+        const fs::path tmp_dst = dl_dir / utf8_to_path(".tmp_" + tmp_tag + ext);
+        const fs::path hdr_dst = dl_dir / utf8_to_path(".hdr_" + tmp_tag + ".txt");
+        struct TempFileGuard {
+            fs::path a;
+            fs::path b;
+            bool keep_a = false;
+            ~TempFileGuard() {
+                std::error_code e;
+                if (!keep_a && !a.empty()) fs::remove(a, e);
+                if (!b.empty()) fs::remove(b, e);
+            }
+        } guard{tmp_dst, hdr_dst, false};
+
+        int rc = -1;
+        constexpr uint64_t kMaxBytes = 200ULL * 1024ULL * 1024ULL;
+#ifdef _WIN32
+        {
+            auto quote_warg = [](const std::wstring& s) -> std::wstring {
+                std::wstring out = L"\"";
+                size_t backslashes = 0;
+                for (wchar_t c : s) {
+                    if (c == L'\\') {
+                        ++backslashes;
+                    } else if (c == L'"') {
+                        out.append(backslashes * 2 + 1, L'\\');
+                        out.push_back(L'"');
+                        backslashes = 0;
+                    } else {
+                        if (backslashes > 0) { out.append(backslashes, L'\\'); backslashes = 0; }
+                        out.push_back(c);
+                    }
+                }
+                if (backslashes > 0) out.append(backslashes * 2, L'\\');
+                out.push_back(L'"');
+                return out;
+            };
+            auto utf8_to_wide = [](const std::string& s) -> std::wstring {
+                if (s.empty()) return {};
+                const int need = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+                if (need <= 0) return {};
+                std::wstring w(static_cast<size_t>(need), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), need);
+                return w;
+            };
+
+            std::wstring curl_exe = L"curl.exe";
+            wchar_t sys_dir[MAX_PATH]{};
+            if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+                const fs::path sys_curl = fs::path(sys_dir) / L"curl.exe";
+                if (fs::exists(sys_curl, ec)) curl_exe = sys_curl.wstring();
+            }
+
+            const std::vector<std::wstring> wargs = {
+                curl_exe,
+                L"-fLsS",
+                L"--retry", L"2",
+                L"--connect-timeout", L"15",
+                L"--max-time", L"60",
+                L"--max-filesize", L"209715200",
+                L"-D", hdr_dst.wstring(),
+                L"-o", tmp_dst.wstring(),
+                L"--", utf8_to_wide(url)
+            };
+            std::wstring cmdline;
+            for (size_t i = 0; i < wargs.size(); ++i) {
+                if (i > 0) cmdline.push_back(L' ');
+                cmdline += quote_warg(wargs[i]);
+            }
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(
+                    nullptr,
+                    cmdline.data(),
+                    nullptr, nullptr, FALSE,
+                    CREATE_NO_WINDOW,
+                    nullptr, nullptr, &si, &pi)) {
+                const DWORD wr = WaitForSingleObject(pi.hProcess, 65000);
+                if (wr == WAIT_TIMEOUT) {
+                    TerminateProcess(pi.hProcess, 1);
+                    rc = -2;
+                } else {
+                    DWORD exit_code = 1;
+                    if (GetExitCodeProcess(pi.hProcess, &exit_code)) rc = static_cast<int>(exit_code);
+                }
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+#else
+        {
+            std::vector<std::string> sargs = {
+                "curl", "-fLsS", "--retry", "2", "--connect-timeout", "15",
+                "--max-time", "60", "--max-filesize", "209715200",
+                "-D", hdr_dst.string(), "-o", tmp_dst.string(), "--", url
+            };
+            std::vector<char*> argv;
+            argv.reserve(sargs.size() + 1);
+            for (auto& a : sargs) argv.push_back(a.data());
+            argv.push_back(nullptr);
+            pid_t pid = 0;
+            if (posix_spawnp(&pid, "curl", nullptr, nullptr, argv.data(), environ) == 0) {
+                int status = 0;
+                if (waitpid(pid, &status, 0) >= 0 && WIFEXITED(status)) rc = WEXITSTATUS(status);
+            }
+        }
+#endif
+        if (rc != 0 || !fs::exists(tmp_dst, ec)) {
+            throw ToolError("Couldn't download audio from " + url);
+        }
+
+        // 1. Validate size <= 200 MB.
+        const uint64_t fbytes = fs::file_size(tmp_dst, ec);
+        if (ec || fbytes == 0 || fbytes > kMaxBytes) {
+            throw ToolError("Downloaded file is empty or exceeds the 200 MB limit.");
+        }
+
+        // 2. Validate final HTTP Content-Type header (reject HTML/JSON/text error pages).
+        std::string content_type;
+        if (fs::exists(hdr_dst, ec)) {
+            std::ifstream hfs(hdr_dst, std::ios::binary);
+            std::string hline;
+            while (std::getline(hfs, hline)) {
+                const std::string low_h = to_lower(trim_str(hline));
+                if (low_h.rfind("content-type:", 0) == 0) {
+                    content_type = trim_str(low_h.substr(13));
+                    const auto semi = content_type.find(';');
+                    if (semi != std::string::npos) content_type = trim_str(content_type.substr(0, semi));
+                }
+            }
+        }
+        if (!content_type.empty()) {
+            const bool allowed_mime =
+                content_type.rfind("audio/", 0) == 0 ||
+                content_type.rfind("video/", 0) == 0 ||
+                content_type == "application/octet-stream" ||
+                content_type == "binary/octet-stream" ||
+                content_type == "application/ogg";
+            if (!allowed_mime) {
+                throw ToolError("Downloaded resource has unsupported Content-Type: " + content_type);
+            }
+        }
+
+        // 3. Probe media & require readable audio stream >= 1.0s.
+        const auto probed = probe_media_file(path_to_generic_utf8(tmp_dst));
+        if (!probed.ok || (!probed.asset.has_audio && probed.asset.kind != MediaKind::Audio)) {
+            throw ToolError("Downloaded file is not readable audio.");
+        }
+        if (probed.asset.duration < 1.0) {
+            throw ToolError("Downloaded audio is shorter than 1 second (" + std::to_string(round3(probed.asset.duration)) + "s).");
+        }
+
+        // 4. Prevent overwriting any existing file with the same name.
+        fs::path final_dst = dl_dir / utf8_to_path(stem + ext);
+        for (int n = 2; fs::exists(final_dst, ec); ++n) {
+            final_dst = dl_dir / utf8_to_path(stem + " " + std::to_string(n) + ext);
+        }
+        fs::rename(tmp_dst, final_dst, ec);
+        if (ec) {
+            fs::copy_file(tmp_dst, final_dst, fs::copy_options::none, ec);
+            if (ec) throw ToolError("Failed to save downloaded audio file.");
+            fs::remove(tmp_dst, ec);
+        }
+        guard.keep_a = true;
+
+        // 5. Append provenance line to Downloads/Sources.txt (reads MCP schema `source_page` & `licence`, plus legacy `license`/`credit`).
+        const std::string source_entry = McpEngine::format_download_source_entry(
+            path_to_utf8(final_dst.filename()), url, args);
+        {
+            const fs::path sources_file = dl_dir / "Sources.txt";
+            std::ofstream sfs(sources_file, std::ios::binary | std::ios::app);
+            if (sfs) {
+                sfs << source_entry;
+            }
+        }
+
         MediaAsset asset = probed.asset;
+        asset.path = path_to_generic_utf8(final_dst);
+        asset.name = path_to_utf8(final_dst.filename());
         active.add_asset(asset);
         if (!draft) meta.live_project_mutated = true;
         else draft->base.assets.push_back(asset);
 
         nlohmann::json added = asset_to_mcp_json_locked(asset, false);
-        added["saved_to"] = path_to_generic_utf8(dst);
+        added["saved_to"] = asset.path;
+        added["sources_log"] = path_to_generic_utf8(dl_dir / "Sources.txt");
+        auto opt_str_arg = [&](const char* k) -> std::string {
+            return (args.is_object() && args.contains(k) && args[k].is_string()) ? trim_str(args[k].get<std::string>()) : "";
+        };
+        const std::string sp = !opt_str_arg("source_page").empty() ? opt_str_arg("source_page") : opt_str_arg("sourcePage");
+        const std::string lic = !opt_str_arg("licence").empty() ? opt_str_arg("licence")
+            : (!opt_str_arg("license").empty() ? opt_str_arg("license") : opt_str_arg("credit"));
+        if (!sp.empty()) added["source_page"] = sp;
+        if (!lic.empty()) added["licence"] = lic;
         return json_content({{"added", added}, {"note", "In the library now; add it with add_clip."}});
     }
 

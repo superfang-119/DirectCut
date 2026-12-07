@@ -1,7 +1,9 @@
 import { app } from 'electron'
+import { spawn, type ChildProcess } from 'child_process'
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
+import { resolveCliExecutable } from './agentConnect'
 import { getNativeAddon, type NativeMcpDispatchResult } from './nativeBridge'
 import {
   normalizeSwarmEvent,
@@ -15,7 +17,14 @@ import {
   type SwarmZone
 } from './mcpServer'
 
-export type MagicProviderKind = 'auto' | 'fastpath' | 'ollama' | 'lmstudio' | 'openai'
+export type MagicProviderKind =
+  | 'auto'
+  | 'fastpath'
+  | 'claude-cli'
+  | 'codex-cli'
+  | 'ollama'
+  | 'lmstudio'
+  | 'openai'
 
 export interface MagicConfig {
   provider: MagicProviderKind
@@ -29,8 +38,10 @@ export interface MagicConfig {
 export interface DetectedLocalModels {
   ollama: string[]
   lmstudio: string[]
+  claudeCli: boolean
+  codexCli: boolean
   recommended?: {
-    provider: 'ollama' | 'lmstudio'
+    provider: 'ollama' | 'lmstudio' | 'claude-cli' | 'codex-cli'
     baseUrl: string
     model: string
   }
@@ -84,6 +95,7 @@ export interface MagicDispatchCallbacks {
   onProjectMetaChanged: (title: string, filePath: string) => void
   onSwarmEvent: (ev: SwarmEvent) => void
   onMagicStage?: (ev: MagicStageEvent) => void
+  getMcpEndpoint?: () => string
 }
 
 interface FastPathStep {
@@ -156,9 +168,11 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 1500): Promise<unkn
 }
 
 export async function detectLocalModels(): Promise<DetectedLocalModels> {
-  const [ollamaRes, lmsRes] = await Promise.all([
+  const [ollamaRes, lmsRes, claudeBin, codexBin] = await Promise.all([
     fetchJsonWithTimeout('http://127.0.0.1:11434/api/tags', 1500),
-    fetchJsonWithTimeout('http://127.0.0.1:1234/v1/models', 1500)
+    fetchJsonWithTimeout('http://127.0.0.1:1234/v1/models', 1500),
+    resolveCliExecutable('claude'),
+    resolveCliExecutable('codex')
   ])
 
   const ollama: string[] = []
@@ -175,14 +189,21 @@ export async function detectLocalModels(): Promise<DetectedLocalModels> {
     }
   }
 
+  const claudeCli = Boolean(claudeBin)
+  const codexCli = Boolean(codexBin)
+
   let recommended: DetectedLocalModels['recommended']
   if (ollama.length > 0) {
     recommended = { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: ollama[0] }
   } else if (lmstudio.length > 0) {
     recommended = { provider: 'lmstudio', baseUrl: 'http://127.0.0.1:1234/v1', model: lmstudio[0] }
+  } else if (claudeCli) {
+    recommended = { provider: 'claude-cli', baseUrl: '', model: 'claude' }
+  } else if (codexCli) {
+    recommended = { provider: 'codex-cli', baseUrl: '', model: 'codex' }
   }
 
-  return { ollama, lmstudio, recommended }
+  return { ollama, lmstudio, claudeCli, codexCli, recommended }
 }
 
 function extractMcpToolText(responseJson: string): { ok: boolean; text: string } {
@@ -204,14 +225,29 @@ function extractMcpToolText(responseJson: string): { ok: boolean; text: string }
 }
 
 let activeRunAbort: AbortController | null = null
+let activeCliChild: ChildProcess | null = null
 let activeRunDraftToken = ''
 let activeRunWorker = 'Magic AI'
 let activeRunColor = '#F59E0B'
 let activeRunSummary = ''
 let activeRunDetail = ''
 
+function killActiveCliChild(): void {
+  if (!activeCliChild) return
+  try {
+    activeCliChild.kill('SIGTERM')
+  } catch {
+    // ignore
+  }
+  activeCliChild = null
+}
+
 export function abortMagic(cb?: MagicDispatchCallbacks): { ok: boolean; aborted: boolean } {
   let didAbort = false
+  if (activeCliChild) {
+    killActiveCliChild()
+    didAbort = true
+  }
   if (activeRunAbort) {
     activeRunAbort.abort()
     activeRunAbort = null
@@ -347,7 +383,7 @@ function buildOpenAiTools(): Array<{ type: 'function'; function: { name: string;
 async function resolveLlmEndpoint(
   cfg: MagicConfig
 ): Promise<{ baseUrl: string; apiKey: string; model: string; label: string } | null> {
-  if (cfg.provider === 'fastpath') return null
+  if (cfg.provider === 'fastpath' || cfg.provider === 'claude-cli' || cfg.provider === 'codex-cli') return null
 
   if (cfg.provider === 'openai') {
     const baseUrl = (cfg.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
@@ -387,7 +423,7 @@ async function resolveLlmEndpoint(
     }
   }
   const detected = await detectLocalModels()
-  if (detected.recommended) {
+  if (detected.recommended && (detected.recommended.provider === 'ollama' || detected.recommended.provider === 'lmstudio')) {
     return {
       baseUrl: detected.recommended.baseUrl,
       apiKey: 'local',
@@ -396,6 +432,59 @@ async function resolveLlmEndpoint(
     }
   }
   return null
+}
+
+async function resolveLocalCliAgent(
+  cfg: MagicConfig
+): Promise<{ kind: 'claude' | 'codex'; binPath: string; label: string } | null> {
+  if (cfg.provider === 'fastpath' || cfg.provider === 'ollama' || cfg.provider === 'lmstudio' || cfg.provider === 'openai') {
+    return null
+  }
+  if (cfg.provider === 'claude-cli') {
+    const bin = await resolveCliExecutable('claude')
+    return bin ? { kind: 'claude', binPath: bin, label: 'Claude Code CLI' } : null
+  }
+  if (cfg.provider === 'codex-cli') {
+    const bin = await resolveCliExecutable('codex')
+    return bin ? { kind: 'codex', binPath: bin, label: 'Codex CLI' } : null
+  }
+  // 'auto' fallback: use locally logged-in Claude Code or Codex CLI with zero API key required.
+  const claudeBin = await resolveCliExecutable('claude')
+  if (claudeBin) return { kind: 'claude', binPath: claudeBin, label: 'Claude Code CLI' }
+  const codexBin = await resolveCliExecutable('codex')
+  if (codexBin) return { kind: 'codex', binPath: codexBin, label: 'Codex CLI' }
+  return null
+}
+
+function buildProfessionalEditorSystemPrompt(workspaceCtx: string, prompt: string): string {
+  return [
+    'You are the lead film editor inside OpenEditroom, a professional GPU video editor. ' +
+      'Use only the OpenEditroom MCP tools, and never pause to ask follow-up questions: nobody can answer until you finish. ' +
+      'If the user message is not about editing the video (a general question or chat), answer concisely in 1-2 sentences without inspecting media or mutating the timeline.',
+    `User request: "${prompt}"`,
+    'Work inside the active draft sandbox so the editor can preview or play your changes onto the timeline as a single undo step. ' +
+      'If the timeline already has clips, refine and preserve what works instead of wiping and rebuilding unless explicitly asked to start fresh. ' +
+      'Use library assets (list_media) plus OpenEditroom titles, transitions, color grading, reframing, audio levels and loudness tools. ' +
+      'Only call download_media for royalty-free/CC0 music or SFX when requested or clearly needed with an empty audio library, and always cite source & license at the end.',
+    'Professional Editing Workflow (Strictly Follow):',
+    '1. Inspect First (Zero Blind Editing): Always call get_project and list_media first. Use search_media to find shots by visual tags or spoken transcript. ' +
+      'Use look_at_media to visually inspect frames before cutting or grading, and save observations with note_media so you never guess shot contents. ' +
+      'For dialogue/talking-head clips, call get_transcript (or transcribe_media) to cut pauses, retakes and filler cleanly while keeping full sentences intact, covering cuts with B-roll where helpful. ' +
+      'For subtitles/captions, ALWAYS use set_captions (or import_export_captions) — never spam add_title for captions. Call analyze_media to detect peak moments or song BPM & bar starts.',
+    '2. Curate & Story Structure: Reject blurry, dark, shaky, accidental or near-duplicate shots. Sequence with clear narrative arc: strong hook opening, build, best hero moments, and a clean closing beat. Vary framing and favor human faces, emotion and kinetic action.',
+    '3. Precision Cutting & Aspect Ratio: Lay main picture back-to-back on V1 with zero black gaps using source_start and duration (or trim_clip). ' +
+      'If footage is predominantly vertical and the timeline is empty, set_sequence to 1080x1920 first. Keep subjects inside 90% title-safe margins when reframing (set_transform). ' +
+      'With music: place music on A1/A2 from 0, cut on bar starts/beats (tighter cuts on busy bars, breathing room on calm passages), end on a bar beat, duck music under dialogue (set_track duck_under / -12dB), and lower non-dialogue camera sound to about -20 dB (or -60 dB on sped-up clips). ' +
+      'Maintain clean broadcast/streaming loudness (-14 LUFS web / -16 LUFS podcast / -23 LUFS broadcast) and avoid clipping above -1 dBTP.',
+    '4. Pacing, Speed & Motion: To tighten an edit, open on the strongest moment, trim dead heads/tails, cut dead silences (remove_silences), drop weak repeats and close gaps. ' +
+      'Use set_speed (e.g., 4x-20x timelapse) or set_speed_ramp sparingly for kinetic accents and hero slow-motion. Use set_transform zoom/pan sparingly to emphasize subjects or guide screen-recording focus.',
+    '5. Grading, Titles & Finishing: Grade only when requested or when shots visibly clash/clip (verify via look_at_media or get_scopes). Apply one cohesive look (list_looks) or balanced set_grade adjustments across matching shots. ' +
+      'Only add markers, freeze frames, reverse, solids or titles when requested or clearly justified by the genre (e.g., vlog chapters). Fade music out over the final 2 seconds. Use dissolves or dip-to-black purposefully — never mechanically on every cut.',
+    '6. Visual Verification: Before finishing, inspect key moments with get_frame (and project_health_check when making structural edits) to verify framing, safe zones, color and zero accidental gaps.',
+    '7. Output Style: Reply concisely in the same language as the user (Chinese if the user wrote Chinese) in 1-2 plain sentences summarizing what you built or changed and any missing asset. No raw UUID walls.',
+    '',
+    workspaceCtx
+  ].join('\n\n')
 }
 
 function summarizeWorkspaceForPrompt(playhead: number, selectedClipId: string, resolvedMentions: Record<string, unknown>): string {
@@ -416,6 +505,216 @@ function summarizeWorkspaceForPrompt(playhead: number, selectedClipId: string, r
     `Resolved @mentions: ${JSON.stringify(resolvedMentions || {})}`,
     `Current project state:\n${projSummary}`
   ].join('\n')
+}
+
+function spawnCliSafe(binPath: string, args: string[], cwd: string): ChildProcess {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
+    return spawn('cmd.exe', ['/d', '/s', '/c', binPath, ...args], {
+      cwd,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
+  }
+  return spawn(binPath, args, {
+    cwd,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe']
+  })
+}
+
+async function runLocalCliAgent(
+  cli: { kind: 'claude' | 'codex'; binPath: string; label: string },
+  brief: string,
+  mcpUrl: string,
+  modelOverride: string,
+  runAbort: AbortController,
+  emitStage: (ev: Omit<MagicStageEvent, 'worker' | 'color'> & { worker?: string; color?: string }) => void
+): Promise<{ ok: boolean; reply: string; error?: string; steps: MagicStepOutput[] }> {
+  const magicDir = join(app.getPath('userData'), 'Magic')
+  mkdirSync(magicDir, { recursive: true })
+
+  const args: string[] = []
+  if (cli.kind === 'claude') {
+    const mcpConfig = JSON.stringify({
+      mcpServers: {
+        openeditroom: { type: 'http', url: mcpUrl }
+      }
+    })
+    args.push(
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--no-session-persistence',
+      '--mcp-config',
+      mcpConfig,
+      '--strict-mcp-config',
+      '--permission-mode',
+      'dontAsk',
+      '--allowedTools',
+      'mcp__openeditroom',
+      '--disallowedTools',
+      'mcp__openeditroom__export',
+      'mcp__openeditroom__save_project'
+    )
+    if (modelOverride.trim() && modelOverride.trim().toLowerCase() !== 'claude') {
+      args.push('--model', modelOverride.trim())
+    }
+  } else {
+    args.push(
+      'exec',
+      '--json',
+      '--ephemeral',
+      '--skip-git-repo-check',
+      '-s',
+      'read-only',
+      '-C',
+      magicDir,
+      '-c',
+      `mcp_servers.openeditroom.url="${mcpUrl}"`,
+      '-c',
+      'mcp_servers.openeditroom.tool_timeout_sec=300',
+      '-c',
+      'mcp_servers.openeditroom.startup_timeout_sec=30',
+      '-c',
+      'approval_policy="never"'
+    )
+    if (modelOverride.trim() && modelOverride.trim().toLowerCase() !== 'codex') {
+      args.push('-m', modelOverride.trim())
+    }
+    args.push('-')
+  }
+
+  return await new Promise((resolvePromise) => {
+    const child = spawnCliSafe(cli.binPath, args, magicDir)
+    activeCliChild = child
+
+    let stdoutBuf = ''
+    let stderrText = ''
+    let lastMessage = ''
+    let failureMsg = ''
+    const steps: MagicStepOutput[] = []
+
+    const onAbort = (): void => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+    }
+    runAbort.signal.addEventListener('abort', onAbort, { once: true })
+
+    const timeoutId = setTimeout(() => {
+      failureMsg = `${cli.label} timed out (180s).`
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+    }, 180000)
+
+    const processLine = (line: string): void => {
+      const trimmed = line.trim()
+      if (!trimmed) return
+      let json: Record<string, unknown>
+      try {
+        json = JSON.parse(trimmed) as Record<string, unknown>
+      } catch {
+        return
+      }
+      if (cli.kind === 'claude') {
+        const typ = String(json.type || '')
+        if (typ === 'result') {
+          if (typeof json.result === 'string' && json.result.trim()) lastMessage = json.result.trim()
+          if (json.is_error === true || (typeof json.subtype === 'string' && json.subtype !== 'success')) {
+            failureMsg = lastMessage || `Claude CLI error (${String(json.subtype || 'error')})`
+          }
+        } else if (typ === 'assistant') {
+          const msg = json.message as { content?: Array<Record<string, unknown>> } | undefined
+          const content = Array.isArray(msg?.content) ? msg.content : []
+          for (const block of content) {
+            if (block.type === 'tool_use' && typeof block.name === 'string') {
+              const cleanTool = block.name.replace(/^mcp__openeditroom__/, '')
+              steps.push({ tool: cleanTool, label: cleanTool, ok: true, text: 'CLI tool call' })
+              emitStage({ state: 'thinking', activity: `${cli.label}: ${cleanTool}` })
+            } else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+              lastMessage = block.text.trim()
+            }
+          }
+        }
+      } else {
+        const typ = String(json.type || '')
+        const item = (json.item as Record<string, unknown> | undefined) || {}
+        const itemType = String(item.type || '')
+        if (typ === 'item.started' && itemType === 'mcp_tool_call') {
+          const toolName = String(item.tool || 'mcp')
+          steps.push({ tool: toolName, label: toolName, ok: true, text: 'CLI tool call' })
+          emitStage({ state: 'thinking', activity: `${cli.label}: ${toolName}` })
+        } else if (typ === 'item.completed' && itemType === 'agent_message') {
+          if (typeof item.text === 'string' && item.text.trim()) lastMessage = item.text.trim()
+        } else if (typ === 'turn.failed') {
+          const errObj = json.error as { message?: string } | undefined
+          failureMsg = errObj?.message || 'Codex CLI stopped.'
+        } else if (typ === 'error' && typeof json.message === 'string') {
+          failureMsg = json.message
+        }
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8')
+      let nl = stdoutBuf.indexOf('\n')
+      while (nl >= 0) {
+        const line = stdoutBuf.slice(0, nl)
+        stdoutBuf = stdoutBuf.slice(nl + 1)
+        processLine(line)
+        nl = stdoutBuf.indexOf('\n')
+      }
+    })
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrText.length < 4000) stderrText += chunk.toString('utf8')
+    })
+
+    child.on('error', (err) => {
+      clearTimeout(timeoutId)
+      runAbort.signal.removeEventListener('abort', onAbort)
+      if (activeCliChild === child) activeCliChild = null
+      resolvePromise({ ok: false, reply: '', error: err.message, steps })
+    })
+
+    child.on('close', (code) => {
+      clearTimeout(timeoutId)
+      runAbort.signal.removeEventListener('abort', onAbort)
+      if (activeCliChild === child) activeCliChild = null
+      if (stdoutBuf.trim()) processLine(stdoutBuf)
+      if (runAbort.signal.aborted) {
+        resolvePromise({ ok: false, reply: 'Canceled.', error: 'ABORTED', steps })
+        return
+      }
+      if (failureMsg) {
+        resolvePromise({ ok: false, reply: lastMessage, error: failureMsg, steps })
+        return
+      }
+      if (code !== 0 && !lastMessage) {
+        resolvePromise({
+          ok: false,
+          reply: '',
+          error: stderrText.trim().slice(0, 400) || `${cli.label} exited with code ${code}`,
+          steps
+        })
+        return
+      }
+      resolvePromise({ ok: true, reply: lastMessage || `${cli.label} completed.`, steps })
+    })
+
+    try {
+      child.stdin?.write(brief, 'utf8')
+      child.stdin?.end()
+    } catch {
+      // ignore closed pipe
+    }
+  })
 }
 
 export async function runMagicPrompt(
@@ -555,17 +854,36 @@ export async function runMagicPrompt(
         }
       }
 
-      // Immediate apply with full MagicShow choreography plan!
-      const committed = commitMagicDraft(draftToken, cb, {
+      // Deferred draft commit when MagicShow is enabled: play the show first and only commit to C++ when show finishes!
+      const deferredShow = prepareDeferredDraftShow(draftToken, diff, cfg.swarmEnabled, cb, {
         summary: plan.summary || 'Applied fast-path edits',
         detail,
         source: 'magic'
+      })
+      if (deferredShow) {
+        return {
+          ok: allOk,
+          mode: 'fastpath',
+          route: plan.route,
+          reply: plan.summary || 'Fast-path edits ready',
+          appliedImmediately: true,
+          showPlan: deferredShow,
+          stepOutputs,
+          resolvedMentions: plan.resolvedMentions
+        }
+      }
+
+      const committed = commitMagicDraft(draftToken, cb, {
+        summary: plan.summary || 'Applied fast-path edits',
+        detail,
+        source: 'magic',
+        skipShow: true
       })
       return {
         ok: allOk && committed.ok,
         mode: 'fastpath',
         route: plan.route,
-        reply: plan.summary || '已完成快路径操作',
+        reply: plan.summary || 'Fast-path edits applied',
         appliedImmediately: true,
         showPlan: committed.showPlan,
         stepOutputs,
@@ -597,13 +915,125 @@ export async function runMagicPrompt(
     }
   }
 
-  // Tier 2: OpenAI-Compatible Function Calling Loop (Ollama / LM Studio / OpenAI / DeepSeek / OpenRouter)
+  // Tier 2A: Keyless Local Subscription CLI Agent (Claude Code CLI `claude -p` / Codex CLI `codex exec`)
   const endpoint = await resolveLlmEndpoint(cfg)
   if (runAbort.signal.aborted) {
     if (activeRunAbort === runAbort) activeRunAbort = null
     return { ok: false, aborted: true, mode: 'none', reply: 'Canceled.' }
   }
+
   if (!endpoint) {
+    const localCli = await resolveLocalCliAgent(cfg)
+    if (runAbort.signal.aborted) {
+      if (activeRunAbort === runAbort) activeRunAbort = null
+      return { ok: false, aborted: true, mode: 'none', reply: 'Canceled.' }
+    }
+    if (localCli) {
+      const mcpBase = cb.getMcpEndpoint?.() || 'http://127.0.0.1:47920/mcp'
+      const canSandbox = Boolean(addon.openDraft && addon.commitDraft)
+      const shouldHoldDraft = Boolean(canSandbox && useDraft)
+      const draftToken = canSandbox ? addon.openDraft!() : ''
+      if (draftToken) activeRunDraftToken = draftToken
+      activeRunWorker = localCli.kind === 'claude' ? 'Claude' : 'Codex'
+      activeRunColor = resolveAgentColor(activeRunWorker)
+      emitStage({ state: 'thinking', activity: `Thinking with ${localCli.label}...` })
+
+      const workspaceCtx = summarizeWorkspaceForPrompt(playhead, selectedClipId, plan.resolvedMentions || {})
+      const brief = buildProfessionalEditorSystemPrompt(workspaceCtx, prompt)
+      const mcpUrl = draftToken ? `${mcpBase}?draft=${encodeURIComponent(draftToken)}` : mcpBase
+      const cliRes = await runLocalCliAgent(localCli, brief, mcpUrl, cfg.model, runAbort, emitStage)
+      if (activeRunAbort === runAbort) activeRunAbort = null
+
+      if (cliRes.error === 'ABORTED' || runAbort.signal.aborted) {
+        if (draftToken) addon.discardDraft?.(draftToken)
+        activeRunDraftToken = ''
+        emitStage({ state: 'aborted', activity: 'Canceled' })
+        return { ok: false, aborted: true, mode: 'llm', reply: 'Canceled.' }
+      }
+      if (!cliRes.ok) {
+        if (draftToken) addon.discardDraft?.(draftToken)
+        activeRunDraftToken = ''
+        emitStage({ state: 'idle' })
+        return {
+          ok: false,
+          mode: 'llm',
+          reply: `${localCli.label}: ${cliRes.error || 'CLI execution failed'}`
+        }
+      }
+
+      const detail = `${formatElapsed()} · ${localCli.label}`
+      activeRunSummary = cliRes.reply || `${localCli.label} completed`
+      activeRunDetail = detail
+
+      if (draftToken) {
+        const diff = parseDraftDiff(draftToken)
+        if (hasDiffChanges(diff)) {
+          if (shouldHoldDraft) {
+            emitStage({
+              state: 'thinking',
+              activity: 'Plan ready — review draft',
+              ghostClips: diff.ghostClips || []
+            })
+            return {
+              ok: true,
+              mode: 'llm',
+              reply: cliRes.reply || `${localCli.label} draft ready`,
+              draftToken,
+              diff,
+              stepOutputs: cliRes.steps,
+              resolvedMentions: plan.resolvedMentions
+            }
+          }
+          const deferredShow = prepareDeferredDraftShow(draftToken, diff, cfg.swarmEnabled, cb, {
+            summary: activeRunSummary,
+            detail,
+            source: 'magic'
+          })
+          if (deferredShow) {
+            return {
+              ok: true,
+              mode: 'llm',
+              reply: activeRunSummary,
+              appliedImmediately: true,
+              showPlan: deferredShow,
+              stepOutputs: cliRes.steps,
+              resolvedMentions: plan.resolvedMentions
+            }
+          }
+          const committed = commitMagicDraft(draftToken, cb, {
+            summary: activeRunSummary,
+            detail,
+            source: 'magic',
+            skipShow: true
+          })
+          return {
+            ok: committed.ok,
+            mode: 'llm',
+            reply: activeRunSummary,
+            appliedImmediately: true,
+            showPlan: committed.showPlan,
+            stepOutputs: cliRes.steps,
+            resolvedMentions: plan.resolvedMentions
+          }
+        }
+        addon.discardDraft?.(draftToken)
+        activeRunDraftToken = ''
+      }
+
+      emitStage({
+        state: 'done',
+        note: { agent: activeRunWorker, text: activeRunSummary, detail, changed: false }
+      })
+      return {
+        ok: true,
+        mode: 'llm',
+        reply: activeRunSummary,
+        appliedImmediately: true,
+        stepOutputs: cliRes.steps,
+        resolvedMentions: plan.resolvedMentions
+      }
+    }
+
     if (activeRunAbort === runAbort) activeRunAbort = null
     emitStage({ state: 'idle' })
     return {
@@ -612,13 +1042,14 @@ export async function runMagicPrompt(
       needsConfig: true,
       resolvedMentions: plan.resolvedMentions,
       reply:
-        '该复杂编排指令未命中确定性快路径，且未检测到本地 Ollama / LM Studio 或远程 API 配置。\n' +
-        '你可以：① 点击右上角「模型设置」一键探测本地 Ollama / LM Studio 或填入 OpenAI-Compatible API；' +
-        '② 直接通过外接 MCP（127.0.0.1:47920/mcp）由 Claude Code / Codex / Antigravity 编排 64 项全能工具；' +
-        '③ 使用快捷快路径指令（如「加载示例素材」「一键混剪」「全片电影感」「全部加叠化转场」「开启绿幕抠像」「去黑场」「测响度」）。'
+        'No deterministic fast-path match, and no local Ollama / LM Studio, Claude/Codex CLI, or API endpoint is configured.\n' +
+        '1) Click Model Settings to detect Ollama / LM Studio / Claude CLI / Codex CLI or enter an OpenAI-compatible API;\n' +
+        '2) Connect an external MCP agent to http://127.0.0.1:47920/mcp;\n' +
+        '3) Or try a local Fast-Path command.'
     }
   }
 
+  // Tier 2B: OpenAI-Compatible Function Calling Loop (Ollama / LM Studio / OpenAI / DeepSeek / OpenRouter)
   activeRunWorker = endpoint.model || 'Magic AI'
   activeRunColor = resolveAgentColor(endpoint.model || 'Magic AI')
   emitStage({ state: 'thinking', activity: `Thinking with ${endpoint.model}...` })
@@ -643,12 +1074,7 @@ export async function runMagicPrompt(
   const messages: ChatMsg[] = [
     {
       role: 'system',
-      content:
-        'You are Magic AI inside OpenEditroom, a professional GPU video editor. ' +
-        'Use the provided MCP tools to fulfill the user request accurately. ' +
-        'Always inspect or reference real clip IDs / asset IDs from the project state. ' +
-        'Reply concisely in the same language as the user (Chinese if the user wrote Chinese).\n\n' +
-        workspaceCtx
+      content: buildProfessionalEditorSystemPrompt(workspaceCtx, prompt)
     },
     { role: 'user', content: prompt }
   ]
@@ -802,15 +1228,32 @@ export async function runMagicPrompt(
           resolvedMentions: plan.resolvedMentions
         }
       }
-      const committed = commitMagicDraft(draftToken, cb, {
+      const deferredShow = prepareDeferredDraftShow(draftToken, diff, cfg.swarmEnabled, cb, {
         summary: activeRunSummary,
         detail,
         source: 'magic'
       })
+      if (deferredShow) {
+        return {
+          ok: true,
+          mode: 'llm',
+          reply: finalReply || `${endpoint.label} (${stepOutputs.length} steps)`,
+          appliedImmediately: true,
+          showPlan: deferredShow,
+          stepOutputs,
+          resolvedMentions: plan.resolvedMentions
+        }
+      }
+      const committed = commitMagicDraft(draftToken, cb, {
+        summary: activeRunSummary,
+        detail,
+        source: 'magic',
+        skipShow: true
+      })
       return {
         ok: committed.ok,
         mode: 'llm',
-        reply: finalReply || `${endpoint.label} 已完成执行（${stepOutputs.length} 步工具）。`,
+        reply: finalReply || `${endpoint.label} (${stepOutputs.length} steps)`,
         appliedImmediately: true,
         showPlan: committed.showPlan,
         stepOutputs,
@@ -833,17 +1276,60 @@ export async function runMagicPrompt(
   return {
     ok: true,
     mode: 'llm',
-    reply: finalReply || `${endpoint.label} 已完成执行（${stepOutputs.length} 步工具）。`,
+    reply: finalReply || `${endpoint.label} (${stepOutputs.length} steps)`,
     appliedImmediately: true,
     stepOutputs,
     resolvedMentions: plan.resolvedMentions
   }
 }
 
+function prepareDeferredDraftShow(
+  token: string,
+  diff: MagicDraftDiff,
+  swarmEnabled: boolean,
+  cb: MagicDispatchCallbacks,
+  meta: { summary: string; detail: string; source: MagicShowPlan['source'] }
+): MagicShowPlan | null {
+  if (!swarmEnabled || !cb.onMagicStage) return null
+  const ops = Array.isArray(diff.planOps) ? diff.planOps : []
+  const ghosts = Array.isArray(diff.ghostClips) ? diff.ghostClips : []
+  if (!diff.baseRoomJson || !diff.finalRoomJson || ops.length === 0) return null
+
+  activeRunDraftToken = token
+  const showPlan: MagicShowPlan = {
+    id: randomUUID(),
+    agent: activeRunWorker,
+    color: activeRunColor,
+    summary: meta.summary,
+    detail: meta.detail,
+    baseRoomJson: diff.baseRoomJson,
+    finalRoomJson: diff.finalRoomJson,
+    draftToken: token,
+    ops,
+    ghostClips: ghosts,
+    source: meta.source
+  }
+  cb.onMagicStage({
+    state: 'editing',
+    worker: activeRunWorker,
+    color: activeRunColor,
+    activity: 'Applying edits...',
+    ghostClips: ghosts,
+    showPlan,
+    note: {
+      agent: activeRunWorker,
+      text: meta.summary,
+      detail: meta.detail,
+      changed: true
+    }
+  })
+  return showPlan
+}
+
 export function commitMagicDraft(
   token: string,
   cb: MagicDispatchCallbacks,
-  meta?: { summary?: string; detail?: string; source?: MagicShowPlan['source'] }
+  meta?: { summary?: string; detail?: string; source?: MagicShowPlan['source']; skipShow?: boolean }
 ): { ok: boolean; roomJson?: string; showPlan?: MagicShowPlan } {
   const addon = getNativeAddon()
   if (!addon?.commitDraft || !token) return { ok: false }
@@ -857,7 +1343,7 @@ export function commitMagicDraft(
     const summary = meta?.summary || activeRunSummary || `Applied ${ops.length || 1} edit(s)`
     const detail = meta?.detail || activeRunDetail || activeRunWorker
     let deferredMutationToShow = false
-    if (res.baseRoomJson && res.finalRoomJson && ops.length > 0 && cb.onMagicStage) {
+    if (!meta?.skipShow && res.baseRoomJson && res.finalRoomJson && ops.length > 0 && cb.onMagicStage) {
       showPlan = {
         id: randomUUID(),
         agent: activeRunWorker,
@@ -885,7 +1371,7 @@ export function commitMagicDraft(
           changed: true
         }
       })
-    } else {
+    } else if (!meta?.skipShow) {
       cb.onMagicStage?.({
         state: 'done',
         worker: activeRunWorker,
@@ -899,7 +1385,7 @@ export function commitMagicDraft(
       })
     }
 
-    if (!deferredMutationToShow) {
+    if (!deferredMutationToShow && !meta?.skipShow) {
       cb.onProjectMutated(res.updatedRoomJson)
       cb.onSwarmEvent(
         normalizeSwarmEvent(

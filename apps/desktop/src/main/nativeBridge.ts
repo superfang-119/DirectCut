@@ -123,6 +123,20 @@ interface CoreAddonModule {
   audioControl: (cmd: string, ...args: unknown[]) => NativeAudioSnapshot
   exportProject: (roomJson: string, options: Record<string, unknown>) => NativeExportResult
   exportProjectAsync?: (roomJson: string, options: Record<string, unknown>) => Promise<NativeExportResult>
+  exportProjectWithProgress?: (
+    optsJson: string,
+    onProgress: (ev: { jobId: string; progress: number; stage: string; etaSec?: number }) => void
+  ) => Promise<{
+    ok: boolean
+    jobId?: string
+    cancelled?: boolean
+    outputPath?: string
+    bytes?: number
+    encoder?: string
+    loudnessLufs?: number
+    error?: string
+  }>
+  cancelExport?: (jobId: string) => boolean
   exportFcpxml: (roomJson: string, title: string, outputPath: string) => NativeFcpxmlResult
   computeFrameHistogram64: (timeSec: number) => Float32Array
   getBuiltInLooks: () => string[]

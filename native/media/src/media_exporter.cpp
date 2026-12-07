@@ -1,11 +1,13 @@
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/audio_engine.hpp"
 #include "openeditroom/gpu_compositor.hpp"
+#include "openeditroom/room_io.hpp"
 #include "openeditroom/text_renderer.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <unordered_map>
 
 extern "C" {
@@ -23,6 +25,16 @@ namespace openeditroom {
 namespace {
 
 uint32_t even_dim(uint32_t v) { return std::max<uint32_t>(2, (v / 2) * 2); }
+
+AVRational rational_fps_for(double fps) {
+    if (std::abs(fps - 23.976) < 0.02 || std::abs(fps - 24000.0 / 1001.0) < 0.01) return {24000, 1001};
+    if (std::abs(fps - 29.97)  < 0.02 || std::abs(fps - 30000.0 / 1001.0) < 0.01) return {30000, 1001};
+    if (std::abs(fps - 47.952) < 0.02 || std::abs(fps - 48000.0 / 1001.0) < 0.01) return {48000, 1001};
+    if (std::abs(fps - 59.94)  < 0.02 || std::abs(fps - 60000.0 / 1001.0) < 0.01) return {60000, 1001};
+    if (std::abs(fps - 119.88) < 0.02 || std::abs(fps - 120000.0 / 1001.0) < 0.01) return {120000, 1001};
+    const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
+    return {fps_i, 1};
+}
 
 double smoothstep(double p) {
     p = std::clamp(p, 0.0, 1.0);
@@ -107,7 +119,8 @@ AVCodecContext* open_working_video_encoder(
         };
     }
 
-    const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
+    const AVRational fr = rational_fps_for(fps);
+    const int fps_i = std::max(1, static_cast<int>(std::lround(av_q2d(fr))));
     for (const auto& cand : candidates) {
         const AVCodec* enc = avcodec_find_encoder_by_name(cand.name);
         if (!enc) continue;
@@ -116,8 +129,8 @@ AVCodecContext* open_working_video_encoder(
 
         ctx->width = static_cast<int>(width);
         ctx->height = static_cast<int>(height);
-        ctx->time_base = {1, fps_i};
-        ctx->framerate = {fps_i, 1};
+        ctx->framerate = fr;
+        ctx->time_base = av_inv_q(fr);
         ctx->gop_size = (std::strncmp(cand.name, "prores", 6) == 0) ? 1 : (fps_i * 2);
         ctx->max_b_frames = 0;
         ctx->pix_fmt = cand.pix_fmt;
@@ -365,6 +378,7 @@ void build_project_layers(
                 if (decoder_pool.decode_frame_shared(path, src_t, std::max(out_width, out_height), frame) && frame) {
                     layer.is_solid = false;
                     layer.has_alpha = (c.kind == ClipKind::Image);
+                    layer.source_color = asset->source_color;
                     layer.src_width = frame->width;
                     layer.src_height = frame->height;
                     layer.src_rgba = frame->rgba.data();
@@ -446,9 +460,28 @@ ExportResult export_project(
 
     const uint32_t out_w = even_dim(options.width > 0 ? options.width : static_cast<uint32_t>(project.width));
     const uint32_t out_h = even_dim(options.height > 0 ? options.height : static_cast<uint32_t>(project.height));
-    const double fps = options.fps > 0.0 ? options.fps : project.fps;
+    const double raw_fps = options.fps > 0.0 ? options.fps : project.fps;
+    const AVRational fr = rational_fps_for(raw_fps);
+    const double fps = av_q2d(fr);
     const int fps_i = std::max(1, static_cast<int>(std::lround(fps)));
     const uint64_t total_frames = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(span * fps)));
+
+    auto is_cancelled = [&]() -> bool {
+        return options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_acquire);
+    };
+    auto cleanup_partial_output = [&]() {
+        if (!options.output_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(utf8_to_path(options.output_path), ec);
+        }
+    };
+
+    if (is_cancelled()) {
+        res.ok = false;
+        res.cancelled = true;
+        res.error = "Export cancelled";
+        return res;
+    }
 
     // Prepare AudioMixerCore + optional BS.1770-4 loudness mastering buffer when audio is included.
     AudioMixerCore mixer;
@@ -456,8 +489,15 @@ ExportResult export_project(
     const int64_t audio_start_sample = static_cast<int64_t>(std::llround(t_start * AudioMixerCore::kSampleRate));
     const int64_t audio_total_samples = static_cast<int64_t>(std::llround(span * AudioMixerCore::kSampleRate));
     if (options.include_audio || options.format == ExportFormat::Wav) {
+        if (options.on_progress) options.on_progress(0.01, "Preparing audio");
         mixer.set_project(project);
         for (const auto& a : project.assets) {
+            if (is_cancelled()) {
+                res.ok = false;
+                res.cancelled = true;
+                res.error = "Export cancelled";
+                return res;
+            }
             if (!a.has_audio && a.kind != MediaKind::Audio) continue;
             auto pcm = decode_audio_48k_stereo(a.playable_path.value_or(a.path), 1800.0);
             if (!pcm.empty()) mixer.register_pcm_asset(a.id, std::move(pcm));
@@ -468,6 +508,12 @@ ExportResult export_project(
             mastered_audio.resize(static_cast<size_t>(audio_total_samples) * 2, 0.0f);
             constexpr int64_t kMixChunk = 8192;
             for (int64_t off = 0; off < audio_total_samples; off += kMixChunk) {
+                if (is_cancelled()) {
+                    res.ok = false;
+                    res.cancelled = true;
+                    res.error = "Export cancelled";
+                    return res;
+                }
                 const size_t n = static_cast<size_t>(std::min<int64_t>(kMixChunk, audio_total_samples - off));
                 mixer.render_block(audio_start_sample + off, mastered_audio.data() + static_cast<size_t>(off) * 2, n);
             }
@@ -517,8 +563,13 @@ ExportResult export_project(
         AVFrame* af = av_frame_alloc();
         AVPacket* pkt = av_packet_alloc();
         int64_t written = 0;
+        bool wav_cancelled = false;
 
         while (written < audio_total_samples) {
+            if (is_cancelled()) {
+                wav_cancelled = true;
+                break;
+            }
             const size_t n = static_cast<size_t>(std::min<int64_t>(kChunk, audio_total_samples - written));
             const float* src_ptr = mastered_audio.data() + static_cast<size_t>(written) * 2;
             af->format = AV_SAMPLE_FMT_S32;
@@ -538,9 +589,11 @@ ExportResult export_project(
             written += static_cast<int64_t>(n);
             if (options.on_progress) options.on_progress(static_cast<double>(written) / audio_total_samples, "Encoding WAV");
         }
-        avcodec_send_frame(actx, nullptr);
-        write_packets(fmt, actx, ast, pkt);
-        av_write_trailer(fmt);
+        if (!wav_cancelled) {
+            avcodec_send_frame(actx, nullptr);
+            write_packets(fmt, actx, ast, pkt);
+            av_write_trailer(fmt);
+        }
 
         av_packet_free(&pkt);
         av_frame_free(&af);
@@ -548,6 +601,14 @@ ExportResult export_project(
         avio_closep(&fmt->pb);
         avformat_free_context(fmt);
 
+        if (wav_cancelled) {
+            cleanup_partial_output();
+            res.ok = false;
+            res.cancelled = true;
+            res.error = "Export cancelled";
+            return res;
+        }
+        if (options.on_progress) options.on_progress(1.0, "Done");
         res.ok = true;
         res.video_encoder_used = "pcm_s24le";
         res.frames_written = static_cast<uint64_t>(written);
@@ -565,7 +626,12 @@ ExportResult export_project(
         return res;
     }
 
-    const int auto_kbps = std::max(1500, static_cast<int>((static_cast<double>(out_w) * out_h * std::min(fps, 60.0) * (options.codec == ExportCodec::Hevc10 ? 0.24 : 0.20)) / 1000.0));
+    const bool is_web_quality = (options.quality == "web" || options.quality == "Web");
+    const double bpp = is_web_quality
+        ? ((options.codec == ExportCodec::Hevc || options.codec == ExportCodec::Hevc10) ? 0.08 : 0.10)
+        : (options.codec == ExportCodec::Hevc10 ? 0.24 : 0.20);
+    const int min_kbps = is_web_quality ? 800 : 1500;
+    const int auto_kbps = std::max(min_kbps, static_cast<int>((static_cast<double>(out_w) * out_h * std::min(fps, 60.0) * bpp) / 1000.0));
     const int target_kbps = options.video_bitrate_kbps > 0 ? options.video_bitrate_kbps : auto_kbps;
     const bool global_hdr = (fmt->oformat->flags & AVFMT_GLOBALHEADER) != 0;
 
@@ -580,6 +646,8 @@ ExportResult export_project(
     AVStream* vst = avformat_new_stream(fmt, nullptr);
     avcodec_parameters_from_context(vst->codecpar, vctx);
     vst->time_base = vctx->time_base;
+    vst->avg_frame_rate = fr;
+    vst->r_frame_rate = fr;
 
     AVCodecContext* actx = nullptr;
     AVStream* ast = nullptr;
@@ -678,8 +746,14 @@ ExportResult export_project(
     uint32_t rsws_cw = 0, rsws_ch = 0;
     std::vector<uint8_t> cropped;
 
+    bool video_cancelled = false;
+    uint64_t frames_encoded = 0;
     for (uint64_t fi = 0; fi < total_frames; ++fi) {
-        const double t = t_start + static_cast<double>(fi) / fps;
+        if (is_cancelled()) {
+            video_cancelled = true;
+            break;
+        }
+        const double t = t_start + static_cast<double>(fi) * static_cast<double>(fr.den) / static_cast<double>(fr.num);
         std::vector<uint8_t> rgba;
         if (needs_reframe) {
             // Pass 1: Render visual layers (video/image/solid) in project native aspect, crop around (reframe_x, reframe_y),
@@ -767,23 +841,32 @@ ExportResult export_project(
 
         avcodec_send_frame(vctx, vframe);
         write_packets(fmt, vctx, vst, pkt);
+        ++frames_encoded;
 
         if (options.on_progress && (fi % static_cast<uint64_t>(std::max(1, fps_i / 4)) == 0 || fi + 1 == total_frames)) {
-            options.on_progress(static_cast<double>(fi + 1) / total_frames * (actx ? 0.9 : 1.0), "Encoding video (" + chosen_enc + ")");
+            const double p_ratio = 0.03 + 0.87 * (static_cast<double>(fi + 1) / static_cast<double>(total_frames));
+            options.on_progress(actx ? p_ratio : (0.03 + 0.96 * (static_cast<double>(fi + 1) / static_cast<double>(total_frames))),
+                                "Encoding video (" + chosen_enc + ")");
         }
     }
     if (rsws) sws_freeContext(rsws);
-    avcodec_send_frame(vctx, nullptr);
-    write_packets(fmt, vctx, vst, pkt);
+    if (!video_cancelled) {
+        avcodec_send_frame(vctx, nullptr);
+        write_packets(fmt, vctx, vst, pkt);
+    }
 
     // 2. Render & encode AAC (MP4) or lossless 24-bit PCM (MOV/ProRes) audio track from mastered_audio buffer.
-    if (actx && ast && (audio_is_pcm24 || aswr)) {
+    if (!video_cancelled && actx && ast && (audio_is_pcm24 || aswr)) {
         const int frame_sz = actx->frame_size > 0 ? actx->frame_size : 1024;
         AVFrame* aframe = av_frame_alloc();
         AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
         int64_t written = 0;
 
         while (written < audio_total_samples) {
+            if (is_cancelled()) {
+                video_cancelled = true;
+                break;
+            }
             const int n = static_cast<int>(std::min<int64_t>(frame_sz, audio_total_samples - written));
             const float* src_ptr = mastered_audio.data() + static_cast<size_t>(written) * 2;
             aframe->format = audio_is_pcm24 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_FLTP;
@@ -806,13 +889,20 @@ ExportResult export_project(
             write_packets(fmt, actx, ast, pkt);
             av_frame_unref(aframe);
             written += n;
+            if (options.on_progress && audio_total_samples > 0 && (written % (frame_sz * 16) == 0 || written >= audio_total_samples)) {
+                options.on_progress(0.90 + 0.09 * (static_cast<double>(written) / static_cast<double>(audio_total_samples)), "Encoding audio");
+            }
         }
-        avcodec_send_frame(actx, nullptr);
-        write_packets(fmt, actx, ast, pkt);
+        if (!video_cancelled) {
+            avcodec_send_frame(actx, nullptr);
+            write_packets(fmt, actx, ast, pkt);
+        }
         av_frame_free(&aframe);
     }
 
-    av_write_trailer(fmt);
+    if (!video_cancelled) {
+        av_write_trailer(fmt);
+    }
     av_packet_free(&pkt);
     av_frame_free(&vframe);
     sws_freeContext(vsws);
@@ -822,10 +912,19 @@ ExportResult export_project(
     avio_closep(&fmt->pb);
     avformat_free_context(fmt);
 
+    if (video_cancelled) {
+        cleanup_partial_output();
+        res.ok = false;
+        res.cancelled = true;
+        res.error = "Export cancelled";
+        res.frames_written = frames_encoded;
+        return res;
+    }
+
     if (options.on_progress) options.on_progress(1.0, "Done");
     res.ok = true;
     res.video_encoder_used = chosen_enc;
-    res.frames_written = total_frames;
+    res.frames_written = frames_encoded;
     res.duration_sec = span;
     return res;
 }

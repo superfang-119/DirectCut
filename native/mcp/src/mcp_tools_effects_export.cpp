@@ -345,14 +345,19 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             std::string err;
             const bool ok = export_fcpxml_1_10(p, base.empty() ? "OpenEditroom" : base, out_path, &err);
             ExportJobRecord rec;
+            rec.job_id = generate_uuid();
             rec.output_path = out_path;
             rec.size_label = "fcpxml-1.10";
             rec.status = ok ? "done" : "failed";
+            rec.stage = ok ? "Done" : "Failed";
             rec.error = err;
             rec.progress = ok ? 1.0 : 0.0;
-            exports_.push_back(rec);
+            {
+                std::lock_guard<std::mutex> elk(exports_mu_);
+                exports_.push_back(rec);
+            }
             if (!ok) throw ToolError("FCPXML export failed: " + err);
-            return json_content({{"file", out_path}, {"format", "fcpxml"}, {"status", "done"}});
+            return json_content({{"job_id", rec.job_id}, {"file", out_path}, {"format", "fcpxml"}, {"status", "done"}});
         }
 
         ExportOptions opts;
@@ -372,6 +377,12 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         if (cs_str == "hlg" || cs_str == "hdr_hlg") opts.color_space = ExportColorSpace::HdrHlg;
         else if (cs_str == "pq" || cs_str == "hdr10" || cs_str == "hdr_pq") opts.color_space = ExportColorSpace::HdrPq;
         else opts.color_space = ExportColorSpace::Sdr709;
+
+        const std::string quality_str = to_lower(args.value("quality", "high"));
+        if (quality_str != "high" && quality_str != "web") {
+            throw ToolError("quality is high or web.");
+        }
+        opts.quality = quality_str;
 
         opts.include_audio = args.value("include_audio", true);
         opts.upscale_fsr1 = args.value("upscale_fsr1", true);
@@ -408,40 +419,160 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         const std::string ext = (opts.format == ExportFormat::Wav) ? ".wav" : (opts.format == ExportFormat::Mov ? ".mov" : ".mp4");
         opts.output_path = resolve_export_file(ext);
 
-        const auto res = export_project(p, gpu_, opts);
-        ExportJobRecord rec;
-        rec.output_path = opts.output_path;
-        rec.size_label = (opts.format == ExportFormat::Wav)
+        const std::string job_id = generate_uuid();
+        const std::string size_label = (opts.format == ExportFormat::Wav)
             ? "audio"
             : (std::to_string(opts.width) + "x" + std::to_string(opts.height));
-        rec.status = res.ok ? "done" : "failed";
+        const bool wait_for_finish = args.value("wait", true);
+
+        auto build_loudness_note = [](const std::optional<double>& target, const std::optional<double>& measured) -> std::string {
+            if (!target.has_value() || !measured.has_value()) return "";
+            const double diff = *measured - *target;
+            if (std::abs(diff) <= 1.0) return "";
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(1)
+                << "Measured loudness (" << *measured << " LUFS) differs from target (" << *target
+                << " LUFS) by " << (diff > 0 ? "+" : "") << diff
+                << " LU due to true-peak ceiling or short/quiet source dynamics.";
+            return oss.str();
+        };
+
+        if (!wait_for_finish) {
+            auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            ExportJobRecord rec;
+            rec.job_id = job_id;
+            rec.output_path = opts.output_path;
+            rec.size_label = size_label;
+            rec.status = "running";
+            rec.stage = "Queued";
+            rec.progress = 0.0;
+            rec.target_lufs = opts.target_lufs;
+            rec.cancel_flag = cancel_flag;
+            {
+                std::lock_guard<std::mutex> elk(exports_mu_);
+                exports_.push_back(rec);
+            }
+
+            Project proj_snapshot = p;
+            ExportOptions bg_opts = opts;
+            export_threads_.emplace_back([this, job_id, proj_snapshot = std::move(proj_snapshot), bg_opts = std::move(bg_opts), cancel_flag, build_loudness_note]() mutable {
+                bg_opts.cancel_flag = cancel_flag.get();
+                bg_opts.on_progress = [this, job_id](double prog, const std::string& stage) {
+                    std::lock_guard<std::mutex> elk(exports_mu_);
+                    for (auto& e : exports_) {
+                        if (e.job_id == job_id) {
+                            e.progress = std::clamp(prog, 0.0, 1.0);
+                            e.stage = stage;
+                            break;
+                        }
+                    }
+                };
+                const auto res = export_project(proj_snapshot, gpu_, bg_opts);
+                std::lock_guard<std::mutex> elk(exports_mu_);
+                for (auto& e : exports_) {
+                    if (e.job_id == job_id) {
+                        e.encoder = res.video_encoder_used;
+                        e.loudness_lufs = res.measured_lufs;
+                        e.true_peak_dbtp = res.true_peak_dbtp;
+                        e.note = build_loudness_note(e.target_lufs, res.measured_lufs);
+                        if (res.cancelled) {
+                            e.status = "cancelled";
+                            e.stage = "Cancelled";
+                            e.error = res.error;
+                        } else if (res.ok) {
+                            e.status = "done";
+                            e.stage = "Done";
+                            e.progress = 1.0;
+                        } else {
+                            e.status = "failed";
+                            e.stage = "Failed";
+                            e.error = res.error;
+                        }
+                        break;
+                    }
+                }
+            });
+
+            return json_content({
+                {"job_id", job_id},
+                {"file", opts.output_path},
+                {"size", size_label},
+                {"quality", opts.quality},
+                {"status", "running"},
+                {"progress", 0.0},
+                {"note", "Export started in background; poll export_status for progress or cancel."}
+            });
+        }
+
+        const auto res = export_project(p, gpu_, opts);
+        ExportJobRecord rec;
+        rec.job_id = job_id;
+        rec.output_path = opts.output_path;
+        rec.size_label = size_label;
+        rec.status = res.cancelled ? "cancelled" : (res.ok ? "done" : "failed");
+        rec.stage = res.cancelled ? "Cancelled" : (res.ok ? "Done" : "Failed");
+        rec.encoder = res.video_encoder_used;
         rec.error = res.error;
         rec.progress = res.ok ? 1.0 : 0.0;
-        exports_.push_back(rec);
+        rec.target_lufs = opts.target_lufs;
+        rec.loudness_lufs = res.measured_lufs;
+        rec.true_peak_dbtp = res.true_peak_dbtp;
+        rec.note = build_loudness_note(opts.target_lufs, res.measured_lufs);
+        {
+            std::lock_guard<std::mutex> elk(exports_mu_);
+            exports_.push_back(rec);
+        }
 
         if (!res.ok) throw ToolError("The export failed: " + res.error);
         nlohmann::json out = {
+            {"job_id", rec.job_id},
             {"file", rec.output_path},
             {"size", rec.size_label},
+            {"quality", opts.quality},
             {"status", "done"},
             {"encoder", res.video_encoder_used}
         };
         if (res.measured_lufs.has_value()) out["loudness_lufs"] = std::round(*res.measured_lufs * 100.0) / 100.0;
         if (res.true_peak_dbtp.has_value()) out["true_peak_dbtp"] = std::round(*res.true_peak_dbtp * 100.0) / 100.0;
+        if (!rec.note.empty()) out["note"] = rec.note;
         return json_content(out);
     }
 
     // ---- 33. export_status ----
     if (name == "export_status") {
+        const std::string filter_id = args.contains("job_id") && args["job_id"].is_string()
+            ? trim_str(args["job_id"].get<std::string>()) : "";
+        const bool do_cancel = args.value("cancel", false);
+
         nlohmann::json items = nlohmann::json::array();
-        for (const auto& e : exports_) {
-            items.push_back({
-                {"file", e.output_path},
-                {"status", e.status == "failed" ? ("failed: " + e.error) : e.status},
-                {"size", e.size_label}
-            });
+        int cancelled_count = 0;
+        {
+            std::lock_guard<std::mutex> elk(exports_mu_);
+            for (auto& e : exports_) {
+                if (!filter_id.empty() && to_upper(e.job_id) != to_upper(filter_id)) continue;
+                if (do_cancel && (e.status == "running" || e.status == "waiting") && e.cancel_flag) {
+                    e.cancel_flag->store(true, std::memory_order_release);
+                    e.status = "cancelled";
+                    e.stage = "Cancelling";
+                    ++cancelled_count;
+                }
+                nlohmann::json item = {
+                    {"job_id", e.job_id},
+                    {"file", e.output_path},
+                    {"status", e.status == "failed" ? ("failed: " + e.error) : e.status},
+                    {"progress", round3(e.progress)},
+                    {"stage", e.stage},
+                    {"size", e.size_label}
+                };
+                if (!e.encoder.empty()) item["encoder"] = e.encoder;
+                if (e.loudness_lufs.has_value()) item["loudness_lufs"] = std::round(*e.loudness_lufs * 100.0) / 100.0;
+                if (e.true_peak_dbtp.has_value()) item["true_peak_dbtp"] = std::round(*e.true_peak_dbtp * 100.0) / 100.0;
+                if (!e.note.empty()) item["note"] = e.note;
+                items.push_back(std::move(item));
+            }
         }
         nlohmann::json out = {{"exports", items}};
+        if (do_cancel) out["cancelled_count"] = cancelled_count;
         if (items.empty()) out["note"] = "Nothing exporting, and nothing finished recently.";
         return json_content(out);
     }
@@ -486,9 +617,12 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     if (auto v = opt_num(mj, "y")) m.y = std::clamp(*v, -1.0, 2.0);
                     if (auto v = opt_num(mj, "width")) m.width = std::clamp(*v, 0.02, 2.0);
                     if (auto v = opt_num(mj, "height")) m.height = std::clamp(*v, 0.02, 2.0);
+                    if (auto v = opt_num(mj, "rotation")) m.rotation = std::clamp(*v, -360.0, 360.0);
                     if (auto v = opt_num(mj, "feather")) m.feather = std::clamp(*v, 0.0, 200.0);
                     if (auto v = opt_num(mj, "corners")) m.corners = std::clamp(*v, 0.0, 100.0);
                     if (auto v = opt_num(mj, "shadow")) m.shadow = std::clamp(*v, 0.0, 100.0);
+                    if (mj.contains("keep_outside") && mj["keep_outside"].is_boolean()) m.keep_outside = mj["keep_outside"].get<bool>();
+                    else if (mj.contains("keepOutside") && mj["keepOutside"].is_boolean()) m.keep_outside = mj["keepOutside"].get<bool>();
                     cm->mask = m;
                 }
             }
@@ -546,10 +680,11 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         if (auto x = opt_num(args, "x")) tf.x = std::clamp(*x, -5.0, 5.0);
         if (auto y = opt_num(args, "y")) tf.y = std::clamp(*y, -5.0, 5.0);
         if (args.contains("zoom") && args["zoom"].is_string()) {
-            const std::string z = args["zoom"].get<std::string>();
-            if (z == "off") {
+            const std::string z_raw = args["zoom"].get<std::string>();
+            if (z_raw == "off") {
                 tf.zoom.reset();
-            } else if (z == "in" || z == "out" || z == "in_out") {
+            } else if (z_raw == "in" || z_raw == "out" || z_raw == "in_out" || z_raw == "inOut") {
+                const std::string z = normalize_move_mode(z_raw);
                 if (!opt_num(args, "scale").has_value() && tf.scale <= 1.01) tf.scale = 2.0;
                 ZoomMove zm;
                 zm.mode = z;
@@ -562,7 +697,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 if (auto zf = opt_num(args, "zoom_from")) zm.from = std::clamp(*zf, 0.05, 10.0);
                 tf.zoom = zm;
             } else {
-                throw ToolError("zoom is in, in_out, out or off.");
+                throw ToolError("zoom is in, inOut, in_out, out or off.");
             }
         }
         if (auto fx = opt_num(args, "focus_x")) tf.x = std::clamp(-(std::clamp(*fx, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
@@ -572,14 +707,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                                    const std::string& sec_key, const std::string& start_key, const std::string& smooth_key,
                                    std::optional<AxisMove>& dst) {
             if (!args.contains(axis_key) || !args[axis_key].is_string()) return;
-            const std::string mode = args[axis_key].get<std::string>();
-            if (mode == "off") {
+            const std::string mode_raw = args[axis_key].get<std::string>();
+            if (mode_raw == "off") {
                 dst.reset();
                 return;
             }
-            if (mode != "in" && mode != "out" && mode != "in_out") {
-                throw ToolError(axis_key + " is in, in_out, out or off.");
+            if (mode_raw != "in" && mode_raw != "out" && mode_raw != "in_out" && mode_raw != "inOut") {
+                throw ToolError(axis_key + " is in, inOut, in_out, out or off.");
             }
+            const std::string mode = normalize_move_mode(mode_raw);
             AxisMove am;
             am.mode = mode;
             if (auto f = opt_num(args, from_key)) {

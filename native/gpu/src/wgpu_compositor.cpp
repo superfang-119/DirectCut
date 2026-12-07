@@ -47,8 +47,13 @@ struct alignas(16) LayerUniforms {
     float mask_feather;
     float mask_shadow;
     uint32_t flags;      // bit0 = clear_base, bit1 = lut_bypass
+
+    float mask_rot_cos;
+    float mask_rot_sin;
+    uint32_t mask_keep_outside;
+    uint32_t _pad0;
 };
-static_assert(sizeof(LayerUniforms) == 96, "LayerUniforms must match WGSL 96-byte layout");
+static_assert(sizeof(LayerUniforms) == 112, "LayerUniforms must match WGSL 112-byte layout");
 
 constexpr uint32_t kUniformSlotStride = 256;
 
@@ -59,8 +64,8 @@ bool is_identity_grade_stack(
     SourceColorSpace src_cs
 ) {
     if (src_cs != SourceColorSpace::Standard) return false;
-    if (hs.has_value() && hs->on) return false;
-    if (lv.has_value() && lv->on) return false;
+    if (hs.has_value() && hs->on && !hs->shifts.empty()) return false;
+    if (lv.has_value() && lv->on && !lv->is_neutral()) return false;
     if (g.off) return true;
     if (g.look.has_value() && !g.look->empty() && g.look_intensity > 1e-4) return false;
     if (std::abs(g.exposure) > 1e-4 || std::abs(g.contrast) > 1e-4 || std::abs(g.saturation) > 1e-4 ||
@@ -770,15 +775,21 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
                         const auto& mk = *l.mask;
                         const double hw = std::max(0.01, mk.width * 0.5) * dst_aspect;
                         const double hh = std::max(0.01, mk.height * 0.5);
-                        const double px_m = (su - mk.x) * dst_aspect;
-                        const double py_m = sv - mk.y;
+                        const double dx_m = (su - mk.x) * dst_aspect;
+                        const double dy_m = sv - mk.y;
+                        const double rad_rot = mk.rotation * kPi / 180.0;
+                        const double rc = std::cos(rad_rot);
+                        const double rs = std::sin(rad_rot);
+                        const double px_m = dx_m * rc + dy_m * rs;
+                        const double py_m = -dx_m * rs + dy_m * rc;
                         const double rad = std::min(hw, hh) * std::clamp(mk.corners / 100.0, 0.0, 1.0);
                         const double qx = std::abs(px_m) - hw + rad;
                         const double qy = std::abs(py_m) - hh + rad;
                         const double dist = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0) - rad;
                         const double fth = std::max(0.001, mk.feather / 1080.0);
                         const double t_m = std::clamp((dist - (-fth)) / (0.001 + fth), 0.0, 1.0);
-                        mask_alpha = 1.0 - (t_m * t_m * (3.0 - 2.0 * t_m));
+                        const double inside_a = 1.0 - (t_m * t_m * (3.0 - 2.0 * t_m));
+                        mask_alpha = mk.keep_outside ? (1.0 - inside_a) : inside_a;
                     }
                     RGB3 base_rgb = (l.source_color != SourceColorSpace::Standard)
                         ? convert_source_to_rec709(l.source_color, {r, g, b})
@@ -895,8 +906,15 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
             u.mask_corners = static_cast<float>(l.mask->corners);
             u.mask_feather = static_cast<float>(std::clamp(l.mask->feather, 0.0, 200.0) / 1080.0);
             u.mask_shadow = static_cast<float>(l.mask->shadow);
+            const double rad_rot = l.mask->rotation * kPi / 180.0;
+            u.mask_rot_cos = static_cast<float>(std::cos(rad_rot));
+            u.mask_rot_sin = static_cast<float>(std::sin(rad_rot));
+            u.mask_keep_outside = l.mask->keep_outside ? 1u : 0u;
         } else {
             u.mask_on = 0u;
+            u.mask_rot_cos = 1.0f;
+            u.mask_rot_sin = 0.0f;
+            u.mask_keep_outside = 0u;
         }
         // First drawn layer clears base in-shader (flags bit0) instead of uploading a 33MB black frame.
         u.flags = (slot == 0 ? 1u : 0u) | (bypass_lut ? 2u : 0u);

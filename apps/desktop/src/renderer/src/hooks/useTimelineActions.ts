@@ -4,19 +4,26 @@ import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import {
   applyClipAttributesToProject,
+  clampClipFades,
+  clipPlaysSource,
+  clipSourceTimeAt,
   closeAllGaps,
   defaultColorGrade,
   defaultTextStyle,
   dropAssetOntoTimeline,
   duplicateClipsInProject,
   extractClipAttributes,
+  fitClipTransform,
   isTrackLocked,
   makeUuid,
   normalizeFolderAssetIds,
+  normalizeLoadedProject,
   projectDuration,
   removeClipsFromProject,
+  resolveOverlapsInProject,
   rippleTrimHead,
   rippleTrimTail,
+  shiftClipTransform,
   splitProjectAt,
   type Clip,
   type ColorGrade,
@@ -85,6 +92,7 @@ export function useTimelineActions({
   const copiedAttrsRef = useRef<CopiedClipAttributes | null>(copiedAttrs)
   copiedAttrsRef.current = copiedAttrs
   const mutedGainRestoreRef = useRef<Map<string, number>>(new Map())
+  const pendingOverlapKeepIdsRef = useRef<Set<string>>(new Set())
 
   const appendAssetToTimeline = useCallback((asset: MediaAsset) => {
     const primaryClipId = makeUuid()
@@ -169,26 +177,31 @@ export function useTimelineActions({
     const start = Math.max(0, playheadRef.current)
     const duration = 3.0
     const newId = makeUuid()
-    mutateProject((prev) => ({
-      ...prev,
-      clips: [
-        ...prev.clips,
+    mutateProject((prev) =>
+      resolveOverlapsInProject(
         {
-          id: newId,
-          trackID: findAvailableVideoTrack(prev, start, duration, true),
-          kind: 'text',
-          start,
-          duration,
-          sourceStart: 0,
-          speed: 1,
-          fadeIn: 0.2,
-          fadeOut: 0.2,
-          gainDB: 0,
-          color: { r: 0, g: 0, b: 0, a: 0 },
-          text: defaultTextStyle('New Title')
-        }
-      ]
-    }))
+          ...prev,
+          clips: [
+            ...prev.clips,
+            {
+              id: newId,
+              trackID: findAvailableVideoTrack(prev, start, duration, true),
+              kind: 'text',
+              start,
+              duration,
+              sourceStart: 0,
+              speed: 1,
+              fadeIn: 0.2,
+              fadeOut: 0.2,
+              gainDB: 0,
+              color: { r: 0, g: 0, b: 0, a: 0 },
+              text: defaultTextStyle('New Title')
+            }
+          ]
+        },
+        new Set([newId])
+      )
+    )
     selectSingleClip(newId)
   }, [mutateProject, playheadRef, selectSingleClip])
 
@@ -196,27 +209,32 @@ export function useTimelineActions({
     const start = Math.max(0, playheadRef.current)
     const duration = 3.0
     const newId = makeUuid()
-    mutateProject((prev) => ({
-      ...prev,
-      clips: [
-        ...prev.clips,
+    mutateProject((prev) =>
+      resolveOverlapsInProject(
         {
-          id: newId,
-          trackID: findAvailableVideoTrack(prev, start, duration, false),
-          kind: 'solid',
-          start,
-          duration,
-          sourceStart: 0,
-          speed: 1,
-          fadeIn: 0.2,
-          fadeOut: 0.2,
-          gainDB: 0,
-          color: { r: 0.16, g: 0.28, b: 0.42, a: 1 },
-          text: defaultTextStyle('Text'),
-          grade: defaultColorGrade()
-        }
-      ]
-    }))
+          ...prev,
+          clips: [
+            ...prev.clips,
+            {
+              id: newId,
+              trackID: findAvailableVideoTrack(prev, start, duration, false),
+              kind: 'solid',
+              start,
+              duration,
+              sourceStart: 0,
+              speed: 1,
+              fadeIn: 0.2,
+              fadeOut: 0.2,
+              gainDB: 0,
+              color: { r: 0.16, g: 0.28, b: 0.42, a: 1 },
+              text: defaultTextStyle('Text'),
+              grade: defaultColorGrade()
+            }
+          ]
+        },
+        new Set([newId])
+      )
+    )
     selectSingleClip(newId)
   }, [mutateProject, playheadRef, selectSingleClip])
 
@@ -389,7 +407,7 @@ export function useTimelineActions({
       const removedSec = res.report?.removed_seconds ?? 0
       if (res.roomJson && removedCount > 0) {
         const parsed = JSON.parse(res.roomJson) as { project?: Project }
-        mutateProject(() => (parsed.project ?? parsed) as Project)
+        mutateProject(() => normalizeLoadedProject((parsed.project ?? parsed) as Project))
         showToast(`${ex.toastCutSilencesDone}: ${removedCount} (−${removedSec.toFixed(2)}s)`, 3600)
       } else {
         showToast(ex.toastNoSilences, 2600)
@@ -545,24 +563,43 @@ export function useTimelineActions({
 
   const handleTimelineMoveOrTrim = useCallback(
     (clipId: string, nextStart: number, nextDuration: number, nextSourceStart: number, nextTrackID: string, stickyDelta?: number) => {
+      pendingOverlapKeepIdsRef.current.add(clipId)
       liveProject((prev) => {
         const orig = prev.clips.find((c) => c.id === clipId)
         if (!orig || isTrackLocked(prev, orig.trackID)) return prev
         const oldEnd = orig.start + orig.duration
-        const delta = stickyDelta !== undefined ? nextStart + nextDuration - oldEnd : 0
+        const nextEnd = nextStart + nextDuration
+        const delta = stickyDelta !== undefined ? nextEnd - oldEnd : 0
+        const isHeadTrim =
+          Math.abs(nextEnd - oldEnd) < 0.02 && Math.abs(nextStart - orig.start) > 1e-4
+        const isTailTrim =
+          Math.abs(nextStart - orig.start) < 1e-4 && Math.abs(nextDuration - orig.duration) > 1e-4
+
         return {
           ...prev,
           clips: prev.clips.map((c) => {
             if (c.id === clipId) {
-              return {
-                ...c,
-                start: nextStart,
-                duration: nextDuration,
-                sourceStart: nextSourceStart >= 0 ? nextSourceStart : c.sourceStart,
-                trackID: nextTrackID || c.trackID
+              let computedSource = nextSourceStart >= 0 ? nextSourceStart : c.sourceStart
+              if (isHeadTrim && clipPlaysSource(c) && c.ramp) {
+                computedSource = Math.max(0, clipSourceTimeAt(c, nextStart))
               }
+              let nextTf = c.transform
+              if (isHeadTrim && nextTf) {
+                nextTf = shiftClipTransform(nextTf, nextStart - c.start, nextDuration)
+              } else if (isTailTrim && nextTf) {
+                nextTf = fitClipTransform(nextTf, nextDuration)
+              }
+              return clampClipFades({
+                ...c,
+                start: Math.max(0, nextStart),
+                duration: Math.max(1e-3, nextDuration),
+                sourceStart: computedSource,
+                trackID: nextTrackID || c.trackID,
+                transform: nextTf
+              })
             }
             if (stickyDelta !== undefined && c.trackID === orig.trackID && !isTrackLocked(prev, c.trackID) && c.start >= oldEnd - 0.02) {
+              pendingOverlapKeepIdsRef.current.add(c.id)
               return { ...c, start: Math.max(0, c.start + delta) }
             }
             return c
@@ -576,6 +613,7 @@ export function useTimelineActions({
   const handleTimelineMoveClips = useCallback(
     (moves: Array<{ clipId: string; start: number; trackID: string }>) => {
       const map = new Map(moves.map((m) => [m.clipId, m]))
+      for (const m of moves) pendingOverlapKeepIdsRef.current.add(m.clipId)
       liveProject((prev) => ({
         ...prev,
         clips: prev.clips.map((c) => {
@@ -587,6 +625,15 @@ export function useTimelineActions({
     },
     [liveProject]
   )
+
+  const handleCommitTimelineEdit = useCallback(() => {
+    const keepIds = new Set(pendingOverlapKeepIdsRef.current)
+    pendingOverlapKeepIdsRef.current.clear()
+    if (keepIds.size > 0) {
+      liveProject((prev) => resolveOverlapsInProject(prev, keepIds))
+    }
+    commitLive()
+  }, [commitLive, liveProject])
 
   const handleTimelineFadeClip = useCallback(
     (clipId: string, side: 'in' | 'out', nextFadeSec: number) => {
@@ -631,6 +678,7 @@ export function useTimelineActions({
     handleTimelineDelete,
     handleTimelineMoveOrTrim,
     handleTimelineMoveClips,
+    handleCommitTimelineEdit,
     handleTimelineFadeClip
   }
 }

@@ -11,6 +11,7 @@ import { getExtraTranslations } from '../i18nExtra'
 import {
   agentColor,
   parseProjectSafe,
+  prefersReducedMotion,
   synthesizeShowPlanFromProjects,
   type MagicNotePayload,
   type MagicShowPlan,
@@ -123,26 +124,26 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     if (!mentionState) return []
     const q = mentionState.query.toLowerCase()
     const all: MentionCandidate[] = [
-      { token: '@playhead', kind: 'playhead', detail: `${playheadRef.current.toFixed(2)}s 当前播放头` }
+      { token: '@playhead', kind: 'playhead', detail: `${playheadRef.current.toFixed(2)}s · ${ex.magicMentionPlayhead}` }
     ]
     if (selectedClipId) {
       const sel = project.clips.find((c) => c.id === selectedClipId)
       const selName = sel?.assetID
         ? project.assets.find((a) => a.id === sel.assetID)?.name || sel.kind
         : sel?.text?.string || sel?.kind || 'clip'
-      all.push({ token: '@selected', kind: 'selected', detail: `当前选中 · ${selName}` })
+      all.push({ token: '@selected', kind: 'selected', detail: `${ex.magicMentionSelected} · ${selName}` })
     }
     project.videoTracks.forEach((_, idx) => {
-      all.push({ token: `@track:V${idx + 1}`, kind: 'track', detail: `视频轨 V${idx + 1}` })
+      all.push({ token: `@track:V${idx + 1}`, kind: 'track', detail: `${ex.magicMentionVideoTrack} V${idx + 1}` })
     })
     project.audioTracks.forEach((_, idx) => {
-      all.push({ token: `@track:A${idx + 1}`, kind: 'track', detail: `音频轨 A${idx + 1}` })
+      all.push({ token: `@track:A${idx + 1}`, kind: 'track', detail: `${ex.magicMentionAudioTrack} A${idx + 1}` })
     })
     ;(project.markers || []).forEach((mk) => {
       all.push({
         token: `@marker:${mk.name.replace(/\s+/g, '_')}`,
         kind: 'marker',
-        detail: `${mk.time.toFixed(2)}s 标记`
+        detail: `${mk.time.toFixed(2)}s · ${ex.magicMentionMarker}`
       })
     })
     const seenClip = new Set<string>()
@@ -165,7 +166,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     return all
       .filter((c) => c.token.toLowerCase().includes(q) || c.detail.toLowerCase().includes(q))
       .slice(0, 8)
-  }, [mentionState, project, playheadRef, selectedClipId])
+  }, [ex, mentionState, project, playheadRef, selectedClipId])
 
   const insertMention = useCallback(
     (cand: MentionCandidate) => {
@@ -210,7 +211,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             baseUrl: res.recommended.baseUrl,
             model: res.recommended.model
           })
-          onToast(`已自动连接本地 ${res.recommended.provider}: ${res.recommended.model}`)
+          onToast(`${res.recommended.provider}: ${res.recommended.model}`)
         }
       }
     } finally {
@@ -336,55 +337,97 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     const baseProjSnapshot = project
     const draftDiff = result?.diff
     const summaryText = result.reply.split('\n')[0].slice(0, 120)
-    const res = await window.openEditroom?.commitMagicDraft?.(token)
+    const promptText = prompt.trim() || result.route || 'Magic Edit'
+    const modeText = result.mode
+
+    // P0-6: When MagicShow choreography is enabled, defer commit until the show finishes cleanly so Esc/Stop discards with zero residue.
+    if (swarmEnabled && !prefersReducedMotion() && draftDiff?.finalRoomJson) {
+      const finalProj = parseProjectSafe(draftDiff.finalRoomJson)
+      if (finalProj) {
+        const plan =
+          draftDiff.planOps && draftDiff.planOps.length > 0 && draftDiff.baseRoomJson
+            ? {
+                id: crypto.randomUUID(),
+                agent: 'Magic AI',
+                color: agentColor('Magic AI'),
+                summary: summaryText,
+                detail: result.reply,
+                baseRoomJson: draftDiff.baseRoomJson,
+                finalRoomJson: draftDiff.finalRoomJson,
+                draftToken: token,
+                ops: draftDiff.planOps,
+                ghostClips: draftDiff.ghostClips || [],
+                source: 'draft' as const
+              }
+            : {
+                ...synthesizeShowPlanFromProjects(baseProjSnapshot, finalProj, {
+                  worker: 'Magic AI',
+                  color: agentColor('Magic AI'),
+                  summary: summaryText,
+                  detail: result.reply
+                }),
+                draftToken: token,
+                source: 'draft' as const
+              }
+        if (plan.ops && plan.ops.length > 0) {
+          // Hand draft ownership over to useMagicChoreography; do NOT discard when MagicBar unmounts.
+          activeDraftRef.current = ''
+          onRecordHistory({
+            id: crypto.randomUUID(),
+            time: Date.now(),
+            prompt: promptText,
+            mode: modeText,
+            summary: summaryText
+          })
+          setResult(null)
+          setPrompt('')
+          onClose()
+          onStartShowPlan?.(plan)
+          return
+        }
+      }
+    }
+
+    const res = await window.openEditroom?.commitMagicDraft?.(token, true)
     activeDraftRef.current = ''
     if (res?.ok) {
       onRecordHistory({
         id: crypto.randomUUID(),
         time: Date.now(),
-        prompt: prompt.trim() || result.route || 'Magic Edit',
-        mode: result.mode,
+        prompt: promptText,
+        mode: modeText,
         summary: summaryText
       })
       setResult(null)
       setPrompt('')
       onClose()
-      if (res.showPlan && res.showPlan.ops && res.showPlan.ops.length > 0) {
-        onStartShowPlan?.(res.showPlan)
-      } else {
-        const finalJson = res.roomJson || draftDiff?.finalRoomJson
-        const finalProj = parseProjectSafe(finalJson)
-        if (finalProj) {
-          const synth = synthesizeShowPlanFromProjects(baseProjSnapshot, finalProj, {
-            worker: 'Magic AI',
-            color: agentColor('Magic AI'),
-            summary: summaryText,
-            detail: result.reply
-          })
-          if (draftDiff?.planOps && draftDiff.planOps.length > 0) {
-            synth.ops = draftDiff.planOps
-          }
-          if (draftDiff?.ghostClips && draftDiff.ghostClips.length > 0) {
-            synth.ghostClips = draftDiff.ghostClips
-          }
-          onStartShowPlan?.(synth)
-        } else {
-          onMagicStageChange?.({ state: 'done', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
-          onMagicNote?.({
-            agent: 'Magic AI',
-            text: summaryText,
-            detail: result.reply,
-            changed: true,
-            color: agentColor('Magic AI')
-          })
-        }
-      }
-      onToast('Magic Draft 已正式写入时间轴（Ctrl+Z 可一步撤销）')
+      onMagicStageChange?.({ state: 'done', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+      onMagicNote?.({
+        agent: 'Magic AI',
+        text: summaryText,
+        detail: result.reply,
+        changed: true,
+        color: agentColor('Magic AI')
+      })
+      onToast(ex.magicDraftAppliedToast)
     } else {
       onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
-      onToast('Draft 提交失败或已过期')
+      onToast(ex.magicDraftCommitFailed)
     }
-  }, [onClose, onMagicNote, onMagicStageChange, onRecordHistory, onStartShowPlan, onToast, project, prompt, result])
+  }, [
+    ex.magicDraftAppliedToast,
+    ex.magicDraftCommitFailed,
+    onClose,
+    onMagicNote,
+    onMagicStageChange,
+    onRecordHistory,
+    onStartShowPlan,
+    onToast,
+    project,
+    prompt,
+    result,
+    swarmEnabled
+  ])
 
   const handleDiscardDraft = useCallback(async () => {
     const token = result?.draftToken
@@ -394,8 +437,8 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     }
     setResult(null)
     onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
-    onToast('已丢弃 Magic 沙箱草稿')
-  }, [onMagicStageChange, onToast, result])
+    onToast(ex.magicDraftDiscardedToast)
+  }, [ex.magicDraftDiscardedToast, onMagicStageChange, onToast, result])
 
   if (!open) return null
 
@@ -574,8 +617,10 @@ export const MagicBar: React.FC<MagicBarProps> = ({
                 value={config.provider}
                 onChange={(e) => void handleSaveConfig({ provider: e.target.value as MagicProviderKind })}
               >
-                <option value="auto">Auto (Fast-Path + Auto LLM)</option>
+                <option value="auto">Auto (Fast-Path + Local LLM / CLI)</option>
                 <option value="fastpath">Fast-Path Only (0ms Local Rules)</option>
+                <option value="claude-cli">{ex.magicCliClaude}</option>
+                <option value="codex-cli">{ex.magicCliCodex}</option>
                 <option value="ollama">Ollama (127.0.0.1:11434)</option>
                 <option value="lmstudio">LM Studio (127.0.0.1:1234)</option>
                 <option value="openai">OpenAI-Compatible API</option>
@@ -624,11 +669,32 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             {detected && (
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-dim)' }}>
                 Ollama: {detected.ollama.length} · LM Studio: {detected.lmstudio.length}
+                {detected.claudeCli ? ' · Claude CLI' : ''}
+                {detected.codexCli ? ' · Codex CLI' : ''}
               </span>
             )}
           </div>
-          {detected && (detected.ollama.length > 0 || detected.lmstudio.length > 0) && (
+          {detected &&
+            (detected.ollama.length > 0 || detected.lmstudio.length > 0 || detected.claudeCli || detected.codexCli) && (
             <div className="magic-quick-row">
+              {detected.claudeCli && (
+                <button
+                  type="button"
+                  className="magic-chip mono"
+                  onClick={() => void handleSaveConfig({ provider: 'claude-cli', baseUrl: '', model: 'claude' })}
+                >
+                  Claude CLI
+                </button>
+              )}
+              {detected.codexCli && (
+                <button
+                  type="button"
+                  className="magic-chip mono"
+                  onClick={() => void handleSaveConfig({ provider: 'codex-cli', baseUrl: '', model: 'codex' })}
+                >
+                  Codex CLI
+                </button>
+              )}
               {detected.ollama.slice(0, 6).map((m) => (
                 <button
                   key={`ol:${m}`}

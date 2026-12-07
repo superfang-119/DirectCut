@@ -10,7 +10,7 @@ import type {
   SwarmGradeDelta,
   SwarmZone
 } from '../../../preload/index.d'
-import type { Clip, Project } from './project'
+import { normalizeLoadedProject, type Clip, type Project } from './project'
 
 export type MagicActionKind = SwarmActionKind
 
@@ -43,6 +43,7 @@ export interface MagicShowPlan extends Partial<Omit<PreloadMagicShowPlan, 'ops' 
   color?: string
   baseRoomJson?: string
   finalRoomJson?: string
+  draftToken?: string
   ops: MagicShowOp[]
   ghostClips?: MagicGhostClip[]
   summary?: string
@@ -318,7 +319,9 @@ export function parseProjectSafe(roomJson?: string): Project | null {
   try {
     const parsed = JSON.parse(roomJson) as { project?: Project }
     const p = (parsed.project ?? parsed) as Project
-    if (p && Array.isArray(p.clips) && Array.isArray(p.videoTracks)) return p
+    if (p && Array.isArray(p.clips) && Array.isArray(p.videoTracks)) {
+      return normalizeLoadedProject(p)
+    }
   } catch {
     // ignore
   }

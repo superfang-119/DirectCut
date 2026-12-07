@@ -33,9 +33,20 @@ void PlaybackGate::begin_playback() {
 }
 
 void PlaybackGate::end_playback() {
-    if (active_players_.fetch_sub(1, std::memory_order_acq_rel) <= 1) {
-        cv_.notify_all();
+    int cur = active_players_.load(std::memory_order_acquire);
+    while (cur > 0) {
+        if (active_players_.compare_exchange_weak(
+                cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (cur == 1) {
+                std::lock_guard<std::mutex> lk(mu_);
+                cv_.notify_all();
+            }
+            return;
+        }
     }
+    // Already at 0: clamp at 0 to prevent negative underflow while waking any waiters.
+    std::lock_guard<std::mutex> lk(mu_);
+    cv_.notify_all();
 }
 
 void PlaybackGate::wait_until_idle() {
@@ -263,6 +274,55 @@ bool pix_fmt_has_alpha(AVPixelFormat fmt) {
            fmt == AV_PIX_FMT_RGBA64BE || fmt == AV_PIX_FMT_PAL8;
 }
 
+std::string to_lower_copy(std::string s) {
+    for (char& ch : s) {
+        if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+SourceColorSpace detect_source_color_space(const AVFormatContext* fmt, const AVStream* vs) {
+    auto scan_dict = [](const AVDictionary* dict) -> std::optional<SourceColorSpace> {
+        if (!dict) return std::nullopt;
+        const AVDictionaryEntry* tag = nullptr;
+        while ((tag = av_dict_get(dict, "", tag, AV_DICT_IGNORE_SUFFIX)) != nullptr) {
+            if (!tag->key || !tag->value) continue;
+            const std::string k = to_lower_copy(tag->key);
+            const std::string v = to_lower_copy(tag->value);
+            if (v.find("apple-log") != std::string::npos || v.find("applelog") != std::string::npos) {
+                if (v.find("wide-gamut") != std::string::npos || v.find("apple-log2") != std::string::npos ||
+                    v.find("applelog2") != std::string::npos || v.find("log2") != std::string::npos) {
+                    return SourceColorSpace::AppleLog2;
+                }
+                return SourceColorSpace::AppleLog;
+            }
+            if (k.find("com.apple.quicktime.camera.log") != std::string::npos ||
+                k.find("logtransferfunction") != std::string::npos ||
+                k.find("log_transfer_function") != std::string::npos) {
+                if (!v.empty() && v != "0" && v != "false" && v != "none") {
+                    if (v.find("wide-gamut") != std::string::npos || v.find("2") != std::string::npos) {
+                        return SourceColorSpace::AppleLog2;
+                    }
+                    return SourceColorSpace::AppleLog;
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    if (vs) {
+        if (auto from_stream = scan_dict(vs->metadata)) return *from_stream;
+    }
+    if (fmt) {
+        if (auto from_fmt = scan_dict(fmt->metadata)) return *from_fmt;
+    }
+    if (vs && vs->codecpar) {
+        if (vs->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67) return SourceColorSpace::HLG;
+        if (vs->codecpar->color_trc == AVCOL_TRC_SMPTE2084) return SourceColorSpace::PQ;
+    }
+    return SourceColorSpace::Standard;
+}
+
 } // namespace
 
 MediaProbeResult probe_media_file(const std::string& file_path) {
@@ -348,6 +408,7 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
         }
         asset.width = disp_w;
         asset.height = disp_h;
+        asset.source_color = detect_source_color_space(fmt, vs);
 
         if (is_still_image_ext(ext) || (vs->nb_frames == 1 && asset.duration < 0.1)) {
             asset.kind = MediaKind::Image;
@@ -685,7 +746,7 @@ std::vector<float> decode_audio_48k_stereo(const std::string& file_path, double 
     return pcm;
 }
 
-WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec) {
+WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, bool reversed) {
     WaveformData wf;
     wf.peaks_per_sec = std::max(10, peaks_per_sec);
 
@@ -807,6 +868,10 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec) {
     swr_free(&swr);
     avcodec_free_context(&ctx);
     avformat_close_input(&fmt);
+    if (reversed) {
+        std::reverse(wf.peak.begin(), wf.peak.end());
+        std::reverse(wf.rms.begin(), wf.rms.end());
+    }
     return wf;
 }
 

@@ -3,7 +3,20 @@ import type { ProjectTabMeta } from '../components/TopTitleBar'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import type { TimelineCanvasHandle } from '../types/magicAnim'
-import { makeDefaultProject, makeUuid, type Project } from '../types/project'
+import { makeDefaultProject, makeUuid, normalizeLoadedProject, type Project } from '../types/project'
+
+const OPEN_TABS_STORAGE_KEY = 'openeditroom.openTabs.v1'
+
+function normalizeFsPath(p: string): string {
+  if (!p) return ''
+  const isWin = typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent)
+  return isWin ? p.replace(/\//g, '\\').toLowerCase() : p
+}
+
+interface PersistedTabSlots {
+  filePaths: string[]
+  activeFilePath?: string
+}
 
 interface TabSnapshot extends ProjectTabMeta {
   project: Project
@@ -66,10 +79,12 @@ export function useProjectTabs({
   const [activeDirty, setActiveDirty] = useState(false)
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null)
   const [autoSaveTick, setAutoSaveTick] = useState(0)
+  const [pendingCloseTab, setPendingCloseTab] = useState<ProjectTabMeta | null>(null)
 
   const tabSnapshotsRef = useRef<Map<string, TabSnapshot>>(new Map())
   const tabCounterRef = useRef(1)
   const editVersionRef = useRef(0)
+  const bootRestoredRef = useRef(false)
 
   const tabsRef = useRef<ProjectTabMeta[]>(tabs)
   tabsRef.current = tabs
@@ -134,6 +149,47 @@ export function useProjectTabs({
 
     return () => window.clearTimeout(timer)
   }, [autoSaveTick, projectPath, activeDirty, activeTabId, projectRef])
+
+  // 2.5-second debounced async crash-recovery snapshot for dirty Untitled projects
+  useEffect(() => {
+    if (projectPath || !activeDirty || !window.openEditroom?.saveRecoverySnapshot) return
+    const tabIdAtSchedule = activeTabId
+    const titleAtSchedule = projectTitle
+    const timer = window.setTimeout(() => {
+      if (activeTabIdRef.current !== tabIdAtSchedule || projectPathRef.current) return
+      const json = JSON.stringify({ version: 1, project: projectRef.current })
+      void window.openEditroom.saveRecoverySnapshot?.(tabIdAtSchedule, titleAtSchedule, json)
+    }, 2500)
+    return () => window.clearTimeout(timer)
+  }, [autoSaveTick, projectPath, activeDirty, activeTabId, projectTitle, projectRef])
+
+  // Persist open file-backed tab slots to localStorage for restart restoration
+  useEffect(() => {
+    try {
+      const filePaths = Array.from(new Set(tabs.map((t) => t.filePath).filter((p) => Boolean(p))))
+      if (filePaths.length === 0) {
+        window.localStorage.removeItem(OPEN_TABS_STORAGE_KEY)
+        return
+      }
+      const activeTab = tabs.find((t) => t.id === activeTabId)
+      const payload: PersistedTabSlots = {
+        filePaths,
+        activeFilePath: activeTab?.filePath || undefined
+      }
+      window.localStorage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // ignore localStorage errors
+    }
+  }, [tabs, activeTabId])
+
+  // Mirror dirty state across all open tabs to the main process for close-window guard
+  useEffect(() => {
+    const dirtyTabs = tabs.filter((t) => t.dirty)
+    void window.openEditroom?.setDirtyState?.({
+      hasDirty: dirtyTabs.length > 0,
+      dirtyTitles: dirtyTabs.map((t) => t.title)
+    })
+  }, [tabs])
 
   const getAllActiveAssetIds = useCallback(() => {
     const ids = new Set<string>()
@@ -209,10 +265,10 @@ export function useProjectTabs({
   )
 
   const createNewTab = useCallback(
-    (opts?: { title?: string; filePath?: string; project?: Project; dirty?: boolean }) => {
+    (opts?: { id?: string; title?: string; filePath?: string; project?: Project; dirty?: boolean }) => {
       saveCurrentTabSnapshot()
       tabCounterRef.current += 1
-      const newId = makeUuid()
+      const newId = opts?.id || makeUuid()
       const title = opts?.title ?? `Untitled ${tabCounterRef.current}.room`
       const nextSnap: TabSnapshot = {
         id: newId,
@@ -238,6 +294,7 @@ export function useProjectTabs({
 
   const closeTab = useCallback(
     (targetId: string) => {
+      void window.openEditroom?.deleteRecoverySnapshot?.(targetId)
       const prevTabs = tabsRef.current
       if (prevTabs.length <= 1) {
         const freshId = makeUuid()
@@ -274,76 +331,253 @@ export function useProjectTabs({
     [activateTabSnapshot]
   )
 
+  const openRoomFromContent = useCallback(
+    (filePath: string, content: string, opts?: { title?: string; dirty?: boolean; tabId?: string; silentToast?: boolean }): boolean => {
+      try {
+        const parsed = JSON.parse(content) as { project?: Project }
+        const rawProj = (parsed.project ?? parsed) as Project
+        if (!rawProj || !Array.isArray(rawProj.clips) || !Array.isArray(rawProj.videoTracks)) return false
+        const proj = normalizeLoadedProject(rawProj)
+        const normTarget = normalizeFsPath(filePath)
+
+        // Deduplicate: if this file is already open in a tab, focus that tab instead of duplicating.
+        if (normTarget) {
+          const existing = tabsRef.current.find((t) => t.filePath && normalizeFsPath(t.filePath) === normTarget)
+          if (existing) {
+            switchTab(existing.id)
+            return true
+          }
+        }
+
+        const parts = filePath ? filePath.split(/[\\/]/) : []
+        const title = opts?.title || parts[parts.length - 1] || 'Project.room'
+        const isDirty = Boolean(opts?.dirty)
+
+        if (!projectPathRef.current && !activeDirtyRef.current && tabsRef.current.length === 1) {
+          undoStackRef.current = []
+          redoStackRef.current = []
+          playheadRef.current = 0
+          timelineRef.current?.invalidateDynamic()
+          localSyncSeqRef.current += 1
+          setProject(proj)
+          setProjectPath(filePath)
+          setProjectTitle(title)
+          setActiveDirty(isDirty)
+          setLastSavedAt(filePath ? Date.now() : null)
+          selectSingleClip(null)
+          setActiveFolderId(null)
+        } else {
+          createNewTab({ id: opts?.tabId, title, filePath, project: proj, dirty: isDirty })
+        }
+        if (!opts?.silentToast) {
+          showToast(`${ex.toastOpened} ${title}`, 2000)
+        }
+        return true
+      } catch {
+        if (!opts?.silentToast) showToast(ex.casesLoadFailed, 2800)
+        return false
+      }
+    },
+    [
+      createNewTab,
+      ex.casesLoadFailed,
+      ex.toastOpened,
+      localSyncSeqRef,
+      playheadRef,
+      redoStackRef,
+      selectSingleClip,
+      setActiveFolderId,
+      setProject,
+      showToast,
+      switchTab,
+      timelineRef,
+      undoStackRef
+    ]
+  )
+
+  const openExternalRoomFile = useCallback(
+    async (filePath: string, silentToast = false): Promise<boolean> => {
+      if (!filePath) return false
+      const normTarget = normalizeFsPath(filePath)
+      const existing = tabsRef.current.find((t) => t.filePath && normalizeFsPath(t.filePath) === normTarget)
+      if (existing) {
+        switchTab(existing.id)
+        return true
+      }
+      const res = await window.openEditroom?.readRoomFile?.(filePath)
+      if (!res?.content) return false
+      return openRoomFromContent(res.filePath, res.content, { silentToast })
+    },
+    [openRoomFromContent, switchTab]
+  )
+
   const handleOpenRoom = useCallback(async () => {
     const res = await window.openEditroom?.openRoomDialog()
     if (!res) return
-    try {
-      const parsed = JSON.parse(res.content)
-      const proj = (parsed.project ?? parsed) as Project
-      const parts = res.filePath.split(/[\\/]/)
-      const title = parts[parts.length - 1] || 'Project.room'
-      if (!projectPathRef.current && !activeDirtyRef.current) {
-        undoStackRef.current = []
-        redoStackRef.current = []
-        playheadRef.current = 0
-        timelineRef.current?.invalidateDynamic()
-        localSyncSeqRef.current += 1
-        setProject(proj)
-        setProjectPath(res.filePath)
-        setProjectTitle(title)
-        setActiveDirty(false)
-        setLastSavedAt(Date.now())
-        selectSingleClip(null)
-        setActiveFolderId(null)
-      } else {
-        createNewTab({ title, filePath: res.filePath, project: proj, dirty: false })
+    openRoomFromContent(res.filePath, res.content)
+  }, [openRoomFromContent])
+
+  const saveTabById = useCallback(
+    async (targetId: string, forceSaveAs = false): Promise<boolean> => {
+      const isActive = targetId === activeTabIdRef.current
+      const snap = isActive ? null : tabSnapshotsRef.current.get(targetId)
+      const proj = isActive ? projectRef.current : snap?.project
+      const curPath = isActive ? projectPathRef.current : (snap?.filePath ?? '')
+      const curTitle = isActive ? projectTitleRef.current : (snap?.title ?? 'Untitled.room')
+      if (!proj) return false
+
+      const json = JSON.stringify({ version: 1, project: proj }, null, 2) + '\n'
+      if (!forceSaveAs && curPath && window.openEditroom?.saveRoomSilent) {
+        const res = await window.openEditroom.saveRoomSilent(curPath, json)
+        if (res?.ok) {
+          const savedAt = res.savedAt ?? Date.now()
+          void window.openEditroom?.deleteRecoverySnapshot?.(targetId)
+          if (isActive) {
+            setActiveDirty(false)
+            setLastSavedAt(savedAt)
+          } else if (snap) {
+            snap.dirty = false
+            snap.lastSavedAt = savedAt
+            setTabs((prev) => prev.map((t) => (t.id === targetId ? { ...t, dirty: false, lastSavedAt: savedAt } : t)))
+          }
+          showToast(`${ex.toastSaved} ${curTitle}`, 1800)
+          return true
+        }
       }
-      showToast(`${ex.toastOpened} ${title}`, 2000)
-    } catch {
-      showToast(ex.casesLoadFailed, 2800)
-    }
-  }, [
-    createNewTab,
-    ex.casesLoadFailed,
-    ex.toastOpened,
-    localSyncSeqRef,
-    playheadRef,
-    redoStackRef,
-    selectSingleClip,
-    setActiveFolderId,
-    setProject,
-    showToast,
-    timelineRef,
-    undoStackRef
-  ])
+
+      if (!isActive) switchTab(targetId)
+      const saved = await window.openEditroom?.saveRoomDialog(json, curTitle)
+      if (!saved) return false
+      void window.openEditroom?.deleteRecoverySnapshot?.(targetId)
+      const parts = saved.split(/[\\/]/)
+      const nextTitle = parts[parts.length - 1] || curTitle
+      localSyncSeqRef.current += 1
+      setProjectPath(saved)
+      setProjectTitle(nextTitle)
+      setActiveDirty(false)
+      setLastSavedAt(Date.now())
+      showToast(`${ex.toastSaved} ${nextTitle}`, 2000)
+      return true
+    },
+    [ex.toastSaved, localSyncSeqRef, projectRef, showToast, switchTab]
+  )
 
   const handleSaveRoom = useCallback(
     async (forceSaveAs = false) => {
-      const json = JSON.stringify({ version: 1, project: projectRef.current }, null, 2) + '\n'
-      const existingPath = projectPathRef.current
-      if (!forceSaveAs && existingPath && window.openEditroom?.saveRoomSilent) {
-        const res = await window.openEditroom.saveRoomSilent(existingPath, json)
-        if (res?.ok) {
-          setActiveDirty(false)
-          setLastSavedAt(res.savedAt ?? Date.now())
-          showToast(`${ex.toastSaved} ${projectTitleRef.current}`, 1800)
-          return
-        }
-      }
-      const saved = await window.openEditroom?.saveRoomDialog(json, projectTitleRef.current)
-      if (saved) {
-        localSyncSeqRef.current += 1
-        setProjectPath(saved)
-        const parts = saved.split(/[\\/]/)
-        const nextTitle = parts[parts.length - 1] || projectTitleRef.current
-        setProjectTitle(nextTitle)
-        setActiveDirty(false)
-        setLastSavedAt(Date.now())
-        showToast(`${ex.toastSaved} ${nextTitle}`, 2000)
-      }
+      await saveTabById(activeTabIdRef.current, forceSaveAs)
     },
-    [ex.toastSaved, localSyncSeqRef, projectRef, showToast]
+    [saveTabById]
   )
+
+  const requestCloseTab = useCallback(
+    (targetId: string) => {
+      const target = tabsRef.current.find((t) => t.id === targetId)
+      if (target?.dirty) {
+        setPendingCloseTab(target)
+        return
+      }
+      closeTab(targetId)
+    },
+    [closeTab]
+  )
+
+  const confirmCloseTab = useCallback(
+    async (decision: 'save' | 'discard' | 'cancel') => {
+      const target = pendingCloseTab
+      if (!target) return
+      if (decision === 'cancel') {
+        setPendingCloseTab(null)
+        return
+      }
+      if (decision === 'save') {
+        const ok = await saveTabById(target.id, false)
+        if (!ok) return
+      }
+      setPendingCloseTab(null)
+      closeTab(target.id)
+    },
+    [closeTab, pendingCloseTab, saveTabById]
+  )
+
+  // Listen for OS double-click .room/.cutplay launches & main-process save-all-before-quit requests
+  useEffect(() => {
+    const offExt = window.openEditroom?.onOpenExternalFile?.((filePath) => {
+      void openExternalRoomFile(filePath, false)
+    })
+    const offQuitSave = window.openEditroom?.onRequestSaveAllBeforeQuit?.(() => {
+      void (async () => {
+        saveCurrentTabSnapshot()
+        const dirtyList = tabsRef.current.filter((t) => t.dirty)
+        for (const tab of dirtyList) {
+          const ok = await saveTabById(tab.id, false)
+          if (!ok) {
+            void window.openEditroom?.respondSaveAllBeforeQuit?.(false)
+            return
+          }
+        }
+        void window.openEditroom?.respondSaveAllBeforeQuit?.(true)
+      })()
+    })
+    return () => {
+      offExt?.()
+      offQuitSave?.()
+    }
+  }, [openExternalRoomFile, saveCurrentTabSnapshot, saveTabById])
+
+  // Cold-boot restoration: persisted file-backed tabs + crash Recovery snapshots + startup external .room args
+  useEffect(() => {
+    if (bootRestoredRef.current) return
+    bootRestoredRef.current = true
+
+    void (async () => {
+      let restoredRecovered = 0
+      // 1. Restore previously open file-backed tabs from localStorage
+      try {
+        const raw = window.localStorage.getItem(OPEN_TABS_STORAGE_KEY)
+        if (raw) {
+          const parsed = JSON.parse(raw) as PersistedTabSlots
+          if (Array.isArray(parsed.filePaths)) {
+            for (const fp of parsed.filePaths) {
+              await openExternalRoomFile(fp, true)
+            }
+            if (parsed.activeFilePath) {
+              const norm = normalizeFsPath(parsed.activeFilePath)
+              const match = tabsRef.current.find((t) => t.filePath && normalizeFsPath(t.filePath) === norm)
+              if (match) switchTab(match.id)
+            }
+          }
+        }
+      } catch {
+        // ignore storage parse failure
+      }
+
+      // 2. Restore any uncleaned crash recovery snapshots for Untitled projects
+      try {
+        const recs = (await window.openEditroom?.listRecoverySnapshots?.()) ?? []
+        for (const rec of recs) {
+          if (openRoomFromContent('', rec.content, { title: rec.title, dirty: true, tabId: rec.tabId, silentToast: true })) {
+            restoredRecovered += 1
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      // 3. Consume any .room / .cutplay files passed on command line or macOS open-file
+      try {
+        const pendingFiles = (await window.openEditroom?.consumePendingExternalFiles?.()) ?? []
+        for (const fp of pendingFiles) {
+          await openExternalRoomFile(fp, false)
+        }
+      } catch {
+        // ignore
+      }
+
+      if (restoredRecovered > 0) {
+        showToast(`${ex.toastRecoveredTabs} (${restoredRecovered})`, 3600)
+      }
+    })()
+  }, [ex.toastRecoveredTabs, openExternalRoomFile, openRoomFromContent, showToast, switchTab])
 
   return {
     tabs,
@@ -354,6 +588,7 @@ export function useProjectTabs({
     projectPathRef,
     activeDirty,
     lastSavedAt,
+    pendingCloseTab,
     setProjectTitle,
     setProjectPath,
     markDirty,
@@ -362,6 +597,9 @@ export function useProjectTabs({
     switchTab,
     createNewTab,
     closeTab,
+    requestCloseTab,
+    confirmCloseTab,
+    openExternalRoomFile,
     handleOpenRoom,
     handleSaveRoom
   }

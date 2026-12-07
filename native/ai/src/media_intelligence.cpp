@@ -14,6 +14,17 @@
 #include <sstream>
 #include <unordered_map>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
@@ -853,10 +864,98 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
 
         if (write_pcm_16k_mono_wav(file_path, path_to_utf8(wav_path), opts.max_seconds)) {
             const std::string lang_flag = (opts.language.empty() || opts.language == "auto") ? "auto" : opts.language;
-            const std::string cmd =
-                "\"" + bin + "\" -m \"" + model + "\" -f \"" + path_to_utf8(wav_path) +
-                "\" -l " + lang_flag + " -ojf -of \"" + path_to_utf8(out_prefix) + "\"";
-            const int rc = std::system(cmd.c_str());
+            int rc = -1;
+            const fs::path bin_p = utf8_to_path(bin);
+            const fs::path model_p = utf8_to_path(model);
+#ifdef _WIN32
+            {
+                auto quote_warg = [](const std::wstring& s) -> std::wstring {
+                    std::wstring out = L"\"";
+                    size_t backslashes = 0;
+                    for (wchar_t c : s) {
+                        if (c == L'\\') {
+                            ++backslashes;
+                        } else if (c == L'"') {
+                            out.append(backslashes * 2 + 1, L'\\');
+                            out.push_back(L'"');
+                            backslashes = 0;
+                        } else {
+                            if (backslashes > 0) { out.append(backslashes, L'\\'); backslashes = 0; }
+                            out.push_back(c);
+                        }
+                    }
+                    if (backslashes > 0) out.append(backslashes * 2, L'\\');
+                    out.push_back(L'"');
+                    return out;
+                };
+                auto utf8_to_wide = [](const std::string& s) -> std::wstring {
+                    if (s.empty()) return {};
+                    const int need = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+                    if (need <= 0) return {};
+                    std::wstring w(static_cast<size_t>(need), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), need);
+                    return w;
+                };
+
+                const std::vector<std::wstring> wargs = {
+                    bin_p.wstring(),
+                    L"-m", model_p.wstring(),
+                    L"-f", wav_path.wstring(),
+                    L"-l", utf8_to_wide(lang_flag),
+                    L"-ojf",
+                    L"-of", out_prefix.wstring()
+                };
+                std::wstring cmdline;
+                for (size_t i = 0; i < wargs.size(); ++i) {
+                    if (i > 0) cmdline.push_back(L' ');
+                    cmdline += quote_warg(wargs[i]);
+                }
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(
+                        bin_p.wstring().c_str(),
+                        cmdline.data(),
+                        nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+                    const DWORD wr = WaitForSingleObject(pi.hProcess, 180000);
+                    if (wr == WAIT_TIMEOUT) {
+                        TerminateProcess(pi.hProcess, 1);
+                        rc = -2;
+                    } else {
+                        DWORD exit_code = 1;
+                        if (GetExitCodeProcess(pi.hProcess, &exit_code)) {
+                            rc = static_cast<int>(exit_code);
+                        }
+                    }
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+#else
+            {
+                std::vector<std::string> sargs = {
+                    bin_p.string(),
+                    "-m", model_p.string(),
+                    "-f", wav_path.string(),
+                    "-l", lang_flag,
+                    "-ojf",
+                    "-of", out_prefix.string()
+                };
+                std::vector<char*> argv;
+                argv.reserve(sargs.size() + 1);
+                for (auto& a : sargs) argv.push_back(a.data());
+                argv.push_back(nullptr);
+                pid_t pid = 0;
+                if (posix_spawn(&pid, bin_p.c_str(), nullptr, nullptr, argv.data(), environ) == 0) {
+                    int status = 0;
+                    if (waitpid(pid, &status, 0) >= 0 && WIFEXITED(status)) {
+                        rc = WEXITSTATUS(status);
+                    }
+                }
+            }
+#endif
             if (rc == 0 && fs::exists(out_json, ec)) {
                 if (auto parsed = parse_whisper_json_output(out_json, opts.language)) {
                     store_transcript_cache(file_path, *parsed);

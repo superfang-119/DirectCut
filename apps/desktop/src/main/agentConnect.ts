@@ -1,6 +1,6 @@
 import { app } from 'electron'
 import { execFile } from 'child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join, resolve } from 'path'
 import { promisify } from 'util'
@@ -49,6 +49,32 @@ function claudeDesktopConfigPath(): string {
 
 function claudeCodeConfigPath(): string {
   return join(homedir(), '.claude.json')
+}
+
+export function locateDesktopExe(): string {
+  if (app.isPackaged) return process.execPath
+  return process.execPath
+}
+
+export async function resolveCliExecutable(cmd: 'claude' | 'codex'): Promise<string | null> {
+  try {
+    const finder = process.platform === 'win32' ? 'where.exe' : 'which'
+    const { stdout } = await execFileAsync(finder, [cmd], { timeout: 3000 })
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+    if (lines.length === 0) return null
+    if (process.platform === 'win32') {
+      const preferred =
+        lines.find((l) => /\.(exe|cmd|bat)$/i.test(l)) ??
+        lines[0]
+      return preferred || null
+    }
+    return lines[0] || null
+  } catch {
+    return null
+  }
 }
 
 async function hasCommand(cmd: string): Promise<boolean> {
@@ -164,13 +190,24 @@ export async function connectAgentClient(
 
     if (id === 'codex') {
       const cfgPath = codexConfigPath()
+      const desktopExe = locateDesktopExe()
       mkdirSync(dirname(cfgPath), { recursive: true })
+      const backupPath = join(dirname(cfgPath), 'config.toml.before-editroom')
+      if (existsSync(cfgPath) && !existsSync(backupPath)) {
+        try {
+          copyFileSync(cfgPath, backupPath)
+        } catch {
+          // ignore backup permission error
+        }
+      }
       const cur = existsSync(cfgPath) ? readFileSync(cfgPath, 'utf8') : ''
       const stripped = cur.replace(/\n?\[mcp_servers\.openeditroom\][\s\S]*?(?=\n\[|$)/gi, '').trimEnd()
       const block = [
         '[mcp_servers.openeditroom]',
         `command = "${tomlEscape(cliPath)}"`,
-        'args = ["--mcp", "--from", "codex"]'
+        `args = ["--mcp", "--from", "codex", "--launch", "${tomlEscape(desktopExe)}"]`,
+        'tool_timeout_sec = 300',
+        'startup_timeout_sec = 30'
       ].join('\n')
       const next = (stripped ? stripped + '\n\n' : '') + block + '\n'
       writeFileSync(cfgPath, next, 'utf8')
@@ -179,12 +216,13 @@ export async function connectAgentClient(
 
     if (id === 'claudeDesktop') {
       const cfgPath = claudeDesktopConfigPath()
+      const desktopExe = locateDesktopExe()
       mkdirSync(dirname(cfgPath), { recursive: true })
       const data = existsSync(cfgPath) ? (JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>) : {}
       const servers = ((data.mcpServers as Record<string, unknown>) || {})
       servers.openeditroom = {
         command: cliPath,
-        args: ['--mcp', '--from', 'claude-app']
+        args: ['--mcp', '--from', 'claude-app', '--launch', desktopExe]
       }
       data.mcpServers = servers
       writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')

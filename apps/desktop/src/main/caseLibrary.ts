@@ -332,10 +332,9 @@ export function loadCaseTemplate(
 
     const title = entry.title?.en || entry.id
     const addon = getNativeAddon()
-    addon?.setProjectJson?.(finalRoomJson, `${entry.id}.room`, '')
-
     const summary = `${title} · ${entry.clipCount} clips (${entry.aspect})`
     if (mode !== 'animated') {
+      addon?.setProjectJson?.(finalRoomJson, `${entry.id}.room`, '')
       return {
         ok: true,
         caseId: entry.id,

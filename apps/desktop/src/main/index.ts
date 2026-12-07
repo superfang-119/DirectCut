@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, session } from 'electron'
 import { randomUUID } from 'crypto'
-import { existsSync, promises as fsp, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
-import { extname, join, resolve } from 'path'
+import { existsSync, mkdirSync, promises as fsp, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
+import { basename, extname, join, resolve } from 'path'
 import {
   connectAgentClient,
   disconnectAgentClient,
@@ -9,6 +9,7 @@ import {
   locateCliBinary,
   type AgentClientId
 } from './agentConnect'
+import { DesktopExportQueue, type ExportQueueJob } from './exportQueue'
 import {
   DesktopMcpServer,
   resolveAgentColor,
@@ -36,6 +37,150 @@ import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeB
 
 let mainWin: BrowserWindow | null = null
 let mcpServer: DesktopMcpServer | null = null
+let exportQueue: DesktopExportQueue | null = null
+let forceClosingWindow = false
+let quitPromptInFlight = false
+let dirtyState: { hasDirty: boolean; dirtyTitles: string[] } = { hasDirty: false, dirtyTitles: [] }
+let pendingSaveAllResolve: ((ok: boolean) => void) | null = null
+const pendingExternalRoomFiles: string[] = []
+
+function isRoomFilePath(p: string): boolean {
+  if (!p || typeof p !== 'string') return false
+  const ext = extname(p).toLowerCase()
+  return ext === '.room' || ext === '.cutplay'
+}
+
+function extractRoomFilesFromArgv(argv: string[]): string[] {
+  const out: string[] = []
+  for (const raw of argv.slice(1)) {
+    if (!raw || raw.startsWith('-')) continue
+    const cleaned = raw.replace(/^["']|["']$/g, '').trim()
+    if (!cleaned || !isRoomFilePath(cleaned)) continue
+    try {
+      const abs = resolve(cleaned)
+      if (existsSync(abs)) out.push(abs)
+    } catch {
+      // ignore invalid path argument
+    }
+  }
+  return out
+}
+
+function queueOrSendExternalRoomFile(filePath: string): void {
+  if (!isRoomFilePath(filePath) || !existsSync(filePath)) return
+  const abs = resolve(filePath)
+  if (mainWin && !mainWin.isDestroyed() && !mainWin.webContents.isLoading()) {
+    mainWin.webContents.send('project:open-external-file', abs)
+  } else if (!pendingExternalRoomFiles.includes(abs)) {
+    pendingExternalRoomFiles.push(abs)
+  }
+}
+
+function recoveryDir(): string {
+  const dir = join(app.getPath('userData'), 'Recovery')
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function sanitizeRecoveryId(tabId: string): string {
+  return String(tabId || 'tab').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'tab'
+}
+
+interface ClosePromptText {
+  title: string
+  message: string
+  detail: string
+  save: string
+  dontSave: string
+  cancel: string
+}
+
+function getClosePromptStrings(lang: string | undefined, dirtyTitles: string[]): ClosePromptText {
+  const names = dirtyTitles.slice(0, 3).join(', ') + (dirtyTitles.length > 3 ? ` (+${dirtyTitles.length - 3})` : '')
+  switch (lang) {
+    case 'zh':
+      return {
+        title: '保存未保存的更改？',
+        message: dirtyTitles.length > 1 ? `有 ${dirtyTitles.length} 个工程尚未保存` : '当前工程有未保存的更改',
+        detail: names ? `未保存项目：${names}。关闭前是否保存更改？` : '如果不保存，最近修改将丢失。',
+        save: '保存并关闭',
+        dontSave: '不保存',
+        cancel: '取消'
+      }
+    case 'ja':
+      return {
+        title: '未保存の変更を保存しますか？',
+        message: dirtyTitles.length > 1 ? `${dirtyTitles.length} 件のプロジェクトに未保存の変更があります` : '未保存の変更があります',
+        detail: names || '保存せずに閉じると変更は失われます。',
+        save: '保存して閉じる',
+        dontSave: '保存しない',
+        cancel: 'キャンセル'
+      }
+    case 'fr':
+      return {
+        title: 'Enregistrer les modifications ?',
+        message: dirtyTitles.length > 1 ? `${dirtyTitles.length} projets contiennent des modifications non enregistrées` : 'Le projet contient des modifications non enregistrées',
+        detail: names || 'Vos modifications seront perdues si vous fermez sans enregistrer.',
+        save: 'Enregistrer',
+        dontSave: 'Ne pas enregistrer',
+        cancel: 'Annuler'
+      }
+    case 'de':
+      return {
+        title: 'Ungespeicherte Änderungen sichern?',
+        message: dirtyTitles.length > 1 ? `${dirtyTitles.length} Projekte haben ungespeicherte Änderungen` : 'Es gibt ungespeicherte Änderungen',
+        detail: names || 'Änderungen gehen verloren, wenn Sie ohne Speichern schließen.',
+        save: 'Speichern',
+        dontSave: 'Nicht speichern',
+        cancel: 'Abbrechen'
+      }
+    case 'ko':
+      return {
+        title: '저장하지 않은 변경 사항을 저장할까요?',
+        message: dirtyTitles.length > 1 ? `저장되지 않은 프로젝트 ${dirtyTitles.length}개가 있습니다` : '저장하지 않은 변경 사항이 있습니다',
+        detail: names || '저장하지 않고 닫으면 변경 사항이 사라집니다.',
+        save: '저장 후 닫기',
+        dontSave: '저장 안 함',
+        cancel: '취소'
+      }
+    default:
+      return {
+        title: 'Save unsaved changes?',
+        message: dirtyTitles.length > 1 ? `${dirtyTitles.length} projects have unsaved changes` : 'You have unsaved changes',
+        detail: names ? `Unsaved: ${names}. Save before closing?` : 'Your changes will be lost if you close without saving.',
+        save: 'Save',
+        dontSave: "Don't Save",
+        cancel: 'Cancel'
+      }
+  }
+}
+
+// Single-instance lock:
+// Always enforce for packaged desktop apps and whenever launched with a .room/.cutplay file,
+// while allowing isolated unpackaged dev/test launches (e.g. `pnpm test:mcp`) alongside an open user window.
+const startupRoomFiles = extractRoomFilesFromArgv(process.argv)
+for (const f of startupRoomFiles) pendingExternalRoomFiles.push(f)
+const allowMultiInstance =
+  process.env.OPENEDITROOM_ALLOW_MULTI_INSTANCE === '1' || (!app.isPackaged && startupRoomFiles.length === 0)
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock && !allowMultiInstance) {
+  app.quit()
+}
+
+app.on('second-instance', (_ev, argv) => {
+  const files = extractRoomFilesFromArgv(argv)
+  if (mainWin && !mainWin.isDestroyed()) {
+    if (mainWin.isMinimized()) mainWin.restore()
+    mainWin.show()
+    mainWin.focus()
+  }
+  for (const f of files) queueOrSendExternalRoomFile(f)
+})
+
+app.on('open-file', (ev, filePath) => {
+  ev.preventDefault()
+  queueOrSendExternalRoomFile(filePath)
+})
 
 interface AppPrefs {
   language?: string
@@ -147,6 +292,7 @@ function createWindow(): BrowserWindow {
 app.commandLine.appendSwitch('proxy-bypass-list', '127.0.0.1;localhost;::1')
 
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock && !allowMultiInstance) return
   Menu.setApplicationMenu(null)
 
   ipcMain.handle('engine:status', () => getEngineStatus())
@@ -278,6 +424,128 @@ app.whenReady().then(() => {
     return { filePath, content: readFileSync(filePath, 'utf-8') }
   })
 
+  ipcMain.handle('project:read-file', async (_ev, filePath: string) => {
+    if (!isRoomFilePath(filePath)) return null
+    try {
+      const abs = resolve(filePath)
+      if (!existsSync(abs)) return null
+      const content = await fsp.readFile(abs, 'utf-8')
+      return { filePath: abs, content }
+    } catch {
+      return null
+    }
+  })
+
+  ipcMain.handle('project:consume-external-files', () => {
+    return pendingExternalRoomFiles.splice(0, pendingExternalRoomFiles.length)
+  })
+
+  ipcMain.handle('project:set-dirty-state', (_ev, next: { hasDirty: boolean; dirtyTitles: string[] }) => {
+    dirtyState = {
+      hasDirty: Boolean(next?.hasDirty),
+      dirtyTitles: Array.isArray(next?.dirtyTitles) ? next.dirtyTitles.map(String) : []
+    }
+    return true
+  })
+
+  ipcMain.handle('project:save-all-response', (_ev, ok: boolean) => {
+    if (pendingSaveAllResolve) {
+      const fn = pendingSaveAllResolve
+      pendingSaveAllResolve = null
+      fn(Boolean(ok))
+    }
+    return true
+  })
+
+  ipcMain.handle('recovery:save', async (_ev, tabId: string, title: string, roomJson: string) => {
+    if (!tabId || typeof roomJson !== 'string') return { ok: false }
+    try {
+      const dir = recoveryDir()
+      const safeId = sanitizeRecoveryId(tabId)
+      const roomPath = join(dir, `${safeId}.room`)
+      const metaPath = join(dir, `${safeId}.meta.json`)
+      const tmpRoom = `${roomPath}.${process.pid}.${Date.now()}.tmp`
+      const tmpMeta = `${metaPath}.${process.pid}.${Date.now()}.tmp`
+      await fsp.writeFile(tmpRoom, roomJson, 'utf-8')
+      await fsp.rename(tmpRoom, roomPath)
+      await fsp.writeFile(
+        tmpMeta,
+        JSON.stringify({ tabId, title: title || 'Untitled.room', updatedAt: Date.now() }),
+        'utf-8'
+      )
+      await fsp.rename(tmpMeta, metaPath)
+      return { ok: true }
+    } catch {
+      return { ok: false }
+    }
+  })
+
+  ipcMain.handle('recovery:delete', async (_ev, tabId: string) => {
+    try {
+      const dir = recoveryDir()
+      const safeId = sanitizeRecoveryId(tabId)
+      for (const p of [join(dir, `${safeId}.room`), join(dir, `${safeId}.meta.json`)]) {
+        if (existsSync(p)) await fsp.unlink(p)
+      }
+      return { ok: true }
+    } catch {
+      return { ok: false }
+    }
+  })
+
+  ipcMain.handle('recovery:list', async () => {
+    try {
+      const dir = recoveryDir()
+      const files = readdirSync(dir).filter((f) => f.endsWith('.room'))
+      const out: Array<{ tabId: string; title: string; content: string; updatedAt: number }> = []
+      for (const f of files) {
+        const safeId = f.slice(0, -5)
+        const roomPath = join(dir, f)
+        const metaPath = join(dir, `${safeId}.meta.json`)
+        try {
+          const content = await fsp.readFile(roomPath, 'utf-8')
+          let tabId = safeId
+          let title = basename(f)
+          let updatedAt = Date.now()
+          if (existsSync(metaPath)) {
+            const meta = JSON.parse(await fsp.readFile(metaPath, 'utf-8')) as {
+              tabId?: string
+              title?: string
+              updatedAt?: number
+            }
+            if (meta.tabId) tabId = meta.tabId
+            if (meta.title) title = meta.title
+            if (typeof meta.updatedAt === 'number') updatedAt = meta.updatedAt
+          }
+          out.push({ tabId, title, content, updatedAt })
+        } catch {
+          // skip corrupt recovery file
+        }
+      }
+      return out.sort((a, b) => b.updatedAt - a.updatedAt)
+    } catch {
+      return []
+    }
+  })
+
+  ipcMain.handle('recovery:clear-all', async () => {
+    try {
+      const dir = recoveryDir()
+      for (const f of readdirSync(dir)) {
+        if (f.endsWith('.room') || f.endsWith('.meta.json') || f.endsWith('.tmp')) {
+          try {
+            await fsp.unlink(join(dir, f))
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return { ok: true }
+    } catch {
+      return { ok: false }
+    }
+  })
+
   ipcMain.handle('project:save-dialog', async (_ev, roomJson: string, suggestedName: string) => {
     const res = await dialog.showSaveDialog({
       title: 'Save Editroom Project',
@@ -371,6 +639,72 @@ app.whenReady().then(() => {
         : addon.exportProject(roomJson, nativeOpts)
     }
   )
+
+  exportQueue = new DesktopExportQueue((jobs: ExportQueueJob[]) => {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send('export:queue-updated', jobs)
+    }
+  })
+
+  ipcMain.handle(
+    'export:enqueue',
+    async (
+      _ev,
+      roomJson: string,
+      opts: {
+        format: 'mp4' | 'mov' | 'wav'
+        codec: 'h264' | 'hevc' | 'hevc10' | 'prores422hq' | 'prores4444'
+        colorSpace?: 'sdr' | 'hlg' | 'pq'
+        width: number
+        height: number
+        rangeOnly: boolean
+        suggestedName: string
+        targetLufs?: number | null
+        reframeX?: number
+        reframeY?: number
+        upscaleFsr1?: boolean
+      }
+    ) => {
+      const addon = getNativeAddon()
+      if (!addon || !exportQueue) return { ok: false, canceled: false, error: 'Native addon not loaded' }
+      const ext = opts.format === 'wav' ? 'wav' : opts.format === 'mov' ? 'mov' : 'mp4'
+      const saveRes = await dialog.showSaveDialog({
+        title: `Export ${ext.toUpperCase()}`,
+        defaultPath: `${opts.suggestedName}.${ext}`,
+        filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
+      })
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, canceled: true, error: 'Canceled' }
+      }
+      const nativeOpts: Record<string, unknown> = {
+        outputPath: saveRes.filePath,
+        format: opts.format,
+        codec: opts.codec,
+        colorSpace: opts.colorSpace ?? 'sdr',
+        width: opts.width,
+        height: opts.height,
+        rangeOnly: opts.rangeOnly,
+        upscaleFsr1: opts.upscaleFsr1 ?? true
+      }
+      if (typeof opts.targetLufs === 'number') nativeOpts.targetLufs = opts.targetLufs
+      if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
+      if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
+
+      const job = exportQueue.enqueue(roomJson, nativeOpts, {
+        outputPath: saveRes.filePath,
+        format: opts.format,
+        codec: opts.codec,
+        width: opts.width,
+        height: opts.height
+      })
+      return { ok: true, canceled: false, jobId: job.jobId, outputPath: job.outputPath, job }
+    }
+  )
+
+  ipcMain.handle('export:queue-list', () => exportQueue?.getSnapshot() ?? [])
+  ipcMain.handle('export:cancel', (_ev, jobId: string) => exportQueue?.cancel(jobId) ?? false)
+  ipcMain.handle('export:clear-finished', () => exportQueue?.clearFinished() ?? [])
+  ipcMain.handle('export:show-in-folder', (_ev, filePath: string) => exportQueue?.showInFolder(filePath) ?? false)
 
   ipcMain.handle('project:export-fcpxml', async (_ev, roomJson: string, title: string, suggestedName: string) => {
     const addon = getNativeAddon()
@@ -984,7 +1318,8 @@ app.whenReady().then(() => {
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.webContents.send('mcp:magic-stage', ev)
       }
-    }
+    },
+    getMcpEndpoint: () => mcpServer?.getStatus().endpoint || 'http://127.0.0.1:47920/mcp'
   }
 
   ipcMain.handle('magic:get-config', () => loadMagicConfig())
@@ -994,7 +1329,9 @@ app.whenReady().then(() => {
   ipcMain.handle('magic:detect-models', () => detectLocalModels())
   ipcMain.handle('magic:run', (_ev, req: MagicRunRequest) => runMagicPrompt(req, magicCallbacks))
   ipcMain.handle('magic:abort', () => abortMagic(magicCallbacks))
-  ipcMain.handle('magic:commit-draft', (_ev, token: string) => commitMagicDraft(token, magicCallbacks))
+  ipcMain.handle('magic:commit-draft', (_ev, token: string, skipShow = false) =>
+    commitMagicDraft(token, magicCallbacks, { skipShow: Boolean(skipShow) })
+  )
   ipcMain.handle('magic:discard-draft', (_ev, token: string) => discardMagicDraft(token, magicCallbacks))
   ipcMain.handle('cases:list', () => listCaseLibrary())
   ipcMain.handle('cases:load', (_ev, caseId: string, mode: 'direct' | 'animated' = 'direct') =>
@@ -1015,8 +1352,76 @@ app.whenReady().then(() => {
   }
 
   mainWin = createWindow()
+  mainWin.on('close', (ev) => {
+    if (
+      forceClosingWindow ||
+      !dirtyState.hasDirty ||
+      process.env.OPENEDITROOM_NO_QUIT_PROMPT === '1'
+    ) {
+      return
+    }
+    ev.preventDefault()
+    if (quitPromptInFlight || !mainWin || mainWin.isDestroyed()) return
+    quitPromptInFlight = true
+    const prefs = loadAppPrefs()
+    const copy = getClosePromptStrings(prefs.language, dirtyState.dirtyTitles)
+    void dialog
+      .showMessageBox(mainWin, {
+        type: 'warning',
+        title: copy.title,
+        message: copy.message,
+        detail: copy.detail,
+        buttons: [copy.save, copy.dontSave, copy.cancel],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true
+      })
+      .then(async ({ response }) => {
+        if (response === 2) return // Cancel
+        if (response === 1) {
+          // Don't Save -> clean recovery files and close
+          try {
+            const dir = recoveryDir()
+            for (const f of readdirSync(dir)) {
+              if (f.endsWith('.room') || f.endsWith('.meta.json')) {
+                try {
+                  unlinkSync(join(dir, f))
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+          forceClosingWindow = true
+          mainWin?.close()
+          return
+        }
+        // Save -> ask renderer to save all dirty tabs, then close if all saved
+        if (!mainWin || mainWin.isDestroyed()) return
+        const savedOk = await new Promise<boolean>((resolveSave) => {
+          pendingSaveAllResolve = resolveSave
+          mainWin!.webContents.send('project:request-save-all-before-quit')
+          setTimeout(() => {
+            if (pendingSaveAllResolve === resolveSave) {
+              pendingSaveAllResolve = null
+              resolveSave(false)
+            }
+          }, 120000)
+        })
+        if (savedOk) {
+          forceClosingWindow = true
+          mainWin?.close()
+        }
+      })
+      .finally(() => {
+        quitPromptInFlight = false
+      })
+  })
   mainWin.on('closed', () => {
     mainWin = null
+    forceClosingWindow = false
   })
 
   // Defer native addon GPU shader compilation & MCP startup by one tick via setImmediate

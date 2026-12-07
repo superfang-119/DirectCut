@@ -20,13 +20,19 @@
 namespace openeditroom {
 
 struct ExportJobRecord {
+    std::string job_id;
     std::string output_path;
     std::string size_label;
     std::string status = "done"; // waiting | running | done | failed | cancelled
+    std::string stage;
+    std::string encoder;
     std::string error;
+    std::string note;
     double progress = 1.0;
+    std::optional<double> target_lufs;
     std::optional<double> loudness_lufs;
     std::optional<double> true_peak_dbtp;
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
 };
 
 struct DraftSession {
@@ -50,6 +56,7 @@ public:
     static constexpr size_t kMaxDrafts = 32;
 
     McpEngine(DecoderPool& decoders, WgpuCompositor& gpu);
+    ~McpEngine();
 
     // Static handshake & 62-tool catalog (usable headless without opening the editor).
     static const std::string& instructions();
@@ -58,6 +65,13 @@ public:
     static bool opens_editor(const std::string& method);
     static nlohmann::json jsonrpc_error(const nlohmann::json& id, int code, const std::string& message);
     static nlohmann::json tool_failure(const std::string& message);
+    /// Formats a provenance entry for Downloads/Sources.txt (supports MCP schema `source_page` + `licence` and legacy `license`/`credit`).
+    static std::string format_download_source_entry(
+        const std::string& filename,
+        const std::string& url,
+        const nlohmann::json& args,
+        const std::string& iso_utc_timestamp = ""
+    );
 
     // Project & workspace state synchronization with Electron / CLI host.
     void load_project(Project p, const std::string& title = "Untitled", const std::string& file_path = "");
@@ -136,7 +150,9 @@ private:
         {"scope_mode", "histogram"},
         {"show_guides", false}
     };
+    mutable std::mutex exports_mu_;
     std::vector<ExportJobRecord> exports_;
+    std::vector<std::thread> export_threads_;
     std::unordered_map<std::string, DraftSession> drafts_;
     uint64_t draft_tick_ = 0;
 

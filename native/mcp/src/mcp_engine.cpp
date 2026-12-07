@@ -9,6 +9,18 @@ using namespace mcp_detail;
 McpEngine::McpEngine(DecoderPool& decoders, WgpuCompositor& gpu)
     : decoders_(decoders), gpu_(gpu), model_(Project::make_default()) {}
 
+McpEngine::~McpEngine() {
+    {
+        std::lock_guard<std::mutex> lk(exports_mu_);
+        for (auto& rec : exports_) {
+            if (rec.cancel_flag) rec.cancel_flag->store(true, std::memory_order_release);
+        }
+    }
+    for (auto& th : export_threads_) {
+        if (th.joinable()) th.join();
+    }
+}
+
 void McpEngine::load_project(Project p, const std::string& title, const std::string& file_path) {
     std::lock_guard<std::mutex> lk(mu_);
     model_.set_project_direct(std::move(p));
@@ -212,6 +224,9 @@ nlohmann::json McpEngine::asset_to_mcp_json_locked(const MediaAsset& a, bool ric
     if (a.kind == MediaKind::Video) {
         d["fps"] = round3(a.fps);
         d["has_audio"] = a.has_audio;
+        if (a.source_color != SourceColorSpace::Standard) {
+            d["source_color"] = source_color_to_string(a.source_color);
+        }
     }
     if (project_ctx) {
         nlohmann::json fid = nullptr;
@@ -355,7 +370,10 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
         d["mask"] = {
             {"on", m.on}, {"x", round3(m.x)}, {"y", round3(m.y)},
             {"width", round3(m.width)}, {"height", round3(m.height)},
-            {"feather", round3(m.feather)}, {"corners", round3(m.corners)}, {"shadow", round3(m.shadow)}
+            {"rotation", round3(m.rotation)},
+            {"feather", round3(m.feather)}, {"corners", round3(m.corners)},
+            {"keep_outside", m.keep_outside},
+            {"shadow", round3(m.shadow)}
         };
     }
     if (c.hue_saturation.has_value()) {

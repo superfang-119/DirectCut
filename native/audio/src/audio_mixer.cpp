@@ -115,17 +115,88 @@ void AudioMixerCore::set_project(const Project& project) {
         track_map[t.id] = &t;
     }
 
-    // Group audio-bearing clips by track to derive adjacent transition crossfades.
+    std::unordered_map<std::string, const MediaAsset*> asset_map;
+    asset_map.reserve(project.assets.size());
+    for (const auto& a : project.assets) {
+        asset_map[a.id] = &a;
+    }
+
+    // Build video track adjacency & link maps so linked audio clips can inherit video transitions
+    // (equal-power crossfade + leadIn/tailOut borrow) and prevent video+audio double-mixing (+6 dB).
+    bool has_any_audio_clip = false;
+    std::unordered_map<std::string, const Clip*> video_by_link;
+    std::unordered_map<std::string, std::vector<const Clip*>> video_by_track;
+    for (const auto& c : project.clips) {
+        if (c.kind == ClipKind::Audio) {
+            has_any_audio_clip = true;
+        } else if (c.kind == ClipKind::Video) {
+            if (c.link_id.has_value() && !c.link_id->empty()) {
+                video_by_link[*c.link_id] = &c;
+            }
+            video_by_track[c.track_id].push_back(&c);
+        }
+    }
+    for (auto& [_, vlist] : video_by_track) {
+        std::sort(vlist.begin(), vlist.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+    }
+
+    const double touch_tol = std::max(0.02, 0.5 / std::max(1.0, project.fps));
+    const double frame_dur = 1.0 / std::max(1.0, project.fps);
+
+    auto asset_dur_of = [&](const Clip& c) -> double {
+        if (!c.asset_id.has_value()) return 0.0;
+        auto it = asset_map.find(*c.asset_id);
+        return (it != asset_map.end() && it->second) ? it->second->duration : 0.0;
+    };
+
+    auto head_room_of = [&](const Clip& c) -> double {
+        if (!c.plays_source()) return 1e9;
+        return std::max(0.0, c.source_start / std::max(0.01, c.speed));
+    };
+
+    auto tail_room_of = [&](const Clip& c) -> double {
+        if (!c.plays_source()) return 1e9;
+        const double limit = asset_dur_of(c);
+        if (limit <= 0.0) return 0.0;
+        return std::max(0.0, (limit - (c.source_start + c.source_length())) / std::max(0.01, c.speed));
+    };
+
+    auto find_prev_video = [&](const Clip* v) -> const Clip* {
+        if (!v) return nullptr;
+        auto it = video_by_track.find(v->track_id);
+        if (it == video_by_track.end()) return nullptr;
+        const auto& vlist = it->second;
+        for (size_t idx = 1; idx < vlist.size(); ++idx) {
+            if (vlist[idx] == v && std::abs(vlist[idx - 1]->end() - v->start) <= touch_tol) {
+                return vlist[idx - 1];
+            }
+        }
+        return nullptr;
+    };
+
+    // Mix ClipKind::Audio exclusively; only fall back to unlinked legacy video clips when the project
+    // contains zero audio clips at all (prevents +6 dB double-mixing and Mute/Solo/deleted-A1 leakage).
     std::unordered_map<std::string, std::vector<Clip>> by_track;
     for (const auto& c : project.clips) {
-        if (c.kind != ClipKind::Audio && c.kind != ClipKind::Video) continue;
         if (!c.asset_id.has_value()) continue;
-        auto tit = track_map.find(c.track_id);
-        if (tit == track_map.end()) continue;
-        const Track* tr = tit->second;
-        if (tr->muted) continue;
-        if (tr->kind == TrackKind::Audio && any_solo && !tr->solo) continue;
-        by_track[c.track_id].push_back(c);
+        if (c.kind == ClipKind::Audio) {
+            auto tit = track_map.find(c.track_id);
+            if (tit == track_map.end()) continue;
+            const Track* tr = tit->second;
+            if (tr->muted) continue;
+            if (any_solo && !tr->solo) continue;
+            by_track[c.track_id].push_back(c);
+        } else if (c.kind == ClipKind::Video) {
+            if (has_any_audio_clip || any_solo) continue;
+            if (c.link_id.has_value() && !c.link_id->empty()) continue;
+            auto ait = asset_map.find(*c.asset_id);
+            if (ait != asset_map.end() && ait->second && !ait->second->has_audio) continue;
+            auto tit = track_map.find(c.track_id);
+            if (tit == track_map.end()) continue;
+            const Track* tr = tit->second;
+            if (tr->muted) continue;
+            by_track[c.track_id].push_back(c);
+        }
     }
 
     for (auto& [tid, list] : by_track) {
@@ -140,37 +211,122 @@ void AudioMixerCore::set_project(const Project& project) {
         for (const auto& c : list) {
             MixClip mc;
             mc.clip = c;
+            mc.asset_duration = asset_dur_of(c);
             mc.track_gain_linear = track_gain;
             mc.duck_under_track_id = duck_under;
             mc.duck_low_linear = duck_low;
             mclips.push_back(std::move(mc));
         }
 
-        // Apply crossfade metadata when adjacent clips touch and the second has transitionIn.
+        // Apply crossfade metadata when adjacent clips touch:
+        // 1) Direct transitionIn on the audio clip itself (legacy/manual audio transition), OR
+        // 2) Inherited from linked touching video clips' transitionIn (with leadIn/tailOut borrow matching Editroom).
         for (size_t i = 1; i < mclips.size(); ++i) {
             auto& prev = mclips[i - 1];
             auto& curr = mclips[i];
-            if (!curr.clip.transition_in.has_value()) continue;
-            if (std::abs(prev.clip.end() - curr.clip.start) > 0.02) continue;
+            if (std::abs(prev.clip.end() - curr.clip.start) > touch_tol) continue;
 
-            const double half = std::min({curr.clip.transition_in->duration * 0.5, prev.clip.duration * 0.49, curr.clip.duration * 0.49});
-            if (half <= 1e-4) continue;
-            const bool equal_power = (curr.clip.transition_in->kind != TransitionKind::DipToBlack);
+            std::optional<Transition> eff_trans = curr.clip.transition_in;
+            const Clip* prev_v = nullptr;
+            const Clip* curr_v = nullptr;
+            bool inherited_from_video = false;
+
+            if (!eff_trans.has_value() && curr.clip.kind == ClipKind::Audio &&
+                curr.clip.link_id.has_value() && !curr.clip.link_id->empty() &&
+                !curr.clip.is_ramped() && !curr.clip.is_reversed() &&
+                !prev.clip.is_ramped() && !prev.clip.is_reversed()) {
+                auto vit = video_by_link.find(*curr.clip.link_id);
+                if (vit != video_by_link.end()) {
+                    curr_v = vit->second;
+                    if (curr_v->transition_in.has_value() && std::abs(curr_v->start - curr.clip.start) <= touch_tol) {
+                        prev_v = find_prev_video(curr_v);
+                        if (prev_v && prev_v->link_id.has_value() && prev.clip.link_id == prev_v->link_id &&
+                            std::abs(prev_v->end() - prev.clip.end()) <= touch_tol) {
+                            eff_trans = curr_v->transition_in;
+                            inherited_from_video = true;
+                        }
+                    }
+                }
+            }
+            if (!eff_trans.has_value()) continue;
+
             const double cut = curr.clip.start;
-            if (equal_power) {
-                prev.fade_out_x_start = cut - half;
-                prev.fade_out_x_end = cut + half;
-                prev.fade_out_power = true;
-                curr.fade_in_x_start = cut - half;
-                curr.fade_in_x_end = cut + half;
-                curr.fade_in_power = true;
-            } else {
+            if (eff_trans->kind == TransitionKind::DipToBlack) {
+                const double half = std::min({eff_trans->duration * 0.5, prev.clip.duration * 0.49, curr.clip.duration * 0.49});
+                if (half <= 1e-4) continue;
                 prev.fade_out_x_start = cut - half;
                 prev.fade_out_x_end = cut;
                 prev.fade_out_power = false;
                 curr.fade_in_x_start = cut;
                 curr.fade_in_x_end = cut + half;
                 curr.fade_in_power = false;
+            } else if (inherited_from_video && prev_v && curr_v) {
+                // Match Editroom Project.transitionSpan + audioCrossfade: prefer borrowing real media headroom/tailroom.
+                const double want = std::min({eff_trans->duration, prev_v->duration, curr_v->duration});
+                const double head_v = head_room_of(*curr_v);
+                const double tail_v = tail_room_of(*prev_v);
+                double span_start = cut;
+                double span_end = cut;
+                bool has_borrowed_span = false;
+
+                if (head_v >= want && want >= frame_dur) {
+                    const double lead = std::min(want, head_room_of(curr.clip));
+                    if (lead >= frame_dur) {
+                        span_start = cut - lead;
+                        span_end = cut;
+                        has_borrowed_span = true;
+                    }
+                } else if (tail_v >= want && want >= frame_dur) {
+                    const double tail = std::min(want, tail_room_of(prev.clip));
+                    if (tail >= frame_dur) {
+                        span_start = cut;
+                        span_end = cut + tail;
+                        has_borrowed_span = true;
+                    }
+                } else if (std::max(head_v, tail_v) >= frame_dur) {
+                    if (head_v >= tail_v) {
+                        const double lead = std::min(std::min(want, head_v), head_room_of(curr.clip));
+                        if (lead >= frame_dur) {
+                            span_start = cut - lead;
+                            span_end = cut;
+                            has_borrowed_span = true;
+                        }
+                    } else {
+                        const double tail = std::min(std::min(want, tail_v), tail_room_of(prev.clip));
+                        if (tail >= frame_dur) {
+                            span_start = cut;
+                            span_end = cut + tail;
+                            has_borrowed_span = true;
+                        }
+                    }
+                }
+
+                if (has_borrowed_span && span_end > span_start + 1e-4) {
+                    prev.fade_out_x_start = span_start;
+                    prev.fade_out_x_end = span_end;
+                    prev.fade_out_power = true;
+                    curr.fade_in_x_start = span_start;
+                    curr.fade_in_x_end = span_end;
+                    curr.fade_in_power = true;
+                } else {
+                    const double half = std::min({eff_trans->duration * 0.5, prev.clip.duration * 0.49, curr.clip.duration * 0.49});
+                    if (half <= 1e-4) continue;
+                    prev.fade_out_x_start = cut - half;
+                    prev.fade_out_x_end = cut + half;
+                    prev.fade_out_power = true;
+                    curr.fade_in_x_start = cut - half;
+                    curr.fade_in_x_end = cut + half;
+                    curr.fade_in_power = true;
+                }
+            } else {
+                const double half = std::min({eff_trans->duration * 0.5, prev.clip.duration * 0.49, curr.clip.duration * 0.49});
+                if (half <= 1e-4) continue;
+                prev.fade_out_x_start = cut - half;
+                prev.fade_out_x_end = cut + half;
+                prev.fade_out_power = true;
+                curr.fade_in_x_start = cut - half;
+                curr.fade_in_x_end = cut + half;
+                curr.fade_in_power = true;
             }
         }
 
@@ -222,13 +378,21 @@ std::vector<AudioMixerCore::ActivitySpan> AudioMixerCore::compute_track_activity
         if (pit == pcm_map.end() || !pit->second || pit->second->empty()) continue;
         const auto& pcm = *pit->second;
         const size_t total_frames = pcm.size() / 2;
+        const double pcm_dur = static_cast<double>(total_frames) / kSampleRate;
+        const double ref_dur = (mc.asset_duration > 1e-6) ? mc.asset_duration : pcm_dur;
+        const bool is_rev = mc.clip.is_reversed();
         const double clip_gain = mc.track_gain_linear * db_to_linear(mc.clip.gain_db);
         if (clip_gain <= 0.0) continue;
 
         double open_start = -1.0;
         for (double t = mc.clip.start; t < mc.clip.end(); t += kStep) {
-            const double s0 = mc.clip.source_time_at(t);
-            const double s1 = mc.clip.source_time_at(std::min(mc.clip.end(), t + kStep));
+            double s0 = mc.clip.source_time_at(t);
+            double s1 = mc.clip.source_time_at(std::min(mc.clip.end(), t + kStep));
+            if (is_rev) {
+                s0 = ref_dur - s0;
+                s1 = ref_dur - s1;
+                if (s0 > s1) std::swap(s0, s1);
+            }
             const size_t lo = static_cast<size_t>(std::max(0.0, s0 * kSampleRate));
             const size_t hi = std::min(total_frames, static_cast<size_t>(std::max(0.0, s1 * kSampleRate)));
             float peak = 0.0f;
@@ -475,6 +639,10 @@ void AudioMixerCore::render_resolved_clips(
 
         const auto& pcm = *rc.pcm;
         const size_t total_src_frames = pcm.size() / 2;
+        if (total_src_frames < 2) continue;
+        const double pcm_dur = static_cast<double>(total_src_frames) / kSampleRate;
+        const double ref_dur = (mc.asset_duration > 1e-6) ? mc.asset_duration : pcm_dur;
+        const bool is_rev = mc.clip.is_reversed();
         const FadeCurve in_c = mc.clip.fade_in_curve.value_or(FadeCurve::Linear);
         const FadeCurve out_c = mc.clip.fade_out_curve.value_or(FadeCurve::Linear);
 
@@ -530,22 +698,28 @@ void AudioMixerCore::render_resolved_clips(
                 g *= mc.fade_out_power ? equal_power_gain(k) : k;
             }
 
-            const double src_sec = mc.clip.source_time_at(t);
+            double src_sec = mc.clip.source_time_at(t);
+            if (is_rev) {
+                src_sec = ref_dur - src_sec;
+            }
             float l = 0.0f, r = 0.0f;
             if (has_wsola) {
                 const auto& wb = *rc.wsola_pcm;
                 const size_t w_frames = wb.size() / 2;
+                if (w_frames < 2) continue;
                 const double w_pos = (src_sec / rc.clip_speed) * kSampleRate;
-                if (w_pos < 0.0 || w_pos >= static_cast<double>(w_frames - 1)) continue;
-                const size_t w0 = static_cast<size_t>(w_pos);
-                const float frac = static_cast<float>(w_pos - static_cast<double>(w0));
+                if (w_pos < 0.0 || w_pos > static_cast<double>(w_frames - 1)) continue;
+                size_t w0 = static_cast<size_t>(w_pos);
+                float frac = static_cast<float>(w_pos - static_cast<double>(w0));
+                if (w0 >= w_frames - 1) { w0 = w_frames - 2; frac = 1.0f; }
                 l = wb[w0 * 2] * (1.0f - frac) + wb[(w0 + 1) * 2] * frac;
                 r = wb[w0 * 2 + 1] * (1.0f - frac) + wb[(w0 + 1) * 2 + 1] * frac;
             } else {
                 const double src_pos = src_sec * kSampleRate;
-                if (src_pos < 0.0 || src_pos >= static_cast<double>(total_src_frames - 1)) continue;
-                const size_t s0 = static_cast<size_t>(src_pos);
-                const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
+                if (src_pos < 0.0 || src_pos > static_cast<double>(total_src_frames - 1)) continue;
+                size_t s0 = static_cast<size_t>(src_pos);
+                float frac = static_cast<float>(src_pos - static_cast<double>(s0));
+                if (s0 >= total_src_frames - 1) { s0 = total_src_frames - 2; frac = 1.0f; }
                 if (has_vi_stems) {
                     const float bg = rc.vi_bg_gain;
                     const float l0 = rc.vi_stems->voice[s0 * 2] + rc.vi_stems->rest[s0 * 2] * bg;

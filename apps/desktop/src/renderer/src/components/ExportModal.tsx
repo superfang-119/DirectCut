@@ -9,6 +9,7 @@ interface ExportModalProps {
   projectName: string
   language: AppLanguage
   onClose: () => void
+  onExportEnqueued?: (filename: string) => void
 }
 
 type ExportShape = 'original' | 'vertical' | 'square' | 'portrait'
@@ -37,7 +38,13 @@ function computeDimensions(project: Project, shape: ExportShape, heightPreset: n
   return { w: Math.max(2, Math.floor(w / 2) * 2), h: Math.max(2, Math.floor(h / 2) * 2) }
 }
 
-export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, language, onClose }) => {
+export const ExportModal: React.FC<ExportModalProps> = ({
+  project,
+  projectName,
+  language,
+  onClose,
+  onExportEnqueued
+}) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
 
@@ -113,12 +120,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
       }
 
       const targetLufs = loudnessPresets[loudnessIdx].lufs
-      setStatusMsg(
-        format === 'wav'
-          ? 'Mastering 48kHz 24-bit WAV via ITU-R BS.1770-4 + 4× True-Peak Limiter...'
-          : `Encoding ${dims.w}×${dims.h} (${codec.toUpperCase()}${supportsHdrColorSpace && colorSpace !== 'sdr' ? ` · ${colorSpace.toUpperCase()}` : ''}) via wgpu-native WGSL...`
-      )
-      const res = await window.openEditroom.exportProject(roomJson, {
+      const exportOpts = {
         format,
         codec,
         colorSpace: supportsHdrColorSpace ? colorSpace : 'sdr',
@@ -130,7 +132,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({ project, projectName, 
         reframeX,
         reframeY,
         upscaleFsr1
-      })
+      }
+
+      if (window.openEditroom.enqueueExport) {
+        const queued = await window.openEditroom.enqueueExport(roomJson, exportOpts)
+        if (queued.canceled) {
+          setStatusMsg(ex.exportCancelled)
+          return
+        }
+        if (queued.ok) {
+          const fname = queued.job?.filename || queued.outputPath?.split(/[\\/]/).pop() || `${baseName}.${format}`
+          onExportEnqueued?.(fname)
+          onClose()
+          return
+        }
+        setStatusMsg(`${ex.exportFailed}: ${queued.error || ''}`)
+        return
+      }
+
+      setStatusMsg(
+        format === 'wav'
+          ? 'Mastering 48kHz 24-bit WAV via ITU-R BS.1770-4 + 4× True-Peak Limiter...'
+          : `Encoding ${dims.w}×${dims.h} (${codec.toUpperCase()}${supportsHdrColorSpace && colorSpace !== 'sdr' ? ` · ${colorSpace.toUpperCase()}` : ''}) via wgpu-native WGSL...`
+      )
+      const res = await window.openEditroom.exportProject(roomJson, exportOpts)
       if (res.ok) {
         const luPart =
           typeof res.measuredLufs === 'number'

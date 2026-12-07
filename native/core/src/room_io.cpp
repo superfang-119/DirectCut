@@ -291,6 +291,7 @@ nlohmann::json asset_to_json(const MediaAsset& a) {
         {"fps", a.fps},
         {"hasAudio", a.has_audio}
     };
+    if (a.source_color != SourceColorSpace::Standard) j["sourceColor"] = source_color_to_string(a.source_color);
     if (a.relative_path.has_value())   j["relativePath"] = *a.relative_path;
     if (a.playable_path.has_value())   j["playablePath"] = *a.playable_path;
     if (a.bookmark_base64.has_value()) j["bookmark"] = *a.bookmark_base64;
@@ -311,10 +312,15 @@ MediaAsset asset_from_json(const nlohmann::json& j) {
     a.height = j.value("height", 0);
     a.fps = j.value("fps", 30.0);
     a.has_audio = j.value("hasAudio", false);
+    if (j.contains("sourceColor") && j["sourceColor"].is_string()) {
+        a.source_color = parse_source_color(j["sourceColor"].get<std::string>());
+    } else if (j.contains("source_color") && j["source_color"].is_string()) {
+        a.source_color = parse_source_color(j["source_color"].get<std::string>());
+    }
     if (j.contains("bookmark") && j["bookmark"].is_string()) a.bookmark_base64 = j["bookmark"].get<std::string>();
     a.extra_fields = extract_unknown(j, {
         "id", "path", "relativePath", "playablePath", "name", "kind",
-        "duration", "width", "height", "fps", "hasAudio", "bookmark"
+        "duration", "width", "height", "fps", "hasAudio", "sourceColor", "source_color", "bookmark"
     });
     return a;
 }
@@ -343,17 +349,17 @@ nlohmann::json clip_to_json(const Clip& c) {
         nlohmann::json tj = {{"scale", c.transform->scale}, {"x", c.transform->x}, {"y", c.transform->y}};
         if (c.transform->zoom.has_value()) {
             const auto& z = *c.transform->zoom;
-            nlohmann::json zj = {{"mode", z.mode}, {"p1", z.p1}, {"p2", z.p2}, {"p3", z.p3}, {"p4", z.p4}, {"smooth", z.smooth}};
+            nlohmann::json zj = {{"mode", normalize_move_mode(z.mode)}, {"p1", z.p1}, {"p2", z.p2}, {"p3", z.p3}, {"p4", z.p4}, {"smooth", z.smooth}};
             if (z.from.has_value()) zj["from"] = *z.from;
             tj["zoom"] = zj;
         }
         if (c.transform->x_move.has_value()) {
             const auto& m = *c.transform->x_move;
-            tj["xMove"] = {{"mode", m.mode}, {"from", m.from}, {"p1", m.p1}, {"p2", m.p2}, {"p3", m.p3}, {"p4", m.p4}, {"smooth", m.smooth}};
+            tj["xMove"] = {{"mode", normalize_move_mode(m.mode)}, {"from", m.from}, {"p1", m.p1}, {"p2", m.p2}, {"p3", m.p3}, {"p4", m.p4}, {"smooth", m.smooth}};
         }
         if (c.transform->y_move.has_value()) {
             const auto& m = *c.transform->y_move;
-            tj["yMove"] = {{"mode", m.mode}, {"from", m.from}, {"p1", m.p1}, {"p2", m.p2}, {"p3", m.p3}, {"p4", m.p4}, {"smooth", m.smooth}};
+            tj["yMove"] = {{"mode", normalize_move_mode(m.mode)}, {"from", m.from}, {"p1", m.p1}, {"p2", m.p2}, {"p3", m.p3}, {"p4", m.p4}, {"smooth", m.smooth}};
         }
         merge_extra(tj, c.transform->extra_fields);
         j["transform"] = tj;
@@ -369,7 +375,10 @@ nlohmann::json clip_to_json(const Clip& c) {
         j["mask"] = {
             {"on", c.mask->on}, {"x", c.mask->x}, {"y", c.mask->y},
             {"width", c.mask->width}, {"height", c.mask->height},
-            {"feather", c.mask->feather}, {"corners", c.mask->corners}, {"shadow", c.mask->shadow}
+            {"rotation", c.mask->rotation},
+            {"feather", c.mask->feather}, {"corners", c.mask->corners},
+            {"keepOutside", c.mask->keep_outside},
+            {"shadow", c.mask->shadow}
         };
     }
     if (c.hue_saturation.has_value()) {
@@ -380,7 +389,16 @@ nlohmann::json clip_to_json(const Clip& c) {
         j["hueSaturation"] = {{"on", c.hue_saturation->on}, {"shifts", shifts}};
     }
     if (c.levels.has_value()) {
-        j["levels"] = {{"on", c.levels->on}, {"black", c.levels->black}, {"white", c.levels->white}, {"midtones", c.levels->midtones}};
+        nlohmann::json lj = {
+            {"on", c.levels->on},
+            {"black", c.levels->black},
+            {"white", c.levels->white},
+            {"midtones", c.levels->midtones}
+        };
+        if (std::abs(c.levels->midtones - 0.5) < 1e-4) {
+            lj["midtonesGamma"] = true;
+        }
+        j["levels"] = std::move(lj);
     }
     if (c.drop_shadow.has_value()) {
         j["dropShadow"] = {
@@ -433,7 +451,7 @@ Clip clip_from_json(const nlohmann::json& j) {
         if (tj.contains("zoom") && tj["zoom"].is_object()) {
             const auto& zj = tj["zoom"];
             ZoomMove z;
-            z.mode = zj.value("mode", "in");
+            z.mode = normalize_move_mode(zj.value("mode", "in"));
             if (zj.contains("from") && zj["from"].is_number()) z.from = zj["from"].get<double>();
             z.p1 = zj.value("p1", 0.0); z.p2 = zj.value("p2", 0.5);
             z.p3 = zj.value("p3", 1.0); z.p4 = zj.value("p4", 1.0);
@@ -442,7 +460,7 @@ Clip clip_from_json(const nlohmann::json& j) {
         }
         auto parse_axis = [](const nlohmann::json& aj) {
             AxisMove m;
-            m.mode = aj.value("mode", "in");
+            m.mode = normalize_move_mode(aj.value("mode", "in"));
             m.from = aj.value("from", 0.0);
             m.p1 = aj.value("p1", 0.0); m.p2 = aj.value("p2", 0.5);
             m.p3 = aj.value("p3", 1.0); m.p4 = aj.value("p4", 1.0);
@@ -464,11 +482,18 @@ Clip clip_from_json(const nlohmann::json& j) {
     if (j.contains("captioned") && j["captioned"].is_boolean()) c.captioned = j["captioned"].get<bool>();
     if (j.contains("mask") && j["mask"].is_object()) {
         const auto& mj = j["mask"];
-        c.mask = ClipMask{
-            mj.value("on", true), mj.value("x", 0.5), mj.value("y", 0.5),
-            mj.value("width", 0.5), mj.value("height", 0.5),
-            mj.value("feather", 0.0), mj.value("corners", 0.0), mj.value("shadow", 0.0)
-        };
+        ClipMask m;
+        m.on = mj.value("on", true);
+        m.x = mj.value("x", 0.5);
+        m.y = mj.value("y", 0.5);
+        m.width = mj.value("width", 0.5);
+        m.height = mj.value("height", 0.5);
+        m.feather = mj.value("feather", 0.0);
+        m.corners = mj.value("corners", 0.0);
+        m.shadow = (mj.contains("shadow") && mj["shadow"].is_number()) ? mj["shadow"].get<double>() : 0.0;
+        m.rotation = mj.value("rotation", 0.0);
+        m.keep_outside = mj.contains("keepOutside") ? mj.value("keepOutside", false) : mj.value("keep_outside", false);
+        c.mask = m;
     }
     if (j.contains("hueSaturation") && j["hueSaturation"].is_object()) {
         const auto& hsj = j["hueSaturation"];
@@ -488,7 +513,22 @@ Clip clip_from_json(const nlohmann::json& j) {
     }
     if (j.contains("levels") && j["levels"].is_object()) {
         const auto& lj = j["levels"];
-        c.levels = LevelsAdjust{lj.value("on", true), lj.value("black", 0.0), lj.value("white", 255.0), lj.value("midtones", 0.5)};
+        LevelsAdjust lv;
+        lv.on = lj.value("on", true);
+        lv.black = lj.value("black", 0.0);
+        lv.white = lj.value("white", 255.0);
+        if (lj.contains("midtones") && lj["midtones"].is_number()) {
+            const double raw_mid = lj["midtones"].get<double>();
+            // Backward-compatibility: legacy OpenEditroom files stored normalized 0.5 for neutral gamma (1.0).
+            if (std::abs(raw_mid - 0.5) < 1e-6 && !lj.value("midtonesGamma", false)) {
+                lv.midtones = 1.0;
+            } else {
+                lv.midtones = std::clamp(raw_mid, 0.01, 9.99);
+            }
+        } else {
+            lv.midtones = 1.0;
+        }
+        c.levels = lv;
     }
     if (j.contains("dropShadow") && j["dropShadow"].is_object()) {
         const auto& ds = j["dropShadow"];
@@ -552,11 +592,20 @@ MediaFolder folder_from_json(const nlohmann::json& j) {
     return f;
 }
 
+constexpr double kAppleRefEpochOffset = 978307200.0; // 2001-01-01T00:00:00Z - 1970-01-01T00:00:00Z
+
 nlohmann::json magic_history_to_json(const MagicHistoryEntry& e) {
-    nlohmann::json j = {{"prompt", e.prompt}};
+    nlohmann::json j = {{"prompt", e.prompt}, {"text", e.prompt}};
     if (!e.id.empty()) j["id"] = e.id;
-    if (e.time != 0.0 || !e.id.empty()) j["time"] = e.time;
-    if (!e.mode.empty()) j["mode"] = e.mode;
+    if (e.time != 0.0 || !e.id.empty()) {
+        j["time"] = e.time;
+        const double unix_sec = (e.time > 1e12) ? (e.time / 1000.0) : e.time;
+        j["date"] = (unix_sec > kAppleRefEpochOffset) ? (unix_sec - kAppleRefEpochOffset) : unix_sec;
+    }
+    if (!e.mode.empty()) {
+        j["mode"] = e.mode;
+        j["tab"] = e.mode;
+    }
     if (!e.summary.empty()) j["summary"] = e.summary;
     merge_extra(j, e.extra_fields);
     return j;
@@ -566,11 +615,25 @@ MagicHistoryEntry magic_history_from_json(const nlohmann::json& j) {
     MagicHistoryEntry e;
     if (!j.is_object()) return e;
     e.id = j.value("id", "");
-    e.time = j.value("time", 0.0);
-    e.prompt = j.value("prompt", "");
-    e.mode = j.value("mode", "");
+    if (j.contains("time") && j["time"].is_number()) {
+        e.time = j["time"].get<double>();
+    } else if (j.contains("date") && j["date"].is_number()) {
+        const double d = j["date"].get<double>();
+        // Editroom Swift JSONEncoder encodes Date as seconds since 2001-01-01 (~5e8..1.2e9).
+        e.time = (d > 1e8 && d < 1.2e9) ? (d + kAppleRefEpochOffset) : d;
+    }
+    if (j.contains("prompt") && j["prompt"].is_string() && !j["prompt"].get<std::string>().empty()) {
+        e.prompt = j["prompt"].get<std::string>();
+    } else if (j.contains("text") && j["text"].is_string()) {
+        e.prompt = j["text"].get<std::string>();
+    }
+    if (j.contains("mode") && j["mode"].is_string() && !j["mode"].get<std::string>().empty()) {
+        e.mode = j["mode"].get<std::string>();
+    } else if (j.contains("tab") && j["tab"].is_string()) {
+        e.mode = j["tab"].get<std::string>();
+    }
     e.summary = j.value("summary", "");
-    e.extra_fields = extract_unknown(j, {"id", "time", "prompt", "mode", "summary"});
+    e.extra_fields = extract_unknown(j, {"id", "time", "prompt", "mode", "summary", "text", "tab", "date"});
     return e;
 }
 
@@ -663,9 +726,22 @@ nlohmann::json to_json_doc(const SavedDocument& doc) {
     if (doc.project.hidden_media.has_value()) {
         pj["hiddenMedia"] = *doc.project.hidden_media;
     }
-    if (doc.project.caption_fixes.has_value()) {
+    if (doc.project.caption_fixes.has_value() || doc.project.asset_caption_fixes.has_value()) {
         nlohmann::json cf = nlohmann::json::object();
-        for (const auto& [k, v] : *doc.project.caption_fixes) cf[k] = v;
+        if (doc.project.caption_fixes.has_value()) {
+            for (const auto& [k, v] : *doc.project.caption_fixes) cf[k] = v;
+        }
+        if (doc.project.asset_caption_fixes.has_value()) {
+            for (const auto& [aid, fixes] : *doc.project.asset_caption_fixes) {
+                nlohmann::json arr = nlohmann::json::array();
+                for (const auto& fx : fixes) {
+                    nlohmann::json fj = {{"start", fx.start}, {"text", fx.text}};
+                    if (fx.merged.has_value()) fj["merged"] = *fx.merged;
+                    arr.push_back(std::move(fj));
+                }
+                cf[aid] = std::move(arr);
+            }
+        }
         pj["captionFixes"] = std::move(cf);
     }
     if (doc.project.magic_history.has_value()) {
@@ -750,10 +826,27 @@ SavedDocument from_json_doc(const nlohmann::json& root) {
     }
     if (pj.contains("captionFixes") && pj["captionFixes"].is_object()) {
         std::map<std::string, std::string> cf;
+        std::map<std::string, std::vector<AssetCaptionFix>> acf;
         for (auto it = pj["captionFixes"].begin(); it != pj["captionFixes"].end(); ++it) {
-            if (it.value().is_string()) cf[it.key()] = it.value().get<std::string>();
+            if (it.value().is_string()) {
+                cf[it.key()] = it.value().get<std::string>();
+            } else if (it.value().is_array()) {
+                std::vector<AssetCaptionFix> list;
+                for (const auto& item : it.value()) {
+                    if (!item.is_object()) continue;
+                    AssetCaptionFix fx;
+                    fx.start = item.value("start", 0.0);
+                    fx.text = item.value("text", "");
+                    if (item.contains("merged") && item["merged"].is_boolean()) {
+                        fx.merged = item["merged"].get<bool>();
+                    }
+                    list.push_back(std::move(fx));
+                }
+                acf[it.key()] = std::move(list);
+            }
         }
-        p.caption_fixes = std::move(cf);
+        if (!cf.empty()) p.caption_fixes = std::move(cf);
+        if (!acf.empty()) p.asset_caption_fixes = std::move(acf);
     }
     if (pj.contains("magicHistory") && pj["magicHistory"].is_array()) {
         std::vector<MagicHistoryEntry> mh;

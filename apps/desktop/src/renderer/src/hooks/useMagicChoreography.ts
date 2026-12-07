@@ -21,6 +21,8 @@ interface UseMagicChoreographyOptions {
   language: AppLanguage
   swarmEnabled: boolean
   projectRef: React.MutableRefObject<Project>
+  projectTitleRef: React.MutableRefObject<string>
+  projectPathRef: React.MutableRefObject<string>
   playheadRef: React.MutableRefObject<number>
   localSyncSeqRef: React.MutableRefObject<number>
   syncedSeqRef: React.MutableRefObject<number>
@@ -40,10 +42,18 @@ interface UseMagicChoreographyOptions {
   showToast: (msg: string, ms?: number) => void
 }
 
+interface PreShowSnapshot {
+  project: Project
+  title: string
+  path: string
+}
+
 export function useMagicChoreography({
   language,
   swarmEnabled,
   projectRef,
+  projectTitleRef,
+  projectPathRef,
   playheadRef,
   localSyncSeqRef,
   syncedSeqRef,
@@ -70,6 +80,8 @@ export function useMagicChoreography({
   const caseAnimTimerRef = useRef<number | null>(null)
   const lastShowPlanIdRef = useRef<string>('')
   const pendingFinalProjectRef = useRef<Project | null>(null)
+  const preShowSnapshotRef = useRef<PreShowSnapshot | null>(null)
+  const activeShowDraftTokenRef = useRef<string>('')
 
   const [magicStage, setMagicStage] = useState<MagicStageState>('idle')
   const [magicWorker, setMagicWorker] = useState<string>('Magic AI')
@@ -118,9 +130,21 @@ export function useMagicChoreography({
   )
 
   const applyShowFinalProject = useCallback(
-    (nextProj: Project, resetPlayhead = false) => {
-      // CRITICAL: C++ engine already holds this committed state; keep syncedSeqRef aligned without incrementing localSyncSeqRef.
-      syncedSeqRef.current = localSyncSeqRef.current
+    (nextProj: Project, resetPlayhead = false, syncToNative = false, nextTitle?: string, nextPath?: string) => {
+      if (syncToNative) {
+        // Case Library animated replay defers writing to C++ until show completes; commit atomically now.
+        localSyncSeqRef.current += 1
+        syncedSeqRef.current = localSyncSeqRef.current
+        const json = JSON.stringify({ version: 1, project: nextProj })
+        void window.openEditroom?.syncProject?.(
+          json,
+          nextTitle ?? projectTitleRef.current,
+          nextPath ?? projectPathRef.current
+        )
+      } else {
+        // CRITICAL: C++ engine already holds this committed state; keep syncedSeqRef aligned without incrementing localSyncSeqRef.
+        syncedSeqRef.current = localSyncSeqRef.current
+      }
       setProject((prev) => {
         undoStackRef.current.push(prev)
         if (undoStackRef.current.length > 200) undoStackRef.current.shift()
@@ -134,18 +158,45 @@ export function useMagicChoreography({
       }
       void paintPreviewAt(playheadRef.current)
     },
-    [localSyncSeqRef, markDirty, paintPreviewAt, playheadRef, redoStackRef, setProject, syncedSeqRef, timelineRef, undoStackRef]
+    [
+      localSyncSeqRef,
+      markDirty,
+      paintPreviewAt,
+      playheadRef,
+      projectPathRef,
+      projectTitleRef,
+      redoStackRef,
+      setProject,
+      syncedSeqRef,
+      timelineRef,
+      undoStackRef
+    ]
   )
 
   const triggerShowPlan = useCallback(
     (plan: MagicShowPlan, pendingFinalProj?: Project | null) => {
       if (plan.id && lastShowPlanIdRef.current === plan.id) {
         if (pendingFinalProj) pendingFinalProjectRef.current = pendingFinalProj
+        if (plan.draftToken) activeShowDraftTokenRef.current = plan.draftToken
         return
       }
       if (plan.id) lastShowPlanIdRef.current = plan.id
       clearPendingNoteTimer()
       setMagicNote(null)
+
+      // Snapshot pre-show project state so Esc / Stop cleanly rolls back both React & C++ without ever committing.
+      if (!preShowSnapshotRef.current) {
+        const baseFromPlan = parseProjectSafe(plan.baseRoomJson)
+        preShowSnapshotRef.current = {
+          project: baseFromPlan ?? projectRef.current,
+          title: projectTitleRef.current,
+          path: projectPathRef.current
+        }
+      }
+      if (plan.draftToken) {
+        activeShowDraftTokenRef.current = plan.draftToken
+      }
+
       const worker = plan.agent || plan.worker || 'Magic AI'
       const color = plan.color || agentColor(worker)
       setMagicWorker(worker)
@@ -160,7 +211,7 @@ export function useMagicChoreography({
       setActiveShowPlan(plan)
       setShowTriggerSeq((n) => n + 1)
     },
-    [clearPendingNoteTimer, ex.magicStatusEditing]
+    [clearPendingNoteTimer, ex.magicStatusEditing, projectPathRef, projectRef, projectTitleRef]
   )
 
   const handleShowComplete = useCallback(
@@ -174,34 +225,57 @@ export function useMagicChoreography({
       setMagicFocusAssetId(undefined)
       setMagicBtnHover(false)
 
+      const draftTok = plan.draftToken || activeShowDraftTokenRef.current
+      activeShowDraftTokenRef.current = ''
+      preShowSnapshotRef.current = null
+
       const pendingFinal = pendingFinalProjectRef.current
       pendingFinalProjectRef.current = null
-      const finalProj = pendingFinal ?? parseProjectSafe(plan.finalRoomJson)
-      const isResetPlan =
-        plan.source === 'auto_edit' ||
-        plan.agent === 'Case Library' ||
-        Boolean(plan.id?.startsWith('case-'))
-      if (finalProj) {
-        applyShowFinalProject(finalProj, isResetPlan)
+      const fallbackFinalProj = pendingFinal ?? parseProjectSafe(plan.finalRoomJson)
+      const isCasePlan = plan.agent === 'Case Library' || Boolean(plan.id?.startsWith('case-'))
+      const isResetPlan = plan.source === 'auto_edit' || isCasePlan
+
+      const finishNote = (): void => {
+        const summary = (plan.summary || '').trim()
+        if (summary || plan.detail) {
+          const worker = plan.agent || plan.worker || 'Magic AI'
+          scheduleMagicNote(
+            {
+              agent: worker,
+              text: summary || ex.magicStatusEditing,
+              detail: plan.detail,
+              changed: plan.changed ?? true,
+              color: plan.color || agentColor(worker)
+            },
+            350
+          )
+        }
+      }
+
+      if (draftTok && window.openEditroom?.commitMagicDraft) {
+        // Deferred draft commit: only commit to C++ live project once the show finishes cleanly!
+        void window.openEditroom.commitMagicDraft(draftTok, true).then((res) => {
+          const committedProj = parseProjectSafe(res?.roomJson) ?? fallbackFinalProj
+          if (res?.ok && committedProj) {
+            applyShowFinalProject(committedProj, isResetPlan, false)
+            if (isResetPlan) setFitSignal((n) => n + 1)
+            finishNote()
+          } else {
+            void paintPreviewAt(playheadRef.current)
+          }
+        })
+        return
+      }
+
+      if (fallbackFinalProj) {
+        // Animated Case Library did not pre-write C++, so sync atomically on clean completion.
+        applyShowFinalProject(fallbackFinalProj, isResetPlan, isCasePlan)
         if (isResetPlan) setFitSignal((n) => n + 1)
       } else {
         void paintPreviewAt(playheadRef.current)
       }
 
-      const summary = (plan.summary || '').trim()
-      if (summary || plan.detail) {
-        const worker = plan.agent || plan.worker || 'Magic AI'
-        scheduleMagicNote(
-          {
-            agent: worker,
-            text: summary || ex.magicStatusEditing,
-            detail: plan.detail,
-            changed: plan.changed ?? true,
-            color: plan.color || agentColor(worker)
-          },
-          350
-        )
-      }
+      finishNote()
     },
     [applyShowFinalProject, ex.magicStatusEditing, paintPreviewAt, playheadRef, scheduleMagicNote, setFitSignal, timelineRef]
   )
@@ -252,6 +326,8 @@ export function useMagicChoreography({
         magicMarksRef.current = null
         timelineRef.current?.invalidateDynamic()
         pendingFinalProjectRef.current = null
+        preShowSnapshotRef.current = null
+        activeShowDraftTokenRef.current = ''
         setActiveShowPlan(null)
         setMagicStage(ev.state === 'aborted' ? 'aborted' : 'idle')
         setMagicActivity('')
@@ -288,22 +364,32 @@ export function useMagicChoreography({
     magicMarksRef.current = null
     timelineRef.current?.invalidateDynamic()
     landedClipIdsRef.current.clear()
+
     const inFlightPlan = activeShowPlanRef.current
-    const committedFinal =
-      pendingFinalProjectRef.current ??
-      (inFlightPlan &&
-      (inFlightPlan.source === 'draft' ||
-        inFlightPlan.source === 'mcp' ||
-        inFlightPlan.source === 'auto_edit' ||
-        inFlightPlan.agent === 'Case Library')
-        ? parseProjectSafe(inFlightPlan.finalRoomJson)
-        : null)
-    pendingFinalProjectRef.current = null
-    if (committedFinal) {
-      const shouldReset = inFlightPlan?.source === 'auto_edit' || inFlightPlan?.agent === 'Case Library'
-      applyShowFinalProject(committedFinal, shouldReset)
-      if (shouldReset) setFitSignal((n) => n + 1)
+    const draftTok = inFlightPlan?.draftToken || activeShowDraftTokenRef.current
+    activeShowDraftTokenRef.current = ''
+    if (draftTok) {
+      void window.openEditroom?.discardMagicDraft?.(draftTok)
     }
+
+    // Roll back to pre-show snapshot (both React state and C++ McpEngine immediately) — NEVER commit aborted edits!
+    const snap = preShowSnapshotRef.current
+    const rollbackProj = snap?.project ?? parseProjectSafe(inFlightPlan?.baseRoomJson)
+    const rollbackTitle = snap?.title ?? projectTitleRef.current
+    const rollbackPath = snap?.path ?? projectPathRef.current
+    preShowSnapshotRef.current = null
+    pendingFinalProjectRef.current = null
+    if (rollbackProj) {
+      localSyncSeqRef.current += 1
+      syncedSeqRef.current = localSyncSeqRef.current
+      const json = JSON.stringify({ version: 1, project: rollbackProj })
+      void window.openEditroom?.syncProject?.(json, rollbackTitle, rollbackPath)
+      setProject(rollbackProj)
+      setProjectTitle(rollbackTitle)
+      setProjectPath(rollbackPath)
+      void paintPreviewAt(playheadRef.current)
+    }
+
     setAbortSeq((n) => n + 1)
     setActiveShowPlan(null)
     setMagicStage('aborted')
@@ -313,7 +399,44 @@ export function useMagicChoreography({
     setMagicBtnHover(false)
     showToast(`${ex.magicStop} Magic AI`, 2000)
     window.setTimeout(() => setMagicStage((cur) => (cur === 'aborted' ? 'idle' : cur)), 240)
-  }, [applyShowFinalProject, clearCaseAnimTimer, clearPendingNoteTimer, ex.magicStop, setFitSignal, showToast, timelineRef])
+  }, [
+    clearCaseAnimTimer,
+    clearPendingNoteTimer,
+    ex.magicStop,
+    localSyncSeqRef,
+    paintPreviewAt,
+    playheadRef,
+    projectPathRef,
+    projectTitleRef,
+    setProject,
+    setProjectPath,
+    setProjectTitle,
+    showToast,
+    syncedSeqRef,
+    timelineRef
+  ])
+
+  // Global capture Escape guard across ALL active Magic phases (thinking AND editing/MagicShowOverlay!)
+  useEffect(() => {
+    const isActive =
+      magicStage === 'looking' ||
+      magicStage === 'analyzing' ||
+      magicStage === 'thinking' ||
+      magicStage === 'editing' ||
+      activeShowPlan !== null
+    if (!isActive) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        handleAbortMagic()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [activeShowPlan, handleAbortMagic, magicStage])
 
   useEffect(() => {
     return () => {
@@ -341,6 +464,11 @@ export function useMagicChoreography({
       clearPendingNoteTimer()
       clearCaseAnimTimer()
       setMagicNote(null)
+      const preCaseSnapshot: PreShowSnapshot = {
+        project: projectRef.current,
+        title: projectTitleRef.current,
+        path: projectPathRef.current
+      }
 
       try {
         const res = await bridge.loadCaseTemplate(item.id, effectiveMode)
@@ -359,12 +487,14 @@ export function useMagicChoreography({
 
         if (effectiveMode === 'direct') {
           if (finalProj) {
-            applyShowFinalProject(finalProj, true)
+            applyShowFinalProject(finalProj, true, false)
             setFitSignal((n) => n + 1)
           }
           showToast(`${ex.casesLoadedToast}: ${localizedTitle}`, 3200)
           return
         }
+
+        preShowSnapshotRef.current = preCaseSnapshot
 
         const baseProj = parseProjectSafe(res.baseRoomJson) ?? parseProjectSafe(res.showPlan?.baseRoomJson)
         if (baseProj) {
@@ -386,8 +516,9 @@ export function useMagicChoreography({
         }
 
         if (!plan || !plan.ops || plan.ops.length === 0) {
+          preShowSnapshotRef.current = null
           if (finalProj) {
-            applyShowFinalProject(finalProj, true)
+            applyShowFinalProject(finalProj, true, true, localizedTitle, '')
             setFitSignal((n) => n + 1)
           }
           showToast(summary, 3200)
@@ -441,6 +572,9 @@ export function useMagicChoreography({
       language,
       loadThumbnailsForAssets,
       localSyncSeqRef,
+      projectPathRef,
+      projectRef,
+      projectTitleRef,
       selectSingleClip,
       setFitSignal,
       setProject,
@@ -456,6 +590,11 @@ export function useMagicChoreography({
   const handleAutoEdit = useCallback(async () => {
     if (!window.openEditroom || autoEditBusy) return
     const baseProjSnapshot = projectRef.current
+    preShowSnapshotRef.current = {
+      project: baseProjSnapshot,
+      title: projectTitleRef.current,
+      path: projectPathRef.current
+    }
     setAutoEditBusy(true)
     setStatusToast('')
     clearPendingNoteTimer()
@@ -512,7 +651,9 @@ export function useMagicChoreography({
     ex.magicStatusAnalyzing,
     ex.toastAutoEditDone,
     ex.toastAutoEditEmpty,
+    projectPathRef,
     projectRef,
+    projectTitleRef,
     scheduleMagicNote,
     setStatusToast,
     showToast,

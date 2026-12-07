@@ -118,6 +118,7 @@ export interface MagicShowPlan {
   detail?: string
   baseRoomJson: string
   finalRoomJson: string
+  draftToken?: string
   ops: MagicShowOp[]
   ghostClips: MagicGhostClip[]
   source?: 'magic' | 'auto_edit' | 'draft' | 'mcp'

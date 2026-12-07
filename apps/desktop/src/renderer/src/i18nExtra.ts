@@ -292,6 +292,39 @@ export interface ExtraTranslationDict {
   toastUnsaved: string
   toastNewFolderPlaceholder: string
   toastRenameFolderPlaceholder: string
+
+  // Background Export Queue & Progress Pill (P0-7)
+  exportQueued: string
+  exportRunning: string
+  exportDone: string
+  exportFailed: string
+  exportCancelled: string
+  exportWaitingCount: string
+  exportShowInFolder: string
+  exportClearFinished: string
+  exportCancelJob: string
+  exportEnqueuedToast: string
+  exportQueueTitle: string
+
+  // Unsaved Close Confirm & Crash Recovery (P0-8)
+  unsavedCloseTitle: string
+  unsavedCloseBody: string
+  unsavedSaveAndClose: string
+  unsavedDiscardClose: string
+  unsavedCancel: string
+  toastRecoveredTabs: string
+
+  // Magic CLI & Localized Mentions (P0-6 / P0-9)
+  magicCliClaude: string
+  magicCliCodex: string
+  magicDraftAppliedToast: string
+  magicDraftDiscardedToast: string
+  magicDraftCommitFailed: string
+  magicMentionPlayhead: string
+  magicMentionSelected: string
+  magicMentionVideoTrack: string
+  magicMentionAudioTrack: string
+  magicMentionMarker: string
 }
 
 const EN_EXTRA: ExtraTranslationDict = {
@@ -582,7 +615,34 @@ const EN_EXTRA: ExtraTranslationDict = {
   toastLoadingEngine: 'Loading native engine...',
   toastUnsaved: 'unsaved',
   toastNewFolderPlaceholder: 'New folder name...',
-  toastRenameFolderPlaceholder: 'Rename folder...'
+  toastRenameFolderPlaceholder: 'Rename folder...',
+  exportQueued: 'Queued',
+  exportRunning: 'Exporting',
+  exportDone: 'Exported',
+  exportFailed: 'Failed',
+  exportCancelled: 'Canceled',
+  exportWaitingCount: 'waiting',
+  exportShowInFolder: 'Show in Folder',
+  exportClearFinished: 'Clear Finished',
+  exportCancelJob: 'Cancel',
+  exportEnqueuedToast: 'Export queued in background',
+  exportQueueTitle: 'Background Exports',
+  unsavedCloseTitle: 'Save changes before closing?',
+  unsavedCloseBody: 'This project tab has unsaved changes.',
+  unsavedSaveAndClose: 'Save & Close',
+  unsavedDiscardClose: "Don't Save",
+  unsavedCancel: 'Cancel',
+  toastRecoveredTabs: 'Recovered unsaved session',
+  magicCliClaude: 'Claude Code CLI (No API Key)',
+  magicCliCodex: 'Codex CLI (No API Key)',
+  magicDraftAppliedToast: 'Magic changes applied (Ctrl+Z to undo)',
+  magicDraftDiscardedToast: 'Discarded Magic sandbox draft',
+  magicDraftCommitFailed: 'Draft commit failed or expired',
+  magicMentionPlayhead: 'Playhead',
+  magicMentionSelected: 'Selected',
+  magicMentionVideoTrack: 'Video Track',
+  magicMentionAudioTrack: 'Audio Track',
+  magicMentionMarker: 'Marker'
 }
 
 const ZH_CN_EXTRA: ExtraTranslationDict = {
@@ -873,7 +933,34 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
   toastLoadingEngine: '正在初始化原生引擎...',
   toastUnsaved: '未保存',
   toastNewFolderPlaceholder: '新建文件夹名称...',
-  toastRenameFolderPlaceholder: '重命名文件夹...'
+  toastRenameFolderPlaceholder: '重命名文件夹...',
+  exportQueued: '排队中',
+  exportRunning: '导出中',
+  exportDone: '导出完成',
+  exportFailed: '导出失败',
+  exportCancelled: '已取消',
+  exportWaitingCount: '个排队',
+  exportShowInFolder: '打开所在文件夹',
+  exportClearFinished: '清空已完成',
+  exportCancelJob: '取消',
+  exportEnqueuedToast: '已转入后台队列导出，可继续剪辑',
+  exportQueueTitle: '后台导出队列',
+  unsavedCloseTitle: '关闭前是否保存更改？',
+  unsavedCloseBody: '该标签页有尚未保存的工程修改。',
+  unsavedSaveAndClose: '保存并关闭',
+  unsavedDiscardClose: '不保存',
+  unsavedCancel: '取消',
+  toastRecoveredTabs: '已恢复上次未保存的工程快照',
+  magicCliClaude: 'Claude Code CLI（免 Key 本机订阅）',
+  magicCliCodex: 'Codex CLI（免 Key 本机订阅）',
+  magicDraftAppliedToast: 'Magic 修改已写入时间轴（Ctrl+Z 可一步撤销）',
+  magicDraftDiscardedToast: '已丢弃 Magic 沙箱草稿',
+  magicDraftCommitFailed: '草稿提交失败或已过期',
+  magicMentionPlayhead: '当前播放头',
+  magicMentionSelected: '当前选中',
+  magicMentionVideoTrack: '视频轨',
+  magicMentionAudioTrack: '音频轨',
+  magicMentionMarker: '标记'
 }
 
 const JA_EXTRA: ExtraTranslationDict = {
@@ -1164,7 +1251,34 @@ const JA_EXTRA: ExtraTranslationDict = {
   toastLoadingEngine: 'ネイティブエンジン起動中...',
   toastUnsaved: '未保存',
   toastNewFolderPlaceholder: '新しいフォルダ名...',
-  toastRenameFolderPlaceholder: 'フォルダ名を変更...'
+  toastRenameFolderPlaceholder: 'フォルダ名を変更...',
+  exportQueued: '待機中',
+  exportRunning: '書き出し中',
+  exportDone: '書き出し完了',
+  exportFailed: '失敗',
+  exportCancelled: 'キャンセル',
+  exportWaitingCount: '件待機',
+  exportShowInFolder: 'フォルダで表示',
+  exportClearFinished: '完了済みをクリア',
+  exportCancelJob: 'キャンセル',
+  exportEnqueuedToast: 'バックグラウンド書き出しを開始しました',
+  exportQueueTitle: 'バックグラウンド書き出し',
+  unsavedCloseTitle: '閉じる前に変更を保存しますか？',
+  unsavedCloseBody: 'このタブには未保存の変更があります。',
+  unsavedSaveAndClose: '保存して閉じる',
+  unsavedDiscardClose: '保存しない',
+  unsavedCancel: 'キャンセル',
+  toastRecoveredTabs: '未保存のセッションを復元しました',
+  magicCliClaude: 'Claude Code CLI（キー不要）',
+  magicCliCodex: 'Codex CLI（キー不要）',
+  magicDraftAppliedToast: 'Magic の変更を適用しました（Ctrl+Z で元に戻す）',
+  magicDraftDiscardedToast: 'Magic ドラフトを破棄しました',
+  magicDraftCommitFailed: 'ドラフトの適用に失敗しました',
+  magicMentionPlayhead: '再生ヘッド',
+  magicMentionSelected: '選択中',
+  magicMentionVideoTrack: 'ビデオトラック',
+  magicMentionAudioTrack: 'オーディオトラック',
+  magicMentionMarker: 'マーカー'
 }
 
 const FR_EXTRA: ExtraTranslationDict = {
@@ -1455,7 +1569,34 @@ const FR_EXTRA: ExtraTranslationDict = {
   toastLoadingEngine: 'Initialisation du moteur natif...',
   toastUnsaved: 'non enregistré',
   toastNewFolderPlaceholder: 'Nom du dossier...',
-  toastRenameFolderPlaceholder: 'Renommer le dossier...'
+  toastRenameFolderPlaceholder: 'Renommer le dossier...',
+  exportQueued: 'En attente',
+  exportRunning: 'Exportation',
+  exportDone: 'Exporté',
+  exportFailed: 'Échec',
+  exportCancelled: 'Annulé',
+  exportWaitingCount: 'en attente',
+  exportShowInFolder: 'Afficher dans le dossier',
+  exportClearFinished: 'Effacer terminés',
+  exportCancelJob: 'Annuler',
+  exportEnqueuedToast: 'Export lancé en arrière-plan',
+  exportQueueTitle: 'Exports en arrière-plan',
+  unsavedCloseTitle: 'Enregistrer avant de fermer ?',
+  unsavedCloseBody: 'Cet onglet contient des modifications non enregistrées.',
+  unsavedSaveAndClose: 'Enregistrer et fermer',
+  unsavedDiscardClose: 'Ne pas enregistrer',
+  unsavedCancel: 'Annuler',
+  toastRecoveredTabs: 'Session non enregistrée restaurée',
+  magicCliClaude: 'Claude Code CLI (Sans clé API)',
+  magicCliCodex: 'Codex CLI (Sans clé API)',
+  magicDraftAppliedToast: 'Modifications Magic appliquées (Ctrl+Z pour annuler)',
+  magicDraftDiscardedToast: 'Brouillon Magic ignoré',
+  magicDraftCommitFailed: 'Échec de validation du brouillon',
+  magicMentionPlayhead: 'Tête de lecture',
+  magicMentionSelected: 'Sélectionné',
+  magicMentionVideoTrack: 'Piste vidéo',
+  magicMentionAudioTrack: 'Piste audio',
+  magicMentionMarker: 'Marqueur'
 }
 
 const DE_EXTRA: ExtraTranslationDict = {
@@ -1746,7 +1887,34 @@ const DE_EXTRA: ExtraTranslationDict = {
   toastLoadingEngine: 'Native Engine wird geladen...',
   toastUnsaved: 'ungespeichert',
   toastNewFolderPlaceholder: 'Neuer Ordnername...',
-  toastRenameFolderPlaceholder: 'Ordner umbenennen...'
+  toastRenameFolderPlaceholder: 'Ordner umbenennen...',
+  exportQueued: 'Warteschlange',
+  exportRunning: 'Exportiert',
+  exportDone: 'Exportiert',
+  exportFailed: 'Fehlgeschlagen',
+  exportCancelled: 'Abgebrochen',
+  exportWaitingCount: 'wartend',
+  exportShowInFolder: 'Im Ordner zeigen',
+  exportClearFinished: 'Fertige leeren',
+  exportCancelJob: 'Abbrechen',
+  exportEnqueuedToast: 'Export im Hintergrund gestartet',
+  exportQueueTitle: 'Hintergrund-Exporte',
+  unsavedCloseTitle: 'Änderungen vor dem Schließen speichern?',
+  unsavedCloseBody: 'Dieser Tab enthält ungespeicherte Änderungen.',
+  unsavedSaveAndClose: 'Speichern & Schließen',
+  unsavedDiscardClose: 'Nicht speichern',
+  unsavedCancel: 'Abbrechen',
+  toastRecoveredTabs: 'Ungespeicherte Sitzung wiederhergestellt',
+  magicCliClaude: 'Claude Code CLI (Kein API-Key)',
+  magicCliCodex: 'Codex CLI (Kein API-Key)',
+  magicDraftAppliedToast: 'Magic-Änderungen angewendet (Strg+Z rückgängig)',
+  magicDraftDiscardedToast: 'Magic-Entwurf verworfen',
+  magicDraftCommitFailed: 'Entwurf konnte nicht angewendet werden',
+  magicMentionPlayhead: 'Abspielkopf',
+  magicMentionSelected: 'Ausgewählt',
+  magicMentionVideoTrack: 'Videospur',
+  magicMentionAudioTrack: 'Audiospur',
+  magicMentionMarker: 'Marker'
 }
 
 const KO_EXTRA: ExtraTranslationDict = {
@@ -2037,7 +2205,34 @@ const KO_EXTRA: ExtraTranslationDict = {
   toastLoadingEngine: '네이티브 엔진 초기화 중...',
   toastUnsaved: '저장 안 됨',
   toastNewFolderPlaceholder: '새 폴더 이름...',
-  toastRenameFolderPlaceholder: '폴더 이름 변경...'
+  toastRenameFolderPlaceholder: '폴더 이름 변경...',
+  exportQueued: '대기 중',
+  exportRunning: '내보내는 중',
+  exportDone: '내보내기 완료',
+  exportFailed: '실패',
+  exportCancelled: '취소됨',
+  exportWaitingCount: '개 대기',
+  exportShowInFolder: '폴더에서 보기',
+  exportClearFinished: '완료 항목 지우기',
+  exportCancelJob: '취소',
+  exportEnqueuedToast: '백그라운드 내보내기가 시작되었습니다',
+  exportQueueTitle: '백그라운드 내보내기',
+  unsavedCloseTitle: '닫기 전에 변경 사항을 저장할까요?',
+  unsavedCloseBody: '이 탭에 저장되지 않은 변경 사항이 있습니다.',
+  unsavedSaveAndClose: '저장 후 닫기',
+  unsavedDiscardClose: '저장 안 함',
+  unsavedCancel: '취소',
+  toastRecoveredTabs: '저장되지 않은 세션을 복구했습니다',
+  magicCliClaude: 'Claude Code CLI (API 키 불필요)',
+  magicCliCodex: 'Codex CLI (API 키 불필요)',
+  magicDraftAppliedToast: 'Magic 변경이 적용되었습니다 (Ctrl+Z로 실행 취소)',
+  magicDraftDiscardedToast: 'Magic 초안을 삭제했습니다',
+  magicDraftCommitFailed: '초안 적용에 실패했습니다',
+  magicMentionPlayhead: '재생 헤드',
+  magicMentionSelected: '선택됨',
+  magicMentionVideoTrack: '비디오 트랙',
+  magicMentionAudioTrack: '오디오 트랙',
+  magicMentionMarker: '마커'
 }
 
 const EXTRA_DICT: Record<AppLanguage, ExtraTranslationDict> = {

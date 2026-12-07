@@ -469,12 +469,11 @@ RGB3 apply_levels(const RGB3& rgb, const LevelsAdjust& lv) {
     if (!lv.on) return rgb;
     const double lo = std::clamp(lv.black, 0.0, 254.0) / 255.0;
     const double hi = std::max(lo + 1.0 / 255.0, std::clamp(lv.white, 1.0, 255.0) / 255.0);
-    // Midtones < 0.5 brightens midtones (power < 1), > 0.5 darkens (power > 1), 0.5 => power = 1.
-    const double mid = std::clamp(lv.midtones, 0.05, 0.95);
-    const double power = std::log(0.5) / std::log(mid);
+    // Aligns 1:1 with Editroom ClipEffects.swift: power = 1 / gamma (>1 brightens midtones, <1 darkens).
+    const double power = 1.0 / lv.gamma();
     auto adj = [lo, hi, power](double v) {
         const double x = clamp01((v - lo) / (hi - lo));
-        return std::pow(x, 1.0 / std::max(0.1, power));
+        return std::pow(x, power);
     };
     return {adj(rgb[0]), adj(rgb[1]), adj(rgb[2])};
 }
@@ -652,8 +651,7 @@ std::vector<uint8_t> bake_combined_lut32_rgba8(
 ) {
     const bool has_src = (source_space != SourceColorSpace::Standard);
     const bool has_hs = hue_sat.has_value() && hue_sat->on && !hue_sat->shifts.empty();
-    const bool has_lv = levels.has_value() && levels->on &&
-        (levels->black > 0.01 || levels->white < 254.99 || std::abs(levels->midtones - 0.5) > 1e-4);
+    const bool has_lv = levels.has_value() && levels->on && !levels->is_neutral();
     if (!has_src && !has_hs && !has_lv) return bake_grade_lut32_rgba8(grade);
 
     constexpr int N = 32;
