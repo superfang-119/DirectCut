@@ -9,6 +9,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -783,6 +784,65 @@ size_t DecoderPool::active_stream_count() const {
     return entries_.size();
 }
 
+size_t DecoderPool::peak_decoder_count() const {
+    return peak_streams_.load(std::memory_order_acquire);
+}
+
+void DecoderPool::reset_peak_decoder_count() {
+    std::lock_guard<std::mutex> lk(mu_);
+    peak_streams_.store(entries_.size(), std::memory_order_release);
+}
+
+size_t DecoderPool::evict_outside_active_window(
+    const Project& project,
+    double time_sec,
+    double window_margin_sec
+) {
+    const double margin = std::max(0.1, window_margin_sec);
+    std::unordered_set<std::string> hidden_tracks;
+    for (const auto& tr : project.video_tracks) {
+        if (tr.hidden) hidden_tracks.insert(tr.id);
+    }
+
+    std::unordered_set<std::string> active_paths;
+    active_paths.reserve(16);
+
+    for (const auto& c : project.clips) {
+        if (c.kind != ClipKind::Video && c.kind != ClipKind::Image) continue;
+        if (!c.asset_id.has_value()) continue;
+        if (hidden_tracks.count(c.track_id) > 0) continue;
+        const double extra_trans = c.transition_in.has_value() ? std::max(0.0, c.transition_in->duration) : 0.0;
+        const double win_lo = c.start - margin - extra_trans;
+        const double win_hi = c.end() + margin + extra_trans;
+        if (time_sec >= win_lo && time_sec <= win_hi) {
+            if (const MediaAsset* a = project.find_asset(*c.asset_id)) {
+                active_paths.insert(a->playable_path.value_or(a->path));
+            }
+        }
+    }
+
+    std::vector<std::shared_ptr<StreamSlot>> doomed;
+    size_t evicted = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ) {
+            if (active_paths.count((*it)->file_path) == 0) {
+                std::unique_lock<std::mutex> slk((*it)->stream_mu, std::try_to_lock);
+                if (slk.owns_lock()) {
+                    auto holder = *it;
+                    slk.unlock();
+                    doomed.push_back(std::move(holder));
+                    it = entries_.erase(it);
+                    ++evicted;
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+    return evicted;
+}
+
 bool DecoderPool::decode_frame_shared(
     const std::string& file_path,
     double target_sec,
@@ -816,10 +876,14 @@ bool DecoderPool::decode_frame_shared(
             }
             slot = std::make_shared<StreamSlot>();
             slot->key = key;
+            slot->file_path = file_path;
             slot->last_used = tick_;
             slot->last_access_tp = now_tp;
             slot->stream = std::make_unique<VideoDecoderStream>();
             entries_.push_back(slot);
+            const size_t cur_n = entries_.size();
+            size_t prev_peak = peak_streams_.load(std::memory_order_relaxed);
+            while (cur_n > prev_peak && !peak_streams_.compare_exchange_weak(prev_peak, cur_n, std::memory_order_acq_rel)) {}
         }
     }
 

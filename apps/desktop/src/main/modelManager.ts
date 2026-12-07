@@ -605,7 +605,7 @@ export class DesktopModelManager {
       const resp = await fetch(url, {
         signal: ac.signal,
         redirect: 'follow',
-        headers: { 'User-Agent': 'OpenEditroom/1.6.0' }
+        headers: { 'User-Agent': 'OpenEditroom/1.7.0' }
       })
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`)

@@ -17,6 +17,23 @@ struct GpuAdapterSummary {
     std::string error;
 };
 
+/// Result of probing OS/driver external shared GPU texture handle support.
+struct SharedTextureCapability {
+    bool supported = false;
+    std::string backend;
+    std::string handle_kind;
+    std::string device_name;
+    std::string reason;
+};
+
+/// Telemetry for the persistent dual-slot GPU readback staging ring.
+struct StagingRingStats {
+    uint64_t allocations = 0;
+    uint64_t reuses = 0;
+    uint64_t slot_bytes = 0;
+    uint32_t ring_slots = 2;
+};
+
 /// Single visual layer fed into the cross-platform WGSL multi-track compositor.
 struct CompositeLayer {
     bool is_solid = false;
@@ -61,6 +78,12 @@ public:
     bool is_separable_shadow_ready() const;
     const GpuAdapterSummary& summary() const;
 
+    /// Telemetry for the persistent dual-slot GPU staging readback ring (allocations vs zero-alloc reuses).
+    StagingRingStats staging_ring_stats() const;
+
+    /// Probes active WebGPU adapter/OS external shared texture capability (DXGI/Vulkan Win32/IOSurface/dma-buf).
+    SharedTextureCapability probe_shared_texture_support() const;
+
     /// Releases transient 4K ping-pong, source texture pools, and readback buffers after heavy export jobs.
     void purge_transient_pools();
 
@@ -70,6 +93,17 @@ public:
         uint32_t width,
         uint32_t height,
         const ColorGrade& grade
+    );
+
+    /// Zero-intermediate-allocation direct compositing into caller-supplied RGBA8 memory
+    /// (such as a SharedFrameRing slot or reusable staging buffer) via persistent dual-slot GPU staging buffers.
+    bool compose_frame_into(
+        const std::vector<CompositeLayer>& layers,
+        uint32_t out_width,
+        uint32_t out_height,
+        uint8_t* dst_rgba,
+        size_t dst_bytes,
+        bool linear_hdr_16f = false
     );
 
     /// Composites ordered bottom-to-top layers into an RGBA8 canvas using composite_layer.wgsl

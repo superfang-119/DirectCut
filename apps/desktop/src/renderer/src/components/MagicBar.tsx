@@ -839,9 +839,15 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           <SparkIcon />
           <span>{ex.magicTitle}</span>
           <span className="magic-kbd mono">Ctrl+K</span>
-          <div className="magic-tier-switcher" role="group" aria-label={zh ? 'Magic 引擎模式' : 'Magic engine mode'}>
+          <div
+            className="magic-tier-switcher"
+            data-testid="magic-engine-mode"
+            role="group"
+            aria-label={zh ? 'Magic 引擎模式' : 'Magic engine mode'}
+          >
             <button
               type="button"
+              data-testid="magic-engine-local"
               className={`magic-tier-btn ${activeTier === 'local' ? 'active' : ''}`}
               onClick={() => void handleSelectEngineTier('local')}
               title={zh ? '纯本地 0ms 确定性规划与 DAG 编排' : 'Zero-latency local Fast-Path & DAG planner'}
@@ -851,6 +857,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             </button>
             <button
               type="button"
+              data-testid="magic-engine-cli"
               className={`magic-tier-btn ${activeTier === 'cli' ? 'active' : ''}`}
               onClick={() => void handleSelectEngineTier('cli')}
               title={
@@ -868,6 +875,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             </button>
             <button
               type="button"
+              data-testid="magic-engine-api"
               className={`magic-tier-btn ${activeTier === 'api' ? 'active' : ''}`}
               onClick={() => void handleSelectEngineTier('api')}
               title={zh ? '本地 Ollama / LM Studio 或 OpenAI 兼容 API' : 'Local Ollama / LM Studio or OpenAI-compatible API'}
@@ -878,11 +886,17 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           </div>
         </div>
         <div className="magic-bar-actions">
-          <div className="magic-effort-chip" role="group" aria-label={zh ? '规划思考深度' : 'Planning effort'}>
+          <div
+            className="magic-effort-chip"
+            data-testid="magic-effort-chip"
+            role="group"
+            aria-label={zh ? '规划思考深度' : 'Planning effort'}
+          >
             {(['low', 'medium', 'high'] as const).map((lvl) => (
               <button
                 key={lvl}
                 type="button"
+                data-testid={`magic-effort-${lvl}`}
                 className={`magic-effort-btn mono ${effort === lvl ? 'active' : ''}`}
                 onClick={() => handleSelectEffort(lvl)}
                 title={
@@ -948,6 +962,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             </div>
             <textarea
               ref={inputRef}
+              data-testid="magic-bar-input"
               className="magic-input magic-textarea magic-textarea-overlay"
               rows={2}
               value={prompt}

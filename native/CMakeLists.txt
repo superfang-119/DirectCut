@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenEditroomNative VERSION 1.1.0 LANGUAGES C CXX)
+project(OpenEditroomNative VERSION 1.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
@@ -50,24 +51,32 @@ else()
     )
 endif()
 
-# 4. FFmpeg 9.1 LGPL Shared SDK (GNU LGPL 2.1+)
+# 4. FFmpeg 9.1 LGPL Shared SDK (GNU LGPL 2.1+) — prefers third_party/ffmpeg, falls back to pkg-config on macOS/Linux CI.
 set(FFMPEG_ROOT "${OPENEDITROOM_THIRD_PARTY}/ffmpeg")
-if(NOT EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
-    message(FATAL_ERROR "Missing third_party/ffmpeg. Run: pwsh -File scripts/fetch-deps.ps1")
-endif()
 add_library(ffmpeg_libs INTERFACE)
-target_include_directories(ffmpeg_libs INTERFACE "${FFMPEG_ROOT}/include")
-if(WIN32)
-    target_link_libraries(ffmpeg_libs INTERFACE
-        "${FFMPEG_ROOT}/lib/avformat.lib"
-        "${FFMPEG_ROOT}/lib/avcodec.lib"
-        "${FFMPEG_ROOT}/lib/avutil.lib"
-        "${FFMPEG_ROOT}/lib/swscale.lib"
-        "${FFMPEG_ROOT}/lib/swresample.lib"
-    )
-    file(GLOB FFMPEG_RUNTIME_DLLS "${FFMPEG_ROOT}/bin/*.dll")
+if(EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
+    target_include_directories(ffmpeg_libs INTERFACE "${FFMPEG_ROOT}/include")
+    if(WIN32)
+        target_link_libraries(ffmpeg_libs INTERFACE
+            "${FFMPEG_ROOT}/lib/avformat.lib"
+            "${FFMPEG_ROOT}/lib/avcodec.lib"
+            "${FFMPEG_ROOT}/lib/avutil.lib"
+            "${FFMPEG_ROOT}/lib/swscale.lib"
+            "${FFMPEG_ROOT}/lib/swresample.lib"
+        )
+        file(GLOB FFMPEG_RUNTIME_DLLS "${FFMPEG_ROOT}/bin/*.dll")
+    else()
+        target_link_directories(ffmpeg_libs INTERFACE "${FFMPEG_ROOT}/lib")
+        target_link_libraries(ffmpeg_libs INTERFACE avformat avcodec avutil swscale swresample)
+    endif()
+elseif(NOT WIN32)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavutil libswscale libswresample)
+    target_include_directories(ffmpeg_libs INTERFACE ${FFMPEG_INCLUDE_DIRS})
+    target_link_directories(ffmpeg_libs INTERFACE ${FFMPEG_LIBRARY_DIRS})
+    target_link_libraries(ffmpeg_libs INTERFACE ${FFMPEG_LIBRARIES})
 else()
-    target_link_libraries(ffmpeg_libs INTERFACE avformat avcodec avutil swscale swresample)
+    message(FATAL_ERROR "Missing third_party/ffmpeg. Run: pwsh -File scripts/fetch-deps.ps1")
 endif()
 
 add_subdirectory(core)

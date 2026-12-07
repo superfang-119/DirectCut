@@ -2582,6 +2582,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   return (
     <div
       ref={wrapRef}
+      data-testid="timeline-canvas-wrap"
       className="timeline-canvas-wrap"
       style={{ cursor: cursorStyle, minHeight: contentMinHeight }}
       onMouseDown={(e) => {
@@ -2603,7 +2604,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      <canvas ref={staticCanvasRef} />
+      <canvas ref={staticCanvasRef} data-testid="timeline-canvas" />
       <canvas ref={dynamicCanvasRef} style={{ pointerEvents: 'none' }} />
 
       {/* Marker quick edit & jump popover */}

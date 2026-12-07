@@ -37,6 +37,19 @@ export interface NativeRenderedFrame {
   height: number
   rgba: Buffer
   preloadHit?: boolean
+  transportMode?: string
+  composeMs?: number
+}
+
+export interface NativePreviewTransportStats {
+  transportMode: string
+  stagingRingReuses?: number
+  stagingRingAllocs?: number
+  sharedRingAvailable?: boolean
+  sharedTextureSupport?: boolean
+  useHdr16fPreview?: boolean
+  lastComposeMs?: number
+  [extra: string]: unknown
 }
 
 export interface NativeOnnxRuntimeStatus {
@@ -165,6 +178,8 @@ interface CoreAddonModule {
   renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
   renderFrameAsync?: (timeSec: number, width: number, height: number) => Promise<NativeRenderedFrame>
   renderFrameRawRgbaAsync?: (timeSec: number, width: number, height: number) => Promise<NativeRenderedFrame>
+  getPreviewTransportStats?: () => NativePreviewTransportStats
+  setHdr16fPreview?: (enabled: boolean) => boolean
   warmAssetCacheAsync?: (filePath: string) => Promise<boolean>
   getOnnxRuntimeStatus?: () => NativeOnnxRuntimeStatus
   setOnnxRuntimeDll?: (dllPath: string) => NativeOnnxRuntimeStatus | boolean
@@ -304,7 +319,7 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: 'None',
       gpuError: err instanceof Error ? err.message : String(err),
       audioAvailable: false,
-      version: '1.6.0'
+      version: '1.7.0'
     }
     return null
   }
@@ -322,7 +337,7 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '1.6.0'
+      version: '1.7.0'
     }
   )
 }

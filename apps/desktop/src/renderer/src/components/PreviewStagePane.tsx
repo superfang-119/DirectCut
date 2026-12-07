@@ -136,8 +136,10 @@ interface PreviewStagePaneProps {
   isTimelineEmpty: boolean
   sourcePreviewBadge: SourcePreviewBadge | null
   shuttleRate: number
-  renderBackend?: 'webgl2' | '2d'
+  renderBackend?: 'webgl2-pbo' | 'webgl2' | '2d'
   preloadHit?: boolean
+  transportMode?: string
+  composeMs?: number | null
   viewerStageRef: React.RefObject<HTMLDivElement | null>
   previewCanvasRef: React.RefObject<HTMLCanvasElement | null>
   tcDomRef: React.RefObject<HTMLSpanElement | null>
@@ -180,6 +182,8 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
   shuttleRate,
   renderBackend = '2d',
   preloadHit = false,
+  transportMode,
+  composeMs = null,
   viewerStageRef,
   previewCanvasRef,
   tcDomRef,
@@ -292,6 +296,7 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
         >
           <canvas
             ref={previewCanvasRef}
+            data-testid="preview-canvas"
             width={renderWidth}
             height={renderHeight}
             className="viewer-frame"
@@ -394,6 +399,7 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
           </button>
           <button
             type="button"
+            data-testid="play-pause-btn"
             className="play-btn"
             onClick={onTogglePlayback}
             title={`${ex.scPlayPause} (Space)`}
@@ -439,14 +445,24 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
             </span>
           </div>
           <span
-            className={`tool-btn mono transport-res-badge ${renderBackend === 'webgl2' ? 'active' : ''}`}
+            data-testid="preview-transport-badge"
+            data-render-backend={renderBackend}
+            data-transport-mode={transportMode || ''}
+            className={`tool-btn mono transport-res-badge ${renderBackend !== '2d' ? 'active' : ''}`}
             title={
-              renderBackend === 'webgl2'
-                ? `${renderWidth}×${renderHeight} · WebGL2 GPU direct texture upload${preloadHit ? ' · Dual-Preload Cut Hit' : ''}`
-                : `${renderWidth}×${renderHeight} · Canvas 2D fallback${preloadHit ? ' · Dual-Preload Cut Hit' : ''}`
+              `${renderWidth}×${renderHeight} · ${
+                renderBackend === 'webgl2-pbo'
+                  ? 'WebGL2 Dual-PBO async DMA upload'
+                  : renderBackend === 'webgl2'
+                    ? 'WebGL2 GPU direct texture upload'
+                    : 'Canvas 2D fallback'
+              }${transportMode ? ` · ${transportMode}` : ''}${
+                typeof composeMs === 'number' ? ` · ${composeMs.toFixed(1)}ms` : ''
+              }${preloadHit ? ' · Dual-Preload Cut Hit' : ''}`
             }
           >
-            {renderBackend === 'webgl2' ? 'WebGL2' : '2D'}
+            {renderBackend === 'webgl2-pbo' ? 'WebGL2-PBO' : renderBackend === 'webgl2' ? 'WebGL2' : '2D'}
+            {typeof composeMs === 'number' && composeMs >= 0 ? ` · ${composeMs.toFixed(1)}ms` : ''}
             {preloadHit ? ' · ⚡' : ''} · {projectWidth}×{projectHeight}
           </span>
         </div>

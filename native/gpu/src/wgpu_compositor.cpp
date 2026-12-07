@@ -1,8 +1,10 @@
 #include "openeditroom/color_grade.hpp"
 #include "openeditroom/gpu_compositor.hpp"
 #include "openeditroom/room_io.hpp"
+#include "openeditroom/shared_frame_ring.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -293,8 +295,14 @@ struct WgpuCompositor::Impl {
     WGPUTextureView fsr_layer_mid_view = nullptr;
     WGPUTextureView fsr_layer_out_view = nullptr;
 
-    uint64_t rb_size = 0;
-    WGPUBuffer rb_buf = nullptr;
+    struct StagingSlot {
+        WGPUBuffer buf = nullptr;
+        uint64_t size = 0;
+    };
+    std::array<StagingSlot, 2> staging_ring{};
+    size_t staging_cursor = 0;
+    uint64_t staging_allocations = 0;
+    uint64_t staging_reuses = 0;
 
     std::vector<LutCacheEntry> lut_cache;
     std::vector<LutCacheEntry> lut64_hdr16f_cache;
@@ -332,7 +340,10 @@ struct WgpuCompositor::Impl {
         if (fsr_ubuf) { wgpuBufferRelease(fsr_ubuf); fsr_ubuf = nullptr; }
         if (layer_ubuf) { wgpuBufferRelease(layer_ubuf); layer_ubuf = nullptr; layer_ubuf_slots = 0; }
         uniform_staging.clear();
-        if (rb_buf) { wgpuBufferRelease(rb_buf); rb_buf = nullptr; rb_size = 0; }
+        for (auto& sl : staging_ring) {
+            if (sl.buf) { wgpuBufferRelease(sl.buf); sl.buf = nullptr; sl.size = 0; }
+        }
+        staging_cursor = 0;
         if (pp16_view_b) { wgpuTextureViewRelease(pp16_view_b); pp16_view_b = nullptr; }
         if (pp16_view_a) { wgpuTextureViewRelease(pp16_view_a); pp16_view_a = nullptr; }
         if (pp16_tex_b)  { wgpuTextureRelease(pp16_tex_b); pp16_tex_b = nullptr; }
@@ -613,14 +624,28 @@ struct WgpuCompositor::Impl {
     }
 
     WGPUBuffer ensure_readback_buffer(uint64_t required_size) {
-        if (rb_buf && rb_size >= required_size) return rb_buf;
-        if (rb_buf) { wgpuBufferRelease(rb_buf); rb_buf = nullptr; rb_size = 0; }
+        auto& slot = staging_ring[staging_cursor];
+        staging_cursor = (staging_cursor + 1u) % staging_ring.size();
+        if (slot.buf && slot.size >= required_size) {
+            ++staging_reuses;
+            return slot.buf;
+        }
+        if (slot.buf) {
+            wgpuBufferRelease(slot.buf);
+            slot.buf = nullptr;
+            slot.size = 0;
+        }
         WGPUBufferDescriptor rb_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
         rb_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
         rb_desc.size = required_size;
-        rb_buf = wgpuDeviceCreateBuffer(device, &rb_desc);
-        rb_size = required_size;
-        return rb_buf;
+        slot.buf = wgpuDeviceCreateBuffer(device, &rb_desc);
+        if (slot.buf) {
+            slot.size = required_size;
+            ++staging_allocations;
+        } else {
+            slot.size = 0;
+        }
+        return slot.buf;
     }
 
     WGPUTextureView get_or_bake_lut32_view(
@@ -670,7 +695,19 @@ struct WgpuCompositor::Impl {
         return lut_view;
     }
 
-    std::vector<uint8_t> map_readback_rgba8(WGPUBuffer readback_buf, uint32_t width, uint32_t height, uint32_t padded_bpr) {
+    bool map_readback_rgba8_into(
+        WGPUBuffer readback_buf,
+        uint32_t width,
+        uint32_t height,
+        uint32_t padded_bpr,
+        uint8_t* dst,
+        size_t dst_bytes
+    ) {
+        if (!readback_buf) return false;
+        const size_t row_bytes = static_cast<size_t>(width) * 4;
+        const size_t byte_count = row_bytes * height;
+        if (!dst || dst_bytes < byte_count) return false;
+
         const uint64_t readback_size = static_cast<uint64_t>(padded_bpr) * height;
         struct MapState {
             bool done = false;
@@ -692,23 +729,31 @@ struct WgpuCompositor::Impl {
         }
 
         if (map_state.status != WGPUMapAsyncStatus_Success) {
-            throw std::runtime_error("GPU readback buffer mapping failed");
+            return false;
         }
 
-        const size_t row_bytes = static_cast<size_t>(width) * 4;
-        const size_t byte_count = row_bytes * height;
         const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(readback_buf, 0, readback_size));
-        std::vector<uint8_t> out;
+        if (!mapped) {
+            wgpuBufferUnmap(readback_buf);
+            return false;
+        }
         if (padded_bpr == row_bytes) {
-            out.assign(mapped, mapped + byte_count);
+            std::memcpy(dst, mapped, byte_count);
         } else {
-            out.reserve(byte_count);
             for (uint32_t y = 0; y < height; ++y) {
                 const uint8_t* row = mapped + static_cast<size_t>(y) * padded_bpr;
-                out.insert(out.end(), row, row + row_bytes);
+                std::memcpy(dst + static_cast<size_t>(y) * row_bytes, row, row_bytes);
             }
         }
         wgpuBufferUnmap(readback_buf);
+        return true;
+    }
+
+    std::vector<uint8_t> map_readback_rgba8(WGPUBuffer readback_buf, uint32_t width, uint32_t height, uint32_t padded_bpr) {
+        std::vector<uint8_t> out(static_cast<size_t>(width) * height * 4);
+        if (!map_readback_rgba8_into(readback_buf, width, height, padded_bpr, out.data(), out.size())) {
+            out.clear();
+        }
         return out;
     }
 
@@ -716,6 +761,7 @@ struct WgpuCompositor::Impl {
         const uint32_t padded_bpr = align_up(width * 4, 256);
         const uint64_t readback_size = static_cast<uint64_t>(padded_bpr) * height;
         WGPUBuffer readback_buf = ensure_readback_buffer(readback_size);
+        if (!readback_buf) return {};
 
         WGPUCommandEncoderDescriptor enc_desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &enc_desc);
@@ -756,6 +802,21 @@ bool WgpuCompositor::is_separable_shadow_ready() const {
 
 const GpuAdapterSummary& WgpuCompositor::summary() const {
     return impl_->summary;
+}
+
+StagingRingStats WgpuCompositor::staging_ring_stats() const {
+    StagingRingStats st;
+    if (!impl_) return st;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    st.allocations = impl_->staging_allocations;
+    st.reuses = impl_->staging_reuses;
+    st.slot_bytes = std::max(impl_->staging_ring[0].size, impl_->staging_ring[1].size);
+    st.ring_slots = static_cast<uint32_t>(impl_->staging_ring.size());
+    return st;
+}
+
+SharedTextureCapability WgpuCompositor::probe_shared_texture_support() const {
+    return probe_gpu_shared_texture_support(impl_ ? impl_->summary : GpuAdapterSummary{});
 }
 
 GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
@@ -988,7 +1049,10 @@ void WgpuCompositor::purge_transient_pools() {
     if (impl_->sh_tex_b)  { wgpuTextureRelease(impl_->sh_tex_b); impl_->sh_tex_b = nullptr; }
     if (impl_->sh_tex_a)  { wgpuTextureRelease(impl_->sh_tex_a); impl_->sh_tex_a = nullptr; }
     impl_->sh_w = 0; impl_->sh_h = 0;
-    if (impl_->rb_buf) { wgpuBufferRelease(impl_->rb_buf); impl_->rb_buf = nullptr; impl_->rb_size = 0; }
+    for (auto& sl : impl_->staging_ring) {
+        if (sl.buf) { wgpuBufferRelease(sl.buf); sl.buf = nullptr; sl.size = 0; }
+    }
+    impl_->staging_cursor = 0;
     if (impl_->pp16_view_b) { wgpuTextureViewRelease(impl_->pp16_view_b); impl_->pp16_view_b = nullptr; }
     if (impl_->pp16_view_a) { wgpuTextureViewRelease(impl_->pp16_view_a); impl_->pp16_view_a = nullptr; }
     if (impl_->pp16_tex_b)  { wgpuTextureRelease(impl_->pp16_tex_b); impl_->pp16_tex_b = nullptr; }
@@ -1001,17 +1065,20 @@ void WgpuCompositor::purge_transient_pools() {
     impl_->pp_w = 0; impl_->pp_h = 0;
 }
 
-std::vector<uint8_t> WgpuCompositor::compose_frame(
+bool WgpuCompositor::compose_frame_into(
     const std::vector<CompositeLayer>& layers,
     uint32_t out_width,
     uint32_t out_height,
+    uint8_t* dst_rgba,
+    size_t dst_bytes,
     bool linear_hdr_16f
 ) {
     const size_t byte_count = static_cast<size_t>(out_width) * out_height * 4;
+    if (!dst_rgba || byte_count == 0 || dst_bytes < byte_count) return false;
     if (layers.empty()) {
-        std::vector<uint8_t> black(byte_count, 0);
-        for (size_t i = 3; i < byte_count; i += 4) black[i] = 255;
-        return black;
+        std::memset(dst_rgba, 0, byte_count);
+        for (size_t i = 3; i < byte_count; i += 4) dst_rgba[i] = 255;
+        return true;
     }
 
     auto has_clip_drop_shadow = [](const CompositeLayer& l) -> bool {
@@ -1045,7 +1112,8 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
 
     // Software fallback path when running on headless CI without a GPU adapter.
     if (!is_ready()) {
-        std::vector<uint8_t> canvas(byte_count, 0);
+        uint8_t* canvas = dst_rgba;
+        std::memset(canvas, 0, byte_count);
         for (size_t i = 3; i < byte_count; i += 4) canvas[i] = 255;
         for (size_t idx = start_idx; idx < layers.size(); ++idx) {
             const auto& l = layers[idx];
@@ -1214,7 +1282,7 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
                 }
             }
         }
-        return canvas;
+        return true;
     }
 
     // Collect visible layers after occlusion culling so we can batch-upload uniforms in a single write.
@@ -1231,9 +1299,9 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
         }
     }
     if (draw_indices.empty()) {
-        std::vector<uint8_t> black(byte_count, 0);
-        for (size_t i = 3; i < byte_count; i += 4) black[i] = 255;
-        return black;
+        std::memset(dst_rgba, 0, byte_count);
+        for (size_t i = 3; i < byte_count; i += 4) dst_rgba[i] = 255;
+        return true;
     }
 
     const bool use_hdr16f = is_hdr16f_ready() && (linear_hdr_16f || has_non_std_source);
@@ -1617,6 +1685,14 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     const uint32_t padded_bpr = align_up(out_width * 4, 256);
     const uint64_t readback_size = static_cast<uint64_t>(padded_bpr) * out_height;
     WGPUBuffer readback_buf = impl_->ensure_readback_buffer(readback_size);
+    if (!readback_buf) {
+        wgpuCommandEncoderRelease(enc);
+        for (auto bg : temp_bgs) wgpuBindGroupRelease(bg);
+        for (auto bf : temp_bufs) wgpuBufferRelease(bf);
+        for (auto tv : temp_views) wgpuTextureViewRelease(tv);
+        for (auto tx : temp_texs) wgpuTextureRelease(tx);
+        return false;
+    }
 
     WGPUTexelCopyTextureInfo copy_src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     copy_src.texture = final_rgba8_tex;
@@ -1633,12 +1709,26 @@ std::vector<uint8_t> WgpuCompositor::compose_frame(
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
 
-    auto out = impl_->map_readback_rgba8(readback_buf, out_width, out_height, padded_bpr);
+    const bool ok = impl_->map_readback_rgba8_into(readback_buf, out_width, out_height, padded_bpr, dst_rgba, dst_bytes);
 
     for (auto bg : temp_bgs) wgpuBindGroupRelease(bg);
     for (auto bf : temp_bufs) wgpuBufferRelease(bf);
     for (auto tv : temp_views) wgpuTextureViewRelease(tv);
     for (auto tx : temp_texs) wgpuTextureRelease(tx);
+    return ok;
+}
+
+std::vector<uint8_t> WgpuCompositor::compose_frame(
+    const std::vector<CompositeLayer>& layers,
+    uint32_t out_width,
+    uint32_t out_height,
+    bool linear_hdr_16f
+) {
+    const size_t byte_count = static_cast<size_t>(out_width) * out_height * 4;
+    std::vector<uint8_t> out(byte_count, 0);
+    if (!compose_frame_into(layers, out_width, out_height, out.data(), out.size(), linear_hdr_16f)) {
+        out.clear();
+    }
     return out;
 }
 

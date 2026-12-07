@@ -1,4 +1,4 @@
-# 总结文档索引（`v1.6.0`）
+# 总结文档索引（`v1.7.0`）
 
 ## 已完成
 - [01-Phase0骨架搭建与WGSL首测复盘.md](01-Phase0骨架搭建与WGSL首测复盘.md) — Phase 0 真机编译、WGSL 像素真值测试与 Electron 构建复盘
@@ -15,6 +15,7 @@
 - [12-v1.4.0深水画质专业交互与商业分发版升级总结.md](12-v1.4.0深水画质专业交互与商业分发版升级总结.md) — **`v1.4.0` 深水画质、专业交互与商业分发收官总结**：16F 线性 HDR + 64³ LUT + 1/4 可分离真高斯阴影 + 逐图层 FSR1 + Mask 腐蚀 + `ScrubCache` v2 流式 LRU + 32 槽分轨 LED + 跨平台品牌图标/自动更新/`release.yml` + 返修 10 项真 Bug，达成 **93 文件 `0 ❌` & 原版 44 MCP `100%`**
 - [13-v1.5.0Magic深度规划时间轴细节与模型管理器升级总结.md](13-v1.5.0Magic深度规划时间轴细节与模型管理器升级总结.md) — **`v1.5.0` 三大深度专题收官总结**：Magic 口播防腰斩 / `LocalRecipe` / `keepOnly` & `takeOut` / Beat-Sync / 程序化 SFX / `reorder()` / Kahn DAG 屏障 / 三端 `EffortChip` & 401 登录续跑 + 32³ LUT Filmstrip / 逐帧标尺 / 转场余量条 / 跨轨 Carried / 30 步避障 / 1.2s Undo 合并 / RCU 预备缓冲槽 + 应用内 7 模型管理器与 `#66 model_manager`（两轮审查闭环返修 12 项真 Bug）
 - [14-v1.6.0真ONNX推理WebGL2直出双向磁盘同步与Choreographer升级总结.md](14-v1.6.0真ONNX推理WebGL2直出双向磁盘同步与Choreographer升级总结.md) — **`v1.6.0` 终极深水技术满格版收官总结**：真 `OrtSession::Run` C++ ONNX 推理（YuNet/CLIP/Aesthetic + DLL 热切换）+ WebGL2 纹理直出 & `DualPreloadDecoder` 双槽无闪预读 + 双向磁盘目录 `folderWatcher` & `sync_folders` + 音频自动滚动预渲染 & 1× CPU 每轨 `spare_track_slots` + `Choreographer V2` & `LocalBrain` Ollama JSON Schema 槽位编译 + `--make-test-clip` / `--open/--seek/--scrub-test` / `timelineLayout.ts`（43 业务/测试文件，两轮审查闭环返修 11 项真 Bug）
+- [15-v1.7.0零拷贝帧环双PBO活跃轨分段解码与CDPE2E升级总结.md](15-v1.7.0零拷贝帧环双PBO活跃轨分段解码与CDPE2E升级总结.md) — **`v1.7.0` 巅峰收官升级总结**：双槽持久化 GPU Staging Ring（4K 3 层 **`119.61 fps`** [+42.6%]）+ OS 无锁 `SharedFrameRing` + 16F HDR 预览直出 + WebGL2 双 PBO DMA 上传 + 活跃轨分段解码窗口化（`peak=1`）+ 非 Win CoreText/FreeType2 与 CMake 加固 + `scripts/release.mjs` & 三端真机 CI + 纯 Node 22 零依赖 CDP 点击级桌面 UI E2E `scripts/ui-e2e-selftest.mjs`（40 业务/CI/测试文件，两轮审查闭环返修 8 项真 Bug）
 
 ## 未完成
-- Phase 0–5 (`v1.0.0`) 至 `v1.6.0` 全部阶段架构与升级复盘均已完整归档完毕。
+- Phase 0–5 (`v1.0.0`) 至 `v1.7.0` 全部阶段架构与升级复盘均已完整归档完毕。

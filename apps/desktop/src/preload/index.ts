@@ -32,6 +32,7 @@ const api = {
     ipcRenderer.invoke('project:sync', roomJson, title, filePath),
   renderFrame: (timeSec: number, width: number, height: number) =>
     ipcRenderer.invoke('project:render-frame', timeSec, width, height),
+  getPreviewTransportStats: () => ipcRenderer.invoke('preview:transport-stats'),
   audioControl: (cmd: string, ...args: unknown[]) => ipcRenderer.invoke('audio:control', cmd, ...args),
   getAudioMeters: () => ipcRenderer.invoke('audio:meters'),
   getEnhanceProgress: (assetId?: string) => ipcRenderer.invoke('ai:enhance-progress', assetId),

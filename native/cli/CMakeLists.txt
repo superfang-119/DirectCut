@@ -13,6 +13,10 @@ target_link_libraries(openeditroom-cli PRIVATE
 
 if(MSVC)
     target_compile_options(openeditroom-cli PRIVATE /W4 /utf-8 /EHsc)
+elseif(APPLE)
+    set_target_properties(openeditroom-cli PROPERTIES BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+    set_target_properties(openeditroom-cli PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 endif()
 
 # Copy wgpu_native, FFmpeg LGPL DLLs, and WGSL shaders next to the binary.

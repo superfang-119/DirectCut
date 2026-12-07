@@ -1,5 +1,6 @@
 #include <napi.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -30,6 +31,7 @@
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/project_health.hpp"
 #include "openeditroom/room_io.hpp"
+#include "openeditroom/shared_frame_ring.hpp"
 #include "openeditroom/text_renderer.hpp"
 
 namespace {
@@ -60,6 +62,49 @@ struct EngineState {
     // Active cancellable export job tokens (jobId -> cancel_flag).
     std::mutex export_cancel_mu;
     std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> export_cancel_flags;
+
+    // Persistent OS dual-slot SharedFrameRing for zero-intermediate-allocation preview transport (v1.7.0).
+    // Wrapped in shared_ptr so in-flight N-API workers safely hold their slot even across resize/shutdown.
+    struct SharedPreviewRingHandle {
+        openeditroom::SharedFrameRing ring;
+        std::array<std::atomic<bool>, 2> slot_in_flight{};
+        uint32_t capacity_bytes = 0;
+        SharedPreviewRingHandle() {
+            slot_in_flight[0].store(false, std::memory_order_relaxed);
+            slot_in_flight[1].store(false, std::memory_order_relaxed);
+        }
+    };
+    std::mutex preview_ring_mu;
+    std::shared_ptr<SharedPreviewRingHandle> preview_ring_handle;
+    std::atomic<bool> use_hdr16f_preview{false};
+    std::atomic<uint64_t> preview_frames_rendered{0};
+    std::atomic<uint64_t> preview_shared_ring_frames{0};
+    std::atomic<uint64_t> preview_hdr16f_frames{0};
+    std::atomic<uint64_t> preview_total_compose_us{0};
+    std::atomic<uint64_t> preview_last_compose_us{0};
+    std::atomic<int> preview_last_transport_mode{0}; // 0=staging_ring_zero_alloc, 1=shared_ring
+
+    std::shared_ptr<SharedPreviewRingHandle> ensure_preview_ring_locked(uint32_t width, uint32_t height) {
+        const uint32_t need_bytes = width * height * 4u;
+        if (preview_ring_handle && preview_ring_handle->ring.is_open() && preview_ring_handle->capacity_bytes >= need_bytes) {
+            return preview_ring_handle;
+        }
+        const uint32_t alloc_w = std::max<uint32_t>(width, 1280u);
+        const uint32_t alloc_h = std::max<uint32_t>(height, 720u);
+        auto next = std::make_shared<SharedPreviewRingHandle>();
+        const std::string ring_name = "preview_" + openeditroom::generate_uuid().substr(0, 12);
+        if (next->ring.create(ring_name, alloc_w, alloc_h, 4u)) {
+            next->capacity_bytes = next->ring.slot_capacity_bytes();
+            preview_ring_handle = next;
+            return preview_ring_handle;
+        }
+        return nullptr;
+    }
+
+    void close_preview_ring() {
+        std::lock_guard<std::mutex> lk(preview_ring_mu);
+        preview_ring_handle.reset();
+    }
 
     void cancel_all_exports() {
         std::lock_guard<std::mutex> lk(export_cancel_mu);
@@ -405,7 +450,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "1.6.0");
+    obj.Set("version", "1.7.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
@@ -451,6 +496,7 @@ Napi::Value ShutdownEngine(const Napi::CallbackInfo& info) {
         openeditroom::PlaybackGate::shared().end_playback();
     }
     std::lock_guard<std::mutex> lk(st.mu);
+    st.close_preview_ring();
     st.audio.shutdown();
     st.decoders.clear();
     st.initialized = false;
@@ -580,51 +626,164 @@ Napi::Value RenderFrame(const Napi::CallbackInfo& info) {
 
 class RenderFrameWorker : public Napi::AsyncWorker {
 public:
-    RenderFrameWorker(Napi::Env env, double time_sec, uint32_t width, uint32_t height)
+    RenderFrameWorker(Napi::Env env, double time_sec, uint32_t width, uint32_t height, bool prefer_hdr16f)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           time_sec_(time_sec),
-          width_(width),
-          height_(height) {}
+          width_(std::max<uint32_t>(2u, (width / 2u) * 2u)),
+          height_(std::max<uint32_t>(2u, (height / 2u) * 2u)),
+          prefer_hdr16f_(prefer_hdr16f) {}
+
+    ~RenderFrameWorker() override {
+        release_ring_slot();
+    }
 
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        const auto t0 = std::chrono::steady_clock::now();
         auto& st = state();
         openeditroom::Project proj_copy;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             proj_copy = st.project;
         }
-        rgba_ = openeditroom::render_project_frame_with_preload(
-            proj_copy, time_sec_, width_, height_, st.decoders, st.gpu, &st.preloader, &preload_hit_
+        const size_t frame_bytes = static_cast<size_t>(width_) * height_ * 4u;
+        const bool effective_hdr16f = prefer_hdr16f_ || st.use_hdr16f_preview.load(std::memory_order_acquire) || proj_copy.hdr.value_or(false);
+        used_hdr16f_ = effective_hdr16f && st.gpu.is_hdr16f_ready();
+
+        // Short-lock slot acquisition: release `preview_ring_mu` BEFORE heavy `render_project_frame_into`
+        // so main-thread `getPreviewTransportStats()` / `ShutdownEngine()` and concurrent workers never block.
+        uint8_t* slot_dst_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> rlk(st.preview_ring_mu);
+            auto handle = st.ensure_preview_ring_locked(width_, height_);
+            if (handle && handle->ring.is_open()) {
+                uint32_t slot_idx = 0;
+                uint8_t* dst_ptr = nullptr;
+                uint32_t cap = 0;
+                if (handle->ring.begin_write_slot(slot_idx, dst_ptr, cap) &&
+                    slot_idx <= 1u && dst_ptr != nullptr && cap >= frame_bytes) {
+                    bool expected = false;
+                    if (handle->slot_in_flight[slot_idx].compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                        // Immediately hand ownership to RAII members so any exception always frees slot_in_flight.
+                        ring_handle_ = std::move(handle);
+                        ring_slot_idx_ = static_cast<int>(slot_idx);
+                        ring_bytes_ = frame_bytes;
+                        slot_dst_ptr = dst_ptr;
+                    }
+                }
+            }
+        }
+
+        if (ring_handle_ && slot_dst_ptr != nullptr) {
+            bool ok = false;
+            try {
+                ok = openeditroom::render_project_frame_into(
+                    proj_copy, time_sec_, width_, height_, slot_dst_ptr, frame_bytes,
+                    st.decoders, st.gpu, &st.preloader, &preload_hit_, effective_hdr16f
+                );
+            } catch (...) {
+                release_ring_slot();
+                throw;
+            }
+            if (ok) {
+                std::lock_guard<std::mutex> rlk(st.preview_ring_mu);
+                ring_handle_->ring.commit_write_slot(
+                    static_cast<uint32_t>(ring_slot_idx_), width_, height_, width_ * 4u, time_sec_,
+                    openeditroom::SharedFramePixelFormat::Rgba8
+                );
+                transport_mode_ = "shared_ring";
+            } else {
+                release_ring_slot();
+            }
+        }
+
+        // Fallback when both OS shared ring slots are concurrently in-flight: direct zero-copy staging ring into worker buffer.
+        if (!ring_handle_) {
+            rgba_.resize(frame_bytes, 0);
+            const bool ok = openeditroom::render_project_frame_into(
+                proj_copy, time_sec_, width_, height_, rgba_.data(), rgba_.size(),
+                st.decoders, st.gpu, &st.preloader, &preload_hit_, effective_hdr16f
+            );
+            if (!ok) rgba_.clear();
+            transport_mode_ = "staging_ring_zero_alloc";
+        }
+
+        const auto us = static_cast<uint64_t>(
+            std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count())
         );
+        compose_ms_ = static_cast<double>(us) / 1000.0;
+        st.preview_frames_rendered.fetch_add(1, std::memory_order_relaxed);
+        st.preview_total_compose_us.fetch_add(us, std::memory_order_relaxed);
+        st.preview_last_compose_us.store(us, std::memory_order_relaxed);
+        if (ring_handle_) {
+            st.preview_shared_ring_frames.fetch_add(1, std::memory_order_relaxed);
+            st.preview_last_transport_mode.store(1, std::memory_order_relaxed);
+        } else {
+            st.preview_last_transport_mode.store(0, std::memory_order_relaxed);
+        }
+        if (used_hdr16f_) {
+            st.preview_hdr16f_frames.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void OnOK() override {
         Napi::Env env = Env();
         try {
             Napi::Object obj = Napi::Object::New(env);
-            obj.Set("width", (width_ / 2) * 2);
-            obj.Set("height", (height_ / 2) * 2);
-            obj.Set("rgba", make_owned_buffer(env, std::move(rgba_)));
+            obj.Set("width", width_);
+            obj.Set("height", height_);
+            // Strictly obey Electron V8 Memory Cage (never use external buffers): copy once straight into V8 Buffer.
+            if (ring_handle_ && ring_slot_idx_ >= 0 && ring_bytes_ > 0) {
+                const uint8_t* ptr = ring_handle_->ring.slot_data_ptr(static_cast<uint32_t>(ring_slot_idx_));
+                if (ptr) {
+                    obj.Set("rgba", Napi::Buffer<uint8_t>::Copy(env, ptr, ring_bytes_));
+                } else {
+                    obj.Set("rgba", Napi::Buffer<uint8_t>::New(env, 0));
+                }
+                release_ring_slot();
+            } else {
+                obj.Set("rgba", make_owned_buffer(env, std::move(rgba_)));
+            }
             obj.Set("preloadHit", preload_hit_);
+            obj.Set("transportMode", transport_mode_);
+            obj.Set("composeMs", std::round(compose_ms_ * 100.0) / 100.0);
+            obj.Set("hdr16f", used_hdr16f_);
             deferred_.Resolve(obj);
         } catch (const std::exception& ex) {
+            release_ring_slot();
             deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
         }
     }
 
     void OnError(const Napi::Error& e) override {
+        release_ring_slot();
         deferred_.Reject(e.Value());
     }
 
 private:
+    void release_ring_slot() {
+        if (ring_handle_ && ring_slot_idx_ >= 0 && ring_slot_idx_ <= 1) {
+            ring_handle_->slot_in_flight[static_cast<size_t>(ring_slot_idx_)].store(false, std::memory_order_release);
+        }
+        ring_slot_idx_ = -1;
+        ring_bytes_ = 0;
+        ring_handle_.reset();
+    }
+
     Napi::Promise::Deferred deferred_;
     double time_sec_;
     uint32_t width_;
     uint32_t height_;
+    bool prefer_hdr16f_ = false;
+    bool used_hdr16f_ = false;
     bool preload_hit_ = false;
+    double compose_ms_ = 0.0;
+    std::string transport_mode_ = "staging_ring_zero_alloc";
+    std::shared_ptr<EngineState::SharedPreviewRingHandle> ring_handle_;
+    int ring_slot_idx_ = -1;
+    size_t ring_bytes_ = 0;
     std::vector<uint8_t> rgba_;
 };
 
@@ -633,16 +792,97 @@ Napi::Value RenderFrameAsync(const Napi::CallbackInfo& info) {
     const double time_sec = info.Length() >= 1 ? info[0].As<Napi::Number>().DoubleValue() : 0.0;
     const uint32_t width  = std::clamp<uint32_t>(info.Length() >= 2 ? info[1].As<Napi::Number>().Uint32Value() : 1280u, 2u, 3840u);
     const uint32_t height = std::clamp<uint32_t>(info.Length() >= 3 ? info[2].As<Napi::Number>().Uint32Value() : 720u, 2u, 2160u);
+    bool prefer_hdr16f = false;
+    if (info.Length() >= 4) {
+        if (info[3].IsBoolean()) {
+            prefer_hdr16f = info[3].As<Napi::Boolean>().Value();
+        } else if (info[3].IsObject()) {
+            const auto opt = info[3].As<Napi::Object>();
+            if (opt.Has("useHdr16fPreview") && opt.Get("useHdr16fPreview").IsBoolean()) {
+                prefer_hdr16f = opt.Get("useHdr16fPreview").As<Napi::Boolean>().Value();
+            }
+        }
+    }
 
-    auto* worker = new RenderFrameWorker(env, time_sec, width, height);
+    auto* worker = new RenderFrameWorker(env, time_sec, width, height, prefer_hdr16f);
     auto promise = worker->Promise();
     worker->Queue();
     return promise;
 }
 
-/// Zero-re-encode raw tightly packed RGBA8 preview path for WebGL2 `texSubImage2D(GL_RGBA, ...)` upload (v1.6.0).
+/// Zero-intermediate-allocation RGBA8 preview path for WebGL2 dual-PBO DMA upload (v1.7.0).
 Napi::Value RenderFrameRawRgbaAsync(const Napi::CallbackInfo& info) {
     return RenderFrameAsync(info);
+}
+
+Napi::Value SetHdr16fPreviewNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    auto& st = state();
+    bool enabled = st.use_hdr16f_preview.load(std::memory_order_acquire);
+    if (info.Length() >= 1) {
+        if (info[0].IsBoolean()) {
+            enabled = info[0].As<Napi::Boolean>().Value();
+        } else if (info[0].IsObject()) {
+            const auto opt = info[0].As<Napi::Object>();
+            if (opt.Has("useHdr16fPreview") && opt.Get("useHdr16fPreview").IsBoolean()) {
+                enabled = opt.Get("useHdr16fPreview").As<Napi::Boolean>().Value();
+            }
+        }
+    }
+    st.use_hdr16f_preview.store(enabled, std::memory_order_release);
+    return Napi::Boolean::New(env, enabled);
+}
+
+Napi::Value GetPreviewTransportStatsNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    auto& st = state();
+    const auto ring_stats = st.gpu.staging_ring_stats();
+    const auto tex_cap = st.gpu.probe_shared_texture_support();
+    const uint64_t frames = st.preview_frames_rendered.load(std::memory_order_relaxed);
+    const uint64_t total_us = st.preview_total_compose_us.load(std::memory_order_relaxed);
+    const uint64_t last_us = st.preview_last_compose_us.load(std::memory_order_relaxed);
+    const double avg_ms = frames > 0 ? (static_cast<double>(total_us) / 1000.0 / static_cast<double>(frames)) : 0.0;
+    const double last_ms = static_cast<double>(last_us) / 1000.0;
+
+    bool shared_open = false;
+    std::string shared_name;
+    uint64_t shared_seq = 0;
+    {
+        std::lock_guard<std::mutex> rlk(st.preview_ring_mu);
+        if (st.preview_ring_handle && st.preview_ring_handle->ring.is_open()) {
+            shared_open = true;
+            shared_name = st.preview_ring_handle->ring.name();
+            shared_seq = st.preview_ring_handle->ring.latest_seq();
+        }
+    }
+
+    Napi::Object obj = Napi::Object::New(env);
+    obj.Set("transportMode", st.preview_last_transport_mode.load(std::memory_order_relaxed) == 1 ? "shared_ring" : "staging_ring_zero_alloc");
+    obj.Set("stagingRingAllocs", static_cast<double>(ring_stats.allocations));
+    obj.Set("stagingRingReuses", static_cast<double>(ring_stats.reuses));
+    obj.Set("stagingSlotBytes", static_cast<double>(ring_stats.slot_bytes));
+    obj.Set("stagingRingSlots", ring_stats.ring_slots);
+    obj.Set("sharedRingAvailable", shared_open);
+    obj.Set("sharedRingName", shared_name);
+    obj.Set("sharedRingSeq", static_cast<double>(shared_seq));
+    obj.Set("sharedTextureSupport", tex_cap.supported);
+    Napi::Object tex_obj = Napi::Object::New(env);
+    tex_obj.Set("supported", tex_cap.supported);
+    tex_obj.Set("backend", tex_cap.backend);
+    tex_obj.Set("handleKind", tex_cap.handle_kind);
+    tex_obj.Set("deviceName", tex_cap.device_name);
+    tex_obj.Set("reason", tex_cap.reason);
+    obj.Set("sharedTextureInfo", tex_obj);
+    obj.Set("useHdr16fPreview", st.use_hdr16f_preview.load(std::memory_order_acquire));
+    obj.Set("hdr16fReady", st.gpu.is_hdr16f_ready());
+    obj.Set("framesRendered", static_cast<double>(frames));
+    obj.Set("sharedRingFrames", static_cast<double>(st.preview_shared_ring_frames.load(std::memory_order_relaxed)));
+    obj.Set("hdr16fFrames", static_cast<double>(st.preview_hdr16f_frames.load(std::memory_order_relaxed)));
+    obj.Set("lastComposeMs", std::round(last_ms * 100.0) / 100.0);
+    obj.Set("avgComposeMs", std::round(avg_ms * 100.0) / 100.0);
+    obj.Set("activeDecoders", static_cast<double>(st.decoders.active_decoder_count()));
+    obj.Set("peakDecoders", static_cast<double>(st.decoders.peak_decoder_count()));
+    return obj;
 }
 
 class RenderAssetFrameWorker : public Napi::AsyncWorker {
@@ -2458,6 +2698,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
         if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
             openeditroom::PlaybackGate::shared().end_playback();
         }
+        st.close_preview_ring();
         st.audio.shutdown();
         st.decoders.clear();
     });
@@ -2465,6 +2706,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("renderFrame", Napi::Function::New(env, RenderFrame));
     exports.Set("renderFrameAsync", Napi::Function::New(env, RenderFrameAsync));
     exports.Set("renderFrameRawRgbaAsync", Napi::Function::New(env, RenderFrameRawRgbaAsync));
+    exports.Set("getPreviewTransportStats", Napi::Function::New(env, GetPreviewTransportStatsNative));
+    exports.Set("setHdr16fPreview", Napi::Function::New(env, SetHdr16fPreviewNative));
+    exports.Set("setPreviewOptions", Napi::Function::New(env, SetHdr16fPreviewNative));
     exports.Set("renderAssetFrameAsync", Napi::Function::New(env, RenderAssetFrameAsync));
     exports.Set("extractFilmstripAsync", Napi::Function::New(env, ExtractFilmstripAsync));
     exports.Set("warmAssetCacheAsync", Napi::Function::New(env, WarmAssetCacheAsync));

@@ -659,6 +659,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               key={tab.id}
               type="button"
               role="tab"
+              data-testid={`settings-tab-${tab.id}`}
               aria-selected={activeTab === tab.id}
               className={`settings-tab-btn ${activeTab === tab.id ? 'active' : ''}`}
               onClick={() => {
@@ -1012,7 +1013,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <>
               <div className="settings-section">
                 <div className="section-label">{zh ? 'ONNX Runtime 原生推理引擎' : 'ONNX Runtime Native Inference Engine'}</div>
-                <div className="onnx-runtime-bar">
+                <div className="onnx-runtime-bar" data-testid="models-onnx-badge">
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span
@@ -1118,7 +1119,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.6.0'}</span>
+                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.7.0'}</span>
                       </div>
                       <div className="settings-hint" style={{ marginTop: 3 }}>
                         {updaterStateLabel(updater)}

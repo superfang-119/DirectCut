@@ -258,13 +258,20 @@ public:
 
     /// Evicts streams untouched for > `max_idle_sec` seconds (default 2.0s) to free decoder handles & GOP RAM.
     size_t evict_idle(double max_idle_sec = 2.0);
+    /// Active-track segmented decode windowing: evicts decoder streams for clips outside
+    /// `[time_sec - window_margin_sec, time_sec + window_margin_sec]` (default 1.5s margin).
+    size_t evict_outside_active_window(const Project& project, double time_sec, double window_margin_sec = 1.5);
     size_t active_stream_count() const;
+    size_t active_decoder_count() const { return active_stream_count(); }
+    size_t peak_decoder_count() const;
+    void reset_peak_decoder_count();
 
 private:
     size_t max_streams_;
     mutable std::mutex mu_;
     struct StreamSlot {
         std::string key;
+        std::string file_path;
         uint64_t last_used = 0;
         std::chrono::steady_clock::time_point last_access_tp = std::chrono::steady_clock::now();
         std::mutex stream_mu;
@@ -273,6 +280,7 @@ private:
     };
     std::vector<std::shared_ptr<StreamSlot>> entries_;
     uint64_t tick_ = 0;
+    std::atomic<size_t> peak_streams_{0};
 };
 
 /// Dual-slot background cut-point preloader for zero-flash hard-cut switching during playback & seek.
@@ -431,7 +439,24 @@ std::vector<uint8_t> render_project_frame_with_preload(
     DecoderPool& decoder_pool,
     WgpuCompositor& gpu,
     DualPreloadDecoder* preloader,
-    bool* out_preload_hit = nullptr
+    bool* out_preload_hit = nullptr,
+    bool prefer_hdr16f = false
+);
+
+/// Zero-intermediate-allocation frame rendering directly into caller-supplied RGBA8 memory
+/// (e.g. SharedFrameRing slot or reusable staging buffer) via WgpuCompositor::compose_frame_into.
+bool render_project_frame_into(
+    const Project& project,
+    double time_sec,
+    uint32_t out_width,
+    uint32_t out_height,
+    uint8_t* dst_rgba,
+    size_t dst_bytes,
+    DecoderPool& decoder_pool,
+    WgpuCompositor& gpu,
+    DualPreloadDecoder* preloader = nullptr,
+    bool* out_preload_hit = nullptr,
+    bool prefer_hdr16f = false
 );
 
 /// Exports a Project timeline via WgpuCompositor (WGSL) + FFmpeg hardware/LGPL encoders.

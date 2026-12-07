@@ -39,6 +39,7 @@
 #include "openeditroom/media_engine.hpp"
 #include "openeditroom/project_health.hpp"
 #include "openeditroom/room_io.hpp"
+#include "openeditroom/shared_frame_ring.hpp"
 #include "openeditroom/text_renderer.hpp"
 
 namespace fs = std::filesystem;
@@ -1119,7 +1120,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.6.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.7.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1308,7 +1309,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
           ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 66 &&
-          ws_j.value("version", "") == "1.6.0");
+          ws_j.value("version", "") == "1.7.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1965,7 +1966,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.6.0" && ws_j.value("tool_count", 0) == 66 &&
+              ws_j.value("version", "") == "1.7.0" && ws_j.value("tool_count", 0) == 66 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -4848,7 +4849,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "1.6.0") version_131_ok = true;
+                if (wj.value("version", "") == "1.7.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -6616,8 +6617,218 @@ void test_v160_deep_tech_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_v170_finale_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v170_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    // 1. Dual-slot persistent GPU Staging Ring + compose_frame_into zero-diff parity + 16F HDR preview + shared texture probe
+    {
+        constexpr uint32_t W = 320, H = 180;
+        std::vector<uint8_t> src_a(static_cast<size_t>(W) * H * 4u, 255);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t o = (static_cast<size_t>(y) * W + x) * 4u;
+                src_a[o + 0] = static_cast<uint8_t>((x * 255u) / W);
+                src_a[o + 1] = static_cast<uint8_t>((y * 255u) / H);
+                src_a[o + 2] = 140;
+                src_a[o + 3] = 255;
+            }
+        }
+        CompositeLayer l1;
+        l1.is_solid = false; l1.has_alpha = false;
+        l1.src_width = W; l1.src_height = H; l1.src_rgba = src_a.data();
+        l1.grade.look = "Film print";
+        l1.grade.look_intensity = 0.85;
+
+        CompositeLayer l2;
+        l2.is_solid = true; l2.has_alpha = false;
+        l2.solid_color = {0.95, 0.45, 0.15, 1.0};
+        l2.scale = 0.35; l2.offset_x = 0.2; l2.offset_y = -0.15;
+        l2.mask = ClipMask{true, 0.5, 0.5, 0.85, 0.85, 6.0, 20.0, 12.0};
+
+        const auto ref_sdr = gpu.compose_frame({l1, l2}, W, H, false);
+        const auto ref_hdr = gpu.compose_frame({l1, l2}, W, H, true);
+
+        // Warm both slots of the dual-slot staging ring, then run 6 consecutive compose_frame_into calls
+        // and verify 0 extra buffer allocations + 0 byte diffs vs compose_frame().
+        std::vector<uint8_t> dst(static_cast<size_t>(W) * H * 4u, 0);
+        gpu.compose_frame_into({l1, l2}, W, H, dst.data(), dst.size(), false);
+        gpu.compose_frame_into({l1, l2}, W, H, dst.data(), dst.size(), false);
+        const auto st_before = gpu.staging_ring_stats();
+        bool parity_sdr = true;
+        for (int iter = 0; iter < 6; ++iter) {
+            if (!gpu.compose_frame_into({l1, l2}, W, H, dst.data(), dst.size(), false) || dst != ref_sdr) {
+                parity_sdr = false;
+                break;
+            }
+        }
+        const auto st_after = gpu.staging_ring_stats();
+
+        std::vector<uint8_t> dst_hdr(static_cast<size_t>(W) * H * 4u, 0);
+        const bool hdr_ok = gpu.compose_frame_into({l1, l2}, W, H, dst_hdr.data(), dst_hdr.size(), true) &&
+                            dst_hdr == ref_hdr && !dst_hdr.empty();
+
+        const bool ring_reuse_ok = !gpu.is_ready() ||
+                                   (st_after.allocations == st_before.allocations &&
+                                    st_after.reuses >= st_before.reuses + 6 &&
+                                    st_after.ring_slots == 2);
+        const auto tex_cap = gpu.probe_shared_texture_support();
+        const bool probe_ok = !tex_cap.handle_kind.empty() && !tex_cap.reason.empty();
+
+        check("V170_COMPOSITOR.dual_staging_ring_zero_alloc_and_pixel_parity",
+              parity_sdr && hdr_ok && ring_reuse_ok && probe_ok,
+              "alloc_delta=" + std::to_string(st_after.allocations - st_before.allocations) +
+              " reuses=" + std::to_string(st_after.reuses - st_before.reuses) +
+              " hdr=" + std::string(hdr_ok ? "1" : "0") +
+              " tex=" + tex_cap.handle_kind);
+    }
+
+    // 2. OS SharedFrameRing cross-handle concurrent lock-free read/write (0 tearing, monotonic seq, RAII cleanup)
+    {
+        constexpr uint32_t W = 320, H = 180, BPP = 4;
+        const size_t frame_bytes = static_cast<size_t>(W) * H * BPP;
+        const std::string ring_name = "v170_selftest_" + generate_uuid().substr(0, 10);
+
+        SharedFrameRing writer;
+        SharedFrameRing reader;
+        bool open_ok = writer.create(ring_name, W, H, BPP) && reader.open(ring_name);
+        std::atomic<bool> writer_done{false};
+        bool tear_free = true;
+        uint64_t reads_ok = 0;
+        uint64_t last_seq = 0;
+
+        if (open_ok) {
+            // Seed initial frame #1 before starting concurrent reader/writer loop.
+            {
+                uint32_t slot_idx = 0;
+                uint8_t* ptr = nullptr;
+                uint32_t cap = 0;
+                if (writer.begin_write_slot(slot_idx, ptr, cap) && cap >= frame_bytes) {
+                    std::memset(ptr, 1, frame_bytes);
+                    writer.commit_write_slot(slot_idx, W, H, W * BPP, 0.01, SharedFramePixelFormat::Rgba8);
+                }
+            }
+            std::thread wthr([&]() {
+                for (int f = 2; f <= 45; ++f) {
+                    uint32_t slot_idx = 0;
+                    uint8_t* ptr = nullptr;
+                    uint32_t cap = 0;
+                    if (writer.begin_write_slot(slot_idx, ptr, cap) && cap >= frame_bytes) {
+                        const uint8_t sig = static_cast<uint8_t>((f % 250) + 1);
+                        std::memset(ptr, sig, frame_bytes);
+                        writer.commit_write_slot(slot_idx, W, H, W * BPP, static_cast<double>(f) * 0.016, SharedFramePixelFormat::Rgba8);
+                    }
+                    std::this_thread::yield();
+                }
+                writer_done.store(true, std::memory_order_release);
+            });
+
+            std::vector<uint8_t> buf;
+            for (int r = 0; r < 60; ++r) {
+                const auto rr = reader.read_latest(buf, 16);
+                if (rr.ok) {
+                    if (rr.width != W || rr.height != H || rr.stride != W * BPP || buf.size() != frame_bytes || rr.seq < last_seq) {
+                        tear_free = false;
+                        break;
+                    }
+                    const uint8_t first_b = buf[0];
+                    // Verify start, middle and tail pixels all belong to the exact same frame signature (0 tear).
+                    if (first_b == 0 || buf[frame_bytes / 2] != first_b || buf[frame_bytes - 1] != first_b) {
+                        tear_free = false;
+                        break;
+                    }
+                    for (size_t k = 0; k < frame_bytes; k += 1024) {
+                        if (buf[k] != first_b) { tear_free = false; break; }
+                    }
+                    if (!tear_free) break;
+                    last_seq = rr.seq;
+                    ++reads_ok;
+                }
+                if (writer_done.load(std::memory_order_acquire) && reads_ok >= 8) break;
+                std::this_thread::yield();
+            }
+            wthr.join();
+
+            // Final read must see frame #45 signature = 46.
+            const auto final_rr = reader.read_latest(buf, 16);
+            if (!final_rr.ok || buf.size() != frame_bytes || buf[0] != 46 || buf[frame_bytes - 1] != 46) {
+                tear_free = false;
+            }
+            reader.close();
+            writer.close();
+        }
+        check("V170_COMPOSITOR.shared_frame_ring_cross_handle_concurrent_tear_free",
+              open_ok && tear_free && reads_ok >= 1 && last_seq >= 2,
+              "reads=" + std::to_string(reads_ok) + " last_seq=" + std::to_string(last_seq));
+    }
+
+    // 3. CompositionBuilder active-track segmented decode windowing:
+    //    12 distinct video segments spread across 0..36s on 2 tracks with pool cap 16 -> peak_decoder_count <= 4!
+    {
+        const std::string base_mp4 = path_to_generic_utf8(tmp_dir / "seg_base.mp4");
+        const bool base_ok = generate_synthetic_test_mp4(base_mp4, 160, 90, 30.0, 1.5, 440.0);
+        Project sp = Project::make_default();
+        sp.width = 160; sp.height = 90; sp.fps = 30.0;
+        if (sp.video_tracks.size() < 2) sp.video_tracks.push_back(Track::make(TrackKind::Video));
+
+        bool setup_ok = base_ok;
+        for (int i = 0; i < 12 && setup_ok; ++i) {
+            const fs::path seg_p = tmp_dir / ("seg_" + std::to_string(i) + ".mp4");
+            fs::copy_file(utf8_to_path(base_mp4), seg_p, fs::copy_options::overwrite_existing, ec);
+            if (ec) { setup_ok = false; break; }
+            MediaAsset ma;
+            ma.id = "SEG_A_" + std::to_string(i);
+            ma.name = "seg_" + std::to_string(i) + ".mp4";
+            ma.path = path_to_generic_utf8(seg_p);
+            ma.kind = MediaKind::Video;
+            ma.duration = 1.5;
+            ma.width = 160;
+            ma.height = 90;
+            ma.fps = 30.0;
+            sp.assets.push_back(ma);
+
+            Clip c;
+            c.id = "SEG_C_" + std::to_string(i);
+            c.track_id = sp.video_tracks[static_cast<size_t>(i % 2)].id;
+            c.kind = ClipKind::Video;
+            c.asset_id = ma.id;
+            c.start = static_cast<double>(i) * 3.0;
+            c.duration = 1.5;
+            sp.clips.push_back(c);
+        }
+
+        size_t peak_dec = 999;
+        size_t active_end = 999;
+        int rendered_ok = 0;
+        if (setup_ok) {
+            // Deliberately allow up to 16 streams in pool so without active-window eviction peak would hit 12.
+            DecoderPool pool(16);
+            for (int i = 0; i < 12; ++i) {
+                const double t = static_cast<double>(i) * 3.0 + 0.5;
+                const auto f = render_project_frame(sp, t, 160, 90, pool, gpu);
+                if (f.size() == 160u * 90u * 4u) ++rendered_ok;
+            }
+            peak_dec = pool.peak_decoder_count();
+            active_end = pool.active_decoder_count();
+            // Hide track V2 (which hosts seg_11 at 33.0..34.5s) -> evict_outside_active_window must release it immediately!
+            sp.video_tracks[1].hidden = true;
+            const size_t evicted_hidden = pool.evict_outside_active_window(sp, 33.5, 1.5);
+            const size_t active_after_hide = pool.active_decoder_count();
+            pool.clear();
+            if (evicted_hidden < 1 || active_after_hide != 0) rendered_ok = -1;
+        }
+        check("V170_SEGMENT_DECODE.active_window_bounds_peak_decoders",
+              setup_ok && rendered_ok == 12 && peak_dec >= 1 && peak_dec <= 4 && active_end <= 2,
+              "rendered=" + std::to_string(rendered_ok) + "/12 peak=" + std::to_string(peak_dec) +
+              " active_end=" + std::to_string(active_end));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
-    std::cout << "=== OpenEditroom v1.6.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== OpenEditroom v1.7.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -6948,7 +7159,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.6.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== OpenEditroom v1.7.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -7038,6 +7249,31 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
     }
     auto [comp_avg, comp_p50, comp_p95, comp_fps] = stats_from_ms(comp_ms);
 
+    // Bench 2b: Dual-slot persistent Staging Ring zero-alloc compose_frame_into (4K + 1080p preview)
+    std::vector<uint8_t> reuse_4k(static_cast<size_t>(kW) * kH * 4u, 0);
+    std::vector<double> staging_4k_ms;
+    const auto st_ring_before = gpu.staging_ring_stats();
+    for (int i = 0; i < 18; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = gpu.compose_frame_into({l1, l2, l3}, kW, kH, reuse_4k.data(), reuse_4k.size(), false);
+        const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (i >= 3 && ok) staging_4k_ms.push_back(dt);
+    }
+    const auto st_ring_after = gpu.staging_ring_stats();
+    auto [st4k_avg, st4k_p50, st4k_p95, st4k_fps] = stats_from_ms(staging_4k_ms);
+
+    constexpr uint32_t kPrevW = 1920, kPrevH = 1080;
+    std::vector<uint8_t> reuse_1080(static_cast<size_t>(kPrevW) * kPrevH * 4u, 0);
+    std::vector<double> staging_1080_ms;
+    for (int i = 0; i < 18; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = gpu.compose_frame_into({l1, l2, l3}, kPrevW, kPrevH, reuse_1080.data(), reuse_1080.size(), false);
+        const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (i >= 3 && ok) staging_1080_ms.push_back(dt);
+    }
+    auto [st1080_avg, st1080_p50, st1080_p95, st1080_fps] = stats_from_ms(staging_1080_ms);
+    const uint64_t staging_reuses_delta = (st_ring_after.reuses >= st_ring_before.reuses) ? (st_ring_after.reuses - st_ring_before.reuses) : 0ULL;
+
     // Bench 3: Reverse Decode Throughput (1080p H.264 reverse decode_at, 4K H.264 reverse decode_at, and 12fps ScrubCache mmap reverse)
     const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_bench_" + generate_uuid().substr(0, 8));
     std::error_code ec;
@@ -7111,6 +7347,11 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
               << "[2] 4K (3840x2160) 3-Layer Multi-Track WGSL Composite + 32^3 LUT + Mask + Title:\n"
               << "    avg=" << comp_avg << " ms  p50=" << comp_p50 << " ms  p95=" << comp_p95 << " ms  fps=" << comp_fps
               << "  60fps_target=" << (comp_fps >= 60.0 ? "MET" : "BELOW_60FPS") << "\n"
+              << "[2b] Dual-Slot Persistent Staging Ring Zero-Alloc (compose_frame_into):\n"
+              << "    4K    3-Layer: avg=" << st4k_avg << " ms  p50=" << st4k_p50 << " ms  p95=" << st4k_p95 << " ms  fps=" << st4k_fps
+              << "  reuses=" << staging_reuses_delta << "  60fps_target=" << (st4k_fps >= 60.0 ? "MET" : "BELOW_60FPS") << "\n"
+              << "    1080p Preview: avg=" << st1080_avg << " ms  p50=" << st1080_p50 << " ms  p95=" << st1080_p95 << " ms  fps=" << st1080_fps
+              << "  60fps_target=" << (st1080_fps >= 60.0 ? "MET" : "BELOW_60FPS") << "\n"
               << "[3] Reverse Decode Throughput:\n"
               << "    1080p H.264 reverse decode_at (" << (rev1080_hw ? "D3D11VA" : "CPU") << "): avg=" << r1080_avg << " ms  p50=" << r1080_p50 << " ms  p95=" << r1080_p95 << " ms  fps=" << r1080_fps << "\n"
               << "    4K    H.264 reverse decode_at (" << (rev4k_hw ? "D3D11VA" : "CPU") << "): avg=" << r4k_avg << " ms  p50=" << r4k_p50 << " ms  p95=" << r4k_p95 << " ms  fps=" << r4k_fps << "\n"
@@ -7121,6 +7362,9 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
         {"gpu", {{"available", gpu.is_ready()}, {"device", gpu.summary().device_name}, {"backend", gpu.summary().backend_name}}},
         {"lut32_4k", {{"avg_ms", std::round(lut_avg * 100.0) / 100.0}, {"p50_ms", std::round(lut_p50 * 100.0) / 100.0}, {"p95_ms", std::round(lut_p95 * 100.0) / 100.0}, {"fps", std::round(lut_fps * 100.0) / 100.0}, {"meets_60fps", lut_fps >= 60.0}}},
         {"composite_3layer_4k", {{"avg_ms", std::round(comp_avg * 100.0) / 100.0}, {"p50_ms", std::round(comp_p50 * 100.0) / 100.0}, {"p95_ms", std::round(comp_p95 * 100.0) / 100.0}, {"fps", std::round(comp_fps * 100.0) / 100.0}, {"meets_60fps", comp_fps >= 60.0}}},
+        {"preview_staging_ring_ms", std::round(st1080_avg * 100.0) / 100.0},
+        {"staging_ring_4k", {{"avg_ms", std::round(st4k_avg * 100.0) / 100.0}, {"p50_ms", std::round(st4k_p50 * 100.0) / 100.0}, {"p95_ms", std::round(st4k_p95 * 100.0) / 100.0}, {"fps", std::round(st4k_fps * 100.0) / 100.0}, {"reuses", staging_reuses_delta}, {"meets_60fps", st4k_fps >= 60.0}}},
+        {"staging_ring_1080p", {{"avg_ms", std::round(st1080_avg * 100.0) / 100.0}, {"p50_ms", std::round(st1080_p50 * 100.0) / 100.0}, {"p95_ms", std::round(st1080_p95 * 100.0) / 100.0}, {"fps", std::round(st1080_fps * 100.0) / 100.0}, {"meets_60fps", st1080_fps >= 60.0}}},
         {"reverse_decode_1080p", {{"hw", rev1080_hw}, {"avg_ms", std::round(r1080_avg * 100.0) / 100.0}, {"p50_ms", std::round(r1080_p50 * 100.0) / 100.0}, {"p95_ms", std::round(r1080_p95 * 100.0) / 100.0}, {"fps", std::round(r1080_fps * 100.0) / 100.0}}},
         {"reverse_decode_4k", {{"hw", rev4k_hw}, {"avg_ms", std::round(r4k_avg * 100.0) / 100.0}, {"p50_ms", std::round(r4k_p50 * 100.0) / 100.0}, {"p95_ms", std::round(r4k_p95 * 100.0) / 100.0}, {"fps", std::round(r4k_fps * 100.0) / 100.0}}},
         {"reverse_scrub_mmap", {{"avg_ms", std::round(sc_avg * 100.0) / 100.0}, {"p50_ms", std::round(sc_p50 * 100.0) / 100.0}, {"p95_ms", std::round(sc_p95 * 100.0) / 100.0}, {"fps", std::round(sc_fps * 100.0) / 100.0}, {"meets_60fps", sc_fps >= 60.0}}}
@@ -7131,7 +7375,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
-    std::cout << "=== OpenEditroom v1.6.0 Real-Media Benchmark (--bench-files) ===\n";
+    std::cout << "=== OpenEditroom v1.7.0 Real-Media Benchmark (--bench-files) ===\n";
     if (files.empty()) {
         std::cerr << "Usage: openeditroom-cli --bench-files <file1> [file2 ...]\n";
         return 1;
@@ -7169,7 +7413,7 @@ int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) 
 }
 
 int run_enhance_check(const std::string& file_path) {
-    std::cout << "=== OpenEditroom v1.6.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    std::cout << "=== OpenEditroom v1.7.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
     if (file_path.empty()) {
         std::cerr << "Usage: openeditroom-cli --enhance-check <audio_or_video_file>\n";
         return 1;
@@ -7257,7 +7501,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.6.0 (v1.6.0 Real ONNX OrtSession::Run, Dual-Slot Preload, Audio Rolling Prebuffer, Choreographer V2 & LocalBrain | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 66 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.7.0 (v1.7.0 Dual-Slot Staging Ring, OS SharedFrameRing, Active-Window Segmented Decode, Tri-OS Text Parity, Real ONNX OrtSession::Run & Choreographer V2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 66 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -7351,7 +7595,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.6.0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.7.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -7382,6 +7626,7 @@ int main(int argc, char** argv) {
         test_v140_deep_parity_suite(gpu);
         test_v150_deep_magic_stability_models_suite(gpu);
         test_v160_deep_tech_suite(gpu);
+        test_v170_finale_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -7392,7 +7637,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.6.0\n"
+    std::cout << "OpenEditroom Native CLI v1.7.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"

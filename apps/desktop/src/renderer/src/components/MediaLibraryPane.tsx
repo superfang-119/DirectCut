@@ -250,6 +250,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   return (
     <aside
       className="library-pane"
+      data-testid="media-library-pane"
       data-swarm-zone="media"
       data-magic-anchor="library"
       style={{
@@ -265,6 +266,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         <div className="library-header-actions">
           <button
             type="button"
+            data-testid="top-bar-cases"
             className={`tool-btn library-cases-btn ${showCases ? 'active' : ''}`}
             onClick={onOpenCases}
             title={tr.browseCasesCta}

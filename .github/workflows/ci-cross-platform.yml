@@ -1,0 +1,151 @@
+name: Cross-Platform CI (Win / macOS / Linux)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cross-platform-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-and-desktop:
+    name: Build & Selftest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            wgpu_asset: wgpu-windows-x86_64-msvc-release.zip
+          - os: macos-14
+            platform: mac
+            wgpu_asset: wgpu-macos-aarch64-release.zip
+          - os: ubuntu-24.04
+            platform: linux
+            wgpu_asset: wgpu-linux-x86_64-release.zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch native dependencies (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: pwsh -File scripts/fetch-deps.ps1
+
+      - name: Install native dependencies (macOS)
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew update
+          brew install cmake ninja ffmpeg pkg-config
+          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native third_party/ffmpeg
+          curl -fLsS --retry 3 -o third_party/nlohmann/json.hpp \
+            "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+          curl -fLsS --retry 3 -o third_party/miniaudio/miniaudio.h \
+            "https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h"
+          curl -fLsS --retry 3 -o third_party/wgpu.zip \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu_asset }}"
+          unzip -q -o third_party/wgpu.zip -d third_party/wgpu-native
+          rm -f third_party/wgpu.zip
+          FFMPEG_PREFIX="$(brew --prefix ffmpeg)"
+          ln -sfn "${FFMPEG_PREFIX}/include" third_party/ffmpeg/include
+          ln -sfn "${FFMPEG_PREFIX}/lib" third_party/ffmpeg/lib
+
+      - name: Install native dependencies (Ubuntu Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config curl unzip \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libfreetype-dev libfontconfig1-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers
+          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native
+          curl -fLsS --retry 3 -o third_party/nlohmann/json.hpp \
+            "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+          curl -fLsS --retry 3 -o third_party/miniaudio/miniaudio.h \
+            "https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h"
+          curl -fLsS --retry 3 -o third_party/wgpu.zip \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu_asset }}"
+          unzip -q -o third_party/wgpu.zip -d third_party/wgpu-native
+          rm -f third_party/wgpu.zip
+          # FFmpeg headers & libs are resolved natively via pkg-config in native/CMakeLists.txt
+
+      - name: Build native openeditroom-cli & run selftest (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm run build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run selftest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run build:addon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build native openeditroom-cli & run selftest (macOS / Linux)
+        if: matrix.platform != 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_CMAKE_ARGS=()
+          EXTRA_CMAKE_JS_ARGS=()
+          if [[ "${{ matrix.platform }}" == "mac" ]]; then
+            FFMPEG_PREFIX="$(brew --prefix ffmpeg)"
+            export PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            EXTRA_CMAKE_ARGS+=("-DCMAKE_PREFIX_PATH=${FFMPEG_PREFIX}" "-DCMAKE_EXE_LINKER_FLAGS=-L${FFMPEG_PREFIX}/lib" "-DCMAKE_SHARED_LINKER_FLAGS=-L${FFMPEG_PREFIX}/lib")
+            EXTRA_CMAKE_JS_ARGS+=("--CDCMAKE_PREFIX_PATH=${FFMPEG_PREFIX}" "--CDCMAKE_SHARED_LINKER_FLAGS=-L${FFMPEG_PREFIX}/lib")
+          fi
+          cmake -S native -B native/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENEDITROOM_BUILD_CLI=ON \
+            -DOPENEDITROOM_BUILD_ADDON=OFF \
+            "${EXTRA_CMAKE_ARGS[@]}"
+          cmake --build native/build --target openeditroom-cli -j 4
+          if [[ "${{ matrix.platform }}" == "mac" ]]; then
+            DYLD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:$(brew --prefix ffmpeg)/lib:${DYLD_LIBRARY_PATH:-}" \
+              ./native/build/cli/openeditroom-cli --selftest
+          else
+            LD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:${LD_LIBRARY_PATH:-}" \
+              ./native/build/cli/openeditroom-cli --selftest
+          fi
+          pnpm exec cmake-js compile -d native -O native/build-addon \
+            --CDOPENEDITROOM_BUILD_ADDON=ON \
+            --CDOPENEDITROOM_BUILD_CLI=OFF \
+            "${EXTRA_CMAKE_JS_ARGS[@]}"
+
+      - name: Verify icons, desktop unit tests, typecheck, build & release preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/make-icon.mjs --check
+          pnpm --filter @openeditroom/desktop test
+          pnpm --filter @openeditroom/desktop typecheck
+          pnpm --filter @openeditroom/desktop build
+          node scripts/release.mjs --dry-run

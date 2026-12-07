@@ -42,6 +42,10 @@ target_link_libraries(openeditroom_addon PRIVATE
 
 if(MSVC)
     target_compile_options(openeditroom_addon PRIVATE /W4 /utf-8 /EHsc)
+elseif(APPLE)
+    set_target_properties(openeditroom_addon PROPERTIES BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+    set_target_properties(openeditroom_addon PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 endif()
 
 # Place runtime DLLs & WGSL shaders alongside openeditroom_core.node

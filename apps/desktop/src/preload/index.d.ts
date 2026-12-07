@@ -32,6 +32,19 @@ export interface RenderedFrame {
   height: number
   rgba: Uint8Array
   preloadHit?: boolean
+  transportMode?: string
+  composeMs?: number
+}
+
+export interface PreviewTransportStats {
+  transportMode: string
+  stagingRingReuses?: number
+  stagingRingAllocs?: number
+  sharedRingAvailable?: boolean
+  sharedTextureSupport?: boolean
+  useHdr16fPreview?: boolean
+  lastComposeMs?: number
+  [extra: string]: unknown
 }
 
 export interface AudioTrackMeter {
@@ -697,6 +710,7 @@ export interface OpenEditroomBridge {
   isWindowFullscreen?: () => Promise<boolean>
   syncProject: (roomJson: string, title?: string, filePath?: string) => Promise<boolean>
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
+  getPreviewTransportStats?: () => Promise<PreviewTransportStats | null>
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
   getAudioMeters?: () => Promise<AudioSnapshot>
   getEnhanceProgress?: (assetId?: string) => Promise<EnhanceProgressSnapshot>

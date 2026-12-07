@@ -582,6 +582,41 @@ void build_project_layers(
     }
 }
 
+bool render_project_frame_prepared_into(
+    const Project& project,
+    const std::vector<PreparedTrackClips>& prepared_tracks,
+    double time_sec,
+    uint32_t out_width,
+    uint32_t out_height,
+    uint8_t* dst_rgba,
+    size_t dst_bytes,
+    DecoderPool& decoder_pool,
+    WgpuCompositor& gpu,
+    RenderLayerScope scope,
+    bool allow_scrub_cache = false,
+    bool allow_layer_fsr1 = false,
+    bool prefer_hdr16f = false,
+    DualPreloadDecoder* preloader = nullptr,
+    bool* out_preload_hit = nullptr
+) {
+    out_width = even_dim(out_width);
+    out_height = even_dim(out_height);
+
+    // Active-track segmented decode windowing: release decoders for clips outside [t - 1.5s, t + 1.5s]
+    // before decoding the current frame so 20+ track / multi-segment projects stay tightly bounded.
+    if (decoder_pool.active_stream_count() > 0 && project.clips.size() > 2) {
+        decoder_pool.evict_outside_active_window(project, time_sec, 1.5);
+    }
+
+    // Pin immutable shared_ptr frame & text buffers alive until gpu.compose_frame_into() finishes (zero copies).
+    FramePinStorage pin_storage;
+    std::vector<CompositeLayer> layers;
+    build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope,
+                         pin_storage, layers, allow_scrub_cache, allow_layer_fsr1, preloader, out_preload_hit);
+
+    return gpu.compose_frame_into(layers, out_width, out_height, dst_rgba, dst_bytes, prefer_hdr16f || project.hdr.value_or(false));
+}
+
 std::vector<uint8_t> render_project_frame_prepared(
     const Project& project,
     const std::vector<PreparedTrackClips>& prepared_tracks,
@@ -599,14 +634,13 @@ std::vector<uint8_t> render_project_frame_prepared(
 ) {
     out_width = even_dim(out_width);
     out_height = even_dim(out_height);
-
-    // Pin immutable shared_ptr frame & text buffers alive until gpu.compose_frame() finishes (zero copies).
-    FramePinStorage pin_storage;
-    std::vector<CompositeLayer> layers;
-    build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope,
-                         pin_storage, layers, allow_scrub_cache, allow_layer_fsr1, preloader, out_preload_hit);
-
-    return gpu.compose_frame(layers, out_width, out_height, prefer_hdr16f || project.hdr.value_or(false));
+    std::vector<uint8_t> out(static_cast<size_t>(out_width) * out_height * 4, 0);
+    if (!render_project_frame_prepared_into(
+            project, prepared_tracks, time_sec, out_width, out_height, out.data(), out.size(),
+            decoder_pool, gpu, scope, allow_scrub_cache, allow_layer_fsr1, prefer_hdr16f, preloader, out_preload_hit)) {
+        out.clear();
+    }
+    return out;
 }
 
 } // namespace
@@ -619,7 +653,32 @@ std::vector<uint8_t> render_project_frame(
     DecoderPool& decoder_pool,
     WgpuCompositor& gpu
 ) {
-    return render_project_frame_with_preload(project, time_sec, out_width, out_height, decoder_pool, gpu, nullptr, nullptr);
+    return render_project_frame_with_preload(project, time_sec, out_width, out_height, decoder_pool, gpu, nullptr, nullptr, false);
+}
+
+bool render_project_frame_into(
+    const Project& project,
+    double time_sec,
+    uint32_t out_width,
+    uint32_t out_height,
+    uint8_t* dst_rgba,
+    size_t dst_bytes,
+    DecoderPool& decoder_pool,
+    WgpuCompositor& gpu,
+    DualPreloadDecoder* preloader,
+    bool* out_preload_hit,
+    bool prefer_hdr16f
+) {
+    const auto prepared = prepare_video_tracks(project);
+    const bool is_preview = (std::max(out_width, out_height) <= 1280);
+    const bool ok = render_project_frame_prepared_into(
+        project, prepared, time_sec, out_width, out_height, dst_rgba, dst_bytes,
+        decoder_pool, gpu, RenderLayerScope::All, is_preview, false, prefer_hdr16f, preloader, out_preload_hit
+    );
+    if (preloader) {
+        preloader->schedule_next_cut(project, time_sec, std::max(out_width, out_height));
+    }
+    return ok;
 }
 
 std::vector<uint8_t> render_project_frame_with_preload(
@@ -630,14 +689,16 @@ std::vector<uint8_t> render_project_frame_with_preload(
     DecoderPool& decoder_pool,
     WgpuCompositor& gpu,
     DualPreloadDecoder* preloader,
-    bool* out_preload_hit
+    bool* out_preload_hit,
+    bool prefer_hdr16f
 ) {
-    const auto prepared = prepare_video_tracks(project);
-    const bool is_preview = (std::max(out_width, out_height) <= 1280);
-    auto rgba = render_project_frame_prepared(project, prepared, time_sec, out_width, out_height, decoder_pool, gpu,
-                                              RenderLayerScope::All, is_preview, false, false, preloader, out_preload_hit);
-    if (preloader) {
-        preloader->schedule_next_cut(project, time_sec, std::max(out_width, out_height));
+    out_width = even_dim(out_width);
+    out_height = even_dim(out_height);
+    std::vector<uint8_t> rgba(static_cast<size_t>(out_width) * out_height * 4, 0);
+    if (!render_project_frame_into(
+            project, time_sec, out_width, out_height, rgba.data(), rgba.size(),
+            decoder_pool, gpu, preloader, out_preload_hit, prefer_hdr16f)) {
+        rgba.clear();
     }
     return rgba;
 }

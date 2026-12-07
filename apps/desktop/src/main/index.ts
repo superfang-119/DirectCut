@@ -1149,11 +1149,28 @@ app.whenReady().then(() => {
         ? await addon.renderFrameAsync(timeSec, width, height)
         : addon.renderFrame(timeSec, width, height)
     if (!frame || !frame.rgba) return null
+    // Zero-extra-copy Uint8Array view directly over native Buffer's backing ArrayBuffer
+    const rgbaView =
+      frame.rgba.byteOffset === 0 && frame.rgba.byteLength === frame.rgba.buffer.byteLength
+        ? new Uint8Array(frame.rgba.buffer)
+        : new Uint8Array(frame.rgba.buffer, frame.rgba.byteOffset, frame.rgba.byteLength)
     return {
       width: frame.width,
       height: frame.height,
-      rgba: new Uint8Array(frame.rgba.buffer, frame.rgba.byteOffset, frame.rgba.byteLength),
-      preloadHit: Boolean(frame.preloadHit)
+      rgba: rgbaView,
+      preloadHit: Boolean(frame.preloadHit),
+      ...(typeof frame.transportMode === 'string' ? { transportMode: frame.transportMode } : {}),
+      ...(typeof frame.composeMs === 'number' && Number.isFinite(frame.composeMs) ? { composeMs: frame.composeMs } : {})
+    }
+  })
+
+  ipcMain.handle('preview:transport-stats', () => {
+    const addon = getNativeAddon()
+    if (!addon?.getPreviewTransportStats) return null
+    try {
+      return addon.getPreviewTransportStats()
+    } catch {
+      return null
     }
   })
 

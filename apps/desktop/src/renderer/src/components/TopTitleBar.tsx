@@ -372,6 +372,7 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         </button>
 
         <button
+          data-testid="top-bar-mcp"
           className="pill-btn mono"
           onClick={onOpenMcpModal}
           title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 66} · :${mcpStatus?.port || 47920})`}
@@ -399,6 +400,7 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
                 {liveVerb}
               </span>
               <button
+                data-testid="top-bar-magic"
                 data-magic-anchor="magic-button"
                 className={`pill-btn magic-live-btn ${showMagicBar ? 'active' : ''} ${isWorking ? 'is-working' : ''} ${isWorking && magicBtnHover ? 'is-stop' : ''}`}
                 style={{ '--magic-accent': magicColor } as React.CSSProperties}
@@ -454,6 +456,7 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         )}
 
         <button
+          data-testid="top-bar-settings"
           className={`tool-btn titlebar-settings-btn ${showSettings ? 'active' : ''}`}
           onClick={onToggleSettings}
           title={`${tr.settings} (Ctrl+,)`}
@@ -479,7 +482,12 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           onClearFinished={onClearFinishedExports}
         />
 
-        <button className="pill-btn prominent" onClick={onOpenExport} title={`${wb.scExport} (Ctrl+E)`}>
+        <button
+          data-testid="top-bar-export"
+          className="pill-btn prominent"
+          onClick={onOpenExport}
+          title={`${wb.scExport} (Ctrl+E)`}
+        >
           {tr.exportBtn}
         </button>
       </div>

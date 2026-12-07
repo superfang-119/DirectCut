@@ -4,7 +4,7 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 66-tool MCP surface (v1.6.0) + regression guards (0ms sync race,
+ * verification across the 66-tool MCP surface (v1.7.0) + regression guards (0ms sync race,
  * still-image overlay rendering, histogram PMF math, organize_media folders/hidden, captionFixes,
  * ripple trim, 5-theme system/shortcuts/health/scope_mode UI, remove_silences, get_scopes 3-in-1,
  * import_export_captions SRT/VTT, copy_attributes, project_health_check safe auto-fix, Draft
@@ -15,7 +15,9 @@
  * Magic deep DAG effort/except/reorder/keepOnly/takeOut/beat-sync/SFX, LUT filmstrip & handles,
  * v1.6.0 real ONNX Runtime status + analyze_media onnx_executed/face_boxes, Choreographer V2 &
  * LocalBrain structured intent slots, MediaFolder.diskPath sync_folders/prune, --make-test-clip
- * 10-bit HLG & --open/--seek/--scrub-test startup telemetry),
+ * 10-bit HLG & --open/--seek/--scrub-test startup telemetry,
+ * v1.7.0 dual-slot persistent Staging Ring + OS SharedFrameRing zero-alloc preview transport +
+ * HDR 16F preview toggle + WebGL2-PBO scrub backend),
  * then tears down only the spawned test process.
  */
 
@@ -282,13 +284,13 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.6.0, 66 tools including #65 case_library & #66 model_manager)
+    // 1. Handshake & Tool Surface Count (v1.7.0, 66 tools including #65 case_library & #66 model_manager)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.6.0' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.7.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_6_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.6.0', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_7_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.7.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
@@ -664,7 +666,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.6.0' &&
+        wsSys?.version === '1.7.0' &&
         wsSys?.tool_count >= 66 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
@@ -1615,7 +1617,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '1.6.0',
+            ok: !r.isError && r.parsed?.version === '1.7.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -2065,7 +2067,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     if (existsSync(addonPath)) {
       try {
         addon = require(addonPath)
-        addon.initEngine?.()
+        addon.initEngine?.(resolve(REPO_ROOT, 'native', 'gpu', 'shaders'))
       } catch {
         addon = null
       }
@@ -2482,6 +2484,81 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       v160MagicDetail = `choreo=(steps:${chPlan.steps?.length || 0},waves:${chWaves},v1:${chV1.length},tr:${chTrans.length},aud:${chAud.length}) rawRgba=${rawRgbaOk} localBrain=${localBrainOk}`
     }
 
+    // 11za-v170. v1.7.0 Persistent Dual-Slot Staging Ring + OS SharedFrameRing + getPreviewTransportStats + HDR 16F preview
+    let v170TransportOk = false
+    let v170TransportDetail = 'addon-unavailable'
+    if (addon && typeof addon.renderFrameRawRgbaAsync === 'function' && typeof addon.getPreviewTransportStats === 'function') {
+      const statsBefore = addon.getPreviewTransportStats()
+      const modes = []
+      let allFramesValid = true
+      let minComposeMs = Infinity
+      for (const ts of [0.2, 0.7, 1.2, 1.8]) {
+        const rf = await addon.renderFrameRawRgbaAsync(ts, 640, 360)
+        const okFrame =
+          Boolean(rf) &&
+          rf.width === 640 &&
+          rf.height === 360 &&
+          Buffer.isBuffer(rf.rgba) &&
+          rf.rgba.length === 640 * 360 * 4 &&
+          typeof rf.transportMode === 'string' &&
+          rf.transportMode.length > 0 &&
+          typeof rf.composeMs === 'number' &&
+          rf.composeMs >= 0 &&
+          typeof rf.preloadHit === 'boolean'
+        if (!okFrame) allFramesValid = false
+        modes.push(rf?.transportMode || 'none')
+        if (typeof rf?.composeMs === 'number' && rf.composeMs < minComposeMs) minComposeMs = rf.composeMs
+      }
+
+      // Exercise HDR 16F preview path toggle and restore
+      let hdr16fOk = true
+      let hdr16fUsed = false
+      if (typeof addon.setHdr16fPreview === 'function') {
+        addon.setHdr16fPreview(true)
+        const hdrF = await addon.renderFrameRawRgbaAsync(1.5, 640, 360)
+        hdr16fUsed = Boolean(hdrF?.hdr16f)
+        hdr16fOk =
+          Boolean(hdrF) &&
+          hdrF.width === 640 &&
+          hdrF.height === 360 &&
+          Buffer.isBuffer(hdrF.rgba) &&
+          hdrF.rgba.length === 640 * 360 * 4
+        if (SAVE_FRAMES_DIR && hdr16fOk) {
+          const tmpHdrRgba = join(outDir, 'v170_hdr16f_640x360.rgba')
+          writeFileSync(tmpHdrRgba, hdrF.rgba)
+          try {
+            execSync(
+              `ffmpeg -y -f rawvideo -pixel_format rgba -video_size 640x360 -i "${tmpHdrRgba}" -frames:v 1 "${join(SAVE_FRAMES_DIR, 'v170_hdr16f_preview.png')}" -loglevel error`,
+              { stdio: 'ignore' }
+            )
+          } catch {
+            // optional visual dump
+          }
+        }
+        addon.setHdr16fPreview(false)
+      }
+
+      const statsAfter = addon.getPreviewTransportStats()
+      const reusesDelta = Number(statsAfter.stagingRingReuses || 0) - Number(statsBefore.stagingRingReuses || 0)
+      const sharedOk =
+        statsAfter.sharedRingAvailable === true &&
+        typeof statsAfter.sharedRingName === 'string' &&
+        statsAfter.sharedRingName.length > 0 &&
+        Number(statsAfter.sharedRingSeq || 0) >= 4 &&
+        Number(statsAfter.sharedRingFrames || 0) >= 4
+      v170TransportOk =
+        allFramesValid &&
+        hdr16fOk &&
+        sharedOk &&
+        modes.every((m) => m === 'shared_ring' || m === 'staging_ring_zero_alloc') &&
+        Number(statsAfter.stagingRingSlots || 0) >= 2 &&
+        reusesDelta >= 2 &&
+        Number(statsAfter.framesRendered || 0) >= 5 &&
+        typeof statsAfter.avgComposeMs === 'number' &&
+        statsAfter.avgComposeMs >= 0
+      v170TransportDetail = `mode=${statsAfter.transportMode} ringSlots=${statsAfter.stagingRingSlots} allocs=${statsAfter.stagingRingAllocs} reuses=${statsAfter.stagingRingReuses}(+${reusesDelta}) shmSeq=${statsAfter.sharedRingSeq} hdr16f=${hdr16fUsed} avgMs=${statsAfter.avgComposeMs} minMs=${Number.isFinite(minComposeMs) ? minComposeMs : -1} decoders=${statsAfter.activeDecoders}/${statsAfter.peakDecoders}`
+    }
+
     try {
       addon?.shutdownEngine?.()
     } catch {
@@ -2489,6 +2566,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     }
 
     assertCheck('V160.choreographer_v2_and_local_brain', choreoOk && localBrainOk && rawRgbaOk, v160MagicDetail)
+    assertCheck('V170.preview_transport_ring_and_hdr16f', v170TransportOk, v170TransportDetail)
 
     // 11zb. v1.6.0 MediaFolder.diskPath two-way disk folder sync (add/delete + pruneFolders)
     const v160WatchDir = join(outDir, 'v160_watch_sync_dir')
@@ -2675,7 +2753,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         scrubRes.code === 0 &&
         Boolean(scrubJson?.ok) &&
         Number(scrubJson?.framesRendered ?? 0) >= 8 &&
-        (scrubJson?.backend === 'webgl2' || scrubJson?.backend === '2d')
+        (scrubJson?.backend === 'webgl2-pbo' || scrubJson?.backend === 'webgl2' || scrubJson?.backend === '2d')
       scrubDetail = `rc=${scrubRes.code} timeout=${scrubRes.timedOut} backend=${scrubJson?.backend || 'none'} frames=${scrubJson?.framesRendered ?? 0} avgMs=${scrubJson?.avgFrameMs ?? -1}`
     }
 

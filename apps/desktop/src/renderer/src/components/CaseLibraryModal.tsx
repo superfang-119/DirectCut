@@ -115,6 +115,7 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={ex.casesModalTitle}
+        data-testid="case-library-modal"
         className="modal-sheet case-library-modal"
         onClick={(e) => e.stopPropagation()}
       >

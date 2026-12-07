@@ -454,6 +454,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={ex.exportTitle}
+        data-testid="export-modal"
         className="modal-sheet export-modal"
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>

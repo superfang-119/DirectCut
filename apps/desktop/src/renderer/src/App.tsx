@@ -280,6 +280,9 @@ export function App(): React.ReactElement {
   const webglPresenterRef = useRef<WebGL2PreviewPresenter | null>(null)
   const [previewBackend, setPreviewBackend] = useState<PreviewRenderBackend>('2d')
   const [lastPreloadHit, setLastPreloadHit] = useState<boolean>(false)
+  const [lastTransportMode, setLastTransportMode] = useState<string>('')
+  const [lastComposeMs, setLastComposeMs] = useState<number | null>(null)
+  const lastTelemetryUpdateRef = useRef<number>(0)
   const [diskSyncBusy, setDiskSyncBusy] = useState<boolean>(false)
   const renderInFlightRef = useRef(false)
   const pendingRenderTimeRef = useRef<number | null>(null)
@@ -407,6 +410,18 @@ export function App(): React.ReactElement {
         setPreviewBackend((prev) => (prev === backend ? prev : backend))
         const hit = Boolean(frame.preloadHit)
         setLastPreloadHit((prev) => (prev === hit ? prev : hit))
+        if (typeof frame.transportMode === 'string' && frame.transportMode) {
+          const tm = frame.transportMode
+          setLastTransportMode((prev) => (prev === tm ? prev : tm))
+        }
+        if (typeof frame.composeMs === 'number' && Number.isFinite(frame.composeMs)) {
+          const now = performance.now()
+          if (now - lastTelemetryUpdateRef.current >= 180) {
+            lastTelemetryUpdateRef.current = now
+            const rounded = Math.round(frame.composeMs * 10) / 10
+            setLastComposeMs((prev) => (prev === rounded ? prev : rounded))
+          }
+        }
         videoScopeBus.publishFrame(frame.rgba, frame.width, frame.height)
       }
     } finally {
@@ -447,6 +462,7 @@ export function App(): React.ReactElement {
         const backend = webglPresenterRef.current.present(canvas, frame.rgba, frame.width, frame.height)
         setPreviewBackend((prev) => (prev === backend ? prev : backend))
         setLastPreloadHit((prev) => (prev ? false : prev))
+        setLastComposeMs((prev) => (prev !== null ? null : prev))
       } catch {
         // ignore unreadable source frame
       }
@@ -2458,6 +2474,8 @@ export function App(): React.ReactElement {
           shuttleRate={shuttleRate}
           renderBackend={previewBackend}
           preloadHit={lastPreloadHit}
+          transportMode={lastTransportMode}
+          composeMs={lastComposeMs}
           viewerStageRef={viewerStageRef}
           previewCanvasRef={previewCanvasRef}
           tcDomRef={tcDomRef}

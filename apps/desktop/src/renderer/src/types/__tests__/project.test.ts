@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   amendUndoStep,
   applyTimelineTrimClipsToProject,
@@ -56,6 +59,18 @@ import {
   totalTimelineContentHeight,
   tracksTopOffset
 } from '../../utils/timelineLayout.ts'
+import { computePboPingPongPlan, resolveFallbackPreviewBackend } from '../../utils/webglPreview.ts'
+import {
+  DEFAULT_RELEASE_REPO_SLUG,
+  buildAppcastXml,
+  buildLatestYml,
+  buildSha256Sums,
+  checkVersionConsistency,
+  computeBufferDigests,
+  extractCppMcpVersion,
+  inspectSigningEnv,
+  resolveLatestYmlFilename
+} from '../../../../../../../scripts/release.mjs'
 
 function approx(actual: number, expected: number, eps = 1e-4, msg?: string): void {
   assert.ok(
@@ -825,5 +840,128 @@ describe('v1.6.0 LocalBrain slot validation & MediaFolder.diskPath normalization
     ]
     const norm = normalizeLoadedProject(raw)
     assert.equal(norm.folders?.[0]?.diskPath, 'E:/Shoot/CamA')
+  })
+})
+
+describe('v1.7.0 WebGL2 Dual-PBO ping-pong & fallback policy', () => {
+  it('alternates PBO slots 0 <-> 1, detects realloc on dimension/capacity change, and falls back cleanly', () => {
+    const frameBytes = 1280 * 720 * 4
+    const p0 = computePboPingPongPlan(0, true, frameBytes, 0, true)
+    assert.equal(p0.mode, 'webgl2-pbo')
+    assert.equal(p0.slot, 0)
+    assert.equal(p0.nextSlot, 1)
+    assert.equal(p0.needsRealloc, true)
+
+    const p1 = computePboPingPongPlan(p0.nextSlot, true, frameBytes, frameBytes, false)
+    assert.equal(p1.mode, 'webgl2-pbo')
+    assert.equal(p1.slot, 1)
+    assert.equal(p1.nextSlot, 0)
+    assert.equal(p1.needsRealloc, false)
+
+    const pResize = computePboPingPongPlan(p1.nextSlot, true, 640 * 360 * 4, frameBytes, true)
+    assert.equal(pResize.slot, 0)
+    assert.equal(pResize.needsRealloc, true)
+
+    const noPbo = computePboPingPongPlan(1, false, frameBytes, frameBytes, false)
+    assert.equal(noPbo.mode, 'webgl2')
+    assert.equal(noPbo.needsRealloc, false)
+
+    assert.equal(resolveFallbackPreviewBackend(true, true), 'webgl2-pbo')
+    assert.equal(resolveFallbackPreviewBackend(true, false), 'webgl2')
+    assert.equal(resolveFallbackPreviewBackend(false, false), '2d')
+  })
+})
+
+describe('v1.7.0 release.mjs version parity, signing gate & update metadata generation', () => {
+  it('verifies 3-source version parity and detects skew reliably', () => {
+    assert.equal(extractCppMcpVersion('  {"version", "1.7.0"},\n'), '1.7.0')
+    assert.equal(extractCppMcpVersion('  {"version", "2.0.0-beta.1"},'), '2.0.0-beta.1')
+    assert.equal(extractCppMcpVersion('no version literal here'), null)
+
+    const sandbox = mkdtempSync(join(tmpdir(), 'oer-release-test-'))
+    try {
+      mkdirSync(join(sandbox, 'apps', 'desktop'), { recursive: true })
+      mkdirSync(join(sandbox, 'native', 'mcp', 'src'), { recursive: true })
+      writeFileSync(join(sandbox, 'package.json'), JSON.stringify({ version: '1.7.0' }), 'utf-8')
+      writeFileSync(join(sandbox, 'apps', 'desktop', 'package.json'), JSON.stringify({ version: '1.7.0' }), 'utf-8')
+      writeFileSync(join(sandbox, 'native', 'mcp', 'src', 'mcp_engine.cpp'), '{"version", "1.7.0"},', 'utf-8')
+
+      const okRes = checkVersionConsistency(sandbox)
+      assert.equal(okRes.ok, true)
+      assert.equal(okRes.version, '1.7.0')
+      assert.equal(okRes.mismatches.length, 0)
+
+      writeFileSync(join(sandbox, 'apps', 'desktop', 'package.json'), JSON.stringify({ version: '1.6.0' }), 'utf-8')
+      const badRes = checkVersionConsistency(sandbox)
+      assert.equal(badRes.ok, false)
+      assert.ok(badRes.mismatches.some((m) => m.includes('Version mismatch')))
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces signing env readiness and emits deterministic SHA256SUMS, latest.yml & Sparkle appcast.xml', () => {
+    const emptyEnv = inspectSigningEnv({}, 'all')
+    assert.equal(emptyEnv.allReady, false)
+    assert.ok(emptyEnv.platforms.win.missing.length >= 2)
+    assert.ok(emptyEnv.platforms.mac.missing.length >= 5)
+    assert.ok(emptyEnv.platforms.linux.missing.length >= 1)
+
+    const fullEnv = inspectSigningEnv(
+      {
+        WIN_CSC_LINK: 'cert.p12',
+        WIN_CSC_KEY_PASSWORD: 'secret',
+        CSC_LINK: 'mac.p12',
+        CSC_KEY_PASSWORD: 'secret',
+        APPLE_ID: 'dev@example.com',
+        APPLE_APP_SPECIFIC_PASSWORD: 'xxxx-yyyy',
+        APPLE_TEAM_ID: 'TEAM1234',
+        GPG_PRIVATE_KEY: 'gpg-key'
+      },
+      'all'
+    )
+    assert.equal(fullEnv.allReady, true)
+    // Ensure secret values are never echoed into report arrays
+    const serialized = JSON.stringify(fullEnv)
+    assert.equal(serialized.includes('xxxx-yyyy'), false)
+    assert.equal(serialized.includes('secret'), false)
+
+    const winItem = {
+      filename: 'OpenEditroom-1.7.0-win-x64.exe',
+      os: 'windows',
+      ...computeBufferDigests(Buffer.from('win-installer-bytes'))
+    }
+    const macItem = {
+      filename: 'OpenEditroom-1.7.0-mac-arm64.dmg',
+      os: 'macos',
+      ...computeBufferDigests(Buffer.from('mac-dmg-bytes'))
+    }
+    const sums = buildSha256Sums([winItem, macItem])
+    const lines = sums.trim().split('\n')
+    assert.equal(lines.length, 2)
+    assert.ok(lines[0].endsWith('  OpenEditroom-1.7.0-mac-arm64.dmg'))
+    assert.ok(lines[1].endsWith('  OpenEditroom-1.7.0-win-x64.exe'))
+    assert.match(lines[0], /^[0-9a-f]{64}  /)
+
+    const yml = buildLatestYml({ version: '1.7.0', releaseDate: '2026-12-07T15:00:00Z', files: [winItem] })
+    assert.ok(yml.includes('version: 1.7.0'))
+    assert.ok(yml.includes(`sha512: ${winItem.sha512Base64}`))
+
+    const xml = buildAppcastXml({
+      version: '1.7.0',
+      releaseDate: '2026-12-07T15:00:00Z',
+      items: [winItem, macItem]
+    })
+    assert.equal(DEFAULT_RELEASE_REPO_SLUG, 'superfang-119/OpenEditroom')
+    assert.ok(xml.includes('https://github.com/superfang-119/OpenEditroom/releases'))
+    assert.ok(xml.includes('<sparkle:version>1.7.0</sparkle:version>'))
+    assert.ok(xml.includes(`sparkle:sha256="${winItem.sha256}"`))
+    assert.ok(xml.includes('<sparkle:os>macos</sparkle:os>'))
+
+    // Per-platform electron-updater metadata filename mapping (prevents mac/linux clobbering Windows latest.yml)
+    assert.equal(resolveLatestYmlFilename('win'), 'latest.yml')
+    assert.equal(resolveLatestYmlFilename('all'), 'latest.yml')
+    assert.equal(resolveLatestYmlFilename('mac'), 'latest-mac.yml')
+    assert.equal(resolveLatestYmlFilename('linux'), 'latest-linux.yml')
   })
 })

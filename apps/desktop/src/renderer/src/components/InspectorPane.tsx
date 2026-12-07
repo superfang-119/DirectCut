@@ -289,7 +289,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   ]
 
   return (
-    <aside className="inspector-pane" data-swarm-zone="inspector" data-magic-anchor="inspector">
+    <aside className="inspector-pane" data-testid="inspector-pane" data-swarm-zone="inspector" data-magic-anchor="inspector">
       <div className="pane-header" style={{ position: 'relative' }}>
         <span className="inspector-header-title" title={headerTitle}>
           {headerTitle}
