@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -32,15 +33,110 @@ private:
     std::condition_variable cv_;
 };
 
+/// Bounded concurrency limiter for CPU/IO-heavy background jobs (filmstrip, thumbnail, waveform, scrub cache, AI).
+class BlockingWork {
+public:
+    class Permit {
+    public:
+        Permit() = default;
+        explicit Permit(BlockingWork* owner) : owner_(owner) {}
+        Permit(const Permit&) = delete;
+        Permit& operator=(const Permit&) = delete;
+        Permit(Permit&& o) noexcept : owner_(o.owner_) { o.owner_ = nullptr; }
+        Permit& operator=(Permit&& o) noexcept {
+            if (this != &o) {
+                release();
+                owner_ = o.owner_;
+                o.owner_ = nullptr;
+            }
+            return *this;
+        }
+        ~Permit() { release(); }
+        bool acquired() const { return owner_ != nullptr; }
+        void release() {
+            if (owner_) {
+                owner_->release_slot();
+                owner_ = nullptr;
+            }
+        }
+    private:
+        BlockingWork* owner_ = nullptr;
+    };
+
+    explicit BlockingWork(size_t max_concurrency = 0);
+    static BlockingWork& shared();
+
+    Permit acquire();
+    Permit try_acquire_for(std::chrono::milliseconds timeout);
+    size_t max_concurrency() const { return max_concurrency_; }
+    size_t active_count() const;
+
+private:
+    void release_slot();
+
+    size_t max_concurrency_ = 4;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    size_t active_ = 0;
+};
+
+/// Lightweight 15-second stall detector for decode/index/encode loops (prevents hung FFmpeg/IO tasks).
+class StallGuard {
+public:
+    explicit StallGuard(double timeout_sec = 15.0)
+        : timeout_ns_(static_cast<int64_t>(std::max(0.01, timeout_sec) * 1e9)) {
+        tick();
+    }
+
+    void tick() {
+        last_tick_ns_.store(now_ns(), std::memory_order_release);
+    }
+
+    bool is_stalled() const {
+        return (now_ns() - last_tick_ns_.load(std::memory_order_acquire)) > timeout_ns_;
+    }
+
+    double elapsed_since_tick() const {
+        const int64_t diff = now_ns() - last_tick_ns_.load(std::memory_order_acquire);
+        return std::max(0.0, static_cast<double>(diff) / 1e9);
+    }
+
+    double timeout_sec() const { return static_cast<double>(timeout_ns_) / 1e9; }
+
+private:
+    static int64_t now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
+    }
+
+    int64_t timeout_ns_ = 15000000000LL;
+    std::atomic<int64_t> last_tick_ns_{0};
+};
+
+/// Root directory for persistent media caches (.scrub, .strip, .wave, reversed audio).
+std::string media_cache_root();
+
+/// Deterministic FNV-1a hex stamp derived from (file_path, mtime, file_size) for cache invalidation.
+std::string media_file_stamp_key(const std::string& file_path);
+
 struct WaveformData {
     int peaks_per_sec = 200;
     std::vector<float> peak;
     std::vector<float> rms;
+    std::vector<float> peak_l;
+    std::vector<float> peak_r;
+    std::vector<float> rms_l;
+    std::vector<float> rms_r;
 
     WaveformData mirrored() const {
         WaveformData out = *this;
         std::reverse(out.peak.begin(), out.peak.end());
         std::reverse(out.rms.begin(), out.rms.end());
+        std::reverse(out.peak_l.begin(), out.peak_l.end());
+        std::reverse(out.peak_r.begin(), out.peak_r.end());
+        std::reverse(out.rms_l.begin(), out.rms_l.end());
+        std::reverse(out.rms_r.begin(), out.rms_r.end());
         return out;
     }
 };
@@ -80,6 +176,14 @@ std::vector<uint8_t> render_thumbnail_jpeg(
 std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     const std::string& file_path,
     const std::vector<double>& times_sec,
+    uint32_t max_edge = 160,
+    int quality = 6
+);
+
+/// Extracts adaptive 24..60-frame filmstrip with persistent `.strip` disk cache keyed by (path, mtime, size, max_edge).
+std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(
+    const std::string& file_path,
+    double duration_sec,
     uint32_t max_edge = 160,
     int quality = 6
 );
@@ -133,7 +237,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-/// Pool of up to N persistent VideoDecoderStreams per active project (bounded LRU, fine-grained per-stream lock).
+/// Pool of up to N persistent VideoDecoderStreams per active project (bounded LRU + 2s idle eviction, fine-grained per-stream lock).
 class DecoderPool {
 public:
     explicit DecoderPool(size_t max_streams = 8);
@@ -143,12 +247,17 @@ public:
     bool decode_frame_shared(const std::string& file_path, double target_sec, uint32_t max_long_edge, std::shared_ptr<const VideoFrameRGBA>& out);
     void clear();
 
+    /// Evicts streams untouched for > `max_idle_sec` seconds (default 2.0s) to free decoder handles & GOP RAM.
+    size_t evict_idle(double max_idle_sec = 2.0);
+    size_t active_stream_count() const;
+
 private:
     size_t max_streams_;
-    std::mutex mu_;
+    mutable std::mutex mu_;
     struct StreamSlot {
         std::string key;
         uint64_t last_used = 0;
+        std::chrono::steady_clock::time_point last_access_tp = std::chrono::steady_clock::now();
         std::mutex stream_mu;
         std::unique_ptr<VideoDecoderStream> stream;
         bool opened = false;
@@ -158,15 +267,18 @@ private:
 };
 
 /// 12fps single-file memory-mapped (Win32 MapViewOfFile / POSIX mmap) scrub cache powered by libavcodec MJPEG.
+/// Streams frames directly to disk during build (O(1) RAM) and enforces a 6 GB LRU disk cache cap.
 class ScrubCache {
 public:
+    static constexpr uint64_t kDefaultMaxDiskBytes = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+
     ScrubCache();
     ~ScrubCache();
 
     ScrubCache(const ScrubCache&) = delete;
     ScrubCache& operator=(const ScrubCache&) = delete;
 
-    /// Builds a .scrub file for a video at target_fps (default 12fps, long edge <= max_long_edge).
+    /// Builds a .scrub file for a video at target_fps (default 12fps, long edge <= max_long_edge) via streaming writes.
     static bool build(
         const std::string& media_path,
         const std::string& cache_path,
@@ -174,12 +286,31 @@ public:
         uint32_t max_long_edge = 1280
     );
 
+    /// Deterministic disk path for `media_path`'s `.scrub` file inside `media_cache_root()`.
+    static std::string cache_path_for(const std::string& media_path);
+
+    /// Enforces LRU eviction across `.scrub`/`.strip`/`.wave` files in `cache_dir` (default 6 GB). Returns bytes removed.
+    static uint64_t enforce_disk_lru(const std::string& cache_dir, uint64_t max_bytes = kDefaultMaxDiskBytes);
+
+    /// Hot-path lookup: if a mapped `.scrub` cache exists for `media_path` (at compatible resolution), decodes in <1ms.
+    static bool try_decode_cached_shared(
+        const std::string& media_path,
+        double time_sec,
+        uint32_t max_long_edge,
+        std::shared_ptr<const VideoFrameRGBA>& out_frame
+    );
+
+    /// Closes & drops all cached mmap handles (used before deleting temporary test files on Windows).
+    static void clear_shared_pool();
+
     bool open_mapped(const std::string& cache_path);
     void close();
 
     bool is_open() const;
     uint32_t frame_count() const;
     float fps() const;
+    uint32_t width() const;
+    uint32_t height() const;
 
     /// Zero-seek mmap JPEG slice decode (< 2ms typical).
     bool read_frame_at(double time_sec, VideoFrameRGBA& out_frame) const;
@@ -217,6 +348,8 @@ struct ExportOptions {
     std::string quality = "high";
     /// Use GPU AMD FidelityFX FSR 1.0 (EASU + RCAS) when upscaling cropped/smaller source frames.
     bool upscale_fsr1 = true;
+    /// Encoder watchdog stall timeout in seconds (default 90s; aborts hung encoders cleanly).
+    double stall_timeout_sec = 90.0;
     /// Optional atomic cancellation flag checked between audio/video frames; partial output is deleted on cancel.
     std::atomic<bool>* cancel_flag = nullptr;
     std::function<void(double progress, const std::string& stage)> on_progress;

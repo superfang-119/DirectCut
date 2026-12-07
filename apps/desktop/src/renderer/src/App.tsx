@@ -1,5 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { EngineStatus, ExportQueueJob, McpServerStatus } from '../../preload/index.d'
+import type { EngineStatus, ExportQueueJob, McpServerStatus, TranscriptWordItem } from '../../preload/index.d'
 import { ContextMenu } from './components/ContextMenu'
 import { InspectorPane } from './components/InspectorPane'
 import { MagicNotePopover } from './components/MagicNotePopover'
@@ -13,9 +13,10 @@ import {
   type AudioMeterReadings,
   type SourcePreviewBadge
 } from './components/PreviewStagePane'
+import type { SettingsTabId, TimeDisplayStyle } from './components/SettingsModal'
 import { TimelineCanvas } from './components/TimelineCanvas'
 import { RowScaleBar, ZoomScrollBar } from './components/TimelineScrollBars'
-import { TimelineToolbar, TrackHeaders } from './components/TimelineToolbarAndHeaders'
+import { paintPerTrackLedMeters, TimelineToolbar, TrackHeaders } from './components/TimelineToolbarAndHeaders'
 import { TopTitleBar, type ResolvedTheme, type ThemeMode } from './components/TopTitleBar'
 import { videoScopeBus } from './components/VideoScopesPanel'
 import { useContextMenus } from './hooks/useContextMenus'
@@ -37,6 +38,7 @@ import type { TimelineCanvasHandle } from './types/magicAnim'
 import {
   defaultColorGrade,
   makeDefaultProject,
+  makeUuid,
   normalizeFolderAssetIds,
   normalizeLoadedProject,
   normalizeMagicHistory,
@@ -127,8 +129,14 @@ function computePreviewRenderSize(
   return { w, h }
 }
 
-function formatTimecode(sec: number, fps = 30): string {
+function formatTimecode(sec: number, fps = 30, style: TimeDisplayStyle = 'timecode'): string {
   const clamped = Math.max(0, sec)
+  if (style === 'seconds') {
+    if (clamped < 60) return `${clamped.toFixed(1)}s`
+    const m = Math.floor(clamped / 60)
+    const r = clamped - m * 60
+    return `${m}:${r.toFixed(1).padStart(4, '0')}`
+  }
   const totalFrames = Math.floor(clamped * fps)
   const f = totalFrames % Math.max(1, Math.round(fps))
   const totalSec = Math.floor(totalFrames / Math.max(1, Math.round(fps)))
@@ -172,8 +180,12 @@ export function App(): React.ReactElement {
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showHealthModal, setShowHealthModal] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('general')
   const [showCases, setShowCases] = useState(false)
 
+  const [timeStyle, setTimeStyle] = useState<TimeDisplayStyle>('timecode')
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState(true)
+  const [hideMagic, setHideMagic] = useState(false)
   const [showGuides, setShowGuides] = useState(false)
   const [overlayEnabled, setOverlayEnabled] = useState(true)
   const [showInspectorCaptions, setShowInspectorCaptions] = useState(false)
@@ -182,6 +194,9 @@ export function App(): React.ReactElement {
   const [exportJobs, setExportJobs] = useState<ExportQueueJob[]>([])
   const [statusToast, setStatusToast] = useState<string>('')
   const [aiSearchIds, setAiSearchIds] = useState<Set<string> | null>(null)
+  const [aiSearchSnippets, setAiSearchSnippets] = useState<Record<string, string>>({})
+  const [transcriptsByPath, setTranscriptsByPath] = useState<Record<string, TranscriptWordItem[]>>({})
+  const [transcriptRefreshSeq, setTranscriptRefreshSeq] = useState(0)
   const [libWidth, setLibWidth] = useState<number>(() => computeInitialLibWidth())
   const [timelineHeight, setTimelineHeight] = useState<number>(() => computeInitialTimelineHeight())
   const [searchQuery, setSearchQuery] = useState('')
@@ -428,14 +443,20 @@ export function App(): React.ReactElement {
   )
 
   const handleSkimPreview = useCallback(
-    (timeSec: number | null) => {
+    (timeSec: number | null, scrubAudio = false) => {
       if (timeSec === null) {
+        paintPerTrackLedMeters(null)
         void paintPreviewAt(playheadRef.current)
       } else {
         void paintPreviewAt(timeSec)
+        if (scrubAudio && audioScrubOnRef.current && !isPlaying) {
+          void window.openEditroom?.audioControl('scrub', timeSec).then((snap) => {
+            if (snap) paintPerTrackLedMeters(snap.tracks)
+          })
+        }
       }
     },
-    [paintPreviewAt]
+    [isPlaying, paintPreviewAt]
   )
 
   const showToast = useCallback((msg: string, ms = 3200) => {
@@ -471,6 +492,21 @@ export function App(): React.ReactElement {
     handleChangeTheme(order[(order.indexOf(theme) + 1) % order.length])
   }, [handleChangeTheme, theme])
 
+  const handleChangeTimeStyle = useCallback((nextStyle: TimeDisplayStyle) => {
+    setTimeStyle(nextStyle)
+    void window.openEditroom?.setAppPrefs?.({ timeStyle: nextStyle })
+  }, [])
+
+  const handleToggleAutoSave = useCallback((next: boolean) => {
+    setAutoSaveEnabled(next)
+    void window.openEditroom?.setAppPrefs?.({ autoSave: next })
+  }, [])
+
+  const handleToggleHideMagic = useCallback((next: boolean) => {
+    setHideMagic(next)
+    void window.openEditroom?.setAppPrefs?.({ hideMagic: next })
+  }, [])
+
   const updateReadout = useCallback(
     (
       sec: number,
@@ -478,7 +514,7 @@ export function App(): React.ReactElement {
       peakR: number,
       extra?: { dbL?: number; dbR?: number; peakHoldDbL?: number; peakHoldDbR?: number; clipped?: boolean }
     ) => {
-      if (tcDomRef.current) tcDomRef.current.textContent = formatTimecode(sec, project.fps)
+      if (tcDomRef.current) tcDomRef.current.textContent = formatTimecode(sec, project.fps, timeStyle)
       const dbL = typeof extra?.dbL === 'number' && Number.isFinite(extra.dbL) ? extra.dbL : linearToDbfs(peakL)
       const dbR = typeof extra?.dbR === 'number' && Number.isFinite(extra.dbR) ? extra.dbR : linearToDbfs(peakR)
       const now = performance.now()
@@ -515,10 +551,16 @@ export function App(): React.ReactElement {
         meterClipRef.current.setAttribute('data-clipped', hold.clipLatched ? '1' : '0')
       }
     },
-    [project.fps]
+    [project.fps, timeStyle]
   )
   const updateReadoutRef = useRef(updateReadout)
   updateReadoutRef.current = updateReadout
+
+  useEffect(() => {
+    if (tcDomRef.current) {
+      tcDomRef.current.textContent = formatTimecode(playheadRef.current, project.fps, timeStyle)
+    }
+  }, [project.fps, timeStyle])
 
   const resetMeterClip = useCallback(() => {
     meterHoldRef.current = { holdL: -96, holdR: -96, holdTsL: 0, holdTsR: 0, clipLatched: false }
@@ -542,6 +584,7 @@ export function App(): React.ReactElement {
     setShuttleRate(0)
     setIsPlaying(false)
     await window.openEditroom?.audioControl('pause')
+    paintPerTrackLedMeters(null)
     updateReadout(playheadRef.current, 0, 0)
   }, [updateReadout])
 
@@ -588,8 +631,21 @@ export function App(): React.ReactElement {
     updateReadout,
     showToast,
     onTabsPruned: () => pruneUnusedAssetCachesRef.current(),
-    tabSwitchLockedRef
+    tabSwitchLockedRef,
+    autoSaveEnabled
   })
+
+  const recordMagicHistory = useCallback(
+    (entry: MagicHistoryEntry) => {
+      localSyncSeqRef.current += 1
+      setProject((prev) => ({
+        ...prev,
+        magicHistory: normalizeMagicHistory([entry, ...(prev.magicHistory || [])])
+      }))
+      markDirty()
+    },
+    [markDirty]
+  )
 
   // Media assets hook with automatic ObjectURL / filmstrip / waveform GC & offline detection across all open tabs
   const {
@@ -682,7 +738,8 @@ export function App(): React.ReactElement {
     loadThumbnailsForAssets,
     markDirty,
     paintPreviewAt,
-    showToast
+    showToast,
+    onRecordHistory: recordMagicHistory
   })
 
   const magicEditingLock = magicStage === 'editing' || activeShowPlan !== null
@@ -710,6 +767,7 @@ export function App(): React.ReactElement {
           return nextProj
         })
         markDirty()
+        setTranscriptRefreshSeq((n) => n + 1)
         void paintPreviewAt(playheadRef.current)
       } catch {
         // ignore
@@ -858,6 +916,15 @@ export function App(): React.ReactElement {
       ) {
         setTheme(prefs.theme)
       }
+      if (prefs.timeStyle === 'timecode' || prefs.timeStyle === 'seconds') {
+        setTimeStyle(prefs.timeStyle)
+      }
+      if (typeof prefs.autoSave === 'boolean') {
+        setAutoSaveEnabled(prefs.autoSave)
+      }
+      if (typeof prefs.hideMagic === 'boolean') {
+        setHideMagic(prefs.hideMagic)
+      }
     })
     return () => {
       offProj()
@@ -979,11 +1046,12 @@ export function App(): React.ReactElement {
     }
   }, [])
 
-  // Semantic & quoted-speech media search
+  // Semantic & quoted-speech media search (also extracts spoken snippet lines for MediaLibrary cards)
   useEffect(() => {
     const q = searchQuery.trim()
     if (!q || !window.openEditroom || project.assets.length === 0) {
       setAiSearchIds(null)
+      setAiSearchSnippets({})
       return
     }
     const timer = window.setTimeout(() => {
@@ -993,6 +1061,12 @@ export function App(): React.ReactElement {
       void window.openEditroom.searchMedia(shows, said).then((res) => {
         if (res && Array.isArray(res.found)) {
           setAiSearchIds(new Set(res.found.map((f) => f.asset_id)))
+          const snippets: Record<string, string> = {}
+          for (const f of res.found) {
+            const firstSaid = f.said?.find((s) => s.words && s.words.trim().length > 0)
+            if (firstSaid) snippets[f.asset_id] = firstSaid.words.trim()
+          }
+          setAiSearchSnippets(snippets)
         }
       })
     }, 180)
@@ -1006,7 +1080,13 @@ export function App(): React.ReactElement {
       timelineRef.current?.invalidateDynamic()
       updateReadout(clamped, 0, 0)
       void window.openEditroom?.audioControl('seek', clamped)
-      if (scrubAudio && audioScrubOnRef.current && !isPlaying) void window.openEditroom?.audioControl('scrub', clamped)
+      if (scrubAudio && audioScrubOnRef.current && !isPlaying) {
+        void window.openEditroom?.audioControl('scrub', clamped).then((snap) => {
+          if (snap) paintPerTrackLedMeters(snap.tracks)
+        })
+      } else if (!isPlaying) {
+        paintPerTrackLedMeters(null)
+      }
       void paintPreviewAt(clamped)
     },
     [isPlaying, paintPreviewAt, updateReadout]
@@ -1153,6 +1233,7 @@ export function App(): React.ReactElement {
         const snap = await window.openEditroom.audioControl('poll')
         if (!isLoopingRef.current && snap.timelineSec >= rangeEnd - 0.02) {
           playheadRef.current = rangeEnd
+          paintPerTrackLedMeters(null)
           updateReadout(rangeEnd, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
           void paintPreviewAt(rangeEnd)
           await window.openEditroom.audioControl('pause')
@@ -1161,6 +1242,7 @@ export function App(): React.ReactElement {
           return
         }
         playheadRef.current = isLoopingRef.current ? snap.timelineSec % maxT : Math.min(maxT, snap.timelineSec)
+        paintPerTrackLedMeters(snap.tracks)
         updateReadout(playheadRef.current, snap.peakL, snap.peakR, {
           dbL: snap.dbL,
           dbR: snap.dbR,
@@ -1172,6 +1254,7 @@ export function App(): React.ReactElement {
         const nextT = playheadRef.current + dt * rate
         if (rate < 0 && nextT <= 0) {
           playheadRef.current = 0
+          paintPerTrackLedMeters(null)
           updateReadout(0, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
           void paintPreviewAt(0)
           setShuttleRate(0)
@@ -1181,6 +1264,7 @@ export function App(): React.ReactElement {
         if (rate > 0 && nextT >= rangeEnd) {
           if (!isLoopingRef.current || rate > 1) {
             playheadRef.current = rangeEnd
+            paintPerTrackLedMeters(null)
             updateReadout(rangeEnd, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
             void paintPreviewAt(rangeEnd)
             setShuttleRate(0)
@@ -1191,6 +1275,7 @@ export function App(): React.ReactElement {
         } else {
           playheadRef.current = Math.max(0, nextT)
         }
+        paintPerTrackLedMeters(null)
         // Strictly report silence (0 / -96 dB) when audio engine is unavailable or shuttling off-1x
         updateReadout(playheadRef.current, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
       }
@@ -1276,6 +1361,8 @@ export function App(): React.ReactElement {
     appendAssetsToTimeline,
     handleDropAssetAt,
     handleDropAssetsAt,
+    handleDropGeneratorAt,
+    handleDropCubeOnClip,
     handleDeleteMediaAssets,
     handleMatchSequenceToAsset,
     handleAddTitle,
@@ -1361,9 +1448,54 @@ export function App(): React.ReactElement {
     [handleDeleteMediaAssets]
   )
 
+  // Import files & directories recursively; automatically groups dropped folders into MediaFolders
+  const importPathsWithFolders = useCallback(
+    async (rawPaths: string[]): Promise<MediaAsset[]> => {
+      if (rawPaths.length === 0) return []
+      const scanned = await window.openEditroom?.scanMediaPaths?.(rawPaths)
+      const filesToImport = scanned ? scanned.files : rawPaths
+      if (filesToImport.length === 0) return []
+      const imported = await importFiles(filesToImport)
+      if (scanned && scanned.folderGroups.length > 0 && imported && imported.length > 0) {
+        const pathToId = new Map<string, string>()
+        for (const a of imported) {
+          pathToId.set(a.path.replace(/\\/g, '/').toLowerCase(), a.id)
+        }
+        mutateProject((prev) => {
+          const nextFolders = [...(prev.folders ?? [])]
+          let changed = false
+          for (const grp of scanned.folderGroups) {
+            const matchedIds = grp.files
+              .map((fp) => pathToId.get(fp.replace(/\\/g, '/').toLowerCase()))
+              .filter((id): id is string => Boolean(id))
+            if (matchedIds.length === 0) continue
+            const existingIdx = nextFolders.findIndex((f) => f.name.toLowerCase() === grp.name.toLowerCase())
+            if (existingIdx >= 0) {
+              const curIds = normalizeFolderAssetIds(nextFolders[existingIdx])
+              const merged = Array.from(new Set([...curIds, ...matchedIds]))
+              nextFolders[existingIdx] = { ...nextFolders[existingIdx], assetIDs: merged }
+            } else {
+              nextFolders.push({ id: makeUuid(), name: grp.name, assetIDs: matchedIds })
+            }
+            changed = true
+          }
+          return changed ? { ...prev, folders: nextFolders } : prev
+        })
+      }
+      return imported ?? []
+    },
+    [importFiles, mutateProject]
+  )
+
   const handleDropExternalFilesAt = useCallback(
     async (paths: string[], startSec: number, trackId?: string) => {
-      const imported = await importFiles(paths)
+      const cubePath = paths.find((p) => /\.cube$/i.test(p))
+      const mediaCandidates = paths.filter((p) => !/\.cube$/i.test(p))
+      if (cubePath && mediaCandidates.length === 0) {
+        handleDropCubeOnClip(selectedClipIdRef.current, cubePath)
+        return
+      }
+      const imported = await importPathsWithFolders(mediaCandidates)
       if (!imported || imported.length === 0) return
       // Allow React state ref to settle with new assets before dropping onto timeline
       window.setTimeout(() => {
@@ -1374,7 +1506,45 @@ export function App(): React.ReactElement {
         )
       }, 20)
     },
-    [importFiles, handleDropAssetsAt]
+    [importPathsWithFolders, handleDropAssetsAt, handleDropCubeOnClip]
+  )
+
+  const handleDropToTrackHeader = useCallback(
+    (trackId: string, _kind: 'video' | 'audio', dt: DataTransfer) => {
+      // Find end of existing clips on that track, or place at playhead
+      const existingOnTrack = projectRef.current.clips.filter((c) => c.trackID === trackId)
+      const trackEnd = existingOnTrack.reduce((m, c) => Math.max(m, c.start + c.duration), 0)
+      const dropStart = existingOnTrack.length > 0 ? trackEnd : playheadRef.current
+
+      const genKind = dt.getData('application/x-openeditroom-generator')
+      if (genKind === 'text' || genKind === 'solid') {
+        handleDropGeneratorAt(genKind, dropStart, trackId)
+        return
+      }
+      const multiRaw = dt.getData('application/x-openeditroom-assets')
+      if (multiRaw) {
+        try {
+          const ids = JSON.parse(multiRaw) as string[]
+          if (Array.isArray(ids) && ids.length > 0) {
+            handleDropAssetsAt(ids, dropStart, trackId)
+            return
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const assetId = dt.getData('application/x-openeditroom-asset') || draggingAssetRef.current?.id
+      if (assetId) {
+        handleDropAssetAt(assetId, dropStart, trackId)
+        return
+      }
+      const files = Array.from(dt.files)
+      const paths = files.map((f) => window.openEditroom?.getPathForFile(f)).filter(Boolean)
+      if (paths.length > 0) {
+        void handleDropExternalFilesAt(paths, dropStart, trackId)
+      }
+    },
+    [handleDropAssetAt, handleDropAssetsAt, handleDropExternalFilesAt, handleDropGeneratorAt]
   )
 
   const {
@@ -1424,6 +1594,144 @@ export function App(): React.ReactElement {
     showToast
   })
 
+  const toggleAudioScrubbing = useCallback(() => {
+    setAudioScrubOn((prev) => {
+      const next = !prev
+      audioScrubOnRef.current = next
+      showToast(
+        language === 'zh-CN'
+          ? next
+            ? '音频擦洗：已开启'
+            : '音频擦洗：已关闭'
+          : next
+            ? 'Audio Scrubbing: On'
+            : 'Audio Scrubbing: Off',
+        1500
+      )
+      return next
+    })
+  }, [language, showToast])
+
+  const openSettingsAtTab = useCallback((tab: SettingsTabId = 'general') => {
+    setSettingsInitialTab(tab)
+    setShowSettings(true)
+  }, [])
+
+  // Subscribe to native macOS / Windows / Linux application menu actions
+  const menuActionRef = useRef<(action: string, payload?: unknown) => void>(() => {})
+  menuActionRef.current = (action: string, payload?: unknown) => {
+    const activeEl = document.activeElement as HTMLElement | null
+    const inTextInput = Boolean(
+      activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+    )
+    switch (action) {
+      case 'newTab':
+        createNewTab()
+        break
+      case 'openProject':
+        void handleOpenRoom()
+        break
+      case 'openRecent':
+        if (typeof payload === 'string' && payload) void openExternalRoomFile(payload, false)
+        break
+      case 'saveProject':
+        void handleSaveRoom(false)
+        break
+      case 'saveProjectAs':
+        void handleSaveRoom(true)
+        break
+      case 'importMedia':
+        void window.openEditroom?.openImportDialog().then(importFiles)
+        break
+      case 'openExport':
+        setShowExport(true)
+        break
+      case 'settings':
+        openSettingsAtTab('general')
+        break
+      case 'checkUpdates':
+        openSettingsAtTab('updates')
+        void window.openEditroom?.checkForUpdates?.()
+        break
+      case 'undo':
+        if (!inTextInput) doUndo()
+        break
+      case 'redo':
+        if (!inTextInput) doRedo()
+        break
+      case 'cutClips':
+        if (!inTextInput) handleCutClips()
+        break
+      case 'copyClips':
+        if (!inTextInput) handleCopyClips()
+        break
+      case 'pasteClips':
+        if (!inTextInput) handlePasteClips()
+        break
+      case 'duplicateClips':
+        if (!inTextInput) handleDuplicateClips()
+        break
+      case 'deleteClips':
+        if (!inTextInput && selectedClipIdsRef.current.size > 0) handleDeleteClips(selectedClipIdsRef.current, false)
+        break
+      case 'rippleDeleteClips':
+        if (!inTextInput && selectedClipIdsRef.current.size > 0) handleDeleteClips(selectedClipIdsRef.current, true)
+        break
+      case 'split':
+        handleTimelineSplit()
+        break
+      case 'rippleTrimHead':
+        handleRippleTrim('head')
+        break
+      case 'rippleTrimTail':
+        handleRippleTrim('tail')
+        break
+      case 'addTitle':
+        handleAddTitle()
+        break
+      case 'addSolid':
+        handleAddSolid()
+        break
+      case 'closeGaps':
+        handleCloseGaps()
+        break
+      case 'zoomIn':
+        setTimelinePps((p) => Math.min(600, Math.round(p * 1.25)))
+        break
+      case 'zoomOut':
+        setTimelinePps((p) => Math.max(12, Math.round(p / 1.25)))
+        break
+      case 'zoomFit':
+        setFitSignal((v) => v + 1)
+        break
+      case 'toggleFullscreen':
+        toggleFullscreenViewer()
+        break
+      case 'toggleGuides':
+        setShowGuides((v) => !v)
+        break
+      case 'toggleAudioScrub':
+        toggleAudioScrubbing()
+        break
+      case 'shortcuts':
+        setShowShortcuts(true)
+        break
+      default:
+        break
+    }
+  }
+
+  useEffect(() => {
+    const off = window.openEditroom?.onMenuAction?.(({ action, payload }) => {
+      menuActionRef.current(action, payload)
+    })
+    return () => off?.()
+  }, [])
+
   useEditorShortcuts({
     projectRef,
     playheadRef,
@@ -1464,26 +1772,13 @@ export function App(): React.ReactElement {
     mutateProject,
     onToggleFullscreen: toggleFullscreenViewer,
     onExitFullscreen: () => applyFullscreenViewer(false),
-    onToggleAudioScrubbing: () => {
-      setAudioScrubOn((prev) => {
-        const next = !prev
-        audioScrubOnRef.current = next
-        showToast(
-          language === 'zh-CN'
-            ? next
-              ? '音频擦洗：已开启'
-              : '音频擦洗：已关闭'
-            : next
-              ? 'Audio Scrubbing: On'
-              : 'Audio Scrubbing: Off',
-          1500
-        )
-        return next
-      })
-    },
+    onToggleAudioScrubbing: toggleAudioScrubbing,
     onOpenExport: () => setShowExport(true),
     onToggleMagicBar: () => setShowMagicBar((v) => !v),
-    onToggleSettings: () => setShowSettings((v) => !v),
+    onToggleSettings: () => {
+      setSettingsInitialTab('general')
+      setShowSettings((v) => !v)
+    },
     onToggleShortcuts: () => setShowShortcuts((v) => !v),
     onZoomIn: () => setTimelinePps((p) => Math.min(600, Math.round(p * 1.25))),
     onZoomOut: () => setTimelinePps((p) => Math.max(12, Math.round(p / 1.25))),
@@ -1531,6 +1826,26 @@ export function App(): React.ReactElement {
   )
   const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
 
+  // Load word-level transcript JSONs for C1 dynamic caption flow when caption track is active or refreshed
+  const assetPathsKey = useMemo(
+    () => project.assets.filter((a) => a.kind === 'video' || a.kind === 'audio').map((a) => a.path).join('\n'),
+    [project.assets]
+  )
+  const captionOverridesCount = project.captions?.overrides?.length ?? 0
+  useEffect(() => {
+    if (!showCaptionRow || !assetPathsKey || !window.openEditroom?.readTranscripts) return
+    let cancelled = false
+    const paths = assetPathsKey.split('\n').filter(Boolean)
+    void window.openEditroom.readTranscripts(paths, projectPath || undefined).then((map) => {
+      if (!cancelled && map && typeof map === 'object') {
+        setTranscriptsByPath(map)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [showCaptionRow, assetPathsKey, projectPath, transcriptRefreshSeq, captionOverridesCount])
+
   // Repaint preview canvas immediately whenever DOM canvas resolution or fullscreen state changes
   // (HTMLCanvasElement clears its bitmap whenever width/height attributes mutate).
   useEffect(() => {
@@ -1539,7 +1854,10 @@ export function App(): React.ReactElement {
     })
     return () => cancelAnimationFrame(raf)
   }, [previewRenderDims.w, previewRenderDims.h, fullscreenViewer, paintPreviewAt])
-  const totalDurationFormatted = useMemo(() => formatTimecode(totalDur, project.fps), [totalDur, project.fps])
+  const totalDurationFormatted = useMemo(
+    () => formatTimecode(totalDur, project.fps, timeStyle),
+    [totalDur, project.fps, timeStyle]
+  )
 
   const handleOpenImport = useCallback(() => {
     void window.openEditroom?.openImportDialog().then(importFiles)
@@ -1590,9 +1908,11 @@ export function App(): React.ReactElement {
         const paths = files.map((f) => window.openEditroom?.getPathForFile(f)).filter(Boolean)
         if (paths.length > 0) {
           const roomPaths = paths.filter((p) => /\.(room|cutplay)$/i.test(p))
-          const mediaPaths = paths.filter((p) => !/\.(room|cutplay)$/i.test(p))
+          const cubePaths = paths.filter((p) => /\.cube$/i.test(p))
+          const mediaPaths = paths.filter((p) => !/\.(room|cutplay|cube)$/i.test(p))
           for (const rp of roomPaths) void openExternalRoomFile(rp, false)
-          if (mediaPaths.length > 0) void importFiles(mediaPaths)
+          if (cubePaths.length > 0) handleDropCubeOnClip(selectedClipIdRef.current, cubePaths[0])
+          if (mediaPaths.length > 0) void importPathsWithFolders(mediaPaths)
         }
       }}
     >
@@ -1633,7 +1953,10 @@ export function App(): React.ReactElement {
         }}
         onAbortMagic={handleAbortMagic}
         onAutoEdit={() => void handleAutoEdit()}
-        onToggleSettings={() => setShowSettings((v) => !v)}
+        onToggleSettings={() => {
+          setSettingsInitialTab('general')
+          setShowSettings((v) => !v)
+        }}
         onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenExport={() => setShowExport(true)}
         exportJobs={exportJobs}
@@ -1648,6 +1971,8 @@ export function App(): React.ReactElement {
             if (Array.isArray(next)) setExportJobs(next)
           })
         }}
+        hideMagic={hideMagic}
+        autoSaveEnabled={autoSaveEnabled}
       />
 
       {statusToast && (
@@ -1683,6 +2008,7 @@ export function App(): React.ReactElement {
           thumbs={thumbs}
           filmstrips={filmstrips}
           assetBpm={assetBpm}
+          aiSearchSnippets={aiSearchSnippets}
           searchQuery={searchQuery}
           mediaFilter={mediaFilter}
           activeFolderId={activeFolderId}
@@ -1795,6 +2121,10 @@ export function App(): React.ReactElement {
           onCommit={handleCommitInspectorEdit}
           onSeek={(t) => seekTo(t)}
           onToast={(msg) => showToast(msg, 2600)}
+          onCopyClipAttrs={handleCopyAttributes}
+          onPasteClipAttrs={handlePasteAttributes}
+          onReverseClip={handleReverseSelected}
+          onRevealClipAsset={handleRevealSelectedInMedia}
         />
       </div>
 
@@ -1826,6 +2156,7 @@ export function App(): React.ReactElement {
           snapOn={snapOn}
           stickyOn={stickyOn}
           skimOn={skimOn}
+          audioScrubOn={audioScrubOn}
           inPoint={project.inPoint}
           outPoint={project.outPoint}
           totalDuration={totalDur}
@@ -1845,6 +2176,7 @@ export function App(): React.ReactElement {
           onToggleSnap={() => setSnapOn((v) => !v)}
           onToggleSticky={() => setStickyOn((v) => !v)}
           onToggleSkim={() => setSkimOn((v) => !v)}
+          onToggleAudioScrub={toggleAudioScrubbing}
           onSeekTo={(sec) => seekTo(sec)}
           onClearInOut={() => {
             mutateProject((prev) => ({ ...prev, inPoint: undefined, outPoint: undefined }))
@@ -1869,6 +2201,7 @@ export function App(): React.ReactElement {
             onLiveProject={liveProject}
             onCommitLive={commitLive}
             onDeleteTrack={handleDeleteTrack}
+            onDropToTrackHeader={handleDropToTrackHeader}
           />
 
           <TimelineCanvas
@@ -1885,11 +2218,13 @@ export function App(): React.ReactElement {
             snapOn={snapOn}
             stickyOn={stickyOn}
             skimOn={skimOn}
+            audioScrubOn={audioScrubOn}
             isPlaying={isPlaying}
             themeKey={resolvedTheme}
             pps={timelinePps}
             rowHeight={timelineRowHeight}
             scrollX={timelineScrollX}
+            transcriptsByPath={transcriptsByPath}
             onScrollXChange={setTimelineScrollX}
             onViewportWidthChange={setTimelineViewportW}
             onPpsChange={setTimelinePps}
@@ -1914,6 +2249,8 @@ export function App(): React.ReactElement {
             onLiveProject={liveProject}
             onDropAssetAt={handleDropAssetAt}
             onDropAssetsAt={handleDropAssetsAt}
+            onDropGeneratorAt={handleDropGeneratorAt}
+            onDropCubeOnClip={handleDropCubeOnClip}
             onDropExternalFilesAt={(paths, startSec, trackId) => void handleDropExternalFilesAt(paths, startSec, trackId)}
             onOpenExternalRoomFile={(path) => void openExternalRoomFile(path, false)}
             onSkimPreview={handleSkimPreview}
@@ -1963,17 +2300,25 @@ export function App(): React.ReactElement {
             language={language}
             theme={theme}
             resolvedTheme={resolvedTheme}
+            initialTab={settingsInitialTab}
+            timeStyle={timeStyle}
+            autoSaveEnabled={autoSaveEnabled}
+            hideMagic={hideMagic}
             swarmEnabled={swarmEnabled}
             mcpPort={mcpStatus?.port || 47920}
             mcpToolCount={mcpStatus?.toolCount ?? 65}
             onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
             onChangeTheme={handleChangeTheme}
+            onChangeTimeStyle={handleChangeTimeStyle}
+            onToggleAutoSave={handleToggleAutoSave}
+            onToggleHideMagic={handleToggleHideMagic}
             onToggleSwarm={(next) => {
               setSwarmEnabled(next)
               void window.openEditroom?.setMagicConfig?.({ swarmEnabled: next })
             }}
             onOpenMcp={() => setShowMcpModal(true)}
             onOpenShortcuts={() => setShowShortcuts(true)}
+            onToast={showToast}
             onClose={() => setShowSettings(false)}
           />
         )}
@@ -2031,14 +2376,8 @@ export function App(): React.ReactElement {
             swarmEnabled={swarmEnabled}
             onSwarmEnabledChange={setSwarmEnabled}
             onClose={() => setShowMagicBar(false)}
-            onRecordHistory={(entry: MagicHistoryEntry) => {
-              localSyncSeqRef.current += 1
-              setProject((prev) => ({
-                ...prev,
-                magicHistory: normalizeMagicHistory([entry, ...(prev.magicHistory || [])])
-              }))
-              markDirty()
-            }}
+            onAutoEdit={() => void handleAutoEdit()}
+            onRecordHistory={recordMagicHistory}
             onToast={(msg) => showToast(msg, 3200)}
             onMagicStageChange={handleMagicStageEvent}
             onStartShowPlan={(plan) => triggerShowPlan(plan)}

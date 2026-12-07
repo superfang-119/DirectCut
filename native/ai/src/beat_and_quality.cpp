@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -539,6 +541,17 @@ ClipSample measure_rgba_frame(
         s.utility = true;
     }
 
+    // Face count detection (pure C++ multi-scale YCbCr skin + facial contrast detector; 0 external deps).
+    s.faces = detect_faces_rgba(rgba, width, height);
+
+    // Local aesthetic score [-1..1] combining balanced exposure, colour harmony, sharpness and face presence.
+    const double exp_bal = 1.0 - std::min(1.0, std::abs(s.luma - 0.48) / 0.42);
+    const double sharp_n = std::clamp(std::log1p(std::max(0.0, s.sharpness)) / 7.0, 0.0, 1.0);
+    const double color_n = std::clamp(s.color / 0.85, 0.0, 1.0);
+    const double face_b = s.faces > 0 ? 0.18 : 0.0;
+    const double util_p = s.utility.value_or(false) ? -0.45 : 0.0;
+    s.aesthetic = std::clamp((exp_bal * 0.38 + sharp_n * 0.34 + color_n * 0.28 + face_b + util_p) * 2.0 - 1.0, -1.0, 1.0);
+
     return s;
 }
 
@@ -577,13 +590,43 @@ std::optional<ClipAnalysis> analyze_clip_file(
         }
     }
 
+    auto permit = BlockingWork::shared().acquire();
+    PlaybackGate::shared().wait_until_idle();
+
     ClipAnalysis out;
-    std::error_code ec;
-    const auto ftime = fs::last_write_time(utf8_to_path(file_path), ec);
-    if (!ec) {
-        const auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
-            ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
-        out.created_epoch_sec = sctp.time_since_epoch().count();
+    auto parse_iso8601_epoch = [](const std::string& iso) -> std::optional<int64_t> {
+        if (iso.size() < 19) return std::nullopt;
+        std::tm tm{};
+        int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
+        if (std::sscanf(iso.c_str(), "%d-%d-%d%*c%d:%d:%d", &Y, &M, &D, &h, &m, &sec) == 6 && Y >= 1970) {
+            tm.tm_year = Y - 1900;
+            tm.tm_mon = M - 1;
+            tm.tm_mday = D;
+            tm.tm_hour = h;
+            tm.tm_min = m;
+            tm.tm_sec = sec;
+#ifdef _WIN32
+            const time_t t = _mkgmtime(&tm);
+#else
+            const time_t t = timegm(&tm);
+#endif
+            if (t > 0) return static_cast<int64_t>(t);
+        }
+        return std::nullopt;
+    };
+
+    const auto probed_meta = probe_media_file(file_path);
+    if (probed_meta.ok && !probed_meta.creation_time.empty()) {
+        out.created_epoch_sec = parse_iso8601_epoch(probed_meta.creation_time);
+    }
+    if (!out.created_epoch_sec.has_value()) {
+        std::error_code ec;
+        const auto ftime = fs::last_write_time(utf8_to_path(file_path), ec);
+        if (!ec) {
+            const auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
+                ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+            out.created_epoch_sec = sctp.time_since_epoch().count();
+        }
     }
 
     std::vector<uint8_t> prev_gray;
@@ -593,11 +636,11 @@ std::optional<ClipAnalysis> analyze_clip_file(
         out.duration = 5.0;
         out.samples.push_back(measure_rgba_frame(f.rgba.data(), f.width, f.height, 0.0, prev_gray));
     } else {
-        const auto probed = probe_media_file(file_path);
-        if (!probed.ok || probed.asset.duration <= 0.2) return std::nullopt;
-        out.duration = probed.asset.duration;
+        if (!probed_meta.ok || probed_meta.asset.duration <= 0.2) return std::nullopt;
+        out.duration = probed_meta.asset.duration;
         const double step = std::max(0.25, out.duration / 60.0);
         for (double t = step * 0.5; t < out.duration - 0.04; t += step) {
+            PlaybackGate::shared().wait_until_idle();
             VideoFrameRGBA f;
             if (!decoders.decode_frame(file_path, t, 320, f)) continue;
             out.samples.push_back(measure_rgba_frame(f.rgba.data(), f.width, f.height, t, prev_gray));

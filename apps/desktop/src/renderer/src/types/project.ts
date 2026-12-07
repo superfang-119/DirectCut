@@ -852,6 +852,297 @@ export function normalizeMagicHistory(raw: unknown): MagicHistoryEntry[] | undef
   return normalized.length > 0 ? normalized.slice(0, 20) : undefined
 }
 
+export interface DynamicCaptionBlock {
+  id: string
+  start: number
+  end: number
+  text: string
+  source: 'override' | 'transcript'
+  origTime?: number
+  assetId?: string
+  rawWords?: string
+}
+
+export function hasCustomColorGrade(g: ColorGrade | undefined): boolean {
+  if (!g || g.off) return false
+  return (
+    Boolean(g.look) ||
+    Math.abs(g.exposure) > 1e-3 ||
+    Math.abs(g.contrast) > 1e-3 ||
+    Math.abs(g.saturation) > 1e-3 ||
+    Math.abs(g.temperature) > 1e-3 ||
+    Math.abs(g.tint) > 1e-3 ||
+    Math.abs(g.shadows.x) > 1e-3 ||
+    Math.abs(g.shadows.y) > 1e-3 ||
+    Math.abs(g.midtones.x) > 1e-3 ||
+    Math.abs(g.midtones.y) > 1e-3 ||
+    Math.abs(g.highlights.x) > 1e-3 ||
+    Math.abs(g.highlights.y) > 1e-3 ||
+    Math.abs(g.shadowsLevel) > 1e-3 ||
+    Math.abs(g.midtonesLevel) > 1e-3 ||
+    Math.abs(g.highlightsLevel) > 1e-3
+  )
+}
+
+/**
+ * Ensures enough duration & neighbor clearance on the same track so a centered transition
+ * of `desiredDuration` can sit cleanly across the cut boundary.
+ */
+export function applyTimelineTrimClipsToProject(
+  prev: Project,
+  edits: Array<{ clipId: string; start: number; duration: number; sourceStart: number }>,
+  originClips: Map<string, Clip>,
+  stickyTrackId?: string,
+  stickySide: 'left' | 'right' = 'right'
+): { project: Project; shiftedClipIds: string[] } {
+  if (edits.length === 0) return { project: prev, shiftedClipIds: [] }
+  const map = new Map(edits.map((e) => [e.clipId, e]))
+  const shiftedClipIds: string[] = []
+
+  const stickyShifts: Array<{ trackID: string; boundary: number; delta: number; side: 'left' | 'right' }> = []
+  for (const e of edits) {
+    const cur = prev.clips.find((c) => c.id === e.clipId)
+    if (!cur || isTrackLocked(prev, cur.trackID)) continue
+    if (!originClips.has(e.clipId)) {
+      originClips.set(e.clipId, cloneClipDeep(cur))
+    }
+    if (stickyTrackId && (cur.trackID === stickyTrackId || edits.length > 1)) {
+      const oldEnd = cur.start + cur.duration
+      if (stickySide === 'left') {
+        // Use per-frame duration delta (never cumulative e.start - cur.start!) so continuous dragging never compounds shifts.
+        const durDelta = Math.max(1e-3, e.duration) - cur.duration
+        if (Math.abs(durDelta) > 1e-4) {
+          stickyShifts.push({ trackID: cur.trackID, boundary: oldEnd, delta: durDelta, side: 'left' })
+        }
+      } else {
+        const delta = e.start + Math.max(1e-3, e.duration) - oldEnd
+        if (Math.abs(delta) > 1e-4) {
+          stickyShifts.push({ trackID: cur.trackID, boundary: oldEnd, delta, side: 'right' })
+        }
+      }
+    }
+  }
+
+  const nextClips = prev.clips.map((c) => {
+    const ed = map.get(c.id)
+    if (ed && !isTrackLocked(prev, c.trackID)) {
+      const origin = originClips.get(c.id) ?? c
+      const nextDur = Math.max(1e-3, ed.duration)
+      const isHead =
+        Math.abs(ed.start + nextDur - (origin.start + origin.duration)) < 0.02 &&
+        Math.abs(ed.start - origin.start) > 1e-4
+      const isTail =
+        Math.abs(ed.start - origin.start) < 1e-4 && Math.abs(nextDur - origin.duration) > 1e-4
+      let computedSource = ed.sourceStart >= 0 ? ed.sourceStart : c.sourceStart
+      if (isHead && clipPlaysSource(origin) && origin.ramp) {
+        computedSource = Math.max(0, clipSourceTimeAt(origin, ed.start))
+      }
+      let nextTf = origin.transform
+      if (isHead && nextTf) nextTf = shiftClipTransform(nextTf, ed.start - origin.start, nextDur)
+      else if (isTail && nextTf) nextTf = fitClipTransform(nextTf, nextDur)
+
+      const isStickyLeft = Boolean(stickyTrackId && stickySide === 'left' && (c.trackID === stickyTrackId || edits.length > 1))
+      const finalStart = isStickyLeft ? Math.max(0, origin.start) : Math.max(0, ed.start)
+      return clampClipFades({
+        ...c,
+        start: finalStart,
+        duration: nextDur,
+        sourceStart: computedSource,
+        transform: nextTf
+      })
+    }
+    if (stickyShifts.length > 0 && !isTrackLocked(prev, c.trackID)) {
+      let shift = 0
+      for (const ss of stickyShifts) {
+        if (ss.trackID !== c.trackID) continue
+        if (c.start >= ss.boundary - 0.02) shift += ss.delta
+      }
+      if (Math.abs(shift) > 1e-4) {
+        shiftedClipIds.push(c.id)
+        return { ...c, start: Math.max(0, c.start + shift) }
+      }
+    }
+    return c
+  })
+
+  return { project: { ...prev, clips: nextClips }, shiftedClipIds }
+}
+
+export function makeRoomForTransitions(
+  p: Project,
+  clipId: string,
+  desiredDuration: number,
+  kind: Transition['kind'] = 'dissolve'
+): Project {
+  const target = p.clips.find((c) => c.id === clipId)
+  if (!target || isTrackLocked(p, target.trackID)) return p
+
+  const minAllowed = 0.08
+  const maxAllowed = Math.max(minAllowed, Math.min(4.0, target.duration * 0.9))
+  let nextDur = Math.max(minAllowed, Math.min(maxAllowed, Math.round(desiredDuration * 100) / 100))
+
+  // Locate immediate preceding clip on the same track near the seam
+  const sameTrack = p.clips
+    .filter((c) => c.trackID === target.trackID && c.id !== target.id)
+    .sort((a, b) => a.start - b.start)
+  let prevClip: Clip | null = null
+  for (const c of sameTrack) {
+    if (c.start + c.duration <= target.start + 0.06) prevClip = c
+  }
+
+  let shiftTargetLeft = 0
+  if (prevClip) {
+    const gap = target.start - (prevClip.start + prevClip.duration)
+    // Close tiny accidental gap at the cut seam so centered transition spans cleanly across both clips
+    if (gap > 0.005 && gap <= 0.35) {
+      shiftTargetLeft = gap
+    }
+    const maxShared = Math.max(minAllowed, Math.min(prevClip.duration * 0.9, target.duration * 0.9))
+    nextDur = Math.min(nextDur, Math.round(maxShared * 100) / 100)
+  }
+
+  const nextClips = p.clips.map((c) => {
+    if (c.id === target.id) {
+      return {
+        ...c,
+        start: Math.max(0, c.start - shiftTargetLeft),
+        transitionIn: { kind, duration: nextDur }
+      }
+    }
+    if (shiftTargetLeft > 1e-4 && c.trackID === target.trackID && c.start >= target.start - 1e-4) {
+      return { ...c, start: Math.max(0, c.start - shiftTargetLeft) }
+    }
+    return c
+  })
+
+  return { ...p, clips: nextClips }
+}
+
+/**
+ * Builds dynamic C1 caption blocks by merging word-level Transcripts/*.json mapped through
+ * timeline clip source ranges + project.captionFixes replacements + manual captions.overrides.
+ */
+export function buildDynamicCaptionBlocks(
+  project: Project,
+  transcriptsByPath: Record<string, Array<{ start: number; end: number; text: string }>>
+): DynamicCaptionBlock[] {
+  const blocks: DynamicCaptionBlock[] = []
+  const fixes = project.captionFixes ?? {}
+
+  const applyCaptionFixesText = (raw: string, assetId?: string): string => {
+    let text = raw
+    for (const [k, v] of Object.entries(fixes)) {
+      if (typeof v === 'string' && k.trim()) {
+        const escaped = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        text = text.replace(new RegExp(escaped, 'gi'), v)
+      }
+    }
+    if (assetId && Array.isArray(fixes[assetId])) {
+      // Asset-scoped range overrides applied directly when matching block window
+      return text
+    }
+    return text
+  }
+
+  const assetById = new Map(project.assets.map((a) => [a.id, a]))
+  const mediaClips = project.clips
+    .filter((c) => (c.kind === 'video' || c.kind === 'audio') && c.assetID)
+    .sort((a, b) => a.start - b.start)
+
+  const seenLinkIds = new Set<string>()
+  for (const clip of mediaClips) {
+    if (clip.linkID) {
+      if (seenLinkIds.has(clip.linkID)) continue
+      seenLinkIds.add(clip.linkID)
+    }
+    const asset = clip.assetID ? assetById.get(clip.assetID) : undefined
+    if (!asset) continue
+    const words = transcriptsByPath[asset.path]
+    if (!words || words.length === 0) continue
+
+    const sp = Math.max(0.05, Math.abs(clip.speed || 1))
+    const srcStart = clip.sourceStart
+    const srcEnd = srcStart + clipSourceLength(clip)
+    const mapped: Array<{ t0: number; t1: number; text: string }> = []
+
+    for (const w of words) {
+      const wMid = (w.start + w.end) * 0.5
+      if (wMid < srcStart - 0.05 || wMid > srcEnd + 0.05) continue
+      const t0 = clip.start + Math.max(0, (w.start - srcStart) / sp)
+      const t1 = clip.start + Math.min(clip.duration, Math.max(0.05, (w.end - srcStart) / sp))
+      if (t1 <= t0 + 0.01) continue
+      mapped.push({ t0, t1, text: w.text })
+    }
+
+    // Group words into readable blocks (~max 6 words / 28 chars or >0.45s silence gap)
+    let curWords: string[] = []
+    let blockStart = 0
+    let blockEnd = 0
+    const flush = (idx: number): void => {
+      if (curWords.length === 0) return
+      const rawJoined = curWords.join(' ')
+      let text = applyCaptionFixesText(rawJoined, asset.id)
+      const assetFixes = fixes[asset.id]
+      if (Array.isArray(assetFixes)) {
+        const localMid = (blockStart + blockEnd) * 0.5 - clip.start
+        const srcMid = srcStart + localMid * sp
+        const hit = assetFixes.find(
+          (f) =>
+            typeof f.start === 'number' &&
+            typeof f.end === 'number' &&
+            typeof f.text === 'string' &&
+            srcMid >= f.start - 0.15 &&
+            srcMid <= f.end + 0.15
+        )
+        if (hit && hit.text) text = hit.text
+      }
+      blocks.push({
+        id: `tr:${clip.id}:${idx}`,
+        start: blockStart,
+        end: Math.max(blockStart + 0.25, blockEnd),
+        text,
+        source: 'transcript',
+        assetId: asset.id,
+        rawWords: rawJoined
+      })
+      curWords = []
+    }
+
+    let bIdx = 0
+    for (const m of mapped) {
+      const curLen = curWords.join(' ').length
+      if (
+        curWords.length > 0 &&
+        (m.t0 - blockEnd > 0.45 || curWords.length >= 6 || curLen + m.text.length > 28)
+      ) {
+        flush(bIdx++)
+      }
+      if (curWords.length === 0) blockStart = m.t0
+      blockEnd = m.t1
+      curWords.push(m.text)
+    }
+    flush(bIdx)
+  }
+
+  // Merge manual caption overrides (overrides take precedence over overlapping transcript blocks)
+  const overrides = [...(project.captions?.overrides ?? [])].sort((a, b) => a.time - b.time)
+  for (let i = 0; i < overrides.length; i++) {
+    const ov = overrides[i]
+    const next = overrides[i + 1]
+    const end = ov.time + Math.min(3.0, next ? Math.max(0.25, next.time - ov.time - 0.05) : 2.4)
+    blocks.push({
+      id: `ov:${i}:${ov.time.toFixed(3)}`,
+      start: ov.time,
+      end,
+      text: ov.text,
+      source: 'override',
+      origTime: ov.time
+    })
+  }
+
+  return blocks.sort((a, b) => a.start - b.start)
+}
+
 export function normalizeLoadedProject(raw: Project): Project {
   const nextClips = (raw.clips ?? []).map((c) => {
     let changed = false

@@ -100,6 +100,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [loudnessIdx, setLoudnessIdx] = useState(1) // Default -14 LUFS
   const [rangeOnly, setRangeOnly] = useState(false)
   const [previewTime, setPreviewTime] = useState(() => Math.max(0, Math.min(totalDur, initialTimeSec)))
+  const [previewPlaying, setPreviewPlaying] = useState(false)
+  const [exportFilename, setExportFilename] = useState(() =>
+    (projectName.replace(/\.(room|cutplay)$/i, '').trim() || 'OpenEditroom_Export').replace(/[<>:"/\\|?*]+/g, '_')
+  )
+  const [exportDir, setExportDir] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('openeditroom.lastExportDir') || ''
+    } catch {
+      return ''
+    }
+  })
+  const [targetExists, setTargetExists] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const dialogRef = useDialogA11y(true, onClose, { busy: exporting })
@@ -132,6 +144,76 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       ? Math.max(0.1, (project.outPoint ?? totalDur) - (project.inPoint ?? 0))
       : totalDur
 
+  // Load persisted default export folder on open
+  useEffect(() => {
+    let alive = true
+    void window.openEditroom?.getDefaultExportDir?.().then((dir) => {
+      if (!alive || !dir) return
+      setExportDir((cur) => {
+        if (cur) return cur
+        try {
+          window.localStorage.setItem('openeditroom.lastExportDir', dir)
+        } catch {
+          // ignore
+        }
+        return dir
+      })
+    })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const fullOutputPath = useMemo(() => {
+    if (!exportDir.trim()) return ''
+    const cleanName = (exportFilename.trim() || 'OpenEditroom_Export').replace(/[<>:"/\\|?*]+/g, '_')
+    const ext = format
+    const withExt = cleanName.toLowerCase().endsWith(`.${ext}`) ? cleanName : `${cleanName}.${ext}`
+    const sep = exportDir.includes('\\') ? '\\' : '/'
+    return exportDir.endsWith(sep) ? `${exportDir}${withExt}` : `${exportDir}${sep}${withExt}`
+  }, [exportDir, exportFilename, format])
+
+  // Real-time overwrite warning check when fullOutputPath changes
+  useEffect(() => {
+    if (!fullOutputPath || !window.openEditroom?.fileExists) {
+      setTargetExists(false)
+      return
+    }
+    let alive = true
+    const timer = window.setTimeout(() => {
+      void window.openEditroom?.fileExists?.(fullOutputPath).then((exists) => {
+        if (alive) setTargetExists(Boolean(exists))
+      })
+    }, 140)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+    }
+  }, [fullOutputPath])
+
+  // Independent inline preview player loop inside ExportModal
+  useEffect(() => {
+    if (!previewPlaying || !isVideoContainer) return
+    let alive = true
+    let lastTs = performance.now()
+    const startBound = hasRange && rangeOnly ? (project.inPoint ?? 0) : 0
+    const endBound = hasRange && rangeOnly ? (project.outPoint ?? totalDur) : Math.max(0.1, totalDur)
+    const timer = window.setInterval(() => {
+      if (!alive) return
+      const now = performance.now()
+      const dt = Math.min(0.12, (now - lastTs) / 1000)
+      lastTs = now
+      setPreviewTime((cur) => {
+        const next = cur + dt
+        return next >= endBound ? startBound : next
+      })
+    }, 42)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [previewPlaying, isVideoContainer, hasRange, rangeOnly, project.inPoint, project.outPoint, totalDur])
+
   const estSize = useMemo(
     () => estimateExportSizeLabel(format, codec, quality, noAudio, dims.w, dims.h, project.fps, effectiveDuration),
     [format, codec, quality, noAudio, dims.w, dims.h, project.fps, effectiveDuration]
@@ -147,31 +229,54 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return { w, h }
   }, [project.width, project.height])
 
-  // Render live preview frame via native WGSL engine whenever previewTime changes
+  const renderInFlightRef = useRef(false)
+  const pendingPreviewTimeRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Render live preview frame via native WGSL engine with latest-frame-wins serialization (prevents IPC/GPU queue pileup)
   useEffect(() => {
     if (!isVideoContainer) return
-    let alive = true
-    const run = async (): Promise<void> => {
-      const api = window.openEditroom
-      const canvas = previewCanvasRef.current
-      if (!api || !canvas) return
-      const frame = await api.renderFrame(previewTime, previewDims.w, previewDims.h)
-      if (!alive || !frame || !frame.rgba || frame.rgba.byteLength < frame.width * frame.height * 4) return
-      const ctx = canvas.getContext('2d')
-      if (!ctx) return
-      canvas.width = frame.width
-      canvas.height = frame.height
-      const img = new ImageData(
-        new Uint8ClampedArray(frame.rgba.buffer as ArrayBuffer, frame.rgba.byteOffset, frame.rgba.byteLength),
-        frame.width,
-        frame.height
-      )
-      ctx.putImageData(img, 0, 0)
+    const pump = async (t: number): Promise<void> => {
+      if (renderInFlightRef.current) {
+        pendingPreviewTimeRef.current = t
+        return
+      }
+      renderInFlightRef.current = true
+      try {
+        const api = window.openEditroom
+        const canvas = previewCanvasRef.current
+        if (!api || !canvas) return
+        const frame = await api.renderFrame(t, previewDims.w, previewDims.h)
+        if (!mountedRef.current || !frame || !frame.rgba || frame.rgba.byteLength < frame.width * frame.height * 4) return
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return
+        if (canvas.width !== frame.width || canvas.height !== frame.height) {
+          canvas.width = frame.width
+          canvas.height = frame.height
+        }
+        const img = new ImageData(
+          new Uint8ClampedArray(frame.rgba.buffer as ArrayBuffer, frame.rgba.byteOffset, frame.rgba.byteLength),
+          frame.width,
+          frame.height
+        )
+        ctx.putImageData(img, 0, 0)
+      } finally {
+        renderInFlightRef.current = false
+        if (mountedRef.current && pendingPreviewTimeRef.current !== null) {
+          const nextT = pendingPreviewTimeRef.current
+          pendingPreviewTimeRef.current = null
+          void pump(nextT)
+        }
+      }
     }
-    void run()
-    return () => {
-      alive = false
-    }
+    void pump(previewTime)
   }, [isVideoContainer, previewTime, previewDims.w, previewDims.h])
 
   // Compute interactive WYSIWYG reframe box geometry inside previewDims
@@ -232,10 +337,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   }
 
+  const handlePickExportDir = async (): Promise<void> => {
+    const picked = await window.openEditroom?.pickExportDir?.(exportDir || undefined)
+    if (!picked) return
+    setExportDir(picked)
+    try {
+      window.localStorage.setItem('openeditroom.lastExportDir', picked)
+    } catch {
+      // ignore
+    }
+  }
+
   const handleExport = async (): Promise<void> => {
+    setPreviewPlaying(false)
     setExporting(true)
     const roomJson = JSON.stringify({ version: 1, project })
-    const baseName = projectName.replace(/\.(room|cutplay)$/i, '') || 'OpenEditroom_Export'
+    const baseName =
+      (exportFilename.trim() || projectName.replace(/\.(room|cutplay)$/i, '') || 'OpenEditroom_Export').replace(
+        /[<>:"/\\|?*]+/g,
+        '_'
+      )
 
     try {
       if (format === 'fcpxml') {
@@ -274,7 +395,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         targetLufs,
         reframeX,
         reframeY,
-        upscaleFsr1
+        upscaleFsr1,
+        ...(fullOutputPath ? { outputPath: fullOutputPath } : {})
       }
 
       if (window.openEditroom.enqueueExport) {
@@ -300,9 +422,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       )
       const res = await window.openEditroom.exportProject(roomJson, exportOpts)
       if (res.ok) {
+        const lufsVal = typeof res.measuredLufs === 'number' ? res.measuredLufs : undefined
+        const peakVal = typeof res.truePeakDbtp === 'number' ? res.truePeakDbtp : undefined
         const luPart =
-          typeof res.measuredLufs === 'number'
-            ? ` · ${res.measuredLufs.toFixed(1)} LUFS / ${(res.truePeakDbtp ?? -1).toFixed(2)} dBTP`
+          lufsVal !== undefined || peakVal !== undefined
+            ? ` · ${lufsVal !== undefined ? `${lufsVal.toFixed(1)} LUFS` : ''}${lufsVal !== undefined && peakVal !== undefined ? ' / ' : ''}${peakVal !== undefined ? `${peakVal.toFixed(2)} dBTP` : ''}`
             : ''
         setStatusMsg(`Exported (${res.encoder} · ${res.framesWritten} frames · ${res.durationSec.toFixed(2)}s${luPart})`)
       } else {
@@ -402,22 +526,90 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               )}
             </div>
             <div className="export-preview-scrub">
-              <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)' }}>
+              <button
+                type="button"
+                className={`tool-btn mono ${previewPlaying ? 'active' : ''}`}
+                style={{ height: 22, padding: '0 8px', flexShrink: 0 }}
+                onClick={() => setPreviewPlaying((v) => !v)}
+                title={previewPlaying ? (language === 'zh-CN' ? '暂停预览' : 'Pause preview') : (language === 'zh-CN' ? '播放预览' : 'Play preview')}
+              >
+                {previewPlaying ? '⏸' : '▶'}
+              </button>
+              <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>
                 {isReframed ? wb.exportDragReframeHint : wb.exportPreviewHint}
               </span>
               <input
                 type="range"
                 min={0}
                 max={Math.max(0.1, totalDur)}
-                step={0.05}
+                step={0.04}
                 value={previewTime}
-                onChange={(e) => setPreviewTime(Number(e.target.value))}
+                onChange={(e) => {
+                  setPreviewPlaying(false)
+                  setPreviewTime(Number(e.target.value))
+                }}
                 style={{ flex: 1 }}
               />
-              <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)', minWidth: 38, textAlign: 'right' }}>
-                {previewTime.toFixed(1)}s
+              <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)', minWidth: 68, textAlign: 'right' }}>
+                {previewTime.toFixed(1)}s / {totalDur.toFixed(1)}s
               </span>
             </div>
+          </div>
+        )}
+
+        {/* Inline Filename + Remembered Export Directory + Overwrite Warning */}
+        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="param-row" style={{ gridTemplateColumns: '108px 1fr auto' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{language === 'zh-CN' ? '文件名' : 'Filename'}</span>
+              <input
+                type="text"
+                className="inspector-input mono"
+                value={exportFilename}
+                onChange={(e) => setExportFilename(e.target.value)}
+                placeholder="OpenEditroom_Export"
+              />
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>.{format}</span>
+            </div>
+            <div className="param-row" style={{ gridTemplateColumns: '108px 1fr auto' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{language === 'zh-CN' ? '保存位置' : 'Location'}</span>
+              <span
+                className="mono"
+                title={exportDir || (language === 'zh-CN' ? '导出时选择目录' : 'Choose folder on export')}
+                style={{
+                  fontSize: 11,
+                  color: exportDir ? 'var(--text)' : 'var(--text-faint)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  padding: '4px 6px',
+                  borderRadius: 5,
+                  background: 'var(--field)',
+                  border: '1px solid var(--stroke)'
+                }}
+              >
+                {exportDir || (language === 'zh-CN' ? '导出时询问路径…' : 'Ask on export…')}
+              </span>
+              <button type="button" className="tool-btn" onClick={() => void handlePickExportDir()}>
+                {language === 'zh-CN' ? '更改…' : 'Browse…'}
+              </button>
+            </div>
+            {targetExists && (
+              <div
+                style={{
+                  fontSize: 11,
+                  padding: '5px 8px',
+                  borderRadius: 5,
+                  background: 'rgba(245, 166, 35, 0.14)',
+                  border: '1px solid rgba(245, 166, 35, 0.55)',
+                  color: '#f5c542'
+                }}
+              >
+                {language === 'zh-CN'
+                  ? '⚠ 目标目录中已存在同名文件，开始导出将直接覆写原文件。'
+                  : '⚠ A file with this name already exists at the destination and will be overwritten.'}
+              </div>
+            )}
           </div>
         )}
 

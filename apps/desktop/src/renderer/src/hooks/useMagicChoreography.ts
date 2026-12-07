@@ -15,7 +15,7 @@ import {
   type MagicStageState,
   type TimelineCanvasHandle
 } from '../types/magicAnim'
-import type { MediaAsset, Project } from '../types/project'
+import type { MagicHistoryEntry, MediaAsset, Project } from '../types/project'
 
 interface UseMagicChoreographyOptions {
   language: AppLanguage
@@ -40,6 +40,7 @@ interface UseMagicChoreographyOptions {
   markDirty: () => void
   paintPreviewAt: (t: number) => Promise<void>
   showToast: (msg: string, ms?: number) => void
+  onRecordHistory?: (entry: MagicHistoryEntry) => void
 }
 
 interface PreShowSnapshot {
@@ -70,7 +71,8 @@ export function useMagicChoreography({
   loadThumbnailsForAssets,
   markDirty,
   paintPreviewAt,
-  showToast
+  showToast,
+  onRecordHistory
 }: UseMagicChoreographyOptions) {
   const ex = getExtraTranslations(language)
 
@@ -252,12 +254,25 @@ export function useMagicChoreography({
         }
       }
 
+      const commitPlanHistory = (): void => {
+        if (plan.historyEntry && onRecordHistory) {
+          onRecordHistory({
+            id: crypto.randomUUID(),
+            time: Date.now(),
+            prompt: plan.historyEntry.prompt,
+            mode: plan.historyEntry.mode,
+            summary: plan.historyEntry.summary
+          })
+        }
+      }
+
       if (draftTok && window.openEditroom?.commitMagicDraft) {
         // Deferred draft commit: only commit to C++ live project once the show finishes cleanly!
         void window.openEditroom.commitMagicDraft(draftTok, true).then((res) => {
           const committedProj = parseProjectSafe(res?.roomJson) ?? fallbackFinalProj
           if (res?.ok && committedProj) {
             applyShowFinalProject(committedProj, isResetPlan, false)
+            commitPlanHistory()
             if (isResetPlan) setFitSignal((n) => n + 1)
             finishNote()
           } else {
@@ -275,9 +290,10 @@ export function useMagicChoreography({
         void paintPreviewAt(playheadRef.current)
       }
 
+      commitPlanHistory()
       finishNote()
     },
-    [applyShowFinalProject, ex.magicStatusEditing, paintPreviewAt, playheadRef, scheduleMagicNote, setFitSignal, timelineRef]
+    [applyShowFinalProject, ex.magicStatusEditing, onRecordHistory, paintPreviewAt, playheadRef, scheduleMagicNote, setFitSignal, timelineRef]
   )
 
   const handleMagicStageEvent = useCallback(

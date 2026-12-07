@@ -41,6 +41,7 @@ struct CompositeLayer {
     std::optional<ChromaKey> green_screen;
     std::optional<ClipMask> mask;
     std::optional<DropShadow> drop_shadow;
+    bool enable_fsr1 = false; // per-layer GPU AMD FSR 1.0 sharpen/upscale when enlarged or low-res source
 };
 
 /// Cross-platform WebGPU compositor powered by wgpu-native + single-source WGSL shaders.
@@ -56,6 +57,8 @@ public:
     GpuAdapterSummary initialize(const std::string& shader_dir);
 
     bool is_ready() const;
+    bool is_hdr16f_ready() const;
+    bool is_separable_shadow_ready() const;
     const GpuAdapterSummary& summary() const;
 
     /// Releases transient 4K ping-pong, source texture pools, and readback buffers after heavy export jobs.
@@ -70,8 +73,18 @@ public:
     );
 
     /// Composites ordered bottom-to-top layers into an RGBA8 canvas using composite_layer.wgsl
-    /// (with opaque full-canvas occlusion culling, aspect-fit, transform, LUT, wipe, and SourceOver).
+    /// (with opaque full-canvas occlusion culling, aspect-fit, transform, LUT, wipe, separable shadow, per-layer FSR1, and SourceOver).
+    /// Automatically engages RGBA16Float linear HDR working space + 64^3 Float16 LUT when `linear_hdr_16f` is true
+    /// or any layer uses non-standard HDR/Log source color.
     std::vector<uint8_t> compose_frame(
+        const std::vector<CompositeLayer>& layers,
+        uint32_t out_width,
+        uint32_t out_height,
+        bool linear_hdr_16f = false
+    );
+
+    /// Composites layers in true 16-bit floating-point linear HDR working space (`RGBA16Float`) and returns raw half-float pixels.
+    std::vector<uint16_t> compose_frame_rgba16f(
         const std::vector<CompositeLayer>& layers,
         uint32_t out_width,
         uint32_t out_height

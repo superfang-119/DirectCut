@@ -5,6 +5,7 @@ import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
   applyClipAttributesToProject,
+  applyTimelineTrimClipsToProject,
   clampClipFades,
   clampTransformOffsets,
   clipPlaysSource,
@@ -22,6 +23,7 @@ import {
   fitClipTransform,
   freezeClipAtPlayhead,
   isTrackLocked,
+  makeRoomForTransitions,
   makeUuid,
   normalizeFolderAssetIds,
   normalizeLoadedProject,
@@ -189,10 +191,122 @@ export function useTimelineActions({
     selectSingleClip(primaryClipId)
   }, [mutateProject, selectSingleClip])
 
+  const handleDropGeneratorAt = useCallback(
+    (kind: 'text' | 'solid', startSec: number, trackId?: string) => {
+      const start = Math.max(0, startSec)
+      const duration = 3.0
+      const newId = makeUuid()
+      mutateProject((prev) => {
+        let nextProj = prev
+        let targetTrackId = trackId
+        if (targetTrackId === '__new_video__') {
+          const newTrack: Track = {
+            id: makeUuid(),
+            kind: 'video',
+            hidden: false,
+            muted: false,
+            gainDB: 0,
+            solo: false,
+            locked: false,
+            duckDB: -12
+          }
+          nextProj = { ...nextProj, videoTracks: [...nextProj.videoTracks, newTrack] }
+          targetTrackId = newTrack.id
+        } else if (!targetTrackId || isTrackLocked(nextProj, targetTrackId)) {
+          targetTrackId = findAvailableVideoTrack(nextProj, start, duration, kind === 'text')
+        }
+        const clip: Clip =
+          kind === 'text'
+            ? {
+                id: newId,
+                trackID: targetTrackId,
+                kind: 'text',
+                start,
+                duration,
+                sourceStart: 0,
+                speed: 1,
+                fadeIn: 0.2,
+                fadeOut: 0.2,
+                gainDB: 0,
+                color: { r: 0, g: 0, b: 0, a: 0 },
+                text: defaultTextStyle('New Title')
+              }
+            : {
+                id: newId,
+                trackID: targetTrackId,
+                kind: 'solid',
+                start,
+                duration,
+                sourceStart: 0,
+                speed: 1,
+                fadeIn: 0.2,
+                fadeOut: 0.2,
+                gainDB: 0,
+                color: { r: 0.16, g: 0.28, b: 0.42, a: 1 },
+                text: defaultTextStyle('Text'),
+                grade: defaultColorGrade()
+              }
+        return resolveOverlapsInProject({ ...nextProj, clips: [...nextProj.clips, clip] }, new Set([newId]))
+      })
+      selectSingleClip(newId)
+    },
+    [mutateProject, selectSingleClip]
+  )
+
+  const handleDropCubeOnClip = useCallback(
+    (clipId: string | null, cubePath: string) => {
+      if (!cubePath) return
+      const targetIds = clipId
+        ? new Set([clipId])
+        : selectedClipIdsRef.current.size > 0
+          ? selectedClipIdsRef.current
+          : selectedClipIdRef.current
+            ? new Set([selectedClipIdRef.current])
+            : new Set<string>()
+      if (targetIds.size === 0) {
+        showToast(language === 'zh-CN' ? '请将 .cube LUT 拖放到视频/图片片段上' : 'Drop .cube LUT onto a video/image clip', 2200)
+        return
+      }
+      mutateProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (!targetIds.has(c.id) || isTrackLocked(prev, c.trackID) || c.kind === 'audio' || c.kind === 'text') return c
+          return {
+            ...c,
+            grade: { ...(c.grade ?? defaultColorGrade()), look: cubePath, lookIntensity: c.grade?.lookIntensity || 1 }
+          }
+        })
+      }))
+      const lutName = cubePath.split(/[\\/]/).pop() || 'LUT'
+      showToast(language === 'zh-CN' ? `已应用 3D LUT：${lutName}` : `Applied 3D LUT: ${lutName}`, 2200)
+    },
+    [language, mutateProject, selectedClipIdRef, selectedClipIdsRef, showToast]
+  )
+
   const handleDropAssetAt = useCallback((assetId: string, startSec: number, trackId?: string) => {
     const asset = projectRef.current.assets.find((a) => a.id === assetId)
     if (!asset) return
-    const res = dropAssetOntoTimeline(projectRef.current, asset, startSec, trackId)
+    let curProj = projectRef.current
+    let resolvedTrackId = trackId
+    if (trackId === '__new_video__' || trackId === '__new_audio__') {
+      const kind: 'video' | 'audio' = trackId === '__new_audio__' ? 'audio' : 'video'
+      const created: Track = {
+        id: makeUuid(),
+        kind,
+        hidden: false,
+        muted: false,
+        gainDB: 0,
+        solo: false,
+        locked: false,
+        duckDB: -12
+      }
+      curProj =
+        kind === 'video'
+          ? { ...curProj, videoTracks: [...curProj.videoTracks, created] }
+          : { ...curProj, audioTracks: [...curProj.audioTracks, created] }
+      resolvedTrackId = created.id
+    }
+    const res = dropAssetOntoTimeline(curProj, asset, startSec, resolvedTrackId)
     if (!res.primaryClipId) {
       showToast(ex.toastTrackLocked, 2000)
       return
@@ -862,66 +976,21 @@ export function useTimelineActions({
   const handleTimelineTrimClips = useCallback(
     (
       edits: Array<{ clipId: string; start: number; duration: number; sourceStart: number }>,
-      stickyTrackId?: string
+      stickyTrackId?: string,
+      stickySide: 'left' | 'right' = 'right'
     ) => {
       if (edits.length === 0) return
-      const map = new Map(edits.map((e) => [e.clipId, e]))
       for (const e of edits) pendingOverlapKeepIdsRef.current.add(e.clipId)
       liveProject((prev) => {
-        const stickyShifts: Array<{ trackID: string; oldEnd: number; delta: number }> = []
-        for (const e of edits) {
-          const cur = prev.clips.find((c) => c.id === e.clipId)
-          if (!cur || isTrackLocked(prev, cur.trackID)) continue
-          if (!trimOriginClipsRef.current.has(e.clipId)) {
-            trimOriginClipsRef.current.set(e.clipId, cloneClipDeep(cur))
-          }
-          if (stickyTrackId && (cur.trackID === stickyTrackId || edits.length > 1)) {
-            const oldEnd = cur.start + cur.duration
-            const delta = e.start + e.duration - oldEnd
-            if (Math.abs(delta) > 1e-4) {
-              stickyShifts.push({ trackID: cur.trackID, oldEnd, delta })
-            }
-          }
-        }
-        return {
-          ...prev,
-          clips: prev.clips.map((c) => {
-            const ed = map.get(c.id)
-            if (ed && !isTrackLocked(prev, c.trackID)) {
-              const origin = trimOriginClipsRef.current.get(c.id) ?? c
-              const isHead =
-                Math.abs(ed.start + ed.duration - (origin.start + origin.duration)) < 0.02 &&
-                Math.abs(ed.start - origin.start) > 1e-4
-              const isTail =
-                Math.abs(ed.start - origin.start) < 1e-4 && Math.abs(ed.duration - origin.duration) > 1e-4
-              let computedSource = ed.sourceStart >= 0 ? ed.sourceStart : c.sourceStart
-              if (isHead && clipPlaysSource(origin) && origin.ramp) {
-                computedSource = Math.max(0, clipSourceTimeAt(origin, ed.start))
-              }
-              let nextTf = origin.transform
-              if (isHead && nextTf) nextTf = shiftClipTransform(nextTf, ed.start - origin.start, ed.duration)
-              else if (isTail && nextTf) nextTf = fitClipTransform(nextTf, ed.duration)
-              return clampClipFades({
-                ...c,
-                start: Math.max(0, ed.start),
-                duration: Math.max(1e-3, ed.duration),
-                sourceStart: computedSource,
-                transform: nextTf
-              })
-            }
-            if (stickyShifts.length > 0 && !isTrackLocked(prev, c.trackID)) {
-              let shift = 0
-              for (const ss of stickyShifts) {
-                if (ss.trackID === c.trackID && c.start >= ss.oldEnd - 0.02) shift += ss.delta
-              }
-              if (Math.abs(shift) > 1e-4) {
-                pendingOverlapKeepIdsRef.current.add(c.id)
-                return { ...c, start: Math.max(0, c.start + shift) }
-              }
-            }
-            return c
-          })
-        }
+        const { project: nextProj, shiftedClipIds } = applyTimelineTrimClipsToProject(
+          prev,
+          edits,
+          trimOriginClipsRef.current,
+          stickyTrackId,
+          stickySide
+        )
+        for (const sid of shiftedClipIds) pendingOverlapKeepIdsRef.current.add(sid)
+        return nextProj
       })
     },
     [liveProject]
@@ -990,14 +1059,11 @@ export function useTimelineActions({
 
   const handleSetClipTransitionDurationLive = useCallback(
     (clipId: string, nextDur: number) => {
-      liveProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) => {
-          if (c.id !== clipId || !c.transitionIn || isTrackLocked(prev, c.trackID)) return c
-          const clamped = Math.max(0.08, Math.min(Math.min(4, c.duration * 0.9), Math.round(nextDur * 100) / 100))
-          return { ...c, transitionIn: { ...c.transitionIn, duration: clamped } }
-        })
-      }))
+      liveProject((prev) => {
+        const target = prev.clips.find((c) => c.id === clipId)
+        if (!target || !target.transitionIn || isTrackLocked(prev, target.trackID)) return prev
+        return makeRoomForTransitions(prev, clipId, nextDur, target.transitionIn.kind)
+      })
     },
     [liveProject]
   )
@@ -1292,13 +1358,22 @@ export function useTimelineActions({
   const handleAddDissolveToSelected = useCallback(() => {
     const targets = getSelectionSet()
     if (targets.size === 0) return
-    mutateProject((prev) => ({
-      ...prev,
-      clips: prev.clips.map((c) => {
-        if (!targets.has(c.id) || c.kind === 'audio' || isTrackLocked(prev, c.trackID)) return c
-        return { ...c, transitionIn: c.transitionIn ? undefined : { kind: 'dissolve', duration: 0.5 } }
-      })
-    }))
+    mutateProject((prev) => {
+      let nextProj = prev
+      for (const id of targets) {
+        const c = nextProj.clips.find((cl) => cl.id === id)
+        if (!c || c.kind === 'audio' || isTrackLocked(nextProj, c.trackID)) continue
+        if (c.transitionIn) {
+          nextProj = {
+            ...nextProj,
+            clips: nextProj.clips.map((cl) => (cl.id === id ? { ...cl, transitionIn: undefined } : cl))
+          }
+        } else {
+          nextProj = makeRoomForTransitions(nextProj, id, Math.min(0.5, c.duration * 0.4), 'dissolve')
+        }
+      }
+      return nextProj
+    })
   }, [getSelectionSet, mutateProject])
 
   const handleDetachAudioSelected = useCallback(() => {
@@ -1519,6 +1594,8 @@ export function useTimelineActions({
     appendAssetsToTimeline,
     handleDropAssetAt,
     handleDropAssetsAt,
+    handleDropGeneratorAt,
+    handleDropCubeOnClip,
     handleDeleteMediaAssets,
     handleMatchSequenceToAsset,
     handleAddTitle,

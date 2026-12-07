@@ -1934,22 +1934,41 @@ MagicFastPathPlan plan_magic_single_intent(
     // 10. Add Title / Captions / Split / Marker
     if (contains_any(low, {"add title", "add a title", "title ", "title:", "title\"", "\xE5\x8A\xA0\xE6\xA0\x87\xE9\xA2\x98", "\xE6\xB7\xBB\xE5\x8A\xA0\xE6\xA0\x87\xE9\xA2\x98", "\xE6\x8F\x92\xE5\x85\xA5\xE6\xA0\x87\xE9\xA2\x98"})) {
         const std::string text = extract_quoted_text(prompt).value_or("OpenEditroom");
+        // Count UTF-8 codepoints for adaptive reading duration (2.5s..6.0s, clamped to timeline end when non-empty).
+        size_t codepoints = 0;
+        for (unsigned char ch : text) {
+            if ((ch & 0xC0) != 0x80) ++codepoints;
+        }
+        double dur = std::clamp(std::max(2.5, static_cast<double>(codepoints) * 0.14), 2.5, 6.0);
+        const double pd = std::max(project.duration(), simulated_end_override);
         double start_t = rc.target_time;
-        const double dur = 3.0;
         if (!rc.has_explicit_time) {
             if (contains_any(low, {"at the end", "to the end", "in the end", "outro", "\xE7\x89\x87\xE5\xB0\xBE", "\xE7\xBB\x93\xE5\xB0\xBE", "\xE6\x9C\xAB\xE5\xB0\xBE"})) {
-                const double pd = std::max(project.duration(), simulated_end_override);
-                start_t = std::max(0.0, pd - std::min(dur, pd));
+                if (pd > 0.5) dur = std::min(dur, pd);
+                start_t = std::max(0.0, pd - dur);
             } else if (contains_any(low, {"at the start", "at the beginning", "intro", "\xE7\x89\x87\xE5\xA4\xB4", "\xE5\xBC\x80\xE5\xA4\xB4"})) {
                 start_t = 0.0;
+                if (pd > 0.5) dur = std::min(dur, pd);
+            } else if (pd > 0.5 && start_t < pd) {
+                dur = std::min(dur, std::max(0.5, pd - start_t));
             }
         }
+        dur = std::round(std::max(0.5, dur) * 1000.0) / 1000.0;
         start_t = std::round(start_t * 1000.0) / 1000.0;
+        const double fade_sec = (dur >= 1.2) ? 0.35 : std::round((dur * 0.25) * 1000.0) / 1000.0;
+        nlohmann::json ta = {
+            {"text", text},
+            {"start", start_t},
+            {"duration", dur},
+            {"size", 130.0},
+            {"fade_in", fade_sec},
+            {"fade_out", fade_sec}
+        };
         plan.matched = true;
         plan.route = "add_title";
-        plan.summary = "Add title \"" + text + "\" at " + fmt_num(start_t) + "s";
+        plan.summary = "Add title \"" + text + "\" at " + fmt_num(start_t) + "s (" + fmt_num(dur) + "s, 130px, fade)";
         plan.mutates_project = true;
-        plan.steps.push_back({"add_title", {{"text", text}, {"start", start_t}, {"duration", dur}}, "preview", "Title: " + utf8_truncate(text, 24)});
+        plan.steps.push_back({"add_title", std::move(ta), "preview", "Title: " + utf8_truncate(text, 24)});
         return plan;
     }
     if (contains_any(low, {"transcribe", "auto caption", "generate caption", "\xE7\x94\x9F\xE6\x88\x90\xE5\xAD\x97\xE5\xB9\x95", "\xE8\x87\xAA\xE5\x8A\xA8\xE5\xAD\x97\xE5\xB9\x95", "\xE8\xAF\xAD\xE9\x9F\xB3\xE8\xBD\xAC\xE6\x96\x87\xE5\xAD\x97"})) {
@@ -1969,10 +1988,43 @@ MagicFastPathPlan plan_magic_single_intent(
         const bool hide = contains_any(low, {"hide", "\xE9\x9A\x90\xE8\x97\x8F"});
         plan.matched = true;
         plan.route = "set_captions";
-        plan.summary = rm ? "Remove caption track" : (hide ? "Hide captions" : "Enable synced captions");
         plan.mutates_project = true;
+
+        // wantedWithCut: when turning captions on, auto-prepend `transcribe_media` for timeline clips whose
+        // audio assets lack cached transcripts (and no manual overrides exist yet).
+        int auto_transcribe_count = 0;
+        if (!rm && !hide) {
+            const bool has_overrides = project.captions.has_value() && !project.captions->overrides.empty();
+            if (!has_overrides) {
+                std::set<std::string> queued_assets;
+                for (const auto& c : project.clips) {
+                    if (!c.asset_id.has_value()) continue;
+                    if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio) continue;
+                    if (queued_assets.count(*c.asset_id)) continue;
+                    const MediaAsset* a = project.find_asset(*c.asset_id);
+                    if (!a) continue;
+                    if (a->kind == MediaKind::Image || (a->kind == MediaKind::Video && !a->has_audio)) continue;
+                    const auto tr = get_or_create_transcript(a->playable_path.value_or(a->path), false);
+                    if (!tr.transcript.has_value() || tr.transcript->empty()) {
+                        queued_assets.insert(a->id);
+                        plan.steps.push_back({
+                            "transcribe_media",
+                            {{"asset_id", a->id}, {"apply_to_captions", true}, {"vad_fallback", true}},
+                            "preview",
+                            "Transcribe: " + utf8_truncate(a->name, 20)
+                        });
+                        ++auto_transcribe_count;
+                    }
+                }
+            }
+        }
+        plan.summary = rm ? "Remove caption track"
+            : (hide ? "Hide captions"
+                    : (auto_transcribe_count > 0
+                        ? ("Transcribe " + std::to_string(auto_transcribe_count) + " clip(s) & enable synced captions")
+                        : "Enable synced captions"));
         nlohmann::json ca = rm ? nlohmann::json({{"remove", true}}) : nlohmann::json({{"size", 60}, {"highlight", true}, {"hidden", hide}});
-        plan.steps.push_back({"set_captions", ca, "preview", plan.summary});
+        plan.steps.push_back({"set_captions", ca, "preview", rm ? "Remove Captions" : (hide ? "Hide Captions" : "Enable Captions")});
         return plan;
     }
     if (contains_any(low, {"split", "blade", "cut here", "\xE5\x89\xAA\xE5\xBC\x80", "\xE5\x88\x87\xE5\xBC\x80", "\xE5\x88\x86\xE5\x89\xB2"})) {
@@ -2235,6 +2287,137 @@ std::vector<std::string> split_combined_clauses(const std::string& prompt) {
     return clauses;
 }
 
+/// Lightweight in-memory project simulator for `LocalCombined` multi-clause planning:
+/// applies each planned step onto a working `Project` copy so downstream clauses see added/split/deleted
+/// clips, new durations, caption state, transitions, and in/out ranges accurately.
+void apply_step_to_sim_project(Project& sim, const MagicPlanStep& st) {
+    if (!st.arguments.is_object()) return;
+    const auto& a = st.arguments;
+    auto close_sim_gaps = [](Project& q) {
+        auto compact_track = [&](const std::string& tid) {
+            std::vector<Clip*> list;
+            for (auto& c : q.clips) if (c.track_id == tid) list.push_back(&c);
+            std::sort(list.begin(), list.end(), [](const Clip* x, const Clip* y) { return x->start < y->start; });
+            double cursor = 0.0;
+            for (Clip* c : list) {
+                c->start = cursor;
+                cursor = c->end();
+            }
+        };
+        for (const auto& t : q.video_tracks) if (!t.locked) compact_track(t.id);
+        for (const auto& t : q.audio_tracks) if (!t.locked) compact_track(t.id);
+    };
+    if (st.tool == "add_clip") {
+        const std::string aid = a.value("asset_id", "");
+        const MediaAsset* asset = sim.find_asset(aid);
+        const double start = a.value("start", sim.duration());
+        const double dur = std::max(0.1, a.value("duration", asset ? std::max(0.5, asset->duration) : 3.0));
+        const double src_s = std::max(0.0, a.value("source_start", 0.0));
+        if (sim.video_tracks.empty()) sim.video_tracks.push_back(Track::make(TrackKind::Video));
+        if (sim.audio_tracks.empty()) sim.audio_tracks.push_back(Track::make(TrackKind::Audio));
+        const bool is_audio = asset && asset->kind == MediaKind::Audio;
+        Clip c;
+        c.id = generate_uuid();
+        c.asset_id = aid;
+        c.kind = is_audio ? ClipKind::Audio : (asset && asset->kind == MediaKind::Image ? ClipKind::Image : ClipKind::Video);
+        c.track_id = is_audio ? sim.audio_tracks[0].id : sim.video_tracks[0].id;
+        c.start = start;
+        c.duration = dur;
+        c.source_start = src_s;
+        if (c.kind == ClipKind::Video && asset && asset->has_audio) {
+            const std::string link = generate_uuid();
+            c.link_id = link;
+            Clip ac = c;
+            ac.id = generate_uuid();
+            ac.kind = ClipKind::Audio;
+            ac.track_id = sim.audio_tracks[0].id;
+            sim.clips.push_back(std::move(ac));
+        }
+        sim.clips.push_back(std::move(c));
+    } else if (st.tool == "add_title") {
+        if (sim.video_tracks.size() < 2) sim.video_tracks.push_back(Track::make(TrackKind::Video));
+        Clip tc;
+        tc.id = generate_uuid();
+        tc.track_id = sim.video_tracks.back().id;
+        tc.kind = ClipKind::Text;
+        tc.start = a.value("start", 0.0);
+        tc.duration = std::max(0.2, a.value("duration", 3.0));
+        tc.text.text = a.value("text", "Title");
+        tc.text.size = a.value("size", 130.0);
+        tc.fade_in = a.value("fade_in", 0.0);
+        tc.fade_out = a.value("fade_out", 0.0);
+        sim.clips.push_back(std::move(tc));
+    } else if (st.tool == "delete_clips" && a.contains("clip_ids") && a["clip_ids"].is_array()) {
+        std::set<std::string> del;
+        for (const auto& x : a["clip_ids"]) if (x.is_string()) del.insert(x.get<std::string>());
+        del = sim.linked_ids(del);
+        sim.clips.erase(std::remove_if(sim.clips.begin(), sim.clips.end(), [&](const Clip& c) {
+            return del.count(c.id) > 0;
+        }), sim.clips.end());
+        if (a.value("close_gap", false)) {
+            close_sim_gaps(sim);
+        }
+    } else if (st.tool == "close_gaps") {
+        close_sim_gaps(sim);
+    } else if (st.tool == "split_clip") {
+        const std::string cid = a.value("clip_id", "");
+        const double at = a.value("at", -1.0);
+        if (auto* c = sim.find_clip_mut(cid); c && at > c->start + 0.02 && at < c->end() - 0.02) {
+            Clip right = *c;
+            right.id = generate_uuid();
+            const double left_dur = at - c->start;
+            right.start = at;
+            right.duration = c->duration - left_dur;
+            right.source_start = c->source_time_at(at);
+            c->duration = left_dur;
+            sim.clips.push_back(std::move(right));
+        }
+    } else if (st.tool == "set_speed") {
+        const std::string cid = a.value("clip_id", "");
+        const double sp = std::clamp(a.value("speed", 1.0), 0.1, 16.0);
+        if (auto* c = sim.find_clip_mut(cid); c && sp > 0.0) {
+            const double old_sp = std::max(0.05, c->speed);
+            c->duration = std::max(0.05, c->duration * (old_sp / sp));
+            c->speed = sp;
+        }
+    } else if (st.tool == "set_captions") {
+        if (a.value("remove", false)) {
+            sim.captions.reset();
+        } else {
+            CaptionTrack ct = sim.captions.value_or(CaptionTrack{});
+            ct.hidden = a.value("hidden", false);
+            sim.captions = std::move(ct);
+        }
+    } else if (st.tool == "set_in_out") {
+        if (a.value("clear", false)) {
+            sim.in_point.reset();
+            sim.out_point.reset();
+        } else {
+            if (a.contains("in") && a["in"].is_number()) sim.in_point = a["in"].get<double>();
+            if (a.contains("out") && a["out"].is_number()) sim.out_point = a["out"].get<double>();
+        }
+    } else if (st.tool == "set_grade" && a.contains("clip_ids") && a["clip_ids"].is_array()) {
+        for (const auto& cid : a["clip_ids"]) {
+            if (!cid.is_string()) continue;
+            if (auto* c = sim.find_clip_mut(cid.get<std::string>())) {
+                ColorGrade g = a.value("reset", false) ? ColorGrade{} : c->grade.value_or(ColorGrade{});
+                if (a.contains("look") && a["look"].is_string()) g.look = a["look"].get<std::string>();
+                if (a.contains("exposure") && a["exposure"].is_number()) g.exposure = a["exposure"].get<double>();
+                c->grade = g;
+            }
+        }
+    } else if (st.tool == "set_transition") {
+        if (auto* c = sim.find_clip_mut(a.value("clip_id", ""))) {
+            const std::string k = a.value("kind", "dissolve");
+            if (k == "none") c->transition_in.reset();
+            else {
+                TransitionKind tk = (k == "wipe") ? TransitionKind::Wipe : (k == "dipToBlack" ? TransitionKind::DipToBlack : TransitionKind::Dissolve);
+                c->transition_in = Transition{tk, a.value("duration", 0.5)};
+            }
+        }
+    }
+}
+
 } // namespace
 
 MagicFastPathPlan plan_magic_fast_path(
@@ -2246,7 +2429,8 @@ MagicFastPathPlan plan_magic_fast_path(
     if (clauses.size() >= 2) {
         MagicFastPathPlan combined;
         combined.route = "local_combined";
-        double sim_end = project.duration();
+        // Maintain a live in-memory simulated Project copy across clauses so later clauses see earlier mutations.
+        Project sim_proj = project;
         int matched_clauses = 0;
         std::set<std::string> distinct_routes;
         std::vector<std::string> summaries;
@@ -2254,7 +2438,7 @@ MagicFastPathPlan plan_magic_fast_path(
         bool has_demo_load = false;
 
         for (const auto& clause : clauses) {
-            MagicFastPathPlan sub = plan_magic_single_intent(project, clause, ctx, sim_end);
+            MagicFastPathPlan sub = plan_magic_single_intent(sim_proj, clause, ctx, sim_proj.duration());
             if (!sub.matched || sub.steps.empty()) continue;
 
             bool added_any = false;
@@ -2266,12 +2450,7 @@ MagicFastPathPlan plan_magic_fast_path(
                 const std::string key = st.tool + ":" + st.arguments.dump();
                 if (!seen_step_keys.insert(key).second) continue;
 
-                // Track simulated timeline end after add_clip so subsequent "at the end" titles land accurately.
-                if (st.tool == "add_clip" && st.arguments.is_object()) {
-                    const double st_start = st.arguments.value("start", sim_end);
-                    const double st_dur = st.arguments.value("duration", 3.0);
-                    sim_end = std::max(sim_end, st_start + std::max(0.0, st_dur));
-                }
+                apply_step_to_sim_project(sim_proj, st);
                 combined.steps.push_back(st);
                 added_any = true;
             }

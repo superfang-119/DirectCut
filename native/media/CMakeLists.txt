@@ -19,6 +19,14 @@ target_link_libraries(openeditroom_media PUBLIC
 
 if(WIN32)
     target_link_libraries(openeditroom_media PRIVATE gdiplus)
+elseif(APPLE)
+    target_link_libraries(openeditroom_media PRIVATE "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation")
+else()
+    find_package(Freetype QUIET)
+    if(Freetype_FOUND)
+        target_link_libraries(openeditroom_media PRIVATE Freetype::Freetype)
+        target_compile_definitions(openeditroom_media PRIVATE OPENEDITROOM_HAS_FREETYPE=1)
+    endif()
 endif()
 
 if(MSVC)

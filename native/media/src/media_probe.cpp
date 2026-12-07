@@ -5,10 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <mutex>
+#include <sstream>
+#include <thread>
 #include <unordered_map>
 
 extern "C" {
@@ -56,6 +60,99 @@ void PlaybackGate::wait_until_idle() {
     if (!is_playing()) return;
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait(lk, [this] { return !is_playing(); });
+}
+
+BlockingWork::BlockingWork(size_t max_concurrency) {
+    if (max_concurrency > 0) {
+        max_concurrency_ = max_concurrency;
+    } else {
+        const unsigned hc = std::thread::hardware_concurrency();
+        max_concurrency_ = static_cast<size_t>(std::clamp(hc > 0 ? (hc / 2u) : 4u, 2u, 6u));
+    }
+}
+
+BlockingWork& BlockingWork::shared() {
+    static BlockingWork pool(0);
+    return pool;
+}
+
+BlockingWork::Permit BlockingWork::acquire() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [this] { return active_ < max_concurrency_; });
+    ++active_;
+    return Permit(this);
+}
+
+BlockingWork::Permit BlockingWork::try_acquire_for(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!cv_.wait_for(lk, timeout, [this] { return active_ < max_concurrency_; })) {
+        return Permit();
+    }
+    ++active_;
+    return Permit(this);
+}
+
+size_t BlockingWork::active_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return active_;
+}
+
+void BlockingWork::release_slot() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (active_ > 0) --active_;
+    }
+    cv_.notify_one();
+}
+
+std::string media_cache_root() {
+    if (const char* ov = std::getenv("OPENEDITROOM_CACHE_DIR"); ov && *ov) {
+        fs::path p = utf8_to_path(ov);
+        std::error_code ec;
+        fs::create_directories(p, ec);
+        return path_to_generic_utf8(p);
+    }
+    fs::path base;
+#ifdef _WIN32
+    if (const char* la = std::getenv("LOCALAPPDATA"); la && *la) {
+        base = utf8_to_path(la) / "OpenEditroom" / "MediaCache";
+    } else {
+        base = fs::temp_directory_path() / "OpenEditroomMediaCache";
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        base = fs::path(home) / ".cache" / "OpenEditroom" / "MediaCache";
+    } else {
+        base = fs::temp_directory_path() / "OpenEditroomMediaCache";
+    }
+#endif
+    std::error_code ec;
+    fs::create_directories(base, ec);
+    return path_to_generic_utf8(base);
+}
+
+std::string media_file_stamp_key(const std::string& file_path) {
+    std::string norm = file_path;
+    for (char& ch : norm) {
+        if (ch == '\\') ch = '/';
+    }
+    std::error_code ec;
+    const fs::path fp = utf8_to_path(file_path);
+    int64_t mtime = 0;
+    uint64_t fsize = 0;
+    if (fs::exists(fp, ec)) {
+        mtime = fs::last_write_time(fp, ec).time_since_epoch().count();
+        fsize = fs::file_size(fp, ec);
+    }
+    const std::string payload = norm + "|" + std::to_string(mtime) + "|" + std::to_string(fsize);
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : payload) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0') << std::setw(16) << h;
+    return oss.str();
 }
 
 namespace {
@@ -555,6 +652,10 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     uint32_t max_long_edge,
     int quality
 ) {
+    auto permit = BlockingWork::shared().acquire();
+    PlaybackGate::shared().wait_until_idle();
+    StallGuard guard(15.0);
+
     std::vector<uint8_t> jpeg;
     AVFormatContext* fmt = open_fast_format(file_path);
     if (!fmt) return jpeg;
@@ -637,11 +738,13 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     };
 
     while (av_read_frame(fmt, pkt) >= 0) {
+        if (guard.is_stalled()) { av_packet_unref(pkt); break; }
         if (pkt->stream_index == v_idx) {
             if (avcodec_send_packet(dec, pkt) >= 0 && consume()) {
                 av_packet_unref(pkt);
                 break;
             }
+            guard.tick();
         }
         av_packet_unref(pkt);
     }
@@ -773,6 +876,10 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
 ) {
     std::vector<std::vector<uint8_t>> results(times_sec.size());
     if (times_sec.empty()) return results;
+
+    auto permit = BlockingWork::shared().acquire();
+    PlaybackGate::shared().wait_until_idle();
+    StallGuard guard(15.0);
 
     const fs::path fp = utf8_to_path(file_path);
     std::string ext = path_to_utf8(fp.extension());
@@ -971,6 +1078,8 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     bool eof_reached = false;
 
     for (const auto& req : reqs) {
+        PlaybackGate::shared().wait_until_idle();
+        if (guard.is_stalled()) break;
         // Reuse last encoded frame if target is already within 1 frame of last_pts.
         if (has_last && !last_jpeg.empty() && std::abs(req.t - last_pts) <= 0.035) {
             results[req.orig_idx] = last_jpeg;
@@ -1036,6 +1145,7 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
             }
             if (!last_jpeg.empty()) {
                 results[req.orig_idx] = last_jpeg;
+                guard.tick();
             }
         }
     }
@@ -1050,6 +1160,85 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
     return results;
 }
 
+std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(
+    const std::string& file_path,
+    double duration_sec,
+    uint32_t max_edge,
+    int quality
+) {
+    const double dur = std::max(0.1, duration_sec);
+    const int count = std::clamp(static_cast<int>(std::lround(dur * 1.5)), 24, 60);
+
+    const fs::path dir = utf8_to_path(media_cache_root()) / "strip";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path cache_file = dir / (media_file_stamp_key(file_path) + "_" + std::to_string(max_edge) + ".strip");
+
+    // 1. Try persistent `.strip` cache keyed by (path, mtime, size, max_edge).
+    if (fs::exists(cache_file, ec)) {
+        std::ifstream ifs(cache_file, std::ios::binary);
+        if (ifs) {
+            char magic[4]{};
+            uint32_t ver = 0, n = 0;
+            ifs.read(magic, 4);
+            ifs.read(reinterpret_cast<char*>(&ver), 4);
+            ifs.read(reinterpret_cast<char*>(&n), 4);
+            if (ifs.good() && std::memcmp(magic, "OERT", 4) == 0 && ver == 1 && n >= 1 && n <= 120) {
+                std::vector<std::vector<uint8_t>> cached(n);
+                bool ok = true;
+                for (uint32_t i = 0; i < n; ++i) {
+                    uint32_t len = 0;
+                    ifs.read(reinterpret_cast<char*>(&len), 4);
+                    if (!ifs.good() || len > 4u * 1024u * 1024u) { ok = false; break; }
+                    if (len > 0) {
+                        cached[i].resize(len);
+                        ifs.read(reinterpret_cast<char*>(cached[i].data()), static_cast<std::streamsize>(len));
+                        if (!ifs.good()) { ok = false; break; }
+                    }
+                }
+                if (ok) return cached;
+            }
+        }
+    }
+
+    // 2. Cache miss -> extract via single-decoder fast path and persist atomically to `.strip`.
+    std::vector<double> times;
+    times.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const double frac = (count > 1) ? (static_cast<double>(i) / static_cast<double>(count - 1)) : 0.0;
+        times.push_back(frac * std::max(0.0, dur - 0.04));
+    }
+    auto jpegs = extract_filmstrip_jpegs(file_path, times, max_edge, quality);
+    if (!jpegs.empty()) {
+        const fs::path tmp_file = utf8_to_path(path_to_generic_utf8(cache_file) + ".tmp");
+        std::ofstream ofs(tmp_file, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            const uint32_t ver = 1;
+            const uint32_t n = static_cast<uint32_t>(jpegs.size());
+            ofs.write("OERT", 4);
+            ofs.write(reinterpret_cast<const char*>(&ver), 4);
+            ofs.write(reinterpret_cast<const char*>(&n), 4);
+            for (const auto& j : jpegs) {
+                const uint32_t len = static_cast<uint32_t>(j.size());
+                ofs.write(reinterpret_cast<const char*>(&len), 4);
+                if (len > 0) ofs.write(reinterpret_cast<const char*>(j.data()), static_cast<std::streamsize>(len));
+            }
+            ofs.flush();
+            const bool ok = ofs.good();
+            ofs.close();
+            if (ok) {
+                fs::remove(cache_file, ec);
+                ec.clear();
+                fs::rename(tmp_file, cache_file, ec);
+                ScrubCache::enforce_disk_lru(media_cache_root(), ScrubCache::kDefaultMaxDiskBytes);
+            } else {
+                fs::remove(tmp_file, ec);
+            }
+        }
+    }
+    return jpegs;
+}
+
 bool render_asset_frame_rgba(
     const std::string& file_path,
     double time_sec,
@@ -1062,8 +1251,13 @@ bool render_asset_frame_rgba(
         ? std::max(target_width, target_height)
         : 1280u;
     std::shared_ptr<const VideoFrameRGBA> decoded;
-    if (!decoder_pool.decode_frame_shared(file_path, std::max(0.0, time_sec), max_edge, decoded) ||
-        !decoded || decoded->rgba.empty() || decoded->width == 0 || decoded->height == 0) {
+    // Hot-path: try memory-mapped ScrubCache first when available at preview resolution (< 1ms).
+    if (!ScrubCache::try_decode_cached_shared(file_path, std::max(0.0, time_sec), max_edge, decoded)) {
+        if (!decoder_pool.decode_frame_shared(file_path, std::max(0.0, time_sec), max_edge, decoded)) {
+            return false;
+        }
+    }
+    if (!decoded || decoded->rgba.empty() || decoded->width == 0 || decoded->height == 0) {
         return false;
     }
 
@@ -1232,6 +1426,50 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, b
     WaveformData wf;
     wf.peaks_per_sec = std::max(10, peaks_per_sec);
 
+    // 1. Check persistent `.wave` disk cache keyed by (path, mtime, size, peaks_per_sec).
+    const fs::path wave_dir = utf8_to_path(media_cache_root()) / "wave";
+    std::error_code ec;
+    fs::create_directories(wave_dir, ec);
+    const fs::path wave_file = wave_dir / (media_file_stamp_key(file_path) + "_" + std::to_string(wf.peaks_per_sec) + ".wave");
+    if (fs::exists(wave_file, ec)) {
+        std::ifstream ifs(wave_file, std::ios::binary);
+        if (ifs) {
+            char magic[4]{};
+            uint32_t ver = 0, pps = 0, count = 0;
+            ifs.read(magic, 4);
+            ifs.read(reinterpret_cast<char*>(&ver), 4);
+            ifs.read(reinterpret_cast<char*>(&pps), 4);
+            ifs.read(reinterpret_cast<char*>(&count), 4);
+            if (ifs.good() && std::memcmp(magic, "OERW", 4) == 0 && ver == 2 &&
+                pps == static_cast<uint32_t>(wf.peaks_per_sec) && count <= 2000000u) {
+                wf.peak.resize(count);
+                wf.rms.resize(count);
+                wf.peak_l.resize(count);
+                wf.peak_r.resize(count);
+                wf.rms_l.resize(count);
+                wf.rms_r.resize(count);
+                const auto bytes = static_cast<std::streamsize>(static_cast<size_t>(count) * sizeof(float));
+                if (count > 0) {
+                    ifs.read(reinterpret_cast<char*>(wf.peak.data()), bytes);
+                    ifs.read(reinterpret_cast<char*>(wf.rms.data()), bytes);
+                    ifs.read(reinterpret_cast<char*>(wf.peak_l.data()), bytes);
+                    ifs.read(reinterpret_cast<char*>(wf.peak_r.data()), bytes);
+                    ifs.read(reinterpret_cast<char*>(wf.rms_l.data()), bytes);
+                    ifs.read(reinterpret_cast<char*>(wf.rms_r.data()), bytes);
+                }
+                if (ifs.good()) {
+                    return reversed ? wf.mirrored() : wf;
+                }
+                wf = WaveformData{};
+                wf.peaks_per_sec = std::max(10, peaks_per_sec);
+            }
+        }
+    }
+
+    auto permit = BlockingWork::shared().acquire();
+    PlaybackGate::shared().wait_until_idle();
+    StallGuard guard(15.0);
+
     AVFormatContext* fmt = open_fast_format(file_path);
     if (!fmt) return wf;
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
@@ -1259,7 +1497,7 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, b
         return wf;
     }
 
-    // Stream directly to 48kHz stereo float32 and accumulate 0.5*(L+R) buckets on the fly (< 64 KB RAM).
+    // Stream directly to 48kHz stereo float32 and accumulate stereo (L/R) + mono buckets on the fly (< 64 KB RAM).
     SwrContext* swr = nullptr;
     AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
     AVChannelLayout in_ch = ctx->ch_layout;
@@ -1283,6 +1521,10 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, b
         const size_t est_buckets = static_cast<size_t>(std::ceil(est_sec * wf.peaks_per_sec)) + 8;
         wf.peak.reserve(est_buckets);
         wf.rms.reserve(est_buckets);
+        wf.peak_l.reserve(est_buckets);
+        wf.peak_r.reserve(est_buckets);
+        wf.rms_l.reserve(est_buckets);
+        wf.rms_r.reserve(est_buckets);
     }
 
     AVPacket* pkt = av_packet_alloc();
@@ -1291,8 +1533,22 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, b
 
     size_t total_frames = 0;
     size_t in_bucket = 0;
-    float cur_peak = 0.0f;
-    double cur_sum_sq = 0.0;
+    float cur_peak = 0.0f, cur_pl = 0.0f, cur_pr = 0.0f;
+    double cur_sum_sq = 0.0, cur_sum_sql = 0.0, cur_sum_sqr = 0.0;
+
+    auto flush_bucket = [&](size_t denom) {
+        if (denom == 0) return;
+        const double inv = 1.0 / static_cast<double>(denom);
+        wf.peak.push_back(cur_peak);
+        wf.rms.push_back(static_cast<float>(std::sqrt(cur_sum_sq * inv)));
+        wf.peak_l.push_back(cur_pl);
+        wf.peak_r.push_back(cur_pr);
+        wf.rms_l.push_back(static_cast<float>(std::sqrt(cur_sum_sql * inv)));
+        wf.rms_r.push_back(static_cast<float>(std::sqrt(cur_sum_sqr * inv)));
+        in_bucket = 0;
+        cur_peak = cur_pl = cur_pr = 0.0f;
+        cur_sum_sq = cur_sum_sql = cur_sum_sqr = 0.0;
+    };
 
     auto feed_stereo = [&](AVFrame* f) {
         const int out_cap = swr_get_out_samples(swr, f ? f->nb_samples : 0) + 64;
@@ -1305,23 +1561,33 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, b
 
         const size_t take = std::min(static_cast<size_t>(got), kMaxFrames > total_frames ? kMaxFrames - total_frames : 0);
         for (size_t i = 0; i < take; ++i) {
-            const float mono = 0.5f * (tmp[i * 2] + tmp[i * 2 + 1]);
-            const float a = std::abs(mono);
-            if (a > cur_peak) cur_peak = a;
+            const float sl = tmp[i * 2];
+            const float sr = tmp[i * 2 + 1];
+            const float mono = 0.5f * (sl + sr);
+            const float am = std::abs(mono);
+            const float al = std::abs(sl);
+            const float ar = std::abs(sr);
+            if (am > cur_peak) cur_peak = am;
+            if (al > cur_pl) cur_pl = al;
+            if (ar > cur_pr) cur_pr = ar;
             cur_sum_sq += static_cast<double>(mono) * mono;
+            cur_sum_sql += static_cast<double>(sl) * sl;
+            cur_sum_sqr += static_cast<double>(sr) * sr;
             ++in_bucket;
             if (in_bucket == bucket_frames) {
-                wf.peak.push_back(cur_peak);
-                wf.rms.push_back(static_cast<float>(std::sqrt(cur_sum_sq / static_cast<double>(bucket_frames))));
-                in_bucket = 0;
-                cur_peak = 0.0f;
-                cur_sum_sq = 0.0;
+                flush_bucket(bucket_frames);
             }
         }
         total_frames += take;
     };
 
+    size_t pkt_counter = 0;
     while (av_read_frame(fmt, pkt) >= 0) {
+        if ((++pkt_counter & 63u) == 0u) {
+            PlaybackGate::shared().wait_until_idle();
+            if (guard.is_stalled()) { av_packet_unref(pkt); break; }
+            guard.tick();
+        }
         if (pkt->stream_index == a_idx) {
             if (avcodec_send_packet(ctx, pkt) >= 0) {
                 while (avcodec_receive_frame(ctx, frame) >= 0) {
@@ -1339,22 +1605,48 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, b
         av_frame_unref(frame);
     }
     feed_stereo(nullptr);
-
-    if (in_bucket > 0) {
-        wf.peak.push_back(cur_peak);
-        wf.rms.push_back(static_cast<float>(std::sqrt(cur_sum_sq / static_cast<double>(in_bucket))));
-    }
+    if (in_bucket > 0) flush_bucket(in_bucket);
 
     av_frame_free(&frame);
     av_packet_free(&pkt);
     swr_free(&swr);
     avcodec_free_context(&ctx);
     avformat_close_input(&fmt);
-    if (reversed) {
-        std::reverse(wf.peak.begin(), wf.peak.end());
-        std::reverse(wf.rms.begin(), wf.rms.end());
+
+    // 2. Persist forward stereo `.wave` cache atomically to disk.
+    if (!wf.peak.empty()) {
+        const fs::path tmp_wave = utf8_to_path(path_to_generic_utf8(wave_file) + ".tmp");
+        std::ofstream ofs(tmp_wave, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            const uint32_t ver = 2;
+            const uint32_t pps = static_cast<uint32_t>(wf.peaks_per_sec);
+            const uint32_t cnt = static_cast<uint32_t>(wf.peak.size());
+            const auto bytes = static_cast<std::streamsize>(static_cast<size_t>(cnt) * sizeof(float));
+            ofs.write("OERW", 4);
+            ofs.write(reinterpret_cast<const char*>(&ver), 4);
+            ofs.write(reinterpret_cast<const char*>(&pps), 4);
+            ofs.write(reinterpret_cast<const char*>(&cnt), 4);
+            ofs.write(reinterpret_cast<const char*>(wf.peak.data()), bytes);
+            ofs.write(reinterpret_cast<const char*>(wf.rms.data()), bytes);
+            ofs.write(reinterpret_cast<const char*>(wf.peak_l.data()), bytes);
+            ofs.write(reinterpret_cast<const char*>(wf.peak_r.data()), bytes);
+            ofs.write(reinterpret_cast<const char*>(wf.rms_l.data()), bytes);
+            ofs.write(reinterpret_cast<const char*>(wf.rms_r.data()), bytes);
+            ofs.flush();
+            const bool ok = ofs.good();
+            ofs.close();
+            if (ok) {
+                fs::remove(wave_file, ec);
+                ec.clear();
+                fs::rename(tmp_wave, wave_file, ec);
+                ScrubCache::enforce_disk_lru(media_cache_root(), ScrubCache::kDefaultMaxDiskBytes);
+            } else {
+                fs::remove(tmp_wave, ec);
+            }
+        }
     }
-    return wf;
+
+    return reversed ? wf.mirrored() : wf;
 }
 
 } // namespace openeditroom

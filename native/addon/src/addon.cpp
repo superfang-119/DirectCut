@@ -400,7 +400,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "1.2.0");
+    obj.Set("version", "1.4.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
@@ -780,6 +780,32 @@ Napi::Value RenderThumbnail(const Napi::CallbackInfo& info) {
     return obj;
 }
 
+Napi::Object audio_snapshot_to_js(Napi::Env env, const openeditroom::AudioMeterSnapshot& snap) {
+    Napi::Object obj = Napi::Object::New(env);
+    obj.Set("timelineSec", snap.timeline_sec);
+    obj.Set("playing", snap.playing);
+    obj.Set("peakL", snap.peak_l);
+    obj.Set("peakR", snap.peak_r);
+    obj.Set("rmsL", snap.rms_l);
+    obj.Set("rmsR", snap.rms_r);
+    obj.Set("dbL", snap.db_l);
+    obj.Set("dbR", snap.db_r);
+    obj.Set("peakHoldDbL", snap.peak_hold_db_l);
+    obj.Set("peakHoldDbR", snap.peak_hold_db_r);
+    obj.Set("clipped", snap.clipped);
+    Napi::Object tracks_obj = Napi::Object::New(env);
+    for (const auto& [tid, tm] : snap.tracks) {
+        Napi::Object t = Napi::Object::New(env);
+        t.Set("peakL", tm.peak_l);
+        t.Set("peakR", tm.peak_r);
+        t.Set("peakDb", tm.peak_db);
+        t.Set("clipped", tm.clipped);
+        tracks_obj.Set(tid, t);
+    }
+    obj.Set("tracks", tracks_obj);
+    return obj;
+}
+
 Napi::Value AudioControl(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     const std::string cmd = info.Length() >= 1 ? info[0].As<Napi::String>().Utf8Value() : "poll";
@@ -805,24 +831,54 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
             info[2].As<Napi::Number>().DoubleValue(),
             info[3].As<Napi::Number>().DoubleValue()
         );
+    } else if (cmd == "keepAlive" && info.Length() >= 2 && info[1].IsBoolean()) {
+        st.audio.set_keep_alive(info[1].As<Napi::Boolean>().Value());
     }
 
     const auto snap = st.audio.meter_snapshot();
     st.mcp.set_playhead(snap.timeline_sec, snap.playing);
+    return audio_snapshot_to_js(env, snap);
+}
 
+Napi::Value GetAudioMeters(const Napi::CallbackInfo& info) {
+    auto& st = state();
+    return audio_snapshot_to_js(info.Env(), st.audio.meter_snapshot());
+}
+
+Napi::Value GetEnhanceProgress(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const std::string asset_id = (info.Length() >= 1 && info[0].IsString())
+        ? info[0].As<Napi::String>().Utf8Value()
+        : "";
+    const auto p = openeditroom::get_voice_enhance_progress(asset_id);
     Napi::Object obj = Napi::Object::New(env);
-    obj.Set("timelineSec", snap.timeline_sec);
-    obj.Set("playing", snap.playing);
-    obj.Set("peakL", snap.peak_l);
-    obj.Set("peakR", snap.peak_r);
-    obj.Set("rmsL", snap.rms_l);
-    obj.Set("rmsR", snap.rms_r);
-    obj.Set("dbL", snap.db_l);
-    obj.Set("dbR", snap.db_r);
-    obj.Set("peakHoldDbL", snap.peak_hold_db_l);
-    obj.Set("peakHoldDbR", snap.peak_hold_db_r);
-    obj.Set("clipped", snap.clipped);
+    obj.Set("active", p.active);
+    obj.Set("progress", p.progress);
+    obj.Set("stage", p.stage);
+    obj.Set("assetId", p.asset_id);
+    obj.Set("done", p.done);
+    obj.Set("fromCache", p.from_cache);
+    obj.Set("cancelled", p.cancelled);
+    Napi::Object items = Napi::Object::New(env);
+    if (!p.asset_id.empty()) {
+        Napi::Object entry = Napi::Object::New(env);
+        entry.Set("active", p.active);
+        entry.Set("progress", p.progress);
+        entry.Set("stage", p.stage);
+        items.Set(p.asset_id, entry);
+    }
+    obj.Set("items", items);
     return obj;
+}
+
+Napi::Value ListSystemFonts(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const auto fonts = openeditroom::list_installed_system_fonts();
+    Napi::Array arr = Napi::Array::New(env, fonts.size());
+    for (size_t i = 0; i < fonts.size(); ++i) {
+        arr.Set(static_cast<uint32_t>(i), fonts[i]);
+    }
+    return arr;
 }
 
 openeditroom::ExportOptions parse_export_options_json(const nlohmann::json& j) {
@@ -2272,6 +2328,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("extractFilmstripAsync", Napi::Function::New(env, ExtractFilmstripAsync));
     exports.Set("renderThumbnail", Napi::Function::New(env, RenderThumbnail));
     exports.Set("audioControl", Napi::Function::New(env, AudioControl));
+    exports.Set("getAudioMeters", Napi::Function::New(env, GetAudioMeters));
+    exports.Set("getEnhanceProgress", Napi::Function::New(env, GetEnhanceProgress));
+    exports.Set("listSystemFonts", Napi::Function::New(env, ListSystemFonts));
     exports.Set("exportProject", Napi::Function::New(env, ExportProjectNative));
     exports.Set("exportProjectAsync", Napi::Function::New(env, ExportProjectAsyncNative));
     exports.Set("exportProjectWithProgress", Napi::Function::New(env, ExportProjectWithProgressNative));

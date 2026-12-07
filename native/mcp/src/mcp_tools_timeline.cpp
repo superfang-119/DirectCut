@@ -251,6 +251,14 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
             tc.start = start;
             tc.duration = dur;
             tc.text.text = words;
+            if (auto sz = opt_num(args, "size")) tc.text.size = std::clamp(*sz, 12.0, 600.0);
+            if (auto fi = opt_num(args, "fade_in")) tc.fade_in = std::clamp(*fi, 0.0, dur * 0.5);
+            if (auto fo = opt_num(args, "fade_out")) tc.fade_out = std::clamp(*fo, 0.0, dur * 0.5);
+            if (tc.fade_in > 0.0 || tc.fade_out > 0.0) {
+                tc.fade_in_curve = FadeCurve::Smooth;
+                tc.fade_out_curve = FadeCurve::Smooth;
+                tc.clamp_fades();
+            }
             q.clips.push_back(std::move(tc));
             q.resolve_overlaps({new_id});
         });

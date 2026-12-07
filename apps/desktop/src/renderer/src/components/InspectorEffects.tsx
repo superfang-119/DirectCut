@@ -63,6 +63,19 @@ function logSliderToSpeed(t: number): number {
   return Math.round(raw * 2) / 2
 }
 
+// Module-level per-section clipboard so copied effects persist across clip selection changes
+const effectSectionClipboard: {
+  look?: { look?: string; lookIntensity: number }
+  levels?: LevelsAdjust
+  hueSaturation?: HueSaturation
+  greenScreen?: ChromaKey
+  mask?: ClipMask
+  dropShadow?: DropShadow
+  transform?: ClipTransform
+  speed?: { speed: number; ramp?: SpeedRamp; preservePitch?: boolean }
+  voiceIsolation?: VoiceIsolation
+} = {}
+
 interface InspectorEffectsProps {
   clip: Clip
   grade: ColorGrade
@@ -74,6 +87,7 @@ interface InspectorEffectsProps {
   onUpdateClipLive: (patch: Partial<Clip>) => void
   onRetimeClips?: (patch: { speed?: number; ramp?: SpeedRamp | undefined; preservePitch?: boolean }, live?: boolean) => void
   onCommit: () => void
+  onToast?: (msg: string) => void
 }
 
 export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
@@ -86,12 +100,15 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   onUpdateGrade,
   onUpdateClipLive,
   onRetimeClips,
-  onCommit
+  onCommit,
+  onToast
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
   const wb = getWaveBTranslations(language)
   const [hueRange, setHueRange] = useState<string>('master')
+  const [, setClipVer] = useState(0)
+  const [enhanceProg, setEnhanceProg] = useState<{ active: boolean; progress: number; stage?: string } | null>(null)
   const isVisual = clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid'
   const hasAudio = clip.kind === 'video' || clip.kind === 'audio'
 
@@ -122,6 +139,44 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   }
   const tf: ClipTransform = clip.transform ?? { scale: 1, x: 0, y: 0 }
   const voiceIso: VoiceIsolation = clip.voiceIsolation ?? { on: false, amount: 85 }
+
+  // Poll Voice Isolation enhancement progress when enabled on this clip
+  useEffect(() => {
+    if (!voiceIso.on || !window.openEditroom?.getEnhanceProgress) {
+      setEnhanceProg(null)
+      return
+    }
+    let alive = true
+    const poll = async (): Promise<void> => {
+      try {
+        const res = await window.openEditroom?.getEnhanceProgress?.(clip.assetID)
+        if (!alive || !res) return
+        const item = clip.assetID ? res.items?.[clip.assetID] : undefined
+        const active = Boolean(item?.active ?? res.active)
+        const progress = typeof item?.progress === 'number' ? item.progress : res.progress
+        const stage = item?.stage ?? res.stage
+        setEnhanceProg(active ? { active, progress: Math.max(0, Math.min(1, progress)), stage } : null)
+      } catch {
+        // ignore
+      }
+    }
+    void poll()
+    const timer = window.setInterval(() => void poll(), 450)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [voiceIso.on, clip.assetID])
+
+  const copySection = <K extends keyof typeof effectSectionClipboard>(
+    key: K,
+    value: (typeof effectSectionClipboard)[K],
+    label: string
+  ): void => {
+    effectSectionClipboard[key] = JSON.parse(JSON.stringify(value))
+    setClipVer((v) => v + 1)
+    onToast?.(language === 'zh-CN' ? `已复制 ${label}` : `Copied ${label}`)
+  }
 
   const updateHueShift = (patch: Partial<{ hue: number; saturation: number; lightness: number }>): void => {
     const nextShift = { ...activeShift, ...patch }
@@ -381,6 +436,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             title={ex.secLookLut}
             language={language}
             modified={Boolean(grade.look)}
+            onCopySection={() => copySection('look', { look: grade.look, lookIntensity: grade.lookIntensity }, ex.secLookLut)}
+            onPasteSection={() => {
+              if (!effectSectionClipboard.look) return
+              onUpdateGrade({ ...effectSectionClipboard.look })
+              onCommit()
+              onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secLookLut}` : `Pasted ${ex.secLookLut}`)
+            }}
+            canPasteSection={Boolean(effectSectionClipboard.look)}
             onResetSection={() => {
               onUpdateGrade({ look: undefined, lookIntensity: 1 })
               onCommit()
@@ -465,6 +528,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             title={ex.secScopesLevels}
             language={language}
             modified={levels.on}
+            onCopySection={() => copySection('levels', levels, ex.secScopesLevels)}
+            onPasteSection={() => {
+              if (!effectSectionClipboard.levels) return
+              onUpdateClipLive({ levels: { ...effectSectionClipboard.levels } })
+              onCommit()
+              onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secScopesLevels}` : `Pasted ${ex.secScopesLevels}`)
+            }}
+            canPasteSection={Boolean(effectSectionClipboard.levels)}
             onResetSection={() => {
               onUpdateClipLive({ levels: { on: false, black: 0, white: 255, midtones: 1.0, midtonesGamma: true } })
               onCommit()
@@ -507,7 +578,10 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
               scopeMode={scopeMode}
               levelsOn={levels.on}
               levelsBlack={levels.black}
+              levelsMidtones={levels.midtones}
               levelsWhite={levels.white}
+              onDragLevels={(patch) => updateLevels({ on: true, ...patch })}
+              onCommitLevels={onCommit}
             />
             <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblBlack}</span>
@@ -584,6 +658,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             language={language}
             modified={hueSatModified}
             defaultOpen={false}
+            onCopySection={() => copySection('hueSaturation', hueSat, ex.secHueSat)}
+            onPasteSection={() => {
+              if (!effectSectionClipboard.hueSaturation) return
+              onUpdateClipLive({ hueSaturation: JSON.parse(JSON.stringify(effectSectionClipboard.hueSaturation)) })
+              onCommit()
+              onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secHueSat}` : `Pasted ${ex.secHueSat}`)
+            }}
+            canPasteSection={Boolean(effectSectionClipboard.hueSaturation)}
             onResetSection={() => {
               onUpdateClipLive({ hueSaturation: { on: false, shifts: {} } })
               onCommit()
@@ -690,6 +772,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             language={language}
             modified={chroma.on}
             defaultOpen={false}
+            onCopySection={() => copySection('greenScreen', chroma, ex.secChromaKey)}
+            onPasteSection={() => {
+              if (!effectSectionClipboard.greenScreen) return
+              onUpdateClipLive({ greenScreen: { ...effectSectionClipboard.greenScreen } })
+              onCommit()
+              onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secChromaKey}` : `Pasted ${ex.secChromaKey}`)
+            }}
+            canPasteSection={Boolean(effectSectionClipboard.greenScreen)}
             onResetSection={() => {
               onUpdateClipLive({ greenScreen: { on: false, blue: false, threshold: 40, feather: 10 } })
               onCommit()
@@ -789,6 +879,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             language={language}
             modified={mask.on}
             defaultOpen={false}
+            onCopySection={() => copySection('mask', mask, ex.secMask)}
+            onPasteSection={() => {
+              if (!effectSectionClipboard.mask) return
+              onUpdateClipLive({ mask: { ...effectSectionClipboard.mask } })
+              onCommit()
+              onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secMask}` : `Pasted ${ex.secMask}`)
+            }}
+            canPasteSection={Boolean(effectSectionClipboard.mask)}
             onResetSection={() => {
               onUpdateClipLive({
                 mask: {
@@ -938,6 +1036,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             language={language}
             modified={dropShadow.on}
             defaultOpen={false}
+            onCopySection={() => copySection('dropShadow', dropShadow, wb.secDropShadow)}
+            onPasteSection={() => {
+              if (!effectSectionClipboard.dropShadow) return
+              onUpdateClipLive({ dropShadow: JSON.parse(JSON.stringify(effectSectionClipboard.dropShadow)) })
+              onCommit()
+              onToast?.(language === 'zh-CN' ? `已粘贴 ${wb.secDropShadow}` : `Pasted ${wb.secDropShadow}`)
+            }}
+            canPasteSection={Boolean(effectSectionClipboard.dropShadow)}
             onResetSection={() => {
               onUpdateClipLive({
                 dropShadow: { on: false, color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 0.65, blur: 20, offsetX: 0, offsetY: 8 }
@@ -1071,6 +1177,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             title={ex.secTransformZoom}
             language={language}
             modified={tfModified}
+            onCopySection={() => copySection('transform', tf, ex.secTransformZoom)}
+            onPasteSection={() => {
+              if (!effectSectionClipboard.transform) return
+              onUpdateClipLive({ transform: clampTransformOffsets(JSON.parse(JSON.stringify(effectSectionClipboard.transform)), Boolean(mask.on)) })
+              onCommit()
+              onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secTransformZoom}` : `Pasted ${ex.secTransformZoom}`)
+            }}
+            canPasteSection={Boolean(effectSectionClipboard.transform)}
             onResetSection={() => {
               onUpdateClipLive({ transform: { scale: 1, x: 0, y: 0 } })
               onCommit()
@@ -1240,6 +1354,15 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
           title={ex.secSpeedRamp}
           language={language}
           modified={speedModified}
+          onCopySection={() =>
+            copySection('speed', { speed: clip.speed, ramp: clip.ramp, preservePitch: clip.preservePitch }, ex.secSpeedRamp)
+          }
+          onPasteSection={() => {
+            if (!effectSectionClipboard.speed) return
+            applyRetime(JSON.parse(JSON.stringify(effectSectionClipboard.speed)), false)
+            onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secSpeedRamp}` : `Pasted ${ex.secSpeedRamp}`)
+          }}
+          canPasteSection={Boolean(effectSectionClipboard.speed)}
           onResetSection={() => {
             applyRetime({ speed: 1, ramp: undefined, preservePitch: true }, false)
           }}
@@ -1355,6 +1478,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
           language={language}
           modified={voiceIso.on}
           defaultOpen={false}
+          onCopySection={() => copySection('voiceIsolation', voiceIso, ex.secVoiceIso)}
+          onPasteSection={() => {
+            if (!effectSectionClipboard.voiceIsolation) return
+            onUpdateClipLive({ voiceIsolation: { ...effectSectionClipboard.voiceIsolation } })
+            onCommit()
+            onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secVoiceIso}` : `Pasted ${ex.secVoiceIso}`)
+          }}
+          canPasteSection={Boolean(effectSectionClipboard.voiceIsolation)}
           onResetSection={() => {
             onUpdateClipLive({ voiceIsolation: { on: false, amount: 85 } })
             onCommit()
@@ -1374,7 +1505,26 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
           }
         >
           {voiceIso.on && (
-            <div className="param-row">
+            <>
+              {enhanceProg && enhanceProg.active && (
+                <div style={{ marginBottom: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--text-dim)', marginBottom: 2 }}>
+                    <span>{enhanceProg.stage || (language === 'zh-CN' ? '语音分离处理中…' : 'Enhancing voice…')}</span>
+                    <span className="mono">{Math.round(enhanceProg.progress * 100)}%</span>
+                  </div>
+                  <div style={{ height: 4, borderRadius: 2, background: 'var(--stroke)', overflow: 'hidden' }}>
+                    <div
+                      style={{
+                        height: '100%',
+                        width: `${Math.max(4, Math.round(enhanceProg.progress * 100))}%`,
+                        background: 'var(--accent)',
+                        transition: 'width 120ms linear'
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="param-row">
               <span style={{ color: 'var(--text-dim)' }}>{ex.lblAmount}</span>
               <input
                 type="range"
@@ -1396,6 +1546,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
                 onCommit={onCommit}
               />
             </div>
+            </>
           )}
         </CollapsibleSection>
       )}

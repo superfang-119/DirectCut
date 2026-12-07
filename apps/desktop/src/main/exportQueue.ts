@@ -19,6 +19,7 @@ export interface ExportQueueJob {
   etaSec?: number
   encoder?: string
   loudnessLufs?: number
+  measuredLufs?: number
   truePeakDbtp?: number
   bytes?: number
   error?: string
@@ -202,7 +203,11 @@ export class DesktopExportQueue {
           job.etaSec = 0
           if (res.outputPath) job.outputPath = res.outputPath
           if (res.encoder) job.encoder = res.encoder
-          if (typeof res.loudnessLufs === 'number') job.loudnessLufs = res.loudnessLufs
+          const lufs = typeof res.measuredLufs === 'number' ? res.measuredLufs : res.loudnessLufs
+          if (typeof lufs === 'number') {
+            job.loudnessLufs = lufs
+            job.measuredLufs = lufs
+          }
           if (typeof res.truePeakDbtp === 'number') job.truePeakDbtp = res.truePeakDbtp
           if (typeof res.bytes === 'number') job.bytes = res.bytes
         } else {

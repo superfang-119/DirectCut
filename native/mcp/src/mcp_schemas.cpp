@@ -145,7 +145,10 @@ nlohmann::json McpEngine::tool_definitions() {
             {"text", str_prop("The words.")},
             {"start", num_prop("Default 0.")},
             {"duration", num_prop("Default 3.")},
-            {"track", str_prop("Video track (default: first free track above V1).")}
+            {"track", str_prop("Video track (default: first free track above V1).")},
+            {"size", num_prop("Optional font size in pixels (12..600, default 100).")},
+            {"fade_in", num_prop("Optional smooth fade-in duration in seconds.")},
+            {"fade_out", num_prop("Optional smooth fade-out duration in seconds.")}
         },
         {"text"}));
 
@@ -373,12 +376,12 @@ nlohmann::json McpEngine::tool_definitions() {
         }));
 
     arr.push_back(make_tool("set_effects", "Hue/saturation, levels, mask, green screen, drop shadow and voice isolation",
-        "Configures or removes hue_saturation, levels, mask, green_screen, drop_shadow and voice_isolation effects.",
+        "Configures or removes hue_saturation, levels, mask (with x, y, width, height, rotation, feather, corners, shadow, keep_outside, and inward erode 0..100), green_screen, drop_shadow and voice_isolation effects.",
         {
             {"clip_id", str_prop("Clip id.")},
             {"hue_saturation", {{"type", "object"}}},
             {"levels", {{"type", "object"}}},
-            {"mask", {{"type", "object"}}},
+            {"mask", {{"type", "object"}, {"description", "Rounded rectangle mask object: {on, x, y, width, height, rotation, feather, corners, shadow, keep_outside, erode (0..100)} or {remove:true}."}}},
             {"green_screen", {{"type", "object"}}},
             {"drop_shadow", {{"type", "object"}}},
             {"voice_isolation", {{"type", "object"}}}
@@ -737,7 +740,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.3.1"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.4.0"}}},
             {"instructions", instructions()}
         });
     }

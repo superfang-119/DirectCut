@@ -218,6 +218,104 @@ struct FramePinStorage {
     std::vector<std::shared_ptr<const std::vector<uint8_t>>> text_buffers;
 };
 
+struct TransitionSpan {
+    double start = 0.0;
+    double end = 0.0;
+    bool active = false;
+};
+
+TransitionSpan compute_video_transition_span(
+    const Project& project,
+    const Clip& prev,
+    const Clip& curr
+) {
+    TransitionSpan sp;
+    if (!curr.transition_in.has_value()) return sp;
+    const double touch_tol = std::max(0.02, 0.5 / std::max(1.0, project.fps));
+    if (std::abs(prev.end() - curr.start) > touch_tol) return sp;
+    const double cut = curr.start;
+    const double frame_dur = 1.0 / std::max(1.0, project.fps);
+
+    if (curr.transition_in->kind == TransitionKind::DipToBlack) {
+        const double half = std::min({curr.transition_in->duration * 0.5, prev.duration * 0.49, curr.duration * 0.49});
+        if (half <= 1e-4) return sp;
+        sp.start = cut - half;
+        sp.end = cut + half;
+        sp.active = true;
+        return sp;
+    }
+
+    // Symmetrical media-handle borrow matching AudioMixerCore & Editroom Project.transitionSpan:
+    // prefer real source headroom on `curr` (before cut), then real tailroom on `prev` (after cut),
+    // falling back to symmetrical centered split only when neither clip has spare handles.
+    auto asset_dur_of = [&](const Clip& c) -> double {
+        if (!c.asset_id.has_value()) return 0.0;
+        const MediaAsset* a = project.find_asset(*c.asset_id);
+        return a ? a->duration : 0.0;
+    };
+    auto head_room_of = [&](const Clip& c) -> double {
+        if (!c.plays_source()) return 1e9;
+        // Matches AudioMixerCore & reversed sampling (`asset_dur - source_time_at(t)`):
+        // earlier timeline `t < start` moves `source_time_at(t)` toward 0, so real headroom is always `source_start / speed`.
+        return std::max(0.0, c.source_start / std::max(0.01, c.speed));
+    };
+    auto tail_room_of = [&](const Clip& c) -> double {
+        if (!c.plays_source()) return 1e9;
+        const double d = asset_dur_of(c);
+        return d > 0.0 ? std::max(0.0, (d - (c.source_start + c.source_length())) / std::max(0.01, c.speed)) : 0.0;
+    };
+
+    const double want = std::min({curr.transition_in->duration, prev.duration, curr.duration});
+    const double head_v = head_room_of(curr);
+    const double tail_v = tail_room_of(prev);
+
+    if (head_v >= want && want >= frame_dur) {
+        sp.start = cut - want;
+        sp.end = cut;
+        sp.active = true;
+        return sp;
+    }
+    if (tail_v >= want && want >= frame_dur) {
+        sp.start = cut;
+        sp.end = cut + want;
+        sp.active = true;
+        return sp;
+    }
+    if (head_v >= frame_dur && tail_v >= frame_dur && (head_v + tail_v) >= frame_dur * 2.0) {
+        const double take_head = std::min(head_v, want * 0.5);
+        const double take_tail = std::min(tail_v, want - take_head);
+        const double extra_head = std::min(head_v - take_head, std::max(0.0, want - take_head - take_tail));
+        sp.start = cut - (take_head + extra_head);
+        sp.end = cut + take_tail;
+        if (sp.end > sp.start + 1e-4) {
+            sp.active = true;
+            return sp;
+        }
+    } else if (std::max(head_v, tail_v) >= frame_dur) {
+        if (head_v >= tail_v) {
+            const double lead = std::min(want, head_v);
+            sp.start = cut - lead;
+            sp.end = cut;
+            sp.active = true;
+            return sp;
+        } else {
+            const double tail = std::min(want, tail_v);
+            sp.start = cut;
+            sp.end = cut + tail;
+            sp.active = true;
+            return sp;
+        }
+    }
+
+    const double half = std::min({curr.transition_in->duration * 0.5, prev.duration * 0.49, curr.duration * 0.49});
+    if (half > 1e-4) {
+        sp.start = cut - half;
+        sp.end = cut + half;
+        sp.active = true;
+    }
+    return sp;
+}
+
 void build_project_layers(
     const Project& project,
     const std::vector<PreparedTrackClips>& prepared_tracks,
@@ -227,7 +325,9 @@ void build_project_layers(
     DecoderPool& decoder_pool,
     RenderLayerScope scope,
     FramePinStorage& pin_storage,
-    std::vector<CompositeLayer>& layers
+    std::vector<CompositeLayer>& layers,
+    bool allow_scrub_cache = false,
+    bool allow_layer_fsr1 = false
 ) {
     // Video tracks are ordered bottom-to-top (index 0 = V1), clips pre-sorted by start.
     for (const auto& pt : prepared_tracks) {
@@ -238,7 +338,7 @@ void build_project_layers(
             if (scope == RenderLayerScope::VisualOnly && c.kind == ClipKind::Text) continue;
             if (scope == RenderLayerScope::OverlayOnly && c.kind != ClipKind::Text) continue;
 
-            // Check transition overlap with previous / next clip on the same track.
+            // Check transition overlap with previous / next clip on the same track (with symmetrical media-handle borrow).
             double eff_start = c.start;
             double eff_end = c.end();
             double trans_opacity = 1.0;
@@ -246,39 +346,45 @@ void build_project_layers(
             double wipe_prog = 1.0;
 
             // Incoming transition on clip `c`.
-            if (c.transition_in.has_value() && i > 0 && std::abs(tclips[i - 1]->end() - c.start) <= 0.02) {
-                const double half = std::min({c.transition_in->duration * 0.5, tclips[i - 1]->duration * 0.49, c.duration * 0.49});
-                const double t0 = c.start - half;
-                const double t1 = c.start + half;
-                if (c.transition_in->kind == TransitionKind::Dissolve || c.transition_in->kind == TransitionKind::Wipe) {
-                    eff_start = t0;
-                    if (time_sec >= t0 && time_sec < t1) {
-                        const double p = std::clamp((time_sec - t0) / std::max(1e-6, t1 - t0), 0.0, 1.0);
-                        if (c.transition_in->kind == TransitionKind::Wipe) {
-                            wipe_on = true;
-                            wipe_prog = smoothstep(p);
-                        } else {
-                            trans_opacity *= p;
+            if (c.transition_in.has_value() && i > 0) {
+                const auto sp = compute_video_transition_span(project, *tclips[i - 1], c);
+                if (sp.active) {
+                    const double t0 = sp.start;
+                    const double t1 = sp.end;
+                    if (c.transition_in->kind == TransitionKind::Dissolve || c.transition_in->kind == TransitionKind::Wipe) {
+                        eff_start = std::min(eff_start, t0);
+                        if (time_sec >= t0 && time_sec < t1) {
+                            const double p = std::clamp((time_sec - t0) / std::max(1e-6, t1 - t0), 0.0, 1.0);
+                            if (c.transition_in->kind == TransitionKind::Wipe) {
+                                wipe_on = true;
+                                wipe_prog = smoothstep(p);
+                            } else {
+                                trans_opacity *= p;
+                            }
                         }
-                    }
-                } else if (c.transition_in->kind == TransitionKind::DipToBlack) {
-                    if (time_sec >= c.start && time_sec < t1) {
-                        trans_opacity *= std::clamp((time_sec - c.start) / std::max(1e-6, half), 0.0, 1.0);
+                    } else if (c.transition_in->kind == TransitionKind::DipToBlack) {
+                        const double half = std::max(1e-6, t1 - c.start);
+                        if (time_sec >= c.start && time_sec < t1) {
+                            trans_opacity *= std::clamp((time_sec - c.start) / half, 0.0, 1.0);
+                        }
                     }
                 }
             }
 
             // Outgoing transition triggered by next clip `tclips[i + 1]`.
-            if (i + 1 < tclips.size() && tclips[i + 1]->transition_in.has_value() && std::abs(c.end() - tclips[i + 1]->start) <= 0.02) {
+            if (i + 1 < tclips.size() && tclips[i + 1]->transition_in.has_value()) {
                 const auto& next = *tclips[i + 1];
-                const double half = std::min({next.transition_in->duration * 0.5, c.duration * 0.49, next.duration * 0.49});
-                const double t0 = next.start - half;
-                const double t1 = next.start + half;
-                if (next.transition_in->kind == TransitionKind::Dissolve || next.transition_in->kind == TransitionKind::Wipe) {
-                    eff_end = t1;
-                } else if (next.transition_in->kind == TransitionKind::DipToBlack) {
-                    if (time_sec >= t0 && time_sec < next.start) {
-                        trans_opacity *= std::clamp((next.start - time_sec) / std::max(1e-6, half), 0.0, 1.0);
+                const auto sp = compute_video_transition_span(project, c, next);
+                if (sp.active) {
+                    const double t0 = sp.start;
+                    const double t1 = sp.end;
+                    if (next.transition_in->kind == TransitionKind::Dissolve || next.transition_in->kind == TransitionKind::Wipe) {
+                        eff_end = std::max(eff_end, t1);
+                    } else if (next.transition_in->kind == TransitionKind::DipToBlack) {
+                        const double half = std::max(1e-6, next.start - t0);
+                        if (time_sec >= t0 && time_sec < next.start) {
+                            trans_opacity *= std::clamp((next.start - time_sec) / half, 0.0, 1.0);
+                        }
                     }
                 }
             }
@@ -399,7 +505,15 @@ void build_project_layers(
                     }
                 }
                 std::shared_ptr<const VideoFrameRGBA> frame;
-                if (decoder_pool.decode_frame_shared(path, src_t, std::max(out_width, out_height), frame) && frame) {
+                const uint32_t max_edge = std::max(out_width, out_height);
+                bool decoded = false;
+                if (allow_scrub_cache && c.kind == ClipKind::Video && max_edge <= 1280) {
+                    decoded = ScrubCache::try_decode_cached_shared(path, src_t, max_edge, frame);
+                }
+                if (!decoded) {
+                    decoded = decoder_pool.decode_frame_shared(path, src_t, max_edge, frame);
+                }
+                if (decoded && frame) {
                     const double src_aspect = (frame->height > 0)
                         ? static_cast<double>(frame->width) / frame->height
                         : dst_aspect;
@@ -410,6 +524,14 @@ void build_project_layers(
                     layer.src_width = frame->width;
                     layer.src_height = frame->height;
                     layer.src_rgba = frame->rgba.data();
+                    const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
+                    const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
+                    const double drawn_w = static_cast<double>(out_width) * fit_sx * layer.scale;
+                    const double drawn_h = static_cast<double>(out_height) * fit_sy * layer.scale;
+                    if (allow_layer_fsr1 && drawn_w > static_cast<double>(frame->width) * 1.05 &&
+                        drawn_h > static_cast<double>(frame->height) * 1.05) {
+                        layer.enable_fsr1 = true;
+                    }
                     pin_storage.decoded_frames.push_back(std::move(frame));
                     layers.push_back(std::move(layer));
                 }
@@ -444,7 +566,10 @@ std::vector<uint8_t> render_project_frame_prepared(
     uint32_t out_height,
     DecoderPool& decoder_pool,
     WgpuCompositor& gpu,
-    RenderLayerScope scope
+    RenderLayerScope scope,
+    bool allow_scrub_cache = false,
+    bool allow_layer_fsr1 = false,
+    bool prefer_hdr16f = false
 ) {
     out_width = even_dim(out_width);
     out_height = even_dim(out_height);
@@ -452,9 +577,10 @@ std::vector<uint8_t> render_project_frame_prepared(
     // Pin immutable shared_ptr frame & text buffers alive until gpu.compose_frame() finishes (zero copies).
     FramePinStorage pin_storage;
     std::vector<CompositeLayer> layers;
-    build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope, pin_storage, layers);
+    build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope,
+                         pin_storage, layers, allow_scrub_cache, allow_layer_fsr1);
 
-    return gpu.compose_frame(layers, out_width, out_height);
+    return gpu.compose_frame(layers, out_width, out_height, prefer_hdr16f || project.hdr.value_or(false));
 }
 
 } // namespace
@@ -468,7 +594,9 @@ std::vector<uint8_t> render_project_frame(
     WgpuCompositor& gpu
 ) {
     const auto prepared = prepare_video_tracks(project);
-    return render_project_frame_prepared(project, prepared, time_sec, out_width, out_height, decoder_pool, gpu, RenderLayerScope::All);
+    const bool is_preview = (std::max(out_width, out_height) <= 1280);
+    return render_project_frame_prepared(project, prepared, time_sec, out_width, out_height, decoder_pool, gpu,
+                                         RenderLayerScope::All, is_preview, false, false);
 }
 
 ExportResult export_project(
@@ -548,10 +676,10 @@ ExportResult export_project(
             LoudnessResult lu;
             if (options.target_lufs.has_value()) {
                 // Auto format-specific true-peak ceiling when caller leaves default (>= 0.0):
-                // -1.1 dBTP for lossless WAV (PCM) vs -1.5 dBTP for lossy MP4/MOV (AAC ISP headroom).
+                // -1.1 dBTP for lossless WAV (PCM) vs -1.6 dBTP for lossy MP4/MOV (absorbs ~0.1 dB AAC ISP so post-encode true peak stays <= -1.45 dBTP).
                 const double ceiling_dbtp = (options.true_peak_ceiling_dbtp < 0.0)
                     ? options.true_peak_ceiling_dbtp
-                    : (options.format == ExportFormat::Wav ? -1.1 : -1.5);
+                    : (options.format == ExportFormat::Wav ? -1.1 : -1.6);
                 lu = normalize_loudness_lufs(mastered_audio, *options.target_lufs, ceiling_dbtp);
             } else {
                 lu = measure_loudness_bs1770(mastered_audio.data(), static_cast<size_t>(audio_total_samples));
@@ -640,6 +768,17 @@ ExportResult export_project(
             res.cancelled = true;
             res.error = "Export cancelled";
             return res;
+        }
+        // Post-encode verification: decode the finalized WAV back to confirm BS.1770-4 loudness & true peak.
+        {
+            const auto decoded_wav = decode_audio_48k_stereo(options.output_path, span + 10.0);
+            if (!decoded_wav.empty()) {
+                const auto post_lu = measure_loudness_bs1770(decoded_wav.data(), decoded_wav.size() / 2);
+                if (post_lu.valid) {
+                    res.measured_lufs = post_lu.lufs;
+                    res.true_peak_dbtp = post_lu.true_peak_dbtp;
+                }
+            }
         }
         if (options.on_progress) options.on_progress(1.0, "Done");
         res.ok = true;
@@ -787,11 +926,18 @@ ExportResult export_project(
     uint32_t rsws_cw = 0, rsws_ch = 0;
     std::vector<uint8_t> cropped;
 
+    const bool export_hdr16f = (options.color_space != ExportColorSpace::Sdr709) || project.hdr.value_or(false);
+    StallGuard watchdog(std::max(0.05, options.stall_timeout_sec));
     bool video_cancelled = false;
+    bool video_stalled = false;
     uint64_t frames_encoded = 0;
     for (uint64_t fi = 0; fi < total_frames; ++fi) {
         if (is_cancelled()) {
             video_cancelled = true;
+            break;
+        }
+        if (watchdog.is_stalled()) {
+            video_stalled = true;
             break;
         }
         const double t = t_start + static_cast<double>(fi) * static_cast<double>(fr.den) / static_cast<double>(fr.num);
@@ -803,7 +949,8 @@ ExportResult export_project(
             const uint32_t rh = proj_h;
             const auto full = render_project_frame_prepared(
                 project, prepared_tracks, t, rw, rh, pool, gpu,
-                has_text_or_captions ? RenderLayerScope::VisualOnly : RenderLayerScope::All
+                has_text_or_captions ? RenderLayerScope::VisualOnly : RenderLayerScope::All,
+                false, options.upscale_fsr1, export_hdr16f
             );
             uint32_t crop_w = rw;
             uint32_t crop_h = rh;
@@ -869,10 +1016,12 @@ ExportResult export_project(
                 }
             }
         } else if (needs_upscale) {
-            const auto base = render_project_frame_prepared(project, prepared_tracks, t, proj_w, proj_h, pool, gpu, RenderLayerScope::All);
+            const auto base = render_project_frame_prepared(project, prepared_tracks, t, proj_w, proj_h, pool, gpu,
+                                                            RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f);
             rgba = gpu.upscale_fsr1(base, proj_w, proj_h, out_w, out_h, 0.25f);
         } else {
-            rgba = render_project_frame_prepared(project, prepared_tracks, t, out_w, out_h, pool, gpu, RenderLayerScope::All);
+            rgba = render_project_frame_prepared(project, prepared_tracks, t, out_w, out_h, pool, gpu,
+                                                 RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f);
         }
         av_frame_make_writable(vframe);
         const uint8_t* src_planes[4] = {rgba.data(), nullptr, nullptr, nullptr};
@@ -883,6 +1032,7 @@ ExportResult export_project(
         avcodec_send_frame(vctx, vframe);
         write_packets(fmt, vctx, vst, pkt);
         ++frames_encoded;
+        watchdog.tick();
 
         if (options.on_progress && (fi % static_cast<uint64_t>(std::max(1, fps_i / 4)) == 0 || fi + 1 == total_frames)) {
             const double p_ratio = 0.03 + 0.87 * (static_cast<double>(fi + 1) / static_cast<double>(total_frames));
@@ -891,13 +1041,13 @@ ExportResult export_project(
         }
     }
     if (rsws) sws_freeContext(rsws);
-    if (!video_cancelled) {
+    if (!video_cancelled && !video_stalled) {
         avcodec_send_frame(vctx, nullptr);
         write_packets(fmt, vctx, vst, pkt);
     }
 
     // 2. Render & encode AAC (MP4) or lossless 24-bit PCM (MOV/ProRes) audio track from mastered_audio buffer.
-    if (!video_cancelled && actx && ast && (audio_is_pcm24 || aswr)) {
+    if (!video_cancelled && !video_stalled && actx && ast && (audio_is_pcm24 || aswr)) {
         const int frame_sz = actx->frame_size > 0 ? actx->frame_size : 1024;
         AVFrame* aframe = av_frame_alloc();
         AVChannelLayout ch = AV_CHANNEL_LAYOUT_STEREO;
@@ -906,6 +1056,10 @@ ExportResult export_project(
         while (written < audio_total_samples) {
             if (is_cancelled()) {
                 video_cancelled = true;
+                break;
+            }
+            if (watchdog.is_stalled()) {
+                video_stalled = true;
                 break;
             }
             const int n = static_cast<int>(std::min<int64_t>(frame_sz, audio_total_samples - written));
@@ -930,18 +1084,19 @@ ExportResult export_project(
             write_packets(fmt, actx, ast, pkt);
             av_frame_unref(aframe);
             written += n;
+            watchdog.tick();
             if (options.on_progress && audio_total_samples > 0 && (written % (frame_sz * 16) == 0 || written >= audio_total_samples)) {
                 options.on_progress(0.90 + 0.09 * (static_cast<double>(written) / static_cast<double>(audio_total_samples)), "Encoding audio");
             }
         }
-        if (!video_cancelled) {
+        if (!video_cancelled && !video_stalled) {
             avcodec_send_frame(actx, nullptr);
             write_packets(fmt, actx, ast, pkt);
         }
         av_frame_free(&aframe);
     }
 
-    if (!video_cancelled) {
+    if (!video_cancelled && !video_stalled) {
         av_write_trailer(fmt);
     }
     av_packet_free(&pkt);
@@ -953,6 +1108,15 @@ ExportResult export_project(
     avio_closep(&fmt->pb);
     avformat_free_context(fmt);
 
+    if (video_stalled) {
+        cleanup_partial_output();
+        res.ok = false;
+        res.cancelled = false;
+        res.error = "Export stalled: encoder watchdog timeout";
+        res.frames_written = frames_encoded;
+        return res;
+    }
+
     if (video_cancelled) {
         cleanup_partial_output();
         res.ok = false;
@@ -960,6 +1124,19 @@ ExportResult export_project(
         res.error = "Export cancelled";
         res.frames_written = frames_encoded;
         return res;
+    }
+
+    // Post-encode loudness re-measurement (v1.4.0): decode finalized MP4/MOV audio stream back through
+    // ITU-R BS.1770-4 to report true delivered LUFS & true-peak (capturing AAC ISP/gain shifts accurately).
+    if (options.include_audio && ast != nullptr) {
+        const auto post_pcm = decode_audio_48k_stereo(options.output_path, span + 10.0);
+        if (!post_pcm.empty()) {
+            const auto post_lu = measure_loudness_bs1770(post_pcm.data(), post_pcm.size() / 2);
+            if (post_lu.valid) {
+                res.measured_lufs = post_lu.lufs;
+                res.true_peak_dbtp = post_lu.true_peak_dbtp;
+            }
+        }
     }
 
     if (options.on_progress) options.on_progress(1.0, "Done");

@@ -168,13 +168,14 @@ export const ExportProgressPill: React.FC<ExportProgressPillProps> = React.memo(
             {jobs.map((job) => {
               const jobPct = Math.round(Math.max(0, Math.min(1, job.progress)) * 100)
               const jobEta = job.status === 'running' ? formatEta(job.etaSec) : ''
+              const jobLufs = typeof job.measuredLufs === 'number' ? job.measuredLufs : job.loudnessLufs
               const statusText =
                 job.status === 'queued'
                   ? ex.exportQueued
                   : job.status === 'running'
                     ? `${ex.exportRunning} ${jobPct}%${jobEta ? ` · ${jobEta}` : ''}`
                     : job.status === 'done'
-                      ? `${ex.exportDone}${typeof job.loudnessLufs === 'number' ? ` · ${job.loudnessLufs.toFixed(1)} LUFS` : ''}`
+                      ? `${ex.exportDone}${typeof jobLufs === 'number' ? ` · ${jobLufs.toFixed(1)} LUFS` : ''}${typeof job.truePeakDbtp === 'number' ? ` · ${job.truePeakDbtp.toFixed(1)} dBTP` : ''}`
                       : job.status === 'failed'
                         ? `${ex.exportFailed}${job.error ? `: ${job.error}` : ''}`
                         : ex.exportCancelled

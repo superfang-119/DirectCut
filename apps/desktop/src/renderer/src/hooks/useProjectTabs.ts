@@ -46,6 +46,7 @@ interface UseProjectTabsOptions {
   showToast: (msg: string, ms?: number) => void
   onTabsPruned?: () => void
   tabSwitchLockedRef?: React.MutableRefObject<boolean>
+  autoSaveEnabled?: boolean
 }
 
 export function useProjectTabs({
@@ -67,7 +68,8 @@ export function useProjectTabs({
   updateReadout,
   showToast,
   onTabsPruned,
-  tabSwitchLockedRef
+  tabSwitchLockedRef,
+  autoSaveEnabled = true
 }: UseProjectTabsOptions) {
   const ex = getExtraTranslations(language)
   const initialTabIdRef = useRef<string>(makeUuid())
@@ -131,9 +133,9 @@ export function useProjectTabs({
     [localSyncSeqRef, syncedSeqRef]
   )
 
-  // 2-second debounced atomic auto-save
+  // 2-second debounced atomic auto-save (respects user Auto-Save setting)
   useEffect(() => {
-    if (!projectPath || !activeDirty || !window.openEditroom?.saveRoomSilent) return
+    if (!autoSaveEnabled || !projectPath || !activeDirty || !window.openEditroom?.saveRoomSilent) return
     const tabIdAtSchedule = activeTabId
     const pathAtSchedule = projectPath
     const versionAtSchedule = editVersionRef.current
@@ -151,7 +153,7 @@ export function useProjectTabs({
     }, 2000)
 
     return () => window.clearTimeout(timer)
-  }, [autoSaveTick, projectPath, activeDirty, activeTabId, projectRef])
+  }, [autoSaveEnabled, autoSaveTick, projectPath, activeDirty, activeTabId, projectRef])
 
   // 2.5-second debounced async crash-recovery snapshot for dirty Untitled projects
   useEffect(() => {

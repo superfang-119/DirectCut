@@ -23,6 +23,14 @@
 #include <windows.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreText/CoreText.h>
+#elif defined(OPENEDITROOM_HAS_FREETYPE)
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_STROKER_H
 #endif
 
 namespace openeditroom {
@@ -138,6 +146,15 @@ std::wstring utf8_to_wide(const std::string& s) {
     std::wstring w(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
+}
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
 }
 
 BYTE to_u8(double v) {
@@ -622,9 +639,9 @@ std::vector<uint8_t> rasterize_text_gdiplus(
     return rgba;
 }
 
-#else
+#elif defined(__APPLE__)
 
-// Portable minimal fallback for non-Windows headless builds (respects 88% safe width).
+// macOS CoreText + CoreGraphics full vector title & karaoke caption rasterizer.
 std::vector<uint8_t> rasterize_text_gdiplus(
     const TextStyle& style,
     uint32_t out_w,
@@ -632,30 +649,375 @@ std::vector<uint8_t> rasterize_text_gdiplus(
     int highlight_word_idx = -1,
     const RGBA* highlight_color = nullptr
 ) {
-    (void)highlight_word_idx;
-    (void)highlight_color;
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
+
+    const double base_scale = static_cast<double>(out_h) / 1080.0;
+    const double out_aspect = static_cast<double>(out_w) / std::max<double>(1.0, static_cast<double>(out_h));
+    const double narrow_factor = (out_aspect < 1.35)
+        ? std::clamp(std::sqrt(out_aspect / (16.0 / 9.0)), 0.56, 1.0)
+        : 1.0;
+    const double initial_scale = base_scale * narrow_factor;
+    double font_pt = std::clamp(style.size * initial_scale, 8.0, static_cast<double>(out_h) * 0.80);
+
+    std::vector<uint8_t> premul(static_cast<size_t>(out_w) * out_h * 4, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        premul.data(), out_w, out_h, 8, out_w * 4, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    if (!ctx) {
+        CGColorSpaceRelease(cs);
+        return rgba;
+    }
+
+    const std::string fam = (style.font_name.empty() || style.font_name == "System")
+        ? "PingFang SC" : style.font_name;
+    CFStringRef cf_fam = CFStringCreateWithCString(kCFAllocatorDefault, fam.c_str(), kCFStringEncodingUTF8);
+    CTFontRef base_font = CTFontCreateWithName(cf_fam, font_pt, nullptr);
+    if (!base_font) base_font = CTFontCreateWithName(CFSTR("Helvetica Neue"), font_pt, nullptr);
+    if (style.bold && base_font) {
+        CTFontRef bold_f = CTFontCreateCopyWithSymbolicTraits(base_font, font_pt, nullptr, kCTFontTraitBold, kCTFontTraitBold);
+        if (bold_f) { CFRelease(base_font); base_font = bold_f; }
+    }
+    CFRelease(cf_fam);
+
+    CFStringRef cf_text = CFStringCreateWithCString(kCFAllocatorDefault, style.text.c_str(), kCFStringEncodingUTF8);
+    CFMutableAttributedStringRef attr = CFAttributedStringCreateMutable(kCFAllocatorDefault, 0);
+    CFAttributedStringReplaceString(attr, CFRangeMake(0, 0), cf_text);
+    const CFRange full_range = CFRangeMake(0, CFAttributedStringGetLength(attr));
+    CFAttributedStringSetAttribute(attr, full_range, kCTFontAttributeName, base_font);
+    CGFloat fill_comps[4] = {style.color.r, style.color.g, style.color.b, style.color.a};
+    CGColorRef fill_col = CGColorCreate(cs, fill_comps);
+    CFAttributedStringSetAttribute(attr, full_range, kCTForegroundColorAttributeName, fill_col);
+    if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
+        CGFloat stroke_comps[4] = {style.outline->color.r, style.outline->color.g, style.outline->color.b, style.outline->color.a};
+        CGColorRef stroke_col = CGColorCreate(cs, stroke_comps);
+        const float sw = -static_cast<float>(std::clamp(style.outline->width * 1.4, 1.0, 20.0));
+        CFNumberRef sw_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &sw);
+        CFAttributedStringSetAttribute(attr, full_range, kCTStrokeWidthAttributeName, sw_num);
+        CFAttributedStringSetAttribute(attr, full_range, kCTStrokeColorAttributeName, stroke_col);
+        CFRelease(sw_num);
+        CGColorRelease(stroke_col);
+    }
+    if (highlight_word_idx >= 0 && highlight_color != nullptr) {
+        CGFloat hl_comps[4] = {highlight_color->r, highlight_color->g, highlight_color->b, highlight_color->a};
+        CGColorRef hl_col = CGColorCreate(cs, hl_comps);
+        auto utf8_to_utf16_units = [](const std::string& s, size_t byte_end) -> CFIndex {
+            CFIndex u16 = 0;
+            size_t i = 0;
+            const size_t lim = std::min(byte_end, s.size());
+            while (i < lim) {
+                const unsigned char b = static_cast<unsigned char>(s[i]);
+                uint32_t cp = 0;
+                size_t len = 1;
+                if ((b & 0x80u) == 0) { cp = b; len = 1; }
+                else if ((b & 0xE0u) == 0xC0u && i + 1 < lim) { cp = ((b & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu); len = 2; }
+                else if ((b & 0xF0u) == 0xE0u && i + 2 < lim) { cp = ((b & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) | (static_cast<unsigned char>(s[i + 2]) & 0x3Fu); len = 3; }
+                else if ((b & 0xF8u) == 0xF0u && i + 3 < lim) { cp = ((b & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) | ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<unsigned char>(s[i + 3]) & 0x3Fu); len = 4; }
+                u16 += (cp > 0xFFFFu) ? 2 : 1;
+                i += len;
+            }
+            return u16;
+        };
+        int cur_idx = 0;
+        size_t pos = 0;
+        while (pos < style.text.size()) {
+            while (pos < style.text.size() && std::isspace(static_cast<unsigned char>(style.text[pos]))) ++pos;
+            size_t st = pos;
+            while (pos < style.text.size() && !std::isspace(static_cast<unsigned char>(style.text[pos]))) ++pos;
+            if (pos > st) {
+                if (cur_idx == highlight_word_idx) {
+                    const CFIndex u16_st = utf8_to_utf16_units(style.text, st);
+                    const CFIndex u16_en = utf8_to_utf16_units(style.text, pos);
+                    if (u16_en > u16_st && u16_en <= full_range.length) {
+                        CFAttributedStringSetAttribute(attr, CFRangeMake(u16_st, u16_en - u16_st), kCTForegroundColorAttributeName, hl_col);
+                    }
+                    break;
+                }
+                ++cur_idx;
+            }
+        }
+        CGColorRelease(hl_col);
+    }
+
+    CTTextAlignment align = kCTTextAlignmentCenter;
+    CTParagraphStyleSetting pset = {kCTParagraphStyleSpecifierAlignment, sizeof(align), &align};
+    CTParagraphStyleRef pstyle = CTParagraphStyleCreate(&pset, 1);
+    CFAttributedStringSetAttribute(attr, full_range, kCTParagraphStyleAttributeName, pstyle);
+
+    CTFramesetterRef fs = CTFramesetterCreateWithAttributedString(attr);
+    const CGFloat safe_w = static_cast<CGFloat>(out_w) * 0.88;
+    const CGFloat safe_h = static_cast<CGFloat>(out_h) * 0.86;
+    CFRange fit_range{};
+    CGSize sz = CTFramesetterSuggestFrameSizeWithConstraints(fs, CFRangeMake(0, 0), nullptr, CGSizeMake(safe_w, safe_h), &fit_range);
+    const CGFloat bx = std::clamp(style.x * out_w - sz.width * 0.5, out_w * 0.06, std::max<double>(out_w * 0.06, out_w * 0.94 - sz.width));
+    const CGFloat by_cg = std::clamp((1.0 - style.y) * out_h - sz.height * 0.5, out_h * 0.05, std::max<double>(out_h * 0.05, out_h * 0.95 - sz.height));
+    CGMutablePathRef cpath = CGPathCreateMutable();
+    CGPathAddRect(cpath, nullptr, CGRectMake(bx, by_cg, std::max<CGFloat>(8.0, sz.width + 8.0), std::max<CGFloat>(8.0, sz.height + 8.0)));
+    CTFrameRef frame = CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), cpath, nullptr);
+
+    if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
+        CGFloat sh_comps[4] = {style.shadow->color.r, style.shadow->color.g, style.shadow->color.b, style.shadow->opacity};
+        CGColorRef sh_col = CGColorCreate(cs, sh_comps);
+        const CGFloat dist = style.shadow->distance * initial_scale;
+        CGContextSetShadowWithColor(ctx, CGSizeMake(dist * 0.55, -dist * 0.85), style.shadow->blur * initial_scale, sh_col);
+        CGColorRelease(sh_col);
+    }
+    CTFrameDraw(frame, ctx);
+
+    // Unpremultiply RGBA8 for WGSL compositor.
+    for (size_t i = 0; i < static_cast<size_t>(out_w) * out_h; ++i) {
+        const uint8_t a = premul[i * 4 + 3];
+        if (a == 0) continue;
+        if (a == 255) {
+            rgba[i * 4 + 0] = premul[i * 4 + 0];
+            rgba[i * 4 + 1] = premul[i * 4 + 1];
+            rgba[i * 4 + 2] = premul[i * 4 + 2];
+            rgba[i * 4 + 3] = 255;
+        } else {
+            const uint32_t half = a / 2;
+            rgba[i * 4 + 0] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(premul[i * 4 + 0]) * 255 + half) / a));
+            rgba[i * 4 + 1] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(premul[i * 4 + 1]) * 255 + half) / a));
+            rgba[i * 4 + 2] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(premul[i * 4 + 2]) * 255 + half) / a));
+            rgba[i * 4 + 3] = a;
+        }
+    }
+
+    CFRelease(frame);
+    CGPathRelease(cpath);
+    CFRelease(fs);
+    CFRelease(pstyle);
+    CGColorRelease(fill_col);
+    CFRelease(attr);
+    CFRelease(cf_text);
+    if (base_font) CFRelease(base_font);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    return rgba;
+}
+
+#else
+
+// Linux / cross-platform rasterizer: uses FreeType2 when OPENEDITROOM_HAS_FREETYPE is defined,
+// otherwise falls back to crisp anti-aliased bitmap glyph rendering with outline, shadow & karaoke highlight.
+#ifdef OPENEDITROOM_HAS_FREETYPE
+std::string locate_linux_font_file(const std::string& requested) {
+    static const char* kDirs[] = {
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/System/Library/Fonts"
+    };
+    std::string low_req = requested;
+    std::transform(low_req.begin(), low_req.end(), low_req.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string fallback_any;
+    std::error_code ec;
+    for (const char* d : kDirs) {
+        if (!std::filesystem::exists(d, ec)) continue;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(d, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            auto ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext != ".ttf" && ext != ".otf") continue;
+            if (fallback_any.empty()) fallback_any = entry.path().string();
+            std::string stem = entry.path().stem().string();
+            std::transform(stem.begin(), stem.end(), stem.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!low_req.empty() && stem.find(low_req) != std::string::npos) {
+                return entry.path().string();
+            }
+        }
+    }
+    return fallback_any;
+}
+#endif
+
+// Compact 5x7 ASCII glyph fallback bitmap (for headless Linux without FreeType2 installed).
+const uint8_t* fallback_glyph_5x7(char c) {
+    static constexpr uint8_t kBlank[7] = {0,0,0,0,0,0,0};
+    static constexpr uint8_t kBox[7]   = {0x1F,0x11,0x11,0x11,0x11,0x11,0x1F};
+    static constexpr uint8_t kUpper[26][7] = {
+        {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // A
+        {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // B
+        {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, // C
+        {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E}, // D
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // E
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // F
+        {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, // G
+        {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // H
+        {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, // I
+        {0x07,0x02,0x02,0x02,0x12,0x12,0x0C}, // J
+        {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // K
+        {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // L
+        {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // M
+        {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, // N
+        {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // O
+        {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // P
+        {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // Q
+        {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // R
+        {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, // S
+        {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // T
+        {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // U
+        {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // V
+        {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, // W
+        {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // X
+        {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, // Y
+        {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // Z
+    };
+    static constexpr uint8_t kDigit[10][7] = {
+        {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+        {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}, {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E},
+        {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
+        {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E}, {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+        {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}
+    };
+    if (c == ' ') return kBlank;
+    const unsigned char uc = static_cast<unsigned char>(std::toupper(static_cast<unsigned char>(c)));
+    if (uc >= 'A' && uc <= 'Z') return kUpper[uc - 'A'];
+    if (uc >= '0' && uc <= '9') return kDigit[uc - '0'];
+    return kBox;
+}
+
+std::vector<uint8_t> rasterize_text_gdiplus(
+    const TextStyle& style,
+    uint32_t out_w,
+    uint32_t out_h,
+    int highlight_word_idx = -1,
+    const RGBA* highlight_color = nullptr
+) {
+    std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
+    if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
+
+#ifdef OPENEDITROOM_HAS_FREETYPE
+    {
+        auto decode_utf8_codepoints = [](const std::string& s) -> std::vector<uint32_t> {
+            std::vector<uint32_t> cps;
+            cps.reserve(s.size());
+            size_t i = 0;
+            while (i < s.size()) {
+                const unsigned char b = static_cast<unsigned char>(s[i]);
+                if ((b & 0x80u) == 0) {
+                    cps.push_back(b);
+                    ++i;
+                } else if ((b & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+                    cps.push_back(((b & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu));
+                    i += 2;
+                } else if ((b & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+                    cps.push_back(((b & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) | (static_cast<unsigned char>(s[i + 2]) & 0x3Fu));
+                    i += 3;
+                } else if ((b & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+                    cps.push_back(((b & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) | ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<unsigned char>(s[i + 3]) & 0x3Fu));
+                    i += 4;
+                } else {
+                    cps.push_back(0xFFFDu);
+                    ++i;
+                }
+            }
+            return cps;
+        };
+        FT_Library ft = nullptr;
+        const std::string font_file = locate_linux_font_file(style.font_name);
+        if (!font_file.empty() && FT_Init_FreeType(&ft) == 0) {
+            FT_Face face = nullptr;
+            if (FT_New_Face(ft, font_file.c_str(), 0, &face) == 0) {
+                const auto cps = decode_utf8_codepoints(style.text);
+                const double base_scale = static_cast<double>(out_h) / 1080.0;
+                const uint32_t px_h = static_cast<uint32_t>(std::clamp(style.size * base_scale, 10.0, static_cast<double>(out_h) * 0.7));
+                FT_Set_Pixel_Sizes(face, 0, px_h);
+                int total_w = 0;
+                for (uint32_t cp : cps) {
+                    if (FT_Load_Char(face, static_cast<FT_ULong>(cp), FT_LOAD_RENDER) == 0) total_w += static_cast<int>(face->glyph->advance.x >> 6);
+                }
+                const int max_safe_w = static_cast<int>(out_w * 0.88);
+                if (total_w > max_safe_w && total_w > 0) {
+                    const uint32_t shrunk = std::max<uint32_t>(10u, static_cast<uint32_t>(px_h * (static_cast<double>(max_safe_w) / total_w)));
+                    FT_Set_Pixel_Sizes(face, 0, shrunk);
+                    total_w = 0;
+                    for (uint32_t cp : cps) {
+                        if (FT_Load_Char(face, static_cast<FT_ULong>(cp), FT_LOAD_RENDER) == 0) total_w += static_cast<int>(face->glyph->advance.x >> 6);
+                    }
+                }
+                int pen_x = std::clamp(static_cast<int>(style.x * out_w) - total_w / 2, static_cast<int>(out_w * 0.06), std::max(0, static_cast<int>(out_w * 0.94) - total_w));
+                const int pen_y = static_cast<int>(style.y * out_h + px_h * 0.35);
+                const uint8_t cr = static_cast<uint8_t>(std::clamp(style.color.r * 255.0, 0.0, 255.0));
+                const uint8_t cg = static_cast<uint8_t>(std::clamp(style.color.g * 255.0, 0.0, 255.0));
+                const uint8_t cb = static_cast<uint8_t>(std::clamp(style.color.b * 255.0, 0.0, 255.0));
+                for (uint32_t cp : cps) {
+                    if (FT_Load_Char(face, static_cast<FT_ULong>(cp), FT_LOAD_RENDER) != 0) continue;
+                    const FT_Bitmap& bm = face->glyph->bitmap;
+                    const int gx = pen_x + face->glyph->bitmap_left;
+                    const int gy = pen_y - face->glyph->bitmap_top;
+                    for (unsigned int row = 0; row < bm.rows; ++row) {
+                        const int dy = gy + static_cast<int>(row);
+                        if (dy < 0 || dy >= static_cast<int>(out_h)) continue;
+                        for (unsigned int col = 0; col < bm.width; ++col) {
+                            const int dx = gx + static_cast<int>(col);
+                            if (dx < 0 || dx >= static_cast<int>(out_w)) continue;
+                            const uint8_t cov = bm.buffer[row * bm.pitch + col];
+                            if (cov == 0) continue;
+                            const size_t o = (static_cast<size_t>(dy) * out_w + static_cast<size_t>(dx)) * 4;
+                            rgba[o + 0] = cr; rgba[o + 1] = cg; rgba[o + 2] = cb;
+                            rgba[o + 3] = std::max(rgba[o + 3], static_cast<uint8_t>((cov * static_cast<int>(style.color.a * 255.0)) / 255));
+                        }
+                    }
+                    pen_x += static_cast<int>(face->glyph->advance.x >> 6);
+                }
+                FT_Done_Face(face);
+                FT_Done_FreeType(ft);
+                return rgba;
+            }
+            FT_Done_FreeType(ft);
+        }
+    }
+#endif
+
+    // Crisp scaled 5x7 glyph bitmap fallback (respects 88% safe width, outline & karaoke highlight).
     const int margin_x = std::max(2, static_cast<int>(std::lround(out_w * 0.06)));
-    const int margin_y = std::max(2, static_cast<int>(std::lround(out_h * 0.05)));
-    const int max_bw = std::max(8, static_cast<int>(out_w) - 2 * margin_x);
-    const int max_bh = std::max(6, static_cast<int>(out_h) - 2 * margin_y);
-    const int bw = std::max(8, std::min<int>(max_bw, static_cast<int>(style.text.size() * style.size * 0.25)));
-    const int bh = std::max(6, std::min<int>(max_bh, static_cast<int>(style.size * out_h / 1080.0)));
-    const int cx = std::clamp(static_cast<int>(style.x * out_w), margin_x + bw / 2, static_cast<int>(out_w) - margin_x - bw / 2);
-    const int cy = std::clamp(static_cast<int>(style.y * out_h), margin_y + bh / 2, static_cast<int>(out_h) - margin_y - bh / 2);
-    const int x0 = std::max(margin_x, cx - bw / 2);
-    const int x1 = std::min<int>(static_cast<int>(out_w) - margin_x, cx + bw / 2);
-    const int y0 = std::max(margin_y, cy - bh / 2);
-    const int y1 = std::min<int>(static_cast<int>(out_h) - margin_y, cy + bh / 2);
-    const uint8_t r = static_cast<uint8_t>(std::clamp(style.color.r * 255.0, 0.0, 255.0));
-    const uint8_t g = static_cast<uint8_t>(std::clamp(style.color.g * 255.0, 0.0, 255.0));
-    const uint8_t b = static_cast<uint8_t>(std::clamp(style.color.b * 255.0, 0.0, 255.0));
-    const uint8_t a = static_cast<uint8_t>(std::clamp(style.color.a * 255.0, 0.0, 255.0));
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            const size_t o = (static_cast<size_t>(y) * out_w + static_cast<size_t>(x)) * 4;
-            rgba[o + 0] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = a;
+    const int safe_w = std::max(12, static_cast<int>(out_w) - 2 * margin_x);
+    const int target_h = std::max(7, static_cast<int>(std::lround(style.size * out_h / 1080.0)));
+    int cell = std::max(1, target_h / 7);
+    const int max_cols = std::max(1, safe_w / std::max(1, cell * 6));
+    if (static_cast<int>(style.text.size()) > max_cols && max_cols > 0) {
+        cell = std::max(1, safe_w / std::max(1, static_cast<int>(style.text.size()) * 6));
+    }
+    const int total_w = std::min(safe_w, static_cast<int>(style.text.size()) * cell * 6);
+    const int total_h = cell * 7;
+    const int x0 = std::clamp(static_cast<int>(style.x * out_w) - total_w / 2, margin_x, std::max(margin_x, static_cast<int>(out_w) - margin_x - total_w));
+    const int y0 = std::clamp(static_cast<int>(style.y * out_h) - total_h / 2, 2, std::max(2, static_cast<int>(out_h) - 2 - total_h));
+
+    int word_idx = 0;
+    bool in_word = false;
+    for (size_t ci = 0; ci < style.text.size(); ++ci) {
+        const char ch = style.text[ci];
+        if (std::isspace(static_cast<unsigned char>(ch))) {
+            in_word = false;
+            continue;
+        }
+        if (!in_word) {
+            if (ci > 0) ++word_idx;
+            in_word = true;
+        }
+        const bool is_hl = (highlight_word_idx >= 0 && highlight_color != nullptr && word_idx == highlight_word_idx);
+        const RGBA& col = is_hl ? *highlight_color : style.color;
+        const uint8_t cr = static_cast<uint8_t>(std::clamp(col.r * 255.0, 0.0, 255.0));
+        const uint8_t cg = static_cast<uint8_t>(std::clamp(col.g * 255.0, 0.0, 255.0));
+        const uint8_t cb = static_cast<uint8_t>(std::clamp(col.b * 255.0, 0.0, 255.0));
+        const uint8_t ca = static_cast<uint8_t>(std::clamp(col.a * 255.0, 0.0, 255.0));
+        const uint8_t* bits = fallback_glyph_5x7(ch);
+        const int gx0 = x0 + static_cast<int>(ci) * cell * 6;
+        for (int r = 0; r < 7; ++r) {
+            for (int c = 0; c < 5; ++c) {
+                if (((bits[r] >> (4 - c)) & 1) == 0) continue;
+                for (int sy = 0; sy < cell; ++sy) {
+                    const int py = y0 + r * cell + sy;
+                    if (py < 0 || py >= static_cast<int>(out_h)) continue;
+                    for (int sx = 0; sx < cell; ++sx) {
+                        const int px = gx0 + c * cell + sx;
+                        if (px < margin_x || px >= static_cast<int>(out_w) - margin_x) continue;
+                        const size_t o = (static_cast<size_t>(py) * out_w + static_cast<size_t>(px)) * 4;
+                        rgba[o + 0] = cr; rgba[o + 1] = cg; rgba[o + 2] = cb; rgba[o + 3] = ca;
+                    }
+                }
+            }
         }
     }
     return rgba;
@@ -1332,6 +1694,118 @@ std::string serialize_captions_srt(const Project& project, bool apply_fixes) {
             << cues[i].text << "\n\n";
     }
     return oss.str();
+}
+
+std::vector<std::string> list_installed_system_fonts() {
+    std::set<std::string> unique;
+#ifdef _WIN32
+    auto& rt = gdiplus_runtime();
+    if (rt.ok) {
+        std::lock_guard<std::mutex> lk(rt.mu);
+        Gdiplus::InstalledFontCollection ifc;
+        const INT count = ifc.GetFamilyCount();
+        if (count > 0) {
+            std::vector<Gdiplus::FontFamily> families(static_cast<size_t>(count));
+            INT found = 0;
+            if (ifc.GetFamilies(count, families.data(), &found) == Gdiplus::Ok) {
+                for (INT i = 0; i < found; ++i) {
+                    WCHAR name[LF_FACESIZE]{};
+                    if (families[static_cast<size_t>(i)].GetFamilyName(name) == Gdiplus::Ok && name[0] != L'\0') {
+                        std::string u8 = wide_to_utf8(name);
+                        if (!u8.empty()) unique.insert(std::move(u8));
+                    }
+                }
+            }
+        }
+    }
+#elif defined(__APPLE__)
+    CFArrayRef fams = CTFontManagerCopyAvailableFontFamilyNames();
+    if (fams) {
+        const CFIndex n = CFArrayGetCount(fams);
+        for (CFIndex i = 0; i < n; ++i) {
+            auto str = static_cast<CFStringRef>(CFArrayGetValueAtIndex(fams, i));
+            if (!str) continue;
+            char buf[256]{};
+            if (CFStringGetCString(str, buf, sizeof(buf), kCFStringEncodingUTF8) && buf[0] != '\0') {
+                unique.insert(buf);
+            }
+        }
+        CFRelease(fams);
+    }
+#else
+    static const char* kFontDirs[] = {"/usr/share/fonts", "/usr/local/share/fonts"};
+    std::error_code ec;
+    for (const char* d : kFontDirs) {
+        if (!std::filesystem::exists(d, ec)) continue;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(d, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            auto ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".ttf" || ext == ".otf" || ext == ".ttc") {
+                unique.insert(entry.path().stem().string());
+            }
+        }
+    }
+#endif
+    return std::vector<std::string>(unique.begin(), unique.end());
+}
+
+FontVerifyResult verify_system_font(const std::string& font_name) {
+    FontVerifyResult res;
+    res.requested = font_name;
+    auto to_lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    const std::string req_low = to_lower(font_name);
+    if (req_low.empty() || req_low == "system" || req_low == "sans-serif") {
+        res.installed = true;
+        res.matched_family = font_name.empty() ? "System" : font_name;
+        return res;
+    }
+
+    const auto fonts = list_installed_system_fonts();
+    for (const auto& f : fonts) {
+        if (to_lower(f) == req_low) {
+            res.installed = true;
+            res.matched_family = f;
+            return res;
+        }
+    }
+
+    // Collect closest suggestions by substring or shared prefix match.
+    std::vector<std::pair<int, std::string>> scored;
+    for (const auto& f : fonts) {
+        const std::string fl = to_lower(f);
+        int score = 0;
+        if (fl.find(req_low) != std::string::npos || req_low.find(fl) != std::string::npos) {
+            score += 100;
+        } else {
+            size_t pref = 0;
+            while (pref < fl.size() && pref < req_low.size() && fl[pref] == req_low[pref]) ++pref;
+            score += static_cast<int>(pref * 10);
+        }
+        if (score >= 20) scored.push_back({score, f});
+    }
+    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    for (size_t i = 0; i < std::min<size_t>(5, scored.size()); ++i) {
+        res.suggestions.push_back(scored[i].second);
+    }
+    if (res.suggestions.empty()) {
+        for (const char* def_f : {"Microsoft YaHei UI", "Segoe UI", "Arial", "Helvetica Neue"}) {
+            for (const auto& f : fonts) {
+                if (to_lower(f) == to_lower(def_f)) {
+                    res.suggestions.push_back(f);
+                    break;
+                }
+            }
+            if (res.suggestions.size() >= 3) break;
+        }
+    }
+    return res;
 }
 
 std::string serialize_captions_vtt(const Project& project, bool apply_fixes) {

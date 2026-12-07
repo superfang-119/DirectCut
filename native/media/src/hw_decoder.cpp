@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <mutex>
+#include <thread>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -177,7 +181,131 @@ struct VideoDecoderStream::Impl {
     std::deque<std::shared_ptr<const VideoFrameRGBA>> gop_cache;
     size_t gop_cache_bytes = 0;
 
+    // Background async prefetcher for the previous GOP chunk during continuous reverse playback (Reverser parity).
+    std::string opened_path;
+    uint32_t opened_max_edge = 1920;
+    bool disable_prefetch = false;
+    std::mutex prefetch_mu;
+    std::condition_variable prefetch_cv;
+    std::thread prefetch_thr;
+    bool prefetch_stop = false;
+    bool prefetch_has_req = false;
+    double prefetch_req_lo = 0.0;
+    double prefetch_req_hi = 0.0;
+    double prefetch_last_hi = -1.0;
+    std::deque<std::shared_ptr<const VideoFrameRGBA>> prefetch_ready;
+    size_t prefetch_ready_bytes = 0;
+
     ~Impl() { reset(); }
+
+    void stop_prefetcher() {
+        {
+            std::lock_guard<std::mutex> lk(prefetch_mu);
+            prefetch_stop = true;
+            prefetch_has_req = false;
+        }
+        prefetch_cv.notify_all();
+        if (prefetch_thr.joinable()) {
+            prefetch_thr.join();
+        }
+        std::lock_guard<std::mutex> lk(prefetch_mu);
+        if (prefetch_ready_bytes > 0) {
+            g_gop_cache_bytes.fetch_sub(prefetch_ready_bytes, std::memory_order_relaxed);
+            prefetch_ready_bytes = 0;
+        }
+        prefetch_ready.clear();
+        prefetch_stop = false;
+        prefetch_last_hi = -1.0;
+    }
+
+    void prefetch_worker_loop() {
+        while (true) {
+            double lo = 0.0, hi = 0.0;
+            std::string path_copy;
+            uint32_t edge_copy = 1920;
+            {
+                std::unique_lock<std::mutex> lk(prefetch_mu);
+                prefetch_cv.wait(lk, [this] { return prefetch_stop || prefetch_has_req; });
+                if (prefetch_stop) return;
+                lo = prefetch_req_lo;
+                hi = prefetch_req_hi;
+                path_copy = opened_path;
+                edge_copy = opened_max_edge;
+                prefetch_has_req = false;
+            }
+            if (path_copy.empty() || hi <= lo + 0.01) continue;
+
+            VideoDecoderStream aux;
+            if (!aux.open(path_copy, edge_copy, false)) continue;
+            aux.impl_->disable_prefetch = true;
+            // Decode backwards into aux's own GOP ring at `hi`, which populates [lo..hi] sequentially in one seek.
+            std::shared_ptr<const VideoFrameRGBA> dummy;
+            aux.decode_at_shared(hi, dummy);
+            // Step once slightly earlier to trigger reverse-window fill across [lo..hi].
+            const double step_back = std::max(lo, hi - std::max(0.02, nominal_frame_step));
+            aux.decode_at_shared(step_back, dummy);
+
+            std::deque<std::shared_ptr<const VideoFrameRGBA>> batch;
+            size_t batch_bytes = 0;
+            if (aux.impl_) {
+                for (const auto& f : aux.impl_->gop_cache) {
+                    if (f && f->pts >= lo - 0.05 && f->pts <= hi + 0.05) {
+                        batch_bytes += f->rgba.size();
+                        batch.push_back(f);
+                    }
+                }
+            }
+            if (batch.empty()) continue;
+
+            std::lock_guard<std::mutex> lk(prefetch_mu);
+            if (prefetch_stop) return;
+            if (prefetch_ready_bytes > 0) {
+                g_gop_cache_bytes.fetch_sub(prefetch_ready_bytes, std::memory_order_relaxed);
+                prefetch_ready_bytes = 0;
+            }
+            prefetch_ready.clear();
+            if (g_gop_cache_bytes.load(std::memory_order_relaxed) + batch_bytes <= kGlobalGopCacheBudgetBytes) {
+                prefetch_ready = std::move(batch);
+                prefetch_ready_bytes = batch_bytes;
+                g_gop_cache_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void maybe_schedule_prev_gop_prefetch(double cur_lo_pts) {
+        if (disable_prefetch || is_still_image || opened_path.empty() || cur_lo_pts <= nominal_frame_step * 2.0) return;
+        const double window_span = std::max(0.4, std::min(1.2, static_cast<double>(kMaxPerStreamGopFrames) * nominal_frame_step * 0.75));
+        const double req_hi = std::max(0.0, cur_lo_pts - nominal_frame_step * 0.5);
+        const double req_lo = std::max(0.0, req_hi - window_span);
+        if (req_hi <= req_lo + 0.02) return;
+
+        std::lock_guard<std::mutex> lk(prefetch_mu);
+        if (std::abs(prefetch_last_hi - req_hi) < 0.15) return;
+        prefetch_last_hi = req_hi;
+        prefetch_req_lo = req_lo;
+        prefetch_req_hi = req_hi;
+        prefetch_has_req = true;
+        if (!prefetch_thr.joinable()) {
+            prefetch_stop = false;
+            prefetch_thr = std::thread([this] { prefetch_worker_loop(); });
+        }
+        prefetch_cv.notify_one();
+    }
+
+    std::shared_ptr<const VideoFrameRGBA> consume_prefetched_gop_if_hit(double target_sec) {
+        std::lock_guard<std::mutex> lk(prefetch_mu);
+        if (prefetch_ready.empty()) return nullptr;
+        const double tol = std::max(0.025, nominal_frame_step * 1.15);
+        if (target_sec < prefetch_ready.front()->pts - tol || target_sec > prefetch_ready.back()->pts + tol) {
+            return nullptr;
+        }
+        // Adopt prefetched chunk as the active gop_cache seamlessly (zero seek!).
+        clear_gop_cache();
+        gop_cache = std::move(prefetch_ready);
+        gop_cache_bytes = prefetch_ready_bytes;
+        prefetch_ready_bytes = 0;
+        return lookup_gop_cache(target_sec);
+    }
 
     void clear_gop_cache() {
         if (gop_cache_bytes > 0) {
@@ -245,7 +373,9 @@ struct VideoDecoderStream::Impl {
     }
 
     void reset() {
+        stop_prefetcher();
         clear_gop_cache();
+        opened_path.clear();
         if (sws)           { sws_freeContext(sws); sws = nullptr; }
         if (pkt)           { av_packet_free(&pkt); }
         if (sw_frame)      { av_frame_free(&sw_frame); }
@@ -450,6 +580,8 @@ bool VideoDecoderStream::open(const std::string& file_path, uint32_t max_long_ed
     impl_->frame = av_frame_alloc();
     impl_->sw_frame = av_frame_alloc();
     impl_->pkt = av_packet_alloc();
+    impl_->opened_path = file_path;
+    impl_->opened_max_edge = max_long_edge;
     return true;
 }
 
@@ -477,6 +609,17 @@ bool VideoDecoderStream::decode_at_shared(double target_sec, std::shared_ptr<con
 
         // 2. Reverse / scrub GOP ring cache hit (0 seek, 0 decode, 0 GPU transfer).
         if (auto hit = impl_->lookup_gop_cache(target_sec)) {
+            if (!impl_->gop_cache.empty() && target_sec <= impl_->gop_cache.front()->pts + impl_->nominal_frame_step * 6.0) {
+                impl_->maybe_schedule_prev_gop_prefetch(impl_->gop_cache.front()->pts);
+            }
+            out_frame = hit;
+            return true;
+        }
+        // 2b. Check background prefetched previous GOP chunk for seamless reverse boundary crossing.
+        if (auto hit = impl_->consume_prefetched_gop_if_hit(target_sec)) {
+            if (!impl_->gop_cache.empty()) {
+                impl_->maybe_schedule_prev_gop_prefetch(impl_->gop_cache.front()->pts);
+            }
             out_frame = hit;
             return true;
         }
@@ -554,6 +697,9 @@ bool VideoDecoderStream::decode_at_shared(double target_sec, std::shared_ptr<con
                 if (consume_decoded()) {
                     av_packet_unref(impl_->pkt);
                     if (fallback_frame) av_frame_free(&fallback_frame);
+                    if (is_reverse && !impl_->gop_cache.empty()) {
+                        impl_->maybe_schedule_prev_gop_prefetch(impl_->gop_cache.front()->pts);
+                    }
                     out_frame = best;
                     return true;
                 }
@@ -597,8 +743,44 @@ DecoderPool::DecoderPool(size_t max_streams) : max_streams_(std::max<size_t>(1, 
 DecoderPool::~DecoderPool() = default;
 
 void DecoderPool::clear() {
+    std::vector<std::shared_ptr<StreamSlot>> doomed;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        doomed.swap(entries_);
+    }
+    // Destroy stream slots & join background prefetch threads strictly outside `mu_`.
+}
+
+size_t DecoderPool::evict_idle(double max_idle_sec) {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::shared_ptr<StreamSlot>> doomed;
+    size_t evicted = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ) {
+            const double idle = std::chrono::duration<double>(now - (*it)->last_access_tp).count();
+            if (idle >= max_idle_sec) {
+                std::unique_lock<std::mutex> slk((*it)->stream_mu, std::try_to_lock);
+                if (slk.owns_lock()) {
+                    // Hold an extra shared_ptr and unlock `stream_mu` BEFORE erasing from `entries_`
+                    // and BEFORE destroying StreamSlot (prevents mutex UAF & pool-lock stall on prefetch join).
+                    auto holder = *it;
+                    slk.unlock();
+                    doomed.push_back(std::move(holder));
+                    it = entries_.erase(it);
+                    ++evicted;
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+    return evicted;
+}
+
+size_t DecoderPool::active_stream_count() const {
     std::lock_guard<std::mutex> lk(mu_);
-    entries_.clear();
+    return entries_.size();
 }
 
 bool DecoderPool::decode_frame_shared(
@@ -607,7 +789,11 @@ bool DecoderPool::decode_frame_shared(
     uint32_t max_long_edge,
     std::shared_ptr<const VideoFrameRGBA>& out
 ) {
+    // Opportunistic 2s idle cross-stream release (keeps memory & HW decoder slots tight).
+    evict_idle(2.0);
+
     const std::string key = file_path + "|" + std::to_string(max_long_edge);
+    const auto now_tp = std::chrono::steady_clock::now();
     std::shared_ptr<StreamSlot> slot;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -615,6 +801,7 @@ bool DecoderPool::decode_frame_shared(
         for (auto& e : entries_) {
             if (e->key == key) {
                 e->last_used = tick_;
+                e->last_access_tp = now_tp;
                 slot = e;
                 break;
             }
@@ -630,6 +817,7 @@ bool DecoderPool::decode_frame_shared(
             slot = std::make_shared<StreamSlot>();
             slot->key = key;
             slot->last_used = tick_;
+            slot->last_access_tp = now_tp;
             slot->stream = std::make_unique<VideoDecoderStream>();
             entries_.push_back(slot);
         }
@@ -637,6 +825,7 @@ bool DecoderPool::decode_frame_shared(
 
     // Fine-grained per-stream lock: multi-track decodes run concurrently across distinct media files.
     std::lock_guard<std::mutex> slk(slot->stream_mu);
+    slot->last_access_tp = std::chrono::steady_clock::now();
     if (!slot->opened) {
         if (!slot->stream->open(file_path, max_long_edge, true)) {
             std::lock_guard<std::mutex> lk(mu_);

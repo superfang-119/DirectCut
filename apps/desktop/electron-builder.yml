@@ -30,6 +30,30 @@ fileAssociations:
     name: Legacy Editroom Project
     description: Legacy Editroom Video Project (.cutplay)
     role: Editor
+  - ext: mp4
+    name: MP4 Video
+    description: Open Video in OpenEditroom (.mp4)
+    role: Viewer
+  - ext: mov
+    name: QuickTime Video
+    description: Open Video in OpenEditroom (.mov)
+    role: Viewer
+  - ext: mkv
+    name: Matroska Video
+    description: Open Video in OpenEditroom (.mkv)
+    role: Viewer
+  - ext: webm
+    name: WebM Video
+    description: Open Video in OpenEditroom (.webm)
+    role: Viewer
+  - ext: wav
+    name: WAV Audio
+    description: Open Audio in OpenEditroom (.wav)
+    role: Viewer
+  - ext: mp3
+    name: MP3 Audio
+    description: Open Audio in OpenEditroom (.mp3)
+    role: Viewer
 
 # Shared cross-platform resources placed under process.resourcesPath:
 #   - resources/native/shaders/*.wgsl      (loaded by nativeBridge.ts beside openeditroom_core.node)
@@ -54,6 +78,7 @@ extraResources:
       - LICENSE
 
 win:
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
@@ -104,6 +129,7 @@ portable:
   artifactName: "${productName}-${version}-win-${arch}-portable.${ext}"
 
 mac:
+  icon: build/icon.icns
   category: public.app-category.video
   hardenedRuntime: false
   gatekeeperAssess: false
@@ -131,6 +157,7 @@ dmg:
   artifactName: "${productName}-${version}-mac-${arch}.${ext}"
 
 linux:
+  icon: build/icon.png
   category: AudioVideo;Video;AudioVideoEditing
   maintainer: OpenEditroom Contributors
   target:

@@ -460,6 +460,7 @@ struct ClipMask {
     double shadow = 0.0;
     double rotation = 0.0;      // degrees clockwise (matching Editroom ClipMask.rotation)
     bool keep_outside = false;  // invert mask (matching Editroom ClipMask.keepOutside)
+    double erode = 0.0;         // 0..100 inward morphological mask erosion
     bool operator==(const ClipMask&) const = default;
 };
 

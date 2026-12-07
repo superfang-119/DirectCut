@@ -64,7 +64,21 @@ struct ClipMoment {
     int faces = 0;
 };
 
-/// Evaluates frame-level luma, sharpness, motion, color, utility heuristic on raw RGBA buffer.
+/// Lightweight multi-scale YCbCr skin-tone + facial feature contrast detector (0 external deps; complemented by optional ONNX YuNet).
+int detect_faces_rgba(const uint8_t* rgba, uint32_t width, uint32_t height);
+
+/// Returns true if an optional local ONNX Runtime dynamic library (`OPENEDITROOM_ONNXRUNTIME_DLL`) is loadable at runtime.
+bool onnx_runtime_available();
+
+struct SceneTags;
+
+/// Returns a concise natural-language scene summary (<= max_words) built from detected SceneTags and face count.
+std::string summarize_scene_tags(const SceneTags& tags, int faces = 0, size_t max_words = 12);
+
+/// Returns the size of the built-in scene synonym/alias vocabulary (135+ entries).
+size_t scene_alias_count();
+
+/// Evaluates frame-level luma, sharpness, motion, color, faces, aesthetic & utility heuristic on raw RGBA buffer.
 ClipSample measure_rgba_frame(
     const uint8_t* rgba,
     uint32_t width,

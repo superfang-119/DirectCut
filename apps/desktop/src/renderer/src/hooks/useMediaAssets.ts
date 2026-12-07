@@ -308,15 +308,59 @@ export function useMediaAssets({
         }
       })
     }
-    // Limit background timeline filmstrip extraction sequentially to avoid CPU saturation
+    // Sequential background timeline filmstrip extraction without artificial 6-clip truncation
     if (neededFilm.length > 0) {
       void (async () => {
-        for (const asset of neededFilm.slice(0, 6)) {
+        for (const asset of neededFilm) {
           await loadFilmstripForAsset(asset, 8)
         }
       })()
     }
   }, [project.clips, project.assets, loadFilmstripForAsset])
+
+  // FileStamp watcher: lightweight periodic & focus stat check auto-reloads modified disk assets
+  const fileStampsRef = useRef<Map<string, { mtimeMs: number; size: number }>>(new Map())
+  const reloadAssetRef = useRef<(asset: MediaAsset) => Promise<MediaAsset | null>>(async () => null)
+
+  useEffect(() => {
+    const checkFileStamps = async (): Promise<void> => {
+      const api = window.openEditroom
+      const list = assetsRef.current
+      if (!api?.statFiles || list.length === 0) return
+      const paths = Array.from(new Set(list.map((a) => a.path).filter(Boolean)))
+      if (paths.length === 0) return
+      try {
+        const stats = await api.statFiles(paths)
+        const changedAssets: MediaAsset[] = []
+        for (const a of list) {
+          const st = stats[a.path]
+          if (!st || !st.exists) continue
+          const prev = fileStampsRef.current.get(a.path)
+          if (!prev) {
+            fileStampsRef.current.set(a.path, { mtimeMs: st.mtimeMs, size: st.size })
+          } else if (Math.abs(prev.mtimeMs - st.mtimeMs) > 50 || prev.size !== st.size) {
+            fileStampsRef.current.set(a.path, { mtimeMs: st.mtimeMs, size: st.size })
+            changedAssets.push(a)
+          }
+        }
+        for (const asset of changedAssets) {
+          await reloadAssetRef.current(asset)
+        }
+      } catch {
+        // ignore stat errors
+      }
+    }
+    void checkFileStamps()
+    const onFocus = (): void => {
+      void checkFileStamps()
+    }
+    const timer = window.setInterval(() => void checkFileStamps(), 15000)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [project.assets.length])
 
   const reloadAssetFromDisk = useCallback(
     async (asset: MediaAsset): Promise<MediaAsset | null> => {
@@ -363,6 +407,7 @@ export function useMediaAssets({
     },
     [loadThumbnailsForAssets, loadFilmstripForAsset, recheckOfflineAssets]
   )
+  reloadAssetRef.current = reloadAssetFromDisk
 
   const importFiles = useCallback(
     async (paths: string[]): Promise<MediaAsset[]> => {

@@ -51,6 +51,10 @@ interface InspectorPaneProps {
   onCommit: () => void
   onSeek: (t: number) => void
   onToast: (msg: string) => void
+  onCopyClipAttrs?: () => void
+  onPasteClipAttrs?: () => void
+  onReverseClip?: () => void
+  onRevealClipAsset?: () => void
 }
 
 function isGradeModified(g: ColorGrade): boolean {
@@ -94,7 +98,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   onLiveProject,
   onCommit,
   onSeek,
-  onToast
+  onToast,
+  onCopyClipAttrs,
+  onPasteClipAttrs,
+  onReverseClip,
+  onRevealClipAsset
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
@@ -102,6 +110,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
 
   // Local section clipboard for per-section Copy / Paste (Color Grade)
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | null>(null)
+  const [addEffectMenuOpen, setAddEffectMenuOpen] = useState(false)
+  const [clipPropsMenuOpen, setClipPropsMenuOpen] = useState(false)
 
   const headerTitle =
     selectedClipCount > 1
@@ -177,13 +187,222 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
 
   return (
     <aside className="inspector-pane" data-swarm-zone="inspector" data-magic-anchor="inspector">
-      <div className="pane-header">
+      <div className="pane-header" style={{ position: 'relative' }}>
         <span className="inspector-header-title" title={headerTitle}>
           {headerTitle}
         </span>
-        <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10, flexShrink: 0 }}>
-          {headerBadge}
-        </span>
+        {selectedClip ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+            <button
+              type="button"
+              className={`tool-btn ${addEffectMenuOpen ? 'active' : ''}`}
+              style={{ height: 20, fontSize: 10, padding: '0 6px' }}
+              onClick={() => {
+                setClipPropsMenuOpen(false)
+                setAddEffectMenuOpen((v) => !v)
+              }}
+              title={language === 'zh-CN' ? '快速添加效果' : 'Add Effect'}
+            >
+              + {language === 'zh-CN' ? '效果' : 'Effect'}
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${clipPropsMenuOpen ? 'active' : ''}`}
+              style={{ height: 20, fontSize: 11, padding: '0 6px' }}
+              onClick={() => {
+                setAddEffectMenuOpen(false)
+                setClipPropsMenuOpen((v) => !v)
+              }}
+              title={language === 'zh-CN' ? '片段属性与快捷操作' : 'Clip Properties'}
+            >
+              ⋯
+            </button>
+          </div>
+        ) : (
+          <span className="mono" style={{ color: 'var(--text-faint)', fontSize: 10, flexShrink: 0 }}>
+            {headerBadge}
+          </span>
+        )}
+
+        {selectedClip && addEffectMenuOpen && (
+          <div
+            className="insp-sec-menu"
+            style={{ position: 'absolute', top: 34, right: 8, zIndex: 90, minWidth: 164 }}
+            onMouseLeave={() => setAddEffectMenuOpen(false)}
+          >
+            {(selectedClip.kind === 'video' || selectedClip.kind === 'image' || selectedClip.kind === 'solid') && (
+              <>
+                <button
+                  type="button"
+                  className="insp-sec-menu-item"
+                  onClick={() => {
+                    onUpdateSelectedClip({
+                      levels: { ...(selectedClip.levels ?? { black: 0, white: 255, midtones: 1.0, midtonesGamma: true }), on: true }
+                    })
+                    setAddEffectMenuOpen(false)
+                  }}
+                >
+                  + {ex.secScopesLevels}
+                </button>
+                <button
+                  type="button"
+                  className="insp-sec-menu-item"
+                  onClick={() => {
+                    onUpdateSelectedClip({
+                      hueSaturation: { ...(selectedClip.hueSaturation ?? { shifts: {} }), on: true }
+                    })
+                    setAddEffectMenuOpen(false)
+                  }}
+                >
+                  + {ex.secHueSat}
+                </button>
+                <button
+                  type="button"
+                  className="insp-sec-menu-item"
+                  onClick={() => {
+                    onUpdateSelectedClip({
+                      greenScreen: { ...(selectedClip.greenScreen ?? { blue: false, threshold: 40, feather: 10 }), on: true }
+                    })
+                    setAddEffectMenuOpen(false)
+                  }}
+                >
+                  + {ex.secChromaKey}
+                </button>
+                <button
+                  type="button"
+                  className="insp-sec-menu-item"
+                  onClick={() => {
+                    onUpdateSelectedClip({
+                      mask: {
+                        ...(selectedClip.mask ?? { x: 0.5, y: 0.5, width: 0.65, height: 0.65, feather: 12, corners: 16, shadow: 20, rotation: 0, keepOutside: false }),
+                        on: true
+                      }
+                    })
+                    setAddEffectMenuOpen(false)
+                  }}
+                >
+                  + {ex.secMask}
+                </button>
+                <button
+                  type="button"
+                  className="insp-sec-menu-item"
+                  onClick={() => {
+                    onUpdateSelectedClip({
+                      dropShadow: {
+                        ...(selectedClip.dropShadow ?? { color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 0.65, blur: 20, offsetX: 0, offsetY: 8 }),
+                        on: true
+                      }
+                    })
+                    setAddEffectMenuOpen(false)
+                  }}
+                >
+                  + {wb.secDropShadow}
+                </button>
+              </>
+            )}
+            {(selectedClip.kind === 'video' || selectedClip.kind === 'audio') && (
+              <button
+                type="button"
+                className="insp-sec-menu-item"
+                onClick={() => {
+                  onUpdateSelectedClip({
+                    voiceIsolation: { ...(selectedClip.voiceIsolation ?? { amount: 85 }), on: true }
+                  })
+                  setAddEffectMenuOpen(false)
+                }}
+              >
+                + {ex.secVoiceIso}
+              </button>
+            )}
+          </div>
+        )}
+
+        {selectedClip && clipPropsMenuOpen && (
+          <div
+            className="insp-sec-menu"
+            style={{ position: 'absolute', top: 34, right: 8, zIndex: 90, minWidth: 196 }}
+            onMouseLeave={() => setClipPropsMenuOpen(false)}
+          >
+            <div className="mono" style={{ padding: '4px 8px', fontSize: 10, color: 'var(--text-faint)', borderBottom: '1px solid var(--stroke)', marginBottom: 3 }}>
+              {selectedClip.start.toFixed(2)}s → {(selectedClip.start + selectedClip.duration).toFixed(2)}s ({selectedClip.duration.toFixed(2)}s · {Math.round(selectedClip.speed * 100)}%)
+            </div>
+            {onCopyClipAttrs && (
+              <button
+                type="button"
+                className="insp-sec-menu-item"
+                onClick={() => {
+                  onCopyClipAttrs()
+                  setClipPropsMenuOpen(false)
+                }}
+              >
+                {language === 'zh-CN' ? '复制全部片段属性' : 'Copy All Clip Attributes'}
+              </button>
+            )}
+            {onPasteClipAttrs && (
+              <button
+                type="button"
+                className="insp-sec-menu-item"
+                onClick={() => {
+                  onPasteClipAttrs()
+                  setClipPropsMenuOpen(false)
+                }}
+              >
+                {language === 'zh-CN' ? '粘贴片段属性' : 'Paste Clip Attributes'}
+              </button>
+            )}
+            {(selectedClip.kind === 'video' || selectedClip.kind === 'audio') && onReverseClip && (
+              <button
+                type="button"
+                className="insp-sec-menu-item"
+                onClick={() => {
+                  onReverseClip()
+                  setClipPropsMenuOpen(false)
+                }}
+              >
+                {selectedClip.reversed
+                  ? language === 'zh-CN'
+                    ? '✓ 取消倒放'
+                    : '✓ Disable Reverse'
+                  : language === 'zh-CN'
+                    ? '倒放片段 (Shift+R)'
+                    : 'Reverse Clip (Shift+R)'}
+              </button>
+            )}
+            {selectedClip.assetID && onRevealClipAsset && (
+              <button
+                type="button"
+                className="insp-sec-menu-item"
+                onClick={() => {
+                  onRevealClipAsset()
+                  setClipPropsMenuOpen(false)
+                }}
+              >
+                {wb.scRevealMedia}
+              </button>
+            )}
+            <button
+              type="button"
+              className="insp-sec-menu-item"
+              style={{ color: '#ff6b5b' }}
+              onClick={() => {
+                onUpdateSelectedGrade(defaultColorGrade(), true)
+                onUpdateSelectedClip({
+                  levels: undefined,
+                  hueSaturation: undefined,
+                  greenScreen: undefined,
+                  mask: undefined,
+                  dropShadow: undefined,
+                  transform: { scale: 1, x: 0, y: 0 },
+                  voiceIsolation: undefined
+                })
+                setClipPropsMenuOpen(false)
+                onToast(language === 'zh-CN' ? '已重置片段全部效果' : 'Reset all clip effects')
+              }}
+            >
+              {language === 'zh-CN' ? '重置全部效果' : 'Reset All Effects'}
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="inspector-body">
@@ -324,6 +543,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               <TextInspectorSection
                 clip={selectedClip}
                 language={language}
+                projectWidth={project.width}
+                projectHeight={project.height}
                 onUpdateClipLive={onUpdateSelectedClipLive}
                 onCommit={onCommit}
               />
@@ -758,6 +979,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               onUpdateClipLive={onUpdateSelectedClipLive}
               onRetimeClips={onRetimeClips}
               onCommit={onCommit}
+              onToast={onToast}
             />
           </>
         )}

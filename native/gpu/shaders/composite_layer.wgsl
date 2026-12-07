@@ -33,11 +33,11 @@ struct LayerUniforms {
     mask_shadow : f32,   // 0..100
     flags : u32,         // bit0 = clear_base (skip base_tex load), bit1 = lut_bypass (skip 3D LUT sample)
 
-    // Mask rotation (clockwise degrees -> cos/sin) & invert flag (keepOutside)
+    // Mask rotation (clockwise degrees -> cos/sin), invert flag (keepOutside), & inward erosion (0..100)
     mask_rot_cos : f32,
     mask_rot_sin : f32,
     mask_keep_outside : u32, // 0 = keep inside, 1 = keep outside
-    _pad0 : u32,
+    mask_erode : f32,        // 0..100 inward morphological erosion
 
     // Clip-level DropShadow (active when flags bit2 = shadow_only_pass is set)
     ds_r : f32,
@@ -72,7 +72,8 @@ fn eval_mask_dist(suv : vec2<f32>, aspect : f32) -> f32 {
                       -dx * u.mask_rot_sin + dy * u.mask_rot_cos);
     let max_r = min(half_w, half_h);
     let rad = max_r * clamp(u.mask_corners / 100.0, 0.0, 1.0);
-    return sd_rounded_box(p, vec2<f32>(half_w, half_h), rad);
+    let erode_dist = clamp(u.mask_erode / 100.0, 0.0, 0.95) * max_r * 0.5;
+    return sd_rounded_box(p, vec2<f32>(half_w, half_h), rad) + erode_dist;
 }
 
 fn eval_mask_alpha(suv : vec2<f32>, aspect : f32) -> f32 {
@@ -130,34 +131,38 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         return;
     }
 
-    // Clip-level DropShadow pre-pass (flags bit2): 13-tap Gaussian blur of offset layer alpha
+    // Clip-level DropShadow pre-pass (flags bit2):
+    // bit3 set => sample pre-blurred 1/4-res two-pass separable Gaussian shadow alpha texture (zero ghosting);
+    // bit3 clear => inline fallback for zero-blur or direct mode.
     if ((u.flags & 4u) != 0u) {
-        let sh_center = uv - vec2<f32>(u.ds_offset_x, u.ds_offset_y);
-        let blur_y = max(0.0, u.ds_blur);
         var acc_a = 0.0;
-        if (blur_y < 0.0005) {
-            acc_a = sample_layer_alpha_at(sh_center, aspect);
+        if ((u.flags & 8u) != 0u) {
+            acc_a = textureSampleLevel(src_tex, lin_sampler, uv, 0.0).r;
         } else {
-            let rx = blur_y / max(aspect, 0.1);
-            let ry = blur_y;
-            let r_in_x = rx * 0.48;
-            let r_in_y = ry * 0.48;
-            let d = 0.70710678;
-            acc_a += sample_layer_alpha_at(sh_center, aspect) * 0.20;
-            // Inner 4-tap ring (weight 4 * 0.10 = 0.40)
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( r_in_x, 0.0), aspect) * 0.10;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-r_in_x, 0.0), aspect) * 0.10;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0,  r_in_y), aspect) * 0.10;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0, -r_in_y), aspect) * 0.10;
-            // Outer 8-tap ring (weight 8 * 0.05 = 0.40)
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx, 0.0), aspect) * 0.05;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx, 0.0), aspect) * 0.05;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0,  ry), aspect) * 0.05;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0, -ry), aspect) * 0.05;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx * d,  ry * d), aspect) * 0.05;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx * d,  ry * d), aspect) * 0.05;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx * d, -ry * d), aspect) * 0.05;
-            acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx * d, -ry * d), aspect) * 0.05;
+            let sh_center = uv - vec2<f32>(u.ds_offset_x, u.ds_offset_y);
+            let blur_y = max(0.0, u.ds_blur);
+            if (blur_y < 0.0005) {
+                acc_a = sample_layer_alpha_at(sh_center, aspect);
+            } else {
+                let rx = blur_y / max(aspect, 0.1);
+                let ry = blur_y;
+                let r_in_x = rx * 0.48;
+                let r_in_y = ry * 0.48;
+                let d = 0.70710678;
+                acc_a += sample_layer_alpha_at(sh_center, aspect) * 0.20;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( r_in_x, 0.0), aspect) * 0.10;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-r_in_x, 0.0), aspect) * 0.10;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0,  r_in_y), aspect) * 0.10;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0, -r_in_y), aspect) * 0.10;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx, 0.0), aspect) * 0.05;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx, 0.0), aspect) * 0.05;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0,  ry), aspect) * 0.05;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(0.0, -ry), aspect) * 0.05;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx * d,  ry * d), aspect) * 0.05;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx * d,  ry * d), aspect) * 0.05;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>( rx * d, -ry * d), aspect) * 0.05;
+                acc_a += sample_layer_alpha_at(sh_center + vec2<f32>(-rx * d, -ry * d), aspect) * 0.05;
+            }
         }
         let sh_a = clamp(acc_a * u.ds_opacity * u.opacity, 0.0, 1.0);
         let sh_rgb = vec3<f32>(u.ds_r, u.ds_g, u.ds_b);
@@ -216,10 +221,10 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         mask_alpha = eval_mask_alpha(src_uv, aspect);
     }
 
-    // Apply unified 32x32x32 3D LUT (Look/.cube + Grade + Hue/Sat + Levels), bypassed when identity
+    // Apply unified 32^3 or 64^3 3D LUT (Look/.cube + Grade + Hue/Sat + Levels), bypassed when identity
     var graded = layer_px.rgb;
     if ((u.flags & 2u) == 0u) {
-        let lut_n = 32.0;
+        let lut_n = max(2.0, f32(textureDimensions(lut_tex).x));
         let l_scale = (lut_n - 1.0) / lut_n;
         let l_off = 0.5 / lut_n;
         let lut_uvw = clamp(layer_px.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * l_scale + vec3<f32>(l_off);

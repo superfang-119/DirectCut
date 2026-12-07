@@ -64,6 +64,8 @@ interface TopTitleBarProps {
   onCancelExportJob: (jobId: string) => void
   onShowExportInFolder: (filePath: string) => void
   onClearFinishedExports: () => void
+  hideMagic?: boolean
+  autoSaveEnabled?: boolean
 }
 
 export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
@@ -106,7 +108,9 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
   exportJobs,
   onCancelExportJob,
   onShowExportInFolder,
-  onClearFinishedExports
+  onClearFinishedExports,
+  hideMagic = false,
+  autoSaveEnabled = true
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
@@ -284,7 +288,13 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         </button>
         {projectPath && (
           <span className="autosave-indicator mono" title={projectPath}>
-            {activeDirty ? tr.autoSaving : lastSavedAt ? `${tr.savedAt} ${formatClock(lastSavedAt)}` : tr.synced}
+            {activeDirty
+              ? autoSaveEnabled
+                ? tr.autoSaving
+                : ex.toastUnsaved
+              : lastSavedAt
+                ? `${tr.savedAt} ${formatClock(lastSavedAt)}`
+                : tr.synced}
           </span>
         )}
       </div>
@@ -382,62 +392,66 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           <span>{tr.health}</span>
         </button>
 
-        <div className="magic-btn-wrap">
-          <span className={`magic-activity-stream ${isWorking && liveVerb ? 'visible' : ''}`} title={liveVerb}>
-            {liveVerb}
-          </span>
-          <button
-            data-magic-anchor="magic-button"
-            className={`pill-btn magic-live-btn ${showMagicBar ? 'active' : ''} ${isWorking ? 'is-working' : ''} ${isWorking && magicBtnHover ? 'is-stop' : ''}`}
-            style={{ '--magic-accent': magicColor } as React.CSSProperties}
-            onMouseEnter={() => {
-              if (isWorking) onMagicBtnHoverChange(true)
-            }}
-            onMouseLeave={() => onMagicBtnHoverChange(false)}
-            onClick={() => {
-              if (isWorking) {
-                onAbortMagic()
-              } else {
-                onToggleMagicBar()
-              }
-            }}
-            title={
-              isWorking
-                ? `${ex.magicStop} ${magicWorker} (Esc)`
-                : `${ex.magicTitle} (Ctrl+K)`
-            }
-          >
-            {isWorking ? (
-              magicBtnHover ? (
-                <>
-                  <span className="magic-stop-dot" />
-                  <span>{ex.magicStop}</span>
-                </>
-              ) : (
-                <>
-                  <span className="magic-spinner" />
-                  <span className="magic-worker-label">{magicWorker}</span>
-                </>
-              )
-            ) : (
-              <>
-                <SparkIcon />
-                <span>{tr.magicAi}</span>
-                <span className="mono titlebar-kbd-hint" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
-              </>
-            )}
-          </button>
-        </div>
+        {!hideMagic && (
+          <>
+            <div className="magic-btn-wrap">
+              <span className={`magic-activity-stream ${isWorking && liveVerb ? 'visible' : ''}`} title={liveVerb}>
+                {liveVerb}
+              </span>
+              <button
+                data-magic-anchor="magic-button"
+                className={`pill-btn magic-live-btn ${showMagicBar ? 'active' : ''} ${isWorking ? 'is-working' : ''} ${isWorking && magicBtnHover ? 'is-stop' : ''}`}
+                style={{ '--magic-accent': magicColor } as React.CSSProperties}
+                onMouseEnter={() => {
+                  if (isWorking) onMagicBtnHoverChange(true)
+                }}
+                onMouseLeave={() => onMagicBtnHoverChange(false)}
+                onClick={() => {
+                  if (isWorking) {
+                    onAbortMagic()
+                  } else {
+                    onToggleMagicBar()
+                  }
+                }}
+                title={
+                  isWorking
+                    ? `${ex.magicStop} ${magicWorker} (Esc)`
+                    : `${ex.magicTitle} (Ctrl+K)`
+                }
+              >
+                {isWorking ? (
+                  magicBtnHover ? (
+                    <>
+                      <span className="magic-stop-dot" />
+                      <span>{ex.magicStop}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="magic-spinner" />
+                      <span className="magic-worker-label">{magicWorker}</span>
+                    </>
+                  )
+                ) : (
+                  <>
+                    <SparkIcon />
+                    <span>{tr.magicAi}</span>
+                    <span className="mono titlebar-kbd-hint" style={{ opacity: 0.65, fontSize: 10 }}>Ctrl+K</span>
+                  </>
+                )}
+              </button>
+            </div>
 
-        <button
-          className="pill-btn"
-          disabled={autoEditBusy}
-          onClick={onAutoEdit}
-          title={tr.autoEdit}
-        >
-          <SparkIcon />
-          <span>{autoEditBusy ? tr.cutting : tr.autoEdit}</span>
-        </button>
+            <button
+              className="pill-btn"
+              disabled={autoEditBusy}
+              onClick={onAutoEdit}
+              title={tr.autoEdit}
+            >
+              <SparkIcon />
+              <span>{autoEditBusy ? tr.cutting : tr.autoEdit}</span>
+            </button>
+          </>
+        )}
 
         <button
           className={`tool-btn titlebar-settings-btn ${showSettings ? 'active' : ''}`}

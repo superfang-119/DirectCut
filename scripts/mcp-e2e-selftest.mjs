@@ -4,11 +4,13 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 62-tool MCP surface (v1.1.0) + regression guards (0ms sync race,
+ * verification across the 65-tool MCP surface (v1.4.0) + regression guards (0ms sync race,
  * still-image overlay rendering, histogram PMF math, organize_media folders/hidden, captionFixes,
  * ripple trim, 5-theme system/shortcuts/health/scope_mode UI, remove_silences, get_scopes 3-in-1,
  * import_export_captions SRT/VTT, copy_attributes, project_health_check safe auto-fix, Draft
- * sandbox, batch_edit rollback, 9:16 vertical safe-margin title/caption export, security),
+ * sandbox, batch_edit rollback, 9:16 vertical safe-margin title/caption export, security,
+ * v1.4.0 recursive import folders, analyze_media faces/tags/summary/creation_time, set_title_style
+ * font verify, mask.erode + separable Gaussian shadow + 16F HDR render, post-export measured_lufs),
  * then tears down only the spawned test process.
  */
 
@@ -228,13 +230,13 @@ async function runSuite(endpoint, userDataDir = '') {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.3.1, 65 tools including #65 case_library)
+    // 1. Handshake & Tool Surface Count (v1.4.0, 65 tools including #65 case_library)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.3.1' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.4.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_3_1', init.status === 200 && Boolean(sessionId) && serverVer === '1.3.1', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_4_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.4.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
@@ -609,7 +611,7 @@ async function runSuite(endpoint, userDataDir = '') {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.3.1' &&
+        wsSys?.version === '1.4.0' &&
         wsSys?.tool_count >= 64 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
@@ -1560,7 +1562,7 @@ async function runSuite(endpoint, userDataDir = '') {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '1.3.1',
+            ok: !r.isError && r.parsed?.version === '1.4.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -1651,6 +1653,250 @@ async function runSuite(endpoint, userDataDir = '') {
         concFinishedBeforeOrFast &&
         claudeSoftDcOk,
       `exportMs=${waitExpOut.finishedAt - exportStartMs} reads=4/4(max=${maxReadLatencyMs}ms) ${claudeSoftDcDetail}`
+    )
+
+    // 11r. v1.4.0 #3 import_media recursive directory scan -> automatic project.folders tree
+    const v140TreeRoot = join(outDir, 'v140_shoot_tree')
+    const v140TreeSub = join(v140TreeRoot, 'broll', 'nested')
+    mkdirSync(v140TreeSub, { recursive: true })
+    const v140RootImg = join(v140TreeRoot, 'v140_root_shot.jpg')
+    const v140SubImg = join(v140TreeSub, 'v140_nested_shot.jpg')
+    copyFileSync(coffeePath, v140RootImg)
+    copyFileSync(coffeePath, v140SubImg)
+    writeFileSync(join(v140TreeSub, 'ignore_me.txt'), 'not media', 'utf8')
+
+    const impTreeRes = await callTool('import_media', { paths: [v140TreeRoot] })
+    const impTreeItems = Array.isArray(impTreeRes.parsed?.imported) ? impTreeRes.parsed.imported : []
+    const createdFolders = Array.isArray(impTreeRes.parsed?.created_folders) ? impTreeRes.parsed.created_folders : []
+    const projAfterTree = (await callTool('get_project', {})).parsed
+    const treeFolders = Array.isArray(projAfterTree?.folders) ? projAfterTree.folders : []
+    const hasRootFolder = treeFolders.some((f) => f.name === 'v140_shoot_tree' && (f.assetIDs?.length || 0) >= 1)
+    const hasNestedFolder = treeFolders.some(
+      (f) => f.name === 'v140_shoot_tree/broll/nested' && (f.assetIDs?.length || 0) >= 1
+    )
+    const lmAfterTree = (await callTool('list_media', {})).parsed
+    const lmTreeArr = Array.isArray(lmAfterTree) ? lmAfterTree : lmAfterTree?.media || []
+    const nestedMeta = lmTreeArr.find((m) => m.name === 'v140_nested_shot.jpg')
+    assertCheck(
+      'V140.import_media_recursive_folder_tree',
+      !impTreeRes.isError &&
+        impTreeItems.length === 2 &&
+        createdFolders.length === 2 &&
+        hasRootFolder &&
+        hasNestedFolder &&
+        nestedMeta?.folder_name === 'v140_shoot_tree/broll/nested',
+      `imported=${impTreeItems.length} folders=${createdFolders.map((f) => f.name).join(',')}`
+    )
+
+    // 11s. v1.4.0 #5 analyze_media -> faces, tags, summary & creation_time fields
+    const v140MetaMp4 = join(outDir, 'v140_meta_scene.mp4')
+    let v140AnalyzeOk = false
+    let v140AnalyzeDetail = ''
+    try {
+      execSync(
+        `ffmpeg -y -f lavfi -i testsrc2=size=320x180:rate=24:duration=1.2 -metadata creation_time=2026-08-20T14:15:00Z -c:v libx264 -pix_fmt yuv420p "${v140MetaMp4}"`,
+        { stdio: 'ignore' }
+      )
+      const impMeta = await callTool('import_media', { paths: [v140MetaMp4] })
+      const metaAssetId = impMeta.parsed?.imported?.[0]?.id || ''
+      const anaMeta = metaAssetId ? await callTool('analyze_media', { asset_id: metaAssetId }) : { isError: true }
+      const pAna = anaMeta.parsed || {}
+      const ct = String(pAna.creation_time || '')
+      const fm = String(pAna.filmed || '')
+      v140AnalyzeOk =
+        !impMeta.isError &&
+        !anaMeta.isError &&
+        typeof pAna.faces === 'number' &&
+        pAna.faces >= 0 &&
+        typeof pAna.has_faces === 'boolean' &&
+        Array.isArray(pAna.tags) &&
+        typeof pAna.summary === 'string' &&
+        pAna.summary.length > 0 &&
+        ct.includes('2026-08-20') &&
+        fm.includes('2026-08-20')
+      v140AnalyzeDetail = `faces=${pAna.faces} tags=${(pAna.tags || []).slice(0, 4).join('|')} summary="${pAna.summary}" ct=${ct}`
+    } catch {
+      const firstVisual = lmTreeArr.find((m) => m.kind === 'video' || m.kind === 'image')
+      const anaFb = firstVisual ? await callTool('analyze_media', { asset_id: firstVisual.id }) : { isError: true }
+      const pAna = anaFb.parsed || {}
+      v140AnalyzeOk =
+        !anaFb.isError &&
+        typeof pAna.faces === 'number' &&
+        typeof pAna.has_faces === 'boolean' &&
+        Array.isArray(pAna.tags) &&
+        typeof pAna.summary === 'string' &&
+        pAna.summary.length > 0
+      v140AnalyzeDetail = `fallback faces=${pAna.faces} tags=${(pAna.tags || []).length} summary="${pAna.summary}"`
+    }
+    assertCheck('V140.analyze_media_faces_tags_summary_creation_time', v140AnalyzeOk, v140AnalyzeDetail)
+
+    // 11t. v1.4.0 #37 set_title_style system font verification (font_installed / font_suggestions) & add_title size/fade
+    await callTool('add_track', { kind: 'video' })
+    const v140TitleAdd = await callTool('add_title', {
+      track: 'V3',
+      start: 0.0,
+      duration: 2.6,
+      text: 'OpenEditroom v1.4.0 Font Check',
+      size: 130,
+      fade_in: 0.3,
+      fade_out: 0.3
+    })
+    const v140TitleId = v140TitleAdd.parsed?.added?.id || ''
+    const projV140Title = (await callTool('get_project', {})).parsed
+    const savedV140Title = (projV140Title?.clips || []).find((c) => c.id === v140TitleId)
+    const fontGoodName = process.platform === 'win32' ? 'Arial' : process.platform === 'darwin' ? 'Helvetica' : 'DejaVu Sans'
+    const fontGoodRes = v140TitleId
+      ? await callTool('set_title_style', { clip_id: v140TitleId, font: fontGoodName })
+      : { isError: true }
+    const fontBadRes = v140TitleId
+      ? await callTool('set_title_style', { clip_id: v140TitleId, font: 'NoSuchFantasyFont_v140_XYZ' })
+      : { isError: true }
+    const goodRec = Array.isArray(fontGoodRes.parsed) ? fontGoodRes.parsed[0] : null
+    const badRec = Array.isArray(fontBadRes.parsed) ? fontBadRes.parsed[0] : null
+    if (v140TitleId) {
+      await callTool('delete_clips', { clip_ids: [v140TitleId] })
+    }
+    assertCheck(
+      'V140.set_title_style_font_verify_and_add_title_fade',
+      !v140TitleAdd.isError &&
+        Boolean(v140TitleId) &&
+        Number(savedV140Title?.style?.size) === 130 &&
+        Math.abs(Number(savedV140Title?.fade_in ?? 0) - 0.3) < 0.02 &&
+        Math.abs(Number(savedV140Title?.fade_out ?? 0) - 0.3) < 0.02 &&
+        !fontGoodRes.isError &&
+        goodRec?.font_installed === true &&
+        Boolean(goodRec?.font_matched) &&
+        !fontBadRes.isError &&
+        badRec?.font_installed === false &&
+        Array.isArray(badRec?.font_suggestions) &&
+        badRec.font_suggestions.length > 0,
+      `good=${goodRec?.font_matched}(${goodRec?.font_installed}) bad=${badRec?.font_installed} suggestions=${(badRec?.font_suggestions || []).slice(0, 3).join('|')}`
+    )
+
+    // 11u. v1.4.0 mask.erode (0..100) + separable 1/4 Gaussian large-radius drop shadow + 16F HDR graded render
+    await callTool('set_grade', { clip_ids: ['CLIP-MAC-FG'], reset: true })
+    await callTool('set_effects', { clip_id: 'CLIP-MAC-FG', hue_saturation: false, drop_shadow: false, mask: false })
+    const erode0Set = await callTool('set_effects', {
+      clip_id: 'CLIP-MAC-FG',
+      mask: { on: true, x: 0.5, y: 0.5, width: 0.64, height: 0.64, rotation: 15, feather: 4, corners: 16, erode: 0, keep_outside: false }
+    })
+    const erode0Frame = await callTool('get_frame', { time: 0.5 })
+    const erode0Png = erode0Frame.image?.data ? Buffer.from(erode0Frame.image.data, 'base64') : Buffer.alloc(0)
+    const erode0Hist = (await callTool('get_histogram', { time: 0.5 })).parsed
+
+    const erode48Set = await callTool('set_effects', {
+      clip_id: 'CLIP-MAC-FG',
+      mask: { on: true, x: 0.5, y: 0.5, width: 0.64, height: 0.64, rotation: 15, feather: 4, corners: 16, erode: 48, keep_outside: false }
+    })
+    const erodeRoomPath = join(outDir, 'v140_mask_erode.room')
+    await callTool('save_project', { path: erodeRoomPath })
+    const erodeSaved = existsSync(erodeRoomPath) ? JSON.parse(readFileSync(erodeRoomPath, 'utf8')) : null
+    const erodeSavedClip = (erodeSaved?.project?.clips || []).find((c) => c.id === 'CLIP-MAC-FG')
+    const erode48Frame = await callTool('get_frame', { time: 0.5 })
+    const erode48Png = erode48Frame.image?.data ? Buffer.from(erode48Frame.image.data, 'base64') : Buffer.alloc(0)
+    const erode48Hist = (await callTool('get_histogram', { time: 0.5 })).parsed
+
+    // Large-radius separable Gaussian drop shadow (blur: 60) over eroded rotated mask
+    const bigShdSet = await callTool('set_effects', {
+      clip_id: 'CLIP-MAC-FG',
+      drop_shadow: { on: true, color: '#000000', opacity: 0.92, blur: 60, offset_x: 34, offset_y: 34 }
+    })
+    const bigShdFrame = await callTool('get_frame', { time: 0.5 })
+    const bigShdPng = bigShdFrame.image?.data ? Buffer.from(bigShdFrame.image.data, 'base64') : Buffer.alloc(0)
+
+    // 16F linear HDR sequence grading render path
+    const hdrOnRes = await callTool('set_sequence', { hdr: true })
+    await callTool('set_grade', {
+      clip_ids: ['CLIP-MAC-FG'],
+      look: 'Film print',
+      look_intensity: 0.85,
+      exposure: 0.65,
+      highlights_level: 45
+    })
+    const hdrFrame = await callTool('get_frame', { time: 0.5 })
+    const hdrPng = hdrFrame.image?.data ? Buffer.from(hdrFrame.image.data, 'base64') : Buffer.alloc(0)
+    const hdrHist = (await callTool('get_histogram', { time: 0.5 })).parsed
+    await callTool('set_sequence', { hdr: false })
+
+    if (SAVE_FRAMES_DIR) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      if (erode0Png.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v140_mask_erode_0.png'), erode0Png)
+      if (erode48Png.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v140_mask_erode_48.png'), erode48Png)
+      if (bigShdPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v140_shadow_gauss_blur60.png'), bigShdPng)
+      if (hdrPng.length > 0) writeFileSync(join(SAVE_FRAMES_DIR, 'v140_hdr16f_graded.png'), hdrPng)
+    }
+
+    assertCheck(
+      'V140.mask_erode_separable_shadow_and_hdr16f',
+      !erode0Set.isError &&
+        !erode48Set.isError &&
+        Number(erodeSavedClip?.mask?.erode ?? -1) === 48 &&
+        erode0Png.length > 5000 &&
+        erode48Png.length > 5000 &&
+        Buffer.compare(erode0Png, erode48Png) !== 0 &&
+        Math.abs(Number(erode0Hist?.mean_luma ?? 0) - Number(erode48Hist?.mean_luma ?? 0)) > 0.005 &&
+        !bigShdSet.isError &&
+        bigShdPng.length > 5000 &&
+        Buffer.compare(erode48Png, bigShdPng) !== 0 &&
+        !hdrOnRes.isError &&
+        hdrOnRes.parsed?.hdr === true &&
+        !hdrFrame.isError &&
+        hdrPng.length > 5000 &&
+        Number(hdrHist?.mean_luma ?? 0) > 0.1,
+      `erode=${erodeSavedClip?.mask?.erode} luma(${Number(erode0Hist?.mean_luma ?? 0).toFixed(3)}->${Number(erode48Hist?.mean_luma ?? 0).toFixed(3)}) bigShd=${bigShdPng.length}B hdrLuma=${Number(hdrHist?.mean_luma ?? 0).toFixed(3)}`
+    )
+
+    // 11v. v1.4.0 post-export decoded loudness measurement (measured_lufs & true_peak_dbtp)
+    const v140WavPath = join(outDir, 'v140_post_lufs.wav')
+    const v140WavExp = await callTool('export', {
+      format: 'audio',
+      loudness: -16,
+      wait: true,
+      output_path: v140WavPath
+    })
+    const wavMeasLufs = Number(v140WavExp.parsed?.measured_lufs)
+    const wavLoudLufs = Number(v140WavExp.parsed?.loudness_lufs)
+    const wavTruePeak = Number(v140WavExp.parsed?.true_peak_dbtp)
+    const wavJobId = v140WavExp.parsed?.job_id || ''
+    const wavStatusRes = wavJobId ? await callTool('export_status', { job_id: wavJobId }) : { isError: true }
+    const wavRec = (wavStatusRes.parsed?.exports || []).find((e) => e.job_id === wavJobId)
+
+    let mp4PostOk = true
+    let mp4PostDetail = 'standard'
+    if (FULL_MODE) {
+      const v140Mp4Path = join(outDir, 'v140_post_lufs_360p.mp4')
+      const v140Mp4Exp = await callTool('export', {
+        format: 'video',
+        height: 360,
+        quality: 'web',
+        loudness: -16,
+        wait: true,
+        output_path: v140Mp4Path
+      })
+      const mp4Lufs = Number(v140Mp4Exp.parsed?.measured_lufs)
+      const mp4Tp = Number(v140Mp4Exp.parsed?.true_peak_dbtp)
+      mp4PostOk =
+        !v140Mp4Exp.isError &&
+        Number.isFinite(mp4Lufs) &&
+        Math.abs(mp4Lufs - -16) <= 1.5 &&
+        Number.isFinite(mp4Tp) &&
+        mp4Tp <= -1.2
+      mp4PostDetail = `mp4=(lufs:${mp4Lufs.toFixed(2)},tp:${mp4Tp.toFixed(2)}dBTP)`
+    }
+
+    assertCheck(
+      'V140.export_post_measured_lufs_and_true_peak',
+      !v140WavExp.isError &&
+        Number.isFinite(wavMeasLufs) &&
+        Number.isFinite(wavLoudLufs) &&
+        wavMeasLufs === wavLoudLufs &&
+        Math.abs(wavMeasLufs - -16) <= 1.5 &&
+        Number.isFinite(wavTruePeak) &&
+        wavTruePeak <= -1.2 &&
+        typeof wavRec?.loudness_lufs === 'number' &&
+        typeof wavRec?.true_peak_dbtp === 'number' &&
+        mp4PostOk,
+      `wav=(lufs:${wavMeasLufs.toFixed(2)},tp:${wavTruePeak.toFixed(2)}dBTP) ${mp4PostDetail}`
     )
 
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)

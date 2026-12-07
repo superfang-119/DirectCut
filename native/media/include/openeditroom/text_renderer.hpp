@@ -85,6 +85,20 @@ std::vector<SubtitleCue> parse_subtitle_text(const std::string& content);
 /// Serializes project captions into standard SubRip (.srt) format, optionally applying project.caption_fixes.
 std::string serialize_captions_srt(const Project& project, bool apply_fixes = true);
 
+/// Result of verifying a requested font family against installed OS system fonts.
+struct FontVerifyResult {
+    std::string requested;
+    bool installed = false;
+    std::string matched_family;
+    std::vector<std::string> suggestions;
+};
+
+/// Enumerates installed OS font family names (Windows GDI+, macOS CoreText, Linux font directories).
+std::vector<std::string> list_installed_system_fonts();
+
+/// Verifies whether `font_name` is installed on the host OS, returning exact/case-insensitive match or closest suggestions.
+FontVerifyResult verify_system_font(const std::string& font_name);
+
 /// Serializes project captions into standard WebVTT (.vtt) format, optionally applying project.caption_fixes.
 std::string serialize_captions_vtt(const Project& project, bool apply_fixes = true);
 

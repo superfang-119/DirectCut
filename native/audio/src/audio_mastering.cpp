@@ -1,14 +1,20 @@
 #include "openeditroom/audio_mastering.hpp"
+#include "openeditroom/room_io.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <mutex>
 #include <numeric>
+#include <sstream>
+#include <thread>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -1015,10 +1021,197 @@ std::optional<std::vector<float>> try_external_neural_denoise(const std::vector<
     return result;
 }
 
-VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& original_48k_stereo) {
+namespace {
+
+std::mutex g_enhance_prog_mu;
+std::unordered_map<std::string, VoiceEnhanceProgress> g_enhance_progress;
+std::string g_last_enhance_asset_id;
+std::atomic<uint64_t> g_enhance_tmp_seq{0};
+
+void update_enhance_progress(
+    const std::string& asset_id,
+    double progress,
+    const std::string& stage,
+    bool active,
+    bool done,
+    bool from_cache = false,
+    bool cancelled = false
+) {
+    if (asset_id.empty()) return;
+    std::lock_guard<std::mutex> lk(g_enhance_prog_mu);
+    auto& p = g_enhance_progress[asset_id];
+    p.asset_id = asset_id;
+    p.progress = std::clamp(progress, 0.0, 1.0);
+    p.stage = stage;
+    p.active = active;
+    p.done = done;
+    p.from_cache = from_cache;
+    p.cancelled = cancelled;
+    g_last_enhance_asset_id = asset_id;
+}
+
+std::string sanitize_cache_key(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.size() > 96) {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : raw) { h ^= c; h *= 1099511628211ULL; }
+        std::ostringstream oss;
+        oss << out.substr(0, 64) << "_" << std::hex << std::setw(16) << std::setfill('0') << h;
+        return oss.str();
+    }
+    return out;
+}
+
+bool write_wav_f32_atomic(const std::filesystem::path& path, const std::vector<float>& stereo_48k) {
+    if (stereo_48k.empty() || (stereo_48k.size() % 2) != 0) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const uint64_t seq = g_enhance_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const size_t tid_h = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    std::filesystem::path tmp = path;
+    tmp += ".tmp." + std::to_string(seq) + "." + std::to_string(tid_h);
+    const uint32_t data_bytes = static_cast<uint32_t>(stereo_48k.size() * sizeof(float));
+    const uint32_t riff_size = 36u + data_bytes;
+    const uint32_t sr = 48000u, byte_rate = 48000u * 2u * 4u, fmt_sz = 16u;
+    const uint16_t pcm_fmt = 3u; // IEEE_FLOAT
+    const uint16_t ch = 2u, align = 8u, bits = 32u;
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        ofs.write("RIFF", 4); ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+        ofs.write("WAVE", 4); ofs.write("fmt ", 4);
+        ofs.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+        ofs.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+        ofs.write(reinterpret_cast<const char*>(&ch), 2);
+        ofs.write(reinterpret_cast<const char*>(&sr), 4);
+        ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+        ofs.write(reinterpret_cast<const char*>(&align), 2);
+        ofs.write(reinterpret_cast<const char*>(&bits), 2);
+        ofs.write("data", 4); ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+        ofs.write(reinterpret_cast<const char*>(stereo_48k.data()), static_cast<std::streamsize>(data_bytes));
+        ofs.flush();
+        if (!ofs) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::remove(path, ec);
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool read_wav_f32(const std::filesystem::path& path, std::vector<float>& out, size_t expected_samples) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    char hdr[44]{};
+    ifs.read(hdr, 44);
+    if (!ifs || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0 ||
+        std::memcmp(hdr + 12, "fmt ", 4) != 0 || std::memcmp(hdr + 36, "data", 4) != 0) {
+        return false;
+    }
+    uint16_t fmt = 0, ch = 0, bits = 0;
+    uint32_t data_bytes = 0;
+    std::memcpy(&fmt, hdr + 20, 2);
+    std::memcpy(&ch, hdr + 22, 2);
+    std::memcpy(&bits, hdr + 34, 2);
+    std::memcpy(&data_bytes, hdr + 40, 4);
+    if (fmt != 3u || ch != 2u || bits != 32u) return false;
+    const size_t n_samples = data_bytes / sizeof(float);
+    if (expected_samples > 0 && n_samples != expected_samples) return false;
+    out.resize(n_samples);
+    ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(data_bytes));
+    return static_cast<bool>(ifs);
+}
+
+} // namespace
+
+std::string voice_enhance_cache_dir() {
+    std::filesystem::path root;
+    if (const char* env_dir = std::getenv("OPENEDITROOM_CACHE_DIR"); env_dir && *env_dir) {
+        root = utf8_to_path(env_dir) / "enhance";
+    } else {
+        std::error_code ec;
+        root = std::filesystem::temp_directory_path(ec) / "openeditroom_cache" / "enhance";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    return path_to_utf8(root);
+}
+
+VoiceEnhanceProgress get_voice_enhance_progress(const std::string& asset_id) {
+    std::lock_guard<std::mutex> lk(g_enhance_prog_mu);
+    if (!asset_id.empty()) {
+        auto it = g_enhance_progress.find(asset_id);
+        if (it != g_enhance_progress.end()) return it->second;
+        VoiceEnhanceProgress empty;
+        empty.asset_id = asset_id;
+        return empty;
+    }
+    // If asset_id is empty, prefer an active job; otherwise return the genuinely most-recent entry.
+    for (const auto& [_, p] : g_enhance_progress) {
+        if (p.active) return p;
+    }
+    if (!g_last_enhance_asset_id.empty()) {
+        auto it = g_enhance_progress.find(g_last_enhance_asset_id);
+        if (it != g_enhance_progress.end()) return it->second;
+    }
+    return {};
+}
+
+VoiceIsolationStems build_voice_isolation_stems_ex(
+    const std::vector<float>& original_48k_stereo,
+    const VoiceEnhanceOptions& opts
+) {
     VoiceIsolationStems out;
     const size_t total_frames = original_48k_stereo.size() / 2;
     if (total_frames == 0) return out;
+
+    const auto is_cancelled = [&]() -> bool {
+        return opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire);
+    };
+    const auto report = [&](double prog, const std::string& stage, bool active, bool done, bool from_cache = false, bool cancelled = false) {
+        update_enhance_progress(opts.asset_id, prog, stage, active, done, from_cache, cancelled);
+        if (opts.on_progress) opts.on_progress(std::clamp(prog, 0.0, 1.0), stage);
+    };
+
+    const std::string key_sanitized = !opts.cache_key.empty() ? sanitize_cache_key(opts.cache_key) : "";
+    const std::filesystem::path cache_dir = opts.use_disk_cache && !key_sanitized.empty()
+        ? utf8_to_path(voice_enhance_cache_dir())
+        : std::filesystem::path{};
+    const auto voice_path = !cache_dir.empty() ? (cache_dir / (key_sanitized + "-voice.wav")) : std::filesystem::path{};
+    const auto rest_path  = !cache_dir.empty() ? (cache_dir / (key_sanitized + "-rest.wav"))  : std::filesystem::path{};
+
+    // 0. Check persistent disk stem cache (`<key>-voice.wav` & `<key>-rest.wav`).
+    if (!cache_dir.empty()) {
+        std::vector<float> cached_voice, cached_rest;
+        if (read_wav_f32(voice_path, cached_voice, original_48k_stereo.size()) &&
+            read_wav_f32(rest_path, cached_rest, original_48k_stereo.size())) {
+            out.voice = std::move(cached_voice);
+            out.rest = std::move(cached_rest);
+            out.loaded_from_cache = true;
+            report(1.0, "cached", false, true, true, false);
+            return out;
+        }
+    }
+
+    report(0.05, "denoise", true, false, false, false);
+    if (is_cancelled()) {
+        out.cancelled = true;
+        report(0.0, "cancelled", false, false, false, true);
+        return out;
+    }
 
     // Stage 1: Voice isolation (external neural denoiser if OPENEDITROOM_DEEPFILTER_EXE is configured, else native MMSE-LSA).
     std::vector<float> unaligned;
@@ -1029,7 +1222,14 @@ VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& origin
         unaligned = native_spectral_voice_isolation(original_48k_stereo);
     }
 
-    // Stage 2: 2nd-difference cross-correlation latency alignment.
+    if (is_cancelled()) {
+        out.cancelled = true;
+        report(0.25, "cancelled", false, false, false, true);
+        return out;
+    }
+    report(0.30, "align_pass1", true, false, false, false);
+
+    // Stage 2: 2nd-difference cross-correlation latency alignment (pass 1).
     const int lag = estimate_offset_frames(original_48k_stereo, unaligned);
     const std::vector<float> isolated = shift_stereo_frames(unaligned, lag);
 
@@ -1040,10 +1240,18 @@ VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& origin
     }
     const auto bands = analyze_voice_7bands(isolated);
 
+    if (is_cancelled()) {
+        out.cancelled = true;
+        report(0.45, "cancelled", false, false, false, true);
+        return out;
+    }
+    report(0.50, "vocal_polish", true, false, false, false);
+
     // Stage 4: Loudness measurement & pre-leveling to original loudness.
     const auto iso_lu = measure_loudness_bs1770(isolated.data(), total_frames);
     if (!iso_lu.valid) {
         out.voice = isolated;
+        report(1.0, "done", false, true, false, false);
         return out;
     }
     const auto orig_lu = measure_loudness_bs1770(original_48k_stereo.data(), total_frames);
@@ -1054,6 +1262,22 @@ VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& origin
 
     // Stage 5: 6-band studio vocal EQ + gentle dynamics processor.
     apply_studio_vocal_polish_inplace(polished, bands, iso_lu.lufs);
+
+    if (is_cancelled()) {
+        out.cancelled = true;
+        report(0.70, "cancelled", false, false, false, true);
+        return out;
+    }
+    report(0.72, "align_pass2", true, false, false, false);
+
+    // Stage 5.5 (v1.4.0): Secondary 2nd-difference cross-correlation latency alignment after IIR EQ/dynamics
+    // to eliminate sub-millisecond group delay drift before mixing with `rest` and high-frequency air.
+    const int lag2 = estimate_offset_frames(isolated, polished);
+    if (lag2 != 0 && std::abs(lag2) <= 256) {
+        polished = shift_stereo_frames(polished, lag2);
+    }
+
+    report(0.85, "air_and_loudness", true, false, false, false);
 
     // Stage 6: Gated high-frequency air recovery (>10.5kHz above pause hiss floor).
     add_gated_air_inplace(polished, original_48k_stereo, isolated, iso_lu.lufs);
@@ -1067,7 +1291,18 @@ VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& origin
     }
 
     out.voice = std::move(polished);
+
+    // Persist stems atomically to `<cache_dir>/<key>-voice.wav` and `<key>-rest.wav`.
+    if (!cache_dir.empty() && !is_cancelled()) {
+        write_wav_f32_atomic(voice_path, out.voice);
+        write_wav_f32_atomic(rest_path, out.rest);
+    }
+    report(1.0, "done", false, true, false, false);
     return out;
+}
+
+VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& original_48k_stereo) {
+    return build_voice_isolation_stems_ex(original_48k_stereo, {});
 }
 
 std::vector<float> mix_voice_isolation_stems(const VoiceIsolationStems& stems, double amount_0_100) {

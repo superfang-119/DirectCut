@@ -38,6 +38,13 @@ export interface NativeRenderedFrame {
   rgba: Buffer
 }
 
+export interface NativeAudioTrackMeter {
+  peakL: number
+  peakR: number
+  peakDb: number
+  clipped: boolean
+}
+
 export interface NativeAudioSnapshot {
   timelineSec: number
   playing: boolean
@@ -50,6 +57,15 @@ export interface NativeAudioSnapshot {
   peakHoldDbL?: number
   peakHoldDbR?: number
   clipped: boolean
+  tracks?: Record<string, NativeAudioTrackMeter>
+}
+
+export interface NativeEnhanceProgress {
+  active: boolean
+  progress: number
+  stage?: string
+  assetId?: string
+  items?: Record<string, { active?: boolean; progress: number; stage?: string }>
 }
 
 export interface NativeExportResult {
@@ -141,6 +157,8 @@ interface CoreAddonModule {
   renderFrameAsync?: (timeSec: number, width: number, height: number) => Promise<NativeRenderedFrame>
   renderThumbnail: (filePath: string, timeSec: number, maxEdge: number) => NativeRenderedFrame | null
   audioControl: (cmd: string, ...args: unknown[]) => NativeAudioSnapshot
+  getAudioMeters?: () => NativeAudioSnapshot
+  getEnhanceProgress?: (assetId?: string) => NativeEnhanceProgress
   exportProject: (roomJson: string, options: Record<string, unknown>) => NativeExportResult
   exportProjectAsync?: (roomJson: string, options: Record<string, unknown>) => Promise<NativeExportResult>
   exportProjectWithProgress?: (
@@ -154,6 +172,7 @@ interface CoreAddonModule {
     bytes?: number
     encoder?: string
     loudnessLufs?: number
+    measuredLufs?: number
     truePeakDbtp?: number
     error?: string
   }>
@@ -265,7 +284,7 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: 'None',
       gpuError: err instanceof Error ? err.message : String(err),
       audioAvailable: false,
-      version: '1.3.1'
+      version: '1.4.0'
     }
     return null
   }
@@ -283,7 +302,7 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '1.3.1'
+      version: '1.4.0'
     }
   )
 }

@@ -1,7 +1,17 @@
 #include "openeditroom/audio_engine.hpp"
+#include "openeditroom/room_io.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -31,7 +41,88 @@ std::vector<float> reverse_interleaved_stereo_pcm(const std::vector<float>& pcm)
     return out;
 }
 
+/// Disk-backed chunked reversal for very long tracks (> 10 minutes) to avoid doubling peak RAM during reverse.
+std::vector<float> reverse_interleaved_stereo_pcm_chunked(const std::vector<float>& pcm, const std::string& asset_id) {
+    constexpr size_t kLongTrackFrames = 48000ULL * 600ULL; // 10 minutes
+    const size_t nframes = pcm.size() / 2;
+    if (nframes <= kLongTrackFrames) {
+        return reverse_interleaved_stereo_pcm(pcm);
+    }
+    std::error_code ec;
+    std::filesystem::path dir = utf8_to_path(voice_enhance_cache_dir()).parent_path() / "rev_audio";
+    std::filesystem::create_directories(dir, ec);
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : asset_id) { h ^= c; h *= 1099511628211ULL; }
+    h ^= static_cast<uint64_t>(nframes);
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << h << ".f32";
+    const auto path = dir / oss.str();
+
+    std::vector<float> out;
+    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) == pcm.size() * sizeof(float)) {
+        std::ifstream ifs(path, std::ios::binary);
+        out.resize(pcm.size());
+        if (ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(pcm.size() * sizeof(float)))) {
+            return out;
+        }
+    }
+    // Stream-reverse in 1-minute chunks to a thread-unique temp path, then atomically rename.
+    static std::atomic<uint64_t> rev_tmp_seq{0};
+    const size_t chunk_frames = 48000ULL * 60ULL;
+    std::vector<float> chunk(chunk_frames * 2);
+    std::filesystem::path tmp = path;
+    tmp += ".tmp." + std::to_string(rev_tmp_seq.fetch_add(1, std::memory_order_relaxed)) + "." +
+           std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) return reverse_interleaved_stereo_pcm(pcm);
+        size_t remaining = nframes;
+        while (remaining > 0) {
+            const size_t take = std::min(chunk_frames, remaining);
+            const size_t src_end = remaining;
+            for (size_t i = 0; i < take; ++i) {
+                const size_t src = src_end - 1 - i;
+                chunk[i * 2] = pcm[src * 2];
+                chunk[i * 2 + 1] = pcm[src * 2 + 1];
+            }
+            ofs.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(take * 2 * sizeof(float)));
+            remaining -= take;
+        }
+    }
+    std::filesystem::remove(path, ec);
+    std::filesystem::rename(tmp, path, ec);
+    out.resize(pcm.size());
+    std::ifstream ifs(path, std::ios::binary);
+    if (ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(pcm.size() * sizeof(float)))) {
+        return out;
+    }
+    return reverse_interleaved_stereo_pcm(pcm);
+}
+
+std::string build_voice_cache_key(const std::string& asset_id, const std::vector<float>& pcm) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : asset_id) { h ^= c; h *= 1099511628211ULL; }
+    h ^= static_cast<uint64_t>(pcm.size()) * 1099511628211ULL;
+    const size_t stride = std::max<size_t>(1, pcm.size() / 256);
+    for (size_t i = 0; i < pcm.size(); i += stride) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &pcm[i], sizeof(uint32_t));
+        h ^= bits;
+        h *= 1099511628211ULL;
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << h;
+    return oss.str();
+}
+
 } // namespace
+
+void AudioMixerCore::set_realtime_playback_active(bool active) {
+    playback_active_.store(active, std::memory_order_release);
+    if (!active) {
+        dsp_cv_.notify_all();
+    }
+}
 
 AudioMixerCore::AudioMixerCore()
     : rt_snapshot_(std::make_shared<RealtimeSnapshot>()) {}
@@ -451,6 +542,7 @@ void AudioMixerCore::publish_realtime_snapshot_locked() const {
     auto snap = std::make_shared<RealtimeSnapshot>();
     snap->clips.reserve(active_clips_.size());
 
+    std::unordered_map<std::string, uint8_t> track_slot_map;
     for (const auto& mc : active_clips_) {
         if (!mc.clip.asset_id.has_value()) continue;
         auto pit = pcm_cache_.find(*mc.clip.asset_id);
@@ -464,6 +556,17 @@ void AudioMixerCore::publish_realtime_snapshot_locked() const {
         rc.pcm = pit->second.value;
         rc.base_gain = base_gain;
         rc.clip_speed = std::clamp(mc.clip.speed, 0.25, 4.0);
+        auto sit_slot = track_slot_map.find(mc.clip.track_id);
+        if (sit_slot == track_slot_map.end()) {
+            if (snap->track_ids.size() < RealtimeMeterBlock::kMaxTracks) {
+                const uint8_t slot = static_cast<uint8_t>(snap->track_ids.size());
+                snap->track_ids.push_back(mc.clip.track_id);
+                track_slot_map[mc.clip.track_id] = slot;
+                rc.track_meter_slot = slot;
+            }
+        } else {
+            rc.track_meter_slot = sit_slot->second;
+        }
         // Reversed clips automatically bypass voice isolation (matches Editroom: prevents inverted-spectrum artifacts).
         rc.vi_on = !mc.clip.is_reversed() && mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
         if (rc.vi_on) {
@@ -545,7 +648,9 @@ void AudioMixerCore::dsp_worker_loop() {
 
         {
             std::unique_lock<std::mutex> lk(mu_);
-            dsp_cv_.wait(lk, [this]() { return dsp_stop_ || dsp_pending_; });
+            dsp_cv_.wait(lk, [this]() {
+                return dsp_stop_ || (dsp_pending_ && !playback_active_.load(std::memory_order_acquire));
+            });
             if (dsp_stop_) return;
 
             for (const auto& mc : active_clips_) {
@@ -596,7 +701,11 @@ void AudioMixerCore::dsp_worker_loop() {
 
         // Execute heavy DSP completely unlocked so neither the audio thread nor UI/MCP are blocked.
         if (kind == TaskKind::VoiceIso && pcm) {
-            auto stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems(*pcm));
+            VoiceEnhanceOptions opts;
+            opts.asset_id = asset_id;
+            opts.cache_key = build_voice_cache_key(asset_id, *pcm);
+            opts.use_disk_cache = true;
+            auto stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems_ex(*pcm, opts));
             const size_t bytes = (stems->voice.size() + stems->rest.size()) * sizeof(float);
             std::lock_guard<std::mutex> lk(mu_);
             if (pcm_cache_.find(asset_id) != pcm_cache_.end()) {
@@ -609,7 +718,7 @@ void AudioMixerCore::dsp_worker_loop() {
             if (!rev_wsola && vi_stems && vi_stems->voice.size() == pcm->size() && vi_stems->rest.size() == pcm->size()) {
                 src_for_stretch = mix_voice_isolation_stems(*vi_stems, vi_amount);
             } else if (rev_wsola) {
-                src_for_stretch = reverse_interleaved_stereo_pcm(*pcm);
+                src_for_stretch = reverse_interleaved_stereo_pcm_chunked(*pcm, asset_id);
             }
             const auto& base_buf = src_for_stretch.empty() ? *pcm : src_for_stretch;
             auto stretched = std::make_shared<std::vector<float>>(
@@ -635,16 +744,24 @@ void AudioMixerCore::dsp_worker_loop() {
 
 void AudioMixerCore::render_resolved_clips(
     const std::vector<ResolvedRealtimeClip>& clips,
+    const std::vector<std::string>& track_ids,
     int64_t start_sample,
     float* out_interleaved,
     size_t frame_count,
-    AudioMeterSnapshot* meter_out
+    AudioMeterSnapshot* meter_out,
+    RealtimeMeterBlock* rt_meter
 ) {
     const double block_t0 = static_cast<double>(start_sample) / kSampleRate;
     const double block_t1 = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
 
     constexpr double kAttack = 0.15;
     constexpr double kRelease = 0.50;
+
+    const bool track_metering = (meter_out != nullptr || rt_meter != nullptr) && !track_ids.empty();
+    const size_t n_tracks = std::min<size_t>(track_ids.size(), RealtimeMeterBlock::kMaxTracks);
+    std::array<float, RealtimeMeterBlock::kMaxTracks> tr_peak_l{};
+    std::array<float, RealtimeMeterBlock::kMaxTracks> tr_peak_r{};
+    std::array<bool, RealtimeMeterBlock::kMaxTracks> tr_clip{};
 
     for (const auto& rc : clips) {
         const auto& mc = rc.mc;
@@ -661,6 +778,9 @@ void AudioMixerCore::render_resolved_clips(
         const bool is_rev = mc.clip.is_reversed();
         const FadeCurve in_c = mc.clip.fade_in_curve.value_or(FadeCurve::Linear);
         const FadeCurve out_c = mc.clip.fade_out_curve.value_or(FadeCurve::Linear);
+        const bool slot_valid = track_metering && rc.track_meter_slot >= 0 &&
+                                static_cast<size_t>(rc.track_meter_slot) < n_tracks;
+        const size_t slot = slot_valid ? static_cast<size_t>(rc.track_meter_slot) : 0u;
 
         // Block-level cursor into sorted ducking activity spans (O(1) amortized per sample).
         const auto* duck_spans = (rc.duck_spans && !rc.duck_spans->empty()) ? rc.duck_spans.get() : nullptr;
@@ -724,8 +844,6 @@ void AudioMixerCore::render_resolved_clips(
                 const auto& wb = *rc.wsola_pcm;
                 const size_t w_frames = wb.size() / 2;
                 if (w_frames < 2) continue;
-                // Reversed WSOLA buffer was stretched on pre-reversed PCM so playback reads monotonically forward
-                // with causal phase continuity; align offset when container metadata ref_dur != decoded pcm_dur.
                 const double w_sec = is_rev ? (pcm_dur - (ref_dur - raw_src_sec)) : src_sec;
                 const double w_pos = (w_sec / rc.clip_speed) * kSampleRate;
                 if (w_pos < 0.0 || w_pos > static_cast<double>(w_frames - 1)) continue;
@@ -754,8 +872,17 @@ void AudioMixerCore::render_resolved_clips(
                 }
             }
 
-            out_interleaved[i * 2]     += static_cast<float>(l * g);
-            out_interleaved[i * 2 + 1] += static_cast<float>(r * g);
+            const float gl = static_cast<float>(l * g);
+            const float gr = static_cast<float>(r * g);
+            out_interleaved[i * 2]     += gl;
+            out_interleaved[i * 2 + 1] += gr;
+            if (slot_valid) {
+                const float al = std::abs(gl);
+                const float ar = std::abs(gr);
+                if (al > tr_peak_l[slot]) tr_peak_l[slot] = al;
+                if (ar > tr_peak_r[slot]) tr_peak_r[slot] = ar;
+                if (al >= 0.99f || ar >= 0.99f) tr_clip[slot] = true;
+            }
         }
     }
 
@@ -776,6 +903,23 @@ void AudioMixerCore::render_resolved_clips(
         sq_r += static_cast<double>(r) * r;
     }
 
+    const float rms_l = frame_count > 0 ? static_cast<float>(std::sqrt(sq_l / frame_count)) : 0.0f;
+    const float rms_r = frame_count > 0 ? static_cast<float>(std::sqrt(sq_r / frame_count)) : 0.0f;
+
+    if (rt_meter) {
+        rt_meter->peak_l = peak_l;
+        rt_meter->peak_r = peak_r;
+        rt_meter->rms_l = rms_l;
+        rt_meter->rms_r = rms_r;
+        rt_meter->clipped = clipped;
+        rt_meter->track_count = static_cast<uint8_t>(n_tracks);
+        for (size_t s = 0; s < n_tracks; ++s) {
+            rt_meter->track_peak_l[s] = std::min(1.0f, tr_peak_l[s]);
+            rt_meter->track_peak_r[s] = std::min(1.0f, tr_peak_r[s]);
+            rt_meter->track_clipped[s] = tr_clip[s];
+        }
+    }
+
     if (meter_out) {
         auto to_db = [](float p) -> float {
             if (p <= 1e-5f) return -96.0f;
@@ -783,15 +927,49 @@ void AudioMixerCore::render_resolved_clips(
         };
         meter_out->peak_l = peak_l;
         meter_out->peak_r = peak_r;
-        meter_out->rms_l = frame_count > 0 ? static_cast<float>(std::sqrt(sq_l / frame_count)) : 0.0f;
-        meter_out->rms_r = frame_count > 0 ? static_cast<float>(std::sqrt(sq_r / frame_count)) : 0.0f;
+        meter_out->rms_l = rms_l;
+        meter_out->rms_r = rms_r;
         meter_out->db_l = to_db(peak_l);
         meter_out->db_r = to_db(peak_r);
         meter_out->peak_hold_db_l = meter_out->db_l;
         meter_out->peak_hold_db_r = meter_out->db_r;
         meter_out->clipped = clipped;
         meter_out->timeline_sec = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+        meter_out->tracks.clear();
+        for (size_t s = 0; s < n_tracks; ++s) {
+            TrackMeterLevel tl;
+            tl.peak_l = std::min(1.0f, tr_peak_l[s]);
+            tl.peak_r = std::min(1.0f, tr_peak_r[s]);
+            tl.peak_db = to_db(std::max(tl.peak_l, tl.peak_r));
+            tl.clipped = tr_clip[s];
+            meter_out->tracks[track_ids[s]] = tl;
+        }
     }
+}
+
+void AudioMixerCore::render_block_realtime_fast(
+    int64_t start_sample,
+    float* out_interleaved,
+    size_t frame_count,
+    RealtimeMeterBlock* rt_meter
+) const {
+    std::fill(out_interleaved, out_interleaved + frame_count * kChannels, 0.0f);
+    if (rt_meter) *rt_meter = {};
+
+    std::shared_ptr<const RealtimeSnapshot> snap;
+    {
+        std::unique_lock<std::mutex> rlk(rt_snap_mu_, std::try_to_lock);
+        if (!rlk.owns_lock()) return;
+        snap = rt_snapshot_;
+    }
+    if (!snap || snap->clips.empty()) return;
+    render_resolved_clips(snap->clips, snap->track_ids, start_sample, out_interleaved, frame_count, nullptr, rt_meter);
+}
+
+std::vector<std::string> AudioMixerCore::realtime_meter_track_ids() const {
+    std::lock_guard<std::mutex> rlk(rt_snap_mu_);
+    if (!rt_snapshot_) return {};
+    return rt_snapshot_->track_ids;
 }
 
 void AudioMixerCore::render_block_realtime(
@@ -822,7 +1000,7 @@ void AudioMixerCore::render_block_realtime(
         }
         return;
     }
-    render_resolved_clips(snap->clips, start_sample, out_interleaved, frame_count, meter_out);
+    render_resolved_clips(snap->clips, snap->track_ids, start_sample, out_interleaved, frame_count, meter_out, nullptr);
 }
 
 void AudioMixerCore::render_block(
@@ -839,6 +1017,8 @@ void AudioMixerCore::render_block(
 
     std::vector<ResolvedRealtimeClip> resolved;
     resolved.reserve(active_clips_.size());
+    std::vector<std::string> track_ids;
+    std::unordered_map<std::string, uint8_t> track_slot_map;
     bool cache_updated = false;
 
     for (const auto& mc : active_clips_) {
@@ -859,12 +1039,27 @@ void AudioMixerCore::render_block(
         rc.pcm = pit->second.value;
         rc.base_gain = base_gain;
         rc.clip_speed = std::clamp(mc.clip.speed, 0.25, 4.0);
+        auto tslot_it = track_slot_map.find(mc.clip.track_id);
+        if (tslot_it == track_slot_map.end()) {
+            if (track_ids.size() < RealtimeMeterBlock::kMaxTracks) {
+                const uint8_t s = static_cast<uint8_t>(track_ids.size());
+                track_ids.push_back(mc.clip.track_id);
+                track_slot_map[mc.clip.track_id] = s;
+                rc.track_meter_slot = s;
+            }
+        } else {
+            rc.track_meter_slot = tslot_it->second;
+        }
         rc.vi_on = !mc.clip.is_reversed() && mc.clip.voice_isolation.has_value() && mc.clip.voice_isolation->on && mc.clip.voice_isolation->amount > 0.5;
 
         if (rc.vi_on) {
             auto vit = voice_stems_cache_.find(*mc.clip.asset_id);
             if (vit == voice_stems_cache_.end()) {
-                auto stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems(pcm));
+                VoiceEnhanceOptions opts;
+                opts.asset_id = *mc.clip.asset_id;
+                opts.cache_key = build_voice_cache_key(*mc.clip.asset_id, pcm);
+                opts.use_disk_cache = true;
+                auto stems = std::make_shared<VoiceIsolationStems>(build_voice_isolation_stems_ex(pcm, opts));
                 const size_t bytes = (stems->voice.size() + stems->rest.size()) * sizeof(float);
                 voice_stems_cache_[*mc.clip.asset_id] = {stems, bytes, ++lru_tick_};
                 rc.vi_stems = stems;
@@ -888,7 +1083,7 @@ void AudioMixerCore::render_block(
                 if (!is_rev && rc.vi_stems && rc.vi_stems->voice.size() == pcm.size() && rc.vi_stems->rest.size() == pcm.size()) {
                     src_for_stretch = mix_voice_isolation_stems(*rc.vi_stems, mc.clip.voice_isolation->amount);
                 } else if (is_rev) {
-                    src_for_stretch = reverse_interleaved_stereo_pcm(pcm);
+                    src_for_stretch = reverse_interleaved_stereo_pcm_chunked(pcm, *mc.clip.asset_id);
                 }
                 const auto& base_buf = src_for_stretch.empty() ? pcm : src_for_stretch;
                 auto wsola_pcm = std::make_shared<std::vector<float>>(
@@ -915,7 +1110,7 @@ void AudioMixerCore::render_block(
         publish_realtime_snapshot_locked();
     }
 
-    render_resolved_clips(resolved, start_sample, out_interleaved, frame_count, meter_out);
+    render_resolved_clips(resolved, track_ids, start_sample, out_interleaved, frame_count, meter_out, nullptr);
 }
 
 } // namespace openeditroom

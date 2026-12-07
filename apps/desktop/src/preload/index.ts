@@ -15,6 +15,13 @@ const api = {
   extractFilmstrip: (filePath: string, timesSec: number[], maxEdge = 160) =>
     ipcRenderer.invoke('media:extract-filmstrip', filePath, timesSec, maxEdge),
   checkFilesExist: (paths: string[]) => ipcRenderer.invoke('media:check-exists', paths),
+  fileExists: (filePath: string) => ipcRenderer.invoke('fs:file-exists', filePath),
+  statFiles: (paths: string[]) => ipcRenderer.invoke('fs:stat-files', paths),
+  scanMediaPaths: (paths: string[]) => ipcRenderer.invoke('media:scan-paths', paths),
+  pickExportDir: (defaultDir?: string) => ipcRenderer.invoke('export:pick-dir', defaultDir),
+  getDefaultExportDir: () => ipcRenderer.invoke('export:default-dir'),
+  readTranscripts: (assetPaths: string[], projectFilePath?: string) =>
+    ipcRenderer.invoke('captions:read-transcripts', assetPaths, projectFilePath),
   showMediaInFolder: (filePath: string) => ipcRenderer.invoke('media:show-in-folder', filePath),
   listSystemFonts: () => ipcRenderer.invoke('system:list-fonts'),
   extractWaveform: (filePath: string, peaksPerSec = 50, reversed = false) =>
@@ -26,6 +33,8 @@ const api = {
   renderFrame: (timeSec: number, width: number, height: number) =>
     ipcRenderer.invoke('project:render-frame', timeSec, width, height),
   audioControl: (cmd: string, ...args: unknown[]) => ipcRenderer.invoke('audio:control', cmd, ...args),
+  getAudioMeters: () => ipcRenderer.invoke('audio:meters'),
+  getEnhanceProgress: (assetId?: string) => ipcRenderer.invoke('ai:enhance-progress', assetId),
   openRoomDialog: () => ipcRenderer.invoke('project:open-dialog'),
   readRoomFile: (filePath: string) => ipcRenderer.invoke('project:read-file', filePath),
   consumePendingExternalFiles: () => ipcRenderer.invoke('project:consume-external-files'),
@@ -57,6 +66,7 @@ const api = {
       upscaleFsr1?: boolean
       quality?: 'high' | 'web'
       noAudio?: boolean
+      outputPath?: string
     }
   ) => ipcRenderer.invoke('project:export', roomJson, opts),
   enqueueExport: (
@@ -75,6 +85,7 @@ const api = {
       upscaleFsr1?: boolean
       quality?: 'high' | 'web'
       noAudio?: boolean
+      outputPath?: string
     }
   ) => ipcRenderer.invoke('export:enqueue', roomJson, opts),
   getExportQueue: () => ipcRenderer.invoke('export:queue-list'),
@@ -197,13 +208,38 @@ const api = {
     ipcRenderer.on('window:fullscreen-changed', fn)
     return () => ipcRenderer.removeListener('window:fullscreen-changed', fn)
   },
+  onMenuAction: (cb: (ev: { action: string; payload?: unknown }) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, payload: { action: string; payload?: unknown }): void => cb(payload)
+    ipcRenderer.on('menu:action', fn)
+    return () => ipcRenderer.removeListener('menu:action', fn)
+  },
+  getUpdaterStatus: () => ipcRenderer.invoke('updater:status'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  installUpdate: () => ipcRenderer.invoke('updater:install'),
+  setUpdaterAutoCheck: (enabled: boolean) => ipcRenderer.invoke('updater:set-auto-check', enabled),
+  showAboutDialog: () => ipcRenderer.invoke('help:about'),
+  onUpdaterStatus: (cb: (status: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, status: unknown): void => cb(status)
+    ipcRenderer.on('updater:status', fn)
+    return () => ipcRenderer.removeListener('updater:status', fn)
+  },
 
   // Phase 4: Magic AI Orchestrator & Draft Sandbox
   getMagicConfig: () => ipcRenderer.invoke('magic:get-config'),
   setMagicConfig: (patch: Record<string, unknown>) => ipcRenderer.invoke('magic:set-config', patch),
   getAppPrefs: () => ipcRenderer.invoke('settings:get-prefs'),
-  setAppPrefs: (patch: { language?: string; theme?: string; whisperBin?: string; whisperModel?: string }) =>
-    ipcRenderer.invoke('settings:set-prefs', patch),
+  setAppPrefs: (patch: {
+    language?: string
+    theme?: string
+    whisperBin?: string
+    whisperModel?: string
+    timeStyle?: 'timecode' | 'seconds'
+    autoSave?: boolean
+    hideMagic?: boolean
+    recentFiles?: string[]
+    lastExportDir?: string
+  }) => ipcRenderer.invoke('settings:set-prefs', patch),
   detectLocalModels: () => ipcRenderer.invoke('magic:detect-models'),
   runMagic: (req: { prompt: string; playhead: number; selectedClipId?: string; previewInDraft?: boolean }) =>
     ipcRenderer.invoke('magic:run', req),

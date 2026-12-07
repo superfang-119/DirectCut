@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import type { AudioTrackMeter } from '../../../preload/index.d'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
@@ -11,6 +12,48 @@ export interface OrderedTrackLabel {
   track: Track
   label: string
   index: number
+}
+
+// Zero-React-re-render per-track LED meter painter (driven directly by App's 60fps audio/scrub poll).
+const trackMeterCanvasMap = new Map<string, HTMLCanvasElement>()
+
+export function paintPerTrackLedMeters(tracks?: Record<string, AudioTrackMeter> | null): void {
+  for (const [trackId, canvas] of trackMeterCanvasMap.entries()) {
+    const ctx = canvas.getContext('2d')
+    if (!ctx) continue
+    const w = canvas.width
+    const h = canvas.height
+    ctx.clearRect(0, 0, w, h)
+    ctx.fillStyle = 'rgba(255,255,255,0.06)'
+    ctx.fillRect(0, 0, w, h)
+
+    const m = tracks?.[trackId]
+    const drawBar = (peak: number, x: number, bw: number, clipped: boolean): void => {
+      const db = peak > 1e-5 ? Math.max(-60, Math.min(0, 20 * Math.log10(peak))) : -60
+      const norm = Math.max(0, Math.min(1, (db + 60) / 60))
+      const segs = 9
+      const activeSegs = norm > 0.01 ? Math.max(1, Math.round(norm * segs)) : 0
+      const segH = (h - 2) / segs
+      for (let i = 0; i < segs; i++) {
+        const sy = h - 1 - (i + 1) * segH
+        const lit = i < activeSegs
+        if (!lit) {
+          ctx.fillStyle = 'rgba(255,255,255,0.08)'
+        } else if (i >= segs - 1 || (clipped && i >= segs - 2)) {
+          ctx.fillStyle = '#ff3b30'
+        } else if (i >= segs - 3) {
+          ctx.fillStyle = '#f5c542'
+        } else {
+          ctx.fillStyle = '#38d37b'
+        }
+        ctx.fillRect(x, Math.round(sy) + 0.5, bw, Math.max(1.5, segH - 1.2))
+      }
+    }
+
+    const halfW = Math.max(2, Math.floor((w - 1) / 2))
+    drawBar(m?.peakL ?? 0, 0, halfW, Boolean(m?.clipped))
+    drawBar(m?.peakR ?? m?.peakL ?? 0, halfW + 1, w - halfW - 1, Boolean(m?.clipped))
+  }
 }
 
 function fmtShortSec(sec: number): string {
@@ -30,6 +73,7 @@ interface TimelineToolbarProps {
   snapOn: boolean
   stickyOn: boolean
   skimOn: boolean
+  audioScrubOn?: boolean
   inPoint?: number
   outPoint?: number
   totalDuration: number
@@ -49,6 +93,7 @@ interface TimelineToolbarProps {
   onToggleSnap: () => void
   onToggleSticky: () => void
   onToggleSkim: () => void
+  onToggleAudioScrub?: () => void
   onSeekTo?: (sec: number) => void
   onClearInOut?: () => void
 }
@@ -63,6 +108,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   snapOn,
   stickyOn,
   skimOn,
+  audioScrubOn = true,
   inPoint,
   outPoint,
   totalDuration,
@@ -82,6 +128,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   onToggleSnap,
   onToggleSticky,
   onToggleSkim,
+  onToggleAudioScrub,
   onSeekTo,
   onClearInOut
 }) => {
@@ -119,10 +166,30 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
 
         <span className="tool-sep" />
 
-        <button className="tool-btn" data-magic-anchor="add-title" onClick={onAddTitle} title={tr.addTitle}>
+        <button
+          className="tool-btn"
+          data-magic-anchor="add-title"
+          draggable
+          onDragStart={(e) => {
+            e.dataTransfer.setData('application/x-openeditroom-generator', 'text')
+            e.dataTransfer.effectAllowed = 'copy'
+          }}
+          onClick={onAddTitle}
+          title={language === 'zh-CN' ? `${tr.addTitle}（点击添加或直接拖至时间轴）` : `${tr.addTitle} (Click or drag to timeline)`}
+        >
           {tr.addTitle}
         </button>
-        <button className="tool-btn" data-magic-anchor="add-solid" onClick={onAddSolid} title={tr.addSolid}>
+        <button
+          className="tool-btn"
+          data-magic-anchor="add-solid"
+          draggable
+          onDragStart={(e) => {
+            e.dataTransfer.setData('application/x-openeditroom-generator', 'solid')
+            e.dataTransfer.effectAllowed = 'copy'
+          }}
+          onClick={onAddSolid}
+          title={language === 'zh-CN' ? `${tr.addSolid}（点击添加或直接拖至时间轴）` : `${tr.addSolid} (Click or drag to timeline)`}
+        >
           {tr.addSolid}
         </button>
         <button className="tool-btn mono" onClick={() => onAddTrack('video')} title="+ V">
@@ -215,6 +282,15 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
         <button className={`tool-btn ${skimOn ? 'active' : ''}`} onClick={onToggleSkim} title={`${wb.scSkim} (K)`}>
           {wb.skimToggle}
         </button>
+        {onToggleAudioScrub && (
+          <button
+            className={`tool-btn ${audioScrubOn ? 'active' : ''}`}
+            onClick={onToggleAudioScrub}
+            title={language === 'zh-CN' ? '音频擦洗发声 (Shift+S)' : 'Audio Scrubbing (Shift+S)'}
+          >
+            {language === 'zh-CN' ? '擦洗音' : 'Scrub ♪'}
+          </button>
+        )}
         <button className={`tool-btn ${stripMode ? 'active' : ''}`} onClick={onToggleStrip}>{tr.strip}</button>
         <button className={`tool-btn ${snapOn ? 'active' : ''}`} onClick={onToggleSnap} title={`${tr.snap} (S)`}>{tr.snap}</button>
         <button className={`tool-btn ${stickyOn ? 'active' : ''}`} onClick={onToggleSticky} title={`${tr.sticky} (R)`}>{tr.sticky}</button>
@@ -237,6 +313,7 @@ interface TrackHeadersProps {
   onLiveProject?: (fn: (prev: Project) => Project) => void
   onCommitLive?: () => void
   onDeleteTrack: (track: Track) => void
+  onDropToTrackHeader?: (trackId: string, kind: 'video' | 'audio', dt: DataTransfer) => void
 }
 
 const DUCK_DEPTHS = [-6, -12, -18, -24]
@@ -252,10 +329,12 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
   onMutateProject,
   onLiveProject,
   onCommitLive,
-  onDeleteTrack
+  onDeleteTrack,
+  onDropToTrackHeader
 }) => {
   const wb = getWaveBTranslations(language)
   const [duckMenuTrackId, setDuckMenuTrackId] = useState<string | null>(null)
+  const [dragOverTrackId, setDragOverTrackId] = useState<string | null>(null)
   const duckMenuRef = useRef<HTMLDivElement>(null)
 
   const audioTrackItems = orderedTrackLabels.filter((o) => o.track.kind === 'audio')
@@ -331,28 +410,59 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
         return (
           <div
             key={track.id}
-            className={`track-header-row ${track.locked ? 'locked' : ''}`}
+            className={`track-header-row ${track.locked ? 'locked' : ''} ${dragOverTrackId === track.id ? 'drag-over' : ''}`}
             style={{ height: rowHeight }}
+            onDragOver={(e) => {
+              if (track.locked || !onDropToTrackHeader) return
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'copy'
+              if (dragOverTrackId !== track.id) setDragOverTrackId(track.id)
+            }}
+            onDragLeave={() => {
+              if (dragOverTrackId === track.id) setDragOverTrackId(null)
+            }}
+            onDrop={(e) => {
+              setDragOverTrackId(null)
+              if (track.locked || !onDropToTrackHeader) return
+              e.preventDefault()
+              e.stopPropagation()
+              onDropToTrackHeader(track.id, track.kind, e.dataTransfer)
+            }}
           >
             <div className="track-header-top">
               <span className="mono" style={{ fontWeight: 600, color: track.locked ? 'var(--accent)' : 'var(--text-dim)', fontSize: 11 }}>
                 {label}
               </span>
               {track.kind === 'audio' && (
-                <button
-                  type="button"
-                  className={`track-gain-pill mono ${Math.abs(gainVal) > 0.05 ? 'modified' : ''}`}
-                  onMouseDown={(e) => startDragTrackGain(e, track)}
-                  onDoubleClick={() =>
-                    onMutateProject((prev) => ({
-                      ...prev,
-                      audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, gainDB: 0 } : t))
-                    }))
-                  }
-                  title={wb.gainLineHint}
-                >
-                  {gainVal > 0 ? `+${gainVal.toFixed(0)}` : gainVal.toFixed(0)}dB
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <canvas
+                    width={7}
+                    height={Math.max(20, Math.min(34, rowHeight - 16))}
+                    className="track-led-meter"
+                    title="Track Peak Meter (L/R)"
+                    ref={(el) => {
+                      if (el) {
+                        trackMeterCanvasMap.set(track.id, el)
+                      } else {
+                        trackMeterCanvasMap.delete(track.id)
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={`track-gain-pill mono ${Math.abs(gainVal) > 0.05 ? 'modified' : ''}`}
+                    onMouseDown={(e) => startDragTrackGain(e, track)}
+                    onDoubleClick={() =>
+                      onMutateProject((prev) => ({
+                        ...prev,
+                        audioTracks: prev.audioTracks.map((t) => (t.id === track.id ? { ...t, gainDB: 0 } : t))
+                      }))
+                    }
+                    title={wb.gainLineHint}
+                  >
+                    {gainVal > 0 ? `+${gainVal.toFixed(0)}` : gainVal.toFixed(0)}dB
+                  </button>
+                </div>
               )}
             </div>
 

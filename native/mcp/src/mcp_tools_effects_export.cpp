@@ -654,7 +654,11 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             {"status", "done"},
             {"encoder", res.video_encoder_used}
         };
-        if (res.measured_lufs.has_value()) out["loudness_lufs"] = std::round(*res.measured_lufs * 100.0) / 100.0;
+        if (res.measured_lufs.has_value()) {
+            const double rounded_lu = std::round(*res.measured_lufs * 100.0) / 100.0;
+            out["loudness_lufs"] = rounded_lu;
+            out["measured_lufs"] = rounded_lu;
+        }
         if (res.true_peak_dbtp.has_value()) out["true_peak_dbtp"] = std::round(*res.true_peak_dbtp * 100.0) / 100.0;
         if (!note_str.empty()) out["note"] = note_str;
         return json_content(out);
@@ -783,6 +787,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     if (auto v = opt_num(mj, "height")) m.height = std::clamp(*v, 0.02, 2.0);
                     if (auto v = opt_num(mj, "rotation")) m.rotation = std::clamp(*v, -360.0, 360.0);
                     if (auto v = opt_num(mj, "feather")) m.feather = std::clamp(*v, 0.0, 200.0);
+                    if (auto v = opt_num(mj, "erode")) m.erode = std::clamp(*v, 0.0, 100.0);
                     if (auto v = opt_num(mj, "corners")) m.corners = std::clamp(*v, 0.0, 100.0);
                     if (auto v = opt_num(mj, "shadow")) m.shadow = std::clamp(*v, 0.0, 100.0);
                     if (mj.contains("keep_outside") && mj["keep_outside"].is_boolean()) m.keep_outside = mj["keep_outside"].get<bool>();
@@ -929,13 +934,26 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         auto col = args.contains("color") ? parse_hex_color(args["color"]) : std::nullopt;
         auto ocol = args.contains("outline_color") ? parse_hex_color(args["outline_color"]) : std::nullopt;
         auto scol = args.contains("shadow_color") ? parse_hex_color(args["shadow_color"]) : std::nullopt;
+        std::optional<FontVerifyResult> font_verify;
+        if (args.contains("font") && args["font"].is_string()) {
+            const std::string f = trim_str(args["font"].get<std::string>());
+            if (!f.empty() && to_lower(f) != "system") {
+                font_verify = verify_system_font(f);
+            }
+        }
         mutate([&](Project& q) {
             auto* cm = q.find_clip_mut(cid);
             if (!cm) return;
             if (args.contains("text") && args["text"].is_string()) cm->text.text = args["text"].get<std::string>();
             if (args.contains("font") && args["font"].is_string()) {
                 const std::string f = trim_str(args["font"].get<std::string>());
-                cm->text.font_name = (to_lower(f) == "system") ? "" : f;
+                if (to_lower(f) == "system") {
+                    cm->text.font_name = "";
+                } else if (font_verify.has_value() && font_verify->installed && !font_verify->matched_family.empty()) {
+                    cm->text.font_name = font_verify->matched_family;
+                } else {
+                    cm->text.font_name = f;
+                }
             }
             if (auto sz = opt_num(args, "size")) cm->text.size = std::clamp(*sz, 12.0, 600.0);
             if (args.contains("bold") && args["bold"].is_boolean()) cm->text.bold = args["bold"].get<bool>();
@@ -960,7 +978,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 cm->text.shadow = s;
             }
         });
-        return json_content(clips_json_by_ids({cid}));
+        auto resp = clips_json_by_ids({cid});
+        if (font_verify.has_value() && resp.is_array() && !resp.empty() && resp[0].is_object()) {
+            resp[0]["font_installed"] = font_verify->installed;
+            if (!font_verify->matched_family.empty()) resp[0]["font_matched"] = font_verify->matched_family;
+            if (!font_verify->installed && !font_verify->suggestions.empty()) {
+                resp[0]["font_suggestions"] = font_verify->suggestions;
+            }
+        }
+        return json_content(resp);
     }
 
     // ---- 51. get_histogram ----

@@ -2,12 +2,14 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } f
 import type { AppLanguage } from '../i18n'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
+  buildDynamicCaptionBlocks,
   clipDisplaySourceTimeAt,
   clipSourceTimeAt,
   expandLinkedClipIds,
+  hasCustomColorGrade,
   projectDuration,
-  type CaptionOverride,
   type Clip,
+  type DynamicCaptionBlock,
   type Marker,
   type MediaAsset,
   type Project
@@ -28,11 +30,13 @@ interface TimelineCanvasProps {
   snapOn: boolean
   stickyOn: boolean
   skimOn?: boolean
+  audioScrubOn?: boolean
   isPlaying?: boolean
   themeKey: string
   pps: number
   rowHeight?: number
   scrollX?: number
+  transcriptsByPath?: Record<string, Array<{ start: number; end: number; text: string }>>
   onScrollXChange?: (nextScrollX: number) => void
   onViewportWidthChange?: (w: number) => void
   onPpsChange: (nextPps: number) => void
@@ -46,7 +50,11 @@ interface TimelineCanvasProps {
   onSelectionChange: (ids: Set<string>, primaryId: string | null) => void
   onSplitAt: (timeSec: number, clipId?: string) => void
   onMoveOrTrimClip: (clipId: string, nextStart: number, nextDuration: number, nextSourceStart: number, nextTrackID: string, stickyDelta?: number) => void
-  onTrimClips?: (edits: Array<{ clipId: string; start: number; duration: number; sourceStart: number }>, stickyTrackId?: string) => void
+  onTrimClips?: (
+    edits: Array<{ clipId: string; start: number; duration: number; sourceStart: number }>,
+    stickyTrackId?: string,
+    stickySide?: 'left' | 'right'
+  ) => void
   onMoveClips: (moves: Array<{ clipId: string; start: number; trackID: string }>) => void
   onFadeClip: (clipId: string, side: 'in' | 'out', nextFadeSec: number) => void
   onSetClipGainLive?: (clipId: string, nextGainDb: number) => void
@@ -56,9 +64,11 @@ interface TimelineCanvasProps {
   onLiveProject?: (fn: (prev: Project) => Project) => void
   onDropAssetAt: (assetId: string, startSec: number, trackId?: string) => void
   onDropAssetsAt?: (assetIds: string[], startSec: number, trackId?: string) => void
+  onDropGeneratorAt?: (kind: 'text' | 'solid', startSec: number, trackId?: string) => void
+  onDropCubeOnClip?: (clipId: string | null, cubePath: string) => void
   onDropExternalFilesAt?: (paths: string[], startSec: number, trackId?: string) => void
   onOpenExternalRoomFile?: (path: string) => void
-  onSkimPreview?: (timeSec: number | null) => void
+  onSkimPreview?: (timeSec: number | null, scrubAudio?: boolean) => void
   onTrimSourcePreview?: (asset: MediaAsset | null, srcSec: number, label: string) => void
   onCommitEdit: () => void
   onClipContextMenu?: (clip: Clip, clientX: number, clientY: number) => void
@@ -70,6 +80,16 @@ const EDGE_HIT_PX = 7
 const FADE_HIT_PX = 9
 const SNAP_PX = 8
 const AUTOSCROLL_ZONE_PX = 36
+const BLADE_CURSOR =
+  'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'22\' height=\'22\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%23ff4a1c\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Ccircle cx=\'6\' cy=\'6\' r=\'3\' fill=\'%23111\'/%3E%3Ccircle cx=\'6\' cy=\'18\' r=\'3\' fill=\'%23111\'/%3E%3Cline x1=\'20\' y1=\'4\' x2=\'8.12\' y2=\'15.88\'/%3E%3Cline x1=\'14.47\' y1=\'14.48\' x2=\'20\' y2=\'20\'/%3E%3Cline x1=\'8.12\' y1=\'8.12\' x2=\'12\' y2=\'12\'/%3E%3C/svg%3E") 11 11, crosshair'
+
+function evalFadeCurve(u: number, curve: 'linear' | 'easeIn' | 'easeOut' | 'smooth' | undefined): number {
+  const t = Math.max(0, Math.min(1, u))
+  if (curve === 'easeIn') return t * t
+  if (curve === 'easeOut') return 1 - (1 - t) * (1 - t)
+  if (curve === 'smooth') return t * t * (3 - 2 * t)
+  return t
+}
 
 const MARKER_TINTS: Array<{ id: Marker['tint']; color: string }> = [
   { id: 'white', color: '#EDEDEA' },
@@ -89,12 +109,13 @@ const TINT_COLORS: Record<string, string> = {
   red: '#F0503C'
 }
 
-type HitEdge = 'fade-in' | 'fade-out' | 'transition' | 'gain' | 'left' | 'right' | 'body'
+type HitEdge = 'fade-in' | 'fade-out' | 'transition' | 'gain-pill' | 'gain' | 'left' | 'right' | 'body'
 
 type DragMode =
   | { kind: 'scrub' }
   | { kind: 'in-point' }
   | { kind: 'out-point' }
+  | { kind: 'caption-marquee'; startX: number; curX: number; active: boolean }
   | { kind: 'marker'; markerId: string; origTime: number; startX: number; moved: boolean }
   | {
       kind: 'marquee'
@@ -154,6 +175,7 @@ interface DropGhost {
   duration: number
   trackRow: number
   trackId: string
+  newTrackKind?: 'video' | 'audio'
 }
 
 interface ThemePalette {
@@ -210,11 +232,13 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   snapOn,
   stickyOn,
   skimOn = false,
+  audioScrubOn = true,
   isPlaying = false,
   themeKey,
   pps,
   rowHeight = 56,
   scrollX: controlledScrollX,
+  transcriptsByPath,
   onScrollXChange,
   onViewportWidthChange,
   onPpsChange,
@@ -238,6 +262,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   onLiveProject,
   onDropAssetAt,
   onDropAssetsAt,
+  onDropGeneratorAt,
+  onDropCubeOnClip,
   onDropExternalFilesAt,
   onOpenExternalRoomFile,
   onSkimPreview,
@@ -282,6 +308,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   const [hoverClipId, setHoverClipId] = useState<string | null>(null)
   const skimXRef = useRef<number | null>(null)
   const snapLineXRef = useRef<number | null>(null)
+  const scrollTopRef = useRef<number>(0)
+  const trimBlockersRef = useRef<Array<{ x: number; y0: number; y1: number }>>([])
   const dragRef = useRef<DragMode | null>(null)
   const pointerLocalXRef = useRef<number | null>(null)
   const dropGhostRef = useRef<DropGhost | null>(null)
@@ -291,9 +319,35 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   const lastTrimPreviewTsRef = useRef<number>(0)
   const [cursorStyle, setCursorStyle] = useState<string>('default')
 
-  // Inline popovers for Markers & C1 Caption cues
+  // Inline popovers for Markers, C1 Caption blocks (override & transcript), and GainPill direct dB input
   const [markerPopover, setMarkerPopover] = useState<{ markerId: string; x: number } | null>(null)
-  const [captionPopover, setCaptionPopover] = useState<{ origTime: number; draftTime: string; draftText: string; x: number } | null>(null)
+  const [selectedCaptionIds, setSelectedCaptionIds] = useState<Set<string>>(() => new Set())
+  const [captionMenu, setCaptionMenu] = useState<{ block: DynamicCaptionBlock; x: number; y: number } | null>(null)
+  const [captionPopover, setCaptionPopover] = useState<{
+    block: DynamicCaptionBlock
+    draftTime: string
+    draftText: string
+    x: number
+  } | null>(null)
+  const [gainPopover, setGainPopover] = useState<{
+    clipId: string
+    draftDb: string
+    x: number
+    y: number
+  } | null>(null)
+
+  // Track vertical scroll of parent .timeline-body so ruler stays sticky at top of viewport
+  useEffect(() => {
+    const parent = wrapRef.current?.parentElement
+    if (!parent) return
+    const onScroll = (): void => {
+      scrollTopRef.current = parent.scrollTop
+      requestDynamicFrameRef.current()
+    }
+    scrollTopRef.current = parent.scrollTop
+    parent.addEventListener('scroll', onScroll, { passive: true })
+    return () => parent.removeEventListener('scroll', onScroll)
+  }, [])
 
   const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
   const captionH = showCaptionRow ? CAPTION_ROW_H : 0
@@ -308,8 +362,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   const trackIndexById = new Map<string, number>()
   orderedTracks.forEach((t, idx) => trackIndexById.set(t.id, idx))
 
-  const sortedCaptionCues: CaptionOverride[] = showCaptionRow
-    ? [...(project.captions?.overrides ?? [])].sort((a, b) => a.time - b.time)
+  const dynamicCaptionBlocks: DynamicCaptionBlock[] = showCaptionRow
+    ? buildDynamicCaptionBlocks(project, transcriptsByPath ?? {})
     : []
 
   const timeToX = (t: number): number => t * pps - scrollX
@@ -469,21 +523,18 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     return Math.max(0, bestT)
   }
 
-  const computeCaptionCueBox = (cue: CaptionOverride, nextCue?: CaptionOverride): { cx: number; cw: number } => {
-    const cx = timeToX(cue.time)
-    const dur = Math.min(3.0, nextCue ? Math.max(0.25, nextCue.time - cue.time - 0.05) : 2.5)
-    const cw = nextCue
-      ? Math.min(Math.max(18, dur * pps), Math.max(12, timeToX(nextCue.time) - cx - 2))
-      : Math.max(44, dur * pps)
+  const computeCaptionBlockBox = (block: DynamicCaptionBlock): { cx: number; cw: number } => {
+    const cx = timeToX(block.start)
+    const cw = Math.max(18, (block.end - block.start) * pps)
     return { cx, cw }
   }
 
-  const hitTestCaptionCue = (x: number, y: number): CaptionOverride | null => {
+  const hitTestCaptionBlock = (x: number, y: number): DynamicCaptionBlock | null => {
     if (!showCaptionRow || y < RULER_H || y > tracksTop) return null
-    for (let i = 0; i < sortedCaptionCues.length; i++) {
-      const cue = sortedCaptionCues[i]
-      const { cx, cw } = computeCaptionCueBox(cue, sortedCaptionCues[i + 1])
-      if (x >= cx && x <= cx + cw) return cue
+    for (let i = dynamicCaptionBlocks.length - 1; i >= 0; i--) {
+      const blk = dynamicCaptionBlocks[i]
+      const { cx, cw } = computeCaptionBlockBox(blk)
+      if (x >= cx && x <= cx + cw) return blk
     }
     return null
   }
@@ -520,17 +571,26 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             return { clip: c, edge: 'fade-out' }
           }
         }
-        // Priority 2: Transition bowtie right edge drag handle
+        // Priority 2: Centered transition bowtie edge drag handle
         if (!track.locked && c.transitionIn && c.transitionIn.duration > 0) {
-          const tw = Math.max(18, Math.min(cw * 0.5, c.transitionIn.duration * 0.5 * pps))
-          if (Math.abs(x - (cx0 + tw)) <= 6 && y >= clipTop && y <= clipTop + clipH) {
+          const halfW = Math.max(12, Math.min(cw * 0.45, c.transitionIn.duration * 0.5 * pps))
+          if (Math.abs(x - (cx0 + halfW)) <= 7 && y >= clipTop && y <= clipTop + clipH) {
             return { clip: c, edge: 'transition' }
           }
         }
         if (x >= cx0 - 2 && x <= cx1 + 2) {
           if (x - cx0 <= EDGE_HIT_PX) return { clip: c, edge: 'left' }
           if (cx1 - x <= EDGE_HIT_PX) return { clip: c, edge: 'right' }
-          // Priority 3: Inline audio Gain horizontal line
+          // Priority 3: Inline clickable GainPill badge (top-right of audio clip)
+          if (!track.locked && c.kind === 'audio' && cw >= 58) {
+            const pillW = 42
+            const pillX = cx1 - pillW - 5
+            const pillY = clipTop + 3
+            if (x >= pillX && x <= pillX + pillW && y >= pillY && y <= pillY + 14) {
+              return { clip: c, edge: 'gain-pill' }
+            }
+          }
+          // Priority 4: Inline audio Gain horizontal line
           if (!track.locked && c.kind === 'audio' && cw >= 24) {
             const gy = gainDbToClipY(c.gainDB, clipTop, clipH)
             if (Math.abs(y - gy) <= 5) {
@@ -576,7 +636,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       ctx.fillStyle = bg
       ctx.fillRect(0, 0, w, h)
 
-      // Optional C1 Caption track lane directly beneath ruler
+      // Optional C1 Caption track lane directly beneath ruler (dynamic word-stream CaptionBlocks + manual overrides)
       if (showCaptionRow) {
         ctx.fillStyle = 'rgba(255, 160, 48, 0.06)'
         ctx.fillRect(0, RULER_H, w, CAPTION_ROW_H)
@@ -587,22 +647,29 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         ctx.stroke()
 
         const isLightTheme = themeKey === 'light'
-        for (let i = 0; i < sortedCaptionCues.length; i++) {
-          const cue = sortedCaptionCues[i]
-          const { cx, cw } = computeCaptionCueBox(cue, sortedCaptionCues[i + 1])
+        for (const blk of dynamicCaptionBlocks) {
+          const { cx, cw } = computeCaptionBlockBox(blk)
           if (cx + cw < -4 || cx > w + 4) continue
+          const isCapSel = selectedCaptionIds.has(blk.id)
+          const isOv = blk.source === 'override'
           ctx.save()
-          ctx.fillStyle = isLightTheme ? 'rgba(217, 134, 18, 0.22)' : 'rgba(245, 166, 35, 0.24)'
-          ctx.strokeStyle = isLightTheme ? 'rgba(180, 106, 12, 0.82)' : 'rgba(245, 166, 35, 0.78)'
-          ctx.lineWidth = 1
+          ctx.fillStyle = isOv
+            ? isLightTheme ? 'rgba(217, 134, 18, 0.24)' : 'rgba(245, 166, 35, 0.26)'
+            : isLightTheme ? 'rgba(42, 130, 170, 0.18)' : 'rgba(91, 155, 240, 0.22)'
+          ctx.strokeStyle = isCapSel
+            ? accent
+            : isOv
+              ? isLightTheme ? 'rgba(180, 106, 12, 0.85)' : 'rgba(245, 166, 35, 0.8)'
+              : isLightTheme ? 'rgba(42, 130, 170, 0.72)' : 'rgba(91, 155, 240, 0.72)'
+          ctx.lineWidth = isCapSel ? 1.6 : 1
           ctx.beginPath()
           ctx.roundRect(cx, RULER_H + 4, cw, CAPTION_ROW_H - 8, 4)
           ctx.fill()
           ctx.stroke()
           ctx.clip()
-          ctx.fillStyle = isLightTheme ? '#5c3b09' : '#f5e9d4'
+          ctx.fillStyle = isLightTheme ? '#242428' : '#f5e9d4'
           ctx.font = '500 10.5px "Segoe UI", sans-serif'
-          ctx.fillText(cue.text || '…', cx + 5, RULER_H + 18)
+          ctx.fillText(blk.text || '…', cx + 5, RULER_H + 18)
           ctx.restore()
         }
       }
@@ -748,82 +815,105 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           ctx.stroke()
         }
 
-        // Bowtie double-triangle hatched transition badge + micro-label
-        if (c.transitionIn && c.transitionIn.duration > 0) {
-          const tw = Math.max(18, Math.min(cw * 0.5, c.transitionIn.duration * 0.5 * pps))
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
-          ctx.beginPath()
-          ctx.moveTo(x, y)
-          ctx.lineTo(x + tw * 0.5, y + ch * 0.5)
-          ctx.lineTo(x, y + ch)
-          ctx.closePath()
-          ctx.fill()
-          ctx.beginPath()
-          ctx.moveTo(x + tw, y)
-          ctx.lineTo(x + tw * 0.5, y + ch * 0.5)
-          ctx.lineTo(x + tw, y + ch)
-          ctx.closePath()
-          ctx.fill()
-
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)'
+        // Inline clickable GainPill badge for audio clips
+        if (c.kind === 'audio' && cw >= 58) {
+          const pillW = 42
+          const pillH = 14
+          const px = x + cw - pillW - 5
+          const py = y + 3
+          const modified = Math.abs(c.gainDB) > 0.05
+          ctx.fillStyle = modified ? 'rgba(245, 197, 66, 0.24)' : 'rgba(0, 0, 0, 0.45)'
+          ctx.strokeStyle = modified ? 'rgba(245, 197, 66, 0.75)' : 'rgba(255, 255, 255, 0.24)'
           ctx.lineWidth = 1
           ctx.beginPath()
-          for (let hx = -ch; hx < tw + ch; hx += 6) {
-            ctx.moveTo(x + hx, y + ch)
-            ctx.lineTo(x + hx + ch, y)
-          }
+          ctx.roundRect(px, py, pillW, pillH, 3)
+          ctx.fill()
           ctx.stroke()
-
-          // Draggable transition edge line
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)'
-          ctx.lineWidth = 1.4
-          ctx.beginPath()
-          ctx.moveTo(x + tw, y)
-          ctx.lineTo(x + tw, y + ch)
-          ctx.stroke()
-
-          const trTag = c.transitionIn.kind === 'dipToBlack' ? 'DIP' : c.transitionIn.kind === 'wipe' ? 'WIPE' : 'DIS'
-          if (tw >= 22) {
-            ctx.fillStyle = 'rgba(0,0,0,0.68)'
-            ctx.fillRect(x + 2, y + ch - 14, 24, 11)
-            ctx.fillStyle = '#ffffff'
-            ctx.font = '600 8.5px "Cascadia Mono", Consolas, monospace'
-            ctx.fillText(trTag, x + 4, y + ch - 6)
-          }
+          ctx.fillStyle = modified ? '#fde68a' : '#e5e7eb'
+          ctx.font = '600 8.5px "Cascadia Mono", Consolas, monospace'
+          const dbText = `${c.gainDB > 0 ? '+' : ''}${c.gainDB.toFixed(1)}dB`
+          ctx.fillText(dbText, px + 3, py + 10)
         }
 
-        // Fade-in / fade-out visual curve shading
+        // Curved Fade-in / Fade-out visual shading (respects linear / easeIn / easeOut / smooth)
         if (c.fadeIn > 0.02) {
           const fw = Math.min(cw, c.fadeIn * pps)
+          const steps = 12
           ctx.fillStyle = 'rgba(0,0,0,0.48)'
           ctx.beginPath()
           ctx.moveTo(x, y)
           ctx.lineTo(x + fw, y)
-          ctx.lineTo(x, y + ch)
+          for (let s = steps; s >= 0; s--) {
+            const u = s / steps
+            const amp = evalFadeCurve(u, c.fadeInCurve)
+            ctx.lineTo(x + u * fw, y + (1 - amp) * ch)
+          }
           ctx.closePath()
           ctx.fill()
-          ctx.strokeStyle = 'rgba(255,255,255,0.45)'
-          ctx.lineWidth = 1
+          ctx.strokeStyle = 'rgba(255,255,255,0.52)'
+          ctx.lineWidth = 1.1
           ctx.beginPath()
-          ctx.moveTo(x, y + ch)
-          ctx.lineTo(x + fw, y)
+          for (let s = 0; s <= steps; s++) {
+            const u = s / steps
+            const amp = evalFadeCurve(u, c.fadeInCurve)
+            const px = x + u * fw
+            const py = y + (1 - amp) * ch
+            if (s === 0) ctx.moveTo(px, py)
+            else ctx.lineTo(px, py)
+          }
           ctx.stroke()
         }
         if (c.fadeOut > 0.02) {
           const fw = Math.min(cw, c.fadeOut * pps)
+          const steps = 12
           ctx.fillStyle = 'rgba(0,0,0,0.48)'
           ctx.beginPath()
           ctx.moveTo(x + cw, y)
           ctx.lineTo(x + cw - fw, y)
-          ctx.lineTo(x + cw, y + ch)
+          for (let s = 0; s <= steps; s++) {
+            const u = s / steps
+            const amp = evalFadeCurve(1 - u, c.fadeOutCurve)
+            ctx.lineTo(x + cw - fw + u * fw, y + (1 - amp) * ch)
+          }
           ctx.closePath()
           ctx.fill()
-          ctx.strokeStyle = 'rgba(255,255,255,0.45)'
-          ctx.lineWidth = 1
+          ctx.strokeStyle = 'rgba(255,255,255,0.52)'
+          ctx.lineWidth = 1.1
           ctx.beginPath()
-          ctx.moveTo(x + cw - fw, y)
-          ctx.lineTo(x + cw, y + ch)
+          for (let s = 0; s <= steps; s++) {
+            const u = s / steps
+            const amp = evalFadeCurve(1 - u, c.fadeOutCurve)
+            const px = x + cw - fw + u * fw
+            const py = y + (1 - amp) * ch
+            if (s === 0) ctx.moveTo(px, py)
+            else ctx.lineTo(px, py)
+          }
           ctx.stroke()
+        }
+
+        // Color-graded indicator mini color-wheel badge on visual clips
+        if ((c.kind === 'video' || c.kind === 'image' || c.kind === 'solid') && cw >= 32 && hasCustomColorGrade(c.grade)) {
+          const wx = x + cw - 12
+          const wy = y + 11
+          const wr = 5
+          ctx.save()
+          ctx.fillStyle = 'rgba(0,0,0,0.68)'
+          ctx.beginPath()
+          ctx.arc(wx, wy, wr + 2, 0, Math.PI * 2)
+          ctx.fill()
+          const wheelArcs: Array<[number, number, string]> = [
+            [0, (Math.PI * 2) / 3, '#ff595e'],
+            [(Math.PI * 2) / 3, (Math.PI * 4) / 3, '#38d37b'],
+            [(Math.PI * 4) / 3, Math.PI * 2, '#5b9bf0']
+          ]
+          for (const [a0, a1, col] of wheelArcs) {
+            ctx.strokeStyle = col
+            ctx.lineWidth = 2.2
+            ctx.beginPath()
+            ctx.arc(wx, wy, wr - 0.8, a0, a1)
+            ctx.stroke()
+          }
+          ctx.restore()
         }
 
         ctx.fillStyle = '#F2F2F0'
@@ -874,6 +964,93 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.stroke()
           }
         }
+      }
+
+      // Centered cross-seam Transition bowties (drawn unclipped across cut boundary)
+      for (const c of project.clips) {
+        if (!c.transitionIn || c.transitionIn.duration <= 0) continue
+        const rowIdx = trackIndexById.get(c.trackID)
+        if (rowIdx === undefined) continue
+        const seamX = timeToX(c.start)
+        const cw = Math.max(8, c.duration * pps)
+        const y = tracksTop + rowIdx * rowHeight + 5
+        const ch = rowHeight - 10
+        const prevNeighbor = project.clips.find(
+          (o) => o.id !== c.id && o.trackID === c.trackID && Math.abs(o.start + o.duration - c.start) <= 0.12
+        )
+        const halfW = Math.max(12, Math.min(cw * 0.45, c.transitionIn.duration * 0.5 * pps))
+        const leftSpan = prevNeighbor ? Math.min(halfW, prevNeighbor.duration * pps * 0.45) : 0
+        const bx = seamX - leftSpan
+        const bw = leftSpan + halfW
+        if (bx + bw < -4 || bx > w + 4) continue
+
+        ctx.save()
+        ctx.beginPath()
+        ctx.roundRect(bx, y, bw, ch, 4)
+        ctx.clip()
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.20)'
+        ctx.fillRect(bx, y, bw, ch)
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.24)'
+        ctx.beginPath()
+        ctx.moveTo(bx, y)
+        ctx.lineTo(seamX, y + ch * 0.5)
+        ctx.lineTo(bx, y + ch)
+        ctx.closePath()
+        ctx.fill()
+        ctx.beginPath()
+        ctx.moveTo(bx + bw, y)
+        ctx.lineTo(seamX, y + ch * 0.5)
+        ctx.lineTo(bx + bw, y + ch)
+        ctx.closePath()
+        ctx.fill()
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        for (let hx = -ch; hx < bw + ch; hx += 6) {
+          ctx.moveTo(bx + hx, y + ch)
+          ctx.lineTo(bx + hx + ch, y)
+        }
+        ctx.stroke()
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)'
+        ctx.lineWidth = 1.4
+        ctx.beginPath()
+        ctx.moveTo(bx + bw - 0.5, y)
+        ctx.lineTo(bx + bw - 0.5, y + ch)
+        ctx.stroke()
+        const trTag = c.transitionIn.kind === 'dipToBlack' ? 'DIP' : c.transitionIn.kind === 'wipe' ? 'WIPE' : 'DIS'
+        if (bw >= 22) {
+          const pillW = Math.min(28, bw - 2)
+          ctx.fillStyle = 'rgba(0,0,0,0.72)'
+          ctx.fillRect(seamX - pillW * 0.5, y + ch - 14, pillW, 11)
+          ctx.fillStyle = '#ffffff'
+          ctx.font = '600 8.5px "Cascadia Mono", Consolas, monospace'
+          ctx.fillText(trTag, seamX - pillW * 0.5 + 3, y + ch - 6)
+        }
+        ctx.restore()
+      }
+
+      // Empty timeline onboarding hint when no clips exist yet
+      if (project.clips.length === 0) {
+        const hintY = tracksTop + Math.min(orderedTracks.length * rowHeight * 0.5, 96)
+        const hintText =
+          language === 'zh-CN'
+            ? '拖入媒体文件或文件夹至此，点击上方 + 标题 / + 色块，或按 Ctrl+K 启动 Magic AI'
+            : 'Drop media or folders here, click + Title / + Solid, or press Ctrl+K for Magic AI'
+        ctx.save()
+        ctx.font = '500 12px "Segoe UI", sans-serif'
+        const twHint = ctx.measureText(hintText).width + 32
+        const hx = Math.max(16, (w - twHint) * 0.5)
+        ctx.fillStyle = 'rgba(255,255,255,0.035)'
+        ctx.strokeStyle = stroke
+        ctx.setLineDash([4, 4])
+        ctx.beginPath()
+        ctx.roundRect(hx, hintY - 16, twHint, 32, 8)
+        ctx.fill()
+        ctx.stroke()
+        ctx.setLineDash([])
+        ctx.fillStyle = textDim
+        ctx.fillText(hintText, hx + 16, hintY + 4)
+        ctx.restore()
       }
 
       // In / Out range mask + draggable endpoint handles on ruler
@@ -934,7 +1111,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     const obs = new ResizeObserver(drawStatic)
     if (wrapRef.current) obs.observe(wrapRef.current)
     return () => obs.disconnect()
-  }, [project, waveforms, selectedClipId, selectedClipIds, hoverClipId, stripMode, themeKey, pps, rowHeight, scrollX, imgVersion, showCaptionRow])
+  }, [project, waveforms, selectedClipId, selectedClipIds, selectedCaptionIds, transcriptsByPath, hoverClipId, stripMode, themeKey, pps, rowHeight, scrollX, imgVersion, showCaptionRow, language])
 
   // Demand-driven dynamic overlay + drag edge autoscroll
   useEffect(() => {
@@ -1034,27 +1211,84 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             }
           }
 
-          // Media bin / external file drag-over drop ghost preview
+          // C1 Caption row marquee selection rectangle
+          if (drag && drag.kind === 'caption-marquee' && drag.active && showCaptionRow) {
+            const x0 = Math.min(drag.startX, drag.curX)
+            const mw = Math.abs(drag.curX - drag.startX)
+            ctx.fillStyle = 'rgba(91, 155, 240, 0.22)'
+            ctx.fillRect(x0, RULER_H + 2, mw, CAPTION_ROW_H - 4)
+            ctx.strokeStyle = '#5b9bf0'
+            ctx.lineWidth = 1.2
+            ctx.strokeRect(x0 + 0.5, RULER_H + 2.5, mw, CAPTION_ROW_H - 5)
+          }
+
+          // Trim collision red blocker edges (trimBlockers)
+          if (trimBlockersRef.current.length > 0) {
+            ctx.save()
+            ctx.strokeStyle = '#ff3b30'
+            ctx.lineWidth = 2.6
+            ctx.shadowColor = 'rgba(255, 59, 48, 0.85)'
+            ctx.shadowBlur = 8
+            for (const b of trimBlockersRef.current) {
+              const bx = Math.round(b.x) + 0.5
+              ctx.beginPath()
+              ctx.moveTo(bx, b.y0)
+              ctx.lineTo(bx, b.y1)
+              ctx.stroke()
+            }
+            ctx.restore()
+          }
+
+          // Media bin / external file drag-over drop ghost preview (including top/bottom New Track drop zones)
           const ghost = dropGhostRef.current
           if (ghost) {
             const gx = timeToX(ghost.start)
             const gw = Math.max(18, ghost.duration * pps)
-            const gy = tracksTop + ghost.trackRow * rowHeight + 5
-            const gh = rowHeight - 10
-            ctx.save()
-            ctx.fillStyle = 'rgba(255, 74, 28, 0.2)'
-            ctx.strokeStyle = accent
-            ctx.lineWidth = 1.5
-            ctx.setLineDash([4, 3])
-            ctx.beginPath()
-            ctx.roundRect(gx, gy, gw, gh, 6)
-            ctx.fill()
-            ctx.stroke()
-            ctx.setLineDash([])
-            ctx.fillStyle = '#ffffff'
-            ctx.font = '600 10px "Cascadia Mono", Consolas, monospace'
-            ctx.fillText(`+ ${ghost.assetName} @ ${ghost.start.toFixed(2)}s`, gx + 6, gy + 16)
-            ctx.restore()
+            if (ghost.newTrackKind) {
+              const zoneY =
+                ghost.newTrackKind === 'video'
+                  ? tracksTop + 2
+                  : tracksTop + orderedTracks.length * rowHeight - 20
+              ctx.save()
+              ctx.fillStyle = 'rgba(91, 155, 240, 0.22)'
+              ctx.strokeStyle = '#5b9bf0'
+              ctx.lineWidth = 1.5
+              ctx.setLineDash([5, 3])
+              ctx.beginPath()
+              ctx.roundRect(6, zoneY, Math.max(120, w - 12), 20, 5)
+              ctx.fill()
+              ctx.stroke()
+              ctx.setLineDash([])
+              ctx.fillStyle = '#ffffff'
+              ctx.font = '600 10.5px "Segoe UI", sans-serif'
+              const ntLabel =
+                ghost.newTrackKind === 'video'
+                  ? language === 'zh-CN'
+                    ? `+ 松手新建视频轨并放置 ${ghost.assetName} @ ${ghost.start.toFixed(2)}s`
+                    : `+ Drop to create new Video Track for ${ghost.assetName} @ ${ghost.start.toFixed(2)}s`
+                  : language === 'zh-CN'
+                    ? `+ 松手新建音频轨并放置 ${ghost.assetName} @ ${ghost.start.toFixed(2)}s`
+                    : `+ Drop to create new Audio Track for ${ghost.assetName} @ ${ghost.start.toFixed(2)}s`
+              ctx.fillText(ntLabel, 14, zoneY + 13)
+              ctx.restore()
+            } else {
+              const gy = tracksTop + ghost.trackRow * rowHeight + 5
+              const gh = rowHeight - 10
+              ctx.save()
+              ctx.fillStyle = 'rgba(255, 74, 28, 0.2)'
+              ctx.strokeStyle = accent
+              ctx.lineWidth = 1.5
+              ctx.setLineDash([4, 3])
+              ctx.beginPath()
+              ctx.roundRect(gx, gy, gw, gh, 6)
+              ctx.fill()
+              ctx.stroke()
+              ctx.setLineDash([])
+              ctx.fillStyle = '#ffffff'
+              ctx.font = '600 10px "Cascadia Mono", Consolas, monospace'
+              ctx.fillText(`+ ${ghost.assetName} @ ${ghost.start.toFixed(2)}s`, gx + 6, gy + 16)
+              ctx.restore()
+            }
           }
 
           // Floating pill for Fade / Gain / Transition drag
@@ -1258,23 +1492,80 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             }
           }
 
-          // Playhead flag + 1.25px line
+          // Sticky Ruler overlay when parent .timeline-body scrolls vertically (keeps ruler pinned to top of viewport)
+          const stY = scrollTopRef.current
+          if (stY > 0.5) {
+            const pal = themePaletteRef.current ?? readThemePalette()
+            ctx.save()
+            ctx.fillStyle = pal.bg
+            ctx.fillRect(0, stY, w, RULER_H)
+            ctx.strokeStyle = pal.stroke
+            ctx.lineWidth = 1
+            ctx.beginPath()
+            ctx.moveTo(0, stY + RULER_H - 0.5)
+            ctx.lineTo(w, stY + RULER_H - 0.5)
+            ctx.stroke()
+
+            const stepSec = pps >= 140 ? 0.5 : pps >= 45 ? 1 : pps >= 20 ? 2 : 5
+            const firstTick = Math.floor(xToTime(0) / stepSec) * stepSec
+            const endTime = xToTime(w) + stepSec
+            ctx.fillStyle = pal.textFaint
+            ctx.font = '10px "Cascadia Mono", Consolas, monospace'
+            for (let s = firstTick; s <= endTime; s += stepSec) {
+              const tx = Math.round(timeToX(s)) + 0.5
+              if (tx < -20 || tx > w + 20) continue
+              ctx.strokeStyle = pal.stroke
+              ctx.beginPath()
+              ctx.moveTo(tx, stY + RULER_H - 6)
+              ctx.lineTo(tx, stY + RULER_H)
+              ctx.stroke()
+              const mins = Math.floor(Math.max(0, s) / 60)
+              const secs = Math.max(0, s) % 60
+              const label = mins > 0 ? `${mins}:${secs.toFixed(stepSec < 1 ? 1 : 0).padStart(stepSec < 1 ? 4 : 2, '0')}` : `${secs.toFixed(stepSec < 1 ? 1 : 0)}s`
+              ctx.fillText(label, tx + 3, stY + 13)
+            }
+
+            if (project.inPoint !== undefined || project.outPoint !== undefined) {
+              const r0 = Math.max(0, timeToX(project.inPoint ?? 0))
+              const r1 = Math.min(w, timeToX(project.outPoint ?? projectDuration(project)))
+              if (r1 > r0) {
+                ctx.fillStyle = accent
+                ctx.fillRect(r0, stY, r1 - r0, 3)
+              }
+            }
+            for (const m of project.markers ?? []) {
+              const mx = Math.round(timeToX(m.time)) + 0.5
+              if (mx < -20 || mx > w + 20) continue
+              ctx.fillStyle = TINT_COLORS[m.tint] || '#F2B33D'
+              ctx.beginPath()
+              ctx.moveTo(mx - 4.5, stY + 4)
+              ctx.lineTo(mx + 4.5, stY + 4)
+              ctx.lineTo(mx + 4.5, stY + 13)
+              ctx.lineTo(mx, stY + 17)
+              ctx.lineTo(mx - 4.5, stY + 13)
+              ctx.closePath()
+              ctx.fill()
+            }
+            ctx.restore()
+          }
+
+          // Playhead flag + 1.25px line (pinned onto sticky ruler Y)
           const px = Math.round(timeToX(playheadRef.current)) + 0.5
           if (px >= -12 && px <= w + 12) {
             ctx.fillStyle = accent
             ctx.beginPath()
-            ctx.moveTo(px - 6, 4)
-            ctx.lineTo(px + 6, 4)
-            ctx.lineTo(px + 6, 14)
-            ctx.lineTo(px, 21)
-            ctx.lineTo(px - 6, 14)
+            ctx.moveTo(px - 6, stY + 4)
+            ctx.lineTo(px + 6, stY + 4)
+            ctx.lineTo(px + 6, stY + 14)
+            ctx.lineTo(px, stY + 21)
+            ctx.lineTo(px - 6, stY + 14)
             ctx.closePath()
             ctx.fill()
 
             ctx.strokeStyle = accent
             ctx.lineWidth = 1.25
             ctx.beginPath()
-            ctx.moveTo(px, 21)
+            ctx.moveTo(px, stY + 21)
             ctx.lineTo(px, h)
             ctx.stroke()
           }
@@ -1301,13 +1592,16 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     if (e.button !== 0) return
     if (markerPopover) setMarkerPopover(null)
     if (captionPopover) setCaptionPopover(null)
+    if (captionMenu) setCaptionMenu(null)
+    if (gainPopover) setGainPopover(null)
     const rect = wrapRef.current?.getBoundingClientRect()
     if (!rect) return
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
     pointerLocalXRef.current = x
 
-    if (y <= RULER_H) {
+    const stickyRulerHit = y >= scrollTopRef.current && y <= scrollTopRef.current + RULER_H
+    if (y <= RULER_H || stickyRulerHit) {
       // 1. Check In / Out ruler endpoint handles
       if (project.inPoint !== undefined && Math.abs(x - timeToX(project.inPoint)) <= 8) {
         dragRef.current = { kind: 'in-point' }
@@ -1331,13 +1625,24 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
 
-    // Check C1 Captions lane
+    // Check C1 Captions lane (block select + horizontal marquee selection)
     if (showCaptionRow && y < tracksTop) {
-      const cue = hitTestCaptionCue(x, y)
-      if (cue) {
-        onSeek(cue.time, false)
+      const blk = hitTestCaptionBlock(x, y)
+      if (blk) {
+        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+          setSelectedCaptionIds((prev) => {
+            const next = new Set(prev)
+            if (next.has(blk.id)) next.delete(blk.id)
+            else next.add(blk.id)
+            return next
+          })
+        } else {
+          setSelectedCaptionIds(new Set([blk.id]))
+        }
+        onSeek(blk.start, false)
       } else {
-        onSeek(snapTime(xToTime(x)), false)
+        setSelectedCaptionIds(new Set())
+        dragRef.current = { kind: 'caption-marquee', startX: x, curX: x, active: false }
       }
       return
     }
@@ -1411,6 +1716,18 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         origDuration: hit.clip.duration,
         curDur: hit.clip.transitionIn?.duration ?? 0.5
       }
+      return
+    }
+
+    if (hit.edge === 'gain-pill') {
+      onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+      const rowIdx = trackIndexById.get(hit.clip.trackID) ?? 0
+      setGainPopover({
+        clipId: hit.clip.id,
+        draftDb: hit.clip.gainDB.toFixed(1),
+        x: Math.max(12, Math.min(rect.width - 170, x - 60)),
+        y: tracksTop + rowIdx * rowHeight + 4
+      })
       return
     }
 
@@ -1526,23 +1843,24 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
 
-    // Double-click C1 caption cue -> open inline caption editor
+    // Double-click C1 caption block -> open inline editor (writes override or word-level captionFixes)
     if (showCaptionRow && y >= RULER_H && y < tracksTop) {
-      const cue = hitTestCaptionCue(x, y)
-      if (cue) {
+      const blk = hitTestCaptionBlock(x, y)
+      if (blk) {
         setCaptionPopover({
-          origTime: cue.time,
-          draftTime: cue.time.toFixed(2),
-          draftText: cue.text,
-          x: Math.max(12, Math.min(rect.width - 240, x))
+          block: blk,
+          draftTime: blk.start.toFixed(2),
+          draftText: blk.text,
+          x: Math.max(12, Math.min(rect.width - 250, x))
         })
       }
       return
     }
 
-    // Double-click audio clip gain line -> reset gainDB to 0 dB
+    // Double-click audio clip gain line or GainPill -> reset gainDB to 0 dB
     const hit = hitTestClip(x, y)
-    if (hit && hit.edge === 'gain') {
+    if (hit && (hit.edge === 'gain' || hit.edge === 'gain-pill')) {
+      setGainPopover(null)
       onSetClipGainLive?.(hit.clip.id, 0)
       onCommitEdit()
     }
@@ -1559,27 +1877,28 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
 
     const d = dragRef.current
     if (!d) {
-      // Skimming live preview when enabled and idle
-      if (skimOn && !isPlaying && y > RULER_H && onSkimPreview) {
+      const inStickyRuler = y <= RULER_H || (y >= scrollTopRef.current && y <= scrollTopRef.current + RULER_H)
+      // Skimming live preview (with optional real-time Audio Scrubbing when Shift+S is on); exclude sticky ruler band!
+      if (skimOn && !isPlaying && !inStickyRuler && onSkimPreview) {
         const now = performance.now()
         if (now - lastSkimTsRef.current >= 55) {
           lastSkimTsRef.current = now
-          onSkimPreview(xToTime(x))
+          onSkimPreview(xToTime(x), audioScrubOn)
         }
       }
 
       if (tool === 'blade') {
-        setCursorStyle('crosshair')
+        setCursorStyle(BLADE_CURSOR)
         snapTime(xToTime(x))
         if (hoverClipId !== null) setHoverClipId(null)
-      } else if (y <= RULER_H) {
+      } else if (inStickyRuler) {
         const nearInOut =
           (project.inPoint !== undefined && Math.abs(x - timeToX(project.inPoint)) <= 8) ||
           (project.outPoint !== undefined && Math.abs(x - timeToX(project.outPoint)) <= 8)
         const nearMarker = (project.markers ?? []).some((m) => Math.abs(x - timeToX(m.time)) <= 9)
         setCursorStyle(nearInOut ? 'ew-resize' : nearMarker ? 'grab' : 'pointer')
       } else if (showCaptionRow && y < tracksTop) {
-        setCursorStyle(hitTestCaptionCue(x, y) ? 'pointer' : 'default')
+        setCursorStyle(hitTestCaptionBlock(x, y) ? 'pointer' : 'default')
       } else {
         snapLineXRef.current = null
         const hit = hitTestClip(x, y)
@@ -1587,6 +1906,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         if (nextHover !== hoverClipId) setHoverClipId(nextHover)
         if (!hit) {
           setCursorStyle('default')
+        } else if (hit.edge === 'gain-pill') {
+          setCursorStyle('pointer')
         } else if (hit.edge === 'gain') {
           setCursorStyle('ns-resize')
         } else if (
@@ -1600,6 +1921,22 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         } else {
           setCursorStyle('grab')
         }
+      }
+      return
+    }
+
+    if (d.kind === 'caption-marquee') {
+      d.curX = x
+      if (!d.active && Math.abs(x - d.startX) > 4) d.active = true
+      if (d.active) {
+        const mx0 = Math.min(d.startX, d.curX)
+        const mx1 = Math.max(d.startX, d.curX)
+        const next = new Set<string>()
+        for (const blk of dynamicCaptionBlocks) {
+          const { cx, cw } = computeCaptionBlockBox(blk)
+          if (cx + cw >= mx0 && cx <= mx1) next.add(blk.id)
+        }
+        setSelectedCaptionIds(next)
       }
       return
     }
@@ -1761,7 +2098,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         return { clipId: g.clipId, start: nextStart, duration: nextDur, sourceStart: nextSource }
       })
       if (onTrimClips) {
-        onTrimClips(edits)
+        onTrimClips(edits, stickyOn ? d.trackID : undefined, 'left')
       } else {
         const primaryEdit = edits.find((ed) => ed.clipId === d.clipId) ?? edits[0]
         if (primaryEdit) onMoveOrTrimClip(primaryEdit.clipId, primaryEdit.start, primaryEdit.duration, primaryEdit.sourceStart, '')
@@ -1788,10 +2125,33 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         minAllowedDelta = Math.max(minAllowedDelta, minDur - g.origDuration)
       }
       const rawEnd = Math.max(d.origStart + d.origDuration + minAllowedDelta, d.origStart + d.origDuration + dt)
-      const snappedEnd = Math.max(
+      let snappedEnd = Math.max(
         d.origStart + d.origDuration + minAllowedDelta,
         snapTime(rawEnd, groupExclude)
       )
+      // Detect trim-right collision against adjacent next clip on the same track (when not sticky) and draw red blocker
+      const blockers: Array<{ x: number; y0: number; y1: number }> = []
+      if (!stickyOn) {
+        let nextNeighborStart = Infinity
+        for (const c of project.clips) {
+          if (groupExclude.has(c.id) || c.trackID !== d.trackID) continue
+          if (c.start >= d.origStart + d.origDuration - 0.02 && c.start < nextNeighborStart) {
+            nextNeighborStart = c.start
+          }
+        }
+        if (Number.isFinite(nextNeighborStart) && snappedEnd > nextNeighborStart) {
+          snappedEnd = Math.max(d.origStart + minDur, nextNeighborStart)
+          const rIdx = trackIndexById.get(d.trackID)
+          if (rIdx !== undefined) {
+            blockers.push({
+              x: timeToX(nextNeighborStart),
+              y0: tracksTop + rIdx * rowHeight + 2,
+              y1: tracksTop + (rIdx + 1) * rowHeight - 2
+            })
+          }
+        }
+      }
+      trimBlockersRef.current = blockers
       const delta = snappedEnd - (d.origStart + d.origDuration)
       const nextDur = Math.max(minDur, d.origDuration + delta)
 
@@ -1802,7 +2162,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         sourceStart: -1
       }))
       if (onTrimClips) {
-        onTrimClips(edits, stickyOn ? d.trackID : undefined)
+        onTrimClips(edits, stickyOn ? d.trackID : undefined, 'right')
       } else {
         const stickyDelta = stickyOn ? nextDur - d.origDuration : undefined
         onMoveOrTrimClip(d.clipId, d.origStart, nextDur, -1, '', stickyDelta)
@@ -1837,8 +2197,13 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     if (d) {
       if (d.kind === 'trim-left' || d.kind === 'trim-right') {
         onTrimSourcePreview?.(null, 0, '')
+        trimBlockersRef.current = []
       }
-      if (d.kind === 'marker') {
+      if (d.kind === 'caption-marquee') {
+        if (!d.active) {
+          onSeek(snapTime(xToTime(d.startX)), false)
+        }
+      } else if (d.kind === 'marker') {
         if (d.moved) {
           onCommitEdit()
         } else {
@@ -1875,6 +2240,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     dragRef.current = null
     pointerLocalXRef.current = null
     snapLineXRef.current = null
+    trimBlockersRef.current = []
     requestDynamicFrameRef.current()
   }
 
@@ -1901,6 +2267,18 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     if (!rect) return
     const x = e.clientX - rect.left
     const y = e.clientY - rect.top
+    if (showCaptionRow && y >= RULER_H && y < tracksTop) {
+      const blk = hitTestCaptionBlock(x, y)
+      if (blk) {
+        setSelectedCaptionIds(new Set([blk.id]))
+        setCaptionMenu({
+          block: blk,
+          x: Math.max(12, Math.min(rect.width - 180, x)),
+          y: tracksTop + 2
+        })
+      }
+      return
+    }
     if (y <= tracksTop) return
     const hit = hitTestClip(x, y, true)
     if (hit) {
@@ -1917,8 +2295,19 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     }
   }
 
-  const resolveDropTrack = (y: number, assetKind: MediaAsset['kind']): { row: number; trackId: string } | null => {
+  const resolveDropTrack = (
+    y: number,
+    assetKind: MediaAsset['kind']
+  ): { row: number; trackId: string; newTrackKind?: 'video' | 'audio' } | null => {
     const needKind = assetKind === 'audio' ? 'audio' : 'video'
+    // Top / bottom drop zones create a brand-new video or audio track automatically
+    if (needKind === 'video' && y >= tracksTop && y <= tracksTop + 14) {
+      return { row: 0, trackId: '__new_video__', newTrackKind: 'video' }
+    }
+    const bottomEdge = tracksTop + orderedTracks.length * rowHeight
+    if (needKind === 'audio' && y >= bottomEdge - 14) {
+      return { row: Math.max(0, orderedTracks.length - 1), trackId: '__new_audio__', newTrackKind: 'audio' }
+    }
     const rawRow = Math.floor((y - tracksTop) / rowHeight)
     if (rawRow >= 0 && rawRow < orderedTracks.length) {
       const cand = orderedTracks[rawRow]
@@ -1935,9 +2324,10 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     const hasAssetType =
       e.dataTransfer.types.includes('application/x-openeditroom-asset') ||
       e.dataTransfer.types.includes('application/x-openeditroom-assets')
+    const hasGenerator = e.dataTransfer.types.includes('application/x-openeditroom-generator')
     const hasExternalFiles = e.dataTransfer.types.includes('Files')
     const dragAsset = draggingAssetRef.current
-    if (!hasAssetType && !dragAsset && !hasExternalFiles) return
+    if (!hasAssetType && !hasGenerator && !dragAsset && !hasExternalFiles) return
     e.preventDefault()
     e.stopPropagation()
     e.dataTransfer.dropEffect = 'copy'
@@ -1954,18 +2344,22 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
     const totalBatchDur =
-      batch.length > 1
-        ? batch.reduce((s, a) => s + Math.max(0.5, a.duration || (a.kind === 'image' ? 4 : 5)), 0)
-        : Math.max(0.5, dragAsset?.duration || (kind === 'image' ? 4 : 5))
+      hasGenerator
+        ? 3.0
+        : batch.length > 1
+          ? batch.reduce((s, a) => s + Math.max(0.5, a.duration || (a.kind === 'image' ? 4 : 5)), 0)
+          : Math.max(0.5, dragAsset?.duration || (kind === 'image' ? 4 : 5))
     dropGhostRef.current = {
-      assetName:
-        batch.length > 1
+      assetName: hasGenerator
+        ? 'Title / Solid'
+        : batch.length > 1
           ? `${batch.length} items`
-          : dragAsset?.name ?? (hasExternalFiles ? 'External Media' : 'Media'),
+          : dragAsset?.name ?? (hasExternalFiles ? 'External Media / LUT' : 'Media'),
       start: snapped,
       duration: totalBatchDur,
       trackRow: resolved.row,
-      trackId: resolved.trackId
+      trackId: resolved.trackId,
+      newTrackKind: resolved.newTrackKind
     }
     requestDynamicFrameRef.current()
   }
@@ -1985,6 +2379,18 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       const startSec = snapTime(xToTime(x))
       const resolved = resolveDropTrack(y, kind)
       return { startSec, trackId: resolved?.trackId }
+    }
+
+    const genKind = e.dataTransfer.getData('application/x-openeditroom-generator')
+    if (genKind === 'text' || genKind === 'solid') {
+      e.preventDefault()
+      e.stopPropagation()
+      const pos = computePos('video')
+      dropGhostRef.current = null
+      snapLineXRef.current = null
+      requestDynamicFrameRef.current()
+      onDropGeneratorAt?.(genKind, pos.startSec, pos.trackId)
+      return
     }
 
     const multiRaw = e.dataTransfer.getData('application/x-openeditroom-assets')
@@ -2026,7 +2432,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
 
-    // External OS files dropped directly onto timeline
+    // External OS files / folders / .cube LUTs dropped directly onto timeline
     const files = Array.from(e.dataTransfer.files ?? [])
     if (files.length > 0) {
       e.preventDefault()
@@ -2040,6 +2446,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       const roomFile = paths.find((p) => /\.(room|cutplay)$/i.test(p))
       if (roomFile) {
         onOpenExternalRoomFile?.(roomFile)
+        return
+      }
+      const cubeFile = paths.find((p) => /\.cube$/i.test(p))
+      if (cubeFile && onDropCubeOnClip) {
+        const hit = rect ? hitTestClip(e.clientX - rect.left, e.clientY - rect.top) : null
+        onDropCubeOnClip(hit?.clip.id ?? selectedClipId, cubeFile)
         return
       }
       if (paths.length > 0 && onDropExternalFilesAt) {
@@ -2170,7 +2582,147 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         </div>
       )}
 
-      {/* C1 Caption cue double-click inline editor popover */}
+      {/* Inline GainPill direct numeric dB popover */}
+      {gainPopover && (
+        <div
+          className="tl-inline-popover"
+          style={{ left: gainPopover.x, top: gainPopover.y, width: 162 }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="tl-inline-popover-head">
+            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600 }}>
+              {language === 'zh-CN' ? '片段增益 (dB)' : 'Clip Gain (dB)'}
+            </span>
+            <button type="button" className="tool-btn" style={{ height: 18, padding: '0 5px' }} onClick={() => setGainPopover(null)}>
+              ✕
+            </button>
+          </div>
+          <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+            <input
+              type="number"
+              autoFocus
+              step={0.5}
+              min={-60}
+              max={12}
+              className="inspector-input mono"
+              style={{ flex: 1, minWidth: 0 }}
+              value={gainPopover.draftDb}
+              onChange={(e) => setGainPopover({ ...gainPopover, draftDb: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setGainPopover(null)
+                } else if (e.key === 'Enter') {
+                  const val = Number(gainPopover.draftDb)
+                  if (Number.isFinite(val)) {
+                    onSetClipGainLive?.(gainPopover.clipId, Math.max(-60, Math.min(12, val)))
+                    onCommitEdit()
+                  }
+                  setGainPopover(null)
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="tool-btn mono"
+              style={{ height: 22, fontSize: 10, padding: '0 6px' }}
+              onClick={() => {
+                onSetClipGainLive?.(gainPopover.clipId, 0)
+                onCommitEdit()
+                setGainPopover(null)
+              }}
+            >
+              0dB
+            </button>
+            <button
+              type="button"
+              className="tool-btn active"
+              style={{ height: 22, fontSize: 10, padding: '0 7px' }}
+              onClick={() => {
+                const val = Number(gainPopover.draftDb)
+                if (Number.isFinite(val)) {
+                  onSetClipGainLive?.(gainPopover.clipId, Math.max(-60, Math.min(12, val)))
+                  onCommitEdit()
+                }
+                setGainPopover(null)
+              }}
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* C1 Caption block right-click context menu */}
+      {captionMenu && (
+        <div
+          className="tl-inline-popover"
+          style={{ left: captionMenu.x, top: captionMenu.y, width: 172, padding: 4, gap: 2 }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="insp-sec-menu-item"
+            onClick={() => {
+              const blk = captionMenu.block
+              setCaptionMenu(null)
+              setCaptionPopover({
+                block: blk,
+                draftTime: blk.start.toFixed(2),
+                draftText: blk.text,
+                x: captionMenu.x
+              })
+            }}
+          >
+            {language === 'zh-CN' ? '编辑词块 / 纠错词' : 'Edit Caption Block'}
+          </button>
+          <button
+            type="button"
+            className="insp-sec-menu-item"
+            onClick={() => {
+              void window.openEditroom?.copyText?.(captionMenu.block.text)
+              setCaptionMenu(null)
+            }}
+          >
+            {language === 'zh-CN' ? '复制字幕文字' : 'Copy Caption Text'}
+          </button>
+          <button
+            type="button"
+            className="insp-sec-menu-item"
+            onClick={() => {
+              onSeek(captionMenu.block.start, false)
+              setCaptionMenu(null)
+            }}
+          >
+            {language === 'zh-CN' ? '跳转播放头至此' : 'Jump Playhead Here'}
+          </button>
+          {captionMenu.block.source === 'override' && captionMenu.block.origTime !== undefined && (
+            <button
+              type="button"
+              className="insp-sec-menu-item"
+              style={{ color: '#ff6b5b' }}
+              onClick={() => {
+                const t = captionMenu.block.origTime!
+                onMutateProject?.((prev) =>
+                  prev.captions
+                    ? {
+                        ...prev,
+                        captions: {
+                          ...prev.captions,
+                          overrides: (prev.captions.overrides ?? []).filter((o) => Math.abs(o.time - t) >= 1e-4)
+                        }
+                      }
+                    : prev
+                )
+                setCaptionMenu(null)
+              }}
+            >
+              {wb.capDeleteCue}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* C1 Caption cue/block double-click inline editor popover (supports manual overrides & word-level assetCaptionFixes) */}
       {captionPopover && (
         <div
           className="tl-inline-popover"
@@ -2178,7 +2730,13 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           onMouseDown={(e) => e.stopPropagation()}
         >
           <div className="tl-inline-popover-head">
-            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600 }}>{wb.capEditTitle}</span>
+            <span className="mono" style={{ fontSize: 10.5, fontWeight: 600 }}>
+              {captionPopover.block.source === 'transcript'
+                ? language === 'zh-CN'
+                  ? '词流纠错 (captionFixes)'
+                  : 'Word Fix (captionFixes)'
+                : wb.capEditTitle}
+            </span>
             <button type="button" className="tool-btn" style={{ height: 18, padding: '0 5px' }} onClick={() => setCaptionPopover(null)}>
               ✕
             </button>
@@ -2188,6 +2746,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
               type="number"
               step={0.05}
               min={0}
+              disabled={captionPopover.block.source === 'transcript'}
               className="inspector-input mono"
               style={{ width: 72 }}
               value={captionPopover.draftTime}
@@ -2205,61 +2764,88 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
                 if (e.key === 'Escape') {
                   setCaptionPopover(null)
                 } else if (e.key === 'Enter') {
-                  const nextT = Math.max(0, Number(captionPopover.draftTime) || captionPopover.origTime)
-                  onMutateProject?.((prev) => {
-                    if (!prev.captions) return prev
-                    const nextOverrides = (prev.captions.overrides ?? [])
-                      .map((o) =>
-                        Math.abs(o.time - captionPopover.origTime) < 1e-4
-                          ? { time: nextT, text: captionPopover.draftText.trim() || o.text }
-                          : o
-                      )
-                      .sort((a, b) => a.time - b.time)
-                    return { ...prev, captions: { ...prev.captions, overrides: nextOverrides } }
-                  })
+                  const trimmed = captionPopover.draftText.trim()
+                  if (captionPopover.block.source === 'transcript') {
+                    const rawKey = (captionPopover.block.rawWords || captionPopover.block.text).trim()
+                    if (rawKey && trimmed) {
+                      onMutateProject?.((prev) => ({
+                        ...prev,
+                        captionFixes: { ...(prev.captionFixes ?? {}), [rawKey]: trimmed }
+                      }))
+                    }
+                  } else {
+                    const origT = captionPopover.block.origTime ?? captionPopover.block.start
+                    const nextT = Math.max(0, Number(captionPopover.draftTime) || origT)
+                    onMutateProject?.((prev) => {
+                      if (!prev.captions) return prev
+                      const nextOverrides = (prev.captions.overrides ?? [])
+                        .map((o) =>
+                          Math.abs(o.time - origT) < 1e-4 ? { time: nextT, text: trimmed || o.text } : o
+                        )
+                        .sort((a, b) => a.time - b.time)
+                      return { ...prev, captions: { ...prev.captions, overrides: nextOverrides } }
+                    })
+                  }
                   setCaptionPopover(null)
                 }
               }}
             />
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4 }}>
-            <button
-              type="button"
-              className="tool-btn danger-hover"
-              style={{ height: 21, fontSize: 10, padding: '0 8px' }}
-              onClick={() => {
-                onMutateProject?.((prev) => {
-                  if (!prev.captions) return prev
-                  return {
-                    ...prev,
-                    captions: {
-                      ...prev.captions,
-                      overrides: (prev.captions.overrides ?? []).filter((o) => Math.abs(o.time - captionPopover.origTime) >= 1e-4)
+            {captionPopover.block.source === 'override' ? (
+              <button
+                type="button"
+                className="tool-btn danger-hover"
+                style={{ height: 21, fontSize: 10, padding: '0 8px' }}
+                onClick={() => {
+                  const origT = captionPopover.block.origTime ?? captionPopover.block.start
+                  onMutateProject?.((prev) => {
+                    if (!prev.captions) return prev
+                    return {
+                      ...prev,
+                      captions: {
+                        ...prev.captions,
+                        overrides: (prev.captions.overrides ?? []).filter((o) => Math.abs(o.time - origT) >= 1e-4)
+                      }
                     }
-                  }
-                })
-                setCaptionPopover(null)
-              }}
-            >
-              {wb.capDeleteCue}
-            </button>
+                  })
+                  setCaptionPopover(null)
+                }}
+              >
+                {wb.capDeleteCue}
+              </button>
+            ) : (
+              <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>
+                {captionPopover.block.start.toFixed(2)}s–{captionPopover.block.end.toFixed(2)}s
+              </span>
+            )}
             <button
               type="button"
               className="tool-btn active"
               style={{ height: 21, fontSize: 10, padding: '0 10px' }}
               onClick={() => {
-                const nextT = Math.max(0, Number(captionPopover.draftTime) || captionPopover.origTime)
-                onMutateProject?.((prev) => {
-                  if (!prev.captions) return prev
-                  const nextOverrides = (prev.captions.overrides ?? [])
-                    .map((o) =>
-                      Math.abs(o.time - captionPopover.origTime) < 1e-4
-                        ? { time: nextT, text: captionPopover.draftText.trim() || o.text }
-                        : o
-                    )
-                    .sort((a, b) => a.time - b.time)
-                  return { ...prev, captions: { ...prev.captions, overrides: nextOverrides } }
-                })
+                const trimmed = captionPopover.draftText.trim()
+                if (captionPopover.block.source === 'transcript') {
+                  const rawKey = (captionPopover.block.rawWords || captionPopover.block.text).trim()
+                  if (rawKey && trimmed) {
+                    onMutateProject?.((prev) => ({
+                      ...prev,
+                      captionFixes: { ...(prev.captionFixes ?? {}), [rawKey]: trimmed }
+                    }))
+                  }
+                } else {
+                  const origT = captionPopover.block.origTime ?? captionPopover.block.start
+                  const nextT = Math.max(0, Number(captionPopover.draftTime) || origT)
+                  onMutateProject?.((prev) => {
+                    if (!prev.captions) return prev
+                    const nextOverrides = (prev.captions.overrides ?? [])
+                      .map((o) =>
+                        Math.abs(o.time - origT) < 1e-4 ? { time: nextT, text: trimmed || o.text } : o
+                      )
+                      .sort((a, b) => a.time - b.time)
+                    return { ...prev, captions: { ...prev.captions, overrides: nextOverrides } }
+                  })
+                }
                 setCaptionPopover(null)
               }}
             >

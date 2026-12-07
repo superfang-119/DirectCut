@@ -1,0 +1,128 @@
+name: Release OpenEditroom
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish artifacts to GitHub Releases'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify-icons-and-unit:
+    name: Verify Icons & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify cross-platform brand icon assets
+        run: node scripts/make-icon.mjs --check
+
+      - name: Run desktop unit tests & TypeScript typecheck
+        run: |
+          pnpm --filter @openeditroom/desktop test:unit
+          pnpm --filter @openeditroom/desktop typecheck
+
+  build-release:
+    name: Build & Package (${{ matrix.os }})
+    needs: verify-icons-and-unit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            builder_args: '--win nsis portable --x64'
+          - os: macos-latest
+            platform: mac
+            builder_args: '--mac dmg zip --arm64 --x64'
+          - os: ubuntu-latest
+            platform: linux
+            builder_args: '--linux AppImage deb --x64'
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify icon assets
+        run: node scripts/make-icon.mjs --check
+
+      - name: Build desktop Electron bundle
+        run: pnpm --filter @openeditroom/desktop build
+
+      - name: Package & Publish Installer (${{ matrix.platform }})
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Windows Authenticode code signing (optional secret hook)
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          # macOS Developer ID signing & Apple notarization (optional secret hook)
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # Note: native/build-addon/Release/openeditroom_core.node + FFmpeg/wgpu shared libs
+          # should be produced by a native C++20 build step or cached artifact prior to full release packaging.
+          if [[ ! -f "native/build-addon/Release/openeditroom_core.node" ]]; then
+            echo "::warning::Native addon binary not found in native/build-addon/Release; ensure native build artifacts are staged before publishing."
+          fi
+          PUBLISH_MODE="never"
+          if [[ "${{ github.event_name }}" == "push" || "${{ inputs.publish }}" == "true" ]]; then
+            PUBLISH_MODE="always"
+          fi
+          npx --yes electron-builder \
+            --config apps/desktop/electron-builder.yml \
+            --projectDir apps/desktop \
+            ${{ matrix.builder_args }} \
+            --publish "$PUBLISH_MODE"
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openeditroom-${{ matrix.platform }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.zip
+            dist/*.AppImage
+            dist/*.deb
+            dist/latest*.yml
+            dist/*.blockmap
+          if-no-files-found: warn

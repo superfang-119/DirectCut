@@ -1,47 +1,193 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
+import type { AgentClientStatus, McpServerStatus, UpdaterStatus } from '../../../preload/index.d'
 import { useDialogA11y } from '../hooks/useDialogA11y'
+import { setShortcutRecordingActive } from '../hooks/useEditorShortcuts'
 import {
   getTranslations,
   LANGUAGE_OPTIONS,
   type AppLanguage
 } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { getWaveBTranslations } from '../i18nWaveB'
+import {
+  eventToCombo,
+  formatComboDisplay,
+  getResolvedShortcuts,
+  getShortcutLabel,
+  rebindShortcut,
+  resetAllShortcuts,
+  resetOneShortcut,
+  SHORTCUT_DEFS,
+  subscribeShortcutChanges,
+  type ShortcutActionId,
+  type ShortcutGroupId
+} from '../utils/shortcuts'
 
 export type ThemePreference = 'dark' | 'grey' | 'amber' | 'light' | 'system'
+export type SettingsTabId = 'general' | 'shortcuts' | 'ai' | 'updates'
+export type TimeDisplayStyle = 'timecode' | 'seconds'
 
 interface SettingsModalProps {
   language: AppLanguage
   theme: ThemePreference
   resolvedTheme: 'dark' | 'grey' | 'amber' | 'light'
+  initialTab?: SettingsTabId
+  timeStyle?: TimeDisplayStyle
+  autoSaveEnabled?: boolean
+  hideMagic?: boolean
   swarmEnabled: boolean
   mcpPort: number
   mcpToolCount: number
   onChangeLanguage: (lang: AppLanguage) => void
   onChangeTheme: (theme: ThemePreference) => void
+  onChangeTimeStyle?: (style: TimeDisplayStyle) => void
+  onToggleAutoSave?: (next: boolean) => void
+  onToggleHideMagic?: (next: boolean) => void
   onToggleSwarm: (next: boolean) => void
   onOpenMcp: () => void
   onOpenShortcuts: () => void
+  onToast?: (msg: string, ms?: number) => void
   onClose: () => void
+}
+
+interface ThemeSwatch {
+  id: ThemePreference
+  bg: string
+  panel: string
+  stage: string
+  accent: string
+  clipA: string
+  clipB: string
+  split?: boolean
+}
+
+const THEME_SWATCHES: Record<ThemePreference, ThemeSwatch> = {
+  dark: {
+    id: 'dark',
+    bg: '#101012',
+    panel: '#18181b',
+    stage: '#070709',
+    accent: '#ff5b2e',
+    clipA: '#3e6288',
+    clipB: '#4a7c59'
+  },
+  grey: {
+    id: 'grey',
+    bg: '#232428',
+    panel: '#2d2f35',
+    stage: '#151619',
+    accent: '#ff6c3e',
+    clipA: '#547aa5',
+    clipB: '#5c8d6d'
+  },
+  amber: {
+    id: 'amber',
+    bg: '#18130d',
+    panel: '#241c13',
+    stage: '#0e0b07',
+    accent: '#f5a623',
+    clipA: '#8b6434',
+    clipB: '#6a7d4a'
+  },
+  light: {
+    id: 'light',
+    bg: '#ecebe7',
+    panel: '#f7f6f3',
+    stage: '#d9d7d0',
+    accent: '#e04a20',
+    clipA: '#5680b0',
+    clipB: '#4c8e67'
+  },
+  system: {
+    id: 'system',
+    bg: '#121215',
+    panel: '#1d1d22',
+    stage: '#09090b',
+    accent: '#ff5b2e',
+    clipA: '#4a75a4',
+    clipB: '#4f8c68',
+    split: true
+  }
+}
+
+const ThemePreviewThumb: React.FC<{ id: ThemePreference }> = ({ id }) => {
+  const sw = THEME_SWATCHES[id]
+  return (
+    <div
+      className={`theme-preview-thumb ${sw.split ? 'is-system' : ''}`}
+      style={{ background: sw.bg, borderColor: 'rgba(128,128,128,0.28)' }}
+      aria-hidden="true"
+    >
+      <div className="theme-prev-bar" style={{ background: sw.panel }}>
+        <span style={{ background: sw.accent }} />
+        <span style={{ background: 'rgba(128,128,128,0.45)' }} />
+        <span style={{ background: 'rgba(128,128,128,0.3)' }} />
+      </div>
+      <div className="theme-prev-body">
+        <div className="theme-prev-side" style={{ background: sw.panel }} />
+        <div className="theme-prev-stage" style={{ background: sw.stage }}>
+          <div className="theme-prev-frame" style={{ borderColor: sw.accent }} />
+        </div>
+        <div className="theme-prev-side" style={{ background: sw.panel }} />
+      </div>
+      <div className="theme-prev-tl" style={{ background: sw.panel }}>
+        <span style={{ width: '44%', background: sw.clipA }} />
+        <span style={{ width: '34%', background: sw.clipB }} />
+        <span style={{ width: '16%', background: sw.accent }} />
+      </div>
+      {sw.split && <div className="theme-prev-system-half" />}
+    </div>
+  )
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   language,
   theme,
   resolvedTheme,
+  initialTab = 'general',
+  timeStyle = 'timecode',
+  autoSaveEnabled = true,
+  hideMagic = false,
   swarmEnabled,
   mcpPort,
   mcpToolCount,
   onChangeLanguage,
   onChangeTheme,
+  onChangeTimeStyle,
+  onToggleAutoSave,
+  onToggleHideMagic,
   onToggleSwarm,
   onOpenMcp,
-  onOpenShortcuts,
+  onToast,
   onClose
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
+  const wb = getWaveBTranslations(language)
+  const zh = language === 'zh-CN'
+
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab)
   const [whisperBin, setWhisperBin] = useState('')
   const [whisperModel, setWhisperModel] = useState('')
+
+  // Shortcuts tab state
+  const [scQuery, setScQuery] = useState('')
+  const [bindings, setBindings] = useState<Record<ShortcutActionId, string>>(() => getResolvedShortcuts())
+  const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null)
+
+  // AI & Agents tab state
+  const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null)
+  const [agentClients, setAgentClients] = useState<AgentClientStatus[]>([])
+  const [cliPath, setCliPath] = useState('')
+  const [agentBusyId, setAgentBusyId] = useState<string | null>(null)
+
+  // Updates tab state
+  const [updater, setUpdater] = useState<UpdaterStatus | null>(null)
+  const [updaterBusy, setUpdaterBusy] = useState(false)
+
+  useEffect(() => {
+    setActiveTab(initialTab)
+  }, [initialTab])
 
   useEffect(() => {
     void window.openEditroom?.getAppPrefs?.().then((prefs) => {
@@ -51,7 +197,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     })
   }, [])
 
-  const dialogRef = useDialogA11y(true, onClose)
+  // Subscribe to shortcut overrides
+  useEffect(() => {
+    return subscribeShortcutChanges(() => {
+      setBindings(getResolvedShortcuts())
+    })
+  }, [])
+
+  // Capture shortcut recording inside Settings -> Shortcuts tab
+  useEffect(() => {
+    setShortcutRecordingActive(recordingId !== null)
+    if (!recordingId) return
+    const onCapture = (e: KeyboardEvent): void => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.key === 'Escape') {
+        setRecordingId(null)
+        return
+      }
+      const combo = eventToCombo(e)
+      if (!combo) return
+      const res = rebindShortcut(recordingId, combo)
+      setRecordingId(null)
+      if (res.conflictActionId) {
+        onToast?.(`${wb.scConflictReplaced}: ${getShortcutLabel(res.conflictActionId, language)}`, 2600)
+      }
+    }
+    window.addEventListener('keydown', onCapture, true)
+    return () => {
+      setShortcutRecordingActive(false)
+      window.removeEventListener('keydown', onCapture, true)
+    }
+  }, [recordingId, language, onToast, wb.scConflictReplaced])
+
+  // Load AI / MCP info when AI tab is opened
+  useEffect(() => {
+    if (activeTab !== 'ai') return
+    void window.openEditroom?.getMcpStatus?.().then((st) => st && setMcpStatus(st))
+    void window.openEditroom?.getAgentClients?.().then((list) => Array.isArray(list) && setAgentClients(list))
+    void window.openEditroom?.getCliPath?.().then((p) => typeof p === 'string' && setCliPath(p))
+  }, [activeTab])
+
+  // Load & subscribe updater status when Updates tab is opened
+  useEffect(() => {
+    if (activeTab !== 'updates') return
+    void window.openEditroom?.getUpdaterStatus?.().then((st) => st && setUpdater(st))
+    const off = window.openEditroom?.onUpdaterStatus?.((st) => setUpdater(st))
+    return () => off?.()
+  }, [activeTab])
+
+  const dialogRef = useDialogA11y(true, onClose, { busy: recordingId !== null })
 
   const themeItems: Array<{ id: ThemePreference; label: string }> = [
     { id: 'dark', label: tr.themeDark },
@@ -77,12 +272,160 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }
 
+  const groupMeta: Array<{ id: ShortcutGroupId; title: string }> = [
+    { id: 'playback', title: ex.scGroupPlayback },
+    { id: 'timeline', title: ex.scGroupTimeline },
+    { id: 'workspace', title: ex.scGroupWorkspace }
+  ]
+
+  const filteredShortcuts = useMemo(() => {
+    const q = scQuery.trim().toLowerCase()
+    return groupMeta.map((g) => ({
+      ...g,
+      items: SHORTCUT_DEFS.filter((def) => {
+        if (def.group !== g.id) return false
+        if (!q) return true
+        const label = getShortcutLabel(def.id, language).toLowerCase()
+        const keyStr = formatComboDisplay(bindings[def.id]).toLowerCase()
+        return label.includes(q) || keyStr.includes(q)
+      })
+    }))
+  }, [bindings, language, scQuery, ex.scGroupPlayback, ex.scGroupTimeline, ex.scGroupWorkspace])
+
+  const hasAnyCustomShortcut = SHORTCUT_DEFS.some((d) => bindings[d.id] !== d.defaultCombo)
+
+  const handleToggleMcp = async (): Promise<void> => {
+    const next = !(mcpStatus?.enabled ?? true)
+    const st = await window.openEditroom?.setMcpEnabled?.(next)
+    if (st) setMcpStatus(st)
+  }
+
+  const handleToggleAgent = async (client: AgentClientStatus): Promise<void> => {
+    setAgentBusyId(client.id)
+    try {
+      const res = client.connected
+        ? await window.openEditroom?.disconnectAgentClient?.(client.id)
+        : await window.openEditroom?.connectAgentClient?.(client.id)
+      if (res?.message) onToast?.(res.message, 2600)
+      const refreshed = await window.openEditroom?.getAgentClients?.()
+      if (Array.isArray(refreshed)) setAgentClients(refreshed)
+    } finally {
+      setAgentBusyId(null)
+    }
+  }
+
+  const httpEndpoint = mcpStatus?.endpoint || `http://127.0.0.1:${mcpPort}/mcp`
+  const ownAgentHttpJson = JSON.stringify(
+    {
+      mcpServers: {
+        openeditroom: {
+          type: 'http',
+          url: httpEndpoint
+        }
+      }
+    },
+    null,
+    2
+  )
+  const ownAgentStdioJson = JSON.stringify(
+    {
+      mcpServers: {
+        openeditroom: {
+          command: cliPath || 'openeditroom-cli',
+          args: ['mcp']
+        }
+      }
+    },
+    null,
+    2
+  )
+
+  const copySnippet = async (text: string, label: string): Promise<void> => {
+    const ok = await window.openEditroom?.copyText?.(text)
+    if (ok !== false) {
+      onToast?.(zh ? `已复制 ${label}` : `Copied ${label}`, 2000)
+    }
+  }
+
+  const handleCheckUpdates = async (): Promise<void> => {
+    setUpdaterBusy(true)
+    try {
+      const st = await window.openEditroom?.checkForUpdates?.()
+      if (st) setUpdater(st)
+    } finally {
+      setUpdaterBusy(false)
+    }
+  }
+
+  const handleDownloadUpdate = async (): Promise<void> => {
+    setUpdaterBusy(true)
+    try {
+      const st = await window.openEditroom?.downloadUpdate?.()
+      if (st) setUpdater(st)
+    } finally {
+      setUpdaterBusy(false)
+    }
+  }
+
+  const handleInstallUpdate = async (): Promise<void> => {
+    const res = await window.openEditroom?.installUpdate?.()
+    if (res && !res.ok && res.error) {
+      onToast?.(res.error, 3000)
+    }
+  }
+
+  const handleToggleAutoCheck = async (): Promise<void> => {
+    const next = !(updater?.autoCheck ?? true)
+    const st = await window.openEditroom?.setUpdaterAutoCheck?.(next)
+    if (st) setUpdater(st)
+  }
+
+  const tabs: Array<{ id: SettingsTabId; label: string }> = [
+    { id: 'general', label: zh ? '常规与外观' : 'General' },
+    { id: 'shortcuts', label: zh ? '快捷键' : 'Shortcuts' },
+    { id: 'ai', label: zh ? 'AI 与代理' : 'AI & Agents' },
+    { id: 'updates', label: zh ? '更新与关于' : 'Updates' }
+  ]
+
+  const updaterStateLabel = (st: UpdaterStatus | null): string => {
+    if (!st) return zh ? '尚未检查更新' : 'Not checked yet'
+    switch (st.state) {
+      case 'checking':
+        return zh ? '正在检查最新版本…' : 'Checking for updates…'
+      case 'available':
+        return zh ? `发现新版本 v${st.latestVersion}` : `Update available: v${st.latestVersion}`
+      case 'not-available':
+        return zh ? `当前已是最新版本 (v${st.currentVersion})` : `Up to date (v${st.currentVersion})`
+      case 'downloading':
+        return zh ? `正在下载更新 (${Math.round((st.progress ?? 0) * 100)}%)…` : `Downloading (${Math.round((st.progress ?? 0) * 100)}%)…`
+      case 'downloaded':
+        return zh ? `新版本 v${st.latestVersion || ''} 已下载就绪` : `v${st.latestVersion || ''} downloaded and ready to install`
+      case 'unsupported':
+        return st.testOrDevMode
+          ? zh
+            ? '开发 / 测试模式已安全跳过联网更新检查'
+            : 'Auto-update safely bypassed in dev/test mode'
+          : zh
+            ? '当前分发形态不支持内置自动更新'
+            : 'Auto-update unavailable in this build'
+      case 'error':
+        return st.error || (zh ? '检查更新失败' : 'Update check failed')
+      default:
+        return zh ? `当前版本 v${st.currentVersion}` : `Current version v${st.currentVersion}`
+    }
+  }
+
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onClick={() => {
+        if (!recordingId) onClose()
+      }}
+    >
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="modal-sheet settings-modal"
+        className="modal-sheet settings-modal settings-modal-tabbed"
         role="dialog"
         aria-modal="true"
         aria-label={tr.settingsTitle}
@@ -98,125 +441,467 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <div className="settings-section">
-          <div className="section-label">{tr.settingsLanguageSection}</div>
-          <div className="settings-hint">{tr.settingsLanguageHint}</div>
-          <div className="settings-lang-grid">
-            {LANGUAGE_OPTIONS.map((opt) => {
-              const active = opt.code === language
-              return (
-                <button
-                  key={opt.code}
-                  type="button"
-                  className={`settings-lang-card ${active ? 'active' : ''}`}
-                  onClick={() => onChangeLanguage(opt.code)}
-                >
-                  <div className="settings-lang-top">
-                    <span className="settings-lang-native">{opt.nativeLabel}</span>
-                    <span className="settings-lang-badge mono">{opt.shortBadge}</span>
+        <div className="settings-tabs" role="tablist">
+          {tabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              className={`settings-tab-btn ${activeTab === tab.id ? 'active' : ''}`}
+              onClick={() => {
+                setRecordingId(null)
+                setActiveTab(tab.id)
+              }}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="settings-tab-body">
+          {activeTab === 'general' && (
+            <>
+              <div className="settings-section">
+                <div className="section-label">{tr.settingsAppearanceSection}</div>
+                <div className="settings-hint">{tr.settingsAppearanceHint}</div>
+                <div className="theme-preview-grid">
+                  {themeItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`theme-preview-card ${theme === item.id ? 'active' : ''}`}
+                      onClick={() => onChangeTheme(item.id)}
+                    >
+                      <ThemePreviewThumb id={item.id} />
+                      <span className="theme-preview-label">{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="section-label">{tr.settingsLanguageSection}</div>
+                <div className="settings-hint">{tr.settingsLanguageHint}</div>
+                <div className="settings-lang-grid">
+                  {LANGUAGE_OPTIONS.map((opt) => {
+                    const active = opt.code === language
+                    return (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        className={`settings-lang-card ${active ? 'active' : ''}`}
+                        onClick={() => onChangeLanguage(opt.code)}
+                      >
+                        <div className="settings-lang-top">
+                          <span className="settings-lang-native">{opt.nativeLabel}</span>
+                          <span className="settings-lang-badge mono">{opt.shortBadge}</span>
+                        </div>
+                        <div className="settings-lang-en">{opt.englishName}</div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="section-label">{zh ? '剪辑室偏好' : 'Workspace Preferences'}</div>
+                <div className="settings-toggle-row">
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500 }}>{zh ? '时间码显示格式' : 'Timecode Display'}</div>
+                    <div className="settings-hint" style={{ marginTop: 2 }}>
+                      {zh ? '在监视器与时间轴读数中切换标准 SMPTE 时间码或简明秒数' : 'Switch monitor readout between SMPTE timecode and concise seconds'}
+                    </div>
                   </div>
-                  <div className="settings-lang-en">{opt.englishName}</div>
-                </button>
-              )
-            })}
-          </div>
-        </div>
+                  <div className="settings-seg-group">
+                    <button
+                      type="button"
+                      className={`pill-btn mono ${timeStyle === 'timecode' ? 'active' : ''}`}
+                      onClick={() => onChangeTimeStyle?.('timecode')}
+                    >
+                      00:00:00:00
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-btn mono ${timeStyle === 'seconds' ? 'active' : ''}`}
+                      onClick={() => onChangeTimeStyle?.('seconds')}
+                    >
+                      12.4s
+                    </button>
+                  </div>
+                </div>
 
-        <div className="settings-section">
-          <div className="section-label">{tr.settingsAppearanceSection}</div>
-          <div className="settings-hint">{tr.settingsAppearanceHint}</div>
-          <div className="settings-theme-row">
-            {themeItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`pill-btn ${theme === item.id ? 'active' : ''}`}
-                onClick={() => onChangeTheme(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-        </div>
+                <div className="settings-toggle-row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500 }}>{zh ? '自动保存工程' : 'Auto-save projects'}</div>
+                    <div className="settings-hint" style={{ marginTop: 2 }}>
+                      {zh ? '已保存的 .room 工程改动 2 秒后自动原子写入磁盘' : 'Atomically save .room edits 2 seconds after changes'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`pill-btn ${autoSaveEnabled ? 'active' : ''}`}
+                    onClick={() => onToggleAutoSave?.(!autoSaveEnabled)}
+                  >
+                    {autoSaveEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
 
-        <div className="settings-section">
-          <div className="section-label">{ex.settingsAsrSection}</div>
-          <div className="settings-hint">{ex.settingsAsrHint}</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ width: 130, fontSize: 11, color: 'var(--text-dim)', flexShrink: 0 }}>
-                {ex.settingsWhisperBin}
-              </span>
-              <input
-                type="text"
-                className="inspector-input mono"
-                style={{ flex: 1, minWidth: 0, fontSize: 11 }}
-                value={whisperBin}
-                placeholder={ex.autoDetectPlaceholder}
-                onChange={(e) => setWhisperBin(e.target.value)}
-                onBlur={() => saveWhisperPrefs(whisperBin, whisperModel)}
-              />
-              <button type="button" className="tool-btn" onClick={() => void handleBrowse('whisperBin')}>
-                {ex.browse}
-              </button>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ width: 130, fontSize: 11, color: 'var(--text-dim)', flexShrink: 0 }}>
-                {ex.settingsWhisperModel}
-              </span>
-              <input
-                type="text"
-                className="inspector-input mono"
-                style={{ flex: 1, minWidth: 0, fontSize: 11 }}
-                value={whisperModel}
-                placeholder="ggml-base.bin / ggml-large-v3-turbo.bin"
-                onChange={(e) => setWhisperModel(e.target.value)}
-                onBlur={() => saveWhisperPrefs(whisperBin, whisperModel)}
-              />
-              <button type="button" className="tool-btn" onClick={() => void handleBrowse('whisperModel')}>
-                {ex.browse}
-              </button>
-            </div>
-          </div>
-        </div>
+                <div className="settings-toggle-row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500 }}>{zh ? '隐藏顶栏 Magic AI 入口' : 'Hide Magic AI buttons'}</div>
+                    <div className="settings-hint" style={{ marginTop: 2 }}>
+                      {zh ? '隐藏顶部 Magic AI 与自动剪辑按钮，保持纯净手动剪辑台（Ctrl+K 仍可用）' : 'Hide Magic AI & Auto-Edit from titlebar for a minimal manual workspace'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`pill-btn ${hideMagic ? 'active' : ''}`}
+                    onClick={() => onToggleHideMagic?.(!hideMagic)}
+                  >
+                    {hideMagic ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              </div>
 
-        <div className="settings-section">
-          <div className="section-label">{tr.settingsAiSection}</div>
-          <div className="settings-toggle-row">
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 500 }}>{tr.settingsSwarmToggle}</div>
-              <div className="settings-hint" style={{ marginTop: 2 }}>{tr.settingsSwarmDesc}</div>
+              <div className="settings-section">
+                <div className="section-label">{ex.settingsAsrSection}</div>
+                <div className="settings-hint">{ex.settingsAsrHint}</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ width: 130, fontSize: 11, color: 'var(--text-dim)', flexShrink: 0 }}>
+                      {ex.settingsWhisperBin}
+                    </span>
+                    <input
+                      type="text"
+                      className="inspector-input mono"
+                      style={{ flex: 1, minWidth: 0, fontSize: 11 }}
+                      value={whisperBin}
+                      placeholder={ex.autoDetectPlaceholder}
+                      onChange={(e) => setWhisperBin(e.target.value)}
+                      onBlur={() => saveWhisperPrefs(whisperBin, whisperModel)}
+                    />
+                    <button type="button" className="tool-btn" onClick={() => void handleBrowse('whisperBin')}>
+                      {ex.browse}
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ width: 130, fontSize: 11, color: 'var(--text-dim)', flexShrink: 0 }}>
+                      {ex.settingsWhisperModel}
+                    </span>
+                    <input
+                      type="text"
+                      className="inspector-input mono"
+                      style={{ flex: 1, minWidth: 0, fontSize: 11 }}
+                      value={whisperModel}
+                      placeholder="ggml-base.bin / ggml-large-v3-turbo.bin"
+                      onChange={(e) => setWhisperModel(e.target.value)}
+                      onBlur={() => saveWhisperPrefs(whisperBin, whisperModel)}
+                    />
+                    <button type="button" className="tool-btn" onClick={() => void handleBrowse('whisperModel')}>
+                      {ex.browse}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeTab === 'shortcuts' && (
+            <div className="settings-section" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <input
+                  type="text"
+                  className="search-box"
+                  style={{ margin: 0, flex: 1, height: 28 }}
+                  placeholder={wb.scSearchPlaceholder}
+                  value={scQuery}
+                  onChange={(e) => setScQuery(e.target.value)}
+                />
+                {hasAnyCustomShortcut && (
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    style={{ height: 28 }}
+                    onClick={() => {
+                      setRecordingId(null)
+                      resetAllShortcuts()
+                    }}
+                  >
+                    {wb.scResetAll}
+                  </button>
+                )}
+              </div>
+              <div className="settings-hint">{ex.shortcutsSubtitle}</div>
+              <div className="shortcuts-grid settings-shortcuts-grid">
+                {filteredShortcuts.map((g) => (
+                  <div key={g.id} className="shortcuts-group">
+                    <div className="section-label" style={{ marginBottom: 6 }}>{g.title}</div>
+                    <div className="shortcuts-list">
+                      {g.items.map((def) => {
+                        const curCombo = bindings[def.id]
+                        const isCustom = curCombo !== def.defaultCombo
+                        const isRecording = recordingId === def.id
+                        return (
+                          <div key={def.id} className="shortcut-row">
+                            <span className="shortcut-desc">{getShortcutLabel(def.id, language)}</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                              <button
+                                type="button"
+                                className={`shortcut-kbd-btn mono ${isRecording ? 'recording' : ''} ${isCustom ? 'custom' : ''}`}
+                                onClick={() => setRecordingId(isRecording ? null : def.id)}
+                                title={wb.scRecordPrompt}
+                              >
+                                {isRecording ? wb.scRecordPrompt : formatComboDisplay(curCombo)}
+                              </button>
+                              {isCustom && !isRecording && (
+                                <button
+                                  type="button"
+                                  className="shortcut-reset-btn"
+                                  onClick={() => resetOneShortcut(def.id)}
+                                  title={wb.scResetOne}
+                                >
+                                  ↺
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
-            <button
-              type="button"
-              className={`pill-btn ${swarmEnabled ? 'active' : ''}`}
-              onClick={() => onToggleSwarm(!swarmEnabled)}
-            >
-              {swarmEnabled ? 'ON' : 'OFF'}
-            </button>
-          </div>
-          <div className="settings-links-row">
-            <button
-              type="button"
-              className="tool-btn"
-              onClick={() => {
-                onClose()
-                onOpenMcp()
-              }}
-            >
-              {tr.settingsOpenMcp} (MCP {mcpToolCount} · :{mcpPort})
-            </button>
-            <button
-              type="button"
-              className="tool-btn"
-              onClick={() => {
-                onClose()
-                onOpenShortcuts()
-              }}
-            >
-              {tr.settingsOpenShortcuts}
-            </button>
-          </div>
+          )}
+
+          {activeTab === 'ai' && (
+            <>
+              <div className="settings-section">
+                <div className="section-label">{tr.settingsAiSection}</div>
+                <div className="settings-toggle-row">
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500 }}>{tr.settingsSwarmToggle}</div>
+                    <div className="settings-hint" style={{ marginTop: 2 }}>{tr.settingsSwarmDesc}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`pill-btn ${swarmEnabled ? 'active' : ''}`}
+                    onClick={() => onToggleSwarm(!swarmEnabled)}
+                  >
+                    {swarmEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+
+                <div className="settings-toggle-row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500 }}>
+                      {zh ? '本地 MCP 服务器' : 'Local MCP Server'}
+                      <span className="mono" style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-dim)' }}>
+                        {mcpStatus?.toolCount ?? mcpToolCount} tools · :{mcpStatus?.port ?? mcpPort}
+                      </span>
+                    </div>
+                    <div className="settings-hint" style={{ marginTop: 2 }}>
+                      {mcpStatus?.running
+                        ? httpEndpoint
+                        : zh
+                          ? '已暂停，外部智能体将无法连接当前编辑室'
+                          : 'Paused — external AI agents cannot reach this editor'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`pill-btn ${mcpStatus?.enabled !== false ? 'active' : ''}`}
+                    onClick={() => void handleToggleMcp()}
+                  >
+                    {mcpStatus?.enabled !== false ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              </div>
+
+              {agentClients.length > 0 && (
+                <div className="settings-section">
+                  <div className="section-label">{zh ? '一键接入桌面代理' : 'One-Click Agent Integrations'}</div>
+                  <div className="settings-agent-list">
+                    {agentClients.map((client) => (
+                      <div key={client.id} className="settings-agent-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: 500 }}>
+                            {client.title}{' '}
+                            <span className="mono" style={{ fontSize: 10, color: 'var(--text-faint)' }}>
+                              [{client.transport.toUpperCase()}]
+                            </span>
+                          </div>
+                          <div className="settings-hint" style={{ marginTop: 1 }}>{client.note}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className={`pill-btn ${client.connected ? 'active' : ''}`}
+                          disabled={agentBusyId === client.id}
+                          onClick={() => void handleToggleAgent(client)}
+                        >
+                          {client.connected ? (zh ? '已连接' : 'Connected') : zh ? '连接' : 'Connect'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="settings-section own-agent-row">
+                <div className="section-label">{zh ? '接入自有 Agent / 自定义 MCP 客户端' : 'Bring Your Own Agent (Custom MCP)'}</div>
+                <div className="settings-hint">
+                  {zh
+                    ? '支持 Cursor、Windsurf、Antigravity 或任何兼容 MCP Streamable HTTP / stdio 的自研代理：'
+                    : 'Connect Cursor, Windsurf, Antigravity, or any MCP Streamable HTTP / stdio agent:'}
+                </div>
+                <div className="own-agent-endpoints mono">
+                  <div>
+                    <span className="own-agent-tag">HTTP</span>
+                    <span>{httpEndpoint}</span>
+                  </div>
+                  <div>
+                    <span className="own-agent-tag">STDIO</span>
+                    <span>{cliPath || 'openeditroom-cli'} mcp</span>
+                  </div>
+                </div>
+                <div className="settings-links-row" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    onClick={() => void copySnippet(ownAgentHttpJson, 'HTTP MCP JSON')}
+                  >
+                    {zh ? '复制 HTTP 配置' : 'Copy HTTP JSON'}
+                  </button>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    onClick={() => void copySnippet(ownAgentStdioJson, 'CLI stdio JSON')}
+                  >
+                    {zh ? '复制 CLI 配置' : 'Copy CLI JSON'}
+                  </button>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    onClick={() => {
+                      onClose()
+                      onOpenMcp()
+                    }}
+                  >
+                    {tr.settingsOpenMcp}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeTab === 'updates' && (
+            <>
+              <div className="settings-section">
+                <div className="section-label">{zh ? '版本与自动更新' : 'Software Updates'}</div>
+                <div className="settings-update-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
+                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.4.0'}</span>
+                      </div>
+                      <div className="settings-hint" style={{ marginTop: 3 }}>
+                        {updaterStateLabel(updater)}
+                      </div>
+                      {updater?.checkedAt && (
+                        <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', marginTop: 3 }}>
+                          {zh ? '上次检查：' : 'Last checked: '}
+                          {new Date(updater.checkedAt).toLocaleTimeString()}
+                        </div>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={updaterBusy || updater?.state === 'checking' || updater?.state === 'downloading'}
+                        onClick={() => void handleCheckUpdates()}
+                      >
+                        {updater?.state === 'checking'
+                          ? zh
+                            ? '检查中…'
+                            : 'Checking…'
+                          : zh
+                            ? '检查更新'
+                            : 'Check Now'}
+                      </button>
+                      {updater?.state === 'available' && (
+                        <button
+                          type="button"
+                          className="pill-btn prominent"
+                          disabled={updaterBusy}
+                          onClick={() => void handleDownloadUpdate()}
+                        >
+                          {zh ? '下载更新' : 'Download'}
+                        </button>
+                      )}
+                      {updater?.state === 'downloaded' && (
+                        <button
+                          type="button"
+                          className="pill-btn prominent"
+                          onClick={() => void handleInstallUpdate()}
+                        >
+                          {zh ? '重启并安装' : 'Install & Restart'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {updater?.state === 'downloading' && (
+                    <div className="export-progress-track" style={{ marginTop: 10 }}>
+                      <div
+                        className="export-progress-fill"
+                        style={{ width: `${Math.max(4, Math.min(100, Math.round((updater.progress ?? 0) * 100)))}%` }}
+                      />
+                    </div>
+                  )}
+
+                  {updater?.releaseNotes && (
+                    <pre className="settings-release-notes mono">{updater.releaseNotes}</pre>
+                  )}
+                </div>
+
+                <div className="settings-toggle-row" style={{ marginTop: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500 }}>{zh ? '启动时自动检查更新' : 'Automatically check for updates'}</div>
+                    <div className="settings-hint" style={{ marginTop: 2 }}>
+                      {zh ? '支持 latest.yml / appcast.xml / GitHub Releases 及 SHA-512 校验' : 'Verifies releases via latest.yml / appcast.xml with SHA-512 integrity check'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`pill-btn ${updater?.autoCheck !== false ? 'active' : ''}`}
+                    onClick={() => void handleToggleAutoCheck()}
+                  >
+                    {updater?.autoCheck !== false ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="section-label">{zh ? '开源许可与引擎致谢' : 'About & Open-Source Attribution'}</div>
+                <div className="settings-hint" style={{ lineHeight: 1.55 }}>
+                  {zh
+                    ? 'OpenEditroom 桌面核心基于 C++20、wgpu-native WGSL GPU 合成器、WASAPI 音频引擎与 FFmpeg 9.1（LGPL 2.1+ 动态链接许可）构建。'
+                    : 'Built with C++20, wgpu-native WGSL GPU compositor, native audio engine, and FFmpeg 9.1 dynamically linked under LGPL 2.1+.'}
+                </div>
+                <div className="settings-links-row" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    onClick={() => void window.openEditroom?.showAboutDialog?.()}
+                  >
+                    {zh ? '查看关于与 FFmpeg LGPL 致谢' : 'About OpenEditroom & FFmpeg LGPL'}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="settings-footer">

@@ -380,6 +380,7 @@ nlohmann::json clip_to_json(const Clip& c) {
             {"keepOutside", c.mask->keep_outside},
             {"shadow", c.mask->shadow}
         };
+        if (std::abs(c.mask->erode) > 1e-6) j["mask"]["erode"] = c.mask->erode;
     }
     if (c.hue_saturation.has_value()) {
         nlohmann::json shifts = nlohmann::json::object();
@@ -495,6 +496,7 @@ Clip clip_from_json(const nlohmann::json& j) {
         m.shadow = (mj.contains("shadow") && mj["shadow"].is_number()) ? mj["shadow"].get<double>() : 0.0;
         m.rotation = mj.value("rotation", 0.0);
         m.keep_outside = mj.contains("keepOutside") ? mj.value("keepOutside", false) : mj.value("keep_outside", false);
+        m.erode = (mj.contains("erode") && mj["erode"].is_number()) ? std::clamp(mj["erode"].get<double>(), 0.0, 100.0) : 0.0;
         c.mask = m;
     }
     if (j.contains("hueSaturation") && j["hueSaturation"].is_object()) {

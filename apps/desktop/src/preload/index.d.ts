@@ -33,6 +33,13 @@ export interface RenderedFrame {
   rgba: Uint8Array
 }
 
+export interface AudioTrackMeter {
+  peakL: number
+  peakR: number
+  peakDb: number
+  clipped: boolean
+}
+
 export interface AudioSnapshot {
   timelineSec: number
   playing: boolean
@@ -45,6 +52,53 @@ export interface AudioSnapshot {
   peakHoldDbL?: number
   peakHoldDbR?: number
   clipped: boolean
+  tracks?: Record<string, AudioTrackMeter>
+}
+
+export interface EnhanceProgressSnapshot {
+  active: boolean
+  progress: number
+  stage?: string
+  assetId?: string
+  items?: Record<string, { active?: boolean; progress: number; stage?: string }>
+}
+
+export type UpdaterState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'unsupported'
+  | 'error'
+
+export interface UpdaterStatus {
+  state: UpdaterState
+  currentVersion: string
+  latestVersion?: string
+  releaseNotes?: string
+  releaseUrl?: string
+  downloadUrl?: string
+  progress?: number
+  downloadedBytes?: number
+  totalBytes?: number
+  downloadedFile?: string
+  checkedAt?: number
+  error?: string
+  autoCheck: boolean
+  testOrDevMode: boolean
+}
+
+export interface ScannedMediaPaths {
+  files: string[]
+  folderGroups: Array<{ name: string; files: string[] }>
+}
+
+export interface TranscriptWordItem {
+  start: number
+  end: number
+  text: string
 }
 
 export interface ExportResult {
@@ -73,6 +127,7 @@ export interface ExportQueueJob {
   etaSec?: number
   encoder?: string
   loudnessLufs?: number
+  measuredLufs?: number
   truePeakDbtp?: number
   bytes?: number
   error?: string
@@ -438,6 +493,11 @@ export interface AppPrefs {
   theme?: string
   whisperBin?: string
   whisperModel?: string
+  timeStyle?: 'timecode' | 'seconds'
+  autoSave?: boolean
+  hideMagic?: boolean
+  recentFiles?: string[]
+  lastExportDir?: string
 }
 
 export interface RelinkMediaResponse {
@@ -521,6 +581,12 @@ export interface OpenEditroomBridge {
   renderAssetFrame?: (filePath: string, timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
   extractFilmstrip?: (filePath: string, timesSec: number[], maxEdge?: number) => Promise<Array<Uint8Array | null>>
   checkFilesExist?: (paths: string[]) => Promise<Record<string, boolean>>
+  fileExists?: (filePath: string) => Promise<boolean>
+  statFiles?: (paths: string[]) => Promise<Record<string, { exists: boolean; mtimeMs: number; size: number }>>
+  scanMediaPaths?: (paths: string[]) => Promise<ScannedMediaPaths>
+  pickExportDir?: (defaultDir?: string) => Promise<string | null>
+  getDefaultExportDir?: () => Promise<string>
+  readTranscripts?: (assetPaths: string[], projectFilePath?: string) => Promise<Record<string, TranscriptWordItem[]>>
   showMediaInFolder?: (filePath: string) => Promise<boolean>
   listSystemFonts?: () => Promise<string[]>
   extractWaveform: (filePath: string, peaksPerSec?: number, reversed?: boolean) => Promise<WaveformResult>
@@ -529,6 +595,8 @@ export interface OpenEditroomBridge {
   syncProject: (roomJson: string, title?: string, filePath?: string) => Promise<boolean>
   renderFrame: (timeSec: number, width: number, height: number) => Promise<RenderedFrame | null>
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
+  getAudioMeters?: () => Promise<AudioSnapshot>
+  getEnhanceProgress?: (assetId?: string) => Promise<EnhanceProgressSnapshot>
   openRoomDialog: () => Promise<{ filePath: string; content: string } | null>
   readRoomFile?: (filePath: string) => Promise<{ filePath: string; content: string } | null>
   consumePendingExternalFiles?: () => Promise<string[]>
@@ -556,6 +624,7 @@ export interface OpenEditroomBridge {
       upscaleFsr1?: boolean
       quality?: 'high' | 'web'
       noAudio?: boolean
+      outputPath?: string
     }
   ) => Promise<ExportResult>
   enqueueExport?: (
@@ -574,6 +643,7 @@ export interface OpenEditroomBridge {
       upscaleFsr1?: boolean
       quality?: 'high' | 'web'
       noAudio?: boolean
+      outputPath?: string
     }
   ) => Promise<{ ok: boolean; canceled?: boolean; jobId?: string; outputPath?: string; job?: ExportQueueJob; error?: string }>
   getExportQueue?: () => Promise<ExportQueueJob[]>
@@ -645,6 +715,14 @@ export interface OpenEditroomBridge {
   onOpenExternalFile?: (cb: (filePath: string) => void) => () => void
   onRequestSaveAllBeforeQuit?: (cb: () => void) => () => void
   onWindowFullscreenChanged?: (cb: (isFullscreen: boolean) => void) => () => void
+  onMenuAction?: (cb: (ev: { action: string; payload?: unknown }) => void) => () => void
+  getUpdaterStatus?: () => Promise<UpdaterStatus | null>
+  checkForUpdates?: () => Promise<UpdaterStatus | null>
+  downloadUpdate?: () => Promise<UpdaterStatus | null>
+  installUpdate?: () => Promise<{ ok: boolean; error?: string }>
+  setUpdaterAutoCheck?: (enabled: boolean) => Promise<UpdaterStatus | null>
+  showAboutDialog?: () => Promise<boolean>
+  onUpdaterStatus?: (cb: (status: UpdaterStatus) => void) => () => void
 
   getMagicConfig: () => Promise<MagicConfig>
   setMagicConfig: (patch: Partial<MagicConfig>) => Promise<MagicConfig>

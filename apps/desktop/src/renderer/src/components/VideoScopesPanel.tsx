@@ -79,7 +79,22 @@ interface VideoScopesPanelProps {
   scopeMode: ScopeMode
   levelsOn: boolean
   levelsBlack: number
+  levelsMidtones?: number
   levelsWhite: number
+  onDragLevels?: (patch: { black?: number; midtones?: number; white?: number }) => void
+  onCommitLevels?: () => void
+}
+
+function midtonesGammaToFrac(gamma: number): number {
+  const g = Math.max(0.1, Math.min(4.0, gamma || 1.0))
+  // Map gamma [0.1..4.0] smoothly to normalized position inside [black..white]: 1.0 -> 0.5
+  return Math.max(0.06, Math.min(0.94, Math.pow(0.5, g)))
+}
+
+function fracToMidtonesGamma(frac: number): number {
+  const f = Math.max(0.06, Math.min(0.94, frac))
+  const g = Math.log(f) / Math.log(0.5)
+  return Math.max(0.1, Math.min(4.0, Math.round(g * 50) / 50))
 }
 
 function drawScopeCanvas(
@@ -88,6 +103,7 @@ function drawScopeCanvas(
   scopeMode: ScopeMode,
   levelsOn: boolean,
   levelsBlack: number,
+  levelsMidtones: number,
   levelsWhite: number
 ): void {
   const dpr = window.devicePixelRatio || 1
@@ -136,10 +152,36 @@ function drawScopeCanvas(
       ctx.fillRect(i * bw, cssH - bh, Math.max(1, bw - 0.7), bh)
     }
     if (levelsOn) {
+      const bx = (levelsBlack / 255) * cssW
+      const wx = (levelsWhite / 255) * cssW
+      const mx = bx + (wx - bx) * midtonesGammaToFrac(levelsMidtones)
+      // Black point line + bottom handle triangle
       ctx.fillStyle = '#ff6b4a'
-      ctx.fillRect((levelsBlack / 255) * cssW, 0, 1.5, cssH)
+      ctx.fillRect(bx - 0.75, 0, 1.5, cssH)
+      ctx.beginPath()
+      ctx.moveTo(bx, cssH - 8)
+      ctx.lineTo(bx - 4.5, cssH)
+      ctx.lineTo(bx + 4.5, cssH)
+      ctx.closePath()
+      ctx.fill()
+      // Midtone gamma line + handle
+      ctx.fillStyle = '#f5c542'
+      ctx.fillRect(mx - 0.75, 0, 1.5, cssH)
+      ctx.beginPath()
+      ctx.moveTo(mx, cssH - 8)
+      ctx.lineTo(mx - 4, cssH)
+      ctx.lineTo(mx + 4, cssH)
+      ctx.closePath()
+      ctx.fill()
+      // White point line + handle
       ctx.fillStyle = '#ffffff'
-      ctx.fillRect((levelsWhite / 255) * cssW, 0, 1.5, cssH)
+      ctx.fillRect(wx - 0.75, 0, 1.5, cssH)
+      ctx.beginPath()
+      ctx.moveTo(wx, cssH - 8)
+      ctx.lineTo(wx - 4.5, cssH)
+      ctx.lineTo(wx + 4.5, cssH)
+      ctx.closePath()
+      ctx.fill()
     }
     return
   }
@@ -194,7 +236,10 @@ export const VideoScopesPanel: React.FC<VideoScopesPanelProps> = React.memo(({
   scopeMode,
   levelsOn,
   levelsBlack,
-  levelsWhite
+  levelsMidtones = 1.0,
+  levelsWhite,
+  onDragLevels,
+  onCommitLevels
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const yRef = useRef<HTMLSpanElement>(null)
@@ -203,14 +248,14 @@ export const VideoScopesPanel: React.FC<VideoScopesPanelProps> = React.memo(({
   const castRef = useRef<HTMLSpanElement>(null)
   const statsRowRef = useRef<HTMLDivElement>(null)
 
-  const propsRef = useRef({ scopeMode, levelsOn, levelsBlack, levelsWhite })
-  propsRef.current = { scopeMode, levelsOn, levelsBlack, levelsWhite }
+  const propsRef = useRef({ scopeMode, levelsOn, levelsBlack, levelsMidtones, levelsWhite, onDragLevels, onCommitLevels })
+  propsRef.current = { scopeMode, levelsOn, levelsBlack, levelsMidtones, levelsWhite, onDragLevels, onCommitLevels }
 
   const paintAll = (scopes: VideoScopesData | null): void => {
     const canvas = canvasRef.current
     const p = propsRef.current
     if (canvas) {
-      drawScopeCanvas(canvas, scopes, p.scopeMode, p.levelsOn, p.levelsBlack, p.levelsWhite)
+      drawScopeCanvas(canvas, scopes, p.scopeMode, p.levelsOn, p.levelsBlack, p.levelsMidtones, p.levelsWhite)
     }
     if (statsRowRef.current) {
       statsRowRef.current.style.display = scopes ? 'flex' : 'none'
@@ -236,11 +281,66 @@ export const VideoScopesPanel: React.FC<VideoScopesPanelProps> = React.memo(({
 
   useEffect(() => {
     paintAll(videoScopeBus.getLatest())
-  }, [scopeMode, levelsOn, levelsBlack, levelsWhite])
+  }, [scopeMode, levelsOn, levelsBlack, levelsMidtones, levelsWhite])
+
+  const handleScopePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const p = propsRef.current
+    if (p.scopeMode !== 'histogram' || !p.onDragLevels) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    if (rect.width < 16) return
+    const localX = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
+    const bx = (p.levelsBlack / 255) * rect.width
+    const wx = (p.levelsWhite / 255) * rect.width
+    const mx = bx + (wx - bx) * midtonesGammaToFrac(p.levelsMidtones)
+    const dists: Array<{ id: 'black' | 'midtones' | 'white'; d: number }> = [
+      { id: 'black' as const, d: Math.abs(localX - bx) },
+      { id: 'midtones' as const, d: Math.abs(localX - mx) },
+      { id: 'white' as const, d: Math.abs(localX - wx) }
+    ].sort((a, b) => a.d - b.d)
+    const handle = dists[0].id
+    e.preventDefault()
+
+    const applyAt = (clientX: number): void => {
+      const cur = propsRef.current
+      const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+      if (handle === 'black') {
+        const nextB = Math.max(0, Math.min(cur.levelsWhite - 5, Math.round(nx * 255)))
+        cur.onDragLevels?.({ black: nextB })
+      } else if (handle === 'white') {
+        const nextW = Math.max(cur.levelsBlack + 5, Math.min(255, Math.round(nx * 255)))
+        cur.onDragLevels?.({ white: nextW })
+      } else {
+        const lo = cur.levelsBlack / 255
+        const hi = Math.max(lo + 0.02, cur.levelsWhite / 255)
+        const frac = (nx - lo) / (hi - lo)
+        cur.onDragLevels?.({ midtones: fracToMidtonesGamma(frac) })
+      }
+    }
+    applyAt(e.clientX)
+    const onMove = (ev: PointerEvent): void => applyAt(ev.clientX)
+    const onUp = (): void => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      propsRef.current.onCommitLevels?.()
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
 
   return (
     <>
-      <div className="scope-canvas-box" title="Live GPU Video Scopes (Histogram / Luma Waveform / RGB Parade)">
+      <div
+        className="scope-canvas-box"
+        style={{ cursor: scopeMode === 'histogram' && onDragLevels ? 'ew-resize' : 'default' }}
+        onPointerDown={handleScopePointerDown}
+        title={
+          scopeMode === 'histogram' && onDragLevels
+            ? 'Drag Black / Midtone / White lines directly on Histogram'
+            : 'Live GPU Video Scopes (Histogram / Luma Waveform / RGB Parade)'
+        }
+      >
         <canvas ref={canvasRef} className="scope-canvas" />
       </div>
       <div ref={statsRowRef} className="scope-stats-bar mono" style={{ display: 'none' }}>

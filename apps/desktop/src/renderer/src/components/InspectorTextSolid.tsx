@@ -37,6 +37,8 @@ export function hexToRgba(hex: string, alpha = 1): RGBA {
 interface TextInspectorProps {
   clip: Clip
   language: AppLanguage
+  projectWidth?: number
+  projectHeight?: number
   onUpdateClipLive: (patch: Partial<Clip>) => void
   onCommit: () => void
 }
@@ -44,6 +46,8 @@ interface TextInspectorProps {
 export const TextInspectorSection: React.FC<TextInspectorProps> = ({
   clip,
   language,
+  projectWidth = 1920,
+  projectHeight = 1080,
   onUpdateClipLive,
   onCommit
 }) => {
@@ -155,7 +159,25 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           onChange={(e) => updateText({ x: Number(e.target.value) })}
           onMouseUp={onCommit}
         />
-        <span className="param-val mono">{Math.round(text.x * 100)}%</span>
+        <ParamValueInput
+          value={Math.round(text.x * projectWidth)}
+          min={0}
+          max={projectWidth}
+          step={1}
+          display={`${Math.round(text.x * projectWidth)}px`}
+          language={language}
+          parseDisplay={(raw) => {
+            const s = raw.trim().toLowerCase()
+            if (s.endsWith('%')) {
+              const pct = Number(s.slice(0, -1))
+              return Number.isFinite(pct) ? Math.round((pct / 100) * projectWidth) : null
+            }
+            const px = Number(s.replace(/px$/, ''))
+            return Number.isFinite(px) ? px : null
+          }}
+          onChange={(px) => updateText({ x: Math.max(0, Math.min(1, px / Math.max(1, projectWidth))) })}
+          onCommit={onCommit}
+        />
       </div>
 
       <div className="param-row">
@@ -169,7 +191,25 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           onChange={(e) => updateText({ y: Number(e.target.value) })}
           onMouseUp={onCommit}
         />
-        <span className="param-val mono">{Math.round(text.y * 100)}%</span>
+        <ParamValueInput
+          value={Math.round(text.y * projectHeight)}
+          min={0}
+          max={projectHeight}
+          step={1}
+          display={`${Math.round(text.y * projectHeight)}px`}
+          language={language}
+          parseDisplay={(raw) => {
+            const s = raw.trim().toLowerCase()
+            if (s.endsWith('%')) {
+              const pct = Number(s.slice(0, -1))
+              return Number.isFinite(pct) ? Math.round((pct / 100) * projectHeight) : null
+            }
+            const px = Number(s.replace(/px$/, ''))
+            return Number.isFinite(px) ? px : null
+          }}
+          onChange={(px) => updateText({ y: Math.max(0, Math.min(1, px / Math.max(1, projectHeight))) })}
+          onCommit={onCommit}
+        />
       </div>
 
       <div style={{ display: 'flex', gap: 4, marginTop: 4, marginBottom: 8 }}>

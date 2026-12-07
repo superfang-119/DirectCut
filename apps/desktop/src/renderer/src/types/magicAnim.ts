@@ -49,6 +49,11 @@ export interface MagicShowPlan extends Partial<Omit<PreloadMagicShowPlan, 'ops' 
   summary?: string
   detail?: string
   changed?: boolean
+  historyEntry?: {
+    prompt: string
+    mode: string
+    summary: string
+  }
 }
 
 export interface MagicStageEvent extends Omit<PreloadMagicStageEvent, 'worker' | 'color' | 'ghostClips' | 'showPlan' | 'note'> {

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -98,17 +100,51 @@ struct VoiceIsolationStems {
     std::vector<float> rest;
     /// True if an external neural denoiser (DeepFilterNet3 via OPENEDITROOM_DEEPFILTER_EXE) was invoked.
     bool used_external_neural = false;
+    /// True if stems were loaded directly from persistent `-voice.wav` / `-rest.wav` disk cache.
+    bool loaded_from_cache = false;
+    /// True if canceled via cancel_flag before completion.
+    bool cancelled = false;
 };
+
+struct VoiceEnhanceProgress {
+    std::string asset_id;
+    std::string stage = "idle"; // "idle" | "cached" | "denoise" | "align_pass1" | "vocal_polish" | "align_pass2" | "air_and_loudness" | "done" | "cancelled"
+    double progress = 0.0;      // 0..1
+    bool active = false;
+    bool done = false;
+    bool from_cache = false;
+    bool cancelled = false;
+};
+
+struct VoiceEnhanceOptions {
+    std::string cache_key; // optional deterministic key -> persists <key>-voice.wav & <key>-rest.wav
+    std::string asset_id;  // optional asset ID for UI progress polling
+    bool use_disk_cache = true;
+    std::atomic<bool>* cancel_flag = nullptr;
+    std::function<void(double progress, const std::string& stage)> on_progress;
+};
+
+/// Persistent cache directory for `-voice.wav` / `-rest.wav` voice isolation stems.
+std::string voice_enhance_cache_dir();
+
+/// Queries current/last voice enhancement progress (for a specific `asset_id` or the latest active job if empty).
+VoiceEnhanceProgress get_voice_enhance_progress(const std::string& asset_id = "");
 
 /// 7-stage cross-platform Voice Isolation & studio vocal polish pipeline modeled after Editroom `AudioEnhancer.swift`:
 /// 1) Voice isolation (external DeepFilterNet3 CLI hook if configured, else native STFT spectral subtraction + harmonic mask)
 /// 2) 2nd-difference cross-correlation phase/latency alignment
 /// 3) Exact residual extraction (`rest = original - isolated`) + 7-octave spectral profiling
 /// 4) Loudness matching of isolated voice to original level
-/// 5) 6-band studio vocal EQ (HPF 100Hz, +2.5dB@500Hz, +5.5dB@1.4kHz, +4dB@3.2kHz, +4dB@7kHz, adaptive de-harsh shelf@4kHz) + gentle vocal dynamics
+/// 5) 6-band studio vocal EQ + gentle vocal dynamics + 2nd post-EQ cross-correlation delay alignment
 /// 6) High-frequency air recovery (>10.5kHz) gated above pause hiss floor
 /// 7) Final loudness calibration & -1.0 dBTP true-peak limiting
 VoiceIsolationStems build_voice_isolation_stems(const std::vector<float>& original_48k_stereo);
+
+/// Full-featured variant with persistent `-voice.wav`/`-rest.wav` disk cache, atomic progress reporting, and cancellation.
+VoiceIsolationStems build_voice_isolation_stems_ex(
+    const std::vector<float>& original_48k_stereo,
+    const VoiceEnhanceOptions& options
+);
 
 /// Mixes `voice` and `rest` stems by `amount` (0 = original mix, 100 = fully isolated & polished voice).
 std::vector<float> mix_voice_isolation_stems(const VoiceIsolationStems& stems, double amount_0_100);

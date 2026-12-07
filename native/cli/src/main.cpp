@@ -21,6 +21,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "shell32.lib")
+#endif
 #endif
 
 #include "openeditroom/ai_engine.hpp"
@@ -1115,7 +1119,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.3.1\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.4.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1304,7 +1308,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
           ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 65 &&
-          ws_j.value("version", "") == "1.3.1");
+          ws_j.value("version", "") == "1.4.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1961,7 +1965,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.3.1" && ws_j.value("tool_count", 0) == 65 &&
+              ws_j.value("version", "") == "1.4.0" && ws_j.value("tool_count", 0) == 65 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -4844,7 +4848,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "1.3.1") version_131_ok = true;
+                if (wj.value("version", "") == "1.4.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -4862,8 +4866,558 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
-int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.1.0 Format & Color Chart Verification (--format-check) ===\n";
+void test_v140_deep_parity_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v140_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    // 1. PlaybackGate + BlockingWork + StallGuard
+    {
+        BlockingWork pool(2);
+        auto p1 = pool.acquire();
+        auto p2 = pool.acquire();
+        const bool cap_two = (pool.active_count() == 2);
+        auto p3 = pool.try_acquire_for(std::chrono::milliseconds(30));
+        const bool blocked_third = !p3.acquired();
+        p1.release();
+        auto p4 = pool.try_acquire_for(std::chrono::milliseconds(50));
+        const bool acquired_after_release = p4.acquired();
+        p2.release();
+        p4.release();
+
+        StallGuard sg(0.04);
+        const bool fresh_ok = !sg.is_stalled();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        const bool stalled_ok = sg.is_stalled();
+        sg.tick();
+        const bool reset_ok = !sg.is_stalled();
+
+        PlaybackGate::shared().begin_playback();
+        std::atomic<bool> gate_passed{false};
+        std::thread waiter([&]() {
+            PlaybackGate::shared().wait_until_idle();
+            gate_passed.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        const bool paused_while_playing = !gate_passed.load(std::memory_order_acquire);
+        PlaybackGate::shared().end_playback();
+        waiter.join();
+        const bool resumed_after_end = gate_passed.load(std::memory_order_acquire);
+
+        check("V140_P1.playback_gate_blocking_work_stall_guard",
+              cap_two && blocked_third && acquired_after_release && fresh_ok && stalled_ok && reset_ok &&
+              paused_while_playing && resumed_after_end,
+              "bw=" + std::string(cap_two && blocked_third && acquired_after_release ? "1" : "0") +
+              " sg=" + std::string(fresh_ok && stalled_ok && reset_ok ? "1" : "0") +
+              " gate=" + std::string(paused_while_playing && resumed_after_end ? "1" : "0"));
+    }
+
+    // 2. Streaming ScrubCache v2 + Shared Hot-Path + Disk LRU + Adaptive .strip + Dual-Channel .wave + Reverser Idle Evict
+    const std::string sample_mp4 = path_to_generic_utf8(tmp_dir / "v140_sample.mp4");
+    const bool mp4_ok = generate_synthetic_test_mp4(sample_mp4, 640, 360, 30.0, 2.0, 440.0);
+    {
+        const std::string scrub_p = ScrubCache::cache_path_for(sample_mp4);
+        const bool built = mp4_ok && ScrubCache::build(sample_mp4, scrub_p, 12.0f, 640);
+        std::shared_ptr<const VideoFrameRGBA> hot_frame;
+        const bool hot_hit = built && ScrubCache::try_decode_cached_shared(sample_mp4, 0.5, 640, hot_frame) &&
+                             hot_frame && hot_frame->width > 0 && hot_frame->height > 0;
+        ScrubCache::clear_shared_pool();
+
+        // Disk LRU eviction test in isolated temp cache folder
+        const fs::path lru_dir = tmp_dir / "lru_test";
+        fs::create_directories(lru_dir, ec);
+        for (int i = 0; i < 4; ++i) {
+            const fs::path f = lru_dir / ("c" + std::to_string(i) + ".scrub");
+            std::ofstream ofs(f, std::ios::binary);
+            std::string blob(4096, static_cast<char>('A' + i));
+            ofs.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+            ofs.close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const uint64_t evicted = ScrubCache::enforce_disk_lru(path_to_generic_utf8(lru_dir), 9000);
+        size_t remaining_files = 0;
+        for (const auto& ent : fs::directory_iterator(lru_dir, ec)) {
+            if (ent.is_regular_file(ec)) ++remaining_files;
+        }
+        const bool lru_ok = (evicted >= 4096 && remaining_files <= 2);
+
+        // Adaptive filmstrip (.strip) + Dual-channel waveform (.wave)
+        const auto strip1 = extract_adaptive_filmstrip_cached(sample_mp4, 2.0, 120, 6);
+        const auto strip2 = extract_adaptive_filmstrip_cached(sample_mp4, 2.0, 120, 6);
+        const bool strip_ok = (strip1.size() >= 24 && strip1.size() == strip2.size() && !strip1[0].empty());
+
+        const auto wf = extract_waveform(sample_mp4, 20, false);
+        const bool wave_ok = (!wf.rms.empty() && wf.peak_l.size() == wf.rms.size() &&
+                              wf.peak_r.size() == wf.rms.size() && wf.rms_l.size() == wf.rms.size() &&
+                              wf.rms_r.size() == wf.rms.size());
+
+        // DecoderPool reverse decode + 2s idle eviction
+        DecoderPool dp(4);
+        VideoFrameRGBA rev_f1, rev_f2;
+        const bool rev_ok = dp.decode_frame(sample_mp4, 1.5, 640, rev_f1) &&
+                            dp.decode_frame(sample_mp4, 1.0, 640, rev_f2) &&
+                            dp.active_stream_count() >= 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        dp.evict_idle(0.01);
+        const bool evict_ok = (dp.active_stream_count() == 0);
+
+        // Clean persistent cache file created for temp sample
+        std::filesystem::remove(utf8_to_path(scrub_p), ec);
+
+        check("V140_P1.scrub_cache_streaming_lru_strip_wave_and_reverser_idle",
+              built && hot_hit && lru_ok && strip_ok && wave_ok && rev_ok && evict_ok,
+              "scrub=" + std::string(built && hot_hit ? "1" : "0") +
+              " lru=" + std::string(lru_ok ? "1" : "0") +
+              " strip=" + std::to_string(strip1.size()) +
+              " wave=" + std::string(wave_ok ? "1" : "0") +
+              " evict=" + std::string(rev_ok && evict_ok ? "1" : "0"));
+    }
+
+    // 3. GPU 16F Linear HDR + 64^3 Float16 LUT + 1/4 Separable Gaussian Shadow + Mask Erode + Per-Layer FSR1
+    {
+        ColorGrade cg;
+        cg.look = "Film print";
+        cg.look_intensity = 0.8;
+        cg.exposure = 0.2;
+        const auto lut64_f16 = bake_combined_lut64_rgba16f(cg, std::nullopt, std::nullopt, SourceColorSpace::HLG, true);
+        const bool lut64_ok = (lut64_f16.size() == 64u * 64u * 64u * 4u);
+
+        constexpr uint32_t W = 256, H = 144;
+        std::vector<uint8_t> src(W * H * 4, 255);
+        for (size_t i = 0; i < W * H; ++i) {
+            src[i * 4 + 0] = 210; src[i * 4 + 1] = 150; src[i * 4 + 2] = 90; src[i * 4 + 3] = 255;
+        }
+
+        // Compare mask without erode vs with erode=40
+        CompositeLayer base_bg;
+        base_bg.is_solid = true;
+        base_bg.solid_color = {0.0, 0.0, 0.0, 1.0};
+
+        CompositeLayer l_no_erode;
+        l_no_erode.src_width = W; l_no_erode.src_height = H; l_no_erode.src_rgba = src.data();
+        l_no_erode.mask = ClipMask{true, 0.5, 0.5, 0.6, 0.6, 0.0, 0.0, 0.0, 0.0, false, 0.0};
+
+        CompositeLayer l_eroded = l_no_erode;
+        l_eroded.mask->erode = 45.0;
+
+        const auto f_no_erode = gpu.compose_frame({base_bg, l_no_erode}, W, H, false);
+        const auto f_eroded   = gpu.compose_frame({base_bg, l_eroded}, W, H, false);
+        auto count_lit = [](const std::vector<uint8_t>& img) {
+            size_t cnt = 0;
+            for (size_t i = 0; i + 3 < img.size(); i += 4) if (img[i] > 40) ++cnt;
+            return cnt;
+        };
+        const size_t lit_plain = count_lit(f_no_erode);
+        const size_t lit_erode = count_lit(f_eroded);
+        const bool erode_ok = (lit_plain > 1000 && lit_erode > 200 && lit_erode < lit_plain * 85 / 100);
+
+        // .room roundtrip for ClipMask::erode
+        Project pm = Project::make_default();
+        Clip cm; cm.id = generate_uuid(); cm.track_id = pm.video_tracks[0].id; cm.kind = ClipKind::Solid;
+        cm.mask = ClipMask{true, 0.5, 0.5, 0.7, 0.7, 10.0, 16.0, 0.0, 0.0, false, 22.5};
+        pm.clips.push_back(cm);
+        SavedDocument sd; sd.project = pm;
+        const auto parsed_sd = parse_room(serialize_room(sd));
+        const bool erode_rt_ok = !parsed_sd.project.clips.empty() &&
+                                 parsed_sd.project.clips[0].mask.has_value() &&
+                                 std::abs(parsed_sd.project.clips[0].mask->erode - 22.5) < 1e-4;
+
+        // 16F linear HDR compose + separable shadow + per-layer FSR1
+        CompositeLayer hdr_layer;
+        hdr_layer.src_width = 128; hdr_layer.src_height = 72;
+        std::vector<uint8_t> small_src(128 * 72 * 4, 255);
+        for (size_t i = 0; i < 128 * 72; ++i) {
+            small_src[i * 4 + 0] = 200; small_src[i * 4 + 1] = 120; small_src[i * 4 + 2] = 60; small_src[i * 4 + 3] = 255;
+        }
+        hdr_layer.src_rgba = small_src.data();
+        hdr_layer.source_color = SourceColorSpace::HLG;
+        hdr_layer.grade = cg;
+        hdr_layer.enable_fsr1 = true;
+        hdr_layer.scale = 0.65;
+        hdr_layer.drop_shadow = DropShadow{true, RGBA::black(), 0.75, 24.0, 14.0, 10.0, 10.0};
+
+        CompositeLayer white_bg;
+        white_bg.is_solid = true;
+        white_bg.solid_color = {0.9, 0.9, 0.9, 1.0};
+        const auto f_hdr8 = gpu.compose_frame({white_bg, hdr_layer}, W, H, true);
+        const auto f_hdr16 = gpu.compose_frame_rgba16f({white_bg, hdr_layer}, W, H);
+        bool hdr_ok = (f_hdr8.size() == W * H * 4 && f_hdr16.size() == W * H * 4);
+        // Verify separable shadow darkens pixels just outside the scaled foreground box on the white background
+        size_t shadow_px = 0;
+        for (size_t i = 0; i < W * H; ++i) {
+            if (f_hdr8[i * 4 + 0] < 215 && f_hdr8[i * 4 + 1] < 215 && f_hdr8[i * 4 + 2] < 215 &&
+                std::abs(int(f_hdr8[i * 4 + 0]) - int(f_hdr8[i * 4 + 2])) < 10) {
+                ++shadow_px;
+            }
+        }
+        const bool shadow_ok = (shadow_px > 50);
+
+        check("V140_P2.gpu_16f_hdr_lut64_separable_shadow_mask_erode_fsr1",
+              lut64_ok && erode_ok && erode_rt_ok && hdr_ok && shadow_ok,
+              "lut64=" + std::string(lut64_ok ? "1" : "0") +
+              " erode=" + std::to_string(lit_erode) + "/" + std::to_string(lit_plain) +
+              " hdr16=" + std::string(gpu.is_hdr16f_ready() ? "gpu" : "cpu") +
+              " shadow_px=" + std::to_string(shadow_px));
+    }
+
+    // 4. Per-Track Audio Meters + Zero-Alloc Fast Path + KeepAlive/Latency + Voice Enhance Disk Cache & Pass-2 Align
+    {
+        Project ap = Project::make_default();
+        if (ap.audio_tracks.size() < 2) ap.audio_tracks.push_back(Track::make(TrackKind::Audio));
+        MediaAsset a1; a1.id = "AUD1"; a1.kind = MediaKind::Audio; a1.duration = 2.0; a1.has_audio = true;
+        MediaAsset a2; a2.id = "AUD2"; a2.kind = MediaKind::Audio; a2.duration = 2.0; a2.has_audio = true;
+        ap.assets = {a1, a2};
+        Clip c1; c1.id = generate_uuid(); c1.track_id = ap.audio_tracks[0].id; c1.kind = ClipKind::Audio; c1.asset_id = "AUD1"; c1.start = 0.0; c1.duration = 2.0;
+        Clip c2; c2.id = generate_uuid(); c2.track_id = ap.audio_tracks[1].id; c2.kind = ClipKind::Audio; c2.asset_id = "AUD2"; c2.start = 0.0; c2.duration = 2.0;
+        ap.clips = {c1, c2};
+
+        std::vector<float> pcm1(48000 * 2 * 2, 0.0f);
+        std::vector<float> pcm2(48000 * 2 * 2, 0.0f);
+        for (size_t i = 0; i < 48000 * 2; ++i) {
+            const float v1 = 0.60f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+            const float v2 = 0.25f * std::sin(2.0f * 3.14159265f * 880.0f * static_cast<float>(i) / 48000.0f);
+            pcm1[i * 2] = v1; pcm1[i * 2 + 1] = v1;
+            pcm2[i * 2] = v2; pcm2[i * 2 + 1] = v2;
+        }
+        AudioMixerCore mixer;
+        mixer.set_project(ap);
+        mixer.register_pcm_asset("AUD1", pcm1);
+        mixer.register_pcm_asset("AUD2", pcm2);
+
+        std::vector<float> out_blk(1024 * 2, 0.0f);
+        AudioMeterSnapshot ms;
+        mixer.render_block(0, out_blk.data(), 1024, &ms);
+        const bool tracks_ok = (ms.tracks.size() == 2 &&
+                                ms.tracks.count(ap.audio_tracks[0].id) == 1 &&
+                                ms.tracks.count(ap.audio_tracks[1].id) == 1 &&
+                                ms.tracks[ap.audio_tracks[0].id].peak_l > 0.50f &&
+                                ms.tracks[ap.audio_tracks[1].id].peak_l > 0.18f &&
+                                ms.tracks[ap.audio_tracks[1].id].peak_l < 0.35f);
+
+        RealtimeMeterBlock rt_blk{};
+        mixer.render_block_realtime_fast(0, out_blk.data(), 1024, &rt_blk);
+        const bool fast_ok = (rt_blk.track_count == 2 && rt_blk.peak_l > 0.70f);
+
+        AudioEngine eng;
+        eng.set_keep_alive(false);
+        const bool ka_off = !eng.keep_alive_enabled();
+        eng.set_keep_alive(true);
+        const bool ka_on = eng.keep_alive_enabled();
+        eng.set_output_latency_override(0.025);
+        const bool lat_ok = std::abs(eng.output_latency_sec() - 0.025) < 1e-6;
+
+        // Voice isolation disk cache + progress + cancel
+        std::vector<float> vocal(48000 * 2, 0.0f);
+        for (size_t i = 0; i < 48000; ++i) {
+            const float t = static_cast<float>(i) / 48000.0f;
+            const float s = 0.4f * std::sin(2.0f * 3.14159265f * 260.0f * t) + 0.15f * std::sin(2.0f * 3.14159265f * 780.0f * t);
+            vocal[i * 2] = s; vocal[i * 2 + 1] = s;
+        }
+        const std::string ckey = "v140_test_" + generate_uuid().substr(0, 8);
+        VoiceEnhanceOptions vopts;
+        vopts.asset_id = "V140_VOCAL";
+        vopts.cache_key = ckey;
+        vopts.use_disk_cache = true;
+        const auto st1 = build_voice_isolation_stems_ex(vocal, vopts);
+        const auto prog1 = get_voice_enhance_progress("V140_VOCAL");
+        const auto st2 = build_voice_isolation_stems_ex(vocal, vopts);
+        std::atomic<bool> cancel_now{true};
+        vopts.cache_key.clear();
+        vopts.cancel_flag = &cancel_now;
+        const auto st_cancel = build_voice_isolation_stems_ex(vocal, vopts);
+        // Cleanup cached test wavs
+        const fs::path edir = utf8_to_path(voice_enhance_cache_dir());
+        fs::remove(edir / (ckey + "-voice.wav"), ec);
+        fs::remove(edir / (ckey + "-rest.wav"), ec);
+
+        const bool enhance_ok = (!st1.voice.empty() && !st1.loaded_from_cache &&
+                                 prog1.done && prog1.progress >= 0.99 &&
+                                 st2.loaded_from_cache && st2.voice.size() == st1.voice.size() &&
+                                 st_cancel.cancelled);
+
+        check("V140_P1.per_track_meters_scrub_enhance_cache_align_keepalive",
+              tracks_ok && fast_ok && ka_off && ka_on && lat_ok && enhance_ok,
+              "tracks=" + std::to_string(ms.tracks.size()) + " fast=" + std::string(fast_ok ? "1" : "0") +
+              " enhance_cache=" + std::string(st2.loaded_from_cache ? "1" : "0") +
+              " cancel=" + std::string(st_cancel.cancelled ? "1" : "0"));
+    }
+
+    // 5. Export Symmetrical Transition Borrow + Encoder Stall Watchdog + Post-Encode Re-Measured LUFS
+    {
+        Project ep = Project::make_default();
+        ep.width = 320; ep.height = 180; ep.fps = 30.0;
+        const auto pr = probe_media_file(sample_mp4);
+        if (pr.ok) {
+            ep.assets.push_back(pr.asset);
+            Clip v1; v1.id = generate_uuid(); v1.track_id = ep.video_tracks[0].id; v1.kind = ClipKind::Video;
+            v1.asset_id = pr.asset.id; v1.start = 0.0; v1.duration = 0.8; v1.source_start = 0.0;
+            // v2 has 1.4s of real source headroom (blue segment starts at 1.0s) -> dissolve borrows [0.4, 0.8] (pre-cut),
+            // reading v2 at source_time = 1.4 - 0.2 = 1.2s (vivid blue) blended with v1 at 0.6s (vivid red).
+            Clip v2; v2.id = generate_uuid(); v2.track_id = ep.video_tracks[0].id; v2.kind = ClipKind::Video;
+            v2.asset_id = pr.asset.id; v2.start = 0.8; v2.duration = 0.5; v2.source_start = 1.4;
+            v2.transition_in = Transition{TransitionKind::Dissolve, 0.4};
+            Clip a1; a1.id = generate_uuid(); a1.track_id = ep.audio_tracks[0].id; a1.kind = ClipKind::Audio;
+            a1.asset_id = pr.asset.id; a1.start = 0.0; a1.duration = 1.3; a1.source_start = 0.0;
+            ep.clips = {v1, v2, a1};
+        }
+        DecoderPool dp(4);
+        // At t = 0.6s (before cut at 0.8s), symmetrical head borrow brings blue second half of sample_mp4 into dissolve mix!
+        const auto mid_frame = render_project_frame(ep, 0.6, 320, 180, dp, gpu);
+        const size_t c_idx = (90u * 320u + 160u) * 4u;
+        const bool borrow_ok = (mid_frame.size() == 320u * 180u * 4u && mid_frame[c_idx + 2] > 70 && mid_frame[c_idx + 0] > 70);
+
+        ExportOptions eo;
+        eo.output_path = path_to_generic_utf8(tmp_dir / "v140_lufs.mp4");
+        eo.format = ExportFormat::Mp4;
+        eo.codec = ExportCodec::H264;
+        eo.width = 320; eo.height = 180; eo.fps = 30.0;
+        eo.include_audio = true;
+        eo.target_lufs = -16.0;
+        eo.stall_timeout_sec = 90.0;
+        const auto eres = export_project(ep, gpu, eo);
+        const bool lufs_ok = eres.ok && eres.measured_lufs.has_value() &&
+                             std::abs(*eres.measured_lufs - (-16.0)) <= 2.5 &&
+                             eres.true_peak_dbtp.has_value() && *eres.true_peak_dbtp <= 0.5;
+
+        check("V140_P2.export_symmetric_borrow_watchdog_and_post_encode_lufs",
+              borrow_ok && lufs_ok,
+              "borrow_rgb=(" + std::to_string(mid_frame[c_idx]) + "," + std::to_string(mid_frame[c_idx + 2]) + ")" +
+              " post_lufs=" + (eres.measured_lufs.has_value() ? std::to_string(*eres.measured_lufs) : "none"));
+    }
+
+    // 6. Local CV Face Detector + 135+ Aliases + Summary + import_media Folder Tree + set_title_style Font Verify
+    {
+        const bool aliases_ok = (scene_alias_count() >= 135);
+        SceneTags st;
+        st.tags.push_back({"portrait", 0.9, {0.5}});
+        st.tags.push_back({"sky", 0.8, {0.5}});
+        const bool alias_match_ok = st.shows("face") && st.shows("\xE4\xBA\xBA\xE5\x83\x8F") && st.shows("\xE8\x93\x9D\xE5\xA4\xA9");
+        const std::string summ = summarize_scene_tags(st, 1, 12);
+        int summ_words = 0;
+        { std::istringstream iss(summ); std::string w; while (iss >> w) ++summ_words; }
+        const bool summ_ok = (!summ.empty() && summ_words <= 12);
+
+        // Synthetic portrait frame (warm skin oval with darker eye band on dark-blue backdrop) vs solid blue frame
+        constexpr uint32_t FW = 192, FH = 108;
+        std::vector<uint8_t> solid_blue(FW * FH * 4, 255);
+        std::vector<uint8_t> portrait_img(FW * FH * 4, 255);
+        for (uint32_t y = 0; y < FH; ++y) {
+            for (uint32_t x = 0; x < FW; ++x) {
+                const size_t o = (static_cast<size_t>(y) * FW + x) * 4;
+                solid_blue[o + 0] = 25; solid_blue[o + 1] = 40; solid_blue[o + 2] = 120;
+                portrait_img[o + 0] = 25; portrait_img[o + 1] = 40; portrait_img[o + 2] = 120;
+                const double dx = (static_cast<double>(x) - 96.0) / 26.0;
+                const double dy = (static_cast<double>(y) - 54.0) / 34.0;
+                if (dx * dx + dy * dy <= 1.0) {
+                    const bool eye_band = (y >= 42 && y <= 50 && ((x >= 80 && x <= 90) || (x >= 102 && x <= 112)));
+                    const bool mouth = (y >= 68 && y <= 73 && x >= 88 && x <= 104);
+                    if (eye_band || mouth) {
+                        portrait_img[o + 0] = 115; portrait_img[o + 1] = 72; portrait_img[o + 2] = 56;
+                    } else {
+                        portrait_img[o + 0] = 224; portrait_img[o + 1] = 172; portrait_img[o + 2] = 138;
+                    }
+                }
+            }
+        }
+        const int f_blue = detect_faces_rgba(solid_blue.data(), FW, FH);
+        const int f_port = detect_faces_rgba(portrait_img.data(), FW, FH);
+        const bool face_ok = (f_blue == 0 && f_port >= 1);
+
+        // import_media recursive folder tree -> project.folders + set_title_style font verify
+        const fs::path import_root = tmp_dir / "ShootDay1";
+        const fs::path sub_broll = import_root / "BRoll";
+        fs::create_directories(sub_broll, ec);
+        fs::copy_file(utf8_to_path(sample_mp4), sub_broll / "clip_a.mp4", fs::copy_options::overwrite_existing, ec);
+
+        DecoderPool dp(4);
+        McpEngine eng(dp, gpu);
+        auto call_mcp = [&](const std::string& tname, const nlohmann::json& args) -> nlohmann::json {
+            nlohmann::json req = {{"jsonrpc", "2.0"}, {"id", 900}, {"method", "tools/call"},
+                                  {"params", {{"name", tname}, {"arguments", args}}}};
+            const auto r = eng.dispatch_jsonrpc(req, "V140").response;
+            if (!r.contains("result") || r["result"].value("isError", true)) return nlohmann::json{};
+            return nlohmann::json::parse(r["result"]["content"][0]["text"].get<std::string>());
+        };
+        const auto imp_j = call_mcp("import_media", {{"paths", {path_to_generic_utf8(import_root)}}});
+        const auto snap_p = eng.snapshot_project();
+        bool folder_tree_ok = imp_j.contains("created_folders") && snap_p.folders.has_value() && !snap_p.folders->empty();
+        if (folder_tree_ok) {
+            folder_tree_ok = (snap_p.folders->front().name.find("BRoll") != std::string::npos &&
+                              !snap_p.folders->front().asset_ids.empty());
+        }
+
+        const auto add_t = call_mcp("add_title", {{"text", "Font Check"}, {"start", 0.0}, {"duration", 2.0}});
+        const std::string tid = add_t.contains("added") ? add_t["added"].value("id", "") : "";
+        const auto f_ok_resp = call_mcp("set_title_style", {{"clip_id", tid}, {"font", "Arial"}});
+        const auto f_bad_resp = call_mcp("set_title_style", {{"clip_id", tid}, {"font", "NonExistentFontXYZ999"}});
+        const bool font_ok = (f_ok_resp.is_array() && !f_ok_resp.empty() && f_ok_resp[0].value("font_installed", false) == true &&
+                              f_bad_resp.is_array() && !f_bad_resp.empty() && f_bad_resp[0].value("font_installed", true) == false &&
+                              !list_installed_system_fonts().empty());
+
+        check("V140_P2.cv_faces_135_aliases_import_folder_tree_font_verify",
+              aliases_ok && alias_match_ok && summ_ok && face_ok && folder_tree_ok && font_ok,
+              "aliases=" + std::to_string(scene_alias_count()) + " faces=" + std::to_string(f_port) + "/" + std::to_string(f_blue) +
+              " folder=" + std::string(folder_tree_ok ? "1" : "0") + " font=" + std::string(font_ok ? "1" : "0"));
+    }
+
+    // 7. Magic Fast-Path Polishing: LocalCombined In-Memory Sim + LocalTitle (adaptive/130/fade) + LocalCaptions Auto-Transcribe
+    {
+        Project mp = Project::make_default();
+        MediaAsset ma; ma.id = "MA1"; ma.name = "beach.mp4"; ma.path = sample_mp4;
+        ma.kind = MediaKind::Video; ma.duration = 2.0; ma.has_audio = true;
+        mp.assets.push_back(ma);
+        Clip vc; vc.id = "C1"; vc.track_id = mp.video_tracks[0].id; vc.kind = ClipKind::Video;
+        vc.asset_id = "MA1"; vc.start = 0.0; vc.duration = 2.0;
+        mp.clips.push_back(vc);
+
+        // 7a. LocalTitle adaptive duration + 130px + fade
+        const auto p_title = plan_magic_fast_path(mp, "Add title \"Summer Memories Around The World\" at the start", MagicContext{0.0, ""});
+        const bool title_ok = p_title.matched && !p_title.steps.empty() && p_title.steps[0].tool == "add_title" &&
+                              std::abs(p_title.steps[0].arguments.value("size", 0.0) - 130.0) < 1e-3 &&
+                              p_title.steps[0].arguments.value("fade_in", 0.0) > 0.1 &&
+                              p_title.steps[0].arguments.value("fade_out", 0.0) > 0.1;
+
+        // 7b. LocalCaptions auto-prepends transcribe_media when no transcript cache exists
+        const auto p_cap = plan_magic_fast_path(mp, "Turn on captions", MagicContext{0.0, ""});
+        bool cap_has_transcribe = false, cap_has_set = false;
+        for (const auto& st : p_cap.steps) {
+            if (st.tool == "transcribe_media") cap_has_transcribe = true;
+            if (st.tool == "set_captions") cap_has_set = true;
+        }
+        const bool cap_ok = p_cap.matched && cap_has_transcribe && cap_has_set;
+
+        // 7c. LocalCombined in-memory Project sim: "add another clip at the end and add dissolve transitions"
+        // Before clause 1 there is only 1 clip (0 transitions possible); after clause 1 adds clip 2 into sim_proj,
+        // clause 2 sees the touching cut and emits set_transition!
+        const auto p_comb = plan_magic_fast_path(mp, "Add another clip at the end and add dissolve transitions", MagicContext{0.0, ""});
+        bool comb_has_add = false, comb_has_trans = false;
+        for (const auto& st : p_comb.steps) {
+            if (st.tool == "add_clip") comb_has_add = true;
+            if (st.tool == "set_transition") comb_has_trans = true;
+        }
+        const bool comb_ok = p_comb.matched && p_comb.route == "local_combined" && comb_has_add && comb_has_trans;
+
+        check("V140_P2.magic_local_combined_sim_local_title_and_captions_auto_transcribe",
+              title_ok && cap_ok && comb_ok,
+              "title=" + std::string(title_ok ? "1" : "0") + " cap_auto=" + std::string(cap_ok ? "1" : "0") +
+              " comb_sim=" + std::string(comb_ok ? "1" : "0"));
+    }
+
+    // 8. Auditor-verified hardening: evict_idle mutex safety, HDR16F C1-continuous roll-off across peak=1.0,
+    //    compose_frame_rgba16f empty-layer clean black, reversed clip transition headroom, on_progress & MCP schemas.
+    {
+        // 8a. Concurrent DecoderPool decode + evict_idle stress (no mutex UAF or pool deadlock)
+        DecoderPool dp_stress(4);
+        std::atomic<bool> stop_evict{false};
+        std::thread evicter([&]() {
+            for (int k = 0; k < 20 && !stop_evict.load(); ++k) {
+                dp_stress.evict_idle(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+        int decoded_ok = 0;
+        for (int k = 0; k < 8; ++k) {
+            VideoFrameRGBA f;
+            if (dp_stress.decode_frame(sample_mp4, 0.2 + k * 0.1, 320, f)) ++decoded_ok;
+        }
+        stop_evict.store(true);
+        evicter.join();
+        dp_stress.evict_idle(0.0);
+        const bool evict_stress_ok = (decoded_ok == 8 && dp_stress.active_stream_count() == 0);
+
+        // 8b. HDR16F highlight roll-off monotonicity across linear peak = 0.90 .. 1.00 .. 1.25 (zero -3.7% hard drop!)
+        constexpr uint32_t MW = 32, MH = 32;
+        auto eval_hdr_solid = [&](double lin_r) -> int {
+            CompositeLayer l;
+            l.is_solid = true;
+            l.solid_color = {lin_r, lin_r, lin_r, 1.0};
+            const auto frame = gpu.compose_frame({l}, MW, MH, true);
+            return frame.empty() ? -1 : static_cast<int>(frame[(16u * MW + 16u) * 4u]);
+        };
+        const int v_092 = eval_hdr_solid(0.92);
+        const int v_099 = eval_hdr_solid(0.99);
+        const int v_101 = eval_hdr_solid(1.01);
+        const int v_125 = eval_hdr_solid(1.25);
+        const bool hdr_mono_ok = (v_092 > 200 && v_099 >= v_092 && v_101 >= v_099 && v_125 > v_101);
+
+        // 8c. compose_frame_rgba16f with all-zero-opacity layers must return clean black (never stale GPU memory)
+        CompositeLayer bright;
+        bright.is_solid = true; bright.solid_color = {1.0, 1.0, 1.0, 1.0};
+        (void)gpu.compose_frame_rgba16f({bright}, MW, MH);
+        CompositeLayer invisible;
+        invisible.is_solid = true; invisible.solid_color = {1.0, 1.0, 1.0, 1.0}; invisible.opacity = 0.0;
+        const auto empty16 = gpu.compose_frame_rgba16f({invisible}, MW, MH);
+        const bool empty16_ok = (empty16.size() == MW * MH * 4 &&
+                                 empty16[0] == 0u && empty16[1] == 0u && empty16[2] == 0u && empty16[3] == 0x3C00u);
+
+        // 8d. Reversed clip with source_start == 0 must NOT falsely borrow negative headroom (no frozen frame)
+        bool rev_borrow_ok = false;
+        if (const auto pr = probe_media_file(sample_mp4); pr.ok) {
+            Project rp = Project::make_default();
+            rp.width = 160; rp.height = 90; rp.fps = 30.0;
+            rp.assets.push_back(pr.asset);
+            // sample_mp4 is pure red on [0.0, 1.0) and pure blue on [1.0, 2.0).
+            Clip r1; r1.id = generate_uuid(); r1.track_id = rp.video_tracks[0].id; r1.kind = ClipKind::Video;
+            r1.asset_id = pr.asset.id; r1.start = 0.0; r1.duration = 0.6; r1.source_start = 0.0; // red [0..0.6], tail_room=1.4s (still red up to 1.0s)
+            Clip r2; r2.id = generate_uuid(); r2.track_id = rp.video_tracks[0].id; r2.kind = ClipKind::Video;
+            r2.asset_id = pr.asset.id; r2.start = 0.6; r2.duration = 0.8; r2.source_start = 0.0; r2.reversed = true; // head_room=0, plays 2.0->1.2 (blue)
+            r2.transition_in = Transition{TransitionKind::Dissolve, 0.4};
+            rp.clips = {r1, r2};
+            DecoderPool rdp(4);
+            // Because r2 has 0 headroom and r1 has 1.4s tailroom, dissolve borrows [0.6, 1.0] (post-cut),
+            // so at t=0.4s frame is pure r1 red (r>180, b<60), while at t=0.8s r1 borrows 0.8s (red) + r2 plays 1.8s (blue) -> 50% blend!
+            const auto f_pre  = render_project_frame(rp, 0.4, 160, 90, rdp, gpu);
+            const auto f_post = render_project_frame(rp, 0.8, 160, 90, rdp, gpu);
+            const size_t mid = (45u * 160u + 80u) * 4u;
+            rev_borrow_ok = (f_pre.size() > mid + 2 && f_post.size() > mid + 2 &&
+                             f_pre[mid + 0] > 180 && f_pre[mid + 2] < 60 &&
+                             f_post[mid + 0] > 80 && f_post[mid + 2] > 80);
+        }
+
+        // 8e. VoiceEnhanceOptions::on_progress callback + latest-asset progress lookup + MCP schema exposure
+        std::vector<float> short_v(24000 * 2, 0.0f);
+        for (size_t i = 0; i < 24000; ++i) {
+            const float v = 0.35f * std::sin(2.0f * 3.14159265f * 300.0f * static_cast<float>(i) / 48000.0f);
+            short_v[i * 2] = v; short_v[i * 2 + 1] = v;
+        }
+        int cb_hits = 0;
+        VoiceEnhanceOptions po;
+        po.asset_id = "V140_LATEST_CHK";
+        po.use_disk_cache = false;
+        po.on_progress = [&](double, const std::string&) { ++cb_hits; };
+        (void)build_voice_isolation_stems_ex(short_v, po);
+        const auto latest_p = get_voice_enhance_progress("");
+        const bool prog_cb_ok = (cb_hits >= 4 && latest_p.asset_id == "V140_LATEST_CHK" && latest_p.done);
+
+        bool schema_ok = false;
+        {
+            bool add_t_ok = false, set_fx_ok = false;
+            for (const auto& t : McpEngine::tool_definitions()) {
+                if (t.value("name", "") == "add_title") {
+                    const auto& props = t["inputSchema"]["properties"];
+                    add_t_ok = props.contains("size") && props.contains("fade_in") && props.contains("fade_out");
+                } else if (t.value("name", "") == "set_effects") {
+                    const std::string md = t["inputSchema"]["properties"]["mask"].value("description", "");
+                    set_fx_ok = (md.find("erode") != std::string::npos);
+                }
+            }
+            schema_ok = add_t_ok && set_fx_ok;
+        }
+
+        check("V140_AUDIT.evict_safe_hdr_monotonic_16f_empty_rev_borrow_and_on_progress",
+              evict_stress_ok && hdr_mono_ok && empty16_ok && rev_borrow_ok && prog_cb_ok && schema_ok,
+              "evict=" + std::string(evict_stress_ok ? "1" : "0") +
+              " hdr=(" + std::to_string(v_092) + "," + std::to_string(v_099) + "," + std::to_string(v_101) + "," + std::to_string(v_125) + ")" +
+              " empty16=" + std::string(empty16_ok ? "1" : "0") +
+              " rev_b=" + std::string(rev_borrow_ok ? "1" : "0") +
+              " cb=" + std::to_string(cb_hits) + " schema=" + std::string(schema_ok ? "1" : "0"));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
+int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
+    std::cout << "=== OpenEditroom v1.4.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -5070,9 +5624,108 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
         });
     }
 
+    // 3. v1.4.0 10-bit HLG & PQ 6-Patch HDR Color Chart Roundtrip (16F Linear Pipeline -> HEVC 10-bit -> Decode Readback)
+    std::cout << "\n[3] 10-bit HDR (HLG / PQ) 6-Patch Color Chart Roundtrip\n";
+    bool hdr_cases_ok = true;
+    nlohmann::json hdr_j = nlohmann::json::array();
+    {
+        const std::string chart_png = path_to_generic_utf8(tmp_dir / "hdr_6patch.png");
+        const auto png_bytes = encode_rgba_to_png(chart.data(), W, H);
+        {
+            std::ofstream ofs(utf8_to_path(chart_png), std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(png_bytes.data()), static_cast<std::streamsize>(png_bytes.size()));
+        }
+        const auto chart_pr = probe_media_file(chart_png);
+        Project hproj = Project::make_default();
+        hproj.width = W; hproj.height = H; hproj.fps = 30.0; hproj.hdr = true;
+        if (chart_pr.ok) {
+            hproj.assets.push_back(chart_pr.asset);
+            Clip ic; ic.id = generate_uuid(); ic.track_id = hproj.video_tracks[0].id;
+            ic.kind = ClipKind::Image; ic.asset_id = chart_pr.asset.id; ic.start = 0.0; ic.duration = 0.6;
+            hproj.clips.push_back(ic);
+        }
+
+        struct HdrSpec { const char* label; ExportColorSpace cs; const char* fname; };
+        static constexpr HdrSpec kHdrSpecs[2] = {
+            {"HEVC 10-bit HLG (6-Patch)", ExportColorSpace::HdrHlg, "hdr_hlg_10bit.mp4"},
+            {"HEVC 10-bit PQ  (6-Patch)", ExportColorSpace::HdrPq,  "hdr_pq_10bit.mp4"}
+        };
+        for (const auto& hs : kHdrSpecs) {
+            ExportOptions opts;
+            opts.output_path = path_to_generic_utf8(tmp_dir / hs.fname);
+            opts.format = ExportFormat::Mp4;
+            opts.codec = ExportCodec::Hevc10;
+            opts.color_space = hs.cs;
+            opts.width = W; opts.height = H; opts.fps = 30.0;
+            opts.include_audio = false;
+            const auto er = export_project(hproj, gpu, opts);
+            const auto pr = er.ok ? probe_media_file(opts.output_path) : MediaProbeResult{};
+            VideoDecoderStream dec;
+            VideoFrameRGBA df;
+            const bool dec_ok = pr.ok && dec.open(opts.output_path, W, false) && dec.decode_at(0.2, df);
+            dec.close();
+            bool patch_order_ok = false;
+            if (dec_ok && df.width == W && df.height == H) {
+                auto sample_patch = [&](int pi) -> std::array<int, 3> {
+                    const uint32_t px = static_cast<uint32_t>((pi + 0.5) * W / 6.0);
+                    const size_t o = (120u * W + px) * 4u;
+                    return {df.rgba[o + 0], df.rgba[o + 1], df.rgba[o + 2]};
+                };
+                const auto pR = sample_patch(0);
+                const auto pG = sample_patch(1);
+                const auto pB = sample_patch(2);
+                patch_order_ok = (pR[0] > pR[1] + 40 && pR[0] > pR[2] + 40) &&
+                                 (pG[1] > pG[0] + 40 && pG[1] > pG[2] + 40) &&
+                                 (pB[2] > pB[0] + 40 && pB[2] > pB[1] + 40);
+            }
+            const bool ok = er.ok && pr.ok && dec_ok && patch_order_ok;
+            if (!ok) hdr_cases_ok = false;
+            std::cout << "  " << std::left << std::setw(26) << hs.label
+                      << " enc=" << std::setw(12) << er.video_encoder_used
+                      << " probed=" << pr.asset.width << "x" << pr.asset.height
+                      << " patch_fidelity=" << (patch_order_ok ? "OK" : "FAIL")
+                      << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+            hdr_j.push_back({
+                {"label", hs.label}, {"ok", ok}, {"encoder", er.video_encoder_used},
+                {"patch_fidelity", patch_order_ok}, {"probed_codec", pr.video_codec}
+            });
+        }
+    }
+
+    // 4. Optional external mixed-format input roundtrip (`--format-check <outDir> <file1> <file2>...`)
+    nlohmann::json external_j = nlohmann::json::array();
+    if (extra_args.size() >= 2) {
+        const fs::path ext_out_dir = utf8_to_path(extra_args[0]);
+        fs::create_directories(ext_out_dir, ec);
+        std::cout << "\n[4] External Mixed-Format Roundtrip (" << (extra_args.size() - 1) << " file(s) -> " << extra_args[0] << ")\n";
+        Project mproj = Project::make_default();
+        double cursor = 0.0;
+        for (size_t i = 1; i < extra_args.size(); ++i) {
+            const auto pr = probe_media_file(extra_args[i]);
+            if (!pr.ok || pr.asset.kind == MediaKind::Audio) continue;
+            mproj.assets.push_back(pr.asset);
+            Clip vc; vc.id = generate_uuid(); vc.track_id = mproj.video_tracks[0].id;
+            vc.kind = (pr.asset.kind == MediaKind::Image) ? ClipKind::Image : ClipKind::Video;
+            vc.asset_id = pr.asset.id; vc.start = cursor;
+            vc.duration = std::min(2.0, pr.asset.duration > 0.2 ? pr.asset.duration : 2.0);
+            mproj.clips.push_back(vc);
+            cursor += vc.duration;
+            external_j.push_back({{"file", extra_args[i]}, {"codec", pr.video_codec}, {"w", pr.asset.width}, {"h", pr.asset.height}});
+        }
+        if (!mproj.clips.empty()) {
+            ExportOptions eo;
+            eo.output_path = path_to_generic_utf8(ext_out_dir / "mixed_format_check.mp4");
+            eo.format = ExportFormat::Mp4; eo.codec = ExportCodec::H264;
+            eo.width = 1280; eo.height = 720; eo.fps = 30.0;
+            const auto er = export_project(mproj, gpu, eo);
+            std::cout << "  Exported mixed timeline -> " << eo.output_path << " (" << (er.ok ? "PASS" : "FAIL") << ")\n";
+            if (!er.ok) all_cases_ok = false;
+        }
+    }
+
     fs::remove_all(tmp_dir, ec);
 
-    const bool overall = chart_ok && all_cases_ok;
+    const bool overall = chart_ok && all_cases_ok && hdr_cases_ok;
     nlohmann::json summary = {
         {"ok", overall},
         {"gpu", {{"available", gpu.is_ready()}, {"device", gpu.summary().device_name}, {"backend", gpu.summary().backend_name}}},
@@ -5085,7 +5738,9 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
             {"white_out_u8", wht_out},
             {"patches", patches_j}
         }},
-        {"codec_roundtrip", cases_j}
+        {"codec_roundtrip", cases_j},
+        {"hdr10_roundtrip", hdr_j},
+        {"external_inputs", external_j}
     };
     std::cout << "\nFORMAT_CHECK_JSON=" << summary.dump() << "\n";
     std::cout << (overall ? "FORMAT_CHECK OK\n" : "FORMAT_CHECK FAIL\n");
@@ -5093,7 +5748,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.1.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== OpenEditroom v1.4.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -5275,24 +5930,131 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
     return 0;
 }
 
+int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
+    std::cout << "=== OpenEditroom v1.4.0 Real-Media Benchmark (--bench-files) ===\n";
+    if (files.empty()) {
+        std::cerr << "Usage: openeditroom-cli --bench-files <file1> [file2 ...]\n";
+        return 1;
+    }
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& fpath : files) {
+        const auto pr = probe_media_file(fpath);
+        if (!pr.ok) {
+            std::cout << "  [SKIP] " << fpath << " (" << pr.error << ")\n";
+            continue;
+        }
+        const double dur = std::max(0.2, pr.asset.duration);
+        VideoDecoderStream dec;
+        VideoFrameRGBA vf;
+        double fwd_avg = 0.0, rev_avg = 0.0;
+        if (dec.open(fpath, 1920, true)) {
+            constexpr int kSamples = 15;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kSamples; ++i) dec.decode_at(dur * (static_cast<double>(i) / kSamples), vf);
+            fwd_avg = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kSamples;
+            const auto t1 = std::chrono::steady_clock::now();
+            for (int i = kSamples - 1; i >= 0; --i) dec.decode_at(dur * (static_cast<double>(i) / kSamples), vf);
+            rev_avg = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / kSamples;
+            dec.close();
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  " << pr.asset.name << " (" << pr.asset.width << "x" << pr.asset.height << ", " << pr.video_codec << ")"
+                  << " fwd=" << fwd_avg << "ms rev=" << rev_avg << "ms\n";
+        arr.push_back({{"file", fpath}, {"width", pr.asset.width}, {"height", pr.asset.height},
+                       {"codec", pr.video_codec}, {"fwd_ms", fwd_avg}, {"rev_ms", rev_avg}});
+    }
+    (void)gpu;
+    std::cout << "BENCH_FILES_JSON=" << arr.dump() << "\n";
+    return 0;
+}
+
+int run_enhance_check(const std::string& file_path) {
+    std::cout << "=== OpenEditroom v1.4.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    if (file_path.empty()) {
+        std::cerr << "Usage: openeditroom-cli --enhance-check <audio_or_video_file>\n";
+        return 1;
+    }
+    const auto pcm = decode_audio_48k_stereo(file_path, 120.0);
+    if (pcm.empty()) {
+        std::cerr << "Failed to decode audio from: " << file_path << "\n";
+        return 1;
+    }
+    const auto pre_lu = measure_loudness_bs1770(pcm.data(), pcm.size() / 2);
+    VoiceEnhanceOptions opts;
+    opts.asset_id = file_path;
+    opts.cache_key = "cli_chk_" + media_file_stamp_key(file_path);
+    opts.use_disk_cache = true;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto st1 = build_voice_isolation_stems_ex(pcm, opts);
+    const double ms1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto post_lu = measure_loudness_bs1770(st1.voice.data(), st1.voice.size() / 2);
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto st2 = build_voice_isolation_stems_ex(pcm, opts);
+    const double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+
+    nlohmann::json j = {
+        {"ok", !st1.voice.empty() && st2.loaded_from_cache},
+        {"file", file_path},
+        {"duration_sec", static_cast<double>(pcm.size() / 2) / 48000.0},
+        {"pre_lufs", pre_lu.lufs},
+        {"post_lufs", post_lu.lufs},
+        {"post_true_peak_dbtp", post_lu.true_peak_dbtp},
+        {"pass1_ms", ms1},
+        {"pass2_cached_ms", ms2},
+        {"loaded_from_cache_pass2", st2.loaded_from_cache}
+    };
+    std::cout << "ENHANCE_CHECK_JSON=" << j.dump() << "\n";
+    return (!st1.voice.empty() && st2.loaded_from_cache) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    const fs::path exe_dir = current_exe_dir(argv[0]);
+    std::vector<std::string> cli_args;
+#ifdef _WIN32
+    {
+        int wargc = 0;
+        if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+            cli_args.reserve(static_cast<size_t>(wargc));
+            for (int i = 0; i < wargc; ++i) {
+                const int need = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                if (need > 1) {
+                    std::string u8(static_cast<size_t>(need - 1), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u8.data(), need, nullptr, nullptr);
+                    cli_args.push_back(std::move(u8));
+                } else {
+                    cli_args.emplace_back();
+                }
+            }
+            LocalFree(wargv);
+        }
+    }
+#endif
+    if (cli_args.empty()) {
+        cli_args.reserve(static_cast<size_t>(argc));
+        for (int i = 0; i < argc; ++i) cli_args.emplace_back(argv[i]);
+    }
+
+    const fs::path exe_dir = current_exe_dir(cli_args.empty() ? "" : cli_args[0].c_str());
     bool do_selftest = false;
     bool do_format_check = false;
     bool do_bench = false;
+    bool do_bench_files = false;
+    bool do_enhance_check = false;
     bool allow_no_gpu = false;
     bool do_mcp = false;
     bool do_mcp_serve = false;
     uint16_t mcp_port = McpEngine::kDefaultPort;
     std::string mcp_from;
     std::string mcp_launch;
+    std::vector<std::string> positional_args;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
+    for (size_t i = 1; i < cli_args.size(); ++i) {
+        const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.3.1 (v1.3.1 Parity Hotfix | C++20 + FFmpeg 9.1 LGPL + wgpu-native WGSL + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 65 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.4.0 (v1.4.0 Deep Quality & Cross-Platform Commercial | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 65 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -5300,18 +6062,24 @@ int main(int argc, char** argv) {
             do_format_check = true;
         } else if (arg == "--bench") {
             do_bench = true;
+        } else if (arg == "--bench-files") {
+            do_bench_files = true;
+        } else if (arg == "--enhance-check") {
+            do_enhance_check = true;
         } else if (arg == "--allow-no-gpu") {
             allow_no_gpu = true;
         } else if (arg == "--mcp") {
             do_mcp = true;
         } else if (arg == "--mcp-serve") {
             do_mcp_serve = true;
-        } else if (arg == "--port" && i + 1 < argc) {
-            mcp_port = static_cast<uint16_t>(std::stoi(argv[++i]));
-        } else if (arg == "--from" && i + 1 < argc) {
-            mcp_from = argv[++i];
-        } else if (arg == "--launch" && i + 1 < argc) {
-            mcp_launch = argv[++i];
+        } else if (arg == "--port" && i + 1 < cli_args.size()) {
+            mcp_port = static_cast<uint16_t>(std::stoi(cli_args[++i]));
+        } else if (arg == "--from" && i + 1 < cli_args.size()) {
+            mcp_from = cli_args[++i];
+        } else if (arg == "--launch" && i + 1 < cli_args.size()) {
+            mcp_launch = cli_args[++i];
+        } else if (!arg.empty() && arg[0] != '-') {
+            positional_args.push_back(arg);
         }
     }
 
@@ -5345,7 +6113,7 @@ int main(int argc, char** argv) {
     if (do_format_check) {
         WgpuCompositor gpu;
         gpu.initialize(path_to_utf8(exe_dir / "shaders"));
-        return run_format_check(gpu, allow_no_gpu);
+        return run_format_check(gpu, allow_no_gpu, positional_args);
     }
 
     if (do_bench) {
@@ -5354,8 +6122,18 @@ int main(int argc, char** argv) {
         return run_bench_4k60(gpu, allow_no_gpu);
     }
 
+    if (do_bench_files) {
+        WgpuCompositor gpu;
+        gpu.initialize(path_to_utf8(exe_dir / "shaders"));
+        return run_bench_files(gpu, positional_args);
+    }
+
+    if (do_enhance_check) {
+        return run_enhance_check(positional_args.empty() ? "" : positional_args[0]);
+    }
+
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.3.1) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.4.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -5383,6 +6161,7 @@ int main(int argc, char** argv) {
         test_wave_a_p0_parity_suite(gpu);
         test_wave_b_p1_parity_suite(gpu);
         test_v131_hotfix_and_p1_parity_suite(gpu);
+        test_v140_deep_parity_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -5393,11 +6172,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.3.1\n"
+    std::cout << "OpenEditroom Native CLI v1.4.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
-              << "  openeditroom-cli --format-check [--allow-no-gpu]\n"
+              << "  openeditroom-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"
               << "  openeditroom-cli --bench [--allow-no-gpu]\n"
+              << "  openeditroom-cli --bench-files <file>...\n"
+              << "  openeditroom-cli --enhance-check <file>\n"
               << "  openeditroom-cli --mcp [--port 47920] [--from <client>] [--launch <cmd>]\n"
               << "  openeditroom-cli --mcp-serve [--port 47920]\n"
               << "  openeditroom-cli --version\n";

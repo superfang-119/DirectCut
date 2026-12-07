@@ -22,6 +22,7 @@ interface MediaLibraryPaneProps {
   thumbs: Record<string, string>
   filmstrips: Record<string, string[]>
   assetBpm: Record<string, number>
+  aiSearchSnippets?: Record<string, string>
   searchQuery: string
   mediaFilter: 'all' | 'video' | 'image' | 'audio'
   activeFolderId: string | null
@@ -70,6 +71,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   thumbs,
   filmstrips,
   assetBpm,
+  aiSearchSnippets,
   searchQuery,
   mediaFilter,
   activeFolderId,
@@ -517,6 +519,11 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
                   </div>
                   <div className="media-list-info">
                     <div className="media-list-name">{a.name}</div>
+                    {aiSearchSnippets?.[a.id] && (
+                      <div className="media-said-line" title={aiSearchSnippets[a.id]}>
+                        “{aiSearchSnippets[a.id]}”
+                      </div>
+                    )}
                     <div className="media-list-meta mono">
                       {isOffline && <span className="media-offline-pill">{wb.mediaOffline}</span>}
                       <span>{a.kind.toUpperCase()}</span>
@@ -600,6 +607,11 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
                   )}
                 </div>
                 <span className="media-name">{a.name}</span>
+                {aiSearchSnippets?.[a.id] && (
+                  <div className="media-said-line" title={aiSearchSnippets[a.id]}>
+                    “{aiSearchSnippets[a.id]}”
+                  </div>
+                )}
               </div>
             )
           })

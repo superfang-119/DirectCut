@@ -1,8 +1,9 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, session, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, screen, session, shell, type MenuItemConstructorOptions } from 'electron'
 import { execFile } from 'child_process'
 import { randomUUID } from 'crypto'
-import { existsSync, mkdirSync, promises as fsp, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
-import { basename, extname, join, resolve } from 'path'
+import { existsSync, mkdirSync, promises as fsp, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { basename, dirname, extname, join, resolve } from 'path'
 import {
   connectAgentClient,
   disconnectAgentClient,
@@ -35,10 +36,12 @@ import {
 } from './magicOrchestrator'
 import { listCaseLibrary, loadCaseTemplate } from './caseLibrary'
 import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeBridge'
+import { DesktopUpdater, type UpdaterStatus } from './updater'
 
 let mainWin: BrowserWindow | null = null
 let mcpServer: DesktopMcpServer | null = null
 let exportQueue: DesktopExportQueue | null = null
+let desktopUpdater: DesktopUpdater | null = null
 let forceClosingWindow = false
 let quitPromptInFlight = false
 let dirtyState: { hasDirty: boolean; dirtyTitles: string[] } = { hasDirty: false, dirtyTitles: [] }
@@ -188,6 +191,11 @@ interface AppPrefs {
   theme?: string
   whisperBin?: string
   whisperModel?: string
+  timeStyle?: 'timecode' | 'seconds'
+  autoSave?: boolean
+  hideMagic?: boolean
+  recentFiles?: string[]
+  lastExportDir?: string
 }
 
 function appPrefsPath(): string {
@@ -204,6 +212,13 @@ function loadAppPrefs(): AppPrefs {
     if (typeof parsed.theme === 'string' && parsed.theme.trim()) out.theme = parsed.theme.trim()
     if (typeof parsed.whisperBin === 'string') out.whisperBin = parsed.whisperBin.trim()
     if (typeof parsed.whisperModel === 'string') out.whisperModel = parsed.whisperModel.trim()
+    if (parsed.timeStyle === 'timecode' || parsed.timeStyle === 'seconds') out.timeStyle = parsed.timeStyle
+    if (typeof parsed.autoSave === 'boolean') out.autoSave = parsed.autoSave
+    if (typeof parsed.hideMagic === 'boolean') out.hideMagic = parsed.hideMagic
+    if (typeof parsed.lastExportDir === 'string') out.lastExportDir = parsed.lastExportDir.trim()
+    if (Array.isArray(parsed.recentFiles)) {
+      out.recentFiles = parsed.recentFiles.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 10)
+    }
     return out
   } catch {
     return {}
@@ -216,6 +231,13 @@ function saveAppPrefs(patch: Partial<AppPrefs>): AppPrefs {
   if (typeof patch.theme === 'string' && patch.theme.trim()) next.theme = patch.theme.trim()
   if (typeof patch.whisperBin === 'string') next.whisperBin = patch.whisperBin.trim()
   if (typeof patch.whisperModel === 'string') next.whisperModel = patch.whisperModel.trim()
+  if (patch.timeStyle === 'timecode' || patch.timeStyle === 'seconds') next.timeStyle = patch.timeStyle
+  if (typeof patch.autoSave === 'boolean') next.autoSave = patch.autoSave
+  if (typeof patch.hideMagic === 'boolean') next.hideMagic = patch.hideMagic
+  if (typeof patch.lastExportDir === 'string') next.lastExportDir = patch.lastExportDir.trim()
+  if (Array.isArray(patch.recentFiles)) {
+    next.recentFiles = patch.recentFiles.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 10)
+  }
   try {
     const p = appPrefsPath()
     const tmp = `${p}.${process.pid}.${Date.now()}.tmp`
@@ -227,17 +249,198 @@ function saveAppPrefs(patch: Partial<AppPrefs>): AppPrefs {
   return next
 }
 
+function recordRecentProject(filePath: string): void {
+  if (!filePath || !isRoomFilePath(filePath)) return
+  try {
+    const abs = resolve(filePath)
+    const prefs = loadAppPrefs()
+    const norm = (s: string): string => (process.platform === 'win32' ? s.toLowerCase() : s)
+    const next = [abs, ...(prefs.recentFiles ?? []).filter((p) => norm(p) !== norm(abs))].slice(0, 10)
+    saveAppPrefs({ recentFiles: next })
+    buildAndSetApplicationMenu()
+  } catch {
+    // ignore
+  }
+}
+
+function locateAppIconPath(): string | undefined {
+  const file = process.platform === 'win32' ? 'icon.ico' : process.platform === 'darwin' ? 'icon.icns' : 'icon.png'
+  const candidates = [
+    resolve(__dirname, '..', '..', 'build', file),
+    resolve(__dirname, '..', '..', 'build', 'icon.png'),
+    resolve(app.getAppPath(), 'build', file),
+    resolve(app.getAppPath(), 'build', 'icon.png'),
+    resolve(process.resourcesPath, file),
+    resolve(process.resourcesPath, 'icon.png')
+  ]
+  for (const p of candidates) {
+    if (existsSync(p)) return p
+  }
+  return undefined
+}
+
+function sendMenuAction(action: string, payload?: unknown): void {
+  if (mainWin && !mainWin.isDestroyed()) {
+    mainWin.webContents.send('menu:action', { action, payload })
+  }
+}
+
+function showAboutDialog(): void {
+  const prefs = loadAppPrefs()
+  const isZh = (prefs.language || '').toLowerCase().startsWith('zh')
+  const ver = getEngineStatus().version || '1.4.0'
+  const opts = {
+    type: 'info' as const,
+    title: isZh ? '关于 OpenEditroom' : 'About OpenEditroom',
+    message: `OpenEditroom v${ver}`,
+    detail: isZh
+      ? '开源跨平台专业视频剪辑工作台（MIT 许可证）\n' +
+        '原生引擎：C++20 + wgpu-native WGSL 16-bit 线性 HDR 管线 + WASAPI/CoreAudio + 65 MCP 工具。\n\n' +
+        '开源致谢（LGPL 2.1+ 合规声明）：\n' +
+        '本软件动态链接 FFmpeg 9.1（LGPL 2.1+，未启用 GPL/nonfree 组件）与 wgpu-native（MIT/Apache-2.0）。'
+      : 'Open-source cross-platform video editor (MIT License)\n' +
+        'Native engine: C++20 + wgpu-native WGSL 16-bit linear HDR + WASAPI/CoreAudio + 65 MCP tools.\n\n' +
+        'Third-Party Acknowledgements (LGPL 2.1+ Notice):\n' +
+        'Dynamically linked against FFmpeg 9.1 (LGPL 2.1+, no GPL/nonfree components) and wgpu-native (MIT/Apache-2.0).',
+    buttons: [isZh ? '确定' : 'OK'],
+    noLink: true
+  }
+  if (mainWin && !mainWin.isDestroyed()) {
+    void dialog.showMessageBox(mainWin, opts)
+  } else {
+    void dialog.showMessageBox(opts)
+  }
+}
+
+function buildAndSetApplicationMenu(): void {
+  const prefs = loadAppPrefs()
+  const isZh = (prefs.language || '').toLowerCase().startsWith('zh')
+  const recents = (prefs.recentFiles ?? []).filter((p) => existsSync(p)).slice(0, 10)
+  const recentSubmenu: MenuItemConstructorOptions[] =
+    recents.length > 0
+      ? [
+          ...recents.map((fp) => ({
+            label: basename(fp),
+            sublabel: fp,
+            click: () => queueOrSendExternalRoomFile(fp)
+          })),
+          { type: 'separator' },
+          {
+            label: isZh ? '清空最近记录' : 'Clear Recent',
+            click: () => {
+              saveAppPrefs({ recentFiles: [] })
+              buildAndSetApplicationMenu()
+            }
+          }
+        ]
+      : [{ label: isZh ? '暂无最近工程' : 'No Recent Projects', enabled: false }]
+
+  const template: MenuItemConstructorOptions[] = [
+    ...(process.platform === 'darwin'
+      ? [
+          {
+            label: 'OpenEditroom',
+            submenu: [
+              { label: isZh ? '关于 OpenEditroom' : 'About OpenEditroom', click: () => showAboutDialog() },
+              { type: 'separator' as const },
+              { label: isZh ? '设置…' : 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenuAction('settings') },
+              { label: isZh ? '检查更新…' : 'Check for Updates…', click: () => sendMenuAction('checkUpdates') },
+              { type: 'separator' as const },
+              { role: 'quit' as const }
+            ]
+          }
+        ]
+      : []),
+    {
+      label: isZh ? '文件(&F)' : '&File',
+      submenu: [
+        { label: isZh ? '新建标签页' : 'New Project Tab', accelerator: 'CmdOrCtrl+N', click: () => sendMenuAction('newTab') },
+        { label: isZh ? '打开工程…' : 'Open Project…', accelerator: 'CmdOrCtrl+O', click: () => sendMenuAction('openProject') },
+        { label: isZh ? '打开最近' : 'Open Recent', submenu: recentSubmenu },
+        { type: 'separator' },
+        { label: isZh ? '保存' : 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenuAction('saveProject') },
+        { label: isZh ? '另存为…' : 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenuAction('saveProjectAs') },
+        { type: 'separator' },
+        { label: isZh ? '导入媒体…' : 'Import Media…', accelerator: 'CmdOrCtrl+I', click: () => sendMenuAction('importMedia') },
+        { label: isZh ? '导出成片…' : 'Export…', accelerator: 'CmdOrCtrl+E', click: () => sendMenuAction('openExport') },
+        { type: 'separator' },
+        { label: isZh ? '偏好设置…' : 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenuAction('settings') },
+        ...(process.platform !== 'darwin' ? [{ type: 'separator' as const }, { role: 'quit' as const, label: isZh ? '退出' : 'Quit' }] : [])
+      ]
+    },
+    {
+      label: isZh ? '编辑(&E)' : '&Edit',
+      submenu: [
+        // Intentionally omit hard-bound CmdOrCtrl+Z/X/C/V/D accelerators so native text inputs
+        // and user-customizable renderer shortcuts (useEditorShortcuts) are never hijacked.
+        { label: isZh ? '撤销' : 'Undo', click: () => sendMenuAction('undo') },
+        { label: isZh ? '重做' : 'Redo', click: () => sendMenuAction('redo') },
+        { type: 'separator' },
+        { label: isZh ? '剪切片段' : 'Cut Clips', click: () => sendMenuAction('cutClips') },
+        { label: isZh ? '复制片段' : 'Copy Clips', click: () => sendMenuAction('copyClips') },
+        { label: isZh ? '粘贴片段' : 'Paste Clips', click: () => sendMenuAction('pasteClips') },
+        { label: isZh ? '创建副本' : 'Duplicate Clips', click: () => sendMenuAction('duplicateClips') },
+        { type: 'separator' },
+        { label: isZh ? '删除' : 'Delete', click: () => sendMenuAction('deleteClips') },
+        { label: isZh ? '波纹删除' : 'Ripple Delete', click: () => sendMenuAction('rippleDeleteClips') }
+      ]
+    },
+    {
+      label: isZh ? '时间轴(&T)' : '&Timeline',
+      submenu: [
+        { label: isZh ? '在播放头切分' : 'Split at Playhead', click: () => sendMenuAction('split') },
+        { label: isZh ? '波纹裁剪前端' : 'Ripple Trim Head', click: () => sendMenuAction('rippleTrimHead') },
+        { label: isZh ? '波纹裁剪后端' : 'Ripple Trim Tail', click: () => sendMenuAction('rippleTrimTail') },
+        { type: 'separator' },
+        { label: isZh ? '添加标题文字' : 'Add Title', click: () => sendMenuAction('addTitle') },
+        { label: isZh ? '添加纯色背景' : 'Add Solid', click: () => sendMenuAction('addSolid') },
+        { label: isZh ? '消除空隙' : 'Close Gaps', click: () => sendMenuAction('closeGaps') },
+        { type: 'separator' },
+        { label: isZh ? '放大时间轴' : 'Zoom In', click: () => sendMenuAction('zoomIn') },
+        { label: isZh ? '缩小时间轴' : 'Zoom Out', click: () => sendMenuAction('zoomOut') },
+        { label: isZh ? '适配窗口' : 'Zoom to Fit', click: () => sendMenuAction('zoomFit') }
+      ]
+    },
+    {
+      label: isZh ? '视图(&V)' : '&View',
+      submenu: [
+        { label: isZh ? '切换全屏预览' : 'Toggle Fullscreen Preview', click: () => sendMenuAction('toggleFullscreen') },
+        { label: isZh ? '切换安全框/参考线' : 'Toggle Safe Area Guides', click: () => sendMenuAction('toggleGuides') },
+        { label: isZh ? '开关音频擦洗' : 'Toggle Audio Scrubbing', click: () => sendMenuAction('toggleAudioScrub') },
+        { type: 'separator' },
+        { label: isZh ? '快捷键速查' : 'Keyboard Shortcuts', click: () => sendMenuAction('shortcuts') }
+      ]
+    },
+    {
+      label: isZh ? '帮助(&H)' : '&Help',
+      submenu: [
+        { label: isZh ? '检查更新…' : 'Check for Updates…', click: () => sendMenuAction('checkUpdates') },
+        { type: 'separator' },
+        { label: isZh ? '关于 OpenEditroom（含 FFmpeg LGPL 致谢）' : 'About OpenEditroom (FFmpeg LGPL Notice)', click: () => showAboutDialog() }
+      ]
+    }
+  ]
+
+  try {
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+  } catch {
+    // ignore in headless test environments
+  }
+}
+
 function createWindow(): BrowserWindow {
   const workArea = screen.getPrimaryDisplay().workAreaSize
   const initialWidth = Math.min(1480, Math.max(960, Math.floor(workArea.width * 0.94)))
   const initialHeight = Math.min(940, Math.max(600, Math.floor(workArea.height * 0.92)))
 
+  const iconPath = locateAppIconPath()
   const mainWindow = new BrowserWindow({
     width: initialWidth,
     height: initialHeight,
     minWidth: 960,
     minHeight: 600,
     show: true,
+    icon: iconPath ? nativeImage.createFromPath(iconPath) : undefined,
     backgroundColor: '#0A0A0A',
     titleBarStyle: 'hidden',
     titleBarOverlay:
@@ -305,7 +508,22 @@ app.commandLine.appendSwitch('proxy-bypass-list', '127.0.0.1;localhost;::1')
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock && !allowMultiInstance) return
-  Menu.setApplicationMenu(null)
+  buildAndSetApplicationMenu()
+
+  desktopUpdater = new DesktopUpdater((status: UpdaterStatus) => {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send('updater:status', status)
+    }
+  })
+  ipcMain.handle('updater:status', () => desktopUpdater?.getStatus() ?? null)
+  ipcMain.handle('updater:check', () => desktopUpdater?.checkForUpdates(true) ?? null)
+  ipcMain.handle('updater:download', () => desktopUpdater?.downloadUpdate() ?? null)
+  ipcMain.handle('updater:install', () => desktopUpdater?.installUpdate() ?? { ok: false, error: 'Updater not initialized' })
+  ipcMain.handle('updater:set-auto-check', (_ev, enabled: boolean) => desktopUpdater?.setAutoCheck(Boolean(enabled)) ?? null)
+  ipcMain.handle('help:about', () => {
+    showAboutDialog()
+    return true
+  })
 
   ipcMain.handle('engine:status', () => getEngineStatus())
 
@@ -452,6 +670,252 @@ app.whenReady().then(() => {
     return result
   })
 
+  ipcMain.handle('fs:file-exists', (_ev, filePath: string) => {
+    if (!filePath || typeof filePath !== 'string') return false
+    try {
+      return existsSync(filePath)
+    } catch {
+      return false
+    }
+  })
+
+  ipcMain.handle('fs:stat-files', (_ev, paths: string[]) => {
+    const result: Record<string, { exists: boolean; mtimeMs: number; size: number }> = {}
+    if (!Array.isArray(paths)) return result
+    for (const p of paths) {
+      if (typeof p !== 'string' || !p) continue
+      try {
+        const st = statSync(p)
+        result[p] = { exists: true, mtimeMs: st.mtimeMs, size: st.size }
+      } catch {
+        result[p] = { exists: false, mtimeMs: 0, size: 0 }
+      }
+    }
+    return result
+  })
+
+  const ALLOWED_DROP_MEDIA_EXTS = new Set([
+    '.mp4', '.mov', '.mkv', '.webm', '.avi', '.mxf', '.ts', '.mts', '.m2ts',
+    '.wav', '.mp3', '.aac', '.m4a', '.flac', '.ogg', '.opus',
+    '.png', '.jpg', '.jpeg', '.webp'
+  ])
+
+  ipcMain.handle('media:scan-paths', (_ev, rawPaths: string[]) => {
+    const files: string[] = []
+    const folderGroups: Array<{ name: string; files: string[] }> = []
+    if (!Array.isArray(rawPaths)) return { files, folderGroups }
+
+    const walkDir = (dirPath: string, bucket: string[], depth = 0): void => {
+      if (depth > 6 || bucket.length > 500) return
+      let entries: string[] = []
+      try {
+        entries = readdirSync(dirPath).sort((a, b) => a.localeCompare(b))
+      } catch {
+        return
+      }
+      for (const name of entries) {
+        if (name.startsWith('.')) continue
+        const full = join(dirPath, name)
+        try {
+          const st = statSync(full)
+          if (st.isDirectory()) {
+            walkDir(full, bucket, depth + 1)
+          } else if (st.isFile() && ALLOWED_DROP_MEDIA_EXTS.has(extname(name).toLowerCase())) {
+            bucket.push(full)
+          }
+        } catch {
+          // ignore unreadable entries
+        }
+      }
+    }
+
+    for (const raw of rawPaths) {
+      if (!raw || typeof raw !== 'string') continue
+      try {
+        const abs = resolve(raw)
+        const st = statSync(abs)
+        if (st.isDirectory()) {
+          const bucket: string[] = []
+          walkDir(abs, bucket, 0)
+          if (bucket.length > 0) {
+            folderGroups.push({ name: basename(abs) || 'Folder', files: bucket })
+            files.push(...bucket)
+          }
+        } else if (st.isFile()) {
+          files.push(abs)
+        }
+      } catch {
+        // ignore missing path
+      }
+    }
+    return { files: Array.from(new Set(files)), folderGroups }
+  })
+
+  ipcMain.handle('export:pick-dir', async (_ev, defaultDir?: string) => {
+    const res = await dialog.showOpenDialog({
+      title: 'Select Export Folder',
+      defaultPath: defaultDir && existsSync(defaultDir) ? defaultDir : app.getPath('videos'),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    const picked = res.filePaths[0]
+    saveAppPrefs({ lastExportDir: picked })
+    return picked
+  })
+
+  ipcMain.handle('export:default-dir', () => {
+    const saved = loadAppPrefs().lastExportDir
+    if (saved && existsSync(saved)) return saved
+    try {
+      return app.getPath('videos')
+    } catch {
+      return app.getPath('downloads')
+    }
+  })
+
+  const resolveAiCacheRoot = (): string => {
+    const envDir = process.env.OPENEDITROOM_CACHE_DIR
+    if (envDir && envDir.trim()) return envDir.trim()
+    if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+      return join(process.env.LOCALAPPDATA, 'OpenEditroom')
+    }
+    if (process.platform !== 'win32' && process.env.HOME) {
+      return join(process.env.HOME, '.cache', 'OpenEditroom')
+    }
+    return join(tmpdir(), 'OpenEditroomCache')
+  }
+
+  // Exact 64-bit FNV-1a UTF-8 hash matching native/ai/src/media_intelligence.cpp::fnv1a_cache_key
+  const fnv1a64Hex = (str: string): string => {
+    const bytes = Buffer.from(str, 'utf8')
+    let hash = 0xcbf29ce484222325n
+    const prime = 0x100000001b3n
+    const mask = 0xffffffffffffffffn
+    for (let i = 0; i < bytes.length; i++) {
+      hash = ((hash ^ BigInt(bytes[i])) * prime) & mask
+    }
+    return hash.toString(16)
+  }
+
+  const parseSidecarSubtitles = (raw: string): Array<{ start: number; end: number; text: string }> => {
+    const parseTs = (ts: string): number => {
+      const s = ts.trim().replace(',', '.')
+      const parts = s.split(':')
+      if (parts.length === 3) return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2])
+      if (parts.length === 2) return Number(parts[0]) * 60 + Number(parts[1])
+      return 0
+    }
+    const words: Array<{ start: number; end: number; text: string }> = []
+    const blocks = raw.replace(/\r\n/g, '\n').split(/\n{2,}/)
+    for (const blk of blocks) {
+      const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean)
+      const timeIdx = lines.findIndex((l) => l.includes('-->'))
+      if (timeIdx < 0) continue
+      const [sPart, ePart] = lines[timeIdx].split('-->')
+      const start = parseTs(sPart || '')
+      const end = parseTs((ePart || '').split(/\s+/)[0] || '')
+      const body = lines
+        .slice(timeIdx + 1)
+        .join(' ')
+        .replace(/<[^>]+>/g, '')
+        .trim()
+      if (!body || end <= start) continue
+      const tokens = body.split(/\s+/).filter(Boolean)
+      const step = (end - start) / Math.max(1, tokens.length)
+      tokens.forEach((tok, idx) => {
+        words.push({ start: start + idx * step, end: start + (idx + 1) * step, text: tok })
+      })
+    }
+    return words
+  }
+
+  ipcMain.handle('captions:read-transcripts', async (_ev, assetPaths: string[], projectFilePath?: string) => {
+    const out: Record<string, Array<{ start: number; end: number; text: string }>> = {}
+    if (!Array.isArray(assetPaths)) return out
+    const aiCacheTranscriptsDir = join(resolveAiCacheRoot(), 'Transcripts')
+    const searchDirs: string[] = [aiCacheTranscriptsDir]
+    if (projectFilePath) {
+      searchDirs.push(join(dirname(projectFilePath), 'Transcripts'))
+      searchDirs.push(dirname(projectFilePath))
+    }
+    searchDirs.push(join(app.getPath('userData'), 'Transcripts'))
+    searchDirs.push(join(tmpdir(), 'OpenEditroomCache', 'Transcripts'))
+
+    for (const ap of assetPaths) {
+      if (!ap || typeof ap !== 'string') continue
+      const stem = basename(ap, extname(ap))
+      const candidates: string[] = []
+
+      // 1. Exact C++ fnv1a_cache_key(file_path|size|mtime_ticks).json lookup in ai_cache_root()/Transcripts
+      try {
+        const st = await fsp.stat(ap, { bigint: true })
+        const sizeStr = st.size.toString()
+        const tickVariants: bigint[] =
+          process.platform === 'win32'
+            ? [116444736000000000n + st.mtimeNs / 100n]
+            : [st.mtimeNs, st.mtimeNs - 6437664000000000000n]
+        const pathVariants = Array.from(new Set([ap, ap.replace(/\\/g, '/'), ap.replace(/\//g, '\\')]))
+        for (const pv of pathVariants) {
+          for (const tv of tickVariants) {
+            const key = fnv1a64Hex(`${pv}|${sizeStr}|${tv.toString()}`)
+            candidates.push(join(aiCacheTranscriptsDir, `${key}.json`))
+          }
+        }
+      } catch {
+        const key = fnv1a64Hex(`${ap}|0|0`)
+        candidates.push(join(aiCacheTranscriptsDir, `${key}.json`))
+      }
+
+      // 2. Named sidecar JSONs & userData/project Transcripts
+      candidates.push(
+        join(dirname(ap), 'Transcripts', `${stem}.json`),
+        join(dirname(ap), `${stem}.transcript.json`),
+        ...searchDirs.map((d) => join(d, `${stem}.json`))
+      )
+
+      let loaded = false
+      for (const cand of candidates) {
+        if (!existsSync(cand)) continue
+        try {
+          const parsed = JSON.parse(await fsp.readFile(cand, 'utf-8')) as {
+            words?: Array<{ start?: number; end?: number; text?: string; word?: string }>
+          }
+          if (Array.isArray(parsed.words) && parsed.words.length > 0) {
+            out[ap] = parsed.words
+              .map((w) => ({
+                start: Number(w.start) || 0,
+                end: Number(w.end) || (Number(w.start) || 0) + 0.2,
+                text: String(w.text ?? w.word ?? '').trim()
+              }))
+              .filter((w) => w.text.length > 0)
+            loaded = true
+            break
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+
+      // 3. Fallback to sidecar .srt / .vtt next to media asset
+      if (!loaded) {
+        for (const ext of ['.srt', '.vtt']) {
+          const sidecar = join(dirname(ap), `${stem}${ext}`)
+          if (!existsSync(sidecar)) continue
+          try {
+            const words = parseSidecarSubtitles(await fsp.readFile(sidecar, 'utf-8'))
+            if (words.length > 0) {
+              out[ap] = words
+              break
+            }
+          } catch {
+            // ignore malformed sidecar
+          }
+        }
+      }
+    }
+    return out
+  })
+
   ipcMain.handle('media:show-in-folder', (_ev, filePath: string) => {
     if (!filePath || typeof filePath !== 'string') return false
     try {
@@ -591,9 +1055,45 @@ app.whenReady().then(() => {
   ipcMain.handle('audio:control', (_ev, cmd: string, ...args: unknown[]) => {
     const addon = getNativeAddon()
     if (!addon) {
-      return { timelineSec: 0, playing: false, peakL: 0, peakR: 0, rmsL: 0, rmsR: 0, clipped: false }
+      return { timelineSec: 0, playing: false, peakL: 0, peakR: 0, rmsL: 0, rmsR: 0, clipped: false, tracks: {} }
     }
-    return addon.audioControl(cmd, ...args)
+    const snap = addon.audioControl(cmd, ...args)
+    if ((cmd === 'poll' || cmd === 'scrub') && !snap.tracks && addon.getAudioMeters) {
+      try {
+        const meters = addon.getAudioMeters()
+        if (meters && meters.tracks) {
+          return { ...snap, tracks: meters.tracks }
+        }
+      } catch {
+        // ignore optional meter error
+      }
+    }
+    return snap
+  })
+
+  ipcMain.handle('audio:meters', () => {
+    const addon = getNativeAddon()
+    if (!addon) {
+      return { timelineSec: 0, playing: false, peakL: 0, peakR: 0, rmsL: 0, rmsR: 0, clipped: false, tracks: {} }
+    }
+    if (addon.getAudioMeters) {
+      try {
+        return addon.getAudioMeters()
+      } catch {
+        // fallback to audioControl poll
+      }
+    }
+    return addon.audioControl('poll')
+  })
+
+  ipcMain.handle('ai:enhance-progress', (_ev, assetId?: string) => {
+    const addon = getNativeAddon()
+    if (!addon?.getEnhanceProgress) return { active: false, progress: 0 }
+    try {
+      return addon.getEnhanceProgress(assetId)
+    } catch {
+      return { active: false, progress: 0 }
+    }
   })
 
   ipcMain.handle('project:open-dialog', async () => {
@@ -604,6 +1104,7 @@ app.whenReady().then(() => {
     })
     if (res.canceled || res.filePaths.length === 0) return null
     const filePath = res.filePaths[0]
+    recordRecentProject(filePath)
     return { filePath, content: readFileSync(filePath, 'utf-8') }
   })
 
@@ -613,6 +1114,7 @@ app.whenReady().then(() => {
       const abs = resolve(filePath)
       if (!existsSync(abs)) return null
       const content = await fsp.readFile(abs, 'utf-8')
+      recordRecentProject(abs)
       return { filePath: abs, content }
     } catch {
       return null
@@ -748,6 +1250,7 @@ app.whenReady().then(() => {
       }
       writeFileSync(res.filePath, roomJson, 'utf-8')
     }
+    recordRecentProject(res.filePath)
     return res.filePath
   })
 
@@ -793,22 +1296,30 @@ app.whenReady().then(() => {
         upscaleFsr1?: boolean
         quality?: 'high' | 'web'
         noAudio?: boolean
+        outputPath?: string
       }
     ) => {
       const addon = getNativeAddon()
       if (!addon) return { ok: false, error: 'Native addon not loaded', encoder: '', framesWritten: 0, durationSec: 0 }
       const ext = opts.format === 'wav' ? 'wav' : opts.format === 'mov' ? 'mov' : 'mp4'
-      const saveRes = await dialog.showSaveDialog({
-        title: `Export ${ext.toUpperCase()}`,
-        defaultPath: `${opts.suggestedName}.${ext}`,
-        filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
-      })
-      if (saveRes.canceled || !saveRes.filePath) {
-        return { ok: false, error: 'Canceled', encoder: '', framesWritten: 0, durationSec: 0 }
+      let targetOutputPath = typeof opts.outputPath === 'string' && opts.outputPath.trim() ? resolve(opts.outputPath.trim()) : ''
+      if (!targetOutputPath) {
+        const saveRes = await dialog.showSaveDialog({
+          title: `Export ${ext.toUpperCase()}`,
+          defaultPath: `${opts.suggestedName}.${ext}`,
+          filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) {
+          return { ok: false, error: 'Canceled', encoder: '', framesWritten: 0, durationSec: 0 }
+        }
+        targetOutputPath = saveRes.filePath
+      } else {
+        mkdirSync(dirname(targetOutputPath), { recursive: true })
       }
+      saveAppPrefs({ lastExportDir: dirname(targetOutputPath) })
       const noAudio = Boolean(opts.noAudio)
       const nativeOpts: Record<string, unknown> = {
-        outputPath: saveRes.filePath,
+        outputPath: targetOutputPath,
         format: opts.format,
         codec: opts.codec,
         colorSpace: opts.colorSpace ?? 'sdr',
@@ -854,22 +1365,30 @@ app.whenReady().then(() => {
         upscaleFsr1?: boolean
         quality?: 'high' | 'web'
         noAudio?: boolean
+        outputPath?: string
       }
     ) => {
       const addon = getNativeAddon()
       if (!addon || !exportQueue) return { ok: false, canceled: false, error: 'Native addon not loaded' }
       const ext = opts.format === 'wav' ? 'wav' : opts.format === 'mov' ? 'mov' : 'mp4'
-      const saveRes = await dialog.showSaveDialog({
-        title: `Export ${ext.toUpperCase()}`,
-        defaultPath: `${opts.suggestedName}.${ext}`,
-        filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
-      })
-      if (saveRes.canceled || !saveRes.filePath) {
-        return { ok: false, canceled: true, error: 'Canceled' }
+      let targetOutputPath = typeof opts.outputPath === 'string' && opts.outputPath.trim() ? resolve(opts.outputPath.trim()) : ''
+      if (!targetOutputPath) {
+        const saveRes = await dialog.showSaveDialog({
+          title: `Export ${ext.toUpperCase()}`,
+          defaultPath: `${opts.suggestedName}.${ext}`,
+          filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) {
+          return { ok: false, canceled: true, error: 'Canceled' }
+        }
+        targetOutputPath = saveRes.filePath
+      } else {
+        mkdirSync(dirname(targetOutputPath), { recursive: true })
       }
+      saveAppPrefs({ lastExportDir: dirname(targetOutputPath) })
       const noAudio = Boolean(opts.noAudio)
       const nativeOpts: Record<string, unknown> = {
-        outputPath: saveRes.filePath,
+        outputPath: targetOutputPath,
         format: opts.format,
         codec: opts.codec,
         colorSpace: opts.colorSpace ?? 'sdr',
@@ -886,7 +1405,7 @@ app.whenReady().then(() => {
       if (opts.quality) nativeOpts.quality = opts.quality
 
       const job = exportQueue.enqueue(roomJson, nativeOpts, {
-        outputPath: saveRes.filePath,
+        outputPath: targetOutputPath,
         format: opts.format,
         codec: opts.codec,
         width: opts.width,
@@ -1520,7 +2039,13 @@ app.whenReady().then(() => {
   ipcMain.handle('magic:get-config', () => loadMagicConfig())
   ipcMain.handle('magic:set-config', (_ev, patch: Partial<MagicConfig>) => saveMagicConfig(patch))
   ipcMain.handle('settings:get-prefs', () => loadAppPrefs())
-  ipcMain.handle('settings:set-prefs', (_ev, patch: Partial<AppPrefs>) => saveAppPrefs(patch))
+  ipcMain.handle('settings:set-prefs', (_ev, patch: Partial<AppPrefs>) => {
+    const saved = saveAppPrefs(patch)
+    if (patch.language !== undefined || patch.recentFiles !== undefined) {
+      buildAndSetApplicationMenu()
+    }
+    return saved
+  })
   ipcMain.handle('magic:detect-models', () => detectLocalModels())
   ipcMain.handle('magic:run', (_ev, req: MagicRunRequest) => runMagicPrompt(req, magicCallbacks))
   ipcMain.handle('magic:abort', () => abortMagic(magicCallbacks))
@@ -1653,6 +2178,7 @@ app.whenReady().then(() => {
       magicCallbacks.onMagicStage
     )
     mcpServer.start()
+    desktopUpdater?.maybeCheckOnStartup()
   })
 
   app.on('activate', () => {

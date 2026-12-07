@@ -1,7 +1,7 @@
 {
   "name": "openeditroom",
   "private": true,
-  "version": "1.3.1",
+  "version": "1.4.0",
   "description": "Fast, open-source, AI-native cross-platform video editor (Windows-first)",
   "license": "MIT",
   "scripts": {
@@ -16,6 +16,7 @@
     "demo:cases": "node scripts/run-community-cases.mjs",
     "dev": "pnpm --filter @openeditroom/desktop dev",
     "typecheck": "pnpm --filter @openeditroom/desktop typecheck",
+    "test:unit": "pnpm --filter @openeditroom/desktop test:unit",
     "build": "pnpm --filter @openeditroom/desktop build",
     "dist:win": "npx --yes electron-builder --config apps/desktop/electron-builder.yml --projectDir apps/desktop --win nsis portable"
   },

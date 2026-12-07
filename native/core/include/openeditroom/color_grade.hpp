@@ -57,6 +57,29 @@ std::vector<uint8_t> bake_combined_lut32_rgba8(
     SourceColorSpace source_space = SourceColorSpace::Standard
 );
 
+/// Converts IEEE-754 float32 to IEEE-754 binary16 (half-float) bits for RGBA16Float GPU textures.
+uint16_t float32_to_float16_bits(float v);
+float float16_bits_to_float32(uint16_t h);
+
+/// High-precision 64^3 Float32 3D LUT combining SourceColorSpace -> ColorGrade -> HueSaturation -> Levels.
+/// When `linear_output == true`, converts final RGB through exact Rec.709 EOTF into linear light for RGBA16Float compositing.
+std::vector<float> bake_combined_lut64_rgba32f(
+    const ColorGrade& grade,
+    const std::optional<HueSaturation>& hue_sat,
+    const std::optional<LevelsAdjust>& levels,
+    SourceColorSpace source_space = SourceColorSpace::Standard,
+    bool linear_output = true
+);
+
+/// Packed 64^3 RGBA16Float (uint16_t half-float) 3D LUT ready for hardware trilinear WebGPU sampling.
+std::vector<uint16_t> bake_combined_lut64_rgba16f(
+    const ColorGrade& grade,
+    const std::optional<HueSaturation>& hue_sat,
+    const std::optional<LevelsAdjust>& levels,
+    SourceColorSpace source_space = SourceColorSpace::Standard,
+    bool linear_output = true
+);
+
 /// Evaluates green/blue screen chroma key with spill suppression, returning {r, g, b, alpha}.
 std::array<double, 4> evaluate_chroma_key(const RGB3& rgb, const ChromaKey& key);
 

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -698,6 +699,132 @@ std::vector<uint8_t> bake_combined_lut32_rgba8(
         }
     }
     return data;
+}
+
+uint16_t float32_to_float16_bits(float v) {
+    uint32_t f = 0;
+    std::memcpy(&f, &v, sizeof(f));
+    const uint32_t sign = (f >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((f >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = f & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+float float16_bits_to_float32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t f = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            f = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+namespace {
+double rec709_eotf_lin(double v) {
+    v = clamp01(v);
+    return (v < 0.081) ? (v / 4.5) : std::pow((v + 0.099) / 1.099, 1.0 / 0.45);
+}
+} // namespace
+
+std::vector<float> bake_combined_lut64_rgba32f(
+    const ColorGrade& grade,
+    const std::optional<HueSaturation>& hue_sat,
+    const std::optional<LevelsAdjust>& levels,
+    SourceColorSpace source_space,
+    bool linear_output
+) {
+    constexpr int N = 64;
+    std::vector<float> data(static_cast<size_t>(N) * N * N * 4);
+    const bool has_src = (source_space != SourceColorSpace::Standard);
+    const bool has_hs = hue_sat.has_value() && hue_sat->on && !hue_sat->shifts.empty();
+    const bool has_lv = levels.has_value() && levels->on && !levels->is_neutral();
+    const double mix = clamp01(grade.look_intensity);
+    const bool has_look = !grade.off && mix > 0.0 && grade.look.has_value() && !grade.look->empty();
+    const bool is_builtin = has_look && ColorGrade::is_known_look(*grade.look);
+    std::shared_ptr<const CubeLUT> cube = (has_look && !is_builtin) ? get_cached_cube_lut(*grade.look) : nullptr;
+
+    size_t idx = 0;
+    for (int bi = 0; bi < N; ++bi) {
+        const double bf = static_cast<double>(bi) / (N - 1);
+        for (int gi = 0; gi < N; ++gi) {
+            const double gf = static_cast<double>(gi) / (N - 1);
+            for (int ri = 0; ri < N; ++ri) {
+                const double rf = static_cast<double>(ri) / (N - 1);
+                RGB3 c = has_src ? convert_source_to_rec709(source_space, {rf, gf, bf}) : RGB3{rf, gf, bf};
+                if (!grade.off) {
+                    if (is_builtin) {
+                        if (auto looked = apply_built_in_look(*grade.look, c)) {
+                            c = {
+                                c[0] + ((*looked)[0] - c[0]) * mix,
+                                c[1] + ((*looked)[1] - c[1]) * mix,
+                                c[2] + ((*looked)[2] - c[2]) * mix
+                            };
+                        }
+                    } else if (cube) {
+                        const RGB3 looked = cube->sample(c);
+                        c = {
+                            c[0] + (looked[0] - c[0]) * mix,
+                            c[1] + (looked[1] - c[1]) * mix,
+                            c[2] + (looked[2] - c[2]) * mix
+                        };
+                    }
+                    c = grade.apply_rgb(c);
+                }
+                if (has_hs) c = apply_hue_saturation(c, *hue_sat);
+                if (has_lv) c = apply_levels(c, *levels);
+                if (linear_output) {
+                    data[idx++] = static_cast<float>(rec709_eotf_lin(c[0]));
+                    data[idx++] = static_cast<float>(rec709_eotf_lin(c[1]));
+                    data[idx++] = static_cast<float>(rec709_eotf_lin(c[2]));
+                } else {
+                    data[idx++] = static_cast<float>(clamp01(c[0]));
+                    data[idx++] = static_cast<float>(clamp01(c[1]));
+                    data[idx++] = static_cast<float>(clamp01(c[2]));
+                }
+                data[idx++] = 1.0f;
+            }
+        }
+    }
+    return data;
+}
+
+std::vector<uint16_t> bake_combined_lut64_rgba16f(
+    const ColorGrade& grade,
+    const std::optional<HueSaturation>& hue_sat,
+    const std::optional<LevelsAdjust>& levels,
+    SourceColorSpace source_space,
+    bool linear_output
+) {
+    const auto f32 = bake_combined_lut64_rgba32f(grade, hue_sat, levels, source_space, linear_output);
+    std::vector<uint16_t> out(f32.size());
+    for (size_t i = 0; i < f32.size(); ++i) {
+        out[i] = float32_to_float16_bits(f32[i]);
+    }
+    return out;
 }
 
 std::array<double, 4> evaluate_chroma_key(const RGB3& rgb, const ChromaKey& key) {

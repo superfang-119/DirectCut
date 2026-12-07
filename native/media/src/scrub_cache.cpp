@@ -4,8 +4,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
+
+namespace fs = std::filesystem;
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -233,55 +237,234 @@ bool ScrubCache::build(
     float target_fps,
     uint32_t max_long_edge
 ) {
+    auto permit = BlockingWork::shared().acquire();
+    PlaybackGate::shared().wait_until_idle();
+
     VideoDecoderStream dec;
     if (!dec.open(media_path, max_long_edge, true)) return false;
 
     const double dur = std::max(0.05, dec.duration());
-    const uint32_t count = std::max<uint32_t>(1, static_cast<uint32_t>(std::ceil(dur * target_fps)));
+    const float safe_fps = std::clamp(target_fps, 1.0f, 60.0f);
+    const uint32_t max_count = std::max<uint32_t>(1, static_cast<uint32_t>(std::ceil(dur * safe_fps)));
 
-    std::vector<std::vector<uint8_t>> jpegs;
-    jpegs.reserve(count);
+    const fs::path dst_path = utf8_to_path(cache_path);
+    std::error_code ec;
+    if (dst_path.has_parent_path()) {
+        fs::create_directories(dst_path.parent_path(), ec);
+    }
+    const fs::path tmp_path = utf8_to_path(cache_path + ".tmp");
+
+    // Stream frames directly to disk so long 4K videos use O(1) RAM instead of buffering all JPEGs in memory.
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+
+    ScrubHeader hdr{};
+    std::memcpy(hdr.magic, "OERS", 4);
+    hdr.version = 2;
+    hdr.fps = safe_fps;
+    hdr.width = 0;
+    hdr.height = 0;
+    hdr.frame_count = 0;
+
+    std::vector<uint64_t> offsets(static_cast<size_t>(max_count) + 1u, 0);
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(offsets.data()), static_cast<std::streamsize>(offsets.size() * sizeof(uint64_t)));
+    if (!ofs.good()) {
+        ofs.close();
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+
+    uint64_t cur_offset = sizeof(ScrubHeader) + static_cast<uint64_t>(offsets.size()) * sizeof(uint64_t);
+    uint32_t written = 0;
     uint32_t w = 0, h = 0;
     MjpegEncoderSession enc;
+    std::vector<uint8_t> jpg;
+    StallGuard guard(15.0);
 
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < max_count; ++i) {
         PlaybackGate::shared().wait_until_idle();
-        const double t = static_cast<double>(i) / target_fps;
+        if (guard.is_stalled()) break;
+        const double t = static_cast<double>(i) / safe_fps;
         std::shared_ptr<const VideoFrameRGBA> frame;
         if (!dec.decode_at_shared(t, frame) || !frame) break;
         w = frame->width;
         h = frame->height;
-        std::vector<uint8_t> jpg;
-        if (!enc.encode(*frame, jpg)) return false;
-        jpegs.push_back(std::move(jpg));
+        jpg.clear();
+        if (!enc.encode(*frame, jpg) || jpg.empty()) {
+            ofs.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        offsets[written] = cur_offset;
+        ofs.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+        if (!ofs.good()) {
+            ofs.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        cur_offset += static_cast<uint64_t>(jpg.size());
+        ++written;
+        guard.tick();
     }
-    if (jpegs.empty()) return false;
 
-    ScrubHeader hdr{};
-    std::memcpy(hdr.magic, "OERS", 4);
-    hdr.version = 1;
-    hdr.fps = target_fps;
+    if (written == 0) {
+        ofs.close();
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+
+    offsets[written] = cur_offset;
     hdr.width = w;
     hdr.height = h;
-    hdr.frame_count = static_cast<uint32_t>(jpegs.size());
+    hdr.frame_count = written;
 
-    const uint64_t data_start = sizeof(ScrubHeader) + static_cast<uint64_t>(hdr.frame_count + 1) * sizeof(uint64_t);
-    std::vector<uint64_t> offsets(hdr.frame_count + 1, 0);
-    uint64_t cur = data_start;
-    for (uint32_t i = 0; i < hdr.frame_count; ++i) {
-        offsets[i] = cur;
-        cur += jpegs[i].size();
-    }
-    offsets[hdr.frame_count] = cur;
-
-    std::ofstream ofs(utf8_to_path(cache_path), std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
+    // Backpatch finalized header and compact offsets table at offset 0.
+    ofs.seekp(0, std::ios::beg);
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-    ofs.write(reinterpret_cast<const char*>(offsets.data()), static_cast<std::streamsize>(offsets.size() * sizeof(uint64_t)));
-    for (const auto& j : jpegs) {
-        ofs.write(reinterpret_cast<const char*>(j.data()), static_cast<std::streamsize>(j.size()));
+    ofs.write(reinterpret_cast<const char*>(offsets.data()), static_cast<std::streamsize>(static_cast<size_t>(written + 1) * sizeof(uint64_t)));
+    ofs.flush();
+    const bool write_ok = ofs.good();
+    ofs.close();
+    if (!write_ok) {
+        fs::remove(tmp_path, ec);
+        return false;
     }
-    return ofs.good();
+
+    // Release any open mmap handle targeting the same cache file before atomic replace on Windows.
+    clear_shared_pool();
+    fs::remove(dst_path, ec);
+    ec.clear();
+    fs::rename(tmp_path, dst_path, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+    if (dst_path.has_parent_path()) {
+        enforce_disk_lru(path_to_generic_utf8(dst_path.parent_path()), kDefaultMaxDiskBytes);
+    }
+    return true;
+}
+
+std::string ScrubCache::cache_path_for(const std::string& media_path) {
+    const fs::path dir = utf8_to_path(media_cache_root()) / "scrub";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return path_to_generic_utf8(dir / (media_file_stamp_key(media_path) + ".scrub"));
+}
+
+uint64_t ScrubCache::enforce_disk_lru(const std::string& cache_dir, uint64_t max_bytes) {
+    std::error_code ec;
+    const fs::path root = utf8_to_path(cache_dir);
+    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) return 0;
+
+    struct DiskItem {
+        fs::path path;
+        uint64_t size = 0;
+        fs::file_time_type mtime{};
+    };
+    std::vector<DiskItem> items;
+    uint64_t total_bytes = 0;
+
+    for (const auto& entry : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = path_to_utf8(entry.path().extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext != ".scrub" && ext != ".strip" && ext != ".wave") continue;
+        const uint64_t sz = entry.file_size(ec);
+        if (ec) { ec.clear(); continue; }
+        const auto mt = entry.last_write_time(ec);
+        if (ec) { ec.clear(); continue; }
+        items.push_back({entry.path(), sz, mt});
+        total_bytes += sz;
+    }
+    if (total_bytes <= max_bytes) return 0;
+
+    std::sort(items.begin(), items.end(), [](const DiskItem& a, const DiskItem& b) {
+        return a.mtime < b.mtime;
+    });
+
+    uint64_t removed = 0;
+    for (const auto& it : items) {
+        if (total_bytes <= max_bytes) break;
+        ec.clear();
+        if (fs::remove(it.path, ec) && !ec) {
+            total_bytes = (total_bytes >= it.size) ? (total_bytes - it.size) : 0;
+            removed += it.size;
+        }
+    }
+    return removed;
+}
+
+namespace {
+struct SharedScrubPool {
+    std::mutex mu;
+    struct Entry {
+        std::string cache_path;
+        std::shared_ptr<ScrubCache> cache;
+        uint64_t last_used = 0;
+    };
+    std::vector<Entry> entries;
+    uint64_t tick = 0;
+};
+
+SharedScrubPool& shared_scrub_pool() {
+    static SharedScrubPool pool;
+    return pool;
+}
+} // namespace
+
+void ScrubCache::clear_shared_pool() {
+    auto& pool = shared_scrub_pool();
+    std::lock_guard<std::mutex> lk(pool.mu);
+    pool.entries.clear();
+}
+
+bool ScrubCache::try_decode_cached_shared(
+    const std::string& media_path,
+    double time_sec,
+    uint32_t max_long_edge,
+    std::shared_ptr<const VideoFrameRGBA>& out_frame
+) {
+    // Only accelerate scrub/preview resolutions (<= 1280px); full-HD/4K exports always decode native source.
+    if (max_long_edge == 0 || max_long_edge > 1280u) return false;
+
+    const std::string cpath = cache_path_for(media_path);
+    std::error_code ec;
+    if (!fs::exists(utf8_to_path(cpath), ec)) return false;
+
+    std::shared_ptr<ScrubCache> cache;
+    {
+        auto& pool = shared_scrub_pool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        ++pool.tick;
+        for (auto& e : pool.entries) {
+            if (e.cache_path == cpath) {
+                e.last_used = pool.tick;
+                cache = e.cache;
+                break;
+            }
+        }
+        if (!cache) {
+            auto opened = std::make_shared<ScrubCache>();
+            if (!opened->open_mapped(cpath)) return false;
+            constexpr size_t kMaxMappedScrubs = 8;
+            if (pool.entries.size() >= kMaxMappedScrubs) {
+                auto victim = std::min_element(pool.entries.begin(), pool.entries.end(), [](const auto& a, const auto& b) {
+                    return a.last_used < b.last_used;
+                });
+                pool.entries.erase(victim);
+            }
+            pool.entries.push_back({cpath, opened, pool.tick});
+            cache = opened;
+        }
+    }
+
+    if (!cache || !cache->is_open()) return false;
+    auto frame = std::make_shared<VideoFrameRGBA>();
+    if (!cache->read_frame_at(time_sec, *frame) || frame->rgba.empty()) return false;
+    out_frame = std::move(frame);
+    return true;
 }
 
 bool ScrubCache::open_mapped(const std::string& cache_path) {
@@ -325,7 +508,9 @@ bool ScrubCache::open_mapped(const std::string& cache_path) {
 #endif
 
     std::memcpy(&impl_->header, impl_->base, sizeof(ScrubHeader));
-    if (std::memcmp(impl_->header.magic, "OERS", 4) != 0 || impl_->header.version != 1 || impl_->header.frame_count == 0) {
+    if (std::memcmp(impl_->header.magic, "OERS", 4) != 0 ||
+        (impl_->header.version != 1 && impl_->header.version != 2) ||
+        impl_->header.frame_count == 0) {
         impl_->close();
         return false;
     }
@@ -342,6 +527,8 @@ void ScrubCache::close() { impl_->close(); }
 bool ScrubCache::is_open() const { return impl_->base != nullptr; }
 uint32_t ScrubCache::frame_count() const { return impl_->header.frame_count; }
 float ScrubCache::fps() const { return impl_->header.fps; }
+uint32_t ScrubCache::width() const { return impl_->header.width; }
+uint32_t ScrubCache::height() const { return impl_->header.height; }
 
 bool ScrubCache::read_frame_at(double time_sec, VideoFrameRGBA& out_frame) const {
     if (!is_open()) return false;

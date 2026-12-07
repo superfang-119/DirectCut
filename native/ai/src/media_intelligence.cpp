@@ -20,6 +20,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char** environ;
@@ -83,45 +84,143 @@ bool same_stem_en(const std::string& a, const std::string& b) {
 
 const std::unordered_map<std::string, std::vector<std::string>>& scene_aliases() {
     static const std::unordered_map<std::string, std::vector<std::string>> kAliases = {
-        {"portal", {"door", "doorway", "entrance", "gate"}},
-        {"conveyance", {"vehicle", "transport"}},
-        {"people", {"person", "man", "woman", "guy", "girl", "friends", "crowd"}},
+        {"portal", {"door", "doorway", "entrance", "gate", "archway"}},
+        {"conveyance", {"vehicle", "transport", "commute"}},
+        {"people", {"person", "man", "woman", "guy", "girl", "friends", "crowd", "human", "humans", "人", "人物", "人像"}},
+        {"portrait", {"face", "person", "selfie", "headshot", "closeup", "人像", "特写", "人脸"}},
         {"adult", {"person", "man", "woman", "guy", "girl"}},
-        {"child", {"kid", "kids", "boy", "girl", "baby"}},
-        {"structure", {"building", "architecture"}},
-        {"housing", {"house", "home", "building"}},
-        {"building", {"house"}},
-        {"sky", {"clouds", "outdoors"}},
-        {"water body", {"water", "lake", "sea", "ocean"}},
-        {"swimming pool", {"pool", "swim"}},
-        {"automobile", {"car", "vehicle"}},
-        {"vehicle", {"car"}},
-        {"aircraft", {"plane", "airplane", "helicopter", "vehicle"}},
-        {"foliage", {"plants", "leaves", "trees", "nature", "outdoors"}},
-        {"plant", {"plants", "greenery", "nature"}},
-        {"food", {"meal", "eating", "dinner", "lunch", "breakfast"}},
-        {"drink", {"drinks", "cocktail", "bar"}},
-        {"concert", {"gig", "show", "music", "festival"}},
-        {"selfie", {"vlog", "talking"}},
-        {"sunset sunrise", {"sunset", "sunrise", "golden hour", "warm"}},
-        {"snow", {"winter", "cold"}},
-        {"beach", {"sand", "ocean", "sea"}},
-        {"dog", {"puppy"}},
-        {"cat", {"kitten"}},
-        {"celebration", {"party", "birthday", "celebrate", "festival"}},
-        {"cityscape", {"city", "skyline", "downtown", "urban"}},
-        {"street", {"city", "road"}},
-        {"night sky", {"stars", "night", "dark"}},
-        {"ocean", {"sea", "water"}},
-        {"lake", {"water"}},
-        {"forest", {"woods", "trees", "nature"}},
-        {"mountain", {"hills", "nature"}},
-        {"screenshot", {"screen", "recording", "document", "desktop"}},
-        {"laptop", {"computer", "screen"}},
-        {"bright", {"daylight", "sunny", "day"}},
-        {"dark", {"night", "lowkey", "shadow"}},
-        {"warm", {"indoor", "sunset", "golden"}},
-        {"cool", {"blue", "night", "cold"}}
+        {"child", {"kid", "kids", "boy", "girl", "baby", "toddler", "儿童", "小孩"}},
+        {"crowd", {"people", "audience", "group", "gathering", "人群"}},
+        {"structure", {"building", "architecture", "tower", "facade", "建筑"}},
+        {"housing", {"house", "home", "building", "apartment", "villa"}},
+        {"building", {"house", "architecture", "office", "tower", "大楼"}},
+        {"sky", {"clouds", "outdoors", "blue sky", "heaven", "weather", "天空", "蓝天"}},
+        {"cloud", {"clouds", "sky", "overcast", "cloudy", "云"}},
+        {"water body", {"water", "lake", "sea", "ocean", "river", "pond", "水"}},
+        {"swimming pool", {"pool", "swim", "swimming", "resort", "泳池"}},
+        {"river", {"stream", "creek", "water", "canal", "河流"}},
+        {"waterfall", {"falls", "cascade", "water", "nature", "瀑布"}},
+        {"automobile", {"car", "vehicle", "sedan", "suv", "driving", "汽车"}},
+        {"vehicle", {"car", "truck", "bus", "van", "transport", "车辆"}},
+        {"bicycle", {"bike", "cycling", "cyclist", "自行车"}},
+        {"motorcycle", {"motorbike", "scooter", "bike", "摩托车"}},
+        {"train", {"railway", "subway", "metro", "locomotive", "火车", "地铁"}},
+        {"boat", {"ship", "yacht", "sailing", "ferry", "kayak", "船"}},
+        {"aircraft", {"plane", "airplane", "helicopter", "jet", "flight", "飞机"}},
+        {"foliage", {"plants", "leaves", "trees", "nature", "outdoors", "greenery", "树叶", "绿植"}},
+        {"plant", {"plants", "greenery", "nature", "botanical", "garden", "植物"}},
+        {"flower", {"flowers", "bloom", "blossom", "petal", "rose", "花"}},
+        {"tree", {"trees", "forest", "woods", "park", "树"}},
+        {"grass", {"lawn", "meadow", "field", "park", "草地"}},
+        {"food", {"meal", "eating", "dinner", "lunch", "breakfast", "dish", "cuisine", "美食", "食物"}},
+        {"coffee", {"cafe", "espresso", "latte", "cup", "mug", "咖啡"}},
+        {"dessert", {"cake", "pastry", "ice cream", "sweet", "bakery", "甜点"}},
+        {"fruit", {"apple", "orange", "berry", "produce", "水果"}},
+        {"drink", {"drinks", "cocktail", "bar", "beverage", "wine", "beer", "饮料"}},
+        {"restaurant", {"dining", "cafe", "bistro", "kitchen", "餐厅"}},
+        {"kitchen", {"cooking", "chef", "stove", "home", "厨房"}},
+        {"concert", {"gig", "show", "music", "festival", "stage", "live", "演唱会"}},
+        {"music", {"instrument", "guitar", "piano", "band", "singer", "音乐"}},
+        {"dance", {"dancing", "dancer", "ballet", "choreography", "跳舞"}},
+        {"sports", {"game", "match", "athlete", "fitness", "gym", "workout", "运动"}},
+        {"running", {"jogging", "runner", "marathon", "track", "跑步"}},
+        {"soccer", {"football", "pitch", "stadium", "goal", "足球"}},
+        {"basketball", {"court", "hoop", "nba", "篮球"}},
+        {"surfing", {"wave", "surf", "ocean", "beach", "冲浪"}},
+        {"skiing", {"snowboard", "slopes", "winter", "snow", "滑雪"}},
+        {"selfie", {"vlog", "talking", "camera", "portrait", "自拍"}},
+        {"interview", {"talking", "podcast", "speaker", "host", "mic", "访谈", "口播"}},
+        {"presentation", {"keynote", "slides", "talk", "conference", "演讲"}},
+        {"sunset sunrise", {"sunset", "sunrise", "golden hour", "warm", "dusk", "dawn", "twilight", "日落", "日出", "黄昏"}},
+        {"snow", {"winter", "cold", "ice", "frost", "snowy", "雪", "冬天"}},
+        {"rain", {"rainy", "wet", "umbrella", "storm", "puddle", "雨"}},
+        {"fog", {"mist", "haze", "foggy", "moody", "雾"}},
+        {"fire", {"flame", "campfire", "bonfire", "sparks", "candle", "火"}},
+        {"fireworks", {"celebration", "night", "festival", "sparks", "烟花"}},
+        {"beach", {"sand", "ocean", "sea", "coast", "shore", "tropical", "海滩", "沙滩"}},
+        {"desert", {"dunes", "sand", "arid", "canyon", "沙漠"}},
+        {"dog", {"puppy", "canine", "pet", "hound", "狗"}},
+        {"cat", {"kitten", "feline", "pet", "猫"}},
+        {"bird", {"eagle", "seagull", "flock", "wildlife", "鸟"}},
+        {"animal", {"wildlife", "pet", "zoo", "fauna", "动物"}},
+        {"celebration", {"party", "birthday", "celebrate", "festival", "wedding", "庆祝", "派对"}},
+        {"wedding", {"bride", "groom", "ceremony", "bouquet", "婚礼"}},
+        {"cityscape", {"city", "skyline", "downtown", "urban", "metropolis", "城市", "夜景"}},
+        {"urban", {"city", "street", "downtown", "architecture", "modern", "都市"}},
+        {"street", {"city", "road", "avenue", "sidewalk", "crosswalk", "街道"}},
+        {"highway", {"freeway", "road", "traffic", "driving", "高速"}},
+        {"bridge", {"overpass", "viaduct", "architecture", "river", "桥"}},
+        {"night sky", {"stars", "night", "dark", "moon", "galaxy", "milky way", "星空", "夜晚"}},
+        {"night", {"dark", "evening", "neon", "nocturne", "nighttime", "夜", "夜景"}},
+        {"neon", {"cyberpunk", "sign", "night", "glow", "lights", "霓虹"}},
+        {"ocean", {"sea", "water", "waves", "marine", "coast", "大海", "海洋"}},
+        {"lake", {"water", "pond", "reflection", "shore", "湖"}},
+        {"forest", {"woods", "trees", "nature", "jungle", "trail", "森林"}},
+        {"mountain", {"hills", "nature", "peak", "summit", "alps", "hiking", "山", "山峰"}},
+        {"valley", {"canyon", "landscape", "scenic", "vista", "山谷"}},
+        {"landscape", {"scenery", "panorama", "vista", "nature", "outdoors", "风景"}},
+        {"outdoor", {"outdoors", "outside", "exterior", "nature", "daylight", "户外"}},
+        {"indoor", {"indoors", "inside", "interior", "room", "studio", "室内"}},
+        {"office", {"desk", "workspace", "work", "meeting", "corporate", "办公室"}},
+        {"studio", {"lighting", "backdrop", "production", "film", "影棚"}},
+        {"bedroom", {"bed", "room", "home", "cozy", "卧室"}},
+        {"living room", {"sofa", "couch", "home", "interior", "客厅"}},
+        {"library", {"books", "bookshelf", "study", "reading", "图书馆"}},
+        {"classroom", {"school", "lecture", "university", "education", "教室"}},
+        {"museum", {"gallery", "art", "exhibit", "sculpture", "博物馆"}},
+        {"market", {"shop", "store", "mall", "bazaar", "shopping", "市场", "商店"}},
+        {"park", {"garden", "playground", "bench", "trees", "公园"}},
+        {"farm", {"barn", "field", "agriculture", "countryside", "rural", "农场"}},
+        {"airport", {"terminal", "travel", "flight", "luggage", "机场"}},
+        {"hotel", {"resort", "lobby", "vacation", "travel", "酒店"}},
+        {"travel", {"trip", "vacation", "tourism", "adventure", "journey", "旅行"}},
+        {"camping", {"tent", "hiking", "bonfire", "outdoors", "露营"}},
+        {"screenshot", {"screen", "recording", "document", "desktop", "ui", "interface", "software", "截屏", "录屏"}},
+        {"laptop", {"computer", "screen", "macbook", "keyboard", "coding", "笔记本", "电脑"}},
+        {"phone", {"smartphone", "mobile", "iphone", "screen", "app", "手机"}},
+        {"camera", {"lens", "photography", "filming", "cinema", "相机"}},
+        {"code", {"programming", "developer", "terminal", "ide", "software", "代码"}},
+        {"text", {"title", "typography", "sign", "poster", "slide", "文字"}},
+        {"chart", {"graph", "data", "analytics", "diagram", "presentation", "图表"}},
+        {"document", {"paper", "pdf", "page", "report", "whiteboard", "文档"}},
+        {"product", {"unboxing", "gadget", "hardware", "showcase", "commercial", "产品"}},
+        {"fashion", {"style", "outfit", "model", "clothing", "runway", "时尚"}},
+        {"makeup", {"beauty", "cosmetics", "skincare", "mirror", "美妆"}},
+        {"art", {"painting", "drawing", "sketch", "canvas", "creative", "艺术"}},
+        {"craft", {"diy", "handmade", "workshop", "tools", "手工"}},
+        {"science", {"lab", "microscope", "experiment", "tech", "科学"}},
+        {"space", {"astronomy", "planet", "rocket", "stars", "cosmos", "太空"}},
+        {"robot", {"ai", "automation", "drone", "futuristic", "tech", "机器人"}},
+        {"drone", {"aerial", "topdown", "birdseye", "flyover", "航拍"}},
+        {"closeup", {"macro", "detail", "tight", "focus", "微距", "特写"}},
+        {"wide", {"establishing", "panoramic", "vista", "full", "广角", "全景"}},
+        {"action", {"fast", "motion", "dynamic", "chase", "speed", "动作"}},
+        {"calm", {"peaceful", "serene", "still", "quiet", "zen", "宁静"}},
+        {"bright", {"daylight", "sunny", "day", "highkey", "luminous", "明亮", "阳光"}},
+        {"dark", {"night", "lowkey", "shadow", "moody", "dim", "暗调", "黑夜"}},
+        {"warm", {"indoor", "sunset", "golden", "amber", "cozy", "暖色", "暖调"}},
+        {"cool", {"blue", "night", "cold", "cyan", "teal", "冷色", "冷调"}},
+        {"colorful", {"vibrant", "vivid", "saturated", "rainbow", "neon", "多彩", "鲜艳"}},
+        {"monochrome", {"black and white", "bw", "grayscale", "noir", "黑白"}},
+        {"high contrast", {"dramatic", "punchy", "cinematic", "silhouette", "高对比"}},
+        {"minimal", {"clean", "simple", "modern", "flat", "极简"}},
+        {"vintage", {"retro", "film", "analog", "nostalgic", "grain", "复古"}},
+        {"cinematic", {"film", "movie", "dramatic", "anamorphic", "电影感"}},
+        {"sunny", {"sun", "sunlight", "bright", "clear", "summer", "晴天"}},
+        {"cloudy", {"overcast", "gray", "soft light", "阴天"}},
+        {"autumn", {"fall", "leaves", "orange", "october", "秋天"}},
+        {"spring", {"blossom", "flowers", "fresh", "green", "春天"}},
+        {"summer", {"beach", "sun", "warm", "vacation", "夏天"}},
+        {"winter", {"snow", "cold", "ice", "holiday", "冬天"}},
+        {"holiday", {"christmas", "new year", "festive", "lights", "节日"}},
+        {"medical", {"hospital", "doctor", "clinic", "health", "医疗"}},
+        {"architecture", {"building", "design", "bridge", "interior", "exterior", "建筑"}},
+        {"traffic", {"cars", "road", "commute", "street", "lights", "交通"}},
+        {"harbor", {"port", "dock", "boats", "marina", "water", "港口"}},
+        {"cafe", {"coffee", "bakery", "table", "latte", "indoors", "咖啡馆"}},
+        {"gym", {"fitness", "weights", "workout", "training", "exercise", "健身房"}},
+        {"stage", {"theater", "spotlight", "performance", "concert", "舞台"}},
+        {"gaming", {"esports", "controller", "monitor", "setup", "游戏"}}
     };
     return kAliases;
 }
@@ -875,6 +974,8 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
     const std::string bin = find_whisper_binary(opts.whisper_bin);
     const std::string model = find_whisper_model(opts.model_path);
     if (!bin.empty() && !model.empty()) {
+        auto permit = BlockingWork::shared().acquire();
+        PlaybackGate::shared().wait_until_idle();
         const fs::path work_dir = fs::temp_directory_path(ec) / ("openeditroom_asr_" + fnv1a_cache_key(file_path));
         fs::create_directories(work_dir, ec);
         const fs::path wav_path = work_dir / "audio_16k.wav";
@@ -993,6 +1094,8 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
 
     // 4. Optional pure C++20 VAD speech-segment caption slot fallback (zero external dependencies).
     if (opts.vad_fallback) {
+        auto permit = BlockingWork::shared().acquire();
+        PlaybackGate::shared().wait_until_idle();
         const auto mono = decode_audio_mono(file_path, 16000, opts.max_seconds);
         if (mono.empty()) {
             res.ok = false;
@@ -1231,6 +1334,165 @@ void store_scene_tags_cache(const std::string& file_path, const SceneTags& tags)
     }
 }
 
+size_t scene_alias_count() {
+    return scene_aliases().size();
+}
+
+bool onnx_runtime_available() {
+    const char* dll_env = std::getenv("OPENEDITROOM_ONNXRUNTIME_DLL");
+    if (!dll_env || !*dll_env) return false;
+#ifdef _WIN32
+    HMODULE h = LoadLibraryA(dll_env);
+    if (!h) return false;
+    const bool has_api = GetProcAddress(h, "OrtGetApiBase") != nullptr;
+    FreeLibrary(h);
+    return has_api;
+#else
+    void* h = dlopen(dll_env, RTLD_LAZY);
+    if (!h) return false;
+    const bool has_api = dlsym(h, "OrtGetApiBase") != nullptr;
+    dlclose(h);
+    return has_api;
+#endif
+}
+
+int detect_faces_rgba(const uint8_t* rgba, uint32_t width, uint32_t height) {
+    if (!rgba || width < 16 || height < 16) return 0;
+
+    // Downsample to 96x54 working grid for fast, deterministic YCbCr skin + facial contrast detection.
+    constexpr int gw = 96;
+    constexpr int gh = 54;
+    std::vector<uint8_t> skin(gw * gh, 0);
+    std::vector<float> luma(gw * gh, 0.0f);
+
+    for (int y = 0; y < gh; ++y) {
+        const uint32_t sy = std::min(height - 1, static_cast<uint32_t>((y + 0.5) * height / gh));
+        for (int x = 0; x < gw; ++x) {
+            const uint32_t sx = std::min(width - 1, static_cast<uint32_t>((x + 0.5) * width / gw));
+            const size_t idx = (static_cast<size_t>(sy) * width + sx) * 4;
+            const double r = rgba[idx + 0];
+            const double g = rgba[idx + 1];
+            const double b = rgba[idx + 2];
+            const double Y  = 0.299 * r + 0.587 * g + 0.114 * b;
+            const double Cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+            const double Cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+            luma[static_cast<size_t>(y) * gw + x] = static_cast<float>(Y / 255.0);
+            const bool ycbcr_skin = (Y > 45.0 && Cb >= 77.0 && Cb <= 127.0 && Cr >= 133.0 && Cr <= 175.0);
+            const bool rgb_skin = (r > 65.0 && g > 35.0 && b > 20.0 && r > g && r > b && (r - g) > 10.0);
+            if (ycbcr_skin && rgb_skin) {
+                skin[static_cast<size_t>(y) * gw + x] = 1;
+            }
+        }
+    }
+
+    std::vector<uint8_t> visited(gw * gh, 0);
+    std::vector<std::pair<int, int>> stack;
+    stack.reserve(256);
+    int faces = 0;
+
+    for (int y = 0; y < gh; ++y) {
+        for (int x = 0; x < gw; ++x) {
+            const size_t pos = static_cast<size_t>(y) * gw + x;
+            if (!skin[pos] || visited[pos]) continue;
+            visited[pos] = 1;
+            stack.clear();
+            stack.emplace_back(x, y);
+            int min_x = x, max_x = x, min_y = y, max_y = y;
+            int area = 0;
+            while (!stack.empty()) {
+                const auto [cx, cy] = stack.back();
+                stack.pop_back();
+                ++area;
+                if (cx < min_x) min_x = cx;
+                if (cx > max_x) max_x = cx;
+                if (cy < min_y) min_y = cy;
+                if (cy > max_y) max_y = cy;
+                constexpr int dx[4] = {-1, 1, 0, 0};
+                constexpr int dy[4] = {0, 0, -1, 1};
+                for (int k = 0; k < 4; ++k) {
+                    const int nx = cx + dx[k], ny = cy + dy[k];
+                    if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
+                    const size_t npos = static_cast<size_t>(ny) * gw + nx;
+                    if (skin[npos] && !visited[npos]) {
+                        visited[npos] = 1;
+                        stack.emplace_back(nx, ny);
+                    }
+                }
+            }
+
+            const int bw = max_x - min_x + 1;
+            const int bh = max_y - min_y + 1;
+            if (bw < 6 || bh < 7 || area < 36) continue;
+            if (bw > gw * 9 / 10 && bh > gh * 9 / 10) continue;
+
+            const double aspect = static_cast<double>(bh) / static_cast<double>(bw);
+            const double fill = static_cast<double>(area) / static_cast<double>(bw * bh);
+            if (aspect < 0.72 || aspect > 2.15 || fill < 0.42) continue;
+
+            double band_upper = 0.0, band_eye = 0.0, band_cheek = 0.0;
+            int cnt_u = 0, cnt_e = 0, cnt_c = 0;
+            double mean_l = 0.0, sq_l = 0.0;
+            int cnt_all = 0;
+            for (int ry = min_y; ry <= max_y; ++ry) {
+                const double rel_y = static_cast<double>(ry - min_y) / std::max(1, bh - 1);
+                for (int rx = min_x; rx <= max_x; ++rx) {
+                    const float lv = luma[static_cast<size_t>(ry) * gw + rx];
+                    mean_l += lv; sq_l += static_cast<double>(lv) * lv; ++cnt_all;
+                    if (rel_y < 0.25) { band_upper += lv; ++cnt_u; }
+                    else if (rel_y >= 0.28 && rel_y <= 0.48) { band_eye += lv; ++cnt_e; }
+                    else if (rel_y >= 0.52 && rel_y <= 0.72) { band_cheek += lv; ++cnt_c; }
+                }
+            }
+            const double m_all = mean_l / std::max(1, cnt_all);
+            const double std_l = std::sqrt(std::max(0.0, sq_l / std::max(1, cnt_all) - m_all * m_all));
+            const double m_u = cnt_u > 0 ? band_upper / cnt_u : m_all;
+            const double m_e = cnt_e > 0 ? band_eye / cnt_e : m_all;
+            const double m_c = cnt_c > 0 ? band_cheek / cnt_c : m_all;
+            const bool has_eye_dip = (m_e < m_c - 0.015) || (m_e < m_u - 0.015);
+            if (std_l > 0.035 && (has_eye_dip || std_l > 0.075)) {
+                ++faces;
+            }
+        }
+    }
+    return std::min(faces, 12);
+}
+
+std::string summarize_scene_tags(const SceneTags& tags, int faces, size_t max_words) {
+    const size_t limit = std::clamp<size_t>(max_words, 3, 24);
+    std::vector<std::string> words;
+    if (faces == 1) {
+        words.push_back("Portrait");
+        words.push_back("shot");
+        words.push_back("with");
+        words.push_back("one");
+        words.push_back("person;");
+    } else if (faces > 1) {
+        words.push_back("Group");
+        words.push_back("scene");
+        words.push_back("with");
+        words.push_back(std::to_string(faces));
+        words.push_back("people;");
+    }
+    const auto top_tags = tags.top(8);
+    for (const auto& t : top_tags) {
+        if (faces > 0 && (t == "people" || t == "portrait")) continue;
+        std::istringstream iss(t);
+        std::string w;
+        while (iss >> w) {
+            if (words.size() >= limit) break;
+            words.push_back(w);
+        }
+        if (words.size() >= limit) break;
+    }
+    if (words.empty()) return "Visual clip";
+    std::ostringstream oss;
+    for (size_t i = 0; i < words.size() && i < limit; ++i) {
+        if (i > 0) oss << ' ';
+        oss << words[i];
+    }
+    return oss.str();
+}
+
 std::optional<SceneTags> get_or_create_scene_tags(
     const std::string& file_path,
     MediaKind kind,
@@ -1260,8 +1522,9 @@ std::optional<SceneTags> get_or_create_scene_tags(
 
     if (!compute_if_missing || kind == MediaKind::Audio) return std::nullopt;
 
-    // Zero-dependency baseline visual tagger (colour/lighting/sky/foliage/screenshot cues)
-    // complementing pluggable SigLIP 2 / YuNet ONNX & agent `note_media`.
+    auto permit = BlockingWork::shared().acquire();
+    PlaybackGate::shared().wait_until_idle();
+
     std::unordered_map<std::string, SceneTag> acc;
     auto push_tag = [&](const std::string& name, double conf, double t) {
         auto& entry = acc[name];
@@ -1273,35 +1536,58 @@ std::optional<SceneTags> get_or_create_scene_tags(
     const int n = (kind == MediaKind::Image) ? 1 : std::clamp(static_cast<int>(std::lround(duration)), 3, 8);
     std::vector<uint8_t> prev_gray;
     for (int i = 0; i < n; ++i) {
+        PlaybackGate::shared().wait_until_idle();
         const double t = (kind == MediaKind::Image) ? 0.0 : (duration * (static_cast<double>(i) + 0.5) / static_cast<double>(n));
         VideoFrameRGBA f;
         if (!decoders.decode_frame(file_path, t, 320, f)) continue;
         const auto smp = measure_rgba_frame(f.rgba.data(), f.width, f.height, t, prev_gray);
+        if (smp.faces > 0) {
+            push_tag("people", 0.85, t);
+            push_tag(smp.faces == 1 ? "portrait" : "crowd", 0.80, t);
+        }
         if (smp.luma > 0.62) push_tag("bright", 0.72, t);
-        if (smp.luma < 0.25) push_tag("dark", 0.75, t);
-        if (smp.utility.value_or(false)) push_tag("screenshot", 0.80, t);
+        if (smp.luma < 0.25) {
+            push_tag("dark", 0.75, t);
+            push_tag("night", 0.65, t);
+        }
+        if (smp.utility.value_or(false)) push_tag("screenshot", 0.82, t);
+        if (smp.motion > 0.08) push_tag("action", 0.66, t);
 
         double r_sum = 0.0, g_sum = 0.0, b_sum = 0.0;
-        double top_blue = 0.0, green_px = 0.0;
+        double top_blue = 0.0, top_orange = 0.0, bot_blue = 0.0, green_px = 0.0, gray_px = 0.0;
         const size_t total_px = static_cast<size_t>(f.width) * f.height;
         const uint32_t top_h = std::max<uint32_t>(1, f.height / 3);
+        const uint32_t bot_y = f.height - top_h;
         for (uint32_t y = 0; y < f.height; ++y) {
             for (uint32_t x = 0; x < f.width; ++x) {
                 const size_t idx = (static_cast<size_t>(y) * f.width + x) * 4;
                 const uint8_t r = f.rgba[idx], g = f.rgba[idx + 1], b = f.rgba[idx + 2];
                 r_sum += r; g_sum += g; b_sum += b;
-                if (y < top_h && b > r + 25 && b > g + 10) top_blue += 1.0;
-                if (g > r + 18 && g > b + 18 && g > 50) green_px += 1.0;
+                if (std::abs(int(r) - int(g)) < 12 && std::abs(int(g) - int(b)) < 12) gray_px += 1.0;
+                if (y < top_h && b > r + 22 && b > g + 8) top_blue += 1.0;
+                if (y < top_h && r > 160 && g > 75 && b < 110 && r > b + 50) top_orange += 1.0;
+                if (y >= bot_y && b > r + 18 && b > 60) bot_blue += 1.0;
+                if (g > r + 16 && g > b + 16 && g > 48) green_px += 1.0;
             }
         }
         const double inv = 1.0 / std::max<size_t>(1, total_px);
         const double mr = r_sum * inv, mb = b_sum * inv;
         (void)g_sum;
-        if (top_blue / (static_cast<double>(f.width) * top_h) > 0.35) push_tag("sky", 0.68, t);
-        if (green_px * inv > 0.25) push_tag("foliage", 0.65, t);
+        const double top_den = static_cast<double>(f.width) * top_h;
+        if (top_blue / top_den > 0.30) {
+            push_tag("sky", 0.72, t);
+            push_tag("outdoor", 0.66, t);
+        }
+        if (top_orange / top_den > 0.28) push_tag("sunset sunrise", 0.74, t);
+        if (bot_blue / top_den > 0.30) push_tag("ocean", 0.68, t);
+        if (green_px * inv > 0.22) {
+            push_tag("foliage", 0.70, t);
+            push_tag("outdoor", 0.64, t);
+        }
+        if (gray_px * inv > 0.85 && smp.color < 0.08) push_tag("monochrome", 0.76, t);
         if (mr > mb + 24.0) push_tag("warm", 0.62, t);
         if (mb > mr + 24.0) push_tag("cool", 0.62, t);
-        if (smp.color > 0.65) push_tag("colorful", 0.60, t);
+        if (smp.color > 0.65) push_tag("colorful", 0.64, t);
     }
 
     SceneTags res;

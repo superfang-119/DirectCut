@@ -1,6 +1,6 @@
 {
   "name": "@openeditroom/desktop",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "private": true,
   "description": "OpenEditroom Electron Desktop Application",
   "main": "./out/main/index.js",
@@ -8,7 +8,10 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "pnpm run test:unit",
+    "test:unit": "node --test --experimental-strip-types src/renderer/src/types/__tests__/project.test.ts",
+    "make-icon": "node ../../scripts/make-icon.mjs"
   },
   "dependencies": {
     "react": "^19.1.0",

@@ -137,24 +137,39 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     if (name == "import_media") {
         not_in_draft();
         if (!args.contains("paths") || !args["paths"].is_array()) throw ToolError("paths array is required.");
-        std::vector<fs::path> files;
+        struct ImportItem {
+            fs::path path;
+            std::string folder_name;
+        };
+        std::vector<ImportItem> files;
         for (const auto& pj : args["paths"]) {
             if (!pj.is_string()) continue;
             fs::path fp = utf8_to_path(pj.get<std::string>());
             if (!fs::exists(fp)) throw ToolError("No file at " + pj.get<std::string>());
             if (fs::is_directory(fp)) {
+                const std::string root_name = path_to_utf8(fp.filename());
                 for (const auto& entry : fs::recursive_directory_iterator(fp)) {
                     if (entry.is_regular_file() && is_supported_media_ext(entry.path())) {
-                        files.push_back(entry.path());
+                        std::error_code ec;
+                        const fs::path rel_parent = fs::relative(entry.path().parent_path(), fp, ec);
+                        std::string folder_label = root_name;
+                        if (!ec && !rel_parent.empty() && rel_parent != ".") {
+                            const std::string rel_str = path_to_generic_utf8(rel_parent);
+                            if (!rel_str.empty() && rel_str != ".") {
+                                folder_label = folder_label.empty() ? rel_str : (folder_label + "/" + rel_str);
+                            }
+                        }
+                        files.push_back({entry.path(), folder_label});
                     }
                 }
             } else {
-                files.push_back(fp);
+                files.push_back({fp, ""});
             }
         }
         nlohmann::json imported = nlohmann::json::array();
         int failed = 0;
         int deduplicated = 0;
+        std::map<std::string, std::vector<std::string>> folder_assignments;
         auto norm_path = [](std::string s) {
             for (char& ch : s) {
                 if (ch == '\\') ch = '/';
@@ -162,8 +177,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             }
             return s;
         };
-        for (const auto& fp : files) {
-            const std::string utf8p = path_to_generic_utf8(fp);
+        for (const auto& item : files) {
+            const std::string utf8p = path_to_generic_utf8(item.path);
             const std::string key = norm_path(utf8p);
             const MediaAsset* existing = nullptr;
             for (const auto& a : active.project().assets) {
@@ -171,17 +186,50 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             }
             if (existing) {
                 ++deduplicated;
+                if (!item.folder_name.empty()) folder_assignments[item.folder_name].push_back(existing->id);
                 imported.push_back(asset_to_mcp_json_locked(*existing, false));
                 continue;
             }
             const auto probed = probe_media_file(utf8p);
             if (!probed.ok) { ++failed; continue; }
             MediaAsset asset = probed.asset;
+            const std::string aid = asset.id;
             active.add_asset(asset);
             meta.live_project_mutated = true;
+            if (!item.folder_name.empty()) folder_assignments[item.folder_name].push_back(aid);
             imported.push_back(asset_to_mcp_json_locked(asset, false));
         }
-        return json_content({{"imported", imported}, {"failed", failed}, {"deduplicated", deduplicated}});
+
+        // Automatically mirror imported directory hierarchy into project.folders.
+        nlohmann::json created_folders = nlohmann::json::array();
+        if (!folder_assignments.empty()) {
+            mutate([&](Project& q) {
+                if (!q.folders.has_value()) q.folders = std::vector<MediaFolder>{};
+                auto& flist = *q.folders;
+                for (const auto& [fname, aids] : folder_assignments) {
+                    MediaFolder* target = nullptr;
+                    for (auto& f : flist) {
+                        if (f.name == fname) { target = &f; break; }
+                    }
+                    if (!target) {
+                        MediaFolder nf;
+                        nf.id = generate_uuid();
+                        nf.name = fname;
+                        flist.push_back(std::move(nf));
+                        target = &flist.back();
+                        created_folders.push_back({{"id", target->id}, {"name", target->name}, {"asset_count", aids.size()}});
+                    }
+                    for (const auto& aid : aids) {
+                        if (std::find(target->asset_ids.begin(), target->asset_ids.end(), aid) == target->asset_ids.end()) {
+                            target->asset_ids.push_back(aid);
+                        }
+                    }
+                }
+            });
+        }
+        nlohmann::json resp = {{"imported", imported}, {"failed", failed}, {"deduplicated", deduplicated}};
+        if (!created_folders.empty()) resp["created_folders"] = created_folders;
+        return json_content(resp);
     }
 
     // ---- 5. download_media ----
@@ -449,10 +497,12 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
         const auto moments = find_best_moments(*ca, a.duration, len, 5);
         double luma_sum = 0.0;
         bool has_faces = false;
+        int max_faces = 0;
         bool has_utility = false;
         for (const auto& s : ca->samples) {
             luma_sum += s.luma;
             if (s.faces > 0) has_faces = true;
+            if (s.faces > max_faces) max_faces = s.faces;
             if (s.utility.value_or(false)) has_utility = true;
         }
         nlohmann::json mj = nlohmann::json::array();
@@ -463,11 +513,17 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             {"duration", round3(std::min(ca->duration, a.duration > 0.0 ? a.duration : ca->duration))},
             {"best_moments", mj},
             {"average_brightness", round3(luma_sum / static_cast<double>(std::max<size_t>(1, ca->samples.size())))},
-            {"has_faces", has_faces}
+            {"has_faces", has_faces},
+            {"faces", max_faces}
         };
+        if (auto stags = get_or_create_scene_tags(src, a.kind, a.duration, decoders_, true)) {
+            out["tags"] = stags->top(8);
+            out["summary"] = summarize_scene_tags(*stags, max_faces, 12);
+        }
         if (has_utility) out["looks_like_a_screenshot_or_document"] = true;
         if (const auto pr = probe_media_file(src); pr.ok && !pr.creation_time.empty()) {
             out["filmed"] = pr.creation_time;
+            out["creation_time"] = pr.creation_time;
         }
         return json_content(out);
     }
