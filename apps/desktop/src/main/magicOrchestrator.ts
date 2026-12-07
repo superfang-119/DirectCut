@@ -137,6 +137,152 @@ const DEFAULT_CONFIG: MagicConfig = {
   effort: 'medium'
 }
 
+export type LocalBrainIntent =
+  | 'auto_edit'
+  | 'choreograph'
+  | 'beat_sync'
+  | 'keep_only'
+  | 'take_out'
+  | 'reorder'
+  | 'grade'
+  | 'captions'
+  | 'title'
+  | 'zoom'
+  | 'ramp'
+  | 'sfx'
+  | 'unknown'
+
+export interface LocalBrainIntentSlots {
+  intent: LocalBrainIntent
+  targets?: string[]
+  exclude?: string[]
+  range?: [number, number]
+  look?: string
+  target_duration?: number
+  direction?: string
+  text?: string
+  criterion?: string
+  effort?: MagicEffort
+}
+
+const VALID_LOCAL_BRAIN_INTENTS = new Set<LocalBrainIntent>([
+  'auto_edit',
+  'choreograph',
+  'beat_sync',
+  'keep_only',
+  'take_out',
+  'reorder',
+  'grade',
+  'captions',
+  'title',
+  'zoom',
+  'ramp',
+  'sfx',
+  'unknown'
+])
+
+export const LOCAL_BRAIN_OLLAMA_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['intent'],
+  properties: {
+    intent: {
+      type: 'string',
+      enum: Array.from(VALID_LOCAL_BRAIN_INTENTS)
+    },
+    targets: { type: 'array', items: { type: 'string' } },
+    exclude: { type: 'array', items: { type: 'string' } },
+    range: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+    look: { type: 'string' },
+    target_duration: { type: 'number' },
+    direction: { type: 'string' },
+    text: { type: 'string' },
+    criterion: { type: 'string' },
+    effort: { type: 'string', enum: ['low', 'medium', 'high'] }
+  }
+}
+
+export function sanitizeLocalBrainSlots(raw: unknown, fallbackEffort: MagicEffort): LocalBrainIntentSlots | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const intent = typeof obj.intent === 'string' ? (obj.intent.trim().toLowerCase() as LocalBrainIntent) : 'unknown'
+  if (!VALID_LOCAL_BRAIN_INTENTS.has(intent)) return null
+  const out: LocalBrainIntentSlots = {
+    intent,
+    effort: normalizeEffort(obj.effort ?? fallbackEffort)
+  }
+  if (Array.isArray(obj.targets)) {
+    const clean = obj.targets.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    if (clean.length > 0) out.targets = clean
+  }
+  if (Array.isArray(obj.exclude)) {
+    const clean = obj.exclude.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    if (clean.length > 0) out.exclude = clean
+  }
+  if (Array.isArray(obj.range) && obj.range.length === 2) {
+    const a = Number(obj.range[0])
+    const b = Number(obj.range[1])
+    if (Number.isFinite(a) && Number.isFinite(b) && a >= 0 && b > a) {
+      out.range = [a, b]
+    }
+  }
+  if (typeof obj.look === 'string' && obj.look.trim()) out.look = obj.look.trim()
+  if (typeof obj.target_duration === 'number' && Number.isFinite(obj.target_duration) && obj.target_duration > 0) {
+    out.target_duration = obj.target_duration
+  }
+  if (typeof obj.direction === 'string' && obj.direction.trim()) out.direction = obj.direction.trim()
+  if (typeof obj.text === 'string' && obj.text.trim()) out.text = obj.text.trim()
+  if (typeof obj.criterion === 'string' && obj.criterion.trim()) out.criterion = obj.criterion.trim()
+  return out
+}
+
+async function extractLocalBrainSlotsViaOllama(
+  prompt: string,
+  baseUrl: string,
+  model: string,
+  effort: MagicEffort,
+  parentSignal: AbortSignal
+): Promise<LocalBrainIntentSlots | null> {
+  const root = baseUrl.replace(/\/+$/, '').replace(/\/v1$/i, '')
+  const chatUrl = `${root}/api/chat`
+  const ac = new AbortController()
+  const onParentAbort = (): void => ac.abort()
+  parentSignal.addEventListener('abort', onParentAbort, { once: true })
+  const timer = setTimeout(() => ac.abort(), 8000)
+  try {
+    const resp = await fetch(chatUrl, {
+      method: 'POST',
+      signal: ac.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: LOCAL_BRAIN_OLLAMA_SCHEMA,
+        options: { temperature: 0 },
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are OpenEditroom LocalBrain intent slot extractor. Convert the user video-editing instruction into strict JSON matching the schema. Use intent="unknown" if ambiguous.'
+          },
+          { role: 'user', content: prompt }
+        ]
+      })
+    })
+    if (!resp.ok) return null
+    const data = (await resp.json()) as { message?: { content?: string }; response?: string }
+    const content = data?.message?.content ?? data?.response ?? ''
+    if (!content.trim()) return null
+    const parsed = JSON.parse(content) as unknown
+    return sanitizeLocalBrainSlots(parsed, effort)
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+    parentSignal.removeEventListener('abort', onParentAbort)
+  }
+}
+
 function normalizeEffort(val: unknown): MagicEffort {
   return val === 'low' || val === 'high' ? val : 'medium'
 }
@@ -857,6 +1003,41 @@ export async function runMagicPrompt(
   } catch {
     plan = { matched: false }
   }
+  // Tier 1.5 (LocalBrain): Ollama strict JSON Schema slot extraction -> C++ deterministic compileIntentSlots DAG
+  let planSourceLabel = 'Fast-Path'
+  if (!plan.matched && cfg.provider === 'ollama' && addon.compileIntentSlots) {
+    const ollamaEndpoint = await resolveLlmEndpoint(cfg)
+    if (ollamaEndpoint && !runAbort.signal.aborted) {
+      emitStage({ state: 'thinking', activity: `LocalBrain (${ollamaEndpoint.model}) extracting intent slots...` })
+      const slots = await extractLocalBrainSlotsViaOllama(
+        prompt,
+        ollamaEndpoint.baseUrl,
+        ollamaEndpoint.model,
+        effort,
+        runAbort.signal
+      )
+      if (slots && slots.intent !== 'unknown' && !runAbort.signal.aborted) {
+        try {
+          const slotsStr = JSON.stringify(slots)
+          // Primary signature mirrors `planMagicFastPath(slotsJson, playhead, selectedClipId, effort)`
+          let compiledRaw = addon.compileIntentSlots(slotsStr, playhead, selectedClipId, effort)
+          let compiled = JSON.parse(compiledRaw) as FastPathPlan
+          if (!compiled.matched) {
+            // Fallback in case native binding expects `(projectJson, slotsJson)`
+            compiledRaw = addon.compileIntentSlots('', slotsStr)
+            compiled = JSON.parse(compiledRaw) as FastPathPlan
+          }
+          if (compiled.matched && Array.isArray(compiled.steps) && compiled.steps.length > 0) {
+            plan = compiled
+            planSourceLabel = `LocalBrain · ${ollamaEndpoint.model}`
+          }
+        } catch {
+          // fall back seamlessly to standard LLM tool loop
+        }
+      }
+    }
+  }
+
   const planDag =
     plan.dag && Array.isArray(plan.dag.tasks) && plan.dag.tasks.length > 0
       ? { tasks: plan.dag.tasks }
@@ -901,8 +1082,8 @@ export async function runMagicPrompt(
     }
 
     if (activeRunAbort === runAbort) activeRunAbort = null
-    const detail = `${formatElapsed()} · Fast-Path`
-    activeRunSummary = plan.summary || 'Fast-Path edit'
+    const detail = `${formatElapsed()} · ${planSourceLabel}`
+    activeRunSummary = plan.summary || `${planSourceLabel} edit`
     activeRunDetail = detail
 
     if (draftToken) {

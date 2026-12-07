@@ -40,6 +40,14 @@ std::optional<MusicAnalysis> analyze_music_file(const std::string& file_path, bo
 // 2. Video / Photo 7-Dimension Quality Scoring & Best Moments
 // ============================================================================
 
+struct FaceBox {
+    double x = 0.0;     // normalized [0..1]
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+    double score = 0.0;
+};
+
 struct ClipSample {
     double time = 0.0;
     double luma = 0.0;       // [0..1]
@@ -47,14 +55,18 @@ struct ClipSample {
     double motion = 0.0;     // frame-to-frame mean abs luma diff [0..1]
     double color = 0.0;      // Hasler-Suesstrunk colourfulness [0..1.5]
     int faces = 0;           // detected prominent faces
+    std::vector<FaceBox> face_boxes; // normalized face boxes when ONNX YuNet executes
     std::optional<double> aesthetic; // [-1..1] optional model score
     std::optional<bool> utility;     // true if screenshot/document-like
+    bool onnx_executed = false;      // true if real OrtSession::Run executed for this sample
 };
 
 struct ClipAnalysis {
     double duration = 0.0;
     std::optional<int64_t> created_epoch_sec;
     std::vector<ClipSample> samples;
+    bool onnx_executed = false;
+    std::string model_source;
 };
 
 struct ClipMoment {
@@ -386,6 +398,79 @@ struct ModelOperationResult {
     std::string url;
 };
 
+struct OnnxRuntimeStatus {
+    bool available = false;
+    std::string path;
+    int api_version = 0;
+    std::string version_string;
+};
+
+struct OnnxFloatTensor {
+    std::string name;
+    std::vector<int64_t> shape;
+    std::vector<float> data;
+};
+
+struct OnnxRunResult {
+    bool ok = false;
+    bool executed = false;
+    std::string error;
+    std::vector<OnnxFloatTensor> outputs;
+};
+
+/// Returns dynamic ONNX Runtime availability, resolved DLL/SO path, and negotiated C API version.
+OnnxRuntimeStatus get_onnx_runtime_status();
+
+/// Overrides the runtime ONNX Runtime library path (e.g. chosen in desktop Settings -> Models).
+void set_onnx_runtime_dll_override(const std::string& dll_path);
+
+/// Builds a self-contained valid ONNX IR v7 / Opset 13 model computing y = Relu(x * 2.0 + 1.0) on float32[1,4].
+std::vector<uint8_t> build_minimal_test_onnx_model_bytes();
+
+/// Executes a real OrtSession::Run inference on an ONNX file using dynamic C ABI bindings (0 compile deps).
+OnnxRunResult run_onnx_model_file_float(
+    const std::string& model_path,
+    const std::vector<OnnxFloatTensor>& inputs
+);
+
+/// Executes a real OrtSession::Run inference from an in-memory ONNX protobuf buffer.
+OnnxRunResult run_onnx_model_bytes_float(
+    const std::vector<uint8_t>& model_bytes,
+    const std::vector<OnnxFloatTensor>& inputs
+);
+
+/// Runs YuNet (`onnx-yunet-face`) 320x240 BGR NCHW real OrtSession::Run + multi-scale anchor decode + NMS.
+bool detect_faces_onnx_yunet(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const std::string& model_path,
+    std::vector<FaceBox>& out_boxes,
+    bool& out_executed
+);
+
+/// Runs CLIP ViT-B/32 (`onnx-clip-vit-b32-visual`) 224x224 normalized RGB NCHW OrtSession::Run -> L2-norm embedding + scene tags.
+bool run_clip_vision_onnx(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const std::string& model_path,
+    std::vector<float>& out_embedding,
+    std::vector<std::pair<std::string, double>>& out_tags,
+    bool& out_executed
+);
+
+/// Runs Aesthetic MLP (`onnx-aesthetic-v2`) OrtSession::Run -> aesthetic score in [-1..1].
+bool score_aesthetic_onnx(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const std::vector<float>& optional_clip_embedding,
+    const std::string& model_path,
+    double& out_score_neg1_to_1,
+    bool& out_executed
+);
+
 struct VisionModelRoutingInfo {
     std::string model_used;     // active model id or "builtin_cv"
     std::string model_source;   // "onnx_runtime" | "registered_model_fallback_cv" | "builtin_cv"
@@ -393,6 +478,7 @@ struct VisionModelRoutingInfo {
     std::string vision_model;
     std::string aesthetic_model;
     bool onnx_runtime_loaded = false;
+    OnnxRuntimeStatus onnx_runtime;
 };
 
 /// Returns `<ai_cache_root>/Models` (auto-created).

@@ -541,8 +541,21 @@ ClipSample measure_rgba_frame(
         s.utility = true;
     }
 
-    // Face count detection (pure C++ multi-scale YCbCr skin + facial contrast detector; 0 external deps).
-    s.faces = detect_faces_rgba(rgba, width, height);
+    // Face detection: prefer real ONNX YuNet (`OrtSession::Run`) when installed & ORT loaded; fallback cleanly to built-in CV.
+    bool ort_ran = false;
+    const std::string face_onnx_path = resolve_active_model_path("face_onnx");
+    if (!face_onnx_path.empty() && onnx_runtime_available()) {
+        std::vector<FaceBox> boxes;
+        bool yunet_exec = false;
+        if (detect_faces_onnx_yunet(rgba, width, height, face_onnx_path, boxes, yunet_exec) && yunet_exec) {
+            s.face_boxes = std::move(boxes);
+            s.faces = static_cast<int>(s.face_boxes.size());
+            ort_ran = true;
+        }
+    }
+    if (!ort_ran) {
+        s.faces = detect_faces_rgba(rgba, width, height);
+    }
 
     // Local aesthetic score [-1..1] combining balanced exposure, colour harmony, sharpness and face presence.
     const double exp_bal = 1.0 - std::min(1.0, std::abs(s.luma - 0.48) / 0.42);
@@ -551,6 +564,26 @@ ClipSample measure_rgba_frame(
     const double face_b = s.faces > 0 ? 0.18 : 0.0;
     const double util_p = s.utility.value_or(false) ? -0.45 : 0.0;
     s.aesthetic = std::clamp((exp_bal * 0.38 + sharp_n * 0.34 + color_n * 0.28 + face_b + util_p) * 2.0 - 1.0, -1.0, 1.0);
+
+    // Optional real ONNX Aesthetic MLP (`OrtSession::Run`) when installed & ORT loaded.
+    const std::string aes_onnx_path = resolve_active_model_path("aesthetic_onnx");
+    if (!aes_onnx_path.empty() && onnx_runtime_available()) {
+        std::vector<float> clip_emb;
+        const std::string vis_onnx_path = resolve_active_model_path("vision_onnx");
+        if (!vis_onnx_path.empty()) {
+            std::vector<std::pair<std::string, double>> tmp_tags;
+            bool clip_exec = false;
+            (void)run_clip_vision_onnx(rgba, width, height, vis_onnx_path, clip_emb, tmp_tags, clip_exec);
+            if (clip_exec) ort_ran = true;
+        }
+        double onnx_aes = 0.0;
+        bool aes_exec = false;
+        if (score_aesthetic_onnx(rgba, width, height, clip_emb, aes_onnx_path, onnx_aes, aes_exec) && aes_exec) {
+            s.aesthetic = onnx_aes;
+            ort_ran = true;
+        }
+    }
+    s.onnx_executed = ort_ran;
 
     return s;
 }
@@ -561,6 +594,11 @@ std::optional<ClipAnalysis> analyze_clip_file(
     DecoderPool& decoders,
     bool use_cache
 ) {
+    const bool has_active_onnx_models =
+        !resolve_active_model_path("face_onnx").empty() ||
+        !resolve_active_model_path("aesthetic_onnx").empty();
+    const bool expect_ort = has_active_onnx_models && onnx_runtime_available();
+
     const fs::path cache_path = analysis_cache_file(file_path, "clip");
     if (use_cache && fs::exists(cache_path)) {
         try {
@@ -568,6 +606,8 @@ std::optional<ClipAnalysis> analyze_clip_file(
             nlohmann::json j = nlohmann::json::parse(ifs);
             ClipAnalysis a;
             a.duration = j.value("duration", 0.0);
+            a.onnx_executed = j.value("onnx_executed", false);
+            a.model_source = j.value("model_source", "");
             if (j.contains("created") && j["created"].is_number_integer()) {
                 a.created_epoch_sec = j["created"].get<int64_t>();
             }
@@ -580,12 +620,23 @@ std::optional<ClipAnalysis> analyze_clip_file(
                     s.motion = sj.value("motion", 0.0);
                     s.color = sj.value("color", 0.0);
                     s.faces = sj.value("faces", 0);
+                    s.onnx_executed = sj.value("onnx_executed", false);
+                    if (sj.contains("face_boxes") && sj["face_boxes"].is_array()) {
+                        for (const auto& bj : sj["face_boxes"]) {
+                            if (bj.is_object()) {
+                                s.face_boxes.push_back({
+                                    bj.value("x", 0.0), bj.value("y", 0.0),
+                                    bj.value("w", 0.0), bj.value("h", 0.0), bj.value("score", 0.0)
+                                });
+                            }
+                        }
+                    }
                     if (sj.contains("aesthetic") && sj["aesthetic"].is_number()) s.aesthetic = sj["aesthetic"].get<double>();
                     if (sj.contains("utility") && sj["utility"].is_boolean()) s.utility = sj["utility"].get<bool>();
-                    a.samples.push_back(s);
+                    a.samples.push_back(std::move(s));
                 }
             }
-            if (!a.samples.empty()) return a;
+            if (!a.samples.empty() && (!expect_ort || a.onnx_executed)) return a;
         } catch (...) {
         }
     }
@@ -649,19 +700,46 @@ std::optional<ClipAnalysis> analyze_clip_file(
 
     if (out.samples.empty()) return std::nullopt;
 
+    for (const auto& s : out.samples) {
+        if (s.onnx_executed) {
+            out.onnx_executed = true;
+            break;
+        }
+    }
+    if (out.onnx_executed) {
+        out.model_source = "onnx_runtime";
+    } else if (has_active_onnx_models) {
+        out.model_source = "registered_model_fallback_cv";
+    } else {
+        out.model_source = "builtin_cv";
+    }
+
     if (use_cache) {
         try {
             nlohmann::json arr = nlohmann::json::array();
             for (const auto& s : out.samples) {
                 nlohmann::json sj = {
                     {"time", s.time}, {"luma", s.luma}, {"sharpness", s.sharpness},
-                    {"motion", s.motion}, {"color", s.color}, {"faces", s.faces}
+                    {"motion", s.motion}, {"color", s.color}, {"faces", s.faces},
+                    {"onnx_executed", s.onnx_executed}
                 };
+                if (!s.face_boxes.empty()) {
+                    nlohmann::json fbj = nlohmann::json::array();
+                    for (const auto& b : s.face_boxes) {
+                        fbj.push_back({{"x", b.x}, {"y", b.y}, {"w", b.w}, {"h", b.h}, {"score", b.score}});
+                    }
+                    sj["face_boxes"] = std::move(fbj);
+                }
                 if (s.aesthetic.has_value()) sj["aesthetic"] = *s.aesthetic;
                 if (s.utility.has_value()) sj["utility"] = *s.utility;
                 arr.push_back(std::move(sj));
             }
-            nlohmann::json j = {{"duration", out.duration}, {"samples", arr}};
+            nlohmann::json j = {
+                {"duration", out.duration},
+                {"onnx_executed", out.onnx_executed},
+                {"model_source", out.model_source},
+                {"samples", arr}
+            };
             if (out.created_epoch_sec.has_value()) j["created"] = *out.created_epoch_sec;
             std::ofstream ofs(cache_path, std::ios::binary | std::ios::trunc);
             ofs << j.dump();

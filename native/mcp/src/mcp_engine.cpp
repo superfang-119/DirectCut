@@ -965,7 +965,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "1.5.0"},
+            {"version", "1.6.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},

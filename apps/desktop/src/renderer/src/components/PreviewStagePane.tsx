@@ -136,6 +136,8 @@ interface PreviewStagePaneProps {
   isTimelineEmpty: boolean
   sourcePreviewBadge: SourcePreviewBadge | null
   shuttleRate: number
+  renderBackend?: 'webgl2' | '2d'
+  preloadHit?: boolean
   viewerStageRef: React.RefObject<HTMLDivElement | null>
   previewCanvasRef: React.RefObject<HTMLCanvasElement | null>
   tcDomRef: React.RefObject<HTMLSpanElement | null>
@@ -176,6 +178,8 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
   isTimelineEmpty,
   sourcePreviewBadge,
   shuttleRate,
+  renderBackend = '2d',
+  preloadHit = false,
   viewerStageRef,
   previewCanvasRef,
   tcDomRef,
@@ -434,8 +438,16 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
               {wb.viewerClipped}
             </span>
           </div>
-          <span className="tool-btn active mono transport-res-badge" title={`${renderWidth}×${renderHeight} preview`}>
-            {projectWidth}×{projectHeight}
+          <span
+            className={`tool-btn mono transport-res-badge ${renderBackend === 'webgl2' ? 'active' : ''}`}
+            title={
+              renderBackend === 'webgl2'
+                ? `${renderWidth}×${renderHeight} · WebGL2 GPU direct texture upload${preloadHit ? ' · Dual-Preload Cut Hit' : ''}`
+                : `${renderWidth}×${renderHeight} · Canvas 2D fallback${preloadHit ? ' · Dual-Preload Cut Hit' : ''}`
+            }
+          >
+            {renderBackend === 'webgl2' ? 'WebGL2' : '2D'}
+            {preloadHit ? ' · ⚡' : ''} · {projectWidth}×{projectHeight}
           </span>
         </div>
       </div>

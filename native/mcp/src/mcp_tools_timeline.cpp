@@ -71,6 +71,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
         const double req_len = opt_num(args, "duration").value_or(max_timeline_dur);
         const double dur = p.snap_frame(std::clamp(req_len, 1.0 / std::max(1.0, p.fps), max_timeline_dur));
         const std::optional<double> gain_db_opt = opt_num(args, "gain_db");
+        const std::string req_clip_id = (args.contains("clip_id") && args["clip_id"].is_string())
+            ? trim_str(args["clip_id"].get<std::string>()) : "";
 
         // Optional explicit pre-shifted ClipTransform snapshot (preserves right-half curves even after left-half trim).
         std::optional<ClipTransform> explicit_transform;
@@ -155,10 +157,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                 dst.clamp_fades();
             };
 
+            auto allocate_clip_id = [&]() -> std::string {
+                if (!req_clip_id.empty() && !q.find_clip(req_clip_id)) return req_clip_id;
+                return generate_uuid();
+            };
+
             std::set<std::string> keeping;
             if (audio_only) {
                 Clip ac;
-                ac.id = generate_uuid();
+                ac.id = allocate_clip_id();
                 ac.track_id = track_id;
                 ac.kind = ClipKind::Audio;
                 ac.asset_id = a.id;
@@ -172,7 +179,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                 q.clips.push_back(std::move(ac));
             } else {
                 Clip vc;
-                vc.id = generate_uuid();
+                vc.id = allocate_clip_id();
                 vc.track_id = track_id;
                 vc.kind = (a.kind == MediaKind::Image) ? ClipKind::Image : ClipKind::Video;
                 vc.asset_id = a.id;

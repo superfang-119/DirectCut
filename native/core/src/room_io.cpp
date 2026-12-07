@@ -586,6 +586,7 @@ Marker marker_from_json(const nlohmann::json& j) {
 
 nlohmann::json folder_to_json(const MediaFolder& f) {
     nlohmann::json j = {{"id", f.id}, {"name", f.name}, {"assetIDs", f.asset_ids}};
+    if (f.disk_path.has_value() && !f.disk_path->empty()) j["diskPath"] = *f.disk_path;
     merge_extra(j, f.extra_fields);
     return j;
 }
@@ -601,7 +602,12 @@ MediaFolder folder_from_json(const nlohmann::json& j) {
             if (item.is_string()) f.asset_ids.push_back(item.get<std::string>());
         }
     }
-    f.extra_fields = extract_unknown(j, {"id", "name", "assetIDs", "assetIds"});
+    if (j.contains("diskPath") && j["diskPath"].is_string() && !j["diskPath"].get<std::string>().empty()) {
+        f.disk_path = j["diskPath"].get<std::string>();
+    } else if (j.contains("disk_path") && j["disk_path"].is_string() && !j["disk_path"].get<std::string>().empty()) {
+        f.disk_path = j["disk_path"].get<std::string>();
+    }
+    f.extra_fields = extract_unknown(j, {"id", "name", "assetIDs", "assetIds", "diskPath", "disk_path"});
     return f;
 }
 

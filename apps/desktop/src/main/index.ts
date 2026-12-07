@@ -36,6 +36,13 @@ import {
   type MagicRunRequest
 } from './magicOrchestrator'
 import { listCaseLibrary, loadCaseTemplate } from './caseLibrary'
+import {
+  DesktopFolderWatcher,
+  isSupportedMediaFilePath,
+  scanMediaFilesInDiskDir,
+  type DiskFolderChangedEvent,
+  type WatchedFolderDescriptor
+} from './folderWatcher'
 import { DesktopModelManager, type ModelDownloadProgress, type ModelMirrorMode } from './modelManager'
 import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeBridge'
 import { DesktopUpdater, type UpdaterStatus } from './updater'
@@ -45,11 +52,25 @@ let mcpServer: DesktopMcpServer | null = null
 let exportQueue: DesktopExportQueue | null = null
 let desktopUpdater: DesktopUpdater | null = null
 let modelManager: DesktopModelManager | null = null
+let folderWatcher: DesktopFolderWatcher | null = null
 let forceClosingWindow = false
 let quitPromptInFlight = false
 let dirtyState: { hasDirty: boolean; dirtyTitles: string[] } = { hasDirty: false, dirtyTitles: [] }
 let pendingSaveAllResolve: ((ok: boolean) => void) | null = null
 const pendingExternalRoomFiles: string[] = []
+const pendingStartupRoomWaitPaths: string[] = []
+const pendingExternalMediaFiles: string[] = []
+let pendingStartupSeekSec: number | null = null
+let pendingScrubTest = false
+
+export interface StartupActionPayload {
+  roomFiles: string[]
+  /** Read-only snapshot of `.room` paths being opened by `useProjectTabs`, used to synchronize `--seek` / `--scrub-test` */
+  pendingRoomPaths?: string[]
+  mediaFiles: string[]
+  seekSec: number | null
+  scrubTest: boolean
+}
 
 function isRoomFilePath(p: string): boolean {
   if (!p || typeof p !== 'string') return false
@@ -57,29 +78,95 @@ function isRoomFilePath(p: string): boolean {
   return ext === '.room' || ext === '.cutplay'
 }
 
-function extractRoomFilesFromArgv(argv: string[]): string[] {
-  const out: string[] = []
-  for (const raw of argv.slice(1)) {
-    if (!raw || raw.startsWith('-')) continue
-    const cleaned = raw.replace(/^["']|["']$/g, '').trim()
-    if (!cleaned || !isRoomFilePath(cleaned)) continue
+function parseStartupCliArgs(argv: string[]): StartupActionPayload {
+  const roomFiles: string[] = []
+  const mediaFiles: string[] = []
+  let seekSec: number | null = null
+  let scrubTest = false
+
+  const tryPushPath = (rawPath: string): void => {
+    const cleaned = (rawPath || '').replace(/^["']|["']$/g, '').trim()
+    if (!cleaned) return
     try {
       const abs = resolve(cleaned)
-      if (existsSync(abs)) out.push(abs)
+      if (!existsSync(abs) || !statSync(abs).isFile()) return
+      if (isRoomFilePath(abs)) {
+        if (!roomFiles.includes(abs)) roomFiles.push(abs)
+      } else if (isSupportedMediaFilePath(abs)) {
+        if (!mediaFiles.includes(abs)) mediaFiles.push(abs)
+      }
     } catch {
       // ignore invalid path argument
     }
   }
-  return out
+
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]
+    if (!arg) continue
+    if (arg === '--scrub-test') {
+      scrubTest = true
+      continue
+    }
+    if (arg === '--open' && i + 1 < argv.length) {
+      tryPushPath(argv[++i])
+      continue
+    }
+    if (arg.startsWith('--open=')) {
+      tryPushPath(arg.slice('--open='.length))
+      continue
+    }
+    if (arg === '--seek' && i + 1 < argv.length) {
+      const val = Number(argv[++i])
+      if (Number.isFinite(val) && val >= 0) seekSec = val
+      continue
+    }
+    if (arg.startsWith('--seek=')) {
+      const val = Number(arg.slice('--seek='.length))
+      if (Number.isFinite(val) && val >= 0) seekSec = val
+      continue
+    }
+    if (arg.startsWith('-')) continue
+    tryPushPath(arg)
+  }
+
+  return { roomFiles, mediaFiles, seekSec, scrubTest }
 }
 
-function queueOrSendExternalRoomFile(filePath: string): void {
-  if (!isRoomFilePath(filePath) || !existsSync(filePath)) return
+function queueOrSendStartupAction(payload: StartupActionPayload): void {
+  const ready = Boolean(mainWin && !mainWin.isDestroyed() && !mainWin.webContents.isLoading())
+  if (ready) {
+    for (const rf of payload.roomFiles) {
+      mainWin!.webContents.send('project:open-external-file', rf)
+    }
+    if (payload.mediaFiles.length > 0 || payload.seekSec !== null || payload.scrubTest) {
+      mainWin!.webContents.send('app:startup-action', {
+        roomFiles: [],
+        pendingRoomPaths: [...payload.roomFiles],
+        mediaFiles: payload.mediaFiles,
+        seekSec: payload.seekSec,
+        scrubTest: payload.scrubTest
+      })
+    }
+    return
+  }
+  for (const rf of payload.roomFiles) {
+    if (!pendingExternalRoomFiles.includes(rf)) pendingExternalRoomFiles.push(rf)
+    if (!pendingStartupRoomWaitPaths.includes(rf)) pendingStartupRoomWaitPaths.push(rf)
+  }
+  for (const mf of payload.mediaFiles) {
+    if (!pendingExternalMediaFiles.includes(mf)) pendingExternalMediaFiles.push(mf)
+  }
+  if (payload.seekSec !== null) pendingStartupSeekSec = payload.seekSec
+  if (payload.scrubTest) pendingScrubTest = true
+}
+
+function queueOrSendExternalFile(filePath: string): void {
+  if (!filePath || !existsSync(filePath)) return
   const abs = resolve(filePath)
-  if (mainWin && !mainWin.isDestroyed() && !mainWin.webContents.isLoading()) {
-    mainWin.webContents.send('project:open-external-file', abs)
-  } else if (!pendingExternalRoomFiles.includes(abs)) {
-    pendingExternalRoomFiles.push(abs)
+  if (isRoomFilePath(abs)) {
+    queueOrSendStartupAction({ roomFiles: [abs], mediaFiles: [], seekSec: null, scrubTest: false })
+  } else if (isSupportedMediaFilePath(abs)) {
+    queueOrSendStartupAction({ roomFiles: [], mediaFiles: [abs], seekSec: null, scrubTest: false })
   }
 }
 
@@ -163,30 +250,39 @@ function getClosePromptStrings(lang: string | undefined, dirtyTitles: string[]):
 }
 
 // Single-instance lock:
-// Always enforce for packaged desktop apps and whenever launched with a .room/.cutplay file,
-// while allowing isolated unpackaged dev/test launches (e.g. `pnpm test:mcp`) alongside an open user window.
-const startupRoomFiles = extractRoomFilesFromArgv(process.argv)
-for (const f of startupRoomFiles) pendingExternalRoomFiles.push(f)
+// Always enforce for packaged desktop apps and whenever launched with a .room/.cutplay or media file,
+// while allowing isolated unpackaged dev/test launches (e.g. `pnpm test:mcp` or `--scrub-test`) alongside an open user window.
+const startupCli = parseStartupCliArgs(process.argv)
+for (const f of startupCli.roomFiles) {
+  pendingExternalRoomFiles.push(f)
+  pendingStartupRoomWaitPaths.push(f)
+}
+for (const m of startupCli.mediaFiles) pendingExternalMediaFiles.push(m)
+if (startupCli.seekSec !== null) pendingStartupSeekSec = startupCli.seekSec
+if (startupCli.scrubTest) pendingScrubTest = true
+
 const allowMultiInstance =
-  process.env.OPENEDITROOM_ALLOW_MULTI_INSTANCE === '1' || (!app.isPackaged && startupRoomFiles.length === 0)
+  startupCli.scrubTest ||
+  process.env.OPENEDITROOM_ALLOW_MULTI_INSTANCE === '1' ||
+  (!app.isPackaged && startupCli.roomFiles.length === 0 && startupCli.mediaFiles.length === 0)
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
 if (!gotSingleInstanceLock && !allowMultiInstance) {
   app.quit()
 }
 
 app.on('second-instance', (_ev, argv) => {
-  const files = extractRoomFilesFromArgv(argv)
+  const parsed = parseStartupCliArgs(argv)
   if (mainWin && !mainWin.isDestroyed()) {
     if (mainWin.isMinimized()) mainWin.restore()
     mainWin.show()
     mainWin.focus()
   }
-  for (const f of files) queueOrSendExternalRoomFile(f)
+  queueOrSendStartupAction(parsed)
 })
 
 app.on('open-file', (ev, filePath) => {
   ev.preventDefault()
-  queueOrSendExternalRoomFile(filePath)
+  queueOrSendExternalFile(filePath)
 })
 
 interface AppPrefs {
@@ -325,7 +421,7 @@ function buildAndSetApplicationMenu(): void {
           ...recents.map((fp) => ({
             label: basename(fp),
             sublabel: fp,
-            click: () => queueOrSendExternalRoomFile(fp)
+            click: () => queueOrSendExternalFile(fp)
           })),
           { type: 'separator' },
           {
@@ -1047,14 +1143,17 @@ app.whenReady().then(() => {
   ipcMain.handle('project:render-frame', async (_ev, timeSec: number, width: number, height: number) => {
     const addon = getNativeAddon()
     if (!addon) return null
-    const frame = addon.renderFrameAsync
-      ? await addon.renderFrameAsync(timeSec, width, height)
-      : addon.renderFrame(timeSec, width, height)
+    const frame = addon.renderFrameRawRgbaAsync
+      ? await addon.renderFrameRawRgbaAsync(timeSec, width, height)
+      : addon.renderFrameAsync
+        ? await addon.renderFrameAsync(timeSec, width, height)
+        : addon.renderFrame(timeSec, width, height)
     if (!frame || !frame.rgba) return null
     return {
       width: frame.width,
       height: frame.height,
-      rgba: new Uint8Array(frame.rgba.buffer, frame.rgba.byteOffset, frame.rgba.byteLength)
+      rgba: new Uint8Array(frame.rgba.buffer, frame.rgba.byteOffset, frame.rgba.byteLength),
+      preloadHit: Boolean(frame.preloadHit)
     }
   })
 
@@ -1130,6 +1229,48 @@ app.whenReady().then(() => {
   ipcMain.handle('project:consume-external-files', () => {
     return pendingExternalRoomFiles.splice(0, pendingExternalRoomFiles.length)
   })
+
+  ipcMain.handle('app:consume-startup-actions', (): StartupActionPayload => {
+    // Consume `pendingStartupRoomWaitPaths` independently of `pendingExternalRoomFiles` so IPC ordering
+    // with `project:consume-external-files` in `useProjectTabs` can never wipe out `--seek`/`--scrub-test` wait targets.
+    const payload: StartupActionPayload = {
+      roomFiles: [],
+      pendingRoomPaths: pendingStartupRoomWaitPaths.splice(0, pendingStartupRoomWaitPaths.length),
+      mediaFiles: pendingExternalMediaFiles.splice(0, pendingExternalMediaFiles.length),
+      seekSec: pendingStartupSeekSec,
+      scrubTest: pendingScrubTest
+    }
+    pendingStartupSeekSec = null
+    pendingScrubTest = false
+    return payload
+  })
+
+  ipcMain.handle(
+    'app:report-scrub-test',
+    (
+      _ev,
+      report: {
+        ok: boolean
+        backend: string
+        framesRendered: number
+        avgFrameMs: number
+        preloadHits: number
+        durationSec: number
+        error?: string
+      }
+    ) => {
+      console.log(`SCRUB_TEST_RESULT ${JSON.stringify(report)}`)
+      forceClosingWindow = true
+      setTimeout(() => {
+        folderWatcher?.unwatchAll()
+        modelManager?.cancelAll()
+        mcpServer?.stop()
+        shutdownNativeEngine()
+        app.exit(report?.ok ? 0 : 1)
+      }, 60)
+      return true
+    }
+  )
 
   ipcMain.handle('project:set-dirty-state', (_ev, next: { hasDirty: boolean; dirtyTitles: string[] }) => {
     dirtyState = {
@@ -2073,6 +2214,19 @@ app.whenReady().then(() => {
   ipcMain.handle('models:delete', (_ev, id: string) => modelManager!.deleteModel(id))
   ipcMain.handle('models:set-mirror', (_ev, mirror: ModelMirrorMode) => modelManager!.setMirror(mirror))
   ipcMain.handle('models:open-folder', () => modelManager!.openModelsFolder())
+  ipcMain.handle('models:set-onnx-runtime', (_ev, dllPath: string) => modelManager!.setOnnxRuntimePath(dllPath))
+  ipcMain.handle('models:pick-onnx-runtime', async () => {
+    const extList = process.platform === 'win32' ? ['dll'] : process.platform === 'darwin' ? ['dylib'] : ['so']
+    const picked = await dialog.showOpenDialog({
+      title: 'Select ONNX Runtime Shared Library',
+      filters: [{ name: 'ONNX Runtime Library', extensions: extList }],
+      properties: ['openFile']
+    })
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return { ok: false, canceled: true, snapshot: modelManager!.getSnapshot() }
+    }
+    return modelManager!.setOnnxRuntimePath(picked.filePaths[0])
+  })
   ipcMain.handle('models:import-local', async (_ev, id: string, explicitPath?: string) => {
     let sourcePath = explicitPath
     if (!sourcePath) {
@@ -2090,6 +2244,42 @@ app.whenReady().then(() => {
       sourcePath = picked.filePaths[0]
     }
     return modelManager!.importLocalModel(id, sourcePath)
+  })
+
+  folderWatcher = new DesktopFolderWatcher((ev: DiskFolderChangedEvent) => {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send('folders:disk-changed', ev)
+    }
+  })
+  ipcMain.handle('folders:watch', (_ev, entries: WatchedFolderDescriptor[]) =>
+    folderWatcher!.watchFolders(Array.isArray(entries) ? entries : [])
+  )
+  ipcMain.handle('folders:unwatch', (_ev, folderId?: string) => {
+    if (folderId && typeof folderId === 'string') {
+      return folderWatcher!.unwatchFolder(folderId)
+    }
+    folderWatcher!.unwatchAll()
+    return true
+  })
+  ipcMain.handle('folders:sync-disk', (_ev, entries: WatchedFolderDescriptor[]) =>
+    folderWatcher!.syncDiskFolders(Array.isArray(entries) ? entries : [])
+  )
+  ipcMain.handle('folders:pick-watch-dir', async () => {
+    const picked = await dialog.showOpenDialog({
+      title: 'Mount Local Media Folder (Watch Folder)',
+      properties: ['openDirectory']
+    })
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return { canceled: true as const }
+    }
+    const dir = resolve(picked.filePaths[0])
+    const scan = scanMediaFilesInDiskDir(dir)
+    return {
+      canceled: false as const,
+      diskPath: dir.replace(/\\/g, '/'),
+      name: basename(dir) || dir,
+      files: scan.files
+    }
   })
   ipcMain.handle('cases:list', () => listCaseLibrary())
   ipcMain.handle('cases:load', (_ev, caseId: string, mode: 'direct' | 'animated' = 'direct') =>
@@ -2225,6 +2415,7 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  folderWatcher?.unwatchAll()
   modelManager?.cancelAll()
   mcpServer?.stop()
   shutdownNativeEngine()
@@ -2232,6 +2423,7 @@ app.on('before-quit', () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    folderWatcher?.unwatchAll()
     modelManager?.cancelAll()
     mcpServer?.stop()
     shutdownNativeEngine()

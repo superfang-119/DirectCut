@@ -98,11 +98,23 @@ public:
     /// Yields background DSP threads while realtime playback is active.
     void set_realtime_playback_active(bool active);
 
-    /// Pre-renders upcoming timeline audio blocks into a lock-free lookahead slot ring to eliminate multi-track cut jitter.
+    /// Pre-renders upcoming timeline audio blocks into a dual-slot lock-free lookahead ring + per-track spare slots.
     size_t prebuffer_window(double start_sec, double duration_sec = 0.5);
 
-    /// Returns number of prepared lookahead PCM frames currently cached in the prebuffer ring.
+    /// Returns total prepared lookahead PCM frames currently cached across dual prebuffer slots.
     size_t prebuffered_frames() const;
+
+    /// Returns furthest timeline end time (sec) covered by the dual prebuffer ring (or -1.0 if empty).
+    double prebuffered_end_sec() const;
+
+    /// Returns number of realtime callbacks satisfied directly from the prebuffer ring (zero-DSP hits).
+    uint64_t prebuffer_hit_count() const { return rt_prebuffer_hits_.load(std::memory_order_relaxed); }
+
+    /// Returns number of realtime callbacks served by summing independent per-track spare slots across slot boundaries.
+    uint64_t spare_slot_hit_count() const { return rt_spare_slot_hits_.load(std::memory_order_relaxed); }
+
+    /// Returns number of per-track spare pre-rendered audio slots currently populated for cut-point handoff.
+    size_t spare_track_slot_count() const;
 
 private:
     struct MixClip {
@@ -148,6 +160,13 @@ private:
         bool clipped[RealtimeMeterBlock::kMaxTracks]{};
     };
 
+    struct PreparedTrackSpareSlot {
+        std::string track_id;
+        int64_t start_sample = 0;
+        size_t frame_count = 0;
+        std::vector<float> interleaved; // per-track spare stereo PCM
+    };
+
     struct PreparedAudioRing {
         static constexpr size_t kMeterChunkFrames = 256;
         int64_t start_sample = 0;
@@ -155,6 +174,7 @@ private:
         std::vector<float> interleaved; // frame_count * 2
         std::vector<std::string> track_ids;
         std::vector<PreparedTrackChunk> track_chunks;
+        std::vector<PreparedTrackSpareSlot> spare_track_slots;
     };
 
     template <typename T>
@@ -206,8 +226,11 @@ private:
     // Tiny swap-only mutex for publishing/acquiring immutable realtime snapshots (try_lock on audio thread).
     mutable std::mutex rt_snap_mu_;
     mutable std::shared_ptr<const RealtimeSnapshot> rt_snapshot_;
-    mutable std::shared_ptr<const PreparedAudioRing> rt_prebuffer_;
+    mutable std::array<std::shared_ptr<const PreparedAudioRing>, 2> rt_prebuffers_{};
+    mutable size_t rt_prebuf_write_idx_ = 0;
     mutable std::atomic<uint64_t> rt_gen_{0};
+    mutable std::atomic<uint64_t> rt_prebuffer_hits_{0};
+    mutable std::atomic<uint64_t> rt_spare_slot_hits_{0};
 
     // Lazy-started single background DSP worker for realtime WSOLA / VoiceIsolation / Duck precomputation.
     std::condition_variable dsp_cv_;

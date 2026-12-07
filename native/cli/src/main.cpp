@@ -1119,7 +1119,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
-          init_resp.body.find("\"version\":\"1.5.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.6.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1308,7 +1308,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
           ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 66 &&
-          ws_j.value("version", "") == "1.5.0");
+          ws_j.value("version", "") == "1.6.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1965,7 +1965,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.5.0" && ws_j.value("tool_count", 0) == 66 &&
+              ws_j.value("version", "") == "1.6.0" && ws_j.value("tool_count", 0) == 66 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -4848,7 +4848,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "1.5.0") version_131_ok = true;
+                if (wj.value("version", "") == "1.6.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -5925,8 +5925,699 @@ void test_v150_deep_magic_stability_models_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+int run_make_test_clip(WgpuCompositor& gpu, const std::string& out_path, const std::string& hdr_mode) {
+    if (out_path.empty()) {
+        std::cerr << "Usage: openeditroom-cli --make-test-clip <out.mp4> [--hdr sdr|hlg|pq]\n";
+        return 1;
+    }
+    std::string mode = hdr_mode;
+    for (char& ch : mode) {
+        if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (mode != "sdr" && mode != "hlg" && mode != "pq") {
+        std::cerr << "Invalid --hdr mode '" << hdr_mode << "'. Expected sdr, hlg, or pq.\n";
+        return 1;
+    }
+
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_mkclip_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    struct DirCleanup {
+        fs::path d;
+        ~DirCleanup() { std::error_code e; fs::remove_all(d, e); }
+    } guard{tmp_dir};
+
+    // Synthesize crisp 1280x720 6-patch color bar + 256-step grayscale PNG and 440Hz stereo WAV.
+    constexpr uint32_t W = 1280, H = 720;
+    struct Patch { uint8_t r, g, b; };
+    static constexpr Patch kPatches[6] = {
+        {220,  48,  48}, { 48, 196,  72}, { 48,  96, 224},
+        { 40, 196, 210}, {210,  56, 184}, {232, 206,  46}
+    };
+    std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4u, 255);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const size_t o = (static_cast<size_t>(y) * W + x) * 4u;
+            if (y < H * 2 / 3) {
+                const size_t pi = std::min<size_t>(5, (x * 6u) / W);
+                rgba[o + 0] = kPatches[pi].r;
+                rgba[o + 1] = kPatches[pi].g;
+                rgba[o + 2] = kPatches[pi].b;
+            } else {
+                const uint8_t gv = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(static_cast<double>(x) * 255.0 / (W - 1))), 0, 255));
+                rgba[o + 0] = gv;
+                rgba[o + 1] = gv;
+                rgba[o + 2] = gv;
+            }
+            rgba[o + 3] = 255;
+        }
+    }
+    const std::string chart_png = path_to_generic_utf8(tmp_dir / "chart_6patch.png");
+    const auto png_bytes = encode_rgba_to_png(rgba.data(), W, H);
+    {
+        std::ofstream ofs(utf8_to_path(chart_png), std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(png_bytes.data()), static_cast<std::streamsize>(png_bytes.size()));
+    }
+
+    const std::string tone_wav = path_to_generic_utf8(tmp_dir / "tone_440.wav");
+    {
+        constexpr uint32_t sr = 48000, frames = sr * 2;
+        const uint32_t data_bytes = frames * 4u;
+        const uint32_t riff_size = 36u + data_bytes;
+        const uint32_t fmt_sz = 16u, byte_rate = sr * 4u;
+        const uint16_t pcm_fmt = 1u, ch = 2u, align = 4u, bits = 16u;
+        std::ofstream ofs(utf8_to_path(tone_wav), std::ios::binary | std::ios::trunc);
+        ofs.write("RIFF", 4); ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+        ofs.write("WAVE", 4); ofs.write("fmt ", 4);
+        ofs.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+        ofs.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+        ofs.write(reinterpret_cast<const char*>(&ch), 2);
+        ofs.write(reinterpret_cast<const char*>(&sr), 4);
+        ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+        ofs.write(reinterpret_cast<const char*>(&align), 2);
+        ofs.write(reinterpret_cast<const char*>(&bits), 2);
+        ofs.write("data", 4); ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+        std::vector<int16_t> s16(frames * 2u);
+        for (uint32_t i = 0; i < frames; ++i) {
+            const float env = (i < 480) ? (static_cast<float>(i) / 480.0f) : ((i > frames - 480) ? (static_cast<float>(frames - i) / 480.0f) : 1.0f);
+            const int16_t v = static_cast<int16_t>(std::lround(0.25 * env * std::sin(2.0 * 3.14159265358979 * 440.0 * i / sr) * 32767.0));
+            s16[i * 2] = v;
+            s16[i * 2 + 1] = v;
+        }
+        ofs.write(reinterpret_cast<const char*>(s16.data()), static_cast<std::streamsize>(s16.size() * 2u));
+    }
+
+    const auto pr_img = probe_media_file(chart_png);
+    const auto pr_wav = probe_media_file(tone_wav);
+    if (!pr_img.ok || !pr_wav.ok) {
+        std::cerr << "Failed to synthesize temporary test chart assets.\n";
+        return 1;
+    }
+
+    Project proj = Project::make_default();
+    proj.width = static_cast<int>(W);
+    proj.height = static_cast<int>(H);
+    proj.fps = 30.0;
+    proj.hdr = (mode != "sdr");
+    proj.assets = {pr_img.asset, pr_wav.asset};
+
+    Clip vc;
+    vc.id = generate_uuid();
+    vc.track_id = proj.video_tracks[0].id;
+    vc.kind = ClipKind::Image;
+    vc.asset_id = pr_img.asset.id;
+    vc.start = 0.0;
+    vc.duration = 2.0;
+    Clip ac;
+    ac.id = generate_uuid();
+    ac.track_id = proj.audio_tracks[0].id;
+    ac.kind = ClipKind::Audio;
+    ac.asset_id = pr_wav.asset.id;
+    ac.start = 0.0;
+    ac.duration = 2.0;
+    proj.clips = {vc, ac};
+
+    const fs::path dst = utf8_to_path(out_path);
+    if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
+
+    ExportOptions opts;
+    opts.output_path = path_to_generic_utf8(dst);
+    opts.format = ExportFormat::Mp4;
+    opts.codec = (mode == "sdr") ? ExportCodec::H264 : ExportCodec::Hevc10;
+    opts.color_space = (mode == "hlg") ? ExportColorSpace::HdrHlg
+                     : (mode == "pq" ? ExportColorSpace::HdrPq : ExportColorSpace::Sdr709);
+    opts.width = W;
+    opts.height = H;
+    opts.fps = 30.0;
+    opts.include_audio = true;
+    const auto eres = export_project(proj, gpu, opts);
+    if (!eres.ok) {
+        std::cerr << "Failed to encode test clip: " << eres.error << "\n";
+        return 1;
+    }
+    const auto pr_out = probe_media_file(opts.output_path);
+    const nlohmann::json j = {
+        {"ok", eres.ok && pr_out.ok},
+        {"output_path", opts.output_path},
+        {"hdr_mode", mode},
+        {"encoder", eres.video_encoder_used},
+        {"width", pr_out.asset.width},
+        {"height", pr_out.asset.height},
+        {"duration_sec", pr_out.asset.duration},
+        {"source_color", source_color_to_string(pr_out.asset.source_color)},
+        {"frames_written", eres.frames_written}
+    };
+    std::cout << "MAKE_TEST_CLIP_JSON=" << j.dump() << "\n";
+    return (eres.ok && pr_out.ok) ? 0 : 1;
+}
+
+void test_v160_deep_tech_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v160_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    const std::string clip_a = path_to_generic_utf8(tmp_dir / "v160_clip_a.mp4");
+    const std::string clip_b = path_to_generic_utf8(tmp_dir / "v160_clip_b.mp4");
+    const bool mp4_a_ok = generate_synthetic_test_mp4(clip_a, 320, 180, 30.0, 3.0, 440.0);
+    const bool mp4_b_ok = generate_synthetic_test_mp4(clip_b, 320, 180, 30.0, 3.0, 587.0);
+
+    // 1. Real OrtSession::Run C++ ONNX neural inference accuracy + MCP #66 onnxRuntime status + graceful fallback
+    {
+        const auto ort = get_onnx_runtime_status();
+        const auto model_bytes = build_minimal_test_onnx_model_bytes();
+        const fs::path onnx_file = tmp_dir / "affine_relu_v160.onnx";
+        {
+            std::ofstream ofs(onnx_file, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(model_bytes.data()), static_cast<std::streamsize>(model_bytes.size()));
+        }
+
+        bool ort_mem_ok = false;
+        bool ort_file_ok = false;
+        std::string ort_detail = ort.available ? ("api=" + std::to_string(ort.api_version)) : "unavailable";
+        if (ort.available) {
+            OnnxFloatTensor inp;
+            inp.name = "x";
+            inp.shape = {1, 4};
+            inp.data = {-2.0f, -0.5f, 0.0f, 3.0f};
+            // Expected y = Relu(x * 2.0 + 1.0) = [0.0, 0.0, 1.0, 7.0]
+            const float expected[4] = {0.0f, 0.0f, 1.0f, 7.0f};
+            const auto r_mem = run_onnx_model_bytes_float(model_bytes, {inp});
+            const auto r_file = run_onnx_model_file_float(path_to_generic_utf8(onnx_file), {inp});
+            auto check_vals = [&](const OnnxRunResult& r) {
+                if (!r.ok || !r.executed || r.outputs.empty() || r.outputs[0].data.size() != 4) return false;
+                for (int k = 0; k < 4; ++k) {
+                    if (std::abs(r.outputs[0].data[static_cast<size_t>(k)] - expected[k]) > 1e-5f) return false;
+                }
+                return true;
+            };
+            ort_mem_ok = check_vals(r_mem);
+            ort_file_ok = check_vals(r_file);
+            if (ort_mem_ok && !r_mem.outputs.empty()) {
+                ort_detail += " y=[" + std::to_string(r_mem.outputs[0].data[0]) + "," +
+                              std::to_string(r_mem.outputs[0].data[2]) + "," +
+                              std::to_string(r_mem.outputs[0].data[3]) + "]";
+            }
+        } else {
+            // Even when ORT DLL is absent on a bare CI host, runner must fail gracefully without crashing.
+            OnnxFloatTensor inp{"x", {1, 4}, {-2.0f, -0.5f, 0.0f, 3.0f}};
+            const auto r_mem = run_onnx_model_bytes_float(model_bytes, {inp});
+            ort_mem_ok = !r_mem.ok && !r_mem.executed;
+            ort_file_ok = true;
+        }
+
+        // Verify MCP #66 model_manager exposes structured `onnxRuntime: { available, path, apiVersion }`
+        DecoderPool dp(2);
+        McpEngine eng(dp, gpu);
+        const auto mm_resp = eng.call_tool("model_manager", {{"action", "status"}}, "V160", "");
+        bool mcp_ort_schema_ok = false;
+        if (!mm_resp.value("isError", true)) {
+            const auto mj = nlohmann::json::parse(mm_resp["content"][0].value("text", "{}"));
+            mcp_ort_schema_ok = mj.contains("onnxRuntime") && mj["onnxRuntime"].is_object() &&
+                                mj["onnxRuntime"].contains("available") &&
+                                mj["onnxRuntime"].contains("path") &&
+                                mj["onnxRuntime"].contains("apiVersion") &&
+                                mj["onnxRuntime"]["available"].get<bool>() == ort.available;
+        }
+
+        // Verify malformed stub .onnx never crashes detect_faces_onnx_yunet
+        const fs::path bad_onnx = tmp_dir / "corrupt_stub.onnx";
+        { std::ofstream o(bad_onnx, std::ios::binary); o << "NOT_A_REAL_ONNX"; }
+        std::vector<uint8_t> dummy_rgba(64 * 64 * 4, 128);
+        std::vector<FaceBox> boxes;
+        bool bad_exec = true;
+        const bool bad_safe = !detect_faces_onnx_yunet(dummy_rgba.data(), 64, 64, path_to_generic_utf8(bad_onnx), boxes, bad_exec) && !bad_exec;
+
+        // Verify hot-switching ORT DLL override rejects bad paths safely without breaking active runtime,
+        // and supports reloading a valid DLL path + restoring default probing.
+        bool hot_switch_ok = true;
+        {
+            set_onnx_runtime_dll_override("Z:/nonexistent_openeditroom_ort_test/onnxruntime.dll");
+            const auto st_after_bad = get_onnx_runtime_status();
+            hot_switch_ok = (st_after_bad.available == ort.available && st_after_bad.path == ort.path);
+            if (hot_switch_ok && ort.available && !ort.path.empty()) {
+                set_onnx_runtime_dll_override(ort.path);
+                const auto st_same = get_onnx_runtime_status();
+                OnnxFloatTensor inp{"x", {1, 4}, {-2.0f, -0.5f, 0.0f, 3.0f}};
+                const auto r_after = run_onnx_model_bytes_float(model_bytes, {inp});
+                set_onnx_runtime_dll_override("");
+                const auto st_reset = get_onnx_runtime_status();
+                hot_switch_ok = st_same.available && st_reset.available &&
+                                r_after.ok && r_after.executed &&
+                                r_after.outputs.size() == 1 && r_after.outputs[0].data.size() == 4 &&
+                                std::abs(r_after.outputs[0].data[3] - 7.0f) < 1e-5f;
+            } else {
+                set_onnx_runtime_dll_override("");
+            }
+        }
+
+        check("V160_ONNX.real_ort_session_run_float_accuracy",
+              ort_mem_ok && ort_file_ok && mcp_ort_schema_ok && bad_safe && hot_switch_ok,
+              ort_detail + " mcp_schema=" + std::string(mcp_ort_schema_ok ? "1" : "0") +
+              " fallback_safe=" + std::string(bad_safe ? "1" : "0") +
+              " hotswitch=" + std::string(hot_switch_ok ? "1" : "0"));
+    }
+
+    // 2. DualPreloadDecoder zero-flash cut-point hit & active-track range pruning
+    {
+        Project pp = Project::make_default();
+        pp.width = 320; pp.height = 180; pp.fps = 30.0;
+        const auto pa = probe_media_file(clip_a);
+        const auto pb = probe_media_file(clip_b);
+        bool preload_hit_ok = false;
+        size_t hits = 0, preloaded = 0;
+        if (mp4_a_ok && mp4_b_ok && pa.ok && pb.ok) {
+            pp.assets = {pa.asset, pb.asset};
+            Clip c1; c1.id = "PL_1"; c1.track_id = pp.video_tracks[0].id; c1.kind = ClipKind::Video;
+            c1.asset_id = pa.asset.id; c1.start = 0.0; c1.duration = 1.5;
+            Clip c2; c2.id = "PL_2"; c2.track_id = pp.video_tracks[0].id; c2.kind = ClipKind::Video;
+            c2.asset_id = pb.asset.id; c2.start = 1.5; c2.duration = 1.5;
+            // Inactive overlay on V2 far away at t=20s (must be skipped cleanly by active-track pruning).
+            Clip c3; c3.id = "PL_FAR"; c3.track_id = pp.video_tracks[1].id; c3.kind = ClipKind::Video;
+            c3.asset_id = pb.asset.id; c3.start = 20.0; c3.duration = 2.0;
+            pp.clips = {c1, c2, c3};
+
+            DecoderPool dp(4);
+            DualPreloadDecoder preloader;
+            bool hit1 = false, hit2 = false;
+            // Render near end of clip 1 -> automatically schedules cut-point preload for clip 2 at t=1.5s.
+            const auto f1 = render_project_frame_with_preload(pp, 1.2, 320, 180, dp, gpu, &preloader, &hit1);
+            preloader.wait_idle(1500);
+            // Render exactly at cut point t=1.5s -> must hit DualPreloadDecoder slot directly!
+            const auto f2 = render_project_frame_with_preload(pp, 1.5, 320, 180, dp, gpu, &preloader, &hit2);
+            hits = preloader.hit_count();
+            preloaded = preloader.preloaded_count();
+
+            // Verify clear() generation guard prevents ABA stale frame commit & shutdown() is race-free.
+            preloader.schedule_next_cut(pp, 1.2, 320);
+            preloader.clear();
+            preloader.wait_idle(1500);
+            std::shared_ptr<const VideoFrameRGBA> stale_frame;
+            const bool stale_hit = preloader.try_take_preloaded(clip_b, 0.0, 320, stale_frame);
+            preloader.schedule_next_cut(pp, 1.2, 320);
+            preloader.shutdown();
+            preload_hit_ok = (f1.size() == 320u * 180u * 4u && f2.size() == 320u * 180u * 4u &&
+                              !hit1 && hit2 && hits >= 1 && preloaded >= 1 && !stale_hit);
+        }
+        check("V160_PRELOAD.dual_slot_cut_hit_and_active_track_prune",
+              preload_hit_ok,
+              "loaded=" + std::to_string(preloaded) + " hits=" + std::to_string(hits));
+    }
+
+    // 3. AudioEngine auto rolling prebuffer on seek/play + per-track spare slots + zero-deadlock shutdown
+    {
+        Project ap = Project::make_default();
+        if (ap.audio_tracks.size() < 2) ap.audio_tracks.push_back(Track::make(TrackKind::Audio));
+        MediaAsset a1; a1.id = "V160_A1"; a1.kind = MediaKind::Audio; a1.duration = 2.0; a1.has_audio = true;
+        MediaAsset a2; a2.id = "V160_A2"; a2.kind = MediaKind::Audio; a2.duration = 2.0; a2.has_audio = true;
+        ap.assets = {a1, a2};
+        Clip c1; c1.id = "C_A1"; c1.track_id = ap.audio_tracks[0].id; c1.kind = ClipKind::Audio; c1.asset_id = a1.id; c1.start = 0.0; c1.duration = 2.0;
+        Clip c2; c2.id = "C_A2"; c2.track_id = ap.audio_tracks[1].id; c2.kind = ClipKind::Audio; c2.asset_id = a2.id; c2.start = 0.0; c2.duration = 2.0;
+        ap.clips = {c1, c2};
+
+        std::vector<float> p1(48000 * 2 * 2, 0.0f), p2(48000 * 2 * 2, 0.0f);
+        for (size_t i = 0; i < 48000 * 2; ++i) {
+            const float s1 = 0.45f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+            const float s2 = 0.25f * std::sin(2.0f * 3.14159265f * 660.0f * static_cast<float>(i) / 48000.0f);
+            p1[i * 2] = s1; p1[i * 2 + 1] = s1;
+            p2[i * 2] = s2; p2[i * 2 + 1] = s2;
+        }
+
+        AudioEngine aeng;
+        aeng.mixer().set_project(ap);
+        aeng.mixer().register_pcm_asset(a1.id, std::move(p1));
+        aeng.mixer().register_pcm_asset(a2.id, std::move(p2));
+
+        // seek() automatically wakes background rolling pre-renderer (no manual prebuffer_window call).
+        aeng.seek(0.0);
+        for (int wait_i = 0; wait_i < 60 && aeng.mixer().prebuffered_frames() == 0; ++wait_i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const size_t pf = aeng.mixer().prebuffered_frames();
+        const size_t spares = aeng.mixer().spare_track_slot_count();
+
+        std::vector<float> rt_out(512 * 2, 0.0f);
+        RealtimeMeterBlock blk{};
+        aeng.mixer().render_block_realtime_fast(1024, rt_out.data(), 512, &blk);
+        const uint64_t hit_cnt = aeng.mixer().prebuffer_hit_count();
+
+        // Cross-slot boundary test: prepare adjacent [0.0..0.5s) ([0..24000)) & [0.5..1.0s) ([24000..48000))
+        // and read [23808..24320) via both render_block_realtime_fast and render_block_realtime -> must consume spare_track_slots identically to offline.
+        aeng.mixer().prebuffer_window(0.0, 0.5);
+        aeng.mixer().prebuffer_window(0.5, 0.5);
+        std::vector<float> cross_fast(512 * 2, 0.0f), cross_full(512 * 2, 0.0f), ref_off(512 * 2, 0.0f);
+        RealtimeMeterBlock cross_blk{};
+        AudioMeterSnapshot cross_snap{};
+        aeng.mixer().render_block_realtime_fast(23808, cross_fast.data(), 512, &cross_blk);
+        aeng.mixer().render_block_realtime(23808, cross_full.data(), 512, &cross_snap);
+        aeng.mixer().render_block(23808, ref_off.data(), 512);
+        float max_diff_fast = 0.0f, max_diff_full = 0.0f;
+        for (size_t i = 0; i < 512 * 2; ++i) {
+            max_diff_fast = std::max(max_diff_fast, std::abs(cross_fast[i] - ref_off[i]));
+            max_diff_full = std::max(max_diff_full, std::abs(cross_full[i] - ref_off[i]));
+        }
+        const uint64_t spare_hits = aeng.mixer().spare_slot_hit_count();
+        aeng.shutdown();
+
+        const bool cross_ok = (spare_hits >= 2 && max_diff_fast < 1e-5f && max_diff_full < 1e-5f &&
+                               cross_blk.track_count == 2 && cross_snap.tracks.size() == 2);
+        const bool audio_auto_ok = (pf >= 24000 && spares == 2 && hit_cnt >= 1 &&
+                                    blk.peak_l > 0.50f && blk.track_count == 2 &&
+                                    blk.track_peak_l[0] > 0.35f && blk.track_peak_l[1] > 0.15f &&
+                                    cross_ok);
+        check("V160_AUDIO.auto_rolling_prebuffer_on_seek_play_and_spare_tracks",
+              audio_auto_ok,
+              "frames=" + std::to_string(pf) + " spares=" + std::to_string(spares) +
+              " hits=" + std::to_string(hit_cnt) + " spare_hits=" + std::to_string(spare_hits));
+    }
+
+    // 4. Choreographer V2 4-stage director narrative cut + real MCP execution + multi-wave DAG
+    {
+        const std::string music_wav = path_to_generic_utf8(tmp_dir / "v160_music.wav");
+        {
+            constexpr uint32_t sr = 48000, frames = sr * 10;
+            const uint32_t data_bytes = frames * 4u, riff_size = 36u + data_bytes, fmt_sz = 16u, byte_rate = sr * 4u;
+            const uint16_t pcm_fmt = 1u, ch = 2u, align = 4u, bits = 16u;
+            std::ofstream ofs(utf8_to_path(music_wav), std::ios::binary | std::ios::trunc);
+            ofs.write("RIFF", 4); ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+            ofs.write("WAVE", 4); ofs.write("fmt ", 4);
+            ofs.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+            ofs.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+            ofs.write(reinterpret_cast<const char*>(&ch), 2);
+            ofs.write(reinterpret_cast<const char*>(&sr), 4);
+            ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+            ofs.write(reinterpret_cast<const char*>(&align), 2);
+            ofs.write(reinterpret_cast<const char*>(&bits), 2);
+            ofs.write("data", 4); ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+            std::vector<int16_t> s16(frames * 2u);
+            for (uint32_t i = 0; i < frames; ++i) {
+                const double t = static_cast<double>(i) / sr;
+                const double beat_env = std::exp(-std::fmod(t, 0.5) * 14.0);
+                const int16_t v = static_cast<int16_t>(std::lround(0.35 * beat_env * std::sin(2.0 * 3.14159265 * 110.0 * t) * 32767.0));
+                s16[i * 2] = v; s16[i * 2 + 1] = v;
+            }
+            ofs.write(reinterpret_cast<const char*>(s16.data()), static_cast<std::streamsize>(s16.size() * 2u));
+        }
+        const std::string photo_c = path_to_generic_utf8(tmp_dir / "v160_photo_c.png");
+        {
+            std::vector<uint8_t> img(160 * 90 * 4, 255);
+            for (size_t i = 0; i < 160 * 90; ++i) { img[i * 4] = 220; img[i * 4 + 1] = 175; img[i * 4 + 2] = 95; }
+            const auto pb = encode_rgba_to_png(img.data(), 160, 90);
+            std::ofstream o(utf8_to_path(photo_c), std::ios::binary);
+            o.write(reinterpret_cast<const char*>(pb.data()), static_cast<std::streamsize>(pb.size()));
+        }
+
+        Project cp = Project::make_default();
+        const auto pa = probe_media_file(clip_a);
+        const auto pb = probe_media_file(clip_b);
+        const auto pc = probe_media_file(photo_c);
+        const auto pm = probe_media_file(music_wav);
+        if (pa.ok) cp.assets.push_back(pa.asset);
+        if (pb.ok) cp.assets.push_back(pb.asset);
+        if (pc.ok) cp.assets.push_back(pc.asset);
+        if (pm.ok) cp.assets.push_back(pm.asset);
+
+        const auto cplan = plan_magic_fast_path(
+            cp, "choreograph a 10s cinematic highlight reel \"Launch\"", MagicContext{0.0, "", "high"}
+        );
+        int max_wave = 0;
+        for (const auto& dt : cplan.dag_tasks) max_wave = std::max(max_wave, dt.wave);
+        bool exec_ok = cplan.matched && cplan.route == "choreographer_v2" && max_wave >= 3 && cplan.steps.size() >= 6;
+        size_t v1_count = 0, trans_count = 0, aud_count = 0;
+        if (exec_ok) {
+            DecoderPool cdp(2);
+            McpEngine ceng(cdp, gpu);
+            ceng.load_project(cp);
+            for (const auto& st : cplan.steps) {
+                const auto r = ceng.call_tool(st.tool, st.arguments, "V160", "");
+                if (r.value("isError", true)) { exec_ok = false; break; }
+            }
+            if (exec_ok) {
+                const auto snap = ceng.snapshot_project();
+                for (const auto& c : snap.clips) {
+                    if (c.track_id == snap.video_tracks[0].id) {
+                        ++v1_count;
+                        if (c.transition_in.has_value()) ++trans_count;
+                    }
+                    if (c.kind == ClipKind::Audio) ++aud_count;
+                }
+                exec_ok = (v1_count >= 3 && trans_count >= 1 && aud_count >= 1);
+            }
+            // Verify auto_edit accepts target_seconds parameter cleanly through MCP.
+            if (exec_ok) {
+                const auto ae_r = ceng.call_tool("auto_edit", {{"target_seconds", 8.0}}, "V160", "");
+                exec_ok = !ae_r.value("isError", true);
+            }
+        }
+        check("V160_MAGIC.choreographer_v2_4stage_dag_and_mcp_exec",
+              exec_ok,
+              "steps=" + std::to_string(cplan.steps.size()) + " waves=" + std::to_string(max_wave) +
+              " v1=" + std::to_string(v1_count) + " trans=" + std::to_string(trans_count) + " aud=" + std::to_string(aud_count));
+    }
+
+    // 5. LocalBrain deterministic structured intent slot compiler (zero-hallucination + DAG)
+    {
+        Project lp = Project::make_default();
+        MediaAsset a1; a1.id = "LB_A1"; a1.name = "beach.mp4"; a1.kind = MediaKind::Video; a1.duration = 4.0;
+        MediaAsset a2; a2.id = "LB_A2"; a2.name = "dog.mp4";   a2.kind = MediaKind::Video; a2.duration = 4.0;
+        MediaAsset a3; a3.id = "LB_A3"; a3.name = "city.mp4";  a3.kind = MediaKind::Video; a3.duration = 4.0;
+        lp.assets = {a1, a2, a3};
+        Clip c1; c1.id = "LB_C1"; c1.track_id = lp.video_tracks[0].id; c1.kind = ClipKind::Video; c1.asset_id = a1.id; c1.start = 0.0; c1.duration = 2.0;
+        Clip c2; c2.id = "LB_C2"; c2.track_id = lp.video_tracks[0].id; c2.kind = ClipKind::Video; c2.asset_id = a2.id; c2.start = 2.0; c2.duration = 2.0;
+        Clip c3; c3.id = "LB_C3"; c3.track_id = lp.video_tracks[0].id; c3.kind = ClipKind::Video; c3.asset_id = a3.id; c3.start = 4.0; c3.duration = 2.0;
+        lp.clips = {c1, c2, c3};
+
+        const auto p_grade = compile_structured_intent_slots(
+            lp, R"({"intent":"grade","targets":["all"],"exclude":["beach"],"look":"Film print","effort":"high"})"
+        );
+        bool grade_ok = p_grade.matched && p_grade.steps.size() == 1 && p_grade.steps[0].tool == "set_grade";
+        if (grade_ok) {
+            const auto& ids = p_grade.steps[0].arguments["clip_ids"];
+            grade_ok = ids.is_array() && ids.size() == 2 && ids[0] == "LB_C2" && ids[1] == "LB_C3";
+        }
+
+        const auto p_swap = compile_structured_intent_slots(
+            lp, R"({"intent":"reorder","direction":"swap","targets":["clip 1","clip 3"]})"
+        );
+        bool swap_dag_ok = p_swap.matched && p_swap.steps.size() == 6 && p_swap.dag_tasks.size() == 6 &&
+                           p_swap.dag_tasks[5].wave == 2 && p_swap.dag_tasks[5].after.size() == 3;
+
+        const auto p_title = compile_structured_intent_slots(
+            lp, R"({"intent":"title","text":"Summer Vlog","range":[1.0,3.5]})"
+        );
+        const bool title_ok = p_title.matched && p_title.steps.size() == 1 &&
+                              p_title.steps[0].tool == "add_title" &&
+                              std::abs(p_title.steps[0].arguments.value("start", -1.0) - 1.0) < 1e-4 &&
+                              std::abs(p_title.steps[0].arguments.value("duration", 0.0) - 2.5) < 1e-4;
+
+        const auto p_unk = compile_structured_intent_slots(lp, R"({"intent":"unknown"})");
+        const auto p_bad = compile_structured_intent_slots(lp, R"({not valid json)");
+        const auto p_halluc = compile_structured_intent_slots(lp, R"({"intent":"zoom","targets":["NON_EXISTENT_ID_999"]})");
+        const bool reject_ok = !p_unk.matched && !p_bad.matched && !p_halluc.matched;
+
+        // Verify zoom & ramp intents compile to valid flat MCP tool args and execute cleanly through real McpEngine.
+        const auto p_zoom = compile_structured_intent_slots(
+            lp, R"({"intent":"zoom","direction":"inOut","targets":["clip 1","clip 2"]})"
+        );
+        const auto p_ramp = compile_structured_intent_slots(
+            lp, R"({"intent":"ramp","direction":"slow","targets":["clip 1"]})"
+        );
+        bool zoom_ramp_exec_ok = p_zoom.matched && p_zoom.steps.size() == 2 &&
+                                 p_zoom.steps[0].tool == "set_transform" && p_zoom.steps[0].arguments["zoom"].is_string() &&
+                                 p_ramp.matched && p_ramp.steps.size() == 1 &&
+                                 p_ramp.steps[0].tool == "set_speed_ramp";
+        if (zoom_ramp_exec_ok) {
+            DecoderPool ldp(2);
+            McpEngine leng(ldp, gpu);
+            leng.load_project(lp);
+            for (const auto& st : p_zoom.steps) {
+                const auto r = leng.call_tool(st.tool, st.arguments, "V160", "");
+                if (r.value("isError", true)) { zoom_ramp_exec_ok = false; break; }
+            }
+            for (const auto& st : p_ramp.steps) {
+                const auto r = leng.call_tool(st.tool, st.arguments, "V160", "");
+                if (r.value("isError", true)) { zoom_ramp_exec_ok = false; break; }
+            }
+            if (zoom_ramp_exec_ok) {
+                const auto lsnap = leng.snapshot_project();
+                const Clip* lc1 = lsnap.find_clip("LB_C1");
+                zoom_ramp_exec_ok = lc1 && lc1->transform.has_value() && lc1->transform->zoom.has_value() &&
+                                    lc1->transform->zoom->mode == "inOut" && lc1->ramp.has_value();
+            }
+        }
+
+        // Verify "剪一段 test.mp4" does NOT falsely trigger choreographer_v2 via bare "s", while "剪一段15s视频" does.
+        const auto p_no_fp = plan_magic_fast_path(lp, "\xE5\x89\xAA\xE4\xB8\x80\xE6\xAE\xB5 test.mp4", MagicContext{0.0, "", "normal"});
+        const auto p_cn_sec = plan_magic_fast_path(lp, "\xE5\x89\xAA\xE4\xB8\x80\xE6\xAE\xB5" "15s\xE8\xA7\x86\xE9\xA2\x91", MagicContext{0.0, "", "normal"});
+        const bool trig_guard_ok = (p_no_fp.route != "choreographer_v2") && (p_cn_sec.route == "choreographer_v2");
+
+        check("V160_MAGIC.local_brain_structured_intent_slots_compiler",
+              grade_ok && swap_dag_ok && title_ok && reject_ok && zoom_ramp_exec_ok && trig_guard_ok,
+              "grade=" + std::string(grade_ok ? "1" : "0") + " swap_dag=" + std::string(swap_dag_ok ? "1" : "0") +
+              " title=" + std::string(title_ok ? "1" : "0") + " zoom_ramp=" + std::string(zoom_ramp_exec_ok ? "1" : "0") +
+              " trig=" + std::string(trig_guard_ok ? "1" : "0"));
+    }
+
+    // 6. Clip::reversed_from + Project::cropped_to (SpeedRamp + ZoomMove + markers + captions)
+    {
+        Project mp = Project::make_default();
+        MediaAsset ma; ma.id = "MOD_A"; ma.kind = MediaKind::Video; ma.duration = 10.0;
+        mp.assets = {ma};
+
+        Clip c;
+        c.id = "MOD_C1";
+        c.track_id = mp.video_tracks[0].id;
+        c.kind = ClipKind::Video;
+        c.asset_id = ma.id;
+        c.start = 1.0;
+        c.duration = 4.0;
+        c.source_start = 2.0;
+        c.speed = 1.0;
+        c.fade_in = 0.25;
+        c.fade_out = 0.75;
+        c.ramp = SpeedRamp{2.0, 3.0, 5.0, 6.0, 1.0, 1.0};
+        ClipTransform tf;
+        tf.scale = 1.3;
+        tf.zoom = ZoomMove{"in", 1.0, 0.5, 2.5, 4.0, 4.0, true};
+        c.transform = tf;
+
+        const Clip rev1 = c.reversed_from(10.0);
+        const Clip rev2 = rev1.reversed_from(10.0);
+        const bool rev_ok = rev1.is_reversed() && !rev2.is_reversed() &&
+                            std::abs(rev1.source_start - 4.0) < 1e-4 &&
+                            std::abs(rev2.source_start - 2.0) < 1e-4 &&
+                            std::abs(rev1.fade_in - 0.75) < 1e-4 && std::abs(rev1.fade_out - 0.25) < 1e-4 &&
+                            rev1.ramp.has_value() && std::abs(rev1.ramp->in_from - 4.0) < 1e-4;
+
+        c.link_id = "LINK_ORPHAN_TEST";
+        Clip partner_a;
+        partner_a.id = "MOD_A_OUTSIDE";
+        partner_a.track_id = mp.audio_tracks[0].id;
+        partner_a.kind = ClipKind::Audio;
+        partner_a.asset_id = ma.id;
+        partner_a.start = 0.0;
+        partner_a.duration = 1.0;
+        partner_a.link_id = "LINK_ORPHAN_TEST";
+        mp.clips = {c, partner_a};
+        mp.markers = {Marker{"M1", 0.5, "Before", "yellow"}, Marker{"M2", 2.5, "Inside", "green"}};
+        CaptionTrack cap;
+        cap.overrides = {{0.5, "Drop"}, {3.0, "Keep"}};
+        mp.captions = cap;
+
+        const Project cropped = mp.cropped_to(2.0, 4.0);
+        bool crop_ok = cropped.clips.size() == 1 &&
+                       !cropped.clips[0].link_id.has_value() &&
+                       std::abs(cropped.clips[0].start - 0.0) < 1e-4 &&
+                       std::abs(cropped.clips[0].duration - 2.0) < 1e-4 &&
+                       std::abs(cropped.clips[0].source_start - 3.0) < 1e-4 &&
+                       cropped.clips[0].transform.has_value() && cropped.clips[0].transform->zoom.has_value() &&
+                       std::abs(cropped.clips[0].transform->zoom->p1 - 0.0) < 1e-4 &&
+                       std::abs(cropped.clips[0].transform->zoom->p2 - 1.5) < 1e-4 &&
+                       cropped.markers.has_value() && cropped.markers->size() == 1 &&
+                       std::abs((*cropped.markers)[0].time - 0.5) < 1e-4 &&
+                       cropped.captions.has_value() && cropped.captions->overrides.size() == 1 &&
+                       std::abs(cropped.captions->overrides[0].time - 1.0) < 1e-4;
+
+        check("V160_MODEL.clip_reversed_from_and_project_cropped_to",
+              rev_ok && crop_ok,
+              "rev=" + std::string(rev_ok ? "1" : "0") + " crop=" + std::string(crop_ok ? "1" : "0"));
+    }
+
+    // 7. MediaFolder.diskPath .room roundtrip + import_media diskPath + organize_media(sync_folders) two-way sync
+    {
+        const fs::path watch_dir = tmp_dir / "WatchDiskFolder";
+        fs::create_directories(watch_dir, ec);
+        const fs::path f1 = watch_dir / "shot_01.mp4";
+        const fs::path f2 = watch_dir / "shot_02.mp4";
+        fs::copy_file(utf8_to_path(clip_a), f1, fs::copy_options::overwrite_existing, ec);
+
+        // .room roundtrip of diskPath
+        Project fp = Project::make_default();
+        MediaFolder mf; mf.id = "F_DISK"; mf.name = "WatchDiskFolder"; mf.disk_path = path_to_generic_utf8(watch_dir);
+        fp.folders = {mf};
+        SavedDocument sd; sd.project = fp;
+        const auto rt_doc = parse_room(serialize_room(sd));
+        const bool rt_disk_ok = rt_doc.project.folders.has_value() && rt_doc.project.folders->size() == 1 &&
+                                (*rt_doc.project.folders)[0].disk_path.value_or("") == path_to_generic_utf8(watch_dir);
+
+        // import_media directory -> auto diskPath -> add f2 + remove f1 -> organize_media(sync_folders)
+        DecoderPool fdp(2);
+        McpEngine feng(fdp, gpu);
+        auto call_f = [&](const std::string& t, const nlohmann::json& a) -> nlohmann::json {
+            const auto r = feng.call_tool(t, a, "V160", "");
+            if (r.value("isError", true)) return nlohmann::json{};
+            return nlohmann::json::parse(r["content"][0].value("text", "{}"));
+        };
+        const auto imp_r = call_f("import_media", {{"paths", {path_to_generic_utf8(watch_dir)}}});
+        const auto snap1 = feng.snapshot_project();
+        const bool imp_disk_ok = imp_r.contains("created_folders") && snap1.folders.has_value() &&
+                                 !snap1.folders->empty() && snap1.folders->front().disk_path.has_value();
+
+        // Mutate real filesystem: add shot_02.mp4 + nested/shot_03.mp4, remove shot_01.mp4
+        const fs::path nested_dir = watch_dir / "nested";
+        fs::create_directories(nested_dir, ec);
+        const fs::path f3 = nested_dir / "shot_03.mp4";
+        fs::copy_file(utf8_to_path(clip_b), f2, fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(utf8_to_path(clip_a), f3, fs::copy_options::overwrite_existing, ec);
+        fs::remove(f1, ec);
+        const auto sync1 = call_f("organize_media", {{"action", "sync_folders"}});
+        const bool sync1_ok = (sync1.value("synced_folders", 0) >= 1 &&
+                               sync1.value("added_assets", 0) == 2 &&
+                               sync1.value("removed_assets", 0) == 1);
+
+        // Place shot_02 on timeline so it is in-use, then delete both shot_02 and shot_03 from disk:
+        // shot_03 must be deleted from project.assets, while in-use shot_02 must be removed from folder but preserved in project.assets!
+        std::string f2_asset_id;
+        {
+            const auto s_mid = feng.snapshot_project();
+            for (const auto& a : s_mid.assets) {
+                if (a.name == "shot_02.mp4") { f2_asset_id = a.id; break; }
+            }
+        }
+        bool placed_ok = false;
+        if (!f2_asset_id.empty()) {
+            const auto pr_clip = call_f("add_clip", {{"asset_id", f2_asset_id}, {"start", 0.0}});
+            placed_ok = !pr_clip.empty();
+        }
+        fs::remove(f2, ec);
+        fs::remove(f3, ec);
+        const auto sync2 = call_f("organize_media", {{"action", "sync_folders"}});
+        const auto s_after = feng.snapshot_project();
+        const bool sync2_ok = (placed_ok &&
+                               sync2.value("removed_assets", 0) == 1 &&
+                               sync2.value("preserved_in_use_assets", 0) == 1 &&
+                               sync2.value("pruned_folders", 0) >= 1 &&
+                               sync2["folders"].is_array() && sync2["folders"].empty() &&
+                               s_after.find_asset(f2_asset_id) != nullptr);
+
+        check("V160_FOLDERS.disk_path_roundtrip_import_and_sync_folders",
+              rt_disk_ok && imp_disk_ok && sync1_ok && sync2_ok,
+              "rt=" + std::string(rt_disk_ok ? "1" : "0") + " imp=" + std::string(imp_disk_ok ? "1" : "0") +
+              " sync1=" + std::string(sync1_ok ? "1" : "0") + " preserve=" + std::string(sync2_ok ? "1" : "0"));
+    }
+
+    // 8. Standalone --make-test-clip generator (SDR + 10-bit HLG)
+    {
+        const std::string out_sdr = path_to_generic_utf8(tmp_dir / "cli_test_sdr.mp4");
+        const std::string out_hlg = path_to_generic_utf8(tmp_dir / "cli_test_hlg.mp4");
+        const int rc_sdr = run_make_test_clip(gpu, out_sdr, "sdr");
+        const int rc_hlg = run_make_test_clip(gpu, out_hlg, "hlg");
+        const auto p_sdr = probe_media_file(out_sdr);
+        const auto p_hlg = probe_media_file(out_hlg);
+        const bool mk_ok = (rc_sdr == 0 && rc_hlg == 0 && p_sdr.ok && p_hlg.ok &&
+                            p_sdr.asset.width == 1280 && p_sdr.asset.height == 720 &&
+                            p_hlg.asset.width == 1280 && p_hlg.asset.height == 720 &&
+                            p_hlg.asset.source_color == SourceColorSpace::HLG);
+        check("V160_CLI.make_test_clip_sdr_and_hdr10_hlg",
+              mk_ok,
+              "sdr=" + std::to_string(rc_sdr) + " hlg=" + std::to_string(rc_hlg) +
+              " cs=" + source_color_to_string(p_hlg.asset.source_color));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
-    std::cout << "=== OpenEditroom v1.5.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== OpenEditroom v1.6.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -6257,7 +6948,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.5.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== OpenEditroom v1.6.0 4K60 WGSL & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -6440,7 +7131,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
-    std::cout << "=== OpenEditroom v1.5.0 Real-Media Benchmark (--bench-files) ===\n";
+    std::cout << "=== OpenEditroom v1.6.0 Real-Media Benchmark (--bench-files) ===\n";
     if (files.empty()) {
         std::cerr << "Usage: openeditroom-cli --bench-files <file1> [file2 ...]\n";
         return 1;
@@ -6478,7 +7169,7 @@ int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) 
 }
 
 int run_enhance_check(const std::string& file_path) {
-    std::cout << "=== OpenEditroom v1.5.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    std::cout << "=== OpenEditroom v1.6.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
     if (file_path.empty()) {
         std::cerr << "Usage: openeditroom-cli --enhance-check <audio_or_video_file>\n";
         return 1;
@@ -6552,6 +7243,9 @@ int main(int argc, char** argv) {
     bool do_bench = false;
     bool do_bench_files = false;
     bool do_enhance_check = false;
+    bool do_make_test_clip = false;
+    std::string make_test_clip_out;
+    std::string make_test_clip_hdr = "sdr";
     bool allow_no_gpu = false;
     bool do_mcp = false;
     bool do_mcp_serve = false;
@@ -6563,7 +7257,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.5.0 (v1.5.0 Deep Magic DAG, Stability & Model Manager | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 66 MCP Tools)\n";
+            std::cout << "openeditroom-cli 1.6.0 (v1.6.0 Real ONNX OrtSession::Run, Dual-Slot Preload, Audio Rolling Prebuffer, Choreographer V2 & LocalBrain | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 66 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -6575,6 +7269,13 @@ int main(int argc, char** argv) {
             do_bench_files = true;
         } else if (arg == "--enhance-check") {
             do_enhance_check = true;
+        } else if (arg == "--make-test-clip") {
+            do_make_test_clip = true;
+            if (i + 1 < cli_args.size() && !cli_args[i + 1].empty() && cli_args[i + 1][0] != '-') {
+                make_test_clip_out = cli_args[++i];
+            }
+        } else if (arg == "--hdr" && i + 1 < cli_args.size()) {
+            make_test_clip_hdr = cli_args[++i];
         } else if (arg == "--allow-no-gpu") {
             allow_no_gpu = true;
         } else if (arg == "--mcp") {
@@ -6641,8 +7342,16 @@ int main(int argc, char** argv) {
         return run_enhance_check(positional_args.empty() ? "" : positional_args[0]);
     }
 
+    if (do_make_test_clip) {
+        WgpuCompositor gpu;
+        gpu.initialize(path_to_utf8(exe_dir / "shaders"));
+        const std::string target = !make_test_clip_out.empty() ? make_test_clip_out
+                                 : (positional_args.empty() ? "" : positional_args[0]);
+        return run_make_test_clip(gpu, target, make_test_clip_hdr);
+    }
+
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.5.0) ===\n";
+        std::cerr << "=== OpenEditroom Headless Self-Test (v1.6.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -6672,6 +7381,7 @@ int main(int argc, char** argv) {
         test_v131_hotfix_and_p1_parity_suite(gpu);
         test_v140_deep_parity_suite(gpu);
         test_v150_deep_magic_stability_models_suite(gpu);
+        test_v160_deep_tech_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -6682,10 +7392,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.5.0\n"
+    std::cout << "OpenEditroom Native CLI v1.6.0\n"
               << "Usage:\n"
               << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
               << "  openeditroom-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"
+              << "  openeditroom-cli --make-test-clip <out.mp4> [--hdr sdr|hlg|pq]\n"
               << "  openeditroom-cli --bench [--allow-no-gpu]\n"
               << "  openeditroom-cli --bench-files <file>...\n"
               << "  openeditroom-cli --enhance-check <file>\n"

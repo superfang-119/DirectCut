@@ -2,6 +2,7 @@ add_library(openeditroom_ai STATIC
     src/beat_and_quality.cpp
     src/media_intelligence.cpp
     src/model_registry.cpp
+    src/onnx_runtime_runner.cpp
     src/magic_fastpath.cpp
     src/silence_cutter.cpp
 )

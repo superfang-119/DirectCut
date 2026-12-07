@@ -1,5 +1,12 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { EngineStatus, ExportQueueJob, McpServerStatus, TranscriptWordItem } from '../../preload/index.d'
+import type {
+  DiskFolderScanResult,
+  EngineStatus,
+  ExportQueueJob,
+  McpServerStatus,
+  StartupActionPayload,
+  TranscriptWordItem
+} from '../../preload/index.d'
 import { ContextMenu } from './components/ContextMenu'
 import { InspectorPane } from './components/InspectorPane'
 import { MagicNotePopover } from './components/MagicNotePopover'
@@ -43,6 +50,7 @@ import {
   normalizeFolderAssetIds,
   normalizeLoadedProject,
   normalizeMagicHistory,
+  normalizeMediaFolderDiskPath,
   projectDuration,
   splitProjectAt,
   type MagicHistoryEntry,
@@ -52,6 +60,7 @@ import {
   type ScopeMode,
   type UndoAmendMeta
 } from './types/project'
+import { WebGL2PreviewPresenter, type PreviewRenderBackend } from './utils/webglPreview'
 
 // Lazy-loaded heavy modals & command bar (split into on-demand async chunks to slash startup JS)
 const CaseLibraryModal = React.lazy(() => import('./components/CaseLibraryModal').then((m) => ({ default: m.CaseLibraryModal })))
@@ -268,6 +277,10 @@ export function App(): React.ReactElement {
   })
   const viewerStageRef = useRef<HTMLDivElement>(null)
   const previewCanvasRef = useRef<HTMLCanvasElement>(null)
+  const webglPresenterRef = useRef<WebGL2PreviewPresenter | null>(null)
+  const [previewBackend, setPreviewBackend] = useState<PreviewRenderBackend>('2d')
+  const [lastPreloadHit, setLastPreloadHit] = useState<boolean>(false)
+  const [diskSyncBusy, setDiskSyncBusy] = useState<boolean>(false)
   const renderInFlightRef = useRef(false)
   const pendingRenderTimeRef = useRef<number | null>(null)
   const sourcePreviewSeqRef = useRef(0)
@@ -363,7 +376,14 @@ export function App(): React.ReactElement {
     return () => ro.disconnect()
   }, [project.width, project.height, fullscreenViewer])
 
-  // Zero-React-re-render preview painter: adaptive up to 1280x720 + out-of-band throttled scope bus!
+  useEffect(() => {
+    return () => {
+      webglPresenterRef.current?.dispose()
+      webglPresenterRef.current = null
+    }
+  }, [])
+
+  // Zero-React-re-render preview painter: WebGL2 texSubImage2D GPU direct upload (with 2D fallback) + scope bus!
   const paintPreviewAt = useCallback(async (timeSec: number) => {
     if (!window.openEditroom) return
     if (renderInFlightRef.current) {
@@ -380,19 +400,13 @@ export function App(): React.ReactElement {
       const frame = await window.openEditroom.renderFrame(timeSec, reqW, reqH)
       const canvas = previewCanvasRef.current
       if (frame && canvas) {
-        if (canvas.width !== frame.width || canvas.height !== frame.height) {
-          canvas.width = frame.width
-          canvas.height = frame.height
+        if (!webglPresenterRef.current) {
+          webglPresenterRef.current = new WebGL2PreviewPresenter()
         }
-        const ctx = canvas.getContext('2d')
-        const clamped = new Uint8ClampedArray(
-          frame.rgba.buffer as ArrayBuffer,
-          frame.rgba.byteOffset,
-          frame.rgba.byteLength
-        )
-        if (ctx) {
-          ctx.putImageData(new ImageData(clamped, frame.width, frame.height), 0, 0)
-        }
+        const backend = webglPresenterRef.current.present(canvas, frame.rgba, frame.width, frame.height)
+        setPreviewBackend((prev) => (prev === backend ? prev : backend))
+        const hit = Boolean(frame.preloadHit)
+        setLastPreloadHit((prev) => (prev === hit ? prev : hit))
         videoScopeBus.publishFrame(frame.rgba, frame.width, frame.height)
       }
     } finally {
@@ -427,19 +441,12 @@ export function App(): React.ReactElement {
         if (seq !== sourcePreviewSeqRef.current || !frame) return
         const canvas = previewCanvasRef.current
         if (!canvas) return
-        if (canvas.width !== frame.width || canvas.height !== frame.height) {
-          canvas.width = frame.width
-          canvas.height = frame.height
+        if (!webglPresenterRef.current) {
+          webglPresenterRef.current = new WebGL2PreviewPresenter()
         }
-        const ctx = canvas.getContext('2d')
-        if (ctx) {
-          const clamped = new Uint8ClampedArray(
-            frame.rgba.buffer as ArrayBuffer,
-            frame.rgba.byteOffset,
-            frame.rgba.byteLength
-          )
-          ctx.putImageData(new ImageData(clamped, frame.width, frame.height), 0, 0)
-        }
+        const backend = webglPresenterRef.current.present(canvas, frame.rgba, frame.width, frame.height)
+        setPreviewBackend((prev) => (prev === backend ? prev : backend))
+        setLastPreloadHit((prev) => (prev ? false : prev))
       } catch {
         // ignore unreadable source frame
       }
@@ -1492,6 +1499,312 @@ export function App(): React.ReactElement {
     )
   }, [activeFolderId, language, mutateProject, offlinePaths, showToast])
 
+  // Apply bidirectional disk scan results for one or more watched `MediaFolder.diskPath` folders
+  const applyDiskFolderScanResults = useCallback(
+    async (results: DiskFolderScanResult[], silent = false) => {
+      if (results.length === 0) return
+      const normPathKey = (p: string): string => {
+        const n = (p || '').replace(/\\/g, '/')
+        return isWindowsPlatform ? n.toLowerCase() : n
+      }
+
+      const allNewPaths: string[] = []
+      const existingPathSet = new Set(projectRef.current.assets.map((a) => normPathKey(a.path)))
+      for (const r of results) {
+        if (!r.exists) continue
+        for (const fp of r.files) {
+          if (!existingPathSet.has(normPathKey(fp))) {
+            allNewPaths.push(fp)
+            existingPathSet.add(normPathKey(fp))
+          }
+        }
+      }
+
+      const importedAssets = allNewPaths.length > 0 ? await importFiles(allNewPaths) : []
+      const assetIdByPath = new Map<string, string>()
+      for (const a of projectRef.current.assets) assetIdByPath.set(normPathKey(a.path), a.id)
+      for (const a of importedAssets) assetIdByPath.set(normPathKey(a.path), a.id)
+
+      const cur = projectRef.current
+      const scanByFolderId = new Map(results.map((r) => [r.folderId, r]))
+      let addedCount = 0
+      let removedCount = 0
+      let prunedFolders = 0
+      let changed = false
+      const nextFolders: MediaFolder[] = []
+
+      for (const f of cur.folders ?? []) {
+        const scan = scanByFolderId.get(f.id)
+        if (!scan) {
+          nextFolders.push(f)
+          continue
+        }
+        if (!scan.exists) {
+          // Mounted disk directory was removed on OS — prune folder cleanly
+          removedCount += normalizeFolderAssetIds(f).length
+          prunedFolders += 1
+          changed = true
+          continue
+        }
+        const prevIds = normalizeFolderAssetIds(f)
+        const prevSet = new Set(prevIds)
+        const desiredIds: string[] = []
+        const seen = new Set<string>()
+        for (const fp of scan.files) {
+          const aid = assetIdByPath.get(normPathKey(fp))
+          if (aid && !seen.has(aid)) {
+            seen.add(aid)
+            desiredIds.push(aid)
+          }
+        }
+        const desiredSet = new Set(desiredIds)
+        for (const id of desiredIds) {
+          if (!prevSet.has(id)) addedCount += 1
+        }
+        for (const id of prevIds) {
+          if (!desiredSet.has(id)) removedCount += 1
+        }
+        const same = desiredIds.length === prevIds.length && desiredIds.every((id, idx) => id === prevIds[idx])
+        if (!same) changed = true
+        nextFolders.push({ ...f, assetIDs: desiredIds })
+      }
+
+      if (changed) {
+        mutateProject((prev) => ({ ...prev, folders: nextFolders }))
+        if (activeFolderId && !nextFolders.some((f) => f.id === activeFolderId)) {
+          setActiveFolderId(null)
+        }
+      }
+      if (!silent || addedCount > 0 || removedCount > 0 || prunedFolders > 0) {
+        showToast(
+          language === 'zh-CN'
+            ? addedCount > 0 || removedCount > 0 || prunedFolders > 0
+              ? `磁盘目录同步：+${addedCount} 新增，-${removedCount} 移除${prunedFolders > 0 ? `，清理 ${prunedFolders} 个失效目录` : ''}`
+              : '磁盘目录已是最新状态'
+            : addedCount > 0 || removedCount > 0 || prunedFolders > 0
+              ? `Disk sync: +${addedCount} added, -${removedCount} removed${prunedFolders > 0 ? `, ${prunedFolders} pruned` : ''}`
+              : 'Mounted disk folders are up to date',
+          2600
+        )
+      }
+    },
+    [activeFolderId, importFiles, language, mutateProject, showToast]
+  )
+
+  const handleMountWatchFolder = useCallback(async () => {
+    const api = window.openEditroom
+    if (!api?.pickWatchFolder) return
+    const res = await api.pickWatchFolder()
+    if (!res || res.canceled) return
+    const normDisk = normalizeMediaFolderDiskPath(res.diskPath)
+    if (!normDisk) return
+    const normPathKey = (p: string): string => {
+      const n = (p || '').replace(/\\/g, '/')
+      return isWindowsPlatform ? n.toLowerCase() : n
+    }
+    setDiskSyncBusy(true)
+    try {
+      const existingByKey = new Map(projectRef.current.assets.map((a) => [normPathKey(a.path), a.id]))
+      const pathsToImport = res.files.filter((fp) => !existingByKey.has(normPathKey(fp)))
+      const newlyImported = pathsToImport.length > 0 ? await importFiles(pathsToImport) : []
+      for (const a of newlyImported) existingByKey.set(normPathKey(a.path), a.id)
+      const ids: string[] = []
+      const seen = new Set<string>()
+      for (const fp of res.files) {
+        const aid = existingByKey.get(normPathKey(fp))
+        if (aid && !seen.has(aid)) {
+          seen.add(aid)
+          ids.push(aid)
+        }
+      }
+      const existing = (projectRef.current.folders ?? []).find(
+        (f) => f.diskPath && normalizeMediaFolderDiskPath(f.diskPath)?.toLowerCase() === normDisk.toLowerCase()
+      )
+      const targetId = existing?.id ?? makeUuid()
+      mutateProject((prev) => {
+        const prevFolders = prev.folders ?? []
+        if (existing) {
+          return {
+            ...prev,
+            folders: prevFolders.map((f) =>
+              f.id === existing.id ? { ...f, name: f.name || res.name, diskPath: normDisk, assetIDs: ids } : f
+            )
+          }
+        }
+        return {
+          ...prev,
+          folders: [...prevFolders, { id: targetId, name: res.name, diskPath: normDisk, assetIDs: ids }]
+        }
+      })
+      setActiveFolderId(targetId)
+      showToast(
+        language === 'zh-CN'
+          ? `已挂载本地目录「${res.name}」（${ids.length} 个媒体，实时双向监听已开启）`
+          : `Mounted watch folder "${res.name}" (${ids.length} media, live watch active)`,
+        3000
+      )
+    } finally {
+      setDiskSyncBusy(false)
+    }
+  }, [importFiles, language, mutateProject, showToast])
+
+  const handleSyncDiskFolders = useCallback(async () => {
+    const api = window.openEditroom
+    if (!api?.syncDiskFolders) return
+    const entries = (projectRef.current.folders ?? [])
+      .filter((f): f is MediaFolder & { diskPath: string } => Boolean(f.diskPath))
+      .map((f) => ({ id: f.id, name: f.name, diskPath: f.diskPath }))
+    if (entries.length === 0) return
+    setDiskSyncBusy(true)
+    try {
+      const results = await api.syncDiskFolders(entries)
+      await applyDiskFolderScanResults(results, false)
+    } finally {
+      setDiskSyncBusy(false)
+    }
+  }, [applyDiskFolderScanResults])
+
+  // Keep OS FSWatchers synchronized with the active project's mounted diskPath folders (100% teardown on switch/unmount)
+  const watchedFoldersSignature = useMemo(
+    () =>
+      (project.folders ?? [])
+        .filter((f) => Boolean(f.diskPath))
+        .map((f) => `${f.id}|${f.name}|${f.diskPath}`)
+        .sort()
+        .join(';;'),
+    [project.folders]
+  )
+  useEffect(() => {
+    const api = window.openEditroom
+    if (!api?.watchFolders) return
+    const entries = (projectRef.current.folders ?? [])
+      .filter((f): f is MediaFolder & { diskPath: string } => Boolean(f.diskPath))
+      .map((f) => ({ id: f.id, name: f.name, diskPath: f.diskPath }))
+    void api.watchFolders(entries)
+  }, [watchedFoldersSignature, activeTabId])
+
+  useEffect(() => {
+    return () => {
+      void window.openEditroom?.unwatchFolders?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    const off = window.openEditroom?.onDiskFolderChanged?.((ev) => {
+      void applyDiskFolderScanResults([ev], true)
+    })
+    return () => off?.()
+  }, [applyDiskFolderScanResults])
+
+  // Startup CLI arguments (--open <room|media>, --seek <sec>, --scrub-test) & OS double-click media launch
+  const handleStartupActionPayload = useCallback(
+    async (payload: StartupActionPayload) => {
+      if (!payload) return
+
+      // If `--open <file.room>` is being loaded asynchronously by `useProjectTabs`, wait for that tab to finish loading
+      // before running `--seek` or `--scrub-test` so we never seek/exit against an empty placeholder project.
+      if (Array.isArray(payload.pendingRoomPaths) && payload.pendingRoomPaths.length > 0) {
+        const normPath = (p: string): string => {
+          const n = (p || '').replace(/\\/g, '/')
+          return isWindowsPlatform ? n.toLowerCase() : n
+        }
+        const targetRoom = normPath(payload.pendingRoomPaths[payload.pendingRoomPaths.length - 1])
+        const deadline = Date.now() + 3500
+        while (Date.now() < deadline) {
+          if (projectPathRef.current && normPath(projectPathRef.current) === targetRoom) {
+            break
+          }
+          await new Promise<void>((r) => window.setTimeout(r, 50))
+        }
+        // Allow one frame for project:sync to land in the C++ native engine
+        await new Promise<void>((r) => window.setTimeout(r, 100))
+      }
+
+      if (Array.isArray(payload.mediaFiles) && payload.mediaFiles.length > 0) {
+        const cur = projectRef.current
+        if (cur.assets.length > 0 || cur.clips.length > 0) {
+          createNewTab()
+          await new Promise<void>((r) => window.setTimeout(r, 40))
+        }
+        const imported = await importFiles(payload.mediaFiles)
+        if (imported.length > 0) {
+          appendAssetsToTimeline(imported)
+          showToast(
+            language === 'zh-CN'
+              ? `已自动导入 ${imported.length} 个媒体至时间轴`
+              : `Auto-imported ${imported.length} media file(s) to timeline`,
+            2600
+          )
+        }
+      }
+
+      if (typeof payload.seekSec === 'number' && Number.isFinite(payload.seekSec) && payload.seekSec >= 0) {
+        await new Promise<void>((r) => window.setTimeout(r, 60))
+        seekTo(payload.seekSec)
+      }
+
+      if (payload.scrubTest && window.openEditroom?.reportScrubTest) {
+        await new Promise<void>((r) => window.setTimeout(r, 120))
+        const dur = Math.max(1, projectDuration(projectRef.current))
+        const steps = 8
+        let framesRendered = 0
+        let preloadHits = 0
+        const t0 = performance.now()
+        try {
+          for (let i = 0; i < steps; i++) {
+            const t = (dur * i) / Math.max(1, steps - 1)
+            const frame = await window.openEditroom.renderFrame(t, 640, 360)
+            if (frame) {
+              framesRendered += 1
+              if (frame.preloadHit) preloadHits += 1
+              const canvas = previewCanvasRef.current
+              if (canvas) {
+                if (!webglPresenterRef.current) webglPresenterRef.current = new WebGL2PreviewPresenter()
+                webglPresenterRef.current.present(canvas, frame.rgba, frame.width, frame.height)
+              }
+            }
+          }
+          const elapsed = Math.max(1, performance.now() - t0)
+          await window.openEditroom.reportScrubTest({
+            ok: framesRendered > 0,
+            backend: webglPresenterRef.current?.getBackend() ?? '2d',
+            framesRendered,
+            avgFrameMs: Number((elapsed / Math.max(1, framesRendered)).toFixed(2)),
+            preloadHits,
+            durationSec: Number(dur.toFixed(3))
+          })
+        } catch (err) {
+          await window.openEditroom.reportScrubTest({
+            ok: false,
+            backend: webglPresenterRef.current?.getBackend() ?? '2d',
+            framesRendered,
+            avgFrameMs: 0,
+            preloadHits,
+            durationSec: Number(dur.toFixed(3)),
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }
+      }
+    },
+    [appendAssetsToTimeline, createNewTab, importFiles, language, projectPathRef, seekTo, showToast]
+  )
+
+  const startupActionsConsumedRef = useRef(false)
+  useEffect(() => {
+    const off = window.openEditroom?.onStartupAction?.((payload) => {
+      void handleStartupActionPayload(payload)
+    })
+    if (!startupActionsConsumedRef.current) {
+      startupActionsConsumedRef.current = true
+      void window.openEditroom?.consumeStartupActions?.().then((payload) => {
+        if (payload && (payload.mediaFiles.length > 0 || payload.seekSec !== null || payload.scrubTest)) {
+          void handleStartupActionPayload(payload)
+        }
+      })
+    }
+    return () => off?.()
+  }, [handleStartupActionPayload])
+
   // Confirm before deleting media assets currently referenced by timeline clips
   const requestDeleteMediaAssets = useCallback(
     (assetIds: string[]) => {
@@ -2091,6 +2404,9 @@ export function App(): React.ReactElement {
           onMediaFilterChange={setMediaFilter}
           onActiveFolderChange={setActiveFolderId}
           onActiveDiskDirChange={setActiveDiskDir}
+          onMountWatchFolder={() => void handleMountWatchFolder()}
+          onSyncDiskFolders={() => void handleSyncDiskFolders()}
+          diskSyncBusy={diskSyncBusy}
           onPruneFolders={handlePruneFolders}
           onToggleShowHidden={() => setShowHiddenMedia((v) => !v)}
           onFolderDraftModeChange={setFolderDraftMode}
@@ -2140,6 +2456,8 @@ export function App(): React.ReactElement {
           isTimelineEmpty={project.clips.length === 0}
           sourcePreviewBadge={sourcePreviewBadge}
           shuttleRate={shuttleRate}
+          renderBackend={previewBackend}
+          preloadHit={lastPreloadHit}
           viewerStageRef={viewerStageRef}
           previewCanvasRef={previewCanvasRef}
           tcDomRef={tcDomRef}

@@ -5418,3 +5418,79 @@ input[type='range'] {
   font-size: 10px;
   color: var(--text-dim);
 }
+
+/* v1.6.0 ONNX Runtime status bar & Watch Folder live sync badges */
+.onnx-runtime-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--stroke);
+  background: var(--well);
+}
+
+.onnx-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.onnx-status-dot.ready {
+  background: #38d37b;
+  box-shadow: 0 0 6px rgba(56, 211, 123, 0.55);
+}
+
+.onnx-status-dot.fallback {
+  background: #f5b942;
+}
+
+.media-folder-pill.watched {
+  border-color: color-mix(in srgb, #38d37b 42%, var(--stroke));
+}
+
+.watch-folder-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38d37b;
+  flex-shrink: 0;
+}
+
+.watch-folder-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 0 8px 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, #38d37b 35%, var(--stroke));
+  background: color-mix(in srgb, #38d37b 8%, var(--well));
+}
+
+.watch-folder-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.watch-folder-tag {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #38d37b;
+  flex-shrink: 0;
+}
+
+.disk-crumb-static {
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

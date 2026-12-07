@@ -57,6 +57,82 @@ struct AudioEngine::Impl {
     std::array<std::atomic<float>, RealtimeMeterBlock::kMaxTracks> track_peak_r{};
     std::array<std::atomic<bool>, RealtimeMeterBlock::kMaxTracks> track_clipped{};
 
+    // Background rolling lookahead audio pre-renderer (auto-woken on play() & seek(), clean join() on shutdown).
+    std::mutex prebuf_mu;
+    std::condition_variable prebuf_cv;
+    std::thread prebuf_worker;
+    std::atomic<bool> prebuf_stop{false};
+    std::atomic<bool> prebuf_wake{false};
+    std::atomic<int64_t> prebuf_seek_sample{-1};
+
+    void ensure_prebuf_worker() {
+        std::lock_guard<std::mutex> lk(prebuf_mu);
+        if (prebuf_worker.joinable() || prebuf_stop.load(std::memory_order_acquire)) return;
+        prebuf_worker = std::thread([this]() { prebuf_loop(); });
+    }
+
+    void wake_prebuf(int64_t seek_sample = -1) {
+        if (seek_sample >= 0) {
+            prebuf_seek_sample.store(seek_sample, std::memory_order_release);
+        }
+        ensure_prebuf_worker();
+        prebuf_wake.store(true, std::memory_order_release);
+        prebuf_cv.notify_one();
+    }
+
+    void stop_prebuf_worker() {
+        prebuf_stop.store(true, std::memory_order_release);
+        prebuf_cv.notify_all();
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(prebuf_mu);
+            to_join = std::move(prebuf_worker);
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+    }
+
+    void prebuf_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(prebuf_mu);
+                if (playing.load(std::memory_order_acquire)) {
+                    prebuf_cv.wait_for(lk, std::chrono::milliseconds(60), [this]() {
+                        return prebuf_stop.load(std::memory_order_acquire) ||
+                               prebuf_wake.load(std::memory_order_acquire);
+                    });
+                } else {
+                    prebuf_cv.wait(lk, [this]() {
+                        return prebuf_stop.load(std::memory_order_acquire) ||
+                               prebuf_wake.load(std::memory_order_acquire) ||
+                               playing.load(std::memory_order_acquire);
+                    });
+                }
+                if (prebuf_stop.load(std::memory_order_acquire)) break;
+                prebuf_wake.store(false, std::memory_order_release);
+            }
+
+            if (!mixer || prebuf_stop.load(std::memory_order_acquire)) break;
+
+            const int64_t req_seek = prebuf_seek_sample.exchange(-1, std::memory_order_acq_rel);
+            if (req_seek >= 0) {
+                const double t_sec = static_cast<double>(req_seek) / AudioMixerCore::kSampleRate;
+                mixer->prebuffer_window(t_sec, 0.5);
+                continue;
+            }
+
+            if (playing.load(std::memory_order_acquire)) {
+                const double cur_sec = static_cast<double>(playhead_samples.load(std::memory_order_acquire)) / AudioMixerCore::kSampleRate;
+                const double end_sec = mixer->prebuffered_end_sec();
+                if (end_sec < cur_sec + 0.35) {
+                    const double next_start = (end_sec > cur_sec + 0.02 && end_sec < cur_sec + 0.6) ? end_sec : cur_sec;
+                    mixer->prebuffer_window(std::max(0.0, next_start), 0.5);
+                }
+            }
+        }
+    }
+
     // Peak hold ballistics state (only touched inside meter_snapshot()).
     mutable std::mutex meter_mu;
     mutable float hold_db_l = -96.0f;
@@ -186,6 +262,7 @@ AudioEngine::~AudioEngine() {
 }
 
 bool AudioEngine::initialize() {
+    impl_->prebuf_stop.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lk(impl_->device_mu);
     if (impl_->device_ready.load(std::memory_order_acquire)) return true;
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
@@ -216,6 +293,8 @@ bool AudioEngine::initialize() {
 }
 
 void AudioEngine::shutdown() {
+    impl_->playing.store(false, std::memory_order_release);
+    impl_->stop_prebuf_worker();
     std::lock_guard<std::mutex> lk(impl_->device_mu);
     mixer_.set_realtime_playback_active(false);
     if (impl_->device_ready.load(std::memory_order_acquire)) {
@@ -231,6 +310,7 @@ void AudioEngine::play() {
     impl_->scrub_total.store(0, std::memory_order_relaxed);
     mixer_.set_realtime_playback_active(true);
     impl_->playing.store(true, std::memory_order_release);
+    impl_->wake_prebuf(impl_->playhead_samples.load(std::memory_order_acquire));
 }
 
 void AudioEngine::pause() {
@@ -241,6 +321,7 @@ void AudioEngine::pause() {
 void AudioEngine::seek(double time_sec) {
     const int64_t samples = static_cast<int64_t>(std::llround(std::max(0.0, time_sec) * AudioMixerCore::kSampleRate));
     impl_->playhead_samples.store(samples, std::memory_order_release);
+    impl_->wake_prebuf(samples);
 }
 
 void AudioEngine::set_loop(bool enabled, double start_sec, double end_sec) {

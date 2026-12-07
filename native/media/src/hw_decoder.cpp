@@ -844,4 +844,235 @@ bool DecoderPool::decode_frame(const std::string& file_path, double target_sec, 
     return true;
 }
 
+// ============================================================================
+// DualPreloadDecoder — Zero-Flash Dual-Slot Cut-Point Preloader (v1.6.0)
+// ============================================================================
+
+struct DualPreloadDecoder::Impl {
+    struct PreloadSlot {
+        std::string media_path;
+        double source_time = -1.0;
+        uint32_t max_edge = 0;
+        std::shared_ptr<const VideoFrameRGBA> frame;
+    };
+
+    struct PreloadReq {
+        std::string media_path;
+        double source_time = 0.0;
+        uint32_t max_edge = 1280;
+    };
+
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable idle_cv;
+    std::array<PreloadSlot, 2> slots{};
+    size_t write_idx = 0;
+    uint64_t clear_gen = 0;
+    std::vector<PreloadReq> pending;
+    bool busy = false;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> doomed{false};
+    std::atomic<size_t> hits{0};
+    std::atomic<size_t> loaded{0};
+    std::thread worker;
+    DecoderPool pool{2};
+
+    bool has_slot_locked(const std::string& path, double src_t, uint32_t max_edge) const {
+        for (const auto& s : slots) {
+            if (s.frame && s.media_path == path && s.max_edge >= max_edge && std::abs(s.source_time - src_t) <= 0.06) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ensure_worker_locked() {
+        if (worker.joinable() || stop.load(std::memory_order_acquire) || doomed.load(std::memory_order_acquire)) return;
+        worker = std::thread([this]() { worker_loop(); });
+    }
+
+    void worker_loop() {
+        for (;;) {
+            PreloadReq req;
+            uint64_t req_gen = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                busy = false;
+                idle_cv.notify_all();
+                cv.wait(lk, [this]() {
+                    return stop.load(std::memory_order_acquire) || doomed.load(std::memory_order_acquire) || !pending.empty();
+                });
+                if (stop.load(std::memory_order_acquire) || doomed.load(std::memory_order_acquire)) break;
+                req = std::move(pending.front());
+                pending.erase(pending.begin());
+                if (has_slot_locked(req.media_path, req.source_time, req.max_edge)) continue;
+                req_gen = clear_gen;
+                busy = true;
+            }
+
+            // Cooperative brief yield if main playback gate is busy (keeps preload non-blocking while still ahead of cuts).
+            if (PlaybackGate::shared().is_playing()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (stop.load(std::memory_order_acquire) || doomed.load(std::memory_order_acquire)) break;
+
+            std::shared_ptr<const VideoFrameRGBA> decoded_frame;
+            const bool ok = pool.decode_frame_shared(req.media_path, req.source_time, req.max_edge, decoded_frame);
+            if (stop.load(std::memory_order_acquire) || doomed.load(std::memory_order_acquire)) break;
+
+            if (ok && decoded_frame && !decoded_frame->rgba.empty()) {
+                std::lock_guard<std::mutex> lk(mu);
+                // Guard against ABA stale write-back if clear() / project switch happened during off-lock decode.
+                if (!doomed.load(std::memory_order_acquire) && req_gen == clear_gen) {
+                    auto& dst = slots[write_idx];
+                    dst.media_path = req.media_path;
+                    dst.source_time = req.source_time;
+                    dst.max_edge = req.max_edge;
+                    dst.frame = std::move(decoded_frame);
+                    write_idx = (write_idx + 1u) % 2u;
+                    loaded.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            busy = false;
+        }
+        idle_cv.notify_all();
+    }
+};
+
+DualPreloadDecoder::DualPreloadDecoder() : impl_(std::make_unique<Impl>()) {}
+
+DualPreloadDecoder::~DualPreloadDecoder() {
+    shutdown();
+}
+
+void DualPreloadDecoder::schedule_next_cut(const Project& project, double playhead_sec, uint32_t max_edge) {
+    if (!impl_ || impl_->doomed.load(std::memory_order_acquire) || impl_->stop.load(std::memory_order_acquire)) return;
+
+    struct Candidate {
+        double cut_time = 0.0;
+        std::string path;
+        double src_t = 0.0;
+    };
+    std::vector<Candidate> cands;
+
+    for (const auto& track : project.video_tracks) {
+        if (track.hidden) continue;
+        for (const auto& c : project.clips) {
+            if (c.track_id != track.id) continue;
+            if (c.kind != ClipKind::Video && c.kind != ClipKind::Image) continue;
+            if (!c.asset_id.has_value()) continue;
+            // Upcoming cut within the next 4 seconds (or imminent cut boundary).
+            if (c.start <= playhead_sec + 1e-4 || c.start > playhead_sec + 4.5) continue;
+            const MediaAsset* a = project.find_asset(*c.asset_id);
+            if (!a) continue;
+            const std::string& path = a->playable_path.value_or(a->path);
+            if (path.empty()) continue;
+            double src_t = 0.0;
+            if (c.kind == ClipKind::Video) {
+                src_t = c.is_freeze() ? c.source_start : std::max(0.0, c.source_time_at(c.start));
+                if (c.reversed.value_or(false) && a->duration > 0.0) {
+                    src_t = std::clamp(a->duration - src_t, 0.0, a->duration);
+                }
+            }
+            cands.push_back({c.start, path, src_t});
+        }
+    }
+    if (cands.empty()) return;
+
+    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+        return a.cut_time < b.cut_time;
+    });
+
+    const uint32_t clamped_edge = std::clamp<uint32_t>(max_edge, 64u, 3840u);
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->doomed.load(std::memory_order_acquire) || impl_->stop.load(std::memory_order_acquire)) return;
+        impl_->pending.clear();
+        for (size_t i = 0; i < cands.size() && impl_->pending.size() < 2; ++i) {
+            if (impl_->has_slot_locked(cands[i].path, cands[i].src_t, clamped_edge)) continue;
+            bool dup = false;
+            for (const auto& p : impl_->pending) {
+                if (p.media_path == cands[i].path && std::abs(p.source_time - cands[i].src_t) <= 0.06) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) impl_->pending.push_back({cands[i].path, cands[i].src_t, clamped_edge});
+        }
+        if (impl_->pending.empty()) return;
+        impl_->ensure_worker_locked();
+    }
+    impl_->cv.notify_one();
+}
+
+bool DualPreloadDecoder::try_take_preloaded(
+    const std::string& media_path,
+    double source_time,
+    uint32_t max_edge,
+    std::shared_ptr<const VideoFrameRGBA>& out_frame
+) {
+    if (!impl_ || impl_->doomed.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    for (const auto& s : impl_->slots) {
+        if (s.frame && s.media_path == media_path && s.max_edge >= max_edge &&
+            std::abs(s.source_time - source_time) <= 0.06) {
+            out_frame = s.frame;
+            impl_->hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DualPreloadDecoder::wait_idle(int timeout_ms) {
+    if (!impl_) return true;
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    return impl_->idle_cv.wait_for(lk, std::chrono::milliseconds(std::max(1, timeout_ms)), [this]() {
+        return (!impl_->busy && impl_->pending.empty()) ||
+               impl_->stop.load(std::memory_order_acquire) ||
+               impl_->doomed.load(std::memory_order_acquire);
+    });
+}
+
+void DualPreloadDecoder::clear() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    ++impl_->clear_gen;
+    impl_->pending.clear();
+    for (auto& s : impl_->slots) s = {};
+    impl_->pool.clear();
+}
+
+void DualPreloadDecoder::shutdown() {
+    if (!impl_) return;
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->doomed.store(true, std::memory_order_release);
+        impl_->stop.store(true, std::memory_order_release);
+        ++impl_->clear_gen;
+        impl_->pending.clear();
+        to_join = std::move(impl_->worker);
+    }
+    impl_->cv.notify_all();
+    impl_->idle_cv.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    for (auto& s : impl_->slots) s = {};
+    impl_->pool.clear();
+}
+
+size_t DualPreloadDecoder::hit_count() const {
+    return impl_ ? impl_->hits.load(std::memory_order_relaxed) : 0;
+}
+
+size_t DualPreloadDecoder::preloaded_count() const {
+    return impl_ ? impl_->loaded.load(std::memory_order_relaxed) : 0;
+}
+
 } // namespace openeditroom

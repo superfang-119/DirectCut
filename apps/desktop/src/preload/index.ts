@@ -198,6 +198,21 @@ const api = {
     ipcRenderer.on('project:open-external-file', fn)
     return () => ipcRenderer.removeListener('project:open-external-file', fn)
   },
+  consumeStartupActions: () => ipcRenderer.invoke('app:consume-startup-actions'),
+  reportScrubTest: (report: {
+    ok: boolean
+    backend: string
+    framesRendered: number
+    avgFrameMs: number
+    preloadHits: number
+    durationSec: number
+    error?: string
+  }) => ipcRenderer.invoke('app:report-scrub-test', report),
+  onStartupAction: (cb: (payload: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, payload: unknown): void => cb(payload)
+    ipcRenderer.on('app:startup-action', fn)
+    return () => ipcRenderer.removeListener('app:startup-action', fn)
+  },
   onRequestSaveAllBeforeQuit: (cb: () => void) => {
     const fn = (): void => cb()
     ipcRenderer.on('project:request-save-all-before-quit', fn)
@@ -261,11 +276,26 @@ const api = {
   deleteModel: (id: string) => ipcRenderer.invoke('models:delete', id),
   setModelMirror: (mirror: 'official' | 'hf-mirror') => ipcRenderer.invoke('models:set-mirror', mirror),
   openModelsFolder: () => ipcRenderer.invoke('models:open-folder'),
+  setOnnxRuntimePath: (dllPath: string) => ipcRenderer.invoke('models:set-onnx-runtime', dllPath),
+  pickOnnxRuntimePath: () => ipcRenderer.invoke('models:pick-onnx-runtime'),
   importLocalModel: (id: string, explicitPath?: string) => ipcRenderer.invoke('models:import-local', id, explicitPath),
   onModelProgress: (cb: (ev: unknown) => void) => {
     const fn = (_ev: Electron.IpcRendererEvent, progress: unknown): void => cb(progress)
     ipcRenderer.on('models:progress', fn)
     return () => ipcRenderer.removeListener('models:progress', fn)
+  },
+
+  // v1.6.0: Bidirectional Disk Watch Folders
+  watchFolders: (entries: Array<{ id: string; name: string; diskPath: string }>) =>
+    ipcRenderer.invoke('folders:watch', entries),
+  unwatchFolders: (folderId?: string) => ipcRenderer.invoke('folders:unwatch', folderId),
+  syncDiskFolders: (entries: Array<{ id: string; name: string; diskPath: string }>) =>
+    ipcRenderer.invoke('folders:sync-disk', entries),
+  pickWatchFolder: () => ipcRenderer.invoke('folders:pick-watch-dir'),
+  onDiskFolderChanged: (cb: (ev: unknown) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, ev: unknown): void => cb(ev)
+    ipcRenderer.on('folders:disk-changed', fn)
+    return () => ipcRenderer.removeListener('folders:disk-changed', fn)
   },
 
   listCaseLibrary: () => ipcRenderer.invoke('cases:list'),

@@ -187,6 +187,8 @@ export interface MediaFolder {
   id: string
   name: string
   assetIDs: string[]
+  /** Optional real disk directory linked for bidirectional Watch Folder sync */
+  diskPath?: string
 }
 
 export interface Track {
@@ -238,6 +240,8 @@ export interface Clip {
   transitionIn?: Transition
   freeze?: boolean
   reversed?: boolean
+  /** Optional source clip id recorded when created via clipReversedFrom */
+  reversedFrom?: string
   ramp?: SpeedRamp
   captioned?: boolean
   mask?: ClipMask
@@ -292,6 +296,8 @@ export interface Project {
   folders?: MediaFolder[]
   hiddenMedia?: string[]
   magicHistory?: MagicHistoryEntry[]
+  /** Optional source range recorded when cropped via cropProjectToRange */
+  croppedTo?: [number, number]
   [extra: string]: unknown
 }
 
@@ -753,6 +759,218 @@ export function trimClipTailTo(c: Clip, newEnd: number): Clip {
     duration: nextDur,
     transform: fitClipTransform(c.transform, nextDur)
   })
+}
+
+export function normalizeMediaFolderDiskPath(diskPath?: string): string | undefined {
+  if (typeof diskPath !== 'string') return undefined
+  const trimmed = diskPath.trim().replace(/\\/g, '/')
+  if (!trimmed) return undefined
+  if (trimmed === '/' || /^[A-Za-z]:\/?$/.test(trimmed)) {
+    return trimmed.endsWith('/') ? trimmed : `${trimmed}/`
+  }
+  return trimmed.replace(/\/+$/, '')
+}
+
+/**
+ * Creates a reversed twin of `clip` (1:1 Editroom `Clip.reversedFrom` / C++ `Clip::reversed_from`),
+ * mirroring `sourceStart` and absolute-second `SpeedRamp` anchors against `assetDuration` when provided,
+ * swapping fade-in/out & curves, and clearing `linkID` to avoid accidental partner drift.
+ */
+export function clipReversedFrom(clip: Clip, assetDuration?: number, newId?: string): Clip {
+  const copy = cloneClipDeep(clip)
+  copy.id = newId || makeUuid()
+  copy.reversed = !clip.reversed
+  copy.reversedFrom = clip.id
+  copy.linkID = undefined
+
+  // Swap fade in/out durations and curves so visual/audio envelope reverses symmetrically
+  const prevFadeIn = copy.fadeIn
+  const prevFadeInCurve = copy.fadeInCurve
+  copy.fadeIn = copy.fadeOut
+  copy.fadeOut = prevFadeIn
+  copy.fadeInCurve = copy.fadeOutCurve
+  copy.fadeOutCurve = prevFadeInCurve
+
+  if (clipPlaysSource(clip) && typeof assetDuration === 'number' && Number.isFinite(assetDuration) && assetDuration > 0) {
+    const srcLen = clipSourceLength(clip)
+    const mirroredStart = assetDuration - (clip.sourceStart + srcLen)
+    copy.sourceStart = Math.max(0, Math.min(assetDuration, mirroredStart))
+    if (copy.ramp) {
+      copy.ramp = speedRampMirrored(copy.ramp, assetDuration)
+    }
+  } else if (copy.ramp) {
+    // Without assetDuration we cannot mirror absolute source-second anchors; preserve anchors and swap endpoint speeds
+    copy.ramp = {
+      ...copy.ramp,
+      startSpeed: copy.ramp.endSpeed,
+      endSpeed: copy.ramp.startSpeed
+    }
+  }
+  return clampClipFades(copy)
+}
+
+/**
+ * Crops a project timeline to `[startSec, endSec]` (1:1 Editroom `Project.croppedTo` / C++ `Project::cropped_to`),
+ * trimming intersecting clips while preserving absolute-second `SpeedRamp` anchors & `ZoomMove`/`AxisMove` keyframes,
+ * shifting all clips/markers/captions to start at `t = 0`, and cleaning orphaned `linkID`s.
+ */
+export function cropProjectToRange(project: Project, startSec: number, endSec: number): Project {
+  const lo = Math.max(0, Number.isFinite(startSec) ? startSec : 0)
+  const hi = Number.isFinite(endSec) ? endSec : lo
+  const eps = 1e-5
+  if (hi <= lo + eps) return project
+
+  const keptClips: Clip[] = []
+  for (const orig of project.clips) {
+    const cStart = orig.start
+    const cEnd = orig.start + orig.duration
+    if (cEnd <= lo + eps || cStart >= hi - eps) continue
+    let c = cloneClipDeep(orig)
+    const cutHead = cStart < lo - eps
+    const cutTail = cEnd > hi + eps
+
+    // trimClipHeadTo / trimClipTailTo update sourceStart, duration, fades, and ZoomMove/AxisMove;
+    // SpeedRamp anchors live in absolute source-media seconds and must be preserved verbatim (matching C++ Project::cropped_to).
+    if (cutHead) {
+      c = trimClipHeadTo(c, lo)
+      c.transitionIn = undefined
+    }
+    if (cutTail) {
+      c = trimClipTailTo(c, hi)
+    }
+
+    c.start = Math.max(0, c.start - lo)
+    keptClips.push(c)
+  }
+
+  // Drop orphaned linkIDs when a linked partner fell outside the cropped range
+  const linkCounts = new Map<string, number>()
+  for (const c of keptClips) {
+    if (c.linkID) linkCounts.set(c.linkID, (linkCounts.get(c.linkID) ?? 0) + 1)
+  }
+  const finalClips = keptClips.map((c) =>
+    c.linkID && (linkCounts.get(c.linkID) ?? 0) <= 1 ? { ...c, linkID: undefined } : c
+  )
+
+  const nextMarkers = project.markers
+    ? project.markers
+        .filter((m) => m.time >= lo - eps && m.time <= hi + eps)
+        .map((m) => ({ ...m, time: Math.max(0, m.time - lo) }))
+    : undefined
+
+  const nextCaptions = project.captions
+    ? {
+        ...project.captions,
+        overrides: project.captions.overrides
+          ? project.captions.overrides
+              .filter((o) => o.time >= lo - eps && o.time <= hi + eps)
+              .map((o) => ({ ...o, time: Math.max(0, o.time - lo) }))
+          : undefined
+      }
+    : undefined
+
+  return {
+    ...project,
+    clips: finalClips,
+    inPoint: undefined,
+    outPoint: undefined,
+    croppedTo: [lo, hi],
+    ...(nextMarkers ? { markers: nextMarkers } : {}),
+    ...(nextCaptions ? { captions: nextCaptions } : {})
+  }
+}
+
+export type LocalBrainSlotIntent =
+  | 'auto_edit'
+  | 'choreograph'
+  | 'beat_sync'
+  | 'keep_only'
+  | 'take_out'
+  | 'reorder'
+  | 'grade'
+  | 'captions'
+  | 'title'
+  | 'zoom'
+  | 'ramp'
+  | 'sfx'
+  | 'unknown'
+
+export interface ValidatedLocalBrainSlots {
+  intent: LocalBrainSlotIntent
+  targets?: string[]
+  exclude?: string[]
+  range?: [number, number]
+  look?: string
+  target_duration?: number
+  direction?: string
+  effort?: 'low' | 'medium' | 'high'
+}
+
+const LOCAL_BRAIN_VALID_INTENTS = new Set<LocalBrainSlotIntent>([
+  'auto_edit',
+  'choreograph',
+  'beat_sync',
+  'keep_only',
+  'take_out',
+  'reorder',
+  'grade',
+  'captions',
+  'title',
+  'zoom',
+  'ramp',
+  'sfx',
+  'unknown'
+])
+
+export function validateLocalBrainSlots(
+  raw: unknown
+): { ok: true; slots: ValidatedLocalBrainSlots } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Slots payload must be a JSON object' }
+  }
+  const obj = raw as Record<string, unknown>
+  const intentRaw = typeof obj.intent === 'string' ? obj.intent.trim().toLowerCase() : ''
+  if (!LOCAL_BRAIN_VALID_INTENTS.has(intentRaw as LocalBrainSlotIntent)) {
+    return { ok: false, error: `Unsupported intent: ${intentRaw || '(empty)'}` }
+  }
+  const slots: ValidatedLocalBrainSlots = {
+    intent: intentRaw as LocalBrainSlotIntent
+  }
+  if (obj.targets !== undefined) {
+    if (!Array.isArray(obj.targets)) return { ok: false, error: 'targets must be string[]' }
+    const clean = obj.targets.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    if (clean.length > 0) slots.targets = clean
+  }
+  if (obj.exclude !== undefined) {
+    if (!Array.isArray(obj.exclude)) return { ok: false, error: 'exclude must be string[]' }
+    const clean = obj.exclude.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    if (clean.length > 0) slots.exclude = clean
+  }
+  if (obj.range !== undefined) {
+    if (!Array.isArray(obj.range) || obj.range.length !== 2) {
+      return { ok: false, error: 'range must be [start, end]' }
+    }
+    const a = Number(obj.range[0])
+    const b = Number(obj.range[1])
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a) {
+      return { ok: false, error: 'range must satisfy 0 <= start < end' }
+    }
+    slots.range = [a, b]
+  }
+  if (typeof obj.look === 'string' && obj.look.trim()) slots.look = obj.look.trim()
+  if (obj.target_duration !== undefined) {
+    const d = Number(obj.target_duration)
+    if (!Number.isFinite(d) || d <= 0) return { ok: false, error: 'target_duration must be > 0' }
+    slots.target_duration = d
+  }
+  if (typeof obj.direction === 'string' && obj.direction.trim()) slots.direction = obj.direction.trim()
+  if (obj.effort !== undefined) {
+    if (obj.effort !== 'low' && obj.effort !== 'medium' && obj.effort !== 'high') {
+      return { ok: false, error: 'effort must be low | medium | high' }
+    }
+    slots.effort = obj.effort
+  }
+  return { ok: true, slots }
 }
 
 export function cloneClipDeep(c: Clip): Clip {
@@ -1563,9 +1781,21 @@ export function normalizeLoadedProject(raw: Project): Project {
         style: normalizeCaptionStyle(raw.captions.style)
       }
     : undefined
+  const nextFolders = Array.isArray(raw.folders)
+    ? raw.folders.map((f) => {
+        const legacyDisk = (f as unknown as { disk_path?: string }).disk_path
+        const normDisk = normalizeMediaFolderDiskPath(f.diskPath ?? legacyDisk)
+        return {
+          ...f,
+          assetIDs: normalizeFolderAssetIds(f),
+          ...(normDisk ? { diskPath: normDisk } : { diskPath: undefined })
+        }
+      })
+    : undefined
   return {
     ...raw,
     clips: nextClips,
+    ...(nextFolders ? { folders: nextFolders } : {}),
     ...(nextCaptions ? { captions: nextCaptions } : {}),
     ...(nextHistory ? { magicHistory: nextHistory } : raw.magicHistory ? { magicHistory: undefined } : {})
   }

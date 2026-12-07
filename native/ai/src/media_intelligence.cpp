@@ -1363,23 +1363,7 @@ size_t scene_alias_count() {
     return scene_aliases().size();
 }
 
-bool onnx_runtime_available() {
-    const char* dll_env = std::getenv("OPENEDITROOM_ONNXRUNTIME_DLL");
-    if (!dll_env || !*dll_env) return false;
-#ifdef _WIN32
-    HMODULE h = LoadLibraryA(dll_env);
-    if (!h) return false;
-    const bool has_api = GetProcAddress(h, "OrtGetApiBase") != nullptr;
-    FreeLibrary(h);
-    return has_api;
-#else
-    void* h = dlopen(dll_env, RTLD_LAZY);
-    if (!h) return false;
-    const bool has_api = dlsym(h, "OrtGetApiBase") != nullptr;
-    dlclose(h);
-    return has_api;
-#endif
-}
+// `onnx_runtime_available()` is defined in onnx_runtime_runner.cpp.
 
 int detect_faces_rgba(const uint8_t* rgba, uint32_t width, uint32_t height) {
     if (!rgba || width < 16 || height < 16) return 0;
@@ -1558,6 +1542,8 @@ std::optional<SceneTags> get_or_create_scene_tags(
         if (entry.times.size() < 12) entry.times.push_back(std::round(t * 100.0) / 100.0);
     };
 
+    const std::string clip_onnx_path = resolve_active_model_path("vision_onnx");
+    const bool use_clip_onnx = !clip_onnx_path.empty() && onnx_runtime_available();
     const int n = (kind == MediaKind::Image) ? 1 : std::clamp(static_cast<int>(std::lround(duration)), 3, 8);
     std::vector<uint8_t> prev_gray;
     for (int i = 0; i < n; ++i) {
@@ -1565,6 +1551,16 @@ std::optional<SceneTags> get_or_create_scene_tags(
         const double t = (kind == MediaKind::Image) ? 0.0 : (duration * (static_cast<double>(i) + 0.5) / static_cast<double>(n));
         VideoFrameRGBA f;
         if (!decoders.decode_frame(file_path, t, 320, f)) continue;
+        if (use_clip_onnx) {
+            std::vector<float> emb;
+            std::vector<std::pair<std::string, double>> clip_tags;
+            bool clip_exec = false;
+            if (run_clip_vision_onnx(f.rgba.data(), f.width, f.height, clip_onnx_path, emb, clip_tags, clip_exec) && clip_exec) {
+                for (const auto& [tname, tconf] : clip_tags) {
+                    push_tag(tname, tconf, t);
+                }
+            }
+        }
         const auto smp = measure_rgba_frame(f.rgba.data(), f.width, f.height, t, prev_gray);
         if (smp.faces > 0) {
             push_tag("people", 0.85, t);

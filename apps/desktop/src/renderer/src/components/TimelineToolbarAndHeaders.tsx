@@ -4,9 +4,10 @@ import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import type { Clip, Project, Track } from '../types/project'
+import { CAPTION_ROW_H } from '../utils/timelineLayout'
 import { BladeIcon, SelectIcon } from './Icons'
 
-export const CAPTION_ROW_H = 30
+export { CAPTION_ROW_H }
 
 export interface OrderedTrackLabel {
   track: Track

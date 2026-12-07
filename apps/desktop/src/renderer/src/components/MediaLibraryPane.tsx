@@ -58,6 +58,9 @@ interface MediaLibraryPaneProps {
   onMediaFilterChange: (filter: 'all' | 'video' | 'image' | 'audio') => void
   onActiveFolderChange: (id: string | null) => void
   onActiveDiskDirChange?: (dir: string | null) => void
+  onMountWatchFolder?: () => void
+  onSyncDiskFolders?: () => void
+  diskSyncBusy?: boolean
   onPruneFolders?: () => void
   onToggleShowHidden: () => void
   onFolderDraftModeChange: (mode: FolderDraftMode) => void
@@ -111,6 +114,9 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   onMediaFilterChange,
   onActiveFolderChange,
   onActiveDiskDirChange,
+  onMountWatchFolder,
+  onSyncDiskFolders,
+  diskSyncBusy = false,
   onPruneFolders,
   onToggleShowHidden,
   onFolderDraftModeChange,
@@ -155,6 +161,15 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   }, [allAssets, filteredAssets])
 
   const breadcrumbs = useMemo(() => (activeDiskDir ? splitBreadcrumbSegments(activeDiskDir) : []), [activeDiskDir])
+  const watchedFolderCount = useMemo(() => folders.filter((f) => Boolean(f.diskPath)).length, [folders])
+  const activeWatchedFolder = useMemo(
+    () => (activeFolderId ? folders.find((f) => f.id === activeFolderId && Boolean(f.diskPath)) ?? null : null),
+    [activeFolderId, folders]
+  )
+  const activeWatchedCrumbs = useMemo(
+    () => (activeWatchedFolder?.diskPath ? splitBreadcrumbSegments(activeWatchedFolder.diskPath) : []),
+    [activeWatchedFolder]
+  )
 
   const lastClickedIdRef = useRef<string | null>(null)
   const lastPreviewTsRef = useRef<number>(0)
@@ -365,18 +380,20 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         </button>
         {folders.map((f) => {
           const count = normalizeFolderAssetIds(f).length
+          const isWatched = Boolean(f.diskPath)
           return (
             <button
               key={f.id}
               type="button"
-              className={`media-folder-pill ${activeFolderId === f.id ? 'active' : ''}`}
+              className={`media-folder-pill ${activeFolderId === f.id ? 'active' : ''} ${isWatched ? 'watched' : ''}`}
               onClick={() => onActiveFolderChange(activeFolderId === f.id ? null : f.id)}
               onContextMenu={(e) => {
                 e.preventDefault()
                 onOpenFolderContextMenu(f, e.clientX, e.clientY)
               }}
-              title={`${f.name} (${count})`}
+              title={isWatched ? `${f.name} (${count}) · Watch: ${f.diskPath}` : `${f.name} (${count})`}
             >
+              {isWatched && <span className="watch-folder-dot" aria-hidden="true" />}
               <span>{f.name}</span>
               <span className="mono" style={{ opacity: 0.65 }}>{count}</span>
             </button>
@@ -393,6 +410,27 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         >
           {tr.newFolder}
         </button>
+        {onMountWatchFolder && (
+          <button
+            type="button"
+            className="media-folder-pill"
+            onClick={onMountWatchFolder}
+            title={zh ? '挂载本地磁盘文件夹并实时双向监听增删 (Watch Folder)' : 'Mount a local disk folder with live bidirectional watch'}
+          >
+            📂 {zh ? '挂载目录' : 'Watch'}
+          </button>
+        )}
+        {onSyncDiskFolders && watchedFolderCount > 0 && (
+          <button
+            type="button"
+            className="media-folder-pill"
+            disabled={diskSyncBusy}
+            onClick={onSyncDiskFolders}
+            title={zh ? '立即扫描全部挂载磁盘目录，同步新增/删除媒体' : 'Scan all mounted disk folders and sync changes now'}
+          >
+            ↻ {diskSyncBusy ? (zh ? '同步中…' : 'Syncing…') : zh ? '同步磁盘' : 'Sync Disk'}
+          </button>
+        )}
         {onActiveDiskDirChange && diskDirs.length > 0 && (
           <button
             type="button"
@@ -428,6 +466,34 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
           </button>
         )}
       </div>
+
+      {activeWatchedFolder?.diskPath && (
+        <div className="watch-folder-banner">
+          <div className="watch-folder-banner-left">
+            <span className="watch-folder-dot" aria-hidden="true" />
+            <span className="watch-folder-tag">{zh ? '实时同步' : 'LIVE WATCH'}</span>
+            <div className="disk-breadcrumb-bar mono" title={activeWatchedFolder.diskPath}>
+              {activeWatchedCrumbs.slice(-3).map((seg, idx) => (
+                <React.Fragment key={seg.fullPath}>
+                  {idx > 0 && <span className="disk-crumb-sep">/</span>}
+                  <span className="disk-crumb-static">{seg.label}</span>
+                </React.Fragment>
+              ))}
+            </div>
+          </div>
+          {onSyncDiskFolders && (
+            <button
+              type="button"
+              className="tool-btn"
+              style={{ height: 20, fontSize: 10, padding: '0 6px' }}
+              disabled={diskSyncBusy}
+              onClick={onSyncDiskFolders}
+            >
+              ↻ {zh ? '刷新' : 'Sync'}
+            </button>
+          )}
+        </div>
+      )}
 
       {(browseDiskMode || activeDiskDir) && onActiveDiskDirChange && diskDirs.length > 0 && (
         <div className="disk-breadcrumb-panel">

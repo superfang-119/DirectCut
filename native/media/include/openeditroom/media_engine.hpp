@@ -275,6 +275,41 @@ private:
     uint64_t tick_ = 0;
 };
 
+/// Dual-slot background cut-point preloader for zero-flash hard-cut switching during playback & seek.
+/// Pre-decodes the upcoming cut's first frame on a dedicated background worker (honoring PlaybackGate & UAF doomed guard).
+class DualPreloadDecoder {
+public:
+    DualPreloadDecoder();
+    ~DualPreloadDecoder();
+
+    DualPreloadDecoder(const DualPreloadDecoder&) = delete;
+    DualPreloadDecoder& operator=(const DualPreloadDecoder&) = delete;
+
+    /// Schedules background pre-decoding for the nearest upcoming cut point(s) after `playhead_sec`.
+    void schedule_next_cut(const Project& project, double playhead_sec, uint32_t max_edge = 1280);
+
+    /// Attempts a 0ms hit from the dual preloaded frame slots (returns true on cache hit).
+    bool try_take_preloaded(
+        const std::string& media_path,
+        double source_time,
+        uint32_t max_edge,
+        std::shared_ptr<const VideoFrameRGBA>& out_frame
+    );
+
+    /// Waits up to `timeout_ms` for any pending background preload job to finish (diagnostic / selftest helper).
+    bool wait_idle(int timeout_ms = 500);
+
+    void clear();
+    void shutdown();
+
+    size_t hit_count() const;
+    size_t preloaded_count() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 /// 12fps single-file memory-mapped (Win32 MapViewOfFile / POSIX mmap) scrub cache powered by libavcodec MJPEG.
 /// Streams frames directly to disk during build (O(1) RAM) and enforces a 6 GB LRU disk cache cap.
 class ScrubCache {
@@ -384,6 +419,19 @@ std::vector<uint8_t> render_project_frame(
     uint32_t out_height,
     DecoderPool& decoder_pool,
     WgpuCompositor& gpu
+);
+
+/// Renders a single composited RGBA8 frame while checking `preloader` for 0ms cut-point hits
+/// and automatically scheduling pre-decode for the next upcoming cut point.
+std::vector<uint8_t> render_project_frame_with_preload(
+    const Project& project,
+    double time_sec,
+    uint32_t out_width,
+    uint32_t out_height,
+    DecoderPool& decoder_pool,
+    WgpuCompositor& gpu,
+    DualPreloadDecoder* preloader,
+    bool* out_preload_hit = nullptr
 );
 
 /// Exports a Project timeline via WgpuCompositor (WGSL) + FFmpeg hardware/LGPL encoders.

@@ -14,7 +14,8 @@ import {
   writeFileSync
 } from 'fs'
 import { tmpdir } from 'os'
-import { dirname, isAbsolute, join, relative, resolve } from 'path'
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'path'
+import { getNativeAddon } from './nativeBridge'
 
 export type ModelKind = 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx'
 export type ModelMirrorMode = 'official' | 'hf-mirror'
@@ -69,11 +70,19 @@ export interface ModelListItem extends ModelCatalogSpec {
   downloading?: ModelDownloadProgress
 }
 
+export interface OnnxRuntimeStatus {
+  available: boolean
+  path: string
+  apiVersion: number
+}
+
 export interface ModelManagerSnapshot {
   modelsDir: string
   registryPath: string
   mirror: ModelMirrorMode
   customBaseUrl?: string
+  customOnnxRuntimePath?: string
+  onnxRuntime: OnnxRuntimeStatus
   totalBytes: number
   active: Partial<Record<ModelKind, string>>
   items: ModelListItem[]
@@ -186,25 +195,102 @@ function modelPrefsPath(): string {
   return join(app.getPath('userData'), 'model-prefs.json')
 }
 
-function loadMirrorPref(): ModelMirrorMode {
+interface ModelPrefsFile {
+  mirror: ModelMirrorMode
+  onnxRuntimePath?: string
+}
+
+function loadModelPrefs(): ModelPrefsFile {
   try {
     const p = modelPrefsPath()
-    if (!existsSync(p)) return 'official'
-    const raw = JSON.parse(readFileSync(p, 'utf-8')) as { mirror?: string }
-    return raw.mirror === 'hf-mirror' ? 'hf-mirror' : 'official'
+    if (!existsSync(p)) return { mirror: 'official' }
+    const raw = JSON.parse(readFileSync(p, 'utf-8')) as { mirror?: string; onnxRuntimePath?: string }
+    const onnxRuntimePath =
+      typeof raw.onnxRuntimePath === 'string' && raw.onnxRuntimePath.trim()
+        ? raw.onnxRuntimePath.trim()
+        : undefined
+    return {
+      mirror: raw.mirror === 'hf-mirror' ? 'hf-mirror' : 'official',
+      ...(onnxRuntimePath ? { onnxRuntimePath } : {})
+    }
   } catch {
-    return 'official'
+    return { mirror: 'official' }
   }
 }
 
-function saveMirrorPref(mirror: ModelMirrorMode): void {
+function saveModelPrefs(prefs: ModelPrefsFile): void {
   try {
     const p = modelPrefsPath()
     mkdirSync(dirname(p), { recursive: true })
-    writeFileSync(p, JSON.stringify({ mirror }, null, 2), 'utf-8')
+    writeFileSync(p, JSON.stringify(prefs, null, 2), 'utf-8')
   } catch {
     // ignore preference write failure
   }
+}
+
+function isValidOnnxLibFile(filePath: string): boolean {
+  if (!filePath || !existsSync(filePath)) return false
+  try {
+    if (!statSync(filePath).isFile()) return false
+  } catch {
+    return false
+  }
+  const low = filePath.toLowerCase()
+  const ext = extname(low)
+  if (process.platform === 'win32') return ext === '.dll'
+  if (process.platform === 'darwin') return ext === '.dylib'
+  return ext === '.so' || low.includes('.so.')
+}
+
+export function detectOnnxRuntimeStatus(customPath?: string): OnnxRuntimeStatus {
+  // 1. Prefer live C++ OrtGetApiBase probe when native addon exposes it
+  try {
+    const addon = getNativeAddon()
+    const nativeOrt = addon?.getOnnxRuntimeStatus?.()
+    if (nativeOrt && typeof nativeOrt.available === 'boolean') {
+      return {
+        available: nativeOrt.available,
+        path: typeof nativeOrt.path === 'string' ? nativeOrt.path.replace(/\\/g, '/') : '',
+        apiVersion: typeof nativeOrt.apiVersion === 'number' && Number.isFinite(nativeOrt.apiVersion) ? nativeOrt.apiVersion : 0
+      }
+    }
+  } catch {
+    // fallback to filesystem probe
+  }
+
+  const libName =
+    process.platform === 'win32'
+      ? 'onnxruntime.dll'
+      : process.platform === 'darwin'
+        ? 'libonnxruntime.dylib'
+        : 'libonnxruntime.so'
+
+  const candidates: string[] = []
+  const envDll = process.env.OPENEDITROOM_ONNXRUNTIME_DLL?.trim()
+  if (envDll) candidates.push(envDll)
+  if (customPath && customPath.trim()) candidates.push(customPath.trim())
+  candidates.push(join(resolveModelsDir(), 'runtime', libName))
+
+  const pathDirs = (process.env.PATH || '').split(process.platform === 'win32' ? ';' : ':')
+  for (const dir of pathDirs) {
+    if (dir && dir.trim()) candidates.push(join(dir.trim(), libName))
+  }
+  if (process.platform === 'win32') {
+    candidates.push(
+      'E:/ai/Speech-Studio-0.3.5-portable-windows-x64/models/runtime/onnxruntime-win-x64-1.28.2/lib/onnxruntime.dll'
+    )
+  }
+
+  for (const cand of candidates) {
+    if (isValidOnnxLibFile(cand)) {
+      return {
+        available: true,
+        path: resolve(cand).replace(/\\/g, '/'),
+        apiVersion: 17
+      }
+    }
+  }
+  return { available: false, path: '', apiVersion: 0 }
 }
 
 function emptyRegistry(): ModelRegistryFile {
@@ -356,12 +442,25 @@ function isPathStrictlyInsideDir(rootDir: string, targetPath: string): boolean {
 
 export class DesktopModelManager {
   private mirror: ModelMirrorMode
+  private customOnnxRuntimePath?: string
   private activeDownloads = new Map<string, { ac: AbortController; progress: ModelDownloadProgress }>()
   private onProgress: (ev: ModelDownloadProgress) => void
 
   constructor(onProgress: (ev: ModelDownloadProgress) => void) {
     this.onProgress = onProgress
-    this.mirror = loadMirrorPref()
+    const prefs = loadModelPrefs()
+    this.mirror = prefs.mirror
+    this.customOnnxRuntimePath = prefs.onnxRuntimePath
+    if (this.customOnnxRuntimePath && !process.env.OPENEDITROOM_ONNXRUNTIME_DLL && isValidOnnxLibFile(this.customOnnxRuntimePath)) {
+      process.env.OPENEDITROOM_ONNXRUNTIME_DLL = this.customOnnxRuntimePath
+      try {
+        const addon = getNativeAddon()
+        if (addon?.setOnnxRuntimeDll) addon.setOnnxRuntimeDll(this.customOnnxRuntimePath)
+        else addon?.setOnnxRuntimePath?.(this.customOnnxRuntimePath)
+      } catch {
+        // ignore optional native override error
+      }
+    }
   }
 
   getSnapshot(): ModelManagerSnapshot {
@@ -369,6 +468,7 @@ export class DesktopModelManager {
     const registryPath = resolveRegistryPath()
     const reg = readModelRegistry()
     const customBase = process.env.OPENEDITROOM_MODEL_BASE_URL?.trim() || undefined
+    const onnxRuntime = detectOnnxRuntimeStatus(this.customOnnxRuntimePath)
 
     let totalBytes = 0
     const items: ModelListItem[] = BUILTIN_MODEL_CATALOG.map((spec) => {
@@ -393,6 +493,8 @@ export class DesktopModelManager {
       registryPath,
       mirror: this.mirror,
       customBaseUrl: customBase,
+      customOnnxRuntimePath: this.customOnnxRuntimePath,
+      onnxRuntime,
       totalBytes,
       active: reg.active,
       items
@@ -401,8 +503,47 @@ export class DesktopModelManager {
 
   setMirror(mirror: ModelMirrorMode): ModelManagerSnapshot {
     this.mirror = mirror === 'hf-mirror' ? 'hf-mirror' : 'official'
-    saveMirrorPref(this.mirror)
+    saveModelPrefs({
+      mirror: this.mirror,
+      ...(this.customOnnxRuntimePath ? { onnxRuntimePath: this.customOnnxRuntimePath } : {})
+    })
     return this.getSnapshot()
+  }
+
+  setOnnxRuntimePath(rawPath: string): { ok: boolean; error?: string; snapshot: ModelManagerSnapshot } {
+    const cleaned = (rawPath || '').trim()
+    if (!cleaned) {
+      this.customOnnxRuntimePath = undefined
+      delete process.env.OPENEDITROOM_ONNXRUNTIME_DLL
+      try {
+        const addon = getNativeAddon()
+        if (addon?.setOnnxRuntimeDll) addon.setOnnxRuntimeDll('')
+        else addon?.setOnnxRuntimePath?.('')
+      } catch {
+        // ignore
+      }
+      saveModelPrefs({ mirror: this.mirror })
+      return { ok: true, snapshot: this.getSnapshot() }
+    }
+    if (!isValidOnnxLibFile(cleaned)) {
+      return {
+        ok: false,
+        error: 'Selected file is not a valid ONNX Runtime library (.dll / .dylib / .so)',
+        snapshot: this.getSnapshot()
+      }
+    }
+    const normalized = resolve(cleaned).replace(/\\/g, '/')
+    this.customOnnxRuntimePath = normalized
+    process.env.OPENEDITROOM_ONNXRUNTIME_DLL = normalized
+    try {
+      const addon = getNativeAddon()
+      if (addon?.setOnnxRuntimeDll) addon.setOnnxRuntimeDll(normalized)
+      else addon?.setOnnxRuntimePath?.(normalized)
+    } catch {
+      // ignore
+    }
+    saveModelPrefs({ mirror: this.mirror, onnxRuntimePath: normalized })
+    return { ok: true, snapshot: this.getSnapshot() }
   }
 
   private resolveDownloadUrl(spec: ModelCatalogSpec): { url: string; hasCustomBase: boolean } {
@@ -464,7 +605,7 @@ export class DesktopModelManager {
       const resp = await fetch(url, {
         signal: ac.signal,
         redirect: 'follow',
-        headers: { 'User-Agent': 'OpenEditroom/1.5.0' }
+        headers: { 'User-Agent': 'OpenEditroom/1.6.0' }
       })
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`)

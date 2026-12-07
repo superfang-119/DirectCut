@@ -447,44 +447,7 @@ bool save_registry_unlocked(const ModelRegistrySnapshot& snap) {
     return true;
 }
 
-bool probe_ort_api_loaded() {
-    const char* dll_env = std::getenv("OPENEDITROOM_ONNXRUNTIME_DLL");
-    if (!dll_env || !*dll_env) return false;
-    struct OrtApiBaseMinimal {
-        const void* (*GetApi)(uint32_t);
-        const char* (*GetVersionString)(void);
-    };
-    using OrtGetApiBaseFn = const OrtApiBaseMinimal* (*)();
-#ifdef _WIN32
-    const std::wstring wdll = utf8_to_wide(dll_env);
-    if (wdll.empty()) return false;
-    HMODULE h = LoadLibraryW(wdll.c_str());
-    if (!h) return false;
-    auto fn = reinterpret_cast<OrtGetApiBaseFn>(GetProcAddress(h, "OrtGetApiBase"));
-    bool ok = false;
-    if (fn) {
-        if (const auto* base = fn(); base && base->GetVersionString) {
-            const char* ver = base->GetVersionString();
-            ok = (ver != nullptr && *ver != '\0');
-        }
-    }
-    FreeLibrary(h);
-    return ok;
-#else
-    void* h = dlopen(dll_env, RTLD_LAZY);
-    if (!h) return false;
-    auto fn = reinterpret_cast<OrtGetApiBaseFn>(dlsym(h, "OrtGetApiBase"));
-    bool ok = false;
-    if (fn) {
-        if (const auto* base = fn(); base && base->GetVersionString) {
-            const char* ver = base->GetVersionString();
-            ok = (ver != nullptr && *ver != '\0');
-        }
-    }
-    dlclose(h);
-    return ok;
-#endif
-}
+// ONNX Runtime dynamic probing is implemented centrally in onnx_runtime_runner.cpp (`get_onnx_runtime_status()`).
 
 } // namespace
 
@@ -891,6 +854,9 @@ ModelOperationResult download_builtin_model(
 
 VisionModelRoutingInfo probe_vision_model_routing() {
     VisionModelRoutingInfo info;
+    info.onnx_runtime = get_onnx_runtime_status();
+    info.onnx_runtime_loaded = info.onnx_runtime.available;
+
     std::string fid, vid, aid;
     const std::string fpath = resolve_active_model_path("face_onnx", &fid);
     const std::string vpath = resolve_active_model_path("vision_onnx", &vid);
@@ -908,7 +874,6 @@ VisionModelRoutingInfo probe_vision_model_routing() {
     if (active_ids.empty()) {
         info.model_used = "builtin_cv";
         info.model_source = "builtin_cv";
-        info.onnx_runtime_loaded = false;
         return info;
     }
 
@@ -918,9 +883,6 @@ VisionModelRoutingInfo probe_vision_model_routing() {
         oss << active_ids[i];
     }
     info.model_used = oss.str();
-
-    // Probe optional local ONNX Runtime library cleanly (never crashes if absent or stub .onnx).
-    info.onnx_runtime_loaded = probe_ort_api_loaded();
     info.model_source = info.onnx_runtime_loaded ? "onnx_runtime" : "registered_model_fallback_cv";
     return info;
 }

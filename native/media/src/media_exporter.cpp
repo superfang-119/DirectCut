@@ -327,14 +327,34 @@ void build_project_layers(
     FramePinStorage& pin_storage,
     std::vector<CompositeLayer>& layers,
     bool allow_scrub_cache = false,
-    bool allow_layer_fsr1 = false
+    bool allow_layer_fsr1 = false,
+    DualPreloadDecoder* preloader = nullptr,
+    bool* out_preload_hit = nullptr
 ) {
+    if (out_preload_hit) *out_preload_hit = false;
     // Video tracks are ordered bottom-to-top (index 0 = V1), clips pre-sorted by start.
     for (const auto& pt : prepared_tracks) {
         const auto& tclips = pt.clips;
+        if (tclips.empty()) continue;
+
+        // Active-track range pruning: compute track's max transition margin and skip inactive tracks/segments immediately.
+        double track_max_trans = 0.0;
+        const double track_min_s = tclips.front()->start;
+        double track_max_e = 0.0;
+        for (const Clip* cp : tclips) {
+            if (cp->end() > track_max_e) track_max_e = cp->end();
+            if (cp->transition_in.has_value()) {
+                track_max_trans = std::max(track_max_trans, cp->transition_in->duration);
+            }
+        }
+        if (time_sec < track_min_s - track_max_trans - 0.05 || time_sec > track_max_e + track_max_trans + 0.05) {
+            continue;
+        }
 
         for (size_t i = 0; i < tclips.size(); ++i) {
             const Clip& c = *tclips[i];
+            if (c.start - track_max_trans - 0.05 > time_sec) break;
+            if (c.end() + track_max_trans + 0.05 < time_sec) continue;
             if (scope == RenderLayerScope::VisualOnly && c.kind == ClipKind::Text) continue;
             if (scope == RenderLayerScope::OverlayOnly && c.kind != ClipKind::Text) continue;
 
@@ -507,7 +527,11 @@ void build_project_layers(
                 std::shared_ptr<const VideoFrameRGBA> frame;
                 const uint32_t max_edge = std::max(out_width, out_height);
                 bool decoded = false;
-                if (allow_scrub_cache && c.kind == ClipKind::Video && max_edge <= 1280) {
+                if (preloader && preloader->try_take_preloaded(path, src_t, max_edge, frame)) {
+                    decoded = true;
+                    if (out_preload_hit) *out_preload_hit = true;
+                }
+                if (!decoded && allow_scrub_cache && c.kind == ClipKind::Video && max_edge <= 1280) {
                     decoded = ScrubCache::try_decode_cached_shared(path, src_t, max_edge, frame);
                 }
                 if (!decoded) {
@@ -569,7 +593,9 @@ std::vector<uint8_t> render_project_frame_prepared(
     RenderLayerScope scope,
     bool allow_scrub_cache = false,
     bool allow_layer_fsr1 = false,
-    bool prefer_hdr16f = false
+    bool prefer_hdr16f = false,
+    DualPreloadDecoder* preloader = nullptr,
+    bool* out_preload_hit = nullptr
 ) {
     out_width = even_dim(out_width);
     out_height = even_dim(out_height);
@@ -578,7 +604,7 @@ std::vector<uint8_t> render_project_frame_prepared(
     FramePinStorage pin_storage;
     std::vector<CompositeLayer> layers;
     build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope,
-                         pin_storage, layers, allow_scrub_cache, allow_layer_fsr1);
+                         pin_storage, layers, allow_scrub_cache, allow_layer_fsr1, preloader, out_preload_hit);
 
     return gpu.compose_frame(layers, out_width, out_height, prefer_hdr16f || project.hdr.value_or(false));
 }
@@ -593,10 +619,27 @@ std::vector<uint8_t> render_project_frame(
     DecoderPool& decoder_pool,
     WgpuCompositor& gpu
 ) {
+    return render_project_frame_with_preload(project, time_sec, out_width, out_height, decoder_pool, gpu, nullptr, nullptr);
+}
+
+std::vector<uint8_t> render_project_frame_with_preload(
+    const Project& project,
+    double time_sec,
+    uint32_t out_width,
+    uint32_t out_height,
+    DecoderPool& decoder_pool,
+    WgpuCompositor& gpu,
+    DualPreloadDecoder* preloader,
+    bool* out_preload_hit
+) {
     const auto prepared = prepare_video_tracks(project);
     const bool is_preview = (std::max(out_width, out_height) <= 1280);
-    return render_project_frame_prepared(project, prepared, time_sec, out_width, out_height, decoder_pool, gpu,
-                                         RenderLayerScope::All, is_preview, false, false);
+    auto rgba = render_project_frame_prepared(project, prepared, time_sec, out_width, out_height, decoder_pool, gpu,
+                                              RenderLayerScope::All, is_preview, false, false, preloader, out_preload_hit);
+    if (preloader) {
+        preloader->schedule_next_cut(project, time_sec, std::max(out_width, out_height));
+    }
+    return rgba;
 }
 
 ExportResult export_project(

@@ -62,6 +62,15 @@ MagicFastPathPlan plan_magic_fast_path(
     const MagicContext& ctx
 );
 
+/// Deterministic LocalBrain slot compiler (v1.6.0): compiles a JSON Schema structured intent slot payload
+/// `{ intent, targets?, exclude?, range?, look?, target_duration?, direction?, effort?, text?, criterion? }`
+/// into a zero-hallucination executable MagicFastPathPlan with verified `MagicTask.after` DAG waves.
+MagicFastPathPlan compile_structured_intent_slots(
+    const Project& project,
+    const std::string& slots_json,
+    const MagicContext& ctx = {}
+);
+
 /// Computes deterministic brand / FNV-1a accent hex color for an agent name.
 std::string agent_color_hex(const std::string& agent_name);
 

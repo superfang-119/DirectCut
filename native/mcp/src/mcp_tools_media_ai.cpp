@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <ctime>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -140,6 +141,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
         struct ImportItem {
             fs::path path;
             std::string folder_name;
+            std::string folder_disk_path;
         };
         std::vector<ImportItem> files;
         for (const auto& pj : args["paths"]) {
@@ -148,28 +150,43 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             if (!fs::exists(fp)) throw ToolError("No file at " + pj.get<std::string>());
             if (fs::is_directory(fp)) {
                 const std::string root_name = path_to_utf8(fp.filename());
-                for (const auto& entry : fs::recursive_directory_iterator(fp)) {
-                    if (entry.is_regular_file() && is_supported_media_ext(entry.path())) {
-                        std::error_code ec;
-                        const fs::path rel_parent = fs::relative(entry.path().parent_path(), fp, ec);
-                        std::string folder_label = root_name;
-                        if (!ec && !rel_parent.empty() && rel_parent != ".") {
-                            const std::string rel_str = path_to_generic_utf8(rel_parent);
-                            if (!rel_str.empty() && rel_str != ".") {
-                                folder_label = folder_label.empty() ? rel_str : (folder_label + "/" + rel_str);
-                            }
-                        }
-                        files.push_back({entry.path(), folder_label});
+                constexpr int kMaxImportDepth = 8;
+                constexpr size_t kMaxImportFiles = 5000;
+                std::error_code rec_ec;
+                for (auto it = fs::recursive_directory_iterator(
+                         fp, fs::directory_options::skip_permission_denied, rec_ec);
+                     !rec_ec && it != fs::recursive_directory_iterator();
+                     it.increment(rec_ec)) {
+                    if (it.depth() > kMaxImportDepth) {
+                        it.disable_recursion_pending();
+                        continue;
                     }
+                    std::error_code fe_ec;
+                    if (!it->is_regular_file(fe_ec) || fe_ec || !is_supported_media_ext(it->path())) continue;
+                    std::error_code ec;
+                    const fs::path parent_dir = it->path().parent_path();
+                    const fs::path rel_parent = fs::relative(parent_dir, fp, ec);
+                    std::string folder_label = root_name;
+                    if (!ec && !rel_parent.empty() && rel_parent != ".") {
+                        const std::string rel_str = path_to_generic_utf8(rel_parent);
+                        if (!rel_str.empty() && rel_str != ".") {
+                            folder_label = folder_label.empty() ? rel_str : (folder_label + "/" + rel_str);
+                        }
+                    }
+                    const fs::path canon_dir = fs::weakly_canonical(parent_dir, ec);
+                    const std::string disk_p = path_to_generic_utf8(ec ? parent_dir : canon_dir);
+                    files.push_back({it->path(), folder_label, disk_p});
+                    if (files.size() >= kMaxImportFiles) break;
                 }
             } else {
-                files.push_back({fp, ""});
+                files.push_back({fp, "", ""});
             }
         }
         nlohmann::json imported = nlohmann::json::array();
         int failed = 0;
         int deduplicated = 0;
         std::map<std::string, std::vector<std::string>> folder_assignments;
+        std::map<std::string, std::string> folder_disk_paths;
         auto norm_path = [](std::string s) {
             for (char& ch : s) {
                 if (ch == '\\') ch = '/';
@@ -186,7 +203,10 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             }
             if (existing) {
                 ++deduplicated;
-                if (!item.folder_name.empty()) folder_assignments[item.folder_name].push_back(existing->id);
+                if (!item.folder_name.empty()) {
+                    folder_assignments[item.folder_name].push_back(existing->id);
+                    if (!item.folder_disk_path.empty()) folder_disk_paths[item.folder_name] = item.folder_disk_path;
+                }
                 imported.push_back(asset_to_mcp_json_locked(*existing, false));
                 continue;
             }
@@ -196,11 +216,14 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             const std::string aid = asset.id;
             active.add_asset(asset);
             meta.live_project_mutated = true;
-            if (!item.folder_name.empty()) folder_assignments[item.folder_name].push_back(aid);
+            if (!item.folder_name.empty()) {
+                folder_assignments[item.folder_name].push_back(aid);
+                if (!item.folder_disk_path.empty()) folder_disk_paths[item.folder_name] = item.folder_disk_path;
+            }
             imported.push_back(asset_to_mcp_json_locked(asset, false));
         }
 
-        // Automatically mirror imported directory hierarchy into project.folders.
+        // Automatically mirror imported directory hierarchy (with bound diskPath) into project.folders.
         nlohmann::json created_folders = nlohmann::json::array();
         if (!folder_assignments.empty()) {
             mutate([&](Project& q) {
@@ -211,13 +234,20 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                     for (auto& f : flist) {
                         if (f.name == fname) { target = &f; break; }
                     }
+                    const auto dpit = folder_disk_paths.find(fname);
+                    const std::string dp_val = (dpit != folder_disk_paths.end()) ? dpit->second : "";
                     if (!target) {
                         MediaFolder nf;
                         nf.id = generate_uuid();
                         nf.name = fname;
+                        if (!dp_val.empty()) nf.disk_path = dp_val;
                         flist.push_back(std::move(nf));
                         target = &flist.back();
-                        created_folders.push_back({{"id", target->id}, {"name", target->name}, {"asset_count", aids.size()}});
+                        nlohmann::json cf = {{"id", target->id}, {"name", target->name}, {"asset_count", aids.size()}};
+                        if (target->disk_path.has_value()) cf["diskPath"] = *target->disk_path;
+                        created_folders.push_back(std::move(cf));
+                    } else if (!dp_val.empty() && !target->disk_path.has_value()) {
+                        target->disk_path = dp_val;
                     }
                     for (const auto& aid : aids) {
                         if (std::find(target->asset_ids.begin(), target->asset_ids.end(), aid) == target->asset_ids.end()) {
@@ -499,25 +529,44 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
         bool has_faces = false;
         int max_faces = 0;
         bool has_utility = false;
+        const std::vector<FaceBox>* best_face_boxes = nullptr;
         for (const auto& s : ca->samples) {
             luma_sum += s.luma;
             if (s.faces > 0) has_faces = true;
             if (s.faces > max_faces) max_faces = s.faces;
+            if (!s.face_boxes.empty() && (!best_face_boxes || s.face_boxes.size() > best_face_boxes->size())) {
+                best_face_boxes = &s.face_boxes;
+            }
             if (s.utility.value_or(false)) has_utility = true;
         }
         nlohmann::json mj = nlohmann::json::array();
         for (const auto& m : moments) {
             mj.push_back({{"start", round3(m.start)}, {"end", round3(m.end)}, {"score", round3(m.score)}, {"faces", m.faces}});
         }
+        nlohmann::json boxes_j = nlohmann::json::array();
+        if (best_face_boxes) {
+            for (const auto& b : *best_face_boxes) {
+                boxes_j.push_back({
+                    {"x", round3(b.x)}, {"y", round3(b.y)},
+                    {"w", round3(b.w)}, {"h", round3(b.h)},
+                    {"score", round3(b.score)}
+                });
+            }
+        }
         const auto vision_routing = probe_vision_model_routing();
+        const std::string honest_source = ca->onnx_executed
+            ? "onnx_runtime"
+            : (!ca->model_source.empty() ? ca->model_source : vision_routing.model_source);
         nlohmann::json out = {
             {"duration", round3(std::min(ca->duration, a.duration > 0.0 ? a.duration : ca->duration))},
             {"best_moments", mj},
             {"average_brightness", round3(luma_sum / static_cast<double>(std::max<size_t>(1, ca->samples.size())))},
             {"has_faces", has_faces},
             {"faces", max_faces},
+            {"face_boxes", boxes_j},
+            {"onnx_executed", ca->onnx_executed},
             {"model_used", vision_routing.model_used},
-            {"model_source", vision_routing.model_source},
+            {"model_source", honest_source},
             {"active_models", {
                 {"face_onnx", vision_routing.face_model},
                 {"vision_onnx", vision_routing.vision_model},
@@ -635,7 +684,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             }
         }
         if (visual_clips.empty()) throw ToolError("No video or photo assets in the library to auto-edit.");
-        auto decision = plan_auto_edit(visual_clips, music_track);
+        const double target_sec = std::clamp(opt_num(args, "target_seconds").value_or(0.0), 0.0, 300.0);
+        auto decision = plan_auto_edit(visual_clips, music_track, target_sec);
         if (!decision.has_value()) throw ToolError("Couldn't build an automatic cut from the current library.");
         mutate([&](Project& q) { apply_auto_edit_to_project(q, *decision); });
         return json_content(project_to_mcp_json_locked(active.project(), playhead_));
@@ -888,6 +938,9 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
         if (action == "create_folder") {
             if (req_fname.empty()) throw ToolError("folder_name is required for create_folder.");
             const auto aids = resolve_asset_ids(false);
+            const std::string req_disk = (args.contains("disk_path") && args["disk_path"].is_string())
+                ? trim_str(args["disk_path"].get<std::string>())
+                : ((args.contains("diskPath") && args["diskPath"].is_string()) ? trim_str(args["diskPath"].get<std::string>()) : "");
             mutate([&](Project& q) {
                 if (!q.folders.has_value()) q.folders = std::vector<MediaFolder>{};
                 if (!aids.empty()) {
@@ -901,7 +954,209 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 nf.id = generate_uuid();
                 nf.name = req_fname;
                 nf.asset_ids = aids;
+                if (!req_disk.empty()) nf.disk_path = req_disk;
                 q.folders->push_back(std::move(nf));
+            });
+        } else if (action == "sync_folders") {
+            not_in_draft();
+            auto norm_path = [](std::string s) {
+                for (char& ch : s) {
+                    if (ch == '\\') ch = '/';
+                    if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                return s;
+            };
+            size_t synced_folders = 0;
+            size_t added_assets = 0;
+            size_t attached_assets = 0;
+            size_t removed_assets = 0;
+            size_t preserved_in_use_assets = 0;
+            size_t pruned_folders = 0;
+
+            struct FolderSyncPlan {
+                std::string folder_id;
+                std::vector<MediaAsset> new_assets;
+                std::vector<std::string> existing_attach_ids;
+                std::set<std::string> dead_asset_ids;
+            };
+            std::vector<FolderSyncPlan> plans;
+
+            const auto& cur_folders = p.folders.value_or(std::vector<MediaFolder>{});
+            std::unordered_map<std::string, std::string> norm_to_asset_id;
+            std::unordered_map<std::string, const MediaAsset*> id_to_asset;
+            for (const auto& a : p.assets) {
+                norm_to_asset_id[norm_path(a.path)] = a.id;
+                id_to_asset[a.id] = &a;
+            }
+
+            constexpr int kMaxSyncDepth = 8;
+            constexpr size_t kMaxSyncFiles = 5000;
+            std::error_code ec;
+            for (const auto& f : cur_folders) {
+                if (!f.disk_path.has_value() || f.disk_path->empty()) continue;
+                if (!req_fid.empty() && to_upper(f.id) != to_upper(req_fid)) continue;
+                if (!req_fname.empty() && f.name != req_fname) continue;
+                ++synced_folders;
+
+                FolderSyncPlan fp;
+                fp.folder_id = f.id;
+                const fs::path dir_p = utf8_to_path(*f.disk_path);
+                std::unordered_set<std::string> folder_existing_ids(f.asset_ids.begin(), f.asset_ids.end());
+
+                // Detect removed files on disk among assets tracked in this folder.
+                for (const auto& aid : f.asset_ids) {
+                    auto ait = id_to_asset.find(aid);
+                    if (ait == id_to_asset.end()) continue;
+                    std::error_code ex_ec;
+                    if (!fs::exists(utf8_to_path(ait->second->path), ex_ec)) {
+                        fp.dead_asset_ids.insert(aid);
+                    }
+                }
+
+                // Bounded, symlink-cycle-safe recursive scan of real filesystem directory.
+                if (fs::exists(dir_p, ec) && fs::is_directory(dir_p, ec)) {
+                    std::unordered_set<std::string> visited_dirs;
+                    std::vector<std::pair<fs::path, int>> dir_stack;
+                    size_t scanned_files = 0;
+                    {
+                        std::error_code cec;
+                        const fs::path canon = fs::weakly_canonical(dir_p, cec);
+                        visited_dirs.insert(norm_path(path_to_generic_utf8(cec ? dir_p : canon)));
+                        dir_stack.push_back({dir_p, 0});
+                    }
+                    while (!dir_stack.empty() && scanned_files < kMaxSyncFiles) {
+                        const auto [cur_dir, depth] = dir_stack.back();
+                        dir_stack.pop_back();
+                        std::error_code dir_ec;
+                        for (auto it = fs::directory_iterator(
+                                 cur_dir, fs::directory_options::skip_permission_denied, dir_ec);
+                             !dir_ec && it != fs::directory_iterator() && scanned_files < kMaxSyncFiles;
+                             it.increment(dir_ec)) {
+                            std::error_code ent_ec;
+                            if (it->is_directory(ent_ec) && !ent_ec) {
+                                if (depth < kMaxSyncDepth) {
+                                    std::error_code cec;
+                                    const fs::path sub_canon = fs::weakly_canonical(it->path(), cec);
+                                    const std::string sub_key = norm_path(path_to_generic_utf8(cec ? it->path() : sub_canon));
+                                    if (visited_dirs.insert(sub_key).second) {
+                                        dir_stack.push_back({it->path(), depth + 1});
+                                    }
+                                }
+                                continue;
+                            }
+                            if (!it->is_regular_file(ent_ec) || ent_ec || !is_supported_media_ext(it->path())) continue;
+                            ++scanned_files;
+                            const std::string utf8_file = path_to_generic_utf8(it->path());
+                            const std::string nkey = norm_path(utf8_file);
+                            auto existing_it = norm_to_asset_id.find(nkey);
+                            if (existing_it != norm_to_asset_id.end()) {
+                                if (folder_existing_ids.insert(existing_it->second).second) {
+                                    fp.existing_attach_ids.push_back(existing_it->second);
+                                }
+                                continue;
+                            }
+                            const auto pr = probe_media_file(utf8_file);
+                            if (pr.ok) {
+                                norm_to_asset_id[nkey] = pr.asset.id;
+                                folder_existing_ids.insert(pr.asset.id);
+                                fp.new_assets.push_back(pr.asset);
+                            }
+                        }
+                    }
+                }
+                plans.push_back(std::move(fp));
+            }
+
+            mutate([&](Project& q) {
+                std::set<std::string> all_dead;
+                for (const auto& fp : plans) {
+                    for (const auto& a : fp.new_assets) {
+                        q.assets.push_back(a);
+                        ++added_assets;
+                    }
+                    for (const auto& did : fp.dead_asset_ids) all_dead.insert(did);
+                }
+
+                // Always remove missing files from their synced folder membership, and attach existing/new assets.
+                if (q.folders.has_value()) {
+                    for (const auto& fp : plans) {
+                        for (auto& f : *q.folders) {
+                            if (f.id != fp.folder_id) continue;
+                            if (!fp.dead_asset_ids.empty()) {
+                                f.asset_ids.erase(std::remove_if(f.asset_ids.begin(), f.asset_ids.end(),
+                                    [&](const std::string& aid) { return fp.dead_asset_ids.count(aid) > 0; }),
+                                    f.asset_ids.end());
+                            }
+                            for (const auto& eid : fp.existing_attach_ids) {
+                                if (std::find(f.asset_ids.begin(), f.asset_ids.end(), eid) == f.asset_ids.end()) {
+                                    f.asset_ids.push_back(eid);
+                                    ++attached_assets;
+                                }
+                            }
+                            for (const auto& a : fp.new_assets) {
+                                if (std::find(f.asset_ids.begin(), f.asset_ids.end(), a.id) == f.asset_ids.end()) {
+                                    f.asset_ids.push_back(a.id);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Protect assets still referenced by timeline clips so sync never creates dangling clip.asset_id refs.
+                if (!all_dead.empty()) {
+                    std::unordered_set<std::string> in_use_assets;
+                    for (const auto& c : q.clips) {
+                        if (c.asset_id.has_value() && !c.asset_id->empty()) {
+                            in_use_assets.insert(*c.asset_id);
+                        }
+                    }
+                    std::set<std::string> removable_dead;
+                    for (const auto& did : all_dead) {
+                        if (in_use_assets.count(did) > 0) {
+                            ++preserved_in_use_assets;
+                        } else {
+                            removable_dead.insert(did);
+                        }
+                    }
+                    if (!removable_dead.empty()) {
+                        const size_t before_a = q.assets.size();
+                        q.assets.erase(std::remove_if(q.assets.begin(), q.assets.end(), [&](const MediaAsset& a) {
+                            return removable_dead.count(a.id) > 0;
+                        }), q.assets.end());
+                        removed_assets = before_a - q.assets.size();
+                        if (q.hidden_media.has_value()) {
+                            q.hidden_media->erase(std::remove_if(q.hidden_media->begin(), q.hidden_media->end(), [&](const std::string& aid) {
+                                return removable_dead.count(aid) > 0;
+                            }), q.hidden_media->end());
+                            if (q.hidden_media->empty()) q.hidden_media.reset();
+                        }
+                    }
+                }
+                pruned_folders = q.prune_folders();
+            });
+
+            const Project& cur = active.project();
+            nlohmann::json folders_j = nlohmann::json::array();
+            if (cur.folders.has_value()) {
+                for (const auto& f : *cur.folders) {
+                    nlohmann::json fj = {{"id", f.id}, {"name", f.name}, {"assetIDs", f.asset_ids}};
+                    if (f.disk_path.has_value()) fj["diskPath"] = *f.disk_path;
+                    folders_j.push_back(std::move(fj));
+                }
+            }
+            nlohmann::json hidden_j = nlohmann::json::array();
+            if (cur.hidden_media.has_value()) {
+                for (const auto& id : *cur.hidden_media) hidden_j.push_back(id);
+            }
+            return json_content({
+                {"synced_folders", synced_folders},
+                {"added_assets", added_assets},
+                {"attached_assets", attached_assets},
+                {"removed_assets", removed_assets},
+                {"preserved_in_use_assets", preserved_in_use_assets},
+                {"pruned_folders", pruned_folders},
+                {"folders", folders_j},
+                {"hidden_media", hidden_j}
             });
         } else if (action == "rename_folder") {
             if (req_fid.empty()) throw ToolError("folder_id is required for rename_folder.");
@@ -968,14 +1223,16 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 if (q.hidden_media->empty()) q.hidden_media.reset();
             });
         } else {
-            throw ToolError("action is create_folder, rename_folder, delete_folder, move_to_folder, hide or unhide.");
+            throw ToolError("action is create_folder, rename_folder, delete_folder, move_to_folder, hide, unhide or sync_folders.");
         }
 
         const Project& cur = active.project();
         nlohmann::json folders_j = nlohmann::json::array();
         if (cur.folders.has_value()) {
             for (const auto& f : *cur.folders) {
-                folders_j.push_back({{"id", f.id}, {"name", f.name}, {"assetIDs", f.asset_ids}});
+                nlohmann::json fj = {{"id", f.id}, {"name", f.name}, {"assetIDs", f.asset_ids}};
+                if (f.disk_path.has_value()) fj["diskPath"] = *f.disk_path;
+                folders_j.push_back(std::move(fj));
             }
         }
         nlohmann::json hidden_j = nlohmann::json::array();
@@ -1312,6 +1569,12 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 {"models_dir", snap.models_dir},
                 {"registry_path", snap.registry_path},
                 {"onnx_runtime_available", vrouting.onnx_runtime_loaded},
+                {"onnxRuntime", {
+                    {"available", vrouting.onnx_runtime.available},
+                    {"path", vrouting.onnx_runtime.path},
+                    {"apiVersion", vrouting.onnx_runtime.api_version},
+                    {"version", vrouting.onnx_runtime.version_string}
+                }},
                 {"vision_model_source", vrouting.model_source},
                 {"total_bytes", total_bytes},
                 {"installed_count", snap.installed.size()},

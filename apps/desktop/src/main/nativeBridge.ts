@@ -36,6 +36,14 @@ export interface NativeRenderedFrame {
   width: number
   height: number
   rgba: Buffer
+  preloadHit?: boolean
+}
+
+export interface NativeOnnxRuntimeStatus {
+  available: boolean
+  path: string
+  apiVersion: number
+  version?: string
 }
 
 export interface NativeAudioTrackMeter {
@@ -156,6 +164,12 @@ interface CoreAddonModule {
   setProjectJson: (roomJson: string, title?: string, filePath?: string) => boolean
   renderFrame: (timeSec: number, width: number, height: number) => NativeRenderedFrame
   renderFrameAsync?: (timeSec: number, width: number, height: number) => Promise<NativeRenderedFrame>
+  renderFrameRawRgbaAsync?: (timeSec: number, width: number, height: number) => Promise<NativeRenderedFrame>
+  warmAssetCacheAsync?: (filePath: string) => Promise<boolean>
+  getOnnxRuntimeStatus?: () => NativeOnnxRuntimeStatus
+  setOnnxRuntimeDll?: (dllPath: string) => NativeOnnxRuntimeStatus | boolean
+  setOnnxRuntimePath?: (dllPath: string) => NativeOnnxRuntimeStatus | boolean
+  compileIntentSlots?: (...args: unknown[]) => string
   renderThumbnail: (filePath: string, timeSec: number, maxEdge: number) => NativeRenderedFrame | null
   audioControl: (cmd: string, ...args: unknown[]) => NativeAudioSnapshot
   getAudioMeters?: () => NativeAudioSnapshot
@@ -290,7 +304,7 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: 'None',
       gpuError: err instanceof Error ? err.message : String(err),
       audioAvailable: false,
-      version: '1.5.0'
+      version: '1.6.0'
     }
     return null
   }
@@ -308,7 +322,7 @@ export function getEngineStatus(): NativeEngineStatus {
       backendName: 'None',
       gpuError: 'openeditroom_core.node not found',
       audioAvailable: false,
-      version: '1.5.0'
+      version: '1.6.0'
     }
   )
 }

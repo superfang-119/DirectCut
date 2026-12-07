@@ -16,7 +16,21 @@ import {
   type Project
 } from '../types/project'
 import type { MagicMarks, TimelineCanvasHandle, TimelineClipSpec } from '../types/magicAnim'
-import { CAPTION_ROW_H } from './TimelineToolbarAndHeaders'
+import {
+  AUTOSCROLL_ZONE_PX,
+  CAPTION_ROW_H,
+  EDGE_HIT_PX,
+  FADE_HIT_PX,
+  RULER_H,
+  SNAP_PX,
+  hitTestTrackAtY,
+  isYInRuler,
+  orderedTracksForProject,
+  pixelXToTime,
+  timeToPixelX,
+  trackRowYBounds,
+  tracksTopOffset
+} from '../utils/timelineLayout'
 
 interface TimelineCanvasProps {
   language: AppLanguage
@@ -78,11 +92,6 @@ interface TimelineCanvasProps {
   onTrackGapContextMenu?: (trackId: string, timeSec: number, clientX: number, clientY: number) => void
 }
 
-const RULER_H = 26
-const EDGE_HIT_PX = 7
-const FADE_HIT_PX = 9
-const SNAP_PX = 8
-const AUTOSCROLL_ZONE_PX = 36
 const BLADE_CURSOR =
   'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'22\' height=\'22\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%23ff4a1c\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Ccircle cx=\'6\' cy=\'6\' r=\'3\' fill=\'%23111\'/%3E%3Ccircle cx=\'6\' cy=\'18\' r=\'3\' fill=\'%23111\'/%3E%3Cline x1=\'20\' y1=\'4\' x2=\'8.12\' y2=\'15.88\'/%3E%3Cline x1=\'14.47\' y1=\'14.48\' x2=\'20\' y2=\'20\'/%3E%3Cline x1=\'8.12\' y1=\'8.12\' x2=\'12\' y2=\'12\'/%3E%3C/svg%3E") 11 11, crosshair'
 
@@ -356,14 +365,10 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   }, [])
 
   const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
-  const captionH = showCaptionRow ? CAPTION_ROW_H : 0
-  const tracksTop = RULER_H + captionH
+  const tracksTop = tracksTopOffset(showCaptionRow)
 
   // Visual row order: V2 (top video), V1, A1, A2 (matching Editroom).
-  const orderedTracks = [
-    ...[...project.videoTracks].reverse(),
-    ...project.audioTracks
-  ]
+  const orderedTracks = orderedTracksForProject(project)
 
   const trackIndexById = new Map<string, number>()
   orderedTracks.forEach((t, idx) => trackIndexById.set(t.id, idx))
@@ -372,8 +377,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     ? buildDynamicCaptionBlocks(project, transcriptsByPath ?? {})
     : []
 
-  const timeToX = (t: number): number => t * pps - scrollX
-  const xToTime = (x: number): number => Math.max(0, (x + scrollX) / pps)
+  const timeToX = (t: number): number => timeToPixelX(t, pps, scrollX)
+  const xToTime = (x: number): number => pixelXToTime(x, pps, scrollX)
 
   // Expose exact screen-coordinate geometry handle for MagicThinkingOverlay & MagicShowOverlay.
   useImperativeHandle(
@@ -401,11 +406,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         const curPps = ppsRef.current
         const curScroll = scrollXRef.current
         const curRowH = rowHeightRef.current
-        const capOffset = p.captions && !p.captions.hidden ? CAPTION_ROW_H : 0
-        const localX = spec.start * curPps - curScroll
+        const capShown = Boolean(p.captions && !p.captions.hidden)
+        const bounds = trackRowYBounds(rowIdx, capShown, curRowH)
+        const localX = timeToPixelX(spec.start, curPps, curScroll)
         const localW = Math.max(10, spec.duration * curPps)
-        const localY = RULER_H + capOffset + rowIdx * curRowH + 5
-        const localH = curRowH - 10
+        const localY = bounds.clipTop
+        const localH = bounds.clipHeight
         const sx = wrapRect.left + localX
         const sy = wrapRect.top + localY
         return new DOMRect(sx, sy, localW, localH)
@@ -573,13 +579,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     y: number,
     allowLocked = false
   ): { clip: Clip; edge: HitEdge } | null => {
-    const rowIdx = Math.floor((y - tracksTop) / rowHeight)
-    if (rowIdx < 0 || rowIdx >= orderedTracks.length) return null
-    const track = orderedTracks[rowIdx]
+    const rowHit = hitTestTrackAtY(y, orderedTracks, showCaptionRow, rowHeight)
+    if (!rowHit) return null
+    const { track, rowIndex: rowIdx } = rowHit
     if (track.locked && !allowLocked) return null
 
-    const clipTop = tracksTop + rowIdx * rowHeight + 5
-    const clipH = rowHeight - 10
+    const { clipTop, clipHeight: clipH } = trackRowYBounds(rowIdx, showCaptionRow, rowHeight)
 
     for (const c of project.clips) {
       if (c.trackID !== track.id) continue
@@ -1703,8 +1708,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     const y = e.clientY - rect.top
     pointerLocalXRef.current = x
 
-    const stickyRulerHit = y >= scrollTopRef.current && y <= scrollTopRef.current + RULER_H
-    if (y <= RULER_H || stickyRulerHit) {
+    if (isYInRuler(y, scrollTopRef.current)) {
       // 1. Check In / Out ruler endpoint handles
       if (project.inPoint !== undefined && Math.abs(x - timeToX(project.inPoint)) <= 8) {
         dragRef.current = { kind: 'in-point' }

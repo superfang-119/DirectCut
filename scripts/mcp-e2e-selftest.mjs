@@ -4,7 +4,7 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 66-tool MCP surface (v1.5.0) + regression guards (0ms sync race,
+ * verification across the 66-tool MCP surface (v1.6.0) + regression guards (0ms sync race,
  * still-image overlay rendering, histogram PMF math, organize_media folders/hidden, captionFixes,
  * ripple trim, 5-theme system/shortcuts/health/scope_mode UI, remove_silences, get_scopes 3-in-1,
  * import_export_captions SRT/VTT, copy_attributes, project_health_check safe auto-fix, Draft
@@ -12,7 +12,10 @@
  * v1.4.0 recursive import folders, analyze_media faces/tags/summary/creation_time, set_title_style
  * font verify, mask.erode + separable Gaussian shadow + 16F HDR render, post-export measured_lufs,
  * v1.5.0 #66 model_manager local HTTP download/SHA-256/activate/delete + modal:"models",
- * Magic deep DAG effort/except/reorder/keepOnly/takeOut/beat-sync/SFX, LUT filmstrip & handles),
+ * Magic deep DAG effort/except/reorder/keepOnly/takeOut/beat-sync/SFX, LUT filmstrip & handles,
+ * v1.6.0 real ONNX Runtime status + analyze_media onnx_executed/face_boxes, Choreographer V2 &
+ * LocalBrain structured intent slots, MediaFolder.diskPath sync_folders/prune, --make-test-clip
+ * 10-bit HLG & --open/--seek/--scrub-test startup telemetry),
  * then tears down only the spawned test process.
  */
 
@@ -279,13 +282,13 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.5.0, 66 tools including #65 case_library & #66 model_manager)
+    // 1. Handshake & Tool Surface Count (v1.6.0, 66 tools including #65 case_library & #66 model_manager)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.5.0' }
+      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.6.0' }
     })
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_5_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.5.0', `version=${serverVer}`)
+    assertCheck('MCP.initialize_v1_6_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.6.0', `version=${serverVer}`)
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
@@ -661,7 +664,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.5.0' &&
+        wsSys?.version === '1.6.0' &&
         wsSys?.tool_count >= 66 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
@@ -1612,7 +1615,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '1.5.0',
+            ok: !r.isError && r.parsed?.version === '1.6.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -2303,16 +2306,383 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       Buffer.compare(trPrePng, trMidPng) !== 0 &&
       Buffer.compare(trPostPng, trMidPng) !== 0
 
+    assertCheck(
+      'V150.filmstrip_lut_and_transition_handles',
+      filmstripLutOk && trRenderOk,
+      `${filmstripDetail} transMid=${trMidPng.length}B`
+    )
+
+    // 11z. v1.6.0 ONNX Runtime status in #66 model_manager (status/list) & analyze_media onnx_executed/face_boxes/model_source
+    const mmStat160 = await callTool('model_manager', { action: 'status' })
+    const mmList160 = await callTool('model_manager', { action: 'list' })
+    const ortStat = mmStat160.parsed?.onnxRuntime
+    const ortList = mmList160.parsed?.onnxRuntime
+    const ortAvailable = Boolean(ortStat?.available) && Boolean(ortList?.available)
+    const ortApiVer = Number(ortStat?.apiVersion ?? 0)
+    const ortPath = String(ortStat?.path || '')
+    const ana160Target = trA1?.id || ''
+    const ana160Res = ana160Target ? await callTool('analyze_media', { asset_id: ana160Target }) : { isError: true }
+    const ana160 = ana160Res.parsed || {}
+    assertCheck(
+      'V160.onnx_runtime_and_analyze_fields',
+      !mmStat160.isError &&
+        !mmList160.isError &&
+        ortStat &&
+        typeof ortStat === 'object' &&
+        ortAvailable &&
+        ortApiVer >= 8 &&
+        ortPath.length > 0 &&
+        !ana160Res.isError &&
+        typeof ana160.onnx_executed === 'boolean' &&
+        Array.isArray(ana160.face_boxes) &&
+        typeof ana160.model_source === 'string' &&
+        ana160.model_source.length > 0,
+      `ortAvail=${ortAvailable} api=${ortApiVer} onnxExec=${ana160.onnx_executed} boxes=${(ana160.face_boxes || []).length} src=${ana160.model_source}`
+    )
+
+    // 11za. v1.6.0 Choreographer V2 4-stage director narrative cut + LocalBrain structured intent slots compiler + raw RGBA preview
+    const sampleCoffeePath = resolve(REPO_ROOT, 'samples', 'media', '04_sunlit_coffee_desk_16x9.jpg')
+    await callTool('new_project', { title: 'V160_Choreographer.room', width: 1280, height: 720, fps: 30 })
+    const impCh = await callTool('import_media', {
+      paths: [sampleVidPath, sampleVid2Path, sampleCoffeePath, sampleMusPath]
+    })
+    const chInitRoomPath = join(outDir, 'v160_choreo_init.room')
+    await callTool('save_project', { path: chInitRoomPath })
+    const chInitRoomJson = existsSync(chInitRoomPath) ? readFileSync(chInitRoomPath, 'utf8') : ''
+
+    let choreoOk = false
+    let localBrainOk = false
+    let rawRgbaOk = false
+    let choreoRoomPath = join(outDir, 'v160_choreo_final.room')
+    let v160MagicDetail = 'addon-unavailable'
+    if (addon && chInitRoomJson) {
+      addon.setProjectJson(chInitRoomJson)
+      const chPlan = JSON.parse(
+        addon.planMagicFastPath('choreograph a 10s cinematic highlight reel "OpenEditroom v1.6"', 0.0, '', 'high')
+      )
+      const chTasks = Array.isArray(chPlan?.dag?.tasks) ? chPlan.dag.tasks : []
+      const chWaves = chTasks.reduce((mx, t) => Math.max(mx, Number(t.wave || 0)), 0)
+      let chExecOk =
+        chPlan.matched === true &&
+        chPlan.route === 'choreographer_v2' &&
+        chWaves >= 3 &&
+        (chPlan.steps?.length || 0) >= 6
+      if (chExecOk) {
+        for (const st of chPlan.steps || []) {
+          const r = await callTool(st.tool, st.arguments || {})
+          if (r.isError) {
+            chExecOk = false
+            break
+          }
+        }
+      }
+      const chProj = (await callTool('get_project', {})).parsed
+      const chClips = Array.isArray(chProj?.clips) ? chProj.clips : []
+      const chV1 = chClips.filter((c) => c.track === 'V1')
+      const chTrans = chV1.filter((c) => Boolean(c.transition_in))
+      const chAud = chClips.filter((c) => c.kind === 'audio')
+      const chHighlightF = await callTool('get_frame', { time: 1.5 })
+      const chHighlightPng = chHighlightF.image?.data ? Buffer.from(chHighlightF.image.data, 'base64') : Buffer.alloc(0)
+      if (SAVE_FRAMES_DIR && chHighlightPng.length > 0) {
+        mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+        writeFileSync(join(SAVE_FRAMES_DIR, 'v160_choreographer_highlight.png'), chHighlightPng)
+      }
+      choreoOk =
+        !impCh.isError &&
+        chExecOk &&
+        chV1.length >= 3 &&
+        chTrans.length >= 1 &&
+        chAud.length >= 1 &&
+        chHighlightPng.length > 5000
+
+      // Save Choreographer final room for raw RGBA test, LocalBrain compiler test & --open/--scrub-test
+      await callTool('save_project', { path: choreoRoomPath })
+      const chFinalRoomJson = existsSync(choreoRoomPath) ? readFileSync(choreoRoomPath, 'utf8') : ''
+      if (chFinalRoomJson) {
+        addon.setProjectJson(chFinalRoomJson)
+
+        // Verify zero-re-encode renderFrameRawRgbaAsync (WebGL2 upload path) + dump PNG for visual review
+        if (typeof addon.renderFrameRawRgbaAsync === 'function') {
+          const rawF = await addon.renderFrameRawRgbaAsync(1.5, 640, 360)
+          rawRgbaOk =
+            Boolean(rawF) &&
+            rawF.width === 640 &&
+            rawF.height === 360 &&
+            Buffer.isBuffer(rawF.rgba) &&
+            rawF.rgba.length === 640 * 360 * 4 &&
+            typeof rawF.preloadHit === 'boolean'
+          if (SAVE_FRAMES_DIR && rawRgbaOk) {
+            const tmpRawRgba = join(outDir, 'v160_raw_640x360.rgba')
+            writeFileSync(tmpRawRgba, rawF.rgba)
+            try {
+              execSync(
+                `ffmpeg -y -f rawvideo -pixel_format rgba -video_size 640x360 -i "${tmpRawRgba}" -frames:v 1 "${join(SAVE_FRAMES_DIR, 'v160_raw_rgba_preview.png')}" -loglevel error`,
+                { stdio: 'ignore' }
+              )
+            } catch {
+              // optional visual dump
+            }
+          }
+        }
+
+        // LocalBrain deterministic intent slot compiler: grade + zoom + ramp (execute over real MCP) + hallucination rejection
+        const lbGrade = JSON.parse(
+          addon.compileIntentSlots(
+            JSON.stringify({ intent: 'grade', targets: ['all'], exclude: ['coastal'], look: 'Film print', effort: 'high' }),
+            0.0,
+            '',
+            'high'
+          )
+        )
+        const lbTitle = JSON.parse(
+          addon.compileIntentSlots(
+            JSON.stringify({ intent: 'title', text: 'LocalBrain Slot', range: [0.5, 2.5] }),
+            0.0,
+            '',
+            'medium'
+          )
+        )
+        const lbZoom = JSON.parse(
+          addon.compileIntentSlots(JSON.stringify({ intent: 'zoom', targets: ['clip 1'], direction: 'in' }), 0.0, '', 'medium')
+        )
+        const lbRamp = JSON.parse(
+          addon.compileIntentSlots(JSON.stringify({ intent: 'ramp', targets: ['clip 1'] }), 0.0, '', 'medium')
+        )
+        const lbRejectHalluc = JSON.parse(
+          addon.compileIntentSlots(JSON.stringify({ intent: 'zoom', targets: ['NON_EXISTENT_CLIP_999'] }), 0.0, '', 'medium')
+        )
+        const lbRejectUnk = JSON.parse(addon.compileIntentSlots(JSON.stringify({ intent: 'unknown' }), 0.0, '', 'medium'))
+        const lbRejectBadJson = JSON.parse(addon.compileIntentSlots('{invalid json', 0.0, '', 'medium'))
+
+        let lbExecOk =
+          lbGrade.matched === true &&
+          lbGrade.steps?.[0]?.tool === 'set_grade' &&
+          lbTitle.matched === true &&
+          lbTitle.steps?.[0]?.tool === 'add_title' &&
+          lbZoom.matched === true &&
+          lbZoom.steps?.[0]?.tool === 'set_transform' &&
+          typeof lbZoom.steps?.[0]?.arguments?.zoom === 'string' &&
+          lbRamp.matched === true &&
+          lbRamp.steps?.[0]?.tool === 'set_speed_ramp' &&
+          lbRejectHalluc.matched === false &&
+          lbRejectUnk.matched === false &&
+          lbRejectBadJson.matched === false
+
+        if (lbExecOk) {
+          for (const st of [...(lbGrade.steps || []), ...(lbZoom.steps || []), ...(lbRamp.steps || [])]) {
+            const r = await callTool(st.tool, st.arguments || {})
+            if (r.isError) {
+              lbExecOk = false
+              break
+            }
+          }
+        }
+        localBrainOk = lbExecOk
+      }
+      v160MagicDetail = `choreo=(steps:${chPlan.steps?.length || 0},waves:${chWaves},v1:${chV1.length},tr:${chTrans.length},aud:${chAud.length}) rawRgba=${rawRgbaOk} localBrain=${localBrainOk}`
+    }
+
     try {
       addon?.shutdownEngine?.()
     } catch {
       // ignore addon teardown errors
     }
 
+    assertCheck('V160.choreographer_v2_and_local_brain', choreoOk && localBrainOk && rawRgbaOk, v160MagicDetail)
+
+    // 11zb. v1.6.0 MediaFolder.diskPath two-way disk folder sync (add/delete + pruneFolders)
+    const v160WatchDir = join(outDir, 'v160_watch_sync_dir')
+    mkdirSync(v160WatchDir, { recursive: true })
+    const watchShotA = join(v160WatchDir, 'watch_shot_a.jpg')
+    const watchShotB = join(v160WatchDir, 'watch_shot_b.jpg')
+    copyFileSync(sampleCoffeePath, watchShotA)
+
+    await callTool('new_project', { title: 'V160_DiskSync.room', width: 1280, height: 720, fps: 30 })
+    const impWatch = await callTool('import_media', { paths: [v160WatchDir] })
+    const createdWatchFolder = (impWatch.parsed?.created_folders || []).find((f) => f.name === 'v160_watch_sync_dir')
+    const watchRoomPath = join(outDir, 'v160_watch_sync.room')
+    await callTool('save_project', { path: watchRoomPath })
+    const watchRoomDoc = existsSync(watchRoomPath) ? JSON.parse(readFileSync(watchRoomPath, 'utf8')) : null
+    const savedWatchFolder = (watchRoomDoc?.project?.folders || []).find((f) => f.name === 'v160_watch_sync_dir')
+    const hasDiskPath =
+      Boolean(createdWatchFolder?.diskPath) &&
+      String(createdWatchFolder.diskPath).includes('v160_watch_sync_dir') &&
+      Boolean(savedWatchFolder?.diskPath) &&
+      String(savedWatchFolder.diskPath).includes('v160_watch_sync_dir')
+
+    // Wait briefly for thumbnail decoder to release Windows file handle, then mutate & sync before 400ms folderWatcher debounce
+    await sleep(220)
+    const unlinkWithRetry = async (targetPath) => {
+      for (let attempt = 0; attempt < 15; attempt++) {
+        try {
+          rmSync(targetPath, { force: true })
+          return
+        } catch (err) {
+          if (attempt === 14 || (err?.code !== 'EBUSY' && err?.code !== 'EPERM')) throw err
+          await sleep(50)
+        }
+      }
+    }
+
+    // Mutate filesystem: remove shot A, add shot B
+    await unlinkWithRetry(watchShotA)
+    copyFileSync(sampleCoffeePath, watchShotB)
+    const sync1 = await callTool('organize_media', { action: 'sync_folders' })
+    const lmSync1 = (await callTool('list_media', {})).parsed
+    const lmSync1Arr = Array.isArray(lmSync1) ? lmSync1 : lmSync1?.media || []
+    const hasBOnly =
+      lmSync1Arr.some((m) => m.name === 'watch_shot_b.jpg') && !lmSync1Arr.some((m) => m.name === 'watch_shot_a.jpg')
+
+    // Remove remaining shot B -> sync_folders must prune the empty folder
+    await sleep(220)
+    await unlinkWithRetry(watchShotB)
+    const sync2 = await callTool('organize_media', { action: 'sync_folders' })
+    const foldersAfterPrune = Array.isArray(sync2.parsed?.folders) ? sync2.parsed.folders : []
+
     assertCheck(
-      'V150.filmstrip_lut_and_transition_handles',
-      filmstripLutOk && trRenderOk,
-      `${filmstripDetail} transMid=${trMidPng.length}B`
+      'V160.disk_folder_sync_and_prune',
+      !impWatch.isError &&
+        hasDiskPath &&
+        !sync1.isError &&
+        Number(sync1.parsed?.synced_folders ?? 0) >= 1 &&
+        Number(sync1.parsed?.added_assets ?? 0) === 1 &&
+        Number(sync1.parsed?.removed_assets ?? 0) === 1 &&
+        hasBOnly &&
+        !sync2.isError &&
+        Number(sync2.parsed?.removed_assets ?? 0) === 1 &&
+        Number(sync2.parsed?.pruned_folders ?? 0) >= 1 &&
+        foldersAfterPrune.length === 0,
+      `diskPath=${hasDiskPath} sync1(+${sync1.parsed?.added_assets}/-${sync1.parsed?.removed_assets}) pruned=${sync2.parsed?.pruned_folders}`
+    )
+
+    // 11zc. v1.6.0 CLI --make-test-clip --hdr hlg (10-bit HLG ffprobe verify) + isolated Electron --open --seek 1.2 --scrub-test
+    const cliExe =
+      process.platform === 'win32'
+        ? resolve(REPO_ROOT, 'native', 'build', 'cli', 'Release', 'openeditroom-cli.exe')
+        : resolve(REPO_ROOT, 'native', 'build', 'cli', 'openeditroom-cli')
+    const hlgClipPath = join(outDir, 'v160_make_test_clip_hlg.mp4')
+    let makeClipOk = false
+    let makeClipDetail = 'cli-missing'
+    if (existsSync(cliExe)) {
+      const cliOut = execSync(`"${cliExe}" --make-test-clip "${hlgClipPath}" --hdr hlg`, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      const jsonLine = cliOut
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.startsWith('MAKE_TEST_CLIP_JSON='))
+      const cliJson = jsonLine ? JSON.parse(jsonLine.slice('MAKE_TEST_CLIP_JSON='.length)) : null
+      const probeJson = JSON.parse(
+        execSync(
+          `ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt,width,height,color_transfer,color_primaries -of json "${hlgClipPath}"`,
+          { encoding: 'utf8' }
+        )
+      )
+      const vs = probeJson?.streams?.[0] || {}
+      const is10Bit = String(vs.pix_fmt || '').includes('10')
+      const isHlg = String(vs.color_transfer || '').toLowerCase() === 'arib-std-b67'
+      makeClipOk =
+        Boolean(cliJson?.ok) &&
+        cliJson?.hdr_mode === 'hlg' &&
+        existsSync(hlgClipPath) &&
+        statSync(hlgClipPath).size > 20000 &&
+        vs.codec_name === 'hevc' &&
+        vs.width === 1280 &&
+        vs.height === 720 &&
+        is10Bit &&
+        isHlg
+      makeClipDetail = `${vs.codec_name}/${vs.pix_fmt}/${vs.color_transfer}/${vs.width}x${vs.height}`
+      if (SAVE_FRAMES_DIR && makeClipOk) {
+        mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+        try {
+          execSync(
+            `ffmpeg -y -ss 0.5 -i "${hlgClipPath}" -frames:v 1 "${join(SAVE_FRAMES_DIR, 'v160_make_test_clip_hlg.png')}" -loglevel error`,
+            { stdio: 'ignore' }
+          )
+        } catch {
+          // ignore optional frame dump failure
+        }
+      }
+    }
+
+    // Isolated Electron --open <room> --seek 1.2 --scrub-test telemetry & clean exit verification
+    let scrubStartupOk = false
+    let scrubDetail = 'skipped-no-room'
+    if (existsSync(choreoRoomPath)) {
+      const scrubUserDataDir = join(tmpdir(), `openeditroom_scrub_ud_${Date.now()}`)
+      mkdirSync(scrubUserDataDir, { recursive: true })
+      const electronDirect =
+        process.platform === 'win32'
+          ? join(DESKTOP_DIR, 'node_modules', 'electron', 'dist', 'electron.exe')
+          : join(DESKTOP_DIR, 'node_modules', '.bin', 'electron')
+      const useDirect = existsSync(electronDirect)
+      const bin = useDirect
+        ? electronDirect
+        : process.platform === 'win32'
+          ? join(DESKTOP_DIR, 'node_modules', '.bin', 'electron.cmd')
+          : join(DESKTOP_DIR, 'node_modules', '.bin', 'electron')
+
+      const scrubRes = await new Promise((resolveScrub) => {
+        const child = spawn(
+          bin,
+          ['.', `--user-data-dir=${scrubUserDataDir}`, '--open', choreoRoomPath, '--seek', '1.2', '--scrub-test'],
+          {
+            cwd: DESKTOP_DIR,
+            shell: !useDirect && process.platform === 'win32',
+            env: {
+              ...process.env,
+              ...(testCtx.isolatedCacheDir ? { OPENEDITROOM_CACHE_DIR: testCtx.isolatedCacheDir } : {})
+            },
+            stdio: ['ignore', 'pipe', 'pipe']
+          }
+        )
+        let combined = ''
+        let settled = false
+        const finish = (code, timedOut) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          if (timedOut) killSpawnedDesktop(child)
+          resolveScrub({ code, timedOut, output: combined })
+        }
+        const timer = setTimeout(() => finish(-1, true), 25000)
+        child.stdout.on('data', (b) => {
+          combined += b.toString('utf8')
+        })
+        child.stderr.on('data', (b) => {
+          combined += b.toString('utf8')
+        })
+        child.on('exit', (code) => finish(code ?? -1, false))
+        child.on('error', () => finish(-2, false))
+      })
+
+      try {
+        rmSync(scrubUserDataDir, { recursive: true, force: true })
+      } catch {
+        // ignore Chromium lock cleanup
+      }
+
+      const mScrub = scrubRes.output.match(/SCRUB_TEST_RESULT\s+(\{[^\r\n]+\})/)
+      let scrubJson = null
+      try {
+        scrubJson = mScrub ? JSON.parse(mScrub[1]) : null
+      } catch {
+        scrubJson = null
+      }
+      scrubStartupOk =
+        !scrubRes.timedOut &&
+        scrubRes.code === 0 &&
+        Boolean(scrubJson?.ok) &&
+        Number(scrubJson?.framesRendered ?? 0) >= 8 &&
+        (scrubJson?.backend === 'webgl2' || scrubJson?.backend === '2d')
+      scrubDetail = `rc=${scrubRes.code} timeout=${scrubRes.timedOut} backend=${scrubJson?.backend || 'none'} frames=${scrubJson?.framesRendered ?? 0} avgMs=${scrubJson?.avgFrameMs ?? -1}`
+    }
+
+    assertCheck(
+      'V160.cli_make_test_clip_and_startup_scrub',
+      makeClipOk && scrubStartupOk,
+      `hlg=(${makeClipDetail}) scrub=(${scrubDetail})`
     )
 
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)

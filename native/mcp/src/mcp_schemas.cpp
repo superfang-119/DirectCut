@@ -136,7 +136,8 @@ nlohmann::json McpEngine::tool_definitions() {
             {"track", str_prop("V1, V2... for video/image; A1, A2... for audio.")},
             {"source_start", num_prop("Where in the file to start (default 0).")},
             {"duration", num_prop("How long (default: rest of file; 5 for image).")},
-            {"gain_db", num_prop("Optional initial audio gain in dB (-60...24, default 0).")}
+            {"gain_db", num_prop("Optional initial audio gain in dB (-60...24, default 0).")},
+            {"clip_id", str_prop("Optional deterministic UUID for the newly created primary clip (used by DAG choreographers).")}
         },
         {"asset_id"}));
 
@@ -307,7 +308,10 @@ nlohmann::json McpEngine::tool_definitions() {
         {"action"}));
 
     arr.push_back(make_tool("auto_edit", "Auto edit",
-        "Builds a whole cut automatically from library media: best moments, exposure matched, cut to song beats if present."));
+        "Builds a whole cut automatically from library media: best moments, exposure matched, cut to song beats if present.",
+        {
+            {"target_seconds", num_prop("Optional target cut duration in seconds (0 = automatic 12..40s).")}
+        }));
 
     arr.push_back(make_tool("save_project", "Save project",
         "Saves the project to its existing .room path, or saves as a new .room file when `path` is provided.",
@@ -609,11 +613,12 @@ nlohmann::json McpEngine::tool_definitions() {
         {"steps"}));
 
     arr.push_back(make_tool("organize_media", "Organize media folders & hidden items",
-        "Creates, renames, or deletes media folders, moves assets into/out of folders, and hides or unhides media assets in the library.",
+        "Creates, renames, deletes, or disk-syncs media folders, moves assets into/out of folders, and hides or unhides media assets in the library.",
         {
-            {"action", {{"type", "string"}, {"enum", {"create_folder", "rename_folder", "delete_folder", "move_to_folder", "hide", "unhide"}}}},
-            {"folder_id", str_prop("Existing folder id (for rename_folder, delete_folder, move_to_folder).")},
-            {"folder_name", str_prop("Folder name (for create_folder, rename_folder, or target folder lookup; empty/null in move_to_folder moves back to root).")},
+            {"action", {{"type", "string"}, {"enum", {"create_folder", "rename_folder", "delete_folder", "move_to_folder", "hide", "unhide", "sync_folders"}}}},
+            {"folder_id", str_prop("Existing folder id (for rename_folder, delete_folder, move_to_folder, or targeted sync_folders).")},
+            {"folder_name", str_prop("Folder name (for create_folder, rename_folder, target folder lookup, or targeted sync_folders; empty/null in move_to_folder moves back to root).")},
+            {"disk_path", str_prop("Optional local filesystem directory path bound to a folder on create_folder for two-way sync_folders.")},
             {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Asset IDs or names to move, hide, unhide, or place in a new folder."}}}
         },
         {"action"}));
@@ -756,7 +761,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.5.0"}}},
+            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.6.0"}}},
             {"instructions", instructions()}
         });
     }

@@ -597,7 +597,9 @@ void AudioMixerCore::publish_realtime_snapshot_locked() const {
 
     std::lock_guard<std::mutex> rlk(rt_snap_mu_);
     rt_snapshot_ = std::move(snap);
-    rt_prebuffer_.reset();
+    rt_prebuffers_[0].reset();
+    rt_prebuffers_[1].reset();
+    rt_prebuf_write_idx_ = 0;
     rt_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -627,26 +629,53 @@ size_t AudioMixerCore::prebuffer_window(double start_sec, double duration_sec) {
     }
     ring->track_ids = track_ids;
 
-    // Pre-render in 256-frame slices so realtime callbacks can copy audio and reconstruct per-track meters zero-alloc.
+    // Render independent per-track spare slots once, then sum & clamp into the master interleaved buffer (1x CPU total, zero waste).
+    const size_t n_tracks = std::min<size_t>(track_ids.size(), RealtimeMeterBlock::kMaxTracks);
+    ring->spare_track_slots.reserve(n_tracks);
+    for (size_t ti = 0; ti < n_tracks; ++ti) {
+        std::vector<ResolvedRealtimeClip> track_clips;
+        for (const auto& rc : resolved) {
+            if (rc.mc.clip.track_id == track_ids[ti]) track_clips.push_back(rc);
+        }
+        PreparedTrackSpareSlot slot;
+        slot.track_id = track_ids[ti];
+        slot.start_sample = s0;
+        slot.frame_count = nframes;
+        slot.interleaved.assign(nframes * kChannels, 0.0f);
+        if (!track_clips.empty()) {
+            const std::vector<std::string> single_tid = {track_ids[ti]};
+            render_resolved_clips(track_clips, single_tid, s0, slot.interleaved.data(), nframes, nullptr, nullptr);
+        }
+        ring->spare_track_slots.push_back(std::move(slot));
+    }
+
+    // Sum per-track spare buffers into master mix + compute 256-frame per-track meter summary chunks.
     for (size_t c = 0; c < nchunks; ++c) {
         const size_t pos = c * PreparedAudioRing::kMeterChunkFrames;
         const size_t take = std::min(PreparedAudioRing::kMeterChunkFrames, nframes - pos);
-        RealtimeMeterBlock blk{};
-        render_resolved_clips(
-            resolved,
-            track_ids,
-            s0 + static_cast<int64_t>(pos),
-            ring->interleaved.data() + pos * kChannels,
-            take,
-            nullptr,
-            &blk
-        );
         auto& tc = ring->track_chunks[c];
-        const size_t nt = std::min<size_t>(blk.track_count, RealtimeMeterBlock::kMaxTracks);
-        for (size_t s = 0; s < nt; ++s) {
-            tc.peak_l[s] = blk.track_peak_l[s];
-            tc.peak_r[s] = blk.track_peak_r[s];
-            tc.clipped[s] = blk.track_clipped[s];
+        for (size_t s = 0; s < ring->spare_track_slots.size(); ++s) {
+            const float* src = ring->spare_track_slots[s].interleaved.data() + pos * kChannels;
+            float* dst = ring->interleaved.data() + pos * kChannels;
+            float tpl = 0.0f, tpr = 0.0f;
+            bool tclip = false;
+            for (size_t i = 0; i < take; ++i) {
+                const float l = src[i * 2];
+                const float r = src[i * 2 + 1];
+                const float al = std::abs(l), ar = std::abs(r);
+                if (al >= 0.99f || ar >= 0.99f) tclip = true;
+                if (al > tpl) tpl = al;
+                if (ar > tpr) tpr = ar;
+                dst[i * 2] += l;
+                dst[i * 2 + 1] += r;
+            }
+            tc.peak_l[s] = std::min(1.0f, tpl);
+            tc.peak_r[s] = std::min(1.0f, tpr);
+            tc.clipped[s] = tclip;
+        }
+        float* dst = ring->interleaved.data() + pos * kChannels;
+        for (size_t i = 0; i < take * kChannels; ++i) {
+            dst[i] = std::clamp(dst[i], -1.0f, 1.0f);
         }
     }
 
@@ -656,14 +685,39 @@ size_t AudioMixerCore::prebuffer_window(double start_sec, double duration_sec) {
         if (rt_gen_.load(std::memory_order_acquire) != gen_rendered) {
             return 0;
         }
-        rt_prebuffer_ = std::move(ring);
+        rt_prebuffers_[rt_prebuf_write_idx_] = std::move(ring);
+        rt_prebuf_write_idx_ = (rt_prebuf_write_idx_ + 1u) % 2u;
     }
     return nframes;
 }
 
 size_t AudioMixerCore::prebuffered_frames() const {
     std::lock_guard<std::mutex> rlk(rt_snap_mu_);
-    return rt_prebuffer_ ? rt_prebuffer_->frame_count : 0;
+    size_t total = 0;
+    for (const auto& slot : rt_prebuffers_) {
+        if (slot) total += slot->frame_count;
+    }
+    return total;
+}
+
+double AudioMixerCore::prebuffered_end_sec() const {
+    std::lock_guard<std::mutex> rlk(rt_snap_mu_);
+    int64_t best_end = -1;
+    for (const auto& slot : rt_prebuffers_) {
+        if (slot && slot->frame_count > 0) {
+            best_end = std::max(best_end, slot->start_sample + static_cast<int64_t>(slot->frame_count));
+        }
+    }
+    return best_end >= 0 ? (static_cast<double>(best_end) / kSampleRate) : -1.0;
+}
+
+size_t AudioMixerCore::spare_track_slot_count() const {
+    std::lock_guard<std::mutex> rlk(rt_snap_mu_);
+    size_t max_slots = 0;
+    for (const auto& slot : rt_prebuffers_) {
+        if (slot) max_slots = std::max(max_slots, slot->spare_track_slots.size());
+    }
+    return max_slots;
 }
 
 void AudioMixerCore::schedule_background_dsp_locked() {
@@ -1025,15 +1079,23 @@ void AudioMixerCore::render_block_realtime_fast(
 
     std::shared_ptr<const RealtimeSnapshot> snap;
     std::shared_ptr<const PreparedAudioRing> prebuf;
+    std::array<std::shared_ptr<const PreparedAudioRing>, 2> slots_copy{};
     {
         std::unique_lock<std::mutex> rlk(rt_snap_mu_, std::try_to_lock);
         if (!rlk.owns_lock()) return;
         snap = rt_snapshot_;
-        prebuf = rt_prebuffer_;
+        slots_copy = rt_prebuffers_;
+        for (const auto& cand : slots_copy) {
+            if (cand &&
+                start_sample >= cand->start_sample &&
+                start_sample + static_cast<int64_t>(frame_count) <= cand->start_sample + static_cast<int64_t>(cand->frame_count)) {
+                prebuf = cand;
+                break;
+            }
+        }
     }
-    if (prebuf &&
-        start_sample >= prebuf->start_sample &&
-        start_sample + static_cast<int64_t>(frame_count) <= prebuf->start_sample + static_cast<int64_t>(prebuf->frame_count)) {
+    if (prebuf) {
+        rt_prebuffer_hits_.fetch_add(1, std::memory_order_relaxed);
         const size_t rel_frame = static_cast<size_t>(start_sample - prebuf->start_sample);
         const size_t off = rel_frame * kChannels;
         std::memcpy(out_interleaved, prebuf->interleaved.data() + off, frame_count * kChannels * sizeof(float));
@@ -1075,6 +1137,105 @@ void AudioMixerCore::render_block_realtime_fast(
         }
         return;
     }
+
+    // Cross-boundary zero-alloc handoff: sum independent per-track spare slots across adjacent dual slots [slotA | slotB].
+    if (frame_count > 0 && slots_copy[0] && slots_copy[1]) {
+        const auto* first = slots_copy[0].get();
+        const auto* second = slots_copy[1].get();
+        if (second->start_sample < first->start_sample) std::swap(first, second);
+        const int64_t f_end = first->start_sample + static_cast<int64_t>(first->frame_count);
+        const int64_t s_end = second->start_sample + static_cast<int64_t>(second->frame_count);
+        const int64_t req_end = start_sample + static_cast<int64_t>(frame_count);
+        if (start_sample >= first->start_sample && start_sample < f_end &&
+            second->start_sample <= f_end && req_end <= s_end &&
+            (!first->spare_track_slots.empty() || !second->spare_track_slots.empty())) {
+            const size_t n1 = static_cast<size_t>(f_end - start_sample);
+            const size_t n2 = frame_count - n1;
+            const size_t off1 = static_cast<size_t>(start_sample - first->start_sample);
+            const size_t off2 = static_cast<size_t>(f_end - second->start_sample);
+
+            const std::string* merged_ids[RealtimeMeterBlock::kMaxTracks]{};
+            size_t nt = 0;
+            auto find_or_add_track = [&](const std::string& tid) -> size_t {
+                for (size_t k = 0; k < nt; ++k) {
+                    if (*merged_ids[k] == tid) return k;
+                }
+                if (nt < RealtimeMeterBlock::kMaxTracks) {
+                    merged_ids[nt] = &tid;
+                    return nt++;
+                }
+                return RealtimeMeterBlock::kMaxTracks;
+            };
+
+            float tr_pl[RealtimeMeterBlock::kMaxTracks]{};
+            float tr_pr[RealtimeMeterBlock::kMaxTracks]{};
+            bool tr_cl[RealtimeMeterBlock::kMaxTracks]{};
+            for (const auto& sp : first->spare_track_slots) {
+                if (sp.interleaved.size() < (off1 + n1) * kChannels) continue;
+                const size_t slot = find_or_add_track(sp.track_id);
+                const float* src = sp.interleaved.data() + off1 * kChannels;
+                for (size_t i = 0; i < n1; ++i) {
+                    const float l = src[i * 2], r = src[i * 2 + 1];
+                    out_interleaved[i * 2] += l;
+                    out_interleaved[i * 2 + 1] += r;
+                    if (slot < RealtimeMeterBlock::kMaxTracks) {
+                        const float al = std::abs(l), ar = std::abs(r);
+                        if (al > tr_pl[slot]) tr_pl[slot] = al;
+                        if (ar > tr_pr[slot]) tr_pr[slot] = ar;
+                        if (al >= 0.99f || ar >= 0.99f) tr_cl[slot] = true;
+                    }
+                }
+            }
+            for (const auto& sp : second->spare_track_slots) {
+                if (sp.interleaved.size() < (off2 + n2) * kChannels) continue;
+                const size_t slot = find_or_add_track(sp.track_id);
+                const float* src = sp.interleaved.data() + off2 * kChannels;
+                for (size_t i = 0; i < n2; ++i) {
+                    const float l = src[i * 2], r = src[i * 2 + 1];
+                    out_interleaved[(n1 + i) * 2] += l;
+                    out_interleaved[(n1 + i) * 2 + 1] += r;
+                    if (slot < RealtimeMeterBlock::kMaxTracks) {
+                        const float al = std::abs(l), ar = std::abs(r);
+                        if (al > tr_pl[slot]) tr_pl[slot] = al;
+                        if (ar > tr_pr[slot]) tr_pr[slot] = ar;
+                        if (al >= 0.99f || ar >= 0.99f) tr_cl[slot] = true;
+                    }
+                }
+            }
+            float peak_l = 0.0f, peak_r = 0.0f;
+            double sq_l = 0.0, sq_r = 0.0;
+            bool clipped = false;
+            for (size_t i = 0; i < frame_count; ++i) {
+                float l = out_interleaved[i * 2];
+                float r = out_interleaved[i * 2 + 1];
+                if (std::abs(l) >= 0.99f || std::abs(r) >= 0.99f) clipped = true;
+                l = std::clamp(l, -1.0f, 1.0f);
+                r = std::clamp(r, -1.0f, 1.0f);
+                out_interleaved[i * 2] = l;
+                out_interleaved[i * 2 + 1] = r;
+                if (std::abs(l) > peak_l) peak_l = std::abs(l);
+                if (std::abs(r) > peak_r) peak_r = std::abs(r);
+                sq_l += static_cast<double>(l) * l;
+                sq_r += static_cast<double>(r) * r;
+            }
+            if (rt_meter) {
+                rt_meter->peak_l = peak_l;
+                rt_meter->peak_r = peak_r;
+                rt_meter->rms_l = static_cast<float>(std::sqrt(sq_l / frame_count));
+                rt_meter->rms_r = static_cast<float>(std::sqrt(sq_r / frame_count));
+                rt_meter->clipped = clipped;
+                rt_meter->track_count = nt;
+                for (size_t s = 0; s < nt; ++s) {
+                    rt_meter->track_peak_l[s] = std::min(1.0f, tr_pl[s]);
+                    rt_meter->track_peak_r[s] = std::min(1.0f, tr_pr[s]);
+                    rt_meter->track_clipped[s] = tr_cl[s];
+                }
+            }
+            rt_prebuffer_hits_.fetch_add(1, std::memory_order_relaxed);
+            rt_spare_slot_hits_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     if (!snap || snap->clips.empty()) return;
     render_resolved_clips(snap->clips, snap->track_ids, start_sample, out_interleaved, frame_count, nullptr, rt_meter);
 }
@@ -1095,6 +1256,7 @@ void AudioMixerCore::render_block_realtime(
 
     std::shared_ptr<const RealtimeSnapshot> snap;
     std::shared_ptr<const PreparedAudioRing> prebuf;
+    std::array<std::shared_ptr<const PreparedAudioRing>, 2> slots_copy{};
     {
         std::unique_lock<std::mutex> rlk(rt_snap_mu_, std::try_to_lock);
         if (!rlk.owns_lock()) {
@@ -1105,11 +1267,18 @@ void AudioMixerCore::render_block_realtime(
             return;
         }
         snap = rt_snapshot_;
-        prebuf = rt_prebuffer_;
+        slots_copy = rt_prebuffers_;
+        for (const auto& cand : slots_copy) {
+            if (cand &&
+                start_sample >= cand->start_sample &&
+                start_sample + static_cast<int64_t>(frame_count) <= cand->start_sample + static_cast<int64_t>(cand->frame_count)) {
+                prebuf = cand;
+                break;
+            }
+        }
     }
-    if (prebuf &&
-        start_sample >= prebuf->start_sample &&
-        start_sample + static_cast<int64_t>(frame_count) <= prebuf->start_sample + static_cast<int64_t>(prebuf->frame_count)) {
+    if (prebuf) {
+        rt_prebuffer_hits_.fetch_add(1, std::memory_order_relaxed);
         const size_t rel_frame = static_cast<size_t>(start_sample - prebuf->start_sample);
         const size_t off = rel_frame * kChannels;
         std::memcpy(out_interleaved, prebuf->interleaved.data() + off, frame_count * kChannels * sizeof(float));
@@ -1162,6 +1331,117 @@ void AudioMixerCore::render_block_realtime(
             }
         }
         return;
+    }
+
+    // Cross-boundary handoff via independent per-track spare slots across adjacent dual slots [slotA | slotB].
+    if (frame_count > 0 && slots_copy[0] && slots_copy[1]) {
+        const auto* first = slots_copy[0].get();
+        const auto* second = slots_copy[1].get();
+        if (second->start_sample < first->start_sample) std::swap(first, second);
+        const int64_t f_end = first->start_sample + static_cast<int64_t>(first->frame_count);
+        const int64_t s_end = second->start_sample + static_cast<int64_t>(second->frame_count);
+        const int64_t req_end = start_sample + static_cast<int64_t>(frame_count);
+        if (start_sample >= first->start_sample && start_sample < f_end &&
+            second->start_sample <= f_end && req_end <= s_end &&
+            (!first->spare_track_slots.empty() || !second->spare_track_slots.empty())) {
+            const size_t n1 = static_cast<size_t>(f_end - start_sample);
+            const size_t n2 = frame_count - n1;
+            const size_t off1 = static_cast<size_t>(start_sample - first->start_sample);
+            const size_t off2 = static_cast<size_t>(f_end - second->start_sample);
+
+            const std::string* merged_ids[RealtimeMeterBlock::kMaxTracks]{};
+            size_t nt = 0;
+            auto find_or_add_track = [&](const std::string& tid) -> size_t {
+                for (size_t k = 0; k < nt; ++k) {
+                    if (*merged_ids[k] == tid) return k;
+                }
+                if (nt < RealtimeMeterBlock::kMaxTracks) {
+                    merged_ids[nt] = &tid;
+                    return nt++;
+                }
+                return RealtimeMeterBlock::kMaxTracks;
+            };
+
+            float tr_pl[RealtimeMeterBlock::kMaxTracks]{};
+            float tr_pr[RealtimeMeterBlock::kMaxTracks]{};
+            bool tr_cl[RealtimeMeterBlock::kMaxTracks]{};
+            for (const auto& sp : first->spare_track_slots) {
+                if (sp.interleaved.size() < (off1 + n1) * kChannels) continue;
+                const size_t slot = find_or_add_track(sp.track_id);
+                const float* src = sp.interleaved.data() + off1 * kChannels;
+                for (size_t i = 0; i < n1; ++i) {
+                    const float l = src[i * 2], r = src[i * 2 + 1];
+                    out_interleaved[i * 2] += l;
+                    out_interleaved[i * 2 + 1] += r;
+                    if (slot < RealtimeMeterBlock::kMaxTracks) {
+                        const float al = std::abs(l), ar = std::abs(r);
+                        if (al > tr_pl[slot]) tr_pl[slot] = al;
+                        if (ar > tr_pr[slot]) tr_pr[slot] = ar;
+                        if (al >= 0.99f || ar >= 0.99f) tr_cl[slot] = true;
+                    }
+                }
+            }
+            for (const auto& sp : second->spare_track_slots) {
+                if (sp.interleaved.size() < (off2 + n2) * kChannels) continue;
+                const size_t slot = find_or_add_track(sp.track_id);
+                const float* src = sp.interleaved.data() + off2 * kChannels;
+                for (size_t i = 0; i < n2; ++i) {
+                    const float l = src[i * 2], r = src[i * 2 + 1];
+                    out_interleaved[(n1 + i) * 2] += l;
+                    out_interleaved[(n1 + i) * 2 + 1] += r;
+                    if (slot < RealtimeMeterBlock::kMaxTracks) {
+                        const float al = std::abs(l), ar = std::abs(r);
+                        if (al > tr_pl[slot]) tr_pl[slot] = al;
+                        if (ar > tr_pr[slot]) tr_pr[slot] = ar;
+                        if (al >= 0.99f || ar >= 0.99f) tr_cl[slot] = true;
+                    }
+                }
+            }
+            float peak_l = 0.0f, peak_r = 0.0f;
+            double sq_l = 0.0, sq_r = 0.0;
+            bool clipped = false;
+            for (size_t i = 0; i < frame_count; ++i) {
+                float l = out_interleaved[i * 2];
+                float r = out_interleaved[i * 2 + 1];
+                if (std::abs(l) >= 0.99f || std::abs(r) >= 0.99f) clipped = true;
+                l = std::clamp(l, -1.0f, 1.0f);
+                r = std::clamp(r, -1.0f, 1.0f);
+                out_interleaved[i * 2] = l;
+                out_interleaved[i * 2 + 1] = r;
+                if (std::abs(l) > peak_l) peak_l = std::abs(l);
+                if (std::abs(r) > peak_r) peak_r = std::abs(r);
+                sq_l += static_cast<double>(l) * l;
+                sq_r += static_cast<double>(r) * r;
+            }
+            if (meter_out) {
+                auto to_db = [](float p) -> float {
+                    if (p <= 1e-5f) return -96.0f;
+                    return std::max(-96.0f, 20.0f * std::log10(p));
+                };
+                meter_out->peak_l = peak_l;
+                meter_out->peak_r = peak_r;
+                meter_out->rms_l = static_cast<float>(std::sqrt(sq_l / frame_count));
+                meter_out->rms_r = static_cast<float>(std::sqrt(sq_r / frame_count));
+                meter_out->db_l = to_db(peak_l);
+                meter_out->db_r = to_db(peak_r);
+                meter_out->peak_hold_db_l = meter_out->db_l;
+                meter_out->peak_hold_db_r = meter_out->db_r;
+                meter_out->clipped = clipped;
+                meter_out->timeline_sec = static_cast<double>(start_sample + static_cast<int64_t>(frame_count)) / kSampleRate;
+                meter_out->tracks.clear();
+                for (size_t s = 0; s < nt; ++s) {
+                    TrackMeterLevel tl;
+                    tl.peak_l = std::min(1.0f, tr_pl[s]);
+                    tl.peak_r = std::min(1.0f, tr_pr[s]);
+                    tl.peak_db = to_db(std::max(tl.peak_l, tl.peak_r));
+                    tl.clipped = tr_cl[s];
+                    meter_out->tracks[*merged_ids[s]] = tl;
+                }
+            }
+            rt_prebuffer_hits_.fetch_add(1, std::memory_order_relaxed);
+            rt_spare_slot_hits_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
 
     if (!snap || snap->clips.empty()) {

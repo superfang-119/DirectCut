@@ -5,9 +5,11 @@ import {
   applyTimelineTrimClipsToProject,
   buildDynamicCaptionBlocks,
   clampTransformOffsets,
+  clipReversedFrom,
   closeAllGaps,
   collectCarriedClipIds,
   computeTransitionHandleRoom,
+  cropProjectToRange,
   defaultCaptionTrack,
   defaultColorGrade,
   defaultTextStyle,
@@ -18,6 +20,7 @@ import {
   makeRoomForTransitions,
   normalizeCaptionStyle,
   normalizeLoadedProject,
+  normalizeMediaFolderDiskPath,
   normalizeModelRegistryData,
   pullLeftAvoidingObstacles,
   resolveCaptionOutline,
@@ -32,12 +35,27 @@ import {
   splitProjectAt,
   trimClipHeadTo,
   trimClipTailTo,
+  validateLocalBrainSlots,
   type Clip,
   type MediaAsset,
   type Project,
   type SpeedRamp,
   type UndoAmendMeta
 } from '../project.ts'
+import {
+  CAPTION_ROW_H,
+  DEFAULT_ROW_H,
+  RULER_H,
+  computeTrackLayoutRows,
+  hitTestTrackAtY,
+  isYInCaptionRow,
+  isYInRuler,
+  orderedTracksForProject,
+  pixelXToTime,
+  timeToPixelX,
+  totalTimelineContentHeight,
+  tracksTopOffset
+} from '../../utils/timelineLayout.ts'
 
 function approx(actual: number, expected: number, eps = 1e-4, msg?: string): void {
   assert.ok(
@@ -607,5 +625,205 @@ describe('v1.5.0 amendUndoStep & normalizeModelRegistryData', () => {
     assert.equal(norm.installed['whisper-base'].path, 'C:/Models/ggml-base.bin')
     assert.equal(norm.installed['whisper-base'].installedAt, '2026-12-07T11:30:00Z')
     assert.deepEqual(norm.active, { whisper: 'whisper-base' })
+  })
+})
+
+describe('v1.6.0 clipReversedFrom & cropProjectToRange', () => {
+  it('reverses clip flag, mirrors sourceStart & source-second SpeedRamp anchors, swaps fades, and clears linkID', () => {
+    const assetDuration = 10.0
+    const orig = makeVideoClip({
+      id: 'c-orig',
+      trackID: 'v1',
+      start: 2,
+      duration: 4,
+      sourceStart: 1.5,
+      speed: 1,
+      assetID: 'a1',
+      reversed: false,
+      fadeIn: 0.4,
+      fadeOut: 0.9,
+      fadeInCurve: 'easeIn',
+      fadeOutCurve: 'easeOut',
+      linkID: 'lnk-1',
+      ramp: { inFrom: 1.5, inTo: 3.0, outFrom: 6.5, outTo: 9.0, startSpeed: 0.5, endSpeed: 3.0 }
+    })
+    const rev = clipReversedFrom(orig, assetDuration, 'c-rev')
+    assert.equal(rev.id, 'c-rev')
+    assert.equal(rev.reversed, true)
+    assert.equal(rev.reversedFrom, 'c-orig')
+    assert.equal(rev.linkID, undefined)
+    assert.equal(rev.fadeIn, 0.9)
+    assert.equal(rev.fadeOut, 0.4)
+    assert.equal(rev.fadeInCurve, 'easeOut')
+    assert.equal(rev.fadeOutCurve, 'easeIn')
+    assert.ok(rev.ramp)
+    assert.equal(rev.ramp!.startSpeed, 3.0)
+    assert.equal(rev.ramp!.endSpeed, 0.5)
+    // Absolute source-second mirror against assetDuration=10.0
+    approx(rev.ramp!.inFrom, 1.0, 1e-6, 'mirrored inFrom = 10 - 9.0')
+    approx(rev.ramp!.inTo, 3.5, 1e-6, 'mirrored inTo = 10 - 6.5')
+    approx(rev.ramp!.outFrom, 7.0, 1e-6, 'mirrored outFrom = 10 - 3.0')
+    approx(rev.ramp!.outTo, 8.5, 1e-6, 'mirrored outTo = 10 - 1.5')
+    assert.ok(rev.sourceStart >= 0 && rev.sourceStart <= assetDuration)
+    // Reversing a reversed twin toggles reversed back to false and restores ramp anchors
+    const revAgain = clipReversedFrom(rev, assetDuration, 'c-rev2')
+    assert.equal(revAgain.reversed, false)
+    assert.equal(revAgain.reversedFrom, 'c-rev')
+    approx(revAgain.ramp!.inFrom, 1.5, 1e-6)
+    approx(revAgain.ramp!.outTo, 9.0, 1e-6)
+  })
+
+  it('crops project to [start, end], preserving absolute source-second SpeedRamp & ZoomMove keyframes and shifting timeline to 0', () => {
+    const p = makeDefaultProject()
+    const v1 = p.videoTracks[0].id
+    const a1 = p.audioTracks[0].id
+    p.inPoint = 2
+    p.outPoint = 8
+    p.markers = [
+      { id: 'm0', time: 1.0, name: 'Before', tint: 'white' },
+      { id: 'm1', time: 4.5, name: 'Inside', tint: 'yellow' },
+      { id: 'm2', time: 9.0, name: 'After', tint: 'red' }
+    ]
+    p.captions = {
+      ...defaultCaptionTrack(),
+      overrides: [
+        { time: 1.5, text: 'drop' },
+        { time: 5.0, text: 'keep' }
+      ]
+    }
+    p.clips = [
+      makeVideoClip({ id: 'outside-left', trackID: v1, start: 0, duration: 1.5, sourceStart: 0, assetID: 'a1' }),
+      makeVideoClip({
+        id: 'span-main',
+        trackID: v1,
+        start: 1.0,
+        duration: 9.0,
+        sourceStart: 0.5,
+        assetID: 'a1',
+        linkID: 'lnk-main',
+        transform: {
+          scale: 1.25,
+          x: 0,
+          y: 0,
+          zoom: { mode: 'inOut', from: 1.0, p1: 1.0, p2: 3.0, p3: 6.0, p4: 8.5, smooth: true }
+        },
+        ramp: { inFrom: 1.5, inTo: 3.0, outFrom: 6.5, outTo: 9.0, startSpeed: 1, endSpeed: 2 }
+      }),
+      makeVideoClip({
+        id: 'orphan-audio',
+        trackID: a1,
+        kind: 'audio',
+        start: 0.0,
+        duration: 1.2,
+        sourceStart: 0,
+        assetID: 'a1',
+        linkID: 'lnk-main'
+      })
+    ]
+
+    const cropped = cropProjectToRange(p, 2.0, 8.0)
+    assert.deepEqual(cropped.croppedTo, [2.0, 8.0])
+    assert.equal(cropped.inPoint, undefined)
+    assert.equal(cropped.outPoint, undefined)
+    assert.equal(cropped.clips.length, 1)
+
+    const c = cropped.clips[0]
+    assert.equal(c.id, 'span-main')
+    assert.ok(Math.abs(c.start - 0) < 1e-6)
+    assert.ok(Math.abs(c.duration - 6.0) < 1e-6)
+    assert.equal(c.linkID, undefined, 'orphaned linkID whose partner was cropped out must be cleared')
+    assert.ok(c.sourceStart > 0.5, 'head trim must advance sourceStart')
+    assert.ok(c.transform?.zoom, 'ZoomMove must survive range crop')
+    assert.ok(c.transform!.zoom!.p4 <= c.duration + 1e-6, 'ZoomMove keyframes must stay clamped within cropped duration')
+    // Absolute source-second SpeedRamp anchors must remain untouched (never squashed to [0,1])
+    assert.deepEqual(c.ramp, { inFrom: 1.5, inTo: 3.0, outFrom: 6.5, outTo: 9.0, startSpeed: 1, endSpeed: 2 })
+
+    assert.equal(cropped.markers?.length, 1)
+    assert.equal(cropped.markers![0].id, 'm1')
+    assert.ok(Math.abs(cropped.markers![0].time - 2.5) < 1e-6)
+    assert.equal(cropped.captions?.overrides?.length, 1)
+    assert.ok(Math.abs(cropped.captions!.overrides![0].time - 3.0) < 1e-6)
+  })
+})
+
+describe('v1.6.0 TimelineLayout geometry & hit-testing', () => {
+  it('orders tracks Vn..V1 -> A1..An, converts coordinates, and hit-tests ruler/caption/track rows accurately', () => {
+    const p = makeDefaultProject()
+    const ordered = orderedTracksForProject(p)
+    assert.equal(ordered.length, p.videoTracks.length + p.audioTracks.length)
+    assert.equal(ordered[0].id, p.videoTracks[p.videoTracks.length - 1].id)
+    assert.equal(ordered[ordered.length - 1].id, p.audioTracks[p.audioTracks.length - 1].id)
+
+    assert.equal(tracksTopOffset(false), RULER_H)
+    assert.equal(tracksTopOffset(true), RULER_H + CAPTION_ROW_H)
+    assert.equal(timeToPixelX(5, 100, 120), 380)
+    assert.ok(Math.abs(pixelXToTime(380, 100, 120) - 5) < 1e-9)
+    assert.equal(pixelXToTime(-999, 100, 0), 0)
+
+    const rows = computeTrackLayoutRows(ordered, true, DEFAULT_ROW_H)
+    assert.equal(rows.length, ordered.length)
+    assert.equal(rows[0].top, RULER_H + CAPTION_ROW_H)
+
+    assert.equal(isYInRuler(10, 0), true)
+    assert.equal(isYInRuler(150, 140), true)
+    assert.equal(isYInCaptionRow(RULER_H + 5, true), true)
+    assert.equal(isYInCaptionRow(RULER_H + 5, false), false)
+
+    assert.equal(hitTestTrackAtY(RULER_H + 5, ordered, true, DEFAULT_ROW_H), null)
+    const hit0 = hitTestTrackAtY(RULER_H + CAPTION_ROW_H + 10, ordered, true, DEFAULT_ROW_H)
+    assert.equal(hit0?.rowIndex, 0)
+    assert.equal(hit0?.track.id, ordered[0].id)
+    const hit1 = hitTestTrackAtY(RULER_H + CAPTION_ROW_H + DEFAULT_ROW_H + 10, ordered, true, DEFAULT_ROW_H)
+    assert.equal(hit1?.rowIndex, 1)
+    assert.equal(hit1?.track.id, ordered[1].id)
+    assert.equal(hitTestTrackAtY(9999, ordered, true, DEFAULT_ROW_H), null)
+    assert.ok(totalTimelineContentHeight(ordered.length, true, DEFAULT_ROW_H) > rows[rows.length - 1].bottom)
+  })
+})
+
+describe('v1.6.0 LocalBrain slot validation & MediaFolder.diskPath normalization', () => {
+  it('validates structured LocalBrain intent slots and rejects invalid intent/range/effort', () => {
+    const valid = validateLocalBrainSlots({
+      intent: 'choreograph',
+      targets: ['hero', 'sunset'],
+      exclude: ['blurry'],
+      range: [1.5, 18.0],
+      look: 'Kodak 2383',
+      target_duration: 15,
+      direction: 'best_first',
+      effort: 'high'
+    })
+    assert.equal(valid.ok, true)
+    if (valid.ok) {
+      assert.equal(valid.slots.intent, 'choreograph')
+      assert.deepEqual(valid.slots.range, [1.5, 18.0])
+      assert.equal(valid.slots.effort, 'high')
+    }
+
+    const badIntent = validateLocalBrainSlots({ intent: 'delete_everything' })
+    assert.equal(badIntent.ok, false)
+    const badRange = validateLocalBrainSlots({ intent: 'grade', range: [10, 5] })
+    assert.equal(badRange.ok, false)
+    const badEffort = validateLocalBrainSlots({ intent: 'beat_sync', effort: 'turbo' })
+    assert.equal(badEffort.ok, false)
+  })
+
+  it('normalizes Windows/POSIX diskPath and upgrades legacy disk_path in normalizeLoadedProject', () => {
+    assert.equal(normalizeMediaFolderDiskPath('E:\\Footage\\Day1\\\\'), 'E:/Footage/Day1')
+    assert.equal(normalizeMediaFolderDiskPath('  /Volumes/SSD/CamA/  '), '/Volumes/SSD/CamA')
+    assert.equal(normalizeMediaFolderDiskPath('C:\\'), 'C:/')
+    assert.equal(normalizeMediaFolderDiskPath('   '), undefined)
+
+    const raw = makeDefaultProject()
+    raw.folders = [
+      {
+        id: 'f1',
+        name: 'CamA',
+        assetIDs: ['a1'],
+        ...({ disk_path: 'E:\\Shoot\\CamA\\' } as unknown as Record<string, unknown>)
+      }
+    ]
+    const norm = normalizeLoadedProject(raw)
+    assert.equal(norm.folders?.[0]?.diskPath, 'E:/Shoot/CamA')
   })
 })

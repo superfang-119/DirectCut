@@ -632,6 +632,7 @@ struct MediaFolder {
     std::string id;
     std::string name;
     std::vector<std::string> asset_ids;
+    std::optional<std::string> disk_path; // Optional bound filesystem directory for two-way sync (`diskPath`)
     nlohmann::json extra_fields = nlohmann::json::object();
 
     bool operator==(const MediaFolder&) const = default;
@@ -719,6 +720,25 @@ struct Clip {
         duration = t - start;
         if (transform.has_value()) transform->fit(duration);
         clamp_fades();
+    }
+
+    /// Returns a reversed copy of this clip matching Editroom `Clip.reversedFrom` & `reverse_clip` semantics:
+    /// flips `reversed`, mirrors `source_start` and `SpeedRamp` against `asset_duration`, and swaps fade-in/out.
+    Clip reversed_from(double asset_duration) const {
+        Clip out = *this;
+        const bool next_rev = !is_reversed();
+        if (next_rev) out.reversed = true;
+        else out.reversed.reset();
+        if (plays_source() && asset_duration > 0.0) {
+            out.source_start = std::clamp(asset_duration - (source_start + source_length()), 0.0, asset_duration);
+            if (out.ramp.has_value()) {
+                out.ramp = out.ramp->mirrored(asset_duration);
+            }
+        }
+        std::swap(out.fade_in, out.fade_out);
+        std::swap(out.fade_in_curve, out.fade_out_curve);
+        out.clamp_fades();
+        return out;
     }
 
     bool operator==(const Clip&) const = default;
@@ -996,6 +1016,96 @@ struct Project {
             max_end = std::max(max_end, c.end());
         }
         return max_end;
+    }
+
+    /// Removes missing asset references from folders and deletes empty folders (matching Editroom `pruneFolders`).
+    size_t prune_folders() {
+        if (!folders.has_value()) return 0;
+        std::set<std::string> valid_assets;
+        for (const auto& a : assets) valid_assets.insert(a.id);
+        const size_t before = folders->size();
+        for (auto& f : *folders) {
+            f.asset_ids.erase(std::remove_if(f.asset_ids.begin(), f.asset_ids.end(), [&](const std::string& aid) {
+                return valid_assets.count(aid) == 0;
+            }), f.asset_ids.end());
+        }
+        folders->erase(std::remove_if(folders->begin(), folders->end(), [](const MediaFolder& f) {
+            return f.asset_ids.empty();
+        }), folders->end());
+        const size_t pruned = before - folders->size();
+        if (folders->empty()) folders.reset();
+        return pruned;
+    }
+
+    /// Returns a new Project cropped to timeline window `[range_start, range_end]`, shifted to start at 0.0.
+    /// Accurately trims overlapping clips (preserving SpeedRamp, ZoomMove/AxisMove curves & fades), markers, and captions.
+    Project cropped_to(double range_start, double range_end) const {
+        const double s0 = std::max(0.0, range_start);
+        const double s1 = std::max(s0, range_end);
+        const double min_dur = 1.0 / std::max(1.0, fps);
+
+        Project out = *this;
+        out.clips.clear();
+        out.in_point.reset();
+        out.out_point.reset();
+
+        if (s1 > s0 + 1e-6) {
+            for (const auto& orig : clips) {
+                if (orig.end() <= s0 + 1e-6 || orig.start >= s1 - 1e-6) continue;
+                Clip c = orig;
+                const double ov_s = std::max(c.start, s0);
+                const double ov_e = std::min(c.end(), s1);
+                if (ov_e - ov_s < min_dur * 0.5) continue;
+                if (ov_s > c.start + 1e-6) {
+                    c.trim_head_to(ov_s);
+                    c.transition_in.reset();
+                }
+                if (ov_e < c.end() - 1e-6) {
+                    c.trim_tail_to(ov_e);
+                }
+                c.start = std::max(0.0, c.start - s0);
+                if (c.duration >= min_dur * 0.5) {
+                    out.clips.push_back(std::move(c));
+                }
+            }
+        }
+
+        // Clear orphaned single-member link_id when a clip's linked partner was cropped out of range (matches TS cropProjectToRange).
+        {
+            std::map<std::string, int> link_counts;
+            for (const auto& c : out.clips) {
+                if (c.link_id.has_value()) link_counts[*c.link_id] += 1;
+            }
+            for (auto& c : out.clips) {
+                if (c.link_id.has_value() && link_counts[*c.link_id] <= 1) {
+                    c.link_id.reset();
+                }
+            }
+        }
+
+        if (out.markers.has_value()) {
+            std::vector<Marker> kept_m;
+            for (auto m : *out.markers) {
+                if (m.time >= s0 - 1e-6 && m.time <= s1 + 1e-6) {
+                    m.time = std::max(0.0, m.time - s0);
+                    kept_m.push_back(std::move(m));
+                }
+            }
+            if (kept_m.empty()) out.markers.reset();
+            else out.markers = std::move(kept_m);
+        }
+
+        if (out.captions.has_value()) {
+            std::vector<CaptionOverride> kept_ov;
+            for (auto ov : out.captions->overrides) {
+                if (ov.time >= s0 - 1e-6 && ov.time <= s1 + 1e-6) {
+                    ov.time = std::max(0.0, ov.time - s0);
+                    kept_ov.push_back(std::move(ov));
+                }
+            }
+            out.captions->overrides = std::move(kept_ov);
+        }
+        return out;
     }
 
     void sanitize();

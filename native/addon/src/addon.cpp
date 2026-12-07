@@ -38,6 +38,7 @@ struct EngineState {
     std::mutex mu;
     openeditroom::WgpuCompositor gpu;
     openeditroom::DecoderPool decoders{8};
+    openeditroom::DualPreloadDecoder preloader;
     openeditroom::AudioEngine audio;
     openeditroom::McpEngine mcp;
     openeditroom::Project project = openeditroom::Project::make_default();
@@ -404,12 +405,19 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "openeditroom_core");
-    obj.Set("version", "1.5.0");
+    obj.Set("version", "1.6.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
     obj.Set("audioEngine", "miniaudio (WASAPI 48kHz)");
     obj.Set("mcpTools", static_cast<uint32_t>(openeditroom::McpEngine::tool_definitions().size()));
+    const auto ort = openeditroom::get_onnx_runtime_status();
+    Napi::Object ort_j = Napi::Object::New(env);
+    ort_j.Set("available", ort.available);
+    ort_j.Set("path", ort.path);
+    ort_j.Set("apiVersion", ort.api_version);
+    ort_j.Set("version", ort.version_string);
+    obj.Set("onnxRuntime", ort_j);
     return obj;
 }
 
@@ -438,6 +446,7 @@ Napi::Value ShutdownEngine(const Napi::CallbackInfo& info) {
     auto& st = state();
     st.cancel_all_exports();
     st.stop_audio_loader();
+    st.preloader.shutdown();
     if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
         openeditroom::PlaybackGate::shared().end_playback();
     }
@@ -537,6 +546,7 @@ Napi::Value SetProjectJson(const Napi::CallbackInfo& info) {
         auto& st = state();
         std::lock_guard<std::mutex> lk(st.mu);
         st.project = std::move(doc.project);
+        st.preloader.clear();
         st.audio.mixer().set_project(st.project);
         st.mcp.load_project(st.project, title, file_path);
         enqueue_timeline_audio_assets_locked(st);
@@ -586,7 +596,9 @@ public:
             std::lock_guard<std::mutex> lk(st.mu);
             proj_copy = st.project;
         }
-        rgba_ = openeditroom::render_project_frame(proj_copy, time_sec_, width_, height_, st.decoders, st.gpu);
+        rgba_ = openeditroom::render_project_frame_with_preload(
+            proj_copy, time_sec_, width_, height_, st.decoders, st.gpu, &st.preloader, &preload_hit_
+        );
     }
 
     void OnOK() override {
@@ -596,6 +608,7 @@ public:
             obj.Set("width", (width_ / 2) * 2);
             obj.Set("height", (height_ / 2) * 2);
             obj.Set("rgba", make_owned_buffer(env, std::move(rgba_)));
+            obj.Set("preloadHit", preload_hit_);
             deferred_.Resolve(obj);
         } catch (const std::exception& ex) {
             deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
@@ -611,6 +624,7 @@ private:
     double time_sec_;
     uint32_t width_;
     uint32_t height_;
+    bool preload_hit_ = false;
     std::vector<uint8_t> rgba_;
 };
 
@@ -624,6 +638,11 @@ Napi::Value RenderFrameAsync(const Napi::CallbackInfo& info) {
     auto promise = worker->Promise();
     worker->Queue();
     return promise;
+}
+
+/// Zero-re-encode raw tightly packed RGBA8 preview path for WebGL2 `texSubImage2D(GL_RGBA, ...)` upload (v1.6.0).
+Napi::Value RenderFrameRawRgbaAsync(const Napi::CallbackInfo& info) {
+    return RenderFrameAsync(info);
 }
 
 class RenderAssetFrameWorker : public Napi::AsyncWorker {
@@ -861,13 +880,26 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
             openeditroom::PlaybackGate::shared().begin_playback();
         }
         st.audio.play();
+        openeditroom::Project proj_copy;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            proj_copy = st.project;
+        }
+        st.preloader.schedule_next_cut(proj_copy, st.audio.timeline_time(), 1280);
     } else if (cmd == "pause") {
         st.audio.pause();
         if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
             openeditroom::PlaybackGate::shared().end_playback();
         }
     } else if (cmd == "seek" && info.Length() >= 2) {
-        st.audio.seek(info[1].As<Napi::Number>().DoubleValue());
+        const double t_seek = info[1].As<Napi::Number>().DoubleValue();
+        st.audio.seek(t_seek);
+        openeditroom::Project proj_copy;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            proj_copy = st.project;
+        }
+        st.preloader.schedule_next_cut(proj_copy, t_seek, 1280);
     } else if (cmd == "scrub" && info.Length() >= 2) {
         st.audio.scrub_slice(info[1].As<Napi::Number>().DoubleValue());
     } else if (cmd == "loop" && info.Length() >= 4) {
@@ -1732,6 +1764,62 @@ Napi::Value PlanMagicFastPathNative(const Napi::CallbackInfo& info) {
     return Napi::String::New(env, out.dump());
 }
 
+Napi::Value CompileIntentSlotsNative(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        return Napi::String::New(env, R"({"matched":false,"route":"local_brain_invalid_args","steps":[],"dag":{"tasks":[]}})");
+    }
+    const std::string slots_json = info[0].As<Napi::String>().Utf8Value();
+    openeditroom::MagicContext ctx;
+    if (info.Length() >= 2 && info[1].IsNumber()) ctx.playhead = info[1].As<Napi::Number>().DoubleValue();
+    if (info.Length() >= 3 && info[2].IsString()) ctx.selected_clip_id = info[2].As<Napi::String>().Utf8Value();
+    if (info.Length() >= 4 && info[3].IsString()) ctx.effort = info[3].As<Napi::String>().Utf8Value();
+
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto plan = openeditroom::compile_structured_intent_slots(st.project, slots_json, ctx);
+
+    nlohmann::json steps = nlohmann::json::array();
+    for (const auto& s : plan.steps) {
+        steps.push_back({
+            {"tool", s.tool},
+            {"arguments", s.arguments},
+            {"swarmZone", s.swarm_zone},
+            {"swarmLabel", s.swarm_label}
+        });
+    }
+    nlohmann::json out = {
+        {"matched", plan.matched},
+        {"route", plan.route},
+        {"summary", plan.summary},
+        {"effort", plan.effort},
+        {"mutatesProject", plan.mutates_project},
+        {"steps", steps},
+        {"dag", openeditroom::magic_dag_to_json(plan.dag_tasks)}
+    };
+    return Napi::String::New(env, out.dump());
+}
+
+Napi::Object ort_status_to_js(Napi::Env env, const openeditroom::OnnxRuntimeStatus& s) {
+    Napi::Object obj = Napi::Object::New(env);
+    obj.Set("available", s.available);
+    obj.Set("path", s.path);
+    obj.Set("apiVersion", s.api_version);
+    obj.Set("version", s.version_string);
+    return obj;
+}
+
+Napi::Value GetOnnxRuntimeStatusNative(const Napi::CallbackInfo& info) {
+    return ort_status_to_js(info.Env(), openeditroom::get_onnx_runtime_status());
+}
+
+Napi::Value SetOnnxRuntimeDllNative(const Napi::CallbackInfo& info) {
+    if (info.Length() >= 1 && info[0].IsString()) {
+        openeditroom::set_onnx_runtime_dll_override(info[0].As<Napi::String>().Utf8Value());
+    }
+    return ort_status_to_js(info.Env(), openeditroom::get_onnx_runtime_status());
+}
+
 Napi::Value OpenDraftNative(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     auto& st = state();
@@ -2361,11 +2449,12 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("extractWaveformAsync", Napi::Function::New(env, ExtractWaveformAsync));
     exports.Set("analyzeMediaAsync", Napi::Function::New(env, AnalyzeMediaAsyncNative));
 
-    // Also stop background audio loader & WASAPI audio threads cleanly before Node tears down the environment.
+    // Also stop background audio loader, cut preloader & WASAPI audio threads cleanly before Node tears down the environment.
     env.AddCleanupHook([]() {
         auto& st = state();
         st.cancel_all_exports();
         st.stop_audio_loader();
+        st.preloader.shutdown();
         if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
             openeditroom::PlaybackGate::shared().end_playback();
         }
@@ -2375,6 +2464,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("setProjectJson", Napi::Function::New(env, SetProjectJson));
     exports.Set("renderFrame", Napi::Function::New(env, RenderFrame));
     exports.Set("renderFrameAsync", Napi::Function::New(env, RenderFrameAsync));
+    exports.Set("renderFrameRawRgbaAsync", Napi::Function::New(env, RenderFrameRawRgbaAsync));
     exports.Set("renderAssetFrameAsync", Napi::Function::New(env, RenderAssetFrameAsync));
     exports.Set("extractFilmstripAsync", Napi::Function::New(env, ExtractFilmstripAsync));
     exports.Set("warmAssetCacheAsync", Napi::Function::New(env, WarmAssetCacheAsync));
@@ -2399,6 +2489,10 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("autoEditAsync", Napi::Function::New(env, AutoEditAsyncNative));
     exports.Set("searchMedia", Napi::Function::New(env, SearchMediaNative));
     exports.Set("planMagicFastPath", Napi::Function::New(env, PlanMagicFastPathNative));
+    exports.Set("compileIntentSlots", Napi::Function::New(env, CompileIntentSlotsNative));
+    exports.Set("getOnnxRuntimeStatus", Napi::Function::New(env, GetOnnxRuntimeStatusNative));
+    exports.Set("setOnnxRuntimePath", Napi::Function::New(env, SetOnnxRuntimeDllNative));
+    exports.Set("setOnnxRuntimeDll", Napi::Function::New(env, SetOnnxRuntimeDllNative));
     exports.Set("openDraft", Napi::Function::New(env, OpenDraftNative));
     exports.Set("computeDraftDiff", Napi::Function::New(env, ComputeDraftDiffNative));
     exports.Set("commitDraft", Napi::Function::New(env, CommitDraftNative));

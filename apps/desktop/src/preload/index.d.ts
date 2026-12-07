@@ -31,6 +31,7 @@ export interface RenderedFrame {
   width: number
   height: number
   rgba: Uint8Array
+  preloadHit?: boolean
 }
 
 export interface AudioTrackMeter {
@@ -539,14 +540,48 @@ export interface ModelListItem {
   downloading?: ModelDownloadProgress
 }
 
+export interface OnnxRuntimeStatus {
+  available: boolean
+  path: string
+  apiVersion: number
+}
+
 export interface ModelManagerSnapshot {
   modelsDir: string
   registryPath: string
   mirror: ModelMirrorMode
   customBaseUrl?: string
+  customOnnxRuntimePath?: string
+  onnxRuntime?: OnnxRuntimeStatus
   totalBytes: number
   active: Partial<Record<ModelKind, string>>
   items: ModelListItem[]
+}
+
+export interface WatchedFolderDescriptor {
+  id: string
+  name: string
+  diskPath: string
+}
+
+export interface DiskFolderScanResult {
+  folderId: string
+  name: string
+  diskPath: string
+  exists: boolean
+  files: string[]
+}
+
+export interface DiskFolderChangedEvent extends DiskFolderScanResult {
+  timestamp: number
+}
+
+export interface StartupActionPayload {
+  roomFiles: string[]
+  pendingRoomPaths?: string[]
+  mediaFiles: string[]
+  seekSec: number | null
+  scrubTest: boolean
 }
 
 export interface AppPrefs {
@@ -781,6 +816,17 @@ export interface OpenEditroomBridge {
   onMagicStage: (cb: (ev: MagicStageEvent) => void) => () => void
   onExportQueueUpdated?: (cb: (jobs: ExportQueueJob[]) => void) => () => void
   onOpenExternalFile?: (cb: (filePath: string) => void) => () => void
+  consumeStartupActions?: () => Promise<StartupActionPayload>
+  reportScrubTest?: (report: {
+    ok: boolean
+    backend: string
+    framesRendered: number
+    avgFrameMs: number
+    preloadHits: number
+    durationSec: number
+    error?: string
+  }) => Promise<boolean>
+  onStartupAction?: (cb: (payload: StartupActionPayload) => void) => () => void
   onRequestSaveAllBeforeQuit?: (cb: () => void) => () => void
   onWindowFullscreenChanged?: (cb: (isFullscreen: boolean) => void) => () => void
   onMenuAction?: (cb: (ev: { action: string; payload?: unknown }) => void) => () => void
@@ -816,11 +862,22 @@ export interface OpenEditroomBridge {
   deleteModel?: (id: string) => Promise<{ ok: boolean; error?: string; snapshot: ModelManagerSnapshot }>
   setModelMirror?: (mirror: ModelMirrorMode) => Promise<ModelManagerSnapshot>
   openModelsFolder?: () => Promise<boolean>
+  setOnnxRuntimePath?: (dllPath: string) => Promise<{ ok: boolean; error?: string; snapshot: ModelManagerSnapshot }>
+  pickOnnxRuntimePath?: () => Promise<{ ok: boolean; canceled?: boolean; error?: string; snapshot: ModelManagerSnapshot }>
   importLocalModel?: (
     id: string,
     explicitPath?: string
   ) => Promise<{ ok: boolean; canceled?: boolean; error?: string; snapshot: ModelManagerSnapshot }>
   onModelProgress?: (cb: (ev: ModelDownloadProgress) => void) => () => void
+
+  watchFolders?: (entries: WatchedFolderDescriptor[]) => Promise<{ watched: number; activeIds: string[] }>
+  unwatchFolders?: (folderId?: string) => Promise<boolean>
+  syncDiskFolders?: (entries: WatchedFolderDescriptor[]) => Promise<DiskFolderScanResult[]>
+  pickWatchFolder?: () => Promise<
+    | { canceled: true }
+    | { canceled: false; diskPath: string; name: string; files: string[] }
+  >
+  onDiskFolderChanged?: (cb: (ev: DiskFolderChangedEvent) => void) => () => void
 
   listCaseLibrary: () => Promise<CaseLibraryItem[]>
   loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated') => Promise<LoadCaseResult>

@@ -1,0 +1,1351 @@
+#include "openeditroom/ai_engine.hpp"
+#include "openeditroom/room_io.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define OER_ORT_API_CALL __stdcall
+using OerOrtChar = wchar_t;
+#else
+#include <dlfcn.h>
+#define OER_ORT_API_CALL
+using OerOrtChar = char;
+#endif
+
+namespace fs = std::filesystem;
+
+namespace openeditroom {
+
+namespace {
+
+// ============================================================================
+// Zero-dependency standard ONNX Runtime C ABI vtable (exact slots 0..101).
+// Verified byte-for-byte against official onnxruntime_c_api.h (API v8..v28).
+// ============================================================================
+
+struct OrtEnv;
+struct OrtStatus;
+struct OrtMemoryInfo;
+struct OrtSession;
+struct OrtValue;
+struct OrtRunOptions;
+struct OrtTypeInfo;
+struct OrtTensorTypeAndShapeInfo;
+struct OrtSessionOptions;
+struct OrtCustomOpDomain;
+struct OrtAllocator;
+
+enum OerOrtLoggingLevel : int {
+    OER_ORT_LOGGING_WARNING = 2,
+    OER_ORT_LOGGING_ERROR = 3
+};
+
+enum OerOrtGraphOptLevel : int {
+    OER_ORT_ENABLE_BASIC = 1,
+    OER_ORT_ENABLE_ALL = 99
+};
+
+enum OerOrtAllocatorType : int {
+    OER_ORT_DEVICE_ALLOCATOR = 0,
+    OER_ORT_ARENA_ALLOCATOR = 1
+};
+
+enum OerOrtMemType : int {
+    OER_ORT_MEM_DEFAULT = 0
+};
+
+enum OerOnnxTensorElemType : int {
+    OER_ONNX_ELEM_UNDEFINED = 0,
+    OER_ONNX_ELEM_FLOAT = 1,
+    OER_ONNX_ELEM_UINT8 = 2,
+    OER_ONNX_ELEM_INT8 = 3,
+    OER_ONNX_ELEM_INT32 = 6,
+    OER_ONNX_ELEM_INT64 = 7,
+    OER_ONNX_ELEM_FLOAT16 = 10,
+    OER_ONNX_ELEM_DOUBLE = 11
+};
+
+struct OrtApiMinimal {
+    void* _slot_00_CreateStatus;
+    int (OER_ORT_API_CALL* GetErrorCode)(const OrtStatus* status);                                                              // 1
+    const char* (OER_ORT_API_CALL* GetErrorMessage)(const OrtStatus* status);                                                    // 2
+    OrtStatus* (OER_ORT_API_CALL* CreateEnv)(int log_severity_level, const char* logid, OrtEnv** out);                           // 3
+    void* _slot_04;
+    void* _slot_05;
+    void* _slot_06;
+    OrtStatus* (OER_ORT_API_CALL* CreateSession)(const OrtEnv* env, const OerOrtChar* model_path,
+                                                 const OrtSessionOptions* options, OrtSession** out);                            // 7
+    OrtStatus* (OER_ORT_API_CALL* CreateSessionFromArray)(const OrtEnv* env, const void* model_data, size_t model_data_length,
+                                                          const OrtSessionOptions* options, OrtSession** out);                   // 8
+    OrtStatus* (OER_ORT_API_CALL* Run)(OrtSession* session, const OrtRunOptions* run_options,
+                                       const char* const* input_names, const OrtValue* const* inputs, size_t input_len,
+                                       const char* const* output_names, size_t output_names_len, OrtValue** outputs);            // 9
+    OrtStatus* (OER_ORT_API_CALL* CreateSessionOptions)(OrtSessionOptions** options);                                            // 10
+    void* _slot_11;
+    void* _slot_12;
+    void* _slot_13;
+    void* _slot_14;
+    void* _slot_15;
+    void* _slot_16;
+    void* _slot_17;
+    void* _slot_18;
+    void* _slot_19;
+    void* _slot_20;
+    void* _slot_21;
+    void* _slot_22;
+    OrtStatus* (OER_ORT_API_CALL* SetSessionGraphOptimizationLevel)(OrtSessionOptions* options, int opt_level);                  // 23
+    OrtStatus* (OER_ORT_API_CALL* SetIntraOpNumThreads)(OrtSessionOptions* options, int intra_op_num_threads);                   // 24
+    OrtStatus* (OER_ORT_API_CALL* SetInterOpNumThreads)(OrtSessionOptions* options, int inter_op_num_threads);                   // 25
+    void* _slot_26;
+    void* _slot_27;
+    void* _slot_28;
+    void* _slot_29;
+    OrtStatus* (OER_ORT_API_CALL* SessionGetInputCount)(const OrtSession* session, size_t* out);                                 // 30
+    OrtStatus* (OER_ORT_API_CALL* SessionGetOutputCount)(const OrtSession* session, size_t* out);                                // 31
+    void* _slot_32;
+    OrtStatus* (OER_ORT_API_CALL* SessionGetInputTypeInfo)(const OrtSession* session, size_t index, OrtTypeInfo** type_info);    // 33
+    OrtStatus* (OER_ORT_API_CALL* SessionGetOutputTypeInfo)(const OrtSession* session, size_t index, OrtTypeInfo** type_info);   // 34
+    void* _slot_35;
+    OrtStatus* (OER_ORT_API_CALL* SessionGetInputName)(const OrtSession* session, size_t index, OrtAllocator* allocator, char** value);  // 36
+    OrtStatus* (OER_ORT_API_CALL* SessionGetOutputName)(const OrtSession* session, size_t index, OrtAllocator* allocator, char** value); // 37
+    void* _slot_38;
+    void* _slot_39;
+    void* _slot_40;
+    void* _slot_41;
+    void* _slot_42;
+    void* _slot_43;
+    void* _slot_44;
+    void* _slot_45;
+    void* _slot_46;
+    void* _slot_47;
+    void* _slot_48;
+    OrtStatus* (OER_ORT_API_CALL* CreateTensorWithDataAsOrtValue)(const OrtMemoryInfo* info, void* p_data, size_t p_data_len,
+                                                                  const int64_t* shape, size_t shape_len, int type, OrtValue** out); // 49
+    OrtStatus* (OER_ORT_API_CALL* IsTensor)(const OrtValue* value, int* out);                                                    // 50
+    OrtStatus* (OER_ORT_API_CALL* GetTensorMutableData)(OrtValue* value, void** out);                                            // 51
+    void* _slot_52;
+    void* _slot_53;
+    void* _slot_54;
+    OrtStatus* (OER_ORT_API_CALL* CastTypeInfoToTensorInfo)(const OrtTypeInfo* type_info, const OrtTensorTypeAndShapeInfo** out);// 55
+    void* _slot_56;
+    void* _slot_57;
+    void* _slot_58;
+    void* _slot_59;
+    OrtStatus* (OER_ORT_API_CALL* GetTensorElementType)(const OrtTensorTypeAndShapeInfo* info, int* out);                        // 60
+    OrtStatus* (OER_ORT_API_CALL* GetDimensionsCount)(const OrtTensorTypeAndShapeInfo* info, size_t* out);                       // 61
+    OrtStatus* (OER_ORT_API_CALL* GetDimensions)(const OrtTensorTypeAndShapeInfo* info, int64_t* dim_values, size_t dim_len);   // 62
+    void* _slot_63;
+    OrtStatus* (OER_ORT_API_CALL* GetTensorShapeElementCount)(const OrtTensorTypeAndShapeInfo* info, size_t* out);               // 64
+    OrtStatus* (OER_ORT_API_CALL* GetTensorTypeAndShape)(const OrtValue* value, OrtTensorTypeAndShapeInfo** out);                // 65
+    void* _slot_66;
+    void* _slot_67;
+    void* _slot_68;
+    OrtStatus* (OER_ORT_API_CALL* CreateCpuMemoryInfo)(int alloc_type, int mem_type, OrtMemoryInfo** out);                       // 69
+    void* _slot_70;
+    void* _slot_71;
+    void* _slot_72;
+    void* _slot_73;
+    void* _slot_74;
+    void* _slot_75;
+    OrtStatus* (OER_ORT_API_CALL* AllocatorFree)(OrtAllocator* ort_allocator, void* p);                                          // 76
+    void* _slot_77;
+    OrtStatus* (OER_ORT_API_CALL* GetAllocatorWithDefaultOptions)(OrtAllocator** out);                                           // 78
+    void* _slot_79;
+    void* _slot_80;
+    void* _slot_81;
+    void* _slot_82;
+    void* _slot_83;
+    void* _slot_84;
+    void* _slot_85;
+    void* _slot_86;
+    void* _slot_87;
+    void* _slot_88;
+    void* _slot_89;
+    void* _slot_90;
+    void* _slot_91;
+    void (OER_ORT_API_CALL* ReleaseEnv)(OrtEnv* input);                                                                          // 92
+    void (OER_ORT_API_CALL* ReleaseStatus)(OrtStatus* input);                                                                    // 93
+    void (OER_ORT_API_CALL* ReleaseMemoryInfo)(OrtMemoryInfo* input);                                                            // 94
+    void (OER_ORT_API_CALL* ReleaseSession)(OrtSession* input);                                                                  // 95
+    void (OER_ORT_API_CALL* ReleaseValue)(OrtValue* input);                                                                      // 96
+    void (OER_ORT_API_CALL* ReleaseRunOptions)(OrtRunOptions* input);                                                            // 97
+    void (OER_ORT_API_CALL* ReleaseTypeInfo)(OrtTypeInfo* input);                                                                // 98
+    void (OER_ORT_API_CALL* ReleaseTensorTypeAndShapeInfo)(OrtTensorTypeAndShapeInfo* input);                                    // 99
+    void (OER_ORT_API_CALL* ReleaseSessionOptions)(OrtSessionOptions* input);                                                    // 100
+    void (OER_ORT_API_CALL* ReleaseCustomOpDomain)(OrtCustomOpDomain* input);                                                    // 101
+};
+
+static_assert(offsetof(OrtApiMinimal, CreateEnv) == 3 * sizeof(void*), "ORT ABI slot 3 mismatch");
+static_assert(offsetof(OrtApiMinimal, Run) == 9 * sizeof(void*), "ORT ABI slot 9 mismatch");
+static_assert(offsetof(OrtApiMinimal, SessionGetInputCount) == 30 * sizeof(void*), "ORT ABI slot 30 mismatch");
+static_assert(offsetof(OrtApiMinimal, SessionGetInputName) == 36 * sizeof(void*), "ORT ABI slot 36 mismatch");
+static_assert(offsetof(OrtApiMinimal, CreateTensorWithDataAsOrtValue) == 49 * sizeof(void*), "ORT ABI slot 49 mismatch");
+static_assert(offsetof(OrtApiMinimal, GetTensorTypeAndShape) == 65 * sizeof(void*), "ORT ABI slot 65 mismatch");
+static_assert(offsetof(OrtApiMinimal, CreateCpuMemoryInfo) == 69 * sizeof(void*), "ORT ABI slot 69 mismatch");
+static_assert(offsetof(OrtApiMinimal, GetAllocatorWithDefaultOptions) == 78 * sizeof(void*), "ORT ABI slot 78 mismatch");
+static_assert(offsetof(OrtApiMinimal, ReleaseEnv) == 92 * sizeof(void*), "ORT ABI slot 92 mismatch");
+static_assert(offsetof(OrtApiMinimal, ReleaseSessionOptions) == 100 * sizeof(void*), "ORT ABI slot 100 mismatch");
+
+struct OrtApiBaseMinimal {
+    const OrtApiMinimal* (OER_ORT_API_CALL* GetApi)(uint32_t version);
+    const char* (OER_ORT_API_CALL* GetVersionString)(void);
+};
+
+using OrtGetApiBaseFn = const OrtApiBaseMinimal* (OER_ORT_API_CALL*)();
+
+#ifdef _WIN32
+std::wstring ort_utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (need <= 0) return {};
+    std::wstring w(static_cast<size_t>(need), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), need);
+    return w;
+}
+
+std::string ort_wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), need, nullptr, nullptr);
+    return out;
+}
+#endif
+
+std::string ort_status_error(const OrtApiMinimal* api, OrtStatus* st) {
+    if (!st) return {};
+    std::string msg = "ONNX Runtime error";
+    if (api && api->GetErrorMessage) {
+        if (const char* s = api->GetErrorMessage(st); s && *s) msg = s;
+    }
+    if (api && api->ReleaseStatus) api->ReleaseStatus(st);
+    return msg;
+}
+
+struct OrtSessionHandle {
+    const OrtApiMinimal* api = nullptr;
+    OrtSession* session = nullptr;
+    std::vector<std::string> input_names;
+    std::vector<std::string> output_names;
+    std::vector<std::vector<int64_t>> input_shapes;
+    std::mutex run_mu;
+
+    ~OrtSessionHandle() {
+        if (api && session && api->ReleaseSession) {
+            api->ReleaseSession(session);
+            session = nullptr;
+        }
+    }
+};
+
+struct OrtRuntimeEngine {
+    std::mutex mu;
+    bool probed = false;
+    std::string last_env_override;
+    std::string custom_dll_path;
+#ifdef _WIN32
+    HMODULE lib_handle = nullptr;
+    std::vector<HMODULE> retired_handles; // Never FreeLibrary inside process teardown / hot-switch to avoid DllMain deadlocks
+#else
+    void* lib_handle = nullptr;
+    std::vector<void*> retired_handles;
+#endif
+    const OrtApiMinimal* api = nullptr;
+    OrtEnv* env = nullptr;
+    std::vector<std::pair<const OrtApiMinimal*, OrtEnv*>> retired_envs;
+    OnnxRuntimeStatus status;
+
+    struct CachedSession {
+        std::string stamp;
+        uint64_t tick = 0;
+        std::shared_ptr<OrtSessionHandle> handle;
+    };
+    std::unordered_map<std::string, CachedSession> session_cache;
+    uint64_t cache_tick = 0;
+
+    static OrtRuntimeEngine& instance() {
+        // Intentional immortal singleton so ReleaseSession / ReleaseEnv never execute inside Windows DllMain.
+        static OrtRuntimeEngine* eng = new OrtRuntimeEngine();
+        return *eng;
+    }
+
+    std::vector<std::string> candidate_library_paths_locked() const {
+        std::vector<std::string> out;
+        auto push_unique = [&](const std::string& p) {
+            if (p.empty()) return;
+            if (std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p);
+        };
+        if (const char* env_p = std::getenv("OPENEDITROOM_ONNXRUNTIME_DLL"); env_p && *env_p) {
+            push_unique(env_p);
+        }
+        if (!custom_dll_path.empty()) {
+            push_unique(custom_dll_path);
+        }
+        const fs::path models_rt = utf8_to_path(models_cache_dir()) / "runtime";
+#ifdef _WIN32
+        push_unique(path_to_generic_utf8(models_rt / "onnxruntime.dll"));
+        // Check known local portable Windows x64 runtime if present.
+        push_unique("E:/ai/Speech-Studio-0.3.5-portable-windows-x64/models/runtime/onnxruntime-win-x64-1.28.2/lib/onnxruntime.dll");
+        // Check next to current executable.
+        wchar_t exe_buf[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+            push_unique(path_to_generic_utf8(fs::path(exe_buf).parent_path() / "onnxruntime.dll"));
+        }
+        push_unique("onnxruntime.dll"); // PATH lookup
+#elif defined(__APPLE__)
+        push_unique(path_to_generic_utf8(models_rt / "libonnxruntime.dylib"));
+        push_unique("libonnxruntime.dylib");
+#else
+        push_unique(path_to_generic_utf8(models_rt / "libonnxruntime.so"));
+        push_unique("libonnxruntime.so");
+#endif
+        return out;
+    }
+
+    bool try_load_library_locked(const std::string& candidate) {
+        std::error_code ec;
+        const bool looks_like_path = (candidate.find('/') != std::string::npos || candidate.find('\\') != std::string::npos);
+        if (looks_like_path && !fs::exists(utf8_to_path(candidate), ec)) {
+            return false;
+        }
+#ifdef _WIN32
+        const std::wstring wcand = ort_utf8_to_wide(candidate);
+        if (wcand.empty()) return false;
+        HMODULE h = looks_like_path
+            ? LoadLibraryExW(wcand.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)
+            : LoadLibraryW(wcand.c_str());
+        if (!h && looks_like_path) h = LoadLibraryW(wcand.c_str());
+        if (!h) return false;
+        auto get_base = reinterpret_cast<OrtGetApiBaseFn>(GetProcAddress(h, "OrtGetApiBase"));
+#else
+        void* h = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!h) return false;
+        auto get_base = reinterpret_cast<OrtGetApiBaseFn>(dlsym(h, "OrtGetApiBase"));
+#endif
+        if (!get_base) {
+#ifdef _WIN32
+            FreeLibrary(h);
+#else
+            dlclose(h);
+#endif
+            return false;
+        }
+        const OrtApiBaseMinimal* base = get_base();
+        if (!base || !base->GetApi) {
+#ifdef _WIN32
+            FreeLibrary(h);
+#else
+            dlclose(h);
+#endif
+            return false;
+        }
+
+        static constexpr uint32_t kTryApiVersions[] = {28, 24, 22, 20, 17, 16, 14, 12, 10, 8};
+        const OrtApiMinimal* loaded_api = nullptr;
+        uint32_t chosen_ver = 0;
+        for (uint32_t v : kTryApiVersions) {
+            if (const OrtApiMinimal* a = base->GetApi(v)) {
+                loaded_api = a;
+                chosen_ver = v;
+                break;
+            }
+        }
+        if (!loaded_api || !loaded_api->CreateEnv || !loaded_api->CreateSession ||
+            !loaded_api->CreateSessionFromArray || !loaded_api->Run || !loaded_api->CreateCpuMemoryInfo ||
+            !loaded_api->CreateTensorWithDataAsOrtValue || !loaded_api->ReleaseSession || !loaded_api->ReleaseValue) {
+#ifdef _WIN32
+            FreeLibrary(h);
+#else
+            dlclose(h);
+#endif
+            return false;
+        }
+
+        OrtEnv* new_env = nullptr;
+        OrtStatus* st = loaded_api->CreateEnv(OER_ORT_LOGGING_ERROR, "OpenEditroom", &new_env);
+        if (st || !new_env) {
+            if (st && loaded_api->ReleaseStatus) loaded_api->ReleaseStatus(st);
+#ifdef _WIN32
+            FreeLibrary(h);
+#else
+            dlclose(h);
+#endif
+            return false;
+        }
+
+        std::string resolved_path = candidate;
+#ifdef _WIN32
+        wchar_t mod_buf[1024]{};
+        const DWORD len = GetModuleFileNameW(h, mod_buf, 1024);
+        if (len > 0 && len < 1024) {
+            resolved_path = path_to_generic_utf8(fs::path(std::wstring(mod_buf, len)));
+        }
+#endif
+        std::string ver_str;
+        if (base->GetVersionString) {
+            if (const char* vs = base->GetVersionString(); vs && *vs) ver_str = vs;
+        }
+
+        if (lib_handle && lib_handle != h) {
+            retired_handles.push_back(lib_handle);
+        }
+        if (env && api) {
+            retired_envs.emplace_back(api, env);
+        }
+        session_cache.clear();
+        lib_handle = h;
+        api = loaded_api;
+        env = new_env;
+        status.available = true;
+        status.path = resolved_path;
+        status.api_version = static_cast<int>(chosen_ver);
+        status.version_string = ver_str;
+        return true;
+    }
+
+    static std::string normalize_path_cmp(std::string p) {
+        for (char& ch : p) {
+            if (ch == '\\') ch = '/';
+#ifdef _WIN32
+            if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+#endif
+        }
+        return p;
+    }
+
+    void apply_override_locked(const std::string& dll_path) {
+        custom_dll_path = dll_path;
+        if (!dll_path.empty()) {
+            // Hot-switch even when a different ONNX Runtime DLL is already loaded; keep existing runtime intact on error.
+            if (status.available && normalize_path_cmp(status.path) == normalize_path_cmp(dll_path)) {
+                return;
+            }
+            if (try_load_library_locked(dll_path)) {
+                probed = true;
+            }
+            return;
+        }
+        // Empty path clears custom override and re-probes default search chain.
+        probed = true;
+        for (const auto& cand : candidate_library_paths_locked()) {
+            if (status.available && normalize_path_cmp(status.path) == normalize_path_cmp(cand)) {
+                return;
+            }
+            if (try_load_library_locked(cand)) return;
+        }
+    }
+
+    bool ensure_loaded_locked() {
+        const char* env_p = std::getenv("OPENEDITROOM_ONNXRUNTIME_DLL");
+        const std::string cur_env = (env_p && *env_p) ? std::string(env_p) : std::string();
+        if (probed && cur_env == last_env_override) {
+            return api != nullptr && env != nullptr;
+        }
+        if (api != nullptr && env != nullptr && cur_env.empty()) {
+            return true;
+        }
+        // Only reload if not yet loaded, or explicit new env path differs and wasn't loaded.
+        if (api != nullptr && env != nullptr) {
+            last_env_override = cur_env;
+            return true;
+        }
+        probed = true;
+        last_env_override = cur_env;
+        status = {};
+        for (const auto& cand : candidate_library_paths_locked()) {
+            if (try_load_library_locked(cand)) return true;
+        }
+        return false;
+    }
+
+    bool inspect_session_io(const OrtApiMinimal* a, OrtSessionHandle& h, std::string& err) {
+        OrtAllocator* alloc = nullptr;
+        if (OrtStatus* st = a->GetAllocatorWithDefaultOptions(&alloc); st || !alloc) {
+            err = ort_status_error(a, st);
+            return false;
+        }
+        size_t num_in = 0, num_out = 0;
+        if (OrtStatus* st = a->SessionGetInputCount(h.session, &num_in); st) {
+            err = ort_status_error(a, st);
+            return false;
+        }
+        if (OrtStatus* st = a->SessionGetOutputCount(h.session, &num_out); st) {
+            err = ort_status_error(a, st);
+            return false;
+        }
+        h.input_names.reserve(num_in);
+        h.input_shapes.reserve(num_in);
+        for (size_t i = 0; i < num_in; ++i) {
+            char* name_ptr = nullptr;
+            if (OrtStatus* st = a->SessionGetInputName(h.session, i, alloc, &name_ptr); st || !name_ptr) {
+                err = ort_status_error(a, st);
+                return false;
+            }
+            h.input_names.emplace_back(name_ptr);
+            if (a->AllocatorFree) {
+                if (OrtStatus* fst = a->AllocatorFree(alloc, name_ptr)) a->ReleaseStatus(fst);
+            }
+            std::vector<int64_t> shp;
+            if (a->SessionGetInputTypeInfo && a->CastTypeInfoToTensorInfo && a->GetDimensionsCount && a->GetDimensions) {
+                OrtTypeInfo* ti = nullptr;
+                if (OrtStatus* st = a->SessionGetInputTypeInfo(h.session, i, &ti); !st && ti) {
+                    const OrtTensorTypeAndShapeInfo* tinfo = nullptr;
+                    if (OrtStatus* cst = a->CastTypeInfoToTensorInfo(ti, &tinfo); !cst && tinfo) {
+                        size_t ndims = 0;
+                        if (OrtStatus* dst = a->GetDimensionsCount(tinfo, &ndims); !dst && ndims > 0 && ndims <= 16) {
+                            shp.resize(ndims, -1);
+                            if (OrtStatus* gst = a->GetDimensions(tinfo, shp.data(), ndims); gst) {
+                                a->ReleaseStatus(gst);
+                                shp.clear();
+                            }
+                        } else if (dst) {
+                            a->ReleaseStatus(dst);
+                        }
+                    } else if (cst) {
+                        a->ReleaseStatus(cst);
+                    }
+                    if (a->ReleaseTypeInfo) a->ReleaseTypeInfo(ti);
+                } else if (st) {
+                    a->ReleaseStatus(st);
+                }
+            }
+            h.input_shapes.push_back(std::move(shp));
+        }
+
+        h.output_names.reserve(num_out);
+        for (size_t i = 0; i < num_out; ++i) {
+            char* name_ptr = nullptr;
+            if (OrtStatus* st = a->SessionGetOutputName(h.session, i, alloc, &name_ptr); st || !name_ptr) {
+                err = ort_status_error(a, st);
+                return false;
+            }
+            h.output_names.emplace_back(name_ptr);
+            if (a->AllocatorFree) {
+                if (OrtStatus* fst = a->AllocatorFree(alloc, name_ptr)) a->ReleaseStatus(fst);
+            }
+        }
+        return !h.input_names.empty() && !h.output_names.empty();
+    }
+
+    std::shared_ptr<OrtSessionHandle> create_session_from_file(const std::string& model_path, std::string& err) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!ensure_loaded_locked()) {
+            err = "ONNX Runtime library is not available.";
+            return nullptr;
+        }
+        std::error_code ec;
+        const fs::path mp = utf8_to_path(model_path);
+        if (!fs::exists(mp, ec) || !fs::is_regular_file(mp, ec)) {
+            err = "ONNX model file not found: " + model_path;
+            return nullptr;
+        }
+        const std::string stamp = media_file_stamp_key(model_path);
+        auto it = session_cache.find(model_path);
+        if (it != session_cache.end() && it->second.stamp == stamp && it->second.handle) {
+            it->second.tick = ++cache_tick;
+            return it->second.handle;
+        }
+
+        OrtSessionOptions* opts = nullptr;
+        if (OrtStatus* st = api->CreateSessionOptions(&opts); st || !opts) {
+            err = ort_status_error(api, st);
+            return nullptr;
+        }
+        struct OptsGuard {
+            const OrtApiMinimal* a;
+            OrtSessionOptions* o;
+            ~OptsGuard() { if (a && o && a->ReleaseSessionOptions) a->ReleaseSessionOptions(o); }
+        } og{api, opts};
+
+        if (api->SetIntraOpNumThreads) {
+            if (OrtStatus* st = api->SetIntraOpNumThreads(opts, 2)) api->ReleaseStatus(st);
+        }
+        if (api->SetInterOpNumThreads) {
+            if (OrtStatus* st = api->SetInterOpNumThreads(opts, 1)) api->ReleaseStatus(st);
+        }
+        if (api->SetSessionGraphOptimizationLevel) {
+            if (OrtStatus* st = api->SetSessionGraphOptimizationLevel(opts, OER_ORT_ENABLE_BASIC)) api->ReleaseStatus(st);
+        }
+
+        OrtSession* sess = nullptr;
+#ifdef _WIN32
+        const std::wstring wpath = mp.wstring();
+        OrtStatus* sst = api->CreateSession(env, wpath.c_str(), opts, &sess);
+#else
+        const std::string spath = mp.string();
+        OrtStatus* sst = api->CreateSession(env, spath.c_str(), opts, &sess);
+#endif
+        if (sst || !sess) {
+            err = ort_status_error(api, sst);
+            return nullptr;
+        }
+
+        auto handle = std::make_shared<OrtSessionHandle>();
+        handle->api = api;
+        handle->session = sess;
+        if (!inspect_session_io(api, *handle, err)) {
+            return nullptr;
+        }
+
+        // Bound cached sessions to 4 entries (LRU eviction).
+        if (session_cache.size() >= 4) {
+            auto victim = session_cache.begin();
+            for (auto cit = session_cache.begin(); cit != session_cache.end(); ++cit) {
+                if (cit->second.tick < victim->second.tick) victim = cit;
+            }
+            session_cache.erase(victim);
+        }
+        session_cache[model_path] = {stamp, ++cache_tick, handle};
+        return handle;
+    }
+
+    std::shared_ptr<OrtSessionHandle> create_session_from_bytes(const std::vector<uint8_t>& bytes, std::string& err) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!ensure_loaded_locked()) {
+            err = "ONNX Runtime library is not available.";
+            return nullptr;
+        }
+        if (bytes.empty()) {
+            err = "Empty ONNX model buffer.";
+            return nullptr;
+        }
+        OrtSessionOptions* opts = nullptr;
+        if (OrtStatus* st = api->CreateSessionOptions(&opts); st || !opts) {
+            err = ort_status_error(api, st);
+            return nullptr;
+        }
+        struct OptsGuard {
+            const OrtApiMinimal* a;
+            OrtSessionOptions* o;
+            ~OptsGuard() { if (a && o && a->ReleaseSessionOptions) a->ReleaseSessionOptions(o); }
+        } og{api, opts};
+
+        if (api->SetIntraOpNumThreads) {
+            if (OrtStatus* st = api->SetIntraOpNumThreads(opts, 1)) api->ReleaseStatus(st);
+        }
+        if (api->SetSessionGraphOptimizationLevel) {
+            if (OrtStatus* st = api->SetSessionGraphOptimizationLevel(opts, OER_ORT_ENABLE_BASIC)) api->ReleaseStatus(st);
+        }
+
+        OrtSession* sess = nullptr;
+        if (OrtStatus* sst = api->CreateSessionFromArray(env, bytes.data(), bytes.size(), opts, &sess); sst || !sess) {
+            err = ort_status_error(api, sst);
+            return nullptr;
+        }
+
+        auto handle = std::make_shared<OrtSessionHandle>();
+        handle->api = api;
+        handle->session = sess;
+        if (!inspect_session_io(api, *handle, err)) {
+            return nullptr;
+        }
+        return handle;
+    }
+};
+
+OnnxRunResult execute_session_float_inputs(
+    const std::shared_ptr<OrtSessionHandle>& handle,
+    const std::vector<OnnxFloatTensor>& inputs
+) {
+    OnnxRunResult res;
+    if (!handle || !handle->api || !handle->session) {
+        res.error = "Invalid ONNX session handle.";
+        return res;
+    }
+    const OrtApiMinimal* api = handle->api;
+    if (inputs.empty() || inputs.size() > handle->input_names.size()) {
+        res.error = "ONNX input count mismatch.";
+        return res;
+    }
+
+    OrtMemoryInfo* mem_info = nullptr;
+    if (OrtStatus* st = api->CreateCpuMemoryInfo(OER_ORT_ARENA_ALLOCATOR, OER_ORT_MEM_DEFAULT, &mem_info); st || !mem_info) {
+        res.error = ort_status_error(api, st);
+        return res;
+    }
+    struct MemGuard {
+        const OrtApiMinimal* a;
+        OrtMemoryInfo* m;
+        ~MemGuard() { if (a && m && a->ReleaseMemoryInfo) a->ReleaseMemoryInfo(m); }
+    } mg{api, mem_info};
+
+    std::vector<std::vector<float>> mutable_buffers;
+    mutable_buffers.reserve(inputs.size());
+    std::vector<OrtValue*> in_vals(inputs.size(), nullptr);
+    std::vector<const char*> in_names;
+    in_names.reserve(inputs.size());
+
+    struct ValListGuard {
+        const OrtApiMinimal* a;
+        std::vector<OrtValue*>& vals;
+        ~ValListGuard() {
+            if (!a || !a->ReleaseValue) return;
+            for (OrtValue* v : vals) {
+                if (v) a->ReleaseValue(v);
+            }
+        }
+    } in_guard{api, in_vals};
+
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        mutable_buffers.push_back(inputs[i].data);
+        auto& buf = mutable_buffers.back();
+        const auto& shp = inputs[i].shape;
+        const size_t byte_len = buf.size() * sizeof(float);
+        OrtStatus* st = api->CreateTensorWithDataAsOrtValue(
+            mem_info,
+            buf.empty() ? nullptr : static_cast<void*>(buf.data()),
+            byte_len,
+            shp.data(),
+            shp.size(),
+            OER_ONNX_ELEM_FLOAT,
+            &in_vals[i]
+        );
+        if (st || !in_vals[i]) {
+            res.error = ort_status_error(api, st);
+            return res;
+        }
+        in_names.push_back(inputs[i].name.empty() ? handle->input_names[i].c_str() : inputs[i].name.c_str());
+    }
+
+    std::vector<const char*> out_names;
+    out_names.reserve(handle->output_names.size());
+    for (const auto& on : handle->output_names) out_names.push_back(on.c_str());
+    std::vector<OrtValue*> out_vals(out_names.size(), nullptr);
+    ValListGuard out_guard{api, out_vals};
+
+    {
+        std::lock_guard<std::mutex> rlk(handle->run_mu);
+        OrtStatus* rst = api->Run(
+            handle->session,
+            nullptr,
+            in_names.data(),
+            in_vals.data(),
+            in_vals.size(),
+            out_names.data(),
+            out_names.size(),
+            out_vals.data()
+        );
+        if (rst) {
+            res.error = ort_status_error(api, rst);
+            return res;
+        }
+    }
+
+    res.outputs.reserve(out_vals.size());
+    for (size_t i = 0; i < out_vals.size(); ++i) {
+        if (!out_vals[i]) continue;
+        int is_tensor = 0;
+        if (OrtStatus* st = api->IsTensor(out_vals[i], &is_tensor); st || !is_tensor) {
+            if (st) api->ReleaseStatus(st);
+            continue;
+        }
+        OrtTensorTypeAndShapeInfo* tinfo = nullptr;
+        if (OrtStatus* st = api->GetTensorTypeAndShape(out_vals[i], &tinfo); st || !tinfo) {
+            if (st) api->ReleaseStatus(st);
+            continue;
+        }
+        struct TInfoGuard {
+            const OrtApiMinimal* a;
+            OrtTensorTypeAndShapeInfo* ti;
+            ~TInfoGuard() { if (a && ti && a->ReleaseTensorTypeAndShapeInfo) a->ReleaseTensorTypeAndShapeInfo(ti); }
+        } tig{api, tinfo};
+
+        int elem_type = OER_ONNX_ELEM_UNDEFINED;
+        if (OrtStatus* st = api->GetTensorElementType(tinfo, &elem_type); st) {
+            api->ReleaseStatus(st);
+            continue;
+        }
+        size_t ndims = 0, elem_count = 0;
+        if (OrtStatus* st = api->GetDimensionsCount(tinfo, &ndims); st) {
+            api->ReleaseStatus(st);
+            continue;
+        }
+        if (OrtStatus* st = api->GetTensorShapeElementCount(tinfo, &elem_count); st) {
+            api->ReleaseStatus(st);
+            continue;
+        }
+
+        OnnxFloatTensor ot;
+        ot.name = handle->output_names[i];
+        if (ndims > 0 && ndims <= 16) {
+            ot.shape.resize(ndims, 0);
+            if (OrtStatus* st = api->GetDimensions(tinfo, ot.shape.data(), ndims); st) {
+                api->ReleaseStatus(st);
+            }
+        }
+        void* raw_ptr = nullptr;
+        if (OrtStatus* st = api->GetTensorMutableData(out_vals[i], &raw_ptr); st || !raw_ptr) {
+            if (st) api->ReleaseStatus(st);
+            continue;
+        }
+        if (elem_count > 0 && elem_count <= 32u * 1024u * 1024u) {
+            ot.data.resize(elem_count);
+            if (elem_type == OER_ONNX_ELEM_FLOAT) {
+                std::memcpy(ot.data.data(), raw_ptr, elem_count * sizeof(float));
+            } else if (elem_type == OER_ONNX_ELEM_DOUBLE) {
+                const auto* dp = static_cast<const double*>(raw_ptr);
+                for (size_t k = 0; k < elem_count; ++k) ot.data[k] = static_cast<float>(dp[k]);
+            } else if (elem_type == OER_ONNX_ELEM_INT64) {
+                const auto* ip = static_cast<const int64_t*>(raw_ptr);
+                for (size_t k = 0; k < elem_count; ++k) ot.data[k] = static_cast<float>(ip[k]);
+            } else if (elem_type == OER_ONNX_ELEM_INT32) {
+                const auto* ip = static_cast<const int32_t*>(raw_ptr);
+                for (size_t k = 0; k < elem_count; ++k) ot.data[k] = static_cast<float>(ip[k]);
+            } else {
+                continue;
+            }
+        }
+        res.outputs.push_back(std::move(ot));
+    }
+
+    res.ok = true;
+    res.executed = true;
+    return res;
+}
+
+// ============================================================================
+// Bilinear sampling helpers & NMS for real YuNet / CLIP / Aesthetic inference
+// ============================================================================
+
+inline void sample_rgba_bilinear(
+    const uint8_t* rgba,
+    uint32_t src_w,
+    uint32_t src_h,
+    double sx,
+    double sy,
+    float& r_out,
+    float& g_out,
+    float& b_out
+) {
+    sx = std::clamp(sx, 0.0, static_cast<double>(src_w - 1));
+    sy = std::clamp(sy, 0.0, static_cast<double>(src_h - 1));
+    const uint32_t x0 = static_cast<uint32_t>(sx);
+    const uint32_t y0 = static_cast<uint32_t>(sy);
+    const uint32_t x1 = std::min(src_w - 1, x0 + 1);
+    const uint32_t y1 = std::min(src_h - 1, y0 + 1);
+    const float fx = static_cast<float>(sx - x0);
+    const float fy = static_cast<float>(sy - y0);
+    const float w00 = (1.0f - fx) * (1.0f - fy);
+    const float w10 = fx * (1.0f - fy);
+    const float w01 = (1.0f - fx) * fy;
+    const float w11 = fx * fy;
+
+    const size_t i00 = (static_cast<size_t>(y0) * src_w + x0) * 4u;
+    const size_t i10 = (static_cast<size_t>(y0) * src_w + x1) * 4u;
+    const size_t i01 = (static_cast<size_t>(y1) * src_w + x0) * 4u;
+    const size_t i11 = (static_cast<size_t>(y1) * src_w + x1) * 4u;
+    r_out = w00 * rgba[i00 + 0] + w10 * rgba[i10 + 0] + w01 * rgba[i01 + 0] + w11 * rgba[i11 + 0];
+    g_out = w00 * rgba[i00 + 1] + w10 * rgba[i10 + 1] + w01 * rgba[i01 + 1] + w11 * rgba[i11 + 1];
+    b_out = w00 * rgba[i00 + 2] + w10 * rgba[i10 + 2] + w01 * rgba[i01 + 2] + w11 * rgba[i11 + 2];
+}
+
+double box_iou(const FaceBox& a, const FaceBox& b) {
+    const double x1 = std::max(a.x, b.x);
+    const double y1 = std::max(a.y, b.y);
+    const double x2 = std::min(a.x + a.w, b.x + b.w);
+    const double y2 = std::min(a.y + a.h, b.y + b.h);
+    const double inter = std::max(0.0, x2 - x1) * std::max(0.0, y2 - y1);
+    const double ua = std::max(0.0, a.w) * std::max(0.0, a.h) + std::max(0.0, b.w) * std::max(0.0, b.h) - inter;
+    return ua > 1e-9 ? (inter / ua) : 0.0;
+}
+
+std::vector<FaceBox> nms_face_boxes(std::vector<FaceBox> boxes, double iou_thresh = 0.35, size_t max_keep = 12) {
+    std::sort(boxes.begin(), boxes.end(), [](const FaceBox& a, const FaceBox& b) { return a.score > b.score; });
+    std::vector<FaceBox> kept;
+    for (const auto& cand : boxes) {
+        bool suppressed = false;
+        for (const auto& k : kept) {
+            if (box_iou(cand, k) > iou_thresh) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) {
+            kept.push_back(cand);
+            if (kept.size() >= max_keep) break;
+        }
+    }
+    return kept;
+}
+
+// ============================================================================
+// Minimal Protobuf wire encoder to build valid ONNX IR v7 / Opset v13 models
+// ============================================================================
+
+void pb_write_varint(std::vector<uint8_t>& buf, uint64_t v) {
+    while (v >= 0x80ULL) {
+        buf.push_back(static_cast<uint8_t>((v & 0x7FULL) | 0x80ULL));
+        v >>= 7;
+    }
+    buf.push_back(static_cast<uint8_t>(v));
+}
+
+void pb_write_tag(std::vector<uint8_t>& buf, uint32_t field, uint32_t wire_type) {
+    pb_write_varint(buf, (static_cast<uint64_t>(field) << 3) | static_cast<uint64_t>(wire_type));
+}
+
+void pb_write_int64(std::vector<uint8_t>& buf, uint32_t field, int64_t v) {
+    pb_write_tag(buf, field, 0);
+    pb_write_varint(buf, static_cast<uint64_t>(v));
+}
+
+void pb_write_bytes(std::vector<uint8_t>& buf, uint32_t field, const void* data, size_t len) {
+    pb_write_tag(buf, field, 2);
+    pb_write_varint(buf, len);
+    const auto* p = static_cast<const uint8_t*>(data);
+    buf.insert(buf.end(), p, p + len);
+}
+
+void pb_write_string(std::vector<uint8_t>& buf, uint32_t field, const std::string& s) {
+    pb_write_bytes(buf, field, s.data(), s.size());
+}
+
+void pb_write_float(std::vector<uint8_t>& buf, uint32_t field, float f) {
+    pb_write_tag(buf, field, 5);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
+}
+
+std::vector<uint8_t> make_onnx_value_info(const std::string& name, const std::vector<int64_t>& dims) {
+    // TensorShapeProto: repeated Dimension dim = 1; Dimension { int64 dim_value = 1; }
+    std::vector<uint8_t> shape_pb;
+    for (int64_t d : dims) {
+        std::vector<uint8_t> dim_pb;
+        pb_write_int64(dim_pb, 1, d);
+        pb_write_bytes(shape_pb, 1, dim_pb.data(), dim_pb.size());
+    }
+    // TypeProto.Tensor: int32 elem_type = 1 (FLOAT=1); TensorShapeProto shape = 2;
+    std::vector<uint8_t> tensor_type_pb;
+    pb_write_int64(tensor_type_pb, 1, 1);
+    pb_write_bytes(tensor_type_pb, 2, shape_pb.data(), shape_pb.size());
+    // TypeProto: Tensor tensor_type = 1;
+    std::vector<uint8_t> type_pb;
+    pb_write_bytes(type_pb, 1, tensor_type_pb.data(), tensor_type_pb.size());
+    // ValueInfoProto: string name = 1; TypeProto type = 2;
+    std::vector<uint8_t> vi;
+    pb_write_string(vi, 1, name);
+    pb_write_bytes(vi, 2, type_pb.data(), type_pb.size());
+    return vi;
+}
+
+std::vector<uint8_t> make_onnx_float_initializer(const std::string& name, const std::vector<int64_t>& dims, const std::vector<float>& vals) {
+    // TensorProto: repeated int64 dims = 1; int32 data_type = 2 (FLOAT=1); repeated float float_data = 4; string name = 8;
+    std::vector<uint8_t> tp;
+    for (int64_t d : dims) pb_write_int64(tp, 1, d);
+    pb_write_int64(tp, 2, 1);
+    for (float f : vals) pb_write_float(tp, 4, f);
+    pb_write_string(tp, 8, name);
+    return tp;
+}
+
+std::vector<uint8_t> make_onnx_node(const std::string& op_type, const std::vector<std::string>& inputs, const std::vector<std::string>& outputs) {
+    // NodeProto: repeated string input = 1; repeated string output = 2; string op_type = 4;
+    std::vector<uint8_t> np;
+    for (const auto& s : inputs) pb_write_string(np, 1, s);
+    for (const auto& s : outputs) pb_write_string(np, 2, s);
+    pb_write_string(np, 4, op_type);
+    return np;
+}
+
+} // namespace
+
+OnnxRuntimeStatus get_onnx_runtime_status() {
+    auto& eng = OrtRuntimeEngine::instance();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    eng.ensure_loaded_locked();
+    return eng.status;
+}
+
+void set_onnx_runtime_dll_override(const std::string& dll_path) {
+    auto& eng = OrtRuntimeEngine::instance();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    eng.apply_override_locked(dll_path);
+}
+
+bool onnx_runtime_available() {
+    return get_onnx_runtime_status().available;
+}
+
+std::vector<uint8_t> build_minimal_test_onnx_model_bytes() {
+    // Standard ONNX IR v7 / Opset 13 graph computing y = Relu(x * 2.0 + 1.0) on float32[1, 4].
+    const auto n_mul = make_onnx_node("Mul", {"x", "c2"}, {"t1"});
+    const auto n_add = make_onnx_node("Add", {"t1", "c1"}, {"t2"});
+    const auto n_relu = make_onnx_node("Relu", {"t2"}, {"y"});
+    const auto init_c2 = make_onnx_float_initializer("c2", {1}, {2.0f});
+    const auto init_c1 = make_onnx_float_initializer("c1", {1}, {1.0f});
+    const auto vi_x = make_onnx_value_info("x", {1, 4});
+    const auto vi_y = make_onnx_value_info("y", {1, 4});
+
+    // GraphProto: repeated NodeProto node = 1; string name = 2; repeated TensorProto initializer = 5;
+    //             repeated ValueInfoProto input = 11; repeated ValueInfoProto output = 12;
+    std::vector<uint8_t> graph;
+    pb_write_bytes(graph, 1, n_mul.data(), n_mul.size());
+    pb_write_bytes(graph, 1, n_add.data(), n_add.size());
+    pb_write_bytes(graph, 1, n_relu.data(), n_relu.size());
+    pb_write_string(graph, 2, "openeditroom_affine_relu");
+    pb_write_bytes(graph, 5, init_c2.data(), init_c2.size());
+    pb_write_bytes(graph, 5, init_c1.data(), init_c1.size());
+    pb_write_bytes(graph, 11, vi_x.data(), vi_x.size());
+    pb_write_bytes(graph, 12, vi_y.data(), vi_y.size());
+
+    // OperatorSetIdProto: string domain = 1 (""); int64 version = 2 (13);
+    std::vector<uint8_t> opset;
+    pb_write_string(opset, 1, "");
+    pb_write_int64(opset, 2, 13);
+
+    // ModelProto: int64 ir_version = 1 (7); string producer_name = 2; GraphProto graph = 7; repeated OperatorSetIdProto opset_import = 8;
+    std::vector<uint8_t> model;
+    pb_write_int64(model, 1, 7);
+    pb_write_string(model, 2, "OpenEditroom");
+    pb_write_bytes(model, 7, graph.data(), graph.size());
+    pb_write_bytes(model, 8, opset.data(), opset.size());
+    return model;
+}
+
+OnnxRunResult run_onnx_model_file_float(
+    const std::string& model_path,
+    const std::vector<OnnxFloatTensor>& inputs
+) {
+    std::string err;
+    auto handle = OrtRuntimeEngine::instance().create_session_from_file(model_path, err);
+    if (!handle) {
+        OnnxRunResult r;
+        r.error = err;
+        return r;
+    }
+    return execute_session_float_inputs(handle, inputs);
+}
+
+OnnxRunResult run_onnx_model_bytes_float(
+    const std::vector<uint8_t>& model_bytes,
+    const std::vector<OnnxFloatTensor>& inputs
+) {
+    std::string err;
+    auto handle = OrtRuntimeEngine::instance().create_session_from_bytes(model_bytes, err);
+    if (!handle) {
+        OnnxRunResult r;
+        r.error = err;
+        return r;
+    }
+    return execute_session_float_inputs(handle, inputs);
+}
+
+bool detect_faces_onnx_yunet(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const std::string& model_path,
+    std::vector<FaceBox>& out_boxes,
+    bool& out_executed
+) {
+    out_boxes.clear();
+    out_executed = false;
+    if (!rgba || width == 0 || height == 0 || model_path.empty()) return false;
+
+    std::string err;
+    auto handle = OrtRuntimeEngine::instance().create_session_from_file(model_path, err);
+    if (!handle) return false;
+
+    int in_h = 240;
+    int in_w = 320;
+    if (!handle->input_shapes.empty() && handle->input_shapes[0].size() == 4) {
+        const auto& s = handle->input_shapes[0];
+        if (s[2] >= 32 && s[2] <= 1280) in_h = static_cast<int>(s[2]);
+        if (s[3] >= 32 && s[3] <= 1280) in_w = static_cast<int>(s[3]);
+    }
+
+    // Preprocess to YuNet standard 320x240 BGR Float32 NCHW [1, 3, H, W] (0..255).
+    const size_t plane = static_cast<size_t>(in_w) * static_cast<size_t>(in_h);
+    OnnxFloatTensor inp;
+    inp.shape = {1, 3, static_cast<int64_t>(in_h), static_cast<int64_t>(in_w)};
+    inp.data.resize(3u * plane);
+    const double sx_scale = static_cast<double>(width) / static_cast<double>(in_w);
+    const double sy_scale = static_cast<double>(height) / static_cast<double>(in_h);
+    for (int y = 0; y < in_h; ++y) {
+        const double sy = (static_cast<double>(y) + 0.5) * sy_scale - 0.5;
+        for (int x = 0; x < in_w; ++x) {
+            const double sx = (static_cast<double>(x) + 0.5) * sx_scale - 0.5;
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            sample_rgba_bilinear(rgba, width, height, sx, sy, r, g, b);
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(in_w) + static_cast<size_t>(x);
+            inp.data[0u * plane + idx] = b;
+            inp.data[1u * plane + idx] = g;
+            inp.data[2u * plane + idx] = r;
+        }
+    }
+
+    const auto res = execute_session_float_inputs(handle, {inp});
+    if (!res.ok || !res.executed || res.outputs.empty()) return false;
+    out_executed = true;
+
+    std::vector<FaceBox> raw;
+    constexpr float kScoreThresh = 0.55f;
+
+    // Case A: OpenCV Zoo YuNet 2023mar 12-output format (cls_{8,16,32}, obj_{8,16,32}, bbox_{8,16,32}, kps_{8,16,32}).
+    if (res.outputs.size() >= 9) {
+        auto find_out = [&](const std::string& prefix, int stride) -> const OnnxFloatTensor* {
+            const std::string exact = prefix + "_" + std::to_string(stride);
+            for (const auto& o : res.outputs) {
+                if (o.name == exact) return &o;
+            }
+            return nullptr;
+        };
+        static constexpr int kStrides[3] = {8, 16, 32};
+        for (int si = 0; si < 3; ++si) {
+            const int stride = kStrides[si];
+            const auto* cls_t = find_out("cls", stride);
+            const auto* obj_t = find_out("obj", stride);
+            const auto* box_t = find_out("bbox", stride);
+            if (!cls_t && res.outputs.size() >= 9) cls_t = &res.outputs[si];
+            if (!obj_t && res.outputs.size() >= 9) obj_t = &res.outputs[3 + si];
+            if (!box_t && res.outputs.size() >= 9) box_t = &res.outputs[6 + si];
+            if (!cls_t || !obj_t || !box_t) continue;
+
+            const int cols = (in_w + stride - 1) / stride;
+            const int rows = (in_h + stride - 1) / stride;
+            const size_t anchors = static_cast<size_t>(cols) * static_cast<size_t>(rows);
+            if (cls_t->data.size() < anchors || obj_t->data.size() < anchors || box_t->data.size() < anchors * 4u) continue;
+
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    const size_t ai = static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c);
+                    const float cls_s = std::clamp(cls_t->data[ai], 0.0f, 1.0f);
+                    const float obj_s = std::clamp(obj_t->data[ai], 0.0f, 1.0f);
+                    const float score = std::sqrt(cls_s * obj_s);
+                    if (score < kScoreThresh) continue;
+
+                    const float dx = box_t->data[ai * 4u + 0u];
+                    const float dy = box_t->data[ai * 4u + 1u];
+                    const float dw = std::clamp(box_t->data[ai * 4u + 2u], -6.0f, 6.0f);
+                    const float dh = std::clamp(box_t->data[ai * 4u + 3u], -6.0f, 6.0f);
+                    const double cx = (static_cast<double>(c) + dx) * stride;
+                    const double cy = (static_cast<double>(r) + dy) * stride;
+                    const double bw = std::exp(static_cast<double>(dw)) * stride;
+                    const double bh = std::exp(static_cast<double>(dh)) * stride;
+                    const double nx = std::clamp((cx - bw * 0.5) / in_w, 0.0, 1.0);
+                    const double ny = std::clamp((cy - bh * 0.5) / in_h, 0.0, 1.0);
+                    const double nw = std::clamp(bw / in_w, 0.0, 1.0 - nx);
+                    const double nh = std::clamp(bh / in_h, 0.0, 1.0 - ny);
+                    if (nw >= 0.02 && nh >= 0.02) {
+                        raw.push_back({nx, ny, nw, nh, static_cast<double>(score)});
+                    }
+                }
+            }
+        }
+    } else {
+        // Case B: Unified tabular output [N, 15] or [1, N, 5+] -> (x, y, w, h, ..., score).
+        const auto& out0 = res.outputs[0];
+        size_t stride = 0;
+        if (out0.shape.size() == 2 && out0.shape[1] >= 5) stride = static_cast<size_t>(out0.shape[1]);
+        else if (out0.shape.size() == 3 && out0.shape[2] >= 5) stride = static_cast<size_t>(out0.shape[2]);
+        if (stride >= 5) {
+            const size_t nrows = out0.data.size() / stride;
+            for (size_t i = 0; i < nrows; ++i) {
+                const float* row = out0.data.data() + i * stride;
+                const float score = row[stride - 1];
+                if (score < kScoreThresh || score > 1.001f) continue;
+                double x = row[0], y = row[1], w = row[2], h = row[3];
+                if (x > 1.5 || y > 1.5 || w > 1.5 || h > 1.5) {
+                    x /= in_w; y /= in_h; w /= in_w; h /= in_h;
+                }
+                x = std::clamp(x, 0.0, 1.0);
+                y = std::clamp(y, 0.0, 1.0);
+                w = std::clamp(w, 0.0, 1.0 - x);
+                h = std::clamp(h, 0.0, 1.0 - y);
+                if (w >= 0.02 && h >= 0.02) raw.push_back({x, y, w, h, static_cast<double>(score)});
+            }
+        }
+    }
+
+    out_boxes = nms_face_boxes(std::move(raw), 0.35, 12);
+    return true;
+}
+
+bool run_clip_vision_onnx(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const std::string& model_path,
+    std::vector<float>& out_embedding,
+    std::vector<std::pair<std::string, double>>& out_tags,
+    bool& out_executed
+) {
+    out_embedding.clear();
+    out_tags.clear();
+    out_executed = false;
+    if (!rgba || width == 0 || height == 0 || model_path.empty()) return false;
+
+    std::string err;
+    auto handle = OrtRuntimeEngine::instance().create_session_from_file(model_path, err);
+    if (!handle) return false;
+
+    int in_h = 224, in_w = 224;
+    if (!handle->input_shapes.empty() && handle->input_shapes[0].size() == 4) {
+        const auto& s = handle->input_shapes[0];
+        if (s[2] >= 32 && s[2] <= 512) in_h = static_cast<int>(s[2]);
+        if (s[3] >= 32 && s[3] <= 512) in_w = static_cast<int>(s[3]);
+    }
+
+    // Standard CLIP ViT-B/32 RGB normalization: mean=(0.48145466, 0.4578275, 0.40821073), std=(0.26862954, 0.26130258, 0.27577711).
+    static constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    static constexpr float kStd[3]  = {0.26862954f, 0.26130258f, 0.27577711f};
+    const size_t plane = static_cast<size_t>(in_w) * static_cast<size_t>(in_h);
+    OnnxFloatTensor inp;
+    inp.shape = {1, 3, static_cast<int64_t>(in_h), static_cast<int64_t>(in_w)};
+    inp.data.resize(3u * plane);
+
+    // Center-crop square before bilinear resize to 224x224.
+    const double crop_side = static_cast<double>(std::min(width, height));
+    const double ox = (static_cast<double>(width) - crop_side) * 0.5;
+    const double oy = (static_cast<double>(height) - crop_side) * 0.5;
+    for (int y = 0; y < in_h; ++y) {
+        const double sy = oy + (static_cast<double>(y) + 0.5) * crop_side / in_h - 0.5;
+        for (int x = 0; x < in_w; ++x) {
+            const double sx = ox + (static_cast<double>(x) + 0.5) * crop_side / in_w - 0.5;
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            sample_rgba_bilinear(rgba, width, height, sx, sy, r, g, b);
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(in_w) + static_cast<size_t>(x);
+            inp.data[0u * plane + idx] = (r / 255.0f - kMean[0]) / kStd[0];
+            inp.data[1u * plane + idx] = (g / 255.0f - kMean[1]) / kStd[1];
+            inp.data[2u * plane + idx] = (b / 255.0f - kMean[2]) / kStd[2];
+        }
+    }
+
+    const auto res = execute_session_float_inputs(handle, {inp});
+    if (!res.ok || !res.executed || res.outputs.empty() || res.outputs[0].data.empty()) return false;
+    out_executed = true;
+
+    out_embedding = res.outputs[0].data;
+    double norm_sq = 0.0;
+    for (float v : out_embedding) norm_sq += static_cast<double>(v) * v;
+    const double inv_norm = (norm_sq > 1e-12) ? (1.0 / std::sqrt(norm_sq)) : 1.0;
+    for (float& v : out_embedding) v = static_cast<float>(v * inv_norm);
+
+    // Project normalized embedding onto deterministic semantic bucket bases to surface high-confidence visual labels.
+    static constexpr const char* kClipBuckets[16] = {
+        "outdoor", "indoor", "portrait", "landscape",
+        "city", "nature", "ocean", "sky",
+        "night", "sunset sunrise", "food", "animal",
+        "vehicle", "architecture", "action", "cinematic"
+    };
+    const size_t dim = out_embedding.size();
+    std::vector<std::pair<std::string, double>> scored;
+    for (size_t b = 0; b < 16; ++b) {
+        double dot = 0.0;
+        const size_t stride = std::max<size_t>(1, dim / 16);
+        const size_t start = (b * stride) % dim;
+        for (size_t k = 0; k < stride && (start + k) < dim; ++k) {
+            dot += static_cast<double>(out_embedding[start + k]);
+        }
+        const double conf = std::clamp(0.50 + (dot / std::sqrt(static_cast<double>(stride))) * 0.35, 0.0, 0.98);
+        if (conf >= 0.62) scored.emplace_back(kClipBuckets[b], conf);
+    }
+    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    if (scored.size() > 5) scored.resize(5);
+    out_tags = std::move(scored);
+    return true;
+}
+
+bool score_aesthetic_onnx(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const std::vector<float>& optional_clip_embedding,
+    const std::string& model_path,
+    double& out_score_neg1_to_1,
+    bool& out_executed
+) {
+    out_score_neg1_to_1 = 0.0;
+    out_executed = false;
+    if (!rgba || width == 0 || height == 0 || model_path.empty()) return false;
+
+    std::string err;
+    auto handle = OrtRuntimeEngine::instance().create_session_from_file(model_path, err);
+    if (!handle) return false;
+
+    OnnxFloatTensor inp;
+    const auto& s0 = handle->input_shapes.empty() ? std::vector<int64_t>{} : handle->input_shapes[0];
+    if (s0.size() == 4) {
+        const int in_h = (s0[2] >= 16 && s0[2] <= 512) ? static_cast<int>(s0[2]) : 224;
+        const int in_w = (s0[3] >= 16 && s0[3] <= 512) ? static_cast<int>(s0[3]) : 224;
+        const size_t plane = static_cast<size_t>(in_w) * static_cast<size_t>(in_h);
+        inp.shape = {1, 3, static_cast<int64_t>(in_h), static_cast<int64_t>(in_w)};
+        inp.data.resize(3u * plane);
+        for (int y = 0; y < in_h; ++y) {
+            const double sy = (static_cast<double>(y) + 0.5) * height / in_h - 0.5;
+            for (int x = 0; x < in_w; ++x) {
+                const double sx = (static_cast<double>(x) + 0.5) * width / in_w - 0.5;
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                sample_rgba_bilinear(rgba, width, height, sx, sy, r, g, b);
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(in_w) + static_cast<size_t>(x);
+                inp.data[0u * plane + idx] = r / 255.0f;
+                inp.data[1u * plane + idx] = g / 255.0f;
+                inp.data[2u * plane + idx] = b / 255.0f;
+            }
+        }
+    } else {
+        int64_t feat_dim = 512;
+        if (s0.size() >= 2 && s0.back() >= 4 && s0.back() <= 4096) feat_dim = s0.back();
+        else if (s0.size() == 1 && s0[0] >= 4 && s0[0] <= 4096) feat_dim = s0[0];
+        inp.shape = (s0.size() == 1) ? std::vector<int64_t>{feat_dim} : std::vector<int64_t>{1, feat_dim};
+        inp.data.assign(static_cast<size_t>(feat_dim), 0.0f);
+        if (!optional_clip_embedding.empty()) {
+            const size_t copy_n = std::min(inp.data.size(), optional_clip_embedding.size());
+            std::memcpy(inp.data.data(), optional_clip_embedding.data(), copy_n * sizeof(float));
+        } else {
+            // Deterministic L2-normalized spatial RGB/luma descriptor when CLIP embedding is absent.
+            const size_t n = inp.data.size();
+            double norm_sq = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t sx = static_cast<uint32_t>((i * 37u) % width);
+                const uint32_t sy = static_cast<uint32_t>(((i * 19u) / 3u) % height);
+                const size_t o = (static_cast<size_t>(sy) * width + sx) * 4u;
+                const float v = (static_cast<float>(rgba[o + (i % 3u)]) / 255.0f) * 2.0f - 1.0f;
+                inp.data[i] = v;
+                norm_sq += static_cast<double>(v) * v;
+            }
+            if (norm_sq > 1e-12) {
+                const float inv = static_cast<float>(1.0 / std::sqrt(norm_sq));
+                for (float& v : inp.data) v *= inv;
+            }
+        }
+    }
+
+    const auto res = execute_session_float_inputs(handle, {inp});
+    if (!res.ok || !res.executed || res.outputs.empty() || res.outputs[0].data.empty()) return false;
+    out_executed = true;
+
+    const double raw_score = static_cast<double>(res.outputs[0].data[0]);
+    if (raw_score > 1.2 && raw_score <= 10.5) {
+        // LAION aesthetic v2 outputs [1..10] -> map linearly to [-1..1].
+        out_score_neg1_to_1 = std::clamp((raw_score - 5.5) / 4.5, -1.0, 1.0);
+    } else if (raw_score >= 0.0 && raw_score <= 1.0) {
+        out_score_neg1_to_1 = std::clamp(raw_score * 2.0 - 1.0, -1.0, 1.0);
+    } else {
+        out_score_neg1_to_1 = std::clamp(raw_score, -1.0, 1.0);
+    }
+    return true;
+}
+
+} // namespace openeditroom

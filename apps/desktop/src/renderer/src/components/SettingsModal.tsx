@@ -471,6 +471,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (snap) setModelsSnap(snap)
   }
 
+  const handlePickOnnxRuntime = async (): Promise<void> => {
+    const res = await window.openEditroom?.pickOnnxRuntimePath?.()
+    if (res?.snapshot) setModelsSnap(res.snapshot)
+    if (res?.ok) {
+      onToast?.(zh ? 'ONNX Runtime 动态库路径已保存并生效' : 'ONNX Runtime library saved', 2400)
+    } else if (res && !res.canceled && res.error) {
+      onToast?.(res.error, 3000)
+    }
+  }
+
+  const handleResetOnnxRuntime = async (): Promise<void> => {
+    const res = await window.openEditroom?.setOnnxRuntimePath?.('')
+    if (res?.snapshot) setModelsSnap(res.snapshot)
+    if (res?.ok) {
+      onToast?.(zh ? '已恢复 ONNX Runtime 自动探测' : 'Restored ONNX Runtime auto-detection', 2200)
+    }
+  }
+
   const tabs: Array<{ id: SettingsTabId; label: string }> = [
     { id: 'general', label: zh ? '常规与外观' : 'General' },
     { id: 'shortcuts', label: zh ? '快捷键' : 'Shortcuts' },
@@ -993,6 +1011,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {activeTab === 'models' && (
             <>
               <div className="settings-section">
+                <div className="section-label">{zh ? 'ONNX Runtime 原生推理引擎' : 'ONNX Runtime Native Inference Engine'}</div>
+                <div className="onnx-runtime-bar">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span
+                        className={`onnx-status-dot ${modelsSnap?.onnxRuntime?.available ? 'ready' : 'fallback'}`}
+                      />
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>
+                        {modelsSnap?.onnxRuntime?.available
+                          ? zh
+                            ? `ONNX Runtime 已就绪 (C API v${modelsSnap.onnxRuntime.apiVersion || 17})`
+                            : `ONNX Runtime Ready (C API v${modelsSnap.onnxRuntime.apiVersion || 17})`
+                          : zh
+                            ? '未检测到 ONNX Runtime（自动降级内建 CV 分析）'
+                            : 'ONNX Runtime Not Detected (Fallback Built-in CV)'}
+                      </span>
+                    </div>
+                    <div className="mono settings-hint" style={{ marginTop: 3, wordBreak: 'break-all' }}>
+                      {modelsSnap?.onnxRuntime?.path
+                        ? modelsSnap.onnxRuntime.path
+                        : zh
+                          ? '可手动指定本机 onnxruntime.dll / libonnxruntime，或放入 Models/runtime/ 目录自动启用 YuNet / CLIP / Aesthetic 神经网络推理'
+                          : 'Pick onnxruntime.dll / libonnxruntime or place it in Models/runtime/ to enable live YuNet / CLIP / Aesthetic inference'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                    <button type="button" className="tool-btn" onClick={() => void handlePickOnnxRuntime()}>
+                      {zh ? '选择 onnxruntime' : 'Select Runtime'}
+                    </button>
+                    {modelsSnap?.customOnnxRuntimePath && (
+                      <button type="button" className="tool-btn" onClick={() => void handleResetOnnxRuntime()}>
+                        {zh ? '自动探测' : 'Auto'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="settings-section">
                 <div className="section-label">{zh ? '本地 AI 模型存储与下载源' : 'Local AI Model Storage & Mirror'}</div>
                 <div className="models-summary-bar">
                   <div style={{ minWidth: 0 }}>
@@ -1061,7 +1118,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.5.0'}</span>
+                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.6.0'}</span>
                       </div>
                       <div className="settings-hint" style={{ marginTop: 3 }}>
                         {updaterStateLabel(updater)}
