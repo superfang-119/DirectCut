@@ -1072,10 +1072,15 @@ async function main() {
       fps: FPS,
       hdr: false
     })
-    await mcp.callTool('add_track', { kind: 'video' }) // V2
-    await mcp.callTool('add_track', { kind: 'video' }) // V3
-    await mcp.callTool('add_track', { kind: 'video' }) // V4
-    await mcp.callTool('add_track', { kind: 'audio' }) // A2
+    const projInfoRes = await mcp.callTool('get_project', {})
+    const curVideoTracks = (projInfoRes.parsed?.videoTracks || projInfoRes.parsed?.project?.videoTracks || []).length
+    const curAudioTracks = (projInfoRes.parsed?.audioTracks || projInfoRes.parsed?.project?.audioTracks || []).length
+    for (let i = curVideoTracks; i < 4; i++) {
+      await mcp.callTool('add_track', { kind: 'video' })
+    }
+    for (let i = curAudioTracks; i < 2; i++) {
+      await mcp.callTool('add_track', { kind: 'audio' })
+    }
     await sleep(500)
 
     // Step 3: 导入全部真实素材、按 5 大分类归档并等待缩略图解码完成（供 Editroom Prop 1 缩略图飞轨卡片复用！）
