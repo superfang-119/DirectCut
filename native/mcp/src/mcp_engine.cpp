@@ -163,7 +163,11 @@ nlohmann::json McpEngine::compute_draft_diff_locked(const std::string& token) co
             if (bit->second->transition_in != c.transition_in) fields.push_back("transition");
             if (bit->second->transform != c.transform) fields.push_back("transform");
             if (bit->second->speed != c.speed || bit->second->ramp != c.ramp) fields.push_back("speed");
-            if (bit->second->green_screen != c.green_screen || bit->second->mask != c.mask || bit->second->voice_isolation != c.voice_isolation) fields.push_back("effects");
+            if (bit->second->green_screen != c.green_screen || bit->second->mask != c.mask || bit->second->voice_isolation != c.voice_isolation ||
+                bit->second->fx_stack != c.fx_stack) fields.push_back("effects");
+            if (bit->second->keyframes != c.keyframes) fields.push_back("keyframes");
+            if (bit->second->flex_crop != c.flex_crop || bit->second->background_fill != c.background_fill) fields.push_back("layout");
+            if (bit->second->multicam_group_id != c.multicam_group_id || bit->second->multicam_angle_index != c.multicam_angle_index) fields.push_back("multicam");
             modified.push_back({{"id", c.id}, {"name", cur.clip_name(c)}, {"changes", fields}, {"fields", fields}});
         }
     }
@@ -330,9 +334,7 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
     if (c.fade_out > 0.0) d["fade_out"] = round3(c.fade_out);
     if (c.fade_out_curve.has_value()) d["fade_out_curve"] = curve_str(*c.fade_out_curve);
     if (c.transition_in.has_value()) {
-        const std::string tk = (c.transition_in->kind == TransitionKind::DipToBlack) ? "dipToBlack"
-            : (c.transition_in->kind == TransitionKind::Wipe ? "wipe" : "dissolve");
-        d["transition_in"] = {{"kind", tk}, {"duration", round3(c.transition_in->duration)}};
+        d["transition_in"] = {{"kind", transition_kind_to_string(c.transition_in->kind)}, {"duration", round3(c.transition_in->duration)}};
     }
     if (c.kind == ClipKind::Text) {
         d["text"] = c.text.text;
@@ -352,6 +354,9 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
             {"x", round3(c.transform->x)},
             {"y", round3(c.transform->y)}
         };
+        if (std::abs(c.transform->rotation) > 1e-6) tj["rotation"] = round3(c.transform->rotation);
+        if (std::abs(c.transform->scale_x - 1.0) > 1e-6) tj["scale_x"] = round3(c.transform->scale_x);
+        if (std::abs(c.transform->scale_y - 1.0) > 1e-6) tj["scale_y"] = round3(c.transform->scale_y);
         if (c.transform->zoom.has_value()) {
             const auto& z = *c.transform->zoom;
             nlohmann::json zj = {{"mode", z.mode}, {"smooth", z.smooth}};
@@ -429,6 +434,52 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
         if (std::abs(g.midtones_level) > 1e-6) gd["midtones_level"] = round3(g.midtones_level);
         if (std::abs(g.highlights_level) > 1e-6) gd["highlights_level"] = round3(g.highlights_level);
         d["grade"] = gd;
+    }
+    if (c.fx_stack.has_value() && !c.fx_stack->empty()) {
+        nlohmann::json fx_arr = nlohmann::json::array();
+        for (const auto& fx : *c.fx_stack) {
+            nlohmann::json pj = nlohmann::json::object();
+            for (const auto& [pk, pv] : fx.params) pj[pk] = round3(pv);
+            fx_arr.push_back({
+                {"id", fx.id}, {"kind", fx.kind}, {"enabled", fx.enabled},
+                {"intensity", round3(fx.intensity)}, {"params", pj}
+            });
+        }
+        d["fx_stack"] = std::move(fx_arr);
+    }
+    if (c.keyframes.has_value() && !c.keyframes->empty()) {
+        nlohmann::json kfj = nlohmann::json::object();
+        for (const auto& [prop, pts] : *c.keyframes) {
+            if (pts.empty()) continue;
+            nlohmann::json parr = nlohmann::json::array();
+            for (const auto& pt : pts) {
+                nlohmann::json pj = {{"time", round3(pt.time)}, {"value", pt.value}, {"easing", pt.easing}};
+                if (pt.handle_out.has_value()) pj["handle_out"] = nlohmann::json::array({(*pt.handle_out)[0], (*pt.handle_out)[1]});
+                if (pt.handle_in.has_value()) pj["handle_in"] = nlohmann::json::array({(*pt.handle_in)[0], (*pt.handle_in)[1]});
+                parr.push_back(std::move(pj));
+            }
+            kfj[prop] = std::move(parr);
+        }
+        if (!kfj.empty()) d["keyframes"] = std::move(kfj);
+    }
+    if (c.flex_crop.has_value() && !c.flex_crop->is_identity()) {
+        const auto& fc = *c.flex_crop;
+        d["flex_crop"] = {
+            {"top", round3(fc.top)}, {"bottom", round3(fc.bottom)},
+            {"left", round3(fc.left)}, {"right", round3(fc.right)},
+            {"corner_radius", round3(fc.corner_radius)}
+        };
+    }
+    if (c.background_fill.has_value() && c.background_fill->is_active()) {
+        const auto& bf = *c.background_fill;
+        d["background_fill"] = {
+            {"mode", bf.mode}, {"blur_radius", round3(bf.blur_radius)},
+            {"dim", round3(bf.dim)}, {"color", rgba_to_hex(bf.color)}
+        };
+    }
+    if (c.multicam_group_id.has_value() && !c.multicam_group_id->empty()) {
+        d["multicam_group_id"] = *c.multicam_group_id;
+        if (c.multicam_angle_index.has_value()) d["multicam_angle_index"] = *c.multicam_angle_index;
     }
     return d;
 }
@@ -512,6 +563,42 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
             ? round3(p.captions->style.outline_width.value_or(5.0))
             : 0.0;
         if (p.captions->style.outline_color.has_value())   cap_j["outline_color"] = rgba_j(*p.captions->style.outline_color);
+        if (p.captions->style.preset.has_value())          cap_j["preset"] = *p.captions->style.preset;
+        if (p.captions->style.motion.has_value())          cap_j["motion"] = *p.captions->style.motion;
+        if (p.captions->style.anchor.has_value())          cap_j["anchor"] = *p.captions->style.anchor;
+        if (p.captions->style.pill_bg.has_value())         cap_j["pill_bg"] = *p.captions->style.pill_bg;
+        if (p.captions->style.pill_color.has_value())      cap_j["pill_color"] = rgba_j(*p.captions->style.pill_color);
+        if (p.captions->style.pill_radius.has_value())     cap_j["pill_radius"] = round3(*p.captions->style.pill_radius);
+        if (p.captions->style.bilingual_enabled.has_value()) {
+            cap_j["bilingual_enabled"] = *p.captions->style.bilingual_enabled;
+            cap_j["source_fingerprint"] = compute_captions_source_fingerprint(p);
+            cap_j["translation_stale"] = is_bilingual_translation_stale(p);
+        }
+        if (p.captions->style.bilingual_lines.has_value() && !p.captions->style.bilingual_lines->empty()) {
+            nlohmann::json bl = nlohmann::json::object();
+            for (const auto& [bk, bv] : *p.captions->style.bilingual_lines) bl[bk] = bv;
+            cap_j["bilingual_lines"] = std::move(bl);
+        }
+        if (p.captions->style.translation_fingerprint.has_value()) {
+            cap_j["translation_fingerprint"] = *p.captions->style.translation_fingerprint;
+        }
+    }
+
+    nlohmann::json mc_groups_j = nlohmann::json::array();
+    if (p.multicam_groups.has_value()) {
+        for (const auto& g : *p.multicam_groups) {
+            nlohmann::json angs = nlohmann::json::array();
+            for (const auto& a : g.angles) {
+                angs.push_back({
+                    {"angle_index", a.angle_index}, {"asset_id", a.asset_id}, {"name", a.name},
+                    {"offset_sec", std::round(a.offset_sec * 10000.0) / 10000.0},
+                    {"confidence", round3(a.confidence)}, {"muted", a.muted}
+                });
+            }
+            mc_groups_j.push_back({
+                {"id", g.id}, {"name", g.name}, {"sync_method", g.sync_method}, {"angles", angs}
+            });
+        }
     }
 
     nlohmann::json folders_j = nlohmann::json::array();
@@ -536,7 +623,8 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
         {"captions", cap_j},
         {"folders", folders_j},
         {"hidden_media", hidden_j},
-        {"caption_fixes", cap_fixes_j}
+        {"caption_fixes", cap_fixes_j},
+        {"multicam_groups", mc_groups_j}
     };
 }
 
@@ -656,6 +744,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (auto out = dispatch_media_ai_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_effects_export_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_v190_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
+    if (auto out = dispatch_v200_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
 
     // ---- 1. get_project ----
     if (name == "get_project") {
@@ -892,9 +981,34 @@ nlohmann::json McpEngine::execute_tool_locked(
             }
         }
         if (args.contains("tool") && args["tool"].is_string()) {
-            const std::string v = to_lower(args["tool"].get<std::string>());
-            if (v != "select" && v != "blade") throw ToolError("tool is select or blade.");
-            patch["tool"] = v;
+            const std::string v = to_lower(trim_str(args["tool"].get<std::string>()));
+            if (v == "select") {
+                patch["tool"] = "select";
+                patch["active_tool"] = "select";
+            } else if (v == "blade" || v == "razor") {
+                patch["tool"] = "blade";
+                patch["active_tool"] = "razor";
+            } else if (v == "slip") {
+                patch["tool"] = "slip";
+                patch["active_tool"] = "slip";
+            } else {
+                throw ToolError("tool is select, blade, razor or slip.");
+            }
+        }
+        if (args.contains("active_tool") && args["active_tool"].is_string()) {
+            const std::string v = to_lower(trim_str(args["active_tool"].get<std::string>()));
+            if (v == "select") {
+                patch["active_tool"] = "select";
+                patch["tool"] = "select";
+            } else if (v == "razor" || v == "blade") {
+                patch["active_tool"] = "razor";
+                patch["tool"] = "blade";
+            } else if (v == "slip") {
+                patch["active_tool"] = "slip";
+                patch["tool"] = "slip";
+            } else {
+                throw ToolError("active_tool is select, razor or slip.");
+            }
         }
         if (args.contains("theme") && args["theme"].is_string()) {
             const std::string v = to_lower(args["theme"].get<std::string>());
@@ -942,8 +1056,8 @@ nlohmann::json McpEngine::execute_tool_locked(
             const std::string v = to_lower(args["modal"].get<std::string>());
             if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" &&
                 v != "health" && v != "settings" && v != "cases" && v != "models" &&
-                v != "versions" && v != "transcript") {
-                throw ToolError("modal is none, export, mcp, magic, shortcuts, health, settings, cases, models, versions or transcript.");
+                v != "versions" && v != "transcript" && v != "gallery" && v != "multicam") {
+                throw ToolError("modal is none, export, mcp, magic, shortcuts, health, settings, cases, models, versions, transcript, gallery or multicam.");
             }
             patch["modal"] = v;
         }
@@ -956,6 +1070,9 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         if (args.contains("show_guides") && args["show_guides"].is_boolean()) {
             patch["show_guides"] = args["show_guides"].get<bool>();
+        }
+        if (args.contains("show_safe_zones") && args["show_safe_zones"].is_boolean()) {
+            patch["show_safe_zones"] = args["show_safe_zones"].get<bool>();
         }
         if (args.contains("time_style") && args["time_style"].is_string()) {
             const std::string v = to_lower(trim_str(args["time_style"].get<std::string>()));
@@ -1006,7 +1123,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "1.9.0"},
+            {"version", "2.0.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},
@@ -1643,6 +1760,7 @@ nlohmann::json McpEngine::execute_tool_locked(
             {"edit.selectAll", "Ctrl+A"},
             {"tool.select", "V"},
             {"tool.blade", "B"},
+            {"tool.slip", "Y"},
             {"view.zoomIn", "Ctrl+="},
             {"view.zoomOut", "Ctrl+-"},
             {"view.zoomFit", "Shift+Z"},
@@ -1753,7 +1871,7 @@ nlohmann::json McpEngine::execute_tool_locked(
             return json_content({
                 {"action", "about"},
                 {"app_name", "DirectCut"},
-                {"version", "1.9.0"},
+                {"version", "2.0.0"},
                 {"license", "MIT"},
                 {"mcp_tools", tool_definitions().size()},
                 {"engine", "C++20 + wgpu-native WGSL + FFmpeg 9.1 LGPL 2.1+ + miniaudio + dynamic ONNX Runtime"},
@@ -1767,7 +1885,7 @@ nlohmann::json McpEngine::execute_tool_locked(
                 {"ok", true},
                 {"checked", true},
                 {"packaged", false},
-                {"current_version", "1.9.0"},
+                {"current_version", "2.0.0"},
                 {"update_available", false},
                 {"auto_check", updater_auto_check_},
                 {"note", "Headless/unpackaged mode skips remote update network polling."}
@@ -1786,8 +1904,8 @@ nlohmann::json McpEngine::execute_tool_locked(
         // status
         return json_content({
             {"action", "status"},
-            {"version", "1.9.0"},
-            {"current_version", "1.9.0"},
+            {"version", "2.0.0"},
+            {"current_version", "2.0.0"},
             {"auto_check", updater_auto_check_},
             {"state", "idle"},
             {"update_available", false},

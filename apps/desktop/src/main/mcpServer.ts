@@ -68,7 +68,7 @@ export interface SwarmEvent {
   fromTime?: number
   toTime?: number
   duration?: number
-  transitionKind?: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  transitionKind?: string
   gradeDelta?: SwarmGradeDelta
   typedText?: string
   gainDb?: number
@@ -103,7 +103,7 @@ export interface MagicShowOp {
   start?: number
   duration?: number
   sourceStart?: number
-  transitionKind?: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  transitionKind?: string
   gradeDelta?: SwarmGradeDelta
   typedText?: string
   gainDb?: number
@@ -395,7 +395,7 @@ export class DesktopMcpServer {
     } catch {
       // fallback
     }
-    return 77
+    return 82
   }
 
   getStatus(): McpServerStatus {

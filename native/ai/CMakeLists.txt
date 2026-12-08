@@ -6,6 +6,7 @@ add_library(directcut_ai STATIC
     src/magic_fastpath.cpp
     src/silence_cutter.cpp
     src/script_transcript_edit.cpp
+    src/vision_multicam.cpp
 )
 
 target_include_directories(directcut_ai PUBLIC

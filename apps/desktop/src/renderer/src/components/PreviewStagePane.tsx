@@ -4,7 +4,7 @@ import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import type { Clip } from '../types/project'
 import { PauseIcon, PlayIcon } from './Icons'
-import { ViewerOverlay } from './ViewerOverlay'
+import { ViewerOverlay, type ActiveCanvasCaption, type SafeZoneRect, type SlipPreviewState } from './ViewerOverlay'
 
 export type ViewerZoomMode = 'fit' | 0.25 | 0.5 | 1 | 2
 
@@ -129,6 +129,10 @@ interface PreviewStagePaneProps {
   viewerCssSize: { w: number; h: number }
   selectedClip: Clip | null
   showGuides: boolean
+  showSafeZones?: boolean
+  safeZones?: SafeZoneRect[]
+  slipPreview?: SlipPreviewState | null
+  activeCaption?: ActiveCanvasCaption | null
   overlayEnabled: boolean
   isPlaying: boolean
   isLooping: boolean
@@ -148,6 +152,11 @@ interface PreviewStagePaneProps {
   meterClipRef: React.RefObject<HTMLSpanElement | null>
   onResetMeterClip: () => void
   onToggleGuides: () => void
+  onToggleSafeZones?: () => void
+  onPlaceTextInSafeZone?: () => void
+  onQuickUpdateCaptionText?: (timeSec: number, nextText: string, commit?: boolean) => void
+  onQuickSelectCaptionPreset?: (presetId: string) => void
+  onAvoidFaceSafeZone?: () => void
   onToggleOverlay: () => void
   onToggleFullscreen: () => void
   onToggleLoop: () => void
@@ -173,6 +182,10 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
   viewerCssSize,
   selectedClip,
   showGuides,
+  showSafeZones = false,
+  safeZones,
+  slipPreview = null,
+  activeCaption = null,
   overlayEnabled,
   isPlaying,
   isLooping,
@@ -192,6 +205,11 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
   meterClipRef,
   onResetMeterClip,
   onToggleGuides,
+  onToggleSafeZones,
+  onPlaceTextInSafeZone,
+  onQuickUpdateCaptionText,
+  onQuickSelectCaptionPreset,
+  onAvoidFaceSafeZone,
   onToggleOverlay,
   onToggleFullscreen,
   onToggleLoop,
@@ -273,6 +291,17 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
           >
             ⊞ {ex.guidesBtn}
           </button>
+          {onToggleSafeZones && (
+            <button
+              type="button"
+              className={`tool-btn ${showSafeZones ? 'active' : ''}`}
+              style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+              onClick={onToggleSafeZones}
+              title={language === 'zh-CN' ? '18×32 人脸避让安全区绿框' : '18×32 Face-Safe Zone Overlay'}
+            >
+              ⬚ {language === 'zh-CN' ? '安全区' : 'Safe'}
+            </button>
+          )}
           <button
             type="button"
             className={`tool-btn ${overlayEnabled ? 'active' : ''}`}
@@ -331,9 +360,18 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
           <ViewerOverlay
             width={displaySize.w}
             height={displaySize.h}
+            language={language}
             selectedClip={selectedClip}
             showGuides={showGuides}
+            showSafeZones={showSafeZones}
+            safeZones={safeZones}
+            slipPreview={slipPreview}
+            activeCaption={activeCaption}
             overlayEnabled={overlayEnabled && !sourcePreviewBadge && !fullscreenViewer}
+            onQuickUpdateCaptionText={onQuickUpdateCaptionText}
+            onQuickSelectCaptionPreset={onQuickSelectCaptionPreset}
+            onAvoidFaceSafeZone={onAvoidFaceSafeZone}
+            onPlaceTextInSafeZone={onPlaceTextInSafeZone}
             onUpdateClipLive={onUpdateClipLive}
             onCommit={onCommit}
             labels={{

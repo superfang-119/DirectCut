@@ -392,18 +392,18 @@ function sendMenuAction(action: string, payload?: unknown): void {
 function showAboutDialog(): void {
   const prefs = loadAppPrefs()
   const isZh = (prefs.language || '').toLowerCase().startsWith('zh')
-  const ver = getEngineStatus().version || '1.9.0'
+  const ver = getEngineStatus().version || '2.0.0'
   const opts = {
     type: 'info' as const,
     title: isZh ? `关于 ${BRAND_NAME}` : `About ${BRAND_NAME}`,
     message: `${BRAND_NAME} v${ver}`,
     detail: isZh
       ? '开源跨平台专业视频剪辑工作台（MIT 许可证，100% 双向兼容 .room 与 .dcut 工程）\n' +
-        '原生引擎：C++20 + wgpu-native WGSL 16-bit 线性 HDR 管线 + WASAPI/CoreAudio + 77 MCP 工具。\n\n' +
+        '原生引擎：C++20 + wgpu-native WGSL 16-bit 线性 HDR 管线 + WASAPI/CoreAudio + 82 MCP 工具。\n\n' +
         '开源致谢（LGPL 2.1+ 合规声明）：\n' +
         '本软件动态链接 FFmpeg 9.1（LGPL 2.1+，未启用 GPL/nonfree 组件）与 wgpu-native（MIT/Apache-2.0）。'
       : 'Open-source cross-platform video editor (MIT License, 100% compatible with .room & .dcut projects)\n' +
-        'Native engine: C++20 + wgpu-native WGSL 16-bit linear HDR + WASAPI/CoreAudio + 77 MCP tools.\n\n' +
+        'Native engine: C++20 + wgpu-native WGSL 16-bit linear HDR + WASAPI/CoreAudio + 82 MCP tools.\n\n' +
         'Third-Party Acknowledgements (LGPL 2.1+ Notice):\n' +
         'Dynamically linked against FFmpeg 9.1 (LGPL 2.1+, no GPL/nonfree components) and wgpu-native (MIT/Apache-2.0).',
     buttons: [isZh ? '确定' : 'OK'],
@@ -1659,7 +1659,22 @@ app.whenReady().then(() => {
   ipcMain.handle('color:builtin-looks', () => {
     const addon = getNativeAddon()
     if (!addon) {
-      return ['Warm film', 'Golden hour', 'Film print', 'Teal and orange', 'Pastel', 'Bleach bypass', 'Mono', 'Cool night']
+      return [
+      'Warm film',
+      'Golden hour',
+      'Film print',
+      'Teal and orange',
+      'Pastel',
+      'Bleach bypass',
+      'Mono',
+      'Cool night',
+      'Classic Chrome',
+      'Portra 400',
+      'Velvia 50',
+      'Ricoh GR',
+      'Kodak Gold 200',
+      'CineStill 800T'
+    ]
     }
     return addon.getBuiltInLooks()
   })
@@ -2346,7 +2361,7 @@ app.whenReady().then(() => {
     loadCaseTemplate(caseId, mode)
   )
 
-  // v1.9.0: Direct desktop-UI bridge to Wave 1 native MCP tools (#73-#77 + QA/Scopes)
+  // v2.0.0: Direct desktop-UI bridge to native MCP tools (Wave 1 #73-#77 + Wave 2 #78-#82 + core edit tools)
   const ALLOWED_DESKTOP_MCP_TOOLS = new Set([
     'script_edit',
     'transcript_edit',
@@ -2354,7 +2369,17 @@ app.whenReady().then(() => {
     'view_contact_sheet',
     'manage_versions',
     'get_scopes',
-    'transcribe_media'
+    'transcribe_media',
+    'set_fx_stack',
+    'manage_keyframes',
+    'apply_layout_and_reframe',
+    'track_and_safe_zones',
+    'multicam_edit',
+    'set_transition',
+    'set_grade',
+    'set_captions',
+    'quick_timeline_ops',
+    'set_transform'
   ])
 
   ipcMain.handle('mcp:call-tool', async (_ev, toolName: string, toolArgs: Record<string, unknown> = {}) => {

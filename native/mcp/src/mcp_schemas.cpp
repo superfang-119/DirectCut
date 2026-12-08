@@ -52,15 +52,19 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "DirectCut is an AI-native cross-platform video editor where 100% of software capabilities (77 MCP tools) are agent-controllable. Times are in seconds. "
+        "DirectCut is an AI-native cross-platform video editor where 100% of software capabilities (82 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
         "Start with get_workspace_state, get_project and list_media (or call load_demo_media for built-in MiniMax H3 samples). "
+        "Use set_fx_stack for 18 real-time WGSL visual FX, set_transition for 16 cinematic transitions, list_looks & set_grade for 14 film looks + .cube LUTs, "
+        "set_captions for 18 viral caption templates / 5 motions / 3x3 anchors / bilingual staleness tracking, manage_keyframes for 9-property cubic Bezier keyframes (exact de Casteljau split), "
+        "apply_layout_and_reframe for FlexCrop / BackgroundFill / 8 named split-PiP-grid layouts / Auto-Reframe, track_and_safe_zones for 18x32 face-avoiding safe zones & two-level pyramid NCC tracking, "
+        "and multicam_edit for 3-tier timecode/clock/audio-NCC sync & reversible live camera switching. "
         "Use script_edit for frame-free timeline.md read/plan/apply editing, transcript_edit for word-level deletion/filler cleanup/silence compression (linked A/V), "
         "verify_export_qa for single-pass export black/freeze/silence/clipping QA, view_contact_sheet for labeled multi-frame contact sheets, manage_versions for named/auto snapshots, "
         "organize_media for folders/hidden media/disk watchers, magic_director for offline fast-path & Choreographer V2 DAG cuts, "
-        "quick_timeline_ops for loudness leveling/crop_project/reverse_copy, remove_silences for ripple jump-cutting (Silero-VAD ONNX preferred), "
+        "quick_timeline_ops for loudness leveling/crop_project/reverse_copy/slip, remove_silences for ripple jump-cutting (Silero-VAD ONNX preferred), "
         "get_scopes & get_telemetry for 3-zone color/12-hue video scopes/audio meters/staging ring stats, import_export_captions (.srt/.vtt), "
         "copy_attributes, project_health_check, manage_tabs, manage_shortcuts, model_manager, and app_updater. "
         "Use batch_edit for atomic multi-step edits, draft_session for speculative diffing, set_ui_state for full live UI preference control, and export (MP4/WAV/FCPXML 1.10).";
@@ -199,8 +203,9 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_id"}));
 
     arr.push_back(make_tool("set_captions", "Set captions",
-        "Adds, styles, edits, word-fixes or removes speech captions synced to captioned clips.",
+        "Adds, styles (18 viral presets, 5 motions, 3x3 anchors, pill background, bilingual subtitles & staleness fingerprint), edits, word-fixes or removes speech captions synced to captioned clips.",
         {
+            {"action", {{"type", "string"}, {"enum", {"list_presets"}}, {"description", "Optional query action: pass list_presets to list all 18 viral caption templates."}}},
             {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Clips to caption or un-caption."}}},
             {"remove", bool_prop("Remove captions instead.")},
             {"size", num_prop("Text size, 28...140 (default 64).")},
@@ -211,6 +216,17 @@ nlohmann::json McpEngine::tool_definitions() {
             {"outline", bool_prop("Enable/disable caption outline (also accepts legacy numeric stroke width).")},
             {"outline_width", num_prop("Caption outline stroke width in px (0..40, default 5 when outline is on).")},
             {"outline_color", str_prop("Caption outline hex color, e.g. #000000.")},
+            {"preset", {{"type", "string"}, {"enum", {"default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean", "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream", "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft", "cyber_cyan", "editorial_serif"}}}},
+            {"motion", {{"type", "string"}, {"enum", {"none", "fade_up", "pop", "word_pop", "karaoke_pulse"}}}},
+            {"anchor", {{"type", "string"}, {"enum", {"top_left", "top_center", "top_right", "middle_left", "center", "middle_right", "bottom_left", "bottom_center", "bottom_right"}}}},
+            {"pill_bg", bool_prop("Enable rounded pill box background behind captions.")},
+            {"pill_color", str_prop("Pill background color hex (#RRGGBB) or {r,g,b,a}.")},
+            {"pill_radius", num_prop("Pill corner radius in px (0..64).")},
+            {"bilingual_enabled", bool_prop("Enable bilingual secondary subtitle rendering.")},
+            {"bilingual_lines", {{"type", "object"}, {"description", "Map of primary text (or timestamp key) to translated secondary line; empty string deletes an entry."}}},
+            {"translation_fingerprint", str_prop("Source caption fingerprint recorded when bilingual lines were translated.")},
+            {"update_fingerprint", bool_prop("Set translation_fingerprint to the current source caption fingerprint automatically.")},
+            {"clear_bilingual", bool_prop("Clear all bilingual lines and translation_fingerprint.")},
             {"hidden", bool_prop("Hide or show the caption track.")},
             {"edit", {{"type", "array"}, {"description", "Caption overrides by timeline time (pass empty text \"\" to delete override at that timestamp)."}, {"items", {
                 {"type", "object"},
@@ -260,7 +276,7 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_ids"}));
 
     arr.push_back(make_tool("list_looks", "List looks",
-        "The built-in looks for set_grade.", nlohmann::json::object(), {}, true));
+        "Lists all 14 built-in film & color looks for set_grade (8 original + Classic Chrome, Portra 400, Velvia 50, Ricoh GR, Kodak Gold 200, CineStill 800T).", nlohmann::json::object(), {}, true));
 
     arr.push_back(make_tool("set_audio", "Set level and fades",
         "Sets a clip's gain_db (-60..12), fade_in / fade_out durations and fade curves.",
@@ -275,10 +291,14 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_id"}));
 
     arr.push_back(make_tool("set_transition", "Set transition",
-        "Sets a transition into a clip from the touching clip before it on the same track.",
+        "Sets one of 16 real-time WGSL cinematic transitions into a clip from the touching clip before it on the same track (accepts camelCase or snake_case).",
         {
             {"clip_id", str_prop("The later clip's id.")},
-            {"kind", {{"type", "string"}, {"enum", {"dissolve", "dipToBlack", "wipe", "none"}}}},
+            {"kind", {{"type", "string"}, {"enum", {
+                "dissolve", "dipToBlack", "wipe", "whipPanLeft", "whipPanRight",
+                "anticipationZoom", "impactShake", "rackFocus", "burnDissolve", "pageCurl",
+                "glitchCut", "flashWhite", "zoomBlur", "slideLeft", "slideUp", "irisCircle", "none"
+            }}}},
             {"duration", num_prop("Seconds (default 0.5).")}
         },
         {"clip_id", "kind"}));
@@ -397,11 +417,14 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"clip_id"}));
 
-    arr.push_back(make_tool("set_transform", "Position, scale and zoom",
-        "Moves, scales and animates zoom / pan / tilt on a video, image or solid clip.",
+    arr.push_back(make_tool("set_transform", "Position, scale, rotation and zoom",
+        "Moves, scales (uniform or non-uniform scale_x/scale_y), rotates (degrees) and animates zoom / pan / tilt on a video, image or solid clip.",
         {
             {"clip_id", str_prop("A clip's id.")},
-            {"scale", num_prop("Scale factor (0.05..10).")},
+            {"scale", num_prop("Uniform scale factor (0.05..10).")},
+            {"scale_x", num_prop("Independent horizontal scale multiplier (0.05..10, default 1).")},
+            {"scale_y", num_prop("Independent vertical scale multiplier (0.05..10, default 1).")},
+            {"rotation", num_prop("Clockwise rotation angle in degrees (-360..360, default 0).")},
             {"x", num_prop("Horizontal offset.")},
             {"y", num_prop("Vertical offset.")},
             {"focus_x", num_prop("Focus point X (0..1).")},
@@ -577,7 +600,8 @@ nlohmann::json McpEngine::tool_definitions() {
         "Controls the live DirectCut desktop workspace UI: clip selection, active tool, theme, interface language (en/zh-CN/ja/fr/de/ko), strip/snap/sticky modes, media filter, active folder, hidden media visibility, search box, modals and status toast.",
         {
             {"selected_clip_id", str_prop("Clip id to select in timeline & inspector, or \"none\" to clear selection.")},
-            {"tool", {{"type", "string"}, {"enum", {"select", "blade"}}}},
+            {"tool", {{"type", "string"}, {"enum", {"select", "blade", "razor", "slip"}}}},
+            {"active_tool", {{"type", "string"}, {"enum", {"select", "razor", "slip"}}}},
             {"theme", {{"type", "string"}, {"enum", {"dark", "grey", "amber", "light", "system"}}}},
             {"language", {{"type", "string"}, {"enum", {"en", "zh-CN", "ja", "fr", "de", "ko"}}}},
             {"strip_mode", bool_prop("Toggle minimal monochrome strip mode on timeline.")},
@@ -587,9 +611,10 @@ nlohmann::json McpEngine::tool_definitions() {
             {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
             {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models", "versions", "transcript"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models", "versions", "transcript", "gallery", "multicam"}}}},
             {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
             {"show_guides", bool_prop("Show 90% title safe-area & rule-of-thirds overlay guides on the preview canvas.")},
+            {"show_safe_zones", bool_prop("Show 18x32 face-avoiding Top-3 safe-zone green overlay boxes on the preview canvas.")},
             {"time_style", {{"type", "string"}, {"enum", {"timecode", "seconds"}}}},
             {"auto_save", bool_prop("Toggle automatic project saving.")},
             {"hide_magic", bool_prop("Hide or show the Magic AI bar in the desktop UI.")},
@@ -773,15 +798,16 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"action"}));
 
-    arr.push_back(make_tool("quick_timeline_ops", "One-click timeline macros (even out audio, crop project, reverse copy)",
-        "Executes high-level NLE timeline macros: BS.1770-4 loudness leveling across clips (expanding linked audio), cropping the entire project to [start, end], or creating an independent reversed copy of a clip.",
+    arr.push_back(make_tool("quick_timeline_ops", "One-click timeline macros (even out audio, crop project, reverse copy, slip)",
+        "Executes high-level NLE timeline macros: BS.1770-4 loudness leveling across clips (expanding linked audio), cropping the entire project to [start, end], creating an independent reversed copy of a clip, or Slip editing (shifting source_start while preserving timeline start/duration and keeping linked audio synced).",
         {
-            {"action", {{"type", "string"}, {"enum", {"even_out_audio", "crop_project", "reverse_copy"}}}},
+            {"action", {{"type", "string"}, {"enum", {"even_out_audio", "crop_project", "reverse_copy", "slip"}}}},
             {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional clip ids for even_out_audio (defaults to all unlocked audio-bearing clips)."}}},
             {"target_lufs", num_prop("Target loudness in LUFS for even_out_audio (-40..-5, default -16.0).")},
             {"start", num_prop("Crop range start in seconds for crop_project (defaults to project in_point).")},
             {"end", num_prop("Crop range end in seconds for crop_project (defaults to project out_point).")},
-            {"clip_id", str_prop("Source clip id to duplicate and reverse (for reverse_copy).")},
+            {"clip_id", str_prop("Target clip id (for reverse_copy or slip).")},
+            {"slip_delta", num_prop("Source offset delta in seconds for slip (positive moves later into source media, negative earlier; clamped to asset bounds).")},
             {"insert_at", num_prop("Optional timeline insertion start in seconds for reverse_copy (defaults to immediately after source clip).")}
         },
         {"action"}));
@@ -867,6 +893,111 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"action"}));
 
+    // 78..82: DirectCut v2.0.0 Wave 2 Tools (18 WGSL FX Stack, Cubic Bezier Keyframes, FlexCrop/Layouts/Auto-Reframe, Safe Zones & NCC Tracker, Multicam)
+    arr.push_back(make_tool("set_fx_stack", "Manage 18 WGSL per-clip visual FX stack",
+        "Lists all 18 built-in WGSL FX presets (mosaic, gaussian_blur, magnifier, luma_key, handheld_shake, tilt_shift, glow, glitch, rgb_split, light_leak, film_grain, vignette, duotone, fisheye, clarity, posterize, halation, sharpen) or gets, adds, updates, removes, reorders, or clears FX items on a visual clip.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list_presets", "get", "add", "update", "remove", "reorder", "clear"}}}},
+            {"clip_id", str_prop("Target visual clip id (required except for list_presets).")},
+            {"fx_id", str_prop("FX item id (for update, remove, or optional explicit id on add).")},
+            {"index", int_prop("0-based stack index (for add insert position, update or remove).")},
+            {"kind", {{"type", "string"}, {"enum", {"mosaic", "gaussian_blur", "magnifier", "luma_key", "handheld_shake", "tilt_shift", "glow", "glitch", "rgb_split", "light_leak", "film_grain", "vignette", "duotone", "fisheye", "clarity", "posterize", "halation", "sharpen"}}}},
+            {"enabled", bool_prop("Enable or bypass this FX item (default true).")},
+            {"intensity", num_prop("Effect strength 0..1 (default 0.5).")},
+            {"params", {{"type", "object"}, {"description", "Optional numeric effect parameters (e.g. blockSize, radius, zoom, threshold, slices, levels)."}}},
+            {"fx_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Ordered list of FX item ids (for reorder)."}}},
+            {"from_index", int_prop("Source index (for reorder).")},
+            {"to_index", int_prop("Destination index (for reorder).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("manage_keyframes", "9-property cubic Bezier keyframes (de Casteljau split)",
+        "Reads, sets, removes, clears, or evaluates clip-local cubic Bezier keyframes across 9 properties (x, y, scale, scale_x, scale_y, rotation, opacity, volume, blur) with linear/ease_in/ease_out/ease_in_out/bezier handles.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"get", "set", "remove", "clear", "evaluate"}}}},
+            {"clip_id", str_prop("Target clip id.")},
+            {"property", {{"type", "string"}, {"enum", {"x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur"}}}},
+            {"time", num_prop("Clip-local time in seconds (for set, remove or evaluate).")},
+            {"value", num_prop("Target property value (for single-point set).")},
+            {"easing", {{"type", "string"}, {"enum", {"linear", "ease_in", "ease_out", "ease_in_out", "bezier"}}}},
+            {"handle_out", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Outgoing cubic Bezier handle [x, y] (x in 0..1)."}}},
+            {"handle_in", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Incoming cubic Bezier handle [x, y] (x in 0..1)."}}},
+            {"points", {{"type", "array"}, {"description", "Batch array of {time, value, easing, handle_out, handle_in} points (for set)."}, {"items", {{"type", "object"}}}}},
+            {"replace", bool_prop("Replace existing points for property on set (default false).")},
+            {"index", int_prop("Optional point index for remove.")},
+            {"tolerance", num_prop("Time match tolerance in seconds for remove (default 0.02).")},
+            {"times", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Array of clip-local timestamps to batch-evaluate."}}}
+        },
+        {"action", "clip_id"}));
+
+    arr.push_back(make_tool("apply_layout_and_reframe", "FlexCrop, BackgroundFill, 8 named layouts & Auto-Reframe",
+        "Lists or applies 8 named multi-track layouts (split_2h, split_2v, pip_br/bl/tr/tl, grid_2x2, side_by_side_3), configures per-clip FlexCrop (4-edge crop + anti-aliased rounded corners), sets blurred/solid BackgroundFill, or computes dynamic subject Auto-Reframe keyframes.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list_layouts", "set_flex_crop", "set_background_fill", "apply_named_layout", "auto_reframe"}}}},
+            {"clip_id", str_prop("Target clip id (for set_flex_crop, set_background_fill or auto_reframe).")},
+            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional ordered clip ids for apply_named_layout."}}},
+            {"layout", {{"type", "string"}, {"enum", {"split_2h", "split_2v", "pip_br", "pip_bl", "pip_tr", "pip_tl", "grid_2x2", "side_by_side_3"}}}},
+            {"time", num_prop("Timeline time to select active multi-track clips for apply_named_layout (default playhead).")},
+            {"top", num_prop("FlexCrop top edge fraction 0..0.49.")},
+            {"bottom", num_prop("FlexCrop bottom edge fraction 0..0.49.")},
+            {"left", num_prop("FlexCrop left edge fraction 0..0.49.")},
+            {"right", num_prop("FlexCrop right edge fraction 0..0.49.")},
+            {"corner_radius", num_prop("FlexCrop rounded corner radius 0..0.5.")},
+            {"reset", bool_prop("Reset FlexCrop to identity.")},
+            {"mode", {{"type", "string"}, {"enum", {"none", "blur", "solid"}}}},
+            {"blur_radius", num_prop("BackgroundFill blur radius 1..120 (default 24).")},
+            {"dim", num_prop("BackgroundFill dim darkening factor 0..1 (default 0.25).")},
+            {"color", str_prop("BackgroundFill solid color hex (#RRGGBB).")},
+            {"target_aspect", num_prop("Auto-Reframe target aspect ratio (e.g. 0.5625 for 9:16).")},
+            {"shape", {{"type", "string"}, {"enum", {"vertical", "square", "portrait", "landscape"}}}},
+            {"sample_step_sec", num_prop("Auto-Reframe sampling interval in seconds (default 0.5).")},
+            {"ema_alpha", num_prop("Auto-Reframe EMA smoothing alpha 0.05..1 (default 0.30).")},
+            {"dry_run", bool_prop("Compute Auto-Reframe keyframes without modifying the project (default false).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("track_and_safe_zones", "18x32 face-avoiding safe zones & two-level pyramid NCC tracking",
+        "Computes Top-3 largest empty safe zones on an 18x32 face+saliency occupancy grid, automatically repositions captions or titles to avoid faces, or runs two-level pyramid NCC object tracking (stride=4 coarse + stride=1 fine + parabolic sub-pixel fit) and binds keyframes.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"analyze_safe_zones", "apply_caption_avoidance", "place_in_safe_zone", "track_object"}}}},
+            {"time", num_prop("Timeline seconds (default playhead).")},
+            {"clip_id", str_prop("Target clip id (for place_in_safe_zone or track_object).")},
+            {"zone_index", int_prop("Safe zone rank 0..2 for place_in_safe_zone (default 0).")},
+            {"include_saliency_clutter", bool_prop("Include high-frequency visual clutter in occupancy grid (default true).")},
+            {"extra_occupied", {{"type", "array"}, {"description", "Optional extra occupied {x, y, w, h} normalized boxes."}, {"items", {{"type", "object"}}}}},
+            {"init_cx", num_prop("Initial ROI center X 0..1 for track_object (auto-detected if omitted).")},
+            {"init_cy", num_prop("Initial ROI center Y 0..1 for track_object (auto-detected if omitted).")},
+            {"box_w", num_prop("ROI normalized width 0.04..0.8 (default 0.18).")},
+            {"box_h", num_prop("ROI normalized height 0.04..0.8 (default 0.18).")},
+            {"step_sec", num_prop("Tracking frame step in seconds (default 0.20).")},
+            {"start_offset", num_prop("Clip-local start offset in seconds for track_object.")},
+            {"duration", num_prop("Max tracking duration in seconds.")},
+            {"apply_to_clip_id", str_prop("Optional overlay clip id to bind follow x/y keyframes onto.")},
+            {"apply_keyframes", bool_prop("Write tracked x/y keyframes onto apply_to_clip_id or source clip (default true).")},
+            {"mode", {{"type", "string"}, {"enum", {"follow", "center"}}}},
+            {"dry_run", bool_prop("Preview safe-zone plan or tracking points without mutating the project (default false).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("multicam_edit", "Multicam group, 3-tier sync & reversible live camera switching",
+        "Lists, creates, synchronizes (Timecode -> creation_time -> 4kHz/200Hz audio waveform NCC), atomically switches camera angles (preserving master audio by default and fully reversible with zero drift), or dissolves multicam groups.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list_groups", "create_group", "sync_audio", "switch_cam", "dissolve_group"}}}},
+            {"group_id", str_prop("Multicam group id or name (for sync_audio, switch_cam or dissolve_group).")},
+            {"name", str_prop("Group display name (for create_group).")},
+            {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "2+ library asset ids or names (for create_group)."}}},
+            {"sync_method", {{"type", "string"}, {"enum", {"auto", "timecode", "creation_time", "audio", "manual"}}}},
+            {"auto_sync", bool_prop("Run 3-tier sync automatically on create_group (default true).")},
+            {"place_on_timeline", bool_prop("Place Angle 0 clip onto timeline on create_group (default true).")},
+            {"track", str_prop("Target video track for placement (default V1).")},
+            {"start", num_prop("Timeline start for placed multicam clip.")},
+            {"duration", num_prop("Optional placed clip duration.")},
+            {"angle_index", int_prop("0-based target camera angle index (for switch_cam).")},
+            {"time", num_prop("Timeline timestamp at which to switch camera angle (default playhead).")},
+            {"keep_master_audio", bool_prop("Keep master angle audio continuous across camera cuts (default true).")}
+        },
+        {"action"}));
+
     return arr;
 }
 
@@ -906,7 +1037,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "DirectCut"}, {"title", "DirectCut"}, {"version", "1.9.0"}}},
+            {"serverInfo", {{"name", "DirectCut"}, {"title", "DirectCut"}, {"version", "2.0.0"}}},
             {"instructions", instructions()}
         });
     }

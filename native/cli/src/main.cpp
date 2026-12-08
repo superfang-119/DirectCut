@@ -41,6 +41,7 @@
 #include "directcut/editor_model.hpp"
 #include "directcut/fcpxml_exporter.hpp"
 #include "directcut/gpu_compositor.hpp"
+#include "directcut/keyframes.hpp"
 #include "directcut/magic_fastpath.hpp"
 #include "directcut/mcp_engine.hpp"
 #include "directcut/media_engine.hpp"
@@ -49,6 +50,7 @@
 #include "directcut/script_edit.hpp"
 #include "directcut/shared_frame_ring.hpp"
 #include "directcut/text_renderer.hpp"
+#include "directcut/vision_multicam.hpp"
 
 namespace fs = std::filesystem;
 using namespace directcut;
@@ -590,12 +592,12 @@ void test_clip_quality_and_auto_edit(WgpuCompositor& gpu) {
 }
 
 void test_looks_and_cube_lut(WgpuCompositor& gpu) {
-    // 1. Verify all 8 built-in looks (+ Faded) evaluate cleanly and produce distinct signatures.
+    // 1. Verify all 14 built-in looks (+ Faded) evaluate cleanly and produce distinct signatures.
     int valid_looks = 0;
     for (const auto& name : ColorGrade::built_in_looks()) {
         if (apply_built_in_look(name, {0.75, 0.45, 0.25}).has_value()) ++valid_looks;
     }
-    check("LOOK_LUT.all_8_builtin", valid_looks == 8 && apply_built_in_look("Faded", {0.5, 0.5, 0.5}).has_value());
+    check("LOOK_LUT.all_14_builtin", valid_looks == 14 && apply_built_in_look("Faded", {0.5, 0.5, 0.5}).has_value());
 
     // 2. Verify Film print lifts blacks (fade=0.035) & Mono desaturates completely via GPU 32^3 LUT.
     const auto fp_black = apply_built_in_look("Film print", {0.0, 0.0, 0.0}).value();
@@ -1121,7 +1123,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
-    // 2. Real JSON-RPC initialize + tools/list == 77 full-software tools
+    // 2. Real JSON-RPC initialize + tools/list == 82 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
@@ -1130,7 +1132,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
           init_resp.body.find("\"name\":\"DirectCut\"") != std::string::npos &&
           init_resp.body.find("\"title\":\"DirectCut\"") != std::string::npos &&
-          init_resp.body.find("\"version\":\"1.9.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"2.0.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1142,7 +1144,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_77", tool_count == 77, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_82", tool_count == 82, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1154,7 +1156,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     // 3. Full workflow across MCP tools + image responses + transcript/notes search
     const auto r_looks = rpc_tool("list_looks", nlohmann::json::object());
     const auto looks_arr = nlohmann::json::parse(r_looks["content"][0]["text"].get<std::string>());
-    check("MCP_TOOLS.list_looks_8", !r_looks.value("isError", true) && looks_arr.size() == 8);
+    check("MCP_TOOLS.list_looks_14", !r_looks.value("isError", true) && looks_arr.size() == 14);
 
     const auto r_imp = rpc_tool("import_media", {{"paths", nlohmann::json::array({synth_mp4})}});
     const auto imp_j = nlohmann::json::parse(r_imp["content"][0]["text"].get<std::string>());
@@ -1318,8 +1320,8 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 77 &&
-          ws_j.value("version", "") == "1.9.0");
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 82 &&
+          ws_j.value("version", "") == "2.0.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1976,7 +1978,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.9.0" && ws_j.value("tool_count", 0) == 77 &&
+              ws_j.value("version", "") == "2.0.0" && ws_j.value("tool_count", 0) == 82 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -4863,7 +4865,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "1.9.0") version_131_ok = true;
+                if (wj.value("version", "") == "2.0.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -6892,8 +6894,8 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
                               names.count("get_telemetry") && names.count("quick_timeline_ops") &&
                               names.count("manage_shortcuts") && names.count("app_updater");
         check("V180_MCP72.tools_list_and_version_180",
-              names.size() == 77 && srv_name == "DirectCut" && srv_title == "DirectCut" &&
-              ver == "1.9.0" && inst.find("77 MCP tools") != std::string::npos && has_new6,
+              names.size() == 82 && srv_name == "DirectCut" && srv_title == "DirectCut" &&
+              ver == "2.0.0" && inst.find("82 MCP tools") != std::string::npos && has_new6,
               "count=" + std::to_string(names.size()) + " name=" + srv_name + " ver=" + ver);
     }
 
@@ -7131,10 +7133,10 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
         auto [u6_ok, u6_j] = call_tool_json("app_updater", {{"action", "about"}});
         check("V180_MCP72.app_updater_all_actions",
               u1_ok && u2_ok && u3_ok && u4_ok && u5_ok && u6_ok &&
-              u1_j.value("current_version", "") == "1.9.0" &&
+              u1_j.value("current_version", "") == "2.0.0" &&
               u2_j.value("auto_check", true) == false &&
-              u6_j.value("version", "") == "1.9.0" &&
-              u6_j.value("mcp_tools", 0) == 77 &&
+              u6_j.value("version", "") == "2.0.0" &&
+              u6_j.value("mcp_tools", 0) == 82 &&
               u6_j.value("license", "") == "MIT");
     }
 
@@ -7418,8 +7420,8 @@ void test_v190_wave1_suite(WgpuCompositor& gpu) {
         }
         const bool has_vad_slot = mm_ok && mm_j.contains("active") && mm_j["active"].contains("vad_onnx");
         check("V190_WAVE1.mcp77_tools_modals_and_8models_silero",
-              names.size() == 77 && has_new5 &&
-              init["result"]["serverInfo"].value("version", "") == "1.9.0" &&
+              names.size() == 82 && has_new5 &&
+              init["result"]["serverInfo"].value("version", "") == "2.0.0" &&
               mv_ok && mv_j["ui_state"].value("modal", "") == "versions" &&
               mt_ok && mt_j["ui_state"].value("modal", "") == "transcript" &&
               mm_ok && mm_j["models"].size() == 8 && has_silero && has_vad_slot,
@@ -8080,8 +8082,1060 @@ void test_v190_wave1_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_v200_wave2_suite(WgpuCompositor& gpu) {
+    std::cerr << "--- DirectCut v2.0.0 Wave 2 (82 MCP Tools, 18 WGSL FX, 16 Transitions, 14 Looks, 18 Viral Captions, Cubic Bezier Keyframes, FlexCrop/Layouts/Auto-Reframe, 18x32 Safe Zones & NCC Tracker, Multicam & Slip) Suite ---\n";
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_v200_wave2_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    DecoderPool decoders(4);
+    McpEngine engine(decoders, gpu);
+
+    auto call_json = [&](const std::string& name, const nlohmann::json& args) -> std::pair<bool, nlohmann::json> {
+        const auto r = engine.call_tool(name, args, "V200-Test");
+        const bool ok = !r.value("isError", true);
+        if (r.contains("content") && r["content"].is_array() && !r["content"].empty()) {
+            const std::string txt = r["content"][0].value("text", "");
+            try {
+                return {ok, nlohmann::json::parse(txt)};
+            } catch (...) {
+                return {ok, nlohmann::json{{"text", txt}}};
+            }
+        }
+        return {ok, r};
+    };
+
+    // 1. Exact 82 MCP tools + v2.0.0 + new UI fields (gallery/multicam/active_tool=slip/show_safe_zones) + .room compat
+    {
+        const auto init = engine.dispatch_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+            {"params", {{"protocolVersion", "2025-06-18"}, {"clientInfo", {{"name", "v200-client"}, {"version", "1.0"}}}}}
+        }, "V200-Test").response;
+        const auto list = engine.dispatch_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"}, {"params", nlohmann::json::object()}
+        }, "V200-Test").response;
+        std::unordered_set<std::string> names;
+        if (list.contains("result") && list["result"].contains("tools")) {
+            for (const auto& t : list["result"]["tools"]) {
+                if (t.contains("name") && t["name"].is_string()) names.insert(t["name"].get<std::string>());
+            }
+        }
+        const bool has_new5 = names.count("set_fx_stack") && names.count("manage_keyframes") &&
+                              names.count("apply_layout_and_reframe") && names.count("track_and_safe_zones") &&
+                              names.count("multicam_edit");
+
+        const auto [u1_ok, u1_j] = call_json("set_ui_state", {{"modal", "gallery"}, {"active_tool", "slip"}, {"show_safe_zones", true}});
+        const auto [u2_ok, u2_j] = call_json("set_ui_state", {{"modal", "multicam"}});
+        const auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
+
+        // Legacy .room zero-pollution check: default Project must NOT emit any Wave 2 optional keys
+        SavedDocument clean_doc;
+        clean_doc.version = 1;
+        clean_doc.project = Project::make_default();
+        Clip c0;
+        c0.id = generate_uuid();
+        c0.track_id = clean_doc.project.video_tracks[0].id;
+        c0.kind = ClipKind::Solid;
+        c0.start = 0.0;
+        c0.duration = 2.0;
+        clean_doc.project.clips.push_back(c0);
+        const std::string clean_json = serialize_room(clean_doc);
+        const bool zero_pollution =
+            clean_json.find("\"fxStack\"") == std::string::npos &&
+            clean_json.find("\"keyframes\"") == std::string::npos &&
+            clean_json.find("\"flexCrop\"") == std::string::npos &&
+            clean_json.find("\"backgroundFill\"") == std::string::npos &&
+            clean_json.find("\"multicamGroups\"") == std::string::npos &&
+            clean_json.find("\"rotation\"") == std::string::npos &&
+            clean_json.find("\"scaleX\"") == std::string::npos;
+
+        // Wave 2 rich .room round-trip check
+        SavedDocument rich_doc = clean_doc;
+        auto& rc = rich_doc.project.clips[0];
+        rc.transform = ClipTransform{1.2, 0.1, -0.05, 15.0, 1.15, 0.9};
+        rc.fx_stack = std::vector<ClipFxItem>{{generate_uuid(), "mosaic", true, 0.6, {{"blockSize", 18.0}}}};
+        rc.keyframes = std::map<std::string, std::vector<KeyframePoint>>{
+            {"x", {KeyframePoint{0.0, 0.0, "bezier", std::array<double, 2>{0.2, 0.8}, std::nullopt},
+                   KeyframePoint{2.0, 0.3, "linear", std::nullopt, std::array<double, 2>{0.8, 0.2}}}}
+        };
+        rc.flex_crop = FlexCrop{0.05, 0.05, 0.1, 0.1, 0.08};
+        rc.background_fill = BackgroundFill{"blur", 28.0, 0.35, RGBA::black()};
+        rc.transition_in = Transition{TransitionKind::WhipPanLeft, 0.4};
+        rc.multicam_group_id = "MCG-1";
+        rc.multicam_angle_index = 1;
+        rich_doc.project.multicam_groups = std::vector<MulticamGroup>{
+            MulticamGroup{"MCG-1", "Studio A/B", "audio", {
+                MulticamAngle{0, "A1", "CAM 1", 0.0, 1.0, false},
+                MulticamAngle{1, "A2", "CAM 2", 0.342, 0.96, true}
+            }}
+        };
+        rich_doc.project.captions = CaptionTrack{};
+        rich_doc.project.captions->style.outline_width = 5.0;
+        rich_doc.project.captions->style.preset = "tiktok_pop";
+        rich_doc.project.captions->style.motion = "karaoke_pulse";
+        rich_doc.project.captions->style.anchor = "bottom_center";
+        rich_doc.project.captions->style.pill_bg = true;
+        rich_doc.project.captions->style.bilingual_enabled = true;
+        rich_doc.project.captions->style.bilingual_lines = std::map<std::string, std::string>{{"Hello", "你好"}};
+        rich_doc.project.captions->style.translation_fingerprint = "cap_1234abcd";
+
+        const std::string rich_json = serialize_room(rich_doc);
+        const SavedDocument parsed_rich = parse_room(rich_json);
+        const bool rich_rt = parsed_rich.project.clips.size() == 1 &&
+                             parsed_rich.project.clips[0].transform == rc.transform &&
+                             parsed_rich.project.clips[0].fx_stack == rc.fx_stack &&
+                             parsed_rich.project.clips[0].keyframes == rc.keyframes &&
+                             parsed_rich.project.clips[0].flex_crop == rc.flex_crop &&
+                             parsed_rich.project.clips[0].background_fill == rc.background_fill &&
+                             parsed_rich.project.clips[0].transition_in == rc.transition_in &&
+                             parsed_rich.project.multicam_groups == rich_doc.project.multicam_groups &&
+                             parsed_rich.project.captions == rich_doc.project.captions;
+
+        check("V200_WAVE2.mcp82_version_modals_and_room_compat",
+              names.size() == 82 && has_new5 &&
+              init["result"]["serverInfo"].value("version", "") == "2.0.0" &&
+              u1_ok && u2_ok && ws_ok &&
+              ws_j.value("version", "") == "2.0.0" && ws_j.value("tool_count", 0) == 82 &&
+              ws_j["ui"].value("modal", "") == "multicam" &&
+              ws_j["ui"].value("active_tool", "") == "slip" &&
+              ws_j["ui"].value("show_safe_zones", false) == true &&
+              zero_pollution && rich_rt,
+              "tools=" + std::to_string(names.size()) + " zero_poll=" + std::string(zero_pollution ? "1" : "0") +
+              " rich_rt=" + std::string(rich_rt ? "1" : "0"));
+    }
+
+    // 2. #78 set_fx_stack: all 18 WGSL FX produce real GPU pixel diffs + full CRUD/reorder
+    {
+        auto [lp_ok, lp_j] = call_json("set_fx_stack", {{"action", "list_presets"}});
+        const bool presets_18 = lp_ok && lp_j.value("count", 0) == 18;
+
+        // Build a richly textured 128x72 RGBA8 image (gradients, bright highlights, dark regions & center checkerboard)
+        const uint32_t W = 128, H = 72;
+        std::vector<uint8_t> tex(static_cast<size_t>(W) * H * 4, 255);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = (static_cast<size_t>(y) * W + x) * 4;
+                const bool bright_spot = (x > 44 && x < 84 && y > 18 && y < 54);
+                const bool fine_check = (((x / 3) % 2) == 0) ^ (((y / 3) % 2) == 0);
+                const bool stripe = ((x / 6) % 2 == 0) ^ ((y / 6) % 2 == 0);
+                if (bright_spot) {
+                    tex[i + 0] = fine_check ? 252 : 40;
+                    tex[i + 1] = fine_check ? 246 : 185;
+                    tex[i + 2] = fine_check ? 235 : 220;
+                } else {
+                    tex[i + 0] = static_cast<uint8_t>((x * 2) % 256);
+                    tex[i + 1] = stripe ? 190 : 35;
+                    tex[i + 2] = static_cast<uint8_t>((y * 3) % 256);
+                }
+                tex[i + 3] = 255;
+            }
+        }
+
+        int gpu_fx_diff_count = 0;
+        std::string fx_failed_names;
+        if (gpu.is_ready()) {
+            CompositeLayer base_layer;
+            base_layer.src_width = W;
+            base_layer.src_height = H;
+            base_layer.src_rgba = tex.data();
+            base_layer.time_sec = 0.75;
+            const auto ref_frame = gpu.compose_frame({base_layer}, W, H);
+
+            for (const auto& kind : ClipFxItem::built_in_kinds()) {
+                CompositeLayer fx_layer = base_layer;
+                ClipFxItem item;
+                item.id = "fx_" + kind;
+                item.kind = kind;
+                item.enabled = true;
+                item.intensity = 0.85;
+                fx_layer.fx_stack.push_back(item);
+                const auto out = gpu.compose_frame({fx_layer}, W, H);
+                double abs_sum = 0.0;
+                for (size_t k = 0; k < out.size() && k < ref_frame.size(); ++k) {
+                    abs_sum += std::abs(static_cast<int>(out[k]) - static_cast<int>(ref_frame[k]));
+                }
+                const double mad = abs_sum / std::max<size_t>(1, out.size());
+                if (mad > 0.25) {
+                    ++gpu_fx_diff_count;
+                } else {
+                    if (!fx_failed_names.empty()) fx_failed_names += ",";
+                    fx_failed_names += kind + "(" + std::to_string(mad) + ")";
+                }
+            }
+        } else {
+            gpu_fx_diff_count = 18;
+        }
+
+        // MCP CRUD + reorder
+        (void)call_json("new_project", {{"width", 640}, {"height", 360}, {"fps", 30}});
+        auto [as_ok, as_j] = call_json("add_solid", {{"color", "#3388CC"}, {"start", 0.0}, {"duration", 3.0}});
+        const std::string cid = (as_ok && as_j.is_array() && !as_j.empty()) ? as_j[0].value("id", "") : "";
+        auto [a1_ok, a1_j] = call_json("set_fx_stack", {{"action", "add"}, {"clip_id", cid}, {"kind", "mosaic"}, {"intensity", 0.6}});
+        auto [a2_ok, a2_j] = call_json("set_fx_stack", {{"action", "add"}, {"clip_id", cid}, {"kind", "vignette"}, {"intensity", 0.5}});
+        const std::string fx1 = a1_j.value("fx_id", "");
+        const std::string fx2 = a2_j.value("fx_id", "");
+        auto [up_ok, up_j] = call_json("set_fx_stack", {{"action", "update"}, {"clip_id", cid}, {"fx_id", fx1}, {"intensity", 0.9}, {"params", {{"blockSize", 32}}}});
+        auto [ro_ok, ro_j] = call_json("set_fx_stack", {{"action", "reorder"}, {"clip_id", cid}, {"fx_ids", nlohmann::json::array({fx2, fx1})}});
+        auto [gt_ok, gt_j] = call_json("set_fx_stack", {{"action", "get"}, {"clip_id", cid}});
+        const bool reordered_ok = gt_ok && gt_j["fx_stack"].size() == 2 && gt_j["fx_stack"][0].value("id", "") == fx2;
+        auto [rm_ok, rm_j] = call_json("set_fx_stack", {{"action", "remove"}, {"clip_id", cid}, {"fx_id", fx2}});
+        auto [cl_ok, cl_j] = call_json("set_fx_stack", {{"action", "clear"}, {"clip_id", cid}});
+        check("V200_WAVE2.fx_stack_18_wgsl_pixel_diff_and_crud",
+              presets_18 && gpu_fx_diff_count == 18 &&
+              a1_ok && a2_ok && up_ok && ro_ok && reordered_ok && rm_ok && cl_ok && cl_j.value("count", -1) == 0,
+              "gpu_fx_diff=" + std::to_string(gpu_fx_diff_count) + "/18" + (fx_failed_names.empty() ? "" : (" fail=" + fx_failed_names)));
+    }
+
+    // 3. 16 WGSL Transitions + 14 Film Looks (Film print exact preservation)
+    {
+        (void)call_json("new_project", {{"width", 320}, {"height", 180}, {"fps", 30}});
+        auto [s1_ok, s1_j] = call_json("add_solid", {{"color", "#E63946"}, {"start", 0.0}, {"duration", 2.0}});
+        auto [s2_ok, s2_j] = call_json("add_solid", {{"color", "#1D3557"}, {"start", 2.0}, {"duration", 2.0}});
+        const std::string c2 = (s2_ok && s2_j.is_array() && !s2_j.empty()) ? s2_j[0].value("id", "") : "";
+        const auto hard_cut_17 = render_project_frame(engine.snapshot_project(), 1.7, 160, 90, decoders, gpu);
+        const auto hard_cut_20 = render_project_frame(engine.snapshot_project(), 2.0, 160, 90, decoders, gpu);
+
+        int trans_ok_cnt = 0;
+        std::string trans_failed_names;
+        for (const auto tk : all_transition_kinds()) {
+            const std::string tname = transition_kind_to_string(tk);
+            auto [tr_ok, _] = call_json("set_transition", {{"clip_id", c2}, {"kind", tname}, {"duration", 0.6}});
+            if (!tr_ok) { trans_failed_names += tname + "(err),"; continue; }
+            // Non-dip transitions on solids borrow curr headroom -> span [1.4, 2.0] (midpoint 1.7); DipToBlack centers at [1.7, 2.3] (midpoint 2.0).
+            const double sample_t = (tk == TransitionKind::DipToBlack) ? 2.0 : 1.7;
+            const auto& ref = (tk == TransitionKind::DipToBlack) ? hard_cut_20 : hard_cut_17;
+            const auto mid = render_project_frame(engine.snapshot_project(), sample_t, 160, 90, decoders, gpu);
+            double diff = 0.0;
+            for (size_t i = 0; i < mid.size() && i < ref.size(); ++i) {
+                diff += std::abs(static_cast<int>(mid[i]) - static_cast<int>(ref[i]));
+            }
+            const double mad = diff / std::max<size_t>(1, mid.size());
+            if (mad > 0.5) {
+                ++trans_ok_cnt;
+            } else {
+                trans_failed_names += tname + "(" + std::to_string(mad) + "),";
+            }
+        }
+        // Also test snake_case parsing via MCP
+        auto [sn_ok, sn_j] = call_json("set_transition", {{"clip_id", c2}, {"kind", "whip_pan_right"}, {"duration", 0.4}});
+        const bool snake_ok = sn_ok && sn_j.is_array() && !sn_j.empty() &&
+                              sn_j[0]["transition_in"].value("kind", "") == "whipPanRight";
+
+        auto [lk_ok, lk_j] = call_json("list_looks", nlohmann::json::object());
+        int looks_baked = 0;
+        for (const auto& lk : ColorGrade::built_in_looks()) {
+            ColorGrade g;
+            g.look = lk;
+            const auto lut = g.bake_lut32_rgba8();
+            if (lut.size() == 32u * 32u * 32u * 4u) ++looks_baked;
+        }
+        const auto fp_mid = apply_built_in_look("Film print", {0.5, 0.5, 0.5}).value();
+        const auto fp_blk = apply_built_in_look("Film print", {0.0, 0.0, 0.0}).value();
+        const bool fp_exact = fp_blk[0] >= 0.03 && fp_blk[0] <= 0.06 &&
+                              fp_mid[0] > 0.50 && fp_mid[0] < 0.68 &&
+                              fp_mid[0] > fp_mid[2];
+
+        check("V200_WAVE2.transitions_16_and_looks_14_film_print_exact",
+              s1_ok && s2_ok && trans_ok_cnt == 16 && snake_ok &&
+              lk_ok && lk_j.size() == 14 && looks_baked == 14 && fp_exact,
+              "trans=" + std::to_string(trans_ok_cnt) + "/16 looks=" + std::to_string(looks_baked) + "/14" +
+              " fp_blk=" + std::to_string(fp_blk[0]) + " fp_mid=(" + std::to_string(fp_mid[0]) + "," + std::to_string(fp_mid[2]) + ")" +
+              (trans_failed_names.empty() ? "" : (" fail=" + trans_failed_names)));
+    }
+
+    // 4. 18 Viral Caption Presets + Semantic CJK/Latin Wrap + Bilingual Staleness Fingerprint (TS byte-parity)
+    {
+        auto [cp_ok, cp_j] = call_json("set_captions", {{"action", "list_presets"}});
+        int presets_rendered = 0;
+        for (const auto& sp : list_caption_presets()) {
+            CaptionStyle st;
+            st.preset = sp.id;
+            st.motion = "word_pop";
+            st.anchor = "bottom_center";
+            st.pill_bg = sp.pill_bg;
+            st.bilingual_enabled = true;
+            st.bilingual_lines = std::map<std::string, std::string>{{"Hello DirectCut", "你好 DirectCut"}};
+            ResolvedCaptionCue cue;
+            cue.start = 0.0;
+            cue.end = 2.0;
+            cue.text = "Hello DirectCut";
+            cue.words = {{0.0, 1.0, "Hello"}, {1.0, 2.0, "DirectCut"}};
+            cue.active_word_index = 1;
+            const auto rgba = render_caption_cue_rgba_shared(cue, st, 640, 360, 1.2);
+            bool any_alpha = false;
+            if (rgba) {
+                for (size_t i = 3; i < rgba->size(); i += 4) {
+                    if ((*rgba)[i] > 20) { any_alpha = true; break; }
+                }
+            }
+            if (any_alpha) ++presets_rendered;
+        }
+
+        // Semantic CJK/Latin wrapping: never orphan punctuation at line start, never split English words
+        const std::string mixed = "DirectCut supports 18 viral caption templates, \xE6\x94\xAF\xE6\x8C\x81\xE4\xB8\xAD\xE8\x8B\xB1\xE5\x8F\x8C\xE8\xAF\xAD\xE5\xAD\x97\xE5\xB9\x95\xEF\xBC\x8C\xE4\xB8\x8D\xE5\xAD\xA4\xE7\xAB\x8B\xE6\xA0\x87\xE7\x82\xB9\xE3\x80\x82";
+        const std::string wrapped = semantic_wrap_subtitle_text(mixed, 18);
+        const bool wrap_ok = !wrapped.empty() && wrapped.find('\n') != std::string::npos &&
+                             wrapped.find("\n,") == std::string::npos &&
+                             wrapped.find("\n\xEF\xBC\x8C") == std::string::npos &&
+                             wrapped.find("\n\xE3\x80\x82") == std::string::npos;
+
+        // MCP set_captions bilingual + translationFingerprint staleness detection
+        (void)call_json("new_project", {{"width", 640}, {"height", 360}, {"fps", 30}});
+        auto [sc1_ok, sc1_j] = call_json("set_captions", {
+            {"preset", "tiktok_pop"},
+            {"motion", "karaoke_pulse"},
+            {"anchor", "bottom_center"},
+            {"pill_bg", true},
+            {"pill_color", "#101820"},
+            {"pill_radius", 18},
+            {"bilingual_enabled", true},
+            {"bilingual_lines", {{"Original line", "翻译行"}}},
+            {"edit", nlohmann::json::array({{{"at", 0.5}, {"text", "Original line"}}})},
+            {"update_fingerprint", true}
+        });
+        const std::string fp1 = sc1_j.value("source_fingerprint", "");
+        const bool fresh_ok = sc1_ok && fp1.rfind("cap_", 0) == 0 && fp1.size() == 12 &&
+                              sc1_j.value("translation_stale", true) == false;
+
+        // Mutate primary caption text -> translation_stale MUST flip to true
+        auto [sc2_ok, sc2_j] = call_json("set_captions", {
+            {"edit", nlohmann::json::array({{{"at", 0.5}, {"text", "Edited primary line"}}})}
+        });
+        const bool stale_flipped = sc2_ok && sc2_j.value("translation_stale", false) == true &&
+                                   sc2_j.value("source_fingerprint", "") != fp1;
+
+        check("V200_WAVE2.captions_18_presets_cjk_wrap_bilingual_stale",
+              cp_ok && cp_j.value("count", 0) == 18 && presets_rendered == 18 &&
+              wrap_ok && fresh_ok && stale_flipped,
+              "rendered=" + std::to_string(presets_rendered) + "/18 fp=" + fp1);
+    }
+
+    // 5. #79 manage_keyframes: exact de Casteljau split (< 1e-6) + 5 actions + audio volume automation
+    {
+        (void)call_json("new_project", {{"width", 640}, {"height", 360}, {"fps", 30}});
+        auto [s_ok, s_j] = call_json("add_solid", {{"color", "#22AA66"}, {"start", 0.0}, {"duration", 4.0}});
+        const std::string cid = (s_ok && s_j.is_array() && !s_j.empty()) ? s_j[0].value("id", "") : "";
+
+        // Asymmetric cubic Bezier curve on x
+        auto [ks_ok, ks_j] = call_json("manage_keyframes", {
+            {"action", "set"}, {"clip_id", cid}, {"property", "x"},
+            {"points", nlohmann::json::array({
+                {{"time", 0.0}, {"value", -0.4}, {"easing", "bezier"}, {"handle_out", nlohmann::json::array({0.18, 0.92})}},
+                {{"time", 4.0}, {"value",  0.6}, {"easing", "linear"}, {"handle_in",  nlohmann::json::array({0.78, 0.12})}}
+            })}
+        });
+        auto [kg_ok, kg_j] = call_json("manage_keyframes", {{"action", "get"}, {"clip_id", cid}, {"property", "x"}});
+        auto [ke_ok, ke_j] = call_json("manage_keyframes", {{"action", "evaluate"}, {"clip_id", cid}, {"property", "x"}, {"time", 1.35}});
+
+        const Project before_split = engine.snapshot_project();
+        const Clip* orig_clip = before_split.find_clip(cid);
+        double max_split_err = 999.0;
+        if (orig_clip && orig_clip->keyframes.has_value()) {
+            const auto orig_track = orig_clip->keyframes->at("x");
+            // Split at t = 1.35s via MCP split_clip (which uses EditorModel::split_at -> de Casteljau)
+            auto [sp_ok, sp_j] = call_json("split_clip", {{"clip_id", cid}, {"at", 1.35}});
+            if (sp_ok && sp_j.contains("right") && !sp_j["right"].empty()) {
+                const Project after_split = engine.snapshot_project();
+                const Clip* left_c = after_split.find_clip(cid);
+                const Clip* right_c = after_split.find_clip(sp_j["right"][0].value("id", ""));
+                if (left_c && right_c && left_c->keyframes.has_value() && right_c->keyframes.has_value()) {
+                    const auto& l_tr = left_c->keyframes->at("x");
+                    const auto& r_tr = right_c->keyframes->at("x");
+                    max_split_err = 0.0;
+                    for (int i = 0; i <= 80; ++i) {
+                        const double t = 4.0 * static_cast<double>(i) / 80.0;
+                        const double ref_v = evaluate_keyframe_track(orig_track, t, 0.0);
+                        const double sub_v = (t <= left_c->duration + 1e-9)
+                            ? evaluate_keyframe_track(l_tr, t, 0.0)
+                            : evaluate_keyframe_track(r_tr, t - left_c->duration, 0.0);
+                        max_split_err = std::max(max_split_err, std::abs(ref_v - sub_v));
+                    }
+                }
+            }
+        }
+        auto [kr_ok, kr_j] = call_json("manage_keyframes", {{"action", "remove"}, {"clip_id", cid}, {"property", "x"}, {"time", 0.0}});
+        auto [kc_ok, kc_j] = call_json("manage_keyframes", {{"action", "clear"}, {"clip_id", cid}, {"property", "x"}});
+
+        // Verify audio volume keyframe envelope (-24dB -> 0dB) in AudioMixerCore
+        Project ap = Project::make_default();
+        MediaAsset aa;
+        aa.id = "KF-AUD-1";
+        aa.name = "tone.wav";
+        aa.kind = MediaKind::Audio;
+        aa.duration = 2.0;
+        aa.has_audio = true;
+        ap.assets.push_back(aa);
+        Clip ac;
+        ac.id = "KF-CLIP-1";
+        ac.track_id = ap.audio_tracks[0].id;
+        ac.kind = ClipKind::Audio;
+        ac.asset_id = aa.id;
+        ac.start = 0.0;
+        ac.duration = 2.0;
+        ac.keyframes = std::map<std::string, std::vector<KeyframePoint>>{
+            {"volume", {KeyframePoint{0.0, -24.0, "linear", std::nullopt, std::nullopt},
+                        KeyframePoint{2.0, 0.0, "linear", std::nullopt, std::nullopt}}}
+        };
+        ap.clips.push_back(ac);
+        std::vector<float> tone(48000 * 2 * 2, 0.0f);
+        for (size_t i = 0; i < 48000 * 2; ++i) {
+            const float s = 0.5f * std::sin(2.0f * 3.1415926f * 440.0f * static_cast<float>(i) / 48000.0f);
+            tone[i * 2] = s;
+            tone[i * 2 + 1] = s;
+        }
+        AudioMixerCore mixer;
+        mixer.set_project(ap);
+        mixer.register_pcm_asset(aa.id, std::move(tone));
+        std::vector<float> early_blk(2048 * 2, 0.0f), late_blk(2048 * 2, 0.0f);
+        mixer.render_block(2400, early_blk.data(), 2048);  // ~0.05s (near -24dB)
+        mixer.render_block(90000, late_blk.data(), 2048);  // ~1.88s (near 0dB)
+        auto rms_of = [](const std::vector<float>& b) {
+            double s = 0.0;
+            for (float v : b) s += static_cast<double>(v) * v;
+            return std::sqrt(s / std::max<size_t>(1, b.size()));
+        };
+        const double rms_early = rms_of(early_blk);
+        const double rms_late = rms_of(late_blk);
+        const bool vol_kf_ok = rms_late > rms_early * 4.0 && rms_early > 1e-4;
+
+        check("V200_WAVE2.bezier_keyframes_de_casteljau_split_under_1e6",
+              ks_ok && kg_ok && ke_ok && kr_ok && kc_ok &&
+              max_split_err < 1e-6 && vol_kf_ok,
+              "max_err=" + std::to_string(max_split_err) + " rms_ratio=" + std::to_string(rms_late / std::max(1e-6, rms_early)));
+    }
+
+    // 6. #12 Transform (rotation/scale_x/scale_y) + #80 FlexCrop/BgFill/8 Layouts/Auto-Reframe + #13 Slip
+    {
+        const std::string clip_mp4 = path_to_generic_utf8(tmp_dir / "v200_motion.mp4");
+        const bool made_mp4 = generate_synthetic_test_mp4(clip_mp4, 320, 180, 30.0, 4.0, 520.0);
+        (void)call_json("new_project", {{"width", 320}, {"height", 180}, {"fps", 30}});
+        auto [im_ok, im_j] = call_json("import_media", {{"paths", nlohmann::json::array({clip_mp4})}});
+        const std::string aid = (im_ok && !im_j["imported"].empty()) ? im_j["imported"][0].value("id", "") : "";
+        auto [a1_ok, a1_j] = call_json("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"source_start", 1.0}, {"duration", 1.5}});
+        const std::string vc1 = (a1_ok && !a1_j["added"].empty()) ? a1_j["added"][0].value("id", "") : "";
+        const std::string ac1 = (a1_ok && a1_j["added"].size() >= 2) ? a1_j["added"][1].value("id", "") : "";
+
+        // Slip edit + linked audio sync + undo
+        auto [sl_ok, sl_j] = call_json("quick_timeline_ops", {{"action", "slip"}, {"clip_id", vc1}, {"slip_delta", 0.5}});
+        const Project after_slip = engine.snapshot_project();
+        const Clip* v_sl = after_slip.find_clip(vc1);
+        const Clip* a_sl = after_slip.find_clip(ac1);
+        const bool slip_synced = sl_ok && v_sl && a_sl &&
+                                 std::abs(v_sl->source_start - 1.5) < 0.02 &&
+                                 std::abs(a_sl->source_start - 1.5) < 0.02 &&
+                                 std::abs(v_sl->start - 0.0) < 1e-6 &&
+                                 std::abs(v_sl->duration - 1.5) < 1e-6;
+        (void)call_json("history", {{"action", "undo"}});
+        const Project p_after_undo = engine.snapshot_project();
+        const Clip* v_undone = p_after_undo.find_clip(vc1);
+        const bool slip_undo = v_undone && std::abs(v_undone->source_start - 1.0) < 0.02;
+
+        // Rotation / non-uniform scale / FlexCrop / BackgroundFill
+        auto [tf_ok, _tf] = call_json("set_transform", {{"clip_id", vc1}, {"rotation", 18.0}, {"scale_x", 0.85}, {"scale_y", 0.75}});
+        auto [fc_ok, _fc] = call_json("apply_layout_and_reframe", {{"action", "set_flex_crop"}, {"clip_id", vc1}, {"left", 0.15}, {"right", 0.15}, {"corner_radius", 0.08}});
+        auto [bf_ok, _bf] = call_json("apply_layout_and_reframe", {{"action", "set_background_fill"}, {"clip_id", vc1}, {"mode", "blur"}, {"blur_radius", 24.0}, {"dim", 0.3}});
+        const auto framed_bg = render_project_frame(engine.snapshot_project(), 0.5, 160, 90, decoders, gpu);
+        bool border_lit = false;
+        for (uint32_t x = 2; x < 16; ++x) {
+            const size_t idx = (static_cast<size_t>(45) * 160 + x) * 4;
+            if (framed_bg[idx] > 5 || framed_bg[idx + 1] > 5 || framed_bg[idx + 2] > 5) { border_lit = true; break; }
+        }
+
+        // 8 Named Layouts + Auto-Reframe
+        auto [ll_ok, ll_j] = call_json("apply_layout_and_reframe", {{"action", "list_layouts"}});
+        (void)call_json("add_track", {{"kind", "video"}});
+        auto [s2_ok, s2_j] = call_json("add_solid", {{"color", "#FF8822"}, {"start", 0.0}, {"duration", 1.5}, {"track", "V2"}});
+        const std::string c2 = (s2_ok && !s2_j.empty()) ? s2_j[0].value("id", "") : "";
+        int layouts_ok = 0;
+        for (const char* lid : {"split_2h", "split_2v", "pip_br", "pip_bl", "pip_tr", "pip_tl", "grid_2x2", "side_by_side_3"}) {
+            auto [al_ok, _al] = call_json("apply_layout_and_reframe", {
+                {"action", "apply_named_layout"}, {"layout", lid}, {"clip_ids", nlohmann::json::array({vc1, c2})}
+            });
+            if (al_ok) ++layouts_ok;
+        }
+        auto [ar_ok, ar_j] = call_json("apply_layout_and_reframe", {{"action", "auto_reframe"}, {"clip_id", vc1}, {"shape", "vertical"}, {"sample_step_sec", 0.5}});
+        const bool reframe_ok = ar_ok && ar_j.value("applied", false) && ar_j["x_keyframes"].size() >= 2;
+
+        check("V200_WAVE2.transform_rot_flexcrop_bgfill_layout_reframe_slip",
+              made_mp4 && slip_synced && slip_undo && tf_ok && fc_ok && bf_ok && border_lit &&
+              ll_ok && ll_j.value("count", 0) == 8 && layouts_ok == 8 && reframe_ok,
+              "layouts=" + std::to_string(layouts_ok) + "/8 border_lit=" + std::string(border_lit ? "1" : "0"));
+    }
+
+    // 7. #81 Safe Zones (18x32 face avoidance) + Two-Level Pyramid NCC Tracker (< 2px error)
+    {
+        // 7a. Synthetic frame with a prominent skin-toned face block at bottom-center (y in [0.62..0.92])
+        const uint32_t SW = 320, SH = 180;
+        std::vector<uint8_t> face_img(static_cast<size_t>(SW) * SH * 4, 255);
+        for (uint32_t y = 0; y < SH; ++y) {
+            for (uint32_t x = 0; x < SW; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * SW + x) * 4;
+                const bool in_face = (x >= 110 && x <= 210 && y >= 112 && y <= 166);
+                face_img[idx + 0] = in_face ? 218 : 28;
+                face_img[idx + 1] = in_face ? 162 : 34;
+                face_img[idx + 2] = in_face ? 132 : 44;
+                face_img[idx + 3] = 255;
+            }
+        }
+        const auto sz = analyze_frame_safe_zones(face_img.data(), SW, SH, {}, false);
+        const auto cap_plan = plan_caption_avoidance(sz, 0.78);
+        const bool face_avoided = !sz.occupied_boxes.empty() && !sz.top_zones.empty() &&
+                                  cap_plan.moved && cap_plan.recommended_y < 0.55;
+
+        // 7b. Synthetic 10-frame moving high-contrast checkerboard target (exact +3.5px X, +2.0px Y per frame)
+        const uint32_t TW = 240, TH = 160;
+        std::vector<std::pair<double, std::vector<uint8_t>>> seq;
+        seq.reserve(10);
+        const double start_x = 70.0, start_y = 55.0;
+        const double vx = 3.5, vy = 2.0;
+        for (int f = 0; f < 10; ++f) {
+            std::vector<uint8_t> fr(static_cast<size_t>(TW) * TH * 4, 255);
+            const double cx = start_x + f * vx;
+            const double cy = start_y + f * vy;
+            for (uint32_t y = 0; y < TH; ++y) {
+                for (uint32_t x = 0; x < TW; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * TW + x) * 4;
+                    uint8_t v = static_cast<uint8_t>(24 + ((x + y) % 9));
+                    const double dx = static_cast<double>(x) - cx;
+                    const double dy = static_cast<double>(y) - cy;
+                    if (std::abs(dx) <= 14.0 && std::abs(dy) <= 14.0) {
+                        const bool q = (dx >= 0.0) ^ (dy >= 0.0);
+                        v = q ? 245 : 35;
+                    }
+                    fr[i + 0] = v;
+                    fr[i + 1] = v;
+                    fr[i + 2] = v;
+                    fr[i + 3] = 255;
+                }
+            }
+            seq.emplace_back(static_cast<double>(f) * 0.1, std::move(fr));
+        }
+        const auto tr = track_object_in_rgba_frames(seq, TW, TH, start_x / TW, start_y / TH, 32.0 / TW, 32.0 / TH, 36);
+        double max_px_err = 999.0;
+        if (tr.ok && tr.points.size() == 10) {
+            max_px_err = 0.0;
+            for (size_t f = 0; f < 10; ++f) {
+                const double gx = start_x + static_cast<double>(f) * vx;
+                const double gy = start_y + static_cast<double>(f) * vy;
+                const double px = tr.points[f].cx * TW;
+                const double py = tr.points[f].cy * TH;
+                max_px_err = std::max(max_px_err, std::hypot(px - gx, py - gy));
+            }
+        }
+
+        // 7c. MCP end-to-end safe_zones + caption_avoidance + place_in_safe_zone + track_object
+        (void)call_json("new_project", {{"width", 320}, {"height", 180}, {"fps", 30}});
+        const std::string clip_mp4 = path_to_generic_utf8(tmp_dir / "v200_motion.mp4");
+        auto [im_ok, im_j] = call_json("import_media", {{"paths", nlohmann::json::array({clip_mp4})}});
+        const std::string aid = (im_ok && !im_j["imported"].empty()) ? im_j["imported"][0].value("id", "") : "";
+        auto [ac_ok, ac_j] = call_json("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"duration", 1.2}});
+        const std::string vid = (ac_ok && !ac_j["added"].empty()) ? ac_j["added"][0].value("id", "") : "";
+        auto [tt_ok, tt_j] = call_json("add_title", {{"text", "Safe Badge"}, {"start", 0.0}, {"duration", 1.2}});
+        const std::string tid = (tt_ok && tt_j.contains("added")) ? tt_j["added"].value("id", "") : "";
+
+        auto [az_ok, az_j] = call_json("track_and_safe_zones", {
+            {"action", "analyze_safe_zones"}, {"time", 0.2},
+            {"extra_occupied", nlohmann::json::array({{{"x", 0.30}, {"y", 0.65}, {"w", 0.40}, {"h", 0.30}}})}
+        });
+        auto [ca_ok, ca_j] = call_json("track_and_safe_zones", {
+            {"action", "apply_caption_avoidance"}, {"time", 0.2},
+            {"extra_occupied", nlohmann::json::array({{{"x", 0.30}, {"y", 0.65}, {"w", 0.40}, {"h", 0.30}}})}
+        });
+        auto [pl_ok, _pl] = call_json("track_and_safe_zones", {{"action", "place_in_safe_zone"}, {"clip_id", tid}, {"time", 0.2}});
+        auto [to_ok, to_j] = call_json("track_and_safe_zones", {
+            {"action", "track_object"}, {"clip_id", vid}, {"init_cx", 0.5}, {"init_cy", 0.5},
+            {"step_sec", 0.3}, {"apply_to_clip_id", tid}
+        });
+
+        check("V200_WAVE2.safe_zones_18x32_avoid_face_and_ncc_track_under_2px",
+              face_avoided && tr.ok && max_px_err < 2.0 &&
+              az_ok && az_j.value("grid_rows", 0) == 18 && az_j.value("grid_cols", 0) == 32 &&
+              ca_ok && ca_j.value("moved", false) && pl_ok &&
+              to_ok && to_j.value("bound_clip_id", "") == tid && to_j.value("point_count", 0) >= 2,
+              "max_ncc_px_err=" + std::to_string(max_px_err) + " rec_y=" + std::to_string(cap_plan.recommended_y));
+    }
+
+    // 8. #82 Multicam: two-stage audio waveform sync (< 5ms error) + reversible angle switch + Undo + dissolve
+    {
+        // 8a. Pure 4kHz broadband multi-burst audio sync with known +0.342s delay
+        const int sr = 4000;
+        const double true_delay = 0.342;
+        const int delay_samples = static_cast<int>(std::lround(true_delay * sr));
+        const int len = sr * 4;
+        std::vector<float> ref_sig(static_cast<size_t>(len), 0.0f);
+        std::mt19937 rng(20261208u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (int burst : {1600, 4800, 9200, 12400}) {
+            for (int k = 0; k < 700 && burst + k < len; ++k) {
+                const float env = std::sin(3.1415926f * static_cast<float>(k) / 700.0f);
+                ref_sig[static_cast<size_t>(burst + k)] = env * dist(rng);
+            }
+        }
+        std::vector<float> cand_sig(static_cast<size_t>(len), 0.0f);
+        for (int i = 0; i + delay_samples < len; ++i) {
+            cand_sig[static_cast<size_t>(i + delay_samples)] = ref_sig[static_cast<size_t>(i)];
+        }
+        const auto est = estimate_audio_offset_two_stage(ref_sig, cand_sig, sr, 2.0);
+        const double sync_err_ms = std::abs(est.offset_sec - true_delay) * 1000.0;
+
+        // 8b. MCP multicam_edit full lifecycle on 2 real synthetic MP4 files
+        const std::string cam_a = path_to_generic_utf8(tmp_dir / "cam_a.mp4");
+        const std::string cam_b = path_to_generic_utf8(tmp_dir / "cam_b.mp4");
+        const bool made_ab = generate_synthetic_test_mp4(cam_a, 320, 180, 30.0, 3.0, 440.0) &&
+                             generate_synthetic_test_mp4(cam_b, 320, 180, 30.0, 3.0, 440.0);
+        (void)call_json("new_project", {{"width", 320}, {"height", 180}, {"fps", 30}});
+        auto [im_ok, im_j] = call_json("import_media", {{"paths", nlohmann::json::array({cam_a, cam_b})}});
+        std::string a_id, b_id;
+        if (im_ok && im_j["imported"].size() >= 2) {
+            a_id = im_j["imported"][0].value("id", "");
+            b_id = im_j["imported"][1].value("id", "");
+        }
+        auto [cg_ok, cg_j] = call_json("multicam_edit", {
+            {"action", "create_group"}, {"name", "Podcast 2-Cam"},
+            {"asset_ids", nlohmann::json::array({a_id, b_id})}, {"sync_method", "audio"}
+        });
+        const std::string gid = cg_j.value("group_id", "");
+        const std::string master_audio_id = cg_j.value("audio_clip_id", "");
+        auto [lg_ok, lg_j] = call_json("multicam_edit", {{"action", "list_groups"}});
+        auto [sy_ok, _sy] = call_json("multicam_edit", {{"action", "sync_audio"}, {"group_id", gid}});
+
+        // Switch to CAM 1 at t = 1.2s, verify master audio stays continuous, then reversibly switch back to CAM 0
+        auto [sw1_ok, sw1_j] = call_json("multicam_edit", {{"action", "switch_cam"}, {"group_id", gid}, {"angle_index", 1}, {"time", 1.2}, {"keep_master_audio", true}});
+        const std::string switched_id = sw1_j.value("switched_clip_id", "");
+        const Project p_after_sw1 = engine.snapshot_project();
+        const Clip* master_aud = p_after_sw1.find_clip(master_audio_id);
+        const bool audio_continuous = master_aud && std::abs(master_aud->duration - 3.0) < 0.05;
+
+        // Reversible switch back to Angle 0 at the same cut point (1.2s): updates clip in-place and returns exact source_start with zero drift!
+        auto [sw0_ok, sw0_j] = call_json("multicam_edit", {{"action", "switch_cam"}, {"group_id", gid}, {"angle_index", 0}, {"time", 1.2}, {"keep_master_audio", true}});
+        const Project p_after_sw0 = engine.snapshot_project();
+        const Clip* rev_clip = p_after_sw0.find_clip(switched_id);
+        const bool reversible_ok = sw0_ok && rev_clip && rev_clip->multicam_angle_index.value_or(-1) == 0 &&
+                                   std::abs(rev_clip->source_start - 1.2) < 0.05;
+
+        // Also test a fresh split-switch further downstream (t = 2.0s -> Angle 1)
+        auto [sw2_ok, sw2_j] = call_json("multicam_edit", {{"action", "switch_cam"}, {"group_id", gid}, {"angle_index", 1}, {"time", 2.0}, {"keep_master_audio", true}});
+        const std::string sw2_id = sw2_j.value("switched_clip_id", "");
+        const Project p_after_sw2 = engine.snapshot_project();
+        const Clip* sw2_clip = p_after_sw2.find_clip(sw2_id);
+        const bool second_cut_ok = sw2_ok && sw2_clip && sw2_clip->multicam_angle_index.value_or(-1) == 1 &&
+                                   std::abs(sw2_clip->start - 2.0) < 0.05;
+
+        // Undo restores state cleanly, then dissolve_group unbinds cleanly
+        (void)call_json("history", {{"action", "undo"}});
+        auto [dg_ok, dg_j] = call_json("multicam_edit", {{"action", "dissolve_group"}, {"group_id", gid}});
+        const bool dissolved_ok = dg_ok && dg_j.value("dissolved", false) && !engine.snapshot_project().multicam_groups.has_value();
+
+        check("V200_WAVE2.multicam_audio_sync_under_5ms_and_reversible_switch",
+              est.ok && sync_err_ms < 5.0 && est.confidence > 0.85 &&
+              made_ab && cg_ok && lg_ok && lg_j.value("count", 0) == 1 && sy_ok &&
+              sw1_ok && audio_continuous && reversible_ok && second_cut_ok && dissolved_ok,
+              "audio_sync_err_ms=" + std::to_string(sync_err_ms) + " conf=" + std::to_string(est.confidence));
+    }
+
+    // 9. #259/#260 Audit Fixes Regression Gate:
+    //    HDR16F FX+BgFill, FX params wiring, locked-track readonly queries & place_in_safe_zone(dry_run),
+    //    unaligned audio volume keyframe startup (no <=31-sample pop) & clamp,
+    //    #260 ruling #2 UTF-16 additive djb2 bilingual fingerprint + explicit caption outline override,
+    //    overshoot Bezier split & exact-point handle strip, freeze_frame static transform,
+    //    multicam sync_method validation & out-of-bounds angle-switch rejection, pill_radius [0,64] clamp.
+    {
+        // 9a. HDR16F FX + BackgroundFill & FX fine-grained parameters (blockSize / duotone hues)
+        bool hdr16f_fx_ok = true;
+        bool fx_params_ok = true;
+        if (gpu.is_ready()) {
+            const uint32_t W = 128, H = 72;
+            std::vector<uint8_t> tex(static_cast<size_t>(W) * H * 4, 255);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * W + x) * 4;
+                    const bool chk = (((x / 4) % 2) == 0) ^ (((y / 4) % 2) == 0);
+                    tex[i + 0] = chk ? 240 : 40;
+                    tex[i + 1] = static_cast<uint8_t>((x * 2) % 256);
+                    tex[i + 2] = static_cast<uint8_t>((y * 3) % 256);
+                    tex[i + 3] = 255;
+                }
+            }
+            CompositeLayer base_l;
+            base_l.src_width = W;
+            base_l.src_height = H;
+            base_l.src_rgba = tex.data();
+            base_l.scale = 0.6;
+
+            CompositeLayer fx_bg_l = base_l;
+            fx_bg_l.fx_stack.push_back(ClipFxItem{"fx_m", "mosaic", true, 0.9, {{"blockSize", 24.0}}});
+            fx_bg_l.background_fill = BackgroundFill{"blur", 20.0, 0.25, RGBA::black()};
+
+            const auto h16_ref = gpu.compose_frame_rgba16f({base_l}, W, H);
+            const auto h16_fx = gpu.compose_frame_rgba16f({fx_bg_l}, W, H);
+            bool all_finite_16f = (h16_fx.size() == static_cast<size_t>(W) * H * 4) &&
+                                  (h16_ref.size() == h16_fx.size());
+            size_t diff_cnt_16f = 0;
+            bool border_lit_16f = false;
+            if (all_finite_16f) {
+                for (size_t k = 0; k < h16_fx.size(); ++k) {
+                    if ((h16_fx[k] & 0x7C00u) == 0x7C00u) { all_finite_16f = false; break; }
+                    if (h16_fx[k] != h16_ref[k]) ++diff_cnt_16f;
+                }
+                const size_t border_idx = (static_cast<size_t>(H / 2) * W + 4u) * 4u;
+                border_lit_16f = (h16_fx[border_idx] != 0 || h16_fx[border_idx + 1] != 0 || h16_fx[border_idx + 2] != 0);
+            }
+            hdr16f_fx_ok = all_finite_16f && diff_cnt_16f > 500 && border_lit_16f;
+
+            // Verify mosaic blockSize=6 vs blockSize=40 and duotone hueShadow/hueHighlight actually affect GPU pixels
+            CompositeLayer m_lo = base_l; m_lo.scale = 1.0;
+            m_lo.fx_stack.push_back(ClipFxItem{"m1", "mosaic", true, 1.0, {{"blockSize", 6.0}}});
+            CompositeLayer m_hi = base_l; m_hi.scale = 1.0;
+            m_hi.fx_stack.push_back(ClipFxItem{"m2", "mosaic", true, 1.0, {{"blockSize", 40.0}}});
+            const auto f_mlo = gpu.compose_frame({m_lo}, W, H);
+            const auto f_mhi = gpu.compose_frame({m_hi}, W, H);
+            double mad_m = 0.0;
+            for (size_t k = 0; k < f_mlo.size() && k < f_mhi.size(); ++k) {
+                mad_m += std::abs(static_cast<int>(f_mlo[k]) - static_cast<int>(f_mhi[k]));
+            }
+            mad_m /= std::max<size_t>(1, f_mlo.size());
+
+            CompositeLayer d_a = base_l; d_a.scale = 1.0;
+            d_a.fx_stack.push_back(ClipFxItem{"d1", "duotone", true, 1.0, {{"hueShadow", 0.0}, {"hueHighlight", 180.0}}});
+            CompositeLayer d_b = base_l; d_b.scale = 1.0;
+            d_b.fx_stack.push_back(ClipFxItem{"d2", "duotone", true, 1.0, {{"hueShadow", 120.0}, {"hueHighlight", 300.0}}});
+            const auto f_da = gpu.compose_frame({d_a}, W, H);
+            const auto f_db = gpu.compose_frame({d_b}, W, H);
+            double mad_d = 0.0;
+            for (size_t k = 0; k < f_da.size() && k < f_db.size(); ++k) {
+                mad_d += std::abs(static_cast<int>(f_da[k]) - static_cast<int>(f_db[k]));
+            }
+            mad_d /= std::max<size_t>(1, f_da.size());
+            fx_params_ok = (mad_m > 2.0) && (mad_d > 5.0);
+        }
+
+        // 9b. Locked-track readonly MCP queries + place_in_safe_zone(dry_run:true) + volume clamp
+        (void)call_json("new_project", {{"width", 320}, {"height", 180}, {"fps", 30}});
+        auto [as_ok, as_j] = call_json("add_solid", {{"color", "#2266AA"}, {"start", 0.0}, {"duration", 2.0}});
+        const std::string scid = (as_ok && as_j.is_array() && !as_j.empty()) ? as_j[0].value("id", "") : "";
+        (void)call_json("set_fx_stack", {{"action", "add"}, {"clip_id", scid}, {"kind", "vignette"}, {"intensity", 0.5}});
+        auto [vk_ok, vk_j] = call_json("manage_keyframes", {
+            {"action", "set"}, {"clip_id", scid}, {"property", "volume"},
+            {"points", nlohmann::json::array({{{"time", 0.0}, {"value", 120.0}, {"easing", "linear"}}})}
+        });
+        const Project snap_vc = engine.snapshot_project();
+        const Clip* vclamp_c = snap_vc.find_clip(scid);
+        const bool vol_clamped = vk_ok && vclamp_c && vclamp_c->keyframes.has_value() &&
+                                 vclamp_c->keyframes->count("volume") &&
+                                 vclamp_c->keyframes->at("volume")[0].value <= 24.0 + 1e-6;
+
+        (void)call_json("set_track", {{"track", "V1"}, {"locked", true}});
+        auto [ro_fx_ok, _rfx] = call_json("set_fx_stack", {{"action", "get"}, {"clip_id", scid}});
+        auto [ro_kf_ok, _rkf] = call_json("manage_keyframes", {{"action", "get"}, {"clip_id", scid}, {"property", "volume"}});
+        auto [ro_ev_ok, _rev] = call_json("manage_keyframes", {{"action", "evaluate"}, {"clip_id", scid}, {"property", "volume"}, {"time", 0.5}});
+        auto [wr_fx_ok, _wfx] = call_json("set_fx_stack", {{"action", "add"}, {"clip_id", scid}, {"kind", "grain"}, {"intensity", 0.3}});
+        (void)call_json("set_track", {{"track", "V1"}, {"locked", false}});
+        const bool locked_ro_ok = ro_fx_ok && ro_kf_ok && ro_ev_ok && !wr_fx_ok;
+
+        auto [tt_ok, tt_j] = call_json("add_title", {{"text", "DryRun Badge"}, {"start", 0.0}, {"duration", 1.5}, {"x", 0.5}, {"y", 0.5}});
+        const std::string tid = (tt_ok && tt_j.contains("added")) ? tt_j["added"].value("id", "") : "";
+        auto [dr_ok, dr_j] = call_json("track_and_safe_zones", {
+            {"action", "place_in_safe_zone"}, {"clip_id", tid}, {"time", 0.2}, {"dry_run", true}
+        });
+        const Project snap_ta = engine.snapshot_project();
+        const Clip* t_after = snap_ta.find_clip(tid);
+        const bool dry_run_ok = dr_ok && dr_j.contains("applied") && !dr_j.value("applied", true) &&
+                                dr_j.contains("target_position") &&
+                                t_after && std::abs(t_after->text.x - 0.5) < 1e-6 && std::abs(t_after->text.y - 0.5) < 1e-6;
+
+        // 9c. Audio volume keyframe unaligned startup (sample offset = 5, non-multiple of 32): zero initial <=31-sample pop
+        Project ap = Project::make_default();
+        MediaAsset aa;
+        aa.id = "AUD-UNALIGNED-1"; aa.name = "dc.wav"; aa.kind = MediaKind::Audio; aa.duration = 1.0; aa.has_audio = true;
+        ap.assets.push_back(aa);
+        Clip ac;
+        ac.id = "AC-UNALIGNED-1"; ac.track_id = ap.audio_tracks[0].id; ac.kind = ClipKind::Audio;
+        ac.asset_id = aa.id; ac.start = 5.0 / 48000.0; ac.duration = 0.5; ac.gain_db = 0.0;
+        ac.keyframes = std::map<std::string, std::vector<KeyframePoint>>{
+            {"volume", {KeyframePoint{0.0, -24.0, "linear", std::nullopt, std::nullopt}}}
+        };
+        ap.clips.push_back(ac);
+        std::vector<float> dc_pcm(48000u * 2u, 0.8f);
+        AudioMixerCore mixer;
+        mixer.set_project(ap);
+        mixer.register_pcm_asset(aa.id, std::move(dc_pcm));
+        std::vector<float> blk(64u * 2u, 0.0f);
+        mixer.render_block(0, blk.data(), 64);
+        bool audio_no_pop = true;
+        float first_active_peak = 0.0f;
+        for (int s = 0; s < 5; ++s) {
+            if (std::abs(blk[static_cast<size_t>(s) * 2u]) > 1e-6f) audio_no_pop = false;
+        }
+        for (int s = 5; s < 40; ++s) {
+            const float v = std::abs(blk[static_cast<size_t>(s) * 2u]);
+            first_active_peak = std::max(first_active_peak, v);
+            // 0.8 * 10^(-24/20) ~= 0.05047; must never jump to 0.8!
+            if (v < 0.03f || v > 0.08f) audio_no_pop = false;
+        }
+
+        // 9d. #260 ruling #2 UTF-16 additive djb2 bilingual fingerprint (cross-checked against TS vectors #261) + caption outline explicit override + pillRadius [0,64]
+        Project fp_proj = Project::make_default();
+        const std::string fp_empty = compute_captions_source_fingerprint(fp_proj);
+        fp_proj.captions = CaptionTrack{};
+        fp_proj.captions->overrides = {{0.5, "Hello"}};
+        fp_proj.caption_fixes = std::map<std::string, std::string>{{"b", "2"}, {"a", "1"}};
+        const std::string fp_ascii_fx = compute_captions_source_fingerprint(fp_proj);
+        fp_proj.caption_fixes.reset();
+        const std::string fp_ascii_nofx = compute_captions_source_fingerprint(fp_proj);
+        fp_proj.captions->overrides = {{1.25, "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"}}; // 你好世界
+        const std::string fp_cjk = compute_captions_source_fingerprint(fp_proj);
+        const bool fp_exact_ok = (fp_empty == "cap_00001505") &&
+                                 (fp_ascii_fx == "cap_58304e35") &&
+                                 (fp_ascii_nofx != fp_ascii_fx) &&
+                                 (fp_cjk == "cap_9fd90e54");
+
+        CaptionStyle cs_off; cs_off.preset = "black_bar"; cs_off.outline = false;
+        CaptionStyle cs_on = cs_off; cs_on.outline = true; cs_on.outline_width = 8.0; cs_on.outline_color = RGBA{1.0, 0.15, 0.15, 1.0};
+        ResolvedCaptionCue cap_cue{0.0, 2.0, "Outline Test", {}, -1};
+        const auto cap_img_off = render_caption_cue_rgba_shared(cap_cue, cs_off, 320, 180, 0.5);
+        const auto cap_img_on = render_caption_cue_rgba_shared(cap_cue, cs_on, 320, 180, 0.5);
+        size_t outline_diff_px = 0;
+        if (cap_img_off && cap_img_on && cap_img_off->size() == cap_img_on->size()) {
+            for (size_t i = 0; i < cap_img_off->size(); i += 4) {
+                if (std::abs(static_cast<int>((*cap_img_on)[i]) - static_cast<int>((*cap_img_off)[i])) > 20) ++outline_diff_px;
+            }
+        }
+        const bool outline_override_ok = outline_diff_px > 40;
+
+        SavedDocument pr_doc;
+        pr_doc.project = Project::make_default();
+        pr_doc.project.captions = CaptionTrack{};
+        pr_doc.project.captions->style.pill_radius = 999.0;
+        const SavedDocument pr_rt = parse_room(serialize_room(pr_doc));
+        const bool pill_clamped_64 = pr_rt.project.captions.has_value() &&
+                                     pr_rt.project.captions->style.pill_radius.has_value() &&
+                                     std::abs(*pr_rt.project.captions->style.pill_radius - 64.0) < 1e-6;
+
+        // 9e. Overshoot Bezier split (finite, accurate) + exact-keyframe split handle strip
+        std::vector<KeyframePoint> ov_tr = {
+            KeyframePoint{0.0, 0.0, "bezier", std::array<double, 2>{0.2, 2.2}, std::nullopt},
+            KeyframePoint{2.0, 1.0, "linear", std::nullopt, std::array<double, 2>{0.8, -1.2}}
+        };
+        const auto ov_sp = split_keyframe_track_de_casteljau(ov_tr, 0.75);
+        bool ov_finite = !ov_sp.left.empty() && !ov_sp.right.empty();
+        for (const auto& pt : ov_sp.left) {
+            if (!std::isfinite(pt.value)) ov_finite = false;
+            if (pt.handle_out && (!std::isfinite((*pt.handle_out)[0]) || !std::isfinite((*pt.handle_out)[1]))) ov_finite = false;
+            if (pt.handle_in && (!std::isfinite((*pt.handle_in)[0]) || !std::isfinite((*pt.handle_in)[1]))) ov_finite = false;
+        }
+        for (const auto& pt : ov_sp.right) {
+            if (!std::isfinite(pt.value)) ov_finite = false;
+            if (pt.handle_out && (!std::isfinite((*pt.handle_out)[0]) || !std::isfinite((*pt.handle_out)[1]))) ov_finite = false;
+            if (pt.handle_in && (!std::isfinite((*pt.handle_in)[0]) || !std::isfinite((*pt.handle_in)[1]))) ov_finite = false;
+        }
+        double ov_max_err = 0.0;
+        for (int i = 0; i <= 40; ++i) {
+            const double t = 2.0 * static_cast<double>(i) / 40.0;
+            const double ref_v = evaluate_keyframe_track(ov_tr, t, 0.0);
+            const double sub_v = (t <= 0.75 + 1e-9)
+                ? evaluate_keyframe_track(ov_sp.left, t, 0.0)
+                : evaluate_keyframe_track(ov_sp.right, t - 0.75, 0.0);
+            ov_max_err = std::max(ov_max_err, std::abs(ref_v - sub_v));
+        }
+
+        std::vector<KeyframePoint> ex_tr = {
+            KeyframePoint{0.0, 0.0, "bezier", std::array<double, 2>{0.3, 0.7}, std::nullopt},
+            KeyframePoint{1.0, 0.5, "bezier", std::array<double, 2>{0.4, 0.9}, std::array<double, 2>{0.6, 0.2}},
+            KeyframePoint{2.0, 1.0, "linear", std::nullopt, std::array<double, 2>{0.7, 0.1}}
+        };
+        const auto ex_sp = split_keyframe_track_de_casteljau(ex_tr, 1.0);
+        const bool exact_strip_ok = !ex_sp.left.empty() && !ex_sp.right.empty() &&
+                                    ex_sp.left.back().easing == "linear" &&
+                                    !ex_sp.left.back().handle_out.has_value() &&
+                                    !ex_sp.right.front().handle_in.has_value();
+
+        // 9f. freeze_frame clears dynamic zoom/x_move/y_move while preserving static rotation
+        const std::string frz_mp4 = path_to_generic_utf8(tmp_dir / "v200_motion.mp4");
+        (void)call_json("new_project", {{"width", 320}, {"height", 180}, {"fps", 30}});
+        auto [fi_ok, fi_j] = call_json("import_media", {{"paths", nlohmann::json::array({frz_mp4})}});
+        const std::string faid = (fi_ok && !fi_j["imported"].empty()) ? fi_j["imported"][0].value("id", "") : "";
+        auto [fa_ok, fa_j] = call_json("add_clip", {{"asset_id", faid}, {"start", 0.0}, {"duration", 2.0}});
+        const std::string fvid = (fa_ok && !fa_j["added"].empty()) ? fa_j["added"][0].value("id", "") : "";
+        auto [stf_ok, _stf] = call_json("set_transform", {{"clip_id", fvid}, {"rotation", 15.0}, {"zoom", "in"}, {"x_move", "in"}});
+        auto [ff_ok, ff_j] = call_json("freeze_frame", {{"clip_id", fvid}, {"at", 0.8}, {"seconds", 1.0}});
+        const std::string frz_cid = (ff_ok && ff_j.is_array() && !ff_j.empty()) ? ff_j[0].value("id", "") : "";
+        const Project snap_frz = engine.snapshot_project();
+        const Clip* frz_clip = snap_frz.find_clip(frz_cid);
+        const bool freeze_static_ok = stf_ok && ff_ok && frz_clip && frz_clip->transform.has_value() &&
+                                      std::abs(frz_clip->transform->rotation - 15.0) < 1e-4 &&
+                                      !frz_clip->transform->zoom.has_value() &&
+                                      !frz_clip->transform->x_move.has_value() &&
+                                      !frz_clip->transform->y_move.has_value();
+
+        // 9g. multicam_edit sync_method validation + out-of-bounds negative-offset angle switch guard
+        auto [bad_mc_ok, _bmc] = call_json("multicam_edit", {
+            {"action", "create_group"}, {"name", "Bad Sync"},
+            {"asset_ids", nlohmann::json::array({faid, faid})}, {"sync_method", "invalid_mode"}
+        });
+        Project mc_oob = Project::make_default();
+        MediaAsset ma0; ma0.id = "MC-A0"; ma0.name = "a0.mp4"; ma0.kind = MediaKind::Video; ma0.duration = 4.0;
+        MediaAsset ma1; ma1.id = "MC-A1"; ma1.name = "a1.mp4"; ma1.kind = MediaKind::Video; ma1.duration = 4.0;
+        mc_oob.assets = {ma0, ma1};
+        mc_oob.multicam_groups = std::vector<MulticamGroup>{
+            MulticamGroup{"G-OOB", "OOB Test", "manual", {
+                MulticamAngle{0, "MC-A0", "CAM 1", 0.0, 1.0, false},
+                MulticamAngle{1, "MC-A1", "CAM 2", -2.0, 1.0, false}
+            }}
+        };
+        Clip mvc;
+        mvc.id = "MC-V1"; mvc.track_id = mc_oob.video_tracks[0].id; mvc.kind = ClipKind::Video;
+        mvc.asset_id = "MC-A0"; mvc.start = 0.0; mvc.duration = 4.0; mvc.source_start = 0.0;
+        mvc.multicam_group_id = "G-OOB"; mvc.multicam_angle_index = 0;
+        mc_oob.clips.push_back(mvc);
+        const auto oob_res = switch_multicam_angle_at(mc_oob, "G-OOB", 0.5, 1, true);
+        const bool mc_guard_ok = !bad_mc_ok && !oob_res.ok && mc_oob.clips.size() == 1 &&
+                                 mc_oob.clips[0].asset_id.value_or("") == "MC-A0";
+
+        check("V200_WAVE2.audit_fixes_hdr16f_readonly_audio_fp_and_guards",
+              hdr16f_fx_ok && fx_params_ok && vol_clamped && locked_ro_ok && dry_run_ok &&
+              audio_no_pop && fp_exact_ok && outline_override_ok && pill_clamped_64 &&
+              ov_finite && ov_max_err < 1e-5 && exact_strip_ok && freeze_static_ok && mc_guard_ok,
+              "hdr16f=" + std::string(hdr16f_fx_ok ? "1" : "0") +
+              " fx_p=" + std::string(fx_params_ok ? "1" : "0") +
+              " vol=" + std::string(vol_clamped ? "1" : "0") +
+              " ro=" + std::string(locked_ro_ok ? "1" : "0") +
+              " dry=" + std::string(dry_run_ok ? "1" : "0") +
+              " aud=" + std::string(audio_no_pop ? "1" : "0") +
+              " fp=" + std::string(fp_exact_ok ? "1" : "0") +
+              " outl=" + std::string(outline_override_ok ? "1" : "0") +
+              " pill=" + std::string(pill_clamped_64 ? "1" : "0") +
+              " ov_f=" + std::string(ov_finite ? "1" : "0") +
+              " ov_err=" + std::to_string(ov_max_err) +
+              " ex=" + std::string(exact_strip_ok ? "1" : "0") +
+              " frz=" + std::string(freeze_static_ok ? "1" : "0") +
+              " mc=" + std::string(mc_guard_ok ? "1" : "0"));
+    }
+
+    // 10. #267/#268 Multicam P0 Regression: Leading/trailing pure silence (>1s) + mid-clip claps + +0.200s shift
+    //     both in-memory (4kHz) and end-to-end AAC-encoded MP4 roundtrip via multicam_edit(sync_audio)
+    {
+        // 10a. Pure 4kHz in-memory signal with 1.2s leading silence, 3 claps, 1.4s trailing silence, +0.200s offset
+        const int sr4 = 4000;
+        const int n4 = static_cast<int>(std::lround(4.6 * sr4));
+        const double true_off = 0.200;
+        std::vector<float> ref4(static_cast<size_t>(n4), 0.0f);
+        std::vector<float> cand4(static_cast<size_t>(n4), 0.0f);
+        std::mt19937 rng_clap(202612089u);
+        std::uniform_real_distribution<float> dist_clap(-1.0f, 1.0f);
+        auto add_clap = [&](std::vector<float>& dst, double t_sec, int sr_hz, uint32_t seed) {
+            std::mt19937 g(seed);
+            const int s0 = static_cast<int>(std::lround(t_sec * sr_hz));
+            const int dur = static_cast<int>(std::lround(0.065 * sr_hz));
+            for (int k = 0; k < dur && s0 + k < static_cast<int>(dst.size()); ++k) {
+                if (s0 + k < 0) continue;
+                const double env = std::exp(-5.5 * static_cast<double>(k) / std::max(1, dur));
+                const double tone = std::sin(2.0 * kPi * (520.0 + 900.0 * (1.0 - static_cast<double>(k) / dur)) * k / sr_hz);
+                const float v = static_cast<float>(0.85 * env * (0.55 * dist_clap(g) + 0.45 * tone));
+                dst[static_cast<size_t>(s0 + k)] = std::clamp(dst[static_cast<size_t>(s0 + k)] + v, -1.0f, 1.0f);
+            }
+        };
+        const std::array<double, 3> claps_mem = {1.25, 2.05, 3.00};
+        for (size_t ci = 0; ci < claps_mem.size(); ++ci) {
+            add_clap(ref4, claps_mem[ci], sr4, 100u + static_cast<uint32_t>(ci));
+            add_clap(cand4, claps_mem[ci] + true_off, sr4, 100u + static_cast<uint32_t>(ci));
+        }
+        const auto est_mem = estimate_audio_offset_two_stage(ref4, cand4, sr4, 20.0);
+        const double mem_err_ms = std::abs(est_mem.offset_sec - true_off) * 1000.0;
+
+        // 10b. End-to-end AAC MP4 roundtrip reproducing #267 (4.6s clips, claps at 0.45/1.25/2.75s vs +0.200s, ~1.8s silent tail)
+        auto write_mono_wav16 = [](const fs::path& p, const std::vector<float>& mono, uint32_t sr_hz) -> bool {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+            auto w16 = [&](uint16_t v) { char b[2] = {char(v & 0xFF), char((v >> 8) & 0xFF)}; ofs.write(b, 2); };
+            auto w32 = [&](uint32_t v) { char b[4] = {char(v & 0xFF), char((v >> 8) & 0xFF), char((v >> 16) & 0xFF), char((v >> 24) & 0xFF)}; ofs.write(b, 4); };
+            const uint32_t data_bytes = static_cast<uint32_t>(mono.size() * 2u);
+            ofs.write("RIFF", 4); w32(36u + data_bytes); ofs.write("WAVE", 4);
+            ofs.write("fmt ", 4); w32(16u); w16(1u); w16(1u); w32(sr_hz); w32(sr_hz * 2u); w16(2u); w16(16u);
+            ofs.write("data", 4); w32(data_bytes);
+            for (float s : mono) {
+                const int16_t q = static_cast<int16_t>(std::lround(std::clamp(s, -1.0f, 1.0f) * 32767.0f));
+                w16(static_cast<uint16_t>(q));
+            }
+            return ofs.good();
+        };
+
+        const int sr48 = 48000;
+        const int n48 = static_cast<int>(std::lround(4.6 * sr48));
+        std::vector<float> wav_a(static_cast<size_t>(n48), 0.0f);
+        std::vector<float> wav_b(static_cast<size_t>(n48), 0.0f);
+        const std::array<double, 3> claps_aac = {0.45, 1.25, 2.75};
+        for (size_t ci = 0; ci < claps_aac.size(); ++ci) {
+            add_clap(wav_a, claps_aac[ci], sr48, 200u + static_cast<uint32_t>(ci));
+            add_clap(wav_b, claps_aac[ci] + true_off, sr48, 200u + static_cast<uint32_t>(ci));
+        }
+        const fs::path wa_path = tmp_dir / "clap_a.wav";
+        const fs::path wb_path = tmp_dir / "clap_b.wav";
+        const std::string mp4_ca = path_to_generic_utf8(tmp_dir / "cam_clap_a.mp4");
+        const std::string mp4_cb = path_to_generic_utf8(tmp_dir / "cam_clap_b.mp4");
+        bool aac_built = write_mono_wav16(wa_path, wav_a, sr48) && write_mono_wav16(wb_path, wav_b, sr48);
+
+        auto build_clap_mp4 = [&](const fs::path& wav_p, const std::string& out_mp4, RGBA col) -> bool {
+            const auto pr = probe_media_file(path_to_generic_utf8(wav_p));
+            if (!pr.ok) return false;
+            Project ep = Project::make_default();
+            ep.width = 320; ep.height = 180; ep.fps = 30.0;
+            ep.assets.push_back(pr.asset);
+            Clip vc; vc.id = generate_uuid(); vc.track_id = ep.video_tracks[0].id;
+            vc.kind = ClipKind::Solid; vc.start = 0.0; vc.duration = 4.6; vc.color = col;
+            Clip ac; ac.id = generate_uuid(); ac.track_id = ep.audio_tracks[0].id;
+            ac.kind = ClipKind::Audio; ac.asset_id = pr.asset.id; ac.start = 0.0; ac.duration = 4.6;
+            ep.clips = {vc, ac};
+            ExportOptions eo;
+            eo.output_path = out_mp4; eo.format = ExportFormat::Mp4; eo.codec = ExportCodec::H264;
+            eo.width = 320; eo.height = 180; eo.fps = 30.0; eo.include_audio = true;
+            return export_project(ep, gpu, eo).ok;
+        };
+        if (aac_built) {
+            aac_built = build_clap_mp4(wa_path, mp4_ca, RGBA{0.18, 0.35, 0.65, 1.0}) &&
+                        build_clap_mp4(wb_path, mp4_cb, RGBA{0.65, 0.28, 0.20, 1.0});
+        }
+
+        double aac_offset = -999.0;
+        double aac_conf = 0.0;
+        bool aac_sync_ok = false;
+        if (aac_built) {
+            (void)call_json("new_project", {{"width", 320}, {"height", 180}, {"fps", 30}});
+            auto [im_ok, im_j] = call_json("import_media", {{"paths", nlohmann::json::array({mp4_ca, mp4_cb})}});
+            if (im_ok && im_j["imported"].size() >= 2) {
+                const std::string aid0 = im_j["imported"][0].value("id", "");
+                const std::string aid1 = im_j["imported"][1].value("id", "");
+                auto [cg_ok, cg_j] = call_json("multicam_edit", {
+                    {"action", "create_group"}, {"name", "Clap Silent Edge Sync"},
+                    {"asset_ids", nlohmann::json::array({aid0, aid1})}, {"sync_method", "audio"}
+                });
+                if (cg_ok && cg_j.contains("group") && cg_j["group"].contains("angles") &&
+                    cg_j["group"]["angles"].is_array() && cg_j["group"]["angles"].size() >= 2) {
+                    const std::string cgid = cg_j.value("group_id", "");
+                    auto [sa_ok, sa_j] = call_json("multicam_edit", {{"action", "sync_audio"}, {"group_id", cgid}});
+                    const auto& angs = (sa_ok && sa_j.contains("group") && sa_j["group"].contains("angles") &&
+                                        sa_j["group"]["angles"].is_array() && sa_j["group"]["angles"].size() >= 2)
+                        ? sa_j["group"]["angles"]
+                        : cg_j["group"]["angles"];
+                    aac_offset = angs[1].value("offset_sec", -999.0);
+                    aac_conf = angs[1].value("confidence", 0.0);
+                    aac_sync_ok = sa_ok && (std::abs(aac_offset - true_off) < 0.005) && (aac_conf > 0.70);
+                }
+            }
+        }
+
+        check("V200_WAVE2.multicam_silent_edges_aac_clap_sync_no_false_peak",
+              est_mem.ok && mem_err_ms < 2.0 && est_mem.confidence > 0.90 &&
+              aac_built && aac_sync_ok,
+              "mem_err_ms=" + std::to_string(mem_err_ms) + " mem_conf=" + std::to_string(est_mem.confidence) +
+              " aac_off=" + std::to_string(aac_offset) + " aac_conf=" + std::to_string(aac_conf));
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
-    std::cout << "=== DirectCut v1.9.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== DirectCut v2.0.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -8412,7 +9466,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== DirectCut v1.9.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== DirectCut v2.0.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -8628,7 +9682,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
-    std::cout << "=== DirectCut v1.9.0 Real-Media Benchmark (--bench-files) ===\n";
+    std::cout << "=== DirectCut v2.0.0 Real-Media Benchmark (--bench-files) ===\n";
     if (files.empty()) {
         std::cerr << "Usage: directcut-cli --bench-files <file1> [file2 ...]\n";
         return 1;
@@ -8666,7 +9720,7 @@ int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) 
 }
 
 int run_enhance_check(const std::string& file_path) {
-    std::cout << "=== DirectCut v1.9.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    std::cout << "=== DirectCut v2.0.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
     if (file_path.empty()) {
         std::cerr << "Usage: directcut-cli --enhance-check <audio_or_video_file>\n";
         return 1;
@@ -8754,7 +9808,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "directcut-cli 1.9.0 (v1.9.0 Wave 1: 77 MCP Tools, Silero-VAD ONNX, timeline.md Script & Word Edit, Export QA, Contact Sheet, Versions, SSRF Guard & 12-Hue Scopes | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR)\n";
+            std::cout << "directcut-cli 2.0.0 (v2.0.0 Wave 2: 82 MCP Tools, 18 WGSL FX, 16 Cinematic Transitions, 14 Film Looks, 18 Viral Captions, Cubic Bezier Keyframes, FlexCrop/Layouts/Auto-Reframe, 18x32 Safe Zones & NCC Tracker, Multicam & Slip | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -8848,7 +9902,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== DirectCut Headless Self-Test (v1.9.0) ===\n";
+        std::cerr << "=== DirectCut Headless Self-Test (v2.0.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -8882,6 +9936,7 @@ int main(int argc, char** argv) {
         test_v170_finale_suite(gpu);
         test_v180_mcp72_parity_suite(gpu);
         test_v190_wave1_suite(gpu);
+        test_v200_wave2_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -8892,7 +9947,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "DirectCut Native CLI v1.9.0\n"
+    std::cout << "DirectCut Native CLI v2.0.0\n"
               << "Usage:\n"
               << "  directcut-cli --selftest [--allow-no-gpu]\n"
               << "  directcut-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"

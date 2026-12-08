@@ -763,7 +763,13 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
             f.freeze = true;
             if (orig) {
                 f.grade = orig->grade;
-                f.transform = orig->transform;
+                if (orig->transform.has_value()) {
+                    ClipTransform static_tf = *orig->transform;
+                    static_tf.zoom.reset();
+                    static_tf.x_move.reset();
+                    static_tf.y_move.reset();
+                    if (!static_tf.is_identity()) f.transform = std::move(static_tf);
+                }
             }
             q.clips.push_back(std::move(f));
             shifting.insert(freeze_id);
@@ -979,10 +985,13 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                     dst->mask = src.mask;
                     dst->green_screen = src.green_screen;
                     dst->drop_shadow = src.drop_shadow;
+                    dst->fx_stack = src.fx_stack;
                     applied_any = true;
                 }
                 if (attr_set.count("transform") && dst->is_transformable() && src.is_transformable()) {
                     dst->transform = src.transform;
+                    dst->flex_crop = src.flex_crop;
+                    dst->background_fill = src.background_fill;
                     applied_any = true;
                 }
                 if (attr_set.count("audio")) {
@@ -1018,8 +1027,30 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
     // ---- 70. quick_timeline_ops ----
     if (name == "quick_timeline_ops") {
         const std::string action = to_lower(trim_str(args.value("action", "")));
-        if (action != "even_out_audio" && action != "crop_project" && action != "reverse_copy") {
-            throw ToolError("action is even_out_audio, crop_project or reverse_copy.");
+        if (action != "even_out_audio" && action != "crop_project" && action != "reverse_copy" && action != "slip") {
+            throw ToolError("action is even_out_audio, crop_project, reverse_copy or slip.");
+        }
+
+        if (action == "slip") {
+            const auto& c = find_clip_arg(args, p);
+            if (!c.plays_source()) throw ToolError("slip requires a video or audio clip referencing media.");
+            const auto delta_opt = opt_num(args, "slip_delta")
+                ? opt_num(args, "slip_delta")
+                : (opt_num(args, "delta") ? opt_num(args, "delta") : opt_num(args, "delta_sec"));
+            if (!delta_opt.has_value()) throw ToolError("slip_delta (seconds) is required for quick_timeline_ops(slip).");
+            const std::string cid = c.id;
+            const auto group = p.unlocked_ids(p.linked_ids({cid}));
+            const double applied = active.slip_clip(cid, *delta_opt);
+            if (std::abs(applied) > 1e-9 && !draft) meta.live_project_mutated = true;
+            const Clip* updated = active.project().find_clip(cid);
+            return json_content({
+                {"action", "slip"},
+                {"clip_id", cid},
+                {"requested_delta", round3(*delta_opt)},
+                {"applied_delta", round3(applied)},
+                {"source_start", updated ? round3(updated->source_start) : round3(c.source_start)},
+                {"clips", clips_json_by_ids({group.begin(), group.end()})}
+            });
         }
 
         if (action == "even_out_audio") {

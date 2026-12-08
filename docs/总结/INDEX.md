@@ -1,4 +1,4 @@
-# 总结文档索引（`v1.9.0`）
+# 总结文档索引（`v2.0.0`）
 
 ## 已完成
 - [01-Phase0骨架搭建与WGSL首测复盘.md](01-Phase0骨架搭建与WGSL首测复盘.md) — Phase 0 真机编译、WGSL 像素真值测试与 Electron 构建复盘
@@ -18,6 +18,7 @@
 - [15-v1.7.0零拷贝帧环双PBO活跃轨分段解码与CDPE2E升级总结.md](15-v1.7.0零拷贝帧环双PBO活跃轨分段解码与CDPE2E升级总结.md) — **`v1.7.0` 巅峰收官升级总结**：双槽持久化 GPU Staging Ring（4K 3 层 **`119.61 fps`** [+42.6%]）+ OS 无锁 `SharedFrameRing` + 16F HDR 预览直出 + WebGL2 双 PBO DMA 上传 + 活跃轨分段解码窗口化（`peak=1`）+ 非 Win CoreText/FreeType2 与 CMake 加固 + `scripts/release.mjs` & 三端真机 CI + 纯 Node 22 零依赖 CDP 点击级桌面 UI E2E `scripts/ui-e2e-selftest.mjs`（40 业务/CI/测试文件，两轮审查闭环返修 8 项真 Bug）
 - [16-v1.8.0真正100%全软件MCP可控72工具与自动化覆盖升级总结.md](16-v1.8.0真正100%全软件MCP可控72工具与自动化覆盖升级总结.md) — **`v1.8.0` 全软件 100% MCP 可控升级总结**：MCP 从 `66` 扩展至精确 **`72` 工具**（新增 `#67–#72` + 扩展 4 工具）、桌面实时双向代理 `mcpDesktopBridge.ts` + 共享纯函数 `mcpBridgeHelpers.ts`、无锁 C++ `McpTelemetryHooks`、103 桌面 IPC 全量映射 0 核心业务盲区、双模式 `72/72` 强制覆盖红线（34 业务/测试文件，两轮审查闭环返修 8 项真 Bug）
 - [17-DirectCut-v1.9.0-Wave1脚本文字剪辑SileroVAD导出QA与77工具升级总结.md](17-DirectCut-v1.9.0-Wave1脚本文字剪辑SileroVAD导出QA与77工具升级总结.md) — **`DirectCut v1.9.0`（Wave 1）全栈净室升级总结**：MCP 扩展至精确 **`77/77` 工具**（新增 `#73 script_edit`、`#74 transcript_edit`、`#75 verify_export_qa`、`#76 view_contact_sheet`、`#77 manage_versions`）+ `silero-vad` 第 8 内置模型 + KV Prefix Cache/90s 流式 Idle/视觉副模型/三层 Compaction/自治验收/提案勾选回滚 + SSRF 3xx 拦截与 6 客户端原子接入 + `ParamValueInput` scrub/焦点域隔离/损坏工程防覆盖（72 业务/测试文件，审查与真机拦截清零 17 项真 Bug）
+- [18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md](18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md) — **`DirectCut v2.0.0`（Wave 2）巅峰升级总结**：`fx_post.wgsl` 18 WGSL FX + 16 电影级转场（SDR/HDR16F 一致）+ 14 胶片 Look + 18 爆款字幕模板/5 动效/双语指纹 + 9 属性立方贝塞尔 de Casteljau + `FlexCrop`/`BackgroundFill`/8 布局/Auto-Reframe + `18×32` 单调栈避脸 & 金字塔 NCC 追踪 + 多机位三级同步 & 可逆切机位 + `Slip` 2-Up + 可视化 4 页签画廊 + MCP **`82/82`**（66 业务/测试文件，审查与真机拦截清零 23 项真 Bug）
 
 ## 未完成
-- Phase 0–5 (`v1.0.0`) 至 `DirectCut v1.9.0`（Wave 1）全部阶段架构与升级复盘均已完整归档完毕。
+- Phase 0–5 (`v1.0.0`) 至 `DirectCut v2.0.0`（Wave 2）全部阶段架构与升级复盘均已完整归档完毕。

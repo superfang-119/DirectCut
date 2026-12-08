@@ -1,0 +1,1440 @@
+#include "mcp_internal.hpp"
+
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+
+namespace directcut {
+
+using namespace mcp_detail;
+
+namespace {
+
+nlohmann::json fx_item_to_json(const ClipFxItem& item) {
+    nlohmann::json pj = nlohmann::json::object();
+    for (const auto& [k, v] : item.params) {
+        pj[k] = round3(v);
+    }
+    return {
+        {"id", item.id},
+        {"kind", item.kind},
+        {"enabled", item.enabled},
+        {"intensity", round3(item.intensity)},
+        {"params", pj}
+    };
+}
+
+nlohmann::json keyframe_point_to_json(const KeyframePoint& pt) {
+    nlohmann::json j = {
+        {"time", round3(pt.time)},
+        {"value", std::round(pt.value * 1000000.0) / 1000000.0},
+        {"easing", pt.easing}
+    };
+    if (pt.handle_out.has_value()) {
+        j["handle_out"] = nlohmann::json::array({(*pt.handle_out)[0], (*pt.handle_out)[1]});
+    }
+    if (pt.handle_in.has_value()) {
+        j["handle_in"] = nlohmann::json::array({(*pt.handle_in)[0], (*pt.handle_in)[1]});
+    }
+    return j;
+}
+
+std::string normalize_easing_name(const std::string& raw) {
+    const std::string s = to_lower(trim_str(raw));
+    if (s.empty() || s == "linear") return "linear";
+    if (s == "ease_in" || s == "easein") return "ease_in";
+    if (s == "ease_out" || s == "easeout") return "ease_out";
+    if (s == "ease_in_out" || s == "easeinout") return "ease_in_out";
+    if (s == "bezier" || s == "cubic_bezier" || s == "cubicbezier") return "bezier";
+    throw ToolError("easing must be linear, ease_in, ease_out, ease_in_out or bezier.");
+}
+
+std::optional<std::array<double, 2>> parse_handle_vec2(const nlohmann::json& obj, const char* snake_key, const char* camel_key) {
+    const nlohmann::json* node = nullptr;
+    if (obj.contains(snake_key)) node = &obj[snake_key];
+    else if (obj.contains(camel_key)) node = &obj[camel_key];
+    if (!node || node->is_null()) return std::nullopt;
+    if (node->is_array() && node->size() >= 2 && (*node)[0].is_number() && (*node)[1].is_number()) {
+        const double hx = (*node)[0].get<double>();
+        const double hy = (*node)[1].get<double>();
+        if (!std::isfinite(hx) || !std::isfinite(hy)) throw ToolError(std::string(snake_key) + " must contain finite numbers.");
+        return std::array<double, 2>{
+            std::clamp(hx, 0.0, 1.0),
+            std::clamp(hy, -2.0, 3.0)
+        };
+    }
+    if (node->is_object() && node->contains("x") && node->contains("y") && (*node)["x"].is_number() && (*node)["y"].is_number()) {
+        const double hx = (*node)["x"].get<double>();
+        const double hy = (*node)["y"].get<double>();
+        if (!std::isfinite(hx) || !std::isfinite(hy)) throw ToolError(std::string(snake_key) + " must contain finite numbers.");
+        return std::array<double, 2>{
+            std::clamp(hx, 0.0, 1.0),
+            std::clamp(hy, -2.0, 3.0)
+        };
+    }
+    throw ToolError(std::string(snake_key) + " must be [x, y] or {x, y}.");
+}
+
+const Clip& find_clip_readonly_arg(const nlohmann::json& args, const Project& p) {
+    if (!args.contains("clip_id") || !args["clip_id"].is_string()) {
+        throw ToolError("clip_id is needed (see get_project).");
+    }
+    const std::string qu = to_upper(args["clip_id"].get<std::string>());
+    for (const auto& c : p.clips) {
+        if (to_upper(c.id) == qu) return c;
+    }
+    throw ToolError("No clip with id " + args["clip_id"].get<std::string>() + ". get_project has them.");
+}
+
+nlohmann::json multicam_group_to_json(const MulticamGroup& g) {
+    nlohmann::json angles = nlohmann::json::array();
+    for (const auto& a : g.angles) {
+        angles.push_back({
+            {"angle_index", a.angle_index},
+            {"asset_id", a.asset_id},
+            {"name", a.name},
+            {"offset_sec", std::round(a.offset_sec * 10000.0) / 10000.0},
+            {"confidence", round3(a.confidence)},
+            {"muted", a.muted}
+        });
+    }
+    return {
+        {"id", g.id},
+        {"name", g.name},
+        {"sync_method", g.sync_method},
+        {"angle_count", g.angles.size()},
+        {"angles", angles}
+    };
+}
+
+nlohmann::json safe_zone_to_json(const SafeZoneRect& z, size_t idx) {
+    return {
+        {"index", idx},
+        {"x", std::round(z.x * 10000.0) / 10000.0},
+        {"y", std::round(z.y * 10000.0) / 10000.0},
+        {"w", std::round(z.w * 10000.0) / 10000.0},
+        {"h", std::round(z.h * 10000.0) / 10000.0},
+        {"width", std::round(z.w * 10000.0) / 10000.0},
+        {"height", std::round(z.h * 10000.0) / 10000.0},
+        {"area", std::round(z.area * 10000.0) / 10000.0},
+        {"center_x", std::round(z.center_x * 10000.0) / 10000.0},
+        {"center_y", std::round(z.center_y * 10000.0) / 10000.0},
+        {"score", round3(z.score)},
+        {"region", z.region},
+        {"label", "#" + std::to_string(idx + 1) + " " + z.region}
+    };
+}
+
+nlohmann::json build_fx_presets_catalog() {
+    struct Def { const char* id; const char* cat; double def_int; const char* desc; };
+    static const std::vector<Def> kDefs = {
+        {"mosaic",         "stylize", 0.50, "Pixelation / mosaic block filter (params: blockSize or cell_size, region_x/y/w/h)"},
+        {"gaussian_blur",  "blur",    0.45, "Separable-quality radial Gaussian blur (params: radius)"},
+        {"magnifier",      "optics",  0.55, "Circular optical loupe magnifier (params: zoom, radius, cx, cy)"},
+        {"luma_key",       "keying",  0.50, "Luminance key transparency cutout (params: threshold, feather, invert)"},
+        {"handheld_shake", "optics",  0.40, "Deterministic multi-octave organic camera shake (params: frequency, amplitude)"},
+        {"tilt_shift",     "blur",    0.60, "Miniature tilt-shift selective focus band (params: focusY, bandWidth)"},
+        {"glow",           "optics",  0.50, "Thresholded highlight bloom glow (params: threshold, radius)"},
+        {"glitch",         "stylize", 0.50, "Digital scanline slice glitch & chroma shift (params: slices, jitter)"},
+        {"rgb_split",      "stylize", 0.45, "Chromatic aberration RGB channel split (params: offset, angle)"},
+        {"light_leak",     "film",    0.50, "Warm organic analog film light leak overlay (params: warmth, spread)"},
+        {"film_grain",     "film",    0.35, "Deterministic midtone-weighted cinema grain (params: size, roughness)"},
+        {"vignette",       "optics",  0.55, "Smooth optical lens corner darkening (params: radius, softness)"},
+        {"duotone",        "stylize", 0.75, "Luminance-mapped two-tone gradient tint (params: hueShadow, hueHighlight)"},
+        {"fisheye",        "optics",  0.50, "Barrel / fisheye lens optical distortion (params: curvature)"},
+        {"clarity",        "optics",  0.45, "Midtone local micro-contrast clarity boost (params: radius)"},
+        {"posterize",      "stylize", 0.55, "Discrete quantized posterization levels (params: levels)"},
+        {"halation",       "film",    0.50, "Warm red-orange analog film highlight halation (params: threshold, spread)"},
+        {"sharpen",        "optics",  0.40, "Edge-aware unsharp mask sharpening (params: radius)"}
+    };
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& d : kDefs) {
+        arr.push_back({
+            {"id", d.id},
+            {"category", d.cat},
+            {"default_intensity", d.def_int},
+            {"description", d.desc}
+        });
+    }
+    return arr;
+}
+
+nlohmann::json build_named_layouts_catalog() {
+    return nlohmann::json::array({
+        {{"id", "split_2h"},       {"name", "2-Up Horizontal Split"}, {"min_clips", 2}, {"max_clips", 2}, {"description", "Side-by-side left/right 50/50 split with FlexCrop."}},
+        {{"id", "split_2v"},       {"name", "2-Up Vertical Split"},   {"min_clips", 2}, {"max_clips", 2}, {"description", "Top/bottom 50/50 horizontal split with FlexCrop."}},
+        {{"id", "pip_br"},         {"name", "PiP Bottom-Right"},      {"min_clips", 2}, {"max_clips", 2}, {"description", "Full-frame primary + rounded 32% inset bottom-right."}},
+        {{"id", "pip_bl"},         {"name", "PiP Bottom-Left"},       {"min_clips", 2}, {"max_clips", 2}, {"description", "Full-frame primary + rounded 32% inset bottom-left."}},
+        {{"id", "pip_tr"},         {"name", "PiP Top-Right"},         {"min_clips", 2}, {"max_clips", 2}, {"description", "Full-frame primary + rounded 32% inset top-right."}},
+        {{"id", "pip_tl"},         {"name", "PiP Top-Left"},          {"min_clips", 2}, {"max_clips", 2}, {"description", "Full-frame primary + rounded 32% inset top-left."}},
+        {{"id", "grid_2x2"},       {"name", "2x2 Quad Grid"},         {"min_clips", 2}, {"max_clips", 4}, {"description", "Four-corner quadrant 2x2 video grid."}},
+        {{"id", "side_by_side_3"}, {"name", "3-Up Side by Side"},     {"min_clips", 2}, {"max_clips", 3}, {"description", "Three vertical columns side-by-side with FlexCrop."}}
+    });
+}
+
+std::optional<RGBA> parse_color_flexible(const nlohmann::json& v) {
+    if (v.is_string()) return parse_hex_color(v);
+    if (v.is_object() && v.contains("r") && v.contains("g") && v.contains("b")) {
+        return RGBA{
+            std::clamp(v.value("r", 0.0), 0.0, 1.0),
+            std::clamp(v.value("g", 0.0), 0.0, 1.0),
+            std::clamp(v.value("b", 0.0), 0.0, 1.0),
+            std::clamp(v.value("a", 1.0), 0.0, 1.0)
+        };
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+std::optional<nlohmann::json> McpEngine::dispatch_v200_tools_locked(
+    const std::string& name,
+    const nlohmann::json& args,
+    const std::string& client_name,
+    DraftSession* draft,
+    DispatchResult& meta
+) {
+    (void)client_name;
+    EditorModel& active = draft ? draft->model : model_;
+    const Project& p = active.project();
+
+    auto mutate = [&](const std::function<void(Project&)>& fn) -> bool {
+        const bool changed = active.mutate(fn);
+        if (changed && !draft) meta.live_project_mutated = true;
+        return changed;
+    };
+
+    // =========================================================================
+    // 78. set_fx_stack — Manage 18 WGSL Per-Clip Visual FX Stack
+    // =========================================================================
+    if (name == "set_fx_stack") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "list_presets" && action != "get" && action != "add" &&
+            action != "update" && action != "remove" && action != "reorder" && action != "clear") {
+            throw ToolError("action is list_presets, get, add, update, remove, reorder or clear.");
+        }
+
+        if (action == "list_presets") {
+            const auto presets = build_fx_presets_catalog();
+            return json_content({
+                {"action", "list_presets"},
+                {"count", presets.size()},
+                {"presets", presets}
+            });
+        }
+
+        const auto& c = (action == "get") ? find_clip_readonly_arg(args, p) : find_clip_arg(args, p);
+        if (c.kind == ClipKind::Audio) {
+            throw ToolError("Audio clips do not support visual FX stack.");
+        }
+        const std::string cid = c.id;
+
+        auto stack_json_for = [&](const Project& cur) -> nlohmann::json {
+            nlohmann::json arr = nlohmann::json::array();
+            if (const auto* cl = cur.find_clip(cid); cl && cl->fx_stack.has_value()) {
+                for (const auto& item : *cl->fx_stack) arr.push_back(fx_item_to_json(item));
+            }
+            return arr;
+        };
+
+        if (action == "get") {
+            const auto st = stack_json_for(p);
+            return json_content({
+                {"action", "get"},
+                {"clip_id", cid},
+                {"count", st.size()},
+                {"fx_stack", st}
+            });
+        }
+
+        if (action == "clear") {
+            mutate([&](Project& q) {
+                if (auto* cm = q.find_clip_mut(cid)) cm->fx_stack.reset();
+            });
+            return json_content({
+                {"action", "clear"},
+                {"clip_id", cid},
+                {"count", 0},
+                {"fx_stack", nlohmann::json::array()}
+            });
+        }
+
+        if (action == "add") {
+            const std::string kind = to_lower(trim_str(args.value("kind", "")));
+            if (!ClipFxItem::is_known_kind(kind)) {
+                throw ToolError("Unknown FX kind '" + kind + "'. Call set_fx_stack(action:\"list_presets\") for all 18 valid kinds.");
+            }
+            ClipFxItem item;
+            item.id = (args.contains("fx_id") && args["fx_id"].is_string() && !trim_str(args["fx_id"].get<std::string>()).empty())
+                ? trim_str(args["fx_id"].get<std::string>())
+                : generate_uuid();
+            item.kind = kind;
+            item.enabled = args.value("enabled", true);
+            item.intensity = std::clamp(opt_num(args, "intensity").value_or(0.5), 0.0, 1.0);
+            if (args.contains("params") && args["params"].is_object()) {
+                for (auto it = args["params"].begin(); it != args["params"].end(); ++it) {
+                    if (it.value().is_number()) item.params[it.key()] = it.value().get<double>();
+                }
+            }
+            const std::string created_fx_id = item.id;
+            const int insert_idx = args.contains("index") && args["index"].is_number_integer()
+                ? args["index"].get<int>() : -1;
+
+            mutate([&](Project& q) {
+                if (auto* cm = q.find_clip_mut(cid)) {
+                    if (!cm->fx_stack.has_value()) cm->fx_stack = std::vector<ClipFxItem>{};
+                    auto& vec = *cm->fx_stack;
+                    if (insert_idx >= 0 && static_cast<size_t>(insert_idx) < vec.size()) {
+                        vec.insert(vec.begin() + insert_idx, item);
+                    } else {
+                        vec.push_back(item);
+                    }
+                }
+            });
+            const auto st = stack_json_for(active.project());
+            return json_content({
+                {"action", "add"},
+                {"clip_id", cid},
+                {"fx_id", created_fx_id},
+                {"count", st.size()},
+                {"fx_stack", st}
+            });
+        }
+
+        if (action == "update") {
+            const std::string fx_id = args.contains("fx_id") && args["fx_id"].is_string()
+                ? trim_str(args["fx_id"].get<std::string>()) : "";
+            const int idx_arg = args.contains("index") && args["index"].is_number_integer()
+                ? args["index"].get<int>() : -1;
+            if (fx_id.empty() && idx_arg < 0) {
+                throw ToolError("Provide fx_id or index for set_fx_stack(update).");
+            }
+            if (args.contains("kind") && args["kind"].is_string()) {
+                const std::string k = to_lower(trim_str(args["kind"].get<std::string>()));
+                if (!ClipFxItem::is_known_kind(k)) throw ToolError("Unknown FX kind: " + k);
+            }
+            bool found = false;
+            std::string updated_id;
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(cid);
+                if (!cm || !cm->fx_stack.has_value()) return;
+                auto& vec = *cm->fx_stack;
+                ClipFxItem* target = nullptr;
+                if (!fx_id.empty()) {
+                    for (auto& it : vec) if (to_upper(it.id) == to_upper(fx_id)) { target = &it; break; }
+                } else if (idx_arg >= 0 && static_cast<size_t>(idx_arg) < vec.size()) {
+                    target = &vec[static_cast<size_t>(idx_arg)];
+                }
+                if (!target) return;
+                found = true;
+                updated_id = target->id;
+                if (args.contains("kind") && args["kind"].is_string()) {
+                    target->kind = to_lower(trim_str(args["kind"].get<std::string>()));
+                }
+                if (args.contains("enabled") && args["enabled"].is_boolean()) {
+                    target->enabled = args["enabled"].get<bool>();
+                }
+                if (auto v = opt_num(args, "intensity")) {
+                    target->intensity = std::clamp(*v, 0.0, 1.0);
+                }
+                if (args.contains("params") && args["params"].is_object()) {
+                    if (args.value("replace_params", false)) target->params.clear();
+                    for (auto it = args["params"].begin(); it != args["params"].end(); ++it) {
+                        if (it.value().is_number()) target->params[it.key()] = it.value().get<double>();
+                        else if (it.value().is_null()) target->params.erase(it.key());
+                    }
+                }
+            });
+            if (!found) throw ToolError("FX item not found on clip " + cid + ".");
+            const auto st = stack_json_for(active.project());
+            return json_content({
+                {"action", "update"},
+                {"clip_id", cid},
+                {"fx_id", updated_id},
+                {"count", st.size()},
+                {"fx_stack", st}
+            });
+        }
+
+        if (action == "remove") {
+            const std::string fx_id = args.contains("fx_id") && args["fx_id"].is_string()
+                ? trim_str(args["fx_id"].get<std::string>()) : "";
+            const int idx_arg = args.contains("index") && args["index"].is_number_integer()
+                ? args["index"].get<int>() : -1;
+            if (fx_id.empty() && idx_arg < 0) {
+                throw ToolError("Provide fx_id or index for set_fx_stack(remove).");
+            }
+            bool removed = false;
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(cid);
+                if (!cm || !cm->fx_stack.has_value()) return;
+                auto& vec = *cm->fx_stack;
+                if (!fx_id.empty()) {
+                    const size_t before = vec.size();
+                    vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const ClipFxItem& it) {
+                        return to_upper(it.id) == to_upper(fx_id);
+                    }), vec.end());
+                    removed = (vec.size() < before);
+                } else if (idx_arg >= 0 && static_cast<size_t>(idx_arg) < vec.size()) {
+                    vec.erase(vec.begin() + idx_arg);
+                    removed = true;
+                }
+                if (vec.empty()) cm->fx_stack.reset();
+            });
+            if (!removed) throw ToolError("FX item not found to remove on clip " + cid + ".");
+            const auto st = stack_json_for(active.project());
+            return json_content({
+                {"action", "remove"},
+                {"clip_id", cid},
+                {"count", st.size()},
+                {"fx_stack", st}
+            });
+        }
+
+        // action == "reorder"
+        if (!c.fx_stack.has_value() || c.fx_stack->size() < 2) {
+            return json_content({
+                {"action", "reorder"},
+                {"clip_id", cid},
+                {"count", c.fx_stack.has_value() ? c.fx_stack->size() : 0},
+                {"fx_stack", stack_json_for(p)}
+            });
+        }
+        if (args.contains("fx_ids") && args["fx_ids"].is_array()) {
+            std::vector<std::string> order;
+            for (const auto& j : args["fx_ids"]) {
+                if (j.is_string()) order.push_back(to_upper(trim_str(j.get<std::string>())));
+            }
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(cid);
+                if (!cm || !cm->fx_stack.has_value()) return;
+                const auto old = *cm->fx_stack;
+                std::vector<ClipFxItem> next;
+                std::unordered_set<std::string> used;
+                for (const auto& want : order) {
+                    for (const auto& item : old) {
+                        if (to_upper(item.id) == want && used.insert(item.id).second) {
+                            next.push_back(item);
+                            break;
+                        }
+                    }
+                }
+                for (const auto& item : old) {
+                    if (used.insert(item.id).second) next.push_back(item);
+                }
+                cm->fx_stack = std::move(next);
+            });
+        } else if (args.contains("from_index") && args["from_index"].is_number_integer() &&
+                   args.contains("to_index") && args["to_index"].is_number_integer()) {
+            const int from_i = args["from_index"].get<int>();
+            const int to_i = args["to_index"].get<int>();
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(cid);
+                if (!cm || !cm->fx_stack.has_value()) return;
+                auto& vec = *cm->fx_stack;
+                const int n = static_cast<int>(vec.size());
+                if (from_i < 0 || from_i >= n || to_i < 0 || to_i >= n || from_i == to_i) return;
+                ClipFxItem moving = std::move(vec[static_cast<size_t>(from_i)]);
+                vec.erase(vec.begin() + from_i);
+                vec.insert(vec.begin() + to_i, std::move(moving));
+            });
+        } else {
+            throw ToolError("Provide fx_ids array or from_index & to_index for set_fx_stack(reorder).");
+        }
+        const auto st = stack_json_for(active.project());
+        return json_content({
+            {"action", "reorder"},
+            {"clip_id", cid},
+            {"count", st.size()},
+            {"fx_stack", st}
+        });
+    }
+
+    // =========================================================================
+    // 79. manage_keyframes — 9-Property Cubic Bezier Keyframes (de Casteljau)
+    // =========================================================================
+    if (name == "manage_keyframes") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "get" && action != "set" && action != "remove" &&
+            action != "clear" && action != "evaluate") {
+            throw ToolError("action is get, set, remove, clear or evaluate.");
+        }
+
+        const auto& c = (action == "get" || action == "evaluate") ? find_clip_readonly_arg(args, p) : find_clip_arg(args, p);
+        const std::string cid = c.id;
+
+        std::string prop;
+        if (args.contains("property") && args["property"].is_string()) {
+            prop = to_lower(trim_str(args["property"].get<std::string>()));
+            if (!prop.empty() && !KeyframePoint::is_valid_property(prop)) {
+                throw ToolError("Invalid property '" + prop + "'. Valid properties: x, y, scale, scale_x, scale_y, rotation, opacity, volume, blur.");
+            }
+        }
+
+        auto kf_map_to_json = [&](const Project& cur, const std::string& filter_prop) -> nlohmann::json {
+            nlohmann::json out = nlohmann::json::object();
+            if (const auto* cl = cur.find_clip(cid); cl && cl->keyframes.has_value()) {
+                for (const auto& [k, pts] : *cl->keyframes) {
+                    if (!filter_prop.empty() && k != filter_prop) continue;
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto& pt : pts) arr.push_back(keyframe_point_to_json(pt));
+                    out[k] = std::move(arr);
+                }
+            }
+            return out;
+        };
+
+        if (action == "get") {
+            return json_content({
+                {"action", "get"},
+                {"clip_id", cid},
+                {"duration", round3(c.duration)},
+                {"valid_properties", KeyframePoint::valid_properties()},
+                {"keyframes", kf_map_to_json(p, prop)}
+            });
+        }
+
+        if (action == "evaluate") {
+            std::vector<std::string> props;
+            if (!prop.empty()) {
+                props.push_back(prop);
+            } else if (c.keyframes.has_value() && !c.keyframes->empty()) {
+                for (const auto& [k, _] : *c.keyframes) props.push_back(k);
+            } else {
+                props = KeyframePoint::valid_properties();
+            }
+
+            if (args.contains("times") && args["times"].is_array() && !args["times"].empty()) {
+                nlohmann::json samples = nlohmann::json::array();
+                for (const auto& tj : args["times"]) {
+                    if (!tj.is_number()) continue;
+                    const double t = tj.get<double>();
+                    nlohmann::json vals = nlohmann::json::object();
+                    for (const auto& pk : props) {
+                        const double fb = default_clip_property_value(c, pk);
+                        vals[pk] = evaluate_clip_keyframe(c, pk, t, fb);
+                    }
+                    samples.push_back({{"time", round3(t)}, {"values", vals}});
+                }
+                return json_content({
+                    {"action", "evaluate"},
+                    {"clip_id", cid},
+                    {"samples", samples}
+                });
+            }
+
+            const double t = opt_num(args, "time").value_or(std::clamp((draft ? draft->playhead : playhead_) - c.start, 0.0, c.duration));
+            nlohmann::json vals = nlohmann::json::object();
+            for (const auto& pk : props) {
+                const double fb = default_clip_property_value(c, pk);
+                vals[pk] = evaluate_clip_keyframe(c, pk, t, fb);
+            }
+            nlohmann::json resp = {
+                {"action", "evaluate"},
+                {"clip_id", cid},
+                {"time", round3(t)},
+                {"values", vals}
+            };
+            if (props.size() == 1) resp["value"] = vals[props[0]];
+            return json_content(resp);
+        }
+
+        if (action == "clear") {
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(cid);
+                if (!cm || !cm->keyframes.has_value()) return;
+                if (prop.empty()) {
+                    cm->keyframes.reset();
+                } else {
+                    cm->keyframes->erase(prop);
+                    if (cm->keyframes->empty()) cm->keyframes.reset();
+                }
+            });
+            return json_content({
+                {"action", "clear"},
+                {"clip_id", cid},
+                {"property", prop},
+                {"keyframes", kf_map_to_json(active.project(), "")}
+            });
+        }
+
+        if (prop.empty()) {
+            throw ToolError("property (x|y|scale|scale_x|scale_y|rotation|opacity|volume|blur) is required for manage_keyframes(" + action + ").");
+        }
+
+        if (action == "set") {
+            std::vector<KeyframePoint> pts;
+            auto parse_pt = [&](const nlohmann::json& obj) -> KeyframePoint {
+                if (!obj.is_object() || !obj.contains("time") || !obj["time"].is_number() ||
+                    !obj.contains("value") || !obj["value"].is_number()) {
+                    throw ToolError("Each keyframe point requires numeric time and value.");
+                }
+                const double raw_t = obj["time"].get<double>();
+                const double raw_v = obj["value"].get<double>();
+                if (!std::isfinite(raw_t) || !std::isfinite(raw_v)) {
+                    throw ToolError("Keyframe time and value must be finite numbers.");
+                }
+                KeyframePoint pt;
+                pt.time = std::clamp(raw_t, 0.0, std::max(0.0, c.duration));
+                pt.value = (prop == "volume") ? std::clamp(raw_v, -60.0, 24.0) : raw_v;
+                pt.easing = obj.contains("easing") && obj["easing"].is_string()
+                    ? normalize_easing_name(obj["easing"].get<std::string>())
+                    : "linear";
+                pt.handle_out = parse_handle_vec2(obj, "handle_out", "handleOut");
+                pt.handle_in = parse_handle_vec2(obj, "handle_in", "handleIn");
+                if ((pt.handle_out.has_value() || pt.handle_in.has_value()) && !obj.contains("easing")) {
+                    pt.easing = "bezier";
+                }
+                return pt;
+            };
+
+            if (args.contains("points") && args["points"].is_array() && !args["points"].empty()) {
+                for (const auto& pj : args["points"]) pts.push_back(parse_pt(pj));
+            } else {
+                pts.push_back(parse_pt(args));
+            }
+
+            const bool replace_track = args.value("replace", false);
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(cid);
+                if (!cm) return;
+                if (!cm->keyframes.has_value()) cm->keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
+                auto& track = (*cm->keyframes)[prop];
+                if (replace_track) track.clear();
+                for (const auto& pt : pts) {
+                    upsert_keyframe_point(track, pt);
+                }
+            });
+
+            const auto kfj = kf_map_to_json(active.project(), prop);
+            return json_content({
+                {"action", "set"},
+                {"clip_id", cid},
+                {"property", prop},
+                {"point_count", kfj.contains(prop) ? kfj[prop].size() : 0},
+                {"keyframes", kfj}
+            });
+        }
+
+        // action == "remove"
+        const auto time_opt = opt_num(args, "time");
+        const int idx_arg = args.contains("index") && args["index"].is_number_integer()
+            ? args["index"].get<int>() : -1;
+        if (!time_opt.has_value() && idx_arg < 0) {
+            throw ToolError("Provide time or index for manage_keyframes(remove).");
+        }
+        const double tol = std::clamp(opt_num(args, "tolerance").value_or(0.02), 1e-4, 2.0);
+        size_t removed_cnt = 0;
+        mutate([&](Project& q) {
+            auto* cm = q.find_clip_mut(cid);
+            if (!cm || !cm->keyframes.has_value()) return;
+            auto it = cm->keyframes->find(prop);
+            if (it == cm->keyframes->end()) return;
+            if (time_opt.has_value()) {
+                removed_cnt = remove_keyframe_at(it->second, *time_opt, tol);
+            } else if (idx_arg >= 0 && static_cast<size_t>(idx_arg) < it->second.size()) {
+                it->second.erase(it->second.begin() + idx_arg);
+                removed_cnt = 1;
+            }
+            if (it->second.empty()) cm->keyframes->erase(it);
+            if (cm->keyframes->empty()) cm->keyframes.reset();
+        });
+        return json_content({
+            {"action", "remove"},
+            {"clip_id", cid},
+            {"property", prop},
+            {"removed", removed_cnt},
+            {"keyframes", kf_map_to_json(active.project(), prop)}
+        });
+    }
+
+    // =========================================================================
+    // 80. apply_layout_and_reframe — FlexCrop, BgFill, 8 Named Layouts & Auto-Reframe
+    // =========================================================================
+    if (name == "apply_layout_and_reframe") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "list_layouts" && action != "set_flex_crop" && action != "set_background_fill" &&
+            action != "apply_named_layout" && action != "auto_reframe") {
+            throw ToolError("action is list_layouts, set_flex_crop, set_background_fill, apply_named_layout or auto_reframe.");
+        }
+
+        if (action == "list_layouts") {
+            const auto layouts = build_named_layouts_catalog();
+            return json_content({
+                {"action", "list_layouts"},
+                {"count", layouts.size()},
+                {"layouts", layouts}
+            });
+        }
+
+        if (action == "set_flex_crop") {
+            const auto& c = find_clip_arg(args, p);
+            if (!c.is_transformable()) throw ToolError("FlexCrop applies to video, image or solid clips.");
+            const std::string cid = c.id;
+            FlexCrop fc = args.value("reset", false) ? FlexCrop{} : c.flex_crop.value_or(FlexCrop{});
+            if (auto v = opt_num(args, "top")) fc.top = std::clamp(*v, 0.0, 0.49);
+            if (auto v = opt_num(args, "bottom")) fc.bottom = std::clamp(*v, 0.0, 0.49);
+            if (auto v = opt_num(args, "left")) fc.left = std::clamp(*v, 0.0, 0.49);
+            if (auto v = opt_num(args, "right")) fc.right = std::clamp(*v, 0.0, 0.49);
+            if (auto v = opt_num(args, "corner_radius")) fc.corner_radius = std::clamp(*v, 0.0, 0.5);
+            else if (auto v2 = opt_num(args, "cornerRadius")) fc.corner_radius = std::clamp(*v2, 0.0, 0.5);
+            if (fc.left + fc.right >= 0.98) {
+                const double s = 0.96 / (fc.left + fc.right);
+                fc.left *= s;
+                fc.right *= s;
+            }
+            if (fc.top + fc.bottom >= 0.98) {
+                const double s = 0.96 / (fc.top + fc.bottom);
+                fc.top *= s;
+                fc.bottom *= s;
+            }
+            mutate([&](Project& q) {
+                if (auto* cm = q.find_clip_mut(cid)) {
+                    if (fc.is_identity()) cm->flex_crop.reset();
+                    else cm->flex_crop = fc;
+                }
+            });
+            return json_content({
+                {"action", "set_flex_crop"},
+                {"clip_id", cid},
+                {"flex_crop", fc.is_identity() ? nlohmann::json(nullptr) : nlohmann::json{
+                    {"top", round3(fc.top)}, {"bottom", round3(fc.bottom)},
+                    {"left", round3(fc.left)}, {"right", round3(fc.right)},
+                    {"corner_radius", round3(fc.corner_radius)}
+                }}
+            });
+        }
+
+        if (action == "set_background_fill") {
+            const auto& c = find_clip_arg(args, p);
+            if (!c.is_transformable()) throw ToolError("BackgroundFill applies to video, image or solid clips.");
+            const std::string cid = c.id;
+            BackgroundFill bf = c.background_fill.value_or(BackgroundFill{});
+            if (args.contains("mode") && args["mode"].is_string()) {
+                const std::string m = to_lower(trim_str(args["mode"].get<std::string>()));
+                if (m != "none" && m != "blur" && m != "solid") {
+                    throw ToolError("mode is none, blur or solid.");
+                }
+                bf.mode = m;
+            }
+            if (auto v = opt_num(args, "blur_radius")) bf.blur_radius = std::clamp(*v, 1.0, 120.0);
+            else if (auto v2 = opt_num(args, "blurRadius")) bf.blur_radius = std::clamp(*v2, 1.0, 120.0);
+            if (auto v = opt_num(args, "dim")) bf.dim = std::clamp(*v, 0.0, 1.0);
+            if (args.contains("color")) {
+                if (auto col = parse_color_flexible(args["color"])) bf.color = *col;
+            }
+            mutate([&](Project& q) {
+                if (auto* cm = q.find_clip_mut(cid)) {
+                    if (!bf.is_active()) cm->background_fill.reset();
+                    else cm->background_fill = bf;
+                }
+            });
+            return json_content({
+                {"action", "set_background_fill"},
+                {"clip_id", cid},
+                {"background_fill", !bf.is_active() ? nlohmann::json(nullptr) : nlohmann::json{
+                    {"mode", bf.mode},
+                    {"blur_radius", round3(bf.blur_radius)},
+                    {"dim", round3(bf.dim)},
+                    {"color", rgba_to_hex(bf.color)}
+                }}
+            });
+        }
+
+        if (action == "apply_named_layout") {
+            const std::string layout = to_lower(trim_str(args.value("layout", "")));
+            static const std::set<std::string> kValidLayouts = {
+                "split_2h", "split_2v", "pip_br", "pip_bl", "pip_tr", "pip_tl", "grid_2x2", "side_by_side_3"
+            };
+            if (!kValidLayouts.count(layout)) {
+                throw ToolError("layout must be split_2h, split_2v, pip_br, pip_bl, pip_tr, pip_tl, grid_2x2 or side_by_side_3.");
+            }
+            const size_t max_slots = (layout == "grid_2x2") ? 4 : (layout == "side_by_side_3" ? 3 : 2);
+
+            std::vector<std::string> targets;
+            if (args.contains("clip_ids") && args["clip_ids"].is_array() && !args["clip_ids"].empty()) {
+                for (const auto& j : args["clip_ids"]) {
+                    if (!j.is_string()) continue;
+                    const std::string qu = to_upper(j.get<std::string>());
+                    for (const auto& cl : p.clips) {
+                        if (to_upper(cl.id) == qu && cl.is_transformable() && !p.is_track_locked(cl.track_id)) {
+                            targets.push_back(cl.id);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const double t = opt_num(args, "time").value_or(draft ? draft->playhead : playhead_);
+                // Collect active transformable clips at `t` ordered from lower video track (V1) to upper (Vn).
+                std::vector<std::pair<int, std::string>> active_clips;
+                for (size_t ti = 0; ti < p.video_tracks.size(); ++ti) {
+                    if (p.video_tracks[ti].locked) continue;
+                    const std::string& tid = p.video_tracks[ti].id;
+                    for (const auto& cl : p.clips) {
+                        if (cl.track_id == tid && cl.is_transformable() &&
+                            t >= cl.start - 0.05 && t <= cl.end() + 0.05) {
+                            active_clips.emplace_back(static_cast<int>(ti), cl.id);
+                            break;
+                        }
+                    }
+                }
+                if (active_clips.empty()) {
+                    for (const auto& cl : p.clips) {
+                        if (cl.is_transformable() && !p.is_track_locked(cl.track_id)) {
+                            targets.push_back(cl.id);
+                            if (targets.size() >= max_slots) break;
+                        }
+                    }
+                } else {
+                    for (const auto& [_, id] : active_clips) {
+                        targets.push_back(id);
+                        if (targets.size() >= max_slots) break;
+                    }
+                }
+            }
+            if (targets.empty()) {
+                throw ToolError("No unlocked video/image/solid clips found for layout " + layout + ".");
+            }
+            if (targets.size() > max_slots) targets.resize(max_slots);
+
+            struct SlotSpec {
+                ClipTransform tf;
+                std::optional<FlexCrop> crop;
+            };
+            auto slot_for = [&](size_t idx) -> SlotSpec {
+                SlotSpec s;
+                if (layout == "split_2h") {
+                    s.tf.scale = 1.0;
+                    s.tf.x = (idx == 0) ? -0.25 : 0.25;
+                    s.tf.y = 0.0;
+                    s.crop = FlexCrop{0.0, 0.0, 0.25, 0.25, 0.0};
+                } else if (layout == "split_2v") {
+                    s.tf.scale = 1.0;
+                    s.tf.x = 0.0;
+                    s.tf.y = (idx == 0) ? -0.25 : 0.25;
+                    s.crop = FlexCrop{0.25, 0.25, 0.0, 0.0, 0.0};
+                } else if (layout == "pip_br" || layout == "pip_bl" || layout == "pip_tr" || layout == "pip_tl") {
+                    if (idx == 0) {
+                        s.tf = ClipTransform{};
+                        s.crop = std::nullopt;
+                    } else {
+                        s.tf.scale = 0.32;
+                        const bool is_right = (layout == "pip_br" || layout == "pip_tr");
+                        const bool is_bottom = (layout == "pip_br" || layout == "pip_bl");
+                        s.tf.x = is_right ? 0.30 : -0.30;
+                        s.tf.y = is_bottom ? 0.28 : -0.28;
+                        s.crop = FlexCrop{0.0, 0.0, 0.0, 0.0, 0.06};
+                    }
+                } else if (layout == "grid_2x2") {
+                    static constexpr double kX[4] = {-0.25, 0.25, -0.25, 0.25};
+                    static constexpr double kY[4] = {-0.25, -0.25, 0.25, 0.25};
+                    const size_t k = std::min<size_t>(idx, 3);
+                    s.tf.scale = 0.5;
+                    s.tf.x = kX[k];
+                    s.tf.y = kY[k];
+                    s.crop = std::nullopt;
+                } else { // side_by_side_3
+                    static constexpr double kX[3] = {-1.0 / 3.0, 0.0, 1.0 / 3.0};
+                    const size_t k = std::min<size_t>(idx, 2);
+                    s.tf.scale = 1.0;
+                    s.tf.x = kX[k];
+                    s.tf.y = 0.0;
+                    s.crop = FlexCrop{0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0, 0.0};
+                }
+                return s;
+            };
+
+            mutate([&](Project& q) {
+                for (size_t i = 0; i < targets.size(); ++i) {
+                    if (auto* cm = q.find_clip_mut(targets[i])) {
+                        const auto sp = slot_for(i);
+                        if (sp.tf.is_identity()) cm->transform.reset();
+                        else cm->transform = sp.tf;
+                        cm->flex_crop = sp.crop;
+                    }
+                }
+            });
+
+            nlohmann::json applied_clips = nlohmann::json::array();
+            const Project& cur = active.project();
+            for (const auto& tid : targets) {
+                if (const auto* cl = cur.find_clip(tid)) applied_clips.push_back(clip_to_mcp_json_locked(*cl, cur));
+            }
+            return json_content({
+                {"action", "apply_named_layout"},
+                {"layout", layout},
+                {"applied_count", targets.size()},
+                {"clip_ids", targets},
+                {"clips", applied_clips}
+            });
+        }
+
+        // action == "auto_reframe"
+        const auto& c = find_clip_arg(args, p);
+        if (!c.is_transformable()) throw ToolError("auto_reframe applies to video or image clips.");
+        const std::string cid = c.id;
+        double target_aspect = 9.0 / 16.0;
+        if (auto ta = opt_num(args, "target_aspect")) {
+            target_aspect = std::clamp(*ta, 0.25, 4.0);
+        } else if (args.contains("shape") && args["shape"].is_string()) {
+            const std::string sh = to_lower(trim_str(args["shape"].get<std::string>()));
+            if (sh == "square" || sh == "1:1") target_aspect = 1.0;
+            else if (sh == "portrait" || sh == "4:5") target_aspect = 0.8;
+            else if (sh == "landscape" || sh == "16:9") target_aspect = 16.0 / 9.0;
+            else target_aspect = 9.0 / 16.0;
+        }
+        const double step_sec = std::clamp(opt_num(args, "sample_step_sec").value_or(0.5), 0.1, 5.0);
+        const double ema_alpha = std::clamp(opt_num(args, "ema_alpha").value_or(0.30), 0.05, 1.0);
+        const bool dry_run = args.value("dry_run", false);
+
+        const auto res = compute_auto_reframe_keyframes(p, c, decoders_, target_aspect, step_sec, ema_alpha);
+        if (!res.ok) throw ToolError("auto_reframe failed: " + res.error);
+
+        if (!dry_run) {
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(cid);
+                if (!cm) return;
+                if (!cm->keyframes.has_value()) cm->keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
+                (*cm->keyframes)["x"] = res.x_keyframes;
+                (*cm->keyframes)["y"] = res.y_keyframes;
+                if (res.recommended_scale > 1.01) {
+                    ClipTransform tf = cm->transform.value_or(ClipTransform{});
+                    tf.scale = std::max(tf.scale, res.recommended_scale);
+                    cm->transform = tf;
+                }
+            });
+        }
+
+        nlohmann::json xj = nlohmann::json::array();
+        nlohmann::json yj = nlohmann::json::array();
+        for (const auto& kp : res.x_keyframes) xj.push_back(keyframe_point_to_json(kp));
+        for (const auto& kp : res.y_keyframes) yj.push_back(keyframe_point_to_json(kp));
+        return json_content({
+            {"action", "auto_reframe"},
+            {"clip_id", cid},
+            {"method", res.method},
+            {"target_aspect", round3(res.target_aspect)},
+            {"recommended_scale", round3(res.recommended_scale)},
+            {"samples_analyzed", res.samples_analyzed},
+            {"applied", !dry_run},
+            {"x_keyframes", xj},
+            {"y_keyframes", yj}
+        });
+    }
+
+    // =========================================================================
+    // 81. track_and_safe_zones — 18x32 Safe Zones, Face Avoidance & NCC Tracker
+    // =========================================================================
+    if (name == "track_and_safe_zones") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "analyze_safe_zones" && action != "apply_caption_avoidance" &&
+            action != "place_in_safe_zone" && action != "track_object") {
+            throw ToolError("action is analyze_safe_zones, apply_caption_avoidance, place_in_safe_zone or track_object.");
+        }
+
+        auto render_analysis_frame = [&](double t, uint32_t& out_w, uint32_t& out_h) -> std::vector<uint8_t> {
+            const double aspect = static_cast<double>(std::max(1, p.width)) / static_cast<double>(std::max(1, p.height));
+            if (aspect >= 1.0) {
+                out_w = 480;
+                out_h = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(480.0 / aspect)) / 2) * 2);
+            } else {
+                out_h = 480;
+                out_w = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(480.0 * aspect)) / 2) * 2);
+            }
+            return render_project_frame(p, t, out_w, out_h, decoders_, gpu_);
+        };
+
+        auto parse_extra_boxes = [&]() -> std::vector<FaceBox> {
+            std::vector<FaceBox> out;
+            if (args.contains("extra_occupied") && args["extra_occupied"].is_array()) {
+                for (const auto& bj : args["extra_occupied"]) {
+                    if (!bj.is_object()) continue;
+                    FaceBox fb;
+                    fb.x = std::clamp(bj.value("x", 0.0), 0.0, 1.0);
+                    fb.y = std::clamp(bj.value("y", 0.0), 0.0, 1.0);
+                    fb.w = std::clamp(bj.value("w", bj.value("width", 0.1)), 0.01, 1.0);
+                    fb.h = std::clamp(bj.value("h", bj.value("height", 0.1)), 0.01, 1.0);
+                    fb.score = bj.value("score", 1.0);
+                    out.push_back(fb);
+                }
+            }
+            return out;
+        };
+
+        if (action == "analyze_safe_zones") {
+            const double t = opt_num(args, "time").value_or(draft ? draft->playhead : playhead_);
+            uint32_t w = 0, h = 0;
+            const auto rgba = render_analysis_frame(t, w, h);
+            const auto extra = parse_extra_boxes();
+            const bool include_clutter = args.value("include_saliency_clutter", true);
+            const auto analysis = analyze_frame_safe_zones(rgba.data(), w, h, extra, include_clutter);
+
+            nlohmann::json zones_j = nlohmann::json::array();
+            for (size_t i = 0; i < analysis.top_zones.size(); ++i) {
+                zones_j.push_back(safe_zone_to_json(analysis.top_zones[i], i));
+            }
+            nlohmann::json occ_j = nlohmann::json::array();
+            for (const auto& fb : analysis.occupied_boxes) {
+                occ_j.push_back({
+                    {"x", round3(fb.x)}, {"y", round3(fb.y)},
+                    {"w", round3(fb.w)}, {"h", round3(fb.h)},
+                    {"score", round3(fb.score)}
+                });
+            }
+            const auto cap_plan = plan_caption_avoidance(
+                analysis,
+                p.captions.has_value() ? p.captions->style.y : 0.78
+            );
+            return json_content({
+                {"action", "analyze_safe_zones"},
+                {"time", round3(t)},
+                {"grid_rows", SafeZoneAnalysis::kGridRows},
+                {"grid_cols", SafeZoneAnalysis::kGridCols},
+                {"occupied_boxes", occ_j},
+                {"safe_zones", zones_j},
+                {"top_zones", zones_j},
+                {"caption_avoidance", {
+                    {"recommended_y", round3(cap_plan.recommended_y)},
+                    {"recommended_anchor", cap_plan.recommended_anchor},
+                    {"moved", cap_plan.moved},
+                    {"reason", cap_plan.reason}
+                }}
+            });
+        }
+
+        if (action == "apply_caption_avoidance") {
+            const double t = opt_num(args, "time").value_or(draft ? draft->playhead : playhead_);
+            uint32_t w = 0, h = 0;
+            const auto rgba = render_analysis_frame(t, w, h);
+            const auto extra = parse_extra_boxes();
+            const auto analysis = analyze_frame_safe_zones(rgba.data(), w, h, extra, args.value("include_saliency_clutter", true));
+            const double cur_y = p.captions.has_value() ? p.captions->style.y : 0.78;
+            const auto plan = plan_caption_avoidance(analysis, cur_y);
+            const bool dry_run = args.value("dry_run", false);
+
+            if (!dry_run) {
+                mutate([&](Project& q) {
+                    if (!q.captions.has_value()) q.captions = CaptionTrack{};
+                    q.captions->style.y = std::clamp(plan.recommended_y, 0.10, 0.95);
+                    q.captions->style.anchor = plan.recommended_anchor;
+                });
+            }
+
+            nlohmann::json zones_j = nlohmann::json::array();
+            for (size_t i = 0; i < analysis.top_zones.size(); ++i) {
+                zones_j.push_back(safe_zone_to_json(analysis.top_zones[i], i));
+            }
+            return json_content({
+                {"action", "apply_caption_avoidance"},
+                {"time", round3(t)},
+                {"applied", !dry_run},
+                {"previous_y", round3(cur_y)},
+                {"recommended_y", round3(plan.recommended_y)},
+                {"recommended_anchor", plan.recommended_anchor},
+                {"moved", plan.moved},
+                {"reason", plan.reason},
+                {"safe_zones", zones_j}
+            });
+        }
+
+        if (action == "place_in_safe_zone") {
+            const bool dry_run = args.value("dry_run", false);
+            const auto& c = dry_run ? find_clip_readonly_arg(args, p) : find_clip_arg(args, p);
+            if (c.kind == ClipKind::Audio) throw ToolError("Audio clips cannot be placed in a visual safe zone.");
+            const std::string cid = c.id;
+            const double t = opt_num(args, "time").value_or(std::clamp(draft ? draft->playhead : playhead_, c.start, std::max(c.start, c.end() - 0.01)));
+            uint32_t w = 0, h = 0;
+            const auto rgba = render_analysis_frame(t, w, h);
+            const auto extra = parse_extra_boxes();
+            const auto analysis = analyze_frame_safe_zones(rgba.data(), w, h, extra, args.value("include_saliency_clutter", true));
+            if (analysis.top_zones.empty()) throw ToolError("No safe zones available on current frame.");
+            const size_t zidx = std::min<size_t>(
+                static_cast<size_t>(std::max(0, args.value("zone_index", 0))),
+                analysis.top_zones.size() - 1
+            );
+            const auto& zone = analysis.top_zones[zidx];
+            const double target_x = (c.kind == ClipKind::Text) ? std::clamp(zone.center_x, 0.05, 0.95) : std::clamp(zone.center_x - 0.5, -0.5, 0.5);
+            const double target_y = (c.kind == ClipKind::Text) ? std::clamp(zone.center_y, 0.05, 0.95) : std::clamp(zone.center_y - 0.5, -0.5, 0.5);
+
+            if (!dry_run) {
+                mutate([&](Project& q) {
+                    auto* cm = q.find_clip_mut(cid);
+                    if (!cm) return;
+                    if (cm->kind == ClipKind::Text) {
+                        cm->text.x = target_x;
+                        cm->text.y = target_y;
+                    } else {
+                        ClipTransform tf = cm->transform.value_or(ClipTransform{});
+                        tf.x = target_x;
+                        tf.y = target_y;
+                        cm->transform = tf;
+                    }
+                });
+            }
+            return json_content({
+                {"action", "place_in_safe_zone"},
+                {"clip_id", cid},
+                {"time", round3(t)},
+                {"applied", !dry_run},
+                {"zone_index", zidx},
+                {"target_position", {{"x", round3(target_x)}, {"y", round3(target_y)}}},
+                {"zone", safe_zone_to_json(zone, zidx)}
+            });
+        }
+
+        // action == "track_object"
+        const bool dry_run = args.value("dry_run", false);
+        const auto& c = dry_run ? find_clip_readonly_arg(args, p) : find_clip_arg(args, p);
+        if (c.kind != ClipKind::Video && c.kind != ClipKind::Image) {
+            throw ToolError("track_object requires a video or image clip.");
+        }
+        const std::string cid = c.id;
+        double init_cx = opt_num(args, "init_cx").value_or(opt_num(args, "x").value_or(-1.0));
+        double init_cy = opt_num(args, "init_cy").value_or(opt_num(args, "y").value_or(-1.0));
+        const double box_w = std::clamp(opt_num(args, "box_w").value_or(opt_num(args, "w").value_or(0.18)), 0.04, 0.80);
+        const double box_h = std::clamp(opt_num(args, "box_h").value_or(opt_num(args, "h").value_or(0.18)), 0.04, 0.80);
+        const double step_sec = std::clamp(opt_num(args, "step_sec").value_or(0.20), 0.04, 2.0);
+        const double start_off = std::clamp(
+            opt_num(args, "start_offset").value_or(
+                opt_num(args, "time").has_value() ? std::clamp(*opt_num(args, "time") - c.start, 0.0, std::max(0.0, c.duration - 0.05)) : 0.0
+            ),
+            0.0,
+            std::max(0.0, c.duration - 0.01)
+        );
+        const double dur_sec = opt_num(args, "duration").value_or(-1.0);
+
+        // If caller omitted explicit init_cx/init_cy (e.g. one-click UI button), auto-detect salient subject centroid.
+        if (init_cx < 0.0 || init_cy < 0.0) {
+            uint32_t rw = 0, rh = 0;
+            const auto rgba0 = render_analysis_frame(c.start + start_off, rw, rh);
+            const auto [auto_x, auto_y] = estimate_frame_subject_centroid(rgba0.data(), rw, rh);
+            if (init_cx < 0.0) init_cx = auto_x;
+            if (init_cy < 0.0) init_cy = auto_y;
+        }
+        init_cx = std::clamp(init_cx, 0.05, 0.95);
+        init_cy = std::clamp(init_cy, 0.05, 0.95);
+
+        const auto tr = track_object_in_clip(p, c, decoders_, init_cx, init_cy, box_w, box_h, step_sec, start_off, dur_sec);
+        if (!tr.ok) throw ToolError("track_object failed: " + tr.error);
+
+        const std::string apply_to_raw = args.contains("apply_to_clip_id") && args["apply_to_clip_id"].is_string()
+            ? trim_str(args["apply_to_clip_id"].get<std::string>()) : "";
+        const bool apply_kf = !dry_run && args.value("apply_keyframes", true);
+
+        std::string bound_clip_id;
+        if (apply_kf && !tr.points.empty()) {
+            std::string target_id = cid;
+            bool follow_mode = false;
+            if (!apply_to_raw.empty()) {
+                const std::string qu = to_upper(apply_to_raw);
+                const Clip* dst = nullptr;
+                for (const auto& cl : p.clips) {
+                    if (to_upper(cl.id) == qu) { dst = &cl; break; }
+                }
+                if (!dst) throw ToolError("No apply_to_clip_id found: " + apply_to_raw);
+                if (p.is_track_locked(dst->track_id)) throw ToolError("Target apply_to_clip_id is on a locked track.");
+                target_id = dst->id;
+                follow_mode = true;
+            }
+            const std::string mode_str = to_lower(trim_str(args.value("mode", follow_mode ? "follow" : "center")));
+            const bool is_follow = (mode_str == "follow");
+
+            mutate([&](Project& q) {
+                auto* cm = q.find_clip_mut(target_id);
+                if (!cm) return;
+                if (!cm->keyframes.has_value()) cm->keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
+                std::vector<KeyframePoint> xpts;
+                std::vector<KeyframePoint> ypts;
+                xpts.reserve(tr.points.size());
+                ypts.reserve(tr.points.size());
+                for (const auto& pt : tr.points) {
+                    const double timeline_t = c.start + pt.time;
+                    const double local_t = std::clamp(timeline_t - cm->start, 0.0, cm->duration);
+                    const double vx = is_follow ? (pt.cx - 0.5) : (0.5 - pt.cx);
+                    const double vy = is_follow ? (pt.cy - 0.5) : (0.5 - pt.cy);
+                    upsert_keyframe_point(xpts, KeyframePoint{local_t, std::clamp(vx, -1.0, 1.0), "linear", std::nullopt, std::nullopt});
+                    upsert_keyframe_point(ypts, KeyframePoint{local_t, std::clamp(vy, -1.0, 1.0), "linear", std::nullopt, std::nullopt});
+                }
+                (*cm->keyframes)["x"] = std::move(xpts);
+                (*cm->keyframes)["y"] = std::move(ypts);
+                bound_clip_id = cm->id;
+            });
+        }
+
+        nlohmann::json pts_j = nlohmann::json::array();
+        for (const auto& pt : tr.points) {
+            pts_j.push_back({
+                {"time", round3(pt.time)},
+                {"cx", std::round(pt.cx * 10000.0) / 10000.0},
+                {"cy", std::round(pt.cy * 10000.0) / 10000.0},
+                {"w", round3(pt.w)},
+                {"h", round3(pt.h)},
+                {"score", round3(pt.score)}
+            });
+        }
+        return json_content({
+            {"action", "track_object"},
+            {"clip_id", cid},
+            {"init_box", {{"cx", round3(init_cx)}, {"cy", round3(init_cy)}, {"w", round3(box_w)}, {"h", round3(box_h)}}},
+            {"point_count", pts_j.size()},
+            {"mean_score", round3(tr.mean_score)},
+            {"bound_clip_id", bound_clip_id},
+            {"points", pts_j}
+        });
+    }
+
+    // =========================================================================
+    // 82. multicam_edit — Multicam Group, 3-Tier Audio/TC Sync & Reversible Cut
+    // =========================================================================
+    if (name == "multicam_edit") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "list_groups" && action != "create_group" && action != "sync_audio" &&
+            action != "switch_cam" && action != "dissolve_group") {
+            throw ToolError("action is list_groups, create_group, sync_audio, switch_cam or dissolve_group.");
+        }
+
+        if (action == "list_groups") {
+            nlohmann::json arr = nlohmann::json::array();
+            if (p.multicam_groups.has_value()) {
+                for (const auto& g : *p.multicam_groups) arr.push_back(multicam_group_to_json(g));
+            }
+            return json_content({
+                {"action", "list_groups"},
+                {"count", arr.size()},
+                {"groups", arr}
+            });
+        }
+
+        if (action == "create_group") {
+            if (!args.contains("asset_ids") || !args["asset_ids"].is_array() || args["asset_ids"].size() < 2) {
+                throw ToolError("asset_ids array with at least 2 library assets is required for create_group.");
+            }
+            std::vector<const MediaAsset*> assets;
+            std::unordered_set<std::string> seen;
+            for (const auto& aj : args["asset_ids"]) {
+                if (!aj.is_string()) continue;
+                const std::string q = trim_str(aj.get<std::string>());
+                const std::string qu = to_upper(q);
+                const MediaAsset* found = nullptr;
+                for (const auto& a : p.assets) {
+                    if (to_upper(a.id) == qu || a.name == q) { found = &a; break; }
+                }
+                if (!found) throw ToolError("No library asset found with id/name: " + q);
+                if (seen.insert(found->id).second) assets.push_back(found);
+            }
+            if (assets.size() < 2) throw ToolError("Provide at least 2 distinct assets for create_group.");
+
+            MulticamGroup grp;
+            grp.id = generate_uuid();
+            const size_t next_idx = (p.multicam_groups.has_value() ? p.multicam_groups->size() : 0) + 1;
+            const std::string gname = args.contains("name") && args["name"].is_string() && !trim_str(args["name"].get<std::string>()).empty()
+                ? trim_str(args["name"].get<std::string>())
+                : ("Multicam " + std::to_string(next_idx));
+            grp.name = gname;
+            const std::string prefer_sync = to_lower(trim_str(args.value("sync_method", "auto")));
+            if (prefer_sync != "auto" && prefer_sync != "timecode" && prefer_sync != "creation_time" &&
+                prefer_sync != "audio" && prefer_sync != "manual") {
+                throw ToolError("sync_method must be auto, timecode, creation_time, audio or manual.");
+            }
+            grp.sync_method = (prefer_sync == "auto") ? "audio" : prefer_sync;
+            for (size_t i = 0; i < assets.size(); ++i) {
+                MulticamAngle ang;
+                ang.angle_index = static_cast<int>(i);
+                ang.asset_id = assets[i]->id;
+                ang.name = assets[i]->name.empty() ? ("CAM " + std::to_string(i + 1)) : assets[i]->name;
+                ang.offset_sec = 0.0;
+                ang.confidence = 1.0;
+                ang.muted = (i > 0);
+                grp.angles.push_back(std::move(ang));
+            }
+
+            const bool auto_sync = args.value("auto_sync", true) && prefer_sync != "manual";
+            if (auto_sync) {
+                (void)sync_multicam_group_assets(p, grp, prefer_sync);
+            }
+
+            const bool place_on_timeline = args.value("place_on_timeline", true);
+            std::string placed_video_id;
+            std::string placed_audio_id;
+            const std::string target_track_name = args.value("track", "V1");
+            const std::string target_vtrack_id = place_on_timeline
+                ? resolve_track_id(target_track_name, p, TrackKind::Video) : "";
+
+            mutate([&](Project& q) {
+                if (!q.multicam_groups.has_value()) q.multicam_groups = std::vector<MulticamGroup>{};
+                q.multicam_groups->push_back(grp);
+
+                if (place_on_timeline && !assets.empty()) {
+                    const MediaAsset* cam0 = assets[0];
+                    double start = 0.0;
+                    if (auto st_opt = opt_num(args, "start")) {
+                        start = q.snap_frame(std::max(0.0, *st_opt));
+                    } else {
+                        for (const auto& cl : q.clips) {
+                            if (cl.track_id == target_vtrack_id) start = std::max(start, cl.end());
+                        }
+                        start = q.snap_frame(start);
+                    }
+                    const double dur = q.snap_frame(std::max(1.0 / std::max(1.0, q.fps),
+                                                             opt_num(args, "duration").value_or(cam0->duration > 0.1 ? cam0->duration : 5.0)));
+                    Clip vc;
+                    vc.id = generate_uuid();
+                    vc.track_id = target_vtrack_id;
+                    vc.kind = (cam0->kind == MediaKind::Image) ? ClipKind::Image : ClipKind::Video;
+                    vc.asset_id = cam0->id;
+                    vc.start = start;
+                    vc.duration = dur;
+                    vc.source_start = std::max(0.0, grp.angles[0].offset_sec);
+                    vc.multicam_group_id = grp.id;
+                    vc.multicam_angle_index = 0;
+
+                    std::set<std::string> keeping;
+                    placed_video_id = vc.id;
+                    keeping.insert(vc.id);
+
+                    if (cam0->kind == MediaKind::Video && cam0->has_audio) {
+                        const std::string lid = generate_uuid();
+                        vc.link_id = lid;
+                        std::string atid = q.free_track(TrackKind::Audio, start, dur).value_or("");
+                        if (atid.empty()) {
+                            Track nt = Track::make(TrackKind::Audio);
+                            atid = nt.id;
+                            q.audio_tracks.push_back(std::move(nt));
+                        }
+                        Clip ac;
+                        ac.id = generate_uuid();
+                        ac.track_id = atid;
+                        ac.kind = ClipKind::Audio;
+                        ac.asset_id = cam0->id;
+                        ac.start = start;
+                        ac.duration = dur;
+                        ac.source_start = vc.source_start;
+                        ac.link_id = lid;
+                        ac.multicam_group_id = grp.id;
+                        ac.multicam_angle_index = 0;
+                        placed_audio_id = ac.id;
+                        keeping.insert(ac.id);
+                        q.clips.push_back(std::move(vc));
+                        q.clips.push_back(std::move(ac));
+                    } else {
+                        q.clips.push_back(std::move(vc));
+                    }
+                    q.resolve_overlaps(keeping);
+                }
+            });
+
+            nlohmann::json out = {
+                {"action", "create_group"},
+                {"group_id", grp.id},
+                {"group", multicam_group_to_json(grp)},
+                {"placed_on_timeline", place_on_timeline}
+            };
+            if (!placed_video_id.empty()) out["video_clip_id"] = placed_video_id;
+            if (!placed_audio_id.empty()) out["audio_clip_id"] = placed_audio_id;
+            return json_content(out);
+        }
+
+        auto resolve_group_id = [&]() -> std::string {
+            std::string gid = args.contains("group_id") && args["group_id"].is_string()
+                ? trim_str(args["group_id"].get<std::string>()) : "";
+            if (gid.empty() && p.multicam_groups.has_value() && p.multicam_groups->size() == 1) {
+                return (*p.multicam_groups)[0].id;
+            }
+            if (gid.empty()) throw ToolError("group_id is required.");
+            if (p.multicam_groups.has_value()) {
+                for (const auto& g : *p.multicam_groups) {
+                    if (to_upper(g.id) == to_upper(gid) || g.name == gid) return g.id;
+                }
+            }
+            throw ToolError("Multicam group not found: " + gid);
+        };
+
+        const std::string gid = resolve_group_id();
+
+        if (action == "sync_audio") {
+            const std::string prefer = to_lower(trim_str(args.value("sync_method", "auto")));
+            MulticamGroup work_grp;
+            for (const auto& g : *p.multicam_groups) {
+                if (g.id == gid) { work_grp = g; break; }
+            }
+            const auto rep = sync_multicam_group_assets(p, work_grp, prefer);
+            if (!rep.ok) throw ToolError("multicam sync failed: " + rep.error);
+
+            mutate([&](Project& q) {
+                if (!q.multicam_groups.has_value()) return;
+                for (auto& g : *q.multicam_groups) {
+                    if (g.id == gid) {
+                        g = work_grp;
+                        break;
+                    }
+                }
+            });
+            return json_content({
+                {"action", "sync_audio"},
+                {"group_id", gid},
+                {"sync_method", rep.sync_method},
+                {"group", multicam_group_to_json(work_grp)}
+            });
+        }
+
+        if (action == "switch_cam") {
+            int angle_idx = -1;
+            if (args.contains("angle_index") && args["angle_index"].is_number_integer()) {
+                angle_idx = args["angle_index"].get<int>();
+            } else if (args.contains("angle") && args["angle"].is_number_integer()) {
+                angle_idx = args["angle"].get<int>();
+            } else {
+                throw ToolError("angle_index (0-based integer) is required for switch_cam.");
+            }
+            const double t = opt_num(args, "time").value_or(draft ? draft->playhead : playhead_);
+            const bool keep_master_audio = args.value("keep_master_audio", true);
+
+            MulticamSwitchResult sw_res;
+            mutate([&](Project& q) {
+                sw_res = switch_multicam_angle_at(q, gid, t, angle_idx, keep_master_audio);
+            });
+            if (!sw_res.ok) throw ToolError("switch_cam failed: " + sw_res.error);
+
+            return json_content({
+                {"action", "switch_cam"},
+                {"group_id", gid},
+                {"time", round3(t)},
+                {"prev_angle", sw_res.prev_angle},
+                {"new_angle", sw_res.new_angle},
+                {"switched_clip_id", sw_res.switched_clip_id},
+                {"split_created_clip_id", sw_res.split_created_clip_id},
+                {"new_source_start", round3(sw_res.new_source_start)},
+                {"keep_master_audio", keep_master_audio}
+            });
+        }
+
+        // action == "dissolve_group"
+        size_t unbound_clips = 0;
+        mutate([&](Project& q) {
+            for (auto& cl : q.clips) {
+                if (cl.multicam_group_id.has_value() && *cl.multicam_group_id == gid) {
+                    cl.multicam_group_id.reset();
+                    cl.multicam_angle_index.reset();
+                    ++unbound_clips;
+                }
+            }
+            if (q.multicam_groups.has_value()) {
+                auto& gs = *q.multicam_groups;
+                gs.erase(std::remove_if(gs.begin(), gs.end(), [&](const MulticamGroup& g) {
+                    return g.id == gid;
+                }), gs.end());
+                if (gs.empty()) q.multicam_groups.reset();
+            }
+        });
+        return json_content({
+            {"action", "dissolve_group"},
+            {"group_id", gid},
+            {"dissolved", true},
+            {"unbound_clips", unbound_clips}
+        });
+    }
+
+    return std::nullopt;
+}
+
+} // namespace directcut

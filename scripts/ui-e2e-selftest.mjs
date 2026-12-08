@@ -20,7 +20,8 @@
  *   7. Magic Bar open + text input + Effort (`low`/`medium`/`high`) + Engine (`local`/`api`/`cli`)
  *   8. Export modal + inline preview canvas pixel verification + Esc close
  *   9. v1.9.0 Version History modal (`top-bar-versions`) & Transcript/Script panel (`top-bar-transcript`)
- *  10. Zero uncaught JS exceptions & zero console.error throughout the full session
+ *  10. v2.0.0 Visual Gallery modal (4 tabs: 18 FX / 16 Transitions / 14 Looks / 8 Layouts) & Multicam modal
+ *  11. Zero uncaught JS exceptions & zero console.error throughout the full session
  *
  * Optional flags:
  *   --save-screenshots <dir>  Save full-window PNG screenshots of key UI states
@@ -1030,7 +1031,66 @@ async function runUiSuite(cdp) {
   )
 
   // =========================================================================
-  // 10. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
+  // 10. v2.0.0 Visual Gallery Modal (4 Tabs: 18 FX / 16 Trans / 14 Looks / 8 Layouts) & Multicam Modal
+  // =========================================================================
+  await clickSelector('[data-testid="top-bar-gallery"]')
+  const galleryRect = await waitFor(async () => {
+    const r = await getRect('[data-testid="gallery-modal"]')
+    return r && r.width > 100 && r.height > 80 ? r : null
+  }, 'gallery modal visible', 8000)
+
+  const galleryTabSpecs = [
+    { id: 'fx', prefix: 'gallery-fx-', expected: 18 },
+    { id: 'transitions', prefix: 'gallery-tr-', expected: 16 },
+    { id: 'looks', prefix: 'gallery-look-', expected: 14 },
+    { id: 'layouts', prefix: 'gallery-layout-', expected: 8 }
+  ]
+  const galleryCounts = {}
+  let galleryTabsOk = true
+  for (const spec of galleryTabSpecs) {
+    await clickSelector(`[data-testid="gallery-tab-${spec.id}"]`)
+    const cnt = await waitFor(async () => {
+      return evalJson(`(() => {
+        const btn = document.querySelector('[data-testid="gallery-tab-${spec.id}"]');
+        if (!btn || !btn.classList.contains('active')) return null;
+        const n = document.querySelectorAll('[data-testid^="${spec.prefix}"]').length;
+        return n >= ${spec.expected} ? n : null;
+      })()`)
+    }, `gallery tab ${spec.id} >= ${spec.expected} cards`, 8000)
+    galleryCounts[spec.id] = cnt
+    if (cnt !== spec.expected) galleryTabsOk = false
+  }
+  await clickSelector('[data-testid="gallery-tab-fx"]')
+  await sleep(180)
+  await saveWindowScreenshot('ui_09_gallery_modal.png')
+  await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  const galleryClosed = await waitFor(
+    () => evalJson(`!document.querySelector('[data-testid="gallery-modal"]')`),
+    'gallery modal closed via Escape',
+    5000
+  )
+
+  await clickSelector('[data-testid="top-bar-multicam"]')
+  const multicamRect = await waitFor(async () => {
+    const r = await getRect('[data-testid="multicam-modal"]')
+    return r && r.width > 100 && r.height > 80 ? r : null
+  }, 'multicam modal visible', 8000)
+  await saveWindowScreenshot('ui_10_multicam_modal.png')
+  await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  const multicamClosed = await waitFor(
+    () => evalJson(`!document.querySelector('[data-testid="multicam-modal"]')`),
+    'multicam modal closed via Escape',
+    5000
+  )
+
+  assertCheck(
+    'UI.10_gallery_modal_4_tabs_and_multicam_modal',
+    Boolean(galleryRect && galleryTabsOk && galleryClosed && multicamRect && multicamClosed),
+    `gallery=${Math.round(galleryRect.width)}x${Math.round(galleryRect.height)} tabs(fx=${galleryCounts.fx},tr=${galleryCounts.transitions},looks=${galleryCounts.looks},layouts=${galleryCounts.layouts}) multicam=${Math.round(multicamRect.width)}x${Math.round(multicamRect.height)}`
+  )
+
+  // =========================================================================
+  // 11. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
   // =========================================================================
   const zeroErrors = uncaughtExceptions.length === 0 && consoleErrors.length === 0
   if (!zeroErrors) {
@@ -1038,7 +1098,7 @@ async function runUiSuite(cdp) {
     for (const ce of consoleErrors) console.error('  [CONSOLE.ERROR]', ce)
   }
   assertCheck(
-    'UI.10_zero_console_errors_and_uncaught_exceptions',
+    'UI.11_zero_console_errors_and_uncaught_exceptions',
     zeroErrors,
     `exceptions=${uncaughtExceptions.length} consoleErrors=${consoleErrors.length}`
   )

@@ -60,7 +60,7 @@ struct McpTelemetryHooks {
     std::function<bool(bool)> set_hdr16f_preview;
 };
 
-/// Single-source-of-truth C++20 MCP engine implementing all 72 full-software DirectCut tools,
+/// Single-source-of-truth C++20 MCP engine implementing all 82 full-software DirectCut tools,
 /// `?draft=<token>` isolated sandbox + semantic diff, bidirectional UI control, and JSON-RPC 2.0 dispatch.
 class McpEngine {
 public:
@@ -70,7 +70,7 @@ public:
     McpEngine(DecoderPool& decoders, WgpuCompositor& gpu);
     ~McpEngine();
 
-    // Static handshake & 72-tool catalog (usable headless without opening the editor).
+    // Static handshake & 82-tool catalog (usable headless without opening the editor).
     static const std::string& instructions();
     static nlohmann::json tool_definitions();
     static std::optional<nlohmann::json> handle_handshake(const nlohmann::json& req);
@@ -151,6 +151,7 @@ private:
         {"theme", "dark"},
         {"language", "en"},
         {"tool", "select"},
+        {"active_tool", "select"},
         {"strip_mode", true},
         {"snap", true},
         {"sticky", true},
@@ -162,6 +163,7 @@ private:
         {"show_hidden_media", false},
         {"scope_mode", "histogram"},
         {"show_guides", false},
+        {"show_safe_zones", false},
         {"time_style", "timecode"},
         {"auto_save", true},
         {"hide_magic", false},
@@ -222,6 +224,14 @@ private:
     );
 
     std::optional<nlohmann::json> dispatch_v190_tools_locked(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name,
+        DraftSession* draft,
+        DispatchResult& meta
+    );
+
+    std::optional<nlohmann::json> dispatch_v200_tools_locked(
         const std::string& name,
         const nlohmann::json& args,
         const std::string& client_name,

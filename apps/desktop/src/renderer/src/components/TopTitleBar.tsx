@@ -42,6 +42,8 @@ interface TopTitleBarProps {
   showSettings: boolean
   showTranscriptPanel?: boolean
   showVersionsModal?: boolean
+  showGalleryModal?: boolean
+  showMulticamModal?: boolean
   magicHistory?: MagicHistoryEntry[]
   autoEditBusy: boolean
   magicStage: MagicStageState
@@ -61,6 +63,8 @@ interface TopTitleBarProps {
   onOpenHealthModal: () => void
   onOpenTranscriptPanel?: () => void
   onOpenVersionsModal?: () => void
+  onOpenGalleryModal?: () => void
+  onOpenMulticamModal?: () => void
   onRollbackMagicSession?: (entry: MagicHistoryEntry) => void
   onToggleMagicBar: () => void
   onAbortMagic: () => void
@@ -93,6 +97,8 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
   showSettings,
   showTranscriptPanel = false,
   showVersionsModal = false,
+  showGalleryModal = false,
+  showMulticamModal = false,
   magicHistory = [],
   autoEditBusy,
   magicStage,
@@ -112,6 +118,8 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
   onOpenHealthModal,
   onOpenTranscriptPanel,
   onOpenVersionsModal,
+  onOpenGalleryModal,
+  onOpenMulticamModal,
   onRollbackMagicSession,
   onToggleMagicBar,
   onAbortMagic,
@@ -389,15 +397,39 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           data-testid="top-bar-mcp"
           className="pill-btn mono"
           onClick={onOpenMcpModal}
-          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 77} · :${mcpStatus?.port || 47920})`}
+          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 82} · :${mcpStatus?.port || 47920})`}
         >
           <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
           <span>
-            MCP {mcpStatus?.toolCount ?? 77}
+            MCP {mcpStatus?.toolCount ?? 82}
             <span className="titlebar-mcp-port"> · :{mcpStatus?.port || 47920}</span>
             {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
           </span>
         </button>
+
+        {onOpenGalleryModal && (
+          <button
+            type="button"
+            data-testid="top-bar-gallery"
+            className={`pill-btn ${showGalleryModal ? 'active' : ''}`}
+            onClick={onOpenGalleryModal}
+            title={language === 'zh-CN' ? '实时可视化特效 / 转场 / 胶片 Look / 布局画廊' : 'Live Visual Gallery (FX · Transitions · Looks · Layouts)'}
+          >
+            <span>{language === 'zh-CN' ? '画廊' : 'Gallery'}</span>
+          </button>
+        )}
+
+        {onOpenMulticamModal && (
+          <button
+            type="button"
+            data-testid="top-bar-multicam"
+            className={`pill-btn ${showMulticamModal ? 'active' : ''}`}
+            onClick={onOpenMulticamModal}
+            title={language === 'zh-CN' ? '多机位波形同步与实时切机位' : 'Multicam Sync & Angle Switcher'}
+          >
+            <span>{language === 'zh-CN' ? '多机位' : 'Multicam'}</span>
+          </button>
+        )}
 
         {onOpenTranscriptPanel && (
           <button

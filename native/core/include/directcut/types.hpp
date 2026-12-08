@@ -133,7 +133,94 @@ struct TextStyle {
     bool operator==(const TextStyle&) const = default;
 };
 
-enum class TransitionKind { Dissolve, DipToBlack, Wipe };
+enum class TransitionKind {
+    Dissolve,
+    DipToBlack,
+    Wipe,
+    WhipPanLeft,
+    WhipPanRight,
+    AnticipationZoom,
+    ImpactShake,
+    RackFocus,
+    BurnDissolve,
+    PageCurl,
+    GlitchCut,
+    FlashWhite,
+    ZoomBlur,
+    SlideLeft,
+    SlideUp,
+    IrisCircle
+};
+
+inline std::string transition_kind_to_string(TransitionKind k) {
+    switch (k) {
+        case TransitionKind::Dissolve:         return "dissolve";
+        case TransitionKind::DipToBlack:       return "dipToBlack";
+        case TransitionKind::Wipe:             return "wipe";
+        case TransitionKind::WhipPanLeft:      return "whipPanLeft";
+        case TransitionKind::WhipPanRight:     return "whipPanRight";
+        case TransitionKind::AnticipationZoom: return "anticipationZoom";
+        case TransitionKind::ImpactShake:      return "impactShake";
+        case TransitionKind::RackFocus:        return "rackFocus";
+        case TransitionKind::BurnDissolve:     return "burnDissolve";
+        case TransitionKind::PageCurl:         return "pageCurl";
+        case TransitionKind::GlitchCut:        return "glitchCut";
+        case TransitionKind::FlashWhite:       return "flashWhite";
+        case TransitionKind::ZoomBlur:         return "zoomBlur";
+        case TransitionKind::SlideLeft:        return "slideLeft";
+        case TransitionKind::SlideUp:          return "slideUp";
+        case TransitionKind::IrisCircle:       return "irisCircle";
+    }
+    return "dissolve";
+}
+
+inline std::optional<TransitionKind> parse_transition_kind_opt(const std::string& raw) {
+    std::string k;
+    k.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (ch == '_' || ch == '-' || ch == ' ') continue;
+        k.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    if (k == "dissolve" || k == "crossdissolve" || k == "crossfade") return TransitionKind::Dissolve;
+    if (k == "diptoblack" || k == "dip" || k == "fadeblack")        return TransitionKind::DipToBlack;
+    if (k == "wipe" || k == "linearwipe")                            return TransitionKind::Wipe;
+    if (k == "whippanleft" || k == "whipleft")                       return TransitionKind::WhipPanLeft;
+    if (k == "whippanright" || k == "whipright")                     return TransitionKind::WhipPanRight;
+    if (k == "anticipationzoom" || k == "zoomin")                    return TransitionKind::AnticipationZoom;
+    if (k == "impactshake" || k == "shake")                          return TransitionKind::ImpactShake;
+    if (k == "rackfocus" || k == "blurfocus")                        return TransitionKind::RackFocus;
+    if (k == "burndissolve" || k == "burn" || k == "filmburn")       return TransitionKind::BurnDissolve;
+    if (k == "pagecurl" || k == "curl")                              return TransitionKind::PageCurl;
+    if (k == "glitchcut" || k == "glitch")                           return TransitionKind::GlitchCut;
+    if (k == "flashwhite" || k == "flash" || k == "diptowhite")      return TransitionKind::FlashWhite;
+    if (k == "zoomblur" || k == "radialzoom")                        return TransitionKind::ZoomBlur;
+    if (k == "slideleft" || k == "pushleft")                         return TransitionKind::SlideLeft;
+    if (k == "slideup" || k == "pushup")                             return TransitionKind::SlideUp;
+    if (k == "iriscircle" || k == "iris")                            return TransitionKind::IrisCircle;
+    return std::nullopt;
+}
+
+inline const std::vector<TransitionKind>& all_transition_kinds() {
+    static const std::vector<TransitionKind> kAll = {
+        TransitionKind::Dissolve,
+        TransitionKind::DipToBlack,
+        TransitionKind::Wipe,
+        TransitionKind::WhipPanLeft,
+        TransitionKind::WhipPanRight,
+        TransitionKind::AnticipationZoom,
+        TransitionKind::ImpactShake,
+        TransitionKind::RackFocus,
+        TransitionKind::BurnDissolve,
+        TransitionKind::PageCurl,
+        TransitionKind::GlitchCut,
+        TransitionKind::FlashWhite,
+        TransitionKind::ZoomBlur,
+        TransitionKind::SlideLeft,
+        TransitionKind::SlideUp,
+        TransitionKind::IrisCircle
+    };
+    return kAll;
+}
 
 struct Transition {
     TransitionKind kind = TransitionKind::Dissolve;
@@ -241,7 +328,13 @@ struct ColorGrade {
             "Pastel",
             "Bleach bypass",
             "Mono",
-            "Cool night"
+            "Cool night",
+            "Classic Chrome",
+            "Portra 400",
+            "Velvia 50",
+            "Ricoh GR",
+            "Kodak Gold 200",
+            "CineStill 800T"
         };
         return kLooks;
     }
@@ -430,6 +523,9 @@ struct ClipTransform {
     double scale = 1.0;
     double x = 0.0;
     double y = 0.0;
+    double rotation = 0.0; // degrees clockwise
+    double scale_x = 1.0;  // independent horizontal scale multiplier
+    double scale_y = 1.0;  // independent vertical scale multiplier
     std::optional<ZoomMove> zoom;
     std::optional<AxisMove> x_move;
     std::optional<AxisMove> y_move;
@@ -445,6 +541,8 @@ struct ClipTransform {
 
     void clamp_offsets() {
         if (!fills()) return;
+        // Preserve free layout/reframe offsets whenever rotation or non-uniform scaling is active.
+        if (std::abs(rotation) > 1e-6 || std::abs(scale_x - 1.0) > 1e-6 || std::abs(scale_y - 1.0) > 1e-6) return;
         x = clamped_axis(x);
         y = clamped_axis(y);
         if (x_move.has_value()) x_move->from = clamped_axis(x_move->from);
@@ -465,11 +563,114 @@ struct ClipTransform {
 
     bool is_identity() const {
         return std::abs(scale - 1.0) < 1e-6 && std::abs(x) < 1e-6 && std::abs(y) < 1e-6
+            && std::abs(rotation) < 1e-6 && std::abs(scale_x - 1.0) < 1e-6 && std::abs(scale_y - 1.0) < 1e-6
             && !zoom.has_value() && !x_move.has_value() && !y_move.has_value();
     }
 
     bool operator==(const ClipTransform&) const = default;
 };
+
+struct ClipFxItem {
+    std::string id;
+    std::string kind; // 18 WGSL FX kinds
+    bool enabled = true;
+    double intensity = 0.5; // 0..1
+    std::map<std::string, double> params;
+
+    static const std::vector<std::string>& built_in_kinds() {
+        static const std::vector<std::string> kKinds = {
+            "mosaic", "gaussian_blur", "magnifier", "luma_key", "handheld_shake",
+            "tilt_shift", "glow", "glitch", "rgb_split", "light_leak",
+            "film_grain", "vignette", "duotone", "fisheye", "clarity",
+            "posterize", "halation", "sharpen"
+        };
+        return kKinds;
+    }
+
+    static bool is_known_kind(const std::string& k) {
+        for (const auto& s : built_in_kinds()) {
+            if (s == k) return true;
+        }
+        return false;
+    }
+
+    bool operator==(const ClipFxItem&) const = default;
+};
+
+struct KeyframePoint {
+    double time = 0.0; // clip-local time in seconds [0..duration]
+    double value = 0.0;
+    std::string easing = "linear"; // linear|ease_in|ease_out|ease_in_out|bezier
+    std::optional<std::array<double, 2>> handle_out; // [dx, dy] normalized in [0..1]
+    std::optional<std::array<double, 2>> handle_in;  // [dx, dy] normalized in [0..1]
+
+    static const std::vector<std::string>& valid_properties() {
+        static const std::vector<std::string> kProps = {
+            "x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur"
+        };
+        return kProps;
+    }
+
+    static bool is_valid_property(const std::string& p) {
+        for (const auto& s : valid_properties()) {
+            if (s == p) return true;
+        }
+        return false;
+    }
+
+    bool operator==(const KeyframePoint&) const = default;
+};
+
+struct FlexCrop {
+    double top = 0.0;           // 0..0.49
+    double bottom = 0.0;        // 0..0.49
+    double left = 0.0;          // 0..0.49
+    double right = 0.0;         // 0..0.49
+    double corner_radius = 0.0; // 0..0.5 normalized to min(w,h)
+
+    bool is_identity() const {
+        return top <= 1e-6 && bottom <= 1e-6 && left <= 1e-6 && right <= 1e-6 && corner_radius <= 1e-6;
+    }
+
+    bool operator==(const FlexCrop&) const = default;
+};
+
+struct BackgroundFill {
+    std::string mode = "none"; // none|blur|solid
+    double blur_radius = 24.0;
+    double dim = 0.25;         // 0..1 darkening factor over blurred background
+    RGBA color = RGBA::black();
+
+    bool is_active() const { return mode == "blur" || mode == "solid"; }
+
+    bool operator==(const BackgroundFill&) const = default;
+};
+
+struct MulticamAngle {
+    int angle_index = 0;
+    std::string asset_id;
+    std::string name;
+    double offset_sec = 0.0;
+    double confidence = 1.0;
+    bool muted = false;
+
+    bool operator==(const MulticamAngle&) const = default;
+};
+
+struct MulticamGroup {
+    std::string id;
+    std::string name;
+    std::string sync_method = "audio"; // timecode|creation_time|audio|manual
+    std::vector<MulticamAngle> angles;
+    nlohmann::json extra_fields = nlohmann::json::object();
+
+    bool operator==(const MulticamGroup&) const = default;
+};
+
+// Implemented in native/core/src/keyframes.cpp (de Casteljau exact cubic Bezier split).
+void trim_clip_keyframes_head(std::map<std::string, std::vector<KeyframePoint>>& kf_map, double delta_sec, double new_duration);
+void trim_clip_keyframes_tail(std::map<std::string, std::vector<KeyframePoint>>& kf_map, double new_duration);
+void mirror_clip_keyframes(std::map<std::string, std::vector<KeyframePoint>>& kf_map, double duration);
 
 struct ClipMask {
     bool on = true;
@@ -548,7 +749,37 @@ struct CaptionStyle {
     bool outline = true;                 // Editroom-compatible Bool ("outline": true/false)
     std::optional<double> outline_width; // Extension px width ("outlineWidth": 5.0; 0 when outline==false)
     std::optional<RGBA> outline_color;   // default black {0,0,0,1}
+
+    // Wave 2 (v2.0.0) viral caption template ecosystem (all optional; omitted when default/unset in .room)
+    std::optional<std::string> preset;   // 18 viral templates
+    std::optional<std::string> motion;   // none|fade_up|pop|word_pop|karaoke_pulse
+    std::optional<std::string> anchor;   // 3x3 grid: top_left..bottom_right
+    std::optional<bool> pill_bg;
+    std::optional<RGBA> pill_color;
+    std::optional<double> pill_radius;
+    std::optional<bool> bilingual_enabled;
+    std::optional<std::map<std::string, std::string>> bilingual_lines;
+    std::optional<std::string> translation_fingerprint;
+
     nlohmann::json extra_fields = nlohmann::json::object();
+
+    static const std::vector<std::string>& built_in_presets() {
+        static const std::vector<std::string> kPresets = {
+            "default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean",
+            "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream",
+            "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft",
+            "cyber_cyan", "editorial_serif"
+        };
+        return kPresets;
+    }
+
+    static bool is_known_preset(const std::string& p) {
+        for (const auto& s : built_in_presets()) {
+            if (s == p) return true;
+        }
+        return false;
+    }
+
     bool operator==(const CaptionStyle&) const = default;
 };
 
@@ -702,6 +933,13 @@ struct Clip {
     std::optional<DropShadow> drop_shadow;
     std::optional<ChromaKey> green_screen;
     std::optional<VoiceIsolation> voice_isolation;
+    // Wave 2 (v2.0.0) optional extensions (omitted from .room when unset)
+    std::optional<std::vector<ClipFxItem>> fx_stack;
+    std::optional<std::map<std::string, std::vector<KeyframePoint>>> keyframes;
+    std::optional<FlexCrop> flex_crop;
+    std::optional<BackgroundFill> background_fill;
+    std::optional<std::string> multicam_group_id;
+    std::optional<int> multicam_angle_index;
     nlohmann::json extra_fields = nlohmann::json::object();
 
     double end() const { return start + duration; }
@@ -735,12 +973,20 @@ struct Clip {
         duration -= d;
         if (plays_source()) source_start = std::max(0.0, new_source);
         if (transform.has_value()) transform->shift(d, duration);
+        if (keyframes.has_value()) {
+            trim_clip_keyframes_head(*keyframes, d, duration);
+            if (keyframes->empty()) keyframes.reset();
+        }
         clamp_fades();
     }
 
     void trim_tail_to(double t) {
         duration = t - start;
         if (transform.has_value()) transform->fit(duration);
+        if (keyframes.has_value()) {
+            trim_clip_keyframes_tail(*keyframes, duration);
+            if (keyframes->empty()) keyframes.reset();
+        }
         clamp_fades();
     }
 
@@ -756,6 +1002,9 @@ struct Clip {
             if (out.ramp.has_value()) {
                 out.ramp = out.ramp->mirrored(asset_duration);
             }
+        }
+        if (out.keyframes.has_value()) {
+            mirror_clip_keyframes(*out.keyframes, duration);
         }
         std::swap(out.fade_in, out.fade_out);
         std::swap(out.fade_in_curve, out.fade_out_curve);
@@ -788,6 +1037,7 @@ struct Project {
     /// Original Editroom per-asset word-level caption fixes (`[AssetUUID: [CaptionFix]]`) preserved losslessly.
     std::optional<std::map<std::string, std::vector<AssetCaptionFix>>> asset_caption_fixes;
     std::optional<std::vector<MagicHistoryEntry>> magic_history;
+    std::optional<std::vector<MulticamGroup>> multicam_groups;
     nlohmann::json extra_fields = nlohmann::json::object();
 
     static Project make_default() {

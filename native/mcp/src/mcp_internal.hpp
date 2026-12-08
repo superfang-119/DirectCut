@@ -4,12 +4,14 @@
 #include "directcut/audio_mastering.hpp"
 #include "directcut/color_grade.hpp"
 #include "directcut/fcpxml_exporter.hpp"
+#include "directcut/keyframes.hpp"
 #include "directcut/magic_fastpath.hpp"
 #include "directcut/mcp_engine.hpp"
 #include "directcut/project_health.hpp"
 #include "directcut/room_io.hpp"
 #include "directcut/script_edit.hpp"
 #include "directcut/text_renderer.hpp"
+#include "directcut/vision_multicam.hpp"
 
 #include <algorithm>
 #include <cctype>

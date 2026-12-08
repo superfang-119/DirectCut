@@ -44,12 +44,23 @@ struct CompositeLayer {
     const uint8_t* src_rgba = nullptr; // non-owning pointer valid during compose_frame()
 
     double scale = 1.0;
+    double scale_x = 1.0;  // independent horizontal scale multiplier (Wave 2)
+    double scale_y = 1.0;  // independent vertical scale multiplier (Wave 2)
+    double rotation = 0.0; // clockwise degrees (Wave 2)
     double offset_x = 0.0; // fraction of canvas width
     double offset_y = 0.0; // fraction of canvas height
     double opacity = 1.0;  // 0...1 (includes fade & dissolve/dip)
 
     bool wipe_enabled = false;
     double wipe_progress = 1.0; // smoothstep progress 0...1
+
+    // Wave 2 (v2.0.0) 16 cinematic GPU transitions, FlexCrop, BackgroundFill & 18 WGSL FX Stack
+    bool transition_active = false;
+    TransitionKind transition_kind = TransitionKind::Dissolve;
+    double transition_progress = 1.0;
+    bool transition_outgoing = false;
+    double time_sec = 0.0;
+    double keyframe_blur = 0.0; // 0..1 normalized blur intensity from keyframes["blur"]
 
     ColorGrade grade; // identity if untouched
     SourceColorSpace source_color = SourceColorSpace::Standard;
@@ -58,6 +69,9 @@ struct CompositeLayer {
     std::optional<ChromaKey> green_screen;
     std::optional<ClipMask> mask;
     std::optional<DropShadow> drop_shadow;
+    std::optional<FlexCrop> flex_crop;
+    std::optional<BackgroundFill> background_fill;
+    std::vector<ClipFxItem> fx_stack;
     bool enable_fsr1 = false; // per-layer GPU AMD FSR 1.0 sharpen/upscale when enlarged or low-res source
 };
 

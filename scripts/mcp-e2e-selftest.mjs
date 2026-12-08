@@ -4,7 +4,7 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 77-tool MCP surface (v1.9.0, 100% 77/77 mandatory tool coverage) +
+ * verification across the 82-tool MCP surface (v2.0.0, 100% 82/82 mandatory tool coverage) +
  * regression guards (0ms sync race, still-image overlay rendering, histogram PMF math,
  * organize_media folders/hidden/disk-watchers, captionFixes, ripple trim, 5-theme
  * system/shortcuts/health/scope_mode UI + 8 new v1.8.0 UI prefs, remove_silences, get_scopes
@@ -22,8 +22,12 @@
  * v1.8.0 #67 magic_director, #68 manage_tabs, #69 get_telemetry, #70 quick_timeline_ops,
  * #71 manage_shortcuts, #72 app_updater, 4 extended tool contracts + all 15 legacy tools,
  * v1.9.0 #73 script_edit, #74 transcript_edit, #75 verify_export_qa, #76 view_contact_sheet,
- * #77 manage_versions, 8 built-in models (silero-vad), SSRF download guard, get_scopes 12-hue summary +
- * hard 77/77 100% MCP tool coverage gate),
+ * #77 manage_versions, 8 built-in models (silero-vad), SSRF download guard, get_scopes 12-hue summary,
+ * v2.0.0 #78 set_fx_stack (18 WGSL FX), #79 manage_keyframes (9-prop cubic Bezier + de Casteljau),
+ * #80 apply_layout_and_reframe (8 layouts + FlexCrop + BgFill + Auto-Reframe),
+ * #81 track_and_safe_zones (18x32 safe zones + NCC tracker), #82 multicam_edit (3-tier sync + live cut),
+ * 16 transitions, 14 film looks, 18 viral caption templates/bilingual fingerprint, Slip +
+ * hard 82/82 100% MCP tool coverage gate),
  * then tears down only the spawned test process.
  */
 
@@ -301,17 +305,17 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.9.0, exact 77 tools including #73..#77)
+    // 1. Handshake & Tool Surface Count (v2.0.0, exact 82 tools including #78..#82)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '1.9.0' }
+      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '2.0.0' }
     })
     const serverName = init.data?.result?.serverInfo?.name || ''
     const serverTitle = init.data?.result?.serverInfo?.title || ''
     const serverVer = init.data?.result?.serverInfo?.version || ''
     assertCheck(
-      'MCP.initialize_v1_9_0',
-      init.status === 200 && Boolean(sessionId) && serverName === 'DirectCut' && serverTitle === 'DirectCut' && serverVer === '1.9.0',
+      'MCP.initialize_v2_0_0',
+      init.status === 200 && Boolean(sessionId) && serverName === 'DirectCut' && serverTitle === 'DirectCut' && serverVer === '2.0.0',
       `name=${serverName} title=${serverTitle} version=${serverVer}`
     )
 
@@ -320,7 +324,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     listedToolNames = toolList.map((t) => t.name)
     const toolNames = new Set(listedToolNames)
     const toolCount = toolList.length
-    const requiredV19Tools = [
+    const requiredV20Tools = [
       'organize_media',
       'remove_silences',
       'get_scopes',
@@ -341,12 +345,17 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       'transcript_edit',
       'verify_export_qa',
       'view_contact_sheet',
-      'manage_versions'
+      'manage_versions',
+      'set_fx_stack',
+      'manage_keyframes',
+      'apply_layout_and_reframe',
+      'track_and_safe_zones',
+      'multicam_edit'
     ]
-    const missingTools = requiredV19Tools.filter((n) => !toolNames.has(n))
+    const missingTools = requiredV20Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_77',
-      toolCount === 77 && missingTools.length === 0,
+      'MCP.tools_list_82',
+      toolCount === 82 && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
 
@@ -462,9 +471,13 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       `bytes=${rawPng.length}`
     )
 
-    // 6. Color Grade (32^3 LUT + Wheels) & Regression Guard: get_histogram PMF math
+    // 6. Color Grade (32^3 LUT + 14 Built-in Film Looks + Wheels) & Regression Guard: get_histogram PMF math
     const looks = await callTool('list_looks', {})
-    assertCheck('COLOR.list_looks_8', !looks.isError && Array.isArray(looks.parsed) && looks.parsed.length === 8)
+    assertCheck(
+      'COLOR.list_looks_14',
+      !looks.isError && Array.isArray(looks.parsed) && looks.parsed.length === 14,
+      `looks=${Array.isArray(looks.parsed) ? looks.parsed.length : 0}`
+    )
 
     const histBefore = (await callTool('get_histogram', { time: 0.2 })).parsed
     const v1Ids = (projWithGs?.clips || []).filter((c) => c.track === 'V1').map((c) => c.id)
@@ -714,8 +727,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.9.0' &&
-        wsSys?.tool_count === 77 &&
+        wsSys?.version === '2.0.0' &&
+        wsSys?.tool_count === 82 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -1704,7 +1717,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '1.9.0',
+            ok: !r.isError && r.parsed?.version === '2.0.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -3324,7 +3337,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !upDl.isError &&
       !upInst.isError &&
       !upAbout.isError &&
-      (upSt.parsed?.current_version === '1.9.0' || upSt.parsed?.version === '1.9.0') &&
+      (upSt.parsed?.current_version === '2.0.0' || upSt.parsed?.version === '2.0.0') &&
       upAutoOff.parsed?.auto_check === false &&
       upAutoOn.parsed?.auto_check === true &&
       upInst.parsed?.installed === false &&
@@ -3770,6 +3783,489 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       `id=${verId1} dedup=${verSaveDupManual.parsed?.deduplicated}/${verSaveDupAuto.parsed?.deduplicated} clips=${clipsBeforeVer}->${clipsAfterMutate}->${clipsAfterRestore} draftBlk=${verBlockedInDraft.isError}`
     )
 
+    // =========================================================================
+    // 11zm. DirectCut v2.0.0 Wave 2 Suite (#78 set_fx_stack, #79 manage_keyframes,
+    //       #80 apply_layout_and_reframe, #81 track_and_safe_zones, #82 multicam_edit,
+    //       16 transitions, 14 looks, 18 viral caption templates/bilingual fp, Slip)
+    // =========================================================================
+    await callTool('new_project', { title: 'V200_Wave2.room', width: 1280, height: 720, fps: 30 })
+    const v200Vid2Path = resolve(REPO_ROOT, 'samples', 'media', '03_golden_retriever_run_16x9.mp4')
+    await callTool('import_media', { paths: [sampleVidPath, v200Vid2Path, sampleCoffeePath] })
+    const v200MediaRaw = (await callTool('list_media', {})).parsed
+    const v200Media = Array.isArray(v200MediaRaw) ? v200MediaRaw : v200MediaRaw?.media || []
+    const v200Vid1 = v200Media.find((m) => String(m.name || '').includes('01_coastal_cafe'))
+    const v200Vid2 = v200Media.find((m) => String(m.name || '').includes('03_golden_retriever'))
+    const v200Img = v200Media.find((m) => String(m.name || '').includes('04_sunlit_coffee'))
+
+    const v200Add1 = await callTool('add_clip', { asset_id: v200Vid1.id, track: 'V1', start: 0.0, duration: 2.4, source_start: 0.6 })
+    const v200Add2 = await callTool('add_clip', { asset_id: v200Vid2.id, track: 'V1', start: 2.4, duration: 2.4, source_start: 0.6 })
+    const v200Clip1 = firstClipId(v200Add1.parsed, 'video') || v200Add1.parsed?.added?.[0]?.id || ''
+    const v200Clip2 = firstClipId(v200Add2.parsed, 'video') || v200Add2.parsed?.added?.[0]?.id || ''
+
+    // 1) #78 set_fx_stack: 18 presets + add/update/reorder/get/remove/clear + real pixel diff + save frame
+    const fxPresetsRes = await callTool('set_fx_stack', { action: 'list_presets' })
+    const fxRawFrame = await callTool('get_frame', { time: 0.8 })
+    const fxRawBuf = fxRawFrame.image?.data ? Buffer.from(fxRawFrame.image.data, 'base64') : Buffer.alloc(0)
+    const fxAdd1 = await callTool('set_fx_stack', {
+      action: 'add',
+      clip_id: v200Clip1,
+      kind: 'rgb_split',
+      intensity: 0.85,
+      params: { amount: 0.85 }
+    })
+    const fxId1 = fxAdd1.parsed?.fx_id || ''
+    const fxAdd2 = await callTool('set_fx_stack', {
+      action: 'add',
+      clip_id: v200Clip1,
+      kind: 'vignette',
+      intensity: 0.75
+    })
+    const fxId2 = fxAdd2.parsed?.fx_id || ''
+    const fxUpd = await callTool('set_fx_stack', {
+      action: 'update',
+      clip_id: v200Clip1,
+      fx_id: fxId1,
+      intensity: 0.9
+    })
+    const fxReord = await callTool('set_fx_stack', {
+      action: 'reorder',
+      clip_id: v200Clip1,
+      fx_ids: [fxId2, fxId1]
+    })
+    const fxGet = await callTool('set_fx_stack', { action: 'get', clip_id: v200Clip1 })
+    const fxAppliedFrame = await callTool('get_frame', { time: 0.8 })
+    const fxAppliedBuf = fxAppliedFrame.image?.data ? Buffer.from(fxAppliedFrame.image.data, 'base64') : Buffer.alloc(0)
+    const fxPixelChanged = fxRawBuf.length > 5000 && fxAppliedBuf.length > 5000 && !fxRawBuf.equals(fxAppliedBuf)
+    if (SAVE_FRAMES_DIR && fxAppliedBuf.length > 5000) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'v200_fx_stack_render.png'), fxAppliedBuf)
+    }
+    const fxRem = await callTool('set_fx_stack', { action: 'remove', clip_id: v200Clip1, fx_id: fxId2 })
+    const fxClr = await callTool('set_fx_stack', { action: 'clear', clip_id: v200Clip1 })
+    assertCheck(
+      'V200.fx_stack_18_presets_and_pixel_diff',
+      !fxPresetsRes.isError &&
+        Number(fxPresetsRes.parsed?.count ?? 0) === 18 &&
+        !fxAdd1.isError &&
+        !fxAdd2.isError &&
+        !fxUpd.isError &&
+        !fxReord.isError &&
+        !fxGet.isError &&
+        (fxGet.parsed?.fx_stack?.[0]?.id || '') === fxId2 &&
+        fxPixelChanged &&
+        !fxRem.isError &&
+        Number(fxRem.parsed?.count ?? -1) === 1 &&
+        !fxClr.isError &&
+        Number(fxClr.parsed?.count ?? -1) === 0,
+      `presets=${fxPresetsRes.parsed?.count} raw=${fxRawBuf.length}B fx=${fxAppliedBuf.length}B diff=${fxPixelChanged}`
+    )
+
+    // 2) 16 Cinematic Transitions (#22 set_transition) & 14 Film Looks (#20 list_looks / #19 set_grade)
+    // With c1=[0,2.4], c2=[2.4,4.8], c2.source_start=0.6, duration=0.6 -> transition spans [1.8, 2.4], midpoint at t=2.1s
+    const trMidBefore = await callTool('get_frame', { time: 2.1 })
+    const trBeforeBuf = trMidBefore.image?.data ? Buffer.from(trMidBefore.image.data, 'base64') : Buffer.alloc(0)
+    const trWhip = await callTool('set_transition', { clip_id: v200Clip2, kind: 'whipPanLeft', duration: 0.6 })
+    const trMidWhip = await callTool('get_frame', { time: 2.1 })
+    const trWhipBuf = trMidWhip.image?.data ? Buffer.from(trMidWhip.image.data, 'base64') : Buffer.alloc(0)
+    const trGlitch = await callTool('set_transition', { clip_id: v200Clip2, kind: 'glitchCut', duration: 0.6 })
+    const trMidGlitch = await callTool('get_frame', { time: 2.1 })
+    const trGlitchBuf = trMidGlitch.image?.data ? Buffer.from(trMidGlitch.image.data, 'base64') : Buffer.alloc(0)
+    if (SAVE_FRAMES_DIR && trWhipBuf.length > 5000) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'v200_transition_whippan.png'), trWhipBuf)
+    }
+    const trDiffOk =
+      trBeforeBuf.length > 5000 &&
+      trWhipBuf.length > 5000 &&
+      trGlitchBuf.length > 5000 &&
+      !trBeforeBuf.equals(trWhipBuf) &&
+      !trWhipBuf.equals(trGlitchBuf)
+
+    const looks14 = await callTool('list_looks', {})
+    const lookNames = Array.isArray(looks14.parsed) ? looks14.parsed.map((l) => (typeof l === 'string' ? l : l?.name || l?.id || '')) : []
+    const hasNewLooks = ['Classic Chrome', 'Portra 400', 'Velvia 50', 'Ricoh GR', 'Kodak Gold 200', 'CineStill 800T'].every((n) =>
+      lookNames.includes(n)
+    )
+    const gradeRaw = await callTool('get_frame', { time: 0.5 })
+    const gradeRawBuf = gradeRaw.image?.data ? Buffer.from(gradeRaw.image.data, 'base64') : Buffer.alloc(0)
+    const gradeCine = await callTool('set_grade', { clip_ids: [v200Clip1], look: 'CineStill 800T', look_intensity: 0.9 })
+    const gradeAfter = await callTool('get_frame', { time: 0.5 })
+    const gradeAfterBuf = gradeAfter.image?.data ? Buffer.from(gradeAfter.image.data, 'base64') : Buffer.alloc(0)
+    const lookDiffOk = gradeRawBuf.length > 5000 && gradeAfterBuf.length > 5000 && !gradeRawBuf.equals(gradeAfterBuf)
+    await callTool('set_grade', { clip_ids: [v200Clip1], reset: true })
+    assertCheck(
+      'V200.transitions_16_and_looks_14',
+      !trWhip.isError && !trGlitch.isError && trDiffOk && lookNames.length === 14 && hasNewLooks && !gradeCine.isError && lookDiffOk,
+      `looks=${lookNames.length} trDiff=${trDiffOk} lookDiff=${lookDiffOk}`
+    )
+
+    // 3) #16 set_captions: 18 presets + pill background + 5 motions + 3x3 anchor + bilingual fingerprint staleness
+    const capPresets = await callTool('set_captions', { action: 'list_presets' })
+    const capSetup = await callTool('set_captions', {
+      clip_ids: [v200Clip1],
+      preset: 'bubble_pill',
+      motion: 'karaoke_pulse',
+      anchor: 'bottom_center',
+      pill_bg: true,
+      pill_color: '#18181B',
+      pill_radius: 24,
+      outline: true,
+      size: 56,
+      edit: [{ at: 0.5, text: 'DirectCut v2.0 极速原生剪辑体验' }],
+      bilingual_enabled: true,
+      bilingual_lines: { 'DirectCut v2.0 极速原生剪辑体验': 'DirectCut v2.0 Native GPU Video Editing' },
+      update_fingerprint: true
+    })
+    const capFrame = await callTool('get_frame', { time: 0.8 })
+    const capFrameBuf = capFrame.image?.data ? Buffer.from(capFrame.image.data, 'base64') : Buffer.alloc(0)
+    if (SAVE_FRAMES_DIR && capFrameBuf.length > 5000) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'v200_caption_pill_bilingual.png'), capFrameBuf)
+    }
+    const fpFresh = String(capSetup.parsed?.source_fingerprint || '')
+    const staleBeforeEdit = capSetup.parsed?.translation_stale === true
+    // Edit primary caption text without update_fingerprint -> translation_stale must flip to true
+    const capMutateText = await callTool('set_captions', {
+      edit: [{ at: 0.5, text: 'DirectCut v2.0 字幕修改触发过期检测' }]
+    })
+    const staleAfterEdit = capMutateText.parsed?.translation_stale === true
+    const fpAfterEdit = String(capMutateText.parsed?.source_fingerprint || '')
+    assertCheck(
+      'V200.captions_18_presets_pill_motion_cjk_and_bilingual_fp',
+      !capPresets.isError &&
+        Number(capPresets.parsed?.count ?? 0) === 18 &&
+        !capSetup.isError &&
+        /^cap_[0-9a-f]{8}$/.test(fpFresh) &&
+        !staleBeforeEdit &&
+        !capMutateText.isError &&
+        staleAfterEdit &&
+        fpAfterEdit !== fpFresh &&
+        capFrameBuf.length > 5000,
+      `presets=${capPresets.parsed?.count} fp=${fpFresh}->${fpAfterEdit} stale=${staleBeforeEdit}->${staleAfterEdit}`
+    )
+
+    // 4) #79 manage_keyframes (9-prop cubic Bezier + de Casteljau split <1e-4) + #12 set_transform(rotation/scale_x/scale_y) + Slip
+    const kfSet = await callTool('manage_keyframes', {
+      action: 'set',
+      clip_id: v200Clip1,
+      property: 'scale',
+      replace: true,
+      points: [
+        { time: 0.0, value: 1.0, easing: 'bezier', handle_out: [0.35, 0.85] },
+        { time: 2.0, value: 1.6, easing: 'linear', handle_in: [0.75, 0.2] }
+      ]
+    })
+    const kfEvalBefore = await callTool('manage_keyframes', {
+      action: 'evaluate',
+      clip_id: v200Clip1,
+      property: 'scale',
+      times: [0.4, 0.9, 1.5]
+    })
+    const preVals = (kfEvalBefore.parsed?.samples || []).map((s) => Number(s.values?.scale ?? NaN))
+    const kfSplit = await callTool('split_clip', { clip_id: v200Clip1, at: 1.0 })
+    const projPostSplit = (await callTool('get_project', {})).parsed || {}
+    const v1SplitClips = (projPostSplit.clips || [])
+      .filter((c) => c.track === 'V1' && c.start < 2.39)
+      .sort((a, b) => a.start - b.start)
+    const leftId = v1SplitClips[0]?.id || ''
+    const rightId = v1SplitClips[1]?.id || ''
+    const evalL = leftId
+      ? await callTool('manage_keyframes', { action: 'evaluate', clip_id: leftId, property: 'scale', times: [0.4, 0.9] })
+      : { isError: true }
+    const evalR = rightId
+      ? await callTool('manage_keyframes', { action: 'evaluate', clip_id: rightId, property: 'scale', times: [0.5] })
+      : { isError: true }
+    const postVals = [
+      Number(evalL.parsed?.samples?.[0]?.values?.scale ?? NaN),
+      Number(evalL.parsed?.samples?.[1]?.values?.scale ?? NaN),
+      Number(evalR.parsed?.samples?.[0]?.values?.scale ?? NaN)
+    ]
+    const maxKfSplitErr = Math.max(...preVals.map((v, i) => Math.abs(v - postVals[i])))
+    const kfGet = leftId ? await callTool('manage_keyframes', { action: 'get', clip_id: leftId, property: 'scale' }) : { isError: true }
+    const kfRem = leftId ? await callTool('manage_keyframes', { action: 'remove', clip_id: leftId, property: 'scale', index: 0 }) : { isError: true }
+    const kfClr = leftId ? await callTool('manage_keyframes', { action: 'clear', clip_id: leftId }) : { isError: true }
+    await callTool('history', { action: 'undo' }) // undo clear
+    await callTool('history', { action: 'undo' }) // undo remove
+    await callTool('history', { action: 'undo' }) // undo split -> restore v200Clip1
+
+    const tf200 = await callTool('set_transform', {
+      clip_id: v200Clip1,
+      rotation: 12.5,
+      scale_x: 1.15,
+      scale_y: 0.92
+    })
+    const slipBefore = ((await callTool('get_project', {})).parsed?.clips || []).find((c) => c.id === v200Clip1)
+    const slipRes = await callTool('quick_timeline_ops', {
+      action: 'slip',
+      clip_id: v200Clip1,
+      slip_delta: 0.4
+    })
+    const slipAfter = ((await callTool('get_project', {})).parsed?.clips || []).find((c) => c.id === v200Clip1)
+    const slipOk =
+      !slipRes.isError &&
+      slipBefore &&
+      slipAfter &&
+      Math.abs(slipAfter.start - slipBefore.start) < 0.01 &&
+      Math.abs(slipAfter.duration - slipBefore.duration) < 0.01 &&
+      Math.abs((slipAfter.source_start ?? 0) - (slipBefore.source_start ?? 0) - 0.4) < 0.05
+    await callTool('history', { action: 'undo' }) // undo slip
+    assertCheck(
+      'V200.keyframes_bezier_de_casteljau_split_and_slip',
+      !kfSet.isError &&
+        !kfEvalBefore.isError &&
+        !kfSplit.isError &&
+        !evalL.isError &&
+        !evalR.isError &&
+        Number.isFinite(maxKfSplitErr) &&
+        maxKfSplitErr < 1e-4 &&
+        !kfGet.isError &&
+        !kfRem.isError &&
+        !kfClr.isError &&
+        !tf200.isError &&
+        slipOk,
+      `splitMaxErr=${Number.isFinite(maxKfSplitErr) ? maxKfSplitErr.toExponential(2) : 'NaN'} rot=12.5 slip=${slipOk}`
+    )
+
+    // 5) #80 apply_layout_and_reframe: 8 named layouts + FlexCrop [0,0.5] + BackgroundFill(blur) + Auto-Reframe(9:16)
+    await callTool('new_project', { title: 'V200_LayoutReframe.room', width: 540, height: 960, fps: 30 })
+    await callTool('import_media', { paths: [sampleVidPath, sampleCoffeePath] })
+    const lrMediaRaw = (await callTool('list_media', {})).parsed
+    const lrMedia = Array.isArray(lrMediaRaw) ? lrMediaRaw : lrMediaRaw?.media || []
+    const lrVid = lrMedia.find((m) => m.kind === 'video')
+    const lrImg = lrMedia.find((m) => m.kind === 'image')
+    const lrAdd1 = await callTool('add_clip', { asset_id: lrVid.id, track: 'V1', start: 0.0, duration: 3.0 })
+    const lrAdd2 = await callTool('add_clip', { asset_id: lrImg.id, track: 'V2', start: 0.0, duration: 3.0 })
+    const lrC1 = firstClipId(lrAdd1.parsed, 'video') || lrAdd1.parsed?.added?.[0]?.id || ''
+    const lrC2 = firstClipId(lrAdd2.parsed, 'image') || lrAdd2.parsed?.added?.[0]?.id || ''
+
+    const lrList = await callTool('apply_layout_and_reframe', { action: 'list_layouts' })
+    const lrCrop = await callTool('apply_layout_and_reframe', {
+      action: 'set_flex_crop',
+      clip_id: lrC1,
+      top: 0.04,
+      bottom: 0.04,
+      left: 0.04,
+      right: 0.04,
+      corner_radius: 0.08
+    })
+    const lrBg = await callTool('apply_layout_and_reframe', {
+      action: 'set_background_fill',
+      clip_id: lrC1,
+      mode: 'blur',
+      blur_radius: 28,
+      dim: 0.25
+    })
+    const lrPip = await callTool('apply_layout_and_reframe', {
+      action: 'apply_named_layout',
+      layout: 'pip_br',
+      clip_ids: [lrC1, lrC2]
+    })
+    const lrFrame = await callTool('get_frame', { time: 1.0 })
+    const lrFrameBuf = lrFrame.image?.data ? Buffer.from(lrFrame.image.data, 'base64') : Buffer.alloc(0)
+    if (SAVE_FRAMES_DIR && lrFrameBuf.length > 5000) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'v200_flexcrop_bgfill_layout.png'), lrFrameBuf)
+    }
+    const lrReframe = await callTool('apply_layout_and_reframe', {
+      action: 'auto_reframe',
+      clip_id: lrC1,
+      shape: 'vertical',
+      sample_step_sec: 0.5
+    })
+    assertCheck(
+      'V200.layout_flex_crop_bg_fill_and_auto_reframe',
+      !lrList.isError &&
+        Number(lrList.parsed?.count ?? 0) === 8 &&
+        !lrCrop.isError &&
+        Math.abs(Number(lrCrop.parsed?.flex_crop?.corner_radius ?? -1) - 0.08) < 1e-3 &&
+        !lrBg.isError &&
+        lrBg.parsed?.background_fill?.mode === 'blur' &&
+        !lrPip.isError &&
+        Number(lrPip.parsed?.applied_count ?? 0) === 2 &&
+        lrFrameBuf.length > 5000 &&
+        !lrReframe.isError &&
+        (lrReframe.parsed?.x_keyframes || []).length >= 2,
+      `layouts=${lrList.parsed?.count} bg=${lrBg.parsed?.background_fill?.mode} reframePts=${(lrReframe.parsed?.x_keyframes || []).length}`
+    )
+
+    // 6) #81 track_and_safe_zones: 18x32 Top-3 safe zones + caption avoidance + place_in_safe_zone(dry/apply) + NCC tracking
+    await callTool('add_track', { kind: 'video' })
+    const szTitleRes = await callTool('add_title', { track: 'V3', start: 0.0, duration: 2.5, text: 'Safe Zone Badge' })
+    const szTitleId = szTitleRes.parsed?.added?.id || szTitleRes.parsed?.added?.[0]?.id || ''
+    const szAnalyze = await callTool('track_and_safe_zones', {
+      action: 'analyze_safe_zones',
+      time: 1.0,
+      extra_occupied: [{ x: 0.35, y: 0.2, w: 0.3, h: 0.35 }]
+    })
+    const szAvoid = await callTool('track_and_safe_zones', {
+      action: 'apply_caption_avoidance',
+      time: 1.0,
+      extra_occupied: [{ x: 0.25, y: 0.72, w: 0.5, h: 0.22 }]
+    })
+    const szPlaceDry = await callTool('track_and_safe_zones', {
+      action: 'place_in_safe_zone',
+      clip_id: szTitleId,
+      time: 1.0,
+      zone_index: 0,
+      dry_run: true
+    })
+    const szPlaceApply = await callTool('track_and_safe_zones', {
+      action: 'place_in_safe_zone',
+      clip_id: szTitleId,
+      time: 1.0,
+      zone_index: 0,
+      dry_run: false
+    })
+    const szTrack = await callTool('track_and_safe_zones', {
+      action: 'track_object',
+      clip_id: lrC1,
+      init_cx: 0.5,
+      init_cy: 0.5,
+      box_w: 0.18,
+      box_h: 0.18,
+      step_sec: 0.4,
+      duration: 1.6,
+      apply_to_clip_id: lrC2,
+      mode: 'follow'
+    })
+    assertCheck(
+      'V200.safe_zones_avoidance_and_ncc_tracking',
+      !szAnalyze.isError &&
+        Number(szAnalyze.parsed?.grid_rows) === 18 &&
+        Number(szAnalyze.parsed?.grid_cols) === 32 &&
+        (szAnalyze.parsed?.top_zones || []).length >= 1 &&
+        !szAvoid.isError &&
+        szAvoid.parsed?.applied === true &&
+        !szPlaceDry.isError &&
+        szPlaceDry.parsed?.applied === false &&
+        !szPlaceApply.isError &&
+        szPlaceApply.parsed?.applied === true &&
+        !szTrack.isError &&
+        Number(szTrack.parsed?.point_count ?? 0) >= 2 &&
+        szTrack.parsed?.bound_clip_id === lrC2,
+      `grid=${szAnalyze.parsed?.grid_rows}x${szAnalyze.parsed?.grid_cols} zones=${(szAnalyze.parsed?.top_zones || []).length} nccPts=${szTrack.parsed?.point_count}`
+    )
+
+    // 7) #82 multicam_edit (create/list/audio-NCC sync/reversible switch_cam/undo/dissolve) + #54 set_ui_state(gallery/multicam/slip/safe_zones)
+    // Synthesize two camera files with 3 asymmetric broadband clap bursts (+200ms offset on Cam2) for unambiguous NCC sync.
+    const v200McWav1 = join(outDir, 'v200_mc_cam1.wav')
+    const v200McWav2 = join(outDir, 'v200_mc_cam2.wav')
+    const v200Cam1Path = join(outDir, 'v200_mc_cam1.mp4')
+    const v200Cam2Path = join(outDir, 'v200_mc_cam2_offset200ms.mp4')
+    {
+      const writeClapWav = (outPath, offsetSec) => {
+        const sr = 48000
+        const dur = 4.6
+        const frames = Math.floor(sr * dur)
+        const dataBytes = frames * 4
+        const buf = Buffer.alloc(44 + dataBytes)
+        buf.write('RIFF', 0)
+        buf.writeUInt32LE(36 + dataBytes, 4)
+        buf.write('WAVE', 8)
+        buf.write('fmt ', 12)
+        buf.writeUInt32LE(16, 16)
+        buf.writeUInt16LE(1, 20)
+        buf.writeUInt16LE(2, 22)
+        buf.writeUInt32LE(sr, 24)
+        buf.writeUInt32LE(sr * 4, 28)
+        buf.writeUInt16LE(4, 32)
+        buf.writeUInt16LE(16, 34)
+        buf.write('data', 36)
+        buf.writeUInt32LE(dataBytes, 40)
+        const claps = [0.45, 1.25, 2.75]
+        let off = 44
+        for (let i = 0; i < frames; i++) {
+          const t = i / sr
+          let s = 0
+          for (const c of claps) {
+            const dt = t - (c + offsetSec)
+            if (dt >= 0 && dt < 0.08) {
+              const env = Math.exp(-dt * 45)
+              const carrier =
+                Math.sin(2 * Math.PI * 520 * dt) +
+                0.7 * Math.sin(2 * Math.PI * 1130 * dt) +
+                0.5 * Math.sin(2 * Math.PI * 2410 * dt)
+              s += 0.38 * env * carrier
+            }
+          }
+          const i16 = Math.round(Math.max(-1, Math.min(1, s)) * 32767)
+          buf.writeInt16LE(i16, off)
+          buf.writeInt16LE(i16, off + 2)
+          off += 4
+        }
+        writeFileSync(outPath, buf)
+      }
+      writeClapWav(v200McWav1, 0.0)
+      writeClapWav(v200McWav2, 0.2)
+      execSync(
+        `ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=30:duration=4.6 -i "${v200McWav1}" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 128k -shortest "${v200Cam1Path}"`,
+        { stdio: 'ignore' }
+      )
+      execSync(
+        `ffmpeg -y -f lavfi -i smptebars=size=640x360:rate=30:duration=4.6 -i "${v200McWav2}" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 128k -shortest "${v200Cam2Path}"`,
+        { stdio: 'ignore' }
+      )
+    }
+    await callTool('new_project', { title: 'V200_Multicam.room', width: 1280, height: 720, fps: 30 })
+    await callTool('import_media', { paths: [v200Cam1Path, v200Cam2Path] })
+    const mcMediaRaw = (await callTool('list_media', {})).parsed
+    const mcMedia = Array.isArray(mcMediaRaw) ? mcMediaRaw : mcMediaRaw?.media || []
+    const mcA1 = mcMedia.find((m) => String(m.name || '').includes('v200_mc_cam1'))
+    const mcA2 = mcMedia.find((m) => String(m.name || '').includes('v200_mc_cam2_offset200ms'))
+
+    const mcCreate = await callTool('multicam_edit', {
+      action: 'create_group',
+      name: 'V200 Dual Cam',
+      asset_ids: [mcA1.id, mcA2.id],
+      sync_method: 'audio',
+      auto_sync: true,
+      place_on_timeline: true,
+      duration: 3.5
+    })
+    const mcGroupId = mcCreate.parsed?.group_id || ''
+    const mcList = await callTool('multicam_edit', { action: 'list_groups' })
+    const mcSync = await callTool('multicam_edit', { action: 'sync_audio', group_id: mcGroupId, sync_method: 'audio' })
+    const mcCam2Offset = Number(mcSync.parsed?.group?.angles?.[1]?.offset_sec ?? NaN)
+    const mcSw1 = await callTool('multicam_edit', {
+      action: 'switch_cam',
+      group_id: mcGroupId,
+      angle_index: 1,
+      time: 1.0,
+      keep_master_audio: true
+    })
+    const mcSwBack = await callTool('multicam_edit', {
+      action: 'switch_cam',
+      group_id: mcGroupId,
+      angle_index: 0,
+      time: 1.8,
+      keep_master_audio: true
+    })
+    await callTool('history', { action: 'undo' })
+    const mcDissolve = await callTool('multicam_edit', { action: 'dissolve_group', group_id: mcGroupId })
+
+    const uiGal = await callTool('set_ui_state', { modal: 'gallery', active_tool: 'slip', show_safe_zones: true })
+    const uiMc = await callTool('set_ui_state', { modal: 'multicam' })
+    await callTool('set_ui_state', { modal: 'none', active_tool: 'select', show_safe_zones: false })
+    assertCheck(
+      'V200.multicam_create_sync_switch_and_modals',
+      !mcCreate.isError &&
+        Boolean(mcGroupId) &&
+        !mcList.isError &&
+        Number(mcList.parsed?.count ?? 0) === 1 &&
+        !mcSync.isError &&
+        Number.isFinite(mcCam2Offset) &&
+        Math.abs(mcCam2Offset - 0.2) < 0.05 &&
+        !mcSw1.isError &&
+        Number(mcSw1.parsed?.new_angle) === 1 &&
+        !mcSwBack.isError &&
+        Number(mcSwBack.parsed?.new_angle) === 0 &&
+        !mcDissolve.isError &&
+        mcDissolve.parsed?.dissolved === true &&
+        !uiGal.isError &&
+        !uiMc.isError,
+      `group=${mcGroupId.slice(0, 8)} offset=${Number.isFinite(mcCam2Offset) ? mcCam2Offset.toFixed(3) : 'NaN'}s sw=0->1->0 dissolved=${mcDissolve.parsed?.dissolved}`
+    )
+
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
@@ -3853,20 +4349,20 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       `host=${badHost.status} origin=${badOrigin.status} get=${badMethod.status} path=${badPath.status} large=${tooLargeStatus} ssrf=${ssrfLoopbackHttps.isError}/${ssrfLoopbackHttp.isError}`
     )
 
-    // 13. Mandatory Hard Gate: 100% of all 77 advertised MCP tools MUST be called & verified
+    // 13. Mandatory Hard Gate: 100% of all 82 advertised MCP tools MUST be called & verified
     const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
     const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))
-    const all77Covered =
-      listedToolNames.length === 77 &&
-      calledTools.size === 77 &&
+    const all82Covered =
+      listedToolNames.length === 82 &&
+      calledTools.size === 82 &&
       missingCalledTools.length === 0 &&
       extraCalledTools.length === 0
     assertCheck(
-      'MCP.100pct_all_77_tools_called_and_passed',
-      all77Covered,
+      'MCP.100pct_all_82_tools_called_and_passed',
+      all82Covered,
       `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'}`
     )
-    if (!all77Covered) {
+    if (!all82Covered) {
       throw new Error(
         `100% MCP tool coverage gate failed: called=${calledTools.size}/${listedToolNames.length}, missing=[${missingCalledTools.join(', ')}]`
       )

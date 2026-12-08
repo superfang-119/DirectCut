@@ -279,6 +279,13 @@ struct Utf8ByteSpan {
     dst[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(out_a * 255.0)), 0, 255));
 }
 
+struct CaptionRenderExtra {
+    bool pill_bg = false;
+    RGBA pill_color = {0.0, 0.0, 0.0, 0.72};
+    double pill_radius = 16.0;
+    double hl_scale = 1.0;
+};
+
 #ifdef _WIN32
 
 struct GdiplusRuntime {
@@ -499,7 +506,8 @@ std::vector<uint8_t> rasterize_text_gdiplus(
     uint32_t out_w,
     uint32_t out_h,
     int highlight_word_idx = -1,
-    const RGBA* highlight_color = nullptr
+    const RGBA* highlight_color = nullptr,
+    const CaptionRenderExtra* extra = nullptr
 ) {
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
@@ -643,10 +651,24 @@ std::vector<uint8_t> rasterize_text_gdiplus(
                 Gdiplus::Matrix lm;
                 lm.Translate(dx, dy);
                 tpath.Transform(&lm);
-                path.AddPath(&tpath, FALSE);
                 if (global_tok_idx == highlight_word_idx) {
+                    if (extra && extra->hl_scale > 1.005) {
+                        Gdiplus::RectF hrc{};
+                        if (tpath.GetBounds(&hrc) == Gdiplus::Ok && hrc.Width > 0.5f && hrc.Height > 0.5f) {
+                            const float hcx = hrc.X + hrc.Width * 0.5f;
+                            const float hcy = hrc.Y + hrc.Height * 0.5f;
+                            const float hs = static_cast<float>(std::clamp(extra->hl_scale, 0.85, 1.35));
+                            Gdiplus::Matrix hm;
+                            hm.Translate(hcx, hcy);
+                            hm.Scale(hs, hs);
+                            hm.Translate(-hcx, -hcy);
+                            tpath.Transform(&hm);
+                        }
+                    }
+                    path.AddPath(&tpath, FALSE);
                     hl_path.AddPath(&tpath, FALSE);
                 } else {
+                    path.AddPath(&tpath, FALSE);
                     norm_path.AddPath(&tpath, FALSE);
                 }
                 prefix = prefix_and_tok;
@@ -710,6 +732,40 @@ std::vector<uint8_t> rasterize_text_gdiplus(
                 norm_path.Transform(&tm);
                 hl_path.Transform(&tm);
             }
+        }
+    }
+
+    // 0. Optional rounded pill background behind shadow/outline/glyphs (Wave 2 viral caption templates)
+    if (extra && extra->pill_bg && extra->pill_color.a > 0.01) {
+        Gdiplus::RectF pb{};
+        if (path.GetBounds(&pb) == Gdiplus::Ok && pb.Width > 0.5f && pb.Height > 0.5f) {
+            const float pad_x = std::max(8.0f, em_size * 0.42f) + outline_half;
+            const float pad_y = std::max(4.0f, em_size * 0.24f) + outline_half;
+            const float rx0 = std::max(2.0f, pb.X - pad_x);
+            const float ry0 = std::max(2.0f, pb.Y - pad_y);
+            const float rx1 = std::min(static_cast<float>(out_w) - 2.0f, pb.X + pb.Width + pad_x);
+            const float ry1 = std::min(static_cast<float>(out_h) - 2.0f, pb.Y + pb.Height + pad_y);
+            const float rw = std::max(4.0f, rx1 - rx0);
+            const float rh = std::max(4.0f, ry1 - ry0);
+            const float rad = std::clamp(static_cast<float>(extra->pill_radius * final_scale), 0.0f, std::min(rw, rh) * 0.49f);
+            Gdiplus::GraphicsPath pill;
+            if (rad > 0.5f) {
+                const float d = rad * 2.0f;
+                pill.AddArc(rx0, ry0, d, d, 180.0f, 90.0f);
+                pill.AddArc(rx1 - d, ry0, d, d, 270.0f, 90.0f);
+                pill.AddArc(rx1 - d, ry1 - d, d, d, 0.0f, 90.0f);
+                pill.AddArc(rx0, ry1 - d, d, d, 90.0f, 90.0f);
+                pill.CloseFigure();
+            } else {
+                pill.AddRectangle(Gdiplus::RectF(rx0, ry0, rw, rh));
+            }
+            Gdiplus::SolidBrush pill_brush(Gdiplus::Color(
+                to_u8(extra->pill_color.a),
+                to_u8(extra->pill_color.r),
+                to_u8(extra->pill_color.g),
+                to_u8(extra->pill_color.b)
+            ));
+            g.FillPath(&pill_brush, &pill);
         }
     }
 
@@ -809,8 +865,10 @@ std::vector<uint8_t> rasterize_text_gdiplus(
     uint32_t out_w,
     uint32_t out_h,
     int highlight_word_idx = -1,
-    const RGBA* highlight_color = nullptr
+    const RGBA* highlight_color = nullptr,
+    const CaptionRenderExtra* extra = nullptr
 ) {
+    (void)extra;
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
 
@@ -1162,8 +1220,10 @@ std::vector<uint8_t> rasterize_text_gdiplus(
     uint32_t out_w,
     uint32_t out_h,
     int highlight_word_idx = -1,
-    const RGBA* highlight_color = nullptr
+    const RGBA* highlight_color = nullptr,
+    const CaptionRenderExtra* extra = nullptr
 ) {
+    (void)extra;
     std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
     if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
 
@@ -1937,38 +1997,353 @@ std::string resolve_caption_text_at(const Project& project, double time_sec) {
     return resolve_caption_cue_at(project, time_sec).text;
 }
 
+const std::vector<CaptionPresetSpec>& list_caption_presets() {
+    static const std::vector<CaptionPresetSpec> kSpecs = {
+        {"default",         "Default",         "Microsoft YaHei UI", true,  {1.00, 1.00, 1.00, 1.0}, {1.00, 0.86, 0.18, 1.0}, true,  5.0, {0.00, 0.00, 0.00, 1.0}, false, {0.00, 0.00, 0.00, 0.72}, 14.0, "none"},
+        {"netflix",         "Netflix",         "Microsoft YaHei UI", false, {0.98, 0.98, 0.98, 1.0}, {0.98, 0.98, 0.98, 1.0}, true,  2.5, {0.05, 0.05, 0.05, 0.9}, false, {0.00, 0.00, 0.00, 0.65}, 8.0,  "fade_up"},
+        {"black_bar",       "Black Bar",       "Microsoft YaHei UI", true,  {1.00, 1.00, 1.00, 1.0}, {1.00, 0.88, 0.25, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 1.0}, true,  {0.04, 0.04, 0.05, 0.84}, 10.0, "none"},
+        {"bili",            "Bili Pop",        "Microsoft YaHei UI", true,  {1.00, 1.00, 1.00, 1.0}, {0.00, 0.68, 0.93, 1.0}, true,  5.5, {0.08, 0.14, 0.26, 1.0}, true,  {0.05, 0.08, 0.16, 0.62}, 18.0, "word_pop"},
+        {"tiktok_pop",      "TikTok Pop",      "Microsoft YaHei UI", true,  {1.00, 1.00, 1.00, 1.0}, {0.82, 1.00, 0.15, 1.0}, true,  8.0, {0.00, 0.00, 0.00, 1.0}, false, {0.00, 0.00, 0.00, 0.72}, 16.0, "word_pop"},
+        {"story_clean",     "Story Clean",     "Microsoft YaHei UI", true,  {0.10, 0.11, 0.14, 1.0}, {0.92, 0.28, 0.36, 1.0}, false, 0.0, {1.00, 1.00, 1.00, 1.0}, true,  {0.98, 0.98, 0.99, 0.92}, 18.0, "pop"},
+        {"bold_outline",    "Bold Outline",    "Microsoft YaHei UI", true,  {1.00, 0.92, 0.20, 1.0}, {1.00, 0.32, 0.22, 1.0}, true,  9.0, {0.00, 0.00, 0.00, 1.0}, false, {0.00, 0.00, 0.00, 0.72}, 12.0, "word_pop"},
+        {"bubble_pill",     "Bubble Pill",     "Microsoft YaHei UI", true,  {0.98, 0.98, 1.00, 1.0}, {1.00, 0.84, 0.22, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 1.0}, true,  {0.10, 0.16, 0.34, 0.88}, 28.0, "pop"},
+        {"neon_glow",       "Neon Glow",       "Microsoft YaHei UI", true,  {1.00, 1.00, 1.00, 1.0}, {0.00, 0.96, 1.00, 1.0}, true,  6.5, {0.88, 0.12, 0.72, 0.95}, false, {0.06, 0.02, 0.12, 0.70}, 16.0, "karaoke_pulse"},
+        {"cinema_gold",     "Cinema Gold",     "Georgia",            false, {0.96, 0.84, 0.56, 1.0}, {1.00, 0.94, 0.74, 1.0}, true,  3.0, {0.14, 0.09, 0.04, 0.9}, false, {0.08, 0.06, 0.04, 0.65}, 8.0,  "fade_up"},
+        {"vlog_cream",      "Vlog Cream",      "Microsoft YaHei UI", true,  {0.25, 0.18, 0.14, 1.0}, {0.86, 0.42, 0.18, 1.0}, false, 0.0, {0.25, 0.18, 0.14, 1.0}, true,  {0.98, 0.94, 0.86, 0.92}, 20.0, "fade_up"},
+        {"podcast_box",     "Podcast Box",     "Microsoft YaHei UI", true,  {0.96, 0.96, 0.99, 1.0}, {0.32, 0.92, 0.84, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 1.0}, true,  {0.16, 0.10, 0.28, 0.90}, 16.0, "karaoke_pulse"},
+        {"news_ticker",     "News Ticker",     "Microsoft YaHei UI", true,  {1.00, 1.00, 1.00, 1.0}, {1.00, 0.90, 0.25, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 1.0}, true,  {0.78, 0.08, 0.12, 0.94}, 4.0,  "none"},
+        {"minimal_gray",    "Minimal Gray",    "Microsoft YaHei UI", false, {0.92, 0.94, 0.96, 1.0}, {1.00, 1.00, 1.00, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 1.0}, true,  {0.14, 0.16, 0.19, 0.72}, 12.0, "fade_up"},
+        {"retro_arcade",    "Retro Arcade",    "Consolas",           true,  {0.25, 1.00, 0.45, 1.0}, {1.00, 0.88, 0.15, 1.0}, true,  6.0, {0.04, 0.06, 0.04, 1.0}, true,  {0.05, 0.05, 0.08, 0.86}, 6.0,  "word_pop"},
+        {"pastel_soft",     "Pastel Soft",     "Microsoft YaHei UI", true,  {0.34, 0.16, 0.30, 1.0}, {0.88, 0.26, 0.54, 1.0}, false, 0.0, {1.00, 1.00, 1.00, 1.0}, true,  {0.99, 0.88, 0.92, 0.92}, 22.0, "pop"},
+        {"cyber_cyan",      "Cyber Cyan",      "Microsoft YaHei UI", true,  {0.18, 0.96, 1.00, 1.0}, {1.00, 0.24, 0.68, 1.0}, true,  4.0, {0.02, 0.14, 0.22, 1.0}, true,  {0.03, 0.06, 0.12, 0.86}, 10.0, "karaoke_pulse"},
+        {"editorial_serif", "Editorial Serif", "Georgia",            false, {0.98, 0.96, 0.90, 1.0}, {0.96, 0.78, 0.36, 1.0}, true,  3.0, {0.06, 0.06, 0.06, 0.9}, false, {0.08, 0.08, 0.08, 0.65}, 8.0,  "fade_up"}
+    };
+    return kSpecs;
+}
+
+CaptionPresetSpec resolve_caption_preset(const std::string& preset_name) {
+    const auto& all = list_caption_presets();
+    for (const auto& s : all) {
+        if (s.id == preset_name) return s;
+    }
+    return all.front();
+}
+
+std::string semantic_wrap_subtitle_text(const std::string& text, size_t max_units_per_line) {
+    if (text.empty() || text.find('\n') != std::string::npos) return text;
+    const size_t limit = std::max<size_t>(8, max_units_per_line);
+
+    struct Seg {
+        std::string utf8;
+        size_t units = 0;
+        bool break_after_preferred = false;
+        bool break_before_preferred = false;
+        bool is_space = false;
+    };
+    auto is_break_punct_cp = [](uint32_t cp) -> bool {
+        switch (cp) {
+            case ',': case '.': case '!': case '?': case ';': case ':':
+            case 0xFF0Cu: case 0x3002u: case 0xFF01u: case 0xFF1Fu:
+            case 0x3001u: case 0xFF1Bu: case 0xFF1Au:
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    std::vector<Seg> segs;
+    size_t total_units = 0;
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        const unsigned char b = static_cast<unsigned char>(text[i]);
+        if (b == ' ' || b == '\t') {
+            segs.push_back({" ", 1, true, false, true});
+            ++total_units;
+            ++i;
+            continue;
+        }
+        if (b >= 0x80u) {
+            size_t len = ((b & 0xF8u) == 0xF0u) ? 4 : (((b & 0xF0u) == 0xE0u) ? 3 : 2);
+            if (i + len > n) len = n - i;
+            const std::string ch = text.substr(i, len);
+            const auto cps = decode_utf8_codepoints_safe(ch);
+            const uint32_t cp = cps.empty() ? 0u : cps[0];
+            if (!segs.empty() && !segs.back().is_space && is_utf8_no_line_start_punct_cp(cp)) {
+                segs.back().utf8 += ch;
+                segs.back().units += 2;
+                if (is_break_punct_cp(cp)) segs.back().break_after_preferred = true;
+            } else {
+                const bool brk_after = is_break_punct_cp(cp);
+                segs.push_back({ch, 2, brk_after, false, false});
+            }
+            total_units += 2;
+            i += len;
+        } else {
+            const size_t st = i;
+            while (i < n && static_cast<unsigned char>(text[i]) < 0x80u && text[i] != ' ' && text[i] != '\t') ++i;
+            std::string word = text.substr(st, i - st);
+            std::string low = word;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const bool brk_before = (low == "and" || low == "but" || low == "or" || low == "so" ||
+                                     low == "because" || low == "when" || low == "that" || low == "which");
+            const bool brk_after = (!word.empty() && is_break_punct_cp(static_cast<unsigned char>(word.back())));
+            segs.push_back({word, word.size(), brk_after, brk_before, false});
+            total_units += word.size();
+        }
+    }
+
+    if (total_units <= limit || segs.size() < 2) return text;
+
+    static const std::set<std::string> kZhConj = {
+        "\xE4\xBD\x86\xE6\x98\xAF", // 但是
+        "\xE8\x80\x8C\xE4\xB8\x94", // 而且
+        "\xE5\x9B\xA0\xE4\xB8\xBA", // 因为
+        "\xE6\x89\x80\xE4\xBB\xA5", // 所以
+        "\xE7\x84\xB6\xE5\x90\x8E", // 然后
+        "\xE4\xB8\x8D\xE8\xBF\x87", // 不过
+        "\xE5\xA6\x82\xE6\x9E\x9C", // 如果
+        "\xE4\xBB\xA5\xE5\x8F\x8A"  // 以及
+    };
+    for (size_t k = 0; k + 1 < segs.size(); ++k) {
+        if (kZhConj.count(segs[k].utf8 + segs[k + 1].utf8)) {
+            segs[k].break_before_preferred = true;
+        }
+    }
+
+    const size_t target_lines = std::min<size_t>(3, (total_units + limit - 1) / limit);
+    const double ideal_line_u = static_cast<double>(total_units) / static_cast<double>(target_lines);
+
+    std::string out;
+    size_t line_u = 0;
+    size_t lines_emitted = 0;
+    for (size_t k = 0; k < segs.size(); ++k) {
+        if (lines_emitted + 1 < target_lines && line_u > 0) {
+            const bool over_limit = (line_u + segs[k].units > limit);
+            const bool near_ideal = (static_cast<double>(line_u) >= ideal_line_u * 0.72);
+            const bool semantic_cut = (k > 0 && segs[k - 1].break_after_preferred) || segs[k].break_before_preferred;
+            if (over_limit || (near_ideal && semantic_cut)) {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                out.push_back('\n');
+                line_u = 0;
+                ++lines_emitted;
+                if (segs[k].is_space) continue;
+            }
+        }
+        if (line_u == 0 && segs[k].is_space) continue;
+        out += segs[k].utf8;
+        line_u += segs[k].units;
+    }
+    return out;
+}
+
+namespace {
+std::vector<SubtitleCue> collect_project_export_cues(const Project& project, bool apply_fixes);
+
+std::pair<double, double> anchor_to_xy(const std::optional<std::string>& anchor, double fallback_y) {
+    const double fy = std::clamp(fallback_y, 0.10, 0.95);
+    if (!anchor.has_value() || anchor->empty() || *anchor == "bottom_center") return {0.50, fy};
+    const std::string& a = *anchor;
+    if (a == "top_left")      return {0.22, 0.14};
+    if (a == "top_center")    return {0.50, 0.14};
+    if (a == "top_right")     return {0.78, 0.14};
+    if (a == "middle_left")   return {0.22, 0.50};
+    if (a == "center")        return {0.50, 0.50};
+    if (a == "middle_right")  return {0.78, 0.50};
+    if (a == "bottom_left")   return {0.22, fy};
+    if (a == "bottom_right")  return {0.78, fy};
+    return {0.50, fy};
+}
+} // namespace
+
+std::string compute_captions_source_fingerprint(const Project& project) {
+    // Byte-for-byte unified ruling (#260):
+    // 1. Primary lines: sorted non-empty overrides (`time.toFixed(3):trimmed`), else sorted ASR cues (`start.toFixed(3):trimmed`), joined by `\n`.
+    // 2. If non-empty captionFixes exist (sorted by key `k=v` joined by `;`), append `|fx:` + fixesStr.
+    // 3. Standard unsigned 32-bit UTF-16 djb2: h = 5381; h = ((h << 5) + h) + codeUnit -> `cap_<8hex>`.
+    auto trim_ws = [](const std::string& s) -> std::string {
+        const auto a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return "";
+        const auto b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
+
+    std::vector<std::pair<double, std::string>> entries;
+    if (project.captions.has_value() && !project.captions->overrides.empty()) {
+        entries.reserve(project.captions->overrides.size());
+        for (const auto& ov : project.captions->overrides) {
+            entries.emplace_back(ov.time, trim_ws(ov.text));
+        }
+    } else {
+        const auto cues = collect_project_export_cues(project, false);
+        entries.reserve(cues.size());
+        for (const auto& c : cues) {
+            entries.emplace_back(c.start, trim_ws(c.text));
+        }
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+
+    std::ostringstream payload_ss;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) payload_ss << '\n';
+        payload_ss << std::fixed << std::setprecision(3) << entries[i].first << ':' << entries[i].second;
+    }
+    if (project.caption_fixes.has_value() && !project.caption_fixes->empty()) {
+        std::ostringstream fx_ss;
+        bool first_fx = true;
+        for (const auto& [fk, fv] : *project.caption_fixes) {
+            if (fk.empty()) continue;
+            if (!first_fx) fx_ss << ';';
+            first_fx = false;
+            fx_ss << fk << '=' << fv;
+        }
+        const std::string fx_str = fx_ss.str();
+        if (!fx_str.empty()) {
+            payload_ss << "|fx:" << fx_str;
+        }
+    }
+    const std::string payload = payload_ss.str();
+
+    // Decode UTF-8 to UTF-16 code units to match JS string.charCodeAt(i) identically for ASCII, CJK, and emoji.
+    uint32_t h = 5381u;
+    auto step = [&](uint16_t unit) {
+        h = ((h << 5) + h) + static_cast<uint32_t>(unit);
+    };
+    size_t i = 0;
+    while (i < payload.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(payload[i]);
+        uint32_t cp = 0;
+        if (b0 < 0x80) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < payload.size()) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(payload[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < payload.size()) {
+            cp = ((b0 & 0x0Fu) << 12) |
+                 ((static_cast<unsigned char>(payload[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(payload[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < payload.size()) {
+            cp = ((b0 & 0x07u) << 18) |
+                 ((static_cast<unsigned char>(payload[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(payload[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(payload[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            cp = b0;
+            i += 1;
+        }
+        if (cp <= 0xFFFFu) {
+            step(static_cast<uint16_t>(cp));
+        } else {
+            const uint32_t v = cp - 0x10000u;
+            step(static_cast<uint16_t>(0xD800u + (v >> 10)));
+            step(static_cast<uint16_t>(0xDC00u + (v & 0x3FFu)));
+        }
+    }
+
+    std::ostringstream oss;
+    oss << "cap_" << std::hex << std::setfill('0') << std::setw(8) << h;
+    return oss.str();
+}
+
+bool is_bilingual_translation_stale(const Project& project) {
+    if (!project.captions.has_value()) return false;
+    const auto& st = project.captions->style;
+    if (!st.bilingual_enabled.value_or(false)) return false;
+    if (!st.translation_fingerprint.has_value() || st.translation_fingerprint->empty()) return true;
+    return *st.translation_fingerprint != compute_captions_source_fingerprint(project);
+}
+
 std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const ResolvedCaptionCue& cue,
     const CaptionStyle& style,
     uint32_t out_width,
-    uint32_t out_height
+    uint32_t out_height,
+    double time_sec
 ) {
     if (cue.text.empty() || out_width == 0 || out_height == 0) {
         return std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(out_width) * out_height * 4, 0);
     }
 
-    TextStyle ts;
-    ts.text = cue.text;
-    ts.font_name = "Microsoft YaHei UI";
-    ts.bold = true;
-    ts.size = std::clamp(style.size, 20.0, 220.0);
-    ts.color = style.text_color.value_or(RGBA::white());
-    ts.x = 0.5;
-    ts.y = std::clamp(style.y, 0.1, 0.95);
+    const auto preset = resolve_caption_preset(style.preset.value_or("default"));
+    const bool has_custom_preset = style.preset.has_value() && !style.preset->empty() && *style.preset != "default";
 
-    const double out_w_px = !style.outline
+    std::string display_text = cue.text;
+    const size_t wrap_limit = (out_width < out_height) ? 18u : 28u;
+    display_text = semantic_wrap_subtitle_text(display_text, wrap_limit);
+
+    if (style.bilingual_enabled.value_or(false) && style.bilingual_lines.has_value() && !style.bilingual_lines->empty()) {
+        std::string second;
+        if (auto it = style.bilingual_lines->find(cue.text); it != style.bilingual_lines->end()) {
+            second = it->second;
+        } else {
+            std::ostringstream tk;
+            tk << std::fixed << std::setprecision(2) << cue.start;
+            if (auto it2 = style.bilingual_lines->find(tk.str()); it2 != style.bilingual_lines->end()) {
+                second = it2->second;
+            }
+        }
+        if (!second.empty()) {
+            display_text += "\n" + semantic_wrap_subtitle_text(second, wrap_limit + 6);
+        }
+    }
+
+    const auto [ax, ay] = anchor_to_xy(style.anchor, style.y);
+
+    TextStyle ts;
+    ts.text = display_text;
+    ts.font_name = preset.font_name;
+    ts.bold = preset.bold;
+    ts.size = std::clamp(style.size, 20.0, 220.0);
+    ts.color = style.text_color.value_or(preset.text_color);
+    ts.x = ax;
+    ts.y = ay;
+
+    // Always honor explicit user `style.outline` (even on presets whose default outline is off);
+    // only fall back to preset outline width when user did not explicitly specify `outline_width`.
+    const bool eff_outline = style.outline;
+    const double default_ow = (has_custom_preset && preset.outline && preset.outline_width > 0.05)
+        ? preset.outline_width
+        : std::max(3.0, ts.size * 0.08);
+    const double out_w_px = !eff_outline
         ? 0.0
-        : std::clamp(style.outline_width.value_or(std::max(3.0, ts.size * 0.08)), 0.0, 40.0);
+        : std::clamp(style.outline_width.value_or(default_ow), 0.0, 40.0);
     if (out_w_px > 0.05) {
-        ts.outline = TextOutline{true, style.outline_color.value_or(RGBA::black()), out_w_px};
+        ts.outline = TextOutline{true, style.outline_color.value_or(preset.outline_color), out_w_px};
     } else {
         ts.outline.reset();
     }
     ts.shadow = TextShadow{true, RGBA::black(), 0.72, 10.0, 4.0};
 
-    const RGBA hl_color = style.highlight_color.value_or(RGBA{1.0, 0.86, 0.18, 1.0});
+    CaptionRenderExtra extra;
+    extra.pill_bg = style.pill_bg.value_or(preset.pill_bg);
+    extra.pill_color = style.pill_color.value_or(preset.pill_color);
+    extra.pill_radius = style.pill_radius.value_or(preset.pill_radius);
+
+    const RGBA hl_color = style.highlight_color.value_or(preset.highlight_color);
     const int hl_idx = (style.highlight && cue.active_word_index >= 0) ? cue.active_word_index : -1;
-    if (hl_idx < 0) {
+
+    const std::string eff_motion = style.motion.value_or(preset.default_motion);
+    if (hl_idx >= 0 && time_sec >= 0.0 && static_cast<size_t>(hl_idx) < cue.words.size()) {
+        const auto& w = cue.words[static_cast<size_t>(hl_idx)];
+        const double w_dur = std::max(0.06, w.end - w.start);
+        const double w_el = std::clamp(time_sec - w.start, 0.0, w_dur);
+        if (eff_motion == "word_pop") {
+            const double u = std::clamp(w_el / 0.14, 0.0, 1.0);
+            const double raw_s = 1.0 + 0.18 * std::sin(u * kPi) * (1.0 - 0.35 * u);
+            extra.hl_scale = std::round(raw_s * 50.0) / 50.0;
+        } else if (eff_motion == "karaoke_pulse") {
+            const double frac = std::clamp(w_el / w_dur, 0.0, 1.0);
+            const double raw_s = 1.0 + 0.12 * std::sin(frac * kPi);
+            extra.hl_scale = std::round(raw_s * 50.0) / 50.0;
+        }
+    }
+
+    if (hl_idx < 0 && !extra.pill_bg) {
         return render_text_layer_rgba_shared(ts, out_width, out_height);
     }
 
@@ -1978,12 +2353,19 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
             << static_cast<int>(std::lround(hl_color.r * 255)) << ","
             << static_cast<int>(std::lround(hl_color.g * 255)) << ","
             << static_cast<int>(std::lround(hl_color.b * 255)) << ","
-            << static_cast<int>(std::lround(hl_color.a * 255));
+            << static_cast<int>(std::lround(hl_color.a * 255))
+            << "|P:" << (extra.pill_bg ? 1 : 0) << ","
+            << static_cast<int>(std::lround(extra.pill_color.r * 255)) << ","
+            << static_cast<int>(std::lround(extra.pill_color.g * 255)) << ","
+            << static_cast<int>(std::lround(extra.pill_color.b * 255)) << ","
+            << static_cast<int>(std::lround(extra.pill_color.a * 255)) << ","
+            << static_cast<int>(std::lround(extra.pill_radius))
+            << "|HS:" << static_cast<int>(std::lround(extra.hl_scale * 100.0));
     const std::string key = key_oss.str();
     if (auto cached = text_cache().find(key)) return cached;
 
     auto rendered = std::make_shared<std::vector<uint8_t>>(
-        rasterize_text_gdiplus(ts, out_width, out_height, hl_idx, &hl_color)
+        rasterize_text_gdiplus(ts, out_width, out_height, hl_idx, &hl_color, &extra)
     );
     text_cache().put(key, rendered);
     return rendered;

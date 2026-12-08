@@ -25,6 +25,8 @@ import { TimelineCanvas } from './components/TimelineCanvas'
 import { RowScaleBar, ZoomScrollBar } from './components/TimelineScrollBars'
 import { paintPerTrackLedMeters, TimelineToolbar, TrackHeaders } from './components/TimelineToolbarAndHeaders'
 import { TopTitleBar, type ResolvedTheme, type ThemeMode } from './components/TopTitleBar'
+import type { GalleryTab } from './components/VisualGalleryModal'
+import type { ActiveCanvasCaption, SafeZoneRect, SlipPreviewState } from './components/ViewerOverlay'
 import { videoScopeBus } from './components/VideoScopesPanel'
 import { useContextMenus } from './hooks/useContextMenus'
 import { useEditorShortcuts } from './hooks/useEditorShortcuts'
@@ -71,6 +73,14 @@ import {
   type ShortcutActionId
 } from './utils/shortcuts'
 import { mapProviderToMagicEngine, resolveShortcutActionId } from '../../shared/mcpBridgeHelpers'
+import {
+  CAPTION_STYLE_PRESETS,
+  FX_PRESET_MAP,
+  NAMED_LAYOUT_PRESETS,
+  type NamedLayoutId,
+  type Wave2FxKind,
+  type Wave2TransitionKind
+} from '../../shared/wave2Catalog'
 import { readBrandStorage, writeBrandStorage } from '../../shared/brand'
 import { useAutoMilestones } from './hooks/useAutoMilestones'
 import { useIdlePrefetch } from './hooks/useIdlePrefetch'
@@ -85,6 +95,8 @@ const loadSettingsModal = () => import('./components/SettingsModal')
 const loadShortcutsModal = () => import('./components/ShortcutsModal')
 const loadTranscriptEditorPanel = () => import('./components/TranscriptEditorPanel')
 const loadVersionHistoryModal = () => import('./components/VersionHistoryModal')
+const loadVisualGalleryModal = () => import('./components/VisualGalleryModal')
+const loadMulticamModal = () => import('./components/MulticamModal')
 
 const IDLE_PREFETCH_TASKS = [
   loadMagicBar,
@@ -92,6 +104,8 @@ const IDLE_PREFETCH_TASKS = [
   loadSettingsModal,
   loadTranscriptEditorPanel,
   loadVersionHistoryModal,
+  loadVisualGalleryModal,
+  loadMulticamModal,
   loadMcpAgentsModal,
   loadHealthCheckModal,
   loadShortcutsModal,
@@ -111,6 +125,10 @@ const TranscriptEditorPanel = React.lazy(() =>
 const VersionHistoryModal = React.lazy(() =>
   loadVersionHistoryModal().then((m) => ({ default: m.VersionHistoryModal }))
 )
+const VisualGalleryModal = React.lazy(() =>
+  loadVisualGalleryModal().then((m) => ({ default: m.VisualGalleryModal }))
+)
+const MulticamModal = React.lazy(() => loadMulticamModal().then((m) => ({ default: m.MulticamModal })))
 
 type ShuttleRate = -4 | -2 | -1 | 0 | 1 | 2 | 4
 
@@ -208,7 +226,7 @@ export function App(): React.ReactElement {
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null)
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set())
-  const [tool, setTool] = useState<'select' | 'blade'>('select')
+  const [tool, setTool] = useState<'select' | 'blade' | 'slip'>('select')
   const [stripMode, setStripMode] = useState(true)
   const [snapOn, setSnapOn] = useState(true)
   const [stickyOn, setStickyOn] = useState(true)
@@ -237,6 +255,13 @@ export function App(): React.ReactElement {
   const [showCases, setShowCases] = useState(false)
   const [showTranscriptPanel, setShowTranscriptPanel] = useState(false)
   const [showVersionsModal, setShowVersionsModal] = useState(false)
+  const [showGalleryModal, setShowGalleryModal] = useState(false)
+  const [galleryInitialTab, setGalleryInitialTab] = useState<GalleryTab>('fx')
+  const [showMulticamModal, setShowMulticamModal] = useState(false)
+  const [showSafeZones, setShowSafeZones] = useState(false)
+  const [safeZones, setSafeZones] = useState<SafeZoneRect[]>([])
+  const [slipPreview, setSlipPreview] = useState<SlipPreviewState | null>(null)
+  const [uiPlayhead, setUiPlayhead] = useState(0)
   const [milestoneRev, setMilestoneRev] = useState(0)
 
   const [timeStyle, setTimeStyle] = useState<TimeDisplayStyle>('timecode')
@@ -894,9 +919,16 @@ export function App(): React.ReactElement {
         pendingMcpUiRef.current.set('selected_clip_id', sid)
         selectSingleClip(sid)
       }
-      if (patch.tool === 'select' || patch.tool === 'blade') {
-        pendingMcpUiRef.current.set('tool', patch.tool)
-        setTool(patch.tool)
+      const rawTool = patch.active_tool ?? patch.tool
+      if (rawTool === 'select' || rawTool === 'blade' || rawTool === 'razor' || rawTool === 'slip') {
+        const mappedTool: 'select' | 'blade' | 'slip' = rawTool === 'razor' ? 'blade' : rawTool
+        pendingMcpUiRef.current.set('tool', mappedTool)
+        pendingMcpUiRef.current.set('active_tool', mappedTool === 'blade' ? 'razor' : mappedTool)
+        setTool(mappedTool)
+      }
+      if (typeof patch.show_safe_zones === 'boolean') {
+        pendingMcpUiRef.current.set('show_safe_zones', patch.show_safe_zones)
+        setShowSafeZones(patch.show_safe_zones)
       }
       if (
         patch.theme === 'dark' ||
@@ -1002,7 +1034,9 @@ export function App(): React.ReactElement {
         patch.modal === 'models' ||
         patch.modal === 'cases' ||
         patch.modal === 'versions' ||
-        patch.modal === 'transcript'
+        patch.modal === 'transcript' ||
+        patch.modal === 'gallery' ||
+        patch.modal === 'multicam'
       ) {
         pendingMcpUiRef.current.set('modal', patch.modal)
         setShowExport(patch.modal === 'export')
@@ -1022,6 +1056,8 @@ export function App(): React.ReactElement {
         setShowCases(patch.modal === 'cases')
         setShowVersionsModal(patch.modal === 'versions')
         setShowTranscriptPanel(patch.modal === 'transcript')
+        setShowGalleryModal(patch.modal === 'gallery')
+        setShowMulticamModal(patch.modal === 'multicam')
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
         showToast(patch.toast, 3600)
@@ -1117,11 +1153,17 @@ export function App(): React.ReactElement {
                     ? 'versions'
                     : showTranscriptPanel
                       ? 'transcript'
-                      : 'none'
+                      : showGalleryModal
+                        ? 'gallery'
+                        : showMulticamModal
+                          ? 'multicam'
+                          : 'none'
     const currentUi: Record<string, unknown> = {
       theme,
       language,
       tool,
+      active_tool: tool === 'blade' ? 'razor' : tool,
+      show_safe_zones: showSafeZones,
       strip_mode: stripMode,
       snap: snapOn,
       sticky: stickyOn,
@@ -1174,6 +1216,9 @@ export function App(): React.ReactElement {
     showCases,
     showVersionsModal,
     showTranscriptPanel,
+    showGalleryModal,
+    showMulticamModal,
+    showSafeZones,
     scopeMode,
     selectedClipId,
     activeFolderId,
@@ -2668,6 +2713,363 @@ export function App(): React.ReactElement {
     return () => window.removeEventListener('keydown', onKey)
   }, [pendingDeleteMedia])
 
+  const captionsVisibleOnCanvas = Boolean(project.captions && !project.captions.hidden && (project.captions.overrides?.length ?? 0) > 0)
+  const needsReactivePlayhead = showGalleryModal || showMulticamModal || captionsVisibleOnCanvas
+
+  useEffect(() => {
+    if (!needsReactivePlayhead) return
+    let last = playheadRef.current
+    setUiPlayhead(last)
+    const timer = window.setInterval(() => {
+      const cur = playheadRef.current
+      if (Math.abs(cur - last) > 0.015) {
+        last = cur
+        setUiPlayhead(cur)
+      }
+    }, 120)
+    return () => window.clearInterval(timer)
+  }, [needsReactivePlayhead])
+
+  const activeCanvasCaption: ActiveCanvasCaption | null = useMemo(() => {
+    const cap = project.captions
+    if (!cap || cap.hidden || !cap.overrides || cap.overrides.length === 0) return null
+    const sorted = [...cap.overrides].sort((a, b) => a.time - b.time)
+    for (let i = 0; i < sorted.length; i++) {
+      const ov = sorted[i]
+      const next = sorted[i + 1]
+      const end = ov.time + Math.min(3.0, next ? Math.max(0.25, next.time - ov.time - 0.05) : 2.4)
+      if (uiPlayhead >= ov.time - 0.05 && uiPlayhead <= end + 0.05) {
+        return { time: ov.time, text: ov.text, preset: cap.style.preset, y: cap.style.y }
+      }
+    }
+    return null
+  }, [project.captions, uiPlayhead])
+
+  const handleQuickUpdateCaptionText = useCallback(
+    (timeSec: number, nextText: string, commit = false): void => {
+      liveProject((prev) => {
+        if (!prev.captions) return prev
+        const nextOverrides = (prev.captions.overrides ?? []).map((ov) =>
+          Math.abs(ov.time - timeSec) < 0.05 ? { ...ov, text: nextText } : ov
+        )
+        return {
+          ...prev,
+          captions: { ...prev.captions, overrides: nextOverrides }
+        }
+      })
+      if (commit) handleCommitInspectorEdit()
+    },
+    [handleCommitInspectorEdit, liveProject]
+  )
+
+  const handleQuickSelectCaptionPreset = useCallback(
+    (presetId: string): void => {
+      const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === presetId)
+      if (!preset) return
+      mutateProject((prev) => {
+        if (!prev.captions) return prev
+        return {
+          ...prev,
+          captions: {
+            ...prev.captions,
+            style: {
+              ...prev.captions.style,
+              preset: preset.id,
+              size: preset.size,
+              y: preset.y,
+              highlight: preset.highlight,
+              textColor: { ...preset.textColor },
+              highlightColor: { ...preset.highlightColor },
+              outline: preset.outline,
+              outlineWidth: preset.outlineWidth,
+              outlineColor: { ...preset.outlineColor },
+              ...(preset.pillBg
+                ? { pillBg: true, pillColor: { ...preset.pillColor }, pillRadius: preset.pillRadius }
+                : { pillBg: undefined, pillColor: undefined, pillRadius: undefined }),
+              motion: preset.motion === 'none' ? undefined : preset.motion,
+              anchor: preset.anchor
+            }
+          }
+        }
+      })
+      showToast(
+        language === 'zh-CN' ? `已切换字幕模板：${preset.nameZh}` : `Caption preset: ${preset.nameEn}`,
+        1800
+      )
+    },
+    [language, mutateProject, showToast]
+  )
+
+  const refreshSafeZones = useCallback(async (atTime: number): Promise<void> => {
+    if (!window.directCut?.callMcpTool) return
+    try {
+      const res = await window.directCut.callMcpTool('track_and_safe_zones', {
+        action: 'analyze_safe_zones',
+        time: atTime
+      })
+      const rawZones =
+        (res?.data?.safe_zones as Array<Record<string, unknown>> | undefined) ??
+        (res?.data?.zones as Array<Record<string, unknown>> | undefined) ??
+        (res?.data?.rects as Array<Record<string, unknown>> | undefined)
+      if (Array.isArray(rawZones) && rawZones.length > 0) {
+        const parsed: SafeZoneRect[] = rawZones
+          .filter((z) => z && typeof z === 'object')
+          .map((z, idx) => ({
+            x: Number(z.x ?? 0.1),
+            y: Number(z.y ?? 0.75),
+            w: Number(z.w ?? z.width ?? 0.8),
+            h: Number(z.h ?? z.height ?? 0.15),
+            score: typeof z.score === 'number' ? z.score : undefined,
+            label: typeof z.label === 'string' ? z.label : `#${idx + 1} SAFE`
+          }))
+        setSafeZones(parsed)
+      }
+    } catch {
+      // Keep default fallback safe zones cleanly
+    }
+  }, [])
+
+  const handleToggleSafeZones = useCallback((): void => {
+    setShowSafeZones((prev) => {
+      const next = !prev
+      if (next) void refreshSafeZones(playheadRef.current)
+      return next
+    })
+  }, [refreshSafeZones])
+
+  const applyReturnedRoomJson = useCallback(
+    (roomJson: string | undefined, toastMsg?: string): boolean => {
+      if (!roomJson) return false
+      try {
+        const parsed = JSON.parse(roomJson) as { project?: Project }
+        const raw = (parsed.project ?? parsed) as Project
+        if (raw && Array.isArray(raw.clips)) {
+          mutateProject(() => normalizeLoadedProject(raw))
+          if (toastMsg) showToast(toastMsg, 2600)
+          return true
+        }
+      } catch {
+        // fallback to caller
+      }
+      return false
+    },
+    [mutateProject, showToast]
+  )
+
+  const handleApplyGalleryFx = useCallback(
+    (fxKind: Wave2FxKind): void => {
+      const sid = selectedClipIdRef.current
+      if (!sid) {
+        showToast(language === 'zh-CN' ? '请先选中时间轴视频/图片片段' : 'Select a video or image clip first', 2200)
+        return
+      }
+      const def = FX_PRESET_MAP[fxKind]
+      mutateProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== sid || c.kind === 'audio') return c
+          return {
+            ...c,
+            fxStack: [
+              ...(c.fxStack ?? []),
+              {
+                id: makeUuid(),
+                kind: fxKind,
+                enabled: true,
+                intensity: def?.defaultIntensity ?? 0.5,
+                ...(def?.defaultParams ? { params: { ...def.defaultParams } } : {})
+              }
+            ]
+          }
+        })
+      }))
+    },
+    [language, mutateProject, showToast]
+  )
+
+  const handleApplyGalleryTransition = useCallback(
+    (kind: Wave2TransitionKind, duration: number): void => {
+      const sid = selectedClipIdRef.current
+      if (!sid) {
+        showToast(language === 'zh-CN' ? '请先选中片段再套用转场' : 'Select a clip first to apply a transition', 2200)
+        return
+      }
+      mutateProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== sid || c.kind === 'audio') return c
+          const maxDur = Math.max(0.1, Math.min(3.0, c.duration * 0.45))
+          return { ...c, transitionIn: { kind, duration: Math.min(maxDur, Math.max(0.1, duration)) } }
+        })
+      }))
+    },
+    [language, mutateProject, showToast]
+  )
+
+  const handleApplyGalleryLook = useCallback(
+    (lookId: string): void => {
+      const sid = selectedClipIdRef.current
+      if (!sid) {
+        showToast(language === 'zh-CN' ? '请先选中片段再套用胶片 Look' : 'Select a clip first to apply a Look', 2200)
+        return
+      }
+      updateSelectedGrade({ look: lookId, lookIntensity: 1 }, true)
+    },
+    [language, showToast, updateSelectedGrade]
+  )
+
+  const handleApplyNamedLayout = useCallback(
+    async (layoutId: NamedLayoutId): Promise<void> => {
+      const def = NAMED_LAYOUT_PRESETS.find((l) => l.id === layoutId)
+      try {
+        const res = await window.directCut?.callMcpTool?.('apply_layout_and_reframe', {
+          action: 'apply_named_layout',
+          layout: layoutId,
+          time: playheadRef.current
+        })
+        if (
+          res?.ok &&
+          applyReturnedRoomJson(
+            res.updatedRoomJson,
+            language === 'zh-CN' ? `已套用布局：${def?.nameZh ?? layoutId}` : `Applied layout: ${def?.nameEn ?? layoutId}`
+          )
+        ) {
+          return
+        }
+      } catch {
+        // fall through to deterministic local slot placement
+      }
+      if (!def) return
+      const t = playheadRef.current
+      mutateProject((prev) => {
+        const activeVisual = prev.clips
+          .filter((c) => c.kind !== 'audio' && c.kind !== 'text' && t >= c.start - 0.05 && t <= c.start + c.duration + 0.05)
+          .slice(0, def.slots.length)
+        if (activeVisual.length === 0) return prev
+        const slotByClip = new Map(activeVisual.map((c, idx) => [c.id, def.slots[idx]]))
+        return {
+          ...prev,
+          clips: prev.clips.map((c) => {
+            const sl = slotByClip.get(c.id)
+            if (!sl) return c
+            const cx = sl.x + sl.w * 0.5 - 0.5
+            const cy = sl.y + sl.h * 0.5 - 0.5
+            const sc = Math.max(0.15, Math.min(sl.w, sl.h))
+            return {
+              ...c,
+              transform: {
+                ...(c.transform ?? { scale: 1, x: 0, y: 0 }),
+                scale: Number(sc.toFixed(3)),
+                x: Number(cx.toFixed(4)),
+                y: Number(cy.toFixed(4))
+              }
+            }
+          })
+        }
+      })
+      showToast(
+        language === 'zh-CN' ? `已套用布局：${def.nameZh}` : `Applied layout: ${def.nameEn}`,
+        2400
+      )
+    },
+    [applyReturnedRoomJson, language, mutateProject, showToast]
+  )
+
+  const handleAvoidFaceSafeZone = useCallback(async (): Promise<void> => {
+    const res = await window.directCut?.callMcpTool?.('track_and_safe_zones', {
+      action: 'apply_caption_avoidance',
+      time: playheadRef.current
+    })
+    setShowSafeZones(true)
+    void refreshSafeZones(playheadRef.current)
+    if (
+      res?.ok &&
+      applyReturnedRoomJson(
+        res.updatedRoomJson,
+        language === 'zh-CN' ? '字幕已完成人脸安全区避让落位' : 'Captions positioned inside face-safe zone'
+      )
+    ) {
+      return
+    }
+    showToast(res?.error || (language === 'zh-CN' ? '已分析当前帧安全区' : 'Analyzed current frame safe zones'), 2400)
+  }, [applyReturnedRoomJson, language, refreshSafeZones, showToast])
+
+  const handlePlaceTextInSafeZone = useCallback(async (): Promise<void> => {
+    const sid = selectedClipIdRef.current
+    if (!sid) return
+    const res = await window.directCut?.callMcpTool?.('track_and_safe_zones', {
+      action: 'place_in_safe_zone',
+      clip_id: sid,
+      time: playheadRef.current
+    })
+    setShowSafeZones(true)
+    if (
+      res?.ok &&
+      applyReturnedRoomJson(
+        res.updatedRoomJson,
+        language === 'zh-CN' ? '标题已自动落入人脸安全区' : 'Title placed inside face-safe zone'
+      )
+    ) {
+      return
+    }
+    const targetZone = safeZones[0] ?? { x: 0.1, y: 0.76, w: 0.8, h: 0.16 }
+    mutateProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === sid && c.kind === 'text'
+          ? {
+              ...c,
+              text: {
+                ...c.text,
+                x: Number((targetZone.x + targetZone.w * 0.5).toFixed(4)),
+                y: Number((targetZone.y + targetZone.h * 0.5).toFixed(4))
+              }
+            }
+          : c
+      )
+    }))
+    showToast(language === 'zh-CN' ? '标题已移至首选安全区' : 'Title moved to top safe zone', 2200)
+  }, [applyReturnedRoomJson, language, mutateProject, safeZones, showToast])
+
+  const handleRunAutoReframe = useCallback(async (): Promise<void> => {
+    const sid = selectedClipIdRef.current
+    if (!sid) return
+    const res = await window.directCut?.callMcpTool?.('apply_layout_and_reframe', {
+      action: 'auto_reframe',
+      clip_id: sid
+    })
+    if (
+      res?.ok &&
+      applyReturnedRoomJson(
+        res.updatedRoomJson,
+        language === 'zh-CN' ? '自动智能构图 (Auto-Reframe) 完成' : 'Auto-Reframe complete'
+      )
+    ) {
+      return
+    }
+    showToast(res?.error || (language === 'zh-CN' ? 'Auto-Reframe 已检查' : 'Auto-Reframe checked'), 2400)
+  }, [applyReturnedRoomJson, language, showToast])
+
+  const handleRunObjectTrack = useCallback(async (): Promise<void> => {
+    const sid = selectedClipIdRef.current
+    if (!sid) return
+    const res = await window.directCut?.callMcpTool?.('track_and_safe_zones', {
+      action: 'track_object',
+      clip_id: sid,
+      time: playheadRef.current
+    })
+    if (
+      res?.ok &&
+      applyReturnedRoomJson(
+        res.updatedRoomJson,
+        language === 'zh-CN' ? 'NCC 目标追踪关键帧已生成' : 'NCC object tracking keyframes generated'
+      )
+    ) {
+      return
+    }
+    showToast(res?.error || (language === 'zh-CN' ? '目标追踪未检测到足够运动目标' : 'Object tracker finished'), 2400)
+  }, [applyReturnedRoomJson, language, showToast])
+
   return (
     <div
       className="app-shell"
@@ -2714,6 +3116,8 @@ export function App(): React.ReactElement {
         showSettings={showSettings}
         showTranscriptPanel={showTranscriptPanel}
         showVersionsModal={showVersionsModal}
+        showGalleryModal={showGalleryModal}
+        showMulticamModal={showMulticamModal}
         magicHistory={project.magicHistory}
         autoEditBusy={autoEditBusy}
         magicStage={magicStage}
@@ -2733,6 +3137,11 @@ export function App(): React.ReactElement {
         onOpenHealthModal={() => setShowHealthModal(true)}
         onOpenTranscriptPanel={() => setShowTranscriptPanel((v) => !v)}
         onOpenVersionsModal={() => setShowVersionsModal((v) => !v)}
+        onOpenGalleryModal={() => {
+          setGalleryInitialTab('fx')
+          setShowGalleryModal((v) => !v)
+        }}
+        onOpenMulticamModal={() => setShowMulticamModal((v) => !v)}
         onRollbackMagicSession={(entry) => {
           if (!entry.beforeRoomJson) return
           try {
@@ -2878,6 +3287,10 @@ export function App(): React.ReactElement {
           viewerCssSize={viewerCssSize}
           selectedClip={selectedClip}
           showGuides={showGuides}
+          showSafeZones={showSafeZones}
+          safeZones={safeZones}
+          slipPreview={slipPreview}
+          activeCaption={activeCanvasCaption}
           overlayEnabled={overlayEnabled}
           isPlaying={isPlaying}
           isLooping={isLooping}
@@ -2897,6 +3310,11 @@ export function App(): React.ReactElement {
           meterClipRef={meterClipRef}
           onResetMeterClip={resetMeterClip}
           onToggleGuides={() => setShowGuides((v) => !v)}
+          onToggleSafeZones={handleToggleSafeZones}
+          onPlaceTextInSafeZone={() => void handlePlaceTextInSafeZone()}
+          onQuickUpdateCaptionText={handleQuickUpdateCaptionText}
+          onQuickSelectCaptionPreset={handleQuickSelectCaptionPreset}
+          onAvoidFaceSafeZone={() => void handleAvoidFaceSafeZone()}
           onToggleOverlay={() => setOverlayEnabled((v) => !v)}
           onToggleFullscreen={toggleFullscreenViewer}
           onToggleLoop={toggleLoop}
@@ -2944,6 +3362,17 @@ export function App(): React.ReactElement {
           onPasteClipAttrs={handlePasteAttributes}
           onReverseClip={handleReverseSelected}
           onRevealClipAsset={handleRevealSelectedInMedia}
+          showSafeZones={showSafeZones}
+          onToggleSafeZones={handleToggleSafeZones}
+          onAvoidFaceSafeZone={handleAvoidFaceSafeZone}
+          transcriptsByPath={transcriptsByPath}
+          onOpenGallery={(tab) => {
+            setGalleryInitialTab(tab)
+            setShowGalleryModal(true)
+          }}
+          onApplyNamedLayout={(layoutId) => void handleApplyNamedLayout(layoutId)}
+          onRunAutoReframe={() => void handleRunAutoReframe()}
+          onRunObjectTrack={() => void handleRunObjectTrack()}
         />
       </div>
 
@@ -2982,6 +3411,7 @@ export function App(): React.ReactElement {
           carryOverlays={carryOverlays}
           skimOn={skimOn}
           audioScrubOn={audioScrubOn}
+          showSafeZones={showSafeZones}
           inPoint={project.inPoint}
           outPoint={project.outPoint}
           totalDuration={totalDur}
@@ -3003,6 +3433,7 @@ export function App(): React.ReactElement {
           onToggleCarryOverlays={() => setCarryOverlays((v) => !v)}
           onToggleSkim={() => setSkimOn((v) => !v)}
           onToggleAudioScrub={toggleAudioScrubbing}
+          onToggleSafeZones={handleToggleSafeZones}
           onSeekTo={(sec) => seekTo(sec)}
           onClearInOut={() => {
             mutateProject((prev) => ({ ...prev, inPoint: undefined, outPoint: undefined }))
@@ -3083,6 +3514,7 @@ export function App(): React.ReactElement {
             onOpenExternalRoomFile={(path) => void openExternalRoomFile(path, false)}
             onSkimPreview={handleSkimPreview}
             onTrimSourcePreview={(asset, srcSec, label) => void paintSourcePreviewFrame(asset, srcSec, 'trim', label)}
+            onSlipPreviewChange={setSlipPreview}
             onCommitEdit={handleCommitTimelineEdit}
             onClipContextMenu={openClipContextMenu}
             onTrackGapContextMenu={openTrackGapContextMenu}
@@ -3135,7 +3567,7 @@ export function App(): React.ReactElement {
             hideMagic={hideMagic}
             swarmEnabled={swarmEnabled}
             mcpPort={mcpStatus?.port || 47920}
-            mcpToolCount={mcpStatus?.toolCount ?? 77}
+            mcpToolCount={mcpStatus?.toolCount ?? 82}
             onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
             onChangeTheme={handleChangeTheme}
             onChangeTimeStyle={handleChangeTimeStyle}
@@ -3272,11 +3704,42 @@ export function App(): React.ReactElement {
             onClose={() => setShowVersionsModal(false)}
           />
         )}
+
+        {showGalleryModal && (
+          <VisualGalleryModal
+            open={showGalleryModal}
+            language={language}
+            project={project}
+            playhead={uiPlayhead}
+            selectedClip={selectedClip}
+            initialTab={galleryInitialTab}
+            onClose={() => setShowGalleryModal(false)}
+            onApplyFx={handleApplyGalleryFx}
+            onApplyTransition={handleApplyGalleryTransition}
+            onApplyLook={handleApplyGalleryLook}
+            onApplyLayout={(layoutId) => void handleApplyNamedLayout(layoutId)}
+          />
+        )}
+
+        {showMulticamModal && (
+          <MulticamModal
+            open={showMulticamModal}
+            language={language}
+            project={project}
+            playhead={uiPlayhead}
+            thumbs={thumbs}
+            onClose={() => setShowMulticamModal(false)}
+            onApplyProject={(nextProj) => mutateProject(() => normalizeLoadedProject(nextProj))}
+            onMutateProject={mutateProject}
+            onToast={(msg) => showToast(msg, 2600)}
+          />
+        )}
       </Suspense>
 
       {pendingCloseTab && (
         <div
           className="modal-backdrop"
+          data-shortcut-surface="modal"
           onClick={(e) => {
             if (e.target === e.currentTarget) void confirmCloseTab('cancel')
           }}

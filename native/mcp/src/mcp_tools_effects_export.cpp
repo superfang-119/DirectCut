@@ -71,6 +71,26 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
 
     // ---- 21. set_captions ----
     if (name == "set_captions") {
+        const std::string cap_action = to_lower(trim_str(args.value("action", "")));
+        if (cap_action == "list_presets") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& sp : list_caption_presets()) {
+                arr.push_back({
+                    {"id", sp.id},
+                    {"label", sp.label},
+                    {"font", sp.font_name},
+                    {"bold", sp.bold},
+                    {"text_color", rgba_to_hex(sp.text_color)},
+                    {"highlight_color", rgba_to_hex(sp.highlight_color)},
+                    {"outline", sp.outline},
+                    {"outline_width", sp.outline_width},
+                    {"pill_bg", sp.pill_bg},
+                    {"pill_radius", sp.pill_radius},
+                    {"default_motion", sp.default_motion}
+                });
+            }
+            return json_content({{"action", "list_presets"}, {"count", arr.size()}, {"presets", arr}});
+        }
         std::set<std::string> given;
         if (args.contains("clip_ids") && args["clip_ids"].is_array()) {
             for (const auto& x : args["clip_ids"]) {
@@ -153,6 +173,98 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     if (cv.is_null()) q.captions->style.outline_color.reset();
                     else if (auto c = parse_cap_color(cv)) q.captions->style.outline_color = *c;
                 }
+                if (args.contains("preset")) {
+                    if (args["preset"].is_null()) {
+                        q.captions->style.preset.reset();
+                    } else if (args["preset"].is_string()) {
+                        const std::string pv = to_lower(trim_str(args["preset"].get<std::string>()));
+                        if (pv.empty() || pv == "none") {
+                            q.captions->style.preset.reset();
+                        } else if (!CaptionStyle::is_known_preset(pv)) {
+                            throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 18 presets.");
+                        } else {
+                            q.captions->style.preset = pv;
+                        }
+                    }
+                }
+                if (args.contains("motion")) {
+                    if (args["motion"].is_null()) {
+                        q.captions->style.motion.reset();
+                    } else if (args["motion"].is_string()) {
+                        const std::string mv = to_lower(trim_str(args["motion"].get<std::string>()));
+                        if (mv != "none" && mv != "fade_up" && mv != "pop" && mv != "word_pop" && mv != "karaoke_pulse") {
+                            throw ToolError("motion is none, fade_up, pop, word_pop or karaoke_pulse.");
+                        }
+                        if (mv == "none") q.captions->style.motion.reset();
+                        else q.captions->style.motion = mv;
+                    }
+                }
+                if (args.contains("anchor")) {
+                    if (args["anchor"].is_null()) {
+                        q.captions->style.anchor.reset();
+                    } else if (args["anchor"].is_string()) {
+                        const std::string av = to_lower(trim_str(args["anchor"].get<std::string>()));
+                        static const std::set<std::string> kAnchors = {
+                            "top_left", "top_center", "top_right",
+                            "middle_left", "center", "middle_right",
+                            "bottom_left", "bottom_center", "bottom_right"
+                        };
+                        if (!kAnchors.count(av)) {
+                            throw ToolError("anchor is top_left, top_center, top_right, middle_left, center, middle_right, bottom_left, bottom_center or bottom_right.");
+                        }
+                        q.captions->style.anchor = av;
+                    }
+                }
+                if (args.contains("pill_bg") || args.contains("pillBg")) {
+                    const auto& pv = args.contains("pill_bg") ? args["pill_bg"] : args["pillBg"];
+                    if (pv.is_null()) q.captions->style.pill_bg.reset();
+                    else if (pv.is_boolean()) q.captions->style.pill_bg = pv.get<bool>();
+                }
+                if (args.contains("pill_color") || args.contains("pillColor")) {
+                    const auto& pv = args.contains("pill_color") ? args["pill_color"] : args["pillColor"];
+                    if (pv.is_null()) q.captions->style.pill_color.reset();
+                    else if (auto c = parse_cap_color(pv)) q.captions->style.pill_color = *c;
+                }
+                if (auto pr = opt_num(args, "pill_radius")) {
+                    q.captions->style.pill_radius = std::clamp(*pr, 0.0, 64.0);
+                } else if (auto pr2 = opt_num(args, "pillRadius")) {
+                    q.captions->style.pill_radius = std::clamp(*pr2, 0.0, 64.0);
+                }
+                if (args.contains("bilingual_enabled") || args.contains("bilingualEnabled")) {
+                    const auto& bv = args.contains("bilingual_enabled") ? args["bilingual_enabled"] : args["bilingualEnabled"];
+                    if (bv.is_null()) q.captions->style.bilingual_enabled.reset();
+                    else if (bv.is_boolean()) q.captions->style.bilingual_enabled = bv.get<bool>();
+                }
+                if (args.value("clear_bilingual", false)) {
+                    q.captions->style.bilingual_lines.reset();
+                    q.captions->style.translation_fingerprint.reset();
+                }
+                if (args.contains("bilingual_lines") || args.contains("bilingualLines")) {
+                    const auto& bl = args.contains("bilingual_lines") ? args["bilingual_lines"] : args["bilingualLines"];
+                    if (bl.is_null()) {
+                        q.captions->style.bilingual_lines.reset();
+                    } else if (bl.is_object()) {
+                        if (!q.captions->style.bilingual_lines.has_value()) {
+                            q.captions->style.bilingual_lines = std::map<std::string, std::string>{};
+                        }
+                        for (auto it = bl.begin(); it != bl.end(); ++it) {
+                            if (!it.value().is_string()) continue;
+                            const std::string val = it.value().get<std::string>();
+                            if (val.empty()) q.captions->style.bilingual_lines->erase(it.key());
+                            else (*q.captions->style.bilingual_lines)[it.key()] = val;
+                        }
+                        if (q.captions->style.bilingual_lines->empty()) q.captions->style.bilingual_lines.reset();
+                    }
+                }
+                if (args.contains("translation_fingerprint") || args.contains("translationFingerprint")) {
+                    const auto& tf = args.contains("translation_fingerprint") ? args["translation_fingerprint"] : args["translationFingerprint"];
+                    if (tf.is_null()) q.captions->style.translation_fingerprint.reset();
+                    else if (tf.is_string()) {
+                        const std::string s = trim_str(tf.get<std::string>());
+                        if (s.empty()) q.captions->style.translation_fingerprint.reset();
+                        else q.captions->style.translation_fingerprint = s;
+                    }
+                }
 
                 auto apply_edit_arr = [&](const nlohmann::json& arr) {
                     for (const auto& ej : arr) {
@@ -202,6 +314,9 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     }
                     if (q.caption_fixes->empty()) q.caption_fixes.reset();
                 }
+                if (args.value("update_fingerprint", false)) {
+                    q.captions->style.translation_fingerprint = compute_captions_source_fingerprint(q);
+                }
             });
         }
         const Project& cur = active.project();
@@ -233,7 +348,26 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         if (cur.captions->style.text_color.has_value())      cap_resp["text_color"] = rgba_resp(*cur.captions->style.text_color);
         if (cur.captions->style.highlight_color.has_value()) cap_resp["highlight_color"] = rgba_resp(*cur.captions->style.highlight_color);
         if (cur.captions->style.outline_color.has_value())   cap_resp["outline_color"] = rgba_resp(*cur.captions->style.outline_color);
-        return json_content({{"captions", cap_resp}, {"fixes", fixes_j}});
+        if (cur.captions->style.preset.has_value())          cap_resp["preset"] = *cur.captions->style.preset;
+        if (cur.captions->style.motion.has_value())          cap_resp["motion"] = *cur.captions->style.motion;
+        if (cur.captions->style.anchor.has_value())          cap_resp["anchor"] = *cur.captions->style.anchor;
+        if (cur.captions->style.pill_bg.has_value())         cap_resp["pill_bg"] = *cur.captions->style.pill_bg;
+        if (cur.captions->style.pill_color.has_value())      cap_resp["pill_color"] = rgba_resp(*cur.captions->style.pill_color);
+        if (cur.captions->style.pill_radius.has_value())     cap_resp["pill_radius"] = round3(*cur.captions->style.pill_radius);
+        if (cur.captions->style.bilingual_enabled.has_value()) cap_resp["bilingual_enabled"] = *cur.captions->style.bilingual_enabled;
+        if (cur.captions->style.bilingual_lines.has_value()) {
+            nlohmann::json bl = nlohmann::json::object();
+            for (const auto& [bk, bv] : *cur.captions->style.bilingual_lines) bl[bk] = bv;
+            cap_resp["bilingual_lines"] = std::move(bl);
+        }
+        if (cur.captions->style.translation_fingerprint.has_value()) {
+            cap_resp["translation_fingerprint"] = *cur.captions->style.translation_fingerprint;
+        }
+        const std::string src_fp = compute_captions_source_fingerprint(cur);
+        const bool stale = is_bilingual_translation_stale(cur);
+        cap_resp["source_fingerprint"] = src_fp;
+        cap_resp["translation_stale"] = stale;
+        return json_content({{"captions", cap_resp}, {"fixes", fixes_j}, {"source_fingerprint", src_fp}, {"translation_stale", stale}});
     }
 
     // ---- 22. set_grade ----
@@ -358,11 +492,11 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             });
             return json_content(clips_json_by_ids({cid}));
         }
-        TransitionKind tk = TransitionKind::Dissolve;
-        if (kind == "dissolve") tk = TransitionKind::Dissolve;
-        else if (kind == "dipToBlack") tk = TransitionKind::DipToBlack;
-        else if (kind == "wipe") tk = TransitionKind::Wipe;
-        else throw ToolError("kind is dissolve, dipToBlack, wipe or none.");
+        const auto tk_opt = parse_transition_kind_opt(kind);
+        if (!tk_opt.has_value()) {
+            throw ToolError("Unknown transition kind '" + kind + "'. Valid kinds: dissolve, dipToBlack, wipe, whipPanLeft, whipPanRight, anticipationZoom, impactShake, rackFocus, burnDissolve, pageCurl, glitchCut, flashWhite, zoomBlur, slideLeft, slideUp, irisCircle or none.");
+        }
+        const TransitionKind tk = *tk_opt;
 
         bool has_prev = false;
         for (const auto& o : p.clips) {
@@ -901,6 +1035,11 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         if (auto s = opt_num(args, "scale")) tf.scale = std::clamp(*s, 0.05, 10.0);
         if (auto x = opt_num(args, "x")) tf.x = std::clamp(*x, -5.0, 5.0);
         if (auto y = opt_num(args, "y")) tf.y = std::clamp(*y, -5.0, 5.0);
+        if (auto rot = opt_num(args, "rotation")) tf.rotation = std::clamp(*rot, -360.0, 360.0);
+        if (auto sx = opt_num(args, "scale_x")) tf.scale_x = std::clamp(*sx, 0.05, 10.0);
+        else if (auto sx2 = opt_num(args, "scaleX")) tf.scale_x = std::clamp(*sx2, 0.05, 10.0);
+        if (auto sy = opt_num(args, "scale_y")) tf.scale_y = std::clamp(*sy, 0.05, 10.0);
+        else if (auto sy2 = opt_num(args, "scaleY")) tf.scale_y = std::clamp(*sy2, 0.05, 10.0);
         if (args.contains("zoom") && args["zoom"].is_string()) {
             const std::string z_raw = args["zoom"].get<std::string>();
             if (z_raw == "off") {

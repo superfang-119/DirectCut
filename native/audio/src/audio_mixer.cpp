@@ -1,4 +1,5 @@
 #include "directcut/audio_engine.hpp"
+#include "directcut/keyframes.hpp"
 #include "directcut/room_io.hpp"
 
 #include <algorithm>
@@ -20,8 +21,9 @@ namespace directcut {
 namespace {
 
 double db_to_linear(double db) {
+    if (!std::isfinite(db)) return 1.0;
     if (db <= -60.0) return 0.0;
-    return std::pow(10.0, db / 20.0);
+    return std::pow(10.0, std::min(db, 24.0) / 20.0);
 }
 
 std::string make_stretch_key(const std::string& asset_id, double clip_speed, bool vi_on, double vi_amount, bool reversed) {
@@ -928,12 +930,28 @@ void AudioMixerCore::render_resolved_clips(
 
         const bool has_vi_stems = rc.vi_stems && rc.vi_stems->voice.size() == pcm.size() && rc.vi_stems->rest.size() == pcm.size();
         const bool has_wsola = rc.wsola_pcm && rc.wsola_pcm->size() >= 4;
+        const std::vector<KeyframePoint>* vol_kf = nullptr;
+        if (mc.clip.keyframes.has_value()) {
+            auto kit = mc.clip.keyframes->find("volume");
+            if (kit != mc.clip.keyframes->end() && !kit->second.empty()) {
+                vol_kf = &kit->second;
+            }
+        }
+        double cached_kf_gain = rc.base_gain;
+        bool kf_init = false;
 
         for (size_t i = 0; i < frame_count; ++i) {
             const double t = static_cast<double>(start_sample + static_cast<int64_t>(i)) / kSampleRate;
             if (t < eff_start || t >= eff_end) continue;
 
-            double g = rc.base_gain;
+            if (vol_kf && (!kf_init || (i % 32u == 0u))) {
+                kf_init = true;
+                const double local_t = std::clamp(t - mc.clip.start, 0.0, mc.clip.duration);
+                const double raw_db = evaluate_keyframe_track(*vol_kf, local_t, mc.clip.gain_db);
+                const double kf_db = std::isfinite(raw_db) ? std::clamp(raw_db, -60.0, 24.0) : std::clamp(mc.clip.gain_db, -60.0, 24.0);
+                cached_kf_gain = mc.track_gain_linear * db_to_linear(kf_db);
+            }
+            double g = vol_kf ? cached_kf_gain : rc.base_gain;
             if (duck_spans) {
                 const size_t nspans = duck_spans->size();
                 while (span_cursor < nspans && (*duck_spans)[span_cursor].end + kRelease < t) {

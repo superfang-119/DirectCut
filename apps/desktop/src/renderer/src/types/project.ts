@@ -61,9 +61,62 @@ export interface ClipTransform {
   scale: number
   x: number
   y: number
+  rotation?: number
+  scaleX?: number
+  scaleY?: number
   zoom?: ZoomMove
   xMove?: AxisMove
   yMove?: AxisMove
+}
+
+export interface FxEffectItem {
+  id: string
+  kind: string
+  enabled?: boolean
+  intensity?: number
+  params?: Record<string, number>
+}
+
+export type KeyframeEasing = 'linear' | 'ease_in' | 'ease_out' | 'ease_in_out' | 'bezier'
+
+export interface KeyframePoint {
+  time: number
+  value: number
+  easing?: KeyframeEasing
+  handleOut?: [number, number]
+  handleIn?: [number, number]
+}
+
+export interface ClipFlexCrop {
+  top: number
+  bottom: number
+  left: number
+  right: number
+  /** Normalized corner radius in [0.0, 0.5] (0.06 = 6%, 0.5 = full capsule/circle) */
+  cornerRadius?: number
+}
+
+export interface ClipBackgroundFill {
+  mode: 'none' | 'blur' | 'solid'
+  blurRadius?: number
+  dim?: number
+  color?: RGBA
+}
+
+export interface MulticamAngle {
+  angleIndex: number
+  assetId: string
+  name: string
+  offsetSec: number
+  confidence: number
+  muted?: boolean
+}
+
+export interface MulticamGroup {
+  id: string
+  name: string
+  syncMethod: string
+  angles: MulticamAngle[]
 }
 
 export interface SpeedRamp {
@@ -129,8 +182,26 @@ export interface VoiceIsolation {
   amount: number
 }
 
+export type TransitionKind =
+  | 'dissolve'
+  | 'dipToBlack'
+  | 'wipe'
+  | 'whipPanLeft'
+  | 'whipPanRight'
+  | 'anticipationZoom'
+  | 'impactShake'
+  | 'rackFocus'
+  | 'burnDissolve'
+  | 'pageCurl'
+  | 'glitchCut'
+  | 'flashWhite'
+  | 'zoomBlur'
+  | 'slideLeft'
+  | 'slideUp'
+  | 'irisCircle'
+
 export interface Transition {
-  kind: 'dissolve' | 'dipToBlack' | 'wipe'
+  kind: TransitionKind
   duration: number
 }
 
@@ -170,6 +241,25 @@ export interface CaptionStyle {
   outline?: boolean | number
   outlineWidth?: number
   outlineColor?: RGBA
+  /** Wave 2 (v2.0.0) optional caption styling & bilingual fields (omitted when default for .room parity) */
+  preset?: string
+  motion?: 'none' | 'fade_up' | 'pop' | 'word_pop' | 'karaoke_pulse'
+  anchor?:
+    | 'top_left'
+    | 'top_center'
+    | 'top_right'
+    | 'middle_left'
+    | 'center'
+    | 'middle_right'
+    | 'bottom_left'
+    | 'bottom_center'
+    | 'bottom_right'
+  pillBg?: boolean
+  pillColor?: RGBA
+  pillRadius?: number
+  bilingualEnabled?: boolean
+  bilingualLines?: Record<string, string>
+  translationFingerprint?: string
 }
 
 export interface CaptionOverride {
@@ -250,6 +340,13 @@ export interface Clip {
   dropShadow?: DropShadow
   greenScreen?: ChromaKey
   voiceIsolation?: VoiceIsolation
+  /** Wave 2 (v2.0.0) optional fields (omitted when unset to keep legacy .room byte-clean) */
+  fxStack?: FxEffectItem[]
+  keyframes?: Record<string, KeyframePoint[]>
+  flexCrop?: ClipFlexCrop
+  backgroundFill?: ClipBackgroundFill
+  multicamGroupId?: string
+  multicamAngleIndex?: number
 }
 
 export interface Marker {
@@ -299,6 +396,8 @@ export interface Project {
   folders?: MediaFolder[]
   hiddenMedia?: string[]
   magicHistory?: MagicHistoryEntry[]
+  /** Optional Wave 2 multi-camera angle groups */
+  multicamGroups?: MulticamGroup[]
   /** Optional source range recorded when cropped via cropProjectToRange */
   croppedTo?: [number, number]
   [extra: string]: unknown
@@ -379,11 +478,33 @@ export function resolveCaptionOutline(style: CaptionStyle | undefined): { enable
 
 export function normalizeCaptionStyle(raw: CaptionStyle): CaptionStyle {
   const { enabled, width } = resolveCaptionOutline(raw)
-  return {
+  const out: CaptionStyle = {
     ...raw,
     outline: enabled,
     outlineWidth: enabled ? width : 0
   }
+  // Omit default/empty Wave 2 caption fields so legacy .room files stay clean
+  if (out.pillBg === false) {
+    delete out.pillBg
+    delete out.pillColor
+    delete out.pillRadius
+  } else if (typeof out.pillRadius === 'number' && Number.isFinite(out.pillRadius)) {
+    out.pillRadius = Math.max(0, Math.min(64, out.pillRadius))
+  }
+  if (out.bilingualEnabled === false) {
+    delete out.bilingualEnabled
+    delete out.translationFingerprint
+  }
+  if (out.bilingualLines) {
+    const cleanedLines: Record<string, string> = {}
+    for (const [k, v] of Object.entries(out.bilingualLines)) {
+      if (typeof v === 'string' && v.trim().length > 0) cleanedLines[k] = v
+    }
+    if (Object.keys(cleanedLines).length > 0) out.bilingualLines = cleanedLines
+    else delete out.bilingualLines
+  }
+  if (out.motion === 'none') delete out.motion
+  return out
 }
 
 export function normalizeFolderAssetIds(folder: MediaFolder): string[] {
@@ -740,27 +861,256 @@ export function shiftClipTransform(
   }
 }
 
+// ---------- Wave 2 Cubic Bezier Keyframe de Casteljau Splitting & Normalization (self-contained for Node 22 strip-types) ----------
+
+const PROJECT_TRANSITION_ALIASES: Readonly<Record<string, TransitionKind>> = {
+  dissolve: 'dissolve',
+  diptoblack: 'dipToBlack',
+  dip_to_black: 'dipToBlack',
+  wipe: 'wipe',
+  whippanleft: 'whipPanLeft',
+  whip_pan_left: 'whipPanLeft',
+  whippanright: 'whipPanRight',
+  whip_pan_right: 'whipPanRight',
+  anticipationzoom: 'anticipationZoom',
+  anticipation_zoom: 'anticipationZoom',
+  impactshake: 'impactShake',
+  impact_shake: 'impactShake',
+  rackfocus: 'rackFocus',
+  rack_focus: 'rackFocus',
+  burndissolve: 'burnDissolve',
+  burn_dissolve: 'burnDissolve',
+  pagecurl: 'pageCurl',
+  page_curl: 'pageCurl',
+  glitchcut: 'glitchCut',
+  glitch_cut: 'glitchCut',
+  flashwhite: 'flashWhite',
+  flash_white: 'flashWhite',
+  zoomblur: 'zoomBlur',
+  zoom_blur: 'zoomBlur',
+  slideleft: 'slideLeft',
+  slide_left: 'slideLeft',
+  slideup: 'slideUp',
+  slide_up: 'slideUp',
+  iriscircle: 'irisCircle',
+  iris_circle: 'irisCircle'
+}
+
+export function normalizeProjectTransitionKind(raw: unknown): TransitionKind {
+  const key = String(raw || '').trim().toLowerCase()
+  return PROJECT_TRANSITION_ALIASES[key] ?? 'dissolve'
+}
+
+function kfCubicAt(p0: number, p1: number, p2: number, p3: number, s: number): number {
+  const mt = 1 - s
+  return mt * mt * mt * p0 + 3 * mt * mt * s * p1 + 3 * mt * s * s * p2 + s * s * s * p3
+}
+
+function kfCubicDeriv(p0: number, p1: number, p2: number, p3: number, s: number): number {
+  const mt = 1 - s
+  return 3 * mt * mt * (p1 - p0) + 6 * mt * s * (p2 - p1) + 3 * s * s * (p3 - p2)
+}
+
+function kfSegmentHandles(a: KeyframePoint, b: KeyframePoint): { p1: [number, number]; p2: [number, number] } {
+  switch (a.easing ?? 'linear') {
+    case 'ease_in':
+      return { p1: [0.42, 0], p2: [1, 1] }
+    case 'ease_out':
+      return { p1: [0, 0], p2: [0.58, 1] }
+    case 'ease_in_out':
+      return { p1: [0.42, 0], p2: [0.58, 1] }
+    case 'bezier':
+      return {
+        p1: a.handleOut ? [Math.max(0, Math.min(1, a.handleOut[0])), a.handleOut[1]] : [0.33, 0.33],
+        p2: b.handleIn ? [Math.max(0, Math.min(1, b.handleIn[0])), b.handleIn[1]] : [0.67, 0.67]
+      }
+    case 'linear':
+    default:
+      return { p1: [1 / 3, 1 / 3], p2: [2 / 3, 2 / 3] }
+  }
+}
+
+function kfSolveParamForX(x1: number, x2: number, targetX: number): number {
+  if (targetX <= 0) return 0
+  if (targetX >= 1) return 1
+  let s = targetX
+  for (let i = 0; i < 8; i++) {
+    const err = kfCubicAt(0, x1, x2, 1, s) - targetX
+    if (Math.abs(err) < 1e-11) return s
+    const dx = kfCubicDeriv(0, x1, x2, 1, s)
+    if (Math.abs(dx) < 1e-11) break
+    const next = s - err / dx
+    if (next < 0 || next > 1) break
+    s = next
+  }
+  let lo = 0
+  let hi = 1
+  for (let i = 0; i < 52; i++) {
+    const mid = (lo + hi) * 0.5
+    const x = kfCubicAt(0, x1, x2, 1, mid)
+    if (Math.abs(x - targetX) < 1e-12) return mid
+    if (x < targetX) lo = mid
+    else hi = mid
+  }
+  return (lo + hi) * 0.5
+}
+
+function splitClipKeyframeTrack(
+  points: readonly KeyframePoint[],
+  splitLocalTime: number
+): { left: KeyframePoint[]; right: KeyframePoint[] } {
+  if (points.length === 0) return { left: [], right: [] }
+  const sorted = [...points].sort((a, b) => a.time - b.time)
+  const eps = 1e-7
+  if (splitLocalTime <= sorted[0].time + eps) {
+    return {
+      left: [{ ...sorted[0], time: Math.min(splitLocalTime, sorted[0].time), handleIn: undefined, handleOut: undefined }],
+      right: sorted.map((p) => ({ ...p, time: Math.max(0, p.time - splitLocalTime) }))
+    }
+  }
+  if (splitLocalTime >= sorted[sorted.length - 1].time - eps) {
+    const last = sorted[sorted.length - 1]
+    return {
+      left: sorted.map((p) => ({ ...p })),
+      right: [{ ...last, time: 0, handleIn: undefined, handleOut: undefined }]
+    }
+  }
+  const left: KeyframePoint[] = []
+  const right: KeyframePoint[] = []
+  for (let i = 0; i < sorted.length; i++) {
+    const cur = sorted[i]
+    if (Math.abs(cur.time - splitLocalTime) <= eps) {
+      left.push({ ...cur, time: splitLocalTime, handleOut: undefined })
+      right.push({ ...cur, time: 0, handleIn: undefined })
+      for (let j = i + 1; j < sorted.length; j++) {
+        right.push({ ...sorted[j], time: Math.max(0, sorted[j].time - splitLocalTime) })
+      }
+      return { left, right }
+    }
+    if (cur.time < splitLocalTime) {
+      const next = sorted[i + 1]
+      if (next && next.time > splitLocalTime + eps) {
+        const dt = next.time - cur.time
+        const dv = next.value - cur.value
+        const u = dt > 1e-12 ? Math.max(0, Math.min(1, (splitLocalTime - cur.time) / dt)) : 0.5
+        const { p1, p2 } = kfSegmentHandles(cur, next)
+        const s = kfSolveParamForX(p1[0], p2[0], u)
+        const lerp2 = (p: [number, number], q: [number, number], t: number): [number, number] => [
+          p[0] + (q[0] - p[0]) * t,
+          p[1] + (q[1] - p[1]) * t
+        ]
+        const Q0 = lerp2([0, 0], p1, s)
+        const Q1 = lerp2(p1, p2, s)
+        const Q2 = lerp2(p2, [1, 1], s)
+        const R0 = lerp2(Q0, Q1, s)
+        const R1 = lerp2(Q1, Q2, s)
+        const S0 = lerp2(R0, R1, s)
+        const splitVal = cur.value + S0[1] * dv
+        const isLinear = (cur.easing ?? 'linear') === 'linear' && !cur.handleOut && !next.handleIn
+        if (isLinear || Math.abs(dv) < 1e-12) {
+          left.push({ ...cur, easing: 'linear', handleOut: undefined }, { time: splitLocalTime, value: splitVal, easing: 'linear' })
+          right.push({ time: 0, value: splitVal, easing: 'linear' }, { ...next, time: next.time - splitLocalTime, handleIn: undefined })
+        } else {
+          const lx = Math.max(1e-12, S0[0])
+          const rx = Math.max(1e-12, 1 - S0[0])
+          const ly = S0[1]
+          const ry = 1 - S0[1]
+          const leftOvershoot = Math.abs(ly) <= 1e-6 && (Math.abs(Q0[1]) > 1e-6 || Math.abs(R0[1]) > 1e-6)
+          const rightOvershoot = Math.abs(ry) <= 1e-6 && (Math.abs(R1[1] - S0[1]) > 1e-6 || Math.abs(Q2[1] - S0[1]) > 1e-6)
+          const clampH = (v: number): number => Math.max(-50, Math.min(50, v))
+          const safeLy = Math.abs(ly) > 1e-6 ? ly : leftOvershoot ? (Q0[1] >= 0 ? 1e-4 : -1e-4) : 0
+          const safeRy = Math.abs(ry) > 1e-6 ? ry : rightOvershoot ? (Q2[1] - S0[1] >= 0 ? 1e-4 : -1e-4) : 0
+          const adjLeftSplitVal = leftOvershoot ? cur.value + safeLy * dv : splitVal
+          const adjRightSplitVal = rightOvershoot ? next.value - safeRy * dv : splitVal
+          const leftOut: [number, number] = safeLy !== 0 ? [Q0[0] / lx, clampH(Q0[1] / safeLy)] : [1 / 3, 1 / 3]
+          const leftIn: [number, number] = safeLy !== 0 ? [R0[0] / lx, clampH(R0[1] / safeLy)] : [2 / 3, 2 / 3]
+          const rightOut: [number, number] =
+            safeRy !== 0 ? [(R1[0] - S0[0]) / rx, clampH((R1[1] - (rightOvershoot ? 1 - safeRy : S0[1])) / safeRy)] : [1 / 3, 1 / 3]
+          const rightIn: [number, number] =
+            safeRy !== 0 ? [(Q2[0] - S0[0]) / rx, clampH((Q2[1] - (rightOvershoot ? 1 - safeRy : S0[1])) / safeRy)] : [2 / 3, 2 / 3]
+          left.push(
+            { ...cur, easing: 'bezier', handleOut: leftOut },
+            { time: splitLocalTime, value: adjLeftSplitVal, easing: 'linear', handleIn: leftIn, handleOut: undefined }
+          )
+          right.push(
+            { time: 0, value: adjRightSplitVal, easing: 'bezier', handleIn: undefined, handleOut: rightOut },
+            { ...next, time: next.time - splitLocalTime, handleIn: rightIn }
+          )
+        }
+        for (let j = i + 2; j < sorted.length; j++) {
+          right.push({ ...sorted[j], time: Math.max(0, sorted[j].time - splitLocalTime) })
+        }
+        return { left, right }
+      }
+      left.push({ ...cur })
+    }
+  }
+  return { left, right }
+}
+
+export function shiftClipKeyframesHead(
+  keyframes: Record<string, KeyframePoint[]> | undefined,
+  deltaSec: number
+): Record<string, KeyframePoint[]> | undefined {
+  if (!keyframes || Math.abs(deltaSec) <= 1e-7) return keyframes
+  if (deltaSec < 0) {
+    // Extended head earlier: shift all existing keyframes right by |deltaSec|
+    const out: Record<string, KeyframePoint[]> = {}
+    for (const [k, pts] of Object.entries(keyframes)) {
+      if (Array.isArray(pts) && pts.length > 0) {
+        out[k] = pts.map((p) => ({ ...p, time: Math.max(0, p.time - deltaSec) }))
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined
+  }
+  const out: Record<string, KeyframePoint[]> = {}
+  for (const [k, pts] of Object.entries(keyframes)) {
+    if (!Array.isArray(pts) || pts.length === 0) continue
+    const res = splitClipKeyframeTrack(pts, deltaSec)
+    if (res.right.length > 0) out[k] = res.right
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+export function fitClipKeyframesTail(
+  keyframes: Record<string, KeyframePoint[]> | undefined,
+  newDuration: number
+): Record<string, KeyframePoint[]> | undefined {
+  if (!keyframes) return undefined
+  const out: Record<string, KeyframePoint[]> = {}
+  for (const [k, pts] of Object.entries(keyframes)) {
+    if (!Array.isArray(pts) || pts.length === 0) continue
+    const res = splitClipKeyframeTrack(pts, newDuration)
+    if (res.left.length > 0) out[k] = res.left
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 export function trimClipHeadTo(c: Clip, newStart: number): Clip {
   const oldEnd = c.start + c.duration
   const clampedStart = Math.max(0, Math.min(oldEnd - 1e-4, newStart))
   const delta = clampedStart - c.start
   const nextDur = Math.max(1e-4, oldEnd - clampedStart)
   const nextSource = clipPlaysSource(c) ? Math.max(0, clipSourceTimeAt(c, clampedStart)) : c.sourceStart
+  const nextKeyframes = c.keyframes ? shiftClipKeyframesHead(c.keyframes, delta) : undefined
   return clampClipFades({
     ...c,
     start: clampedStart,
     duration: nextDur,
     sourceStart: nextSource,
-    transform: shiftClipTransform(c.transform, delta, nextDur)
+    transform: shiftClipTransform(c.transform, delta, nextDur),
+    ...(c.keyframes ? { keyframes: nextKeyframes } : {})
   })
 }
 
 export function trimClipTailTo(c: Clip, newEnd: number): Clip {
   const nextDur = Math.max(1e-4, newEnd - c.start)
+  const nextKeyframes = c.keyframes ? fitClipKeyframesTail(c.keyframes, nextDur) : undefined
   return clampClipFades({
     ...c,
     duration: nextDur,
-    transform: fitClipTransform(c.transform, nextDur)
+    transform: fitClipTransform(c.transform, nextDur),
+    ...(c.keyframes ? { keyframes: nextKeyframes } : {})
   })
 }
 
@@ -1016,7 +1366,38 @@ export function cloneClipDeep(c: Clip): Clip {
     levels: c.levels ? { ...c.levels } : undefined,
     dropShadow: c.dropShadow ? { ...c.dropShadow, color: { ...c.dropShadow.color } } : undefined,
     greenScreen: c.greenScreen ? { ...c.greenScreen } : undefined,
-    voiceIsolation: c.voiceIsolation ? { ...c.voiceIsolation } : undefined
+    voiceIsolation: c.voiceIsolation ? { ...c.voiceIsolation } : undefined,
+    ...(c.fxStack
+      ? {
+          fxStack: c.fxStack.map((fx) => ({
+            ...fx,
+            ...(fx.params ? { params: { ...fx.params } } : {})
+          }))
+        }
+      : {}),
+    ...(c.keyframes
+      ? {
+          keyframes: Object.fromEntries(
+            Object.entries(c.keyframes).map(([k, pts]) => [
+              k,
+              pts.map((pt) => ({
+                ...pt,
+                ...(pt.handleOut ? { handleOut: [pt.handleOut[0], pt.handleOut[1]] as [number, number] } : {}),
+                ...(pt.handleIn ? { handleIn: [pt.handleIn[0], pt.handleIn[1]] as [number, number] } : {})
+              }))
+            ])
+          )
+        }
+      : {}),
+    ...(c.flexCrop ? { flexCrop: { ...c.flexCrop } } : {}),
+    ...(c.backgroundFill
+      ? {
+          backgroundFill: {
+            ...c.backgroundFill,
+            ...(c.backgroundFill.color ? { color: { ...c.backgroundFill.color } } : {})
+          }
+        }
+      : {})
   }
 }
 
@@ -1509,6 +1890,10 @@ export function applyTimelineTrimClipsToProject(
       if (isHead && nextTf) nextTf = shiftClipTransform(nextTf, ed.start - origin.start, nextDur)
       else if (isTail && nextTf) nextTf = fitClipTransform(nextTf, nextDur)
 
+      let nextKf = origin.keyframes
+      if (isHead && nextKf) nextKf = shiftClipKeyframesHead(nextKf, ed.start - origin.start)
+      else if (isTail && nextKf) nextKf = fitClipKeyframesTail(nextKf, nextDur)
+
       const isStickyLeft = Boolean(stickyTrackId && stickySide === 'left' && (c.trackID === stickyTrackId || edits.length > 1))
       const finalStart = isStickyLeft ? Math.max(0, origin.start) : Math.max(0, ed.start)
       return clampClipFades({
@@ -1516,7 +1901,8 @@ export function applyTimelineTrimClipsToProject(
         start: finalStart,
         duration: nextDur,
         sourceStart: computedSource,
-        transform: nextTf
+        transform: nextTf,
+        ...(origin.keyframes ? { keyframes: nextKf } : {})
       })
     })
   }
@@ -1766,10 +2152,16 @@ export function normalizeLoadedProject(raw: Project): Project {
       const zMode = nextTf.zoom ? normalizeMoveMode(nextTf.zoom.mode) : undefined
       const xMode = nextTf.xMove ? normalizeMoveMode(nextTf.xMove.mode) : undefined
       const yMode = nextTf.yMove ? normalizeMoveMode(nextTf.yMove.mode) : undefined
+      const hasDefRot = nextTf.rotation !== undefined && Math.abs(nextTf.rotation) < 1e-4
+      const hasDefSx = nextTf.scaleX !== undefined && Math.abs(nextTf.scaleX - 1) < 1e-4
+      const hasDefSy = nextTf.scaleY !== undefined && Math.abs(nextTf.scaleY - 1) < 1e-4
       if (
         (nextTf.zoom && zMode !== nextTf.zoom.mode) ||
         (nextTf.xMove && xMode !== nextTf.xMove.mode) ||
-        (nextTf.yMove && yMode !== nextTf.yMove.mode)
+        (nextTf.yMove && yMode !== nextTf.yMove.mode) ||
+        hasDefRot ||
+        hasDefSx ||
+        hasDefSy
       ) {
         nextTf = {
           ...nextTf,
@@ -1777,6 +2169,9 @@ export function normalizeLoadedProject(raw: Project): Project {
           xMove: nextTf.xMove ? { ...nextTf.xMove, mode: xMode! } : undefined,
           yMove: nextTf.yMove ? { ...nextTf.yMove, mode: yMode! } : undefined
         }
+        if (hasDefRot) delete nextTf.rotation
+        if (hasDefSx) delete nextTf.scaleX
+        if (hasDefSy) delete nextTf.scaleY
         changed = true
       }
     }
@@ -1794,13 +2189,93 @@ export function normalizeLoadedProject(raw: Project): Project {
       nextLevels = { ...nextLevels, midtones: 1.0 }
       changed = true
     }
+    let nextTrans = c.transitionIn
+    if (nextTrans) {
+      const normKind = normalizeProjectTransitionKind(nextTrans.kind)
+      if (normKind !== nextTrans.kind) {
+        nextTrans = { ...nextTrans, kind: normKind }
+        changed = true
+      }
+    }
+
+    // Strip empty / zero-default Wave 2 clip fields so legacy .room parity stays 100% clean
+    const dropEmptyFx = Array.isArray(c.fxStack) && c.fxStack.length === 0
+    let cleanedKf: Record<string, KeyframePoint[]> | undefined = c.keyframes
+    let kfChanged = false
+    if (c.keyframes && typeof c.keyframes === 'object') {
+      const keptKf: Record<string, KeyframePoint[]> = {}
+      let rawCount = 0
+      for (const [k, pts] of Object.entries(c.keyframes)) {
+        rawCount += 1
+        if (Array.isArray(pts) && pts.length > 0) keptKf[k] = pts
+      }
+      if (Object.keys(keptKf).length === 0) {
+        cleanedKf = undefined
+        kfChanged = true
+      } else if (Object.keys(keptKf).length !== rawCount) {
+        cleanedKf = keptKf
+        kfChanged = true
+      }
+    }
+    let nextCrop = c.flexCrop
+    let cropChanged = false
+    let dropZeroCrop = false
+    if (c.flexCrop) {
+      const top = Math.max(0, Math.min(0.49, Number.isFinite(c.flexCrop.top) ? c.flexCrop.top : 0))
+      const bottom = Math.max(0, Math.min(0.49, Number.isFinite(c.flexCrop.bottom) ? c.flexCrop.bottom : 0))
+      const left = Math.max(0, Math.min(0.49, Number.isFinite(c.flexCrop.left) ? c.flexCrop.left : 0))
+      const right = Math.max(0, Math.min(0.49, Number.isFinite(c.flexCrop.right) ? c.flexCrop.right : 0))
+      const rawR =
+        typeof c.flexCrop.cornerRadius === 'number' && Number.isFinite(c.flexCrop.cornerRadius)
+          ? Math.max(0, Math.min(0.5, c.flexCrop.cornerRadius))
+          : 0
+      if (top < 1e-4 && bottom < 1e-4 && left < 1e-4 && right < 1e-4 && rawR < 1e-4) {
+        dropZeroCrop = true
+        nextCrop = undefined
+        cropChanged = true
+      } else {
+        const clampedCrop: ClipFlexCrop = {
+          top,
+          bottom,
+          left,
+          right,
+          ...(rawR >= 1e-4 ? { cornerRadius: rawR } : {})
+        }
+        if (
+          Math.abs(top - c.flexCrop.top) > 1e-6 ||
+          Math.abs(bottom - c.flexCrop.bottom) > 1e-6 ||
+          Math.abs(left - c.flexCrop.left) > 1e-6 ||
+          Math.abs(right - c.flexCrop.right) > 1e-6 ||
+          (c.flexCrop.cornerRadius ?? 0) !== (clampedCrop.cornerRadius ?? 0) ||
+          (rawR < 1e-4 && 'cornerRadius' in c.flexCrop)
+        ) {
+          nextCrop = clampedCrop
+          cropChanged = true
+        }
+      }
+    }
+    const dropNoneBgFill = Boolean(c.backgroundFill) && c.backgroundFill!.mode === 'none'
+
+    if (dropEmptyFx || kfChanged || cropChanged || dropZeroCrop || dropNoneBgFill) {
+      changed = true
+    }
     if (!changed) return c
-    return {
+    const outClip: Clip = {
       ...c,
       ...(nextTf ? { transform: nextTf } : {}),
       ...(nextMask ? { mask: nextMask } : {}),
-      ...(nextLevels ? { levels: nextLevels } : {})
+      ...(nextLevels ? { levels: nextLevels } : {}),
+      ...(nextTrans ? { transitionIn: nextTrans } : {}),
+      ...(nextCrop ? { flexCrop: nextCrop } : {})
     }
+    if (dropEmptyFx) delete outClip.fxStack
+    if (kfChanged) {
+      if (cleanedKf) outClip.keyframes = cleanedKf
+      else delete outClip.keyframes
+    }
+    if (dropZeroCrop) delete outClip.flexCrop
+    if (dropNoneBgFill) delete outClip.backgroundFill
+    return outClip
   })
 
   const nextHistory = normalizeMagicHistory(raw.magicHistory)
@@ -1821,13 +2296,17 @@ export function normalizeLoadedProject(raw: Project): Project {
         }
       })
     : undefined
-  return {
+  const outProject: Project = {
     ...raw,
     clips: nextClips,
     ...(nextFolders ? { folders: nextFolders } : {}),
     ...(nextCaptions ? { captions: nextCaptions } : {}),
     ...(nextHistory ? { magicHistory: nextHistory } : raw.magicHistory ? { magicHistory: undefined } : {})
   }
+  if (Array.isArray(outProject.multicamGroups) && outProject.multicamGroups.length === 0) {
+    delete outProject.multicamGroups
+  }
+  return outProject
 }
 
 // ---------- Overwrite Overlap Resolution (1:1 Editroom Project.resolveOverlaps) ----------
@@ -2149,8 +2628,22 @@ export function freezeClipAtPlayhead(
     fadeIn: 0,
     fadeOut: 0,
     transitionIn: undefined,
+    keyframes: undefined,
     transform: baseClone.transform
-      ? { scale: baseClone.transform.scale, x: baseClone.transform.x, y: baseClone.transform.y }
+      ? {
+          scale: baseClone.transform.scale,
+          x: baseClone.transform.x,
+          y: baseClone.transform.y,
+          ...(baseClone.transform.rotation !== undefined && Math.abs(baseClone.transform.rotation) > 1e-4
+            ? { rotation: baseClone.transform.rotation }
+            : {}),
+          ...(baseClone.transform.scaleX !== undefined && Math.abs(baseClone.transform.scaleX - 1) > 1e-4
+            ? { scaleX: baseClone.transform.scaleX }
+            : {}),
+          ...(baseClone.transform.scaleY !== undefined && Math.abs(baseClone.transform.scaleY - 1) > 1e-4
+            ? { scaleY: baseClone.transform.scaleY }
+            : {})
+        }
       : undefined
   }
 
@@ -2244,6 +2737,9 @@ export interface CopiedClipAttributes {
     mask?: ClipMask
     greenScreen?: ChromaKey
     dropShadow?: DropShadow
+    fxStack?: FxEffectItem[]
+    flexCrop?: ClipFlexCrop
+    backgroundFill?: ClipBackgroundFill
   }
   transform?: ClipTransform
   audio?: {
@@ -2272,7 +2768,12 @@ export function extractClipAttributes(
       levels: clip.levels ? { ...clip.levels } : undefined,
       mask: clip.mask ? { ...clip.mask } : undefined,
       greenScreen: clip.greenScreen ? { ...clip.greenScreen } : undefined,
-      dropShadow: clip.dropShadow ? { ...clip.dropShadow, color: { ...clip.dropShadow.color } } : undefined
+      dropShadow: clip.dropShadow ? { ...clip.dropShadow, color: { ...clip.dropShadow.color } } : undefined,
+      fxStack: clip.fxStack ? (JSON.parse(JSON.stringify(clip.fxStack)) as FxEffectItem[]) : undefined,
+      flexCrop: clip.flexCrop ? { ...clip.flexCrop } : undefined,
+      backgroundFill: clip.backgroundFill
+        ? { ...clip.backgroundFill, ...(clip.backgroundFill.color ? { color: { ...clip.backgroundFill.color } } : {}) }
+        : undefined
     }
   }
   if (catSet.has('transform') && clip.transform) {
@@ -2327,6 +2828,18 @@ export function applyClipAttributesToProject(
       next.dropShadow = copied.effects.dropShadow
         ? { ...copied.effects.dropShadow, color: { ...copied.effects.dropShadow.color } }
         : undefined
+      next.fxStack =
+        copied.effects.fxStack && copied.effects.fxStack.length > 0
+          ? (JSON.parse(JSON.stringify(copied.effects.fxStack)) as FxEffectItem[])
+          : undefined
+      next.flexCrop = copied.effects.flexCrop ? { ...copied.effects.flexCrop } : undefined
+      next.backgroundFill =
+        copied.effects.backgroundFill && copied.effects.backgroundFill.mode !== 'none'
+          ? {
+              ...copied.effects.backgroundFill,
+              ...(copied.effects.backgroundFill.color ? { color: { ...copied.effects.backgroundFill.color } } : {})
+            }
+          : undefined
       changed = true
     }
     if (catSet.has('transform') && isVisual && copied.transform) {
@@ -2638,5 +3151,79 @@ export function computeScopesFromRgba(rgba: Uint8Array, width: number, height: n
       clippedWhitePct: clipWhite * inv * 100,
       colorCast
     }
+  }
+}
+
+/**
+ * Wave 2 (v2.0.0) Slip Edit: slides `sourceStart` by `deltaSec` without moving `clip.start` or changing `clip.duration`.
+ * Linked audio/video partners via `linkID` slip in lockstep using their shared valid source headroom intersection;
+ * locked tracks block slipping for the entire linked group so A/V never desynchronizes.
+ */
+export function slipProjectClip(
+  p: Project,
+  clipId: string,
+  deltaSec: number
+): { project: Project; appliedDeltaSec: number; affectedClipIds: string[] } {
+  const target = p.clips.find((c) => c.id === clipId)
+  if (!target || !clipPlaysSource(target) || isTrackLocked(p, target.trackID)) {
+    return { project: p, appliedDeltaSec: 0, affectedClipIds: [] }
+  }
+  if (!Number.isFinite(deltaSec) || Math.abs(deltaSec) < 1e-6) {
+    return { project: p, appliedDeltaSec: 0, affectedClipIds: [] }
+  }
+
+  const group: Clip[] = [target]
+  if (target.linkID) {
+    for (const c of p.clips) {
+      if (c.id !== target.id && c.linkID === target.linkID) {
+        if (isTrackLocked(p, c.trackID)) {
+          return { project: p, appliedDeltaSec: 0, affectedClipIds: [] }
+        }
+        if (clipPlaysSource(c)) group.push(c)
+      }
+    }
+  }
+
+  const assetById = new Map(p.assets.map((a) => [a.id, a]))
+  let minDelta = Number.NEGATIVE_INFINITY
+  let maxDelta = Number.POSITIVE_INFINITY
+  for (const c of group) {
+    const asset = c.assetID ? assetById.get(c.assetID) : undefined
+    const srcSpan = clipSourceLength(c)
+    minDelta = Math.max(minDelta, -Math.max(0, c.sourceStart))
+    if (asset && Number.isFinite(asset.duration) && asset.duration > 0) {
+      maxDelta = Math.min(maxDelta, Math.max(0, asset.duration - (c.sourceStart + srcSpan)))
+    }
+  }
+
+  const appliedDelta = Math.max(minDelta, Math.min(maxDelta, deltaSec))
+  if (!Number.isFinite(appliedDelta) || Math.abs(appliedDelta) < 1e-6) {
+    return { project: p, appliedDeltaSec: 0, affectedClipIds: [] }
+  }
+
+  const groupIds = new Set(group.map((c) => c.id))
+  const nextClips = p.clips.map((c) => {
+    if (!groupIds.has(c.id)) return c
+    const nextSourceStart = Math.max(0, c.sourceStart + appliedDelta)
+    const nextRamp = c.ramp
+      ? {
+          ...c.ramp,
+          inFrom: Math.max(0, c.ramp.inFrom + appliedDelta),
+          inTo: Math.max(0, c.ramp.inTo + appliedDelta),
+          outFrom: Math.max(0, c.ramp.outFrom + appliedDelta),
+          outTo: Math.max(0, c.ramp.outTo + appliedDelta)
+        }
+      : undefined
+    return {
+      ...c,
+      sourceStart: nextSourceStart,
+      ...(nextRamp ? { ramp: nextRamp } : {})
+    }
+  })
+
+  return {
+    project: { ...p, clips: nextClips },
+    appliedDeltaSec: appliedDelta,
+    affectedClipIds: Array.from(groupIds)
   }
 }

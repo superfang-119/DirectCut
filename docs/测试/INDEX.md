@@ -1,10 +1,10 @@
-# 测试文档索引（`v1.9.0`）
+# 测试文档索引（`v2.0.0`）
 
 ## 已完成
-- [01-无头自测与验收基线.md](01-无头自测与验收基线.md) — 继承原版 `SelfTest.swift` 思想的 `directcut-cli --selftest` 全量断言矩阵（`v1.9.0` 最新已扩展至 **242/242** 连续 3/3 轮全绿）
-- [02-56工具MCP多智能体全功能自动化测试报告.md](02-56工具MCP多智能体全功能自动化测试报告.md) — 3 智能体全量 HTTP MCP 实战验收、NVENC/WAV/FCPXML 导出核验与 6 项真 Bug 根治回归报告（`v1.9.0` 最新已扩展至 **77/77 工具** & 双模式 `test:mcp` 74/74、`test:mcp:full` 77/77 全绿强制 100% 覆盖）
+- [01-无头自测与验收基线.md](01-无头自测与验收基线.md) — 继承原版 `SelfTest.swift` 思想的 `directcut-cli --selftest` 全量断言矩阵（`v2.0.0` 最新已扩展至 **252/252** 连续 2/2 轮全绿）
+- [02-56工具MCP多智能体全功能自动化测试报告.md](02-56工具MCP多智能体全功能自动化测试报告.md) — 3 智能体全量 HTTP MCP 实战验收、NVENC/WAV/FCPXML 导出核验与 6 项真 Bug 根治回归报告（`v2.0.0` 最新已扩展至 **82/82 工具** & 双模式 `test:mcp` 81/81、`test:mcp:full` 84/84 全绿强制 100% 覆盖）
 - [03-色卡与多格式回归报告.md](03-色卡与多格式回归报告.md) — `--format-check`（`Film print` 6 色卡+256 灰阶 `max_abs_err=1/255` + H.264/HEVC 16:9 & 9:16 往返 + 10-bit HLG/PQ 6 色块双 PASS）
-- [04-4K60实时合成与倒放基准数据.md](04-4K60实时合成与倒放基准数据.md) — `--bench` 实机基准基线（`v1.9.0` 最新见 `18-DirectCut-v1.9.0全栈9大门禁与77工具100%覆盖验收报告.md`）
+- [04-4K60实时合成与倒放基准数据.md](04-4K60实时合成与倒放基准数据.md) — `--bench` 实机基准基线（`v2.0.0` 最新见 `19-DirectCut-v2.0.0全栈9大门禁与82工具100%覆盖验收报告.md`）
 - [05-v1.1.0全量自测验收总报告.md](05-v1.1.0全量自测验收总报告.md) — `v1.1.0` 完整双轨自测验收总文档（147/147 `--selftest`、31/31 `test:mcp:full`）
 - [06-v1.2.0全量自测验收报告.md](06-v1.2.0全量自测验收报告.md) — **`v1.2.0` 全量双轨自测验收报告**：155/155 `--selftest`、36/36 `test:mcp:full`（64 工具）、6 分辨率 × 6 语种 DOM 几何 0 溢出
 - [07-AI操作特色动画双轨自测与真机视觉审片报告.md](07-AI操作特色动画双轨自测与真机视觉审片报告.md) — **Editroom AI 操作特色动画 1:1 复刻专项验收**：158/158 `--selftest`、35/35 `pnpm test:mcp`、`1440×900` 6 帧原图通过
@@ -19,6 +19,7 @@
 - [16-v1.7.0全栈9大门禁与CDP点击级UI审片报告.md](16-v1.7.0全栈9大门禁与CDP点击级UI审片报告.md) — **`v1.7.0` 全栈 9 大门禁与 CDP 点击级 UI 审片报告**：`make-icon --check` PASS、`release:dry-run` PASS、前端单测 **29/29**、`typecheck+build` **0 err**、**214/214** `--selftest`、`--format-check` 10-bit HLG/PQ 双 PASS、`--bench` 4K 3 层 Staging Ring **`119.61 fps`** (+42.6%) / 1080p 预览 **`149.33 fps`** / `ScrubCache` **`1,153.00 fps`**、**62/62** `test:mcp:full`（`41.41s`）、**9/9** `test:ui` 纯 Node CDP 点击级桌面 UI 自动化（`11.51s`）及 8 张原图终审全绿
 - [17-v1.8.0全栈9大门禁与72工具100%覆盖验收报告.md](17-v1.8.0全栈9大门禁与72工具100%覆盖验收报告.md) — **`v1.8.0` 全栈 9 大门禁与 72 工具 100% 覆盖验收报告**：`make-icon --check` PASS、`release:dry-run` PASS、前端单测 **31/31**、`typecheck+build` **0 err**、**227/227** `--selftest`、`--format-check` 10-bit HLG/PQ 双 PASS、`--bench` 4K 3 层 Staging Ring **`101.80 fps`** (+56.2%) / 1080p 预览 **`153.31 fps`** / `ScrubCache` **`1,137.52 fps`**、双模式 **`test:mcp` 68/68 & `test:mcp:full` 71/71 均达 `called=72/72 missing=none`**、**9/9** `test:ui`（`11.10s`）及原图终审全绿
 - [18-DirectCut-v1.9.0全栈9大门禁与77工具100%覆盖验收报告.md](18-DirectCut-v1.9.0全栈9大门禁与77工具100%覆盖验收报告.md) — **`DirectCut v1.9.0`（Wave 1）全栈 9 大门禁与 77 工具 100% 覆盖验收报告**：`selftest` 连续 3/3 轮 **242/242**、`format-check` Film Print MAE `0.3093` + 10-bit HLG/PQ、`bench` 4K Dual-Slot **`141.74 fps`** / 1080p **`198.99 fps`** / `ScrubCache` **`1,402.17 fps`**、`typecheck+build` **0 err**、`test:unit` **43/43**、`make-icon` & `release:dry-run v1.9.0` PASS、双模式 **`test:mcp` 74/74 & `test:mcp:full` 77/77 均达 `called=77/77 missing=none`**、`test:ui` **10/10**（0 errors）及 6 张原图终审全绿
+- [19-DirectCut-v2.0.0全栈9大门禁与82工具100%覆盖验收报告.md](19-DirectCut-v2.0.0全栈9大门禁与82工具100%覆盖验收报告.md) — **`DirectCut v2.0.0`（Wave 2）全栈 9 大门禁与 82 工具 100% 覆盖验收报告**：`selftest` ×2 **252/252**、`format-check` Film Print MAE `0.3093` + 10-bit HLG/PQ、`bench` 4K Dual-Slot **`144.13 fps`** / 1080p **`199.89 fps`** / `ScrubCache` **`1,305.73 fps`**、`typecheck+build` **0 err**、`test:unit` **50/50**、`make-icon` & `release:dry-run v2.0.0` PASS、双模式 **`test:mcp` 81/81 & `test:mcp:full` 84/84 均达 `called=82/82 missing=none`**、`test:ui` **11/11**（0 errors）及 6 张原图终审全绿
 
 ## 未完成
-- `DirectCut v1.9.0`（Wave 1）全栈 9 大验收门禁与 77/77 工具 100% 强制覆盖验收报告已全部归档完毕。
+- `DirectCut v2.0.0`（Wave 2）全栈 9 大验收门禁与 82/82 工具 100% 强制覆盖验收报告已全部归档完毕。

@@ -1,9 +1,20 @@
-import React, { useState } from 'react'
+import React, { useMemo, useState } from 'react'
+import {
+  CAPTION_ANCHORS,
+  CAPTION_MOTIONS,
+  CAPTION_STYLE_PRESETS,
+  computeCaptionTranslationFingerprint,
+  isCaptionTranslationStale,
+  type CaptionAnchorKind,
+  type CaptionMotionKind
+} from '../../../shared/wave2Catalog'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
+  buildDynamicCaptionBlocks,
   defaultCaptionTrack,
+  normalizeLoadedProject,
   resolveCaptionOutline,
   type CaptionOverride,
   type CaptionTrack,
@@ -21,6 +32,10 @@ interface InspectorCaptionsProps {
   onCommit: () => void
   onSeek?: (timeSec: number) => void
   onToast?: (msg: string) => void
+  onAvoidFaceSafeZone?: () => Promise<void> | void
+  showSafeZones?: boolean
+  onToggleSafeZones?: () => void
+  transcriptsByPath?: Record<string, Array<{ start: number; end: number; text: string }>>
 }
 
 export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
@@ -32,11 +47,16 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   onLiveProject,
   onCommit,
   onSeek,
-  onToast
+  onToast,
+  onAvoidFaceSafeZone,
+  showSafeZones,
+  onToggleSafeZones,
+  transcriptsByPath
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
   const wb = getWaveBTranslations(language)
+  const zh = language.toLowerCase().startsWith('zh')
 
   const [overrideTimeStr, setOverrideTimeStr] = useState('0.00')
   const [overrideText, setOverrideText] = useState('')
@@ -44,12 +64,87 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   const [fixTo, setFixTo] = useState('')
   const [asrLang, setAsrLang] = useState<string>('auto')
   const [asrBusy, setAsrBusy] = useState(false)
+  const [avoidBusy, setAvoidBusy] = useState(false)
+  const [showAllPresets, setShowAllPresets] = useState(false)
 
   const captions: CaptionTrack | undefined = project.captions
   const overrides: CaptionOverride[] = captions?.overrides ?? []
   const fixesEntries = Object.entries(project.captionFixes ?? {}).filter(
     (entry): entry is [string, string] => typeof entry[1] === 'string'
   )
+
+  const currentFingerprint = useMemo(() => {
+    const asrLines =
+      overrides.length === 0
+        ? buildDynamicCaptionBlocks(project, transcriptsByPath ?? {})
+            .filter((b) => b.source === 'transcript')
+            .map((b) => ({ start: b.start, text: b.text }))
+        : undefined
+    return computeCaptionTranslationFingerprint(overrides, asrLines, project.captionFixes)
+  }, [overrides, project, transcriptsByPath])
+  const bilingualStale = isCaptionTranslationStale(
+    captions?.style.bilingualEnabled,
+    captions?.style.translationFingerprint,
+    currentFingerprint
+  )
+
+  const applyCaptionPreset = (presetId: string): void => {
+    const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === presetId)
+    if (!preset) return
+    onMutateProject((prev) => {
+      const cap = prev.captions ?? defaultCaptionTrack()
+      return {
+        ...prev,
+        captions: {
+          ...cap,
+          hidden: false,
+          style: {
+            ...cap.style,
+            preset: preset.id,
+            size: preset.size,
+            y: preset.y,
+            highlight: preset.highlight,
+            textColor: { ...preset.textColor },
+            highlightColor: { ...preset.highlightColor },
+            outline: preset.outline,
+            outlineWidth: preset.outlineWidth,
+            outlineColor: { ...preset.outlineColor },
+            ...(preset.pillBg
+              ? { pillBg: true, pillColor: { ...preset.pillColor }, pillRadius: preset.pillRadius }
+              : { pillBg: undefined, pillColor: undefined, pillRadius: undefined }),
+            motion: preset.motion === 'none' ? undefined : preset.motion,
+            anchor: preset.anchor
+          }
+        }
+      }
+    })
+    onToast?.(zh ? `已套用字幕模板：${preset.nameZh}` : `Applied caption preset: ${preset.nameEn}`)
+  }
+
+  const handleAvoidFace = async (): Promise<void> => {
+    if (avoidBusy) return
+    setAvoidBusy(true)
+    try {
+      if (onAvoidFaceSafeZone) {
+        await onAvoidFaceSafeZone()
+      } else if (window.directCut?.callMcpTool) {
+        const res = await window.directCut.callMcpTool('track_and_safe_zones', {
+          action: 'apply_caption_avoidance',
+          time: playheadRef.current
+        })
+        if (res?.ok && res.updatedRoomJson) {
+          const parsed = JSON.parse(res.updatedRoomJson) as { project?: Project }
+          const nextProj = normalizeLoadedProject((parsed.project ?? parsed) as Project)
+          onMutateProject(() => nextProj)
+          onToast?.(zh ? '已完成人脸安全区自动避让落位' : 'Applied face-safe caption placement')
+        } else {
+          onToast?.(res?.error || (zh ? '避脸避让分析未返回修改' : 'Safe-zone avoidance unchanged'))
+        }
+      }
+    } finally {
+      setAvoidBusy(false)
+    }
+  }
 
   const ensureEnabled = (): void => {
     onMutateProject((prev) => {
@@ -280,6 +375,224 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
 
       {captions && (
         <>
+          {/* Wave 2: 18 Viral Caption Style Templates */}
+          <div className="caption-subblock" style={{ marginBottom: 8 }}>
+            <div className="caption-subhead">
+              <span>{zh ? `爆款字幕模板 (${CAPTION_STYLE_PRESETS.length})` : `Viral Presets (${CAPTION_STYLE_PRESETS.length})`}</span>
+              <div style={{ display: 'flex', gap: 4 }}>
+                {onToggleSafeZones && (
+                  <button
+                    type="button"
+                    className={`tool-btn ${showSafeZones ? 'active' : ''}`}
+                    style={{ height: 18, fontSize: 10, padding: '0 5px' }}
+                    onClick={onToggleSafeZones}
+                    title={zh ? '切换 18×32 安全区绿框显示' : 'Toggle 18×32 safe-zone overlay'}
+                  >
+                    {zh ? '安全区' : 'Safe'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ height: 18, fontSize: 10, padding: '0 5px' }}
+                  disabled={avoidBusy}
+                  onClick={() => void handleAvoidFace()}
+                  title={zh ? 'AI 自动检测人脸并调整字幕安全区位置' : 'Auto-place captions avoiding faces'}
+                >
+                  {avoidBusy ? '...' : zh ? '避脸落位' : 'Avoid Face'}
+                </button>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ height: 18, fontSize: 10, padding: '0 5px' }}
+                  onClick={() => setShowAllPresets((v) => !v)}
+                >
+                  {showAllPresets ? (zh ? '收起' : 'Less') : zh ? '全部18套' : 'All 18'}
+                </button>
+              </div>
+            </div>
+            <div className="caption-preset-grid" data-testid="caption-preset-grid">
+              {(showAllPresets ? CAPTION_STYLE_PRESETS : CAPTION_STYLE_PRESETS.slice(0, 6)).map((preset) => {
+                const active = (captions.style.preset || 'default') === preset.id
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`caption-preset-chip${active ? ' active' : ''}`}
+                    data-testid={`caption-preset-${preset.id}`}
+                    style={{ background: preset.previewBg, color: preset.previewText }}
+                    onClick={() => applyCaptionPreset(preset.id)}
+                    title={`${preset.nameEn} / ${preset.nameZh}`}
+                  >
+                    <span className="caption-preset-sample">
+                      Aa <strong style={{ color: preset.previewAccent }}>Hi</strong>
+                    </span>
+                    <span className="caption-preset-label">{zh ? preset.nameZh : preset.nameEn}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Wave 2: Motion + 3×3 Anchor Grid */}
+          <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
+            <span style={{ color: 'var(--text-dim)' }}>{zh ? '入场动效' : 'Motion'}</span>
+            <select
+              className="search-box"
+              style={{ margin: 0, height: 22, fontSize: 10.5, padding: '0 6px' }}
+              value={captions.style.motion ?? 'none'}
+              onChange={(e) => {
+                const nextMotion = e.target.value as CaptionMotionKind
+                updateStyleLive({ motion: nextMotion === 'none' ? undefined : nextMotion }, true)
+              }}
+            >
+              {CAPTION_MOTIONS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {zh ? m.nameZh : m.nameEn}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="caption-anchor-row">
+            <span style={{ color: 'var(--text-dim)', fontSize: 11 }}>{zh ? '3×3 锚点' : 'Anchor 3×3'}</span>
+            <div className="caption-anchor-grid" data-testid="caption-anchor-grid">
+              {CAPTION_ANCHORS.map((anc) => {
+                const isAct = (captions.style.anchor ?? 'bottom_center') === anc.id
+                return (
+                  <button
+                    key={anc.id}
+                    type="button"
+                    className={`caption-anchor-cell${isAct ? ' active' : ''}`}
+                    title={zh ? anc.labelZh : anc.labelEn}
+                    onClick={() =>
+                      updateStyleLive({ anchor: anc.id as CaptionAnchorKind, y: anc.defaultY }, true)
+                    }
+                  />
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Wave 2: Pill Backdrop */}
+          <div className="inspector-subrow" style={{ marginTop: 4, marginBottom: 4 }}>
+            <label className="inspector-check">
+              <input
+                type="checkbox"
+                checked={Boolean(captions.style.pillBg)}
+                onChange={(e) =>
+                  updateStyleLive(
+                    e.target.checked
+                      ? {
+                          pillBg: true,
+                          pillColor: captions.style.pillColor ?? { r: 0.06, g: 0.07, b: 0.1, a: 0.82 },
+                          pillRadius: captions.style.pillRadius ?? 12
+                        }
+                      : {
+                          pillBg: undefined,
+                          pillColor: undefined,
+                          pillRadius: undefined
+                        },
+                    true
+                  )
+                }
+              />
+              <span>{zh ? '胶囊底块' : 'Pill Backdrop'}</span>
+            </label>
+            <label className="inspector-check">
+              <input
+                type="checkbox"
+                checked={Boolean(captions.style.bilingualEnabled)}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    updateStyleLive(
+                      {
+                        bilingualEnabled: true,
+                        ...(!captions.style.translationFingerprint
+                          ? { translationFingerprint: currentFingerprint }
+                          : {})
+                      },
+                      true
+                    )
+                  } else {
+                    const hasLines = Boolean(
+                      captions.style.bilingualLines &&
+                        Object.values(captions.style.bilingualLines).some((v) => v.trim().length > 0)
+                    )
+                    updateStyleLive(
+                      {
+                        bilingualEnabled: undefined,
+                        translationFingerprint: undefined,
+                        ...(hasLines ? {} : { bilingualLines: undefined })
+                      },
+                      true
+                    )
+                  }
+                }}
+              />
+              <span>{zh ? '双语副轨' : 'Bilingual'}</span>
+            </label>
+          </div>
+
+          {captions.style.pillBg && (
+            <>
+              <div className="param-row" style={{ gridTemplateColumns: '76px 30px 1fr' }}>
+                <span style={{ color: 'var(--text-dim)' }}>{zh ? '底块颜色' : 'Pill Color'}</span>
+                <input
+                  type="color"
+                  className="color-picker-input"
+                  value={rgbaToHex(captions.style.pillColor ?? { r: 0.06, g: 0.07, b: 0.1, a: 0.82 })}
+                  onChange={(e) =>
+                    updateStyleLive({
+                      pillColor: hexToRgba(e.target.value, captions.style.pillColor?.a ?? 0.82)
+                    })
+                  }
+                  onBlur={onCommit}
+                />
+                <span className="param-val mono">
+                  {rgbaToHex(captions.style.pillColor ?? { r: 0.06, g: 0.07, b: 0.1, a: 0.82 }).toUpperCase()}
+                </span>
+              </div>
+              <div className="param-row">
+                <span style={{ color: 'var(--text-dim)' }}>{zh ? '底块圆角' : 'Pill Radius'}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={64}
+                  step={1}
+                  value={Math.max(0, Math.min(64, captions.style.pillRadius ?? 12))}
+                  onChange={(e) => updateStyleLive({ pillRadius: Number(e.target.value) })}
+                  onMouseUp={onCommit}
+                />
+                <span className="param-val mono">{Math.round(Math.max(0, Math.min(64, captions.style.pillRadius ?? 12)))}px</span>
+              </div>
+            </>
+          )}
+
+          {captions.style.bilingualEnabled && (
+            <div className={`caption-bilingual-banner${bilingualStale ? ' stale' : ''}`}>
+              <div style={{ flex: 1 }}>
+                {bilingualStale
+                  ? zh
+                    ? '⚠ 原文已修改，双语副轨译文可能已过期'
+                    : '⚠ Source captions changed — bilingual translation may be stale'
+                  : zh
+                    ? '✓ 双语副轨指纹已同步最新原文'
+                    : '✓ Bilingual subtitle fingerprint is up to date'}
+              </div>
+              {bilingualStale && (
+                <button
+                  type="button"
+                  className="tool-btn active"
+                  style={{ height: 20, fontSize: 10, padding: '0 6px' }}
+                  onClick={() => updateStyleLive({ translationFingerprint: currentFingerprint }, true)}
+                >
+                  {zh ? '同步指纹' : 'Mark Synced'}
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="param-row">
             <span style={{ color: 'var(--text-dim)' }}>{ex.capSize}</span>
             <input
@@ -456,27 +769,55 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
         </div>
         {overrides.length > 0 && (
           <div className="caption-list">
-            {overrides.map((ov) => (
-              <div key={`${ov.time}-${ov.text}`} className="caption-list-row">
-                <button
-                  type="button"
-                  className="caption-time-btn mono"
-                  onClick={() => onSeek?.(ov.time)}
-                  title="Jump to caption time"
-                >
-                  {ov.time.toFixed(2)}s
-                </button>
-                <span className="caption-list-text" title={ov.text}>{ov.text}</span>
-                <button
-                  type="button"
-                  className="caption-del-btn"
-                  onClick={() => handleRemoveOverride(ov.time)}
-                  title="Delete override"
-                >
-                  ×
-                </button>
-              </div>
-            ))}
+            {overrides.map((ov) => {
+              const lineKey = ov.time.toFixed(2)
+              const biVal = captions?.style.bilingualLines?.[lineKey] ?? ''
+              return (
+                <div key={`${ov.time}-${ov.text}`} className="caption-list-item">
+                  <div className="caption-list-row">
+                    <button
+                      type="button"
+                      className="caption-time-btn mono"
+                      onClick={() => onSeek?.(ov.time)}
+                      title="Jump to caption time"
+                    >
+                      {ov.time.toFixed(2)}s
+                    </button>
+                    <span className="caption-list-text" title={ov.text}>{ov.text}</span>
+                    <button
+                      type="button"
+                      className="caption-del-btn"
+                      onClick={() => handleRemoveOverride(ov.time)}
+                      title="Delete override"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  {captions?.style.bilingualEnabled && (
+                    <input
+                      type="text"
+                      className="inspector-input caption-bi-input"
+                      value={biVal}
+                      placeholder={zh ? '输入双语副轨译文...' : 'Bilingual secondary line...'}
+                      onChange={(e) => {
+                        const nextVal = e.target.value
+                        const nextLines = { ...(captions.style.bilingualLines ?? {}) }
+                        if (nextVal.trim().length > 0) {
+                          nextLines[lineKey] = nextVal
+                        } else {
+                          delete nextLines[lineKey]
+                        }
+                        updateStyleLive({
+                          bilingualLines: Object.keys(nextLines).length > 0 ? nextLines : undefined,
+                          translationFingerprint: currentFingerprint
+                        })
+                      }}
+                      onBlur={onCommit}
+                    />
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
       </div>

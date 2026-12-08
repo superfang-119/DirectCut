@@ -63,7 +63,7 @@ export interface EditorShortcutsHandlers {
   onZoomIn?: () => void
   onZoomOut?: () => void
   onZoomFit: () => void
-  onSetTool: (t: 'select' | 'blade') => void
+  onSetTool: (t: 'select' | 'blade' | 'slip') => void
   onToggleSnap: () => void
   onToggleSticky: () => void
   onToggleSkim: () => void
@@ -193,6 +193,9 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
             break
           case 'toolBlade':
             h.onSetTool('blade')
+            break
+          case 'toolSlip':
+            h.onSetTool('slip')
             break
           case 'split': {
             const targets =

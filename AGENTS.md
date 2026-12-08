@@ -10,7 +10,7 @@
 2. **前端单测、类型检查与构建**（改动 `apps/desktop/` 时必跑）：
    - 运行 `pnpm test:unit && pnpm typecheck && pnpm build`（`@directcut/desktop`）零错误通过；改动图标或发版流程时同步运行 `node scripts/make-icon.mjs --check` 与 `pnpm release:dry-run`。
 3. **真实 HTTP MCP 与 CDP 点击级 UI 端到端自测（每次功能开发完毕强制必跑！）**：
-   - 常规功能变动：运行 **`pnpm test:mcp`**（自动拉起隔离的最新版 DirectCut `v1.9.0` Electron 实例，经真实 Streamable HTTP JSON-RPC 2.0 端点校验 **77/77 全软件 MCP 工具**，并强制通过 `MCP.100pct_all_77_tools_called_and_passed` [`called=77/77 missing=none`]、`.room` 与 `.dcut` 双向无损往返、0ms 高频同步竞态、三合一示波器与 64-bin PMF、绿幕/调色/标题/字幕/闪避响度、脚本与文字双轨剪辑、导出 QA、拼图看帧、版本快照、Draft 沙箱、原子回滚、FCPXML/WAV 导出与 DNS Rebinding / SSRF / 双头软断连安全门禁，结束后自动销毁临时测试进程）。
+   - 常规功能变动：运行 **`pnpm test:mcp`**（自动拉起隔离的最新版 DirectCut `v2.0.0` Electron 实例，经真实 Streamable HTTP JSON-RPC 2.0 端点校验 **82/82 全软件 MCP 工具**，并强制通过 `MCP.100pct_all_82_tools_called_and_passed` [`called=82/82 missing=none`]、`.room` 与 `.dcut` 双向无损往返、0ms 高频同步竞态、三合一示波器与 64-bin PMF、18 WGSL FX/16 转场/14 Look/18 字幕模板/贝塞尔关键帧/FlexCrop/Auto-Reframe/避脸追踪/多机位同步切机位、脚本与文字双轨剪辑、导出 QA、拼图看帧、版本快照、Draft 沙箱、原子回滚、FCPXML/WAV 导出与 DNS Rebinding / SSRF / 双头软断连安全门禁，结束后自动销毁临时测试进程）。
    - 涉及视频编码/渲染管线/导出格式变更：运行 **`pnpm test:mcp:full`**（额外验证 `h264_nvenc` 720p MP4、`9:16` 竖屏 Reframe 安全区自动换行、ProRes 422 HQ 与 10-bit HEVC HLG 导出），并对关键 `get_frame` / 导出抽帧进行目视核验。
    - 涉及桌面界面布局、弹窗或交互路径改动：运行 **`pnpm test:ui`**（纯 Node 22 零依赖真实 Electron CDP 点击级 UI 自动化，验证 0 exceptions / 0 console errors 与预览/时间轴真实像素渲染）。
 

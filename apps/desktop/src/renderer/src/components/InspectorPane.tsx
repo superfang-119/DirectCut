@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react'
+import { TRANSITION_PRESETS, type NamedLayoutId } from '../../../shared/wave2Catalog'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
@@ -57,6 +58,14 @@ interface InspectorPaneProps {
   onPasteClipAttrs?: () => void
   onReverseClip?: () => void
   onRevealClipAsset?: () => void
+  showSafeZones?: boolean
+  onToggleSafeZones?: () => void
+  onAvoidFaceSafeZone?: () => Promise<void> | void
+  transcriptsByPath?: Record<string, Array<{ start: number; end: number; text: string }>>
+  onOpenGallery?: (tab: 'fx' | 'transitions' | 'looks' | 'layouts') => void
+  onApplyNamedLayout?: (layoutId: NamedLayoutId) => void
+  onRunAutoReframe?: () => void
+  onRunObjectTrack?: () => void
 }
 
 function isGradeModified(g: ColorGrade): boolean {
@@ -169,11 +178,20 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   onCopyClipAttrs,
   onPasteClipAttrs,
   onReverseClip,
-  onRevealClipAsset
+  onRevealClipAsset,
+  showSafeZones,
+  onToggleSafeZones,
+  onAvoidFaceSafeZone,
+  transcriptsByPath,
+  onOpenGallery,
+  onApplyNamedLayout,
+  onRunAutoReframe,
+  onRunObjectTrack
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
   const wb = getWaveBTranslations(language)
+  const zh = language === 'zh-CN'
 
   // Local section clipboard for per-section Copy / Paste (Color Grade)
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | null>(null)
@@ -502,7 +520,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                   mask: undefined,
                   dropShadow: undefined,
                   transform: { scale: 1, x: 0, y: 0 },
-                  voiceIsolation: undefined
+                  voiceIsolation: undefined,
+                  fxStack: undefined,
+                  keyframes: undefined,
+                  flexCrop: undefined,
+                  backgroundFill: undefined
                 })
                 setClipPropsMenuOpen(false)
                 onToast(language === 'zh-CN' ? '已重置片段全部效果' : 'Reset all clip effects')
@@ -616,6 +638,10 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               onCommit={onCommit}
               onSeek={onSeek}
               onToast={onToast}
+              showSafeZones={showSafeZones}
+              onToggleSafeZones={onToggleSafeZones}
+              onAvoidFaceSafeZone={onAvoidFaceSafeZone}
+              transcriptsByPath={transcriptsByPath}
             />
           </>
         ) : (
@@ -643,6 +669,10 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                     onCommit={onCommit}
                     onSeek={onSeek}
                     onToast={onToast}
+                    showSafeZones={showSafeZones}
+                    onToggleSafeZones={onToggleSafeZones}
+                    onAvoidFaceSafeZone={onAvoidFaceSafeZone}
+                    transcriptsByPath={transcriptsByPath}
                   />
                 </div>
               )}
@@ -848,7 +878,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               </CollapsibleSection>
             )}
 
-            {/* Dedicated Transitions (In / Out) section */}
+            {/* Dedicated Transitions (In / Out) section — 16 Wave 2 Cinematic Transitions */}
             {selectedClip.kind !== 'audio' && (
               <CollapsibleSection
                 id="transitions"
@@ -859,6 +889,18 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                   updateTransition(selectedClip.id, 'none')
                   if (nextAdjacentClip) updateTransition(nextAdjacentClip.id, 'none')
                 }}
+                headerRight={
+                  onOpenGallery ? (
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      style={{ height: 18, fontSize: 10, padding: '0 6px' }}
+                      onClick={() => onOpenGallery('transitions')}
+                    >
+                      {zh ? '画廊 16' : 'Gallery 16'}
+                    </button>
+                  ) : undefined
+                }
               >
                 <div className="param-row" style={{ gridTemplateColumns: '52px 1fr' }}>
                   <span style={{ color: 'var(--text-dim)' }}>{wb.lblTransIn}</span>
@@ -869,9 +911,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                     onChange={(e) => updateTransition(selectedClip.id, e.target.value as Transition['kind'] | 'none')}
                   >
                     <option value="none">{wb.transNone}</option>
-                    <option value="dissolve">{wb.transDissolve}</option>
-                    <option value="dipToBlack">{wb.transDipBlack}</option>
-                    <option value="wipe">{wb.transWipe}</option>
+                    {TRANSITION_PRESETS.map((tp) => (
+                      <option key={tp.id} value={tp.id}>
+                        {zh ? tp.nameZh : tp.nameEn}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 {selectedClip.transitionIn && (
@@ -930,9 +974,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                         }
                       >
                         <option value="none">{wb.transNone}</option>
-                        <option value="dissolve">{wb.transDissolve}</option>
-                        <option value="dipToBlack">{wb.transDipBlack}</option>
-                        <option value="wipe">{wb.transWipe}</option>
+                        {TRANSITION_PRESETS.map((tp) => (
+                          <option key={tp.id} value={tp.id}>
+                            {zh ? tp.nameZh : tp.nameEn}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     {nextAdjacentClip.transitionIn && (
@@ -1113,6 +1159,10 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               onRetimeClips={onRetimeClips}
               onCommit={onCommit}
               onToast={onToast}
+              onOpenGallery={onOpenGallery}
+              onApplyNamedLayout={onApplyNamedLayout}
+              onRunAutoReframe={onRunAutoReframe}
+              onRunObjectTrack={onRunObjectTrack}
             />
           </>
         )}

@@ -493,4 +493,48 @@ bool EditorModel::close_all_gaps(const std::string& track_id) {
     });
 }
 
+double EditorModel::slip_clip(const std::string& clip_id, double delta_sec) {
+    double applied_delta = 0.0;
+    if (std::abs(delta_sec) < 1e-9) return 0.0;
+    mutate([&](Project& p) {
+        const Clip* main = p.find_clip(clip_id);
+        if (!main || !main->plays_source()) return;
+        const auto group = p.linked_ids({clip_id});
+        // Reject if any member of the linked group is on a locked track (prevent A/V desync).
+        for (const auto& cid : group) {
+            const Clip* mc = p.find_clip(cid);
+            if (!mc || p.is_track_locked(mc->track_id)) return;
+        }
+        double min_delta = -1e12;
+        double max_delta = 1e12;
+        for (const auto& cid : group) {
+            const Clip* mc = p.find_clip(cid);
+            if (!mc || !mc->plays_source()) continue;
+            min_delta = std::max(min_delta, -mc->source_start);
+            if (mc->asset_id.has_value()) {
+                if (const auto* asset = p.find_asset(*mc->asset_id); asset && asset->duration > 0.0) {
+                    const double src_len = mc->source_length();
+                    const double headroom_tail = std::max(0.0, asset->duration - (mc->source_start + src_len));
+                    max_delta = std::min(max_delta, headroom_tail);
+                }
+            }
+        }
+        if (min_delta > max_delta) return;
+        const double clamped = std::clamp(delta_sec, min_delta, max_delta);
+        if (std::abs(clamped) < 1e-6) return;
+        applied_delta = clamped;
+        for (auto& c : p.clips) {
+            if (!group.count(c.id) || !c.plays_source()) continue;
+            c.source_start = std::max(0.0, c.source_start + clamped);
+            if (c.ramp.has_value()) {
+                c.ramp->in_from  = std::max(0.0, c.ramp->in_from + clamped);
+                c.ramp->in_to    = std::max(c.ramp->in_from, c.ramp->in_to + clamped);
+                c.ramp->out_from = std::max(c.ramp->in_to, c.ramp->out_from + clamped);
+                c.ramp->out_to   = std::max(c.ramp->out_from, c.ramp->out_to + clamped);
+            }
+        }
+    });
+    return applied_delta;
+}
+
 } // namespace directcut

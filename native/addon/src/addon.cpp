@@ -273,6 +273,12 @@ bool is_readonly_mcp_tool(const std::string& name, const nlohmann::json& args) {
     if (name == "manage_versions" && act == "list") return true;
     if (name == "project_health_check" && !args.value("auto_fix", false)) return true;
     if (name == "remove_silences" && args.value("dry_run", false)) return true;
+    if (name == "set_captions" && act == "list_presets") return true;
+    if (name == "set_fx_stack" && (act == "list_presets" || act == "get")) return true;
+    if (name == "manage_keyframes" && (act == "get" || act == "evaluate")) return true;
+    if (name == "apply_layout_and_reframe" && (act == "list_layouts" || (act == "auto_reframe" && args.value("dry_run", false)))) return true;
+    if (name == "track_and_safe_zones" && (act == "analyze_safe_zones" || ((act == "apply_caption_avoidance" || act == "place_in_safe_zone" || act == "track_object") && args.value("dry_run", false)))) return true;
+    if (name == "multicam_edit" && act == "list_groups") return true;
     return false;
 }
 
@@ -532,7 +538,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "directcut_core");
-    obj.Set("version", "1.9.0");
+    obj.Set("version", "2.0.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");

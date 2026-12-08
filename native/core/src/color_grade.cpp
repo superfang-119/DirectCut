@@ -171,6 +171,70 @@ RGB3 look_pastel(const RGB3& in) {
     return look_saturate(c, 0.8);
 }
 
+// Wave 2 (v2.0.0) clean-room film stock simulation curves (+6 looks, total 14 built-in)
+RGB3 look_classic_chrome(const RGB3& in) {
+    RGB3 c = clamp_rgb(in);
+    c = look_contrast(c, 0.18);
+    c = hue_band(c, 215.0, 50.0, -14.0, 0.82, 0.96); // cyan-shifted documentary blues
+    c = hue_band(c, 120.0, 50.0, -8.0, 0.78, 0.94);  // muted olive greens
+    c = hue_band(c, 15.0, 30.0, 4.0, 0.88, 1.02);    // restrained warm skin/brick
+    c = look_split(c, {-0.02, 0.005, 0.025}, {0.025, 0.015, -0.01});
+    c = look_saturate(c, 0.84);
+    return look_fade(c, 0.028);
+}
+
+RGB3 look_portra_400(const RGB3& in) {
+    RGB3 c = {std::pow(clamp01(in[0]), 0.94), std::pow(clamp01(in[1]), 0.95), std::pow(clamp01(in[2]), 0.97)};
+    c = hue_band(c, 28.0, 32.0, 3.0, 1.06, 1.04);    // flattering warm portrait skin
+    c = hue_band(c, 130.0, 55.0, -10.0, 0.86, 0.98); // soft sage greens
+    c = look_split(c, {0.018, 0.012, 0.022}, {0.038, 0.022, -0.018});
+    c = look_contrast(c, -0.06);
+    c = look_saturate(c, 0.95);
+    return look_fade(c, 0.032);
+}
+
+RGB3 look_velvia_50(const RGB3& in) {
+    RGB3 c = clamp_rgb(in);
+    c = look_contrast(c, 0.28);
+    c = hue_band(c, 125.0, 48.0, 6.0, 1.24, 1.02);   // lush landscape emerald
+    c = hue_band(c, 230.0, 45.0, 8.0, 1.20, 0.96);   // deep cobalt sky
+    c = hue_band(c, 355.0, 30.0, -6.0, 1.18, 1.00);  // vivid magenta-red
+    c = look_split(c, {-0.015, -0.005, 0.028}, {0.025, 0.008, 0.015});
+    return look_saturate(c, 1.28);
+}
+
+RGB3 look_ricoh_gr(const RGB3& in) {
+    RGB3 c = clamp_rgb(in);
+    c = look_contrast(c, 0.34);
+    c = hue_band(c, 210.0, 55.0, -8.0, 1.10, 0.92);  // punchy urban cyan/blue
+    c = look_split(c, {-0.035, -0.012, 0.032}, {0.028, 0.022, -0.012});
+    c = look_saturate(c, 0.92);
+    return look_fade(c, 0.018);
+}
+
+RGB3 look_kodak_gold_200(const RGB3& in) {
+    RGB3 c = clamp_rgb(in);
+    c = look_add(c, {0.032, 0.014, -0.032});
+    c = hue_band(c, 48.0, 42.0, -5.0, 1.16, 1.04);   // sunlit amber golds
+    c = hue_band(c, 205.0, 45.0, -10.0, 0.94, 0.98); // warm nostalgic cyan sky
+    c = look_split(c, {0.025, 0.008, -0.018}, {0.065, 0.038, -0.048});
+    c = look_contrast(c, 0.12);
+    c = look_saturate(c, 1.08);
+    return look_fade(c, 0.024);
+}
+
+RGB3 look_cinestill_800t(const RGB3& in) {
+    RGB3 c = clamp_rgb(in);
+    // Tungsten-balanced cool shadows + crimson-amber highlight halation shift
+    c = look_add(c, {-0.024, 0.004, 0.038});
+    c = hue_band(c, 200.0, 55.0, -8.0, 1.14, 0.98);
+    c = hue_band(c, 12.0, 35.0, -6.0, 1.22, 1.05);
+    c = look_split(c, {-0.045, 0.008, 0.058}, {0.072, 0.012, -0.025});
+    c = look_contrast(c, 0.20);
+    c = look_saturate(c, 1.06);
+    return look_fade(c, 0.022);
+}
+
 std::mutex& cube_cache_mutex() {
     static std::mutex m;
     return m;
@@ -309,6 +373,12 @@ std::optional<RGB3> apply_built_in_look(const std::string& name, const RGB3& rgb
         r.exposure = -0.25; r.contrast = 6.0; r.saturation = -15.0; r.temperature = -22.0;
         return r.apply(rgb);
     }
+    if (name == "Classic Chrome") return look_classic_chrome(rgb);
+    if (name == "Portra 400")     return look_portra_400(rgb);
+    if (name == "Velvia 50")      return look_velvia_50(rgb);
+    if (name == "Ricoh GR")       return look_ricoh_gr(rgb);
+    if (name == "Kodak Gold 200") return look_kodak_gold_200(rgb);
+    if (name == "CineStill 800T") return look_cinestill_800t(rgb);
     if (name == "Faded") {
         SimpleRecipe r;
         r.contrast = -18.0; r.saturation = -20.0; r.fade = 0.07;

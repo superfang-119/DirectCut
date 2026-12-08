@@ -2,6 +2,7 @@ add_library(directcut_core_lib STATIC
     src/room_io.cpp
     src/editor_model.cpp
     src/color_grade.cpp
+    src/keyframes.cpp
     src/fcpxml_exporter.cpp
     src/project_health.cpp
 )

@@ -1,6 +1,7 @@
 #include "directcut/media_engine.hpp"
 #include "directcut/audio_engine.hpp"
 #include "directcut/gpu_compositor.hpp"
+#include "directcut/keyframes.hpp"
 #include "directcut/room_io.hpp"
 #include "directcut/text_renderer.hpp"
 
@@ -364,28 +365,42 @@ void build_project_layers(
             double trans_opacity = 1.0;
             bool wipe_on = false;
             double wipe_prog = 1.0;
+            bool trans_active = false;
+            TransitionKind trans_kind = TransitionKind::Dissolve;
+            double trans_prog = 1.0;
+            bool trans_outgoing = false;
 
-            // Incoming transition on clip `c`.
+            // Incoming transition on clip `c` (supports all 16 Wave 2 cinematic transitions).
             if (c.transition_in.has_value() && i > 0) {
                 const auto sp = compute_video_transition_span(project, *tclips[i - 1], c);
                 if (sp.active) {
                     const double t0 = sp.start;
                     const double t1 = sp.end;
-                    if (c.transition_in->kind == TransitionKind::Dissolve || c.transition_in->kind == TransitionKind::Wipe) {
-                        eff_start = std::min(eff_start, t0);
-                        if (time_sec >= t0 && time_sec < t1) {
-                            const double p = std::clamp((time_sec - t0) / std::max(1e-6, t1 - t0), 0.0, 1.0);
-                            if (c.transition_in->kind == TransitionKind::Wipe) {
-                                wipe_on = true;
-                                wipe_prog = smoothstep(p);
-                            } else {
-                                trans_opacity *= p;
-                            }
-                        }
-                    } else if (c.transition_in->kind == TransitionKind::DipToBlack) {
+                    const TransitionKind tk = c.transition_in->kind;
+                    if (tk == TransitionKind::DipToBlack) {
                         const double half = std::max(1e-6, t1 - c.start);
                         if (time_sec >= c.start && time_sec < t1) {
                             trans_opacity *= std::clamp((time_sec - c.start) / half, 0.0, 1.0);
+                        }
+                    } else {
+                        eff_start = std::min(eff_start, t0);
+                        if (time_sec >= t0 && time_sec < t1) {
+                            const double p = std::clamp((time_sec - t0) / std::max(1e-6, t1 - t0), 0.0, 1.0);
+                            if (tk == TransitionKind::Dissolve) {
+                                trans_opacity *= p;
+                            } else if (tk == TransitionKind::Wipe) {
+                                wipe_on = true;
+                                wipe_prog = smoothstep(p);
+                                trans_active = true;
+                                trans_kind = tk;
+                                trans_prog = wipe_prog;
+                                trans_outgoing = false;
+                            } else {
+                                trans_active = true;
+                                trans_kind = tk;
+                                trans_prog = p;
+                                trans_outgoing = false;
+                            }
                         }
                     }
                 }
@@ -398,12 +413,20 @@ void build_project_layers(
                 if (sp.active) {
                     const double t0 = sp.start;
                     const double t1 = sp.end;
-                    if (next.transition_in->kind == TransitionKind::Dissolve || next.transition_in->kind == TransitionKind::Wipe) {
-                        eff_end = std::max(eff_end, t1);
-                    } else if (next.transition_in->kind == TransitionKind::DipToBlack) {
+                    const TransitionKind tk = next.transition_in->kind;
+                    if (tk == TransitionKind::DipToBlack) {
                         const double half = std::max(1e-6, next.start - t0);
                         if (time_sec >= t0 && time_sec < next.start) {
                             trans_opacity *= std::clamp((next.start - time_sec) / half, 0.0, 1.0);
+                        }
+                    } else {
+                        eff_end = std::max(eff_end, t1);
+                        if (time_sec >= t0 && time_sec < t1 && tk != TransitionKind::Dissolve && tk != TransitionKind::Wipe) {
+                            const double p = std::clamp((time_sec - t0) / std::max(1e-6, t1 - t0), 0.0, 1.0);
+                            trans_active = true;
+                            trans_kind = tk;
+                            trans_prog = p;
+                            trans_outgoing = true;
                         }
                     }
                 }
@@ -412,6 +435,7 @@ void build_project_layers(
             if (time_sec < eff_start || time_sec >= eff_end) continue;
 
             // Clip fade-in / fade-out curves.
+            const double local_t = std::clamp(time_sec - c.start, 0.0, c.duration);
             double opacity = trans_opacity;
             if (c.fade_in > 1e-6 && time_sec < c.start + c.fade_in) {
                 opacity *= apply_fade_curve(c.fade_in_curve.value_or(FadeCurve::Linear), (time_sec - c.start) / c.fade_in);
@@ -421,12 +445,16 @@ void build_project_layers(
             }
 
             CompositeLayer layer;
-            layer.opacity = std::clamp(opacity, 0.0, 1.0);
+            layer.time_sec = time_sec;
+            layer.opacity = std::clamp(opacity * evaluate_clip_keyframe(c, "opacity", local_t, 1.0), 0.0, 1.0);
             layer.wipe_enabled = wipe_on;
             layer.wipe_progress = wipe_prog;
+            layer.transition_active = trans_active;
+            layer.transition_kind = trans_kind;
+            layer.transition_progress = trans_prog;
+            layer.transition_outgoing = trans_outgoing;
             if (c.transform.has_value()) {
                 const auto& tf = *c.transform;
-                const double local_t = std::clamp(time_sec - c.start, 0.0, c.duration);
                 auto eval_curve = [](const std::string& mode, double p1, double p2, double p3, double p4, bool smooth, double t) -> double {
                     auto ramp_u = [smooth](double x) {
                         x = std::clamp(x, 0.0, 1.0);
@@ -451,6 +479,9 @@ void build_project_layers(
                 } else {
                     layer.scale = tf.scale;
                 }
+                layer.scale_x = tf.scale_x;
+                layer.scale_y = tf.scale_y;
+                layer.rotation = tf.rotation;
                 const double zoom_off_k = (tf.zoom.has_value() && tf.scale > 1.0001)
                     ? std::clamp((layer.scale - 1.0) / std::max(1e-4, tf.scale - 1.0), 0.0, 1.0)
                     : 1.0;
@@ -469,6 +500,16 @@ void build_project_layers(
                     layer.offset_y = tf.y * zoom_off_k;
                 }
             }
+            // Wave 2 cubic Bezier keyframe overrides (x, y, scale, scale_x, scale_y, rotation, blur)
+            if (c.keyframes.has_value() && !c.keyframes->empty()) {
+                layer.offset_x = evaluate_clip_keyframe(c, "x", local_t, layer.offset_x);
+                layer.offset_y = evaluate_clip_keyframe(c, "y", local_t, layer.offset_y);
+                layer.scale    = std::max(0.01, evaluate_clip_keyframe(c, "scale", local_t, layer.scale));
+                layer.scale_x  = std::max(0.01, evaluate_clip_keyframe(c, "scale_x", local_t, layer.scale_x));
+                layer.scale_y  = std::max(0.01, evaluate_clip_keyframe(c, "scale_y", local_t, layer.scale_y));
+                layer.rotation = evaluate_clip_keyframe(c, "rotation", local_t, layer.rotation);
+                layer.keyframe_blur = std::clamp(evaluate_clip_keyframe(c, "blur", local_t, 0.0), 0.0, 1.0);
+            }
             const bool is_media_visual = (c.kind == ClipKind::Video || c.kind == ClipKind::Image);
             // Solid & Text clips strictly bypass color grade / hue-sat / levels (matching Editroom).
             if (is_media_visual) {
@@ -476,15 +517,22 @@ void build_project_layers(
                 if (c.hue_saturation.has_value()) layer.hue_saturation = c.hue_saturation;
                 if (c.levels.has_value())         layer.levels = c.levels;
             }
-            if (c.green_screen.has_value())   layer.green_screen = c.green_screen;
-            if (c.mask.has_value())           layer.mask = c.mask;
-            if (c.drop_shadow.has_value())    layer.drop_shadow = c.drop_shadow;
+            if (c.green_screen.has_value())    layer.green_screen = c.green_screen;
+            if (c.mask.has_value())            layer.mask = c.mask;
+            if (c.drop_shadow.has_value())     layer.drop_shadow = c.drop_shadow;
+            if (c.flex_crop.has_value())       layer.flex_crop = c.flex_crop;
+            if (c.background_fill.has_value()) layer.background_fill = c.background_fill;
+            if (c.fx_stack.has_value())        layer.fx_stack = *c.fx_stack;
 
             const double dst_aspect = static_cast<double>(out_width) / std::max<uint32_t>(1, out_height);
             auto clamp_zoom_offsets = [&](double src_aspect) {
-                // Prevent black edges when zoomed in (scale > 1.0) without an explicit mask (matching ZoomMove.clampOffsets).
+                // Prevent black edges when zoomed in (scale > 1.0) without mask, rotation, non-uniform scale, FlexCrop, BackgroundFill, or explicit x/y keyframes.
                 if (layer.scale <= 1.0001) return;
                 if (c.mask.has_value() && c.mask->on) return;
+                if (std::abs(layer.rotation) > 1e-4 || std::abs(layer.scale_x - 1.0) > 1e-4 || std::abs(layer.scale_y - 1.0) > 1e-4) return;
+                if (c.flex_crop.has_value() && !c.flex_crop->is_identity()) return;
+                if (c.background_fill.has_value() && c.background_fill->is_active()) return;
+                if (c.keyframes.has_value() && (c.keyframes->count("x") || c.keyframes->count("y"))) return;
                 const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
                 const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
                 const double eff_sx = fit_sx * layer.scale;
@@ -563,11 +611,14 @@ void build_project_layers(
         }
     }
 
-    // Optional top-most CaptionTrack overlay (overrides + clip-bound cached transcripts + sidecar .srt/.vtt + karaoke highlight).
+    // Optional top-most CaptionTrack overlay (overrides + clip-bound cached transcripts + sidecar .srt/.vtt + 18 viral presets + 5 frame-deterministic motions + bilingual).
     if (scope != RenderLayerScope::VisualOnly && project.captions.has_value() && !project.captions->hidden) {
         const ResolvedCaptionCue cue = resolve_caption_cue_at(project, time_sec);
         if (!cue.text.empty()) {
-            auto buf = render_caption_cue_rgba_shared(cue, project.captions->style, out_width, out_height);
+            const auto& st = project.captions->style;
+            const auto preset_spec = resolve_caption_preset(st.preset.value_or("default"));
+            const std::string eff_motion = st.motion.value_or(preset_spec.default_motion);
+            auto buf = render_caption_cue_rgba_shared(cue, st, out_width, out_height, time_sec);
             if (buf && !buf->empty()) {
                 CompositeLayer cap_layer;
                 cap_layer.is_solid = false;
@@ -575,6 +626,21 @@ void build_project_layers(
                 cap_layer.src_width = out_width;
                 cap_layer.src_height = out_height;
                 cap_layer.src_rgba = buf->data();
+                // Frame-deterministic entry motion (fade_up / pop) applied smoothly in GPU compositor
+                const double elapsed = std::max(0.0, time_sec - cue.start);
+                if (eff_motion == "fade_up") {
+                    const double u = std::clamp(elapsed / 0.18, 0.0, 1.0);
+                    const double ease = 1.0 - std::pow(1.0 - u, 3.0);
+                    cap_layer.opacity = ease;
+                    cap_layer.offset_y = (1.0 - ease) * 0.032;
+                } else if (eff_motion == "pop") {
+                    const double u = std::clamp(elapsed / 0.16, 0.0, 1.0);
+                    const double overshoot = (u < 0.7)
+                        ? (0.76 + (1.08 - 0.76) * (u / 0.7))
+                        : (1.08 - 0.08 * ((u - 0.7) / 0.3));
+                    cap_layer.scale = overshoot;
+                    cap_layer.opacity = std::clamp(elapsed / 0.06, 0.0, 1.0);
+                }
                 pin_storage.text_buffers.push_back(std::move(buf));
                 layers.push_back(std::move(cap_layer));
             }

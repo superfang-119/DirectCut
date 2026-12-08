@@ -66,7 +66,7 @@ function fmtShortSec(sec: number): string {
 
 interface TimelineToolbarProps {
   language: AppLanguage
-  tool: 'select' | 'blade'
+  tool: 'select' | 'blade' | 'slip'
   hasSelection: boolean
   silenceCutBusy: boolean
   timelinePps: number
@@ -76,10 +76,11 @@ interface TimelineToolbarProps {
   carryOverlays?: boolean
   skimOn: boolean
   audioScrubOn?: boolean
+  showSafeZones?: boolean
   inPoint?: number
   outPoint?: number
   totalDuration: number
-  onSelectTool: (t: 'select' | 'blade') => void
+  onSelectTool: (t: 'select' | 'blade' | 'slip') => void
   onSplit: () => void
   onDelete: () => void
   onUndo: () => void
@@ -97,6 +98,7 @@ interface TimelineToolbarProps {
   onToggleCarryOverlays?: () => void
   onToggleSkim: () => void
   onToggleAudioScrub?: () => void
+  onToggleSafeZones?: () => void
   onSeekTo?: (sec: number) => void
   onClearInOut?: () => void
 }
@@ -113,6 +115,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   carryOverlays = false,
   skimOn,
   audioScrubOn = true,
+  showSafeZones = false,
   inPoint,
   outPoint,
   totalDuration,
@@ -134,6 +137,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   onToggleCarryOverlays,
   onToggleSkim,
   onToggleAudioScrub,
+  onToggleSafeZones,
   onSeekTo,
   onClearInOut
 }) => {
@@ -154,6 +158,14 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
         </button>
         <button className={`tool-btn ${tool === 'blade' ? 'active' : ''}`} onClick={() => onSelectTool('blade')} title={`${ex.scSelectBlade} (C)`}>
           <BladeIcon />
+        </button>
+        <button
+          className={`tool-btn mono ${tool === 'slip' ? 'active' : ''}`}
+          data-testid="tool-slip"
+          onClick={() => onSelectTool('slip')}
+          title={language === 'zh-CN' ? '滑移编辑工具 (Y) — 固定入出位置滑动源素材区间' : 'Slip Tool (Y) — Slide source window keeping timeline bounds fixed'}
+        >
+          ⇄ Slip
         </button>
         <button className="tool-btn" onClick={onSplit} title={`${ex.scSplit} (B)`}>
           {tr.split}
@@ -287,6 +299,16 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
         <button className={`tool-btn ${skimOn ? 'active' : ''}`} onClick={onToggleSkim} title={`${wb.scSkim} (K)`}>
           {wb.skimToggle}
         </button>
+        {onToggleSafeZones && (
+          <button
+            className={`tool-btn ${showSafeZones ? 'active' : ''}`}
+            data-testid="toggle-safe-zones"
+            onClick={onToggleSafeZones}
+            title={language === 'zh-CN' ? '显示/隐藏 18×32 人脸避让安全区绿框' : 'Toggle 18×32 Face-Safe Zone Overlay'}
+          >
+            {language === 'zh-CN' ? '安全区' : 'Safe'}
+          </button>
+        )}
         {onToggleAudioScrub && (
           <button
             className={`tool-btn ${audioScrubOn ? 'active' : ''}`}

@@ -48,12 +48,49 @@ std::string resolve_caption_text_at(const Project& project, double time_sec);
 /// Resolves full caption cue including word-level timestamps & active karaoke word index at `time_sec`.
 ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_sec);
 
-/// Zero-copy cached karaoke caption rasterizer honoring textColor, highlightColor, outline, outlineColor & highlight.
+/// Resolved caption preset parameters for the 18 Wave 2 viral subtitle templates.
+struct CaptionPresetSpec {
+    std::string id;
+    std::string label;
+    std::string font_name = "Microsoft YaHei UI";
+    bool bold = true;
+    RGBA text_color = RGBA::white();
+    RGBA highlight_color = {1.0, 0.86, 0.18, 1.0};
+    bool outline = true;
+    double outline_width = 5.0;
+    RGBA outline_color = RGBA::black();
+    bool pill_bg = false;
+    RGBA pill_color = {0.0, 0.0, 0.0, 0.72};
+    double pill_radius = 16.0;
+    std::string default_motion = "none";
+};
+
+/// Looks up one of the 18 built-in viral caption presets (falls back to "default").
+CaptionPresetSpec resolve_caption_preset(const std::string& preset_name);
+
+/// Lists all 18 built-in viral caption preset specs.
+const std::vector<CaptionPresetSpec>& list_caption_presets();
+
+/// Semantically wraps CJK / Latin subtitle text at natural punctuation / clause boundaries
+/// without orphaning punctuation or splitting words.
+std::string semantic_wrap_subtitle_text(const std::string& text, size_t max_units_per_line = 22);
+
+/// Computes a deterministic 64-bit hex fingerprint of all primary caption text in the project
+/// so bilingual subtitle staleness can be detected whenever source captions change.
+std::string compute_captions_source_fingerprint(const Project& project);
+
+/// Returns true when bilingual captions are enabled and the stored translationFingerprint no longer
+/// matches the current source caption fingerprint.
+bool is_bilingual_translation_stale(const Project& project);
+
+/// Zero-copy cached karaoke caption rasterizer honoring 18 presets, pill backgrounds, 5 frame-deterministic
+/// motions, 3x3 anchor grid, semantic CJK/Latin wrapping, bilingual secondary lines & karaoke highlight.
 std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const ResolvedCaptionCue& cue,
     const CaptionStyle& style,
     uint32_t out_width,
-    uint32_t out_height
+    uint32_t out_height,
+    double time_sec = -1.0
 );
 
 /// Zero-copy cached caption rasterizer returning an immutable shared_ptr (128MB LRU budget).

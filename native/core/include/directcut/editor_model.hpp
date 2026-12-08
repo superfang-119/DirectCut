@@ -71,6 +71,11 @@ public:
     /// Closes all empty gaps on the specified track by pulling downstream clips left.
     bool close_all_gaps(const std::string& track_id);
 
+    /// Slip edit (Y tool): shifts `source_start` by `delta_sec` across the clip and its linked A/V peers
+    /// while keeping timeline `start` and `duration` strictly fixed, clamped to all linked assets' media bounds.
+    /// Returns the actual applied source delta in seconds.
+    double slip_clip(const std::string& clip_id, double delta_sec);
+
 private:
     Project project_;
     std::vector<Project> undo_stack_;

@@ -23,6 +23,7 @@ export type ShortcutActionId =
   | 'audioScrubbing'
   | 'toolSelect'
   | 'toolBlade'
+  | 'toolSlip'
   | 'split'
   | 'rippleTrimHead'
   | 'rippleTrimTail'
@@ -95,6 +96,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   // Timeline
   { id: 'toolSelect', group: 'timeline', defaultCombo: 'V' },
   { id: 'toolBlade', group: 'timeline', defaultCombo: 'C' },
+  { id: 'toolSlip', group: 'timeline', defaultCombo: 'Y' },
   { id: 'split', group: 'timeline', defaultCombo: 'B' },
   { id: 'rippleTrimHead', group: 'timeline', defaultCombo: 'Q' },
   { id: 'rippleTrimTail', group: 'timeline', defaultCombo: 'W' },
@@ -293,6 +295,7 @@ export function getShortcutLabel(id: ShortcutActionId, language: AppLanguage): s
     case 'audioScrubbing': return zh ? '开关音频擦洗' : 'Toggle Audio Scrubbing'
     case 'toolSelect': return zh ? '选择工具' : 'Select Tool'
     case 'toolBlade': return zh ? '剃刀切分工具' : 'Blade Tool'
+    case 'toolSlip': return zh ? '滑移编辑工具 (Slip)' : 'Slip Tool'
     case 'split': return ex.scSplit
     case 'rippleTrimHead': return zh ? '波纹裁剪前端至播放头' : 'Ripple Trim Head'
     case 'rippleTrimTail': return zh ? '波纹裁剪后端至播放头' : 'Ripple Trim Tail'

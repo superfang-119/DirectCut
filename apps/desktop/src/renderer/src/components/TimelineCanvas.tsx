@@ -4,17 +4,21 @@ import { getWaveBTranslations } from '../i18nWaveB'
 import {
   buildDynamicCaptionBlocks,
   clipDisplaySourceTimeAt,
+  clipPlaysSource,
+  clipSourceLength,
   clipSourceTimeAt,
   collectCarriedClipIds,
   expandLinkedClipIds,
   hasCustomColorGrade,
   projectDuration,
+  slipProjectClip,
   type Clip,
   type DynamicCaptionBlock,
   type Marker,
   type MediaAsset,
   type Project
 } from '../types/project'
+import type { SlipPreviewState } from './ViewerOverlay'
 import type { MagicMarks, TimelineCanvasHandle, TimelineClipSpec } from '../types/magicAnim'
 import {
   AUTOSCROLL_ZONE_PX,
@@ -42,7 +46,7 @@ interface TimelineCanvasProps {
   waveforms: Record<string, ArrayLike<number>>
   selectedClipId: string | null
   selectedClipIds: Set<string>
-  tool: 'select' | 'blade'
+  tool: 'select' | 'blade' | 'slip'
   stripMode: boolean
   snapOn: boolean
   stickyOn: boolean
@@ -88,6 +92,7 @@ interface TimelineCanvasProps {
   onOpenExternalRoomFile?: (path: string) => void
   onSkimPreview?: (timeSec: number | null, scrubAudio?: boolean) => void
   onTrimSourcePreview?: (asset: MediaAsset | null, srcSec: number, label: string) => void
+  onSlipPreviewChange?: (preview: SlipPreviewState | null) => void
   onCommitEdit: () => void
   onClipContextMenu?: (clip: Clip, clientX: number, clientY: number) => void
   onTrackGapContextMenu?: (trackId: string, timeSec: number, clientX: number, clientY: number) => void
@@ -181,6 +186,18 @@ type DragMode =
   | { kind: 'fade-out'; clipId: string; origStart: number; origDuration: number; origFadeIn: number; curFade: number }
   | { kind: 'gain'; clipId: string; origGainDB: number; startY: number; curGainDB: number }
   | { kind: 'transition'; clipId: string; origStart: number; origDuration: number; curDur: number }
+  | {
+      kind: 'slip'
+      clipId: string
+      startX: number
+      origSourceStart: number
+      sourceSpan: number
+      baseProject: Project
+      assetPath: string
+      clipName: string
+      moved: boolean
+      appliedAnyDelta: boolean
+    }
 
 interface DropGhost {
   assetName: string
@@ -283,6 +300,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   onOpenExternalRoomFile,
   onSkimPreview,
   onTrimSourcePreview,
+  onSlipPreviewChange,
   onCommitEdit,
   onClipContextMenu,
   onTrackGapContextMenu
@@ -1762,6 +1780,35 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
 
+    if (tool === 'slip' && hit) {
+      onSelectionChange(new Set([hit.clip.id]), hit.clip.id)
+      if (clipPlaysSource(hit.clip)) {
+        const asset = hit.clip.assetID ? project.assets.find((a) => a.id === hit.clip.assetID) : undefined
+        const span = clipSourceLength(hit.clip)
+        dragRef.current = {
+          kind: 'slip',
+          clipId: hit.clip.id,
+          startX: e.clientX,
+          origSourceStart: hit.clip.sourceStart,
+          sourceSpan: span,
+          baseProject: project,
+          assetPath: asset?.path ?? '',
+          clipName: asset?.name ?? hit.clip.kind,
+          moved: false,
+          appliedAnyDelta: false
+        }
+        onSlipPreviewChange?.({
+          clipId: hit.clip.id,
+          assetPath: asset?.path ?? '',
+          inSourceSec: hit.clip.sourceStart,
+          outSourceSec: hit.clip.sourceStart + span,
+          deltaSec: 0,
+          clipName: asset?.name ?? hit.clip.kind
+        })
+      }
+      return
+    }
+
     if (!hit) {
       dragRef.current = {
         kind: 'marquee',
@@ -2003,6 +2050,11 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         setCursorStyle(BLADE_CURSOR)
         snapTime(xToTime(x))
         if (hoverClipId !== null) setHoverClipId(null)
+      } else if (tool === 'slip') {
+        const hit = hitTestClip(x, y)
+        const nextHover = hit?.clip.id ?? null
+        if (nextHover !== hoverClipId) setHoverClipId(nextHover)
+        setCursorStyle(hit && clipPlaysSource(hit.clip) ? 'ew-resize' : 'default')
       } else if (inStickyRuler) {
         const nearInOut =
           (project.inPoint !== undefined && Math.abs(x - timeToX(project.inPoint)) <= 8) ||
@@ -2152,6 +2204,29 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     }
 
     const dt = (e.clientX - d.startX) / pps
+    if (d.kind === 'slip') {
+      if (Math.abs(e.clientX - d.startX) > 2) d.moved = true
+      // Dragging clip right slides source window earlier (standard NLE Slip convention)
+      const res = slipProjectClip(d.baseProject, d.clipId, -dt)
+      if (Math.abs(res.appliedDeltaSec) > 1e-5) {
+        d.appliedAnyDelta = true
+        onLiveProject?.(() => res.project)
+      } else if (d.appliedAnyDelta) {
+        // User slipped and then slid back to exact origin
+        onLiveProject?.(() => d.baseProject)
+      }
+      const nextIn = Math.max(0, d.origSourceStart + res.appliedDeltaSec)
+      const nextOut = nextIn + d.sourceSpan
+      onSlipPreviewChange?.({
+        clipId: d.clipId,
+        assetPath: d.assetPath,
+        inSourceSec: nextIn,
+        outSourceSec: nextOut,
+        deltaSec: res.appliedDeltaSec,
+        clipName: d.clipName
+      })
+      return
+    }
     if (d.kind === 'move') {
       if (Math.abs(e.clientX - d.startX) > 2) d.moved = true
       const exclude = d.altClone ? undefined : new Set(d.group.map((g) => g.clipId))
@@ -2307,11 +2382,16 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   const endDrag = (): void => {
     const d = dragRef.current
     if (d) {
-      if (d.kind === 'trim-left' || d.kind === 'trim-right') {
+      if (d.kind === 'slip') {
+        onSlipPreviewChange?.(null)
+        if (d.moved && d.appliedAnyDelta) onCommitEdit()
+      } else if (d.kind === 'trim-left' || d.kind === 'trim-right') {
         onTrimSourcePreview?.(null, 0, '')
         trimBlockersRef.current = []
       }
-      if (d.kind === 'caption-marquee') {
+      if (d.kind === 'slip') {
+        // Already committed above
+      } else if (d.kind === 'caption-marquee') {
         if (!d.active) {
           onSeek(snapTime(xToTime(d.startX)), false)
         }

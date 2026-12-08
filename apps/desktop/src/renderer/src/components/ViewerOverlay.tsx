@@ -1,5 +1,31 @@
-import React, { useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { CAPTION_STYLE_PRESETS } from '../../../shared/wave2Catalog'
 import { clampTransformOffsets, type Clip, type ClipMask, type ClipTransform } from '../types/project'
+
+export interface SafeZoneRect {
+  x: number
+  y: number
+  w: number
+  h: number
+  score?: number
+  label?: string
+}
+
+export interface SlipPreviewState {
+  clipId: string
+  assetPath: string
+  inSourceSec: number
+  outSourceSec: number
+  deltaSec: number
+  clipName?: string
+}
+
+export interface ActiveCanvasCaption {
+  time: number
+  text: string
+  preset?: string
+  y?: number
+}
 
 interface ViewerOverlayProps {
   width: number
@@ -7,6 +33,15 @@ interface ViewerOverlayProps {
   selectedClip: Clip | null
   showGuides: boolean
   overlayEnabled: boolean
+  language?: string
+  showSafeZones?: boolean
+  safeZones?: SafeZoneRect[]
+  slipPreview?: SlipPreviewState | null
+  activeCaption?: ActiveCanvasCaption | null
+  onQuickUpdateCaptionText?: (timeSec: number, nextText: string, commit?: boolean) => void
+  onQuickSelectCaptionPreset?: (presetId: string) => void
+  onAvoidFaceSafeZone?: () => void
+  onPlaceTextInSafeZone?: () => void
   onUpdateClipLive: (patch: Partial<Clip>) => void
   onCommit: () => void
   labels?: {
@@ -35,21 +70,88 @@ type DragKind =
 
 const SNAP_EPS = 0.015
 
+const DEFAULT_FALLBACK_SAFE_ZONES: SafeZoneRect[] = [
+  { x: 0.1, y: 0.76, w: 0.8, h: 0.16, score: 0.94, label: '#1 Bottom Safe' },
+  { x: 0.1, y: 0.08, w: 0.8, h: 0.14, score: 0.88, label: '#2 Top Safe' },
+  { x: 0.62, y: 0.36, w: 0.3, h: 0.24, score: 0.81, label: '#3 Side Safe' }
+]
+
+function rgbaToSmallUrl(rgba: Uint8Array, w: number, h: number): string | null {
+  if (!rgba || w <= 0 || h <= 0 || rgba.byteLength < w * h * 4) return null
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')
+  if (!ctx) return null
+  const clamped = new Uint8ClampedArray(w * h * 4)
+  clamped.set(rgba.subarray(0, w * h * 4))
+  ctx.putImageData(new ImageData(clamped, w, h), 0, 0)
+  return c.toDataURL('image/jpeg', 0.76)
+}
+
 export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
   width,
   height,
   selectedClip,
   showGuides,
   overlayEnabled,
+  language = 'en',
+  showSafeZones = false,
+  safeZones,
+  slipPreview = null,
+  activeCaption = null,
+  onQuickUpdateCaptionText,
+  onQuickSelectCaptionPreset,
+  onAvoidFaceSafeZone,
+  onPlaceTextInSafeZone,
   onUpdateClipLive,
   onCommit,
   labels
 }) => {
+  const zh = language.toLowerCase().startsWith('zh')
   const [preferMask, setPreferMask] = useState(true)
   const [snapState, setSnapState] = useState<{ cx: boolean; cy: boolean }>({ cx: false, cy: false })
   const [squareSnap, setSquareSnap] = useState(false)
   const [hudBadge, setHudBadge] = useState<string>('')
+  const [slipFrames, setSlipFrames] = useState<{ inUrl: string | null; outUrl: string | null }>({
+    inUrl: null,
+    outUrl: null
+  })
   const dragRef = useRef<DragKind | null>(null)
+  const slipRenderTimerRef = useRef<number | null>(null)
+
+  // Throttled 2-Up Slip dual-monitor real frame renderer (in-point + out-point)
+  useEffect(() => {
+    if (!slipPreview?.assetPath) {
+      setSlipFrames({ inUrl: null, outUrl: null })
+      return
+    }
+    let cancelled = false
+    if (slipRenderTimerRef.current !== null) window.clearTimeout(slipRenderTimerRef.current)
+    slipRenderTimerRef.current = window.setTimeout(async () => {
+      try {
+        const renderFn = window.directCut?.renderAssetFrame
+        if (!renderFn) return
+        const [inRes, outRes] = await Promise.all([
+          renderFn(slipPreview.assetPath, Math.max(0, slipPreview.inSourceSec), 220, 124),
+          renderFn(slipPreview.assetPath, Math.max(0, slipPreview.outSourceSec), 220, 124)
+        ])
+        if (cancelled) return
+        const inBytes = inRes?.rgba ? (inRes.rgba instanceof Uint8Array ? inRes.rgba : new Uint8Array(inRes.rgba)) : null
+        const outBytes = outRes?.rgba ? (outRes.rgba instanceof Uint8Array ? outRes.rgba : new Uint8Array(outRes.rgba)) : null
+        setSlipFrames({
+          inUrl: inBytes && inRes ? rgbaToSmallUrl(inBytes, inRes.width, inRes.height) : null,
+          outUrl: outBytes && outRes ? rgbaToSmallUrl(outBytes, outRes.width, outRes.height) : null
+        })
+      } catch {
+        // Keep previous frame pair cleanly
+      }
+    }, 55)
+    return () => {
+      cancelled = true
+      if (slipRenderTimerRef.current !== null) window.clearTimeout(slipRenderTimerRef.current)
+    }
+  }, [slipPreview?.assetPath, slipPreview?.inSourceSec, slipPreview?.outSourceSec])
 
   const clip = selectedClip
   const isText = clip?.kind === 'text'
@@ -113,10 +215,13 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
 
   // Compute screen box in CSS px matching composite_layer.wgsl & text_renderer.cpp exact coordinate math.
   const tfScale = Math.max(0.1, tf.scale || 1)
+  const tfScaleX = Math.max(0.1, tf.scaleX ?? 1)
+  const tfScaleY = Math.max(0.1, tf.scaleY ?? 1)
+  const tfRotDeg = tf.rotation ?? 0
   const tfCx = (0.5 + (tf.x || 0)) * width
   const tfCy = (0.5 + (tf.y || 0)) * height
-  const tfW = width * tfScale
-  const tfH = height * tfScale
+  const tfW = width * tfScale * tfScaleX
+  const tfH = height * tfScale * tfScaleY
 
   const maskCx = (0.5 + (tf.x || 0) + (mask.x - 0.5) * tfScale) * width
   const maskCy = (0.5 + (tf.y || 0) + (mask.y - 0.5) * tfScale) * height
@@ -292,26 +397,117 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
         </div>
       )}
 
+      {/* Wave 2: 18×32 Top-3 Face-Avoidance Safe-Zone Green Rectangles */}
+      {showSafeZones && (
+        <div className="viewer-safe-zones-layer" data-testid="viewer-safe-zones" aria-hidden="true">
+          {(safeZones && safeZones.length > 0 ? safeZones : DEFAULT_FALLBACK_SAFE_ZONES).slice(0, 3).map((sz, idx) => (
+            <div
+              key={idx}
+              className={`viewer-safe-zone-rect rank-${idx + 1}`}
+              style={{
+                left: `${Math.max(0, Math.min(1, sz.x)) * 100}%`,
+                top: `${Math.max(0, Math.min(1, sz.y)) * 100}%`,
+                width: `${Math.max(0.05, Math.min(1, sz.w)) * 100}%`,
+                height: `${Math.max(0.05, Math.min(1, sz.h)) * 100}%`
+              }}
+            >
+              <span className="viewer-safe-zone-tag mono">
+                {sz.label || `#${idx + 1} SAFE`}
+                {typeof sz.score === 'number' ? ` ${Math.round(sz.score * 100)}%` : ''}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Dynamic Center Snap Alignment Lines */}
       {snapState.cx && <div className="viewer-snap-line-v" />}
       {snapState.cy && <div className="viewer-snap-line-h" />}
 
-      {/* Text Direct Drag Box */}
-      {activeMode === 'text' && (
-        <div
-          className="viewer-box viewer-box-text"
-          style={{
-            left: textCx - estTextW / 2,
-            top: textCy - estTextH / 2,
-            width: estTextW,
-            height: estTextH
-          }}
-          onPointerDown={onTextPointerDown}
-          onDoubleClick={resetActiveOverlay}
-          title={labels?.resetHint ?? 'Drag to position title · Alt disables snap · Double-click to center'}
-        >
-          <span className="viewer-center-dot" />
-        </div>
+      {/* Text Direct Drag Box + Wave 2 Canvas Direct-Edit Floating Toolbar */}
+      {activeMode === 'text' && clip && (
+        <>
+          <div
+            className="viewer-box viewer-box-text"
+            style={{
+              left: textCx - estTextW / 2,
+              top: textCy - estTextH / 2,
+              width: estTextW,
+              height: estTextH
+            }}
+            onPointerDown={onTextPointerDown}
+            onDoubleClick={resetActiveOverlay}
+            title={labels?.resetHint ?? 'Drag to position title · Alt disables snap · Double-click to center'}
+          >
+            <span className="viewer-center-dot" />
+          </div>
+          <div
+            className="viewer-text-floatbar"
+            data-testid="canvas-text-floatbar"
+            style={{
+              left: Math.max(8, Math.min(width - 286, textCx - 138)),
+              top: textCy - estTextH / 2 > 44 ? textCy - estTextH / 2 - 38 : Math.min(height - 38, textCy + estTextH / 2 + 8)
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <input
+              type="text"
+              className="viewer-float-input"
+              value={clip.text.string}
+              aria-label={zh ? '画布直编标题文字' : 'Direct edit title text'}
+              onChange={(e) => onUpdateClipLive({ text: { ...clip.text, string: e.target.value } })}
+              onBlur={onCommit}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.currentTarget.blur()
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="viewer-float-btn"
+              title={zh ? '缩小字号' : 'Decrease font size'}
+              onClick={() => {
+                onUpdateClipLive({ text: { ...clip.text, size: Math.max(20, Math.round(clip.text.size - 8)) } })
+                onCommit()
+              }}
+            >
+              A-
+            </button>
+            <button
+              type="button"
+              className="viewer-float-btn"
+              title={zh ? '增大字号' : 'Increase font size'}
+              onClick={() => {
+                onUpdateClipLive({ text: { ...clip.text, size: Math.min(260, Math.round(clip.text.size + 8)) } })
+                onCommit()
+              }}
+            >
+              A+
+            </button>
+            <button
+              type="button"
+              className={`viewer-float-btn${clip.text.bold ? ' active' : ''}`}
+              title={zh ? '加粗' : 'Bold'}
+              onClick={() => {
+                onUpdateClipLive({ text: { ...clip.text, bold: !clip.text.bold } })
+                onCommit()
+              }}
+            >
+              B
+            </button>
+            {onPlaceTextInSafeZone && (
+              <button
+                type="button"
+                className="viewer-float-btn accent"
+                title={zh ? '自动放入人脸安全区' : 'Place inside face-safe zone'}
+                onClick={onPlaceTextInSafeZone}
+              >
+                {zh ? '安全区' : 'Safe'}
+              </button>
+            )}
+          </div>
+        </>
       )}
 
       {/* Transform Direct Drag & 4-Corner Scale Box */}
@@ -322,7 +518,8 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
             left: tfCx - tfW / 2,
             top: tfCy - tfH / 2,
             width: tfW,
-            height: tfH
+            height: tfH,
+            transform: Math.abs(tfRotDeg) > 1e-3 ? `rotate(${tfRotDeg}deg)` : undefined
           }}
           onPointerDown={onTransformMoveDown}
           onDoubleClick={resetActiveOverlay}
@@ -379,6 +576,91 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
           >
             {labels?.transformMode ?? 'Transform'}
           </button>
+        </div>
+      )}
+
+      {/* Wave 2: Canvas Caption Direct-Edit & Template Quick-Switch Floatbar (when a caption line is active) */}
+      {overlayEnabled && activeMode !== 'text' && activeCaption && onQuickUpdateCaptionText && (
+        <div
+          className="viewer-text-floatbar"
+          data-testid="canvas-caption-floatbar"
+          style={{
+            left: Math.max(8, Math.min(width - 336, width * 0.5 - 168)),
+            top: Math.max(
+              8,
+              Math.min(height - 38, (activeCaption.y ?? 0.8) * height - 42)
+            )
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <input
+            type="text"
+            className="viewer-float-input"
+            style={{ width: 140 }}
+            value={activeCaption.text}
+            aria-label={zh ? '画布直编字幕文字' : 'Direct edit active caption'}
+            onChange={(e) => onQuickUpdateCaptionText(activeCaption.time, e.target.value, false)}
+            onBlur={() => onQuickUpdateCaptionText(activeCaption.time, activeCaption.text, true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur()
+            }}
+          />
+          {onQuickSelectCaptionPreset && (
+            <select
+              className="viewer-float-btn"
+              style={{ maxWidth: 108 }}
+              value={activeCaption.preset || 'default'}
+              aria-label={zh ? '快速切换字幕模板' : 'Quick switch caption template'}
+              onChange={(e) => onQuickSelectCaptionPreset(e.target.value)}
+            >
+              {CAPTION_STYLE_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {zh ? p.nameZh : p.nameEn}
+                </option>
+              ))}
+            </select>
+          )}
+          {onAvoidFaceSafeZone && (
+            <button
+              type="button"
+              className="viewer-float-btn accent"
+              title={zh ? '一键人脸避让落位' : 'Auto avoid faces'}
+              onClick={onAvoidFaceSafeZone}
+            >
+              {zh ? '避脸' : 'Safe'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Wave 2: 2-Up Slip Dual-Monitor Overlay (shown while dragging with Y Slip tool) */}
+      {slipPreview && (
+        <div className="viewer-slip-2up" data-testid="slip-2up-overlay">
+          <div className="slip-2up-head mono">
+            <span>SLIP 2-UP{slipPreview.clipName ? ` · ${slipPreview.clipName}` : ''}</span>
+            <span className="slip-2up-delta">
+              Δ {slipPreview.deltaSec >= 0 ? '+' : ''}
+              {slipPreview.deltaSec.toFixed(2)}s
+            </span>
+          </div>
+          <div className="slip-2up-grid">
+            <div className="slip-2up-monitor">
+              {slipFrames.inUrl ? (
+                <img src={slipFrames.inUrl} alt="Slip In" className="slip-2up-img" />
+              ) : (
+                <div className="slip-2up-placeholder">IN</div>
+              )}
+              <span className="slip-2up-tc mono">IN {slipPreview.inSourceSec.toFixed(2)}s</span>
+            </div>
+            <div className="slip-2up-monitor">
+              {slipFrames.outUrl ? (
+                <img src={slipFrames.outUrl} alt="Slip Out" className="slip-2up-img" />
+              ) : (
+                <div className="slip-2up-placeholder">OUT</div>
+              )}
+              <span className="slip-2up-tc mono">OUT {slipPreview.outSourceSec.toFixed(2)}s</span>
+            </div>
+          </div>
         </div>
       )}
 

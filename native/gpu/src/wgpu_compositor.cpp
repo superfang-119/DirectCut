@@ -64,8 +64,129 @@ struct alignas(16) LayerUniforms {
     float ds_offset_y;
     float ds_blur;
     uint32_t _ds_pad;
+
+    // Wave 2 (v2.0.0): Layer rotation, 16 transitions, FlexCrop & BackgroundFill (48 bytes -> 192 bytes)
+    float layer_rot_cos;
+    float layer_rot_sin;
+    uint32_t trans_mode;
+    float trans_progress;
+
+    float crop_top;
+    float crop_bottom;
+    float crop_left;
+    float crop_right;
+
+    float crop_radius;
+    uint32_t trans_outgoing;
+    float time_sec;
+    float bg_blur_dim;
 };
-static_assert(sizeof(LayerUniforms) == 144, "LayerUniforms must match WGSL 144-byte layout");
+static_assert(sizeof(LayerUniforms) == 192, "LayerUniforms must match WGSL 192-byte layout");
+
+struct alignas(16) FxPostUniforms {
+    uint32_t fx_kind;
+    float intensity;
+    float time_sec;
+    float aspect;
+
+    float p0;
+    float p1;
+    float p2;
+    float p3;
+
+    float p4;
+    float p5;
+    float p6;
+    float p7;
+
+    uint32_t is_solid;
+    float solid_r;
+    float solid_g;
+    float solid_b;
+};
+static_assert(sizeof(FxPostUniforms) == 64, "FxPostUniforms must match WGSL 64-byte layout");
+
+uint32_t transition_kind_to_gpu_mode(TransitionKind k) {
+    switch (k) {
+        case TransitionKind::Dissolve:         return 0u;
+        case TransitionKind::Wipe:             return 1u;
+        case TransitionKind::DipToBlack:       return 2u;
+        case TransitionKind::WhipPanLeft:      return 3u;
+        case TransitionKind::WhipPanRight:     return 4u;
+        case TransitionKind::AnticipationZoom: return 5u;
+        case TransitionKind::ImpactShake:      return 6u;
+        case TransitionKind::RackFocus:        return 7u;
+        case TransitionKind::BurnDissolve:     return 8u;
+        case TransitionKind::PageCurl:         return 9u;
+        case TransitionKind::GlitchCut:        return 10u;
+        case TransitionKind::FlashWhite:       return 11u;
+        case TransitionKind::ZoomBlur:         return 12u;
+        case TransitionKind::SlideLeft:        return 13u;
+        case TransitionKind::SlideUp:          return 14u;
+        case TransitionKind::IrisCircle:       return 15u;
+    }
+    return 0u;
+}
+
+int fx_kind_to_gpu_id(const std::string& kind) {
+    const auto& all = ClipFxItem::built_in_kinds();
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (all[i] == kind) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+FxPostUniforms build_fx_post_uniforms(
+    const ClipFxItem& item,
+    float fx_aspect,
+    bool is_solid_first,
+    const RGBA& solid_color,
+    double time_sec
+) {
+    FxPostUniforms fu{};
+    const int gid = fx_kind_to_gpu_id(item.kind);
+    fu.fx_kind = static_cast<uint32_t>(std::max(0, gid));
+    fu.intensity = static_cast<float>(std::clamp(item.intensity, 0.0, 1.0));
+    fu.time_sec = static_cast<float>(time_sec);
+    fu.aspect = fx_aspect;
+
+    // Negative sentinel (-1.0f) distinguishes unset params from explicit 0.0 values in fx_post.wgsl.
+    auto gp_any = [&](std::initializer_list<const char*> keys, float def = -1.0f) -> float {
+        for (const char* k : keys) {
+            auto it = item.params.find(k);
+            if (it != item.params.end() && std::isfinite(it->second)) {
+                return static_cast<float>(it->second);
+            }
+        }
+        return def;
+    };
+
+    if (item.kind == "rgb_split") {
+        fu.p0 = gp_any({"angle", "p0"}, 0.0f);
+        fu.p1 = gp_any({"offset", "p1"}, -1.0f);
+        fu.p2 = gp_any({"p2"}, -1.0f);
+        fu.p3 = gp_any({"p3"}, -1.0f);
+    } else if (item.kind == "duotone") {
+        fu.p0 = gp_any({"p0"}, -1.0f);
+        fu.p1 = gp_any({"p1"}, -1.0f);
+        fu.p2 = gp_any({"hueShadow", "hue_shadow", "p2"}, -1.0f);
+        fu.p3 = gp_any({"hueHighlight", "hue_highlight", "p3"}, -1.0f);
+    } else {
+        fu.p0 = gp_any({"blockSize", "cell_size", "cx", "threshold", "frequency", "slices", "warmth", "size", "curvature", "levels", "p0"}, -1.0f);
+        fu.p1 = gp_any({"cy", "feather", "amplitude", "focus_y", "focusY", "jitter", "roughness", "softness", "p1"}, -1.0f);
+        fu.p2 = gp_any({"radius", "band", "bandWidth", "band_width", "spread", "p2"}, -1.0f);
+        fu.p3 = gp_any({"zoom", "invert", "p3"}, -1.0f);
+    }
+    fu.p4 = gp_any({"region_x", "regionX"}, 0.5f);
+    fu.p5 = gp_any({"region_y", "regionY"}, 0.5f);
+    fu.p6 = gp_any({"region_w", "regionW"}, 0.0f);
+    fu.p7 = gp_any({"region_h", "regionH"}, 0.0f);
+    fu.is_solid = is_solid_first ? 1u : 0u;
+    fu.solid_r = static_cast<float>(solid_color.r);
+    fu.solid_g = static_cast<float>(solid_color.g);
+    fu.solid_b = static_cast<float>(solid_color.b);
+    return fu;
+}
 
 struct alignas(16) ShadowBlurUniforms {
     float scale_x;
@@ -243,12 +364,14 @@ struct WgpuCompositor::Impl {
     WGPUComputePipeline hdr16f_resolve_pipeline = nullptr;
     WGPUComputePipeline shadow_blur_pipeline = nullptr;
     WGPUComputePipeline fsr1_pipeline = nullptr;
+    WGPUComputePipeline fx_post_pipeline = nullptr;
     WGPUBindGroupLayout grade_bgl = nullptr;
     WGPUBindGroupLayout composite_bgl = nullptr;
     WGPUBindGroupLayout composite_hdr16f_bgl = nullptr;
     WGPUBindGroupLayout hdr16f_resolve_bgl = nullptr;
     WGPUBindGroupLayout shadow_blur_bgl = nullptr;
     WGPUBindGroupLayout fsr1_bgl = nullptr;
+    WGPUBindGroupLayout fx_post_bgl = nullptr;
     WGPUSampler lut_sampler = nullptr;
     WGPUTexture dummy_1x1_tex = nullptr;
     WGPUTextureView dummy_1x1_view = nullptr;
@@ -295,6 +418,13 @@ struct WgpuCompositor::Impl {
     WGPUTextureView fsr_layer_mid_view = nullptr;
     WGPUTextureView fsr_layer_out_view = nullptr;
 
+    uint32_t fx_w = 0;
+    uint32_t fx_h = 0;
+    WGPUTexture fx_tex_a = nullptr;
+    WGPUTexture fx_tex_b = nullptr;
+    WGPUTextureView fx_view_a = nullptr;
+    WGPUTextureView fx_view_b = nullptr;
+
     struct StagingSlot {
         WGPUBuffer buf = nullptr;
         uint64_t size = 0;
@@ -331,6 +461,11 @@ struct WgpuCompositor::Impl {
         if (fsr_layer_out) { wgpuTextureRelease(fsr_layer_out); fsr_layer_out = nullptr; }
         if (fsr_layer_mid) { wgpuTextureRelease(fsr_layer_mid); fsr_layer_mid = nullptr; }
         fsr_layer_w = 0; fsr_layer_h = 0;
+        if (fx_view_b) { wgpuTextureViewRelease(fx_view_b); fx_view_b = nullptr; }
+        if (fx_view_a) { wgpuTextureViewRelease(fx_view_a); fx_view_a = nullptr; }
+        if (fx_tex_b)  { wgpuTextureRelease(fx_tex_b); fx_tex_b = nullptr; }
+        if (fx_tex_a)  { wgpuTextureRelease(fx_tex_a); fx_tex_a = nullptr; }
+        fx_w = 0; fx_h = 0;
         if (sh_ubuf) { wgpuBufferRelease(sh_ubuf); sh_ubuf = nullptr; }
         if (sh_view_b) { wgpuTextureViewRelease(sh_view_b); sh_view_b = nullptr; }
         if (sh_view_a) { wgpuTextureViewRelease(sh_view_a); sh_view_a = nullptr; }
@@ -358,6 +493,7 @@ struct WgpuCompositor::Impl {
 
     ~Impl() {
         release_cached_resources();
+        if (fx_post_bgl)           wgpuBindGroupLayoutRelease(fx_post_bgl);
         if (fsr1_bgl)              wgpuBindGroupLayoutRelease(fsr1_bgl);
         if (shadow_blur_bgl)       wgpuBindGroupLayoutRelease(shadow_blur_bgl);
         if (hdr16f_resolve_bgl)    wgpuBindGroupLayoutRelease(hdr16f_resolve_bgl);
@@ -369,6 +505,7 @@ struct WgpuCompositor::Impl {
         if (dummy_1x1_view)        wgpuTextureViewRelease(dummy_1x1_view);
         if (dummy_1x1_tex)         wgpuTextureRelease(dummy_1x1_tex);
         if (lut_sampler)           wgpuSamplerRelease(lut_sampler);
+        if (fx_post_pipeline)      wgpuComputePipelineRelease(fx_post_pipeline);
         if (fsr1_pipeline)         wgpuComputePipelineRelease(fsr1_pipeline);
         if (shadow_blur_pipeline)  wgpuComputePipelineRelease(shadow_blur_pipeline);
         if (hdr16f_resolve_pipeline) wgpuComputePipelineRelease(hdr16f_resolve_pipeline);
@@ -889,6 +1026,9 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
         if (fs::exists(base / "fsr1_upscale.wgsl")) {
             impl_->fsr1_pipeline = compile_compute_wgsl(impl_->device, base / "fsr1_upscale.wgsl", "fsr1_upscale.wgsl");
         }
+        if (fs::exists(base / "fx_post.wgsl")) {
+            impl_->fx_post_pipeline = compile_compute_wgsl(impl_->device, base / "fx_post.wgsl", "fx_post.wgsl");
+        }
     } catch (const std::exception& ex) {
         impl_->summary.error = ex.what();
         return impl_->summary;
@@ -909,6 +1049,9 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
     }
     if (impl_->fsr1_pipeline) {
         impl_->fsr1_bgl = wgpuComputePipelineGetBindGroupLayout(impl_->fsr1_pipeline, 0);
+    }
+    if (impl_->fx_post_pipeline) {
+        impl_->fx_post_bgl = wgpuComputePipelineGetBindGroupLayout(impl_->fx_post_pipeline, 0);
     }
 
     WGPUSamplerDescriptor samp_desc = WGPU_SAMPLER_DESCRIPTOR_INIT;
@@ -1044,6 +1187,11 @@ void WgpuCompositor::purge_transient_pools() {
     if (impl_->fsr_layer_out) { wgpuTextureRelease(impl_->fsr_layer_out); impl_->fsr_layer_out = nullptr; }
     if (impl_->fsr_layer_mid) { wgpuTextureRelease(impl_->fsr_layer_mid); impl_->fsr_layer_mid = nullptr; }
     impl_->fsr_layer_w = 0; impl_->fsr_layer_h = 0;
+    if (impl_->fx_view_b) { wgpuTextureViewRelease(impl_->fx_view_b); impl_->fx_view_b = nullptr; }
+    if (impl_->fx_view_a) { wgpuTextureViewRelease(impl_->fx_view_a); impl_->fx_view_a = nullptr; }
+    if (impl_->fx_tex_b)  { wgpuTextureRelease(impl_->fx_tex_b); impl_->fx_tex_b = nullptr; }
+    if (impl_->fx_tex_a)  { wgpuTextureRelease(impl_->fx_tex_a); impl_->fx_tex_a = nullptr; }
+    impl_->fx_w = 0; impl_->fx_h = 0;
     if (impl_->sh_view_b) { wgpuTextureViewRelease(impl_->sh_view_b); impl_->sh_view_b = nullptr; }
     if (impl_->sh_view_a) { wgpuTextureViewRelease(impl_->sh_view_a); impl_->sh_view_a = nullptr; }
     if (impl_->sh_tex_b)  { wgpuTextureRelease(impl_->sh_tex_b); impl_->sh_tex_b = nullptr; }
@@ -1084,6 +1232,26 @@ bool WgpuCompositor::compose_frame_into(
     auto has_clip_drop_shadow = [](const CompositeLayer& l) -> bool {
         return l.drop_shadow.has_value() && l.drop_shadow->on && l.drop_shadow->opacity > 1e-4;
     };
+    auto has_bg_fill = [](const CompositeLayer& l) -> bool {
+        return l.background_fill.has_value() && l.background_fill->is_active();
+    };
+    auto collect_active_fx = [](const CompositeLayer& l) -> std::vector<ClipFxItem> {
+        std::vector<ClipFxItem> out;
+        for (const auto& fx : l.fx_stack) {
+            if (fx.enabled && fx.intensity > 1e-4 && fx_kind_to_gpu_id(fx.kind) >= 0) {
+                out.push_back(fx);
+            }
+        }
+        if (l.keyframe_blur > 1e-4) {
+            ClipFxItem kf_b;
+            kf_b.id = "_kf_blur";
+            kf_b.kind = "gaussian_blur";
+            kf_b.enabled = true;
+            kf_b.intensity = std::clamp(l.keyframe_blur, 0.0, 1.0);
+            out.push_back(std::move(kf_b));
+        }
+        return out;
+    };
 
     // Opaque full-canvas occlusion culling (matches Editroom TimelineCompositor.compose):
     // walk top-to-bottom and stop at the highest fully opaque layer covering the whole frame.
@@ -1091,11 +1259,26 @@ bool WgpuCompositor::compose_frame_into(
     const double dst_aspect = static_cast<double>(out_width) / std::max<uint32_t>(1, out_height);
     for (size_t i = layers.size(); i > 0; --i) {
         const auto& l = layers[i - 1];
-        if (l.has_alpha || l.wipe_enabled || l.opacity < 0.999) continue;
+        if (l.has_alpha || l.wipe_enabled || l.transition_active || l.opacity < 0.999) continue;
         if (l.green_screen.has_value() && l.green_screen->on) continue;
         if (l.mask.has_value() && l.mask->on) continue;
+        if (l.flex_crop.has_value() && !l.flex_crop->is_identity()) continue;
+        if (std::abs(l.rotation) > 1e-4) continue;
         if (std::abs(l.offset_x) > 1e-4 || std::abs(l.offset_y) > 1e-4) continue;
-        if (l.is_solid && l.solid_color.a >= 0.999 && l.scale >= 1.0) {
+        bool has_alpha_fx = false;
+        for (const auto& fx : l.fx_stack) {
+            if (fx.enabled && fx.intensity > 1e-4 && (fx.kind == "luma_key" || fx.kind == "fisheye")) {
+                has_alpha_fx = true;
+                break;
+            }
+        }
+        if (has_alpha_fx) continue;
+        if (has_bg_fill(l) && l.opacity >= 0.999 &&
+            (l.background_fill->mode == "blur" || l.background_fill->color.a >= 0.999)) {
+            start_idx = i - 1;
+            break;
+        }
+        if (l.is_solid && l.solid_color.a >= 0.999 && l.scale * l.scale_x >= 0.999 && l.scale * l.scale_y >= 0.999) {
             start_idx = i - 1;
             break;
         }
@@ -1103,7 +1286,7 @@ bool WgpuCompositor::compose_frame_into(
             const double src_aspect = static_cast<double>(l.src_width) / l.src_height;
             const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
             const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
-            if (fit_sx * l.scale >= 0.999 && fit_sy * l.scale >= 0.999) {
+            if (fit_sx * l.scale * l.scale_x >= 0.999 && fit_sy * l.scale * l.scale_y >= 0.999) {
                 start_idx = i - 1;
                 break;
             }
@@ -1294,6 +1477,7 @@ bool WgpuCompositor::compose_frame_into(
         if (layers[idx].opacity > 1e-4) {
             draw_indices.push_back(idx);
             ++total_passes;
+            if (has_bg_fill(layers[idx])) ++total_passes;
             if (has_clip_drop_shadow(layers[idx])) ++total_passes;
             if (layers[idx].source_color != SourceColorSpace::Standard) has_non_std_source = true;
         }
@@ -1328,12 +1512,20 @@ bool WgpuCompositor::compose_frame_into(
         WGPUTextureView src_view = nullptr;
         uint32_t in_w = 0, in_h = 0, dst_w = 0, dst_h = 0;
     };
+    struct FxChainPrep {
+        bool active = false;
+        WGPUTextureView src_view = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<FxPostUniforms> passes;
+    };
     struct PreparedLayer {
         WGPUTextureView src_view = nullptr;
         WGPUTextureView lut_view = nullptr;
         uint32_t slot = 0;
         ShadowPrep shadow;
         FsrLayerPrep fsr;
+        FxChainPrep fx;
     };
     std::vector<PreparedLayer> prepared;
     prepared.reserve(total_passes);
@@ -1402,19 +1594,101 @@ bool WgpuCompositor::compose_frame_into(
             }
         }
 
+        // Prepare per-clip WGSL FX Stack (zero overhead & zero extra passes when empty!)
+        FxChainPrep fx_prep{};
+        const auto active_fx = collect_active_fx(l);
+        if (!active_fx.empty() && impl_->fx_post_pipeline && impl_->fx_post_bgl) {
+            fx_prep.active = true;
+            fx_prep.src_view = src_view;
+            fx_prep.width = (!l.is_solid && l.src_width > 0) ? l.src_width : out_width;
+            fx_prep.height = (!l.is_solid && l.src_height > 0) ? l.src_height : out_height;
+            const float fx_aspect = static_cast<float>(fx_prep.width) / std::max(1.0f, static_cast<float>(fx_prep.height));
+            for (size_t fi = 0; fi < active_fx.size(); ++fi) {
+                fx_prep.passes.push_back(build_fx_post_uniforms(
+                    active_fx[fi], fx_aspect, (fi == 0 && l.is_solid), l.solid_color, l.time_sec
+                ));
+            }
+        }
+
         LayerUniforms u{};
-        u.scale_x = static_cast<float>(fit_sx * l.scale);
-        u.scale_y = static_cast<float>(fit_sy * l.scale);
+        u.scale_x = static_cast<float>(fit_sx * l.scale * l.scale_x);
+        u.scale_y = static_cast<float>(fit_sy * l.scale * l.scale_y);
         u.offset_x = static_cast<float>(l.offset_x);
         u.offset_y = static_cast<float>(l.offset_y);
         u.opacity = static_cast<float>(std::clamp(l.opacity, 0.0, 1.0));
         u.wipe_progress = static_cast<float>(std::clamp(l.wipe_progress, 0.0, 1.0));
         u.wipe_mode = l.wipe_enabled ? 1u : 0u;
-        u.is_solid = l.is_solid ? 1u : 0u;
+        u.is_solid = (l.is_solid && !fx_prep.active) ? 1u : 0u;
         u.solid_r = static_cast<float>(l.solid_color.r);
         u.solid_g = static_cast<float>(l.solid_color.g);
         u.solid_b = static_cast<float>(l.solid_color.b);
         u.solid_a = static_cast<float>(l.solid_color.a);
+
+        const double l_rad = l.rotation * kPi / 180.0;
+        u.layer_rot_cos = static_cast<float>(std::cos(l_rad));
+        u.layer_rot_sin = static_cast<float>(std::sin(l_rad));
+        if (l.transition_active) {
+            u.trans_mode = transition_kind_to_gpu_mode(l.transition_kind);
+            u.trans_progress = static_cast<float>(std::clamp(l.transition_progress, 0.0, 1.0));
+            u.trans_outgoing = l.transition_outgoing ? 1u : 0u;
+        } else if (l.wipe_enabled) {
+            u.trans_mode = 1u;
+            u.trans_progress = u.wipe_progress;
+            u.trans_outgoing = 0u;
+        }
+        u.time_sec = static_cast<float>(l.time_sec);
+        if (l.flex_crop.has_value() && !l.flex_crop->is_identity()) {
+            u.crop_top = static_cast<float>(std::clamp(l.flex_crop->top, 0.0, 0.49));
+            u.crop_bottom = static_cast<float>(std::clamp(l.flex_crop->bottom, 0.0, 0.49));
+            u.crop_left = static_cast<float>(std::clamp(l.flex_crop->left, 0.0, 0.49));
+            u.crop_right = static_cast<float>(std::clamp(l.flex_crop->right, 0.0, 0.49));
+            u.crop_radius = static_cast<float>(std::clamp(l.flex_crop->corner_radius, 0.0, 0.5));
+        }
+
+        // Optional BackgroundFill pre-pass (solid or blurred cover-fill behind aspect-fit/cropped clip)
+        if (has_bg_fill(l)) {
+            const auto& bf = *l.background_fill;
+            LayerUniforms ubg{};
+            ubg.opacity = u.opacity;
+            ubg.layer_rot_cos = 1.0f;
+            ubg.mask_rot_cos = 1.0f;
+            ubg.wipe_mode = u.wipe_mode;
+            ubg.wipe_progress = u.wipe_progress;
+            ubg.trans_mode = u.trans_mode;
+            ubg.trans_progress = u.trans_progress;
+            ubg.trans_outgoing = u.trans_outgoing;
+            ubg.time_sec = u.time_sec;
+            if (bf.mode == "blur" && !l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
+                const double cov_s = std::max(1.0 / std::max(1e-5, fit_sx), 1.0 / std::max(1e-5, fit_sy));
+                ubg.scale_x = static_cast<float>(fit_sx * cov_s);
+                ubg.scale_y = static_cast<float>(fit_sy * cov_s);
+                ubg.ds_blur = static_cast<float>(std::clamp(bf.blur_radius, 2.0, 120.0) / 1080.0);
+                ubg.bg_blur_dim = static_cast<float>(std::clamp(bf.dim, 0.0, 0.95));
+                ubg.flags = (pass_slot == 0 ? 1u : 0u) | 2u | 16u;
+                std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(pass_slot) * kUniformSlotStride, &ubg, sizeof(ubg));
+                PreparedLayer bg_pl;
+                bg_pl.src_view = src_view;
+                bg_pl.lut_view = impl_->dummy_lut_view;
+                bg_pl.slot = pass_slot;
+                prepared.push_back(std::move(bg_pl));
+            } else {
+                ubg.scale_x = 1.0f;
+                ubg.scale_y = 1.0f;
+                ubg.is_solid = 1u;
+                ubg.solid_r = static_cast<float>(bf.color.r);
+                ubg.solid_g = static_cast<float>(bf.color.g);
+                ubg.solid_b = static_cast<float>(bf.color.b);
+                ubg.solid_a = static_cast<float>(bf.color.a);
+                ubg.flags = (pass_slot == 0 ? 1u : 0u) | 2u;
+                std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(pass_slot) * kUniformSlotStride, &ubg, sizeof(ubg));
+                PreparedLayer bg_pl;
+                bg_pl.src_view = impl_->dummy_1x1_view;
+                bg_pl.lut_view = impl_->dummy_lut_view;
+                bg_pl.slot = pass_slot;
+                prepared.push_back(std::move(bg_pl));
+            }
+            ++pass_slot;
+        }
 
         if (l.green_screen.has_value() && l.green_screen->on) {
             u.key_mode = l.green_screen->blue ? 2u : 1u;
@@ -1504,6 +1778,7 @@ bool WgpuCompositor::compose_frame_into(
         main_pl.lut_view = lut_view;
         main_pl.slot = pass_slot;
         main_pl.fsr = fsr_prep;
+        main_pl.fx = std::move(fx_prep);
         prepared.push_back(std::move(main_pl));
         ++pass_slot;
     }
@@ -1584,6 +1859,76 @@ bool WgpuCompositor::compose_frame_into(
             run_fsr_pass(p.fsr.src_view, mid_view, 0);
             run_fsr_pass(mid_view, out_view, kUniformSlotStride);
             layer_src_view = out_view;
+        }
+
+        // Per-clip WGSL FX Stack chain (zero passes & zero allocations when fx_stack is empty!)
+        if (p.fx.active && !p.fx.passes.empty() && impl_->fx_post_pipeline && impl_->fx_post_bgl) {
+            const uint32_t fw = p.fsr.active ? p.fsr.dst_w : p.fx.width;
+            const uint32_t fh = p.fsr.active ? p.fsr.dst_h : p.fx.height;
+            if (!impl_->fx_tex_a || !impl_->fx_tex_b || impl_->fx_w != fw || impl_->fx_h != fh) {
+                if (impl_->fx_view_b) { temp_views.push_back(impl_->fx_view_b); impl_->fx_view_b = nullptr; }
+                if (impl_->fx_view_a) { temp_views.push_back(impl_->fx_view_a); impl_->fx_view_a = nullptr; }
+                if (impl_->fx_tex_b)  { temp_texs.push_back(impl_->fx_tex_b);   impl_->fx_tex_b = nullptr; }
+                if (impl_->fx_tex_a)  { temp_texs.push_back(impl_->fx_tex_a);   impl_->fx_tex_a = nullptr; }
+                WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+                td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding;
+                td.dimension = WGPUTextureDimension_2D;
+                td.size = {fw, fh, 1};
+                td.format = WGPUTextureFormat_RGBA8Unorm;
+                td.mipLevelCount = 1;
+                td.sampleCount = 1;
+                impl_->fx_tex_a = wgpuDeviceCreateTexture(impl_->device, &td);
+                impl_->fx_tex_b = wgpuDeviceCreateTexture(impl_->device, &td);
+                impl_->fx_view_a = wgpuTextureCreateView(impl_->fx_tex_a, nullptr);
+                impl_->fx_view_b = wgpuTextureCreateView(impl_->fx_tex_b, nullptr);
+                impl_->fx_w = fw;
+                impl_->fx_h = fh;
+            }
+            const size_t n_fx = p.fx.passes.size();
+            WGPUBufferDescriptor fbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+            fbd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+            fbd.size = static_cast<uint64_t>(n_fx) * kUniformSlotStride;
+            WGPUBuffer fxbuf = wgpuDeviceCreateBuffer(impl_->device, &fbd);
+            temp_bufs.push_back(fxbuf);
+
+            std::vector<uint8_t> fx_stg(n_fx * kUniformSlotStride, 0);
+            for (size_t fi = 0; fi < n_fx; ++fi) {
+                std::memcpy(fx_stg.data() + fi * kUniformSlotStride, &p.fx.passes[fi], sizeof(FxPostUniforms));
+            }
+            wgpuQueueWriteBuffer(impl_->queue, fxbuf, 0, fx_stg.data(), fx_stg.size());
+
+            WGPUTextureView cur_fx_in = layer_src_view;
+            WGPUTextureView cur_fx_out = impl_->fx_view_a;
+            const uint32_t fgx = (fw + 7) / 8;
+            const uint32_t fgy = (fh + 7) / 8;
+            for (size_t fi = 0; fi < n_fx; ++fi) {
+                WGPUBindGroupEntry fe[4] = {
+                    WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                    WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT
+                };
+                fe[0].binding = 0; fe[0].textureView = cur_fx_in;
+                fe[1].binding = 1; fe[1].sampler = impl_->lut_sampler;
+                fe[2].binding = 2; fe[2].textureView = cur_fx_out;
+                fe[3].binding = 3; fe[3].buffer = fxbuf;
+                fe[3].offset = static_cast<uint64_t>(fi) * kUniformSlotStride;
+                fe[3].size = sizeof(FxPostUniforms);
+                WGPUBindGroupDescriptor fbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                fbgd.layout = impl_->fx_post_bgl; fbgd.entryCount = 4; fbgd.entries = fe;
+                WGPUBindGroup fbg = wgpuDeviceCreateBindGroup(impl_->device, &fbgd);
+                temp_bgs.push_back(fbg);
+
+                WGPUComputePassDescriptor fpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+                WGPUComputePassEncoder fp = wgpuCommandEncoderBeginComputePass(enc, &fpd);
+                wgpuComputePassEncoderSetPipeline(fp, impl_->fx_post_pipeline);
+                wgpuComputePassEncoderSetBindGroup(fp, 0, fbg, 0, nullptr);
+                wgpuComputePassEncoderDispatchWorkgroups(fp, fgx, fgy, 1);
+                wgpuComputePassEncoderEnd(fp);
+                wgpuComputePassEncoderRelease(fp);
+
+                cur_fx_in = cur_fx_out;
+                cur_fx_out = (cur_fx_out == impl_->fx_view_a) ? impl_->fx_view_b : impl_->fx_view_a;
+            }
+            layer_src_view = cur_fx_in;
         }
 
         // Two-pass 1/4-res separable true Gaussian shadow blur (Extract -> BlurH -> BlurV -> sh_view_a).
@@ -1754,18 +2099,50 @@ std::vector<uint16_t> WgpuCompositor::compose_frame_rgba16f(
         return out;
     }
 
-    // Run full 16F linear compositor directly and read back raw RGBA16Float pixels.
+    // Run full 16F linear compositor directly (with full Wave 2 FX Stack & BackgroundFill parity) and read back raw RGBA16Float pixels.
     std::lock_guard<std::mutex> lk(impl_->gpu_mu);
     impl_->ensure_ping_pong_16f(out_width, out_height);
     impl_->reset_src_tex_pool();
     const double dst_aspect = static_cast<double>(out_width) / std::max<uint32_t>(1, out_height);
-    const uint32_t n_layers = static_cast<uint32_t>(layers.size());
-    WGPUBuffer layer_ubuf = impl_->ensure_layer_ubuf(n_layers);
-    impl_->uniform_staging.resize(static_cast<size_t>(n_layers) * kUniformSlotStride);
+    const uint32_t max_slots = static_cast<uint32_t>(layers.size() * 2u + 2u);
+    WGPUBuffer layer_ubuf = impl_->ensure_layer_ubuf(max_slots);
+    impl_->uniform_staging.resize(static_cast<size_t>(max_slots) * kUniformSlotStride);
 
-    struct Entry { WGPUTextureView src_v; WGPUTextureView lut_v; uint32_t slot; };
+    auto has_bg_fill_16 = [](const CompositeLayer& l) -> bool {
+        return l.background_fill.has_value() && l.background_fill->is_active();
+    };
+    auto collect_active_fx_16 = [](const CompositeLayer& l) -> std::vector<ClipFxItem> {
+        std::vector<ClipFxItem> out;
+        for (const auto& fx : l.fx_stack) {
+            if (fx.enabled && fx.intensity > 1e-4 && fx_kind_to_gpu_id(fx.kind) >= 0) {
+                out.push_back(fx);
+            }
+        }
+        if (l.keyframe_blur > 1e-4) {
+            ClipFxItem kf_b;
+            kf_b.id = "_kf_blur";
+            kf_b.kind = "gaussian_blur";
+            kf_b.enabled = true;
+            kf_b.intensity = std::clamp(l.keyframe_blur, 0.0, 1.0);
+            out.push_back(std::move(kf_b));
+        }
+        return out;
+    };
+
+    struct FxChain16 {
+        bool active = false;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<FxPostUniforms> passes;
+    };
+    struct Entry {
+        WGPUTextureView src_v;
+        WGPUTextureView lut_v;
+        uint32_t slot;
+        FxChain16 fx;
+    };
     std::vector<Entry> prep;
-    prep.reserve(n_layers);
+    prep.reserve(max_slots);
     uint32_t slot = 0;
     for (const auto& l : layers) {
         if (l.opacity <= 1e-4) continue;
@@ -1785,13 +2162,83 @@ std::vector<uint16_t> WgpuCompositor::compose_frame_rgba16f(
         const double fsx = (sa >= dst_aspect) ? 1.0 : (sa / dst_aspect);
         const double fsy = (sa >= dst_aspect) ? (dst_aspect / sa) : 1.0;
 
+        FxChain16 fx_chain{};
+        const auto active_fx = collect_active_fx_16(l);
+        if (!active_fx.empty() && impl_->fx_post_pipeline && impl_->fx_post_bgl) {
+            fx_chain.active = true;
+            fx_chain.width = (!l.is_solid && l.src_width > 0) ? l.src_width : out_width;
+            fx_chain.height = (!l.is_solid && l.src_height > 0) ? l.src_height : out_height;
+            const float fx_aspect = static_cast<float>(fx_chain.width) / std::max(1.0f, static_cast<float>(fx_chain.height));
+            for (size_t fi = 0; fi < active_fx.size(); ++fi) {
+                fx_chain.passes.push_back(build_fx_post_uniforms(
+                    active_fx[fi], fx_aspect, (fi == 0 && l.is_solid), l.solid_color, l.time_sec
+                ));
+            }
+        }
+
         LayerUniforms u{};
-        u.scale_x = static_cast<float>(fsx * l.scale); u.scale_y = static_cast<float>(fsy * l.scale);
+        u.scale_x = static_cast<float>(fsx * l.scale * l.scale_x); u.scale_y = static_cast<float>(fsy * l.scale * l.scale_y);
         u.offset_x = static_cast<float>(l.offset_x); u.offset_y = static_cast<float>(l.offset_y);
         u.opacity = static_cast<float>(std::clamp(l.opacity, 0.0, 1.0));
         u.wipe_progress = static_cast<float>(std::clamp(l.wipe_progress, 0.0, 1.0));
         u.wipe_mode = l.wipe_enabled ? 1u : 0u;
-        u.is_solid = l.is_solid ? 1u : 0u;
+        const double l_rad = l.rotation * kPi / 180.0;
+        u.layer_rot_cos = static_cast<float>(std::cos(l_rad));
+        u.layer_rot_sin = static_cast<float>(std::sin(l_rad));
+        if (l.transition_active) {
+            u.trans_mode = transition_kind_to_gpu_mode(l.transition_kind);
+            u.trans_progress = static_cast<float>(std::clamp(l.transition_progress, 0.0, 1.0));
+            u.trans_outgoing = l.transition_outgoing ? 1u : 0u;
+        } else if (l.wipe_enabled) {
+            u.trans_mode = 1u;
+            u.trans_progress = u.wipe_progress;
+        }
+        u.time_sec = static_cast<float>(l.time_sec);
+        if (l.flex_crop.has_value() && !l.flex_crop->is_identity()) {
+            u.crop_top = static_cast<float>(std::clamp(l.flex_crop->top, 0.0, 0.49));
+            u.crop_bottom = static_cast<float>(std::clamp(l.flex_crop->bottom, 0.0, 0.49));
+            u.crop_left = static_cast<float>(std::clamp(l.flex_crop->left, 0.0, 0.49));
+            u.crop_right = static_cast<float>(std::clamp(l.flex_crop->right, 0.0, 0.49));
+            u.crop_radius = static_cast<float>(std::clamp(l.flex_crop->corner_radius, 0.0, 0.5));
+        }
+
+        // Optional BackgroundFill pre-pass (16F HDR parity with SDR)
+        if (has_bg_fill_16(l)) {
+            const auto& bf = *l.background_fill;
+            LayerUniforms ubg{};
+            ubg.opacity = u.opacity;
+            ubg.layer_rot_cos = 1.0f;
+            ubg.mask_rot_cos = 1.0f;
+            ubg.wipe_mode = u.wipe_mode;
+            ubg.wipe_progress = u.wipe_progress;
+            ubg.trans_mode = u.trans_mode;
+            ubg.trans_progress = u.trans_progress;
+            ubg.trans_outgoing = u.trans_outgoing;
+            ubg.time_sec = u.time_sec;
+            if (bf.mode == "blur" && !l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
+                const double cov_s = std::max(1.0 / std::max(1e-5, fsx), 1.0 / std::max(1e-5, fsy));
+                ubg.scale_x = static_cast<float>(fsx * cov_s);
+                ubg.scale_y = static_cast<float>(fsy * cov_s);
+                ubg.ds_blur = static_cast<float>(std::clamp(bf.blur_radius, 2.0, 120.0) / 1080.0);
+                ubg.bg_blur_dim = static_cast<float>(std::clamp(bf.dim, 0.0, 0.95));
+                ubg.flags = (slot == 0 ? 1u : 0u) | 2u | 16u;
+                std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(slot) * kUniformSlotStride, &ubg, sizeof(ubg));
+                prep.push_back({sv, impl_->dummy_lut_view, slot++, {}});
+            } else {
+                ubg.scale_x = 1.0f;
+                ubg.scale_y = 1.0f;
+                ubg.is_solid = 1u;
+                ubg.solid_r = static_cast<float>(bf.color.r);
+                ubg.solid_g = static_cast<float>(bf.color.g);
+                ubg.solid_b = static_cast<float>(bf.color.b);
+                ubg.solid_a = static_cast<float>(bf.color.a);
+                ubg.flags = (slot == 0 ? 1u : 0u) | 2u;
+                std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(slot) * kUniformSlotStride, &ubg, sizeof(ubg));
+                prep.push_back({impl_->dummy_1x1_view, impl_->dummy_lut_view, slot++, {}});
+            }
+        }
+
+        u.is_solid = (l.is_solid && !fx_chain.active) ? 1u : 0u;
         u.solid_r = static_cast<float>(l.solid_color.r); u.solid_g = static_cast<float>(l.solid_color.g);
         u.solid_b = static_cast<float>(l.solid_color.b); u.solid_a = static_cast<float>(l.solid_color.a);
         if (l.green_screen.has_value() && l.green_screen->on) {
@@ -1816,7 +2263,7 @@ std::vector<uint16_t> WgpuCompositor::compose_frame_rgba16f(
         }
         u.flags = (slot == 0 ? 1u : 0u) | (bypass ? 2u : 0u);
         std::memcpy(impl_->uniform_staging.data() + static_cast<size_t>(slot) * kUniformSlotStride, &u, sizeof(u));
-        prep.push_back({sv, lv, slot++});
+        prep.push_back({sv, lv, slot++, std::move(fx_chain)});
     }
     if (prep.empty()) {
         std::vector<uint16_t> black16(total_elems, 0u);
@@ -1830,13 +2277,86 @@ std::vector<uint16_t> WgpuCompositor::compose_frame_rgba16f(
     WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(impl_->device, &ed);
     std::vector<WGPUBindGroup> bgs;
+    std::vector<WGPUBuffer> temp_bufs;
+    std::vector<WGPUTexture> temp_texs;
+    std::vector<WGPUTextureView> temp_views;
     for (const auto& p : prep) {
+        WGPUTextureView layer_src_v = p.src_v;
+        if (p.fx.active && !p.fx.passes.empty() && impl_->fx_post_pipeline && impl_->fx_post_bgl) {
+            const uint32_t fw = p.fx.width;
+            const uint32_t fh = p.fx.height;
+            if (!impl_->fx_tex_a || !impl_->fx_tex_b || impl_->fx_w != fw || impl_->fx_h != fh) {
+                if (impl_->fx_view_b) { temp_views.push_back(impl_->fx_view_b); impl_->fx_view_b = nullptr; }
+                if (impl_->fx_view_a) { temp_views.push_back(impl_->fx_view_a); impl_->fx_view_a = nullptr; }
+                if (impl_->fx_tex_b)  { temp_texs.push_back(impl_->fx_tex_b);   impl_->fx_tex_b = nullptr; }
+                if (impl_->fx_tex_a)  { temp_texs.push_back(impl_->fx_tex_a);   impl_->fx_tex_a = nullptr; }
+                WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+                td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding;
+                td.dimension = WGPUTextureDimension_2D;
+                td.size = {fw, fh, 1};
+                td.format = WGPUTextureFormat_RGBA8Unorm;
+                td.mipLevelCount = 1;
+                td.sampleCount = 1;
+                impl_->fx_tex_a = wgpuDeviceCreateTexture(impl_->device, &td);
+                impl_->fx_tex_b = wgpuDeviceCreateTexture(impl_->device, &td);
+                impl_->fx_view_a = wgpuTextureCreateView(impl_->fx_tex_a, nullptr);
+                impl_->fx_view_b = wgpuTextureCreateView(impl_->fx_tex_b, nullptr);
+                impl_->fx_w = fw;
+                impl_->fx_h = fh;
+            }
+            const size_t n_fx = p.fx.passes.size();
+            WGPUBufferDescriptor fbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+            fbd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+            fbd.size = static_cast<uint64_t>(n_fx) * kUniformSlotStride;
+            WGPUBuffer fxbuf = wgpuDeviceCreateBuffer(impl_->device, &fbd);
+            temp_bufs.push_back(fxbuf);
+
+            std::vector<uint8_t> fx_stg(n_fx * kUniformSlotStride, 0);
+            for (size_t fi = 0; fi < n_fx; ++fi) {
+                std::memcpy(fx_stg.data() + fi * kUniformSlotStride, &p.fx.passes[fi], sizeof(FxPostUniforms));
+            }
+            wgpuQueueWriteBuffer(impl_->queue, fxbuf, 0, fx_stg.data(), fx_stg.size());
+
+            WGPUTextureView cur_fx_in = layer_src_v;
+            WGPUTextureView cur_fx_out = impl_->fx_view_a;
+            const uint32_t fgx = (fw + 7) / 8;
+            const uint32_t fgy = (fh + 7) / 8;
+            for (size_t fi = 0; fi < n_fx; ++fi) {
+                WGPUBindGroupEntry fe[4] = {
+                    WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                    WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT
+                };
+                fe[0].binding = 0; fe[0].textureView = cur_fx_in;
+                fe[1].binding = 1; fe[1].sampler = impl_->lut_sampler;
+                fe[2].binding = 2; fe[2].textureView = cur_fx_out;
+                fe[3].binding = 3; fe[3].buffer = fxbuf;
+                fe[3].offset = static_cast<uint64_t>(fi) * kUniformSlotStride;
+                fe[3].size = sizeof(FxPostUniforms);
+                WGPUBindGroupDescriptor fbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                fbgd.layout = impl_->fx_post_bgl; fbgd.entryCount = 4; fbgd.entries = fe;
+                WGPUBindGroup fbg = wgpuDeviceCreateBindGroup(impl_->device, &fbgd);
+                bgs.push_back(fbg);
+
+                WGPUComputePassDescriptor fpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+                WGPUComputePassEncoder fp = wgpuCommandEncoderBeginComputePass(enc, &fpd);
+                wgpuComputePassEncoderSetPipeline(fp, impl_->fx_post_pipeline);
+                wgpuComputePassEncoderSetBindGroup(fp, 0, fbg, 0, nullptr);
+                wgpuComputePassEncoderDispatchWorkgroups(fp, fgx, fgy, 1);
+                wgpuComputePassEncoderEnd(fp);
+                wgpuComputePassEncoderRelease(fp);
+
+                cur_fx_in = cur_fx_out;
+                cur_fx_out = (cur_fx_out == impl_->fx_view_a) ? impl_->fx_view_b : impl_->fx_view_a;
+            }
+            layer_src_v = cur_fx_in;
+        }
+
         WGPUBindGroupEntry e[6] = {
             WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
             WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT
         };
         e[0].binding = 0; e[0].textureView = in_v;
-        e[1].binding = 1; e[1].textureView = p.src_v;
+        e[1].binding = 1; e[1].textureView = layer_src_v;
         e[2].binding = 2; e[2].textureView = p.lut_v;
         e[3].binding = 3; e[3].sampler = impl_->lut_sampler;
         e[4].binding = 4; e[4].textureView = out_v;
@@ -1869,6 +2389,9 @@ std::vector<uint16_t> WgpuCompositor::compose_frame_rgba16f(
     wgpuCommandEncoderRelease(enc);
     auto out = impl_->map_readback_rgba16f(rb, out_width, out_height, padded_bpr);
     for (auto bg : bgs) wgpuBindGroupRelease(bg);
+    for (auto b : temp_bufs) wgpuBufferRelease(b);
+    for (auto v : temp_views) wgpuTextureViewRelease(v);
+    for (auto t : temp_texs) wgpuTextureRelease(t);
     return out;
 }
 

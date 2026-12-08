@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   amendUndoStep,
+  applyClipAttributesToProject,
   applyTimelineTrimClipsToProject,
   buildDynamicCaptionBlocks,
   clampTransformOffsets,
@@ -17,7 +18,9 @@ import {
   defaultColorGrade,
   defaultTextStyle,
   expandLinkedClipIds,
+  extractClipAttributes,
   fitClipTransform,
+  freezeClipAtPlayhead,
   hasCustomColorGrade,
   makeDefaultProject,
   makeRoomForTransitions,
@@ -26,6 +29,7 @@ import {
   normalizeMagicHistory,
   normalizeMediaFolderDiskPath,
   normalizeModelRegistryData,
+  normalizeProjectTransitionKind,
   pullLeftAvoidingObstacles,
   resolveCaptionOutline,
   resolveOverlapsInProject,
@@ -33,6 +37,7 @@ import {
   rippleTrimHead,
   rippleTrimTail,
   shiftClipTransform,
+  slipProjectClip,
   speedRampMirrored,
   speedRampSourceAt,
   speedRampSpan,
@@ -72,6 +77,24 @@ import {
   inspectSigningEnv,
   resolveLatestYmlFilename
 } from '../../../../../../../scripts/release.mjs'
+import {
+  BUILTIN_LOOK_NAMES,
+  CAPTION_ANCHORS,
+  CAPTION_MOTIONS,
+  CAPTION_STYLE_PRESETS,
+  FX_PRESETS,
+  KEYFRAME_PROPERTIES,
+  NAMED_LAYOUT_PRESETS,
+  TRANSITION_PRESETS,
+  computeCaptionTranslationFingerprint,
+  computeSlipSourceStart,
+  evaluateKeyframes,
+  isCaptionTranslationStale,
+  normalizeTransitionKind,
+  splitKeyframesMapAt,
+  trimKeyframesHead,
+  trimKeyframesTail
+} from '../../../../shared/wave2Catalog.ts'
 import {
   buildMcpAboutPayload,
   classifyProjectLoadError,
@@ -1058,19 +1081,20 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
     assert.equal(j1?.progress, 0.75)
     assert.equal(j1?.filename, 'cut.mp4')
 
-    const about = buildMcpAboutPayload('1.9.0', { addonLoaded: true, version: '1.9.0' })
+    const about = buildMcpAboutPayload('2.0.0', { addonLoaded: true, version: '2.0.0' })
     assert.equal(about.ok, true)
     assert.equal(about.app_name, 'DirectCut')
     assert.equal(about.name, 'DirectCut')
     assert.equal(about.repository, 'https://github.com/superfang-119/OpenEditroom')
-    assert.equal(about.version, '1.9.0')
-    assert.equal(about.mcp_tools, 77)
+    assert.equal(about.version, '2.0.0')
+    assert.equal(about.mcp_tools, 82)
     assert.equal(about.ffmpeg_lgpl_dynamic, true)
 
     const validShortcutIds = new Set([
       'playPause',
       'split',
       'toolBlade',
+      'toolSlip',
       'saveProject',
       'toggleMagicBar',
       'copyAttrs',
@@ -1085,6 +1109,7 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
     assert.equal(resolveShortcutActionId('edit.copyAttrs', validShortcutIds), 'copyAttrs')
     assert.equal(resolveShortcutActionId('file.open', validShortcutIds), 'openProject')
     assert.equal(resolveShortcutActionId('TOOL.BLADE', validShortcutIds), 'toolBlade')
+    assert.equal(resolveShortcutActionId('tool.slip', validShortcutIds), 'toolSlip')
     assert.equal(resolveShortcutActionId('ai.magic', validShortcutIds), 'toggleMagicBar')
     // Must never mis-map unimplemented selectAll onto copyAttrs
     assert.equal(resolveShortcutActionId('edit.selectAll', validShortcutIds), null)
@@ -1554,5 +1579,406 @@ describe('Wave 1 (v1.9.0) AI loop hardening, 3-layer compaction, auto-verify, ve
     const smMut = createAutoVerifyStateMachine()
     smMut.recordToolCall('magic_director', { action: 'run' }, true)
     assert.equal(smMut.evaluateBeforeFinish().needsVerification, true, 'magic_director(run) must require verification')
+  })
+})
+
+describe('Wave 2 (v2.0.0) Creative Suite: 18 FX, 16 transitions, 14 looks, 18 captions, cubic Bezier de Casteljau splitting, Slip & .room parity', () => {
+  it('locks byte-exact catalog counts and canonical IDs across FX, transitions, looks, captions, layouts, and keyframes', () => {
+    assert.equal(FX_PRESETS.length, 18)
+    assert.equal(new Set(FX_PRESETS.map((f) => f.id)).size, 18)
+    assert.equal(TRANSITION_PRESETS.length, 16)
+    assert.equal(normalizeTransitionKind('whip_pan_left'), 'whipPanLeft')
+    assert.equal(normalizeTransitionKind('burn_dissolve'), 'burnDissolve')
+    assert.equal(normalizeTransitionKind('dip_to_black'), 'dipToBlack')
+    assert.equal(normalizeTransitionKind('irisCircle'), 'irisCircle')
+    assert.equal(normalizeProjectTransitionKind('page_curl'), 'pageCurl')
+
+    assert.equal(BUILTIN_LOOK_NAMES.length, 14)
+    assert.ok(BUILTIN_LOOK_NAMES.includes('Film print'))
+    for (const stock of ['Classic Chrome', 'Portra 400', 'Velvia 50', 'Ricoh GR', 'Kodak Gold 200', 'CineStill 800T']) {
+      assert.ok(BUILTIN_LOOK_NAMES.includes(stock), `Missing Wave 2 film stock ${stock}`)
+    }
+
+    assert.equal(CAPTION_STYLE_PRESETS.length, 18)
+    assert.equal(CAPTION_MOTIONS.length, 5)
+    assert.equal(CAPTION_ANCHORS.length, 9)
+    assert.equal(NAMED_LAYOUT_PRESETS.length, 8)
+    assert.equal(KEYFRAME_PROPERTIES.length, 9)
+  })
+
+  it('splits cubic Bezier keyframes via exact de Casteljau subdivision with < 1e-6 curve error across split_clip / trim_head / trim_tail', () => {
+    const origPoints = [
+      { time: 0, value: 1.0, easing: 'bezier' as const, handleOut: [0.18, 0.85] as [number, number] },
+      { time: 4.0, value: 2.6, easing: 'linear' as const, handleIn: [0.78, 0.12] as [number, number] }
+    ]
+    const splitAt = 1.73
+    const splitRes = splitKeyframesMapAt({ scale: origPoints }, splitAt)
+    assert.ok(splitRes.left?.scale && splitRes.right?.scale)
+
+    // Left segment [0, splitAt] must match original curve to < 1e-6 everywhere
+    for (let i = 0; i <= 20; i++) {
+      const t = (splitAt * i) / 20
+      const expected = evaluateKeyframes(origPoints, t, 1.0)
+      const actual = evaluateKeyframes(splitRes.left!.scale, t, 1.0)
+      assert.ok(Math.abs(expected - actual) < 1e-6, `Left drift at t=${t}: expected ${expected}, got ${actual}`)
+    }
+    // Right segment [0, 4 - splitAt] must match original curve at (splitAt + localT) to < 1e-6 everywhere
+    for (let i = 0; i <= 20; i++) {
+      const localT = ((4.0 - splitAt) * i) / 20
+      const expected = evaluateKeyframes(origPoints, splitAt + localT, 1.0)
+      const actual = evaluateKeyframes(splitRes.right!.scale, localT, 1.0)
+      assert.ok(Math.abs(expected - actual) < 1e-6, `Right drift at localT=${localT}: expected ${expected}, got ${actual}`)
+    }
+
+    // Verify trimKeyframesHead & trimKeyframesTail match too
+    const trimmedHead = trimKeyframesHead({ scale: origPoints }, splitAt)
+    assert.ok(Math.abs(evaluateKeyframes(trimmedHead?.scale, 0.8, 1) - evaluateKeyframes(origPoints, splitAt + 0.8, 1)) < 1e-6)
+    const trimmedTail = trimKeyframesTail({ scale: origPoints }, splitAt)
+    assert.ok(Math.abs(evaluateKeyframes(trimmedTail?.scale, 0.9, 1) - evaluateKeyframes(origPoints, 0.9, 1)) < 1e-6)
+
+    // Verify splitProjectAt propagates exact Bezier split to both halves of a real Clip
+    const proj = makeDefaultProject()
+    proj.clips = [
+      {
+        ...proj.clips[0],
+        id: 'kf-clip',
+        start: 0,
+        duration: 4.0,
+        keyframes: { scale: origPoints }
+      }
+    ]
+    const afterSplit = splitProjectAt(proj, splitAt)
+    assert.equal(afterSplit.clips.length, 2)
+    const [leftClip, rightClip] = afterSplit.clips
+    assert.ok(Math.abs(evaluateKeyframes(leftClip.keyframes?.scale, 1.1, 1) - evaluateKeyframes(origPoints, 1.1, 1)) < 1e-6)
+    assert.ok(Math.abs(evaluateKeyframes(rightClip.keyframes?.scale, 0.7, 1) - evaluateKeyframes(origPoints, splitAt + 0.7, 1)) < 1e-6)
+
+    // Verify trimClipHeadTo & trimClipTailTo preserve curve values
+    const headTrimmed = trimClipHeadTo(proj.clips[0], splitAt)
+    assert.ok(Math.abs(evaluateKeyframes(headTrimmed.keyframes?.scale, 0.5, 1) - evaluateKeyframes(origPoints, splitAt + 0.5, 1)) < 1e-6)
+    const tailTrimmed = trimClipTailTo(proj.clips[0], splitAt)
+    assert.ok(Math.abs(evaluateKeyframes(tailTrimmed.keyframes?.scale, 1.2, 1) - evaluateKeyframes(origPoints, 1.2, 1)) < 1e-6)
+  })
+
+  it('maintains 100% lossless .room parity for legacy projects while round-tripping all Wave 2 optional fields', () => {
+    const legacy = makeDefaultProject()
+    const normalizedLegacy = normalizeLoadedProject(legacy)
+    assert.equal('fxStack' in normalizedLegacy.clips[0], false)
+    assert.equal('keyframes' in normalizedLegacy.clips[0], false)
+    assert.equal('flexCrop' in normalizedLegacy.clips[0], false)
+    assert.equal('backgroundFill' in normalizedLegacy.clips[0], false)
+    assert.equal('multicamGroups' in normalizedLegacy, false)
+
+    const rich: Project = {
+      ...makeDefaultProject(),
+      multicamGroups: [
+        {
+          id: 'mc-1',
+          name: 'Interview A/B',
+          syncMethod: 'audio',
+          angles: [
+            { angleIndex: 0, assetId: 'A1', name: 'Cam A', offsetSec: 0, confidence: 0.99 },
+            { angleIndex: 1, assetId: 'A2', name: 'Cam B', offsetSec: 0.145, confidence: 0.93, muted: true }
+          ]
+        }
+      ],
+      captions: {
+        hidden: false,
+        style: {
+          size: 74,
+          y: 0.72,
+          highlight: true,
+          preset: 'tiktok_pop',
+          motion: 'karaoke_pulse',
+          anchor: 'bottom_center',
+          pillBg: true,
+          pillColor: { r: 0.05, g: 0.06, b: 0.08, a: 0.85 },
+          pillRadius: 16,
+          bilingualEnabled: true,
+          bilingualLines: { '0.00': 'Hello world' },
+          translationFingerprint: 'cap_12345678'
+        },
+        overrides: [{ time: 0, text: '你好世界' }]
+      }
+    }
+    rich.clips[0] = {
+      ...rich.clips[0],
+      transform: { scale: 1.15, x: 0.05, y: -0.02, rotation: 12, scaleX: 1.0, scaleY: 0.92 },
+      transitionIn: { kind: 'whip_pan_left' as unknown as 'whipPanLeft', duration: 0.35 },
+      fxStack: [{ id: 'fx-1', kind: 'halation', enabled: true, intensity: 0.6, params: { threshold: 0.78 } }],
+      flexCrop: { top: 0.05, bottom: 0.05, left: 0.1, right: 0.1, cornerRadius: 0.06 },
+      backgroundFill: { mode: 'blur', blurRadius: 28, dim: 0.4 },
+      multicamGroupId: 'mc-1',
+      multicamAngleIndex: 1
+    }
+
+    const roundTripped = normalizeLoadedProject(JSON.parse(JSON.stringify(rich)) as Project)
+    assert.equal(roundTripped.clips[0].transitionIn?.kind, 'whipPanLeft')
+    assert.equal(roundTripped.clips[0].transform?.rotation, 12)
+    assert.equal(roundTripped.clips[0].fxStack?.[0].kind, 'halation')
+    assert.equal(roundTripped.clips[0].flexCrop?.cornerRadius, 0.06)
+    assert.equal(roundTripped.clips[0].backgroundFill?.mode, 'blur')
+    assert.equal(roundTripped.multicamGroups?.[0].angles.length, 2)
+    assert.equal(roundTripped.captions?.style.preset, 'tiktok_pop')
+    assert.equal(roundTripped.captions?.style.bilingualLines?.['0.00'], 'Hello world')
+  })
+
+  it('detects bilingual caption staleness cleanly via deterministic fingerprint', () => {
+    const ovA = [{ time: 0.5, text: '欢迎来到剪辑台' }]
+    const ovB = [{ time: 0.5, text: '欢迎来到 DirectCut 2.0' }]
+    const fpA = computeCaptionTranslationFingerprint(ovA)
+    const fpB = computeCaptionTranslationFingerprint(ovB)
+    assert.notEqual(fpA, fpB)
+    assert.equal(isCaptionTranslationStale(false, fpA, fpB), false)
+    assert.equal(isCaptionTranslationStale(true, fpA, fpA), false)
+    assert.equal(isCaptionTranslationStale(true, fpA, fpB), true)
+    assert.equal(isCaptionTranslationStale(true, undefined, fpA), true)
+  })
+
+  it('performs Slip edit keeping timeline bounds fixed, linking A/V partners, clamping asset bounds, and respecting locked tracks', () => {
+    const pureSlip = computeSlipSourceStart({
+      currentSourceStart: 2.0,
+      sourceSpanSec: 3.0,
+      requestedDeltaSec: 10.0,
+      assetDurationSec: 8.0
+    })
+    assert.equal(pureSlip.nextSourceStart, 5.0)
+    assert.equal(pureSlip.appliedDeltaSec, 3.0)
+
+    const proj = makeDefaultProject()
+    const vTrack = proj.videoTracks[0].id
+    const aTrack = proj.audioTracks[0].id
+    const asset: MediaAsset = {
+      id: 'asset-slip',
+      path: 'C:/media/clip.mp4',
+      name: 'clip.mp4',
+      kind: 'video',
+      duration: 10.0,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      hasAudio: true
+    }
+    proj.assets = [asset]
+    proj.clips = [
+      {
+        ...proj.clips[0],
+        id: 'v-slip',
+        trackID: vTrack,
+        kind: 'video',
+        assetID: asset.id,
+        linkID: 'LINK-1',
+        start: 1.5,
+        duration: 3.0,
+        sourceStart: 2.0,
+        speed: 1.0
+      },
+      {
+        ...proj.clips[0],
+        id: 'a-slip',
+        trackID: aTrack,
+        kind: 'audio',
+        assetID: asset.id,
+        linkID: 'LINK-1',
+        start: 1.5,
+        duration: 3.0,
+        sourceStart: 2.0,
+        speed: 1.0
+      }
+    ]
+
+    const slipped = slipProjectClip(proj, 'v-slip', 1.25)
+    assert.equal(slipped.appliedDeltaSec, 1.25)
+    assert.equal(slipped.affectedClipIds.length, 2)
+    for (const c of slipped.project.clips) {
+      assert.equal(c.start, 1.5, 'Slip must never shift clip timeline start')
+      assert.equal(c.duration, 3.0, 'Slip must never change clip timeline duration')
+      assert.equal(c.sourceStart, 3.25, 'Linked A/V sourceStart must slip in lockstep')
+    }
+
+    // Clamp at source start 0
+    const clampedBack = slipProjectClip(proj, 'v-slip', -9.0)
+    assert.equal(clampedBack.appliedDeltaSec, -2.0)
+    assert.equal(clampedBack.project.clips[0].sourceStart, 0)
+
+    // Locked audio partner blocks entire linked slip group so A/V never desynchronizes
+    const lockedProj: Project = {
+      ...proj,
+      audioTracks: proj.audioTracks.map((t) => ({ ...t, locked: true }))
+    }
+    const blocked = slipProjectClip(lockedProj, 'v-slip', 1.0)
+    assert.equal(blocked.appliedDeltaSec, 0)
+    assert.equal(blocked.project.clips[0].sourceStart, 2.0)
+  })
+
+  it('classifies Wave 2 MCP tools #78-#82 read-only vs mutating actions accurately in auto-verify state machine', () => {
+    const smRead = createAutoVerifyStateMachine()
+    smRead.recordToolCall('set_fx_stack', { action: 'list_presets' }, true)
+    smRead.recordToolCall('set_fx_stack', { action: 'get' }, true)
+    smRead.recordToolCall('manage_keyframes', { action: 'get' }, true)
+    smRead.recordToolCall('manage_keyframes', { action: 'evaluate' }, true)
+    smRead.recordToolCall('apply_layout_and_reframe', { action: 'list_layouts' }, true)
+    smRead.recordToolCall('track_and_safe_zones', { action: 'analyze_safe_zones' }, true)
+    smRead.recordToolCall('multicam_edit', { action: 'list_groups' }, true)
+    assert.equal(smRead.evaluateBeforeFinish().needsVerification, false)
+
+    for (const [tool, act] of [
+      ['set_fx_stack', 'add'],
+      ['manage_keyframes', 'set'],
+      ['apply_layout_and_reframe', 'apply_named_layout'],
+      ['track_and_safe_zones', 'apply_caption_avoidance'],
+      ['multicam_edit', 'switch_cam']
+    ] as const) {
+      const sm = createAutoVerifyStateMachine()
+      sm.recordToolCall(tool, { action: act }, true)
+      assert.equal(sm.evaluateBeforeFinish().needsVerification, true, `${tool}(${act}) must be classified as mutating`)
+    }
+  })
+
+  it('auditor #252 regressions: strips default/empty .room fields, clears target FX on paste, freezes without keyframes while keeping rotation/scaleXY, guards overshoot de Casteljau & cross-checks dual implementations', () => {
+    // 1. Cross-check 16 transition normalizers between wave2Catalog.ts & project.ts
+    for (const tr of TRANSITION_PRESETS) {
+      assert.equal(normalizeProjectTransitionKind(tr.id), normalizeTransitionKind(tr.id))
+      assert.equal(normalizeProjectTransitionKind(tr.snakeId), normalizeTransitionKind(tr.snakeId))
+    }
+
+    // 2. Overshoot cubic Bezier split near S0[1] ≈ 0 + boundary single-point handle cleanup + dual cross-check
+    const overshootPts = [
+      { time: 0, value: 0.0, easing: 'bezier' as const, handleOut: [0.22, -0.45] as [number, number] },
+      { time: 4.0, value: 1.0, easing: 'linear' as const, handleIn: [0.75, 1.4] as [number, number] }
+    ]
+    const oversplitCatalog = splitKeyframesMapAt({ x: overshootPts }, 0.95)
+    const projOv = makeDefaultProject()
+    projOv.clips = [{ ...projOv.clips[0], id: 'ov1', start: 0, duration: 4.0, keyframes: { x: overshootPts } }]
+    const splitProjOv = splitProjectAt(projOv, 0.95)
+    assert.deepEqual(splitProjOv.clips[0].keyframes?.x, oversplitCatalog.left?.x)
+    assert.deepEqual(splitProjOv.clips[1].keyframes?.x, oversplitCatalog.right?.x)
+    for (const pt of [...(oversplitCatalog.left?.x ?? []), ...(oversplitCatalog.right?.x ?? [])]) {
+      assert.ok(Number.isFinite(pt.value))
+      if (pt.handleOut) assert.ok(Number.isFinite(pt.handleOut[0]) && Number.isFinite(pt.handleOut[1]))
+      if (pt.handleIn) assert.ok(Number.isFinite(pt.handleIn[0]) && Number.isFinite(pt.handleIn[1]))
+    }
+    // Single-point left split before first keyframe clears residual handles
+    const boundarySplit = splitKeyframesMapAt(
+      { scale: [{ time: 1.0, value: 1.2, easing: 'bezier', handleOut: [0.3, 0.8], handleIn: [0.7, 0.2] }] },
+      0.5
+    )
+    assert.equal(boundarySplit.left?.scale[0].handleIn, undefined)
+    assert.equal(boundarySplit.left?.scale[0].handleOut, undefined)
+
+    // 3. normalizeLoadedProject strips empty/zero-default Wave 2 fields cleanly
+    const polluted: Project = {
+      ...makeDefaultProject(),
+      multicamGroups: [],
+      captions: {
+        hidden: false,
+        style: {
+          size: 64,
+          y: 0.78,
+          highlight: true,
+          pillBg: false,
+          pillColor: { r: 0, g: 0, b: 0, a: 0.5 },
+          pillRadius: 12,
+          bilingualEnabled: false,
+          bilingualLines: { '0.00': '   ' },
+          translationFingerprint: 'stale_unused',
+          motion: 'none'
+        }
+      }
+    }
+    polluted.clips[0] = {
+      ...polluted.clips[0],
+      transform: { scale: 1, x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1 },
+      fxStack: [],
+      keyframes: { scale: [] },
+      flexCrop: { top: 0, bottom: 0, left: 0, right: 0, cornerRadius: 0 },
+      backgroundFill: { mode: 'none' }
+    }
+    const cleaned = normalizeLoadedProject(polluted)
+    assert.equal('multicamGroups' in cleaned, false)
+    assert.equal('fxStack' in cleaned.clips[0], false)
+    assert.equal('keyframes' in cleaned.clips[0], false)
+    assert.equal('flexCrop' in cleaned.clips[0], false)
+    assert.equal('backgroundFill' in cleaned.clips[0], false)
+    assert.equal('rotation' in (cleaned.clips[0].transform ?? {}), false)
+    assert.equal('scaleX' in (cleaned.clips[0].transform ?? {}), false)
+    assert.equal('scaleY' in (cleaned.clips[0].transform ?? {}), false)
+    assert.equal('pillBg' in (cleaned.captions?.style ?? {}), false)
+    assert.equal('bilingualEnabled' in (cleaned.captions?.style ?? {}), false)
+    assert.equal('bilingualLines' in (cleaned.captions?.style ?? {}), false)
+    assert.equal('motion' in (cleaned.captions?.style ?? {}), false)
+
+    // 4. applyClipAttributesToProject clears stale fxStack/flexCrop/backgroundFill when source clip has none
+    const pasteProj = makeDefaultProject()
+    const cleanSource: Clip = { ...pasteProj.clips[0], id: 'src-clean' }
+    const dirtyTarget: Clip = {
+      ...pasteProj.clips[1],
+      id: 'dst-dirty',
+      fxStack: [{ id: 'f1', kind: 'glow', enabled: true, intensity: 0.6 }],
+      flexCrop: { top: 0.1, bottom: 0.1, left: 0.1, right: 0.1, cornerRadius: 0.12 },
+      backgroundFill: { mode: 'blur', blurRadius: 20, dim: 0.3 }
+    }
+    pasteProj.clips = [cleanSource, dirtyTarget]
+    const copied = extractClipAttributes(cleanSource, 'clean', ['effects'])
+    const pasted = applyClipAttributesToProject(pasteProj, new Set(['dst-dirty']), copied, ['effects'])
+    const updatedTarget = pasted.project.clips.find((c) => c.id === 'dst-dirty')!
+    assert.equal(updatedTarget.fxStack, undefined)
+    assert.equal(updatedTarget.flexCrop, undefined)
+    assert.equal(updatedTarget.backgroundFill, undefined)
+
+    // 5. freezeClipAtPlayhead drops dynamic keyframes while keeping static rotation/scaleX/scaleY
+    const freezeProj = makeDefaultProject()
+    freezeProj.clips = [
+      {
+        ...freezeProj.clips[0],
+        id: 'vid-freeze',
+        kind: 'video',
+        start: 0,
+        duration: 4.0,
+        transform: { scale: 1.2, x: 0.1, y: -0.05, rotation: 15, scaleX: 1.1, scaleY: 0.9 },
+        keyframes: { scale: [{ time: 0, value: 1 }, { time: 4, value: 2 }] }
+      }
+    ]
+    const frozen = freezeClipAtPlayhead(freezeProj, 'vid-freeze', 2.0, 1.5)
+    assert.ok(frozen.freezeClipId)
+    const freezeClip = frozen.project.clips.find((c) => c.id === frozen.freezeClipId)!
+    assert.equal(freezeClip.keyframes, undefined)
+    assert.equal(freezeClip.transform?.rotation, 15)
+    assert.equal(freezeClip.transform?.scaleX, 1.1)
+    assert.equal(freezeClip.transform?.scaleY, 0.9)
+
+    // 6. Bilingual fingerprint strictly matches #260 cross-stack UTF-16 djb2 ADD spec (`overrides` or `asrLines` + `|fx:` fixes)
+    const djb2AddRef = (s: string): string => {
+      let h = 5381
+      for (let i = 0; i < s.length; i++) h = (((h << 5) + h) + s.charCodeAt(i)) >>> 0
+      return `cap_${h.toString(16).padStart(8, '0')}`
+    }
+    const fpEmpty = computeCaptionTranslationFingerprint([])
+    assert.equal(fpEmpty, 'cap_00001505')
+    const fpWithFix = computeCaptionTranslationFingerprint(
+      [{ time: 0.5, text: ' Hello ' }],
+      [{ start: 0.1, text: 'ignored when overrides present' }],
+      { b: '2', a: '1' }
+    )
+    assert.equal(fpWithFix, djb2AddRef('0.500:Hello|fx:a=1;b=2'))
+    const fpTr1 = computeCaptionTranslationFingerprint([], [{ start: 1.25, text: 'Hello world' }])
+    const fpTr2 = computeCaptionTranslationFingerprint([], [{ start: 1.25, text: 'Hello DirectCut' }])
+    assert.equal(fpTr1, djb2AddRef('1.250:Hello world'))
+    assert.notEqual(fpTr1, fpTr2)
+    assert.equal(isCaptionTranslationStale(true, fpTr1, fpTr2), true)
+
+    // 7. FlexCrop.cornerRadius clamps strictly to [0, 0.5] and CaptionStyle.pillRadius clamps to [0, 64]
+    const clampProj = makeDefaultProject()
+    clampProj.clips[0] = {
+      ...clampProj.clips[0],
+      flexCrop: { top: 0.02, bottom: 0.02, left: 0.02, right: 0.02, cornerRadius: 0.9 }
+    }
+    clampProj.captions = {
+      hidden: false,
+      style: { size: 64, y: 0.78, highlight: true, pillBg: true, pillRadius: 120 }
+    }
+    const clampedNorm = normalizeLoadedProject(clampProj)
+    assert.equal(clampedNorm.clips[0].flexCrop?.cornerRadius, 0.5)
+    assert.equal(clampedNorm.captions?.style.pillRadius, 64)
   })
 })

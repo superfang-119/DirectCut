@@ -100,7 +100,7 @@ interface GradeCardProp {
 interface TransitionMenuProp {
   x: number
   y: number
-  kind: 'dissolve' | 'dipToBlack' | 'wipe' | 'none'
+  kind: string
   color: string
   startMs: number
   endMs: number

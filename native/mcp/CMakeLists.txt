@@ -5,6 +5,7 @@ add_library(directcut_mcp STATIC
     src/mcp_tools_media_ai.cpp
     src/mcp_tools_effects_export.cpp
     src/mcp_tools_v190.cpp
+    src/mcp_tools_v200.cpp
     src/mcp_transport.cpp
 )
 
