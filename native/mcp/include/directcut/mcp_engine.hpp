@@ -13,15 +13,15 @@
 
 #include <nlohmann/json.hpp>
 
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/audio_engine.hpp"
-#include "openeditroom/editor_model.hpp"
-#include "openeditroom/gpu_compositor.hpp"
-#include "openeditroom/media_engine.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/audio_engine.hpp"
+#include "directcut/editor_model.hpp"
+#include "directcut/gpu_compositor.hpp"
+#include "directcut/media_engine.hpp"
 
 #include <unordered_set>
 
-namespace openeditroom {
+namespace directcut {
 
 struct ExportJobRecord {
     std::string job_id;
@@ -60,7 +60,7 @@ struct McpTelemetryHooks {
     std::function<bool(bool)> set_hdr16f_preview;
 };
 
-/// Single-source-of-truth C++20 MCP engine implementing all 72 full-software OpenEditroom tools,
+/// Single-source-of-truth C++20 MCP engine implementing all 72 full-software DirectCut tools,
 /// `?draft=<token>` isolated sandbox + semantic diff, bidirectional UI control, and JSON-RPC 2.0 dispatch.
 class McpEngine {
 public:
@@ -243,8 +243,8 @@ public:
         return "http://127.0.0.1:" + std::to_string(port_.load()) + "/mcp";
     }
 
-    /// Soft-disconnect control for `X-Editroom-From: claude-app` (returns JSON-RPC -32001 when disabled,
-    /// matching Editroom MCPServer.swift without interrupting other concurrent MCP clients).
+    /// Soft-disconnect control for `X-DirectCut-From: claude-app` (also accepts legacy `X-Editroom-From`;
+    /// returns JSON-RPC -32001 when disabled without interrupting other concurrent MCP clients).
     void set_claude_app_enabled(bool enabled) { claude_app_enabled_.store(enabled, std::memory_order_release); }
     bool claude_app_enabled() const { return claude_app_enabled_.load(std::memory_order_acquire); }
 
@@ -265,7 +265,7 @@ private:
     void handle_client(intptr_t client_fd);
 };
 
-/// Silent on-demand Stdio <-> Streamable HTTP bridge (`openeditroom-cli --mcp`).
+/// Silent on-demand Stdio <-> Streamable HTTP bridge (`directcut-cli --mcp`).
 /// Never writes anything except single-line JSON-RPC messages to stdout.
 int run_mcp_stdio_bridge(
     uint16_t port = McpEngine::kDefaultPort,
@@ -288,7 +288,8 @@ LoopbackHttpResponse loopback_http_request(
     const std::string& host_header = "127.0.0.1",
     const std::string& origin_header = "",
     const std::string& session_id = "",
-    const std::string& from_header = ""
+    const std::string& from_header = "",
+    const std::string& from_header_name = "X-DirectCut-From"
 );
 
-} // namespace openeditroom
+} // namespace directcut

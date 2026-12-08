@@ -422,7 +422,7 @@ export class DesktopMcpServer {
 
     srv.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE' && portNumber !== 0) {
-        this.problem = `Port ${portNumber} is busy (another OpenEditroom instance?); fell back to an ephemeral port.`
+        this.problem = `Port ${portNumber} is busy (another DirectCut instance?); fell back to an ephemeral port.`
         this.server = null
         this.listenOn(0)
         return
@@ -439,7 +439,7 @@ export class DesktopMcpServer {
       this.running = true
       this.port = typeof addr === 'object' && addr ? addr.port : portNumber
       if (portNumber === DesktopMcpServer.DEFAULT_PORT) this.problem = ''
-      console.log(`[OpenEditroom] MCP Server listening at http://127.0.0.1:${this.port}/mcp (${this.resolveToolCount()} tools)`)
+      console.log(`[DirectCut] MCP Server listening at http://127.0.0.1:${this.port}/mcp (${this.resolveToolCount()} tools)`)
       this.emitStatus()
     })
   }
@@ -478,7 +478,7 @@ export class DesktopMcpServer {
           JSON.stringify({
             jsonrpc: '2.0',
             id: null,
-            error: { code: -32001, message: 'OpenEditroom external AI agents are currently disabled.' }
+            error: { code: -32001, message: 'DirectCut external AI agents are currently disabled.' }
           })
         )
         return
@@ -569,7 +569,9 @@ export class DesktopMcpServer {
 
     const parsedUrl = new URL(rawUrl, 'http://127.0.0.1')
     const draftToken = parsedUrl.searchParams.get('draft') || ''
-    const fromHeader = String(headers['x-editroom-from'] || '').trim().toLowerCase()
+    const fromHeader = String(headers['x-directcut-from'] || headers['x-editroom-from'] || '')
+      .trim()
+      .toLowerCase()
     if (fromHeader === 'claude-app' && !draftToken && isClaudeAppDisconnected()) {
       if (parsed?.id === undefined) {
         res.writeHead(202, { Connection: 'close' })
@@ -583,7 +585,7 @@ export class DesktopMcpServer {
           id: parsed.id ?? null,
           error: {
             code: -32001,
-            message: 'OpenEditroom is disconnected from Claude Desktop. Reconnect Claude in Settings > AI Agents.'
+            message: 'DirectCut is disconnected from Claude Desktop. Reconnect Claude in Settings > AI Agents.'
           }
         })
       )

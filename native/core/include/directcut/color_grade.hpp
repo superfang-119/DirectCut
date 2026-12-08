@@ -7,9 +7,9 @@
 #include <string>
 #include <vector>
 
-#include "openeditroom/types.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 using RGB3 = std::array<double, 3>;
 
@@ -120,4 +120,4 @@ struct VideoScopes {
 /// Computes 3-in-1 VideoScopes (Histogram + 128x64 Waveform + 128x64 RGB Parade + RGB/cast stats) in a single pass.
 VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t height);
 
-} // namespace openeditroom
+} // namespace directcut

@@ -1,4 +1,4 @@
-// OpenEditroom AMD FidelityFX FSR 1.0 Inspired Spatial Upscaler (WGSL, MIT License)
+// DirectCut AMD FidelityFX FSR 1.0 Inspired Spatial Upscaler (WGSL, MIT License)
 // Two-pass compute shader:
 //   Pass 1 (pass_mode = 0): EASU — 12-tap Edge-Adaptive Spatial Upsampling (directional Lanczos2 kernel)
 //   Pass 2 (pass_mode = 1): RCAS — 5-tap Robust Contrast-Adaptive Sharpening with anti-ringing clamp.

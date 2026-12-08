@@ -142,14 +142,14 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
 
   // Poll Voice Isolation enhancement progress when enabled on this clip
   useEffect(() => {
-    if (!voiceIso.on || !window.openEditroom?.getEnhanceProgress) {
+    if (!voiceIso.on || !window.directCut?.getEnhanceProgress) {
       setEnhanceProg(null)
       return
     }
     let alive = true
     const poll = async (): Promise<void> => {
       try {
-        const res = await window.openEditroom?.getEnhanceProgress?.(clip.assetID)
+        const res = await window.directCut?.getEnhanceProgress?.(clip.assetID)
         if (!alive || !res) return
         const item = clip.assetID ? res.items?.[clip.assetID] : undefined
         const active = Boolean(item?.active ?? res.active)
@@ -249,7 +249,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
       : null
 
   const handlePickCube = async (): Promise<void> => {
-    const path = await window.openEditroom?.openCubeDialog()
+    const path = await window.directCut?.openCubeDialog()
     if (path) {
       onUpdateGrade({ look: path, lookIntensity: grade.lookIntensity || 1 })
       onCommit()

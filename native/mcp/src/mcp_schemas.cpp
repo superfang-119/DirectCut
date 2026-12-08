@@ -1,9 +1,9 @@
-#include "openeditroom/mcp_engine.hpp"
+#include "directcut/mcp_engine.hpp"
 
 #include <algorithm>
 #include <vector>
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -52,7 +52,7 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "OpenEditroom is an AI-native cross-platform video editor where 100% of software capabilities (72 MCP tools) are agent-controllable. Times are in seconds. "
+        "DirectCut is an AI-native cross-platform video editor where 100% of software capabilities (72 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
@@ -315,9 +315,9 @@ nlohmann::json McpEngine::tool_definitions() {
         }));
 
     arr.push_back(make_tool("save_project", "Save project",
-        "Saves the project to its existing .room path, or saves as a new .room file when `path` is provided.",
+        "Saves the project to its existing .room/.dcut path, or saves as a new .room or .dcut file when `path` is provided.",
         {
-            {"path", str_prop("Optional destination .room file path (Save As).")}
+            {"path", str_prop("Optional destination .room or .dcut file path (Save As).")}
         }));
 
     // 29..44 (matching Editroom MCPTools.moreDefinitions)
@@ -517,9 +517,9 @@ nlohmann::json McpEngine::tool_definitions() {
         }));
 
     arr.push_back(make_tool("open_project", "Open project",
-        "Loads an existing .room or .cutplay project file from disk into the live editor.",
+        "Loads an existing .room, .dcut, or .cutplay project file from disk into the live editor.",
         {
-            {"path", str_prop("Absolute path to the .room or .cutplay project file.")}
+            {"path", str_prop("Absolute path to the .room, .dcut, or .cutplay project file.")}
         },
         {"path"}));
 
@@ -572,7 +572,7 @@ nlohmann::json McpEngine::tool_definitions() {
         {"action"}));
 
     arr.push_back(make_tool("set_ui_state", "Control desktop UI state",
-        "Controls the live OpenEditroom desktop workspace UI: clip selection, active tool, theme, interface language (en/zh-CN/ja/fr/de/ko), strip/snap/sticky modes, media filter, active folder, hidden media visibility, search box, modals and status toast.",
+        "Controls the live DirectCut desktop workspace UI: clip selection, active tool, theme, interface language (en/zh-CN/ja/fr/de/ko), strip/snap/sticky modes, media filter, active folder, hidden media visibility, search box, modals and status toast.",
         {
             {"selected_clip_id", str_prop("Clip id to select in timeline & inspector, or \"none\" to clear selection.")},
             {"tool", {{"type", "string"}, {"enum", {"select", "blade"}}}},
@@ -634,7 +634,7 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"action"}));
 
-    // 58..62: OpenEditroom v1.1.0 Signature Beyond-Editroom Superpowers
+    // 58..62: DirectCut v1.1.0 Signature Beyond-Editroom Superpowers
     arr.push_back(make_tool("remove_silences", "Detect & ripple-cut silent pauses",
         "Pure local C++20 48kHz RMS silence/breath detector and ripple jump-cutter. Keeps linked video+audio pairs synced with paired linkIDs and skips locked tracks.",
         {
@@ -684,7 +684,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"check_loudness", bool_prop("Run ITU-R BS.1770-4 loudness risk audit across timeline audio (default false).")}
         }));
 
-    // 63..64: OpenEditroom v1.2.0 Offline ASR Auto-Captions & Missing Media Relink
+    // 63..64: DirectCut v1.2.0 Offline ASR Auto-Captions & Missing Media Relink
     arr.push_back(make_tool("relink_media", "Relink missing or moved media files",
         "Relinks a specific missing media asset to a new file path, or recursively scans a search directory to automatically relink all offline media assets by filename.",
         {
@@ -720,7 +720,7 @@ nlohmann::json McpEngine::tool_definitions() {
 
     // 66: Unified In-App Local AI Model Manager (whisper.cpp GGML + ONNX Vision/Face/Aesthetic)
     arr.push_back(make_tool("model_manager", "Manage local AI models (whisper.cpp & ONNX)",
-        "Lists, checks status, downloads (with mirror & OPENEDITROOM_MODEL_BASE_URL support and SHA-256 verification), registers local files, activates, deletes local AI models, configures HuggingFace mirror, or hot-switches the ONNX Runtime library path.",
+        "Lists, checks status, downloads (with mirror & DIRECTCUT_MODEL_BASE_URL support and SHA-256 verification), registers local files, activates, deletes local AI models, configures HuggingFace mirror, or hot-switches the ONNX Runtime library path.",
         {
             {"action", {{"type", "string"}, {"enum", {"list", "status", "activate", "register_local", "delete", "download", "set_mirror", "set_onnx_runtime"}}}},
             {"model_id", str_prop("Built-in model id: whisper-tiny, whisper-base, whisper-small, whisper-large-v3-turbo-q5, onnx-yunet-face, onnx-clip-vit-b32-visual, onnx-aesthetic-v2.")},
@@ -734,7 +734,7 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"action"}));
 
-    // 67..72: OpenEditroom v1.8.0 100% Full-Software MCP Parity Tools
+    // 67..72: DirectCut v1.8.0 100% Full-Software MCP Parity Tools
     arr.push_back(make_tool("magic_director", "Magic Director fast-path, DAG & slot compiler",
         "Plans or executes offline Magic Fast-Path / Choreographer V2 multi-wave DAG edits, compiles structured LocalBrain intent slots deterministically, or reads/writes Magic engine configuration.",
         {
@@ -795,7 +795,7 @@ nlohmann::json McpEngine::tool_definitions() {
         {"action"}));
 
     arr.push_back(make_tool("app_updater", "Application updater & FFmpeg LGPL about info",
-        "Queries updater state, safely triggers update checks, toggles auto-check preference, initiates download/install when packaged, or returns OpenEditroom version and FFmpeg LGPL compliance metadata.",
+        "Queries updater state, safely triggers update checks, toggles auto-check preference, initiates download/install when packaged, or returns DirectCut version and FFmpeg LGPL compliance metadata.",
         {
             {"action", {{"type", "string"}, {"enum", {"status", "check", "set_auto_check", "download", "install", "about"}}}},
             {"enabled", bool_prop("Enable or disable automatic update checks (for set_auto_check).")}
@@ -841,7 +841,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "openeditroom"}, {"title", "OpenEditroom"}, {"version", "1.8.0"}}},
+            {"serverInfo", {{"name", "DirectCut"}, {"title", "DirectCut"}, {"version", "1.8.0"}}},
             {"instructions", instructions()}
         });
     }
@@ -853,4 +853,4 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
     return std::nullopt;
 }
 
-} // namespace openeditroom
+} // namespace directcut

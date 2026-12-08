@@ -21,11 +21,11 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
   const dialogRef = useDialogA11y(true, onClose, { busy: Boolean(busyId) })
 
   const refresh = useCallback(async () => {
-    if (!window.openEditroom) return
+    if (!window.directCut) return
     const [st, ag, cli] = await Promise.all([
-      window.openEditroom.getMcpStatus(),
-      window.openEditroom.getAgentClients(),
-      window.openEditroom.getCliPath()
+      window.directCut.getMcpStatus(),
+      window.directCut.getAgentClients(),
+      window.directCut.getCliPath()
     ])
     onStatusChange(st)
     setClients(ag)
@@ -41,8 +41,8 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
   const stdioSnippet = JSON.stringify(
     {
       mcpServers: {
-        openeditroom: {
-          command: cliPath || 'openeditroom-cli.exe',
+        directcut: {
+          command: cliPath || 'directcut-cli.exe',
           args: ['--mcp']
         }
       }
@@ -52,19 +52,19 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
   )
 
   const handleToggleServer = async (): Promise<void> => {
-    if (!window.openEditroom || !status) return
-    const next = await window.openEditroom.setMcpEnabled(!status.enabled)
+    if (!window.directCut || !status) return
+    const next = await window.directCut.setMcpEnabled(!status.enabled)
     onStatusChange(next)
   }
 
   const handleToggleClient = async (c: AgentClientStatus): Promise<void> => {
-    if (!window.openEditroom) return
+    if (!window.directCut) return
     setBusyId(c.id)
     setToast('')
     try {
       const res = c.connected
-        ? await window.openEditroom.disconnectAgentClient(c.id)
-        : await window.openEditroom.connectAgentClient(c.id)
+        ? await window.directCut.disconnectAgentClient(c.id)
+        : await window.directCut.connectAgentClient(c.id)
       setToast(res.message)
       await refresh()
     } finally {
@@ -73,7 +73,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
   }
 
   const handleCopy = async (label: string, text: string): Promise<void> => {
-    await window.openEditroom?.copyText(text)
+    await window.directCut?.copyText(text)
     setToast(`✓ ${label}`)
   }
 

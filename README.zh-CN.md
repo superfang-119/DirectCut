@@ -1,49 +1,43 @@
-# OpenEditroom `v1.1.0`（简体中文）
+# DirectCut `v1.8.0`（简体中文）
 
-[![CI](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci.yml/badge.svg)](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci.yml)
-[![Release: v1.1.0](https://img.shields.io/badge/版本-v1.1.0-ff4a1c.svg)](docs/总结/07-v1.1.0-他有我有他无我也有超越版实测复盘.md)
-[![MCP Tools: 62](https://img.shields.io/badge/MCP%20工具-62-10b981.svg)](docs/需求/02-MCP56全软件控制工具契约.md)
+[![三端 CI](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml)
+[![版本: v1.8.0](https://img.shields.io/badge/版本-v1.8.0-ff4a1c.svg)](docs/总结/16-v1.8.0真正100%全软件MCP可控72工具与自动化覆盖升级总结.md)
+[![MCP 工具: 72/72](https://img.shields.io/badge/MCP%20工具-72%2F72%20(100%25)-10b981.svg)](docs/需求/10-MCP72全软件100%可控契约与桌面103IPC映射核验-v1.8.0.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> 极速、开源、AI 原生的跨平台视频剪辑软件 —— **Windows 优先落地**，基于 **Electron 35 + C++20 原生引擎 + `wgpu-native` (WGSL) + FFmpeg 9.1 LGPL + `miniaudio`** 架构。
+> 极速、开源、AI 原生的跨平台视频剪辑软件 —— **Windows 优先落地**，基于 **Electron 35 + C++20 原生引擎 + `wgpu-native` (WGSL) + FFmpeg 9.1 LGPL + `miniaudio` + 动态 ONNX Runtime** 架构。
 >
-> **`v1.1.0`「他有我有 · 他无我也有」全能超越版**：100% 双向兼容 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）的 `.room` 单文件工程格式与全套桌面剪辑体验，并独创 **5 大纯本地 C++20 生产力引擎**与 **62 项全软件 MCP 控制面**。
+> **DirectCut**（原 OpenEditroom 无损品牌升级）：**100% 保持对 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）`.room` 工程格式的双向无损兼容，同时支持 `.dcut` 专属后缀**，提供 **72/72 真正 100% 全软件 MCP 可控**、**4K 140+ fps 零拷贝 GPU 实时合成**、**10-bit HLG/PQ HDR & ProRes 广播交付**与**纯本地离线 AI 剪辑闭环**。
 
-[English README](README.md) | [全项目文档总索引](docs/INDEX.md) | [v1.1.0 超越版实测复盘](docs/总结/07-v1.1.0-他有我有他无我也有超越版实测复盘.md)
-
----
-
-## `v1.1.0` 核心亮点：「他有我有 · 他无我也有」
-
-### 五大独创超越杀手锏（MCP 57 → **62 项工具**）
-1. **纯本地 C++20 静音/气口波纹跳剪（`#58 remove_silences`）**：48kHz 立体声 PCM 分窗 RMS 精准检测停顿，支持 `dry_run` 预检、音视频 `link_id` 成对切分、锁轨保护与 BFS 防碰撞波纹前移；内置工具栏/右键 `Cut Silences` 及 Magic AI 快路径（`去静音`/`切气口`/`remove silence`）。
-2. **三合一实时专业视频示波器（`#59 get_scopes`）**：单遍扫描输出 **64-bin 亮度直方图 + `128×64` 亮度波形 Waveform + RGB Parade** 及通道裁切率、9 类偏色诊断；检查器一键切换 `Hist | Wave | Parade`，与 `set_ui_state(scope_mode)` 双向同步。
-3. **标准 SRT / WebVTT 字幕双向互通（`#60 import_export_captions`）**：兼容 UTF-8 BOM、SRT `,` 与 VTT `.` 时间码，导出自动应用 `captionFixes` 错词替换表，在检查器与导出弹窗均可一键导入/导出。
-4. **片段属性跨片段批量复制粘贴（`#61 copy_attributes`）**：支持 `grade` / `effects` / `transform` / `audio` 四大属性组批量复制粘贴（`Ctrl+Shift+C` / `Ctrl+Shift+V` 及右键菜单），自动跳过锁定轨与不兼容片段类型。
-5. **AI 工程体检与一键安全修复（`#62 project_health_check`）**：扫描断链素材、未使用素材、黑场空隙、孤儿联动、静音片段、标题安全区越界与响度风险 7 大类问题，给出 `0–100` 健康评分与原子安全修复（默认绝不误删未使用素材），顶栏 `Health` 弹窗直达。
-
-### 全栈桌面交互、4K60+ GPU 管线与广播音频
-- **100% Editroom 高密度桌面体验（Electron 35 + React 19 + TS）**：5 套主题（Dark/Grey/Amber/Light/`system`）、多项目 Tab 栏与 2 秒原子自动保存、`stripMode` 真绘制视频/静图胶片条缩略图、多选 + 空白区 Marquee 框选、缩放滑块 + `Z` 适配全长 + 光标锚点滚轮缩放、可拖拽淡入淡出圆柄（Fade Handles）、双三角斜纹转场微标、MEDIA 卡片拖拽直投时间轴、J/K/L 正反梭播、Q/W 波纹裁剪、`grade.off` A/B 绕过对比与一键重置、`.cube` LUT 清除、素材文件夹（`folders`）与隐藏（`hiddenMedia`）、Text/Solid/Captions 专属检查器，以及严守 `isComposing`/`keyCode === 229` 的中文 IME 四重防线。
-- **一套 WGSL 着色器通吃三端（`wgpu-native` + FFmpeg 9.1 LGPL）**：8 款电影 Look（含 Kodak 2383 `Film print`）+ `.cube` 3D LUT、7 色域 Hue/Sat、48³ 绿/蓝幕抠像、SDF 圆角羽化蒙版、64³ Apple Log/HLG/PQ、MIT AMD FidelityFX FSR 1.0（EASU + RCAS）超分、**9:16 竖屏 Reframe 88% 安全宽自动换行（零裁字）**与同轨覆盖联动音频防孤儿清理。
-- **广播级音频主时钟与全格式交付**：独立 `miniaudio` 音频主时钟（WASAPI / CoreAudio / PipeWire）、无锁混音与声轨自动闪避（`duckUnder`）、ITU-R BS.1770-4 + 4× Sinc `-1.0 dBTP` 限幅 + `-14/-16/-23 LUFS` 闭环、7 步人声隔离、NVENC H.264/HEVC MP4、24-bit WAV、FCPXML 1.10 与 `.srt`/`.vtt`。
-- **AI 原生剪辑平台**：环回 Streamable HTTP MCP（`http://127.0.0.1:47920/mcp`，DNS Rebinding 防护）+ `openeditroom-cli --mcp` Stdio 桥接 + `?draft=<token>` 隔离沙箱 Diff 审阅 + `Ctrl+K` Magic AI 导演栏（零延迟确定性快路径 + 本地 Ollama/LM Studio/OpenAI 编排）+ 全窗透明蜂群光标演出。
+[English README](README.md) | [全项目文档总索引](docs/INDEX.md) | [MCP 72 工具全量契约](docs/需求/10-MCP72全软件100%可控契约与桌面103IPC映射核验-v1.8.0.md) | [跨平台签名发版与三端 CI 手册](docs/培训/03-跨平台签名发版与三端CI运维手册.md)
 
 ---
 
-## `v1.1.0` 真机实测验收指标
+## 核心特性（`v1.8.0`）
+
+- **100% `.room` 双向无损兼容 + `.dcut` 专属后缀**：无缝打开、编辑与保存原版 `.room` 与全新 `.dcut` 工程；主环境变量 `DIRECTCUT_*` 自动回退兼容旧 `OPENEDITROOM_*`，`localStorage`（`directcut.*`）自动平滑迁移旧 `openeditroom.*`，HTTP 软断连头同时识别 `X-DirectCut-From` 与 `X-Editroom-From`。
+- **真正 100% 全软件 MCP 可控（`72 / 72 工具`）**：环回 Streamable HTTP（`http://127.0.0.1:47920/mcp`，防 DNS Rebinding）+ `directcut-cli --mcp` Stdio 桥接，经独立审计确认覆盖桌面全部 57 项核心业务通道（**0 核心业务盲区**）：原版 44 项 100% 拉齐 + 28 项独创高阶能力（多标签页与崩溃恢复 `manage_tabs`、60 项快捷键热重绑 `manage_shortcuts`、实时硬件遥测 `get_telemetry`、AI 导演编排 `magic_director`、快捷时间轴 `quick_timeline_ops`、应用内 7 模型管理 `model_manager`、自动更新 `app_updater`、静音波纹跳剪 `remove_silences`、三合一示波器 `get_scopes`、SRT/VTT 互通 `import_export_captions`、属性批量复制 `copy_attributes`、工程体检 `project_health_check`、失联重连 `relink_media`、离线转写 `transcribe_media`、5 大社区案例库 `case_library`、`?draft=` 沙箱与原子 `batch_edit`），并由 `test:mcp` 与 `test:mcp:full` 双模式强制守卫 **`called=72/72 missing=none`**。
+- **一套 WGSL 通吃三端的 4K140+ 实时 GPU 管线**：双槽持久化 GPU Staging Ring + OS 跨进程无锁 `SharedFrameRing` + WebGL2 双 PBO 异步 DMA 直传、16F 线性浮点 HDR 预览、32³/64³ 3D LUT（8 款内置电影 Look + `.cube`）、7 色域 Hue/Sat、48³ 绿/蓝幕抠像、SDF 圆角羽化蒙版与可分离高斯阴影、AMD FidelityFX FSR 1.0、活跃轨分段解码窗口化与 **9:16 竖屏安全区自动换行**。
+- **广播级音频主时钟与全格式母带交付**：独立 `miniaudio` 音频主时钟（WASAPI / CoreAudio / PipeWire）、自动滚动后台预渲染与每轨独立预备槽、声轨自动闪避（`duckUnder`）、ITU-R BS.1770-4 响度母带 + 4× Sinc `-1.0 dBTP` 真峰值限制、纯 C++20 WSOLA 变速不变调与双段 MMSE-LSA 人声增强、硬件 `h264_nvenc` / `hevc_nvenc`（含 10-bit HLG & PQ HDR）、Apple ProRes 422 HQ / 4444、24-bit WAV、FCPXML 1.10 与 `.srt`/`.vtt`。
+- **本地优先离线 AI 与导演编排**：零依赖动态挂接原生 ONNX Runtime C API v28（`YuNet` 人脸、`CLIP ViT-B/32`、`Aesthetic MLP` 支持热切 DLL）、内置 7 款 Whisper/ONNX 模型管理器（支持官方/HF-Mirror 镜像切换与 SHA-256 校验）、`<5ms` C++ 零 Token 确定性快路径 + `Choreographer V2` 真 DAG + `LocalBrain` Ollama 结构化槽位编译 + Claude Code / Codex CLI 编排（内置隔离 `directcut-builtin` 防缓存劫持）+ 双向磁盘目录监听同步（`DesktopFolderWatcher`）。
+
+---
+
+## Phase 0（`DirectCut v1.8.0`）9 大双轨门禁真机实测
 
 实测环境：Windows 11 x64 · `NVIDIA RTX PRO 6000 Blackwell Workstation Edition [Vulkan / D3D11VA / NVENC]`
 
-| 验收项目 | 执行命令 | `v1.1.0` 实机真值结果 | 结论 |
-|---|---|---|---|
-| **C++20 无头全量自测** | `pnpm selftest` | **147 / 147 passed, 0 failed**（含 16 项 `v1.1.0` 专项断言、20 轮 500 步 `SeededRandom` 洗牌、`100/100` `.room` 往返、0 并发错误、62 工具、9:16 `edge_px=0`） | **PASS** |
-| **色卡与多格式回归** | `pnpm format-check` | `Film print` 6 色卡 + 256 灰阶 GPU vs CPU：**`max_abs_err = 1/255`**，`MAE = 0.3093`，`RMSE = 0.3711`，`black_lift = 9`，`white = 238`；H.264/HEVC × 16:9 & 9:16 往返 4/4（`48.45–59.49 fps`） | **PASS** |
-| **4K 32³ LUT Compute** | `pnpm bench` | `3840×2160`：平均 **`8.50 ms`**（`p50 8.62 ms`, `p95 9.04 ms`）→ **`117.63 fps`** | **达标（60fps+）** |
-| **4K 3 层多轨 WGSL 合成** | `pnpm bench` | `3840×2160` 3 层 + 32³ LUT + Mask + Title：平均 **`10.84 ms`**（`p50 10.84 ms`）→ **`92.25 fps`** | **达标（60fps+）** |
-| **12fps `ScrubCache` mmap 倒放** | `pnpm bench` | Win32 `MapViewOfFile` 零拷贝倒放：平均 **`0.97 ms`**（`p50 0.85 ms`）→ **`1,033.73 fps`** | **达标（17× 余量）** |
-| **62 工具真实 HTTP MCP E2E** | `pnpm test:mcp:full` | **31 / 31 passed, 0 failed (`15.03s`)**；720p & 9:16 NVENC MP4 音画差均为 **`19 ms`**，9:16 响度 **`-14.08 LUFS`**，抽帧目视核验长标题自动折 3 行、字幕应用 `captionFixes` 折 2 行、零裁边 | **PASS** |
-
-完整详测报告：[色卡与多格式回归报告](docs/测试/03-色卡与多格式回归报告.md) | [4K60 实时合成与倒放基准数据](docs/测试/04-4K60实时合成与倒放基准数据.md) | [快捷键与中文 IME 交互规格](docs/需求/03-快捷键与中文IME交互规格.md)
+| # | 验收门禁 | 执行命令 | `DirectCut v1.8.0` 实机真值结果 | 结论 |
+|---:|---|---|---|---|
+| 1 | **C++20 无头全量自测** | `pnpm selftest` | **230 / 230 passed, 0 failed**（`directcut-cli.exe --selftest`；含 `.room`/`.dcut` 往返、环境变量回退、双头软断连、真 ONNX `OrtSession::Run`、双槽 Staging Ring 与 72 工具全绿） | **PASS** |
+| 2 | **色卡与 HDR10 回归** | `pnpm format-check` | `Film print` 32³ LUT `max_abs_err = 1/255`, `MAE = 0.3093`, `RMSE = 0.3711`；H.264/HEVC × 16:9/9:16 4/4（`74.2–98.3 fps`）；**10-bit HEVC HLG & PQ** 6 色块双 PASS | **PASS** |
+| 3 | **4K60+ 合成与倒放压测** | `pnpm bench` | 4K 32³ LUT **`6.95 ms / 143.86 fps`**；4K 3 层双槽 Staging Ring **`6.84 ms / 146.24 fps`**；1080p 预览 **`5.15 ms / 194.36 fps`**；1080p 倒放 `106.36 fps`；`ScrubCache` mmap **`0.70 ms / 1,418.58 fps`** | **达标（60fps+）** |
+| 4 | **前端类型与生产构建** | `pnpm typecheck && pnpm build` | **0 errors**（`@directcut/desktop`：main `260.68 kB` / preload `13.66 kB` / renderer `437.90 kB`） | **PASS** |
+| 5 | **前端单元测试** | `pnpm test:unit` | **35 / 35 passed, 0 failed**（20 suites，含 `brand.ts` 向下兼容单测） | **PASS** |
+| 6 | **跨平台品牌图标校验** | `node scripts/make-icon.mjs --check` | `icon.png` (`221,361 B`) / `icon.ico` (`64,373 B`) / `icon.icns` (`372,842 B`) 三端魔数与尺寸全过 | **PASS** |
+| 7 | **发版前置干跑校验** | `pnpm release:dry-run` | **`DRY-RUN OK (v1.8.0)`**（三源版本一致 + 图标校验 + 内存预览 `SHA256SUMS` / `latest.yml` / `appcast.xml`） | **PASS** |
+| 8 | **72/72 真实 HTTP MCP E2E** | `pnpm test:mcp` / `pnpm test:mcp:full` | 标准 **69 / 69 (`14.63s`)** 与全量 **72 / 72 (`26.27s`)**；双模式均强制 **`called=72/72 missing=none`**，覆盖 NVENC 720p、9:16（`-14.11 LUFS`）、ProRes 422 HQ、10-bit HLG 与 `.room`/`.dcut` 双向无损往返 | **PASS** |
+| 9 | **CDP 点击级 UI E2E** | `pnpm test:ui` | **9 / 9 passed (`11.22s`)**；纯 Node 22 零依赖真实 Electron CDP 点击/按键/截屏（`WebGL2-PBO`，**0 exceptions / 0 console errors**） | **PASS** |
 
 ---
 
@@ -53,29 +47,33 @@
 # 1. 拉取原生预编译依赖（wgpu-native v29.0.1.1 / FFmpeg 9.1 LGPL / miniaudio / nlohmann/json）
 pwsh -File scripts/fetch-deps.ps1
 
-# 2. 安装前端依赖并串行编译 C++20 CLI 与 Node-API 插件
+# 2. 安装前端依赖并串行编译 C++20 CLI（directcut-cli.exe）与 Node-API 插件（directcut_core.node）
 pnpm install
 pnpm build:native
 pnpm build:addon
 
-# 3. 运行全套双轨真机自测与压测
-pnpm selftest         # 147 项 C++20 无头断言
-pnpm format-check     # Film print 32³ LUT 色卡与 H.264/HEVC 往返校验
-pnpm bench            # 4K60 WGSL 多轨合成与倒放基准压测
+# 3. 运行全套 9 大双轨真机自测与压测
+pnpm selftest         # 230 项 C++20 无头断言
+pnpm format-check     # Film print 32³ LUT 色卡与 H.264/HEVC/HDR10 往返校验
+pnpm bench            # 4K60+ WGSL 多轨合成、双槽 Staging Ring 与倒放基准
+pnpm test:unit        # 35 项前端核心单测（@directcut/desktop）
 pnpm typecheck        # TypeScript 严格类型检查
 pnpm build            # Electron 生产构建
-pnpm test:mcp:full    # 62 工具真实 HTTP MCP 全量验收 + NVENC / 9:16 导出
+pnpm release:dry-run  # 三源版本一致、图标与发版元数据预检
+pnpm test:mcp:full    # 72/72 全工具真实 HTTP MCP 验收 + NVENC / ProRes / HLG 导出
+pnpm test:ui          # 纯 Node 22 真实 CDP 点击级桌面 UI 自动化
 
-# 4. 启动 Electron 开发模式，或打包 Windows NSIS 安装包 + Portable 便携版（产物输出至 ./dist/）
+# 4. 一键启动 DirectCut，或打包 Windows NSIS 安装包 + Portable 便携版（产物输出至 ./dist/）
+.\start-directcut.bat
 pnpm dev
 pnpm dist:win
 ```
 
-> 仓库已配置覆盖 **Windows x64（主平台）、macOS arm64、Linux x64** 的三端 CI 工作流（[.github/workflows/ci.yml](.github/workflows/ci.yml)）与跨平台发行打包配置（[apps/desktop/electron-builder.yml](apps/desktop/electron-builder.yml)）。全量分类文档索引请参阅 [docs/INDEX.md](docs/INDEX.md)。
+> 仓库已配置覆盖 **Windows x64（主平台）、macOS arm64、Linux x64** 的三端真机 CI（[.github/workflows/ci-cross-platform.yml](.github/workflows/ci-cross-platform.yml)）与签名发布流水线（[.github/workflows/release.yml](.github/workflows/release.yml)、[apps/desktop/electron-builder.yml](apps/desktop/electron-builder.yml)）。全量分类文档索引请参阅 [docs/INDEX.md](docs/INDEX.md)。
 
 ---
 
 ## 开源许可
 
 MIT License — 详见 [LICENSE](LICENSE)。
-FFmpeg 9.1 LGPL 动态库保持独立于 ASAR 之外并随发行包附带 `LGPL 2.1+` 许可文本，允许用户自由替换。致敬 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）。
+FFmpeg 9.1 LGPL 动态库保持独立于 ASAR 之外并随发行包附带 `LGPL 2.1+` 许可文本，允许用户自由替换。远端仓库地址沿用 `https://github.com/superfang-119/OpenEditroom`。致敬 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）。

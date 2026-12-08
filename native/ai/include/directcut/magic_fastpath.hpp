@@ -6,9 +6,9 @@
 
 #include <nlohmann/json.hpp>
 
-#include "openeditroom/types.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 struct MagicContext {
     double playhead = 0.0;
@@ -97,4 +97,4 @@ nlohmann::json build_magic_show_diff(
     const Project& cur
 );
 
-} // namespace openeditroom
+} // namespace directcut

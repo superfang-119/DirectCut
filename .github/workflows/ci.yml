@@ -36,16 +36,16 @@ jobs:
       - name: Configure & Build C++20 Core + Media + Audio + GPU + AI + MCP + CLI
         shell: pwsh
         run: |
-          cmake -S native -B native/build -A x64 -DOPENEDITROOM_BUILD_ADDON=OFF
-          cmake --build native/build --config Release --target openeditroom-cli -j 4
+          cmake -S native -B native/build -A x64 -DDIRECTCUT_BUILD_ADDON=OFF
+          cmake --build native/build --config Release --target directcut-cli -j 4
 
       - name: Run Headless Self-Test (--selftest --allow-no-gpu)
         shell: pwsh
-        run: .\native\build\cli\Release\openeditroom-cli.exe --selftest --allow-no-gpu
+        run: .\native\build\cli\Release\directcut-cli.exe --selftest --allow-no-gpu
 
       - name: Run Color Card & Multi-Format Regression (--format-check --allow-no-gpu)
         shell: pwsh
-        run: .\native\build\cli\Release\openeditroom-cli.exe --format-check --allow-no-gpu
+        run: .\native\build\cli\Release\directcut-cli.exe --format-check --allow-no-gpu
 
       - name: Setup Node & pnpm
         uses: pnpm/action-setup@v4
@@ -56,7 +56,7 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Install dependencies & Build Node-API Addon (openeditroom_core.node)
+      - name: Install dependencies & Build Node-API Addon (directcut_core.node)
         shell: pwsh
         run: |
           pnpm install --frozen-lockfile || pnpm install
@@ -65,8 +65,8 @@ jobs:
       - name: Typecheck & Build Electron Desktop App
         shell: pwsh
         run: |
-          pnpm --filter @openeditroom/desktop typecheck
-          pnpm --filter @openeditroom/desktop build
+          pnpm --filter @directcut/desktop typecheck
+          pnpm --filter @directcut/desktop build
 
       - name: Verify Distribution Packaging Layout (electron-builder.yml + Native Runtime Artifacts)
         shell: pwsh
@@ -76,8 +76,8 @@ jobs:
             "apps/desktop/out/main/index.js",
             "apps/desktop/out/preload/index.js",
             "apps/desktop/out/renderer/index.html",
-            "native/build/cli/Release/openeditroom-cli.exe",
-            "native/build-addon/Release/openeditroom_core.node",
+            "native/build/cli/Release/directcut-cli.exe",
+            "native/build-addon/Release/directcut_core.node",
             "native/build-addon/Release/wgpu_native.dll",
             "native/gpu/shaders/composite_layer.wgsl",
             "native/gpu/shaders/grade_lut.wgsl",
@@ -133,9 +133,9 @@ jobs:
         run: |
           cmake -S native -B native/build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DOPENEDITROOM_BUILD_ADDON=OFF \
+            -DDIRECTCUT_BUILD_ADDON=OFF \
             -DCMAKE_LIBRARY_PATH="${FFMPEG_PREFIX}/lib"
-          cmake --build native/build --target openeditroom-cli -j 4
+          cmake --build native/build --target directcut-cli -j 4
 
       - name: Run Headless Self-Test on macOS arm64 (if native build succeeded)
         if: steps.mac-native.outcome == 'success'
@@ -143,7 +143,7 @@ jobs:
         env:
           DYLD_LIBRARY_PATH: "${{ github.workspace }}/third_party/wgpu-native/lib:${{ env.FFMPEG_PREFIX }}/lib"
         run: |
-          ./native/build/cli/openeditroom-cli --selftest --allow-no-gpu
+          ./native/build/cli/directcut-cli --selftest --allow-no-gpu
 
       - name: Setup Node & pnpm
         uses: pnpm/action-setup@v4
@@ -157,8 +157,8 @@ jobs:
       - name: Install dependencies, Typecheck & Build Electron Desktop App
         run: |
           pnpm install --frozen-lockfile || pnpm install
-          pnpm --filter @openeditroom/desktop typecheck
-          pnpm --filter @openeditroom/desktop build
+          pnpm --filter @directcut/desktop typecheck
+          pnpm --filter @directcut/desktop build
 
       - name: Build macOS Node-API Addon (when native toolchain succeeded)
         if: steps.mac-native.outcome == 'success'
@@ -217,8 +217,8 @@ jobs:
         run: |
           cmake -S native -B native/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DOPENEDITROOM_BUILD_ADDON=OFF
-          cmake --build native/build --target openeditroom-cli -j 4
+            -DDIRECTCUT_BUILD_ADDON=OFF
+          cmake --build native/build --target directcut-cli -j 4
 
       - name: Run Headless Self-Test on Linux x64 (if native build succeeded)
         if: steps.linux-native.outcome == 'success'
@@ -226,7 +226,7 @@ jobs:
         env:
           LD_LIBRARY_PATH: "${{ github.workspace }}/third_party/wgpu-native/lib:${{ github.workspace }}/native/build/cli"
         run: |
-          ./native/build/cli/openeditroom-cli --selftest --allow-no-gpu
+          ./native/build/cli/directcut-cli --selftest --allow-no-gpu
 
       - name: Setup Node & pnpm
         uses: pnpm/action-setup@v4
@@ -240,8 +240,8 @@ jobs:
       - name: Install dependencies, Typecheck & Build Electron Desktop App
         run: |
           pnpm install --frozen-lockfile || pnpm install
-          pnpm --filter @openeditroom/desktop typecheck
-          pnpm --filter @openeditroom/desktop build
+          pnpm --filter @directcut/desktop typecheck
+          pnpm --filter @directcut/desktop build
 
       - name: Build Linux Node-API Addon (when native toolchain succeeded)
         if: steps.linux-native.outcome == 'success'

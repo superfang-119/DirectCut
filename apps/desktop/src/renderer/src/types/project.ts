@@ -1,4 +1,4 @@
-// 100% schema-compatible TypeScript model for Editroom / OpenEditroom .room v1 JSON.
+// 100% schema-compatible TypeScript model for DirectCut (.room / .dcut) & Editroom .room v1 JSON.
 
 export interface RGBA {
   r: number

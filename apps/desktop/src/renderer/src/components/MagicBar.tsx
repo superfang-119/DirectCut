@@ -22,6 +22,7 @@ import {
 } from '../types/magicAnim'
 import type { MagicHistoryEntry, Project } from '../types/project'
 import { SparkIcon } from './Icons'
+import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
 
 interface MentionCandidate {
   token: string
@@ -32,15 +33,11 @@ interface MentionCandidate {
 // Preserves MagicBar draft text cleanly across close / reopen cycles
 let persistedMagicDraft = ''
 
-const EFFORT_STORAGE_KEY = 'openeditroom.magicEffort.v1'
+const EFFORT_STORAGE_KEY = 'directcut.magicEffort.v1'
 
 function loadStoredEffort(): MagicEffort {
-  try {
-    const v = window.localStorage.getItem(EFFORT_STORAGE_KEY)
-    if (v === 'low' || v === 'high') return v
-  } catch {
-    // ignore
-  }
+  const v = readBrandStorage(EFFORT_STORAGE_KEY, 'openeditroom.magicEffort.v1')
+  if (v === 'low' || v === 'high') return v
   return 'medium'
 }
 
@@ -278,11 +275,11 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     dismissedRef.current = true
     setShowIdeas(false)
     if (busy) {
-      void window.openEditroom?.abortMagic?.()
+      void window.directCut?.abortMagic?.()
       onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
     }
     if (activeDraftRef.current) {
-      void window.openEditroom?.discardMagicDraft?.(activeDraftRef.current)
+      void window.directCut?.discardMagicDraft?.(activeDraftRef.current)
       activeDraftRef.current = ''
     }
     onClose()
@@ -321,7 +318,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       setPrompt(persistedMagicDraft)
     }
     setHistoryNavIdx(-1)
-    void window.openEditroom?.getMagicConfig?.().then((cfg) => {
+    void window.directCut?.getMagicConfig?.().then((cfg) => {
       if (cfg) {
         setConfig(cfg)
         if (cfg.effort === 'low' || cfg.effort === 'medium' || cfg.effort === 'high') {
@@ -331,7 +328,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       }
     })
     if (!detected) {
-      void window.openEditroom?.detectLocalModels?.().then((res) => {
+      void window.directCut?.detectLocalModels?.().then((res) => {
         if (res) setDetected(res)
       })
     }
@@ -349,7 +346,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     const onExternalSync = (ev: Event): void => {
       const detail = (ev as CustomEvent<{ engine?: string; effort?: string; fromLocal?: boolean }>).detail
       if (!detail || detail.fromLocal) return
-      void window.openEditroom?.getMagicConfig?.().then((cfg) => {
+      void window.directCut?.getMagicConfig?.().then((cfg) => {
         if (cfg) {
           setConfig(cfg)
           if (cfg.effort === 'low' || cfg.effort === 'medium' || cfg.effort === 'high') {
@@ -361,11 +358,11 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         setEffort(detail.effort)
       }
     }
-    window.addEventListener('openeditroom:magic-config-sync', onExternalSync)
+    window.addEventListener('directcut:magic-config-sync', onExternalSync)
     return () => {
-      window.removeEventListener('openeditroom:magic-config-sync', onExternalSync)
+      window.removeEventListener('directcut:magic-config-sync', onExternalSync)
       if (activeDraftRef.current) {
-        void window.openEditroom?.discardMagicDraft?.(activeDraftRef.current)
+        void window.directCut?.discardMagicDraft?.(activeDraftRef.current)
         activeDraftRef.current = ''
       }
     }
@@ -463,7 +460,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
 
   const handleSaveConfig = useCallback(
     async (patch: Partial<MagicConfig>) => {
-      const updated = await window.openEditroom?.setMagicConfig?.(patch)
+      const updated = await window.directCut?.setMagicConfig?.(patch)
       if (updated) {
         setConfig(updated)
         if (typeof patch.swarmEnabled === 'boolean') {
@@ -477,7 +474,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   const handleDetectLocal = useCallback(async () => {
     setDetectBusy(true)
     try {
-      const res = await window.openEditroom?.detectLocalModels?.()
+      const res = await window.directCut?.detectLocalModels?.()
       if (res) {
         setDetected(res)
         if (res.recommended && !config.model) {
@@ -511,7 +508,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       setAuthPending(null)
       // Discard any stale unapplied draft before starting a new plan.
       if (activeDraftRef.current) {
-        await window.openEditroom?.discardMagicDraft?.(activeDraftRef.current)
+        await window.directCut?.discardMagicDraft?.(activeDraftRef.current)
         activeDraftRef.current = ''
       }
       const baseProjSnapshot = project
@@ -524,7 +521,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         activity: text.slice(0, 48)
       })
       try {
-        const res = await window.openEditroom?.runMagic?.({
+        const res = await window.directCut?.runMagic?.({
           prompt: text,
           playhead: playheadRef.current,
           selectedClipId: selectedClipId || undefined,
@@ -534,7 +531,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         // Esc / dismissed guard: if user dismissed MagicBar while awaiting response, discard cleanly!
         if (dismissedRef.current) {
           if (res?.draftToken) {
-            void window.openEditroom?.discardMagicDraft?.(res.draftToken)
+            void window.directCut?.discardMagicDraft?.(res.draftToken)
           }
           onMagicStageChange?.({ state: 'idle', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
           return
@@ -646,20 +643,16 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   const handleSelectEffort = useCallback(
     (next: MagicEffort) => {
       setEffort(next)
-      try {
-        window.localStorage.setItem(EFFORT_STORAGE_KEY, next)
-      } catch {
-        // ignore
-      }
+      writeBrandStorage(EFFORT_STORAGE_KEY, next)
       void handleSaveConfig({ effort: next })
-      window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { effort: next, fromLocal: true } }))
+      window.dispatchEvent(new CustomEvent('directcut:magic-config-sync', { detail: { effort: next, fromLocal: true } }))
     },
     [handleSaveConfig]
   )
 
   const handleSelectEngineTier = useCallback(
     async (tier: MagicEngineTier) => {
-      window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { engine: tier, fromLocal: true } }))
+      window.dispatchEvent(new CustomEvent('directcut:magic-config-sync', { detail: { engine: tier, fromLocal: true } }))
       if (tier === 'local') {
         await handleSaveConfig({ provider: 'fastpath' })
         return
@@ -702,7 +695,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       setShowSettings(true)
       return
     }
-    const res = await window.openEditroom?.launchMagicLogin?.(authPending.provider)
+    const res = await window.directCut?.launchMagicLogin?.(authPending.provider)
     setAuthPending((prev) => (prev ? { ...prev, loginLaunched: true } : null))
     if (res?.message) onToast(res.message)
   }, [authPending, onToast])
@@ -774,7 +767,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       }
     }
 
-    const res = await window.openEditroom?.commitMagicDraft?.(token, true)
+    const res = await window.directCut?.commitMagicDraft?.(token, true)
     activeDraftRef.current = ''
     if (res?.ok) {
       onRecordHistory({
@@ -818,7 +811,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   const handleDiscardDraft = useCallback(async () => {
     const token = result?.draftToken
     if (token) {
-      await window.openEditroom?.discardMagicDraft?.(token)
+      await window.directCut?.discardMagicDraft?.(token)
       activeDraftRef.current = ''
     }
     setResult(null)

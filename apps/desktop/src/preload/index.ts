@@ -313,4 +313,6 @@ const api = {
     ipcRenderer.invoke('cases:load', caseId, mode)
 }
 
+contextBridge.exposeInMainWorld('directCut', api)
+// Legacy alias preserved for smooth migration & automated tooling compatibility
 contextBridge.exposeInMainWorld('openEditroom', api)

@@ -535,10 +535,10 @@ export function useTimelineActions({
   }, [ex.toastCopyAttrsFirst, ex.toastNoCompatibleClips, ex.toastPastedAttrs, mutateProject, projectRef, selectedClipIdRef, selectedClipIdsRef, showToast])
 
   const handleRemoveSilences = useCallback(async (clipId?: string) => {
-    if (!window.openEditroom?.removeSilences || silenceCutBusy) return
+    if (!window.directCut?.removeSilences || silenceCutBusy) return
     setSilenceCutBusy(true)
     try {
-      const res = await window.openEditroom.removeSilences({
+      const res = await window.directCut.removeSilences({
         clipId,
         thresholdDb: -36,
         minSilenceSec: 0.45,

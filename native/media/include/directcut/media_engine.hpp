@@ -11,9 +11,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "openeditroom/types.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 class WgpuCompositor;
 
@@ -476,4 +476,4 @@ bool generate_synthetic_test_mp4(
     double tone_hz = 440.0
 );
 
-} // namespace openeditroom
+} // namespace directcut

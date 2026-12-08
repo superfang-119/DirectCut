@@ -269,13 +269,13 @@ let cachedStatus: NativeEngineStatus | null = null
 
 function locateAddonPath(): string | null {
   const candidates = [
-    resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
-    resolve(app.getAppPath(), '..', '..', '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
-    resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'addon', 'Release', 'openeditroom_core.node'),
-    resolve(__dirname, '..', '..', '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
-    resolve(process.cwd(), 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
-    resolve(process.cwd(), '..', '..', 'native', 'build-addon', 'Release', 'openeditroom_core.node'),
-    resolve(process.resourcesPath, 'native', 'openeditroom_core.node')
+    resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'Release', 'directcut_core.node'),
+    resolve(app.getAppPath(), '..', '..', '..', '..', 'native', 'build-addon', 'Release', 'directcut_core.node'),
+    resolve(app.getAppPath(), '..', '..', 'native', 'build-addon', 'addon', 'Release', 'directcut_core.node'),
+    resolve(__dirname, '..', '..', '..', '..', 'native', 'build-addon', 'Release', 'directcut_core.node'),
+    resolve(process.cwd(), 'native', 'build-addon', 'Release', 'directcut_core.node'),
+    resolve(process.cwd(), '..', '..', 'native', 'build-addon', 'Release', 'directcut_core.node'),
+    resolve(process.resourcesPath, 'native', 'directcut_core.node')
   ]
   for (const p of candidates) {
     if (existsSync(p)) return p
@@ -335,7 +335,7 @@ export function getEngineStatus(): NativeEngineStatus {
       gpuAvailable: false,
       deviceName: 'Addon not built (run pnpm build:addon)',
       backendName: 'None',
-      gpuError: 'openeditroom_core.node not found',
+      gpuError: 'directcut_core.node not found',
       audioAvailable: false,
       version: '1.8.0'
     }

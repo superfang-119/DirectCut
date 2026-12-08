@@ -941,7 +941,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
 
   // Listen to live external MCP SwarmEvent -> Performer (4x speed) + AgentPresence (12s bobbing linger)
   useEffect(() => {
-    const off = window.openEditroom?.onSwarmEvent?.((rawEv) => {
+    const off = window.directCut?.onSwarmEvent?.((rawEv) => {
       if (!enabledRef.current || prefersReducedMotion()) return
       const ev = rawEv as RichSwarmEvent
       // Strict defense-in-depth: never render live single-cursor Performer for draft sandbox or draft_session calls

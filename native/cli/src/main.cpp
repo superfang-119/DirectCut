@@ -27,23 +27,23 @@
 #endif
 #endif
 
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/audio_engine.hpp"
-#include "openeditroom/audio_mastering.hpp"
-#include "openeditroom/color_grade.hpp"
-#include "openeditroom/editor_model.hpp"
-#include "openeditroom/fcpxml_exporter.hpp"
-#include "openeditroom/gpu_compositor.hpp"
-#include "openeditroom/magic_fastpath.hpp"
-#include "openeditroom/mcp_engine.hpp"
-#include "openeditroom/media_engine.hpp"
-#include "openeditroom/project_health.hpp"
-#include "openeditroom/room_io.hpp"
-#include "openeditroom/shared_frame_ring.hpp"
-#include "openeditroom/text_renderer.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/audio_engine.hpp"
+#include "directcut/audio_mastering.hpp"
+#include "directcut/color_grade.hpp"
+#include "directcut/editor_model.hpp"
+#include "directcut/fcpxml_exporter.hpp"
+#include "directcut/gpu_compositor.hpp"
+#include "directcut/magic_fastpath.hpp"
+#include "directcut/mcp_engine.hpp"
+#include "directcut/media_engine.hpp"
+#include "directcut/project_health.hpp"
+#include "directcut/room_io.hpp"
+#include "directcut/shared_frame_ring.hpp"
+#include "directcut/text_renderer.hpp"
 
 namespace fs = std::filesystem;
-using namespace openeditroom;
+using namespace directcut;
 
 namespace {
 
@@ -146,7 +146,7 @@ void test_room_roundtrip_and_passthrough() {
         doc2.project.clips[0].extra_fields.contains("futureMacEffect")
     );
 
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_test_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_test_" + generate_uuid().substr(0, 8));
     fs::create_directories(tmp_dir / "Footage");
     {
         std::ofstream f(tmp_dir / "Footage" / "clip01.mov", std::ios::binary);
@@ -389,7 +389,7 @@ void test_audio_mixer_crossfade() {
 }
 
 void test_media_decode_scrub_and_export(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_p1_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_p1_" + generate_uuid().substr(0, 8));
     fs::create_directories(tmp_dir);
     const std::string src_mp4 = path_to_utf8(tmp_dir / "synthetic_test.mp4");
     const std::string scrub_path = path_to_utf8(tmp_dir / "synthetic.scrub");
@@ -597,7 +597,7 @@ void test_looks_and_cube_lut(WgpuCompositor& gpu) {
 
     // 3. Generate a real 4^3 .cube file (R<->B channel swap with comments/TITLE/DOMAIN_MIN) and test GPU bake!
     std::ostringstream cube_txt;
-    cube_txt << "# OpenEditroom Test 3D LUT\nTITLE \"Swap RB\"\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\nLUT_3D_SIZE 4\n\n";
+    cube_txt << "# DirectCut Test 3D LUT\nTITLE \"Swap RB\"\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\nLUT_3D_SIZE 4\n\n";
     for (int b = 0; b < 4; ++b) {
         for (int g = 0; g < 4; ++g) {
             for (int r = 0; r < 4; ++r) {
@@ -605,7 +605,7 @@ void test_looks_and_cube_lut(WgpuCompositor& gpu) {
             }
         }
     }
-    const fs::path cube_path = fs::temp_directory_path() / "openeditroom_test_swap_rb.cube";
+    const fs::path cube_path = fs::temp_directory_path() / "directcut_test_swap_rb.cube";
     {
         std::ofstream ofs(cube_path, std::ios::binary | std::ios::trunc);
         ofs << cube_txt.str();
@@ -838,7 +838,7 @@ void test_audio_mastering_and_voice_isolation() {
 }
 
 void test_fcpxml_and_reframe_export(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_p35";
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_selftest_p35";
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -900,7 +900,7 @@ void test_fcpxml_and_reframe_export(WgpuCompositor& gpu) {
     title.kind = ClipKind::Text;
     title.start = 0.2;
     title.duration = 1.0;
-    title.text.text = "OpenEditroom & Resolve";
+    title.text.text = "DirectCut & Resolve";
     proj.clips.push_back(title);
 
     Clip a2;
@@ -934,7 +934,7 @@ void test_fcpxml_and_reframe_export(WgpuCompositor& gpu) {
         xml.find("<transition name=\"Cross Dissolve\"") != std::string::npos &&
         xml.find("<marker ") != std::string::npos &&
         xml.find("<adjust-transform ") != std::string::npos &&
-        xml.find("OpenEditroom &amp; Resolve") != std::string::npos &&
+        xml.find("DirectCut &amp; Resolve") != std::string::npos &&
         xml.find("file:///") != std::string::npos;
     check("FCPXML.generate_1_10_valid", xml_has_all, "bytes=" + std::to_string(xml.size()));
 
@@ -983,7 +983,7 @@ void test_fcpxml_and_reframe_export(WgpuCompositor& gpu) {
     tc.kind = ClipKind::Text;
     tc.start = 0.0;
     tc.duration = 2.0;
-    tc.text.text = "OpenEditroom 中文字幕";
+    tc.text.text = "DirectCut 中文字幕";
     tc.text.size = 110.0;
     tc.text.bold = true;
     tc.text.color = RGBA{1.0, 0.29, 0.11, 1.0}; // vivid #FF4A1C orange
@@ -1080,7 +1080,7 @@ void test_fcpxml_and_reframe_export(WgpuCompositor& gpu) {
 }
 
 void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_selftest_mcp";
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_selftest_mcp";
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
     const std::string synth_mp4 = path_to_generic_utf8(tmp_dir / "mcp_clip.mp4");
@@ -1090,7 +1090,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     // Seed a sidecar .srt so get_transcript & search_media(said=...) can be verified offline.
     {
         std::ofstream srt(tmp_dir / "mcp_clip.srt", std::ios::binary | std::ios::trunc);
-        srt << "1\n00:00:00,200 --> 00:00:01,400\nHello OpenEditroom team.\n\n"
+        srt << "1\n00:00:00,200 --> 00:00:01,400\nHello DirectCut team.\n\n"
             << "2\n00:00:02,100 --> 00:00:02,800\nCut on the beat!\n";
     }
 
@@ -1120,6 +1120,8 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         "127.0.0.1:" + std::to_string(port));
     check("MCP_HTTP.initialize",
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
+          init_resp.body.find("\"name\":\"DirectCut\"") != std::string::npos &&
+          init_resp.body.find("\"title\":\"DirectCut\"") != std::string::npos &&
           init_resp.body.find("\"version\":\"1.8.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
@@ -1166,7 +1168,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           r_look["content"][0].value("data", "").size() > 500);
 
     const auto r_note = rpc_tool("note_media", {{"asset_id", asset_id}, {"notes", "0-3s vibrant rainbow test pattern"}});
-    const auto r_search = rpc_tool("search_media", {{"shows", "rainbow"}, {"said", "OpenEditroom"}});
+    const auto r_search = rpc_tool("search_media", {{"shows", "rainbow"}, {"said", "DirectCut"}});
     const auto search_j = nlohmann::json::parse(r_search["content"][0]["text"].get<std::string>());
     check("MCP_TOOLS.note_and_search",
           !r_note.value("isError", true) && search_j["found"].size() == 1);
@@ -1462,7 +1464,7 @@ void test_phase4_magic_fastpath_and_swarm(WgpuCompositor& gpu) {
 
     // 7. Regression guard for QA-discovered P0 Bug: still image clip rendered at multiple non-zero timeline timestamps
     {
-        const fs::path tmp_img_dir = fs::temp_directory_path() / "openeditroom_selftest_img";
+        const fs::path tmp_img_dir = fs::temp_directory_path() / "directcut_selftest_img";
         std::error_code ec;
         fs::create_directories(tmp_img_dir, ec);
         // Generate a bright green 64x64 BMP still image (lossless, zero external deps)
@@ -1605,7 +1607,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
       { "id": "FOLD-2", "name": "LegacyIds", "assetIds": ["ASSET-2"] }
     ],
     "hiddenMedia": ["ASSET-2"],
-    "captionFixes": { "OpenEditRoom": "OpenEditroom", "剪及": "剪辑" },
+    "captionFixes": { "OpenEditRoom": "DirectCut", "剪及": "剪辑" },
     "magicHistory": [
       { "id": "MH-1", "time": 1733460000.5, "prompt": "加电影感调色", "mode": "fastpath", "summary": "Look: Film print" },
       { "prompt": "Legacy prompt only" }
@@ -1635,8 +1637,8 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         const std::string resolved_cap = resolve_caption_text_at(d2.project, 1.0);
         const bool fixes_ok =
             d2.project.caption_fixes.has_value() && d2.project.caption_fixes->size() == 2 &&
-            d2.project.caption_fixes->at("OpenEditRoom") == "OpenEditroom" &&
-            resolved_cap == "OpenEditroom 自动剪辑";
+            d2.project.caption_fixes->at("OpenEditRoom") == "DirectCut" &&
+            resolved_cap == "DirectCut 自动剪辑";
         check("ROOM_V1.caption_fixes_roundtrip", fixes_ok, "resolved=\"" + resolved_cap + "\"");
 
         const bool mh_ok =
@@ -1817,7 +1819,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         title.kind = ClipKind::Text;
         title.start = 0.0;
         title.duration = 1.0;
-        title.text.text = "OpenEditroom 2026 Cinema Studio 跨平台原生剪辑引擎超长竖屏标题测试";
+        title.text.text = "DirectCut 2026 Cinema Studio 跨平台原生剪辑引擎超长竖屏标题测试";
         title.text.size = 120.0;
         title.text.bold = true;
         title.text.color = RGBA{1.0, 0.29, 0.11, 1.0}; // vivid orange #FF4A1C
@@ -1881,7 +1883,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
               " cap_px=" + std::to_string(cap_px) + " span_y=" + std::to_string(title_span_y));
 
         // Real 16:9 -> 9:16 (540x960) Reframe MP4 export + decode readback verification!
-        const fs::path vtmp = fs::temp_directory_path() / ("openeditroom_vtext_" + generate_uuid().substr(0, 8));
+        const fs::path vtmp = fs::temp_directory_path() / ("directcut_vtext_" + generate_uuid().substr(0, 8));
         std::error_code ec;
         fs::create_directories(vtmp, ec);
         const std::string vout_mp4 = path_to_generic_utf8(vtmp / "vertical_long_title.mp4");
@@ -1913,7 +1915,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
 
         // Unbroken ultra-long Latin word must shrink proportionally to stay within safe margins.
         TextStyle unbroken;
-        unbroken.text = "SupercalifragilisticexpialidociousOpenEditroom";
+        unbroken.text = "SupercalifragilisticexpialidociousDirectCut";
         unbroken.size = 130.0;
         unbroken.bold = true;
         unbroken.color = RGBA{1.0, 0.29, 0.11, 1.0};
@@ -2211,7 +2213,7 @@ void write_pcm_stereo_wav_16bit(const fs::path& wav_path, const std::vector<floa
 }
 
 void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v11_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v11_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -2434,7 +2436,7 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
             "00:01.250 --> 00:03.500 align:center position:50%\r\n"
             "Hello WebVTT\r\nSecond line\r\n\r\n"
             "00:00:04.000 --> 00:00:06.200\r\n"
-            "\xE4\xBD\xA0\xE5\xA5\xBD OpenEditroom\r\n";
+            "\xE4\xBD\xA0\xE5\xA5\xBD DirectCut\r\n";
         const auto vtt_cues = parse_subtitle_text(vtt_bom);
 
         const std::string srt_sample =
@@ -2446,11 +2448,11 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
               std::abs(vtt_cues[0].start - 1.25) < 1e-4 &&
               vtt_cues[0].text == "Hello WebVTT\nSecond line" &&
               std::abs(vtt_cues[1].start - 4.0) < 1e-4 &&
-              vtt_cues[1].text == "\xE4\xBD\xA0\xE5\xA5\xBD OpenEditroom" &&
+              vtt_cues[1].text == "\xE4\xBD\xA0\xE5\xA5\xBD DirectCut" &&
               srt_cues.size() == 2 && std::abs(srt_cues[1].end - 4.75) < 1e-4);
 
         Project cp = Project::make_default();
-        cp.caption_fixes = std::map<std::string, std::string>{{"OpenEditRoom", "OpenEditroom"}, {"剪及", "剪辑"}};
+        cp.caption_fixes = std::map<std::string, std::string>{{"OpenEditRoom", "DirectCut"}, {"剪及", "剪辑"}};
         CaptionTrack ct;
         ct.hidden = false;
         ct.overrides = {{0.5, "OpenEditRoom 自动剪及"}, {3.0, "Second subtitle"}};
@@ -2462,8 +2464,8 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
         check("CAPTIONS_IO.serialize_srt_vtt_with_fixes",
               out_vtt.rfind("WEBVTT", 0) == 0 &&
               out_srt.find("00:00:00,500 --> 00:00:03,000") != std::string::npos &&
-              rt_srt.size() == 2 && rt_srt[0].text == "OpenEditroom 自动剪辑" &&
-              rt_vtt.size() == 2 && rt_vtt[0].text == "OpenEditroom 自动剪辑");
+              rt_srt.size() == 2 && rt_srt[0].text == "DirectCut 自动剪辑" &&
+              rt_vtt.size() == 2 && rt_vtt[0].text == "DirectCut 自动剪辑");
 
         DecoderPool cdec(2);
         McpEngine ceng(cdec, gpu);
@@ -2480,7 +2482,7 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
               !r_exp_vtt.value("isError", true) && !r_exp_srt.value("isError", true) && !r_imp_vtt.value("isError", true) &&
               fs::exists(utf8_to_path(vtt_path)) && fs::exists(utf8_to_path(srt_path)) &&
               after_imp.captions.has_value() && after_imp.captions->overrides.size() == 2 &&
-              after_imp.captions->overrides[0].text == "OpenEditroom 自动剪辑" &&
+              after_imp.captions->overrides[0].text == "DirectCut 自动剪辑" &&
               sw_cap.value("zone", "") == "preview");
     }
 
@@ -2561,7 +2563,7 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
         hp.fps = 30.0;
         hp.audio_tracks[0].muted = true; // MUTED_CLIP_OR_TRACK
 
-        MediaAsset a_off; a_off.id = "H-OFF"; a_off.name = "missing.mp4"; a_off.path = "/nonexistent_openeditroom_v11/missing.mp4"; a_off.kind = MediaKind::Video; a_off.duration = 5.0;
+        MediaAsset a_off; a_off.id = "H-OFF"; a_off.name = "missing.mp4"; a_off.path = "/nonexistent_directcut_v11/missing.mp4"; a_off.kind = MediaKind::Video; a_off.duration = 5.0;
         MediaAsset a_unu; a_unu.id = "H-UNU"; a_unu.name = "unused.bin"; a_unu.path = path_to_generic_utf8(ok_file); a_unu.kind = MediaKind::Video; a_unu.duration = 5.0;
         hp.assets = {a_off, a_unu};
         hp.hidden_media = std::vector<std::string>{"H-UNU"};
@@ -2672,7 +2674,7 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
 }
 
 void test_v1_2_pro_parity_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v12_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v12_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -2824,7 +2826,7 @@ void test_v1_2_pro_parity_suite(WgpuCompositor& gpu) {
         const fs::path sidecar_srt = tmp_dir / "asr_sidecar.srt";
         {
             std::ofstream ofs(sidecar_srt, std::ios::binary | std::ios::trunc);
-            ofs << "1\n00:00:00,300 --> 00:00:01,300\nHello OpenEditroom\n\n"
+            ofs << "1\n00:00:00,300 --> 00:00:01,300\nHello DirectCut\n\n"
                 << "2\n00:00:02,100 --> 00:00:03,400\nProRes and WSOLA ready\n";
         }
         AsrOptions sc_opts;
@@ -3245,7 +3247,7 @@ void test_wave2_perf_and_safety_suite(WgpuCompositor& gpu) {
 
     // 3. VideoDecoderStream reverse GOP ring cache + zero-copy shared_ptr hit.
     {
-        const fs::path tmp_mp4 = fs::temp_directory_path() / ("openeditroom_revcache_" + generate_uuid().substr(0, 8) + ".mp4");
+        const fs::path tmp_mp4 = fs::temp_directory_path() / ("directcut_revcache_" + generate_uuid().substr(0, 8) + ".mp4");
         const std::string mp4_str = path_to_generic_utf8(tmp_mp4);
         bool ok = generate_synthetic_test_mp4(mp4_str, 640, 360, 30.0, 1.0, 440.0);
         size_t cache_b = 0;
@@ -3304,7 +3306,7 @@ void test_wave2_perf_and_safety_suite(WgpuCompositor& gpu) {
 }
 
 void test_wave_a_p0_parity_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_wavea_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_wavea_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -3869,7 +3871,7 @@ void test_wave_a_p0_parity_suite(WgpuCompositor& gpu) {
 }
 
 void test_wave_b_p1_parity_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_waveb_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_waveb_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -4184,11 +4186,12 @@ void test_wave_b_p1_parity_suite(WgpuCompositor& gpu) {
                              (*wres.true_peak_dbtp <= -1.05) && (*mres.true_peak_dbtp <= -1.45) &&
                              (*mres.true_peak_dbtp < *wres.true_peak_dbtp - 0.25);
 
-        // 4. McpHttpServer multi-connection concurrency + X-Editroom-From: claude-app -32001 soft disconnect
+        // 4. McpHttpServer multi-connection concurrency + X-DirectCut-From / legacy X-Editroom-From soft disconnect
         McpHttpServer srv(eng);
         bool srv_ok = srv.start(0);
         int conc_ok = 0;
         bool claude_32001 = false;
+        bool legacy_claude_32001 = false;
         bool codex_200 = false;
         if (srv_ok) {
             const uint16_t port = srv.listening_port();
@@ -4206,27 +4209,30 @@ void test_wave_b_p1_parity_suite(WgpuCompositor& gpu) {
             conc_ok = ok_cnt.load();
 
             srv.set_claude_app_enabled(false);
-            const auto r_claude = loopback_http_request(port, "POST", "/mcp", list_req, host, "", "", "claude-app");
+            const auto r_claude = loopback_http_request(port, "POST", "/mcp", list_req, host, "", "", "claude-app", "X-DirectCut-From");
+            const auto r_legacy = loopback_http_request(port, "POST", "/mcp", list_req, host, "", "", "claude-app", "X-Editroom-From");
             const auto r_codex  = loopback_http_request(port, "POST", "/mcp", list_req, host, "", "", "codex");
             claude_32001 = (r_claude.status_code == 200 && r_claude.body.find("-32001") != std::string::npos);
+            legacy_claude_32001 = (r_legacy.status_code == 200 && r_legacy.body.find("-32001") != std::string::npos);
             codex_200    = (r_codex.status_code == 200 && r_codex.body.find("\"tools\"") != std::string::npos);
             srv.stop();
         }
 
         check("WAVEB_P29.mcp_edge_contracts_ceiling_and_concurrent_claude_soft_dc",
-              fx_cap_ok && tag_filter_ok && ceil_ok && conc_ok == 4 && claude_32001 && codex_200,
+              fx_cap_ok && tag_filter_ok && ceil_ok && conc_ok == 4 && claude_32001 && legacy_claude_32001 && codex_200,
               "fx=" + std::string(fx_cap_ok ? "1" : "0") +
               " tags=" + std::string(tag_filter_ok ? "1" : "0") +
               " wav_tp=" + std::to_string(wres.true_peak_dbtp.value_or(0.0)) +
               " mp4_tp=" + std::to_string(mres.true_peak_dbtp.value_or(0.0)) +
-              " conc=" + std::to_string(conc_ok) + "/4 claude32001=" + std::string(claude_32001 ? "1" : "0"));
+              " conc=" + std::to_string(conc_ok) + "/4 claude32001=" + std::string(claude_32001 ? "1" : "0") +
+              " legacy32001=" + std::string(legacy_claude_32001 ? "1" : "0"));
     }
 
     fs::remove_all(tmp_dir, ec);
 }
 
 void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / "openeditroom_v131_suite";
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_v131_suite";
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
     fs::create_directories(tmp_dir, ec);
@@ -4868,7 +4874,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
 }
 
 void test_v140_deep_parity_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v140_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v140_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -5418,7 +5424,7 @@ void test_v140_deep_parity_suite(WgpuCompositor& gpu) {
 }
 
 void test_v150_deep_magic_stability_models_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v150_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v150_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -5895,21 +5901,21 @@ void test_v150_deep_magic_stability_models_suite(WgpuCompositor& gpu) {
         (void)dw_j; (void)df_j; (void)rw_j; (void)rf_j; (void)ac_j;
 
         // Security guard: plain HTTP non-loopback host spoofs must be rejected before invoking curl.
-        const char* prev_base_env = std::getenv("OPENEDITROOM_MODEL_BASE_URL");
-        const std::string saved_base_env = prev_base_env ? std::string(prev_base_env) : std::string();
-        auto set_env_base = [](const char* val) {
+        const char* prev_dc_env = std::getenv("DIRECTCUT_MODEL_BASE_URL");
+        const std::string saved_dc_env = prev_dc_env ? std::string(prev_dc_env) : std::string();
+        auto set_env_kv = [](const char* key, const char* val) {
 #ifdef _WIN32
-            _putenv_s("OPENEDITROOM_MODEL_BASE_URL", val ? val : "");
+            _putenv_s(key, val ? val : "");
 #else
-            if (val && *val) setenv("OPENEDITROOM_MODEL_BASE_URL", val, 1);
-            else unsetenv("OPENEDITROOM_MODEL_BASE_URL");
+            if (val && *val) setenv(key, val, 1);
+            else unsetenv(key);
 #endif
         };
-        set_env_base("http://localhost.evil.com");
+        set_env_kv("DIRECTCUT_MODEL_BASE_URL", "http://localhost.evil.com");
         const auto dl_evil1 = download_builtin_model("whisper-tiny", "official", "", false);
-        set_env_base("http://localhost@evil.com");
+        set_env_kv("DIRECTCUT_MODEL_BASE_URL", "http://localhost@evil.com");
         const auto dl_evil2 = download_builtin_model("whisper-tiny", "official", "", false);
-        set_env_base(saved_base_env.empty() ? nullptr : saved_base_env.c_str());
+        set_env_kv("DIRECTCUT_MODEL_BASE_URL", saved_dc_env.empty() ? nullptr : saved_dc_env.c_str());
         const bool ssrf_blocked_ok = (!dl_evil1.ok && dl_evil1.error.find("Rejected unsafe") != std::string::npos &&
                                       !dl_evil2.ok && dl_evil2.error.find("Rejected unsafe") != std::string::npos);
 
@@ -5928,7 +5934,7 @@ void test_v150_deep_magic_stability_models_suite(WgpuCompositor& gpu) {
 
 int run_make_test_clip(WgpuCompositor& gpu, const std::string& out_path, const std::string& hdr_mode) {
     if (out_path.empty()) {
-        std::cerr << "Usage: openeditroom-cli --make-test-clip <out.mp4> [--hdr sdr|hlg|pq]\n";
+        std::cerr << "Usage: directcut-cli --make-test-clip <out.mp4> [--hdr sdr|hlg|pq]\n";
         return 1;
     }
     std::string mode = hdr_mode;
@@ -5940,7 +5946,7 @@ int run_make_test_clip(WgpuCompositor& gpu, const std::string& out_path, const s
         return 1;
     }
 
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_mkclip_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_mkclip_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
     struct DirCleanup {
@@ -6073,7 +6079,7 @@ int run_make_test_clip(WgpuCompositor& gpu, const std::string& out_path, const s
 }
 
 void test_v160_deep_tech_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v160_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v160_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -6152,7 +6158,7 @@ void test_v160_deep_tech_suite(WgpuCompositor& gpu) {
         // and supports reloading a valid DLL path + restoring default probing.
         bool hot_switch_ok = true;
         {
-            set_onnx_runtime_dll_override("Z:/nonexistent_openeditroom_ort_test/onnxruntime.dll");
+            set_onnx_runtime_dll_override("Z:/nonexistent_directcut_ort_test/onnxruntime.dll");
             const auto st_after_bad = get_onnx_runtime_status();
             hot_switch_ok = (st_after_bad.available == ort.available && st_after_bad.path == ort.path);
             if (hot_switch_ok && ort.available && !ort.path.empty()) {
@@ -6618,7 +6624,7 @@ void test_v160_deep_tech_suite(WgpuCompositor& gpu) {
 }
 
 void test_v170_finale_suite(WgpuCompositor& gpu) {
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v170_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v170_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -6828,8 +6834,8 @@ void test_v170_finale_suite(WgpuCompositor& gpu) {
 }
 
 void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
-    std::cerr << "--- OpenEditroom v1.8.0 100% Full-App MCP Parity (72 Tools) Suite ---\n";
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_v180_" + generate_uuid().substr(0, 8));
+    std::cerr << "--- DirectCut v1.8.0 100% Full-App MCP Parity (72 Tools) Suite ---\n";
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v180_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -6869,14 +6875,17 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
                 if (t.contains("name") && t["name"].is_string()) names.insert(t["name"].get<std::string>());
             }
         }
+        const std::string srv_name = init.contains("result") ? init["result"]["serverInfo"].value("name", "") : "";
+        const std::string srv_title = init.contains("result") ? init["result"]["serverInfo"].value("title", "") : "";
         const std::string ver = init.contains("result") ? init["result"]["serverInfo"].value("version", "") : "";
         const std::string inst = init.contains("result") ? init["result"].value("instructions", "") : "";
         const bool has_new6 = names.count("magic_director") && names.count("manage_tabs") &&
                               names.count("get_telemetry") && names.count("quick_timeline_ops") &&
                               names.count("manage_shortcuts") && names.count("app_updater");
         check("V180_MCP72.tools_list_and_version_180",
-              names.size() == 72 && ver == "1.8.0" && inst.find("72 MCP tools") != std::string::npos && has_new6,
-              "count=" + std::to_string(names.size()) + " ver=" + ver);
+              names.size() == 72 && srv_name == "DirectCut" && srv_title == "DirectCut" &&
+              ver == "1.8.0" && inst.find("72 MCP tools") != std::string::npos && has_new6,
+              "count=" + std::to_string(names.size()) + " name=" + srv_name + " ver=" + ver);
     }
 
     // Prepare real audio+video synthetic MP4 for timeline, magic_director & export_status tests.
@@ -7248,11 +7257,95 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
               db_ok && !dtok.empty() && blk_sc && blk_up && blk_mg && blk_mm && blk_ex && blk_tb && blk_pt && allow_ro);
     }
 
+    // 13. Phase 0 DirectCut brand contract: .room + .dcut roundtrip, DIRECTCUT_* -> OPENEDITROOM_* env fallback, dual HTTP headers
+    {
+        const std::string dcut_path = path_to_generic_utf8(tmp_dir / "brand_test.dcut");
+        const std::string room_path = path_to_generic_utf8(tmp_dir / "brand_test.room");
+        const std::string bare_path = path_to_generic_utf8(tmp_dir / "brand_default_ext");
+
+        // Ensure non-empty project content (title clip) before testing .dcut / .room roundtrip.
+        auto [at_ok, at_j] = call_tool_json("add_title", {{"text", "DirectCut Phase 0"}, {"start", 0.0}, {"duration", 2.0}});
+        (void)at_j;
+        const size_t orig_clips = engine.snapshot_project().clips.size();
+        const size_t orig_assets = engine.snapshot_project().assets.size();
+        auto [sd_ok, sd_j] = call_tool_json("save_project", {{"path", dcut_path}});
+        auto [sr_ok, sr_j] = call_tool_json("save_project", {{"path", room_path}});
+        auto [sb_ok, sb_j] = call_tool_json("save_project", {{"path", bare_path}});
+        (void)sd_j; (void)sr_j; (void)sb_j;
+        const bool files_exist = fs::exists(utf8_to_path(dcut_path), ec) &&
+                                 fs::exists(utf8_to_path(room_path), ec) &&
+                                 fs::exists(utf8_to_path(bare_path + ".room"), ec);
+
+        auto [np_ok, np_j] = call_tool_json("new_project", {{"title", "Empty.room"}});
+        (void)np_j;
+        auto [od_ok, od_j] = call_tool_json("open_project", {{"path", dcut_path}});
+        const auto dcut_proj = engine.snapshot_project();
+        const size_t dcut_clips = dcut_proj.clips.size();
+        const size_t dcut_assets = dcut_proj.assets.size();
+        const bool dcut_has_text = std::any_of(dcut_proj.clips.begin(), dcut_proj.clips.end(), [](const Clip& c) {
+            return c.kind == ClipKind::Text && c.text.text == "DirectCut Phase 0";
+        });
+        auto [or_ok, or_j] = call_tool_json("open_project", {{"path", room_path}});
+        const auto room_proj = engine.snapshot_project();
+        const size_t room_clips = room_proj.clips.size();
+        const size_t room_assets = room_proj.assets.size();
+        const bool room_has_text = std::any_of(room_proj.clips.begin(), room_proj.clips.end(), [](const Clip& c) {
+            return c.kind == ClipKind::Text && c.text.text == "DirectCut Phase 0";
+        });
+        (void)od_j; (void)or_j;
+
+        check("V180_DIRECTCUT.room_and_dcut_roundtrip",
+              at_ok && orig_clips >= 1 && sd_ok && sr_ok && sb_ok && files_exist && np_ok && od_ok && or_ok &&
+              dcut_clips == orig_clips && dcut_assets == orig_assets && dcut_has_text &&
+              room_clips == orig_clips && room_assets == orig_assets && room_has_text,
+              "orig=" + std::to_string(orig_clips) + " dcut=" + std::to_string(dcut_clips) +
+              " room=" + std::to_string(room_clips));
+
+        auto set_env_kv = [](const char* key, const char* val) {
+#ifdef _WIN32
+            _putenv_s(key, val ? val : "");
+#else
+            if (val && *val) setenv(key, val, 1);
+            else unsetenv(key);
+#endif
+        };
+        set_env_kv("DIRECTCUT_PHASE0_ENV_PROBE", nullptr);
+        set_env_kv("OPENEDITROOM_PHASE0_ENV_PROBE", nullptr);
+        const std::string v_empty = get_env_directcut("PHASE0_ENV_PROBE");
+        set_env_kv("OPENEDITROOM_PHASE0_ENV_PROBE", "legacy_val");
+        const std::string v_legacy = get_env_directcut("PHASE0_ENV_PROBE");
+        set_env_kv("DIRECTCUT_PHASE0_ENV_PROBE", "directcut_val");
+        const std::string v_primary = get_env_directcut("PHASE0_ENV_PROBE");
+        set_env_kv("DIRECTCUT_PHASE0_ENV_PROBE", nullptr);
+        set_env_kv("OPENEDITROOM_PHASE0_ENV_PROBE", nullptr);
+        check("V180_DIRECTCUT.env_directcut_and_legacy_fallback",
+              v_empty.empty() && v_legacy == "legacy_val" && v_primary == "directcut_val",
+              "empty='" + v_empty + "' legacy='" + v_legacy + "' primary='" + v_primary + "'");
+
+        McpHttpServer dc_srv(engine);
+        bool hdr_ok = false;
+        if (dc_srv.start(0)) {
+            const uint16_t p = dc_srv.listening_port();
+            const std::string h = "127.0.0.1:" + std::to_string(p);
+            const std::string ping = R"({"jsonrpc":"2.0","id":182,"method":"ping","params":{}})";
+            dc_srv.set_claude_app_enabled(false);
+            const auto r_new = loopback_http_request(p, "POST", "/mcp", ping, h, "", "", "claude-app", "X-DirectCut-From");
+            const auto r_old = loopback_http_request(p, "POST", "/mcp", ping, h, "", "", "claude-app", "X-Editroom-From");
+            const auto r_ok  = loopback_http_request(p, "POST", "/mcp", ping, h, "", "", "codex", "X-DirectCut-From");
+            hdr_ok = (r_new.status_code == 200 && r_new.body.find("-32001") != std::string::npos &&
+                      r_new.body.find("DirectCut") != std::string::npos &&
+                      r_old.status_code == 200 && r_old.body.find("-32001") != std::string::npos &&
+                      r_ok.status_code == 200 && r_ok.body.find("\"result\":{}") != std::string::npos);
+            dc_srv.stop();
+        }
+        check("V180_DIRECTCUT.dual_from_header_soft_disconnect", hdr_ok);
+    }
+
     fs::remove_all(tmp_dir, ec);
 }
 
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
-    std::cout << "=== OpenEditroom v1.8.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== DirectCut v1.8.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -7360,7 +7453,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
               << (chart_ok ? "PASS" : "FAIL") << "\n";
 
     // 2. H.264 & HEVC x (16:9 1280x720 & 9:16 540x960) Encode -> Probe -> Decode Roundtrip Matrix
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_fmtchk_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_fmtchk_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
     const std::string src_mp4 = path_to_generic_utf8(tmp_dir / "src_720p.mp4");
@@ -7389,7 +7482,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
         tc.kind = ClipKind::Text;
         tc.start = 0.0;
         tc.duration = 1.2;
-        tc.text.text = "OpenEditroom v1.0 Format Roundtrip Check";
+        tc.text.text = "DirectCut v1.0 Format Roundtrip Check";
         tc.text.size = 96.0;
         tc.text.x = 0.5;
         tc.text.y = 0.5;
@@ -7583,7 +7676,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== OpenEditroom v1.8.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== DirectCut v1.8.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -7614,7 +7707,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
         pip_1080[i * 4 + 3] = 255;
     }
     TextStyle ts;
-    ts.text = "OpenEditroom 4K60 WGSL Benchmark";
+    ts.text = "DirectCut 4K60 WGSL Benchmark";
     ts.size = 96.0;
     ts.x = 0.5;
     ts.y = 0.85;
@@ -7699,7 +7792,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
     const uint64_t staging_reuses_delta = (st_ring_after.reuses >= st_ring_before.reuses) ? (st_ring_after.reuses - st_ring_before.reuses) : 0ULL;
 
     // Bench 3: Reverse Decode Throughput (1080p H.264 reverse decode_at, 4K H.264 reverse decode_at, and 12fps ScrubCache mmap reverse)
-    const fs::path tmp_dir = fs::temp_directory_path() / ("openeditroom_bench_" + generate_uuid().substr(0, 8));
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_bench_" + generate_uuid().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
     const std::string mp4_1080 = path_to_generic_utf8(tmp_dir / "rev_1080p.mp4");
@@ -7799,9 +7892,9 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
-    std::cout << "=== OpenEditroom v1.8.0 Real-Media Benchmark (--bench-files) ===\n";
+    std::cout << "=== DirectCut v1.8.0 Real-Media Benchmark (--bench-files) ===\n";
     if (files.empty()) {
-        std::cerr << "Usage: openeditroom-cli --bench-files <file1> [file2 ...]\n";
+        std::cerr << "Usage: directcut-cli --bench-files <file1> [file2 ...]\n";
         return 1;
     }
     nlohmann::json arr = nlohmann::json::array();
@@ -7837,9 +7930,9 @@ int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) 
 }
 
 int run_enhance_check(const std::string& file_path) {
-    std::cout << "=== OpenEditroom v1.8.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    std::cout << "=== DirectCut v1.8.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
     if (file_path.empty()) {
-        std::cerr << "Usage: openeditroom-cli --enhance-check <audio_or_video_file>\n";
+        std::cerr << "Usage: directcut-cli --enhance-check <audio_or_video_file>\n";
         return 1;
     }
     const auto pcm = decode_audio_48k_stereo(file_path, 120.0);
@@ -7925,7 +8018,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "openeditroom-cli 1.8.0 (v1.8.0 100% Full-App MCP Parity [72 Tools], Dual-Slot Staging Ring, OS SharedFrameRing, Active-Window Segmented Decode, Tri-OS Text Parity, Real ONNX OrtSession::Run & Choreographer V2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 72 MCP Tools)\n";
+            std::cout << "directcut-cli 1.8.0 (v1.8.0 100% Full-App MCP Parity [72 Tools], Dual-Slot Staging Ring, OS SharedFrameRing, Active-Window Segmented Decode, Tri-OS Text Parity, Real ONNX OrtSession::Run & Choreographer V2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 72 MCP Tools)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -7972,14 +8065,14 @@ int main(int argc, char** argv) {
         McpEngine engine(decoders, gpu);
         if (const fs::path samples = find_samples_media_dir(exe_dir); !samples.empty()) {
             engine.set_samples_dir(path_to_generic_utf8(samples));
-            std::cerr << "[OpenEditroom] Samples dir: " << path_to_generic_utf8(samples) << "\n";
+            std::cerr << "[DirectCut] Samples dir: " << path_to_generic_utf8(samples) << "\n";
         }
         McpHttpServer server(engine);
         if (!server.start(mcp_port)) {
             std::cerr << "Failed to start MCP server on port " << mcp_port << "\n";
             return 1;
         }
-        std::cerr << "[OpenEditroom] Headless MCP server listening at " << server.endpoint() << "\n";
+        std::cerr << "[DirectCut] Headless MCP server listening at " << server.endpoint() << "\n";
         std::string wait_line;
         while (std::getline(std::cin, wait_line)) {
             if (wait_line == "quit" || wait_line == "exit") break;
@@ -8019,7 +8112,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== OpenEditroom Headless Self-Test (v1.8.0) ===\n";
+        std::cerr << "=== DirectCut Headless Self-Test (v1.8.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -8062,16 +8155,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "OpenEditroom Native CLI v1.8.0\n"
+    std::cout << "DirectCut Native CLI v1.8.0\n"
               << "Usage:\n"
-              << "  openeditroom-cli --selftest [--allow-no-gpu]\n"
-              << "  openeditroom-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"
-              << "  openeditroom-cli --make-test-clip <out.mp4> [--hdr sdr|hlg|pq]\n"
-              << "  openeditroom-cli --bench [--allow-no-gpu]\n"
-              << "  openeditroom-cli --bench-files <file>...\n"
-              << "  openeditroom-cli --enhance-check <file>\n"
-              << "  openeditroom-cli --mcp [--port 47920] [--from <client>] [--launch <cmd>]\n"
-              << "  openeditroom-cli --mcp-serve [--port 47920]\n"
-              << "  openeditroom-cli --version\n";
+              << "  directcut-cli --selftest [--allow-no-gpu]\n"
+              << "  directcut-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"
+              << "  directcut-cli --make-test-clip <out.mp4> [--hdr sdr|hlg|pq]\n"
+              << "  directcut-cli --bench [--allow-no-gpu]\n"
+              << "  directcut-cli --bench-files <file>...\n"
+              << "  directcut-cli --enhance-check <file>\n"
+              << "  directcut-cli --mcp [--port 47920] [--from <client>] [--launch <cmd>]\n"
+              << "  directcut-cli --mcp-serve [--port 47920]\n"
+              << "  directcut-cli --version\n";
     return 0;
 }

@@ -1,4 +1,4 @@
-add_library(openeditroom_ai STATIC
+add_library(directcut_ai STATIC
     src/beat_and_quality.cpp
     src/media_intelligence.cpp
     src/model_registry.cpp
@@ -7,17 +7,17 @@ add_library(openeditroom_ai STATIC
     src/silence_cutter.cpp
 )
 
-target_include_directories(openeditroom_ai PUBLIC
+target_include_directories(directcut_ai PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_link_libraries(openeditroom_ai PUBLIC
-    openeditroom_core
-    openeditroom_media
+target_link_libraries(directcut_ai PUBLIC
+    directcut_core_lib
+    directcut_media
     ffmpeg_libs
     nlohmann_json
 )
 
 if(MSVC)
-    target_compile_options(openeditroom_ai PRIVATE /W4 /utf-8 /EHsc)
+    target_compile_options(directcut_ai PRIVATE /W4 /utf-8 /EHsc)
 endif()

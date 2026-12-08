@@ -1,5 +1,5 @@
-#include "openeditroom/project_health.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/project_health.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -424,4 +424,4 @@ HealthCheckReport run_project_health_check(Project& project, const HealthCheckOp
     return report;
 }
 
-} // namespace openeditroom
+} // namespace directcut

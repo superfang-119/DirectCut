@@ -176,7 +176,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
           data-magic-anchor="add-title"
           draggable
           onDragStart={(e) => {
-            e.dataTransfer.setData('application/x-openeditroom-generator', 'text')
+            e.dataTransfer.setData('application/x-directcut-generator', 'text')
             e.dataTransfer.effectAllowed = 'copy'
           }}
           onClick={onAddTitle}
@@ -189,7 +189,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
           data-magic-anchor="add-solid"
           draggable
           onDragStart={(e) => {
-            e.dataTransfer.setData('application/x-openeditroom-generator', 'solid')
+            e.dataTransfer.setData('application/x-directcut-generator', 'solid')
             e.dataTransfer.effectAllowed = 'copy'
           }}
           onClick={onAddSolid}

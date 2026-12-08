@@ -1,12 +1,12 @@
-# OpenEditroom — Electron Builder Distribution Configuration (MIT License)
+# DirectCut — Electron Builder Distribution Configuration (MIT License)
 # Build command (from repository root, after native CLI + addon + desktop build):
 #   npx --yes electron-builder --config apps/desktop/electron-builder.yml --projectDir apps/desktop --win nsis portable
 # Or inside apps/desktop/:
 #   npx --yes electron-builder --config electron-builder.yml --win nsis portable
 
-appId: io.openeditroom.desktop
-productName: OpenEditroom
-copyright: "Copyright (c) 2026 OpenEditroom Contributors (MIT License)"
+appId: app.directcut.desktop
+productName: DirectCut
+copyright: "Copyright (c) 2026 DirectCut Contributors (MIT License)"
 asar: true
 compression: maximum
 electronVersion: 35.2.0
@@ -23,8 +23,12 @@ files:
 
 fileAssociations:
   - ext: room
-    name: OpenEditroom Project
-    description: OpenEditroom / Editroom Single-File Video Project (.room)
+    name: DirectCut / Editroom Project
+    description: DirectCut & Editroom Compatible Single-File Video Project (.room)
+    role: Editor
+  - ext: dcut
+    name: DirectCut Project
+    description: DirectCut Single-File Video Project (.dcut)
     role: Editor
   - ext: cutplay
     name: Legacy Editroom Project
@@ -32,32 +36,32 @@ fileAssociations:
     role: Editor
   - ext: mp4
     name: MP4 Video
-    description: Open Video in OpenEditroom (.mp4)
+    description: Open Video in DirectCut (.mp4)
     role: Viewer
   - ext: mov
     name: QuickTime Video
-    description: Open Video in OpenEditroom (.mov)
+    description: Open Video in DirectCut (.mov)
     role: Viewer
   - ext: mkv
     name: Matroska Video
-    description: Open Video in OpenEditroom (.mkv)
+    description: Open Video in DirectCut (.mkv)
     role: Viewer
   - ext: webm
     name: WebM Video
-    description: Open Video in OpenEditroom (.webm)
+    description: Open Video in DirectCut (.webm)
     role: Viewer
   - ext: wav
     name: WAV Audio
-    description: Open Audio in OpenEditroom (.wav)
+    description: Open Audio in DirectCut (.wav)
     role: Viewer
   - ext: mp3
     name: MP3 Audio
-    description: Open Audio in OpenEditroom (.mp3)
+    description: Open Audio in DirectCut (.mp3)
     role: Viewer
 
 # Shared cross-platform resources placed under process.resourcesPath:
-#   - resources/native/shaders/*.wgsl      (loaded by nativeBridge.ts beside openeditroom_core.node)
-#   - resources/samples/media/*            (loaded by main/index.ts & openeditroom-cli)
+#   - resources/native/shaders/*.wgsl      (loaded by nativeBridge.ts beside directcut_core.node)
+#   - resources/samples/media/*            (loaded by main/index.ts & directcut-cli)
 #   - resources/licenses/*                 (MIT + FFmpeg dynamic-link LGPL 2.1+ notice)
 extraResources:
   - from: ../../native/gpu/shaders
@@ -79,6 +83,7 @@ extraResources:
 
 win:
   icon: build/icon.ico
+  executableName: DirectCut
   target:
     - target: nsis
       arch:
@@ -88,15 +93,15 @@ win:
         - x64
   signAndEditExecutable: false
   # Matches runtime lookups in:
-  #   - nativeBridge.ts : path.resolve(process.resourcesPath, "native", "openeditroom_core.node")
-  #   - agentConnect.ts : path.resolve(process.resourcesPath, "native", "openeditroom-cli.exe")
+  #   - nativeBridge.ts : path.resolve(process.resourcesPath, "native", "directcut_core.node")
+  #   - agentConnect.ts : path.resolve(process.resourcesPath, "native", "directcut-cli.exe")
   # Sharing one resources/native directory allows both addon and CLI to reuse wgpu_native.dll,
   # FFmpeg 9.1 LGPL DLLs, and WGSL shaders without duplicating ~90 MB of native runtime libraries.
   extraResources:
     - from: ../../native/build-addon/Release
       to: native
       filter:
-        - openeditroom_core.node
+        - directcut_core.node
         - wgpu_native.dll
         - "avcodec-*.dll"
         - "avdevice-*.dll"
@@ -108,7 +113,7 @@ win:
     - from: ../../native/build/cli/Release
       to: native
       filter:
-        - openeditroom-cli.exe
+        - directcut-cli.exe
     - from: ../../third_party/ffmpeg
       to: licenses/ffmpeg-lgpl
       filter:
@@ -120,7 +125,7 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: OpenEditroom
+  shortcutName: DirectCut
   license: ../../LICENSE
   deleteAppDataOnUninstall: false
   artifactName: "${productName}-${version}-win-${arch}-setup.${ext}"
@@ -130,6 +135,7 @@ portable:
 
 mac:
   icon: build/icon.icns
+  executableName: DirectCut
   category: public.app-category.video
   hardenedRuntime: false
   gatekeeperAssess: false
@@ -146,20 +152,21 @@ mac:
     - from: ../../native/build-addon/Release
       to: native
       filter:
-        - openeditroom_core.node
+        - directcut_core.node
         - "libwgpu_native.dylib"
     - from: ../../native/build/cli
       to: native
       filter:
-        - openeditroom-cli
+        - directcut-cli
 
 dmg:
   artifactName: "${productName}-${version}-mac-${arch}.${ext}"
 
 linux:
   icon: build/icon.png
+  executableName: DirectCut
   category: AudioVideo;Video;AudioVideoEditing
-  maintainer: OpenEditroom Contributors
+  maintainer: DirectCut Contributors
   target:
     - target: AppImage
       arch:
@@ -172,12 +179,12 @@ linux:
     - from: ../../native/build-addon/Release
       to: native
       filter:
-        - openeditroom_core.node
+        - directcut_core.node
         - "libwgpu_native.so"
     - from: ../../native/build/cli
       to: native
       filter:
-        - openeditroom-cli
+        - directcut-cli
 
 publish:
   provider: github

@@ -112,8 +112,8 @@ export function useContextMenus({
 
   const handleRelinkMediaFile = useCallback(
     async (assetId: string) => {
-      if (!window.openEditroom?.relinkMediaFileDialog) return
-      const res = await window.openEditroom.relinkMediaFileDialog(assetId)
+      if (!window.directCut?.relinkMediaFileDialog) return
+      const res = await window.directCut.relinkMediaFileDialog(assetId)
       if (res.canceled) return
       if (!res.ok) {
         showToast(res.error || ex.relinkFile, 3000)
@@ -397,7 +397,7 @@ export function useContextMenus({
               {
                 label: wb.ctxShowInExplorer,
                 onSelect: () => {
-                  void window.openEditroom?.showMediaInFolder?.(asset.path)
+                  void window.directCut?.showMediaInFolder?.(asset.path)
                 }
               } as ContextMenuItem,
               {

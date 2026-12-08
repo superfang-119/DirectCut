@@ -138,7 +138,7 @@ export function useMagicChoreography({
         localSyncSeqRef.current += 1
         syncedSeqRef.current = localSyncSeqRef.current
         const json = JSON.stringify({ version: 1, project: nextProj })
-        void window.openEditroom?.syncProject?.(
+        void window.directCut?.syncProject?.(
           json,
           nextTitle ?? projectTitleRef.current,
           nextPath ?? projectPathRef.current
@@ -266,9 +266,9 @@ export function useMagicChoreography({
         }
       }
 
-      if (draftTok && window.openEditroom?.commitMagicDraft) {
+      if (draftTok && window.directCut?.commitMagicDraft) {
         // Deferred draft commit: only commit to C++ live project once the show finishes cleanly!
-        void window.openEditroom.commitMagicDraft(draftTok, true).then((res) => {
+        void window.directCut.commitMagicDraft(draftTok, true).then((res) => {
           const committedProj = parseProjectSafe(res?.roomJson) ?? fallbackFinalProj
           if (res?.ok && committedProj) {
             applyShowFinalProject(committedProj, isResetPlan, false)
@@ -374,7 +374,7 @@ export function useMagicChoreography({
   handleMagicStageEventRef.current = handleMagicStageEvent
 
   const handleAbortMagic = useCallback(() => {
-    void window.openEditroom?.abortMagic?.()
+    void window.directCut?.abortMagic?.()
     clearPendingNoteTimer()
     clearCaseAnimTimer()
     magicMarksRef.current = null
@@ -385,7 +385,7 @@ export function useMagicChoreography({
     const draftTok = inFlightPlan?.draftToken || activeShowDraftTokenRef.current
     activeShowDraftTokenRef.current = ''
     if (draftTok) {
-      void window.openEditroom?.discardMagicDraft?.(draftTok)
+      void window.directCut?.discardMagicDraft?.(draftTok)
     }
 
     // Roll back to pre-show snapshot (both React state and C++ McpEngine immediately) — NEVER commit aborted edits!
@@ -399,7 +399,7 @@ export function useMagicChoreography({
       localSyncSeqRef.current += 1
       syncedSeqRef.current = localSyncSeqRef.current
       const json = JSON.stringify({ version: 1, project: rollbackProj })
-      void window.openEditroom?.syncProject?.(json, rollbackTitle, rollbackPath)
+      void window.directCut?.syncProject?.(json, rollbackTitle, rollbackPath)
       setProject(rollbackProj)
       setProjectTitle(rollbackTitle)
       setProjectPath(rollbackPath)
@@ -604,7 +604,7 @@ export function useMagicChoreography({
   )
 
   const handleAutoEdit = useCallback(async () => {
-    if (!window.openEditroom || autoEditBusy) return
+    if (!window.directCut || autoEditBusy) return
     const baseProjSnapshot = projectRef.current
     preShowSnapshotRef.current = {
       project: baseProjSnapshot,
@@ -620,7 +620,7 @@ export function useMagicChoreography({
     setMagicActivity(ex.magicStatusAnalyzing)
     setMagicStage('analyzing')
     try {
-      const res = await window.openEditroom.autoEdit()
+      const res = await window.directCut.autoEdit()
       if (res.ok && res.roomJson) {
         const parsed = JSON.parse(res.roomJson)
         const nextProj = (parsed.project ?? parsed) as Project

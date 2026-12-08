@@ -1,4 +1,4 @@
-// OpenEditroom RGBA16Float Linear -> RGBA8 Rec.709 OETF Resolve Shader (WGSL)
+// DirectCut RGBA16Float Linear -> RGBA8 Rec.709 OETF Resolve Shader (WGSL)
 
 @group(0) @binding(0) var hdr_tex : texture_2d<f32>;
 @group(0) @binding(1) var dst_tex : texture_storage_2d<rgba8unorm, write>;

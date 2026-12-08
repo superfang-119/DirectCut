@@ -4,6 +4,8 @@ import { getWaveBTranslations } from '../i18nWaveB'
 
 export type ShortcutGroupId = 'playback' | 'timeline' | 'workspace'
 
+import { readBrandStorage, removeBrandStorage, writeBrandStorage } from '../../../shared/brand'
+
 export type ShortcutActionId =
   | 'playPause'
   | 'toggleLoop'
@@ -141,7 +143,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'toggleShortcuts', group: 'workspace', defaultCombo: '?' }
 ]
 
-const STORAGE_KEY = 'openeditroom.customShortcuts.v1'
+const STORAGE_KEY = 'directcut.customShortcuts.v1'
 const listeners = new Set<() => void>()
 
 export function subscribeShortcutChanges(fn: () => void): () => void {
@@ -155,7 +157,7 @@ function notifyShortcutChanges(): void {
 
 export function loadShortcutOverrides(): Partial<Record<ShortcutActionId, string>> {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
+    const raw = readBrandStorage(STORAGE_KEY, 'openeditroom.customShortcuts.v1')
     if (!raw) return {}
     const parsed = JSON.parse(raw)
     if (parsed && typeof parsed === 'object') return parsed as Partial<Record<ShortcutActionId, string>>
@@ -175,14 +177,10 @@ export function getResolvedShortcuts(): Record<ShortcutActionId, string> {
 }
 
 export function saveShortcutOverrides(overrides: Partial<Record<ShortcutActionId, string>>): void {
-  try {
-    if (Object.keys(overrides).length === 0) {
-      window.localStorage.removeItem(STORAGE_KEY)
-    } else {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides))
-    }
-  } catch {
-    // ignore
+  if (Object.keys(overrides).length === 0) {
+    removeBrandStorage(STORAGE_KEY, 'openeditroom.customShortcuts.v1')
+  } else {
+    writeBrandStorage(STORAGE_KEY, JSON.stringify(overrides))
   }
   notifyShortcutChanges()
 }

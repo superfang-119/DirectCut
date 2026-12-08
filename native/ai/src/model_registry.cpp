@@ -1,5 +1,5 @@
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,7 +32,7 @@ extern char** environ;
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -769,7 +769,7 @@ ModelOperationResult download_builtin_model(
     }
 
     std::vector<std::string> candidate_urls;
-    if (const char* env_base = std::getenv("OPENEDITROOM_MODEL_BASE_URL"); env_base && *env_base) {
+    if (const std::string env_base = get_env_directcut("MODEL_BASE_URL"); !env_base.empty()) {
         std::string base = trim_ascii(env_base);
         while (!base.empty() && base.back() == '/') base.pop_back();
         const std::string low_b = to_lower_ascii(base);
@@ -916,4 +916,4 @@ VisionModelRoutingInfo probe_vision_model_routing() {
     return info;
 }
 
-} // namespace openeditroom
+} // namespace directcut

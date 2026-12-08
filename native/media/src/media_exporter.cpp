@@ -1,8 +1,8 @@
-#include "openeditroom/media_engine.hpp"
-#include "openeditroom/audio_engine.hpp"
-#include "openeditroom/gpu_compositor.hpp"
-#include "openeditroom/room_io.hpp"
-#include "openeditroom/text_renderer.hpp"
+#include "directcut/media_engine.hpp"
+#include "directcut/audio_engine.hpp"
+#include "directcut/gpu_compositor.hpp"
+#include "directcut/room_io.hpp"
+#include "directcut/text_renderer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -20,7 +20,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -1381,4 +1381,4 @@ bool generate_synthetic_test_mp4(
     return true;
 }
 
-} // namespace openeditroom
+} // namespace directcut

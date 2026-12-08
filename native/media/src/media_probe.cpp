@@ -1,6 +1,6 @@
-#include "openeditroom/media_engine.hpp"
-#include "openeditroom/color_grade.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/media_engine.hpp"
+#include "directcut/color_grade.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,7 +31,7 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 PlaybackGate& PlaybackGate::shared() {
     static PlaybackGate g;
@@ -109,7 +109,7 @@ void BlockingWork::release_slot() {
 }
 
 std::string media_cache_root() {
-    if (const char* ov = std::getenv("OPENEDITROOM_CACHE_DIR"); ov && *ov) {
+    if (const std::string ov = get_env_directcut("CACHE_DIR"); !ov.empty()) {
         fs::path p = utf8_to_path(ov);
         std::error_code ec;
         fs::create_directories(p, ec);
@@ -118,15 +118,15 @@ std::string media_cache_root() {
     fs::path base;
 #ifdef _WIN32
     if (const char* la = std::getenv("LOCALAPPDATA"); la && *la) {
-        base = utf8_to_path(la) / "OpenEditroom" / "MediaCache";
+        base = utf8_to_path(la) / "DirectCut" / "MediaCache";
     } else {
-        base = fs::temp_directory_path() / "OpenEditroomMediaCache";
+        base = fs::temp_directory_path() / "DirectCutMediaCache";
     }
 #else
     if (const char* home = std::getenv("HOME"); home && *home) {
-        base = fs::path(home) / ".cache" / "OpenEditroom" / "MediaCache";
+        base = fs::path(home) / ".cache" / "DirectCut" / "MediaCache";
     } else {
-        base = fs::temp_directory_path() / "OpenEditroomMediaCache";
+        base = fs::temp_directory_path() / "DirectCutMediaCache";
     }
 #endif
     std::error_code ec;
@@ -1825,4 +1825,4 @@ WaveformData extract_waveform(const std::string& file_path, int peaks_per_sec, b
     return reversed ? wf.mirrored() : wf;
 }
 
-} // namespace openeditroom
+} // namespace directcut

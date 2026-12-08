@@ -4,8 +4,9 @@ import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import type { TimelineCanvasHandle } from '../types/magicAnim'
 import { makeDefaultProject, makeUuid, normalizeLoadedProject, type Project } from '../types/project'
+import { readBrandStorage, removeBrandStorage, writeBrandStorage } from '../../../shared/brand'
 
-const OPEN_TABS_STORAGE_KEY = 'openeditroom.openTabs.v1'
+const OPEN_TABS_STORAGE_KEY = 'directcut.openTabs.v1'
 
 function normalizeFsPath(p: string): string {
   if (!p) return ''
@@ -135,7 +136,7 @@ export function useProjectTabs({
 
   // 2-second debounced atomic auto-save (respects user Auto-Save setting)
   useEffect(() => {
-    if (!autoSaveEnabled || !projectPath || !activeDirty || !window.openEditroom?.saveRoomSilent) return
+    if (!autoSaveEnabled || !projectPath || !activeDirty || !window.directCut?.saveRoomSilent) return
     const tabIdAtSchedule = activeTabId
     const pathAtSchedule = projectPath
     const versionAtSchedule = editVersionRef.current
@@ -143,7 +144,7 @@ export function useProjectTabs({
     const timer = window.setTimeout(() => {
       if (activeTabIdRef.current !== tabIdAtSchedule || projectPathRef.current !== pathAtSchedule) return
       const json = JSON.stringify({ version: 1, project: projectRef.current }, null, 2) + '\n'
-      void window.openEditroom.saveRoomSilent(pathAtSchedule, json).then((res) => {
+      void window.directCut.saveRoomSilent(pathAtSchedule, json).then((res) => {
         if (!res?.ok) return
         if (activeTabIdRef.current === tabIdAtSchedule) {
           setLastSavedAt(res.savedAt ?? Date.now())
@@ -157,13 +158,13 @@ export function useProjectTabs({
 
   // 2.5-second debounced async crash-recovery snapshot for dirty Untitled projects
   useEffect(() => {
-    if (projectPath || !activeDirty || !window.openEditroom?.saveRecoverySnapshot) return
+    if (projectPath || !activeDirty || !window.directCut?.saveRecoverySnapshot) return
     const tabIdAtSchedule = activeTabId
     const titleAtSchedule = projectTitle
     const timer = window.setTimeout(() => {
       if (activeTabIdRef.current !== tabIdAtSchedule || projectPathRef.current) return
       const json = JSON.stringify({ version: 1, project: projectRef.current })
-      void window.openEditroom.saveRecoverySnapshot?.(tabIdAtSchedule, titleAtSchedule, json)
+      void window.directCut.saveRecoverySnapshot?.(tabIdAtSchedule, titleAtSchedule, json)
     }, 2500)
     return () => window.clearTimeout(timer)
   }, [autoSaveTick, projectPath, activeDirty, activeTabId, projectTitle, projectRef])
@@ -173,7 +174,7 @@ export function useProjectTabs({
     try {
       const filePaths = Array.from(new Set(tabs.map((t) => t.filePath).filter((p) => Boolean(p))))
       if (filePaths.length === 0) {
-        window.localStorage.removeItem(OPEN_TABS_STORAGE_KEY)
+        removeBrandStorage(OPEN_TABS_STORAGE_KEY, 'openeditroom.openTabs.v1')
         return
       }
       const activeTab = tabs.find((t) => t.id === activeTabId)
@@ -181,7 +182,7 @@ export function useProjectTabs({
         filePaths,
         activeFilePath: activeTab?.filePath || undefined
       }
-      window.localStorage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(payload))
+      writeBrandStorage(OPEN_TABS_STORAGE_KEY, JSON.stringify(payload))
     } catch {
       // ignore localStorage errors
     }
@@ -190,7 +191,7 @@ export function useProjectTabs({
   // Mirror dirty state across all open tabs to the main process for close-window guard
   useEffect(() => {
     const dirtyTabs = tabs.filter((t) => t.dirty)
-    void window.openEditroom?.setDirtyState?.({
+    void window.directCut?.setDirtyState?.({
       hasDirty: dirtyTabs.length > 0,
       dirtyTitles: dirtyTabs.map((t) => t.title)
     })
@@ -231,7 +232,7 @@ export function useProjectTabs({
       playheadRef.current = snap.playhead
       timelineRef.current?.invalidateDynamic()
       updateReadout(snap.playhead, 0, 0)
-      void window.openEditroom?.audioControl('seek', snap.playhead)
+      void window.directCut?.audioControl('seek', snap.playhead)
       // CRITICAL: Tab switch is a local UI project switch -> increment localSyncSeqRef and update refs synchronously
       // so immediate MCP syncProject flushes never serialize the previous tab's stale projectRef.
       localSyncSeqRef.current += 1
@@ -316,7 +317,7 @@ export function useProjectTabs({
 
   const closeTab = useCallback(
     (targetId: string) => {
-      void window.openEditroom?.deleteRecoverySnapshot?.(targetId)
+      void window.directCut?.deleteRecoverySnapshot?.(targetId)
       const prevTabs = tabsRef.current
       if (prevTabs.length <= 1) {
         const freshId = makeUuid()
@@ -429,7 +430,7 @@ export function useProjectTabs({
         switchTab(existing.id)
         return true
       }
-      const res = await window.openEditroom?.readRoomFile?.(filePath)
+      const res = await window.directCut?.readRoomFile?.(filePath)
       if (!res?.content) return false
       return openRoomFromContent(res.filePath, res.content, { silentToast })
     },
@@ -437,7 +438,7 @@ export function useProjectTabs({
   )
 
   const handleOpenRoom = useCallback(async () => {
-    const res = await window.openEditroom?.openRoomDialog()
+    const res = await window.directCut?.openRoomDialog()
     if (!res) return
     openRoomFromContent(res.filePath, res.content)
   }, [openRoomFromContent])
@@ -452,11 +453,11 @@ export function useProjectTabs({
       if (!proj) return false
 
       const json = JSON.stringify({ version: 1, project: proj }, null, 2) + '\n'
-      if (!forceSaveAs && curPath && window.openEditroom?.saveRoomSilent) {
-        const res = await window.openEditroom.saveRoomSilent(curPath, json)
+      if (!forceSaveAs && curPath && window.directCut?.saveRoomSilent) {
+        const res = await window.directCut.saveRoomSilent(curPath, json)
         if (res?.ok) {
           const savedAt = res.savedAt ?? Date.now()
-          void window.openEditroom?.deleteRecoverySnapshot?.(targetId)
+          void window.directCut?.deleteRecoverySnapshot?.(targetId)
           if (isActive) {
             setActiveDirty(false)
             setLastSavedAt(savedAt)
@@ -471,10 +472,10 @@ export function useProjectTabs({
       }
 
       // Save untitled/background tabs directly without stealing active tab focus.
-      const saved = await window.openEditroom?.saveRoomDialog(json, curTitle)
+      const saved = await window.directCut?.saveRoomDialog(json, curTitle)
       if (!saved) return false
       const savedAt = Date.now()
-      void window.openEditroom?.deleteRecoverySnapshot?.(targetId)
+      void window.directCut?.deleteRecoverySnapshot?.(targetId)
       const parts = saved.split(/[\\/]/)
       const nextTitle = parts[parts.length - 1] || curTitle
       if (targetId === activeTabIdRef.current) {
@@ -560,7 +561,7 @@ export function useProjectTabs({
       // Close all clean tabs atomically in one state update (prevents stale closure skipping).
       if (cleanIds.size > 0) {
         for (const cid of cleanIds) {
-          void window.openEditroom?.deleteRecoverySnapshot?.(cid)
+          void window.directCut?.deleteRecoverySnapshot?.(cid)
           tabSnapshotsRef.current.delete(cid)
         }
         const remaining = tabsRef.current.filter((t) => !cleanIds.has(t.id))
@@ -614,21 +615,21 @@ export function useProjectTabs({
 
   // Listen for OS double-click .room/.cutplay launches & main-process save-all-before-quit requests
   useEffect(() => {
-    const offExt = window.openEditroom?.onOpenExternalFile?.((filePath) => {
+    const offExt = window.directCut?.onOpenExternalFile?.((filePath) => {
       void openExternalRoomFile(filePath, false)
     })
-    const offQuitSave = window.openEditroom?.onRequestSaveAllBeforeQuit?.(() => {
+    const offQuitSave = window.directCut?.onRequestSaveAllBeforeQuit?.(() => {
       void (async () => {
         saveCurrentTabSnapshot()
         const dirtyList = tabsRef.current.filter((t) => t.dirty)
         for (const tab of dirtyList) {
           const ok = await saveTabById(tab.id, false)
           if (!ok) {
-            void window.openEditroom?.respondSaveAllBeforeQuit?.(false)
+            void window.directCut?.respondSaveAllBeforeQuit?.(false)
             return
           }
         }
-        void window.openEditroom?.respondSaveAllBeforeQuit?.(true)
+        void window.directCut?.respondSaveAllBeforeQuit?.(true)
       })()
     })
     return () => {
@@ -646,7 +647,7 @@ export function useProjectTabs({
       let restoredRecovered = 0
       // 1. Restore previously open file-backed tabs from localStorage
       try {
-        const raw = window.localStorage.getItem(OPEN_TABS_STORAGE_KEY)
+        const raw = readBrandStorage(OPEN_TABS_STORAGE_KEY, 'openeditroom.openTabs.v1')
         if (raw) {
           const parsed = JSON.parse(raw) as PersistedTabSlots
           if (Array.isArray(parsed.filePaths)) {
@@ -666,7 +667,7 @@ export function useProjectTabs({
 
       // 2. Restore any uncleaned crash recovery snapshots for Untitled projects
       try {
-        const recs = (await window.openEditroom?.listRecoverySnapshots?.()) ?? []
+        const recs = (await window.directCut?.listRecoverySnapshots?.()) ?? []
         for (const rec of recs) {
           if (openRoomFromContent('', rec.content, { title: rec.title, dirty: true, tabId: rec.tabId, silentToast: true })) {
             restoredRecovered += 1
@@ -678,7 +679,7 @@ export function useProjectTabs({
 
       // 3. Consume any .room / .cutplay files passed on command line or macOS open-file
       try {
-        const pendingFiles = (await window.openEditroom?.consumePendingExternalFiles?.()) ?? []
+        const pendingFiles = (await window.directCut?.consumePendingExternalFiles?.()) ?? []
         for (const fp of pendingFiles) {
           await openExternalRoomFile(fp, false)
         }

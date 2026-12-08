@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * OpenEditroom Full-Stack MCP Automated Self-Test (`pnpm test:mcp` / `pnpm test:mcp:full`)
+ * DirectCut Full-Stack MCP Automated Self-Test (`pnpm test:mcp` / `pnpm test:mcp:full`)
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
@@ -194,7 +194,7 @@ async function launchIsolatedDesktop(extraEnv = {}) {
     throw new Error(`Electron binary not found at ${electronBin}`)
   }
 
-  const userDataDir = join(tmpdir(), `openeditroom_mcp_userdata_${Date.now()}`)
+  const userDataDir = join(tmpdir(), `directcut_mcp_userdata_${Date.now()}`)
   mkdirSync(userDataDir, { recursive: true })
 
   const child = spawn(electronBin, ['.', `--user-data-dir=${userDataDir}`], {
@@ -248,7 +248,7 @@ function killSpawnedDesktop(child) {
 async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
   let sessionId = ''
   let nextId = 1
-  const outDir = join(tmpdir(), `openeditroom_mcp_selftest_${Date.now()}`)
+  const outDir = join(tmpdir(), `directcut_mcp_selftest_${Date.now()}`)
   mkdirSync(outDir, { recursive: true })
 
   async function rpc(method, params, draftToken = '') {
@@ -302,10 +302,16 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     // 1. Handshake & Tool Surface Count (v1.8.0, exact 72 tools including #67..#72)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'OpenEditroom-MCP-SelfTest', version: '1.8.0' }
+      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '1.8.0' }
     })
+    const serverName = init.data?.result?.serverInfo?.name || ''
+    const serverTitle = init.data?.result?.serverInfo?.title || ''
     const serverVer = init.data?.result?.serverInfo?.version || ''
-    assertCheck('MCP.initialize_v1_8_0', init.status === 200 && Boolean(sessionId) && serverVer === '1.8.0', `version=${serverVer}`)
+    assertCheck(
+      'MCP.initialize_v1_8_0',
+      init.status === 200 && Boolean(sessionId) && serverName === 'DirectCut' && serverTitle === 'DirectCut' && serverVer === '1.8.0',
+      `name=${serverName} title=${serverTitle} version=${serverVer}`
+    )
 
     const listTools = await rpc('tools/list', {})
     const toolList = listTools.data?.result?.tools || []
@@ -788,12 +794,51 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
 
     // 11. Project Save / Reload (with v1.0.0 folders/captionFixes) & Export Verification
     const roomFile = join(outDir, 'selftest.room')
+    const dcutFile = join(outDir, 'selftest.dcut')
     const fcpFile = join(outDir, 'selftest.fcpxml')
     const wavFile = join(outDir, 'selftest.wav')
 
+    const projBeforeSave = (await callTool('get_project', {})).parsed || {}
+    const expectedClipCount = Array.isArray(projBeforeSave.clips) ? projBeforeSave.clips.length : 0
+    const expectedFolderCount = Array.isArray(projBeforeSave.folders) ? projBeforeSave.folders.length : 0
+    const expectedFixCount = Object.keys(projBeforeSave.caption_fixes || {}).length
+
     const saveRes = await callTool('save_project', { path: roomFile })
+    const saveDcutRes = await callTool('save_project', { path: dcutFile })
     const roomJsonText = existsSync(roomFile) ? readFileSync(roomFile, 'utf8') : ''
+    const dcutJsonText = existsSync(dcutFile) ? readFileSync(dcutFile, 'utf8') : ''
     const roomHasV1Fields = roomJsonText.includes('"folders"') && roomJsonText.includes('"captionFixes"')
+    const dcutHasV1Fields = dcutJsonText.includes('"folders"') && dcutJsonText.includes('"captionFixes"')
+
+    // Verify lossless round-trip for both .dcut (new DirectCut format) and .room (legacy 100% compat)
+    await callTool('new_project', { title: 'Phase0_Clear_Before_Dcut.room', width: 1280, height: 720, fps: 30 })
+    const openDcutRes = await callTool('open_project', { path: dcutFile })
+    const projFromDcut = (await callTool('get_project', {})).parsed || {}
+    const dcutRoundtripOk =
+      !saveDcutRes.isError &&
+      !openDcutRes.isError &&
+      dcutHasV1Fields &&
+      (projFromDcut.clips?.length || 0) === expectedClipCount &&
+      (projFromDcut.folders?.length || 0) === expectedFolderCount &&
+      Object.keys(projFromDcut.caption_fixes || {}).length === expectedFixCount
+
+    await callTool('new_project', { title: 'Phase0_Clear_Before_Room.room', width: 1280, height: 720, fps: 30 })
+    const openRoomRes = await callTool('open_project', { path: roomFile })
+    const projFromRoom = (await callTool('get_project', {})).parsed || {}
+    const roomRoundtripOk =
+      !saveRes.isError &&
+      !openRoomRes.isError &&
+      roomHasV1Fields &&
+      (projFromRoom.clips?.length || 0) === expectedClipCount &&
+      (projFromRoom.folders?.length || 0) === expectedFolderCount &&
+      Object.keys(projFromRoom.caption_fixes || {}).length === expectedFixCount
+
+    assertCheck(
+      'PHASE0.room_and_dcut_roundtrip',
+      dcutRoundtripOk && roomRoundtripOk && expectedClipCount > 0,
+      `clips=${expectedClipCount} folders=${expectedFolderCount} fixes=${expectedFixCount} dcutOk=${dcutRoundtripOk} roomOk=${roomRoundtripOk}`
+    )
+
     const fcpRes = await callTool('export', { format: 'fcpxml', output_path: fcpFile })
     const wavRes = await callTool('export', { format: 'audio', loudness: -14, output_path: wavFile })
     const fcpOk = !fcpRes.isError && existsSync(fcpFile) && readFileSync(fcpFile, 'utf8').includes('<fcpxml version="1.10">')
@@ -1665,7 +1710,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         headers: {
           'Content-Type': 'application/json',
           'Mcp-Session-Id': sessionId,
-          'X-Editroom-From': 'claude-app'
+          'X-DirectCut-From': 'claude-app'
         },
         body: JSON.stringify({
           jsonrpc: '2.0',
@@ -1675,34 +1720,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         })
       })
       const dcJson = JSON.parse(dcReq.body || '{}')
-      const blocked32001 = dcReq.status === 200 && dcJson?.error?.code === -32001
+      const blockedDirectCut = dcReq.status === 200 && dcJson?.error?.code === -32001
 
-      // Verify internal ?draft=<token> channel still bypasses soft disconnect
-      const openDraftRes = await callTool('draft_session', { action: 'open' })
-      const softDraftTok = openDraftRes.parsed?.token || ''
-      let draftBypassOk = false
-      if (softDraftTok) {
-        const draftReq = await rawHttpRequest(`${endpoint}?draft=${encodeURIComponent(softDraftTok)}`, {
-          headers: {
-            'Content-Type': 'application/json',
-            'Mcp-Session-Id': sessionId,
-            'X-Editroom-From': 'claude-app'
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: nextId++,
-            method: 'tools/call',
-            params: { name: 'get_workspace_state', arguments: {} }
-          })
-        })
-        const draftJson = JSON.parse(draftReq.body || '{}')
-        draftBypassOk = draftReq.status === 200 && !draftJson?.error
-        await callTool('draft_session', { action: 'discard', token: softDraftTok })
-      }
-
-      // Restore connected state and confirm claude-app header succeeds again
-      writeFileSync(prefsPath, JSON.stringify({ claudeAppOff: false }), 'utf8')
-      const reReq = await rawHttpRequest(endpoint, {
+      const legacyDcReq = await rawHttpRequest(endpoint, {
         headers: {
           'Content-Type': 'application/json',
           'Mcp-Session-Id': sessionId,
@@ -1715,10 +1735,82 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           params: { name: 'get_workspace_state', arguments: {} }
         })
       })
+      const legacyDcJson = JSON.parse(legacyDcReq.body || '{}')
+      const blockedLegacy = legacyDcReq.status === 200 && legacyDcJson?.error?.code === -32001
+      const blocked32001 = blockedDirectCut && blockedLegacy
+
+      // Verify internal ?draft=<token> channel still bypasses soft disconnect for both headers
+      const openDraftRes = await callTool('draft_session', { action: 'open' })
+      const softDraftTok = openDraftRes.parsed?.token || ''
+      let draftBypassOk = false
+      if (softDraftTok) {
+        const draftReq = await rawHttpRequest(`${endpoint}?draft=${encodeURIComponent(softDraftTok)}`, {
+          headers: {
+            'Content-Type': 'application/json',
+            'Mcp-Session-Id': sessionId,
+            'X-DirectCut-From': 'claude-app'
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: nextId++,
+            method: 'tools/call',
+            params: { name: 'get_workspace_state', arguments: {} }
+          })
+        })
+        const draftJson = JSON.parse(draftReq.body || '{}')
+        const legacyDraftReq = await rawHttpRequest(`${endpoint}?draft=${encodeURIComponent(softDraftTok)}`, {
+          headers: {
+            'Content-Type': 'application/json',
+            'Mcp-Session-Id': sessionId,
+            'X-Editroom-From': 'claude-app'
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: nextId++,
+            method: 'tools/call',
+            params: { name: 'get_workspace_state', arguments: {} }
+          })
+        })
+        const legacyDraftJson = JSON.parse(legacyDraftReq.body || '{}')
+        draftBypassOk =
+          draftReq.status === 200 && !draftJson?.error && legacyDraftReq.status === 200 && !legacyDraftJson?.error
+        await callTool('draft_session', { action: 'discard', token: softDraftTok })
+      }
+
+      // Restore connected state and confirm both X-DirectCut-From and legacy X-Editroom-From succeed again
+      writeFileSync(prefsPath, JSON.stringify({ claudeAppOff: false }), 'utf8')
+      const reReq = await rawHttpRequest(endpoint, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Mcp-Session-Id': sessionId,
+          'X-DirectCut-From': 'claude-app'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: nextId++,
+          method: 'tools/call',
+          params: { name: 'get_workspace_state', arguments: {} }
+        })
+      })
       const reJson = JSON.parse(reReq.body || '{}')
-      const reconnectedOk = reReq.status === 200 && !reJson?.error
+      const legacyReReq = await rawHttpRequest(endpoint, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Mcp-Session-Id': sessionId,
+          'X-Editroom-From': 'claude-app'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: nextId++,
+          method: 'tools/call',
+          params: { name: 'get_workspace_state', arguments: {} }
+        })
+      })
+      const legacyReJson = JSON.parse(legacyReReq.body || '{}')
+      const reconnectedOk =
+        reReq.status === 200 && !reJson?.error && legacyReReq.status === 200 && !legacyReJson?.error
       claudeSoftDcOk = blocked32001 && draftBypassOk && reconnectedOk
-      claudeSoftDcDetail = `blocked32001=${blocked32001} draftBypass=${draftBypassOk} reconnected=${reconnectedOk}`
+      claudeSoftDcDetail = `blocked32001=${blockedDirectCut}/${blockedLegacy} draftBypass=${draftBypassOk} reconnected=${reconnectedOk}`
     }
 
     assertCheck(
@@ -2084,7 +2176,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     )
 
     // 11x. v1.5.0 Magic deep planning (effort, DAG waves, except selector, reorder, keepOnly/takeOut, beat-sync & procedural SFX via real addon + MCP execution)
-    const addonPath = resolve(REPO_ROOT, 'native', 'build-addon', 'Release', 'openeditroom_core.node')
+    const addonPath = resolve(REPO_ROOT, 'native', 'build-addon', 'Release', 'directcut_core.node')
     let addon = null
     if (existsSync(addonPath)) {
       try {
@@ -2658,8 +2750,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     // 11zc. v1.6.0 CLI --make-test-clip --hdr hlg (10-bit HLG ffprobe verify) + isolated Electron --open --seek 1.2 --scrub-test
     const cliExe =
       process.platform === 'win32'
-        ? resolve(REPO_ROOT, 'native', 'build', 'cli', 'Release', 'openeditroom-cli.exe')
-        : resolve(REPO_ROOT, 'native', 'build', 'cli', 'openeditroom-cli')
+        ? resolve(REPO_ROOT, 'native', 'build', 'cli', 'Release', 'directcut-cli.exe')
+        : resolve(REPO_ROOT, 'native', 'build', 'cli', 'directcut-cli')
     const hlgClipPath = join(outDir, 'v160_make_test_clip_hlg.mp4')
     let makeClipOk = false
     let makeClipDetail = 'cli-missing'
@@ -2710,7 +2802,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     let scrubStartupOk = false
     let scrubDetail = 'skipped-no-room'
     if (existsSync(choreoRoomPath)) {
-      const scrubUserDataDir = join(tmpdir(), `openeditroom_scrub_ud_${Date.now()}`)
+      const scrubUserDataDir = join(tmpdir(), `directcut_scrub_ud_${Date.now()}`)
       mkdirSync(scrubUserDataDir, { recursive: true })
       const electronDirect =
         process.platform === 'win32'
@@ -2732,7 +2824,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
             shell: !useDirect && process.platform === 'win32',
             env: {
               ...process.env,
-              ...(testCtx.isolatedCacheDir ? { OPENEDITROOM_CACHE_DIR: testCtx.isolatedCacheDir } : {})
+              ...(testCtx.isolatedCacheDir ? { DIRECTCUT_CACHE_DIR: testCtx.isolatedCacheDir } : {})
             },
             stdio: ['ignore', 'pipe', 'pipe']
           }
@@ -3431,16 +3523,18 @@ async function main() {
 
   try {
     if (!endpoint) {
-      isolatedCacheDir = join(tmpdir(), `openeditroom_mcp_cache_${Date.now()}`)
+      isolatedCacheDir = join(tmpdir(), `directcut_mcp_cache_${Date.now()}`)
       mkdirSync(isolatedCacheDir, { recursive: true })
-      process.env.OPENEDITROOM_CACHE_DIR = isolatedCacheDir
+      delete process.env.OPENEDITROOM_CACHE_DIR
+      delete process.env.OPENEDITROOM_MODEL_BASE_URL
+      process.env.DIRECTCUT_CACHE_DIR = isolatedCacheDir
       modelServer = await startLocalModelTestServer()
-      process.env.OPENEDITROOM_MODEL_BASE_URL = modelServer.baseUrl
+      process.env.DIRECTCUT_MODEL_BASE_URL = modelServer.baseUrl
       console.log(`[MCP-SelfTest] Local model test server at ${modelServer.baseUrl}`)
-      console.log('[MCP-SelfTest] Launching isolated OpenEditroom desktop instance...')
+      console.log('[MCP-SelfTest] Launching isolated DirectCut desktop instance...')
       spawned = await launchIsolatedDesktop({
-        OPENEDITROOM_CACHE_DIR: isolatedCacheDir,
-        OPENEDITROOM_MODEL_BASE_URL: modelServer.baseUrl
+        DIRECTCUT_CACHE_DIR: isolatedCacheDir,
+        DIRECTCUT_MODEL_BASE_URL: modelServer.baseUrl
       })
       endpoint = spawned.endpoint
     }

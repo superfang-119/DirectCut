@@ -1,5 +1,5 @@
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +34,7 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -482,19 +482,19 @@ std::optional<Transcript> parse_sidecar_subtitles(const fs::path& sub_path) {
 // ============================================================================
 
 std::string ai_cache_root() {
-    if (const char* env_dir = std::getenv("OPENEDITROOM_CACHE_DIR")) {
-        if (*env_dir) return env_dir;
+    if (const std::string env_dir = get_env_directcut("CACHE_DIR"); !env_dir.empty()) {
+        return env_dir;
     }
 #ifdef _WIN32
     if (const char* local = std::getenv("LOCALAPPDATA")) {
-        return (fs::path(local) / "OpenEditroom").generic_string();
+        return (fs::path(local) / "DirectCut").generic_string();
     }
 #else
     if (const char* home = std::getenv("HOME")) {
-        return (fs::path(home) / ".cache" / "OpenEditroom").generic_string();
+        return (fs::path(home) / ".cache" / "DirectCut").generic_string();
     }
 #endif
-    return (fs::temp_directory_path() / "OpenEditroomCache").generic_string();
+    return (fs::temp_directory_path() / "DirectCutCache").generic_string();
 }
 
 std::string fnv1a_cache_key(const std::string& file_path) {
@@ -771,7 +771,7 @@ std::string find_whisper_binary(const std::string& explicit_bin) {
     if (explicit_bin == "__disabled__") return {};
     std::error_code ec;
     if (!explicit_bin.empty() && fs::exists(utf8_to_path(explicit_bin), ec)) return explicit_bin;
-    if (const char* env_bin = std::getenv("OPENEDITROOM_WHISPER_BIN"); env_bin && *env_bin) {
+    if (const std::string env_bin = get_env_directcut("WHISPER_BIN"); !env_bin.empty()) {
         if (fs::exists(utf8_to_path(env_bin), ec)) return env_bin;
     }
     const fs::path cache_bin_dir = utf8_to_path(ai_cache_root()) / "bin";
@@ -804,7 +804,7 @@ std::string find_whisper_model(const std::string& explicit_model, std::string* o
         }
     }
     // 2. Fallback to environment variable.
-    if (const char* env_m = std::getenv("OPENEDITROOM_WHISPER_MODEL"); env_m && *env_m) {
+    if (const std::string env_m = get_env_directcut("WHISPER_MODEL"); !env_m.empty()) {
         if (fs::exists(utf8_to_path(env_m), ec)) {
             if (out_model_id) *out_model_id = env_m;
             return env_m;
@@ -1000,7 +1000,7 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
     if (!bin.empty() && !model.empty()) {
         auto permit = BlockingWork::shared().acquire();
         PlaybackGate::shared().wait_until_idle();
-        const fs::path work_dir = fs::temp_directory_path(ec) / ("openeditroom_asr_" + fnv1a_cache_key(file_path));
+        const fs::path work_dir = fs::temp_directory_path(ec) / ("directcut_asr_" + fnv1a_cache_key(file_path));
         fs::create_directories(work_dir, ec);
         const fs::path wav_path = work_dir / "audio_16k.wav";
         const fs::path out_prefix = work_dir / "whisper_out";
@@ -1175,7 +1175,7 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
         res.backend = "vad_segments";
         res.note = t.empty()
             ? "No active speech detected above -34 dBFS."
-            : "Generated " + std::to_string(t.words.size()) + " speech-activity caption slots (configure OPENEDITROOM_WHISPER_BIN + OPENEDITROOM_WHISPER_MODEL for full word-level ASR).";
+            : "Generated " + std::to_string(t.words.size()) + " speech-activity caption slots (configure DIRECTCUT_WHISPER_BIN + DIRECTCUT_WHISPER_MODEL for full word-level ASR).";
         res.transcript = std::move(t);
         return res;
     }
@@ -1183,7 +1183,7 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
     res.ok = false;
     res.status = "unavailable";
     res.backend = "none";
-    res.note = "No cached transcript, sidecar .srt/.vtt, or whisper.cpp binary+model found. Configure OPENEDITROOM_WHISPER_BIN & OPENEDITROOM_WHISPER_MODEL or enable vad_fallback.";
+    res.note = "No cached transcript, sidecar .srt/.vtt, or whisper.cpp binary+model found. Configure DIRECTCUT_WHISPER_BIN & DIRECTCUT_WHISPER_MODEL or enable vad_fallback.";
     return res;
 }
 
@@ -1650,4 +1650,4 @@ void save_media_note(const std::string& file_path, const std::string& notes, con
     ofs << root.dump(2);
 }
 
-} // namespace openeditroom
+} // namespace directcut

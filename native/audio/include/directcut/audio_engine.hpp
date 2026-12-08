@@ -10,10 +10,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "openeditroom/audio_mastering.hpp"
-#include "openeditroom/types.hpp"
+#include "directcut/audio_mastering.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 struct TrackMeterLevel {
     float peak_l = 0.0f;
@@ -55,7 +55,7 @@ struct RealtimeMeterBlock {
 /// Pure deterministic 48kHz stereo float32 multi-track audio mixer shared by:
 /// 1) miniaudio WASAPI realtime playback callback (lock-free RCU snapshot, zero blocking DSP),
 /// 2) MediaExporter offline MP4/WAV export (deterministic exact DSP),
-/// 3) openeditroom-cli --selftest DSP verification.
+/// 3) directcut-cli --selftest DSP verification.
 class AudioMixerCore {
 public:
     static constexpr uint32_t kSampleRate = 48000;
@@ -290,4 +290,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace openeditroom
+} // namespace directcut

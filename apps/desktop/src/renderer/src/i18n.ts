@@ -1,3 +1,5 @@
+import { readBrandStorage } from '../../shared/brand'
+
 export type AppLanguage = 'en' | 'zh-CN' | 'ja' | 'fr' | 'de' | 'ko'
 
 export interface LanguageOption {
@@ -16,7 +18,7 @@ export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: 'ko', nativeLabel: '한국어', englishName: 'Korean', shortBadge: '한국어' }
 ]
 
-export const LANGUAGE_STORAGE_KEY = 'openeditroom.language'
+export const LANGUAGE_STORAGE_KEY = 'directcut.language'
 
 export function normalizeLanguage(raw: unknown): AppLanguage | null {
   if (typeof raw !== 'string') return null
@@ -32,12 +34,8 @@ export function normalizeLanguage(raw: unknown): AppLanguage | null {
 }
 
 export function detectInitialLanguage(): AppLanguage {
-  try {
-    const saved = normalizeLanguage(window.localStorage.getItem(LANGUAGE_STORAGE_KEY))
-    if (saved) return saved
-  } catch {
-    // ignore storage errors
-  }
+  const saved = normalizeLanguage(readBrandStorage(LANGUAGE_STORAGE_KEY, 'openeditroom.language'))
+  if (saved) return saved
   const nav = normalizeLanguage(typeof navigator !== 'undefined' ? navigator.language : 'en')
   return nav ?? 'en'
 }

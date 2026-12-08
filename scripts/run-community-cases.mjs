@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * OpenEditroom v1.2.0 — Real-World Editroom Community Cases Runner
+ * DirectCut v1.8.0 — Real-World Community Cases Runner
  *
- * Reproduces 5 real workflows collected from Editroom's X / GitHub / blog community
- * directly against OpenEditroom's live Streamable HTTP MCP endpoints:
+ * Reproduces 5 real workflows collected from the community
+ * directly against DirectCut's live Streamable HTTP MCP endpoints:
  *   Case 1 (@KiwiCoderWu): 5-step anti-blind-cut 9:16 vertical short pipeline
  *   Case 2 (@KobinFlow):   Multi-track cinematic "Time Kintsugi" style edit + 12 beat markers + scopes
  *   Case 3 (@robbietilton / @mikenevermiss): Beat-synced auto montage + Draft sandbox diff/commit + undo
@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..')
 const DESKTOP_DIR = join(REPO_ROOT, 'apps', 'desktop')
-const CLI_EXE = join(REPO_ROOT, 'native', 'build', 'cli', 'Release', 'openeditroom-cli.exe')
+const CLI_EXE = join(REPO_ROOT, 'native', 'build', 'cli', 'Release', 'directcut-cli.exe')
 const BUILTIN_BGM = join(REPO_ROOT, 'samples', 'media', '07_upbeat_124bpm_demo.m4a')
 
 const outArgIdx = process.argv.indexOf('--out')
@@ -153,7 +153,13 @@ function createMcpClient(endpoint) {
 async function launchIsolatedDesktop() {
   const port = await findFreePort()
   const electronBin = join(DESKTOP_DIR, 'node_modules', 'electron', 'dist', 'electron.exe')
-  const env = { ...process.env, OPENEDITROOM_MCP_PORT: String(port) }
+  const env = {
+    ...process.env,
+    DIRECTCUT_MCP_PORT: String(port),
+    DIRECTCUT_ALLOW_MULTI_INSTANCE: '1',
+    DIRECTCUT_NO_QUIT_PROMPT: '1'
+  }
+  delete env.OPENEDITROOM_MCP_PORT
   delete env.ELECTRON_RUN_AS_NODE
 
   const child = spawn(electronBin, ['.'], {
@@ -250,11 +256,13 @@ async function main() {
 
   try {
     console.log(`[Cases] Mode=${summary.assetMode} | Out=${OUT_DIR}`)
-    console.log(`[Cases] Launching isolated OpenEditroom v1.2.0 desktop...`)
+    console.log(`[Cases] Launching isolated DirectCut desktop...`)
     desktop = await launchIsolatedDesktop()
     const mcp = createMcpClient(desktop.endpoint)
-    const serverInfo = await mcp.init('EditroomCommunityCaseReplayer')
-    console.log(`[Cases] Connected Desktop MCP: ${desktop.endpoint} (v${serverInfo?.serverInfo?.version})`)
+    const serverInfo = await mcp.init('DirectCutCommunityCaseReplayer')
+    console.log(
+      `[Cases] Connected Desktop MCP: ${desktop.endpoint} (${serverInfo?.serverInfo?.name || 'DirectCut'} v${serverInfo?.serverInfo?.version})`
+    )
 
     // =========================================================================
     // CASE 1: @KiwiCoderWu — 5-Step Anti-Blind-Cut 9:16 Vertical Promo Pipeline

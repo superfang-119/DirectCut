@@ -5,10 +5,10 @@
 #include <string>
 #include <vector>
 
-#include "openeditroom/color_grade.hpp"
-#include "openeditroom/types.hpp"
+#include "directcut/color_grade.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 struct GpuAdapterSummary {
     bool available = false;
@@ -139,4 +139,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace openeditroom
+} // namespace directcut

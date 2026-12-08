@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
- * OpenEditroom Cross-Platform Brand Icon Generator (Zero External Dependencies)
+ * DirectCut Cross-Platform Brand Icon Generator (Zero External Dependencies)
  *
- * Procedurally renders a 1024x1024 anti-aliased OpenEditroom darkroom timeline emblem
- * and writes production-ready icons for all three desktop targets:
+ * Procedurally renders a 1024x1024 anti-aliased DirectCut brand mark:
+ * an obsidian darkroom tile framing a brushed-silver geometric "D" monogram
+ * precision-sliced by DirectCut's signature signal-orange blade inside a
+ * director's viewfinder, and writes production-ready icons for all 3 targets:
  *   - apps/desktop/build/icon.png  (1024x1024 RGBA PNG)
  *   - apps/desktop/build/icon.ico  (16/32/48/64/128/256 multi-size PNG-in-ICO)
  *   - apps/desktop/build/icon.icns (16/32/64/128/256/512/1024 Apple ICNS)
@@ -97,6 +99,36 @@ function sdRoundedBox(px, py, cx, cy, hw, hh, r) {
   return Math.hypot(outX, outY) + Math.min(Math.max(qx, qy), 0) - r
 }
 
+/**
+ * Exact C1-continuous signed distance to a geometric "D" solid:
+ * crisp vertical flat spine at `leftX` (with rounded top-left & bottom-left corners `leftR`)
+ * seamlessly tangent to a semicircle centered at `(arcCx, cy)` of radius `R`.
+ */
+function sdSolidD(px, py, leftX, arcCx, cy, R, leftR) {
+  const dxR = Math.max(px - arcCx, 0)
+  const dRightCap = Math.hypot(dxR, py - cy) - R
+  const qx = leftX + leftR - px
+  const qy = Math.abs(py - cy) - (R - leftR)
+  const dLeftWall = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - leftR
+  return Math.max(dRightCap, dLeftWall)
+}
+
+function sdRingD(px, py, leftX, arcCx, cy, outerR, strokeW, outerLeftR, innerLeftR) {
+  const dOuter = sdSolidD(px, py, leftX, arcCx, cy, outerR, outerLeftR)
+  const dInner = sdSolidD(px, py, leftX + strokeW, arcCx, cy, outerR - strokeW, innerLeftR)
+  return Math.max(dOuter, -dInner)
+}
+
+function sdSegment(px, py, ax, ay, bx, by) {
+  const pax = px - ax
+  const pay = py - ay
+  const bax = bx - ax
+  const bay = by - ay
+  const denom = bax * bax + bay * bay
+  const h = denom > 1e-12 ? clamp01((pax * bax + pay * bay) / denom) : 0
+  return Math.hypot(pax - bax * h, pay - bay * h)
+}
+
 function blendOver(dst, r, g, b, a) {
   const sa = clamp01(a)
   if (sa <= 0) return
@@ -114,95 +146,142 @@ function sampleBrandIcon(u, v) {
   const col = [0, 0, 0, 0]
   const px = 1 / 1024
 
-  // Outer squircle / rounded icon tile (standard macOS/Windows visual weight ~84%)
-  const dOuter = sdRoundedBox(u, v, 0.5, 0.5, 0.43, 0.43, 0.19)
+  // 1. Outer squircle tile (standard macOS / Windows 11 visual footprint ~86%)
+  const dOuter = sdRoundedBox(u, v, 0.5, 0.5, 0.432, 0.432, 0.195)
   const outerMask = 1 - smoothstep(-1.5 * px, 1.5 * px, dOuter)
   if (outerMask <= 0) return col
 
-  // Darkroom obsidian gradient background with warm radial studio glow
-  const gradT = clamp01((v - 0.08) / 0.84)
-  const glowDist = Math.hypot((u - 0.54) * 1.15, (v - 0.36) * 1.15)
-  const glow = Math.max(0, 1 - glowDist / 0.62) ** 2.2
-  const bgR = 14 + (1 - gradT) * 14 + glow * 42
-  const bgG = 14 + (1 - gradT) * 12 + glow * 14
-  const bgB = 16 + (1 - gradT) * 14 + glow * 10
+  // Deep obsidian darkroom gradient with directional studio sheen & warm orange edge glow
+  const diagT = clamp01(u * 0.35 + v * 0.65)
+  const topSheen = Math.max(0, 1 - Math.hypot((u - 0.34) * 1.1, (v - 0.22) * 1.35) / 0.72) ** 2.4
+  const orangeGlow = Math.max(0, 1 - Math.hypot((u - 0.64) * 1.15, (v - 0.58) * 1.15) / 0.58) ** 2.2
+  const bgR = 11 + (1 - diagT) * 13 + topSheen * 18 + orangeGlow * 48
+  const bgG = 12 + (1 - diagT) * 13 + topSheen * 20 + orangeGlow * 14
+  const bgB = 15 + (1 - diagT) * 16 + topSheen * 26 + orangeGlow * 7
   blendOver(col, bgR, bgG, bgB, outerMask)
 
-  // Subtle rim bezel stroke
-  const dRim = Math.abs(dOuter + 0.008) - 0.004
-  const rimAlpha = (1 - smoothstep(-1.2 * px, 1.2 * px, dRim)) * outerMask * (0.24 + (1 - gradT) * 0.22)
-  blendOver(col, 245, 245, 242, rimAlpha)
+  // Precision machined top-lit bezel stroke
+  const dRim = Math.abs(dOuter + 0.008) - 0.0038
+  const rimLight = 0.14 + (1 - v) * 0.28 + orangeGlow * 0.16
+  const rimAlpha = (1 - smoothstep(-1.2 * px, 1.2 * px, dRim)) * outerMask * rimLight
+  blendOver(col, 244, 246, 250, rimAlpha)
 
-  // Inner darkroom viewer frame (top half)
-  const dViewer = sdRoundedBox(u, v, 0.5, 0.34, 0.285, 0.14, 0.036)
-  const viewerMask = (1 - smoothstep(-1.5 * px, 1.5 * px, dViewer)) * outerMask
-  if (viewerMask > 0) {
-    const vGrad = clamp01((u - 0.215) / 0.57)
-    const vr = 26 + vGrad * 20
-    const vg = 34 + vGrad * 14
-    const vb = 50 + (1 - vGrad) * 18
-    blendOver(col, vr, vg, vb, viewerMask * 0.92)
-    // Subtle lens ring inside viewer
-    const ringD = Math.abs(Math.hypot(u - 0.5, v - 0.34) - 0.072) - 0.009
-    const ringA = (1 - smoothstep(-1.5 * px, 1.5 * px, ringD)) * viewerMask * 0.85
-    blendOver(col, 242, 242, 240, ringA)
-    // Play triangle inside lens ring
-    const tx = u - 0.486
-    const ty = v - 0.34
-    if (tx >= -0.002 && tx <= 0.044) {
-      const halfSpan = Math.max(0, (0.044 - tx) * 0.62)
-      const triD = Math.abs(ty) - halfSpan
-      const triA = (1 - smoothstep(-1.4 * px, 1.4 * px, triD)) * viewerMask * 0.95
-      blendOver(col, 255, 74, 28, triA)
-    }
-  }
-  const dViewerBorder = Math.abs(dViewer) - 0.0035
-  blendOver(col, 255, 255, 255, (1 - smoothstep(-1.2 * px, 1.2 * px, dViewerBorder)) * outerMask * 0.18)
-
-  // Timeline tracks (bottom half: V1 video clip + V1 second clip + A1 audio clip)
-  const clips = [
-    // Left video clip (steel blue)
-    { cx: 0.355, cy: 0.59, hw: 0.14, hh: 0.044, r: 0.018, rgb: [54, 108, 166] },
-    // Right video clip (warm amber-slate)
-    { cx: 0.655, cy: 0.59, hw: 0.13, hh: 0.044, r: 0.018, rgb: [182, 102, 54] },
-    // Audio clip (emerald)
-    { cx: 0.50, cy: 0.715, hw: 0.285, hh: 0.04, r: 0.018, rgb: [44, 134, 96] }
+  // 2. Subtle director's viewfinder corner brackets (framing the monogram)
+  const vfMin = 0.188
+  const vfMax = 0.812
+  const vfArm = 0.064
+  const vfThick = 0.0075
+  const brackets = [
+    [vfMin, vfMin, vfMin + vfArm, vfMin],
+    [vfMin, vfMin, vfMin, vfMin + vfArm],
+    [vfMax, vfMin, vfMax - vfArm, vfMin],
+    [vfMax, vfMin, vfMax, vfMin + vfArm],
+    [vfMin, vfMax, vfMin + vfArm, vfMax],
+    [vfMin, vfMax, vfMin, vfMax - vfArm],
+    [vfMax, vfMax, vfMax - vfArm, vfMax],
+    [vfMax, vfMax, vfMax, vfMax - vfArm]
   ]
-  for (const c of clips) {
-    const d = sdRoundedBox(u, v, c.cx, c.cy, c.hw, c.hh, c.r)
-    const m = (1 - smoothstep(-1.4 * px, 1.4 * px, d)) * outerMask
-    if (m > 0) {
-      const sheen = 1 + (0.044 - (v - c.cy)) * 2.2
-      blendOver(col, Math.min(255, c.rgb[0] * sheen), Math.min(255, c.rgb[1] * sheen), Math.min(255, c.rgb[2] * sheen), m)
-      const b = Math.abs(d) - 0.0028
-      blendOver(col, 255, 255, 255, (1 - smoothstep(-1.2 * px, 1.2 * px, b)) * m * 0.28)
-    }
+  let dBrackets = 10
+  for (const [ax, ay, bx, by] of brackets) {
+    const d = sdSegment(u, v, ax, ay, bx, by) - vfThick
+    if (d < dBrackets) dBrackets = d
+  }
+  const bracketMask = (1 - smoothstep(-1.4 * px, 1.4 * px, dBrackets)) * outerMask
+  if (bracketMask > 0) {
+    blendOver(col, 224, 232, 244, bracketMask * 0.24)
   }
 
-  // Stylized waveform bars inside the emerald audio clip
-  if (u > 0.24 && u < 0.76 && v > 0.68 && v < 0.75) {
-    const waveIdx = Math.floor((u - 0.24) / 0.016)
-    const barCenter = 0.24 + (waveIdx + 0.5) * 0.016
-    if (Math.abs(u - barCenter) < 0.0045) {
-      const amp = 0.008 + Math.abs(Math.sin(waveIdx * 1.37) * Math.cos(waveIdx * 0.53)) * 0.022
-      const wd = Math.abs(v - 0.715) - amp
-      const wa = (1 - smoothstep(-1.2 * px, 1.2 * px, wd)) * outerMask * 0.72
-      blendOver(col, 226, 255, 240, wa)
-    }
+  // 3. Precision diagonal cut plane (DirectCut signature slash from lower-left to upper-right)
+  // Angle = -40 deg => tangent T = (0.766, -0.643), outward-down-right normal N = (0.643, 0.766)
+  const cutCx = 0.562
+  const cutCy = 0.532
+  const tx = 0.76604444
+  const ty = -0.64278761
+  const nx = 0.64278761
+  const ny = 0.76604444
+  const alongCut = (u - cutCx) * tx + (v - cutCy) * ty
+  const acrossCut = (u - cutCx) * nx + (v - cutCy) * ny
+
+  // Geometric "D" parameters (visually centered inside the viewfinder)
+  const dLeftX = 0.286
+  const dArcCx = 0.492
+  const dCy = 0.5
+  const dOuterR = 0.236
+  const dStroke = 0.086
+  const cutGapHalf = 0.028
+
+  // Upper-left half of the "D" (solid upright spine + upper arch)
+  const dUpperHalf = Math.max(
+    sdRingD(u, v, dLeftX, dArcCx, dCy, dOuterR, dStroke, 0.036, 0.014),
+    acrossCut + cutGapHalf
+  )
+
+  // Lower-right sliced fragment of the "D" (crisp 0.013 offset along the cut normal for dynamic cut tension)
+  const shiftX = nx * 0.013 + tx * 0.004
+  const shiftY = ny * 0.013 + ty * 0.004
+  const dLowerHalf = Math.max(
+    sdRingD(u - shiftX, v - shiftY, dLeftX, dArcCx, dCy, dOuterR, dStroke, 0.036, 0.014),
+    -(acrossCut - cutGapHalf)
+  )
+
+  const dMonogram = Math.min(dUpperHalf, dLowerHalf)
+
+  // Soft ambient drop shadow beneath the sculpted "D"
+  const dUpperShadow = Math.max(
+    sdRingD(u - 0.008, v - 0.014, dLeftX, dArcCx, dCy, dOuterR, dStroke, 0.036, 0.014),
+    ((u - 0.008 - cutCx) * nx + (v - 0.014 - cutCy) * ny) + cutGapHalf
+  )
+  const dLowerShadow = Math.max(
+    sdRingD(u - shiftX - 0.008, v - shiftY - 0.014, dLeftX, dArcCx, dCy, dOuterR, dStroke, 0.036, 0.014),
+    -(((u - 0.008 - cutCx) * nx + (v - 0.014 - cutCy) * ny) - cutGapHalf)
+  )
+  const dMonoShadow = Math.min(dUpperShadow, dLowerShadow)
+  const shadowMask = (1 - smoothstep(-0.008, 0.032, dMonoShadow)) * outerMask
+  blendOver(col, 0, 0, 0, shadowMask * 0.48)
+
+  // Render sculpted brushed-silver geometric "D"
+  const monoMask = (1 - smoothstep(-1.5 * px, 1.5 * px, dMonogram)) * outerMask
+  if (monoMask > 0) {
+    const shade = clamp01((v - 0.24) * 1.45 + (u - 0.26) * 0.45)
+    // Lower-right sliced segment picks up a crisp warm tint from the orange cut blade
+    const isLowerSeg = dLowerHalf < dUpperHalf
+    const warmBounce = isLowerSeg ? 0.16 : Math.max(0, 1 - Math.abs(acrossCut) / 0.12) * 0.09
+    const mr = 250 - shade * 38 + warmBounce * 14
+    const mg = 251 - shade * 42 - warmBounce * 6
+    const mb = 253 - shade * 40 - warmBounce * 18
+    blendOver(col, mr, mg, mb, monoMask)
+
+    // Crisp specular edge highlight along upper-left rim of the monogram
+    const edgeBand = (1 - smoothstep(0, 0.014, -dMonogram)) * monoMask
+    const specDir = clamp01(1 - (u * 0.4 + v * 0.6))
+    blendOver(col, 255, 255, 255, edgeBand * (0.28 + specDir * 0.35))
   }
 
-  // Signature Editroom Signal-Orange Playhead needle + diamond head
-  const phX = 0.51
-  const dHead = Math.abs(u - phX) + Math.abs(v - 0.515) - 0.028
-  const headMask = (1 - smoothstep(-1.4 * px, 1.4 * px, dHead)) * outerMask
-  const dNeedle = sdRoundedBox(u, v, phX, 0.652, 0.009, 0.132, 0.006)
-  const needleMask = (1 - smoothstep(-1.4 * px, 1.4 * px, dNeedle)) * outerMask
-  const phMask = Math.max(headMask, needleMask)
-  if (phMask > 0) {
-    // Soft shadow behind playhead
-    const dShadow = sdRoundedBox(u - 0.006, v - 0.004, phX, 0.652, 0.015, 0.135, 0.008)
-    blendOver(col, 0, 0, 0, (1 - smoothstep(-3 * px, 4 * px, dShadow)) * outerMask * 0.35)
-    blendOver(col, 255, 74, 28, phMask)
+  // 4. Signature DirectCut Signal-Orange Precision Blade slicing cleanly through the gap
+  const bladeHalfLen = 0.295
+  const bladeHalfW = 0.019
+  // Taper the two tips cleanly along the cut line for a surgical-blade silhouette
+  const dBlade = sdRoundedBox(alongCut, acrossCut, 0.012, 0, bladeHalfLen, bladeHalfW, 0.014)
+  const bladeShadowD = sdRoundedBox(alongCut - 0.006, acrossCut - 0.012, 0.012, 0, bladeHalfLen + 0.004, bladeHalfW + 0.004, 0.016)
+  blendOver(col, 0, 0, 0, (1 - smoothstep(-0.005, 0.024, bladeShadowD)) * outerMask * 0.42)
+
+  // Warm optical bloom tightly hugging the blade
+  const bloomA = (1 - smoothstep(0, 0.068, Math.max(0, dBlade))) * outerMask * 0.24
+  blendOver(col, 255, 84, 32, bloomA)
+
+  const bladeMask = (1 - smoothstep(-1.4 * px, 1.4 * px, dBlade)) * outerMask
+  if (bladeMask > 0) {
+    const bt = clamp01((alongCut + bladeHalfLen) / (2 * bladeHalfLen))
+    // Energetic cinema signal-orange gradient (#FF3B1F -> #FF6E2E)
+    const br = 255
+    const bg = 62 + bt * 58
+    const bb = 26 + bt * 24
+    blendOver(col, br, bg, bb, bladeMask)
+
+    // Razor core highlight line running down the upper side of the blade
+    const coreD = sdRoundedBox(alongCut, acrossCut + 0.0055, 0.012, 0, bladeHalfLen - 0.028, 0.0042, 0.004)
+    const coreA = (1 - smoothstep(-1.2 * px, 1.2 * px, coreD)) * bladeMask * 0.42
+    blendOver(col, 255, 232, 205, coreA)
   }
 
   return col

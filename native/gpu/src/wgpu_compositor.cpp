@@ -1,7 +1,7 @@
-#include "openeditroom/color_grade.hpp"
-#include "openeditroom/gpu_compositor.hpp"
-#include "openeditroom/room_io.hpp"
-#include "openeditroom/shared_frame_ring.hpp"
+#include "directcut/color_grade.hpp"
+#include "directcut/gpu_compositor.hpp"
+#include "directcut/room_io.hpp"
+#include "directcut/shared_frame_ring.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +18,7 @@
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -857,7 +857,7 @@ GpuAdapterSummary WgpuCompositor::initialize(const std::string& shader_dir) {
 
     struct DeviceResult { WGPUDevice device = nullptr; std::string error; } dev_res;
     WGPUDeviceDescriptor dev_desc = WGPU_DEVICE_DESCRIPTOR_INIT;
-    dev_desc.label = to_wgpu_str("OpenEditroom GPU Device");
+    dev_desc.label = to_wgpu_str("DirectCut GPU Device");
     WGPURequestDeviceCallbackInfo dev_cb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dev_cb.mode = WGPUCallbackMode_AllowSpontaneous;
     dev_cb.userdata1 = &dev_res;
@@ -2015,4 +2015,4 @@ std::vector<uint8_t> WgpuCompositor::upscale_fsr1(
     return out;
 }
 
-} // namespace openeditroom
+} // namespace directcut

@@ -23,6 +23,7 @@ import {
   type SwarmEvent
 } from './mcpServer'
 import { createDesktopMcpBridge, type DesktopMcpRendererResponse } from './mcpDesktopBridge'
+import { BRAND_NAME, getBrandEnv, isBrandEnvTrue, isSupportedProjectFilePath } from '../shared/brand'
 import type { PreviewBackendLabel } from '../shared/mcpBridgeHelpers'
 import {
   abortMagic,
@@ -77,8 +78,7 @@ export interface StartupActionPayload {
 
 function isRoomFilePath(p: string): boolean {
   if (!p || typeof p !== 'string') return false
-  const ext = extname(p).toLowerCase()
-  return ext === '.room' || ext === '.cutplay'
+  return isSupportedProjectFilePath(p)
 }
 
 function parseStartupCliArgs(argv: string[]): StartupActionPayload {
@@ -266,7 +266,7 @@ if (startupCli.scrubTest) pendingScrubTest = true
 
 const allowMultiInstance =
   startupCli.scrubTest ||
-  process.env.OPENEDITROOM_ALLOW_MULTI_INSTANCE === '1' ||
+  isBrandEnvTrue('ALLOW_MULTI_INSTANCE') ||
   (!app.isPackaged && startupCli.roomFiles.length === 0 && startupCli.mediaFiles.length === 0)
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
 if (!gotSingleInstanceLock && !allowMultiInstance) {
@@ -390,18 +390,18 @@ function sendMenuAction(action: string, payload?: unknown): void {
 function showAboutDialog(): void {
   const prefs = loadAppPrefs()
   const isZh = (prefs.language || '').toLowerCase().startsWith('zh')
-  const ver = getEngineStatus().version || '1.4.0'
+  const ver = getEngineStatus().version || '1.8.0'
   const opts = {
     type: 'info' as const,
-    title: isZh ? '关于 OpenEditroom' : 'About OpenEditroom',
-    message: `OpenEditroom v${ver}`,
+    title: isZh ? `关于 ${BRAND_NAME}` : `About ${BRAND_NAME}`,
+    message: `${BRAND_NAME} v${ver}`,
     detail: isZh
-      ? '开源跨平台专业视频剪辑工作台（MIT 许可证）\n' +
-        '原生引擎：C++20 + wgpu-native WGSL 16-bit 线性 HDR 管线 + WASAPI/CoreAudio + 65 MCP 工具。\n\n' +
+      ? '开源跨平台专业视频剪辑工作台（MIT 许可证，100% 双向兼容 .room 与 .dcut 工程）\n' +
+        '原生引擎：C++20 + wgpu-native WGSL 16-bit 线性 HDR 管线 + WASAPI/CoreAudio + 72 MCP 工具。\n\n' +
         '开源致谢（LGPL 2.1+ 合规声明）：\n' +
         '本软件动态链接 FFmpeg 9.1（LGPL 2.1+，未启用 GPL/nonfree 组件）与 wgpu-native（MIT/Apache-2.0）。'
-      : 'Open-source cross-platform video editor (MIT License)\n' +
-        'Native engine: C++20 + wgpu-native WGSL 16-bit linear HDR + WASAPI/CoreAudio + 65 MCP tools.\n\n' +
+      : 'Open-source cross-platform video editor (MIT License, 100% compatible with .room & .dcut projects)\n' +
+        'Native engine: C++20 + wgpu-native WGSL 16-bit linear HDR + WASAPI/CoreAudio + 72 MCP tools.\n\n' +
         'Third-Party Acknowledgements (LGPL 2.1+ Notice):\n' +
         'Dynamically linked against FFmpeg 9.1 (LGPL 2.1+, no GPL/nonfree components) and wgpu-native (MIT/Apache-2.0).',
     buttons: [isZh ? '确定' : 'OK'],
@@ -441,9 +441,9 @@ function buildAndSetApplicationMenu(): void {
     ...(process.platform === 'darwin'
       ? [
           {
-            label: 'OpenEditroom',
+            label: BRAND_NAME,
             submenu: [
-              { label: isZh ? '关于 OpenEditroom' : 'About OpenEditroom', click: () => showAboutDialog() },
+              { label: isZh ? `关于 ${BRAND_NAME}` : `About ${BRAND_NAME}`, click: () => showAboutDialog() },
               { type: 'separator' as const },
               { label: isZh ? '设置…' : 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenuAction('settings') },
               { label: isZh ? '检查更新…' : 'Check for Updates…', click: () => sendMenuAction('checkUpdates') },
@@ -518,7 +518,7 @@ function buildAndSetApplicationMenu(): void {
       submenu: [
         { label: isZh ? '检查更新…' : 'Check for Updates…', click: () => sendMenuAction('checkUpdates') },
         { type: 'separator' },
-        { label: isZh ? '关于 OpenEditroom（含 FFmpeg LGPL 致谢）' : 'About OpenEditroom (FFmpeg LGPL Notice)', click: () => showAboutDialog() }
+        { label: isZh ? `关于 ${BRAND_NAME}（含 FFmpeg LGPL 致谢）` : `About ${BRAND_NAME} (FFmpeg LGPL Notice)`, click: () => showAboutDialog() }
       ]
     }
   ]
@@ -568,16 +568,16 @@ function createWindow(): BrowserWindow {
   })
 
   mainWindow.on('ready-to-show', () => {
-    console.log('[OpenEditroom] ready-to-show')
+    console.log(`[${BRAND_NAME}] ready-to-show`)
     mainWindow.show()
     mainWindow.focus()
   })
 
   mainWindow.webContents.on('did-finish-load', () => {
-    console.log('[OpenEditroom] did-finish-load:', mainWindow.webContents.getURL())
+    console.log(`[${BRAND_NAME}] did-finish-load:`, mainWindow.webContents.getURL())
   })
   mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
-    console.error('[OpenEditroom] did-fail-load:', code, desc, url)
+    console.error(`[${BRAND_NAME}] did-fail-load:`, code, desc, url)
   })
   mainWindow.webContents.on('console-message', (details) => {
     if (details.level === 'error' || details.level === 'warning') {
@@ -597,7 +597,7 @@ function createWindow(): BrowserWindow {
 
   if (process.env['ELECTRON_RENDERER_URL']) {
     const devUrl = process.env['ELECTRON_RENDERER_URL'].replace('://localhost:', '://127.0.0.1:')
-    console.log('[OpenEditroom] loading dev URL:', devUrl)
+    console.log(`[${BRAND_NAME}] loading dev URL:`, devUrl)
     void mainWindow.loadURL(devUrl)
   } else {
     void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
@@ -879,15 +879,15 @@ app.whenReady().then(() => {
   })
 
   const resolveAiCacheRoot = (): string => {
-    const envDir = process.env.OPENEDITROOM_CACHE_DIR
-    if (envDir && envDir.trim()) return envDir.trim()
+    const envDir = getBrandEnv('CACHE_DIR')
+    if (envDir) return envDir
     if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-      return join(process.env.LOCALAPPDATA, 'OpenEditroom')
+      return join(process.env.LOCALAPPDATA, BRAND_NAME)
     }
     if (process.platform !== 'win32' && process.env.HOME) {
-      return join(process.env.HOME, '.cache', 'OpenEditroom')
+      return join(process.env.HOME, '.cache', BRAND_NAME)
     }
-    return join(tmpdir(), 'OpenEditroomCache')
+    return join(tmpdir(), `${BRAND_NAME}Cache`)
   }
 
   // Exact 64-bit FNV-1a UTF-8 hash matching native/ai/src/media_intelligence.cpp::fnv1a_cache_key
@@ -944,6 +944,7 @@ app.whenReady().then(() => {
       searchDirs.push(dirname(projectFilePath))
     }
     searchDirs.push(join(app.getPath('userData'), 'Transcripts'))
+    searchDirs.push(join(tmpdir(), `${BRAND_NAME}Cache`, 'Transcripts'))
     searchDirs.push(join(tmpdir(), 'OpenEditroomCache', 'Transcripts'))
 
     for (const ap of assetPaths) {
@@ -1112,7 +1113,7 @@ app.whenReady().then(() => {
     if (!mainWin || mainWin.isDestroyed()) return false
     const target = Boolean(flag)
     // In automated headless/MCP test sessions keep native OS fullscreen untouched so window geometry stays deterministic
-    if (process.env.OPENEDITROOM_TEST_MODE === '1' || process.env.OPENEDITROOM_NO_QUIT_PROMPT === '1') {
+    if (isBrandEnvTrue('TEST_MODE') || isBrandEnvTrue('NO_QUIT_PROMPT')) {
       return target
     }
     try {
@@ -1237,8 +1238,8 @@ app.whenReady().then(() => {
 
   ipcMain.handle('project:open-dialog', async () => {
     const res = await dialog.showOpenDialog({
-      title: 'Open Editroom Project',
-      filters: [{ name: 'Editroom Project', extensions: ['room', 'cutplay'] }],
+      title: 'Open DirectCut Project',
+      filters: [{ name: 'DirectCut / Editroom Project', extensions: ['room', 'dcut', 'cutplay'] }],
       properties: ['openFile']
     })
     if (res.canceled || res.filePaths.length === 0) return null
@@ -1414,9 +1415,12 @@ app.whenReady().then(() => {
 
   ipcMain.handle('project:save-dialog', async (_ev, roomJson: string, suggestedName: string) => {
     const res = await dialog.showSaveDialog({
-      title: 'Save Editroom Project',
-      defaultPath: suggestedName.endsWith('.room') ? suggestedName : `${suggestedName}.room`,
-      filters: [{ name: 'Editroom Project', extensions: ['room'] }]
+      title: 'Save DirectCut Project',
+      defaultPath: /\.(?:room|dcut)$/i.test(suggestedName) ? suggestedName : `${suggestedName}.room`,
+      filters: [
+        { name: 'DirectCut / Editroom Project (.room)', extensions: ['room'] },
+        { name: 'DirectCut Project (.dcut)', extensions: ['dcut'] }
+      ]
     })
     if (res.canceled || !res.filePath) return null
     const tmpPath = `${res.filePath}.${process.pid}.${Date.now()}.tmp`
@@ -1439,9 +1443,8 @@ app.whenReady().then(() => {
     if (!filePath || typeof filePath !== 'string' || typeof roomJson !== 'string') {
       return { ok: false, error: 'Missing filePath or invalid project content' }
     }
-    const ext = extname(filePath).toLowerCase()
-    if (ext !== '.room' && ext !== '.cutplay') {
-      return { ok: false, error: 'Silent save only allows .room or .cutplay files' }
+    if (!isSupportedProjectFilePath(filePath)) {
+      return { ok: false, error: 'Silent save only allows .room, .dcut or .cutplay files' }
     }
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
     try {
@@ -1761,7 +1764,7 @@ app.whenReady().then(() => {
         method: 'tools/call',
         params: { name: toolName, arguments: args }
       })
-      const res = addon.mcpDispatch(req, 'OpenEditroomUI', '')
+      const res = addon.mcpDispatch(req, 'DirectCutUI', '')
       const parsed = JSON.parse(res.responseJson) as {
         error?: { message?: string }
         result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> }
@@ -2338,7 +2341,7 @@ app.whenReady().then(() => {
     if (
       forceClosingWindow ||
       !dirtyState.hasDirty ||
-      process.env.OPENEDITROOM_NO_QUIT_PROMPT === '1'
+      isBrandEnvTrue('NO_QUIT_PROMPT')
     ) {
       return
     }
@@ -2450,7 +2453,9 @@ app.whenReady().then(() => {
       magicCallbacks.onMagicStage
     )
     mcpServer.setToolDelegate(mcpDesktopBridge.delegate)
-    mcpServer.start()
+    const preferredMcpPortRaw = getBrandEnv('MCP_PORT')
+    const preferredMcpPort = preferredMcpPortRaw ? Number.parseInt(preferredMcpPortRaw, 10) : DesktopMcpServer.DEFAULT_PORT
+    mcpServer.start(Number.isFinite(preferredMcpPort) && preferredMcpPort > 0 ? preferredMcpPort : DesktopMcpServer.DEFAULT_PORT)
     desktopUpdater?.maybeCheckOnStartup()
   })
 

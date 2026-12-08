@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * OpenEditroom cross-platform release orchestrator & preflight validator.
+ * DirectCut cross-platform release orchestrator & preflight validator.
  *
  * Usage:
  *   node scripts/release.mjs --dry-run
@@ -172,7 +172,7 @@ export function buildSha256Sums(entries) {
  * Produces electron-updater compatible `latest.yml`.
  */
 export function buildLatestYml({ version, releaseDate, files }) {
-  const primary = files[0] || { filename: `OpenEditroom-${version}-x64.exe`, sha512Base64: '', size: 0 }
+  const primary = files[0] || { filename: `DirectCut-${version}-x64.exe`, sha512Base64: '', size: 0 }
   const lines = [`version: ${version}`, 'files:']
   for (const f of files) {
     lines.push(`  - url: ${f.filename}`)
@@ -204,7 +204,7 @@ export function buildAppcastXml({
       const dlUrl = item.url || `${baseUrl}/${encodeURIComponent(item.filename)}`
       return [
         '    <item>',
-        `      <title>OpenEditroom ${safeVer} (${escapeXml(osTag)})</title>`,
+        `      <title>DirectCut ${safeVer} (${escapeXml(osTag)})</title>`,
         `      <pubDate>${escapeXml(pubDate)}</pubDate>`,
         `      <sparkle:version>${safeVer}</sparkle:version>`,
         `      <sparkle:shortVersionString>${safeVer}</sparkle:shortVersionString>`,
@@ -219,9 +219,9 @@ export function buildAppcastXml({
     '<?xml version="1.0" encoding="utf-8"?>',
     '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">',
     '  <channel>',
-    '    <title>OpenEditroom Updates</title>',
+    '    <title>DirectCut Updates</title>',
     `    <link>https://github.com/${escapeXml(repoSlug)}/releases</link>`,
-    '    <description>Official OpenEditroom desktop releases</description>',
+    '    <description>Official DirectCut desktop releases</description>',
     '    <language>en</language>',
     itemBlocks,
     '  </channel>',
@@ -294,7 +294,7 @@ function parseCliFlags(argv) {
 function runMain() {
   const flags = parseCliFlags(process.argv.slice(2))
   const modeLabel = flags.dryRun ? 'DRY-RUN' : flags.emitMetadata ? 'EMIT-METADATA' : 'RELEASE'
-  console.log(`[OpenEditroom release.mjs] Mode: ${modeLabel} | Platform: ${flags.platform}`)
+  console.log(`[DirectCut release.mjs] Mode: ${modeLabel} | Platform: ${flags.platform}`)
 
   // 1. Version parity across 3 authoritative sources
   const verCheck = checkVersionConsistency(DEFAULT_ROOT)
@@ -365,17 +365,17 @@ function runMain() {
         ? distArtifacts
         : [
             {
-              filename: `OpenEditroom-${verCheck.version}-win-x64.exe`,
+              filename: `DirectCut-${verCheck.version}-win-x64.exe`,
               os: 'windows',
               ...computeBufferDigests(Buffer.from(`dry-run-win-${verCheck.version}`))
             },
             {
-              filename: `OpenEditroom-${verCheck.version}-mac-arm64.dmg`,
+              filename: `DirectCut-${verCheck.version}-mac-arm64.dmg`,
               os: 'macos',
               ...computeBufferDigests(Buffer.from(`dry-run-mac-${verCheck.version}`))
             },
             {
-              filename: `OpenEditroom-${verCheck.version}-linux-x64.AppImage`,
+              filename: `DirectCut-${verCheck.version}-linux-x64.AppImage`,
               os: 'linux',
               ...computeBufferDigests(Buffer.from(`dry-run-linux-${verCheck.version}`))
             }
@@ -392,7 +392,7 @@ function runMain() {
       `[4/4] Metadata preview (in-memory, zero repo writes): ` +
         `SHA256SUMS=${sampleItems.length} entries (${sums.length}B), latest.yml=${yml.length}B, appcast.xml=${xml.length}B`
     )
-    console.log(`[OpenEditroom release.mjs] DRY-RUN OK (v${verCheck.version})`)
+    console.log(`[DirectCut release.mjs] DRY-RUN OK (v${verCheck.version})`)
     return
   }
 

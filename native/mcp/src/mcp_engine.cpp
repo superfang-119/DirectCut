@@ -2,7 +2,7 @@
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 using namespace mcp_detail;
 
@@ -718,14 +718,15 @@ nlohmann::json McpEngine::execute_tool_locked(
         if (args.contains("path") && args["path"].is_string()) {
             std::string req_p = trim_str(args["path"].get<std::string>());
             if (!req_p.empty()) {
-                if (to_lower(fs::path(utf8_to_path(req_p)).extension().string()) != ".room") {
+                const std::string ext = to_lower(fs::path(utf8_to_path(req_p)).extension().string());
+                if (ext != ".room" && ext != ".dcut") {
                     req_p += ".room";
                 }
                 target_path = req_p;
             }
         }
         if (target_path.empty()) {
-            throw ToolError("Pass `path` (e.g. D:/Projects/demo.room) to save a new project.");
+            throw ToolError("Pass `path` (e.g. D:/Projects/demo.room or demo.dcut) to save a new project.");
         }
         const fs::path tp = utf8_to_path(target_path);
         std::error_code ec;
@@ -1748,7 +1749,7 @@ nlohmann::json McpEngine::execute_tool_locked(
         if (action == "about") {
             return json_content({
                 {"action", "about"},
-                {"app_name", "OpenEditroom"},
+                {"app_name", "DirectCut"},
                 {"version", "1.8.0"},
                 {"license", "MIT"},
                 {"mcp_tools", tool_definitions().size()},
@@ -1795,4 +1796,4 @@ nlohmann::json McpEngine::execute_tool_locked(
     throw ToolError("No tool called " + name + ".");
 }
 
-} // namespace openeditroom
+} // namespace directcut

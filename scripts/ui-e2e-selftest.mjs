@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * OpenEditroom Desktop UI End-to-End Automated Self-Test (`pnpm test:ui`)
+ * DirectCut Desktop UI End-to-End Automated Self-Test (`pnpm test:ui`)
  *
  * Launches a fully isolated Electron desktop instance (`--remote-debugging-port=0`,
- * isolated `--user-data-dir`, isolated `OPENEDITROOM_CACHE_DIR`,
- * `OPENEDITROOM_ALLOW_MULTI_INSTANCE=1`, `OPENEDITROOM_NO_QUIT_PROMPT=1`)
+ * isolated `--user-data-dir`, isolated `DIRECTCUT_CACHE_DIR`,
+ * `DIRECTCUT_ALLOW_MULTI_INSTANCE=1`, `DIRECTCUT_NO_QUIT_PROMPT=1`)
  * so any running user window or external browser is NEVER disturbed.
  *
  * Connects over Chrome DevTools Protocol (CDP) using Node 22 built-in WebSocket
@@ -365,20 +365,24 @@ class CdpClient {
 async function launchIsolatedDesktopForCdp() {
   const { bin, shell } = resolveElectronLaunchSpec()
   const stamp = `${Date.now()}_${process.pid}`
-  const userDataDir = join(tmpdir(), `openeditroom_ui_userdata_${stamp}`)
-  const isolatedCacheDir = join(tmpdir(), `openeditroom_ui_cache_${stamp}`)
+  const userDataDir = join(tmpdir(), `directcut_ui_userdata_${stamp}`)
+  const isolatedCacheDir = join(tmpdir(), `directcut_ui_cache_${stamp}`)
   mkdirSync(userDataDir, { recursive: true })
   mkdirSync(isolatedCacheDir, { recursive: true })
 
   const args = ['.', '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`]
+  const childEnv = { ...process.env }
+  delete childEnv.OPENEDITROOM_CACHE_DIR
+  delete childEnv.OPENEDITROOM_ALLOW_MULTI_INSTANCE
+  delete childEnv.OPENEDITROOM_NO_QUIT_PROMPT
   const child = spawn(bin, args, {
     cwd: DESKTOP_DIR,
     shell,
     env: {
-      ...process.env,
-      OPENEDITROOM_CACHE_DIR: isolatedCacheDir,
-      OPENEDITROOM_ALLOW_MULTI_INSTANCE: '1',
-      OPENEDITROOM_NO_QUIT_PROMPT: '1'
+      ...childEnv,
+      DIRECTCUT_CACHE_DIR: isolatedCacheDir,
+      DIRECTCUT_ALLOW_MULTI_INSTANCE: '1',
+      DIRECTCUT_NO_QUIT_PROMPT: '1'
     },
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -633,11 +637,18 @@ async function runUiSuite(cdp) {
     return rects
   }, 'all 6 core workspace regions mounted', 20000)
 
+  const brandInfo = await evalJson(`({
+    title: document.title || '',
+    hasDirectCut: typeof window.directCut === 'object' && window.directCut !== null,
+    hasLegacyAlias: typeof window.openEditroom === 'object' && window.openEditroom !== null
+  })`)
   const allPositive = coreSelectors.every((id) => coreLayout?.[id]?.w > 0 && coreLayout?.[id]?.h > 0)
+  const brandOk = Boolean(brandInfo?.title?.includes('DirectCut') && brandInfo?.hasDirectCut && brandInfo?.hasLegacyAlias)
   assertCheck(
     'UI.01_boot_and_core_layout',
-    allPositive,
-    coreSelectors.map((id) => `${id}=${coreLayout[id].w}x${coreLayout[id].h}`).join(', ')
+    allPositive && brandOk,
+    `title="${brandInfo?.title || ''}" bridge=${brandInfo?.hasDirectCut}/${brandInfo?.hasLegacyAlias} ` +
+      coreSelectors.map((id) => `${id}=${coreLayout[id].w}x${coreLayout[id].h}`).join(', ')
   )
 
   // =========================================================================
@@ -900,7 +911,7 @@ async function runUiSuite(cdp) {
       return evalJson(`(() => {
         const btn = document.querySelector('[data-testid="magic-effort-${lvl}"]');
         if (!btn || !btn.classList.contains('active')) return null;
-        return { active: true, stored: window.localStorage.getItem('openeditroom.magicEffort.v1') };
+        return { active: true, stored: window.localStorage.getItem('directcut.magicEffort.v1') };
       })()`)
     }, `magic effort ${lvl} active`, 5000)
     if (!state?.active || state.stored !== lvl) effortOk = false
@@ -1001,7 +1012,7 @@ async function main() {
   let cdp = null
 
   try {
-    console.log('[UI-SelfTest] Launching isolated OpenEditroom desktop instance with CDP...')
+    console.log('[UI-SelfTest] Launching isolated DirectCut desktop instance with CDP...')
     spawned = await launchIsolatedDesktopForCdp()
     console.log(`[UI-SelfTest] Connected CDP port ${spawned.cdpPort} -> ${spawned.pageWsUrl}`)
 

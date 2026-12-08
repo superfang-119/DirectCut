@@ -694,7 +694,7 @@ export interface McpDesktopResponse {
   error?: string
 }
 
-export interface OpenEditroomBridge {
+export interface DirectCutBridge {
   getEngineStatus: () => Promise<EngineStatus>
   openImportDialog: () => Promise<string[]>
   getSampleMediaPaths: () => Promise<string[]>
@@ -913,8 +913,12 @@ export interface OpenEditroomBridge {
   loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated') => Promise<LoadCaseResult>
 }
 
+export type OpenEditroomBridge = DirectCutBridge
+
 declare global {
   interface Window {
-    openEditroom: OpenEditroomBridge
+    directCut: DirectCutBridge
+    /** Legacy compatibility alias pointing to `window.directCut`. */
+    openEditroom: DirectCutBridge
   }
 }

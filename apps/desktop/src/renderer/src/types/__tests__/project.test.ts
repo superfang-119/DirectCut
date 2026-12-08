@@ -80,6 +80,19 @@ import {
   normalizePreviewBackendLabel,
   resolveShortcutActionId
 } from '../../../../shared/mcpBridgeHelpers.ts'
+import {
+  BRAND_APP_ID,
+  BRAND_MCP_BUILTIN_NAME,
+  BRAND_NAME,
+  BRAND_REPO_SLUG,
+  BRAND_SLUG,
+  getBrandEnv,
+  isBrandEnvTrue,
+  isSupportedProjectFilePath,
+  readBrandStorage,
+  removeBrandStorage,
+  writeBrandStorage
+} from '../../../../shared/brand.ts'
 
 function approx(actual: number, expected: number, eps = 1e-4, msg?: string): void {
   assert.ok(
@@ -936,34 +949,36 @@ describe('v1.7.0 release.mjs version parity, signing gate & update metadata gene
     assert.equal(serialized.includes('secret'), false)
 
     const winItem = {
-      filename: 'OpenEditroom-1.7.0-win-x64.exe',
+      filename: 'DirectCut-1.8.0-win-x64.exe',
       os: 'windows',
       ...computeBufferDigests(Buffer.from('win-installer-bytes'))
     }
     const macItem = {
-      filename: 'OpenEditroom-1.7.0-mac-arm64.dmg',
+      filename: 'DirectCut-1.8.0-mac-arm64.dmg',
       os: 'macos',
       ...computeBufferDigests(Buffer.from('mac-dmg-bytes'))
     }
     const sums = buildSha256Sums([winItem, macItem])
     const lines = sums.trim().split('\n')
     assert.equal(lines.length, 2)
-    assert.ok(lines[0].endsWith('  OpenEditroom-1.7.0-mac-arm64.dmg'))
-    assert.ok(lines[1].endsWith('  OpenEditroom-1.7.0-win-x64.exe'))
+    assert.ok(lines[0].endsWith('  DirectCut-1.8.0-mac-arm64.dmg'))
+    assert.ok(lines[1].endsWith('  DirectCut-1.8.0-win-x64.exe'))
     assert.match(lines[0], /^[0-9a-f]{64}  /)
 
-    const yml = buildLatestYml({ version: '1.7.0', releaseDate: '2026-12-07T15:00:00Z', files: [winItem] })
-    assert.ok(yml.includes('version: 1.7.0'))
+    const yml = buildLatestYml({ version: '1.8.0', releaseDate: '2026-12-08T15:00:00Z', files: [winItem] })
+    assert.ok(yml.includes('version: 1.8.0'))
     assert.ok(yml.includes(`sha512: ${winItem.sha512Base64}`))
 
     const xml = buildAppcastXml({
-      version: '1.7.0',
-      releaseDate: '2026-12-07T15:00:00Z',
+      version: '1.8.0',
+      releaseDate: '2026-12-08T15:00:00Z',
       items: [winItem, macItem]
     })
     assert.equal(DEFAULT_RELEASE_REPO_SLUG, 'superfang-119/OpenEditroom')
+    assert.ok(xml.includes('<title>DirectCut Updates</title>'))
+    assert.ok(xml.includes('<title>DirectCut 1.8.0 (windows)</title>'))
     assert.ok(xml.includes('https://github.com/superfang-119/OpenEditroom/releases'))
-    assert.ok(xml.includes('<sparkle:version>1.7.0</sparkle:version>'))
+    assert.ok(xml.includes('<sparkle:version>1.8.0</sparkle:version>'))
     assert.ok(xml.includes(`sparkle:sha256="${winItem.sha256}"`))
     assert.ok(xml.includes('<sparkle:os>macos</sparkle:os>'))
 
@@ -1011,7 +1026,9 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
 
     const about = buildMcpAboutPayload('1.8.0', { addonLoaded: true, version: '1.8.0' })
     assert.equal(about.ok, true)
-    assert.equal(about.app_name, 'OpenEditroom')
+    assert.equal(about.app_name, 'DirectCut')
+    assert.equal(about.name, 'DirectCut')
+    assert.equal(about.repository, 'https://github.com/superfang-119/OpenEditroom')
     assert.equal(about.version, '1.8.0')
     assert.equal(about.mcp_tools, 72)
     assert.equal(about.ffmpeg_lgpl_dynamic, true)
@@ -1050,5 +1067,62 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
     assert.equal(reg.mirror, 'hf-mirror')
     const defReg = normalizeModelRegistryData({ version: 1, mirror: 'bogus', active: {}, installed: {} })
     assert.equal(defReg.mirror, 'official')
+  })
+})
+
+describe('Phase 0 DirectCut brand constants & backward-compatible migration helpers', () => {
+  it('exposes DirectCut identity while keeping GitHub release slug stable', () => {
+    assert.equal(BRAND_NAME, 'DirectCut')
+    assert.equal(BRAND_SLUG, 'directcut')
+    assert.equal(BRAND_APP_ID, 'app.directcut.desktop')
+    assert.equal(BRAND_REPO_SLUG, 'superfang-119/OpenEditroom')
+    assert.equal(BRAND_MCP_BUILTIN_NAME, 'directcut-builtin')
+  })
+
+  it('prefers DIRECTCUT_* env vars and cleanly falls back to legacy OPENEDITROOM_*', () => {
+    assert.equal(
+      getBrandEnv('CACHE_DIR', { DIRECTCUT_CACHE_DIR: '/new', OPENEDITROOM_CACHE_DIR: '/old' }),
+      '/new'
+    )
+    assert.equal(
+      getBrandEnv('CACHE_DIR', { DIRECTCUT_CACHE_DIR: '   ', OPENEDITROOM_CACHE_DIR: '/old' }),
+      '/old'
+    )
+    assert.equal(getBrandEnv('OPENEDITROOM_MCP_PORT', { DIRECTCUT_MCP_PORT: '47921' }), '47921')
+    assert.equal(getBrandEnv('CACHE_DIR', {}), undefined)
+    assert.equal(isBrandEnvTrue('TEST_MODE', { OPENEDITROOM_TEST_MODE: '1' }), true)
+    assert.equal(isBrandEnvTrue('TEST_MODE', { DIRECTCUT_TEST_MODE: 'true' }), true)
+    assert.equal(isBrandEnvTrue('TEST_MODE', { DIRECTCUT_TEST_MODE: '0', OPENEDITROOM_TEST_MODE: '1' }), false)
+  })
+
+  it('migrates legacy openeditroom.* localStorage keys forward to directcut.* and clears both on remove', () => {
+    const map = new Map<string, string>([['openeditroom.language', 'zh-CN']])
+    const store = {
+      getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        map.set(k, v)
+      },
+      removeItem: (k: string) => {
+        map.delete(k)
+      }
+    }
+    assert.equal(readBrandStorage('directcut.language', 'openeditroom.language', store), 'zh-CN')
+    assert.equal(map.get('directcut.language'), 'zh-CN')
+
+    writeBrandStorage('directcut.language', 'ja', store)
+    assert.equal(readBrandStorage('directcut.language', 'openeditroom.language', store), 'ja')
+
+    removeBrandStorage('directcut.language', 'openeditroom.language', store)
+    assert.equal(map.has('directcut.language'), false)
+    assert.equal(map.has('openeditroom.language'), false)
+    assert.equal(readBrandStorage('directcut.language', 'openeditroom.language', store), null)
+  })
+
+  it('accepts .room, .dcut, and .cutplay project extensions case-insensitively', () => {
+    assert.equal(isSupportedProjectFilePath('demo.room'), true)
+    assert.equal(isSupportedProjectFilePath('C:\\Projects\\cut.DCUT'), true)
+    assert.equal(isSupportedProjectFilePath('/tmp/legacy.CutPlay'), true)
+    assert.equal(isSupportedProjectFilePath('clip.mp4'), false)
+    assert.equal(isSupportedProjectFilePath(''), false)
   })
 })

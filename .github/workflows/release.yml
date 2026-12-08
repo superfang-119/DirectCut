@@ -1,4 +1,4 @@
-name: Release OpenEditroom
+name: Release DirectCut
 
 on:
   push:
@@ -45,8 +45,8 @@ jobs:
 
       - name: Run desktop unit tests & TypeScript typecheck
         run: |
-          pnpm --filter @openeditroom/desktop test:unit
-          pnpm --filter @openeditroom/desktop typecheck
+          pnpm --filter @directcut/desktop test:unit
+          pnpm --filter @directcut/desktop typecheck
 
   build-release:
     name: Build & Package (${{ matrix.os }})
@@ -103,7 +103,7 @@ jobs:
           node scripts/release.mjs --platform "${{ matrix.platform }}" --allow-dirty ${UNSIGNED_FLAG}
 
       - name: Build desktop Electron bundle
-        run: pnpm --filter @openeditroom/desktop build
+        run: pnpm --filter @directcut/desktop build
 
       - name: Package & Publish Installer (${{ matrix.platform }})
         shell: bash
@@ -117,7 +117,7 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [[ ! -f "native/build-addon/Release/openeditroom_core.node" ]]; then
+          if [[ ! -f "native/build-addon/Release/directcut_core.node" ]]; then
             echo "::warning::Native addon binary not found in native/build-addon/Release; ensure native build artifacts are staged before publishing."
           fi
           PUBLISH_MODE="never"
@@ -137,7 +137,7 @@ jobs:
       - name: Upload dist artifacts & integrity metadata
         uses: actions/upload-artifact@v4
         with:
-          name: openeditroom-${{ matrix.platform }}
+          name: directcut-${{ matrix.platform }}
           path: |
             dist/*.exe
             dist/*.dmg

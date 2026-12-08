@@ -213,7 +213,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [initialTab])
 
   useEffect(() => {
-    void window.openEditroom?.getAppPrefs?.().then((prefs) => {
+    void window.directCut?.getAppPrefs?.().then((prefs) => {
       if (!prefs) return
       if (typeof prefs.whisperBin === 'string') setWhisperBin(prefs.whisperBin)
       if (typeof prefs.whisperModel === 'string') setWhisperModel(prefs.whisperModel)
@@ -256,21 +256,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Load AI / MCP info when AI tab is opened
   useEffect(() => {
     if (activeTab !== 'ai') return
-    void window.openEditroom?.getMcpStatus?.().then((st) => st && setMcpStatus(st))
-    void window.openEditroom?.getAgentClients?.().then((list) => Array.isArray(list) && setAgentClients(list))
-    void window.openEditroom?.getCliPath?.().then((p) => typeof p === 'string' && setCliPath(p))
+    void window.directCut?.getMcpStatus?.().then((st) => st && setMcpStatus(st))
+    void window.directCut?.getAgentClients?.().then((list) => Array.isArray(list) && setAgentClients(list))
+    void window.directCut?.getCliPath?.().then((p) => typeof p === 'string' && setCliPath(p))
   }, [activeTab])
 
   // Load & subscribe Model Manager snapshot when Models tab is opened
   useEffect(() => {
     if (activeTab !== 'models') return
-    void window.openEditroom?.listModels?.().then((snap) => {
+    void window.directCut?.listModels?.().then((snap) => {
       if (snap) setModelsSnap(snap)
     })
-    const off = window.openEditroom?.onModelProgress?.((ev) => {
+    const off = window.directCut?.onModelProgress?.((ev) => {
       setModelProgressMap((prev) => ({ ...prev, [ev.id]: ev }))
       if (ev.state === 'done' || ev.state === 'cancelled' || ev.state === 'error') {
-        void window.openEditroom?.listModels?.().then((snap) => {
+        void window.directCut?.listModels?.().then((snap) => {
           if (snap) setModelsSnap(snap)
         })
       }
@@ -281,8 +281,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Load & subscribe updater status when Updates tab is opened
   useEffect(() => {
     if (activeTab !== 'updates') return
-    void window.openEditroom?.getUpdaterStatus?.().then((st) => st && setUpdater(st))
-    const off = window.openEditroom?.onUpdaterStatus?.((st) => setUpdater(st))
+    void window.directCut?.getUpdaterStatus?.().then((st) => st && setUpdater(st))
+    const off = window.directCut?.onUpdaterStatus?.((st) => setUpdater(st))
     return () => off?.()
   }, [activeTab])
 
@@ -297,11 +297,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   ]
 
   const saveWhisperPrefs = (bin: string, model: string): void => {
-    void window.openEditroom?.setAppPrefs?.({ whisperBin: bin, whisperModel: model })
+    void window.directCut?.setAppPrefs?.({ whisperBin: bin, whisperModel: model })
   }
 
   const handleBrowse = async (kind: 'whisperBin' | 'whisperModel'): Promise<void> => {
-    const picked = await window.openEditroom?.pickSettingsFile?.(kind)
+    const picked = await window.directCut?.pickSettingsFile?.(kind)
     if (!picked) return
     if (kind === 'whisperBin') {
       setWhisperBin(picked)
@@ -336,7 +336,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleToggleMcp = async (): Promise<void> => {
     const next = !(mcpStatus?.enabled ?? true)
-    const st = await window.openEditroom?.setMcpEnabled?.(next)
+    const st = await window.directCut?.setMcpEnabled?.(next)
     if (st) setMcpStatus(st)
   }
 
@@ -344,10 +344,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAgentBusyId(client.id)
     try {
       const res = client.connected
-        ? await window.openEditroom?.disconnectAgentClient?.(client.id)
-        : await window.openEditroom?.connectAgentClient?.(client.id)
+        ? await window.directCut?.disconnectAgentClient?.(client.id)
+        : await window.directCut?.connectAgentClient?.(client.id)
       if (res?.message) onToast?.(res.message, 2600)
-      const refreshed = await window.openEditroom?.getAgentClients?.()
+      const refreshed = await window.directCut?.getAgentClients?.()
       if (Array.isArray(refreshed)) setAgentClients(refreshed)
     } finally {
       setAgentBusyId(null)
@@ -358,7 +358,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const ownAgentHttpJson = JSON.stringify(
     {
       mcpServers: {
-        openeditroom: {
+        directcut: {
           type: 'http',
           url: httpEndpoint
         }
@@ -370,8 +370,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const ownAgentStdioJson = JSON.stringify(
     {
       mcpServers: {
-        openeditroom: {
-          command: cliPath || 'openeditroom-cli',
+        directcut: {
+          command: cliPath || 'directcut-cli',
           args: ['mcp']
         }
       }
@@ -381,7 +381,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   )
 
   const copySnippet = async (text: string, label: string): Promise<void> => {
-    const ok = await window.openEditroom?.copyText?.(text)
+    const ok = await window.directCut?.copyText?.(text)
     if (ok !== false) {
       onToast?.(zh ? `已复制 ${label}` : `Copied ${label}`, 2000)
     }
@@ -390,7 +390,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleCheckUpdates = async (): Promise<void> => {
     setUpdaterBusy(true)
     try {
-      const st = await window.openEditroom?.checkForUpdates?.()
+      const st = await window.directCut?.checkForUpdates?.()
       if (st) setUpdater(st)
     } finally {
       setUpdaterBusy(false)
@@ -400,7 +400,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleDownloadUpdate = async (): Promise<void> => {
     setUpdaterBusy(true)
     try {
-      const st = await window.openEditroom?.downloadUpdate?.()
+      const st = await window.directCut?.downloadUpdate?.()
       if (st) setUpdater(st)
     } finally {
       setUpdaterBusy(false)
@@ -408,7 +408,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }
 
   const handleInstallUpdate = async (): Promise<void> => {
-    const res = await window.openEditroom?.installUpdate?.()
+    const res = await window.directCut?.installUpdate?.()
     if (res && !res.ok && res.error) {
       onToast?.(res.error, 3000)
     }
@@ -416,14 +416,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleToggleAutoCheck = async (): Promise<void> => {
     const next = !(updater?.autoCheck ?? true)
-    const st = await window.openEditroom?.setUpdaterAutoCheck?.(next)
+    const st = await window.directCut?.setUpdaterAutoCheck?.(next)
     if (st) setUpdater(st)
   }
 
   const handleModelDownload = async (id: string): Promise<void> => {
     setModelBusyId(id)
     try {
-      const res = await window.openEditroom?.downloadModel?.(id)
+      const res = await window.directCut?.downloadModel?.(id)
       if (res?.snapshot) setModelsSnap(res.snapshot)
       if (res && !res.ok && res.error && res.error !== 'Download cancelled') {
         onToast?.(res.error, 3200)
@@ -436,11 +436,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }
 
   const handleModelCancel = async (id: string): Promise<void> => {
-    await window.openEditroom?.cancelModelDownload?.(id)
+    await window.directCut?.cancelModelDownload?.(id)
   }
 
   const handleModelActivate = async (id: string): Promise<void> => {
-    const res = await window.openEditroom?.activateModel?.(id)
+    const res = await window.directCut?.activateModel?.(id)
     if (res?.snapshot) setModelsSnap(res.snapshot)
     if (res?.ok) onToast?.(zh ? `已设为默认激活模型：${id}` : `Activated model: ${id}`, 2000)
   }
@@ -448,7 +448,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleModelImport = async (id: string): Promise<void> => {
     setModelBusyId(id)
     try {
-      const res = await window.openEditroom?.importLocalModel?.(id)
+      const res = await window.directCut?.importLocalModel?.(id)
       if (res?.snapshot) setModelsSnap(res.snapshot)
       if (res?.ok) {
         onToast?.(zh ? `已导入本地模型：${id}` : `Imported local model: ${id}`, 2400)
@@ -461,18 +461,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }
 
   const handleModelDelete = async (id: string): Promise<void> => {
-    const res = await window.openEditroom?.deleteModel?.(id)
+    const res = await window.directCut?.deleteModel?.(id)
     if (res?.snapshot) setModelsSnap(res.snapshot)
     if (res?.ok) onToast?.(zh ? `已删除模型释放磁盘：${id}` : `Deleted model: ${id}`, 2200)
   }
 
   const handleSwitchMirror = async (mirror: ModelMirrorMode): Promise<void> => {
-    const snap = await window.openEditroom?.setModelMirror?.(mirror)
+    const snap = await window.directCut?.setModelMirror?.(mirror)
     if (snap) setModelsSnap(snap)
   }
 
   const handlePickOnnxRuntime = async (): Promise<void> => {
-    const res = await window.openEditroom?.pickOnnxRuntimePath?.()
+    const res = await window.directCut?.pickOnnxRuntimePath?.()
     if (res?.snapshot) setModelsSnap(res.snapshot)
     if (res?.ok) {
       onToast?.(zh ? 'ONNX Runtime 动态库路径已保存并生效' : 'ONNX Runtime library saved', 2400)
@@ -482,7 +482,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }
 
   const handleResetOnnxRuntime = async (): Promise<void> => {
-    const res = await window.openEditroom?.setOnnxRuntimePath?.('')
+    const res = await window.directCut?.setOnnxRuntimePath?.('')
     if (res?.snapshot) setModelsSnap(res.snapshot)
     if (res?.ok) {
       onToast?.(zh ? '已恢复 ONNX Runtime 自动探测' : 'Restored ONNX Runtime auto-detection', 2200)
@@ -976,7 +976,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <div>
                     <span className="own-agent-tag">STDIO</span>
-                    <span>{cliPath || 'openeditroom-cli'} mcp</span>
+                    <span>{cliPath || 'directcut-cli'} mcp</span>
                   </div>
                 </div>
                 <div className="settings-links-row" style={{ marginTop: 8 }}>
@@ -1087,7 +1087,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       className="tool-btn"
-                      onClick={() => void window.openEditroom?.openModelsFolder?.()}
+                      onClick={() => void window.directCut?.openModelsFolder?.()}
                     >
                       {zh ? '打开目录' : 'Open Folder'}
                     </button>
@@ -1119,7 +1119,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        OpenEditroom <span className="mono">v{updater?.currentVersion || '1.8.0'}</span>
+                        DirectCut <span className="mono">v{updater?.currentVersion || '1.8.0'}</span>
                       </div>
                       <div className="settings-hint" style={{ marginTop: 3 }}>
                         {updaterStateLabel(updater)}
@@ -1203,16 +1203,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="section-label">{zh ? '开源许可与引擎致谢' : 'About & Open-Source Attribution'}</div>
                 <div className="settings-hint" style={{ lineHeight: 1.55 }}>
                   {zh
-                    ? 'OpenEditroom 桌面核心基于 C++20、wgpu-native WGSL GPU 合成器、WASAPI 音频引擎与 FFmpeg 9.1（LGPL 2.1+ 动态链接许可）构建。'
-                    : 'Built with C++20, wgpu-native WGSL GPU compositor, native audio engine, and FFmpeg 9.1 dynamically linked under LGPL 2.1+.'}
+                    ? 'DirectCut 桌面核心基于 C++20、wgpu-native WGSL GPU 合成器、WASAPI 音频引擎与 FFmpeg 9.1（LGPL 2.1+ 动态链接许可）构建。'
+                    : 'DirectCut is built with C++20, wgpu-native WGSL GPU compositor, native audio engine, and FFmpeg 9.1 dynamically linked under LGPL 2.1+.'}
                 </div>
                 <div className="settings-links-row" style={{ marginTop: 8 }}>
                   <button
                     type="button"
                     className="tool-btn"
-                    onClick={() => void window.openEditroom?.showAboutDialog?.()}
+                    onClick={() => void window.directCut?.showAboutDialog?.()}
                   >
-                    {zh ? '查看关于与 FFmpeg LGPL 致谢' : 'About OpenEditroom & FFmpeg LGPL'}
+                    {zh ? '查看关于与 FFmpeg LGPL 致谢' : 'About DirectCut & FFmpeg LGPL'}
                   </button>
                 </div>
               </div>

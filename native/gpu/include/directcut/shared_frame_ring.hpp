@@ -5,9 +5,9 @@
 #include <string>
 #include <vector>
 
-#include "openeditroom/gpu_compositor.hpp"
+#include "directcut/gpu_compositor.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 enum class SharedFramePixelFormat : uint32_t {
     Rgba8 = 0,
@@ -95,4 +95,4 @@ private:
 /// Probes real OS/driver external shared GPU texture handle support for the active WebGPU backend.
 SharedTextureCapability probe_gpu_shared_texture_support(const GpuAdapterSummary& summary);
 
-} // namespace openeditroom
+} // namespace directcut

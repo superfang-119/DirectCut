@@ -17,7 +17,7 @@ extern char** environ;
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 using namespace mcp_detail;
 
@@ -1829,4 +1829,4 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     return std::nullopt;
 }
 
-} // namespace openeditroom
+} // namespace directcut

@@ -1,5 +1,5 @@
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -22,7 +22,7 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -1239,4 +1239,4 @@ void apply_auto_edit_to_project(Project& project, const AutoEditDecision& decisi
     project.sanitize();
 }
 
-} // namespace openeditroom
+} // namespace directcut

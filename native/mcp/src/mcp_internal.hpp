@@ -1,14 +1,14 @@
 #pragma once
 
-#include "openeditroom/audio_engine.hpp"
-#include "openeditroom/audio_mastering.hpp"
-#include "openeditroom/color_grade.hpp"
-#include "openeditroom/fcpxml_exporter.hpp"
-#include "openeditroom/magic_fastpath.hpp"
-#include "openeditroom/mcp_engine.hpp"
-#include "openeditroom/project_health.hpp"
-#include "openeditroom/room_io.hpp"
-#include "openeditroom/text_renderer.hpp"
+#include "directcut/audio_engine.hpp"
+#include "directcut/audio_mastering.hpp"
+#include "directcut/color_grade.hpp"
+#include "directcut/fcpxml_exporter.hpp"
+#include "directcut/magic_fastpath.hpp"
+#include "directcut/mcp_engine.hpp"
+#include "directcut/project_health.hpp"
+#include "directcut/room_io.hpp"
+#include "directcut/text_renderer.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -22,7 +22,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace openeditroom::mcp_detail {
+namespace directcut::mcp_detail {
 
 struct ToolError : public std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -156,4 +156,4 @@ inline bool is_supported_media_ext(const std::filesystem::path& p) {
     return kExts.count(to_lower(p.extension().string())) > 0;
 }
 
-} // namespace openeditroom::mcp_detail
+} // namespace directcut::mcp_detail

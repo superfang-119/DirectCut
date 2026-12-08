@@ -354,7 +354,7 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
             break
           case 'importMedia':
             e.preventDefault()
-            void window.openEditroom?.openImportDialog().then((p) => h.importFiles(p))
+            void window.directCut?.openImportDialog().then((p) => h.importFiles(p))
             break
           case 'openExport':
             e.preventDefault()

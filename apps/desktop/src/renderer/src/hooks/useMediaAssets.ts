@@ -178,7 +178,7 @@ export function useMediaAssets({
 
   // Offline media path verification (batch fs.existsSync on main process)
   const recheckOfflineAssets = useCallback(async (assets?: MediaAsset[]) => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api?.checkFilesExist) return
     const list = assets ?? assetsRef.current
     const paths = Array.from(new Set(list.map((a) => a.path).filter(Boolean)))
@@ -200,7 +200,7 @@ export function useMediaAssets({
 
   // Multi-frame filmstrip extraction (used by MediaLibrary hover scrubbing and Timeline filmstrips)
   const loadFilmstripForAsset = useCallback(async (asset: MediaAsset, count = 8) => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api?.extractFilmstrip || asset.kind !== 'video') return
     if (filmstripRequestedRef.current.has(asset.id)) return
     filmstripRequestedRef.current.add(asset.id)
@@ -235,7 +235,7 @@ export function useMediaAssets({
 
   // Concurrent streaming thumbnail loader (4 parallel C++ JPEG workers + micro-batched state flush)
   const loadThumbnailsForAssets = useCallback(async (assets: MediaAsset[]) => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api) return
     const queue = assets.filter((a) => a.kind !== 'audio' && !thumbRequestedRef.current.has(a.id))
     if (queue.length === 0) return
@@ -337,7 +337,7 @@ export function useMediaAssets({
 
   // Lazy on-demand waveform & filmstrip extraction ONLY for clips placed on the timeline.
   useEffect(() => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api || project.clips.length === 0) return
     const assetById = new Map(project.assets.map((a) => [a.id, a]))
     const neededWave: MediaAsset[] = []
@@ -373,7 +373,7 @@ export function useMediaAssets({
 
   // 250ms debounced LUT-graded filmstrip preview for graded video clips (bounded LRU=24 with ObjectURL cleanup)
   useEffect(() => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api?.extractFilmstrip) return
     const assetById = new Map(project.assets.map((a) => [a.id, a]))
     const activeGradedTargets: Array<{ clipId: string; asset: MediaAsset; gradeJson: string; sig: string }> = []
@@ -467,7 +467,7 @@ export function useMediaAssets({
   // Silent low-priority background prewarm 3 seconds after opening a project (pauses gracefully during playback)
   const prewarmKey = project.assets.map((a) => a.id).join(',')
   useEffect(() => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api || !prewarmKey) return
     let cancelled = false
     const sleep = (ms: number): Promise<void> => new Promise((res) => window.setTimeout(res, ms))
@@ -514,7 +514,7 @@ export function useMediaAssets({
 
   useEffect(() => {
     const checkFileStamps = async (): Promise<void> => {
-      const api = window.openEditroom
+      const api = window.directCut
       const list = assetsRef.current
       if (!api?.statFiles || list.length === 0) return
       const paths = Array.from(new Set(list.map((a) => a.path).filter(Boolean)))
@@ -554,7 +554,7 @@ export function useMediaAssets({
 
   const reloadAssetFromDisk = useCallback(
     async (asset: MediaAsset): Promise<MediaAsset | null> => {
-      const api = window.openEditroom
+      const api = window.directCut
       if (!api) return null
       // Invalidate caches for this asset
       thumbRequestedRef.current.delete(asset.id)
@@ -601,7 +601,7 @@ export function useMediaAssets({
 
   const importFiles = useCallback(
     async (paths: string[]): Promise<MediaAsset[]> => {
-      const api = window.openEditroom
+      const api = window.directCut
       if (!api || paths.length === 0) return []
       const existingByPath = new Map(assetsRef.current.map((a) => [a.path, a]))
       const uniquePaths = Array.from(new Set(paths)).filter(Boolean)

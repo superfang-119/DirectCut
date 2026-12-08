@@ -24,7 +24,7 @@ if ($Force -or !(Test-Path $WgpuLib)) {
     Write-Host "[deps] Downloading wgpu-native $WgpuVersion (windows-x86_64-msvc-release)..." -ForegroundColor Cyan
     $zipPath = Join-Path $ThirdParty "wgpu-native.zip"
     $url = "https://github.com/gfx-rs/wgpu-native/releases/download/$WgpuVersion/wgpu-windows-x86_64-msvc-release.zip"
-    & curl.exe -fL --retry 3 --connect-timeout 20 -A "OpenEditroom" -o $zipPath $url
+    & curl.exe -fL --retry 3 --connect-timeout 20 -A "DirectCut" -o $zipPath $url
     if ($LASTEXITCODE -ne 0) { throw "curl failed downloading wgpu-native (exit $LASTEXITCODE)" }
     if (Test-Path $WgpuDir) { Remove-Item -Recurse -Force $WgpuDir }
     New-Item -ItemType Directory -Force -Path $WgpuDir | Out-Null
@@ -42,7 +42,7 @@ if ($Force -or !(Test-Path $JsonHeader)) {
     Write-Host "[deps] Downloading nlohmann/json $JsonVersion..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $JsonDir | Out-Null
     $jurl = "https://github.com/nlohmann/json/releases/download/$JsonVersion/json.hpp"
-    & curl.exe -fL --retry 3 --connect-timeout 20 -A "OpenEditroom" -o $JsonHeader $jurl
+    & curl.exe -fL --retry 3 --connect-timeout 20 -A "DirectCut" -o $JsonHeader $jurl
     if ($LASTEXITCODE -ne 0) { throw "curl failed downloading nlohmann/json (exit $LASTEXITCODE)" }
     Write-Host "[deps] Saved $JsonHeader" -ForegroundColor Green
 } else {
@@ -57,7 +57,7 @@ if ($Force -or !(Test-Path $FfmpegCheck)) {
     $ffZip = Join-Path $ThirdParty "ffmpeg-lgpl-shared.zip"
     $ffTmp = Join-Path $ThirdParty "_ffmpeg_extract"
     $ffUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
-    & curl.exe -fL --retry 3 --connect-timeout 25 -A "OpenEditroom" -o $ffZip $ffUrl
+    & curl.exe -fL --retry 3 --connect-timeout 25 -A "DirectCut" -o $ffZip $ffUrl
     if ($LASTEXITCODE -ne 0) { throw "curl failed downloading FFmpeg LGPL SDK (exit $LASTEXITCODE)" }
     if (Test-Path $ffTmp) { Remove-Item -Recurse -Force $ffTmp }
     if (Test-Path $FfmpegDir) { Remove-Item -Recurse -Force $FfmpegDir }
@@ -78,7 +78,7 @@ if ($Force -or !(Test-Path $MaHeader)) {
     Write-Host "[deps] Downloading miniaudio $MiniaudioVersion..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $MaDir | Out-Null
     $maUrl = "https://raw.githubusercontent.com/mackron/miniaudio/$MiniaudioVersion/miniaudio.h"
-    & curl.exe -fL --retry 3 --connect-timeout 20 -A "OpenEditroom" -o $MaHeader $maUrl
+    & curl.exe -fL --retry 3 --connect-timeout 20 -A "DirectCut" -o $MaHeader $maUrl
     if ($LASTEXITCODE -ne 0) { throw "curl failed downloading miniaudio (exit $LASTEXITCODE)" }
     Write-Host "[deps] Saved $MaHeader" -ForegroundColor Green
 } else {

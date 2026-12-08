@@ -4,6 +4,7 @@ import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import { normalizeFolderAssetIds, type MediaAsset, type MediaFolder } from '../types/project'
 import { SparkIcon } from './Icons'
+import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
 
 export type FolderDraftMode =
   | { kind: 'create'; moveAssetId?: string }
@@ -78,11 +79,7 @@ interface MediaLibraryPaneProps {
 }
 
 function readViewModePref(): 'grid' | 'list' {
-  try {
-    return window.localStorage.getItem('openeditroom.mediaViewMode') === 'list' ? 'list' : 'grid'
-  } catch {
-    return 'grid'
-  }
+  return readBrandStorage('directcut.mediaViewMode', 'openeditroom.mediaViewMode') === 'list' ? 'list' : 'grid'
 }
 
 export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
@@ -177,11 +174,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
 
   const toggleViewMode = (mode: 'grid' | 'list'): void => {
     setViewMode(mode)
-    try {
-      window.localStorage.setItem('openeditroom.mediaViewMode', mode)
-    } catch {
-      // ignore
-    }
+    writeBrandStorage('directcut.mediaViewMode', mode)
   }
 
   // Reveal in Media scroll + highlight flash
@@ -641,9 +634,9 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
                   : [a]
               draggingAssetRef.current = a
               if (draggingAssetsRef) draggingAssetsRef.current = dragBatch
-              e.dataTransfer.setData('application/x-openeditroom-asset', a.id)
+              e.dataTransfer.setData('application/x-directcut-asset', a.id)
               if (dragBatch.length > 1) {
-                e.dataTransfer.setData('application/x-openeditroom-assets', JSON.stringify(dragBatch.map((x) => x.id)))
+                e.dataTransfer.setData('application/x-directcut-assets', JSON.stringify(dragBatch.map((x) => x.id)))
               }
               e.dataTransfer.effectAllowed = 'copy'
             }

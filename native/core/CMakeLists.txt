@@ -1,4 +1,4 @@
-add_library(openeditroom_core STATIC
+add_library(directcut_core_lib STATIC
     src/room_io.cpp
     src/editor_model.cpp
     src/color_grade.cpp
@@ -6,14 +6,14 @@ add_library(openeditroom_core STATIC
     src/project_health.cpp
 )
 
-target_include_directories(openeditroom_core PUBLIC
+target_include_directories(directcut_core_lib PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-target_link_libraries(openeditroom_core PUBLIC nlohmann_json)
+target_link_libraries(directcut_core_lib PUBLIC nlohmann_json)
 
 if(MSVC)
-    target_compile_options(openeditroom_core PRIVATE /W4 /utf-8 /EHsc)
+    target_compile_options(directcut_core_lib PRIVATE /W4 /utf-8 /EHsc)
 else()
-    target_compile_options(openeditroom_core PRIVATE -Wall -Wextra)
+    target_compile_options(directcut_core_lib PRIVATE -Wall -Wextra)
 endif()

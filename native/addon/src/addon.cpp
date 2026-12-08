@@ -19,31 +19,31 @@
 #include <unordered_set>
 #include <vector>
 
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/audio_engine.hpp"
-#include "openeditroom/audio_mastering.hpp"
-#include "openeditroom/color_grade.hpp"
-#include "openeditroom/editor_model.hpp"
-#include "openeditroom/fcpxml_exporter.hpp"
-#include "openeditroom/gpu_compositor.hpp"
-#include "openeditroom/magic_fastpath.hpp"
-#include "openeditroom/mcp_engine.hpp"
-#include "openeditroom/media_engine.hpp"
-#include "openeditroom/project_health.hpp"
-#include "openeditroom/room_io.hpp"
-#include "openeditroom/shared_frame_ring.hpp"
-#include "openeditroom/text_renderer.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/audio_engine.hpp"
+#include "directcut/audio_mastering.hpp"
+#include "directcut/color_grade.hpp"
+#include "directcut/editor_model.hpp"
+#include "directcut/fcpxml_exporter.hpp"
+#include "directcut/gpu_compositor.hpp"
+#include "directcut/magic_fastpath.hpp"
+#include "directcut/mcp_engine.hpp"
+#include "directcut/media_engine.hpp"
+#include "directcut/project_health.hpp"
+#include "directcut/room_io.hpp"
+#include "directcut/shared_frame_ring.hpp"
+#include "directcut/text_renderer.hpp"
 
 namespace {
 
 struct EngineState {
     std::mutex mu;
-    openeditroom::WgpuCompositor gpu;
-    openeditroom::DecoderPool decoders{8};
-    openeditroom::DualPreloadDecoder preloader;
-    openeditroom::AudioEngine audio;
-    openeditroom::McpEngine mcp;
-    openeditroom::Project project = openeditroom::Project::make_default();
+    directcut::WgpuCompositor gpu;
+    directcut::DecoderPool decoders{8};
+    directcut::DualPreloadDecoder preloader;
+    directcut::AudioEngine audio;
+    directcut::McpEngine mcp;
+    directcut::Project project = directcut::Project::make_default();
     bool initialized = false;
 
     // Background lazy audio loader: only decodes PCM for assets actually placed on the timeline.
@@ -66,7 +66,7 @@ struct EngineState {
     // Persistent OS dual-slot SharedFrameRing for zero-intermediate-allocation preview transport (v1.7.0).
     // Wrapped in shared_ptr so in-flight N-API workers safely hold their slot even across resize/shutdown.
     struct SharedPreviewRingHandle {
-        openeditroom::SharedFrameRing ring;
+        directcut::SharedFrameRing ring;
         std::array<std::atomic<bool>, 2> slot_in_flight{};
         uint32_t capacity_bytes = 0;
         SharedPreviewRingHandle() {
@@ -92,7 +92,7 @@ struct EngineState {
         const uint32_t alloc_w = std::max<uint32_t>(width, 1280u);
         const uint32_t alloc_h = std::max<uint32_t>(height, 720u);
         auto next = std::make_shared<SharedPreviewRingHandle>();
-        const std::string ring_name = "preview_" + openeditroom::generate_uuid().substr(0, 12);
+        const std::string ring_name = "preview_" + directcut::generate_uuid().substr(0, 12);
         if (next->ring.create(ring_name, alloc_w, alloc_h, 4u)) {
             next->capacity_bytes = next->ring.slot_capacity_bytes();
             preview_ring_handle = next;
@@ -165,8 +165,8 @@ struct EngineState {
 
     EngineState() : mcp(decoders, gpu) {
         // Lock-free telemetry bridge for MCP tool #69 `get_telemetry` (never acquires EngineState::mu).
-        openeditroom::McpTelemetryHooks hooks;
-        hooks.get_audio_meters = [this]() -> openeditroom::AudioMeterSnapshot {
+        directcut::McpTelemetryHooks hooks;
+        hooks.get_audio_meters = [this]() -> directcut::AudioMeterSnapshot {
             return audio.meter_snapshot();
         };
         hooks.get_preview_transport = [this]() -> nlohmann::json {
@@ -193,7 +193,7 @@ struct EngineState {
                     audio_q.pop_front();
                 }
 
-                auto pcm = openeditroom::decode_audio_48k_stereo(job.second, 600.0);
+                auto pcm = directcut::decode_audio_48k_stereo(job.second, 600.0);
 
                 std::lock_guard<std::mutex> lk(audio_q_mu);
                 audio_queued_assets.erase(job.first);
@@ -295,7 +295,7 @@ void enqueue_timeline_audio_assets_locked(EngineState& st) {
         if (used_asset_ids.empty()) return;
         for (const auto& a : st.project.assets) {
             if (!used_asset_ids.count(a.id)) continue;
-            if (!a.has_audio && a.kind != openeditroom::MediaKind::Audio) continue;
+            if (!a.has_audio && a.kind != directcut::MediaKind::Audio) continue;
             if (st.audio_loaded_assets.count(a.id) || st.audio_queued_assets.count(a.id)) continue;
             st.audio_queued_assets.insert(a.id);
             st.audio_q.emplace_back(a.id, a.playable_path.value_or(a.path));
@@ -310,7 +310,7 @@ void enqueue_timeline_audio_assets_locked(EngineState& st) {
     }
 }
 
-Napi::Object probe_result_to_js(Napi::Env env, const openeditroom::MediaProbeResult& res) {
+Napi::Object probe_result_to_js(Napi::Env env, const directcut::MediaProbeResult& res) {
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("ok", res.ok);
     obj.Set("error", res.error);
@@ -319,14 +319,14 @@ Napi::Object probe_result_to_js(Napi::Env env, const openeditroom::MediaProbeRes
     obj.Set("id", res.asset.id);
     obj.Set("path", res.asset.path);
     obj.Set("name", res.asset.name);
-    obj.Set("kind", res.asset.kind == openeditroom::MediaKind::Audio ? "audio"
-        : (res.asset.kind == openeditroom::MediaKind::Image ? "image" : "video"));
+    obj.Set("kind", res.asset.kind == directcut::MediaKind::Audio ? "audio"
+        : (res.asset.kind == directcut::MediaKind::Image ? "image" : "video"));
     obj.Set("duration", res.asset.duration);
     obj.Set("width", res.asset.width);
     obj.Set("height", res.asset.height);
     obj.Set("fps", res.asset.fps);
     obj.Set("hasAudio", res.asset.has_audio);
-    obj.Set("sourceColor", openeditroom::source_color_to_string(res.asset.source_color));
+    obj.Set("sourceColor", directcut::source_color_to_string(res.asset.source_color));
     obj.Set("videoCodec", res.video_codec);
     obj.Set("audioCodec", res.audio_codec);
     if (!res.creation_time.empty()) obj.Set("creationTime", res.creation_time);
@@ -347,7 +347,7 @@ public:
         results_.resize(n);
         if (n == 0) return;
         if (n == 1) {
-            results_[0] = openeditroom::probe_media_file(paths_[0]);
+            results_[0] = directcut::probe_media_file(paths_[0]);
             return;
         }
         const unsigned hw = std::thread::hardware_concurrency();
@@ -360,7 +360,7 @@ public:
                 for (;;) {
                     const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
                     if (i >= n) break;
-                    results_[i] = openeditroom::probe_media_file(paths_[i]);
+                    results_[i] = directcut::probe_media_file(paths_[i]);
                 }
             });
         }
@@ -383,7 +383,7 @@ public:
 private:
     Napi::Promise::Deferred deferred_;
     std::vector<std::string> paths_;
-    std::vector<openeditroom::MediaProbeResult> results_;
+    std::vector<directcut::MediaProbeResult> results_;
 };
 
 class ThumbnailJpegWorker : public Napi::AsyncWorker {
@@ -398,7 +398,7 @@ public:
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
-        jpeg_ = openeditroom::render_thumbnail_jpeg(path_, time_sec_, max_edge_, 6);
+        jpeg_ = directcut::render_thumbnail_jpeg(path_, time_sec_, max_edge_, 6);
     }
 
     void OnOK() override {
@@ -438,7 +438,7 @@ public:
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
-        wf_ = openeditroom::extract_waveform(path_, peaks_per_sec_, reversed_);
+        wf_ = directcut::extract_waveform(path_, peaks_per_sec_, reversed_);
     }
 
     void OnOK() override {
@@ -462,7 +462,7 @@ private:
     std::string path_;
     int peaks_per_sec_;
     bool reversed_ = false;
-    openeditroom::WaveformData wf_;
+    directcut::WaveformData wf_;
 };
 
 class AnalyzeMediaWorker : public Napi::AsyncWorker {
@@ -477,7 +477,7 @@ public:
 
     void Execute() override {
         if (kind_ == "audio") {
-            auto m = openeditroom::analyze_music_file(path_, true);
+            auto m = directcut::analyze_music_file(path_, true);
             if (!m.has_value()) {
                 result_json_ = R"({"ok":false})";
                 return;
@@ -492,14 +492,14 @@ public:
             result_json_ = j.dump();
             return;
         }
-        openeditroom::DecoderPool local_decoders{2};
-        const auto mk = (kind_ == "image") ? openeditroom::MediaKind::Image : openeditroom::MediaKind::Video;
-        auto ca = openeditroom::analyze_clip_file(path_, mk, local_decoders, true);
+        directcut::DecoderPool local_decoders{2};
+        const auto mk = (kind_ == "image") ? directcut::MediaKind::Image : directcut::MediaKind::Video;
+        auto ca = directcut::analyze_clip_file(path_, mk, local_decoders, true);
         if (!ca.has_value()) {
             result_json_ = R"({"ok":false})";
             return;
         }
-        const auto moments = openeditroom::find_best_moments(*ca, ca->duration, 2.0, 5);
+        const auto moments = directcut::find_best_moments(*ca, ca->duration, 2.0, 5);
         nlohmann::json mj = nlohmann::json::array();
         for (const auto& m : moments) mj.push_back({{"start", m.start}, {"end", m.end}, {"score", m.score}});
         nlohmann::json j = {{"ok", true}, {"kind", kind_}, {"samples", ca->samples.size()}, {"bestMoments", mj}};
@@ -524,14 +524,14 @@ private:
 Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
-    obj.Set("name", "openeditroom_core");
+    obj.Set("name", "directcut_core");
     obj.Set("version", "1.8.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
     obj.Set("audioEngine", "miniaudio (WASAPI 48kHz)");
-    obj.Set("mcpTools", static_cast<uint32_t>(openeditroom::McpEngine::tool_definitions().size()));
-    const auto ort = openeditroom::get_onnx_runtime_status();
+    obj.Set("mcpTools", static_cast<uint32_t>(directcut::McpEngine::tool_definitions().size()));
+    const auto ort = directcut::get_onnx_runtime_status();
     Napi::Object ort_j = Napi::Object::New(env);
     ort_j.Set("available", ort.available);
     ort_j.Set("path", ort.path);
@@ -568,7 +568,7 @@ Napi::Value ShutdownEngine(const Napi::CallbackInfo& info) {
     st.stop_audio_loader();
     st.preloader.shutdown();
     if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
-        openeditroom::PlaybackGate::shared().end_playback();
+        directcut::PlaybackGate::shared().end_playback();
     }
     std::lock_guard<std::mutex> lk(st.mu);
     st.close_preview_ring();
@@ -585,7 +585,7 @@ Napi::Value ProbeMedia(const Napi::CallbackInfo& info) {
         return env.Null();
     }
     const std::string path = info[0].As<Napi::String>().Utf8Value();
-    const auto res = openeditroom::probe_media_file(path);
+    const auto res = directcut::probe_media_file(path);
     return probe_result_to_js(env, res);
 }
 
@@ -658,7 +658,7 @@ Napi::Value SetProjectJson(const Napi::CallbackInfo& info) {
     if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
 
     try {
-        auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        auto doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
         const std::string title = (info.Length() >= 2 && info[1].IsString())
             ? info[1].As<Napi::String>().Utf8Value() : "Untitled";
         const std::string file_path = (info.Length() >= 3 && info[2].IsString())
@@ -685,12 +685,12 @@ Napi::Value RenderFrame(const Napi::CallbackInfo& info) {
     const uint32_t height = info.Length() >= 3 ? info[2].As<Napi::Number>().Uint32Value() : 540;
 
     auto& st = state();
-    openeditroom::Project proj_copy;
+    directcut::Project proj_copy;
     {
         std::lock_guard<std::mutex> lk(st.mu);
         proj_copy = st.project;
     }
-    auto rgba = openeditroom::render_project_frame(proj_copy, time_sec, width, height, st.decoders, st.gpu);
+    auto rgba = directcut::render_project_frame(proj_copy, time_sec, width, height, st.decoders, st.gpu);
 
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("width", (width / 2) * 2);
@@ -718,7 +718,7 @@ public:
     void Execute() override {
         const auto t0 = std::chrono::steady_clock::now();
         auto& st = state();
-        openeditroom::Project proj_copy;
+        directcut::Project proj_copy;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             proj_copy = st.project;
@@ -754,7 +754,7 @@ public:
         if (ring_handle_ && slot_dst_ptr != nullptr) {
             bool ok = false;
             try {
-                ok = openeditroom::render_project_frame_into(
+                ok = directcut::render_project_frame_into(
                     proj_copy, time_sec_, width_, height_, slot_dst_ptr, frame_bytes,
                     st.decoders, st.gpu, &st.preloader, &preload_hit_, effective_hdr16f
                 );
@@ -766,7 +766,7 @@ public:
                 std::lock_guard<std::mutex> rlk(st.preview_ring_mu);
                 ring_handle_->ring.commit_write_slot(
                     static_cast<uint32_t>(ring_slot_idx_), width_, height_, width_ * 4u, time_sec_,
-                    openeditroom::SharedFramePixelFormat::Rgba8
+                    directcut::SharedFramePixelFormat::Rgba8
                 );
                 transport_mode_ = "shared_ring";
             } else {
@@ -777,7 +777,7 @@ public:
         // Fallback when both OS shared ring slots are concurrently in-flight: direct zero-copy staging ring into worker buffer.
         if (!ring_handle_) {
             rgba_.resize(frame_bytes, 0);
-            const bool ok = openeditroom::render_project_frame_into(
+            const bool ok = directcut::render_project_frame_into(
                 proj_copy, time_sec_, width_, height_, rgba_.data(), rgba_.size(),
                 st.decoders, st.gpu, &st.preloader, &preload_hit_, effective_hdr16f
             );
@@ -975,7 +975,7 @@ public:
     void Execute() override {
         try {
             auto& st = state();
-            ok_ = openeditroom::render_asset_frame_rgba(path_, time_sec_, width_, height_, st.decoders, frame_);
+            ok_ = directcut::render_asset_frame_rgba(path_, time_sec_, width_, height_, st.decoders, frame_);
         } catch (...) {
             ok_ = false;
         }
@@ -1009,7 +1009,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool ok_ = false;
-    openeditroom::VideoFrameRGBA frame_;
+    directcut::VideoFrameRGBA frame_;
 };
 
 Napi::Value RenderAssetFrameAsync(const Napi::CallbackInfo& info) {
@@ -1042,7 +1042,7 @@ public:
 
     void Execute() override {
         try {
-            jpegs_ = openeditroom::extract_filmstrip_jpegs(path_, times_, max_edge_, 6, grade_json_);
+            jpegs_ = directcut::extract_filmstrip_jpegs(path_, times_, max_edge_, 6, grade_json_);
         } catch (...) {
             jpegs_.assign(times_.size(), {});
         }
@@ -1107,7 +1107,7 @@ Napi::Value ExtractFilmstripAsync(const Napi::CallbackInfo& info) {
 
 class WarmAssetCacheWorker : public Napi::AsyncWorker {
 public:
-    WarmAssetCacheWorker(Napi::Env env, std::string path, openeditroom::MediaKind kind, double duration)
+    WarmAssetCacheWorker(Napi::Env env, std::string path, directcut::MediaKind kind, double duration)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           path_(std::move(path)),
@@ -1115,14 +1115,14 @@ public:
           duration_(duration) {}
     Napi::Promise Promise() { return deferred_.Promise(); }
     void Execute() override {
-        try { warmed_ = openeditroom::warm_asset_cache(path_, kind_, duration_); } catch (...) { warmed_ = false; }
+        try { warmed_ = directcut::warm_asset_cache(path_, kind_, duration_); } catch (...) { warmed_ = false; }
     }
     void OnOK() override { deferred_.Resolve(Napi::Boolean::New(Env(), warmed_)); }
     void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
 private:
     Napi::Promise::Deferred deferred_;
     std::string path_;
-    openeditroom::MediaKind kind_ = openeditroom::MediaKind::Video;
+    directcut::MediaKind kind_ = directcut::MediaKind::Video;
     double duration_ = 0.0;
     bool warmed_ = false;
 };
@@ -1133,8 +1133,8 @@ Napi::Value WarmAssetCacheAsync(const Napi::CallbackInfo& info) {
     const std::string path = info[0].As<Napi::String>().Utf8Value();
     const std::string kind_s = (info.Length() >= 2 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : "video";
     const double dur = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().DoubleValue() : 0.0;
-    const auto kind = (kind_s == "audio") ? openeditroom::MediaKind::Audio
-        : (kind_s == "image" ? openeditroom::MediaKind::Image : openeditroom::MediaKind::Video);
+    const auto kind = (kind_s == "audio") ? directcut::MediaKind::Audio
+        : (kind_s == "image" ? directcut::MediaKind::Image : directcut::MediaKind::Video);
     auto* worker = new WarmAssetCacheWorker(env, path, kind, dur);
     auto promise = worker->Promise();
     worker->Queue();
@@ -1149,7 +1149,7 @@ Napi::Value RenderThumbnail(const Napi::CallbackInfo& info) {
     const uint32_t max_edge = info.Length() >= 3 ? info[2].As<Napi::Number>().Uint32Value() : 320;
 
     auto& st = state();
-    openeditroom::VideoFrameRGBA f;
+    directcut::VideoFrameRGBA f;
     if (!st.decoders.decode_frame(path, time_sec, max_edge, f)) return env.Null();
 
     Napi::Object obj = Napi::Object::New(env);
@@ -1159,7 +1159,7 @@ Napi::Value RenderThumbnail(const Napi::CallbackInfo& info) {
     return obj;
 }
 
-Napi::Object audio_snapshot_to_js(Napi::Env env, const openeditroom::AudioMeterSnapshot& snap) {
+Napi::Object audio_snapshot_to_js(Napi::Env env, const directcut::AudioMeterSnapshot& snap) {
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("timelineSec", snap.timeline_sec);
     obj.Set("playing", snap.playing);
@@ -1192,10 +1192,10 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
 
     if (cmd == "play") {
         if (!st.playback_gate_held.exchange(true, std::memory_order_acq_rel)) {
-            openeditroom::PlaybackGate::shared().begin_playback();
+            directcut::PlaybackGate::shared().begin_playback();
         }
         st.audio.play();
-        openeditroom::Project proj_copy;
+        directcut::Project proj_copy;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             proj_copy = st.project;
@@ -1204,12 +1204,12 @@ Napi::Value AudioControl(const Napi::CallbackInfo& info) {
     } else if (cmd == "pause") {
         st.audio.pause();
         if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
-            openeditroom::PlaybackGate::shared().end_playback();
+            directcut::PlaybackGate::shared().end_playback();
         }
     } else if (cmd == "seek" && info.Length() >= 2) {
         const double t_seek = info[1].As<Napi::Number>().DoubleValue();
         st.audio.seek(t_seek);
-        openeditroom::Project proj_copy;
+        directcut::Project proj_copy;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             proj_copy = st.project;
@@ -1242,7 +1242,7 @@ Napi::Value GetEnhanceProgress(const Napi::CallbackInfo& info) {
     const std::string asset_id = (info.Length() >= 1 && info[0].IsString())
         ? info[0].As<Napi::String>().Utf8Value()
         : "";
-    const auto p = openeditroom::get_voice_enhance_progress(asset_id);
+    const auto p = directcut::get_voice_enhance_progress(asset_id);
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("active", p.active);
     obj.Set("progress", p.progress);
@@ -1265,7 +1265,7 @@ Napi::Value GetEnhanceProgress(const Napi::CallbackInfo& info) {
 
 Napi::Value ListSystemFonts(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    const auto fonts = openeditroom::list_installed_system_fonts();
+    const auto fonts = directcut::list_installed_system_fonts();
     Napi::Array arr = Napi::Array::New(env, fonts.size());
     for (size_t i = 0; i < fonts.size(); ++i) {
         arr.Set(static_cast<uint32_t>(i), fonts[i]);
@@ -1273,8 +1273,8 @@ Napi::Value ListSystemFonts(const Napi::CallbackInfo& info) {
     return arr;
 }
 
-openeditroom::ExportOptions parse_export_options_json(const nlohmann::json& j) {
-    openeditroom::ExportOptions opts;
+directcut::ExportOptions parse_export_options_json(const nlohmann::json& j) {
+    directcut::ExportOptions opts;
     if (!j.is_object()) return opts;
     if (j.contains("outputPath") && j["outputPath"].is_string()) {
         opts.output_path = j["outputPath"].get<std::string>();
@@ -1283,28 +1283,28 @@ openeditroom::ExportOptions parse_export_options_json(const nlohmann::json& j) {
     }
     if (j.contains("format") && j["format"].is_string()) {
         const std::string fmt_s = j["format"].get<std::string>();
-        if (fmt_s == "wav" || fmt_s == "audio") opts.format = openeditroom::ExportFormat::Wav;
-        else if (fmt_s == "mov") opts.format = openeditroom::ExportFormat::Mov;
-        else opts.format = openeditroom::ExportFormat::Mp4;
+        if (fmt_s == "wav" || fmt_s == "audio") opts.format = directcut::ExportFormat::Wav;
+        else if (fmt_s == "mov") opts.format = directcut::ExportFormat::Mov;
+        else opts.format = directcut::ExportFormat::Mp4;
     }
     if (j.contains("codec") && j["codec"].is_string()) {
         const std::string c_s = j["codec"].get<std::string>();
-        if (c_s == "hevc10") opts.codec = openeditroom::ExportCodec::Hevc10;
-        else if (c_s == "prores422hq") { opts.codec = openeditroom::ExportCodec::ProRes422HQ; opts.format = openeditroom::ExportFormat::Mov; }
-        else if (c_s == "prores4444") { opts.codec = openeditroom::ExportCodec::ProRes4444; opts.format = openeditroom::ExportFormat::Mov; }
-        else if (c_s == "hevc") opts.codec = openeditroom::ExportCodec::Hevc;
-        else opts.codec = openeditroom::ExportCodec::H264;
+        if (c_s == "hevc10") opts.codec = directcut::ExportCodec::Hevc10;
+        else if (c_s == "prores422hq") { opts.codec = directcut::ExportCodec::ProRes422HQ; opts.format = directcut::ExportFormat::Mov; }
+        else if (c_s == "prores4444") { opts.codec = directcut::ExportCodec::ProRes4444; opts.format = directcut::ExportFormat::Mov; }
+        else if (c_s == "hevc") opts.codec = directcut::ExportCodec::Hevc;
+        else opts.codec = directcut::ExportCodec::H264;
     }
     if (j.contains("colorSpace") && j["colorSpace"].is_string()) {
         const std::string cs_s = j["colorSpace"].get<std::string>();
-        if (cs_s == "hlg") opts.color_space = openeditroom::ExportColorSpace::HdrHlg;
-        else if (cs_s == "pq") opts.color_space = openeditroom::ExportColorSpace::HdrPq;
-        else opts.color_space = openeditroom::ExportColorSpace::Sdr709;
+        if (cs_s == "hlg") opts.color_space = directcut::ExportColorSpace::HdrHlg;
+        else if (cs_s == "pq") opts.color_space = directcut::ExportColorSpace::HdrPq;
+        else opts.color_space = directcut::ExportColorSpace::Sdr709;
     } else if (j.contains("color_space") && j["color_space"].is_string()) {
         const std::string cs_s = j["color_space"].get<std::string>();
-        if (cs_s == "hlg") opts.color_space = openeditroom::ExportColorSpace::HdrHlg;
-        else if (cs_s == "pq") opts.color_space = openeditroom::ExportColorSpace::HdrPq;
-        else opts.color_space = openeditroom::ExportColorSpace::Sdr709;
+        if (cs_s == "hlg") opts.color_space = directcut::ExportColorSpace::HdrHlg;
+        else if (cs_s == "pq") opts.color_space = directcut::ExportColorSpace::HdrPq;
+        else opts.color_space = directcut::ExportColorSpace::Sdr709;
     }
     if (j.contains("quality") && j["quality"].is_string()) {
         const std::string q_s = j["quality"].get<std::string>();
@@ -1333,28 +1333,28 @@ openeditroom::ExportOptions parse_export_options_json(const nlohmann::json& j) {
     return opts;
 }
 
-openeditroom::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
-    openeditroom::ExportOptions opts;
+directcut::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
+    directcut::ExportOptions opts;
     opts.output_path = opts_obj.Get("outputPath").As<Napi::String>().Utf8Value();
     if (opts_obj.Has("format") && opts_obj.Get("format").IsString()) {
         const std::string fmt_s = opts_obj.Get("format").As<Napi::String>().Utf8Value();
-        if (fmt_s == "wav") opts.format = openeditroom::ExportFormat::Wav;
-        else if (fmt_s == "mov") opts.format = openeditroom::ExportFormat::Mov;
-        else opts.format = openeditroom::ExportFormat::Mp4;
+        if (fmt_s == "wav") opts.format = directcut::ExportFormat::Wav;
+        else if (fmt_s == "mov") opts.format = directcut::ExportFormat::Mov;
+        else opts.format = directcut::ExportFormat::Mp4;
     }
     if (opts_obj.Has("codec") && opts_obj.Get("codec").IsString()) {
         const std::string c_s = opts_obj.Get("codec").As<Napi::String>().Utf8Value();
-        if (c_s == "hevc10") opts.codec = openeditroom::ExportCodec::Hevc10;
-        else if (c_s == "prores422hq") { opts.codec = openeditroom::ExportCodec::ProRes422HQ; opts.format = openeditroom::ExportFormat::Mov; }
-        else if (c_s == "prores4444") { opts.codec = openeditroom::ExportCodec::ProRes4444; opts.format = openeditroom::ExportFormat::Mov; }
-        else if (c_s == "hevc") opts.codec = openeditroom::ExportCodec::Hevc;
-        else opts.codec = openeditroom::ExportCodec::H264;
+        if (c_s == "hevc10") opts.codec = directcut::ExportCodec::Hevc10;
+        else if (c_s == "prores422hq") { opts.codec = directcut::ExportCodec::ProRes422HQ; opts.format = directcut::ExportFormat::Mov; }
+        else if (c_s == "prores4444") { opts.codec = directcut::ExportCodec::ProRes4444; opts.format = directcut::ExportFormat::Mov; }
+        else if (c_s == "hevc") opts.codec = directcut::ExportCodec::Hevc;
+        else opts.codec = directcut::ExportCodec::H264;
     }
     if (opts_obj.Has("colorSpace") && opts_obj.Get("colorSpace").IsString()) {
         const std::string cs_s = opts_obj.Get("colorSpace").As<Napi::String>().Utf8Value();
-        if (cs_s == "hlg") opts.color_space = openeditroom::ExportColorSpace::HdrHlg;
-        else if (cs_s == "pq") opts.color_space = openeditroom::ExportColorSpace::HdrPq;
-        else opts.color_space = openeditroom::ExportColorSpace::Sdr709;
+        if (cs_s == "hlg") opts.color_space = directcut::ExportColorSpace::HdrHlg;
+        else if (cs_s == "pq") opts.color_space = directcut::ExportColorSpace::HdrPq;
+        else opts.color_space = directcut::ExportColorSpace::Sdr709;
     }
     if (opts_obj.Has("quality") && opts_obj.Get("quality").IsString()) {
         const std::string q_s = opts_obj.Get("quality").As<Napi::String>().Utf8Value();
@@ -1386,7 +1386,7 @@ openeditroom::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
     return opts;
 }
 
-Napi::Object export_result_to_js(Napi::Env env, const openeditroom::ExportResult& res,
+Napi::Object export_result_to_js(Napi::Env env, const directcut::ExportResult& res,
                                  const std::string& job_id = "", const std::string& output_path = "") {
     Napi::Object out = Napi::Object::New(env);
     out.Set("ok", res.ok);
@@ -1395,8 +1395,8 @@ Napi::Object export_result_to_js(Napi::Env env, const openeditroom::ExportResult
     if (!output_path.empty()) {
         out.Set("outputPath", output_path);
         std::error_code ec;
-        if (res.ok && std::filesystem::exists(openeditroom::utf8_to_path(output_path), ec)) {
-            out.Set("bytes", static_cast<double>(std::filesystem::file_size(openeditroom::utf8_to_path(output_path), ec)));
+        if (res.ok && std::filesystem::exists(directcut::utf8_to_path(output_path), ec)) {
+            out.Set("bytes", static_cast<double>(std::filesystem::file_size(directcut::utf8_to_path(output_path), ec)));
         }
     }
     out.Set("error", res.error);
@@ -1417,16 +1417,16 @@ Napi::Value ExportProjectNative(const Napi::CallbackInfo& info) {
         Napi::TypeError::New(env, "Expected (roomJson, options)").ThrowAsJavaScriptException();
         return env.Null();
     }
-    const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+    const auto doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
     const auto opts = parse_export_options(info[1].As<Napi::Object>());
     auto& st = state();
-    const auto res = openeditroom::export_project(doc.project, st.gpu, opts);
+    const auto res = directcut::export_project(doc.project, st.gpu, opts);
     return export_result_to_js(env, res, "", opts.output_path);
 }
 
 class ExportProjectWorker : public Napi::AsyncWorker {
 public:
-    ExportProjectWorker(Napi::Env env, std::string room_json, openeditroom::ExportOptions opts)
+    ExportProjectWorker(Napi::Env env, std::string room_json, directcut::ExportOptions opts)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           room_json_(std::move(room_json)),
@@ -1436,9 +1436,9 @@ public:
 
     void Execute() override {
         try {
-            const auto doc = openeditroom::parse_room(room_json_);
+            const auto doc = directcut::parse_room(room_json_);
             auto& st = state();
-            res_ = openeditroom::export_project(doc.project, st.gpu, opts_);
+            res_ = directcut::export_project(doc.project, st.gpu, opts_);
         } catch (const std::exception& ex) {
             res_.ok = false;
             res_.error = ex.what();
@@ -1461,8 +1461,8 @@ public:
 private:
     Napi::Promise::Deferred deferred_;
     std::string room_json_;
-    openeditroom::ExportOptions opts_;
-    openeditroom::ExportResult res_;
+    directcut::ExportOptions opts_;
+    directcut::ExportResult res_;
 };
 
 Napi::Value ExportProjectAsyncNative(const Napi::CallbackInfo& info) {
@@ -1491,8 +1491,8 @@ public:
     ExportWithProgressWorker(
         Napi::Env env,
         std::string job_id,
-        openeditroom::Project project_snapshot,
-        openeditroom::ExportOptions opts,
+        directcut::Project project_snapshot,
+        directcut::ExportOptions opts,
         std::shared_ptr<std::atomic<bool>> cancel_flag,
         Napi::Function progress_cb,
         bool has_cb
@@ -1557,7 +1557,7 @@ public:
 
         try {
             auto& st = state();
-            res_ = openeditroom::export_project(project_, st.gpu, opts_);
+            res_ = directcut::export_project(project_, st.gpu, opts_);
         } catch (const std::exception& ex) {
             res_.ok = false;
             res_.error = ex.what();
@@ -1599,12 +1599,12 @@ private:
 
     Napi::Promise::Deferred deferred_;
     std::string job_id_;
-    openeditroom::Project project_;
-    openeditroom::ExportOptions opts_;
+    directcut::Project project_;
+    directcut::ExportOptions opts_;
     std::shared_ptr<std::atomic<bool>> cancel_flag_;
     Napi::ThreadSafeFunction tsfn_;
     bool has_cb_ = false;
-    openeditroom::ExportResult res_;
+    directcut::ExportResult res_;
 };
 
 Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
@@ -1616,8 +1616,8 @@ Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
     }
 
     std::string job_id;
-    openeditroom::ExportOptions opts;
-    std::optional<openeditroom::Project> explicit_project;
+    directcut::ExportOptions opts;
+    std::optional<directcut::Project> explicit_project;
     Napi::Function progress_cb;
     bool has_cb = false;
 
@@ -1626,7 +1626,7 @@ Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
         //   1) (optsJson: string, onProgress?: fn) — optsJson may embed `roomJson` or `project`, else uses live engine project.
         //   2) (roomJson: string, opts: string | object, onProgress?: fn)
         if (info.Length() >= 2 && info[0].IsString() && (info[1].IsObject() && !info[1].IsFunction())) {
-            const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+            const auto doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
             explicit_project = doc.project;
             const auto obj = info[1].As<Napi::Object>();
             opts = parse_export_options(obj);
@@ -1636,7 +1636,7 @@ Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
                 has_cb = true;
             }
         } else if (info.Length() >= 2 && info[0].IsString() && info[1].IsString()) {
-            const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+            const auto doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
             explicit_project = doc.project;
             const auto j = nlohmann::json::parse(info[1].As<Napi::String>().Utf8Value());
             opts = parse_export_options_json(j);
@@ -1650,9 +1650,9 @@ Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
             opts = parse_export_options_json(j);
             if (j.contains("jobId") && j["jobId"].is_string()) job_id = j["jobId"].get<std::string>();
             if (j.contains("roomJson") && j["roomJson"].is_string() && !j["roomJson"].get<std::string>().empty()) {
-                explicit_project = openeditroom::parse_room(j["roomJson"].get<std::string>()).project;
+                explicit_project = directcut::parse_room(j["roomJson"].get<std::string>()).project;
             } else if (j.contains("project") && j["project"].is_object()) {
-                explicit_project = openeditroom::from_json_doc(j).project;
+                explicit_project = directcut::from_json_doc(j).project;
             }
             if (info.Length() >= 2 && info[1].IsFunction()) {
                 progress_cb = info[1].As<Napi::Function>();
@@ -1663,7 +1663,7 @@ Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
             opts = parse_export_options(obj);
             if (obj.Has("jobId") && obj.Get("jobId").IsString()) job_id = obj.Get("jobId").As<Napi::String>().Utf8Value();
             if (obj.Has("roomJson") && obj.Get("roomJson").IsString()) {
-                explicit_project = openeditroom::parse_room(obj.Get("roomJson").As<Napi::String>().Utf8Value()).project;
+                explicit_project = directcut::parse_room(obj.Get("roomJson").As<Napi::String>().Utf8Value()).project;
             }
             if (info.Length() >= 2 && info[1].IsFunction()) {
                 progress_cb = info[1].As<Napi::Function>();
@@ -1682,8 +1682,8 @@ Napi::Value ExportProjectWithProgressNative(const Napi::CallbackInfo& info) {
         return deferred.Promise();
     }
 
-    if (job_id.empty()) job_id = openeditroom::generate_uuid();
-    openeditroom::Project proj_snap;
+    if (job_id.empty()) job_id = directcut::generate_uuid();
+    directcut::Project proj_snap;
     if (explicit_project.has_value()) {
         proj_snap = std::move(*explicit_project);
     } else {
@@ -1723,11 +1723,11 @@ Napi::Value ExportFcpxmlNative(const Napi::CallbackInfo& info) {
     }
     Napi::Object out = Napi::Object::New(env);
     try {
-        const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const auto doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
         const std::string title = info[1].As<Napi::String>().Utf8Value();
         const std::string output_path = info[2].As<Napi::String>().Utf8Value();
         std::string err;
-        const bool ok = openeditroom::export_fcpxml_1_10(doc.project, title, output_path, &err);
+        const bool ok = directcut::export_fcpxml_1_10(doc.project, title, output_path, &err);
         out.Set("ok", ok);
         out.Set("error", err);
         out.Set("outputPath", output_path);
@@ -1743,8 +1743,8 @@ Napi::Value ComputeFrameHistogram64(const Napi::CallbackInfo& info) {
     const double time_sec = (info.Length() >= 1 && info[0].IsNumber()) ? info[0].As<Napi::Number>().DoubleValue() : 0.0;
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
-    const auto rgba = openeditroom::render_project_frame(st.project, time_sec, 320, 180, st.decoders, st.gpu);
-    const auto bins = openeditroom::compute_histogram_64(rgba.data(), 320, 180);
+    const auto rgba = directcut::render_project_frame(st.project, time_sec, 320, 180, st.decoders, st.gpu);
+    const auto bins = directcut::compute_histogram_64(rgba.data(), 320, 180);
     auto arr = Napi::Float32Array::New(env, 64);
     for (size_t i = 0; i < 64; ++i) arr[i] = bins[i];
     return arr;
@@ -1752,7 +1752,7 @@ Napi::Value ComputeFrameHistogram64(const Napi::CallbackInfo& info) {
 
 Napi::Value GetBuiltInLooks(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    const auto looks = openeditroom::ColorGrade::built_in_looks();
+    const auto looks = directcut::ColorGrade::built_in_looks();
     auto arr = Napi::Array::New(env, looks.size());
     for (size_t i = 0; i < looks.size(); ++i) arr.Set(static_cast<uint32_t>(i), Napi::String::New(env, looks[i]));
     return arr;
@@ -1778,7 +1778,7 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
     } catch (...) {
         Napi::Object obj = Napi::Object::New(env);
         obj.Set("parseError", true);
-        obj.Set("responseJson", openeditroom::McpEngine::jsonrpc_error(nullptr, -32700, "Parse error").dump());
+        obj.Set("responseJson", directcut::McpEngine::jsonrpc_error(nullptr, -32700, "Parse error").dump());
         return obj;
     }
 
@@ -1792,7 +1792,7 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
         ? req["params"]["arguments"] : nlohmann::json::object();
     const bool skip_proj_snapshots = is_tool_call && is_readonly_mcp_tool(tname, targs);
 
-    std::optional<openeditroom::Project> before_proj;
+    std::optional<directcut::Project> before_proj;
     nlohmann::json committed_show_diff;
     if (is_tool_call && !tname.empty()) {
         if (!skip_proj_snapshots) {
@@ -1840,7 +1840,7 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
     }
 
     if (is_tool_call && !tname.empty()) {
-        std::optional<openeditroom::Project> after_proj;
+        std::optional<directcut::Project> after_proj;
         if (!skip_proj_snapshots) {
             if (!draft_token.empty()) {
                 after_proj = st.mcp.snapshot_draft_project(draft_token);
@@ -1849,7 +1849,7 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
                 after_proj = st.mcp.snapshot_project();
             }
         }
-        auto sw = openeditroom::describe_swarm_event_for_tool(
+        auto sw = directcut::describe_swarm_event_for_tool(
             client_name, tname, targs,
             before_proj.has_value() ? &(*before_proj) : nullptr,
             after_proj.has_value() ? &(*after_proj) : nullptr
@@ -1864,18 +1864,18 @@ Napi::Value McpDispatch(const Napi::CallbackInfo& info) {
             obj.Set("committedShowDiffJson", committed_show_diff.dump());
         } else if (tname == "case_library" && targs.value("action", "") == "load" &&
                    targs.value("animate", false) && res.live_project_mutated && !tool_err) {
-            openeditroom::Project base_empty = st.project;
+            directcut::Project base_empty = st.project;
             base_empty.clips.clear();
             base_empty.markers.reset();
             base_empty.captions.reset();
-            openeditroom::SavedDocument base_doc;
+            directcut::SavedDocument base_doc;
             base_doc.version = 1;
             base_doc.project = base_empty;
-            const auto show_diff = openeditroom::build_magic_show_diff(base_empty, st.project);
+            const auto show_diff = directcut::build_magic_show_diff(base_empty, st.project);
             nlohmann::json case_diff = {
                 {"ok", true},
                 {"caseId", targs.value("case_id", "")},
-                {"baseRoomJson", openeditroom::serialize_room(base_doc)},
+                {"baseRoomJson", directcut::serialize_room(base_doc)},
                 {"finalRoomJson", st.mcp.serialize_project_json()},
                 {"planOps", show_diff["planOps"]},
                 {"ghostClips", show_diff["ghostClips"]}
@@ -1908,7 +1908,7 @@ Napi::Value SetSamplesDirNative(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value McpToolList(const Napi::CallbackInfo& info) {
-    static const std::string kCachedSchemaJson = openeditroom::McpEngine::tool_definitions().dump();
+    static const std::string kCachedSchemaJson = directcut::McpEngine::tool_definitions().dump();
     return Napi::String::New(info.Env(), kCachedSchemaJson);
 }
 
@@ -1922,7 +1922,7 @@ Napi::Value AnalyzeMediaNative(const Napi::CallbackInfo& info) {
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
     if (kind == "audio") {
-        auto m = openeditroom::analyze_music_file(path, true);
+        auto m = directcut::analyze_music_file(path, true);
         if (!m.has_value()) return Napi::String::New(env, R"({"ok":false})");
         nlohmann::json j = {
             {"ok", true},
@@ -1933,10 +1933,10 @@ Napi::Value AnalyzeMediaNative(const Napi::CallbackInfo& info) {
         };
         return Napi::String::New(env, j.dump());
     }
-    const auto mk = (kind == "image") ? openeditroom::MediaKind::Image : openeditroom::MediaKind::Video;
-    auto ca = openeditroom::analyze_clip_file(path, mk, st.decoders, true);
+    const auto mk = (kind == "image") ? directcut::MediaKind::Image : directcut::MediaKind::Video;
+    auto ca = directcut::analyze_clip_file(path, mk, st.decoders, true);
     if (!ca.has_value()) return Napi::String::New(env, R"({"ok":false})");
-    const auto moments = openeditroom::find_best_moments(*ca, ca->duration, 2.0, 5);
+    const auto moments = directcut::find_best_moments(*ca, ca->duration, 2.0, 5);
     nlohmann::json mj = nlohmann::json::array();
     for (const auto& m : moments) mj.push_back({{"start", m.start}, {"end", m.end}, {"score", m.score}});
     nlohmann::json j = {{"ok", true}, {"kind", kind}, {"samples", ca->samples.size()}, {"bestMoments", mj}};
@@ -1958,10 +1958,10 @@ AutoEditOutcome run_auto_edit_core() {
     AutoEditOutcome out;
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
-    const openeditroom::Project base_proj = st.mcp.snapshot_project();
+    const directcut::Project base_proj = st.mcp.snapshot_project();
     const std::string base_room = st.mcp.serialize_project_json();
 
-    const auto res = st.mcp.call_tool("auto_edit", nlohmann::json::object(), "OpenEditroomUI", "");
+    const auto res = st.mcp.call_tool("auto_edit", nlohmann::json::object(), "DirectCutUI", "");
     const bool is_err = res.value("isError", false);
     out.ok = !is_err;
     if (is_err) {
@@ -1972,7 +1972,7 @@ AutoEditOutcome run_auto_edit_core() {
         st.audio.mixer().set_project(st.project);
         enqueue_timeline_audio_assets_locked(st);
         const std::string final_room = st.mcp.serialize_project_json();
-        const auto show_diff = openeditroom::build_magic_show_diff(base_proj, st.project);
+        const auto show_diff = directcut::build_magic_show_diff(base_proj, st.project);
         out.room_json = final_room;
         out.base_room_json = base_room;
         out.final_room_json = final_room;
@@ -2036,7 +2036,7 @@ Napi::Value SearchMediaNative(const Napi::CallbackInfo& info) {
     nlohmann::json args = nlohmann::json::object();
     if (!shows.empty()) args["shows"] = shows;
     if (!said.empty()) args["said"] = said;
-    const auto res = st.mcp.call_tool("search_media", args, "OpenEditroomUI", "");
+    const auto res = st.mcp.call_tool("search_media", args, "DirectCutUI", "");
     const std::string txt = (res.contains("content") && res["content"].is_array() && !res["content"].empty())
         ? res["content"][0].value("text", "{}") : "{}";
     return Napi::String::New(env, txt);
@@ -2048,14 +2048,14 @@ Napi::Value PlanMagicFastPathNative(const Napi::CallbackInfo& info) {
         return Napi::String::New(env, R"({"matched":false})");
     }
     const std::string prompt = info[0].As<Napi::String>().Utf8Value();
-    openeditroom::MagicContext ctx;
+    directcut::MagicContext ctx;
     if (info.Length() >= 2 && info[1].IsNumber()) ctx.playhead = info[1].As<Napi::Number>().DoubleValue();
     if (info.Length() >= 3 && info[2].IsString()) ctx.selected_clip_id = info[2].As<Napi::String>().Utf8Value();
     if (info.Length() >= 4 && info[3].IsString()) ctx.effort = info[3].As<Napi::String>().Utf8Value();
 
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
-    const auto plan = openeditroom::plan_magic_fast_path(st.project, prompt, ctx);
+    const auto plan = directcut::plan_magic_fast_path(st.project, prompt, ctx);
 
     nlohmann::json steps = nlohmann::json::array();
     for (const auto& s : plan.steps) {
@@ -2073,7 +2073,7 @@ Napi::Value PlanMagicFastPathNative(const Napi::CallbackInfo& info) {
         {"effort", plan.effort},
         {"mutatesProject", plan.mutates_project},
         {"steps", steps},
-        {"dag", openeditroom::magic_dag_to_json(plan.dag_tasks)},
+        {"dag", directcut::magic_dag_to_json(plan.dag_tasks)},
         {"resolvedMentions", plan.resolved_mentions}
     };
     return Napi::String::New(env, out.dump());
@@ -2085,14 +2085,14 @@ Napi::Value CompileIntentSlotsNative(const Napi::CallbackInfo& info) {
         return Napi::String::New(env, R"({"matched":false,"route":"local_brain_invalid_args","steps":[],"dag":{"tasks":[]}})");
     }
     const std::string slots_json = info[0].As<Napi::String>().Utf8Value();
-    openeditroom::MagicContext ctx;
+    directcut::MagicContext ctx;
     if (info.Length() >= 2 && info[1].IsNumber()) ctx.playhead = info[1].As<Napi::Number>().DoubleValue();
     if (info.Length() >= 3 && info[2].IsString()) ctx.selected_clip_id = info[2].As<Napi::String>().Utf8Value();
     if (info.Length() >= 4 && info[3].IsString()) ctx.effort = info[3].As<Napi::String>().Utf8Value();
 
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
-    const auto plan = openeditroom::compile_structured_intent_slots(st.project, slots_json, ctx);
+    const auto plan = directcut::compile_structured_intent_slots(st.project, slots_json, ctx);
 
     nlohmann::json steps = nlohmann::json::array();
     for (const auto& s : plan.steps) {
@@ -2110,12 +2110,12 @@ Napi::Value CompileIntentSlotsNative(const Napi::CallbackInfo& info) {
         {"effort", plan.effort},
         {"mutatesProject", plan.mutates_project},
         {"steps", steps},
-        {"dag", openeditroom::magic_dag_to_json(plan.dag_tasks)}
+        {"dag", directcut::magic_dag_to_json(plan.dag_tasks)}
     };
     return Napi::String::New(env, out.dump());
 }
 
-Napi::Object ort_status_to_js(Napi::Env env, const openeditroom::OnnxRuntimeStatus& s) {
+Napi::Object ort_status_to_js(Napi::Env env, const directcut::OnnxRuntimeStatus& s) {
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("available", s.available);
     obj.Set("path", s.path);
@@ -2125,14 +2125,14 @@ Napi::Object ort_status_to_js(Napi::Env env, const openeditroom::OnnxRuntimeStat
 }
 
 Napi::Value GetOnnxRuntimeStatusNative(const Napi::CallbackInfo& info) {
-    return ort_status_to_js(info.Env(), openeditroom::get_onnx_runtime_status());
+    return ort_status_to_js(info.Env(), directcut::get_onnx_runtime_status());
 }
 
 Napi::Value SetOnnxRuntimeDllNative(const Napi::CallbackInfo& info) {
     if (info.Length() >= 1 && info[0].IsString()) {
-        openeditroom::set_onnx_runtime_dll_override(info[0].As<Napi::String>().Utf8Value());
+        directcut::set_onnx_runtime_dll_override(info[0].As<Napi::String>().Utf8Value());
     }
-    return ort_status_to_js(info.Env(), openeditroom::get_onnx_runtime_status());
+    return ort_status_to_js(info.Env(), directcut::get_onnx_runtime_status());
 }
 
 Napi::Value OpenDraftNative(const Napi::CallbackInfo& info) {
@@ -2198,7 +2198,7 @@ Napi::Value DescribeSwarmEventNative(const Napi::CallbackInfo& info) {
     if (info.Length() >= 3 && info[2].IsString()) {
         try { args = nlohmann::json::parse(info[2].As<Napi::String>().Utf8Value()); } catch (...) {}
     }
-    return Napi::String::New(env, openeditroom::describe_swarm_event_for_tool(client, tool, args).dump());
+    return Napi::String::New(env, directcut::describe_swarm_event_for_tool(client, tool, args).dump());
 }
 
 Napi::Value json_to_napi(Napi::Env env, const nlohmann::json& j) {
@@ -2235,8 +2235,8 @@ Napi::Value ComputeVideoScopesNative(const Napi::CallbackInfo& info) {
         out_h = 320;
         out_w = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(320.0 * aspect)) / 2) * 2);
     }
-    const auto rgba = openeditroom::render_project_frame(st.project, time_sec, out_w, out_h, st.decoders, st.gpu);
-    const auto sc = openeditroom::compute_video_scopes(rgba.data(), out_w, out_h);
+    const auto rgba = directcut::render_project_frame(st.project, time_sec, out_w, out_h, st.decoders, st.gpu);
+    const auto sc = directcut::compute_video_scopes(rgba.data(), out_w, out_h);
 
     auto make_u8 = [&](const std::vector<uint8_t>& v) {
         auto arr = Napi::Uint8Array::New(env, v.size());
@@ -2275,8 +2275,8 @@ Napi::Value ComputeVideoScopesNative(const Napi::CallbackInfo& info) {
     Napi::Object out = Napi::Object::New(env);
     out.Set("width", out_w);
     out.Set("height", out_h);
-    out.Set("cols", openeditroom::VideoScopes::kCols);
-    out.Set("rows", openeditroom::VideoScopes::kRows);
+    out.Set("cols", directcut::VideoScopes::kCols);
+    out.Set("rows", directcut::VideoScopes::kRows);
     out.Set("histogram", hist);
     out.Set("waveformLuma", make_u8(sc.waveform_luma));
     out.Set("paradeR", make_u8(sc.parade_r));
@@ -2297,7 +2297,7 @@ RemoveSilencesOutcome run_remove_silences_core(const nlohmann::json& args) {
     RemoveSilencesOutcome out;
     auto& st = state();
     std::lock_guard<std::mutex> lk(st.mu);
-    const auto res = st.mcp.call_tool("remove_silences", args, "OpenEditroomUI", "");
+    const auto res = st.mcp.call_tool("remove_silences", args, "DirectCutUI", "");
     const bool is_err = res.value("isError", false);
     const std::string txt = (res.contains("content") && res["content"].is_array() && !res["content"].empty())
         ? res["content"][0].value("text", "{}") : "{}";
@@ -2374,11 +2374,11 @@ Napi::Value ImportCaptionsFileNative(const Napi::CallbackInfo& info) {
         return out;
     }
     try {
-        auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        auto doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
         const std::string path_str = info[1].As<Napi::String>().Utf8Value();
         const bool replace = (info.Length() >= 3 && info[2].IsBoolean()) ? info[2].As<Napi::Boolean>().Value() : true;
 
-        std::ifstream ifs(openeditroom::utf8_to_path(path_str), std::ios::binary);
+        std::ifstream ifs(directcut::utf8_to_path(path_str), std::ios::binary);
         if (!ifs) {
             out.Set("ok", false);
             out.Set("error", "Cannot open subtitle file: " + path_str);
@@ -2386,8 +2386,8 @@ Napi::Value ImportCaptionsFileNative(const Napi::CallbackInfo& info) {
         }
         std::ostringstream oss;
         oss << ifs.rdbuf();
-        const auto cues = openeditroom::parse_subtitle_text(oss.str());
-        if (!doc.project.captions.has_value()) doc.project.captions = openeditroom::CaptionTrack{};
+        const auto cues = directcut::parse_subtitle_text(oss.str());
+        if (!doc.project.captions.has_value()) doc.project.captions = directcut::CaptionTrack{};
         doc.project.captions->hidden = false;
         if (replace) doc.project.captions->overrides.clear();
         for (const auto& cue : cues) {
@@ -2409,11 +2409,11 @@ Napi::Value ImportCaptionsFileNative(const Napi::CallbackInfo& info) {
             doc.project.captions->overrides.push_back({cue.start, std::move(body)});
         }
         std::sort(doc.project.captions->overrides.begin(), doc.project.captions->overrides.end(),
-                  [](const openeditroom::CaptionOverride& a, const openeditroom::CaptionOverride& b) { return a.time < b.time; });
+                  [](const directcut::CaptionOverride& a, const directcut::CaptionOverride& b) { return a.time < b.time; });
 
         out.Set("ok", true);
         out.Set("cueCount", static_cast<uint32_t>(cues.size()));
-        out.Set("roomJson", openeditroom::serialize_room(doc));
+        out.Set("roomJson", directcut::serialize_room(doc));
     } catch (const std::exception& ex) {
         out.Set("ok", false);
         out.Set("error", ex.what());
@@ -2430,10 +2430,10 @@ Napi::Value ExportCaptionsFileNative(const Napi::CallbackInfo& info) {
         return out;
     }
     try {
-        const auto doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const auto doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
         const std::string path_str = info[1].As<Napi::String>().Utf8Value();
         std::string fmt = (info.Length() >= 3 && info[2].IsString()) ? info[2].As<Napi::String>().Utf8Value() : "";
-        const auto fp = openeditroom::utf8_to_path(path_str);
+        const auto fp = directcut::utf8_to_path(path_str);
         if (fmt.empty()) {
             std::string ext = fp.extension().string();
             for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -2442,8 +2442,8 @@ Napi::Value ExportCaptionsFileNative(const Napi::CallbackInfo& info) {
         std::error_code ec;
         if (fp.has_parent_path()) std::filesystem::create_directories(fp.parent_path(), ec);
         const std::string payload = (fmt == "vtt")
-            ? openeditroom::serialize_captions_vtt(doc.project, true)
-            : openeditroom::serialize_captions_srt(doc.project, true);
+            ? directcut::serialize_captions_vtt(doc.project, true)
+            : directcut::serialize_captions_srt(doc.project, true);
         std::ofstream ofs(fp, std::ios::binary | std::ios::trunc);
         if (!ofs) {
             out.Set("ok", false);
@@ -2452,7 +2452,7 @@ Napi::Value ExportCaptionsFileNative(const Napi::CallbackInfo& info) {
         }
         ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
         ofs.flush();
-        const size_t cue_count = openeditroom::parse_subtitle_text(payload).size();
+        const size_t cue_count = directcut::parse_subtitle_text(payload).size();
         out.Set("ok", true);
         out.Set("format", fmt);
         out.Set("path", path_str);
@@ -2475,12 +2475,12 @@ struct HealthCheckOutcome {
 HealthCheckOutcome run_health_check_core(const std::string& room_json, const std::string& opts_str) {
     HealthCheckOutcome out;
     try {
-        auto doc = openeditroom::parse_room(room_json);
+        auto doc = directcut::parse_room(room_json);
         nlohmann::json opts_j = nlohmann::json::object();
         if (!opts_str.empty()) {
             try { opts_j = nlohmann::json::parse(opts_str); } catch (...) {}
         }
-        openeditroom::HealthCheckOptions opts;
+        directcut::HealthCheckOptions opts;
         opts.auto_fix = opts_j.value("auto_fix", false);
         opts.prune_unused_media = opts_j.value("prune_unused_media", false);
         opts.check_loudness = opts_j.value("check_loudness", false);
@@ -2490,15 +2490,15 @@ HealthCheckOutcome run_health_check_core(const std::string& room_json, const std
             }
         }
         if (opts.check_loudness && doc.project.duration() > 0.05) {
-            openeditroom::AudioMixerCore mixer;
+            directcut::AudioMixerCore mixer;
             mixer.set_project(doc.project);
             for (const auto& a : doc.project.assets) {
-                if (!a.has_audio && a.kind != openeditroom::MediaKind::Audio) continue;
-                auto pcm = openeditroom::decode_audio_48k_stereo(a.playable_path.value_or(a.path), 180.0);
+                if (!a.has_audio && a.kind != directcut::MediaKind::Audio) continue;
+                auto pcm = directcut::decode_audio_48k_stereo(a.playable_path.value_or(a.path), 180.0);
                 if (!pcm.empty()) mixer.register_pcm_asset(a.id, std::move(pcm));
             }
             const double span = std::min(doc.project.duration(), 180.0);
-            const int64_t total_samples = static_cast<int64_t>(std::llround(span * openeditroom::AudioMixerCore::kSampleRate));
+            const int64_t total_samples = static_cast<int64_t>(std::llround(span * directcut::AudioMixerCore::kSampleRate));
             if (total_samples > 0) {
                 std::vector<float> buf(static_cast<size_t>(total_samples) * 2, 0.0f);
                 constexpr int64_t kChunk = 8192;
@@ -2506,7 +2506,7 @@ HealthCheckOutcome run_health_check_core(const std::string& room_json, const std
                     const size_t n = static_cast<size_t>(std::min<int64_t>(kChunk, total_samples - off));
                     mixer.render_block(off, buf.data() + static_cast<size_t>(off) * 2, n);
                 }
-                const auto lu = openeditroom::measure_loudness_bs1770(buf.data(), static_cast<size_t>(total_samples));
+                const auto lu = directcut::measure_loudness_bs1770(buf.data(), static_cast<size_t>(total_samples));
                 if (lu.valid) {
                     opts.measured_lufs = lu.lufs;
                     opts.measured_true_peak_dbtp = lu.true_peak_dbtp;
@@ -2514,10 +2514,10 @@ HealthCheckOutcome run_health_check_core(const std::string& room_json, const std
             }
         }
 
-        const auto rep = openeditroom::run_project_health_check(doc.project, opts);
+        const auto rep = directcut::run_project_health_check(doc.project, opts);
         out.ok = true;
         out.mutated = rep.project_mutated;
-        out.room_json = openeditroom::serialize_room(doc);
+        out.room_json = directcut::serialize_room(doc);
         out.report = rep.to_json();
     } catch (const std::exception& ex) {
         out.ok = false;
@@ -2601,7 +2601,7 @@ struct TranscribeOutcome {
 TranscribeOutcome run_transcribe_core(const std::string& room_json, const std::string& opts_str) {
     TranscribeOutcome out;
     try {
-        auto doc = openeditroom::parse_room(room_json);
+        auto doc = directcut::parse_room(room_json);
         nlohmann::json opts_j = nlohmann::json::object();
         if (!opts_str.empty()) {
             try { opts_j = nlohmann::json::parse(opts_str); } catch (...) {}
@@ -2615,8 +2615,8 @@ TranscribeOutcome run_transcribe_core(const std::string& room_json, const std::s
         }
         if (target_file.empty()) {
             for (const auto& c : doc.project.clips) {
-                if ((c.kind == openeditroom::ClipKind::Video || c.kind == openeditroom::ClipKind::Audio) && c.asset_id.has_value()) {
-                    if (const auto* a = doc.project.find_asset(*c.asset_id); a && (a->has_audio || a->kind == openeditroom::MediaKind::Audio)) {
+                if ((c.kind == directcut::ClipKind::Video || c.kind == directcut::ClipKind::Audio) && c.asset_id.has_value()) {
+                    if (const auto* a = doc.project.find_asset(*c.asset_id); a && (a->has_audio || a->kind == directcut::MediaKind::Audio)) {
                         target_asset_id = a->id;
                         target_file = a->playable_path.value_or(a->path);
                         break;
@@ -2626,7 +2626,7 @@ TranscribeOutcome run_transcribe_core(const std::string& room_json, const std::s
         }
         if (target_file.empty()) {
             for (const auto& a : doc.project.assets) {
-                if (a.has_audio || a.kind == openeditroom::MediaKind::Audio) {
+                if (a.has_audio || a.kind == directcut::MediaKind::Audio) {
                     target_asset_id = a.id;
                     target_file = a.playable_path.value_or(a.path);
                     break;
@@ -2639,7 +2639,7 @@ TranscribeOutcome run_transcribe_core(const std::string& room_json, const std::s
             return out;
         }
 
-        openeditroom::AsrOptions aopts;
+        directcut::AsrOptions aopts;
         aopts.language = opts_j.value("language", "auto");
         aopts.whisper_bin = opts_j.value("whisperBin", "");
         aopts.model_path = opts_j.value("modelPath", "");
@@ -2649,10 +2649,10 @@ TranscribeOutcome run_transcribe_core(const std::string& room_json, const std::s
         const int max_chars = opts_j.value("maxCharsPerLine", 36);
         const bool replace_existing = opts_j.value("replaceExisting", true);
 
-        const auto tres = openeditroom::transcribe_media_offline(target_file, aopts);
+        const auto tres = directcut::transcribe_media_offline(target_file, aopts);
         int cues = 0;
         if (tres.ok && !tres.transcript.empty() && apply_caps) {
-            cues = openeditroom::apply_transcript_to_captions(doc.project, target_asset_id, tres.transcript, max_chars, replace_existing);
+            cues = directcut::apply_transcript_to_captions(doc.project, target_asset_id, tres.transcript, max_chars, replace_existing);
         }
         out.ok = tres.ok;
         out.status = tres.status;
@@ -2664,7 +2664,7 @@ TranscribeOutcome run_transcribe_core(const std::string& room_json, const std::s
         out.cue_count = cues;
         out.full_text = tres.transcript.full_text();
         if (cues > 0) {
-            out.room_json = openeditroom::serialize_room(doc);
+            out.room_json = directcut::serialize_room(doc);
         }
     } catch (const std::exception& ex) {
         out.ok = false;
@@ -2745,9 +2745,9 @@ Napi::Value BuildMagicShowDiffNative(const Napi::CallbackInfo& info) {
         return Napi::String::New(env, R"({"planOps":[],"ghostClips":[]})");
     }
     try {
-        const auto base_doc = openeditroom::parse_room(info[0].As<Napi::String>().Utf8Value());
-        const auto final_doc = openeditroom::parse_room(info[1].As<Napi::String>().Utf8Value());
-        const auto diff = openeditroom::build_magic_show_diff(base_doc.project, final_doc.project);
+        const auto base_doc = directcut::parse_room(info[0].As<Napi::String>().Utf8Value());
+        const auto final_doc = directcut::parse_room(info[1].As<Napi::String>().Utf8Value());
+        const auto diff = directcut::build_magic_show_diff(base_doc.project, final_doc.project);
         return Napi::String::New(env, diff.dump());
     } catch (...) {
         return Napi::String::New(env, R"({"planOps":[],"ghostClips":[]})");
@@ -2771,7 +2771,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
         st.stop_audio_loader();
         st.preloader.shutdown();
         if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
-            openeditroom::PlaybackGate::shared().end_playback();
+            directcut::PlaybackGate::shared().end_playback();
         }
         st.close_preview_ring();
         st.audio.shutdown();
@@ -2832,4 +2832,4 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
 
 } // namespace
 
-NODE_API_MODULE(openeditroom_core, Init)
+NODE_API_MODULE(directcut_core, Init)

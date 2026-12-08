@@ -1,4 +1,4 @@
-// OpenEditroom 16-bit Floating-Point Linear HDR Multi-Track Compositor Shader (WGSL)
+// DirectCut 16-bit Floating-Point Linear HDR Multi-Track Compositor Shader (WGSL)
 // Operates in true linear-light RGBA16Float working space with 64^3 Float16 3D LUTs,
 // chroma key + spill suppression, rounded mask + inward erosion, and separable Gaussian shadow.
 

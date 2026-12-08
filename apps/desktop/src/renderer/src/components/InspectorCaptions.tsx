@@ -136,11 +136,11 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   }
 
   const handleAutoTranscribe = async (): Promise<void> => {
-    if (!window.openEditroom?.transcribeMedia || asrBusy) return
+    if (!window.directCut?.transcribeMedia || asrBusy) return
     setAsrBusy(true)
     try {
       const roomJson = JSON.stringify({ version: 1, project })
-      const res = await window.openEditroom.transcribeMedia(roomJson, {
+      const res = await window.directCut.transcribeMedia(roomJson, {
         language: asrLang,
         vadFallback: true,
         applyToCaptions: true,
@@ -168,9 +168,9 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   }
 
   const handleImportSubtitles = async (): Promise<void> => {
-    if (!window.openEditroom?.importCaptionsDialog) return
+    if (!window.directCut?.importCaptionsDialog) return
     const roomJson = JSON.stringify({ version: 1, project })
-    const res = await window.openEditroom.importCaptionsDialog(roomJson, true)
+    const res = await window.directCut.importCaptionsDialog(roomJson, true)
     if (!res?.ok) {
       if (res?.error && res.error !== 'Canceled') onToast?.(`Import captions failed: ${res.error}`)
       return
@@ -188,10 +188,10 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   }
 
   const handleExportSubtitles = async (format: 'srt' | 'vtt'): Promise<void> => {
-    if (!window.openEditroom?.exportCaptionsDialog) return
+    if (!window.directCut?.exportCaptionsDialog) return
     const roomJson = JSON.stringify({ version: 1, project })
-    const baseName = projectName.replace(/\.(room|cutplay)$/i, '') || 'OpenEditroom_Captions'
-    const res = await window.openEditroom.exportCaptionsDialog(roomJson, format, baseName)
+    const baseName = projectName.replace(/\.(room|dcut|cutplay)$/i, '') || 'DirectCut_Captions'
+    const res = await window.directCut.exportCaptionsDialog(roomJson, format, baseName)
     if (res?.ok) {
       onToast?.(`Exported ${res.cueCount ?? 0} cues to ${format.toUpperCase()}`)
     } else if (res?.error && res.error !== 'Canceled') {

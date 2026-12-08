@@ -130,8 +130,8 @@ export function buildMcpAboutPayload(
   return {
     ok: true,
     action: 'about',
-    app_name: 'OpenEditroom',
-    name: 'OpenEditroom',
+    app_name: 'DirectCut',
+    name: 'DirectCut',
     version,
     mcp_tools: 72,
     license: 'MIT (App & Core) / GNU LGPL 2.1+ (Dynamically-linked FFmpeg 9.1)',

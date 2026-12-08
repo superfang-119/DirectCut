@@ -1,51 +1,43 @@
-# OpenEditroom `v1.1.0`
+# DirectCut `v1.8.0`
 
-[![CI](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci.yml/badge.svg)](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci.yml)
-[![Release: v1.1.0](https://img.shields.io/badge/Version-v1.1.0-ff4a1c.svg)](docs/总结/07-v1.1.0-他有我有他无我也有超越版实测复盘.md)
-[![MCP Tools: 62](https://img.shields.io/badge/MCP%20Tools-62-10b981.svg)](docs/需求/02-MCP56全软件控制工具契约.md)
+[![Cross-Platform CI](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml)
+[![Release: v1.8.0](https://img.shields.io/badge/Version-v1.8.0-ff4a1c.svg)](docs/总结/16-v1.8.0真正100%全软件MCP可控72工具与自动化覆盖升级总结.md)
+[![MCP Tools: 72/72](https://img.shields.io/badge/MCP%20Tools-72%2F72%20(100%25)-10b981.svg)](docs/需求/10-MCP72全软件100%可控契约与桌面103IPC映射核验-v1.8.0.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> Fast, open-source, AI-native cross-platform video editor — **Windows-first**, built with **Electron 35 + C++20 Native Core + `wgpu-native` (WGSL) + FFmpeg 9.1 LGPL + `miniaudio`**.
+> Fast, open-source, AI-native cross-platform video editor — **Windows-first**, built with **Electron 35 + C++20 Native Core + `wgpu-native` (WGSL) + FFmpeg 9.1 LGPL + `miniaudio` + Dynamic ONNX Runtime**.
 >
-> **`v1.1.0` Beyond-Parity Release**: Full [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT) `.room` interoperability and desktop editing parity **plus 5 local C++20 pro features & a 62-tool full-software MCP control plane**.
+> **DirectCut** *(rebranded from OpenEditroom)* preserves **100% lossless bidirectional `.room` project compatibility** with [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT) while also supporting the native **`.dcut`** project extension, delivering **72/72 full-software MCP control**, **4K 140+ fps GPU compositing**, **10-bit HLG/PQ HDR & ProRes mastering**, and **local ONNX / Whisper AI workflows**.
 
-[简体中文说明](README.zh-CN.md) | [Documentation Index](docs/INDEX.md) | [v1.1.0 Release Report](docs/总结/07-v1.1.0-他有我有他无我也有超越版实测复盘.md)
-
----
-
-## Why OpenEditroom `v1.1.0`?
-
-**OpenEditroom** brings Editroom's lightweight, realtime 4K, AI-native workflow to **Windows first** (with macOS arm64 & Linux x64 CI/build foundations), and pushes further with five native C++20 capabilities built for real production timelines:
-
-### Five Exclusive `v1.1.0` Power Features (57 → **62 MCP Tools**)
-1. **Local Silence / Pause Ripple Jump-Cut (`#58 remove_silences`)**: Pure C++20 48kHz stereo PCM RMS silence detection (`20ms/10ms`) with linked A/V pair splitting, locked-track protection, BFS collision-safe ripple closing, `dry_run` preview, toolbar/context-menu `Cut Silences`, and Magic AI fast-paths (`remove silence` / `去静音`).
-2. **3-in-1 Live Video Scopes (`#59 get_scopes`)**: Single-pass native & live canvas **64-bin Luma Histogram + `128×64` Luma Waveform + RGB Parade** with channel means, clipping percentages, and 9-category color-cast diagnostics (`Hist | Wave | Parade` synced with `set_ui_state(scope_mode)`).
-3. **Bidirectional SRT / WebVTT Captions (`#60 import_export_captions`)**: UTF-8 BOM-safe `.srt`/`.vtt` import & export with automatic `captionFixes` typo correction, directly inside the Captions inspector and Export modal.
-4. **Batch Copy & Paste Clip Attributes (`#61 copy_attributes`)**: Copy & paste `grade`, `effects`, `transform`, and `audio` across multi-selected clips (`Ctrl+Shift+C` / `Ctrl+Shift+V` & context menu) while safely skipping locked tracks and incompatible clip kinds.
-5. **AI Project Health Check & Safe Auto-Fix (`#62 project_health_check`)**: 0–100 health score across 7 diagnostic classes (`MISSING_MEDIA`, `UNUSED_MEDIA`, `TIMELINE_GAP`, `ORPHAN_LINK`/`LINK_DESYNC`, `MUTED_CLIP_OR_TRACK`, `TITLE_SAFE_AREA`, `LOUDNESS_RISK`) with a `Health` modal and atomic `Fix All` (preserving unused media unless explicitly requested).
-
-### Complete Desktop, GPU & Audio Architecture
-- **High-Density NLE Desktop (Electron 35 + React 19 + TS)**: 5 themes (`dark`, `grey`, `amber`, `light`, `system`), multi-tab projects with 2s atomic auto-save, tiled filmstrip thumbnails (`stripMode`), multi-select + blank-track Marquee box select, cursor-anchored zoom slider + `Z` Zoom-to-Fit, draggable Fade Handles, bowtie transition badges, MEDIA-to-timeline drag & drop, J/K/L shuttle (`1×/2×/4×`), Q/W ripple trim, `grade.off` A/B bypass + Reset + `.cube` clear, media folders (`folders`) / hidden media (`hiddenMedia`), dedicated Text/Solid/Captions inspectors, and strict CJK IME (`isComposing` / `keyCode === 229`) protection.
-- **Single-Source 4K60+ WGSL Pipeline (`wgpu-native` + FFmpeg 9.1 LGPL)**: 32³ 3D LUT (3-wheel + 8 built-in looks incl. Kodak 2383 `Film print` + `.cube`), 7-range Hue/Sat, 48³ green/blue chroma key, SDF rounded feather masks, 64³ Apple Log/HLG/PQ, MIT FidelityFX FSR 1.0 (EASU + RCAS), **9:16 vertical Reframe auto-wrapping safe margins** (`88%` width, zero clipped text), and linked-audio overlap cleanup.
-- **Broadcast Audio & Deliverables**: Independent `miniaudio` master clock (WASAPI / CoreAudio / PipeWire), lock-free mixer with auto-ducking (`duckUnder`), ITU-R BS.1770-4 loudness meter + 4× Sinc `-1.0 dBTP` limiter + `-14/-16/-23 LUFS` mastering, 7-stage voice isolation, hardware `h264_nvenc`/`hevc_nvenc` MP4, 24-bit WAV, FCPXML 1.10, and `.srt`/`.vtt`.
-- **AI-Native Agent Platform**: Loopback Streamable HTTP MCP (`http://127.0.0.1:47920/mcp`, DNS-rebinding guarded) + native `openeditroom-cli --mcp` stdio bridge + `?draft=<token>` sandbox Diff review + `Ctrl+K` Magic AI bar (deterministic fast-paths + Ollama / LM Studio / OpenAI-Compatible tools) + full-window `pointer-events: none` Swarm Cursors.
+[简体中文说明](README.zh-CN.md) | [Documentation Index](docs/INDEX.md) | [72-Tool MCP Contract](docs/需求/10-MCP72全软件100%可控契约与桌面103IPC映射核验-v1.8.0.md) | [Release & 3-OS CI Ops](docs/培训/03-跨平台签名发版与三端CI运维手册.md)
 
 ---
 
-## Verified `v1.1.0` Benchmarks & Quality Gates
+## Key Capabilities (`v1.8.0`)
+
+- **100% Bidirectional `.room` & `.dcut` Interoperability**: Open, edit, and save standard `.room` projects losslessly alongside native `.dcut` files. Environment variables (`DIRECTCUT_*` with automatic fallback to `OPENEDITROOM_*`), `localStorage` (`directcut.*` migrating `openeditroom.*`), and MCP headers (`X-DirectCut-From` / `X-Editroom-From`) stay smoothly backward-compatible.
+- **True 100% Full-Software MCP Control Plane (`72 / 72 Tools`)**: Loopback Streamable HTTP (`http://127.0.0.1:47920/mcp`, DNS-rebinding guarded) + `directcut-cli --mcp` stdio bridge covering 100% of core desktop workflows (44 Editroom-compatible tools + 28 DirectCut exclusives: multi-tab & crash recovery `manage_tabs`, 60-action `manage_shortcuts`, real-time `get_telemetry`, `magic_director`, `quick_timeline_ops`, `model_manager`, `app_updater`, `remove_silences`, `get_scopes`, `import_export_captions`, `copy_attributes`, `project_health_check`, `relink_media`, `transcribe_media`, `case_library`, `?draft=` sandbox, and atomic `batch_edit`). Enforced by a mandatory **`72/72` coverage gate** in both `test:mcp` and `test:mcp:full`.
+- **Single-Source 4K140+ WGSL & Dual-PBO Zero-Stall Pipeline**: Dual-slot persistent GPU Staging Ring + lock-free OS `SharedFrameRing` + WebGL2 Dual-PBO async DMA upload, 16F linear HDR preview, 32³/64³ 3D LUT (8 built-in looks + `.cube`), 7-range Hue/Sat, 48³ green/blue chroma key, SDF rounded feather masks & Gaussian drop shadow, AMD FidelityFX FSR 1.0, active-window segmented decoding, and **9:16 vertical Reframe auto-wrapping safe margins**.
+- **Broadcast Audio & Pro Deliverables**: Independent `miniaudio` master clock (WASAPI / CoreAudio / PipeWire), lock-free mixer with rolling background prebuffer & per-track spare slots, auto-ducking (`duckUnder`), ITU-R BS.1770-4 loudness metering + 4× Sinc `-1.0 dBTP` limiter, WSOLA pitch-preserving speed & dual-stage MMSE-LSA voice isolation, hardware `h264_nvenc` / `hevc_nvenc` (incl. 10-bit HLG & PQ HDR), Apple ProRes 422 HQ / 4444, 24-bit WAV, FCPXML 1.10, and `.srt`/`.vtt`.
+- **Local-First AI & Magic Director**: Dynamic native ONNX Runtime C API v28 (`YuNet` face detection, `CLIP ViT-B/32`, `Aesthetic MLP` with DLL hot-switch), built-in 7-model manager (Whisper + ONNX with mirror toggle & SHA-256 verification), `<5ms` C++ deterministic fast-paths + `Choreographer V2` DAG + `LocalBrain` Ollama structured-slot compiler + Claude Code / Codex CLI orchestration (`directcut-builtin` isolated MCP), and real-time bidirectional disk folder watching (`DesktopFolderWatcher`).
+
+---
+
+## Verified Phase 0 (`DirectCut v1.8.0`) Benchmarks & 9 Quality Gates
 
 Measured on Windows 11 x64 (`NVIDIA RTX PRO 6000 Blackwell Workstation Edition [Vulkan / D3D11VA / NVENC]`):
 
-| Verification Suite | Command | Verified `v1.1.0` Result | Status |
-|---|---|---|---|
-| **C++20 Headless Self-Test** | `pnpm selftest` | **147 / 147 passed, 0 failed** (incl. 16 `v1.1.0` engine tests, 20-round 500-op `SeededRandom` shuffle, `100/100` `.room` round-trips, 0 thread errors, 62 tools, `edge_px=0` vertical text) | **PASS** |
-| **Color Card & Codec Matrix** | `pnpm format-check` | `Film print` 6-color + 256-gray GPU vs CPU: **`max_abs_err = 1/255`**, `MAE = 0.3093`, `RMSE = 0.3711`, `black_lift = 9`, `white = 238`; H.264 & HEVC × 16:9 & 9:16 NVENC round-trip 4/4 (`48.45–59.49 fps`) | **PASS** |
-| **4K 32³ LUT WGSL Compute** | `pnpm bench` | `3840×2160`: avg **`8.50 ms`** (`p50 8.62 ms`, `p95 9.04 ms`) → **`117.63 fps`** | **60fps MET** |
-| **4K 3-Layer Multi-Track WGSL** | `pnpm bench` | `3840×2160` 3-layer + 32³ LUT + Mask + Title: avg **`10.84 ms`** (`p50 10.84 ms`) → **`92.25 fps`** | **60fps MET** |
-| **12fps `ScrubCache` mmap Reverse** | `pnpm bench` | Win32 `MapViewOfFile` reverse scrubbing: avg **`0.97 ms`** (`p50 0.85 ms`) → **`1,033.73 fps`** | **60fps MET** |
-| **Live HTTP MCP 62-Tool E2E** | `pnpm test:mcp:full` | **31 / 31 passed, 0 failed (`15.03s`)**; 720p & 9:16 NVENC MP4 A/V delta **`19 ms`**, 9:16 Reframe **`-14.08 LUFS`**, visual frame inspection verified zero text clipping | **PASS** |
-
-Detailed reports: [Color Card & Multi-Format Regression](docs/测试/03-色卡与多格式回归报告.md) | [4K60 & Reverse Decode Benchmarks](docs/测试/04-4K60实时合成与倒放基准数据.md) | [Shortcuts & CJK IME Spec](docs/需求/03-快捷键与中文IME交互规格.md)
+| # | Gate / Benchmark | Command | Verified Result | Status |
+|---:|---|---|---|---|
+| 1 | **C++20 Headless Self-Test** | `pnpm selftest` | **230 / 230 passed, 0 failed** (`directcut-cli.exe --selftest`; incl. `.room`/`.dcut` roundtrip, env fallback, dual header soft-disconnect, real ONNX `OrtSession::Run`, Dual Staging Ring & 72-tool parity) | **PASS** |
+| 2 | **Color Card & HDR10 Matrix** | `pnpm format-check` | `Film print` 32³ LUT `max_abs_err = 1/255`, `MAE = 0.3093`, `RMSE = 0.3711`; H.264/HEVC × 16:9/9:16 4/4 (`74.2–98.3 fps`); **10-bit HEVC HLG & PQ** 6-patch fidelity PASS | **PASS** |
+| 3 | **4K60+ GPU & Reverse Bench** | `pnpm bench` | 4K 32³ LUT **`6.95 ms / 143.86 fps`**; 4K 3-Layer Dual Staging Ring **`6.84 ms / 146.24 fps`**; 1080p Preview **`5.15 ms / 194.36 fps`**; 1080p Reverse `106.36 fps`; `ScrubCache` mmap **`0.70 ms / 1,418.58 fps`** | **60fps+ MET** |
+| 4 | **TypeScript & Desktop Build** | `pnpm typecheck && pnpm build` | **0 errors** (`@directcut/desktop`: main `260.68 kB` / preload `13.66 kB` / renderer `437.90 kB`) | **PASS** |
+| 5 | **Frontend Unit Tests** | `pnpm test:unit` | **35 / 35 passed, 0 failed** (20 suites, incl. `brand.ts` compatibility tests) | **PASS** |
+| 6 | **Cross-Platform Brand Icons** | `node scripts/make-icon.mjs --check` | `icon.png` (`221,361 B`) / `icon.ico` (`64,373 B`) / `icon.icns` (`372,842 B`) magic & size verified | **PASS** |
+| 7 | **Release Preflight Dry-Run** | `pnpm release:dry-run` | **`DRY-RUN OK (v1.8.0)`** (3-source version parity + icons + in-memory `SHA256SUMS` / `latest.yml` / `appcast.xml`) | **PASS** |
+| 8 | **Live HTTP MCP 72/72 E2E** | `pnpm test:mcp` / `pnpm test:mcp:full` | Standard **69 / 69 (`14.63s`)** & Full **72 / 72 (`26.27s`)**; both enforce **`called=72/72 missing=none`** + NVENC 720p, 9:16 (`-14.11 LUFS`), ProRes 422 HQ, 10-bit HLG & `.room`/`.dcut` roundtrip | **PASS** |
+| 9 | **CDP Click-Level UI E2E** | `pnpm test:ui` | **9 / 9 passed (`11.22s`)**; real Electron CDP clicks/keys/screenshots (`WebGL2-PBO`, `DirectCut` bridge + `openEditroom` alias, **0 exceptions / 0 console errors**) | **PASS** |
 
 ---
 
@@ -69,17 +61,23 @@ pnpm build:addon
 
 ### 3. Run Full Dual-Track Self-Tests & Benchmarks
 ```powershell
-pnpm selftest         # 147 C++20 headless assertions
-pnpm format-check     # Film print 32³ LUT color card + H.264/HEVC 16:9 & 9:16 round-trip
-pnpm bench            # 4K60 WGSL compositing, 32³ LUT & reverse decode throughput
+pnpm selftest         # 230 C++20 headless assertions (directcut-cli.exe)
+pnpm format-check     # Film print 32³ LUT color card + H.264/HEVC + 10-bit HLG/PQ
+pnpm bench            # 4K60+ WGSL compositing, Dual Staging Ring & reverse decode throughput
+pnpm test:unit        # 35 frontend unit tests (@directcut/desktop)
 pnpm typecheck        # TypeScript node + web strict check
 pnpm build            # Electron production bundle
-pnpm test:mcp:full    # Live HTTP MCP 62-tool E2E + NVENC 720p & 9:16 Reframe export
+pnpm release:dry-run  # Version parity, icon check & release metadata preflight
+pnpm test:mcp:full    # Live HTTP MCP 72/72 mandatory coverage + NVENC / ProRes / HLG export
+pnpm test:ui          # Pure Node 22 CDP click-level desktop UI E2E
 ```
 
 ### 4. Launch Desktop App or Package Windows Installers (NSIS + Portable)
 ```powershell
-# Development launch
+# One-click Windows launcher
+.\start-directcut.bat
+
+# Or launch development mode directly
 pnpm dev
 
 # Build Windows NSIS Setup + Portable EXE into ./dist/
@@ -91,21 +89,26 @@ pnpm dist:win
 ## Project Structure
 
 ```text
-├── .github/workflows/ci.yml           # 3-OS CI (Windows x64 primary, macOS arm64, Linux x64)
-├── apps/desktop/
-│   ├── electron-builder.yml           # Windows NSIS/Portable, macOS dmg/zip, Linux AppImage/deb
-│   └── src/                           # Electron 35 main/preload + React 19 + dual-layer Canvas UI
-├── native/                            # Cross-platform C++20 engine (CMake)
-│   ├── core/                          # .room v1 model, EditorModel, VideoScopes, ProjectHealth, SpeedRamp/Sticky/Ripple
-│   ├── gpu/                           # wgpu-native context, LUT/Ping-Pong caches & WGSL shaders
-│   ├── audio/                         # miniaudio WASAPI/CoreAudio/PipeWire master clock, BS.1770-4 & Sinc limiter
-│   ├── media/                         # FFmpeg 9.1 LGPL D3D11VA decode pool, ScrubCache, SRT/VTT, 9:16 safe text & NVENC
-│   ├── ai/                            # Silence cutter, STFT beat detector, 7-dim shot scoring, AutoPlanner, Magic fast-paths
-│   ├── mcp/                           # 62 full-software MCP tools, ?draft= sandbox, loopback HTTP & stdio bridge
-│   ├── cli/                           # openeditroom-cli (--selftest / --format-check / --bench / --mcp / --mcp-serve)
-│   └── addon/                         # Node-API v8 bridge (openeditroom_core.node)
-├── samples/                           # Built-in H3/H3-Image demo media pack
-├── scripts/                           # Native dependency fetcher & HTTP MCP E2E verification suite
+├── .github/workflows/
+│   ├── ci.yml                         # Core CI workflow
+│   ├── ci-cross-platform.yml          # 3-OS native & desktop CI (windows-latest, macos-14, ubuntu-24.04)
+│   └── release.yml                    # Signed cross-platform release & SHA256SUMS / appcast publishing
+├── apps/desktop/                      # @directcut/desktop (Electron 35 + React 19 + WebGL2 Dual-PBO UI)
+│   ├── build/icon.{png,ico,icns}      # DirectCut brand icons
+│   ├── electron-builder.yml           # Windows NSIS/Portable, macOS dmg/zip, Linux AppImage/deb (.room & .dcut)
+│   └── src/                           # Main, Preload, Renderer & Shared brand/MCP helpers
+├── native/                            # Cross-platform C++20 engine (namespace directcut, include/directcut/)
+│   ├── core/                          # .room/.dcut model, EditorModel, VideoScopes, ProjectHealth, FCPXML
+│   ├── gpu/                           # wgpu-native Dual Staging Ring, OS SharedFrameRing & WGSL shaders
+│   ├── audio/                         # miniaudio master clock, rolling prebuffer, BS.1770-4 & MMSE-LSA
+│   ├── media/                         # FFmpeg 9.1 LGPL active-window decode pool, ScrubCache, text & NVENC/ProRes
+│   ├── ai/                            # Dynamic ONNX Runtime runner, Whisper/VAD, silence cutter, Choreographer V2
+│   ├── mcp/                           # 72/72 full-software MCP tools, ?draft= sandbox, HTTP & stdio bridge
+│   ├── cli/                           # directcut-cli (--selftest / --format-check / --bench / --make-test-clip / --mcp)
+│   └── addon/                         # Node-API v8 bridge (directcut_core.node)
+├── samples/                           # Built-in demo media & 5 community case-study projects
+├── scripts/                           # fetch-deps, make-icon, release.mjs, mcp-e2e-selftest, ui-e2e-selftest
+├── start-directcut.bat                # Windows quick launcher
 └── docs/                              # Categorized documentation (需求 / 计划 / 模块设计 / 测试 / 总结 / 培训)
 ```
 
@@ -115,4 +118,4 @@ pnpm dist:win
 
 MIT License — see [LICENSE](LICENSE).
 FFmpeg 9.1 LGPL shared libraries are dynamically linked and distributed as standalone files outside ASAR with their accompanying LGPL 2.1+ license notice.
-Inspired by [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT).
+Repository remote remains `https://github.com/superfang-119/OpenEditroom`. Inspired by [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT).

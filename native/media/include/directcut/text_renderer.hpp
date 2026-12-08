@@ -5,9 +5,9 @@
 #include <string>
 #include <vector>
 
-#include "openeditroom/types.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 /// Zero-copy cached title rasterizer returning an immutable shared_ptr (128MB LRU budget).
 std::shared_ptr<const std::vector<uint8_t>> render_text_layer_rgba_shared(
@@ -102,4 +102,4 @@ FontVerifyResult verify_system_font(const std::string& font_name);
 /// Serializes project captions into standard WebVTT (.vtt) format, optionally applying project.caption_fixes.
 std::string serialize_captions_vtt(const Project& project, bool apply_fixes = true);
 
-} // namespace openeditroom
+} // namespace directcut

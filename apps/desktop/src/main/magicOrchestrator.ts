@@ -263,7 +263,7 @@ async function extractLocalBrainSlotsViaOllama(
           {
             role: 'system',
             content:
-              'You are OpenEditroom LocalBrain intent slot extractor. Convert the user video-editing instruction into strict JSON matching the schema. Use intent="unknown" if ambiguous.'
+              'You are DirectCut LocalBrain intent slot extractor. Convert the user video-editing instruction into strict JSON matching the schema. Use intent="unknown" if ambiguous.'
           },
           { role: 'user', content: prompt }
         ]
@@ -679,13 +679,13 @@ async function resolveLocalCliAgent(
 
 function buildProfessionalEditorSystemPrompt(workspaceCtx: string, prompt: string): string {
   return [
-    'You are the lead film editor inside OpenEditroom, a professional GPU video editor. ' +
-      'Use only the OpenEditroom MCP tools, and never pause to ask follow-up questions: nobody can answer until you finish. ' +
+    'You are the lead film editor inside DirectCut, a professional GPU video editor. ' +
+      'Use only the DirectCut MCP tools, and never pause to ask follow-up questions: nobody can answer until you finish. ' +
       'If the user message is not about editing the video (a general question or chat), answer concisely in 1-2 sentences without inspecting media or mutating the timeline.',
     `User request: "${prompt}"`,
     'Work inside the active draft sandbox so the editor can preview or play your changes onto the timeline as a single undo step. ' +
       'If the timeline already has clips, refine and preserve what works instead of wiping and rebuilding unless explicitly asked to start fresh. ' +
-      'Use library assets (list_media) plus OpenEditroom titles, transitions, color grading, reframing, audio levels and loudness tools. ' +
+      'Use library assets (list_media) plus DirectCut titles, transitions, color grading, reframing, audio levels and loudness tools. ' +
       'Only call download_media for royalty-free/CC0 music or SFX when requested or clearly needed with an empty audio library, and always cite source & license at the end.',
     'Professional Editing Workflow (Strictly Follow):',
     '1. Inspect First (Zero Blind Editing): Always call get_project and list_media first. Use search_media to find shots by visual tags or spoken transcript. ' +
@@ -759,7 +759,7 @@ async function runLocalCliAgent(
   if (cli.kind === 'claude') {
     const mcpConfig = JSON.stringify({
       mcpServers: {
-        openeditroom: { type: 'http', url: mcpUrl }
+        'directcut-builtin': { type: 'http', url: mcpUrl }
       }
     })
     args.push(
@@ -774,10 +774,10 @@ async function runLocalCliAgent(
       '--permission-mode',
       'dontAsk',
       '--allowedTools',
-      'mcp__openeditroom',
+      'mcp__directcut-builtin',
       '--disallowedTools',
-      'mcp__openeditroom__export',
-      'mcp__openeditroom__save_project',
+      'mcp__directcut-builtin__export',
+      'mcp__directcut-builtin__save_project',
       '--effort',
       effort
     )
@@ -795,11 +795,11 @@ async function runLocalCliAgent(
       '-C',
       magicDir,
       '-c',
-      `mcp_servers.openeditroom.url="${mcpUrl}"`,
+      `mcp_servers.directcut.url="${mcpUrl}"`,
       '-c',
-      'mcp_servers.openeditroom.tool_timeout_sec=300',
+      'mcp_servers.directcut.tool_timeout_sec=300',
       '-c',
-      'mcp_servers.openeditroom.startup_timeout_sec=30',
+      'mcp_servers.directcut.startup_timeout_sec=30',
       '-c',
       'approval_policy="never"',
       '-c',
@@ -860,7 +860,7 @@ async function runLocalCliAgent(
           const content = Array.isArray(msg?.content) ? msg.content : []
           for (const block of content) {
             if (block.type === 'tool_use' && typeof block.name === 'string') {
-              const cleanTool = block.name.replace(/^mcp__openeditroom__/, '')
+              const cleanTool = block.name.replace(/^mcp__(?:directcut-builtin|directcut|openeditroom)__/, '')
               steps.push({ tool: cleanTool, label: cleanTool, ok: true, text: 'CLI tool call' })
               emitStage({ state: 'thinking', activity: `${cli.label}: ${cleanTool}` })
             } else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {

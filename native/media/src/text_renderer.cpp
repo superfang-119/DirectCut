@@ -1,5 +1,5 @@
-#include "openeditroom/text_renderer.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/text_renderer.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -28,14 +28,14 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
-#elif defined(OPENEDITROOM_HAS_FREETYPE)
+#elif defined(DIRECTCUT_HAS_FREETYPE)
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_GLYPH_H
 #include FT_STROKER_H
 #endif
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -1050,9 +1050,9 @@ std::vector<uint8_t> rasterize_text_gdiplus(
 
 #else
 
-// Linux / cross-platform rasterizer: uses FreeType2 + FT_Stroker when OPENEDITROOM_HAS_FREETYPE is defined,
+// Linux / cross-platform rasterizer: uses FreeType2 + FT_Stroker when DIRECTCUT_HAS_FREETYPE is defined,
 // otherwise falls back to crisp anti-aliased multi-line bitmap glyph rendering with outline, shadow & karaoke highlight.
-#ifdef OPENEDITROOM_HAS_FREETYPE
+#ifdef DIRECTCUT_HAS_FREETYPE
 std::string locate_linux_font_file(const std::string& requested, bool needs_cjk, bool bold) {
     static const char* kDirs[] = {
         "/usr/share/fonts",
@@ -1179,7 +1179,7 @@ std::vector<uint8_t> rasterize_text_gdiplus(
         return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(v * 255.0)), 0, 255));
     };
 
-#ifdef OPENEDITROOM_HAS_FREETYPE
+#ifdef DIRECTCUT_HAS_FREETYPE
     {
         struct FtToken {
             std::vector<uint32_t> cps;
@@ -1580,6 +1580,7 @@ struct CachedTranscriptWord {
 };
 
 std::string media_cache_root_local() {
+    if (const std::string env_dir = get_env_directcut("CACHE_DIR"); !env_dir.empty()) return env_dir;
 #ifdef _WIN32
     auto get_env_str = [](const char* name) -> std::string {
         char* val = nullptr;
@@ -1591,17 +1592,15 @@ std::string media_cache_root_local() {
         }
         return "";
     };
-    if (std::string env_dir = get_env_str("OPENEDITROOM_CACHE_DIR"); !env_dir.empty()) return env_dir;
     if (std::string local = get_env_str("LOCALAPPDATA"); !local.empty()) {
-        return (std::filesystem::path(local) / "OpenEditroom").generic_string();
+        return (std::filesystem::path(local) / "DirectCut").generic_string();
     }
 #else
-    if (const char* env_dir = std::getenv("OPENEDITROOM_CACHE_DIR"); env_dir && *env_dir) return env_dir;
     if (const char* home = std::getenv("HOME"); home && *home) {
-        return (std::filesystem::path(home) / ".cache" / "OpenEditroom").generic_string();
+        return (std::filesystem::path(home) / ".cache" / "DirectCut").generic_string();
     }
 #endif
-    return (std::filesystem::temp_directory_path() / "OpenEditroomCache").generic_string();
+    return (std::filesystem::temp_directory_path() / "DirectCutCache").generic_string();
 }
 
 std::string media_fnv1a_key_local(const std::string& file_path) {
@@ -2374,4 +2373,4 @@ std::string serialize_captions_vtt(const Project& project, bool apply_fixes) {
     return oss.str();
 }
 
-} // namespace openeditroom
+} // namespace directcut

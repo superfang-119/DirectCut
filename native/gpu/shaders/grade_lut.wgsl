@@ -1,4 +1,4 @@
-// OpenEditroom Cross-Platform Color Grade 32^3 3D LUT Compute Shader (WGSL)
+// DirectCut Cross-Platform Color Grade 32^3 3D LUT Compute Shader (WGSL)
 // Single source of truth for Windows (DX12/Vulkan), macOS (Metal), Linux (Vulkan),
 // Preview, Export, and Headless --selftest pixel-truth verification.
 

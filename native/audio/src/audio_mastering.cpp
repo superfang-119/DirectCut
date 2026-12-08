@@ -1,5 +1,5 @@
-#include "openeditroom/audio_mastering.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/audio_mastering.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,7 +31,7 @@
 extern char** environ;
 #endif
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -883,10 +883,10 @@ LoudnessResult normalize_loudness_lufs(
 // 7-Stage Voice Isolation & Studio Vocal Polish
 // ============================================================================
 
-// Optional external neural denoiser hook (DeepFilterNet3 / dpdfnet CLI via OPENEDITROOM_DEEPFILTER_EXE).
+// Optional external neural denoiser hook (DeepFilterNet3 / dpdfnet CLI via DIRECTCUT_DEEPFILTER_EXE / legacy OPENEDITROOM_DEEPFILTER_EXE).
 std::optional<std::vector<float>> try_external_neural_denoise(const std::vector<float>& input_48k_stereo) {
-    const char* exe_env = std::getenv("OPENEDITROOM_DEEPFILTER_EXE");
-    if (!exe_env || !*exe_env) return std::nullopt;
+    const std::string exe_env = get_env_directcut("DEEPFILTER_EXE");
+    if (exe_env.empty()) return std::nullopt;
     const std::filesystem::path exe_path(exe_env);
     std::error_code ec;
     if (!std::filesystem::exists(exe_path, ec)) return std::nullopt;
@@ -894,7 +894,7 @@ std::optional<std::vector<float>> try_external_neural_denoise(const std::vector<
     const size_t total_frames = input_48k_stereo.size() / 2;
     if (total_frames == 0) return std::nullopt;
 
-    const auto tmp_dir = std::filesystem::temp_directory_path(ec) / "openeditroom_denoise";
+    const auto tmp_dir = std::filesystem::temp_directory_path(ec) / "directcut_denoise";
     std::filesystem::create_directories(tmp_dir, ec);
     const std::string tag = std::to_string(std::hash<size_t>{}(total_frames ^ reinterpret_cast<uintptr_t>(input_48k_stereo.data())));
     const auto in_wav = tmp_dir / ("in_" + tag + ".wav");
@@ -1139,11 +1139,11 @@ bool read_wav_f32(const std::filesystem::path& path, std::vector<float>& out, si
 
 std::string voice_enhance_cache_dir() {
     std::filesystem::path root;
-    if (const char* env_dir = std::getenv("OPENEDITROOM_CACHE_DIR"); env_dir && *env_dir) {
+    if (const std::string env_dir = get_env_directcut("CACHE_DIR"); !env_dir.empty()) {
         root = utf8_to_path(env_dir) / "enhance";
     } else {
         std::error_code ec;
-        root = std::filesystem::temp_directory_path(ec) / "openeditroom_cache" / "enhance";
+        root = std::filesystem::temp_directory_path(ec) / "directcut_cache" / "enhance";
     }
     std::error_code ec;
     std::filesystem::create_directories(root, ec);
@@ -1213,7 +1213,7 @@ VoiceIsolationStems build_voice_isolation_stems_ex(
         return out;
     }
 
-    // Stage 1: Voice isolation (external neural denoiser if OPENEDITROOM_DEEPFILTER_EXE is configured, else native MMSE-LSA).
+    // Stage 1: Voice isolation (external neural denoiser if DIRECTCUT_DEEPFILTER_EXE / legacy OPENEDITROOM_DEEPFILTER_EXE is configured, else native MMSE-LSA).
     std::vector<float> unaligned;
     if (auto neural = try_external_neural_denoise(original_48k_stereo)) {
         unaligned = std::move(*neural);
@@ -1435,4 +1435,4 @@ std::vector<float> time_stretch_wsola(
     return res;
 }
 
-} // namespace openeditroom
+} // namespace directcut

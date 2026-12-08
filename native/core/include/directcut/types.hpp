@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
@@ -13,9 +14,30 @@
 
 #include <nlohmann/json.hpp>
 
-namespace openeditroom {
+namespace directcut {
 
 constexpr double kPi = 3.14159265358979323846;
+
+/// Reads `DIRECTCUT_<suffix>` first, falling back to legacy `OPENEDITROOM_<suffix>` for backward compatibility.
+inline std::string get_env_directcut(const char* suffix) {
+    auto read_one = [](const std::string& key) -> std::string {
+#ifdef _WIN32
+        char* val = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&val, &len, key.c_str()) == 0 && val) {
+            std::string s(val);
+            std::free(val);
+            return s;
+        }
+        return {};
+#else
+        if (const char* v = std::getenv(key.c_str()); v && *v) return std::string(v);
+        return {};
+#endif
+    };
+    if (std::string v = read_one(std::string("DIRECTCUT_") + suffix); !v.empty()) return v;
+    return read_one(std::string("OPENEDITROOM_") + suffix);
+}
 
 /// Generates an uppercase RFC-4122 v4 UUID string matching Swift UUID.uuidString.
 std::string generate_uuid();
@@ -1121,4 +1143,4 @@ struct SavedDocument {
     nlohmann::json extra_fields = nlohmann::json::object();
 };
 
-} // namespace openeditroom
+} // namespace directcut

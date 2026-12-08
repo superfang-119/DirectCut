@@ -36,16 +36,14 @@ interface UpdaterPrefs {
   autoCheck: boolean
 }
 
-const GITHUB_OWNER = 'superfang-119'
-const GITHUB_REPO = 'OpenEditroom'
+import { BRAND_NAME, BRAND_REPO_NAME, BRAND_REPO_OWNER, getBrandEnv, isBrandEnvTrue } from '../shared/brand'
+
+const GITHUB_OWNER = BRAND_REPO_OWNER
+const GITHUB_REPO = BRAND_REPO_NAME
 
 function isTestOrOfflineSafeMode(): boolean {
-  if (process.env.OPENEDITROOM_FORCE_UPDATER === '1') return false
-  return (
-    process.env.OPENEDITROOM_TEST_MODE === '1' ||
-    process.env.OPENEDITROOM_NO_QUIT_PROMPT === '1' ||
-    !app.isPackaged
-  )
+  if (isBrandEnvTrue('FORCE_UPDATER')) return false
+  return isBrandEnvTrue('TEST_MODE') || isBrandEnvTrue('NO_QUIT_PROMPT') || !app.isPackaged
 }
 
 function parseSemver(v: string): [number, number, number] {
@@ -204,7 +202,7 @@ export class DesktopUpdater {
       this.emit({ state: 'checking', error: undefined })
       const baseReleaseUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`
       const manifestUrl = `${baseReleaseUrl}/latest/download/${platformManifestName()}`
-      const appcastUrl = process.env.OPENEDITROOM_APPCAST_URL || `${baseReleaseUrl}/latest/download/appcast.xml`
+      const appcastUrl = getBrandEnv('APPCAST_URL') || `${baseReleaseUrl}/latest/download/appcast.xml`
 
       const fetchText = async (url: string, timeoutMs = 8000): Promise<string | null> => {
         const ac = new AbortController()
@@ -212,7 +210,7 @@ export class DesktopUpdater {
         try {
           const resp = await fetch(url, {
             signal: ac.signal,
-            headers: { 'User-Agent': `OpenEditroom/${this.status.currentVersion}` }
+            headers: { 'User-Agent': `${BRAND_NAME}/${this.status.currentVersion}` }
           })
           if (!resp.ok) return null
           return await resp.text()
@@ -340,7 +338,7 @@ export class DesktopUpdater {
     try {
       const resp = await fetch(url, {
         signal: ac.signal,
-        headers: { 'User-Agent': `OpenEditroom/${this.status.currentVersion}` }
+        headers: { 'User-Agent': `${BRAND_NAME}/${this.status.currentVersion}` }
       })
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`)
@@ -348,7 +346,7 @@ export class DesktopUpdater {
       const totalBytes = Number(resp.headers.get('content-length') || 0)
       const dir = join(app.getPath('userData'), 'Updates')
       mkdirSync(dir, { recursive: true })
-      const rawName = decodeURIComponent(basename(new URL(url).pathname) || `OpenEditroom-${this.status.latestVersion || 'update'}`)
+      const rawName = decodeURIComponent(basename(new URL(url).pathname) || `${BRAND_NAME}-${this.status.latestVersion || 'update'}`)
       const targetPath = join(dir, rawName.replace(/[^a-zA-Z0-9._-]/g, '_'))
       tmpPath = `${targetPath}.part`
 

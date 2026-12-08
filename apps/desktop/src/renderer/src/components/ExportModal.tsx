@@ -4,6 +4,7 @@ import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import { projectDuration, type Project } from '../types/project'
+import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
 
 interface ExportModalProps {
   project: Project
@@ -102,14 +103,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [previewTime, setPreviewTime] = useState(() => Math.max(0, Math.min(totalDur, initialTimeSec)))
   const [previewPlaying, setPreviewPlaying] = useState(false)
   const [exportFilename, setExportFilename] = useState(() =>
-    (projectName.replace(/\.(room|cutplay)$/i, '').trim() || 'OpenEditroom_Export').replace(/[<>:"/\\|?*]+/g, '_')
+    (projectName.replace(/\.(room|dcut|cutplay)$/i, '').trim() || 'DirectCut_Export').replace(/[<>:"/\\|?*]+/g, '_')
   )
   const [exportDir, setExportDir] = useState<string>(() => {
-    try {
-      return window.localStorage.getItem('openeditroom.lastExportDir') || ''
-    } catch {
-      return ''
-    }
+    return readBrandStorage('directcut.lastExportDir', 'openeditroom.lastExportDir') || ''
   })
   const [targetExists, setTargetExists] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -147,15 +144,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   // Load persisted default export folder on open
   useEffect(() => {
     let alive = true
-    void window.openEditroom?.getDefaultExportDir?.().then((dir) => {
+    void window.directCut?.getDefaultExportDir?.().then((dir) => {
       if (!alive || !dir) return
       setExportDir((cur) => {
         if (cur) return cur
-        try {
-          window.localStorage.setItem('openeditroom.lastExportDir', dir)
-        } catch {
-          // ignore
-        }
+        writeBrandStorage('directcut.lastExportDir', dir)
         return dir
       })
     })
@@ -166,7 +159,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const fullOutputPath = useMemo(() => {
     if (!exportDir.trim()) return ''
-    const cleanName = (exportFilename.trim() || 'OpenEditroom_Export').replace(/[<>:"/\\|?*]+/g, '_')
+    const cleanName = (exportFilename.trim() || 'DirectCut_Export').replace(/[<>:"/\\|?*]+/g, '_')
     const ext = format
     const withExt = cleanName.toLowerCase().endsWith(`.${ext}`) ? cleanName : `${cleanName}.${ext}`
     const sep = exportDir.includes('\\') ? '\\' : '/'
@@ -175,13 +168,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   // Real-time overwrite warning check when fullOutputPath changes
   useEffect(() => {
-    if (!fullOutputPath || !window.openEditroom?.fileExists) {
+    if (!fullOutputPath || !window.directCut?.fileExists) {
       setTargetExists(false)
       return
     }
     let alive = true
     const timer = window.setTimeout(() => {
-      void window.openEditroom?.fileExists?.(fullOutputPath).then((exists) => {
+      void window.directCut?.fileExists?.(fullOutputPath).then((exists) => {
         if (alive) setTargetExists(Boolean(exists))
       })
     }, 140)
@@ -250,7 +243,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       }
       renderInFlightRef.current = true
       try {
-        const api = window.openEditroom
+        const api = window.directCut
         const canvas = previewCanvasRef.current
         if (!api || !canvas) return
         const frame = await api.renderFrame(t, previewDims.w, previewDims.h)
@@ -338,14 +331,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   }
 
   const handlePickExportDir = async (): Promise<void> => {
-    const picked = await window.openEditroom?.pickExportDir?.(exportDir || undefined)
+    const picked = await window.directCut?.pickExportDir?.(exportDir || undefined)
     if (!picked) return
     setExportDir(picked)
-    try {
-      window.localStorage.setItem('openeditroom.lastExportDir', picked)
-    } catch {
-      // ignore
-    }
+    writeBrandStorage('directcut.lastExportDir', picked)
   }
 
   const handleExport = async (): Promise<void> => {
@@ -353,7 +342,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setExporting(true)
     const roomJson = JSON.stringify({ version: 1, project })
     const baseName =
-      (exportFilename.trim() || projectName.replace(/\.(room|cutplay)$/i, '') || 'OpenEditroom_Export').replace(
+      (exportFilename.trim() || projectName.replace(/\.(room|dcut|cutplay)$/i, '') || 'DirectCut_Export').replace(
         /[<>:"/\\|?*]+/g,
         '_'
       )
@@ -361,7 +350,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     try {
       if (format === 'fcpxml') {
         setStatusMsg('Generating FCPXML 1.10 timeline (Final Cut Pro / DaVinci Resolve)...')
-        const res = await window.openEditroom.exportFcpxml(roomJson, baseName, baseName)
+        const res = await window.directCut.exportFcpxml(roomJson, baseName, baseName)
         if (res.ok) {
           setStatusMsg(`Exported FCPXML 1.10 to ${res.outputPath}`)
         } else {
@@ -372,7 +361,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
       if (format === 'srt' || format === 'vtt') {
         setStatusMsg(`Generating ${format.toUpperCase()} subtitles (applying caption fixes)...`)
-        const res = await window.openEditroom.exportCaptionsDialog(roomJson, format, baseName)
+        const res = await window.directCut.exportCaptionsDialog(roomJson, format, baseName)
         if (res.ok) {
           setStatusMsg(`Exported ${res.cueCount ?? 0} ${format.toUpperCase()} cues to ${res.outputPath}`)
         } else {
@@ -399,8 +388,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         ...(fullOutputPath ? { outputPath: fullOutputPath } : {})
       }
 
-      if (window.openEditroom.enqueueExport) {
-        const queued = await window.openEditroom.enqueueExport(roomJson, exportOpts)
+      if (window.directCut.enqueueExport) {
+        const queued = await window.directCut.enqueueExport(roomJson, exportOpts)
         if (queued.canceled) {
           setStatusMsg(ex.exportCancelled)
           return
@@ -420,7 +409,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           ? 'Mastering 48kHz 24-bit WAV via ITU-R BS.1770-4 + 4× True-Peak Limiter...'
           : `Encoding ${dims.w}×${dims.h} (${codec.toUpperCase()}) via wgpu-native WGSL...`
       )
-      const res = await window.openEditroom.exportProject(roomJson, exportOpts)
+      const res = await window.directCut.exportProject(roomJson, exportOpts)
       if (res.ok) {
         const lufsVal = typeof res.measuredLufs === 'number' ? res.measuredLufs : undefined
         const peakVal = typeof res.truePeakDbtp === 'number' ? res.truePeakDbtp : undefined
@@ -568,7 +557,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 className="inspector-input mono"
                 value={exportFilename}
                 onChange={(e) => setExportFilename(e.target.value)}
-                placeholder="OpenEditroom_Export"
+                placeholder="DirectCut_Export"
               />
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>.{format}</span>
             </div>

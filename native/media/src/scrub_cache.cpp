@@ -1,5 +1,5 @@
-#include "openeditroom/media_engine.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/media_engine.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,7 +32,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -543,4 +543,4 @@ bool ScrubCache::read_frame_at(double time_sec, VideoFrameRGBA& out_frame) const
     return impl_->decoder.decode(impl_->base + begin, static_cast<size_t>(end - begin), out_frame);
 }
 
-} // namespace openeditroom
+} // namespace directcut

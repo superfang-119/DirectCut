@@ -5,7 +5,7 @@
 #define MA_NO_NODE_GRAPH
 #include <miniaudio.h>
 
-#include "openeditroom/audio_engine.hpp"
+#include "directcut/audio_engine.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace openeditroom {
+namespace directcut {
 
 struct AudioEngine::Impl {
     ma_device device{};
@@ -480,4 +480,4 @@ AudioMeterSnapshot AudioEngine::meter_snapshot() const {
     return s;
 }
 
-} // namespace openeditroom
+} // namespace directcut

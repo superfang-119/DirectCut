@@ -1,5 +1,5 @@
 #!/bin/sh
-# OpenEditroom pre-commit security hook (P2-2)
+# DirectCut pre-commit security hook (P2-2)
 # Blocks committing personal AI/MCP settings, secrets/API keys, private keys, or personal home paths.
 # Enable for this clone with: git config core.hooksPath .githooks
 

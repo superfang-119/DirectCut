@@ -172,16 +172,18 @@ export const BUILTIN_MODEL_CATALOG: ReadonlyArray<ModelCatalogSpec> = [
   }
 ]
 
+import { BRAND_NAME, getBrandEnv } from '../shared/brand'
+
 export function resolveSharedAiCacheRoot(): string {
-  const envDir = process.env.OPENEDITROOM_CACHE_DIR
-  if (envDir && envDir.trim()) return envDir.trim()
+  const envDir = getBrandEnv('CACHE_DIR')
+  if (envDir) return envDir
   if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    return join(process.env.LOCALAPPDATA, 'OpenEditroom')
+    return join(process.env.LOCALAPPDATA, BRAND_NAME)
   }
   if (process.platform !== 'win32' && process.env.HOME) {
-    return join(process.env.HOME, '.cache', 'OpenEditroom')
+    return join(process.env.HOME, '.cache', BRAND_NAME)
   }
-  return join(tmpdir(), 'OpenEditroomCache')
+  return join(tmpdir(), `${BRAND_NAME}Cache`)
 }
 
 export function resolveModelsDir(): string {
@@ -267,7 +269,7 @@ export function detectOnnxRuntimeStatus(customPath?: string): OnnxRuntimeStatus 
         : 'libonnxruntime.so'
 
   const candidates: string[] = []
-  const envDll = process.env.OPENEDITROOM_ONNXRUNTIME_DLL?.trim()
+  const envDll = getBrandEnv('ONNXRUNTIME_DLL')
   if (envDll) candidates.push(envDll)
   if (customPath && customPath.trim()) candidates.push(customPath.trim())
   candidates.push(join(resolveModelsDir(), 'runtime', libName))
@@ -459,8 +461,8 @@ export class DesktopModelManager {
     const prefs = loadModelPrefs()
     this.mirror = prefs.mirror
     this.customOnnxRuntimePath = prefs.onnxRuntimePath
-    if (this.customOnnxRuntimePath && !process.env.OPENEDITROOM_ONNXRUNTIME_DLL && isValidOnnxLibFile(this.customOnnxRuntimePath)) {
-      process.env.OPENEDITROOM_ONNXRUNTIME_DLL = this.customOnnxRuntimePath
+    if (this.customOnnxRuntimePath && !getBrandEnv('ONNXRUNTIME_DLL') && isValidOnnxLibFile(this.customOnnxRuntimePath)) {
+      process.env.DIRECTCUT_ONNXRUNTIME_DLL = this.customOnnxRuntimePath
       try {
         const addon = getNativeAddon()
         if (addon?.setOnnxRuntimeDll) addon.setOnnxRuntimeDll(this.customOnnxRuntimePath)
@@ -478,7 +480,7 @@ export class DesktopModelManager {
     if (reg.mirror === 'hf-mirror' || reg.mirror === 'official') {
       this.mirror = reg.mirror
     }
-    const customBase = process.env.OPENEDITROOM_MODEL_BASE_URL?.trim() || undefined
+    const customBase = getBrandEnv('MODEL_BASE_URL') || undefined
     const onnxRuntime = detectOnnxRuntimeStatus(this.customOnnxRuntimePath)
 
     let totalBytes = 0
@@ -532,6 +534,7 @@ export class DesktopModelManager {
     const cleaned = (rawPath || '').trim()
     if (!cleaned) {
       this.customOnnxRuntimePath = undefined
+      delete process.env.DIRECTCUT_ONNXRUNTIME_DLL
       delete process.env.OPENEDITROOM_ONNXRUNTIME_DLL
       try {
         const addon = getNativeAddon()
@@ -552,7 +555,7 @@ export class DesktopModelManager {
     }
     const normalized = resolve(cleaned).replace(/\\/g, '/')
     this.customOnnxRuntimePath = normalized
-    process.env.OPENEDITROOM_ONNXRUNTIME_DLL = normalized
+    process.env.DIRECTCUT_ONNXRUNTIME_DLL = normalized
     try {
       const addon = getNativeAddon()
       if (addon?.setOnnxRuntimeDll) addon.setOnnxRuntimeDll(normalized)
@@ -565,7 +568,7 @@ export class DesktopModelManager {
   }
 
   private resolveDownloadUrl(spec: ModelCatalogSpec): { url: string; hasCustomBase: boolean } {
-    const customBase = process.env.OPENEDITROOM_MODEL_BASE_URL?.trim()
+    const customBase = getBrandEnv('MODEL_BASE_URL')
     if (customBase) {
       const cleanBase = customBase.replace(/\/+$/, '')
       const lowBase = cleanBase.toLowerCase()
@@ -623,7 +626,7 @@ export class DesktopModelManager {
       const resp = await fetch(url, {
         signal: ac.signal,
         redirect: 'follow',
-        headers: { 'User-Agent': 'OpenEditroom/1.8.0' }
+        headers: { 'User-Agent': `${BRAND_NAME}/1.8.0` }
       })
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`)

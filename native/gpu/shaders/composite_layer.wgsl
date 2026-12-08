@@ -1,4 +1,4 @@
-// OpenEditroom Multi-Track Compositor Compute Shader (WGSL) — Phase 3.2 Pro Effects
+// DirectCut Multi-Track Compositor Compute Shader (WGSL) — Phase 3.2 Pro Effects
 // Single source of truth for Windows (DX12/Vulkan), macOS (Metal), Linux (Vulkan):
 // aspect-fit + ClipTransform + Chroma Key (spill suppression) + 32^3 Combined LUT (Look/.cube/Grade/HueSat/Levels)
 // + Rounded Feather Mask + Drop Shadow + Wipe + Fade/Dissolve + SourceOver.

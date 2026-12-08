@@ -7,9 +7,9 @@
 
 #include <nlohmann/json.hpp>
 
-#include "openeditroom/types.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 struct HealthIssue {
     std::string id;
@@ -50,4 +50,4 @@ struct HealthCheckReport {
 /// (never deletes unused media unless `prune_unused_media` is true or `"UNUSED_MEDIA"` is in `fix_codes`).
 HealthCheckReport run_project_health_check(Project& project, const HealthCheckOptions& opts = {});
 
-} // namespace openeditroom
+} // namespace directcut

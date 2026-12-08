@@ -1,4 +1,4 @@
-#include "openeditroom/mcp_engine.hpp"
+#include "directcut/mcp_engine.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -26,7 +26,7 @@
 #include <unistd.h>
 #endif
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -369,12 +369,13 @@ void McpHttpServer::handle_client(intptr_t client_fd) {
         return;
     }
 
-    const std::string from_hdr = to_lower_str(headers["x-editroom-from"]);
+    std::string from_hdr = to_lower_str(headers["x-directcut-from"]);
+    if (from_hdr.empty()) from_hdr = to_lower_str(headers["x-editroom-from"]);
     if (from_hdr == "claude-app" && !claude_app_enabled()) {
         const nlohmann::json req_id = req_json.contains("id") ? req_json["id"] : nlohmann::json(nullptr);
         send_http(
             fd, "200 OK",
-            McpEngine::jsonrpc_error(req_id, -32001, "Claude Desktop connection is paused in OpenEditroom.").dump(),
+            McpEngine::jsonrpc_error(req_id, -32001, "Claude Desktop connection is paused in DirectCut.").dump(),
             {{"Content-Type", "application/json"}}
         );
         close_sock(fd);
@@ -428,7 +429,8 @@ LoopbackHttpResponse loopback_http_request(
     const std::string& host_header,
     const std::string& origin_header,
     const std::string& session_id,
-    const std::string& from_header
+    const std::string& from_header,
+    const std::string& from_header_name
 ) {
     LoopbackHttpResponse res;
     ensure_wsa();
@@ -456,7 +458,10 @@ LoopbackHttpResponse loopback_http_request(
         << "Connection: close\r\n";
     if (!origin_header.empty()) req << "Origin: " << origin_header << "\r\n";
     if (!session_id.empty()) req << "Mcp-Session-Id: " << session_id << "\r\n";
-    if (!from_header.empty()) req << "X-Editroom-From: " << from_header << "\r\n";
+    if (!from_header.empty()) {
+        const std::string hdr_key = from_header_name.empty() ? "X-DirectCut-From" : from_header_name;
+        req << hdr_key << ": " << from_header << "\r\n";
+    }
     req << "\r\n" << body;
     send_all(s, req.str());
 
@@ -602,7 +607,7 @@ int run_mcp_stdio_bridge(uint16_t port, const std::string& from_app, const std::
         if (!got_reply && has_id) {
             reply_body = McpEngine::jsonrpc_error(
                 req["id"], -32000,
-                "OpenEditroom isn't answering on 127.0.0.1:" + std::to_string(port) + ". Open OpenEditroom and make sure MCP is enabled."
+                "DirectCut isn't answering on 127.0.0.1:" + std::to_string(port) + ". Open DirectCut and make sure MCP is enabled."
             ).dump();
             got_reply = true;
         }
@@ -611,4 +616,4 @@ int run_mcp_stdio_bridge(uint16_t port, const std::string& from_app, const std::
     return 0;
 }
 
-} // namespace openeditroom
+} // namespace directcut

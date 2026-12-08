@@ -1,4 +1,4 @@
-#include "openeditroom/media_engine.hpp"
+#include "directcut/media_engine.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,7 +20,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -1139,4 +1139,4 @@ size_t DualPreloadDecoder::preloaded_count() const {
     return impl_ ? impl_->loaded.load(std::memory_order_relaxed) : 0;
 }
 
-} // namespace openeditroom
+} // namespace directcut

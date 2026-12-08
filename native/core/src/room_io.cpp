@@ -1,4 +1,4 @@
-#include "openeditroom/room_io.hpp"
+#include "directcut/room_io.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -10,7 +10,7 @@
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 std::string generate_uuid() {
     thread_local std::mt19937_64 rng{std::random_device{}()};
@@ -523,7 +523,7 @@ Clip clip_from_json(const nlohmann::json& j) {
         lv.white = lj.value("white", 255.0);
         if (lj.contains("midtones") && lj["midtones"].is_number()) {
             const double raw_mid = lj["midtones"].get<double>();
-            // Backward-compatibility: legacy OpenEditroom files stored normalized 0.5 for neutral gamma (1.0).
+            // Backward-compatibility: legacy DirectCut files stored normalized 0.5 for neutral gamma (1.0).
             if (std::abs(raw_mid - 0.5) < 1e-6 && !lj.value("midtonesGamma", false)) {
                 lv.midtones = 1.0;
             } else {
@@ -978,4 +978,4 @@ SavedDocument load_room_file(const std::string& file_path) {
     return doc;
 }
 
-} // namespace openeditroom
+} // namespace directcut

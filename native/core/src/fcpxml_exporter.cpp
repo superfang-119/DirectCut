@@ -1,4 +1,4 @@
-#include "openeditroom/fcpxml_exporter.hpp"
+#include "directcut/fcpxml_exporter.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -593,4 +593,4 @@ bool export_fcpxml_1_10(const Project& project, const std::string& title, const 
     }
 }
 
-} // namespace openeditroom
+} // namespace directcut

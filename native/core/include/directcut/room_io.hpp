@@ -3,9 +3,9 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
-#include "openeditroom/types.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 inline std::filesystem::path utf8_to_path(const std::string& s) {
     return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
@@ -36,4 +36,4 @@ void save_room_file(const std::string& file_path, SavedDocument doc);
 /// Reads a .room file and resolves any moved media relative to its parent directory.
 SavedDocument load_room_file(const std::string& file_path);
 
-} // namespace openeditroom
+} // namespace directcut

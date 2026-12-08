@@ -1,4 +1,4 @@
-#include "openeditroom/shared_frame_ring.hpp"
+#include "directcut/shared_frame_ring.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,7 +24,7 @@
 #include <unistd.h>
 #endif
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -77,17 +77,17 @@ std::string sanitize_logical_name(const std::string& raw) {
             clean.push_back('_');
         }
     }
-    if (clean.empty()) clean = "oer_ring";
+    if (clean.empty()) clean = "dc_ring";
     return clean;
 }
 
 #ifdef _WIN32
 std::wstring make_win32_mapping_name(const std::string& logical_name) {
     const std::string clean = sanitize_logical_name(logical_name);
-    std::string full = "Local\\OpenEditroom_" + clean;
+    std::string full = "Local\\DirectCut_SharedFrame_" + clean;
     if (full.size() > 120) {
         std::ostringstream oss;
-        oss << "Local\\OpenEditroom_" << std::hex << fnv1a64(logical_name);
+        oss << "Local\\DirectCut_SharedFrame_" << std::hex << fnv1a64(logical_name);
         full = oss.str();
     }
     std::wstring out;
@@ -100,10 +100,10 @@ std::string make_posix_shm_name(const std::string& logical_name) {
     // macOS limits POSIX shm names to 31 bytes including leading '/' and trailing NUL.
     const std::string clean = sanitize_logical_name(logical_name);
     if (clean.size() <= 22) {
-        return "/oer_" + clean;
+        return "/dc_" + clean;
     }
     std::ostringstream oss;
-    oss << "/oer_" << std::hex << fnv1a64(logical_name);
+    oss << "/dc_" << std::hex << fnv1a64(logical_name);
     return oss.str();
 }
 #endif
@@ -513,4 +513,4 @@ SharedTextureCapability probe_gpu_shared_texture_support(const GpuAdapterSummary
     return cap;
 }
 
-} // namespace openeditroom
+} // namespace directcut

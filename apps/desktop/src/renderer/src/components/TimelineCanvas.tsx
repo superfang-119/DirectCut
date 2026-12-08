@@ -31,6 +31,7 @@ import {
   trackRowYBounds,
   tracksTopOffset
 } from '../utils/timelineLayout'
+import { isSupportedProjectFilePath } from '../../../shared/brand'
 
 interface TimelineCanvasProps {
   language: AppLanguage
@@ -2433,9 +2434,9 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
 
   const handleDragOver = (e: React.DragEvent): void => {
     const hasAssetType =
-      e.dataTransfer.types.includes('application/x-openeditroom-asset') ||
-      e.dataTransfer.types.includes('application/x-openeditroom-assets')
-    const hasGenerator = e.dataTransfer.types.includes('application/x-openeditroom-generator')
+      e.dataTransfer.types.includes('application/x-directcut-asset') ||
+      e.dataTransfer.types.includes('application/x-directcut-assets')
+    const hasGenerator = e.dataTransfer.types.includes('application/x-directcut-generator')
     const hasExternalFiles = e.dataTransfer.types.includes('Files')
     const dragAsset = draggingAssetRef.current
     if (!hasAssetType && !hasGenerator && !dragAsset && !hasExternalFiles) return
@@ -2492,7 +2493,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return { startSec, trackId: resolved?.trackId }
     }
 
-    const genKind = e.dataTransfer.getData('application/x-openeditroom-generator')
+    const genKind = e.dataTransfer.getData('application/x-directcut-generator')
     if (genKind === 'text' || genKind === 'solid') {
       e.preventDefault()
       e.stopPropagation()
@@ -2504,8 +2505,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       return
     }
 
-    const multiRaw = e.dataTransfer.getData('application/x-openeditroom-assets')
-    const singleId = e.dataTransfer.getData('application/x-openeditroom-asset') || draggingAssetRef.current?.id
+    const multiRaw = e.dataTransfer.getData('application/x-directcut-assets')
+    const singleId = e.dataTransfer.getData('application/x-directcut-asset') || draggingAssetRef.current?.id
 
     if (multiRaw) {
       e.preventDefault()
@@ -2552,9 +2553,9 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       snapLineXRef.current = null
       requestDynamicFrameRef.current()
       const paths = files
-        .map((f) => window.openEditroom?.getPathForFile(f) || (f as File & { path?: string }).path || '')
+        .map((f) => window.directCut?.getPathForFile(f) || (f as File & { path?: string }).path || '')
         .filter(Boolean)
-      const roomFile = paths.find((p) => /\.(room|cutplay)$/i.test(p))
+      const roomFile = paths.find((p) => isSupportedProjectFilePath(p))
       if (roomFile) {
         onOpenExternalRoomFile?.(roomFile)
         return
@@ -2791,7 +2792,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             type="button"
             className="insp-sec-menu-item"
             onClick={() => {
-              void window.openEditroom?.copyText?.(captionMenu.block.text)
+              void window.directCut?.copyText?.(captionMenu.block.text)
               setCaptionMenu(null)
             }}
           >

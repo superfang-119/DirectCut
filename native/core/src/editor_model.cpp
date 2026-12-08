@@ -1,11 +1,11 @@
-#include "openeditroom/editor_model.hpp"
+#include "directcut/editor_model.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <queue>
 #include <unordered_map>
 
-namespace openeditroom {
+namespace directcut {
 
 EditorModel::EditorModel(Project initial) : project_(std::move(initial)) {
     project_.sanitize();
@@ -493,4 +493,4 @@ bool EditorModel::close_all_gaps(const std::string& track_id) {
     });
 }
 
-} // namespace openeditroom
+} // namespace directcut

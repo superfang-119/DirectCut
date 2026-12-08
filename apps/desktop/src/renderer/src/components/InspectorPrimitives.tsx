@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { AppLanguage } from '../i18n'
 import { getWaveBTranslations } from '../i18nWaveB'
+import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
 
 interface ParamValueInputProps {
   value: number
@@ -123,13 +124,9 @@ interface CollapsibleSectionProps {
 }
 
 function readFoldPref(id: string, defaultOpen: boolean): boolean {
-  try {
-    const raw = window.localStorage.getItem(`openeditroom.inspFold.${id}`)
-    if (raw === '0') return false
-    if (raw === '1') return true
-  } catch {
-    // ignore
-  }
+  const raw = readBrandStorage(`directcut.inspFold.${id}`, `openeditroom.inspFold.${id}`)
+  if (raw === '0') return false
+  if (raw === '1') return true
   return defaultOpen
 }
 
@@ -163,11 +160,7 @@ export const CollapsibleSection: React.FC<CollapsibleSectionProps> = ({
   const toggle = (): void => {
     setOpen((prev) => {
       const next = !prev
-      try {
-        window.localStorage.setItem(`openeditroom.inspFold.${id}`, next ? '1' : '0')
-      } catch {
-        // ignore
-      }
+      writeBrandStorage(`directcut.inspFold.${id}`, next ? '1' : '0')
       return next
     })
   }
@@ -276,8 +269,8 @@ export const FontPicker: React.FC<FontPickerProps> = ({ value, language, onChang
 
   useEffect(() => {
     if (!open) return
-    if (!cachedFontList && window.openEditroom?.listSystemFonts) {
-      void window.openEditroom.listSystemFonts().then((list) => {
+    if (!cachedFontList && window.directCut?.listSystemFonts) {
+      void window.directCut.listSystemFonts().then((list) => {
         if (Array.isArray(list) && list.length > 0) {
           cachedFontList = list
           setFonts(list)

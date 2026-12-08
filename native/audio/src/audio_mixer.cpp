@@ -1,5 +1,5 @@
-#include "openeditroom/audio_engine.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/audio_engine.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -1576,4 +1576,4 @@ void AudioMixerCore::render_block(
     render_resolved_clips(resolved, track_ids, start_sample, out_interleaved, frame_count, meter_out, nullptr);
 }
 
-} // namespace openeditroom
+} // namespace directcut

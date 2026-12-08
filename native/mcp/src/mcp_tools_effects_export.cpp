@@ -2,7 +2,7 @@
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 using namespace mcp_detail;
 
@@ -413,7 +413,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             const std::string out_path = resolve_export_file(".fcpxml");
             const std::string base = trim_str(args.value("name", project_title_));
             std::string err;
-            const bool ok = export_fcpxml_1_10(p, base.empty() ? "OpenEditroom" : base, out_path, &err);
+            const bool ok = export_fcpxml_1_10(p, base.empty() ? "DirectCut" : base, out_path, &err);
             ExportJobRecord rec;
             rec.job_id = generate_uuid();
             rec.output_path = out_path;
@@ -1272,4 +1272,4 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
     return std::nullopt;
 }
 
-} // namespace openeditroom
+} // namespace directcut

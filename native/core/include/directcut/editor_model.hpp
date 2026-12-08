@@ -5,9 +5,9 @@
 #include <string>
 #include <vector>
 
-#include "openeditroom/types.hpp"
+#include "directcut/types.hpp"
 
-namespace openeditroom {
+namespace directcut {
 
 /// Core non-linear editor state machine with 200-step value-snapshot Undo/Redo,
 /// live-edit coalescing, split, ripple delete, Sticky Edges 24-step bisection, and gap closing.
@@ -82,4 +82,4 @@ private:
     void push_undo(const Project& prev);
 };
 
-} // namespace openeditroom
+} // namespace directcut

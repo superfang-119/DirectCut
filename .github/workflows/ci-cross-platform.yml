@@ -96,7 +96,7 @@ jobs:
           rm -f third_party/wgpu.zip
           # FFmpeg headers & libs are resolved natively via pkg-config in native/CMakeLists.txt
 
-      - name: Build native openeditroom-cli & run selftest (Windows)
+      - name: Build native directcut-cli & run selftest (Windows)
         if: matrix.platform == 'win'
         shell: pwsh
         run: |
@@ -109,7 +109,7 @@ jobs:
           pnpm run build:addon
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build native openeditroom-cli & run selftest (macOS / Linux)
+      - name: Build native directcut-cli & run selftest (macOS / Linux)
         if: matrix.platform != 'win'
         shell: bash
         run: |
@@ -124,20 +124,20 @@ jobs:
           fi
           cmake -S native -B native/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DOPENEDITROOM_BUILD_CLI=ON \
-            -DOPENEDITROOM_BUILD_ADDON=OFF \
+            -DDIRECTCUT_BUILD_CLI=ON \
+            -DDIRECTCUT_BUILD_ADDON=OFF \
             "${EXTRA_CMAKE_ARGS[@]}"
-          cmake --build native/build --target openeditroom-cli -j 4
+          cmake --build native/build --target directcut-cli -j 4
           if [[ "${{ matrix.platform }}" == "mac" ]]; then
             DYLD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:$(brew --prefix ffmpeg)/lib:${DYLD_LIBRARY_PATH:-}" \
-              ./native/build/cli/openeditroom-cli --selftest
+              ./native/build/cli/directcut-cli --selftest
           else
             LD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:${LD_LIBRARY_PATH:-}" \
-              ./native/build/cli/openeditroom-cli --selftest
+              ./native/build/cli/directcut-cli --selftest
           fi
           pnpm exec cmake-js compile -d native -O native/build-addon \
-            --CDOPENEDITROOM_BUILD_ADDON=ON \
-            --CDOPENEDITROOM_BUILD_CLI=OFF \
+            --CDDIRECTCUT_BUILD_ADDON=ON \
+            --CDDIRECTCUT_BUILD_CLI=OFF \
             "${EXTRA_CMAKE_JS_ARGS[@]}"
 
       - name: Verify icons, desktop unit tests, typecheck, build & release preflight
@@ -145,7 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/make-icon.mjs --check
-          pnpm --filter @openeditroom/desktop test
-          pnpm --filter @openeditroom/desktop typecheck
-          pnpm --filter @openeditroom/desktop build
+          pnpm --filter @directcut/desktop test
+          pnpm --filter @directcut/desktop typecheck
+          pnpm --filter @directcut/desktop build
           node scripts/release.mjs --dry-run

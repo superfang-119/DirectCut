@@ -350,7 +350,7 @@ const EN_EXTRA: ExtraTranslationDict = {
   settingsWhisperBin: 'Whisper CLI Executable',
   settingsWhisperModel: 'Whisper Model (.bin)',
   browse: 'Browse...',
-  autoDetectPlaceholder: 'Auto-detect (PATH / OPENEDITROOM_WHISPER_BIN)',
+  autoDetectPlaceholder: 'Auto-detect (PATH / DIRECTCUT_WHISPER_BIN)',
 
   exportTitle: 'Export & Mastering',
   exportFormat: 'Format',
@@ -559,7 +559,7 @@ const EN_EXTRA: ExtraTranslationDict = {
     { label: 'Dissolve All', prompt: 'Add 0.5s dissolve to all clips' },
     { label: 'Cut Silences', prompt: 'Remove silences' },
     { label: 'Show Guides', prompt: 'Show safe guides' },
-    { label: 'Add Title', prompt: 'Add title "OpenEditroom" at @playhead' }
+    { label: 'Add Title', prompt: 'Add title "DirectCut" at @playhead' }
   ],
 
   casesModalTitle: 'Community Case Library',
@@ -668,7 +668,7 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
   settingsWhisperBin: 'Whisper CLI 程序路径',
   settingsWhisperModel: 'Whisper 模型文件 (.bin)',
   browse: '浏览...',
-  autoDetectPlaceholder: '留空自动发现 (PATH / OPENEDITROOM_WHISPER_BIN)',
+  autoDetectPlaceholder: '留空自动发现 (PATH / DIRECTCUT_WHISPER_BIN)',
 
   exportTitle: '导出与母带封装',
   exportFormat: '输出格式',
@@ -877,7 +877,7 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
     { label: '全部叠化转场', prompt: '全部加叠化转场 0.5s' },
     { label: '去静音', prompt: '去静音' },
     { label: '开启参考线', prompt: '显示参考线' },
-    { label: '加标题', prompt: '在 @playhead 加标题 "OpenEditroom"' }
+    { label: '加标题', prompt: '在 @playhead 加标题 "DirectCut"' }
   ],
 
   casesModalTitle: '社区实战案例库',
@@ -986,7 +986,7 @@ const JA_EXTRA: ExtraTranslationDict = {
   settingsWhisperBin: 'Whisper CLI 実行ファイル',
   settingsWhisperModel: 'Whisper モデル (.bin)',
   browse: '参照...',
-  autoDetectPlaceholder: '自動検出 (PATH / OPENEDITROOM_WHISPER_BIN)',
+  autoDetectPlaceholder: '自動検出 (PATH / DIRECTCUT_WHISPER_BIN)',
 
   exportTitle: '書き出し・マスタリング',
   exportFormat: 'フォーマット',
@@ -1195,7 +1195,7 @@ const JA_EXTRA: ExtraTranslationDict = {
     { label: '全ディゾルブ', prompt: 'Add 0.5s dissolve to all clips' },
     { label: '無音カット', prompt: 'Remove silences' },
     { label: 'ガイド表示', prompt: 'Show safe guides' },
-    { label: 'タイトル追加', prompt: 'Add title "OpenEditroom" at @playhead' }
+    { label: 'タイトル追加', prompt: 'Add title "DirectCut" at @playhead' }
   ],
 
   casesModalTitle: 'コミュニティ事例ライブラリ',
@@ -1304,7 +1304,7 @@ const FR_EXTRA: ExtraTranslationDict = {
   settingsWhisperBin: 'Exécutable Whisper CLI',
   settingsWhisperModel: 'Modèle Whisper (.bin)',
   browse: 'Parcourir...',
-  autoDetectPlaceholder: 'Détection auto (PATH / OPENEDITROOM_WHISPER_BIN)',
+  autoDetectPlaceholder: 'Détection auto (PATH / DIRECTCUT_WHISPER_BIN)',
 
   exportTitle: 'Exportation & Mastering',
   exportFormat: 'Format',
@@ -1513,7 +1513,7 @@ const FR_EXTRA: ExtraTranslationDict = {
     { label: 'Fondu partout', prompt: 'Add 0.5s dissolve to all clips' },
     { label: 'Couper silences', prompt: 'Remove silences' },
     { label: 'Repères', prompt: 'Show safe guides' },
-    { label: 'Ajouter titre', prompt: 'Add title "OpenEditroom" at @playhead' }
+    { label: 'Ajouter titre', prompt: 'Add title "DirectCut" at @playhead' }
   ],
 
   casesModalTitle: 'Bibliothèque de Cas Communautaires',
@@ -1622,7 +1622,7 @@ const DE_EXTRA: ExtraTranslationDict = {
   settingsWhisperBin: 'Whisper CLI Programm',
   settingsWhisperModel: 'Whisper Modell (.bin)',
   browse: 'Durchsuchen...',
-  autoDetectPlaceholder: 'Automatisch (PATH / OPENEDITROOM_WHISPER_BIN)',
+  autoDetectPlaceholder: 'Automatisch (PATH / DIRECTCUT_WHISPER_BIN)',
 
   exportTitle: 'Export & Mastering',
   exportFormat: 'Format',
@@ -1831,7 +1831,7 @@ const DE_EXTRA: ExtraTranslationDict = {
     { label: 'Alle Blenden', prompt: 'Add 0.5s dissolve to all clips' },
     { label: 'Stille entfernen', prompt: 'Remove silences' },
     { label: 'Hilfslinien', prompt: 'Show safe guides' },
-    { label: 'Titel einfügen', prompt: 'Add title "OpenEditroom" at @playhead' }
+    { label: 'Titel einfügen', prompt: 'Add title "DirectCut" at @playhead' }
   ],
 
   casesModalTitle: 'Community-Fallstudien',
@@ -1940,7 +1940,7 @@ const KO_EXTRA: ExtraTranslationDict = {
   settingsWhisperBin: 'Whisper CLI 실행 파일',
   settingsWhisperModel: 'Whisper 모델 (.bin)',
   browse: '찾아보기...',
-  autoDetectPlaceholder: '자동 탐지 (PATH / OPENEDITROOM_WHISPER_BIN)',
+  autoDetectPlaceholder: '자동 탐지 (PATH / DIRECTCUT_WHISPER_BIN)',
 
   exportTitle: '내보내기 및 마스터링',
   exportFormat: '포맷',
@@ -2149,7 +2149,7 @@ const KO_EXTRA: ExtraTranslationDict = {
     { label: '전체 디졸브', prompt: 'Add 0.5s dissolve to all clips' },
     { label: '무음 제거', prompt: 'Remove silences' },
     { label: '가이드 표시', prompt: 'Show safe guides' },
-    { label: '타이틀 추가', prompt: 'Add title "OpenEditroom" at @playhead' }
+    { label: '타이틀 추가', prompt: 'Add title "DirectCut" at @playhead' }
   ],
 
   casesModalTitle: '커뮤니티 실전 사례 라이브러리',

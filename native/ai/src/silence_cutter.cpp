@@ -1,4 +1,4 @@
-#include "openeditroom/ai_engine.hpp"
+#include "directcut/ai_engine.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -6,7 +6,7 @@
 #include <set>
 #include <unordered_map>
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -329,4 +329,4 @@ SilenceCutReport remove_silences_in_project(
     return report;
 }
 
-} // namespace openeditroom
+} // namespace directcut

@@ -47,7 +47,7 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
 
   const runScan = useCallback(
     async (withLoudness: boolean) => {
-      if (!window.openEditroom?.runProjectHealthCheck) {
+      if (!window.directCut?.runProjectHealthCheck) {
         setError('Health check bridge unavailable')
         return
       }
@@ -55,7 +55,7 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
       setError('')
       try {
         const roomJson = JSON.stringify({ version: 1, project })
-        const res = await window.openEditroom.runProjectHealthCheck(roomJson, {
+        const res = await window.directCut.runProjectHealthCheck(roomJson, {
           auto_fix: false,
           check_loudness: withLoudness
         })
@@ -80,13 +80,13 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
   const dialogRef = useDialogA11y(true, onClose, { busy: fixing })
 
   const handleAutoFix = async (fixCodes?: string[]): Promise<void> => {
-    if (!window.openEditroom?.runProjectHealthCheck || fixing) return
+    if (!window.directCut?.runProjectHealthCheck || fixing) return
     setFixing(true)
     setError('')
     setStatusMsg('')
     try {
       const roomJson = JSON.stringify({ version: 1, project })
-      const res = await window.openEditroom.runProjectHealthCheck(roomJson, {
+      const res = await window.directCut.runProjectHealthCheck(roomJson, {
         auto_fix: true,
         fix_codes: fixCodes,
         prune_unused_media: Boolean(pruneUnused || fixCodes?.includes('UNUSED_MEDIA')),
@@ -115,12 +115,12 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
   }
 
   const handleRelinkFile = async (assetId: string): Promise<void> => {
-    if (!window.openEditroom?.relinkMediaFileDialog || fixing) return
+    if (!window.directCut?.relinkMediaFileDialog || fixing) return
     setFixing(true)
     setError('')
     setStatusMsg('')
     try {
-      const res = await window.openEditroom.relinkMediaFileDialog(assetId)
+      const res = await window.directCut.relinkMediaFileDialog(assetId)
       if (res.canceled) return
       if (!res.ok) {
         setError(res.error || 'Relink failed')
@@ -141,12 +141,12 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
   }
 
   const handleRelinkFolder = async (): Promise<void> => {
-    if (!window.openEditroom?.relinkMediaDirDialog || fixing) return
+    if (!window.directCut?.relinkMediaDirDialog || fixing) return
     setFixing(true)
     setError('')
     setStatusMsg('')
     try {
-      const res = await window.openEditroom.relinkMediaDirDialog()
+      const res = await window.directCut.relinkMediaDirDialog()
       if (res.canceled) return
       if (!res.ok) {
         setError(res.error || 'Relink folder failed')

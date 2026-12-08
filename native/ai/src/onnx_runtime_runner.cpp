@@ -1,5 +1,5 @@
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,7 +33,7 @@ using OerOrtChar = char;
 
 namespace fs = std::filesystem;
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -295,7 +295,7 @@ struct OrtRuntimeEngine {
             if (p.empty()) return;
             if (std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p);
         };
-        if (const char* env_p = std::getenv("OPENEDITROOM_ONNXRUNTIME_DLL"); env_p && *env_p) {
+        if (const std::string env_p = get_env_directcut("ONNXRUNTIME_DLL"); !env_p.empty()) {
             push_unique(env_p);
         }
         if (!custom_dll_path.empty()) {
@@ -382,7 +382,7 @@ struct OrtRuntimeEngine {
         }
 
         OrtEnv* new_env = nullptr;
-        OrtStatus* st = loaded_api->CreateEnv(OER_ORT_LOGGING_ERROR, "OpenEditroom", &new_env);
+        OrtStatus* st = loaded_api->CreateEnv(OER_ORT_LOGGING_ERROR, "DirectCut", &new_env);
         if (st || !new_env) {
             if (st && loaded_api->ReleaseStatus) loaded_api->ReleaseStatus(st);
 #ifdef _WIN32
@@ -456,8 +456,7 @@ struct OrtRuntimeEngine {
     }
 
     bool ensure_loaded_locked() {
-        const char* env_p = std::getenv("OPENEDITROOM_ONNXRUNTIME_DLL");
-        const std::string cur_env = (env_p && *env_p) ? std::string(env_p) : std::string();
+        const std::string cur_env = get_env_directcut("ONNXRUNTIME_DLL");
         if (probed && cur_env == last_env_override) {
             return api != nullptr && env != nullptr;
         }
@@ -1003,7 +1002,7 @@ std::vector<uint8_t> build_minimal_test_onnx_model_bytes() {
     pb_write_bytes(graph, 1, n_mul.data(), n_mul.size());
     pb_write_bytes(graph, 1, n_add.data(), n_add.size());
     pb_write_bytes(graph, 1, n_relu.data(), n_relu.size());
-    pb_write_string(graph, 2, "openeditroom_affine_relu");
+    pb_write_string(graph, 2, "directcut_affine_relu");
     pb_write_bytes(graph, 5, init_c2.data(), init_c2.size());
     pb_write_bytes(graph, 5, init_c1.data(), init_c1.size());
     pb_write_bytes(graph, 11, vi_x.data(), vi_x.size());
@@ -1017,7 +1016,7 @@ std::vector<uint8_t> build_minimal_test_onnx_model_bytes() {
     // ModelProto: int64 ir_version = 1 (7); string producer_name = 2; GraphProto graph = 7; repeated OperatorSetIdProto opset_import = 8;
     std::vector<uint8_t> model;
     pb_write_int64(model, 1, 7);
-    pb_write_string(model, 2, "OpenEditroom");
+    pb_write_string(model, 2, "DirectCut");
     pb_write_bytes(model, 7, graph.data(), graph.size());
     pb_write_bytes(model, 8, opset.data(), opset.size());
     return model;
@@ -1348,4 +1347,4 @@ bool score_aesthetic_onnx(
     return true;
 }
 
-} // namespace openeditroom
+} // namespace directcut

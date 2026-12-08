@@ -1,5 +1,5 @@
-#include "openeditroom/color_grade.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/color_grade.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -1014,4 +1014,4 @@ VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t h
     return sc;
 }
 
-} // namespace openeditroom
+} // namespace directcut

@@ -1,7 +1,7 @@
-#include "openeditroom/magic_fastpath.hpp"
-#include "openeditroom/ai_engine.hpp"
-#include "openeditroom/media_engine.hpp"
-#include "openeditroom/room_io.hpp"
+#include "directcut/magic_fastpath.hpp"
+#include "directcut/ai_engine.hpp"
+#include "directcut/media_engine.hpp"
+#include "directcut/room_io.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace openeditroom {
+namespace directcut {
 
 namespace {
 
@@ -3315,7 +3315,7 @@ MagicFastPathPlan plan_magic_single_intent(
 
     // 10. Add Title / Captions / Split / Marker
     if (contains_any(low, {"add title", "add a title", "title ", "title:", "title\"", "\xE5\x8A\xA0\xE6\xA0\x87\xE9\xA2\x98", "\xE6\xB7\xBB\xE5\x8A\xA0\xE6\xA0\x87\xE9\xA2\x98", "\xE6\x8F\x92\xE5\x85\xA5\xE6\xA0\x87\xE9\xA2\x98"})) {
-        const std::string text = extract_quoted_text(prompt).value_or("OpenEditroom");
+        const std::string text = extract_quoted_text(prompt).value_or("DirectCut");
         // Count UTF-8 codepoints for adaptive reading duration (2.5s..6.0s, clamped to timeline end when non-empty).
         size_t codepoints = 0;
         for (unsigned char ch : text) {
@@ -5321,4 +5321,4 @@ MagicFastPathPlan compile_structured_intent_slots(
     return plan;
 }
 
-} // namespace openeditroom
+} // namespace directcut

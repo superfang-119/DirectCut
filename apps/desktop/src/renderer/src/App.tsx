@@ -71,6 +71,7 @@ import {
   type ShortcutActionId
 } from './utils/shortcuts'
 import { mapProviderToMagicEngine, resolveShortcutActionId } from '../../shared/mcpBridgeHelpers'
+import { readBrandStorage, writeBrandStorage } from '../../shared/brand'
 
 // Lazy-loaded heavy modals & command bar (split into on-demand async chunks to slash startup JS)
 const CaseLibraryModal = React.lazy(() => import('./components/CaseLibraryModal').then((m) => ({ default: m.CaseLibraryModal })))
@@ -86,12 +87,12 @@ type ShuttleRate = -4 | -2 | -1 | 0 | 1 | 2 | 4
 const PREVIEW_MAX_EDGE = 1280
 const PREVIEW_MAX_PIXELS = 1280 * 720
 const LIVE_SYNC_THROTTLE_MS = 33
-const LAYOUT_STORAGE_KEY = 'openeditroom.layout.v1'
+const LAYOUT_STORAGE_KEY = 'directcut.layout.v1'
 const isWindowsPlatform = typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent)
 
 function loadPersistedLayout(): { libWidth?: number; timelineHeight?: number } {
   try {
-    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY)
+    const raw = readBrandStorage(LAYOUT_STORAGE_KEY, 'openeditroom.layout.v1')
     if (!raw) return {}
     const parsed = JSON.parse(raw) as Record<string, unknown>
     const out: { libWidth?: number; timelineHeight?: number } = {}
@@ -210,12 +211,8 @@ export function App(): React.ReactElement {
   const [hideMagic, setHideMagic] = useState(false)
   const [magicEngine, setMagicEngine] = useState<'local' | 'cli' | 'api'>('local')
   const [magicEffort, setMagicEffort] = useState<'low' | 'medium' | 'high'>(() => {
-    try {
-      const saved = window.localStorage.getItem('openeditroom.magicEffort.v1')
-      return saved === 'low' || saved === 'high' ? saved : 'medium'
-    } catch {
-      return 'medium'
-    }
+    const saved = readBrandStorage('directcut.magicEffort.v1', 'openeditroom.magicEffort.v1')
+    return saved === 'low' || saved === 'high' ? saved : 'medium'
   })
   const [showGuides, setShowGuides] = useState(false)
   const [overlayEnabled, setOverlayEnabled] = useState(true)
@@ -361,7 +358,7 @@ export function App(): React.ReactElement {
 
   const applyFullscreenViewer = useCallback((next: boolean) => {
     setFullscreenViewer(next)
-    void window.openEditroom?.setWindowFullscreen?.(next)
+    void window.directCut?.setWindowFullscreen?.(next)
   }, [])
 
   const toggleFullscreenViewer = useCallback(() => {
@@ -399,7 +396,7 @@ export function App(): React.ReactElement {
   }, [project.width, project.height, fullscreenViewer])
 
   useEffect(() => {
-    void window.openEditroom?.reportPreviewBackend?.(previewBackend)
+    void window.directCut?.reportPreviewBackend?.(previewBackend)
   }, [previewBackend])
 
   useEffect(() => {
@@ -411,7 +408,7 @@ export function App(): React.ReactElement {
 
   // Zero-React-re-render preview painter: WebGL2 texSubImage2D GPU direct upload (with 2D fallback) + scope bus!
   const paintPreviewAt = useCallback(async (timeSec: number) => {
-    if (!window.openEditroom) return
+    if (!window.directCut) return
     if (renderInFlightRef.current) {
       pendingRenderTimeRef.current = timeSec
       return
@@ -423,7 +420,7 @@ export function App(): React.ReactElement {
         projectDimsRef.current.height,
         viewerCssSizeRef.current
       )
-      const frame = await window.openEditroom.renderFrame(timeSec, reqW, reqH)
+      const frame = await window.directCut.renderFrame(timeSec, reqW, reqH)
       const canvas = previewCanvasRef.current
       if (frame && canvas) {
         if (!webglPresenterRef.current) {
@@ -467,7 +464,7 @@ export function App(): React.ReactElement {
         return
       }
       setSourcePreviewBadge({ kind, label: label || `${asset.name} · ${timeSec.toFixed(2)}s` })
-      const api = window.openEditroom
+      const api = window.directCut
       if (!api?.renderAssetFrame) return
       try {
         const { w: reqW, h: reqH } = computePreviewRenderSize(
@@ -501,7 +498,7 @@ export function App(): React.ReactElement {
       } else {
         void paintPreviewAt(timeSec)
         if (scrubAudio && audioScrubOnRef.current && !isPlaying) {
-          void window.openEditroom?.audioControl('scrub', timeSec).then((snap) => {
+          void window.directCut?.audioControl('scrub', timeSec).then((snap) => {
             if (snap) paintPerTrackLedMeters(snap.tracks)
           })
         }
@@ -527,7 +524,7 @@ export function App(): React.ReactElement {
       } catch {
         // ignore
       }
-      void window.openEditroom?.setAppPrefs?.({ language: nextLang })
+      void window.directCut?.setAppPrefs?.({ language: nextLang })
       if (!fromMcp) showToast(getTranslations(nextLang).languageSwitched, 2200)
     },
     [showToast]
@@ -535,7 +532,7 @@ export function App(): React.ReactElement {
 
   const handleChangeTheme = useCallback((nextTheme: ThemeMode) => {
     setTheme(nextTheme)
-    void window.openEditroom?.setAppPrefs?.({ theme: nextTheme })
+    void window.directCut?.setAppPrefs?.({ theme: nextTheme })
   }, [])
 
   const handleCycleTheme = useCallback(() => {
@@ -545,17 +542,17 @@ export function App(): React.ReactElement {
 
   const handleChangeTimeStyle = useCallback((nextStyle: TimeDisplayStyle) => {
     setTimeStyle(nextStyle)
-    void window.openEditroom?.setAppPrefs?.({ timeStyle: nextStyle })
+    void window.directCut?.setAppPrefs?.({ timeStyle: nextStyle })
   }, [])
 
   const handleToggleAutoSave = useCallback((next: boolean) => {
     setAutoSaveEnabled(next)
-    void window.openEditroom?.setAppPrefs?.({ autoSave: next })
+    void window.directCut?.setAppPrefs?.({ autoSave: next })
   }, [])
 
   const handleToggleHideMagic = useCallback((next: boolean) => {
     setHideMagic(next)
-    void window.openEditroom?.setAppPrefs?.({ hideMagic: next })
+    void window.directCut?.setAppPrefs?.({ hideMagic: next })
   }, [])
 
   const updateReadout = useCallback(
@@ -634,7 +631,7 @@ export function App(): React.ReactElement {
   const stopPlayback = useCallback(async () => {
     setShuttleRate(0)
     setIsPlaying(false)
-    await window.openEditroom?.audioControl('pause')
+    await window.directCut?.audioControl('pause')
     paintPerTrackLedMeters(null)
     updateReadout(playheadRef.current, 0, 0)
   }, [updateReadout])
@@ -803,14 +800,14 @@ export function App(): React.ReactElement {
 
   // Native engine & MCP IPC subscriptions
   useEffect(() => {
-    if (!window.openEditroom) return
-    void window.openEditroom.getEngineStatus().then(setEngineStatus)
-    void window.openEditroom.getMcpStatus().then(setMcpStatus)
-    void window.openEditroom.getExportQueue?.().then((jobs) => {
+    if (!window.directCut) return
+    void window.directCut.getEngineStatus().then(setEngineStatus)
+    void window.directCut.getMcpStatus().then(setMcpStatus)
+    void window.directCut.getExportQueue?.().then((jobs) => {
       if (Array.isArray(jobs)) setExportJobs(jobs)
     })
 
-    const offProj = window.openEditroom.onMcpProjectUpdated((roomJson) => {
+    const offProj = window.directCut.onMcpProjectUpdated((roomJson) => {
       try {
         const parsed = JSON.parse(roomJson)
         const nextProj = normalizeLoadedProject((parsed.project ?? parsed) as Project)
@@ -829,26 +826,26 @@ export function App(): React.ReactElement {
         // ignore
       }
     })
-    const offPlay = window.openEditroom.onMcpPlayback(({ action, time }) => {
+    const offPlay = window.directCut.onMcpPlayback(({ action, time }) => {
       if (action === 'seek') {
         playheadRef.current = time
         timelineRef.current?.invalidateDynamic()
         updateReadoutRef.current(time, 0, 0)
-        void window.openEditroom.audioControl('seek', time)
+        void window.directCut.audioControl('seek', time)
         void paintPreviewAt(time)
       } else if (action === 'play') {
-        void window.openEditroom.audioControl('play')
+        void window.directCut.audioControl('play')
         setShuttleRate(1)
         setIsPlaying(true)
       } else if (action === 'pause') {
-        void window.openEditroom.audioControl('pause')
+        void window.directCut.audioControl('pause')
         setShuttleRate(0)
         setIsPlaying(false)
         updateReadoutRef.current(playheadRef.current, 0, 0)
       }
     })
-    const offStatus = window.openEditroom.onMcpStatusChanged(setMcpStatus)
-    const offUi = window.openEditroom.onMcpUiPatched?.((patch) => {
+    const offStatus = window.directCut.onMcpStatusChanged(setMcpStatus)
+    const offUi = window.directCut.onMcpUiPatched?.((patch) => {
       if ('selected_clip_id' in patch) {
         const sid = typeof patch.selected_clip_id === 'string' ? patch.selected_clip_id : null
         pendingMcpUiRef.current.set('selected_clip_id', sid)
@@ -867,7 +864,7 @@ export function App(): React.ReactElement {
       ) {
         pendingMcpUiRef.current.set('theme', patch.theme)
         setTheme(patch.theme)
-        void window.openEditroom?.setAppPrefs?.({ theme: patch.theme })
+        void window.directCut?.setAppPrefs?.({ theme: patch.theme })
       }
       if (typeof patch.language === 'string') {
         const normLang = normalizeLanguage(patch.language)
@@ -916,17 +913,17 @@ export function App(): React.ReactElement {
       if (patch.time_style === 'timecode' || patch.time_style === 'seconds') {
         pendingMcpUiRef.current.set('time_style', patch.time_style)
         setTimeStyle(patch.time_style)
-        void window.openEditroom?.setAppPrefs?.({ timeStyle: patch.time_style })
+        void window.directCut?.setAppPrefs?.({ timeStyle: patch.time_style })
       }
       if (typeof patch.auto_save === 'boolean') {
         pendingMcpUiRef.current.set('auto_save', patch.auto_save)
         setAutoSaveEnabled(patch.auto_save)
-        void window.openEditroom?.setAppPrefs?.({ autoSave: patch.auto_save })
+        void window.directCut?.setAppPrefs?.({ autoSave: patch.auto_save })
       }
       if (typeof patch.hide_magic === 'boolean') {
         pendingMcpUiRef.current.set('hide_magic', patch.hide_magic)
         setHideMagic(patch.hide_magic)
-        void window.openEditroom?.setAppPrefs?.({ hideMagic: patch.hide_magic })
+        void window.directCut?.setAppPrefs?.({ hideMagic: patch.hide_magic })
       }
       if (typeof patch.audio_scrub === 'boolean') {
         pendingMcpUiRef.current.set('audio_scrub', patch.audio_scrub)
@@ -943,17 +940,13 @@ export function App(): React.ReactElement {
       if (patch.magic_engine === 'local' || patch.magic_engine === 'cli' || patch.magic_engine === 'api') {
         pendingMcpUiRef.current.set('magic_engine', patch.magic_engine)
         setMagicEngine(patch.magic_engine)
-        window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { engine: patch.magic_engine } }))
+        window.dispatchEvent(new CustomEvent('directcut:magic-config-sync', { detail: { engine: patch.magic_engine } }))
       }
       if (patch.magic_effort === 'low' || patch.magic_effort === 'medium' || patch.magic_effort === 'high') {
         pendingMcpUiRef.current.set('magic_effort', patch.magic_effort)
         setMagicEffort(patch.magic_effort)
-        try {
-          window.localStorage.setItem('openeditroom.magicEffort.v1', patch.magic_effort)
-        } catch {
-          // ignore
-        }
-        window.dispatchEvent(new CustomEvent('openeditroom:magic-config-sync', { detail: { effort: patch.magic_effort } }))
+        writeBrandStorage('directcut.magicEffort.v1', patch.magic_effort)
+        window.dispatchEvent(new CustomEvent('directcut:magic-config-sync', { detail: { effort: patch.magic_effort } }))
       }
       if (
         patch.modal === 'none' ||
@@ -987,19 +980,19 @@ export function App(): React.ReactElement {
         showToast(patch.toast, 3600)
       }
     })
-    const offMeta = window.openEditroom.onMcpProjectMeta?.(({ title, filePath }) => {
+    const offMeta = window.directCut.onMcpProjectMeta?.(({ title, filePath }) => {
       applyMcpProjectMeta(title, filePath)
     })
-    const offMagicStage = window.openEditroom.onMagicStage?.((ev) => {
+    const offMagicStage = window.directCut.onMagicStage?.((ev) => {
       handleMagicStageEventRef.current(ev)
     })
-    const offExportQueue = window.openEditroom.onExportQueueUpdated?.((jobs) => {
+    const offExportQueue = window.directCut.onExportQueueUpdated?.((jobs) => {
       if (Array.isArray(jobs)) setExportJobs(jobs)
     })
-    const offFullscreen = window.openEditroom.onWindowFullscreenChanged?.((flag) => {
+    const offFullscreen = window.directCut.onWindowFullscreenChanged?.((flag) => {
       setFullscreenViewer(flag)
     })
-    void window.openEditroom.getMagicConfig?.().then((cfg) => {
+    void window.directCut.getMagicConfig?.().then((cfg) => {
       if (!cfg) return
       if (typeof cfg.swarmEnabled === 'boolean') setSwarmEnabled(cfg.swarmEnabled)
       if (!pendingMcpUiRef.current.has('magic_engine')) {
@@ -1012,7 +1005,7 @@ export function App(): React.ReactElement {
         setMagicEffort(cfg.effort)
       }
     })
-    void window.openEditroom.getAppPrefs?.().then((prefs) => {
+    void window.directCut.getAppPrefs?.().then((prefs) => {
       if (!prefs) return
       const savedLang = normalizeLanguage(prefs.language)
       if (savedLang && !pendingMcpUiRef.current.has('language')) {
@@ -1109,7 +1102,7 @@ export function App(): React.ReactElement {
     }
     prevRenderedUiRef.current = currentUi
     if (Object.keys(delta).length > 0) {
-      void window.openEditroom?.syncUiState?.(delta)
+      void window.directCut?.syncUiState?.(delta)
     }
   }, [
     theme,
@@ -1148,17 +1141,17 @@ export function App(): React.ReactElement {
       window.clearTimeout(syncThrottleTimerRef.current)
       syncThrottleTimerRef.current = null
     }
-    if (!window.openEditroom) return
+    if (!window.directCut) return
     if (localSyncSeqRef.current === syncedSeqRef.current) return
     syncedSeqRef.current = localSyncSeqRef.current
     const json = JSON.stringify({ version: 1, project: projectRef.current })
-    await window.openEditroom.syncProject(json, projectTitleRef.current, projectPathRef.current)
+    await window.directCut.syncProject(json, projectTitleRef.current, projectPathRef.current)
     void paintPreviewAt(playheadRef.current)
   }, [paintPreviewAt, projectPathRef, projectTitleRef])
 
   // Bidirectional Desktop MCP RPC handler for multi-tab management (#68) & 60-shortcut registry (#71)
   useEffect(() => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api?.onMcpDesktopRequest || !api.respondMcpDesktopRequest) return
     const serializeTabs = (): Array<Record<string, unknown>> =>
       tabsRef.current.map((t, index) => ({
@@ -1398,13 +1391,13 @@ export function App(): React.ReactElement {
         setMagicEffort(detail.effort)
       }
     }
-    window.addEventListener('openeditroom:magic-config-sync', onMagicUiSync)
-    return () => window.removeEventListener('openeditroom:magic-config-sync', onMagicUiSync)
+    window.addEventListener('directcut:magic-config-sync', onMagicUiSync)
+    return () => window.removeEventListener('directcut:magic-config-sync', onMagicUiSync)
   }, [])
 
   // Sync local edits to C++20 engine (throttled 33ms during continuous slider drags; immediate for discrete edits)
   useEffect(() => {
-    if (!window.openEditroom) return
+    if (!window.directCut) return
     if (localSyncSeqRef.current === syncedSeqRef.current) {
       void paintPreviewAt(playheadRef.current)
       return
@@ -1430,7 +1423,7 @@ export function App(): React.ReactElement {
   // Semantic & quoted-speech media search (also extracts spoken snippet lines for MediaLibrary cards)
   useEffect(() => {
     const q = searchQuery.trim()
-    if (!q || !window.openEditroom || project.assets.length === 0) {
+    if (!q || !window.directCut || project.assets.length === 0) {
       setAiSearchIds(null)
       setAiSearchSnippets({})
       return
@@ -1439,7 +1432,7 @@ export function App(): React.ReactElement {
       const quoted = q.match(/"([^"]+)"/)
       const said = quoted ? quoted[1] : ''
       const shows = quoted ? q.replace(quoted[0], '').trim() : q
-      void window.openEditroom.searchMedia(shows, said).then((res) => {
+      void window.directCut.searchMedia(shows, said).then((res) => {
         if (res && Array.isArray(res.found)) {
           setAiSearchIds(new Set(res.found.map((f) => f.asset_id)))
           const snippets: Record<string, string> = {}
@@ -1460,9 +1453,9 @@ export function App(): React.ReactElement {
       playheadRef.current = clamped
       timelineRef.current?.invalidateDynamic()
       updateReadout(clamped, 0, 0)
-      void window.openEditroom?.audioControl('seek', clamped)
+      void window.directCut?.audioControl('seek', clamped)
       if (scrubAudio && audioScrubOnRef.current && !isPlaying) {
-        void window.openEditroom?.audioControl('scrub', clamped).then((snap) => {
+        void window.directCut?.audioControl('scrub', clamped).then((snap) => {
           if (snap) paintPerTrackLedMeters(snap.tracks)
         })
       } else if (!isPlaying) {
@@ -1547,13 +1540,13 @@ export function App(): React.ReactElement {
   }, [markDirty])
 
   const togglePlayback = useCallback(async () => {
-    if (!window.openEditroom) return
+    if (!window.directCut) return
     if (isPlaying || shuttleRateRef.current !== 0) {
       await stopPlayback()
     } else {
-      await window.openEditroom.audioControl('seek', playheadRef.current)
-      await window.openEditroom.audioControl('loop', isLoopingRef.current, project.inPoint ?? 0, project.outPoint ?? totalDur)
-      await window.openEditroom.audioControl('play')
+      await window.directCut.audioControl('seek', playheadRef.current)
+      await window.directCut.audioControl('loop', isLoopingRef.current, project.inPoint ?? 0, project.outPoint ?? totalDur)
+      await window.directCut.audioControl('play')
       setShuttleRate(1)
       setIsPlaying(true)
     }
@@ -1563,14 +1556,14 @@ export function App(): React.ReactElement {
     setIsLooping((prev) => {
       const next = !prev
       isLoopingRef.current = next
-      void window.openEditroom?.audioControl('loop', next, projectRef.current.inPoint ?? 0, projectRef.current.outPoint ?? projectDuration(projectRef.current))
+      void window.directCut?.audioControl('loop', next, projectRef.current.inPoint ?? 0, projectRef.current.outPoint ?? projectDuration(projectRef.current))
       return next
     })
   }, [])
 
   const stepShuttle = useCallback(
     async (direction: 'reverse' | 'stop' | 'forward') => {
-      if (!window.openEditroom) return
+      if (!window.directCut) return
       if (direction === 'stop') {
         await stopPlayback()
         return
@@ -1590,12 +1583,12 @@ export function App(): React.ReactElement {
               : -4
       setShuttleRate(next)
       if (next === 1) {
-        await window.openEditroom.audioControl('seek', playheadRef.current)
-        await window.openEditroom.audioControl('loop', isLoopingRef.current, project.inPoint ?? 0, project.outPoint ?? totalDur)
-        await window.openEditroom.audioControl('play')
+        await window.directCut.audioControl('seek', playheadRef.current)
+        await window.directCut.audioControl('loop', isLoopingRef.current, project.inPoint ?? 0, project.outPoint ?? totalDur)
+        await window.directCut.audioControl('play')
         setIsPlaying(true)
       } else {
-        await window.openEditroom.audioControl('pause')
+        await window.directCut.audioControl('pause')
         setIsPlaying(true)
       }
     },
@@ -1619,14 +1612,14 @@ export function App(): React.ReactElement {
       const rangeStart = projectRef.current.inPoint ?? 0
       const rangeEnd = projectRef.current.outPoint ?? maxT
 
-      if (rate === 1 && window.openEditroom && engineStatus?.audioAvailable) {
-        const snap = await window.openEditroom.audioControl('poll')
+      if (rate === 1 && window.directCut && engineStatus?.audioAvailable) {
+        const snap = await window.directCut.audioControl('poll')
         if (!isLoopingRef.current && snap.timelineSec >= rangeEnd - 0.02) {
           playheadRef.current = rangeEnd
           paintPerTrackLedMeters(null)
           updateReadout(rangeEnd, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
           void paintPreviewAt(rangeEnd)
-          await window.openEditroom.audioControl('pause')
+          await window.directCut.audioControl('pause')
           setShuttleRate(0)
           setIsPlaying(false)
           return
@@ -1734,7 +1727,7 @@ export function App(): React.ReactElement {
   )
 
   const handleLoadSamples = useCallback(async () => {
-    const paths = await window.openEditroom?.getSampleMediaPaths?.()
+    const paths = await window.directCut?.getSampleMediaPaths?.()
     if (!paths || paths.length === 0) {
       showToast(ex.toastNoDemoMedia, 2800)
       return
@@ -1947,7 +1940,7 @@ export function App(): React.ReactElement {
   )
 
   const handleMountWatchFolder = useCallback(async () => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api?.pickWatchFolder) return
     const res = await api.pickWatchFolder()
     if (!res || res.canceled) return
@@ -2004,7 +1997,7 @@ export function App(): React.ReactElement {
   }, [importFiles, language, mutateProject, showToast])
 
   const handleSyncDiskFolders = useCallback(async () => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api?.syncDiskFolders) return
     const entries = (projectRef.current.folders ?? [])
       .filter((f): f is MediaFolder & { diskPath: string } => Boolean(f.diskPath))
@@ -2030,7 +2023,7 @@ export function App(): React.ReactElement {
     [project.folders]
   )
   useEffect(() => {
-    const api = window.openEditroom
+    const api = window.directCut
     if (!api?.watchFolders) return
     const entries = (projectRef.current.folders ?? [])
       .filter((f): f is MediaFolder & { diskPath: string } => Boolean(f.diskPath))
@@ -2040,12 +2033,12 @@ export function App(): React.ReactElement {
 
   useEffect(() => {
     return () => {
-      void window.openEditroom?.unwatchFolders?.()
+      void window.directCut?.unwatchFolders?.()
     }
   }, [])
 
   useEffect(() => {
-    const off = window.openEditroom?.onDiskFolderChanged?.((ev) => {
+    const off = window.directCut?.onDiskFolderChanged?.((ev) => {
       void applyDiskFolderScanResults([ev], true)
     })
     return () => off?.()
@@ -2098,7 +2091,7 @@ export function App(): React.ReactElement {
         seekTo(payload.seekSec)
       }
 
-      if (payload.scrubTest && window.openEditroom?.reportScrubTest) {
+      if (payload.scrubTest && window.directCut?.reportScrubTest) {
         await new Promise<void>((r) => window.setTimeout(r, 120))
         const dur = Math.max(1, projectDuration(projectRef.current))
         const steps = 8
@@ -2108,7 +2101,7 @@ export function App(): React.ReactElement {
         try {
           for (let i = 0; i < steps; i++) {
             const t = (dur * i) / Math.max(1, steps - 1)
-            const frame = await window.openEditroom.renderFrame(t, 640, 360)
+            const frame = await window.directCut.renderFrame(t, 640, 360)
             if (frame) {
               framesRendered += 1
               if (frame.preloadHit) preloadHits += 1
@@ -2120,7 +2113,7 @@ export function App(): React.ReactElement {
             }
           }
           const elapsed = Math.max(1, performance.now() - t0)
-          await window.openEditroom.reportScrubTest({
+          await window.directCut.reportScrubTest({
             ok: framesRendered > 0,
             backend: webglPresenterRef.current?.getBackend() ?? '2d',
             framesRendered,
@@ -2129,7 +2122,7 @@ export function App(): React.ReactElement {
             durationSec: Number(dur.toFixed(3))
           })
         } catch (err) {
-          await window.openEditroom.reportScrubTest({
+          await window.directCut.reportScrubTest({
             ok: false,
             backend: webglPresenterRef.current?.getBackend() ?? '2d',
             framesRendered,
@@ -2146,12 +2139,12 @@ export function App(): React.ReactElement {
 
   const startupActionsConsumedRef = useRef(false)
   useEffect(() => {
-    const off = window.openEditroom?.onStartupAction?.((payload) => {
+    const off = window.directCut?.onStartupAction?.((payload) => {
       void handleStartupActionPayload(payload)
     })
     if (!startupActionsConsumedRef.current) {
       startupActionsConsumedRef.current = true
-      void window.openEditroom?.consumeStartupActions?.().then((payload) => {
+      void window.directCut?.consumeStartupActions?.().then((payload) => {
         if (payload && (payload.mediaFiles.length > 0 || payload.seekSec !== null || payload.scrubTest)) {
           void handleStartupActionPayload(payload)
         }
@@ -2181,7 +2174,7 @@ export function App(): React.ReactElement {
   const importPathsWithFolders = useCallback(
     async (rawPaths: string[]): Promise<MediaAsset[]> => {
       if (rawPaths.length === 0) return []
-      const scanned = await window.openEditroom?.scanMediaPaths?.(rawPaths)
+      const scanned = await window.directCut?.scanMediaPaths?.(rawPaths)
       const filesToImport = scanned ? scanned.files : rawPaths
       if (filesToImport.length === 0) return []
       const imported = await importFiles(filesToImport)
@@ -2245,12 +2238,12 @@ export function App(): React.ReactElement {
       const trackEnd = existingOnTrack.reduce((m, c) => Math.max(m, c.start + c.duration), 0)
       const dropStart = existingOnTrack.length > 0 ? trackEnd : playheadRef.current
 
-      const genKind = dt.getData('application/x-openeditroom-generator')
+      const genKind = dt.getData('application/x-directcut-generator')
       if (genKind === 'text' || genKind === 'solid') {
         handleDropGeneratorAt(genKind, dropStart, trackId)
         return
       }
-      const multiRaw = dt.getData('application/x-openeditroom-assets')
+      const multiRaw = dt.getData('application/x-directcut-assets')
       if (multiRaw) {
         try {
           const ids = JSON.parse(multiRaw) as string[]
@@ -2262,13 +2255,13 @@ export function App(): React.ReactElement {
           // ignore
         }
       }
-      const assetId = dt.getData('application/x-openeditroom-asset') || draggingAssetRef.current?.id
+      const assetId = dt.getData('application/x-directcut-asset') || draggingAssetRef.current?.id
       if (assetId) {
         handleDropAssetAt(assetId, dropStart, trackId)
         return
       }
       const files = Array.from(dt.files)
-      const paths = files.map((f) => window.openEditroom?.getPathForFile(f)).filter(Boolean)
+      const paths = files.map((f) => window.directCut?.getPathForFile(f)).filter(Boolean)
       if (paths.length > 0) {
         void handleDropExternalFilesAt(paths, dropStart, trackId)
       }
@@ -2374,7 +2367,7 @@ export function App(): React.ReactElement {
         void handleSaveRoom(true)
         break
       case 'importMedia':
-        void window.openEditroom?.openImportDialog().then(importFiles)
+        void window.directCut?.openImportDialog().then(importFiles)
         break
       case 'openExport':
         setShowExport(true)
@@ -2384,7 +2377,7 @@ export function App(): React.ReactElement {
         break
       case 'checkUpdates':
         openSettingsAtTab('updates')
-        void window.openEditroom?.checkForUpdates?.()
+        void window.directCut?.checkForUpdates?.()
         break
       case 'undo':
         if (!inTextInput) doUndo()
@@ -2455,7 +2448,7 @@ export function App(): React.ReactElement {
   }
 
   useEffect(() => {
-    const off = window.openEditroom?.onMenuAction?.(({ action, payload }) => {
+    const off = window.directCut?.onMenuAction?.(({ action, payload }) => {
       menuActionRef.current(action, payload)
     })
     return () => off?.()
@@ -2567,10 +2560,10 @@ export function App(): React.ReactElement {
   )
   const captionOverridesCount = project.captions?.overrides?.length ?? 0
   useEffect(() => {
-    if (!showCaptionRow || !assetPathsKey || !window.openEditroom?.readTranscripts) return
+    if (!showCaptionRow || !assetPathsKey || !window.directCut?.readTranscripts) return
     let cancelled = false
     const paths = assetPathsKey.split('\n').filter(Boolean)
-    void window.openEditroom.readTranscripts(paths, projectPath || undefined).then((map) => {
+    void window.directCut.readTranscripts(paths, projectPath || undefined).then((map) => {
       if (!cancelled && map && typeof map === 'object') {
         setTranscriptsByPath(map)
       }
@@ -2594,7 +2587,7 @@ export function App(): React.ReactElement {
   )
 
   const handleOpenImport = useCallback(() => {
-    void window.openEditroom?.openImportDialog().then(importFiles)
+    void window.directCut?.openImportDialog().then(importFiles)
   }, [importFiles])
 
   useEffect(() => {
@@ -2625,13 +2618,13 @@ export function App(): React.ReactElement {
     <div
       className="app-shell"
       onDragOver={(e) => {
-        if (draggingAssetRef.current || e.dataTransfer.types.includes('application/x-openeditroom-asset')) return
+        if (draggingAssetRef.current || e.dataTransfer.types.includes('application/x-directcut-asset')) return
         e.preventDefault()
         setDragHover(true)
       }}
       onDragLeave={() => setDragHover(false)}
       onDrop={(e) => {
-        if (draggingAssetRef.current || e.dataTransfer.types.includes('application/x-openeditroom-asset')) {
+        if (draggingAssetRef.current || e.dataTransfer.types.includes('application/x-directcut-asset')) {
           draggingAssetRef.current = null
           setDragHover(false)
           return
@@ -2639,11 +2632,11 @@ export function App(): React.ReactElement {
         e.preventDefault()
         setDragHover(false)
         const files = Array.from(e.dataTransfer.files)
-        const paths = files.map((f) => window.openEditroom?.getPathForFile(f)).filter(Boolean)
+        const paths = files.map((f) => window.directCut?.getPathForFile(f)).filter(Boolean)
         if (paths.length > 0) {
-          const roomPaths = paths.filter((p) => /\.(room|cutplay)$/i.test(p))
+          const roomPaths = paths.filter((p) => /\.(room|dcut|cutplay)$/i.test(p))
           const cubePaths = paths.filter((p) => /\.cube$/i.test(p))
-          const mediaPaths = paths.filter((p) => !/\.(room|cutplay|cube)$/i.test(p))
+          const mediaPaths = paths.filter((p) => !/\.(room|dcut|cutplay|cube)$/i.test(p))
           for (const rp of roomPaths) void openExternalRoomFile(rp, false)
           if (cubePaths.length > 0) handleDropCubeOnClip(selectedClipIdRef.current, cubePaths[0])
           if (mediaPaths.length > 0) void importPathsWithFolders(mediaPaths)
@@ -2695,13 +2688,13 @@ export function App(): React.ReactElement {
         onOpenExport={() => setShowExport(true)}
         exportJobs={exportJobs}
         onCancelExportJob={(jobId) => {
-          void window.openEditroom?.cancelExportJob?.(jobId)
+          void window.directCut?.cancelExportJob?.(jobId)
         }}
         onShowExportInFolder={(filePath) => {
-          void window.openEditroom?.showExportInFolder?.(filePath)
+          void window.directCut?.showExportInFolder?.(filePath)
         }}
         onClearFinishedExports={() => {
-          void window.openEditroom?.clearFinishedExports?.().then((next) => {
+          void window.directCut?.clearFinishedExports?.().then((next) => {
             if (Array.isArray(next)) setExportJobs(next)
           })
         }}
@@ -3064,7 +3057,7 @@ export function App(): React.ReactElement {
             onToggleHideMagic={handleToggleHideMagic}
             onToggleSwarm={(next) => {
               setSwarmEnabled(next)
-              void window.openEditroom?.setMagicConfig?.({ swarmEnabled: next })
+              void window.directCut?.setMagicConfig?.({ swarmEnabled: next })
             }}
             onOpenMcp={() => setShowMcpModal(true)}
             onOpenShortcuts={() => setShowShortcuts(true)}

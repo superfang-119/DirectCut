@@ -2,16 +2,16 @@ import type {
   CaseLibraryId,
   CaseLibraryItem,
   LoadCaseResult,
-  OpenEditroomBridge
+  DirectCutBridge
 } from '../../../preload/index.d'
 
 export type { CaseLibraryId, CaseLibraryItem, LoadCaseResult }
 
 export type CaseLibraryCategory = CaseLibraryItem['category']
 
-export function getCaseLibraryBridge(): Pick<OpenEditroomBridge, 'listCaseLibrary' | 'loadCaseTemplate'> | null {
-  if (typeof window === 'undefined' || !window.openEditroom) return null
-  return window.openEditroom
+export function getCaseLibraryBridge(): Pick<DirectCutBridge, 'listCaseLibrary' | 'loadCaseTemplate'> | null {
+  if (typeof window === 'undefined') return null
+  return window.directCut ?? window.openEditroom ?? null
 }
 
 export function pickLocalizedCaseText(map: Record<string, string> | undefined, lang: string, fallback = ''): string {
