@@ -5,10 +5,12 @@
  * 制作成片：《不用付 ElevenLabs 月费！纯本地免费做会说耳语、方言与情绪的 AI 音频数字人》
  * 架构亮点：
  *   1. 隔离拉起可见居中大窗体（1600x900）DirectCut v2.0.0 Electron 桌面端，绝不干扰用户已有窗口；
- *   2. 通过 Win32 Per-Monitor-V2 DPI-Aware API 精准定位并置前该子进程窗口矩形，驱动系统 FFmpeg gdigrab 仅录 DirectCut 窗口；
+ *   2. 直接激活 DirectCut 内置 30fps 原生 GPU 帧订阅录屏通道（h264_nvenc 硬件直出，锁定 1600x900 @ 30fps，0 外部屏幕泄露）；
  *   3. 100% 经由真实 Streamable HTTP JSON-RPC 2.0 MCP 接口 (/mcp) 编排 6 大幕 + 8 组方言/极端情绪原声盲测（16 段原声完整直出）；
- *   4. 完整展示 DirectCut v2.0.0 全栈能力：媒体库 5 文件夹、双音轨平衡、FlexCrop 圆角 PiP、16 款电影转场、Portra 400 Look、
- *      WGSL FX 栈、立方贝塞尔关键帧、爆款胶囊字幕、18x32 安全区避脸、命名版本快照、可视化画廊、示波器、体检、双格式工程保存、
+ *   4. 全程通过三波 `draft_session(open -> looking/thinking 扫卡幽灵片段 -> commit)` 完整呈现原版 Editroom 满血动画大秀：
+ *      14-64 只黄金角群飞光标 + 拖曳真实缩略图卡片 + 检查器 4 槽 GRADE 调色卡 + 16 款电影转场右键菜单 + 300ms 预览闪回 + 结尾丝滑 Fit 缩放！
+ *   5. 完整展示 Wave 2 全栈能力：媒体库 5 文件夹、双音轨平衡、FlexCrop 圆角 PiP、Portra 400 Look、WGSL FX 栈、
+ *      立方贝塞尔关键帧、爆款胶囊字幕、18x32 安全区避脸、可视化画廊、示波器、命名版本快照、体检、双格式工程保存、
  *      -14.0 LUFS 1080p 24fps NVENC 导出、单遍 Export QA 与 12 帧网格拼图。
  *
  * 用法：
@@ -175,7 +177,7 @@ const AUDIO_GAIN_DB = {
   h3wav_r3_cantonese: -3.0,
   h3wav_r4_henan: -6.2,
   h3wav_r5_whisper: -2.4,
-  h3wav_r6_furious: -5.2,
+  h3wav_r6_furious: -6.2,
   h3wav_r7_choked: -4.6,
   h3wav_r8_duet: -6.2,
 
@@ -220,23 +222,23 @@ function buildTimelineBlueprint() {
   // ---------------------------------------------------------------------------
   // M1: 高能原声钩子（4 连 H3 原生实拍原声纯播）+ 林知夏 V2 纯净棚拍破题
   // ---------------------------------------------------------------------------
-  markers.push({ time: round3(t), name: 'M1 开场钩子 · 4 连纯本地原声实拍', color: 'red' })
+  markers.push({ time: round3(t), name: 'M1 开场钩子 · 4 连纯本地原声实拍', color: 'red', wave: 1 })
 
   // 1a 引子 (6.25s)
   const d1a = snapFrame(6.25)
   v1Clips.push({
     tag: 'm1_lead_a', assetKey: 'h3_r2_sichuan', start: t, duration: snapFrame(4.5),
-    source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', fxKind: 'clarity'
+    source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', fxKind: 'clarity', wave: 1
   })
   v1Clips.push({
     tag: 'm1_lead_b', assetKey: 'h3_r3_cantonese', start: snapFrame(t + 4.5), duration: snapFrame(d1a - 4.5),
-    source_start: 0.4, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'whipPanLeft', duration: 0.25 }
+    source_start: 0.4, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'whipPanLeft', duration: 0.25 }, wave: 1
   })
-  a1Clips.push({ assetKey: 'wav_s01a_lead', start: t, duration: snapFrame(6.00) })
+  a1Clips.push({ assetKey: 'wav_s01a_lead', start: t, duration: snapFrame(6.00), wave: 1 })
   titles.push({
     text: '纯本地免费开源 · 即将直听 4 段零剪辑原声实拍',
     start: t + 0.15, duration: d1a - 0.3, x: 0.50, y: 0.105, size: 32,
-    color: '#FFE082', outlineColor: '#0A0E17', track: 'V3'
+    color: '#FFE082', outlineColor: '#0A0E17', track: 'V3', wave: 1
   })
   pushCaptionLines(t, 5.95, [
     '别急着给云端语音付月费',
@@ -271,12 +273,12 @@ function buildTimelineBlueprint() {
     cutTimes.push(round3(t))
     v1Clips.push({
       tag: hk.tag, assetKey: hk.vKey, start: t, duration: hk.dur,
-      source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', transition: hk.tr
+      source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', transition: hk.tr, wave: 1
     })
-    a1Clips.push({ assetKey: hk.aKey, start: t, duration: hk.dur })
+    a1Clips.push({ assetKey: hk.aKey, start: t, duration: hk.dur, wave: 1 })
     titles.push({
       text: hk.badge, start: t + 0.12, duration: hk.dur - 0.24,
-      x: 0.50, y: 0.105, size: 30, color: '#FFCF5C', outlineColor: '#0A0E17', track: 'V3'
+      x: 0.50, y: 0.105, size: 30, color: '#FFCF5C', outlineColor: '#0A0E17', track: 'V3', wave: 1
     })
     t = snapFrame(t + hk.dur)
   }
@@ -285,17 +287,17 @@ function buildTimelineBlueprint() {
   const d1b = snapFrame(7.00)
   v1Clips.push({
     tag: 'm1_punch_a', assetKey: 'h3_r7_choked', start: t, duration: snapFrame(3.5),
-    source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'dissolve', duration: 0.25 }
+    source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'dissolve', duration: 0.25 }, wave: 1
   })
   v1Clips.push({
     tag: 'm1_punch_b', assetKey: 'h3_r4_henan', start: snapFrame(t + 3.5), duration: snapFrame(3.5),
-    source_start: 0.2, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'whipPanRight', duration: 0.25 }
+    source_start: 0.2, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'whipPanRight', duration: 0.25 }, wave: 1
   })
-  a1Clips.push({ assetKey: 'wav_s01b_punch', start: t, duration: snapFrame(6.85) })
+  a1Clips.push({ assetKey: 'wav_s01b_punch', start: t, duration: snapFrame(6.85), wave: 1 })
   titles.push({
     text: '不租云端显卡 · 零代码纯本地免费复现',
     start: t + 0.15, duration: d1b - 0.3, x: 0.50, y: 0.105, size: 32,
-    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3'
+    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3', wave: 1
   })
   pushCaptionLines(t, 6.80, [
     '不用租云端显卡 也不用敲代码',
@@ -311,9 +313,9 @@ function buildTimelineBlueprint() {
     tag: 'm1_anchor_open', assetKey: 'anchor_s02_open', start: t, duration: d02,
     source_start: 0, gradeLook: 'Portra 400', fxKind: 'vignette',
     transition: { kind: 'dissolve', duration: 0.40 },
-    bezierZoom: { from: 1.00, to: 1.045 }
+    bezierZoom: { from: 1.00, to: 1.045 }, wave: 1
   })
-  a1Clips.push({ assetKey: 'wav_s02_open', start: t, duration: snapFrame(10.61) })
+  a1Clips.push({ assetKey: 'wav_s02_open', start: t, duration: snapFrame(10.61), wave: 1 })
   pushCaptionLines(t, 10.55, [
     '大家好 欢迎回到极客前沿',
     '刚才听到的耳语、方言和双人互怼',
@@ -326,12 +328,12 @@ function buildTimelineBlueprint() {
   // M2: 双引擎架构大屏 + 右下角 FlexCrop 圆角主播画中画 (12.25s)
   // ---------------------------------------------------------------------------
   const m2Start = t
-  markers.push({ time: round3(t), name: 'M2 双引擎架构 · FlexCrop 圆角画中画', color: 'blue' })
+  markers.push({ time: round3(t), name: 'M2 双引擎架构 · FlexCrop 圆角画中画', color: 'blue', wave: 1 })
   cutTimes.push(round3(t))
   const d03 = snapFrame(12.25)
   v1Clips.push({
     tag: 'm2_arch_bg', assetKey: 'vis_m2_arch', start: t, duration: d03,
-    source_start: 0, transition: { kind: 'zoomBlur', duration: 0.40 }
+    source_start: 0, transition: { kind: 'zoomBlur', duration: 0.40 }, wave: 1
   })
   v2Clips.push({
     tag: 'm2_anchor_pip', assetKey: 'anchor_s03_pip', start: t, duration: d03,
@@ -339,13 +341,13 @@ function buildTimelineBlueprint() {
     flexCrop: { left: 0.14, right: 0.14, top: 0.02, bottom: 0.02, corner_radius: 0.22 },
     transform: { scale: 0.30, x: 0.34, y: 0.26 },
     dropShadow: { on: true, color: '#000000', opacity: 0.55, blur: 24, offset_x: 0, offset_y: 8 },
-    gradeLook: 'Portra 400'
+    gradeLook: 'Portra 400', wave: 1
   })
-  a1Clips.push({ assetKey: 'wav_s03_pip', start: t, duration: snapFrame(11.73) })
+  a1Clips.push({ assetKey: 'wav_s03_pip', start: t, duration: snapFrame(11.73), wave: 1 })
   titles.push({
     text: 'DirectCut PiP · 纯本地零月费双引擎',
     start: t + 0.20, duration: d03 - 0.40, x: 0.78, y: 0.105, size: 28,
-    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3'
+    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3', wave: 1
   })
   pushCaptionLines(t, 11.70, [
     '很多人以为做高情商音频数字人',
@@ -450,7 +452,7 @@ function buildTimelineBlueprint() {
 
   for (const r of rounds) {
     if (r.marker) {
-      markers.push({ time: round3(t), name: r.marker, color: r.markerColor })
+      markers.push({ time: round3(t), name: r.marker, color: r.markerColor, wave: 2 })
       cutTimes.push(round3(t))
     }
     const rStart = t
@@ -461,11 +463,11 @@ function buildTimelineBlueprint() {
     // V1: 动态地图/波形可视化大屏连续铺满整轮盲测
     v1Clips.push({
       tag: `vis_${r.key}`, assetKey: r.visKey, start: rStart, duration: rTotal,
-      source_start: 0, transition: r.tr
+      source_start: 0, transition: r.tr, wave: 2
     })
 
     // A1: 主播引语（完整）
-    a1Clips.push({ assetKey: r.leadKey, start: rStart, duration: r.leadDur })
+    a1Clips.push({ assetKey: r.leadKey, start: rStart, duration: r.leadDur, wave: 2 })
     pushCaptionLines(rStart, r.leadDur - 0.15, r.leadLines)
 
     // V2 + A1: H3 原生实拍大窗 + 完整原生 48kHz 原声
@@ -473,21 +475,21 @@ function buildTimelineBlueprint() {
       tag: `pip_${r.key}`, assetKey: r.h3vKey, start: h3Start, duration: r.h3Dur,
       source_start: 0, flexCrop: r.pipCrop, transform: r.pipTf,
       dropShadow: { on: true, color: '#000000', opacity: 0.60, blur: 26, offset_x: 0, offset_y: 8 },
-      gradeLook: 'Portra 400'
+      gradeLook: 'Portra 400', wave: 2
     })
-    a1Clips.push({ assetKey: r.h3aKey, start: h3Start, duration: r.h3Dur })
+    a1Clips.push({ assetKey: r.h3aKey, start: h3Start, duration: r.h3Dur, wave: 2 })
 
     // A2: VoxCPM2 48kHz 纯干声对比原声（完整）
-    a2Clips.push({ assetKey: r.voxKey, start: voxStart, duration: r.voxDur })
+    a2Clips.push({ assetKey: r.voxKey, start: voxStart, duration: r.voxDur, wave: 2 })
 
     // V4: 右上安全区模型对比角标（大屏左上已有自带精致眉标，不重复叠字，0 TITLE_SAFE_AREA 告警！）
     titles.push({
       text: '[A] MiniMax H3 原生音画', start: h3Start, duration: r.h3Dur,
-      x: 0.78, y: 0.105, size: 30, color: '#FFB84D', outlineColor: '#0A0E17', track: 'V4'
+      x: 0.78, y: 0.105, size: 30, color: '#FFB84D', outlineColor: '#0A0E17', track: 'V4', wave: 2
     })
     titles.push({
       text: '[B] VoxCPM2 48kHz 纯干声', start: voxStart, duration: r.voxDur,
-      x: 0.78, y: 0.105, size: 30, color: '#5AE8FF', outlineColor: '#0A0E17', track: 'V4'
+      x: 0.78, y: 0.105, size: 30, color: '#5AE8FF', outlineColor: '#0A0E17', track: 'V4', wave: 2
     })
 
     t = snapFrame(rStart + rTotal)
@@ -496,20 +498,20 @@ function buildTimelineBlueprint() {
   // ---------------------------------------------------------------------------
   // M5: 小白零代码 3 步实操 + 4 行选型对比矩阵（全部切在真实句末静音谷！）
   // ---------------------------------------------------------------------------
-  markers.push({ time: round3(t), name: 'M5 零代码 3 步实操与 4 行对比矩阵', color: 'yellow' })
+  markers.push({ time: round3(t), name: 'M5 零代码 3 步实操与 4 行对比矩阵', color: 'yellow', wave: 3 })
   cutTimes.push(round3(t))
 
   // Step 1 原生开口 (10.417s, 对应 silencedetect 10.267s->10.594s 句末静音谷)
   const dM5s1 = snapFrame(10.417)
   v1Clips.push({
     tag: 'm5_step1', assetKey: 'vis_m5_step1', start: t, duration: dM5s1,
-    source_start: 16.0, transition: { kind: 'slideLeft', duration: 0.35 }
+    source_start: 16.0, transition: { kind: 'slideLeft', duration: 0.35 }, wave: 3
   })
-  a1Clips.push({ assetKey: 'wav_s12_step1', start: t, duration: snapFrame(10.375), fadeOut: 0.08 })
+  a1Clips.push({ assetKey: 'wav_s12_step1', start: t, duration: snapFrame(10.375), fadeOut: 0.08, wave: 3 })
   titles.push({
     text: '路线① · 原生方言与情绪开口',
     start: t + 0.15, duration: dM5s1 - 0.30, x: 0.80, y: 0.105, size: 26,
-    color: '#FFE082', outlineColor: '#0A0E17', track: 'V3'
+    color: '#FFE082', outlineColor: '#0A0E17', track: 'V3', wave: 3
   })
   pushCaptionLines(t, 10.25, [
     '听完八场盲测 新手在家不写代码',
@@ -523,13 +525,13 @@ function buildTimelineBlueprint() {
   const dM5s2 = snapFrame(12.500)
   v1Clips.push({
     tag: 'm5_step2', assetKey: 'vis_m5_step2', start: t, duration: dM5s2,
-    source_start: 18.0, transition: { kind: 'whipPanLeft', duration: 0.30 }
+    source_start: 18.0, transition: { kind: 'whipPanLeft', duration: 0.30 }, wave: 3
   })
-  a1Clips.push({ assetKey: 'wav_s13_step2', start: t, duration: snapFrame(12.458), fadeOut: 0.08 })
+  a1Clips.push({ assetKey: 'wav_s13_step2', start: t, duration: snapFrame(12.458), fadeOut: 0.08, wave: 3 })
   titles.push({
     text: '路线② · 48kHz 捏声线 + 音频驱动',
     start: t + 0.15, duration: dM5s2 - 0.30, x: 0.79, y: 0.105, size: 26,
-    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3'
+    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3', wave: 3
   })
   pushCaptionLines(t, 12.35, [
     '再看路线二：频道长期主力打法',
@@ -543,13 +545,13 @@ function buildTimelineBlueprint() {
   const dM5mat = snapFrame(5.667)
   v1Clips.push({
     tag: 'm5_matrix', assetKey: 'vis_m5_matrix', start: t, duration: dM5mat,
-    source_start: 38.0, transition: { kind: 'dissolve', duration: 0.30 }
+    source_start: 38.0, transition: { kind: 'dissolve', duration: 0.30 }, wave: 3
   })
-  a1Clips.push({ assetKey: 'wav_s14_matrix', start: t, duration: snapFrame(5.583), fadeOut: 0.08 })
+  a1Clips.push({ assetKey: 'wav_s14_matrix', start: t, duration: snapFrame(5.583), fadeOut: 0.08, wave: 3 })
   titles.push({
     text: '选型总账 · 4 行对比矩阵',
     start: t + 0.15, duration: dM5mat - 0.30, x: 0.81, y: 0.105, size: 26,
-    color: '#9EFFA8', outlineColor: '#0A0E17', track: 'V3'
+    color: '#9EFFA8', outlineColor: '#0A0E17', track: 'V3', wave: 3
   })
   pushCaptionLines(t, 5.45, [
     '怕选晕的朋友',
@@ -560,20 +562,20 @@ function buildTimelineBlueprint() {
   // ---------------------------------------------------------------------------
   // M6: 四条防翻车口诀 + 主播纯净收尾 + 1080p 封面定格
   // ---------------------------------------------------------------------------
-  markers.push({ time: round3(t), name: 'M6 四条防翻车口诀与主播纯净收尾', color: 'white' })
+  markers.push({ time: round3(t), name: 'M6 四条防翻车口诀与主播纯净收尾', color: 'white', wave: 3 })
   cutTimes.push(round3(t))
 
   // 4 条防翻车口诀总览 (6.000s, 对应 silencedetect 5.877s->6.138s 句末静音谷)
   const dM6pit = snapFrame(6.000)
   v1Clips.push({
     tag: 'm6_pitfalls', assetKey: 'vis_m6_4pitfalls', start: t, duration: dM6pit,
-    source_start: 48.0, transition: { kind: 'slideUp', duration: 0.35 }
+    source_start: 48.0, transition: { kind: 'slideUp', duration: 0.35 }, wave: 3
   })
-  a1Clips.push({ assetKey: 'wav_s15_pitfalls', start: t, duration: snapFrame(5.958), fadeOut: 0.08 })
+  a1Clips.push({ assetKey: 'wav_s15_pitfalls', start: t, duration: snapFrame(5.958), fadeOut: 0.08, wave: 3 })
   titles.push({
     text: '避坑指南 · 4 条防翻车口诀',
     start: t + 0.15, duration: dM6pit - 0.30, x: 0.80, y: 0.105, size: 26,
-    color: '#FFB84D', outlineColor: '#0A0E17', track: 'V3'
+    color: '#FFB84D', outlineColor: '#0A0E17', track: 'V3', wave: 3
   })
   pushCaptionLines(t, 5.88, [
     '最后把音频数字人最容易踩的四个大坑',
@@ -588,9 +590,9 @@ function buildTimelineBlueprint() {
     tag: 'm6_anchor_outro', assetKey: 'anchor_s16_outro', start: t, duration: dM6out,
     source_start: 0, gradeLook: 'Portra 400', fxKind: 'vignette',
     transition: { kind: 'dissolve', duration: 0.40 },
-    bezierZoom: { from: 1.00, to: 1.04 }
+    bezierZoom: { from: 1.00, to: 1.04 }, wave: 3
   })
-  a1Clips.push({ assetKey: 'wav_s16_outro', start: t, duration: snapFrame(10.30) })
+  a1Clips.push({ assetKey: 'wav_s16_outro', start: t, duration: snapFrame(10.30), wave: 3 })
   pushCaptionLines(t, 10.25, [
     '今天实测的八组方言情绪提示词',
     '音频驱动一键中文工作流与开源语音清单',
@@ -604,7 +606,7 @@ function buildTimelineBlueprint() {
   v1Clips.push({
     tag: 'm6_cover_end', assetKey: 'cover_1080p', start: t, duration: dCover,
     source_start: 0, transition: { kind: 'dissolve', duration: 0.45 },
-    bezierZoom: { from: 1.00, to: 1.03 }
+    bezierZoom: { from: 1.00, to: 1.03 }, wave: 3
   })
   t = snapFrame(t + dCover)
 
@@ -685,6 +687,10 @@ function allocateFreePort() {
   })
 }
 
+const RECORD_META_PATH = `${RECORDING_VIDEO_PATH}.meta.json`
+const RECORD_DONE_PATH = `${RECORDING_VIDEO_PATH}.done`
+const RECORD_STOP_PATH = `${RECORDING_VIDEO_PATH}.stop`
+
 async function launchVisibleDesktop() {
   const mainEntry = join(DESKTOP_DIR, 'out', 'main', 'index.js')
   if (!existsSync(mainEntry)) {
@@ -709,12 +715,35 @@ async function launchVisibleDesktop() {
   const userDataDir = join(tmpdir(), `directcut_ep05_prod_${Date.now()}`)
   mkdirSync(userDataDir, { recursive: true })
 
-  // 预写入中文暗黑主题偏好，确保录屏第一帧即为中文专业界面
+  // 预写入中文暗黑主题偏好，确保录屏第一帧即为中文专业界面（且确保开启动画模式！）
   writeFileSync(
     join(userDataDir, 'app-settings.json'),
-    JSON.stringify({ language: 'zh-CN', theme: 'dark', timeStyle: 'timecode', autoSave: false }, null, 2),
+    JSON.stringify({ language: 'zh-CN', theme: 'dark', timeStyle: 'timecode', autoSave: false, hideMagic: false }, null, 2),
     'utf8'
   )
+
+  if (!NO_RECORD) {
+    for (const f of [RECORDING_VIDEO_PATH, RECORD_META_PATH, RECORD_DONE_PATH, RECORD_STOP_PATH]) {
+      try { rmSync(f, { force: true }) } catch {}
+    }
+  }
+
+  const childEnv = {
+    ...process.env,
+    DIRECTCUT_ALLOW_MULTI_INSTANCE: '1',
+    DIRECTCUT_NO_QUIT_PROMPT: '1',
+    DIRECTCUT_MCP_PORT: String(mcpPort),
+    ...(!NO_RECORD
+      ? {
+          DIRECTCUT_RECORD_OUTPUT: RECORDING_VIDEO_PATH,
+          DIRECTCUT_RECORD_FPS: '30',
+          DIRECTCUT_RECORD_WIDTH: '1600',
+          DIRECTCUT_RECORD_HEIGHT: '900',
+          DIRECTCUT_RECORD_STOP_FILE: RECORD_STOP_PATH
+        }
+      : {})
+  }
+  delete childEnv.ELECTRON_RUN_AS_NODE
 
   const child = spawn(
     electronBin,
@@ -722,12 +751,7 @@ async function launchVisibleDesktop() {
     {
       cwd: DESKTOP_DIR,
       shell: !useDirect && process.platform === 'win32',
-      env: {
-        ...process.env,
-        DIRECTCUT_ALLOW_MULTI_INSTANCE: '1',
-        DIRECTCUT_NO_QUIT_PROMPT: '1',
-        DIRECTCUT_MCP_PORT: String(mcpPort)
-      },
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe']
     }
   )
@@ -888,229 +912,24 @@ $sb = New-Object System.Text.StringBuilder 256
   return JSON.parse(raw)
 }
 
-function probeGdigrabAvailable(rect) {
-  try {
-    execFileSync(
-      FFMPEG_BIN,
-      [
-        '-y', '-f', 'gdigrab', '-framerate', '10',
-        '-offset_x', String(rect.x), '-offset_y', String(rect.y),
-        '-video_size', `${rect.w}x${rect.h}`,
-        '-frames:v', '1', '-i', 'desktop', '-f', 'null', '-'
-      ],
-      { stdio: 'pipe', timeout: 5000 }
-    )
-    return true
-  } catch {
-    return false
+async function stopNativeScreencast() {
+  if (NO_RECORD) return null
+  if (existsSync(RECORD_DONE_PATH)) {
+    try { return JSON.parse(readFileSync(RECORD_META_PATH, 'utf8')) } catch { return null }
   }
-}
-
-/**
- * 仅针对本脚本隔离拉起的 Electron DirectCut 窗体的 CDP 高清实时录屏器（零外部依赖，仅用 Node 22 WebSocket + ffmpeg）：
- * 当 Windows 处于锁屏/安全桌面（gdigrab 返回 error 5）时无缝接管，
- * 100% 纯净只录 DirectCut 桌面窗体内容，绝不泄露任何系统其他区域，且以恒定 8fps 实时节拍写入 FFmpeg 封装为 24fps H.264 MP4！
- */
-async function startCdpWindowScreencast(cdpPort, outPath, outW = 1600, outH = 900) {
-  let wsUrl = ''
-  const deadline = Date.now() + 12000
-  while (Date.now() < deadline && !wsUrl) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${cdpPort}/json`)
-      const list = await res.json()
-      const page =
-        list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl && !String(t.url || '').startsWith('devtools://')) ||
-        list.find((t) => t.webSocketDebuggerUrl)
-      if (page?.webSocketDebuggerUrl) wsUrl = page.webSocketDebuggerUrl
-    } catch {}
-    if (!wsUrl) await sleep(200)
+  writeFileSync(RECORD_STOP_PATH, 'stop\n', 'utf8')
+  const deadline = Date.now() + 25000
+  while (Date.now() < deadline) {
+    if (existsSync(RECORD_DONE_PATH)) break
+    await sleep(120)
   }
-  if (!wsUrl) throw new Error(`无法连接隔离 DirectCut 窗口 CDP 调试端口 (${cdpPort})`)
-
-  const ws = new WebSocket(wsUrl)
-  await new Promise((resolveOpen, rejectOpen) => {
-    const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 8000)
-    ws.addEventListener('open', () => { clearTimeout(t); resolveOpen() }, { once: true })
-    ws.addEventListener('error', (e) => { clearTimeout(t); rejectOpen(new Error(`CDP WS error: ${e?.message || e}`)) }, { once: true })
-  })
-
-  let msgId = 1
-  const pending = new Map()
-  ws.addEventListener('message', (ev) => {
-    try {
-      const msg = JSON.parse(String(ev.data))
-      if (msg.id && pending.has(msg.id)) {
-        const { resolve: resP, reject: rejP } = pending.get(msg.id)
-        pending.delete(msg.id)
-        if (msg.error) rejP(new Error(msg.error.message || JSON.stringify(msg.error)))
-        else resP(msg.result)
-      }
-    } catch {}
-  })
-
-  const sendCdp = (method, params = {}) =>
-    new Promise((resP, rejP) => {
-      const id = msgId++
-      pending.set(id, { resolve: resP, reject: rejP })
-      ws.send(JSON.stringify({ id, method, params }))
-    })
-
-  // 通过 CDP 设定精确视口渲染尺寸，确保 1600x900 饱满清晰布局
-  try {
-    const winInfo = await sendCdp('Browser.getWindowForTarget', {})
-    if (winInfo?.windowId) {
-      await sendCdp('Browser.setWindowBounds', {
-        windowId: winInfo.windowId,
-        bounds: { width: outW, height: outH, windowState: 'normal' }
-      })
-      await sleep(350)
-    }
-  } catch {}
-
-  const captureFps = 8
-  const args = [
-    '-y',
-    '-f', 'image2pipe',
-    '-vcodec', 'mjpeg',
-    '-framerate', String(captureFps),
-    '-i', 'pipe:0',
-    '-vf', `scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:color=#0A0A0A,fps=24`,
-    '-c:v', 'libx264',
-    '-preset', 'veryfast',
-    '-crf', '19',
-    '-pix_fmt', 'yuv420p',
-    '-movflags', '+faststart',
-    outPath
-  ]
-  const proc = spawn(FFMPEG_BIN, args, { stdio: ['pipe', 'pipe', 'pipe'] })
-  let stderrTail = ''
-  proc.stderr.on('data', (chunk) => {
-    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000)
-  })
-
-  let stopped = false
-  let latestJpeg = null
-  let framesWritten = 0
-  let capturesDone = 0
-  let writingBackpressure = false
-
-  // 先抓首帧确保画面有效
-  const firstShot = await sendCdp('Page.captureScreenshot', { format: 'jpeg', quality: 88, fromSurface: true })
-  if (firstShot?.data) {
-    latestJpeg = Buffer.from(firstShot.data, 'base64')
-    capturesDone++
+  let meta = null
+  if (existsSync(RECORD_META_PATH)) {
+    try { meta = JSON.parse(readFileSync(RECORD_META_PATH, 'utf8')) } catch {}
   }
-
-  // 后台异步抓帧循环（与恒定节拍推流解耦，绝不拖慢或漂移时间轴）
-  const captureLoop = (async () => {
-    while (!stopped) {
-      try {
-        const res = await sendCdp('Page.captureScreenshot', { format: 'jpeg', quality: 88, fromSurface: true })
-        if (res?.data && !stopped) {
-          latestJpeg = Buffer.from(res.data, 'base64')
-          capturesDone++
-        }
-      } catch {
-        if (stopped) break
-      }
-      await sleep(70)
-    }
-  })()
-
-  // 恒定 8fps (125ms) 实时墙钟节拍器推送至 FFmpeg stdin
-  const tickTimer = setInterval(() => {
-    if (stopped || !latestJpeg || proc.exitCode !== null || proc.stdin.destroyed) return
-    if (writingBackpressure) return
-    const ok = proc.stdin.write(latestJpeg)
-    framesWritten++
-    if (!ok) {
-      writingBackpressure = true
-      proc.stdin.once('drain', () => { writingBackpressure = false })
-    }
-  }, Math.round(1000 / captureFps))
-
-  return {
-    mode: 'cdp_window_pipe_ffmpeg',
-    proc,
-    args,
-    stop: async () => {
-      stopped = true
-      clearInterval(tickTimer)
-      try { await Promise.race([captureLoop, sleep(1500)]) } catch {}
-      try { ws.close() } catch {}
-      return new Promise((resolveStop) => {
-        if (proc.exitCode !== null) {
-          resolveStop({ code: proc.exitCode, stderrTail, framesWritten, capturesDone, mode: 'cdp_window_pipe_ffmpeg' })
-          return
-        }
-        const killTimer = setTimeout(() => {
-          try { proc.kill('SIGKILL') } catch {}
-        }, 20000)
-        proc.once('close', (code) => {
-          clearTimeout(killTimer)
-          resolveStop({ code, stderrTail, framesWritten, capturesDone, mode: 'cdp_window_pipe_ffmpeg' })
-        })
-        try {
-          proc.stdin.end()
-        } catch {
-          try { proc.kill('SIGINT') } catch {}
-        }
-      })
-    }
-  }
-}
-
-async function startBestWindowScreencast(rect, cdpPort, outPath) {
-  if (rect && probeGdigrabAvailable(rect)) {
-    const args = [
-      '-y',
-      '-f', 'gdigrab',
-      '-framerate', '24',
-      '-draw_mouse', '1',
-      '-offset_x', String(rect.x),
-      '-offset_y', String(rect.y),
-      '-video_size', `${rect.w}x${rect.h}`,
-      '-i', 'desktop',
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-crf', '20',
-      '-pix_fmt', 'yuv420p',
-      '-movflags', '+faststart',
-      outPath
-    ]
-    const proc = spawn(FFMPEG_BIN, args, { stdio: ['pipe', 'pipe', 'pipe'] })
-    let stderrTail = ''
-    proc.stderr.on('data', (chunk) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000)
-    })
-    return {
-      mode: 'gdigrab_window',
-      proc,
-      args,
-      stop: () =>
-        new Promise((resolveStop) => {
-          if (proc.exitCode !== null) {
-            resolveStop({ code: proc.exitCode, stderrTail, mode: 'gdigrab_window' })
-            return
-          }
-          const killTimer = setTimeout(() => {
-            try { proc.kill('SIGKILL') } catch {}
-          }, 15000)
-          proc.once('close', (code) => {
-            clearTimeout(killTimer)
-            resolveStop({ code, stderrTail, mode: 'gdigrab_window' })
-          })
-          try {
-            proc.stdin.write('q\n')
-            proc.stdin.end()
-          } catch {
-            try { proc.kill('SIGINT') } catch {}
-          }
-        })
-    }
-  }
-  console.log('[2/9] 检测到当前 Windows 桌面处于锁屏/受限会话（gdigrab error 5），自动启用 DirectCut 隔离窗口专属 CDP + FFmpeg 实时高清录屏...')
-  return startCdpWindowScreencast(cdpPort, outPath, 1600, 900)
+  try { rmSync(RECORD_STOP_PATH, { force: true }) } catch {}
+  try { rmSync(RECORD_DONE_PATH, { force: true }) } catch {}
+  return meta
 }
 
 function killSpawnedDesktop(child) {
@@ -1139,10 +958,11 @@ function createMcpClient(endpoint) {
     started_at: new Date().toISOString()
   }
 
-  async function rpc(method, params) {
+  async function rpc(method, params, draftToken = '') {
     const headers = { 'Content-Type': 'application/json' }
     if (sessionId) headers['Mcp-Session-Id'] = sessionId
-    const res = await fetch(endpoint, {
+    const url = draftToken ? `${endpoint}?draft=${encodeURIComponent(draftToken)}` : endpoint
+    const res = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params })
@@ -1155,7 +975,8 @@ function createMcpClient(endpoint) {
 
   async function callTool(name, args = {}, opts = {}) {
     const t0 = Date.now()
-    const r = await rpc('tools/call', { name, arguments: args })
+    const draftToken = opts?.draftToken || ''
+    const r = await rpc('tools/call', { name, arguments: args }, draftToken)
     const ms = Date.now() - t0
     stats.total_calls++
     if (!stats.by_tool[name]) stats.by_tool[name] = { count: 0, total_ms: 0 }
@@ -1197,26 +1018,28 @@ async function main() {
     return
   }
 
-  console.log('[1/9] 正在拉起隔离的 DirectCut v2.0.0 可见桌面端...')
+  console.log('[1/9] 正在拉起隔离的 DirectCut v2.0.0 可见桌面端（内置 30fps 原生 GPU 帧订阅录屏已挂接）...')
   const desktop = await launchVisibleDesktop()
   console.log(`[1/9] DirectCut MCP 已就绪: ${desktop.endpoint} (PID=${desktop.child.pid})`)
 
-  let recorder = null
+  let recMeta = null
   let windowRect = null
   const mcp = createMcpClient(desktop.endpoint)
 
   try {
-    // 置前、居中调大至 1600x900 并获取精确物理像素矩形
     if (process.platform === 'win32') {
-      windowRect = focusAndMeasureWindowWin32(desktop.child.pid, 1600, 900)
-      console.log(
-        `[2/9] DirectCut 窗口已置前居中: ${windowRect.w}x${windowRect.h} @ (${windowRect.x}, ${windowRect.y}) ` +
-        `[屏幕 ${windowRect.screenW}x${windowRect.screenH}, 标题="${windowRect.title}"]`
-      )
+      try {
+        windowRect = focusAndMeasureWindowWin32(desktop.child.pid, 1600, 900)
+        console.log(
+          `[2/9] DirectCut 窗口已置前居中: ${windowRect.w}x${windowRect.h} @ (${windowRect.x}, ${windowRect.y}) ` +
+          `[屏幕 ${windowRect.screenW}x${windowRect.screenH}, 标题="${windowRect.title}"]`
+        )
+      } catch (e) {
+        console.log(`[2/9] Win32 置前提示（非致命）: ${e?.message || e}`)
+      }
       if (!NO_RECORD) {
-        recorder = await startBestWindowScreencast(windowRect, desktop.cdpPort, RECORDING_VIDEO_PATH)
-        await sleep(900)
-        console.log(`[2/9] 高清窗口录屏已启动 (mode=${recorder.mode}) -> ${RECORDING_VIDEO_PATH}`)
+        await sleep(800)
+        console.log(`[2/9] 30fps 原生 GPU 帧订阅录屏进行中 -> ${RECORDING_VIDEO_PATH}`)
       }
     }
 
@@ -1236,11 +1059,12 @@ async function main() {
       snap: true,
       show_guides: false,
       show_safe_zones: false,
-      toast: 'DirectCut v2.0.0 MCP 自动制片引擎已接管：正在创建 1080p 24fps 工程'
+      hide_magic: false,
+      toast: 'DirectCut v2.0.0 魔法制片引擎启动：三幕 Editroom 群飞动画 + 30fps 实录即将开始'
     })
     await sleep(900)
 
-    // Step 2: 创建 1080p 24fps 工程
+    // Step 2: 创建 1080p 24fps 工程并提前建齐多轨道（确保后续 3 幕 Draft Show 轨道索引完全对齐）
     await mcp.callTool('new_project', {
       title: '不用付ElevenLabs月费_纯本地AI音频数字人.dcut',
       width: 1920,
@@ -1248,9 +1072,13 @@ async function main() {
       fps: FPS,
       hdr: false
     })
-    await sleep(600)
+    await mcp.callTool('add_track', { kind: 'video' }) // V2
+    await mcp.callTool('add_track', { kind: 'video' }) // V3
+    await mcp.callTool('add_track', { kind: 'video' }) // V4
+    await mcp.callTool('add_track', { kind: 'audio' }) // A2
+    await sleep(500)
 
-    // Step 3: 导入全部真实素材并按 5 大分类文件夹归档
+    // Step 3: 导入全部真实素材、按 5 大分类归档并等待缩略图解码完成（供 Editroom Prop 1 缩略图飞轨卡片复用！）
     console.log(`[4/9] 导入 ${ASSET_DEFS.length} 个真实音视频/封面素材并整理 5 大分类文件夹...`)
     await mcp.callTool('set_ui_state', {
       toast: `正在导入 ${ASSET_DEFS.length} 个实拍视频、动态大屏与 48kHz 原声素材...`
@@ -1274,7 +1102,7 @@ async function main() {
       keyToAssetId[def.key] = hit.id
     }
 
-    // 创建 5 个分类文件夹并将素材分门别类归档（录屏可见媒体库自动整洁分类！）
+    // 创建 5 个分类文件夹并将素材分门别类归档
     for (const folderName of MEDIA_FOLDERS) {
       const folderAssetIds = ASSET_DEFS.filter((a) => a.folder === folderName).map((a) => keyToAssetId[a.key])
       await mcp.callTool('organize_media', {
@@ -1282,282 +1110,335 @@ async function main() {
         folder_name: folderName,
         asset_ids: folderAssetIds
       })
-      await sleep(350)
+      await sleep(220)
     }
     await mcp.callTool('set_ui_state', {
-      toast: '5 大媒体分类文件夹归档完成：开始搭建多轨道时间轴（V1/V2/V3 + A1/A2）'
+      toast: '5 大媒体分类文件夹与缩略图就绪 — 即将触发三波 Editroom 魔法沙箱编排！'
     })
-    await sleep(800)
+    // 等待媒体库卡片缩略图渲染完成，使飞轨卡片呈现清晰实拍缩略图
+    await sleep(1800)
 
-    // Step 4: 构建多轨道（V1/V2/V3/V4 + A1/A2）
-    await mcp.callTool('add_track', { kind: 'video' }) // V2
-    await mcp.callTool('add_track', { kind: 'video' }) // V3
-    await mcp.callTool('add_track', { kind: 'video' }) // V4
-    await mcp.callTool('add_track', { kind: 'audio' }) // A2
-
-    // 辅助：放置视频 clip，若视频自带音轨则立刻 detach + delete 其自带 AAC 轨，杜绝与 48kHz WAV 打架
+    // -------------------------------------------------------------------------
+    // Step 4-6: 三波原汁原味 Editroom 满血动画大秀
+    //   每波严格经历: draft_session(open) -> list_media/analyze_media(Thinking扫卡)
+    //   -> ?draft=<tok> 编排片段/调色/转场/标题形成时间轴蚂蚁线幽灵(ghostClips)
+    //   -> draft_session(commit) 引爆 7 秒 14-64 黄金角群飞光标 + 4大Props + Fit 缩放!
+    // -------------------------------------------------------------------------
     const placedV1ByTag = {}
     const placedV2ByTag = {}
-    const gradeClipIds = []
-    const fxVignetteIds = []
-    const fxClarityIds = []
-    const bezierClips = []
 
-    async function placeVideoSilent(spec, trackName) {
-      const res = await mcp.callTool('add_clip', {
-        asset_id: keyToAssetId[spec.assetKey],
-        track: trackName,
-        start: spec.start,
-        source_start: spec.source_start || 0,
-        duration: spec.duration
-      })
+    async function runEditroomDraftWave(waveNum, waveTitle, showWaitMs, previewSeekSec, buildFn) {
+      console.log(`[Wave ${waveNum}/3] 启动 Editroom 沙箱编排: ${waveTitle}`)
+      const openRes = await mcp.callTool('draft_session', { action: 'open' })
+      const tok = openRes.parsed?.token
+      if (!tok) throw new Error(`Wave ${waveNum} draft_session(open) 未返回 token`)
+
+      // Phase A: Looking + Analyzing（触发 MagicThinkingOverlay 四角扫描光框）
+      await mcp.callTool('list_media', {}, { draftToken: tok })
+      await sleep(1050)
+      const probeKey = waveNum === 1 ? 'anchor_s02_open' : waveNum === 2 ? 'h3_r1_dongbei' : 'anchor_s16_outro'
+      await mcp.callTool('analyze_media', { asset_id: keyToAssetId[probeKey] }, { draftToken: tok })
+      await sleep(850)
+
+      // Phase B: Thinking + 蚂蚁线幽灵片段（全数通过 ?draft=<tok> 写入）
+      await buildFn(tok)
+      await sleep(1300) // 停顿 1.3s 清晰展示时间轴半透明蚂蚁线幽灵片段 ghostClips
+
+      // Phase C: Commit -> 瞬间引爆 7 秒 Mode A 14-64 黄金角群飞大秀 + 4 大 Props + Fit！
+      console.log(`[Wave ${waveNum}/3] 提交沙箱并演绎 7 秒 Editroom Mode A 群飞动画大秀...`)
+      await mcp.callTool('draft_session', { action: 'commit', token: tok })
+      await sleep(showWaitMs)
+
+      if (typeof previewSeekSec === 'number') {
+        await mcp.callTool('playback', { action: 'seek', time: round3(previewSeekSec) })
+        await sleep(750)
+      }
+    }
+
+    async function placeVideoSilentDraft(spec, trackName, tok) {
+      const res = await mcp.callTool(
+        'add_clip',
+        {
+          asset_id: keyToAssetId[spec.assetKey],
+          track: trackName,
+          start: spec.start,
+          source_start: spec.source_start || 0,
+          duration: spec.duration
+        },
+        { draftToken: tok }
+      )
       const added = res.parsed?.added || []
       const vClip = added.find((c) => String(c.track || '').startsWith('V')) || added[0]
       const aClip = added.find((c) => String(c.track || '').startsWith('A'))
       if (aClip) {
-        await mcp.callTool('detach_audio', { clip_id: vClip.id })
-        await mcp.callTool('delete_clips', { clip_ids: [aClip.id], ripple: false })
+        await mcp.callTool('detach_audio', { clip_id: vClip.id }, { draftToken: tok })
+        await mcp.callTool('delete_clips', { clip_ids: [aClip.id], ripple: false }, { draftToken: tok })
       }
       return vClip.id
     }
 
-    // 4.1 排布 V1 主画轨道
-    console.log('[5/9] 实时编排 6 大幕 V1 主画、V2 圆角 PiP/实拍窗与 A1/A2 48kHz 双音轨...')
-    await mcp.callTool('set_ui_state', {
-      toast: '正在排布 6 大幕主画时间轴（M1 钩子 → M2 架构 → M3/M4 8 组盲测 → M5/M6 实操收尾）'
-    })
-    for (let i = 0; i < plan.v1Clips.length; i++) {
-      const c = plan.v1Clips[i]
-      const cid = await placeVideoSilent(c, 'V1')
-      placedV1ByTag[c.tag] = { id: cid, spec: c }
-      if (c.coverScale && c.coverScale !== 1) {
-        await mcp.callTool('set_transform', { clip_id: cid, scale: c.coverScale })
+    async function applyWaveClips(waveId, tok) {
+      const v1Sub = plan.v1Clips.filter((c) => c.wave === waveId)
+      const v2Sub = plan.v2Clips.filter((c) => c.wave === waveId)
+      const a1Sub = plan.a1Clips.filter((a) => a.wave === waveId)
+      const a2Sub = plan.a2Clips.filter((a) => a.wave === waveId)
+      const tSub = plan.titles.filter((ti) => ti.wave === waveId)
+      const mSub = plan.markers.filter((mk) => mk.wave === waveId)
+
+      const waveGradeIds = []
+      const waveClarityIds = []
+      const waveVignetteIds = []
+      const waveBezier = []
+
+      for (const c of v1Sub) {
+        const cid = await placeVideoSilentDraft(c, 'V1', tok)
+        placedV1ByTag[c.tag] = { id: cid, spec: c }
+        if (c.coverScale && c.coverScale !== 1) {
+          await mcp.callTool('set_transform', { clip_id: cid, scale: c.coverScale }, { draftToken: tok })
+        }
+        if (c.gradeLook) waveGradeIds.push(cid)
+        if (c.fxKind === 'clarity') waveClarityIds.push(cid)
+        if (c.fxKind === 'vignette') waveVignetteIds.push(cid)
+        if (c.bezierZoom) waveBezier.push({ id: cid, duration: c.duration, ...c.bezierZoom })
+        if (c.transition) {
+          await mcp.callTool(
+            'set_transition',
+            { clip_id: cid, kind: c.transition.kind, duration: c.transition.duration },
+            { draftToken: tok }
+          )
+        }
       }
-      if (c.gradeLook) gradeClipIds.push(cid)
-      if (c.fxKind === 'vignette') fxVignetteIds.push(cid)
-      if (c.fxKind === 'clarity') fxClarityIds.push(cid)
-      if (c.bezierZoom) bezierClips.push({ id: cid, duration: c.duration, ...c.bezierZoom })
-      if (i % 5 === 0) {
-        await mcp.callTool('playback', { action: 'seek', time: round3(c.start + 0.5) })
-        await sleep(220)
+
+      for (const c of v2Sub) {
+        const cid = await placeVideoSilentDraft(c, 'V2', tok)
+        placedV2ByTag[c.tag] = { id: cid, spec: c }
+        if (c.flexCrop) {
+          await mcp.callTool(
+            'apply_layout_and_reframe',
+            { action: 'set_flex_crop', clip_id: cid, ...c.flexCrop },
+            { draftToken: tok }
+          )
+        }
+        if (c.transform) {
+          await mcp.callTool('set_transform', { clip_id: cid, ...c.transform }, { draftToken: tok })
+        }
+        if (c.dropShadow) {
+          await mcp.callTool('set_effects', { clip_id: cid, drop_shadow: c.dropShadow }, { draftToken: tok })
+        }
+        if (c.gradeLook) waveGradeIds.push(cid)
+      }
+
+      for (const a of a1Sub) {
+        const res = await mcp.callTool(
+          'add_clip',
+          {
+            asset_id: keyToAssetId[a.assetKey],
+            track: 'A1',
+            start: a.start,
+            duration: a.duration,
+            gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.0
+          },
+          { draftToken: tok }
+        )
+        const cid = res.parsed?.added?.[0]?.id
+        if (cid) {
+          await mcp.callTool(
+            'set_audio',
+            {
+              clip_id: cid,
+              gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.0,
+              fade_in: 0.02,
+              fade_out: a.fadeOut ?? 0.02,
+              fade_in_curve: 'smooth',
+              fade_out_curve: 'smooth'
+            },
+            { draftToken: tok }
+          )
+        }
+      }
+
+      for (const a of a2Sub) {
+        const res = await mcp.callTool(
+          'add_clip',
+          {
+            asset_id: keyToAssetId[a.assetKey],
+            track: 'A2',
+            start: a.start,
+            duration: a.duration,
+            gain_db: AUDIO_GAIN_DB[a.assetKey] ?? 0.0
+          },
+          { draftToken: tok }
+        )
+        const cid = res.parsed?.added?.[0]?.id
+        if (cid) {
+          await mcp.callTool(
+            'set_audio',
+            {
+              clip_id: cid,
+              gain_db: AUDIO_GAIN_DB[a.assetKey] ?? 0.0,
+              fade_in: 0.02,
+              fade_out: 0.02,
+              fade_in_curve: 'smooth',
+              fade_out_curve: 'smooth'
+            },
+            { draftToken: tok }
+          )
+        }
+      }
+
+      // 在沙箱内批量施加 Portra 400 胶片调色，触发 Mode A 右侧 4 槽 GRADE 调色卡飞卡动画！
+      if (waveGradeIds.length > 0) {
+        await mcp.callTool(
+          'set_grade',
+          {
+            clip_ids: waveGradeIds,
+            look: 'Portra 400',
+            look_intensity: 0.35,
+            exposure: 0.04,
+            contrast: 5,
+            saturation: 4
+          },
+          { draftToken: tok }
+        )
+      }
+
+      for (const cid of waveClarityIds) {
+        await mcp.callTool('set_fx_stack', { action: 'add', clip_id: cid, kind: 'clarity', intensity: 0.22 }, { draftToken: tok })
+      }
+      for (const cid of waveVignetteIds) {
+        await mcp.callTool('set_fx_stack', { action: 'add', clip_id: cid, kind: 'vignette', intensity: 0.16 }, { draftToken: tok })
+      }
+      for (const bz of waveBezier) {
+        await mcp.callTool(
+          'manage_keyframes',
+          {
+            action: 'set',
+            clip_id: bz.id,
+            property: 'scale',
+            replace: true,
+            points: [
+              { time: 0.0, value: bz.from, easing: 'bezier', handle_out: [0.42, 0.0] },
+              { time: round3(bz.duration), value: bz.to, easing: 'ease_in_out', handle_in: [0.58, 1.0] }
+            ]
+          },
+          { draftToken: tok }
+        )
+      }
+
+      for (const ti of tSub) {
+        const addT = await mcp.callTool(
+          'add_title',
+          {
+            text: ti.text,
+            start: ti.start,
+            duration: ti.duration,
+            track: ti.track || 'V3',
+            size: ti.size,
+            fade_in: 0.15,
+            fade_out: 0.15
+          },
+          { draftToken: tok }
+        )
+        const tid = addT.parsed?.added?.id || addT.parsed?.id || addT.parsed?.clip_id || addT.parsed?.added?.[0]?.id
+        if (!tid) throw new Error(`add_title 未返回有效 clip_id: ${addT.text}`)
+        await mcp.callTool(
+          'set_title_style',
+          {
+            clip_id: tid,
+            font: 'Microsoft YaHei UI',
+            size: ti.size,
+            bold: true,
+            color: ti.color,
+            x: ti.x,
+            y: ti.y,
+            outline: true,
+            outline_color: ti.outlineColor,
+            outline_width: 4,
+            shadow: true,
+            shadow_color: '#000000',
+            shadow_opacity: 0.65,
+            shadow_blur: 10,
+            shadow_distance: 3
+          },
+          { draftToken: tok }
+        )
+      }
+
+      for (const mk of mSub) {
+        await mcp.callTool('set_marker', { time: mk.time, name: mk.name, color: mk.color }, { draftToken: tok })
       }
     }
 
-    // 4.2 排布 V2 圆角 PiP 与 8 组盲测实拍大窗（FlexCrop + Transform + DropShadow）
-    await mcp.callTool('set_ui_state', {
-      toast: '正在构建 V2 画中画与 8 组盲测实拍圆角大窗（FlexCrop + DropShadow）'
-    })
-    for (const c of plan.v2Clips) {
-      const cid = await placeVideoSilent(c, 'V2')
-      placedV2ByTag[c.tag] = { id: cid, spec: c }
-      if (c.flexCrop) {
-        await mcp.callTool('apply_layout_and_reframe', {
-          action: 'set_flex_crop',
-          clip_id: cid,
-          ...c.flexCrop
-        })
-      }
-      if (c.transform) {
-        await mcp.callTool('set_transform', { clip_id: cid, ...c.transform })
-      }
-      if (c.dropShadow) {
-        await mcp.callTool('set_effects', { clip_id: cid, drop_shadow: c.dropShadow })
-      }
-      if (c.gradeLook) gradeClipIds.push(cid)
-    }
-    // 跳到 M2 PiP 展示 0.9s 给录屏观众看清晰圆角画中画效果！
-    await mcp.callTool('playback', { action: 'seek', time: round3(plan.m2Start + 2.5) })
-    await mcp.callTool('set_ui_state', { selected_clip_id: placedV2ByTag.m2_anchor_pip.id })
-    await sleep(900)
+    // 第 1 波 Editroom 大秀：M1 原声钩子 + 主播开场 + M2 双引擎架构与圆角 PiP
+    await runEditroomDraftWave(
+      1,
+      'M1 原声钩子 + 主播破题 + M2 双引擎圆角 PiP',
+      8100,
+      plan.m2Start + 2.5,
+      (tok) => applyWaveClips(1, tok)
+    )
 
-    // 4.3 排布 A1（主播解说 + H3 原生 48kHz 原声）与 A2（VoxCPM2 48kHz 纯干声）
-    await mcp.callTool('set_ui_state', {
-      toast: '正在精准对齐 A1 主播/H3 原声与 A2 VoxCPM2 48kHz 对比音轨并做电平平衡'
-    })
-    for (const a of plan.a1Clips) {
-      const res = await mcp.callTool('add_clip', {
-        asset_id: keyToAssetId[a.assetKey],
-        track: 'A1',
-        start: a.start,
-        duration: a.duration,
-        gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.0
-      })
-      const cid = res.parsed?.added?.[0]?.id
-      if (cid) {
-        await mcp.callTool('set_audio', {
-          clip_id: cid,
-          gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.0,
-          fade_in: 0.02,
-          fade_out: a.fadeOut ?? 0.02,
-          fade_in_curve: 'smooth',
-          fade_out_curve: 'smooth'
-        })
-      }
-    }
-    for (const a of plan.a2Clips) {
-      const res = await mcp.callTool('add_clip', {
-        asset_id: keyToAssetId[a.assetKey],
-        track: 'A2',
-        start: a.start,
-        duration: a.duration,
-        gain_db: AUDIO_GAIN_DB[a.assetKey] ?? 0.0
-      })
-      const cid = res.parsed?.added?.[0]?.id
-      if (cid) {
-        await mcp.callTool('set_audio', {
-          clip_id: cid,
-          gain_db: AUDIO_GAIN_DB[a.assetKey] ?? 0.0,
-          fade_in: 0.02,
-          fade_out: 0.02,
-          fade_in_curve: 'smooth',
-          fade_out_curve: 'smooth'
-        })
-      }
-    }
+    // 第 2 波 Editroom 大秀：M3 四大方言 + M4 四大极端情绪（8 组 16 段原声完整直出）
+    await runEditroomDraftWave(
+      2,
+      'M3 四大方言 + M4 四大极端情绪（8 组 16 段原声盲测）',
+      8300,
+      plan.markers[2].time + 9.5,
+      (tok) => applyWaveClips(2, tok)
+    )
 
-    // 4.4 打上 6 幕章节 Marker
-    for (const mk of plan.markers) {
-      await mcp.callTool('set_marker', { time: mk.time, name: mk.name, color: mk.color })
-    }
+    // 第 3 波 Editroom 大秀：M5 零代码 3 步 + M6 四大防翻车口诀 + 爆款胶囊字幕 + 收尾定格
+    await runEditroomDraftWave(
+      3,
+      'M5 零代码实操 + M6 防翻车收尾 + 爆款胶囊字幕',
+      8100,
+      plan.totalDuration - 5.0,
+      async (tok) => {
+        await applyWaveClips(3, tok)
+        await mcp.callTool(
+          'set_captions',
+          {
+            preset: 'bili',
+            motion: 'fade_up',
+            anchor: 'bottom_center',
+            size: 44,
+            position: 0.89,
+            highlight: true,
+            text_color: '#FFFFFF',
+            highlight_color: '#FFDC2E',
+            outline: true,
+            outline_width: 4,
+            outline_color: '#0B1220',
+            pill_bg: true,
+            pill_color: '#0A101E',
+            pill_radius: 18,
+            fixes: { '沃克斯二代': 'VoxCPM2', 'H 三代': 'MiniMax H3' },
+            edit: plan.cues
+          },
+          { draftToken: tok }
+        )
+      }
+    )
 
-    // 保存命名版本快照 #1：粗剪完成
+    // 保存命名版本快照 #1：三波合流初稿
     const ver1 = await mcp.callTool('manage_versions', {
       action: 'save',
-      name: 'V1 粗剪完成（6幕 + 8组盲测全就位）',
+      name: 'V1 三波合流粗剪完成（6幕 + 8组盲测全就位）',
       kind: 'manual'
     })
-    console.log(`[5/9] 粗剪完成并保存版本快照 V1: ${ver1.parsed?.version?.id || 'ok'}`)
-    await mcp.callTool('set_ui_state', {
-      toast: '已保存版本快照「V1 粗剪完成」— 开始电影转场、Portra 400 调色与 WGSL FX 精修'
-    })
-    await sleep(800)
+    console.log(`[6/9] 三波 Editroom 沙箱编排完成并保存快照 V1: ${ver1.parsed?.version?.id || 'ok'}`)
 
-    // Step 5: 电影级 WGSL 转场 + Portra 400 Look 统一清透调色 + WGSL FX + 立方贝塞尔关键帧
-    console.log('[6/9] 正在应用电影转场、Portra 400 Look、WGSL FX 栈与立方贝塞尔缓动关键帧...')
-    for (const c of plan.v1Clips) {
-      if (c.transition) {
-        const cid = placedV1ByTag[c.tag].id
-        await mcp.callTool('set_transition', {
-          clip_id: cid,
-          kind: c.transition.kind,
-          duration: c.transition.duration
-        })
-      }
-    }
-
-    // 列出 14 款内置 Look 并对实拍人物镜头施加轻柔阳光清透 Portra 400
+    // 列出 14 款内置 Look 并打开可视化画廊弹窗展示 1.4s（从容节奏，让单光标 Mode B 清晰不拥挤）
     await mcp.callTool('list_looks', {})
-    if (gradeClipIds.length > 0) {
-      await mcp.callTool('set_grade', {
-        clip_ids: gradeClipIds,
-        look: 'Portra 400',
-        look_intensity: 0.35,
-        exposure: 0.04,
-        contrast: 5,
-        saturation: 4
-      })
-    }
-
-    // WGSL FX 栈：实拍高光镜加 clarity / vignette
-    for (const cid of fxClarityIds) {
-      await mcp.callTool('set_fx_stack', {
-        action: 'add',
-        clip_id: cid,
-        kind: 'clarity',
-        intensity: 0.22
-      })
-    }
-    for (const cid of fxVignetteIds) {
-      await mcp.callTool('set_fx_stack', {
-        action: 'add',
-        clip_id: cid,
-        kind: 'vignette',
-        intensity: 0.16
-      })
-    }
-
-    // 立方贝塞尔缓动缩放关键帧（开场主播 / 收尾主播 / 封面定格）
-    for (const bz of bezierClips) {
-      await mcp.callTool('manage_keyframes', {
-        action: 'set',
-        clip_id: bz.id,
-        property: 'scale',
-        replace: true,
-        points: [
-          { time: 0.0, value: bz.from, easing: 'bezier', handle_out: [0.42, 0.0] },
-          { time: round3(bz.duration), value: bz.to, easing: 'ease_in_out', handle_in: [0.58, 1.0] }
-        ]
-      })
-    }
-
-    // 打开可视化画廊 modal 展示 1.2s（18 FX / 16 转场 / 14 Look / 18 字幕模板），让录屏直观呈现 v2.0.0 画廊！
     await mcp.callTool('set_ui_state', {
       modal: 'gallery',
       toast: '可视化画廊已就绪：18 WGSL FX · 16 电影转场 · 14 胶片 Look · 18 爆款字幕'
     })
     await sleep(1400)
     await mcp.callTool('set_ui_state', { modal: 'none' })
-    await sleep(400)
+    await sleep(600)
 
-    // Step 6: 6 幕章节标题 + 盲测来源角标（V3 安全区，绝不挡人脸）+ 爆款胶囊字幕 + 安全区避脸
-    console.log(`[7/9] 正在添加 ${plan.titles.length} 条章节/盲测角标与 ${plan.cues.length} 条爆款胶囊字幕...`)
-    await mcp.callTool('set_ui_state', {
-      toast: '正在渲染章节角标、盲测对比标签与爆款胶囊字幕（Bili Pop + Fade-Up）'
-    })
-    for (const ti of plan.titles) {
-      const addT = await mcp.callTool('add_title', {
-        text: ti.text,
-        start: ti.start,
-        duration: ti.duration,
-        track: ti.track || 'V3',
-        size: ti.size,
-        fade_in: 0.15,
-        fade_out: 0.15
-      })
-      const tid = addT.parsed?.added?.id || addT.parsed?.id || addT.parsed?.clip_id || addT.parsed?.added?.[0]?.id
-      if (!tid) {
-        throw new Error(`add_title 未返回有效 clip_id: ${addT.text}`)
-      }
-      await mcp.callTool('set_title_style', {
-        clip_id: tid,
-        font: 'Microsoft YaHei UI',
-        size: ti.size,
-        bold: true,
-        color: ti.color,
-        x: ti.x,
-        y: ti.y,
-        outline: true,
-        outline_color: ti.outlineColor,
-        outline_width: 4,
-        shadow: true,
-        shadow_color: '#000000',
-        shadow_opacity: 0.65,
-        shadow_blur: 10,
-        shadow_distance: 3
-      })
-    }
-
-    // 爆款胶囊字幕 + 词表修正 + 精准时间轴 overrides
-    await mcp.callTool('set_captions', {
-      preset: 'bili',
-      motion: 'fade_up',
-      anchor: 'bottom_center',
-      size: 44,
-      position: 0.89,
-      highlight: true,
-      text_color: '#FFFFFF',
-      highlight_color: '#FFDC2E',
-      outline: true,
-      outline_width: 4,
-      outline_color: '#0B1220',
-      pill_bg: true,
-      pill_color: '#0A101E',
-      pill_radius: 18,
-      fixes: { '沃克斯二代': 'VoxCPM2', 'H 三代': 'MiniMax H3' },
-      edit: plan.cues
-    })
-
-    // 18x32 安全区分析 + 避脸检查（跳到主播开场画面亮出绿框 1.2s 给录屏观众！）
+    // 18x32 安全区分析 + 避脸检查（跳到主播开场画面亮出绿框 1.3s 给录屏观众！）
     await mcp.callTool('playback', { action: 'seek', time: round3(plan.anchorOpenStart + 3.0) })
     const safeRes = await mcp.callTool('track_and_safe_zones', {
       action: 'analyze_safe_zones',
@@ -1601,7 +1482,7 @@ async function main() {
     for (const pt of previewTimestamps) {
       await mcp.callTool('playback', { action: 'seek', time: pt })
       await mcp.callTool('get_frame', { time: pt })
-      await sleep(650)
+      await sleep(700)
     }
 
     // 保存命名版本快照 #2：精修定稿，并弹出版本快照管理器展示 1.2s！
@@ -1616,7 +1497,7 @@ async function main() {
     })
     await sleep(1300)
     await mcp.callTool('set_ui_state', { modal: 'none' })
-    await sleep(350)
+    await sleep(450)
 
     // Step 7: 工程健康体检 + 双格式工程保存 (.dcut + .room)
     console.log('[8/9] 执行工程健康体检与双格式保存 (.dcut + .room)...')
@@ -1630,7 +1511,7 @@ async function main() {
     })
     await sleep(1100)
     await mcp.callTool('set_ui_state', { modal: 'none' })
-    await sleep(300)
+    await sleep(350)
 
     await mcp.callTool('save_project', { path: DCUT_PROJECT_PATH })
     await mcp.callTool('save_project', { path: ROOM_PROJECT_PATH })
@@ -1719,13 +1600,16 @@ async function main() {
     await mcp.callTool('set_ui_state', {
       toast: `全流程制片与 QA 验收完成！得分 ${qaRes.parsed?.score ?? 'N/A'}/100，成片已落盘`
     })
-    await sleep(1600)
+    await sleep(1400)
 
-    // 优雅停止 FFmpeg 窗口录屏并探测录屏成片参数
-    let recStopInfo = null
-    if (recorder) {
-      recStopInfo = await recorder.stop()
-      console.log(`[REC] 窗口录屏已优雅封装退出 (code=${recStopInfo.code}) -> ${RECORDING_VIDEO_PATH}`)
+    // 优雅停止内置 30fps 原生 GPU 帧订阅录屏并读取遥测
+    recMeta = await stopNativeScreencast()
+    if (recMeta) {
+      console.log(
+        `[REC] 原生 GPU 录屏已封装退出 (encoder=${recMeta.encoder}, ` +
+        `effectiveCaptureFps=${recMeta.effectiveCaptureFps} fps, uniqueGpuFrames=${recMeta.uniqueGpuFrames}, ` +
+        `writtenFrames=${recMeta.writtenFrames}, exit=${recMeta.ffmpegExitCode}) -> ${RECORDING_VIDEO_PATH}`
+      )
     }
 
     // 用 ffprobe 核验成片与录屏文件真实参数
@@ -1792,12 +1676,16 @@ async function main() {
       export_qa: qaRes.parsed || null,
       screencast: {
         enabled: !NO_RECORD,
-        mode: recorder?.mode ?? null,
+        mode: recMeta?.mode ?? null,
+        encoder: recMeta?.encoder ?? null,
+        target_fps: recMeta?.targetFps ?? 30,
+        effective_capture_fps: recMeta?.effectiveCaptureFps ?? null,
+        unique_gpu_frames: recMeta?.uniqueGpuFrames ?? null,
+        frames_written: recMeta?.writtenFrames ?? null,
+        dropped_backpressure: recMeta?.droppedBackpressure ?? null,
         window_rect: windowRect,
         output_path: RECORDING_VIDEO_PATH,
-        exit_code: recStopInfo?.code ?? null,
-        frames_written: recStopInfo?.framesWritten ?? null,
-        captures_done: recStopInfo?.capturesDone ?? null,
+        exit_code: recMeta?.ffmpegExitCode ?? null,
         ffprobe: probeJson(RECORDING_VIDEO_PATH)
       },
       deliverables: {
@@ -1817,9 +1705,7 @@ async function main() {
       `[DONE] MCP 调用总计 ${summary.mcp_call_stats.total_calls} 次（覆盖 ${summary.mcp_call_stats.unique_tools_used} 个不同工具，0 报错）`
     )
   } finally {
-    if (recorder && recorder.proc.exitCode === null) {
-      await recorder.stop()
-    }
+    await stopNativeScreencast()
     if (!KEEP_OPEN) {
       killSpawnedDesktop(desktop.child)
       try {

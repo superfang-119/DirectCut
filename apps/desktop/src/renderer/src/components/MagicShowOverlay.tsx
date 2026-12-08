@@ -397,6 +397,59 @@ function drawGradeCard(
   return activeKnob
 }
 
+function formatTransitionMenuLabel(kind: string): string {
+  switch (kind) {
+    case 'dissolve':
+      return 'Dissolve'
+    case 'dipToBlack':
+    case 'dip_to_black':
+      return 'Dip to Black'
+    case 'wipe':
+      return 'Wipe'
+    case 'whipPanLeft':
+    case 'whip_pan_left':
+      return 'Whip Pan L'
+    case 'whipPanRight':
+    case 'whip_pan_right':
+      return 'Whip Pan R'
+    case 'anticipationZoom':
+    case 'anticipation_zoom':
+      return 'Zoom Punch'
+    case 'impactShake':
+    case 'impact_shake':
+      return 'Impact Shake'
+    case 'rackFocus':
+    case 'rack_focus':
+      return 'Rack Focus'
+    case 'burnDissolve':
+    case 'burn_dissolve':
+      return 'Burn Dissolve'
+    case 'pageCurl':
+    case 'page_curl':
+      return 'Page Curl'
+    case 'glitchCut':
+    case 'glitch_cut':
+      return 'Glitch Cut'
+    case 'flashWhite':
+    case 'flash_white':
+      return 'Flash White'
+    case 'zoomBlur':
+    case 'zoom_blur':
+      return 'Zoom Blur'
+    case 'slideLeft':
+    case 'slide_left':
+      return 'Slide Left'
+    case 'slideUp':
+    case 'slide_up':
+      return 'Slide Up'
+    case 'irisCircle':
+    case 'iris_circle':
+      return 'Iris Circle'
+    default:
+      return kind || 'Dissolve'
+  }
+}
+
 function drawTransitionMenu(
   ctx: CanvasRenderingContext2D,
   menu: TransitionMenuProp,
@@ -409,17 +462,26 @@ function drawTransitionMenu(
   const exitU = p > 0.8 ? Math.max(0, 1 - (p - 0.8) / 0.2) : 1
   const scale = 0.85 + 0.15 * magicEaseOut(enterU)
   const alpha = enterU * exitU
-  const mw = 116
+  const mw = 124
   const mh = 70
   const mx = Math.max(10, Math.min(window.innerWidth - mw - 10, menu.x - 12))
   const my = Math.max(46, Math.min(window.innerHeight - mh - 10, menu.y - mh - 8))
 
-  const rows: Array<{ id: string; label: string }> = [
-    { id: 'dissolve', label: 'Dissolve' },
-    { id: 'dipToBlack', label: 'Dip to Black' },
-    { id: 'wipe', label: 'Wipe' }
-  ]
-  const activeIdx = menu.kind === 'dipToBlack' ? 1 : menu.kind === 'wipe' ? 2 : 0
+  const isDip = menu.kind === 'dipToBlack' || menu.kind === 'dip_to_black'
+  const isWipe = menu.kind === 'wipe'
+  const isDissolve = !menu.kind || menu.kind === 'dissolve'
+  const rows: Array<{ id: string; label: string }> = isDissolve || isDip || isWipe
+    ? [
+        { id: 'dissolve', label: 'Dissolve' },
+        { id: 'dipToBlack', label: 'Dip to Black' },
+        { id: 'wipe', label: 'Wipe' }
+      ]
+    : [
+        { id: 'dissolve', label: 'Dissolve' },
+        { id: 'dipToBlack', label: 'Dip to Black' },
+        { id: menu.kind, label: formatTransitionMenuLabel(menu.kind) }
+      ]
+  const activeIdx = isDissolve ? 0 : isDip ? 1 : 2
 
   ctx.save()
   ctx.globalAlpha = alpha
@@ -480,7 +542,7 @@ function labelForOp(op: MagicShowOp, progress: number): string {
     case 'look':
       return op.gradeDelta?.look || 'Look'
     case 'transition':
-      return op.transitionKind === 'dipToBlack' ? 'Dip to Black' : op.transitionKind === 'wipe' ? 'Wipe' : 'Dissolve'
+      return formatTransitionMenuLabel(op.transitionKind || 'dissolve')
     case 'fade_in':
       return 'Fade in'
     case 'fade_out':

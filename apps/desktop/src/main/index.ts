@@ -51,8 +51,15 @@ import {
 import { DesktopModelManager, type ModelDownloadProgress, type ModelMirrorMode } from './modelManager'
 import { getEngineStatus, getNativeAddon, shutdownNativeEngine } from './nativeBridge'
 import { DesktopUpdater, type UpdaterStatus } from './updater'
+import {
+  applyScreencastCommandLineSwitches,
+  attachNativeScreencast,
+  getScreencastConfig,
+  type NativeScreencastRecorder
+} from './screencastRecorder'
 
 let mainWin: BrowserWindow | null = null
+let screencastRecorder: NativeScreencastRecorder | null = null
 let mcpServer: DesktopMcpServer | null = null
 let exportQueue: DesktopExportQueue | null = null
 let desktopUpdater: DesktopUpdater | null = null
@@ -534,8 +541,13 @@ function buildAndSetApplicationMenu(): void {
 
 function createWindow(): BrowserWindow {
   const workArea = screen.getPrimaryDisplay().workAreaSize
-  const initialWidth = Math.min(1480, Math.max(960, Math.floor(workArea.width * 0.94)))
-  const initialHeight = Math.min(940, Math.max(600, Math.floor(workArea.height * 0.92)))
+  const recCfg = getScreencastConfig()
+  const initialWidth = recCfg.outputPath
+    ? recCfg.width
+    : Math.min(1480, Math.max(960, Math.floor(workArea.width * 0.94)))
+  const initialHeight = recCfg.outputPath
+    ? recCfg.height
+    : Math.min(940, Math.max(600, Math.floor(workArea.height * 0.92)))
 
   const iconPath = locateAppIconPath()
   const mainWindow = new BrowserWindow({
@@ -543,6 +555,7 @@ function createWindow(): BrowserWindow {
     height: initialHeight,
     minWidth: 960,
     minHeight: 600,
+    useContentSize: Boolean(recCfg.outputPath),
     show: true,
     icon: iconPath ? nativeImage.createFromPath(iconPath) : undefined,
     backgroundColor: '#0A0A0A',
@@ -609,6 +622,7 @@ function createWindow(): BrowserWindow {
 }
 
 app.commandLine.appendSwitch('proxy-bypass-list', '127.0.0.1;localhost;::1')
+applyScreencastCommandLineSwitches()
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock && !allowMultiInstance) return
@@ -2553,6 +2567,7 @@ app.whenReady().then(() => {
   }
 
   mainWin = createWindow()
+  screencastRecorder = attachNativeScreencast(mainWin)
   mainWin.on('close', (ev) => {
     if (
       forceClosingWindow ||
@@ -2681,6 +2696,8 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  void screencastRecorder?.stop()
+  screencastRecorder = null
   mcpDesktopBridge?.cancelAllPending()
   folderWatcher?.unwatchAll()
   modelManager?.cancelAll()
@@ -2690,6 +2707,8 @@ app.on('before-quit', () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    void screencastRecorder?.stop()
+    screencastRecorder = null
     mcpDesktopBridge?.cancelAllPending()
     folderWatcher?.unwatchAll()
     modelManager?.cancelAll()

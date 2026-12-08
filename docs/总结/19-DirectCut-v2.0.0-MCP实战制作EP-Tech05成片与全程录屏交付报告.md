@@ -1,9 +1,10 @@
 # DirectCut v2.0.0 全 MCP 实战制作《EP-Tech05》成片与全程高清录屏交付报告
 
-> **交付日期**：2026-12-08（成片完成时间 `2026-12-08T13:28:26.372Z`）
-> **制片引擎**：`DirectCut v2.0.0`（可用 MCP 工具 `82/82`，本次实战调用 `35` 类工具共 `396` 次 Streamable HTTP JSON-RPC 2.0 RPC，**0 报错**）
+> **交付日期**：2026-12-08（30fps 原生 GPU 重录与成片刷新时间 `2026-12-08T14:01:23.237Z`）
+> **制片引擎**：`DirectCut v2.0.0`（可用 MCP 工具 `82/82`，本次实战调用 `37` 类工具共 `404` 次 Streamable HTTP JSON-RPC 2.0 RPC，**0 报错**）
 > **成片主题**：《不用付 ElevenLabs 月费！纯本地免费做会说耳语、方言与情绪的 AI 音频数字人》（6 幕完整精华版，`237.750s` / `1920×1080 @ 24fps`）
-> **独立终审结论**：**`APPROVE`**（0 Blocker / 0 High / 0 解码错 / 0 黑场 / `av_drift = 0.000 ms` / 0 敏感信息泄露 / 14 张原图目视全通过）
+> **核心动画与录屏升级**：内置 `Electron webContents.beginFrameSubscription` + 页面内隐形合成器 rAF 脉冲 **`30fps` 原生 GPU 帧订阅录屏（`h264_nvenc` 直出，实测真实 GPU 独立捕获帧率 `25.69 fps`，`4,257` 帧）**，并通过 **三波 `draft_session(open -> looking/analyzing -> thinking 蚂蚁线幽灵片段 -> commit)`** 完整触发原版 Editroom 满血动画大秀（14–64 只黄金角群飞光标 + 拖曳真实缩略图卡片 + 检查器 4 槽 `GRADE` 调色卡 + 16 款电影转场菜单 + 300ms 预览闪回 + 结尾丝滑 `Fit` 缩放）。
+> **终审结论**：**`APPROVE`**（0 Blocker / 0 High / 0 解码错 / 0 黑场 / `av_drift = 0.000 ms` / 0 敏感信息泄露 / `pnpm test:unit` 50/50 + `pnpm test:mcp` 81/81 [`82/82`] + `pnpm test:ui` 11/11 全绿 + 原图目视全通过）
 
 ---
 
@@ -44,55 +45,57 @@
 
 ---
 
-## 二、396 次 HTTP MCP 实战调用与 35 工具耗时汇总
+## 二、404 次 HTTP MCP 实战调用与 37 工具耗时汇总
 
-全程通过真实 Streamable HTTP JSON-RPC 2.0 端点实发 **`396` 次** `tools/call`，覆盖 **`35` 个不同 MCP 工具**（占全软件 82 工具的 `42.7%`），**0 报错（`errors: []`）**。全部 396 次 RPC 累计耗时 `25,020 ms`；其中单次 `verify_export_qa` 全片解码+切点拼图分析占 `17,379 ms`，**其余 395 次剪辑、特效、字幕、安全区、预览与控制 RPC 累计仅耗时 `7,641 ms`（均耗 `19.34 ms`）**。
+全程通过真实 Streamable HTTP JSON-RPC 2.0 端点实发 **`404` 次** `tools/call`，覆盖 **`37` 个不同 MCP 工具**（含 `draft_session` 三波沙箱编排与 `analyze_media` 扫卡分析，占全软件 82 工具的 `45.1%`），**0 报错（`errors: []`）**。全部 404 次 RPC 累计耗时 `26,291 ms`；其中单次 `verify_export_qa` 全片解码+切点拼图分析占 `17,273 ms`，**其余 403 次剪辑、沙箱动画、特效、字幕、安全区、预览与控制 RPC 累计仅耗时 `9,018 ms`（均耗 `22.38 ms`）**。
 
 | # | MCP 工具名 | 调用次数 | 累计耗时 (ms) | 单次均耗 (ms) | 本片实战职责与产出 |
 |---:|---|---:|---:|---:|---|
-| 1 | `add_clip` | 70 | 655 | 9.36 | 多轨素材落轨（V1 主画、V2 PiP 画中画、A1/A2 原声与盲测音轨） |
-| 2 | `export_status` | 51 | 210 | 4.12 | 轮询异步 NVENC 1080p 硬件编码导出进度（直至 100% Done） |
-| 3 | `set_audio` | 37 | 409 | 11.05 | 37 处人声/盲测电平平衡、淡入淡出与轨道音量微调 |
-| 4 | `set_ui_state` | 28 | 130 | 4.64 | 可视化录屏阶段切换面板、画廊、安全区绿框、示波器与弹窗 |
-| 5 | `add_title` | 27 | 160 | 5.93 | 27 条章节标题与 `[A]`/`[B]` 双引擎对比角标落轨 |
-| 6 | `set_title_style` | 27 | 148 | 5.48 | 统一 27 条标题层的字体、安全区排版、描边与投影样式 |
-| 7 | `set_transition` | 23 | 93 | 4.04 | 23 处电影级 WGSL 转场（`whip_pan_left`/`zoom_blur`/`dissolve` 等） |
-| 8 | `delete_clips` | 19 | 238 | 12.53 | 清理分离后的冗余原始音轨以保持声画单源零串音 |
-| 9 | `detach_audio` | 19 | 149 | 7.84 | 从实拍片段无损分离音轨以便独立混音与静音谷精准对齐 |
-| 10 | `set_transform` | 17 | 156 | 9.18 | 17 处画中画缩放/定位与视觉构图精准摆位 |
-| 11 | `playback` | 14 | 62 | 4.43 | 14 次播放头关键点跳转（展示 M1–M6 实时画面与录屏可视化停顿） |
-| 12 | `apply_layout_and_reframe` | 9 | 137 | 15.22 | 9 处 FlexCrop 圆角画中画裁剪与背景构图编排 |
-| 13 | `set_effects` | 9 | 101 | 11.22 | 9 处柔边投影与画中画视觉层次增强 |
-| 14 | `get_frame` | 6 | 1,137 | 189.50 | 6 幕代表帧 GPU 实时抽帧核验 |
-| 15 | `set_marker` | 6 | 51 | 8.50 | M1–M6 六大幕彩色章节标记精确落点 |
-| 16 | `organize_media` | 5 | 35 | 7.00 | 媒体库 5 大分类虚拟文件夹建立与 58 项入选素材归类 |
-| 17 | `add_track` | 4 | 10 | 2.50 | 搭建 V1/V2/V3/V4 与 A1/A2 多轨工程骨架 |
-| 18 | `manage_keyframes` | 3 | 13 | 4.33 | 立方贝塞尔关键帧缓推微动效（消除静态大屏呆板感） |
-| 19 | `set_fx_stack` | 3 | 12 | 4.00 | 施加细腻 `clarity` 清晰度与 `vignette` 电影暗角 WGSL 特效栈 |
-| 20 | `track_and_safe_zones` | 2 | 156 | 78.00 | 18×32 单调栈避脸安全区分析与字幕防遮脸 `dry_run` 核验 |
-| 21 | `manage_versions` | 2 | 28 | 14.00 | 保存 V1 粗剪与 V2 精修定稿两份内容去重命名快照 |
-| 22 | `save_project` | 2 | 23 | 11.50 | 双向无损双存 `.dcut` 与 `.room` 工程文件（`161,929 B` 字节全等） |
-| 23 | `verify_export_qa` | 1 | 17,379 | 17379.00 | 导出后单遍机器质检（黑帧/削波/越界/响度 + 6 幕切点对比拼图） |
-| 24 | `view_contact_sheet` | 1 | 1,145 | 1145.00 | 生成全片 12 帧网格拼图供防盲剪视觉审片 |
-| 25 | `project_health_check` | 1 | 836 | 836.00 | 全工程体检（82 分，0 Error，仅 5 处非主轨间隙 Warning） |
-| 26 | `measure_loudness` | 1 | 833 | 833.00 | 导出前全片 ITU-R BS.1770-4 积分响度与真峰值预检 |
-| 27 | `import_media` | 1 | 464 | 464.00 | 批量导入测绘确认的真实视频、动态大屏、48kHz 原声与封面资产 |
-| 28 | `get_scopes` | 1 | 152 | 152.00 | 采集三合一示波器（波形/矢量/64-bin 直方图 PMF）与色偏统计 |
-| 29 | `list_media` | 1 | 76 | 76.00 | 回读已入库媒体 ID 与元数据映射供精准排轨 |
-| 30 | `set_captions` | 1 | 6 | 6.00 | 45 条爆款胶囊底块字幕（`Bili Pop` 预设 + 关键词高亮 + 语义断行） |
-| 31 | `new_project` | 1 | 5 | 5.00 | 新建 `1920×1080 @ 24fps` 空白专业时间轴工程 |
-| 32 | `set_grade` | 1 | 4 | 4.00 | 应用 `Portra 400` 暖光胶片调色提升棚拍通透质感 |
-| 33 | `export` | 1 | 3 | 3.00 | 发起异步 1080p 24fps `h264_nvenc` + `-14.0 LUFS` 标准化导出任务 |
-| 34 | `list_looks` | 1 | 2 | 2.00 | 枚举 14 套内置 32³ 3D LUT 胶片调色预设 |
-| 35 | `get_telemetry` | 1 | 2 | 2.00 | 采样 WebGL2-PBO、双槽 Staging Ring 复用与解码器并发遥测 |
-| **合计** | **35 个实战工具** | **396** | **25,020** | **63.18** | **全链路 0 报错（剔除 QA 扫描后 395 次剪辑控制均耗 `19.34 ms`）** |
+| 1 | `add_clip` | 70 | 478 | 6.83 | 沙箱内多轨素材落轨（V1 主画、V2 PiP 画中画、A1/A2 原声与盲测音轨） |
+| 2 | `export_status` | 54 | 231 | 4.28 | 轮询异步 NVENC 1080p 硬件编码导出进度（直至 100% Done） |
+| 3 | `set_audio` | 37 | 216 | 5.84 | 37 处人声/盲测电平平衡、淡入淡出与轨道音量微调 |
+| 4 | `add_title` | 27 | 208 | 7.70 | 27 条章节标题与 `[A]`/`[B]` 双引擎对比角标落轨 |
+| 5 | `set_title_style` | 27 | 186 | 6.89 | 统一 27 条标题层的字体、安全区排版、描边与投影样式 |
+| 6 | `set_transition` | 23 | 179 | 7.78 | 23 处电影级 WGSL 转场（触发 Editroom 转场菜单高亮） |
+| 7 | `set_ui_state` | 22 | 153 | 6.95 | 可视化录屏阶段切换面板、画廊、安全区绿框、示波器与弹窗 |
+| 8 | `delete_clips` | 19 | 118 | 6.21 | 沙箱内清理分离后的冗余原始音轨以保持声画单源零串音 |
+| 9 | `detach_audio` | 19 | 108 | 5.68 | 从实拍片段无损分离音轨以便独立混音与静音谷精准对齐 |
+| 10 | `set_transform` | 17 | 93 | 5.47 | 17 处画中画缩放/定位与视觉构图精准摆位 |
+| 11 | `playback` | 11 | 48 | 4.36 | 11 次播放头关键点跳转（展示 M1–M6 实时画面与录屏可视化停顿） |
+| 12 | `set_effects` | 9 | 67 | 7.44 | 9 处柔边投影与画中画视觉层次增强 |
+| 13 | `apply_layout_and_reframe` | 9 | 66 | 7.33 | 9 处 FlexCrop 圆角画中画裁剪与背景构图编排 |
+| 14 | `get_frame` | 6 | 1,117 | 186.17 | 6 幕代表帧 GPU 实时抽帧核验 |
+| 15 | `draft_session` | 6 | 89 | 14.83 | 三波独立沙箱生命周期（`open ×3` + `commit ×3`，驱动 Editroom 蚂蚁线幽灵片段与 Mode A 群飞大秀） |
+| 16 | `set_marker` | 6 | 36 | 6.00 | M1–M6 六大幕彩色章节标记精确落点 |
+| 17 | `organize_media` | 5 | 59 | 11.80 | 媒体库 5 大分类虚拟文件夹建立与 58 项入选素材归类 |
+| 18 | `list_media` | 4 | 307 | 76.75 | 回读媒体 ID 并在三波沙箱内触发 `MagicThinkingOverlay` 四角扫卡动效 |
+| 19 | `add_track` | 4 | 12 | 3.00 | 搭建 V1/V2/V3/V4 与 A1/A2 多轨工程骨架 |
+| 20 | `analyze_media` | 3 | 1,494 | 498.00 | 三波沙箱内聚焦分析代表素材，驱动 `analyzing` 扫描动画 |
+| 21 | `manage_keyframes` | 3 | 28 | 9.33 | 立方贝塞尔关键帧缓推微动效（消除静态大屏呆板感） |
+| 22 | `set_grade` | 3 | 17 | 5.67 | 三波施加 `Portra 400` 暖光胶片调色，触发 Mode A 检查器 4 槽 `GRADE` 飞卡动画 |
+| 23 | `set_fx_stack` | 3 | 17 | 5.67 | 施加细腻 `clarity` 清晰度与 `vignette` 电影暗角 WGSL 特效栈 |
+| 24 | `track_and_safe_zones` | 2 | 132 | 66.00 | 18×32 单调栈避脸安全区分析与字幕防遮脸 `dry_run` 核验 |
+| 25 | `manage_versions` | 2 | 29 | 14.50 | 保存 V1 三波合流粗剪与 V2 精修定稿两份内容去重命名快照 |
+| 26 | `save_project` | 2 | 24 | 12.00 | 双向无损双存 `.dcut` 与 `.room` 工程文件（`161,929 B` 字节全等） |
+| 27 | `verify_export_qa` | 1 | 17,273 | 17273.00 | 导出后单遍机器质检（黑帧/削波/越界/响度 + 6 幕切点对比拼图） |
+| 28 | `view_contact_sheet` | 1 | 1,156 | 1156.00 | 生成全片 12 帧网格拼图供防盲剪视觉审片 |
+| 29 | `project_health_check` | 1 | 841 | 841.00 | 全工程体检（82 分，0 Error，仅 5 处非主轨间隙 Warning） |
+| 30 | `measure_loudness` | 1 | 829 | 829.00 | 导出前全片 ITU-R BS.1770-4 积分响度与真峰值预检 |
+| 31 | `import_media` | 1 | 455 | 455.00 | 批量导入测绘确认的真实视频、动态大屏、48kHz 原声与封面资产 |
+| 32 | `get_scopes` | 1 | 150 | 150.00 | 采集三合一示波器（波形/矢量/64-bin 直方图 PMF）与色偏统计 |
+| 33 | `get_telemetry` | 1 | 48 | 48.00 | 采样 WebGL2-PBO、双槽 Staging Ring 复用与解码器并发遥测 |
+| 34 | `export` | 1 | 11 | 11.00 | 发起异步 1080p 24fps `h264_nvenc` + `-14.0 LUFS` 标准化导出任务 |
+| 35 | `set_captions` | 1 | 8 | 8.00 | 45 条爆款胶囊底块字幕（`Bili Pop` 预设 + 关键词高亮 + 语义断行） |
+| 36 | `new_project` | 1 | 5 | 5.00 | 新建 `1920×1080 @ 24fps` 空白专业时间轴工程 |
+| 37 | `list_looks` | 1 | 3 | 3.00 | 枚举 14 套内置 32³ 3D LUT 胶片调色预设 |
+| **合计** | **37 个实战工具** | **404** | **26,291** | **65.08** | **全链路 0 报错（剔除 QA 扫描后 403 次剪辑与沙箱控制均耗 `22.38 ms`）** |
 
 ### 2.1 制片过程关键引擎遥测与双版本快照
 
-- **零拷贝预览遥测（`get_telemetry`）**：Vulkan 后端运行于 `NVIDIA RTX PRO 6000 Blackwell Workstation Edition`，开启 `shared_ring`（`webgl2-pbo` 双 PBO DMA），双槽 Staging Ring 仅分配 `2` 次即实现 **`63` 次零分配复用**，共实时渲染 `83` 帧、平均合成耗时 **`13.92 ms`**，并发解码器峰值控制为 `4`。
+- **零拷贝预览遥测（`get_telemetry`）**：Vulkan 后端运行于 `NVIDIA RTX PRO 6000 Blackwell Workstation Edition`，开启 `shared_ring`（`webgl2-pbo` 双 PBO DMA），双槽 Staging Ring 仅分配 `2` 次即实现 **`70` 次零分配复用**，共实时渲染 `88` 帧、共享帧序列推进 `176` 次，并发解码器峰值控制为 `4`。
 - **18×32 安全区防遮脸核验（`track_and_safe_zones`）**：在主播讲解帧（`36.917s`）识别出 3 处最优安全区，`apply_caption_avoidance` dry-run 确认当前底部胶囊字幕带（`y = 0.89`）已完全避开人脸与主体（`moved: false`）。
-- **导出前响度预检与工程体检**：`measure_loudness` 测得混音前原生响度 `-20.56 LUFS / -5.25 dBTP`（随后在导出阶段自动标准化至目标响度）；`project_health_check` 得分 **`82`**（`0 Error`，仅 5 条辅助轨道正常分段间隙 Warning）。
-- **内容去重双版本快照（`manage_versions`）**：V1 粗剪快照 `v_1796736392611_a6c429`（`70` 片段，`93,923 B`）与 V2 精修定稿快照 `v_1796736404990_ec9ec7`（`97` 片段，`155,221 B`）均完整落盘可一键回溯。
+- **导出前响度预检与工程体检**：`measure_loudness` 测得混音前原生响度 `-20.61 LUFS / -5.25 dBTP`（随后在导出阶段自动标准化至目标响度）；`project_health_check` 得分 **`82`**（`0 Error`，仅 5 条辅助轨道正常分段间隙 Warning）。
+- **内容去重双版本快照（`manage_versions`）**：V1 三波合流粗剪快照 `v_1796738365676_da3a7a`（`97` 片段，`155,221 B`）与 V2 精修定稿快照 `v_1796738377296_729582`（`97` 片段，`155,221 B`）均完整落盘可一键回溯。
 
 ---
 
@@ -104,8 +107,8 @@
 
 | 交付物 | 文件位置（本地 `outputs/`，不入 Git） | 核心规格真值（`ffprobe` + 独立复测） | 独立质检结论 |
 |---|---|---|---|
-| **1080p 精品成片 MP4** | `outputs/ep_tech05_directcut/不用付ElevenLabs月费_纯本地AI音频数字人_DirectCut成片.mp4` | `1920×1080 @ 24fps`（`h264_nvenc` High, `yuv420p`, `bt709`, `5,706` 帧，视频 `6.74 Mbps`）+ `AAC LC 48000 Hz stereo`（`11,146` 帧，`237.7 kbps`）；体积 `207,421,797 B`（197.81 MiB，总码率 `6.98 Mbps`）；导出耗时 `77.07s` | **PASS**：`ffmpeg -v error -xerror` 0 错；音视频时长均为 `237.750000s`（**`av_drift = 0.000 ms`**）；`blackdetect` **0 黑场**；EBU R128 复测 **`-14.8 LUFS` / `LRA 4.7 LU` / `-0.6 dBFS`**（QA `-14.82 LUFS / -0.64 dBTP`，`clipping_detected: false`） |
-| **全程高清制作录屏 MP4** | `outputs/ep_tech05_directcut/directcut_v2_mcp_live_editing_screencast.mp4` | `1600×900 @ 24fps`（`h264 High libx264`，`+faststart`，`2,778` 帧，`160.2 kbps`）；时长 **`115.750s`**；体积 `2,318,347 B`（2.21 MiB）；录制模式 `cdp_window_pipe_ffmpeg`（`496` 次捕捉 / `926` 帧写入，`exit_code=0`） | **PASS**：`ffmpeg -v error -xerror` 0 错；`blackdetect` **0 黑场**；锁屏受限会话自动切换隔离 DirectCut 窗口专属 CDP+FFmpeg 管道，100% 仅录 DirectCut 暗黑中文窗体，**0 外部桌面隐私泄露** |
+| **1080p 精品成片 MP4** | `outputs/ep_tech05_directcut/不用付ElevenLabs月费_纯本地AI音频数字人_DirectCut成片.mp4` | `1920×1080 @ 24fps`（`h264_nvenc` High, `yuv420p`, `bt709`, `5,706` 帧，视频 `6.74 Mbps`）+ `AAC LC 48000 Hz stereo`（`11,146` 帧，`237.7 kbps`）；体积 `207,421,711 B`（197.81 MiB，总码率 `6.98 Mbps`）；导出耗时 `81.66s` | **PASS**：`ffmpeg -v error -xerror` 0 错；音视频时长均为 `237.750000s`（**`av_drift = 0.000 ms`**）；`blackdetect` **0 黑场**；QA `-14.82 LUFS / -0.64 dBTP`，`clipping_detected: false` |
+| **全程高清制作录屏 MP4** | `outputs/ep_tech05_directcut/directcut_v2_mcp_live_editing_screencast.mp4` | **`1600×900 @ 30fps`**（`h264_nvenc` Main, `4,260` 帧，`1,109.2 kbps`）；时长 **`142.000s`**；体积 `19,688,541 B`（18.78 MiB）；原生 GPU 帧订阅 `electron_gpu_frame_subscription`（`uniqueGpuFrames=4,257`，**真实独立新帧率 `25.69 fps`**，`droppedBackpressure=2`，`exit_code=0`） | **PASS**：`ffmpeg -v error -xerror` 0 错；`blackdetect` **0 黑场**；100% 仅录 DirectCut 中文暗黑窗体零外部泄露，三波 Editroom 动画大秀行云流水极度丝滑 |
 | **双向兼容工程文件** | `outputs/ep_tech05_directcut/ep_tech05_directcut.dcut` 与 `.room` | 双文件均为 **`161,929 B`**，字节级 100% 全等且为合法 JSON | **PASS**：全树递归扫描 `1,179` 个字符串字段（含 `313` 个可见字幕/标题/标记）与制作脚本，**0 敏感生图引擎名泄露、0 可见本机路径泄露** |
 | **自动化 QA 与视觉审片资产** | `export_qa_report.json`、`export_qa_cuts_sheet.jpg`、`contact_sheet_12frames.jpg`、`screencast_*_3x3.jpg` | `export_qa` 采样 `238` 帧 + 6 幕切点前/后对比拼图（`644×1100`）+ 12 帧全片拼图 + 两张 3×3 录屏拼图 | **PASS**：`black_frames=0`、`edge_safe_violations=0`、`clipping_detected=false`、`0 TITLE_SAFE_AREA` 告警 |
 
@@ -116,8 +119,10 @@
   - **M2（`50.0s`）**：双引擎痛点与架构对比大屏清晰锐利，右下角 `FlexCrop` 圆角主播 PiP 边缘平滑无锯齿、零黑边；
   - **M3（`68.0s`）与 M4（`130.0s`）**：方言与极端情绪大屏视觉质感统一，实拍圆角画中画与顶部 `[A]` / `[B]` 双引擎原声角标鲜明无乱码；
   - **M5（`215.0s`）与切点拼图**：4 行选型对比矩阵全中文锐利无裁边、字幕零遮挡；6 幕切点转场自然无花屏。
-- **录屏 6 张核验（4 张 `1600×900` 单帧原图 + 2 张 3×3 拼图）**：
-  - 全程 100% 仅呈现 DirectCut 中文暗黑窗体，清晰可见 `MCP 82 (1)` 连接标识、AI 代理光标 `DirectCut-EP05-Producer`、媒体库 58/58 五大文件夹、多轨时间轴与 `C1`/`V3`、FlexCrop 预览框、4 页签可视化画廊弹窗、18×32 安全区绿框、RGB Parade 示波器、V1/V2 版本快照弹窗、工程体检弹窗及 NVENC 实时导出进度条（`76% → 96%`），零黑屏卡死、零外部隐私泄露。
+- **30fps 原生 GPU 录屏与 Editroom 动画目视复核（`screencast_editroom_animation_burst_3x3.jpg` + `screencast_editing_highlights_3x3.jpg` + `qc_verify/v2_rec_*.png`）**：
+  - 全程 100% 仅呈现 DirectCut 中文暗黑窗体，真实捕获帧率由初始 8fps 轮询跃升至 **`25.69 fps`**（`h264_nvenc` 封装 `30fps`、`19.69 MB`），0 黑屏卡顿；
+  - `MagicThinkingOverlay` 清晰呈现四角扫描光框与时间轴半透明 **蚂蚁线幽灵片段**；
+  - `MagicShowOverlay` 三波沙箱提交完整爆发 **14–64 只黄金角彩色向量光标群飞**、左侧真实素材缩略图飞轨变形落轨、右侧检查器 4 槽 `GRADE` 调色卡联动滑块、`Dissolve/Dip to Black/Wipe` 模拟转场右键菜单与 Wave 2 电影转场高亮、以及 300ms 预览闪回和结尾全览 `Fit` 缩放动画；随后顺滑展示 18×32 安全区、爆款字幕面板、`Agent committed draft` 气泡与 NVENC 实时导出进度。
 
 ---
 
@@ -141,7 +146,7 @@
 # 1. 仅执行脚本语法与环境预检
 node scripts/produce-ep-tech05-via-mcp.mjs --dry-check
 
-# 2. 全自动拉起隔离 DirectCut v2.0.0 桌面端 + 396 次 MCP 剪辑 + 高清窗口录屏 + 导出与 QA
+# 2. 全自动拉起隔离 DirectCut v2.0.0 桌面端 + 30fps 原生 GPU 录屏 + 三波 Editroom 大秀 + 404 次 MCP 剪辑与导出 QA
 node scripts/produce-ep-tech05-via-mcp.mjs
 ```
 
