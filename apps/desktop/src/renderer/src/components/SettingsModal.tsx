@@ -1039,11 +1039,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
-                    <button type="button" className="tool-btn" onClick={() => void handlePickOnnxRuntime()}>
+                    <button type="button" className="pill-btn" onClick={() => void handlePickOnnxRuntime()}>
                       {zh ? '选择 onnxruntime' : 'Select Runtime'}
                     </button>
                     {modelsSnap?.customOnnxRuntimePath && (
-                      <button type="button" className="tool-btn" onClick={() => void handleResetOnnxRuntime()}>
+                      <button type="button" className="pill-btn" onClick={() => void handleResetOnnxRuntime()}>
                         {zh ? '自动探测' : 'Auto'}
                       </button>
                     )}
@@ -1087,7 +1087,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     <button
                       type="button"
-                      className="tool-btn"
+                      className="pill-btn"
                       onClick={() => void window.directCut?.openModelsFolder?.()}
                     >
                       {zh ? '打开目录' : 'Open Folder'}

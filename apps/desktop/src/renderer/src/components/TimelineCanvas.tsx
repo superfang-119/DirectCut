@@ -127,6 +127,123 @@ const TINT_COLORS: Record<string, string> = {
   red: '#F0503C'
 }
 
+/**
+ * 在标尺下半行 (yOffset + 18 .. yOffset + RULER_H) 绘制不重叠、胶囊化、按可用间隔自适应截断的章节 Marker 标签，
+ * 彻底隔离上半行时间刻度 (yOffset + 0 .. 17) 与多个相邻 Marker 文本。
+ */
+function drawRulerMarkers(
+  ctx: CanvasRenderingContext2D,
+  markers: Marker[] | undefined,
+  timeToX: (t: number) => number,
+  w: number,
+  yOffset: number,
+  guideBottomY: number,
+  bgColor: string,
+  textColor: string,
+  strokeColor: string
+): void {
+  const laneTop = yOffset + 18
+  const laneH = RULER_H - 18
+
+  // 标尺内上下分层微底色与 1px 分隔线
+  ctx.fillStyle = bgColor
+  ctx.fillRect(0, laneTop, w, laneH)
+  ctx.strokeStyle = strokeColor
+  ctx.lineWidth = 1
+  ctx.beginPath()
+  ctx.moveTo(0, laneTop + 0.5)
+  ctx.lineTo(w, laneTop + 0.5)
+  ctx.moveTo(0, yOffset + RULER_H - 0.5)
+  ctx.lineTo(w, yOffset + RULER_H - 0.5)
+  ctx.stroke()
+
+  if (!markers || markers.length === 0) return
+
+  const visible = markers
+    .map((m) => ({ m, mx: Math.round(timeToX(m.time)) + 0.5 }))
+    .filter(({ mx }) => mx >= -20 && mx <= w + 20)
+    .sort((a, b) => a.mx - b.mx)
+
+  if (visible.length === 0) return
+
+  // 先画垂直参考虚/实线，避免被胶囊盖住后错乱
+  if (guideBottomY > yOffset + RULER_H) {
+    ctx.lineWidth = 1
+    for (const { m, mx } of visible) {
+      const col = TINT_COLORS[m.tint] || '#F2B33D'
+      ctx.strokeStyle = col + '66'
+      ctx.beginPath()
+      ctx.moveTo(mx, yOffset + RULER_H)
+      ctx.lineTo(mx, guideBottomY)
+      ctx.stroke()
+    }
+  }
+
+  ctx.font = '500 10px "Cascadia Mono", Consolas, monospace'
+  ctx.textBaseline = 'middle'
+
+  for (let i = 0; i < visible.length; i++) {
+    const { m, mx } = visible[i]
+    const col = TINT_COLORS[m.tint] || '#F2B33D'
+
+    // Marker 彩色旗标置于下层 18..35px 区间
+    ctx.fillStyle = col
+    ctx.beginPath()
+    ctx.moveTo(mx - 4, laneTop + 2)
+    ctx.lineTo(mx + 4, laneTop + 2)
+    ctx.lineTo(mx + 4, laneTop + 10)
+    ctx.lineTo(mx, laneTop + 15)
+    ctx.lineTo(mx - 4, laneTop + 10)
+    ctx.closePath()
+    ctx.fill()
+
+    const nextMx = i + 1 < visible.length ? visible[i + 1].mx : w + 160
+    const availW = Math.min(148, Math.floor(nextMx - mx - 12))
+    const name = (m.name || '').trim()
+    if (availW < 26 || !name) continue
+
+    const padL = 7
+    const padR = 5
+    const maxTextW = availW - padL - padR
+    if (maxTextW <= 10) continue
+
+    let disp = name
+    if (ctx.measureText(disp).width > maxTextW) {
+      let lo = 0
+      let hi = disp.length
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (ctx.measureText(disp.slice(0, mid) + '…').width <= maxTextW) lo = mid
+        else hi = mid - 1
+      }
+      disp = lo > 0 ? disp.slice(0, lo) + '…' : ''
+    }
+    if (!disp) continue
+
+    const pillX = mx + 6
+    const pillY = laneTop + 2
+    const pillH = laneH - 4
+    const pillW = Math.min(availW, Math.ceil(ctx.measureText(disp).width) + padL + padR)
+
+    ctx.fillStyle = 'rgba(18, 18, 22, 0.88)'
+    ctx.beginPath()
+    ctx.roundRect(pillX, pillY, pillW, pillH, 3)
+    ctx.fill()
+
+    ctx.fillStyle = col
+    ctx.fillRect(pillX, pillY + 2, 2, pillH - 4)
+
+    ctx.fillStyle = textColor
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(pillX + padL - 1, pillY, pillW - padL - padR + 2, pillH)
+    ctx.clip()
+    ctx.fillText(disp, pillX + padL, laneTop + laneH * 0.5 + 0.5)
+    ctx.restore()
+  }
+  ctx.textBaseline = 'alphabetic'
+}
+
 type HitEdge = 'fade-in' | 'fade-out' | 'transition' | 'gain-pill' | 'gain' | 'left' | 'right' | 'body'
 
 type DragMode =
@@ -743,11 +860,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         ctx.stroke()
       }
 
-      // Ruler ticks: fine per-frame ticks & SS:FF labels when pps >= 90, folding smoothly at lower zoom
+      // Ruler ticks (top sub-row yBase+0..17): fine per-frame ticks & SS:FF labels when pps >= 90
       const fps = Math.max(1, Math.round(project.fps || 30))
       const drawRulerBand = (yBase: number): void => {
         const startT = xToTime(0)
         const endT = xToTime(w)
+        const tickBottom = yBase + 18
         ctx.fillStyle = textFaint
         ctx.font = '10px "Cascadia Mono", Consolas, monospace'
 
@@ -767,8 +885,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             if (tx < -24 || tx > w + 24) continue
             ctx.strokeStyle = isSec ? textDim : stroke
             ctx.beginPath()
-            ctx.moveTo(tx, yBase + RULER_H - (isSec ? 10 : isMajor ? 7 : 4))
-            ctx.lineTo(tx, yBase + RULER_H)
+            ctx.moveTo(tx, tickBottom - (isSec ? 8 : isMajor ? 6 : 3))
+            ctx.lineTo(tx, tickBottom)
             ctx.stroke()
             if (isMajor) {
               const secWhole = Math.floor(f / fps)
@@ -779,7 +897,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
                 mins > 0
                   ? `${mins}:${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
                   : `${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
-              ctx.fillText(lbl, tx + 3, yBase + 13)
+              ctx.fillText(lbl, tx + 3, yBase + 11)
             }
           }
         } else {
@@ -791,19 +909,14 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             if (tx < -20 || tx > w + 20) continue
             ctx.strokeStyle = stroke
             ctx.beginPath()
-            ctx.moveTo(tx, yBase + RULER_H - 8)
-            ctx.lineTo(tx, yBase + RULER_H)
+            ctx.moveTo(tx, tickBottom - 6)
+            ctx.lineTo(tx, tickBottom)
             ctx.stroke()
             const mins = Math.floor(Math.max(0, s) / 60)
             const secs = Math.floor(Math.max(0, s) % 60)
-            ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, tx + 4, yBase + 15)
+            ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, tx + 4, yBase + 11)
           }
         }
-        ctx.strokeStyle = stroke
-        ctx.beginPath()
-        ctx.moveTo(0, yBase + RULER_H - 0.5)
-        ctx.lineTo(w, yBase + RULER_H - 0.5)
-        ctx.stroke()
       }
       drawRulerBand(0)
 
@@ -1176,29 +1289,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
       }
 
-      // Markers
-      for (const m of project.markers ?? []) {
-        const mx = Math.round(timeToX(m.time)) + 0.5
-        if (mx < -20 || mx > w + 20) continue
-        const col = TINT_COLORS[m.tint] || '#F2B33D'
-        ctx.strokeStyle = col + '73'
-        ctx.beginPath()
-        ctx.moveTo(mx, RULER_H)
-        ctx.lineTo(mx, h)
-        ctx.stroke()
-        ctx.fillStyle = col
-        ctx.beginPath()
-        ctx.moveTo(mx - 4.5, 4)
-        ctx.lineTo(mx + 4.5, 4)
-        ctx.lineTo(mx + 4.5, 13)
-        ctx.lineTo(mx, 17)
-        ctx.lineTo(mx - 4.5, 13)
-        ctx.closePath()
-        ctx.fill()
-        ctx.fillStyle = textDim
-        ctx.font = '10px "Cascadia Mono", Consolas, monospace'
-        ctx.fillText(m.name, mx + 7, 13)
-      }
+      // Markers (dedicated bottom ruler sub-row with collision-free clipped pills)
+      drawRulerMarkers(ctx, project.markers, timeToX, w, 0, h, lane, textDim, stroke)
     }
 
     drawStatic()
@@ -1602,6 +1694,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.stroke()
 
             const fpsSticky = Math.max(1, Math.round(project.fps || 30))
+            const stickyTickBottom = stY + 18
             ctx.fillStyle = pal.textFaint
             ctx.font = '10px "Cascadia Mono", Consolas, monospace'
             if (pps >= 90) {
@@ -1619,8 +1712,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
                 if (tx < -24 || tx > w + 24) continue
                 ctx.strokeStyle = isSec ? pal.textDim : pal.stroke
                 ctx.beginPath()
-                ctx.moveTo(tx, stY + RULER_H - (isSec ? 10 : isMajor ? 7 : 4))
-                ctx.lineTo(tx, stY + RULER_H)
+                ctx.moveTo(tx, stickyTickBottom - (isSec ? 8 : isMajor ? 6 : 3))
+                ctx.lineTo(tx, stickyTickBottom)
                 ctx.stroke()
                 if (isMajor) {
                   const secWhole = Math.floor(f / fpsSticky)
@@ -1631,7 +1724,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
                     mins > 0
                       ? `${mins}:${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
                       : `${String(secs).padStart(2, '0')}:${String(fRem).padStart(2, '0')}`
-                  ctx.fillText(lbl, tx + 3, stY + 13)
+                  ctx.fillText(lbl, tx + 3, stY + 11)
                 }
               }
             } else {
@@ -1643,12 +1736,12 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
                 if (tx < -20 || tx > w + 20) continue
                 ctx.strokeStyle = pal.stroke
                 ctx.beginPath()
-                ctx.moveTo(tx, stY + RULER_H - 6)
-                ctx.lineTo(tx, stY + RULER_H)
+                ctx.moveTo(tx, stickyTickBottom - 6)
+                ctx.lineTo(tx, stickyTickBottom)
                 ctx.stroke()
                 const mins = Math.floor(Math.max(0, s) / 60)
                 const secs = Math.floor(Math.max(0, s) % 60)
-                ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, tx + 3, stY + 13)
+                ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, tx + 4, stY + 11)
               }
             }
 
@@ -1660,19 +1753,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
                 ctx.fillRect(r0, stY, r1 - r0, 3)
               }
             }
-            for (const m of project.markers ?? []) {
-              const mx = Math.round(timeToX(m.time)) + 0.5
-              if (mx < -20 || mx > w + 20) continue
-              ctx.fillStyle = TINT_COLORS[m.tint] || '#F2B33D'
-              ctx.beginPath()
-              ctx.moveTo(mx - 4.5, stY + 4)
-              ctx.lineTo(mx + 4.5, stY + 4)
-              ctx.lineTo(mx + 4.5, stY + 13)
-              ctx.lineTo(mx, stY + 17)
-              ctx.lineTo(mx - 4.5, stY + 13)
-              ctx.closePath()
-              ctx.fill()
-            }
+            drawRulerMarkers(ctx, project.markers, timeToX, w, stY, stY + RULER_H, pal.lane, pal.textDim, pal.stroke)
             ctx.restore()
           }
 

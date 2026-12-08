@@ -1,6 +1,6 @@
 import type { Project, Track } from '../types/project'
 
-export const RULER_H = 26
+export const RULER_H = 36
 export const CAPTION_ROW_H = 30
 export const TRACK_HEADER_W = 112
 export const DEFAULT_ROW_H = 56

@@ -986,84 +986,8 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           <SparkIcon />
           <span>{ex.magicTitle}</span>
           <span className="magic-kbd mono">Ctrl+K</span>
-          <div
-            className="magic-tier-switcher"
-            data-testid="magic-engine-mode"
-            role="group"
-            aria-label={zh ? 'Magic 引擎模式' : 'Magic engine mode'}
-          >
-            <button
-              type="button"
-              data-testid="magic-engine-local"
-              className={`magic-tier-btn ${activeTier === 'local' ? 'active' : ''}`}
-              onClick={() => void handleSelectEngineTier('local')}
-              title={zh ? '纯本地 0ms 确定性规划与 DAG 编排' : 'Zero-latency local Fast-Path & DAG planner'}
-            >
-              <span className="magic-tier-dot on" />
-              <span>{zh ? '本地 Fastpath' : 'Local'}</span>
-            </button>
-            <button
-              type="button"
-              data-testid="magic-engine-cli"
-              className={`magic-tier-btn ${activeTier === 'cli' ? 'active' : ''}`}
-              onClick={() => void handleSelectEngineTier('cli')}
-              title={
-                cliAvailable
-                  ? zh
-                    ? '本机已检测到订阅 CLI，点击切换（双 CLI 存在时再点切换 Claude/Codex）'
-                    : 'Local subscription CLI detected; click to use or toggle Claude/Codex'
-                  : zh
-                    ? '未检测到 claude / codex CLI，点击打开配置'
-                    : 'No local claude/codex CLI detected yet'
-              }
-            >
-              <span className={`magic-tier-dot ${cliAvailable ? 'on' : 'off'}`} />
-              <span>{cliStatusLabel}</span>
-            </button>
-            <button
-              type="button"
-              data-testid="magic-engine-api"
-              className={`magic-tier-btn ${activeTier === 'api' ? 'active' : ''}`}
-              onClick={() => void handleSelectEngineTier('api')}
-              title={zh ? '本地 Ollama / LM Studio 或 OpenAI 兼容 API' : 'Local Ollama / LM Studio or OpenAI-compatible API'}
-            >
-              <span className={`magic-tier-dot ${apiAvailable ? 'on' : 'off'}`} />
-              <span>{config.provider === 'ollama' ? 'Ollama' : config.provider === 'lmstudio' ? 'LM Studio' : 'API / Ollama'}</span>
-            </button>
-          </div>
         </div>
         <div className="magic-bar-actions">
-          <div
-            className="magic-effort-chip"
-            data-testid="magic-effort-chip"
-            role="group"
-            aria-label={zh ? '规划思考深度' : 'Planning effort'}
-          >
-            {(['low', 'medium', 'high'] as const).map((lvl) => (
-              <button
-                key={lvl}
-                type="button"
-                data-testid={`magic-effort-${lvl}`}
-                className={`magic-effort-btn mono ${effort === lvl ? 'active' : ''}`}
-                onClick={() => handleSelectEffort(lvl)}
-                title={
-                  lvl === 'low'
-                    ? zh
-                      ? 'Low：极速轻量规划'
-                      : 'Low: fast lightweight planning'
-                    : lvl === 'medium'
-                      ? zh
-                        ? 'Med：平衡规划深度（默认）'
-                        : 'Med: balanced planning depth'
-                      : zh
-                        ? 'High：深度多步推理与精细剪辑'
-                        : 'High: deep multi-step planning'
-                }
-              >
-                {lvl === 'low' ? 'Low' : lvl === 'medium' ? 'Med' : 'High'}
-              </button>
-            ))}
-          </div>
           <button
             type="button"
             className={`tool-btn ${swarmEnabled ? 'active' : ''}`}
@@ -1098,6 +1022,85 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           <button type="button" className="tool-btn" onClick={handleDismiss} title="Esc">
             ✕
           </button>
+        </div>
+      </div>
+
+      <div className="magic-bar-controls-row">
+        <div
+          className="magic-tier-switcher"
+          data-testid="magic-engine-mode"
+          role="group"
+          aria-label={zh ? 'Magic 引擎模式' : 'Magic engine mode'}
+        >
+          <button
+            type="button"
+            data-testid="magic-engine-local"
+            className={`magic-tier-btn ${activeTier === 'local' ? 'active' : ''}`}
+            onClick={() => void handleSelectEngineTier('local')}
+            title={zh ? '纯本地 0ms 确定性规划与 DAG 编排' : 'Zero-latency local Fast-Path & DAG planner'}
+          >
+            <span className="magic-tier-dot on" />
+            <span>{zh ? '本地 Fastpath' : 'Local'}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="magic-engine-cli"
+            className={`magic-tier-btn ${activeTier === 'cli' ? 'active' : ''}`}
+            onClick={() => void handleSelectEngineTier('cli')}
+            title={
+              cliAvailable
+                ? zh
+                  ? '本机已检测到订阅 CLI，点击切换（双 CLI 存在时再点切换 Claude/Codex）'
+                  : 'Local subscription CLI detected; click to use or toggle Claude/Codex'
+                : zh
+                  ? '未检测到 claude / codex CLI，点击打开配置'
+                  : 'No local claude/codex CLI detected yet'
+            }
+          >
+            <span className={`magic-tier-dot ${cliAvailable ? 'on' : 'off'}`} />
+            <span>{cliStatusLabel}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="magic-engine-api"
+            className={`magic-tier-btn ${activeTier === 'api' ? 'active' : ''}`}
+            onClick={() => void handleSelectEngineTier('api')}
+            title={zh ? '本地 Ollama / LM Studio 或 OpenAI 兼容 API' : 'Local Ollama / LM Studio or OpenAI-compatible API'}
+          >
+            <span className={`magic-tier-dot ${apiAvailable ? 'on' : 'off'}`} />
+            <span>{config.provider === 'ollama' ? 'Ollama' : config.provider === 'lmstudio' ? 'LM Studio' : 'API / Ollama'}</span>
+          </button>
+        </div>
+        <div
+          className="magic-effort-chip"
+          data-testid="magic-effort-chip"
+          role="group"
+          aria-label={zh ? '规划思考深度' : 'Planning effort'}
+        >
+          {(['low', 'medium', 'high'] as const).map((lvl) => (
+            <button
+              key={lvl}
+              type="button"
+              data-testid={`magic-effort-${lvl}`}
+              className={`magic-effort-btn mono ${effort === lvl ? 'active' : ''}`}
+              onClick={() => handleSelectEffort(lvl)}
+              title={
+                lvl === 'low'
+                  ? zh
+                    ? 'Low：极速轻量规划'
+                    : 'Low: fast lightweight planning'
+                  : lvl === 'medium'
+                    ? zh
+                      ? 'Med：平衡规划深度（默认）'
+                      : 'Med: balanced planning depth'
+                    : zh
+                      ? 'High：深度多步推理与精细剪辑'
+                      : 'High: deep multi-step planning'
+              }
+            >
+              {lvl === 'low' ? 'Low' : lvl === 'medium' ? 'Med' : 'High'}
+            </button>
+          ))}
         </div>
       </div>
 

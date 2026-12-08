@@ -372,7 +372,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
           className={`media-folder-pill ${activeFolderId === null ? 'active' : ''}`}
           onClick={() => onActiveFolderChange(null)}
         >
-          {tr.allItems}
+          <span className="media-folder-name">{tr.allItems}</span>
         </button>
         {folders.map((f) => {
           const count = normalizeFolderAssetIds(f).length
@@ -390,14 +390,28 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
               title={isWatched ? `${f.name} (${count}) · Watch: ${f.diskPath}` : `${f.name} (${count})`}
             >
               {isWatched && <span className="watch-folder-dot" aria-hidden="true" />}
-              <span>{f.name}</span>
-              <span className="mono" style={{ opacity: 0.65 }}>{count}</span>
+              <span className="media-folder-name">{f.name}</span>
+              <span className="mono media-folder-count">{count}</span>
             </button>
           )
         })}
+        {hiddenSet.size > 0 && (
+          <button
+            type="button"
+            className={`media-folder-pill hidden-toggle ${showHiddenMedia ? 'active' : ''}`}
+            onClick={onToggleShowHidden}
+            title={tr.hiddenItems}
+          >
+            <span className="media-folder-name">{tr.hiddenItems}</span>
+            <span className="mono media-folder-count">{hiddenSet.size}</span>
+          </button>
+        )}
+      </div>
+
+      <div className="media-folder-actions-row">
         <button
           type="button"
-          className="media-folder-pill"
+          className="media-folder-action-btn"
           onClick={() => {
             onFolderDraftModeChange({ kind: 'create' })
             onFolderDraftNameChange('')
@@ -409,7 +423,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         {onMountWatchFolder && (
           <button
             type="button"
-            className="media-folder-pill"
+            className="media-folder-action-btn"
             onClick={onMountWatchFolder}
             title={zh ? '挂载本地磁盘文件夹并实时双向监听增删 (Watch Folder)' : 'Mount a local disk folder with live bidirectional watch'}
           >
@@ -419,18 +433,18 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         {onSyncDiskFolders && watchedFolderCount > 0 && (
           <button
             type="button"
-            className="media-folder-pill"
+            className="media-folder-action-btn"
             disabled={diskSyncBusy}
             onClick={onSyncDiskFolders}
             title={zh ? '立即扫描全部挂载磁盘目录，同步新增/删除媒体' : 'Scan all mounted disk folders and sync changes now'}
           >
-            ↻ {diskSyncBusy ? (zh ? '同步中…' : 'Syncing…') : zh ? '同步磁盘' : 'Sync Disk'}
+            ↻ {diskSyncBusy ? (zh ? '同步中…' : 'Syncing…') : zh ? '同步磁盘' : 'Sync'}
           </button>
         )}
         {onActiveDiskDirChange && diskDirs.length > 0 && (
           <button
             type="button"
-            className={`media-folder-pill ${browseDiskMode || activeDiskDir ? 'active' : ''}`}
+            className={`media-folder-action-btn ${browseDiskMode || activeDiskDir ? 'active' : ''}`}
             onClick={() => {
               const next = !browseDiskMode
               setBrowseDiskMode(next)
@@ -444,21 +458,11 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         {onPruneFolders && folders.length > 0 && (
           <button
             type="button"
-            className="media-folder-pill"
+            className="media-folder-action-btn"
             onClick={onPruneFolders}
             title={zh ? '同步清理空分组及已失效/离线素材引用 (pruneFolders)' : 'Sync & prune empty or stale virtual folders'}
           >
             🧹 {zh ? '清理目录' : 'Prune'}
-          </button>
-        )}
-        {hiddenSet.size > 0 && (
-          <button
-            type="button"
-            className={`media-folder-pill hidden-toggle ${showHiddenMedia ? 'active' : ''}`}
-            onClick={onToggleShowHidden}
-            title={tr.hiddenItems}
-          >
-            {tr.hiddenItems} ({hiddenSet.size})
           </button>
         )}
       </div>

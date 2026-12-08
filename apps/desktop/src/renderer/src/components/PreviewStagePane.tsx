@@ -348,10 +348,10 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
               <div className="viewer-empty-title">{wb.viewerEmptyTitle}</div>
               <div className="viewer-empty-sub">{wb.viewerEmptySub}</div>
               <div className="viewer-empty-actions">
-                <button type="button" className="btn btn-accent" onClick={onOpenImport}>
-                  + {tr.importBtn}
+                <button type="button" className="pill-btn prominent" onClick={onOpenImport}>
+                  {tr.importBtn.trim().startsWith('+') ? tr.importBtn : `+ ${tr.importBtn}`}
                 </button>
-                <button type="button" className="btn" onClick={onOpenCases}>
+                <button type="button" className="pill-btn" onClick={onOpenCases}>
                   ✦ {tr.casesBtn}
                 </button>
               </div>

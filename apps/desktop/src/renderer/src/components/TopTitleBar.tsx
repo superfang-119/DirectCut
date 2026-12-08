@@ -25,6 +25,25 @@ function formatClock(ts: number): string {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map((v) => String(v).padStart(2, '0')).join(':')
 }
 
+export function formatShortGpuName(deviceName?: string): string {
+  const raw = (deviceName || '').trim()
+  if (!raw) return 'GPU'
+  const cleaned = raw
+    .replace(/\bNVIDIA\b/gi, '')
+    .replace(/\bGeForce\b/gi, '')
+    .replace(/\bAMD\b/gi, '')
+    .replace(/\bRadeon\b/gi, '')
+    .replace(/\bIntel\b/gi, '')
+    .replace(/\b(Workstation|Laptop|Max-Q|Founders)\s+Edition\b/gi, '')
+    .replace(/\bWorkstation\b/gi, '')
+    .replace(/\bSeries\b/gi, '')
+    .replace(/\s+(Blackwell|Ada|Lovelace|Ampere|Turing|Pascal)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const base = cleaned || raw
+  return base.length > 16 ? `${base.slice(0, 15)}…` : base
+}
+
 interface TopTitleBarProps {
   isWindowsPlatform: boolean
   language: AppLanguage
@@ -370,7 +389,7 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           <span className={`gpu-dot ${engineStatus?.addonLoaded && engineStatus?.gpuAvailable ? '' : 'warn'}`} />
           <span className="gpu-badge-full">
             {engineStatus?.addonLoaded
-              ? `${engineStatus.deviceName} [${engineStatus.backendName}]${engineStatus.audioAvailable ? ' · WASAPI' : ''}`
+              ? formatShortGpuName(engineStatus.deviceName)
               : ex.toastLoadingEngine}
           </span>
           <span className="gpu-badge-short">GPU</span>
@@ -379,88 +398,93 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         <button
           className="pill-btn titlebar-theme-btn"
           onClick={onCycleTheme}
-          title={tr.settingsAppearanceHint}
+          title={`${tr.themeLabel}: ${resolvedThemeLabel} — ${tr.settingsAppearanceHint}`}
         >
-          <span className="titlebar-theme-prefix">{tr.themeLabel}: </span>
-          {theme === 'dark'
-            ? tr.themeDark
-            : theme === 'grey'
-              ? tr.themeGrey
-              : theme === 'amber'
-                ? tr.themeAmber
-                : theme === 'light'
-                  ? tr.themeLight
-                  : `${tr.themeSystem} (${resolvedThemeLabel})`}
+          <span aria-hidden="true">◐</span>
+          <span className="titlebar-theme-name">
+            {theme === 'dark'
+              ? tr.themeDark
+              : theme === 'grey'
+                ? tr.themeGrey
+                : theme === 'amber'
+                  ? tr.themeAmber
+                  : theme === 'light'
+                    ? tr.themeLight
+                    : resolvedThemeLabel}
+          </span>
         </button>
 
         <button
           data-testid="top-bar-mcp"
-          className="pill-btn mono"
+          className="pill-btn mono titlebar-mcp-btn"
           onClick={onOpenMcpModal}
-          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 82} · :${mcpStatus?.port || 47920})`}
+          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 82} tools · :${mcpStatus?.port || 47920})`}
         >
           <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
           <span>
             MCP {mcpStatus?.toolCount ?? 82}
-            <span className="titlebar-mcp-port"> · :{mcpStatus?.port || 47920}</span>
             {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
           </span>
         </button>
 
-        {onOpenGalleryModal && (
-          <button
-            type="button"
-            data-testid="top-bar-gallery"
-            className={`pill-btn ${showGalleryModal ? 'active' : ''}`}
-            onClick={onOpenGalleryModal}
-            title={language === 'zh-CN' ? '实时可视化特效 / 转场 / 胶片 Look / 布局画廊' : 'Live Visual Gallery (FX · Transitions · Looks · Layouts)'}
-          >
-            <span>{language === 'zh-CN' ? '画廊' : 'Gallery'}</span>
-          </button>
-        )}
+        {(onOpenGalleryModal || onOpenMulticamModal || onOpenTranscriptPanel || onOpenVersionsModal) && (
+          <div className="titlebar-seg-group">
+            {onOpenGalleryModal && (
+              <button
+                type="button"
+                data-testid="top-bar-gallery"
+                className={`titlebar-seg-btn ${showGalleryModal ? 'active' : ''}`}
+                onClick={onOpenGalleryModal}
+                title={language === 'zh-CN' ? '实时可视化特效 / 转场 / 胶片 Look / 布局画廊' : 'Live Visual Gallery (FX · Transitions · Looks · Layouts)'}
+              >
+                <span>{language === 'zh-CN' ? '画廊' : 'Gallery'}</span>
+              </button>
+            )}
 
-        {onOpenMulticamModal && (
-          <button
-            type="button"
-            data-testid="top-bar-multicam"
-            className={`pill-btn ${showMulticamModal ? 'active' : ''}`}
-            onClick={onOpenMulticamModal}
-            title={language === 'zh-CN' ? '多机位波形同步与实时切机位' : 'Multicam Sync & Angle Switcher'}
-          >
-            <span>{language === 'zh-CN' ? '多机位' : 'Multicam'}</span>
-          </button>
-        )}
+            {onOpenMulticamModal && (
+              <button
+                type="button"
+                data-testid="top-bar-multicam"
+                className={`titlebar-seg-btn ${showMulticamModal ? 'active' : ''}`}
+                onClick={onOpenMulticamModal}
+                title={language === 'zh-CN' ? '多机位波形同步与实时切机位' : 'Multicam Sync & Angle Switcher'}
+              >
+                <span>{language === 'zh-CN' ? '多机位' : 'Multicam'}</span>
+              </button>
+            )}
 
-        {onOpenTranscriptPanel && (
-          <button
-            type="button"
-            data-testid="top-bar-transcript"
-            className={`pill-btn ${showTranscriptPanel ? 'active' : ''}`}
-            onClick={onOpenTranscriptPanel}
-            title={language === 'zh-CN' ? '文字剪辑与 timeline.md 声明式脚本' : 'Transcript & timeline.md Script Editor'}
-          >
-            <span>{language === 'zh-CN' ? '脚本' : 'Script'}</span>
-          </button>
-        )}
+            {onOpenTranscriptPanel && (
+              <button
+                type="button"
+                data-testid="top-bar-transcript"
+                className={`titlebar-seg-btn ${showTranscriptPanel ? 'active' : ''}`}
+                onClick={onOpenTranscriptPanel}
+                title={language === 'zh-CN' ? '文字剪辑与 timeline.md 声明式脚本' : 'Transcript & timeline.md Script Editor'}
+              >
+                <span>{language === 'zh-CN' ? '脚本' : 'Script'}</span>
+              </button>
+            )}
 
-        {onOpenVersionsModal && (
-          <button
-            type="button"
-            data-testid="top-bar-versions"
-            className={`pill-btn ${showVersionsModal ? 'active' : ''}`}
-            onClick={onOpenVersionsModal}
-            title={language === 'zh-CN' ? '工程版本快照与自动里程碑' : 'Project Version History & Milestones'}
-          >
-            <span>{language === 'zh-CN' ? '快照' : 'Versions'}</span>
-          </button>
+            {onOpenVersionsModal && (
+              <button
+                type="button"
+                data-testid="top-bar-versions"
+                className={`titlebar-seg-btn ${showVersionsModal ? 'active' : ''}`}
+                onClick={onOpenVersionsModal}
+                title={language === 'zh-CN' ? '工程版本快照与自动里程碑' : 'Project Version History & Milestones'}
+              >
+                <span>{language === 'zh-CN' ? '快照' : 'Versions'}</span>
+              </button>
+            )}
+          </div>
         )}
 
         <button
-          className={`pill-btn ${showHealthModal ? 'active' : ''}`}
+          className={`pill-btn titlebar-health-btn ${showHealthModal ? 'active' : ''}`}
           onClick={onOpenHealthModal}
-          title={ex.healthSubtitle}
+          title={`${tr.health} — ${ex.healthSubtitle}`}
         >
-          <span>{tr.health}</span>
+          <span>{language === 'zh-CN' ? '体检' : tr.health}</span>
         </button>
 
         {!hideMagic && onRollbackMagicSession && magicHistory.length > 0 && (
@@ -522,13 +546,13 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
             </div>
 
             <button
-              className="pill-btn"
+              className="pill-btn titlebar-autoedit-btn"
               disabled={autoEditBusy}
               onClick={onAutoEdit}
               title={tr.autoEdit}
             >
               <SparkIcon />
-              <span>{autoEditBusy ? tr.cutting : tr.autoEdit}</span>
+              <span className="titlebar-autoedit-label">{autoEditBusy ? tr.cutting : tr.autoEdit}</span>
             </button>
           </>
         )}
@@ -538,16 +562,16 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           className={`tool-btn titlebar-settings-btn ${showSettings ? 'active' : ''}`}
           onClick={onToggleSettings}
           title={`${tr.settings} (Ctrl+,)`}
+          aria-label={tr.settings}
         >
           <span>⚙</span>
-          <span className="titlebar-settings-label">{tr.settings}</span>
         </button>
 
         <button
-          className="tool-btn mono"
-          style={{ padding: '0 7px' }}
+          className="tool-btn mono titlebar-help-btn"
           onClick={onOpenShortcuts}
           title={`${tr.shortcuts} (?)`}
+          aria-label={tr.shortcuts}
         >
           ?
         </button>

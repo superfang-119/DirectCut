@@ -537,6 +537,15 @@ async function runUiSuite(cdp) {
     })()`)
   }
 
+  async function clickAt(rawX, rawY) {
+    const x = Math.round(rawX)
+    const y = Math.round(rawY)
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 })
+    await sleep(160)
+  }
+
   async function clickSelector(selector, { waitMs = 8000 } = {}) {
     const rect = await waitFor(async () => {
       const r = await evalJson(`(() => {
@@ -551,12 +560,7 @@ async function runUiSuite(cdp) {
       return r
     }, `clickable ${selector}`, waitMs)
 
-    const x = Math.round(rect.cx)
-    const y = Math.round(rect.cy)
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 })
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 })
-    await sleep(160)
+    await clickAt(rect.cx, rect.cy)
     return rect
   }
 
@@ -1090,7 +1094,123 @@ async function runUiSuite(cdp) {
   )
 
   // =========================================================================
-  // 11. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
+  // 11. Layout Audit: Zero Overlap, Zero Horizontal Overflow & Dark Select
+  // =========================================================================
+  const collectLayoutMetrics = () =>
+    evalJson(`(() => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const tb = document.querySelector('header.titlebar');
+      const tlBar = document.querySelector('.timeline-toolbar');
+      const lib = document.querySelector('[data-testid="media-library-pane"]');
+      const prv = document.querySelector('main.preview-pane');
+      const insp = document.querySelector('[data-testid="inspector-pane"]');
+      const tbBtns = Array.from(document.querySelectorAll('[data-testid^="top-bar-"]'))
+        .map(el => ({ id: el.getAttribute('data-testid'), r: el.getBoundingClientRect() }))
+        .filter(x => x.r.width > 0 && x.r.height > 0);
+      const maxTopBtnRight = tbBtns.reduce((m, x) => Math.max(m, x.r.right), 0);
+      const lr = lib ? lib.getBoundingClientRect() : null;
+      const pr = prv ? prv.getBoundingClientRect() : null;
+      const ir = insp ? insp.getBoundingClientRect() : null;
+      return {
+        vw, vh,
+        tbOverflow: tb ? tb.scrollWidth - tb.clientWidth : 999,
+        tlBarOverflow: tlBar ? tlBar.scrollWidth - tlBar.clientHeight * 0 - tlBar.clientWidth : 999,
+        libOverflow: lib ? lib.scrollWidth - lib.clientWidth : 999,
+        inspOverflow: insp ? insp.scrollWidth - insp.clientWidth : 999,
+        maxTopBtnRight: Math.round(maxTopBtnRight),
+        winOverlayMargin: Math.round(vw - maxTopBtnRight),
+        topBtnsFitOverlay: maxTopBtnRight <= vw - 136,
+        panesNoOverlap: Boolean(lr && pr && ir && lr.right <= pr.left + 2 && pr.right <= ir.left + 2)
+      };
+    })()`)
+
+  const defaultLayout = await collectLayoutMetrics()
+
+  // Simulate 1280x720 narrow desktop viewport
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 1280,
+    height: 720,
+    deviceScaleFactor: 1,
+    mobile: false
+  })
+  await sleep(220)
+  const narrowLayout = await collectLayoutMetrics()
+  await saveWindowScreenshot('ui_11_layout_1280x720.png')
+  await cdp.send('Emulation.clearDeviceMetricsOverride')
+  await sleep(180)
+
+  // Inspect MagicBar button geometry (no wrapped tall buttons, no horizontal overflow)
+  await clickSelector('[data-testid="top-bar-magic"]')
+  await waitFor(() => getRect('[data-testid="magic-bar-input"]'), 'magic bar open for layout audit', 5000)
+  const magicAudit = await evalJson(`(() => {
+    const shell = document.querySelector('.magic-bar-shell');
+    if (!shell) return null;
+    const sr = shell.getBoundingClientRect();
+    const btns = Array.from(shell.querySelectorAll('.magic-bar-header button, .magic-bar-controls-row button'));
+    const maxBtnH = btns.reduce((m, b) => Math.max(m, b.getBoundingClientRect().height), 0);
+    const maxBtnRight = btns.reduce((m, b) => Math.max(m, b.getBoundingClientRect().right), 0);
+    return {
+      overflow: shell.scrollWidth - shell.clientWidth,
+      maxBtnH: Math.round(maxBtnH),
+      rightOk: maxBtnRight <= sr.right + 1
+    };
+  })()`)
+  await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  await waitFor(() => evalJson(`!document.querySelector('[data-testid="magic-bar-input"]')`), 'magic bar closed after layout audit', 5000)
+
+  // Inspect TranscriptEditorPanel dark select background (never bright white in dark theme)
+  await clickSelector('[data-testid="top-bar-transcript"]')
+  await waitFor(() => getRect('[data-testid="transcript-panel"]'), 'transcript open for select audit', 5000)
+  const selectBg = await evalJson(`(() => {
+    const sel = document.querySelector('[data-testid="transcript-panel"] select.inspector-select');
+    if (!sel) return null;
+    const bg = getComputedStyle(sel).backgroundColor;
+    const m = bg.match(/\\d+/g);
+    if (!m || m.length < 3) return { bg, luma: 255 };
+    const [r, g, b] = m.map(Number);
+    return { bg, luma: Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b) };
+  })()`)
+  await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  await waitFor(() => evalJson(`!document.querySelector('[data-testid="transcript-panel"]')`), 'transcript closed after audit', 5000)
+
+  // Click a clip on timeline V1 to verify selected clip inspector layout
+  const tlRectForClick = await getRect('[data-testid="timeline-canvas-wrap"]')
+  if (tlRectForClick && tlRectForClick.width > 120) {
+    await clickAt(tlRectForClick.x + 80, tlRectForClick.y + 36 + 56 + 28)
+    await sleep(220)
+  }
+  const inspClipOverflow = await evalJson(`(() => {
+    const insp = document.querySelector('[data-testid="inspector-pane"]');
+    return insp ? insp.scrollWidth - insp.clientWidth : 999;
+  })()`)
+  await saveWindowScreenshot('ui_12_inspector_selected_clip.png')
+
+  const layoutAuditOk =
+    defaultLayout.tbOverflow <= 2 &&
+    defaultLayout.tlBarOverflow <= 2 &&
+    defaultLayout.libOverflow <= 2 &&
+    defaultLayout.inspOverflow <= 2 &&
+    defaultLayout.topBtnsFitOverlay &&
+    defaultLayout.panesNoOverlap &&
+    narrowLayout.tbOverflow <= 2 &&
+    narrowLayout.tlBarOverflow <= 2 &&
+    narrowLayout.libOverflow <= 2 &&
+    narrowLayout.inspOverflow <= 2 &&
+    narrowLayout.topBtnsFitOverlay &&
+    narrowLayout.panesNoOverlap &&
+    Boolean(magicAudit && magicAudit.overflow <= 2 && magicAudit.maxBtnH <= 32 && magicAudit.rightOk) &&
+    Boolean(selectBg && selectBg.luma < 100) &&
+    inspClipOverflow <= 2
+
+  assertCheck(
+    'UI.12_layout_audit_zero_overlap_and_overflow',
+    layoutAuditOk,
+    `1280x720(tb=${narrowLayout.tbOverflow},tl=${narrowLayout.tlBarOverflow},margin=${narrowLayout.winOverlayMargin}px) magic(h=${magicAudit?.maxBtnH},rightOk=${magicAudit?.rightOk}) selectLuma=${selectBg?.luma} inspClipOv=${inspClipOverflow}`
+  )
+
+  // =========================================================================
+  // 12. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
   // =========================================================================
   const zeroErrors = uncaughtExceptions.length === 0 && consoleErrors.length === 0
   if (!zeroErrors) {

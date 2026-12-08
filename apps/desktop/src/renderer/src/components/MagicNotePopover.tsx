@@ -59,14 +59,25 @@ export const MagicNotePopover: React.FC<MagicNotePopoverProps> = ({
   useLayoutEffect(() => {
     if (!note) return
     const updatePos = (): void => {
-      const r = getAnchorRect('magic-button')
-      const width = 340
+      const width = Math.min(316, window.innerWidth - 24)
       const vw = window.innerWidth
+      const vh = window.innerHeight
+      const viewer = getAnchorRect('viewer')
+      if (viewer && viewer.width >= 200) {
+        const left = Math.max(
+          viewer.left + 10,
+          Math.min(viewer.right - width - 10, viewer.left + (viewer.width - width) * 0.5)
+        )
+        const top = Math.max(48, Math.min(vh - 168, viewer.bottom - 148))
+        setPos({ left: Math.round(left), top: Math.round(top) })
+        return
+      }
+      const r = getAnchorRect('magic-button')
       if (r) {
         const left = Math.max(12, Math.min(vw - width - 12, r.left + r.width * 0.5 - width * 0.5))
-        setPos({ left, top: Math.round(r.bottom + 8) })
+        setPos({ left: Math.round(left), top: Math.round(r.bottom + 8) })
       } else {
-        setPos({ left: Math.max(12, vw - width - 24), top: 48 })
+        setPos({ left: Math.round(Math.max(12, vw - width - 24)), top: 48 })
       }
     }
     updatePos()

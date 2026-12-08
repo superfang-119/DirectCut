@@ -228,15 +228,17 @@ function drawVectorPointer(
   color: string,
   scale: number,
   alpha: number,
-  label: string
+  label: string,
+  vw: number,
+  vh: number
 ): void {
   if (alpha <= 0.01) return
   ctx.save()
   ctx.globalAlpha = alpha
-  ctx.translate(x, y)
 
   // Pointer scaled around tip anchor (2, 2)
   ctx.save()
+  ctx.translate(x, y)
   ctx.scale(scale, scale)
   ctx.translate(-2, -2)
   ctx.shadowColor = 'rgba(0, 0, 0, 0.48)'
@@ -257,14 +259,18 @@ function drawVectorPointer(
   ctx.stroke()
   ctx.restore()
 
-  // Label pill (+10, +26), h=16px, r=4px, cursor color mixed with 18% black, 10px semibold white
+  // Label pill clamped safely inside viewport boundaries
   if (label) {
     ctx.font = '600 10px "Segoe UI", -apple-system, sans-serif'
     const textW = ctx.measureText(label).width
     const pw = Math.min(180, Math.ceil(textW) + 10)
     const ph = 16
-    const px = 10
-    const py = 26
+    let px = x + 10
+    let py = y + 26
+    if (px + pw > vw - 6) px = x - pw - 6
+    if (py + ph > vh - 6) py = y - ph - 6
+    px = Math.max(6, Math.min(vw - pw - 6, px))
+    py = Math.max(44, Math.min(vh - ph - 6, py))
     ctx.fillStyle = mixHexColor(color, '#000000', 0.18)
     ctx.shadowColor = 'rgba(0, 0, 0, 0.35)'
     ctx.shadowBlur = 4
@@ -450,12 +456,33 @@ function formatTransitionMenuLabel(kind: string): string {
   }
 }
 
+interface PlacedMenuRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+function rectsOverlap(a: PlacedMenuRect, b: PlacedMenuRect, pad = 6): boolean {
+  return (
+    a.x < b.x + b.w + pad &&
+    a.x + a.w + pad > b.x &&
+    a.y < b.y + b.h + pad &&
+    a.y + a.h + pad > b.y
+  )
+}
+
 function drawTransitionMenu(
   ctx: CanvasRenderingContext2D,
   menu: TransitionMenuProp,
-  nowRelMs: number
+  nowRelMs: number,
+  vw: number,
+  vh: number,
+  placedMenus: PlacedMenuRect[]
 ): Point | null {
   if (nowRelMs < menu.startMs || nowRelMs > menu.endMs) return null
+  if (placedMenus.length >= 2) return null
+
   const dur = Math.max(120, menu.endMs - menu.startMs)
   const p = (nowRelMs - menu.startMs) / dur
   const enterU = Math.min(1, p / 0.25)
@@ -464,8 +491,30 @@ function drawTransitionMenu(
   const alpha = enterU * exitU
   const mw = 124
   const mh = 70
-  const mx = Math.max(10, Math.min(window.innerWidth - mw - 10, menu.x - 12))
-  const my = Math.max(46, Math.min(window.innerHeight - mh - 10, menu.y - mh - 8))
+  const clampX = (xVal: number): number => Math.max(10, Math.min(vw - mw - 10, xVal))
+  const clampY = (yVal: number): number => Math.max(48, Math.min(vh - mh - 18, yVal))
+
+  const baseMx = clampX(menu.x - 12)
+  const baseMy = clampY(menu.y - mh - 8)
+  const candidates: Array<{ x: number; y: number }> = [
+    { x: baseMx, y: baseMy },
+    { x: baseMx, y: clampY(baseMy - mh - 8) },
+    { x: clampX(baseMx - mw - 12), y: baseMy },
+    { x: clampX(baseMx + mw + 12), y: baseMy }
+  ]
+
+  let chosen: PlacedMenuRect | null = null
+  for (const cand of candidates) {
+    const rect: PlacedMenuRect = { x: cand.x, y: cand.y, w: mw, h: mh }
+    if (!placedMenus.some((prev) => rectsOverlap(rect, prev))) {
+      chosen = rect
+      break
+    }
+  }
+  if (!chosen) return null
+  placedMenus.push(chosen)
+  const mx = chosen.x
+  const my = chosen.y
 
   const isDip = menu.kind === 'dipToBlack' || menu.kind === 'dip_to_black'
   const isWipe = menu.kind === 'wipe'
@@ -844,10 +893,13 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       })
     }
 
+    const gradeSlotCount = inspectorRect
+      ? Math.max(1, Math.min(4, Math.floor((inspectorRect.height - 54) / 106)))
+      : 3
     const gradeCards: GradeCardProp[] = []
     const menus: TransitionMenuProp[] = []
     const flashTimes: number[] = []
-    const slotBusyUntil = [0, 0, 0, 0]
+    const slotBusyUntil = new Array<number>(gradeSlotCount).fill(0)
     let gradeClipCount = 0
 
     ops.forEach((op, idx) => {
@@ -862,8 +914,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       let cardSlot: number | undefined
       if (op.kind === 'grade' || op.kind === 'look') {
         gradeClipCount += 1
-        // 4-slot cycling grade cards: never drop cards beyond 4 clips; queue into next free slot time
-        cardSlot = (gradeClipCount - 1) % 4
+        // Fit grade card slots cleanly inside inspectorRect height without bottom clipping
+        cardSlot = (gradeClipCount - 1) % gradeSlotCount
         const desiredEnter = startMs + flyMs - 160
         if (slotBusyUntil[cardSlot] > desiredEnter) {
           startMs += slotBusyUntil[cardSlot] - desiredEnter + 40
@@ -1271,7 +1323,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           timelineRef.current?.fitTimelineAnimated(session.fitDurationSec, fitP)
         }
 
-        // Prop 2: Inspector stacked GRADE cards backdrop (up to 4 cards, 96px tall)
+        // Prop 2: Inspector stacked GRADE cards backdrop (strictly clipped inside inspectorRect)
         const knobBySlot = new Map<number, Point>()
         const inspectorRect = cachedInspector
         if (inspectorRect && session.gradeCards.length > 0 && relMs >= session.gradeStartMs && relMs <= session.gradeEndMs) {
@@ -1279,6 +1331,11 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           const bgOut = Math.min(1, (session.gradeEndMs - relMs) / 180)
           const bgAlpha = Math.max(0, Math.min(bgIn, bgOut))
           const isLightTheme = resolvedThemeRef.current === 'light'
+
+          ctx.save()
+          ctx.beginPath()
+          ctx.rect(inspectorRect.left, inspectorRect.top, inspectorRect.width, inspectorRect.height)
+          ctx.clip()
 
           ctx.save()
           ctx.globalAlpha = bgAlpha
@@ -1298,12 +1355,14 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
             const knob = drawGradeCard(ctx, gc, inspectorRect.left + 12, cardY, cardW, relMs)
             if (knob) knobBySlot.set(gc.slot, knob)
           }
+          ctx.restore()
         }
 
-        // Prop 3: Simulated transition context menus (116x70 r=7)
+        // Prop 3: Simulated transition context menus (124x70 r=7, clamped & collision-free)
         const menuHitPoints = new Map<TransitionMenuProp, Point>()
+        const placedSwarmMenus: PlacedMenuRect[] = []
         for (const m of session.menus) {
-          const hit = drawTransitionMenu(ctx, m, relMs)
+          const hit = drawTransitionMenu(ctx, m, relMs, vw, vh, placedSwarmMenus)
           if (hit) menuHitPoints.set(m, hit)
         }
 
@@ -1434,6 +1493,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
                   cx = activeTask.to.x
                   cy = activeTask.to.y
                 }
+                // Suppress redundant look label pill while slider knob + card chip already display look name
+                label = ''
               } else if (op.kind === 'transition') {
                 const matchMenu = session.menus.find((m) => relMs >= m.startMs && relMs <= m.endMs && Math.abs(m.x - activeTask.to.x) < 4)
                 const hit = matchMenu ? menuHitPoints.get(matchMenu) : undefined
@@ -1463,7 +1524,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           }
 
           const finalScale = birthScale * (pressed ? 0.88 : 1)
-          drawVectorPointer(ctx, cx, cy, actor.color, finalScale, alpha, label)
+          drawVectorPointer(ctx, cx, cy, actor.color, finalScale, alpha, label, vw, vh)
         }
 
         drawDagWaveBanner(ctx, vw, session.plan, relMs, session.endMs)
@@ -1482,16 +1543,22 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       // MODE B: External MCP 4.0x Performer + Props
       // ================================================================
       performerMenusRef.current = performerMenusRef.current.filter((m) => now <= m.endMs)
+      const placedPerformerMenus: PlacedMenuRect[] = []
       for (const m of performerMenusRef.current) {
-        drawTransitionMenu(ctx, m, now)
+        drawTransitionMenu(ctx, m, now, vw, vh, placedPerformerMenus)
       }
       const inspRect = cachedInspector
       performerCardsRef.current = performerCardsRef.current.filter((c) => now <= c.flyEndMs)
-      if (inspRect) {
+      if (inspRect && performerCardsRef.current.length > 0) {
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(inspRect.left, inspRect.top, inspRect.width, inspRect.height)
+        ctx.clip()
         const cw = Math.max(180, inspRect.width - 24)
         for (const gc of performerCardsRef.current) {
           drawGradeCard(ctx, gc, inspRect.left + 12, inspRect.top + 44, cw, now)
         }
+        ctx.restore()
       }
 
       for (const [agent, queue] of performerQueuesRef.current.entries()) {
@@ -1582,7 +1649,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           item.kind === 'type' && item.ev.typedText
             ? `${agent} · ${item.ev.typedText.slice(0, Math.max(1, Math.ceil(item.ev.typedText.length * Math.min(1, localT / (item.flyMs + item.actMs)))))}|`
             : item.label
-        drawVectorPointer(ctx, cx, cy, item.color, pressed ? 0.88 : 1.0, 1.0, typedLabel)
+        drawVectorPointer(ctx, cx, cy, item.color, pressed ? 0.88 : 1.0, 1.0, typedLabel, vw, vh)
       }
 
       // ================================================================
@@ -1597,7 +1664,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
         }
         const alpha = age <= slot.lingerMs ? 1 : Math.max(0, 1 - (age - slot.lingerMs) / slot.fadeMs)
         const bobY = Math.sin(nowSec * 2.2 + (slot.hash % 7)) * 2
-        drawVectorPointer(ctx, slot.x, slot.y + bobY, slot.color, 1.0, alpha, agent)
+        drawVectorPointer(ctx, slot.x, slot.y + bobY, slot.color, 1.0, alpha, agent, vw, vh)
       }
 
       const hadMarks = magicMarksRef.current !== null

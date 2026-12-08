@@ -540,8 +540,6 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
         {!selectedClip ? (
           <>
             <div className="inspector-section" style={{ color: 'var(--text-dim)', lineHeight: 1.6 }}>
-              <div className="section-label" style={{ marginBottom: 8 }}>{tr.sequence}</div>
-
               <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
                 <span style={{ color: 'var(--text-dim)' }}>{wb.seqPreset}</span>
                 <select
@@ -561,37 +559,36 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               </div>
 
               <div className="seq-dims-row">
-                <label className="seq-dim-field">
-                  <span>{wb.seqWidth}</span>
-                  <input
-                    type="number"
-                    className="inspector-input mono"
-                    min={160}
-                    max={7680}
-                    step={2}
-                    value={project.width}
-                    onChange={(e) => {
-                      const w = Math.max(160, Math.min(7680, Math.round(Number(e.target.value) / 2) * 2 || 1920))
-                      updateSequence({ width: w })
-                    }}
-                  />
-                </label>
-                <span className="mono" style={{ opacity: 0.5, fontSize: 11 }}>×</span>
-                <label className="seq-dim-field">
-                  <span>{wb.seqHeight}</span>
-                  <input
-                    type="number"
-                    className="inspector-input mono"
-                    min={160}
-                    max={7680}
-                    step={2}
-                    value={project.height}
-                    onChange={(e) => {
-                      const h = Math.max(160, Math.min(7680, Math.round(Number(e.target.value) / 2) * 2 || 1080))
-                      updateSequence({ height: h })
-                    }}
-                  />
-                </label>
+                <span className="seq-dims-label">{zh ? '尺寸' : 'Size'}</span>
+                <input
+                  type="number"
+                  aria-label={wb.seqWidth}
+                  title={wb.seqWidth}
+                  className="inspector-input mono"
+                  min={160}
+                  max={7680}
+                  step={2}
+                  value={project.width}
+                  onChange={(e) => {
+                    const w = Math.max(160, Math.min(7680, Math.round(Number(e.target.value) / 2) * 2 || 1920))
+                    updateSequence({ width: w })
+                  }}
+                />
+                <span className="mono seq-dims-x">×</span>
+                <input
+                  type="number"
+                  aria-label={wb.seqHeight}
+                  title={wb.seqHeight}
+                  className="inspector-input mono"
+                  min={160}
+                  max={7680}
+                  step={2}
+                  value={project.height}
+                  onChange={(e) => {
+                    const h = Math.max(160, Math.min(7680, Math.round(Number(e.target.value) / 2) * 2 || 1080))
+                    updateSequence({ height: h })
+                  }}
+                />
               </div>
 
               <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>

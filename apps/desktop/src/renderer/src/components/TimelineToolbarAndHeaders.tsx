@@ -431,9 +431,9 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
               type="button"
               className="track-btn"
               onClick={() => onToggleCaptionHidden?.()}
-              title="Hide Captions"
+              title={language === 'zh-CN' ? '隐藏/显示字幕轨' : 'Hide Captions'}
             >
-              Eye
+              👁
             </button>
           </div>
         </div>
@@ -629,7 +629,7 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
                   }
                   title={track.hidden ? 'Show track' : 'Hide track'}
                 >
-                  {track.hidden ? 'Off' : 'Eye'}
+                  {track.hidden ? '⊘' : '👁'}
                 </button>
               )}
 
@@ -645,7 +645,7 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
                 }
                 title={track.locked ? 'Unlock track' : 'Lock track'}
               >
-                L
+                🔒
               </button>
 
               {index > 0 && (

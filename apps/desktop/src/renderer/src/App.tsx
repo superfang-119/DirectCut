@@ -338,6 +338,8 @@ export function App(): React.ReactElement {
 
   const playheadRef = useRef(0)
   const timelineRef = useRef<TimelineCanvasHandle | null>(null)
+  const timelineBodyRef = useRef<HTMLDivElement | null>(null)
+  const timelineAutoScrolledRef = useRef<boolean>(false)
   const tcDomRef = useRef<HTMLSpanElement>(null)
   const meterCanvasRef = useRef<HTMLCanvasElement>(null)
   const meterDbRef = useRef<HTMLSpanElement>(null)
@@ -2652,6 +2654,24 @@ export function App(): React.ReactElement {
   )
   const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
 
+  useEffect(() => {
+    timelineAutoScrolledRef.current = false
+  }, [activeTabId])
+
+  useEffect(() => {
+    const el = timelineBodyRef.current
+    if (!el || timelineAutoScrolledRef.current) return
+    if (project.videoTracks.length < 4) return
+    const raf = requestAnimationFrame(() => {
+      if (!timelineBodyRef.current || timelineAutoScrolledRef.current) return
+      const maxScroll = el.scrollHeight - el.clientHeight
+      if (maxScroll <= 8) return
+      const targetTop = Math.max(0, (project.videoTracks.length - 3) * timelineRowHeight)
+      el.scrollTop = Math.min(maxScroll, targetTop)
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [activeTabId, project.videoTracks.length, timelineRowHeight])
+
   // Load word-level transcript JSONs for C1 dynamic caption flow when caption track is active or refreshed
   const assetPathsKey = useMemo(
     () => project.assets.filter((a) => a.kind === 'video' || a.kind === 'audio').map((a) => a.path).join('\n'),
@@ -3193,21 +3213,7 @@ export function App(): React.ReactElement {
       />
 
       {statusToast && (
-        <div
-          className="mono"
-          style={{
-            position: 'fixed',
-            top: 48,
-            right: 16,
-            zIndex: 90,
-            padding: '6px 12px',
-            borderRadius: 6,
-            fontSize: 11,
-            background: 'var(--raised)',
-            border: '1px solid var(--accent)',
-            color: 'var(--text)'
-          }}
-        >
+        <div className="status-toast-pill mono" title={statusToast}>
           {statusToast}
         </div>
       )}
@@ -3295,7 +3301,7 @@ export function App(): React.ReactElement {
           isPlaying={isPlaying}
           isLooping={isLooping}
           fullscreenViewer={fullscreenViewer}
-          isTimelineEmpty={project.clips.length === 0}
+          isTimelineEmpty={project.clips.length === 0 && !activeShowPlan && magicStage !== 'editing'}
           sourcePreviewBadge={sourcePreviewBadge}
           shuttleRate={shuttleRate}
           renderBackend={previewBackend}
@@ -3441,7 +3447,13 @@ export function App(): React.ReactElement {
           }}
         />
 
-        <div className="timeline-body">
+        <div
+          ref={timelineBodyRef}
+          className="timeline-body"
+          onWheel={() => {
+            timelineAutoScrolledRef.current = true
+          }}
+        >
           <TrackHeaders
             language={language}
             orderedTrackLabels={orderedTrackLabels}
