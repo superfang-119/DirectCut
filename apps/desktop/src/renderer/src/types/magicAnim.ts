@@ -91,6 +91,7 @@ export interface TimelineCanvasHandle {
   getClipScreenRect: (clipIdOrSpec: string | TimelineClipSpec, projectOverride?: Project) => DOMRect | null
   getTimeScreenX: (timeSec: number) => number | null
   getTimelineBodyRect: () => DOMRect | null
+  getTimelineTrackViewportRect?: () => DOMRect | null
   fitTimelineAnimated: (targetDuration: number, progress: number) => void
   resetFitAnimationBase: () => void
   invalidateDynamic: () => void
@@ -255,6 +256,22 @@ export function computeArcControlPoint(
   }
 }
 
+import {
+  clampPointInRect,
+  clampRectToViewport,
+  computeAssetFallbackCardRect,
+  makeRectSafe,
+  type RectLike
+} from '../utils/timelineLayout'
+
+export {
+  clampPointInRect,
+  clampRectToViewport,
+  computeAssetFallbackCardRect,
+  makeRectSafe,
+  type RectLike
+}
+
 export function getAnchorRect(name: string): DOMRect | null {
   const el = document.querySelector(`[data-magic-anchor="${name}"]`) as HTMLElement | null
   if (!el) return null
@@ -283,15 +300,14 @@ export function getAssetCardRect(assetId: string): DOMRect | null {
       const right = Math.min(r.right, listRect.right)
       const bottom = Math.min(r.bottom, listRect.bottom)
       if (right - left > 8 && bottom - top > 8) {
-        return new DOMRect(left, top, right - left, bottom - top)
+        return makeRectSafe(left, top, right - left, bottom - top)
       }
-      // Card scrolled outside visible library viewport -> originate from top or bottom center of library list.
-      const edgeY = r.bottom <= listRect.top ? listRect.top + 8 : listRect.bottom - 24
-      return new DOMRect(listRect.left + listRect.width * 0.5 - 48, edgeY, 96, 54)
+      // Card scrolled outside visible library viewport -> originate strictly inside visible library list.
+      return computeAssetFallbackCardRect(r, listRect)
     }
   }
   if (listRect) {
-    return new DOMRect(listRect.left + listRect.width * 0.5 - 48, listRect.top + 28, 96, 54)
+    return computeAssetFallbackCardRect(null, listRect)
   }
   return null
 }

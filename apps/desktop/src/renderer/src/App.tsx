@@ -419,6 +419,7 @@ export function App(): React.ReactElement {
   const [diskSyncBusy, setDiskSyncBusy] = useState<boolean>(false)
   const renderInFlightRef = useRef(false)
   const pendingRenderTimeRef = useRef<number | null>(null)
+  const previewFlashBusyRef = useRef(false)
   const sourcePreviewSeqRef = useRef(0)
   const projectDimsRef = useRef({ width: project.width, height: project.height })
   projectDimsRef.current = { width: project.width, height: project.height }
@@ -4003,9 +4004,15 @@ export function App(): React.ReactElement {
         showTriggerSeq={showTriggerSeq}
         abortSeq={abortSeq}
         onShowComplete={handleShowComplete}
+        onPrepareViewport={({ timeSec, trackId }) => {
+          revealTimelineTarget({ timeSec, trackID: trackId, mode: 'center', forceVertical: true })
+        }}
         onPreviewFlash={(t) => {
-          revealTimelineTarget({ timeSec: t, mode: 'center' })
-          void paintPreviewAt(t)
+          if (previewFlashBusyRef.current) return
+          previewFlashBusyRef.current = true
+          void paintPreviewAt(t).finally(() => {
+            previewFlashBusyRef.current = false
+          })
         }}
       />
 

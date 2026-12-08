@@ -195,8 +195,24 @@ export function attachNativeScreencast(win: BrowserWindow): NativeScreencastReco
       )
       .catch(() => {})
 
-    const intervalMs = 1000 / cfg.fps
-    tickTimer = setInterval(pushLatestFrame, Math.max(10, Math.round(intervalMs)))
+    const frameIntervalMs = 1000 / cfg.fps
+    let nextTickAt = performance.now() + frameIntervalMs
+    const scheduleTick = (): void => {
+      if (stopped) return
+      const nowMs = performance.now()
+      const delay = Math.max(1, Math.round(nextTickAt - nowMs))
+      tickTimer = setTimeout(() => {
+        if (stopped) return
+        pushLatestFrame()
+        const afterMs = performance.now()
+        nextTickAt += frameIntervalMs
+        if (nextTickAt < afterMs - frameIntervalMs * 2) {
+          nextTickAt = afterMs + frameIntervalMs
+        }
+        scheduleTick()
+      }, delay)
+    }
+    scheduleTick()
 
     if (cfg.stopFile) {
       stopPollTimer = setInterval(() => {
@@ -217,7 +233,7 @@ export function attachNativeScreencast(win: BrowserWindow): NativeScreencastReco
         stopPollTimer = null
       }
       if (tickTimer) {
-        clearInterval(tickTimer)
+        clearTimeout(tickTimer)
         tickTimer = null
       }
       if (heartbeatTimer) {

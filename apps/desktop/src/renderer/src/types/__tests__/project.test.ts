@@ -55,6 +55,9 @@ import {
   CAPTION_ROW_H,
   DEFAULT_ROW_H,
   RULER_H,
+  clampPointInRect,
+  clampRectToViewport,
+  computeAssetFallbackCardRect,
   computeFollowScrollX,
   computeFollowTrackScrollTop,
   computeTrackLayoutRows,
@@ -948,6 +951,33 @@ describe('Timeline auto-follow video viewport helpers', () => {
 
     // Once scrolled directly onto V1, returns null (no redundant jump)
     assert.equal(computeFollowTrackScrollTop(v1Id, p, DEFAULT_ROW_H, scrollDown, 150), null)
+  })
+
+  it('clamps animation overlay rects & offscreen asset fallback cards strictly inside viewport containers', () => {
+    const viewport = { left: 200, top: 616, width: 900, height: 180, right: 1100, bottom: 796 }
+
+    // Clip spanning above top edge (covering ruler) gets cropped cleanly into track viewport
+    const partialTop = clampRectToViewport({ left: 240, top: 580, width: 140, height: 76 }, viewport)
+    assert.ok(partialTop !== null)
+    assert.equal(partialTop!.top, 616)
+    assert.equal(partialTop!.height, 40)
+
+    // Offscreen clip completely outside right/bottom returns null
+    assert.equal(clampRectToViewport({ left: 1150, top: 640, width: 100, height: 46 }, viewport), null)
+    assert.equal(clampRectToViewport({ left: 250, top: 820, width: 100, height: 46 }, viewport), null)
+
+    // Target point clamping inside track viewport stays safely padded away from toolbar and screen edge
+    const pt = clampPointInRect({ x: 1580, y: 560 }, viewport, 12, 10)
+    assert.equal(pt.x, 1088)
+    assert.equal(pt.y, 626)
+
+    // Scrolled-below media library card fallback stays 100% inside listRect (never protrudes past bottom into toolbar)
+    const listRect = { left: 12, top: 220, width: 220, height: 320, bottom: 540 }
+    const belowCard = computeAssetFallbackCardRect({ top: 590, bottom: 670 }, listRect)
+    assert.ok(belowCard.top >= listRect.top && belowCard.bottom <= listRect.bottom - 5)
+
+    const aboveCard = computeAssetFallbackCardRect({ top: 100, bottom: 180 }, listRect)
+    assert.ok(aboveCard.top >= listRect.top + 5 && aboveCard.bottom <= listRect.bottom)
   })
 })
 

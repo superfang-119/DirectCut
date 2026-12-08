@@ -1071,7 +1071,10 @@ input[type='range'] {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  overflow: hidden;
+  height: max-content;
+  min-height: 100%;
+  align-self: flex-start;
+  overflow: visible;
 }
 
 .track-header-row {

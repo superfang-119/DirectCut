@@ -19,7 +19,7 @@ import {
   type Project
 } from '../types/project'
 import type { SlipPreviewState } from './ViewerOverlay'
-import type { MagicMarks, TimelineCanvasHandle, TimelineClipSpec } from '../types/magicAnim'
+import { makeRectSafe, type MagicMarks, type TimelineCanvasHandle, type TimelineClipSpec } from '../types/magicAnim'
 import {
   AUTOSCROLL_ZONE_PX,
   CAPTION_ROW_H,
@@ -446,6 +446,16 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
   const projectRef = useRef(project)
   projectRef.current = project
   const fitAnimBaseRef = useRef<{ pps: number; scrollX: number } | null>(null)
+  const lastFitSyncTsRef = useRef<number>(0)
+  const viewportBoxRef = useRef<{
+    wrapLeft: number
+    wrapWidth: number
+    bodyTop: number
+    bodyBottom: number
+    bodyRight: number
+    baseOffsetTop: number
+    measuredAtMs: number
+  } | null>(null)
   const magicMarksPropRef = useRef<MagicMarks | null>(magicMarks ?? null)
   magicMarksPropRef.current = magicMarks ?? null
   const isPlayingRef = useRef<boolean>(isPlaying)
@@ -495,10 +505,44 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
       scrollTopRef.current = parent.scrollTop
       requestDynamicFrameRef.current()
     }
+    const onResize = (): void => {
+      viewportBoxRef.current = null
+    }
     scrollTopRef.current = parent.scrollTop
     parent.addEventListener('scroll', onScroll, { passive: true })
-    return () => parent.removeEventListener('scroll', onScroll)
+    window.addEventListener('resize', onResize)
+    return () => {
+      parent.removeEventListener('scroll', onScroll)
+      window.removeEventListener('resize', onResize)
+    }
   }, [])
+
+  const readViewportBox = (force = false) => {
+    const wrap = wrapRef.current
+    if (!wrap) return null
+    const now = performance.now()
+    const cached = viewportBoxRef.current
+    if (!force && cached && now - cached.measuredAtMs < 120 && cached.wrapWidth >= 4) {
+      return cached
+    }
+    const wrapRect = wrap.getBoundingClientRect()
+    if (wrapRect.width < 4 || wrapRect.height < 4) return null
+    const parent = wrap.parentElement
+    const bodyRect = parent?.getBoundingClientRect() ?? wrapRect
+    const curScrollTop = parent ? parent.scrollTop : scrollTopRef.current
+    scrollTopRef.current = curScrollTop
+    const nextBox = {
+      wrapLeft: wrapRect.left,
+      wrapWidth: wrapRect.width,
+      bodyTop: bodyRect.top,
+      bodyBottom: bodyRect.bottom,
+      bodyRight: bodyRect.right,
+      baseOffsetTop: wrapRect.top + curScrollTop - bodyRect.top,
+      measuredAtMs: now
+    }
+    viewportBoxRef.current = nextBox
+    return nextBox
+  }
 
   const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
   const tracksTop = tracksTopOffset(showCaptionRow)
@@ -521,10 +565,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
     ref,
     () => ({
       getClipScreenRect: (clipIdOrSpec: string | TimelineClipSpec, projectOverride?: Project): DOMRect | null => {
-        const wrap = wrapRef.current
-        if (!wrap) return null
-        const wrapRect = wrap.getBoundingClientRect()
-        if (wrapRect.width < 4 || wrapRect.height < 4) return null
+        const box = readViewportBox()
+        if (!box) return null
         const p = projectOverride ?? projectRef.current
         const tracks = [...[...p.videoTracks].reverse(), ...p.audioTracks]
         let spec: TimelineClipSpec | null = null
@@ -548,39 +590,68 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         const localW = Math.max(10, spec.duration * curPps)
         const localY = bounds.clipTop
         const localH = bounds.clipHeight
-        const sx = wrapRect.left + localX
-        const sy = wrapRect.top + localY
-        return new DOMRect(sx, sy, localW, localH)
+        const sx = box.wrapLeft + localX
+        const sy = box.bodyTop + box.baseOffsetTop - scrollTopRef.current + localY
+        return makeRectSafe(sx, sy, localW, localH)
       },
       getTimeScreenX: (timeSec: number): number | null => {
-        const wrap = wrapRef.current
-        if (!wrap) return null
-        const wrapRect = wrap.getBoundingClientRect()
-        return wrapRect.left + (timeSec * ppsRef.current - scrollXRef.current)
+        const box = readViewportBox()
+        if (!box) return null
+        return box.wrapLeft + (timeSec * ppsRef.current - scrollXRef.current)
       },
       getTimelineBodyRect: (): DOMRect | null => {
-        const wrap = wrapRef.current
-        if (!wrap) return null
-        return wrap.getBoundingClientRect()
+        const box = readViewportBox()
+        if (!box) return null
+        const left = box.wrapLeft
+        const right = Math.min(box.wrapLeft + box.wrapWidth, box.bodyRight)
+        const width = Math.max(0, right - left)
+        const height = Math.max(0, box.bodyBottom - box.bodyTop)
+        if (width < 4 || height < 4) return null
+        return makeRectSafe(left, box.bodyTop, width, height)
+      },
+      getTimelineTrackViewportRect: (): DOMRect | null => {
+        const box = readViewportBox()
+        if (!box) return null
+        const left = box.wrapLeft
+        const right = Math.min(box.wrapLeft + box.wrapWidth, box.bodyRight)
+        const width = Math.max(0, right - left)
+        const top = box.bodyTop + RULER_H
+        const height = Math.max(0, box.bodyBottom - top)
+        if (width < 4 || height < 4) return null
+        return makeRectSafe(left, top, width, height)
       },
       resetFitAnimationBase: (): void => {
         fitAnimBaseRef.current = null
+        lastFitSyncTsRef.current = 0
       },
       fitTimelineAnimated: (targetDuration: number, progress: number): void => {
         const wrap = wrapRef.current
         if (!wrap) return
         if (!fitAnimBaseRef.current) {
           fitAnimBaseRef.current = { pps: ppsRef.current, scrollX: scrollXRef.current }
+          lastFitSyncTsRef.current = 0
+        }
+        const u = Math.max(0, Math.min(1, progress))
+        const now = performance.now()
+        if (u < 0.999 && now - lastFitSyncTsRef.current < 34) {
+          return
         }
         const w = Math.max(240, wrap.clientWidth - 40)
         const dur = Math.max(1.0, targetDuration)
         const targetPps = Math.max(12, Math.min(320, w / dur))
-        const u = Math.max(0, Math.min(1, progress))
         const base = fitAnimBaseRef.current
-        const nextPps = base.pps + (targetPps - base.pps) * u
-        const nextScroll = base.scrollX * (1 - u)
-        onPpsChange(Math.round(nextPps * 10) / 10)
-        setScrollXSafe(Math.max(0, nextScroll))
+        const nextPps = Math.round((base.pps + (targetPps - base.pps) * u) * 10) / 10
+        const nextScroll = Math.max(0, base.scrollX * (1 - u))
+        if (u < 0.999 && Math.abs(nextPps - ppsRef.current) < 0.35 && Math.abs(nextScroll - scrollXRef.current) < 1.5) {
+          return
+        }
+        lastFitSyncTsRef.current = now
+        if (Math.abs(nextPps - ppsRef.current) >= 0.05 || u >= 0.999) {
+          onPpsChange(nextPps)
+        }
+        if (Math.abs(nextScroll - scrollXRef.current) >= 0.5 || u >= 0.999) {
+          setScrollXSafe(nextScroll)
+        }
         if (u >= 0.999) {
           fitAnimBaseRef.current = null
         }
@@ -1295,7 +1366,10 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
 
     drawStatic()
     requestDynamicFrameRef.current()
-    const obs = new ResizeObserver(drawStatic)
+    const obs = new ResizeObserver(() => {
+      viewportBoxRef.current = null
+      drawStatic()
+    })
     if (wrapRef.current) obs.observe(wrapRef.current)
     return () => obs.disconnect()
   }, [project, waveforms, selectedClipId, selectedClipIds, selectedCaptionIds, transcriptsByPath, hoverClipId, stripMode, themeKey, pps, rowHeight, scrollX, imgVersion, showCaptionRow, language])

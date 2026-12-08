@@ -186,3 +186,80 @@ export function computeFollowTrackScrollTop(
   const offsetAbove = Math.max(0, (viewportHeight - RULER_H - safeRowH) * 0.35)
   return Math.max(0, Math.round(top - RULER_H - offsetAbove))
 }
+
+export interface RectLike {
+  left: number
+  top: number
+  width: number
+  height: number
+  right?: number
+  bottom?: number
+}
+
+export function makeRectSafe(left: number, top: number, width: number, height: number): DOMRect {
+  const w = Math.max(0, width)
+  const h = Math.max(0, height)
+  if (typeof DOMRect !== 'undefined') {
+    return new DOMRect(left, top, w, h)
+  }
+  return {
+    x: left,
+    y: top,
+    left,
+    top,
+    width: w,
+    height: h,
+    right: left + w,
+    bottom: top + h,
+    toJSON() {
+      return { x: left, y: top, left, top, width: w, height: h, right: left + w, bottom: top + h }
+    }
+  } as DOMRect
+}
+
+export function clampPointInRect(
+  pt: { x: number; y: number },
+  rect: RectLike,
+  padX = 8,
+  padY = 8
+): { x: number; y: number } {
+  const minX = rect.left + Math.min(padX, rect.width * 0.5)
+  const maxX = rect.left + rect.width - Math.min(padX, rect.width * 0.5)
+  const minY = rect.top + Math.min(padY, rect.height * 0.5)
+  const maxY = rect.top + rect.height - Math.min(padY, rect.height * 0.5)
+  return {
+    x: Math.max(minX, Math.min(maxX, pt.x)),
+    y: Math.max(minY, Math.min(maxY, pt.y))
+  }
+}
+
+export function clampRectToViewport(rect: RectLike, viewport: RectLike): DOMRect | null {
+  const rRight = rect.right ?? rect.left + rect.width
+  const rBottom = rect.bottom ?? rect.top + rect.height
+  const vRight = viewport.right ?? viewport.left + viewport.width
+  const vBottom = viewport.bottom ?? viewport.top + viewport.height
+  const left = Math.max(rect.left, viewport.left)
+  const top = Math.max(rect.top, viewport.top)
+  const right = Math.min(rRight, vRight)
+  const bottom = Math.min(rBottom, vBottom)
+  if (right - left <= 2 || bottom - top <= 2) return null
+  return makeRectSafe(left, top, right - left, bottom - top)
+}
+
+export function computeAssetFallbackCardRect(
+  cardRect: { top: number; bottom: number } | null,
+  listRect: RectLike
+): DOMRect {
+  const w = Math.min(96, Math.max(24, listRect.width - 12))
+  const h = Math.min(54, Math.max(20, listRect.height - 12))
+  const listBottom = listRect.bottom ?? listRect.top + listRect.height
+  const edgeX = listRect.left + Math.max(6, (listRect.width - w) * 0.5)
+  let edgeY = listRect.top + Math.min(28, Math.max(6, (listRect.height - h) * 0.5))
+  if (cardRect) {
+    edgeY =
+      cardRect.bottom <= listRect.top
+        ? listRect.top + 6
+        : Math.max(listRect.top + 6, listBottom - h - 6)
+  }
+  return makeRectSafe(edgeX, edgeY, w, h)
+}

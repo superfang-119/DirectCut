@@ -1,6 +1,8 @@
 import React, { useEffect, useRef } from 'react'
 import {
   agentColor,
+  clampPointInRect,
+  clampRectToViewport,
   computeArcControlPoint,
   createEmptyMagicMarks,
   fnv1a32,
@@ -11,6 +13,7 @@ import {
   inferActionKindFromTool,
   magicEaseInOut,
   magicEaseOut,
+  makeRectSafe,
   mixHexColor,
   parseProjectSafe,
   prefersReducedMotion,
@@ -37,6 +40,7 @@ interface MagicShowOverlayProps {
   abortSeq: number
   onShowComplete: (plan: MagicShowPlan) => void
   onPreviewFlash?: (timeSec: number) => void
+  onPrepareViewport?: (focus: { timeSec: number; trackId?: string }) => void
 }
 
 // 7-vertex Editroom vector pointer geometry (18x24, anchor at (2, 2))
@@ -70,6 +74,7 @@ interface SwarmTask {
   cardSlot?: number
   cardFlyOutStartMs?: number
   landedNotified?: boolean
+  rippleEmitted?: boolean
 }
 
 interface SwarmCursorActor {
@@ -85,6 +90,7 @@ interface SwarmCursorActor {
 interface GradeCardProp {
   slot: number
   clipId: string
+  op?: MagicShowOp
   color: string
   look?: string
   exposure: number
@@ -100,15 +106,25 @@ interface GradeCardProp {
 interface TransitionMenuProp {
   x: number
   y: number
+  op?: MagicShowOp
   kind: string
   color: string
   startMs: number
   endMs: number
 }
 
+interface LandingRipple {
+  x: number
+  y: number
+  color: string
+  bornMs: number
+  durMs: number
+}
+
 interface ActiveSwarmSession {
   plan: MagicShowPlan
   finalProject: Project | null
+  refProj: Project
   startWallMs: number
   endMs: number
   fitStartMs: number
@@ -119,6 +135,7 @@ interface ActiveSwarmSession {
   gradeStartMs: number
   gradeEndMs: number
   menus: TransitionMenuProp[]
+  landingRipples: LandingRipple[]
   flashTimes: number[]
   nextFlashMs: number
   flashIdx: number
@@ -297,7 +314,8 @@ function drawGradeCard(
   baseX: number,
   baseY: number,
   cardW: number,
-  nowRelMs: number
+  nowRelMs: number,
+  liveTargetCenter?: Point
 ): Point | null {
   const cardH = 96
   if (nowRelMs < card.enterMs || nowRelMs > card.flyEndMs) return null
@@ -307,6 +325,7 @@ function drawGradeCard(
   let scale = 1
   let alpha = 1
   let sliderP = 0
+  const destCenter = liveTargetCenter ?? card.targetCenter
 
   if (nowRelMs < card.enterMs + 160) {
     // 160ms slide in from +40px right
@@ -322,8 +341,8 @@ function drawGradeCard(
     const u = magicEaseInOut((nowRelMs - card.actEndMs) / Math.max(80, card.flyEndMs - card.actEndMs))
     const startCx = baseX + cardW * 0.5
     const startCy = baseY + cardH * 0.5
-    const curCx = startCx + (card.targetCenter.x - startCx) * u
-    const curCy = startCy + (card.targetCenter.y - startCy) * u
+    const curCx = startCx + (destCenter.x - startCx) * u
+    const curCy = startCy + (destCenter.y - startCy) * u
     scale = 1 - 0.7 * u
     alpha = 1 - u * 0.92
     x = curCx - (cardW * 0.5) * scale
@@ -478,7 +497,9 @@ function drawTransitionMenu(
   nowRelMs: number,
   vw: number,
   vh: number,
-  placedMenus: PlacedMenuRect[]
+  placedMenus: PlacedMenuRect[],
+  anchorPt?: Point,
+  trackViewport?: DOMRect | null
 ): Point | null {
   if (nowRelMs < menu.startMs || nowRelMs > menu.endMs) return null
   if (placedMenus.length >= 2) return null
@@ -491,11 +512,17 @@ function drawTransitionMenu(
   const alpha = enterU * exitU
   const mw = 124
   const mh = 70
-  const clampX = (xVal: number): number => Math.max(10, Math.min(vw - mw - 10, xVal))
-  const clampY = (yVal: number): number => Math.max(48, Math.min(vh - mh - 18, yVal))
+  const minX = Math.max(10, (trackViewport?.left ?? 10) - 8)
+  const maxX = Math.max(minX, Math.min(vw - mw - 10, (trackViewport?.right ?? vw - 10) - mw))
+  const minY = Math.max(48, (trackViewport?.top ?? 48) - 76)
+  const maxY = Math.max(minY, Math.min(vh - mh - 14, (trackViewport?.bottom ?? vh - 14) - mh))
+  const clampX = (xVal: number): number => Math.max(minX, Math.min(maxX, xVal))
+  const clampY = (yVal: number): number => Math.max(minY, Math.min(maxY, yVal))
 
-  const baseMx = clampX(menu.x - 12)
-  const baseMy = clampY(menu.y - mh - 8)
+  const ax = anchorPt?.x ?? menu.x
+  const ay = anchorPt?.y ?? menu.y
+  const baseMx = clampX(ax - 12)
+  const baseMy = clampY(ay - mh - 8)
   const candidates: Array<{ x: number; y: number }> = [
     { x: baseMx, y: baseMy },
     { x: baseMx, y: clampY(baseMy - mh - 8) },
@@ -567,6 +594,231 @@ function drawTransitionMenu(
   return { x: mx + mw * 0.62, y: my + 14 + activeIdx * 20 }
 }
 
+interface CachedOverlayAnchors {
+  inspector: DOMRect | null
+  magicButton: DOMRect | null
+  addTitle: DOMRect | null
+  addSolid: DOMRect | null
+  viewer: DOMRect | null
+  library: DOMRect | null
+}
+
+function resolveLiveOpGeometry(
+  op: MagicShowOp,
+  refProj: Project,
+  timelineHandle: TimelineCanvasHandle | null,
+  anchors: CachedOverlayAnchors,
+  home: Point,
+  vw: number,
+  vh: number,
+  resolveSourceDom = false
+): {
+  from: Point
+  to: Point
+  dragFrom?: Point
+  dragTo?: Point
+  sourceRect?: DOMRect
+  targetRect?: DOMRect
+} {
+  const resolvedClipId = op.clipId ?? op.targetClipIds?.[0] ?? op.clipIds?.[0]
+  const trackHint = op.trackName || op.track
+  let resolvedTrackId = op.trackID
+  if (!resolvedTrackId && trackHint) {
+    const m = /^([VA])(\d+)$/i.exec(trackHint.trim())
+    if (m) {
+      const idx = Math.max(0, Number(m[2]) - 1)
+      const list = m[1].toUpperCase() === 'V' ? refProj.videoTracks : refProj.audioTracks
+      resolvedTrackId = list[idx]?.id ?? list[0]?.id
+    } else {
+      resolvedTrackId =
+        refProj.videoTracks.find((t) => t.id === trackHint)?.id ??
+        refProj.audioTracks.find((t) => t.id === trackHint)?.id
+    }
+  }
+
+  const trackViewport =
+    timelineHandle?.getTimelineTrackViewportRect?.() ?? timelineHandle?.getTimelineBodyRect() ?? null
+  const rawClipRect =
+    (resolvedClipId ? timelineHandle?.getClipScreenRect(resolvedClipId, refProj) : null) ??
+    (resolvedTrackId && typeof op.start === 'number'
+      ? timelineHandle?.getClipScreenRect(
+          { trackID: resolvedTrackId, start: op.start, duration: op.duration ?? 2 },
+          refProj
+        )
+      : null)
+
+  let clipRect: DOMRect
+  if (rawClipRect) {
+    if (trackViewport) {
+      const clipped = clampRectToViewport(rawClipRect, trackViewport)
+      if (clipped && clipped.width >= 10 && clipped.height >= 10) {
+        clipRect = clipped
+      } else {
+        const clampedW = Math.min(Math.max(24, rawClipRect.width), Math.max(36, trackViewport.width * 0.25))
+        const clampedH = Math.min(Math.max(18, rawClipRect.height), Math.max(20, trackViewport.height - 8))
+        const minL = trackViewport.left + 8
+        const maxL = Math.max(minL, trackViewport.left + trackViewport.width - clampedW - 8)
+        const minT = trackViewport.top + 4
+        const maxT = Math.max(minT, trackViewport.top + trackViewport.height - clampedH - 4)
+        clipRect = makeRectSafe(
+          Math.max(minL, Math.min(maxL, rawClipRect.left)),
+          Math.max(minT, Math.min(maxT, rawClipRect.top)),
+          clampedW,
+          clampedH
+        )
+      }
+    } else {
+      clipRect = rawClipRect
+    }
+  } else if (trackViewport) {
+    const hash = fnv1a32(op.id || op.label || 'c')
+    const boxW = Math.min(90, Math.max(36, trackViewport.width - 24))
+    const boxH = Math.min(44, Math.max(20, trackViewport.height - 16))
+    const spanX = Math.max(0, trackViewport.width - boxW - 36)
+    const spanY = Math.max(0, trackViewport.height - boxH - 16)
+    clipRect = makeRectSafe(
+      trackViewport.left + 18 + ((hash % 100) / 100) * spanX,
+      trackViewport.top + 8 + (((hash >> 8) % 100) / 100) * spanY,
+      boxW,
+      boxH
+    )
+  } else {
+    clipRect = makeRectSafe(vw * 0.35, vh * 0.78, 90, 44)
+  }
+
+  const rawCenter: Point = {
+    x: clipRect.left + clipRect.width * 0.5,
+    y: clipRect.top + clipRect.height * 0.5
+  }
+  const center = trackViewport ? clampPointInRect(rawCenter, trackViewport, 12, 10) : rawCenter
+
+  const clampTimeX = (t: number | undefined, fallbackX: number): number => {
+    const rawX = typeof t === 'number' ? timelineHandle?.getTimeScreenX(t) ?? fallbackX : fallbackX
+    if (!trackViewport) return rawX
+    return Math.max(trackViewport.left + 8, Math.min(trackViewport.right - 8, rawX))
+  }
+
+  if (op.kind === 'place') {
+    const srcRect = resolveSourceDom
+      ? op.assetId
+        ? getAssetCardRect(op.assetId)
+        : anchors.addSolid ?? anchors.library ?? getAnchorRect('library')
+      : undefined
+    const dragFrom: Point = srcRect
+      ? { x: srcRect.left + srcRect.width * 0.5, y: srcRect.top + srcRect.height * 0.5 }
+      : { x: 140, y: vh * 0.35 }
+    return {
+      from: home,
+      to: dragFrom,
+      dragFrom,
+      dragTo: center,
+      sourceRect: srcRect ?? makeRectSafe(dragFrom.x - 45, dragFrom.y - 25, 90, 50),
+      targetRect: clipRect
+    }
+  }
+
+  if (op.kind === 'type') {
+    const addTitleRect = anchors.addTitle
+    const src = addTitleRect
+      ? { x: addTitleRect.left + addTitleRect.width * 0.5, y: addTitleRect.top + addTitleRect.height * 0.5 }
+      : center
+    return { from: home, to: src, dragFrom: src, dragTo: center, targetRect: clipRect }
+  }
+
+  if (op.kind === 'trim_head') {
+    const leftPt = trackViewport
+      ? clampPointInRect({ x: clipRect.left + 2, y: center.y }, trackViewport, 8, 8)
+      : { x: clipRect.left + 2, y: center.y }
+    const fromX = clampTimeX(op.fromTime, leftPt.x - 32)
+    return { from: home, to: { x: fromX, y: center.y }, dragFrom: { x: fromX, y: center.y }, dragTo: leftPt, targetRect: clipRect }
+  }
+
+  if (op.kind === 'trim_tail') {
+    const rightPt = trackViewport
+      ? clampPointInRect({ x: clipRect.right - 2, y: center.y }, trackViewport, 8, 8)
+      : { x: clipRect.right - 2, y: center.y }
+    const fromX = clampTimeX(op.fromTime, rightPt.x + 32)
+    return { from: home, to: { x: fromX, y: center.y }, dragFrom: { x: fromX, y: center.y }, dragTo: rightPt, targetRect: clipRect }
+  }
+
+  if (op.kind === 'move') {
+    const fromX = clampTimeX(op.fromTime, center.x - 40)
+    const rawFrom = { x: fromX + clipRect.width * 0.3, y: center.y }
+    const dragFrom = trackViewport ? clampPointInRect(rawFrom, trackViewport, 10, 8) : rawFrom
+    return { from: home, to: dragFrom, dragFrom, dragTo: center, targetRect: clipRect }
+  }
+
+  if (op.kind === 'blade') {
+    const cutX = clampTimeX(op.toTime, center.x)
+    return { from: home, to: { x: cutX, y: center.y }, targetRect: clipRect }
+  }
+
+  if (op.kind === 'transition') {
+    const pt = trackViewport
+      ? clampPointInRect({ x: clipRect.left + 4, y: center.y }, trackViewport, 10, 8)
+      : { x: clipRect.left + 4, y: center.y }
+    return { from: home, to: pt, targetRect: clipRect }
+  }
+
+  if (op.kind === 'fade_in') {
+    const p0 = { x: clipRect.left + 4, y: clipRect.top + 6 }
+    const p1 = { x: clipRect.left + Math.min(clipRect.width * 0.35, 36), y: clipRect.top + 6 }
+    return { from: home, to: p0, dragFrom: p0, dragTo: p1, targetRect: clipRect }
+  }
+
+  if (op.kind === 'fade_out') {
+    const p0 = { x: clipRect.right - 4, y: clipRect.top + 6 }
+    const p1 = { x: clipRect.right - Math.min(clipRect.width * 0.35, 36), y: clipRect.top + 6 }
+    return { from: home, to: p0, dragFrom: p0, dragTo: p1, targetRect: clipRect }
+  }
+
+  if (op.kind === 'grade' || op.kind === 'look') {
+    const inspectorRect = anchors.inspector
+    const inspPt: Point = inspectorRect
+      ? { x: inspectorRect.left + inspectorRect.width * 0.55, y: inspectorRect.top + 120 }
+      : { x: vw - 160, y: vh * 0.35 }
+    return { from: home, to: inspPt, targetRect: clipRect }
+  }
+
+  if (op.kind === 'inspect' && anchors.viewer) {
+    const vr = anchors.viewer
+    return { from: home, to: { x: vr.left + vr.width * 0.5, y: vr.top + vr.height * 0.5 } }
+  }
+
+  return { from: home, to: center, targetRect: clipRect }
+}
+
+function drawLandingRipples(
+  ctx: CanvasRenderingContext2D,
+  ripples: LandingRipple[],
+  relMs: number
+): LandingRipple[] {
+  const alive: LandingRipple[] = []
+  for (const r of ripples) {
+    const age = relMs - r.bornMs
+    if (age < 0 || age > r.durMs) continue
+    alive.push(r)
+    const p = Math.max(0, Math.min(1, age / Math.max(1, r.durMs)))
+    const eased = magicEaseOut(p)
+    const radius = 6 + 20 * eased
+    const alpha = 0.54 * (1 - p)
+    ctx.save()
+    ctx.globalAlpha = alpha
+    ctx.strokeStyle = r.color
+    ctx.lineWidth = 1.6
+    ctx.beginPath()
+    ctx.arc(r.x, r.y, radius, 0, Math.PI * 2)
+    ctx.stroke()
+    ctx.globalAlpha = alpha * 0.22
+    ctx.fillStyle = r.color
+    ctx.beginPath()
+    ctx.arc(r.x, r.y, radius * 0.45, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.restore()
+  }
+  return alive
+}
+
 function labelForOp(op: MagicShowOp, progress: number): string {
   if (op.kind === 'type') {
     const full = op.typedText || op.label || 'Title'
@@ -615,7 +867,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
   showTriggerSeq,
   abortSeq,
   onShowComplete,
-  onPreviewFlash
+  onPreviewFlash,
+  onPrepareViewport
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const enabledRef = useRef(enabled)
@@ -628,6 +881,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
   onShowCompleteRef.current = onShowComplete
   const onPreviewFlashRef = useRef(onPreviewFlash)
   onPreviewFlashRef.current = onPreviewFlash
+  const onPrepareViewportRef = useRef(onPrepareViewport)
+  onPrepareViewportRef.current = onPrepareViewport
 
   const thumbImgsRef = useRef<Map<string, { url: string; img: HTMLImageElement }>>(new Map())
   const swarmSessionRef = useRef<ActiveSwarmSession | null>(null)
@@ -636,16 +891,31 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
   const performerMenusRef = useRef<TransitionMenuProp[]>([])
   const performerCardsRef = useRef<GradeCardProp[]>([])
   const presenceMapRef = useRef<Map<string, PresenceSlot>>(new Map())
-  const cachedAnchorsRef = useRef<{ inspector: DOMRect | null; magicButton: DOMRect | null }>({
+  const cachedAnchorsRef = useRef<{
+    inspector: DOMRect | null
+    magicButton: DOMRect | null
+    addTitle: DOMRect | null
+    addSolid: DOMRect | null
+    viewer: DOMRect | null
+    library: DOMRect | null
+  }>({
     inspector: null,
-    magicButton: null
+    magicButton: null,
+    addTitle: null,
+    addSolid: null,
+    viewer: null,
+    library: null
   })
   const ensureLoopRef = useRef<() => void>(() => {})
 
   const refreshCachedAnchors = (): void => {
     cachedAnchorsRef.current = {
       inspector: getAnchorRect('inspector'),
-      magicButton: getAnchorRect('magic-button')
+      magicButton: getAnchorRect('magic-button'),
+      addTitle: getAnchorRect('add-title'),
+      addSolid: getAnchorRect('add-solid'),
+      viewer: getAnchorRect('viewer'),
+      library: getAnchorRect('library')
     }
   }
 
@@ -735,144 +1005,38 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       ? activeShowPlan.ops
       : [{ kind: 'sequence' as MagicActionKind, label: activeShowPlan.agent || activeShowPlan.worker || 'Magic' }]
 
-    // Cursor count formula: small edits (<=3 ops) use 1..3 cursors; batch plans use clamp(ops/2.4, 14, 64)
+    // Cursor count formula: small edits (<=3 ops) use 1..3 cursors; batch plans use clamp(ops/2.6, 10, 28) for clarity and 60fps fluidity
     const cursorCount =
       ops.length <= 3
         ? Math.max(1, ops.length)
-        : Math.max(14, Math.min(64, Math.round(ops.length / 2.4)))
+        : Math.max(10, Math.min(28, Math.round(ops.length / 2.6)))
 
-    const inspectorRect = getAnchorRect('inspector')
-    const timelineRect = timelineRef.current?.getTimelineBodyRect()
-    const addTitleRect = getAnchorRect('add-title')
-    const addSolidRect = getAnchorRect('add-solid')
-    const viewerRect = getAnchorRect('viewer')
+    refreshCachedAnchors()
+    const anchors = cachedAnchorsRef.current
+    const inspectorRect = anchors.inspector
 
-    const resolveOpGeometry = (op: MagicShowOp): {
-      from: Point
-      to: Point
-      dragFrom?: Point
-      dragTo?: Point
-      sourceRect?: DOMRect
-      targetRect?: DOMRect
-    } => {
-      const resolvedClipId = op.clipId ?? op.targetClipIds?.[0] ?? op.clipIds?.[0]
-      const trackHint = op.trackName || op.track
-      let resolvedTrackId = op.trackID
-      if (!resolvedTrackId && trackHint) {
-        const m = /^([VA])(\d+)$/i.exec(trackHint.trim())
-        if (m) {
-          const idx = Math.max(0, Number(m[2]) - 1)
-          const list = m[1].toUpperCase() === 'V' ? refProj.videoTracks : refProj.audioTracks
-          resolvedTrackId = list[idx]?.id ?? list[0]?.id
-        } else {
-          resolvedTrackId =
-            refProj.videoTracks.find((t) => t.id === trackHint)?.id ??
-            refProj.audioTracks.find((t) => t.id === trackHint)?.id
+    // One-time pre-show viewport centering onto primary ops area so flying ghosts land inside visible tracks
+    if (onPrepareViewportRef.current) {
+      const timeSamples: Array<{ timeSec: number; trackID?: string }> = []
+      for (const op of ops) {
+        if (typeof op.start === 'number') {
+          timeSamples.push({ timeSec: op.start, trackID: op.trackID })
+        } else if (op.clipId) {
+          const matchClip = refProj.clips.find((c) => c.id === op.clipId)
+          if (matchClip) timeSamples.push({ timeSec: matchClip.start, trackID: matchClip.trackID })
+        } else if (typeof op.toTime === 'number') {
+          timeSamples.push({ timeSec: op.toTime, trackID: op.trackID })
         }
       }
-      const clipRect =
-        (resolvedClipId ? timelineRef.current?.getClipScreenRect(resolvedClipId, refProj) : null) ??
-        (resolvedTrackId && typeof op.start === 'number'
-          ? timelineRef.current?.getClipScreenRect(
-              { trackID: resolvedTrackId, start: op.start, duration: op.duration ?? 2 },
-              refProj
-            )
-          : null) ??
-        (timelineRect
-          ? new DOMRect(
-              timelineRect.left + 80 + ((fnv1a32(op.id || op.label || 'c') % 100) / 100) * Math.max(120, timelineRect.width - 180),
-              timelineRect.top + 38,
-              90,
-              44
-            )
-          : new DOMRect(vw * 0.35, vh * 0.78, 90, 44))
-
-      const center: Point = { x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 }
-
-      if (op.kind === 'place') {
-        const srcRect = op.assetId
-          ? getAssetCardRect(op.assetId)
-          : addSolidRect ?? getAnchorRect('library')
-        const dragFrom: Point = srcRect
-          ? { x: srcRect.left + srcRect.width * 0.5, y: srcRect.top + srcRect.height * 0.5 }
-          : { x: 140, y: vh * 0.35 }
-        return {
-          from: home,
-          to: dragFrom,
-          dragFrom,
-          dragTo: center,
-          sourceRect: srcRect ?? new DOMRect(dragFrom.x - 45, dragFrom.y - 25, 90, 50),
-          targetRect: clipRect
-        }
+      if (timeSamples.length > 0) {
+        timeSamples.sort((a, b) => a.timeSec - b.timeSec)
+        const focusSample = timeSamples[Math.min(timeSamples.length - 1, Math.floor(Math.min(2, timeSamples.length - 1)))]
+        onPrepareViewportRef.current({ timeSec: focusSample.timeSec, trackId: focusSample.trackID })
       }
-
-      if (op.kind === 'type') {
-        const src = addTitleRect
-          ? { x: addTitleRect.left + addTitleRect.width * 0.5, y: addTitleRect.top + addTitleRect.height * 0.5 }
-          : center
-        return { from: home, to: src, dragFrom: src, dragTo: center, targetRect: clipRect }
-      }
-
-      if (op.kind === 'trim_head') {
-        const leftPt = { x: clipRect.left + 2, y: center.y }
-        const fromX = typeof op.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(op.fromTime) ?? leftPt.x - 32 : leftPt.x - 32
-        return { from: home, to: { x: fromX, y: center.y }, dragFrom: { x: fromX, y: center.y }, dragTo: leftPt, targetRect: clipRect }
-      }
-
-      if (op.kind === 'trim_tail') {
-        const rightPt = { x: clipRect.right - 2, y: center.y }
-        const fromX = typeof op.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(op.fromTime) ?? rightPt.x + 32 : rightPt.x + 32
-        return { from: home, to: { x: fromX, y: center.y }, dragFrom: { x: fromX, y: center.y }, dragTo: rightPt, targetRect: clipRect }
-      }
-
-      if (op.kind === 'move') {
-        const fromX = typeof op.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(op.fromTime) ?? center.x - 40 : center.x - 40
-        const dragFrom = { x: fromX + clipRect.width * 0.3, y: center.y }
-        return { from: home, to: dragFrom, dragFrom, dragTo: center, targetRect: clipRect }
-      }
-
-      if (op.kind === 'blade') {
-        const cutX = typeof op.toTime === 'number' ? timelineRef.current?.getTimeScreenX(op.toTime) ?? center.x : center.x
-        return { from: home, to: { x: cutX, y: center.y }, targetRect: clipRect }
-      }
-
-      if (op.kind === 'transition') {
-        return { from: home, to: { x: clipRect.left + 4, y: center.y }, targetRect: clipRect }
-      }
-
-      if (op.kind === 'fade_in') {
-        return {
-          from: home,
-          to: { x: clipRect.left + 4, y: clipRect.top + 6 },
-          dragFrom: { x: clipRect.left + 4, y: clipRect.top + 6 },
-          dragTo: { x: clipRect.left + Math.min(clipRect.width * 0.35, 36), y: clipRect.top + 6 },
-          targetRect: clipRect
-        }
-      }
-
-      if (op.kind === 'fade_out') {
-        return {
-          from: home,
-          to: { x: clipRect.right - 4, y: clipRect.top + 6 },
-          dragFrom: { x: clipRect.right - 4, y: clipRect.top + 6 },
-          dragTo: { x: clipRect.right - Math.min(clipRect.width * 0.35, 36), y: clipRect.top + 6 },
-          targetRect: clipRect
-        }
-      }
-
-      if (op.kind === 'grade' || op.kind === 'look') {
-        const inspPt: Point = inspectorRect
-          ? { x: inspectorRect.left + inspectorRect.width * 0.55, y: inspectorRect.top + 120 }
-          : { x: vw - 160, y: vh * 0.35 }
-        return { from: home, to: inspPt, targetRect: clipRect }
-      }
-
-      if (op.kind === 'inspect' && viewerRect) {
-        return { from: home, to: { x: viewerRect.left + viewerRect.width * 0.5, y: viewerRect.top + viewerRect.height * 0.5 } }
-      }
-
-      return { from: home, to: center, targetRect: clipRect }
     }
+
+    const resolveOpGeometry = (op: MagicShowOp) =>
+      resolveLiveOpGeometry(op, refProj, timelineRef.current, anchors, home, vw, vh, true)
 
     // Group ops into staggered swarm tasks
     const cursors: SwarmCursorActor[] = []
@@ -931,6 +1095,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
         gradeCards.push({
           slot: cardSlot,
           clipId: op.clipId || `g-${idx}`,
+          op,
           color: cursor.color,
           look: op.gradeDelta?.look,
           exposure: op.gradeDelta?.exposure ?? 0.35,
@@ -948,6 +1113,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
         menus.push({
           x: geom.to.x,
           y: geom.to.y,
+          op,
           kind: op.transitionKind || 'dissolve',
           color: cursor.color,
           startMs: startMs + flyMs - 60,
@@ -1023,6 +1189,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
     const launchedSession: ActiveSwarmSession = {
       plan: activeShowPlan,
       finalProject,
+      refProj,
       startWallMs: performance.now(),
       endMs,
       fitStartMs,
@@ -1033,8 +1200,9 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       gradeStartMs,
       gradeEndMs,
       menus,
+      landingRipples: [],
       flashTimes,
-      nextFlashMs: 700, // First flash after 700ms, then every 300ms
+      nextFlashMs: 700, // First flash after 700ms, then every 420ms
       flashIdx: 0
     }
     swarmSessionRef.current = launchedSession
@@ -1100,9 +1268,14 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
 
       // Compute exact target screen rect from rich event targetClipIds / targetAssetId / zone
       const primaryClipId = ev.targetClipIds?.[0]
-      const clipRect = primaryClipId
+      const rawClipRect = primaryClipId
         ? timelineRef.current?.getClipScreenRect(primaryClipId, projectRef.current)
         : null
+      const trackViewport =
+        timelineRef.current?.getTimelineTrackViewportRect?.() ?? timelineRef.current?.getTimelineBodyRect() ?? null
+      const clipRect = rawClipRect && trackViewport
+        ? (clampRectToViewport(rawClipRect, trackViewport) ?? rawClipRect)
+        : rawClipRect
       const assetRect = ev.targetAssetId ? getAssetCardRect(ev.targetAssetId) : null
       const zoneRect = getZoneRect(ev.zone || 'timeline')
       const inspectorRect = getAnchorRect('inspector')
@@ -1110,35 +1283,36 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       let toPt: Point
       let dragFrom: Point | undefined
       let dragTo: Point | undefined
-      let sourceRect: DOMRect | undefined
-      let targetRect: DOMRect | undefined = clipRect ?? undefined
+      const sourceRect: DOMRect | undefined = kind === 'place' ? assetRect ?? undefined : undefined
+      const targetRect: DOMRect | undefined = clipRect ?? undefined
+      const clampTimelinePt = (pt: Point): Point =>
+        trackViewport ? clampPointInRect(pt, trackViewport, 12, 10) : pt
 
       if (kind === 'place' && assetRect && clipRect) {
         toPt = { x: assetRect.left + assetRect.width * 0.5, y: assetRect.top + assetRect.height * 0.5 }
         dragFrom = toPt
-        dragTo = { x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 }
-        sourceRect = assetRect
+        dragTo = clampTimelinePt({ x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 })
       } else if (kind === 'blade' && typeof ev.toTime === 'number') {
         const tx = timelineRef.current?.getTimeScreenX(ev.toTime)
         const cy = clipRect ? clipRect.top + clipRect.height * 0.5 : (zoneRect ? zoneRect.top + 56 : vh * 0.78)
-        toPt = { x: tx ?? (clipRect ? clipRect.left + clipRect.width * 0.5 : vw * 0.45), y: cy }
+        toPt = clampTimelinePt({ x: tx ?? (clipRect ? clipRect.left + clipRect.width * 0.5 : vw * 0.45), y: cy })
       } else if ((kind === 'trim_head' || kind === 'trim_tail') && clipRect) {
         const edgeX = kind === 'trim_head' ? clipRect.left + 2 : clipRect.right - 2
         const cy = clipRect.top + clipRect.height * 0.5
         const fx = typeof ev.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(ev.fromTime) ?? edgeX : edgeX + (kind === 'trim_head' ? -24 : 24)
-        toPt = { x: fx, y: cy }
+        toPt = clampTimelinePt({ x: fx, y: cy })
         dragFrom = toPt
-        dragTo = { x: edgeX, y: cy }
+        dragTo = clampTimelinePt({ x: edgeX, y: cy })
       } else if (kind === 'move' && clipRect) {
         const cy = clipRect.top + clipRect.height * 0.5
         const fx = typeof ev.fromTime === 'number' ? timelineRef.current?.getTimeScreenX(ev.fromTime) ?? clipRect.left - 24 : clipRect.left - 24
-        toPt = { x: fx + clipRect.width * 0.35, y: cy }
+        toPt = clampTimelinePt({ x: fx + clipRect.width * 0.35, y: cy })
         dragFrom = toPt
-        dragTo = { x: clipRect.left + clipRect.width * 0.5, y: cy }
+        dragTo = clampTimelinePt({ x: clipRect.left + clipRect.width * 0.5, y: cy })
       } else if ((kind === 'grade' || kind === 'look') && inspectorRect) {
         toPt = { x: inspectorRect.left + inspectorRect.width * 0.52, y: inspectorRect.top + 115 }
       } else if (clipRect) {
-        toPt = { x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 }
+        toPt = clampTimelinePt({ x: clipRect.left + clipRect.width * 0.5, y: clipRect.top + clipRect.height * 0.5 })
       } else if (assetRect) {
         toPt = { x: assetRect.left + assetRect.width * 0.5, y: assetRect.top + assetRect.height * 0.5 }
       } else if (zoneRect) {
@@ -1298,13 +1472,24 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
       const cachedInspector = cachedAnchorsRef.current.inspector ?? getAnchorRect('inspector')
       const cachedMagicBtn = cachedAnchorsRef.current.magicButton ?? getAnchorRect('magic-button')
 
+      const trackViewport =
+        timelineRef.current?.getTimelineTrackViewportRect?.() ?? timelineRef.current?.getTimelineBodyRect() ?? null
+      const activeAnchors: CachedOverlayAnchors = {
+        inspector: cachedInspector,
+        magicButton: cachedMagicBtn,
+        addTitle: cachedAnchorsRef.current.addTitle,
+        addSolid: cachedAnchorsRef.current.addSolid,
+        viewer: cachedAnchorsRef.current.viewer,
+        library: cachedAnchorsRef.current.library
+      }
+
       // ================================================================
-      // MODE A: Swarm Show (14–64 golden-angle cursors + 4 props + Fit)
+      // MODE A: Swarm Show (10–28 golden-angle cursors + 4 props + Fit)
       // ================================================================
       if (session) {
         const relMs = now - session.startWallMs
 
-        // Preview flash every 300ms (starting at 700ms) while placing clips
+        // Preview flash every 420ms (starting at 700ms) while placing clips
         if (
           onPreviewFlashRef.current &&
           session.flashTimes.length > 0 &&
@@ -1313,7 +1498,7 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
         ) {
           const ft = session.flashTimes[session.flashIdx % session.flashTimes.length]
           session.flashIdx += 1
-          session.nextFlashMs = relMs + 300
+          session.nextFlashMs = relMs + 420
           onPreviewFlashRef.current(ft)
         }
 
@@ -1322,6 +1507,11 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           const fitP = magicEaseInOut((relMs - session.fitStartMs) / Math.max(120, session.endMs - session.fitStartMs))
           timelineRef.current?.fitTimelineAnimated(session.fitDurationSec, fitP)
         }
+
+        const btnRect = cachedMagicBtn
+        const home: Point = btnRect
+          ? { x: btnRect.left + btnRect.width * 0.5, y: btnRect.top + btnRect.height * 0.5 }
+          : { x: vw * 0.65, y: 20 }
 
         // Prop 2: Inspector stacked GRADE cards backdrop (strictly clipped inside inspectorRect)
         const knobBySlot = new Map<number, Point>()
@@ -1352,24 +1542,47 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           const cardW = Math.max(180, inspectorRect.width - 24)
           for (const gc of session.gradeCards) {
             const cardY = inspectorRect.top + 44 + gc.slot * 106
-            const knob = drawGradeCard(ctx, gc, inspectorRect.left + 12, cardY, cardW, relMs)
+            let liveCenter = gc.targetCenter
+            if (gc.op && relMs > gc.actEndMs) {
+              const liveG = resolveLiveOpGeometry(gc.op, session.refProj, timelineRef.current, activeAnchors, home, vw, vh, false)
+              if (liveG.targetRect) {
+                liveCenter = clampPointInRect(
+                  {
+                    x: liveG.targetRect.left + liveG.targetRect.width * 0.5,
+                    y: liveG.targetRect.top + liveG.targetRect.height * 0.5
+                  },
+                  trackViewport ?? makeRectSafe(0, 0, vw, vh),
+                  12,
+                  10
+                )
+              }
+            }
+            const knob = drawGradeCard(ctx, gc, inspectorRect.left + 12, cardY, cardW, relMs, liveCenter)
             if (knob) knobBySlot.set(gc.slot, knob)
           }
           ctx.restore()
         }
 
-        // Prop 3: Simulated transition context menus (124x70 r=7, clamped & collision-free)
+        // Prop 3: Simulated transition context menus (124x70 r=7, live-anchored, clamped & collision-free)
+        const menuHitPointsByOp = new Map<MagicShowOp, Point>()
         const menuHitPoints = new Map<TransitionMenuProp, Point>()
         const placedSwarmMenus: PlacedMenuRect[] = []
         for (const m of session.menus) {
-          const hit = drawTransitionMenu(ctx, m, relMs, vw, vh, placedSwarmMenus)
-          if (hit) menuHitPoints.set(m, hit)
+          let anchorPt: Point | undefined
+          if (m.op && relMs >= m.startMs && relMs <= m.endMs) {
+            anchorPt = resolveLiveOpGeometry(m.op, session.refProj, timelineRef.current, activeAnchors, home, vw, vh, false).to
+          }
+          const hit = drawTransitionMenu(ctx, m, relMs, vw, vh, placedSwarmMenus, anchorPt, trackViewport)
+          if (hit) {
+            menuHitPoints.set(m, hit)
+            if (m.op) menuHitPointsByOp.set(m.op, hit)
+          }
         }
 
-        const btnRect = cachedMagicBtn
-        const home: Point = btnRect
-          ? { x: btnRect.left + btnRect.width * 0.5, y: btnRect.top + btnRect.height * 0.5 }
-          : { x: vw * 0.65, y: 20 }
+        // Landing ripples (soft glow pulse at drop/cut/transition points)
+        if (session.landingRipples.length > 0) {
+          session.landingRipples = drawLandingRipples(ctx, session.landingRipples, relMs)
+        }
 
         // Render all swarm cursors + Prop 1 (drag thumbnail ghosts) + MagicMarks
         for (const actor of session.cursors) {
@@ -1394,11 +1607,28 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           if (activeTask) {
             const localT = relMs - activeTask.startMs
             const op = activeTask.op
+            const liveGeom = resolveLiveOpGeometry(
+              op,
+              session.refProj,
+              timelineRef.current,
+              activeAnchors,
+              home,
+              vw,
+              vh,
+              false
+            )
+            const liveTo =
+              op.kind === 'place' || op.kind === 'type' || op.kind === 'grade' || op.kind === 'look'
+                ? activeTask.to
+                : liveGeom.to
+            const liveDragFrom = op.kind === 'place' || op.kind === 'type' ? activeTask.dragFrom : (liveGeom.dragFrom ?? activeTask.dragFrom)
+            const liveDragTo = liveGeom.dragTo ?? activeTask.dragTo
+            const liveTargetRect = liveGeom.targetRect ?? activeTask.targetRect
 
             if (localT <= activeTask.flyMs) {
-              // Bezier arc approach
+              // Bezier arc approach (tracks live timeline scroll/zoom continuously)
               const u = magicEaseInOut(localT / Math.max(1, activeTask.flyMs))
-              const pt = quadBezierClamped(activeTask.from, activeTask.ctrl, activeTask.to, u, vw, vh)
+              const pt = quadBezierClamped(activeTask.from, activeTask.ctrl, liveTo, u, vw, vh)
               cx = pt.x
               cy = pt.y
               label = labelForOp(op, 0.15)
@@ -1414,15 +1644,15 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
                 hasAnyMarks = true
               }
 
-              if (op.kind === 'place' && activeTask.dragFrom && activeTask.dragTo) {
-                const ctrl = computeArcControlPoint(activeTask.dragFrom, activeTask.dragTo, actor.seed + 7, vw, vh)
-                const pt = quadBezierClamped(activeTask.dragFrom, ctrl, activeTask.dragTo, eased, vw, vh)
+              if (op.kind === 'place' && liveDragFrom && liveDragTo) {
+                const ctrl = computeArcControlPoint(liveDragFrom, liveDragTo, actor.seed + 7, vw, vh)
+                const pt = quadBezierClamped(liveDragFrom, ctrl, liveDragTo, eased, vw, vh)
                 cx = pt.x
                 cy = pt.y
 
-                // Prop 1: Dragged real thumbnail ghost morphing from media card to timeline clip rect
+                // Prop 1: Dragged real thumbnail ghost morphing from media card to live timeline clip rect
                 const sr = activeTask.sourceRect
-                const tr = activeTask.targetRect
+                const tr = liveTargetRect
                 if (sr && tr) {
                   const gw = sr.width + (tr.width - sr.width) * eased
                   const gh = sr.height + (tr.height - sr.height) * eased
@@ -1454,13 +1684,19 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
                   marks.snaps.push(op.start)
                   hasAnyMarks = true
                 }
-                if (actU >= 0.85 && op.clipId && !activeTask.landedNotified) {
-                  activeTask.landedNotified = true
-                  landedClipIdsRef.current.add(op.clipId)
+                if (actU >= 0.85) {
+                  if (op.clipId && !activeTask.landedNotified) {
+                    activeTask.landedNotified = true
+                    landedClipIdsRef.current.add(op.clipId)
+                  }
+                  if (!activeTask.rippleEmitted) {
+                    activeTask.rippleEmitted = true
+                    session.landingRipples.push({ x: liveDragTo.x, y: liveDragTo.y, color: actor.color, bornMs: relMs, durMs: 260 })
+                  }
                 }
-              } else if ((op.kind === 'move' || op.kind === 'trim_head' || op.kind === 'trim_tail' || op.kind === 'fade_in' || op.kind === 'fade_out') && activeTask.dragFrom && activeTask.dragTo) {
-                cx = activeTask.dragFrom.x + (activeTask.dragTo.x - activeTask.dragFrom.x) * eased
-                cy = activeTask.dragFrom.y + (activeTask.dragTo.y - activeTask.dragFrom.y) * eased
+              } else if ((op.kind === 'move' || op.kind === 'trim_head' || op.kind === 'trim_tail' || op.kind === 'fade_in' || op.kind === 'fade_out') && liveDragFrom && liveDragTo) {
+                cx = liveDragFrom.x + (liveDragTo.x - liveDragFrom.x) * eased
+                cy = liveDragFrom.y + (liveDragTo.y - liveDragFrom.y) * eased
                 if (op.clipId) {
                   if (op.kind === 'trim_head') marks.left.add(op.clipId)
                   if (op.kind === 'trim_tail') marks.right.add(op.clipId)
@@ -1473,15 +1709,19 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
                   hasAnyMarks = true
                 }
               } else if (op.kind === 'blade') {
-                cx = activeTask.to.x
-                cy = activeTask.to.y - 10 + 20 * eased
+                cx = liveTo.x
+                cy = liveTo.y - 10 + 20 * eased
                 if (typeof op.toTime === 'number') {
                   marks.cuts.push(op.toTime)
                   hasAnyMarks = true
                 }
+                if (actU >= 0.65 && !activeTask.rippleEmitted) {
+                  activeTask.rippleEmitted = true
+                  session.landingRipples.push({ x: liveTo.x, y: liveTo.y, color: actor.color, bornMs: relMs, durMs: 260 })
+                }
               } else if (op.kind === 'gain' && op.clipId) {
-                cx = activeTask.to.x
-                cy = activeTask.to.y + (0.5 - eased) * 14
+                cx = liveTo.x
+                cy = liveTo.y + (0.5 - eased) * 14
                 marks.gain.set(op.clipId, op.gainDb ?? -6)
                 hasAnyMarks = true
               } else if ((op.kind === 'grade' || op.kind === 'look') && activeTask.cardSlot !== undefined) {
@@ -1490,25 +1730,37 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
                   cx = knob.x
                   cy = knob.y
                 } else {
-                  cx = activeTask.to.x
-                  cy = activeTask.to.y
+                  cx = liveTo.x
+                  cy = liveTo.y
                 }
                 // Suppress redundant look label pill while slider knob + card chip already display look name
                 label = ''
               } else if (op.kind === 'transition') {
-                const matchMenu = session.menus.find((m) => relMs >= m.startMs && relMs <= m.endMs && Math.abs(m.x - activeTask.to.x) < 4)
-                const hit = matchMenu ? menuHitPoints.get(matchMenu) : undefined
-                cx = hit ? hit.x : activeTask.to.x
-                cy = hit ? hit.y : activeTask.to.y
+                const hit =
+                  menuHitPointsByOp.get(op) ??
+                  (() => {
+                    const matchMenu = session.menus.find((m) => relMs >= m.startMs && relMs <= m.endMs && Math.abs(m.x - activeTask.to.x) < 12)
+                    return matchMenu ? menuHitPoints.get(matchMenu) : undefined
+                  })()
+                cx = hit ? hit.x : liveTo.x
+                cy = hit ? hit.y : liveTo.y
+                if (actU >= 0.65 && !activeTask.rippleEmitted) {
+                  activeTask.rippleEmitted = true
+                  session.landingRipples.push({ x: liveTo.x, y: liveTo.y, color: actor.color, bornMs: relMs, durMs: 260 })
+                }
               } else {
-                cx = activeTask.to.x
-                cy = activeTask.to.y
+                cx = liveTo.x
+                cy = liveTo.y
               }
             }
           } else if (relMs >= actor.returnStartMs) {
             // Return flight to magic-button and fade out
             const last = actor.tasks[actor.tasks.length - 1]
-            const startPt = last ? (last.dragTo ?? last.to) : home
+            let startPt = last ? (last.dragTo ?? last.to) : home
+            if (last && last.op.kind !== 'grade' && last.op.kind !== 'look') {
+              const lastLive = resolveLiveOpGeometry(last.op, session.refProj, timelineRef.current, activeAnchors, home, vw, vh, false)
+              startPt = lastLive.dragTo ?? lastLive.to
+            }
             const u = magicEaseInOut((relMs - actor.returnStartMs) / Math.max(1, actor.returnEndMs - actor.returnStartMs))
             const ctrl = computeArcControlPoint(startPt, home, actor.seed + 31, vw, vh)
             const pt = quadBezierClamped(startPt, ctrl, home, u, vw, vh)
@@ -1518,7 +1770,11 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
           } else {
             // Brief hover between tasks
             const prev = [...actor.tasks].reverse().find((t) => relMs > t.startMs + t.flyMs + t.actMs)
-            const pt = prev ? (prev.dragTo ?? prev.to) : home
+            let pt = prev ? (prev.dragTo ?? prev.to) : home
+            if (prev && prev.op.kind !== 'grade' && prev.op.kind !== 'look') {
+              const prevLive = resolveLiveOpGeometry(prev.op, session.refProj, timelineRef.current, activeAnchors, home, vw, vh, false)
+              pt = prevLive.dragTo ?? prevLive.to
+            }
             cx = pt.x
             cy = pt.y
           }
@@ -1591,21 +1847,51 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
         let cy = item.from.y
         let pressed = false
 
+        // Keep timeline-anchored Performer targets locked to live viewport scroll/zoom
+        let liveTo = item.to
+        let liveDragFrom = item.dragFrom
+        let liveDragTo = item.dragTo
+        let liveTargetRect = item.targetRect
+        const primaryCid = item.ev.targetClipIds?.[0]
+        if (primaryCid && item.kind !== 'grade' && item.kind !== 'look') {
+          const liveRawClip = timelineRef.current?.getClipScreenRect(primaryCid, projectRef.current)
+          if (liveRawClip) {
+            const clipped = trackViewport ? clampRectToViewport(liveRawClip, trackViewport) ?? liveRawClip : liveRawClip
+            liveTargetRect = clipped
+            const liveCenter = trackViewport
+              ? clampPointInRect({ x: clipped.left + clipped.width * 0.5, y: clipped.top + clipped.height * 0.5 }, trackViewport, 12, 10)
+              : { x: clipped.left + clipped.width * 0.5, y: clipped.top + clipped.height * 0.5 }
+            if (item.kind === 'place') {
+              liveDragTo = liveCenter
+            } else if (item.kind === 'blade' && typeof item.ev.toTime === 'number') {
+              const tx = timelineRef.current?.getTimeScreenX(item.ev.toTime) ?? liveCenter.x
+              liveTo = trackViewport ? clampPointInRect({ x: tx, y: liveCenter.y }, trackViewport, 10, 10) : { x: tx, y: liveCenter.y }
+            } else if (item.kind === 'move' && liveDragFrom) {
+              liveDragTo = liveCenter
+            } else if ((item.kind === 'trim_head' || item.kind === 'trim_tail') && liveDragFrom) {
+              const ex = item.kind === 'trim_head' ? clipped.left + 2 : clipped.right - 2
+              liveDragTo = trackViewport ? clampPointInRect({ x: ex, y: liveCenter.y }, trackViewport, 8, 8) : { x: ex, y: liveCenter.y }
+            } else {
+              liveTo = liveCenter
+            }
+          }
+        }
+
         if (localT <= item.flyMs) {
           const u = magicEaseInOut(localT / Math.max(1, item.flyMs))
-          const pt = quadBezierClamped(item.from, item.ctrl, item.to, u, vw, vh)
+          const pt = quadBezierClamped(item.from, item.ctrl, liveTo, u, vw, vh)
           cx = pt.x
           cy = pt.y
         } else {
           const actU = Math.max(0, Math.min(1, (localT - item.flyMs) / Math.max(1, item.actMs)))
           const eased = magicEaseInOut(actU)
           pressed = true
-          if (item.dragFrom && item.dragTo) {
-            cx = item.dragFrom.x + (item.dragTo.x - item.dragFrom.x) * eased
-            cy = item.dragFrom.y + (item.dragTo.y - item.dragFrom.y) * eased
-            if (item.kind === 'place' && item.sourceRect && item.targetRect) {
-              const gw = item.sourceRect.width + (item.targetRect.width - item.sourceRect.width) * eased
-              const gh = item.sourceRect.height + (item.targetRect.height - item.sourceRect.height) * eased
+          if (liveDragFrom && liveDragTo) {
+            cx = liveDragFrom.x + (liveDragTo.x - liveDragFrom.x) * eased
+            cy = liveDragFrom.y + (liveDragTo.y - liveDragFrom.y) * eased
+            if (item.kind === 'place' && item.sourceRect && liveTargetRect) {
+              const gw = item.sourceRect.width + (liveTargetRect.width - item.sourceRect.width) * eased
+              const gh = item.sourceRect.height + (liveTargetRect.height - item.sourceRect.height) * eased
               ctx.save()
               ctx.globalAlpha = 0.88
               ctx.strokeStyle = item.color
@@ -1621,8 +1907,8 @@ export const MagicShowOverlay: React.FC<MagicShowOverlayProps> = React.memo(({
               ctx.restore()
             }
           } else {
-            cx = item.to.x
-            cy = item.to.y
+            cx = liveTo.x
+            cy = liveTo.y
           }
 
           // Timeline marks during Performer action

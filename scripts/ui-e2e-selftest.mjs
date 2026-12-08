@@ -1246,6 +1246,56 @@ async function runUiSuite(cdp) {
   )
 
   // =========================================================================
+  // 13. Track Headers Full Content Height & Bottom Scroll Visibility (No Clipping)
+  // =========================================================================
+  await clickSelector('.timeline-toolbar button[title="+ V"]')
+  await sleep(100)
+  await clickSelector('.timeline-toolbar button[title="+ A"]')
+  await sleep(160)
+
+  const headerScrollAudit = await evalJson(`(() => {
+    const body = document.querySelector('.timeline-body');
+    const headers = document.querySelector('.track-headers');
+    const wrap = document.querySelector('.timeline-canvas-wrap');
+    const rows = Array.from(document.querySelectorAll('.track-header-row'));
+    if (!body || !headers || !wrap || rows.length === 0) return null;
+    body.scrollTop = Math.max(0, body.scrollHeight - body.clientHeight);
+    const bodyRect = body.getBoundingClientRect();
+    const lastRow = rows[rows.length - 1];
+    const lastRect = lastRow.getBoundingClientRect();
+    return {
+      rowCount: rows.length,
+      bodyClientH: Math.round(body.clientHeight),
+      headersH: Math.round(headers.offsetHeight),
+      wrapMinH: Math.round(parseFloat(wrap.style.minHeight || '0')),
+      lastText: (lastRow.textContent || '').replace(/\\s+/g, ' ').trim(),
+      lastTop: Math.round(lastRect.top),
+      lastBottom: Math.round(lastRect.bottom),
+      bodyTop: Math.round(bodyRect.top),
+      bodyBottom: Math.round(bodyRect.bottom)
+    };
+  })()`)
+
+  // Restore scrollTop to 0 cleanly
+  await evalJson(`(() => { const body = document.querySelector('.timeline-body'); if (body) body.scrollTop = 0; })()`)
+
+  const headersOk = Boolean(
+    headerScrollAudit &&
+      headerScrollAudit.headersH >= headerScrollAudit.wrapMinH - 4 &&
+      headerScrollAudit.headersH > headerScrollAudit.bodyClientH &&
+      headerScrollAudit.lastBottom > headerScrollAudit.bodyTop &&
+      headerScrollAudit.lastTop >= headerScrollAudit.bodyTop - 2 &&
+      headerScrollAudit.lastBottom <= headerScrollAudit.bodyBottom + 4
+  )
+  assertCheck(
+    'UI.14_track_headers_full_height_scroll_alignment',
+    headersOk,
+    headerScrollAudit
+      ? `rows=${headerScrollAudit.rowCount} headersH=${headerScrollAudit.headersH} wrapMinH=${headerScrollAudit.wrapMinH} bodyH=${headerScrollAudit.bodyClientH} last="${headerScrollAudit.lastText}" [${headerScrollAudit.lastTop}..${headerScrollAudit.lastBottom}] in [${headerScrollAudit.bodyTop}..${headerScrollAudit.bodyBottom}]`
+      : 'missing timeline elements'
+  )
+
+  // =========================================================================
   // 13. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
   // =========================================================================
   const zeroErrors = uncaughtExceptions.length === 0 && consoleErrors.length === 0

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   agentColor,
+  clampRectToViewport,
   getAnchorRect,
   getAssetCardRect,
   getVisibleAssetRects,
@@ -314,10 +315,28 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
     if (!visible || !shouldRender) return
     let raf = 0
     let lastFrameTs = performance.now()
+    let lastAnchorMeasureMs = -1000
+    let cachedBtnRect: DOMRect | null = null
+    let cachedViewerRect: DOMRect | null = null
+    let cachedLibListRect: DOMRect | null = null
+
+    const onResize = (): void => {
+      lastAnchorMeasureMs = -1000
+    }
+    window.addEventListener('resize', onResize)
 
     const tick = (now: number): void => {
       const dt = Math.min(0.06, Math.max(0.001, (now - lastFrameTs) / 1000))
       lastFrameTs = now
+
+      let refreshedAnchors = false
+      if (now - lastAnchorMeasureMs >= 120) {
+        cachedBtnRect = getAnchorRect('magic-button')
+        cachedViewerRect = getAnchorRect('viewer')
+        cachedLibListRect = getAnchorRect('library-list') ?? getAnchorRect('library')
+        lastAnchorMeasureMs = now
+        refreshedAnchors = true
+      }
 
       const curStage = stageRef.current
       const inThinking = curStage === 'looking' || curStage === 'analyzing' || curStage === 'thinking'
@@ -341,7 +360,7 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
 
       // Track magic-button cutout hole expanded by 3px directly via SVG path attribute (zero React state churn)
       if (pathEl && svgEl) {
-        const btnRect = getAnchorRect('magic-button')
+        const btnRect = cachedBtnRect
         const holeKey = btnRect
           ? `${vw}x${vh}:${Math.round(btnRect.left - 3)},${Math.round(btnRect.top - 3)},${Math.round(btnRect.width + 6)},${Math.round(btnRect.height + 6)}`
           : `${vw}x${vh}:none`
@@ -384,7 +403,9 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
           ctx.clearRect(0, 0, vw, vh)
 
-          const viewerRect = getAnchorRect('viewer')
+          const viewerRect = cachedViewerRect
+          const trackViewport =
+            timelineRef.current?.getTimelineTrackViewportRect?.() ?? timelineRef.current?.getTimelineBodyRect() ?? null
 
           // 1. Preview DotField (3-frequency trigonometric noise drifting point field — 10-bucket batched fill, <=10 draw calls!)
           const wantDotField =
@@ -493,8 +514,12 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
             const clipTargets: Array<{ clipId: string; rect: DOMRect }> = []
             if (curStage !== 'looking') {
               for (const cl of projectRef.current.clips.slice(0, 16)) {
-                const cr = timelineRef.current?.getClipScreenRect(cl.id)
-                if (cr && cr.width > 12) clipTargets.push({ clipId: cl.id, rect: cr })
+                const rawCr = timelineRef.current?.getClipScreenRect(cl.id)
+                if (!rawCr || rawCr.width <= 12) continue
+                const cr = trackViewport ? clampRectToViewport(rawCr, trackViewport) : rawCr
+                if (cr && cr.width > 12 && cr.height > 10) {
+                  clipTargets.push({ clipId: cl.id, rect: cr })
+                }
               }
             }
             const totalCandidates = mediaTargets.length + clipTargets.length + (viewerRect ? 1 : 0)
@@ -569,14 +594,24 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
             if (elapsed >= endTotal || backdropAlpha <= 0.01) continue
             nextScans.push(sc)
 
-            // Refresh live DOM rect in case user scrolled/resized
-            let r = sc.rect
-            if (sc.kind === 'media' && sc.assetId) {
-              r = getAssetCardRect(sc.assetId) ?? r
+            // Refresh rect periodically (or via zero-reflow timeline handle) without per-frame DOM thrashing
+            if (sc.kind === 'media' && sc.assetId && refreshedAnchors) {
+              sc.rect = getAssetCardRect(sc.assetId) ?? sc.rect
             } else if (sc.kind === 'clip' && sc.clipId) {
-              r = timelineRef.current?.getClipScreenRect(sc.clipId) ?? r
-            } else if (sc.kind === 'viewer') {
-              r = getAnchorRect('viewer') ?? r
+              sc.rect = timelineRef.current?.getClipScreenRect(sc.clipId) ?? sc.rect
+            } else if (sc.kind === 'viewer' && cachedViewerRect) {
+              sc.rect = cachedViewerRect
+            }
+            const r = sc.rect
+            const clipBounds =
+              sc.kind === 'media'
+                ? cachedLibListRect
+                : sc.kind === 'clip'
+                  ? trackViewport
+                  : cachedViewerRect
+
+            if (clipBounds && !clampRectToViewport(r, clipBounds)) {
+              continue
             }
 
             const sweepP = Math.min(1, elapsed / sc.duration)
@@ -586,8 +621,16 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
 
             const sweepW = r.width * magicEaseOut(sweepP)
             const effBoxAlpha = boxFade * backdropAlpha
+            const effBracketAlpha = bracketFade * backdropAlpha
+
+            ctx.save()
+            if (clipBounds) {
+              ctx.beginPath()
+              ctx.rect(clipBounds.left, clipBounds.top, clipBounds.width, clipBounds.height)
+              ctx.clip()
+            }
+
             if (effBoxAlpha > 0.01) {
-              ctx.save()
               ctx.fillStyle = isLight
                 ? `rgba(255, 255, 255, ${(0.18 * effBoxAlpha).toFixed(3)})`
                 : `rgba(255, 255, 255, ${(0.07 * effBoxAlpha).toFixed(3)})`
@@ -599,10 +642,8 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
                 ? `rgba(255, 91, 46, ${(0.88 * effBoxAlpha).toFixed(3)})`
                 : `rgba(255, 255, 255, ${(0.8 * effBoxAlpha).toFixed(3)})`
               ctx.fillRect(barX - 0.75, r.top, 1.5, r.height)
-              ctx.restore()
             }
 
-            const effBracketAlpha = bracketFade * backdropAlpha
             if (effBracketAlpha > 0.01) {
               drawCornerBrackets(
                 ctx,
@@ -615,13 +656,13 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
                 effBracketAlpha
               )
             }
+            ctx.restore()
           }
           scansRef.current = nextScans
 
           // 3. Timeline Marching-Ant Dashed Ghost Clips (dash [7,6], -t*24, 700ms trace, 300ms dissolve on land)
           const tSecGlobal = now / 1000
           const dashOffset = -(tSecGlobal * 24)
-          const timelineBounds = timelineRef.current?.getTimelineBodyRect()
           let aliveGhosts = 0
 
           for (const [gid, entry] of ghostsRef.current.entries()) {
@@ -660,6 +701,7 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
               curProj
             )
             if (!rect || rect.width < 8) continue
+            if (trackViewport && !clampRectToViewport(rect, trackViewport)) continue
 
             const ageMs = now - entry.bornAt
             const traceP = Math.min(1, ageMs / 700)
@@ -670,9 +712,9 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
             const gh = Math.max(8, rect.height - 6)
 
             ctx.save()
-            if (timelineBounds) {
+            if (trackViewport) {
               ctx.beginPath()
-              ctx.rect(timelineBounds.left, timelineBounds.top + 26, timelineBounds.width, timelineBounds.height - 26)
+              ctx.rect(trackViewport.left, trackViewport.top, trackViewport.width, trackViewport.height)
               ctx.clip()
             }
 
@@ -762,7 +804,10 @@ export const MagicThinkingOverlay: React.FC<MagicThinkingOverlayProps> = React.m
     }
 
     raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      cancelAnimationFrame(raf)
+    }
   }, [visible, shouldRender, timelineRef, landedClipIdsRef])
 
   if (!visible || !shouldRender) return null
