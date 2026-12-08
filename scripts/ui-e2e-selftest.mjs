@@ -1210,7 +1210,43 @@ async function runUiSuite(cdp) {
   )
 
   // =========================================================================
-  // 12. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
+  // 12. Timeline Auto-Follow Video Load & Seek Viewport Follow
+  // =========================================================================
+  for (let zi = 0; zi < 6; zi++) {
+    await clickSelector('.timeline-zoom-group button[title="Zoom In"]')
+  }
+  await sleep(180)
+  const initialThumbLeft = await evalJson(`parseFloat(document.querySelector('.tl-zoom-scrollbar-thumb')?.style.left || '0')`)
+
+  // Jump playhead via timecode input to near-end video (00:00:06:15) and assert timeline scrolls to reveal it
+  await clickSelector('.timecode-clickable')
+  await waitFor(() => getRect('input.timecode-input'), 'timecode input visible for seek follow', 4000)
+  await cdp.send('Input.insertText', { text: '00:00:06:15' })
+  await pressKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  const thumbRight = await waitFor(async () => {
+    const left = await evalJson(`parseFloat(document.querySelector('.tl-zoom-scrollbar-thumb')?.style.left || '0')`)
+    return Number.isFinite(left) && left > Math.max(15, initialThumbLeft + 12) ? left : null
+  }, 'timeline auto-scrolled horizontally to distant video', 5000)
+
+  // Jump back to 00:00:00:00 and assert timeline auto-scrolls back to start
+  await clickSelector('.timecode-clickable')
+  await waitFor(() => getRect('input.timecode-input'), 'timecode input visible for return seek', 4000)
+  await cdp.send('Input.insertText', { text: '00:00:00:00' })
+  await pressKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  const thumbBackRes = await waitFor(async () => {
+    const left = await evalJson(`parseFloat(document.querySelector('.tl-zoom-scrollbar-thumb')?.style.left || '0')`)
+    return Number.isFinite(left) && left < 5 ? { left } : null
+  }, 'timeline auto-scrolled back to start clip', 5000)
+  const thumbBack = thumbBackRes.left
+
+  assertCheck(
+    'UI.13_timeline_auto_follow_video_load_and_seek',
+    thumbRight > initialThumbLeft + 12 && thumbBack < 5,
+    `thumbLeft=${initialThumbLeft.toFixed(1)}%->${thumbRight.toFixed(1)}%->${thumbBack.toFixed(1)}%`
+  )
+
+  // =========================================================================
+  // 13. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
   // =========================================================================
   const zeroErrors = uncaughtExceptions.length === 0 && consoleErrors.length === 0
   if (!zeroErrors) {

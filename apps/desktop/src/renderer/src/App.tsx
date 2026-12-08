@@ -74,6 +74,11 @@ import {
 } from './utils/shortcuts'
 import { mapProviderToMagicEngine, resolveShortcutActionId } from '../../shared/mcpBridgeHelpers'
 import {
+  computeFollowScrollX,
+  computeFollowTrackScrollTop,
+  pickActiveVisualTrackIdAtTime
+} from './utils/timelineLayout'
+import {
   CAPTION_STYLE_PRESETS,
   FX_PRESET_MAP,
   NAMED_LAYOUT_PRESETS,
@@ -239,6 +244,14 @@ export function App(): React.ReactElement {
   const [timelineRowHeight, setTimelineRowHeight] = useState(56)
   const [timelineScrollX, setTimelineScrollX] = useState(0)
   const [timelineViewportW, setTimelineViewportW] = useState(800)
+  const timelinePpsRef = useRef(timelinePps)
+  timelinePpsRef.current = timelinePps
+  const timelineRowHeightRef = useRef(timelineRowHeight)
+  timelineRowHeightRef.current = timelineRowHeight
+  const timelineScrollXRef = useRef(timelineScrollX)
+  timelineScrollXRef.current = timelineScrollX
+  const timelineViewportWRef = useRef(timelineViewportW)
+  timelineViewportWRef.current = timelineViewportW
   const [revealTarget, setRevealTarget] = useState<{ assetId: string; seq: number } | null>(null)
   const [fitSignal, setFitSignal] = useState(0)
   const [scopeMode, setScopeMode] = useState<ScopeMode>('histogram')
@@ -340,6 +353,50 @@ export function App(): React.ReactElement {
   const timelineRef = useRef<TimelineCanvasHandle | null>(null)
   const timelineBodyRef = useRef<HTMLDivElement | null>(null)
   const timelineAutoScrolledRef = useRef<boolean>(false)
+  const prevClipIdsRef = useRef<Set<string>>(new Set())
+
+  const revealTimelineTarget = useCallback(
+    (opts: {
+      timeSec?: number
+      trackID?: string | null
+      mode?: 'center' | 'page'
+      forceVertical?: boolean
+      projectOverride?: Project
+    }) => {
+      const proj = opts.projectOverride ?? projectRef.current
+      const targetTime =
+        typeof opts.timeSec === 'number' && Number.isFinite(opts.timeSec)
+          ? Math.max(0, opts.timeSec)
+          : playheadRef.current
+      const nextX = computeFollowScrollX(
+        targetTime,
+        timelinePpsRef.current,
+        timelineScrollXRef.current,
+        timelineViewportWRef.current,
+        opts.mode ?? 'center'
+      )
+      if (nextX !== null && Math.abs(nextX - timelineScrollXRef.current) >= 1) {
+        timelineScrollXRef.current = nextX
+        setTimelineScrollX(nextX)
+      }
+      const el = timelineBodyRef.current
+      if (el && (opts.forceVertical || !timelineAutoScrolledRef.current)) {
+        const resolvedTrackId = opts.trackID ?? pickActiveVisualTrackIdAtTime(proj, targetTime)
+        const nextTop = computeFollowTrackScrollTop(
+          resolvedTrackId,
+          proj,
+          timelineRowHeightRef.current,
+          el.scrollTop,
+          el.clientHeight
+        )
+        if (nextTop !== null) {
+          const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+          el.scrollTop = Math.min(maxScroll, nextTop)
+        }
+      }
+    },
+    []
+  )
   const tcDomRef = useRef<HTMLSpanElement>(null)
   const meterCanvasRef = useRef<HTMLCanvasElement>(null)
   const meterDbRef = useRef<HTMLSpanElement>(null)
@@ -432,10 +489,24 @@ export function App(): React.ReactElement {
     setSelectedClipId(primary)
   }, [])
 
-  const selectSingleClip = useCallback((id: string | null) => {
-    setSelectedClipId(id)
-    setSelectedClipIds(id ? new Set([id]) : new Set())
-  }, [])
+  const selectSingleClip = useCallback(
+    (id: string | null) => {
+      setSelectedClipId(id)
+      setSelectedClipIds(id ? new Set([id]) : new Set())
+      if (id) {
+        const clip = projectRef.current.clips.find((c) => c.id === id)
+        if (clip) {
+          revealTimelineTarget({
+            timeSec: clip.start,
+            trackID: clip.trackID,
+            mode: 'center',
+            forceVertical: true
+          })
+        }
+      }
+    },
+    [revealTimelineTarget]
+  )
 
   // Keep preview canvas aspect locked to sequence aspect
   useEffect(() => {
@@ -901,6 +972,7 @@ export function App(): React.ReactElement {
         playheadRef.current = time
         timelineRef.current?.invalidateDynamic()
         updateReadoutRef.current(time, 0, 0)
+        revealTimelineTarget({ timeSec: time, mode: 'center', forceVertical: true })
         void window.directCut.audioControl('seek', time)
         void paintPreviewAt(time)
       } else if (action === 'play') {
@@ -1553,6 +1625,11 @@ export function App(): React.ReactElement {
       playheadRef.current = clamped
       timelineRef.current?.invalidateDynamic()
       updateReadout(clamped, 0, 0)
+      revealTimelineTarget({
+        timeSec: clamped,
+        mode: scrubAudio ? 'page' : 'center',
+        forceVertical: !scrubAudio
+      })
       void window.directCut?.audioControl('seek', clamped)
       if (scrubAudio && audioScrubOnRef.current && !isPlaying) {
         void window.directCut?.audioControl('scrub', clamped).then((snap) => {
@@ -1563,7 +1640,7 @@ export function App(): React.ReactElement {
       }
       void paintPreviewAt(clamped)
     },
-    [isPlaying, paintPreviewAt, updateReadout]
+    [isPlaying, paintPreviewAt, revealTimelineTarget, updateReadout]
   )
 
   const mutateProject = useCallback(
@@ -1763,6 +1840,7 @@ export function App(): React.ReactElement {
         // Strictly report silence (0 / -96 dB) when audio engine is unavailable or shuttling off-1x
         updateReadout(playheadRef.current, 0, 0, { dbL: -96, dbR: -96, peakHoldDbL: -96, peakHoldDbR: -96, clipped: false })
       }
+      revealTimelineTarget({ timeSec: playheadRef.current, mode: 'page' })
       void paintPreviewAt(playheadRef.current)
       if (alive) raf = requestAnimationFrame(() => void loop())
     }
@@ -1771,7 +1849,7 @@ export function App(): React.ReactElement {
       alive = false
       cancelAnimationFrame(raf)
     }
-  }, [isPlaying, engineStatus?.audioAvailable, totalDur, updateReadout, paintPreviewAt])
+  }, [isPlaying, engineStatus?.audioAvailable, totalDur, updateReadout, paintPreviewAt, revealTimelineTarget])
 
   const jumpToAdjacentEdit = useCallback(
     (dir: 'prev' | 'next') => {
@@ -2661,16 +2739,79 @@ export function App(): React.ReactElement {
   useEffect(() => {
     const el = timelineBodyRef.current
     if (!el || timelineAutoScrolledRef.current) return
-    if (project.videoTracks.length < 4) return
+    if (project.videoTracks.length < 4 && project.audioTracks.length < 3) return
     const raf = requestAnimationFrame(() => {
       if (!timelineBodyRef.current || timelineAutoScrolledRef.current) return
-      const maxScroll = el.scrollHeight - el.clientHeight
-      if (maxScroll <= 8) return
-      const targetTop = Math.max(0, (project.videoTracks.length - 3) * timelineRowHeight)
-      el.scrollTop = Math.min(maxScroll, targetTop)
+      const targetTrackId = pickActiveVisualTrackIdAtTime(project, playheadRef.current)
+      const nextTop = computeFollowTrackScrollTop(
+        targetTrackId,
+        project,
+        timelineRowHeight,
+        el.scrollTop,
+        el.clientHeight
+      )
+      if (nextTop !== null) {
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+        el.scrollTop = Math.min(maxScroll, nextTop)
+      }
     })
     return () => cancelAnimationFrame(raf)
-  }, [activeTabId, project.videoTracks.length, timelineRowHeight])
+  }, [activeTabId, project, timelineRowHeight])
+
+  // 当时间轴新增/加载视频片段时（媒体库导入添加、拖放、打开工程/案例、MCP 编排落盘），自动将时间轴定位到视频处
+  useEffect(() => {
+    if (isLiveDraggingRef.current || activeShowPlan !== null) return
+    const prevIds = prevClipIdsRef.current
+    const addedClips = project.clips.filter((c) => !prevIds.has(c.id))
+    prevClipIdsRef.current = new Set(project.clips.map((c) => c.id))
+    if (addedClips.length === 0) return
+
+    const isWholeProjectLoad = addedClips.length === project.clips.length && addedClips.length > 1
+    let focusTime = playheadRef.current
+    let focusTrackId: string | null = null
+
+    if (isWholeProjectLoad) {
+      const trackAtPlayhead = pickActiveVisualTrackIdAtTime(project, playheadRef.current)
+      const visualAtPlayhead = project.clips.find(
+        (c) =>
+          (c.kind === 'video' || c.kind === 'image') &&
+          c.start <= playheadRef.current + 1e-4 &&
+          c.start + c.duration >= playheadRef.current - 1e-4
+      )
+      const firstVisual = [...project.clips]
+        .filter((c) => c.kind === 'video' || c.kind === 'image')
+        .sort((a, b) => a.start - b.start)[0]
+      if (visualAtPlayhead) {
+        focusTime = playheadRef.current
+        focusTrackId = visualAtPlayhead.trackID
+      } else if (firstVisual) {
+        focusTime = firstVisual.start
+        focusTrackId = firstVisual.trackID
+      } else {
+        focusTrackId = trackAtPlayhead
+      }
+    } else {
+      const sortedVisual = [...addedClips]
+        .filter((c) => c.kind === 'video' || c.kind === 'image')
+        .sort((a, b) => a.start - b.start)
+      const target = sortedVisual[0] ?? [...addedClips].sort((a, b) => a.start - b.start)[0]
+      if (target) {
+        focusTime = target.start
+        focusTrackId = target.trackID
+      }
+    }
+
+    const raf = requestAnimationFrame(() => {
+      revealTimelineTarget({
+        timeSec: focusTime,
+        trackID: focusTrackId,
+        mode: 'center',
+        forceVertical: true,
+        projectOverride: project
+      })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [activeShowPlan, activeTabId, project, revealTimelineTarget])
 
   // Load word-level transcript JSONs for C1 dynamic caption flow when caption track is active or refreshed
   const assetPathsKey = useMemo(
@@ -3863,6 +4004,7 @@ export function App(): React.ReactElement {
         abortSeq={abortSeq}
         onShowComplete={handleShowComplete}
         onPreviewFlash={(t) => {
+          revealTimelineTarget({ timeSec: t, mode: 'center' })
           void paintPreviewAt(t)
         }}
       />

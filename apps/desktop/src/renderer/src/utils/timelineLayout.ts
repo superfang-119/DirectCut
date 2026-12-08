@@ -102,3 +102,87 @@ export function totalTimelineContentHeight(
   const safeRowH = Math.max(MIN_ROW_H, rowHeight)
   return tracksTopOffset(showCaptionRow) + Math.max(1, trackCount) * safeRowH + 24
 }
+
+/**
+ * 计算时间轴水平自动滚动目标：
+ * - `'center'`（视频加载/跳转/选片）：目标在舒适可视区内返回 `null`，否则将其平滑移至约 32% 视口处。
+ * - `'page'`（播放推进翻页）：仅当播放头临近右边界或越出左边界时向后翻页。
+ */
+export function computeFollowScrollX(
+  targetTimeSec: number,
+  pps: number,
+  currentScrollX: number,
+  viewportWidth: number,
+  mode: 'center' | 'page' = 'center'
+): number | null {
+  if (viewportWidth <= 40 || pps <= 0 || !Number.isFinite(targetTimeSec)) return null
+  const targetPx = Math.max(0, targetTimeSec) * pps
+  if (mode === 'page') {
+    const rightGuard = Math.min(64, viewportWidth * 0.1)
+    if (targetPx >= currentScrollX && targetPx <= currentScrollX + viewportWidth - rightGuard) {
+      return null
+    }
+    return Math.max(0, Math.round(targetPx - viewportWidth * 0.15))
+  }
+  const margin = Math.min(80, viewportWidth * 0.14)
+  if (targetPx >= currentScrollX + margin && targetPx <= currentScrollX + viewportWidth - margin) {
+    return null
+  }
+  return Math.max(0, Math.round(targetPx - viewportWidth * 0.32))
+}
+
+/**
+ * 选出指定时间点上最应居中关注的轨道 ID（优先主视频轨 V1..Vn 的 video/image 片段）。
+ */
+export function pickActiveVisualTrackIdAtTime(
+  project: Pick<Project, 'clips' | 'videoTracks' | 'audioTracks'>,
+  timeSec: number
+): string | null {
+  const videoOrder = new Map<string, number>()
+  project.videoTracks.forEach((t, i) => videoOrder.set(t.id, i))
+
+  const coveringVisual = project.clips
+    .filter(
+      (c) =>
+        (c.kind === 'video' || c.kind === 'image') &&
+        c.start <= timeSec + 1e-4 &&
+        c.start + c.duration >= timeSec - 1e-4
+    )
+    .sort((a, b) => (videoOrder.get(a.trackID) ?? 999) - (videoOrder.get(b.trackID) ?? 999))
+  if (coveringVisual.length > 0) return coveringVisual[0].trackID
+
+  const coveringAny = project.clips.find(
+    (c) => c.start <= timeSec + 1e-4 && c.start + c.duration >= timeSec - 1e-4
+  )
+  if (coveringAny) return coveringAny.trackID
+
+  const firstVisual = project.clips.find((c) => c.kind === 'video' || c.kind === 'image')
+  if (firstVisual) return firstVisual.trackID
+
+  return project.videoTracks[0]?.id ?? project.audioTracks[0]?.id ?? null
+}
+
+/**
+ * 计算时间轴垂直自动滚动目标：目标轨道已完整在可视区内时返回 `null`，否则将其居中显示。
+ */
+export function computeFollowTrackScrollTop(
+  trackID: string | null | undefined,
+  project: Pick<Project, 'videoTracks' | 'audioTracks' | 'captions'>,
+  rowHeight: number,
+  currentScrollTop: number,
+  viewportHeight: number
+): number | null {
+  if (!trackID || viewportHeight <= RULER_H + 20) return null
+  const ordered = orderedTracksForProject(project)
+  const rowIndex = ordered.findIndex((t) => t.id === trackID)
+  if (rowIndex < 0) return null
+
+  const showCaptionRow = Boolean(project.captions && !project.captions.hidden)
+  const { top, bottom } = trackRowYBounds(rowIndex, showCaptionRow, rowHeight)
+  const safeRowH = Math.max(MIN_ROW_H, rowHeight)
+  if (top >= currentScrollTop + RULER_H && bottom <= currentScrollTop + viewportHeight) {
+    return null
+  }
+  const offsetAbove = Math.max(0, (viewportHeight - RULER_H - safeRowH) * 0.35)
+  return Math.max(0, Math.round(top - RULER_H - offsetAbove))
+}

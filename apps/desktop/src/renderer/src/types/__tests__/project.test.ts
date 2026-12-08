@@ -55,11 +55,14 @@ import {
   CAPTION_ROW_H,
   DEFAULT_ROW_H,
   RULER_H,
+  computeFollowScrollX,
+  computeFollowTrackScrollTop,
   computeTrackLayoutRows,
   hitTestTrackAtY,
   isYInCaptionRow,
   isYInRuler,
   orderedTracksForProject,
+  pickActiveVisualTrackIdAtTime,
   pixelXToTime,
   timeToPixelX,
   totalTimelineContentHeight,
@@ -872,6 +875,79 @@ describe('v1.6.0 TimelineLayout geometry & hit-testing', () => {
     assert.equal(hit1?.track.id, ordered[1].id)
     assert.equal(hitTestTrackAtY(9999, ordered, true, DEFAULT_ROW_H), null)
     assert.ok(totalTimelineContentHeight(ordered.length, true, DEFAULT_ROW_H) > rows[rows.length - 1].bottom)
+  })
+})
+
+describe('Timeline auto-follow video viewport helpers', () => {
+  it('computes horizontal scroll follow without jitter inside safe comfort band', () => {
+    // 5.0s * 100 pps = 500px inside [80, 920] when scrollX=0, vw=1000 -> stays put (null)
+    assert.equal(computeFollowScrollX(5.0, 100, 0, 1000, 'center'), null)
+
+    // 18.0s * 100 pps = 1800px outside viewport -> jumps so target lands around 32% of viewport (1480px)
+    const jumpRight = computeFollowScrollX(18.0, 100, 0, 1000, 'center')
+    assert.equal(jumpRight, 1480)
+
+    // 0.2s * 100 pps = 20px when already scrolled to 500px -> scrolls back cleanly clamped to >= 0
+    const jumpLeft = computeFollowScrollX(0.2, 100, 500, 1000, 'center')
+    assert.equal(jumpLeft, 0)
+
+    // Playback page mode stays put before right guard and flips page cleanly past guard
+    assert.equal(computeFollowScrollX(8.5, 100, 0, 1000, 'page'), null)
+    assert.equal(computeFollowScrollX(9.6, 100, 0, 1000, 'page'), 810)
+  })
+
+  it('picks primary visual track covering target time and computes minimal vertical track scroll', () => {
+    const p = makeDefaultProject()
+    const v3Id = 'v3-extra'
+    const v4Id = 'v4-top'
+    p.videoTracks.push({ id: v3Id, kind: 'video' }, { id: v4Id, kind: 'video' })
+    const v1Id = p.videoTracks[0].id
+    const v2Id = p.videoTracks[1].id
+
+    p.clips.push(
+      {
+        id: 'c-v2',
+        trackID: v2Id,
+        kind: 'video',
+        assetID: 'a2',
+        start: 10,
+        duration: 4,
+        sourceStart: 0,
+        speed: 1,
+        fadeIn: 0,
+        fadeOut: 0,
+        gainDB: 0,
+        color: { r: 0, g: 0, b: 0, a: 1 },
+        text: { string: '', font: 'Arial', size: 40, y: 0.8, color: { r: 1, g: 1, b: 1, a: 1 } }
+      },
+      {
+        id: 'c-v1',
+        trackID: v1Id,
+        kind: 'video',
+        assetID: 'a1',
+        start: 10,
+        duration: 4,
+        sourceStart: 0,
+        speed: 1,
+        fadeIn: 0,
+        fadeOut: 0,
+        gainDB: 0,
+        color: { r: 0, g: 0, b: 0, a: 1 },
+        text: { string: '', font: 'Arial', size: 40, y: 0.8, color: { r: 1, g: 1, b: 1, a: 1 } }
+      }
+    )
+
+    // Both V1 and V2 overlap at t=11s -> picks primary V1 track
+    assert.equal(pickActiveVisualTrackIdAtTime(p, 11), v1Id)
+    // Out-of-clip query falls back to first visual clip track (V2 first added in array or V1)
+    assert.ok(pickActiveVisualTrackIdAtTime(p, 99) !== null)
+
+    // V1 is at rowIndex 3 (ordered V4, V3, V2, V1); when viewportHeight=150 & scrollTop=0, V1 is off bottom
+    const scrollDown = computeFollowTrackScrollTop(v1Id, p, DEFAULT_ROW_H, 0, 150)
+    assert.ok(scrollDown !== null && scrollDown > 0)
+
+    // Once scrolled directly onto V1, returns null (no redundant jump)
+    assert.equal(computeFollowTrackScrollTop(v1Id, p, DEFAULT_ROW_H, scrollDown, 150), null)
   })
 })
 
