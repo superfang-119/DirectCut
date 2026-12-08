@@ -24,7 +24,9 @@ import {
 } from './mcpServer'
 import { createDesktopMcpBridge, type DesktopMcpRendererResponse } from './mcpDesktopBridge'
 import { BRAND_NAME, getBrandEnv, isBrandEnvTrue, isSupportedProjectFilePath } from '../shared/brand'
-import type { PreviewBackendLabel } from '../shared/mcpBridgeHelpers'
+import { classifyProjectLoadError, type PreviewBackendLabel } from '../shared/mcpBridgeHelpers'
+import { extractMcpToolPayload } from '../shared/magicLoopHelpers'
+import { computeProjectVersionKey, getDesktopVersionStore } from './versionStore'
 import {
   abortMagic,
   commitMagicDraft,
@@ -390,18 +392,18 @@ function sendMenuAction(action: string, payload?: unknown): void {
 function showAboutDialog(): void {
   const prefs = loadAppPrefs()
   const isZh = (prefs.language || '').toLowerCase().startsWith('zh')
-  const ver = getEngineStatus().version || '1.8.0'
+  const ver = getEngineStatus().version || '1.9.0'
   const opts = {
     type: 'info' as const,
     title: isZh ? `关于 ${BRAND_NAME}` : `About ${BRAND_NAME}`,
     message: `${BRAND_NAME} v${ver}`,
     detail: isZh
       ? '开源跨平台专业视频剪辑工作台（MIT 许可证，100% 双向兼容 .room 与 .dcut 工程）\n' +
-        '原生引擎：C++20 + wgpu-native WGSL 16-bit 线性 HDR 管线 + WASAPI/CoreAudio + 72 MCP 工具。\n\n' +
+        '原生引擎：C++20 + wgpu-native WGSL 16-bit 线性 HDR 管线 + WASAPI/CoreAudio + 77 MCP 工具。\n\n' +
         '开源致谢（LGPL 2.1+ 合规声明）：\n' +
         '本软件动态链接 FFmpeg 9.1（LGPL 2.1+，未启用 GPL/nonfree 组件）与 wgpu-native（MIT/Apache-2.0）。'
       : 'Open-source cross-platform video editor (MIT License, 100% compatible with .room & .dcut projects)\n' +
-        'Native engine: C++20 + wgpu-native WGSL 16-bit linear HDR + WASAPI/CoreAudio + 72 MCP tools.\n\n' +
+        'Native engine: C++20 + wgpu-native WGSL 16-bit linear HDR + WASAPI/CoreAudio + 77 MCP tools.\n\n' +
         'Third-Party Acknowledgements (LGPL 2.1+ Notice):\n' +
         'Dynamically linked against FFmpeg 9.1 (LGPL 2.1+, no GPL/nonfree components) and wgpu-native (MIT/Apache-2.0).',
     buttons: [isZh ? '确定' : 'OK'],
@@ -1244,20 +1246,41 @@ app.whenReady().then(() => {
     })
     if (res.canceled || res.filePaths.length === 0) return null
     const filePath = res.filePaths[0]
-    recordRecentProject(filePath)
-    return { filePath, content: readFileSync(filePath, 'utf-8') }
+    try {
+      const content = await fsp.readFile(filePath, 'utf-8')
+      recordRecentProject(filePath)
+      return { ok: true as const, filePath, content }
+    } catch (err) {
+      const reason = classifyProjectLoadError(err)
+      return {
+        ok: false as const,
+        filePath,
+        reason,
+        error: err instanceof Error ? err.message : String(err)
+      }
+    }
   })
 
   ipcMain.handle('project:read-file', async (_ev, filePath: string) => {
-    if (!isRoomFilePath(filePath)) return null
+    if (!isRoomFilePath(filePath)) {
+      return { ok: false as const, filePath, reason: 'unsupported' as const, error: 'Unsupported project file extension' }
+    }
+    const abs = resolve(filePath)
     try {
-      const abs = resolve(filePath)
-      if (!existsSync(abs)) return null
+      if (!existsSync(abs)) {
+        return { ok: false as const, filePath: abs, reason: 'missing' as const, error: 'Project file not found' }
+      }
       const content = await fsp.readFile(abs, 'utf-8')
       recordRecentProject(abs)
-      return { filePath: abs, content }
-    } catch {
-      return null
+      return { ok: true as const, filePath: abs, content }
+    } catch (err) {
+      const reason = classifyProjectLoadError(err)
+      return {
+        ok: false as const,
+        filePath: abs,
+        reason,
+        error: err instanceof Error ? err.message : String(err)
+      }
     }
   })
 
@@ -2267,7 +2290,7 @@ app.whenReady().then(() => {
   ipcMain.handle('models:import-local', async (_ev, id: string, explicitPath?: string) => {
     let sourcePath = explicitPath
     if (!sourcePath) {
-      const isOnnx = id.startsWith('onnx-')
+      const isOnnx = id.startsWith('onnx-') || id === 'silero-vad' || id.includes('vad')
       const picked = await dialog.showOpenDialog({
         title: isOnnx ? 'Import Local ONNX Model (.onnx)' : 'Import Local Whisper GGML Model (.bin / .gguf)',
         filters: isOnnx
@@ -2321,6 +2344,174 @@ app.whenReady().then(() => {
   ipcMain.handle('cases:list', () => listCaseLibrary())
   ipcMain.handle('cases:load', (_ev, caseId: string, mode: 'direct' | 'animated' = 'direct') =>
     loadCaseTemplate(caseId, mode)
+  )
+
+  // v1.9.0: Direct desktop-UI bridge to Wave 1 native MCP tools (#73-#77 + QA/Scopes)
+  const ALLOWED_DESKTOP_MCP_TOOLS = new Set([
+    'script_edit',
+    'transcript_edit',
+    'verify_export_qa',
+    'view_contact_sheet',
+    'manage_versions',
+    'get_scopes',
+    'transcribe_media'
+  ])
+
+  ipcMain.handle('mcp:call-tool', async (_ev, toolName: string, toolArgs: Record<string, unknown> = {}) => {
+    if (!ALLOWED_DESKTOP_MCP_TOOLS.has(toolName)) {
+      return { ok: false, error: `Tool not permitted via desktop IPC: ${toolName}` }
+    }
+    const addon = getNativeAddon()
+    if (!addon?.mcpDispatch) {
+      return { ok: false, error: 'Native MCP engine not loaded' }
+    }
+    try {
+      const reqBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: Date.now(),
+        method: 'tools/call',
+        params: { name: toolName, arguments: toolArgs || {} }
+      })
+      const res = addon.mcpDispatch(reqBody, 'DirectCutUI', '')
+      const payload = extractMcpToolPayload(res.responseJson)
+      let data: Record<string, unknown> | null = null
+      try {
+        const parsed = JSON.parse(payload.text) as unknown
+        if (parsed && typeof parsed === 'object') data = parsed as Record<string, unknown>
+      } catch {
+        data = { text: payload.text }
+      }
+      // Single-owner Undo discipline: Renderer initiated this IPC and applies `updatedRoomJson` once via `mutateProject`.
+      // Never double-push via `magicCallbacks.onProjectMutated` (which would push a duplicate Undo step).
+      return {
+        ok: payload.ok,
+        text: payload.text,
+        data,
+        images: payload.images,
+        mutated: Boolean(res.liveProjectMutated),
+        updatedRoomJson: res.liveProjectMutated ? res.updatedRoomJson : undefined
+      }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  // v1.9.0: Shared project version snapshots (<ai_cache_root>/Versions/<projectKey>/)
+  // Delegates to native C++ #77 manage_versions when registered, with byte-identical FileVersionStore fallback.
+  ipcMain.handle(
+    'versions:action',
+    async (
+      _ev,
+      req: {
+        action: 'list' | 'save' | 'restore' | 'delete'
+        projectKey?: string
+        projectPath?: string
+        projectTitle?: string
+        roomJson?: string
+        versionId?: string
+        name?: string
+        kind?: 'manual' | 'auto'
+      }
+    ) => {
+      const store = getDesktopVersionStore()
+      const projectKey = computeProjectVersionKey(req.projectKey || req.projectPath, req.projectTitle || 'Untitled')
+      const addon = getNativeAddon()
+
+      let nativeSupportsVersions = false
+      if (addon?.mcpDispatch && addon?.mcpToolList) {
+        try {
+          const toolList = JSON.parse(addon.mcpToolList()) as Array<{ name?: string }>
+          nativeSupportsVersions = Array.isArray(toolList) && toolList.some((t) => t?.name === 'manage_versions')
+        } catch {
+          nativeSupportsVersions = false
+        }
+      }
+
+      if (addon?.mcpDispatch && nativeSupportsVersions) {
+        try {
+          // Flush latest renderer project snapshot into C++ before save/restore so the 200ms sync debounce never saves stale state.
+          if ((req.action === 'save' || req.action === 'restore') && req.roomJson && addon.setProjectJson) {
+            addon.setProjectJson(req.roomJson, req.projectTitle || 'Untitled.room', req.projectPath || '')
+          }
+          const mcpArgs: Record<string, unknown> = { action: req.action, project_key: projectKey }
+          if (req.versionId) mcpArgs.version_id = req.versionId
+          if (req.name) mcpArgs.name = req.name
+          if (req.kind) mcpArgs.kind = req.kind
+          const res = addon.mcpDispatch(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: Date.now(),
+              method: 'tools/call',
+              params: { name: 'manage_versions', arguments: mcpArgs }
+            }),
+            'DirectCutUI',
+            ''
+          )
+          const rawRpc = JSON.parse(res.responseJson) as { error?: { code?: number; message?: string } }
+          if (rawRpc.error && rawRpc.error.code !== -32601) {
+            return { ok: false, project_key: projectKey, error: rawRpc.error.message || 'manage_versions failed' }
+          }
+          if (!rawRpc.error) {
+            const payload = extractMcpToolPayload(res.responseJson)
+            let parsed: Record<string, unknown>
+            try {
+              parsed = JSON.parse(payload.text) as Record<string, unknown>
+            } catch {
+              return { ok: false, project_key: projectKey, error: payload.text || 'Invalid manage_versions response' }
+            }
+            const rawList = Array.isArray(parsed.versions)
+              ? parsed.versions
+              : Array.isArray(parsed.entries)
+                ? parsed.entries
+                : undefined
+            // Single-owner Undo discipline: return `updatedRoomJson` to caller without double-pushing `onProjectMutated`.
+            return {
+              ok: payload.ok && parsed.ok !== false,
+              project_key: String(parsed.project_key || parsed.projectKey || projectKey),
+              ...parsed,
+              ...(rawList ? { versions: rawList } : {}),
+              ...(res.liveProjectMutated && res.updatedRoomJson ? { updatedRoomJson: res.updatedRoomJson } : {})
+            }
+          }
+        } catch (err) {
+          return { ok: false, project_key: projectKey, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+
+      try {
+        if (req.action === 'list') {
+          return store.list(projectKey)
+        }
+        if (req.action === 'save') {
+          if (!req.roomJson) return { ok: false, error: 'Missing roomJson for version save' }
+          return store.save({
+            projectKey,
+            roomJson: req.roomJson,
+            name: req.name,
+            kind: req.kind
+          })
+        }
+        if (req.action === 'restore') {
+          if (!req.versionId) return { ok: false, error: 'Missing versionId' }
+          const restored = store.restore({
+            projectKey,
+            versionId: req.versionId,
+            currentRoomJson: req.roomJson
+          })
+          return {
+            ...restored,
+            updatedRoomJson: restored.room_json
+          }
+        }
+        if (req.action === 'delete') {
+          if (!req.versionId) return { ok: false, error: 'Missing versionId' }
+          return store.delete(projectKey, req.versionId)
+        }
+        return { ok: false, error: `Unsupported versions action: ${String(req.action)}` }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
   )
 
   if (!process.env['ELECTRON_RENDERER_URL']) {

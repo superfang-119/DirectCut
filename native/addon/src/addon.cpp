@@ -245,28 +245,32 @@ bool is_readonly_mcp_tool(const std::string& name, const nlohmann::json& args) {
         "get_transcript", "look_at_media", "get_frame", "export_status",
         "search_media", "get_histogram", "measure_loudness",
         "get_workspace_state", "get_scopes",
-        "get_telemetry", "manage_shortcuts", "app_updater"
+        "get_telemetry", "manage_shortcuts", "app_updater",
+        "verify_export_qa", "view_contact_sheet"
     };
     if (kPureReadOnly.count(name) > 0) return true;
-    if (name == "case_library" && args.value("action", "") == "list") return true;
+    std::string act = args.value("action", "");
+    for (char& ch : act) {
+        if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (name == "case_library" && act == "list") return true;
     if (name == "model_manager") {
-        const std::string act = args.value("action", "");
         if (act == "list" || act == "status" || act == "set_mirror" || act == "set_onnx_runtime") return true;
     }
-    if (name == "organize_media" && args.value("action", "") == "list_watched") return true;
+    if (name == "organize_media" && act == "list_watched") return true;
     if (name == "magic_director") {
-        const std::string act = args.value("action", "");
         if (act == "get_config" || act == "set_config" || act == "plan") return true;
         if (act == "compile_slots" && !args.value("execute", false)) return true;
     }
     if (name == "manage_tabs") {
-        const std::string act = args.value("action", "");
         if (act == "list" || act == "list_recovery" || act == "clear_recovery") return true;
     }
     if (name == "draft_session") {
-        const std::string act = args.value("action", "");
         if (act == "list" || act == "diff") return true;
     }
+    if (name == "script_edit" && (act == "read" || act == "plan")) return true;
+    if (name == "transcript_edit" && (act == "get_words" || args.value("dry_run", false))) return true;
+    if (name == "manage_versions" && act == "list") return true;
     if (name == "project_health_check" && !args.value("auto_fix", false)) return true;
     if (name == "remove_silences" && args.value("dry_run", false)) return true;
     return false;
@@ -329,6 +333,9 @@ Napi::Object probe_result_to_js(Napi::Env env, const directcut::MediaProbeResult
     obj.Set("sourceColor", directcut::source_color_to_string(res.asset.source_color));
     obj.Set("videoCodec", res.video_codec);
     obj.Set("audioCodec", res.audio_codec);
+    obj.Set("isVfr", res.is_vfr);
+    obj.Set("vfrRatio", res.vfr_ratio);
+    if (!res.vfr_note.empty()) obj.Set("vfrNote", res.vfr_note);
     if (!res.creation_time.empty()) obj.Set("creationTime", res.creation_time);
     return obj;
 }
@@ -525,7 +532,7 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("name", "directcut_core");
-    obj.Set("version", "1.8.0");
+    obj.Set("version", "1.9.0");
     obj.Set("cppStandard", "C++20");
     obj.Set("gpuEngine", "wgpu-native + WGSL");
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
@@ -2272,6 +2279,25 @@ Napi::Value ComputeVideoScopesNative(const Napi::CallbackInfo& info) {
     stats.Set("clipped_b_pct", sc.clipped_b_pct);
     stats.Set("color_cast", sc.color_cast);
 
+    auto zone_obj = [&](const directcut::LumaZoneCast& z) {
+        Napi::Object o = Napi::Object::New(env);
+        o.Set("warm_cool", z.warm_cool);
+        o.Set("green_magenta", z.green_magenta);
+        o.Set("pixel_pct", z.pixel_pct);
+        return o;
+    };
+    Napi::Object tonal = Napi::Object::New(env);
+    tonal.Set("shadows", zone_obj(sc.shadows_cast));
+    tonal.Set("midtones", zone_obj(sc.midtones_cast));
+    tonal.Set("highlights", zone_obj(sc.highlights_cast));
+    Napi::Array hues = Napi::Array::New(env, sc.hue_distribution_12.size());
+    for (size_t i = 0; i < sc.hue_distribution_12.size(); ++i) {
+        Napi::Object h = Napi::Object::New(env);
+        h.Set("name", sc.hue_distribution_12[i].name);
+        h.Set("pct", sc.hue_distribution_12[i].pct);
+        hues.Set(static_cast<uint32_t>(i), h);
+    }
+
     Napi::Object out = Napi::Object::New(env);
     out.Set("width", out_w);
     out.Set("height", out_h);
@@ -2283,6 +2309,10 @@ Napi::Value ComputeVideoScopesNative(const Napi::CallbackInfo& info) {
     out.Set("paradeG", make_u8(sc.parade_g));
     out.Set("paradeB", make_u8(sc.parade_b));
     out.Set("stats", stats);
+    out.Set("tonalCasts", tonal);
+    out.Set("hueDistribution", hues);
+    out.Set("neutralPixelPct", sc.neutral_pixel_pct);
+    out.Set("summary", sc.summary);
     return out;
 }
 

@@ -20,11 +20,18 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "shell32.lib")
 #endif
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include "directcut/ai_engine.hpp"
@@ -39,6 +46,7 @@
 #include "directcut/media_engine.hpp"
 #include "directcut/project_health.hpp"
 #include "directcut/room_io.hpp"
+#include "directcut/script_edit.hpp"
 #include "directcut/shared_frame_ring.hpp"
 #include "directcut/text_renderer.hpp"
 
@@ -1113,7 +1121,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
-    // 2. Real JSON-RPC initialize + tools/list == 72 full-software tools
+    // 2. Real JSON-RPC initialize + tools/list == 77 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1.0"}}})",
@@ -1122,7 +1130,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
           init_resp.body.find("\"name\":\"DirectCut\"") != std::string::npos &&
           init_resp.body.find("\"title\":\"DirectCut\"") != std::string::npos &&
-          init_resp.body.find("\"version\":\"1.8.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"1.9.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1134,7 +1142,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_72", tool_count == 72, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_77", tool_count == 77, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1310,8 +1318,8 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 72 &&
-          ws_j.value("version", "") == "1.8.0");
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 77 &&
+          ws_j.value("version", "") == "1.9.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -1968,7 +1976,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "1.8.0" && ws_j.value("tool_count", 0) == 72 &&
+              ws_j.value("version", "") == "1.9.0" && ws_j.value("tool_count", 0) == 77 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -4855,7 +4863,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "1.8.0") version_131_ok = true;
+                if (wj.value("version", "") == "1.9.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -5881,7 +5889,7 @@ void test_v150_deep_magic_stability_models_suite(WgpuCompositor& gpu) {
         const bool modal_models_ok = um_ok && um_j["ui_state"].value("modal", "") == "models";
 
         const auto [ls_ok, ls_j] = call_j("model_manager", {{"action", "list"}});
-        const bool list7_ok = ls_ok && ls_j.contains("models") && ls_j["models"].is_array() && ls_j["models"].size() == 7;
+        const bool list7_ok = ls_ok && ls_j.contains("models") && ls_j["models"].is_array() && ls_j["models"].size() == 8;
 
         const auto [rw_ok, rw_j] = call_j("model_manager", {{"action", "register_local"}, {"model_id", "whisper-base"}, {"path", path_to_generic_utf8(fake_whisper)}, {"copy", false}, {"activate", true}});
         const auto [rf_ok, rf_j] = call_j("model_manager", {{"action", "register_local"}, {"model_id", "onnx-yunet-face"}, {"path", path_to_generic_utf8(fake_yunet)}, {"copy", false}, {"activate", true}});
@@ -6250,15 +6258,17 @@ void test_v160_deep_tech_suite(WgpuCompositor& gpu) {
         }
 
         AudioEngine aeng;
-        aeng.mixer().set_project(ap);
         aeng.mixer().register_pcm_asset(a1.id, std::move(p1));
         aeng.mixer().register_pcm_asset(a2.id, std::move(p2));
+        aeng.mixer().set_project(ap);
 
         // seek() automatically wakes background rolling pre-renderer (no manual prebuffer_window call).
         aeng.seek(0.0);
         for (int wait_i = 0; wait_i < 60 && aeng.mixer().prebuffered_frames() == 0; ++wait_i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        // Stop background rolling prebuffer thread once initial auto-prebuffer has populated so realtime fast-path never collides with try_to_lock.
+        aeng.shutdown();
         const size_t pf = aeng.mixer().prebuffered_frames();
         const size_t spares = aeng.mixer().spare_track_slot_count();
 
@@ -6283,7 +6293,6 @@ void test_v160_deep_tech_suite(WgpuCompositor& gpu) {
             max_diff_full = std::max(max_diff_full, std::abs(cross_full[i] - ref_off[i]));
         }
         const uint64_t spare_hits = aeng.mixer().spare_slot_hit_count();
-        aeng.shutdown();
 
         const bool cross_ok = (spare_hits >= 2 && max_diff_fast < 1e-5f && max_diff_full < 1e-5f &&
                                cross_blk.track_count == 2 && cross_snap.tracks.size() == 2);
@@ -6883,8 +6892,8 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
                               names.count("get_telemetry") && names.count("quick_timeline_ops") &&
                               names.count("manage_shortcuts") && names.count("app_updater");
         check("V180_MCP72.tools_list_and_version_180",
-              names.size() == 72 && srv_name == "DirectCut" && srv_title == "DirectCut" &&
-              ver == "1.8.0" && inst.find("72 MCP tools") != std::string::npos && has_new6,
+              names.size() == 77 && srv_name == "DirectCut" && srv_title == "DirectCut" &&
+              ver == "1.9.0" && inst.find("77 MCP tools") != std::string::npos && has_new6,
               "count=" + std::to_string(names.size()) + " name=" + srv_name + " ver=" + ver);
     }
 
@@ -7122,10 +7131,10 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
         auto [u6_ok, u6_j] = call_tool_json("app_updater", {{"action", "about"}});
         check("V180_MCP72.app_updater_all_actions",
               u1_ok && u2_ok && u3_ok && u4_ok && u5_ok && u6_ok &&
-              u1_j.value("current_version", "") == "1.8.0" &&
+              u1_j.value("current_version", "") == "1.9.0" &&
               u2_j.value("auto_check", true) == false &&
-              u6_j.value("version", "") == "1.8.0" &&
-              u6_j.value("mcp_tools", 0) == 72 &&
+              u6_j.value("version", "") == "1.9.0" &&
+              u6_j.value("mcp_tools", 0) == 77 &&
               u6_j.value("license", "") == "MIT");
     }
 
@@ -7344,8 +7353,735 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_v190_wave1_suite(WgpuCompositor& gpu) {
+    std::cerr << "--- DirectCut v1.9.0 Wave 1 (77 MCP Tools, Silero-VAD, Script/Transcript Edit, Export QA, Contact Sheet, Versions, SSRF & 12-Hue Scopes) Suite ---\n";
+    const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_v190_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    DecoderPool decoders(4);
+    McpEngine engine(decoders, gpu);
+
+    auto call_raw = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
+        const nlohmann::json req = {
+            {"jsonrpc", "2.0"}, {"id", 190}, {"method", "tools/call"},
+            {"params", {{"name", name}, {"arguments", args}}}
+        };
+        return engine.dispatch_jsonrpc(req, "V190-Test", draft_tok).response;
+    };
+
+    auto call_json = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> std::pair<bool, nlohmann::json> {
+        const auto resp = call_raw(name, args, draft_tok);
+        if (!resp.contains("result")) return {false, resp};
+        const auto& r = resp["result"];
+        const bool ok = !r.value("isError", true);
+        if (r.contains("content") && r["content"].is_array()) {
+            for (const auto& blk : r["content"]) {
+                if (blk.is_object() && blk.value("type", "") == "text" && blk.contains("text")) {
+                    const std::string txt = blk["text"].get<std::string>();
+                    try { return {ok, nlohmann::json::parse(txt)}; } catch (...) { return {ok, nlohmann::json{{"text", txt}}}; }
+                }
+            }
+        }
+        return {ok, r};
+    };
+
+    // 1. Exact 77 MCP tools + v1.9.0 + new modals (versions/transcript) + 8-model catalog with silero-vad
+    {
+        const auto init = engine.dispatch_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+            {"params", {{"protocolVersion", "2025-06-18"}, {"clientInfo", {{"name", "v190-client"}, {"version", "1.0"}}}}}
+        }, "V190-Test").response;
+        const auto list = engine.dispatch_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"}, {"params", nlohmann::json::object()}
+        }, "V190-Test").response;
+        std::unordered_set<std::string> names;
+        if (list.contains("result") && list["result"].contains("tools")) {
+            for (const auto& t : list["result"]["tools"]) {
+                if (t.contains("name") && t["name"].is_string()) names.insert(t["name"].get<std::string>());
+            }
+        }
+        const bool has_new5 = names.count("script_edit") && names.count("transcript_edit") &&
+                              names.count("verify_export_qa") && names.count("view_contact_sheet") &&
+                              names.count("manage_versions");
+        const auto [mv_ok, mv_j] = call_json("set_ui_state", {{"modal", "versions"}});
+        const auto [mt_ok, mt_j] = call_json("set_ui_state", {{"modal", "transcript"}});
+        const auto [mm_ok, mm_j] = call_json("model_manager", {{"action", "list"}});
+        bool has_silero = false;
+        if (mm_ok && mm_j.contains("models") && mm_j["models"].is_array()) {
+            for (const auto& m : mm_j["models"]) {
+                if (m.value("id", "") == "silero-vad" && m.value("kind", "") == "vad_onnx" &&
+                    m.value("filename", "") == "silero_vad.onnx") {
+                    has_silero = true;
+                }
+            }
+        }
+        const bool has_vad_slot = mm_ok && mm_j.contains("active") && mm_j["active"].contains("vad_onnx");
+        check("V190_WAVE1.mcp77_tools_modals_and_8models_silero",
+              names.size() == 77 && has_new5 &&
+              init["result"]["serverInfo"].value("version", "") == "1.9.0" &&
+              mv_ok && mv_j["ui_state"].value("modal", "") == "versions" &&
+              mt_ok && mt_j["ui_state"].value("modal", "") == "transcript" &&
+              mm_ok && mm_j["models"].size() == 8 && has_silero && has_vad_slot,
+              "tools=" + std::to_string(names.size()) + " models=" + std::to_string(mm_j.contains("models") ? mm_j["models"].size() : 0));
+    }
+
+    // 2. Silero-VAD ONNX real inference + graceful energy fallback + remove_silences vad_backend routing
+    {
+        const auto orig_reg = load_model_registry();
+        const fs::path vad_onnx = tmp_dir / "silero_vad.onnx";
+        const fs::path bad_onnx = tmp_dir / "broken_vad.onnx";
+        {
+            const auto bytes = build_minimal_test_vad_onnx_model_bytes();
+            std::ofstream ofs(vad_onnx, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        {
+            std::ofstream ofs(bad_onnx, std::ios::binary | std::ios::trunc);
+            ofs << "NOT_A_VALID_ONNX_MODEL";
+        }
+
+        // 3.0s 16kHz mono test signal: [0..1s] 440Hz speech tone, [1..2s] silence, [2..3s] 440Hz speech tone.
+        std::vector<float> sig16(16000u * 3u, 0.0f);
+        for (size_t i = 0; i < 16000u; ++i) {
+            const float s = static_cast<float>(0.45 * std::sin(2.0 * 3.141592653589793 * 440.0 * static_cast<double>(i) / 16000.0));
+            sig16[i] = s;
+            sig16[32000u + i] = s;
+        }
+
+        const auto r_good = run_silero_vad_onnx(sig16, 16000, 0.5, 0.20, 0.25, path_to_generic_utf8(vad_onnx));
+        const auto r_bad  = run_silero_vad_onnx(sig16, 16000, 0.5, 0.20, 0.25, path_to_generic_utf8(bad_onnx));
+        const bool ort_present = onnx_runtime_available();
+        const bool good_ok = r_good.ok && r_good.speech_spans.size() == 2 &&
+                             (ort_present ? (r_good.executed && r_good.backend == "silero_onnx")
+                                          : (r_good.backend == "energy_fallback"));
+        const bool bad_ok  = r_bad.ok && !r_bad.executed && r_bad.backend == "energy_fallback" && r_bad.speech_spans.size() == 2;
+
+        // Register silero-vad in model_manager and verify remove_silences exposes vad_backend.
+        const auto [reg_ok, reg_j] = call_json("model_manager", {
+            {"action", "register_local"}, {"model_id", "silero-vad"},
+            {"path", path_to_generic_utf8(vad_onnx)}, {"copy", false}, {"activate", true}
+        });
+        (void)reg_j;
+        const std::string vad_mp4 = path_to_generic_utf8(tmp_dir / "vad_clip.mp4");
+        generate_synthetic_test_mp4(vad_mp4, 320, 180, 30.0, 2.0, 440.0);
+        auto [imp_v_ok, imp_v_j] = call_json("import_media", {{"paths", nlohmann::json::array({vad_mp4})}});
+        const std::string vad_aid = imp_v_ok ? imp_v_j["imported"][0].value("id", "") : "";
+        const bool vfr_fields_ok = imp_v_ok && imp_v_j["imported"][0].contains("is_vfr") &&
+                                   imp_v_j["imported"][0]["is_vfr"].is_boolean() &&
+                                   imp_v_j["imported"][0].contains("vfr_ratio");
+        (void)call_json("add_clip", {{"asset_id", vad_aid}, {"start", 0.0}, {"duration", 2.0}});
+        const auto [rs_ok, rs_j] = call_json("remove_silences", {{"dry_run", true}});
+        const std::string rs_backend = rs_j.value("vad_backend", "");
+        const bool rs_backend_ok = rs_ok && (ort_present ? (rs_backend == "silero_onnx") : (rs_backend == "energy_fallback"));
+
+        save_model_registry(orig_reg);
+        check("V190_WAVE1.silero_vad_onnx_routing_fallback_and_vfr",
+              good_ok && bad_ok && reg_ok && rs_backend_ok && vfr_fields_ok,
+              "ort=" + std::string(ort_present ? "1" : "0") + " good=" + r_good.backend +
+              " bad=" + r_bad.backend + " rs=" + rs_backend);
+    }
+
+    // 3. #73 script_edit: read -> stale reject -> tamper reject -> plan -> apply (true linked Video+Audio cut) -> single-step Undo
+    {
+        (void)call_json("new_project", {{"title", "ScriptEdit.room"}, {"width", 640}, {"height", 360}, {"fps", 30.0}});
+        const std::string talk_mp4 = path_to_generic_utf8(tmp_dir / "script_talk.mp4");
+        generate_synthetic_test_mp4(talk_mp4, 640, 360, 30.0, 4.5, 440.0);
+        auto [imp_ok, imp_j] = call_json("import_media", {{"paths", nlohmann::json::array({talk_mp4})}});
+        const std::string aid = imp_ok ? imp_j["imported"][0].value("id", "") : "";
+
+        Transcript tr;
+        tr.language = "en";
+        tr.words = {
+            {0.10, 0.45, "Welcome", "Host"},
+            {0.50, 0.85, "to", "Host"},
+            {0.90, 1.30, "DirectCut.", "Host"},
+            {2.30, 2.75, "Delete", "Host"},
+            {2.80, 3.25, "this", "Host"},
+            {3.30, 3.80, "line.", "Host"}
+        };
+        store_transcript_cache(talk_mp4, tr);
+
+        auto [ac_ok, ac_j] = call_json("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"duration", 4.5}});
+        (void)ac_j;
+        const size_t linked_clips_before = engine.snapshot_project().clips.size(); // 2 (Video + linked Audio)
+
+        auto [rd_ok, rd_j] = call_json("script_edit", {{"action", "read"}});
+        const std::string stamp = rd_j.value("script_stamp", "");
+        const std::string md = rd_j.value("markdown", "");
+        const bool read_ok = rd_ok && !stamp.empty() && md.find("[c1]") != std::string::npos &&
+                             md.find("[s1]") != std::string::npos && md.find("[s2]") != std::string::npos &&
+                             md.find("[silence=") != std::string::npos && md.find("Host") != std::string::npos;
+
+        // Stale script_stamp must be rejected.
+        auto [st_ok, st_j] = call_json("script_edit", {{"action", "plan"}, {"markdown", md}, {"script_stamp", "deadbeef"}});
+        const bool stale_rejected = !st_ok && st_j.value("text", "").find("Stale") != std::string::npos;
+
+        // LLM word tampering must be rejected.
+        std::string tampered_md = md;
+        const auto pos_dc = tampered_md.find("DirectCut.");
+        if (pos_dc != std::string::npos) tampered_md.replace(pos_dc, 10, "HALLUCINATED.");
+        auto [tm_ok, tm_j] = call_json("script_edit", {{"action", "plan"}, {"markdown", tampered_md}, {"script_stamp", stamp}});
+        const bool tamper_rejected = !tm_ok && tm_j.value("text", "").find("tampering") != std::string::npos;
+
+        // Also test Markdown strikethrough `~~to~~` word deletion in plan preview.
+        std::string strike_md = md;
+        const auto pos_to = strike_md.find(" to ");
+        if (pos_to != std::string::npos) strike_md.replace(pos_to, 4, " ~~to~~ ");
+        auto [sk_ok, sk_j] = call_json("script_edit", {{"action", "plan"}, {"markdown", strike_md}, {"script_stamp", stamp}});
+        const bool strike_plan_ok = sk_ok && sk_j.value("removed_words", 0) == 1;
+
+        // Delete [s2] cleanly, plan then apply, verify both Video and linked Audio tracks shrank in lockstep, then single Undo restores!
+        std::string edited_md;
+        {
+            std::istringstream iss(md);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                if (ln.find("[s2]") != std::string::npos) continue;
+                edited_md += ln + "\n";
+            }
+        }
+        auto [pl_ok, pl_j] = call_json("script_edit", {{"action", "plan"}, {"markdown", edited_md}, {"script_stamp", stamp}});
+        auto [ap_ok, ap_j] = call_json("script_edit", {{"action", "apply"}, {"markdown", edited_md}, {"script_stamp", stamp}});
+        const auto proj_after = engine.snapshot_project();
+        double v_dur = 0.0, a_dur = 0.0;
+        for (const auto& c : proj_after.clips) {
+            if (c.kind == ClipKind::Video) v_dur += c.duration;
+            else if (c.kind == ClipKind::Audio) a_dur += c.duration;
+        }
+        const bool av_synced = (v_dur > 1.0 && v_dur < 3.6 && std::abs(v_dur - a_dur) < 0.05);
+
+        auto [un_ok, un_j] = call_json("history", {{"action", "undo"}});
+        (void)un_j;
+        const double dur_restored = engine.snapshot_project().duration();
+        const bool undo_ok = un_ok && std::abs(dur_restored - 4.5) < 0.05;
+
+        check("V190_WAVE1.script_edit_roundtrip_stale_tamper_linked_av",
+              ac_ok && linked_clips_before == 2 && read_ok && stale_rejected && tamper_rejected && strike_plan_ok &&
+              pl_ok && pl_j.value("removed_sentences", 0) == 1 && ap_ok && av_synced && undo_ok,
+              "v_dur=" + std::to_string(v_dur) + " a_dur=" + std::to_string(a_dur) + " undo=" + std::to_string(dur_restored));
+    }
+
+    // 3b. #73 script_edit regression (#239 P0 #3): simultaneous whole-clip deletion + reorder + locked-track group guard
+    {
+        (void)call_json("new_project", {{"title", "ScriptReorder.room"}, {"width", 640}, {"height", 360}, {"fps", 30.0}});
+        const std::string r_mp4 = path_to_generic_utf8(tmp_dir / "script_reorder.mp4");
+        generate_synthetic_test_mp4(r_mp4, 640, 360, 30.0, 6.0, 440.0);
+        auto [imp_ok, imp_j] = call_json("import_media", {{"paths", nlohmann::json::array({r_mp4})}});
+        const std::string aid = imp_ok ? imp_j["imported"][0].value("id", "") : "";
+
+        Transcript tr;
+        tr.language = "en";
+        tr.words = {
+            {0.20, 0.80, "Alpha", "S1"}, {0.90, 1.50, "one.", "S1"},
+            {2.20, 2.80, "Beta",  "S1"}, {2.90, 3.50, "two.", "S1"},
+            {4.20, 4.80, "Gamma", "S1"}, {4.90, 5.50, "three.", "S1"}
+        };
+        store_transcript_cache(r_mp4, tr);
+
+        (void)call_json("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"duration", 2.0}, {"source_start", 0.0}});
+        (void)call_json("add_clip", {{"asset_id", aid}, {"start", 2.0}, {"duration", 2.0}, {"source_start", 2.0}});
+        (void)call_json("add_clip", {{"asset_id", aid}, {"start", 4.0}, {"duration", 2.0}, {"source_start", 4.0}});
+
+        auto [rd_ok, rd_j] = call_json("script_edit", {{"action", "read"}});
+        const std::string stamp = rd_j.value("script_stamp", "");
+        const std::string md = rd_j.value("markdown", "");
+
+        // Split markdown by "## [c" blocks: keep [c3] before [c2], delete [c1] entirely.
+        const size_t p1 = md.find("## [c1]");
+        const size_t p2 = md.find("## [c2]");
+        const size_t p3 = md.find("## [c3]");
+        std::string reordered_md;
+        if (p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos) {
+            const std::string b2 = md.substr(p2, p3 - p2);
+            const std::string b3 = md.substr(p3);
+            reordered_md = b3 + "\n" + b2;
+        }
+
+        // Subtest A: Unlocked tracks -> [c1] removed (video+audio), [c3] moved before [c2], zero overlap, exact A/V sync.
+        auto [ap_ok, ap_j] = call_json("script_edit", {{"action", "apply"}, {"markdown", reordered_md}, {"script_stamp", stamp}});
+        (void)ap_j;
+        const auto p_re = engine.snapshot_project();
+        std::vector<Clip> vclips, aclips;
+        for (const auto& c : p_re.clips) {
+            if (c.kind == ClipKind::Video) vclips.push_back(c);
+            else if (c.kind == ClipKind::Audio) aclips.push_back(c);
+        }
+        auto by_start = [](const Clip& a, const Clip& b) { return a.start < b.start; };
+        std::sort(vclips.begin(), vclips.end(), by_start);
+        std::sort(aclips.begin(), aclips.end(), by_start);
+        bool reorder_ok = ap_ok && vclips.size() == 2 && aclips.size() == 2 &&
+                          std::abs(vclips[0].start - 0.0) < 0.02 && std::abs(vclips[0].source_start - 4.0) < 0.02 &&
+                          std::abs(vclips[1].start - 2.0) < 0.02 && std::abs(vclips[1].source_start - 2.0) < 0.02 &&
+                          std::abs(aclips[0].start - vclips[0].start) < 0.02 && std::abs(aclips[0].source_start - 4.0) < 0.02 &&
+                          std::abs(aclips[1].start - vclips[1].start) < 0.02 && std::abs(aclips[1].source_start - 2.0) < 0.02;
+
+        // Undo back to 3 pairs (6 clips) before locked-track test.
+        (void)call_json("history", {{"action", "undo"}});
+        const size_t restored_cnt = engine.snapshot_project().clips.size();
+
+        // Subtest B: Lock A1 track -> applying reorder+delete must NOT split/desync V1 vs A1!
+        (void)call_json("set_track", {{"track", "A1"}, {"locked", true}});
+        auto [rd2_ok, rd2_j] = call_json("script_edit", {{"action", "read"}});
+        (void)call_json("script_edit", {{"action", "apply"}, {"markdown", reordered_md}, {"script_stamp", rd2_j.value("script_stamp", "")}});
+        (void)call_json("set_track", {{"track", "A1"}, {"locked", false}});
+
+        const auto p_lk = engine.snapshot_project();
+        std::vector<Clip> lv, la;
+        for (const auto& c : p_lk.clips) {
+            if (c.kind == ClipKind::Video) lv.push_back(c);
+            else if (c.kind == ClipKind::Audio) la.push_back(c);
+        }
+        std::sort(lv.begin(), lv.end(), by_start);
+        std::sort(la.begin(), la.end(), by_start);
+        bool locked_intact = rd2_ok && lv.size() == 3 && la.size() == 3;
+        for (size_t i = 0; locked_intact && i < 3; ++i) {
+            if (std::abs(lv[i].start - la[i].start) > 0.02 || std::abs(lv[i].duration - la[i].duration) > 0.02) {
+                locked_intact = false;
+            }
+        }
+        check("V190_WAVE1.script_edit_reorder_delete_and_locked_track_guard",
+              rd_ok && !reordered_md.empty() && reorder_ok && restored_cnt == 6 && locked_intact,
+              "v_cnt=" + std::to_string(vclips.size()) + " restored=" + std::to_string(restored_cnt) +
+              " locked_intact=" + std::string(locked_intact ? "1" : "0"));
+    }
+
+    // 4. #74 transcript_edit: get_words + clean_fillers (EN/ZH) + compress_silences (4 modes) + linked A/V sync
+    {
+        (void)call_json("new_project", {{"title", "TranscriptEdit.room"}, {"width", 640}, {"height", 360}, {"fps", 30.0}});
+        const std::string fill_mp4 = path_to_generic_utf8(tmp_dir / "filler_talk.mp4");
+        generate_synthetic_test_mp4(fill_mp4, 640, 360, 30.0, 5.0, 440.0);
+        auto [imp_ok, imp_j] = call_json("import_media", {{"paths", nlohmann::json::array({fill_mp4})}});
+        const std::string aid = imp_ok ? imp_j["imported"][0].value("id", "") : "";
+
+        Transcript tr;
+        tr.language = "zh";
+        tr.words = {
+            {0.10, 0.40, "Hello", "S1"},
+            {0.45, 0.75, "um", "S1"},
+            {0.80, 1.05, "you", "S1"},
+            {1.08, 1.32, "know", "S1"},
+            {1.40, 1.75, "\xE9\x82\xA3\xE4\xB8\xAA", "S1"}, // 那个
+            {3.20, 3.60, "DirectCut", "S2"},
+            {3.65, 4.10, "rocks", "S2"}
+        };
+        store_transcript_cache(fill_mp4, tr);
+        (void)call_json("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"duration", 5.0}});
+
+        auto [gw_ok, gw_j] = call_json("transcript_edit", {{"action", "get_words"}});
+        const bool gw_valid = gw_ok && gw_j.value("word_count", 0) == 7 && gw_j.value("filler_count", 0) == 4 &&
+                              gw_j["words"][0].value("speaker", "") == "S1";
+
+        auto [cf_dry_ok, cf_dry_j] = call_json("transcript_edit", {{"action", "clean_fillers"}, {"dry_run", true}});
+        auto [cf_ok, cf_j] = call_json("transcript_edit", {{"action", "clean_fillers"}, {"dry_run", false}});
+        const double after_filler_dur = engine.snapshot_project().duration();
+
+        auto [cs_ok, cs_j] = call_json("transcript_edit", {{"action", "compress_silences"}, {"mode", "tight"}});
+        const auto p_after = engine.snapshot_project();
+        double v_dur = 0.0, a_dur = 0.0;
+        for (const auto& c : p_after.clips) {
+            if (c.kind == ClipKind::Video) v_dur += c.duration;
+            else if (c.kind == ClipKind::Audio) a_dur += c.duration;
+        }
+        const bool av_sync = (v_dur < after_filler_dur - 0.5 && std::abs(v_dur - a_dur) < 0.05);
+        check("V190_WAVE1.transcript_edit_fillers_silences_linked_av",
+              gw_valid && cf_dry_ok && cf_dry_j.value("fillers_found", 0) == 4 &&
+              cf_ok && cf_j.value("removed_seconds", 0.0) > 0.8 && cs_ok && cs_j.value("removed_seconds", 0.0) > 0.5 && av_sync,
+              "after_fill=" + std::to_string(after_filler_dur) + " v=" + std::to_string(v_dur) + " a=" + std::to_string(a_dur));
+    }
+
+    // 4b. #74 transcript_edit regression (#239 P1 #6): ultra-short 0.06s Chinese filler with tight 0.01s gaps must be cut (never skipped)
+    {
+        (void)call_json("new_project", {{"title", "ShortZhFiller.room"}, {"width", 640}, {"height", 360}, {"fps", 30.0}});
+        const std::string zh_mp4 = path_to_generic_utf8(tmp_dir / "short_zh_filler.mp4");
+        generate_synthetic_test_mp4(zh_mp4, 640, 360, 30.0, 2.0, 440.0);
+        auto [imp_ok, imp_j] = call_json("import_media", {{"paths", nlohmann::json::array({zh_mp4})}});
+        const std::string aid = imp_ok ? imp_j["imported"][0].value("id", "") : "";
+
+        Transcript tr;
+        tr.language = "zh";
+        tr.words = {
+            {0.10, 0.38, "\xE4\xBD\xA0\xE5\xA5\xBD", "S1"}, // 你好
+            {0.39, 0.45, "\xE5\x91\x83", "S1"},             // 呃 (0.06s, tight 0.01s neighbors)
+            {0.46, 0.85, "\xE4\xB8\x96\xE7\x95\x8C", "S1"}  // 世界
+        };
+        store_transcript_cache(zh_mp4, tr);
+        (void)call_json("add_clip", {{"asset_id", aid}, {"start", 0.0}, {"duration", 2.0}});
+
+        auto [cf_ok, cf_j] = call_json("transcript_edit", {{"action", "clean_fillers"}, {"dry_run", false}});
+        const auto p_now = engine.snapshot_project();
+        double vd = 0.0, ad = 0.0;
+        for (const auto& c : p_now.clips) {
+            if (c.kind == ClipKind::Video) vd += c.duration;
+            else if (c.kind == ClipKind::Audio) ad += c.duration;
+        }
+        const double removed_s = cf_j.value("removed_seconds", 0.0);
+        check("V190_WAVE1.transcript_edit_short_zh_filler_exact_cut",
+              imp_ok && cf_ok && cf_j.value("fillers_found", 0) == 1 && cf_j.value("segments_cut", 0) >= 1 &&
+              removed_s >= 0.05 && removed_s <= 0.12 &&
+              vd < 1.96 && std::abs(vd - ad) < 0.02,
+              "fillers_found=" + std::to_string(cf_j.value("fillers_found", 0)) +
+              " segs=" + std::to_string(cf_j.value("segments_cut", 0)) +
+              " removed_s=" + std::to_string(removed_s) + " vd=" + std::to_string(vd));
+    }
+
+    // 5. #75 verify_export_qa: clean export passes; defective export (black frames + clipping audio + width mismatch) caught + cut contact sheet JPEG
+    {
+        const std::string clean_mp4 = path_to_generic_utf8(tmp_dir / "qa_clean.mp4");
+        generate_synthetic_test_mp4(clean_mp4, 320, 180, 30.0, 2.0, 440.0);
+        auto [qc_ok, qc_j] = call_json("verify_export_qa", {
+            {"path", clean_mp4}, {"expected_width", 320}, {"expected_height", 180}, {"expected_fps", 30.0}
+        });
+
+        // Build a defective export: 1.0s solid black + 1.2s clipped audio (+18 dB gain) + silence gap.
+        Project bad_p = Project::make_default();
+        bad_p.width = 320; bad_p.height = 180; bad_p.fps = 24.0;
+        const auto pr_clean = probe_media_file(clean_mp4);
+        bad_p.assets.push_back(pr_clean.asset);
+        Clip blk;
+        blk.id = generate_uuid();
+        blk.track_id = bad_p.video_tracks[0].id;
+        blk.kind = ClipKind::Solid;
+        blk.start = 0.0;
+        blk.duration = 1.0;
+        blk.color = RGBA::black();
+
+        Clip vid;
+        vid.id = generate_uuid();
+        vid.track_id = bad_p.video_tracks[0].id;
+        vid.kind = ClipKind::Video;
+        vid.asset_id = pr_clean.asset.id;
+        vid.start = 1.0;
+        vid.duration = 1.2;
+        vid.source_start = 0.0;
+
+        Clip aud;
+        aud.id = generate_uuid();
+        aud.track_id = bad_p.audio_tracks[0].id;
+        aud.kind = ClipKind::Audio;
+        aud.asset_id = pr_clean.asset.id;
+        aud.start = 1.0;
+        aud.duration = 1.2;
+        aud.source_start = 0.0;
+        aud.gain_db = 24.0; // Deliberately drives audio past 0 dBFS (> -0.3 dBTP clipping)
+        Clip blk_tail;
+        blk_tail.id = generate_uuid();
+        blk_tail.track_id = bad_p.video_tracks[0].id;
+        blk_tail.kind = ClipKind::Solid;
+        blk_tail.start = 2.2;
+        blk_tail.duration = 0.8;
+        blk_tail.color = RGBA::black();
+
+        bad_p.clips.push_back(blk);
+        bad_p.clips.push_back(vid);
+        bad_p.clips.push_back(aud);
+        bad_p.clips.push_back(blk_tail);
+        ExportOptions eopts;
+        eopts.output_path = path_to_generic_utf8(tmp_dir / "qa_defective.mp4");
+        eopts.width = 320; eopts.height = 180; eopts.fps = 24.0;
+        eopts.format = ExportFormat::Mp4;
+        const auto eres = export_project(bad_p, gpu, eopts);
+
+        const auto qb_raw = call_raw("verify_export_qa", {
+            {"path", eopts.output_path},
+            {"expected_width", 640},
+            {"cut_times", nlohmann::json::array({1.0})},
+            {"include_cut_contact_sheet", true}
+        });
+        bool has_sheet_img = false;
+        nlohmann::json qb_j;
+        if (qb_raw.contains("result") && qb_raw["result"].contains("content")) {
+            for (const auto& blk_c : qb_raw["result"]["content"]) {
+                if (blk_c.value("type", "") == "image" && blk_c.value("mimeType", "") == "image/jpeg" &&
+                    blk_c.value("data", "").size() > 100) {
+                    has_sheet_img = true;
+                } else if (blk_c.value("type", "") == "text") {
+                    qb_j = nlohmann::json::parse(blk_c.value("text", "{}"));
+                }
+            }
+        }
+        std::set<std::string> codes;
+        if (qb_j.contains("issues") && qb_j["issues"].is_array()) {
+            for (const auto& iss : qb_j["issues"]) codes.insert(iss.value("code", ""));
+        }
+        bool tail_black_covered = false;
+        const auto& qa_metrics = qb_j.contains("metrics") ? qb_j["metrics"] : nlohmann::json::object();
+        const double qa_dur = qa_metrics.value("duration_sec", 0.0);
+        if (qa_metrics.contains("black_segments") && qa_metrics["black_segments"].is_array()) {
+            for (const auto& bs : qa_metrics["black_segments"]) {
+                if (bs.value("start", 0.0) >= 1.8 && bs.value("end", 0.0) >= qa_dur - 0.35) {
+                    tail_black_covered = true;
+                }
+            }
+        }
+        check("V190_WAVE1.verify_export_qa_clean_defective_and_cut_sheet",
+              qc_ok && qc_j.value("passed", false) && qc_j.value("score", 0) >= 85 &&
+              eres.ok && qb_j.value("ok", false) && !qb_j.value("passed", true) &&
+              codes.count("BLACK_FRAMES") && codes.count("AUDIO_CLIPPING") && codes.count("PARAM_MISMATCH") &&
+              tail_black_covered && has_sheet_img,
+              "clean_score=" + std::to_string(qc_j.value("score", -1)) + " bad_score=" + std::to_string(qb_j.value("score", -1)) +
+              " tail_blk=" + std::string(tail_black_covered ? "1" : "0") + " img=" + std::string(has_sheet_img ? "1" : "0"));
+    }
+
+    // 6. #76 view_contact_sheet (timeline + asset) & #59 get_scopes (3 tonal zones + 12 named hues + summary)
+    {
+        (void)call_json("new_project", {{"title", "SheetScope.room"}, {"width", 320}, {"height", 180}, {"fps", 30.0}});
+        (void)call_json("add_solid", {{"color", "#E63228"}, {"start", 0.0}, {"duration", 2.0}}); // Vivid red
+        const auto cs_raw = call_raw("view_contact_sheet", {{"source", "timeline"}, {"count", 4}, {"cols", 2}, {"tile_width", 160}});
+        bool cs_img = false;
+        nlohmann::json cs_meta;
+        if (cs_raw.contains("result") && !cs_raw["result"].value("isError", true)) {
+            for (const auto& blk : cs_raw["result"]["content"]) {
+                if (blk.value("type", "") == "image" && blk.value("mimeType", "") == "image/jpeg" && blk.value("data", "").size() > 100) {
+                    cs_img = true;
+                } else if (blk.value("type", "") == "text") {
+                    cs_meta = nlohmann::json::parse(blk.value("text", "{}"));
+                }
+            }
+        }
+        const auto [sc_ok, sc_j] = call_json("get_scopes", {{"time", 0.5}});
+        const bool scopes_12_ok = sc_ok && sc_j.contains("tonal_casts") &&
+                                  sc_j["tonal_casts"].contains("shadows") &&
+                                  sc_j["tonal_casts"].contains("midtones") &&
+                                  sc_j["tonal_casts"].contains("highlights") &&
+                                  sc_j.contains("hue_distribution") && sc_j["hue_distribution"].size() == 12 &&
+                                  sc_j["hue_distribution"][0].value("name", "") == "red" &&
+                                  sc_j["hue_distribution"][0].value("pct", 0.0) > 80.0 &&
+                                  !sc_j.value("summary", "").empty();
+        check("V190_WAVE1.view_contact_sheet_and_scopes_12_hues",
+              cs_img && cs_meta.value("count", 0) == 4 && cs_meta["tiles"].size() == 4 &&
+              cs_meta["tiles"][0].value("label", "").rfind("[1] ", 0) == 0 && scopes_12_ok,
+              "tiles=" + std::to_string(cs_meta.value("count", 0)) + " red_pct=" +
+              std::to_string(sc_j.contains("hue_distribution") ? sc_j["hue_distribution"][0].value("pct", 0.0) : -1.0));
+    }
+
+    // 7. #77 manage_versions: manual never evicted, auto 30 cap + SHA-256 dedup, restore pre-backup, draft sandbox guard
+    {
+        const std::string pkey = "selftest_v190_" + generate_uuid().substr(0, 8);
+        (void)call_json("new_project", {{"title", "VerProj.room"}, {"width", 640}, {"height", 360}, {"fps", 30.0}});
+        (void)call_json("add_title", {{"text", "Manual Baseline"}, {"start", 0.0}, {"duration", 2.0}});
+
+        auto [m_ok, m_j] = call_json("manage_versions", {{"action", "save"}, {"kind", "manual"}, {"name", "Milestone 1"}, {"project_key", pkey}});
+        const std::string manual_id = m_ok ? m_j["entry"].value("id", "") : "";
+
+        // Duplicate auto save of identical content must deduplicate.
+        auto [a0_ok, a0_j] = call_json("manage_versions", {{"action", "save"}, {"kind", "auto"}, {"project_key", pkey}});
+        const bool dedup_ok = a0_ok && a0_j.value("deduplicated", false) == true;
+
+        // Save 32 distinct auto snapshots -> auto_count capped at 30, manual snapshot preserved!
+        for (int i = 1; i <= 32; ++i) {
+            (void)call_json("add_title", {{"text", "Auto_" + std::to_string(i)}, {"start", static_cast<double>(i) * 2.0}, {"duration", 1.0}});
+            (void)call_json("manage_versions", {{"action", "save"}, {"kind", "auto"}, {"name", "Auto " + std::to_string(i)}, {"project_key", pkey}});
+        }
+        auto [ls_ok, ls_j] = call_json("manage_versions", {{"action", "list"}, {"project_key", pkey}});
+        bool manual_kept = false;
+        if (ls_ok && ls_j.contains("entries")) {
+            for (const auto& e : ls_j["entries"]) if (e.value("id", "") == manual_id) manual_kept = true;
+        }
+        const bool cap30_ok = ls_ok && ls_j.value("auto_count", 0) == 30 && ls_j.value("manual_count", 0) == 1 && manual_kept;
+
+        // Restore manual milestone -> pre-restore backup created & clip count restored to 1!
+        auto [rst_ok, rst_j] = call_json("manage_versions", {{"action", "restore"}, {"version_id", manual_id}, {"project_key", pkey}});
+        const bool restore_ok = rst_ok && !rst_j.value("backup_version_id", "").empty() &&
+                                engine.snapshot_project().clips.size() == 1;
+
+        // Draft sandbox guard: save/restore/delete blocked, list allowed.
+        auto [do_ok, do_j] = call_json("draft_session", {{"action", "open"}});
+        const std::string dtok = do_ok ? do_j.value("token", "") : "";
+        auto [ds_ok, ds_j] = call_json("manage_versions", {{"action", "save"}, {"project_key", pkey}}, dtok);
+        auto [dl_ok, dl_j] = call_json("manage_versions", {{"action", "list"}, {"project_key", pkey}}, dtok);
+        (void)ds_j; (void)dl_j;
+        (void)call_json("draft_session", {{"action", "discard"}, {"token", dtok}});
+
+        // Cleanup temporary versions folder on disk.
+        fs::remove_all(utf8_to_path(ai_cache_root()) / "Versions" / utf8_to_path(pkey), ec);
+        check("V190_WAVE1.manage_versions_cap30_dedup_restore_draft_guard",
+              m_ok && !manual_id.empty() && dedup_ok && cap30_ok && restore_ok && !ds_ok && dl_ok,
+              "auto=" + std::to_string(ls_j.value("auto_count", -1)) + " manual=" + std::to_string(ls_j.value("manual_count", -1)));
+    }
+
+    // 7b. #77 manage_versions regression (#239 P0 #2): TS projectKey byte-parity, dual compat fields & path-traversal rejection
+    {
+        const fs::path room_file = tmp_dir / "My Demo Proj.room";
+        const std::string room_utf8 = path_to_generic_utf8(room_file);
+        (void)call_json("new_project", {{"title", "My Demo Proj.room"}, {"width", 640}, {"height", 360}, {"fps", 30.0}});
+        (void)call_json("add_title", {{"text", "Parity"}, {"start", 0.0}, {"duration", 1.5}});
+        auto [sp_ok, sp_j] = call_json("save_project", {{"path", room_utf8}});
+        (void)sp_j;
+
+        // Compute expected key using exact TS computeProjectVersionKey() formula (baseSlug + "_" + fnv1a64(lower(norm))).
+        std::string norm = room_utf8;
+        for (char& ch : norm) {
+            if (ch == '\\') ch = '/';
+            else if (static_cast<unsigned char>(ch) < 0x80) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char ch : norm) { h ^= static_cast<uint64_t>(ch); h *= 1099511628211ULL; }
+        std::ostringstream hss;
+        hss << "my_demo_proj_" << std::hex << std::setfill('0') << std::setw(16) << h;
+        const std::string expected_key = hss.str();
+
+        // Save WITHOUT explicit project_key -> must derive identical key and return both `entry` and `snapshot`.
+        auto [sv_ok, sv_j] = call_json("manage_versions", {{"action", "save"}, {"kind", "manual"}, {"name", "ParityV1"}});
+        const std::string got_key = sv_j.value("project_key", "");
+        const std::string legit_id = sv_ok && sv_j.contains("entry") ? sv_j["entry"].value("id", "") : "";
+        const bool save_compat = sv_ok && sv_j.contains("entry") && sv_j.contains("snapshot") && sv_j["entry"] == sv_j["snapshot"];
+
+        // Inject malicious path-traversal entries into index.json and verify list filters them out & restore rejects them.
+        const fs::path vdir = utf8_to_path(ai_cache_root()) / "Versions" / utf8_to_path(got_key);
+        const fs::path idx_file = vdir / "index.json";
+        bool injected = false;
+        if (!got_key.empty() && fs::exists(idx_file, ec)) {
+            std::ifstream ifs(idx_file, std::ios::binary);
+            nlohmann::json idx = nlohmann::json::parse(ifs);
+            ifs.close();
+            idx["entries"].push_back({{"id", "evil_rel"}, {"name", "EvilRel"}, {"kind", "manual"}, {"file", "../../evil.room"}});
+            idx["entries"].push_back({{"id", "evil_abs"}, {"name", "EvilAbs"}, {"kind", "manual"}, {"file", "C:/Windows/win.ini"}});
+            std::ofstream ofs(idx_file, std::ios::binary | std::ios::trunc);
+            ofs << idx.dump(2);
+            injected = ofs.good();
+        }
+        auto [ls_ok, ls_j] = call_json("manage_versions", {{"action", "list"}});
+        const bool list_compat = ls_ok && ls_j.contains("entries") && ls_j.contains("versions") &&
+                                 ls_j["entries"] == ls_j["versions"] && ls_j["entries"].size() == 1;
+        auto [er_ok, er_j] = call_json("manage_versions", {{"action", "restore"}, {"version_id", "evil_rel"}});
+        (void)er_j;
+        auto [dl_ok, dl_j] = call_json("manage_versions", {{"action", "delete"}, {"version_id", legit_id}});
+        const bool del_compat = dl_ok && dl_j.value("deleted_version_id", "") == legit_id &&
+                                dl_j.value("deleted_id", "") == legit_id;
+
+        if (!got_key.empty()) fs::remove_all(vdir, ec);
+        check("V190_WAVE1.manage_versions_project_key_parity_compat_and_traversal",
+              sp_ok && got_key == expected_key && save_compat && injected && list_compat && !er_ok && del_compat,
+              "got=" + got_key + " expected=" + expected_key);
+    }
+
+    // 8. #4 download_media SSRF protection: blocks loopback, RFC1918, cloud metadata & IPv6 ::1 + sanitizes error paths
+    {
+        auto set_env_kv = [](const char* key, const char* val) {
+#ifdef _WIN32
+            _putenv_s(key, val ? val : "");
+#else
+            if (val && *val) setenv(key, val, 1);
+            else unsetenv(key);
+#endif
+        };
+        const std::string saved_allow = get_env_directcut("ALLOW_LOCAL_DOWNLOAD");
+        set_env_kv("DIRECTCUT_ALLOW_LOCAL_DOWNLOAD", nullptr);
+        set_env_kv("OPENEDITROOM_ALLOW_LOCAL_DOWNLOAD", nullptr);
+
+        const std::vector<std::string> bad_urls = {
+            "https://127.0.0.1/test.mp3",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/internal.wav",
+            "https://192.168.1.10/private.mp3",
+            "https://[::1]/loopback.mp3",
+            "http://example.com/insecure.mp3"
+        };
+        int blocked = 0;
+        bool clean_err = true;
+        for (const auto& u : bad_urls) {
+            auto [ok, j] = call_json("download_media", {{"url", u}});
+            if (!ok) {
+                ++blocked;
+                const std::string txt = j.value("text", "");
+                if (txt.find("AppData") != std::string::npos || txt.find("C:\\Users") != std::string::npos) {
+                    clean_err = false;
+                }
+            }
+        }
+        if (!saved_allow.empty()) set_env_kv("DIRECTCUT_ALLOW_LOCAL_DOWNLOAD", saved_allow.c_str());
+        check("V190_WAVE1.download_media_ssrf_public_ip_guard",
+              blocked == static_cast<int>(bad_urls.size()) && clean_err,
+              "blocked=" + std::to_string(blocked) + "/" + std::to_string(bad_urls.size()));
+
+        // 8b. #4 download_media HTTP 302 redirect SSRF bypass regression (#239 P0 #1)
+        auto test_redirect_ssrf = [&](const std::string& redirect_loc) -> std::pair<bool, std::string> {
+#ifdef _WIN32
+            WSADATA wd{};
+            WSAStartup(MAKEWORD(2, 2), &wd);
+            SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (srv == INVALID_SOCKET) return {false, "socket failed"};
+#else
+            int srv = socket(AF_INET, SOCK_STREAM, 0);
+            if (srv < 0) return {false, "socket failed"};
+#endif
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(srv, 2) != 0) {
+#ifdef _WIN32
+                closesocket(srv);
+#else
+                close(srv);
+#endif
+                return {false, "bind/listen failed"};
+            }
+            sockaddr_in bound{};
+#ifdef _WIN32
+            int blen = sizeof(bound);
+            DWORD tv_ms = 5000;
+            setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
+            socklen_t blen = sizeof(bound);
+            timeval tv{5, 0};
+            setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+            getsockname(srv, reinterpret_cast<sockaddr*>(&bound), &blen);
+            const uint16_t port = ntohs(bound.sin_port);
+
+            std::atomic<int> hits{0};
+            std::thread t([srv, redirect_loc, &hits]() {
+                auto cli = accept(srv, nullptr, nullptr);
+#ifdef _WIN32
+                if (cli != INVALID_SOCKET) {
+                    char reqbuf[1024]{};
+                    recv(cli, reqbuf, sizeof(reqbuf) - 1, 0);
+                    hits.fetch_add(1);
+                    const std::string resp = "HTTP/1.1 302 Found\r\nLocation: " + redirect_loc +
+                                             "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    send(cli, resp.data(), static_cast<int>(resp.size()), 0);
+                    closesocket(cli);
+                }
+                closesocket(srv);
+#else
+                if (cli >= 0) {
+                    char reqbuf[1024]{};
+                    (void)recv(cli, reqbuf, sizeof(reqbuf) - 1, 0);
+                    hits.fetch_add(1);
+                    const std::string resp = "HTTP/1.1 302 Found\r\nLocation: " + redirect_loc +
+                                             "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    (void)send(cli, resp.data(), resp.size(), 0);
+                    close(cli);
+                }
+                close(srv);
+#endif
+            });
+
+            set_env_kv("DIRECTCUT_ALLOW_LOCAL_DOWNLOAD", "1");
+            const std::string local_url = "http://127.0.0.1:" + std::to_string(port) + "/hop1.mp3";
+            auto [ok, j] = call_json("download_media", {{"url", local_url}});
+            set_env_kv("DIRECTCUT_ALLOW_LOCAL_DOWNLOAD", saved_allow.empty() ? nullptr : saved_allow.c_str());
+            if (t.joinable()) t.join();
+            const std::string err_txt = j.value("text", "");
+            const bool ssrf_caught = !ok && hits.load() == 1 &&
+                                     (err_txt.find("SSRF") != std::string::npos || err_txt.find("Blocked") != std::string::npos);
+            return {ssrf_caught, "hits=" + std::to_string(hits.load()) + " err=" + err_txt};
+        };
+
+        const auto [r1_ok, r1_msg] = test_redirect_ssrf("https://169.254.169.254/latest/meta-data");
+        const auto [r2_ok, r2_msg] = test_redirect_ssrf("//10.0.0.8/internal.wav");
+        check("V190_WAVE1.download_media_redirect_302_ssrf_blocked",
+              r1_ok && r2_ok,
+              "meta={" + r1_msg + "} rel={" + r2_msg + "}");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<std::string>& extra_args = {}) {
-    std::cout << "=== DirectCut v1.8.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
+    std::cout << "=== DirectCut v1.9.0 Format & HDR 10-bit Color Chart Verification (--format-check) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -7676,7 +8412,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
 }
 
 int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
-    std::cout << "=== DirectCut v1.8.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
+    std::cout << "=== DirectCut v1.9.0 4K60 WGSL, Dual-Slot Staging Ring & Reverse Decode Benchmark (--bench) ===\n";
     if (!gpu.is_ready()) {
         std::cout << "GPU: UNAVAILABLE (" << gpu.summary().error << ")\n";
         if (!allow_no_gpu) return 1;
@@ -7892,7 +8628,7 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
 }
 
 int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) {
-    std::cout << "=== DirectCut v1.8.0 Real-Media Benchmark (--bench-files) ===\n";
+    std::cout << "=== DirectCut v1.9.0 Real-Media Benchmark (--bench-files) ===\n";
     if (files.empty()) {
         std::cerr << "Usage: directcut-cli --bench-files <file1> [file2 ...]\n";
         return 1;
@@ -7930,7 +8666,7 @@ int run_bench_files(WgpuCompositor& gpu, const std::vector<std::string>& files) 
 }
 
 int run_enhance_check(const std::string& file_path) {
-    std::cout << "=== DirectCut v1.8.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
+    std::cout << "=== DirectCut v1.9.0 Voice Isolation & Stem Cache Check (--enhance-check) ===\n";
     if (file_path.empty()) {
         std::cerr << "Usage: directcut-cli --enhance-check <audio_or_video_file>\n";
         return 1;
@@ -8018,7 +8754,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "directcut-cli 1.8.0 (v1.8.0 100% Full-App MCP Parity [72 Tools], Dual-Slot Staging Ring, OS SharedFrameRing, Active-Window Segmented Decode, Tri-OS Text Parity, Real ONNX OrtSession::Run & Choreographer V2 | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR + 72 MCP Tools)\n";
+            std::cout << "directcut-cli 1.9.0 (v1.9.0 Wave 1: 77 MCP Tools, Silero-VAD ONNX, timeline.md Script & Word Edit, Export QA, Contact Sheet, Versions, SSRF Guard & 12-Hue Scopes | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT + WSOLA + MMSE-LSA + Offline ASR + ProRes/HDR)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -8112,7 +8848,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== DirectCut Headless Self-Test (v1.8.0) ===\n";
+        std::cerr << "=== DirectCut Headless Self-Test (v1.9.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -8145,6 +8881,7 @@ int main(int argc, char** argv) {
         test_v160_deep_tech_suite(gpu);
         test_v170_finale_suite(gpu);
         test_v180_mcp72_parity_suite(gpu);
+        test_v190_wave1_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
@@ -8155,7 +8892,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "DirectCut Native CLI v1.8.0\n"
+    std::cout << "DirectCut Native CLI v1.9.0\n"
               << "Usage:\n"
               << "  directcut-cli --selftest [--allow-no-gpu]\n"
               << "  directcut-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"

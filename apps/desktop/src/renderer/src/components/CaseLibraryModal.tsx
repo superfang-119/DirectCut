@@ -105,6 +105,7 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
   return (
     <div
       className="modal-backdrop"
+      data-shortcut-surface="modal"
       onClick={() => {
         if (!isBusy) onClose()
       }}

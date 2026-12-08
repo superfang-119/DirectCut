@@ -272,6 +272,9 @@ export interface MagicHistoryEntry {
   prompt: string
   mode: string
   summary: string
+  /** Optional pre-session snapshot JSON so top-bar AI Audit Log can roll back an entire AI session in 1 click */
+  beforeRoomJson?: string
+  changedCount?: number
   // Original Editroom fields preserved for bidirectional .room compatibility
   text?: string
   tab?: string
@@ -1056,12 +1059,32 @@ export function normalizeMagicHistory(raw: unknown): MagicHistoryEntry[] | undef
           : 'magic'
     const summary = typeof item.summary === 'string' ? item.summary : promptText
     const id = typeof item.id === 'string' && item.id ? item.id : `mh-${Math.round(timeMs)}-${i}`
+    let safeBeforeRoomJson: string | undefined
+    if (normalized.length < 5 && typeof item.beforeRoomJson === 'string' && item.beforeRoomJson) {
+      // Guard against recursive O(2^N) nesting: strip any embedded `magicHistory` inside `beforeRoomJson`
+      if (item.beforeRoomJson.includes('"magicHistory"')) {
+        try {
+          const parsedSnap = JSON.parse(item.beforeRoomJson) as { project?: Record<string, unknown> } & Record<string, unknown>
+          const inner = parsedSnap.project && typeof parsedSnap.project === 'object' ? parsedSnap.project : parsedSnap
+          const { magicHistory: _drop, ...cleanProj } = inner
+          safeBeforeRoomJson = JSON.stringify({ version: 1, project: cleanProj })
+        } catch {
+          safeBeforeRoomJson = undefined
+        }
+      } else {
+        safeBeforeRoomJson = item.beforeRoomJson
+      }
+    }
     normalized.push({
       id,
       time: timeMs,
       prompt: promptText,
       mode,
       summary,
+      ...(safeBeforeRoomJson ? { beforeRoomJson: safeBeforeRoomJson } : {}),
+      ...(typeof item.changedCount === 'number' && Number.isFinite(item.changedCount)
+        ? { changedCount: item.changedCount }
+        : {}),
       ...(typeof item.text === 'string' ? { text: item.text } : {}),
       ...(typeof item.tab === 'string' ? { tab: item.tab } : {}),
       ...(item.date !== undefined ? { date: item.date as number | string } : {})
@@ -1361,15 +1384,17 @@ export function amendUndoStep(
   return { amended: false, nextMeta: { tag, timeMs: nowMs } }
 }
 
+export type NormalizedModelKind = 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx' | 'vad_onnx'
+
 export interface NormalizedModelRegistry {
   version: number
   mirror?: 'official' | 'hf-mirror'
-  active: Partial<Record<'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx', string>>
+  active: Partial<Record<NormalizedModelKind, string>>
   installed: Record<
     string,
     {
       id: string
-      kind: 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx'
+      kind: NormalizedModelKind
       filename: string
       path: string
       bytes: number
@@ -1379,7 +1404,7 @@ export interface NormalizedModelRegistry {
   >
 }
 
-const VALID_MODEL_KINDS = new Set(['whisper', 'face_onnx', 'vision_onnx', 'aesthetic_onnx'])
+const VALID_MODEL_KINDS = new Set<string>(['whisper', 'face_onnx', 'vision_onnx', 'aesthetic_onnx', 'vad_onnx'])
 
 export function normalizeModelRegistryData(raw: unknown): NormalizedModelRegistry {
   const out: NormalizedModelRegistry = { version: 1, mirror: 'official', active: {}, installed: {} }
@@ -1405,7 +1430,7 @@ export function normalizeModelRegistryData(raw: unknown): NormalizedModelRegistr
             : ''
       out.installed[cleanId] = {
         id: cleanId,
-        kind: kind as 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx',
+        kind: kind as NormalizedModelKind,
         filename: typeof rec.filename === 'string' ? rec.filename : '',
         path: filePath.replace(/\\/g, '/'),
         bytes: typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? rec.bytes : 0,

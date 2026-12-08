@@ -909,6 +909,15 @@ VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t h
     double sum_l = 0.0, sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
     uint64_t clip_blk = 0, clip_wht = 0, clip_r = 0, clip_g = 0, clip_b = 0;
 
+    struct ZoneAccum {
+        uint64_t count = 0;
+        double sum_wc = 0.0;
+        double sum_gm = 0.0;
+    };
+    ZoneAccum z_sh{}, z_mid{}, z_hi{};
+    std::array<uint64_t, 12> hue_counts{};
+    uint64_t sat_pixels = 0;
+
     for (uint32_t y = 0; y < height; y += step_y) {
         const uint8_t* row = rgba + static_cast<size_t>(y) * width * 4u;
         for (uint32_t x = 0; x < width; x += step_x) {
@@ -932,6 +941,36 @@ VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t h
             sum_r += static_cast<double>(r);
             sum_g += static_cast<double>(g);
             sum_b += static_cast<double>(b);
+
+            const double rn = static_cast<double>(r) / 255.0;
+            const double gn = static_cast<double>(g) / 255.0;
+            const double bn = static_cast<double>(b) / 255.0;
+            const double yn = lum / 255.0;
+            const double wc = rn - bn;
+            const double gm = gn - 0.5 * (rn + bn);
+            ZoneAccum& za = (yn < 0.30) ? z_sh : (yn <= 0.70 ? z_mid : z_hi);
+            ++za.count;
+            za.sum_wc += wc;
+            za.sum_gm += gm;
+
+            const double cmax = std::max({rn, gn, bn});
+            const double cmin = std::min({rn, gn, bn});
+            const double delta = cmax - cmin;
+            const double sat = (cmax > 1e-6) ? (delta / cmax) : 0.0;
+            if (sat >= 0.12 && cmax >= 0.08 && delta > 1e-6) {
+                double hue_deg = 0.0;
+                if (cmax == rn) {
+                    hue_deg = 60.0 * std::fmod(((gn - bn) / delta) + 6.0, 6.0);
+                } else if (cmax == gn) {
+                    hue_deg = 60.0 * (((bn - rn) / delta) + 2.0);
+                } else {
+                    hue_deg = 60.0 * (((rn - gn) / delta) + 4.0);
+                }
+                if (hue_deg < 0.0) hue_deg += 360.0;
+                const size_t h_idx = static_cast<size_t>(std::floor(std::fmod(hue_deg + 15.0, 360.0) / 30.0)) % 12u;
+                ++hue_counts[h_idx];
+                ++sat_pixels;
+            }
 
             if (lum <= 4.0) ++clip_blk;
             if (lum >= 251.0) ++clip_wht;
@@ -991,6 +1030,37 @@ VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t h
     sc.clipped_g_pct = static_cast<double>(clip_g) / n_d * 100.0;
     sc.clipped_b_pct = static_cast<double>(clip_b) / n_d * 100.0;
 
+    auto finish_zone = [n_d](const ZoneAccum& z) -> LumaZoneCast {
+        LumaZoneCast out;
+        out.pixel_pct = static_cast<double>(z.count) / n_d * 100.0;
+        if (z.count > 0) {
+            out.warm_cool = z.sum_wc / static_cast<double>(z.count);
+            out.green_magenta = z.sum_gm / static_cast<double>(z.count);
+        }
+        return out;
+    };
+    sc.shadows_cast = finish_zone(z_sh);
+    sc.midtones_cast = finish_zone(z_mid);
+    sc.highlights_cast = finish_zone(z_hi);
+
+    static constexpr const char* kHueNames[12] = {
+        "red", "orange", "yellow", "yellow_green", "green", "cyan_green",
+        "cyan", "sky_blue", "blue", "purple", "magenta", "rose"
+    };
+    sc.neutral_pixel_pct = static_cast<double>(sampled - sat_pixels) / n_d * 100.0;
+    sc.hue_distribution_12.clear();
+    sc.hue_distribution_12.reserve(12);
+    size_t top_hue_idx = 0;
+    uint64_t top_hue_cnt = 0;
+    for (size_t i = 0; i < 12; ++i) {
+        const double pct = (sat_pixels > 0) ? (static_cast<double>(hue_counts[i]) / static_cast<double>(sat_pixels) * 100.0) : 0.0;
+        sc.hue_distribution_12.push_back({kHueNames[i], pct});
+        if (hue_counts[i] > top_hue_cnt) {
+            top_hue_cnt = hue_counts[i];
+            top_hue_idx = i;
+        }
+    }
+
     const double avg_rgb = (sc.mean_r + sc.mean_g + sc.mean_b) / 3.0;
     const double dr = sc.mean_r - avg_rgb;
     const double dg = sc.mean_g - avg_rgb;
@@ -1011,6 +1081,40 @@ VideoScopes compute_video_scopes(const uint8_t* rgba, uint32_t width, uint32_t h
     } else {
         sc.color_cast = (db > 0.12) ? "blue" : "cool";
     }
+
+    // Build concise 1-sentence LLM diagnostic summary.
+    auto describe_zone = [](const char* label, const LumaZoneCast& z) -> std::string {
+        if (z.pixel_pct < 3.0) return "";
+        if (std::abs(z.warm_cool) < 0.05 && std::abs(z.green_magenta) < 0.04) return "";
+        std::string s = std::string(label) + " lean ";
+        if (std::abs(z.warm_cool) >= std::abs(z.green_magenta)) {
+            s += (z.warm_cool > 0.0) ? "warm" : "cool";
+        } else {
+            s += (z.green_magenta > 0.0) ? "green" : "magenta";
+        }
+        return s;
+    };
+    const std::string exp_label = (sc.mean_luma < 0.28) ? "underexposed/dark"
+        : ((sc.mean_luma > 0.72) ? "bright/high-key" : "well-exposed");
+    std::string tone_note;
+    for (const auto& ztxt : {describe_zone("shadows", sc.shadows_cast),
+                             describe_zone("midtones", sc.midtones_cast),
+                             describe_zone("highlights", sc.highlights_cast)}) {
+        if (ztxt.empty()) continue;
+        if (!tone_note.empty()) tone_note += ", ";
+        tone_note += ztxt;
+    }
+    if (tone_note.empty()) tone_note = "tonal balance is neutral across shadows/midtones/highlights";
+    std::string hue_note = (sat_pixels > 0 && top_hue_cnt * 100 >= sat_pixels * 15)
+        ? (std::string("dominant hue is ") + kHueNames[top_hue_idx] + " (" +
+           std::to_string(static_cast<int>(std::lround(sc.hue_distribution_12[top_hue_idx].pct))) + "% of saturated pixels)")
+        : "mostly neutral/achromatic palette";
+    std::string clip_note;
+    if (sc.clipped_white_pct > 2.0) clip_note = "; highlight clipping detected";
+    else if (sc.clipped_black_pct > 8.0) clip_note = "; crushed blacks detected";
+    sc.summary = "Frame is " + exp_label + " (mean luma " +
+                 std::to_string(static_cast<int>(std::lround(sc.mean_luma * 100.0))) + "%), " +
+                 tone_note + ", " + hue_note + clip_note + ".";
     return sc;
 }
 

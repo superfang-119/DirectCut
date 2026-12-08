@@ -5,12 +5,20 @@
 #include <unordered_set>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #else
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 extern char** environ;
 #endif
@@ -20,6 +28,249 @@ namespace fs = std::filesystem;
 namespace directcut {
 
 using namespace mcp_detail;
+
+namespace {
+
+struct ValidatedDownloadTarget {
+    std::string scheme;
+    std::string host;
+    int port = 443;
+    std::string pinned_ip;
+    bool is_loopback = false;
+};
+
+bool is_ipv4_loopback(uint32_t ip_be) {
+    const uint32_t ip = ntohl(ip_be);
+    return ((ip >> 24) & 0xFFu) == 127u;
+}
+
+bool is_ipv4_non_public(uint32_t ip_be) {
+    const uint32_t ip = ntohl(ip_be);
+    const uint32_t a = (ip >> 24) & 0xFFu;
+    const uint32_t b = (ip >> 16) & 0xFFu;
+    const uint32_t c = (ip >> 8) & 0xFFu;
+    if (a == 0u) return true;                             // 0.0.0.0/8
+    if (a == 10u) return true;                            // 10.0.0.0/8 (RFC1918)
+    if (a == 100u && (b >= 64u && b <= 127u)) return true; // 100.64.0.0/10 (CGNAT)
+    if (a == 127u) return true;                           // 127.0.0.0/8 (Loopback)
+    if (a == 169u && b == 254u) return true;              // 169.254.0.0/16 (Link-local / Cloud metadata)
+    if (a == 172u && (b >= 16u && b <= 31u)) return true; // 172.16.0.0/12 (RFC1918)
+    if (a == 192u && b == 0u && c == 0u) return true;     // 192.0.0.0/24
+    if (a == 192u && b == 0u && c == 2u) return true;     // 192.0.2.0/24 (TEST-NET-1)
+    if (a == 192u && b == 168u) return true;              // 192.168.0.0/16 (RFC1918)
+    if (a == 198u && (b == 18u || b == 19u)) return true; // 198.18.0.0/15 (Benchmark)
+    if (a == 198u && b == 51u && c == 100u) return true;  // 198.51.100.0/24
+    if (a == 203u && b == 0u && c == 113u) return true;   // 203.0.113.0/24
+    if (a >= 224u) return true;                           // 224.0.0.0/4 Multicast & 240.0.0.0/4 Reserved
+    return false;
+}
+
+bool is_ipv6_loopback(const uint8_t b[16]) {
+    for (int i = 0; i < 15; ++i) if (b[i] != 0) return false;
+    return b[15] == 1;
+}
+
+bool is_ipv6_non_public(const uint8_t b[16]) {
+    bool all_zero = true;
+    for (int i = 0; i < 16; ++i) if (b[i] != 0) { all_zero = false; break; }
+    if (all_zero) return true;                    // ::
+    if (is_ipv6_loopback(b)) return true;         // ::1
+    if ((b[0] & 0xFEu) == 0xFCu) return true;     // fc00::/7 (ULA)
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true; // fe80::/10 (Link-local)
+    if (b[0] == 0xFFu) return true;               // ff00::/8 (Multicast)
+    // IPv4-mapped IPv6 ::ffff:a.b.c.d
+    bool is_v4_mapped = true;
+    for (int i = 0; i < 10; ++i) if (b[i] != 0) is_v4_mapped = false;
+    if (is_v4_mapped && b[10] == 0xFFu && b[11] == 0xFFu) {
+        uint32_t v4_be = 0;
+        std::memcpy(&v4_be, b + 12, 4);
+        return is_ipv4_non_public(v4_be);
+    }
+    return false;
+}
+
+std::string sanitize_error_paths(std::string msg, const fs::path& local_dir) {
+    const std::string d1 = path_to_generic_utf8(local_dir);
+    const std::string d2 = path_to_utf8(local_dir);
+    for (const auto& needle : {d1, d2}) {
+        if (needle.empty()) continue;
+        size_t pos = 0;
+        while ((pos = msg.find(needle, pos)) != std::string::npos) {
+            msg.replace(pos, needle.size(), "<downloads>");
+            pos += 11;
+        }
+    }
+    return msg;
+}
+
+ValidatedDownloadTarget validate_download_url_ssrf(const std::string& url, bool allow_local_loopback) {
+#ifdef _WIN32
+    static bool wsa_inited = []() {
+        WSADATA wd{};
+        return WSAStartup(MAKEWORD(2, 2), &wd) == 0;
+    }();
+    (void)wsa_inited;
+#endif
+    const std::string low = to_lower(url);
+    ValidatedDownloadTarget t;
+    size_t auth_start = 0;
+    if (low.rfind("https://", 0) == 0) {
+        t.scheme = "https";
+        t.port = 443;
+        auth_start = 8;
+    } else if (allow_local_loopback && low.rfind("http://", 0) == 0) {
+        t.scheme = "http";
+        t.port = 80;
+        auth_start = 7;
+    } else {
+        throw ToolError("url is needed: an https link to the audio file.");
+    }
+
+    const size_t auth_end = url.find_first_of("/?#", auth_start);
+    const std::string authority = (auth_end == std::string::npos)
+        ? url.substr(auth_start)
+        : url.substr(auth_start, auth_end - auth_start);
+    if (authority.empty() || authority.find('@') != std::string::npos) {
+        throw ToolError("Rejected unsafe download URL authority.");
+    }
+
+    std::string host;
+    std::string port_str;
+    if (authority.front() == '[') {
+        const auto rb = authority.find(']');
+        if (rb == std::string::npos || rb <= 1) throw ToolError("Invalid IPv6 host in download URL.");
+        host = authority.substr(1, rb - 1);
+        if (rb + 1 < authority.size()) {
+            if (authority[rb + 1] != ':') throw ToolError("Invalid port syntax in download URL.");
+            port_str = authority.substr(rb + 2);
+        }
+    } else {
+        const auto colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            host = authority.substr(0, colon);
+            port_str = authority.substr(colon + 1);
+        } else {
+            host = authority;
+        }
+    }
+    if (host.empty() || host.front() == '.' || host.back() == '.') {
+        throw ToolError("Invalid host in download URL.");
+    }
+    if (!port_str.empty()) {
+        int pv = 0;
+        for (char ch : port_str) {
+            if (ch < '0' || ch > '9') throw ToolError("Invalid port in download URL.");
+            pv = pv * 10 + (ch - '0');
+            if (pv > 65535) throw ToolError("Port out of range in download URL.");
+        }
+        if (pv < 1) throw ToolError("Port out of range in download URL.");
+        t.port = pv;
+    }
+    t.host = to_lower(host);
+
+    // Block localhost / .local / .internal hostnames immediately unless test loopback override is explicitly set.
+    const bool is_local_name = (t.host == "localhost" || t.host == "127.0.0.1" || t.host == "::1" ||
+                                (t.host.size() > 6 && t.host.substr(t.host.size() - 6) == ".local") ||
+                                (t.host.size() > 9 && t.host.substr(t.host.size() - 9) == ".internal"));
+    if (is_local_name && !(allow_local_loopback && (t.host == "localhost" || t.host == "127.0.0.1" || t.host == "::1"))) {
+        throw ToolError("Blocked non-public download host (SSRF protection): " + t.host);
+    }
+
+    // Fast literal IP check before DNS lookup (blocks private/link-local/metadata IPs offline without needing DNS).
+    in_addr v4_lit{};
+    if (inet_pton(AF_INET, t.host.c_str(), &v4_lit) == 1) {
+        const bool lb = is_ipv4_loopback(v4_lit.s_addr);
+        if (is_ipv4_non_public(v4_lit.s_addr) && !(allow_local_loopback && lb)) {
+            throw ToolError("Blocked private/non-public IPv4 address (SSRF protection): " + t.host);
+        }
+        t.pinned_ip = t.host;
+        t.is_loopback = lb;
+        return t;
+    }
+    in6_addr v6_lit{};
+    if (inet_pton(AF_INET6, t.host.c_str(), &v6_lit) == 1) {
+        const bool lb = is_ipv6_loopback(v6_lit.s6_addr);
+        if (is_ipv6_non_public(v6_lit.s6_addr) && !(allow_local_loopback && lb)) {
+            throw ToolError("Blocked private/non-public IPv6 address (SSRF protection): " + t.host);
+        }
+        t.pinned_ip = t.host;
+        t.is_loopback = lb;
+        return t;
+    }
+
+    // Resolve DNS and inspect EVERY returned IP address to block private/loopback/link-local targets.
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    const std::string port_s = std::to_string(t.port);
+    if (getaddrinfo(t.host.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) {
+        throw ToolError("Failed to resolve download host: " + t.host);
+    }
+    struct AddrGuard { addrinfo* p; ~AddrGuard() { if (p) freeaddrinfo(p); } } ag{res};
+
+    std::string chosen_ip;
+    bool chosen_loopback = false;
+    for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+        char ipbuf[INET6_ADDRSTRLEN]{};
+        if (cur->ai_family == AF_INET) {
+            const auto* sa = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+            inet_ntop(AF_INET, &sa->sin_addr, ipbuf, sizeof(ipbuf));
+            const bool lb = is_ipv4_loopback(sa->sin_addr.s_addr);
+            if (is_ipv4_non_public(sa->sin_addr.s_addr) && !(allow_local_loopback && lb)) {
+                throw ToolError("Blocked private/non-public IP resolution (SSRF protection) for host: " + t.host);
+            }
+            if (chosen_ip.empty()) { chosen_ip = ipbuf; chosen_loopback = lb; }
+        } else if (cur->ai_family == AF_INET6) {
+            const auto* sa6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
+            inet_ntop(AF_INET6, &sa6->sin6_addr, ipbuf, sizeof(ipbuf));
+            const bool lb = is_ipv6_loopback(sa6->sin6_addr.s6_addr);
+            if (is_ipv6_non_public(sa6->sin6_addr.s6_addr) && !(allow_local_loopback && lb)) {
+                throw ToolError("Blocked private/non-public IPv6 resolution (SSRF protection) for host: " + t.host);
+            }
+            if (chosen_ip.empty()) { chosen_ip = ipbuf; chosen_loopback = lb; }
+        }
+    }
+    if (chosen_ip.empty()) {
+        throw ToolError("No usable public IP address resolved for host: " + t.host);
+    }
+    t.pinned_ip = chosen_ip;
+    t.is_loopback = chosen_loopback;
+    return t;
+}
+
+std::string resolve_redirect_url(const std::string& base_url, const std::string& location) {
+    const std::string loc = trim_str(location);
+    if (loc.empty()) return "";
+    const std::string low_loc = to_lower(loc);
+    if (low_loc.rfind("https://", 0) == 0 || low_loc.rfind("http://", 0) == 0) {
+        return loc;
+    }
+    const auto scheme_sep = base_url.find("://");
+    if (scheme_sep == std::string::npos) return "";
+    const std::string scheme = base_url.substr(0, scheme_sep);
+    if (loc.rfind("//", 0) == 0) {
+        return scheme + ":" + loc;
+    }
+    const size_t auth_start = scheme_sep + 3;
+    const size_t path_start = base_url.find_first_of("/?#", auth_start);
+    const std::string origin = (path_start == std::string::npos) ? base_url : base_url.substr(0, path_start);
+    if (loc.front() == '/') {
+        return origin + loc;
+    }
+    std::string base_dir = "/";
+    if (path_start != std::string::npos && base_url[path_start] == '/') {
+        const size_t q_pos = base_url.find_first_of("?#", path_start);
+        const std::string base_path = (q_pos == std::string::npos)
+            ? base_url.substr(path_start)
+            : base_url.substr(path_start, q_pos - path_start);
+        const auto last_slash = base_path.rfind('/');
+        if (last_slash != std::string::npos) base_dir = base_path.substr(0, last_slash + 1);
+    }
+    return origin + base_dir + loc;
+}
+
+} // namespace
 
 std::string McpEngine::format_download_source_entry(
     const std::string& filename,
@@ -220,7 +471,17 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 folder_assignments[item.folder_name].push_back(aid);
                 if (!item.folder_disk_path.empty()) folder_disk_paths[item.folder_name] = item.folder_disk_path;
             }
-            imported.push_back(asset_to_mcp_json_locked(asset, false));
+            nlohmann::json aj = asset_to_mcp_json_locked(asset, false);
+            if (probed.asset.kind == MediaKind::Video) {
+                aj["is_vfr"] = probed.is_vfr;
+                aj["vfr_ratio"] = round3(probed.vfr_ratio);
+                if (probed.is_vfr) {
+                    aj["avg_fps"] = round3(probed.avg_fps);
+                    aj["r_fps"] = round3(probed.r_fps);
+                    aj["vfr_note"] = probed.vfr_note;
+                }
+            }
+            imported.push_back(std::move(aj));
         }
 
         // Automatically mirror imported directory hierarchy (with bound diskPath) into project.folders.
@@ -265,12 +526,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     // ---- 5. download_media ----
     if (name == "download_media") {
         const std::string url = trim_str(args.value("url", ""));
-        if (url.rfind("https://", 0) != 0) throw ToolError("url is needed: an https link to the audio file.");
         for (unsigned char ch : url) {
             if (ch <= 0x20 || ch == 0x7F || ch == '"' || ch == '\'' || ch == '\r' || ch == '\n') {
                 throw ToolError("Invalid control or quote character in url.");
             }
         }
+        const bool allow_local_dl = (get_env_directcut("ALLOW_LOCAL_DOWNLOAD") == "1");
+        const auto initial_target = validate_download_url_ssrf(url, allow_local_dl);
+        const bool initial_was_https = (initial_target.scheme == "https");
+
         fs::path dl_dir = utf8_to_path(ai_cache_root()) / "Downloads";
         std::error_code ec;
         fs::create_directories(dl_dir, ec);
@@ -318,10 +582,18 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             }
         } guard{tmp_dst, hdr_dst, false};
 
-        int rc = -1;
         constexpr uint64_t kMaxBytes = 200ULL * 1024ULL * 1024ULL;
+        constexpr int kMaxRedirects = 5;
+
+        auto run_single_curl_hop = [&](const std::string& hop_url, const ValidatedDownloadTarget& hop_target) -> int {
+            const std::string pin_arg = hop_target.host + ":" + std::to_string(hop_target.port) + ":" +
+                (hop_target.pinned_ip.find(':') != std::string::npos ? ("[" + hop_target.pinned_ip + "]") : hop_target.pinned_ip);
+            const std::string proto_allow = (allow_local_dl && hop_target.is_loopback) ? "=http,https" : "=https";
+            int hop_rc = -1;
+            std::error_code rm_ec;
+            fs::remove(tmp_dst, rm_ec);
+            fs::remove(hdr_dst, rm_ec);
 #ifdef _WIN32
-        {
             auto quote_warg = [](const std::wstring& s) -> std::wstring {
                 std::wstring out = L"\"";
                 size_t backslashes = 0;
@@ -357,16 +629,21 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 if (fs::exists(sys_curl, ec)) curl_exe = sys_curl.wstring();
             }
 
+            // No `-L` auto-redirect: every 3xx hop is validated through validate_download_url_ssrf() and re-pinned.
             const std::vector<std::wstring> wargs = {
                 curl_exe,
-                L"-fLsS",
+                L"-sS",
+                L"--proto", utf8_to_wide(proto_allow),
+                L"--resolve", utf8_to_wide(pin_arg),
                 L"--retry", L"2",
-                L"--connect-timeout", L"15",
-                L"--max-time", L"60",
+                L"--connect-timeout", L"10",
+                L"--speed-time", L"15",
+                L"--speed-limit", L"1024",
+                L"--max-time", L"90",
                 L"--max-filesize", L"209715200",
                 L"-D", hdr_dst.wstring(),
                 L"-o", tmp_dst.wstring(),
-                L"--", utf8_to_wide(url)
+                L"--", utf8_to_wide(hop_url)
             };
             std::wstring cmdline;
             for (size_t i = 0; i < wargs.size(); ++i) {
@@ -382,24 +659,26 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                     nullptr, nullptr, FALSE,
                     CREATE_NO_WINDOW,
                     nullptr, nullptr, &si, &pi)) {
-                const DWORD wr = WaitForSingleObject(pi.hProcess, 65000);
+                const DWORD wr = WaitForSingleObject(pi.hProcess, 95000);
                 if (wr == WAIT_TIMEOUT) {
                     TerminateProcess(pi.hProcess, 1);
-                    rc = -2;
+                    hop_rc = -2;
                 } else {
                     DWORD exit_code = 1;
-                    if (GetExitCodeProcess(pi.hProcess, &exit_code)) rc = static_cast<int>(exit_code);
+                    if (GetExitCodeProcess(pi.hProcess, &exit_code)) hop_rc = static_cast<int>(exit_code);
                 }
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
             }
-        }
 #else
-        {
             std::vector<std::string> sargs = {
-                "curl", "-fLsS", "--retry", "2", "--connect-timeout", "15",
-                "--max-time", "60", "--max-filesize", "209715200",
-                "-D", hdr_dst.string(), "-o", tmp_dst.string(), "--", url
+                "curl", "-sS",
+                "--proto", proto_allow,
+                "--resolve", pin_arg,
+                "--retry", "2", "--connect-timeout", "10",
+                "--speed-time", "15", "--speed-limit", "1024",
+                "--max-time", "90", "--max-filesize", "209715200",
+                "-D", hdr_dst.string(), "-o", tmp_dst.string(), "--", hop_url
             };
             std::vector<char*> argv;
             argv.reserve(sargs.size() + 1);
@@ -408,12 +687,73 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             pid_t pid = 0;
             if (posix_spawnp(&pid, "curl", nullptr, nullptr, argv.data(), environ) == 0) {
                 int status = 0;
-                if (waitpid(pid, &status, 0) >= 0 && WIFEXITED(status)) rc = WEXITSTATUS(status);
+                if (waitpid(pid, &status, 0) >= 0 && WIFEXITED(status)) hop_rc = WEXITSTATUS(status);
             }
-        }
 #endif
-        if (rc != 0 || !fs::exists(tmp_dst, ec)) {
-            throw ToolError("Couldn't download audio from " + url);
+            return hop_rc;
+        };
+
+        auto parse_hop_headers = [&]() -> std::pair<int, std::string> {
+            int status_code = 0;
+            std::string location;
+            if (!fs::exists(hdr_dst, ec)) return {0, ""};
+            std::ifstream hfs(hdr_dst, std::ios::binary);
+            std::string hline;
+            while (std::getline(hfs, hline)) {
+                const std::string tr = trim_str(hline);
+                if (tr.rfind("HTTP/", 0) == 0) {
+                    const auto sp = tr.find(' ');
+                    if (sp != std::string::npos) {
+                        try { status_code = std::stoi(trim_str(tr.substr(sp + 1))); } catch (...) { status_code = 0; }
+                    }
+                    location.clear();
+                    continue;
+                }
+                const std::string low_h = to_lower(tr);
+                if (low_h.rfind("location:", 0) == 0) {
+                    location = trim_str(tr.substr(9));
+                }
+            }
+            return {status_code, location};
+        };
+
+        std::string cur_url = url;
+        ValidatedDownloadTarget cur_target = initial_target;
+        int final_status = 0;
+        for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+            if (hop > 0) {
+                for (unsigned char ch : cur_url) {
+                    if (ch <= 0x20 || ch == 0x7F || ch == '"' || ch == '\'' || ch == '\r' || ch == '\n') {
+                        throw ToolError("Rejected unsafe redirect URL.");
+                    }
+                }
+                cur_target = validate_download_url_ssrf(cur_url, allow_local_dl);
+                if (initial_was_https && cur_target.scheme != "https" && !(allow_local_dl && cur_target.is_loopback)) {
+                    throw ToolError("Blocked insecure HTTPS-to-HTTP redirect (SSRF protection).");
+                }
+            }
+            const int hop_rc = run_single_curl_hop(cur_url, cur_target);
+            if (hop_rc != 0) {
+                const std::string stage_msg = (hop_rc == -2) ? "Download timed out" : "Couldn't download audio";
+                throw ToolError(sanitize_error_paths(stage_msg + " from host " + cur_target.host + " (code " + std::to_string(hop_rc) + ").", dl_dir));
+            }
+            const auto [st, loc] = parse_hop_headers();
+            final_status = st;
+            const bool is_redir = (st == 301 || st == 302 || st == 303 || st == 307 || st == 308);
+            if (is_redir && !loc.empty()) {
+                if (hop == kMaxRedirects) {
+                    throw ToolError("Too many HTTP redirects (> 5) while downloading audio.");
+                }
+                const std::string next_url = resolve_redirect_url(cur_url, loc);
+                if (next_url.empty()) throw ToolError("Invalid redirect Location header.");
+                cur_url = next_url;
+                continue;
+            }
+            break;
+        }
+        if (final_status < 200 || final_status >= 300 || !fs::exists(tmp_dst, ec)) {
+            throw ToolError(sanitize_error_paths(
+                "Couldn't download audio from host " + cur_target.host + " (HTTP " + std::to_string(final_status) + ").", dl_dir));
         }
 
         // 1. Validate size <= 200 MB.
@@ -1406,6 +1746,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
             {"threshold_db", round3(rep.threshold_db)},
             {"min_silence_sec", round3(rep.min_silence_sec)},
             {"padding_sec", round3(rep.padding_sec)},
+            {"vad_backend", rep.vad_backend},
             {"clips_processed", rep.clips_processed},
             {"segments_removed", rep.segments_removed},
             {"removed_seconds", round3(rep.removed_seconds)},
@@ -1625,12 +1966,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
         nlohmann::json words_j = nlohmann::json::array();
         for (size_t i = 0; i < std::min<size_t>(tres.transcript.words.size(), 200); ++i) {
             const auto& w = tres.transcript.words[i];
-            words_j.push_back({{"start", round3(w.start)}, {"end", round3(w.end)}, {"text", w.text}});
+            nlohmann::json wj = {{"start", round3(w.start)}, {"end", round3(w.end)}, {"text", w.text}};
+            if (w.speaker.has_value() && !w.speaker->empty()) wj["speaker"] = *w.speaker;
+            words_j.push_back(std::move(wj));
         }
         return json_content({
             {"ok", tres.ok},
             {"status", tres.status},
             {"backend", tres.backend},
+            {"vad_backend", tres.vad_backend},
             {"model_used", tres.model_used},
             {"note", tres.note},
             {"asset_id", target_asset_id},
@@ -1682,7 +2026,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 {"whisper", ""},
                 {"face_onnx", ""},
                 {"vision_onnx", ""},
-                {"aesthetic_onnx", ""}
+                {"aesthetic_onnx", ""},
+                {"vad_onnx", ""}
             };
             for (const auto& [k, v] : snap.active) active_j[k] = v;
 

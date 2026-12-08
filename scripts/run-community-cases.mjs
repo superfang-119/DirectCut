@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DirectCut v1.8.0 — Real-World Community Cases Runner
+ * DirectCut v1.9.0 — Real-World Community Cases Runner
  *
  * Reproduces 5 real workflows collected from the community
  * directly against DirectCut's live Streamable HTTP MCP endpoints:
@@ -116,7 +116,7 @@ function createMcpClient(endpoint) {
   async function init(clientName = 'CommunityCasesRunner') {
     const r = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: clientName, version: '1.2.0' }
+      clientInfo: { name: clientName, version: '1.9.0' }
     })
     return r.data?.result
   }

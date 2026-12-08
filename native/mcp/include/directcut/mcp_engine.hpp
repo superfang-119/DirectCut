@@ -221,6 +221,14 @@ private:
         DispatchResult& meta
     );
 
+    std::optional<nlohmann::json> dispatch_v190_tools_locked(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name,
+        DraftSession* draft,
+        DispatchResult& meta
+    );
+
     nlohmann::json compute_draft_diff_locked(const std::string& token) const;
     nlohmann::json project_to_mcp_json_locked(const Project& p, double ph) const;
     nlohmann::json clip_to_mcp_json_locked(const Clip& c, const Project& p) const;

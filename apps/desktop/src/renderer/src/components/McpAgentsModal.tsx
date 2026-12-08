@@ -78,7 +78,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
   }
 
   return (
-    <div className="modal-backdrop" onClick={() => { if (!busyId) onClose() }}>
+    <div className="modal-backdrop" data-shortcut-surface="modal" onClick={() => { if (!busyId) onClose() }}>
       <div
         ref={dialogRef}
         tabIndex={-1}
@@ -92,7 +92,7 @@ export const McpAgentsModal: React.FC<McpAgentsModalProps> = ({ status, language
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>{ex.mcpTitle}</div>
             <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
-              {ex.mcpSubtitle} ({status?.toolCount ?? 65} MCP)
+              {ex.mcpSubtitle} ({status?.toolCount ?? 77} MCP)
             </div>
           </div>
           <button className="tool-btn" onClick={onClose} title={tr.close}>

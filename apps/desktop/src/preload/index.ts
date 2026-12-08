@@ -310,7 +310,21 @@ const api = {
 
   listCaseLibrary: () => ipcRenderer.invoke('cases:list'),
   loadCaseTemplate: (caseId: string, mode: 'direct' | 'animated' = 'direct') =>
-    ipcRenderer.invoke('cases:load', caseId, mode)
+    ipcRenderer.invoke('cases:load', caseId, mode),
+
+  // v1.9.0: Wave 1 native tool bridges (script_edit, transcript_edit, verify_export_qa, view_contact_sheet, manage_versions)
+  callMcpTool: (toolName: string, args: Record<string, unknown> = {}) =>
+    ipcRenderer.invoke('mcp:call-tool', toolName, args),
+  versionsAction: (req: {
+    action: 'list' | 'save' | 'restore' | 'delete'
+    projectKey?: string
+    projectPath?: string
+    projectTitle?: string
+    roomJson?: string
+    versionId?: string
+    name?: string
+    kind?: 'manual' | 'auto'
+  }) => ipcRenderer.invoke('versions:action', req)
 }
 
 contextBridge.exposeInMainWorld('directCut', api)

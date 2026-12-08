@@ -8,6 +8,7 @@
 #include "directcut/mcp_engine.hpp"
 #include "directcut/project_health.hpp"
 #include "directcut/room_io.hpp"
+#include "directcut/script_edit.hpp"
 #include "directcut/text_renderer.hpp"
 
 #include <algorithm>

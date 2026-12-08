@@ -4,6 +4,7 @@ add_library(directcut_media STATIC
     src/scrub_cache.cpp
     src/text_renderer.cpp
     src/media_exporter.cpp
+    src/export_qa.cpp
 )
 
 target_include_directories(directcut_media PUBLIC

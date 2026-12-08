@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -23,6 +23,7 @@ import {
   makeRoomForTransitions,
   normalizeCaptionStyle,
   normalizeLoadedProject,
+  normalizeMagicHistory,
   normalizeMediaFolderDiskPath,
   normalizeModelRegistryData,
   pullLeftAvoidingObstacles,
@@ -73,6 +74,8 @@ import {
 } from '../../../../../../../scripts/release.mjs'
 import {
   buildMcpAboutPayload,
+  classifyProjectLoadError,
+  computeProjectContentHash,
   mapMagicEngineToProvider,
   mapProviderToMagicEngine,
   mergeExportQueueSnapshots,
@@ -80,6 +83,37 @@ import {
   normalizePreviewBackendLabel,
   resolveShortcutActionId
 } from '../../../../shared/mcpBridgeHelpers.ts'
+import {
+  CLAUDE_CLI_DISALLOWED_BUILTIN_TOOLS,
+  STATIC_EDITOR_SYSTEM_PREFIX,
+  buildClaudeCliArgs,
+  buildMultimodalImageFollowupMessage,
+  buildPartialProposalProject,
+  buildPrefixCachedSystemPrompt,
+  compactConversationMessages,
+  countClaudeStreamToolDelta,
+  createAutoVerifyStateMachine,
+  extractMcpToolPayload,
+  isLikelyVisionCapableModel,
+  redactSensitiveText,
+  stripMagicHistoryForRollback,
+  type OrchestratorChatMessage
+} from '../../../../shared/magicLoopHelpers.ts'
+import {
+  ALL_AGENT_CLIENT_IDS,
+  isJsonMcpServerRegistered,
+  removeJsonMcpServerAtomic,
+  resolveAgentConfigPath,
+  upsertJsonMcpServerAtomic
+} from '../../../../shared/agentConfigHelpers.ts'
+import {
+  FileVersionStore,
+  MAX_AUTO_VERSIONS,
+  computeProjectVersionKey,
+  isSafeVersionFilename,
+  resolveSafeVersionFilePath
+} from '../../../../shared/versionStoreHelpers.ts'
+import { isShortcutAllowedOnSurface, resolveShortcutSurface } from '../../../../shared/shortcutSurface.ts'
 import {
   BRAND_APP_ID,
   BRAND_MCP_BUILTIN_NAME,
@@ -1024,13 +1058,13 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
     assert.equal(j1?.progress, 0.75)
     assert.equal(j1?.filename, 'cut.mp4')
 
-    const about = buildMcpAboutPayload('1.8.0', { addonLoaded: true, version: '1.8.0' })
+    const about = buildMcpAboutPayload('1.9.0', { addonLoaded: true, version: '1.9.0' })
     assert.equal(about.ok, true)
     assert.equal(about.app_name, 'DirectCut')
     assert.equal(about.name, 'DirectCut')
     assert.equal(about.repository, 'https://github.com/superfang-119/OpenEditroom')
-    assert.equal(about.version, '1.8.0')
-    assert.equal(about.mcp_tools, 72)
+    assert.equal(about.version, '1.9.0')
+    assert.equal(about.mcp_tools, 77)
     assert.equal(about.ffmpeg_lgpl_dynamic, true)
 
     const validShortcutIds = new Set([
@@ -1124,5 +1158,401 @@ describe('Phase 0 DirectCut brand constants & backward-compatible migration help
     assert.equal(isSupportedProjectFilePath('/tmp/legacy.CutPlay'), true)
     assert.equal(isSupportedProjectFilePath('clip.mp4'), false)
     assert.equal(isSupportedProjectFilePath(''), false)
+  })
+})
+
+describe('Wave 1 (v1.9.0) AI loop hardening, 3-layer compaction, auto-verify, versions, 6 agents & surface scoping', () => {
+  it('preserves KV Prefix Cache ordering (static prefix first, dynamic workspace & user request last) and hardens Claude CLI tools', () => {
+    const p1 = buildPrefixCachedSystemPrompt('Current playhead: 1.00s', 'Cut silences')
+    const p2 = buildPrefixCachedSystemPrompt('Current playhead: 9.50s', 'Apply warm grade')
+    assert.ok(p1.startsWith(STATIC_EDITOR_SYSTEM_PREFIX))
+    assert.ok(p2.startsWith(STATIC_EDITOR_SYSTEM_PREFIX))
+    assert.equal(p1.slice(0, STATIC_EDITOR_SYSTEM_PREFIX.length), p2.slice(0, STATIC_EDITOR_SYSTEM_PREFIX.length))
+    assert.ok(p1.indexOf('--- Dynamic Workspace Snapshot ---') > STATIC_EDITOR_SYSTEM_PREFIX.length - 1)
+    assert.ok(p1.indexOf('--- User Request ---') > p1.indexOf('--- Dynamic Workspace Snapshot ---'))
+    assert.ok(p1.endsWith('Cut silences'))
+
+    const cliArgs = buildClaudeCliArgs({ mcpUrl: 'http://127.0.0.1:47920/mcp?draft=abc', effort: 'high' })
+    assert.ok(cliArgs.includes('--disallowedTools'))
+    for (const tool of CLAUDE_CLI_DISALLOWED_BUILTIN_TOOLS) {
+      assert.ok(cliArgs.includes(tool), `Claude CLI must block built-in tool ${tool}`)
+    }
+    assert.ok(cliArgs.includes('mcp__directcut-builtin__export'))
+    assert.ok(cliArgs.includes('mcp__directcut-builtin__save_project'))
+  })
+
+  it('runs 3-layer Context Compaction preserving UUIDs/paths & externalizing redacted oversized artifacts', () => {
+    const clipUuid = '123e4567-e89b-12d3-a456-426614174000'
+    const assetUuid = '987fcdeb-51a2-43d1-9012-111122223333'
+    const secretPayload =
+      'Header summary line\n' +
+      'x'.repeat(260) +
+      `\nclip=${clipUuid} asset=${assetUuid} path=C:\\Media\\interview_01.mp4 Authorization: Bearer supersecrettoken12345 api_key=sk-ant-secretvalue999999`
+
+    const savedArtifacts = new Map<string, string>()
+    const messages: OrchestratorChatMessage[] = [
+      { role: 'system', content: STATIC_EDITOR_SYSTEM_PREFIX },
+      { role: 'tool', tool_call_id: 't1', name: 'get_project', content: secretPayload + 'y'.repeat(3200) },
+      { role: 'tool', tool_call_id: 't2', name: 'list_media', content: 'recent-1' },
+      { role: 'tool', tool_call_id: 't3', name: 'get_scopes', content: 'recent-2' }
+    ]
+
+    const res = compactConversationMessages(messages, {
+      keepRecentTools: 2,
+      artifactThresholdChars: 1000,
+      writeArtifact: (id, body) => {
+        savedArtifacts.set(id, body)
+        return id
+      }
+    })
+
+    assert.equal(res.compactedCount, 1)
+    assert.ok(res.preservedIdCount >= 2)
+    const compactedTool = res.messages[1]
+    assert.equal(compactedTool.role, 'tool')
+    if (compactedTool.role === 'tool') {
+      assert.ok(compactedTool.content.startsWith('[compacted get_project'))
+      assert.ok(compactedTool.content.includes(clipUuid), 'UUID must survive Layer 2 compaction')
+      assert.ok(compactedTool.content.includes(assetUuid), 'Asset UUID must survive Layer 2 compaction')
+      assert.ok(compactedTool.content.includes('C:\\Media\\interview_01.mp4'), 'Media path must survive compaction')
+    }
+    assert.equal(savedArtifacts.size, 1)
+    const storedBody = Array.from(savedArtifacts.values())[0]
+    assert.equal(storedBody.includes('supersecrettoken12345'), false, 'Bearer token must be redacted')
+    assert.equal(storedBody.includes('sk-ant-secretvalue999999'), false, 'API key must be redacted')
+    assert.ok(redactSensitiveText('Bearer abcdefgh12345').includes('[REDACTED]'))
+  })
+
+  it('enforces autonomous self-verification once after timeline mutations and supports multimodal frame extraction', () => {
+    const sm = createAutoVerifyStateMachine()
+    // Read-only calls never trigger verification reminder
+    sm.recordToolCall('get_project', {}, true)
+    assert.equal(sm.evaluateBeforeFinish().needsVerification, false)
+
+    // After a mutation without post-mutation verify -> nudge once
+    sm.recordToolCall('add_clip', { asset_id: 'A1' }, true)
+    const d1 = sm.evaluateBeforeFinish()
+    assert.equal(d1.needsVerification, true)
+    assert.ok((d1.reminderMessage || '').includes('get_frame'))
+
+    // Never loops infinitely if nudged once already
+    assert.equal(sm.evaluateBeforeFinish().needsVerification, false)
+
+    // Verify step after mutation satisfies check immediately
+    const sm2 = createAutoVerifyStateMachine()
+    sm2.recordToolCall('script_edit', { action: 'apply' }, true)
+    sm2.recordToolCall('view_contact_sheet', { count: 6 }, true)
+    assert.equal(sm2.evaluateBeforeFinish().needsVerification, false)
+
+    // Multimodal MCP image extraction & vision detection
+    const mcpResp = JSON.stringify({
+      result: {
+        content: [
+          { type: 'text', text: '{"ok":true}' },
+          { type: 'image', mimeType: 'image/jpeg', data: 'QUJDRA==' }
+        ]
+      }
+    })
+    const payload = extractMcpToolPayload(mcpResp)
+    assert.equal(payload.ok, true)
+    assert.equal(payload.images.length, 1)
+    const followup = buildMultimodalImageFollowupMessage('view_contact_sheet', payload.images)
+    assert.equal(followup.content.length, 2)
+    assert.equal(isLikelyVisionCapableModel('gpt-4o-mini'), true)
+    assert.equal(isLikelyVisionCapableModel('qwen2.5-vl:7b'), true)
+    assert.equal(isLikelyVisionCapableModel('deepseek-r1:14b'), false)
+  })
+
+  it('merges partial proposal selections cleanly and detects stale timeline fingerprints', () => {
+    const base = {
+      clips: [
+        { id: 'c1', text: 'orig1' },
+        { id: 'c2', text: 'orig2' }
+      ]
+    }
+    const draftFinal = {
+      clips: [
+        { id: 'c1', text: 'edited1' },
+        { id: 'c3', text: 'added3' }
+      ]
+    }
+    // Accept only c1 edit & c3 add, reject c2 removal
+    const merged = buildPartialProposalProject(base, draftFinal, new Set(['c1', 'c3']))
+    assert.deepEqual(
+      merged.clips.map((c) => `${c.id}:${c.text}`),
+      ['c1:edited1', 'c2:orig2', 'c3:added3']
+    )
+
+    const h1 = computeProjectContentHash(JSON.stringify(base.clips))
+    const h2 = computeProjectContentHash(JSON.stringify(draftFinal.clips))
+    assert.notEqual(h1, h2)
+    assert.equal(classifyProjectLoadError({ code: 'ENOENT' }), 'missing')
+    assert.equal(classifyProjectLoadError({ code: 'EACCES' }), 'unreadable')
+    assert.equal(classifyProjectLoadError(new SyntaxError('bad json')), 'unreadable')
+  })
+
+  it('persists shared byte-compatible Version snapshots with manual pinning, 30-auto cap, SHA-256 dedup & pre-restore backup', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'dc-ver-test-'))
+    try {
+      const store = new FileVersionStore(tmpRoot, MAX_AUTO_VERSIONS)
+      const projKey = computeProjectVersionKey('C:\\Videos\\demo_cut.dcut')
+      const roomA = JSON.stringify({ version: 1, project: { clips: [{ id: 'c1', start: 0, duration: 4 }] } })
+      const roomB = JSON.stringify({ version: 1, project: { clips: [{ id: 'c1', start: 0, duration: 8 }] } })
+
+      // 1. Manual snapshot + SHA-256 dedup
+      const m1 = store.save({ projectKey: projKey, roomJson: roomA, name: 'Rough Cut', kind: 'manual', nowMs: 1000 })
+      assert.equal(m1.ok, true)
+      assert.equal(m1.deduplicated, false)
+      const dupAuto = store.save({ projectKey: projKey, roomJson: roomA, kind: 'auto', nowMs: 1005 })
+      assert.equal(dupAuto.deduplicated, true)
+
+      // 2. Verify byte-compatible C++ index.json schema (`projectKey` + `entries[]` with `createdAt`, `clipCount`, `duration`, `file`)
+      const indexJson = JSON.parse(readFileSync(join(store.getProjectDir(projKey), 'index.json'), 'utf8')) as {
+        version: number
+        projectKey: string
+        entries: Array<{ id: string; kind: string; file: string; clipCount: number; duration: number; createdAt: string }>
+      }
+      assert.equal(indexJson.version, 1)
+      assert.equal(indexJson.projectKey, projKey)
+      assert.equal(indexJson.entries.length, 1)
+      assert.equal(indexJson.entries[0].file, `${m1.snapshot.id}.room`)
+      assert.equal(indexJson.entries[0].clipCount, 1)
+      assert.equal(indexJson.entries[0].duration, 4)
+
+      // 3. Push 34 distinct auto milestones -> auto strictly capped at 30 while manual snapshot is NEVER evicted
+      for (let i = 0; i < 34; i++) {
+        const body = JSON.stringify({ version: 1, project: { clips: [{ id: `a${i}`, start: 0, duration: i + 1 }] } })
+        store.save({ projectKey: projKey, roomJson: body, kind: 'auto', nowMs: 2000 + i * 1000 })
+      }
+      const listed = store.list(projKey)
+      const manuals = listed.versions.filter((v) => v.kind === 'manual')
+      const autos = listed.versions.filter((v) => v.kind === 'auto')
+      assert.equal(manuals.length, 1, 'Manual snapshot must never be evicted')
+      assert.equal(manuals[0].id, m1.snapshot.id)
+      assert.equal(autos.length, 30, 'Auto milestones must roll strictly at 30')
+
+      // 4. Restore saves pre-restore safety backup first
+      const restored = store.restore({ projectKey: projKey, versionId: m1.snapshot.id, currentRoomJson: roomB })
+      assert.equal(restored.ok, true)
+      assert.equal(restored.room_json, roomA)
+      assert.ok(restored.backup_snapshot?.id, 'Pre-restore backup snapshot must be recorded')
+
+      // 5. Delete works cleanly
+      const del = store.delete(projKey, m1.snapshot.id)
+      assert.equal(del.ok, true)
+      assert.equal(store.list(projKey).versions.some((v) => v.id === m1.snapshot.id), false)
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves all 6 agent client config paths across platforms and writes JSON configs atomically while cleaning legacy openeditroom', () => {
+    assert.equal(ALL_AGENT_CLIENT_IDS.length, 6)
+    const env = { platform: 'win32' as const, homeDir: 'C:\\Users\\demo', appData: 'C:\\Users\\demo\\AppData\\Roaming' }
+    assert.ok(resolveAgentConfigPath('claudeCode', env).endsWith('.claude.json'))
+    assert.ok(resolveAgentConfigPath('codex', env).endsWith('config.toml'))
+    assert.ok(resolveAgentConfigPath('claudeDesktop', env).endsWith('claude_desktop_config.json'))
+    assert.ok(resolveAgentConfigPath('cursor', env).endsWith(join('.cursor', 'mcp.json')))
+    assert.ok(resolveAgentConfigPath('antigravity', env).endsWith(join('.gemini', 'antigravity', 'mcp_config.json')))
+    assert.ok(resolveAgentConfigPath('windsurf', env).endsWith(join('.codeium', 'windsurf', 'mcp_config.json')))
+
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'dc-agent-test-'))
+    try {
+      const cursorCfg = join(tmpRoot, '.cursor', 'mcp.json')
+      mkdirSync(join(tmpRoot, '.cursor'), { recursive: true })
+      writeFileSync(
+        cursorCfg,
+        JSON.stringify({ mcpServers: { openeditroom: { url: 'http://127.0.0.1:47920/mcp' }, keepMe: { url: 'http://localhost:9999' } } }),
+        'utf8'
+      )
+      upsertJsonMcpServerAtomic(cursorCfg, { url: 'http://127.0.0.1:47920/mcp' })
+      assert.equal(isJsonMcpServerRegistered(cursorCfg), true)
+      const afterUpsert = JSON.parse(readFileSync(cursorCfg, 'utf8')) as { mcpServers: Record<string, unknown> }
+      assert.ok(afterUpsert.mcpServers.directcut)
+      assert.equal('openeditroom' in afterUpsert.mcpServers, false, 'Legacy openeditroom key must be removed on connect')
+      assert.ok(afterUpsert.mcpServers.keepMe, 'Unrelated MCP servers must be preserved')
+
+      assert.equal(removeJsonMcpServerAtomic(cursorCfg), true)
+      assert.equal(isJsonMcpServerRegistered(cursorCfg), false)
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('isolates destructive timeline shortcuts via data-shortcut-surface and normalizes 8-model vad_onnx slot', () => {
+    const mediaChild = {
+      parentElement: {
+        getAttribute: (k: string) => (k === 'data-shortcut-surface' ? 'media' : null)
+      }
+    }
+    assert.equal(resolveShortcutSurface(mediaChild), 'media')
+    assert.equal(isShortcutAllowedOnSurface('deleteClips', 'media'), false)
+    assert.equal(isShortcutAllowedOnSurface('rippleDeleteClips', 'inspector'), false)
+    assert.equal(isShortcutAllowedOnSurface('deleteClips', 'modal'), false)
+    assert.equal(isShortcutAllowedOnSurface('deleteClips', 'transcript'), false)
+    assert.equal(isShortcutAllowedOnSurface('deleteClips', 'timeline'), true)
+    assert.equal(isShortcutAllowedOnSurface('playPause', 'media'), true)
+    assert.equal(isShortcutAllowedOnSurface('saveProject', 'modal'), true)
+    assert.equal(isShortcutAllowedOnSurface('undo', 'transcript'), true)
+
+    const reg8 = normalizeModelRegistryData({
+      version: 1,
+      mirror: 'official',
+      active: { vad_onnx: 'silero-vad' },
+      installed: {
+        'silero-vad': {
+          id: 'silero-vad',
+          kind: 'vad_onnx',
+          filename: 'silero_vad.onnx',
+          path: 'C:/Cache/Models/silero_vad.onnx',
+          bytes: 2300000,
+          sha256: 'abc',
+          installedAt: '2026-12-08T00:00:00Z'
+        }
+      }
+    })
+    assert.equal(reg8.active.vad_onnx, 'silero-vad')
+    assert.equal(reg8.installed['silero-vad']?.kind, 'vad_onnx')
+  })
+
+  it('prevents recursive O(2^N) magicHistory bloat, expands linkID & videoTracks/audioTracks in partial apply, tracks concurrent Claude tool deltas, enforces path traversal guard & multi-action verify routing', () => {
+    // 1. Strip magicHistory from rollback snapshot + cap beforeRoomJson retention to 5 newest entries
+    const projWithHistory = {
+      clips: [{ id: 'c1' }],
+      magicHistory: [{ id: 'h0', time: 1, prompt: 'old', mode: 'llm', summary: 'old', beforeRoomJson: '{"nested":true}' }]
+    }
+    const stripped = stripMagicHistoryForRollback(projWithHistory)
+    assert.equal(stripped.includes('magicHistory'), false, 'beforeRoomJson must strip magicHistory')
+    const rawEntries = Array.from({ length: 8 }, (_, idx) => ({
+      id: `h-${idx}`,
+      time: 1000 + idx,
+      prompt: `edit step ${idx}`,
+      mode: 'llm',
+      summary: `sum ${idx}`,
+      beforeRoomJson: JSON.stringify({ version: 1, project: { clips: [], magicHistory: [{ id: 'leak' }] } })
+    }))
+    const normHist = normalizeMagicHistory(rawEntries)!
+    assert.equal(normHist.length, 8)
+    for (let i = 0; i < 5; i++) {
+      assert.ok(normHist[i].beforeRoomJson, `Top 5 entry ${i} keeps beforeRoomJson`)
+      assert.equal(normHist[i].beforeRoomJson!.includes('magicHistory'), false, 'Embedded magicHistory must be stripped')
+    }
+    for (let i = 5; i < 8; i++) {
+      assert.equal(normHist[i].beforeRoomJson, undefined, `Entry ${i} beyond top 5 drops beforeRoomJson`)
+    }
+
+    // 2. Partial proposal expands shared linkID A/V partners bidirectionally & merges real videoTracks/audioTracks
+    const baseLinked = {
+      videoTracks: [{ id: 'V1' }],
+      audioTracks: [{ id: 'A1' }],
+      assets: [{ id: 'M1' }],
+      clips: [
+        { id: 'v1', trackID: 'V1', assetID: 'M1', linkID: 'L1', text: 'v-old' },
+        { id: 'a1', trackID: 'A1', assetID: 'M1', linkID: 'L1', text: 'a-old' },
+        { id: 'v2', trackID: 'V1', assetID: 'M1', text: 'v2-keep' }
+      ]
+    }
+    const finalLinked = {
+      videoTracks: [{ id: 'V1' }, { id: 'V2' }],
+      audioTracks: [{ id: 'A1' }, { id: 'A2' }],
+      assets: [{ id: 'M1' }, { id: 'M2' }],
+      clips: [
+        { id: 'v1', trackID: 'V1', assetID: 'M1', linkID: 'L1', text: 'v-new' },
+        { id: 'a1', trackID: 'A1', assetID: 'M1', linkID: 'L1', text: 'a-new' },
+        { id: 'v3', trackID: 'V2', assetID: 'M2', text: 'v3-added' }
+      ]
+    }
+    // User only ticks `v1` and `v3` -> linked partner `a1` must auto-follow, `V2` and `M2` must be merged, `v2` preserved
+    const mergedLinked = buildPartialProposalProject(baseLinked, finalLinked, new Set(['v1', 'v3']))
+    assert.deepEqual(
+      mergedLinked.clips.map((c) => `${c.id}:${c.text}`),
+      ['v1:v-new', 'a1:a-new', 'v2:v2-keep', 'v3:v3-added']
+    )
+    assert.deepEqual(mergedLinked.videoTracks?.map((t) => t.id), ['V1', 'V2'])
+    assert.deepEqual(mergedLinked.audioTracks?.map((t) => t.id), ['A1'])
+    assert.deepEqual(mergedLinked.assets?.map((a) => a.id), ['M1', 'M2'])
+
+    // 3. Claude CLI concurrent multi-tool_use & batched tool_result exact delta accounting
+    let inFlight = 0
+    const dUse = countClaudeStreamToolDelta({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', name: 'mcp__directcut-builtin__get_project' },
+          { type: 'tool_use', name: 'mcp__directcut-builtin__list_media' },
+          { type: 'tool_use', name: 'mcp__directcut-builtin__get_scopes' }
+        ]
+      }
+    })
+    assert.equal(dUse.delta, 3)
+    inFlight += dUse.delta
+    const dRes = countClaudeStreamToolDelta({
+      type: 'user',
+      message: {
+        content: [
+          { type: 'tool_result', tool_use_id: '1' },
+          { type: 'tool_result', tool_use_id: '2' },
+          { type: 'tool_result', tool_use_id: '3' }
+        ]
+      }
+    })
+    assert.equal(dRes.delta, -3)
+    inFlight = Math.max(0, inFlight + dRes.delta)
+    assert.equal(inFlight, 0, 'Batched multi tool_result must return inFlightToolCalls to 0')
+
+    // 4. FileVersionStore blocks `../` path traversal in index.json
+    assert.equal(isSafeVersionFilename('ver_123.room'), true)
+    assert.equal(isSafeVersionFilename('../../evil.room'), false)
+    assert.equal(isSafeVersionFilename('sub/a.room'), false)
+    assert.equal(isSafeVersionFilename('C:\\evil.room'), false)
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'dc-ver-sec-'))
+    try {
+      const store = new FileVersionStore(tmpRoot)
+      const projKey = computeProjectVersionKey('sec_test')
+      const dir = store.getProjectDir(projKey)
+      mkdirSync(dir, { recursive: true })
+      const outsidePath = join(tmpRoot, 'outside.room')
+      writeFileSync(outsidePath, '{"secret":true}', 'utf8')
+      assert.equal(resolveSafeVersionFilePath(dir, '../../outside.room'), null)
+      writeFileSync(
+        join(dir, 'index.json'),
+        JSON.stringify({
+          version: 1,
+          projectKey: projKey,
+          entries: [
+            {
+              id: 'evil1',
+              name: 'Traversal',
+              kind: 'manual',
+              createdAt: '2026-12-08T00:00:00Z',
+              sha256: 'deadbeef',
+              bytes: 16,
+              clipCount: 0,
+              duration: 0,
+              file: '../../outside.room'
+            }
+          ]
+        }),
+        'utf8'
+      )
+      assert.equal(store.list(projKey).count, 0, 'Traversal entry must be stripped on read')
+      assert.equal(store.restore({ projectKey: projKey, versionId: 'evil1' }).ok, false)
+      assert.equal(store.delete(projKey, 'evil1').ok, false)
+      assert.equal(readFileSync(outsidePath, 'utf8'), '{"secret":true}', 'Outside file must never be deleted')
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+
+    // 5. Multi-action tools distinguish read vs write in autonomous self-verification state machine
+    const smRead = createAutoVerifyStateMachine()
+    smRead.recordToolCall('magic_director', { action: 'plan' }, true)
+    smRead.recordToolCall('case_library', { action: 'list' }, true)
+    smRead.recordToolCall('get_histogram', {}, true)
+    smRead.recordToolCall('measure_loudness', {}, true)
+    assert.equal(smRead.evaluateBeforeFinish().needsVerification, false)
+
+    const smMut = createAutoVerifyStateMachine()
+    smMut.recordToolCall('magic_director', { action: 'run' }, true)
+    assert.equal(smMut.evaluateBeforeFinish().needsVerification, true, 'magic_director(run) must require verification')
   })
 })

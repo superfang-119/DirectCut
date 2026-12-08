@@ -1,4 +1,4 @@
-# 需求文档索引（`v1.8.0`）
+# 需求文档索引（`v1.9.0`）
 
 ## 已完成
 - [01-产品规格与Editroom兼容标准.md](01-产品规格与Editroom兼容标准.md) — 工程格式 `.room` 双向兼容规范、核心剪辑功能清单与开源许可红线
@@ -11,7 +11,7 @@
 - [08-Editroom全量源码五轮终极对账报告-v1.6.0.md](08-Editroom全量源码五轮终极对账报告-v1.6.0.md) — **五轮对账（`ea053b2` / `v1.6.0`）**：6 大深水升级推动 12 份源码晋升 `✅`，全量 93 份完整及以上达 `82/93 (88.2%)`、核心 82 Swift 达 `76/82 (92.7%)`（历史基线完整只读保留）
 - [09-Editroom全量源码六轮终极对账报告-v1.7.0.md](09-Editroom全量源码六轮终极对账报告-v1.7.0.md) — **六轮终极对账（`18e7fcd` / `v1.7.0`）**：`#3 SelfTest.swift` 与 `#36 TimelineCompositor.swift` 晋升 `✅`，全量 93 份完整及以上首次突破 90% 达 **`84/93 (90.3%)`**（去专属 **`97.7%`**），核心 82 Swift 突破 95% 达 **`78/82 (95.1%)`**（去专属 **`98.7%`**），`App`/`Model`/`Magic`/`MCP`/`UI` 五大核心目录非专属 **100% 满贯**，全仓稳守 **`0 ❌`**（历史基线完整只读保留）
 - [10-MCP72全软件100%可控契约与桌面103IPC映射核验-v1.8.0.md](10-MCP72全软件100%可控契约与桌面103IPC映射核验-v1.8.0.md) — **`v1.8.0` 全软件 100% MCP 可控终极契约**：完整记录 **72 个 MCP 工具**（原版 `44/44` + 独创 `28` 项，新增 `#67 magic_director`、`#68 manage_tabs`、`#69 get_telemetry`、`#70 quick_timeline_ops`、`#71 manage_shortcuts`、`#72 app_updater` 与扩展 4 工具）及 `@auditor` 实扫 **103 个桌面 `ipcMain.handle` 全量映射核验**（57 核心业务 100% 可控、0 核心业务盲区）
-- [11-OpenChatCut全量源码深度分析与OpenEditroom借鉴研究报告.md](11-OpenChatCut全量源码深度分析与OpenEditroom借鉴研究报告.md) — **竞品全量源码深度调研与净室路线图（`0xsline/OpenChatCut` `1d555c2` / 2,383 源码 / 375,794 行）**：4 路 100% 目录普查、六大核心子系统实证拆解与三大“宣传 vs 源码真相”澄清、全局去重 A 类 Top 18 净室借鉴（P0/P1/P2）+ B 类 Top 12 快赢精修 + C 类护城河与 D 类红线、`v1.9.0 → v2.0.0` 三波演进路线图与 AGPL/MIT 合规隔离声明
+- [11-OpenChatCut全量源码深度分析与OpenEditroom借鉴研究报告.md](11-OpenChatCut全量源码深度分析与OpenEditroom借鉴研究报告.md) — **竞品全量源码深度调研与净室路线图（`0xsline/OpenChatCut` `1d555c2` / 2,383 源码 / 375,794 行）**：4 路 100% 目录普查、六大核心子系统实证拆解与三大“宣传 vs 源码真相”澄清、全局去重 A 类 Top 18 净室借鉴（P0/P1/P2）+ B 类 Top 12 快赢精修 + C 类护城河与 D 类红线、`v1.9.0 → v2.0.0` 三波演进路线图与 AGPL/MIT 合规隔离声明（**Wave 1 已于 `DirectCut v1.9.0` 全面落地，详见 [17-DirectCut-v1.9.0-Wave1脚本文字剪辑SileroVAD导出QA与77工具升级总结.md](../总结/17-DirectCut-v1.9.0-Wave1脚本文字剪辑SileroVAD导出QA与77工具升级总结.md)**）
 
 ## 未完成
-- **`v1.8.0` 已达成全软件 72/72 工具 100% MCP 可控（0 核心业务盲区）与双模式 `called=72/72` 自动化硬覆盖红线**；六轮对账剩余 2 份客观外部条件（`#22 CompositionBuilder.swift` 三端 CI 云端首跑实证、`#90 scripts/release.sh` 正式代码签名证书 Secrets 注入）的操作指引见 [03-跨平台签名发版与三端CI运维手册.md](../培训/03-跨平台签名发版与三端CI运维手册.md)。
+- **`DirectCut v1.9.0`（Wave 1）已达成全软件 77/77 工具 100% MCP 可控（新增 `#73 script_edit`、`#74 transcript_edit`、`#75 verify_export_qa`、`#76 view_contact_sheet`、`#77 manage_versions`）与双模式 `called=77/77` 强制覆盖红线**；后续 Wave 2（`v1.10.0`）与 Wave 3（`v2.0.0`）净室演进规划见 [11-OpenChatCut全量源码深度分析与OpenEditroom借鉴研究报告.md](11-OpenChatCut全量源码深度分析与OpenEditroom借鉴研究报告.md)，三端 CI 与签名证书发版运维指南见 [03-跨平台签名发版与三端CI运维手册.md](../培训/03-跨平台签名发版与三端CI运维手册.md)。

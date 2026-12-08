@@ -1155,6 +1155,18 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         nlohmann::json hist_j = nlohmann::json::array();
         for (float v : sc.histogram_luma) hist_j.push_back(std::round(static_cast<double>(v) * 10000.0) / 10000.0);
 
+        auto zone_j = [](const LumaZoneCast& z) -> nlohmann::json {
+            return {
+                {"warm_cool", round3(z.warm_cool)},
+                {"green_magenta", round3(z.green_magenta)},
+                {"pixel_pct", std::round(z.pixel_pct * 100.0) / 100.0}
+            };
+        };
+        nlohmann::json hues_j = nlohmann::json::array();
+        for (const auto& hb : sc.hue_distribution_12) {
+            hues_j.push_back({{"name", hb.name}, {"pct", std::round(hb.pct * 100.0) / 100.0}});
+        }
+
         nlohmann::json out = {
             {"time", round3(t)},
             {"width", out_w},
@@ -1175,7 +1187,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 {"clipped_g_pct", std::round(sc.clipped_g_pct * 100.0) / 100.0},
                 {"clipped_b_pct", std::round(sc.clipped_b_pct * 100.0) / 100.0},
                 {"color_cast", sc.color_cast}
-            }}
+            }},
+            {"tonal_casts", {
+                {"shadows", zone_j(sc.shadows_cast)},
+                {"midtones", zone_j(sc.midtones_cast)},
+                {"highlights", zone_j(sc.highlights_cast)}
+            }},
+            {"neutral_pixel_pct", std::round(sc.neutral_pixel_pct * 100.0) / 100.0},
+            {"hue_distribution", hues_j},
+            {"summary", sc.summary}
         };
         if (include_grids) {
             out["grids"] = {

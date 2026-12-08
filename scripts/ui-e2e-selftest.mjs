@@ -11,7 +11,7 @@
  * (zero third-party runtime dependencies) and drives real mouse clicks, keyboard
  * events, screenshot capture, and PNG pixel decoding across 9 end-to-end assertions:
  *   1. Boot & 6 core workspace regions mounted with non-zero bounding boxes
- *   2. Settings 5-Tab navigation + ONNX Runtime badge + 7 built-in model cards + Esc close
+ *   2. Settings 5-Tab navigation + ONNX Runtime badge + 8 built-in model cards (incl. silero-vad) + Esc close
  *   3. Case Library modal (>= 5 built-in templates) + direct open of a real project
  *   4. Preview canvas + Timeline canvas live rendered pixel variance (non-black / non-flat)
  *      + WebGL2 / WebGL2-PBO transport badge verification
@@ -19,7 +19,8 @@
  *   6. Fullscreen viewer (`F` hotkey enter & exit)
  *   7. Magic Bar open + text input + Effort (`low`/`medium`/`high`) + Engine (`local`/`api`/`cli`)
  *   8. Export modal + inline preview canvas pixel verification + Esc close
- *   9. Zero uncaught JS exceptions & zero console.error throughout the full session
+ *   9. v1.9.0 Version History modal (`top-bar-versions`) & Transcript/Script panel (`top-bar-transcript`)
+ *  10. Zero uncaught JS exceptions & zero console.error throughout the full session
  *
  * Optional flags:
  *   --save-screenshots <dir>  Save full-window PNG screenshots of key UI states
@@ -674,21 +675,23 @@ async function runUiSuite(cdp) {
     visitedTabs.push(tab)
   }
 
-  // Return to models tab to verify ONNX Runtime badge + 7 built-in model cards
+  // Return to models tab to verify ONNX Runtime badge + 8 built-in model cards (including silero-vad)
   await clickSelector('[data-testid="settings-tab-models"]')
   const modelsInfo = await waitFor(async () => {
     return evalJson(`(() => {
       const badge = document.querySelector('[data-testid="models-onnx-badge"]');
       const cards = document.querySelectorAll('.model-card');
-      if (!badge || cards.length < 7) return null;
+      if (!badge || cards.length < 8) return null;
       const dot = badge.querySelector('.onnx-status-dot');
+      const allText = Array.from(cards).map((c) => c.textContent || '').join(' ');
       return {
         cardCount: cards.length,
+        hasSileroVad: /silero/i.test(allText),
         onnxReady: Boolean(dot && dot.classList.contains('ready')),
         badgeText: (badge.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 110)
       };
     })()`)
-  }, 'models tab with >=7 model cards and ONNX badge', 12000)
+  }, 'models tab with >=8 model cards (incl. silero-vad) and ONNX badge', 12000)
 
   await saveWindowScreenshot('ui_01_settings_models.png')
 
@@ -702,8 +705,8 @@ async function runUiSuite(cdp) {
 
   assertCheck(
     'UI.02_settings_5_tabs_and_models',
-    tabsAllActive && modelsInfo.cardCount >= 7 && settingsClosed,
-    `tabs=${visitedTabs.join('>')} cards=${modelsInfo.cardCount} onnxReady=${modelsInfo.onnxReady} badge="${modelsInfo.badgeText.slice(0, 56)}"`
+    tabsAllActive && modelsInfo.cardCount >= 8 && modelsInfo.hasSileroVad && settingsClosed,
+    `tabs=${visitedTabs.join('>')} cards=${modelsInfo.cardCount} sileroVad=${modelsInfo.hasSileroVad} onnxReady=${modelsInfo.onnxReady} badge="${modelsInfo.badgeText.slice(0, 56)}"`
   )
 
   // =========================================================================
@@ -992,7 +995,42 @@ async function runUiSuite(cdp) {
   )
 
   // =========================================================================
-  // 9. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
+  // 9. v1.9.0 Version History Modal & Transcript / timeline.md Script Panel
+  // =========================================================================
+  await clickSelector('[data-testid="top-bar-versions"]')
+  const versionsRect = await waitFor(async () => {
+    const r = await getRect('[data-testid="versions-modal"]')
+    return r && r.width > 100 && r.height > 80 ? r : null
+  }, 'versions modal visible', 8000)
+  await saveWindowScreenshot('ui_07_versions_modal.png')
+  await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  const versionsClosed = await waitFor(
+    () => evalJson(`!document.querySelector('[data-testid="versions-modal"]')`),
+    'versions modal closed via Escape',
+    5000
+  )
+
+  await clickSelector('[data-testid="top-bar-transcript"]')
+  const transcriptRect = await waitFor(async () => {
+    const r = await getRect('[data-testid="transcript-panel"]')
+    return r && r.width > 100 && r.height > 80 ? r : null
+  }, 'transcript panel visible', 8000)
+  await saveWindowScreenshot('ui_08_transcript_panel.png')
+  await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  const transcriptClosed = await waitFor(
+    () => evalJson(`!document.querySelector('[data-testid="transcript-panel"]')`),
+    'transcript panel closed via Escape',
+    5000
+  )
+
+  assertCheck(
+    'UI.09_versions_modal_and_transcript_panel',
+    Boolean(versionsRect && versionsClosed && transcriptRect && transcriptClosed),
+    `versions=${Math.round(versionsRect.width)}x${Math.round(versionsRect.height)} transcript=${Math.round(transcriptRect.width)}x${Math.round(transcriptRect.height)}`
+  )
+
+  // =========================================================================
+  // 10. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
   // =========================================================================
   const zeroErrors = uncaughtExceptions.length === 0 && consoleErrors.length === 0
   if (!zeroErrors) {
@@ -1000,7 +1038,7 @@ async function runUiSuite(cdp) {
     for (const ce of consoleErrors) console.error('  [CONSOLE.ERROR]', ce)
   }
   assertCheck(
-    'UI.09_zero_console_errors_and_uncaught_exceptions',
+    'UI.10_zero_console_errors_and_uncaught_exceptions',
     zeroErrors,
     `exceptions=${uncaughtExceptions.length} consoleErrors=${consoleErrors.length}`
   )

@@ -111,7 +111,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [targetExists, setTargetExists] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
-  const dialogRef = useDialogA11y(true, onClose, { busy: exporting })
+  const [lastExportedPath, setLastExportedPath] = useState<string>('')
+  const [qaBusy, setQaBusy] = useState(false)
+  const [qaReport, setQaReport] = useState<{
+    score: number
+    passed: boolean
+    issues: Array<{ severity?: string; code?: string; message?: string; time?: number }>
+    metrics?: Record<string, unknown>
+    contactSheetDataUrl?: string
+  } | null>(null)
+  const dialogRef = useDialogA11y(true, onClose, { busy: exporting || qaBusy })
 
   const previewCanvasRef = useRef<HTMLCanvasElement>(null)
   const previewBoxRef = useRef<HTMLDivElement>(null)
@@ -396,6 +405,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         }
         if (queued.ok) {
           const fname = queued.job?.filename || queued.outputPath?.split(/[\\/]/).pop() || `${baseName}.${format}`
+          if (queued.outputPath) setLastExportedPath(queued.outputPath)
           onExportEnqueued?.(fname)
           onClose()
           return
@@ -411,6 +421,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       )
       const res = await window.directCut.exportProject(roomJson, exportOpts)
       if (res.ok) {
+        if (fullOutputPath) setLastExportedPath(fullOutputPath)
         const lufsVal = typeof res.measuredLufs === 'number' ? res.measuredLufs : undefined
         const peakVal = typeof res.truePeakDbtp === 'number' ? res.truePeakDbtp : undefined
         const luPart =
@@ -428,13 +439,62 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   }
 
+  const runExportQa = async (): Promise<void> => {
+    const qaTarget = lastExportedPath || (targetExists ? fullOutputPath : '')
+    if (!qaTarget || !window.directCut?.callMcpTool) return
+    setQaBusy(true)
+    setQaReport(null)
+    try {
+      const cutTimes = Array.from(
+        new Set(
+          project.clips
+            .filter((c) => c.start > 0.05)
+            .map((c) => Number(c.start.toFixed(2)))
+        )
+      ).slice(0, 6)
+      const res = await window.directCut.callMcpTool('verify_export_qa', {
+        path: qaTarget,
+        expected_width: isVideoContainer ? dims.w : undefined,
+        expected_height: isVideoContainer ? dims.h : undefined,
+        expected_fps: project.fps || 30,
+        target_lufs: loudnessPresets[loudnessIdx]?.lufs ?? undefined,
+        cut_times: cutTimes.length > 0 ? cutTimes : undefined,
+        include_cut_contact_sheet: isVideoContainer && cutTimes.length > 0
+      })
+      if (!res.ok) {
+        setStatusMsg(res.error || res.text || (language === 'zh-CN' ? 'QA 体检失败' : 'Export QA failed'))
+        return
+      }
+      const d = (res.data || {}) as Record<string, unknown>
+      const rawIssues = Array.isArray(d.issues) ? (d.issues as Array<Record<string, unknown>>) : []
+      const img = res.images?.[0]
+      setQaReport({
+        score: typeof d.score === 'number' ? d.score : d.passed ? 100 : 70,
+        passed: d.passed !== false,
+        issues: rawIssues.map((it) => ({
+          severity: typeof it.severity === 'string' ? it.severity : 'warn',
+          code: typeof it.code === 'string' ? it.code : undefined,
+          message: typeof it.message === 'string' ? it.message : JSON.stringify(it),
+          time: typeof it.time === 'number' ? it.time : undefined
+        })),
+        metrics: d.metrics && typeof d.metrics === 'object' ? (d.metrics as Record<string, unknown>) : undefined,
+        contactSheetDataUrl: img ? `data:${img.mimeType};base64,${img.dataBase64}` : undefined
+      })
+    } catch (err) {
+      setStatusMsg(`QA error: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setQaBusy(false)
+    }
+  }
+
   const transitionCount = project.clips.filter((c) => Boolean(c.transitionIn)).length
 
   return (
     <div
       className="modal-backdrop"
+      data-shortcut-surface="modal"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !exporting) onClose()
+        if (e.target === e.currentTarget && !exporting && !qaBusy) onClose()
       }}
     >
       <div
@@ -792,21 +852,79 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
         )}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-          <button className="pill-btn" onClick={onClose} disabled={exporting}>
-            {tr.close}
-          </button>
-          <button className="pill-btn prominent" onClick={handleExport} disabled={exporting}>
-            {exporting
-              ? ex.exporting
-              : format === 'fcpxml'
-                ? 'FCPXML…'
-                : format === 'srt'
-                  ? 'SRT…'
-                  : format === 'vtt'
-                    ? 'VTT…'
-                    : ex.exportAction}
-          </button>
+        {qaReport && (
+          <div className={`export-qa-card mono ${qaReport.passed ? 'pass' : 'warn'}`} data-testid="export-qa-report">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+              <strong>
+                {language === 'zh-CN' ? '成片 QA 体检' : 'Export QA Report'}: {qaReport.score}/100
+              </strong>
+              <span className={`version-kind-badge ${qaReport.passed ? 'auto' : 'manual'}`}>
+                {qaReport.passed ? 'PASS' : 'CHECK'}
+              </span>
+            </div>
+            {qaReport.issues.length === 0 ? (
+              <div style={{ color: 'var(--text-dim)', fontSize: 11 }}>
+                {language === 'zh-CN'
+                  ? '零黑帧 / 零静帧 / 零削波 / 参数与响度全部达标。'
+                  : 'Zero black/freeze frames, zero clipping, specs & loudness passed.'}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
+                {qaReport.issues.slice(0, 6).map((iss, idx) => (
+                  <div key={idx} style={{ color: iss.severity === 'error' ? '#ff6b5b' : '#f59e0b' }}>
+                    [{iss.code || iss.severity}] {iss.message}
+                    {typeof iss.time === 'number' ? ` @ ${iss.time.toFixed(2)}s` : ''}
+                  </div>
+                ))}
+              </div>
+            )}
+            {qaReport.contactSheetDataUrl && (
+              <img
+                src={qaReport.contactSheetDataUrl}
+                alt="Export QA Cut Contact Sheet"
+                style={{ width: '100%', borderRadius: 4, marginTop: 6, border: '1px solid var(--stroke)' }}
+              />
+            )}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 4 }}>
+          <div>
+            {(lastExportedPath || targetExists) && isVideoContainer && (
+              <button
+                type="button"
+                className="tool-btn mono"
+                data-testid="export-run-qa"
+                disabled={exporting || qaBusy}
+                onClick={() => void runExportQa()}
+                title={language === 'zh-CN' ? '扫描黑帧/静帧/静音/削波与参数偏差' : 'Run FFmpeg + BS.1770-4 export QA scan'}
+              >
+                {qaBusy
+                  ? language === 'zh-CN'
+                    ? 'QA 体检中…'
+                    : 'Running QA…'
+                  : language === 'zh-CN'
+                    ? '✓ 成片 QA 体检'
+                    : '✓ Verify Export QA'}
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="pill-btn" onClick={onClose} disabled={exporting || qaBusy}>
+              {tr.close}
+            </button>
+            <button className="pill-btn prominent" onClick={handleExport} disabled={exporting || qaBusy}>
+              {exporting
+                ? ex.exporting
+                : format === 'fcpxml'
+                  ? 'FCPXML…'
+                  : format === 'srt'
+                    ? 'SRT…'
+                    : format === 'vtt'
+                      ? 'VTT…'
+                      : ex.exportAction}
+            </button>
+          </div>
         </div>
       </div>
     </div>

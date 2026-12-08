@@ -301,7 +301,17 @@ void AudioMixerCore::set_project(const Project& project) {
         }
     }
 
-    for (auto& [tid, list] : by_track) {
+    // Iterate tracks in deterministic project order (audio_tracks -> video_tracks) so active_clips_
+    // and realtime per-track meter slots never depend on unordered_map bucket ordering of random UUIDs.
+    std::vector<std::string> ordered_track_ids;
+    ordered_track_ids.reserve(project.audio_tracks.size() + project.video_tracks.size());
+    for (const auto& t : project.audio_tracks) ordered_track_ids.push_back(t.id);
+    for (const auto& t : project.video_tracks) ordered_track_ids.push_back(t.id);
+
+    for (const auto& tid : ordered_track_ids) {
+        auto bit = by_track.find(tid);
+        if (bit == by_track.end()) continue;
+        auto& list = bit->second;
         const Track* tr = track_map[tid];
         const double track_gain = db_to_linear(tr->gain_db);
         std::sort(list.begin(), list.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });

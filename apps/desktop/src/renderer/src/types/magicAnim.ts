@@ -57,6 +57,8 @@ export interface MagicShowPlan extends Partial<Omit<PreloadMagicShowPlan, 'ops' 
     prompt: string
     mode: string
     summary: string
+    beforeRoomJson?: string
+    changedCount?: number
   }
 }
 

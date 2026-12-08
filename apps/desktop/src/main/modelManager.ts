@@ -17,7 +17,7 @@ import { tmpdir } from 'os'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'path'
 import { getNativeAddon } from './nativeBridge'
 
-export type ModelKind = 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx'
+export type ModelKind = 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx' | 'vad_onnx'
 export type ModelMirrorMode = 'official' | 'hf-mirror'
 
 export interface ModelCatalogSpec {
@@ -169,6 +169,18 @@ export const BUILTIN_MODEL_CATALOG: ReadonlyArray<ModelCatalogSpec> = [
     repoFile: 'resolve/main/model.onnx',
     descriptionZh: '画面构图与美学评分模型，用于优选最佳高光镜头与智能重排',
     descriptionEn: 'Visual composition and aesthetic scorer for selecting hero shots'
+  },
+  {
+    id: 'silero-vad',
+    kind: 'vad_onnx',
+    name: 'Silero VAD v5 (ONNX)',
+    filename: 'silero_vad.onnx',
+    approxBytes: 2_300_000,
+    recommended: true,
+    repo: 'onnx-community/silero-vad',
+    repoFile: 'resolve/main/onnx/model.onnx',
+    descriptionZh: '轻量级神经网络人声端点检测（MIT，~2.2 MB），显著提升去静音与转写分段精度',
+    descriptionEn: 'Lightweight neural voice activity detector (MIT, ~2.2 MB) for cleaner silence cuts & ASR gating'
   }
 ]
 
@@ -346,7 +358,7 @@ export function readModelRegistry(): ModelRegistryFile {
       }
     }
     if (parsed.active && typeof parsed.active === 'object') {
-      const kinds: ModelKind[] = ['whisper', 'face_onnx', 'vision_onnx', 'aesthetic_onnx']
+      const kinds: ModelKind[] = ['whisper', 'face_onnx', 'vision_onnx', 'aesthetic_onnx', 'vad_onnx']
       for (const k of kinds) {
         const aid = parsed.active[k]
         if (typeof aid === 'string' && aid && reg.installed[aid]) {
@@ -369,7 +381,8 @@ export function writeModelRegistry(reg: ModelRegistryFile): void {
     whisper: reg.active.whisper || '',
     face_onnx: reg.active.face_onnx || '',
     vision_onnx: reg.active.vision_onnx || '',
-    aesthetic_onnx: reg.active.aesthetic_onnx || ''
+    aesthetic_onnx: reg.active.aesthetic_onnx || '',
+    vad_onnx: reg.active.vad_onnx || ''
   }
   const payload: Record<string, unknown> = {
     version: 1,
@@ -626,7 +639,7 @@ export class DesktopModelManager {
       const resp = await fetch(url, {
         signal: ac.signal,
         redirect: 'follow',
-        headers: { 'User-Agent': `${BRAND_NAME}/1.8.0` }
+        headers: { 'User-Agent': `${BRAND_NAME}/1.9.0` }
       })
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`)

@@ -110,9 +110,12 @@ export interface ScannedMediaPaths {
 }
 
 export interface TranscriptWordItem {
+  id?: string
   start: number
   end: number
   text: string
+  speaker?: string
+  clipId?: string
 }
 
 export interface ExportResult {
@@ -189,8 +192,10 @@ export interface McpServerStatus {
   recentLogs: McpActivityLog[]
 }
 
+export type AgentClientId = 'claudeCode' | 'codex' | 'claudeDesktop' | 'cursor' | 'antigravity' | 'windsurf'
+
 export interface AgentClientStatus {
-  id: 'claudeCode' | 'codex' | 'claudeDesktop'
+  id: AgentClientId
   title: string
   transport: 'http' | 'stdio'
   installed: boolean
@@ -513,6 +518,9 @@ export interface MagicConfig {
   previewInDraft: boolean
   swarmEnabled: boolean
   effort?: MagicEffort
+  visionModel?: string
+  visionBaseUrl?: string
+  visionApiKey?: string
 }
 
 export interface MagicAuthRequired {
@@ -520,7 +528,7 @@ export interface MagicAuthRequired {
   message: string
 }
 
-export type ModelKind = 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx'
+export type ModelKind = 'whisper' | 'face_onnx' | 'vision_onnx' | 'aesthetic_onnx' | 'vad_onnx'
 export type ModelMirrorMode = 'official' | 'hf-mirror'
 
 export interface ModelDownloadProgress {
@@ -728,8 +736,16 @@ export interface DirectCutBridge {
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
   getAudioMeters?: () => Promise<AudioSnapshot>
   getEnhanceProgress?: (assetId?: string) => Promise<EnhanceProgressSnapshot>
-  openRoomDialog: () => Promise<{ filePath: string; content: string } | null>
-  readRoomFile?: (filePath: string) => Promise<{ filePath: string; content: string } | null>
+  openRoomDialog: () => Promise<
+    | { ok?: true; filePath: string; content: string }
+    | { ok: false; filePath: string; reason: 'missing' | 'unreadable' | 'unsupported'; error?: string }
+    | null
+  >
+  readRoomFile?: (filePath: string) => Promise<
+    | { ok?: true; filePath: string; content: string }
+    | { ok: false; filePath: string; reason: 'missing' | 'unreadable' | 'unsupported'; error?: string }
+    | null
+  >
   consumePendingExternalFiles?: () => Promise<string[]>
   setDirtyState?: (state: { hasDirty: boolean; dirtyTitles: string[] }) => Promise<boolean>
   respondSaveAllBeforeQuit?: (ok: boolean) => Promise<boolean>
@@ -791,8 +807,8 @@ export interface DirectCutBridge {
   setMcpEnabled: (enabled: boolean) => Promise<McpServerStatus | null>
   syncUiState: (uiState: Record<string, unknown>) => Promise<boolean>
   getAgentClients: () => Promise<AgentClientStatus[]>
-  connectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') => Promise<{ ok: boolean; message: string }>
-  disconnectAgentClient: (id: 'claudeCode' | 'codex' | 'claudeDesktop') => Promise<{ ok: boolean; message: string }>
+  connectAgentClient: (id: AgentClientId) => Promise<{ ok: boolean; message: string }>
+  disconnectAgentClient: (id: AgentClientId) => Promise<{ ok: boolean; message: string }>
   getCliPath: () => Promise<string>
   copyText: (text: string) => Promise<boolean>
   analyzeMedia: (filePath: string, kind: string) => Promise<MediaAnalysisSummary>
@@ -911,6 +927,58 @@ export interface DirectCutBridge {
 
   listCaseLibrary: () => Promise<CaseLibraryItem[]>
   loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated') => Promise<LoadCaseResult>
+
+  callMcpTool?: (
+    toolName: string,
+    args?: Record<string, unknown>
+  ) => Promise<{
+    ok: boolean
+    text?: string
+    data?: Record<string, unknown> | null
+    images?: Array<{ mimeType: string; dataBase64: string }>
+    mutated?: boolean
+    updatedRoomJson?: string
+    error?: string
+  }>
+  versionsAction?: (req: {
+    action: 'list' | 'save' | 'restore' | 'delete'
+    projectKey?: string
+    projectPath?: string
+    projectTitle?: string
+    roomJson?: string
+    versionId?: string
+    name?: string
+    kind?: 'manual' | 'auto'
+  }) => Promise<{
+    ok: boolean
+    project_key?: string
+    deduplicated?: boolean
+    versions?: Array<{
+      id: string
+      name: string
+      kind: 'manual' | 'auto'
+      createdAt: string
+      sha256: string
+      bytes: number
+      clipCount?: number
+      duration?: number
+      file?: string
+    }>
+    snapshot?: {
+      id: string
+      name: string
+      kind: 'manual' | 'auto'
+      createdAt: string
+      sha256: string
+      bytes: number
+      clipCount?: number
+      duration?: number
+    }
+    restored?: { id: string; name: string }
+    backup_snapshot?: { id: string; name: string }
+    updatedRoomJson?: string
+    error?: string
+  }>
 }
 
 export type OpenEditroomBridge = DirectCutBridge

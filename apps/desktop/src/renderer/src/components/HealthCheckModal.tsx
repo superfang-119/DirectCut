@@ -176,6 +176,7 @@ export const HealthCheckModal: React.FC<HealthCheckModalProps> = ({
   return (
     <div
       className="modal-backdrop"
+      data-shortcut-surface="modal"
       onClick={(e) => {
         if (e.target === e.currentTarget && !fixing) onClose()
       }}

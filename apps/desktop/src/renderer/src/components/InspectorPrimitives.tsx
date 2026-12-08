@@ -10,14 +10,17 @@ interface ParamValueInputProps {
   step: number
   display: string
   language: AppLanguage
+  mixed?: boolean
   onChange: (next: number) => void
   onCommit?: () => void
   parseDisplay?: (raw: string) => number | null
 }
 
 /**
- * Editroom-style ParamRow numeric readout:
- * click to type an exact value, or press ArrowUp/ArrowDown (Shift for 10x) to nudge.
+ * DirectCut ParamRow numeric readout:
+ * - Horizontal drag-scrub (Shift 10x coarse, Alt 0.1x fine)
+ * - Click to type an exact value, or press ArrowUp/ArrowDown to nudge
+ * - Supports multi-selection `mixed` ("—") state
  */
 export const ParamValueInput: React.FC<ParamValueInputProps> = ({
   value,
@@ -26,19 +29,27 @@ export const ParamValueInput: React.FC<ParamValueInputProps> = ({
   step,
   display,
   language,
+  mixed = false,
   onChange,
   onCommit,
   parseDisplay
 }) => {
   const wb = getWaveBTranslations(language)
   const [editing, setEditing] = useState(false)
+  const [scrubbing, setScrubbing] = useState(false)
   const [draft, setDraft] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
+  const scrubRef = useRef<{
+    pointerId: number
+    startX: number
+    startVal: number
+    dragged: boolean
+  } | null>(null)
 
   const clampVal = (n: number): number => Math.max(min, Math.min(max, n))
 
   const beginEdit = (): void => {
-    setDraft(String(Number(value.toFixed(3))))
+    setDraft(mixed ? '' : String(Number(value.toFixed(3))))
     setEditing(true)
     window.setTimeout(() => {
       inputRef.current?.focus()
@@ -64,6 +75,7 @@ export const ParamValueInput: React.FC<ParamValueInputProps> = ({
         type="text"
         className="param-val-edit mono"
         value={draft}
+        placeholder={mixed ? '—' : undefined}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commitDraft}
         onKeyDown={(e) => {
@@ -91,11 +103,66 @@ export const ParamValueInput: React.FC<ParamValueInputProps> = ({
   return (
     <button
       type="button"
-      className="param-val param-val-btn mono"
-      title={wb.paramInputHint}
-      onClick={beginEdit}
+      className={`param-val param-val-btn param-scrub-btn mono ${scrubbing ? 'scrubbing' : ''} ${mixed ? 'mixed' : ''}`}
+      title={
+        language === 'zh-CN'
+          ? `${wb.paramInputHint} · 左右拖拽实时调参（Shift 10x / Alt 0.1x）`
+          : `${wb.paramInputHint} · Drag horizontally to scrub (Shift 10x / Alt 0.1x)`
+      }
+      onPointerDown={(e) => {
+        if (e.button !== 0) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        scrubRef.current = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startVal: value,
+          dragged: false
+        }
+      }}
+      onPointerMove={(e) => {
+        const s = scrubRef.current
+        if (!s || s.pointerId !== e.pointerId) return
+        const dx = e.clientX - s.startX
+        if (!s.dragged && Math.abs(dx) >= 3) {
+          s.dragged = true
+          setScrubbing(true)
+        }
+        if (s.dragged) {
+          const mult = e.shiftKey ? 10 : e.altKey ? 0.1 : 1
+          const deltaSteps = dx / 4
+          const rawNext = s.startVal + deltaSteps * step * mult
+          const precision = step < 0.01 ? 1000 : step < 0.1 ? 100 : step < 1 ? 10 : 1
+          const next = clampVal(Math.round(rawNext * precision) / precision)
+          onChange(next)
+        }
+      }}
+      onPointerUp={(e) => {
+        const s = scrubRef.current
+        if (!s || s.pointerId !== e.pointerId) return
+        scrubRef.current = null
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId)
+        } catch {
+          // ignore
+        }
+        if (s.dragged) {
+          setScrubbing(false)
+          onCommit?.()
+        } else {
+          beginEdit()
+        }
+      }}
+      onPointerCancel={(e) => {
+        if (scrubRef.current?.pointerId === e.pointerId) {
+          scrubRef.current = null
+          setScrubbing(false)
+        }
+      }}
       onKeyDown={(e) => {
-        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          beginEdit()
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
           e.preventDefault()
           const mult = e.shiftKey ? 10 : 1
           const next = clampVal(value + (e.key === 'ArrowUp' ? 1 : -1) * step * mult)
@@ -104,7 +171,7 @@ export const ParamValueInput: React.FC<ParamValueInputProps> = ({
         }
       }}
     >
-      {display}
+      {mixed ? '—' : display}
     </button>
   )
 }

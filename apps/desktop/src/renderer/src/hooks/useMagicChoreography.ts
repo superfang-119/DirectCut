@@ -16,6 +16,7 @@ import {
   type TimelineCanvasHandle
 } from '../types/magicAnim'
 import type { MagicHistoryEntry, MediaAsset, Project } from '../types/project'
+import { stripMagicHistoryForRollback } from '../../../shared/magicLoopHelpers'
 
 interface UseMagicChoreographyOptions {
   language: AppLanguage
@@ -256,12 +257,28 @@ export function useMagicChoreography({
 
       const commitPlanHistory = (): void => {
         if (plan.historyEntry && onRecordHistory) {
+          let beforeSnap = plan.historyEntry.beforeRoomJson
+          if (!beforeSnap && plan.baseRoomJson) {
+            try {
+              beforeSnap = stripMagicHistoryForRollback(JSON.parse(plan.baseRoomJson))
+            } catch {
+              beforeSnap = undefined
+            }
+          }
+          const changedCount =
+            typeof plan.historyEntry.changedCount === 'number'
+              ? plan.historyEntry.changedCount
+              : Array.isArray(plan.ops) && plan.ops.length > 0
+                ? plan.ops.length
+                : undefined
           onRecordHistory({
             id: crypto.randomUUID(),
             time: Date.now(),
             prompt: plan.historyEntry.prompt,
             mode: plan.historyEntry.mode,
-            summary: plan.historyEntry.summary
+            summary: plan.historyEntry.summary,
+            ...(beforeSnap ? { beforeRoomJson: beforeSnap } : {}),
+            ...(typeof changedCount === 'number' ? { changedCount } : {})
           })
         }
       }

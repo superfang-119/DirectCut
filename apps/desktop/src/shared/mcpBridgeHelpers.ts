@@ -133,11 +133,34 @@ export function buildMcpAboutPayload(
     app_name: 'DirectCut',
     name: 'DirectCut',
     version,
-    mcp_tools: 72,
+    mcp_tools: 77,
     license: 'MIT (App & Core) / GNU LGPL 2.1+ (Dynamically-linked FFmpeg 9.1)',
     ffmpeg_lgpl_dynamic: true,
     ffmpeg_compliance: 'Dynamically linked LGPL 2.1+ shared FFmpeg libraries (no GPL/libx264/libx265 bundled).',
     repository: 'https://github.com/superfang-119/OpenEditroom',
     engine: engine ?? { addonLoaded: false, version }
   }
+}
+
+/**
+ * Deterministic 32-bit djb2 hex fingerprint for fast project-state stale detection (e.g. ProposalCard).
+ */
+export function computeProjectContentHash(input: string): string {
+  let h = 5381
+  for (let i = 0; i < input.length; i++) {
+    h = (((h << 5) + h) ^ input.charCodeAt(i)) >>> 0
+  }
+  return h.toString(16).padStart(8, '0')
+}
+
+export type ProjectReadFailureReason = 'missing' | 'unreadable' | 'unsupported'
+
+/**
+ * Distinguishes missing files from unreadable/corrupt files so auto-save never overwrites a damaged project.
+ */
+export function classifyProjectLoadError(err: unknown): ProjectReadFailureReason {
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : ''
+  if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
+  return 'unreadable'
 }

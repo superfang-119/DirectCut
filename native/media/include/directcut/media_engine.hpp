@@ -149,6 +149,11 @@ struct MediaProbeResult {
     std::string audio_codec;
     int rotation_deg = 0;
     std::string creation_time; // ISO-8601 `creation_time` from container/stream metadata (if present)
+    bool is_vfr = false;
+    double avg_fps = 0.0;
+    double r_fps = 0.0;
+    double vfr_ratio = 1.0;
+    std::string vfr_note;
 };
 
 /// Decoded RGBA8 frame ready for WGSL compositing or Electron preview transfer.
@@ -475,5 +480,73 @@ bool generate_synthetic_test_mp4(
     double duration_sec,
     double tone_hz = 440.0
 );
+
+// ============================================================================
+// Export QA Verification (`#75 verify_export_qa`)
+// ============================================================================
+
+struct ExportQaOptions {
+    std::string path;
+    std::optional<int> expected_width;
+    std::optional<int> expected_height;
+    std::optional<double> expected_fps;
+    std::optional<double> target_lufs;
+    std::vector<double> cut_times;
+    bool include_cut_contact_sheet = false;
+};
+
+struct ExportQaSegment {
+    double start = 0.0;
+    double end = 0.0;
+    double duration = 0.0;
+};
+
+struct ExportQaIssue {
+    std::string severity; // "error" | "warning" | "info"
+    std::string code;     // "BLACK_FRAMES" | "FREEZE_FRAMES" | "AUDIO_SILENCE" | "AUDIO_CLIPPING" | "LOUDNESS_DEVIATION" | "PARAM_MISMATCH" | "EDGE_SAFE_TEXT"
+    std::string message;
+    double time_sec = -1.0;
+};
+
+struct ExportQaCutPairFrame {
+    double cut_time = 0.0;
+    double before_time = 0.0;
+    double after_time = 0.0;
+    VideoFrameRGBA before_frame;
+    VideoFrameRGBA after_frame;
+};
+
+struct ExportQaReport {
+    bool ok = false;
+    bool passed = false;
+    int score = 100;
+    std::string error;
+    std::string path;
+    uint64_t file_bytes = 0;
+    int width = 0;
+    int height = 0;
+    double fps = 0.0;
+    double duration_sec = 0.0;
+    std::string video_codec;
+    std::string audio_codec;
+    bool has_video = false;
+    bool has_audio = false;
+    int sampled_frames = 0;
+    int black_frames = 0;
+    int edge_safe_violations = 0;
+    std::vector<ExportQaSegment> black_segments;
+    std::vector<ExportQaSegment> freeze_segments;
+    std::vector<ExportQaSegment> silent_segments;
+    std::optional<double> integrated_lufs;
+    std::optional<double> true_peak_dbtp;
+    bool clipping_detected = false;
+    std::vector<ExportQaIssue> issues;
+    std::vector<ExportQaCutPairFrame> cut_pairs;
+};
+
+/// Single-pass native FFmpeg + BS.1770-4 export QA scanner (black frames, freeze frames,
+/// silent spans, true-peak clipping > -0.3 dBTP, spec mismatch, 5% edge-safe violations,
+/// and optional before/after cut contact-sheet frames).
+ExportQaReport verify_export_qa_file(const ExportQaOptions& opts);
 
 } // namespace directcut

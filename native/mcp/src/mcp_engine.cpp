@@ -655,6 +655,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (auto out = dispatch_timeline_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_media_ai_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_effects_export_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
+    if (auto out = dispatch_v190_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
 
     // ---- 1. get_project ----
     if (name == "get_project") {
@@ -939,8 +940,10 @@ nlohmann::json McpEngine::execute_tool_locked(
         }
         if (args.contains("modal") && args["modal"].is_string()) {
             const std::string v = to_lower(args["modal"].get<std::string>());
-            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" && v != "health" && v != "settings" && v != "cases" && v != "models") {
-                throw ToolError("modal is none, export, mcp, magic, shortcuts, health, settings, cases or models.");
+            if (v != "none" && v != "export" && v != "mcp" && v != "magic" && v != "shortcuts" &&
+                v != "health" && v != "settings" && v != "cases" && v != "models" &&
+                v != "versions" && v != "transcript") {
+                throw ToolError("modal is none, export, mcp, magic, shortcuts, health, settings, cases, models, versions or transcript.");
             }
             patch["modal"] = v;
         }
@@ -1003,7 +1006,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (name == "get_workspace_state") {
         const auto& gs = gpu_.summary();
         return json_content({
-            {"version", "1.8.0"},
+            {"version", "1.9.0"},
             {"tool_count", tool_definitions().size()},
             {"engine", {
                 {"gpu_available", gs.available},
@@ -1750,7 +1753,7 @@ nlohmann::json McpEngine::execute_tool_locked(
             return json_content({
                 {"action", "about"},
                 {"app_name", "DirectCut"},
-                {"version", "1.8.0"},
+                {"version", "1.9.0"},
                 {"license", "MIT"},
                 {"mcp_tools", tool_definitions().size()},
                 {"engine", "C++20 + wgpu-native WGSL + FFmpeg 9.1 LGPL 2.1+ + miniaudio + dynamic ONNX Runtime"},
@@ -1764,7 +1767,7 @@ nlohmann::json McpEngine::execute_tool_locked(
                 {"ok", true},
                 {"checked", true},
                 {"packaged", false},
-                {"current_version", "1.8.0"},
+                {"current_version", "1.9.0"},
                 {"update_available", false},
                 {"auto_check", updater_auto_check_},
                 {"note", "Headless/unpackaged mode skips remote update network polling."}
@@ -1783,8 +1786,8 @@ nlohmann::json McpEngine::execute_tool_locked(
         // status
         return json_content({
             {"action", "status"},
-            {"version", "1.8.0"},
-            {"current_version", "1.8.0"},
+            {"version", "1.9.0"},
+            {"current_version", "1.9.0"},
             {"auto_check", updater_auto_check_},
             {"state", "idle"},
             {"update_available", false},

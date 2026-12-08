@@ -4,8 +4,10 @@ import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import type { EngineStatus, ExportQueueJob, McpServerStatus } from '../../../preload/index.d'
 import type { MagicStageState } from '../types/magicAnim'
+import type { MagicHistoryEntry } from '../types/project'
 import { ExportProgressPill } from './ExportProgressPill'
 import { FolderOpenIcon, SparkIcon } from './Icons'
+import { MagicAuditLogPopover } from './MagicAuditLogPopover'
 
 export type ThemeMode = 'dark' | 'grey' | 'amber' | 'light' | 'system'
 export type ResolvedTheme = 'dark' | 'grey' | 'amber' | 'light'
@@ -38,6 +40,9 @@ interface TopTitleBarProps {
   showHealthModal: boolean
   showMagicBar: boolean
   showSettings: boolean
+  showTranscriptPanel?: boolean
+  showVersionsModal?: boolean
+  magicHistory?: MagicHistoryEntry[]
   autoEditBusy: boolean
   magicStage: MagicStageState
   magicWorker: string
@@ -54,6 +59,9 @@ interface TopTitleBarProps {
   onCycleTheme: () => void
   onOpenMcpModal: () => void
   onOpenHealthModal: () => void
+  onOpenTranscriptPanel?: () => void
+  onOpenVersionsModal?: () => void
+  onRollbackMagicSession?: (entry: MagicHistoryEntry) => void
   onToggleMagicBar: () => void
   onAbortMagic: () => void
   onAutoEdit: () => void
@@ -83,6 +91,9 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
   showHealthModal,
   showMagicBar,
   showSettings,
+  showTranscriptPanel = false,
+  showVersionsModal = false,
+  magicHistory = [],
   autoEditBusy,
   magicStage,
   magicWorker,
@@ -99,6 +110,9 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
   onCycleTheme,
   onOpenMcpModal,
   onOpenHealthModal,
+  onOpenTranscriptPanel,
+  onOpenVersionsModal,
+  onRollbackMagicSession,
   onToggleMagicBar,
   onAbortMagic,
   onAutoEdit,
@@ -375,15 +389,39 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
           data-testid="top-bar-mcp"
           className="pill-btn mono"
           onClick={onOpenMcpModal}
-          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 72} · :${mcpStatus?.port || 47920})`}
+          title={`${ex.mcpTitle} (${mcpStatus?.toolCount ?? 77} · :${mcpStatus?.port || 47920})`}
         >
           <span className={`gpu-dot ${mcpStatus?.running ? '' : 'warn'}`} />
           <span>
-            MCP {mcpStatus?.toolCount ?? 72}
+            MCP {mcpStatus?.toolCount ?? 77}
             <span className="titlebar-mcp-port"> · :{mcpStatus?.port || 47920}</span>
             {mcpStatus && mcpStatus.clients.length > 0 ? ` (${mcpStatus.clients.length})` : ''}
           </span>
         </button>
+
+        {onOpenTranscriptPanel && (
+          <button
+            type="button"
+            data-testid="top-bar-transcript"
+            className={`pill-btn ${showTranscriptPanel ? 'active' : ''}`}
+            onClick={onOpenTranscriptPanel}
+            title={language === 'zh-CN' ? '文字剪辑与 timeline.md 声明式脚本' : 'Transcript & timeline.md Script Editor'}
+          >
+            <span>{language === 'zh-CN' ? '脚本' : 'Script'}</span>
+          </button>
+        )}
+
+        {onOpenVersionsModal && (
+          <button
+            type="button"
+            data-testid="top-bar-versions"
+            className={`pill-btn ${showVersionsModal ? 'active' : ''}`}
+            onClick={onOpenVersionsModal}
+            title={language === 'zh-CN' ? '工程版本快照与自动里程碑' : 'Project Version History & Milestones'}
+          >
+            <span>{language === 'zh-CN' ? '快照' : 'Versions'}</span>
+          </button>
+        )}
 
         <button
           className={`pill-btn ${showHealthModal ? 'active' : ''}`}
@@ -392,6 +430,14 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         >
           <span>{tr.health}</span>
         </button>
+
+        {!hideMagic && onRollbackMagicSession && magicHistory.length > 0 && (
+          <MagicAuditLogPopover
+            language={language}
+            history={magicHistory}
+            onRollbackSession={onRollbackMagicSession}
+          />
+        )}
 
         {!hideMagic && (
           <>

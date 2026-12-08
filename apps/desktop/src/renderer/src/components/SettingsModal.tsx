@@ -630,6 +630,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div
       className="modal-backdrop"
+      data-shortcut-surface="modal"
       onClick={() => {
         if (!recordingId) onClose()
       }}
@@ -1033,8 +1034,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {modelsSnap?.onnxRuntime?.path
                         ? modelsSnap.onnxRuntime.path
                         : zh
-                          ? '可手动指定本机 onnxruntime.dll / libonnxruntime，或放入 Models/runtime/ 目录自动启用 YuNet / CLIP / Aesthetic 神经网络推理'
-                          : 'Pick onnxruntime.dll / libonnxruntime or place it in Models/runtime/ to enable live YuNet / CLIP / Aesthetic inference'}
+                          ? '可手动指定本机 onnxruntime.dll / libonnxruntime，或放入 Models/runtime/ 目录自动启用 Silero-VAD / YuNet / CLIP / Aesthetic 神经网络推理'
+                          : 'Pick onnxruntime.dll / libonnxruntime or place it in Models/runtime/ to enable live Silero-VAD / YuNet / CLIP / Aesthetic inference'}
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
@@ -1103,7 +1104,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="settings-section">
-                <div className="section-label">{zh ? '视觉 / 人脸 / 美学模型 (ONNX Runtime)' : 'Vision / Face / Aesthetics (ONNX Runtime)'}</div>
+                <div className="section-label">
+                  {zh ? '语音端点 VAD / 视觉 / 人脸 / 美学模型 (ONNX Runtime)' : 'VAD / Vision / Face / Aesthetics (ONNX Runtime)'}
+                </div>
                 <div className="models-card-list">
                   {(modelsSnap?.items ?? []).filter((m) => m.kind !== 'whisper').map(renderModelCard)}
                 </div>
@@ -1119,7 +1122,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        DirectCut <span className="mono">v{updater?.currentVersion || '1.8.0'}</span>
+                        DirectCut <span className="mono">v{updater?.currentVersion || '1.9.0'}</span>
                       </div>
                       <div className="settings-hint" style={{ marginTop: 3 }}>
                         {updaterStateLabel(updater)}

@@ -239,7 +239,11 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
   }
 
   return (
-    <main className={`preview-pane ${fullscreenViewer ? 'preview-fullscreen' : ''}`} data-swarm-zone="preview">
+    <main
+      className={`preview-pane ${fullscreenViewer ? 'preview-fullscreen' : ''}`}
+      data-swarm-zone="preview"
+      data-shortcut-surface="viewer"
+    >
       <div
         ref={viewerStageRef}
         className={`viewer-stage ${zoomMode !== 'fit' ? 'viewer-stage-zoomed' : ''}`}

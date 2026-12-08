@@ -3,6 +3,21 @@ import { spawn, type ChildProcess } from 'child_process'
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
+import {
+  buildClaudeCliArgs,
+  buildMultimodalImageFollowupMessage,
+  buildPrefixCachedSystemPrompt,
+  compactConversationMessages,
+  countClaudeStreamToolDelta,
+  createAutoVerifyStateMachine,
+  externalizeOversizedToolResult,
+  extractMcpToolPayload,
+  isLikelyVisionCapableModel,
+  STATIC_EDITOR_SYSTEM_PREFIX,
+  type ExtractedMcpImage,
+  type OrchestratorChatMessage
+} from '../shared/magicLoopHelpers'
+import { writeFileAtomic } from '../shared/agentConfigHelpers'
 import { resolveCliExecutable } from './agentConnect'
 import { getNativeAddon, type NativeMcpDispatchResult } from './nativeBridge'
 import {
@@ -37,6 +52,10 @@ export interface MagicConfig {
   previewInDraft: boolean
   swarmEnabled: boolean
   effort?: MagicEffort
+  /** Optional vision sidecar model for text-only primary models when inspecting frames */
+  visionModel?: string
+  visionBaseUrl?: string
+  visionApiKey?: string
 }
 
 export interface DetectedLocalModels {
@@ -134,7 +153,10 @@ const DEFAULT_CONFIG: MagicConfig = {
   model: '',
   previewInDraft: true,
   swarmEnabled: true,
-  effort: 'medium'
+  effort: 'medium',
+  visionModel: '',
+  visionBaseUrl: '',
+  visionApiKey: ''
 }
 
 export type LocalBrainIntent =
@@ -359,7 +381,10 @@ export function loadMagicConfig(): MagicConfig {
       model: typeof raw.model === 'string' ? raw.model : '',
       previewInDraft: typeof raw.previewInDraft === 'boolean' ? raw.previewInDraft : true,
       swarmEnabled: typeof raw.swarmEnabled === 'boolean' ? raw.swarmEnabled : true,
-      effort: normalizeEffort(raw.effort)
+      effort: normalizeEffort(raw.effort),
+      visionModel: typeof raw.visionModel === 'string' ? raw.visionModel : '',
+      visionBaseUrl: typeof raw.visionBaseUrl === 'string' ? raw.visionBaseUrl : '',
+      visionApiKey: typeof raw.visionApiKey === 'string' ? raw.visionApiKey : ''
     }
   } catch {
     return { ...DEFAULT_CONFIG }
@@ -427,22 +452,8 @@ export async function detectLocalModels(): Promise<DetectedLocalModels> {
   return { ollama, lmstudio, claudeCli, codexCli, recommended }
 }
 
-function extractMcpToolText(responseJson: string): { ok: boolean; text: string } {
-  try {
-    const parsed = JSON.parse(responseJson) as {
-      error?: { message?: string }
-      result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> }
-    }
-    if (parsed.error) return { ok: false, text: parsed.error.message || 'MCP error' }
-    const res = parsed.result
-    const isErr = Boolean(res?.isError)
-    const texts = (res?.content || [])
-      .filter((c) => c.type === 'text' && typeof c.text === 'string')
-      .map((c) => c.text as string)
-    return { ok: !isErr, text: texts.join('\n') || (isErr ? 'Tool failed' : 'OK') }
-  } catch {
-    return { ok: false, text: 'Invalid MCP response' }
-  }
+function extractMcpToolText(responseJson: string): { ok: boolean; text: string; images: ExtractedMcpImage[] } {
+  return extractMcpToolPayload(responseJson)
 }
 
 let activeRunAbort: AbortController | null = null
@@ -540,9 +551,9 @@ function callNativeMcpTool(
   cb: MagicDispatchCallbacks,
   fallbackZone?: string,
   fallbackLabel?: string
-): { ok: boolean; text: string; swarmEvent: SwarmEvent | null } {
+): { ok: boolean; text: string; images: ExtractedMcpImage[]; swarmEvent: SwarmEvent | null } {
   const addon = getNativeAddon()
-  if (!addon?.mcpDispatch) return { ok: false, text: 'Native MCP engine not loaded.', swarmEvent: null }
+  if (!addon?.mcpDispatch) return { ok: false, text: 'Native MCP engine not loaded.', images: [], swarmEvent: null }
   const reqBody = JSON.stringify({
     jsonrpc: '2.0',
     id: Date.now(),
@@ -552,6 +563,56 @@ function callNativeMcpTool(
   const res = addon.mcpDispatch(reqBody, 'Magic AI', draftToken)
   const swarmEvent = applyNativeSideEffects(res, cb, fallbackZone, fallbackLabel)
   return { ...extractMcpToolText(res.responseJson), swarmEvent }
+}
+
+async function describeImagesWithVisionSidecar(
+  toolName: string,
+  images: ExtractedMcpImage[],
+  cfg: MagicConfig,
+  primaryEndpoint: { baseUrl: string; apiKey: string },
+  parentSignal: AbortSignal
+): Promise<string | null> {
+  const visionModel = (cfg.visionModel || '').trim()
+  if (!visionModel || images.length === 0) return null
+  const baseUrl = ((cfg.visionBaseUrl || '').trim() || primaryEndpoint.baseUrl).replace(/\/+$/, '')
+  const apiKey = (cfg.visionApiKey || '').trim() || primaryEndpoint.apiKey || 'local'
+
+  const ac = new AbortController()
+  const onParent = (): void => ac.abort()
+  parentSignal.addEventListener('abort', onParent, { once: true })
+  const timer = setTimeout(() => ac.abort(), 30000)
+  try {
+    const resp = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: ac.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: visionModel,
+        temperature: 0.1,
+        max_tokens: 400,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a concise visual evidence sidecar for DirectCut video editor. Describe objective visual facts only: subject framing, lighting/color cast, exposure/clipping, text/subtitle readability & safe-zone margins, black frames, or jump cuts in 2-4 crisp bullet lines.'
+          },
+          buildMultimodalImageFollowupMessage(toolName, images)
+        ]
+      })
+    })
+    if (!resp.ok) return null
+    const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> }
+    const text = data.choices?.[0]?.message?.content?.trim()
+    return text ? `[Vision Sidecar (${visionModel}) on ${toolName}]:\n${text}` : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+    parentSignal.removeEventListener('abort', onParent)
+  }
 }
 
 function parseDraftDiff(token: string): MagicDraftDiff {
@@ -678,34 +739,7 @@ async function resolveLocalCliAgent(
 }
 
 function buildProfessionalEditorSystemPrompt(workspaceCtx: string, prompt: string): string {
-  return [
-    'You are the lead film editor inside DirectCut, a professional GPU video editor. ' +
-      'Use only the DirectCut MCP tools, and never pause to ask follow-up questions: nobody can answer until you finish. ' +
-      'If the user message is not about editing the video (a general question or chat), answer concisely in 1-2 sentences without inspecting media or mutating the timeline.',
-    `User request: "${prompt}"`,
-    'Work inside the active draft sandbox so the editor can preview or play your changes onto the timeline as a single undo step. ' +
-      'If the timeline already has clips, refine and preserve what works instead of wiping and rebuilding unless explicitly asked to start fresh. ' +
-      'Use library assets (list_media) plus DirectCut titles, transitions, color grading, reframing, audio levels and loudness tools. ' +
-      'Only call download_media for royalty-free/CC0 music or SFX when requested or clearly needed with an empty audio library, and always cite source & license at the end.',
-    'Professional Editing Workflow (Strictly Follow):',
-    '1. Inspect First (Zero Blind Editing): Always call get_project and list_media first. Use search_media to find shots by visual tags or spoken transcript. ' +
-      'Use look_at_media to visually inspect frames before cutting or grading, and save observations with note_media so you never guess shot contents. ' +
-      'For dialogue/talking-head clips, call get_transcript (or transcribe_media) to cut pauses, retakes and filler cleanly while keeping full sentences intact, covering cuts with B-roll where helpful. ' +
-      'For subtitles/captions, ALWAYS use set_captions (or import_export_captions) — never spam add_title for captions. Call analyze_media to detect peak moments or song BPM & bar starts.',
-    '2. Curate & Story Structure: Reject blurry, dark, shaky, accidental or near-duplicate shots. Sequence with clear narrative arc: strong hook opening, build, best hero moments, and a clean closing beat. Vary framing and favor human faces, emotion and kinetic action.',
-    '3. Precision Cutting & Aspect Ratio: Lay main picture back-to-back on V1 with zero black gaps using source_start and duration (or trim_clip). ' +
-      'If footage is predominantly vertical and the timeline is empty, set_sequence to 1080x1920 first. Keep subjects inside 90% title-safe margins when reframing (set_transform). ' +
-      'With music: place music on A1/A2 from 0, cut on bar starts/beats (tighter cuts on busy bars, breathing room on calm passages), end on a bar beat, duck music under dialogue (set_track duck_under / -12dB), and lower non-dialogue camera sound to about -20 dB (or -60 dB on sped-up clips). ' +
-      'Maintain clean broadcast/streaming loudness (-14 LUFS web / -16 LUFS podcast / -23 LUFS broadcast) and avoid clipping above -1 dBTP.',
-    '4. Pacing, Speed & Motion: To tighten an edit, open on the strongest moment, trim dead heads/tails, cut dead silences (remove_silences), drop weak repeats and close gaps. ' +
-      'Use set_speed (e.g., 4x-20x timelapse) or set_speed_ramp sparingly for kinetic accents and hero slow-motion. Use set_transform zoom/pan sparingly to emphasize subjects or guide screen-recording focus.',
-    '5. Grading, Titles & Finishing: Grade only when requested or when shots visibly clash/clip (verify via look_at_media or get_scopes). Apply one cohesive look (list_looks) or balanced set_grade adjustments across matching shots. ' +
-      'Only add markers, freeze frames, reverse, solids or titles when requested or clearly justified by the genre (e.g., vlog chapters). Fade music out over the final 2 seconds. Use dissolves or dip-to-black purposefully — never mechanically on every cut.',
-    '6. Visual Verification: Before finishing, inspect key moments with get_frame (and project_health_check when making structural edits) to verify framing, safe zones, color and zero accidental gaps.',
-    '7. Output Style: Reply concisely in the same language as the user (Chinese if the user wrote Chinese) in 1-2 plain sentences summarizing what you built or changed and any missing asset. No raw UUID walls.',
-    '',
-    workspaceCtx
-  ].join('\n\n')
+  return buildPrefixCachedSystemPrompt(workspaceCtx, prompt)
 }
 
 function summarizeWorkspaceForPrompt(playhead: number, selectedClipId: string, resolvedMentions: Record<string, unknown>): string {
@@ -757,33 +791,7 @@ async function runLocalCliAgent(
 
   const args: string[] = []
   if (cli.kind === 'claude') {
-    const mcpConfig = JSON.stringify({
-      mcpServers: {
-        'directcut-builtin': { type: 'http', url: mcpUrl }
-      }
-    })
-    args.push(
-      '-p',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--no-session-persistence',
-      '--mcp-config',
-      mcpConfig,
-      '--strict-mcp-config',
-      '--permission-mode',
-      'dontAsk',
-      '--allowedTools',
-      'mcp__directcut-builtin',
-      '--disallowedTools',
-      'mcp__directcut-builtin__export',
-      'mcp__directcut-builtin__save_project',
-      '--effort',
-      effort
-    )
-    if (modelOverride.trim() && modelOverride.trim().toLowerCase() !== 'claude') {
-      args.push('--model', modelOverride.trim())
-    }
+    args.push(...buildClaudeCliArgs({ mcpUrl, effort, modelOverride }))
   } else {
     args.push(
       'exec',
@@ -830,14 +838,41 @@ async function runLocalCliAgent(
     }
     runAbort.signal.addEventListener('abort', onAbort, { once: true })
 
-    const timeoutId = setTimeout(() => {
-      failureMsg = `${cli.label} timed out (180s).`
+    // Streaming idle timeout (90s idle; suspended while an MCP tool call is in-flight; 15m hard ceiling)
+    const IDLE_TIMEOUT_MS = 90_000
+    const MAX_WALL_MS = 15 * 60_000
+    let inFlightToolCalls = 0
+    let idleTimer: NodeJS.Timeout | null = null
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer)
+        idleTimer = null
+      }
+    }
+
+    const resetIdleTimer = (): void => {
+      clearIdleTimer()
+      if (inFlightToolCalls > 0) return
+      idleTimer = setTimeout(() => {
+        failureMsg = `${cli.label} timed out after 90s idle.`
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+      }, IDLE_TIMEOUT_MS)
+    }
+
+    resetIdleTimer()
+    const hardWallTimer = setTimeout(() => {
+      failureMsg = `${cli.label} reached 15m safety ceiling.`
       try {
         child.kill('SIGTERM')
       } catch {
         // ignore
       }
-    }, 180000)
+    }, MAX_WALL_MS)
 
     const processLine = (line: string): void => {
       const trimmed = line.trim()
@@ -850,6 +885,13 @@ async function runLocalCliAgent(
       }
       if (cli.kind === 'claude') {
         const typ = String(json.type || '')
+        const toolDelta = countClaudeStreamToolDelta(json)
+        if (toolDelta.resetToZero) {
+          inFlightToolCalls = 0
+        } else if (toolDelta.delta !== 0) {
+          inFlightToolCalls = Math.max(0, inFlightToolCalls + toolDelta.delta)
+          if (inFlightToolCalls > 0) clearIdleTimer()
+        }
         if (typ === 'result') {
           if (typeof json.result === 'string' && json.result.trim()) lastMessage = json.result.trim()
           if (json.is_error === true || (typeof json.subtype === 'string' && json.subtype !== 'success')) {
@@ -873,9 +915,13 @@ async function runLocalCliAgent(
         const item = (json.item as Record<string, unknown> | undefined) || {}
         const itemType = String(item.type || '')
         if (typ === 'item.started' && itemType === 'mcp_tool_call') {
+          inFlightToolCalls += 1
+          clearIdleTimer()
           const toolName = String(item.tool || 'mcp')
           steps.push({ tool: toolName, label: toolName, ok: true, text: 'CLI tool call' })
           emitStage({ state: 'thinking', activity: `${cli.label}: ${toolName}` })
+        } else if (typ === 'item.completed' && itemType === 'mcp_tool_call') {
+          inFlightToolCalls = Math.max(0, inFlightToolCalls - 1)
         } else if (typ === 'item.completed' && itemType === 'agent_message') {
           if (typeof item.text === 'string' && item.text.trim()) lastMessage = item.text.trim()
         } else if (typ === 'turn.failed') {
@@ -885,9 +931,11 @@ async function runLocalCliAgent(
           failureMsg = json.message
         }
       }
+      resetIdleTimer()
     }
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      resetIdleTimer()
       stdoutBuf += chunk.toString('utf8')
       let nl = stdoutBuf.indexOf('\n')
       while (nl >= 0) {
@@ -899,18 +947,21 @@ async function runLocalCliAgent(
     })
 
     child.stderr?.on('data', (chunk: Buffer) => {
+      resetIdleTimer()
       if (stderrText.length < 4000) stderrText += chunk.toString('utf8')
     })
 
     child.on('error', (err) => {
-      clearTimeout(timeoutId)
+      clearIdleTimer()
+      clearTimeout(hardWallTimer)
       runAbort.signal.removeEventListener('abort', onAbort)
       if (activeCliChild === child) activeCliChild = null
       resolvePromise({ ok: false, reply: '', error: err.message, steps })
     })
 
     child.on('close', (code) => {
-      clearTimeout(timeoutId)
+      clearIdleTimer()
+      clearTimeout(hardWallTimer)
       runAbort.signal.removeEventListener('abort', onAbort)
       if (activeCliChild === child) activeCliChild = null
       if (stdoutBuf.trim()) processLine(stdoutBuf)
@@ -1342,33 +1393,63 @@ export async function runMagicPrompt(
   const stepOutputs: MagicStepOutput[] = []
   const workspaceCtx = summarizeWorkspaceForPrompt(playhead, selectedClipId, plan.resolvedMentions || {})
 
-  type ChatMsg =
-    | { role: 'system' | 'user'; content: string }
-    | {
-        role: 'assistant'
-        content?: string | null
-        tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
-      }
-    | { role: 'tool'; tool_call_id: string; name: string; content: string }
-
-  const messages: ChatMsg[] = [
+  // Prefix-cache-preserving message layout:
+  // [0] Pure static system prompt (byte-identical across runs for maximum KV prefix cache hits)
+  // [1] Dynamic workspace snapshot + user request at the tail
+  let messages: OrchestratorChatMessage[] = [
     {
       role: 'system',
-      content: buildProfessionalEditorSystemPrompt(workspaceCtx, prompt)
+      content: STATIC_EDITOR_SYSTEM_PREFIX
     },
-    { role: 'user', content: prompt }
+    {
+      role: 'user',
+      content: `--- Dynamic Workspace Snapshot ---\n${workspaceCtx}\n\n--- User Request ---\n${prompt}`
+    }
   ]
 
+  const artifactDir = join(app.getPath('userData'), 'Magic', 'artifacts')
+  const persistArtifact = (artifactId: string, redactedContent: string): string => {
+    try {
+      const target = join(artifactDir, `${artifactId}.txt`)
+      writeFileAtomic(target, redactedContent)
+      return artifactId
+    } catch {
+      return artifactId
+    }
+  }
+
+  const autoVerify = createAutoVerifyStateMachine()
+  const primarySupportsVision = isLikelyVisionCapableModel(endpoint.model)
   const readTools = new Set(['list_media', 'search_media', 'get_project', 'get_workspace_state'])
-  const analyzeTools = new Set(['analyze_media', 'look_at_media', 'get_transcript', 'transcribe_media', 'note_media'])
+  const analyzeTools = new Set([
+    'analyze_media',
+    'look_at_media',
+    'get_frame',
+    'view_contact_sheet',
+    'get_scopes',
+    'get_transcript',
+    'transcribe_media',
+    'note_media',
+    'verify_export_qa',
+    'project_health_check'
+  ])
 
   let finalReply = ''
   try {
-    for (let turn = 0; turn < 8; turn++) {
+    for (let turn = 0; turn < 12; turn++) {
       if (runAbort.signal.aborted) throw new Error('ABORTED')
 
+      // 3-Layer Context Compaction before each LLM turn (UUID/path preservation + redacted externalized artifacts)
+      const compacted = compactConversationMessages(messages, {
+        keepRecentTools: 4,
+        artifactThresholdChars: 3200,
+        artifactPreviewChars: 900,
+        writeArtifact: persistArtifact
+      })
+      messages = compacted.messages
+
       const timeoutCtrl = new AbortController()
-      const timeoutId = setTimeout(() => timeoutCtrl.abort(), 45000)
+      const timeoutId = setTimeout(() => timeoutCtrl.abort(), 60000)
       const onUserAbort = (): void => timeoutCtrl.abort()
       runAbort.signal.addEventListener('abort', onUserAbort, { once: true })
 
@@ -1431,6 +1512,13 @@ export async function runMagicPrompt(
 
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : []
       if (toolCalls.length === 0) {
+        const verifyDecision = autoVerify.evaluateBeforeFinish()
+        if (verifyDecision.needsVerification && verifyDecision.reminderMessage && turn < 10) {
+          messages.push({ role: 'assistant', content: msg.content ?? '' })
+          messages.push({ role: 'user', content: verifyDecision.reminderMessage })
+          emitStage({ state: 'analyzing', activity: 'Self-verifying edits (frame & health check)...' })
+          continue
+        }
         finalReply = (msg.content || '').trim()
         break
       }
@@ -1440,6 +1528,8 @@ export async function runMagicPrompt(
         content: msg.content ?? null,
         tool_calls: toolCalls
       })
+
+      const pendingVisualEvidence: Array<{ tool: string; images: ExtractedMcpImage[] }> = []
 
       for (let ti = 0; ti < toolCalls.length; ti++) {
         if (runAbort.signal.aborted) throw new Error('ABORTED')
@@ -1451,18 +1541,27 @@ export async function runMagicPrompt(
           parsedArgs = {}
         }
         const out = callNativeMcpTool(tc.function.name, parsedArgs, draftToken, cb)
+        autoVerify.recordToolCall(tc.function.name, parsedArgs, out.ok)
         stepOutputs.push({
           tool: tc.function.name,
           label: out.swarmEvent?.label || tc.function.name,
           ok: out.ok,
           text: out.text.slice(0, 300)
         })
+        const extPayload = externalizeOversizedToolResult(tc.function.name, out.text, {
+          artifactThresholdChars: 3200,
+          artifactPreviewChars: 900,
+          writeArtifact: persistArtifact
+        })
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
           name: tc.function.name,
-          content: out.text.slice(0, 3500)
+          content: extPayload.content
         })
+        if (out.images.length > 0) {
+          pendingVisualEvidence.push({ tool: tc.function.name, images: out.images })
+        }
 
         let nextState: MagicStageState = 'thinking'
         if (readTools.has(tc.function.name)) nextState = 'looking'
@@ -1475,6 +1574,19 @@ export async function runMagicPrompt(
           progress: { done: ti + 1, total: toolCalls.length },
           ...(interimGhosts && interimGhosts.length > 0 ? { ghostClips: interimGhosts } : {})
         })
+      }
+
+      // Pass multimodal images directly to vision-capable primary models, or translate via configured vision sidecar
+      for (const vis of pendingVisualEvidence) {
+        if (primarySupportsVision) {
+          messages.push(buildMultimodalImageFollowupMessage(vis.tool, vis.images))
+        } else if (cfg.visionModel?.trim()) {
+          emitStage({ state: 'analyzing', activity: `Vision sidecar (${cfg.visionModel.trim()}) inspecting ${vis.tool}...` })
+          const desc = await describeImagesWithVisionSidecar(vis.tool, vis.images, cfg, endpoint, runAbort.signal)
+          if (desc) {
+            messages.push({ role: 'user', content: desc })
+          }
+        }
       }
     }
   } catch (err) {

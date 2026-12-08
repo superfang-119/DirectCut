@@ -7,6 +7,7 @@ import {
   subscribeShortcutChanges,
   type ShortcutActionId
 } from '../utils/shortcuts'
+import { isShortcutAllowedOnSurface, resolveShortcutSurface } from '../../../shared/shortcutSurface'
 
 let shortcutRecordingActive = false
 
@@ -117,6 +118,11 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
       // Never steal printable text-entry keys (e.g. rebound single letters/symbols without Ctrl/Cmd/Alt) from text fields
       const typesText = !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1
       if (inInput && (!allowInInputSet.has(action) || typesText)) return
+
+      // Enforce `data-shortcut-surface` focus-scoping to prevent cross-panel accidental edits/deletes
+      const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+      const surface = resolveShortcutSurface(targetEl && targetEl !== document.body ? targetEl : activeEl)
+      if (!isShortcutAllowedOnSurface(action, surface)) return
 
       const dispatch = (act: ShortcutActionId): void => {
         switch (act) {

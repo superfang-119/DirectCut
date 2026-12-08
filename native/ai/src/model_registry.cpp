@@ -400,7 +400,8 @@ bool save_registry_unlocked(const ModelRegistrySnapshot& snap) {
         {"whisper", ""},
         {"face_onnx", ""},
         {"vision_onnx", ""},
-        {"aesthetic_onnx", ""}
+        {"aesthetic_onnx", ""},
+        {"vad_onnx", ""}
     };
     for (const auto& [k, v] : snap.active) {
         active_j[k] = v;
@@ -464,6 +465,12 @@ std::string models_cache_dir() {
     return path_to_generic_utf8(p);
 }
 
+std::string compute_bytes_sha256_hex(const uint8_t* data, size_t len) {
+    Sha256 sha;
+    if (data && len > 0) sha.update(data, len);
+    return sha.final_hex();
+}
+
 std::string compute_file_sha256_hex(const std::string& file_path) {
     std::ifstream ifs(utf8_to_path(file_path), std::ios::binary);
     if (!ifs) return {};
@@ -520,6 +527,12 @@ const std::vector<BuiltinModelSpec>& builtin_model_catalog() {
             "Aesthetic Scorer v2 MLP (ONNX)",
             "shunk031/aesthetics-predictor-v2-sac-logos-ava1-l14-linearMSE/resolve/main/model.onnx",
             2ULL * 1024ULL * 1024ULL, false
+        },
+        {
+            "silero-vad", "vad_onnx", "silero_vad.onnx",
+            "Silero VAD v5 (ONNX)",
+            "onnx-community/silero-vad/resolve/main/onnx/model.onnx",
+            2300000ULL, true
         }
     };
     return kCatalog;

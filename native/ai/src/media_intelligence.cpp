@@ -225,7 +225,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& scene_aliases()
     return kAliases;
 }
 
-// Compact 5x7 bitmap font for timestamp labels ("0123456789.s").
+// Compact 5x7 bitmap font for timestamp & contact-sheet badge labels.
 const uint8_t* glyph_5x7(char ch) {
     static const std::unordered_map<char, std::array<uint8_t, 7>> kFont = {
         {'0', {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}},
@@ -239,9 +239,43 @@ const uint8_t* glyph_5x7(char ch) {
         {'8', {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}},
         {'9', {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}},
         {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}},
-        {'s', {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E}}
+        {':', {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00}},
+        {'[', {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E}},
+        {']', {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E}},
+        {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
+        {'+', {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}},
+        {'/', {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10}},
+        {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+        {'s', {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E}},
+        {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
+        {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
+        {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
+        {'D', {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E}},
+        {'E', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},
+        {'F', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}},
+        {'G', {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}},
+        {'H', {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
+        {'I', {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}},
+        {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}},
+        {'M', {0x11, 0x1B, 0x15, 0x11, 0x11, 0x11, 0x11}},
+        {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
+        {'O', {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
+        {'P', {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}},
+        {'Q', {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}},
+        {'R', {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}},
+        {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
+        {'T', {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
+        {'U', {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
+        {'V', {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}},
+        {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}},
+        {'X', {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}},
+        {'Y', {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}},
+        {'Z', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}}
     };
     auto it = kFont.find(ch);
+    if (it == kFont.end() && ch >= 'a' && ch <= 'z') {
+        it = kFont.find(static_cast<char>(ch - 'a' + 'A'));
+    }
     return it == kFont.end() ? nullptr : it->second.data();
 }
 
@@ -537,6 +571,17 @@ std::vector<uint8_t> encode_rgba_to_jpeg(const uint8_t* rgba, uint32_t width, ui
     return encode_rgba_codec(rgba, width, height, AV_CODEC_ID_MJPEG, AV_PIX_FMT_YUVJ420P, quality);
 }
 
+void draw_badge_label_rgba(
+    std::vector<uint8_t>& canvas,
+    uint32_t canvas_w,
+    uint32_t canvas_h,
+    uint32_t bx,
+    uint32_t by,
+    const std::string& label
+) {
+    draw_label_rgba(canvas, canvas_w, canvas_h, bx, by, label);
+}
+
 std::vector<uint8_t> encode_rgba_to_png(const uint8_t* rgba, uint32_t width, uint32_t height) {
     return encode_rgba_codec(rgba, width, height, AV_CODEC_ID_PNG, AV_PIX_FMT_RGBA, 0);
 }
@@ -755,7 +800,9 @@ void store_transcript_cache(const std::string& file_path, const Transcript& t) {
     try {
         nlohmann::json ws = nlohmann::json::array();
         for (const auto& w : t.words) {
-            ws.push_back({{"start", w.start}, {"end", w.end}, {"text", w.text}});
+            nlohmann::json wj = {{"start", w.start}, {"end", w.end}, {"text", w.text}};
+            if (w.speaker.has_value() && !w.speaker->empty()) wj["speaker"] = *w.speaker;
+            ws.push_back(std::move(wj));
         }
         nlohmann::json j = {{"language", t.language}, {"words", ws}};
         std::ofstream ofs(transcript_cache_file(file_path), std::ios::binary | std::ios::trunc);
@@ -958,7 +1005,11 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
             if (lang_matches) {
                 if (j.contains("words") && j["words"].is_array()) {
                     for (const auto& wj : j["words"]) {
-                        t.words.push_back({wj.value("start", 0.0), wj.value("end", 0.0), wj.value("text", "")});
+                        TranscriptWord tw{wj.value("start", 0.0), wj.value("end", 0.0), wj.value("text", ""), std::nullopt};
+                        if (wj.contains("speaker") && wj["speaker"].is_string() && !wj["speaker"].get<std::string>().empty()) {
+                            tw.speaker = wj["speaker"].get<std::string>();
+                        }
+                        t.words.push_back(std::move(tw));
                     }
                 }
                 res.ok = true;
@@ -1000,6 +1051,23 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
     if (!bin.empty() && !model.empty()) {
         auto permit = BlockingWork::shared().acquire();
         PlaybackGate::shared().wait_until_idle();
+        // Pre-Whisper VAD speech gate: skip Whisper only when real Silero-VAD ONNX confirms no speech,
+        // or when audio peak is true near-digital silence (< -50 dBFS), avoiding false skips on quiet speech (-36..-45 dBFS).
+        const auto pre_mono = decode_audio_mono(file_path, 16000, opts.max_seconds);
+        if (!pre_mono.empty()) {
+            float peak_abs = 0.0f;
+            for (float s : pre_mono) peak_abs = std::max(peak_abs, std::abs(s));
+            const auto pre_vad = run_silero_vad_onnx(pre_mono, 16000, 0.45, 0.18, 0.30);
+            res.vad_backend = pre_vad.backend;
+            const bool true_silence = (peak_abs < 0.00316f); // < -50 dBFS
+            if (pre_vad.ok && pre_vad.speech_spans.empty() && (pre_vad.executed || true_silence)) {
+                res.ok = true;
+                res.status = "no_speech";
+                res.backend = "whisper.cpp";
+                res.note = "Pre-ASR VAD gate (" + res.vad_backend + ") found no speech; skipped Whisper to prevent hallucination.";
+                return res;
+            }
+        }
         const fs::path work_dir = fs::temp_directory_path(ec) / ("directcut_asr_" + fnv1a_cache_key(file_path));
         fs::create_directories(work_dir, ec);
         const fs::path wav_path = work_dir / "audio_16k.wav";
@@ -1117,7 +1185,7 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
         fs::remove_all(work_dir, ec);
     }
 
-    // 4. Optional pure C++20 VAD speech-segment caption slot fallback (zero external dependencies).
+    // 4. Optional local VAD speech-segment caption slot fallback (Silero-VAD ONNX preferred, energy fallback built-in).
     if (opts.vad_fallback) {
         auto permit = BlockingWork::shared().acquire();
         PlaybackGate::shared().wait_until_idle();
@@ -1126,40 +1194,13 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
             res.ok = false;
             res.status = "no_speech";
             res.backend = "vad_segments";
+            res.vad_backend = "energy_fallback";
             res.note = "No audio stream decoded from media.";
             return res;
         }
-        // Compute 20ms RMS frames (10ms hop) and extract speech intervals above -34 dBFS.
-        constexpr size_t kWin = 320;
-        constexpr size_t kHop = 160;
-        constexpr double kThreshLin = 0.020; // ~ -34 dBFS
-        std::vector<std::pair<double, double>> spans;
-        double seg_start = -1.0;
-        for (size_t pos = 0; pos + kWin <= mono.size(); pos += kHop) {
-            double sq = 0.0;
-            for (size_t i = 0; i < kWin; ++i) sq += static_cast<double>(mono[pos + i]) * mono[pos + i];
-            const double rms = std::sqrt(sq / static_cast<double>(kWin));
-            const double t = static_cast<double>(pos) / 16000.0;
-            if (rms >= kThreshLin) {
-                if (seg_start < 0.0) seg_start = t;
-            } else if (seg_start >= 0.0) {
-                if (t - seg_start >= 0.25) spans.emplace_back(seg_start, t);
-                seg_start = -1.0;
-            }
-        }
-        if (seg_start >= 0.0) {
-            const double end_t = static_cast<double>(mono.size()) / 16000.0;
-            if (end_t - seg_start >= 0.25) spans.emplace_back(seg_start, end_t);
-        }
-        // Merge gaps < 0.40s into natural speech phrases.
-        std::vector<std::pair<double, double>> merged;
-        for (const auto& s : spans) {
-            if (!merged.empty() && (s.first - merged.back().second) < 0.40) {
-                merged.back().second = s.second;
-            } else {
-                merged.push_back(s);
-            }
-        }
+        const auto vad = run_silero_vad_onnx(mono, 16000, 0.5, 0.25, 0.40);
+        res.vad_backend = vad.backend;
+        const auto& merged = vad.speech_spans;
 
         Transcript t;
         t.language = (opts.language.empty() || opts.language == "auto") ? "en" : opts.language;
@@ -1167,15 +1208,17 @@ AsrTranscribeResult transcribe_media_offline(const std::string& file_path, const
             t.words.push_back({
                 std::round(merged[i].first * 100.0) / 100.0,
                 std::round(merged[i].second * 100.0) / 100.0,
-                "[Speech " + std::to_string(i + 1) + "]"
+                "[Speech " + std::to_string(i + 1) + "]",
+                std::nullopt
             });
         }
         res.ok = true;
         res.status = t.empty() ? "no_speech" : "ready";
         res.backend = "vad_segments";
         res.note = t.empty()
-            ? "No active speech detected above -34 dBFS."
-            : "Generated " + std::to_string(t.words.size()) + " speech-activity caption slots (configure DIRECTCUT_WHISPER_BIN + DIRECTCUT_WHISPER_MODEL for full word-level ASR).";
+            ? ("No active speech detected (" + res.vad_backend + ").")
+            : ("Generated " + std::to_string(t.words.size()) + " speech-activity caption slots via " + res.vad_backend +
+               " (configure DIRECTCUT_WHISPER_BIN + DIRECTCUT_WHISPER_MODEL for full word-level ASR).");
         res.transcript = std::move(t);
         return res;
     }

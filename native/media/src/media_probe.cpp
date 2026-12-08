@@ -503,6 +503,23 @@ MediaProbeResult probe_media_file(const std::string& file_path) {
         } else {
             asset.fps = 30.0;
         }
+        // Detect Variable Frame Rate (VFR) by comparing stream avg_frame_rate vs nominal r_frame_rate.
+        const double avg_f = (vs->avg_frame_rate.num > 0 && vs->avg_frame_rate.den > 0) ? av_q2d(vs->avg_frame_rate) : 0.0;
+        const double r_f   = (vs->r_frame_rate.num > 0 && vs->r_frame_rate.den > 0) ? av_q2d(vs->r_frame_rate) : 0.0;
+        res.avg_fps = avg_f;
+        res.r_fps = r_f;
+        if (avg_f > 1.0 && avg_f < 240.0 && r_f > 1.0 && r_f < 240.0) {
+            const double ratio = std::max(avg_f, r_f) / std::min(avg_f, r_f);
+            res.vfr_ratio = ratio;
+            if (ratio > 1.03 && !is_still_image_ext(ext)) {
+                res.is_vfr = true;
+                std::ostringstream voss;
+                voss << std::fixed << std::setprecision(2)
+                     << "Variable frame rate detected (avg " << avg_f << " fps vs nominal " << r_f
+                     << " fps, ratio " << ratio << "x). Consider transcoding to CFR if long-form A/V drift occurs.";
+                res.vfr_note = voss.str();
+            }
+        }
 
         // Apply display matrix rotation (e.g. phone portrait videos stored as 1920x1080 + 90/270 deg).
         res.rotation_deg = extract_cw_rotation_deg(vp);

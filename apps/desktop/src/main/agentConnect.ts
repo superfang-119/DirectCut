@@ -1,14 +1,22 @@
 import { app } from 'electron'
 import { execFile } from 'child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join, resolve } from 'path'
 import { promisify } from 'util'
 import { getBrandEnv } from '../shared/brand'
+import {
+  isJsonMcpServerRegistered,
+  removeJsonMcpServerAtomic,
+  resolveAgentConfigPath,
+  upsertJsonMcpServerAtomic,
+  writeFileAtomic,
+  type AgentClientId
+} from '../shared/agentConfigHelpers'
+
+export type { AgentClientId }
 
 const execFileAsync = promisify(execFile)
-
-export type AgentClientId = 'claudeCode' | 'codex' | 'claudeDesktop'
 
 export interface AgentClientStatus {
   id: AgentClientId
@@ -18,6 +26,14 @@ export interface AgentClientStatus {
   connected: boolean
   configPath: string
   note: string
+}
+
+function pathEnv() {
+  return {
+    platform: process.platform,
+    homeDir: homedir(),
+    appData: process.env.APPDATA
+  }
 }
 
 export function locateCliBinary(): string {
@@ -35,23 +51,8 @@ export function locateCliBinary(): string {
   return candidates[0]
 }
 
-function codexConfigPath(): string {
-  return join(homedir(), '.codex', 'config.toml')
-}
-
-function claudeDesktopConfigPath(): string {
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming')
-    return join(appData, 'Claude', 'claude_desktop_config.json')
-  }
-  if (process.platform === 'darwin') {
-    return join(homedir(), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
-  }
-  return join(homedir(), '.config', 'Claude', 'claude_desktop_config.json')
-}
-
-function claudeCodeConfigPath(): string {
-  return join(homedir(), '.claude.json')
+function clientConfigPath(id: AgentClientId): string {
+  return resolveAgentConfigPath(id, pathEnv())
 }
 
 function agentConnectPrefsPath(): string {
@@ -72,10 +73,9 @@ export function isClaudeAppDisconnected(): boolean {
 export function setClaudeAppDisconnected(off: boolean): void {
   try {
     const p = agentConnectPrefsPath()
-    mkdirSync(dirname(p), { recursive: true })
     const cur = existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>) : {}
     cur.claudeAppOff = Boolean(off)
-    writeFileSync(p, JSON.stringify(cur, null, 2) + '\n', 'utf8')
+    writeFileAtomic(p, JSON.stringify(cur, null, 2) + '\n')
   } catch {
     // ignore preference persistence errors
   }
@@ -83,7 +83,6 @@ export function setClaudeAppDisconnected(off: boolean): void {
 
 export function locateDesktopExe(): string {
   if (app.isPackaged) return process.execPath
-  // In development mode, prefer an existing packaged executable if present, otherwise return Electron binary.
   const packagedName = process.platform === 'win32' ? 'DirectCut.exe' : 'DirectCut'
   const devDistCandidates = [
     resolve(app.getAppPath(), 'dist', 'win-unpacked', packagedName),
@@ -100,7 +99,6 @@ function buildBridgeLaunchArgs(from: 'codex' | 'claude-app'): string[] {
   if (app.isPackaged || desktopExe !== process.execPath) {
     return ['--mcp', '--from', from, '--launch', desktopExe]
   }
-  // Unpackaged Electron dev mode: avoid launching bare Electron shell without app entry.
   return ['--mcp', '--from', from]
 }
 
@@ -114,9 +112,7 @@ export async function resolveCliExecutable(cmd: 'claude' | 'codex'): Promise<str
       .filter(Boolean)
     if (lines.length === 0) return null
     if (process.platform === 'win32') {
-      const preferred =
-        lines.find((l) => /\.(exe|cmd|bat)$/i.test(l)) ??
-        lines[0]
+      const preferred = lines.find((l) => /\.(exe|cmd|bat)$/i.test(l)) ?? lines[0]
       return preferred || null
     }
     return lines[0] || null
@@ -136,7 +132,7 @@ async function hasCommand(cmd: string): Promise<boolean> {
 }
 
 function isCodexConnected(): boolean {
-  const path = codexConfigPath()
+  const path = clientConfigPath('codex')
   if (!existsSync(path)) return false
   try {
     const txt = readFileSync(path, 'utf8')
@@ -146,61 +142,75 @@ function isCodexConnected(): boolean {
   }
 }
 
-function isClaudeDesktopConnected(): boolean {
-  if (isClaudeAppDisconnected()) return false
-  const path = claudeDesktopConfigPath()
-  if (!existsSync(path)) return false
-  try {
-    const json = JSON.parse(readFileSync(path, 'utf8')) as { mcpServers?: Record<string, unknown> }
-    return Boolean(json.mcpServers?.directcut || json.mcpServers?.openeditroom)
-  } catch {
-    return false
-  }
-}
-
-function isClaudeCodeConnected(): boolean {
-  const path = claudeCodeConfigPath()
-  if (!existsSync(path)) return false
-  try {
-    const json = JSON.parse(readFileSync(path, 'utf8')) as { mcpServers?: Record<string, unknown> }
-    return Boolean(json.mcpServers?.directcut || json.mcpServers?.openeditroom)
-  } catch {
-    return false
-  }
-}
-
 export async function getAgentClientsStatus(): Promise<AgentClientStatus[]> {
-  const claudeCliInstalled = await hasCommand('claude')
-  const codexDirExists = existsSync(dirname(codexConfigPath())) || (await hasCommand('codex'))
-  const claudeDeskDirExists = existsSync(dirname(claudeDesktopConfigPath()))
+  const [claudeCliInstalled, codexCliInstalled, cursorCliInstalled, windsurfCliInstalled] = await Promise.all([
+    hasCommand('claude'),
+    hasCommand('codex'),
+    hasCommand('cursor'),
+    hasCommand('windsurf')
+  ])
+
+  const claudeCodePath = clientConfigPath('claudeCode')
+  const codexPath = clientConfigPath('codex')
+  const claudeDeskPath = clientConfigPath('claudeDesktop')
+  const cursorPath = clientConfigPath('cursor')
+  const antigravityPath = clientConfigPath('antigravity')
+  const windsurfPath = clientConfigPath('windsurf')
 
   return [
     {
       id: 'claudeCode',
       title: 'Claude Code',
       transport: 'http',
-      installed: claudeCliInstalled || existsSync(claudeCodeConfigPath()),
-      connected: isClaudeCodeConnected(),
-      configPath: claudeCodeConfigPath(),
+      installed: claudeCliInstalled || existsSync(claudeCodePath),
+      connected: isJsonMcpServerRegistered(claudeCodePath),
+      configPath: claudeCodePath,
       note: 'Streamable HTTP (http://127.0.0.1:47920/mcp)'
     },
     {
       id: 'codex',
       title: 'Codex CLI / App',
       transport: 'stdio',
-      installed: codexDirExists,
+      installed: codexCliInstalled || existsSync(dirname(codexPath)),
       connected: isCodexConnected(),
-      configPath: codexConfigPath(),
+      configPath: codexPath,
       note: 'Stdio Bridge (directcut-cli --mcp --from codex)'
     },
     {
       id: 'claudeDesktop',
       title: 'Claude Desktop',
       transport: 'stdio',
-      installed: claudeDeskDirExists,
-      connected: isClaudeDesktopConnected(),
-      configPath: claudeDesktopConfigPath(),
+      installed: existsSync(dirname(claudeDeskPath)),
+      connected: !isClaudeAppDisconnected() && isJsonMcpServerRegistered(claudeDeskPath),
+      configPath: claudeDeskPath,
       note: 'Stdio Bridge (directcut-cli --mcp --from claude-app)'
+    },
+    {
+      id: 'cursor',
+      title: 'Cursor',
+      transport: 'http',
+      installed: cursorCliInstalled || existsSync(dirname(cursorPath)),
+      connected: isJsonMcpServerRegistered(cursorPath),
+      configPath: cursorPath,
+      note: 'Streamable HTTP (~/.cursor/mcp.json)'
+    },
+    {
+      id: 'antigravity',
+      title: 'Antigravity',
+      transport: 'http',
+      installed: existsSync(dirname(antigravityPath)),
+      connected: isJsonMcpServerRegistered(antigravityPath),
+      configPath: antigravityPath,
+      note: 'Streamable HTTP (~/.gemini/antigravity/mcp_config.json)'
+    },
+    {
+      id: 'windsurf',
+      title: 'Windsurf',
+      transport: 'http',
+      installed: windsurfCliInstalled || existsSync(dirname(windsurfPath)),
+      connected: isJsonMcpServerRegistered(windsurfPath),
+      configPath: windsurfPath,
+      note: 'Streamable HTTP (~/.codeium/windsurf/mcp_config.json)'
     }
   ]
 }
@@ -216,6 +226,7 @@ export async function connectAgentClient(
   const cliPath = locateCliBinary()
   try {
     if (id === 'claudeCode') {
+      const cfgPath = clientConfigPath('claudeCode')
       const hasCli = await hasCommand('claude')
       if (hasCli) {
         const bin = process.platform === 'win32' ? 'claude.cmd' : 'claude'
@@ -223,19 +234,17 @@ export async function connectAgentClient(
           await execFileAsync(bin, ['mcp', 'add', '--scope', 'user', '--transport', 'http', 'directcut', endpoint], {
             timeout: 10000
           })
-          // Best-effort cleanup of legacy `openeditroom` entry so upgrades never leave duplicate registrations
           try {
             await execFileAsync(bin, ['mcp', 'remove', 'openeditroom', '-s', 'user'], { timeout: 6000 })
           } catch {
             // ignore if legacy entry is absent
           }
           try {
-            const cfgPath = claudeCodeConfigPath()
             if (existsSync(cfgPath)) {
               const legacyJson = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers?: Record<string, unknown> }
               if (legacyJson.mcpServers && 'openeditroom' in legacyJson.mcpServers) {
                 delete legacyJson.mcpServers.openeditroom
-                writeFileSync(cfgPath, JSON.stringify(legacyJson, null, 2) + '\n', 'utf8')
+                writeFileAtomic(cfgPath, JSON.stringify(legacyJson, null, 2) + '\n')
               }
             }
           } catch {
@@ -243,21 +252,15 @@ export async function connectAgentClient(
           }
           return { ok: true, message: 'Connected via `claude mcp add`.' }
         } catch {
-          // Fall back to direct ~/.claude.json merge
+          // Fall back to direct atomic ~/.claude.json merge
         }
       }
-      const cfgPath = claudeCodeConfigPath()
-      const data = existsSync(cfgPath) ? (JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>) : {}
-      const servers = ((data.mcpServers as Record<string, unknown>) || {})
-      delete servers.openeditroom
-      servers.directcut = { type: 'http', url: endpoint }
-      data.mcpServers = servers
-      writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
+      upsertJsonMcpServerAtomic(cfgPath, { type: 'http', url: endpoint })
       return { ok: true, message: `Updated ${cfgPath}` }
     }
 
     if (id === 'codex') {
-      const cfgPath = codexConfigPath()
+      const cfgPath = clientConfigPath('codex')
       const bridgeArgs = buildBridgeLaunchArgs('codex')
       mkdirSync(dirname(cfgPath), { recursive: true })
       const backupPath = join(dirname(cfgPath), 'config.toml.before-directcut')
@@ -281,24 +284,33 @@ export async function connectAgentClient(
         'startup_timeout_sec = 30'
       ].join('\n')
       const next = (stripped ? stripped + '\n\n' : '') + block + '\n'
-      writeFileSync(cfgPath, next, 'utf8')
+      writeFileAtomic(cfgPath, next)
       return { ok: true, message: `Updated ${cfgPath}` }
     }
 
     if (id === 'claudeDesktop') {
       setClaudeAppDisconnected(false)
-      const cfgPath = claudeDesktopConfigPath()
+      const cfgPath = clientConfigPath('claudeDesktop')
       const bridgeArgs = buildBridgeLaunchArgs('claude-app')
-      mkdirSync(dirname(cfgPath), { recursive: true })
-      const data = existsSync(cfgPath) ? (JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>) : {}
-      const servers = ((data.mcpServers as Record<string, unknown>) || {})
-      delete servers.openeditroom
-      servers.directcut = {
-        command: cliPath,
-        args: bridgeArgs
-      }
-      data.mcpServers = servers
-      writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
+      upsertJsonMcpServerAtomic(cfgPath, { command: cliPath, args: bridgeArgs })
+      return { ok: true, message: `Updated ${cfgPath}` }
+    }
+
+    if (id === 'cursor') {
+      const cfgPath = clientConfigPath('cursor')
+      upsertJsonMcpServerAtomic(cfgPath, { url: endpoint })
+      return { ok: true, message: `Updated ${cfgPath}` }
+    }
+
+    if (id === 'antigravity') {
+      const cfgPath = clientConfigPath('antigravity')
+      upsertJsonMcpServerAtomic(cfgPath, { serverUrl: endpoint, url: endpoint })
+      return { ok: true, message: `Updated ${cfgPath}` }
+    }
+
+    if (id === 'windsurf') {
+      const cfgPath = clientConfigPath('windsurf')
+      upsertJsonMcpServerAtomic(cfgPath, { serverUrl: endpoint, url: endpoint })
       return { ok: true, message: `Updated ${cfgPath}` }
     }
 
@@ -331,18 +343,10 @@ export async function disconnectAgentClient(id: AgentClientId): Promise<{ ok: bo
           }
         }
       }
-      const cfgPath = claudeCodeConfigPath()
-      if (existsSync(cfgPath)) {
-        try {
-          const data = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers?: Record<string, unknown> }
-          if (data.mcpServers && ('directcut' in data.mcpServers || 'openeditroom' in data.mcpServers)) {
-            delete data.mcpServers.directcut
-            delete data.mcpServers.openeditroom
-            writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
-          }
-        } catch {
-          // ignore json cleanup error if CLI already succeeded
-        }
+      try {
+        removeJsonMcpServerAtomic(clientConfigPath('claudeCode'))
+      } catch {
+        // ignore json cleanup error if CLI already succeeded
       }
       return {
         ok: true,
@@ -351,28 +355,25 @@ export async function disconnectAgentClient(id: AgentClientId): Promise<{ ok: bo
     }
 
     if (id === 'codex') {
-      const cfgPath = codexConfigPath()
+      const cfgPath = clientConfigPath('codex')
       if (existsSync(cfgPath)) {
         const cur = readFileSync(cfgPath, 'utf8')
         const next =
           cur.replace(/\n?\[mcp_servers\.(?:directcut|openeditroom)\][\s\S]*?(?=\n\[|$)/gi, '').trimEnd() + '\n'
-        writeFileSync(cfgPath, next, 'utf8')
+        writeFileAtomic(cfgPath, next)
       }
       return { ok: true, message: 'Disconnected Codex.' }
     }
 
     if (id === 'claudeDesktop') {
       setClaudeAppDisconnected(true)
-      const cfgPath = claudeDesktopConfigPath()
-      if (existsSync(cfgPath)) {
-        const data = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers?: Record<string, unknown> }
-        if (data.mcpServers) {
-          delete data.mcpServers.directcut
-          delete data.mcpServers.openeditroom
-          writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
-        }
-      }
+      removeJsonMcpServerAtomic(clientConfigPath('claudeDesktop'))
       return { ok: true, message: 'Disconnected Claude Desktop.' }
+    }
+
+    if (id === 'cursor' || id === 'antigravity' || id === 'windsurf') {
+      removeJsonMcpServerAtomic(clientConfigPath(id))
+      return { ok: true, message: `Disconnected ${id}.` }
     }
 
     return { ok: false, message: 'Unknown client' }

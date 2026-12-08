@@ -186,6 +186,7 @@ struct TranscriptWord {
     double start = 0.0;
     double end = 0.0;
     std::string text;
+    std::optional<std::string> speaker;
 };
 
 struct TranscriptSentence {
@@ -238,6 +239,16 @@ std::string ai_cache_root();
 std::string fnv1a_cache_key(const std::string& file_path);
 std::string base64_encode(const uint8_t* data, size_t len);
 
+/// Draws a crisp high-contrast semi-opaque badge label (5x7 bitmap font, 2x scale) onto an RGBA8 canvas.
+void draw_badge_label_rgba(
+    std::vector<uint8_t>& canvas,
+    uint32_t canvas_w,
+    uint32_t canvas_h,
+    uint32_t bx,
+    uint32_t by,
+    const std::string& label
+);
+
 /// Encodes an RGBA8 image into JPEG or PNG bytes using FFmpeg's built-in codecs (zero extra deps).
 std::vector<uint8_t> encode_rgba_to_jpeg(const uint8_t* rgba, uint32_t width, uint32_t height, int quality = 5);
 std::vector<uint8_t> encode_rgba_to_png(const uint8_t* rgba, uint32_t width, uint32_t height);
@@ -277,6 +288,7 @@ struct AsrTranscribeResult {
     bool ok = false;
     std::string status;   // "ready", "no_speech", "unavailable", "failed"
     std::string backend;  // "cache", "sidecar", "whisper.cpp", "vad_segments", "none"
+    std::string vad_backend = "energy_fallback"; // "silero_onnx" | "energy_fallback"
     std::string note;
     std::string model_used;
     Transcript transcript;
@@ -333,6 +345,7 @@ struct SilenceCutReport {
     double threshold_db = -36.0;
     double min_silence_sec = 0.45;
     double padding_sec = 0.08;
+    std::string vad_backend = "energy_fallback"; // "silero_onnx" | "energy_fallback"
     int clips_processed = 0;
     int segments_removed = 0;
     double removed_seconds = 0.0;
@@ -362,7 +375,7 @@ SilenceCutReport remove_silences_in_project(
 
 struct BuiltinModelSpec {
     std::string id;
-    std::string kind;        // "whisper" | "face_onnx" | "vision_onnx" | "aesthetic_onnx"
+    std::string kind;        // "whisper" | "face_onnx" | "vision_onnx" | "aesthetic_onnx" | "vad_onnx"
     std::string filename;
     std::string display_name;
     std::string hf_path;     // relative path under huggingface.co / hf-mirror.com
@@ -485,10 +498,40 @@ struct VisionModelRoutingInfo {
 /// Returns `<ai_cache_root>/Models` (auto-created).
 std::string models_cache_dir();
 
+/// Builds a self-contained valid ONNX IR v7 / Opset 13 Silero-VAD v5-compatible test model
+/// (inputs: input[1,512], state[2,1,128], sr[1] -> outputs: output[1,1], stateN[2,1,128]).
+std::vector<uint8_t> build_minimal_test_vad_onnx_model_bytes();
+
+struct SileroVadResult {
+    bool ok = false;
+    bool executed = false; // true iff real Silero-VAD ONNX OrtSession::Run ran
+    std::string backend = "energy_fallback"; // "silero_onnx" | "energy_fallback"
+    std::string model_path;
+    std::string note;
+    int sample_rate = 16000;
+    int frame_samples = 512;
+    std::vector<float> frame_probs;
+    std::vector<std::pair<double, double>> speech_spans;
+};
+
+/// Runs Silero-VAD ONNX (512-sample frames + recurrent hidden state) on 16kHz mono PCM,
+/// with graceful zero-crash fallback to energy VAD when ONNX Runtime or `silero-vad` is unavailable.
+SileroVadResult run_silero_vad_onnx(
+    const std::vector<float>& samples_16k,
+    int sample_rate = 16000,
+    double speech_threshold = 0.5,
+    double min_speech_sec = 0.20,
+    double min_silence_sec = 0.25,
+    const std::string& explicit_model_path = ""
+);
+
+/// Computes lowercase hex SHA-256 digest of an in-memory byte buffer.
+std::string compute_bytes_sha256_hex(const uint8_t* data, size_t len);
+
 /// Computes lowercase hex SHA-256 digest of a local file (streaming 64KB chunks, zero external deps).
 std::string compute_file_sha256_hex(const std::string& file_path);
 
-/// Returns the 7 built-in model specs shared 1:1 with the desktop UI ModelManager.
+/// Returns the 8 built-in model specs shared 1:1 with the desktop UI ModelManager.
 const std::vector<BuiltinModelSpec>& builtin_model_catalog();
 
 /// Finds a built-in spec by id (returns nullptr if unknown).

@@ -91,6 +91,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ language, onClos
   return (
     <div
       className="modal-backdrop"
+      data-shortcut-surface="modal"
       onClick={(e) => {
         if (e.target === e.currentTarget && !recordingId) onClose()
       }}

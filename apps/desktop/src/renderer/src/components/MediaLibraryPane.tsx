@@ -243,6 +243,7 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
   return (
     <aside
       className="library-pane"
+      data-shortcut-surface="media"
       data-testid="media-library-pane"
       data-swarm-zone="media"
       data-magic-anchor="library"

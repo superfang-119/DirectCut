@@ -90,6 +90,7 @@ export function useProjectTabs({
   const tabSnapshotsRef = useRef<Map<string, TabSnapshot>>(new Map())
   const tabCounterRef = useRef(1)
   const editVersionRef = useRef(0)
+  const blockedAutoSavePathsRef = useRef<Set<string>>(new Set())
   const bootRestoredRef = useRef(false)
 
   const tabsRef = useRef<ProjectTabMeta[]>(tabs)
@@ -134,15 +135,18 @@ export function useProjectTabs({
     [localSyncSeqRef, syncedSeqRef]
   )
 
-  // 2-second debounced atomic auto-save (respects user Auto-Save setting)
+  // 2-second debounced atomic auto-save (respects user Auto-Save setting & blocks damaged/unreadable project paths)
   useEffect(() => {
     if (!autoSaveEnabled || !projectPath || !activeDirty || !window.directCut?.saveRoomSilent) return
+    const normScheduled = normalizeFsPath(projectPath)
+    if (normScheduled && blockedAutoSavePathsRef.current.has(normScheduled)) return
     const tabIdAtSchedule = activeTabId
     const pathAtSchedule = projectPath
     const versionAtSchedule = editVersionRef.current
 
     const timer = window.setTimeout(() => {
       if (activeTabIdRef.current !== tabIdAtSchedule || projectPathRef.current !== pathAtSchedule) return
+      if (normScheduled && blockedAutoSavePathsRef.current.has(normScheduled)) return
       const json = JSON.stringify({ version: 1, project: projectRef.current }, null, 2) + '\n'
       void window.directCut.saveRoomSilent(pathAtSchedule, json).then((res) => {
         if (!res?.ok) return
@@ -362,9 +366,22 @@ export function useProjectTabs({
       try {
         const parsed = JSON.parse(content) as { project?: Project }
         const rawProj = (parsed.project ?? parsed) as Project
-        if (!rawProj || !Array.isArray(rawProj.clips) || !Array.isArray(rawProj.videoTracks)) return false
+        if (!rawProj || !Array.isArray(rawProj.clips) || !Array.isArray(rawProj.videoTracks)) {
+          const normBad = normalizeFsPath(filePath)
+          if (normBad) blockedAutoSavePathsRef.current.add(normBad)
+          if (!opts?.silentToast) {
+            showToast(
+              language === 'zh-CN'
+                ? '工程文件结构损坏，已拒绝加载并锁定自动保存以保护原文件'
+                : 'Project file structure is corrupted — load aborted and auto-save blocked to protect original file',
+              4200
+            )
+          }
+          return false
+        }
         const proj = normalizeLoadedProject(rawProj)
         const normTarget = normalizeFsPath(filePath)
+        if (normTarget) blockedAutoSavePathsRef.current.delete(normTarget)
 
         // Deduplicate: if this file is already open in a tab, focus that tab instead of duplicating.
         if (normTarget) {
@@ -400,14 +417,23 @@ export function useProjectTabs({
         }
         return true
       } catch {
-        if (!opts?.silentToast) showToast(ex.casesLoadFailed, 2800)
+        const normBad = normalizeFsPath(filePath)
+        if (normBad) blockedAutoSavePathsRef.current.add(normBad)
+        if (!opts?.silentToast) {
+          showToast(
+            language === 'zh-CN'
+              ? '工程 JSON 损坏或不可解析，已阻断自动保存保护原文件'
+              : 'Project JSON is corrupted/unreadable — auto-save blocked to protect original file',
+            4200
+          )
+        }
         return false
       }
     },
     [
       createNewTab,
-      ex.casesLoadFailed,
       ex.toastOpened,
+      language,
       localSyncSeqRef,
       playheadRef,
       redoStackRef,
@@ -431,17 +457,52 @@ export function useProjectTabs({
         return true
       }
       const res = await window.directCut?.readRoomFile?.(filePath)
-      if (!res?.content) return false
+      if (!res || res.ok === false || !('content' in res) || !res.content) {
+        const reason = res && 'reason' in res ? res.reason : 'missing'
+        if (reason === 'unreadable') {
+          if (normTarget) blockedAutoSavePathsRef.current.add(normTarget)
+          if (!silentToast) {
+            showToast(
+              language === 'zh-CN'
+                ? '工程文件损坏或不可读，已阻断自动保存以免覆盖原文件'
+                : 'Project file is unreadable/corrupted — auto-save blocked to prevent overwrite',
+              4200
+            )
+          }
+        } else if (reason === 'missing' && !silentToast) {
+          showToast(
+            language === 'zh-CN' ? `工程文件不存在：${filePath}` : `Project file missing: ${filePath}`,
+            3200
+          )
+        }
+        return false
+      }
       return openRoomFromContent(res.filePath, res.content, { silentToast })
     },
-    [openRoomFromContent, switchTab]
+    [language, openRoomFromContent, showToast, switchTab]
   )
 
   const handleOpenRoom = useCallback(async () => {
     const res = await window.directCut?.openRoomDialog()
     if (!res) return
+    if (res.ok === false || !('content' in res) || !res.content) {
+      const reason = 'reason' in res ? res.reason : 'unreadable'
+      const normBad = normalizeFsPath(res.filePath || '')
+      if (reason === 'unreadable' && normBad) blockedAutoSavePathsRef.current.add(normBad)
+      showToast(
+        reason === 'missing'
+          ? language === 'zh-CN'
+            ? '选中的工程文件不存在'
+            : 'Selected project file does not exist'
+          : language === 'zh-CN'
+            ? '工程文件不可读或已损坏，已阻止自动保存保护原文件'
+            : 'Project file is unreadable or corrupted — auto-save blocked to protect original file',
+        4200
+      )
+      return
+    }
     openRoomFromContent(res.filePath, res.content)
-  }, [openRoomFromContent])
+  }, [language, openRoomFromContent, showToast])
 
   const saveTabById = useCallback(
     async (targetId: string, forceSaveAs = false): Promise<boolean> => {
@@ -456,6 +517,8 @@ export function useProjectTabs({
       if (!forceSaveAs && curPath && window.directCut?.saveRoomSilent) {
         const res = await window.directCut.saveRoomSilent(curPath, json)
         if (res?.ok) {
+          const normSaved = normalizeFsPath(curPath)
+          if (normSaved) blockedAutoSavePathsRef.current.delete(normSaved)
           const savedAt = res.savedAt ?? Date.now()
           void window.directCut?.deleteRecoverySnapshot?.(targetId)
           if (isActive) {
@@ -474,6 +537,8 @@ export function useProjectTabs({
       // Save untitled/background tabs directly without stealing active tab focus.
       const saved = await window.directCut?.saveRoomDialog(json, curTitle)
       if (!saved) return false
+      const normSavedAs = normalizeFsPath(saved)
+      if (normSavedAs) blockedAutoSavePathsRef.current.delete(normSavedAs)
       const savedAt = Date.now()
       void window.directCut?.deleteRecoverySnapshot?.(targetId)
       const parts = saved.split(/[\\/]/)

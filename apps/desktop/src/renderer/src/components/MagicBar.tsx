@@ -23,6 +23,8 @@ import {
 import type { MagicHistoryEntry, Project } from '../types/project'
 import { SparkIcon } from './Icons'
 import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
+import { computeProjectContentHash } from '../../../shared/mcpBridgeHelpers'
+import { buildPartialProposalProject, stripMagicHistoryForRollback } from '../../../shared/magicLoopHelpers'
 
 interface MentionCandidate {
   token: string
@@ -202,6 +204,7 @@ interface MagicBarProps {
   onMagicStageChange?: (ev: MagicStageEvent) => void
   onStartShowPlan?: (plan: MagicShowPlan) => void
   onMagicNote?: (note: MagicNotePayload) => void
+  onApplyPartialProject?: (roomJson: string) => void
 }
 
 function extractAtQuery(text: string, caret: number): { start: number; query: string } | null {
@@ -223,6 +226,45 @@ function summarizeDiffItem(item: Record<string, unknown>): string {
   return name
 }
 
+interface ProposalDiffItem {
+  key: string
+  clipId: string
+  kind: 'add' | 'mod' | 'rem'
+  label: string
+}
+
+function extractProposalItems(
+  d: { added?: Array<Record<string, unknown>>; modified?: Array<Record<string, unknown>>; removed?: Array<Record<string, unknown>> } | null | undefined
+): ProposalDiffItem[] {
+  if (!d) return []
+  const out: ProposalDiffItem[] = []
+  ;(d.added ?? []).forEach((item, i) => {
+    const clipId = typeof item.id === 'string' && item.id ? item.id : `add_${i}`
+    out.push({ key: `a:${clipId}:${i}`, clipId, kind: 'add', label: summarizeDiffItem(item) })
+  })
+  ;(d.modified ?? []).forEach((item, i) => {
+    const clipId = typeof item.id === 'string' && item.id ? item.id : `mod_${i}`
+    out.push({ key: `m:${clipId}:${i}`, clipId, kind: 'mod', label: summarizeDiffItem(item) })
+  })
+  ;(d.removed ?? []).forEach((item, i) => {
+    const clipId = typeof item.id === 'string' && item.id ? item.id : `rem_${i}`
+    out.push({ key: `r:${clipId}:${i}`, clipId, kind: 'rem', label: summarizeDiffItem(item) })
+  })
+  return out
+}
+
+function computeProposalStaleFingerprint(proj: Project): string {
+  return computeProjectContentHash(
+    JSON.stringify({
+      clips: proj.clips,
+      videoTracks: proj.videoTracks,
+      audioTracks: proj.audioTracks,
+      captions: proj.captions,
+      markers: proj.markers
+    })
+  )
+}
+
 export const MagicBar: React.FC<MagicBarProps> = ({
   open,
   project,
@@ -237,7 +279,8 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   onToast,
   onMagicStageChange,
   onStartShowPlan,
-  onMagicNote
+  onMagicNote,
+  onApplyPartialProject
 }) => {
   const ex = getExtraTranslations(language)
   const wb = getWaveBTranslations(language)
@@ -246,6 +289,8 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   const [historyNavIdx, setHistoryNavIdx] = useState<number>(-1)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<MagicRunResult | null>(null)
+  const [draftBaseFingerprint, setDraftBaseFingerprint] = useState<string>('')
+  const [proposalCheckedIds, setProposalCheckedIds] = useState<Set<string>>(new Set())
   const [showSettings, setShowSettings] = useState(false)
   const [showIdeas, setShowIdeas] = useState(false)
   const [activeIdeaCat, setActiveIdeaCat] = useState<string>(MAGIC_IDEAS_MENU[0].id)
@@ -547,6 +592,9 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         setResult(res)
         if (res.draftToken) {
           activeDraftRef.current = res.draftToken
+          setDraftBaseFingerprint(computeProposalStaleFingerprint(baseProjSnapshot))
+          const items = extractProposalItems(res.diff)
+          setProposalCheckedIds(new Set(items.map((it) => it.clipId)))
           if (res.diff?.ghostClips && res.diff.ghostClips.length > 0) {
             onMagicStageChange?.({
               state: 'thinking',
@@ -574,7 +622,23 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           setAuthPending(null)
           updatePromptValue('')
           const summary = res.reply.split('\n')[0].slice(0, 120)
-          const pendingHistory = { prompt: text, mode: res.mode, summary }
+          const beforeRoomJson = stripMagicHistoryForRollback(baseProjSnapshot)
+          const immediateItems = extractProposalItems(res.diff)
+          const changedCount =
+            immediateItems.length > 0
+              ? immediateItems.length
+              : Array.isArray(res.showPlan?.ops) && res.showPlan.ops.length > 0
+                ? res.showPlan.ops.length
+                : Array.isArray(res.stepOutputs) && res.stepOutputs.length > 0
+                  ? res.stepOutputs.length
+                  : undefined
+          const pendingHistory = {
+            prompt: text,
+            mode: res.mode,
+            summary,
+            beforeRoomJson,
+            ...(typeof changedCount === 'number' ? { changedCount } : {})
+          }
           const canShow = swarmEnabled && !prefersReducedMotion() && Boolean(onStartShowPlan)
 
           if (canShow && res.showPlan && res.showPlan.ops && res.showPlan.ops.length > 0) {
@@ -708,14 +772,75 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     void runPromptText(replay)
   }, [authPending, runPromptText, updatePromptValue])
 
+  const currentProjectFingerprint = useMemo(
+    () => computeProposalStaleFingerprint(project),
+    [project]
+  )
+  const isProposalStale = Boolean(
+    result?.draftToken && draftBaseFingerprint && currentProjectFingerprint !== draftBaseFingerprint
+  )
+
+  const proposalItems = useMemo(() => extractProposalItems(result?.diff), [result?.diff])
+
+  const toggleProposalItem = (clipId: string): void => {
+    setProposalCheckedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(clipId)) next.delete(clipId)
+      else next.add(clipId)
+      return next
+    })
+  }
+
   const handleApplyDraft = useCallback(async () => {
     const token = result?.draftToken
-    if (!token) return
+    if (!token || isProposalStale) return
     const baseProjSnapshot = project
+    const beforeRoomJson = stripMagicHistoryForRollback(baseProjSnapshot)
     const draftDiff = result?.diff
     const summaryText = result.reply.split('\n')[0].slice(0, 120)
     const promptText = prompt.trim() || result.route || 'Magic Edit'
     const modeText = result.mode
+    const allIds = new Set(proposalItems.map((p) => p.clipId))
+    const selectedCount = Array.from(allIds).filter((id) => proposalCheckedIds.has(id)).length
+
+    // Partial selection branch: merge only user-checked clip changes atomically & discard sandbox
+    if (
+      allIds.size > 0 &&
+      selectedCount > 0 &&
+      selectedCount < allIds.size &&
+      draftDiff?.baseRoomJson &&
+      draftDiff?.finalRoomJson &&
+      onApplyPartialProject
+    ) {
+      const baseProj = parseProjectSafe(draftDiff.baseRoomJson)
+      const finalProj = parseProjectSafe(draftDiff.finalRoomJson)
+      if (baseProj && finalProj) {
+        const merged = buildPartialProposalProject(baseProj, finalProj, proposalCheckedIds)
+        const mergedJson = JSON.stringify({ version: 1, project: merged })
+        await window.directCut?.discardMagicDraft?.(token)
+        activeDraftRef.current = ''
+        onApplyPartialProject(mergedJson)
+        onRecordHistory({
+          id: crypto.randomUUID(),
+          time: Date.now(),
+          prompt: promptText,
+          mode: `${modeText}-partial`,
+          summary: `${summaryText} (${selectedCount}/${allIds.size})`,
+          beforeRoomJson,
+          changedCount: selectedCount
+        })
+        setResult(null)
+        updatePromptValue('')
+        onClose()
+        onMagicStageChange?.({ state: 'done', worker: 'Magic AI', color: agentColor('Magic AI'), ghostClips: [] })
+        onToast(
+          zh
+            ? `已按勾选应用 ${selectedCount}/${allIds.size} 项提案改动`
+            : `Applied ${selectedCount}/${allIds.size} selected proposal items`
+        )
+        return
+      }
+    }
 
     // P0-6: When MagicShow choreography is enabled, defer commit until the show finishes cleanly so Esc/Stop discards with zero residue.
     if (swarmEnabled && !prefersReducedMotion() && draftDiff?.finalRoomJson) {
@@ -755,7 +880,9 @@ export const MagicBar: React.FC<MagicBarProps> = ({
             historyEntry: {
               prompt: promptText,
               mode: modeText,
-              summary: summaryText
+              summary: summaryText,
+              beforeRoomJson,
+              changedCount: allIds.size || plan.ops.length
             }
           }
           setResult(null)
@@ -775,7 +902,9 @@ export const MagicBar: React.FC<MagicBarProps> = ({
         time: Date.now(),
         prompt: promptText,
         mode: modeText,
-        summary: summaryText
+        summary: summaryText,
+        beforeRoomJson,
+        changedCount: allIds.size || undefined
       })
       setResult(null)
       updatePromptValue('')
@@ -796,6 +925,8 @@ export const MagicBar: React.FC<MagicBarProps> = ({
   }, [
     ex.magicDraftAppliedToast,
     ex.magicDraftCommitFailed,
+    isProposalStale,
+    onApplyPartialProject,
     onClose,
     onMagicNote,
     onMagicStageChange,
@@ -804,8 +935,11 @@ export const MagicBar: React.FC<MagicBarProps> = ({
     onToast,
     project,
     prompt,
+    proposalCheckedIds,
+    proposalItems,
     result,
-    swarmEnabled
+    swarmEnabled,
+    zh
   ])
 
   const handleDiscardDraft = useCallback(async () => {
@@ -842,6 +976,7 @@ export const MagicBar: React.FC<MagicBarProps> = ({
       ref={dialogRef}
       tabIndex={-1}
       className="magic-bar-shell"
+      data-shortcut-surface="modal"
       role="dialog"
       aria-modal="true"
       aria-label={ex.magicTitle}
@@ -1225,6 +1360,26 @@ export const MagicBar: React.FC<MagicBarProps> = ({
                 onBlur={() => void handleSaveConfig({ apiKey: config.apiKey })}
               />
             </label>
+            <label className="magic-field">
+              <span>{zh ? '视觉副模型（纯文本主模型旁路）' : 'Vision Sidecar Model (Optional)'}</span>
+              <input
+                type="text"
+                value={config.visionModel || ''}
+                placeholder="qwen2.5-vl / gpt-4o-mini"
+                onChange={(e) => setConfig((prev) => ({ ...prev, visionModel: e.target.value }))}
+                onBlur={() => void handleSaveConfig({ visionModel: config.visionModel || '' })}
+              />
+            </label>
+            <label className="magic-field">
+              <span>{zh ? '视觉副模型 Base URL（留空复用主地址）' : 'Vision Sidecar Base URL (Optional)'}</span>
+              <input
+                type="text"
+                value={config.visionBaseUrl || ''}
+                placeholder="http://127.0.0.1:11434/v1"
+                onChange={(e) => setConfig((prev) => ({ ...prev, visionBaseUrl: e.target.value }))}
+                onBlur={() => void handleSaveConfig({ visionBaseUrl: config.visionBaseUrl || '' })}
+              />
+            </label>
           </div>
           <div className="magic-detect-row">
             <button
@@ -1341,26 +1496,89 @@ export const MagicBar: React.FC<MagicBarProps> = ({
           </div>
 
           {diff && result.draftToken && (
-            <div className="magic-diff-box">
-              <div className="magic-diff-stats mono">
-                <span className="diff-add">+{diff.added.length} added</span>
-                <span className="diff-mod">~{diff.modified.length} modified</span>
-                <span className="diff-rem">-{diff.removed.length} removed</span>
+            <div className="magic-diff-box" data-testid="magic-proposal-card">
+              {isProposalStale && (
+                <div className="magic-stale-banner mono" data-testid="magic-proposal-stale">
+                  <span>
+                    {zh
+                      ? '⚠ STALE：时间轴在提案生成后已发生手动变动，直接应用可能导致覆盖。'
+                      : '⚠ STALE: Timeline changed after this proposal was generated. Re-plan to avoid clobbering edits.'}
+                  </span>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={busy}
+                    onClick={() => void runPromptText(prompt)}
+                  >
+                    {zh ? '重新规划' : 'Re-plan'}
+                  </button>
+                </div>
+              )}
+              <div className="magic-diff-stats mono" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 10 }}>
+                  <span className="diff-add">+{diff.added.length} added</span>
+                  <span className="diff-mod">~{diff.modified.length} modified</span>
+                  <span className="diff-rem">-{diff.removed.length} removed</span>
+                </div>
+                {proposalItems.length > 1 && (
+                  <button
+                    type="button"
+                    className="tool-btn mono"
+                    style={{ fontSize: 10, padding: '1px 6px' }}
+                    onClick={() => {
+                      const allIds = proposalItems.map((p) => p.clipId)
+                      const allChecked = allIds.every((id) => proposalCheckedIds.has(id))
+                      setProposalCheckedIds(allChecked ? new Set() : new Set(allIds))
+                    }}
+                  >
+                    {proposalItems.every((p) => proposalCheckedIds.has(p.clipId))
+                      ? zh
+                        ? '取消全选'
+                        : 'Uncheck All'
+                      : zh
+                        ? '全选'
+                        : 'Check All'}
+                  </button>
+                )}
               </div>
               <div className="magic-diff-list mono">
-                {diff.added.slice(0, 4).map((item, i) => (
-                  <div key={`a-${i}`} className="diff-add">+ {summarizeDiffItem(item)}</div>
-                ))}
-                {diff.modified.slice(0, 4).map((item, i) => (
-                  <div key={`m-${i}`} className="diff-mod">~ {summarizeDiffItem(item)}</div>
-                ))}
-                {diff.removed.slice(0, 4).map((item, i) => (
-                  <div key={`r-${i}`} className="diff-rem">- {summarizeDiffItem(item)}</div>
-                ))}
+                {proposalItems.slice(0, 12).map((item) => {
+                  const checked = proposalCheckedIds.has(item.clipId)
+                  const cls = item.kind === 'add' ? 'diff-add' : item.kind === 'mod' ? 'diff-mod' : 'diff-rem'
+                  const sign = item.kind === 'add' ? '+' : item.kind === 'mod' ? '~' : '-'
+                  return (
+                    <label key={item.key} className={`magic-proposal-row ${cls}`}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleProposalItem(item.clipId)}
+                      />
+                      <span>
+                        {sign} {item.label}
+                      </span>
+                    </label>
+                  )
+                })}
+                {proposalItems.length > 12 && (
+                  <div style={{ color: 'var(--text-faint)', fontSize: 10 }}>
+                    … +{proposalItems.length - 12} {zh ? '项更多变更' : 'more changes'}
+                  </div>
+                )}
               </div>
               <div className="magic-diff-actions">
-                <button type="button" className="pill-btn prominent" onClick={() => void handleApplyDraft()}>
-                  {ex.magicApplyDraft}
+                <button
+                  type="button"
+                  className="pill-btn prominent"
+                  disabled={
+                    isProposalStale ||
+                    (proposalItems.length > 0 &&
+                      proposalItems.filter((p) => proposalCheckedIds.has(p.clipId)).length === 0)
+                  }
+                  onClick={() => void handleApplyDraft()}
+                >
+                  {proposalItems.length > 0
+                    ? `${ex.magicApplyDraft} (${proposalItems.filter((p) => proposalCheckedIds.has(p.clipId)).length}/${proposalItems.length})`
+                    : ex.magicApplyDraft}
                 </button>
                 <button type="button" className="pill-btn" onClick={() => void handleDiscardDraft()}>
                   {ex.magicDiscardDraft}

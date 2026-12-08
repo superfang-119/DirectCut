@@ -72,15 +72,45 @@ import {
 } from './utils/shortcuts'
 import { mapProviderToMagicEngine, resolveShortcutActionId } from '../../shared/mcpBridgeHelpers'
 import { readBrandStorage, writeBrandStorage } from '../../shared/brand'
+import { useAutoMilestones } from './hooks/useAutoMilestones'
+import { useIdlePrefetch } from './hooks/useIdlePrefetch'
 
-// Lazy-loaded heavy modals & command bar (split into on-demand async chunks to slash startup JS)
-const CaseLibraryModal = React.lazy(() => import('./components/CaseLibraryModal').then((m) => ({ default: m.CaseLibraryModal })))
-const ExportModal = React.lazy(() => import('./components/ExportModal').then((m) => ({ default: m.ExportModal })))
-const HealthCheckModal = React.lazy(() => import('./components/HealthCheckModal').then((m) => ({ default: m.HealthCheckModal })))
-const MagicBar = React.lazy(() => import('./components/MagicBar').then((m) => ({ default: m.MagicBar })))
-const McpAgentsModal = React.lazy(() => import('./components/McpAgentsModal').then((m) => ({ default: m.McpAgentsModal })))
-const SettingsModal = React.lazy(() => import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })))
-const ShortcutsModal = React.lazy(() => import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })))
+// Lazy-loaded heavy modals & command bar (split into on-demand async chunks + idle-prefetched after first paint)
+const loadCaseLibraryModal = () => import('./components/CaseLibraryModal')
+const loadExportModal = () => import('./components/ExportModal')
+const loadHealthCheckModal = () => import('./components/HealthCheckModal')
+const loadMagicBar = () => import('./components/MagicBar')
+const loadMcpAgentsModal = () => import('./components/McpAgentsModal')
+const loadSettingsModal = () => import('./components/SettingsModal')
+const loadShortcutsModal = () => import('./components/ShortcutsModal')
+const loadTranscriptEditorPanel = () => import('./components/TranscriptEditorPanel')
+const loadVersionHistoryModal = () => import('./components/VersionHistoryModal')
+
+const IDLE_PREFETCH_TASKS = [
+  loadMagicBar,
+  loadExportModal,
+  loadSettingsModal,
+  loadTranscriptEditorPanel,
+  loadVersionHistoryModal,
+  loadMcpAgentsModal,
+  loadHealthCheckModal,
+  loadShortcutsModal,
+  loadCaseLibraryModal
+] as const
+
+const CaseLibraryModal = React.lazy(() => loadCaseLibraryModal().then((m) => ({ default: m.CaseLibraryModal })))
+const ExportModal = React.lazy(() => loadExportModal().then((m) => ({ default: m.ExportModal })))
+const HealthCheckModal = React.lazy(() => loadHealthCheckModal().then((m) => ({ default: m.HealthCheckModal })))
+const MagicBar = React.lazy(() => loadMagicBar().then((m) => ({ default: m.MagicBar })))
+const McpAgentsModal = React.lazy(() => loadMcpAgentsModal().then((m) => ({ default: m.McpAgentsModal })))
+const SettingsModal = React.lazy(() => loadSettingsModal().then((m) => ({ default: m.SettingsModal })))
+const ShortcutsModal = React.lazy(() => loadShortcutsModal().then((m) => ({ default: m.ShortcutsModal })))
+const TranscriptEditorPanel = React.lazy(() =>
+  loadTranscriptEditorPanel().then((m) => ({ default: m.TranscriptEditorPanel }))
+)
+const VersionHistoryModal = React.lazy(() =>
+  loadVersionHistoryModal().then((m) => ({ default: m.VersionHistoryModal }))
+)
 
 type ShuttleRate = -4 | -2 | -1 | 0 | 1 | 2 | 4
 
@@ -205,6 +235,9 @@ export function App(): React.ReactElement {
   const [showSettings, setShowSettings] = useState(false)
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('general')
   const [showCases, setShowCases] = useState(false)
+  const [showTranscriptPanel, setShowTranscriptPanel] = useState(false)
+  const [showVersionsModal, setShowVersionsModal] = useState(false)
+  const [milestoneRev, setMilestoneRev] = useState(0)
 
   const [timeStyle, setTimeStyle] = useState<TimeDisplayStyle>('timecode')
   const [autoSaveEnabled, setAutoSaveEnabled] = useState(true)
@@ -698,6 +731,15 @@ export function App(): React.ReactElement {
     [markDirty]
   )
 
+  useIdlePrefetch(IDLE_PREFETCH_TASKS, 2200)
+  useAutoMilestones({
+    projectRef,
+    projectPath,
+    projectTitle,
+    editRevision: milestoneRev,
+    enabled: autoSaveEnabled
+  })
+
   // Media assets hook with automatic ObjectURL / filmstrip / LUT-graded LRU / waveform GC & background prewarm
   const {
     thumbs,
@@ -820,6 +862,7 @@ export function App(): React.ReactElement {
           return nextProj
         })
         markDirty()
+        setMilestoneRev((v) => v + 1)
         setTranscriptRefreshSeq((n) => n + 1)
         void paintPreviewAt(playheadRef.current)
       } catch {
@@ -957,7 +1000,9 @@ export function App(): React.ReactElement {
         patch.modal === 'health' ||
         patch.modal === 'settings' ||
         patch.modal === 'models' ||
-        patch.modal === 'cases'
+        patch.modal === 'cases' ||
+        patch.modal === 'versions' ||
+        patch.modal === 'transcript'
       ) {
         pendingMcpUiRef.current.set('modal', patch.modal)
         setShowExport(patch.modal === 'export')
@@ -975,6 +1020,8 @@ export function App(): React.ReactElement {
           setShowSettings(false)
         }
         setShowCases(patch.modal === 'cases')
+        setShowVersionsModal(patch.modal === 'versions')
+        setShowTranscriptPanel(patch.modal === 'transcript')
       }
       if (typeof patch.toast === 'string' && patch.toast.length > 0) {
         showToast(patch.toast, 3600)
@@ -1066,7 +1113,11 @@ export function App(): React.ReactElement {
                   : 'settings'
                 : showCases
                   ? 'cases'
-                  : 'none'
+                  : showVersionsModal
+                    ? 'versions'
+                    : showTranscriptPanel
+                      ? 'transcript'
+                      : 'none'
     const currentUi: Record<string, unknown> = {
       theme,
       language,
@@ -1121,6 +1172,8 @@ export function App(): React.ReactElement {
     showSettings,
     settingsInitialTab,
     showCases,
+    showVersionsModal,
+    showTranscriptPanel,
     scopeMode,
     selectedClipId,
     activeFolderId,
@@ -1471,6 +1524,7 @@ export function App(): React.ReactElement {
       isLiveDraggingRef.current = false
       localSyncSeqRef.current += 1
       markDirty()
+      setMilestoneRev((v) => v + 1)
       setProject((prev) => {
         const next = fn(prev)
         if (next === prev) return prev
@@ -2658,6 +2712,9 @@ export function App(): React.ReactElement {
         showHealthModal={showHealthModal}
         showMagicBar={showMagicBar}
         showSettings={showSettings}
+        showTranscriptPanel={showTranscriptPanel}
+        showVersionsModal={showVersionsModal}
+        magicHistory={project.magicHistory}
         autoEditBusy={autoEditBusy}
         magicStage={magicStage}
         magicWorker={magicWorker}
@@ -2674,6 +2731,30 @@ export function App(): React.ReactElement {
         onCycleTheme={handleCycleTheme}
         onOpenMcpModal={() => setShowMcpModal(true)}
         onOpenHealthModal={() => setShowHealthModal(true)}
+        onOpenTranscriptPanel={() => setShowTranscriptPanel((v) => !v)}
+        onOpenVersionsModal={() => setShowVersionsModal((v) => !v)}
+        onRollbackMagicSession={(entry) => {
+          if (!entry.beforeRoomJson) return
+          try {
+            const parsed = JSON.parse(entry.beforeRoomJson) as { project?: Project }
+            const raw = (parsed.project ?? parsed) as Project
+            if (raw && Array.isArray(raw.clips)) {
+              const restored = normalizeLoadedProject(raw)
+              mutateProject((prev) => ({
+                ...restored,
+                magicHistory: prev.magicHistory
+              }))
+              showToast(
+                language === 'zh-CN'
+                  ? `已整会话回滚「${entry.prompt.slice(0, 28)}」前的工程状态`
+                  : `Rolled back session "${entry.prompt.slice(0, 28)}"`,
+                3200
+              )
+            }
+          } catch {
+            showToast(language === 'zh-CN' ? '会话快照解析失败' : 'Failed to parse session snapshot', 2600)
+          }
+        }}
         onToggleMagicBar={() => {
           setMagicNote(null)
           setShowMagicBar((v) => !v)
@@ -2883,7 +2964,12 @@ export function App(): React.ReactElement {
         }}
       />
 
-      <section className={`timeline-pane${magicEditingLock ? ' magic-editing-lock' : ''}`} data-swarm-zone="timeline" style={{ height: timelineHeight }}>
+      <section
+        className={`timeline-pane${magicEditingLock ? ' magic-editing-lock' : ''}`}
+        data-swarm-zone="timeline"
+        data-shortcut-surface="timeline"
+        style={{ height: timelineHeight }}
+      >
         <TimelineToolbar
           language={language}
           tool={tool}
@@ -3049,7 +3135,7 @@ export function App(): React.ReactElement {
             hideMagic={hideMagic}
             swarmEnabled={swarmEnabled}
             mcpPort={mcpStatus?.port || 47920}
-            mcpToolCount={mcpStatus?.toolCount ?? 72}
+            mcpToolCount={mcpStatus?.toolCount ?? 77}
             onChangeLanguage={(lang) => handleChangeLanguage(lang, false)}
             onChangeTheme={handleChangeTheme}
             onChangeTimeStyle={handleChangeTimeStyle}
@@ -3125,6 +3211,65 @@ export function App(): React.ReactElement {
             onMagicStageChange={handleMagicStageEvent}
             onStartShowPlan={(plan) => triggerShowPlan(plan)}
             onMagicNote={(note) => scheduleMagicNote(note, 350)}
+            onApplyPartialProject={(roomJson) => {
+              try {
+                const parsed = JSON.parse(roomJson) as { project?: Project }
+                const raw = (parsed.project ?? parsed) as Project
+                if (raw && Array.isArray(raw.clips)) {
+                  mutateProject(() => normalizeLoadedProject(raw))
+                }
+              } catch {
+                // ignore malformed partial project
+              }
+            }}
+          />
+        )}
+
+        {showTranscriptPanel && (
+          <TranscriptEditorPanel
+            open={showTranscriptPanel}
+            language={language}
+            project={project}
+            playhead={playheadRef.current}
+            onSeek={(t) => seekTo(t)}
+            onApplyRoomJson={(roomJson, toastMsg) => {
+              try {
+                const parsed = JSON.parse(roomJson) as { project?: Project }
+                const raw = (parsed.project ?? parsed) as Project
+                if (raw && Array.isArray(raw.clips)) {
+                  mutateProject(() => normalizeLoadedProject(raw))
+                  if (toastMsg) showToast(toastMsg, 2600)
+                }
+              } catch {
+                showToast(language === 'zh-CN' ? '应用脚本变更失败' : 'Failed to apply transcript edit', 2600)
+              }
+            }}
+            onToast={(msg, ms) => showToast(msg, ms ?? 2600)}
+            onClose={() => setShowTranscriptPanel(false)}
+          />
+        )}
+
+        {showVersionsModal && (
+          <VersionHistoryModal
+            open={showVersionsModal}
+            language={language}
+            project={project}
+            projectPath={projectPath}
+            projectTitle={projectTitle}
+            onRestoreRoomJson={(roomJson, label) => {
+              try {
+                const parsed = JSON.parse(roomJson) as { project?: Project }
+                const raw = (parsed.project ?? parsed) as Project
+                if (raw && Array.isArray(raw.clips)) {
+                  mutateProject(() => normalizeLoadedProject(raw))
+                  showToast(label, 3000)
+                }
+              } catch {
+                showToast(language === 'zh-CN' ? '恢复快照失败' : 'Failed to parse snapshot', 2600)
+              }
+            }}
+            onToast={(msg, ms) => showToast(msg, ms ?? 2600)}
+            onClose={() => setShowVersionsModal(false)}
           />
         )}
       </Suspense>

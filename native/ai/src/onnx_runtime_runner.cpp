@@ -926,7 +926,7 @@ void pb_write_float(std::vector<uint8_t>& buf, uint32_t field, float f) {
     for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
 }
 
-std::vector<uint8_t> make_onnx_value_info(const std::string& name, const std::vector<int64_t>& dims) {
+std::vector<uint8_t> make_onnx_value_info(const std::string& name, const std::vector<int64_t>& dims, int32_t elem_type = 1) {
     // TensorShapeProto: repeated Dimension dim = 1; Dimension { int64 dim_value = 1; }
     std::vector<uint8_t> shape_pb;
     for (int64_t d : dims) {
@@ -934,9 +934,9 @@ std::vector<uint8_t> make_onnx_value_info(const std::string& name, const std::ve
         pb_write_int64(dim_pb, 1, d);
         pb_write_bytes(shape_pb, 1, dim_pb.data(), dim_pb.size());
     }
-    // TypeProto.Tensor: int32 elem_type = 1 (FLOAT=1); TensorShapeProto shape = 2;
+    // TypeProto.Tensor: int32 elem_type = 1 (FLOAT=1, INT64=7); TensorShapeProto shape = 2;
     std::vector<uint8_t> tensor_type_pb;
-    pb_write_int64(tensor_type_pb, 1, 1);
+    pb_write_int64(tensor_type_pb, 1, elem_type);
     pb_write_bytes(tensor_type_pb, 2, shape_pb.data(), shape_pb.size());
     // TypeProto: Tensor tensor_type = 1;
     std::vector<uint8_t> type_pb;
@@ -1345,6 +1345,410 @@ bool score_aesthetic_onnx(
         out_score_neg1_to_1 = std::clamp(raw_score, -1.0, 1.0);
     }
     return true;
+}
+
+std::vector<uint8_t> build_minimal_test_vad_onnx_model_bytes() {
+    // Self-contained ONNX IR v7 / Opset 13 Silero-VAD v5 compatible model:
+    //   inputs : input[1,512] (float), state[2,1,128] (float), sr[1] (int64)
+    //   outputs: output[1,1] (float in [0..1]), stateN[2,1,128] (float)
+    // Computes: output = Sigmoid(MatMul(Mul(input, input), ones_512x1) - 1.5), stateN = Identity(state).
+    const auto n_sq  = make_onnx_node("Mul",      {"input", "input"}, {"sq"});
+    const auto n_sum = make_onnx_node("MatMul",   {"sq", "w_ones"},   {"energy"});
+    const auto n_sub = make_onnx_node("Sub",      {"energy", "bias"}, {"logit"});
+    const auto n_sig = make_onnx_node("Sigmoid",  {"logit"},          {"output"});
+    const auto n_st  = make_onnx_node("Identity", {"state"},          {"stateN"});
+
+    std::vector<float> ones_512(512, 1.0f);
+    const auto init_ones = make_onnx_float_initializer("w_ones", {512, 1}, ones_512);
+    const auto init_bias = make_onnx_float_initializer("bias",   {1, 1},   {1.5f});
+
+    const auto vi_in    = make_onnx_value_info("input",  {1, 512},    OER_ONNX_ELEM_FLOAT);
+    const auto vi_state = make_onnx_value_info("state",  {2, 1, 128}, OER_ONNX_ELEM_FLOAT);
+    const auto vi_sr    = make_onnx_value_info("sr",     {1},         OER_ONNX_ELEM_INT64);
+    const auto vi_out   = make_onnx_value_info("output", {1, 1},      OER_ONNX_ELEM_FLOAT);
+    const auto vi_st_n  = make_onnx_value_info("stateN", {2, 1, 128}, OER_ONNX_ELEM_FLOAT);
+
+    std::vector<uint8_t> graph;
+    pb_write_bytes(graph, 1, n_sq.data(),  n_sq.size());
+    pb_write_bytes(graph, 1, n_sum.data(), n_sum.size());
+    pb_write_bytes(graph, 1, n_sub.data(), n_sub.size());
+    pb_write_bytes(graph, 1, n_sig.data(), n_sig.size());
+    pb_write_bytes(graph, 1, n_st.data(),  n_st.size());
+    pb_write_string(graph, 2, "directcut_silero_vad_test");
+    pb_write_bytes(graph, 5, init_ones.data(), init_ones.size());
+    pb_write_bytes(graph, 5, init_bias.data(), init_bias.size());
+    pb_write_bytes(graph, 11, vi_in.data(),    vi_in.size());
+    pb_write_bytes(graph, 11, vi_state.data(), vi_state.size());
+    pb_write_bytes(graph, 11, vi_sr.data(),    vi_sr.size());
+    pb_write_bytes(graph, 12, vi_out.data(),   vi_out.size());
+    pb_write_bytes(graph, 12, vi_st_n.data(),  vi_st_n.size());
+
+    std::vector<uint8_t> opset;
+    pb_write_string(opset, 1, "");
+    pb_write_int64(opset, 2, 13);
+
+    std::vector<uint8_t> model;
+    pb_write_int64(model, 1, 7);
+    pb_write_string(model, 2, "DirectCut");
+    pb_write_bytes(model, 7, graph.data(), graph.size());
+    pb_write_bytes(model, 8, opset.data(), opset.size());
+    return model;
+}
+
+namespace {
+
+struct MixedOrtInput {
+    std::string name;
+    std::vector<int64_t> shape;
+    bool is_int64 = false;
+    std::vector<float> fdata;
+    std::vector<int64_t> idata;
+};
+
+OnnxRunResult execute_session_mixed_inputs(
+    const std::shared_ptr<OrtSessionHandle>& handle,
+    const std::vector<MixedOrtInput>& inputs
+) {
+    OnnxRunResult res;
+    if (!handle || !handle->api || !handle->session || inputs.empty()) {
+        res.error = "Invalid ONNX session or inputs.";
+        return res;
+    }
+    const OrtApiMinimal* api = handle->api;
+    OrtMemoryInfo* mem_info = nullptr;
+    if (OrtStatus* st = api->CreateCpuMemoryInfo(OER_ORT_ARENA_ALLOCATOR, OER_ORT_MEM_DEFAULT, &mem_info); st || !mem_info) {
+        res.error = ort_status_error(api, st);
+        return res;
+    }
+    struct MemGuard {
+        const OrtApiMinimal* a;
+        OrtMemoryInfo* m;
+        ~MemGuard() { if (a && m && a->ReleaseMemoryInfo) a->ReleaseMemoryInfo(m); }
+    } mg{api, mem_info};
+
+    std::vector<std::vector<float>> fbufs;
+    std::vector<std::vector<int64_t>> ibufs;
+    fbufs.reserve(inputs.size());
+    ibufs.reserve(inputs.size());
+    std::vector<OrtValue*> in_vals(inputs.size(), nullptr);
+    std::vector<const char*> in_names;
+    in_names.reserve(inputs.size());
+
+    struct ValListGuard {
+        const OrtApiMinimal* a;
+        std::vector<OrtValue*>& vals;
+        ~ValListGuard() {
+            if (!a || !a->ReleaseValue) return;
+            for (OrtValue* v : vals) if (v) a->ReleaseValue(v);
+        }
+    } in_guard{api, in_vals};
+
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& inp = inputs[i];
+        OrtStatus* st = nullptr;
+        if (inp.is_int64) {
+            ibufs.push_back(inp.idata);
+            auto& b = ibufs.back();
+            st = api->CreateTensorWithDataAsOrtValue(
+                mem_info,
+                b.empty() ? nullptr : static_cast<void*>(b.data()),
+                b.size() * sizeof(int64_t),
+                inp.shape.data(),
+                inp.shape.size(),
+                OER_ONNX_ELEM_INT64,
+                &in_vals[i]
+            );
+        } else {
+            fbufs.push_back(inp.fdata);
+            auto& b = fbufs.back();
+            st = api->CreateTensorWithDataAsOrtValue(
+                mem_info,
+                b.empty() ? nullptr : static_cast<void*>(b.data()),
+                b.size() * sizeof(float),
+                inp.shape.data(),
+                inp.shape.size(),
+                OER_ONNX_ELEM_FLOAT,
+                &in_vals[i]
+            );
+        }
+        if (st || !in_vals[i]) {
+            res.error = ort_status_error(api, st);
+            return res;
+        }
+        in_names.push_back(inp.name.c_str());
+    }
+
+    std::vector<const char*> out_names;
+    out_names.reserve(handle->output_names.size());
+    for (const auto& on : handle->output_names) out_names.push_back(on.c_str());
+    std::vector<OrtValue*> out_vals(out_names.size(), nullptr);
+    ValListGuard out_guard{api, out_vals};
+
+    {
+        std::lock_guard<std::mutex> rlk(handle->run_mu);
+        if (OrtStatus* rst = api->Run(handle->session, nullptr, in_names.data(), in_vals.data(),
+                                      in_vals.size(), out_names.data(), out_names.size(), out_vals.data())) {
+            res.error = ort_status_error(api, rst);
+            return res;
+        }
+    }
+
+    res.outputs.reserve(out_vals.size());
+    for (size_t i = 0; i < out_vals.size(); ++i) {
+        if (!out_vals[i]) continue;
+        OrtTensorTypeAndShapeInfo* tinfo = nullptr;
+        if (OrtStatus* st = api->GetTensorTypeAndShape(out_vals[i], &tinfo); st || !tinfo) {
+            if (st) api->ReleaseStatus(st);
+            continue;
+        }
+        struct TInfoGuard {
+            const OrtApiMinimal* a;
+            OrtTensorTypeAndShapeInfo* ti;
+            ~TInfoGuard() { if (a && ti && a->ReleaseTensorTypeAndShapeInfo) a->ReleaseTensorTypeAndShapeInfo(ti); }
+        } tig{api, tinfo};
+        int elem_type = OER_ONNX_ELEM_UNDEFINED;
+        size_t ndims = 0, elem_count = 0;
+        if (OrtStatus* st = api->GetTensorElementType(tinfo, &elem_type); st) { api->ReleaseStatus(st); continue; }
+        if (OrtStatus* st = api->GetDimensionsCount(tinfo, &ndims); st) { api->ReleaseStatus(st); continue; }
+        if (OrtStatus* st = api->GetTensorShapeElementCount(tinfo, &elem_count); st) { api->ReleaseStatus(st); continue; }
+        OnnxFloatTensor ot;
+        ot.name = handle->output_names[i];
+        if (ndims > 0 && ndims <= 16) {
+            ot.shape.resize(ndims, 0);
+            if (OrtStatus* st = api->GetDimensions(tinfo, ot.shape.data(), ndims); st) api->ReleaseStatus(st);
+        }
+        void* raw_ptr = nullptr;
+        if (OrtStatus* st = api->GetTensorMutableData(out_vals[i], &raw_ptr); st || !raw_ptr) {
+            if (st) api->ReleaseStatus(st);
+            continue;
+        }
+        if (elem_count > 0 && elem_count <= 4u * 1024u * 1024u && elem_type == OER_ONNX_ELEM_FLOAT) {
+            ot.data.resize(elem_count);
+            std::memcpy(ot.data.data(), raw_ptr, elem_count * sizeof(float));
+        }
+        res.outputs.push_back(std::move(ot));
+    }
+    res.ok = true;
+    res.executed = true;
+    return res;
+}
+
+std::vector<std::pair<double, double>> probs_to_speech_spans(
+    const std::vector<float>& probs,
+    double frame_dur_sec,
+    double total_sec,
+    double speech_threshold,
+    double min_speech_sec,
+    double min_silence_sec
+) {
+    const double hi_thr = std::clamp(speech_threshold, 0.05, 0.95);
+    const double lo_thr = std::max(0.02, hi_thr * 0.65);
+    std::vector<std::pair<double, double>> raw;
+    bool in_speech = false;
+    double seg_s = 0.0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        const double t = static_cast<double>(i) * frame_dur_sec;
+        const float p = probs[i];
+        if (!in_speech && p >= hi_thr) {
+            in_speech = true;
+            seg_s = t;
+        } else if (in_speech && p < lo_thr) {
+            const double seg_e = std::min(total_sec, t);
+            if (seg_e - seg_s >= min_speech_sec) raw.emplace_back(seg_s, seg_e);
+            in_speech = false;
+        }
+    }
+    if (in_speech) {
+        const double seg_e = std::min(total_sec, static_cast<double>(probs.size()) * frame_dur_sec);
+        if (seg_e - seg_s >= min_speech_sec) raw.emplace_back(seg_s, seg_e);
+    }
+    std::vector<std::pair<double, double>> merged;
+    for (const auto& s : raw) {
+        if (!merged.empty() && (s.first - merged.back().second) < min_silence_sec) {
+            merged.back().second = std::max(merged.back().second, s.second);
+        } else {
+            merged.push_back(s);
+        }
+    }
+    return merged;
+}
+
+} // namespace
+
+SileroVadResult run_silero_vad_onnx(
+    const std::vector<float>& samples_16k,
+    int sample_rate,
+    double speech_threshold,
+    double min_speech_sec,
+    double min_silence_sec,
+    const std::string& explicit_model_path
+) {
+    SileroVadResult out;
+    out.sample_rate = (sample_rate == 8000) ? 8000 : 16000;
+    out.frame_samples = (out.sample_rate == 8000) ? 256 : 512;
+    if (samples_16k.empty()) {
+        out.ok = true;
+        out.note = "Empty audio buffer.";
+        return out;
+    }
+
+    const size_t frame_n = static_cast<size_t>(out.frame_samples);
+    const size_t num_frames = (samples_16k.size() + frame_n - 1u) / frame_n;
+    const double frame_dur = static_cast<double>(frame_n) / static_cast<double>(out.sample_rate);
+    const double total_sec = static_cast<double>(samples_16k.size()) / static_cast<double>(out.sample_rate);
+
+    std::string model_path = explicit_model_path;
+    if (model_path.empty()) {
+        model_path = resolve_active_model_path("vad_onnx");
+    }
+
+    // Attempt real Silero-VAD ONNX inference when an active model file & ONNX Runtime are available.
+    if (!model_path.empty() && onnx_runtime_available()) {
+        std::string err;
+        auto handle = OrtRuntimeEngine::instance().create_session_from_file(model_path, err);
+        if (handle && !handle->input_names.empty() && !handle->output_names.empty()) {
+            auto has_in = [&](const std::string& n) {
+                return std::find(handle->input_names.begin(), handle->input_names.end(), n) != handle->input_names.end();
+            };
+            const bool is_v5 = has_in("state");
+            const bool is_v4 = !is_v5 && has_in("h") && has_in("c");
+            const bool has_sr = has_in("sr");
+            const std::string audio_in_name = has_in("input") ? "input" : handle->input_names[0];
+
+            // Determine sr input rank (scalar [] vs 1-D [1]).
+            std::vector<int64_t> sr_shape = {1};
+            for (size_t i = 0; i < handle->input_names.size() && i < handle->input_shapes.size(); ++i) {
+                if (handle->input_names[i] == "sr" && handle->input_shapes[i].empty()) {
+                    sr_shape.clear();
+                    break;
+                }
+            }
+
+            // Silero v5 context prepending: 64 samples at 16kHz (576 total), 32 samples at 8kHz (288 total)
+            // for dynamic-shape official v5 (d1 <= 0) or explicit context-padded models; fixed d1 == frame_n uses 0.
+            const size_t expected_ctx = (out.sample_rate == 8000) ? 32u : 64u;
+            size_t ctx_samples = 0;
+            for (size_t i = 0; i < handle->input_names.size() && i < handle->input_shapes.size(); ++i) {
+                if (handle->input_names[i] == audio_in_name && handle->input_shapes[i].size() == 2) {
+                    const int64_t d1 = handle->input_shapes[i][1];
+                    if (is_v5 && (d1 <= 0 || d1 == static_cast<int64_t>(frame_n + expected_ctx))) {
+                        ctx_samples = expected_ctx;
+                    }
+                    break;
+                }
+            }
+
+            std::vector<float> state_v5(2u * 1u * 128u, 0.0f);
+            std::vector<float> h_v4(2u * 1u * 64u, 0.0f);
+            std::vector<float> c_v4(2u * 1u * 64u, 0.0f);
+            std::vector<float> context_buf(ctx_samples, 0.0f);
+
+            auto find_output_tensor = [](const std::vector<OnnxFloatTensor>& outs,
+                                         std::initializer_list<const char*> preferred_names,
+                                         size_t fallback_idx) -> const OnnxFloatTensor* {
+                for (const char* want : preferred_names) {
+                    for (const auto& t : outs) {
+                        if (t.name == want) return &t;
+                    }
+                }
+                return (fallback_idx < outs.size()) ? &outs[fallback_idx] : nullptr;
+            };
+
+            std::vector<float> probs;
+            probs.reserve(num_frames);
+            bool all_ok = true;
+
+            for (size_t fi = 0; fi < num_frames; ++fi) {
+                std::vector<float> frame(ctx_samples + frame_n, 0.0f);
+                if (ctx_samples > 0) {
+                    std::copy(context_buf.begin(), context_buf.end(), frame.begin());
+                }
+                const size_t src_off = fi * frame_n;
+                const size_t copy_n = std::min(frame_n, samples_16k.size() - src_off);
+                std::copy_n(samples_16k.begin() + static_cast<ptrdiff_t>(src_off), copy_n,
+                            frame.begin() + static_cast<ptrdiff_t>(ctx_samples));
+                if (ctx_samples > 0) {
+                    std::copy(frame.end() - static_cast<ptrdiff_t>(ctx_samples), frame.end(), context_buf.begin());
+                }
+
+                std::vector<MixedOrtInput> inputs;
+                inputs.push_back({audio_in_name, {1, static_cast<int64_t>(frame.size())}, false, std::move(frame), {}});
+                if (is_v5) {
+                    inputs.push_back({"state", {2, 1, 128}, false, state_v5, {}});
+                } else if (is_v4) {
+                    inputs.push_back({"h", {2, 1, 64}, false, h_v4, {}});
+                    inputs.push_back({"c", {2, 1, 64}, false, c_v4, {}});
+                }
+                if (has_sr) {
+                    inputs.push_back({"sr", sr_shape, true, {}, {static_cast<int64_t>(out.sample_rate)}});
+                }
+
+                const auto r = execute_session_mixed_inputs(handle, inputs);
+                const auto* prob_t = find_output_tensor(r.outputs, {"output", "prob", "speech_prob"}, 0);
+                if (!r.ok || !r.executed || !prob_t || prob_t->data.empty()) {
+                    all_ok = false;
+                    err = r.error;
+                    break;
+                }
+                const float prob = std::clamp(prob_t->data[0], 0.0f, 1.0f);
+                probs.push_back(prob);
+
+                // Propagate recurrent hidden state(s) by output tensor name (falling back to index).
+                if (is_v5) {
+                    const auto* st_t = find_output_tensor(r.outputs, {"stateN", "state_n", "state"}, 1);
+                    if (st_t && st_t->data.size() == state_v5.size()) state_v5 = st_t->data;
+                } else if (is_v4) {
+                    const auto* hn_t = find_output_tensor(r.outputs, {"hn", "h_n", "h"}, 1);
+                    const auto* cn_t = find_output_tensor(r.outputs, {"cn", "c_n", "c"}, 2);
+                    if (hn_t && hn_t->data.size() == h_v4.size()) h_v4 = hn_t->data;
+                    if (cn_t && cn_t->data.size() == c_v4.size()) c_v4 = cn_t->data;
+                }
+            }
+
+            if (all_ok && !probs.empty()) {
+                out.ok = true;
+                out.executed = true;
+                out.backend = "silero_onnx";
+                out.model_path = model_path;
+                out.note = "Silero-VAD ONNX inference executed (" + std::to_string(probs.size()) + " frames).";
+                out.frame_probs = std::move(probs);
+                out.speech_spans = probs_to_speech_spans(
+                    out.frame_probs, frame_dur, total_sec, speech_threshold, min_speech_sec, min_silence_sec
+                );
+                return out;
+            }
+            out.note = "Silero-VAD ONNX fallback to energy VAD: " + err;
+        } else {
+            out.note = "Silero-VAD session open failed; fell back to energy VAD: " + err;
+        }
+    }
+
+    // Graceful zero-crash energy VAD fallback (512-sample RMS mapped smoothly to [0..1]).
+    out.frame_probs.reserve(num_frames);
+    for (size_t fi = 0; fi < num_frames; ++fi) {
+        const size_t src_off = fi * frame_n;
+        const size_t copy_n = std::min(frame_n, samples_16k.size() - src_off);
+        double sq = 0.0;
+        for (size_t k = 0; k < copy_n; ++k) {
+            const double v = static_cast<double>(samples_16k[src_off + k]);
+            sq += v * v;
+        }
+        const double rms = std::sqrt(sq / static_cast<double>(std::max<size_t>(1, copy_n)));
+        // Map RMS around -34 dBFS (~0.020) -> 0.50 via logistic curve.
+        const double db = 20.0 * std::log10(std::max(rms, 1e-6));
+        const double prob = 1.0 / (1.0 + std::exp(-(db + 34.0) * 0.25));
+        out.frame_probs.push_back(static_cast<float>(std::clamp(prob, 0.0, 1.0)));
+    }
+    out.ok = true;
+    out.executed = false;
+    out.backend = "energy_fallback";
+    if (out.note.empty()) {
+        out.note = "Energy VAD fallback (" + std::to_string(out.frame_probs.size()) + " frames).";
+    }
+    out.speech_spans = probs_to_speech_spans(
+        out.frame_probs, frame_dur, total_sec, speech_threshold, min_speech_sec, min_silence_sec
+    );
+    return out;
 }
 
 } // namespace directcut

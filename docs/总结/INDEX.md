@@ -1,4 +1,4 @@
-# 总结文档索引（`v1.8.0`）
+# 总结文档索引（`v1.9.0`）
 
 ## 已完成
 - [01-Phase0骨架搭建与WGSL首测复盘.md](01-Phase0骨架搭建与WGSL首测复盘.md) — Phase 0 真机编译、WGSL 像素真值测试与 Electron 构建复盘
@@ -17,6 +17,7 @@
 - [14-v1.6.0真ONNX推理WebGL2直出双向磁盘同步与Choreographer升级总结.md](14-v1.6.0真ONNX推理WebGL2直出双向磁盘同步与Choreographer升级总结.md) — **`v1.6.0` 终极深水技术满格版收官总结**：真 `OrtSession::Run` C++ ONNX 推理（YuNet/CLIP/Aesthetic + DLL 热切换）+ WebGL2 纹理直出 & `DualPreloadDecoder` 双槽无闪预读 + 双向磁盘目录 `folderWatcher` & `sync_folders` + 音频自动滚动预渲染 & 1× CPU 每轨 `spare_track_slots` + `Choreographer V2` & `LocalBrain` Ollama JSON Schema 槽位编译 + `--make-test-clip` / `--open/--seek/--scrub-test` / `timelineLayout.ts`（43 业务/测试文件，两轮审查闭环返修 11 项真 Bug）
 - [15-v1.7.0零拷贝帧环双PBO活跃轨分段解码与CDPE2E升级总结.md](15-v1.7.0零拷贝帧环双PBO活跃轨分段解码与CDPE2E升级总结.md) — **`v1.7.0` 巅峰收官升级总结**：双槽持久化 GPU Staging Ring（4K 3 层 **`119.61 fps`** [+42.6%]）+ OS 无锁 `SharedFrameRing` + 16F HDR 预览直出 + WebGL2 双 PBO DMA 上传 + 活跃轨分段解码窗口化（`peak=1`）+ 非 Win CoreText/FreeType2 与 CMake 加固 + `scripts/release.mjs` & 三端真机 CI + 纯 Node 22 零依赖 CDP 点击级桌面 UI E2E `scripts/ui-e2e-selftest.mjs`（40 业务/CI/测试文件，两轮审查闭环返修 8 项真 Bug）
 - [16-v1.8.0真正100%全软件MCP可控72工具与自动化覆盖升级总结.md](16-v1.8.0真正100%全软件MCP可控72工具与自动化覆盖升级总结.md) — **`v1.8.0` 全软件 100% MCP 可控升级总结**：MCP 从 `66` 扩展至精确 **`72` 工具**（新增 `#67–#72` + 扩展 4 工具）、桌面实时双向代理 `mcpDesktopBridge.ts` + 共享纯函数 `mcpBridgeHelpers.ts`、无锁 C++ `McpTelemetryHooks`、103 桌面 IPC 全量映射 0 核心业务盲区、双模式 `72/72` 强制覆盖红线（34 业务/测试文件，两轮审查闭环返修 8 项真 Bug）
+- [17-DirectCut-v1.9.0-Wave1脚本文字剪辑SileroVAD导出QA与77工具升级总结.md](17-DirectCut-v1.9.0-Wave1脚本文字剪辑SileroVAD导出QA与77工具升级总结.md) — **`DirectCut v1.9.0`（Wave 1）全栈净室升级总结**：MCP 扩展至精确 **`77/77` 工具**（新增 `#73 script_edit`、`#74 transcript_edit`、`#75 verify_export_qa`、`#76 view_contact_sheet`、`#77 manage_versions`）+ `silero-vad` 第 8 内置模型 + KV Prefix Cache/90s 流式 Idle/视觉副模型/三层 Compaction/自治验收/提案勾选回滚 + SSRF 3xx 拦截与 6 客户端原子接入 + `ParamValueInput` scrub/焦点域隔离/损坏工程防覆盖（72 业务/测试文件，审查与真机拦截清零 17 项真 Bug）
 
 ## 未完成
-- Phase 0–5 (`v1.0.0`) 至 `v1.8.0` 全部阶段架构与升级复盘均已完整归档完毕。
+- Phase 0–5 (`v1.0.0`) 至 `DirectCut v1.9.0`（Wave 1）全部阶段架构与升级复盘均已完整归档完毕。

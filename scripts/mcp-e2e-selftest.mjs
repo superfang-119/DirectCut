@@ -4,7 +4,7 @@
  *
  * Launches an isolated Electron desktop instance (auto-selecting a free loopback MCP port
  * so any running user window is never disturbed), runs end-to-end Streamable HTTP JSON-RPC 2.0
- * verification across the 72-tool MCP surface (v1.8.0, 100% 72/72 mandatory tool coverage) +
+ * verification across the 77-tool MCP surface (v1.9.0, 100% 77/77 mandatory tool coverage) +
  * regression guards (0ms sync race, still-image overlay rendering, histogram PMF math,
  * organize_media folders/hidden/disk-watchers, captionFixes, ripple trim, 5-theme
  * system/shortcuts/health/scope_mode UI + 8 new v1.8.0 UI prefs, remove_silences, get_scopes
@@ -20,8 +20,10 @@
  * v1.7.0 dual-slot persistent Staging Ring + OS SharedFrameRing zero-alloc preview transport +
  * HDR 16F preview toggle + WebGL2-PBO scrub backend,
  * v1.8.0 #67 magic_director, #68 manage_tabs, #69 get_telemetry, #70 quick_timeline_ops,
- * #71 manage_shortcuts, #72 app_updater, 4 extended tool contracts + all 15 legacy tools +
- * hard 72/72 100% MCP tool coverage gate),
+ * #71 manage_shortcuts, #72 app_updater, 4 extended tool contracts + all 15 legacy tools,
+ * v1.9.0 #73 script_edit, #74 transcript_edit, #75 verify_export_qa, #76 view_contact_sheet,
+ * #77 manage_versions, 8 built-in models (silero-vad), SSRF download guard, get_scopes 12-hue summary +
+ * hard 77/77 100% MCP tool coverage gate),
  * then tears down only the spawned test process.
  */
 
@@ -299,17 +301,17 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
   }
 
   try {
-    // 1. Handshake & Tool Surface Count (v1.8.0, exact 72 tools including #67..#72)
+    // 1. Handshake & Tool Surface Count (v1.9.0, exact 77 tools including #73..#77)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '1.8.0' }
+      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '1.9.0' }
     })
     const serverName = init.data?.result?.serverInfo?.name || ''
     const serverTitle = init.data?.result?.serverInfo?.title || ''
     const serverVer = init.data?.result?.serverInfo?.version || ''
     assertCheck(
-      'MCP.initialize_v1_8_0',
-      init.status === 200 && Boolean(sessionId) && serverName === 'DirectCut' && serverTitle === 'DirectCut' && serverVer === '1.8.0',
+      'MCP.initialize_v1_9_0',
+      init.status === 200 && Boolean(sessionId) && serverName === 'DirectCut' && serverTitle === 'DirectCut' && serverVer === '1.9.0',
       `name=${serverName} title=${serverTitle} version=${serverVer}`
     )
 
@@ -318,7 +320,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     listedToolNames = toolList.map((t) => t.name)
     const toolNames = new Set(listedToolNames)
     const toolCount = toolList.length
-    const requiredV18Tools = [
+    const requiredV19Tools = [
       'organize_media',
       'remove_silences',
       'get_scopes',
@@ -334,12 +336,17 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       'get_telemetry',
       'quick_timeline_ops',
       'manage_shortcuts',
-      'app_updater'
+      'app_updater',
+      'script_edit',
+      'transcript_edit',
+      'verify_export_qa',
+      'view_contact_sheet',
+      'manage_versions'
     ]
-    const missingTools = requiredV18Tools.filter((n) => !toolNames.has(n))
+    const missingTools = requiredV19Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_72',
-      toolCount === 72 && missingTools.length === 0,
+      'MCP.tools_list_77',
+      toolCount === 77 && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
 
@@ -490,6 +497,16 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     const pgBuf = sc.grids?.parade_g_b64 ? Buffer.from(sc.grids.parade_g_b64, 'base64') : Buffer.alloc(0)
     const pbBuf = sc.grids?.parade_b_b64 ? Buffer.from(sc.grids.parade_b_b64, 'base64') : Buffer.alloc(0)
     const wfNonZero = wfBuf.some((b) => b > 0)
+    const tonalCastsOk =
+      typeof sc.tonal_casts?.shadows?.warm_cool === 'number' &&
+      typeof sc.tonal_casts?.shadows?.green_magenta === 'number' &&
+      typeof sc.tonal_casts?.midtones?.warm_cool === 'number' &&
+      typeof sc.tonal_casts?.highlights?.warm_cool === 'number'
+    const hueDistOk =
+      Array.isArray(sc.hue_distribution) &&
+      sc.hue_distribution.length === 12 &&
+      sc.hue_distribution.every((h) => typeof h?.name === 'string' && typeof h?.pct === 'number')
+    const scopeSummaryOk = typeof sc.summary === 'string' && sc.summary.length > 10
     assertCheck(
       'V1_1.get_scopes_3in1_grids',
       !scopesRes.isError &&
@@ -503,8 +520,11 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         prBuf.length === 8192 &&
         pgBuf.length === 8192 &&
         pbBuf.length === 8192 &&
-        wfNonZero,
-      `cast=${sc.stats?.color_cast} rgb=(${sc.stats?.mean_r?.toFixed?.(3)},${sc.stats?.mean_g?.toFixed?.(3)},${sc.stats?.mean_b?.toFixed?.(3)})`
+        wfNonZero &&
+        tonalCastsOk &&
+        hueDistOk &&
+        scopeSummaryOk,
+      `cast=${sc.stats?.color_cast} rgb=(${sc.stats?.mean_r?.toFixed?.(3)},${sc.stats?.mean_g?.toFixed?.(3)},${sc.stats?.mean_b?.toFixed?.(3)}) hues=${sc.hue_distribution?.length || 0} tonal=${tonalCastsOk}`
     )
 
     // 6c. v1.1.0 #61 copy_attributes (batch copy grade/transform & skip incompatible audio clip)
@@ -694,8 +714,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '1.8.0' &&
-        wsSys?.tool_count === 72 &&
+        wsSys?.version === '1.9.0' &&
+        wsSys?.tool_count === 77 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -1684,7 +1704,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '1.8.0',
+            ok: !r.isError && r.parsed?.version === '1.9.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -2154,11 +2174,13 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     const faceRemovedFromDisk = Boolean(dlFilePath) && !existsSync(dlFilePath)
     const whRemovedFromDisk = Boolean(regWhPath) && !existsSync(regWhPath)
 
+    const hasSileroVad = mmModels.some((m) => m.id === 'silero-vad' && m.kind === 'vad_onnx')
     assertCheck(
       'V150.model_manager_http_download_activate_and_delete',
       modalModelsOk &&
         !mmList.isError &&
-        mmModels.length === 7 &&
+        mmModels.length === 8 &&
+        hasSileroVad &&
         httpDlOk &&
         dlShaOk &&
         badShaRejected &&
@@ -2172,7 +2194,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         faceRemovedFromDisk &&
         whRemovedFromDisk &&
         Number(mmAfterDel.parsed?.installed_count ?? -1) === 0,
-      `models=${mmModels.length} httpDl=${httpDlOk} badShaRej=${badShaRejected} route=${anaModelUsed}/${anaModelSrc} cleaned=${faceRemovedFromDisk && whRemovedFromDisk}`
+      `models=${mmModels.length} sileroVad=${hasSileroVad} httpDl=${httpDlOk} badShaRej=${badShaRejected} route=${anaModelUsed}/${anaModelSrc} cleaned=${faceRemovedFromDisk && whRemovedFromDisk}`
     )
 
     // 11x. v1.5.0 Magic deep planning (effort, DAG waves, except selector, reorder, keepOnly/takeOut, beat-sync & procedural SFX via real addon + MCP execution)
@@ -2803,7 +2825,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     let scrubDetail = 'skipped-no-room'
     if (existsSync(choreoRoomPath)) {
       const scrubUserDataDir = join(tmpdir(), `directcut_scrub_ud_${Date.now()}`)
+      const scrubCacheDir = join(tmpdir(), `directcut_scrub_cache_${Date.now()}`)
       mkdirSync(scrubUserDataDir, { recursive: true })
+      mkdirSync(scrubCacheDir, { recursive: true })
       const electronDirect =
         process.platform === 'win32'
           ? join(DESKTOP_DIR, 'node_modules', 'electron', 'dist', 'electron.exe')
@@ -2824,7 +2848,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
             shell: !useDirect && process.platform === 'win32',
             env: {
               ...process.env,
-              ...(testCtx.isolatedCacheDir ? { DIRECTCUT_CACHE_DIR: testCtx.isolatedCacheDir } : {})
+              DIRECTCUT_CACHE_DIR: scrubCacheDir,
+              DIRECTCUT_ALLOW_MULTI_INSTANCE: '1',
+              DIRECTCUT_NO_QUIT_PROMPT: '1'
             },
             stdio: ['ignore', 'pipe', 'pipe']
           }
@@ -2851,8 +2877,13 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
 
       try {
         rmSync(scrubUserDataDir, { recursive: true, force: true })
+        rmSync(scrubCacheDir, { recursive: true, force: true })
       } catch {
         // ignore Chromium lock cleanup
+      }
+
+      if (scrubRes.code !== 0) {
+        console.error(`[MCP-SelfTest] --scrub-test non-zero exit (${scrubRes.code}):\n${scrubRes.output.slice(-1200)}`)
       }
 
       const mScrub = scrubRes.output.match(/SCRUB_TEST_RESULT\s+(\{[^\r\n]+\})/)
@@ -3293,7 +3324,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !upDl.isError &&
       !upInst.isError &&
       !upAbout.isError &&
-      (upSt.parsed?.current_version === '1.8.0' || upSt.parsed?.version === '1.8.0') &&
+      (upSt.parsed?.current_version === '1.9.0' || upSt.parsed?.version === '1.9.0') &&
       upAutoOff.parsed?.auto_check === false &&
       upAutoOn.parsed?.auto_check === true &&
       upInst.parsed?.installed === false &&
@@ -3416,6 +3447,329 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       `ui8=${ui8Ok} exportQueue=${esExtOk} watcher=${watcherOk} modelMirrorOrt=${mmExtOk}`
     )
 
+    // =========================================================================
+    // 11zl. DirectCut v1.9.0 Wave 1 Suite (#73 script_edit, #74 transcript_edit,
+    //       #75 verify_export_qa, #76 view_contact_sheet, #77 manage_versions,
+    //       set_ui_state modal:"versions"|"transcript")
+    // =========================================================================
+    await callTool('new_project', { title: 'V190_Wave1.room', width: 1280, height: 720, fps: 30 })
+
+    // Synthesize a 5.0s A/V talking-head MP4 with two speech segments and a 1.5s silent pause between them,
+    // plus matching sidecar SRT with EN + ZH filler words so linked V1+A1 edits are deterministically verified.
+    const v190WavPath = join(outDir, 'v190_talking_head_audio.wav')
+    const v190Mp4Path = join(outDir, 'v190_talking_head.mp4')
+    const v190SrtPath = join(outDir, 'v190_talking_head.srt')
+    {
+      const sr = 48000
+      const dur = 5.0
+      const frames = Math.floor(sr * dur)
+      const dataBytes = frames * 4
+      const wavBuf = Buffer.alloc(44 + dataBytes)
+      wavBuf.write('RIFF', 0)
+      wavBuf.writeUInt32LE(36 + dataBytes, 4)
+      wavBuf.write('WAVE', 8)
+      wavBuf.write('fmt ', 12)
+      wavBuf.writeUInt32LE(16, 16)
+      wavBuf.writeUInt16LE(1, 20)
+      wavBuf.writeUInt16LE(2, 22)
+      wavBuf.writeUInt32LE(sr, 24)
+      wavBuf.writeUInt32LE(sr * 4, 28)
+      wavBuf.writeUInt16LE(4, 32)
+      wavBuf.writeUInt16LE(16, 34)
+      wavBuf.write('data', 36)
+      wavBuf.writeUInt32LE(dataBytes, 40)
+      let off = 44
+      for (let i = 0; i < frames; i++) {
+        const t = i / sr
+        const active = (t >= 0.15 && t <= 1.55) || (t >= 3.05 && t <= 4.65)
+        const s = active ? 0.35 * Math.sin(2 * Math.PI * 240 * t) + 0.15 * Math.sin(2 * Math.PI * 480 * t) : 0
+        const i16 = Math.round(Math.max(-1, Math.min(1, s)) * 32767)
+        wavBuf.writeInt16LE(i16, off)
+        wavBuf.writeInt16LE(i16, off + 2)
+        off += 4
+      }
+      writeFileSync(v190WavPath, wavBuf)
+      execSync(
+        `ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=30:duration=5.0 -i "${v190WavPath}" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 128k -shortest "${v190Mp4Path}"`,
+        { stdio: 'ignore' }
+      )
+      writeFileSync(
+        v190SrtPath,
+        '1\n00:00:00,150 --> 00:00:01,550\nHello um DirectCut world.\n\n2\n00:00:03,050 --> 00:00:04,650\n那个 测试 语音 剪辑。\n',
+        'utf8'
+      )
+    }
+
+    await callTool('import_media', { paths: [v190Mp4Path] })
+    const v190Media = (await callTool('list_media', {})).parsed
+    const v190List = Array.isArray(v190Media) ? v190Media : v190Media?.media || []
+    const v190Asset = v190List.find((m) => String(m.name || '').includes('v190_talking_head'))
+    const v190AssetId = v190Asset?.id || ''
+    await callTool('add_clip', { asset_id: v190AssetId, track: 'V1', start: 0.0, duration: 5.0 })
+    const v190Tr = await callTool('transcribe_media', { asset_id: v190AssetId, apply_to_captions: false, force: true })
+    const projV190Init = (await callTool('get_project', {})).parsed || {}
+    const initVClips = (projV190Init.clips || []).filter((c) => c.kind === 'video')
+    const initAClips = (projV190Init.clips || []).filter((c) => c.kind === 'audio')
+
+    // #73 script_edit: read -> stale stamp rejected -> tamper rejected -> ~~word~~ + silence edit -> plan -> apply (linked V+A cut) -> undo
+    const scRead = await callTool('script_edit', { action: 'read' })
+    const scStamp = String(scRead.parsed?.script_stamp || '')
+    const scMd = String(scRead.parsed?.markdown || '')
+    const scStale = await callTool('script_edit', {
+      action: 'plan',
+      markdown: scMd,
+      script_stamp: '00000000'
+    })
+    const tamperedMd = scMd.replace('Hello', 'HallucinatedWord')
+    const scTamper = await callTool('script_edit', {
+      action: 'plan',
+      markdown: tamperedMd,
+      script_stamp: scStamp
+    })
+    const editedMd = scMd
+      .replace(/\bworld\b/i, '~~world~~')
+      .replace(/\[silence=[0-9.]+s\]/i, '[silence=0.25s]')
+    const scPlan = await callTool('script_edit', {
+      action: 'plan',
+      markdown: editedMd,
+      script_stamp: scStamp,
+      cut_pad_sec: 0.03
+    })
+    const scApply = await callTool('script_edit', {
+      action: 'apply',
+      markdown: editedMd,
+      script_stamp: scStamp,
+      cut_pad_sec: 0.03
+    })
+    const projAfterScript = (await callTool('get_project', {})).parsed || {}
+    const afterScriptV = (projAfterScript.clips || []).filter((c) => c.kind === 'video')
+    const afterScriptA = (projAfterScript.clips || []).filter((c) => c.kind === 'audio')
+    const linkedSyncedAfterScript =
+      afterScriptV.length >= 2 &&
+      afterScriptV.length === afterScriptA.length &&
+      afterScriptV.every((vc, idx) => Math.abs(vc.start - afterScriptA[idx].start) < 0.02 && Math.abs(vc.duration - afterScriptA[idx].duration) < 0.02)
+
+    // Single-step undo must restore original clip layout before running transcript_edit
+    await callTool('history', { action: 'undo' })
+    const projAfterScriptUndo = (await callTool('get_project', {})).parsed || {}
+    const scriptUndoOk =
+      (projAfterScriptUndo.clips || []).filter((c) => c.kind === 'video').length === initVClips.length &&
+      (projAfterScriptUndo.clips || []).filter((c) => c.kind === 'audio').length === initAClips.length
+
+    assertCheck(
+      'V190.script_edit_read_plan_guards_and_linked_apply',
+      !v190Tr.isError &&
+        !scRead.isError &&
+        scStamp.length === 8 &&
+        scMd.includes('[c1]') &&
+        scMd.includes('[s1]') &&
+        scStale.isError &&
+        scTamper.isError &&
+        /tamper/i.test(scTamper.text) &&
+        !scPlan.isError &&
+        scPlan.parsed?.ok === true &&
+        Number(scPlan.parsed?.removed_words ?? 0) >= 1 &&
+        !scApply.isError &&
+        Number(scApply.parsed?.segments_cut ?? 0) >= 1 &&
+        Number(scApply.parsed?.duration_after ?? 99) < Number(scApply.parsed?.duration_before ?? 0) &&
+        linkedSyncedAfterScript &&
+        scriptUndoOk,
+      `stamp=${scStamp} staleRej=${scStale.isError} tamperRej=${scTamper.isError} cut=${scApply.parsed?.segments_cut} v/a=${afterScriptV.length}/${afterScriptA.length} undo=${scriptUndoOk}`
+    )
+
+    // #74 transcript_edit: get_words -> clean_fillers(dry/apply) -> compress_silences(dry) -> delete_words (linked V+A)
+    const teWords = await callTool('transcript_edit', { action: 'get_words' })
+    const teWordList = teWords.parsed?.words || []
+    const teFillDry = await callTool('transcript_edit', { action: 'clean_fillers', dry_run: true })
+    const teFillApply = await callTool('transcript_edit', { action: 'clean_fillers', dry_run: false, cut_pad_sec: 0.03 })
+    const teSilDry = await callTool('transcript_edit', { action: 'compress_silences', mode: 'tight', dry_run: true })
+    const teWordsAfterFill = (await callTool('transcript_edit', { action: 'get_words' })).parsed?.words || []
+    const targetWord = teWordsAfterFill.find((w) => !w.is_filler && String(w.text || '').toLowerCase().includes('directcut')) || teWordsAfterFill[0]
+    const teDelWord = targetWord
+      ? await callTool('transcript_edit', { action: 'delete_words', word_ids: [targetWord.word_id], cut_pad_sec: 0.03 })
+      : { isError: true }
+    const projAfterTe = (await callTool('get_project', {})).parsed || {}
+    const teVClips = (projAfterTe.clips || []).filter((c) => c.kind === 'video')
+    const teAClips = (projAfterTe.clips || []).filter((c) => c.kind === 'audio')
+    const teLinkedOk =
+      teVClips.length >= 2 &&
+      teVClips.length === teAClips.length &&
+      teVClips.every((vc, idx) => Math.abs(vc.start - teAClips[idx].start) < 0.02)
+
+    assertCheck(
+      'V190.transcript_edit_words_fillers_silences_and_linked_cut',
+      !teWords.isError &&
+        teWordList.length >= 6 &&
+        Number(teWords.parsed?.filler_count ?? 0) >= 2 &&
+        !teFillDry.isError &&
+        Number(teFillDry.parsed?.fillers_found ?? 0) >= 2 &&
+        !teFillApply.isError &&
+        Number(teFillApply.parsed?.removed_seconds ?? 0) > 0 &&
+        !teSilDry.isError &&
+        ['silero_onnx', 'energy_fallback'].includes(String(teSilDry.parsed?.vad_backend || '')) &&
+        !teDelWord.isError &&
+        Number(teDelWord.parsed?.segments_cut ?? 0) >= 1 &&
+        teLinkedOk,
+      `words=${teWordList.length} fillers=${teFillDry.parsed?.fillers_found} vad=${teSilDry.parsed?.vad_backend} v/a=${teVClips.length}/${teAClips.length}`
+    )
+
+    // #76 view_contact_sheet: timeline 6-tile grid + asset 4-tile grid (JPEG image magic + metadata)
+    const csTimeline = await callTool('view_contact_sheet', { source: 'timeline', count: 6, cols: 3, tile_width: 240 })
+    const csTlBuf = csTimeline.image?.data ? Buffer.from(csTimeline.image.data, 'base64') : Buffer.alloc(0)
+    const csTlJpegOk = csTlBuf.length > 5000 && csTlBuf[0] === 0xff && csTlBuf[1] === 0xd8
+    const csAsset = await callTool('view_contact_sheet', {
+      source: 'asset',
+      asset_id: v190AssetId,
+      count: 4,
+      cols: 2,
+      tile_width: 240
+    })
+    const csAsBuf = csAsset.image?.data ? Buffer.from(csAsset.image.data, 'base64') : Buffer.alloc(0)
+    const csAsJpegOk = csAsBuf.length > 3000 && csAsBuf[0] === 0xff && csAsBuf[1] === 0xd8
+    if (SAVE_FRAMES_DIR && csTlJpegOk) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'v190_contact_sheet_timeline.jpg'), csTlBuf)
+    }
+    assertCheck(
+      'V190.view_contact_sheet_timeline_and_asset',
+      !csTimeline.isError &&
+        csTlJpegOk &&
+        Number(csTimeline.parsed?.count) === 6 &&
+        Number(csTimeline.parsed?.cols) === 3 &&
+        Number(csTimeline.parsed?.rows) === 2 &&
+        (csTimeline.parsed?.tiles || []).length === 6 &&
+        !csAsset.isError &&
+        csAsJpegOk &&
+        (csAsset.parsed?.tiles || []).length === 4,
+      `tl=${csTlBuf.length}B(${csTimeline.parsed?.width}x${csTimeline.parsed?.height}) asset=${csAsBuf.length}B`
+    )
+
+    // #75 verify_export_qa: verify real exported MP4 + before/after cut contact sheet + synthetic black-frame detection
+    const qaMp4Path = join(outDir, 'v190_qa_export.mp4')
+    const qaExp = await callTool('export', {
+      format: 'video',
+      height: 360,
+      quality: 'web',
+      loudness: -14,
+      wait: true,
+      output_path: qaMp4Path
+    })
+    const qaRes = await callTool('verify_export_qa', {
+      path: qaMp4Path,
+      expected_width: 640,
+      expected_height: 360,
+      expected_fps: 30,
+      target_lufs: -14,
+      cut_times: [1.0],
+      include_cut_contact_sheet: true
+    })
+    const qaSheetBuf = qaRes.image?.data ? Buffer.from(qaRes.image.data, 'base64') : Buffer.alloc(0)
+    const qaSheetOk = qaSheetBuf.length > 2000 && qaSheetBuf[0] === 0xff && qaSheetBuf[1] === 0xd8
+    if (SAVE_FRAMES_DIR && qaSheetOk) {
+      mkdirSync(SAVE_FRAMES_DIR, { recursive: true })
+      writeFileSync(join(SAVE_FRAMES_DIR, 'v190_qa_cut_sheet.jpg'), qaSheetBuf)
+    }
+
+    const qaBlackPath = join(outDir, 'v190_black_defect.mp4')
+    execSync(
+      `ffmpeg -y -f lavfi -i color=c=black:s=320x180:r=30:d=1.5 -f lavfi -i anullsrc=r=48000:cl=stereo -t 1.5 -c:v libx264 -pix_fmt yuv420p -c:a aac "${qaBlackPath}"`,
+      { stdio: 'ignore' }
+    )
+    const qaBlackRes = await callTool('verify_export_qa', { path: qaBlackPath })
+    const blackDetected =
+      !qaBlackRes.isError &&
+      (Number(qaBlackRes.parsed?.metrics?.black_frames ?? 0) > 0 ||
+        (qaBlackRes.parsed?.metrics?.black_segments || []).length > 0)
+
+    assertCheck(
+      'V190.verify_export_qa_metrics_and_cut_sheet',
+      !qaExp.isError &&
+        !qaRes.isError &&
+        qaRes.parsed?.ok === true &&
+        typeof qaRes.parsed?.score === 'number' &&
+        qaRes.parsed.score >= 0 &&
+        qaRes.parsed.score <= 100 &&
+        qaRes.parsed?.metrics?.width === 640 &&
+        qaRes.parsed?.metrics?.height === 360 &&
+        qaRes.parsed?.metrics?.has_video === true &&
+        Number(qaRes.parsed?.cut_contact_sheet?.pairs ?? 0) === 1 &&
+        qaSheetOk &&
+        blackDetected,
+      `score=${qaRes.parsed?.score} dim=${qaRes.parsed?.metrics?.width}x${qaRes.parsed?.metrics?.height} sheet=${qaSheetBuf.length}B blackDet=${blackDetected}`
+    )
+
+    // #77 manage_versions + set_ui_state(modal:"versions"|"transcript"): save -> SHA-256 dedupe -> mutate -> restore w/ auto backup -> Draft guard -> delete
+    const verKey = `v190_e2e_${Date.now()}`
+    const clipsBeforeVer = ((await callTool('get_project', {})).parsed?.clips || []).length
+    const verSave1 = await callTool('manage_versions', {
+      action: 'save',
+      name: 'v190-baseline',
+      kind: 'manual',
+      project_key: verKey
+    })
+    const verId1 = verSave1.parsed?.entry?.id || ''
+    const verSaveDupManual = await callTool('manage_versions', {
+      action: 'save',
+      name: 'v190-baseline',
+      kind: 'manual',
+      project_key: verKey
+    })
+    const verSaveDupAuto = await callTool('manage_versions', {
+      action: 'save',
+      name: 'auto-dup-check',
+      kind: 'auto',
+      project_key: verKey
+    })
+    const verList1 = await callTool('manage_versions', { action: 'list', project_key: verKey })
+
+    await callTool('add_solid', { track: 'V2', start: 0.0, duration: 1.0, color: '#3366FF' })
+    const clipsAfterMutate = ((await callTool('get_project', {})).parsed?.clips || []).length
+    const verRestore = await callTool('manage_versions', {
+      action: 'restore',
+      version_id: verId1,
+      project_key: verKey
+    })
+    const clipsAfterRestore = ((await callTool('get_project', {})).parsed?.clips || []).length
+    const backupId = verRestore.parsed?.backup_version_id || ''
+
+    // Draft sandbox isolation guard: manage_versions write must be blocked inside Draft
+    const verDraft = await callTool('draft_session', { action: 'open' })
+    const verDraftTok = verDraft.parsed?.token || ''
+    const verBlockedInDraft = verDraftTok
+      ? await callTool('manage_versions', { action: 'save', name: 'blocked-in-draft', kind: 'manual', project_key: verKey }, verDraftTok)
+      : { isError: false }
+    if (verDraftTok) await callTool('draft_session', { action: 'discard', token: verDraftTok })
+
+    const verDel = await callTool('manage_versions', { action: 'delete', version_id: verId1, project_key: verKey })
+    if (backupId) await callTool('manage_versions', { action: 'delete', version_id: backupId, project_key: verKey })
+
+    // Verify v1.9.0 new UI modals via set_ui_state
+    const uiVerModal = await callTool('set_ui_state', { modal: 'versions' })
+    const uiTrModal = await callTool('set_ui_state', { modal: 'transcript' })
+    await callTool('set_ui_state', { modal: 'none' })
+
+    assertCheck(
+      'V190.manage_versions_dedupe_restore_delete_and_modals',
+      !verSave1.isError &&
+        Boolean(verId1) &&
+        verSave1.parsed?.deduplicated === false &&
+        !verSaveDupManual.isError &&
+        verSaveDupManual.parsed?.deduplicated === true &&
+        !verSaveDupAuto.isError &&
+        verSaveDupAuto.parsed?.deduplicated === true &&
+        !verList1.isError &&
+        Number(verList1.parsed?.manual_count ?? 0) === 1 &&
+        clipsAfterMutate === clipsBeforeVer + 1 &&
+        !verRestore.isError &&
+        clipsAfterRestore === clipsBeforeVer &&
+        Boolean(backupId) &&
+        verBlockedInDraft.isError &&
+        !verDel.isError &&
+        !uiVerModal.isError &&
+        !uiTrModal.isError,
+      `id=${verId1} dedup=${verSaveDupManual.parsed?.deduplicated}/${verSaveDupAuto.parsed?.deduplicated} clips=${clipsBeforeVer}->${clipsAfterMutate}->${clipsAfterRestore} draftBlk=${verBlockedInDraft.isError}`
+    )
+
     // 12. Security Guards (DNS Rebinding, Wrong Method, Wrong Path, Invalid JSON, 413 Payload Too Large, Non-HTTPS Download)
     const badHost = await rawHttpRequest(endpoint, { headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
     const badOrigin = await rawHttpRequest(endpoint, { headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, body: '{}' })
@@ -3427,6 +3781,18 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       { url: 'http://example.com/untrusted.mp3', source_page: 'https://example.com', licence: 'CC0' },
       '',
       { expectError: true, errorPattern: /https/i }
+    )
+    const ssrfLoopbackHttps = await callTool(
+      'download_media',
+      { url: 'https://127.0.0.1/ssrf_probe.mp3', source_page: 'https://example.com', licence: 'CC0' },
+      '',
+      { expectError: true, errorPattern: /SSRF|private|non-public/i }
+    )
+    const ssrfLoopbackHttp = await callTool(
+      'download_media',
+      { url: 'http://127.0.0.1/ssrf_probe.mp3', source_page: 'https://example.com', licence: 'CC0' },
+      '',
+      { expectError: true, errorPattern: /SSRF|private|non-public|https/i }
     )
 
     // Stream >32 MiB chunked payload and stop as soon as 413 response headers arrive
@@ -3481,24 +3847,26 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         badPath.status === 404 &&
         badJson.body.includes('-32700') &&
         tooLargeStatus === 413 &&
-        badDl.isError,
-      `host=${badHost.status} origin=${badOrigin.status} get=${badMethod.status} path=${badPath.status} large=${tooLargeStatus}`
+        badDl.isError &&
+        ssrfLoopbackHttps.isError &&
+        ssrfLoopbackHttp.isError,
+      `host=${badHost.status} origin=${badOrigin.status} get=${badMethod.status} path=${badPath.status} large=${tooLargeStatus} ssrf=${ssrfLoopbackHttps.isError}/${ssrfLoopbackHttp.isError}`
     )
 
-    // 13. Mandatory Hard Gate: 100% of all 72 advertised MCP tools MUST be called & verified
+    // 13. Mandatory Hard Gate: 100% of all 77 advertised MCP tools MUST be called & verified
     const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
     const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))
-    const all72Covered =
-      listedToolNames.length === 72 &&
-      calledTools.size === 72 &&
+    const all77Covered =
+      listedToolNames.length === 77 &&
+      calledTools.size === 77 &&
       missingCalledTools.length === 0 &&
       extraCalledTools.length === 0
     assertCheck(
-      'MCP.100pct_all_72_tools_called_and_passed',
-      all72Covered,
+      'MCP.100pct_all_77_tools_called_and_passed',
+      all77Covered,
       `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'}`
     )
-    if (!all72Covered) {
+    if (!all77Covered) {
       throw new Error(
         `100% MCP tool coverage gate failed: called=${calledTools.size}/${listedToolNames.length}, missing=[${missingCalledTools.join(', ')}]`
       )

@@ -52,14 +52,16 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "DirectCut is an AI-native cross-platform video editor where 100% of software capabilities (72 MCP tools) are agent-controllable. Times are in seconds. "
+        "DirectCut is an AI-native cross-platform video editor where 100% of software capabilities (77 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
         "Start with get_workspace_state, get_project and list_media (or call load_demo_media for built-in MiniMax H3 samples). "
-        "Use organize_media for folders/hidden media/disk watchers, magic_director for offline fast-path & Choreographer V2 DAG cuts, "
-        "quick_timeline_ops for loudness leveling/crop_project/reverse_copy, remove_silences for ripple jump-cutting, "
-        "get_scopes & get_telemetry for video scopes/audio meters/staging ring stats, import_export_captions (.srt/.vtt), "
+        "Use script_edit for frame-free timeline.md read/plan/apply editing, transcript_edit for word-level deletion/filler cleanup/silence compression (linked A/V), "
+        "verify_export_qa for single-pass export black/freeze/silence/clipping QA, view_contact_sheet for labeled multi-frame contact sheets, manage_versions for named/auto snapshots, "
+        "organize_media for folders/hidden media/disk watchers, magic_director for offline fast-path & Choreographer V2 DAG cuts, "
+        "quick_timeline_ops for loudness leveling/crop_project/reverse_copy, remove_silences for ripple jump-cutting (Silero-VAD ONNX preferred), "
+        "get_scopes & get_telemetry for 3-zone color/12-hue video scopes/audio meters/staging ring stats, import_export_captions (.srt/.vtt), "
         "copy_attributes, project_health_check, manage_tabs, manage_shortcuts, model_manager, and app_updater. "
         "Use batch_edit for atomic multi-step edits, draft_session for speculative diffing, set_ui_state for full live UI preference control, and export (MP4/WAV/FCPXML 1.10).";
     return kInstructions;
@@ -585,7 +587,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
             {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models"}}}},
+            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models", "versions", "transcript"}}}},
             {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
             {"show_guides", bool_prop("Show 90% title safe-area & rule-of-thirds overlay guides on the preview canvas.")},
             {"time_style", {{"type", "string"}, {"enum", {"timecode", "seconds"}}}},
@@ -723,7 +725,7 @@ nlohmann::json McpEngine::tool_definitions() {
         "Lists, checks status, downloads (with mirror & DIRECTCUT_MODEL_BASE_URL support and SHA-256 verification), registers local files, activates, deletes local AI models, configures HuggingFace mirror, or hot-switches the ONNX Runtime library path.",
         {
             {"action", {{"type", "string"}, {"enum", {"list", "status", "activate", "register_local", "delete", "download", "set_mirror", "set_onnx_runtime"}}}},
-            {"model_id", str_prop("Built-in model id: whisper-tiny, whisper-base, whisper-small, whisper-large-v3-turbo-q5, onnx-yunet-face, onnx-clip-vit-b32-visual, onnx-aesthetic-v2.")},
+            {"model_id", str_prop("Built-in model id: whisper-tiny, whisper-base, whisper-small, whisper-large-v3-turbo-q5, onnx-yunet-face, onnx-clip-vit-b32-visual, onnx-aesthetic-v2, silero-vad.")},
             {"path", str_prop("Local .bin/.onnx file path (required for register_local).")},
             {"dll_path", str_prop("Absolute path to onnxruntime.dll / libonnxruntime.dylib / libonnxruntime.so for set_onnx_runtime (empty string restores auto-probing).")},
             {"copy", bool_prop("When registering a local model file, copy it into the managed Models/ folder (default false).")},
@@ -802,6 +804,69 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"action"}));
 
+    // 73..77: DirectCut v1.9.0 Wave 1 Tools (Script Edit, Transcript Edit, Export QA, Contact Sheet, Versions)
+    arr.push_back(make_tool("script_edit", "Frame-free timeline.md script editing (read / plan / apply)",
+        "Exports a frame-number-free timeline.md ([cN]/[sN]/[silence=Xs] with djb2 script_stamp & word fingerprints), validates and plans edits (rejecting stale stamps or LLM word tampering), and atomically applies edits across both Video and linked Audio tracks in one Undo step.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"read", "plan", "apply"}}}},
+            {"markdown", str_prop("Edited timeline.md document (required for plan and apply).")},
+            {"script_stamp", str_prop("Optimistic concurrency lock returned by read (auto-detected from markdown header if omitted).")},
+            {"cut_pad_sec", num_prop("Bidirectional breath padding around sub-sentence cuts in seconds (0..0.25, default 0.04).")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("transcript_edit", "Word-level text-based editing, filler cleanup & silence compression",
+        "Lists timeline-mapped transcript words with speaker tags, deletes selected word_ids, cleans EN/ZH fillers (um/uh/er/like/you know/那个/就是/然后/呃/嗯), or compresses pauses (tight/natural/broadcast/custom), synchronously cutting both Video and linked Audio tracks in a single Undo step.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"get_words", "delete_words", "clean_fillers", "compress_silences"}}}},
+            {"clip_id", str_prop("Optional clip id filter (defaults to all timeline clips, linked A/V deduplicated).")},
+            {"word_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Word IDs from get_words to delete (required for delete_words)."}}},
+            {"cut_pad_sec", num_prop("Bidirectional breath padding around cuts in seconds (0..0.25, default 0.04).")},
+            {"languages", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Languages for clean_fillers (e.g. [\"en\", \"zh\"], default all)."}}},
+            {"dry_run", bool_prop("Preview planned cut ranges without modifying the timeline (default false).")},
+            {"mode", {{"type", "string"}, {"enum", {"tight", "natural", "broadcast", "custom"}}}},
+            {"max_pause_sec", num_prop("Target retained pause length in seconds for compress_silences.")},
+            {"min_pause_sec", num_prop("Minimum pause duration threshold to compress in seconds.")}
+        },
+        {"action"}));
+
+    arr.push_back(make_tool("verify_export_qa", "Single-pass exported video/audio QA verification",
+        "Scans an exported video/audio file in a single native FFmpeg + BS.1770-4 pass for black frames, frozen frames, prolonged audio silence, true-peak clipping (> -0.3 dBTP), spec mismatches, and 5% edge-safe subtitle crowding, returning a 0..100 QA score and optional before/after cut contact sheet.",
+        {
+            {"path", str_prop("Absolute path to the exported video or audio file.")},
+            {"expected_width", int_prop("Optional expected video width in pixels.")},
+            {"expected_height", int_prop("Optional expected video height in pixels.")},
+            {"expected_fps", num_prop("Optional expected frame rate.")},
+            {"target_lufs", num_prop("Optional target loudness in LUFS (warns if deviation > 2.0 LU).")},
+            {"cut_times", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Optional cut timestamps (seconds) to render before/after comparison pairs."}}},
+            {"include_cut_contact_sheet", bool_prop("When true with cut_times, returns a 2-column before/after cut contact sheet JPEG (default false).")}
+        },
+        {"path"}, true));
+
+    arr.push_back(make_tool("view_contact_sheet", "Labeled multi-frame contact sheet JPEG (timeline or asset)",
+        "Renders a grid contact sheet JPEG with crisp [1] 0.00s badge labels from the live composited timeline or a library asset, returning a standard MCP image block plus per-tile timestamp metadata.",
+        {
+            {"source", {{"type", "string"}, {"enum", {"timeline", "asset"}}}},
+            {"asset_id", str_prop("Library asset id or name (required when source is \"asset\").")},
+            {"start", num_prop("Optional range start time in seconds (default 0).")},
+            {"end", num_prop("Optional range end time in seconds (default full duration).")},
+            {"count", int_prop("Number of frames to sample (1..12, default 6).")},
+            {"cols", int_prop("Grid column count (1..6, default 3).")},
+            {"tile_width", int_prop("Width of each tile in pixels (120..640, default 320).")}
+        },
+        {}, true));
+
+    arr.push_back(make_tool("manage_versions", "Named & automatic project version snapshots",
+        "Lists, saves, restores, or deletes project snapshots in the shared <cache>/Versions/<projectKey>/ store. Manual snapshots are never evicted; automatic milestones keep up to 30 SHA-256 deduplicated entries; restore auto-saves a pre-restore backup first (blocked inside Draft sandboxes).",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list", "save", "restore", "delete"}}}},
+            {"version_id", str_prop("Snapshot id (required for restore and delete).")},
+            {"name", str_prop("Optional human-readable snapshot label (for save).")},
+            {"kind", {{"type", "string"}, {"enum", {"manual", "auto"}}}},
+            {"project_key", str_prop("Optional explicit project storage key (auto-derived from file path or title if omitted).")}
+        },
+        {"action"}));
+
     return arr;
 }
 
@@ -841,7 +906,7 @@ std::optional<nlohmann::json> McpEngine::handle_handshake(const nlohmann::json& 
         return ok({
             {"protocolVersion", supported ? asked : kVersions[0]},
             {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", "DirectCut"}, {"title", "DirectCut"}, {"version", "1.8.0"}}},
+            {"serverInfo", {{"name", "DirectCut"}, {"title", "DirectCut"}, {"version", "1.9.0"}}},
             {"instructions", instructions()}
         });
     }

@@ -236,9 +236,61 @@ SilenceCutReport remove_silences_in_project(
         const auto slice = slice_pcm_window(*full_pcm, anchor.source_start, src_len, 48000);
         if (slice.empty()) continue;
 
-        const auto local_silences = detect_silences_pcm(
-            slice, report.threshold_db, report.min_silence_sec, report.padding_sec, 48000
-        );
+        // Prefer Silero-VAD ONNX when installed & active; gracefully fall back to high-precision 20ms RMS detector.
+        std::vector<SilenceSpan> local_silences;
+        bool used_silero = false;
+        if (!resolve_active_model_path("vad_onnx").empty() && onnx_runtime_available()) {
+            // Downsample 48kHz stereo interleaved -> 16kHz mono (exact 3:1 box-filter decimation).
+            const size_t stereo_frames = slice.size() / 2u;
+            const size_t mono_n = stereo_frames / 3u;
+            if (mono_n >= 512u) {
+                std::vector<float> mono16(mono_n, 0.0f);
+                for (size_t m = 0; m < mono_n; ++m) {
+                    const size_t b = m * 3u;
+                    double acc = 0.0;
+                    for (size_t k = 0; k < 3u; ++k) {
+                        acc += 0.5 * (static_cast<double>(slice[(b + k) * 2u]) + static_cast<double>(slice[(b + k) * 2u + 1u]));
+                    }
+                    mono16[m] = static_cast<float>(acc / 3.0);
+                }
+                const auto vad = run_silero_vad_onnx(mono16, 16000, 0.5, 0.16, report.min_silence_sec);
+                if (vad.ok && vad.executed && vad.backend == "silero_onnx") {
+                    used_silero = true;
+                    report.vad_backend = "silero_onnx";
+                    const double slice_dur = static_cast<double>(stereo_frames) / 48000.0;
+                    auto avg_db_span = [&](double s0, double s1) -> double {
+                        const size_t f0 = std::min(stereo_frames, static_cast<size_t>(std::max(0.0, s0 * 48000.0)));
+                        const size_t f1 = std::min(stereo_frames, static_cast<size_t>(std::max(0.0, s1 * 48000.0)));
+                        if (f1 <= f0) return -96.0;
+                        double sq = 0.0;
+                        for (size_t i = f0; i < f1; ++i) {
+                            const double l = slice[i * 2u], r = slice[i * 2u + 1u];
+                            sq += 0.5 * (l * l + r * r);
+                        }
+                        return 20.0 * std::log10(std::max(std::sqrt(sq / static_cast<double>(f1 - f0)), 1e-6));
+                    };
+                    // Convert speech intervals into complementary non-speech (silence) spans.
+                    double cursor = 0.0;
+                    auto push_gap = [&](double raw_s, double raw_e) {
+                        if (raw_e - raw_s < report.min_silence_sec) return;
+                        const double cs = raw_s + report.padding_sec;
+                        const double ce = raw_e - report.padding_sec;
+                        if (ce - cs < 0.05) return;
+                        local_silences.push_back({cs, ce, ce - cs, avg_db_span(cs, ce)});
+                    };
+                    for (const auto& sp_span : vad.speech_spans) {
+                        if (sp_span.first > cursor) push_gap(cursor, sp_span.first);
+                        cursor = std::max(cursor, sp_span.second);
+                    }
+                    if (slice_dur > cursor) push_gap(cursor, slice_dur);
+                }
+            }
+        }
+        if (!used_silero) {
+            local_silences = detect_silences_pcm(
+                slice, report.threshold_db, report.min_silence_sec, report.padding_sec, 48000
+            );
+        }
         for (const auto& s : local_silences) {
             const double tl_s = project.snap_frame(std::clamp(anchor.start + s.start / sp, anchor.start, anchor.end()));
             const double tl_e = project.snap_frame(std::clamp(anchor.start + s.end / sp, anchor.start, anchor.end()));
