@@ -119,6 +119,9 @@ struct SubtitleCue {
 /// Parses standard SRT (comma decimals) and WebVTT (dot decimals, WEBVTT header, UTF-8 BOM) subtitle text.
 std::vector<SubtitleCue> parse_subtitle_text(const std::string& content);
 
+/// Collects all active timeline subtitle cues (overrides or clip-bound transcripts/sidecar SRT).
+std::vector<SubtitleCue> collect_project_export_cues(const Project& project, bool apply_fixes = true);
+
 /// Serializes project captions into standard SubRip (.srt) format, optionally applying project.caption_fixes.
 std::string serialize_captions_srt(const Project& project, bool apply_fixes = true);
 

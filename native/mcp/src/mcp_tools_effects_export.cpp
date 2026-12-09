@@ -608,6 +608,26 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         }
         if (auto rx = opt_num(args, "reframe_x")) opts.reframe_x = std::clamp(*rx, 0.0, 1.0);
         if (auto ry = opt_num(args, "reframe_y")) opts.reframe_y = std::clamp(*ry, 0.0, 1.0);
+        if (args.contains("mastering_engine") && args["mastering_engine"].is_string()) {
+            const std::string me = to_lower(trim_str(args["mastering_engine"].get<std::string>()));
+            if (me != "ffmpeg_avfilter" && me != "native") {
+                throw ToolError("mastering_engine must be ffmpeg_avfilter or native.");
+            }
+            opts.mastering_engine = me;
+        } else if (args.contains("masteringEngine") && args["masteringEngine"].is_string()) {
+            const std::string me = to_lower(trim_str(args["masteringEngine"].get<std::string>()));
+            if (me == "ffmpeg_avfilter" || me == "native") opts.mastering_engine = me;
+        }
+        if (args.contains("subtitle_engine") && args["subtitle_engine"].is_string()) {
+            const std::string se = to_lower(trim_str(args["subtitle_engine"].get<std::string>()));
+            if (se != "native" && se != "ffmpeg_ass" && !se.empty()) {
+                throw ToolError("subtitle_engine must be native or ffmpeg_ass.");
+            }
+            opts.subtitle_engine = se;
+        } else if (args.contains("subtitleEngine") && args["subtitleEngine"].is_string()) {
+            const std::string se = to_lower(trim_str(args["subtitleEngine"].get<std::string>()));
+            if (se == "native" || se == "ffmpeg_ass") opts.subtitle_engine = se;
+        }
         if (opts.range_only && (!p.in_point.has_value() || !p.out_point.has_value())) {
             throw ToolError("There's no in/out range; set_in_out sets one.");
         }

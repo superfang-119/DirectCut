@@ -40,6 +40,7 @@
 #include "directcut/color_grade.hpp"
 #include "directcut/editor_model.hpp"
 #include "directcut/fcpxml_exporter.hpp"
+#include "directcut/ffmpeg_filter.hpp"
 #include "directcut/gpu_compositor.hpp"
 #include "directcut/keyframes.hpp"
 #include "directcut/magic_fastpath.hpp"
@@ -1144,7 +1145,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
         auto j = nlohmann::json::parse(list_resp.body);
         tool_count = static_cast<int>(j["result"]["tools"].size());
     }
-    check("MCP_TOOLS.exact_82", tool_count == 82, "count=" + std::to_string(tool_count));
+    check("MCP_TOOLS.exact_83", tool_count == 83, "count=" + std::to_string(tool_count));
 
     auto rpc_tool = [&](const std::string& name, const nlohmann::json& args, const std::string& draft_tok = "") -> nlohmann::json {
         const std::string p = draft_tok.empty() ? "/mcp" : ("/mcp?draft=" + draft_tok);
@@ -1320,7 +1321,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
     check("MCP_TOOLS.ui_and_workspace_state",
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
-          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 82 &&
+          ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == 83 &&
           ws_j.value("version", "") == "2.0.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
@@ -1978,7 +1979,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "2.0.0" && ws_j.value("tool_count", 0) == 82 &&
+              ws_j.value("version", "") == "2.0.0" && ws_j.value("tool_count", 0) == 83 &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -6894,8 +6895,8 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
                               names.count("get_telemetry") && names.count("quick_timeline_ops") &&
                               names.count("manage_shortcuts") && names.count("app_updater");
         check("V180_MCP72.tools_list_and_version_180",
-              names.size() == 82 && srv_name == "DirectCut" && srv_title == "DirectCut" &&
-              ver == "2.0.0" && inst.find("82 MCP tools") != std::string::npos && has_new6,
+              names.size() == 83 && srv_name == "DirectCut" && srv_title == "DirectCut" &&
+              ver == "2.0.0" && inst.find("83 MCP tools") != std::string::npos && has_new6,
               "count=" + std::to_string(names.size()) + " name=" + srv_name + " ver=" + ver);
     }
 
@@ -7136,7 +7137,7 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
               u1_j.value("current_version", "") == "2.0.0" &&
               u2_j.value("auto_check", true) == false &&
               u6_j.value("version", "") == "2.0.0" &&
-              u6_j.value("mcp_tools", 0) == 82 &&
+              u6_j.value("mcp_tools", 0) == 83 &&
               u6_j.value("license", "") == "MIT");
     }
 
@@ -7420,7 +7421,7 @@ void test_v190_wave1_suite(WgpuCompositor& gpu) {
         }
         const bool has_vad_slot = mm_ok && mm_j.contains("active") && mm_j["active"].contains("vad_onnx");
         check("V190_WAVE1.mcp77_tools_modals_and_8models_silero",
-              names.size() == 82 && has_new5 &&
+              names.size() == 83 && has_new5 &&
               init["result"]["serverInfo"].value("version", "") == "2.0.0" &&
               mv_ok && mv_j["ui_state"].value("modal", "") == "versions" &&
               mt_ok && mt_j["ui_state"].value("modal", "") == "transcript" &&
@@ -8192,11 +8193,11 @@ void test_v200_wave2_suite(WgpuCompositor& gpu) {
                              parsed_rich.project.multicam_groups == rich_doc.project.multicam_groups &&
                              parsed_rich.project.captions == rich_doc.project.captions;
 
-        check("V200_WAVE2.mcp82_version_modals_and_room_compat",
-              names.size() == 82 && has_new5 &&
+        check("V200_WAVE2.mcp83_version_modals_and_room_compat",
+              names.size() == 83 && has_new5 &&
               init["result"]["serverInfo"].value("version", "") == "2.0.0" &&
               u1_ok && u2_ok && ws_ok &&
-              ws_j.value("version", "") == "2.0.0" && ws_j.value("tool_count", 0) == 82 &&
+              ws_j.value("version", "") == "2.0.0" && ws_j.value("tool_count", 0) == 83 &&
               ws_j["ui"].value("modal", "") == "multicam" &&
               ws_j["ui"].value("active_tool", "") == "slip" &&
               ws_j["ui"].value("show_safe_zones", false) == true &&
@@ -8405,10 +8406,10 @@ void test_v200_wave2_suite(WgpuCompositor& gpu) {
         const bool stale_flipped = sc2_ok && sc2_j.value("translation_stale", false) == true &&
                                    sc2_j.value("source_fingerprint", "") != fp1;
 
-        check("V200_WAVE2.captions_18_presets_cjk_wrap_bilingual_stale",
-              cp_ok && cp_j.value("count", 0) == 18 && presets_rendered == 18 &&
+        check("V200_WAVE2.captions_19_presets_cjk_wrap_bilingual_stale",
+              cp_ok && cp_j.value("count", 0) == 19 && presets_rendered == 19 &&
               wrap_ok && fresh_ok && stale_flipped,
-              "rendered=" + std::to_string(presets_rendered) + "/18 fp=" + fp1);
+              "rendered=" + std::to_string(presets_rendered) + "/19 fp=" + fp1);
     }
 
     // 5. #79 manage_keyframes: exact de Casteljau split (< 1e-6) + 5 actions + audio volume automation
@@ -9760,6 +9761,162 @@ int run_enhance_check(const std::string& file_path) {
     return (!st1.voice.empty() && st2.loaded_from_cache) ? 0 : 1;
 }
 
+void test_ffmpeg_integration_suite(WgpuCompositor& gpu) {
+    std::cerr << "--- DirectCut Native FFmpeg (libavfilter, libass, alimiter, Pixel Slot & CLI Graph) Suite ---\n";
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_ffmpeg_selftest";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    const auto caps = inspect_ffmpeg_capabilities();
+    check("FFMPEG.capabilities_avfilter_ass_alimiter_cli",
+          caps.avfilter_available && caps.cli_available &&
+          caps.filters.count("ass") && caps.filters.at("ass") &&
+          caps.filters.count("alimiter") && caps.filters.at("alimiter") &&
+          !caps.avfilter_version.empty(),
+          "avfilter=" + caps.avfilter_version + " cli=" + caps.ffmpeg_cli_path);
+
+    // Pixel-exact circle & rect slot solver parity
+    const auto circle_pl = compute_pixel_slot_placement(1920.0, 1080.0, 1920.0, 1080.0, {1360.0, 74.0, 340.0, 340.0, "circle", 0.0, 0.35});
+    const auto rect_pl = compute_pixel_slot_placement(1920.0, 1080.0, 1280.0, 720.0, {60.0, 140.0, 1180.0, 664.0, "rounded", 0.04, 0.5});
+    check("FFMPEG.pixel_slot_circle_and_rect_exact",
+          std::abs(circle_pl.actual_x - 1360.0) < 0.5 &&
+          std::abs(circle_pl.actual_y - 74.0) < 0.5 &&
+          std::abs(circle_pl.actual_width - 340.0) < 0.5 &&
+          std::abs(circle_pl.actual_height - 340.0) < 0.5 &&
+          std::abs(circle_pl.flex_crop.corner_radius - 0.5) < 1e-4 &&
+          std::abs(rect_pl.actual_x - 60.0) < 0.5 &&
+          std::abs(rect_pl.actual_width - 1180.0) < 0.5,
+          "circle=(" + std::to_string(circle_pl.actual_x) + "," + std::to_string(circle_pl.actual_y) + "," +
+          std::to_string(circle_pl.actual_width) + "x" + std::to_string(circle_pl.actual_height) + ")");
+
+    // In-memory RGBA video filter graph + pixel diff
+    std::vector<uint8_t> in_rgba(128u * 72u * 4u, 0);
+    for (uint32_t y = 0; y < 72; ++y) {
+        for (uint32_t x = 0; x < 128; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * 128u + x) * 4u;
+            in_rgba[idx + 0] = static_cast<uint8_t>(60 + ((x + y) & 1) * 55);
+            in_rgba[idx + 1] = 100;
+            in_rgba[idx + 2] = 140;
+            in_rgba[idx + 3] = 255;
+        }
+    }
+    std::vector<uint8_t> out_rgba;
+    std::string vf_err;
+    const bool vf_ok = apply_ffmpeg_video_filter_rgba(in_rgba, 128, 72, 30.0, "curves=all='0/0.15 1/1',unsharp=5:5:0.45:3:3:0.0", out_rgba, vf_err);
+    size_t diff_bytes = 0;
+    for (size_t i = 0; i < std::min(in_rgba.size(), out_rgba.size()); ++i) {
+        if (std::abs(static_cast<int>(in_rgba[i]) - static_cast<int>(out_rgba[i])) > 4) ++diff_bytes;
+    }
+    check("FFMPEG.avfilter_video_rgba_diff",
+          vf_ok && out_rgba.size() == in_rgba.size() && diff_bytes > 1000,
+          "err=" + vf_err + " diff=" + std::to_string(diff_bytes));
+
+    // In-memory 48kHz stereo alimiter (0ms sample drift + <= -1.3 dBTP)
+    const size_t n_audio = 48000;
+    std::vector<float> pcm(n_audio * 2u, 0.0f);
+    for (size_t i = 0; i < n_audio; ++i) {
+        const float s = 0.98f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+        pcm[i * 2u + 0] = s;
+        pcm[i * 2u + 1] = s;
+    }
+    std::string af_err;
+    const bool af_ok = apply_ffmpeg_audio_filter_stereo48k(pcm, "broadcast_limiter", af_err);
+    const auto lu_lim = measure_loudness_bs1770(pcm.data(), pcm.size() / 2u);
+    check("FFMPEG.avfilter_audio_alimiter_zero_drift_ceiling",
+          af_ok && pcm.size() == n_audio * 2u && lu_lim.valid && lu_lim.true_peak_dbtp <= -1.3,
+          "tp=" + std::to_string(lu_lim.true_peak_dbtp) + " samples=" + std::to_string(pcm.size() / 2u));
+
+    // Full export with ffmpeg_ass subtitles + ffmpeg_avfilter alimiter + master_ffmpeg_vf
+    const std::string synth_in = path_to_generic_utf8(tmp_dir / "src.mp4");
+    const bool made = generate_synthetic_test_mp4(synth_in, 640, 360, 30.0, 1.5, 440.0);
+    const auto probed = probe_media_file(synth_in);
+
+    Project ep = Project::make_default();
+    ep.width = 640;
+    ep.height = 360;
+    ep.fps = 30.0;
+    ep.master_ffmpeg_vf = "cinema_sharpen";
+    ep.master_ffmpeg_af = "broadcast_limiter";
+    ep.subtitle_render_engine = "ffmpeg_ass";
+    MediaAsset ast;
+    ast.id = "AST_FF";
+    ast.name = "src.mp4";
+    ast.path = synth_in;
+    ast.kind = MediaKind::Video;
+    ast.duration = probed.ok ? probed.asset.duration : 1.5;
+    ast.width = 640;
+    ast.height = 360;
+    ast.fps = 30.0;
+    ast.has_audio = true;
+    ep.assets.push_back(ast);
+
+    Clip vc;
+    vc.id = "VC_FF";
+    vc.track_id = ep.video_tracks[0].id;
+    vc.kind = ClipKind::Video;
+    vc.asset_id = ast.id;
+    vc.start = 0.0;
+    vc.duration = 1.2;
+    vc.ffmpeg_vf = "cinema_optics_subtle";
+    ep.clips.push_back(vc);
+
+    Clip ac;
+    ac.id = "AC_FF";
+    ac.track_id = ep.audio_tracks[0].id;
+    ac.kind = ClipKind::Audio;
+    ac.asset_id = ast.id;
+    ac.start = 0.0;
+    ac.duration = 1.2;
+    ac.ffmpeg_af = "broadcast_voice";
+    ep.clips.push_back(ac);
+
+    CaptionTrack cap;
+    cap.style.preset = "cinema_clean";
+    cap.overrides.push_back({0.1, "DirectCut FFmpeg 9.1 映画单行字幕测试"});
+    ep.captions = cap;
+
+    const std::string room_rt = serialize_room(SavedDocument{1, ep});
+    const auto parsed_ep = parse_room(room_rt);
+    const bool room_ff_rt = parsed_ep.project.master_ffmpeg_vf == ep.master_ffmpeg_vf &&
+                            parsed_ep.project.subtitle_render_engine == ep.subtitle_render_engine &&
+                            parsed_ep.project.clips[0].ffmpeg_vf == ep.clips[0].ffmpeg_vf &&
+                            parsed_ep.project.clips[1].ffmpeg_af == ep.clips[1].ffmpeg_af;
+
+    ExportOptions eopts;
+    eopts.output_path = path_to_generic_utf8(tmp_dir / "out_ass_alimiter.mp4");
+    eopts.width = 640;
+    eopts.height = 360;
+    eopts.fps = 30.0;
+    eopts.target_lufs = -14.0;
+    eopts.mastering_engine = "ffmpeg_avfilter";
+    eopts.subtitle_engine = "ffmpeg_ass";
+    const auto eres = export_project(ep, gpu, eopts);
+    check("FFMPEG.export_ass_and_alimiter_roundtrip",
+          made && room_ff_rt && eres.ok && eres.frames_written >= 34 &&
+          eres.true_peak_dbtp.has_value() && *eres.true_peak_dbtp <= -1.3,
+          "ok=" + std::string(eres.ok ? "1" : "0") + " err=" + eres.error +
+          " tp=" + (eres.true_peak_dbtp ? std::to_string(*eres.true_peak_dbtp) : "none"));
+
+    // Controlled CLI graph security rejection + valid filter execution
+    FfmpegGraphRequest bad_req;
+    bad_req.inputs = {synth_in};
+    bad_req.vf = "movie='http://127.0.0.1/evil.mp4'";
+    bad_req.output_path = path_to_generic_utf8(tmp_dir / "bad_out.mp4");
+    const auto bad_res = run_ffmpeg_filter_graph(bad_req);
+
+    FfmpegGraphRequest good_req;
+    good_req.inputs = {eopts.output_path};
+    good_req.vf = "unsharp=5:5:0.45:3:3:0.0";
+    good_req.audio_codec = "copy";
+    good_req.output_path = path_to_generic_utf8(tmp_dir / "cli_graph_out.mp4");
+    const auto good_res = run_ffmpeg_filter_graph(good_req);
+    check("FFMPEG.cli_run_graph_security_and_exec",
+          !bad_res.ok && good_res.ok && fs::exists(utf8_to_path(good_req.output_path), ec),
+          "bad_err=" + bad_res.error + " good_err=" + good_res.error);
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -9808,7 +9965,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "directcut-cli 2.0.0 (v2.0.0 Wave 2: 82 MCP Tools, 18 WGSL FX, 16 Cinematic Transitions, 14 Film Looks, 18 Viral Captions, Cubic Bezier Keyframes, FlexCrop/Layouts/Auto-Reframe, 18x32 Safe Zones & NCC Tracker, Multicam & Slip | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT)\n";
+            std::cout << "directcut-cli 2.0.0 (v2.0.0 Wave 2: 83 MCP Tools, 18 WGSL FX, 16 Cinematic Transitions, 14 Film Looks, 19 Captions + libass, FFmpeg libavfilter & alimiter, Cubic Bezier Keyframes, FlexCrop/Layouts/Pixel-Slot/Auto-Reframe, 18x32 Safe Zones & NCC Tracker, Multicam & Slip | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT)\n";
             return 0;
         } else if (arg == "--selftest") {
             do_selftest = true;
@@ -9937,6 +10094,7 @@ int main(int argc, char** argv) {
         test_v180_mcp72_parity_suite(gpu);
         test_v190_wave1_suite(gpu);
         test_v200_wave2_suite(gpu);
+        test_ffmpeg_integration_suite(gpu);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {

@@ -649,13 +649,93 @@ std::optional<nlohmann::json> McpEngine::dispatch_v200_tools_locked(
     }
 
     // =========================================================================
-    // 80. apply_layout_and_reframe — FlexCrop, BgFill, 8 Named Layouts & Auto-Reframe
+    // 80. apply_layout_and_reframe — FlexCrop, BgFill, 8 Named Layouts, Pixel Slot & Auto-Reframe
     // =========================================================================
     if (name == "apply_layout_and_reframe") {
         const std::string action = to_lower(trim_str(args.value("action", "")));
         if (action != "list_layouts" && action != "set_flex_crop" && action != "set_background_fill" &&
-            action != "apply_named_layout" && action != "auto_reframe") {
-            throw ToolError("action is list_layouts, set_flex_crop, set_background_fill, apply_named_layout or auto_reframe.");
+            action != "apply_named_layout" && action != "auto_reframe" && action != "set_pixel_slot") {
+            throw ToolError("action is list_layouts, set_flex_crop, set_background_fill, apply_named_layout, auto_reframe or set_pixel_slot.");
+        }
+
+        if (action == "set_pixel_slot") {
+            const auto& c = find_clip_arg(args, p);
+            if (!c.is_transformable()) throw ToolError("set_pixel_slot applies to video, image or solid clips.");
+            const std::string cid = c.id;
+
+            PixelSlotSpec spec;
+            spec.shape = to_lower(trim_str(args.value("shape", "rect")));
+            if (spec.shape != "rect" && spec.shape != "circle" && spec.shape != "rounded") {
+                throw ToolError("shape for set_pixel_slot must be rect, circle or rounded.");
+            }
+            spec.x = opt_num(args, "x").value_or(0.0);
+            spec.y = opt_num(args, "y").value_or(0.0);
+            spec.width = opt_num(args, "width").value_or(spec.shape == "circle" ? 320.0 : static_cast<double>(p.width));
+            spec.height = (spec.shape == "circle")
+                ? spec.width
+                : opt_num(args, "height").value_or(static_cast<double>(p.height));
+            spec.corner_radius = opt_num(args, "corner_radius")
+                .value_or(opt_num(args, "cornerRadius").value_or(spec.shape == "rounded" ? 0.08 : 0.0));
+            spec.focus_y = opt_num(args, "focus_y").value_or(opt_num(args, "focusY").value_or(0.35));
+
+            double src_w = static_cast<double>(p.width);
+            double src_h = static_cast<double>(p.height);
+            if (c.asset_id.has_value()) {
+                if (const auto* ast = p.find_asset(*c.asset_id)) {
+                    if (ast->width > 0 && ast->height > 0) {
+                        src_w = static_cast<double>(ast->width);
+                        src_h = static_cast<double>(ast->height);
+                    }
+                }
+            }
+
+            const PixelSlotPlacement pl = compute_pixel_slot_placement(
+                static_cast<double>(p.width),
+                static_cast<double>(p.height),
+                src_w,
+                src_h,
+                spec
+            );
+
+            mutate([&](Project& q) {
+                if (auto* cm = q.find_clip_mut(cid)) {
+                    cm->transform = pl.transform;
+                    if (pl.flex_crop.is_identity()) {
+                        cm->flex_crop.reset();
+                    } else {
+                        cm->flex_crop = pl.flex_crop;
+                    }
+                }
+            });
+
+            return json_content({
+                {"action", "set_pixel_slot"},
+                {"clip_id", cid},
+                {"shape", spec.shape},
+                {"source_size", {{"width", src_w}, {"height", src_h}}},
+                {"canvas_size", {{"width", p.width}, {"height", p.height}}},
+                {"requested", {
+                    {"x", round3(spec.x)}, {"y", round3(spec.y)},
+                    {"width", round3(spec.width)}, {"height", round3(spec.height)},
+                    {"corner_radius", round3(spec.corner_radius)}, {"focus_y", round3(spec.focus_y)}
+                }},
+                {"actual_rect", {
+                    {"x", round3(pl.actual_x)}, {"y", round3(pl.actual_y)},
+                    {"width", round3(pl.actual_width)}, {"height", round3(pl.actual_height)}
+                }},
+                {"transform", {
+                    {"scale", round3(pl.transform.scale)},
+                    {"scale_x", round3(pl.transform.scale_x)},
+                    {"scale_y", round3(pl.transform.scale_y)},
+                    {"x", round3(pl.transform.x)},
+                    {"y", round3(pl.transform.y)}
+                }},
+                {"flex_crop", pl.flex_crop.is_identity() ? nlohmann::json(nullptr) : nlohmann::json{
+                    {"top", round3(pl.flex_crop.top)}, {"bottom", round3(pl.flex_crop.bottom)},
+                    {"left", round3(pl.flex_crop.left)}, {"right", round3(pl.flex_crop.right)},
+                    {"corner_radius", round3(pl.flex_crop.corner_radius)}
+                }}
+            });
         }
 
         if (action == "list_layouts") {
@@ -1431,6 +1511,259 @@ std::optional<nlohmann::json> McpEngine::dispatch_v200_tools_locked(
             {"group_id", gid},
             {"dissolved", true},
             {"unbound_clips", unbound_clips}
+        });
+    }
+
+    // =========================================================================
+    // 83. ffmpeg_filter — Native FFmpeg libavfilter, libass & Controlled CLI Graphs
+    // =========================================================================
+    if (name == "ffmpeg_filter") {
+        const std::string action = to_lower(trim_str(args.value("action", "")));
+        if (action != "inspect_capabilities" && action != "list_presets" && action != "set_clip_filter" &&
+            action != "set_master_filter" && action != "set_subtitle_engine" && action != "run_graph") {
+            throw ToolError("action must be inspect_capabilities, list_presets, set_clip_filter, set_master_filter, set_subtitle_engine or run_graph.");
+        }
+
+        if (action == "inspect_capabilities") {
+            const auto caps = inspect_ffmpeg_capabilities();
+            nlohmann::json filt_j = nlohmann::json::object();
+            for (const auto& [fk, fv] : caps.filters) filt_j[fk] = fv;
+            return json_content({
+                {"action", "inspect_capabilities"},
+                {"avfilter_available", caps.avfilter_available},
+                {"cli_available", caps.cli_available},
+                {"ffmpeg_cli_path", caps.ffmpeg_cli_path},
+                {"libass_available", caps.filters.count("ass") ? caps.filters.at("ass") : false},
+                {"alimiter_available", caps.filters.count("alimiter") ? caps.filters.at("alimiter") : false},
+                {"versions", {
+                    {"avutil", caps.avutil_version},
+                    {"avcodec", caps.avcodec_version},
+                    {"avformat", caps.avformat_version},
+                    {"avfilter", caps.avfilter_version}
+                }},
+                {"filters", filt_j}
+            });
+        }
+
+        if (action == "list_presets") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& pr : list_ffmpeg_filter_presets()) {
+                arr.push_back({
+                    {"id", pr.id},
+                    {"kind", pr.kind},
+                    {"label", pr.label},
+                    {"filter_desc", pr.filter_desc},
+                    {"description", pr.description}
+                });
+            }
+            return json_content({
+                {"action", "list_presets"},
+                {"count", arr.size()},
+                {"presets", arr}
+            });
+        }
+
+        if (action == "set_clip_filter") {
+            const auto& c = find_clip_arg(args, p);
+            const std::string cid = c.id;
+            const bool do_clear = args.value("clear", false);
+            const bool has_vf = args.contains("vf") && args["vf"].is_string();
+            const bool has_af = args.contains("af") && args["af"].is_string();
+            if (!do_clear && !has_vf && !has_af) {
+                throw ToolError("Provide vf, af, or clear:true for set_clip_filter.");
+            }
+
+            std::optional<std::string> new_vf;
+            std::optional<std::string> new_af;
+            bool clear_vf = do_clear && !has_vf && !has_af;
+            bool clear_af = do_clear && !has_vf && !has_af;
+
+            if (has_vf) {
+                const std::string raw = trim_str(args["vf"].get<std::string>());
+                if (raw.empty() || to_lower(raw) == "none") {
+                    clear_vf = true;
+                } else {
+                    if (c.kind == ClipKind::Audio) throw ToolError("Video filter (vf) cannot be attached to an audio clip.");
+                    std::string resolved, err;
+                    if (!resolve_ffmpeg_filter_spec(raw, "video", resolved, err)) throw ToolError(err);
+                    new_vf = raw;
+                }
+            }
+            if (has_af) {
+                const std::string raw = trim_str(args["af"].get<std::string>());
+                if (raw.empty() || to_lower(raw) == "none") {
+                    clear_af = true;
+                } else {
+                    std::string resolved, err;
+                    if (!resolve_ffmpeg_filter_spec(raw, "audio", resolved, err)) throw ToolError(err);
+                    new_af = raw;
+                }
+            }
+
+            mutate([&](Project& q) {
+                if (auto* cm = q.find_clip_mut(cid)) {
+                    if (clear_vf) cm->ffmpeg_vf.reset();
+                    else if (new_vf.has_value()) cm->ffmpeg_vf = *new_vf;
+                    if (clear_af) cm->ffmpeg_af.reset();
+                    else if (new_af.has_value()) cm->ffmpeg_af = *new_af;
+                }
+            });
+            const Project& cur = active.project();
+            const auto* updated = cur.find_clip(cid);
+            return json_content({
+                {"action", "set_clip_filter"},
+                {"clip_id", cid},
+                {"ffmpeg_vf", (updated && updated->ffmpeg_vf.has_value()) ? nlohmann::json(*updated->ffmpeg_vf) : nlohmann::json(nullptr)},
+                {"ffmpeg_af", (updated && updated->ffmpeg_af.has_value()) ? nlohmann::json(*updated->ffmpeg_af) : nlohmann::json(nullptr)}
+            });
+        }
+
+        if (action == "set_master_filter") {
+            const bool do_clear = args.value("clear", false);
+            const bool has_vf = args.contains("vf") && args["vf"].is_string();
+            const bool has_af = args.contains("af") && args["af"].is_string();
+            if (!do_clear && !has_vf && !has_af) {
+                throw ToolError("Provide vf, af, or clear:true for set_master_filter.");
+            }
+            std::optional<std::string> new_vf;
+            std::optional<std::string> new_af;
+            bool clear_vf = do_clear && !has_vf && !has_af;
+            bool clear_af = do_clear && !has_vf && !has_af;
+
+            if (has_vf) {
+                const std::string raw = trim_str(args["vf"].get<std::string>());
+                if (raw.empty() || to_lower(raw) == "none") clear_vf = true;
+                else {
+                    std::string resolved, err;
+                    if (!resolve_ffmpeg_filter_spec(raw, "video", resolved, err)) throw ToolError(err);
+                    new_vf = raw;
+                }
+            }
+            if (has_af) {
+                const std::string raw = trim_str(args["af"].get<std::string>());
+                if (raw.empty() || to_lower(raw) == "none") clear_af = true;
+                else {
+                    std::string resolved, err;
+                    if (!resolve_ffmpeg_filter_spec(raw, "master_audio", resolved, err)) throw ToolError(err);
+                    new_af = raw;
+                }
+            }
+
+            mutate([&](Project& q) {
+                if (clear_vf) q.master_ffmpeg_vf.reset();
+                else if (new_vf.has_value()) q.master_ffmpeg_vf = *new_vf;
+                if (clear_af) q.master_ffmpeg_af.reset();
+                else if (new_af.has_value()) q.master_ffmpeg_af = *new_af;
+            });
+            const Project& cur = active.project();
+            return json_content({
+                {"action", "set_master_filter"},
+                {"master_ffmpeg_vf", cur.master_ffmpeg_vf.has_value() ? nlohmann::json(*cur.master_ffmpeg_vf) : nlohmann::json(nullptr)},
+                {"master_ffmpeg_af", cur.master_ffmpeg_af.has_value() ? nlohmann::json(*cur.master_ffmpeg_af) : nlohmann::json(nullptr)}
+            });
+        }
+
+        if (action == "set_subtitle_engine") {
+            const std::string eng = to_lower(trim_str(args.value("engine", "")));
+            if (eng != "native" && eng != "ffmpeg_ass") {
+                throw ToolError("engine must be native or ffmpeg_ass.");
+            }
+            mutate([&](Project& q) {
+                q.subtitle_render_engine = eng;
+            });
+            return json_content({
+                {"action", "set_subtitle_engine"},
+                {"subtitle_render_engine", eng}
+            });
+        }
+
+        // action == "run_graph"
+        auto validate_local_path = [&](const std::string& raw, bool must_exist) -> std::string {
+            const std::string trimmed = trim_str(raw);
+            if (trimmed.empty()) throw ToolError("Local path cannot be empty.");
+            for (unsigned char ch : trimmed) {
+                if (ch < 0x20u) throw ToolError("Path contains forbidden control characters.");
+            }
+            if (trimmed.find("://") != std::string::npos) {
+                throw ToolError("Remote URL protocols are forbidden in run_graph.");
+            }
+            const auto fp = utf8_to_path(trimmed);
+            for (const auto& part : fp) {
+                if (part == "..") throw ToolError("Parent traversal '..' is forbidden in run_graph paths.");
+            }
+            if (must_exist) {
+                std::error_code ec;
+                if (!std::filesystem::exists(fp, ec) || !std::filesystem::is_regular_file(fp, ec)) {
+                    throw ToolError("Input file does not exist: " + trimmed);
+                }
+            } else {
+                const std::string ext = to_lower(fp.extension().string());
+                static const std::set<std::string> kSafeOutExts = {
+                    ".mp4", ".mov", ".mkv", ".webm", ".wav", ".mp3", ".aac", ".m4a", ".flac", ".png", ".jpg", ".jpeg", ".ass", ".srt"
+                };
+                if (!ext.empty() && kSafeOutExts.count(ext) == 0) {
+                    throw ToolError("Unsupported output file extension for run_graph: " + ext);
+                }
+            }
+            return path_to_generic_utf8(fp);
+        };
+
+        FfmpegGraphRequest greq;
+        if (args.contains("inputs") && args["inputs"].is_array()) {
+            for (const auto& item : args["inputs"]) {
+                if (!item.is_string()) throw ToolError("inputs must be strings.");
+                greq.inputs.push_back(validate_local_path(item.get<std::string>(), true));
+            }
+        }
+        if (greq.inputs.empty()) throw ToolError("run_graph requires at least one input file.");
+
+        greq.filter_complex = trim_str(args.value("filter_complex", ""));
+        greq.vf = trim_str(args.value("vf", ""));
+        greq.af = trim_str(args.value("af", ""));
+        if (args.contains("maps") && args["maps"].is_array()) {
+            for (const auto& m : args["maps"]) {
+                if (m.is_string() && !trim_str(m.get<std::string>()).empty()) {
+                    greq.maps.push_back(trim_str(m.get<std::string>()));
+                }
+            }
+        }
+        if (args.contains("output_path") && args["output_path"].is_string() && !trim_str(args["output_path"].get<std::string>()).empty()) {
+            greq.output_path = validate_local_path(args["output_path"].get<std::string>(), false);
+            std::error_code ec;
+            const auto out_fp = utf8_to_path(greq.output_path);
+            if (out_fp.has_parent_path()) std::filesystem::create_directories(out_fp.parent_path(), ec);
+        } else {
+            const auto out_dir = !project_file_path_.empty()
+                ? utf8_to_path(project_file_path_).parent_path()
+                : (utf8_to_path(ai_cache_root()) / "Exports");
+            std::error_code ec;
+            std::filesystem::create_directories(out_dir, ec);
+            greq.output_path = path_to_generic_utf8(out_dir / ("ffmpeg_graph_" + generate_uuid().substr(0, 8) + ".mp4"));
+        }
+        greq.video_codec = trim_str(args.value("video_codec", ""));
+        greq.audio_codec = trim_str(args.value("audio_codec", ""));
+        greq.fps = opt_num(args, "fps").value_or(0.0);
+        if (args.contains("bitrate_kbps") && args["bitrate_kbps"].is_number_integer()) {
+            greq.bitrate_kbps = std::max(0, args["bitrate_kbps"].get<int>());
+        }
+        if (args.contains("extra_output_args") && args["extra_output_args"].is_array()) {
+            for (const auto& a : args["extra_output_args"]) {
+                if (a.is_string()) greq.extra_output_args.push_back(a.get<std::string>());
+            }
+        }
+        if (args.contains("timeout_sec") && args["timeout_sec"].is_number_integer()) {
+            greq.timeout_sec = std::clamp(args["timeout_sec"].get<int>(), 1, 600);
+        }
+
+        const FfmpegGraphResult gres = run_ffmpeg_filter_graph(greq);
+        if (!gres.ok) throw ToolError("run_graph failed: " + gres.error);
+        return json_content({
+            {"action", "run_graph"},
+            {"ok", gres.ok},
+            {"exit_code", gres.exit_code},
+            {"elapsed_ms", round3(gres.elapsed_ms)},
+            {"ffmpeg_path", gres.ffmpeg_path},
+            {"output_path", gres.output_path}
         });
     }
 

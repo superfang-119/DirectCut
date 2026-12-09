@@ -4,6 +4,7 @@
 #include "directcut/audio_mastering.hpp"
 #include "directcut/color_grade.hpp"
 #include "directcut/fcpxml_exporter.hpp"
+#include "directcut/ffmpeg_filter.hpp"
 #include "directcut/keyframes.hpp"
 #include "directcut/magic_fastpath.hpp"
 #include "directcut/mcp_engine.hpp"

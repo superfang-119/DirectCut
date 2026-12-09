@@ -524,7 +524,9 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                   fxStack: undefined,
                   keyframes: undefined,
                   flexCrop: undefined,
-                  backgroundFill: undefined
+                  backgroundFill: undefined,
+                  ffmpegVf: undefined,
+                  ffmpegAf: undefined
                 })
                 setClipPropsMenuOpen(false)
                 onToast(language === 'zh-CN' ? '已重置片段全部效果' : 'Reset all clip effects')
@@ -1161,6 +1163,118 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               onRunAutoReframe={onRunAutoReframe}
               onRunObjectTrack={onRunObjectTrack}
             />
+
+            {(selectedClip.kind === 'video' ||
+              selectedClip.kind === 'image' ||
+              selectedClip.kind === 'audio' ||
+              selectedClip.kind === 'solid') && (
+              <CollapsibleSection
+                id="ffmpeg-filter"
+                title={zh ? 'FFmpeg 滤镜 (libavfilter)' : 'FFmpeg Filter (libavfilter)'}
+                language={language}
+                defaultOpen={false}
+                modified={Boolean(selectedClip.ffmpegVf || selectedClip.ffmpegAf)}
+                onResetSection={() =>
+                  onUpdateSelectedClip({
+                    ffmpegVf: undefined,
+                    ffmpegAf: undefined
+                  })
+                }
+              >
+                {selectedClip.kind !== 'audio' && (
+                  <>
+                    <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
+                      <span style={{ color: 'var(--text-dim)' }}>{zh ? '视频预设' : 'VF Preset'}</span>
+                      <select
+                        className="search-box"
+                        style={{ margin: 0, height: 24, fontSize: 11 }}
+                        value={selectedClip.ffmpegVf ?? ''}
+                        onChange={(e) => {
+                          const v = e.target.value.trim()
+                          onUpdateSelectedClip({ ffmpegVf: v || undefined })
+                        }}
+                      >
+                        <option value="">{zh ? '无 (直通)' : 'None (Bypass)'}</option>
+                        <option value="cinema_sharpen">cinema_sharpen ({zh ? '电影轻微锐化' : 'Cinema Sharpen'})</option>
+                        <option value="cinema_optics_subtle">cinema_optics_subtle ({zh ? '电影微反差光学' : 'Cinema Optics'})</option>
+                        <option value="denoise_light">denoise_light ({zh ? '轻度时域降噪' : 'Light Denoise'})</option>
+                        {selectedClip.ffmpegVf &&
+                          !['', 'cinema_sharpen', 'cinema_optics_subtle', 'denoise_light'].includes(selectedClip.ffmpegVf) && (
+                            <option value={selectedClip.ffmpegVf}>{zh ? '自定义表达式' : 'Custom Filter'}</option>
+                          )}
+                      </select>
+                    </div>
+                    <div className="param-row" style={{ gridTemplateColumns: '64px 1fr auto', gap: 6 }}>
+                      <span style={{ color: 'var(--text-dim)' }}>VF</span>
+                      <input
+                        type="text"
+                        className="search-box mono"
+                        style={{ margin: 0, height: 24, fontSize: 10.5 }}
+                        placeholder="unsharp=5:5:0.45:3:3:0.0"
+                        value={selectedClip.ffmpegVf ?? ''}
+                        onChange={(e) => onUpdateSelectedClipLive({ ffmpegVf: e.target.value || undefined })}
+                        onBlur={onCommit}
+                      />
+                      {selectedClip.ffmpegVf && (
+                        <button
+                          type="button"
+                          className="tool-btn"
+                          style={{ height: 24, padding: '0 6px', fontSize: 10 }}
+                          onClick={() => onUpdateSelectedClip({ ffmpegVf: undefined })}
+                        >
+                          {zh ? '清除' : 'Clear'}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {(selectedClip.kind === 'video' || selectedClip.kind === 'audio') && (
+                  <>
+                    <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
+                      <span style={{ color: 'var(--text-dim)' }}>{zh ? '音频预设' : 'AF Preset'}</span>
+                      <select
+                        className="search-box"
+                        style={{ margin: 0, height: 24, fontSize: 11 }}
+                        value={selectedClip.ffmpegAf ?? ''}
+                        onChange={(e) => {
+                          const v = e.target.value.trim()
+                          onUpdateSelectedClip({ ffmpegAf: v || undefined })
+                        }}
+                      >
+                        <option value="">{zh ? '无 (直通)' : 'None (Bypass)'}</option>
+                        <option value="broadcast_voice">broadcast_voice ({zh ? '广电播音压缩' : 'Broadcast Voice'})</option>
+                        {selectedClip.ffmpegAf && !['', 'broadcast_voice'].includes(selectedClip.ffmpegAf) && (
+                          <option value={selectedClip.ffmpegAf}>{zh ? '自定义表达式' : 'Custom Filter'}</option>
+                        )}
+                      </select>
+                    </div>
+                    <div className="param-row" style={{ gridTemplateColumns: '64px 1fr auto', gap: 6 }}>
+                      <span style={{ color: 'var(--text-dim)' }}>AF</span>
+                      <input
+                        type="text"
+                        className="search-box mono"
+                        style={{ margin: 0, height: 24, fontSize: 10.5 }}
+                        placeholder="highpass=f=80,acompressor=..."
+                        value={selectedClip.ffmpegAf ?? ''}
+                        onChange={(e) => onUpdateSelectedClipLive({ ffmpegAf: e.target.value || undefined })}
+                        onBlur={onCommit}
+                      />
+                      {selectedClip.ffmpegAf && (
+                        <button
+                          type="button"
+                          className="tool-btn"
+                          style={{ height: 24, padding: '0 6px', fontSize: 10 }}
+                          onClick={() => onUpdateSelectedClip({ ffmpegAf: undefined })}
+                        >
+                          {zh ? '清除' : 'Clear'}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </CollapsibleSection>
+            )}
           </>
         )}
       </div>

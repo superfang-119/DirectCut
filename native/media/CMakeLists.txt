@@ -3,6 +3,7 @@ add_library(directcut_media STATIC
     src/hw_decoder.cpp
     src/scrub_cache.cpp
     src/text_renderer.cpp
+    src/ffmpeg_filter.cpp
     src/media_exporter.cpp
     src/export_qa.cpp
 )

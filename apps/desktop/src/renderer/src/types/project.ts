@@ -347,6 +347,9 @@ export interface Clip {
   backgroundFill?: ClipBackgroundFill
   multicamGroupId?: string
   multicamAngleIndex?: number
+  /** Per-clip native FFmpeg libavfilter video/audio filtergraph or preset */
+  ffmpegVf?: string
+  ffmpegAf?: string
 }
 
 export interface Marker {
@@ -398,6 +401,10 @@ export interface Project {
   magicHistory?: MagicHistoryEntry[]
   /** Optional Wave 2 multi-camera angle groups */
   multicamGroups?: MulticamGroup[]
+  /** Master FFmpeg video/audio filtergraphs & subtitle engine ('native' | 'ffmpeg_ass') */
+  masterFfmpegVf?: string
+  masterFfmpegAf?: string
+  subtitleRenderEngine?: 'native' | 'ffmpeg_ass'
   /** Optional source range recorded when cropped via cropProjectToRange */
   croppedTo?: [number, number]
   [extra: string]: unknown
@@ -1397,7 +1404,9 @@ export function cloneClipDeep(c: Clip): Clip {
             ...(c.backgroundFill.color ? { color: { ...c.backgroundFill.color } } : {})
           }
         }
-      : {})
+      : {}),
+    ...(c.ffmpegVf ? { ffmpegVf: c.ffmpegVf } : {}),
+    ...(c.ffmpegAf ? { ffmpegAf: c.ffmpegAf } : {})
   }
 }
 
@@ -2256,7 +2265,10 @@ export function normalizeLoadedProject(raw: Project): Project {
     }
     const dropNoneBgFill = Boolean(c.backgroundFill) && c.backgroundFill!.mode === 'none'
 
-    if (dropEmptyFx || kfChanged || cropChanged || dropZeroCrop || dropNoneBgFill) {
+    const dropEmptyVf = typeof c.ffmpegVf === 'string' && (c.ffmpegVf.trim() === '' || c.ffmpegVf.trim().toLowerCase() === 'none')
+    const dropEmptyAf = typeof c.ffmpegAf === 'string' && (c.ffmpegAf.trim() === '' || c.ffmpegAf.trim().toLowerCase() === 'none')
+
+    if (dropEmptyFx || kfChanged || cropChanged || dropZeroCrop || dropNoneBgFill || dropEmptyVf || dropEmptyAf) {
       changed = true
     }
     if (!changed) return c
@@ -2275,6 +2287,8 @@ export function normalizeLoadedProject(raw: Project): Project {
     }
     if (dropZeroCrop) delete outClip.flexCrop
     if (dropNoneBgFill) delete outClip.backgroundFill
+    if (dropEmptyVf) delete outClip.ffmpegVf
+    if (dropEmptyAf) delete outClip.ffmpegAf
     return outClip
   })
 
@@ -2740,6 +2754,7 @@ export interface CopiedClipAttributes {
     fxStack?: FxEffectItem[]
     flexCrop?: ClipFlexCrop
     backgroundFill?: ClipBackgroundFill
+    ffmpegVf?: string
   }
   transform?: ClipTransform
   audio?: {
@@ -2749,6 +2764,7 @@ export interface CopiedClipAttributes {
     fadeInCurve?: Clip['fadeInCurve']
     fadeOutCurve?: Clip['fadeOutCurve']
     voiceIsolation?: VoiceIsolation
+    ffmpegAf?: string
   }
 }
 
@@ -2773,7 +2789,8 @@ export function extractClipAttributes(
       flexCrop: clip.flexCrop ? { ...clip.flexCrop } : undefined,
       backgroundFill: clip.backgroundFill
         ? { ...clip.backgroundFill, ...(clip.backgroundFill.color ? { color: { ...clip.backgroundFill.color } } : {}) }
-        : undefined
+        : undefined,
+      ffmpegVf: clip.ffmpegVf
     }
   }
   if (catSet.has('transform') && clip.transform) {
@@ -2786,7 +2803,8 @@ export function extractClipAttributes(
       fadeOut: clip.fadeOut,
       fadeInCurve: clip.fadeInCurve,
       fadeOutCurve: clip.fadeOutCurve,
-      voiceIsolation: clip.voiceIsolation ? { ...clip.voiceIsolation } : undefined
+      voiceIsolation: clip.voiceIsolation ? { ...clip.voiceIsolation } : undefined,
+      ffmpegAf: clip.ffmpegAf
     }
   }
   return out
@@ -2840,6 +2858,7 @@ export function applyClipAttributesToProject(
               ...(copied.effects.backgroundFill.color ? { color: { ...copied.effects.backgroundFill.color } } : {})
             }
           : undefined
+      next.ffmpegVf = copied.effects.ffmpegVf
       changed = true
     }
     if (catSet.has('transform') && isVisual && copied.transform) {
@@ -2854,6 +2873,7 @@ export function applyClipAttributesToProject(
         next.fadeInCurve = copied.audio.fadeInCurve
         next.fadeOutCurve = copied.audio.fadeOutCurve
         next.voiceIsolation = copied.audio.voiceIsolation ? { ...copied.audio.voiceIsolation } : undefined
+        next.ffmpegAf = copied.audio.ffmpegAf
         changed = true
       } else if (isVisual || c.kind === 'text') {
         next.fadeIn = Math.min(copied.audio.fadeIn, c.duration)

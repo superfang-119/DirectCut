@@ -30,15 +30,19 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..')
 const DESKTOP_DIR = join(REPO_ROOT, 'apps', 'desktop')
 const OUTPUT_DIR = join(REPO_ROOT, 'outputs', 'ep_tech05_directcut')
+const GEN_ASSETS_DIR = join(OUTPUT_DIR, 'assets_gen')
 
 const ARGV = process.argv.slice(2)
 const DRY_CHECK = ARGV.includes('--dry-check')
 const NO_RECORD = ARGV.includes('--no-record')
 const KEEP_OPEN = ARGV.includes('--keep-open')
 
-const FFMPEG_BIN = existsSync('C:/WINDOWS/system32/ffmpeg.exe')
-  ? 'C:/WINDOWS/system32/ffmpeg.exe'
-  : 'ffmpeg'
+const BUNDLED_FFMPEG = join(REPO_ROOT, 'third_party', 'ffmpeg', 'bin', 'ffmpeg.exe')
+const FFMPEG_BIN = existsSync(BUNDLED_FFMPEG)
+  ? BUNDLED_FFMPEG
+  : existsSync('C:/WINDOWS/system32/ffmpeg.exe')
+    ? 'C:/WINDOWS/system32/ffmpeg.exe'
+    : 'ffmpeg'
 const FFPROBE_BIN = existsSync('C:/WINDOWS/system32/ffprobe.exe')
   ? 'C:/WINDOWS/system32/ffprobe.exe'
   : 'ffprobe'
@@ -47,11 +51,11 @@ const FPS = 24
 const EP_DIR = 'E:/codexproject/数字人/episodes/ep_tech05_audio_avatar_yt10m'
 const BENCH_NAKA = 'E:/codexproject/数字人/episodes/bench_nakazakifam_h3_verify'
 const BENCH_STRESS = 'E:/codexproject/数字人/episodes/bench_h3_dialect_emotion_stress'
+const ROUNDS_PLAN_PATH = `${EP_DIR}/clips/visuals/rounds_timing_plan.json`
+const TTS_MANIFEST_PATH = `${EP_DIR}/audio/tts_manifest.json`
+const SCRIPT_JSON_PATH = `${EP_DIR}/script_ep05_yt10m.json`
 
-const FINAL_VIDEO_PATH = join(
-  OUTPUT_DIR,
-  '不用付ElevenLabs月费_纯本地AI音频数字人_DirectCut成片.mp4'
-)
+const FINAL_VIDEO_PATH = join(REPO_ROOT, 'outputs', 'ep_tech05_ffmpeg_master_1080p.mp4')
 const RECORDING_VIDEO_PATH = join(
   OUTPUT_DIR,
   'directcut_v2_mcp_live_editing_screencast.mp4'
@@ -66,9 +70,10 @@ const SUMMARY_PATH = join(OUTPUT_DIR, 'production_summary.json')
 const snapFrame = (sec) => Math.round(sec * FPS) / FPS
 const round3 = (v) => Math.round(v * 1000) / 1000
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const uiPause = (ms) => (NO_RECORD ? Promise.resolve() : sleep(ms))
 
 // =============================================================================
-// 1. 全部真实素材定义（经 ffprobe 68/68 全量验证 + 5 个媒体库分类文件夹）
+// 1. 全部真实素材定义 + 动态生成透明红印 / Step Badge PNG / 双色 Chime WAV
 // =============================================================================
 const MEDIA_FOLDERS = [
   '01_主播实拍',
@@ -78,11 +83,11 @@ const MEDIA_FOLDERS = [
   '05_封面与定格资产'
 ]
 
-const ASSET_DEFS = [
+const BASE_ASSET_DEFS = [
   // 01_主播实拍
   { key: 'anchor_s02_open', folder: '01_主播实拍', path: `${EP_DIR}/clips/anchor/shot_02_m1_anchor_open_optics.mp4` },
   { key: 'anchor_s03_pip', folder: '01_主播实拍', path: `${EP_DIR}/clips/anchor/shot_03_m2_arch_pip_optics.mp4` },
-  { key: 'anchor_s16_outro', folder: '01_主播实拍', path: `${EP_DIR}/clips/anchor/shot_16_m6_anchor_outro_optics.mp4` },
+  { key: 'anchor_s16_outro', folder: '01_主播实拍', path: `${EP_DIR}/clips/anchor/shot_16_m6_anchor_outro_fx.mp4` },
 
   // 02_方言与情绪原声实拍 (8 组 H3 原生实拍)
   { key: 'h3_r1_dongbei', folder: '02_方言与情绪原声实拍', path: `${BENCH_NAKA}/clips/cmp_r2_northeast_h3.mp4` },
@@ -129,486 +134,574 @@ const ASSET_DEFS = [
   { key: 'vox_r7_choked', folder: '04_盲测与旁白音轨', path: `${BENCH_STRESS}/audio/e2_choked_vox.wav` },
   { key: 'vox_r8_duet', folder: '04_盲测与旁白音轨', path: `${BENCH_STRESS}/audio/e3_duet_vox.wav` },
 
-  // 04_盲测与旁白音轨 — 主播解说
-  { key: 'wav_s01a_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_01a_m1_hook_lead.wav` },
-  { key: 'wav_s01b_punch', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_01b_m1_hook_punch.wav` },
-  { key: 'wav_s02_open', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_02_m1_anchor_open.wav` },
-  { key: 'wav_s03_pip', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_03_m2_arch_pip.wav` },
+  // 04_盲测与旁白音轨 — 主播全量解说与 8 组点评
+  { key: 'wav_s01a_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_01a_m1_hook_lead.wav`, voiceFx: true },
+  { key: 'wav_s01b_punch', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_01b_m1_hook_punch.wav`, voiceFx: true },
+  { key: 'wav_s02_open', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_02_m1_anchor_open.wav`, voiceFx: true },
+  { key: 'wav_s03_pip', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_03_m2_arch_pip.wav`, voiceFx: true },
+  { key: 'wav_s03b_deep', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_03b_m2_arch_deep.wav`, voiceFx: true },
   { key: 'wav_s04_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_04_lead.wav` },
+  { key: 'wav_s04_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_04_review.wav` },
   { key: 'wav_s05_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_05_lead.wav` },
+  { key: 'wav_s05_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_05_review.wav` },
   { key: 'wav_s06_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_06_lead.wav` },
+  { key: 'wav_s06_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_06_review.wav` },
   { key: 'wav_s07_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_07_lead.wav` },
+  { key: 'wav_s07_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_07_review.wav` },
   { key: 'wav_s08_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_08_lead.wav` },
+  { key: 'wav_s08_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_08_review.wav` },
   { key: 'wav_s09_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_09_lead.wav` },
+  { key: 'wav_s09_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_09_review.wav` },
   { key: 'wav_s10_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_10_lead.wav` },
+  { key: 'wav_s10_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_10_review.wav` },
   { key: 'wav_s11_lead', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_11_lead.wav` },
-  { key: 'wav_s12_step1', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_12_m5_step1_native.wav` },
-  { key: 'wav_s13_step2', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_13_m5_step2_voice_and_drive.wav` },
-  { key: 'wav_s14_matrix', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_14_m5_matrix.wav` },
-  { key: 'wav_s15_pitfalls', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_15_m6_4pitfalls.wav` },
-  { key: 'wav_s16_outro', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_16_m6_anchor_outro.wav` },
+  { key: 'wav_s11_review', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_11_review.wav` },
+  { key: 'wav_s12_step1', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_12_m5_step1_native.wav`, voiceFx: true },
+  { key: 'wav_s13_step2', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_13_m5_step2_voice_and_drive.wav`, voiceFx: true },
+  { key: 'wav_s14_matrix', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_14_m5_matrix.wav`, voiceFx: true },
+  { key: 'wav_s15_pitfalls', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_15_m6_4pitfalls.wav`, voiceFx: true },
+  { key: 'wav_s16_outro', folder: '04_盲测与旁白音轨', path: `${EP_DIR}/audio/shot_16_m6_anchor_outro.wav`, voiceFx: true },
 
   // 05_封面与定格资产
   { key: 'cover_1080p', folder: '05_封面与定格资产', path: `${EP_DIR}/output/ep_tech05_audio_avatar_cover_1080p.png` }
 ]
 
-// 实测 volumedetect 精准电平平衡表（预留充足 Peak 余量，确保导出 -14.5 LUFS 且 TP <= -1.3 dBTP 零削波）
+const ASSET_DEFS = [...BASE_ASSET_DEFS]
+
+const BADGE_OVERLAY_SPECS = [
+  { key: 'ovr_seal', kind: 'seal' },
+  { key: 'ovr_corner_s01a', kind: 'corner', text: '纯本地免费开源 · 即将播放 4 段零剪辑原声实拍' },
+  { key: 'ovr_corner_hk1', kind: 'corner', text: '本地 MiniMax H3 原生音画 · 贴麦气声耳语（纯原声）' },
+  { key: 'ovr_corner_hk2', kind: 'corner', text: '本地 MiniMax H3 原生音画 · 东北方言（纯原声）' },
+  { key: 'ovr_corner_hk3', kind: 'corner', text: '本地 MiniMax H3 原生音画 · 暴怒质问（纯原声）' },
+  { key: 'ovr_corner_hk4', kind: 'corner', text: '本地 MiniMax H3 原生音画 · 双人抢话闭口锁（纯原声）' },
+  { key: 'ovr_corner_s01b1', kind: 'corner', text: '纯本地免费开源 · 含泪哽咽与广东粤语全实测' },
+  { key: 'ovr_corner_s01b2', kind: 'corner', text: '不租云端显卡 · 不敲代码 10 分钟完整复现' },
+  { key: 'ovr_badge_s03', kind: 'badge', shotId: 'shot_03_m2_arch_pip' },
+  { key: 'ovr_badge_r1', kind: 'badge', shotId: 'shot_04_lead' },
+  { key: 'ovr_badge_r2', kind: 'badge', shotId: 'shot_05_lead' },
+  { key: 'ovr_badge_r3', kind: 'badge', shotId: 'shot_06_lead' },
+  { key: 'ovr_badge_r4', kind: 'badge', shotId: 'shot_07_lead' },
+  { key: 'ovr_badge_r5', kind: 'badge', shotId: 'shot_08_lead' },
+  { key: 'ovr_badge_r6', kind: 'badge', shotId: 'shot_09_lead' },
+  { key: 'ovr_badge_r7', kind: 'badge', shotId: 'shot_10_lead' },
+  { key: 'ovr_badge_r8', kind: 'badge', shotId: 'shot_11_lead' },
+  { key: 'ovr_badge_s12', kind: 'badge', shotId: 'shot_12_m5_step1_native' },
+  { key: 'ovr_badge_s13', kind: 'badge', shotId: 'shot_13_m5_step2_voice_and_drive' },
+  { key: 'ovr_badge_s14', kind: 'badge', shotId: 'shot_14_m5_matrix' },
+  { key: 'ovr_badge_s15', kind: 'badge', shotId: 'shot_15_m6_4pitfalls' }
+]
+
+const CHIME_DEFS = [
+  { key: 'chime_amber', freq: 587.33, dur: 0.28 },
+  { key: 'chime_cyan', freq: 739.99, dur: 0.28 }
+]
+
+function prepareGeneratedAssetsAndProbeDurations() {
+  mkdirSync(GEN_ASSETS_DIR, { recursive: true })
+  const scriptJson = JSON.parse(readFileSync(SCRIPT_JSON_PATH, 'utf8'))
+  const shotsMap = {}
+  for (const s of scriptJson.shots || []) shotsMap[s.id] = s
+
+  const specsWithText = BADGE_OVERLAY_SPECS.map((sp) => ({
+    ...sp,
+    outPath: join(GEN_ASSETS_DIR, `${sp.key}.png`).replace(/\\/g, '/'),
+    badgeText: sp.kind === 'badge' ? (shotsMap[sp.shotId]?.step_badge || '') : sp.text || ''
+  }))
+
+  const chimeSpecs = CHIME_DEFS.map((c) => ({
+    ...c,
+    outPath: join(GEN_ASSETS_DIR, `${c.key}.wav`).replace(/\\/g, '/')
+  }))
+
+  const pyHelper = join(GEN_ASSETS_DIR, 'gen_overlays_and_probe.py')
+  const manifestInput = {
+    overlays: specsWithText,
+    chimes: chimeSpecs,
+    videos: BASE_ASSET_DEFS.filter((a) => a.path.endsWith('.mp4')).map((a) => ({ key: a.key, path: a.path })),
+    ffmpeg: FFMPEG_BIN
+  }
+  const manifestPath = join(GEN_ASSETS_DIR, 'gen_manifest.json')
+  writeFileSync(manifestPath, JSON.stringify(manifestInput, null, 2), 'utf8')
+
+  writeFileSync(
+    pyHelper,
+    `import json, math, re, subprocess, wave
+from pathlib import Path
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+m = json.loads(Path(r'''${manifestPath}''').read_text(encoding='utf-8'))
+font_bold = ImageFont.truetype('C:/Windows/Fonts/msyhbd.ttc', 22)
+font_corner = ImageFont.truetype('C:/Windows/Fonts/msyhbd.ttc', 22)
+font_seal = ImageFont.truetype('C:/Windows/Fonts/msyhbd.ttc', 30)
+acc = (88, 214, 248)
+
+for ov in m['overlays']:
+    im = Image.new('RGBA', (1920, 1080), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(im, 'RGBA')
+    kind = ov['kind']
+    if kind == 'seal':
+        chars = list('极客前沿')
+        sx1, sy1, sx2, sy2 = 1806, 958, 1892, 1044
+        seal_red = (212, 32, 32, 224)
+        draw.rounded_rectangle((sx1, sy1, sx2, sy2), radius=8, fill=(255, 255, 255, 34), outline=seal_red, width=3)
+        draw.rounded_rectangle((sx1 + 5, sy1 + 5, sx2 - 5, sy2 - 5), radius=5, fill=None, outline=(212, 32, 32, 165), width=1)
+        cells = [
+            (sx1 + 6, sy1 + 6, sx1 + 43, sy1 + 43, chars[0]),
+            (sx1 + 43, sy1 + 6, sx2 - 6, sy1 + 43, chars[1]),
+            (sx1 + 6, sy1 + 43, sx1 + 43, sy2 - 6, chars[2]),
+            (sx1 + 43, sy1 + 43, sx2 - 6, sy2 - 6, chars[3]),
+        ]
+        for cx1, cy1, cx2, cy2, ch in cells:
+            bb = draw.textbbox((0, 0), ch, font=font_seal)
+            cw, chh = bb[2] - bb[0], bb[3] - bb[1]
+            gx = cx1 + ((cx2 - cx1) - cw) // 2 - bb[0]
+            gy = cy1 + ((cy2 - cy1) - chh) // 2 - bb[1]
+            draw.text((gx, gy), ch, fill=seal_red, font=font_seal)
+    elif kind == 'badge' and ov['badgeText']:
+        txt = ov['badgeText']
+        bb = draw.textbbox((0, 0), txt, font=font_bold)
+        sbw, sbh = bb[2] - bb[0], bb[3] - bb[1]
+        px1, py1 = 36, 28
+        px2, py2 = px1 + sbw + 46, py1 + 44
+        draw.rounded_rectangle((px1, py1, px2, py2), radius=10, fill=(14, 18, 28, 212), outline=(*acc, 195), width=2)
+        draw.rectangle((px1 + 12, py1 + 12, px1 + 18, py2 - 12), fill=(*acc, 255))
+        draw.text((px1 + 28, py1 + (44 - sbh) // 2 - 2), txt, fill=(248, 250, 255, 255), font=font_bold)
+    elif kind == 'corner' and ov['badgeText']:
+        txt = ov['badgeText']
+        bb = draw.textbbox((0, 0), txt, font=font_corner)
+        sbw, sbh = bb[2] - bb[0], bb[3] - bb[1]
+        px1, py1 = 36, 28
+        px2, py2 = px1 + sbw + 42, py1 + 44
+        draw.rounded_rectangle((px1, py1, px2, py2), radius=10, fill=(12, 16, 26, 216), outline=(255, 207, 92, 200), width=2)
+        draw.rectangle((px1 + 12, py1 + 12, px1 + 17, py2 - 12), fill=(255, 207, 92, 255))
+        draw.text((px1 + 26, py1 + (44 - sbh) // 2 - 2), txt, fill=(255, 248, 232, 255), font=font_corner)
+    im.save(ov['outPath'])
+
+sr = 48000
+for ch in m['chimes']:
+    n = int(round(ch['dur'] * sr))
+    t = np.arange(n, dtype=np.float32) / sr
+    env = np.exp(-t * 11.0) * np.minimum(1.0, t / 0.008)
+    s = (0.55 * np.sin(2 * math.pi * ch['freq'] * t) + 0.25 * np.sin(2 * math.pi * ch['freq'] * 2.0 * t)) * env * 0.14
+    st = np.clip(np.stack([s, s], axis=1), -0.98, 0.98)
+    pcm = (st * 32767.0).astype(np.int16)
+    with wave.open(ch['outPath'], 'wb') as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+durs = {}
+for v in m['videos']:
+    res = subprocess.run([m['ffmpeg'], '-i', v['path']], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    mt = re.search(r'Duration:\\s*(\\d+):(\\d+):(\\d+\\.\\d+)', res.stderr)
+    if mt:
+        durs[v['key']] = int(mt.group(1))*3600 + int(mt.group(2))*60 + float(mt.group(3))
+Path(r'''${join(GEN_ASSETS_DIR, 'video_durations.json').replace(/\\/g, '/')}''').write_text(json.dumps(durs, indent=2), encoding='utf-8')
+`,
+    'utf8'
+  )
+
+  execFileSync('python', [pyHelper], { stdio: 'inherit' })
+  ASSET_DEFS.length = 0
+  ASSET_DEFS.push(...BASE_ASSET_DEFS)
+  for (const sp of specsWithText) {
+    ASSET_DEFS.push({ key: sp.key, folder: '05_封面与定格资产', path: sp.outPath })
+  }
+  for (const ch of chimeSpecs) {
+    ASSET_DEFS.push({ key: ch.key, folder: '04_盲测与旁白音轨', path: ch.outPath })
+  }
+  return JSON.parse(readFileSync(join(GEN_ASSETS_DIR, 'video_durations.json'), 'utf8'))
+}
+
+// 精准电平平衡表（-18.5/-18.0 RMS 对齐 + broadcast_voice 压缩 + -14.0 LUFS / alimiter=0.82 硬门禁）
 const AUDIO_GAIN_DB = {
-  wav_s01a_lead: -2.4,
-  wav_s01b_punch: -2.4,
-  wav_s02_open: -2.3,
-  wav_s03_pip: -2.6,
-  wav_s04_lead: -2.4,
-  wav_s05_lead: -2.4,
-  wav_s06_lead: -2.4,
-  wav_s07_lead: -2.4,
-  wav_s08_lead: -2.4,
-  wav_s09_lead: -2.4,
-  wav_s10_lead: -2.4,
-  wav_s11_lead: -2.4,
-  wav_s12_step1: -2.4,
-  wav_s13_step2: -2.4,
-  wav_s14_matrix: -2.4,
-  wav_s15_pitfalls: -2.4,
-  wav_s16_outro: -2.4,
+  wav_s01a_lead: -1.5,
+  wav_s01b_punch: -1.5,
+  wav_s02_open: -1.5,
+  wav_s03_pip: -1.5,
+  wav_s03b_deep: -1.5,
+  wav_s04_lead: -1.5,
+  wav_s04_review: -1.5,
+  wav_s05_lead: -1.5,
+  wav_s05_review: -1.5,
+  wav_s06_lead: -1.5,
+  wav_s06_review: -1.5,
+  wav_s07_lead: -1.5,
+  wav_s07_review: -1.5,
+  wav_s08_lead: -1.5,
+  wav_s08_review: -1.5,
+  wav_s09_lead: -1.5,
+  wav_s09_review: -1.5,
+  wav_s10_lead: -1.5,
+  wav_s10_review: -1.5,
+  wav_s11_lead: -1.5,
+  wav_s11_review: -1.5,
+  wav_s12_step1: -1.5,
+  wav_s13_step2: -1.5,
+  wav_s14_matrix: -1.5,
+  wav_s15_pitfalls: -1.5,
+  wav_s16_outro: -1.5,
 
-  h3wav_r1_dongbei: -6.2,
-  h3wav_r2_sichuan: -4.2,
-  h3wav_r3_cantonese: -3.0,
-  h3wav_r4_henan: -6.2,
-  h3wav_r5_whisper: -2.4,
-  h3wav_r6_furious: -6.2,
-  h3wav_r7_choked: -4.6,
-  h3wav_r8_duet: -6.2,
+  h3wav_r1_dongbei: -5.0,
+  h3wav_r2_sichuan: -3.2,
+  h3wav_r3_cantonese: -2.0,
+  h3wav_r4_henan: -5.0,
+  h3wav_r5_whisper: -1.5,
+  h3wav_r6_furious: -5.0,
+  h3wav_r7_choked: -3.5,
+  h3wav_r8_duet: -5.0,
 
-  vox_r1_dongbei: -1.6,
-  vox_r2_sichuan: -1.0,
-  vox_r3_cantonese: -1.0,
-  vox_r4_henan: -2.0,
-  vox_r5_whisper: -1.0,
-  vox_r6_furious: -2.5,
-  vox_r7_choked: -2.3,
-  vox_r8_duet: -2.6
+  vox_r1_dongbei: -1.0,
+  vox_r2_sichuan: -0.5,
+  vox_r3_cantonese: -0.5,
+  vox_r4_henan: -1.5,
+  vox_r5_whisper: -0.5,
+  vox_r6_furious: -1.8,
+  vox_r7_choked: -1.6,
+  vox_r8_duet: -1.8,
+
+  chime_amber: -1.0,
+  chime_cyan: -1.0
 }
 
 // =============================================================================
-// 2. 6 幕精品时间轴编排蓝图（总长 ~235s ≈ 3分55秒，全 8 组盲测 16 段原声完整直出）
+// 2. 1:1 复刻 EP-Tech05 全量 12m27s (~747.5s) 6 幕旗舰时间轴编排蓝图
 // =============================================================================
-function buildTimelineBlueprint() {
+function splitSubLinesOriginal(text, maxChars = 16) {
+  const tokens = String(text || '').match(/[^，。；、：！？\n]+[！？]?/g) || []
+  const lines = []
+  for (let tk of tokens) {
+    tk = tk.replace(/[「」“”]/g, '').trim()
+    if (!tk) continue
+    while (tk.length > maxChars + 2) {
+      lines.push(tk.slice(0, maxChars).trim())
+      tk = tk.slice(maxChars).trim()
+    }
+    if (tk) {
+      if (lines.length > 0 && lines[lines.length - 1].length <= 5 && lines[lines.length - 1].length + tk.length <= maxChars + 1) {
+        lines[lines.length - 1] = `${lines[lines.length - 1]} ${tk}`
+      } else {
+        lines.push(tk)
+      }
+    }
+  }
+  return lines.filter((l) => l.trim().length > 0)
+}
+
+function probeWavDurationSec(filePath) {
+  const buf = readFileSync(filePath)
+  if (buf.length < 44) return 0
+  let offset = 12
+  let sampleRate = 48000
+  let byteRate = 192000
+  while (offset + 8 <= buf.length) {
+    const id = buf.toString('ascii', offset, offset + 4)
+    const size = buf.readUInt32LE(offset + 4)
+    if (id === 'fmt ') {
+      sampleRate = buf.readUInt32LE(offset + 12)
+      byteRate = buf.readUInt32LE(offset + 16)
+    } else if (id === 'data') {
+      return byteRate > 0 ? size / byteRate : 0
+    }
+    offset += 8 + size + (size % 2)
+  }
+  return (buf.length - 44) / (sampleRate * 4)
+}
+
+function buildTimelineBlueprint(videoDurs = {}) {
+  const ttsManifest = JSON.parse(readFileSync(TTS_MANIFEST_PATH, 'utf8')).shots
+  const scriptShots = {}
+  for (const s of JSON.parse(readFileSync(SCRIPT_JSON_PATH, 'utf8')).shots || []) {
+    scriptShots[s.id] = s
+  }
+  const roundsPlan = JSON.parse(readFileSync(ROUNDS_PLAN_PATH, 'utf8'))
+
   const cues = [] // { at, text }
-  const titles = [] // { text, start, duration, x, y, size, color, outlineColor, track }
-  const markers = [] // { time, name, color }
+  const markers = [] // { time, name, color, wave }
   const v1Clips = [] // 主画 V1
-  const v2Clips = [] // 画中画 / 实拍大窗 V2
+  const v2Clips = [] // 像素槽画中画 V2 (set_pixel_slot + 可选 freeze_frame 定格)
+  const v3Clips = [] // 透明 PNG 步骤徽章 & 钩子角标 V3
+  const v4Clips = [] // 常驻右下朱文红印章 V4
   const a1Clips = [] // 主播解说 & H3 原声 A1
-  const a2Clips = [] // VoxCPM2 48kHz 原声 A2
-  const cutTimes = [] // 关键转场/切点时间（供 verify_export_qa 切点拼图）
+  const a2Clips = [] // Chime 提示音 & VoxCPM2 48kHz 原声 A2
+  const cutTimes = []
 
   let t = 0.0
+  const framesToSec = (nf) => Math.round(nf) / FPS
+  const assetSrcDur = (key, fallbackSec) => {
+    const d = Number(videoDurs[key])
+    return Number.isFinite(d) && d > 0.2 ? d : fallbackSec
+  }
 
-  // 辅助：将一段解说拆为 <= 16 字、每条 2.0-2.7s 的胶囊字幕 overrides（完全贴合引擎 3.0s 窗口）
-  function pushCaptionLines(startSec, totalDur, lines) {
-    const clean = lines.filter((s) => s && s.trim().length > 0)
-    if (clean.length === 0) return
-    const totalChars = clean.reduce((acc, s) => acc + s.length, 0)
-    let cur = startSec
-    for (let i = 0; i < clean.length; i++) {
-      const segDur = Math.max(1.2, (totalDur * clean[i].length) / Math.max(1, totalChars))
-      cues.push({ at: round3(cur), text: clean[i] })
+  // 与原版 compose_yt10m_full.compute_subtitle_timings 按字数占比分布时间区间，并在段落结尾放 ' ' 清除前句残留
+  function pushCaptionWindow(winStart, winDur, text, addClearSentinel = true) {
+    const lines = splitSubLinesOriginal(text, 16)
+    if (lines.length === 0) return
+    const weights = lines.map((ln) => Math.max(1, ln.replace(/\s+/g, '').length))
+    const totalW = weights.reduce((a, b) => a + b, 0)
+    let cur = winStart
+    for (let i = 0; i < lines.length; i++) {
+      const segDur = (winDur * weights[i]) / totalW
+      cues.push({ at: round3(cur), text: lines[i] })
       cur += segDur
     }
-  }
-
-  // ---------------------------------------------------------------------------
-  // M1: 高能原声钩子（4 连 H3 原生实拍原声纯播）+ 林知夏 V2 纯净棚拍破题
-  // ---------------------------------------------------------------------------
-  markers.push({ time: round3(t), name: 'M1 开场钩子 · 4 连纯本地原声实拍', color: 'red', wave: 1 })
-
-  // 1a 引子 (6.25s)
-  const d1a = snapFrame(6.25)
-  v1Clips.push({
-    tag: 'm1_lead_a', assetKey: 'h3_r2_sichuan', start: t, duration: snapFrame(4.5),
-    source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', fxKind: 'clarity', wave: 1
-  })
-  v1Clips.push({
-    tag: 'm1_lead_b', assetKey: 'h3_r3_cantonese', start: snapFrame(t + 4.5), duration: snapFrame(d1a - 4.5),
-    source_start: 0.4, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'whipPanLeft', duration: 0.25 }, wave: 1
-  })
-  a1Clips.push({ assetKey: 'wav_s01a_lead', start: t, duration: snapFrame(6.00), wave: 1 })
-  titles.push({
-    text: '纯本地免费开源 · 即将直听 4 段零剪辑原声实拍',
-    start: t + 0.15, duration: d1a - 0.3, x: 0.50, y: 0.105, size: 32,
-    color: '#FFE082', outlineColor: '#0A0E17', track: 'V3', wave: 1
-  })
-  pushCaptionLines(t, 5.95, [
-    '别急着给云端语音付月费',
-    '先听四段纯本地免费跑出来的原声实拍！'
-  ])
-  t = snapFrame(t + d1a)
-
-  // 4 连高能原声直出：贴麦耳语 + 东北话 + 暴怒 + 双人互怼（每段原声 100% 完整播完！）
-  const hookSpecs = [
-    {
-      tag: 'm1_hk_whisper', vKey: 'h3_r5_whisper', aKey: 'h3wav_r5_whisper',
-      dur: snapFrame(4.458), tr: { kind: 'flashWhite', duration: 0.20 },
-      badge: 'MiniMax H3 原生 · 贴麦气声耳语（纯原声）'
-    },
-    {
-      tag: 'm1_hk_dongbei', vKey: 'h3_r1_dongbei', aKey: 'h3wav_r1_dongbei',
-      dur: snapFrame(4.458), tr: { kind: 'whipPanLeft', duration: 0.25 },
-      badge: 'MiniMax H3 原生 · 东北方言（纯原声）'
-    },
-    {
-      tag: 'm1_hk_furious', vKey: 'h3_r6_furious', aKey: 'h3wav_r6_furious',
-      dur: snapFrame(5.167), tr: { kind: 'impactShake', duration: 0.25 },
-      badge: 'MiniMax H3 原生 · 高声压暴怒质问（纯原声）'
-    },
-    {
-      tag: 'm1_hk_duet', vKey: 'h3_r8_duet', aKey: 'h3wav_r8_duet',
-      dur: snapFrame(6.583), tr: { kind: 'slideLeft', duration: 0.25 },
-      badge: 'MiniMax H3 原生 · 双人抢话闭口锁（纯原声）'
+    if (addClearSentinel) {
+      cues.push({ at: round3(winStart + winDur + 0.04), text: ' ' })
     }
-  ]
-  for (const hk of hookSpecs) {
-    cutTimes.push(round3(t))
-    v1Clips.push({
-      tag: hk.tag, assetKey: hk.vKey, start: t, duration: hk.dur,
-      source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', transition: hk.tr, wave: 1
-    })
-    a1Clips.push({ assetKey: hk.aKey, start: t, duration: hk.dur, wave: 1 })
-    titles.push({
-      text: hk.badge, start: t + 0.12, duration: hk.dur - 0.24,
-      x: 0.50, y: 0.105, size: 30, color: '#FFCF5C', outlineColor: '#0A0E17', track: 'V3', wave: 1
-    })
-    t = snapFrame(t + hk.dur)
   }
 
-  // 1b 点题 (7.00s)
-  const d1b = snapFrame(7.00)
-  v1Clips.push({
-    tag: 'm1_punch_a', assetKey: 'h3_r7_choked', start: t, duration: snapFrame(3.5),
-    source_start: 0, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'dissolve', duration: 0.25 }, wave: 1
-  })
-  v1Clips.push({
-    tag: 'm1_punch_b', assetKey: 'h3_r4_henan', start: snapFrame(t + 3.5), duration: snapFrame(3.5),
-    source_start: 0.2, coverScale: 1.02, gradeLook: 'Portra 400', transition: { kind: 'whipPanRight', duration: 0.25 }, wave: 1
-  })
-  a1Clips.push({ assetKey: 'wav_s01b_punch', start: t, duration: snapFrame(6.85), wave: 1 })
-  titles.push({
-    text: '不租云端显卡 · 零代码纯本地免费复现',
-    start: t + 0.15, duration: d1b - 0.3, x: 0.50, y: 0.105, size: 32,
-    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3', wave: 1
-  })
-  pushCaptionLines(t, 6.80, [
-    '不用租云端显卡 也不用敲代码',
-    '今天手把手教你全部纯本地免费复现！'
-  ])
-  t = snapFrame(t + d1b)
-
-  // 02 林知夏 V2 纯净棚拍开场 (11.00s，严禁在颈部/人脸叠标签！)
-  const anchorOpenStart = t
-  const d02 = snapFrame(11.00)
-  cutTimes.push(round3(t))
-  v1Clips.push({
-    tag: 'm1_anchor_open', assetKey: 'anchor_s02_open', start: t, duration: d02,
-    source_start: 0, gradeLook: 'Portra 400', fxKind: 'vignette',
-    transition: { kind: 'dissolve', duration: 0.40 },
-    bezierZoom: { from: 1.00, to: 1.045 }, wave: 1
-  })
-  a1Clips.push({ assetKey: 'wav_s02_open', start: t, duration: snapFrame(10.61), wave: 1 })
-  pushCaptionLines(t, 10.55, [
-    '大家好 欢迎回到极客前沿',
-    '刚才听到的耳语、方言和双人互怼',
-    '全都是本地免费开源模型直接跑出来的',
-    '一分钱月费都不用花！'
-  ])
-  t = snapFrame(t + d02)
+  function pushLoopedV2Clip(tagPrefix, assetKey, startSec, totalDurSec, pixelSlot, wave) {
+    const srcDur = assetSrcDur(assetKey, 12.0)
+    const maxChunk = snapFrame(Math.max(1.0, srcDur - 2 / FPS))
+    let cur = startSec
+    let rem = totalDurSec
+    let idx = 0
+    while (rem > 1 / FPS - 1e-4) {
+      const chunkDur = snapFrame(Math.min(maxChunk, rem))
+      if (chunkDur <= 0) break
+      v2Clips.push({
+        tag: `${tagPrefix}_${idx++}`,
+        assetKey,
+        start: round3(cur),
+        duration: chunkDur,
+        source_start: 0,
+        pixelSlot,
+        wave
+      })
+      cur = snapFrame(cur + chunkDur)
+      rem = snapFrame(startSec + totalDurSec - cur)
+    }
+  }
 
   // ---------------------------------------------------------------------------
-  // M2: 双引擎架构大屏 + 右下角 FlexCrop 圆角主播画中画 (12.25s)
+  // M1: shot_01 高能原声钩子（引子 + 4 连 H3 原生原声纯播 + 点题 + 主播开场）
+  // ---------------------------------------------------------------------------
+  markers.push({ time: round3(t), name: '00:00 高能原声钩子 · 4 连纯本地原声实拍', color: 'red', wave: 1 })
+
+  // 1a 引子
+  const d1aTts = Number(ttsManifest.shot_01a_m1_hook_lead.duration_sec)
+  const nf1a = Math.ceil((d1aTts + 0.25) * FPS)
+  const dur1a = framesToSec(nf1a)
+  v1Clips.push({ tag: 's01a', assetKey: 'h3_r2_sichuan', start: t, duration: dur1a, source_start: 0, wave: 1 })
+  v3Clips.push({ tag: 's01a_corner', assetKey: 'ovr_corner_s01a', start: t, duration: dur1a, wave: 1 })
+  a1Clips.push({ assetKey: 'wav_s01a_lead', start: t, duration: snapFrame(d1aTts), voiceFx: true, wave: 1 })
+  pushCaptionWindow(t, d1aTts, scriptShots.shot_01a_m1_hook_lead.text, true)
+  t = snapFrame(t + dur1a)
+
+  // 4 连满屏 H3 原生原声纯播（贴麦耳语 + 东北方言 + 暴怒 + 双人互怼）
+  const hookList = [
+    { id: 'hk1', vKey: 'h3_r5_whisper', aKey: 'h3wav_r5_whisper', wavPath: `${BENCH_NAKA}/audio/cmp_r1_whisper_h3.wav`, badgeKey: 'ovr_corner_hk1', tr: { kind: 'flashWhite', duration: 0.18 } },
+    { id: 'hk2', vKey: 'h3_r1_dongbei', aKey: 'h3wav_r1_dongbei', wavPath: `${BENCH_NAKA}/audio/cmp_r2_northeast_h3.wav`, badgeKey: 'ovr_corner_hk2', tr: { kind: 'whipPanLeft', duration: 0.22 } },
+    { id: 'hk3', vKey: 'h3_r6_furious', aKey: 'h3wav_r6_furious', wavPath: `${EP_DIR}/audio/stress/e1_furious_h3.wav`, badgeKey: 'ovr_corner_hk3', tr: { kind: 'impactShake', duration: 0.22 } },
+    { id: 'hk4', vKey: 'h3_r8_duet', aKey: 'h3wav_r8_duet', wavPath: `${EP_DIR}/audio/stress/e3_duet_h3.wav`, badgeKey: 'ovr_corner_hk4', tr: { kind: 'slideLeft', duration: 0.22 } }
+  ]
+  for (const hk of hookList) {
+    cutTimes.push(round3(t))
+    const hd = probeWavDurationSec(hk.wavPath)
+    const hnf = Math.ceil(hd * FPS)
+    const hDur = framesToSec(hnf)
+    v1Clips.push({ tag: hk.id, assetKey: hk.vKey, start: t, duration: hDur, source_start: 0, transition: hk.tr, wave: 1 })
+    v3Clips.push({ tag: `${hk.id}_badge`, assetKey: hk.badgeKey, start: t, duration: hDur, wave: 1 })
+    a1Clips.push({ assetKey: hk.aKey, start: t, duration: hDur, wave: 1 })
+    t = snapFrame(t + hDur)
+  }
+
+  // 1b 点题
+  const d1bTts = Number(ttsManifest.shot_01b_m1_hook_punch.duration_sec)
+  const nf1b = Math.ceil((d1bTts + 0.30) * FPS)
+  const fA = Math.floor(nf1b / 2)
+  const fB = nf1b - fA
+  const dur1bA = framesToSec(fA)
+  const dur1bB = framesToSec(fB)
+  const dur1b = framesToSec(nf1b)
+  v1Clips.push({ tag: 's01b_1', assetKey: 'h3_r7_choked', start: t, duration: dur1bA, source_start: 0, transition: { kind: 'dissolve', duration: 0.20 }, wave: 1 })
+  v1Clips.push({ tag: 's01b_2', assetKey: 'h3_r3_cantonese', start: snapFrame(t + dur1bA), duration: dur1bB, source_start: 0, transition: { kind: 'whipPanRight', duration: 0.20 }, wave: 1 })
+  v3Clips.push({ tag: 's01b_c1', assetKey: 'ovr_corner_s01b1', start: t, duration: dur1bA, wave: 1 })
+  v3Clips.push({ tag: 's01b_c2', assetKey: 'ovr_corner_s01b2', start: snapFrame(t + dur1bA), duration: dur1bB, wave: 1 })
+  a1Clips.push({ assetKey: 'wav_s01b_punch', start: t, duration: snapFrame(d1bTts), voiceFx: true, wave: 1 })
+  pushCaptionWindow(t, d1bTts, scriptShots.shot_01b_m1_hook_punch.text, true)
+  t = snapFrame(t + dur1b)
+
+  // shot_02 林知夏 V2 纯净棚拍开场（10.96s / 11.54s 源片）
+  const anchorOpenStart = t
+  markers.push({ time: round3(t), name: '频道开场 · 零月费本地音频数字人承诺', color: 'white', wave: 1 })
+  cutTimes.push(round3(t))
+  const d02Tts = Number(ttsManifest.shot_02_m1_anchor_open.duration_sec)
+  const nf02 = Math.ceil((d02Tts + 0.35) * FPS)
+  const dur02 = framesToSec(nf02)
+  v1Clips.push({ tag: 's02', assetKey: 'anchor_s02_open', start: t, duration: dur02, source_start: 0, transition: { kind: 'dissolve', duration: 0.35 }, wave: 1 })
+  a1Clips.push({ assetKey: 'wav_s02_open', start: t, duration: snapFrame(d02Tts), voiceFx: true, wave: 1 })
+  pushCaptionWindow(t, d02Tts, scriptShots.shot_02_m1_anchor_open.text, true)
+  t = snapFrame(t + dur02)
+
+  // ---------------------------------------------------------------------------
+  // M2: shot_03 + shot_03b 双引擎架构大屏 (67.96s) + 右下精准像素圆窗 (1520,608,320x320)
   // ---------------------------------------------------------------------------
   const m2Start = t
-  markers.push({ time: round3(t), name: 'M2 双引擎架构 · FlexCrop 圆角画中画', color: 'blue', wave: 1 })
+  markers.push({ time: round3(t), name: 'M2 痛点拆解 · 云端租卡 vs 本地双引擎架构', color: 'blue', wave: 1 })
   cutTimes.push(round3(t))
-  const d03 = snapFrame(12.25)
-  v1Clips.push({
-    tag: 'm2_arch_bg', assetKey: 'vis_m2_arch', start: t, duration: d03,
-    source_start: 0, transition: { kind: 'zoomBlur', duration: 0.40 }, wave: 1
-  })
-  v2Clips.push({
-    tag: 'm2_anchor_pip', assetKey: 'anchor_s03_pip', start: t, duration: d03,
-    source_start: 0,
-    flexCrop: { left: 0.14, right: 0.14, top: 0.02, bottom: 0.02, corner_radius: 0.22 },
-    transform: { scale: 0.30, x: 0.34, y: 0.26 },
-    dropShadow: { on: true, color: '#000000', opacity: 0.55, blur: 24, offset_x: 0, offset_y: 8 },
-    gradeLook: 'Portra 400', wave: 1
-  })
-  a1Clips.push({ assetKey: 'wav_s03_pip', start: t, duration: snapFrame(11.73), wave: 1 })
-  titles.push({
-    text: 'DirectCut PiP · 纯本地零月费双引擎',
-    start: t + 0.20, duration: d03 - 0.40, x: 0.78, y: 0.105, size: 28,
-    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3', wave: 1
-  })
-  pushCaptionLines(t, 11.70, [
-    '很多人以为做高情商音频数字人',
-    '只能按月买云端配音再租显卡对嘴',
-    '今天给你两条纯本地路线',
-    '原生直出与外挂定制声线一次打通！'
-  ])
-  t = snapFrame(t + d03)
+  const d03aTts = Number(ttsManifest.shot_03_m2_arch_pip.duration_sec)
+  const d03bTts = Number(ttsManifest.shot_03b_m2_arch_deep.duration_sec)
+  const nf03a = Math.ceil((d03aTts + 0.35) * FPS)
+  const nf03b = Math.ceil((d03bTts + 0.40) * FPS)
+  const dur03a = framesToSec(nf03a)
+  const dur03 = framesToSec(nf03a + nf03b)
+  v1Clips.push({ tag: 's03', assetKey: 'vis_m2_arch', start: t, duration: dur03, source_start: 0, transition: { kind: 'zoomBlur', duration: 0.35 }, wave: 1 })
+  pushLoopedV2Clip('s03_pip', 'anchor_s03_pip', t, dur03, { shape: 'circle', x: 1520, y: 608, width: 320, height: 320, focus_y: 0.18 }, 1)
+  v3Clips.push({ tag: 's03_badge', assetKey: 'ovr_badge_s03', start: t, duration: dur03, wave: 1 })
+  a1Clips.push({ assetKey: 'wav_s03_pip', start: t, duration: snapFrame(d03aTts), voiceFx: true, wave: 1 })
+  a1Clips.push({ assetKey: 'wav_s03b_deep', start: snapFrame(t + dur03a), duration: snapFrame(d03bTts), voiceFx: true, wave: 1 })
+  pushCaptionWindow(t, d03aTts, scriptShots.shot_03_m2_arch_pip.text, true)
+  pushCaptionWindow(snapFrame(t + dur03a), d03bTts, scriptShots.shot_03b_m2_arch_deep.text, true)
+  t = snapFrame(t + dur03)
 
   // ---------------------------------------------------------------------------
-  // M3 & M4: 8 大方言与极端情绪同台原声盲测（全部 16 段原声完整直出）
+  // M3 & M4: 8 大方言与极端情绪完整盲测 (每轮: lead + chime_amber + H3 + chime_cyan + Vox + review)
   // ---------------------------------------------------------------------------
-  const rounds = [
-    // M3 四大方言
-    {
-      act: 'M3', marker: 'M3 四大方言同台盲测（东北 / 四川 / 粤语 / 河南）', markerColor: 'green',
-      key: 'r1_dongbei', label: '方言盲测 1/4 · 东北方言',
-      visKey: 'vis_r1_dongbei', h3vKey: 'h3_r1_dongbei', h3aKey: 'h3wav_r1_dongbei', voxKey: 'vox_r1_dongbei',
-      leadKey: 'wav_s04_lead', leadDur: snapFrame(7.65), h3Dur: snapFrame(4.458), voxDur: snapFrame(3.29),
-      tr: { kind: 'slideLeft', duration: 0.35 },
-      pipCrop: { left: 0.08, right: 0.08, top: 0.02, bottom: 0.02, corner_radius: 0.14 },
-      pipTf: { scale: 0.42, x: 0.24, y: -0.02 },
-      leadLines: ['第一场方言盲测 先来东北大叔！', '先听本地 H3 原生直出', '再听 VoxCPM2 48kHz 纯干声']
-    },
-    {
-      act: 'M3',
-      key: 'r2_sichuan', label: '方言盲测 2/4 · 四川成都话',
-      visKey: 'vis_r2_sichuan', h3vKey: 'h3_r2_sichuan', h3aKey: 'h3wav_r2_sichuan', voxKey: 'vox_r2_sichuan',
-      leadKey: 'wav_s05_lead', leadDur: snapFrame(6.85), h3Dur: snapFrame(5.167), voxDur: snapFrame(3.88),
-      tr: { kind: 'whipPanLeft', duration: 0.30 },
-      pipCrop: { left: 0.08, right: 0.08, top: 0.02, bottom: 0.02, corner_radius: 0.14 },
-      pipTf: { scale: 0.42, x: 0.24, y: -0.02 },
-      leadLines: ['第二场把地图往西南挪', '测试成都女生四川话 两边原声连播']
-    },
-    {
-      act: 'M3',
-      key: 'r3_cantonese', label: '方言盲测 3/4 · 广东粤语',
-      visKey: 'vis_r3_cantonese', h3vKey: 'h3_r3_cantonese', h3aKey: 'h3wav_r3_cantonese', voxKey: 'vox_r3_cantonese',
-      leadKey: 'wav_s06_lead', leadDur: snapFrame(6.25), h3Dur: snapFrame(5.167), voxDur: snapFrame(3.42),
-      tr: { kind: 'whipPanRight', duration: 0.30 },
-      pipCrop: { left: 0.08, right: 0.08, top: 0.02, bottom: 0.02, corner_radius: 0.14 },
-      pipTf: { scale: 0.42, x: 0.24, y: -0.02 },
-      leadLines: ['第三场加码上高难度广东粤语', '看看两套本地模型会不会露怯！']
-    },
-    {
-      act: 'M3',
-      key: 'r4_henan', label: '方言盲测 4/4 · 河南方言',
-      visKey: 'vis_r4_henan', h3vKey: 'h3_r4_henan', h3aKey: 'h3wav_r4_henan', voxKey: 'vox_r4_henan',
-      leadKey: 'wav_s07_lead', leadDur: snapFrame(6.25), h3Dur: snapFrame(5.167), voxDur: snapFrame(3.12),
-      tr: { kind: 'dissolve', duration: 0.30 },
-      pipCrop: { left: 0.08, right: 0.08, top: 0.02, bottom: 0.02, corner_radius: 0.14 },
-      pipTf: { scale: 0.42, x: 0.24, y: -0.02 },
-      leadLines: ['第四场来到中原大地', '听听河南大叔在本地显卡上中不中！']
-    },
-
-    // M4 四大极端情绪与双人互怼
-    {
-      act: 'M4', marker: 'M4 四大极端情绪与双人互怼盲测', markerColor: 'purple',
-      key: 'r5_whisper', label: '情绪盲测 1/4 · 贴麦气声耳语',
-      visKey: 'vis_r5_whisper', h3vKey: 'h3_r5_whisper', h3aKey: 'h3wav_r5_whisper', voxKey: 'vox_r5_whisper',
-      leadKey: 'wav_s08_lead', leadDur: snapFrame(6.70), h3Dur: snapFrame(4.458), voxDur: snapFrame(3.75),
-      tr: { kind: 'rackFocus', duration: 0.35 },
-      pipCrop: { left: 0.02, right: 0.02, top: 0.02, bottom: 0.02, corner_radius: 0.08 },
-      pipTf: { scale: 0.44, x: 0.23, y: -0.02 },
-      leadLines: ['方言只是开胃菜 下面进入四大极限情绪', '第一场 贴麦气声耳语！']
-    },
-    {
-      act: 'M4',
-      key: 'r6_furious', label: '情绪盲测 2/4 · 暴怒质问',
-      visKey: 'vis_r6_furious', h3vKey: 'h3_r6_furious', h3aKey: 'h3wav_r6_furious', voxKey: 'vox_r6_furious',
-      leadKey: 'wav_s09_lead', leadDur: snapFrame(5.65), h3Dur: snapFrame(5.167), voxDur: snapFrame(3.42),
-      tr: { kind: 'impactShake', duration: 0.30 },
-      pipCrop: { left: 0.02, right: 0.02, top: 0.02, bottom: 0.02, corner_radius: 0.08 },
-      pipTf: { scale: 0.44, x: 0.23, y: -0.02 },
-      leadLines: ['刚才轻到贴耳 现在瞬间音量拉爆', '第二场 高声压暴怒质问！']
-    },
-    {
-      act: 'M4',
-      key: 'r7_choked', label: '情绪盲测 3/4 · 哽咽破防',
-      visKey: 'vis_r7_choked', h3vKey: 'h3_r7_choked', h3aKey: 'h3wav_r7_choked', voxKey: 'vox_r7_choked',
-      leadKey: 'wav_s10_lead', leadDur: snapFrame(5.95), h3Dur: snapFrame(5.167), voxDur: snapFrame(4.12),
-      tr: { kind: 'dissolve', duration: 0.35 },
-      pipCrop: { left: 0.02, right: 0.02, top: 0.02, bottom: 0.02, corner_radius: 0.08 },
-      pipTf: { scale: 0.44, x: 0.23, y: -0.02 },
-      leadLines: ['第三场难度继续升级', '测试通宵熬夜后的脆弱哽咽与含泪破防']
-    },
-    {
-      act: 'M4',
-      key: 'r8_duet', label: '情绪盲测 4/4 · 双人同框闭口锁互怼',
-      visKey: 'vis_r8_duet', h3vKey: 'h3_r8_duet', h3aKey: 'h3wav_r8_duet', voxKey: 'vox_r8_duet',
-      leadKey: 'wav_s11_lead', leadDur: snapFrame(8.05), h3Dur: snapFrame(6.583), voxDur: snapFrame(5.79),
-      tr: { kind: 'zoomBlur', duration: 0.35 },
-      pipCrop: { left: 0.01, right: 0.01, top: 0.01, bottom: 0.01, corner_radius: 0.06 },
-      pipTf: { scale: 0.46, x: 0.22, y: -0.02 },
-      leadLines: ['压轴第八场 终极地狱考题', '双人同框抢话互怼 盯紧没说话那位的嘴巴！']
-    }
+  const roundConfigs = [
+    { key: 'r1_dongbei', kind: 'dialect', act: 'M3', marker: '四大方言同台盲测：东北 / 四川 / 粤语 / 河南', markerColor: 'green', leadId: 'shot_04_lead', revId: 'shot_04_review', leadKey: 'wav_s04_lead', revKey: 'wav_s04_review', visKey: 'vis_r1_dongbei', h3vKey: 'h3_r1_dongbei', h3aKey: 'h3wav_r1_dongbei', voxKey: 'vox_r1_dongbei', badgeKey: 'ovr_badge_r1', tr: { kind: 'slideLeft', duration: 0.30 } },
+    { key: 'r2_sichuan', kind: 'dialect', act: 'M3', leadId: 'shot_05_lead', revId: 'shot_05_review', leadKey: 'wav_s05_lead', revKey: 'wav_s05_review', visKey: 'vis_r2_sichuan', h3vKey: 'h3_r2_sichuan', h3aKey: 'h3wav_r2_sichuan', voxKey: 'vox_r2_sichuan', badgeKey: 'ovr_badge_r2', tr: { kind: 'whipPanLeft', duration: 0.25 } },
+    { key: 'r3_cantonese', kind: 'dialect', act: 'M3', leadId: 'shot_06_lead', revId: 'shot_06_review', leadKey: 'wav_s06_lead', revKey: 'wav_s06_review', visKey: 'vis_r3_cantonese', h3vKey: 'h3_r3_cantonese', h3aKey: 'h3wav_r3_cantonese', voxKey: 'vox_r3_cantonese', badgeKey: 'ovr_badge_r3', tr: { kind: 'whipPanRight', duration: 0.25 } },
+    { key: 'r4_henan', kind: 'dialect', act: 'M3', leadId: 'shot_07_lead', revId: 'shot_07_review', leadKey: 'wav_s07_lead', revKey: 'wav_s07_review', visKey: 'vis_r4_henan', h3vKey: 'h3_r4_henan', h3aKey: 'h3wav_r4_henan', voxKey: 'vox_r4_henan', badgeKey: 'ovr_badge_r4', tr: { kind: 'dissolve', duration: 0.25 } },
+    { key: 'r5_whisper', kind: 'emotion', act: 'M4', marker: '四大极端情绪与双人互怼盲测：耳语 / 暴怒 / 哽咽 / 闭口锁', markerColor: 'purple', leadId: 'shot_08_lead', revId: 'shot_08_review', leadKey: 'wav_s08_lead', revKey: 'wav_s08_review', visKey: 'vis_r5_whisper', h3vKey: 'h3_r5_whisper', h3aKey: 'h3wav_r5_whisper', voxKey: 'vox_r5_whisper', badgeKey: 'ovr_badge_r5', tr: { kind: 'rackFocus', duration: 0.30 } },
+    { key: 'r6_furious', kind: 'emotion', act: 'M4', leadId: 'shot_09_lead', revId: 'shot_09_review', leadKey: 'wav_s09_lead', revKey: 'wav_s09_review', visKey: 'vis_r6_furious', h3vKey: 'h3_r6_furious', h3aKey: 'h3wav_r6_furious', voxKey: 'vox_r6_furious', badgeKey: 'ovr_badge_r6', tr: { kind: 'impactShake', duration: 0.25 } },
+    { key: 'r7_choked', kind: 'emotion', act: 'M4', leadId: 'shot_10_lead', revId: 'shot_10_review', leadKey: 'wav_s10_lead', revKey: 'wav_s10_review', visKey: 'vis_r7_choked', h3vKey: 'h3_r7_choked', h3aKey: 'h3wav_r7_choked', voxKey: 'vox_r7_choked', badgeKey: 'ovr_badge_r7', tr: { kind: 'dissolve', duration: 0.25 } },
+    { key: 'r8_duet', kind: 'duet', act: 'M4', leadId: 'shot_11_lead', revId: 'shot_11_review', leadKey: 'wav_s11_lead', revKey: 'wav_s11_review', visKey: 'vis_r8_duet', h3vKey: 'h3_r8_duet', h3aKey: 'h3wav_r8_duet', voxKey: 'vox_r8_duet', badgeKey: 'ovr_badge_r8', tr: { kind: 'zoomBlur', duration: 0.30 } }
   ]
 
-  const gapBeforeH3 = snapFrame(0.375)
-  const gapBeforeVox = snapFrame(0.417)
-  const gapTail = snapFrame(0.25)
-
-  for (const r of rounds) {
-    if (r.marker) {
-      markers.push({ time: round3(t), name: r.marker, color: r.markerColor, wave: 2 })
+  for (const rc of roundConfigs) {
+    const tm = roundsPlan[rc.key]
+    if (!tm) throw new Error(`rounds_timing_plan.json 缺少轮次 ${rc.key}`)
+    if (rc.marker) {
+      markers.push({ time: round3(t), name: rc.marker, color: rc.markerColor, wave: 2 })
       cutTimes.push(round3(t))
     }
     const rStart = t
-    const h3Start = snapFrame(rStart + r.leadDur + gapBeforeH3)
-    const voxStart = snapFrame(h3Start + r.h3Dur + gapBeforeVox)
-    const rTotal = snapFrame(voxStart + r.voxDur + gapTail - rStart)
+    const rDur = framesToSec(tm.total_f)
+    const rEnd = snapFrame(rStart + rDur)
+    const leadDur = Number(ttsManifest[rc.leadId].duration_sec)
+    const revDur = Number(ttsManifest[rc.revId].duration_sec)
+    const h3Start = snapFrame(rStart + framesToSec(tm.h3_start_f))
+    const h3Dur = framesToSec(tm.h3_f)
+    const voxStart = snapFrame(rStart + framesToSec(tm.vox_start_f))
+    const voxDur = framesToSec(tm.vox_f)
+    const revStart = snapFrame(rStart + framesToSec(tm.rev_start_f))
 
-    // V1: 动态地图/波形可视化大屏连续铺满整轮盲测
-    v1Clips.push({
-      tag: `vis_${r.key}`, assetKey: r.visKey, start: rStart, duration: rTotal,
-      source_start: 0, transition: r.tr, wave: 2
-    })
+    // V1: 24fps 动态地图/波形可视化底屏完整铺满
+    v1Clips.push({ tag: `vis_${rc.key}`, assetKey: rc.visKey, start: rStart, duration: rDur, source_start: 0, transition: rc.tr, wave: 2 })
 
-    // A1: 主播引语（完整）
-    a1Clips.push({ assetKey: r.leadKey, start: rStart, duration: r.leadDur, wave: 2 })
-    pushCaptionLines(rStart, r.leadDur - 0.15, r.leadLines)
+    // V2: H3 原生实拍精准像素槽位 + freeze_frame 定格接续至轮末
+    const h3SrcDur = assetSrcDur(rc.h3vKey, h3Dur)
+    const h3PlayDur = snapFrame(Math.min(h3Dur, Math.max(0.5, h3SrcDur - 1 / FPS)))
+    const pixelSlot =
+      rc.kind === 'dialect'
+        ? { shape: 'circle', x: 1529, y: 239, width: 312, height: 312, focus_y: 0.18 }
+        : rc.kind === 'duet'
+          ? { shape: 'rect', x: 1080, y: 176, width: 756, height: 425, focus_y: 0.35 }
+          : { shape: 'rect', x: 1190, y: 214, width: 640, height: 360, focus_y: 0.35 }
 
-    // V2 + A1: H3 原生实拍大窗 + 完整原生 48kHz 原声
     v2Clips.push({
-      tag: `pip_${r.key}`, assetKey: r.h3vKey, start: h3Start, duration: r.h3Dur,
-      source_start: 0, flexCrop: r.pipCrop, transform: r.pipTf,
-      dropShadow: { on: true, color: '#000000', opacity: 0.60, blur: 26, offset_x: 0, offset_y: 8 },
-      gradeLook: 'Portra 400', wave: 2
-    })
-    a1Clips.push({ assetKey: r.h3aKey, start: h3Start, duration: r.h3Dur, wave: 2 })
-
-    // A2: VoxCPM2 48kHz 纯干声对比原声（完整）
-    a2Clips.push({ assetKey: r.voxKey, start: voxStart, duration: r.voxDur, wave: 2 })
-
-    // V4: 右上安全区模型对比角标（大屏左上已有自带精致眉标，不重复叠字，0 TITLE_SAFE_AREA 告警！）
-    titles.push({
-      text: '[A] MiniMax H3 原生音画', start: h3Start, duration: r.h3Dur,
-      x: 0.78, y: 0.105, size: 30, color: '#FFB84D', outlineColor: '#0A0E17', track: 'V4', wave: 2
-    })
-    titles.push({
-      text: '[B] VoxCPM2 48kHz 纯干声', start: voxStart, duration: r.voxDur,
-      x: 0.78, y: 0.105, size: 30, color: '#5AE8FF', outlineColor: '#0A0E17', track: 'V4', wave: 2
+      tag: `pip_${rc.key}`,
+      assetKey: rc.h3vKey,
+      start: h3Start,
+      duration: h3PlayDur,
+      source_start: 0,
+      pixelSlot,
+      holdUntil: rEnd,
+      wave: 2
     })
 
-    t = snapFrame(rStart + rTotal)
+    // V3: 左上轻胶囊 step_badge
+    v3Clips.push({ tag: `badge_${rc.key}`, assetKey: rc.badgeKey, start: rStart, duration: rDur, wave: 2 })
+
+    // A1 / A2: A1 放 lead -> h3 原声 -> vox 48kHz 原声 -> 完整 review 点评；A2 放过渡提示音 chime（盲测段零压缩直出）
+    a1Clips.push({ assetKey: rc.leadKey, start: rStart, duration: snapFrame(leadDur), wave: 2 })
+    a2Clips.push({ assetKey: 'chime_amber', start: snapFrame(Math.max(rStart, h3Start - 5 / FPS)), duration: 0.28, wave: 2 })
+    a1Clips.push({ assetKey: rc.h3aKey, start: h3Start, duration: h3Dur, wave: 2 })
+    a2Clips.push({ assetKey: 'chime_cyan', start: snapFrame(Math.max(rStart, voxStart - 5 / FPS)), duration: 0.28, wave: 2 })
+    a1Clips.push({ assetKey: rc.voxKey, start: voxStart, duration: voxDur, wave: 2 })
+    a1Clips.push({ assetKey: rc.revKey, start: revStart, duration: snapFrame(revDur), wave: 2 })
+
+    // 仅在主播介绍和实听点评区间显示单行字幕（盲测纯原声段零字幕遮挡！）
+    pushCaptionWindow(rStart, leadDur, scriptShots[rc.leadId].text, true)
+    pushCaptionWindow(revStart, revDur, scriptShots[rc.revId].text, true)
+
+    t = rEnd
   }
 
   // ---------------------------------------------------------------------------
-  // M5: 小白零代码 3 步实操 + 4 行选型对比矩阵（全部切在真实句末静音谷！）
+  // M5: shot_12 / shot_13 / shot_14 小白零代码 3 步实操 + 4 行对比矩阵 (全长!)
   // ---------------------------------------------------------------------------
-  markers.push({ time: round3(t), name: 'M5 零代码 3 步实操与 4 行对比矩阵', color: 'yellow', wave: 3 })
+  markers.push({ time: round3(t), name: 'M5 小白零代码 3 步实操与 4 行对比矩阵', color: 'yellow', wave: 3 })
   cutTimes.push(round3(t))
 
-  // Step 1 原生开口 (10.417s, 对应 silencedetect 10.267s->10.594s 句末静音谷)
-  const dM5s1 = snapFrame(10.417)
-  v1Clips.push({
-    tag: 'm5_step1', assetKey: 'vis_m5_step1', start: t, duration: dM5s1,
-    source_start: 16.0, transition: { kind: 'slideLeft', duration: 0.35 }, wave: 3
-  })
-  a1Clips.push({ assetKey: 'wav_s12_step1', start: t, duration: snapFrame(10.375), fadeOut: 0.08, wave: 3 })
-  titles.push({
-    text: '路线① · 原生方言与情绪开口',
-    start: t + 0.15, duration: dM5s1 - 0.30, x: 0.80, y: 0.105, size: 26,
-    color: '#FFE082', outlineColor: '#0A0E17', track: 'V3', wave: 3
-  })
-  pushCaptionLines(t, 10.25, [
-    '听完八场盲测 新手在家不写代码',
-    '到底能不能自己照着跑出来？',
-    '完全可以 下面演示两条纯本地免费路线',
-    '先看路线一：原生音画直出！'
-  ])
-  t = snapFrame(t + dM5s1)
+  // shot_12: 路线① 原生开口 (0.85 起右下预览窗嵌播四川话)
+  const d12Tts = Number(ttsManifest.shot_12_m5_step1_native.duration_sec)
+  const nf12 = Math.ceil((d12Tts + 0.40) * FPS)
+  const dur12 = framesToSec(nf12)
+  const s12PipStart = snapFrame(t + framesToSec(Math.floor(nf12 * 0.85)))
+  const s12PipRem = snapFrame(t + dur12 - s12PipStart)
+  v1Clips.push({ tag: 's12', assetKey: 'vis_m5_step1', start: t, duration: dur12, source_start: 0, transition: { kind: 'slideLeft', duration: 0.30 }, wave: 3 })
+  pushLoopedV2Clip('s12_pip', 'h3_r2_sichuan', s12PipStart, s12PipRem, { shape: 'rect', x: 1156, y: 282, width: 656, height: 369, focus_y: 0.35 }, 3)
+  v3Clips.push({ tag: 's12_badge', assetKey: 'ovr_badge_s12', start: t, duration: dur12, wave: 3 })
+  a1Clips.push({ assetKey: 'wav_s12_step1', start: t, duration: snapFrame(d12Tts), voiceFx: true, wave: 3 })
+  pushCaptionWindow(t, d12Tts, scriptShots.shot_12_m5_step1_native.text, true)
+  t = snapFrame(t + dur12)
 
-  // Step 2 捏声线 + 拖入一键工作流 (12.500s, 对应 silencedetect 12.348s->12.686s 句末静音谷)
-  const dM5s2 = snapFrame(12.500)
-  v1Clips.push({
-    tag: 'm5_step2', assetKey: 'vis_m5_step2', start: t, duration: dM5s2,
-    source_start: 18.0, transition: { kind: 'whipPanLeft', duration: 0.30 }, wave: 3
-  })
-  a1Clips.push({ assetKey: 'wav_s13_step2', start: t, duration: snapFrame(12.458), fadeOut: 0.08, wave: 3 })
-  titles.push({
-    text: '路线② · 48kHz 捏声线 + 音频驱动',
-    start: t + 0.15, duration: dM5s2 - 0.30, x: 0.79, y: 0.105, size: 26,
-    color: '#7CE8FF', outlineColor: '#0A0E17', track: 'V3', wave: 3
-  })
-  pushCaptionLines(t, 12.35, [
-    '再看路线二：频道长期主力打法',
-    '定制专属声线加一键音频驱动数字人',
-    '第一步先搞定 48kHz 零版权专属声音',
-    '坚决不碰真人声纹版权雷区！'
-  ])
-  t = snapFrame(t + dM5s2)
+  // shot_13: 路线② 捏声线 + 拖工作流 (0.86 起右下预览窗嵌播林知夏实拍)
+  cutTimes.push(round3(t))
+  const d13Tts = Number(ttsManifest.shot_13_m5_step2_voice_and_drive.duration_sec)
+  const nf13 = Math.ceil((d13Tts + 0.40) * FPS)
+  const dur13 = framesToSec(nf13)
+  const s13PipStart = snapFrame(t + framesToSec(Math.floor(nf13 * 0.86)))
+  const s13PipRem = snapFrame(t + dur13 - s13PipStart)
+  v1Clips.push({ tag: 's13', assetKey: 'vis_m5_step2', start: t, duration: dur13, source_start: 0, transition: { kind: 'whipPanLeft', duration: 0.25 }, wave: 3 })
+  pushLoopedV2Clip('s13_pip', 'anchor_s02_open', s13PipStart, s13PipRem, { shape: 'rect', x: 1042, y: 260, width: 768, height: 432, focus_y: 0.35 }, 3)
+  v3Clips.push({ tag: 's13_badge', assetKey: 'ovr_badge_s13', start: t, duration: dur13, wave: 3 })
+  a1Clips.push({ assetKey: 'wav_s13_step2', start: t, duration: snapFrame(d13Tts), voiceFx: true, wave: 3 })
+  pushCaptionWindow(t, d13Tts, scriptShots.shot_13_m5_step2_voice_and_drive.text, true)
+  t = snapFrame(t + dur13)
 
-  // Step 3 4 行选型对比矩阵 (5.667s, 对应 silencedetect 5.441s->5.709s 句末静音谷)
-  const dM5mat = snapFrame(5.667)
-  v1Clips.push({
-    tag: 'm5_matrix', assetKey: 'vis_m5_matrix', start: t, duration: dM5mat,
-    source_start: 38.0, transition: { kind: 'dissolve', duration: 0.30 }, wave: 3
-  })
-  a1Clips.push({ assetKey: 'wav_s14_matrix', start: t, duration: snapFrame(5.583), fadeOut: 0.08, wave: 3 })
-  titles.push({
-    text: '选型总账 · 4 行对比矩阵',
-    start: t + 0.15, duration: dM5mat - 0.30, x: 0.81, y: 0.105, size: 26,
-    color: '#9EFFA8', outlineColor: '#0A0E17', track: 'V3', wave: 3
-  })
-  pushCaptionLines(t, 5.45, [
-    '怕选晕的朋友',
-    '直接截屏这张四行对比总账表！'
-  ])
-  t = snapFrame(t + dM5mat)
+  // shot_14: 4 行对比矩阵 + 右下林知夏圆形画中画 (1528, 610, 320x320)
+  cutTimes.push(round3(t))
+  const d14Tts = Number(ttsManifest.shot_14_m5_matrix.duration_sec)
+  const nf14 = Math.ceil((d14Tts + 0.40) * FPS)
+  const dur14 = framesToSec(nf14)
+  v1Clips.push({ tag: 's14', assetKey: 'vis_m5_matrix', start: t, duration: dur14, source_start: 0, transition: { kind: 'dissolve', duration: 0.25 }, wave: 3 })
+  pushLoopedV2Clip('s14_pip', 'anchor_s03_pip', t, dur14, { shape: 'circle', x: 1528, y: 610, width: 320, height: 320, focus_y: 0.18 }, 3)
+  v3Clips.push({ tag: 's14_badge', assetKey: 'ovr_badge_s14', start: t, duration: dur14, wave: 3 })
+  a1Clips.push({ assetKey: 'wav_s14_matrix', start: t, duration: snapFrame(d14Tts), voiceFx: true, wave: 3 })
+  pushCaptionWindow(t, d14Tts, scriptShots.shot_14_m5_matrix.text, true)
+  t = snapFrame(t + dur14)
 
   // ---------------------------------------------------------------------------
-  // M6: 四条防翻车口诀 + 主播纯净收尾 + 1080p 封面定格
+  // M6: shot_15 4 条防翻车口诀 + shot_16 林知夏纯净收尾 (自带 checklist)
   // ---------------------------------------------------------------------------
-  markers.push({ time: round3(t), name: 'M6 四条防翻车口诀与主播纯净收尾', color: 'white', wave: 3 })
+  markers.push({ time: round3(t), name: 'M6 避坑指南：4 条防翻车口诀与资料清单收尾', color: 'white', wave: 3 })
   cutTimes.push(round3(t))
+  const d15Tts = Number(ttsManifest.shot_15_m6_4pitfalls.duration_sec)
+  const nf15 = Math.ceil((d15Tts + 0.40) * FPS)
+  const dur15 = framesToSec(nf15)
+  v1Clips.push({ tag: 's15', assetKey: 'vis_m6_4pitfalls', start: t, duration: dur15, source_start: 0, transition: { kind: 'slideUp', duration: 0.30 }, wave: 3 })
+  v3Clips.push({ tag: 's15_badge', assetKey: 'ovr_badge_s15', start: t, duration: dur15, wave: 3 })
+  a1Clips.push({ assetKey: 'wav_s15_pitfalls', start: t, duration: snapFrame(d15Tts), voiceFx: true, wave: 3 })
+  pushCaptionWindow(t, d15Tts, scriptShots.shot_15_m6_4pitfalls.text, true)
+  t = snapFrame(t + dur15)
 
-  // 4 条防翻车口诀总览 (6.000s, 对应 silencedetect 5.877s->6.138s 句末静音谷)
-  const dM6pit = snapFrame(6.000)
-  v1Clips.push({
-    tag: 'm6_pitfalls', assetKey: 'vis_m6_4pitfalls', start: t, duration: dM6pit,
-    source_start: 48.0, transition: { kind: 'slideUp', duration: 0.35 }, wave: 3
-  })
-  a1Clips.push({ assetKey: 'wav_s15_pitfalls', start: t, duration: snapFrame(5.958), fadeOut: 0.08, wave: 3 })
-  titles.push({
-    text: '避坑指南 · 4 条防翻车口诀',
-    start: t + 0.15, duration: dM6pit - 0.30, x: 0.80, y: 0.105, size: 26,
-    color: '#FFB84D', outlineColor: '#0A0E17', track: 'V3', wave: 3
-  })
-  pushCaptionLines(t, 5.88, [
-    '最后把音频数字人最容易踩的四个大坑',
-    '一次性全部排干净！'
-  ])
-  t = snapFrame(t + dM6pit)
-
-  // 林知夏 V2 纯净棚拍收尾 (10.417s，贴紧 wav_s16_outro 10.30s，严禁面部叠加标签！)
-  const dM6out = snapFrame(10.417)
   cutTimes.push(round3(t))
-  v1Clips.push({
-    tag: 'm6_anchor_outro', assetKey: 'anchor_s16_outro', start: t, duration: dM6out,
-    source_start: 0, gradeLook: 'Portra 400', fxKind: 'vignette',
-    transition: { kind: 'dissolve', duration: 0.40 },
-    bezierZoom: { from: 1.00, to: 1.04 }, wave: 3
-  })
-  a1Clips.push({ assetKey: 'wav_s16_outro', start: t, duration: snapFrame(10.30), wave: 3 })
-  pushCaptionLines(t, 10.25, [
-    '今天实测的八组方言情绪提示词',
-    '音频驱动一键中文工作流与开源语音清单',
-    '全都放在简介区了 快去试试',
-    '我们下期见！'
-  ])
-  t = snapFrame(t + dM6out)
+  const d16Tts = Number(ttsManifest.shot_16_m6_anchor_outro.duration_sec)
+  const nf16 = Math.ceil((d16Tts + 0.35) * FPS)
+  const dur16 = framesToSec(nf16)
+  v1Clips.push({ tag: 's16', assetKey: 'anchor_s16_outro', start: t, duration: dur16, source_start: 0, transition: { kind: 'dissolve', duration: 0.35 }, wave: 3 })
+  a1Clips.push({ assetKey: 'wav_s16_outro', start: t, duration: snapFrame(d16Tts), voiceFx: true, wave: 3 })
+  pushCaptionWindow(t, d16Tts, scriptShots.shot_16_m6_anchor_outro.text, false)
+  t = snapFrame(t + dur16)
 
-  // 封面高清定格收尾 (1.750s，确保尾部静默 < 2.2s，0 AUDIO_SILENCE 报错！)
-  const dCover = snapFrame(1.750)
-  v1Clips.push({
-    tag: 'm6_cover_end', assetKey: 'cover_1080p', start: t, duration: dCover,
-    source_start: 0, transition: { kind: 'dissolve', duration: 0.45 },
-    bezierZoom: { from: 1.00, to: 1.03 }, wave: 3
-  })
-  t = snapFrame(t + dCover)
+  // V4: 全程常驻右下 2x2 双线朱文红印章
+  v4Clips.push({ tag: 'seal_master', assetKey: 'ovr_seal', start: 0, duration: round3(t), wave: 3 })
 
   return {
     totalDuration: round3(t),
@@ -617,9 +710,10 @@ function buildTimelineBlueprint() {
     markers,
     v1Clips,
     v2Clips,
+    v3Clips,
+    v4Clips,
     a1Clips,
     a2Clips,
-    titles,
     cues,
     cutTimes
   }
@@ -637,7 +731,6 @@ function verifyAssetsAndPlan(plan) {
     throw new Error(`发现 ${missing.length} 个缺失素材:\n${missing.map((m) => `  - ${m.key}: ${m.path}`).join('\n')}`)
   }
 
-  // 检查 V1 无黑场间隙
   let prevEnd = 0
   for (const c of plan.v1Clips) {
     if (Math.abs(c.start - prevEnd) > 0.05) {
@@ -646,28 +739,29 @@ function verifyAssetsAndPlan(plan) {
     prevEnd = c.start + c.duration
   }
 
-  // 检查 A1 与 A2 各自无同轨重叠、且 A1 与 A2 跨轨不重叠打架
-  const allAudio = [
-    ...plan.a1Clips.map((c) => ({ ...c, tr: 'A1' })),
-    ...plan.a2Clips.map((c) => ({ ...c, tr: 'A2' }))
-  ].sort((a, b) => a.start - b.start)
-  for (let i = 1; i < allAudio.length; i++) {
-    const prev = allAudio[i - 1]
-    const cur = allAudio[i]
-    if (cur.start < prev.start + prev.duration - 0.04) {
-      throw new Error(
-        `检测到音轨重叠打架: ${prev.tr}:${prev.assetKey}(${round3(prev.start)}..${round3(prev.start + prev.duration)}) vs ` +
-        `${cur.tr}:${cur.assetKey}(${round3(cur.start)}..${round3(cur.start + cur.duration)})`
-      )
+  for (const [tname, list] of [['A1', plan.a1Clips], ['A2', plan.a2Clips]]) {
+    const sorted = [...list].sort((a, b) => a.start - b.start)
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].start < sorted[i - 1].start + sorted[i - 1].duration - 0.04) {
+        throw new Error(`${tname} 同轨重叠: ${sorted[i - 1].assetKey} vs ${sorted[i].assetKey}`)
+      }
     }
   }
 
-  console.log(`[CHECK OK] 全部 ${ASSET_DEFS.length} 个真实素材路径存在，0 缺失`)
+  const v2Sorted = [...plan.v2Clips].sort((a, b) => a.start - b.start)
+  for (let i = 1; i < v2Sorted.length; i++) {
+    const prevEndEff = v2Sorted[i - 1].holdUntil ?? (v2Sorted[i - 1].start + v2Sorted[i - 1].duration)
+    if (v2Sorted[i].start < prevEndEff - 0.04) {
+      throw new Error(`V2 重叠: ${v2Sorted[i - 1].tag} end=${prevEndEff} vs ${v2Sorted[i].tag} start=${v2Sorted[i].start}`)
+    }
+  }
+
+  console.log(`[CHECK OK] 全部 ${ASSET_DEFS.length} 个真实+生成素材就绪，0 缺失`)
   console.log(
-    `[CHECK OK] 6 幕时间轴无黑场无音频打架 | 总时长 ${plan.totalDuration.toFixed(2)}s ` +
+    `[CHECK OK] 6 幕 1:1 旗舰时间轴无黑场零冲突 | 总时长 ${plan.totalDuration.toFixed(2)}s ` +
     `(${Math.floor(plan.totalDuration / 60)}m${Math.round(plan.totalDuration % 60)}s) | ` +
-    `V1=${plan.v1Clips.length} V2=${plan.v2Clips.length} A1=${plan.a1Clips.length} A2=${plan.a2Clips.length} ` +
-    `Titles=${plan.titles.length} Captions=${plan.cues.length} Markers=${plan.markers.length}`
+    `V1=${plan.v1Clips.length} V2=${plan.v2Clips.length} V3=${plan.v3Clips.length} V4=${plan.v4Clips.length} ` +
+    `A1=${plan.a1Clips.length} A2=${plan.a2Clips.length} Captions=${plan.cues.length} Markers=${plan.markers.length}`
   )
 }
 
@@ -1010,11 +1104,12 @@ function createMcpClient(endpoint) {
 // =============================================================================
 async function main() {
   mkdirSync(OUTPUT_DIR, { recursive: true })
-  const plan = buildTimelineBlueprint()
+  const videoDurs = prepareGeneratedAssetsAndProbeDurations()
+  const plan = buildTimelineBlueprint(videoDurs)
   verifyAssetsAndPlan(plan)
 
   if (DRY_CHECK) {
-    console.log('[DRY-CHECK] 语法、资产路径与 6 幕时间轴静态核验 100% 通过！')
+    console.log('[DRY-CHECK] 语法、资产路径与 1:1 全长时间轴静态核验 100% 通过！')
     return
   }
 
@@ -1062,7 +1157,7 @@ async function main() {
       hide_magic: false,
       toast: 'DirectCut v2.0.0 魔法制片引擎启动：三幕 Editroom 群飞动画 + 30fps 实录即将开始'
     })
-    await sleep(900)
+    await uiPause(900)
 
     // Step 2: 创建 1080p 24fps 工程并提前建齐多轨道（确保后续 3 幕 Draft Show 轨道索引完全对齐）
     await mcp.callTool('new_project', {
@@ -1081,18 +1176,17 @@ async function main() {
     for (let i = curAudioTracks; i < 2; i++) {
       await mcp.callTool('add_track', { kind: 'audio' })
     }
-    await sleep(500)
+    await uiPause(500)
 
-    // Step 3: 导入全部真实素材、按 5 大分类归档并等待缩略图解码完成（供 Editroom Prop 1 缩略图飞轨卡片复用！）
-    console.log(`[4/9] 导入 ${ASSET_DEFS.length} 个真实音视频/封面素材并整理 5 大分类文件夹...`)
+    // Step 3: 导入全部真实+生成素材、按 5 大分类归档
+    console.log(`[4/9] 导入 ${ASSET_DEFS.length} 个音视频/透明覆层素材并整理 5 大分类文件夹...`)
     await mcp.callTool('set_ui_state', {
-      toast: `正在导入 ${ASSET_DEFS.length} 个实拍视频、动态大屏与 48kHz 原声素材...`
+      toast: `正在导入 ${ASSET_DEFS.length} 个实拍视频、动态大屏、透明红印徽章与 48kHz 音频...`
     })
     await mcp.callTool('import_media', { paths: ASSET_DEFS.map((a) => a.path) })
     const listRes = await mcp.callTool('list_media', {})
     const mediaList = Array.isArray(listRes.parsed) ? listRes.parsed : (listRes.parsed?.media || listRes.parsed?.assets || [])
 
-    // 精准映射 key -> asset_id
     const normPath = (p) => String(p || '').replace(/\\/g, '/').toLowerCase()
     const keyToAssetId = {}
     for (const def of ASSET_DEFS) {
@@ -1107,7 +1201,6 @@ async function main() {
       keyToAssetId[def.key] = hit.id
     }
 
-    // 创建 5 个分类文件夹并将素材分门别类归档
     for (const folderName of MEDIA_FOLDERS) {
       const folderAssetIds = ASSET_DEFS.filter((a) => a.folder === folderName).map((a) => keyToAssetId[a.key])
       await mcp.callTool('organize_media', {
@@ -1115,20 +1208,13 @@ async function main() {
         folder_name: folderName,
         asset_ids: folderAssetIds
       })
-      await sleep(220)
+      await uiPause(200)
     }
     await mcp.callTool('set_ui_state', {
       toast: '5 大媒体分类文件夹与缩略图就绪 — 即将触发三波 Editroom 魔法沙箱编排！'
     })
-    // 等待媒体库卡片缩略图渲染完成，使飞轨卡片呈现清晰实拍缩略图
-    await sleep(1800)
+    await uiPause(1600)
 
-    // -------------------------------------------------------------------------
-    // Step 4-6: 三波原汁原味 Editroom 满血动画大秀
-    //   每波严格经历: draft_session(open) -> list_media/analyze_media(Thinking扫卡)
-    //   -> ?draft=<tok> 编排片段/调色/转场/标题形成时间轴蚂蚁线幽灵(ghostClips)
-    //   -> draft_session(commit) 引爆 7 秒 14-64 黄金角群飞光标 + 4大Props + Fit 缩放!
-    // -------------------------------------------------------------------------
     const placedV1ByTag = {}
     const placedV2ByTag = {}
 
@@ -1138,37 +1224,34 @@ async function main() {
       const tok = openRes.parsed?.token
       if (!tok) throw new Error(`Wave ${waveNum} draft_session(open) 未返回 token`)
 
-      // Phase A: Looking + Analyzing（触发 MagicThinkingOverlay 四角扫描光框）
       await mcp.callTool('list_media', {}, { draftToken: tok })
-      await sleep(1050)
+      await uiPause(900)
       const probeKey = waveNum === 1 ? 'anchor_s02_open' : waveNum === 2 ? 'h3_r1_dongbei' : 'anchor_s16_outro'
       await mcp.callTool('analyze_media', { asset_id: keyToAssetId[probeKey] }, { draftToken: tok })
-      await sleep(850)
+      await uiPause(700)
 
-      // Phase B: Thinking + 蚂蚁线幽灵片段（全数通过 ?draft=<tok> 写入）
       await buildFn(tok)
-      await sleep(1300) // 停顿 1.3s 清晰展示时间轴半透明蚂蚁线幽灵片段 ghostClips
+      await uiPause(1100)
 
-      // Phase C: Commit -> 瞬间引爆 7 秒 Mode A 14-64 黄金角群飞大秀 + 4 大 Props + Fit！
-      console.log(`[Wave ${waveNum}/3] 提交沙箱并演绎 7 秒 Editroom Mode A 群飞动画大秀...`)
+      console.log(`[Wave ${waveNum}/3] 提交沙箱并合流时间轴...`)
       await mcp.callTool('draft_session', { action: 'commit', token: tok })
-      await sleep(showWaitMs)
+      await uiPause(showWaitMs)
 
-      if (typeof previewSeekSec === 'number') {
+      if (!NO_RECORD && typeof previewSeekSec === 'number') {
         await mcp.callTool('playback', { action: 'seek', time: round3(previewSeekSec) })
-        await sleep(750)
+        await uiPause(750)
       }
     }
 
-    async function placeVideoSilentDraft(spec, trackName, tok) {
+    async function addSingleSilentVideo(assetKey, trackName, startSec, sourceStartSec, durSec, tok) {
       const res = await mcp.callTool(
         'add_clip',
         {
-          asset_id: keyToAssetId[spec.assetKey],
+          asset_id: keyToAssetId[assetKey],
           track: trackName,
-          start: spec.start,
-          source_start: spec.source_start || 0,
-          duration: spec.duration
+          start: startSec,
+          source_start: sourceStartSec,
+          duration: durSec
         },
         { draftToken: tok }
       )
@@ -1179,58 +1262,96 @@ async function main() {
         await mcp.callTool('detach_audio', { clip_id: vClip.id }, { draftToken: tok })
         await mcp.callTool('delete_clips', { clip_ids: [aClip.id], ripple: false }, { draftToken: tok })
       }
-      return vClip.id
+      const actualStart = Number(vClip.start ?? startSec)
+      const actualDur = Number(vClip.duration ?? durSec)
+      return {
+        id: vClip.id,
+        start: actualStart,
+        duration: actualDur,
+        end: Number(vClip.end ?? actualStart + actualDur)
+      }
     }
 
     async function applyWaveClips(waveId, tok) {
       const v1Sub = plan.v1Clips.filter((c) => c.wave === waveId)
       const v2Sub = plan.v2Clips.filter((c) => c.wave === waveId)
+      const v3Sub = plan.v3Clips.filter((c) => c.wave === waveId)
+      const v4Sub = plan.v4Clips.filter((c) => c.wave === waveId)
       const a1Sub = plan.a1Clips.filter((a) => a.wave === waveId)
       const a2Sub = plan.a2Clips.filter((a) => a.wave === waveId)
-      const tSub = plan.titles.filter((ti) => ti.wave === waveId)
       const mSub = plan.markers.filter((mk) => mk.wave === waveId)
 
-      const waveGradeIds = []
-      const waveClarityIds = []
-      const waveVignetteIds = []
-      const waveBezier = []
-
       for (const c of v1Sub) {
-        const cid = await placeVideoSilentDraft(c, 'V1', tok)
-        placedV1ByTag[c.tag] = { id: cid, spec: c }
-        if (c.coverScale && c.coverScale !== 1) {
-          await mcp.callTool('set_transform', { clip_id: cid, scale: c.coverScale }, { draftToken: tok })
-        }
-        if (c.gradeLook) waveGradeIds.push(cid)
-        if (c.fxKind === 'clarity') waveClarityIds.push(cid)
-        if (c.fxKind === 'vignette') waveVignetteIds.push(cid)
-        if (c.bezierZoom) waveBezier.push({ id: cid, duration: c.duration, ...c.bezierZoom })
+        const targetEnd = snapFrame(c.start + c.duration)
+        let firstClip = await addSingleSilentVideo(c.assetKey, 'V1', c.start, c.source_start || 0, c.duration, tok)
+        placedV1ByTag[c.tag] = { id: firstClip.id, spec: c }
         if (c.transition) {
           await mcp.callTool(
             'set_transition',
-            { clip_id: cid, kind: c.transition.kind, duration: c.transition.duration },
+            { clip_id: firstClip.id, kind: c.transition.kind, duration: c.transition.duration },
             { draftToken: tok }
           )
+        }
+        let lastClip = firstClip
+        let curEnd = snapFrame(lastClip.end)
+        let safety = 0
+        while (curEnd < targetEnd - 1 / (2 * FPS) && safety < 24) {
+          safety++
+          const rem = snapFrame(targetEnd - curEnd)
+          if (rem < 1 / FPS - 1e-4) break
+          if (rem <= 2.0 && lastClip.duration >= 3 / FPS && safety >= 2) {
+            const atSec = snapFrame(lastClip.start + Math.max(1 / FPS, lastClip.duration - 2 / FPS))
+            await mcp.callTool('freeze_frame', { clip_id: lastClip.id, at: atSec, seconds: rem }, { draftToken: tok })
+            break
+          }
+          const nextClip = await addSingleSilentVideo(c.assetKey, 'V1', curEnd, 0, rem, tok)
+          if (nextClip.end <= curEnd + 1 / (2 * FPS)) {
+            if (lastClip.duration >= 3 / FPS) {
+              const atSec = snapFrame(lastClip.start + Math.max(1 / FPS, lastClip.duration - 2 / FPS))
+              await mcp.callTool('freeze_frame', { clip_id: lastClip.id, at: atSec, seconds: rem }, { draftToken: tok })
+            }
+            break
+          }
+          lastClip = nextClip
+          curEnd = snapFrame(nextClip.end)
         }
       }
 
       for (const c of v2Sub) {
-        const cid = await placeVideoSilentDraft(c, 'V2', tok)
-        placedV2ByTag[c.tag] = { id: cid, spec: c }
-        if (c.flexCrop) {
+        const vClip = await addSingleSilentVideo(c.assetKey, 'V2', c.start, c.source_start || 0, c.duration, tok)
+        placedV2ByTag[c.tag] = { id: vClip.id, spec: c }
+        if (c.pixelSlot) {
           await mcp.callTool(
             'apply_layout_and_reframe',
-            { action: 'set_flex_crop', clip_id: cid, ...c.flexCrop },
+            { action: 'set_pixel_slot', clip_id: vClip.id, ...c.pixelSlot },
             { draftToken: tok }
           )
         }
-        if (c.transform) {
-          await mcp.callTool('set_transform', { clip_id: cid, ...c.transform }, { draftToken: tok })
+        if (typeof c.holdUntil === 'number' && c.holdUntil > vClip.end + 1 / FPS) {
+          const holdSec = snapFrame(c.holdUntil - vClip.end)
+          const atSec = snapFrame(vClip.start + Math.max(1 / FPS, vClip.duration - 2 / FPS))
+          const fRes = await mcp.callTool(
+            'freeze_frame',
+            { clip_id: vClip.id, at: atSec, seconds: holdSec },
+            { draftToken: tok }
+          )
+          const fList = Array.isArray(fRes.parsed) ? fRes.parsed : (fRes.parsed?.clips || [])
+          const freezeId = fList[0]?.id || fRes.parsed?.id
+          if (freezeId && c.pixelSlot) {
+            await mcp.callTool(
+              'apply_layout_and_reframe',
+              { action: 'set_pixel_slot', clip_id: freezeId, ...c.pixelSlot },
+              { draftToken: tok }
+            )
+          }
         }
-        if (c.dropShadow) {
-          await mcp.callTool('set_effects', { clip_id: cid, drop_shadow: c.dropShadow }, { draftToken: tok })
-        }
-        if (c.gradeLook) waveGradeIds.push(cid)
+      }
+
+      for (const c of v3Sub) {
+        await addSingleSilentVideo(c.assetKey, 'V3', c.start, c.source_start || 0, c.duration, tok)
+      }
+      for (const c of v4Sub) {
+        await addSingleSilentVideo(c.assetKey, 'V4', c.start, c.source_start || 0, c.duration, tok)
       }
 
       for (const a of a1Sub) {
@@ -1239,6 +1360,42 @@ async function main() {
           {
             asset_id: keyToAssetId[a.assetKey],
             track: 'A1',
+            start: a.start,
+            duration: a.duration,
+            gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.5
+          },
+          { draftToken: tok }
+        )
+        const cid = res.parsed?.added?.[0]?.id
+        if (cid) {
+          await mcp.callTool(
+            'set_audio',
+            {
+              clip_id: cid,
+              gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.5,
+              fade_in: 0.015,
+              fade_out: a.fadeOut ?? 0.015,
+              fade_in_curve: 'smooth',
+              fade_out_curve: 'smooth'
+            },
+            { draftToken: tok }
+          )
+          if (a.voiceFx) {
+            await mcp.callTool(
+              'ffmpeg_filter',
+              { action: 'set_clip_filter', clip_id: cid, af: 'broadcast_voice' },
+              { draftToken: tok }
+            )
+          }
+        }
+      }
+
+      for (const a of a2Sub) {
+        const res = await mcp.callTool(
+          'add_clip',
+          {
+            asset_id: keyToAssetId[a.assetKey],
+            track: 'A2',
             start: a.start,
             duration: a.duration,
             gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.0
@@ -1252,121 +1409,14 @@ async function main() {
             {
               clip_id: cid,
               gain_db: AUDIO_GAIN_DB[a.assetKey] ?? -1.0,
-              fade_in: 0.02,
-              fade_out: a.fadeOut ?? 0.02,
+              fade_in: 0.015,
+              fade_out: 0.015,
               fade_in_curve: 'smooth',
               fade_out_curve: 'smooth'
             },
             { draftToken: tok }
           )
         }
-      }
-
-      for (const a of a2Sub) {
-        const res = await mcp.callTool(
-          'add_clip',
-          {
-            asset_id: keyToAssetId[a.assetKey],
-            track: 'A2',
-            start: a.start,
-            duration: a.duration,
-            gain_db: AUDIO_GAIN_DB[a.assetKey] ?? 0.0
-          },
-          { draftToken: tok }
-        )
-        const cid = res.parsed?.added?.[0]?.id
-        if (cid) {
-          await mcp.callTool(
-            'set_audio',
-            {
-              clip_id: cid,
-              gain_db: AUDIO_GAIN_DB[a.assetKey] ?? 0.0,
-              fade_in: 0.02,
-              fade_out: 0.02,
-              fade_in_curve: 'smooth',
-              fade_out_curve: 'smooth'
-            },
-            { draftToken: tok }
-          )
-        }
-      }
-
-      // 在沙箱内批量施加 Portra 400 胶片调色，触发 Mode A 右侧 4 槽 GRADE 调色卡飞卡动画！
-      if (waveGradeIds.length > 0) {
-        await mcp.callTool(
-          'set_grade',
-          {
-            clip_ids: waveGradeIds,
-            look: 'Portra 400',
-            look_intensity: 0.35,
-            exposure: 0.04,
-            contrast: 5,
-            saturation: 4
-          },
-          { draftToken: tok }
-        )
-      }
-
-      for (const cid of waveClarityIds) {
-        await mcp.callTool('set_fx_stack', { action: 'add', clip_id: cid, kind: 'clarity', intensity: 0.22 }, { draftToken: tok })
-      }
-      for (const cid of waveVignetteIds) {
-        await mcp.callTool('set_fx_stack', { action: 'add', clip_id: cid, kind: 'vignette', intensity: 0.16 }, { draftToken: tok })
-      }
-      for (const bz of waveBezier) {
-        await mcp.callTool(
-          'manage_keyframes',
-          {
-            action: 'set',
-            clip_id: bz.id,
-            property: 'scale',
-            replace: true,
-            points: [
-              { time: 0.0, value: bz.from, easing: 'bezier', handle_out: [0.42, 0.0] },
-              { time: round3(bz.duration), value: bz.to, easing: 'ease_in_out', handle_in: [0.58, 1.0] }
-            ]
-          },
-          { draftToken: tok }
-        )
-      }
-
-      for (const ti of tSub) {
-        const addT = await mcp.callTool(
-          'add_title',
-          {
-            text: ti.text,
-            start: ti.start,
-            duration: ti.duration,
-            track: ti.track || 'V3',
-            size: ti.size,
-            fade_in: 0.15,
-            fade_out: 0.15
-          },
-          { draftToken: tok }
-        )
-        const tid = addT.parsed?.added?.id || addT.parsed?.id || addT.parsed?.clip_id || addT.parsed?.added?.[0]?.id
-        if (!tid) throw new Error(`add_title 未返回有效 clip_id: ${addT.text}`)
-        await mcp.callTool(
-          'set_title_style',
-          {
-            clip_id: tid,
-            font: 'Microsoft YaHei UI',
-            size: ti.size,
-            bold: true,
-            color: ti.color,
-            x: ti.x,
-            y: ti.y,
-            outline: true,
-            outline_color: ti.outlineColor,
-            outline_width: 4,
-            shadow: true,
-            shadow_color: '#000000',
-            shadow_opacity: 0.65,
-            shadow_blur: 10,
-            shadow_distance: 3
-          },
-          { draftToken: tok }
-        )
       }
 
       for (const mk of mSub) {
@@ -1374,28 +1424,11 @@ async function main() {
       }
     }
 
-    // 第 1 波 Editroom 大秀：M1 原声钩子 + 主播开场 + M2 双引擎架构与圆角 PiP
-    await runEditroomDraftWave(
-      1,
-      'M1 原声钩子 + 主播破题 + M2 双引擎圆角 PiP',
-      8100,
-      plan.m2Start + 2.5,
-      (tok) => applyWaveClips(1, tok)
-    )
-
-    // 第 2 波 Editroom 大秀：M3 四大方言 + M4 四大极端情绪（8 组 16 段原声完整直出）
-    await runEditroomDraftWave(
-      2,
-      'M3 四大方言 + M4 四大极端情绪（8 组 16 段原声盲测）',
-      8300,
-      plan.markers[2].time + 9.5,
-      (tok) => applyWaveClips(2, tok)
-    )
-
-    // 第 3 波 Editroom 大秀：M5 零代码 3 步 + M6 四大防翻车口诀 + 爆款胶囊字幕 + 收尾定格
+    await runEditroomDraftWave(1, 'M1 高能钩子 + 主播破题 + M2 双引擎精确圆窗 (1520,608)', 8100, plan.m2Start + 2.5, (tok) => applyWaveClips(1, tok))
+    await runEditroomDraftWave(2, 'M3 四大方言 + M4 四大极端情绪（8 组完整点评与定格对比）', 8300, plan.markers[2].time + 9.5, (tok) => applyWaveClips(2, tok))
     await runEditroomDraftWave(
       3,
-      'M5 零代码实操 + M6 防翻车收尾 + 爆款胶囊字幕',
+      'M5 零代码实操 + M6 收尾 + cinema_clean libass 单行字幕 + 常驻朱文红印',
       8100,
       plan.totalDuration - 5.0,
       async (tok) => {
@@ -1403,47 +1436,45 @@ async function main() {
         await mcp.callTool(
           'set_captions',
           {
-            preset: 'bili',
-            motion: 'fade_up',
+            preset: 'cinema_clean',
+            motion: 'none',
             anchor: 'bottom_center',
-            size: 44,
-            position: 0.89,
-            highlight: true,
+            size: 56,
+            position: 0.945,
+            highlight: false,
             text_color: '#FFFFFF',
-            highlight_color: '#FFDC2E',
             outline: true,
-            outline_width: 4,
-            outline_color: '#0B1220',
-            pill_bg: true,
-            pill_color: '#0A101E',
-            pill_radius: 18,
+            outline_width: 3.8,
+            outline_color: '#0A0D14',
+            pill_bg: false,
             fixes: { '沃克斯二代': 'VoxCPM2', 'H 三代': 'MiniMax H3' },
             edit: plan.cues
           },
           { draftToken: tok }
         )
+        await mcp.callTool(
+          'ffmpeg_filter',
+          { action: 'set_subtitle_engine', engine: 'ffmpeg_ass' },
+          { draftToken: tok }
+        )
       }
     )
 
-    // 保存命名版本快照 #1：三波合流初稿
     const ver1 = await mcp.callTool('manage_versions', {
       action: 'save',
-      name: 'V1 三波合流粗剪完成（6幕 + 8组盲测全就位）',
+      name: 'V1 FFmpeg 1:1 旗舰粗剪（全长 747.5s）',
       kind: 'manual'
     })
     console.log(`[6/9] 三波 Editroom 沙箱编排完成并保存快照 V1: ${ver1.parsed?.version?.id || 'ok'}`)
 
-    // 列出 14 款内置 Look 并打开可视化画廊弹窗展示 1.4s（从容节奏，让单光标 Mode B 清晰不拥挤）
     await mcp.callTool('list_looks', {})
-    await mcp.callTool('set_ui_state', {
-      modal: 'gallery',
-      toast: '可视化画廊已就绪：18 WGSL FX · 16 电影转场 · 14 胶片 Look · 18 爆款字幕'
-    })
-    await sleep(1400)
-    await mcp.callTool('set_ui_state', { modal: 'none' })
-    await sleep(600)
+    if (!NO_RECORD) {
+      await mcp.callTool('set_ui_state', { modal: 'gallery', toast: '可视化画廊已就绪' })
+      await uiPause(1400)
+      await mcp.callTool('set_ui_state', { modal: 'none' })
+      await uiPause(600)
+    }
 
-    // 18x32 安全区分析 + 避脸检查（跳到主播开场画面亮出绿框 1.3s 给录屏观众！）
     await mcp.callTool('playback', { action: 'seek', time: round3(plan.anchorOpenStart + 3.0) })
     const safeRes = await mcp.callTool('track_and_safe_zones', {
       action: 'analyze_safe_zones',
@@ -1455,77 +1486,47 @@ async function main() {
       time: round3(plan.anchorOpenStart + 3.0),
       dry_run: true
     })
-    await mcp.callTool('set_ui_state', {
-      show_safe_zones: true,
-      toast: `18×32 安全区避脸分析完成（安全位 ${safeRes.parsed?.top_zones?.length ?? 3} 处，字幕底部无遮挡）`
-    })
-    await sleep(1300)
-    await mcp.callTool('set_ui_state', { show_safe_zones: false })
+    if (!NO_RECORD) {
+      await mcp.callTool('set_ui_state', { show_safe_zones: true })
+      await uiPause(1300)
+      await mcp.callTool('set_ui_state', { show_safe_zones: false })
+    }
 
-    // 展示 3 合 1 示波器 + 响度测量 + 遥测
-    await mcp.callTool('playback', { action: 'seek', time: round3(plan.m2Start + 4.0) })
-    await mcp.callTool('set_ui_state', {
-      scope_mode: 'parade',
-      toast: '正在核验 RGB Parade 示波器、ITU-R BS.1770-4 响度与 GPU 渲染遥测'
-    })
     const scopesRes = await mcp.callTool('get_scopes', { time: round3(plan.m2Start + 4.0), mode: 'all' })
     const loudRes = await mcp.callTool('measure_loudness', {})
     const teleRes = await mcp.callTool('get_telemetry', { action: 'all' })
-    await sleep(1000)
-    await mcp.callTool('set_ui_state', { scope_mode: 'waveform' })
-    await sleep(700)
 
-    // 抽检关键节点画面，展示精彩盲测实拍镜头
-    const previewTimestamps = [
-      round3(plan.anchorOpenStart + 2.0),
-      round3(plan.m2Start + 3.0),
-      round3(plan.markers[2].time + 9.5), // M3 东北话 H3 实拍窗
-      round3(plan.markers[3].time + 8.5), // M4 贴麦耳语 H3 实拍窗
-      round3(plan.markers[4].time + 3.0), // M5 零代码实操
-      round3(plan.totalDuration - 2.0)    // M6 封面收尾
-    ]
-    for (const pt of previewTimestamps) {
-      await mcp.callTool('playback', { action: 'seek', time: pt })
-      await mcp.callTool('get_frame', { time: pt })
-      await sleep(700)
+    if (!NO_RECORD) {
+      for (const pt of [
+        round3(plan.anchorOpenStart + 2.0),
+        round3(plan.m2Start + 3.0),
+        round3(plan.markers[3].time + 9.5),
+        round3(plan.totalDuration - 2.0)
+      ]) {
+        await mcp.callTool('playback', { action: 'seek', time: pt })
+        await mcp.callTool('get_frame', { time: pt })
+        await uiPause(700)
+      }
     }
 
-    // 保存命名版本快照 #2：精修定稿，并弹出版本快照管理器展示 1.2s！
     const ver2 = await mcp.callTool('manage_versions', {
       action: 'save',
-      name: 'V2 精修定稿（母带送审版）',
+      name: 'V2 FFmpeg 1:1 旗舰定稿（libass + alimiter）',
       kind: 'manual'
     })
-    await mcp.callTool('set_ui_state', {
-      modal: 'versions',
-      toast: '已保存「V2 精修定稿」命名快照 — 即将执行工程健康体检与母带导出'
-    })
-    await sleep(1300)
-    await mcp.callTool('set_ui_state', { modal: 'none' })
-    await sleep(450)
 
-    // Step 7: 工程健康体检 + 双格式工程保存 (.dcut + .room)
     console.log('[8/9] 执行工程健康体检与双格式保存 (.dcut + .room)...')
     const healthRes = await mcp.callTool('project_health_check', {
       auto_fix: false,
       check_loudness: true
     })
-    await mcp.callTool('set_ui_state', {
-      modal: 'health',
-      toast: `工程体检完成：共检测 ${healthRes.parsed?.issues?.length ?? 0} 项提示，准备双格式保存并渲染母带`
-    })
-    await sleep(1100)
-    await mcp.callTool('set_ui_state', { modal: 'none' })
-    await sleep(350)
-
     await mcp.callTool('save_project', { path: DCUT_PROJECT_PATH })
     await mcp.callTool('save_project', { path: ROOM_PROJECT_PATH })
     console.log(`[8/9] 工程双格式已保存:\n  - ${DCUT_PROJECT_PATH}\n  - ${ROOM_PROJECT_PATH}`)
 
-    // Step 8: 异步发起导出 1080p 24fps H.264 高品质母带（-14.0 LUFS 标准化）并实时播报进度
-    console.log(`[9/9] 正在经由 DirectCut GPU 管线导出 1080p 24fps -14.0 LUFS 成品视频 -> ${FINAL_VIDEO_PATH}`)
+    console.log(`[9/9] 正在经由 DirectCut + FFmpeg 管线导出 1080p 24fps -14.0 LUFS 成片 -> ${FINAL_VIDEO_PATH}`)
     await mcp.callTool('set_ui_state', {
-      toast: '正在导出 1080p 24fps H.264 母带（-14.0 LUFS 响度标准化）...'
+      toast: '正在导出 1080p 24fps H.264 母带（libass 映画单行字幕 + FFmpeg alimiter 限幅）...'
     })
     const exportStartMs = Date.now()
     const exportStartRes = await mcp.callTool('export', {
@@ -1537,16 +1538,18 @@ async function main() {
       color_space: 'sdr',
       quality: 'high',
       include_audio: true,
-      loudness: -14.8,
+      loudness: -14.0,
+      mastering_engine: 'ffmpeg_avfilter',
+      subtitle_engine: 'ffmpeg_ass',
       wait: false
     })
     const jobId = exportStartRes.parsed?.job_id || ''
     let finalExportJob = exportStartRes.parsed || {}
     if (jobId && finalExportJob.status !== 'done') {
       let lastPct = -1
-      const deadline = Date.now() + 10 * 60 * 1000
+      const deadline = Date.now() + 20 * 60 * 1000
       while (Date.now() < deadline) {
-        await sleep(1500)
+        await sleep(2000)
         const stRes = await mcp.callTool('export_status', { action: 'status', job_id: jobId })
         const jobs = stRes.parsed?.exports || stRes.parsed?.jobs || (Array.isArray(stRes.parsed) ? stRes.parsed : [])
         const job = jobs.find((j) => j.job_id === jobId) || jobs[0] || stRes.parsed
@@ -1556,9 +1559,6 @@ async function main() {
           if (pct !== lastPct && (pct % 10 === 0 || pct >= 95)) {
             lastPct = pct
             console.log(`  [EXPORT] ${pct}% (${job.stage || job.raw_status || job.status})`)
-            await mcp.callTool('set_ui_state', {
-              toast: `正在导出 1080p 24fps 母带：${pct}%（${job.stage || 'Rendering'}）`
-            })
           }
           const rawSt = String(job.raw_status || job.status || '')
           if (rawSt === 'done') break
@@ -1651,9 +1651,10 @@ async function main() {
         resolution: '1920x1080',
         v1_clips: plan.v1Clips.length,
         v2_clips: plan.v2Clips.length,
+        v3_clips: plan.v3Clips.length,
+        v4_clips: plan.v4Clips.length,
         a1_clips: plan.a1Clips.length,
         a2_clips: plan.a2Clips.length,
-        titles: plan.titles.length,
         captions: plan.cues.length,
         markers: plan.markers
       },

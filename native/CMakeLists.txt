@@ -67,6 +67,7 @@ if(EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
         target_link_libraries(ffmpeg_libs INTERFACE
             "${FFMPEG_ROOT}/lib/avformat.lib"
             "${FFMPEG_ROOT}/lib/avcodec.lib"
+            "${FFMPEG_ROOT}/lib/avfilter.lib"
             "${FFMPEG_ROOT}/lib/avutil.lib"
             "${FFMPEG_ROOT}/lib/swscale.lib"
             "${FFMPEG_ROOT}/lib/swresample.lib"
@@ -74,11 +75,11 @@ if(EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
         file(GLOB FFMPEG_RUNTIME_DLLS "${FFMPEG_ROOT}/bin/*.dll")
     else()
         target_link_directories(ffmpeg_libs INTERFACE "${FFMPEG_ROOT}/lib")
-        target_link_libraries(ffmpeg_libs INTERFACE avformat avcodec avutil swscale swresample)
+        target_link_libraries(ffmpeg_libs INTERFACE avformat avcodec avfilter avutil swscale swresample)
     endif()
 elseif(NOT WIN32)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavutil libswscale libswresample)
+    pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavfilter libavutil libswscale libswresample)
     target_include_directories(ffmpeg_libs INTERFACE ${FFMPEG_INCLUDE_DIRS})
     target_link_directories(ffmpeg_libs INTERFACE ${FFMPEG_LIBRARY_DIRS})
     target_link_libraries(ffmpeg_libs INTERFACE ${FFMPEG_LIBRARIES})

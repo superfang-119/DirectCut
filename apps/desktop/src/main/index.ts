@@ -1516,6 +1516,8 @@ app.whenReady().then(() => {
         reframeY?: number
         upscaleFsr1?: boolean
         quality?: 'high' | 'web'
+        masteringEngine?: 'ffmpeg_avfilter' | 'native'
+        subtitleEngine?: 'native' | 'ffmpeg_ass'
         noAudio?: boolean
         outputPath?: string
       }
@@ -1555,6 +1557,8 @@ app.whenReady().then(() => {
       if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
       if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
       if (opts.quality) nativeOpts.quality = opts.quality
+      if (opts.masteringEngine) nativeOpts.masteringEngine = opts.masteringEngine
+      if (opts.subtitleEngine) nativeOpts.subtitleEngine = opts.subtitleEngine
       return addon.exportProjectAsync
         ? await addon.exportProjectAsync(roomJson, nativeOpts)
         : addon.exportProject(roomJson, nativeOpts)
@@ -1585,6 +1589,8 @@ app.whenReady().then(() => {
         reframeY?: number
         upscaleFsr1?: boolean
         quality?: 'high' | 'web'
+        masteringEngine?: 'ffmpeg_avfilter' | 'native'
+        subtitleEngine?: 'native' | 'ffmpeg_ass'
         noAudio?: boolean
         outputPath?: string
       }
@@ -1624,6 +1630,8 @@ app.whenReady().then(() => {
       if (typeof opts.reframeX === 'number') nativeOpts.reframeX = opts.reframeX
       if (typeof opts.reframeY === 'number') nativeOpts.reframeY = opts.reframeY
       if (opts.quality) nativeOpts.quality = opts.quality
+      if (opts.masteringEngine) nativeOpts.masteringEngine = opts.masteringEngine
+      if (opts.subtitleEngine) nativeOpts.subtitleEngine = opts.subtitleEngine
 
       const job = exportQueue.enqueue(roomJson, nativeOpts, {
         outputPath: targetOutputPath,
@@ -2389,6 +2397,7 @@ app.whenReady().then(() => {
     'apply_layout_and_reframe',
     'track_and_safe_zones',
     'multicam_edit',
+    'ffmpeg_filter',
     'set_transition',
     'set_grade',
     'set_captions',

@@ -76,7 +76,7 @@ export const STATIC_EDITOR_SYSTEM_PREFIX: string = [
     'If the user message is not about editing the video (a general question or chat), answer concisely in 1-2 sentences without inspecting media or mutating the timeline.',
   'Work inside the active draft sandbox so the editor can preview or play your changes onto the timeline as a single undo step. ' +
     'If the timeline already has clips, refine and preserve what works instead of wiping and rebuilding unless explicitly asked to start fresh. ' +
-    'Use library assets (list_media) plus DirectCut titles, 16 transitions, 18 WGSL FX (set_fx_stack), cubic Bezier keyframes (manage_keyframes), 14 looks, FlexCrop/layouts (apply_layout_and_reframe), safe-zone face avoidance & tracking (track_and_safe_zones), multicam (multicam_edit), audio levels, loudness, transcript editing and declarative timeline.md tools. ' +
+    'Use library assets (list_media) plus DirectCut titles, 16 transitions, 18 WGSL FX (set_fx_stack), cubic Bezier keyframes (manage_keyframes), 14 looks, FlexCrop/layouts/pixel-slot (apply_layout_and_reframe), native FFmpeg libavfilter/libass/alimiter/CLI graphs (ffmpeg_filter), safe-zone face avoidance & tracking (track_and_safe_zones), multicam (multicam_edit), audio levels, loudness, transcript editing and declarative timeline.md tools. ' +
     'Only call download_media for royalty-free/CC0 music or SFX when requested or clearly needed with an empty audio library, and always cite source & license at the end.',
   'Professional Editing Workflow (Strictly Follow):',
   '1. Inspect First (Zero Blind Editing): Always call get_project and list_media first. Use search_media to find shots by visual tags or spoken transcript. ' +
@@ -425,7 +425,8 @@ const MULTI_ACTION_READONLY_MAP: Readonly<Record<string, ReadonlySet<string>>> =
   manage_keyframes: new Set(['get', 'evaluate']),
   apply_layout_and_reframe: new Set(['list_layouts']),
   track_and_safe_zones: new Set(['analyze_safe_zones']),
-  multicam_edit: new Set(['list_groups'])
+  multicam_edit: new Set(['list_groups']),
+  ffmpeg_filter: new Set(['inspect_capabilities', 'list_presets'])
 }
 
 /** Tools that count as post-mutation self-verification */

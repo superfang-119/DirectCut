@@ -481,6 +481,12 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
         d["multicam_group_id"] = *c.multicam_group_id;
         if (c.multicam_angle_index.has_value()) d["multicam_angle_index"] = *c.multicam_angle_index;
     }
+    if (c.ffmpeg_vf.has_value() && !c.ffmpeg_vf->empty()) {
+        d["ffmpeg_vf"] = *c.ffmpeg_vf;
+    }
+    if (c.ffmpeg_af.has_value() && !c.ffmpeg_af->empty()) {
+        d["ffmpeg_af"] = *c.ffmpeg_af;
+    }
     return d;
 }
 
@@ -624,7 +630,10 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
         {"folders", folders_j},
         {"hidden_media", hidden_j},
         {"caption_fixes", cap_fixes_j},
-        {"multicam_groups", mc_groups_j}
+        {"multicam_groups", mc_groups_j},
+        {"master_ffmpeg_vf", p.master_ffmpeg_vf.has_value() ? nlohmann::json(*p.master_ffmpeg_vf) : nlohmann::json(nullptr)},
+        {"master_ffmpeg_af", p.master_ffmpeg_af.has_value() ? nlohmann::json(*p.master_ffmpeg_af) : nlohmann::json(nullptr)},
+        {"subtitle_render_engine", p.subtitle_render_engine.value_or("native")}
     };
 }
 

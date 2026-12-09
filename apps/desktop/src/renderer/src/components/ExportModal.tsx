@@ -99,6 +99,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [reframeY, setReframeY] = useState(0.5)
   const [upscaleFsr1, setUpscaleFsr1] = useState(true)
   const [loudnessIdx, setLoudnessIdx] = useState(1) // Default -14 LUFS
+  const [ffmpegLimiter, setFfmpegLimiter] = useState(true)
+  const [subtitleEngine, setSubtitleEngine] = useState<'native' | 'ffmpeg_ass'>(() =>
+    project.subtitleRenderEngine === 'ffmpeg_ass' ? 'ffmpeg_ass' : 'native'
+  )
   const [rangeOnly, setRangeOnly] = useState(false)
   const [previewTime, setPreviewTime] = useState(() => Math.max(0, Math.min(totalDur, initialTimeSec)))
   const [previewPlaying, setPreviewPlaying] = useState(false)
@@ -394,6 +398,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         reframeX,
         reframeY,
         upscaleFsr1,
+        masteringEngine: (ffmpegLimiter ? 'ffmpeg_avfilter' : 'native') as 'ffmpeg_avfilter' | 'native',
+        subtitleEngine,
         ...(fullOutputPath ? { outputPath: fullOutputPath } : {})
       }
 
@@ -797,10 +803,27 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </>
             )}
 
+            <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
+              <span style={{ color: 'var(--text-dim)' }}>{language === 'zh-CN' ? '字幕引擎' : 'Subtitle Engine'}</span>
+              <select
+                className="search-box"
+                style={{ margin: 0 }}
+                value={subtitleEngine}
+                onChange={(e) => setSubtitleEngine(e.target.value as 'native' | 'ffmpeg_ass')}
+              >
+                <option value="native">{language === 'zh-CN' ? '原生 GPU Canvas 字幕' : 'Native GPU Canvas'}</option>
+                <option value="ffmpeg_ass">{language === 'zh-CN' ? 'FFmpeg libass 映画烧录' : 'FFmpeg libass Burn-in'}</option>
+              </select>
+            </div>
+
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
                 <input type="checkbox" checked={upscaleFsr1} onChange={(e) => setUpscaleFsr1(e.target.checked)} />
                 <span>{ex.exportFsr1}</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
+                <input type="checkbox" checked={ffmpegLimiter} onChange={(e) => setFfmpegLimiter(e.target.checked)} />
+                <span>{language === 'zh-CN' ? 'FFmpeg 真峰值限幅 (alimiter)' : 'FFmpeg True-Peak Limiter'}</span>
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
                 <input type="checkbox" checked={noAudio} onChange={(e) => setNoAudio(e.target.checked)} />

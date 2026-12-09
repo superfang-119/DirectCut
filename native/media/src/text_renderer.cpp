@@ -2016,7 +2016,8 @@ const std::vector<CaptionPresetSpec>& list_caption_presets() {
         {"retro_arcade",    "Retro Arcade",    "Consolas",           true,  {0.25, 1.00, 0.45, 1.0}, {1.00, 0.88, 0.15, 1.0}, true,  6.0, {0.04, 0.06, 0.04, 1.0}, true,  {0.05, 0.05, 0.08, 0.86}, 6.0,  "word_pop"},
         {"pastel_soft",     "Pastel Soft",     "Microsoft YaHei UI", true,  {0.34, 0.16, 0.30, 1.0}, {0.88, 0.26, 0.54, 1.0}, false, 0.0, {1.00, 1.00, 1.00, 1.0}, true,  {0.99, 0.88, 0.92, 0.92}, 22.0, "pop"},
         {"cyber_cyan",      "Cyber Cyan",      "Microsoft YaHei UI", true,  {0.18, 0.96, 1.00, 1.0}, {1.00, 0.24, 0.68, 1.0}, true,  4.0, {0.02, 0.14, 0.22, 1.0}, true,  {0.03, 0.06, 0.12, 0.86}, 10.0, "karaoke_pulse"},
-        {"editorial_serif", "Editorial Serif", "Georgia",            false, {0.98, 0.96, 0.90, 1.0}, {0.96, 0.78, 0.36, 1.0}, true,  3.0, {0.06, 0.06, 0.06, 0.9}, false, {0.08, 0.08, 0.08, 0.65}, 8.0,  "fade_up"}
+        {"editorial_serif", "Editorial Serif", "Georgia",            false, {0.98, 0.96, 0.90, 1.0}, {0.96, 0.78, 0.36, 1.0}, true,  3.0, {0.06, 0.06, 0.06, 0.9}, false, {0.08, 0.08, 0.08, 0.65}, 8.0,  "fade_up"},
+        {"cinema_clean",    "Cinema Clean",    "HarmonyOS Sans SC",  true,  {1.00, 1.00, 1.00, 1.0}, {1.00, 1.00, 1.00, 1.0}, true,  3.5, {0.00, 0.00, 0.00, 1.0}, false, {0.00, 0.00, 0.00, 0.0},  0.0,  "none"}
     };
     return kSpecs;
 }
@@ -2138,8 +2139,6 @@ std::string semantic_wrap_subtitle_text(const std::string& text, size_t max_unit
 }
 
 namespace {
-std::vector<SubtitleCue> collect_project_export_cues(const Project& project, bool apply_fixes);
-
 std::pair<double, double> anchor_to_xy(const std::optional<std::string>& anchor, double fallback_y) {
     const double fy = std::clamp(fallback_y, 0.10, 0.95);
     if (!anchor.has_value() || anchor->empty() || *anchor == "bottom_center") return {0.50, fy};
@@ -2273,7 +2272,9 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const bool has_custom_preset = style.preset.has_value() && !style.preset->empty() && *style.preset != "default";
 
     std::string display_text = cue.text;
-    const size_t wrap_limit = (out_width < out_height) ? 18u : 28u;
+    const bool eff_pill = style.pill_bg.value_or(preset.pill_bg);
+    const bool clean_single_line = (preset.id == "cinema_clean" || (!eff_pill && out_width >= out_height));
+    const size_t wrap_limit = (out_width < out_height) ? 18u : (clean_single_line ? 44u : 34u);
     display_text = semantic_wrap_subtitle_text(display_text, wrap_limit);
 
     if (style.bilingual_enabled.value_or(false) && style.bilingual_lines.has_value() && !style.bilingual_lines->empty()) {
@@ -2453,6 +2454,8 @@ std::string format_subtitle_timestamp(double sec, char decimal_sep) {
     return oss.str();
 }
 
+} // namespace
+
 std::vector<SubtitleCue> collect_project_export_cues(const Project& project, bool apply_fixes) {
     std::vector<SubtitleCue> cues;
     if (project.captions.has_value() && !project.captions->overrides.empty()) {
@@ -2555,8 +2558,6 @@ std::vector<SubtitleCue> collect_project_export_cues(const Project& project, boo
     std::sort(cues.begin(), cues.end(), [](const SubtitleCue& a, const SubtitleCue& b) { return a.start < b.start; });
     return cues;
 }
-
-} // namespace
 
 std::vector<SubtitleCue> parse_subtitle_text(const std::string& content) {
     std::string text = content;

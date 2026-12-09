@@ -204,9 +204,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [modelProgressMap, setModelProgressMap] = useState<Record<string, ModelDownloadProgress>>({})
   const [modelBusyId, setModelBusyId] = useState<string | null>(null)
 
-  // Updates tab state
+  // Updates & Engine tab state
   const [updater, setUpdater] = useState<UpdaterStatus | null>(null)
   const [updaterBusy, setUpdaterBusy] = useState(false)
+  const [engineStatus, setEngineStatus] = useState<{
+    ffmpegVersion?: string
+    avfilterAvailable?: boolean
+    libassAvailable?: boolean
+    ffmpegCliPath?: string
+  } | null>(null)
 
   useEffect(() => {
     setActiveTab(initialTab)
@@ -282,6 +288,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (activeTab !== 'updates') return
     void window.directCut?.getUpdaterStatus?.().then((st) => st && setUpdater(st))
+    void window.directCut?.getEngineStatus?.().then((es) => es && setEngineStatus(es))
     const off = window.directCut?.onUpdaterStatus?.((st) => setUpdater(st))
     return () => off?.()
   }, [activeTab])
@@ -1209,6 +1216,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? 'DirectCut 桌面核心基于 C++20、wgpu-native WGSL GPU 合成器、WASAPI 音频引擎与 FFmpeg 9.1（LGPL 2.1+ 动态链接许可）构建。'
                     : 'DirectCut is built with C++20, wgpu-native WGSL GPU compositor, native audio engine, and FFmpeg 9.1 dynamically linked under LGPL 2.1+.'}
                 </div>
+                {engineStatus && (
+                  <div className="mono" style={{ marginTop: 8, fontSize: 11, color: 'var(--text-dim)', lineHeight: 1.6 }}>
+                    <div>
+                      FFmpeg {engineStatus.ffmpegVersion || '9.1'} · libavfilter:{' '}
+                      {engineStatus.avfilterAvailable ? 'READY' : 'N/A'} · libass:{' '}
+                      {engineStatus.libassAvailable ? 'READY' : 'N/A'}
+                    </div>
+                    {engineStatus.ffmpegCliPath && (
+                      <div style={{ wordBreak: 'break-all', opacity: 0.85 }}>CLI: {engineStatus.ffmpegCliPath}</div>
+                    )}
+                  </div>
+                )}
                 <div className="settings-links-row" style={{ marginTop: 8 }}>
                   <button
                     type="button"

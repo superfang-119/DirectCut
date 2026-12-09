@@ -52,14 +52,15 @@ nlohmann::json make_tool(
 
 const std::string& McpEngine::instructions() {
     static const std::string kInstructions =
-        "DirectCut is an AI-native cross-platform video editor where 100% of software capabilities (82 MCP tools) are agent-controllable. Times are in seconds. "
+        "DirectCut is an AI-native cross-platform video editor where 100% of software capabilities (83 MCP tools) are agent-controllable. Times are in seconds. "
         "Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... "
         "A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. "
         "Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath (and trims/cleans linked audio). "
         "Start with get_workspace_state, get_project and list_media (or call load_demo_media for built-in MiniMax H3 samples). "
         "Use set_fx_stack for 18 real-time WGSL visual FX, set_transition for 16 cinematic transitions, list_looks & set_grade for 14 film looks + .cube LUTs, "
-        "set_captions for 18 viral caption templates / 5 motions / 3x3 anchors / bilingual staleness tracking, manage_keyframes for 9-property cubic Bezier keyframes (exact de Casteljau split), "
-        "apply_layout_and_reframe for FlexCrop / BackgroundFill / 8 named split-PiP-grid layouts / Auto-Reframe, track_and_safe_zones for 18x32 face-avoiding safe zones & two-level pyramid NCC tracking, "
+        "set_captions for 19 viral caption templates (including borderless cinema_clean) / 5 motions / 3x3 anchors / pill background / bilingual subtitles, manage_keyframes for 9-property cubic Bezier keyframes (exact de Casteljau split), "
+        "apply_layout_and_reframe for FlexCrop / BackgroundFill / 8 named split-PiP-grid layouts / Auto-Reframe / exact pixel-slot PiP & circle placement (set_pixel_slot), ffmpeg_filter for native FFmpeg libavfilter video/audio filters, broadcast alimiter, libass subtitle burn-in and controlled CLI graphs, "
+        "track_and_safe_zones for 18x32 face-avoiding safe zones & two-level pyramid NCC tracking, "
         "and multicam_edit for 3-tier timecode/clock/audio-NCC sync & reversible live camera switching. "
         "Use script_edit for frame-free timeline.md read/plan/apply editing, transcript_edit for word-level deletion/filler cleanup/silence compression (linked A/V), "
         "verify_export_qa for single-pass export black/freeze/silence/clipping QA, view_contact_sheet for labeled multi-frame contact sheets, manage_versions for named/auto snapshots, "
@@ -216,7 +217,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"outline", bool_prop("Enable/disable caption outline (also accepts legacy numeric stroke width).")},
             {"outline_width", num_prop("Caption outline stroke width in px (0..40, default 5 when outline is on).")},
             {"outline_color", str_prop("Caption outline hex color, e.g. #000000.")},
-            {"preset", {{"type", "string"}, {"enum", {"default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean", "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream", "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft", "cyber_cyan", "editorial_serif"}}}},
+            {"preset", {{"type", "string"}, {"enum", {"default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean", "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream", "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft", "cyber_cyan", "editorial_serif", "cinema_clean"}}}},
             {"motion", {{"type", "string"}, {"enum", {"none", "fade_up", "pop", "word_pop", "karaoke_pulse"}}}},
             {"anchor", {{"type", "string"}, {"enum", {"top_left", "top_center", "top_right", "middle_left", "center", "middle_right", "bottom_left", "bottom_center", "bottom_right"}}}},
             {"pill_bg", bool_prop("Enable rounded pill box background behind captions.")},
@@ -361,6 +362,8 @@ nlohmann::json McpEngine::tool_definitions() {
             {"range_only", bool_prop("Export only the in/out range.")},
             {"reframe_x", num_prop("Crop focus X 0..1 (default 0.5).")},
             {"reframe_y", num_prop("Crop focus Y 0..1 (default 0.5).")},
+            {"mastering_engine", {{"type", "string"}, {"enum", {"ffmpeg_avfilter", "native"}}, {"description", "Audio mastering peak limiter engine: ffmpeg_avfilter (default, applies FFmpeg alimiter lookahead brickwall ceiling) or native."}}},
+            {"subtitle_engine", {{"type", "string"}, {"enum", {"native", "ffmpeg_ass"}}, {"description", "Subtitle burn-in engine: ffmpeg_ass (FFmpeg libass crisp single-line cinema rendering) or native."}}},
             {"wait", bool_prop("Wait until export finishes.")}
         }));
 
@@ -930,14 +933,19 @@ nlohmann::json McpEngine::tool_definitions() {
         },
         {"action", "clip_id"}));
 
-    arr.push_back(make_tool("apply_layout_and_reframe", "FlexCrop, BackgroundFill, 8 named layouts & Auto-Reframe",
-        "Lists or applies 8 named multi-track layouts (split_2h, split_2v, pip_br/bl/tr/tl, grid_2x2, side_by_side_3), configures per-clip FlexCrop (4-edge crop + anti-aliased rounded corners), sets blurred/solid BackgroundFill, or computes dynamic subject Auto-Reframe keyframes.",
+    arr.push_back(make_tool("apply_layout_and_reframe", "FlexCrop, BackgroundFill, 8 named layouts, pixel-slot & Auto-Reframe",
+        "Lists or applies 8 named multi-track layouts (split_2h, split_2v, pip_br/bl/tr/tl, grid_2x2, side_by_side_3), configures per-clip FlexCrop, computes exact canvas pixel slots (set_pixel_slot for rect/circle/rounded PiP), sets blurred/solid BackgroundFill, or computes Auto-Reframe keyframes.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list_layouts", "set_flex_crop", "set_background_fill", "apply_named_layout", "auto_reframe"}}}},
-            {"clip_id", str_prop("Target clip id (for set_flex_crop, set_background_fill or auto_reframe).")},
+            {"action", {{"type", "string"}, {"enum", {"list_layouts", "set_flex_crop", "set_background_fill", "apply_named_layout", "auto_reframe", "set_pixel_slot"}}}},
+            {"clip_id", str_prop("Target clip id (for set_flex_crop, set_background_fill, set_pixel_slot or auto_reframe).")},
             {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional ordered clip ids for apply_named_layout."}}},
             {"layout", {{"type", "string"}, {"enum", {"split_2h", "split_2v", "pip_br", "pip_bl", "pip_tr", "pip_tl", "grid_2x2", "side_by_side_3"}}}},
             {"time", num_prop("Timeline time to select active multi-track clips for apply_named_layout (default playhead).")},
+            {"x", num_prop("Pixel slot top-left X coordinate on canvas (for set_pixel_slot).")},
+            {"y", num_prop("Pixel slot top-left Y coordinate on canvas (for set_pixel_slot).")},
+            {"width", num_prop("Pixel slot width in px (for set_pixel_slot; circle uses this as diameter).")},
+            {"height", num_prop("Pixel slot height in px (for set_pixel_slot).")},
+            {"focus_y", num_prop("Vertical crop focus 0..1 when cropping tall/wide sources in set_pixel_slot (default 0.35).")},
             {"top", num_prop("FlexCrop top edge fraction 0..0.49.")},
             {"bottom", num_prop("FlexCrop bottom edge fraction 0..0.49.")},
             {"left", num_prop("FlexCrop left edge fraction 0..0.49.")},
@@ -949,7 +957,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"dim", num_prop("BackgroundFill dim darkening factor 0..1 (default 0.25).")},
             {"color", str_prop("BackgroundFill solid color hex (#RRGGBB).")},
             {"target_aspect", num_prop("Auto-Reframe target aspect ratio (e.g. 0.5625 for 9:16).")},
-            {"shape", {{"type", "string"}, {"enum", {"vertical", "square", "portrait", "landscape"}}}},
+            {"shape", {{"type", "string"}, {"enum", {"vertical", "square", "portrait", "landscape", "rect", "circle", "rounded"}}}},
             {"sample_step_sec", num_prop("Auto-Reframe sampling interval in seconds (default 0.5).")},
             {"ema_alpha", num_prop("Auto-Reframe EMA smoothing alpha 0.05..1 (default 0.30).")},
             {"dry_run", bool_prop("Compute Auto-Reframe keyframes without modifying the project (default false).")}
@@ -995,6 +1003,29 @@ nlohmann::json McpEngine::tool_definitions() {
             {"angle_index", int_prop("0-based target camera angle index (for switch_cam).")},
             {"time", num_prop("Timeline timestamp at which to switch camera angle (default playhead).")},
             {"keep_master_audio", bool_prop("Keep master angle audio continuous across camera cuts (default true).")}
+        },
+        {"action"}));
+
+    // 83: Native FFmpeg libavfilter, libass & Controlled CLI Filter Graph
+    arr.push_back(make_tool("ffmpeg_filter", "Native FFmpeg libavfilter, libass & controlled CLI graphs",
+        "Inspects linked FFmpeg 9.1 libavfilter/libass/CLI capabilities, lists built-in broadcast/cinema filter presets, binds per-clip or project-master FFmpeg video/audio filtergraphs, selects the subtitle burn-in engine (native vs ffmpeg_ass), or executes controlled local FFmpeg filter_complex graphs.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"inspect_capabilities", "list_presets", "set_clip_filter", "set_master_filter", "set_subtitle_engine", "run_graph"}}}},
+            {"clip_id", str_prop("Target clip id (for set_clip_filter).")},
+            {"vf", str_prop("FFmpeg video filter description or preset id (pass \"none\" or \"\" with clear to remove).")},
+            {"af", str_prop("FFmpeg audio filter description or preset id (pass \"none\" or \"\" with clear to remove).")},
+            {"clear", bool_prop("Clear existing FFmpeg filter(s) on the target clip or project master.")},
+            {"engine", {{"type", "string"}, {"enum", {"native", "ffmpeg_ass"}}, {"description", "Subtitle rendering engine for set_subtitle_engine."}}},
+            {"inputs", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Ordered local media input file paths for run_graph."}}},
+            {"filter_complex", str_prop("Validated FFmpeg filter_complex string for run_graph.")},
+            {"maps", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Stream mapping labels for run_graph (e.g. [vout], 0:a?)."}}},
+            {"output_path", str_prop("Local output file path for run_graph (optional; auto-generated in Exports if omitted).")},
+            {"video_codec", str_prop("Video encoder for run_graph (e.g. h264_nvenc, prores, copy).")},
+            {"audio_codec", str_prop("Audio encoder for run_graph (e.g. aac, pcm_s24le, copy).")},
+            {"fps", num_prop("Output frame rate override for run_graph.")},
+            {"bitrate_kbps", int_prop("Video bitrate in kbps for run_graph.")},
+            {"extra_output_args", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Safe allowlisted output flags for run_graph (e.g. -pix_fmt yuv420p -shortest)."}}},
+            {"timeout_sec", int_prop("Timeout in seconds for run_graph (1..600, default 180).")}
         },
         {"action"}));
 

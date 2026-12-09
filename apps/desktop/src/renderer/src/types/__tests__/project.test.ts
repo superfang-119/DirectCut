@@ -1193,7 +1193,7 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
     assert.equal(about.name, 'DirectCut')
     assert.equal(about.repository, 'https://github.com/superfang-119/OpenEditroom')
     assert.equal(about.version, '2.0.0')
-    assert.equal(about.mcp_tools, 82)
+    assert.equal(about.mcp_tools, 83)
     assert.equal(about.ffmpeg_lgpl_dynamic, true)
 
     const validShortcutIds = new Set([
@@ -1705,7 +1705,8 @@ describe('Wave 2 (v2.0.0) Creative Suite: 18 FX, 16 transitions, 14 looks, 18 ca
       assert.ok(BUILTIN_LOOK_NAMES.includes(stock), `Missing Wave 2 film stock ${stock}`)
     }
 
-    assert.equal(CAPTION_STYLE_PRESETS.length, 18)
+    assert.equal(CAPTION_STYLE_PRESETS.length, 19)
+    assert.ok(CAPTION_STYLE_PRESETS.some((p) => p.id === 'cinema_clean'))
     assert.equal(CAPTION_MOTIONS.length, 5)
     assert.equal(CAPTION_ANCHORS.length, 9)
     assert.equal(NAMED_LAYOUT_PRESETS.length, 8)
@@ -1917,7 +1918,7 @@ describe('Wave 2 (v2.0.0) Creative Suite: 18 FX, 16 transitions, 14 looks, 18 ca
     assert.equal(blocked.project.clips[0].sourceStart, 2.0)
   })
 
-  it('classifies Wave 2 MCP tools #78-#82 read-only vs mutating actions accurately in auto-verify state machine', () => {
+  it('classifies Wave 2 MCP tools #78-#83 read-only vs mutating actions accurately in auto-verify state machine', () => {
     const smRead = createAutoVerifyStateMachine()
     smRead.recordToolCall('set_fx_stack', { action: 'list_presets' }, true)
     smRead.recordToolCall('set_fx_stack', { action: 'get' }, true)
@@ -1926,6 +1927,8 @@ describe('Wave 2 (v2.0.0) Creative Suite: 18 FX, 16 transitions, 14 looks, 18 ca
     smRead.recordToolCall('apply_layout_and_reframe', { action: 'list_layouts' }, true)
     smRead.recordToolCall('track_and_safe_zones', { action: 'analyze_safe_zones' }, true)
     smRead.recordToolCall('multicam_edit', { action: 'list_groups' }, true)
+    smRead.recordToolCall('ffmpeg_filter', { action: 'inspect_capabilities' }, true)
+    smRead.recordToolCall('ffmpeg_filter', { action: 'list_presets' }, true)
     assert.equal(smRead.evaluateBeforeFinish().needsVerification, false)
 
     for (const [tool, act] of [
@@ -1933,7 +1936,10 @@ describe('Wave 2 (v2.0.0) Creative Suite: 18 FX, 16 transitions, 14 looks, 18 ca
       ['manage_keyframes', 'set'],
       ['apply_layout_and_reframe', 'apply_named_layout'],
       ['track_and_safe_zones', 'apply_caption_avoidance'],
-      ['multicam_edit', 'switch_cam']
+      ['multicam_edit', 'switch_cam'],
+      ['ffmpeg_filter', 'set_clip_filter'],
+      ['ffmpeg_filter', 'set_master_filter'],
+      ['ffmpeg_filter', 'set_subtitle_engine']
     ] as const) {
       const sm = createAutoVerifyStateMachine()
       sm.recordToolCall(tool, { action: act }, true)
@@ -2086,5 +2092,23 @@ describe('Wave 2 (v2.0.0) Creative Suite: 18 FX, 16 transitions, 14 looks, 18 ca
     const clampedNorm = normalizeLoadedProject(clampProj)
     assert.equal(clampedNorm.clips[0].flexCrop?.cornerRadius, 0.5)
     assert.equal(clampedNorm.captions?.style.pillRadius, 64)
+
+    // 8. FFmpeg clip/master filters & subtitleRenderEngine normalize cleanly and survive copy/paste attributes
+    const ffProj: Project = {
+      ...makeDefaultProject(),
+      masterFfmpegVf: 'cinema_sharpen',
+      masterFfmpegAf: 'broadcast_limiter',
+      subtitleRenderEngine: 'ffmpeg_ass'
+    }
+    ffProj.clips[0] = { ...ffProj.clips[0], id: 'ff1', ffmpegVf: 'cinema_optics_subtle', ffmpegAf: 'broadcast_voice' }
+    ffProj.clips[1] = { ...ffProj.clips[1], id: 'ff2', ffmpegVf: 'none', ffmpegAf: '' }
+    const ffNorm = normalizeLoadedProject(ffProj)
+    assert.equal(ffNorm.masterFfmpegVf, 'cinema_sharpen')
+    assert.equal(ffNorm.masterFfmpegAf, 'broadcast_limiter')
+    assert.equal(ffNorm.subtitleRenderEngine, 'ffmpeg_ass')
+    assert.equal(ffNorm.clips[0].ffmpegVf, 'cinema_optics_subtle')
+    assert.equal(ffNorm.clips[0].ffmpegAf, 'broadcast_voice')
+    assert.equal('ffmpegVf' in ffNorm.clips[1], false)
+    assert.equal('ffmpegAf' in ffNorm.clips[1], false)
   })
 })

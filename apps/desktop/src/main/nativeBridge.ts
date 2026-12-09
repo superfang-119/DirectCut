@@ -11,6 +11,10 @@ export interface NativeEngineStatus {
   gpuError: string
   audioAvailable: boolean
   version: string
+  ffmpegVersion?: string
+  avfilterAvailable?: boolean
+  libassAvailable?: boolean
+  ffmpegCliPath?: string
 }
 
 export interface NativeProbeMedia {
@@ -144,7 +148,17 @@ export interface NativeAutoEditResult {
 }
 
 interface CoreAddonModule {
-  getCoreInfo: () => { version: string; gpuEngine: string; mediaEngine: string; audioEngine: string; mcpTools?: number }
+  getCoreInfo: () => {
+    version: string
+    gpuEngine: string
+    mediaEngine: string
+    audioEngine: string
+    mcpTools?: number
+    ffmpegVersion?: string
+    avfilterAvailable?: boolean
+    libassAvailable?: boolean
+    ffmpegCliPath?: string
+  }
   initEngine: (shaderDir: string) => {
     gpuAvailable: boolean
     deviceName: string
@@ -308,7 +322,11 @@ export function getNativeAddon(): CoreAddonModule | null {
       backendName: init.backendName,
       gpuError: init.gpuError,
       audioAvailable: init.audioAvailable,
-      version: info.version
+      version: info.version,
+      ffmpegVersion: info.ffmpegVersion,
+      avfilterAvailable: info.avfilterAvailable,
+      libassAvailable: info.libassAvailable,
+      ffmpegCliPath: info.ffmpegCliPath
     }
     return loadedAddon
   } catch (err) {

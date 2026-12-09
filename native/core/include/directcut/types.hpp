@@ -768,7 +768,7 @@ struct CaptionStyle {
             "default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean",
             "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream",
             "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft",
-            "cyber_cyan", "editorial_serif"
+            "cyber_cyan", "editorial_serif", "cinema_clean"
         };
         return kPresets;
     }
@@ -940,6 +940,8 @@ struct Clip {
     std::optional<BackgroundFill> background_fill;
     std::optional<std::string> multicam_group_id;
     std::optional<int> multicam_angle_index;
+    std::optional<std::string> ffmpeg_vf; // per-clip libavfilter video filtergraph / preset
+    std::optional<std::string> ffmpeg_af; // per-clip libavfilter audio filtergraph / preset
     nlohmann::json extra_fields = nlohmann::json::object();
 
     double end() const { return start + duration; }
@@ -1038,6 +1040,9 @@ struct Project {
     std::optional<std::map<std::string, std::vector<AssetCaptionFix>>> asset_caption_fixes;
     std::optional<std::vector<MagicHistoryEntry>> magic_history;
     std::optional<std::vector<MulticamGroup>> multicam_groups;
+    std::optional<std::string> master_ffmpeg_vf;       // project master FFmpeg VF (e.g. "none" or filtergraph)
+    std::optional<std::string> master_ffmpeg_af;       // project master FFmpeg AF (e.g. "none" or filtergraph)
+    std::optional<std::string> subtitle_render_engine; // ""|"native"|"ffmpeg_ass"
     nlohmann::json extra_fields = nlohmann::json::object();
 
     static Project make_default() {
@@ -1392,5 +1397,104 @@ struct SavedDocument {
     Project project = Project::make_default();
     nlohmann::json extra_fields = nlohmann::json::object();
 };
+
+struct PixelSlotSpec {
+    double x = 0.0;
+    double y = 0.0;
+    double width = 320.0;
+    double height = 320.0;
+    std::string shape = "rect"; // rect|circle|rounded
+    double corner_radius = 0.0; // normalized 0..0.5 when shape=="rounded"
+    double focus_y = 0.35;      // 0..1 vertical focus when top/bottom cropped
+};
+
+struct PixelSlotPlacement {
+    ClipTransform transform;
+    FlexCrop flex_crop;
+    double actual_x = 0.0;
+    double actual_y = 0.0;
+    double actual_width = 0.0;
+    double actual_height = 0.0;
+};
+
+inline PixelSlotPlacement compute_pixel_slot_placement(
+    double canvas_w,
+    double canvas_h,
+    double src_w,
+    double src_h,
+    const PixelSlotSpec& spec) {
+    PixelSlotPlacement out;
+    const double cw = std::max(1.0, canvas_w);
+    const double ch = std::max(1.0, canvas_h);
+    const double sw = std::max(1.0, src_w);
+    const double sh = std::max(1.0, src_h);
+    const double w = std::max(1.0, spec.width);
+    const double h = (spec.shape == "circle") ? w : std::max(1.0, spec.height);
+
+    const double dst_aspect = cw / ch;
+    const double src_aspect = sw / sh;
+    const double slot_aspect = w / h;
+
+    const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
+    const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
+
+    FlexCrop crop;
+    if (src_aspect > slot_aspect) {
+        const double vis_u = std::clamp(slot_aspect / src_aspect, 0.02, 1.0);
+        const double side = std::clamp(0.5 * (1.0 - vis_u), 0.0, 0.49);
+        crop.left = side;
+        crop.right = side;
+        crop.top = 0.0;
+        crop.bottom = 0.0;
+    } else if (src_aspect < slot_aspect) {
+        const double vis_v = std::clamp(src_aspect / slot_aspect, 0.02, 1.0);
+        const double total_v = 1.0 - vis_v;
+        const double fy = std::clamp(spec.focus_y, 0.0, 1.0);
+        double t = std::clamp(fy * total_v, 0.0, total_v);
+        double b = std::clamp(total_v - t, 0.0, total_v);
+        t = std::clamp(t, 0.0, 0.49);
+        b = std::clamp(b, 0.0, 0.49);
+        crop.left = 0.0;
+        crop.right = 0.0;
+        crop.top = t;
+        crop.bottom = b;
+    }
+    if (spec.shape == "circle") {
+        crop.corner_radius = 0.5;
+    } else if (spec.shape == "rounded") {
+        crop.corner_radius = std::clamp(spec.corner_radius, 0.0, 0.5);
+    } else {
+        crop.corner_radius = 0.0;
+    }
+
+    const double vis_u = std::max(1e-5, 1.0 - crop.left - crop.right);
+    const double vis_v = std::max(1e-5, 1.0 - crop.top - crop.bottom);
+    const double target_wf = w / cw;
+    const double target_hf = h / ch;
+
+    const double sx_total = target_wf / (vis_u * fit_sx);
+    const double sy_total = target_hf / (vis_v * fit_sy);
+
+    ClipTransform tf;
+    tf.scale = sx_total;
+    tf.scale_x = 1.0;
+    tf.scale_y = (std::abs(sy_total - sx_total) < 1e-6) ? 1.0 : (sy_total / std::max(1e-5, sx_total));
+
+    const double crop_cx = 0.5 * (crop.left + (1.0 - crop.right));
+    const double crop_cy = 0.5 * (crop.top + (1.0 - crop.bottom));
+    const double slot_cx = (spec.x + 0.5 * w) / cw;
+    const double slot_cy = (spec.y + 0.5 * h) / ch;
+
+    tf.x = (slot_cx - 0.5) - (crop_cx - 0.5) * fit_sx * tf.scale * tf.scale_x;
+    tf.y = (slot_cy - 0.5) - (crop_cy - 0.5) * fit_sy * tf.scale * tf.scale_y;
+
+    out.transform = tf;
+    out.flex_crop = crop;
+    out.actual_width = vis_u * fit_sx * tf.scale * tf.scale_x * cw;
+    out.actual_height = vis_v * fit_sy * tf.scale * tf.scale_y * ch;
+    out.actual_x = (0.5 + tf.x + (crop.left - 0.5) * fit_sx * tf.scale * tf.scale_x) * cw;
+    out.actual_y = (0.5 + tf.y + (crop.top - 0.5) * fit_sy * tf.scale * tf.scale_y) * ch;
+    return out;
+}
 
 } // namespace directcut

@@ -350,12 +350,13 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       'manage_keyframes',
       'apply_layout_and_reframe',
       'track_and_safe_zones',
-      'multicam_edit'
+      'multicam_edit',
+      'ffmpeg_filter'
     ]
     const missingTools = requiredV20Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_82',
-      toolCount === 82 && missingTools.length === 0,
+      'MCP.tools_list_83',
+      toolCount === 83 && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
 
@@ -728,7 +729,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         !uiHealth.isError &&
         !uiMagic.isError &&
         wsSys?.version === '2.0.0' &&
-        wsSys?.tool_count === 82 &&
+        wsSys?.tool_count === 83 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -3931,9 +3932,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     const staleAfterEdit = capMutateText.parsed?.translation_stale === true
     const fpAfterEdit = String(capMutateText.parsed?.source_fingerprint || '')
     assertCheck(
-      'V200.captions_18_presets_pill_motion_cjk_and_bilingual_fp',
+      'V200.captions_19_presets_pill_motion_cjk_and_bilingual_fp',
       !capPresets.isError &&
-        Number(capPresets.parsed?.count ?? 0) === 18 &&
+        Number(capPresets.parsed?.count ?? 0) === 19 &&
         !capSetup.isError &&
         /^cap_[0-9a-f]{8}$/.test(fpFresh) &&
         !staleBeforeEdit &&
@@ -4349,20 +4350,99 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       `host=${badHost.status} origin=${badOrigin.status} get=${badMethod.status} path=${badPath.status} large=${tooLargeStatus} ssrf=${ssrfLoopbackHttps.isError}/${ssrfLoopbackHttp.isError}`
     )
 
-    // 13. Mandatory Hard Gate: 100% of all 82 advertised MCP tools MUST be called & verified
+    // 12b. #83 ffmpeg_filter (inspect/presets/clip/master/subtitle_engine/run_graph) + #80 set_pixel_slot + libass/alimiter export
+    {
+      const ffCaps = await callTool('ffmpeg_filter', { action: 'inspect_capabilities' })
+      const ffPresets = await callTool('ffmpeg_filter', { action: 'list_presets' })
+      const projAfterMulticam = (await callTool('get_project', {})).parsed
+      const anyVClip = (projAfterMulticam?.clips || []).find((c) => c.kind === 'video') || (projAfterMulticam?.clips || [])[0]
+      let slotRes = null
+      let clipFfRes = null
+      if (anyVClip?.id) {
+        slotRes = await callTool('apply_layout_and_reframe', {
+          action: 'set_pixel_slot',
+          clip_id: anyVClip.id,
+          shape: 'circle',
+          x: 1360,
+          y: 74,
+          width: 340,
+          height: 340
+        })
+        clipFfRes = await callTool('ffmpeg_filter', {
+          action: 'set_clip_filter',
+          clip_id: anyVClip.id,
+          vf: 'cinema_sharpen'
+        })
+      }
+      const mastFf = await callTool('ffmpeg_filter', {
+        action: 'set_master_filter',
+        vf: 'none',
+        af: 'broadcast_limiter'
+      })
+      const subEng = await callTool('ffmpeg_filter', {
+        action: 'set_subtitle_engine',
+        engine: 'ffmpeg_ass'
+      })
+      await callTool('set_captions', { preset: 'cinema_clean', outline: true, pill_bg: false, motion: 'none' })
+      const assExp = await callTool('export', {
+        name: 'ffmpeg_ass_alimiter_check',
+        format: 'mp4',
+        height: 360,
+        loudness: -14,
+        mastering_engine: 'ffmpeg_avfilter',
+        subtitle_engine: 'ffmpeg_ass',
+        wait: true
+      })
+      const badGraph = await callTool('ffmpeg_filter', {
+        action: 'run_graph',
+        inputs: [assExp.parsed?.file || ''],
+        vf: "movie='http://127.0.0.1/bad.mp4'",
+        output_path: join(outDir, 'bad_ff_graph.mp4')
+      })
+      const goodGraphOut = join(outDir, 'ff_graph_out.mp4')
+      const goodGraph = await callTool('ffmpeg_filter', {
+        action: 'run_graph',
+        inputs: [assExp.parsed?.file || ''],
+        vf: 'unsharp=5:5:0.45:3:3:0.0',
+        audio_codec: 'copy',
+        output_path: goodGraphOut
+      })
+      assertCheck(
+        'FFMPEG.avfilter_ass_alimiter_pixel_slot_and_run_graph',
+        !ffCaps.isError &&
+          ffCaps.parsed?.avfilter_available === true &&
+          ffCaps.parsed?.libass_available === true &&
+          ffCaps.parsed?.alimiter_available === true &&
+          !ffPresets.isError &&
+          Number(ffPresets.parsed?.count ?? 0) >= 6 &&
+          (!anyVClip || (!slotRes?.isError && Math.abs(Number(slotRes?.parsed?.actual_rect?.width) - 340) < 1.0 && !clipFfRes?.isError)) &&
+          !mastFf.isError &&
+          !subEng.isError &&
+          !assExp.isError &&
+          existsSync(assExp.parsed?.file || '') &&
+          Number(assExp.parsed?.true_peak_dbtp ?? 0) <= -1.3 &&
+          badGraph.isError &&
+          !goodGraph.isError &&
+          existsSync(goodGraphOut),
+        `avf=${ffCaps.parsed?.avfilter_available} ass=${ffCaps.parsed?.libass_available} tp=${assExp.parsed?.true_peak_dbtp} graph=${!goodGraph.isError}`
+      )
+      await callTool('ffmpeg_filter', { action: 'set_subtitle_engine', engine: 'native' })
+    }
+
+    // 13. Mandatory Hard Gate: 100% of all 83 advertised MCP tools MUST be called & verified
     const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
     const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))
-    const all82Covered =
-      listedToolNames.length === 82 &&
-      calledTools.size === 82 &&
+    const all83Covered =
+      listedToolNames.length === 83 &&
+      calledTools.size === 83 &&
       missingCalledTools.length === 0 &&
       extraCalledTools.length === 0
     assertCheck(
-      'MCP.100pct_all_82_tools_called_and_passed',
-      all82Covered,
+      'MCP.100pct_all_83_tools_called_and_passed',
+      all83Covered,
       `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'}`
     )
-    if (!all82Covered) {
+    if (!all83Covered) {
       throw new Error(
         `100% MCP tool coverage gate failed: called=${calledTools.size}/${listedToolNames.length}, missing=[${missingCalledTools.join(', ')}]`
       )

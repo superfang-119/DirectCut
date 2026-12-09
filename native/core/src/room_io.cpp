@@ -468,6 +468,12 @@ nlohmann::json clip_to_json(const Clip& c) {
     if (c.multicam_angle_index.has_value()) {
         j["multicamAngleIndex"] = *c.multicam_angle_index;
     }
+    if (c.ffmpeg_vf.has_value() && !c.ffmpeg_vf->empty()) {
+        j["ffmpegVf"] = *c.ffmpeg_vf;
+    }
+    if (c.ffmpeg_af.has_value() && !c.ffmpeg_af->empty()) {
+        j["ffmpegAf"] = *c.ffmpeg_af;
+    }
     merge_extra(j, c.extra_fields);
     return j;
 }
@@ -688,12 +694,19 @@ Clip clip_from_json(const nlohmann::json& j) {
     if (j.contains("multicamAngleIndex") && j["multicamAngleIndex"].is_number_integer()) {
         c.multicam_angle_index = j["multicamAngleIndex"].get<int>();
     }
+    if (j.contains("ffmpegVf") && j["ffmpegVf"].is_string()) {
+        c.ffmpeg_vf = j["ffmpegVf"].get<std::string>();
+    }
+    if (j.contains("ffmpegAf") && j["ffmpegAf"].is_string()) {
+        c.ffmpeg_af = j["ffmpegAf"].get<std::string>();
+    }
     c.extra_fields = extract_unknown(j, {
         "id", "trackID", "kind", "assetID", "start", "duration", "sourceStart", "speed", "preservePitch",
         "fadeIn", "fadeOut", "fadeInCurve", "fadeOutCurve", "gainDB", "linkID", "color", "text",
         "grade", "transform", "transitionIn", "freeze", "reversed", "ramp", "captioned",
         "mask", "hueSaturation", "levels", "dropShadow", "greenScreen", "voiceIsolation",
-        "fxStack", "keyframes", "flexCrop", "backgroundFill", "multicamGroupId", "multicamGroupID", "multicamAngleIndex"
+        "fxStack", "keyframes", "flexCrop", "backgroundFill", "multicamGroupId", "multicamGroupID", "multicamAngleIndex",
+        "ffmpegVf", "ffmpegAf"
     });
     return c;
 }
@@ -966,6 +979,15 @@ nlohmann::json to_json_doc(const SavedDocument& doc) {
         }
         pj["multicamGroups"] = std::move(mg_arr);
     }
+    if (doc.project.master_ffmpeg_vf.has_value() && !doc.project.master_ffmpeg_vf->empty()) {
+        pj["masterFfmpegVf"] = *doc.project.master_ffmpeg_vf;
+    }
+    if (doc.project.master_ffmpeg_af.has_value() && !doc.project.master_ffmpeg_af->empty()) {
+        pj["masterFfmpegAf"] = *doc.project.master_ffmpeg_af;
+    }
+    if (doc.project.subtitle_render_engine.has_value() && !doc.project.subtitle_render_engine->empty()) {
+        pj["subtitleRenderEngine"] = *doc.project.subtitle_render_engine;
+    }
     merge_extra(pj, doc.project.extra_fields);
 
     nlohmann::json root = {{"version", doc.version}, {"project", pj}};
@@ -1180,10 +1202,20 @@ SavedDocument from_json_doc(const nlohmann::json& root) {
         }
         if (!mgs.empty()) p.multicam_groups = std::move(mgs);
     }
+    if (pj.contains("masterFfmpegVf") && pj["masterFfmpegVf"].is_string()) {
+        p.master_ffmpeg_vf = pj["masterFfmpegVf"].get<std::string>();
+    }
+    if (pj.contains("masterFfmpegAf") && pj["masterFfmpegAf"].is_string()) {
+        p.master_ffmpeg_af = pj["masterFfmpegAf"].get<std::string>();
+    }
+    if (pj.contains("subtitleRenderEngine") && pj["subtitleRenderEngine"].is_string()) {
+        p.subtitle_render_engine = pj["subtitleRenderEngine"].get<std::string>();
+    }
     p.extra_fields = extract_unknown(pj, {
         "width", "height", "fps", "hdr", "settingsLocked", "videoTracks", "audioTracks",
         "clips", "assets", "exportName", "exportDir", "markers", "inPoint", "outPoint", "captions",
-        "folders", "hiddenMedia", "captionFixes", "magicHistory", "multicamGroups"
+        "folders", "hiddenMedia", "captionFixes", "magicHistory", "multicamGroups",
+        "masterFfmpegVf", "masterFfmpegAf", "subtitleRenderEngine"
     });
     p.sanitize();
     doc.project = std::move(p);

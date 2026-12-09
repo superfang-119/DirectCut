@@ -25,6 +25,7 @@
 #include "directcut/color_grade.hpp"
 #include "directcut/editor_model.hpp"
 #include "directcut/fcpxml_exporter.hpp"
+#include "directcut/ffmpeg_filter.hpp"
 #include "directcut/gpu_compositor.hpp"
 #include "directcut/magic_fastpath.hpp"
 #include "directcut/mcp_engine.hpp"
@@ -279,6 +280,7 @@ bool is_readonly_mcp_tool(const std::string& name, const nlohmann::json& args) {
     if (name == "apply_layout_and_reframe" && (act == "list_layouts" || (act == "auto_reframe" && args.value("dry_run", false)))) return true;
     if (name == "track_and_safe_zones" && (act == "analyze_safe_zones" || ((act == "apply_caption_avoidance" || act == "place_in_safe_zone" || act == "track_object") && args.value("dry_run", false)))) return true;
     if (name == "multicam_edit" && act == "list_groups") return true;
+    if (name == "ffmpeg_filter" && (act == "inspect_capabilities" || act == "list_presets")) return true;
     return false;
 }
 
@@ -544,6 +546,11 @@ Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     obj.Set("mediaEngine", "FFmpeg 9.1 LGPL (D3D11VA/NVENC)");
     obj.Set("audioEngine", "miniaudio (WASAPI 48kHz)");
     obj.Set("mcpTools", static_cast<uint32_t>(directcut::McpEngine::tool_definitions().size()));
+    const auto ff = directcut::inspect_ffmpeg_capabilities();
+    obj.Set("ffmpegVersion", ff.avfilter_version.empty() ? std::string("9.1") : ff.avfilter_version);
+    obj.Set("avfilterAvailable", ff.avfilter_available);
+    obj.Set("libassAvailable", ff.filters.count("ass") ? ff.filters.at("ass") : false);
+    obj.Set("ffmpegCliPath", ff.ffmpeg_cli_path);
     const auto ort = directcut::get_onnx_runtime_status();
     Napi::Object ort_j = Napi::Object::New(env);
     ort_j.Set("available", ort.available);
@@ -1343,6 +1350,10 @@ directcut::ExportOptions parse_export_options_json(const nlohmann::json& j) {
     if (j.contains("reframeX") && j["reframeX"].is_number()) opts.reframe_x = std::clamp(j["reframeX"].get<double>(), 0.0, 1.0);
     if (j.contains("reframeY") && j["reframeY"].is_number()) opts.reframe_y = std::clamp(j["reframeY"].get<double>(), 0.0, 1.0);
     if (j.contains("upscaleFsr1") && j["upscaleFsr1"].is_boolean()) opts.upscale_fsr1 = j["upscaleFsr1"].get<bool>();
+    if (j.contains("masteringEngine") && j["masteringEngine"].is_string()) opts.mastering_engine = j["masteringEngine"].get<std::string>();
+    else if (j.contains("mastering_engine") && j["mastering_engine"].is_string()) opts.mastering_engine = j["mastering_engine"].get<std::string>();
+    if (j.contains("subtitleEngine") && j["subtitleEngine"].is_string()) opts.subtitle_engine = j["subtitleEngine"].get<std::string>();
+    else if (j.contains("subtitle_engine") && j["subtitle_engine"].is_string()) opts.subtitle_engine = j["subtitle_engine"].get<std::string>();
     return opts;
 }
 
@@ -1395,6 +1406,16 @@ directcut::ExportOptions parse_export_options(const Napi::Object& opts_obj) {
     }
     if (opts_obj.Has("upscaleFsr1") && opts_obj.Get("upscaleFsr1").IsBoolean()) {
         opts.upscale_fsr1 = opts_obj.Get("upscaleFsr1").As<Napi::Boolean>().Value();
+    }
+    if (opts_obj.Has("masteringEngine") && opts_obj.Get("masteringEngine").IsString()) {
+        opts.mastering_engine = opts_obj.Get("masteringEngine").As<Napi::String>().Utf8Value();
+    } else if (opts_obj.Has("mastering_engine") && opts_obj.Get("mastering_engine").IsString()) {
+        opts.mastering_engine = opts_obj.Get("mastering_engine").As<Napi::String>().Utf8Value();
+    }
+    if (opts_obj.Has("subtitleEngine") && opts_obj.Get("subtitleEngine").IsString()) {
+        opts.subtitle_engine = opts_obj.Get("subtitleEngine").As<Napi::String>().Utf8Value();
+    } else if (opts_obj.Has("subtitle_engine") && opts_obj.Get("subtitle_engine").IsString()) {
+        opts.subtitle_engine = opts_obj.Get("subtitle_engine").As<Napi::String>().Utf8Value();
     }
     return opts;
 }

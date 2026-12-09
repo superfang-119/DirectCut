@@ -403,6 +403,10 @@ struct ExportOptions {
     double reframe_y = 0.5;
     /// Quality tier: "high" (default) or "web" (smaller bitrate optimized for web delivery).
     std::string quality = "high";
+    /// Audio mastering engine: "ffmpeg_avfilter" (default, adds lookahead alimiter true-peak protection) or "native".
+    std::string mastering_engine = "ffmpeg_avfilter";
+    /// Subtitle burn-in engine: "" (follow project.subtitle_render_engine or "native"), "native", or "ffmpeg_ass".
+    std::string subtitle_engine = "";
     /// Use GPU AMD FidelityFX FSR 1.0 (EASU + RCAS) when upscaling cropped/smaller source frames.
     bool upscale_fsr1 = true;
     /// Encoder watchdog stall timeout in seconds (default 90s; aborts hung encoders cleanly).

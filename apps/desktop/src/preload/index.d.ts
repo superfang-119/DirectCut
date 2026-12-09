@@ -6,6 +6,10 @@ export interface EngineStatus {
   gpuError: string
   audioAvailable: boolean
   version: string
+  ffmpegVersion?: string
+  avfilterAvailable?: boolean
+  libassAvailable?: boolean
+  ffmpegCliPath?: string
 }
 
 export interface ProbedMedia {
@@ -770,6 +774,8 @@ export interface DirectCutBridge {
       reframeY?: number
       upscaleFsr1?: boolean
       quality?: 'high' | 'web'
+      masteringEngine?: 'ffmpeg_avfilter' | 'native'
+      subtitleEngine?: 'native' | 'ffmpeg_ass'
       noAudio?: boolean
       outputPath?: string
     }
@@ -789,6 +795,8 @@ export interface DirectCutBridge {
       reframeY?: number
       upscaleFsr1?: boolean
       quality?: 'high' | 'web'
+      masteringEngine?: 'ffmpeg_avfilter' | 'native'
+      subtitleEngine?: 'native' | 'ffmpeg_ass'
       noAudio?: boolean
       outputPath?: string
     }

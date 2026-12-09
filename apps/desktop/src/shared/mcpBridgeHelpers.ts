@@ -134,7 +134,7 @@ export function buildMcpAboutPayload(
     app_name: 'DirectCut',
     name: 'DirectCut',
     version,
-    mcp_tools: 82,
+    mcp_tools: 83,
     license: 'MIT (App & Core) / GNU LGPL 2.1+ (Dynamically-linked FFmpeg 9.1)',
     ffmpeg_lgpl_dynamic: true,
     ffmpeg_compliance: 'Dynamically linked LGPL 2.1+ shared FFmpeg libraries (no GPL/libx264/libx265 bundled).',

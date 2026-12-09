@@ -1,14 +1,17 @@
 #include "directcut/media_engine.hpp"
 #include "directcut/audio_engine.hpp"
+#include "directcut/ffmpeg_filter.hpp"
 #include "directcut/gpu_compositor.hpp"
 #include "directcut/keyframes.hpp"
 #include "directcut/room_io.hpp"
 #include "directcut/text_renderer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <unordered_map>
 
 extern "C" {
@@ -330,7 +333,8 @@ void build_project_layers(
     bool allow_scrub_cache = false,
     bool allow_layer_fsr1 = false,
     DualPreloadDecoder* preloader = nullptr,
-    bool* out_preload_hit = nullptr
+    bool* out_preload_hit = nullptr,
+    bool skip_captions = false
 ) {
     if (out_preload_hit) *out_preload_hit = false;
     // Video tracks are ordered bottom-to-top (index 0 = V1), clips pre-sorted by start.
@@ -596,6 +600,20 @@ void build_project_layers(
                     layer.src_width = frame->width;
                     layer.src_height = frame->height;
                     layer.src_rgba = frame->rgba.data();
+                    if (c.ffmpeg_vf.has_value() && !c.ffmpeg_vf->empty() && *c.ffmpeg_vf != "none") {
+                        std::string vf_desc;
+                        std::string vf_err;
+                        if (resolve_ffmpeg_filter_spec(*c.ffmpeg_vf, "video", vf_desc, vf_err)) {
+                            std::vector<uint8_t> filtered_rgba;
+                            if (apply_ffmpeg_video_filter_rgba(frame->rgba, frame->width, frame->height,
+                                                               project.fps, vf_desc, filtered_rgba, vf_err) &&
+                                filtered_rgba.size() >= static_cast<size_t>(frame->width) * frame->height * 4) {
+                                auto pinned_filtered = std::make_shared<std::vector<uint8_t>>(std::move(filtered_rgba));
+                                layer.src_rgba = pinned_filtered->data();
+                                pin_storage.text_buffers.push_back(std::move(pinned_filtered));
+                            }
+                        }
+                    }
                     const double fit_sx = (src_aspect >= dst_aspect) ? 1.0 : (src_aspect / dst_aspect);
                     const double fit_sy = (src_aspect >= dst_aspect) ? (dst_aspect / src_aspect) : 1.0;
                     const double drawn_w = static_cast<double>(out_width) * fit_sx * layer.scale;
@@ -612,7 +630,7 @@ void build_project_layers(
     }
 
     // Optional top-most CaptionTrack overlay (overrides + clip-bound cached transcripts + sidecar .srt/.vtt + 18 viral presets + 5 frame-deterministic motions + bilingual).
-    if (scope != RenderLayerScope::VisualOnly && project.captions.has_value() && !project.captions->hidden) {
+    if (!skip_captions && scope != RenderLayerScope::VisualOnly && project.captions.has_value() && !project.captions->hidden) {
         const ResolvedCaptionCue cue = resolve_caption_cue_at(project, time_sec);
         if (!cue.text.empty()) {
             const auto& st = project.captions->style;
@@ -663,7 +681,9 @@ bool render_project_frame_prepared_into(
     bool allow_layer_fsr1 = false,
     bool prefer_hdr16f = false,
     DualPreloadDecoder* preloader = nullptr,
-    bool* out_preload_hit = nullptr
+    bool* out_preload_hit = nullptr,
+    bool skip_captions = false,
+    bool apply_master_vf = true
 ) {
     out_width = even_dim(out_width);
     out_height = even_dim(out_height);
@@ -678,9 +698,29 @@ bool render_project_frame_prepared_into(
     FramePinStorage pin_storage;
     std::vector<CompositeLayer> layers;
     build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope,
-                         pin_storage, layers, allow_scrub_cache, allow_layer_fsr1, preloader, out_preload_hit);
+                         pin_storage, layers, allow_scrub_cache, allow_layer_fsr1, preloader, out_preload_hit, skip_captions);
 
-    return gpu.compose_frame_into(layers, out_width, out_height, dst_rgba, dst_bytes, prefer_hdr16f || project.hdr.value_or(false));
+    if (!gpu.compose_frame_into(layers, out_width, out_height, dst_rgba, dst_bytes, prefer_hdr16f || project.hdr.value_or(false))) {
+        return false;
+    }
+    if (apply_master_vf && scope == RenderLayerScope::All &&
+        project.master_ffmpeg_vf.has_value() && !project.master_ffmpeg_vf->empty() &&
+        *project.master_ffmpeg_vf != "none") {
+        const size_t nbytes = static_cast<size_t>(out_width) * out_height * 4;
+        if (dst_bytes >= nbytes) {
+            std::string vf_desc;
+            std::string vf_err;
+            if (resolve_ffmpeg_filter_spec(*project.master_ffmpeg_vf, "video", vf_desc, vf_err)) {
+                std::vector<uint8_t> in_copy(dst_rgba, dst_rgba + nbytes);
+                std::vector<uint8_t> out_filtered;
+                if (apply_ffmpeg_video_filter_rgba(in_copy, out_width, out_height, project.fps, vf_desc, out_filtered, vf_err) &&
+                    out_filtered.size() >= nbytes) {
+                    std::memcpy(dst_rgba, out_filtered.data(), nbytes);
+                }
+            }
+        }
+    }
+    return true;
 }
 
 std::vector<uint8_t> render_project_frame_prepared(
@@ -696,14 +736,17 @@ std::vector<uint8_t> render_project_frame_prepared(
     bool allow_layer_fsr1 = false,
     bool prefer_hdr16f = false,
     DualPreloadDecoder* preloader = nullptr,
-    bool* out_preload_hit = nullptr
+    bool* out_preload_hit = nullptr,
+    bool skip_captions = false,
+    bool apply_master_vf = true
 ) {
     out_width = even_dim(out_width);
     out_height = even_dim(out_height);
     std::vector<uint8_t> out(static_cast<size_t>(out_width) * out_height * 4, 0);
     if (!render_project_frame_prepared_into(
             project, prepared_tracks, time_sec, out_width, out_height, out.data(), out.size(),
-            decoder_pool, gpu, scope, allow_scrub_cache, allow_layer_fsr1, prefer_hdr16f, preloader, out_preload_hit)) {
+            decoder_pool, gpu, scope, allow_scrub_cache, allow_layer_fsr1, prefer_hdr16f, preloader, out_preload_hit,
+            skip_captions, apply_master_vf)) {
         out.clear();
     }
     return out;
@@ -816,7 +859,7 @@ ExportResult export_project(
     const int64_t audio_total_samples = static_cast<int64_t>(std::llround(span * AudioMixerCore::kSampleRate));
     if (options.include_audio || options.format == ExportFormat::Wav) {
         if (options.on_progress) options.on_progress(0.01, "Preparing audio");
-        mixer.set_project(project);
+        std::unordered_map<std::string, std::vector<float>> asset_pcm_cache;
         for (const auto& a : project.assets) {
             if (is_cancelled()) {
                 res.ok = false;
@@ -826,8 +869,43 @@ ExportResult export_project(
             }
             if (!a.has_audio && a.kind != MediaKind::Audio) continue;
             auto pcm = decode_audio_48k_stereo(a.playable_path.value_or(a.path), 1800.0);
-            if (!pcm.empty()) mixer.register_pcm_asset(a.id, std::move(pcm));
+            if (!pcm.empty()) {
+                asset_pcm_cache.emplace(a.id, pcm);
+                mixer.register_pcm_asset(a.id, std::move(pcm));
+            }
         }
+
+        Project mix_project = project;
+        std::unordered_map<std::string, std::string> filtered_audio_aliases;
+        int next_filtered_idx = 0;
+        for (auto& mc : mix_project.clips) {
+            if (!mc.asset_id.has_value() || !mc.ffmpeg_af.has_value() ||
+                mc.ffmpeg_af->empty() || *mc.ffmpeg_af == "none") {
+                continue;
+            }
+            auto it_pcm = asset_pcm_cache.find(*mc.asset_id);
+            if (it_pcm == asset_pcm_cache.end() || it_pcm->second.empty()) continue;
+
+            std::string af_desc;
+            std::string af_err;
+            if (!resolve_ffmpeg_filter_spec(*mc.ffmpeg_af, "audio", af_desc, af_err)) continue;
+
+            const std::string cache_key = *mc.asset_id + "\n" + af_desc;
+            auto it_alias = filtered_audio_aliases.find(cache_key);
+            if (it_alias != filtered_audio_aliases.end()) {
+                mc.asset_id = it_alias->second;
+                continue;
+            }
+
+            std::vector<float> filtered_pcm = it_pcm->second;
+            if (apply_ffmpeg_audio_filter_stereo48k(filtered_pcm, af_desc, af_err)) {
+                const std::string virt_id = "__dc_ffaf_" + std::to_string(next_filtered_idx++);
+                mixer.register_pcm_asset(virt_id, std::move(filtered_pcm));
+                filtered_audio_aliases.emplace(cache_key, virt_id);
+                mc.asset_id = virt_id;
+            }
+        }
+        mixer.set_project(mix_project);
 
         // Render full timeline stereo mix for ITU-R BS.1770-4 loudness measurement & optional 4-pass mastering.
         if (audio_total_samples > 0) {
@@ -843,14 +921,36 @@ ExportResult export_project(
                 const size_t n = static_cast<size_t>(std::min<int64_t>(kMixChunk, audio_total_samples - off));
                 mixer.render_block(audio_start_sample + off, mastered_audio.data() + static_cast<size_t>(off) * 2, n);
             }
+
+            if (project.master_ffmpeg_af.has_value() && !project.master_ffmpeg_af->empty() &&
+                *project.master_ffmpeg_af != "none") {
+                std::string maf_desc;
+                std::string maf_err;
+                if (resolve_ffmpeg_filter_spec(*project.master_ffmpeg_af, "master_audio", maf_desc, maf_err)) {
+                    (void)apply_ffmpeg_audio_filter_stereo48k(mastered_audio, maf_desc, maf_err);
+                }
+            }
+
             LoudnessResult lu;
+            const bool use_ffmpeg_limiter = (options.mastering_engine.empty() || options.mastering_engine == "ffmpeg_avfilter");
             if (options.target_lufs.has_value()) {
                 // Auto format-specific true-peak ceiling when caller leaves default (>= 0.0):
-                // -1.1 dBTP for lossless WAV (PCM) vs -1.6 dBTP for lossy MP4/MOV (absorbs ~0.1 dB AAC ISP so post-encode true peak stays <= -1.45 dBTP).
+                // -1.1 dBTP for lossless WAV (PCM) vs -1.8 dBTP for lossy MP4/MOV (leaves headroom for native AAC MDCT transient overshoot).
                 const double ceiling_dbtp = (options.true_peak_ceiling_dbtp < 0.0)
                     ? options.true_peak_ceiling_dbtp
-                    : (options.format == ExportFormat::Wav ? -1.1 : -1.6);
+                    : (options.format == ExportFormat::Wav ? -1.1 : -1.8);
                 lu = normalize_loudness_lufs(mastered_audio, *options.target_lufs, ceiling_dbtp);
+                if (use_ffmpeg_limiter) {
+                    // 4x true-peak oversampled lookahead brickwall limiting (192kHz -> alimiter -> 48kHz).
+                    // MP4/MOV uses limit=0.78 (-2.16 dBTP) to keep post-encode AAC MDCT transients strictly <= -1.3 dBTP.
+                    const std::string lim_desc = (options.format == ExportFormat::Wav)
+                        ? "aresample=192000,alimiter=level_in=1:level_out=1:limit=0.88:attack=5:release=50:level=disabled:latency=enabled,aresample=48000"
+                        : "aresample=192000,alimiter=level_in=1:level_out=1:limit=0.78:attack=5:release=50:level=disabled:latency=enabled,aresample=48000";
+                    std::string lim_err;
+                    if (apply_ffmpeg_audio_filter_stereo48k(mastered_audio, lim_desc, lim_err)) {
+                        lu = measure_loudness_bs1770(mastered_audio.data(), static_cast<size_t>(audio_total_samples));
+                    }
+                }
             } else {
                 lu = measure_loudness_bs1770(mastered_audio.data(), static_cast<size_t>(audio_total_samples));
             }
@@ -1081,20 +1181,84 @@ ExportResult export_project(
     const uint32_t proj_w = even_dim(static_cast<uint32_t>(std::max(16, project.width)));
     const uint32_t proj_h = even_dim(static_cast<uint32_t>(std::max(16, project.height)));
     const bool needs_upscale = !needs_reframe && options.upscale_fsr1 && (out_w > proj_w || out_h > proj_h);
-    bool has_text_or_captions = (project.captions.has_value() && !project.captions->hidden);
-    if (!has_text_or_captions) {
-        for (const auto& c : project.clips) {
-            if (c.kind == ClipKind::Text && !c.text.text.empty()) {
-                has_text_or_captions = true;
-                break;
+    const FfmpegCapabilities ff_caps = inspect_ffmpeg_capabilities();
+    const std::string sub_engine = !options.subtitle_engine.empty()
+        ? options.subtitle_engine
+        : project.subtitle_render_engine.value_or("native");
+    const bool ass_filter_ok = (ff_caps.filters.count("ass") && ff_caps.filters.at("ass"));
+    bool use_ffmpeg_ass = (sub_engine == "ffmpeg_ass") &&
+        project.captions.has_value() && !project.captions->hidden && ass_filter_ok;
+
+    std::filesystem::path temp_ass_path;
+    struct TempFileCleanupGuard {
+        std::filesystem::path& path;
+        ~TempFileCleanupGuard() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
             }
         }
+    } temp_ass_guard{temp_ass_path};
+
+    std::string active_master_vf;
+    if (project.master_ffmpeg_vf.has_value() && !project.master_ffmpeg_vf->empty() &&
+        *project.master_ffmpeg_vf != "none") {
+        std::string vf_err;
+        if (!resolve_ffmpeg_filter_spec(*project.master_ffmpeg_vf, "video", active_master_vf, vf_err)) {
+            active_master_vf.clear();
+        }
     }
+
+    if (use_ffmpeg_ass) {
+        const std::string ass_text = build_ass_from_project_captions(project, out_w, out_h, t_start, t_end);
+        if (!ass_text.empty()) {
+            std::error_code ec;
+            const auto tmp_dir = std::filesystem::temp_directory_path(ec);
+            const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
+            temp_ass_path = (ec ? utf8_to_path(options.output_path).parent_path() : tmp_dir) /
+                ("directcut_sub_" + std::to_string(uniq) + ".ass");
+            std::ofstream ofs(temp_ass_path, std::ios::binary);
+            if (ofs.is_open()) {
+                ofs.write(ass_text.data(), static_cast<std::streamsize>(ass_text.size()));
+                ofs.close();
+                const auto u8s = temp_ass_path.generic_u8string();
+                const std::string ass_utf8(reinterpret_cast<const char*>(u8s.data()), u8s.size());
+                const std::string ass_filter = "ass=filename='" + escape_libavfilter_ass_path(ass_utf8) + "'";
+                active_master_vf = active_master_vf.empty() ? ass_filter : (active_master_vf + "," + ass_filter);
+            } else {
+                temp_ass_path.clear();
+                use_ffmpeg_ass = false;
+            }
+        } else {
+            use_ffmpeg_ass = false;
+        }
+    }
+
+    FfmpegVideoFilterSession master_vf_session;
+    bool master_vf_ready = false;
+    if (!active_master_vf.empty()) {
+        std::string mf_err;
+        master_vf_ready = master_vf_session.init(out_w, out_h, fps, active_master_vf, mf_err);
+        if (!master_vf_ready) {
+            use_ffmpeg_ass = false;
+        }
+    }
+
+    bool has_text_clips = false;
+    for (const auto& c : project.clips) {
+        if (c.kind == ClipKind::Text && !c.text.text.empty()) {
+            has_text_clips = true;
+            break;
+        }
+    }
+    const bool has_text_or_captions = has_text_clips ||
+        (!use_ffmpeg_ass && project.captions.has_value() && !project.captions->hidden);
 
     const auto prepared_tracks = prepare_video_tracks(project);
     SwsContext* rsws = nullptr;
     uint32_t rsws_cw = 0, rsws_ch = 0;
     std::vector<uint8_t> cropped;
+    std::vector<uint8_t> master_filtered_rgba;
 
     const bool export_hdr16f = (options.color_space != ExportColorSpace::Sdr709) || project.hdr.value_or(false);
     StallGuard watchdog(std::max(0.05, options.stall_timeout_sec));
@@ -1120,7 +1284,7 @@ ExportResult export_project(
             const auto full = render_project_frame_prepared(
                 project, prepared_tracks, t, rw, rh, pool, gpu,
                 has_text_or_captions ? RenderLayerScope::VisualOnly : RenderLayerScope::All,
-                false, options.upscale_fsr1, export_hdr16f
+                false, options.upscale_fsr1, export_hdr16f, nullptr, nullptr, use_ffmpeg_ass, false
             );
             uint32_t crop_w = rw;
             uint32_t crop_h = rh;
@@ -1180,18 +1344,29 @@ ExportResult export_project(
                 base_layer.src_rgba = rgba.data();
                 ov_layers.push_back(base_layer);
 
-                build_project_layers(project, prepared_tracks, t, out_w, out_h, pool, RenderLayerScope::OverlayOnly, ov_pins, ov_layers);
+                build_project_layers(project, prepared_tracks, t, out_w, out_h, pool, RenderLayerScope::OverlayOnly,
+                                     ov_pins, ov_layers, false, false, nullptr, nullptr, use_ffmpeg_ass);
                 if (ov_layers.size() > 1) {
                     rgba = gpu.compose_frame(ov_layers, out_w, out_h);
                 }
             }
         } else if (needs_upscale) {
             const auto base = render_project_frame_prepared(project, prepared_tracks, t, proj_w, proj_h, pool, gpu,
-                                                            RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f);
+                                                            RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f,
+                                                            nullptr, nullptr, use_ffmpeg_ass, false);
             rgba = gpu.upscale_fsr1(base, proj_w, proj_h, out_w, out_h, 0.25f);
         } else {
             rgba = render_project_frame_prepared(project, prepared_tracks, t, out_w, out_h, pool, gpu,
-                                                 RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f);
+                                                 RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f,
+                                                 nullptr, nullptr, use_ffmpeg_ass, false);
+        }
+        if (master_vf_ready) {
+            const int64_t pts_us = static_cast<int64_t>(std::llround((t - t_start) * 1000000.0));
+            std::string mf_err;
+            if (master_vf_session.process_frame_rgba(rgba, pts_us, master_filtered_rgba, mf_err, false) &&
+                master_filtered_rgba.size() >= static_cast<size_t>(out_w) * out_h * 4) {
+                rgba.swap(master_filtered_rgba);
+            }
         }
         av_frame_make_writable(vframe);
         const uint8_t* src_planes[4] = {rgba.data(), nullptr, nullptr, nullptr};
