@@ -1163,30 +1163,6 @@ input[type='range'] {
   height: 100%;
 }
 
-.meter-wrap {
-  display: flex;
-  gap: 3px;
-  height: 28px;
-  align-items: flex-end;
-}
-
-.meter-bar {
-  width: 4px;
-  height: 100%;
-  background: var(--well);
-  border-radius: 2px;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-}
-
-.meter-fill {
-  width: 100%;
-  background: linear-gradient(to top, #6cc08b 0%, #f2c14e 76%, #ff4a1c 95%);
-  transition: height 60ms linear;
-}
-
 /* Phase 4: Magic AI Command Bar (CJK IME safe, @mention autocomplete, Draft Diff) */
 .pill-btn.active {
   border-color: var(--accent);
@@ -1240,11 +1216,6 @@ input[type='range'] {
   border: 1px solid var(--stroke);
   white-space: nowrap;
   flex-shrink: 0;
-}
-
-.magic-pill-meta {
-  font-size: 10px;
-  color: var(--text-faint);
 }
 
 .magic-bar-actions {
@@ -1510,94 +1481,6 @@ input[type='range'] {
 .magic-history-item:hover {
   color: var(--text);
   border-color: var(--stroke);
-}
-
-/* Phase 4: Full-Window Transparent Swarm Cursor Overlay (100% click-through) */
-.swarm-overlay {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 80;
-  overflow: hidden;
-}
-
-.swarm-cursor {
-  position: fixed;
-  top: 0;
-  left: 0;
-  pointer-events: none;
-  will-change: transform;
-  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
-  display: flex;
-  align-items: flex-start;
-}
-
-.swarm-pointer-svg {
-  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.65));
-  flex-shrink: 0;
-}
-
-.swarm-ripple {
-  position: absolute;
-  top: -8px;
-  left: -8px;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  border: 2px solid var(--swarm-color, #ff5b2e);
-  animation: swarm-ripple-anim 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  pointer-events: none;
-}
-
-@keyframes swarm-ripple-anim {
-  0% {
-    transform: scale(0.4);
-    opacity: 0.95;
-  }
-  100% {
-    transform: scale(2.8);
-    opacity: 0;
-  }
-}
-
-.swarm-badge {
-  margin-left: 4px;
-  margin-top: 10px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, #0b0b0c 86%, var(--swarm-color, #ff5b2e));
-  border: 1px solid var(--swarm-color, #ff5b2e);
-  color: #f6f6f4;
-  font-size: 10.5px;
-  line-height: 1.25;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-}
-
-.swarm-badge-agent {
-  color: var(--swarm-color, #ff5b2e);
-  font-weight: 700;
-}
-
-.swarm-badge-sep {
-  opacity: 0.45;
-}
-
-.swarm-badge-label {
-  max-width: 190px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.swarm-badge-draft {
-  font-size: 9px;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: rgba(242, 193, 78, 0.2);
-  color: #f2c14e;
 }
 
 /* v1.0.0 Editroom Parity: Folders, Context Menu, Shortcuts Modal, Shuttle, Text/Solid/Captions Inspector */
@@ -2309,13 +2192,6 @@ input[type='range'] {
   color: var(--text-faint);
 }
 
-.settings-theme-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
-
 .settings-toggle-row {
   display: flex;
   align-items: center;
@@ -2616,8 +2492,7 @@ input[type='range'] {
   flex-shrink: 0;
 }
 
-.viewer-overlay,
-.viewer-overlay-root {
+.viewer-overlay {
   position: absolute;
   inset: 0;
   z-index: 8;
@@ -2779,8 +2654,7 @@ input[type='range'] {
   cursor: nwse-resize;
 }
 
-.viewer-mode-chip,
-.viewer-mode-pills {
+.viewer-mode-chip {
   position: absolute;
   left: 8px;
   bottom: 8px;
@@ -2793,8 +2667,7 @@ input[type='range'] {
   pointer-events: auto;
 }
 
-.viewer-chip-btn,
-.viewer-mode-pill {
+.viewer-chip-btn {
   height: 20px;
   padding: 0 7px;
   border: none;
@@ -2805,8 +2678,7 @@ input[type='range'] {
   cursor: pointer;
 }
 
-.viewer-chip-btn.active,
-.viewer-mode-pill.active {
+.viewer-chip-btn.active {
   background: var(--accent);
   color: #ffffff;
   font-weight: 600;
@@ -3930,15 +3802,6 @@ input[type='range'] {
   background: color-mix(in srgb, var(--accent) 20%, var(--field));
 }
 
-.wheel-level-row {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  width: 100%;
-  margin-top: 2px;
-}
-
 .wheel-level-slider {
   width: 72px;
   height: 3px;
@@ -4102,13 +3965,6 @@ input[type='range'] {
 
 .btn:hover {
   background: var(--button-hover);
-}
-
-.btn-accent {
-  background: var(--text);
-  color: var(--on-text);
-  border-color: transparent;
-  font-weight: 600;
 }
 
 .timecode-clickable {

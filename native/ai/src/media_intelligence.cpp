@@ -1,5 +1,6 @@
 #include "directcut/ai_engine.hpp"
 #include "directcut/room_io.hpp"
+#include "directcut/str_util.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,11 +38,6 @@ namespace fs = std::filesystem;
 namespace directcut {
 
 namespace {
-
-std::string to_lower_ascii(std::string s) {
-    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return s;
-}
 
 std::vector<std::string> tokenize_words(const std::string& s) {
     std::vector<std::string> out;

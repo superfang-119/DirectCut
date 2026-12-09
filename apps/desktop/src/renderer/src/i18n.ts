@@ -40,113 +40,7 @@ export function detectInitialLanguage(): AppLanguage {
   return nav ?? 'en'
 }
 
-export interface TranslationDict {
-  // Topbar
-  open: string
-  save: string
-  autoSaving: string
-  savedAt: string
-  synced: string
-  themeLabel: string
-  themeDark: string
-  themeGrey: string
-  themeAmber: string
-  themeLight: string
-  themeSystem: string
-  health: string
-  magicAi: string
-  autoEdit: string
-  cutting: string
-  settings: string
-  exportBtn: string
-  shortcuts: string
-
-  // Media Library
-  mediaHeader: string
-  casesBtn: string
-  browseCasesCta: string
-  demo: string
-  importBtn: string
-  loadDemoMedia: string
-  searchPlaceholder: string
-  filterAll: string
-  filterVideo: string
-  filterImage: string
-  filterAudio: string
-  allItems: string
-  newFolder: string
-  hiddenItems: string
-  dropMediaHint: string
-  noMatchingMedia: string
-
-  // Timeline toolbar & controls
-  split: string
-  deleteBtn: string
-  undo: string
-  redo: string
-  addTitle: string
-  addSolid: string
-  cutSilences: string
-  closeGaps: string
-  strip: string
-  snap: string
-  sticky: string
-  fit: string
-
-  // Context menu
-  ctxSplitAtPlayhead: string
-  ctxDuplicate: string
-  ctxCopyAttributes: string
-  ctxPasteAttributes: string
-  ctxDetachAudio: string
-  ctxToggleReverse: string
-  ctxInsertFreeze: string
-  ctxToggleDissolve: string
-  ctxToggleMute: string
-  ctxCutSilences: string
-  ctxDelete: string
-  ctxRippleDelete: string
-
-  // Inspector
-  sequence: string
-  gradeHeader: string
-  abBypass: string
-  reset: string
-  shadows: string
-  midtones: string
-  highlights: string
-  exposure: string
-  contrast: string
-  saturate: string
-  temp: string
-  tint: string
-  fadeAndTransition: string
-  fadeIn: string
-  fadeOut: string
-  volume: string
-  captions: string
-  noClipHint: string
-
-  // Settings Modal
-  settingsTitle: string
-  settingsSubtitle: string
-  settingsLanguageSection: string
-  settingsLanguageHint: string
-  settingsAppearanceSection: string
-  settingsAppearanceHint: string
-  settingsAiSection: string
-  settingsSwarmToggle: string
-  settingsSwarmDesc: string
-  settingsOpenMcp: string
-  settingsOpenShortcuts: string
-  settingsShortcutHint: string
-  close: string
-
-  // Toast messages
-  languageSwitched: string
-}
-
-const EN: TranslationDict = {
+const EN = {
   open: 'Open',
   save: 'Save',
   autoSaving: 'Auto-saving…',
@@ -245,7 +139,11 @@ const EN: TranslationDict = {
   languageSwitched: 'Language switched to English'
 }
 
-const ZH_CN: TranslationDict = {
+export type TranslationDict = typeof EN
+
+const mergeLang = (ov: Partial<TranslationDict>): TranslationDict => ({ ...EN, ...ov })
+
+const ZH_CN: TranslationDict = mergeLang({
   open: '打开',
   save: '保存',
   autoSaving: '自动保存中…',
@@ -258,7 +156,6 @@ const ZH_CN: TranslationDict = {
   themeLight: '浅色',
   themeSystem: '跟随系统',
   health: '工程体检',
-  magicAi: 'Magic AI',
   autoEdit: '一键混剪',
   cutting: '剪辑中...',
   settings: '设置',
@@ -342,9 +239,9 @@ const ZH_CN: TranslationDict = {
   close: '关闭',
 
   languageSwitched: '界面语言已切换为简体中文'
-}
+})
 
-const JA: TranslationDict = {
+const JA: TranslationDict = mergeLang({
   open: '開く',
   save: '保存',
   autoSaving: '自動保存中…',
@@ -357,7 +254,6 @@ const JA: TranslationDict = {
   themeLight: 'ライト',
   themeSystem: 'システム',
   health: '診断',
-  magicAi: 'Magic AI',
   autoEdit: '自動編集',
   cutting: '編集中...',
   settings: '設定',
@@ -409,7 +305,6 @@ const JA: TranslationDict = {
 
   sequence: 'シーケンス',
   gradeHeader: 'カラーグレーディング (GPU)',
-  abBypass: 'A/B',
   reset: 'リセット',
   shadows: 'シャドウ',
   midtones: 'ミッドトーン',
@@ -441,9 +336,9 @@ const JA: TranslationDict = {
   close: '閉じる',
 
   languageSwitched: '表示言語を日本語に切り替えました'
-}
+})
 
-const FR: TranslationDict = {
+const FR: TranslationDict = mergeLang({
   open: 'Ouvrir',
   save: 'Enregistrer',
   autoSaving: 'Sauvegarde…',
@@ -456,7 +351,6 @@ const FR: TranslationDict = {
   themeLight: 'Clair',
   themeSystem: 'Système',
   health: 'Diagnostic',
-  magicAi: 'Magic AI',
   autoEdit: 'Montage Auto',
   cutting: 'Montage...',
   settings: 'Paramètres',
@@ -472,8 +366,6 @@ const FR: TranslationDict = {
   searchPlaceholder: 'Rechercher médias, tags ou "paroles"...',
   filterAll: 'Tous',
   filterVideo: 'Vidéo',
-  filterImage: 'Image',
-  filterAudio: 'Audio',
   allItems: 'Tous',
   newFolder: '+ Dossier',
   hiddenItems: 'Masqués',
@@ -508,7 +400,6 @@ const FR: TranslationDict = {
 
   sequence: 'SÉQUENCE',
   gradeHeader: 'ÉTALONNAGE (GPU WGSL)',
-  abBypass: 'A/B',
   reset: 'Réinit.',
   shadows: 'Ombres',
   midtones: 'Tons moyens',
@@ -521,7 +412,6 @@ const FR: TranslationDict = {
   fadeAndTransition: 'FONDUS & TRANSITIONS',
   fadeIn: 'Fondu entrée',
   fadeOut: 'Fondu sortie',
-  volume: 'Volume',
   captions: 'SOUS-TITRES',
   noClipHint: 'Sélectionnez un plan sur la timeline pour étalonner avec la LUT 3D GPU 32³, régler les fondus ou effets.',
 
@@ -540,9 +430,9 @@ const FR: TranslationDict = {
   close: 'Fermer',
 
   languageSwitched: 'Langue changée en Français'
-}
+})
 
-const DE: TranslationDict = {
+const DE: TranslationDict = mergeLang({
   open: 'Öffnen',
   save: 'Speichern',
   autoSaving: 'Speichert…',
@@ -553,9 +443,7 @@ const DE: TranslationDict = {
   themeGrey: 'Grau',
   themeAmber: 'Bernstein',
   themeLight: 'Hell',
-  themeSystem: 'System',
   health: 'Prüfung',
-  magicAi: 'Magic AI',
   autoEdit: 'Auto-Schnitt',
   cutting: 'Schneidet...',
   settings: 'Einstellungen',
@@ -565,14 +453,10 @@ const DE: TranslationDict = {
   mediaHeader: 'MEDIEN',
   casesBtn: 'Fälle',
   browseCasesCta: '5 Fallstudien durchsuchen',
-  demo: 'Demo',
-  importBtn: '+ Import',
   loadDemoMedia: '+ Demo-Medien laden',
   searchPlaceholder: 'Medien, Tags oder "gesprochene Worte" suchen...',
   filterAll: 'Alle',
-  filterVideo: 'Video',
   filterImage: 'Bild',
-  filterAudio: 'Audio',
   allItems: 'Alle Medien',
   newFolder: '+ Ordner',
   hiddenItems: 'Ausgeblendet',
@@ -607,7 +491,6 @@ const DE: TranslationDict = {
 
   sequence: 'SEQUENZ',
   gradeHeader: 'FARBKORREKTUR (GPU)',
-  abBypass: 'A/B',
   reset: 'Zurücksetzen',
   shadows: 'Tiefen',
   midtones: 'Mitten',
@@ -639,9 +522,9 @@ const DE: TranslationDict = {
   close: 'Schließen',
 
   languageSwitched: 'Sprache auf Deutsch umgestellt'
-}
+})
 
-const KO: TranslationDict = {
+const KO: TranslationDict = mergeLang({
   open: '열기',
   save: '저장',
   autoSaving: '자동 저장 중…',
@@ -654,7 +537,6 @@ const KO: TranslationDict = {
   themeLight: '라이트',
   themeSystem: '시스템',
   health: '점검',
-  magicAi: 'Magic AI',
   autoEdit: '자동 편집',
   cutting: '편집 중...',
   settings: '설정',
@@ -706,7 +588,6 @@ const KO: TranslationDict = {
 
   sequence: '시퀀스',
   gradeHeader: '색보정 (GPU WGSL)',
-  abBypass: 'A/B',
   reset: '초기화',
   shadows: '섀도우',
   midtones: '미드톤',
@@ -738,7 +619,7 @@ const KO: TranslationDict = {
   close: '닫기',
 
   languageSwitched: '인터페이스 언어가 한국어로 전환되었습니다'
-}
+})
 
 export const TRANSLATIONS: Record<AppLanguage, TranslationDict> = {
   en: EN,

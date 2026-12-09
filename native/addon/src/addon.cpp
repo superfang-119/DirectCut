@@ -10,13 +10,17 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "directcut/ai_engine.hpp"
@@ -264,6 +268,60 @@ Napi::Buffer<uint8_t> make_owned_buffer(Napi::Env env, std::vector<uint8_t>&& ve
     return buf;
 }
 
+template <typename ResultT, typename WorkFn, typename ResolveFn>
+class LambdaAsyncWorker final : public Napi::AsyncWorker {
+public:
+    LambdaAsyncWorker(Napi::Env env, WorkFn work, ResolveFn resolve)
+        : Napi::AsyncWorker(env),
+          deferred_(Napi::Promise::Deferred::New(env)),
+          work_(std::move(work)),
+          resolve_(std::move(resolve)) {}
+
+    Napi::Promise Promise() { return deferred_.Promise(); }
+
+    void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) {
+            aborted_ = true;
+            return;
+        }
+        result_ = work_(state());
+    }
+
+    void OnOK() override {
+        Napi::Env env = Env();
+        try {
+            if (aborted_) {
+                deferred_.Resolve(env.Null());
+                return;
+            }
+            deferred_.Resolve(resolve_(env, std::move(result_)));
+        } catch (const std::exception& ex) {
+            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
+        }
+    }
+
+    void OnError(const Napi::Error& e) override {
+        deferred_.Reject(e.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    WorkFn work_;
+    ResolveFn resolve_;
+    ResultT result_{};
+    bool aborted_ = false;
+};
+
+template <typename ResultT, typename WorkFn, typename ResolveFn>
+Napi::Promise queue_async_worker(Napi::Env env, WorkFn&& work, ResolveFn&& resolve) {
+    using WorkerT = LambdaAsyncWorker<ResultT, std::decay_t<WorkFn>, std::decay_t<ResolveFn>>;
+    auto* worker = new WorkerT(env, std::forward<WorkFn>(work), std::forward<ResolveFn>(resolve));
+    auto promise = worker->Promise();
+    worker->Queue();
+    return promise;
+}
+
 bool is_readonly_mcp_tool(const std::string& name, const nlohmann::json& args) {
     static const std::unordered_set<std::string> kPureReadOnly = {
         "get_project", "list_media", "list_looks", "analyze_media",
@@ -427,147 +485,6 @@ private:
     std::vector<directcut::MediaProbeResult> results_;
 };
 
-class ThumbnailJpegWorker : public Napi::AsyncWorker {
-public:
-    ThumbnailJpegWorker(Napi::Env env, std::string path, double time_sec, uint32_t max_edge)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          path_(std::move(path)),
-          time_sec_(time_sec),
-          max_edge_(max_edge) {}
-
-    Napi::Promise Promise() { return deferred_.Promise(); }
-
-    void Execute() override {
-        WorkerFlightGuard flight(state());
-        if (!flight.acquired()) return;
-        jpeg_ = directcut::render_thumbnail_jpeg(path_, time_sec_, max_edge_, 6);
-    }
-
-    void OnOK() override {
-        Napi::Env env = Env();
-        try {
-            if (jpeg_.empty()) {
-                deferred_.Resolve(env.Null());
-                return;
-            }
-            deferred_.Resolve(make_owned_buffer(env, std::move(jpeg_)));
-        } catch (const std::exception& ex) {
-            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
-        }
-    }
-
-    void OnError(const Napi::Error& e) override {
-        deferred_.Reject(e.Value());
-    }
-
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string path_;
-    double time_sec_;
-    uint32_t max_edge_;
-    std::vector<uint8_t> jpeg_;
-};
-
-class WaveformWorker : public Napi::AsyncWorker {
-public:
-    WaveformWorker(Napi::Env env, std::string path, int peaks_per_sec, bool reversed = false)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          path_(std::move(path)),
-          peaks_per_sec_(peaks_per_sec),
-          reversed_(reversed) {}
-
-    Napi::Promise Promise() { return deferred_.Promise(); }
-
-    void Execute() override {
-        WorkerFlightGuard flight(state());
-        if (!flight.acquired()) return;
-        wf_ = directcut::extract_waveform(path_, peaks_per_sec_, reversed_);
-    }
-
-    void OnOK() override {
-        Napi::Env env = Env();
-        Napi::Object obj = Napi::Object::New(env);
-        auto arr = Napi::Float32Array::New(env, wf_.rms.size());
-        if (!wf_.rms.empty()) {
-            std::memcpy(arr.Data(), wf_.rms.data(), wf_.rms.size() * sizeof(float));
-        }
-        obj.Set("waveformRms", arr);
-        obj.Set("waveformRate", wf_.peaks_per_sec);
-        deferred_.Resolve(obj);
-    }
-
-    void OnError(const Napi::Error& e) override {
-        deferred_.Reject(e.Value());
-    }
-
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string path_;
-    int peaks_per_sec_;
-    bool reversed_ = false;
-    directcut::WaveformData wf_;
-};
-
-class AnalyzeMediaWorker : public Napi::AsyncWorker {
-public:
-    AnalyzeMediaWorker(Napi::Env env, std::string path, std::string kind)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          path_(std::move(path)),
-          kind_(std::move(kind)) {}
-
-    Napi::Promise Promise() { return deferred_.Promise(); }
-
-    void Execute() override {
-        WorkerFlightGuard flight(state());
-        if (!flight.acquired()) return;
-        if (kind_ == "audio") {
-            auto m = directcut::analyze_music_file(path_, true);
-            if (!m.has_value()) {
-                result_json_ = R"({"ok":false})";
-                return;
-            }
-            nlohmann::json j = {
-                {"ok", true},
-                {"kind", "audio"},
-                {"bpm", m->bpm},
-                {"beatCount", m->beats.size()},
-                {"barPhase", m->bar_phase}
-            };
-            result_json_ = j.dump();
-            return;
-        }
-        directcut::DecoderPool local_decoders{2};
-        const auto mk = (kind_ == "image") ? directcut::MediaKind::Image : directcut::MediaKind::Video;
-        auto ca = directcut::analyze_clip_file(path_, mk, local_decoders, true);
-        if (!ca.has_value()) {
-            result_json_ = R"({"ok":false})";
-            return;
-        }
-        const auto moments = directcut::find_best_moments(*ca, ca->duration, 2.0, 5);
-        nlohmann::json mj = nlohmann::json::array();
-        for (const auto& m : moments) mj.push_back({{"start", m.start}, {"end", m.end}, {"score", m.score}});
-        nlohmann::json j = {{"ok", true}, {"kind", kind_}, {"samples", ca->samples.size()}, {"bestMoments", mj}};
-        result_json_ = j.dump();
-    }
-
-    void OnOK() override {
-        deferred_.Resolve(Napi::String::New(Env(), result_json_));
-    }
-
-    void OnError(const Napi::Error& e) override {
-        deferred_.Reject(e.Value());
-    }
-
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string path_;
-    std::string kind_;
-    std::string result_json_;
-};
-
 Napi::Value GetCoreInfo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object obj = Napi::Object::New(env);
@@ -676,10 +593,16 @@ Napi::Value RenderThumbnailJpegAsync(const Napi::CallbackInfo& info) {
     const std::string path = info[0].As<Napi::String>().Utf8Value();
     const double time_sec = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().DoubleValue() : 0.5;
     const uint32_t max_edge = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().Uint32Value() : 240;
-    auto* worker = new ThumbnailJpegWorker(env, path, time_sec, max_edge);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<std::vector<uint8_t>>(
+        env,
+        [path, time_sec, max_edge](EngineState&) {
+            return directcut::render_thumbnail_jpeg(path, time_sec, max_edge, 6);
+        },
+        [](Napi::Env e, std::vector<uint8_t>&& jpeg) -> Napi::Value {
+            if (jpeg.empty()) return e.Null();
+            return make_owned_buffer(e, std::move(jpeg));
+        }
+    );
 }
 
 Napi::Value ExtractWaveformAsync(const Napi::CallbackInfo& info) {
@@ -691,10 +614,22 @@ Napi::Value ExtractWaveformAsync(const Napi::CallbackInfo& info) {
     const std::string path = info[0].As<Napi::String>().Utf8Value();
     const int peaks_per_sec = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().Int32Value() : 50;
     const bool reversed = (info.Length() >= 3 && info[2].IsBoolean()) ? info[2].As<Napi::Boolean>().Value() : false;
-    auto* worker = new WaveformWorker(env, path, peaks_per_sec, reversed);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<directcut::WaveformData>(
+        env,
+        [path, peaks_per_sec, reversed](EngineState&) {
+            return directcut::extract_waveform(path, peaks_per_sec, reversed);
+        },
+        [](Napi::Env e, directcut::WaveformData&& wf) -> Napi::Value {
+            Napi::Object obj = Napi::Object::New(e);
+            auto arr = Napi::Float32Array::New(e, wf.rms.size());
+            if (!wf.rms.empty()) {
+                std::memcpy(arr.Data(), wf.rms.data(), wf.rms.size() * sizeof(float));
+            }
+            obj.Set("waveformRms", arr);
+            obj.Set("waveformRate", wf.peaks_per_sec);
+            return obj;
+        }
+    );
 }
 
 Napi::Value AnalyzeMediaAsyncNative(const Napi::CallbackInfo& info) {
@@ -706,10 +641,33 @@ Napi::Value AnalyzeMediaAsyncNative(const Napi::CallbackInfo& info) {
     const std::string path = info[0].As<Napi::String>().Utf8Value();
     const std::string kind = (info.Length() >= 2 && info[1].IsString())
         ? info[1].As<Napi::String>().Utf8Value() : "video";
-    auto* worker = new AnalyzeMediaWorker(env, path, kind);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<std::string>(
+        env,
+        [path, kind](EngineState&) -> std::string {
+            if (kind == "audio") {
+                auto m = directcut::analyze_music_file(path, true);
+                if (!m.has_value()) return R"({"ok":false})";
+                return nlohmann::json{
+                    {"ok", true},
+                    {"kind", "audio"},
+                    {"bpm", m->bpm},
+                    {"beatCount", m->beats.size()},
+                    {"barPhase", m->bar_phase}
+                }.dump();
+            }
+            directcut::DecoderPool local_decoders{2};
+            const auto mk = (kind == "image") ? directcut::MediaKind::Image : directcut::MediaKind::Video;
+            auto ca = directcut::analyze_clip_file(path, mk, local_decoders, true);
+            if (!ca.has_value()) return R"({"ok":false})";
+            const auto moments = directcut::find_best_moments(*ca, ca->duration, 2.0, 5);
+            nlohmann::json mj = nlohmann::json::array();
+            for (const auto& m : moments) mj.push_back({{"start", m.start}, {"end", m.end}, {"score", m.score}});
+            return nlohmann::json{{"ok", true}, {"kind", kind}, {"samples", ca->samples.size()}, {"bestMoments", mj}}.dump();
+        },
+        [](Napi::Env e, std::string&& json_s) -> Napi::Value {
+            return Napi::String::New(e, json_s);
+        }
+    );
 }
 
 Napi::Value SetProjectJson(const Napi::CallbackInfo& info) {
@@ -1021,60 +979,6 @@ Napi::Value GetPreviewTransportStatsNative(const Napi::CallbackInfo& info) {
     return obj;
 }
 
-class RenderAssetFrameWorker : public Napi::AsyncWorker {
-public:
-    RenderAssetFrameWorker(Napi::Env env, std::string path, double time_sec, uint32_t width, uint32_t height)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          path_(std::move(path)),
-          time_sec_(time_sec),
-          width_(width),
-          height_(height) {}
-
-    Napi::Promise Promise() { return deferred_.Promise(); }
-
-    void Execute() override {
-        try {
-            auto& st = state();
-            WorkerFlightGuard flight(st);
-            if (!flight.acquired()) return;
-            ok_ = directcut::render_asset_frame_rgba(path_, time_sec_, width_, height_, st.decoders, frame_);
-        } catch (...) {
-            ok_ = false;
-        }
-    }
-
-    void OnOK() override {
-        Napi::Env env = Env();
-        try {
-            if (!ok_ || frame_.rgba.empty() || frame_.width == 0 || frame_.height == 0) {
-                deferred_.Resolve(env.Null());
-                return;
-            }
-            Napi::Object obj = Napi::Object::New(env);
-            obj.Set("width", frame_.width);
-            obj.Set("height", frame_.height);
-            obj.Set("rgba", Napi::Buffer<uint8_t>::Copy(env, frame_.rgba.data(), frame_.rgba.size()));
-            deferred_.Resolve(obj);
-        } catch (const std::exception& ex) {
-            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
-        }
-    }
-
-    void OnError(const Napi::Error& e) override {
-        deferred_.Reject(e.Value());
-    }
-
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string path_;
-    double time_sec_ = 0.0;
-    uint32_t width_ = 0;
-    uint32_t height_ = 0;
-    bool ok_ = false;
-    directcut::VideoFrameRGBA frame_;
-};
-
 Napi::Value RenderAssetFrameAsync(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 1 || !info[0].IsString()) {
@@ -1085,66 +989,27 @@ Napi::Value RenderAssetFrameAsync(const Napi::CallbackInfo& info) {
     const double time_sec = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().DoubleValue() : 0.0;
     const uint32_t width  = (info.Length() >= 3 && info[2].IsNumber()) ? std::clamp<uint32_t>(info[2].As<Napi::Number>().Uint32Value(), 0u, 3840u) : 640u;
     const uint32_t height = (info.Length() >= 4 && info[3].IsNumber()) ? std::clamp<uint32_t>(info[3].As<Napi::Number>().Uint32Value(), 0u, 2160u) : 360u;
-    auto* worker = new RenderAssetFrameWorker(env, path, time_sec, width, height);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
-}
-
-class ExtractFilmstripWorker : public Napi::AsyncWorker {
-public:
-    ExtractFilmstripWorker(Napi::Env env, std::string path, std::vector<double> times, uint32_t max_edge, std::string grade_json)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          path_(std::move(path)),
-          times_(std::move(times)),
-          max_edge_(max_edge),
-          grade_json_(std::move(grade_json)) {}
-
-    Napi::Promise Promise() { return deferred_.Promise(); }
-
-    void Execute() override {
-        try {
-            WorkerFlightGuard flight(state());
-            if (!flight.acquired()) {
-                jpegs_.assign(times_.size(), {});
-                return;
-            }
-            jpegs_ = directcut::extract_filmstrip_jpegs(path_, times_, max_edge_, 6, grade_json_);
-        } catch (...) {
-            jpegs_.assign(times_.size(), {});
-        }
-    }
-
-    void OnOK() override {
-        Napi::Env env = Env();
-        try {
-            Napi::Array arr = Napi::Array::New(env, jpegs_.size());
-            for (size_t i = 0; i < jpegs_.size(); ++i) {
-                if (jpegs_[i].empty()) {
-                    arr.Set(static_cast<uint32_t>(i), env.Null());
-                } else {
-                    arr.Set(static_cast<uint32_t>(i), Napi::Buffer<uint8_t>::Copy(env, jpegs_[i].data(), jpegs_[i].size()));
+    return queue_async_worker<std::optional<directcut::VideoFrameRGBA>>(
+        env,
+        [path, time_sec, width, height](EngineState& st) -> std::optional<directcut::VideoFrameRGBA> {
+            directcut::VideoFrameRGBA f;
+            try {
+                if (directcut::render_asset_frame_rgba(path, time_sec, width, height, st.decoders, f)) {
+                    return f;
                 }
-            }
-            deferred_.Resolve(arr);
-        } catch (const std::exception& ex) {
-            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
+            } catch (...) {}
+            return std::nullopt;
+        },
+        [](Napi::Env e, std::optional<directcut::VideoFrameRGBA>&& opt) -> Napi::Value {
+            if (!opt || opt->rgba.empty() || opt->width == 0 || opt->height == 0) return e.Null();
+            Napi::Object obj = Napi::Object::New(e);
+            obj.Set("width", opt->width);
+            obj.Set("height", opt->height);
+            obj.Set("rgba", make_owned_buffer(e, std::move(opt->rgba)));
+            return obj;
         }
-    }
-
-    void OnError(const Napi::Error& e) override {
-        deferred_.Reject(e.Value());
-    }
-
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string path_;
-    std::vector<double> times_;
-    uint32_t max_edge_ = 160;
-    std::string grade_json_;
-    std::vector<std::vector<uint8_t>> jpegs_;
-};
+    );
+}
 
 Napi::Value ExtractFilmstripAsync(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -1167,37 +1032,28 @@ Napi::Value ExtractFilmstripAsync(const Napi::CallbackInfo& info) {
     const std::string grade_json = (info.Length() >= 4 && info[3].IsString())
         ? info[3].As<Napi::String>().Utf8Value()
         : "";
-    auto* worker = new ExtractFilmstripWorker(env, path, std::move(times), max_edge, grade_json);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<std::vector<std::vector<uint8_t>>>(
+        env,
+        [path, times = std::move(times), max_edge, grade_json](EngineState&) {
+            try {
+                return directcut::extract_filmstrip_jpegs(path, times, max_edge, 6, grade_json);
+            } catch (...) {
+                return std::vector<std::vector<uint8_t>>(times.size());
+            }
+        },
+        [](Napi::Env e, std::vector<std::vector<uint8_t>>&& jpegs) -> Napi::Value {
+            Napi::Array out_arr = Napi::Array::New(e, jpegs.size());
+            for (size_t i = 0; i < jpegs.size(); ++i) {
+                if (jpegs[i].empty()) {
+                    out_arr.Set(static_cast<uint32_t>(i), e.Null());
+                } else {
+                    out_arr.Set(static_cast<uint32_t>(i), make_owned_buffer(e, std::move(jpegs[i])));
+                }
+            }
+            return out_arr;
+        }
+    );
 }
-
-class WarmAssetCacheWorker : public Napi::AsyncWorker {
-public:
-    WarmAssetCacheWorker(Napi::Env env, std::string path, directcut::MediaKind kind, double duration)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          path_(std::move(path)),
-          kind_(kind),
-          duration_(duration) {}
-    Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override {
-        try {
-            WorkerFlightGuard flight(state());
-            if (!flight.acquired()) { warmed_ = false; return; }
-            warmed_ = directcut::warm_asset_cache(path_, kind_, duration_);
-        } catch (...) { warmed_ = false; }
-    }
-    void OnOK() override { deferred_.Resolve(Napi::Boolean::New(Env(), warmed_)); }
-    void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string path_;
-    directcut::MediaKind kind_ = directcut::MediaKind::Video;
-    double duration_ = 0.0;
-    bool warmed_ = false;
-};
 
 Napi::Value WarmAssetCacheAsync(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -1207,10 +1063,15 @@ Napi::Value WarmAssetCacheAsync(const Napi::CallbackInfo& info) {
     const double dur = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().DoubleValue() : 0.0;
     const auto kind = (kind_s == "audio") ? directcut::MediaKind::Audio
         : (kind_s == "image" ? directcut::MediaKind::Image : directcut::MediaKind::Video);
-    auto* worker = new WarmAssetCacheWorker(env, path, kind, dur);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<bool>(
+        env,
+        [path, kind, dur](EngineState&) {
+            try { return directcut::warm_asset_cache(path, kind, dur); } catch (...) { return false; }
+        },
+        [](Napi::Env e, bool warmed) -> Napi::Value {
+            return Napi::Boolean::New(e, warmed);
+        }
+    );
 }
 
 Napi::Value RenderThumbnail(const Napi::CallbackInfo& info) {
@@ -1510,53 +1371,6 @@ Napi::Value ExportProjectNative(const Napi::CallbackInfo& info) {
     return export_result_to_js(env, res, "", opts.output_path);
 }
 
-class ExportProjectWorker : public Napi::AsyncWorker {
-public:
-    ExportProjectWorker(Napi::Env env, std::string room_json, directcut::ExportOptions opts)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          room_json_(std::move(room_json)),
-          opts_(std::move(opts)) {}
-
-    Napi::Promise Promise() { return deferred_.Promise(); }
-
-    void Execute() override {
-        try {
-            auto& st = state();
-            WorkerFlightGuard flight(st);
-            if (!flight.acquired()) {
-                res_.ok = false;
-                res_.error = "Engine shutting down";
-                return;
-            }
-            const auto doc = directcut::parse_room(room_json_);
-            res_ = directcut::export_project(doc.project, st.gpu, opts_);
-        } catch (const std::exception& ex) {
-            res_.ok = false;
-            res_.error = ex.what();
-        }
-    }
-
-    void OnOK() override {
-        Napi::Env env = Env();
-        try {
-            deferred_.Resolve(export_result_to_js(env, res_, "", opts_.output_path));
-        } catch (const std::exception& ex) {
-            deferred_.Reject(Napi::Error::New(env, ex.what()).Value());
-        }
-    }
-
-    void OnError(const Napi::Error& e) override {
-        deferred_.Reject(e.Value());
-    }
-
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string room_json_;
-    directcut::ExportOptions opts_;
-    directcut::ExportResult res_;
-};
-
 Napi::Value ExportProjectAsyncNative(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 2 || !info[0].IsString() || !info[1].IsObject()) {
@@ -1565,10 +1379,23 @@ Napi::Value ExportProjectAsyncNative(const Napi::CallbackInfo& info) {
     }
     const std::string room_json = info[0].As<Napi::String>().Utf8Value();
     const auto opts = parse_export_options(info[1].As<Napi::Object>());
-    auto* worker = new ExportProjectWorker(env, room_json, opts);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<directcut::ExportResult>(
+        env,
+        [room_json, opts](EngineState& st) {
+            directcut::ExportResult res;
+            try {
+                const auto doc = directcut::parse_room(room_json);
+                res = directcut::export_project(doc.project, st.gpu, opts);
+            } catch (const std::exception& ex) {
+                res.ok = false;
+                res.error = ex.what();
+            }
+            return res;
+        },
+        [out_path = opts.output_path](Napi::Env e, directcut::ExportResult&& res) -> Napi::Value {
+            return export_result_to_js(e, res, "", out_path);
+        }
+    );
 }
 
 struct ExportProgressPayload {
@@ -1660,7 +1487,6 @@ public:
         };
 
         try {
-            auto& st = state();
             res_ = directcut::export_project(project_, st.gpu, opts_);
         } catch (const std::exception& ex) {
             res_.ok = false;
@@ -2107,32 +1933,12 @@ Napi::Value AutoEditNative(const Napi::CallbackInfo& info) {
     return auto_edit_outcome_to_js(info.Env(), run_auto_edit_core());
 }
 
-class AutoEditWorker : public Napi::AsyncWorker {
-public:
-    explicit AutoEditWorker(Napi::Env env)
-        : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)) {}
-    Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override {
-        WorkerFlightGuard flight(state());
-        if (!flight.acquired()) return;
-        outcome_ = run_auto_edit_core();
-    }
-    void OnOK() override {
-        Napi::Env env = Env();
-        try { deferred_.Resolve(auto_edit_outcome_to_js(env, outcome_)); }
-        catch (const std::exception& ex) { deferred_.Reject(Napi::Error::New(env, ex.what()).Value()); }
-    }
-    void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
-private:
-    Napi::Promise::Deferred deferred_;
-    AutoEditOutcome outcome_;
-};
-
 Napi::Value AutoEditAsyncNative(const Napi::CallbackInfo& info) {
-    auto* worker = new AutoEditWorker(info.Env());
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<AutoEditOutcome>(
+        info.Env(),
+        [](EngineState&) { return run_auto_edit_core(); },
+        [](Napi::Env e, AutoEditOutcome&& o) -> Napi::Value { return auto_edit_outcome_to_js(e, o); }
+    );
 }
 
 Napi::Value SearchMediaNative(const Napi::CallbackInfo& info) {
@@ -2467,37 +2273,16 @@ Napi::Value RemoveSilencesNative(const Napi::CallbackInfo& info) {
     return remove_silences_outcome_to_js(info.Env(), run_remove_silences_core(args));
 }
 
-class RemoveSilencesWorker : public Napi::AsyncWorker {
-public:
-    RemoveSilencesWorker(Napi::Env env, nlohmann::json args)
-        : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), args_(std::move(args)) {}
-    Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override {
-        WorkerFlightGuard flight(state());
-        if (!flight.acquired()) return;
-        outcome_ = run_remove_silences_core(args_);
-    }
-    void OnOK() override {
-        Napi::Env env = Env();
-        try { deferred_.Resolve(remove_silences_outcome_to_js(env, outcome_)); }
-        catch (const std::exception& ex) { deferred_.Reject(Napi::Error::New(env, ex.what()).Value()); }
-    }
-    void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
-private:
-    Napi::Promise::Deferred deferred_;
-    nlohmann::json args_;
-    RemoveSilencesOutcome outcome_;
-};
-
 Napi::Value RemoveSilencesAsyncNative(const Napi::CallbackInfo& info) {
     nlohmann::json args = nlohmann::json::object();
     if (info.Length() >= 1 && info[0].IsString()) {
         try { args = nlohmann::json::parse(info[0].As<Napi::String>().Utf8Value()); } catch (...) {}
     }
-    auto* worker = new RemoveSilencesWorker(info.Env(), std::move(args));
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<RemoveSilencesOutcome>(
+        info.Env(),
+        [args = std::move(args)](EngineState&) { return run_remove_silences_core(args); },
+        [](Napi::Env e, RemoveSilencesOutcome&& o) -> Napi::Value { return remove_silences_outcome_to_js(e, o); }
+    );
 }
 
 Napi::Value ImportCaptionsFileNative(const Napi::CallbackInfo& info) {
@@ -2687,40 +2472,15 @@ Napi::Value RunProjectHealthCheckNative(const Napi::CallbackInfo& info) {
     return health_check_outcome_to_js(env, run_health_check_core(room_json, opts_str));
 }
 
-class HealthCheckWorker : public Napi::AsyncWorker {
-public:
-    HealthCheckWorker(Napi::Env env, std::string room_json, std::string opts_str)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          room_json_(std::move(room_json)),
-          opts_str_(std::move(opts_str)) {}
-    Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override {
-        WorkerFlightGuard flight(state());
-        if (!flight.acquired()) return;
-        outcome_ = run_health_check_core(room_json_, opts_str_);
-    }
-    void OnOK() override {
-        Napi::Env env = Env();
-        try { deferred_.Resolve(health_check_outcome_to_js(env, outcome_)); }
-        catch (const std::exception& ex) { deferred_.Reject(Napi::Error::New(env, ex.what()).Value()); }
-    }
-    void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string room_json_;
-    std::string opts_str_;
-    HealthCheckOutcome outcome_;
-};
-
 Napi::Value RunProjectHealthCheckAsyncNative(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     const std::string room_json = (info.Length() >= 1 && info[0].IsString()) ? info[0].As<Napi::String>().Utf8Value() : "";
     const std::string opts_str = (info.Length() >= 2 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : "";
-    auto* worker = new HealthCheckWorker(env, room_json, opts_str);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<HealthCheckOutcome>(
+        env,
+        [room_json, opts_str](EngineState&) { return run_health_check_core(room_json, opts_str); },
+        [](Napi::Env e, HealthCheckOutcome&& o) -> Napi::Value { return health_check_outcome_to_js(e, o); }
+    );
 }
 
 struct TranscribeOutcome {
@@ -2846,40 +2606,15 @@ Napi::Value TranscribeMediaNative(const Napi::CallbackInfo& info) {
     return transcribe_outcome_to_js(env, run_transcribe_core(room_json, opts_str));
 }
 
-class TranscribeMediaWorker : public Napi::AsyncWorker {
-public:
-    TranscribeMediaWorker(Napi::Env env, std::string room_json, std::string opts_str)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          room_json_(std::move(room_json)),
-          opts_str_(std::move(opts_str)) {}
-    Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override {
-        WorkerFlightGuard flight(state());
-        if (!flight.acquired()) return;
-        outcome_ = run_transcribe_core(room_json_, opts_str_);
-    }
-    void OnOK() override {
-        Napi::Env env = Env();
-        try { deferred_.Resolve(transcribe_outcome_to_js(env, outcome_)); }
-        catch (const std::exception& ex) { deferred_.Reject(Napi::Error::New(env, ex.what()).Value()); }
-    }
-    void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
-private:
-    Napi::Promise::Deferred deferred_;
-    std::string room_json_;
-    std::string opts_str_;
-    TranscribeOutcome outcome_;
-};
-
 Napi::Value TranscribeMediaAsyncNative(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     const std::string room_json = (info.Length() >= 1 && info[0].IsString()) ? info[0].As<Napi::String>().Utf8Value() : "";
     const std::string opts_str = (info.Length() >= 2 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : "";
-    auto* worker = new TranscribeMediaWorker(env, room_json, opts_str);
-    auto promise = worker->Promise();
-    worker->Queue();
-    return promise;
+    return queue_async_worker<TranscribeOutcome>(
+        env,
+        [room_json, opts_str](EngineState&) { return run_transcribe_core(room_json, opts_str); },
+        [](Napi::Env e, TranscribeOutcome&& o) -> Napi::Value { return transcribe_outcome_to_js(e, o); }
+    );
 }
 
 Napi::Value BuildMagicShowDiffNative(const Napi::CallbackInfo& info) {

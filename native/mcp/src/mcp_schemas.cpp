@@ -1,6 +1,7 @@
 #include "directcut/mcp_engine.hpp"
 
 #include <algorithm>
+#include <initializer_list>
 #include <vector>
 
 namespace directcut {
@@ -21,6 +22,24 @@ nlohmann::json str_prop(const std::string& desc) {
 
 nlohmann::json bool_prop(const std::string& desc) {
     return {{"type", "boolean"}, {"description", desc}};
+}
+
+nlohmann::json enum_prop(std::initializer_list<const char*> vals, const std::string& desc = "") {
+    nlohmann::json j = {{"type", "string"}, {"enum", std::vector<std::string>(vals.begin(), vals.end())}};
+    if (!desc.empty()) j["description"] = desc;
+    return j;
+}
+
+nlohmann::json str_arr_prop(const std::string& desc = "") {
+    nlohmann::json j = {{"type", "array"}, {"items", {{"type", "string"}}}};
+    if (!desc.empty()) j["description"] = desc;
+    return j;
+}
+
+nlohmann::json num_arr_prop(const std::string& desc = "") {
+    nlohmann::json j = {{"type", "array"}, {"items", {{"type", "number"}}}};
+    if (!desc.empty()) j["description"] = desc;
+    return j;
 }
 
 nlohmann::json make_tool(
@@ -86,7 +105,7 @@ nlohmann::json McpEngine::tool_definitions() {
 
     arr.push_back(make_tool("import_media", "Import media",
         "Adds files or folders to the library.",
-        {{"paths", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Absolute paths of files or folders."}}}},
+        {{"paths", str_arr_prop("Absolute paths of files or folders.")}},
         {"paths"}));
 
     arr.push_back(make_tool("download_media", "Download media",
@@ -120,7 +139,7 @@ nlohmann::json McpEngine::tool_definitions() {
         {
             {"asset_id", str_prop("A library item's id.")},
             {"frames", int_prop("How many frames from across a video (default 6, at most 12).")},
-            {"times", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Exact file timestamps in seconds (at most 12)."}}}
+            {"times", num_arr_prop("Exact file timestamps in seconds (at most 12).")}
         },
         {"asset_id"}, true));
 
@@ -206,8 +225,8 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("set_captions", "Set captions",
         "Adds, styles (18 viral presets, 5 motions, 3x3 anchors, pill background, bilingual subtitles & staleness fingerprint), edits, word-fixes or removes speech captions synced to captioned clips.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list_presets"}}, {"description", "Optional query action: pass list_presets to list all 18 viral caption templates."}}},
-            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Clips to caption or un-caption."}}},
+            {"action", enum_prop({"list_presets"}, "Optional query action: pass list_presets to list all 18 viral caption templates.")},
+            {"clip_ids", str_arr_prop("Clips to caption or un-caption.")},
             {"remove", bool_prop("Remove captions instead.")},
             {"size", num_prop("Text size, 28...140 (default 64).")},
             {"position", num_prop("Vertical position 0.1..0.95 (default 0.78).")},
@@ -217,9 +236,9 @@ nlohmann::json McpEngine::tool_definitions() {
             {"outline", bool_prop("Enable/disable caption outline (also accepts legacy numeric stroke width).")},
             {"outline_width", num_prop("Caption outline stroke width in px (0..40, default 5 when outline is on).")},
             {"outline_color", str_prop("Caption outline hex color, e.g. #000000.")},
-            {"preset", {{"type", "string"}, {"enum", {"default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean", "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream", "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft", "cyber_cyan", "editorial_serif", "cinema_clean"}}}},
-            {"motion", {{"type", "string"}, {"enum", {"none", "fade_up", "pop", "word_pop", "karaoke_pulse"}}}},
-            {"anchor", {{"type", "string"}, {"enum", {"top_left", "top_center", "top_right", "middle_left", "center", "middle_right", "bottom_left", "bottom_center", "bottom_right"}}}},
+            {"preset", enum_prop({"default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean", "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream", "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft", "cyber_cyan", "editorial_serif", "cinema_clean"})},
+            {"motion", enum_prop({"none", "fade_up", "pop", "word_pop", "karaoke_pulse"})},
+            {"anchor", enum_prop({"top_left", "top_center", "top_right", "middle_left", "center", "middle_right", "bottom_left", "bottom_center", "bottom_right"})},
             {"pill_bg", bool_prop("Enable rounded pill box background behind captions.")},
             {"pill_color", str_prop("Pill background color hex (#RRGGBB) or {r,g,b,a}.")},
             {"pill_radius", num_prop("Pill corner radius in px (0..64).")},
@@ -249,7 +268,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("delete_clips", "Delete clips",
         "Deletes clips and anything linked to them.",
         {
-            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+            {"clip_ids", str_arr_prop()},
             {"ripple", bool_prop("Close the gap left behind (default false).")}
         },
         {"clip_ids"}));
@@ -257,7 +276,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("set_grade", "Color",
         "Adjusts Color Grade (look, .cube 3D LUT, exposure, contrast, saturation, temperature, tint, 3-way color wheels and tonal levels) for video/image clips.",
         {
-            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Clip ids to grade, or [\"*\"] for all unlocked video/image clips."}}},
+            {"clip_ids", str_arr_prop("Clip ids to grade, or [\"*\"] for all unlocked video/image clips.")},
             {"look", str_prop("A look from list_looks, a .cube path, or \"none\".")},
             {"look_intensity", num_prop("0...1.")},
             {"exposure", num_prop("Stops, -2...2.")},
@@ -286,8 +305,8 @@ nlohmann::json McpEngine::tool_definitions() {
             {"gain_db", num_prop("Sound level in dB, -60...12.")},
             {"fade_in", num_prop("Seconds.")},
             {"fade_out", num_prop("Seconds.")},
-            {"fade_in_curve", {{"type", "string"}, {"enum", {"linear", "easeIn", "easeOut", "smooth"}}}},
-            {"fade_out_curve", {{"type", "string"}, {"enum", {"linear", "easeIn", "easeOut", "smooth"}}}}
+            {"fade_in_curve", enum_prop({"linear", "easeIn", "easeOut", "smooth"})},
+            {"fade_out_curve", enum_prop({"linear", "easeIn", "easeOut", "smooth"})}
         },
         {"clip_id"}));
 
@@ -295,18 +314,14 @@ nlohmann::json McpEngine::tool_definitions() {
         "Sets one of 16 real-time WGSL cinematic transitions into a clip from the touching clip before it on the same track (accepts camelCase or snake_case).",
         {
             {"clip_id", str_prop("The later clip's id.")},
-            {"kind", {{"type", "string"}, {"enum", {
-                "dissolve", "dipToBlack", "wipe", "whipPanLeft", "whipPanRight",
-                "anticipationZoom", "impactShake", "rackFocus", "burnDissolve", "pageCurl",
-                "glitchCut", "flashWhite", "zoomBlur", "slideLeft", "slideUp", "irisCircle", "none"
-            }}}},
+            {"kind", enum_prop({"dissolve", "dipToBlack", "wipe", "whipPanLeft", "whipPanRight", "anticipationZoom", "impactShake", "rackFocus", "burnDissolve", "pageCurl", "glitchCut", "flashWhite", "zoomBlur", "slideLeft", "slideUp", "irisCircle", "none"})},
             {"duration", num_prop("Seconds (default 0.5).")}
         },
         {"clip_id", "kind"}));
 
     arr.push_back(make_tool("add_track", "Add track",
         "Adds an empty video or audio track on top of existing ones.",
-        {{"kind", {{"type", "string"}, {"enum", {"video", "audio"}}}}},
+        {{"kind", enum_prop({"video", "audio"})}},
         {"kind"}));
 
     arr.push_back(make_tool("set_sequence", "Set sequence",
@@ -321,14 +336,14 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("playback", "Playback",
         "Play, pause or seek the playhead.",
         {
-            {"action", {{"type", "string"}, {"enum", {"play", "pause", "seek"}}}},
+            {"action", enum_prop({"play", "pause", "seek"})},
             {"time", num_prop("For seek.")}
         },
         {"action"}));
 
     arr.push_back(make_tool("history", "Undo or redo",
         "Undoes or redoes the last edit step.",
-        {{"action", {{"type", "string"}, {"enum", {"undo", "redo"}}}}},
+        {{"action", enum_prop({"undo", "redo"})}},
         {"action"}));
 
     arr.push_back(make_tool("auto_edit", "Auto edit",
@@ -349,12 +364,12 @@ nlohmann::json McpEngine::tool_definitions() {
         {
             {"name", str_prop("Output filename without extension.")},
             {"output_path", str_prop("Optional exact absolute output file path.")},
-            {"format", {{"type", "string"}, {"enum", {"video", "mp4", "mov", "audio", "wav", "fcpxml"}}}},
-            {"shape", {{"type", "string"}, {"enum", {"original", "vertical", "square", "portrait"}}}},
+            {"format", enum_prop({"video", "mp4", "mov", "audio", "wav", "fcpxml"})},
+            {"shape", enum_prop({"original", "vertical", "square", "portrait"})},
             {"height", int_prop("Output height or short side (144..4320).")},
-            {"codec", {{"type", "string"}, {"enum", {"h264", "hevc", "hevc10", "prores422hq", "prores4444"}}}},
-            {"color_space", {{"type", "string"}, {"enum", {"sdr", "hlg", "pq"}}}},
-            {"quality", {{"type", "string"}, {"enum", {"high", "web"}}}},
+            {"codec", enum_prop({"h264", "hevc", "hevc10", "prores422hq", "prores4444"})},
+            {"color_space", enum_prop({"sdr", "hlg", "pq"})},
+            {"quality", enum_prop({"high", "web"})},
             {"include_audio", bool_prop("Default true. Set false to omit audio track.")},
             {"no_audio", bool_prop("Set true to export video with zero audio tracks (alias of include_audio=false; also accepts noAudio).")},
             {"upscale_fsr1", bool_prop("Use GPU AMD FidelityFX FSR 1.0 when enlarging (default true).")},
@@ -362,15 +377,15 @@ nlohmann::json McpEngine::tool_definitions() {
             {"range_only", bool_prop("Export only the in/out range.")},
             {"reframe_x", num_prop("Crop focus X 0..1 (default 0.5).")},
             {"reframe_y", num_prop("Crop focus Y 0..1 (default 0.5).")},
-            {"mastering_engine", {{"type", "string"}, {"enum", {"ffmpeg_avfilter", "native"}}, {"description", "Audio mastering peak limiter engine: ffmpeg_avfilter (default, applies FFmpeg alimiter lookahead brickwall ceiling) or native."}}},
-            {"subtitle_engine", {{"type", "string"}, {"enum", {"native", "ffmpeg_ass"}}, {"description", "Subtitle burn-in engine: ffmpeg_ass (FFmpeg libass crisp single-line cinema rendering) or native."}}},
+            {"mastering_engine", enum_prop({"ffmpeg_avfilter", "native"}, "Audio mastering peak limiter engine: ffmpeg_avfilter (default, applies FFmpeg alimiter lookahead brickwall ceiling) or native.")},
+            {"subtitle_engine", enum_prop({"native", "ffmpeg_ass"}, "Subtitle burn-in engine: ffmpeg_ass (FFmpeg libass crisp single-line cinema rendering) or native.")},
             {"wait", bool_prop("Wait until export finishes.")}
         }));
 
     arr.push_back(make_tool("export_status", "Export status & queue",
         "Lists recent and running export jobs with realtime progress, cancels a running export, or clears finished/cancelled queue items.",
         {
-            {"action", {{"type", "string"}, {"enum", {"status", "list", "cancel", "clear_finished"}}}},
+            {"action", enum_prop({"status", "list", "cancel", "clear_finished"})},
             {"job_id", str_prop("Optional export job_id to filter or cancel.")},
             {"cancel", bool_prop("Set true to cancel matching running export job(s).")}
         }));
@@ -389,13 +404,13 @@ nlohmann::json McpEngine::tool_definitions() {
             {"marker_id", str_prop("Existing marker id to update.")},
             {"time", num_prop("Timeline seconds (required for new marker).")},
             {"name", str_prop("Marker label.")},
-            {"color", {{"type", "string"}, {"enum", {"white", "yellow", "green", "blue", "purple", "red"}}}}
+            {"color", enum_prop({"white", "yellow", "green", "blue", "purple", "red"})}
         }));
 
     arr.push_back(make_tool("delete_markers", "Delete markers",
         "Removes specified markers or all markers.",
         {
-            {"marker_ids", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+            {"marker_ids", str_arr_prop()},
             {"all", bool_prop("Remove every marker.")}
         }));
 
@@ -432,18 +447,18 @@ nlohmann::json McpEngine::tool_definitions() {
             {"y", num_prop("Vertical offset.")},
             {"focus_x", num_prop("Focus point X (0..1).")},
             {"focus_y", num_prop("Focus point Y (0..1).")},
-            {"zoom", {{"type", "string"}, {"enum", {"in", "inOut", "in_out", "out", "off"}}}},
+            {"zoom", enum_prop({"in", "inOut", "in_out", "out", "off"})},
             {"zoom_from", num_prop("Start scale for animated zoom.")},
             {"zoom_seconds", num_prop("Duration of zoom move.")},
             {"zoom_start", num_prop("Start offset inside clip.")},
             {"zoom_smooth", bool_prop("Smooth eased zoom.")},
-            {"x_move", {{"type", "string"}, {"enum", {"in", "inOut", "in_out", "out", "off"}}}},
+            {"x_move", enum_prop({"in", "inOut", "in_out", "out", "off"})},
             {"x_from", num_prop("Starting X offset.")},
             {"from_focus_x", num_prop("Starting focus X (0..1).")},
             {"x_seconds", num_prop("Duration of X move.")},
             {"x_start", num_prop("Start offset inside clip.")},
             {"x_smooth", bool_prop("Smooth eased X move.")},
-            {"y_move", {{"type", "string"}, {"enum", {"in", "inOut", "in_out", "out", "off"}}}},
+            {"y_move", enum_prop({"in", "inOut", "in_out", "out", "off"})},
             {"y_from", num_prop("Starting Y offset.")},
             {"from_focus_y", num_prop("Starting focus Y (0..1).")},
             {"y_seconds", num_prop("Duration of Y move.")},
@@ -558,7 +573,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("remove_media", "Remove media",
         "Removes assets from the media library (and optionally removes timeline clips referencing them).",
         {
-            {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Asset IDs or names to remove."}}},
+            {"asset_ids", str_arr_prop("Asset IDs or names to remove.")},
             {"remove_clips", bool_prop("Also delete timeline clips referencing removed assets (default true).")}
         },
         {"asset_ids"}));
@@ -594,7 +609,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("draft_session", "Manage AI draft sandbox",
         "Opens, inspects semantic diff, commits, discards or lists isolated Magic AI draft sandboxes for safe speculative edits.",
         {
-            {"action", {{"type", "string"}, {"enum", {"open", "diff", "commit", "discard", "list"}}}},
+            {"action", enum_prop({"open", "diff", "commit", "discard", "list"})},
             {"token", str_prop("Draft session token (required for diff, commit and discard).")}
         },
         {"action"}));
@@ -603,29 +618,29 @@ nlohmann::json McpEngine::tool_definitions() {
         "Controls the live DirectCut desktop workspace UI: clip selection, active tool, theme, interface language (en/zh-CN/ja/fr/de/ko), strip/snap/sticky modes, media filter, active folder, hidden media visibility, search box, modals and status toast.",
         {
             {"selected_clip_id", str_prop("Clip id to select in timeline & inspector, or \"none\" to clear selection.")},
-            {"tool", {{"type", "string"}, {"enum", {"select", "blade", "razor", "slip"}}}},
-            {"active_tool", {{"type", "string"}, {"enum", {"select", "razor", "slip"}}}},
-            {"theme", {{"type", "string"}, {"enum", {"dark", "grey", "amber", "light", "system"}}}},
-            {"language", {{"type", "string"}, {"enum", {"en", "zh-CN", "ja", "fr", "de", "ko"}}}},
+            {"tool", enum_prop({"select", "blade", "razor", "slip"})},
+            {"active_tool", enum_prop({"select", "razor", "slip"})},
+            {"theme", enum_prop({"dark", "grey", "amber", "light", "system"})},
+            {"language", enum_prop({"en", "zh-CN", "ja", "fr", "de", "ko"})},
             {"strip_mode", bool_prop("Toggle minimal monochrome strip mode on timeline.")},
             {"snap", bool_prop("Toggle timeline magnetic snapping.")},
             {"sticky", bool_prop("Toggle Sticky Edges downstream ripple trim.")},
-            {"media_filter", {{"type", "string"}, {"enum", {"all", "video", "image", "audio"}}}},
+            {"media_filter", enum_prop({"all", "video", "image", "audio"})},
             {"active_folder", str_prop("Filter media bin to a folder id, or \"none\"/empty for all media.")},
             {"show_hidden_media", bool_prop("Toggle visibility of hidden media items in the media library.")},
             {"search_query", str_prop("Set media library search query.")},
-            {"modal", {{"type", "string"}, {"enum", {"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models", "versions", "transcript", "gallery", "multicam"}}}},
-            {"scope_mode", {{"type", "string"}, {"enum", {"histogram", "waveform", "parade"}}}},
+            {"modal", enum_prop({"none", "export", "mcp", "magic", "shortcuts", "health", "settings", "cases", "models", "versions", "transcript", "gallery", "multicam"})},
+            {"scope_mode", enum_prop({"histogram", "waveform", "parade"})},
             {"show_guides", bool_prop("Show 90% title safe-area & rule-of-thirds overlay guides on the preview canvas.")},
             {"show_safe_zones", bool_prop("Show 18x32 face-avoiding Top-3 safe-zone green overlay boxes on the preview canvas.")},
-            {"time_style", {{"type", "string"}, {"enum", {"timecode", "seconds"}}}},
+            {"time_style", enum_prop({"timecode", "seconds"})},
             {"auto_save", bool_prop("Toggle automatic project saving.")},
             {"hide_magic", bool_prop("Hide or show the Magic AI bar in the desktop UI.")},
             {"audio_scrub", bool_prop("Toggle real-time audio scrubbing while dragging playhead.")},
             {"carry_overlays", bool_prop("Toggle carrying upper overlay clips when moving/rippling V1 clips.")},
             {"fullscreen", bool_prop("Toggle preview stage fullscreen mode.")},
-            {"magic_engine", {{"type", "string"}, {"enum", {"local", "cli", "api"}}}},
-            {"magic_effort", {{"type", "string"}, {"enum", {"low", "medium", "high"}}}},
+            {"magic_engine", enum_prop({"local", "cli", "api"})},
+            {"magic_effort", enum_prop({"low", "medium", "high"})},
             {"toast", str_prop("Display a brief notification banner in the desktop UI.")}
         }));
 
@@ -655,12 +670,12 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("organize_media", "Organize media folders, watchers & hidden items",
         "Creates, renames, deletes, disk-syncs, or starts/stops real-time disk watchers for media folders, moves assets into/out of folders, and hides or unhides media assets in the library.",
         {
-            {"action", {{"type", "string"}, {"enum", {"create_folder", "rename_folder", "delete_folder", "move_to_folder", "hide", "unhide", "sync_folders", "watch_disk", "unwatch_disk", "list_watched"}}}},
+            {"action", enum_prop({"create_folder", "rename_folder", "delete_folder", "move_to_folder", "hide", "unhide", "sync_folders", "watch_disk", "unwatch_disk", "list_watched"})},
             {"folder_id", str_prop("Existing folder id (for rename_folder, delete_folder, move_to_folder, sync_folders, watch_disk or unwatch_disk).")},
             {"folder_name", str_prop("Folder name (for create_folder, rename_folder, target folder lookup, sync_folders, watch_disk or unwatch_disk; empty/null in move_to_folder moves back to root).")},
             {"disk_path", str_prop("Optional local filesystem directory path bound to a folder on create_folder or watch_disk for real-time watching and two-way sync_folders.")},
             {"all", bool_prop("For unwatch_disk: set true to stop watching all disk-bound folders at once.")},
-            {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Asset IDs or names to move, hide, unhide, or place in a new folder."}}}
+            {"asset_ids", str_arr_prop("Asset IDs or names to move, hide, unhide, or place in a new folder.")}
         },
         {"action"}));
 
@@ -680,7 +695,7 @@ nlohmann::json McpEngine::tool_definitions() {
         "Computes 64-bin Luma Histogram, 128x64 Luma Waveform, 128x64 RGB Parade, exposure percentiles, per-channel clipping and color-cast diagnosis.",
         {
             {"time", num_prop("Timeline seconds (default: current playhead).")},
-            {"mode", {{"type", "string"}, {"enum", {"all", "histogram", "waveform", "parade"}}}},
+            {"mode", enum_prop({"all", "histogram", "waveform", "parade"})},
             {"include_grids", bool_prop("Include base64-encoded 128x64 density grids for waveform/parade (default false to save tokens).")}
         },
         {}, true));
@@ -688,9 +703,9 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("import_export_captions", "Import or export SRT / WebVTT captions",
         "Imports standard .srt/.vtt subtitle files (UTF-8 BOM supported) into project captions or exports current captions to .srt/.vtt with optional captionFixes.",
         {
-            {"action", {{"type", "string"}, {"enum", {"import", "export"}}}},
+            {"action", enum_prop({"import", "export"})},
             {"path", str_prop("Absolute path to the .srt or .vtt file.")},
-            {"format", {{"type", "string"}, {"enum", {"srt", "vtt"}}}},
+            {"format", enum_prop({"srt", "vtt"})},
             {"replace", bool_prop("On import, replace existing caption overrides (default true).")},
             {"apply_fixes", bool_prop("Apply project.captionFixes word replacements (default true).")}
         },
@@ -700,8 +715,8 @@ nlohmann::json McpEngine::tool_definitions() {
         "Batch-copies color grade, effects, transform and/or audio attributes from one source clip onto multiple target clips (skipping locked tracks and incompatible clip kinds).",
         {
             {"source_clip_id", str_prop("Source clip id to copy attributes from.")},
-            {"target_clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Target clip ids to paste attributes onto."}}},
-            {"attributes", {{"type", "array"}, {"items", {{"type", "string"}, {"enum", {"grade", "effects", "transform", "audio"}}}}, {"description", "Attribute groups to copy (default all four)."}}}
+            {"target_clip_ids", str_arr_prop("Target clip ids to paste attributes onto.")},
+            {"attributes", {{"type", "array"}, {"items", enum_prop({"grade", "effects", "transform", "audio"})}, {"description", "Attribute groups to copy (default all four)."}}}
         },
         {"source_clip_id", "target_clip_ids"}));
 
@@ -709,7 +724,7 @@ nlohmann::json McpEngine::tool_definitions() {
         "Audits the project across 7 diagnostic categories (missing/unused media, timeline gaps, orphan/desynced links, muted tracks/clips, title safe area, loudness risk) and optionally runs safe auto-fixes.",
         {
             {"auto_fix", bool_prop("Apply safe automatic fixes (close gaps, clear orphan links, clamp title safe area; never prunes unused media unless explicitly requested). Default false.")},
-            {"fix_codes", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional list of specific issue codes to fix (e.g. TIMELINE_GAP, ORPHAN_LINK, TITLE_SAFE_AREA, UNUSED_MEDIA)."}}},
+            {"fix_codes", str_arr_prop("Optional list of specific issue codes to fix (e.g. TIMELINE_GAP, ORPHAN_LINK, TITLE_SAFE_AREA, UNUSED_MEDIA).")},
             {"prune_unused_media", bool_prop("Explicitly allow removing UNUSED_MEDIA from the library during auto_fix (default false).")},
             {"check_loudness", bool_prop("Run ITU-R BS.1770-4 loudness risk audit across timeline audio (default false).")}
         }));
@@ -742,7 +757,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("case_library", "Browse & load built-in community case templates",
         "Lists the 5 built-in real-world community editing case templates or loads a complete multi-track case project (with optional MagicShow AI swarm playback animation).",
         {
-            {"action", {{"type", "string"}, {"enum", {"list", "load"}}}},
+            {"action", enum_prop({"list", "load"})},
             {"case_id", str_prop("Case template id to load (e.g. case1_kiwi_vertical, case2_kobin_kintsugi, case3_birthday_montage, case4_podcast_greenscreen, case5_alpine_hdr_headless).")},
             {"animate", bool_prop("When loading in the desktop UI, trigger MagicThinking -> MagicShow swarm playback animation (default false).")}
         },
@@ -752,14 +767,14 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("model_manager", "Manage local AI models (whisper.cpp & ONNX)",
         "Lists, checks status, downloads (with mirror & DIRECTCUT_MODEL_BASE_URL support and SHA-256 verification), registers local files, activates, deletes local AI models, configures HuggingFace mirror, or hot-switches the ONNX Runtime library path.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list", "status", "activate", "register_local", "delete", "download", "set_mirror", "set_onnx_runtime"}}}},
+            {"action", enum_prop({"list", "status", "activate", "register_local", "delete", "download", "set_mirror", "set_onnx_runtime"})},
             {"model_id", str_prop("Built-in model id: whisper-tiny, whisper-base, whisper-small, whisper-large-v3-turbo-q5, onnx-yunet-face, onnx-clip-vit-b32-visual, onnx-aesthetic-v2, silero-vad.")},
             {"path", str_prop("Local .bin/.onnx file path (required for register_local).")},
             {"dll_path", str_prop("Absolute path to onnxruntime.dll / libonnxruntime.dylib / libonnxruntime.so for set_onnx_runtime (empty string restores auto-probing).")},
             {"copy", bool_prop("When registering a local model file, copy it into the managed Models/ folder (default false).")},
             {"activate", bool_prop("Set this model as active for its kind after register_local or download (default true).")},
             {"remove_file", bool_prop("When deleting a model, also remove its file if stored inside the managed Models/ folder (default true).")},
-            {"mirror", {{"type", "string"}, {"enum", {"official", "hf-mirror"}}}},
+            {"mirror", enum_prop({"official", "hf-mirror"})},
             {"expected_sha256", str_prop("Optional lowercase hex SHA-256 digest to verify after download.")}
         },
         {"action"}));
@@ -768,14 +783,14 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("magic_director", "Magic Director fast-path, DAG & slot compiler",
         "Plans or executes offline Magic Fast-Path / Choreographer V2 multi-wave DAG edits, compiles structured LocalBrain intent slots deterministically, or reads/writes Magic engine configuration.",
         {
-            {"action", {{"type", "string"}, {"enum", {"plan", "run", "compile_slots", "get_config", "set_config"}}}},
+            {"action", enum_prop({"plan", "run", "compile_slots", "get_config", "set_config"})},
             {"prompt", str_prop("Natural-language editing instruction (required for plan and run).")},
-            {"effort", {{"type", "string"}, {"enum", {"low", "medium", "high"}}}},
+            {"effort", enum_prop({"low", "medium", "high"})},
             {"playhead", num_prop("Optional playhead time override in seconds.")},
             {"selected_clip_id", str_prop("Optional selected clip id context.")},
             {"slots", {{"type", "object"}, {"description", "Structured LocalBrain intent slot JSON object (for compile_slots)."}}},
             {"execute", bool_prop("Execute compiled steps atomically in the engine (default false for plan/compile_slots, true for run).")},
-            {"engine_mode", {{"type", "string"}, {"enum", {"local", "cli", "api"}}}},
+            {"engine_mode", enum_prop({"local", "cli", "api"})},
             {"model", str_prop("Optional Magic LLM model identifier (for set_config).")},
             {"base_url", str_prop("Optional Magic API base URL (for set_config).")}
         },
@@ -784,7 +799,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("manage_tabs", "Manage project tabs & crash recovery",
         "Lists, creates, switches, or closes multi-project tabs in the desktop workspace, and inspects or clears crash recovery snapshots.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list", "new", "switch", "close", "close_others", "list_recovery", "clear_recovery"}}}},
+            {"action", enum_prop({"list", "new", "switch", "close", "close_others", "list_recovery", "clear_recovery"})},
             {"tab_id", str_prop("Target tab id (for switch, close or close_others).")},
             {"index", int_prop("Optional 0-based tab index (for switch or close).")},
             {"title", str_prop("Optional title for a newly created tab (for new).")},
@@ -795,7 +810,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("get_telemetry", "Live audio meters, voice enhance & preview transport telemetry",
         "Reads live master & per-track 32-slot audio meters, voice isolation progress, dual-slot GPU Staging Ring / OS SharedFrameRing / WebGL2-PBO transport metrics, or toggles 16F linear HDR preview.",
         {
-            {"action", {{"type", "string"}, {"enum", {"all", "audio_meters", "enhance_progress", "preview_transport", "set_preview_options"}}}},
+            {"action", enum_prop({"all", "audio_meters", "enhance_progress", "preview_transport", "set_preview_options"})},
             {"asset_id", str_prop("Optional asset_id filter for enhance_progress.")},
             {"hdr16f_preview", bool_prop("Enable or disable 16-bit floating-point linear HDR preview (for set_preview_options).")}
         },
@@ -804,8 +819,8 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("quick_timeline_ops", "One-click timeline macros (even out audio, crop project, reverse copy, slip)",
         "Executes high-level NLE timeline macros: BS.1770-4 loudness leveling across clips (expanding linked audio), cropping the entire project to [start, end], creating an independent reversed copy of a clip, or Slip editing (shifting source_start while preserving timeline start/duration and keeping linked audio synced).",
         {
-            {"action", {{"type", "string"}, {"enum", {"even_out_audio", "crop_project", "reverse_copy", "slip"}}}},
-            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional clip ids for even_out_audio (defaults to all unlocked audio-bearing clips)."}}},
+            {"action", enum_prop({"even_out_audio", "crop_project", "reverse_copy", "slip"})},
+            {"clip_ids", str_arr_prop("Optional clip ids for even_out_audio (defaults to all unlocked audio-bearing clips).")},
             {"target_lufs", num_prop("Target loudness in LUFS for even_out_audio (-40..-5, default -16.0).")},
             {"start", num_prop("Crop range start in seconds for crop_project (defaults to project in_point).")},
             {"end", num_prop("Crop range end in seconds for crop_project (defaults to project out_point).")},
@@ -818,7 +833,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("manage_shortcuts", "Inspect, rebind & reset keyboard shortcuts",
         "Lists all editor keyboard shortcut bindings, rebinds an action with automatic conflict resolution, or resets one or all bindings to factory defaults.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list", "set", "reset"}}}},
+            {"action", enum_prop({"list", "set", "reset"})},
             {"action_id", str_prop("Shortcut action identifier (e.g. playback.toggle, edit.split, tool.blade).")},
             {"shortcut", str_prop("New key combo string (e.g. \"Ctrl+Shift+B\", \"K\", or empty string to unbind).")},
             {"all", bool_prop("When action is reset, reset every shortcut back to factory defaults.")}
@@ -828,7 +843,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("app_updater", "Application updater & FFmpeg LGPL about info",
         "Queries updater state, safely triggers update checks, toggles auto-check preference, initiates download/install when packaged, or returns DirectCut version and FFmpeg LGPL compliance metadata.",
         {
-            {"action", {{"type", "string"}, {"enum", {"status", "check", "set_auto_check", "download", "install", "about"}}}},
+            {"action", enum_prop({"status", "check", "set_auto_check", "download", "install", "about"})},
             {"enabled", bool_prop("Enable or disable automatic update checks (for set_auto_check).")}
         },
         {"action"}));
@@ -837,7 +852,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("script_edit", "Frame-free timeline.md script editing (read / plan / apply)",
         "Exports a frame-number-free timeline.md ([cN]/[sN]/[silence=Xs] with djb2 script_stamp & word fingerprints), validates and plans edits (rejecting stale stamps or LLM word tampering), and atomically applies edits across both Video and linked Audio tracks in one Undo step.",
         {
-            {"action", {{"type", "string"}, {"enum", {"read", "plan", "apply"}}}},
+            {"action", enum_prop({"read", "plan", "apply"})},
             {"markdown", str_prop("Edited timeline.md document (required for plan and apply).")},
             {"script_stamp", str_prop("Optimistic concurrency lock returned by read (auto-detected from markdown header if omitted).")},
             {"cut_pad_sec", num_prop("Bidirectional breath padding around sub-sentence cuts in seconds (0..0.25, default 0.04).")}
@@ -847,13 +862,13 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("transcript_edit", "Word-level text-based editing, filler cleanup & silence compression",
         "Lists timeline-mapped transcript words with speaker tags, deletes selected word_ids, cleans EN/ZH fillers (um/uh/er/like/you know/那个/就是/然后/呃/嗯), or compresses pauses (tight/natural/broadcast/custom), synchronously cutting both Video and linked Audio tracks in a single Undo step.",
         {
-            {"action", {{"type", "string"}, {"enum", {"get_words", "delete_words", "clean_fillers", "compress_silences"}}}},
+            {"action", enum_prop({"get_words", "delete_words", "clean_fillers", "compress_silences"})},
             {"clip_id", str_prop("Optional clip id filter (defaults to all timeline clips, linked A/V deduplicated).")},
-            {"word_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Word IDs from get_words to delete (required for delete_words)."}}},
+            {"word_ids", str_arr_prop("Word IDs from get_words to delete (required for delete_words).")},
             {"cut_pad_sec", num_prop("Bidirectional breath padding around cuts in seconds (0..0.25, default 0.04).")},
-            {"languages", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Languages for clean_fillers (e.g. [\"en\", \"zh\"], default all)."}}},
+            {"languages", str_arr_prop("Languages for clean_fillers (e.g. [\"en\", \"zh\"], default all).")},
             {"dry_run", bool_prop("Preview planned cut ranges without modifying the timeline (default false).")},
-            {"mode", {{"type", "string"}, {"enum", {"tight", "natural", "broadcast", "custom"}}}},
+            {"mode", enum_prop({"tight", "natural", "broadcast", "custom"})},
             {"max_pause_sec", num_prop("Target retained pause length in seconds for compress_silences.")},
             {"min_pause_sec", num_prop("Minimum pause duration threshold to compress in seconds.")}
         },
@@ -867,7 +882,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"expected_height", int_prop("Optional expected video height in pixels.")},
             {"expected_fps", num_prop("Optional expected frame rate.")},
             {"target_lufs", num_prop("Optional target loudness in LUFS (warns if deviation > 2.0 LU).")},
-            {"cut_times", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Optional cut timestamps (seconds) to render before/after comparison pairs."}}},
+            {"cut_times", num_arr_prop("Optional cut timestamps (seconds) to render before/after comparison pairs.")},
             {"include_cut_contact_sheet", bool_prop("When true with cut_times, returns a 2-column before/after cut contact sheet JPEG (default false).")}
         },
         {"path"}, true));
@@ -875,7 +890,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("view_contact_sheet", "Labeled multi-frame contact sheet JPEG (timeline or asset)",
         "Renders a grid contact sheet JPEG with crisp [1] 0.00s badge labels from the live composited timeline or a library asset, returning a standard MCP image block plus per-tile timestamp metadata.",
         {
-            {"source", {{"type", "string"}, {"enum", {"timeline", "asset"}}}},
+            {"source", enum_prop({"timeline", "asset"})},
             {"asset_id", str_prop("Library asset id or name (required when source is \"asset\").")},
             {"start", num_prop("Optional range start time in seconds (default 0).")},
             {"end", num_prop("Optional range end time in seconds (default full duration).")},
@@ -888,10 +903,10 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("manage_versions", "Named & automatic project version snapshots",
         "Lists, saves, restores, or deletes project snapshots in the shared <cache>/Versions/<projectKey>/ store. Manual snapshots are never evicted; automatic milestones keep up to 30 SHA-256 deduplicated entries; restore auto-saves a pre-restore backup first (blocked inside Draft sandboxes).",
         {
-            {"action", {{"type", "string"}, {"enum", {"list", "save", "restore", "delete"}}}},
+            {"action", enum_prop({"list", "save", "restore", "delete"})},
             {"version_id", str_prop("Snapshot id (required for restore and delete).")},
             {"name", str_prop("Optional human-readable snapshot label (for save).")},
-            {"kind", {{"type", "string"}, {"enum", {"manual", "auto"}}}},
+            {"kind", enum_prop({"manual", "auto"})},
             {"project_key", str_prop("Optional explicit project storage key (auto-derived from file path or title if omitted).")}
         },
         {"action"}));
@@ -900,15 +915,15 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("set_fx_stack", "Manage 18 WGSL per-clip visual FX stack",
         "Lists all 18 built-in WGSL FX presets (mosaic, gaussian_blur, magnifier, luma_key, handheld_shake, tilt_shift, glow, glitch, rgb_split, light_leak, film_grain, vignette, duotone, fisheye, clarity, posterize, halation, sharpen) or gets, adds, updates, removes, reorders, or clears FX items on a visual clip.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list_presets", "get", "add", "update", "remove", "reorder", "clear"}}}},
+            {"action", enum_prop({"list_presets", "get", "add", "update", "remove", "reorder", "clear"})},
             {"clip_id", str_prop("Target visual clip id (required except for list_presets).")},
             {"fx_id", str_prop("FX item id (for update, remove, or optional explicit id on add).")},
             {"index", int_prop("0-based stack index (for add insert position, update or remove).")},
-            {"kind", {{"type", "string"}, {"enum", {"mosaic", "gaussian_blur", "magnifier", "luma_key", "handheld_shake", "tilt_shift", "glow", "glitch", "rgb_split", "light_leak", "film_grain", "vignette", "duotone", "fisheye", "clarity", "posterize", "halation", "sharpen"}}}},
+            {"kind", enum_prop({"mosaic", "gaussian_blur", "magnifier", "luma_key", "handheld_shake", "tilt_shift", "glow", "glitch", "rgb_split", "light_leak", "film_grain", "vignette", "duotone", "fisheye", "clarity", "posterize", "halation", "sharpen"})},
             {"enabled", bool_prop("Enable or bypass this FX item (default true).")},
             {"intensity", num_prop("Effect strength 0..1 (default 0.5).")},
             {"params", {{"type", "object"}, {"description", "Optional numeric effect parameters (e.g. blockSize, radius, zoom, threshold, slices, levels)."}}},
-            {"fx_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Ordered list of FX item ids (for reorder)."}}},
+            {"fx_ids", str_arr_prop("Ordered list of FX item ids (for reorder).")},
             {"from_index", int_prop("Source index (for reorder).")},
             {"to_index", int_prop("Destination index (for reorder).")}
         },
@@ -917,29 +932,29 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("manage_keyframes", "9-property cubic Bezier keyframes (de Casteljau split)",
         "Reads, sets, removes, clears, or evaluates clip-local cubic Bezier keyframes across 9 properties (x, y, scale, scale_x, scale_y, rotation, opacity, volume, blur) with linear/ease_in/ease_out/ease_in_out/bezier handles.",
         {
-            {"action", {{"type", "string"}, {"enum", {"get", "set", "remove", "clear", "evaluate"}}}},
+            {"action", enum_prop({"get", "set", "remove", "clear", "evaluate"})},
             {"clip_id", str_prop("Target clip id.")},
-            {"property", {{"type", "string"}, {"enum", {"x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur"}}}},
+            {"property", enum_prop({"x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "volume", "blur"})},
             {"time", num_prop("Clip-local time in seconds (for set, remove or evaluate).")},
             {"value", num_prop("Target property value (for single-point set).")},
-            {"easing", {{"type", "string"}, {"enum", {"linear", "ease_in", "ease_out", "ease_in_out", "bezier"}}}},
-            {"handle_out", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Outgoing cubic Bezier handle [x, y] (x in 0..1)."}}},
-            {"handle_in", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Incoming cubic Bezier handle [x, y] (x in 0..1)."}}},
+            {"easing", enum_prop({"linear", "ease_in", "ease_out", "ease_in_out", "bezier"})},
+            {"handle_out", num_arr_prop("Outgoing cubic Bezier handle [x, y] (x in 0..1).")},
+            {"handle_in", num_arr_prop("Incoming cubic Bezier handle [x, y] (x in 0..1).")},
             {"points", {{"type", "array"}, {"description", "Batch array of {time, value, easing, handle_out, handle_in} points (for set)."}, {"items", {{"type", "object"}}}}},
             {"replace", bool_prop("Replace existing points for property on set (default false).")},
             {"index", int_prop("Optional point index for remove.")},
             {"tolerance", num_prop("Time match tolerance in seconds for remove (default 0.02).")},
-            {"times", {{"type", "array"}, {"items", {{"type", "number"}}}, {"description", "Array of clip-local timestamps to batch-evaluate."}}}
+            {"times", num_arr_prop("Array of clip-local timestamps to batch-evaluate.")}
         },
         {"action", "clip_id"}));
 
     arr.push_back(make_tool("apply_layout_and_reframe", "FlexCrop, BackgroundFill, 8 named layouts, pixel-slot & Auto-Reframe",
         "Lists or applies 8 named multi-track layouts (split_2h, split_2v, pip_br/bl/tr/tl, grid_2x2, side_by_side_3), configures per-clip FlexCrop, computes exact canvas pixel slots (set_pixel_slot for rect/circle/rounded PiP), sets blurred/solid BackgroundFill, or computes Auto-Reframe keyframes.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list_layouts", "set_flex_crop", "set_background_fill", "apply_named_layout", "auto_reframe", "set_pixel_slot"}}}},
+            {"action", enum_prop({"list_layouts", "set_flex_crop", "set_background_fill", "apply_named_layout", "auto_reframe", "set_pixel_slot"})},
             {"clip_id", str_prop("Target clip id (for set_flex_crop, set_background_fill, set_pixel_slot or auto_reframe).")},
-            {"clip_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional ordered clip ids for apply_named_layout."}}},
-            {"layout", {{"type", "string"}, {"enum", {"split_2h", "split_2v", "pip_br", "pip_bl", "pip_tr", "pip_tl", "grid_2x2", "side_by_side_3"}}}},
+            {"clip_ids", str_arr_prop("Optional ordered clip ids for apply_named_layout.")},
+            {"layout", enum_prop({"split_2h", "split_2v", "pip_br", "pip_bl", "pip_tr", "pip_tl", "grid_2x2", "side_by_side_3"})},
             {"time", num_prop("Timeline time to select active multi-track clips for apply_named_layout (default playhead).")},
             {"x", num_prop("Pixel slot top-left X coordinate on canvas (for set_pixel_slot).")},
             {"y", num_prop("Pixel slot top-left Y coordinate on canvas (for set_pixel_slot).")},
@@ -952,12 +967,12 @@ nlohmann::json McpEngine::tool_definitions() {
             {"right", num_prop("FlexCrop right edge fraction 0..0.49.")},
             {"corner_radius", num_prop("FlexCrop rounded corner radius 0..0.5.")},
             {"reset", bool_prop("Reset FlexCrop to identity.")},
-            {"mode", {{"type", "string"}, {"enum", {"none", "blur", "solid"}}}},
+            {"mode", enum_prop({"none", "blur", "solid"})},
             {"blur_radius", num_prop("BackgroundFill blur radius 1..120 (default 24).")},
             {"dim", num_prop("BackgroundFill dim darkening factor 0..1 (default 0.25).")},
             {"color", str_prop("BackgroundFill solid color hex (#RRGGBB).")},
             {"target_aspect", num_prop("Auto-Reframe target aspect ratio (e.g. 0.5625 for 9:16).")},
-            {"shape", {{"type", "string"}, {"enum", {"vertical", "square", "portrait", "landscape", "rect", "circle", "rounded"}}}},
+            {"shape", enum_prop({"vertical", "square", "portrait", "landscape", "rect", "circle", "rounded"})},
             {"sample_step_sec", num_prop("Auto-Reframe sampling interval in seconds (default 0.5).")},
             {"ema_alpha", num_prop("Auto-Reframe EMA smoothing alpha 0.05..1 (default 0.30).")},
             {"dry_run", bool_prop("Compute Auto-Reframe keyframes without modifying the project (default false).")}
@@ -967,7 +982,7 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("track_and_safe_zones", "18x32 face-avoiding safe zones & two-level pyramid NCC tracking",
         "Computes Top-3 largest empty safe zones on an 18x32 face+saliency occupancy grid, automatically repositions captions or titles to avoid faces, or runs two-level pyramid NCC object tracking (stride=4 coarse + stride=1 fine + parabolic sub-pixel fit) and binds keyframes.",
         {
-            {"action", {{"type", "string"}, {"enum", {"analyze_safe_zones", "apply_caption_avoidance", "place_in_safe_zone", "track_object"}}}},
+            {"action", enum_prop({"analyze_safe_zones", "apply_caption_avoidance", "place_in_safe_zone", "track_object"})},
             {"time", num_prop("Timeline seconds (default playhead).")},
             {"clip_id", str_prop("Target clip id (for place_in_safe_zone or track_object).")},
             {"zone_index", int_prop("Safe zone rank 0..2 for place_in_safe_zone (default 0).")},
@@ -982,7 +997,7 @@ nlohmann::json McpEngine::tool_definitions() {
             {"duration", num_prop("Max tracking duration in seconds.")},
             {"apply_to_clip_id", str_prop("Optional overlay clip id to bind follow x/y keyframes onto.")},
             {"apply_keyframes", bool_prop("Write tracked x/y keyframes onto apply_to_clip_id or source clip (default true).")},
-            {"mode", {{"type", "string"}, {"enum", {"follow", "center"}}}},
+            {"mode", enum_prop({"follow", "center"})},
             {"dry_run", bool_prop("Preview safe-zone plan or tracking points without mutating the project (default false).")}
         },
         {"action"}));
@@ -990,11 +1005,11 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("multicam_edit", "Multicam group, 3-tier sync & reversible live camera switching",
         "Lists, creates, synchronizes (Timecode -> creation_time -> 4kHz/200Hz audio waveform NCC), atomically switches camera angles (preserving master audio by default and fully reversible with zero drift), or dissolves multicam groups.",
         {
-            {"action", {{"type", "string"}, {"enum", {"list_groups", "create_group", "sync_audio", "switch_cam", "dissolve_group"}}}},
+            {"action", enum_prop({"list_groups", "create_group", "sync_audio", "switch_cam", "dissolve_group"})},
             {"group_id", str_prop("Multicam group id or name (for sync_audio, switch_cam or dissolve_group).")},
             {"name", str_prop("Group display name (for create_group).")},
-            {"asset_ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "2+ library asset ids or names (for create_group)."}}},
-            {"sync_method", {{"type", "string"}, {"enum", {"auto", "timecode", "creation_time", "audio", "manual"}}}},
+            {"asset_ids", str_arr_prop("2+ library asset ids or names (for create_group).")},
+            {"sync_method", enum_prop({"auto", "timecode", "creation_time", "audio", "manual"})},
             {"auto_sync", bool_prop("Run 3-tier sync automatically on create_group (default true).")},
             {"place_on_timeline", bool_prop("Place Angle 0 clip onto timeline on create_group (default true).")},
             {"track", str_prop("Target video track for placement (default V1).")},
@@ -1010,21 +1025,21 @@ nlohmann::json McpEngine::tool_definitions() {
     arr.push_back(make_tool("ffmpeg_filter", "Native FFmpeg libavfilter, libass & controlled CLI graphs",
         "Inspects linked FFmpeg 9.1 libavfilter/libass/CLI capabilities, lists built-in broadcast/cinema filter presets, binds per-clip or project-master FFmpeg video/audio filtergraphs, selects the subtitle burn-in engine (native vs ffmpeg_ass), or executes controlled local FFmpeg filter_complex graphs.",
         {
-            {"action", {{"type", "string"}, {"enum", {"inspect_capabilities", "list_presets", "set_clip_filter", "set_master_filter", "set_subtitle_engine", "run_graph"}}}},
+            {"action", enum_prop({"inspect_capabilities", "list_presets", "set_clip_filter", "set_master_filter", "set_subtitle_engine", "run_graph"})},
             {"clip_id", str_prop("Target clip id (for set_clip_filter).")},
             {"vf", str_prop("FFmpeg video filter description or preset id (pass \"none\" or \"\" with clear to remove).")},
             {"af", str_prop("FFmpeg audio filter description or preset id (pass \"none\" or \"\" with clear to remove).")},
             {"clear", bool_prop("Clear existing FFmpeg filter(s) on the target clip or project master.")},
-            {"engine", {{"type", "string"}, {"enum", {"native", "ffmpeg_ass"}}, {"description", "Subtitle rendering engine for set_subtitle_engine."}}},
-            {"inputs", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Ordered local media input file paths for run_graph."}}},
+            {"engine", enum_prop({"native", "ffmpeg_ass"}, "Subtitle rendering engine for set_subtitle_engine.")},
+            {"inputs", str_arr_prop("Ordered local media input file paths for run_graph.")},
             {"filter_complex", str_prop("Validated FFmpeg filter_complex string for run_graph.")},
-            {"maps", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Stream mapping labels for run_graph (e.g. [vout], 0:a?)."}}},
+            {"maps", str_arr_prop("Stream mapping labels for run_graph (e.g. [vout], 0:a?).")},
             {"output_path", str_prop("Local output file path for run_graph (optional; auto-generated in Exports if omitted).")},
             {"video_codec", str_prop("Video encoder for run_graph (e.g. h264_nvenc, prores, copy).")},
             {"audio_codec", str_prop("Audio encoder for run_graph (e.g. aac, pcm_s24le, copy).")},
             {"fps", num_prop("Output frame rate override for run_graph.")},
             {"bitrate_kbps", int_prop("Video bitrate in kbps for run_graph.")},
-            {"extra_output_args", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Safe allowlisted output flags for run_graph (e.g. -pix_fmt yuv420p -shortest)."}}},
+            {"extra_output_args", str_arr_prop("Safe allowlisted output flags for run_graph (e.g. -pix_fmt yuv420p -shortest).")},
             {"timeout_sec", int_prop("Timeout in seconds for run_graph (1..600, default 180).")}
         },
         {"action"}));

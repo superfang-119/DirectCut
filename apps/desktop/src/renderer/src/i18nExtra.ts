@@ -1,333 +1,6 @@
 import type { AppLanguage } from './i18n'
 
-export interface ExtraTranslationDict {
-  // Preview Canvas Overlay & Media Context
-  guidesBtn: string
-  overlayBtn: string
-  overlayTransform: string
-  overlayMask: string
-  overlayTitle: string
-  relinkFile: string
-  relinkFolder: string
-  ctxAddToTimeline: string
-  ctxMoveToRoot: string
-  ctxMoveToFolder: string
-  ctxNewFolderWithMedia: string
-  ctxHideMedia: string
-  ctxUnhideMedia: string
-  ctxRelinkMedia: string
-  ctxRenameFolder: string
-  ctxDeleteFolder: string
-
-  // Settings Modal ASR Section
-  settingsAsrSection: string
-  settingsAsrHint: string
-  settingsWhisperBin: string
-  settingsWhisperModel: string
-  browse: string
-  autoDetectPlaceholder: string
-
-  // Export Modal
-  exportTitle: string
-  exportFormat: string
-  exportFmtMp4: string
-  exportFmtMov: string
-  exportFmtWav: string
-  exportFmtFcpxml: string
-  exportFmtSrt: string
-  exportFmtVtt: string
-  exportShape: string
-  exportShapeOriginal: string
-  exportShapeVertical: string
-  exportShapeSquare: string
-  exportShapePortrait: string
-  exportResolution: string
-  exportSource: string
-  exportCodec: string
-  exportCodecH264: string
-  exportCodecHevc: string
-  exportCodecHevc10: string
-  exportCodecProRes422HQ: string
-  exportCodecProRes4444: string
-  exportColorSpace: string
-  exportCsSdr: string
-  exportCsHlg: string
-  exportCsPq: string
-  exportReframeX: string
-  exportReframeY: string
-  exportFsr1: string
-  exportLoudness: string
-  exportLoudOff: string
-  exportLoudYt: string
-  exportLoudPodcast: string
-  exportLoudBroadcast: string
-  exportRangeOnly: string
-  exporting: string
-  exportAction: string
-
-  // Health Check Modal
-  healthTitle: string
-  healthSubtitle: string
-  healthScanning: string
-  healthAllClear: string
-  healthItemsFound: string
-  healthErrors: string
-  healthWarnings: string
-  healthInfo: string
-  healthAutoFixable: string
-  healthRescan: string
-  healthIncludeLoudness: string
-  healthAllowPrune: string
-  healthEmptyOk: string
-  healthFix: string
-  healthFixAll: string
-  healthFixing: string
-
-  // Inspector Effects
-  secLookLut: string
-  lblLook: string
-  lblNoneRec709: string
-  lblIntensity: string
-  secScopesLevels: string
-  tabHist: string
-  tabWave: string
-  tabParade: string
-  lblBlack: string
-  lblWhite: string
-  secHueSat: string
-  lblOn: string
-  lblHue: string
-  lblSat: string
-  lblLight: string
-  secChromaKey: string
-  lblGreenScreen: string
-  lblBlueScreen: string
-  lblThreshold: string
-  lblFeather: string
-  secMask: string
-  lblWidth: string
-  lblHeight: string
-  lblCorners: string
-  lblShadow: string
-  secTransformZoom: string
-  lblScale: string
-  lblPosX: string
-  lblPosY: string
-  lblFrom: string
-  lblSmoothEase: string
-  secSpeedRamp: string
-  lblRamp: string
-  lblSpeed: string
-  lblPreservePitch: string
-  secVoiceIso: string
-  lblAmount: string
-
-  // Inspector Captions & ASR
-  capImport: string
-  capExport: string
-  capClear: string
-  capAutoTranscribe: string
-  capTranscribing: string
-  capLangAuto: string
-  capSize: string
-  capWordHighlight: string
-  capHide: string
-  capTimedOverrides: string
-  capAtPlayhead: string
-  capOverridePlaceholder: string
-  capWordFixes: string
-  capWrongPlaceholder: string
-  capRightPlaceholder: string
-
-  // Inspector Text & Solid
-  secTitleText: string
-  txtPlaceholder: string
-  lblFont: string
-  lblColor: string
-  lblCenter: string
-  lblLower3rd: string
-  lblTop: string
-  lblOutline: string
-  lblDropShadow: string
-  lblOpacity: string
-  lblBlur: string
-  lblDistance: string
-  secSolidColor: string
-  lblFill: string
-
-  // Shortcuts Modal
-  shortcutsTitle: string
-  shortcutsSubtitle: string
-  shortcutsDone: string
-  scGroupPlayback: string
-  scGroupTimeline: string
-  scGroupWorkspace: string
-  scPlayPause: string
-  scShuttleRev: string
-  scShuttleStop: string
-  scShuttleFwd: string
-  scStepFrame: string
-  scJumpSec: string
-  scHomeEnd: string
-  scSelectBlade: string
-  scSplit: string
-  scRippleTrim: string
-  scDuplicate: string
-  scCopyPasteAttr: string
-  scMute: string
-  scDeleteRipple: string
-  scZoomFit: string
-  scMultiSelect: string
-  scFadeHandles: string
-  scSnapSticky: string
-  scInOutClear: string
-  scAddMarker: string
-  scNewTab: string
-  scOpenProj: string
-  scSaveProj: string
-  scImportMedia: string
-  scUndoRedo: string
-  scMagicBar: string
-  scSettings: string
-  scToggleShortcuts: string
-
-  // MCP Agents Modal
-  mcpTitle: string
-  mcpSubtitle: string
-  mcpCopyUrl: string
-  mcpEnabled: string
-  mcpDisabled: string
-  mcpOneClickSetup: string
-  mcpConnected: string
-  mcpReady: string
-  mcpNotDetected: string
-  mcpConnect: string
-  mcpDisconnect: string
-  mcpStdioTitle: string
-  mcpCopyJson: string
-  mcpRecentActivity: string
-  mcpStopped: string
-
-  // Magic Bar
-  magicTitle: string
-  magicDraftReview: string
-  magicModelSettings: string
-  magicPlaceholder: string
-  magicRun: string
-  magicRunning: string
-  magicProvider: string
-  magicModelName: string
-  magicBaseUrl: string
-  magicApiKey: string
-  magicDetectBtn: string
-  magicDetecting: string
-  magicApplyDraft: string
-  magicDiscardDraft: string
-  magicRecent: string
-  magicEscCancel: string
-  magicStop: string
-  magicStatusLooking: string
-  magicStatusAnalyzing: string
-  magicStatusThinking: string
-  magicStatusEditing: string
-  magicNoteDone: string
-  magicNoteUndo: string
-  magicNoteSpaceHint: string
-  magicShowToggle: string
-  magicQuickPrompts: Array<{ label: string; prompt: string }>
-
-  // Case Library Modal
-  casesModalTitle: string
-  casesModalSubtitle: string
-  casesAllFilter: string
-  casesCategoryShorts: string
-  casesCategoryCinema: string
-  casesCategoryMontage: string
-  casesCategoryPodcast: string
-  casesCategoryHdr: string
-  casesOpenDirect: string
-  casesPlayMagicShow: string
-  casesLoading: string
-  casesEmpty: string
-  casesClipsLabel: string
-  casesAssetsLabel: string
-  casesExportHint: string
-  casesImportBasicDemo: string
-  casesFooterHint: string
-  casesLoadedToast: string
-  casesLoadFailed: string
-
-  // Inspector metadata & App toasts (6-language complete)
-  inspFrame: string
-  inspRate: string
-  inspClips: string
-  inspRange: string
-  inspTitle: string
-  inspSolid: string
-  inspClip: string
-  inspClipsSelected: string
-  inspTitleOverlay: string
-  inspSolidColor: string
-  inspStateOn: string
-  inspStateOff: string
-  inspStateHidden: string
-  toastNoDemoMedia: string
-  toastTrackLocked: string
-  toastAddedVideoTrack: string
-  toastAddedAudioTrack: string
-  toastOpened: string
-  toastSaved: string
-  toastAutoEditDone: string
-  toastAutoEditEmpty: string
-  toastCopiedAttrs: string
-  toastCopyAttrsFirst: string
-  toastNoCompatibleClips: string
-  toastPastedAttrs: string
-  toastNoSilences: string
-  toastCutSilencesDone: string
-  toastNoGaps: string
-  toastClosedGaps: string
-  toastImportedCount: string
-  toastLoadingEngine: string
-  toastUnsaved: string
-  toastNewFolderPlaceholder: string
-  toastRenameFolderPlaceholder: string
-
-  // Background Export Queue & Progress Pill (P0-7)
-  exportQueued: string
-  exportRunning: string
-  exportDone: string
-  exportFailed: string
-  exportCancelled: string
-  exportWaitingCount: string
-  exportShowInFolder: string
-  exportClearFinished: string
-  exportCancelJob: string
-  exportEnqueuedToast: string
-  exportQueueTitle: string
-
-  // Unsaved Close Confirm & Crash Recovery (P0-8)
-  unsavedCloseTitle: string
-  unsavedCloseBody: string
-  unsavedSaveAndClose: string
-  unsavedDiscardClose: string
-  unsavedCancel: string
-  toastRecoveredTabs: string
-
-  // Magic CLI & Localized Mentions (P0-6 / P0-9)
-  magicCliClaude: string
-  magicCliCodex: string
-  magicDraftAppliedToast: string
-  magicDraftDiscardedToast: string
-  magicDraftCommitFailed: string
-  magicMentionPlayhead: string
-  magicMentionSelected: string
-  magicMentionVideoTrack: string
-  magicMentionAudioTrack: string
-  magicMentionMarker: string
-}
-
-const EN_EXTRA: ExtraTranslationDict = {
+const EN_EXTRA = {
   guidesBtn: 'Guides',
   overlayBtn: 'Overlay',
   overlayTransform: 'Transform',
@@ -645,7 +318,11 @@ const EN_EXTRA: ExtraTranslationDict = {
   magicMentionMarker: 'Marker'
 }
 
-const ZH_CN_EXTRA: ExtraTranslationDict = {
+export type ExtraTranslationDict = typeof EN_EXTRA
+
+const mergeExtra = (ov: Partial<ExtraTranslationDict>): ExtraTranslationDict => ({ ...EN_EXTRA, ...ov })
+
+const ZH_CN_EXTRA: ExtraTranslationDict = mergeExtra({
   guidesBtn: '参考线',
   overlayBtn: '画布操控',
   overlayTransform: '变换',
@@ -692,9 +369,6 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
   exportCodecProRes422HQ: 'Apple ProRes 422 HQ（10-bit 4:2:2 广播母带）',
   exportCodecProRes4444: 'Apple ProRes 4444（10-bit 4:4:4 含透明通道）',
   exportColorSpace: '色彩空间',
-  exportCsSdr: 'SDR Rec.709',
-  exportCsHlg: 'HDR10 / HLG (BT.2020 · ARIB STD-B67)',
-  exportCsPq: 'HDR10 / PQ (BT.2020 · SMPTE ST 2084)',
   exportReframeX: '构图裁切 X',
   exportReframeY: '构图裁切 Y',
   exportFsr1: '放大画面时启用 AMD FidelityFX FSR 1.0 GPU 超分 (EASU + RCAS)',
@@ -868,7 +542,6 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
   magicNoteDone: '完成',
   magicNoteUndo: '撤销',
   magicNoteSpaceHint: '按空格预览',
-  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: '加载示例素材', prompt: '加载示例素材' },
     { label: '一键混剪', prompt: '一键混剪' },
@@ -961,9 +634,9 @@ const ZH_CN_EXTRA: ExtraTranslationDict = {
   magicMentionVideoTrack: '视频轨',
   magicMentionAudioTrack: '音频轨',
   magicMentionMarker: '标记'
-}
+})
 
-const JA_EXTRA: ExtraTranslationDict = {
+const JA_EXTRA: ExtraTranslationDict = mergeExtra({
   guidesBtn: 'ガイド',
   overlayBtn: 'オーバーレイ',
   overlayTransform: '変形',
@@ -993,7 +666,6 @@ const JA_EXTRA: ExtraTranslationDict = {
   exportFmtMp4: 'MP4 動画 (H.264 / HEVC / 10-bit HDR + AAC)',
   exportFmtMov: 'MOV マスター (Apple ProRes 422 HQ / 4444 + 24-bit PCM)',
   exportFmtWav: 'WAV 音声 (48kHz 24-bit ステレオ PCM)',
-  exportFmtFcpxml: 'FCPXML 1.10 (Final Cut Pro / DaVinci Resolve)',
   exportFmtSrt: 'SRT 字幕 (.srt)',
   exportFmtVtt: 'WebVTT 字幕 (.vtt)',
   exportShape: '画面比率',
@@ -1010,16 +682,11 @@ const JA_EXTRA: ExtraTranslationDict = {
   exportCodecProRes422HQ: 'Apple ProRes 422 HQ（10-bit 4:2:2 マスター）',
   exportCodecProRes4444: 'Apple ProRes 4444（10-bit 4:4:4 + アルファ）',
   exportColorSpace: '色空間',
-  exportCsSdr: 'SDR Rec.709',
-  exportCsHlg: 'HDR10 / HLG (BT.2020 · ARIB STD-B67)',
-  exportCsPq: 'HDR10 / PQ (BT.2020 · SMPTE ST 2084)',
   exportReframeX: 'リフレーム X',
   exportReframeY: 'リフレーム Y',
   exportFsr1: '拡大時に AMD FidelityFX FSR 1.0 GPU 超解像 (EASU + RCAS) を使用',
   exportLoudness: 'ラウドネス',
   exportLoudOff: 'オフ（オリジナル）',
-  exportLoudYt: 'YouTube / Bilibili (-14 LUFS · -1 dBTP)',
-  exportLoudPodcast: 'Apple Podcasts (-16 LUFS · -1 dBTP)',
   exportLoudBroadcast: '放送基準 EBU R128 (-23 LUFS · -1 dBTP)',
   exportRangeOnly: 'イン / アウト範囲のみ書き出し',
   exporting: '書き出し中…',
@@ -1186,7 +853,6 @@ const JA_EXTRA: ExtraTranslationDict = {
   magicNoteDone: '完了',
   magicNoteUndo: '元に戻す',
   magicNoteSpaceHint: 'Space でプレビュー',
-  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: 'デモ素材読込', prompt: 'Load demo media' },
     { label: '自動編集', prompt: 'Auto edit' },
@@ -1205,7 +871,6 @@ const JA_EXTRA: ExtraTranslationDict = {
   casesCategoryCinema: 'シネマ',
   casesCategoryMontage: 'モンタージュ',
   casesCategoryPodcast: 'ポッドキャスト',
-  casesCategoryHdr: 'HDR / Pro',
   casesOpenDirect: 'プロジェクトを開く',
   casesPlayMagicShow: 'AI 演出で再現',
   casesLoading: '事例ライブラリを読み込み中...',
@@ -1279,9 +944,9 @@ const JA_EXTRA: ExtraTranslationDict = {
   magicMentionVideoTrack: 'ビデオトラック',
   magicMentionAudioTrack: 'オーディオトラック',
   magicMentionMarker: 'マーカー'
-}
+})
 
-const FR_EXTRA: ExtraTranslationDict = {
+const FR_EXTRA: ExtraTranslationDict = mergeExtra({
   guidesBtn: 'Repères',
   overlayBtn: 'Contrôles',
   overlayTransform: 'Transfo',
@@ -1307,37 +972,25 @@ const FR_EXTRA: ExtraTranslationDict = {
   autoDetectPlaceholder: 'Détection auto (PATH / DIRECTCUT_WHISPER_BIN)',
 
   exportTitle: 'Exportation & Mastering',
-  exportFormat: 'Format',
   exportFmtMp4: 'Vidéo MP4 (H.264 / HEVC / 10-bit HDR + AAC)',
   exportFmtMov: 'Master MOV (Apple ProRes 422 HQ / 4444 + PCM 24-bit)',
   exportFmtWav: 'Audio WAV (48kHz 24-bit Stéréo PCM)',
-  exportFmtFcpxml: 'FCPXML 1.10 (Final Cut Pro / DaVinci Resolve)',
   exportFmtSrt: 'Sous-titres SRT (.srt)',
   exportFmtVtt: 'Sous-titres WebVTT (.vtt)',
   exportShape: 'Ratio',
-  exportShapeOriginal: 'Original',
   exportShapeVertical: 'Vertical 9:16 (Shorts / Reels)',
   exportShapeSquare: 'Carré 1:1',
-  exportShapePortrait: 'Portrait 4:5 (X / Instagram)',
   exportResolution: 'Résolution',
-  exportSource: 'Source',
-  exportCodec: 'Codec',
   exportCodecH264: 'H.264 8-bit (Compatibilité maximale)',
   exportCodecHevc: 'HEVC / H.265 8-bit (Fichier plus léger)',
   exportCodecHevc10: 'HEVC 10-bit Main10 (HDR / Haute profondeur)',
   exportCodecProRes422HQ: 'Apple ProRes 422 HQ (Master 10-bit 4:2:2)',
-  exportCodecProRes4444: 'Apple ProRes 4444 (10-bit 4:4:4 + Alpha)',
   exportColorSpace: 'Espace couleur',
-  exportCsSdr: 'SDR Rec.709',
-  exportCsHlg: 'HDR10 / HLG (BT.2020 · ARIB STD-B67)',
-  exportCsPq: 'HDR10 / PQ (BT.2020 · SMPTE ST 2084)',
   exportReframeX: 'Recadrage X',
   exportReframeY: 'Recadrage Y',
   exportFsr1: 'Mise à l’échelle GPU AMD FidelityFX FSR 1.0 (EASU + RCAS)',
   exportLoudness: 'Volume (LUFS)',
   exportLoudOff: 'Désactivé (Mixage original)',
-  exportLoudYt: 'YouTube / Bilibili (-14 LUFS · -1 dBTP)',
-  exportLoudPodcast: 'Apple Podcasts (-16 LUFS · -1 dBTP)',
   exportLoudBroadcast: 'Diffusion EBU R128 (-23 LUFS · -1 dBTP)',
   exportRangeOnly: 'Exporter uniquement la plage In / Out',
   exporting: 'Exportation…',
@@ -1360,20 +1013,16 @@ const FR_EXTRA: ExtraTranslationDict = {
   healthFixAll: 'Tout corriger',
   healthFixing: 'Correction…',
 
-  secLookLut: 'LOOK & 3D LUT',
-  lblLook: 'Look',
   lblNoneRec709: 'Aucun (Rec.709)',
   lblIntensity: 'Intensité',
   secScopesLevels: 'SCOPES & NIVEAUX',
   tabHist: 'Histo',
   tabWave: 'Onde',
-  tabParade: 'Parade',
   lblBlack: 'Noirs',
   lblWhite: 'Blancs',
   secHueSat: 'TEINTE / SATURATION',
   lblOn: 'Actif',
   lblHue: 'Teinte',
-  lblSat: 'Sat',
   lblLight: 'Lum',
   secChromaKey: 'INCRUSTATION CHROMA',
   lblGreenScreen: 'Fond vert',
@@ -1387,8 +1036,6 @@ const FR_EXTRA: ExtraTranslationDict = {
   lblShadow: 'Ombre',
   secTransformZoom: 'TRANSFO & COURBE ZOOM',
   lblScale: 'Échelle',
-  lblPosX: 'Pos X',
-  lblPosY: 'Pos Y',
   lblFrom: 'Départ',
   lblSmoothEase: 'Lissage',
   secSpeedRamp: 'VITESSE & RAMPE',
@@ -1403,7 +1050,6 @@ const FR_EXTRA: ExtraTranslationDict = {
   capClear: 'Effacer',
   capAutoTranscribe: 'Transcrire',
   capTranscribing: 'En cours…',
-  capLangAuto: 'Auto',
   capSize: 'Taille',
   capWordHighlight: 'Surligner les mots',
   capHide: 'Masquer',
@@ -1425,7 +1071,6 @@ const FR_EXTRA: ExtraTranslationDict = {
   lblDropShadow: 'Ombre portée',
   lblOpacity: 'Opacité',
   lblBlur: 'Flou',
-  lblDistance: 'Distance',
   secSolidColor: 'COULEUR UNIE',
   lblFill: 'Fond',
 
@@ -1504,7 +1149,6 @@ const FR_EXTRA: ExtraTranslationDict = {
   magicNoteDone: 'Terminé',
   magicNoteUndo: 'Annuler',
   magicNoteSpaceHint: 'Espace pour lire',
-  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: 'Médias démo', prompt: 'Load demo media' },
     { label: 'Montage auto', prompt: 'Auto edit' },
@@ -1519,18 +1163,13 @@ const FR_EXTRA: ExtraTranslationDict = {
   casesModalTitle: 'Bibliothèque de Cas Communautaires',
   casesModalSubtitle: '5 montages Editroom réels — ouverture instantanée ou rejeu en direct via Magic Show',
   casesAllFilter: 'Tous',
-  casesCategoryShorts: '9:16 Shorts',
   casesCategoryCinema: 'Cinéma',
-  casesCategoryMontage: 'Montage',
-  casesCategoryPodcast: 'Podcast',
-  casesCategoryHdr: 'HDR / Pro',
   casesOpenDirect: 'Ouvrir le projet',
   casesPlayMagicShow: 'Rejeu Magic AI',
   casesLoading: 'Chargement des cas...',
   casesEmpty: 'Aucun cas trouvé dans samples/cases',
   casesClipsLabel: 'plans',
   casesAssetsLabel: 'médias',
-  casesExportHint: 'Export',
   casesImportBasicDemo: 'Importer le pack Démo de base (7 fichiers)',
   casesFooterHint: '100 % local et pilotable via MCP case_library (#65) · Ctrl+Z annule le chargement',
   casesLoadedToast: 'Modèle de cas chargé',
@@ -1597,9 +1236,9 @@ const FR_EXTRA: ExtraTranslationDict = {
   magicMentionVideoTrack: 'Piste vidéo',
   magicMentionAudioTrack: 'Piste audio',
   magicMentionMarker: 'Marqueur'
-}
+})
 
-const DE_EXTRA: ExtraTranslationDict = {
+const DE_EXTRA: ExtraTranslationDict = mergeExtra({
   guidesBtn: 'Hilfslinien',
   overlayBtn: 'Steuerung',
   overlayTransform: 'Transf.',
@@ -1624,38 +1263,26 @@ const DE_EXTRA: ExtraTranslationDict = {
   browse: 'Durchsuchen...',
   autoDetectPlaceholder: 'Automatisch (PATH / DIRECTCUT_WHISPER_BIN)',
 
-  exportTitle: 'Export & Mastering',
-  exportFormat: 'Format',
   exportFmtMp4: 'MP4 Video (H.264 / HEVC / 10-Bit HDR + AAC)',
   exportFmtMov: 'MOV Master (Apple ProRes 422 HQ / 4444 + 24-Bit PCM)',
   exportFmtWav: 'WAV Audio (48kHz 24-Bit Stereo PCM)',
-  exportFmtFcpxml: 'FCPXML 1.10 (Final Cut Pro / DaVinci Resolve)',
   exportFmtSrt: 'SRT Untertitel (.srt)',
   exportFmtVtt: 'WebVTT Untertitel (.vtt)',
   exportShape: 'Seitenverhältnis',
-  exportShapeOriginal: 'Original',
   exportShapeVertical: 'Hochformat 9:16 (Shorts / Reels)',
   exportShapeSquare: 'Quadrat 1:1',
   exportShapePortrait: 'Porträt 4:5 (X / Instagram)',
   exportResolution: 'Auflösung',
   exportSource: 'Quelle',
-  exportCodec: 'Codec',
   exportCodecH264: 'H.264 8-Bit (Maximale Kompatibilität)',
   exportCodecHevc: 'HEVC / H.265 8-Bit (Kleinere Datei)',
   exportCodecHevc10: 'HEVC 10-Bit Main10 (HDR / Hohe Farbtiefe)',
   exportCodecProRes422HQ: 'Apple ProRes 422 HQ (10-Bit 4:2:2 Master)',
   exportCodecProRes4444: 'Apple ProRes 4444 (10-Bit 4:4:4 + Alpha)',
   exportColorSpace: 'Farbraum',
-  exportCsSdr: 'SDR Rec.709',
-  exportCsHlg: 'HDR10 / HLG (BT.2020 · ARIB STD-B67)',
-  exportCsPq: 'HDR10 / PQ (BT.2020 · SMPTE ST 2084)',
-  exportReframeX: 'Reframe X',
-  exportReframeY: 'Reframe Y',
   exportFsr1: 'AMD FidelityFX FSR 1.0 GPU-Upscaling (EASU + RCAS) bei Vergrößerung',
   exportLoudness: 'Lautheit',
   exportLoudOff: 'Aus (Originalmix)',
-  exportLoudYt: 'YouTube / Bilibili (-14 LUFS · -1 dBTP)',
-  exportLoudPodcast: 'Apple Podcasts (-16 LUFS · -1 dBTP)',
   exportLoudBroadcast: 'Rundfunk EBU R128 (-23 LUFS · -1 dBTP)',
   exportRangeOnly: 'Nur In / Out-Bereich exportieren',
   exporting: 'Exportiere…',
@@ -1668,7 +1295,6 @@ const DE_EXTRA: ExtraTranslationDict = {
   healthItemsFound: 'Hinweise gefunden',
   healthErrors: 'Fehler',
   healthWarnings: 'Warnungen',
-  healthInfo: 'Info',
   healthAutoFixable: 'Auto-korrigierbar',
   healthRescan: 'Neu prüfen',
   healthIncludeLoudness: 'Lautheits-Risiko prüfen (ITU-R BS.1770)',
@@ -1678,14 +1304,11 @@ const DE_EXTRA: ExtraTranslationDict = {
   healthFixAll: 'Alle beheben',
   healthFixing: 'Behebe…',
 
-  secLookLut: 'LOOK & 3D LUT',
-  lblLook: 'Look',
   lblNoneRec709: 'Keiner (Rec.709)',
   lblIntensity: 'Stärke',
   secScopesLevels: 'SCOPES & TONWERTE',
   tabHist: 'Histo',
   tabWave: 'Welle',
-  tabParade: 'Parade',
   lblBlack: 'Schwarz',
   lblWhite: 'Weiß',
   secHueSat: 'FARBTON / SÄTTIGUNG',
@@ -1693,7 +1316,6 @@ const DE_EXTRA: ExtraTranslationDict = {
   lblHue: 'Farbton',
   lblSat: 'Sätt.',
   lblLight: 'Hellig.',
-  secChromaKey: 'CHROMA KEY',
   lblGreenScreen: 'Greenscreen',
   lblBlueScreen: 'Bluescreen',
   lblThreshold: 'Schwelle',
@@ -1705,8 +1327,6 @@ const DE_EXTRA: ExtraTranslationDict = {
   lblShadow: 'Schatten',
   secTransformZoom: 'TRANSFORMATION & ZOOM',
   lblScale: 'Skalierung',
-  lblPosX: 'Pos X',
-  lblPosY: 'Pos Y',
   lblFrom: 'Start',
   lblSmoothEase: 'Weicher Verlauf',
   secSpeedRamp: 'GESCHWINDIGKEIT & RAMPE',
@@ -1716,12 +1336,9 @@ const DE_EXTRA: ExtraTranslationDict = {
   secVoiceIso: 'STIMM-ISOLATION (MMSE-LSA)',
   lblAmount: 'Stärke',
 
-  capImport: 'Import',
-  capExport: 'Export',
   capClear: 'Leeren',
   capAutoTranscribe: 'Auto-Untertitel',
   capTranscribing: 'Erkenne…',
-  capLangAuto: 'Auto',
   capSize: 'Größe',
   capWordHighlight: 'Wort-Highlight',
   capHide: 'Ausblenden',
@@ -1822,7 +1439,6 @@ const DE_EXTRA: ExtraTranslationDict = {
   magicNoteDone: 'Fertig',
   magicNoteUndo: 'Rückgängig',
   magicNoteSpaceHint: 'Leertaste = Vorschau',
-  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: 'Demomedien', prompt: 'Load demo media' },
     { label: 'Auto-Schnitt', prompt: 'Auto edit' },
@@ -1837,18 +1453,13 @@ const DE_EXTRA: ExtraTranslationDict = {
   casesModalTitle: 'Community-Fallstudien',
   casesModalSubtitle: '5 echte Editroom-Produktionen — direkt öffnen oder per Magic Show Swarm live abspielen',
   casesAllFilter: 'Alle',
-  casesCategoryShorts: '9:16 Shorts',
   casesCategoryCinema: 'Kino',
-  casesCategoryMontage: 'Montage',
-  casesCategoryPodcast: 'Podcast',
-  casesCategoryHdr: 'HDR / Pro',
   casesOpenDirect: 'Projekt öffnen',
   casesPlayMagicShow: 'AI-Show abspielen',
   casesLoading: 'Fallstudien werden geladen...',
   casesEmpty: 'Keine integrierten Fälle in samples/cases gefunden',
   casesClipsLabel: 'Clips',
   casesAssetsLabel: 'Medien',
-  casesExportHint: 'Export',
   casesImportBasicDemo: 'Basis-Demopaket importieren (7 Dateien)',
   casesFooterHint: '100 % lokal & per MCP case_library (#65) steuerbar · Ctrl+Z macht das Laden rückgängig',
   casesLoadedToast: 'Fallstudie geladen',
@@ -1856,11 +1467,9 @@ const DE_EXTRA: ExtraTranslationDict = {
 
   inspFrame: 'Bildgröße',
   inspRate: 'Bildrate',
-  inspClips: 'Clips',
   inspRange: 'Bereich',
   inspTitle: 'Titel',
   inspSolid: 'Farbfläche',
-  inspClip: 'Clip',
   inspClipsSelected: 'Clips ausgewählt',
   inspTitleOverlay: 'Titel-Overlay',
   inspSolidColor: 'Volltonfarbe',
@@ -1913,11 +1522,10 @@ const DE_EXTRA: ExtraTranslationDict = {
   magicMentionPlayhead: 'Abspielkopf',
   magicMentionSelected: 'Ausgewählt',
   magicMentionVideoTrack: 'Videospur',
-  magicMentionAudioTrack: 'Audiospur',
-  magicMentionMarker: 'Marker'
-}
+  magicMentionAudioTrack: 'Audiospur'
+})
 
-const KO_EXTRA: ExtraTranslationDict = {
+const KO_EXTRA: ExtraTranslationDict = mergeExtra({
   guidesBtn: '가이드',
   overlayBtn: '캔버스 조작',
   overlayTransform: '변형',
@@ -1947,7 +1555,6 @@ const KO_EXTRA: ExtraTranslationDict = {
   exportFmtMp4: 'MP4 비디오 (H.264 / HEVC / 10-bit HDR + AAC)',
   exportFmtMov: 'MOV 마스터 (Apple ProRes 422 HQ / 4444 + 24-bit PCM)',
   exportFmtWav: 'WAV 오디오 (48kHz 24-bit 스테레오 PCM)',
-  exportFmtFcpxml: 'FCPXML 1.10 (Final Cut Pro / DaVinci Resolve)',
   exportFmtSrt: 'SRT 자막 (.srt)',
   exportFmtVtt: 'WebVTT 자막 (.vtt)',
   exportShape: '화면 비율',
@@ -1964,16 +1571,11 @@ const KO_EXTRA: ExtraTranslationDict = {
   exportCodecProRes422HQ: 'Apple ProRes 422 HQ (10-bit 4:2:2 마스터)',
   exportCodecProRes4444: 'Apple ProRes 4444 (10-bit 4:4:4 + 알파)',
   exportColorSpace: '색 공간',
-  exportCsSdr: 'SDR Rec.709',
-  exportCsHlg: 'HDR10 / HLG (BT.2020 · ARIB STD-B67)',
-  exportCsPq: 'HDR10 / PQ (BT.2020 · SMPTE ST 2084)',
   exportReframeX: '리프레임 X',
   exportReframeY: '리프레임 Y',
   exportFsr1: '확대 시 AMD FidelityFX FSR 1.0 GPU 업스케일 (EASU + RCAS)',
   exportLoudness: '라우드니스',
   exportLoudOff: '끄기 (원본 믹스)',
-  exportLoudYt: 'YouTube / Bilibili (-14 LUFS · -1 dBTP)',
-  exportLoudPodcast: 'Apple Podcasts (-16 LUFS · -1 dBTP)',
   exportLoudBroadcast: '방송 표준 EBU R128 (-23 LUFS · -1 dBTP)',
   exportRangeOnly: 'In / Out 구간만 내보내기',
   exporting: '내보내는 중…',
@@ -2140,7 +1742,6 @@ const KO_EXTRA: ExtraTranslationDict = {
   magicNoteDone: '완료',
   magicNoteUndo: '실행 취소',
   magicNoteSpaceHint: 'Space 미리보기',
-  magicShowToggle: 'Magic Show',
   magicQuickPrompts: [
     { label: '데모 미디어', prompt: 'Load demo media' },
     { label: '자동 편집', prompt: 'Auto edit' },
@@ -2159,7 +1760,6 @@ const KO_EXTRA: ExtraTranslationDict = {
   casesCategoryCinema: '시네마',
   casesCategoryMontage: '몽타주',
   casesCategoryPodcast: '팟캐스트',
-  casesCategoryHdr: 'HDR / Pro',
   casesOpenDirect: '프로젝트 열기',
   casesPlayMagicShow: 'AI 연출 재현',
   casesLoading: '사례 라이브러리 불러오는 중...',
@@ -2233,7 +1833,7 @@ const KO_EXTRA: ExtraTranslationDict = {
   magicMentionVideoTrack: '비디오 트랙',
   magicMentionAudioTrack: '오디오 트랙',
   magicMentionMarker: '마커'
-}
+})
 
 const EXTRA_DICT: Record<AppLanguage, ExtraTranslationDict> = {
   en: EN_EXTRA,

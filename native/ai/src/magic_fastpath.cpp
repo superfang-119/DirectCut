@@ -2,6 +2,7 @@
 #include "directcut/ai_engine.hpp"
 #include "directcut/media_engine.hpp"
 #include "directcut/room_io.hpp"
+#include "directcut/str_util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -20,32 +21,6 @@
 namespace directcut {
 
 namespace {
-
-std::string to_lower_ascii(std::string s) {
-    for (char& ch : s) {
-        if (static_cast<unsigned char>(ch) < 0x80) {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        }
-    }
-    return s;
-}
-
-std::string to_upper_ascii(std::string s) {
-    for (char& ch : s) {
-        if (static_cast<unsigned char>(ch) < 0x80) {
-            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        }
-    }
-    return s;
-}
-
-std::string trim_ascii(const std::string& s) {
-    size_t b = 0;
-    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-    size_t e = s.size();
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
-    return s.substr(b, e - b);
-}
 
 bool contains_any(const std::string& low, const std::vector<std::string>& needles) {
     for (const auto& n : needles) {

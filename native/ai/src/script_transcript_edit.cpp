@@ -1,4 +1,5 @@
 #include "directcut/script_edit.hpp"
+#include "directcut/str_util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,23 +18,6 @@ namespace {
 
 constexpr double kEditEps = 1e-4;
 
-std::string to_lower_ascii(std::string s) {
-    for (char& ch : s) {
-        if (static_cast<unsigned char>(ch) < 0x80) {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        }
-    }
-    return s;
-}
-
-std::string trim_ws(const std::string& s) {
-    size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    return s.substr(a, b - a);
-}
-
 uint32_t djb2_hash32(const std::string& s) {
     uint32_t h = 5381u;
     for (unsigned char c : s) {
@@ -50,7 +34,7 @@ std::string djb2_hex8(const std::string& s) {
 
 // Strips ASCII & common CJK punctuation from edges of a word token for tamper-checking and filler matching.
 std::string normalize_spoken_token(const std::string& raw) {
-    std::string s = trim_ws(raw);
+    std::string s = trim_ascii(raw);
     auto strip_utf8_punct = [&](std::string& v) {
         static const std::vector<std::string> kCjkPunct = {
             "\xEF\xBC\x8C", "\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F", "\xE3\x80\x81",
@@ -557,7 +541,7 @@ ScriptEditPlan plan_timeline_script_edit(
     plan.current_stamp = base.script_stamp;
 
     // Extract optional embedded script_stamp from markdown header comment if explicit stamp omitted.
-    std::string stamp_to_check = trim_ws(expected_stamp);
+    std::string stamp_to_check = trim_ascii(expected_stamp);
     if (stamp_to_check.empty()) {
         const auto pos = edited_markdown.find("script_stamp=");
         if (pos != std::string::npos) {
@@ -630,7 +614,7 @@ ScriptEditPlan plan_timeline_script_edit(
     std::istringstream iss(normalized_md);
     std::string line;
     while (std::getline(iss, line)) {
-        const std::string t = trim_ws(line);
+        const std::string t = trim_ascii(line);
         if (t.empty() || t.rfind("<!--", 0) == 0) continue;
 
         // Clip heading: "## [cN] ..."
@@ -677,13 +661,13 @@ ScriptEditPlan plan_timeline_script_edit(
                         plan.error = "Transcript tampering detected: unknown sentence tag [s" + std::to_string(sn) + "].";
                         return plan;
                     }
-                    std::string body = trim_ws(t.substr(rb + 1));
+                    std::string body = trim_ascii(t.substr(rb + 1));
                     // Strip optional markdown speaker prefix "**Speaker:** "
                     if (body.rfind("**", 0) == 0) {
                         const auto close_b = body.find("**", 2);
                         if (close_b != std::string::npos) {
-                            body = trim_ws(body.substr(close_b + 2));
-                            if (!body.empty() && body.front() == ':') body = trim_ws(body.substr(1));
+                            body = trim_ascii(body.substr(close_b + 2));
+                            if (!body.empty() && body.front() == ':') body = trim_ascii(body.substr(1));
                         }
                     }
                     kept_sentences[sn] = body;
@@ -741,7 +725,7 @@ ScriptEditPlan plan_timeline_script_edit(
         if (!kept_clips.count(sb.clip_num)) continue; // whole clip already deleted
 
         auto it = kept_sentences.find(sb.sentence_num);
-        if (it == kept_sentences.end() || trim_ws(it->second).empty()) {
+        if (it == kept_sentences.end() || trim_ascii(it->second).empty()) {
             const double dur = std::max(0.0, sb.timeline_end - sb.timeline_start);
             plan.cut_ranges.push_back({sb.clip_id, sb.timeline_start, sb.timeline_end, "delete_sentence [s" + std::to_string(sb.sentence_num) + "]"});
             plan.operations.push_back({"delete_sentence", "[s" + std::to_string(sb.sentence_num) + "]", sb.timeline_start, sb.timeline_end, dur, sb.text});
@@ -1032,7 +1016,7 @@ std::vector<std::string> detect_filler_word_ids(
     bool allow_en = languages.empty();
     bool allow_zh = languages.empty();
     for (const auto& l : languages) {
-        const std::string low = to_lower_ascii(trim_ws(l));
+        const std::string low = to_lower_ascii(trim_ascii(l));
         if (low == "all" || low == "auto") { allow_en = true; allow_zh = true; }
         else if (low.rfind("en", 0) == 0) allow_en = true;
         else if (low.rfind("zh", 0) == 0 || low == "cn" || low == "chinese") allow_zh = true;
@@ -1129,7 +1113,7 @@ TranscriptEditResult compress_timeline_silences(
     TranscriptEditResult res;
     res.action = "compress_silences";
     res.dry_run = dry_run;
-    const std::string m = to_lower_ascii(trim_ws(mode.empty() ? "natural" : mode));
+    const std::string m = to_lower_ascii(trim_ascii(mode.empty() ? "natural" : mode));
     res.mode = m;
 
     double min_p = 0.50;
