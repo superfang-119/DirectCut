@@ -382,14 +382,14 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     // 1. Handshake & Tool Surface Count (v2.0.0, exact 82 tools including #78..#82)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '2.0.0' }
+      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '1.0.0' }
     })
     const serverName = init.data?.result?.serverInfo?.name || ''
     const serverTitle = init.data?.result?.serverInfo?.title || ''
     const serverVer = init.data?.result?.serverInfo?.version || ''
     assertCheck(
       'MCP.initialize_v2_0_0',
-      init.status === 200 && Boolean(sessionId) && serverName === 'DirectCut' && serverTitle === 'DirectCut' && serverVer === '2.0.0',
+      init.status === 200 && Boolean(sessionId) && serverName === 'DirectCut' && serverTitle === 'DirectCut' && serverVer === '1.0.0',
       `name=${serverName} title=${serverTitle} version=${serverVer}`
     )
 
@@ -802,7 +802,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '2.0.0' &&
+        wsSys?.version === '1.0.0' &&
         wsSys?.tool_count === 83 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
@@ -1792,7 +1792,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '2.0.0',
+            ok: !r.isError && r.parsed?.version === '1.0.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -3412,7 +3412,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !upDl.isError &&
       !upInst.isError &&
       !upAbout.isError &&
-      (upSt.parsed?.current_version === '2.0.0' || upSt.parsed?.version === '2.0.0') &&
+      (upSt.parsed?.current_version === '1.0.0' || upSt.parsed?.version === '1.0.0') &&
       upAutoOff.parsed?.auto_check === false &&
       upAutoOn.parsed?.auto_check === true &&
       upInst.parsed?.installed === false &&

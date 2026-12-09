@@ -1187,12 +1187,12 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
     assert.equal(j1?.progress, 0.75)
     assert.equal(j1?.filename, 'cut.mp4')
 
-    const about = buildMcpAboutPayload('2.0.0', { addonLoaded: true, version: '2.0.0' })
+    const about = buildMcpAboutPayload('1.0.0', { addonLoaded: true, version: '1.0.0' })
     assert.equal(about.ok, true)
     assert.equal(about.app_name, 'DirectCut')
     assert.equal(about.name, 'DirectCut')
     assert.equal(about.repository, 'https://github.com/superfang-119/DirectCut')
-    assert.equal(about.version, '2.0.0')
+    assert.equal(about.version, '1.0.0')
     assert.equal(about.mcp_tools, 83)
     assert.equal(about.ffmpeg_lgpl_dynamic, true)
 

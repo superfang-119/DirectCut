@@ -399,7 +399,7 @@ function sendMenuAction(action: string, payload?: unknown): void {
 function showAboutDialog(): void {
   const prefs = loadAppPrefs()
   const isZh = (prefs.language || '').toLowerCase().startsWith('zh')
-  const ver = getEngineStatus().version || '2.0.0'
+  const ver = getEngineStatus().version || '1.0.0'
   const opts = {
     type: 'info' as const,
     title: isZh ? `关于 ${BRAND_NAME}` : `About ${BRAND_NAME}`,

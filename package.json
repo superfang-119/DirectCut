@@ -1,7 +1,7 @@
 {
   "name": "directcut",
   "private": true,
-  "version": "2.0.0",
+  "version": "1.0.0",
   "description": "Fast, open-source, AI-native cross-platform video editor (Windows-first)",
   "license": "MIT",
   "scripts": {

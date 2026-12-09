@@ -127,7 +127,7 @@ export class DesktopUpdater {
     } catch {
       // ignore
     }
-    return '2.0.0'
+    return '1.0.0'
   }
 
   private prefsPath(): string {

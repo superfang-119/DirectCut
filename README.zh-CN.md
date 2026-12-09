@@ -1,13 +1,13 @@
-# DirectCut `v2.0.0`（简体中文）
+# DirectCut `v1.0.0`（简体中文）
 
-[![三端 CI](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml)
-[![版本: v2.0.0](https://img.shields.io/badge/版本-v2.0.0-ff4a1c.svg)](docs/总结/18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md)
+[![三端 CI](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml)
+[![版本: v1.0.0](https://img.shields.io/badge/版本-v1.0.0-ff4a1c.svg)](docs/总结/18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md)
 [![MCP 工具: 82/82](https://img.shields.io/badge/MCP%20工具-82%2F82%20(100%25)-10b981.svg)](docs/模块设计/07-DirectCut-v2.0.0-Wave2原生引擎与82工具MCP架构设计.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > 极速、开源、AI 原生的跨平台视频剪辑软件 —— **Windows 优先落地**，基于 **Electron 35 + C++20 原生引擎 + `wgpu-native` (WGSL) + FFmpeg 9.1 LGPL + `miniaudio` + 动态 ONNX Runtime** 架构。
 >
-> **DirectCut `v2.0.0`**（原 OpenEditroom 无损品牌升级）：**100% 保持对 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）`.room` 工程格式的双向无损兼容，同时支持 `.dcut` 专属后缀**，提供 **82/82 真正 100% 全软件 MCP 可控**、**18 WGSL FX + 16 电影级转场 + 14 胶片 Look**、**18 套爆款字幕与双语指纹**、**9 属性贝塞尔 de Casteljau 关键帧**、**`18×32` 安全区避脸 / 动态 Auto-Reframe / 金字塔 NCC 目标追踪**、**多机位三级同步与可逆切机位**、**`timeline.md` 脚本与真音画文字剪辑**及 **4K 144+ fps 零拷贝 GPU 实时合成**。
+> **DirectCut `v1.0.0`**（原 OpenEditroom 无损品牌升级）：**100% 保持对 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）`.room` 工程格式的双向无损兼容，同时支持 `.dcut` 专属后缀**，提供 **83/83 真正 100% 全软件 MCP 可控**、**18 WGSL FX + 16 电影级转场 + 14 胶片 Look**、**18 套爆款字幕与双语指纹**、**9 属性贝塞尔 de Casteljau 关键帧**、**`18×32` 安全区避脸 / 动态 Auto-Reframe / 金字塔 NCC 目标追踪**、**多机位三级同步与可逆切机位**、**`timeline.md` 脚本与真音画文字剪辑**及 **4K 144+ fps 零拷贝 GPU 实时合成**。
 
 [English README](README.md) | [全项目文档总索引](docs/INDEX.md) | [v2.0.0 原生引擎与 82 工具架构](docs/模块设计/07-DirectCut-v2.0.0-Wave2原生引擎与82工具MCP架构设计.md) | [v2.0.0 Wave 2 升级总结](docs/总结/18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md)
 
@@ -76,4 +76,4 @@ pnpm dist:win
 ## 开源许可
 
 MIT License — 详见 [LICENSE](LICENSE)。
-FFmpeg 9.1 LGPL 动态库保持独立于 ASAR 之外并随发行包附带 `LGPL 2.1+` 许可文本，允许用户自由替换。远端仓库地址沿用 `https://github.com/superfang-119/OpenEditroom`。致敬 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）。
+FFmpeg 9.1 LGPL 动态库保持独立于 ASAR 之外并随发行包附带 `LGPL 2.1+` 许可文本，允许用户自由替换。远端仓库地址：`https://github.com/superfang-119/DirectCut`。致敬 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）。

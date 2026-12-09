@@ -1,19 +1,19 @@
-# DirectCut `v2.0.0`
+# DirectCut `v1.0.0`
 
 [![Cross-Platform CI](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml)
-[![Release: v2.0.0](https://img.shields.io/badge/Version-v2.0.0-ff4a1c.svg)](docs/总结/18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md)
+[![Release: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-ff4a1c.svg)](docs/总结/18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md)
 [![MCP Tools: 82/82](https://img.shields.io/badge/MCP%20Tools-82%2F82%20(100%25)-10b981.svg)](docs/模块设计/07-DirectCut-v2.0.0-Wave2原生引擎与82工具MCP架构设计.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > Fast, open-source, AI-native cross-platform video editor — **Windows-first**, built with **Electron 35 + C++20 Native Core + `wgpu-native` (WGSL) + FFmpeg 9.1 LGPL + `miniaudio` + Dynamic ONNX Runtime**.
 >
-> **DirectCut `v2.0.0`** *(rebranded from OpenEditroom)* preserves **100% lossless bidirectional `.room` project compatibility** with [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT) while also supporting the native **`.dcut`** extension, delivering **82/82 full-software MCP control**, **18 WGSL FX + 16 cinematic transitions + 14 film looks**, **18 caption templates & bilingual fingerprint**, **9-property Bezier de Casteljau keyframes**, **`18×32` safe zones / Auto-Reframe / NCC motion tracking**, **3-stage multicam sync & reversible angle switching**, **declarative `timeline.md` & linked A/V text editing**, and **4K 144+ fps GPU compositing**.
+> **DirectCut `v1.0.0`** *(rebranded from OpenEditroom)* preserves **100% lossless bidirectional `.room` project compatibility** with [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT) while also supporting the native **`.dcut`** extension, delivering **83/83 full-software MCP control**, **18 WGSL FX + 16 cinematic transitions + 14 film looks**, **18 caption templates & bilingual fingerprint**, **9-property Bezier de Casteljau keyframes**, **`18×32` safe zones / Auto-Reframe / NCC motion tracking**, **3-stage multicam sync & reversible angle switching**, **declarative `timeline.md` & linked A/V text editing**, and **4K 144+ fps GPU compositing**.
 
 [简体中文说明](README.zh-CN.md) | [Documentation Index](docs/INDEX.md) | [v2.0.0 Architecture](docs/模块设计/07-DirectCut-v2.0.0-Wave2原生引擎与82工具MCP架构设计.md) | [v2.0.0 Wave 2 Summary](docs/总结/18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md)
 
 ---
 
-## Key Capabilities (`v2.0.0`)
+## Key Capabilities (`v1.0.0`)
 
 - **100% Bidirectional `.room` & `.dcut` Interoperability**: Open, edit, and save standard `.room` projects losslessly alongside native `.dcut` files (all Wave 2 fields are sparse/optional), with corrupted project auto-save blocking, shared named & auto-milestone version snapshots (`#77 manage_versions`), backward-compatible `DIRECTCUT_*` / `OPENEDITROOM_*` env vars, `directcut.*` storage migration, and dual `X-DirectCut-From` / `X-Editroom-From` headers.
 - **True 100% Full-Software MCP Control Plane (`82 / 82 Tools`)**: Loopback Streamable HTTP (`http://127.0.0.1:47920/mcp`, DNS-rebinding guarded) + `directcut-cli --mcp` stdio bridge + 6-client atomic one-click connect (Claude Code / Codex / Claude Desktop / Cursor / Antigravity / Windsurf). Includes all 44 Editroom-compatible tools + 38 DirectCut exclusives — expanded in `v2.0.0` with **`#78 set_fx_stack` (18 WGSL FX)**, **`#79 manage_keyframes` (9-property cubic Bezier + de Casteljau split)**, **`#80 apply_layout_and_reframe` (FlexCrop / BackgroundFill / 8 layouts / dynamic Auto-Reframe)**, **`#81 track_and_safe_zones` (`18×32` monotone-stack safe zones + two-stage NCC tracking)**, and **`#82 multicam_edit` (3-stage sync + reversible switching)**, enforced by a mandatory **`82/82` coverage gate** in both `test:mcp` and `test:mcp:full`.

@@ -1,6 +1,6 @@
 # Contributing to DirectCut
 
-Thank you for your interest in contributing to **DirectCut** *(repository: `https://github.com/superfang-119/OpenEditroom`)*!
+Thank you for your interest in contributing to **DirectCut** *(repository: `https://github.com/superfang-119/DirectCut`)*!
 
 ## Core Engineering Principles
 
