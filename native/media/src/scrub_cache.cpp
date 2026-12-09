@@ -185,6 +185,7 @@ struct MjpegDecoderSession {
         uint8_t* dst[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
         int stride[4] = {frame->width * 4, 0, 0, 0};
         sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst, stride);
+        out.frame_uid = next_video_frame_uid();
         return true;
     }
 };
@@ -463,6 +464,7 @@ bool ScrubCache::try_decode_cached_shared(
     if (!cache || !cache->is_open()) return false;
     auto frame = std::make_shared<VideoFrameRGBA>();
     if (!cache->read_frame_at(time_sec, *frame) || frame->rgba.empty()) return false;
+    if (frame->frame_uid == 0) frame->frame_uid = next_video_frame_uid();
     out_frame = std::move(frame);
     return true;
 }

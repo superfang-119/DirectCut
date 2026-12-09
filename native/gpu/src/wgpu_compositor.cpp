@@ -350,6 +350,7 @@ struct PooledSrcTex {
     WGPUTextureView view = nullptr;
     bool in_use = false;
     uint64_t last_used = 0;
+    uint64_t cached_key = 0;
 };
 
 struct WgpuCompositor::Impl {
@@ -405,6 +406,8 @@ struct WgpuCompositor::Impl {
 
     std::vector<PooledSrcTex> src_tex_pool;
     uint64_t src_tex_tick = 0;
+    uint64_t src_tex_cache_hits = 0;
+    uint64_t src_tex_uploads = 0;
 
     WGPUBuffer layer_ubuf = nullptr;
     uint32_t layer_ubuf_slots = 0;
@@ -522,21 +525,50 @@ struct WgpuCompositor::Impl {
         for (auto& s : src_tex_pool) s.in_use = false;
     }
 
-    PooledSrcTex& acquire_src_tex(uint32_t width, uint32_t height) {
+    PooledSrcTex& acquire_src_tex(uint32_t width, uint32_t height, uint64_t cache_key, bool& out_already_uploaded) {
+        out_already_uploaded = false;
         ++src_tex_tick;
+        if (cache_key != 0) {
+            for (auto& s : src_tex_pool) {
+                if (s.width == width && s.height == height && s.cached_key == cache_key) {
+                    s.in_use = true;
+                    s.last_used = src_tex_tick;
+                    out_already_uploaded = true;
+                    return s;
+                }
+            }
+        }
+        for (auto& s : src_tex_pool) {
+            if (!s.in_use && s.width == width && s.height == height && s.cached_key == 0) {
+                s.in_use = true;
+                s.last_used = src_tex_tick;
+                s.cached_key = cache_key;
+                return s;
+            }
+        }
         for (auto& s : src_tex_pool) {
             if (!s.in_use && s.width == width && s.height == height) {
                 s.in_use = true;
                 s.last_used = src_tex_tick;
+                s.cached_key = cache_key;
                 return s;
             }
         }
-        constexpr size_t kMaxPooledSrc = 12;
+        constexpr size_t kMaxPooledSrc = 24;
         if (src_tex_pool.size() >= kMaxPooledSrc) {
             auto victim = src_tex_pool.end();
             for (auto it = src_tex_pool.begin(); it != src_tex_pool.end(); ++it) {
-                if (!it->in_use && (victim == src_tex_pool.end() || it->last_used < victim->last_used)) {
+                if (it->in_use) continue;
+                if (victim == src_tex_pool.end()) {
                     victim = it;
+                } else {
+                    const bool it_transient = (it->cached_key == 0);
+                    const bool v_transient = (victim->cached_key == 0);
+                    if (it_transient != v_transient) {
+                        if (it_transient) victim = it;
+                    } else if (it->last_used < victim->last_used) {
+                        victim = it;
+                    }
                 }
             }
             if (victim != src_tex_pool.end()) {
@@ -559,6 +591,7 @@ struct WgpuCompositor::Impl {
         entry.view = wgpuTextureCreateView(entry.tex, nullptr);
         entry.in_use = true;
         entry.last_used = src_tex_tick;
+        entry.cached_key = cache_key;
         src_tex_pool.push_back(entry);
         return src_tex_pool.back();
     }
@@ -952,6 +985,18 @@ StagingRingStats WgpuCompositor::staging_ring_stats() const {
     return st;
 }
 
+uint64_t WgpuCompositor::src_tex_cache_hits() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    return impl_->src_tex_cache_hits;
+}
+
+uint64_t WgpuCompositor::src_tex_uploads() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    return impl_->src_tex_uploads;
+}
+
 SharedTextureCapability WgpuCompositor::probe_shared_texture_support() const {
     return probe_gpu_shared_texture_support(impl_ ? impl_->summary : GpuAdapterSummary{});
 }
@@ -1107,7 +1152,8 @@ std::vector<uint8_t> WgpuCompositor::apply_grade_lut32(
 
     std::lock_guard<std::mutex> lk(impl_->gpu_mu);
     impl_->reset_src_tex_pool();
-    auto& pooled_src = impl_->acquire_src_tex(width, height);
+    bool dummy_hit = false;
+    auto& pooled_src = impl_->acquire_src_tex(width, height, 0, dummy_hit);
     WGPUTexture src_tex = pooled_src.tex;
     WGPUTextureView src_view = pooled_src.view;
 
@@ -1534,19 +1580,24 @@ bool WgpuCompositor::compose_frame_into(
     for (size_t di = 0; di < draw_indices.size(); ++di) {
         const auto& l = layers[draw_indices[di]];
 
-        // Upload layer source texture into pooled texture slot if not solid.
+        // Upload layer source texture into pooled texture slot if not solid (skip PCIe write when cached_key matches).
         WGPUTextureView src_view = impl_->dummy_1x1_view;
         if (!l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
-            auto& pooled = impl_->acquire_src_tex(l.src_width, l.src_height);
+            bool tex_hit = false;
+            auto& pooled = impl_->acquire_src_tex(l.src_width, l.src_height, l.src_cache_key, tex_hit);
             src_view = pooled.view;
-
-            WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-            sc.texture = pooled.tex;
-            WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-            sl.bytesPerRow = l.src_width * 4;
-            sl.rowsPerImage = l.src_height;
-            WGPUExtent3D se = {l.src_width, l.src_height, 1};
-            wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
+            if (tex_hit) {
+                ++impl_->src_tex_cache_hits;
+            } else {
+                WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+                sc.texture = pooled.tex;
+                WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+                sl.bytesPerRow = l.src_width * 4;
+                sl.rowsPerImage = l.src_height;
+                WGPUExtent3D se = {l.src_width, l.src_height, 1};
+                wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
+                ++impl_->src_tex_uploads;
+            }
         }
 
         const bool bypass_lut = is_identity_grade_stack(l.grade, l.hue_saturation, l.levels, l.source_color);
@@ -2148,13 +2199,19 @@ std::vector<uint16_t> WgpuCompositor::compose_frame_rgba16f(
         if (l.opacity <= 1e-4) continue;
         WGPUTextureView sv = impl_->dummy_1x1_view;
         if (!l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
-            auto& pooled = impl_->acquire_src_tex(l.src_width, l.src_height);
+            bool tex_hit = false;
+            auto& pooled = impl_->acquire_src_tex(l.src_width, l.src_height, l.src_cache_key, tex_hit);
             sv = pooled.view;
-            WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; sc.texture = pooled.tex;
-            WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-            sl.bytesPerRow = l.src_width * 4; sl.rowsPerImage = l.src_height;
-            WGPUExtent3D se = {l.src_width, l.src_height, 1};
-            wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
+            if (tex_hit) {
+                ++impl_->src_tex_cache_hits;
+            } else {
+                WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; sc.texture = pooled.tex;
+                WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+                sl.bytesPerRow = l.src_width * 4; sl.rowsPerImage = l.src_height;
+                WGPUExtent3D se = {l.src_width, l.src_height, 1};
+                wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
+                ++impl_->src_tex_uploads;
+            }
         }
         const bool bypass = is_identity_grade_stack(l.grade, l.hue_saturation, l.levels, l.source_color);
         WGPUTextureView lv = bypass ? impl_->dummy_lut_view : impl_->get_or_bake_lut64_hdr16f_view(l.grade, l.hue_saturation, l.levels, l.source_color);
@@ -2435,7 +2492,8 @@ std::vector<uint8_t> WgpuCompositor::upscale_fsr1(
 
     std::lock_guard<std::mutex> lk(impl_->gpu_mu);
     impl_->reset_src_tex_pool();
-    auto& pooled_src = impl_->acquire_src_tex(in_width, in_height);
+    bool fsr_dummy_hit = false;
+    auto& pooled_src = impl_->acquire_src_tex(in_width, in_height, 0, fsr_dummy_hit);
     WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     sc.texture = pooled_src.tex;
     WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;

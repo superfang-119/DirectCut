@@ -60,6 +60,10 @@ struct EngineState {
     // Guards PlaybackGate begin/end against redundant play/pause calls.
     std::atomic<bool> playback_gate_held{false};
 
+    // Tracks in-flight N-API AsyncWorkers so ShutdownEngine drains active FFmpeg/GPU tasks before clearing pools.
+    std::atomic<bool> shutting_down{false};
+    std::atomic<int> active_workers{0};
+
     // Active cancellable export job tokens (jobId -> cancel_flag).
     std::mutex export_cancel_mu;
     std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> export_cancel_flags;
@@ -229,6 +233,26 @@ EngineState& state() {
     return *s;
 }
 
+struct WorkerFlightGuard {
+    EngineState& st;
+    bool ok = false;
+    explicit WorkerFlightGuard(EngineState& s) : st(s) {
+        if (st.shutting_down.load(std::memory_order_acquire)) return;
+        st.active_workers.fetch_add(1, std::memory_order_acq_rel);
+        if (st.shutting_down.load(std::memory_order_acquire)) {
+            st.active_workers.fetch_sub(1, std::memory_order_acq_rel);
+            return;
+        }
+        ok = true;
+    }
+    ~WorkerFlightGuard() {
+        if (ok) {
+            st.active_workers.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    bool acquired() const { return ok; }
+};
+
 Napi::Buffer<uint8_t> make_owned_buffer(Napi::Env env, std::vector<uint8_t>&& vec) {
     if (vec.empty()) {
         return Napi::Buffer<uint8_t>::New(env, 0);
@@ -358,6 +382,8 @@ public:
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
         const size_t n = paths_.size();
         results_.resize(n);
         if (n == 0) return;
@@ -413,6 +439,8 @@ public:
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
         jpeg_ = directcut::render_thumbnail_jpeg(path_, time_sec_, max_edge_, 6);
     }
 
@@ -453,6 +481,8 @@ public:
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
         wf_ = directcut::extract_waveform(path_, peaks_per_sec_, reversed_);
     }
 
@@ -491,6 +521,8 @@ public:
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
         if (kind_ == "audio") {
             auto m = directcut::analyze_music_file(path_, true);
             if (!m.has_value()) {
@@ -568,6 +600,7 @@ Napi::Value InitEngine(const Napi::CallbackInfo& info) {
         : "shaders";
 
     auto& st = state();
+    st.shutting_down.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lk(st.mu);
     auto summary = st.gpu.is_ready() ? st.gpu.summary() : st.gpu.initialize(shader_dir);
     const bool audio_ok = st.audio.is_initialized() ? true : st.audio.initialize();
@@ -584,9 +617,15 @@ Napi::Value InitEngine(const Napi::CallbackInfo& info) {
 
 Napi::Value ShutdownEngine(const Napi::CallbackInfo& info) {
     auto& st = state();
+    st.shutting_down.store(true, std::memory_order_release);
     st.cancel_all_exports();
     st.stop_audio_loader();
     st.preloader.shutdown();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+    while (st.active_workers.load(std::memory_order_acquire) > 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     if (st.playback_gate_held.exchange(false, std::memory_order_acq_rel)) {
         directcut::PlaybackGate::shared().end_playback();
     }
@@ -738,6 +777,8 @@ public:
     void Execute() override {
         const auto t0 = std::chrono::steady_clock::now();
         auto& st = state();
+        WorkerFlightGuard flight(st);
+        if (!flight.acquired()) return;
         directcut::Project proj_copy;
         {
             std::lock_guard<std::mutex> lk(st.mu);
@@ -995,6 +1036,8 @@ public:
     void Execute() override {
         try {
             auto& st = state();
+            WorkerFlightGuard flight(st);
+            if (!flight.acquired()) return;
             ok_ = directcut::render_asset_frame_rgba(path_, time_sec_, width_, height_, st.decoders, frame_);
         } catch (...) {
             ok_ = false;
@@ -1062,6 +1105,11 @@ public:
 
     void Execute() override {
         try {
+            WorkerFlightGuard flight(state());
+            if (!flight.acquired()) {
+                jpegs_.assign(times_.size(), {});
+                return;
+            }
             jpegs_ = directcut::extract_filmstrip_jpegs(path_, times_, max_edge_, 6, grade_json_);
         } catch (...) {
             jpegs_.assign(times_.size(), {});
@@ -1135,7 +1183,11 @@ public:
           duration_(duration) {}
     Napi::Promise Promise() { return deferred_.Promise(); }
     void Execute() override {
-        try { warmed_ = directcut::warm_asset_cache(path_, kind_, duration_); } catch (...) { warmed_ = false; }
+        try {
+            WorkerFlightGuard flight(state());
+            if (!flight.acquired()) { warmed_ = false; return; }
+            warmed_ = directcut::warm_asset_cache(path_, kind_, duration_);
+        } catch (...) { warmed_ = false; }
     }
     void OnOK() override { deferred_.Resolve(Napi::Boolean::New(Env(), warmed_)); }
     void OnError(const Napi::Error& e) override { deferred_.Reject(e.Value()); }
@@ -1470,8 +1522,14 @@ public:
 
     void Execute() override {
         try {
-            const auto doc = directcut::parse_room(room_json_);
             auto& st = state();
+            WorkerFlightGuard flight(st);
+            if (!flight.acquired()) {
+                res_.ok = false;
+                res_.error = "Engine shutting down";
+                return;
+            }
+            const auto doc = directcut::parse_room(room_json_);
             res_ = directcut::export_project(doc.project, st.gpu, opts_);
         } catch (const std::exception& ex) {
             res_.ok = false;
@@ -1550,6 +1608,18 @@ public:
     Napi::Promise Promise() { return deferred_.Promise(); }
 
     void Execute() override {
+        auto& st = state();
+        WorkerFlightGuard flight(st);
+        if (!flight.acquired()) {
+            res_.ok = false;
+            res_.error = "Engine shutting down";
+            unregister_flag();
+            if (has_cb_) {
+                tsfn_.Release();
+                has_cb_ = false;
+            }
+            return;
+        }
         const auto t_start = std::chrono::steady_clock::now();
         auto last_emit = t_start - std::chrono::milliseconds(100);
         std::string last_stage;
@@ -2042,7 +2112,11 @@ public:
     explicit AutoEditWorker(Napi::Env env)
         : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)) {}
     Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override { outcome_ = run_auto_edit_core(); }
+    void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
+        outcome_ = run_auto_edit_core();
+    }
     void OnOK() override {
         Napi::Env env = Env();
         try { deferred_.Resolve(auto_edit_outcome_to_js(env, outcome_)); }
@@ -2398,7 +2472,11 @@ public:
     RemoveSilencesWorker(Napi::Env env, nlohmann::json args)
         : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), args_(std::move(args)) {}
     Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override { outcome_ = run_remove_silences_core(args_); }
+    void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
+        outcome_ = run_remove_silences_core(args_);
+    }
     void OnOK() override {
         Napi::Env env = Env();
         try { deferred_.Resolve(remove_silences_outcome_to_js(env, outcome_)); }
@@ -2617,7 +2695,11 @@ public:
           room_json_(std::move(room_json)),
           opts_str_(std::move(opts_str)) {}
     Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override { outcome_ = run_health_check_core(room_json_, opts_str_); }
+    void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
+        outcome_ = run_health_check_core(room_json_, opts_str_);
+    }
     void OnOK() override {
         Napi::Env env = Env();
         try { deferred_.Resolve(health_check_outcome_to_js(env, outcome_)); }
@@ -2772,7 +2854,11 @@ public:
           room_json_(std::move(room_json)),
           opts_str_(std::move(opts_str)) {}
     Napi::Promise Promise() { return deferred_.Promise(); }
-    void Execute() override { outcome_ = run_transcribe_core(room_json_, opts_str_); }
+    void Execute() override {
+        WorkerFlightGuard flight(state());
+        if (!flight.acquired()) return;
+        outcome_ = run_transcribe_core(room_json_, opts_str_);
+    }
     void OnOK() override {
         Napi::Env env = Env();
         try { deferred_.Resolve(transcribe_outcome_to_js(env, outcome_)); }

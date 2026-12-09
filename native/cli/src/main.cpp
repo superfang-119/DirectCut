@@ -9647,6 +9647,119 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
     if (scrub_rev_ms.empty()) scrub_rev_ms.push_back(0.0);
     auto [sc_avg, sc_p50, sc_p95, sc_fps] = stats_from_ms(scrub_rev_ms);
 
+    // Bench 4: Long-Timeline Caption Indexing (1,000 clips + 400 caption overrides, 1,000 lookups)
+    Project idx_proj = Project::make_default();
+    idx_proj.width = 1920;
+    idx_proj.height = 1080;
+    idx_proj.fps = 30.0;
+    for (int i = 0; i < 1000; ++i) {
+        Clip sc;
+        sc.id = "bench_c_" + std::to_string(i);
+        sc.track_id = idx_proj.video_tracks[0].id;
+        sc.kind = ClipKind::Solid;
+        sc.start = static_cast<double>(i) * 0.5;
+        sc.duration = 0.5;
+        idx_proj.clips.push_back(std::move(sc));
+    }
+    CaptionTrack cap_sorted;
+    cap_sorted.hidden = false;
+    for (int i = 0; i < 400; ++i) {
+        cap_sorted.overrides.push_back(CaptionOverride{static_cast<double>(i) * 1.25, "Cue #" + std::to_string(i)});
+    }
+    idx_proj.captions = cap_sorted;
+    const auto t_cap_bin0 = std::chrono::steady_clock::now();
+    volatile size_t cap_sink = 0;
+    for (int q = 0; q < 1000; ++q) {
+        const double qt = (static_cast<double>(q) * 0.49);
+        cap_sink += resolve_caption_cue_at(idx_proj, qt).text.size();
+    }
+    const double cap_bin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cap_bin0).count();
+
+    Project idx_unsorted = idx_proj;
+    std::swap(idx_unsorted.captions->overrides[0], idx_unsorted.captions->overrides[1]);
+    const auto t_cap_lin0 = std::chrono::steady_clock::now();
+    for (int q = 0; q < 1000; ++q) {
+        const double qt = (static_cast<double>(q) * 0.49);
+        cap_sink += resolve_caption_cue_at(idx_unsorted, qt).text.size();
+    }
+    const double cap_unsorted_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cap_lin0).count();
+    (void)cap_sink;
+
+    // Bench 5: GPU Resident Static Source-Texture Cache (4K 3-Layer zero-reupload)
+    CompositeLayer c1 = l1; c1.src_cache_key = 1001ULL;
+    CompositeLayer c2 = l2; c2.src_cache_key = 1002ULL;
+    CompositeLayer c3 = l3; c3.src_cache_key = 0x8000000000001003ULL;
+    std::vector<double> cache_4k_ms;
+    const uint64_t gpu_hits_before = gpu.src_tex_cache_hits();
+    const uint64_t gpu_ups_before = gpu.src_tex_uploads();
+    for (int i = 0; i < 18; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = gpu.compose_frame_into({c1, c2, c3}, kW, kH, reuse_4k.data(), reuse_4k.size(), false);
+        const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (i >= 3 && ok) cache_4k_ms.push_back(dt);
+    }
+    const uint64_t gpu_hits_delta = gpu.src_tex_cache_hits() - gpu_hits_before;
+    const uint64_t gpu_ups_delta = gpu.src_tex_uploads() - gpu_ups_before;
+    auto [tc4k_avg, tc4k_p50, tc4k_p95, tc4k_fps] = stats_from_ms(cache_4k_ms);
+
+    // Bench 6: 1080p Full-Pipeline Export Throughput (150 frames @ 1080p NVENC: Static Reuse vs Dynamic Dual-Thread)
+    const std::string bench_static_mp4 = path_to_generic_utf8(tmp_dir / "bench_static_1080p.mp4");
+    const std::string bench_motion_mp4 = path_to_generic_utf8(tmp_dir / "bench_motion_1080p.mp4");
+
+    Project st_proj = Project::make_default();
+    st_proj.width = 1920; st_proj.height = 1080; st_proj.fps = 30.0;
+    Track st_v2 = Track::make(TrackKind::Video);
+    st_proj.video_tracks.push_back(st_v2);
+    {
+        Clip bg;
+        bg.id = "st_bg"; bg.track_id = st_proj.video_tracks[0].id; bg.kind = ClipKind::Solid;
+        bg.start = 0.0; bg.duration = 5.0; bg.color = RGBA{0.12, 0.22, 0.42, 1.0};
+        st_proj.clips.push_back(bg);
+        Clip tx;
+        tx.id = "st_tx"; tx.track_id = st_v2.id; tx.kind = ClipKind::Text;
+        tx.start = 0.0; tx.duration = 5.0;
+        tx.text.text = "DirectCut Static Fast-Path"; tx.text.size = 64.0;
+        st_proj.clips.push_back(tx);
+    }
+    ExportOptions st_opts;
+    st_opts.output_path = bench_static_mp4;
+    st_opts.include_audio = false;
+    const auto t_exp_st0 = std::chrono::steady_clock::now();
+    const ExportResult st_exp_res = export_project(st_proj, gpu, st_opts);
+    const double exp_st_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_exp_st0).count();
+    const double exp_st_fps = (exp_st_ms > 0.0) ? (1000.0 * static_cast<double>(st_exp_res.frames_written) / exp_st_ms) : 0.0;
+
+    Project mo_proj = Project::make_default();
+    mo_proj.width = 1920; mo_proj.height = 1080; mo_proj.fps = 30.0;
+    MediaAsset mo_asset;
+    mo_asset.id = "bench_mo_asset";
+    mo_asset.path = mp4_1080;
+    mo_asset.kind = MediaKind::Video;
+    mo_asset.duration = 2.0;
+    mo_asset.width = 1920;
+    mo_asset.height = 1080;
+    mo_asset.fps = 30.0;
+    mo_proj.assets.push_back(mo_asset);
+    for (int seg = 0; seg < 3; ++seg) {
+        Clip mc;
+        mc.id = "mo_" + std::to_string(seg);
+        mc.track_id = mo_proj.video_tracks[0].id;
+        mc.kind = ClipKind::Video;
+        mc.asset_id = mo_asset.id;
+        mc.start = static_cast<double>(seg) * 2.0;
+        mc.duration = (seg < 2) ? 2.0 : 1.0;
+        mc.source_start = 0.0;
+        mc.grade = fp;
+        mo_proj.clips.push_back(mc);
+    }
+    ExportOptions mo_opts;
+    mo_opts.output_path = bench_motion_mp4;
+    mo_opts.include_audio = false;
+    const auto t_exp_mo0 = std::chrono::steady_clock::now();
+    const ExportResult mo_exp_res = export_project(mo_proj, gpu, mo_opts);
+    const double exp_mo_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_exp_mo0).count();
+    const double exp_mo_fps = (exp_mo_ms > 0.0) ? (1000.0 * static_cast<double>(mo_exp_res.frames_written) / exp_mo_ms) : 0.0;
+
     fs::remove_all(tmp_dir, ec);
 
     std::cout << std::fixed << std::setprecision(2)
@@ -9665,7 +9778,19 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
               << "    1080p H.264 reverse decode_at (" << (rev1080_hw ? "D3D11VA" : "CPU") << "): avg=" << r1080_avg << " ms  p50=" << r1080_p50 << " ms  p95=" << r1080_p95 << " ms  fps=" << r1080_fps << "\n"
               << "    4K    H.264 reverse decode_at (" << (rev4k_hw ? "D3D11VA" : "CPU") << "): avg=" << r4k_avg << " ms  p50=" << r4k_p50 << " ms  p95=" << r4k_p95 << " ms  fps=" << r4k_fps << "\n"
               << "    12fps ScrubCache mmap reverse: avg=" << sc_avg << " ms  p50=" << sc_p50 << " ms  p95=" << sc_p95 << " ms  fps=" << sc_fps
-              << "  60fps_target=" << (sc_fps >= 60.0 ? "MET" : "BELOW_60FPS") << "\n";
+              << "  60fps_target=" << (sc_fps >= 60.0 ? "MET" : "BELOW_60FPS") << "\n"
+              << "[4] Timeline & Caption Binary Index (400 overrides x 1,000 queries):\n"
+              << "    sorted O(log N) zero-alloc=" << cap_bin_ms << " ms  unsorted-fallback=" << cap_unsorted_ms
+              << " ms  speedup=" << (cap_bin_ms > 0.0 ? (cap_unsorted_ms / cap_bin_ms) : 0.0) << "x\n"
+              << "[5] GPU Resident Static Source-Texture Cache (4K 3-Layer Zero-Reupload):\n"
+              << "    avg=" << tc4k_avg << " ms  p50=" << tc4k_p50 << " ms  p95=" << tc4k_p95 << " ms  fps=" << tc4k_fps
+              << "  hits=" << gpu_hits_delta << " uploads=" << gpu_ups_delta
+              << "  speedup_vs_upload=" << (tc4k_avg > 0.0 ? (st4k_avg / tc4k_avg) : 0.0) << "x\n"
+              << "[6] 1080p Full-Pipeline Export (150 frames @ 1080p " << st_exp_res.video_encoder_used << "):\n"
+              << "    Static Fast-Path (0-redraw + YUV ref reuse): total=" << exp_st_ms << " ms  fps=" << exp_st_fps
+              << "  reused=" << st_exp_res.frames_reused_fastpath << "/" << st_exp_res.frames_written << "\n"
+              << "    Dynamic Dual-Thread SPSC Pipeline + 32^3 LUT: total=" << exp_mo_ms << " ms  fps=" << exp_mo_fps
+              << "  frames=" << mo_exp_res.frames_written << "\n";
 
     nlohmann::json out = {
         {"gpu", {{"available", gpu.is_ready()}, {"device", gpu.summary().device_name}, {"backend", gpu.summary().backend_name}}},
@@ -9676,7 +9801,11 @@ int run_bench_4k60(WgpuCompositor& gpu, bool allow_no_gpu) {
         {"staging_ring_1080p", {{"avg_ms", std::round(st1080_avg * 100.0) / 100.0}, {"p50_ms", std::round(st1080_p50 * 100.0) / 100.0}, {"p95_ms", std::round(st1080_p95 * 100.0) / 100.0}, {"fps", std::round(st1080_fps * 100.0) / 100.0}, {"meets_60fps", st1080_fps >= 60.0}}},
         {"reverse_decode_1080p", {{"hw", rev1080_hw}, {"avg_ms", std::round(r1080_avg * 100.0) / 100.0}, {"p50_ms", std::round(r1080_p50 * 100.0) / 100.0}, {"p95_ms", std::round(r1080_p95 * 100.0) / 100.0}, {"fps", std::round(r1080_fps * 100.0) / 100.0}}},
         {"reverse_decode_4k", {{"hw", rev4k_hw}, {"avg_ms", std::round(r4k_avg * 100.0) / 100.0}, {"p50_ms", std::round(r4k_p50 * 100.0) / 100.0}, {"p95_ms", std::round(r4k_p95 * 100.0) / 100.0}, {"fps", std::round(r4k_fps * 100.0) / 100.0}}},
-        {"reverse_scrub_mmap", {{"avg_ms", std::round(sc_avg * 100.0) / 100.0}, {"p50_ms", std::round(sc_p50 * 100.0) / 100.0}, {"p95_ms", std::round(sc_p95 * 100.0) / 100.0}, {"fps", std::round(sc_fps * 100.0) / 100.0}, {"meets_60fps", sc_fps >= 60.0}}}
+        {"reverse_scrub_mmap", {{"avg_ms", std::round(sc_avg * 100.0) / 100.0}, {"p50_ms", std::round(sc_p50 * 100.0) / 100.0}, {"p95_ms", std::round(sc_p95 * 100.0) / 100.0}, {"fps", std::round(sc_fps * 100.0) / 100.0}, {"meets_60fps", sc_fps >= 60.0}}},
+        {"caption_index", {{"sorted_ms", std::round(cap_bin_ms * 100.0) / 100.0}, {"unsorted_ms", std::round(cap_unsorted_ms * 100.0) / 100.0}, {"speedup_x", std::round((cap_bin_ms > 0.0 ? (cap_unsorted_ms / cap_bin_ms) : 0.0) * 100.0) / 100.0}}},
+        {"gpu_static_cache_4k", {{"avg_ms", std::round(tc4k_avg * 100.0) / 100.0}, {"p50_ms", std::round(tc4k_p50 * 100.0) / 100.0}, {"p95_ms", std::round(tc4k_p95 * 100.0) / 100.0}, {"fps", std::round(tc4k_fps * 100.0) / 100.0}, {"hits", gpu_hits_delta}, {"uploads", gpu_ups_delta}}},
+        {"export_static_1080p", {{"total_ms", std::round(exp_st_ms * 100.0) / 100.0}, {"fps", std::round(exp_st_fps * 100.0) / 100.0}, {"frames", st_exp_res.frames_written}, {"reused", st_exp_res.frames_reused_fastpath}}},
+        {"export_motion_1080p", {{"total_ms", std::round(exp_mo_ms * 100.0) / 100.0}, {"fps", std::round(exp_mo_fps * 100.0) / 100.0}, {"frames", mo_exp_res.frames_written}}}
     };
     std::cout << "\nBENCH_JSON=" << out.dump() << "\n";
     std::cout << "BENCH OK\n";
@@ -9918,6 +10047,200 @@ void test_ffmpeg_integration_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_phase3_hotpath_perf_suite(WgpuCompositor& gpu) {
+    std::cerr << "--- DirectCut Phase 3 Hot-Path Acceleration Suite ---\n";
+    // 1. Timeline O(log N) binary interval search & Caption O(log N) lookup parity
+    {
+        Project p = Project::make_default();
+        p.width = 32;
+        p.height = 32;
+        p.fps = 30.0;
+        for (int i = 0; i < 600; ++i) {
+            Clip sc;
+            sc.id = "bin_c_" + std::to_string(i);
+            sc.track_id = p.video_tracks[0].id;
+            sc.kind = ClipKind::Solid;
+            sc.start = static_cast<double>(i) * 0.25;
+            sc.duration = 0.25;
+            const uint8_t r8 = static_cast<uint8_t>((i * 37) % 230 + 12);
+            const uint8_t g8 = static_cast<uint8_t>((i * 73) % 230 + 12);
+            const uint8_t b8 = static_cast<uint8_t>((i * 113) % 230 + 12);
+            sc.color = RGBA{r8 / 255.0, g8 / 255.0, b8 / 255.0, 1.0};
+            p.clips.push_back(std::move(sc));
+        }
+        CaptionTrack ct;
+        ct.hidden = false;
+        for (int i = 0; i < 300; ++i) {
+            ct.overrides.push_back(CaptionOverride{static_cast<double>(i) * 0.5, "Cap-" + std::to_string(i)});
+        }
+        p.captions = ct;
+        Project p_unsorted = p;
+        std::swap(p_unsorted.captions->overrides[0], p_unsorted.captions->overrides[1]);
+
+        bool cap_ok = true;
+        for (int s = 0; s < 200; ++s) {
+            const double ts = static_cast<double>(s) * 0.73 + 0.05;
+            if (resolve_caption_cue_at(p, ts).text != resolve_caption_cue_at(p_unsorted, ts).text) {
+                cap_ok = false;
+                break;
+            }
+        }
+
+        p.captions->hidden = true;
+        DecoderPool dec(2);
+        bool px_ok = true;
+        for (int s = 0; s < 40; ++s) {
+            const int idx = std::min(599, s * 15 + 3);
+            const double ts = static_cast<double>(idx) * 0.25 + 0.125;
+            const auto rgba = render_project_frame(p, ts, 32, 32, dec, gpu);
+            if (rgba.size() < 32u * 32u * 4u) { px_ok = false; break; }
+            const size_t off = (16u * 32u + 16u) * 4u;
+            const int exp_r = (idx * 37) % 230 + 12;
+            const int exp_g = (idx * 73) % 230 + 12;
+            const int exp_b = (idx * 113) % 230 + 12;
+            if (std::abs(static_cast<int>(rgba[off + 0]) - exp_r) > 2 ||
+                std::abs(static_cast<int>(rgba[off + 1]) - exp_g) > 2 ||
+                std::abs(static_cast<int>(rgba[off + 2]) - exp_b) > 2) {
+                px_ok = false;
+                break;
+            }
+        }
+        check("PERF.timeline_binary_search_and_caption_parity", cap_ok && px_ok,
+              "cap=" + std::string(cap_ok ? "1" : "0") + " px=" + std::string(px_ok ? "1" : "0"));
+    }
+
+    // 2. GPU Resident Static Source-Texture Cache Zero-Reupload
+    {
+        constexpr uint32_t kW = 256, kH = 256;
+        std::vector<uint8_t> img1(kW * kH * 4u, 0);
+        std::vector<uint8_t> img2(kW * kH * 4u, 0);
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const size_t p4 = (static_cast<size_t>(y) * kW + x) * 4u;
+                img1[p4 + 0] = static_cast<uint8_t>((x * 255u) / kW);
+                img1[p4 + 1] = static_cast<uint8_t>((y * 255u) / kH);
+                img1[p4 + 2] = 180;
+                img1[p4 + 3] = 255;
+                if (x >= 64 && x < 192 && y >= 64 && y < 192) {
+                    img2[p4 + 0] = 240;
+                    img2[p4 + 1] = 200;
+                    img2[p4 + 2] = 40;
+                    img2[p4 + 3] = 200;
+                }
+            }
+        }
+        CompositeLayer base;
+        base.is_solid = true;
+        base.solid_color = RGBA{0.1, 0.15, 0.2, 1.0};
+
+        CompositeLayer l1;
+        l1.is_solid = false; l1.has_alpha = false;
+        l1.src_cache_key = 0x1122334455ULL;
+        l1.src_width = kW; l1.src_height = kH; l1.src_rgba = img1.data();
+
+        CompositeLayer l2;
+        l2.is_solid = false; l2.has_alpha = true;
+        l2.src_cache_key = 0x8000000011223344ULL;
+        l2.src_width = kW; l2.src_height = kH; l2.src_rgba = img2.data();
+
+        const uint64_t up0 = gpu.src_tex_uploads();
+        const uint64_t hit0 = gpu.src_tex_cache_hits();
+        std::vector<uint8_t> buf(kW * kH * 4u, 0);
+        std::vector<uint8_t> first_frame;
+        bool ok_all = true;
+        for (int f = 0; f < 10; ++f) {
+            if (!gpu.compose_frame_into({base, l1, l2}, kW, kH, buf.data(), buf.size(), false)) {
+                ok_all = false;
+                break;
+            }
+            if (f == 0) first_frame = buf;
+        }
+        const uint64_t up_delta = gpu.src_tex_uploads() - up0;
+        const uint64_t hit_delta = gpu.src_tex_cache_hits() - hit0;
+        int worst_diff = 0;
+        if (first_frame.size() == buf.size()) {
+            for (size_t i = 0; i < buf.size(); ++i) {
+                worst_diff = std::max(worst_diff, std::abs(static_cast<int>(first_frame[i]) - static_cast<int>(buf[i])));
+            }
+        } else {
+            worst_diff = 255;
+        }
+        check("PERF.gpu_static_tex_cache_zero_reupload",
+              ok_all && up_delta == 2ULL && hit_delta == 18ULL && worst_diff == 0,
+              "uploads=" + std::to_string(up_delta) + " hits=" + std::to_string(hit_delta) +
+              " diff=" + std::to_string(worst_diff));
+    }
+
+    // 3. Export Content-Hash Reuse Fast-Path + Dual-Thread SPSC Pipeline Parity
+    {
+        const fs::path tmp_dir = fs::temp_directory_path() / ("directcut_perf_exp_" + generate_uuid().substr(0, 8));
+        std::error_code ec;
+        fs::create_directories(tmp_dir, ec);
+        const std::string synth_mp4 = path_to_generic_utf8(tmp_dir / "dyn_src.mp4");
+        const std::string out_mp4 = path_to_generic_utf8(tmp_dir / "mixed_fastpath.mp4");
+        const bool made = generate_synthetic_test_mp4(synth_mp4, 640, 360, 30.0, 2.5, 440.0);
+
+        Project ep = Project::make_default();
+        ep.width = 640; ep.height = 360; ep.fps = 30.0;
+        Track v2 = Track::make(TrackKind::Video);
+        ep.video_tracks.push_back(v2);
+
+        Clip static_bg;
+        static_bg.id = "exp_st_bg"; static_bg.track_id = ep.video_tracks[0].id;
+        static_bg.kind = ClipKind::Solid; static_bg.start = 0.0; static_bg.duration = 2.0;
+        static_bg.color = RGBA{0.10, 0.25, 0.85, 1.0};
+        ep.clips.push_back(static_bg);
+
+        Clip static_txt;
+        static_txt.id = "exp_st_tx"; static_txt.track_id = v2.id;
+        static_txt.kind = ClipKind::Text; static_txt.start = 0.0; static_txt.duration = 2.0;
+        static_txt.text.text = "Static Card Fast-Path"; static_txt.text.size = 42.0;
+        ep.clips.push_back(static_txt);
+
+        MediaAsset ma;
+        ma.id = "perf_exp_ma";
+        ma.path = synth_mp4;
+        ma.kind = MediaKind::Video;
+        ma.duration = 2.5;
+        ma.width = 640;
+        ma.height = 360;
+        ma.fps = 30.0;
+        ep.assets.push_back(ma);
+        Clip dyn_clip;
+        dyn_clip.id = "exp_dyn"; dyn_clip.track_id = ep.video_tracks[0].id;
+        dyn_clip.kind = ClipKind::Video; dyn_clip.asset_id = ma.id;
+        dyn_clip.start = 2.0; dyn_clip.duration = 2.0; dyn_clip.source_start = 0.0;
+        ep.clips.push_back(dyn_clip);
+
+        ExportOptions eo;
+        eo.output_path = out_mp4;
+        eo.include_audio = false;
+        const ExportResult eres = export_project(ep, gpu, eo);
+        const auto pr = probe_media_file(out_mp4);
+
+        VideoDecoderStream dec;
+        VideoFrameRGBA f_early, f_late;
+        bool dec_ok = false;
+        int64_t diff_sum = 0;
+        if (dec.open(out_mp4, 640, false)) {
+            dec_ok = dec.decode_at(0.5, f_early) && dec.decode_at(3.0, f_late);
+            if (dec_ok && f_early.rgba.size() == f_late.rgba.size()) {
+                for (size_t i = 0; i < f_early.rgba.size(); i += 16) {
+                    diff_sum += std::abs(static_cast<int>(f_early.rgba[i]) - static_cast<int>(f_late.rgba[i]));
+                }
+            }
+        }
+        fs::remove_all(tmp_dir, ec);
+
+        check("PERF.export_fastpath_reuse_and_pipeline_parity",
+              made && eres.ok && eres.frames_written == 120 && eres.frames_reused_fastpath >= 55 &&
+              pr.ok && std::abs(pr.asset.duration - 4.0) < 0.25 && dec_ok && diff_sum > 50000,
+              "frames=" + std::to_string(eres.frames_written) +
+              " reused=" + std::to_string(eres.frames_reused_fastpath) +
+              " dur=" + std::to_string(pr.asset.duration) + " diff=" + std::to_string(diff_sum));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -10096,6 +10419,7 @@ int main(int argc, char** argv) {
         test_v190_wave1_suite(gpu);
         test_v200_wave2_suite(gpu);
         test_ffmpeg_integration_suite(gpu);
+        test_phase3_hotpath_perf_suite(gpu);
         directcut_prop::run_property_tests_suite(gpu, check);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";

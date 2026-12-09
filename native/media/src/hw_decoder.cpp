@@ -420,6 +420,7 @@ struct VideoDecoderStream::Impl {
         auto out = std::make_shared<VideoFrameRGBA>();
         out->pts = pts;
         out->hw_decoded = using_hw;
+        out->frame_uid = next_video_frame_uid();
         const size_t nbytes = static_cast<size_t>(out_w) * out_h * 4;
         if (rotation_deg == 0) {
             out->width = out_w;

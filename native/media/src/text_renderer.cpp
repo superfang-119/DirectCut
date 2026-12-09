@@ -1890,15 +1890,42 @@ ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_se
 
     // 1. Check explicit CaptionOverride entries (exact match within [ov.time, ov.time + 3.0s] or next override).
     if (!cap.overrides.empty()) {
-        std::vector<const CaptionOverride*> sorted;
-        for (const auto& ov : cap.overrides) sorted.push_back(&ov);
-        std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) { return a->time < b->time; });
-        for (size_t i = 0; i < sorted.size(); ++i) {
-            const double st = sorted[i]->time;
-            const double en = (i + 1 < sorted.size()) ? std::min(st + 3.0, sorted[i + 1]->time) : (st + 3.0);
-            if (time_sec >= st && time_sec < en) {
-                const std::string fixed = apply_caption_fixes_text(project, sorted[i]->text);
-                return make_interpolated_cue(fixed, st, en, time_sec);
+        auto by_time = [](const CaptionOverride& a, const CaptionOverride& b) { return a.time < b.time; };
+        if (std::is_sorted(cap.overrides.begin(), cap.overrides.end(), by_time)) {
+            auto it = std::upper_bound(
+                cap.overrides.begin(), cap.overrides.end(), time_sec,
+                [](double t, const CaptionOverride& ov) { return t < ov.time; }
+            );
+            if (it != cap.overrides.begin()) {
+                const size_t idx = static_cast<size_t>(std::distance(cap.overrides.begin(), it)) - 1;
+                const double st = cap.overrides[idx].time;
+                const double en = (idx + 1 < cap.overrides.size())
+                    ? std::min(st + 3.0, cap.overrides[idx + 1].time)
+                    : (st + 3.0);
+                if (time_sec >= st && time_sec < en) {
+                    const std::string fixed = apply_caption_fixes_text(project, cap.overrides[idx].text);
+                    return make_interpolated_cue(fixed, st, en, time_sec);
+                }
+            }
+        } else {
+            std::vector<const CaptionOverride*> sorted;
+            sorted.reserve(cap.overrides.size());
+            for (const auto& ov : cap.overrides) sorted.push_back(&ov);
+            std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) { return a->time < b->time; });
+            auto it = std::upper_bound(
+                sorted.begin(), sorted.end(), time_sec,
+                [](double t, const CaptionOverride* ov) { return t < ov->time; }
+            );
+            if (it != sorted.begin()) {
+                const size_t idx = static_cast<size_t>(std::distance(sorted.begin(), it)) - 1;
+                const double st = sorted[idx]->time;
+                const double en = (idx + 1 < sorted.size())
+                    ? std::min(st + 3.0, sorted[idx + 1]->time)
+                    : (st + 3.0);
+                if (time_sec >= st && time_sec < en) {
+                    const std::string fixed = apply_caption_fixes_text(project, sorted[idx]->text);
+                    return make_interpolated_cue(fixed, st, en, time_sec);
+                }
             }
         }
     }

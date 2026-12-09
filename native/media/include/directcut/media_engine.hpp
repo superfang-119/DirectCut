@@ -156,6 +156,14 @@ struct MediaProbeResult {
     std::string vfr_note;
 };
 
+/// Generates a globally unique monotonically increasing ID for decoded immutable RGBA frames.
+/// Reserves the MSB (`0x8000000000000000`) for procedural/text content hash keys.
+inline uint64_t next_video_frame_uid() {
+    static std::atomic<uint64_t> counter{1};
+    const uint64_t raw = counter.fetch_add(1, std::memory_order_relaxed);
+    return raw & 0x7fffffffffffffffULL;
+}
+
 /// Decoded RGBA8 frame ready for WGSL compositing or Electron preview transfer.
 struct VideoFrameRGBA {
     uint32_t width = 0;
@@ -163,6 +171,7 @@ struct VideoFrameRGBA {
     double pts = 0.0;
     std::vector<uint8_t> rgba;
     bool hw_decoded = false;
+    uint64_t frame_uid = 0;
 };
 
 /// Probes any local video/audio/image supported by FFmpeg 9.1 LGPL (fast header-only path).
@@ -422,6 +431,7 @@ struct ExportResult {
     std::string error;
     std::string video_encoder_used;
     uint64_t frames_written = 0;
+    uint64_t frames_reused_fastpath = 0;
     double duration_sec = 0.0;
     std::optional<double> measured_lufs;
     std::optional<double> true_peak_dbtp;

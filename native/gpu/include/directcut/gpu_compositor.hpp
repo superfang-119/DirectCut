@@ -38,6 +38,7 @@ struct StagingRingStats {
 struct CompositeLayer {
     bool is_solid = false;
     bool has_alpha = false; // true for titles, captions, or transparent overlays (disables opaque occlusion culling)
+    uint64_t src_cache_key = 0; // non-zero content UID enables resident GPU texture reuse (0 = always upload)
     RGBA solid_color = RGBA::black();
     uint32_t src_width = 0;
     uint32_t src_height = 0;
@@ -94,6 +95,10 @@ public:
 
     /// Telemetry for the persistent dual-slot GPU staging readback ring (allocations vs zero-alloc reuses).
     StagingRingStats staging_ring_stats() const;
+
+    /// Telemetry for resident GPU source-texture cache hits vs PCIe texture uploads.
+    uint64_t src_tex_cache_hits() const;
+    uint64_t src_tex_uploads() const;
 
     /// Probes active WebGPU adapter/OS external shared texture capability (DXGI/Vulkan Win32/IOSurface/dma-buf).
     SharedTextureCapability probe_shared_texture_support() const;

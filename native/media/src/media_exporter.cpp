@@ -7,11 +7,18 @@
 #include "directcut/text_renderer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+#include <thread>
 #include <unordered_map>
 
 extern "C" {
@@ -27,6 +34,130 @@ extern "C" {
 namespace directcut {
 
 namespace {
+
+uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+template <typename T>
+uint64_t fnv1a_val(uint64_t h, const T& v) {
+    return fnv1a_bytes(h, &v, sizeof(T));
+}
+
+uint64_t fnv1a_str(uint64_t h, const std::string& s) {
+    const uint64_t sz = static_cast<uint64_t>(s.size());
+    h = fnv1a_val(h, sz);
+    return s.empty() ? h : fnv1a_bytes(h, s.data(), s.size());
+}
+
+uint64_t finalize_text_cache_key(uint64_t h) {
+    uint64_t masked = (h & 0x7fffffffffffffffULL);
+    if (masked == 0) masked = 1ULL;
+    return 0x8000000000000000ULL | masked;
+}
+
+uint64_t compute_text_cache_key(const TextStyle& ts, uint32_t w, uint32_t h) {
+    uint64_t hash = 14695981039346656037ULL;
+    hash = fnv1a_val(hash, w);
+    hash = fnv1a_val(hash, h);
+    hash = fnv1a_str(hash, ts.text);
+    hash = fnv1a_str(hash, ts.font_name);
+    hash = fnv1a_val(hash, ts.bold);
+    hash = fnv1a_val(hash, ts.size);
+    hash = fnv1a_val(hash, ts.color);
+    hash = fnv1a_val(hash, ts.x);
+    hash = fnv1a_val(hash, ts.y);
+    const bool has_out = ts.outline.has_value();
+    hash = fnv1a_val(hash, has_out);
+    if (has_out) hash = fnv1a_val(hash, *ts.outline);
+    const bool has_sh = ts.shadow.has_value();
+    hash = fnv1a_val(hash, has_sh);
+    if (has_sh) hash = fnv1a_val(hash, *ts.shadow);
+    return finalize_text_cache_key(hash);
+}
+
+uint64_t compute_caption_cache_key(
+    const ResolvedCaptionCue& cue,
+    const CaptionStyle& st,
+    const std::string& eff_motion,
+    uint32_t w,
+    uint32_t h
+) {
+    // Word-pop and karaoke_pulse animate scale continuously per frame; keep key=0 for real-time update.
+    if (st.highlight && cue.active_word_index >= 0 &&
+        (eff_motion == "word_pop" || eff_motion == "karaoke_pulse")) {
+        return 0;
+    }
+    uint64_t hash = 14695981039346656037ULL;
+    hash = fnv1a_val(hash, w);
+    hash = fnv1a_val(hash, h);
+    hash = fnv1a_str(hash, cue.text);
+    const int hl_idx = (st.highlight && cue.active_word_index >= 0) ? cue.active_word_index : -1;
+    hash = fnv1a_val(hash, hl_idx);
+    hash = fnv1a_val(hash, cue.start);
+    hash = fnv1a_str(hash, st.preset.value_or("default"));
+    hash = fnv1a_val(hash, st.size);
+    hash = fnv1a_str(hash, st.anchor.value_or(""));
+    hash = fnv1a_val(hash, st.y);
+    hash = fnv1a_val(hash, st.outline);
+    hash = fnv1a_val(hash, st.outline_width.value_or(-1.0));
+    hash = fnv1a_val(hash, st.text_color.value_or(RGBA{}));
+    hash = fnv1a_val(hash, st.text_color.has_value());
+    hash = fnv1a_val(hash, st.outline_color.value_or(RGBA{}));
+    hash = fnv1a_val(hash, st.outline_color.has_value());
+    hash = fnv1a_val(hash, st.highlight);
+    hash = fnv1a_val(hash, st.highlight_color.value_or(RGBA{}));
+    hash = fnv1a_val(hash, st.highlight_color.has_value());
+    hash = fnv1a_val(hash, st.pill_bg.value_or(false));
+    hash = fnv1a_val(hash, st.pill_bg.has_value());
+    hash = fnv1a_val(hash, st.pill_color.value_or(RGBA{}));
+    hash = fnv1a_val(hash, st.pill_color.has_value());
+    hash = fnv1a_val(hash, st.pill_radius.value_or(-1.0));
+    hash = fnv1a_val(hash, st.bilingual_enabled.value_or(false));
+    if (st.bilingual_enabled.value_or(false) && st.bilingual_lines.has_value()) {
+        hash = fnv1a_val(hash, static_cast<uint64_t>(st.bilingual_lines->size()));
+        if (auto it = st.bilingual_lines->find(cue.text); it != st.bilingual_lines->end()) {
+            hash = fnv1a_str(hash, it->second);
+        }
+    }
+    return finalize_text_cache_key(hash);
+}
+
+bool layers_semantically_equal(const std::vector<CompositeLayer>& a, const std::vector<CompositeLayer>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto& l = a[i];
+        const auto& r = b[i];
+        // Any non-empty FX stack (film grain, glitch, shake, etc.) may evolve with time_sec -> always re-render.
+        if (!l.fx_stack.empty() || !r.fx_stack.empty()) return false;
+        if (l.is_solid != r.is_solid) return false;
+        if (l.is_solid) {
+            if (!(l.solid_color == r.solid_color)) return false;
+        } else {
+            if (l.src_cache_key == 0 || l.src_cache_key != r.src_cache_key) return false;
+            if (l.src_width != r.src_width || l.src_height != r.src_height || l.has_alpha != r.has_alpha) return false;
+        }
+        if (l.opacity != r.opacity || l.scale != r.scale || l.scale_x != r.scale_x || l.scale_y != r.scale_y ||
+            l.rotation != r.rotation || l.offset_x != r.offset_x || l.offset_y != r.offset_y ||
+            l.wipe_enabled != r.wipe_enabled || l.wipe_progress != r.wipe_progress ||
+            l.transition_active != r.transition_active || l.transition_kind != r.transition_kind ||
+            l.transition_progress != r.transition_progress || l.transition_outgoing != r.transition_outgoing ||
+            l.keyframe_blur != r.keyframe_blur || l.enable_fsr1 != r.enable_fsr1 ||
+            l.source_color != r.source_color || !(l.grade == r.grade) ||
+            l.hue_saturation != r.hue_saturation || l.levels != r.levels ||
+            l.green_screen != r.green_screen || l.mask != r.mask ||
+            l.drop_shadow != r.drop_shadow || l.flex_crop != r.flex_crop ||
+            l.background_fill != r.background_fill) {
+            return false;
+        }
+    }
+    return true;
+}
 
 uint32_t even_dim(uint32_t v) { return std::max<uint32_t>(2, (v / 2) * 2); }
 
@@ -197,11 +328,24 @@ enum class RenderLayerScope { All, VisualOnly, OverlayOnly };
 struct PreparedTrackClips {
     const Track* track = nullptr;
     std::vector<const Clip*> clips;
+    std::vector<double> prefix_max_end;
+    double min_start = 0.0;
+    double max_end = 0.0;
+    double max_trans = 0.0;
 };
 
-std::vector<PreparedTrackClips> prepare_video_tracks(const Project& project) {
-    std::vector<PreparedTrackClips> out;
-    out.reserve(project.video_tracks.size());
+struct PreparedProjectContext {
+    std::vector<PreparedTrackClips> tracks;
+    std::unordered_map<std::string, const MediaAsset*> asset_by_id;
+};
+
+PreparedProjectContext prepare_project_context(const Project& project) {
+    PreparedProjectContext ctx;
+    ctx.asset_by_id.reserve(project.assets.size() * 2 + 1);
+    for (const auto& a : project.assets) {
+        ctx.asset_by_id.emplace(a.id, &a);
+    }
+    ctx.tracks.reserve(project.video_tracks.size());
     for (const auto& track : project.video_tracks) {
         if (track.hidden) continue;
         PreparedTrackClips pt;
@@ -211,10 +355,26 @@ std::vector<PreparedTrackClips> prepare_video_tracks(const Project& project) {
                 pt.clips.push_back(&c);
             }
         }
-        std::sort(pt.clips.begin(), pt.clips.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
-        out.push_back(std::move(pt));
+        if (!pt.clips.empty()) {
+            std::sort(pt.clips.begin(), pt.clips.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+            pt.min_start = pt.clips.front()->start;
+            pt.prefix_max_end.resize(pt.clips.size());
+            double running_end = pt.clips[0]->end();
+            double max_tr = 0.0;
+            for (size_t i = 0; i < pt.clips.size(); ++i) {
+                const Clip* cp = pt.clips[i];
+                running_end = std::max(running_end, cp->end());
+                pt.prefix_max_end[i] = running_end;
+                if (cp->transition_in.has_value()) {
+                    max_tr = std::max(max_tr, cp->transition_in->duration);
+                }
+            }
+            pt.max_end = running_end;
+            pt.max_trans = max_tr;
+        }
+        ctx.tracks.push_back(std::move(pt));
     }
-    return out;
+    return ctx;
 }
 
 struct FramePinStorage {
@@ -322,7 +482,7 @@ TransitionSpan compute_video_transition_span(
 
 void build_project_layers(
     const Project& project,
-    const std::vector<PreparedTrackClips>& prepared_tracks,
+    const PreparedProjectContext& ctx,
     double time_sec,
     uint32_t out_width,
     uint32_t out_height,
@@ -337,29 +497,23 @@ void build_project_layers(
     bool skip_captions = false
 ) {
     if (out_preload_hit) *out_preload_hit = false;
+    const double fps_tol = std::max(0.05, 1.0 / std::max(1.0, project.fps)) + 0.02;
     // Video tracks are ordered bottom-to-top (index 0 = V1), clips pre-sorted by start.
-    for (const auto& pt : prepared_tracks) {
+    for (const auto& pt : ctx.tracks) {
         const auto& tclips = pt.clips;
         if (tclips.empty()) continue;
 
-        // Active-track range pruning: compute track's max transition margin and skip inactive tracks/segments immediately.
-        double track_max_trans = 0.0;
-        const double track_min_s = tclips.front()->start;
-        double track_max_e = 0.0;
-        for (const Clip* cp : tclips) {
-            if (cp->end() > track_max_e) track_max_e = cp->end();
-            if (cp->transition_in.has_value()) {
-                track_max_trans = std::max(track_max_trans, cp->transition_in->duration);
-            }
-        }
-        if (time_sec < track_min_s - track_max_trans - 0.05 || time_sec > track_max_e + track_max_trans + 0.05) {
+        const double margin = pt.max_trans + fps_tol;
+        if (time_sec < pt.min_start - margin || time_sec > pt.max_end + margin) {
             continue;
         }
 
-        for (size_t i = 0; i < tclips.size(); ++i) {
+        auto it0 = std::lower_bound(pt.prefix_max_end.begin(), pt.prefix_max_end.end(), time_sec - margin);
+        const size_t i0 = static_cast<size_t>(std::distance(pt.prefix_max_end.begin(), it0));
+        for (size_t i = i0; i < tclips.size(); ++i) {
             const Clip& c = *tclips[i];
-            if (c.start - track_max_trans - 0.05 > time_sec) break;
-            if (c.end() + track_max_trans + 0.05 < time_sec) continue;
+            if (c.start - margin > time_sec) break;
+            if (c.end() + margin < time_sec) continue;
             if (scope == RenderLayerScope::VisualOnly && c.kind == ClipKind::Text) continue;
             if (scope == RenderLayerScope::OverlayOnly && c.kind != ClipKind::Text) continue;
 
@@ -558,6 +712,7 @@ void build_project_layers(
                     if (buf && !buf->empty()) {
                         layer.is_solid = false;
                         layer.has_alpha = true;
+                        layer.src_cache_key = compute_text_cache_key(c.text, out_width, out_height);
                         layer.src_width = out_width;
                         layer.src_height = out_height;
                         layer.src_rgba = buf->data();
@@ -566,7 +721,8 @@ void build_project_layers(
                     }
                 }
             } else if ((c.kind == ClipKind::Video || c.kind == ClipKind::Image) && c.asset_id.has_value()) {
-                const MediaAsset* asset = project.find_asset(*c.asset_id);
+                auto ait = ctx.asset_by_id.find(*c.asset_id);
+                const MediaAsset* asset = (ait != ctx.asset_by_id.end()) ? ait->second : project.find_asset(*c.asset_id);
                 if (!asset) continue;
                 const std::string& path = asset->playable_path.value_or(asset->path);
                 double src_t = 0.0;
@@ -596,6 +752,7 @@ void build_project_layers(
                     clamp_zoom_offsets(src_aspect);
                     layer.is_solid = false;
                     layer.has_alpha = (c.kind == ClipKind::Image);
+                    layer.src_cache_key = frame->frame_uid;
                     layer.source_color = asset->source_color;
                     layer.src_width = frame->width;
                     layer.src_height = frame->height;
@@ -609,6 +766,7 @@ void build_project_layers(
                                                                project.fps, vf_desc, filtered_rgba, vf_err) &&
                                 filtered_rgba.size() >= static_cast<size_t>(frame->width) * frame->height * 4) {
                                 auto pinned_filtered = std::make_shared<std::vector<uint8_t>>(std::move(filtered_rgba));
+                                layer.src_cache_key = 0;
                                 layer.src_rgba = pinned_filtered->data();
                                 pin_storage.text_buffers.push_back(std::move(pinned_filtered));
                             }
@@ -641,6 +799,7 @@ void build_project_layers(
                 CompositeLayer cap_layer;
                 cap_layer.is_solid = false;
                 cap_layer.has_alpha = true;
+                cap_layer.src_cache_key = compute_caption_cache_key(cue, st, eff_motion, out_width, out_height);
                 cap_layer.src_width = out_width;
                 cap_layer.src_height = out_height;
                 cap_layer.src_rgba = buf->data();
@@ -668,7 +827,7 @@ void build_project_layers(
 
 bool render_project_frame_prepared_into(
     const Project& project,
-    const std::vector<PreparedTrackClips>& prepared_tracks,
+    const PreparedProjectContext& ctx,
     double time_sec,
     uint32_t out_width,
     uint32_t out_height,
@@ -697,7 +856,7 @@ bool render_project_frame_prepared_into(
     // Pin immutable shared_ptr frame & text buffers alive until gpu.compose_frame_into() finishes (zero copies).
     FramePinStorage pin_storage;
     std::vector<CompositeLayer> layers;
-    build_project_layers(project, prepared_tracks, time_sec, out_width, out_height, decoder_pool, scope,
+    build_project_layers(project, ctx, time_sec, out_width, out_height, decoder_pool, scope,
                          pin_storage, layers, allow_scrub_cache, allow_layer_fsr1, preloader, out_preload_hit, skip_captions);
 
     if (!gpu.compose_frame_into(layers, out_width, out_height, dst_rgba, dst_bytes, prefer_hdr16f || project.hdr.value_or(false))) {
@@ -725,7 +884,7 @@ bool render_project_frame_prepared_into(
 
 std::vector<uint8_t> render_project_frame_prepared(
     const Project& project,
-    const std::vector<PreparedTrackClips>& prepared_tracks,
+    const PreparedProjectContext& ctx,
     double time_sec,
     uint32_t out_width,
     uint32_t out_height,
@@ -744,7 +903,7 @@ std::vector<uint8_t> render_project_frame_prepared(
     out_height = even_dim(out_height);
     std::vector<uint8_t> out(static_cast<size_t>(out_width) * out_height * 4, 0);
     if (!render_project_frame_prepared_into(
-            project, prepared_tracks, time_sec, out_width, out_height, out.data(), out.size(),
+            project, ctx, time_sec, out_width, out_height, out.data(), out.size(),
             decoder_pool, gpu, scope, allow_scrub_cache, allow_layer_fsr1, prefer_hdr16f, preloader, out_preload_hit,
             skip_captions, apply_master_vf)) {
         out.clear();
@@ -778,7 +937,7 @@ bool render_project_frame_into(
     bool* out_preload_hit,
     bool prefer_hdr16f
 ) {
-    const auto prepared = prepare_video_tracks(project);
+    const auto prepared = prepare_project_context(project);
     const bool is_preview = (std::max(out_width, out_height) <= 1280);
     const bool ok = render_project_frame_prepared_into(
         project, prepared, time_sec, out_width, out_height, dst_rgba, dst_bytes,
@@ -1254,17 +1413,131 @@ ExportResult export_project(
     const bool has_text_or_captions = has_text_clips ||
         (!use_ffmpeg_ass && project.captions.has_value() && !project.captions->hidden);
 
-    const auto prepared_tracks = prepare_video_tracks(project);
+    const auto prepared = prepare_project_context(project);
     SwsContext* rsws = nullptr;
     uint32_t rsws_cw = 0, rsws_ch = 0;
     std::vector<uint8_t> cropped;
+    std::vector<uint8_t> work_rgba;
+    std::vector<uint8_t> base_work_rgba;
     std::vector<uint8_t> master_filtered_rgba;
+    std::vector<uint8_t> last_gpu_rgba;
+    bool has_last_gpu_rgba = false;
+    bool has_emitted_new_yuv = false;
+    std::vector<CompositeLayer> prev_layers;
 
     const bool export_hdr16f = (options.color_space != ExportColorSpace::Sdr709) || project.hdr.value_or(false);
     StallGuard watchdog(std::max(0.05, options.stall_timeout_sec));
     bool video_cancelled = false;
     bool video_stalled = false;
-    uint64_t frames_encoded = 0;
+
+    const size_t frame_bytes = static_cast<size_t>(out_w) * out_h * 4;
+    struct ExportPipeSlot {
+        std::vector<uint8_t> rgba;
+        int64_t pts = 0;
+        bool reuse_prev_yuv = false;
+    };
+    constexpr size_t kPipeDepth = 3;
+    std::array<ExportPipeSlot, kPipeDepth> pipe_slots{};
+    for (auto& s : pipe_slots) s.rgba.resize(frame_bytes, 0);
+
+    std::mutex pipe_mu;
+    std::condition_variable pipe_cv;
+    std::deque<size_t> free_slots{0, 1, 2};
+    std::deque<size_t> ready_slots;
+    bool pipe_producer_done = false;
+    bool pipe_abort = false;
+    std::atomic<uint64_t> frames_encoded_atomic{0};
+
+    AVFrame* prev_yuv_ref = av_frame_alloc();
+    AVFrame* dup_yuv_ref = av_frame_alloc();
+
+    std::thread encoder_thread([&]() {
+        bool has_prev_yuv = false;
+        while (true) {
+            size_t si = 0;
+            {
+                std::unique_lock<std::mutex> lk(pipe_mu);
+                pipe_cv.wait(lk, [&]() { return pipe_abort || !ready_slots.empty() || pipe_producer_done; });
+                if (pipe_abort) break;
+                if (ready_slots.empty()) {
+                    if (pipe_producer_done) break;
+                    continue;
+                }
+                si = ready_slots.front();
+                ready_slots.pop_front();
+            }
+
+            ExportPipeSlot& slot = pipe_slots[si];
+            if (slot.reuse_prev_yuv && has_prev_yuv && prev_yuv_ref && dup_yuv_ref) {
+                av_frame_unref(dup_yuv_ref);
+                if (av_frame_ref(dup_yuv_ref, prev_yuv_ref) >= 0) {
+                    dup_yuv_ref->pts = slot.pts;
+                    avcodec_send_frame(vctx, dup_yuv_ref);
+                    write_packets(fmt, vctx, vst, pkt);
+                    av_frame_unref(dup_yuv_ref);
+                }
+            } else {
+                av_frame_make_writable(vframe);
+                const uint8_t* src_planes[4] = {slot.rgba.data(), nullptr, nullptr, nullptr};
+                int src_stride[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
+                sws_scale(vsws, src_planes, src_stride, 0, static_cast<int>(out_h), vframe->data, vframe->linesize);
+                vframe->pts = slot.pts;
+
+                if (prev_yuv_ref) {
+                    av_frame_unref(prev_yuv_ref);
+                    has_prev_yuv = (av_frame_ref(prev_yuv_ref, vframe) >= 0);
+                }
+                avcodec_send_frame(vctx, vframe);
+                write_packets(fmt, vctx, vst, pkt);
+            }
+
+            const uint64_t enc_idx = static_cast<uint64_t>(slot.pts);
+            frames_encoded_atomic.fetch_add(1, std::memory_order_relaxed);
+            watchdog.tick();
+
+            if (options.on_progress && (enc_idx % static_cast<uint64_t>(std::max(1, fps_i / 4)) == 0 || enc_idx + 1 == total_frames)) {
+                const double p_ratio = 0.03 + 0.87 * (static_cast<double>(enc_idx + 1) / static_cast<double>(total_frames));
+                options.on_progress(actx ? p_ratio : (0.03 + 0.96 * (static_cast<double>(enc_idx + 1) / static_cast<double>(total_frames))),
+                                    "Encoding video (" + chosen_enc + ")");
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(pipe_mu);
+                free_slots.push_back(si);
+            }
+            pipe_cv.notify_all();
+        }
+    });
+
+    auto acquire_free_slot = [&](size_t& out_idx) -> bool {
+        std::unique_lock<std::mutex> lk(pipe_mu);
+        while (free_slots.empty()) {
+            if (is_cancelled()) {
+                video_cancelled = true;
+                return false;
+            }
+            if (watchdog.is_stalled()) {
+                video_stalled = true;
+                return false;
+            }
+            pipe_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
+                return !free_slots.empty() || pipe_abort;
+            });
+            if (pipe_abort) return false;
+        }
+        out_idx = free_slots.front();
+        free_slots.pop_front();
+        return true;
+    };
+
+    auto push_ready_slot = [&](size_t si) {
+        {
+            std::lock_guard<std::mutex> lk(pipe_mu);
+            ready_slots.push_back(si);
+        }
+        pipe_cv.notify_all();
+    };
+
     for (uint64_t fi = 0; fi < total_frames; ++fi) {
         if (is_cancelled()) {
             video_cancelled = true;
@@ -1274,15 +1547,59 @@ ExportResult export_project(
             video_stalled = true;
             break;
         }
+        size_t si = 0;
+        if (!acquire_free_slot(si)) {
+            break;
+        }
+        ExportPipeSlot& slot = pipe_slots[si];
+        slot.pts = static_cast<int64_t>(fi);
+        slot.reuse_prev_yuv = false;
+        if (slot.rgba.size() != frame_bytes) slot.rgba.resize(frame_bytes, 0);
+
         const double t = t_start + static_cast<double>(fi) * static_cast<double>(fr.den) / static_cast<double>(fr.num);
-        std::vector<uint8_t> rgba;
-        if (needs_reframe) {
+        bool used_yuv_reuse = false;
+
+        if (!needs_reframe && !needs_upscale) {
+            if (pool.active_stream_count() > 0 && project.clips.size() > 2) {
+                pool.evict_outside_active_window(project, t, 1.5);
+            }
+            FramePinStorage pin_storage;
+            std::vector<CompositeLayer> cur_layers;
+            build_project_layers(project, prepared, t, out_w, out_h, pool, RenderLayerScope::All,
+                                 pin_storage, cur_layers, false, options.upscale_fsr1, nullptr, nullptr, use_ffmpeg_ass);
+
+            const bool layer_eq = (fi > 0) && layers_semantically_equal(prev_layers, cur_layers);
+            if (layer_eq && !master_vf_ready && has_emitted_new_yuv) {
+                // Fast path Layer A + B: identical GPU composition & no master filter -> zero-copy YUV ref reuse.
+                slot.reuse_prev_yuv = true;
+                used_yuv_reuse = true;
+                ++res.frames_reused_fastpath;
+            } else if (layer_eq && master_vf_ready && has_last_gpu_rgba) {
+                // Fast path Layer A: skip GPU render + readback, re-run only master filter (e.g. libass captions).
+                std::memcpy(slot.rgba.data(), last_gpu_rgba.data(), frame_bytes);
+                ++res.frames_reused_fastpath;
+            } else {
+                if (!gpu.compose_frame_into(cur_layers, out_w, out_h, slot.rgba.data(), frame_bytes, export_hdr16f)) {
+                    std::fill(slot.rgba.begin(), slot.rgba.end(), 0);
+                }
+                if (master_vf_ready) {
+                    if (last_gpu_rgba.size() != frame_bytes) last_gpu_rgba.resize(frame_bytes);
+                    std::memcpy(last_gpu_rgba.data(), slot.rgba.data(), frame_bytes);
+                    has_last_gpu_rgba = true;
+                }
+            }
+            for (auto& l : cur_layers) l.src_rgba = nullptr;
+            prev_layers = std::move(cur_layers);
+            if (!used_yuv_reuse) {
+                has_emitted_new_yuv = true;
+            }
+        } else if (needs_reframe) {
             // Pass 1: Render visual layers (video/image/solid) in project native aspect, crop around (reframe_x, reframe_y),
             // then scale to (out_w, out_h). Text titles & captions are separated out so narrow vertical/square exports never clip letters.
             const uint32_t rw = proj_w;
             const uint32_t rh = proj_h;
             const auto full = render_project_frame_prepared(
-                project, prepared_tracks, t, rw, rh, pool, gpu,
+                project, prepared, t, rw, rh, pool, gpu,
                 has_text_or_captions ? RenderLayerScope::VisualOnly : RenderLayerScope::All,
                 false, options.upscale_fsr1, export_hdr16f, nullptr, nullptr, use_ffmpeg_ass, false
             );
@@ -1307,11 +1624,11 @@ ExportResult export_project(
                 );
             }
             if (crop_w == out_w && crop_h == out_h) {
-                rgba = cropped;
+                std::memcpy(slot.rgba.data(), cropped.data(), frame_bytes);
             } else if (options.upscale_fsr1 && (out_w > crop_w || out_h > crop_h)) {
-                rgba = gpu.upscale_fsr1(cropped, crop_w, crop_h, out_w, out_h, 0.25f);
+                work_rgba = gpu.upscale_fsr1(cropped, crop_w, crop_h, out_w, out_h, 0.25f);
+                if (work_rgba.size() >= frame_bytes) slot.rgba.swap(work_rgba);
             } else {
-                rgba.resize(static_cast<size_t>(out_w) * out_h * 4);
                 if (!rsws || rsws_cw != crop_w || rsws_ch != crop_h) {
                     if (rsws) sws_freeContext(rsws);
                     rsws = sws_getContext(
@@ -1325,7 +1642,7 @@ ExportResult export_project(
                 if (rsws) {
                     const uint8_t* sp[4] = {cropped.data(), nullptr, nullptr, nullptr};
                     int ss[4] = {static_cast<int>(crop_w * 4), 0, 0, 0};
-                    uint8_t* dp[4] = {rgba.data(), nullptr, nullptr, nullptr};
+                    uint8_t* dp[4] = {slot.rgba.data(), nullptr, nullptr, nullptr};
                     int ds[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
                     sws_scale(rsws, sp, ss, 0, static_cast<int>(crop_h), dp, ds);
                 }
@@ -1341,50 +1658,52 @@ ExportResult export_project(
                 base_layer.has_alpha = false;
                 base_layer.src_width = out_w;
                 base_layer.src_height = out_h;
-                base_layer.src_rgba = rgba.data();
+                base_layer.src_rgba = slot.rgba.data();
                 ov_layers.push_back(base_layer);
 
-                build_project_layers(project, prepared_tracks, t, out_w, out_h, pool, RenderLayerScope::OverlayOnly,
+                build_project_layers(project, prepared, t, out_w, out_h, pool, RenderLayerScope::OverlayOnly,
                                      ov_pins, ov_layers, false, false, nullptr, nullptr, use_ffmpeg_ass);
                 if (ov_layers.size() > 1) {
-                    rgba = gpu.compose_frame(ov_layers, out_w, out_h);
+                    work_rgba = gpu.compose_frame(ov_layers, out_w, out_h);
+                    if (work_rgba.size() >= frame_bytes) slot.rgba.swap(work_rgba);
                 }
             }
-        } else if (needs_upscale) {
-            const auto base = render_project_frame_prepared(project, prepared_tracks, t, proj_w, proj_h, pool, gpu,
-                                                            RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f,
-                                                            nullptr, nullptr, use_ffmpeg_ass, false);
-            rgba = gpu.upscale_fsr1(base, proj_w, proj_h, out_w, out_h, 0.25f);
+            has_emitted_new_yuv = true;
         } else {
-            rgba = render_project_frame_prepared(project, prepared_tracks, t, out_w, out_h, pool, gpu,
-                                                 RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f,
-                                                 nullptr, nullptr, use_ffmpeg_ass, false);
+            const size_t base_bytes = static_cast<size_t>(proj_w) * proj_h * 4;
+            if (base_work_rgba.size() != base_bytes) base_work_rgba.resize(base_bytes);
+            if (render_project_frame_prepared_into(
+                    project, prepared, t, proj_w, proj_h, base_work_rgba.data(), base_bytes, pool, gpu,
+                    RenderLayerScope::All, false, options.upscale_fsr1, export_hdr16f,
+                    nullptr, nullptr, use_ffmpeg_ass, false)) {
+                work_rgba = gpu.upscale_fsr1(base_work_rgba, proj_w, proj_h, out_w, out_h, 0.25f);
+                if (work_rgba.size() >= frame_bytes) slot.rgba.swap(work_rgba);
+            }
+            has_emitted_new_yuv = true;
         }
-        if (master_vf_ready) {
+
+        if (!used_yuv_reuse && master_vf_ready) {
             const int64_t pts_us = static_cast<int64_t>(std::llround((t - t_start) * 1000000.0));
             std::string mf_err;
-            if (master_vf_session.process_frame_rgba(rgba, pts_us, master_filtered_rgba, mf_err, false) &&
-                master_filtered_rgba.size() >= static_cast<size_t>(out_w) * out_h * 4) {
-                rgba.swap(master_filtered_rgba);
+            if (master_vf_session.process_frame_rgba(slot.rgba, pts_us, master_filtered_rgba, mf_err, false) &&
+                master_filtered_rgba.size() >= frame_bytes) {
+                slot.rgba.swap(master_filtered_rgba);
             }
         }
-        av_frame_make_writable(vframe);
-        const uint8_t* src_planes[4] = {rgba.data(), nullptr, nullptr, nullptr};
-        int src_stride[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
-        sws_scale(vsws, src_planes, src_stride, 0, static_cast<int>(out_h), vframe->data, vframe->linesize);
-        vframe->pts = static_cast<int64_t>(fi);
-
-        avcodec_send_frame(vctx, vframe);
-        write_packets(fmt, vctx, vst, pkt);
-        ++frames_encoded;
-        watchdog.tick();
-
-        if (options.on_progress && (fi % static_cast<uint64_t>(std::max(1, fps_i / 4)) == 0 || fi + 1 == total_frames)) {
-            const double p_ratio = 0.03 + 0.87 * (static_cast<double>(fi + 1) / static_cast<double>(total_frames));
-            options.on_progress(actx ? p_ratio : (0.03 + 0.96 * (static_cast<double>(fi + 1) / static_cast<double>(total_frames))),
-                                "Encoding video (" + chosen_enc + ")");
-        }
+        push_ready_slot(si);
     }
+
+    {
+        std::lock_guard<std::mutex> lk(pipe_mu);
+        if (video_cancelled || video_stalled) pipe_abort = true;
+        pipe_producer_done = true;
+    }
+    pipe_cv.notify_all();
+    if (encoder_thread.joinable()) encoder_thread.join();
+
+    if (prev_yuv_ref) av_frame_free(&prev_yuv_ref);
+    if (dup_yuv_ref) av_frame_free(&dup_yuv_ref);
+    const uint64_t frames_encoded = frames_encoded_atomic.load(std::memory_order_relaxed);
     if (rsws) sws_freeContext(rsws);
     if (!video_cancelled && !video_stalled) {
         avcodec_send_frame(vctx, nullptr);

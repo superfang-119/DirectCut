@@ -1334,12 +1334,19 @@ app.whenReady().then(() => {
       console.log(`SCRUB_TEST_RESULT ${JSON.stringify(report)}`)
       forceClosingWindow = true
       setTimeout(() => {
-        folderWatcher?.unwatchAll()
-        modelManager?.cancelAll()
-        mcpServer?.stop()
-        shutdownNativeEngine()
-        app.exit(report?.ok ? 0 : 1)
-      }, 60)
+        try {
+          if (mainWin && !mainWin.isDestroyed()) mainWin.destroy()
+        } catch {
+          // ignore window destroy errors during automated scrub exit
+        }
+        setTimeout(() => {
+          folderWatcher?.unwatchAll()
+          modelManager?.cancelAll()
+          mcpServer?.stop()
+          shutdownNativeEngine()
+          app.exit(report?.ok ? 0 : 1)
+        }, 100)
+      }, 40)
       return true
     }
   )
