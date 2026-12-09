@@ -53,6 +53,14 @@ const epIdx = argv.indexOf('--endpoint')
 const EXTERNAL_ENDPOINT = epIdx >= 0 && argv[epIdx + 1] ? argv[epIdx + 1] : ''
 const sfIdx = argv.indexOf('--save-frames')
 const SAVE_FRAMES_DIR = sfIdx >= 0 && argv[sfIdx + 1] ? resolve(argv[sfIdx + 1]) : ''
+const recIdx = argv.indexOf('--record')
+const RECORD_OUTPUT = recIdx >= 0 && argv[recIdx + 1] ? resolve(argv[recIdx + 1]) : ''
+const recFpsIdx = argv.indexOf('--record-fps')
+const rawRecFps = recFpsIdx >= 0 && argv[recFpsIdx + 1] ? Number.parseInt(argv[recFpsIdx + 1], 10) : 30
+const RECORD_FPS = Number.isFinite(rawRecFps) ? Math.max(15, Math.min(60, rawRecFps)) : 30
+const RECORD_STOP_PATH = RECORD_OUTPUT ? `${RECORD_OUTPUT}.stop` : ''
+const RECORD_DONE_PATH = RECORD_OUTPUT ? `${RECORD_OUTPUT}.done` : ''
+const RECORD_META_PATH = RECORD_OUTPUT ? `${RECORD_OUTPUT}.meta.json` : ''
 
 const results = []
 let passed = 0
@@ -203,10 +211,43 @@ async function launchIsolatedDesktop(extraEnv = {}) {
   const userDataDir = join(tmpdir(), `directcut_mcp_userdata_${Date.now()}`)
   mkdirSync(userDataDir, { recursive: true })
 
+  if (RECORD_OUTPUT) {
+    mkdirSync(dirname(RECORD_OUTPUT), { recursive: true })
+    for (const f of [RECORD_OUTPUT, RECORD_META_PATH, RECORD_DONE_PATH, RECORD_STOP_PATH]) {
+      try {
+        rmSync(f, { force: true })
+      } catch {
+        // ignore pre-clean errors
+      }
+    }
+    writeFileSync(
+      join(userDataDir, 'app-settings.json'),
+      JSON.stringify({ language: 'zh-CN', theme: 'dark', timeStyle: 'timecode', autoSave: false, hideMagic: false }, null, 2),
+      'utf8'
+    )
+  }
+
+  const childEnv = {
+    ...process.env,
+    DIRECTCUT_ALLOW_MULTI_INSTANCE: '1',
+    DIRECTCUT_NO_QUIT_PROMPT: '1',
+    ...extraEnv,
+    ...(RECORD_OUTPUT
+      ? {
+          DIRECTCUT_RECORD_OUTPUT: RECORD_OUTPUT,
+          DIRECTCUT_RECORD_FPS: String(RECORD_FPS),
+          DIRECTCUT_RECORD_WIDTH: '1600',
+          DIRECTCUT_RECORD_HEIGHT: '900',
+          DIRECTCUT_RECORD_STOP_FILE: RECORD_STOP_PATH
+        }
+      : {})
+  }
+  delete childEnv.ELECTRON_RUN_AS_NODE
+
   const child = spawn(electronBin, ['.', `--user-data-dir=${userDataDir}`], {
     cwd: DESKTOP_DIR,
     shell: process.platform === 'win32',
-    env: { ...process.env, ...extraEnv },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe']
   })
 
@@ -236,6 +277,39 @@ async function launchIsolatedDesktop(extraEnv = {}) {
   // Allow renderer window to finish mounting IPC handlers before firing 0ms burst tests.
   await sleep(1200)
   return { child, endpoint, userDataDir }
+}
+
+async function stopNativeScreencast() {
+  if (!RECORD_OUTPUT) return null
+  if (existsSync(RECORD_DONE_PATH)) {
+    let meta = null
+    try {
+      meta = JSON.parse(readFileSync(RECORD_META_PATH, 'utf8'))
+    } catch {
+      // ignore meta parse error
+    }
+    try { rmSync(RECORD_STOP_PATH, { force: true }) } catch {}
+    try { rmSync(RECORD_DONE_PATH, { force: true }) } catch {}
+    return meta
+  }
+  await sleep(500)
+  writeFileSync(RECORD_STOP_PATH, 'stop\n', 'utf8')
+  const deadline = Date.now() + 25000
+  while (Date.now() < deadline) {
+    if (existsSync(RECORD_DONE_PATH)) break
+    await sleep(120)
+  }
+  let meta = null
+  if (existsSync(RECORD_META_PATH)) {
+    try {
+      meta = JSON.parse(readFileSync(RECORD_META_PATH, 'utf8'))
+    } catch {
+      // ignore meta parse error
+    }
+  }
+  try { rmSync(RECORD_STOP_PATH, { force: true }) } catch {}
+  try { rmSync(RECORD_DONE_PATH, { force: true }) } catch {}
+  return meta
 }
 
 function killSpawnedDesktop(child) {
@@ -4496,6 +4570,17 @@ async function main() {
       }
     }
     if (spawned) {
+      if (RECORD_OUTPUT) {
+        console.log('[MCP-SelfTest] Stopping native GPU screencast...')
+        const recMeta = await stopNativeScreencast()
+        if (recMeta) {
+          console.log(
+            `[MCP-SelfTest] Screencast saved: ${recMeta.outputPath} (${recMeta.width}x${recMeta.height}, ${recMeta.encoder}, target=${recMeta.targetFps}fps, written=${recMeta.writtenFrames}, unique=${recMeta.uniqueGpuFrames}, captureFps=${recMeta.effectiveCaptureFps}, dropped=${recMeta.droppedBackpressure}, ffmpegRc=${recMeta.ffmpegExitCode})`
+          )
+        } else {
+          console.warn(`[MCP-SelfTest] Screencast meta not found at ${RECORD_META_PATH}`)
+        }
+      }
       killSpawnedDesktop(spawned.child)
       if (!KEEP_ARTIFACTS && spawned.userDataDir) {
         try {
