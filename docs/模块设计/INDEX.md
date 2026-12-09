@@ -9,6 +9,7 @@
 - [06-Editroom-AI操作特色动画与蜂群演出架构.md](06-Editroom-AI操作特色动画与蜂群演出架构.md) — **Editroom 5 大 AI 动画子系统 1:1 复刻架构**（`MagicThinking` 挖孔暗幕/扫描/点阵/蚂蚁线幽灵、`MagicShow` 14–64 黄金角蜂群与 4 大道具、`Performer` + `AgentPresence` 12s 呼吸停泊、顶栏活态动词流/`MagicNotePopover` 与 C++20/Main/Preload 零阻塞异步契约）
 - [07-DirectCut-v2.0.0-Wave2原生引擎与82工具MCP架构设计.md](07-DirectCut-v2.0.0-Wave2原生引擎与82工具MCP架构设计.md) — **`DirectCut v2.0.0`（Wave 2）原生引擎与 82 工具 MCP 架构设计**：`fx_post.wgsl` 18 特效 + 16 电影级转场（SDR/HDR16F 双通）+ 14 胶片 Look + 18 爆款字幕模板/胶囊/5 动效/3×3 锚点/CJK 断行/UTF-16 djb2 双语指纹 + 9 属性贝塞尔 de Casteljau 分裂 + `FlexCrop`/`BackgroundFill`/8 布局/Auto-Reframe + `18×32` 单调栈安全区 & 两级金字塔 NCC 追踪 + 多机位三级同步（局部零均值 Pearson+能量门控）与可逆切机位 + `Slip` 滑移 + `#78–#82` 协议契约
 - [FFmpeg原生集成与电影级渲染管线设计.md](FFmpeg原生集成与电影级渲染管线设计.md) — **FFmpeg 9.1 LGPL 原生集成与电影级渲染管线设计**：`libavfilter` 6 套 LGPL 预设与 RGBA/48kHz 零漂移滤波、`libass` `cinema_clean` 单行字幕、闭式 `compute_pixel_slot_placement`、4× 超采样 `alimiter` 防 AAC MDCT 过冲（`<= -1.3 dBTP`）、`#83 ffmpeg_filter` 协议及 EP-Tech05 747.5s 全长复刻 A/B 验收实测
+- [08-DirectCut-12种专业文字动效引擎与MCP架构设计.md](08-DirectCut-12种专业文字动效引擎与MCP架构设计.md) — **12 种专业文字动效引擎与 MCP 架构设计**：4 大类 12 种预设（遮罩浮现/虚焦清晰/字距呼吸/弹性坠落/急速缩放/重点划线/逐字渐显/波浪律动/描边转实心/交错滑切/水平分割/宽窄形变）、Windows GDI+ 矢量与预乘 ROI 模糊、UTF-16 安全拆字、60Hz 量化桶与 `.room` 零污染稀疏序列化、5 标签画廊与 `add_title`/`set_title_style` MCP 控制契约
 
 ## 未完成
-- `DirectCut v2.0.0`（Wave 2）全部核心架构与模块设计文档已归档完毕。
+- `DirectCut v1.0.0+` 全部核心架构与模块设计文档已归档完毕。

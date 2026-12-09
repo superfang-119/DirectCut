@@ -122,9 +122,15 @@
 
 <div align="center">
 
-<img src="docs/assets/features-showcase.jpg" alt="DirectCut 核心界面展示 —— 多智能体群飞入轨、4标签 GPU 实时特效画廊、多层画中画合成、9:16 竖屏 Auto-Reframe" width="100%" />
+<img src="docs/assets/features-showcase.jpg" alt="DirectCut 核心界面展示 —— 多智能体群飞入轨、5标签 GPU 实时特效与文字动效画廊、多层画中画合成、9:16 竖屏 Auto-Reframe" width="100%" />
 
-<sub><em>顺时针四格展示：AI 多智能体群飞落位与 Ghost Clips · 4 标签 GPU 实时特效与转场画廊 · 9:16 竖屏避脸重构预览 · 多层画中画与动态对比成片。</em></sub>
+<sub><em>顺时针四格展示：AI 多智能体群飞落位与 Ghost Clips · 5 标签 GPU 实时特效与文字动效画廊 · 9:16 竖屏避脸重构预览 · 多层画中画与动态对比成片。</em></sub>
+
+<br /><br />
+
+<img src="docs/assets/text-animations-12-grid.jpg" alt="DirectCut 12 种专业文字动效实机渲染总览 —— 遮罩浮现、虚焦清晰、字距呼吸、弹性坠落、急速缩放、重点划线、逐字渐显、波浪律动、描边转实心、交错滑切、水平分割、宽窄形变" width="100%" />
+
+<sub><em>C++20 原生光栅 + `h264_nvenc` 1080p60 实机导出 12 种文字动效总览（高级感入场 / 制造冲击力 / 时尚律动 / 专业切换，4 大类 × 3）。</em></sub>
 
 </div>
 
@@ -136,6 +142,7 @@
 - **18 套 WGSL 实时特效栈**（`fx_post.wgsl`），未启用特效片段自动零通道旁路
 - **16 种电影级转场** & **14 套胶片色彩公式 Look** + `.cube` 3D LUT（32³ / 64³）
 - **19 套爆款字幕预设**：圆角胶囊底板、5 种帧确定性动效、CJK 语义换行、`libass` 对齐及 UTF-16 `djb2` 双语指纹防错标
+- **12 种专业文字动效（4 大类 × 3）**：遮罩浮现、虚焦清晰、字距呼吸、弹性坠落、急速缩放、重点划线、逐字渐显、波浪律动、描边转实心、交错滑切、水平分割、宽窄形变；支持 60Hz 量化缓存、`.room` 无污染稀疏保存、5 标签实时画廊与 MCP（`add_title` / `set_title_style`）全参数驱动
 - **9 属性立方贝塞尔关键帧**：支持超调曲线精确 `de Casteljau` 无损拆分
 - **FlexCrop / 背景填充 / 8 套布局模板**、动态 **Auto-Reframe**、**`18×32` 单调栈避脸安全区**、双阶段 **NCC 目标追踪**、**三级多机位同步切换**与 **`Y` 键双屏 Slip**
 
@@ -214,11 +221,11 @@ flowchart LR
 | 1 | **4K 三层 GPU 实时合成** | `pnpm bench` | **`4.23 ms / 236.52 fps`**（`p50 = 4.13 ms`，24 槽静态纹理缓存，较 Staging Ring 基线提速 `2.20×`） | **PASS** |
 | 2 | **1080p SPSC 双线程导出** | `pnpm bench` | 静态零重绘快路径：**`319.56 fps`**（`469.39 ms` / 150 帧）；动态 + 32³ LUT：**`108.16 fps`**（`h264_nvenc`） | **PASS** |
 | 3 | **O(log N) 字幕二分查表** | `pnpm bench` | 400 条字幕 × 1,000 次查表耗时 **`0.23 ms`**（单次 `0.23 μs`，提速 `5.10×`） | **PASS** |
-| 4 | **C++20 原生无头自测** | `pnpm selftest` | **271 / 271 通过，0 失败**（含 10 项 `PROP.*` 属性测试 + 3 项 `PERF.*` 性能回归） | **PASS** |
+| 4 | **C++20 原生无头自测** | `pnpm selftest` | **274 / 274 通过，0 失败**（含 10 项 `PROP.*`、3 项 `PERF.*` 与 12 动效 `TEXT_ANIM.*` 回归） | **PASS** |
 | 5 | **色卡与 10-bit HDR 往返** | `pnpm format-check` | `Film print` 32³ LUT `MAE = 0.3093`, `max_abs_err = 1/255`；H.264/HEVC 16:9 & 9:16 + 10-bit HLG/PQ | **PASS** |
-| 6 | **前端单测、类型与打包** | `pnpm test:unit && pnpm typecheck && pnpm build` | **59 / 59 通过，0 失败**（24 套件，含 6 项 TS 属性测试）· **0 TS 错误** | **PASS** |
-| 7 | **真实 HTTP MCP 83/83 端到端** | `pnpm test:mcp` / `pnpm test:mcp:full` | 标准 **82 / 82** & 全量 **85 / 85**；强制 **`called=83/83 missing=none`** + NVENC / 9:16 / ProRes / HLG | **PASS** |
-| 8 | **Electron CDP 点击级 UI 验收** | `pnpm test:ui` | **14 / 14 通过**；真实鼠标点击/键盘/截屏校验（**0 异常 / 0 控制台报错**） | **PASS** |
+| 6 | **前端单测、类型与打包** | `pnpm test:unit && pnpm typecheck && pnpm build` | **60 / 60 通过，0 失败**（24 套件，含 6 项 TS 属性测试与 12 动效单测）· **0 TS 错误** | **PASS** |
+| 7 | **真实 HTTP MCP 83/83 端到端** | `pnpm test:mcp` / `pnpm test:mcp:full` | **83 / 83 通过**；强制 **`called=83/83 missing=none`**（含 12 种文字动效）+ NVENC / 9:16 / ProRes / HLG | **PASS** |
+| 8 | **Electron CDP 点击级 UI 验收** | `pnpm test:ui` | **14 / 14 通过**；5 标签画廊（`text_anim=12`）与真实点击/截屏校验（**0 异常 / 0 控制台报错**） | **PASS** |
 | 9 | **发布预检与 Windows 打包** | `pnpm release:dry-run` | **`DRY-RUN OK (v1.0.0)`** · NSIS 安装包（`162 MiB`）+ 便携版（`146 MiB`）+ `SHA256SUMS.txt` | **PASS** |
 
 ---
@@ -292,7 +299,7 @@ DirectCut 主体采用 **MIT License**；FFmpeg 9.1 严格采用纯 **LGPL 2.1+*
 ## 📄 开源协议、分类文档与致谢
 
 - **开源协议**：[MIT License](LICENSE)。FFmpeg 9.1 共享库依据 GNU LGPL 2.1+ 动态链接并独立随包分发。
-- **工程与测试文档**：按需求 / 计划 / 模块设计 / 测试 / 总结 / 培训六大目录维护，总入口见 [docs/INDEX.md](docs/INDEX.md)（可重点查阅 [四阶段深度优化总报告](docs/总结/20-DirectCut四阶段深度工程优化总报告.md)、[隐式不变量形式化证明与属性测试报告](docs/测试/21-DirectCut系统隐式不变量形式化证明与属性测试报告.md) 与 [热路径极限加速实测基准报告](docs/测试/22-DirectCut热路径极限加速实测基准报告.md)）。
+- **工程与测试文档**：按需求 / 计划 / 模块设计 / 测试 / 总结 / 培训六大目录维护，总入口见 [docs/INDEX.md](docs/INDEX.md)（可重点查阅 [四阶段深度优化总报告](docs/总结/20-DirectCut四阶段深度工程优化总报告.md)、[12 种专业文字动效架构设计](docs/模块设计/08-DirectCut-12种专业文字动效引擎与MCP架构设计.md)、[12 种文字动效双轨与 1080p60 实拍验收报告](docs/测试/23-DirectCut-12种专业文字动效双轨自测与1080p60实拍验收报告.md)、[隐式不变量形式化证明与属性测试报告](docs/测试/21-DirectCut系统隐式不变量形式化证明与属性测试报告.md) 与 [热路径极限加速实测基准报告](docs/测试/22-DirectCut热路径极限加速实测基准报告.md)）。
 - **致谢**：远端仓库 `https://github.com/superfang-119/DirectCut`，致敬 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT）开创了 `.room` 单文件开放剪辑格式。
 
 <div align="center">

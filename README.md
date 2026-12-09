@@ -122,9 +122,15 @@ Launch DirectCut Desktop (its built-in MCP server starts automatically on loopba
 
 <div align="center">
 
-<img src="docs/assets/features-showcase.jpg" alt="DirectCut Features — Multi-agent Ghost Clips, Live GPU Visual Gallery (18 FX / 16 Transitions / 14 Looks / 8 Layouts), Multi-layer PiP & Captions, 9:16 Auto-Reframe" width="100%" />
+<img src="docs/assets/features-showcase.jpg" alt="DirectCut Features — Multi-agent Ghost Clips, Live GPU Visual Gallery (18 FX / 16 Transitions / 14 Looks / 8 Layouts / 12 Text Animations), Multi-layer PiP & Captions, 9:16 Auto-Reframe" width="100%" />
 
-<sub><em>Clockwise from top-left: Multi-agent Ghost Clips timeline orchestration · 4-tab GPU Visual Gallery · 9:16 Auto-Reframe & Safe Zones · Multi-layer PiP & dynamic comparison overlay.</em></sub>
+<sub><em>Clockwise from top-left: Multi-agent Ghost Clips timeline orchestration · 5-tab GPU Visual Gallery · 9:16 Auto-Reframe & Safe Zones · Multi-layer PiP & dynamic comparison overlay.</em></sub>
+
+<br /><br />
+
+<img src="docs/assets/text-animations-12-grid.jpg" alt="DirectCut 12 Pro Text Animations — Mask Reveal, Blur Reveal, Tracking Expand, Bounce Drop, Rapid Zoom, Highlight Underline, Char Stagger, Wave Motion, Outline Fill, Cross Slide, Slice Split, Width Morph" width="100%" />
+
+<sub><em>Native C++20 1080p60 render of all 12 built-in pro text animations across 4 categories (Entrance, Impact, Stylish, Transition).</em></sub>
 
 </div>
 
@@ -136,6 +142,7 @@ Launch DirectCut Desktop (its built-in MCP server starts automatically on loopba
 - **18 WGSL Post FX Stack** (`fx_post.wgsl`) with zero-pass bypass when unused
 - **16 Cinematic GPU Transitions** & **14 Film Formula Looks** + `.cube` 3D LUT (32³ / 64³)
 - **19 Viral Caption Presets** with rounded pills, 5 frame-deterministic motions, semantic CJK wrapping, `libass` parity, and UTF-16 `djb2` bilingual fingerprint
+- **12 Pro Text Animations (4 Categories × 3)**: Mask Reveal, Blur Reveal, Tracking Expand, Bounce Drop, Rapid Zoom, Highlight Underline, Char Stagger, Wave Motion, Outline Fill, Cross Slide, Slice Split, and Width Morph — native 60Hz cached vector rasterizer, CSS gallery tab (`text_anim`), inspector controls & full MCP control via `add_title` / `set_title_style`
 - **9-Property Cubic Bezier Keyframes** with exact overshoot-safe `de Casteljau` clip splitting
 - **FlexCrop / BackgroundFill / 8 Layouts** + dynamic **Auto-Reframe**, **`18×32` Monotone-Stack Safe Zones**, two-stage **NCC Tracking**, **3-Stage Multicam Sync**, and **`Y`-key 2-Up Slip**
 
@@ -214,11 +221,11 @@ Measured on Windows 11 x64 (`NVIDIA RTX PRO 6000 Blackwell Workstation Edition [
 | 1 | **4K 3-Layer GPU Compositing** | `pnpm bench` | **`4.23 ms / 236.52 fps`** (`p50 = 4.13 ms`, 24-slot static tex cache, `2.20×` over ring baseline) | **PASS** |
 | 2 | **1080p SPSC Pipeline Export** | `pnpm bench` | Static fast-path: **`319.56 fps`** (`469.39 ms` / 150f); Dynamic + 32³ LUT: **`108.16 fps`** (`h264_nvenc`) | **PASS** |
 | 3 | **O(log N) Caption Lookup** | `pnpm bench` | 400 cues × 1,000 queries in **`0.23 ms`** (`0.23 μs/lookup`, `5.10×` speedup) | **PASS** |
-| 4 | **C++20 Headless Self-Test** | `pnpm selftest` | **271 / 271 passed, 0 failed** (incl. 10 PRNG `PROP.*` + 3 `PERF.*` regression suites) | **PASS** |
+| 4 | **C++20 Headless Self-Test** | `pnpm selftest` | **274 / 274 passed, 0 failed** (incl. 10 `PROP.*`, 3 `PERF.*` & 12-Preset `TEXT_ANIM.*` suites) | **PASS** |
 | 5 | **Color Card & HDR10 Matrix** | `pnpm format-check` | Film print 32³ LUT `MAE = 0.3093`, `max_abs_err = 1/255`; H.264/HEVC 16:9 & 9:16 + 10-bit HLG/PQ | **PASS** |
-| 6 | **Desktop Unit & Typecheck** | `pnpm test:unit && pnpm typecheck && pnpm build` | **59 / 59 passed, 0 failed** (24 suites, incl. 6 TS property-test suites) · **0 TS errors** | **PASS** |
-| 7 | **Live HTTP MCP E2E (83/83)** | `pnpm test:mcp` / `pnpm test:mcp:full` | Standard **82 / 82** & Full **85 / 85**; **`called=83/83 missing=none`** + NVENC, 9:16, ProRes, HLG | **PASS** |
-| 8 | **CDP Click-Level Desktop UI** | `pnpm test:ui` | **14 / 14 passed**; real Electron clicks/keys/screenshots (**0 exceptions / 0 console errors**) | **PASS** |
+| 6 | **Desktop Unit & Typecheck** | `pnpm test:unit && pnpm typecheck && pnpm build` | **60 / 60 passed, 0 failed** (24 suites, incl. 6 TS property-test suites) · **0 TS errors** | **PASS** |
+| 7 | **Live HTTP MCP E2E (83/83)** | `pnpm test:mcp` / `pnpm test:mcp:full` | **83 / 83 passed** (**`called=83/83 missing=none`**, incl. 12 Pro Text Animations) + NVENC / 9:16 / ProRes / HLG | **PASS** |
+| 8 | **CDP Click-Level Desktop UI** | `pnpm test:ui` | **14 / 14 passed**; 5-tab Visual Gallery (`text_anim=12`) & real clicks (**0 exceptions / 0 console errors**) | **PASS** |
 | 9 | **Release Preflight & Packaging** | `pnpm release:dry-run` | **`DRY-RUN OK (v1.0.0)`** · NSIS Setup (`162 MiB`) + Portable (`146 MiB`) + `SHA256SUMS.txt` verified | **PASS** |
 
 ---
@@ -292,7 +299,7 @@ DirectCut itself is MIT-licensed. FFmpeg 9.1 is dynamically linked using LGPL 2.
 ## 📄 License, Documentation & Credits
 
 - **License**: MIT License — see [LICENSE](LICENSE). FFmpeg 9.1 shared libraries are dynamically linked outside `app.asar` under GNU LGPL 2.1+.
-- **Documentation**: Browse categorized engineering reports, architecture specs, and formal verification notes in [docs/INDEX.md](docs/INDEX.md) (see [Summary Report](docs/总结/20-DirectCut四阶段深度工程优化总报告.md), [Formal Invariants & Property Tests](docs/测试/21-DirectCut系统隐式不变量形式化证明与属性测试报告.md), and [Hot-Path Benchmarks](docs/测试/22-DirectCut热路径极限加速实测基准报告.md)).
+- **Documentation**: Browse categorized engineering reports, architecture specs, and formal verification notes in [docs/INDEX.md](docs/INDEX.md) (see [Summary Report](docs/总结/20-DirectCut四阶段深度工程优化总报告.md), [12 Pro Text Animations Architecture](docs/模块设计/08-DirectCut-12种专业文字动效引擎与MCP架构设计.md), [12-Animation E2E & 1080p60 Report](docs/测试/23-DirectCut-12种专业文字动效双轨自测与1080p60实拍验收报告.md), [Formal Invariants & Property Tests](docs/测试/21-DirectCut系统隐式不变量形式化证明与属性测试报告.md), and [Hot-Path Benchmarks](docs/测试/22-DirectCut热路径极限加速实测基准报告.md)).
 - **Inspiration**: Built with gratitude toward [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT) for pioneering the `.room` open editing paradigm.
 
 <div align="center">
