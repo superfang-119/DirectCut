@@ -1,6 +1,6 @@
 # DirectCut `v2.0.0`
 
-[![Cross-Platform CI](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/OpenEditroom/actions/workflows/ci-cross-platform.yml)
+[![Cross-Platform CI](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml)
 [![Release: v2.0.0](https://img.shields.io/badge/Version-v2.0.0-ff4a1c.svg)](docs/总结/18-DirectCut-v2.0.0-Wave2视觉特效多机位与82工具终极升级总结.md)
 [![MCP Tools: 82/82](https://img.shields.io/badge/MCP%20Tools-82%2F82%20(100%25)-10b981.svg)](docs/模块设计/07-DirectCut-v2.0.0-Wave2原生引擎与82工具MCP架构设计.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -118,4 +118,4 @@ pnpm dist:win
 
 MIT License — see [LICENSE](LICENSE).
 FFmpeg 9.1 LGPL shared libraries are dynamically linked and distributed as standalone files outside ASAR with their accompanying LGPL 2.1+ license notice.
-Repository remote remains `https://github.com/superfang-119/OpenEditroom`. Inspired by [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT).
+Repository: `https://github.com/superfang-119/DirectCut`. Inspired by [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT).

@@ -1137,10 +1137,10 @@ describe('v1.7.0 release.mjs version parity, signing gate & update metadata gene
       releaseDate: '2026-12-08T15:00:00Z',
       items: [winItem, macItem]
     })
-    assert.equal(DEFAULT_RELEASE_REPO_SLUG, 'superfang-119/OpenEditroom')
+    assert.equal(DEFAULT_RELEASE_REPO_SLUG, 'superfang-119/DirectCut')
     assert.ok(xml.includes('<title>DirectCut Updates</title>'))
     assert.ok(xml.includes('<title>DirectCut 1.8.0 (windows)</title>'))
-    assert.ok(xml.includes('https://github.com/superfang-119/OpenEditroom/releases'))
+    assert.ok(xml.includes('https://github.com/superfang-119/DirectCut/releases'))
     assert.ok(xml.includes('<sparkle:version>1.8.0</sparkle:version>'))
     assert.ok(xml.includes(`sparkle:sha256="${winItem.sha256}"`))
     assert.ok(xml.includes('<sparkle:os>macos</sparkle:os>'))
@@ -1191,7 +1191,7 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
     assert.equal(about.ok, true)
     assert.equal(about.app_name, 'DirectCut')
     assert.equal(about.name, 'DirectCut')
-    assert.equal(about.repository, 'https://github.com/superfang-119/OpenEditroom')
+    assert.equal(about.repository, 'https://github.com/superfang-119/DirectCut')
     assert.equal(about.version, '2.0.0')
     assert.equal(about.mcp_tools, 83)
     assert.equal(about.ffmpeg_lgpl_dynamic, true)
@@ -1236,11 +1236,11 @@ describe('v1.8.0 Desktop MCP bridge helpers & shared registry mirror', () => {
 })
 
 describe('Phase 0 DirectCut brand constants & backward-compatible migration helpers', () => {
-  it('exposes DirectCut identity while keeping GitHub release slug stable', () => {
+  it('exposes DirectCut identity and DirectCut GitHub release slug', () => {
     assert.equal(BRAND_NAME, 'DirectCut')
     assert.equal(BRAND_SLUG, 'directcut')
     assert.equal(BRAND_APP_ID, 'app.directcut.desktop')
-    assert.equal(BRAND_REPO_SLUG, 'superfang-119/OpenEditroom')
+    assert.equal(BRAND_REPO_SLUG, 'superfang-119/DirectCut')
     assert.equal(BRAND_MCP_BUILTIN_NAME, 'directcut-builtin')
   })
 

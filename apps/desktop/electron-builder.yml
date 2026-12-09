@@ -189,5 +189,5 @@ linux:
 publish:
   provider: github
   owner: superfang-119
-  repo: OpenEditroom
+  repo: DirectCut
   releaseType: release

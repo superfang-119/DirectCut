@@ -1,6 +1,6 @@
 # DirectCut 项目级工程与验收铁律（Workspace Rules）
 
-凡在本仓库（**`DirectCut`**，原 OpenEditroom，远端仓库 `https://github.com/superfang-119/OpenEditroom`）进行任何功能开发、Bug 修复、渲染/音频修改或桌面端改版，必须严格遵守以下交付门禁：
+凡在本仓库（**`DirectCut`**，原 OpenEditroom，远端仓库 `https://github.com/superfang-119/DirectCut`）进行任何功能开发、Bug 修复、渲染/音频修改或桌面端改版，必须严格遵守以下交付门禁：
 
 ## 1. 强制双轨自测门禁（缺一不可，提交前必跑）
 每次开发或修改完功能后，**必须在本地真机通过以下全套自测后方可提交与汇报完成**：

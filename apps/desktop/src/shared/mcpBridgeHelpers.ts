@@ -138,7 +138,7 @@ export function buildMcpAboutPayload(
     license: 'MIT (App & Core) / GNU LGPL 2.1+ (Dynamically-linked FFmpeg 9.1)',
     ffmpeg_lgpl_dynamic: true,
     ffmpeg_compliance: 'Dynamically linked LGPL 2.1+ shared FFmpeg libraries (no GPL/libx264/libx265 bundled).',
-    repository: 'https://github.com/superfang-119/OpenEditroom',
+    repository: 'https://github.com/superfang-119/DirectCut',
     engine: engine ?? { addonLoaded: false, version }
   }
 }

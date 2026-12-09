@@ -148,7 +148,7 @@ export function computeBufferDigests(buf) {
   return { sha256, sha512Base64, size: buf.byteLength }
 }
 
-export const DEFAULT_RELEASE_REPO_SLUG = 'superfang-119/OpenEditroom'
+export const DEFAULT_RELEASE_REPO_SLUG = 'superfang-119/DirectCut'
 
 /**
  * Maps release target platform to electron-updater's canonical per-platform metadata filename.

@@ -7,7 +7,7 @@ export const BRAND_NAME = 'DirectCut'
 export const BRAND_SLUG = 'directcut'
 export const BRAND_APP_ID = 'app.directcut.desktop'
 export const BRAND_REPO_OWNER = 'superfang-119'
-export const BRAND_REPO_NAME = 'OpenEditroom'
+export const BRAND_REPO_NAME = 'DirectCut'
 export const BRAND_REPO_SLUG = `${BRAND_REPO_OWNER}/${BRAND_REPO_NAME}`
 export const BRAND_MCP_BUILTIN_NAME = 'directcut-builtin'
 

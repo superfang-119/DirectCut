@@ -1885,7 +1885,7 @@ nlohmann::json McpEngine::execute_tool_locked(
                 {"mcp_tools", tool_definitions().size()},
                 {"engine", "C++20 + wgpu-native WGSL + FFmpeg 9.1 LGPL 2.1+ + miniaudio + dynamic ONNX Runtime"},
                 {"ffmpeg_compliance", "Dynamically linked LGPL 2.1+ shared FFmpeg libraries (no GPL/libx264/libx265 bundled)."},
-                {"repository", "https://github.com/superfang-119/OpenEditroom"}
+                {"repository", "https://github.com/superfang-119/DirectCut"}
             });
         }
         if (action == "check") {
