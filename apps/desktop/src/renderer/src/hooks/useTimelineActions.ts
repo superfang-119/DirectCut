@@ -51,7 +51,7 @@ export interface SharedClipClipboard {
   assets: MediaAsset[]
 }
 
-function findAvailableVideoTrack(p: Project, start: number, duration: number, preferOverlay = false): string {
+export function findAvailableVideoTrack(p: Project, start: number, duration: number, preferOverlay = false): string {
   const tracks = p.videoTracks
   const startIdx = preferOverlay && tracks.length > 1 ? 1 : 0
   for (let i = startIdx; i < tracks.length; i++) {

@@ -1,4 +1,10 @@
 import React from 'react'
+import {
+  TEXT_ANIMATION_CATEGORIES,
+  TEXT_ANIMATION_PRESET_MAP,
+  TEXT_ANIMATION_PRESETS,
+  type TextAnimationId
+} from '../../../shared/wave2Catalog'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import type { Clip, RGBA, TextOutline, TextShadow, TextStyle } from '../types/project'
@@ -380,6 +386,116 @@ export const TextInspectorSection: React.FC<TextInspectorProps> = ({
           </div>
         </>
       )}
+
+      <div style={{ borderTop: '1px solid var(--stroke)', marginTop: 10, paddingTop: 8 }}>
+        <div className="section-label" style={{ marginBottom: 6 }}>
+          {language.startsWith('zh') ? '文字动效 (12 选)' : 'Text Animation (12 Presets)'}
+        </div>
+        <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
+          <span style={{ color: 'var(--text-dim)' }}>{language.startsWith('zh') ? '动效预设' : 'Preset'}</span>
+          <select
+            className="inspector-select"
+            data-testid="inspector-text-anim-select"
+            value={text.animation ?? 'none'}
+            onChange={(e) => {
+              const nextId = e.target.value as TextAnimationId
+              if (nextId === 'none') {
+                updateText({ animation: undefined, animationLoop: undefined }, true)
+                return
+              }
+              const def = TEXT_ANIMATION_PRESET_MAP[nextId]
+              updateText(
+                {
+                  animation: nextId,
+                  animationDuration: text.animationDuration ?? def?.defaultDuration ?? 0.75,
+                  ...(def?.accentRgba && !text.animationAccent ? { animationAccent: def.accentRgba } : {}),
+                  ...(nextId === 'cross_slide' && !text.secondaryText ? { secondaryText: 'NEXT' } : {})
+                },
+                true
+              )
+            }}
+          >
+            <option value="none">{language.startsWith('zh') ? '无动效 (静止)' : 'None (Static)'}</option>
+            {TEXT_ANIMATION_CATEGORIES.map((cat) => (
+              <optgroup key={cat.id} label={language.startsWith('zh') ? cat.nameZh : cat.nameEn}>
+                {TEXT_ANIMATION_PRESETS.filter((p) => p.category === cat.id).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {language.startsWith('zh') ? `${p.nameZh} (${p.nameEn})` : p.nameEn}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        </div>
+
+        {text.animation && text.animation !== 'none' && (
+          <>
+            <div className="param-row">
+              <span style={{ color: 'var(--text-dim)' }}>{language.startsWith('zh') ? '时长' : 'Duration'}</span>
+              <input
+                type="range"
+                min={0.15}
+                max={3.0}
+                step={0.05}
+                value={text.animationDuration ?? TEXT_ANIMATION_PRESET_MAP[text.animation]?.defaultDuration ?? 0.75}
+                onChange={(e) => updateText({ animationDuration: Number(e.target.value) })}
+                onMouseUp={onCommit}
+              />
+              <ParamValueInput
+                value={Number((text.animationDuration ?? 0.75).toFixed(2))}
+                min={0.15}
+                max={5.0}
+                step={0.05}
+                display={`${(text.animationDuration ?? 0.75).toFixed(2)}s`}
+                language={language}
+                onChange={(v) => updateText({ animationDuration: v })}
+                onCommit={onCommit}
+              />
+            </div>
+
+            <div className="inspector-subrow">
+              <label className="inspector-check">
+                <input
+                  type="checkbox"
+                  checked={Boolean(text.animationLoop)}
+                  onChange={(e) => updateText({ animationLoop: e.target.checked }, true)}
+                />
+                <span>{language.startsWith('zh') ? '循环播放' : 'Loop Animation'}</span>
+              </label>
+              {(text.animation === 'highlight_underline' ||
+                text.animation === 'outline_fill' ||
+                text.animation === 'slice_split') && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontSize: 10, color: 'var(--text-dim)' }}>
+                    {language.startsWith('zh') ? '强调色' : 'Accent'}
+                  </span>
+                  <input
+                    type="color"
+                    className="color-picker-input"
+                    value={rgbaToHex(text.animationAccent ?? { r: 1, g: 0.84, b: 0.12, a: 1 })}
+                    onChange={(e) => updateText({ animationAccent: hexToRgba(e.target.value, 1) })}
+                    onBlur={onCommit}
+                  />
+                </div>
+              )}
+            </div>
+
+            {text.animation === 'cross_slide' && (
+              <div className="param-row" style={{ gridTemplateColumns: '64px 1fr', marginTop: 4 }}>
+                <span style={{ color: 'var(--text-dim)' }}>{language.startsWith('zh') ? '切换文案' : 'Next Text'}</span>
+                <input
+                  type="text"
+                  className="inspector-input"
+                  value={text.secondaryText ?? ''}
+                  placeholder="NEXT"
+                  onChange={(e) => updateText({ secondaryText: e.target.value })}
+                  onBlur={onCommit}
+                />
+              </div>
+            )}
+          </>
+        )}
+      </div>
     </div>
   )
 }

@@ -3,15 +3,19 @@ import {
   FILM_LOOK_PRESETS,
   FX_PRESETS,
   NAMED_LAYOUT_PRESETS,
+  TEXT_ANIMATION_CATEGORIES,
+  TEXT_ANIMATION_PRESETS,
   TRANSITION_PRESETS,
   type NamedLayoutId,
+  type TextAnimationCategory,
+  type TextAnimationId,
   type Wave2FxKind,
   type Wave2TransitionKind
 } from '../../../shared/wave2Catalog'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import type { Clip, Project } from '../types/project'
 
-export type GalleryTab = 'fx' | 'transitions' | 'looks' | 'layouts'
+export type GalleryTab = 'fx' | 'transitions' | 'looks' | 'layouts' | 'text_anim'
 
 interface VisualGalleryModalProps {
   open: boolean
@@ -25,6 +29,11 @@ interface VisualGalleryModalProps {
   onApplyTransition: (kind: Wave2TransitionKind, duration: number) => void
   onApplyLook: (lookId: string) => void
   onApplyLayout: (layoutId: NamedLayoutId) => void
+  onApplyTextAnimation?: (
+    animId: Exclude<TextAnimationId, 'none'>,
+    sampleText: string,
+    secondarySample?: string
+  ) => void
 }
 
 function rgbaBufferToDataUrl(rgba: Uint8Array, width: number, height: number): string | null {
@@ -52,13 +61,15 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
   onApplyFx,
   onApplyTransition,
   onApplyLook,
-  onApplyLayout
+  onApplyLayout,
+  onApplyTextAnimation
 }) => {
   const zh = language.toLowerCase().startsWith('zh')
   const dialogRef = useDialogA11y(open, onClose)
   const [activeTab, setActiveTab] = useState<GalleryTab>(initialTab)
   const [search, setSearch] = useState('')
   const [fxCategory, setFxCategory] = useState<string>('all')
+  const [textAnimCategory, setTextAnimCategory] = useState<'all' | TextAnimationCategory>('all')
   const [frameDataUrl, setFrameDataUrl] = useState<string | null>(null)
   const [activeHoverId, setActiveHoverId] = useState<string | null>(null)
   const [unlockedCount, setUnlockedCount] = useState(6)
@@ -186,11 +197,25 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
     )
   }, [query])
 
+  const filteredTextAnims = useMemo(() => {
+    return TEXT_ANIMATION_PRESETS.filter((ta) => {
+      if (textAnimCategory !== 'all' && ta.category !== textAnimCategory) return false
+      if (!query) return true
+      return (
+        ta.id.includes(query) ||
+        ta.nameEn.toLowerCase().includes(query) ||
+        ta.nameZh.includes(query) ||
+        ta.sampleText.toLowerCase().includes(query)
+      )
+    })
+  }, [textAnimCategory, query])
+
   if (!open) return null
 
   const activeFxKinds = new Set((selectedClip?.fxStack ?? []).filter((f) => f.enabled !== false).map((f) => f.kind))
   const currentTransitionKind = selectedClip?.transitionIn?.kind
   const currentLook = selectedClip?.grade?.look || ''
+  const currentTextAnim = selectedClip?.kind === 'text' ? selectedClip.text.animation : undefined
   const canApplyToClip = Boolean(selectedClip && selectedClip.kind !== 'audio')
 
   return (
@@ -228,7 +253,7 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
               className="gallery-search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={zh ? '搜索特效 / 转场 / Look / 布局...' : 'Search FX, transitions, looks, layouts...'}
+              placeholder={zh ? '搜索特效 / 转场 / Look / 布局 / 文字动效...' : 'Search FX, transitions, looks, layouts, text anim...'}
             />
             <button className="tool-btn" onClick={onClose} title={zh ? '关闭' : 'Close'}>
               ✕
@@ -242,7 +267,8 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
               { id: 'fx', label: zh ? `WGSL 特效 (${FX_PRESETS.length})` : `WGSL FX (${FX_PRESETS.length})` },
               { id: 'transitions', label: zh ? `电影转场 (${TRANSITION_PRESETS.length})` : `Transitions (${TRANSITION_PRESETS.length})` },
               { id: 'looks', label: zh ? `胶片 Look (${FILM_LOOK_PRESETS.length})` : `Film Looks (${FILM_LOOK_PRESETS.length})` },
-              { id: 'layouts', label: zh ? `命名布局 (${NAMED_LAYOUT_PRESETS.length})` : `Layouts (${NAMED_LAYOUT_PRESETS.length})` }
+              { id: 'layouts', label: zh ? `命名布局 (${NAMED_LAYOUT_PRESETS.length})` : `Layouts (${NAMED_LAYOUT_PRESETS.length})` },
+              { id: 'text_anim', label: zh ? `文字动效 (${TEXT_ANIMATION_PRESETS.length})` : `Text Anim (${TEXT_ANIMATION_PRESETS.length})` }
             ] as const
           ).map((tab) => (
             <button
@@ -419,6 +445,26 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
             </div>
           )}
 
+          {activeTab === 'text_anim' && (
+            <div className="gallery-subfilters">
+              <button
+                className={`pill-btn${textAnimCategory === 'all' ? ' active' : ''}`}
+                onClick={() => setTextAnimCategory('all')}
+              >
+                {zh ? '全部 (12)' : 'All (12)'}
+              </button>
+              {TEXT_ANIMATION_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.id}
+                  className={`pill-btn${textAnimCategory === cat.id ? ' active' : ''}`}
+                  onClick={() => setTextAnimCategory(cat.id)}
+                >
+                  {zh ? cat.nameZh : cat.nameEn}
+                </button>
+              ))}
+            </div>
+          )}
+
           {activeTab === 'layouts' && (
             <div className="gallery-grid">
               {filteredLayouts.map((layout, idx) => {
@@ -461,6 +507,77 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
                     <div className="gallery-card-meta">
                       <span className="gallery-card-name">{zh ? layout.nameZh : layout.nameEn}</span>
                       <span className="gallery-card-code mono">{layout.id}</span>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {activeTab === 'text_anim' && (
+            <div className="gallery-grid">
+              {filteredTextAnims.map((ta) => {
+                const isHover = activeHoverId === `ta:${ta.id}`
+                const isApplied = currentTextAnim === ta.id
+                const catMeta = TEXT_ANIMATION_CATEGORIES.find((c) => c.id === ta.category)
+                return (
+                  <button
+                    key={ta.id}
+                    className={`gallery-card${isHover ? ' hovered' : ''}${isApplied ? ' applied' : ''}`}
+                    data-testid={`gallery-text-anim-${ta.id}`}
+                    onMouseEnter={() => setActiveHoverId(`ta:${ta.id}`)}
+                    onMouseLeave={() => setActiveHoverId((prev) => (prev === `ta:${ta.id}` ? null : prev))}
+                    onClick={() => {
+                      onApplyTextAnimation?.(ta.id, ta.sampleText, ta.secondarySample)
+                      showFeedback(
+                        zh
+                          ? selectedClip?.kind === 'text'
+                            ? `已套用文字动效：${ta.nameZh}`
+                            : `已插入动效标题：${ta.nameZh}`
+                          : selectedClip?.kind === 'text'
+                            ? `Applied text animation: ${ta.nameEn}`
+                            : `Inserted animated title: ${ta.nameEn}`
+                      )
+                    }}
+                  >
+                    <div className="gallery-thumb gallery-text-stage">
+                      {ta.id === 'char_stagger' || ta.id === 'wave_motion' ? (
+                        <span className={`gallery-text-sample text-anim-preview--${ta.id}`}>
+                          {ta.sampleText.split('').map((ch, ci) => (
+                            <span
+                              key={ci}
+                              className="gallery-text-char"
+                              style={{ animationDelay: `${ci * 85}ms` }}
+                            >
+                              {ch}
+                            </span>
+                          ))}
+                        </span>
+                      ) : ta.id === 'slice_split' ? (
+                        <span className="gallery-text-sample gallery-text-split-wrap">
+                          <span className="gallery-text-split-top">{ta.sampleText}</span>
+                          <span className="gallery-text-split-bot">{ta.sampleText}</span>
+                        </span>
+                      ) : ta.id === 'cross_slide' ? (
+                        <span className="gallery-text-sample gallery-text-cross-wrap">
+                          <span className="gallery-text-cross-a">{ta.sampleText}</span>
+                          <span className="gallery-text-cross-b">{ta.secondarySample ?? 'NEXT'}</span>
+                        </span>
+                      ) : (
+                        <span
+                          className={`gallery-text-sample text-anim-preview--${ta.id}`}
+                          style={ta.accentHex ? ({ '--ta-accent': ta.accentHex } as React.CSSProperties) : undefined}
+                        >
+                          {ta.sampleText}
+                          {ta.id === 'highlight_underline' && <span className="gallery-text-underline" />}
+                        </span>
+                      )}
+                      <span className="gallery-badge">{zh ? catMeta?.nameZh : catMeta?.nameEn}</span>
+                      {isApplied && <span className="gallery-badge active" style={{ left: 6, right: 'auto' }}>{zh ? '当前' : 'Active'}</span>}
+                    </div>
+                    <div className="gallery-card-meta">
+                      <span className="gallery-card-name">{zh ? ta.nameZh : ta.nameEn}</span>
+                      <span className="gallery-card-code mono">{ta.id}</span>
                     </div>
                   </button>
                 )

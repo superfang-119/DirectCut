@@ -1,4 +1,5 @@
 // 100% schema-compatible TypeScript model for DirectCut (.room / .dcut) & Editroom .room v1 JSON.
+import type { TextAnimationId } from '../../../shared/wave2Catalog'
 
 export interface RGBA {
   r: number
@@ -229,6 +230,11 @@ export interface TextStyle {
   y: number
   outline?: TextOutline
   shadow?: TextShadow
+  animation?: TextAnimationId
+  animationDuration?: number
+  animationLoop?: boolean
+  animationAccent?: RGBA
+  secondaryText?: string
 }
 
 export interface CaptionStyle {
@@ -1349,7 +1355,8 @@ export function cloneClipDeep(c: Clip): Clip {
       ...c.text,
       color: { ...c.text.color },
       outline: c.text.outline ? { ...c.text.outline, color: { ...c.text.outline.color } } : undefined,
-      shadow: c.text.shadow ? { ...c.text.shadow, color: { ...c.text.shadow.color } } : undefined
+      shadow: c.text.shadow ? { ...c.text.shadow, color: { ...c.text.shadow.color } } : undefined,
+      ...(c.text.animationAccent ? { animationAccent: { ...c.text.animationAccent } } : {})
     },
     grade: c.grade
       ? {

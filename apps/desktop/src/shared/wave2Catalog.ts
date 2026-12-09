@@ -655,3 +655,91 @@ export function computeSlipSourceStart(opts: {
     appliedDeltaSec: nextSourceStart - cur
   }
 }
+
+// ---------- Pro Text Animations (12 Presets across 4 Categories) ----------
+
+export type TextAnimationCategory = 'entrance' | 'impact' | 'stylish' | 'transition'
+
+export type TextAnimationId =
+  | 'none'
+  | 'mask_reveal'
+  | 'blur_reveal'
+  | 'tracking_expand'
+  | 'bounce_drop'
+  | 'rapid_zoom'
+  | 'highlight_underline'
+  | 'char_stagger'
+  | 'wave_motion'
+  | 'outline_fill'
+  | 'cross_slide'
+  | 'slice_split'
+  | 'width_morph'
+
+export interface TextAnimationDef {
+  id: Exclude<TextAnimationId, 'none'>
+  category: TextAnimationCategory
+  nameEn: string
+  nameZh: string
+  sampleText: string
+  secondarySample?: string
+  defaultDuration: number
+  accentHex?: string
+  accentRgba?: { r: number; g: number; b: number; a: number }
+}
+
+export const TEXT_ANIMATION_CATEGORIES: ReadonlyArray<{
+  id: TextAnimationCategory
+  nameEn: string
+  nameZh: string
+}> = [
+  { id: 'entrance', nameEn: 'Entrance', nameZh: '高级感入场' },
+  { id: 'impact', nameEn: 'Impact', nameZh: '制造冲击力' },
+  { id: 'stylish', nameEn: 'Stylish', nameZh: '时尚律动' },
+  { id: 'transition', nameEn: 'Transition', nameZh: '专业切换' }
+]
+
+export const TEXT_ANIMATION_PRESETS: readonly TextAnimationDef[] = [
+  { id: 'mask_reveal', category: 'entrance', nameEn: 'Mask Reveal', nameZh: '遮罩浮现', sampleText: 'FOCUS', defaultDuration: 0.75 },
+  { id: 'blur_reveal', category: 'entrance', nameEn: 'Blur Reveal', nameZh: '虚焦清晰', sampleText: 'CLEAR', defaultDuration: 0.8 },
+  { id: 'tracking_expand', category: 'entrance', nameEn: 'Tracking Expand', nameZh: '字距呼吸', sampleText: 'SPACING', defaultDuration: 0.85 },
+  { id: 'bounce_drop', category: 'impact', nameEn: 'Bounce Drop', nameZh: '弹性坠落', sampleText: 'IMPACT', defaultDuration: 0.7 },
+  { id: 'rapid_zoom', category: 'impact', nameEn: 'Rapid Zoom', nameZh: '急速缩放', sampleText: 'ZOOM', defaultDuration: 0.65 },
+  {
+    id: 'highlight_underline',
+    category: 'impact',
+    nameEn: 'Highlight Underline',
+    nameZh: '重点划线',
+    sampleText: 'HIGHLIGHT',
+    defaultDuration: 0.75,
+    accentHex: '#ffd61f',
+    accentRgba: { r: 1, g: 0.84, b: 0.12, a: 0.96 }
+  },
+  { id: 'char_stagger', category: 'stylish', nameEn: 'Char Stagger', nameZh: '逐字渐显', sampleText: 'DESIGN', defaultDuration: 0.9 },
+  { id: 'wave_motion', category: 'stylish', nameEn: 'Wave Motion', nameZh: '波浪律动', sampleText: 'MOTION', defaultDuration: 0.95 },
+  {
+    id: 'outline_fill',
+    category: 'stylish',
+    nameEn: 'Outline Fill',
+    nameZh: '描边转实心',
+    sampleText: 'OUTLINE',
+    defaultDuration: 0.85,
+    accentHex: '#38bdf8',
+    accentRgba: { r: 0.22, g: 0.74, b: 0.97, a: 1 }
+  },
+  { id: 'cross_slide', category: 'transition', nameEn: 'Cross Slide', nameZh: '交错滑切', sampleText: 'START', secondarySample: 'NEXT', defaultDuration: 0.8 },
+  {
+    id: 'slice_split',
+    category: 'transition',
+    nameEn: 'Slice Split',
+    nameZh: '水平分割',
+    sampleText: 'SPLIT',
+    defaultDuration: 0.75,
+    accentHex: '#fb7185',
+    accentRgba: { r: 0.98, g: 0.44, b: 0.52, a: 0.96 }
+  },
+  { id: 'width_morph', category: 'transition', nameEn: 'Width Morph', nameZh: '宽窄形变', sampleText: 'MORPH', defaultDuration: 0.85 }
+] as const
+
+export const TEXT_ANIMATION_PRESET_MAP: Record<string, TextAnimationDef> = Object.fromEntries(
+  TEXT_ANIMATION_PRESETS.map((p) => [p.id, p])
+)

@@ -10241,6 +10241,112 @@ void test_phase3_hotpath_perf_suite(WgpuCompositor& gpu) {
     }
 }
 
+void test_text_animation_12_presets_suite(WgpuCompositor& gpu) {
+    // 1. Metadata registry count & validation
+    const auto& presets = list_text_animation_presets();
+    const bool known_ok = presets.size() == 12 &&
+        is_known_text_animation("none") &&
+        is_known_text_animation("mask_reveal") &&
+        is_known_text_animation("width_morph") &&
+        !is_known_text_animation("nonexistent_anim_id");
+    check("TEXT_ANIM.registry_12_presets_and_validation", known_ok, "count=" + std::to_string(presets.size()));
+
+    // 2. Every one of the 12 presets produces non-empty evolving frames (t=0.22 vs t=1.25)
+    int moving_count = 0;
+    int bucket_settled_count = 0;
+    for (const auto& preset : presets) {
+        TextStyle st;
+        st.text = preset.sample_text.empty() ? "TITLE" : preset.sample_text;
+        st.size = 96.0;
+        st.bold = true;
+        st.color = RGBA::white();
+        st.animation = preset.id;
+        st.animation_duration = 0.80;
+        st.animation_loop = false;
+        if (preset.id == "cross_slide") st.secondary_text = "NEXT";
+        if (preset.id == "highlight_underline" || preset.id == "outline_fill" || preset.id == "slice_split") {
+            st.animation_accent = RGBA{1.0, 0.84, 0.12, 1.0};
+        }
+
+        const int64_t b_mid = compute_text_animation_bucket(st, 0.22, 2.5);
+        const int64_t b_end = compute_text_animation_bucket(st, 1.25, 2.5);
+        if (b_mid >= 0 && b_end == -1) ++bucket_settled_count;
+
+        const auto rgba_early = render_text_layer_rgba_animated(st, 480, 270, 0.22, 2.5);
+        const auto rgba_late = render_text_layer_rgba_animated(st, 480, 270, 1.25, 2.5);
+        if (rgba_early.size() == 480u * 270u * 4u && rgba_late.size() == 480u * 270u * 4u) {
+            uint64_t diff = 0;
+            uint64_t late_alpha = 0;
+            for (size_t i = 0; i < rgba_early.size(); i += 4) {
+                diff += static_cast<uint64_t>(std::abs(static_cast<int>(rgba_early[i + 0]) - static_cast<int>(rgba_late[i + 0])));
+                diff += static_cast<uint64_t>(std::abs(static_cast<int>(rgba_early[i + 3]) - static_cast<int>(rgba_late[i + 3])));
+                late_alpha += rgba_late[i + 3];
+            }
+            if (diff > 8000 && late_alpha > 2000) ++moving_count;
+        }
+    }
+    check("TEXT_ANIM.all_12_presets_pixel_motion_and_bucket_settle",
+          moving_count == 12 && bucket_settled_count == 12,
+          "moving=" + std::to_string(moving_count) + "/12 settled=" + std::to_string(bucket_settled_count) + "/12");
+
+    // 3. .room serialization round-trip parity (zero pollution when unset, full fidelity when set)
+    {
+        Project p_plain;
+        p_plain.width = 1280;
+        p_plain.height = 720;
+        p_plain.fps = 30.0;
+        p_plain.video_tracks = {Track::make(TrackKind::Video)};
+        p_plain.audio_tracks = {Track::make(TrackKind::Audio)};
+        Clip plain_c;
+        plain_c.track_id = p_plain.video_tracks[0].id;
+        plain_c.kind = ClipKind::Text;
+        plain_c.duration = 2.5;
+        plain_c.text.text = "Plain";
+        p_plain.clips = {plain_c};
+        SavedDocument doc_plain;
+        doc_plain.project = p_plain;
+        const std::string plain_json = serialize_room(doc_plain);
+        const bool clean_plain = plain_json.find("\"animation\"") == std::string::npos &&
+                                 plain_json.find("\"animationDuration\"") == std::string::npos;
+
+        Project p_anim = p_plain;
+        p_anim.clips[0].text.animation = "cross_slide";
+        p_anim.clips[0].text.animation_duration = 0.9;
+        p_anim.clips[0].text.animation_loop = true;
+        p_anim.clips[0].text.animation_accent = RGBA{0.95, 0.55, 0.15, 1.0};
+        p_anim.clips[0].text.secondary_text = "AFTER";
+        SavedDocument doc_anim;
+        doc_anim.project = p_anim;
+        const std::string anim_json = serialize_room(doc_anim);
+        Project rt = parse_room(anim_json).project;
+        const bool rt_ok = rt.clips.size() == 1 &&
+                           rt.clips[0].text.animation == std::optional<std::string>("cross_slide") &&
+                           rt.clips[0].text.animation_duration.has_value() &&
+                           std::abs(*rt.clips[0].text.animation_duration - 0.9) < 1e-4 &&
+                           rt.clips[0].text.animation_loop == std::optional<bool>(true) &&
+                           rt.clips[0].text.animation_accent.has_value() &&
+                           rt.clips[0].text.secondary_text == std::optional<std::string>("AFTER");
+
+        // 4. End-to-end GPU compositor render_project_frame diff for animated title clip
+        p_anim.clips[0].text.animation = "slice_split";
+        p_anim.clips[0].text.animation_loop = false;
+        p_anim.clips[0].text.secondary_text.reset();
+        DecoderPool dec(1);
+        const auto f_mid = render_project_frame(p_anim, 0.18, 640, 360, dec, gpu);
+        const auto f_end = render_project_frame(p_anim, 1.25, 640, 360, dec, gpu);
+        uint64_t comp_diff = 0;
+        if (f_mid.size() == f_end.size() && !f_mid.empty()) {
+            for (size_t i = 0; i < f_mid.size(); i += 4) {
+                comp_diff += static_cast<uint64_t>(std::abs(static_cast<int>(f_mid[i]) - static_cast<int>(f_end[i])));
+            }
+        }
+        check("TEXT_ANIM.room_roundtrip_and_gpu_composite_diff",
+              clean_plain && rt_ok && comp_diff > 15000,
+              "clean=" + std::string(clean_plain ? "1" : "0") + " rt=" + std::string(rt_ok ? "1" : "0") +
+              " comp_diff=" + std::to_string(comp_diff));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -10420,6 +10526,7 @@ int main(int argc, char** argv) {
         test_v200_wave2_suite(gpu);
         test_ffmpeg_integration_suite(gpu);
         test_phase3_hotpath_perf_suite(gpu);
+        test_text_animation_12_presets_suite(gpu);
         directcut_prop::run_property_tests_suite(gpu, check);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";

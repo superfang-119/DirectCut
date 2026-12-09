@@ -61,7 +61,7 @@ uint64_t finalize_text_cache_key(uint64_t h) {
     return 0x8000000000000000ULL | masked;
 }
 
-uint64_t compute_text_cache_key(const TextStyle& ts, uint32_t w, uint32_t h) {
+uint64_t compute_text_cache_key(const TextStyle& ts, uint32_t w, uint32_t h, int64_t anim_bucket = -1) {
     uint64_t hash = 14695981039346656037ULL;
     hash = fnv1a_val(hash, w);
     hash = fnv1a_val(hash, h);
@@ -78,6 +78,24 @@ uint64_t compute_text_cache_key(const TextStyle& ts, uint32_t w, uint32_t h) {
     const bool has_sh = ts.shadow.has_value();
     hash = fnv1a_val(hash, has_sh);
     if (has_sh) hash = fnv1a_val(hash, *ts.shadow);
+    const bool has_anim = ts.has_animation();
+    hash = fnv1a_val(hash, has_anim);
+    if (has_anim) {
+        hash = fnv1a_str(hash, *ts.animation);
+        const bool has_dur = ts.animation_duration.has_value();
+        hash = fnv1a_val(hash, has_dur);
+        if (has_dur) hash = fnv1a_val(hash, *ts.animation_duration);
+        const bool has_loop = ts.animation_loop.has_value();
+        hash = fnv1a_val(hash, has_loop);
+        if (has_loop) hash = fnv1a_val(hash, *ts.animation_loop);
+        const bool has_acc = ts.animation_accent.has_value();
+        hash = fnv1a_val(hash, has_acc);
+        if (has_acc) hash = fnv1a_val(hash, *ts.animation_accent);
+        const bool has_sec = ts.secondary_text.has_value() && !ts.secondary_text->empty();
+        hash = fnv1a_val(hash, has_sec);
+        if (has_sec) hash = fnv1a_str(hash, *ts.secondary_text);
+        hash = fnv1a_val(hash, anim_bucket);
+    }
     return finalize_text_cache_key(hash);
 }
 
@@ -708,11 +726,13 @@ void build_project_layers(
                 layers.push_back(std::move(layer));
             } else if (c.kind == ClipKind::Text) {
                 if (!c.text.text.empty()) {
-                    auto buf = render_text_layer_rgba_shared(c.text, out_width, out_height);
+                    const double anim_local_t = std::max(0.0, time_sec - c.start);
+                    const int64_t anim_bucket = compute_text_animation_bucket(c.text, anim_local_t, c.duration);
+                    auto buf = render_text_layer_rgba_animated_shared(c.text, out_width, out_height, anim_local_t, c.duration);
                     if (buf && !buf->empty()) {
                         layer.is_solid = false;
                         layer.has_alpha = true;
-                        layer.src_cache_key = compute_text_cache_key(c.text, out_width, out_height);
+                        layer.src_cache_key = compute_text_cache_key(c.text, out_width, out_height, anim_bucket);
                         layer.src_width = out_width;
                         layer.src_height = out_height;
                         layer.src_rgba = buf->data();

@@ -10,6 +10,7 @@ import {
   buildDynamicCaptionBlocks,
   clampTransformOffsets,
   clipReversedFrom,
+  cloneClipDeep,
   closeAllGaps,
   collectCarriedClipIds,
   computeTransitionHandleRoom,
@@ -91,6 +92,8 @@ import {
   FX_PRESETS,
   KEYFRAME_PROPERTIES,
   NAMED_LAYOUT_PRESETS,
+  TEXT_ANIMATION_CATEGORIES,
+  TEXT_ANIMATION_PRESETS,
   TRANSITION_PRESETS,
   computeCaptionTranslationFingerprint,
   computeSlipSourceStart,
@@ -2110,5 +2113,47 @@ describe('Wave 2 (v2.0.0) Creative Suite: 18 FX, 16 transitions, 14 looks, 18 ca
     assert.equal(ffNorm.clips[0].ffmpegAf, 'broadcast_voice')
     assert.equal('ffmpegVf' in ffNorm.clips[1], false)
     assert.equal('ffmpegAf' in ffNorm.clips[1], false)
+  })
+
+  it('locks 12 pro text animation presets across 4 categories and preserves TextStyle fields in deep clone & .room normalization', () => {
+    assert.equal(TEXT_ANIMATION_CATEGORIES.length, 4)
+    assert.equal(TEXT_ANIMATION_PRESETS.length, 12)
+    assert.equal(new Set(TEXT_ANIMATION_PRESETS.map((p) => p.id)).size, 12)
+    for (const cat of TEXT_ANIMATION_CATEGORIES) {
+      assert.equal(TEXT_ANIMATION_PRESETS.filter((p) => p.category === cat.id).length, 3)
+    }
+
+    const base = makeDefaultProject()
+    const animatedClip: Clip = {
+      id: 'txt-anim-1',
+      trackID: base.videoTracks[1].id,
+      kind: 'text',
+      start: 0,
+      duration: 3.0,
+      sourceStart: 0,
+      speed: 1,
+      fadeIn: 0,
+      fadeOut: 0,
+      gainDB: 0,
+      color: { r: 0, g: 0, b: 0, a: 0 },
+      text: {
+        ...defaultTextStyle('SPLIT'),
+        animation: 'cross_slide',
+        animationDuration: 0.85,
+        animationLoop: true,
+        animationAccent: { r: 1, g: 0.84, b: 0.12, a: 1 },
+        secondaryText: 'NEXT'
+      }
+    }
+    const cloned = cloneClipDeep(animatedClip)
+    assert.equal(cloned.text.animation, 'cross_slide')
+    assert.equal(cloned.text.animationDuration, 0.85)
+    assert.equal(cloned.text.animationLoop, true)
+    assert.equal(cloned.text.secondaryText, 'NEXT')
+    assert.ok(cloned.text.animationAccent && cloned.text.animationAccent !== animatedClip.text.animationAccent)
+
+    const norm = normalizeLoadedProject({ ...base, clips: [animatedClip] })
+    assert.equal(norm.clips[0].text.animation, 'cross_slide')
+    assert.equal(norm.clips[0].text.secondaryText, 'NEXT')
   })
 })

@@ -236,6 +236,17 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
     if (name == "add_title") {
         const std::string words = trim_str(args.value("text", ""));
         if (words.empty()) throw ToolError("The title needs some text.");
+        std::optional<std::string> req_anim;
+        if (args.contains("animation") && args["animation"].is_string()) {
+            const std::string a = to_lower(trim_str(args["animation"].get<std::string>()));
+            if (!is_known_text_animation(a)) {
+                throw ToolError("Unknown text animation '" + a + "'. Call set_title_style(action='list_animations') to inspect the 12 presets.");
+            }
+            if (!a.empty() && a != "none") req_anim = a;
+        }
+        auto req_accent = (args.contains("animation_accent") && args["animation_accent"].is_string())
+            ? parse_hex_color(args["animation_accent"])
+            : std::nullopt;
         const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(0.0)));
         const double dur = p.snap_frame(std::max(0.2, opt_num(args, "duration").value_or(3.0)));
         std::string explicit_track;
@@ -262,6 +273,16 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
             tc.duration = dur;
             tc.text.text = words;
             if (auto sz = opt_num(args, "size")) tc.text.size = std::clamp(*sz, 12.0, 600.0);
+            if (req_anim.has_value()) tc.text.animation = *req_anim;
+            if (auto ad = opt_num(args, "animation_duration")) tc.text.animation_duration = std::clamp(*ad, 0.15, 5.0);
+            if (args.contains("animation_loop") && args["animation_loop"].is_boolean()) {
+                tc.text.animation_loop = args["animation_loop"].get<bool>();
+            }
+            if (req_accent.has_value()) tc.text.animation_accent = *req_accent;
+            if (args.contains("secondary_text") && args["secondary_text"].is_string()) {
+                const std::string st = trim_str(args["secondary_text"].get<std::string>());
+                if (!st.empty()) tc.text.secondary_text = st;
+            }
             if (auto fi = opt_num(args, "fade_in")) tc.fade_in = std::clamp(*fi, 0.0, dur * 0.5);
             if (auto fo = opt_num(args, "fade_out")) tc.fade_out = std::clamp(*fo, 0.0, dur * 0.5);
             if (tc.fade_in > 0.0 || tc.fade_out > 0.0) {

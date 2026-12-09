@@ -128,7 +128,17 @@ struct TextStyle {
     double y = 0.5;
     std::optional<TextOutline> outline;
     std::optional<TextShadow> shadow;
+    // 12 Pro Text Animations (sparse optional fields; omitted when unset/"none" for zero .room pollution)
+    std::optional<std::string> animation;
+    std::optional<double> animation_duration;
+    std::optional<bool> animation_loop;
+    std::optional<RGBA> animation_accent;
+    std::optional<std::string> secondary_text;
     nlohmann::json extra_fields = nlohmann::json::object();
+
+    bool has_animation() const {
+        return animation.has_value() && !animation->empty() && *animation != "none";
+    }
 
     bool operator==(const TextStyle&) const = default;
 };

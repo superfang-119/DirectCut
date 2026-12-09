@@ -4503,6 +4503,59 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       await callTool('ffmpeg_filter', { action: 'set_subtitle_engine', engine: 'native' })
     }
 
+    // 12c. 12 Pro Text Animations (set_title_style action='list_animations', add_title + get_frame pixel delta)
+    {
+      const listRes = await callTool('set_title_style', { action: 'list_animations' })
+      const presets = Array.isArray(listRes.parsed?.animations) ? listRes.parsed.animations : []
+      const taRes = await callTool('add_title', {
+        text: 'SPLIT MOTION',
+        start: 0.0,
+        duration: 2.5,
+        size: 112,
+        animation: 'slice_split',
+        animation_duration: 0.8,
+        animation_accent: '#FB7185'
+      })
+      const taClipId = taRes.parsed?.added?.id
+      const frameMid = await callTool('get_frame', { time: 0.16 })
+      const frameEnd = await callTool('get_frame', { time: 1.15 })
+      const bufMid = frameMid.image?.data ? Buffer.from(frameMid.image.data, 'base64') : Buffer.alloc(0)
+      const bufEnd = frameEnd.image?.data ? Buffer.from(frameEnd.image.data, 'base64') : Buffer.alloc(0)
+      const frameMoved = bufMid.length > 2000 && bufEnd.length > 2000 && Buffer.compare(bufMid, bufEnd) !== 0
+
+      let styleRes = null
+      let crossRes = null
+      if (taClipId) {
+        crossRes = await callTool('set_title_style', {
+          clip_id: taClipId,
+          animation: 'cross_slide',
+          secondary_text: 'NEXT'
+        })
+        styleRes = await callTool('set_title_style', {
+          clip_id: taClipId,
+          animation: 'highlight_underline',
+          animation_duration: 0.75,
+          animation_accent: '#FFD61F',
+          animation_loop: false
+        })
+      }
+      assertCheck(
+        'TEXT_ANIM.12_pro_text_animations_and_frame_diff',
+        !listRes.isError &&
+          Number(listRes.parsed?.count ?? 0) === 12 &&
+          presets.length === 12 &&
+          !taRes.isError &&
+          Boolean(taClipId) &&
+          frameMoved &&
+          !crossRes?.isError &&
+          crossRes?.parsed?.[0]?.style?.secondary_text === 'NEXT' &&
+          !styleRes?.isError &&
+          styleRes?.parsed?.[0]?.style?.animation === 'highlight_underline' &&
+          String(styleRes?.parsed?.[0]?.style?.animation_accent ?? '').toUpperCase() === '#FFD61F',
+        `presets=${presets.length} clip=${taClipId ?? 'none'} frameDiff=${frameMoved} nextStyle=${styleRes?.parsed?.[0]?.style?.animation ?? 'none'} accent=${styleRes?.parsed?.[0]?.style?.animation_accent ?? ''}`
+      )
+    }
+
     // 13. Mandatory Hard Gate: 100% of all 83 advertised MCP tools MUST be called & verified
     const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
     const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))

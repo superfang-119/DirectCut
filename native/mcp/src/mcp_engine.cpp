@@ -338,7 +338,7 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
     }
     if (c.kind == ClipKind::Text) {
         d["text"] = c.text.text;
-        d["style"] = {
+        nlohmann::json st = {
             {"font", c.text.font_name.empty() ? "System" : c.text.font_name},
             {"size", round3(c.text.size)},
             {"bold", c.text.bold},
@@ -346,6 +346,12 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
             {"x", round3(c.text.x)},
             {"y", round3(c.text.y)}
         };
+        if (c.text.has_animation()) st["animation"] = *c.text.animation;
+        if (c.text.animation_duration.has_value()) st["animation_duration"] = round3(*c.text.animation_duration);
+        if (c.text.animation_loop.has_value()) st["animation_loop"] = *c.text.animation_loop;
+        if (c.text.animation_accent.has_value()) st["animation_accent"] = rgba_to_hex(*c.text.animation_accent);
+        if (c.text.secondary_text.has_value() && !c.text.secondary_text->empty()) st["secondary_text"] = *c.text.secondary_text;
+        d["style"] = std::move(st);
     }
     if (c.kind == ClipKind::Solid) d["color"] = rgba_to_hex(c.color);
     if (c.transform.has_value() && !c.transform->is_identity()) {

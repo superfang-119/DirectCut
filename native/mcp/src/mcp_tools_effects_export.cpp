@@ -1134,12 +1134,56 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
 
     // ---- 40. set_title_style ----
     if (name == "set_title_style") {
+        if (to_lower(trim_str(args.value("action", ""))) == "list_animations") {
+            nlohmann::json list = nlohmann::json::array();
+            for (const auto& preset : list_text_animation_presets()) {
+                list.push_back({
+                    {"id", preset.id},
+                    {"category", preset.category},
+                    {"name_en", preset.name_en},
+                    {"name_zh", preset.name_zh},
+                    {"sample_text", preset.sample_text},
+                    {"secondary_sample", preset.secondary_sample},
+                    {"default_duration", round3(preset.default_duration)}
+                });
+            }
+            return json_content({
+                {"count", list.size()},
+                {"categories", {
+                    {"entrance", "高级感入场 (Cinematic Entrance)"},
+                    {"impact", "制造冲击力 (Impact & Emphasis)"},
+                    {"stylish", "时尚律动 (Stylish & Kinetic)"},
+                    {"transition", "专业切换 (Dynamic Transition)"}
+                }},
+                {"animations", std::move(list)}
+            });
+        }
         const auto& c = find_clip_arg(args, p);
         if (c.kind != ClipKind::Text) throw ToolError("That clip isn't a title.");
         const std::string cid = c.id;
         auto col = args.contains("color") ? parse_hex_color(args["color"]) : std::nullopt;
         auto ocol = args.contains("outline_color") ? parse_hex_color(args["outline_color"]) : std::nullopt;
         auto scol = args.contains("shadow_color") ? parse_hex_color(args["shadow_color"]) : std::nullopt;
+        bool has_anim_arg = args.contains("animation");
+        std::optional<std::string> next_anim;
+        if (has_anim_arg) {
+            if (args["animation"].is_null()) {
+                next_anim = std::nullopt;
+            } else if (args["animation"].is_string()) {
+                const std::string a = to_lower(trim_str(args["animation"].get<std::string>()));
+                if (!is_known_text_animation(a)) {
+                    throw ToolError("Unknown text animation '" + a + "'. Call set_title_style(action='list_animations') to inspect the 12 presets.");
+                }
+                if (!a.empty() && a != "none") next_anim = a;
+            } else {
+                throw ToolError("animation must be a string preset id or 'none'.");
+            }
+        }
+        const bool clear_accent = args.contains("animation_accent") &&
+            (args["animation_accent"].is_null() || (args["animation_accent"].is_string() && trim_str(args["animation_accent"].get<std::string>()).empty()));
+        auto acol = (args.contains("animation_accent") && args["animation_accent"].is_string() && !clear_accent)
+            ? parse_hex_color(args["animation_accent"])
+            : std::nullopt;
         std::optional<FontVerifyResult> font_verify;
         if (args.contains("font") && args["font"].is_string()) {
             const std::string f = trim_str(args["font"].get<std::string>());
@@ -1182,6 +1226,32 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 if (auto bl = opt_num(args, "shadow_blur")) s.blur = std::clamp(*bl, 0.0, 60.0);
                 if (auto di = opt_num(args, "shadow_distance")) s.distance = std::clamp(*di, 0.0, 60.0);
                 cm->text.shadow = s;
+            }
+            if (has_anim_arg) {
+                if (next_anim.has_value()) cm->text.animation = *next_anim;
+                else cm->text.animation.reset();
+            }
+            if (args.contains("animation_duration")) {
+                if (args["animation_duration"].is_null()) cm->text.animation_duration.reset();
+                else if (auto ad = opt_num(args, "animation_duration")) cm->text.animation_duration = std::clamp(*ad, 0.15, 5.0);
+            }
+            if (args.contains("animation_loop")) {
+                if (args["animation_loop"].is_null()) cm->text.animation_loop.reset();
+                else if (args["animation_loop"].is_boolean()) cm->text.animation_loop = args["animation_loop"].get<bool>();
+            }
+            if (clear_accent) {
+                cm->text.animation_accent.reset();
+            } else if (acol.has_value()) {
+                cm->text.animation_accent = *acol;
+            }
+            if (args.contains("secondary_text")) {
+                if (args["secondary_text"].is_null()) {
+                    cm->text.secondary_text.reset();
+                } else if (args["secondary_text"].is_string()) {
+                    const std::string st = trim_str(args["secondary_text"].get<std::string>());
+                    if (st.empty()) cm->text.secondary_text.reset();
+                    else cm->text.secondary_text = st;
+                }
             }
         });
         auto resp = clips_json_by_ids({cid});

@@ -215,6 +215,21 @@ nlohmann::json text_to_json(const TextStyle& t) {
             {"opacity", t.shadow->opacity}, {"blur", t.shadow->blur}, {"distance", t.shadow->distance}
         };
     }
+    if (t.has_animation()) {
+        j["animation"] = *t.animation;
+    }
+    if (t.animation_duration.has_value()) {
+        j["animationDuration"] = *t.animation_duration;
+    }
+    if (t.animation_loop.has_value() && *t.animation_loop) {
+        j["animationLoop"] = true;
+    }
+    if (t.animation_accent.has_value()) {
+        j["animationAccent"] = rgba_to_json(*t.animation_accent);
+    }
+    if (t.secondary_text.has_value() && !t.secondary_text->empty()) {
+        j["secondaryText"] = *t.secondary_text;
+    }
     merge_extra(j, t.extra_fields);
     return j;
 }
@@ -237,7 +252,26 @@ TextStyle text_from_json(const nlohmann::json& j) {
         const auto& s = j["shadow"];
         t.shadow = TextShadow{s.value("on", true), rgba_from_json(s.value("color", nlohmann::json::object()), RGBA::black()), s.value("opacity", 0.6), s.value("blur", 14.0), s.value("distance", 5.0)};
     }
-    t.extra_fields = extract_unknown(j, {"string", "fontName", "bold", "size", "color", "x", "y", "outline", "shadow"});
+    if (j.contains("animation") && j["animation"].is_string()) {
+        const std::string av = j["animation"].get<std::string>();
+        if (!av.empty() && av != "none") t.animation = av;
+    }
+    if (j.contains("animationDuration") && j["animationDuration"].is_number()) {
+        const double d = j["animationDuration"].get<double>();
+        if (std::isfinite(d)) t.animation_duration = std::clamp(d, 0.15, 5.0);
+    }
+    if (j.contains("animationLoop") && j["animationLoop"].is_boolean()) {
+        if (j["animationLoop"].get<bool>()) t.animation_loop = true;
+    }
+    if (j.contains("animationAccent") && j["animationAccent"].is_object()) {
+        t.animation_accent = rgba_from_json(j["animationAccent"], RGBA{1.0, 0.29, 0.11, 1.0});
+    }
+    if (j.contains("secondaryText") && j["secondaryText"].is_string()) {
+        const std::string st = j["secondaryText"].get<std::string>();
+        if (!st.empty()) t.secondary_text = st;
+    }
+    t.extra_fields = extract_unknown(j, {"string", "fontName", "bold", "size", "color", "x", "y", "outline", "shadow",
+                                          "animation", "animationDuration", "animationLoop", "animationAccent", "secondaryText"});
     return t;
 }
 
@@ -822,6 +856,10 @@ void Project::sanitize() {
             if ((!c.mask.has_value() || !c.mask->on) && !c.flex_crop.has_value()) {
                 c.transform->clamp_offsets();
             }
+        }
+        if (c.kind == ClipKind::Text && c.text.animation_duration.has_value()) {
+            const double d = *c.text.animation_duration;
+            c.text.animation_duration = std::isfinite(d) ? std::clamp(d, 0.15, 5.0) : 0.65;
         }
         c.clamp_fades();
     }

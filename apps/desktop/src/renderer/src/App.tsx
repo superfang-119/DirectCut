@@ -33,7 +33,7 @@ import { useEditorShortcuts } from './hooks/useEditorShortcuts'
 import { useMagicChoreography } from './hooks/useMagicChoreography'
 import { useMediaAssets } from './hooks/useMediaAssets'
 import { useProjectTabs } from './hooks/useProjectTabs'
-import { useTimelineActions, type SharedClipClipboard } from './hooks/useTimelineActions'
+import { findAvailableVideoTrack, useTimelineActions, type SharedClipClipboard } from './hooks/useTimelineActions'
 import {
   detectInitialLanguage,
   getTranslations,
@@ -47,6 +47,7 @@ import type { TimelineCanvasHandle } from './types/magicAnim'
 import {
   amendUndoStep,
   defaultColorGrade,
+  defaultTextStyle,
   makeDefaultProject,
   makeUuid,
   normalizeFolderAssetIds,
@@ -54,6 +55,7 @@ import {
   normalizeMagicHistory,
   normalizeMediaFolderDiskPath,
   projectDuration,
+  resolveOverlapsInProject,
   splitProjectAt,
   type MagicHistoryEntry,
   type MediaAsset,
@@ -82,7 +84,9 @@ import {
   CAPTION_STYLE_PRESETS,
   FX_PRESET_MAP,
   NAMED_LAYOUT_PRESETS,
+  TEXT_ANIMATION_PRESET_MAP,
   type NamedLayoutId,
+  type TextAnimationId,
   type Wave2FxKind,
   type Wave2TransitionKind
 } from '../../shared/wave2Catalog'
@@ -3080,6 +3084,83 @@ export function App(): React.ReactElement {
     [language, showToast, updateSelectedGrade]
   )
 
+  const handleApplyGalleryTextAnimation = useCallback(
+    (animId: Exclude<TextAnimationId, 'none'>, sampleText: string, secondarySample?: string): void => {
+      const def = TEXT_ANIMATION_PRESET_MAP[animId]
+      const dur = def?.defaultDuration ?? 0.75
+      const sid = selectedClipIdRef.current
+      const existingTextClip = sid ? projectRef.current.clips.find((c) => c.id === sid && c.kind === 'text') : undefined
+
+      if (existingTextClip) {
+        mutateProject((prev) => ({
+          ...prev,
+          clips: prev.clips.map((c) => {
+            if (c.id !== existingTextClip.id) return c
+            return {
+              ...c,
+              text: {
+                ...c.text,
+                animation: animId,
+                animationDuration: dur,
+                ...(def?.accentRgba && !c.text.animationAccent ? { animationAccent: def.accentRgba } : {}),
+                ...(animId === 'cross_slide' && !c.text.secondaryText && secondarySample
+                  ? { secondaryText: secondarySample }
+                  : {})
+              }
+            }
+          })
+        }))
+        showToast(
+          language === 'zh-CN' ? `已套用文字动效：${def?.nameZh ?? animId}` : `Applied text animation: ${def?.nameEn ?? animId}`,
+          2200
+        )
+        return
+      }
+
+      const start = Math.max(0, playheadRef.current)
+      const clipDuration = 3.0
+      const newId = makeUuid()
+      const baseStyle = defaultTextStyle(sampleText || 'TITLE')
+      mutateProject((prev) =>
+        resolveOverlapsInProject(
+          {
+            ...prev,
+            clips: [
+              ...prev.clips,
+              {
+                id: newId,
+                trackID: findAvailableVideoTrack(prev, start, clipDuration, true),
+                kind: 'text',
+                start,
+                duration: clipDuration,
+                sourceStart: 0,
+                speed: 1,
+                fadeIn: 0,
+                fadeOut: 0.2,
+                gainDB: 0,
+                color: { r: 0, g: 0, b: 0, a: 0 },
+                text: {
+                  ...baseStyle,
+                  animation: animId,
+                  animationDuration: dur,
+                  ...(def?.accentRgba ? { animationAccent: def.accentRgba } : {}),
+                  ...(animId === 'cross_slide' && secondarySample ? { secondaryText: secondarySample } : {})
+                }
+              }
+            ]
+          },
+          new Set([newId])
+        )
+      )
+      selectSingleClip(newId)
+      showToast(
+        language === 'zh-CN' ? `已插入动效标题：${def?.nameZh ?? animId}` : `Inserted animated title: ${def?.nameEn ?? animId}`,
+        2200
+      )
+    },
+    [language, mutateProject, selectSingleClip, showToast]
+  )
+
   const handleApplyNamedLayout = useCallback(
     async (layoutId: NamedLayoutId): Promise<void> => {
       const def = NAMED_LAYOUT_PRESETS.find((l) => l.id === layoutId)
@@ -3872,6 +3953,7 @@ export function App(): React.ReactElement {
             onApplyTransition={handleApplyGalleryTransition}
             onApplyLook={handleApplyGalleryLook}
             onApplyLayout={(layoutId) => void handleApplyNamedLayout(layoutId)}
+            onApplyTextAnimation={handleApplyGalleryTextAnimation}
           />
         )}
 

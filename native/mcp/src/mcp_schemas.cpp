@@ -81,6 +81,7 @@ const std::string& McpEngine::instructions() {
         "apply_layout_and_reframe for FlexCrop / BackgroundFill / 8 named split-PiP-grid layouts / Auto-Reframe / exact pixel-slot PiP & circle placement (set_pixel_slot), ffmpeg_filter for native FFmpeg libavfilter video/audio filters, broadcast alimiter, libass subtitle burn-in and controlled CLI graphs, "
         "track_and_safe_zones for 18x32 face-avoiding safe zones & two-level pyramid NCC tracking, "
         "and multicam_edit for 3-tier timecode/clock/audio-NCC sync & reversible live camera switching. "
+        "Use add_title and set_title_style for titles including 12 pro text animations across 4 categories (action='list_animations' to inspect presets), "
         "Use script_edit for frame-free timeline.md read/plan/apply editing, transcript_edit for word-level deletion/filler cleanup/silence compression (linked A/V), "
         "verify_export_qa for single-pass export black/freeze/silence/clipping QA, view_contact_sheet for labeled multi-frame contact sheets, manage_versions for named/auto snapshots, "
         "organize_media for folders/hidden media/disk watchers, magic_director for offline fast-path & Choreographer V2 DAG cuts, "
@@ -177,7 +178,12 @@ nlohmann::json McpEngine::tool_definitions() {
             {"track", str_prop("Video track (default: first free track above V1).")},
             {"size", num_prop("Optional font size in pixels (12..600, default 100).")},
             {"fade_in", num_prop("Optional smooth fade-in duration in seconds.")},
-            {"fade_out", num_prop("Optional smooth fade-out duration in seconds.")}
+            {"fade_out", num_prop("Optional smooth fade-out duration in seconds.")},
+            {"animation", str_prop("Optional pro text animation preset id (12 presets: mask_reveal, blur_reveal, tracking_expand, bounce_drop, rapid_zoom, highlight_underline, char_stagger, wave_motion, outline_fill, cross_slide, slice_split, width_morph, or none).")},
+            {"animation_duration", num_prop("Animation duration in seconds (0.15..5.0).")},
+            {"animation_loop", bool_prop("Loop the text animation continuously during the clip (default false).")},
+            {"animation_accent", str_prop("Optional hex accent color for underline/outline/split seam (e.g. #FFD61F).")},
+            {"secondary_text", str_prop("Optional second text shown after midpoint in cross_slide transition.")}
         },
         {"text"}));
 
@@ -469,9 +475,10 @@ nlohmann::json McpEngine::tool_definitions() {
         {"clip_id"}));
 
     arr.push_back(make_tool("set_title_style", "Title style",
-        "Changes a title clip's text, font, size, color, position, outline and shadow.",
+        "Changes a title clip's text, font, size, color, position, outline, shadow and 12 pro text animations (or call action='list_animations').",
         {
-            {"clip_id", str_prop("A title clip's id.")},
+            {"action", str_prop("Optional action: 'set' (default, requires clip_id) or 'list_animations' to list all 12 built-in pro text animations.")},
+            {"clip_id", str_prop("A title clip's id (required unless action='list_animations').")},
             {"text", str_prop("Title words.")},
             {"font", str_prop("Font family name or \"System\".")},
             {"size", num_prop("Font size (12..600).")},
@@ -486,9 +493,14 @@ nlohmann::json McpEngine::tool_definitions() {
             {"shadow_color", str_prop("Hex color.")},
             {"shadow_opacity", num_prop("Opacity 0..1.")},
             {"shadow_blur", num_prop("Blur 0..60.")},
-            {"shadow_distance", num_prop("Distance 0..60.")}
+            {"shadow_distance", num_prop("Distance 0..60.")},
+            {"animation", str_prop("Pro text animation id ('none' to clear; call action='list_animations' to discover all 12).")},
+            {"animation_duration", num_prop("Animation duration in seconds (0.15..5.0).")},
+            {"animation_loop", bool_prop("Loop animation continuously while clip is visible (default false).")},
+            {"animation_accent", str_prop("Optional hex accent color for highlight_underline / outline_fill / slice_split (null to reset).")},
+            {"secondary_text", str_prop("Optional secondary text for cross_slide transition (null or '' to clear).")}
         },
-        {"clip_id"}));
+        {}));
 
     arr.push_back(make_tool("freeze_frame", "Freeze frame",
         "Splits a video clip at `at`, inserts a held freeze frame, and shifts downstream clips right.",

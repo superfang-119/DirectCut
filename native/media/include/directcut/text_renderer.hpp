@@ -25,6 +25,48 @@ std::vector<uint8_t> render_text_layer_rgba(
     uint32_t out_height
 );
 
+/// Metadata specification for one of the 12 pro text animation presets (4 categories x 3).
+struct TextAnimationPresetSpec {
+    std::string id;
+    std::string category;     // entrance | impact | stylish | transition
+    std::string name_en;
+    std::string name_zh;
+    std::string sample_text;
+    std::string secondary_sample;
+    double default_duration = 0.75;
+};
+
+/// Returns all 12 built-in pro text animation presets.
+const std::vector<TextAnimationPresetSpec>& list_text_animation_presets();
+
+/// Returns true if `anim_id` matches "none" or one of the 12 built-in pro text animation IDs.
+bool is_known_text_animation(const std::string& anim_id);
+
+/// Computes the deterministic quantized 60Hz animation bucket (or -1 when static/holding) for cache keying.
+int64_t compute_text_animation_bucket(
+    const TextStyle& style,
+    double local_time_sec,
+    double clip_duration_sec
+);
+
+/// Renders an animated TextStyle clip at `local_time_sec` in [0, clip_duration_sec] with 60Hz LRU caching.
+/// Falls back cleanly to `render_text_layer_rgba_shared` when `!style.has_animation()`.
+std::shared_ptr<const std::vector<uint8_t>> render_text_layer_rgba_animated_shared(
+    const TextStyle& style,
+    uint32_t out_width,
+    uint32_t out_height,
+    double local_time_sec,
+    double clip_duration_sec
+);
+
+std::vector<uint8_t> render_text_layer_rgba_animated(
+    const TextStyle& style,
+    uint32_t out_width,
+    uint32_t out_height,
+    double local_time_sec,
+    double clip_duration_sec
+);
+
 /// Timeline-mapped word timing for karaoke caption highlighting.
 struct CaptionWord {
     double start = 0.0;
