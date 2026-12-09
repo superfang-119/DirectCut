@@ -359,28 +359,40 @@ struct SpeedRamp {
     double start_speed = 1.0;
     double end_speed = 1.0;
 
+    static double safe_speed(double v) {
+        return (std::isfinite(v) && v > 0.0) ? std::clamp(v, 0.05, 100.0) : 1.0;
+    }
+
     static double blend(double a, double b, double u) {
         u = std::clamp(u, 0.0, 1.0);
         const double e = u * u * (3.0 - 2.0 * u);
-        return std::exp(std::log(a) + (std::log(b) - std::log(a)) * e);
+        const double sa = safe_speed(a);
+        const double sb = safe_speed(b);
+        return std::exp(std::log(sa) + (std::log(sb) - std::log(sa)) * e);
     }
 
     double speed_at(double s, double mid) const {
+        const double m = safe_speed(mid);
         if (s < in_to) {
-            if (s <= in_from) return start_speed;
-            return blend(start_speed, mid, (s - in_from) / (in_to - in_from));
+            if (s <= in_from) return safe_speed(start_speed);
+            const double denom = in_to - in_from;
+            if (denom <= 1e-9) return m;
+            return blend(start_speed, m, (s - in_from) / denom);
         }
         if (s > out_from) {
-            if (s >= out_to) return end_speed;
-            return blend(mid, end_speed, (s - out_from) / (out_to - out_from));
+            if (s >= out_to) return safe_speed(end_speed);
+            const double denom = out_to - out_from;
+            if (denom <= 1e-9) return safe_speed(end_speed);
+            return blend(m, end_speed, (s - out_from) / denom);
         }
-        return mid;
+        return m;
     }
 
     double piece(double a, double b, double mid) const {
         if (b <= a) return 0.0;
-        const double va = speed_at(a, mid);
-        const double vb = speed_at(b, mid);
+        const double eps_in = std::min(1e-9, (b - a) * 1e-4);
+        const double va = speed_at(a + eps_in, mid);
+        const double vb = speed_at(b - eps_in, mid);
         const double vm = speed_at(0.5 * (a + b), mid);
         if (std::abs(va - vb) < 1e-12 && std::abs(va - vm) < 1e-12) {
             return (b - a) / va;
@@ -397,6 +409,7 @@ struct SpeedRamp {
     double span(double s0, double s1, double mid) const {
         if (s1 < s0) return -span(s1, s0, mid);
         std::array<double, 5> pts = {in_from, in_to, out_from, out_to, s1};
+        std::sort(pts.begin(), pts.end());
         double total = 0.0;
         double a = s0;
         for (double m : pts) {
@@ -1184,7 +1197,7 @@ struct Project {
         std::map<std::string, std::vector<LinkedSplitSpan>> linked_split_map;
 
         for (const auto& c : clips) {
-            if (keeping.count(c.id) || c.kind == ClipKind::Audio || !c.link_id.has_value()) continue;
+            if (keeping.count(c.id) || c.kind == ClipKind::Audio || !c.link_id.has_value() || is_track_locked(c.track_id)) continue;
             std::vector<std::pair<double, double>> cuts;
             for (const auto& k : keepers) {
                 if (k.track_id != c.track_id) continue;
@@ -1215,6 +1228,10 @@ struct Project {
 
         for (const auto& c : clips) {
             if (keeping.count(c.id)) {
+                next.push_back(c);
+                continue;
+            }
+            if (is_track_locked(c.track_id)) {
                 next.push_back(c);
                 continue;
             }
@@ -1267,6 +1284,57 @@ struct Project {
                 if (spans[si].second < piece.end() - 1e-6) piece.trim_tail_to(spans[si].second);
                 if (piece.duration >= min_dur * 0.5) next.push_back(std::move(piece));
             }
+        }
+
+        // Pass 3: Resolve any same-track overlaps among keepers themselves (later keeper wins)
+        // so that all unlocked tracks strictly satisfy pairwise disjointness on return.
+        bool keeper_overlap = false;
+        for (size_t i = 0; i < next.size() && !keeper_overlap; ++i) {
+            if (!keeping.count(next[i].id) || is_track_locked(next[i].track_id)) continue;
+            for (size_t j = i + 1; j < next.size(); ++j) {
+                if (!keeping.count(next[j].id) || next[j].track_id != next[i].track_id) continue;
+                if (std::min(next[i].end(), next[j].end()) > std::max(next[i].start, next[j].start) + 1e-6) {
+                    keeper_overlap = true;
+                    break;
+                }
+            }
+        }
+        if (keeper_overlap) {
+            std::vector<Clip> resolved;
+            resolved.reserve(next.size());
+            for (size_t i = 0; i < next.size(); ++i) {
+                const auto& c = next[i];
+                if (!keeping.count(c.id) || is_track_locked(c.track_id)) {
+                    resolved.push_back(c);
+                    continue;
+                }
+                std::vector<std::pair<double, double>> k_cuts;
+                for (size_t j = i + 1; j < next.size(); ++j) {
+                    if (keeping.count(next[j].id) && next[j].track_id == c.track_id) {
+                        const double ov_a = std::max(c.start, next[j].start);
+                        const double ov_b = std::min(c.end(), next[j].end());
+                        if (ov_b > ov_a + 1e-6) k_cuts.push_back({ov_a, ov_b});
+                    }
+                }
+                if (k_cuts.empty()) {
+                    resolved.push_back(c);
+                    continue;
+                }
+                if (c.link_id.has_value()) touched_links.insert(*c.link_id);
+                const auto spans = subtract_intervals(c.start, c.end(), k_cuts);
+                for (size_t si = 0; si < spans.size(); ++si) {
+                    Clip piece = c;
+                    if (si > 0) {
+                        piece.id = generate_uuid();
+                        piece.transition_in.reset();
+                        piece.link_id.reset();
+                    }
+                    if (spans[si].first > c.start + 1e-6) piece.trim_head_to(spans[si].first);
+                    if (spans[si].second < piece.end() - 1e-6) piece.trim_tail_to(spans[si].second);
+                    if (piece.duration >= min_dur * 0.5) resolved.push_back(std::move(piece));
+                }
+            }
+            next = std::move(resolved);
         }
 
         // Clean up any dangling single-member link_id created during overlap resolution (e.g. locked audio track).

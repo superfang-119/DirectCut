@@ -52,6 +52,7 @@
 #include "directcut/shared_frame_ring.hpp"
 #include "directcut/text_renderer.hpp"
 #include "directcut/vision_multicam.hpp"
+#include "property_tests.hpp"
 
 namespace fs = std::filesystem;
 using namespace directcut;
@@ -10095,6 +10096,7 @@ int main(int argc, char** argv) {
         test_v190_wave1_suite(gpu);
         test_v200_wave2_suite(gpu);
         test_ffmpeg_integration_suite(gpu);
+        directcut_prop::run_property_tests_suite(gpu, check);
 
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {

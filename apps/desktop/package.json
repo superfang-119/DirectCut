@@ -10,7 +10,7 @@
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "pnpm run test:unit",
-    "test:unit": "node --test --experimental-strip-types src/renderer/src/types/__tests__/project.test.ts",
+    "test:unit": "node --test --experimental-strip-types src/renderer/src/types/__tests__/project.test.ts src/renderer/src/types/__tests__/property.test.ts",
     "make-icon": "node ../../scripts/make-icon.mjs"
   },
   "dependencies": {

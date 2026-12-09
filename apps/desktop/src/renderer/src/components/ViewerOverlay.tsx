@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { CAPTION_STYLE_PRESETS } from '../../../shared/wave2Catalog'
-import { clampTransformOffsets, type Clip, type ClipMask, type ClipTransform } from '../types/project'
+import { clampTransformOffsets, hasClipFreeCropFreedom, type Clip, type ClipMask, type ClipTransform } from '../types/project'
 
 export interface SafeZoneRect {
   x: number
@@ -157,6 +157,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
   const isText = clip?.kind === 'text'
   const isVisual = clip ? clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'solid' : false
   const hasMask = Boolean(isVisual && clip?.mask?.on)
+  const allowFreeOffsets = Boolean(isVisual && clip && hasClipFreeCropFreedom(clip))
   const activeMode: 'none' | 'text' | 'mask' | 'transform' = !overlayEnabled || !clip
     ? 'none'
     : isText
@@ -260,7 +261,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
     const initY = tf.y || 0
     const startX = e.clientX
     const startY = e.clientY
-    const maxOff = !hasMask && tfScale > 1.0001 ? (tfScale - 1) * 0.5 : 1.0
+    const maxOff = !allowFreeOffsets && tfScale > 1.0001 ? (tfScale - 1) * 0.5 : 1.0
     startPointerSession(e, { kind: 'tf-move', startX, startY, initX, initY }, (ev) => {
       let nx = Math.max(-maxOff, Math.min(maxOff, initX + (ev.clientX - startX) / Math.max(1, width)))
       let ny = Math.max(-maxOff, Math.min(maxOff, initY + (ev.clientY - startY) / Math.max(1, height)))
@@ -274,7 +275,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
           x: Number(nx.toFixed(4)),
           y: Number(ny.toFixed(4))
         },
-        hasMask
+        allowFreeOffsets
       )
       setSnapState({ cx: sx, cy: sy })
       setHudBadge(`${tfScale.toFixed(2)}× · (${clampedTf.x.toFixed(2)}, ${clampedTf.y.toFixed(2)})`)
@@ -297,7 +298,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({
         const curDist = Math.max(8, Math.hypot(ev.clientX - cx, ev.clientY - cy))
         let nextScale = Math.max(0.15, Math.min(4.0, initScale * (curDist / initDist)))
         if (!ev.altKey && Math.abs(nextScale - 1.0) < 0.03) nextScale = 1.0
-        const clampedTf = clampTransformOffsets({ ...tf, scale: Number(nextScale.toFixed(3)) }, hasMask)
+        const clampedTf = clampTransformOffsets({ ...tf, scale: Number(nextScale.toFixed(3)) }, allowFreeOffsets)
         setHudBadge(`Scale ${clampedTf.scale.toFixed(2)}×`)
         onUpdateClipLive({ transform: clampedTf })
       }

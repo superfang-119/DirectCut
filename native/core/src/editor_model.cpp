@@ -59,16 +59,9 @@ void EditorModel::discard_live() {
 bool EditorModel::undo() {
     discard_live();
     if (undo_stack_.empty()) return false;
-    const auto saved_assets = project_.assets;
-    redo_stack_.push_back(project_);
+    redo_stack_.push_back(std::move(project_));
     project_ = std::move(undo_stack_.back());
     undo_stack_.pop_back();
-    // Preserve imported media library across Undo (matching Editroom).
-    for (const auto& a : saved_assets) {
-        if (project_.find_asset(a.id) == nullptr) {
-            project_.assets.push_back(a);
-        }
-    }
     dirty_ = true;
     return true;
 }
@@ -76,15 +69,9 @@ bool EditorModel::undo() {
 bool EditorModel::redo() {
     discard_live();
     if (redo_stack_.empty()) return false;
-    const auto saved_assets = project_.assets;
-    undo_stack_.push_back(project_);
+    undo_stack_.push_back(std::move(project_));
     project_ = std::move(redo_stack_.back());
     redo_stack_.pop_back();
-    for (const auto& a : saved_assets) {
-        if (project_.find_asset(a.id) == nullptr) {
-            project_.assets.push_back(a);
-        }
-    }
     dirty_ = true;
     return true;
 }
@@ -92,7 +79,14 @@ bool EditorModel::redo() {
 std::string EditorModel::add_asset(MediaAsset asset) {
     if (asset.id.empty()) asset.id = generate_uuid();
     std::string id = asset.id;
-    project_.assets.push_back(std::move(asset));
+    auto push_if_missing = [&](Project& snap) {
+        if (snap.find_asset(id) == nullptr) snap.assets.push_back(asset);
+    };
+    // Keep media additions orthogonal to timeline Undo/Redo history without overriding explicit remove_media edits.
+    push_if_missing(project_);
+    for (auto& snap : undo_stack_) push_if_missing(snap);
+    for (auto& snap : redo_stack_) push_if_missing(snap);
+    if (live_snapshot_.has_value()) push_if_missing(*live_snapshot_);
     dirty_ = true;
     return id;
 }

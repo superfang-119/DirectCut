@@ -12,6 +12,7 @@ import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
   clampTransformOffsets,
+  hasClipFreeCropFreedom,
   clipSourceLength,
   makeUuid,
   normalizeMoveMode,
@@ -156,6 +157,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   const voiceIso: VoiceIsolation = clip.voiceIsolation ?? { on: false, amount: 85 }
   const fxStack: FxEffectItem[] = clip.fxStack ?? []
   const flexCrop: ClipFlexCrop = clip.flexCrop ?? { top: 0, bottom: 0, left: 0, right: 0, cornerRadius: 0 }
+  const hasFreeCropFreedom = hasClipFreeCropFreedom({ mask, flexCrop })
   const bgFill: ClipBackgroundFill = clip.backgroundFill ?? {
     mode: 'none',
     blurRadius: 24,
@@ -235,7 +237,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
   }
 
   const updateTransform = (patch: Partial<ClipTransform>): void => {
-    const merged: ClipTransform = clampTransformOffsets({ ...tf, ...patch }, Boolean(mask.on))
+    const merged: ClipTransform = clampTransformOffsets({ ...tf, ...patch }, hasFreeCropFreedom)
     if (merged.rotation !== undefined && Math.abs(merged.rotation) < 1e-4) delete merged.rotation
     if (merged.scaleX !== undefined && Math.abs(merged.scaleX - 1) < 1e-4) delete merged.scaleX
     if (merged.scaleY !== undefined && Math.abs(merged.scaleY - 1) < 1e-4) delete merged.scaleY
@@ -1317,7 +1319,7 @@ export const InspectorEffects: React.FC<InspectorEffectsProps> = React.memo(({
             onCopySection={() => copySection('transform', tf, ex.secTransformZoom)}
             onPasteSection={() => {
               if (!effectSectionClipboard.transform) return
-              onUpdateClipLive({ transform: clampTransformOffsets(JSON.parse(JSON.stringify(effectSectionClipboard.transform)), Boolean(mask.on)) })
+              onUpdateClipLive({ transform: clampTransformOffsets(JSON.parse(JSON.stringify(effectSectionClipboard.transform)), hasFreeCropFreedom) })
               onCommit()
               onToast?.(language === 'zh-CN' ? `已粘贴 ${ex.secTransformZoom}` : `Pasted ${ex.secTransformZoom}`)
             }}

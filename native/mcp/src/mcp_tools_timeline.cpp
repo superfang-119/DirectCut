@@ -770,6 +770,15 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                     static_tf.y_move.reset();
                     if (!static_tf.is_identity()) f.transform = std::move(static_tf);
                 }
+                f.mask = orig->mask;
+                f.hue_saturation = orig->hue_saturation;
+                f.levels = orig->levels;
+                f.drop_shadow = orig->drop_shadow;
+                f.green_screen = orig->green_screen;
+                f.fx_stack = orig->fx_stack;
+                f.flex_crop = orig->flex_crop;
+                f.background_fill = orig->background_fill;
+                f.ffmpeg_vf = orig->ffmpeg_vf;
             }
             q.clips.push_back(std::move(f));
             shifting.insert(freeze_id);

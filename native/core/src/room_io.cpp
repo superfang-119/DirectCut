@@ -802,15 +802,24 @@ MagicHistoryEntry magic_history_from_json(const nlohmann::json& j) {
 } // namespace
 
 void Project::sanitize() {
+    width = std::max(16, width);
+    height = std::max(16, height);
+    fps = (std::isfinite(fps) && fps > 0.0) ? std::clamp(fps, 1.0, 240.0) : 30.0;
     if (video_tracks.empty()) video_tracks.push_back(Track::make(TrackKind::Video));
     if (audio_tracks.empty()) audio_tracks.push_back(Track::make(TrackKind::Audio));
     for (auto& c : clips) {
-        c.start = std::max(0.0, c.start);
-        c.duration = std::max(1.0 / std::max(1.0, fps), c.duration);
-        c.speed = std::clamp(c.speed, 0.05, 100.0);
+        c.start = (std::isfinite(c.start) && c.start >= 0.0) ? c.start : 0.0;
+        const double min_d = 1.0 / std::max(1.0, fps);
+        c.duration = (std::isfinite(c.duration) && c.duration >= min_d) ? c.duration : min_d;
+        c.source_start = (std::isfinite(c.source_start) && c.source_start >= 0.0) ? c.source_start : 0.0;
+        c.speed = (std::isfinite(c.speed) && c.speed > 0.0) ? std::clamp(c.speed, 0.05, 100.0) : 1.0;
+        if (c.ramp.has_value()) {
+            c.ramp->start_speed = SpeedRamp::safe_speed(c.ramp->start_speed);
+            c.ramp->end_speed = SpeedRamp::safe_speed(c.ramp->end_speed);
+        }
         if (c.transform.has_value()) {
             c.transform->fit(c.duration);
-            if (!c.mask.has_value() || !c.mask->on) {
+            if ((!c.mask.has_value() || !c.mask->on) && !c.flex_crop.has_value()) {
                 c.transform->clamp_offsets();
             }
         }

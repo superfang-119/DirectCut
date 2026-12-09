@@ -341,8 +341,8 @@ export function getSegmentBezierHandles(
       p2 = [0.58, 1]
       break
     case 'bezier':
-      p1 = a.handleOut ? [Math.max(0, Math.min(1, a.handleOut[0])), a.handleOut[1]] : [0.33, 0.33]
-      p2 = b.handleIn ? [Math.max(0, Math.min(1, b.handleIn[0])), b.handleIn[1]] : [0.67, 0.67]
+      p1 = a.handleOut ? [Math.max(-0.5, Math.min(1.5, a.handleOut[0])), a.handleOut[1]] : [0.33, 0.33]
+      p2 = b.handleIn ? [Math.max(-0.5, Math.min(1.5, b.handleIn[0])), b.handleIn[1]] : [0.67, 0.67]
       break
     case 'linear':
     default:
@@ -456,11 +456,11 @@ function splitBezierSegmentDeCasteljau(
   }
 
   // Handle overshoot curves crossing S0[1] ≈ 0 or S0[1] ≈ 1 cleanly without division-by-zero or linear flattening
-  const leftOvershoot = Math.abs(ly) <= 1e-6 && (Math.abs(Q0[1]) > 1e-6 || Math.abs(R0[1]) > 1e-6)
-  const rightOvershoot = Math.abs(ry) <= 1e-6 && (Math.abs(R1[1] - S0[1]) > 1e-6 || Math.abs(Q2[1] - S0[1]) > 1e-6)
-  const clampH = (v: number): number => Math.max(-50, Math.min(50, v))
-  const safeLy = Math.abs(ly) > 1e-6 ? ly : leftOvershoot ? (Q0[1] >= 0 ? 1e-4 : -1e-4) : 0
-  const safeRy = Math.abs(ry) > 1e-6 ? ry : rightOvershoot ? (Q2[1] - S0[1] >= 0 ? 1e-4 : -1e-4) : 0
+  const leftOvershoot = Math.abs(ly) <= 1e-8 && (Math.abs(Q0[1]) > 1e-8 || Math.abs(R0[1]) > 1e-8)
+  const rightOvershoot = Math.abs(ry) <= 1e-8 && (Math.abs(R1[1] - S0[1]) > 1e-8 || Math.abs(Q2[1] - S0[1]) > 1e-8)
+  const clampH = (v: number): number => Math.max(-10000, Math.min(10000, v))
+  const safeLy = Math.abs(ly) > 1e-8 ? ly : leftOvershoot ? (Q0[1] >= 0 ? 1e-5 : -1e-5) : 0
+  const safeRy = Math.abs(ry) > 1e-8 ? ry : rightOvershoot ? (Q2[1] - S0[1] >= 0 ? 1e-5 : -1e-5) : 0
   const adjLeftSplitVal = leftOvershoot ? a.value + safeLy * dv : splitVal
   const adjRightSplitVal = rightOvershoot ? b.value - safeRy * dv : splitVal
 

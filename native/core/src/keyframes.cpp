@@ -77,8 +77,8 @@ std::pair<std::array<double, 2>, std::array<double, 2>> resolve_segment_bezier_h
     if (e == "bezier") {
         std::array<double, 2> h1 = k0.handle_out.value_or(std::array<double, 2>{0.3333333333333333, 0.3333333333333333});
         std::array<double, 2> h2 = k1.handle_in.value_or(std::array<double, 2>{0.6666666666666667, 0.6666666666666667});
-        h1[0] = std::clamp(h1[0], 0.0, 1.0);
-        h2[0] = std::clamp(h2[0], 0.0, 1.0);
+        h1[0] = std::clamp(h1[0], -0.5, 1.5);
+        h2[0] = std::clamp(h2[0], -0.5, 1.5);
         return {h1, h2};
     }
     if (e == "ease_in" || e == "easeIn") {
@@ -237,12 +237,12 @@ SplitKeyframesResult split_keyframe_track_de_casteljau(
                 const double sy_l = (std::abs(m.y) > 1e-9) ? m.y : (q0.y >= 0.0 ? 1e-6 : -1e-6);
                 k0_left.easing = "bezier";
                 k0_left.handle_out = std::array<double, 2>{
-                    std::clamp(q0.x / sx_l, 0.0, 1.0),
-                    std::clamp(q0.y / sy_l, -8.0, 8.0)
+                    std::clamp(q0.x / sx_l, -0.5, 1.5),
+                    std::clamp(q0.y / sy_l, -10000.0, 10000.0)
                 };
                 mid_left.handle_in = std::array<double, 2>{
-                    std::clamp(r0.x / sx_l, 0.0, 1.0),
-                    std::clamp(r0.y / sy_l, -8.0, 8.0)
+                    std::clamp(r0.x / sx_l, -0.5, 1.5),
+                    std::clamp(r0.y / sy_l, -10000.0, 10000.0)
                 };
             } else {
                 k0_left.easing = "linear";
@@ -264,12 +264,12 @@ SplitKeyframesResult split_keyframe_track_de_casteljau(
                 const double sy_r = (std::abs(sy_r_raw) > 1e-9) ? sy_r_raw : ((r1.y - m.y) >= 0.0 ? 1e-6 : -1e-6);
                 mid_right.easing = "bezier";
                 mid_right.handle_out = std::array<double, 2>{
-                    std::clamp((r1.x - m.x) / sx_r, 0.0, 1.0),
-                    std::clamp((r1.y - m.y) / sy_r, -8.0, 8.0)
+                    std::clamp((r1.x - m.x) / sx_r, -0.5, 1.5),
+                    std::clamp((r1.y - m.y) / sy_r, -10000.0, 10000.0)
                 };
                 k1_right.handle_in = std::array<double, 2>{
-                    std::clamp((q2.x - m.x) / sx_r, 0.0, 1.0),
-                    std::clamp((q2.y - m.y) / sy_r, -8.0, 8.0)
+                    std::clamp((q2.x - m.x) / sx_r, -0.5, 1.5),
+                    std::clamp((q2.y - m.y) / sy_r, -10000.0, 10000.0)
                 };
             } else {
                 mid_right.easing = "linear";

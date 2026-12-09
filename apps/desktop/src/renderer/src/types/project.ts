@@ -625,8 +625,9 @@ export function speedRampSpeedAt(ramp: SpeedRamp, s: number, mid: number): numbe
 
 function speedRampPiece(ramp: SpeedRamp, a: number, b: number, mid: number): number {
   if (b <= a) return 0
-  const va = speedRampSpeedAt(ramp, a, mid)
-  const vb = speedRampSpeedAt(ramp, b, mid)
+  const epsIn = Math.min(1e-9, (b - a) * 1e-4)
+  const va = speedRampSpeedAt(ramp, a + epsIn, mid)
+  const vb = speedRampSpeedAt(ramp, b - epsIn, mid)
   const vm = speedRampSpeedAt(ramp, (a + b) * 0.5, mid)
   if (Math.abs(va - vb) < 1e-12 && Math.abs(va - vm) < 1e-12) {
     return (b - a) / va
@@ -794,6 +795,13 @@ export function ensureUnlockedTrack(
       ? { ...p, videoTracks: [...p.videoTracks, created] }
       : { ...p, audioTracks: [...p.audioTracks, created] }
   return { project: nextProj, trackId: created.id }
+}
+
+export function hasClipFreeCropFreedom(c: Pick<Clip, 'mask' | 'flexCrop'>): boolean {
+  if (c.mask?.on) return true
+  const fc = c.flexCrop
+  if (!fc) return false
+  return fc.top > 1e-4 || fc.bottom > 1e-4 || fc.left > 1e-4 || fc.right > 1e-4 || (fc.cornerRadius ?? 0) > 1e-4
 }
 
 export function clampTransformOffsets(tf: ClipTransform, hasMask = false): ClipTransform {
@@ -2339,6 +2347,7 @@ export function resolveOverlapsInProject(p: Project, keepingIds: Set<string>): P
       const cEnd = c.start + c.duration
       if (
         keepingIds.has(c.id) ||
+        isTrackLocked(p, c.trackID) ||
         c.trackID !== m.trackID ||
         cEnd <= m.start + eps ||
         c.start >= mEnd - eps
@@ -2370,6 +2379,75 @@ export function resolveOverlapsInProject(p: Project, keepingIds: Set<string>): P
       // else completely covered by m -> removed
     }
     clips = result
+  }
+
+  // Resolve any same-track overlaps among keepers themselves (later keeper wins).
+  const hasKeeperOverlap = (() => {
+    for (let i = 0; i < clips.length; i++) {
+      const a = clips[i]
+      if (!keepingIds.has(a.id) || isTrackLocked(p, a.trackID)) continue
+      for (let j = i + 1; j < clips.length; j++) {
+        const b = clips[j]
+        if (!keepingIds.has(b.id) || b.trackID !== a.trackID) continue
+        if (Math.min(a.start + a.duration, b.start + b.duration) > Math.max(a.start, b.start) + eps) {
+          return true
+        }
+      }
+    }
+    return false
+  })()
+
+  if (hasKeeperOverlap) {
+    const minDur = 1 / Math.max(1, p.fps || 30)
+    const subtractIntervals = (s0: number, s1: number, cuts: Array<[number, number]>): Array<[number, number]> => {
+      let spans: Array<[number, number]> = [[s0, s1]]
+      for (const [ca, cb] of cuts) {
+        if (cb <= ca + eps) continue
+        const nextSpans: Array<[number, number]> = []
+        for (const [sa, sb] of spans) {
+          if (cb <= sa + eps || ca >= sb - eps) {
+            nextSpans.push([sa, sb])
+          } else {
+            if (ca - sa >= minDur * 0.5) nextSpans.push([sa, ca])
+            if (sb - cb >= minDur * 0.5) nextSpans.push([cb, sb])
+          }
+        }
+        spans = nextSpans
+        if (spans.length === 0) break
+      }
+      return spans
+    }
+
+    const resolved: Clip[] = []
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i]
+      if (!keepingIds.has(c.id) || isTrackLocked(p, c.trackID)) {
+        resolved.push(c)
+        continue
+      }
+      const kCuts: Array<[number, number]> = []
+      for (let j = i + 1; j < clips.length; j++) {
+        const later = clips[j]
+        if (keepingIds.has(later.id) && later.trackID === c.trackID) {
+          const ovA = Math.max(c.start, later.start)
+          const ovB = Math.min(c.start + c.duration, later.start + later.duration)
+          if (ovB > ovA + eps) kCuts.push([ovA, ovB])
+        }
+      }
+      if (kCuts.length === 0) {
+        resolved.push(c)
+        continue
+      }
+      const spans = subtractIntervals(c.start, c.start + c.duration, kCuts)
+      for (let si = 0; si < spans.length; si++) {
+        const [sa, sb] = spans[si]
+        let piece = si === 0 ? c : { ...cloneClipDeep(c), id: makeUuid(), linkID: undefined, fadeIn: 0, transitionIn: undefined }
+        if (sa > c.start + eps) piece = trimClipHeadTo(piece, sa)
+        if (sb < piece.start + piece.duration - eps) piece = trimClipTailTo(piece, sb)
+        if (piece.duration >= minDur * 0.5) resolved.push(piece)
+      }
+    }
+    clips = resolved
   }
 
   // Re-link right-hand split pieces when both a video and audio partner were cut at the same boundary;

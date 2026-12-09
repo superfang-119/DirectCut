@@ -8,6 +8,7 @@ import {
   applyTimelineTrimClipsToProject,
   clampClipFades,
   clampTransformOffsets,
+  hasClipFreeCropFreedom,
   clipPlaysSource,
   clipSourceLength,
   clipSourceTimeAt,
@@ -819,7 +820,10 @@ export function useTimelineActions({
 
           const isVisual = c.kind === 'video' || c.kind === 'image' || c.kind === 'solid'
           const hasAudio = c.kind === 'video' || c.kind === 'audio'
-          const effectiveMaskOn = 'mask' in patch ? Boolean(patch.mask?.on) : Boolean(c.mask?.on)
+          const effectiveMaskOn = hasClipFreeCropFreedom({
+            mask: 'mask' in patch ? patch.mask : c.mask,
+            flexCrop: 'flexCrop' in patch ? patch.flexCrop : c.flexCrop
+          })
           const next: Clip = { ...c }
           let changed = false
 
