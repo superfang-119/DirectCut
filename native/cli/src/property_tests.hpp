@@ -518,11 +518,11 @@ void run_property_tests_suite(directcut::WgpuCompositor& gpu, CheckFn&& check) {
             };
             call("new_project", {{"title", "FreezeProp"}, {"width", 1920}, {"height", 1080}, {"fps", 24}});
             const auto imp = call("import_media", {{"paths", nlohmann::json::array({mp4})}});
-            const auto imp_j = nlohmann::json::parse(imp["result"]["content"][0]["text"].get<std::string>());
-            const std::string aid = imp_j["imported"][0]["id"].get<std::string>();
+            const auto imp_j = nlohmann::json::parse(imp["result"]["content"][0]["text"].template get<std::string>());
+            const std::string aid = imp_j["imported"][0]["id"].template get<std::string>();
             const auto add = call("add_clip", {{"asset_id", aid}, {"track", "V1"}, {"start", 0.0}, {"duration", 2.0}});
-            const auto add_j = nlohmann::json::parse(add["result"]["content"][0]["text"].get<std::string>());
-            const std::string cid = add_j["added"][0]["id"].get<std::string>();
+            const auto add_j = nlohmann::json::parse(add["result"]["content"][0]["text"].template get<std::string>());
+            const std::string cid = add_j["added"][0]["id"].template get<std::string>();
 
             call("apply_layout_and_reframe", {{"action", "set_pixel_slot"}, {"clip_id", cid}, {"x", 1520}, {"y", 608}, {"width", 320}, {"height", 320}, {"shape", "circle"}});
             call("set_effects", {{"clip_id", cid}, {"vignette", 0.35}});
@@ -531,7 +531,7 @@ void run_property_tests_suite(directcut::WgpuCompositor& gpu, CheckFn&& check) {
             const auto fr = call("freeze_frame", {{"clip_id", cid}, {"at", 1.0}, {"seconds", 1.5}});
             const bool fr_ok = fr.contains("result") && !fr["result"].value("isError", true);
             if (fr_ok) {
-                const auto fr_j = nlohmann::json::parse(fr["result"]["content"][0]["text"].get<std::string>());
+                const auto fr_j = nlohmann::json::parse(fr["result"]["content"][0]["text"].template get<std::string>());
                 const auto& fc = fr_j[0];
                 const bool has_slot = fc.contains("flex_crop") && std::abs(fc["flex_crop"].value("corner_radius", 0.0) - 0.5) < 1e-4;
                 const bool has_vf = fc.value("ffmpeg_vf", "") == "cinema_sharpen";
