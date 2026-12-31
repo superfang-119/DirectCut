@@ -23149,6 +23149,7 @@ void test_wave7_suite(WgpuCompositor& gpu) {
         // A. Real kokoro-82m-v1.0/tokenizer.json + synthetic GPT-2 ByteLevel BPE tokenizer.json
         std::string kok_model_path;
         bool real_tok_ok = false;
+        bool real_tok_present = false;
         size_t real_tok_len = 0;
         if (resolve_installed_model_path("kokoro-v1.0.onnx", kok_model_path)) {
             fs::path real_tok_path = utf8_to_path(kok_model_path).parent_path() / "tokenizer.json";
@@ -23159,6 +23160,7 @@ void test_wave7_suite(WgpuCompositor& gpu) {
                 }
             }
             if (fs::exists(real_tok_path, ec)) {
+                real_tok_present = true;
                 const auto rtoks = tokenize_bpe_json_text("hello world", path_to_generic_utf8(real_tok_path), 128);
                 real_tok_len = rtoks.size();
                 real_tok_ok = !rtoks.empty();
@@ -23193,7 +23195,7 @@ void test_wave7_suite(WgpuCompositor& gpu) {
             ofs << bpe_doc.dump();
         }
         const auto bpe_toks = tokenize_bpe_json_text("hello world<|eot|>", path_to_generic_utf8(bpe_json_path), 64);
-        const bool bpe_ok = real_tok_ok && (bpe_toks == std::vector<int64_t>{14, 21, 99});
+        const bool bpe_ok = (!real_tok_present || real_tok_ok) && (bpe_toks == std::vector<int64_t>{14, 21, 99});
 
         // B. sample_next_token_logits: argmax (temp=0), repetition_penalty, top-p nucleus & determinism
         AutoregressiveSampleConfig sc_arg;
