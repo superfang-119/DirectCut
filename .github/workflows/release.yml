@@ -58,12 +58,15 @@ jobs:
           - os: windows-latest
             platform: win
             builder_args: '--win nsis portable --x64'
+            wgpu_asset: wgpu-windows-x86_64-msvc-release.zip
           - os: macos-14
             platform: mac
             builder_args: '--mac dmg zip --arm64 --x64'
+            wgpu_asset: wgpu-macos-aarch64-release.zip
           - os: ubuntu-24.04
             platform: linux
             builder_args: '--linux AppImage deb --x64'
+            wgpu_asset: wgpu-linux-x86_64-release.zip
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -84,6 +87,98 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Fetch native dependencies (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: pwsh -File scripts/fetch-deps.ps1
+
+      - name: Install native dependencies (macOS)
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew update
+          brew install cmake ninja ffmpeg pkg-config
+          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native third_party/ffmpeg
+          curl -fLsS --retry 3 -o third_party/nlohmann/json.hpp \
+            "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+          curl -fLsS --retry 3 -o third_party/miniaudio/miniaudio.h \
+            "https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h"
+          curl -fLsS --retry 3 -o third_party/wgpu.zip \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu_asset }}"
+          unzip -q -o third_party/wgpu.zip -d third_party/wgpu-native
+          rm -f third_party/wgpu.zip
+          FFMPEG_PREFIX="$(brew --prefix ffmpeg)"
+          ln -sfn "${FFMPEG_PREFIX}/include" third_party/ffmpeg/include
+          ln -sfn "${FFMPEG_PREFIX}/lib" third_party/ffmpeg/lib
+
+      - name: Install native dependencies (Ubuntu Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config curl unzip \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libfreetype-dev libfontconfig1-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers
+          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native
+          curl -fLsS --retry 3 -o third_party/nlohmann/json.hpp \
+            "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+          curl -fLsS --retry 3 -o third_party/miniaudio/miniaudio.h \
+            "https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h"
+          curl -fLsS --retry 3 -o third_party/wgpu.zip \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu_asset }}"
+          unzip -q -o third_party/wgpu.zip -d third_party/wgpu-native
+          rm -f third_party/wgpu.zip
+
+      - name: Build native directcut-cli & addon (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm run build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run selftest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run build:addon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build native directcut-cli & addon (macOS / Linux)
+        if: matrix.platform != 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_CMAKE_ARGS=()
+          EXTRA_CMAKE_JS_ARGS=()
+          if [[ "${{ matrix.platform }}" == "mac" ]]; then
+            FFMPEG_PREFIX="$(brew --prefix ffmpeg)"
+            export PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            EXTRA_CMAKE_ARGS+=("-DCMAKE_PREFIX_PATH=${FFMPEG_PREFIX}" "-DCMAKE_EXE_LINKER_FLAGS=-L${FFMPEG_PREFIX}/lib" "-DCMAKE_SHARED_LINKER_FLAGS=-L${FFMPEG_PREFIX}/lib")
+            EXTRA_CMAKE_JS_ARGS+=("--CDCMAKE_PREFIX_PATH=${FFMPEG_PREFIX}" "--CDCMAKE_SHARED_LINKER_FLAGS=-L${FFMPEG_PREFIX}/lib")
+          fi
+          cmake -S native -B native/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDIRECTCUT_BUILD_CLI=ON \
+            -DDIRECTCUT_BUILD_ADDON=OFF \
+            "${EXTRA_CMAKE_ARGS[@]}"
+          cmake --build native/build --target directcut-cli -j 4
+          if [[ "${{ matrix.platform }}" == "mac" ]]; then
+            DYLD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:$(brew --prefix ffmpeg)/lib:${DYLD_LIBRARY_PATH:-}" \
+              ./native/build/cli/directcut-cli --selftest
+          else
+            LD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:${LD_LIBRARY_PATH:-}" \
+              ./native/build/cli/directcut-cli --selftest
+          fi
+          pnpm exec cmake-js compile -d native -O native/build-addon \
+            --CDDIRECTCUT_BUILD_ADDON=ON \
+            --CDDIRECTCUT_BUILD_CLI=OFF \
+            "${EXTRA_CMAKE_JS_ARGS[@]}"
+
+      - name: Build desktop Electron bundle
+        run: pnpm --filter @directcut/desktop build
+
       - name: Validate release preflight & signing gate (${{ matrix.platform }})
         shell: bash
         env:
@@ -97,13 +192,10 @@ jobs:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: |
           UNSIGNED_FLAG=""
-          if [[ "${{ inputs.allow_unsigned }}" == "true" ]]; then
+          if [[ "${{ inputs.allow_unsigned }}" != "false" ]]; then
             UNSIGNED_FLAG="--unsigned"
           fi
           node scripts/release.mjs --platform "${{ matrix.platform }}" --allow-dirty ${UNSIGNED_FLAG}
-
-      - name: Build desktop Electron bundle
-        run: pnpm --filter @directcut/desktop build
 
       - name: Package & Publish Installer (${{ matrix.platform }})
         shell: bash

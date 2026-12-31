@@ -194,7 +194,8 @@ export class CanvasCliClient {
   async download(resourceId: string, outputPath: string, canvasId?: string): Promise<Record<string, unknown>> {
     const resource = requiredText(resourceId, 'resourceId')
     const output = requiredText(outputPath, 'outputPath')
-    if (!isAbsolute(output)) throw new CanvasCliError('CLI_OUTPUT_NOT_ABSOLUTE', 'outputPath must be absolute')
+    const isAbsoluteOutput = isAbsolute(output) || /^[A-Za-z]:[\\/]/.test(output) || /^(?:\\\\|\/\/)/.test(output)
+    if (!isAbsoluteOutput) throw new CanvasCliError('CLI_OUTPUT_NOT_ABSOLUTE', 'outputPath must be absolute')
     const args = ['resource', 'download', resource, '--output', normalize(output)]
     if (canvasId) args.push('--project-id', requiredText(canvasId, 'canvasId'))
     return this.request(args)

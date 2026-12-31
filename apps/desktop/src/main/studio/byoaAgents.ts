@@ -140,7 +140,8 @@ function findNodeExecutableForShim(shimDir: string): string {
   const localNode = join(shimDir, 'node.exe')
   if (existsSync(localNode)) return localNode
   try {
-    const out = execFileSync('where.exe', ['node.exe'], {
+    const isWindowsHost = process.platform === 'win32'
+    const out = execFileSync(isWindowsHost ? 'where.exe' : 'which', [isWindowsHost ? 'node.exe' : 'node'], {
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore']
