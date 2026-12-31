@@ -12850,7 +12850,7 @@ Write-Output ("CLOSED=" + $script:closed)
         if (!element || element.disabled) return null;
         const rect = element.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null;
-      })()`), `click ${selector}`, 8000)
+      })()`), `click ${selector}`, DEFAULT_WAIT_MS)
       await m32Cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y, button: 'none', buttons: 0 })
       await m32Cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', buttons: 1, clickCount: 1 })
       await m32Cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', buttons: 0, clickCount: 1 })
@@ -12873,7 +12873,16 @@ Write-Output ("CLOSED=" + $script:closed)
     await recoveryWait(() => recoveryEval(`Boolean(document.querySelector('[data-testid="view-canvas-studio"]') && document.querySelector('.react-flow__node[data-id=${JSON.stringify(recoveryPrep.nodeId)}]'))`), 'canvas and shot node visible')
     if (await recoveryEval(`Boolean(document.querySelector('[data-testid="mode-canvas"]:not(.active)'))`)) await recoveryClick('[data-testid="mode-canvas"]')
     await recoveryClick(`.react-flow__node[data-id=${JSON.stringify(recoveryPrep.nodeId)}] .canvas-node-head`)
-    await recoveryClick('[data-testid="btn-canvas-dock-run"]')
+    await recoveryClick('[data-testid="btn-canvas-dock-run"]').catch(async (error) => {
+      const debug = await recoveryEval(`(() => ({
+        selected: Array.from(document.querySelectorAll('.react-flow__node.selected')).map((element) => element.getAttribute('data-id')),
+        dock: Boolean(document.querySelector('[data-testid="canvas-floating-param-dock"]')),
+        buttons: Array.from(document.querySelectorAll('[data-testid="btn-canvas-dock-run"]')).map((element) => ({ disabled: element.disabled, text: element.textContent, rect: element.getBoundingClientRect().toJSON() })),
+        alerts: Array.from(document.querySelectorAll('[role="alert"], .toast, .dc-toast')).map((element) => element.textContent || ''),
+        active: document.activeElement?.getAttribute?.('data-testid') || document.activeElement?.tagName || ''
+      }))()`).catch((debugError) => ({ debugError: String(debugError) }))
+      throw new Error(`${error instanceof Error ? error.message : String(error)} debug=${JSON.stringify(debug)}`)
+    })
     const firstFailure = await recoveryWait(() => recoveryEval(`(async () => {
       const result = await window.directStudio.callTool('get_job_queue', {});
       const jobs = (result?.data?.jobs || []).filter((job) => job.shotId === ${JSON.stringify(recoveryPrep.shotId)});

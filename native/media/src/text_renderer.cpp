@@ -3013,7 +3013,7 @@ std::vector<uint8_t> rasterize_text_gdiplus(
                 std::vector<WrappedLine> wrapped;
 
                 for (int attempt = 0; attempt < 10; ++attempt) {
-                    const uint32_t px_h = static_cast<uint32_t>(std::max(10LL, std::lround(px_f)));
+                    const uint32_t px_h = static_cast<uint32_t>(std::max(10L, std::lround(px_f)));
                     FT_Set_Pixel_Sizes(face, 0, px_h);
                     const double eff_scale = initial_scale * (px_f / std::max(1.0, initial_px));
                     int pad_x = 0, pad_y = 0;
@@ -3076,7 +3076,7 @@ std::vector<uint8_t> rasterize_text_gdiplus(
                     px_f = std::max(10.0, px_f * std::clamp(shrink, 0.50, 0.90));
                 }
 
-                const uint32_t final_px = static_cast<uint32_t>(std::max(10LL, std::lround(px_f)));
+                const uint32_t final_px = static_cast<uint32_t>(std::max(10L, std::lround(px_f)));
                 FT_Set_Pixel_Sizes(face, 0, final_px);
                 const double final_scale = initial_scale * (px_f / std::max(1.0, initial_px));
                 const int space_w = std::max(2, measure_cps({' '}));

@@ -1044,7 +1044,7 @@ McpEngine::DispatchResult McpEngine::dispatch_jsonrpc(
     const std::string& client_name,
     const std::string& draft_token
 ) {
-    return dispatch_jsonrpc(req, client_name, draft_token, DispatchOptions{});
+    return dispatch_jsonrpc(req, client_name, draft_token, DispatchOptions{"", false, false, false});
 }
 
 McpEngine::DispatchResult McpEngine::dispatch_jsonrpc(

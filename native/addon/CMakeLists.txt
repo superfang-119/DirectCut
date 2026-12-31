@@ -22,6 +22,7 @@ set_target_properties(directcut_addon PROPERTIES
     SUFFIX ".node"
     OUTPUT_NAME "directcut_core"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>"
 )
 
 target_include_directories(directcut_addon PRIVATE

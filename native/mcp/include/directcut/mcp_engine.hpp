@@ -133,7 +133,7 @@ public:
     static nlohmann::json read_static_resource(const std::string& uri);
     static std::optional<nlohmann::json> handle_handshake(
         const nlohmann::json& req,
-        const DispatchOptions& opts = DispatchOptions{}
+        const DispatchOptions& opts = DispatchOptions{"", false, false, false}
     );
     static bool opens_editor(const std::string& method);
     static nlohmann::json jsonrpc_error(const nlohmann::json& id, int code, const std::string& message);

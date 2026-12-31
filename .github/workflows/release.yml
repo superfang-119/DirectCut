@@ -66,7 +66,7 @@ jobs:
             wgpu_asset: wgpu-windows-x86_64-msvc-release.zip
           - os: macos-latest
             platform: mac
-            builder_args: '--mac dmg zip --arm64 --x64'
+            builder_args: '--mac dmg zip --arm64'
             wgpu_asset: wgpu-macos-aarch64-release.zip
           - os: ubuntu-24.04
             platform: linux
@@ -141,6 +141,20 @@ jobs:
           curl -fLsS --retry 3 -o third_party/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h \
             "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/master/sherpa-onnx/c-api/c-api.h"
 
+      - name: Prepare Node.js native build headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if pnpm exec cmake-js install -d native --log-level verbose; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          exit 1
+
       - name: Build native directcut-cli & addon (Windows)
         if: matrix.platform == 'win'
         shell: pwsh
@@ -210,7 +224,12 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [[ ! -f "native/build-addon/Release/directcut_core.node" ]]; then
-            echo "::warning::Native addon binary not found in native/build-addon/Release; ensure native build artifacts are staged before publishing."
+            echo "::error::Native addon binary not found in native/build-addon/Release."
+            exit 1
+          fi
+          if [[ "${{ matrix.platform }}" == "mac" ]] && ! lipo -info native/build-addon/Release/directcut_core.node | grep -q 'arm64'; then
+            echo "::error::The macOS native addon must be arm64 for this runner and package target."
+            exit 1
           fi
           PUBLISH_MODE="never"
           if [[ "${{ github.event_name }}" == "push" || "${{ inputs.publish }}" == "true" ]]; then
