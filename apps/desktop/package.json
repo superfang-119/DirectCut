@@ -3,6 +3,7 @@
   "version": "3.0.0",
   "private": true,
   "description": "DirectCut Electron Desktop Application",
+  "homepage": "https://github.com/superfang-119/DirectCut#readme",
   "author": "方知微 (@superfang119)",
   "license": "GPL-3.0-or-later",
   "main": "./out/main/index.js",

@@ -231,6 +231,10 @@ jobs:
             echo "::error::The macOS native addon must be arm64 for this runner and package target."
             exit 1
           fi
+          if [[ "${{ matrix.platform }}" == "mac" && "${{ inputs.allow_unsigned }}" == "true" ]]; then
+            unset CSC_LINK CSC_KEY_PASSWORD
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
           PUBLISH_MODE="never"
           if [[ "${{ github.event_name }}" == "push" || "${{ inputs.publish }}" == "true" ]]; then
             PUBLISH_MODE="always"
