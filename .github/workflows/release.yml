@@ -146,7 +146,7 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if pnpm exec cmake-js install -d native --log-level verbose; then
+            if node scripts/prepare-node-headers.mjs; then
               exit 0
             fi
             if [[ "$attempt" -lt 3 ]]; then
