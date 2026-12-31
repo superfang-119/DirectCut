@@ -43,6 +43,11 @@ jobs:
       - name: Run unified release preflight (version parity, icons & metadata dry-run)
         run: node scripts/release.mjs --dry-run
 
+      - name: Install test media tools (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Run desktop unit tests & TypeScript typecheck
         run: |
           pnpm --filter @directcut/desktop test:unit

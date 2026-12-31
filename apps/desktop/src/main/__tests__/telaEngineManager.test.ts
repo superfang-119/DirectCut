@@ -43,6 +43,7 @@ registerHooks({
 const dlMod = await import('../telaDownloadEngine')
 const mgrMod = await import('../telaEngineManager')
 const typesMod = await import('../../shared/telaEngineTypes')
+const TELA_TEST_BINARY = process.platform === 'win32' ? 'tela.exe' : 'tela'
 const { buildTelaCudaRecommendation, normalizeModelResidencyPrefs } = typesMod
 
 const {
@@ -684,7 +685,7 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
     const fakePresetBytes = Buffer.from('# viggle preset\n--pins 12\n')
     const fakeW4a4Bytes = Buffer.from('MZ-FAKE-TELA-W4A4-DLL')
     const zipBytes = buildTestZip([
-      { name: 'bin/tela.exe', data: fakeExeBytes },
+      { name: `bin/${TELA_TEST_BINARY}`, data: fakeExeBytes },
       { name: 'presets/viggle-remake.txt', data: fakePresetBytes }
     ])
     const zipSha = sha256Hex(zipBytes)
@@ -763,7 +764,7 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
       assert.throws(() => extractZipSafe(maliciousPath, join(sandbox.dir, 'safe-out')), /路径穿越/)
 
       // 接管外部已有 v0.5.23/bin/tela.exe（不复制文件）
-      const externalExe = join(sandbox.dir, 'external-tela', 'v0.5.23', 'bin', 'tela.exe')
+      const externalExe = join(sandbox.dir, 'external-tela', 'v0.5.23', 'bin', TELA_TEST_BINARY)
       mkdirSync(dirname(externalExe), { recursive: true })
       writeFileSync(externalExe, Buffer.from('EXTERNAL-TELA-0.5.23'))
 
@@ -1139,7 +1140,7 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
       const queuePath = join(sandbox.dir, 'engines', 'download-queue.json')
       const modelsDir = join(sandbox.dir, 'models')
       const extraDir = join(sandbox.dir, 'extra_models')
-      const fakeExe = join(sandbox.dir, 'v0.5.24', 'bin', 'tela.exe')
+      const fakeExe = join(sandbox.dir, 'v0.5.24', 'bin', TELA_TEST_BINARY)
       mkdirSync(dirname(fakeExe), { recursive: true })
       mkdirSync(modelsDir, { recursive: true })
       mkdirSync(extraDir, { recursive: true })
