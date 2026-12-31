@@ -59,7 +59,7 @@ if (ready()) {
     verifyChecksum(sumsPath, headersName, headersPath)
 
     mkdirSync(cacheDir, { recursive: true })
-    run('tar', ['-xzf', '-', '-C', cacheDir, '--strip-components=1'], readFileSync(headersPath))
+    run('tar', ['-xzf', '-', '-C', cacheDir.replaceAll('\\', '/'), '--strip-components=1'], readFileSync(headersPath))
 
     if (libPath) {
       const libName = `win-${process.arch}/node.lib`

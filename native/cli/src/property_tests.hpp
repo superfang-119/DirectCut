@@ -510,7 +510,7 @@ void run_property_tests_suite(directcut::WgpuCompositor& gpu, CheckFn&& check) {
         if (generate_synthetic_test_mp4(mp4, 320, 180, 24.0, 2.0, 440.0)) {
             DecoderPool decoders(2);
             McpEngine engine(decoders, gpu);
-            auto call = [&](const std::string& name, const nlohmann::json& args) {
+            auto call = [&](const std::string& name, const nlohmann::json& args) -> nlohmann::json {
                 return engine.dispatch_jsonrpc({
                     {"jsonrpc", "2.0"}, {"id", 77}, {"method", "tools/call"},
                     {"params", {{"name", name}, {"arguments", args}}}
@@ -636,7 +636,7 @@ void run_property_tests_suite(directcut::WgpuCompositor& gpu, CheckFn&& check) {
     {
         DecoderPool decoders(2);
         McpEngine engine(decoders, gpu);
-        auto call = [&](const std::string& name, const nlohmann::json& args) {
+        auto call = [&](const std::string& name, const nlohmann::json& args) -> nlohmann::json {
             return engine.dispatch_jsonrpc({
                 {"jsonrpc", "2.0"}, {"id", 88}, {"method", "tools/call"},
                 {"params", {{"name", name}, {"arguments", args}}}
