@@ -236,7 +236,7 @@ jobs:
             PUBLISH_MODE="always"
           fi
           npx --yes electron-builder \
-            --config apps/desktop/electron-builder.yml \
+            --config electron-builder.yml \
             --projectDir apps/desktop \
             ${{ matrix.builder_args }} \
             --publish "$PUBLISH_MODE"
