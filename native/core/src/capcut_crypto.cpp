@@ -496,7 +496,7 @@ std::string capcut_file_sha256_hex(const std::filesystem::path& path) {
     static std::mutex mu;
     static std::map<std::string, std::string> cache;
     std::ostringstream key;
-    key << path_to_generic_utf8(absolute_clean(path)) << "|" << size << "|" << mtime.time_since_epoch().count();
+    key << path_to_generic_utf8(absolute_clean(path)) << "|" << size << "|" << static_cast<long long>(mtime.time_since_epoch().count());
     {
         std::lock_guard<std::mutex> lock(mu);
         auto it = cache.find(key.str());

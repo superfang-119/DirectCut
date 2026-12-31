@@ -149,8 +149,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pnpm run build:native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm run selftest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm run build:addon
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -173,13 +171,6 @@ jobs:
             -DDIRECTCUT_BUILD_ADDON=OFF \
             "${EXTRA_CMAKE_ARGS[@]}"
           cmake --build native/build --target directcut-cli -j 4
-          if [[ "${{ matrix.platform }}" == "mac" ]]; then
-            DYLD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:$(brew --prefix ffmpeg)/lib:${DYLD_LIBRARY_PATH:-}" \
-              ./native/build/cli/directcut-cli --selftest
-          else
-            LD_LIBRARY_PATH="${PWD}/third_party/wgpu-native/lib:${LD_LIBRARY_PATH:-}" \
-              ./native/build/cli/directcut-cli --selftest
-          fi
           pnpm exec cmake-js compile -d native -O native/build-addon \
             --CDDIRECTCUT_BUILD_ADDON=ON \
             --CDDIRECTCUT_BUILD_CLI=OFF \

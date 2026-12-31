@@ -125,6 +125,27 @@ std::string build_cache_key(const TextStyle& s, uint32_t w, uint32_t h, int64_t 
     return oss.str();
 }
 
+const std::vector<TitleLanguagePresetSpec>& title_language_preset_table() {
+    static const std::vector<TitleLanguagePresetSpec> kLangPresets = {
+        {"arabic", "\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9", "rtl", "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\xD9\x8B \xD8\xA8\xD8\xA7\xD9\x84\xD8\xB9\xD8\xA7\xD9\x84\xD9\x85 \xE2\x9C\xA8", "Segoe UI", true, 96.0, {1.0, 0.96, 0.82, 1.0}, true, RGBA::black(), 5.0, true, true, {0.06, 0.08, 0.12, 1.0}, 0.72},
+        {"chinese", "\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87", "ltr", "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C \xF0\x9F\x8E\xAC", "Microsoft YaHei UI", true, 100.0, RGBA::white(), true, RGBA::black(), 6.0, true, false, RGBA::black(), 0.72},
+        {"chinese_traditional", "\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87", "ltr", "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C \xE2\x9C\xA8", "Microsoft JhengHei UI", true, 100.0, {1.0, 0.95, 0.78, 1.0}, true, {0.10, 0.08, 0.06, 1.0}, 6.0, true, true, {0.08, 0.07, 0.09, 1.0}, 0.68},
+        {"hindi", "\xE0\xA4\xB9\xE0\xA4\xBF\xE0\xA4\xA8\xE0\xA5\x8D\xE0\xA4\xA6\xE0\xA5\x80", "ltr", "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87 \xE0\xA4\xA6\xE0\xA5\x81\xE0\xA4\xA8\xE0\xA4\xBF\xE0\xA4\xAF\xE0\xA4\xBE \xF0\x9F\x94\xA5", "Nirmala UI", true, 96.0, {1.0, 0.88, 0.36, 1.0}, true, {0.16, 0.06, 0.02, 1.0}, 5.5, true, false, RGBA::black(), 0.72},
+        {"thai", "\xE0\xB9\x84\xE0\xB8\x97\xE0\xB8\xA2", "ltr", "\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\xAA\xE0\xB8\x94\xE0\xB8\xB5\xE0\xB8\x8A\xE0\xB8\xB2\xE0\xB8\xA7\xE0\xB9\x82\xE0\xB8\xA5\xE0\xB8\x81 \xF0\x9F\x8E\xAC", "Leelawadee UI", true, 96.0, RGBA::white(), true, {0.06, 0.14, 0.24, 1.0}, 5.0, true, true, {0.04, 0.09, 0.16, 1.0}, 0.70},
+        {"japanese", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "ltr", "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF\xE4\xB8\x96\xE7\x95\x8C \xE2\x9C\xA8", "Yu Gothic UI", true, 96.0, {0.96, 0.98, 1.0, 1.0}, true, {0.08, 0.10, 0.16, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
+        {"korean", "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4", "ltr", "\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94 \xEC\x84\xB8\xEA\xB3\x84 \xF0\x9F\x94\xA5", "Malgun Gothic", true, 96.0, {1.0, 0.94, 0.98, 1.0}, true, {0.14, 0.04, 0.10, 1.0}, 5.5, true, true, {0.10, 0.04, 0.12, 1.0}, 0.70},
+        {"hebrew", "\xD7\xA2\xD7\x91\xD7\xA8\xD7\x99\xD7\xAA", "rtl", "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xD7\xA2\xD7\x95\xD7\x9C\xD7\x9D \xE2\x9C\xA8", "Segoe UI", true, 96.0, {0.92, 0.97, 1.0, 1.0}, true, {0.05, 0.09, 0.16, 1.0}, 5.0, true, true, {0.04, 0.08, 0.16, 1.0}, 0.72},
+        {"persian", "\xD9\x81\xD8\xA7\xD8\xB1\xD8\xB3\xDB\x8C", "rtl", "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85 \xD8\xAF\xD9\x86\xDB\x8C\xD8\xA7 \xF0\x9F\x8E\xAC", "Tahoma", true, 96.0, {0.98, 0.95, 0.86, 1.0}, true, {0.08, 0.12, 0.10, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
+        {"urdu", "\xD8\xA7\xD8\xB1\xD8\xAF\xD9\x88", "rtl", "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85 \xD8\xAF\xD9\x86\xDB\x8C\xD8\xA7 \xE2\x9C\xA8", "Nirmala UI", true, 96.0, {0.90, 1.0, 0.93, 1.0}, true, {0.03, 0.12, 0.06, 1.0}, 5.0, true, true, {0.04, 0.10, 0.06, 1.0}, 0.72},
+        {"bengali", "\xE0\xA6\xAC\xE0\xA6\xBE\xE0\xA6\x82\xE0\xA6\xB2\xE0\xA6\xBE", "ltr", "\xE0\xA6\xB9\xE0\xA7\x8D\xE0\xA6\xAF\xE0\xA6\xBE\xE0\xA6\xB2\xE0\xA7\x8B \xE0\xA6\xAC\xE0\xA6\xBF\xE0\xA6\xB6\xE0\xA7\x8D\xE0\xA6\xAC \xF0\x9F\x94\xA5", "Nirmala UI", true, 96.0, {1.0, 0.95, 0.84, 1.0}, true, {0.14, 0.05, 0.05, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
+        {"vietnamese", "Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t", "ltr", "Xin ch\xC3\xA0o th\xE1\xBA\xBF gi\xE1\xBB\x9Bi \xF0\x9F\x8E\xAC", "Segoe UI", true, 96.0, RGBA::white(), true, RGBA::black(), 5.0, true, true, {0.12, 0.06, 0.04, 1.0}, 0.68},
+        {"russian", "\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9", "ltr", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82, \xD0\xBC\xD0\xB8\xD1\x80 \xE2\x9C\xA8", "Segoe UI", true, 96.0, {0.94, 0.98, 1.0, 1.0}, true, {0.06, 0.08, 0.14, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
+        {"ukrainian", "\xD0\xA3\xD0\xBA\xD1\x80\xD0\xB0\xD1\x97\xD0\xBD\xD1\x81\xD1\x8C\xD0\xBA\xD0\xB0", "ltr", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD1\x96\xD1\x82, \xD1\x81\xD0\xB2\xD1\x96\xD1\x82\xD0\xB5 \xF0\x9F\x94\xA5", "Segoe UI", true, 96.0, {1.0, 0.92, 0.25, 1.0}, true, {0.04, 0.12, 0.28, 1.0}, 5.5, true, true, {0.04, 0.10, 0.24, 1.0}, 0.70},
+        {"greek", "\xCE\x95\xCE\xBB\xCE\xBB\xCE\xB7\xCE\xBD\xCE\xB9\xCE\xBA\xCE\xAC", "ltr", "\xCE\x93\xCE\xB5\xCE\xB9\xCE\xB1 \xCF\x83\xCE\xBF\xCF\x85 \xCE\xBA\xCF\x8C\xCF\x83\xCE\xBC\xCE\xB5 \xF0\x9F\x8E\xAC", "Segoe UI", true, 96.0, {0.95, 0.98, 1.0, 1.0}, true, {0.05, 0.11, 0.22, 1.0}, 5.0, true, false, RGBA::black(), 0.72}
+    };
+    return kLangPresets;
+}
+
 const std::vector<TextAnimationPresetSpec>& text_animation_preset_table() {
     static const std::vector<TextAnimationPresetSpec> kPresets = {
         {"mask_reveal", "entrance", "Mask Reveal", "遮罩浮现", "FOCUS", "", 0.75},
@@ -845,27 +866,6 @@ void pargb_bitmap_to_rgba(Gdiplus::Bitmap& b, uint32_t w, uint32_t h, std::vecto
         }
     }
     b.UnlockBits(&bd);
-}
-
-const std::vector<TitleLanguagePresetSpec>& title_language_preset_table() {
-    static const std::vector<TitleLanguagePresetSpec> kLangPresets = {
-        {"arabic", "\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9", "rtl", "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\xD9\x8B \xD8\xA8\xD8\xA7\xD9\x84\xD8\xB9\xD8\xA7\xD9\x84\xD9\x85 \xE2\x9C\xA8", "Segoe UI", true, 96.0, {1.0, 0.96, 0.82, 1.0}, true, RGBA::black(), 5.0, true, true, {0.06, 0.08, 0.12, 1.0}, 0.72},
-        {"chinese", "\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87", "ltr", "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C \xF0\x9F\x8E\xAC", "Microsoft YaHei UI", true, 100.0, RGBA::white(), true, RGBA::black(), 6.0, true, false, RGBA::black(), 0.72},
-        {"chinese_traditional", "\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87", "ltr", "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C \xE2\x9C\xA8", "Microsoft JhengHei UI", true, 100.0, {1.0, 0.95, 0.78, 1.0}, true, {0.10, 0.08, 0.06, 1.0}, 6.0, true, true, {0.08, 0.07, 0.09, 1.0}, 0.68},
-        {"hindi", "\xE0\xA4\xB9\xE0\xA4\xBF\xE0\xA4\xA8\xE0\xA5\x8D\xE0\xA4\xA6\xE0\xA5\x80", "ltr", "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87 \xE0\xA4\xA6\xE0\xA5\x81\xE0\xA4\xA8\xE0\xA4\xBF\xE0\xA4\xAF\xE0\xA4\xBE \xF0\x9F\x94\xA5", "Nirmala UI", true, 96.0, {1.0, 0.88, 0.36, 1.0}, true, {0.16, 0.06, 0.02, 1.0}, 5.5, true, false, RGBA::black(), 0.72},
-        {"thai", "\xE0\xB9\x84\xE0\xB8\x97\xE0\xB8\xA2", "ltr", "\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\xAA\xE0\xB8\x94\xE0\xB8\xB5\xE0\xB8\x8A\xE0\xB8\xB2\xE0\xB8\xA7\xE0\xB9\x82\xE0\xB8\xA5\xE0\xB8\x81 \xF0\x9F\x8E\xAC", "Leelawadee UI", true, 96.0, RGBA::white(), true, {0.06, 0.14, 0.24, 1.0}, 5.0, true, true, {0.04, 0.09, 0.16, 1.0}, 0.70},
-        {"japanese", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "ltr", "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF\xE4\xB8\x96\xE7\x95\x8C \xE2\x9C\xA8", "Yu Gothic UI", true, 96.0, {0.96, 0.98, 1.0, 1.0}, true, {0.08, 0.10, 0.16, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
-        {"korean", "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4", "ltr", "\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94 \xEC\x84\xB8\xEA\xB3\x84 \xF0\x9F\x94\xA5", "Malgun Gothic", true, 96.0, {1.0, 0.94, 0.98, 1.0}, true, {0.14, 0.04, 0.10, 1.0}, 5.5, true, true, {0.10, 0.04, 0.12, 1.0}, 0.70},
-        {"hebrew", "\xD7\xA2\xD7\x91\xD7\xA8\xD7\x99\xD7\xAA", "rtl", "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xD7\xA2\xD7\x95\xD7\x9C\xD7\x9D \xE2\x9C\xA8", "Segoe UI", true, 96.0, {0.92, 0.97, 1.0, 1.0}, true, {0.05, 0.09, 0.16, 1.0}, 5.0, true, true, {0.04, 0.08, 0.16, 1.0}, 0.72},
-        {"persian", "\xD9\x81\xD8\xA7\xD8\xB1\xD8\xB3\xDB\x8C", "rtl", "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85 \xD8\xAF\xD9\x86\xDB\x8C\xD8\xA7 \xF0\x9F\x8E\xAC", "Tahoma", true, 96.0, {0.98, 0.95, 0.86, 1.0}, true, {0.08, 0.12, 0.10, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
-        {"urdu", "\xD8\xA7\xD8\xB1\xD8\xAF\xD9\x88", "rtl", "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85 \xD8\xAF\xD9\x86\xDB\x8C\xD8\xA7 \xE2\x9C\xA8", "Nirmala UI", true, 96.0, {0.90, 1.0, 0.93, 1.0}, true, {0.03, 0.12, 0.06, 1.0}, 5.0, true, true, {0.04, 0.10, 0.06, 1.0}, 0.72},
-        {"bengali", "\xE0\xA6\xAC\xE0\xA6\xBE\xE0\xA6\x82\xE0\xA6\xB2\xE0\xA6\xBE", "ltr", "\xE0\xA6\xB9\xE0\xA7\x8D\xE0\xA6\xAF\xE0\xA6\xBE\xE0\xA6\xB2\xE0\xA7\x8B \xE0\xA6\xAC\xE0\xA6\xBF\xE0\xA6\xB6\xE0\xA7\x8D\xE0\xA6\xAC \xF0\x9F\x94\xA5", "Nirmala UI", true, 96.0, {1.0, 0.95, 0.84, 1.0}, true, {0.14, 0.05, 0.05, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
-        {"vietnamese", "Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t", "ltr", "Xin ch\xC3\xA0o th\xE1\xBA\xBF gi\xE1\xBB\x9Bi \xF0\x9F\x8E\xAC", "Segoe UI", true, 96.0, RGBA::white(), true, RGBA::black(), 5.0, true, true, {0.12, 0.06, 0.04, 1.0}, 0.68},
-        {"russian", "\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9", "ltr", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82, \xD0\xBC\xD0\xB8\xD1\x80 \xE2\x9C\xA8", "Segoe UI", true, 96.0, {0.94, 0.98, 1.0, 1.0}, true, {0.06, 0.08, 0.14, 1.0}, 5.0, true, false, RGBA::black(), 0.72},
-        {"ukrainian", "\xD0\xA3\xD0\xBA\xD1\x80\xD0\xB0\xD1\x97\xD0\xBD\xD1\x81\xD1\x8C\xD0\xBA\xD0\xB0", "ltr", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD1\x96\xD1\x82, \xD1\x81\xD0\xB2\xD1\x96\xD1\x82\xD0\xB5 \xF0\x9F\x94\xA5", "Segoe UI", true, 96.0, {1.0, 0.92, 0.25, 1.0}, true, {0.04, 0.12, 0.28, 1.0}, 5.5, true, true, {0.04, 0.10, 0.24, 1.0}, 0.70},
-        {"greek", "\xCE\x95\xCE\xBB\xCE\xBB\xCE\xB7\xCE\xBD\xCE\xB9\xCE\xBA\xCE\xAC", "ltr", "\xCE\x93\xCE\xB5\xCE\xB9\xCE\xB1 \xCF\x83\xCE\xBF\xCF\x85 \xCE\xBA\xCF\x8C\xCF\x83\xCE\xBC\xCE\xB5 \xF0\x9F\x8E\xAC", "Segoe UI", true, 96.0, {0.95, 0.98, 1.0, 1.0}, true, {0.05, 0.11, 0.22, 1.0}, 5.0, true, false, RGBA::black(), 0.72}
-    };
-    return kLangPresets;
 }
 
 bool detect_text_is_rtl(const std::string& utf8, const std::optional<std::string>& explicit_dir) {
@@ -3013,7 +3013,7 @@ std::vector<uint8_t> rasterize_text_gdiplus(
                 std::vector<WrappedLine> wrapped;
 
                 for (int attempt = 0; attempt < 10; ++attempt) {
-                    const uint32_t px_h = static_cast<uint32_t>(std::max(10.0, std::lround(px_f)));
+                    const uint32_t px_h = static_cast<uint32_t>(std::max(10LL, std::lround(px_f)));
                     FT_Set_Pixel_Sizes(face, 0, px_h);
                     const double eff_scale = initial_scale * (px_f / std::max(1.0, initial_px));
                     int pad_x = 0, pad_y = 0;
@@ -3076,7 +3076,7 @@ std::vector<uint8_t> rasterize_text_gdiplus(
                     px_f = std::max(10.0, px_f * std::clamp(shrink, 0.50, 0.90));
                 }
 
-                const uint32_t final_px = static_cast<uint32_t>(std::max(10.0, std::lround(px_f)));
+                const uint32_t final_px = static_cast<uint32_t>(std::max(10LL, std::lround(px_f)));
                 FT_Set_Pixel_Sizes(face, 0, final_px);
                 const double final_scale = initial_scale * (px_f / std::max(1.0, initial_px));
                 const int space_w = std::max(2, measure_cps({' '}));
