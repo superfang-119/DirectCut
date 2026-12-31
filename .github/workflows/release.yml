@@ -64,7 +64,7 @@ jobs:
             platform: win
             builder_args: '--win nsis portable --x64'
             wgpu_asset: wgpu-windows-x86_64-msvc-release.zip
-          - os: macos-14
+          - os: macos-latest
             platform: mac
             builder_args: '--mac dmg zip --arm64 --x64'
             wgpu_asset: wgpu-macos-aarch64-release.zip
@@ -104,7 +104,7 @@ jobs:
           set -euo pipefail
           brew update
           brew install cmake ninja ffmpeg pkg-config
-          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native third_party/ffmpeg
+          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native third_party/ffmpeg third_party/sherpa-onnx/include/sherpa-onnx/c-api
           curl -fLsS --retry 3 -o third_party/nlohmann/json.hpp \
             "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
           curl -fLsS --retry 3 -o third_party/miniaudio/miniaudio.h \
@@ -113,6 +113,8 @@ jobs:
             "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu_asset }}"
           unzip -q -o third_party/wgpu.zip -d third_party/wgpu-native
           rm -f third_party/wgpu.zip
+          curl -fLsS --retry 3 -o third_party/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h \
+            "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/master/sherpa-onnx/c-api/c-api.h"
           FFMPEG_PREFIX="$(brew --prefix ffmpeg)"
           ln -sfn "${FFMPEG_PREFIX}/include" third_party/ffmpeg/include
           ln -sfn "${FFMPEG_PREFIX}/lib" third_party/ffmpeg/lib
@@ -127,7 +129,7 @@ jobs:
             build-essential cmake ninja-build pkg-config curl unzip \
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
             libfreetype-dev libfontconfig1-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers
-          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native
+          mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native third_party/sherpa-onnx/include/sherpa-onnx/c-api
           curl -fLsS --retry 3 -o third_party/nlohmann/json.hpp \
             "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
           curl -fLsS --retry 3 -o third_party/miniaudio/miniaudio.h \
@@ -136,6 +138,8 @@ jobs:
             "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu_asset }}"
           unzip -q -o third_party/wgpu.zip -d third_party/wgpu-native
           rm -f third_party/wgpu.zip
+          curl -fLsS --retry 3 -o third_party/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h \
+            "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/master/sherpa-onnx/c-api/c-api.h"
 
       - name: Build native directcut-cli & addon (Windows)
         if: matrix.platform == 'win'

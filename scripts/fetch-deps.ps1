@@ -87,4 +87,17 @@ if ($Force -or !(Test-Path $MaHeader)) {
     Write-Host "[deps] miniaudio already present at $MaHeader" -ForegroundColor DarkGray
 }
 
+# 5. sherpa-onnx C API header (Apache-2.0)
+$SherpaHeader = Join-Path $ThirdParty "sherpa-onnx\include\sherpa-onnx\c-api\c-api.h"
+if ($Force -or !(Test-Path $SherpaHeader)) {
+    Write-Host "[deps] Downloading sherpa-onnx C API header..." -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force -Path (Split-Path $SherpaHeader) | Out-Null
+    $sherpaUrl = "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/master/sherpa-onnx/c-api/c-api.h"
+    & curl.exe -fL --retry 3 --connect-timeout 20 -A "DirectCut" -o $SherpaHeader $sherpaUrl
+    if ($LASTEXITCODE -ne 0) { throw "curl failed downloading sherpa-onnx C API header (exit $LASTEXITCODE)" }
+    Write-Host "[deps] Saved $SherpaHeader" -ForegroundColor Green
+} else {
+    Write-Host "[deps] sherpa-onnx C API header already present at $SherpaHeader" -ForegroundColor DarkGray
+}
+
 Write-Host "[deps] All Phase 1 native dependencies ready." -ForegroundColor Green
