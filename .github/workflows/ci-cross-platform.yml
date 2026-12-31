@@ -85,7 +85,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config curl unzip \
-            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libavformat-dev libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev \
             libfreetype-dev libfontconfig1-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers
           mkdir -p third_party/nlohmann third_party/miniaudio third_party/wgpu-native third_party/sherpa-onnx/include/sherpa-onnx/c-api
           curl -fLsS --retry 3 -o third_party/nlohmann/json.hpp \
