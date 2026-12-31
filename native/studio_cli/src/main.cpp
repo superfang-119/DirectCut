@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -34,7 +35,10 @@
 #include "directstudio/studio_audit.hpp"
 #include "directstudio/studio_extensions.hpp"
 #include "directstudio/studio_features.hpp"
+#include "directstudio/studio_history_film.hpp"
+#include "directstudio/character_identity_audit.hpp"
 #include "directstudio/studio_providers.hpp"
+#include "directstudio/studio_script_breakdown.hpp"
 #include "directstudio/studio_series_bible.hpp"
 #include "directstudio/studio_templates.hpp"
 #include "directstudio/studio_mcp_engine.hpp"
@@ -596,13 +600,13 @@ int run_selftest_cmd() {
                  has_tela ? hw.error : ("unconfigured->error_code=" + hw.error_code));
     }
 
-    // 8. MCP Engine 51-tool catalog, JSON-RPC handshake, atomic rollback & DNS rebinding guard
+    // 8. MCP Engine 57-tool catalog, JSON-RPC handshake, atomic rollback & DNS rebinding guard
     {
         const auto schemas = StudioMcpEngine::all_tool_schemas();
         std::set<std::string> names;
         for (const auto& t : schemas) names.insert(t.value("name", ""));
-        tr.check("mcp.schema_53_tools_unique",
-                 schemas.is_array() && schemas.size() == 53 && names.size() == 53,
+        tr.check("mcp.schema_57_tools_unique",
+                 schemas.is_array() && schemas.size() == 57 && names.size() == 57,
                  "got size=" + std::to_string(schemas.size()) + " unique=" + std::to_string(names.size()));
 
         StudioMcpEngine engine(directcut::path_to_utf8(tmp_dir / "mcp_ws"));
@@ -610,7 +614,7 @@ int run_selftest_cmd() {
         const auto list_res = engine.handle_jsonrpc({{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"}});
         tr.check("mcp.jsonrpc_initialize_and_list",
                  init_res.response["result"]["serverInfo"]["name"] == "directstudio" &&
-                 list_res.response["result"]["tools"].size() == 53);
+                 list_res.response["result"]["tools"].size() == 57);
 
         engine.call_tool("new_studio_project", {{"name", "AtomicTest"}});
         engine.call_tool("add_shot", {{"title", "InitialShot"}});
@@ -764,7 +768,7 @@ int run_selftest_cmd() {
                  canvas_txt.find("\"canvas\"") != std::string::npos);
 
         const auto tpls = list_studio_templates();
-        bool all_tpl_ok = (tpls.size() == 26);
+        bool all_tpl_ok = (tpls.size() == 27);
         for (const auto& info : tpls) {
             auto inst = instantiate_studio_template(info.id);
             if (!inst.has_value() || static_cast<int>(inst->shots.size()) != info.shot_count || info.author.empty() || info.poster_gradient.empty()) {
@@ -803,7 +807,7 @@ int run_selftest_cmd() {
         std::string imported_dstudio;
         std::string imp_err;
         const bool imp_ok = exp_ok && import_portable_studio_zip(zip_path, extract_dir, imported, imported_dstudio, imp_err);
-        tr.check("templates.builtin_16_and_portable_zip_roundtrip",
+        tr.check("templates.builtin_27_and_portable_zip_roundtrip",
                  all_tpl_ok && tpl_extras_ok && exp_ok && imp_ok &&
                  imported.shots.size() == 3 && imported.assets.size() == 1 &&
                  imported.extra_fields.contains("stage3d") &&
@@ -1095,14 +1099,15 @@ int run_selftest_cmd() {
         const auto cloned_proj = feng.snapshot_project();
         tr.check("features.templates_custom_roundtrip_and_fresh_uuids",
                  tpl_save["ok"] == true &&
-                 tpl_list["builtinCount"] == 26 &&
+                 tpl_list["builtinCount"] == 27 &&
                  tpl_list["customCount"] == 1 &&
                  tpl_del["ok"] == true &&
                  !fs::exists(directcut::utf8_to_path(custom_file)) &&
                  tpl_inst["ok"] == true &&
                  cloned_proj.id != orig_proj_id &&
                  cloned_proj.shots[0].id != orig_shot_id &&
-                 !cloned_proj.canvas.nodes.empty());
+                 !cloned_proj.canvas.nodes.empty(),
+                 "save=" + tpl_save.dump() + " list=" + tpl_list.dump() + " inst=" + tpl_inst.dump());
 
         // Stage3D 6 presets + update + capture_to_shot
         bool all_3d_presets = true;
@@ -1135,6 +1140,325 @@ int run_selftest_cmd() {
                  cap_shot->first_frame_asset_id == cap_asset_id &&
                  cap_shot->mode == ShotMode::I2VA,
                  "mk_rc=" + std::to_string(mk_png.exit_code) + " cap_res=" + cap_res.dump());
+
+        StudioProject bad_canvas_proj = StudioProject::make_default("CanvasAuditBad");
+        bad_canvas_proj.target_width = 544;
+        bad_canvas_proj.target_height = 960;
+        StudioAsset missing_media;
+        missing_media.id = "asset_missing_media";
+        missing_media.file_path = "Z:/directcut_missing/canvas_preflight.png";
+        bad_canvas_proj.assets.push_back(missing_media);
+        StudioShot bad_shot;
+        bad_shot.id = "shot_bad";
+        bad_shot.mode = ShotMode::Ref2VA;
+        bad_shot.prompt = "Reference shot";
+        bad_shot.width = 1280;
+        bad_shot.height = 720;
+        bad_shot.frames = 73;
+        bad_shot.fps = 24.0;
+        bad_shot.refs.push_back({"asset_deleted", "ref", "match", 1.0});
+        bad_shot.first_frame_asset_id = missing_media.id;
+        bad_canvas_proj.shots.push_back(bad_shot);
+        bad_canvas_proj.canvas.nodes.push_back({"node_shot_bad", "shot", bad_shot.id, "Bad", 0, 0, 280, 360, nlohmann::json::object()});
+        bad_canvas_proj.canvas.edges.push_back({"edge_dangling", "node_deleted", "node_shot_bad", "ref"});
+        const auto bad_canvas_audit = audit_canvas_project(bad_canvas_proj);
+        std::set<std::string> bad_canvas_codes;
+        for (const auto& finding : bad_canvas_audit["findings"]) bad_canvas_codes.insert(finding.value("code", ""));
+        tr.check("features.canvas_preflight_findings",
+                 bad_canvas_codes.count("missing_reference") == 1 &&
+                 bad_canvas_codes.count("dangling_edge") == 1 &&
+                 bad_canvas_codes.count("aspect_ratio_mismatch") == 1 &&
+                 bad_canvas_codes.count("media_missing") == 1 &&
+                 bad_canvas_audit["errorCount"] == 3 &&
+                 bad_canvas_audit["warningCount"] == 1,
+                 bad_canvas_audit.dump());
+
+        StudioProject good_canvas_proj = StudioProject::make_default("CanvasAuditGood");
+        good_canvas_proj.target_width = 544;
+        good_canvas_proj.target_height = 960;
+        StudioShot main_shot;
+        main_shot.id = "shot_main";
+        main_shot.mode = ShotMode::T2VA;
+        main_shot.prompt = "Main branch";
+        main_shot.width = 544;
+        main_shot.height = 960;
+        main_shot.frames = 73;
+        main_shot.fps = 24.0;
+        good_canvas_proj.shots.push_back(main_shot);
+        good_canvas_proj.canvas.nodes.push_back({"node_main", "shot", main_shot.id, "Main", 0, 0, 280, 360, nlohmann::json::object()});
+        StudioShot alt_shot = main_shot;
+        alt_shot.id = "shot_alt";
+        alt_shot.frames = 240;
+        good_canvas_proj.shots.push_back(alt_shot);
+        good_canvas_proj.canvas.nodes.push_back({"node_alt", "shot", alt_shot.id, "Alt", 0, 500, 280, 360, {{"isAltBranch", true}}});
+        const auto good_canvas_audit = audit_canvas_project(good_canvas_proj);
+        tr.check("features.canvas_preflight_main_branch_duration",
+                 good_canvas_audit["errorCount"] == 0 &&
+                 std::abs(good_canvas_audit["mainDurationSec"].get<double>() - 73.0 / 24.0) < 0.000001,
+                 good_canvas_audit.dump());
+
+        const std::string type_video = directcut::path_to_utf8(ws_feat / "reference_type_video.mp4");
+        const std::string type_audio = directcut::path_to_utf8(ws_feat / "reference_type_audio.wav");
+        const auto type_video_rc = run_external_process(
+            resolve_ffmpeg_executable(),
+            {"-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=24:duration=0.2", "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p", type_video},
+            {}, {}, 20, nullptr);
+        const auto type_audio_rc = run_external_process(
+            resolve_ffmpeg_executable(),
+            {"-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.2,aformat=channel_layouts=stereo", "-c:a", "pcm_s16le", type_audio},
+            {}, {}, 20, nullptr);
+        StudioProject type_project = StudioProject::make_default("ReferenceMediaTypes");
+        StudioAsset type_image_asset; type_image_asset.id = "type_image"; type_image_asset.file_path = cap_png;
+        StudioAsset type_video_asset; type_video_asset.id = "type_video"; type_video_asset.file_path = type_video;
+        StudioAsset type_audio_asset; type_audio_asset.id = "type_audio"; type_audio_asset.file_path = type_audio;
+        type_project.assets = {type_image_asset, type_video_asset, type_audio_asset};
+        auto add_type_shot = [&](const std::string& id, ShotMode mode, const std::string& asset_id, bool motion) {
+            StudioShot shot; shot.id = id; shot.mode = mode; shot.prompt = "Validate reference type before render";
+            if (motion) shot.motion_video_asset_id = asset_id;
+            else shot.first_frame_asset_id = asset_id;
+            type_project.shots.push_back(shot);
+            type_project.canvas.nodes.push_back({"node_" + id, "shot", id, id, 0, 0, 280, 360, nlohmann::json::object()});
+        };
+        add_type_shot("bad_first_video", ShotMode::I2VA, type_video_asset.id, false);
+        add_type_shot("bad_motion_image", ShotMode::Motion2VA, type_image_asset.id, true);
+        add_type_shot("bad_motion_audio", ShotMode::Motion2VA, type_audio_asset.id, true);
+        add_type_shot("good_first_image", ShotMode::I2VA, type_image_asset.id, false);
+        const auto bad_types = audit_canvas_project(type_project, {}, true);
+        const auto type_error_count = std::count_if(bad_types["findings"].begin(), bad_types["findings"].end(), [](const auto& finding) {
+            return finding.value("code", "") == "incompatible_reference_type";
+        });
+        const bool good_first_clean = std::none_of(bad_types["findings"].begin(), bad_types["findings"].end(), [](const auto& finding) {
+            return finding.value("shotId", "") == "good_first_image" && finding.value("code", "") == "incompatible_reference_type";
+        });
+        tr.check("features.reference_media_type_preflight",
+                 type_video_rc.exit_code == 0 && type_audio_rc.exit_code == 0 &&
+                 type_error_count == 3 && good_first_clean,
+                 bad_types.dump() + " video_rc=" + std::to_string(type_video_rc.exit_code) + ":" + type_video_rc.output +
+                 " audio_rc=" + std::to_string(type_audio_rc.exit_code) + ":" + type_audio_rc.output);
+
+        auto history_bible = nlohmann::json({
+            {"kind", "history"}, {"title", "History Test"}, {"targetDurationSec", 60},
+            {"musicCulture", "jawa"}, {"requirePilotApproval", true},
+            {"aiDisclosure", "AI illustration; dramatized dialogue; approximate procedural music"},
+            {"sources", nlohmann::json::array({{{"id", "src1"}, {"title", "Archive"}, {"url", "https://example.org/archive"}}})},
+            {"claims", nlohmann::json::array({{{"id", "c1"}, {"text", "Dated event"}, {"sourceIds", nlohmann::json::array({"src1"})}}})},
+            {"scenes", nlohmann::json::array({
+                {{"id", "h1"}, {"kind", "narration"}, {"role", "hook"}, {"title", "Hook"}, {"text", "A ship strikes the reef"}, {"visualPrompt", "Ship hits reef in first second"}, {"mood", "storm"}},
+                {{"id", "i1"}, {"kind", "dialogue"}, {"role", "introduction"}, {"title", "Captain"}, {"text", "We sail home"}, {"speaker", "Captain"}, {"characters", nlohmann::json::array({"Captain"})}, {"mood", "calm"}},
+                {{"id", "e1"}, {"kind", "silence"}, {"role", "effect"}, {"title", "Aftermath"}, {"text", "Dawn"}, {"mood", "lament"}}
+            })}
+        });
+        const auto history_good = audit_history_film(history_bible, false);
+        const auto history_schedule = build_history_schedule(history_bible);
+        auto history_missing = history_bible;
+        history_missing["sources"] = nlohmann::json::array();
+        const auto history_bad = audit_history_film(history_missing, true);
+        tr.check("features.history_film_sources_schedule_and_pilot",
+                 history_good.errorCount == 0 && history_bad.errorCount >= 2 &&
+                 history_schedule["scenes"].size() == 3 &&
+                 history_schedule["totalDurationSec"].get<double>() >= 60.0 &&
+                 history_schedule["totalDurationSec"].get<double>() <= 600.0 &&
+                 history_schedule["scenes"][1]["duckRatio"].get<double>() == 5.0 &&
+                 score_pilot_dialogue("We sail home", "we sail home") >= 0.99,
+                 history_schedule.dump() + history_bad.dump().dump());
+
+        const auto history_example = history_film_example_bible();
+        tr.check("features.history_film_shared_example",
+                 history_example["targetDurationSec"] == 120 && history_example["scenes"].size() == 6 &&
+                 history_example["scenes"][0]["id"] == "H1" && history_example["scenes"][5]["id"] == "L1" &&
+                 history_example["claims"][0]["sourceIds"][0] == "folk-reference" &&
+                 history_example["sources"][0]["url"] == "https://id.wikipedia.org/wiki/Malin_Kundang",
+                 history_example.dump());
+
+        auto history_no_intro = history_bible;
+        history_no_intro["scenes"].erase(1);
+        history_no_intro["scenes"][1]["characters"] = nlohmann::json::array({"Captain"});
+        history_no_intro["targetDurationSec"] = 601;
+        const auto history_bad_structure = audit_history_film(history_no_intro, false);
+        tr.check("features.history_film_causality_and_duration",
+                 history_bad_structure.errorCount >= 2,
+                 history_bad_structure.dump().dump());
+
+        StudioShot pilot_shot;
+        ShotTake pilot_take;
+        pilot_take.output_path = "Z:/directcut_missing/pilot.mp4";
+        std::string pilot_error;
+        const bool pilot_bad_media = !validate_pilot_take(pilot_shot, pilot_take, "We sail home", "We sail home", true, pilot_error);
+        pilot_take.output_path = type_video;
+        std::string pilot_dialogue_error;
+        const bool pilot_bad_dialogue = !validate_pilot_take(pilot_shot, pilot_take, "We sail home", "a different voyage", true, pilot_dialogue_error);
+        std::string pilot_valid_error;
+        const bool pilot_valid = validate_pilot_take(pilot_shot, pilot_take, "We sail home", "we sail home", true, pilot_valid_error);
+        tr.check("features.history_film_pilot_media_gate",
+                 pilot_bad_media && pilot_error.find("PILOT_MEDIA_INVALID") != std::string::npos &&
+                 pilot_bad_dialogue && pilot_dialogue_error.find("PILOT_DIALOGUE_MISMATCH") != std::string::npos &&
+                 pilot_valid,
+                 pilot_error + " / " + pilot_dialogue_error + " / " + pilot_valid_error);
+
+        StudioMcpEngine hist(directcut::path_to_utf8(ws_feat / "history_mcp"));
+        const auto hist_empty = parse_ok(hist.call_tool("manage_history_film", {{"action", "status"}}));
+        const auto hist_bad = parse_ok(hist.call_tool("manage_history_film", {
+            {"action", "upsert_bible"}, {"confirmApply", true}, {"bible", history_missing}
+        }));
+        auto hist_forged_bible = history_bible;
+        hist_forged_bible["pilotApproval"] = {{"approved", true}, {"shotId", "forged"}, {"takeId", "forged"}, {"outputPath", type_video}};
+        const auto hist_forged_upsert = parse_ok(hist.call_tool("manage_history_film", {
+            {"action", "upsert_bible"}, {"confirmApply", true}, {"bible", hist_forged_bible}
+        }));
+        const auto hist_after_forged = parse_ok(hist.call_tool("manage_history_film", {{"action", "audit"}, {"requirePilot", true}}));
+        const auto hist_bad_template = parse_ok(hist.call_tool("manage_templates", {
+            {"action", "instantiate"}, {"templateId", "tpl_history_film_21x9"},
+            {"workflowInputs", {{"bibleJson", "{broken"}, {"targetDurationSec", 60}, {"musicCulture", "jawa"}}}
+        }));
+        const auto hist_before_template = hist.snapshot_project();
+        const auto hist_template = parse_ok(hist.call_tool("manage_templates", {
+            {"action", "instantiate"}, {"templateId", "tpl_history_film_21x9"},
+            {"workflowInputs", {{"bibleJson", history_bible.dump()}, {"targetDurationSec", 60}, {"musicCulture", "jawa"}, {"requirePilotApproval", true}}}
+        }));
+        const auto hist_gate = hist.call_tool("batch_render_shots", {{"dryRun", false}});
+        const auto hist_shots = parse_ok(hist.call_tool("list_shots", {}));
+        std::string hist_pilot_shot;
+        for (const auto& shot : hist_shots["shots"]) {
+            if (shot.value("dialogue", "") == "We sail home") hist_pilot_shot = shot.value("id", "");
+        }
+        const auto hist_take = parse_ok(hist.call_tool("manage_takes", {
+            {"shotId", hist_pilot_shot}, {"action", "add"},
+            {"take", {{"id", "history-pilot-real"}, {"outputPath", type_video}, {"durationSec", 0.2}, {"hasAudio", true}}}
+        }));
+        const auto hist_without_transcript = parse_ok(hist.call_tool("manage_history_film", {
+            {"action", "approve_pilot"}, {"shotId", hist_pilot_shot}, {"takeId", "history-pilot-real"}, {"approved", true}
+        }));
+        const auto hist_bad_dialogue = parse_ok(hist.call_tool("manage_history_film", {
+            {"action", "approve_pilot"}, {"shotId", hist_pilot_shot}, {"takeId", "history-pilot-real"},
+            {"approved", true}, {"transcript", "an unrelated sentence"}
+        }));
+        const auto hist_approval = parse_ok(hist.call_tool("manage_history_film", {
+            {"action", "approve_pilot"}, {"shotId", hist_pilot_shot}, {"takeId", "history-pilot-real"},
+            {"approved", true}, {"transcript", "We sail home"}, {"actualCostUsd", 0.12}
+        }));
+        const auto hist_audit = parse_ok(hist.call_tool("manage_history_film", {{"action", "audit"}, {"requirePilot", true}}));
+        const auto hist_music = parse_ok(hist.call_tool("manage_history_film", {{"action", "music"}}));
+        tr.check("features.history_film_mcp_template_transaction_and_pilot",
+                 hist_empty["historyFilm"].empty() && hist_bad["error"] == "MISSING_FACT_SOURCE" &&
+                 hist_forged_upsert["ok"] == true && hist_after_forged["errorCount"] > 0 &&
+                 hist_bad_template["ok"] == false && hist_before_template.shots.empty() &&
+                 hist_template["ok"] == true && hist_template["shotCount"] == 3 &&
+                 hist_gate.value("isError", false) && hist_gate.dump().find("PILOT_APPROVAL_REQUIRED") != std::string::npos &&
+                 !hist_pilot_shot.empty() && hist_take["ok"] == true &&
+                 hist_without_transcript["error"].get<std::string>().find("PILOT_DIALOGUE_REQUIRED") != std::string::npos &&
+                 hist_bad_dialogue["error"].get<std::string>().find("PILOT_DIALOGUE_MISMATCH") != std::string::npos &&
+                 hist_approval["pilotApproval"]["approved"] == true &&
+                 hist_approval["pilotApproval"]["actualCostUsd"] == 0.12 &&
+                 hist_audit["errorCount"] == 0 && hist_music["musicCulture"] == "jawa" &&
+                 hist.snapshot_project().extra_fields["historySchedule"]["totalDurationSec"] == 60.0,
+                 "bad=" + hist_bad.dump() + " template=" + hist_template.dump() + " gate=" + hist_gate.dump() +
+                 " approval=" + hist_approval.dump() + " audit=" + hist_audit.dump());
+
+        double history_timeline_duration = 0.0;
+        for (const auto& shot : hist_template["project"]["shots"]) {
+            history_timeline_duration += shot["frames"].get<double>() / shot["fps"].get<double>();
+        }
+        tr.check("features.history_film_long_silence_real_timeline_duration",
+                 std::abs(history_timeline_duration - 60.0) <= 1.0 / 24.0,
+                 "timelineSec=" + std::to_string(history_timeline_duration));
+
+        const auto hist_music_record = parse_ok(hist.call_tool("manage_history_film", {
+            {"action", "music"}, {"confirmApply", true},
+            {"record", {{"outputPath", type_audio}, {"culture", "jawa"}, {"durationSec", 0.2},
+                        {"eventCount", 3}, {"peak", 0.78}, {"sampleRate", 48000}, {"channels", 2}}}
+        }));
+        const auto hist_music_status = parse_ok(hist.call_tool("manage_history_film", {{"action", "status"}}));
+        const auto hist_music_record_audit = parse_ok(hist.call_tool("manage_history_film", {{"action", "audit"}, {"requirePilot", true}}));
+        tr.check("features.history_film_music_record_persists_and_keeps_pilot",
+                 hist_music_record["ok"] == true &&
+                 hist_music_status["historyMusic"]["outputPath"] == type_audio &&
+                 hist_music_status["historyMusic"]["eventCount"] == 3 &&
+                 hist_music_record_audit["errorCount"] == 0 &&
+                 hist.snapshot_project().extra_fields["historyMusic"]["outputPath"] == type_audio,
+                 hist_music_record.dump() + " status=" + hist_music_status.dump());
+
+        const fs::path history_autosave_path = ws_feat / "history_mcp" / "studio-autosave.dstudio";
+        const bool history_autosave_primed = hist.flush_autosave_now();
+        const auto history_readonly_mtime = fs::last_write_time(history_autosave_path);
+        (void)parse_ok(hist.call_tool("manage_history_film", {}));
+        (void)parse_ok(hist.call_tool("manage_history_film", {{"action", "status"}}));
+        (void)parse_ok(hist.call_tool("manage_history_film", {{"action", "audit"}}));
+        (void)parse_ok(hist.call_tool("manage_history_film", {{"action", "plan"}}));
+        (void)parse_ok(hist.call_tool("manage_history_film", {{"action", "music"}}));
+        std::this_thread::sleep_for(std::chrono::milliseconds(650));
+        const auto history_after_readonly_mtime = fs::last_write_time(history_autosave_path);
+        const auto hist_music_rewrite = parse_ok(hist.call_tool("manage_history_film", {
+            {"action", "music"}, {"confirmApply", true},
+            {"record", {{"outputPath", type_audio}, {"culture", "jawa"}, {"durationSec", 0.2},
+                        {"eventCount", 3}, {"peak", 0.78}, {"sampleRate", 48000}, {"channels", 2}}}
+        }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(650));
+        const auto history_after_write_mtime = fs::last_write_time(history_autosave_path);
+        tr.check("features.history_film_readonly_actions_do_not_autosave",
+                 history_autosave_primed && history_readonly_mtime == history_after_readonly_mtime &&
+                 hist_music_rewrite["ok"] == true && history_after_write_mtime != history_after_readonly_mtime,
+                 "readonly_before=" + std::to_string(history_readonly_mtime.time_since_epoch().count()) +
+                 " readonly_after=" + std::to_string(history_after_readonly_mtime.time_since_epoch().count()) +
+                 " write_after=" + std::to_string(history_after_write_mtime.time_since_epoch().count()));
+
+        const std::string history_project_path = directcut::path_to_utf8(ws_feat / "history_roundtrip.dstudio");
+        const auto history_saved = parse_ok(hist.call_tool("save_studio_project", {{"path", history_project_path}}));
+        StudioMcpEngine history_reopened(directcut::path_to_utf8(ws_feat / "history_reopened"));
+        const auto history_opened = parse_ok(history_reopened.call_tool("open_studio_project", {{"path", history_project_path}}));
+        const auto history_reopened_status = parse_ok(history_reopened.call_tool("manage_history_film", {{"action", "status"}}));
+        const auto history_reopened_audit = parse_ok(history_reopened.call_tool("manage_history_film", {{"action", "audit"}, {"requirePilot", true}}));
+        tr.check("features.history_film_project_roundtrip",
+                 history_saved["ok"] == true && history_opened["ok"] == true &&
+                 history_reopened_status["historyFilm"]["pilotApproval"]["approved"] == true &&
+                 history_reopened_status["historyMusic"]["outputPath"] == type_audio &&
+                 history_reopened_status["historySchedule"]["totalDurationSec"] == 60.0 &&
+                 history_reopened_audit["errorCount"] == 0,
+                 "save=" + history_saved.dump() + " open=" + history_opened.dump() + " status=" + history_reopened_status.dump());
+
+        const auto script_draft = draft_adapt_script({
+            {"sampleId", "sample_rooftop_betrayal"}, {"shotCount", 4}, {"aspectRatio", "9:16"}
+        });
+        auto script_breakdown = make_script_breakdown(script_draft);
+        const auto script_audit = audit_script_breakdown(script_breakdown);
+        script_breakdown["acts"][0]["targetDurationSec"] = script_breakdown["acts"][0]["targetDurationSec"].get<double>() - 1.0;
+        const auto script_bad_audit = audit_script_breakdown(script_breakdown);
+        tr.check("features.script_breakdown_three_tables_and_frame_math",
+                 script_audit["errorCount"] == 0 &&
+                 script_breakdown["globalBible"]["characters"].size() >= 1 &&
+                 script_breakdown["acts"].size() == 3 &&
+                 script_breakdown["shots"].size() == 4 &&
+                 script_audit["mainDurationSec"].get<double>() > 0.0 &&
+                 script_bad_audit["errorCount"].get<int>() >= 1,
+                 script_audit.dump() + " bad=" + script_bad_audit.dump());
+
+        const auto before_breakdown_project = feng.snapshot_project();
+        const auto mcp_breakdown = parse_ok(feng.call_tool("build_drama_workflow", {
+            {"action", "breakdown"}, {"sourceScript", "A rooftop confrontation reveals a missing ledger"}, {"shotCount", 4}
+        }));
+        const auto after_breakdown_project = feng.snapshot_project();
+        const auto no_confirm_text = feng.call_tool("build_drama_workflow", {
+            {"action", "build"}, {"breakdown", mcp_breakdown["breakdown"]}, {"resetProject", true}
+        });
+        const auto mcp_script_build = parse_ok(feng.call_tool("build_drama_workflow", {
+            {"action", "build"}, {"breakdown", mcp_breakdown["breakdown"]}, {"confirmApply", true}, {"resetProject", true}
+        }));
+        const auto built_script_project = feng.snapshot_project();
+        (void)feng.call_tool("mutate_canvas_graph", {{"historyAction", "undo"}});
+        const auto undone_script_project = feng.snapshot_project();
+        tr.check("features.script_breakdown_mcp_dryrun_atomic_build",
+                 mcp_breakdown["mutated"] == false &&
+                 before_breakdown_project.name == after_breakdown_project.name &&
+                 before_breakdown_project.shots.size() == after_breakdown_project.shots.size() &&
+                 no_confirm_text.dump().find("confirmApply=true") != std::string::npos &&
+                 mcp_script_build["ok"] == true &&
+                 built_script_project.extra_fields["scriptBreakdown"]["shots"].size() == 4 &&
+                 undone_script_project.name == before_breakdown_project.name &&
+                 undone_script_project.shots.size() == before_breakdown_project.shots.size(),
+                 "breakdown=" + mcp_breakdown.dump() + " noConfirm=" + no_confirm_text.dump() +
+                 " build=" + mcp_script_build.dump() +
+                 " before=" + before_breakdown_project.name + "/" + std::to_string(before_breakdown_project.shots.size()) +
+                 " after=" + after_breakdown_project.name + "/" + std::to_string(after_breakdown_project.shots.size()) +
+                 " undone=" + undone_script_project.name + "/" + std::to_string(undone_script_project.shots.size()));
 
         // Short-drama offline adaptation: list_samples -> analyze -> draft_script -> build_project
         const auto ad_samples = parse_ok(feng.call_tool("adapt_short_drama", {{"action", "list_samples"}}));
@@ -1189,6 +1513,34 @@ int run_selftest_cmd() {
         tr.check("v210.templates_24_remix_and_feed_sync",
                  rmx["ok"] == true && rmx["shotCount"] == 4 && rmx["subtitleCount"] == 4 &&
                  sync_r["ok"] == true && sync_r["importedCount"].get<int>() >= 1);
+
+        const std::unordered_map<std::string, std::string> expected_recipes = {
+            {"tpl_ecommerce_ugc_15s_9x16", "ugc_15s"},
+            {"tpl_luxury_product_hero_16x9", "product_hero"},
+            {"tpl_game_pv_hybrid_16x9", "game_pv"},
+            {"tpl_guofeng_motion_comic_16x9", "anime_25d"},
+            {"tpl_suspense_hook_duel_9x16", "action_choreography"},
+            {"tpl_mv_stage", "music_mv"}
+        };
+        std::set<std::string> actual_recipes;
+        for (const auto& info : list_studio_templates()) {
+            if (!info.workflow_recipe.is_null()) actual_recipes.insert(info.workflow_recipe.value("kind", ""));
+        }
+        const auto wf_bad = parse_ok(feng.call_tool("manage_templates", {
+            {"action", "validate_workflow"}, {"templateId", "tpl_luxury_product_hero_16x9"}, {"workflowInputs", nlohmann::json::object()}
+        }));
+        const auto wf_ugc = parse_ok(feng.call_tool("manage_templates", {
+            {"action", "instantiate"}, {"templateId", "tpl_ecommerce_ugc_15s_9x16"},
+            {"workflowInputs", {{"productImage", "sample-product.png"}, {"durationSec", 15.0}}}
+        }));
+        double ugc_duration = 0.0;
+        for (const auto& shot : wf_ugc["project"]["shots"]) ugc_duration += shot["frames"].get<double>() / shot["fps"].get<double>();
+        tr.check("features.seven_commercial_workflow_recipes",
+                 actual_recipes.size() == 7 && list_studio_templates().size() == 27 &&
+                 wf_bad["ok"] == false && wf_bad["errors"][0]["code"] == "missing_product_image" &&
+                 wf_ugc["ok"] == true && wf_ugc["project"]["workflowRecipe"]["kind"] == "ugc_15s" &&
+                 std::abs(ugc_duration - 15.0) <= 1.0 / 24.0,
+                 wf_bad.dump() + " ugc=" + wf_ugc.dump());
 
         // Providers masked storage isolation
         const std::string iso_p = directcut::path_to_utf8(ws_feat / "providers_cli.json");
@@ -1264,6 +1616,242 @@ int run_selftest_cmd() {
                  sb_exp["ok"] == true &&
                  fs::exists(directcut::utf8_to_path(sb_exp["markdownPath"].get<std::string>())));
 
+        nlohmann::json turnaround_paths = {
+            {"frontPath", directcut::path_to_utf8(ws_feat / "turn_front.png")},
+            {"threeQuarterPath", directcut::path_to_utf8(ws_feat / "turn_three_quarter.png")},
+            {"backPath", directcut::path_to_utf8(ws_feat / "turn_back.png")},
+            {"neutralExpressionInsetPath", directcut::path_to_utf8(ws_feat / "turn_neutral.png")},
+            {"background", "neutral_studio"}
+        };
+        for (const auto& key : {"frontPath", "threeQuarterPath", "backPath", "neutralExpressionInsetPath"}) {
+            std::ofstream(directcut::utf8_to_path(turnaround_paths[key].get<std::string>()), std::ios::binary) << "png";
+        }
+        auto lead_with_lock = sb_c["bible"]["characters"][0];
+        lead_with_lock["appearanceInvariants"] = nlohmann::json::array({"mole below left eye", "short black bob", "gold stud earrings"});
+        lead_with_lock["voiceProfile"] = {
+            {"engine", "voxcpm2"}, {"voiceId", "voice-lead-01"},
+            {"speakerRefAudio", "lead_reference.wav"}, {"voiceDescription", "Calm precise low register"}
+        };
+        lead_with_lock["turnaround"] = turnaround_paths;
+        lead_with_lock["consistencyLock"] = true;
+        const auto sb_turn = parse_ok(feng.call_tool("manage_series_bible", {
+            {"action", "upsert_turnaround"}, {"bibleId", "cli-drama-bible"},
+            {"characterId", "lead"}, {"character", lead_with_lock}
+        }));
+        const auto sb_lock = parse_ok(feng.call_tool("manage_series_bible", {
+            {"action", "compile_consistency_lock"}, {"bibleId", "cli-drama-bible"}, {"characterId", "lead"}
+        }));
+        const auto sb_mount_lock = parse_ok(feng.call_tool("manage_series_bible", {
+            {"action", "mount_to_project"}, {"bibleId", "cli-drama-bible"}
+        }));
+        feng.call_tool("add_shot", {{"mode", "ref2va"}, {"speaker", "Lin"}, {"dialogue", "Hello from Lin"}, {"prompt", "Lin speaks"}});
+        feng.call_tool("manage_localization", {{"action", "auto_init_locale"}, {"locale", "en-US"}});
+        const auto bible_voice = parse_ok(feng.call_tool("manage_localization", {
+            {"action", "sync_voiceover"}, {"locale", "en-US"}, {"dryRun", true}
+        }));
+        const auto explicit_voice = parse_ok(feng.call_tool("manage_localization", {
+            {"action", "sync_voiceover"}, {"locale", "en-US"}, {"dryRun", true},
+            {"voiceProfileBySpeaker", {{"Lin", {{"engine", "indextts"}, {"voiceId", "explicit-voice"}}}}}
+        }));
+        tr.check("features.character_bible_voice_profile_routing",
+                 bible_voice["synced"].size() >= 1 &&
+                 bible_voice["synced"].back().value("engineUsed", "") == "voxcpm2" &&
+                 bible_voice["synced"].back().value("speakerRefAudio", "") == "lead_reference.wav" &&
+                 bible_voice["synced"].back().value("voiceProfileSource", "") == "series_bible" &&
+                 explicit_voice["synced"].back().value("engineUsed", "") == "indextts" &&
+                 explicit_voice["synced"].back().value("voiceProfileSource", "") == "explicit",
+                 bible_voice.dump());
+
+        const auto locked_project = feng.snapshot_project();
+        bool mounted_lock = false;
+        for (const auto& asset : locked_project.assets) {
+            if (asset.extra_fields.value("bibleEntityId", "") == "lead") {
+                mounted_lock = asset.extra_fields.value("consistencyLock", false) &&
+                               asset.extra_fields["characterConsistencyLock"]["referencePaths"].size() == 4;
+            }
+        }
+        const auto legacy_character = series_bible_from_json(sb_c["bible"]).characters.at(0);
+        tr.check("features.character_turnaround_consistency_lock",
+                 sb_turn["ok"] == true && sb_lock["ok"] == true &&
+                 sb_lock["referencePaths"].size() == 4 &&
+                 sb_lock["prompt"].get<std::string>().find("mole below left eye") != std::string::npos &&
+                 sb_mount_lock["ok"] == true && mounted_lock && !legacy_character.consistency_lock,
+                 sb_lock.dump());
+
+        const auto legacy_bible_roundtrip = to_json(series_bible_from_json(sb_c["bible"]));
+        tr.check("features.character_consistency_prompt_contract",
+                 sb_lock.value("identityPrompt", "").find("mole below left eye") != std::string::npos &&
+                 sb_lock.value("identityPrompt", "").find("Neutral studio background") == std::string::npos &&
+                 sb_lock.value("referenceSetRevision", -1) == 0 &&
+                 sb_lock.value("masterApproved", true) == false &&
+                 legacy_bible_roundtrip["characters"][0].value("referenceSetRevision", -1) == 0 &&
+                 legacy_bible_roundtrip["characters"][0].value("masterApproved", true) == false,
+                 sb_lock.dump());
+
+        auto master_character = sb_turn["bible"]["characters"][0];
+        master_character["masterImagePath"] = turnaround_paths["frontPath"];
+        master_character["referenceAssets"] = sb_lock["referenceAssets"];
+        const auto sb_master = parse_ok(feng.call_tool("manage_series_bible", {
+            {"action", "upsert_turnaround"}, {"bibleId", "cli-drama-bible"},
+            {"characterId", "lead"}, {"character", master_character}
+        }));
+        auto approved_character = sb_master["bible"]["characters"][0];
+        for (auto& ref : approved_character["referenceAssets"]) ref["stale"] = false;
+        approved_character["masterApproved"] = true;
+        const auto sb_approved = parse_ok(feng.call_tool("manage_series_bible", {
+            {"action", "upsert_turnaround"}, {"bibleId", "cli-drama-bible"},
+            {"characterId", "lead"}, {"character", approved_character}
+        }));
+        feng.call_tool("manage_series_bible", {{"action", "mount_to_project"}, {"bibleId", "cli-drama-bible"}});
+        const auto sb_mount_refs = parse_ok(feng.call_tool("manage_series_bible", {
+            {"action", "mount_to_project"}, {"bibleId", "cli-drama-bible"}
+        }));
+        size_t mounted_reference_count = 0;
+        for (const auto& asset : feng.snapshot_project().assets) {
+            if (asset.extra_fields.value("bibleEntityId", "") == "lead" &&
+                !asset.extra_fields.value("referenceRole", "").empty()) {
+                ++mounted_reference_count;
+            }
+        }
+        auto replaced_character = sb_approved["bible"]["characters"][0];
+        replaced_character["masterImagePath"] = directcut::path_to_utf8(ws_feat / "turn_neutral.png");
+        const auto sb_replaced = parse_ok(feng.call_tool("manage_series_bible", {
+            {"action", "upsert_turnaround"}, {"bibleId", "cli-drama-bible"},
+            {"characterId", "lead"}, {"character", replaced_character}
+        }));
+        const auto& replaced_json = sb_replaced["bible"]["characters"][0];
+        bool derived_marked_stale = !replaced_json["referenceAssets"].empty();
+        for (const auto& ref : replaced_json["referenceAssets"]) {
+            derived_marked_stale = derived_marked_stale && ref.value("stale", false);
+        }
+        tr.check("features.character_reference_revision_and_idempotent_mount",
+                 sb_approved["bible"]["characters"][0].value("masterApproved", false) &&
+                 sb_approved["bible"]["characters"][0].value("referenceSetRevision", 0) == 1 &&
+                 sb_mount_refs["ok"] == true && mounted_reference_count == 4 &&
+                 replaced_json.value("referenceSetRevision", 0) == 2 &&
+                 !replaced_json.value("masterApproved", true) && derived_marked_stale,
+                 replaced_json.dump());
+
+        StudioProject consistency_project = feng.snapshot_project();
+        std::string lead_asset_id;
+        for (const auto& asset : consistency_project.assets) {
+            if (asset.extra_fields.value("bibleEntityId", "") == "lead" &&
+                asset.extra_fields.value("referenceRole", "").empty()) {
+                lead_asset_id = asset.id;
+            }
+        }
+        StudioAsset other_character;
+        other_character.id = "other-character";
+        other_character.kind = AssetKind::Character;
+        other_character.name = "Other";
+        other_character.file_path = "other.png";
+        other_character.prompt = "Other person";
+        StudioAsset third_character = other_character;
+        third_character.id = "third-character";
+        third_character.name = "Third";
+        third_character.prompt = "Third person";
+        StudioAsset fourth_character = other_character;
+        fourth_character.id = "fourth-character";
+        fourth_character.name = "Fourth";
+        fourth_character.prompt = "Fourth person";
+        consistency_project.assets.push_back(other_character);
+        consistency_project.assets.push_back(third_character);
+        consistency_project.assets.push_back(fourth_character);
+        consistency_project.extra_fields["consistencyLock"] = {
+            {"locked", true}, {"characterIds", nlohmann::json::array({lead_asset_id, "other-character", "third-character", "fourth-character"})}
+        };
+        StudioShot active_shot;
+        active_shot.id = "shot-active-cast";
+        active_shot.code = "AC01";
+        active_shot.mode = ShotMode::Ref2VA;
+        active_shot.prompt = "Lin crosses the lobby";
+        active_shot.extra_fields["characterBindings"] = nlohmann::json::array({
+            {{"bibleId", "cli-drama-bible"}, {"characterId", "lead"}, {"assetId", lead_asset_id},
+             {"wardrobeId", "day"}, {"referenceSetRevision", 1}, {"viewHint", "three_quarter"}, {"screenRole", "lead"}}
+        });
+        consistency_project.shots.push_back(active_shot);
+        const auto active_applied = apply_consistency_lock_to_shot(active_shot, consistency_project);
+        std::set<std::string> active_ref_views;
+        for (const auto& ref : active_applied.refs) {
+            if (const auto* asset = consistency_project.find_asset(ref.asset_id)) {
+                active_ref_views.insert(asset->extra_fields.value("referenceView", ""));
+            }
+        }
+        const auto active_preview = preview_consistency_lock({{"shotId", active_shot.id}}, consistency_project);
+        tr.check("features.character_active_cast_and_actual_references",
+                 active_applied.prompt.find("mole below left eye") != std::string::npos &&
+                 active_applied.prompt.find("Other person") == std::string::npos &&
+                 active_applied.prompt.find("Third person") == std::string::npos &&
+                 active_applied.prompt.find("Neutral studio background") == std::string::npos &&
+                 active_applied.refs.size() == 2 && active_ref_views.count("three_quarter") == 1 &&
+                 active_ref_views.count("neutral_expression") == 1 &&
+                 active_preview.value("resolvedBindings", nlohmann::json::array()).size() == 1 &&
+                 active_preview.value("referenceBudget", nlohmann::json::object()).value("ok", false) &&
+                 !active_preview.value("legacyFallback", true),
+                 active_applied.prompt + " refs=" + std::to_string(active_applied.refs.size()));
+
+        StudioShot budget_shot = active_shot;
+        budget_shot.id = "shot-reference-budget";
+        budget_shot.mode = ShotMode::Image;
+        budget_shot.image_model = "h3_ref2va_still";
+        budget_shot.extra_fields["characterBindings"].push_back(
+            {{"characterId", "other"}, {"assetId", "other-character"}, {"viewHint", "front"}});
+        budget_shot.extra_fields["characterBindings"].push_back(
+            {{"characterId", "third"}, {"assetId", "third-character"}, {"viewHint", "front"}});
+        budget_shot.extra_fields["characterBindings"].push_back(
+            {{"characterId", "fourth"}, {"assetId", "fourth-character"}, {"viewHint", "front"}});
+        consistency_project.shots.push_back(budget_shot);
+        consistency_project.canvas.nodes.push_back(StudioCanvasNode{"node-reference-budget", "shot", budget_shot.id, "Budget", 0.0, 0.0, 240.0, 132.0, nlohmann::json::object()});
+        const auto budget_preview = preview_consistency_lock({{"shotId", budget_shot.id}}, consistency_project);
+        const auto budget_audit = audit_canvas_project(consistency_project, {"node-reference-budget"}, false);
+        bool budget_audit_found = false;
+        for (const auto& finding : budget_audit["findings"]) {
+            if (finding.value("code", "") == "reference_budget_exceeded") budget_audit_found = true;
+        }
+        StudioShot legacy_shot = active_shot;
+        legacy_shot.id = "shot-legacy-global";
+        legacy_shot.extra_fields.erase("characterBindings");
+        consistency_project.shots.push_back(legacy_shot);
+        const auto legacy_preview = preview_consistency_lock({{"shotId", legacy_shot.id}}, consistency_project);
+        tr.check("features.character_reference_budget_and_legacy_fallback",
+                 !budget_preview.value("referenceBudget", nlohmann::json::object()).value("ok", true) &&
+                 budget_preview.value("referenceBudget", nlohmann::json::object()).value("code", "") == "reference_budget_exceeded" &&
+                 budget_audit_found && legacy_preview.value("legacyFallback", false),
+                 budget_preview.dump());
+
+        StudioProject refmod_project;
+        StudioAsset refmod_character;
+        refmod_character.id = "refmod-character";
+        refmod_character.kind = AssetKind::Character;
+        refmod_character.file_path = "character.png";
+        refmod_character.refmod_path = "character.refmod";
+        refmod_project.assets.push_back(refmod_character);
+        StudioShot refmod_shot;
+        refmod_shot.mode = ShotMode::Ref2VA;
+        refmod_shot.refs.push_back({refmod_character.id, "ref", "match", 0.8});
+        const auto refmod_args = build_tela_render_args(refmod_shot, QualityTier::Draft, TelaConfig{}, "refmod.mp4", refmod_project.assets);
+        const size_t refmod_count = static_cast<size_t>(std::count(refmod_args.begin(), refmod_args.end(), "--refmod"));
+        tr.check("compiler.character_refmod_emitted_once", refmod_count == 1,
+                 "refmod_count=" + std::to_string(refmod_count));
+
+        StudioProject binding_project = StudioProject::make_default("CharacterBindingRoundtrip");
+        StudioShot binding_shot;
+        binding_shot.code = "S01";
+        binding_shot.extra_fields["characterBindings"] = nlohmann::json::array({
+            {{"bibleId", "cli-drama-bible"}, {"characterId", "lead"}, {"assetId", "asset-lead"},
+             {"wardrobeId", "default"}, {"referenceSetRevision", 0}, {"viewHint", "three_quarter"},
+             {"screenRole", "left_lead"}}
+        });
+        binding_project.shots.push_back(binding_shot);
+        const std::string binding_file = directcut::path_to_utf8(ws_feat / "character_binding.dstudio");
+        save_studio_file(binding_file, binding_project);
+        const auto binding_loaded = load_studio_file(binding_file);
+        const auto legacy_loaded = project_from_json(to_json(StudioProject::make_default("LegacyCharacterBinding")));
+        tr.check("features.character_binding_legacy_roundtrip",
+                 binding_loaded.shots.size() == 1 &&
+                 binding_loaded.shots[0].extra_fields["characterBindings"] == binding_shot.extra_fields["characterBindings"] &&
+                 legacy_loaded.shots.empty() && legacy_loaded.extra_fields.is_object());
+
         // Recent projects & share manifest export
         const std::string rec_proj_file = directcut::path_to_utf8(ws_feat / "saved_adapt.dstudio");
         feng.call_tool("save_studio_project", {{"path", rec_proj_file}});
@@ -1335,6 +1923,26 @@ int run_selftest_cmd() {
                  !contains_arg(sp_args, "--cuda-graph") &&
                  srv_sp.ok && srv_sp.payload.dump().find("spectral") == std::string::npos &&
                  saw_sp_warn);
+
+        const fs::path nested_root = tmp_dir / "nested_h3_models";
+        const fs::path nvfp4_te = nested_root / "text_encoders" / "H3" / "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+        const fs::path int8_te = nested_root / "text_encoders" / "H3" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+        touch_mock_file(nvfp4_te);
+        touch_mock_file(int8_te);
+        TelaConfig nested_cfg;
+        nested_cfg.registered_files["text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"] = directcut::path_to_utf8(nvfp4_te);
+        nested_cfg.registered_files["text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"] = directcut::path_to_utf8(int8_te);
+        const auto nested_pi_args = build_tela_render_args(pi4, QualityTier::Draft, nested_cfg, "nested_pi.mp4", {});
+        const auto nested_vg_args = build_tela_render_args(vg, QualityTier::Draft, nested_cfg, "nested_vg.mp4", {});
+        tr.check("engines.h3_nested_text_encoder_resolution",
+                 contains_arg(nested_pi_args, "--text-encoder") &&
+                 contains_arg(nested_pi_args, directcut::path_to_utf8(nvfp4_te)) &&
+                 contains_arg(nested_pi_args, "text=nvfp4") &&
+                 contains_arg(nested_vg_args, "--text-encoder") &&
+                 contains_arg(nested_vg_args, directcut::path_to_utf8(int8_te)) &&
+                 contains_arg(nested_vg_args, "text=int8"),
+                 "pi=" + std::to_string(contains_arg(nested_pi_args, directcut::path_to_utf8(nvfp4_te))) +
+                 " vg=" + std::to_string(contains_arg(nested_vg_args, directcut::path_to_utf8(int8_te))));
 
         // 39b. Tela v0.5.24+ full model/feature coverage assertions
         {
@@ -2202,14 +2810,45 @@ int run_selftest_cmd() {
         const auto r2_split = evaluate_review_memory(mem_shot_split, {{"unexpected_cut", "error", "hard cut again"}}, {}, "revise_prompt");
 
         StudioShot mem_shot_ref = rank_shot;
+        mem_shot_ref.active_take_id = "tk_good";
         evaluate_review_memory(mem_shot_ref, {{"identity", "warning", "face drift"}}, {}, "revise_prompt");
         const auto r2_ref = evaluate_review_memory(mem_shot_ref, {{"identity", "warning", "face drift again"}}, {}, "revise_prompt");
+
+        StudioProject repair_project;
+        StudioAsset repair_parent;
+        repair_parent.id = "repair-hero";
+        repair_parent.kind = AssetKind::Character;
+        repair_parent.file_path = "hero.png";
+        repair_project.assets.push_back(repair_parent);
+        StudioAsset repair_front;
+        repair_front.id = "repair-front";
+        repair_front.kind = AssetKind::Character;
+        repair_front.file_path = "front.png";
+        repair_front.extra_fields = {{"parentAssetId", repair_parent.id}, {"referenceRole", "full_body"}, {"referenceView", "front"}, {"referenceWardrobeId", "day"}};
+        StudioAsset repair_back = repair_front;
+        repair_back.id = "repair-back";
+        repair_back.file_path = "back.png";
+        repair_back.extra_fields["referenceView"] = "back";
+        repair_project.assets.push_back(repair_front);
+        repair_project.assets.push_back(repair_back);
+        mem_shot_ref.refs = {{repair_front.id, "full_body", "match", 1.0}};
+        const auto repair_plan = build_review_repair_plan(mem_shot_ref, repair_project, r2_ref);
+        const auto r3_ref = evaluate_review_memory(mem_shot_ref, {{"identity", "warning", "face drift third"}}, {}, "revise_prompt");
+        const auto exhausted_plan = build_review_repair_plan(mem_shot_ref, repair_project, r3_ref);
+        const bool repair_ok =
+            repair_plan.value("dryRun", false) && repair_plan.value("strategy", "") == "change_reference" &&
+            repair_plan.value("attempt", 0) == 2 && repair_plan.value("preserveActiveTakeId", "") == "tk_good" &&
+            repair_plan["operations"].size() == 1 &&
+            repair_plan["operations"][0]["referenceBindings"].size() == 1 &&
+            repair_plan["operations"][0]["referenceBindings"][0].value("assetId", "") == "repair-back" &&
+            !exhausted_plan.value("ok", true) &&
+            exhausted_plan.value("code", "") == "retry_budget_exhausted" && exhausted_plan["operations"].empty();
 
         const bool ok_memory =
             !r1.recurring && r1.recommended_strategy == "revise_prompt" &&
             r2_clean.recurring && r2_clean.recommended_strategy == "use_clean_stretch" &&
             r2_split.recurring && r2_split.recommended_strategy == "split_action" &&
-            r2_ref.recurring && r2_ref.recommended_strategy == "change_reference" &&
+            r2_ref.recurring && r2_ref.recommended_strategy == "change_reference" && repair_ok &&
             r2_clean.history_count == 2;
 
         // 42d. MCP wiring check (lint_h3_prompt apply_fix + manage_takes rank/record_pick/review_memory)
@@ -2244,6 +2883,16 @@ int run_selftest_cmd() {
                 {t_b.value("takeId", ""), {{"consistencyScore", 50.0}}}
             }}
         }));
+        const auto identity_mcp = parse_v230(v230_eng.call_tool("manage_takes", {
+            {"action", "rank"}, {"shot_id", v230_sid}, {"identityAudit", true},
+            {"takeIds", nlohmann::json::array({t_a.value("takeId", "")})}, {"identityMaxFrames", 3}
+        }));
+        const std::string identity_take_id = t_a.value("takeId", "");
+        const bool identity_contract = identity_mcp.contains("identityAudits") &&
+            identity_mcp["identityAudits"].contains(identity_take_id) &&
+            !identity_mcp["identityAudits"][identity_take_id].value("status", "").empty() &&
+            identity_mcp["identityAudits"][identity_take_id].contains("consistencySource") &&
+            !identity_mcp.value("identityAuditStale", true);
         const auto pick_mcp = parse_v230(v230_eng.call_tool("manage_takes", {
             {"action", "record_pick"},
             {"shot_id", v230_sid},
@@ -2260,8 +2909,19 @@ int run_selftest_cmd() {
             {"issues", nlohmann::json::array({{{"kind", "identity"}, {"message", "drift again"}}})},
             {"clean_stretch", {{"inSec", 0.0}, {"outSec", 1.0}, {"durationSec", 1.0}, {"trimmedArtifact", true}, {"reason", "cut"}}}
         }));
+        const auto before_exhausted = parse_v230(v230_eng.call_tool("manage_takes", {{"action", "list"}, {"shot_id", v230_sid}}));
+        const auto mem3_mcp = parse_v230(v230_eng.call_tool("manage_takes", {
+            {"action", "review_memory"}, {"shot_id", v230_sid}, {"applyRepair", true}, {"maxAttempts", 2},
+            {"issues", nlohmann::json::array({{{"kind", "identity"}, {"message", "drift third"}}})}
+        }));
+        const auto after_exhausted = parse_v230(v230_eng.call_tool("manage_takes", {{"action", "list"}, {"shot_id", v230_sid}}));
+        const bool repair_protocol_ok =
+            mem2_mcp.value("dryRun", false) && mem2_mcp["repairPlan"].value("maxAttempts", 0) == 2 &&
+            !mem3_mcp.value("ok", true) && mem3_mcp.value("code", "") == "retry_budget_exhausted" &&
+            !mem3_mcp.value("repairApplied", true) &&
+            before_exhausted["takes"].size() == after_exhausted["takes"].size();
         const bool ok_mcp =
-            lint_applied.value("appliedFix", false) &&
+            lint_applied.value("appliedFix", false) && identity_contract && repair_protocol_ok &&
             rank_mcp.value("bestTakeId", "") == t_a.value("takeId", "") &&
             pick_mcp.value("updated", false) &&
             !mem1_mcp.value("recurring", true) &&
@@ -2648,6 +3308,158 @@ int run_selftest_cmd() {
         tr.check("v210.low_vram_spill_dir_quant_vae_and_ref1024_guard", low_ok, big_detail);
     }
 
+    {
+        TelaConfig rcfg;
+        LocalTelaConfig lcfg;
+        StudioShot img_s;
+        img_s.mode = ShotMode::Image;
+        img_s.image_model = "h3_image";
+        img_s.prompt = "test cat";
+        img_s.width = 1024; img_s.height = 1024; img_s.steps = 8;
+        const auto rec1 = build_serve_recipe_image(img_s, rcfg, lcfg);
+        StudioShot img_s2 = img_s;
+        img_s2.prompt = "another dog"; img_s2.seed = 999; img_s2.width = 1536; img_s2.steps = 12;
+        const auto rec2 = build_serve_recipe_image(img_s2, rcfg, lcfg);
+        bool has_image_vae = false, has_bare_vae = false;
+        for (size_t i = 0; i < rec1.serve_args.size(); ++i) {
+            if (rec1.serve_args[i] == "--image-vae") has_image_vae = true;
+            if (rec1.serve_args[i] == "--vae") has_bare_vae = true;
+        }
+        tr.check("RESIDENCY.recipe_key_stability_and_image_vae_flag",
+                 rec1.ok && rec2.ok && rec1.residency_key == rec2.residency_key && has_image_vae && !has_bare_vae,
+                 rec1.reject_reason);
+
+        lcfg.vram_budget = "6gb";
+        const auto rec_low = build_serve_recipe_image(img_s, rcfg, lcfg);
+        bool has_budget_flag = false, has_cg_low = false;
+        for (size_t i = 0; i < rec_low.serve_args.size(); ++i) {
+            if (rec_low.serve_args[i] == "--vram-budget") has_budget_flag = true;
+            if (rec_low.serve_args[i] == "--cuda-graph") has_cg_low = true;
+        }
+        tr.check("RESIDENCY.vram_budget_disables_cuda_graph_and_changes_key",
+                 rec_low.ok && rec_low.residency_key != rec1.residency_key && has_budget_flag && !has_cg_low, "");
+
+        StudioShot vs;
+        vs.mode = ShotMode::T2VA; vs.prompt = "ocean wave"; vs.frames = 39;
+        const LocalTelaConfig def_local;
+        const auto vrec = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, def_local, {});
+        LocalTelaConfig vq_local;
+        vq_local.video_vae_quant = "int8:bf16";
+        const auto vrec_q = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, vq_local, {});
+        bool has_dec_quant = false;
+        for (const auto& a : vrec_q.serve_args) if (a == "vae-video-dec=int8:bf16") has_dec_quant = true;
+        tr.check("RESIDENCY.video_recipe_and_vae_quant",
+                 vrec.ok && vrec_q.ok && has_dec_quant && vrec.residency_key != vrec_q.residency_key, vrec.reject_reason);
+
+        vs.mode = ShotMode::FL2VA;
+        StudioAsset fa, la;
+        fa.id = "ff1"; fa.file_path = "C:/tmp/ff.png";
+        la.id = "lf1"; la.file_path = "C:/tmp/lf.png";
+        vs.first_frame_asset_id = "ff1"; vs.last_frame_asset_id = "lf1";
+        const auto fl_rec = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, def_local, {fa, la});
+        vs.refs.push_back(ShotRefBinding{.asset_id = "ff1", .role = "ref", .size_mode = "match"});
+        const auto ref_rej = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, def_local, {fa, la});
+        tr.check("RESIDENCY.fl2va_eligible_and_refs_rejected_honestly",
+                 fl_rec.ok && !ref_rej.ok && !ref_rej.reject_reason.empty(), ref_rej.reject_reason);
+
+        LocalTelaConfig pol_local;
+        pol_local.residency_mode = "idle_timeout"; pol_local.residency_idle_seconds = 45;
+        const auto pol = resolve_model_residency_policy(pol_local, 98000);
+        ModelResidencyPolicy u_pol;
+        u_pol.mode = "unload_after_each"; u_pol.unload_granularity = "soft";
+        tr.check("RESIDENCY.policy_resolution_and_unload_guard",
+                 pol.mode == "idle_timeout" && pol.idle_seconds == 45 &&
+                 decide_post_job_residency_action(u_pol, false, 1, 5.0, 0, 0, 0) == "keep" &&
+                 decide_post_job_residency_action(u_pol, true, 0, 5.0, 0, 0, 0) == "keep" &&
+                 decide_post_job_residency_action(u_pol, false, 0, 0.5, 0, 0, 0) == "keep" &&
+                 decide_post_job_residency_action(u_pol, false, 0, 3.0, 1, 0, 0) == "keep" &&
+                 decide_post_job_residency_action(u_pol, false, 0, 3.0, 0, 0, 0) == "free", "");
+
+        int maj = 0, min = 0, pat = 0;
+        const bool v_ok = parse_tela_semver("sfumato tela 0.6.1 (abi v5)", maj, min, pat);
+        tr.check("RESIDENCY.semver_gate_parsing",
+                 v_ok && maj == 0 && min == 6 && pat == 1 &&
+                 tela_version_supports_residency("sfumato tela 0.6.1 (abi v5)") &&
+                 tela_version_supports_residency("0.5.26") &&
+                 !tela_version_supports_residency("sfumato tela 0.5.23 (abi v5)") &&
+                 !tela_version_supports_residency("") &&
+                 tela_version_at_least("0.6.0", 0, 6, 0) && !tela_version_at_least("0.5.26", 0, 6, 0), "");
+
+        StudioShot es;
+        es.mode = ShotMode::T2VA; es.frames = 39; es.prompt = "flying over mountains";
+        es.extra_fields = {{"stopAfterStep", 2}, {"saveLatent", true}, {"prefixNoiseAug", 0.08}};
+        const auto es_args = build_tela_render_args(es, QualityTier::Draft, rcfg, "out_es.mp4", {});
+        auto has_pair = [](const std::vector<std::string>& a, const std::string& k, const std::string& v) {
+            for (size_t i = 0; i + 1 < a.size(); ++i) if (a[i] == k && a[i + 1] == v) return true;
+            return false;
+        };
+        const bool es_k = has_pair(es_args, "--stop-after-step", "2") &&
+            std::find(es_args.begin(), es_args.end(), "--stop-preview") != es_args.end() &&
+            es_args.back().size() >= 12 && es_args.back().substr(es_args.back().size() - 12) == ".safetensors" &&
+            std::find(es_args.begin(), es_args.end(), "--prefix-noise-aug") != es_args.end();
+
+        StudioShot rs = es;
+        rs.extra_fields = {{"resumeFromLatent", "lat_seg.safetensors"}, {"resumeStep", 2}};
+        const auto rs_args = build_tela_render_args(rs, QualityTier::Draft, rcfg, "res.mp4", {});
+        const bool rs_k = has_pair(rs_args, "--canvas", "lat_seg.safetensors") && has_pair(rs_args, "--resume-step", "2") &&
+            std::find(rs_args.begin(), rs_args.end(), "--extend") == rs_args.end();
+
+        StudioShot ex = es;
+        ex.extra_fields = {{"extendFromPath", "prev.safetensors"}, {"extendFrames", 56}, {"extendPosition", "tail"}};
+        const auto ex_args = build_tela_render_args(ex, QualityTier::Draft, rcfg, "ex.mp4", {});
+        const bool ex_k = has_pair(ex_args, "--extend", "prev.safetensors:56:tail");
+
+        StudioShot pna_cn = ex;
+        pna_cn.facefix = true;
+        pna_cn.extra_fields["prefixNoiseAug"] = 0.1;
+        const auto pna_args = build_tela_render_args(pna_cn, QualityTier::Draft, rcfg, "x.mp4", {});
+        tr.check("DC_F18.early_stop_resume_extend_and_prefix_noise_args",
+                 es_k && rs_k && ex_k && std::find(pna_args.begin(), pna_args.end(), "--prefix-noise-aug") == pna_args.end(),
+                 "");
+
+        const auto dargs = build_tela_decode_args({"a.safetensors", "b.safetensors", "c.safetensors"}, {"auto", "22"}, "merged.mp4", rcfg);
+        const auto dargs_one = build_tela_decode_args({"a.safetensors", "b.safetensors"}, {"auto"}, "merged.mp4", rcfg);
+        tr.check("DC_F18.decode_args_subcommand_and_overlaps",
+                 dargs.size() > 6 && dargs[0] == "__RAW_SUBCOMMAND__" && dargs[1] == "decode" &&
+                 std::find(dargs.begin(), dargs.end(), "b.safetensors:overlap=auto") != dargs.end() &&
+                 std::find(dargs.begin(), dargs.end(), "c.safetensors:overlap=22") != dargs.end() &&
+                 dargs.back() == "merged.mp4" &&
+                 std::find(dargs_one.begin(), dargs_one.end(), "--overlap") != dargs_one.end(), "");
+    }
+
+    {
+        const std::vector<directcut::IdentityReferenceEmbedding> refs = {
+            {"chr-a", {1.0f, 0.0f}, {1.0f, 0.0f}}, {"chr-b", {0.0f, 1.0f}, {0.0f, 1.0f}}
+        };
+        const std::vector<directcut::FaceIdentitySample> faces = {
+            {0.0, directcut::FaceBox{0.1, 0.1, 0.2, 0.2, 0.9}, {1.0f, 0.0f}, "front", {1.0f, 0.0f}},
+            {0.0, directcut::FaceBox{0.6, 0.1, 0.2, 0.2, 0.9}, {0.0f, 1.0f}, "front", {0.0f, 1.0f}},
+            {1.0, directcut::FaceBox{0.1, 0.1, 0.2, 0.2, 0.9}, {1.0f, 0.0f}, "front", {1.0f, 0.0f}},
+            {1.0, directcut::FaceBox{0.6, 0.1, 0.2, 0.2, 0.9}, {0.0f, 1.0f}, "front", {0.0f, 1.0f}}
+        };
+        const auto evaluated = evaluate_identity_samples(faces, refs, 2);
+        const auto no_faces = evaluate_identity_samples({}, refs, 3);
+        const auto ambiguous = evaluate_identity_samples({
+            {0.0, directcut::FaceBox{0.1, 0.1, 0.2, 0.2, 0.9}, {1.0f, 0.0f}, "front"}
+        }, {{"chr-a", {1.0f, 0.0f}}, {"chr-b", {1.0f, 0.0f}}}, 1);
+        StudioShot score_shot;
+        score_shot.mode = ShotMode::Image;
+        ShotTake score_take_asset;
+        score_take_asset.width = 640;
+        score_take_asset.height = 360;
+        score_take_asset.extra_fields["identityScore"] = 91.0;
+        const auto external_score = score_take(score_shot, score_take_asset, RankWeights{}, {{"consistencyScore", 77.0}});
+        tr.check("features.character_identity_tracks_and_observability",
+                 evaluated.status == "pass" && evaluated.tracks.size() == 2 &&
+                 evaluated.tracks[0].sample_count == 2 && evaluated.tracks[1].sample_count == 2 &&
+                 std::abs(evaluated.coverage - 1.0) < 1e-9 && evaluated.identity_score > 99.0 &&
+                 evaluated.wardrobe_score == 100.0 && evaluated.wardrobe_method == "dino_clip" &&
+                 no_faces.status == "not_observable" && no_faces.identity_score == 0.0 &&
+                 ambiguous.status == "ambiguous_cast" &&
+                 external_score.scores.consistency == 77.0 && external_score.consistency_source == "external_hint",
+                 "evaluated=" + evaluated.status + " no_faces=" + no_faces.status + " ambiguous=" + ambiguous.status);
+    }
+
     fs::remove_all(tmp_dir, ec);
     std::cout << "\nSTUDIO SELFTEST " << (tr.failed == 0 ? "OK" : "FAILED")
               << " (" << tr.passed << "/" << (tr.passed + tr.failed) << " passed, "
@@ -2825,6 +3637,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (args.empty() || std::find(args.begin(), args.end(), "--selftest") != args.end()) {
+#ifdef _WIN32
+            _putenv("DIRECTCUT_STUDIO_DISABLE_AUTOSAVE_RESTORE=1");
+#else
+            setenv("DIRECTCUT_STUDIO_DISABLE_AUTOSAVE_RESTORE", "1", 1);
+#endif
             return run_selftest_cmd();
         }
         if (std::find(args.begin(), args.end(), "--doctor") != args.end()) {

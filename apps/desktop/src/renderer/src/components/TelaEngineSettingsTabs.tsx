@@ -23,6 +23,7 @@ import { TelaVoiceCard } from './tela/TelaVoiceCard'
 import { TelaProvidersSubTab } from './tela/TelaProvidersSubTab'
 import { TelaStorageSubTab } from './tela/TelaStorageSubTab'
 import { TelaVersionsSubTab } from './tela/TelaVersionsSubTab'
+import { TelaSettingsDisclosure } from './tela/TelaSettingsDisclosure'
 
 export type TelaSettingsSubTab = 'versions' | 'models' | 'storage' | 'providers'
 
@@ -32,6 +33,7 @@ export interface TelaEngineSettingsTabsProps {
   initialPackId?: string
   onToast?: (msg: string, ms?: number) => void
   onStatusChange?: (status: EngineStatusSnapshot) => void
+  onOpenLocalModels?: () => void
 }
 
 export const TelaEngineSettingsTabs: React.FC<TelaEngineSettingsTabsProps> = ({
@@ -39,7 +41,8 @@ export const TelaEngineSettingsTabs: React.FC<TelaEngineSettingsTabsProps> = ({
   initialSubTab = 'versions',
   initialPackId,
   onToast,
-  onStatusChange
+  onStatusChange,
+  onOpenLocalModels
 }) => {
   const isZh = language === 'zh-CN'
   const [subTab, setSubTab] = useState<TelaSettingsSubTab>(initialPackId ? 'models' : initialSubTab)
@@ -415,8 +418,8 @@ export const TelaEngineSettingsTabs: React.FC<TelaEngineSettingsTabsProps> = ({
   }
 
   const subTabs: Array<{ id: TelaSettingsSubTab; label: string; icon: StudioIconName; badge?: number }> = [
-    { id: 'versions', label: isZh ? 'Tela 版本' : 'Tela Versions', icon: 'rocket' },
-    { id: 'models', label: isZh ? '模型库' : 'Model Library', icon: 'package' },
+    { id: 'versions', label: isZh ? '引擎配置' : 'Engine Configuration', icon: 'rocket' },
+    { id: 'models', label: isZh ? '模型与权重' : 'Models & Weights', icon: 'package' },
     {
       id: 'storage',
       label: isZh ? '下载与存储' : 'Downloads & Storage',
@@ -547,8 +550,37 @@ export const TelaEngineSettingsTabs: React.FC<TelaEngineSettingsTabsProps> = ({
         />
       )}
 
+      {subTab === 'versions' && (
+        <TelaSettingsDisclosure
+          isZh={isZh}
+          testId="tela-audio-engines"
+          title={isZh ? '音频与音乐引擎' : 'Audio & Music Engines'}
+          meta="VoxCPM2 · IndexTTS · YuE2"
+        >
+          <TelaMusicCard isZh={isZh} onToast={onToast} />
+          <TelaVoiceCard isZh={isZh} onToast={onToast} />
+        </TelaSettingsDisclosure>
+      )}
+
       {subTab === 'models' && (
-        <TelaModelsSubTab
+        <>
+          <TelaSettingsDisclosure
+            isZh={isZh}
+            testId="tela-local-models-link"
+            title={isZh ? '本地 ONNX 模型（语音 / 视觉）' : 'Local ONNX Models (Voice / Vision)'}
+            meta={isZh ? '与 Tela 模型包分开管理，集中入口' : 'Separate from Tela packs, one entry point'}
+          >
+            <div className="settings-hint">
+              {isZh
+                ? '管理语音识别、语音合成、抠像、超分和 DirectML 本地模型。这里不再与 Tela 模型包重复展示，统一进入本地模型页操作。'
+                : 'Manage local speech, synthesis, matting, upscaling and DirectML models without duplicating Tela pack controls.'}
+            </div>
+            <button type="button" className="pill-btn active" data-testid="tela-open-local-models" onClick={onOpenLocalModels}>
+              <StudioIcon name="package" size={12} />
+              <span>{isZh ? '管理本地模型' : 'Manage Local Models'}</span>
+            </button>
+          </TelaSettingsDisclosure>
+          <TelaModelsSubTab
           isZh={isZh}
           status={status}
           catalog={catalog}
@@ -574,11 +606,11 @@ export const TelaEngineSettingsTabs: React.FC<TelaEngineSettingsTabsProps> = ({
           onReload={reloadPlain}
           onToast={onToast}
         />
+        </>
       )}
 
       {subTab === 'storage' && (
-        <>
-          <TelaStorageSubTab
+        <TelaStorageSubTab
             isZh={isZh}
             status={status}
             catalog={catalog}
@@ -587,9 +619,6 @@ export const TelaEngineSettingsTabs: React.FC<TelaEngineSettingsTabsProps> = ({
             onReload={reloadPlain}
             onToast={onToast}
           />
-          <TelaMusicCard isZh={isZh} onToast={onToast} />
-          <TelaVoiceCard isZh={isZh} onToast={onToast} />
-        </>
       )}
 
       {subTab === 'providers' && (

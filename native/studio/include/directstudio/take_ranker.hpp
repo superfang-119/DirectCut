@@ -61,6 +61,7 @@ struct TakeRankResult {
     bool used_ffmpeg = false;
     bool fallback_stats = false;
     std::string note;
+    std::string consistency_source = "default";
 };
 
 /// Structured defect item used by memory-backed anti-loop review.
@@ -127,6 +128,13 @@ ReviewMemoryResult evaluate_review_memory(
     const std::vector<ReviewIssue>& new_issues,
     const CleanStretch& clean_stretch = {},
     const std::string& strategy_hint = "revise_prompt");
+
+/// Builds a bounded, dry-run-first repair plan. Attempts above max_attempts return retry_budget_exhausted without operations.
+nlohmann::json build_review_repair_plan(
+    const StudioShot& shot,
+    const StudioProject& project,
+    const ReviewMemoryResult& review,
+    int max_attempts = 2);
 
 nlohmann::json to_json(const RankWeights& w);
 RankWeights rank_weights_from_json(const nlohmann::json& j);

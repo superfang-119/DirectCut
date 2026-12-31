@@ -23,6 +23,8 @@ import {
   type TelaHardwareStatus,
   type UpscalerEngineId
 } from '../studioTypes'
+import { getDefaultImageResolutionTierForModel, isCanvasCliImageModel } from '../../../../shared/imageLibraryModel'
+import { parseAssetWallSeconds, type ImageGeneratorFormSnapshot } from '../../../../shared/imageHistoryModel'
 import {
   StudioI18nProvider,
   useStudioI18n,
@@ -54,6 +56,9 @@ export interface ImageStudioViewProps {
   hasSelectedShot: boolean
   busy: boolean
   hwStatus: TelaHardwareStatus | null
+  initialModelId?: ImageModelId
+  injectedPrompt?: { text: string; kind?: 'character' | 'prop' | 'scene'; aspectRatio?: string; seq: number } | null
+  restoredForm?: { seq: number; form: ImageGeneratorFormSnapshot } | null
   previewConfig?: PreviewConfig | null
   livePreview?: LivePreviewState | null
   lang?: UILanguage
@@ -91,7 +96,7 @@ export interface ImageStudioViewProps {
     upscaler: 'none' | UpscalerEngineId
     refAssetIds: string[]
   }) => Promise<{ assetId: string; wallSec?: number; peakVram?: string; model?: string; task?: string } | null>
-  onUpscaleAsset: (asset: StudioAsset, engine: UpscalerEngineId) => Promise<void>
+  onUpscaleAsset: (asset: StudioAsset, engine: UpscalerEngineId) => Promise<{ assetId?: string; outputPath?: string } | void>
   onOpenUpscaleWithAsset?: (asset: StudioAsset) => void
   onOpenUpscaleDrawer?: (target: UpscaleTarget) => void
   onBakeRefMod: (asset: StudioAsset) => Promise<void>
@@ -162,6 +167,9 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
   hasSelectedShot,
   busy,
   hwStatus,
+  initialModelId,
+  injectedPrompt,
+  restoredForm,
   previewConfig,
   livePreview,
   lang,
@@ -192,6 +200,39 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
     return [
       ...base,
       {
+        id: 'canvas_cli',
+        label: t('imgModelCanvasCliLabel'),
+        family: 'canvas',
+        defaultSteps: 8,
+        supportsSkinLora: false,
+        supportsRefs: true,
+        description: t('imgModelCanvasCliDesc'),
+        checkpointPath: '',
+        available: true
+      },
+      {
+        id: 'canvas_cli_5_0_pro',
+        label: t('imgModelCanvasCli50ProLabel'),
+        family: 'canvas',
+        defaultSteps: 8,
+        supportsSkinLora: false,
+        supportsRefs: true,
+        description: t('imgModelCanvasCli50ProDesc'),
+        checkpointPath: '',
+        available: true
+      },
+      {
+        id: 'canvas_cli_5_0_lite',
+        label: t('imgModelCanvasCli50LiteLabel'),
+        family: 'canvas',
+        defaultSteps: 8,
+        supportsSkinLora: false,
+        supportsRefs: true,
+        description: t('imgModelCanvasCli50LiteDesc'),
+        checkpointPath: '',
+        available: true
+      },
+      {
         id: 'custom',
         label: t('imgModelCustomLabel'),
         family: 'custom',
@@ -220,22 +261,28 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
   const [denoise, setDenoise] = useState(0.85)
   const [brushSize, setBrushSize] = useState(36)
   const [hasMaskStrokes, setHasMaskStrokes] = useState(false)
-  const [lastEditSourcePath, setLastEditSourcePath] = useState('')
+  const [comparePair, setComparePair] = useState<{ leftPath: string; outputAssetId: string; kind: 'edit' | 'upscale' } | null>(null)
+  const [quickUpscaling, setQuickUpscaling] = useState(false)
   const [compareOriginal, setCompareOriginal] = useState(false)
 
-  const [modelId, setModelId] = useState<ImageModelId>('ideogram_4_6')
+  const [modelId, setModelId] = useState<ImageModelId>(initialModelId || 'ideogram_4_6')
+  const userPickedModelRef = useRef(false)
+  const initialResolutionTier = getDefaultImageResolutionTierForModel(initialModelId || 'ideogram_4_6')
+  const initialDims = resolveImageDimensions(initialResolutionTier, '1:1')
   const resolutionTiers = useMemo(() => {
     const all = getImageResolutionTiers(activeLang)
     const allowUltra = modelId === 'h3_image' || modelId === 'custom'
-    return allowUltra ? all : all.filter((item) => item.id !== '4k' && item.id !== '16mp')
+    const allow4k = allowUltra || modelId === 'canvas_cli_5_0_pro' || modelId === 'canvas_cli_5_0_lite'
+    return all.filter((item) => (allowUltra || item.id !== '16mp') && (allow4k || item.id !== '4k'))
   }, [activeLang, modelId])
   const [customCheckpoint, setCustomCheckpoint] = useState('')
   const [showExtraModels, setShowExtraModels] = useState(false)
   const [showAdvancedParams, setShowAdvancedParams] = useState(false)
-  const [resolutionTier, setResolutionTier] = useState<ImageResolutionTier>('1k')
+  const [paramSection, setParamSection] = useState<'model' | 'canvas'>('model')
+  const [resolutionTier, setResolutionTier] = useState<ImageResolutionTier>(initialResolutionTier)
   const [aspectRatio, setAspectRatio] = useState<ImageAspectRatio>('1:1')
-  const [width, setWidth] = useState(1024)
-  const [height, setHeight] = useState(1024)
+  const [width, setWidth] = useState(initialDims.width)
+  const [height, setHeight] = useState(initialDims.height)
 
   const [kind, setKind] = useState<'character' | 'prop' | 'scene'>('character')
   const [name, setName] = useState('Sunlit_Hero')
@@ -320,6 +367,7 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
     setEditSourceId(a.id)
     onSelectAsset(a.id)
     setTaskTab('edit')
+    setComparePair(null)
     setCompareOriginal(false)
     if (a.width > 0 && a.height > 0) {
       setWidth(alignDim32(a.width))
@@ -332,11 +380,34 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
     }
   }
 
+  useEffect(() => {
+    if (!initialModelId || userPickedModelRef.current || modelId === initialModelId) return
+    setModelId(initialModelId)
+    const found = models.find((item) => item.id === initialModelId)
+    if (found) setSteps(found.defaultSteps)
+    const defaultTier = getDefaultImageResolutionTierForModel(initialModelId)
+    const dims = resolveImageDimensions(defaultTier, aspectRatio)
+    setResolutionTier(defaultTier)
+    setWidth(dims.width)
+    setHeight(dims.height)
+  }, [initialModelId, modelId, models])
+
   const applyModelSelection = (id: ImageModelId) => {
+    userPickedModelRef.current = true
     setModelId(id)
     const found = models.find((m) => m.id === id)
     if (found) setSteps(found.defaultSteps)
-    if (id !== 'h3_image' && id !== 'custom' && (resolutionTier === '4k' || resolutionTier === '16mp')) {
+    if (id === 'h3_image') {
+      const d4k = resolveImageDimensions('4k', aspectRatio)
+      setResolutionTier('4k')
+      setWidth(d4k.width)
+      setHeight(d4k.height)
+    } else if (isCanvasCliImageModel(id)) {
+      const d2k = resolveImageDimensions('2k', aspectRatio)
+      setResolutionTier('2k')
+      setWidth(d2k.width)
+      setHeight(d2k.height)
+    } else if (id !== 'custom' && (resolutionTier === '4k' || resolutionTier === '16mp')) {
       const fallbackDims = resolveImageDimensions('2k', aspectRatio)
       setResolutionTier('2k')
       setWidth(fallbackDims.width)
@@ -362,6 +433,57 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
     setWidth(height)
     setHeight(width)
   }
+
+  useEffect(() => {
+    if (modelId !== 'ideogram_4_6' && modelId !== 'h3_image') {
+      setShowExtraModels(true)
+    }
+  }, [modelId])
+
+  useEffect(() => {
+    if (!injectedPrompt || injectedPrompt.seq <= 0) return
+    setPrompt(injectedPrompt.text)
+    if (injectedPrompt.kind) setKind(injectedPrompt.kind)
+    const foundRatio = injectedPrompt.aspectRatio
+      ? IMAGE_ASPECT_RATIOS.find((r) => r.id === injectedPrompt.aspectRatio)
+      : undefined
+    if (foundRatio) {
+      applyTierAndRatio(resolutionTier === 'custom' ? getDefaultImageResolutionTierForModel(modelId) : resolutionTier, foundRatio.id)
+    }
+  }, [injectedPrompt])
+
+  useEffect(() => {
+    if (!restoredForm || restoredForm.seq <= 0) return
+    const f = restoredForm.form
+    userPickedModelRef.current = true
+    setModelId(f.modelId as ImageModelId)
+    setCustomCheckpoint(f.customCheckpoint)
+    setKind(f.kind)
+    setName(f.name)
+    setPrompt(f.prompt)
+    setSteps(f.steps)
+    setSeed(f.seed)
+    setSampler(f.sampler)
+    setCfg(f.cfg)
+    setDenoise(f.denoise)
+    setSnapback(f.snapback)
+    setUseSkinLora(f.useSkinLora)
+    setLoraPath(f.loraPath)
+    setLoraStrength(f.loraStrength)
+    setFacefix(f.facefix)
+    setDiffDiffusion(f.diffDiffusion)
+    setUpscaler(f.upscaler as 'none' | UpscalerEngineId)
+    setRefAssetIds(f.refAssetIds)
+    setResolutionTier(f.resolutionTier as ImageResolutionTier)
+    setAspectRatio(f.aspectRatio as ImageAspectRatio)
+    setWidth(f.width)
+    setHeight(f.height)
+    setEditSourceId(f.sourceAssetId)
+    setTaskTab(f.taskTab)
+    setEditSubMode(f.editSubMode)
+    setComparePair(null)
+    setCompareOriginal(false)
+  }, [restoredForm])
 
   const toggleRefAsset = (assetId: string) => {
     setRefAssetIds((prev) => {
@@ -492,10 +614,10 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
       })
       if (res?.assetId) {
         if (taskTab === 'edit' && editSourceAsset?.filePath) {
-          setLastEditSourcePath(editSourceAsset.filePath)
+          setComparePair({ leftPath: editSourceAsset.filePath, outputAssetId: res.assetId, kind: 'edit' })
           setCompareOriginal(true)
         } else {
-          setLastEditSourcePath('')
+          setComparePair(null)
           setCompareOriginal(false)
         }
         onSelectAsset(res.assetId)
@@ -508,6 +630,23 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
       }
     } finally {
       setGenerating(false)
+    }
+  }
+
+  const handleQuickUpscale = async (engine: UpscalerEngineId) => {
+    const sourceAsset = previewAsset
+    if (!sourceAsset || quickUpscaling || generating || busy) return
+    setQuickUpscaling(true)
+    try {
+      const res = await onUpscaleAsset(sourceAsset, engine)
+      const nextAssetId = res && typeof res === 'object' && typeof res.assetId === 'string' ? res.assetId : ''
+      if (nextAssetId) {
+        onSelectAsset(nextAssetId)
+        setComparePair({ leftPath: sourceAsset.filePath, outputAssetId: nextAssetId, kind: 'upscale' })
+        setCompareOriginal(true)
+      }
+    } finally {
+      setQuickUpscaling(false)
     }
   }
 
@@ -529,11 +668,13 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
 
   const mpText = ((alignDim32(width) * alignDim32(height)) / 1_000_000).toFixed(2)
   const modelTagOnPreview = previewAsset?.tags.find((tag) => tag.startsWith('model:'))?.slice(6) || ''
+  const previewWallSec = previewAsset ? parseAssetWallSeconds(previewAsset.tags) : 0
   const taskTagOnPreview = previewAsset?.tags.find((tag) => tag.startsWith('task:'))?.slice(5) || ''
   const isInpaintPainting = taskTab === 'edit' && editSubMode === 'inpaint' && Boolean(editSourceAsset)
   const isIdeogramSelected = modelId === 'ideogram_4_6' || (modelId === 'custom' && customCheckpoint.toLowerCase().includes('ideogram'))
 
   const resolvedMissingCap: MissingCapabilityInfo | null = useMemo(() => {
+    if (isCanvasCliImageModel(modelId)) return null
     if (missingCapabilityInfo) return missingCapabilityInfo
     if (!capabilities) return null
     const modelCapId = IMAGE_MODEL_TO_CAPABILITY[modelId]
@@ -719,10 +860,10 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
                       onChange={(e) => setBrushSize(Number(e.target.value))}
                       style={{ width: 95 }}
                     />
-                    <button type="button" className="btn btn-xs" onClick={undoMaskStroke} disabled={!hasMaskStrokes}>
+                    <button type="button" className="btn btn-xs" data-testid="btn-img-mask-undo" onClick={undoMaskStroke} disabled={!hasMaskStrokes}>
                       {t('imgMaskUndo')}
                     </button>
-                    <button type="button" className="btn btn-xs" onClick={clearMaskCanvas} disabled={!hasMaskStrokes}>
+                    <button type="button" className="btn btn-xs" data-testid="btn-img-mask-clear" onClick={clearMaskCanvas} disabled={!hasMaskStrokes}>
                       {t('imgMaskClear')}
                     </button>
                   </div>
@@ -817,6 +958,30 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
 
           {/* Section 2: Model & Resolution Quality (compact single-screen layout) */}
           <div className="img-section-card" data-testid="image-section-model">
+            <div className="img-param-tabs" role="tablist" aria-label={t('imgPanelTitle')}>
+              <button
+                type="button"
+                role="tab"
+                data-testid="image-param-tab-model"
+                className={`img-param-tab ${paramSection === 'model' ? 'active' : ''}`}
+                aria-selected={paramSection === 'model'}
+                onClick={() => setParamSection('model')}
+              >
+                {t('imgParamTabModel')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="image-param-tab-canvas"
+                className={`img-param-tab ${paramSection === 'canvas' ? 'active' : ''}`}
+                aria-selected={paramSection === 'canvas'}
+                onClick={() => setParamSection('canvas')}
+              >
+                {t('imgParamTabCanvas')}
+              </button>
+            </div>
+
+            <div data-testid="image-model-settings-pane" hidden={paramSection !== 'model'}>
             <div className="field">
               <div className="field-label">
                 <span>{t('imgModelSectionLabel')}</span>
@@ -851,8 +1016,9 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 5 }}>
                 <button
                   type="button"
-                  className="btn btn-xs"
+                  className={`btn btn-xs img-extra-models-toggle ${showExtraModels ? 'active' : ''}`}
                   data-testid="btn-toggle-extra-models"
+                  aria-expanded={showExtraModels}
                   onClick={() => setShowExtraModels(!showExtraModels)}
                 >
                   {showExtraModels ? `▾ ${t('imgHideExtraModels')}` : `▸ ${t('imgShowExtraModels')}`}
@@ -871,7 +1037,7 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
               </div>
 
               {showExtraModels && (
-                <div className="model-grid" style={{ marginTop: 5 }}>
+                <div className="model-grid" style={{ marginTop: 5 }} data-testid="extra-model-grid">
                   {models
                     .filter((m) => m.id !== 'ideogram_4_6' && m.id !== 'h3_image')
                     .map((m) => (
@@ -879,7 +1045,8 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
                         key={m.id}
                         type="button"
                         data-testid={`image-model-card-${m.id}`}
-                        className={`model-card ${modelId === m.id ? 'active' : ''}`}
+                        className={`primary-model-card extra-model-card ${modelId === m.id ? 'active' : ''}`}
+                        aria-pressed={modelId === m.id}
                         onClick={() => applyModelSelection(m.id)}
                         title={m.description}
                       >
@@ -938,6 +1105,9 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
               </div>
             )}
 
+            </div>
+
+            <div data-testid="image-canvas-settings-pane" hidden={paramSection !== 'canvas'}>
             <div className="field">
               <div className="field-label">
                 <span>{t('imgResolutionTierLabel')}</span>
@@ -1042,6 +1212,15 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
                 {t('img2kVideoStillTip')}
               </div>
             )}
+            </div>
+
+            <div className="img-output-summary" data-testid="image-output-summary">
+              <span className="img-output-label">{t('imgOutputNow')}</span>
+              <span className="img-output-model" title={activeModel.label}>{activeModel.label}</span>
+              <span className="img-output-dims mono">
+                {alignDim32(width)}×{alignDim32(height)} · {aspectRatio} · {mpText} MP
+              </span>
+            </div>
           </div>
 
           {/* Section 3: Collapsible Advanced Sampling, LoRA, Presets & Reference Assets */}
@@ -1275,8 +1454,15 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
         }
         subtitle={
           previewAsset && !isInpaintPainting
-            ? `${previewAsset.width}×${previewAsset.height}${modelTagOnPreview ? ` · ${modelTagOnPreview}` : ''}${taskTagOnPreview && taskTagOnPreview !== 't2i' ? ` · ${taskTagOnPreview}` : ''}${lastMeta && lastMeta.wallSec > 0 ? ` · ${lastMeta.wallSec.toFixed(2)}s` : ''}${lastMeta?.peakVram ? ` · ${lastMeta.peakVram}` : ''}`
+            ? `${previewAsset.width}×${previewAsset.height}${modelTagOnPreview ? ` · ${modelTagOnPreview}` : ''}${taskTagOnPreview && taskTagOnPreview !== 't2i' ? ` · ${taskTagOnPreview}` : ''}${previewWallSec > 0 ? ` · ${previewWallSec.toFixed(2)}s` : ''}${lastMeta?.peakVram ? ` · ${lastMeta.peakVram}` : ''}`
             : undefined
+        }
+        cornerOverlay={
+          previewWallSec > 0 && previewAsset && !isInpaintPainting ? (
+            <span className="img-gen-time-badge" data-testid="image-preview-elapsed-badge" data-wall-sec={previewWallSec}>
+              <StudioIcon name="clock" size={11} /> {t('imgGenElapsedBadge', { sec: previewWallSec.toFixed(2) })}
+            </span>
+          ) : undefined
         }
         mediaPath={previewAsset?.filePath || ''}
         upscaleTarget={
@@ -1284,17 +1470,17 @@ export const ImageStudioView: React.FC<ImageStudioViewProps> = ({
             ? { inputPath: previewAsset.filePath, assetId: previewAsset.id, title: previewAsset.name }
             : null
         }
-        busy={busy || generating}
-        canCompare={Boolean(previewAsset && lastEditSourcePath && previewAsset.filePath !== lastEditSourcePath && !isInpaintPainting)}
+        busy={busy || generating || quickUpscaling}
+        canCompare={Boolean(previewAsset && comparePair && previewAsset.id === comparePair.outputAssetId && previewAsset.filePath !== comparePair.leftPath && !isInpaintPainting)}
         compareActive={compareOriginal}
-        compareLabel={t('imgCompareLabel')}
+        compareLabel={comparePair?.kind === 'upscale' ? t('upsCompareLabel') : t('imgCompareLabel')}
         compareButtonTestId="btn-image-compare"
         splitCompareTestId="image-split-compare"
         compareAspectRatio={previewAsset ? `${previewAsset.width || 1}/${previewAsset.height || 1}` : undefined}
-        compareLeft={lastEditSourcePath ? { path: lastEditSourcePath, label: t('imgCompareOriginal') } : null}
-        compareRight={previewAsset ? { path: previewAsset.filePath, label: t('imgCompareEdited') } : null}
+        compareLeft={comparePair && previewAsset && previewAsset.id === comparePair.outputAssetId && !isInpaintPainting ? { path: comparePair.leftPath, label: t('imgCompareOriginal') } : null}
+        compareRight={previewAsset ? { path: previewAsset.filePath, label: comparePair?.kind === 'upscale' ? t('imgCompareUpscaled') : t('imgCompareEdited') } : null}
         onToggleCompare={() => setCompareOriginal((v) => !v)}
-        onQuickUpscale={previewAsset && !isInpaintPainting ? (eng) => void onUpscaleAsset(previewAsset, eng) : undefined}
+        onQuickUpscale={previewAsset && !isInpaintPainting ? (eng) => void handleQuickUpscale(eng) : undefined}
         onOpenUpscaleDrawer={previewAsset && !isInpaintPainting ? onOpenUpscaleDrawer : undefined}
         onOpenUpscalePage={previewAsset && !isInpaintPainting && onOpenUpscaleWithAsset ? () => onOpenUpscaleWithAsset(previewAsset) : undefined}
         onBakeRefMod={previewAsset && !isInpaintPainting ? () => void onBakeRefMod(previewAsset) : undefined}

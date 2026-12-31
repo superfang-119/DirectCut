@@ -2,7 +2,7 @@
 # Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 cmake_minimum_required(VERSION 3.24)
-project(DirectCutNative VERSION 2.12.0 LANGUAGES C CXX)
+project(DirectCutNative VERSION 3.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,11 +31,6 @@ target_include_directories(nlohmann_json INTERFACE "${DIRECTCUT_THIRD_PARTY}")
 add_subdirectory(core)
 
 if(DIRECTCUT_BUILD_CLI OR DIRECTCUT_BUILD_ADDON OR DIRECTSTUDIO_BUILD_CLI OR DIRECTSTUDIO_BUILD_ADDON)
-    add_subdirectory(studio)
-    add_subdirectory(studio_mcp)
-endif()
-
-if(DIRECTCUT_BUILD_CLI OR DIRECTCUT_BUILD_ADDON)
     # 2. miniaudio single header (MIT)
     if(NOT EXISTS "${DIRECTCUT_THIRD_PARTY}/miniaudio/miniaudio.h")
         message(FATAL_ERROR "Missing third_party/miniaudio/miniaudio.h. Run: pwsh -File scripts/fetch-deps.ps1")
@@ -98,6 +93,8 @@ if(DIRECTCUT_BUILD_CLI OR DIRECTCUT_BUILD_ADDON)
     add_subdirectory(audio)
     add_subdirectory(media)
     add_subdirectory(ai)
+    add_subdirectory(studio)
+    add_subdirectory(studio_mcp)
     add_subdirectory(mcp)
 endif()
 

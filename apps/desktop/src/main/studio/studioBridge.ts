@@ -21,6 +21,7 @@ import {
 } from '../gpuSerialMutex'
 import type { DesktopMcpToolDelegate, McpServerStatus } from '../mcpServer'
 import { ensureNativeAddonAsync, markNativeProjectTouched } from '../nativeBridge'
+import { projectSyncGate } from '../projectSyncGate'
 
 const DEFAULT_UNIFIED_MCP_PORT = 47920
 const DEFAULT_UNIFIED_MCP_URL = `http://127.0.0.1:${DEFAULT_UNIFIED_MCP_PORT}/mcp`
@@ -164,10 +165,12 @@ export async function callStudioTool<T = Record<string, unknown>>(
       method: 'tools/call',
       params: { name: cleanName, arguments: safeArgs }
     })
-    const runNative = async () =>
-      addon.mcpDispatchAsync
+    const runNative = async () => {
+      await projectSyncGate.waitForIdle({ propagateFailure: cleanName !== 'open_project' })
+      return addon.mcpDispatchAsync
         ? await addon.mcpDispatchAsync(reqBody, 'DirectCut-UI', '')
         : addon.mcpDispatch(reqBody, 'DirectCut-UI', '')
+    }
     const needsGpuLock = shouldAcquireLocalGpuLock(cleanName, safeArgs)
     const res = needsGpuLock
       ? await getSharedGpuSerialMutex().runExclusive(

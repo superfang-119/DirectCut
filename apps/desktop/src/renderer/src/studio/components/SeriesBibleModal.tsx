@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { useStudioI18n, type UILanguage } from '../../i18nStudio'
 import { StudioIcon } from '../../components/Icons'
 import { ModalShell } from '../../components/ui/ModalShell'
+import { SeriesCharacterLockEditor } from './SeriesCharacterLockEditor'
 
 interface SeriesWardrobeItem {
   id: string
@@ -349,6 +350,9 @@ export const SeriesBibleModal: React.FC<SeriesBibleModalProps> = ({
                             ))}
                           </select>
                         )}
+                        <div style={{ flexBasis: '100%' }}>
+                          <SeriesCharacterLockEditor bibleId={activeBible.id} character={ch} lang={lang} onChanged={refresh} onNotify={onNotify} />
+                        </div>
                       </div>
                     ))}
                   </div>

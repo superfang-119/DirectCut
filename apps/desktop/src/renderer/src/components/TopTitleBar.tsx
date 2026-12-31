@@ -21,6 +21,7 @@ export interface ProjectTabMeta {
   filePath: string
   dirty: boolean
   lastSavedAt: number | null
+  sourceFilePath?: string
 }
 
 function formatClock(ts: number): string {

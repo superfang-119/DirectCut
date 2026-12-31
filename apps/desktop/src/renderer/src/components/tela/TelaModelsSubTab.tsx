@@ -25,6 +25,7 @@ import {
   formatSpeedHuman,
   packStatusMeta
 } from './telaSettingsHelpers'
+import { TelaSettingsDisclosure } from './TelaSettingsDisclosure'
 
 export interface TelaModelsSubTabProps {
   isZh: boolean
@@ -389,7 +390,12 @@ export const TelaModelsSubTab: React.FC<TelaModelsSubTabProps> = React.memo(({
         </div>
       )}
       {/* 3 档推荐配置 */}
-      <div className="settings-section" style={{ gap: 9 }}>
+      <TelaSettingsDisclosure
+        isZh={isZh}
+        testId="tela-model-presets"
+        title={isZh ? '一键推荐模型配置' : 'Recommended Model Presets'}
+        meta={isZh ? `${catalog?.presets?.length ?? 0} 套配置 · 按需展开` : `${catalog?.presets?.length ?? 0} presets · expand when needed`}
+      >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div className="section-label" style={{ margin: 0 }}>
             {isZh ? '一键推荐模型配置' : 'Recommended Model Presets'}
@@ -491,7 +497,7 @@ export const TelaModelsSubTab: React.FC<TelaModelsSubTabProps> = React.memo(({
             )
           })}
         </div>
-      </div>
+      </TelaSettingsDisclosure>
 
       {licenseConfirmNode}
 
@@ -587,7 +593,13 @@ export const TelaModelsSubTab: React.FC<TelaModelsSubTabProps> = React.memo(({
       )}
 
       {/* AI 能力就绪表 */}
-      <div className="settings-section" style={{ gap: 8 }}>
+      <TelaSettingsDisclosure
+        isZh={isZh}
+        testId="tela-capability-readiness"
+        title={isZh ? `AI 能力就绪表 (${readyCapCount}/${totalCapCount})` : `AI Capability Readiness (${readyCapCount}/${totalCapCount})`}
+        meta={isZh ? '点击能力可定位关联模型包' : 'Select a capability to locate related packs'}
+        forceOpen={Boolean(capabilityFilter)}
+      >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div className="section-label" style={{ margin: 0 }}>
             {isZh
@@ -696,7 +708,7 @@ export const TelaModelsSubTab: React.FC<TelaModelsSubTabProps> = React.memo(({
             )
           })}
         </div>
-      </div>
+      </TelaSettingsDisclosure>
 
       {/* 模型包列表与分类过滤 */}
       <div ref={packsAnchorRef} className="settings-section" style={{ gap: 9 }}>
@@ -1166,7 +1178,12 @@ export const TelaModelsSubTab: React.FC<TelaModelsSubTabProps> = React.memo(({
       </div>
 
       {/* 自定义模型导入区 */}
-      <div className="settings-section" style={{ gap: 9 }}>
+      <TelaSettingsDisclosure
+        isZh={isZh}
+        testId="tela-custom-model-import"
+        title={isZh ? '自定义模型与社区 LoRA 导入' : 'Import Custom Model or Community LoRA'}
+        meta={isZh ? '本地文件、HF 仓库或远程 URL' : 'Local files, HF repos or remote URLs'}
+      >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div className="section-label" style={{ margin: 0 }}>
             {isZh ? '自定义模型与社区 LoRA 导入' : 'Import Custom Model or Community LoRA'}
@@ -1324,7 +1341,7 @@ export const TelaModelsSubTab: React.FC<TelaModelsSubTabProps> = React.memo(({
             </span>
           </button>
         </div>
-      </div>
+      </TelaSettingsDisclosure>
     </>
   )
 })

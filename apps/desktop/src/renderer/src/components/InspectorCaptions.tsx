@@ -1,7 +1,7 @@
 // Copyright (c) 2026 方知微 (Fang Zhiwei) — DirectCut
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   CAPTION_ANCHORS,
   CAPTION_MOTIONS,
@@ -23,7 +23,10 @@ import {
   type CaptionTrack,
   type Project
 } from '../types/project'
+import type { CaptionWord } from '../types/project'
 import { hexToRgba, rgbaToHex } from './InspectorTextSolid'
+import { CaptionPresetPreviewCard, CaptionWordPreview } from './CaptionPreview'
+import { canMergeCaptionOverrides, captionOverrideEnd, captionOverrideKey } from './captionPreviewModel'
 
 interface InspectorCaptionsProps {
   project: Project
@@ -70,9 +73,24 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
   const [asrBusy, setAsrBusy] = useState(false)
   const [avoidBusy, setAvoidBusy] = useState(false)
   const [showAllPresets, setShowAllPresets] = useState(false)
+  const [selectedOverrideIds, setSelectedOverrideIds] = useState<string[]>([])
+  const [batchFind, setBatchFind] = useState('')
+  const [batchReplace, setBatchReplace] = useState('')
+  const [batchDelta, setBatchDelta] = useState('0.00')
+  const [batchStatus, setBatchStatus] = useState('')
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [selectedWordIndex, setSelectedWordIndex] = useState<number | null>(null)
 
   const captions: CaptionTrack | undefined = project.captions
   const overrides: CaptionOverride[] = captions?.overrides ?? []
+  const sortedOverrides = useMemo(() => overrides
+    .map((override, sourceIndex) => ({
+      override,
+      sourceIndex,
+      key: captionOverrideKey(override, sourceIndex),
+      end: captionOverrideEnd(overrides, sourceIndex)
+    }))
+    .sort((a, b) => a.override.time - b.override.time || a.key.localeCompare(b.key)), [overrides])
   const fixesEntries = Object.entries(project.captionFixes ?? {}).filter(
     (entry): entry is [string, string] => typeof entry[1] === 'string'
   )
@@ -198,14 +216,14 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
     setOverrideText('')
   }
 
-  const handleRemoveOverride = (time: number): void => {
+  const handleRemoveOverride = (overrideKey: string): void => {
     onMutateProject((prev) => {
       if (!prev.captions) return prev
       return {
         ...prev,
         captions: {
           ...prev.captions,
-          overrides: (prev.captions.overrides ?? []).filter((o) => Math.abs(o.time - time) > 1e-4)
+          overrides: (prev.captions.overrides ?? []).filter((override, index) => captionOverrideKey(override, index) !== overrideKey)
         }
       }
     })
@@ -232,6 +250,86 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
         captionFixes: Object.keys(next).length > 0 ? next : undefined
       }
     })
+  }
+
+  const runCaptionOperation = async (
+    operation: 'find_replace' | 'retime' | 'split' | 'merge' | 'update_text' | 'style_words',
+    dryRun = false,
+    overrideId = '',
+    text = '',
+    wordStyle?: { index: number; color?: string; fontWeight?: number | null; fontScale?: number | null }
+  ): Promise<Record<string, unknown> | null> => {
+    if (batchBusy || !window.directCut?.callMcpTool) return null
+    if (operation === 'find_replace' && !batchFind.trim()) {
+      onToast?.(zh ? '请输入要查找的字幕文本' : 'Enter caption text to find')
+      return null
+    }
+    if ((operation === 'split' || operation === 'update_text' || operation === 'style_words') && !overrideId) {
+      onToast?.(zh ? '请先选择一条字幕' : 'Select one caption first')
+      return null
+    }
+    if (operation === 'merge' && !canMergeCaptionOverrides(overrides, selectedOverrideIds)) {
+      onToast?.(zh ? '请选择时间线上连续的两条或更多字幕' : 'Select at least two consecutive captions')
+      return null
+    }
+    const deltaSec = Number(batchDelta)
+    if (operation === 'retime' && !Number.isFinite(deltaSec)) {
+      onToast?.(zh ? '时间平移必须是数字' : 'Time shift must be numeric')
+      return null
+    }
+    setBatchBusy(true)
+    setBatchStatus('')
+    try {
+      const args: Record<string, unknown> = {
+        action: 'edit_overrides',
+        operation,
+        dryRun,
+        ...(selectedOverrideIds.length > 0 ? { overrideIds: selectedOverrideIds } : {}),
+        ...(overrideId ? { overrideId } : {}),
+        ...(operation === 'find_replace' ? { find: batchFind, replace: batchReplace } : {}),
+        ...(operation === 'retime' ? { deltaSec } : {}),
+        ...(operation === 'split' ? { splitTime: playheadRef.current } : {}),
+        ...(operation === 'update_text' ? { text } : {}),
+        ...(operation === 'style_words' && wordStyle
+          ? { wordIndex: wordStyle.index, wordColor: wordStyle.color, fontWeight: wordStyle.fontWeight, fontScale: wordStyle.fontScale }
+          : {})
+      }
+      const res = await window.directCut.callMcpTool('set_captions', args) as {
+        ok?: boolean
+        error?: string
+        updatedRoomJson?: string
+        data?: { changed?: number; replacementCount?: number }
+      }
+      if (!res?.ok) {
+        const message = res?.error || (zh ? '字幕操作失败' : 'Caption operation failed')
+        setBatchStatus(message)
+        onToast?.(message)
+        return null
+      }
+      if (dryRun) {
+        const changed = res.data?.changed ?? 0
+        setBatchStatus(zh
+          ? `预览：影响 ${changed} 条字幕，替换 ${res.data?.replacementCount ?? 0} 处文本；工程未修改`
+          : `Preview: ${changed} captions, ${res.data?.replacementCount ?? 0} replacements; project unchanged`)
+        return res as unknown as Record<string, unknown>
+      }
+      if (res.updatedRoomJson) {
+        const parsed = JSON.parse(res.updatedRoomJson) as { project?: Project }
+        onMutateProject(() => normalizeLoadedProject((parsed.project ?? parsed) as Project))
+      }
+      if (operation !== 'update_text') setSelectedOverrideIds([])
+      const changed = res.data?.changed ?? 0
+      setBatchStatus(zh ? `已更新 ${changed} 条字幕，可用一次撤销恢复` : `Updated ${changed} captions; one Undo restores them`)
+      onToast?.(zh ? `字幕操作完成：${changed} 条` : `Caption operation complete: ${changed}`)
+      return res as unknown as Record<string, unknown>
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setBatchStatus(message)
+      onToast?.(message)
+      return null
+    } finally {
+      setBatchBusy(false)
+    }
   }
 
   const handleAutoTranscribe = async (): Promise<void> => {
@@ -332,6 +430,24 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
     } else if (res?.error && res.error !== 'Canceled') {
       onToast?.(`Export captions failed: ${res.error}`)
     }
+  }
+
+  const previewEntry = sortedOverrides.find((entry) => {
+    const time = playheadRef.current
+    return time >= entry.override.time && time < entry.end
+  }) ?? sortedOverrides[0]
+  useEffect(() => {
+    setSelectedWordIndex(null)
+  }, [previewEntry?.key, previewEntry?.override.words?.length])
+  const selectedWord: CaptionWord | undefined = selectedWordIndex === null ? undefined : previewEntry?.override.words?.[selectedWordIndex]
+  const applySelectedWordStyle = (patch: { color?: string; fontWeight?: number | null; fontScale?: number | null }): void => {
+    if (!previewEntry || selectedWordIndex === null || !selectedWord) return
+    void runCaptionOperation('style_words', false, previewEntry.key, '', {
+      index: selectedWordIndex,
+      color: patch.color ?? selectedWord.color,
+      fontWeight: patch.fontWeight === undefined ? selectedWord.fontWeight : patch.fontWeight,
+      fontScale: patch.fontScale === undefined ? selectedWord.fontScale : patch.fontScale
+    })
   }
 
   return (
@@ -480,24 +596,91 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
               {(showAllPresets ? CAPTION_STYLE_PRESETS : CAPTION_STYLE_PRESETS.slice(0, 6)).map((preset) => {
                 const active = (captions.style.preset || 'default') === preset.id
                 return (
-                  <button
+                  <CaptionPresetPreviewCard
                     key={preset.id}
-                    type="button"
-                    className={`caption-preset-chip${active ? ' active' : ''}`}
-                    data-testid={`caption-preset-${preset.id}`}
-                    style={{ background: preset.previewBg, color: preset.previewText }}
-                    onClick={() => applyCaptionPreset(preset.id)}
-                    title={`${preset.nameEn} / ${preset.nameZh}`}
-                  >
-                    <span className="caption-preset-sample">
-                      Aa <strong style={{ color: preset.previewAccent }}>Hi</strong>
-                    </span>
-                    <span className="caption-preset-label">{zh ? preset.nameZh : preset.nameEn}</span>
-                  </button>
+                    preset={preset}
+                    active={active}
+                    isZh={zh}
+                    onApply={() => applyCaptionPreset(preset.id)}
+                  />
                 )
               })}
             </div>
           </div>
+
+          {previewEntry && (
+            <CaptionWordPreview
+              text={previewEntry.override.text}
+              start={previewEntry.override.time}
+              end={previewEntry.end}
+              words={previewEntry.override.words}
+              selectedWordIndex={selectedWordIndex ?? undefined}
+              style={captions.style}
+              isZh={zh}
+              onSeek={onSeek}
+              onSelectWord={setSelectedWordIndex}
+            />
+          )}
+
+          {previewEntry?.override.words && (
+            <div className="caption-word-style-editor" data-testid="caption-word-style-editor">
+              <div className="caption-subhead">
+                <span>{zh ? '逐词局部样式' : 'Local word style'}</span>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  data-testid="btn-caption-word-style-reset"
+                  disabled={!selectedWord || batchBusy}
+                  onClick={() => applySelectedWordStyle({ color: '', fontWeight: null, fontScale: null })}
+                >
+                  {zh ? '清除局部样式' : 'Clear local style'}
+                </button>
+              </div>
+              {selectedWord ? (
+                <div className="caption-word-style-controls">
+                  <label>
+                    <span>{zh ? '颜色' : 'Color'}</span>
+                    <input
+                      type="color"
+                      data-testid="caption-word-color"
+                      value={(selectedWord.color ?? rgbaToHex(captions.style.textColor ?? { r: 1, g: 1, b: 1, a: 1 })).slice(0, 7)}
+                      onChange={(event) => applySelectedWordStyle({ color: `${event.target.value}FF` })}
+                    />
+                  </label>
+                  <label>
+                    <span>{zh ? '字重' : 'Weight'}</span>
+                    <select
+                      className="search-box"
+                      data-testid="caption-word-weight"
+                      value={selectedWord.fontWeight ?? captions.style.fontWeight ?? 700}
+                      onChange={(event) => applySelectedWordStyle({ fontWeight: Number(event.target.value) })}
+                    >
+                      {[100, 200, 300, 400, 500, 600, 700, 750, 800, 900].map((weight) => <option key={weight} value={weight}>{weight}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    <span>{zh ? '倍率' : 'Scale'}</span>
+                    <input
+                      className="inspector-input mono"
+                      data-testid="caption-word-scale"
+                      key={`${previewEntry.key}:${selectedWordIndex}:${selectedWord.fontScale ?? 1}`}
+                      defaultValue={selectedWord.fontScale ?? 1}
+                      type="number"
+                      min={0.5}
+                      max={2}
+                      step={0.05}
+                      onBlur={(event) => {
+                        const value = Number(event.currentTarget.value)
+                        if (Number.isFinite(value)) applySelectedWordStyle({ fontScale: Math.max(0.5, Math.min(2, value)) })
+                      }}
+                    />
+                  </label>
+                </div>
+              ) : (
+                <div className="caption-word-style-hint">{zh ? '点击上方词语设置局部样式' : 'Select a word above to edit its local style'}</div>
+              )}
+            </div>
+          )}
 
           {/* Wave 2: Motion + 3×3 Anchor Grid */}
           <div className="param-row" style={{ gridTemplateColumns: '64px 1fr' }}>
@@ -790,6 +973,34 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
         </>
       )}
 
+      <div className="caption-editor-batch" data-testid="caption-editor-batch">
+        <div className="caption-subhead">
+          <span>{zh ? `批量编辑 (${selectedOverrideIds.length}/${sortedOverrides.length})` : `Batch edit (${selectedOverrideIds.length}/${sortedOverrides.length})`}</span>
+          <button
+            type="button"
+            className="tool-btn"
+            data-testid="caption-select-all"
+            disabled={batchBusy || sortedOverrides.length === 0}
+            onClick={() => setSelectedOverrideIds(selectedOverrideIds.length === sortedOverrides.length ? [] : sortedOverrides.map((entry) => entry.key))}
+          >
+            {selectedOverrideIds.length === sortedOverrides.length ? (zh ? '全不选' : 'None') : (zh ? '全选' : 'All')}
+          </button>
+        </div>
+        <div className="caption-editor-batch-grid">
+          <input className="inspector-input" data-testid="caption-find-input" value={batchFind} onChange={(event) => setBatchFind(event.target.value)} placeholder={zh ? '查找文本' : 'Find text'} />
+          <input className="inspector-input" data-testid="caption-replace-input" value={batchReplace} onChange={(event) => setBatchReplace(event.target.value)} placeholder={zh ? '替换为' : 'Replace with'} />
+        </div>
+        <div className="caption-editor-batch-actions">
+          <button type="button" className="tool-btn" data-testid="btn-caption-find-preview" disabled={batchBusy} onClick={() => void runCaptionOperation('find_replace', true)}>{zh ? '预览' : 'Preview'}</button>
+          <button type="button" className="tool-btn active" data-testid="btn-caption-find-apply" disabled={batchBusy} onClick={() => void runCaptionOperation('find_replace')}>{zh ? '应用替换' : 'Replace'}</button>
+          <input className="inspector-input mono" data-testid="caption-delta-input" style={{ width: 64 }} value={batchDelta} onChange={(event) => setBatchDelta(event.target.value)} title={zh ? '秒数平移' : 'Shift seconds'} />
+          <button type="button" className="tool-btn" data-testid="btn-caption-retime" disabled={batchBusy} onClick={() => void runCaptionOperation('retime')}>{zh ? '平移' : 'Shift'}</button>
+          <button type="button" className="tool-btn" data-testid="btn-caption-split" disabled={batchBusy || selectedOverrideIds.length !== 1} onClick={() => void runCaptionOperation('split', false, selectedOverrideIds[0] || '')}>{zh ? '按播放头拆分' : 'Split at playhead'}</button>
+          <button type="button" className="tool-btn" data-testid="btn-caption-merge" disabled={batchBusy || !canMergeCaptionOverrides(overrides, selectedOverrideIds)} onClick={() => void runCaptionOperation('merge')}>{zh ? '合并' : 'Merge'}</button>
+        </div>
+        {batchStatus && <div className="caption-editor-status" data-testid="caption-editor-status">{batchStatus}</div>}
+      </div>
+
       {/* Timed Caption Overrides */}
       <div className="caption-subblock">
         <div className="caption-subhead">
@@ -834,26 +1045,43 @@ export const InspectorCaptions: React.FC<InspectorCaptionsProps> = ({
         </div>
         {overrides.length > 0 && (
           <div className="caption-list">
-            {overrides.map((ov) => {
+            {sortedOverrides.map(({ override: ov, key, end }) => {
               const lineKey = ov.time.toFixed(2)
               const biVal = captions?.style.bilingualLines?.[lineKey] ?? ''
+              const selected = selectedOverrideIds.includes(key)
               return (
-                <div key={`${ov.time}-${ov.text}`} className="caption-list-item">
-                  <div className="caption-list-row">
+                <div key={`${key}:${ov.text}`} className="caption-list-item">
+                  <div className={`caption-list-row${selected ? ' is-selected' : ''}`}>
+                    <input
+                      type="checkbox"
+                      className="caption-id-check"
+                      data-testid={`caption-select-${key}`}
+                      checked={selected}
+                      aria-label={zh ? '选择字幕' : 'Select caption'}
+                      onChange={() => setSelectedOverrideIds((current) => current.includes(key) ? current.filter((id) => id !== key) : [...current, key])}
+                    />
                     <button
                       type="button"
                       className="caption-time-btn mono"
                       onClick={() => onSeek?.(ov.time)}
-                      title="Jump to caption time"
+                      title={zh ? '跳转到字幕时间' : 'Jump to caption time'}
                     >
-                      {ov.time.toFixed(2)}s
+                      {ov.time.toFixed(2)}–{end.toFixed(2)}s
                     </button>
-                    <span className="caption-list-text" title={ov.text}>{ov.text}</span>
+                    <textarea
+                      className="caption-edit-input"
+                      data-testid={`caption-text-${key}`}
+                      defaultValue={ov.text}
+                      aria-label={zh ? '编辑字幕文本' : 'Edit caption text'}
+                      onBlur={(event) => {
+                        if (event.currentTarget.value !== ov.text) void runCaptionOperation('update_text', false, key, event.currentTarget.value)
+                      }}
+                    />
                     <button
                       type="button"
                       className="caption-del-btn"
-                      onClick={() => handleRemoveOverride(ov.time)}
-                      title="Delete override"
+                      onClick={() => handleRemoveOverride(key)}
+                      title={zh ? '删除字幕' : 'Delete override'}
                     >
                       ×
                     </button>

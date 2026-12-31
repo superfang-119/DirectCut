@@ -725,10 +725,15 @@ TakeRankResult score_take(
     const double cons_hint = merge_hint_num("consistencyScore", "consistency_score", -1.0, &has_cons);
     if (has_cons) {
         res.scores.consistency = round2(std::clamp(cons_hint, 0.0, 100.0));
+        res.consistency_source = hints.is_object()
+            ? hints.value("consistencySource", take.extra_fields.value("consistencySource", "external_hint"))
+            : take.extra_fields.value("consistencySource", "external_hint");
     } else if (fm.stability_score >= 0.0) {
         res.scores.consistency = round2(fm.stability_score);
+        res.consistency_source = "temporal_stability";
     } else {
         res.scores.consistency = 82.0;
+        res.consistency_source = "default";
     }
     if (res.scores.consistency < 55.0) res.defects.push_back("identity");
 
@@ -891,6 +896,86 @@ ReviewMemoryResult evaluate_review_memory(
     return out;
 }
 
+nlohmann::json build_review_repair_plan(
+    const StudioShot& shot,
+    const StudioProject& project,
+    const ReviewMemoryResult& review,
+    int max_attempts) {
+    const int attempts = std::clamp(max_attempts, 1, 2);
+    if (review.history_count > static_cast<size_t>(attempts)) {
+        return {
+            {"ok", false}, {"code", "retry_budget_exhausted"}, {"dryRun", true},
+            {"attempt", review.history_count}, {"maxAttempts", attempts},
+            {"operations", nlohmann::json::array()}
+        };
+    }
+    const std::string strategy = review.recommended_strategy.empty() ? "revise_prompt" : review.recommended_strategy;
+    nlohmann::json operation = {
+        {"kind", strategy},
+        {"shotId", shot.id},
+        {"requiresConfirmation", true},
+        {"preserveActiveTake", true}
+    };
+    if (strategy == "change_reference" || strategy == "change_wardrobe_reference") {
+        std::vector<ShotRefBinding> resolved = shot.refs;
+        for (auto& ref : resolved) {
+            const auto* current = project.find_asset(ref.asset_id);
+            if (!current || current->kind != AssetKind::Character || ref.role == "refmod") continue;
+            if (strategy == "change_wardrobe_reference" &&
+                current->extra_fields.value("referenceRole", "") != "full_body") continue;
+            const std::string role = current->extra_fields.value("referenceRole", "");
+            const std::string view = current->extra_fields.value("referenceView", "");
+            const std::string parent = current->extra_fields.value("parentAssetId", "");
+            const std::string wardrobe = current->extra_fields.value("referenceWardrobeId", "");
+            const StudioAsset* best = nullptr;
+            for (const auto& candidate : project.assets) {
+                if (candidate.id == current->id || candidate.kind != AssetKind::Character) continue;
+                if (candidate.extra_fields.value("parentAssetId", "") != parent) continue;
+                if (candidate.extra_fields.value("referenceRole", "") != role) continue;
+                if (candidate.extra_fields.value("referenceWardrobeId", "") != wardrobe) continue;
+                if (candidate.extra_fields.value("referenceView", "") == view) continue;
+                if (candidate.file_path.empty()) continue;
+                best = &candidate;
+                break;
+            }
+            if (best) ref.asset_id = best->id;
+        }
+        operation["referenceBindings"] = nlohmann::json::array();
+        for (const auto& ref : resolved) operation["referenceBindings"].push_back(to_json(ref));
+        if (resolved == shot.refs) {
+            operation["kind"] = "regenerate_keyframe";
+            operation["reason"] = "no_alternate_reference";
+        }
+    } else if (strategy == "restore_voice_profile") {
+        operation["speaker"] = shot.speaker;
+        for (const auto& asset : project.assets) {
+            if (asset.name == shot.speaker && asset.extra_fields.contains("voiceProfile")) {
+                operation["voiceProfile"] = asset.extra_fields.at("voiceProfile");
+                break;
+            }
+        }
+    } else if (strategy == "split_or_bind_screen_role") {
+        operation["kind"] = "bind_screen_role";
+        operation["requiresManualReview"] = true;
+    } else if (strategy == "use_clean_stretch") {
+        operation["cleanStretch"] = to_json(review.clean_stretch);
+    } else if (strategy == "split_action") {
+        operation["requiresManualReview"] = true;
+    } else {
+        operation["kind"] = "revise_prompt";
+        operation["prompt"] = shot.prompt;
+    }
+    return {
+        {"ok", true},
+        {"dryRun", true},
+        {"strategy", strategy},
+        {"attempt", review.history_count},
+        {"maxAttempts", attempts},
+        {"preserveActiveTakeId", shot.active_take_id.value_or("")},
+        {"operations", nlohmann::json::array({std::move(operation)})}
+    };
+}
+
 nlohmann::json to_json(const CleanStretch& cs) {
     return {
         {"inSec", round3(cs.in_sec)},
@@ -962,7 +1047,8 @@ nlohmann::json to_json(const TakeRankResult& r) {
         {"defects", r.defects},
         {"usedFfmpeg", r.used_ffmpeg},
         {"fallbackStats", r.fallback_stats},
-        {"note", r.note}
+        {"note", r.note},
+        {"consistencySource", r.consistency_source}
     };
 }
 

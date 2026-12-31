@@ -154,6 +154,18 @@ export interface DirectCutTelaApi {
     dirPath?: string,
     opts?: { asPrimary?: boolean; verifySha256InBackground?: boolean }
   ) => Promise<TelaAdoptModelDirResult>
+  adoptRootDir: (
+    rootDir?: string
+  ) => Promise<{
+    ok: boolean
+    canceled?: boolean
+    exePath?: string
+    modelsDir?: string
+    modelScan?: { recognizedCount?: number; scannedDir?: string } | null
+    status?: EngineStatusSnapshot
+    error?: string
+  }>
+  onConfigChanged: (cb: (status: EngineStatusSnapshot) => void) => () => void
   listPacks: (opts?: { quantVariant?: ModelQuantVariant; gpu?: GpuHardwareProfile }) => Promise<ModelPackStatus[]>
   downloadPacks: (req: TelaDownloadPacksRequest) => Promise<TelaDownloadPacksResult>
   pauseDownload: (id?: string) => Promise<boolean | number>

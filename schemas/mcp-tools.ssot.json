@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "product": "DirectCut",
-  "version": "2.12.0",
-  "total": 148,
+  "version": "3.0.0",
+  "total": 152,
   "groups": [
     "edit",
     "studio",
@@ -27,85 +27,85 @@
     {
       "oldName": "batch_studio_ops",
       "targetName": "batch_edit",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use batch_edit({operations:[...]}); supports mixed timeline and studio ops in one atomic Undo."
     },
     {
       "oldName": "set_studio_ui",
       "targetName": "set_ui_state",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use set_ui_state({stage, subview, studio_view_mode, selected_shot_id, ...})."
     },
     {
       "oldName": "new_studio_project",
       "targetName": "new_project",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use new_project({mode:\"studio\", title, template_id, ...})."
     },
     {
       "oldName": "open_studio_project",
       "targetName": "open_project",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use open_project({path, extract_dir}); auto-detects .dstudio/.dstudio.zip and .room/.dcut."
     },
     {
       "oldName": "open_in_directcut",
       "targetName": "open_project",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "DirectCut & DirectStudio are unified in-process; use open_project({path}) directly."
     },
     {
       "oldName": "save_studio_project",
       "targetName": "save_project",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use save_project({target:\"studio\", path, bundle, include_takes})."
     },
     {
       "oldName": "export_rough_cut",
       "targetName": "export",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use export({source:\"storyboard\", format:\"video\", output_path, ...})."
     },
     {
       "oldName": "export_to_directcut",
       "targetName": "export",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use export({source:\"storyboard\", format:\"room\"|\"dcut\", output_path}) or studio_shots_to_timeline."
     },
     {
       "oldName": "verify_media_qa",
       "targetName": "verify_export_qa",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use verify_export_qa({path|shot_id, max_av_drift_ms, check_decode_xerror:true})."
     },
     {
       "oldName": "get_shot_contact_sheet",
       "targetName": "view_contact_sheet",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use view_contact_sheet({source:\"shot\"|\"continuity_strip\", shot_id, ...})."
     },
     {
       "oldName": "inspect_asset_frame",
       "targetName": "look_at_media",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use look_at_media({asset_id|shot_id|path, time_sec, include_image, kitty_preview})."
     },
     {
       "oldName": "manage_subtitles",
       "targetName": "import_export_captions",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use import_export_captions({scope:\"studio\", action, cues, path, show_speaker_prefix})."
     },
     {
       "oldName": "synthesize_voiceover",
       "targetName": "generate_speech",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use generate_speech({action:\"synthesize\", engine:\"indextts\"|\"voxcpm2\"|\"auto\", text, speaker, shot_id})."
     },
     {
       "oldName": "get_hardware_and_tela_status",
       "targetName": "manage_engine",
-      "removeIn": "v3.0.0",
+      "removeIn": "v4.0.0",
       "hint": "Use manage_engine({action:\"status\", run_doctor:true})."
     }
   ],
@@ -752,16 +752,97 @@
       "name": "set_captions",
       "title": "Set captions",
       "category": "titles_captions",
-      "description": "Adds, styles (23 OFL-safe presets (incl. 4 Source Han SC) including cinema_clean, 5 motions, 3x3 anchors, pill background, customizable max_chars_per_line anti-pileup pagination, bilingual subtitles, one_click_styled auto-captions & staleness fingerprint), edits, word-fixes or removes speech captions synced to captioned clips.",
+      "description": "Adds, styles (31 OFL-safe presets incl. 8 curated packs, 5 motions, 3x3 anchors, pill background, bilingual subtitles, auto-captions), edits, word-fixes or removes speech captions synced to captioned clips. edit_overrides supports stable-ID find_replace, retime, split, merge (disjoint composed styleRanges), update_text, style_words and dry-run with one-step Undo. Plain overrides/edit/cues preserve style/styleRanges/extra fields via room_io conversion, clear styleRanges when text changes and return full overrides; replace/clear_overrides round-trip them losslessly.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "description": "Optional query action: pass list_presets to list all 19 viral caption templates.",
+            "description": "Optional query action: list_presets, or edit_overrides for atomic caption batch editing.",
             "enum": [
-              "list_presets"
+              "list_presets",
+              "edit_overrides"
             ]
+          },
+          "operation": {
+            "type": "string",
+            "description": "Operation for edit_overrides; style_words preserves word text and timing.",
+            "enum": [
+              "find_replace",
+              "retime",
+              "split",
+              "merge",
+              "update_text",
+              "style_words"
+            ]
+          },
+          "overrideId": {
+            "type": "string",
+            "description": "Stable caption override ID used by split or update_text."
+          },
+          "overrideIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional selected stable caption override IDs; omit to edit all where supported. merge requires consecutive IDs."
+          },
+          "find": {
+            "type": "string",
+            "description": "Non-empty text to find in selected captions."
+          },
+          "replace": {
+            "type": [
+              "string",
+              "boolean"
+            ],
+            "description": "String: find_replace text. Boolean true: replace whole overrides list."
+          },
+          "caseSensitive": {
+            "type": "boolean",
+            "description": "Case-sensitive find/replace matching (default true)."
+          },
+          "deltaSec": {
+            "type": "number",
+            "description": "Signed seconds added to both time and end for retime."
+          },
+          "splitTime": {
+            "type": "number",
+            "description": "Timeline seconds inside the selected caption display interval."
+          },
+          "splitText": {
+            "type": "string",
+            "description": "Optional non-empty left-text prefix for split; the remainder becomes the second caption."
+          },
+          "joiner": {
+            "type": "string",
+            "description": "Text inserted between non-empty captions during merge (default one space)."
+          },
+          "text": {
+            "type": "string",
+            "description": "Non-empty replacement caption text for update_text."
+          },
+          "wordIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "wordColor": {
+            "type": "string",
+            "pattern": "^#[0-9A-Fa-f]{8}$"
+          },
+          "fontWeight": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 900
+          },
+          "fontScale": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 2
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Preview the batch result without changing the project (default false)."
           },
           "anchor": {
             "type": "string",
@@ -806,7 +887,7 @@
           },
           "edit": {
             "type": "array",
-            "description": "Caption overrides by timeline time (merges by timestamp unless clear_overrides:true; pass empty text \"\" to delete override at that timestamp).",
+            "description": "Caption overrides by time (merge by id/time unless clear_overrides/replace; \"\" deletes). Supports style, styleRanges/style_ranges and extra fields; old ranges cleared on text change.",
             "items": {
               "type": "object",
               "properties": {
@@ -817,6 +898,60 @@
                 "text": {
                   "type": "string",
                   "description": "Replacement text, or empty string to remove."
+                },
+                "id": {
+                  "type": "string",
+                  "description": "Optional stable caption override ID."
+                },
+                "end": {
+                  "type": "number",
+                  "description": "Optional exclusive caption end time in seconds; legacy duration rules apply when omitted."
+                },
+                "words": {
+                  "type": "array",
+                  "description": "Real word timings and local styles in absolute seconds.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "number"
+                      },
+                      "end": {
+                        "type": "number"
+                      },
+                      "text": {
+                        "type": "string"
+                      },
+                      "color": {
+                        "type": "string",
+                        "pattern": "^#[0-9A-Fa-f]{8}$"
+                      },
+                      "fontWeight": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 900
+                      },
+                      "fontScale": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 2
+                      }
+                    },
+                    "required": [
+                      "start",
+                      "end",
+                      "text"
+                    ]
+                  }
+                },
+                "style": {
+                  "type": "object"
+                },
+                "styleRanges": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
                 }
               },
               "required": [
@@ -877,7 +1012,7 @@
           },
           "overrides": {
             "type": "array",
-            "description": "Alias of edit: caption override list [{at/time, text}].",
+            "description": "Alias of edit: [{at/time, text, id?, end?, style?, styleRanges?, ...extraFields}]. Text change clears old ranges; unchanged/new/replace items keep them.",
             "items": {
               "type": "object"
             }
@@ -1616,7 +1751,7 @@
       "name": "export",
       "title": "Export",
       "category": "export",
-      "description": "Exports the edit timeline (MP4/MOV/WAV/FCPXML/FCP7 XML/CMX3600 EDL/Interchange ZIP) or AI Studio storyboard (rough-cut MP4 with BGM/subtitles or DirectCut .room/.dcut project).",
+      "description": "Exports the edit timeline (MP4/MOV/WAV/FCPXML/FCP7 XML/CMX3600 EDL/Interchange ZIP/CapCut-JianYing draft directory) or AI Studio storyboard (rough-cut MP4 with BGM/subtitles or DirectCut .room/.dcut project). format=capcut_draft writes a new atomic draft directory (output_path is the target directory, caption-only projects allowed) and returns file/draft_dir directory paths; output_encryption=encrypted additionally encrypts the main draft JSON and verifies require-mode encrypted readback before rename.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1653,8 +1788,10 @@
               "dcut",
               "fcp7_xml",
               "edl",
-              "interchange_zip"
-            ]
+              "interchange_zip",
+              "capcut_draft"
+            ],
+            "description": "Output format. capcut_draft exports an atomic CapCut/JianYing draft directory (plaintext by default; encrypted main draft JSON with output_encryption=encrypted) and requires every clip to be video/audio/image bound to an existing project asset (Solid/Shape/Text/Transition or missing/deleted asset_id are rejected with an actionable error; target folder is never overwritten)."
           },
           "height": {
             "type": "integer",
@@ -1686,7 +1823,7 @@
           },
           "output_path": {
             "type": "string",
-            "description": "Optional exact absolute output file path."
+            "description": "Optional exact absolute output file path; for format=capcut_draft it is the new target draft directory path (must not already exist; defaults to a unique directory under Exports when omitted)."
           },
           "quality": {
             "type": "string",
@@ -1780,13 +1917,43 @@
             "type": "integer",
             "description": "Subtitle font size when burning subtitles."
           },
+          "target_variant": {
+            "type": "string",
+            "enum": [
+              "cc",
+              "lv"
+            ],
+            "description": "Target CapCut (cc) or JianYing (lv) variant for format=capcut_draft (inherited from capcutSource when omitted; required for projects without capcutSource; conflicting variant is rejected)."
+          },
           "verify_roundtrip": {
             "type": "boolean",
-            "description": "Verify exported .room/.dcut via load_room_file (default true)."
+            "description": "Verify exported .room/.dcut via load_room_file (default true); for format=capcut_draft re-imports staging with import_capcut_project and compares structure/fields before atomic rename (default true)."
           },
           "copy_media": {
             "type": "boolean",
             "description": "When format=interchange_zip, copy referenced source media into Media/ inside the zip (default true)."
+          },
+          "output_encryption": {
+            "type": "string",
+            "enum": [
+              "plaintext",
+              "encrypted"
+            ],
+            "description": "For format=capcut_draft only: plaintext (default, unchanged behavior) or encrypted (main draft JSON encrypted via isolated jy-draftc; draft_meta_info.json and Timelines/project.json remain plaintext; require-mode encrypted readback compared to model before atomic rename; nativeReadback stays unverified)."
+          },
+          "engine_dir": {
+            "type": "string",
+            "description": "Optional engine directory containing videoeditor.dll for encrypted capcut_draft export (falls back to desktop config or DIRECTCUT_JY_ENGINE_DIR)."
+          },
+          "adapter_path": {
+            "type": "string",
+            "description": "Optional jy-draftc adapter executable path for encrypted capcut_draft export (defaults to bundled resources adapter or DIRECTCUT_JY_DRAFTC)."
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600000,
+            "description": "Per-adapter subprocess timeout in milliseconds for encrypted capcut_draft export (integer 1..600000, default 30000)."
           }
         },
         "required": []
@@ -2644,13 +2811,25 @@
       "name": "open_project",
       "title": "Open project",
       "category": "project",
-      "description": "Opens a DirectCut (.room/.dcut/.cutplay) or AI Studio (.dstudio/.dstudio.zip) project file from disk.",
+      "description": "Opens a DirectCut (.room/.dcut/.cutplay) or AI Studio (.dstudio/.dstudio.zip) project, or imports a CapCut/JianYing draft (default plaintext_only) with a degradation report. Encrypted drafts are decrypted only when encryptedDraft opts into auto/require via an isolated jy-draftc child process.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
-            "description": "Absolute path to the .room, .dcut, or .cutplay project file."
+            "description": "Project file path, or a CapCut draft directory / draft_content.json / draft_info.json (or an encrypted draft file including .json.txt ciphertext)."
+          },
+          "sourceFormat": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "capcut"
+            ],
+            "description": "Optional source format override; auto detects DirectCut, Studio and CapCut drafts."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Analyze a CapCut draft and return importReport without changing the current project."
           },
           "extract_dir": {
             "type": "string",
@@ -2659,6 +2838,38 @@
           "mcp_url": {
             "type": "string",
             "description": "Optional legacy DirectCut MCP URL when invoked via open_in_directcut alias."
+          },
+          "encryptedDraft": {
+            "type": "object",
+            "description": "Optional encrypted JianYing/CapCut draft adapter policy. Omit for plaintext_only (zero adapter/engine probing or child processes). mode auto: per candidate nested main timeline -> draft_content.json -> draft_info.json try plaintext then decrypt; require: non-plaintext candidate must decrypt successfully. Never runs jy-draftc -c or -ex.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "plaintext_only",
+                  "auto",
+                  "require"
+                ],
+                "default": "auto",
+                "description": "Defaults to auto when encryptedDraft is provided, plaintext_only when encryptedDraft is omitted."
+              },
+              "engineDir": {
+                "type": "string",
+                "description": "Optional engine directory containing videoeditor.dll; otherwise DIRECTCUT_JY_ENGINE_DIR, then direct version subdirectories of %LOCALAPPDATA%/JianyingPro/Apps and %LOCALAPPDATA%/CapCut/Apps."
+              },
+              "adapterPath": {
+                "type": "string",
+                "description": "Optional jy-draftc.exe path; otherwise DIRECTCUT_JY_DRAFTC, then repository/packaged resources/engines/jy-draftc/jy-draftc.exe."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 600000,
+                "default": 30000,
+                "description": "Per-adapter subprocess timeout in milliseconds (default 30000)."
+              }
+            },
+            "additionalProperties": false
           }
         },
         "required": [
@@ -3679,7 +3890,7 @@
       "name": "case_library",
       "title": "Browse & load built-in community case templates",
       "category": "project",
-      "description": "Lists the 5 built-in real-world community editing case templates or loads a complete multi-track case project (with optional MagicShow AI swarm playback animation).",
+      "description": "Lists built-in real-world community editing case templates or loads a complete multi-track case project (with optional MagicShow AI swarm playback animation). Use source='tela' to browse the full Tela README showcase catalog and variant_id to download and open a specific output on demand.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3693,6 +3904,18 @@
           "animate": {
             "type": "boolean",
             "description": "When loading in the desktop UI, trigger MagicThinking -> MagicShow swarm playback animation (default false)."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "community",
+              "tela"
+            ],
+            "description": "Optional catalog source. Use 'tela' for the full Tela README showcase groups and output variants."
+          },
+          "variant_id": {
+            "type": "string",
+            "description": "Optional output variant to download and open for a Tela showcase case (defaults to the first output variant)."
           },
           "case_id": {
             "type": "string",
@@ -3945,9 +4168,9 @@
     {
       "index": 69,
       "name": "get_telemetry",
-      "title": "Live audio meters, voice enhance & preview transport telemetry",
+      "title": "Live GPU, audio & preview telemetry",
       "category": "workspace",
-      "description": "Reads live master & per-track 32-slot audio meters, voice isolation progress, dual-slot GPU Staging Ring / OS SharedFrameRing / WebGL2-PBO transport metrics, or toggles 16F linear HDR preview.",
+      "description": "Reads live GPU compute utilization and VRAM used/free/total metrics, master & per-track 32-slot audio meters, voice isolation progress, dual-slot GPU Staging Ring / OS SharedFrameRing / WebGL2-PBO transport metrics, or toggles 16F linear HDR preview.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6223,9 +6446,9 @@
     {
       "index": 97,
       "name": "manage_fx_packages",
-      "title": "Manage declarative WGSL & FFmpeg FX packages",
+      "title": "Manage declarative FX packages and local Editor plugins",
       "category": "effects",
-      "description": "Discovers, inspects, reloads, applies onto clips, and runs deterministic fixture verification on open declarative WGSL visual & FFmpeg audio FX packages (resources/fx-packages/* and optional user extra_dir).",
+      "description": "Discovers and applies declarative WGSL/FFmpeg FX packages and local Editor Plugin API v1 JSON manifests (editor-plugin.json), with tool allowlists, permissions, lifecycle and dry-run; also runs deterministic FX fixture verification.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6236,7 +6459,8 @@
               "inspect",
               "reload",
               "apply",
-              "run_fixtures"
+              "run_fixtures",
+              "editor_api"
             ]
           },
           "clip_id": {
@@ -6258,6 +6482,18 @@
           "params": {
             "type": "object",
             "description": "Optional parameter overrides keyed by [[param]].key defined in effect.toml (for apply)."
+          },
+          "plugin_id": {
+            "type": "string",
+            "description": "Editor Plugin API v1 manifest id (for inspect or apply)."
+          },
+          "input": {
+            "type": "object",
+            "description": "Editor plugin inputs validated by its local inputSchema; unknown keys are rejected."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Validate and return the resolved plugin invocation without mutating the project or history (default false)."
           }
         },
         "required": [
@@ -6370,7 +6606,7 @@
       "title": "Generate studio asset image",
       "category": "studio",
       "group": "studio",
-      "description": "Text-to-Image (t2i) and Image Editing/Inpainting via Tela (Ideogram 4.6 dev, MiniMax-H3-Image, etc.) for 3-card Character/Prop/Scene assets.",
+      "description": "Text-to-Image (t2i) and Image Editing/Inpainting via Tela (Ideogram 4.6 dev, MiniMax-H3-Image, etc.) for 3-card Character/Prop/Scene assets. Supports optional residencyMode override and automatic resident tela serve routing for h3_image / ideogram / H3 still recipes.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6390,6 +6626,28 @@
           "prompt": {
             "type": "string",
             "description": "Text-to-image or editing instruction prompt."
+          },
+          "bibleId": {
+            "type": "string",
+            "description": "Optional Series Bible identifier for character consistency locking."
+          },
+          "characterId": {
+            "type": "string",
+            "description": "Series Bible character identifier for Turnaround generation."
+          },
+          "turnaroundView": {
+            "type": "string",
+            "enum": [
+              "front",
+              "three_quarter",
+              "back",
+              "neutral_expression"
+            ],
+            "description": "Turnaround view prompt to compile."
+          },
+          "consistencyLock": {
+            "type": "boolean",
+            "description": "Require a complete character consistency lock and use its reference views."
           },
           "task": {
             "type": "string",
@@ -6428,9 +6686,56 @@
               "fasth3_omniref_still",
               "h3_fl2va_still",
               "h3_ref2va_still",
+              "canvas_cli",
+              "canvas_cli_5_0_pro",
+              "canvas_cli_5_0_lite",
               "custom"
             ],
-            "description": "Image model preset (default ideogram_4_6)."
+            "description": "Image model preset (default ideogram_4_6). canvas_cli defaults to 5.5; canvas_cli_5_0_pro and canvas_cli_5_0_lite select the corresponding canvas CLI models."
+          },
+          "cliModel": {
+            "type": "string",
+            "description": "Canonical canvas CLI image model returned by manage_providers(action=canvas_cli, operation=models)."
+          },
+          "canvasId": {
+            "type": "string",
+            "description": "Optional canvas project UUID for canvas CLI image creation."
+          },
+          "creditCeiling": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional maximum credits authorized for one real canvas CLI run; never implicit approval."
+          },
+          "creditToken": {
+            "type": "string",
+            "description": "Short-lived credit confirmation token returned by the canvas CLI for an explicitly approved real run; not persisted."
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait for the real canvas CLI operation to reach a terminal state (default true)."
+          },
+          "refs": {
+            "type": "array",
+            "description": "Optional documented canvas references such as node:<node-id> or res:<resource-id>. Local Studio asset IDs require an explicit canvas import/reference workflow.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "command": {
+            "type": "string",
+            "description": "Canvas CLI executable name or absolute path; defaults to the installed canvas CLI."
+          },
+          "profile": {
+            "type": "string",
+            "description": "Canvas CLI authentication profile; defaults to default."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Preview the canvas CLI request without running generation or consuming credits (default false; use true for validation)."
+          },
+          "outputPath": {
+            "type": "string",
+            "description": "Absolute output path for a finished canvas CLI image; defaults to the app's CanvasGeneration directory."
           },
           "customCheckpoint": {
             "type": "string",
@@ -6542,6 +6847,16 @@
           "diffDiffusion": {
             "type": "boolean",
             "description": "Enable differential diffusion blending (--diff-diffusion)."
+          },
+          "residencyMode": {
+            "type": "string",
+            "enum": [
+              "keep_resident",
+              "idle_timeout",
+              "unload_after_each",
+              "off"
+            ],
+            "description": "Per-call model residency override (not persisted): keep_resident / idle_timeout / unload_after_each / off. Omit to use global modelResidency policy."
           }
         },
         "required": [
@@ -6680,7 +6995,7 @@
       "title": "Add storyboard shot",
       "category": "studio",
       "group": "studio",
-      "description": "Adds a new AI Studio storyboard shot card.",
+      "description": "Adds a new AI Studio storyboard shot card. Use mode=viggle_swap with motionVideoAssetId/Path as source video and firstFrameAssetId or refs as the target person for Tela Viggle-Remake person replacement.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7053,7 +7368,7 @@
       "title": "Bind shot references",
       "category": "studio",
       "group": "studio",
-      "description": "Binds first/last frame assets, motion reference video, and multi-reference <Picture>/<RefMod>/<Audio> slots to a shot.",
+      "description": "Binds first/last frame assets, motion reference video, and multi-reference <Picture>/<RefMod>/<Audio> slots to a shot. For viggle_swap person replacement, bind the source video through motionVideoAssetId/Path and the target person image through firstFrameAssetId or refs.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7188,6 +7503,26 @@
           "weights_path": {
             "type": "string",
             "description": "Optional rank weights JSON path override."
+          },
+          "identityAudit": {
+            "type": "boolean",
+            "description": "Run YuNet + SFace identity, CLIP wardrobe and sherpa-onnx speaker voice audit before rank (default false). External consistencyScore hints retain priority; results include per-character tracks, wardrobeScore/voiceSimilarity, observability and stale-revision status."
+          },
+          "identityMaxFrames": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 16,
+            "description": "Maximum decoded frames for identityAudit (default 8): first/middle/last plus high-motion samples."
+          },
+          "applyRepair": {
+            "type": "boolean",
+            "description": "Execute the bounded repair plan for review_memory (default false = dry-run). Preserves the original refs and active take; failed repair keeps existing successful assets."
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2,
+            "description": "Maximum consecutive repair attempts for review_memory (default 2). Later attempts return retry_budget_exhausted without rendering."
           }
         },
         "required": [
@@ -7207,7 +7542,7 @@
       "title": "Render shot draft",
       "category": "studio",
       "group": "studio",
-      "description": "Runs Pass-1 fast draft render via Tela (requires configured Tela engine).",
+      "description": "Runs Pass-1 fast draft render via Tela (requires configured Tela engine), including Viggle-Remake person replacement for viggle_swap shots with source video and target person refs. Also supports residency override, DC-F18 lossless latent chaining (--extend), saveLatent, early-stop preview (stopAfterStep) / resume (resumeFromLatent), prefixNoiseAug and tela decode stitching (stitchLatents).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7228,6 +7563,79 @@
           },
           "outPath": {
             "type": "string"
+          },
+          "residencyMode": {
+            "type": "string",
+            "enum": [
+              "keep_resident",
+              "idle_timeout",
+              "unload_after_each",
+              "off"
+            ],
+            "description": "Per-call model residency override (not persisted): keep_resident / idle_timeout / unload_after_each / off. Omit to use global modelResidency policy."
+          },
+          "saveLatent": {
+            "type": "boolean",
+            "description": "Render final denoised output to a .safetensors AV latent file instead of MP4 (no Take attached; returns latentPath) for lossless latent chaining."
+          },
+          "extendFromPath": {
+            "type": "string",
+            "description": "Tela 0.6.0+: path to previous .safetensors AV latent or video clip to continue losslessly via --extend (no VAE re-encode roundtrip for latents)."
+          },
+          "extendFrames": {
+            "type": "integer",
+            "minimum": 5,
+            "description": "Target TOTAL frame count after extension via --extend <path>:<totalFrames> (must exceed source clip length and align to H3 5+17k grid, e.g. 39 -> 56 or 73; NOT the number of appended frames)."
+          },
+          "extendPosition": {
+            "type": "string",
+            "enum": [
+              "tail",
+              "head"
+            ],
+            "description": "Extension direction for --extend (default tail continues forward; head for forward fill / seamless loop)."
+          },
+          "stopAfterStep": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Early-stop denoising after step k (< total steps) and save mid-denoise .safetensors latent plus a playable preview MP4 (--stop-preview). Use resumeFromLatent + resumeStep to finish later."
+          },
+          "stopPreviewPath": {
+            "type": "string",
+            "description": "Optional custom path for early-stop preview MP4 output (--stop-preview)."
+          },
+          "resumeFromLatent": {
+            "type": "string",
+            "description": "Path to an early-stop .safetensors latent containing audio_state to resume denoising from (--canvas + --resume-step)."
+          },
+          "resumeStep": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Step index to resume from for resumeFromLatent (typically the stopAfterStep value; must be < total steps)."
+          },
+          "prefixNoiseAug": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.5,
+            "description": "Tela 0.6.0+ asymmetric prefix noise augmentation [0..0.5] for seamless --extend chains and pin/warmup windows (0 overhead; not for canvas/mask/facefix/dub)."
+          },
+          "stitchLatents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "When non-empty, runs tela decode to continuously stitch and single-pass decode these .safetensors latent segments into one seamless MP4 and attach as a Take on shotId."
+          },
+          "stitchOverlaps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Overlap values for stitchLatents: either single value (e.g. [\"auto\"]) for all joins or one per join (N-1 values); valid explicit overlaps are H3 5+17k frames (5, 22, 39...)."
+          },
+          "stitchOutputPath": {
+            "type": "string",
+            "description": "Optional output MP4 path for stitchLatents decode."
           }
         },
         "required": [
@@ -7246,7 +7654,7 @@
       "title": "Refine shot render",
       "category": "studio",
       "group": "studio",
-      "description": "Runs Pass-2 high-quality refinement (balanced_latent_up / native_1080p / refine_7b) via Tela.",
+      "description": "Runs Pass-2 high-quality refinement (balanced_latent_up / native_1080p / refine_7b) via Tela. Also supports residency override, DC-F18 lossless latent chaining (--extend), saveLatent, early-stop preview (stopAfterStep) / resume (resumeFromLatent), prefixNoiseAug and tela decode stitching (stitchLatents).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7276,6 +7684,79 @@
           },
           "outPath": {
             "type": "string"
+          },
+          "residencyMode": {
+            "type": "string",
+            "enum": [
+              "keep_resident",
+              "idle_timeout",
+              "unload_after_each",
+              "off"
+            ],
+            "description": "Per-call model residency override (not persisted): keep_resident / idle_timeout / unload_after_each / off. Omit to use global modelResidency policy."
+          },
+          "saveLatent": {
+            "type": "boolean",
+            "description": "Render final denoised output to a .safetensors AV latent file instead of MP4 (no Take attached; returns latentPath) for lossless latent chaining."
+          },
+          "extendFromPath": {
+            "type": "string",
+            "description": "Tela 0.6.0+: path to previous .safetensors AV latent or video clip to continue losslessly via --extend (no VAE re-encode roundtrip for latents)."
+          },
+          "extendFrames": {
+            "type": "integer",
+            "minimum": 5,
+            "description": "Target TOTAL frame count after extension via --extend <path>:<totalFrames> (must exceed source clip length and align to H3 5+17k grid, e.g. 39 -> 56 or 73; NOT the number of appended frames)."
+          },
+          "extendPosition": {
+            "type": "string",
+            "enum": [
+              "tail",
+              "head"
+            ],
+            "description": "Extension direction for --extend (default tail continues forward; head for forward fill / seamless loop)."
+          },
+          "stopAfterStep": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Early-stop denoising after step k (< total steps) and save mid-denoise .safetensors latent plus a playable preview MP4 (--stop-preview). Use resumeFromLatent + resumeStep to finish later."
+          },
+          "stopPreviewPath": {
+            "type": "string",
+            "description": "Optional custom path for early-stop preview MP4 output (--stop-preview)."
+          },
+          "resumeFromLatent": {
+            "type": "string",
+            "description": "Path to an early-stop .safetensors latent containing audio_state to resume denoising from (--canvas + --resume-step)."
+          },
+          "resumeStep": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Step index to resume from for resumeFromLatent (typically the stopAfterStep value; must be < total steps)."
+          },
+          "prefixNoiseAug": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.5,
+            "description": "Tela 0.6.0+ asymmetric prefix noise augmentation [0..0.5] for seamless --extend chains and pin/warmup windows (0 overhead; not for canvas/mask/facefix/dub)."
+          },
+          "stitchLatents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "When non-empty, runs tela decode to continuously stitch and single-pass decode these .safetensors latent segments into one seamless MP4 and attach as a Take on shotId."
+          },
+          "stitchOverlaps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Overlap values for stitchLatents: either single value (e.g. [\"auto\"]) for all joins or one per join (N-1 values); valid explicit overlaps are H3 5+17k frames (5, 22, 39...)."
+          },
+          "stitchOutputPath": {
+            "type": "string",
+            "description": "Optional output MP4 path for stitchLatents decode."
           }
         },
         "required": [
@@ -7477,6 +7958,16 @@
           "batchId": {
             "type": "string",
             "description": "Overnight batch identifier for overnight_status, cancel_overnight, dailies_report, or apply_dailies_winners."
+          },
+          "residencyMode": {
+            "type": "string",
+            "enum": [
+              "keep_resident",
+              "idle_timeout",
+              "unload_after_each",
+              "off"
+            ],
+            "description": "Per-call model residency override (not persisted): keep_resident / idle_timeout / unload_after_each / off. Omit to use global modelResidency policy."
           }
         },
         "required": []
@@ -7717,6 +8208,17 @@
           "autoLayout": {
             "type": "boolean",
             "description": "Recompute clean column coordinates for all canvas nodes (default false)."
+          },
+          "includeAudit": {
+            "type": "boolean",
+            "description": "Include read-only wiring, reference, media, mode compatibility and main-branch duration audit (default false)."
+          },
+          "auditNodeIds": {
+            "type": "array",
+            "description": "Optional canvas node IDs to audit; all nodes when omitted.",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": []
@@ -7904,6 +8406,10 @@
           "autoLayout": {
             "type": "boolean",
             "description": "Re-layout nodes cleanly after mutations."
+          },
+          "branchEngine": {
+            "type": "string",
+            "description": "Optional videoEngine preset override for A/B duplicate branches (requires branchAb=true with duplicateNodeIds)."
           }
         },
         "required": []
@@ -7920,10 +8426,39 @@
       "title": "Build drama workflow",
       "category": "studio",
       "group": "studio",
-      "description": "Atomically builds an entire short-drama workflow (3-card assets, storyboard shots with dialogue, infinite canvas DAG, and subtitles) in one Undo transaction.",
+      "description": "Breaks a script into auditable Global Bible / Rhythm & Runtime Budget / Shot-by-Shot tables and atomically builds the approved short-drama workflow in one Undo transaction.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "breakdown",
+              "audit",
+              "build"
+            ],
+            "description": "Workflow action (default build, preserving legacy calls)."
+          },
+          "sourceScript": {
+            "type": "string",
+            "description": "Source script or synopsis for offline three-table breakdown."
+          },
+          "breakdown": {
+            "type": "object",
+            "description": "Editable three-table breakdown {globalBible, acts, shots, targetDurationSec}."
+          },
+          "targetDurationSec": {
+            "type": "number",
+            "description": "Optional target runtime in seconds for budget audit."
+          },
+          "useProviderLlm": {
+            "type": "boolean",
+            "description": "Allow an explicitly configured provider for breakdown; offline deterministic draft remains the default."
+          },
+          "confirmApply": {
+            "type": "boolean",
+            "description": "Required true when action=build with a breakdown; confirms project mutation after audit."
+          },
           "projectName": {
             "type": "string",
             "description": "Optional project title."
@@ -7984,7 +8519,7 @@
           },
           "shots": {
             "type": "array",
-            "description": "Ordered storyboard shots [{code?, title, sceneTag?, mode?, durationSec?, speaker?, dialogue?, prompt, audioPrompt?, refNames?, firstFrameName?, lastFrameName?, cutToNext?}].",
+            "description": "Ordered storyboard shots [{code?, title, sceneTag?, mode?, durationSec?, speaker?, dialogue?, prompt, audioPrompt?, refNames?, characterBindings?, viewHint?, screenRole?, firstFrameName?, lastFrameName?, cutToNext?}]. refNames materialize per-shot characterBindings with stable character/wardrobe/referenceSetRevision metadata.",
             "items": {
               "type": "object",
               "description": "Shot spec"
@@ -7995,9 +8530,7 @@
             "description": "Populate project.subtitles from shot dialogues (default true)."
           }
         },
-        "required": [
-          "shots"
-        ]
+        "required": []
       },
       "annotations": {
         "readOnlyHint": false,
@@ -8085,7 +8618,8 @@
               "export_json",
               "import_json",
               "remix",
-              "sync_feed"
+              "sync_feed",
+              "validate_workflow"
             ],
             "description": "Template action."
           },
@@ -8119,6 +8653,14 @@
           "projectName": {
             "type": "string",
             "description": "Target project title when action=instantiate."
+          },
+          "workflowInputs": {
+            "type": "object",
+            "description": "Workflow recipe inputs such as productImage, keyframes, gameplayPaths, lineStyleLock, bpm and durationSec."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Validate and preview the workflow without mutating the current project."
           },
           "templateJson": {
             "description": "Template JSON string or object when action=import_json."
@@ -8562,6 +9104,7 @@
               "auto_init_locale",
               "upsert_locale",
               "sync_voiceover",
+              "sync_lip_sync",
               "export_srt_bundle"
             ],
             "description": "Localization action."
@@ -8573,6 +9116,28 @@
           "label": {
             "type": "string",
             "description": "Display label for locale."
+          },
+          "engine": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "indextts",
+              "voxcpm2",
+              "sapi"
+            ],
+            "description": "Voice engine for localization (default auto, using speaker voice profiles when supplied)."
+          },
+          "voiceProfileBySpeaker": {
+            "type": "object",
+            "description": "Speaker to {engine, voiceId, speakerRefAudio, voiceDescription} map."
+          },
+          "applyLipSync": {
+            "type": "boolean",
+            "description": "Run sync_lip_sync after voiceover sync (default false)."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Preview voiceover or lip-sync work without generating media (default false)."
           },
           "shotId": {
             "type": "string",
@@ -8669,7 +9234,7 @@
       "title": "Manage Tela serve workers",
       "category": "workspace",
       "group": "system",
-      "description": "Starts, stops, parks/unloads VRAM (/free), or lists deload-safe persistent `tela serve` workers (ideogram / h3_fl2va / custom) with Tela v0.5.26 --start-free and --idle-unload-seconds support.",
+      "description": "Starts, stops, frees (/free) or lists persistent tela serve workers, and manages global model residency policy (set_residency: keep_resident / idle_timeout via native --idle-unload-seconds / unload_after_each batch-safe unloading / off), persisted to local tela.json modelResidency.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -8681,7 +9246,8 @@
               "stop",
               "stop_all",
               "free",
-              "free_all"
+              "free_all",
+              "set_residency"
             ],
             "description": "Worker management action."
           },
@@ -8720,6 +9286,36 @@
           "allowLocalPaths": {
             "type": "boolean",
             "description": "Pass --allow-local-paths to tela serve."
+          },
+          "residencyMode": {
+            "type": "string",
+            "enum": [
+              "keep_resident",
+              "idle_timeout",
+              "unload_after_each",
+              "off"
+            ],
+            "description": "Model residency mode for set_residency: keep_resident (stay in VRAM until evicted), idle_timeout (native --idle-unload-seconds), unload_after_each (unload after each image or drained batch with 2s debounce), off."
+          },
+          "maxResidentSlots": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "Max simultaneously resident auto-managed model slots (LRU eviction beyond this; manual workers never evicted). Default 1 or 2 by VRAM."
+          },
+          "idleSeconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 86400,
+            "description": "Idle seconds before native unload for idle_timeout residency mode (default 300)."
+          },
+          "unloadGranularity": {
+            "type": "string",
+            "enum": [
+              "soft",
+              "hard"
+            ],
+            "description": "Unload granularity for unload_after_each: soft = POST /free weights while keeping process shell (fast reload), hard = stop worker process."
           }
         },
         "required": [
@@ -8954,9 +9550,113 @@
               "estimate_cost",
               "approve_spend",
               "reject_spend",
-              "list_presets"
+              "list_presets",
+              "canvas_cli"
             ],
-            "description": "Provider config or Spend Desk action."
+            "description": "Provider config or Spend Desk action. Use canvas_cli with operation for canvas workflows."
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "status",
+              "models",
+              "canvases",
+              "create_canvas",
+              "use_canvas",
+              "create_image",
+              "operation_status",
+              "download"
+            ],
+            "description": "Canvas CLI operation for action=canvas_cli."
+          },
+          "command": {
+            "type": "string",
+            "description": "Canvas CLI executable name or path; defaults to dreamina-canvas."
+          },
+          "profile": {
+            "type": "string",
+            "description": "Canvas CLI authentication profile; defaults to default."
+          },
+          "canvasId": {
+            "type": "string",
+            "description": "Canvas project UUID for use_canvas or create_image."
+          },
+          "name": {
+            "type": "string",
+            "description": "Canvas or image node title."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Image generation prompt."
+          },
+          "model": {
+            "type": "string",
+            "description": "Canonical image model returned by operation=models."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "t2i",
+              "i2i"
+            ],
+            "description": "Image generation mode."
+          },
+          "ratio": {
+            "type": "string",
+            "description": "Image aspect ratio accepted by the selected model."
+          },
+          "resolution": {
+            "type": "string",
+            "description": "Image resolution tier accepted by the selected model."
+          },
+          "count": {
+            "type": "integer",
+            "description": "Item count for estimate_cost."
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered node/resource/URI/video references for image generation."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Validate locally without network, draft writes, quotes, credits, or generation."
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait for the submitted image operation to reach a terminal state."
+          },
+          "creditCeiling": {
+            "type": "integer",
+            "description": "Optional maximum credits approved for this image run."
+          },
+          "creditToken": {
+            "type": "string",
+            "description": "Optional short-lived credit confirmation token issued by the canvas CLI."
+          },
+          "submitId": {
+            "type": "string",
+            "description": "Operation reference returned by a canvas generation run."
+          },
+          "resourceId": {
+            "type": "string",
+            "description": "Canvas resource UUID to download."
+          },
+          "outputPath": {
+            "type": "string",
+            "description": "Absolute local path for a downloaded resource."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "character",
+              "prop",
+              "scene",
+              "audio"
+            ],
+            "description": "DirectCut Studio asset kind used when importing a downloaded result."
           },
           "providerId": {
             "type": "string",
@@ -9005,10 +9705,6 @@
           "chars": {
             "type": "integer",
             "description": "Character count for TTS estimate_cost."
-          },
-          "count": {
-            "type": "integer",
-            "description": "Item count for estimate_cost."
           }
         },
         "required": [
@@ -9041,6 +9737,8 @@
               "delete",
               "promote_from_project",
               "mount_to_project",
+              "upsert_turnaround",
+              "compile_consistency_lock",
               "check_sync",
               "export_bundle",
               "import_bundle"
@@ -9073,6 +9771,14 @@
             "items": {
               "type": "object"
             }
+          },
+          "characterId": {
+            "type": "string",
+            "description": "Character identifier for Turnaround update or consistency lock compilation."
+          },
+          "character": {
+            "type": "object",
+            "description": "Full character card with appearanceInvariants, turnaround and consistencyLock for upsert_turnaround."
           },
           "scenes": {
             "type": "array",
@@ -9658,10 +10364,10 @@
     {
       "index": 142,
       "name": "manage_music_studio",
-      "title": "Manage YuE2 Music Studio (compose, ABC, stems, karaoke, restore)",
+      "title": "Manage Music Studio",
       "category": "audio",
       "group": "studio",
-      "description": "Zero-bundle local YuE2 Studio bridge for 6-part style compilation, ABC score inspection/comparison/compile/instrumentalize, AI song & score creation, BS-RoFormer/HT-Demucs 6-stem separation, per-shot vocal slicing, CJK-safe karaoke caption alignment, audio restoration, VRAM pause/resume, and raw MCP passthrough.",
+      "description": "Local music studio for composition, ABC scores, stems, karaoke, restoration, and regional PCM.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9694,6 +10400,7 @@
               "list_library",
               "save_library_item",
               "delete_library_item",
+              "render_regional_score",
               "raw_mcp"
             ],
             "description": "Music studio action to execute."
@@ -10029,6 +10736,30 @@
           "delete_file": {
             "type": "boolean",
             "description": "Whether delete_library_item also removes the backing audio file (default false)."
+          },
+          "culture": {
+            "type": "string",
+            "enum": [
+              "jawa",
+              "sunda",
+              "minang"
+            ],
+            "description": "Regional style."
+          },
+          "scenes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Schedule (defaults to history)."
+          },
+          "target_duration_sec": {
+            "type": "number",
+            "description": "Seconds (defaults to history schedule)."
+          },
+          "output_path": {
+            "type": "string",
+            "description": "Optional local WAV output path; defaults to the DirectCut user music directory."
           }
         },
         "required": [
@@ -10809,7 +11540,8 @@
               "blind_review",
               "generate_vertical_plaque",
               "export_dual_versions",
-              "generate_covers"
+              "generate_covers",
+              "export_localized_versions"
             ],
             "description": "Delivery pack operation to run."
           },
@@ -10872,6 +11604,21 @@
           "output_dir": {
             "type": "string",
             "description": "Destination directory for export_dual_versions and generate_covers."
+          },
+          "outputDir": {
+            "type": "string",
+            "description": "Destination directory for export_localized_versions."
+          },
+          "locales": {
+            "type": "array",
+            "description": "Locales to export as independent MP4 and UTF-8 SRT versions.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Preview localized deliverables and manifest without rendering (default false)."
           },
           "place_on_track": {
             "type": "string",
@@ -10947,6 +11694,290 @@
         "destructiveHint": false,
         "openWorldHint": false
       }
+    },
+    {
+      "name": "manage_consistency_lock",
+      "title": "Manage canvas consistency lock",
+      "category": "studio",
+      "group": "studio",
+      "description": "Reads, updates, clears, previews or lists presets for canvas consistencyLock. Applies style/palette prompts, per-shot characterBindings with wardrobe/referenceSetRevision, ordered turnaround references and Character/RefMod --refmod to downstream image/video renders. Preview returns resolvedBindings, referenceBudget (4-image limit) and legacyFallback; per-speaker locked voice IDs remain supported.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "set",
+              "clear",
+              "presets",
+              "preview"
+            ],
+            "description": "Consistency lock action."
+          },
+          "locked": {
+            "type": "boolean",
+            "description": "Enable or disable global consistency injection."
+          },
+          "characterIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Locked character/reference Studio asset IDs."
+          },
+          "stylePreset": {
+            "type": "string",
+            "description": "Style preset id from action=presets (e.g. cinematic_realism, guofeng_cyber_comic)."
+          },
+          "palettePreset": {
+            "type": "string",
+            "description": "Palette preset id from action=presets (e.g. teal_orange, ink_crimson_gold)."
+          },
+          "stylePrompt": {
+            "type": "string",
+            "description": "Additional custom style prompt text appended to downstream prompts."
+          },
+          "voiceBindings": {
+            "type": "object",
+            "description": "Map of speaker/character name to fixed voiceId."
+          },
+          "characterPrompts": {
+            "type": "object",
+            "description": "Optional map of assetId to explicit character appearance prompt override."
+          },
+          "shotId": {
+            "type": "string",
+            "description": "Optional shotId to use as base in preview."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Optional prompt override in preview."
+          },
+          "mode": {
+            "type": "string",
+            "description": "Optional shot mode (t2va/i2va/fl2va/ref2va) in preview when shotId omitted."
+          },
+          "speaker": {
+            "type": "string",
+            "description": "Optional speaker name in preview to test voiceBindings."
+          },
+          "imageModel": {
+            "type": "string",
+            "description": "Optional image model in preview for image ref injection test."
+          },
+          "task": {
+            "type": "string",
+            "description": "Optional image task (t2i/edit/inpaint) in preview."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "index": 149
+    },
+    {
+      "name": "manage_canvas_documents",
+      "title": "Manage multi-canvas documents",
+      "category": "studio",
+      "group": "studio",
+      "description": "Manages independent multi-canvas documents stored per project. The active document always lives in project.canvas (nodes, edges, revision); switching persists the current document and swaps in the target document with its own consistencyLock. New documents default to manual mode so autoSync does not overwrite them.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "create",
+              "switch",
+              "rename",
+              "delete",
+              "duplicate"
+            ],
+            "description": "Canvas document action."
+          },
+          "docId": {
+            "type": "string",
+            "description": "Target canvas document ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Canvas document name (create/rename/duplicate)."
+          },
+          "cloneCurrent": {
+            "type": "boolean",
+            "description": "create: clone current canvas nodes/edges/lock instead of starting blank (default false)."
+          },
+          "switchTo": {
+            "type": "boolean",
+            "description": "create/duplicate: switch to new document immediately (default true)."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "index": 150
+    },
+    {
+      "name": "stitch_rough_cut",
+      "title": "Stitch quick rough-cut sample",
+      "category": "studio",
+      "group": "studio",
+      "description": "Deterministic local FFmpeg rough-cut stitch of shots with takes (no timeline round-trip needed): normalizes resolution/fps, concatenates clips with audio, loops and ducks optional BGM (default volume 0.25), generates SRT from shot dialogues and muxes mov_text subtitles plus sidecar .srt. Result mp4 is also registered into project assets for Media page visibility.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "shotIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional explicit ordered shot IDs; defaults to all video shots with takes."
+          },
+          "order": {
+            "type": "string",
+            "enum": [
+              "storyboard",
+              "canvas"
+            ],
+            "description": "Default ordering when shotIds omitted: storyboard or canvas (sorted by node y then x)."
+          },
+          "locale": {
+            "type": "string",
+            "description": "Optional localization locale; uses translated dialogue and localized voiceover audio without mutating the source project."
+          },
+          "includeAudio": {
+            "type": "boolean",
+            "description": "Keep source clip audio (default true; silent tracks synthesized when clip has none)."
+          },
+          "bgmPath": {
+            "type": "string",
+            "description": "Optional local BGM audio file path (looped and trimmed to video duration)."
+          },
+          "bgmAssetId": {
+            "type": "string",
+            "description": "Optional BGM asset ID from project assets (used when bgmPath omitted)."
+          },
+          "bgmVolume": {
+            "type": "number",
+            "description": "BGM duck volume 0..1 (default 0.25)."
+          },
+          "subtitles": {
+            "type": "boolean",
+            "description": "Generate sidecar .srt and mux mov_text subtitle track (default true)."
+          },
+          "width": {
+            "type": "integer",
+            "description": "Target width (default 1280, or 720 for portrait projects)."
+          },
+          "height": {
+            "type": "integer",
+            "description": "Target height (default 720, or 1280 for portrait projects)."
+          },
+          "fps": {
+            "type": "number",
+            "description": "Target fps (default 24, range 12..60)."
+          },
+          "outPath": {
+            "type": "string",
+            "description": "Optional output mp4 path (workspace relative or absolute)."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "index": 151
+    },
+    {
+      "name": "manage_history_film",
+      "title": "Manage historical film sources, schedule and pilot approval",
+      "category": "studio",
+      "group": "studio",
+      "description": "Builds historical, legend and culture films with fact-source ledgers, AI/fictional disclosure, character introductions, narration/dialogue/silence schedules, real pilot take and transcript approval, plus regional score planning. Pilot approval is required before batch rendering when enabled.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "upsert_bible",
+              "audit",
+              "build",
+              "approve_pilot",
+              "plan",
+              "music"
+            ],
+            "description": "History workflow action (default status)."
+          },
+          "bible": {
+            "type": "object",
+            "description": "History Bible with kind, sources, claims, scenes, targetDurationSec, musicCulture, aspectRatio and aiDisclosure."
+          },
+          "record": {
+            "type": "object",
+            "description": "Verified regional WAV metadata persisted by action=music with confirmApply=true."
+          },
+          "confirmApply": {
+            "type": "boolean",
+            "description": "Required true for upsert_bible, build, and music record mutations."
+          },
+          "resetProject": {
+            "type": "boolean",
+            "description": "Replace current shots when building (default false, preserves existing work)."
+          },
+          "shotId": {
+            "type": "string",
+            "description": "Pilot shot ID."
+          },
+          "takeId": {
+            "type": "string",
+            "description": "Real pilot take ID."
+          },
+          "transcript": {
+            "type": "string",
+            "description": "Actual spoken pilot transcript used for dialogue matching."
+          },
+          "approved": {
+            "type": "boolean",
+            "description": "Explicit user approval of the real pilot take and transcript."
+          },
+          "actualCostUsd": {
+            "type": "number",
+            "description": "Measured pilot cost in USD, not an estimate."
+          },
+          "requirePilot": {
+            "type": "boolean",
+            "description": "Require pilot approval during audit (default false)."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "index": 152
     }
   ]
 }

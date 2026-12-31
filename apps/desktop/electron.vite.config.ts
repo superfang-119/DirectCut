@@ -37,6 +37,8 @@ export default defineConfig({
             ) {
               return 'vendor-react'
             }
+            if (norm.includes('node_modules/@xyflow/')) return 'vendor-xyflow'
+            if (norm.includes('node_modules/lexical/') || norm.includes('node_modules/@lexical/')) return 'vendor-lexical'
             if (norm.endsWith('/i18nExtra.ts')) {
               return 'i18n-extra'
             }
@@ -50,29 +52,22 @@ export default defineConfig({
             ) {
               return 'i18n-core'
             }
-            // Shared app-core utilities used by App.tsx & multiple stages — isolate from lazy stage chunks so Rollup never hoists them into stage-start/stage-deliver/stage-edit
+            if (norm.endsWith('/src/shared/mcpGeneratedCatalog.ts')) return 'mcp-catalog'
+            if (norm.endsWith('/renderer/src/types/project.ts')) return 'project-model'
             if (
-              norm.includes('/src/shared/') ||
               norm.includes('/src/renderer/src/types/') ||
               norm.includes('/src/renderer/src/utils/') ||
               norm.endsWith('/components/Icons.tsx') ||
               norm.endsWith('/components/TopTitleBar.tsx') ||
-              norm.endsWith('/stages/useStudioWorkspace.ts') ||
               norm.endsWith('/shell/stages.ts') ||
               norm.includes('vite/preload-helper')
             ) {
               return 'core-runtime'
             }
-            // Shared AI Studio runtime helpers used across AI stages (never statically imported by index or EditStage)
             if (
               norm.endsWith('/studio/studioTypes.ts') ||
               norm.endsWith('/studio/directorPresets.ts') ||
-              norm.endsWith('/studio/dragConstants.ts') ||
-              norm.endsWith('/studio/components/AssetBrowser.tsx') ||
-              norm.endsWith('/studio/components/DirectorPresetDrawer.tsx') ||
-              norm.endsWith('/studio/components/TemplateDetailModal.tsx') ||
-              norm.endsWith('/studio/components/inspector/ShotInspectorHeader.tsx') ||
-              norm.endsWith('/studio/components/inspector/ShotRenderFooter.tsx')
+              norm.endsWith('/studio/dragConstants.ts')
             ) {
               return 'studio-shared'
             }

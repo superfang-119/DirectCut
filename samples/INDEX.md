@@ -1,11 +1,12 @@
 > **语言 / Languages**: [English](../docs/i18n/en/samples/INDEX.md) · **简体中文** · [日本語](../docs/i18n/ja/samples/INDEX.md) · [한국어](../docs/i18n/ko/samples/INDEX.md)
 
-# DirectCut 内置默认测试素材与 9 大社区案例库 / 群演示范母表索引（`samples/`）
+# DirectCut 内置默认测试素材、9 大社区案例库、Tela Showcase 与群演示范母表索引（`samples/`）
 
-本目录提供三套开箱即用的开源内置资产（总计 `samples/cases/` **61 文件 / `25,817,367 B` / `24.62 MB`**）：
+本目录提供四套开箱即用的开源内置资产（本地 `samples/cases/` 共 **80 文件 / `26,232,239 B` / `25.01 MB`**）：
 1. **`samples/media/`（基础 Demo 素材包，7 项）**：由本机 **MiniMax H3-Image** 与 **MiniMax H3** 原生生成，用于首次启动快速体验与基础功能回归（MEDIA 面板点击 **`Demo`** 或 **`+ Load Demo Media`** 一键导入）。
 2. **`samples/cases/`（内置 9 大社区案例库）**：包含历史 5 大 Editroom 案例、2 套活人感展示案例（`case6`、`case7`）以及新增 **2 套群演实拍案例（`case8`、`case9`）**，支持在软件 **Cases / 案例库** 弹窗中一键 **「打开工程」** 或 **「✨ AI 演出复现」**，亦可通过 MCP `#65 case_library` 全程自动化调用（随 `apps/desktop/electron-builder.yml` `extraResources` 自动打包分发）。
 3. **`samples/cases/extras/`（群演工坊开箱即用示范母表库，7 文件）**：内置 5 套 `2688×1536`（4MP）JPEG 实拍群演母表与 1 张配套换人样卡（`608×1024`）及 `catalog.json`，可在「资产 → 群演工坊」下拉栏、空蓝图底部快捷胶囊及「单格回贴」Tab 中零配置一键体验。
+4. **Tela Showcase（31 组、194 个输出变体）**：覆盖 Tela README 的 12 组 Visual Showcase、Ideogram、超分、Plato、ControlNet 等案例；`apps/desktop/src/shared/telaShowcaseCatalog.ts` 为唯一目录。案例库共 40 组（原 9 个工程案例＋31 个 Tela 案例组），卡片可选择输出变体并进入对应工作台。原始成品按需下载到本机 `TelaShowcaseCache`，不向安装包写入大体积视频、16MP 图片或模型权重。
 
 ---
 
@@ -55,7 +56,7 @@
 | **Case 4** | `case4_podcast_studio_bg_16x9.jpg` | `1920×1080` 阳光橡木播客演播室背景（JPEG Q86） | `245,860 B` |
 | **Case 5** | `case5_hdr_alpine_sunset_16x9.mp4` | `1280×720` 阿尔卑斯金红日落高动态范围航拍（CRF 22） | `1,448,290 B` |
 
-> 通用 124 BPM 音乐轨道统一复用 `samples/media/07_upbeat_124bpm_demo.m4a`（零冗余）。含后续新增 `case6`–`case9` 与 `extras/` 后，全 `samples/cases/` 共 **61 文件、`25,817,367 B`（`24.62 MB`）**。
+> 通用 124 BPM 音乐轨道统一复用 `samples/media/07_upbeat_124bpm_demo.m4a`（零冗余）。含后续新增 `case6`–`case9`、`extras/` 与 `capcut/` 后，全 `samples/cases/` 共 **80 文件、`26,232,239 B`（`25.01 MB`）**。
 
 ### 2.3 新增轨道 1：群演实拍社区案例（`case8` & `case9` · 15 文件）
 
@@ -91,6 +92,21 @@
 | `extras_04_silver_seniors_2x6.jpg` | `2688×1536` (`2×6`) | 65–85 岁银发群像示范母表 | `781,631 B` |
 | `extras_05_sitcom_acting_1x6x2.jpg` | `2688×1536` (`1×6+1×6`) | 情景喜剧带戏示范母表（载入自动开启 `M4` 护盾） | `751,931 B` |
 | `extras_patch_candidate_senior.jpg` | `608×1024` 单卡 | 配套银发奶奶示例换人候选卡（供「单格回贴」一键预填） | `132,945 B` |
+
+### 2.5 Tela Showcase 全量演示案例（31 组、194 个变体）
+
+- **目录 SSOT**：`apps/desktop/src/shared/telaShowcaseCatalog.ts`，包含案例标题、摘要、源 URL、目标工作台与全部输出变体；原 9 个工程案例继续由 `samples/cases/catalog.json` 提供。
+- **覆盖范围**：Ideogram 人物编辑与三视图换装、4 组超分对比、Qwen 编码器、4 组 Plato Keys、ControlNet、7 档显存、12 组 Visual Showcase、多人音轨、源人物卡与关键帧。
+- **使用方式**：在首页或案例库选择变体后，原始 MP4／PNG 成品按需下载到本机 `TelaShowcaseCache/<caseId>/`，只导入 Studio 素材库并在图片、视频或超分工作台显示／播放，不修改当前剪辑工程或时间线；MCP 使用 `case_library(action='list', source='tela')` 与 `case_library(action='load', case_id, variant_id)`。
+- **体积与安全**：目录与轻量预览内置，原成品不随安装包分发。仅允许指定 Tela Showcase 数据集和 Hugging Face 下载域，最多 5 次重定向、512 MB 单文件上限；缓存可复用，不下载模型权重或 Tela 二进制。
+- **验证**：全部 194 个源 URL 可访问，HTTP MCP `TELA_SHOWCASE.http_catalog_variant_download_and_open` 与 UI `M44_tela_showcase_variants_download_and_open` 均通过。
+
+### 2.6 剪映／CapCut 工程兼容样本（`samples/cases/capcut/` · 19 文件 · 414,872 B）
+
+- **真实公开草稿**：CapCut 8.2–8.7 与剪映 5.5／9.0 的 10 组最小化脱敏样本，覆盖关键帧、转场、蒙版、音频、文本 range、特效／滤镜／动画、嵌套主时间线和素材注册。
+- **加密证据**：公开剪映 9.0 加密主文档与加密 `draft_meta_info.json` 以 `.txt` 保存，供 `open_project(encryptedDraft=...)` 的双引擎解密回归。
+- **唯一清单**：`manifest.json` 记录固定 commit、MIT 许可、App／草稿版本、依赖、原文件与脱敏后 SHA-256 和字节数；`CAPABILITY_MATRIX.md` 区分 native、approximate、preserved、unsupported 与 unverified。
+- **使用边界**：样本不包含媒体、模型或专有资源包，不执行第三方项目代码；合成数据只用于 DirectCut 逻辑边界，不冒充 App 落盘证据。
 
 ---
 

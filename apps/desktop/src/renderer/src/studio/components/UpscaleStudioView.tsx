@@ -519,7 +519,7 @@ export const UpscaleStudioView: React.FC<UpscaleStudioViewProps> = ({
                     {h.isVideo ? (
                       <video src={buildMediaUrl(h.outputPath)} muted />
                     ) : (
-                      <img src={buildMediaUrl(h.outputPath)} alt={h.title} />
+                      <img src={buildMediaUrl(h.outputPath)} alt={h.title} loading="lazy" decoding="async" />
                     )}
                     <span className="asset-badge">{h.width}×{h.height}</span>
                   </div>
@@ -548,7 +548,7 @@ export const UpscaleStudioView: React.FC<UpscaleStudioViewProps> = ({
                       {isVideoPath(a.filePath) ? (
                         <video src={buildMediaUrl(a.filePath)} muted />
                       ) : (
-                        <img src={buildMediaUrl(a.filePath)} alt={a.name} loading="lazy" />
+                        <img src={buildMediaUrl(a.filePath)} alt={a.name} loading="lazy" decoding="async" />
                       )}
                       <span className="asset-badge">{a.width}×{a.height}</span>
                     </div>

@@ -1,0 +1,958 @@
+{
+  "schema_version": "dc-f32.capcut-samples/1",
+  "generated_date": "2026-12-30",
+  "scope_note": "DC-F32 Task 1 真实公开剪映/CapCut 草稿最小化脱敏样本清单。全部样本来自许可公开（MIT）的 GitHub 仓库并固定到不可变 commit SHA；未包含合成数据冒充真实样本的条目。",
+  "status_vocabulary": {
+    "directcut_matrix_status": [
+      "native",
+      "approximate",
+      "preserved",
+      "unsupported",
+      "unverified"
+    ],
+    "fixture_verification_status": "verified 表示 fixture 确为所引公开源文件的保真最小化子集（仅做声明的裁剪与脱敏）且通过 JSON 解析、SHA-256 与内部引用解析检查；不代表该 fixture 中每个高级字段都有非默认值证据（各字段覆盖与 unverified 项见 CAPABILITY_MATRIX.md）。"
+  },
+  "path_redaction_convention": {
+    "rule": "所有盘符绝对路径（如 C:/Users/<用户>/... 或 Z:/...）统一重写为 /fixtures/local/...（其中 Users/<真实用户名> 段替换为 Users/redacted），draft_content 与 draft_meta_info 成对同步替换以保留 path==file_Path 对应关系；macOS /Users/<用户>/... 重写为 /fixtures/local/...；/fixtures/cache/... 与 /fixtures/assets/... 为上游已脱敏路径原样保留；##_draftpath_placeholder_<UUID>_## 为剪映草稿内相对占位符原样保留。",
+    "identifiers_cleared": [
+      "device_id",
+      "hard_disk_id",
+      "idfa",
+      "imei",
+      "mac_address",
+      "recognize_task_id",
+      "request_id",
+      "team_id"
+    ],
+    "external_urls": "*_url / url 字段清空为 ''，不下载任何媒体、模型或专有特效资源。"
+  },
+  "fixtures": [
+    {
+      "id": "kf_ken_burns_scale_volume",
+      "title": "Ken Burns 缩放公共关键帧与常数音量（真实草稿：platform mac 8.2.0，last_modified_platform Windows 8.5.0）",
+      "description": "保留 2 个带 common_keyframes 的视频片段（seg1 的 target_timerange.start=766666 而 time_offset 从 0 开始）及 1 个 volume=0.5 的音频片段。",
+      "directory": "fixtures/kf_ken_burns_scale_volume",
+      "path": "fixtures/kf_ken_burns_scale_volume/draft_content.json",
+      "sha256": "a3d0e744fb942e2348a0443a2184f533bf808b667543ba840586a33e7b981e80",
+      "files": [
+        {
+          "path": "fixtures/kf_ken_burns_scale_volume/draft_content.json",
+          "sha256": "a3d0e744fb942e2348a0443a2184f533bf808b667543ba840586a33e7b981e80",
+          "bytes": 36789
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/LICENSE",
+      "source": {
+        "repo": "https://github.com/Davidb-2107/capcut-cli-david",
+        "commit": "f042ded15e66290539b9c76b5d5873140f707c27",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/ken-burns-draft.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/ken-burns-draft.json",
+        "files": [
+          {
+            "local_path": "fixtures/kf_ken_burns_scale_volume/draft_content.json",
+            "upstream_path": "test-fixtures/fixtures/ken-burns-draft.json",
+            "raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/ken-burns-draft.json",
+            "blob_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/ken-burns-draft.json",
+            "upstream_sha256": "faac2569f932435ed87ddd72356dcf8e611c3f7a7fed1dbb09cb65da74be63a5"
+          }
+        ]
+      },
+      "variant": "capcut-international-macos-plaintext",
+      "app_source": "cc",
+      "app_version": "8.2.0",
+      "draft_version": 360000,
+      "draft_new_version": "167.0.0",
+      "provenance_class": "app_authored_real_draft_anonymized",
+      "features": [
+        "common_keyframes",
+        "kf_scale_x_y",
+        "keyframe_graph_list",
+        "curveType_FreeCurveInOut",
+        "graphID",
+        "static_transform",
+        "clip_alpha_field_present_1_0",
+        "constant_volume",
+        "extra_material_refs"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "仅 JSON 结构样本；片段引用的本地媒体与效果缓存目录未随附，解析器不得尝试下载这些资源。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "kept segments material_id / extra_material_refs all resolve to kept materials (verified by build assert and Node post-check)",
+        "notes": [
+          "上游 README 明确为真实 CapCut 草稿经 anonymize.py 脱敏，曲线来自 CapCut UI 落盘编码。",
+          "time_offset 为微秒且非全片绝对时间（seg1 time_offset=[0,720000] 对应 target.start=766666）；单位与源时间/片段起点口径结合源码补充。",
+          "keyframe_list 的 graphID 指向顶层 keyframe_graph_list[].id（resource_name='Cubic Out'），而 curveType 字符串为 'FreeCurveInOut'。",
+          "真实片段中 clip.alpha 字段存在但值为 1.0，segment.keyframe_refs 字段为 [] 而 common_keyframes 非空。",
+          "segment.volume=0.5（音频段），last_nonzero_volume=1.0。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "mac",
+        "os_version": "15.7.3",
+        "app_id": 359289,
+        "app_version": "8.2.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.5.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "video_effect_vhs_and_bgm_volume",
+      "title": "视频特效 video_effects 挂 effect 轨 + BGM 压低音音量 0.15（platform mac 8.2.0，last_modified_platform Windows 8.6.0）",
+      "description": "保留 VHS Horror 全局特效（apply_target_type=2，effect 轨通过 segment.material_id 引用）及音量 0.15 的音乐片段。",
+      "directory": "fixtures/video_effect_vhs_and_bgm_volume",
+      "path": "fixtures/video_effect_vhs_and_bgm_volume/draft_content.json",
+      "sha256": "684bfe6c81fceba1e0922fb8dd83c7b98c1d91fae13c8f6faba21cd5b87a4ec2",
+      "files": [
+        {
+          "path": "fixtures/video_effect_vhs_and_bgm_volume/draft_content.json",
+          "sha256": "684bfe6c81fceba1e0922fb8dd83c7b98c1d91fae13c8f6faba21cd5b87a4ec2",
+          "bytes": 37596
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/LICENSE",
+      "source": {
+        "repo": "https://github.com/Davidb-2107/capcut-cli-david",
+        "commit": "f042ded15e66290539b9c76b5d5873140f707c27",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/effects-draft.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/effects-draft.json",
+        "files": [
+          {
+            "local_path": "fixtures/video_effect_vhs_and_bgm_volume/draft_content.json",
+            "upstream_path": "test-fixtures/fixtures/effects-draft.json",
+            "raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/effects-draft.json",
+            "blob_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/effects-draft.json",
+            "upstream_sha256": "3e804e443a535f94e349bbd570a213efebbe718e9172a613ea90548d85016055"
+          }
+        ]
+      },
+      "variant": "capcut-international-macos-plaintext",
+      "app_source": "cc",
+      "app_version": "8.2.0",
+      "draft_version": 360000,
+      "draft_new_version": "169.0.0",
+      "provenance_class": "app_authored_real_draft_anonymized",
+      "features": [
+        "video_effects",
+        "effect_track",
+        "apply_target_type_2",
+        "adjust_params",
+        "effect_id_resource_id_equal",
+        "constant_volume_duck_0_15"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "仅 JSON 结构样本；片段引用的本地媒体与效果缓存目录未随附，解析器不得尝试下载这些资源。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "kept segments material_id / extra_material_refs all resolve to kept materials (verified by build assert and Node post-check)",
+        "notes": [
+          "真实 UI 草稿中 video_effects 条目由 effect 轨的 segment.material_id 指向，segment.extra_material_refs 为空 []，并非仅靠 extra_material_refs 绑定。",
+          "apply_target_type=2 表示全局/轨道级；adjust_params 项含 name/value/default_value（无 min_value/max_value/parameterIndex，区别于 pyJianYingDraft 生成物）。",
+          "音乐片段 volume=0.15（约 -16.48 dB 压低音），video_effects path 为脱敏后 /fixtures/cache/effect/<effect_id>/<md5>。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "mac",
+        "os_version": "15.7.3",
+        "app_id": 359289,
+        "app_version": "8.2.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "transition_dissolve_outgoing",
+      "title": "转场 Dissolve 挂在接缝前段（前一段 outgoing）的 extra_material_refs",
+      "description": "两段首尾相接图片片段（[0,5s) 与 [5s,10s)），Dissolve 时长 466666µs，仅出现在前段 extra_material_refs[2]。",
+      "directory": "fixtures/transition_dissolve_outgoing",
+      "path": "fixtures/transition_dissolve_outgoing/draft_content.json",
+      "sha256": "2778137f04ef4eb12404ab3b36bd1f2398cbd519320a960762e583c8617be47e",
+      "files": [
+        {
+          "path": "fixtures/transition_dissolve_outgoing/draft_content.json",
+          "sha256": "2778137f04ef4eb12404ab3b36bd1f2398cbd519320a960762e583c8617be47e",
+          "bytes": 23697
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/LICENSE",
+      "source": {
+        "repo": "https://github.com/Davidb-2107/capcut-cli-david",
+        "commit": "f042ded15e66290539b9c76b5d5873140f707c27",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/transitions-draft.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/transitions-draft.json",
+        "files": [
+          {
+            "local_path": "fixtures/transition_dissolve_outgoing/draft_content.json",
+            "upstream_path": "test-fixtures/fixtures/transitions-draft.json",
+            "raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/transitions-draft.json",
+            "blob_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/transitions-draft.json",
+            "upstream_sha256": "07387e6fffeab6dc2f7e238a3b693f38531e1776402d13f99c014f5650ed635f"
+          }
+        ]
+      },
+      "variant": "capcut-international-windows-plaintext",
+      "app_source": "cc",
+      "app_version": "8.6.0",
+      "draft_version": 360000,
+      "draft_new_version": "169.0.0",
+      "provenance_class": "app_authored_real_draft_anonymized",
+      "features": [
+        "transitions",
+        "transition_on_outgoing_segment",
+        "extra_material_refs_slot2",
+        "is_overlap_false",
+        "transition_duration_us"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "仅 JSON 结构样本；片段引用的本地媒体与效果缓存目录未随附，解析器不得尝试下载这些资源。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "kept segments material_id / extra_material_refs all resolve to kept materials (verified by build assert and Node post-check)",
+        "notes": [
+          "转场材料 id 出现在前段（target.start=0）extra_material_refs 索引 2；后段（target.start=5000000）refs 长度 6，不含转场 id。",
+          "转场 duration=466666µs（约0.4667s），两段 target_timerange 首尾相接无重叠；is_overlap=false 为材料固有属性，不应直接等同于时间轴重叠量。",
+          "cc 变体中该转场 effect_id == resource_id == third_resource_id == '6724846004274729480'（长雪花数字串）。",
+          "上游 README 强调应按 extra_material_refs 中的 id 去 materials.transitions 解析归属，而非只信槽位下标（索引 2 为多态槽位，本样本后段索引 2 是 canvases）。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "windows",
+        "os_version": "10.0.26200",
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "mask_circle_common_mask_and_vintage_filter",
+      "title": "圆形蒙版 common_mask 绑定与 Vintage 滤镜 filter 轨",
+      "description": "common_mask 在 materials.common_mask（单数）中，id 位于视频段 extra_material_refs[2] 且 enable_video_mask=true；滤镜 Vintage value=0.5 位于 filter 轨且 segment.material_id 指向 materials.effects。",
+      "directory": "fixtures/mask_circle_common_mask_and_vintage_filter",
+      "path": "fixtures/mask_circle_common_mask_and_vintage_filter/draft_content.json",
+      "sha256": "7a7564a124a982a16e09934d6742c46769ee5696b7a2be36fd6033a0d144f942",
+      "files": [
+        {
+          "path": "fixtures/mask_circle_common_mask_and_vintage_filter/draft_content.json",
+          "sha256": "7a7564a124a982a16e09934d6742c46769ee5696b7a2be36fd6033a0d144f942",
+          "bytes": 19460
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/LICENSE",
+      "source": {
+        "repo": "https://github.com/Davidb-2107/capcut-cli-david",
+        "commit": "f042ded15e66290539b9c76b5d5873140f707c27",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/masks-filters-draft.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/masks-filters-draft.json",
+        "files": [
+          {
+            "local_path": "fixtures/mask_circle_common_mask_and_vintage_filter/draft_content.json",
+            "upstream_path": "test-fixtures/fixtures/masks-filters-draft.json",
+            "raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/masks-filters-draft.json",
+            "blob_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/masks-filters-draft.json",
+            "upstream_sha256": "5d4b9812a9c6c1d7cfcc7a1d507f02e744aaea1bc1b92859b179e27a8f1d44b9"
+          }
+        ]
+      },
+      "variant": "capcut-international-windows-plaintext",
+      "app_source": "cc",
+      "app_version": "8.6.0",
+      "draft_version": 360000,
+      "draft_new_version": "169.0.0",
+      "provenance_class": "app_authored_real_draft_anonymized",
+      "features": [
+        "common_mask",
+        "common_mask_config",
+        "enable_video_mask_true",
+        "mask_extra_material_ref",
+        "effects_filter",
+        "filter_track",
+        "filter_value_0_5"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "仅 JSON 结构样本；片段引用的本地媒体与效果缓存目录未随附，解析器不得尝试下载这些资源。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "kept segments material_id / extra_material_refs all resolve to kept materials (verified by build assert and Node post-check)",
+        "notes": [
+          "CapCut 8.6/169 的 UI 蒙版写入 materials.common_mask（单数），而非旧版 materials.masks；DirectCut 当前只扫 materials.masks 因而漏检。",
+          "蒙版 config 使用归一化/半画布尺度（width=0.5, height=0.28, centerX=0, centerY=0, aspectRatio=1.0, feather/expansion/roundCorner=0, invert=false, rotation=0）。",
+          "滤镜放独立 type='filter' 轨，segment.material_id 指向 materials.effects 的 filter 条目（value=0.5 对应 UI 50%）；滤镜不在视频段 refs 中。",
+          "蒙版几何关键帧在公开真实样本中无证据，标 unverified。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "windows",
+        "os_version": "10.0.26200",
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "text_range_keyword_and_animations",
+      "title": "文本双重 JSON content 三段关键词高亮 range + 文本出入场动画",
+      "description": "真实 UI 捕获文本 'THE EYES ARE WATCHING ME.'（25 个 UTF-16 代码单元），styles 三段连续不重叠 [0,13)/[13,21)/[21,25)；material_animations 容器含 Fade In / Fade Out。",
+      "directory": "fixtures/text_range_keyword_and_animations",
+      "path": "fixtures/text_range_keyword_and_animations/draft_content.json",
+      "sha256": "209a68b28912836e64597244bfe79e26825a0411f625a64644c23fd93bcaa38b",
+      "files": [
+        {
+          "path": "fixtures/text_range_keyword_and_animations/draft_content.json",
+          "sha256": "209a68b28912836e64597244bfe79e26825a0411f625a64644c23fd93bcaa38b",
+          "bytes": 24026
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/LICENSE",
+      "source": {
+        "repo": "https://github.com/Davidb-2107/capcut-cli-david",
+        "commit": "f042ded15e66290539b9c76b5d5873140f707c27",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/animations-draft.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/animations-draft.json",
+        "files": [
+          {
+            "local_path": "fixtures/text_range_keyword_and_animations/draft_content.json",
+            "upstream_path": "test-fixtures/fixtures/animations-draft.json",
+            "raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/animations-draft.json",
+            "blob_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/animations-draft.json",
+            "upstream_sha256": "45bf26a6d38a084e5ebffb6fd0e9d5744fa12d4efd134048ca174dcfb8f7b593"
+          }
+        ]
+      },
+      "variant": "capcut-international-windows-plaintext",
+      "app_source": "cc",
+      "app_version": "8.6.0",
+      "draft_version": 360000,
+      "draft_new_version": "169.0.0",
+      "provenance_class": "app_authored_real_draft_anonymized",
+      "features": [
+        "text_content_double_json",
+        "styles_range_contiguous_3",
+        "keyword_highlight_color",
+        "material_animations_text",
+        "anim_in_out_500ms",
+        "baseline_text_color_vs_range_fill"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "仅 JSON 结构样本；片段引用的本地媒体与效果缓存目录未随附，解析器不得尝试下载这些资源。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "kept segments material_id / extra_material_refs all resolve to kept materials (verified by build assert and Node post-check)",
+        "notes": [
+          "上游 README 明确该样本为例外保留真实字幕文本的 keyword-highlight oracle，range 与文本严格对齐（文本长 25，最大 end=25）。",
+          "range 采用 [start, end) 半开区间；ASCII 下每字符 1 代码单元。UTF-16 代码单元口径另由 capcut-cli 对 38 份 CapCut 7.9/8.9.1 真实草稿 211 个文本材料的扫描（issue #85）佐证。",
+          "中文和 emoji 的 range 真实公开样本未找到，中文+emoji range 标待本机采样（unverified）。",
+          "文本动画容器 type 为 'sticker_animation' 且内部 animations[].material_type 也是 'sticker'；Fade Out 的 start=0、duration=500000（保留原值，不套用视频出场动画 start=duration-out 公式）。",
+          "文本材料顶层 text_color='#8c6cff'（紫）不代表所有 range 颜色，三段 range 内部 fill.solid.color 才分别存白/紫/白。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "windows",
+        "os_version": "10.0.26200",
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "sticker_track_and_sticker_animations",
+      "title": "贴纸 sticker 轨、stickers 材料与贴纸动画",
+      "description": "保留 1 条 video 轨与 1 条 sticker 轨；sticker 材料含 resource_id='7237287015903972613'（区别于本地材料 id），动画引用位于片段 extra_material_refs。",
+      "directory": "fixtures/sticker_track_and_sticker_animations",
+      "path": "fixtures/sticker_track_and_sticker_animations/draft_content.json",
+      "sha256": "71642aaec69bcc783613a92eb26769833528e1af71080ff5383e9d65e84f417a",
+      "files": [
+        {
+          "path": "fixtures/sticker_track_and_sticker_animations/draft_content.json",
+          "sha256": "71642aaec69bcc783613a92eb26769833528e1af71080ff5383e9d65e84f417a",
+          "bytes": 21126
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/LICENSE",
+      "source": {
+        "repo": "https://github.com/Davidb-2107/capcut-cli-david",
+        "commit": "f042ded15e66290539b9c76b5d5873140f707c27",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/stickers-draft.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/stickers-draft.json",
+        "files": [
+          {
+            "local_path": "fixtures/sticker_track_and_sticker_animations/draft_content.json",
+            "upstream_path": "test-fixtures/fixtures/stickers-draft.json",
+            "raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/stickers-draft.json",
+            "blob_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/stickers-draft.json",
+            "upstream_sha256": "ba6fbdf5b7862ea9c5dd6e7fd95cf2a7c60bae764e648abfd13bc6daf6aaca3d"
+          }
+        ]
+      },
+      "variant": "capcut-international-windows-plaintext",
+      "app_source": "cc",
+      "app_version": "8.6.0",
+      "draft_version": 360000,
+      "draft_new_version": "169.0.0",
+      "provenance_class": "app_authored_real_draft_anonymized",
+      "features": [
+        "sticker_track",
+        "materials_stickers",
+        "sticker_resource_id",
+        "sticker_material_animations",
+        "animation_id_can_be_empty"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "仅 JSON 结构样本；片段引用的本地媒体与效果缓存目录未随附，解析器不得尝试下载这些资源。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "kept segments material_id / extra_material_refs all resolve to kept materials (verified by build assert and Node post-check)",
+        "notes": [
+          "贴纸通过独立 type='sticker' 轨 + segment.material_id 指向 materials.stickers 条目。",
+          "贴纸动画条目的 id 为空字符串 ''，但同一条目同时带有互不相同的真实 resource_id 与 third_resource_id：Fade In（type='in'）resource_id='7428455170477968646'、third_resource_id='6724916044072227332'；Slide Right（type='out'）resource_id='7428434762538192134'、third_resource_id='6724920744431587853'。三者严格区分：空 id != resource_id != third_resource_id；且 Fade In 的 third_resource_id（'6724916044072227332'）恰好等于 CapCut 文本 Fade In 动画的 id/resource_id，提示 third_resource_id 可能指向跨素材类型通用资源 ID，而 resource_id 指向贴纸侧资源 ID（该解释作线索，解析标识时以非空 resource_id/third_resource_id 字段读取而非依赖空 id）。",
+          "花字 text_templates/flowers 无真实非空条目证据，标 unverified。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "windows",
+        "os_version": "10.0.26200",
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.6.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "subtitle_asr_material_type_and_baseline",
+      "title": "CapCut 语音识别字幕材料 type='subtitle'（platform mac 8.2.0，last_modified_platform Windows 8.5.0）",
+      "description": "保留 2 个由 CapCut 字幕识别生成的字幕材料/片段（materials.texts 内 type='subtitle'），展示 text_color/border_width/font_size/background_* 等基线字段与 content.styles 并存结构。",
+      "directory": "fixtures/subtitle_asr_material_type_and_baseline",
+      "path": "fixtures/subtitle_asr_material_type_and_baseline/draft_content.json",
+      "sha256": "681e382c427c4aca4c266ca3b7399b2afb3ca2747e75313d954ea5635c114828",
+      "files": [
+        {
+          "path": "fixtures/subtitle_asr_material_type_and_baseline/draft_content.json",
+          "sha256": "681e382c427c4aca4c266ca3b7399b2afb3ca2747e75313d954ea5635c114828",
+          "bytes": 38152
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/LICENSE",
+      "source": {
+        "repo": "https://github.com/Davidb-2107/capcut-cli-david",
+        "commit": "f042ded15e66290539b9c76b5d5873140f707c27",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/subtitles-draft.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/subtitles-draft.json",
+        "files": [
+          {
+            "local_path": "fixtures/subtitle_asr_material_type_and_baseline/draft_content.json",
+            "upstream_path": "test-fixtures/fixtures/subtitles-draft.json",
+            "raw_url": "https://raw.githubusercontent.com/Davidb-2107/capcut-cli-david/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/subtitles-draft.json",
+            "blob_url": "https://github.com/Davidb-2107/capcut-cli-david/blob/f042ded15e66290539b9c76b5d5873140f707c27/test-fixtures/fixtures/subtitles-draft.json",
+            "upstream_sha256": "deea7f54b591da74809a449e658df915feef8a6ff91fefe746e813e8a432c4ca"
+          }
+        ]
+      },
+      "variant": "capcut-international-macos-plaintext",
+      "app_source": "cc",
+      "app_version": "8.2.0",
+      "draft_version": 360000,
+      "draft_new_version": "167.0.0",
+      "provenance_class": "app_feature_generated_real_draft_anonymized",
+      "features": [
+        "texts_type_subtitle",
+        "asr_baseline_fields",
+        "text_style_baseline_fields",
+        "styles_present_single_range",
+        "words_parallel_arrays_not_oracle"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "仅 JSON 结构样本；片段引用的本地媒体与效果缓存目录未随附，解析器不得尝试下载这些资源。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "kept segments material_id / extra_material_refs all resolve to kept materials (verified by build assert and Node post-check)",
+        "notes": [
+          "字幕由 CapCut 字幕识别功能生成，在 materials.texts[] 中但材料 type='subtitle'（非 'text'）。",
+          "来源缺陷保留说明：上游 anonymize.py 将 content.text 替换为近似长度 LOREM token 而未同步 range，故 content.text 长度与 styles[0].range[1]=25 不完全相等（本样本仅作字段结构证据，不作 range 对齐 oracle；range 对齐 oracle 用 text_range_keyword_and_animations）。",
+          "本任务清空 recognize_task_id、request_id、device_id/mac_address/hard_disk_id，并将 extra_info.subtitle_fragment_info_list 大数组置空 []；ken-burns fixture 中无关的 extra_info.subtitle_fragment_info_list（原 4 条）也已同步清空为 [] 并更新 SHA-256。",
+          "content.styles 非空在 CapCut 真实文本材料中普遍存在（即便单段样式也存在），故不能只凭 styles 非空推断存在多色局部样式。",
+          "words 同样不能作 oracle：texts[].words 是 {start_time:[], end_time:[], text:[]} 平行数组字典（非列表）。两条字幕的 words.text 分别为 7 个和 9 个全同 'LOREM' 字符串，而 content.text/base_content.text 均为 5 个空格分隔的 'LOREM'（长度 29），range end 分别为 25/27，三者互不匹配。时间数组最大 end_time 分别为 1400 和 1800，对应片段时长 1,400,000µs(1.4s) 与 1,800,000µs(1.8s)，支持时间单位为毫秒(ms)的数值推断；但相邻时间边界存在等值对（如 end_time=200 后下一项 start_time=200、亦有 start_time=200/end_time=200 的零长区间），且原文本已被替换，故 words.text、时间序列与 content/range 的对齐关系不能作逐词或 range oracle（仅作结构字段存在性证据）。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "mac",
+        "os_version": "15.7.3",
+        "app_id": 359289,
+        "app_version": "8.2.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.5.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "capcut_8_7_meta_registration_multitimeline",
+      "title": "CapCut 8.7 素材注册 local_material_id↔draft_materials 与多时间线根/子文件分歧",
+      "description": "同一草稿文件夹保留根 draft_content.json（2 文本段）、draft_meta_info.json（draft_materials）、Timelines/project.json（main_timeline_id 指针）及主时间线嵌套 draft_content.json（1 文本段）。",
+      "directory": "fixtures/capcut_8_7_meta_registration_multitimeline",
+      "path": "fixtures/capcut_8_7_meta_registration_multitimeline/draft_content.json",
+      "sha256": "8d16da343ff9e17d745b773584837417ace1af1ecc216f30586e4b9130d1479a",
+      "files": [
+        {
+          "path": "fixtures/capcut_8_7_meta_registration_multitimeline/draft_content.json",
+          "sha256": "8d16da343ff9e17d745b773584837417ace1af1ecc216f30586e4b9130d1479a",
+          "bytes": 25234
+        },
+        {
+          "path": "fixtures/capcut_8_7_meta_registration_multitimeline/draft_meta_info.json",
+          "sha256": "961dcc9e7a41d8836afb70b521d60dfb503c9c0d144a9521e649fd71518d958a",
+          "bytes": 3730
+        },
+        {
+          "path": "fixtures/capcut_8_7_meta_registration_multitimeline/Timelines/project.json",
+          "sha256": "2c55cbe48f242726ada6b443d6ac00c60152c592aa1156278ef42c73fbe970a3",
+          "bytes": 537
+        },
+        {
+          "path": "fixtures/capcut_8_7_meta_registration_multitimeline/Timelines/C1EFCDF2-B885-48ff-A2F8-C33A6C4F4A52/draft_content.json",
+          "sha256": "7d7f3d589f88ef74de1f7523dae8bec579565c89f0836c58b0511338f48ce4df",
+          "bytes": 22522
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/LICENSE",
+      "source": {
+        "repo": "https://github.com/renezander030/capcut-cli",
+        "commit": "ebc75380d193f3ba81338134c3327b2c086e3b2b",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/draft_content.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/draft_content.json",
+        "files": [
+          {
+            "local_path": "fixtures/capcut_8_7_meta_registration_multitimeline/draft_content.json",
+            "upstream_path": "test/fixtures/capcut-8.7-windows-active/draft_content.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/draft_content.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/draft_content.json",
+            "upstream_sha256": "8f19b829839e83ac2602a0adc5556947ceb085d47ded8889fa63608f0fc90455"
+          },
+          {
+            "local_path": "fixtures/capcut_8_7_meta_registration_multitimeline/draft_meta_info.json",
+            "upstream_path": "test/fixtures/capcut-8.7-windows-active/draft_meta_info.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/draft_meta_info.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/draft_meta_info.json",
+            "upstream_sha256": "2b1a2a0904262a36cd3075d30a709f2c1d828642452ee88cb917d84e08143052"
+          },
+          {
+            "local_path": "fixtures/capcut_8_7_meta_registration_multitimeline/Timelines/project.json",
+            "upstream_path": "test/fixtures/capcut-8.7-windows-active/Timelines/project.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/Timelines/project.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/Timelines/project.json",
+            "upstream_sha256": "d944c28b5b76bb6e9a6b56b5d56b1aa55ba47cc67ed7105cd9f01f8160b1d6a5"
+          },
+          {
+            "local_path": "fixtures/capcut_8_7_meta_registration_multitimeline/Timelines/C1EFCDF2-B885-48ff-A2F8-C33A6C4F4A52/draft_content.json",
+            "upstream_path": "test/fixtures/capcut-8.7-windows-active/Timelines/C1EFCDF2-B885-48ff-A2F8-C33A6C4F4A52/draft_content.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/Timelines/C1EFCDF2-B885-48ff-A2F8-C33A6C4F4A52/draft_content.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/Timelines/C1EFCDF2-B885-48ff-A2F8-C33A6C4F4A52/draft_content.json",
+            "upstream_sha256": "ea6d6b9f4f2b203eaf0b715174e19030b0f040627126004e174b75bfd0612a42"
+          }
+        ],
+        "additional_evidence_urls": [
+          "https://gist.github.com/fpisasale/8b344dccd4f4a731a35ef49ca55f0ff0",
+          "https://github.com/renezander030/capcut-cli/issues/50#issuecomment-5954728670",
+          "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/capcut-8.7-windows-active/README.md"
+        ]
+      },
+      "variant": "capcut-international-windows-multitimeline-timelines-layout",
+      "app_source": "cc",
+      "app_version": "8.7.0",
+      "app_version_full_build_evidence": "8.7.0.3685（上游 README 明示 CapCut desktop 8.7.0.3685，JSON platform.app_version 为 8.7.0）",
+      "draft_version": 360000,
+      "draft_new_version": "171.0.0",
+      "provenance_class": "app_authored_real_draft_user_supplied",
+      "features": [
+        "local_material_id",
+        "draft_meta_info_json",
+        "draft_materials",
+        "draft_materials_type0_file_Path_id",
+        "Timelines_project_json_main_timeline_id",
+        "root_vs_nested_divergence",
+        "multi_timeline_pointer_id_differs",
+        "text_range_font_path_redacted"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "draft_materials[0].value 保留 2 个条目（其一首个条目原 file_Path 即为空字符串、id 不被当前 videos 引用；第二个条目被 videos[0].local_material_id 引用且 file_Path 与 videos[0].path 脱敏后仍相等）。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "pass; local_material_id->draft_materials[type=0].value[].id verified; path equality verified",
+        "notes": [
+          "draft_materials 中 type=0 分组含 1 个 file_Path=''、metetype='none'、duration=33333 的条目（未被当前视频片段引用）和 1 个真实 MP4 条目（被 videos[0].local_material_id 引用）。",
+          "根 draft_content.json 与嵌套主时间线 draft_content.json 的 id 相同，但根含 2 个文本段（'COPIA TIMELINES'、'SOLO RADICE'），嵌套主时间线只含 'COPIA TIMELINES'；Timelines/project.json 的 main_timeline_id 指向该 id，而 project.json 自身顶层 id 不同。",
+          "tim_draft_create 等时间戳保留原值；C:/Users/USER 前缀统一重定向为 /fixtures/local/...，draft_fold_path/draft_root_path 同步重定向。",
+          "texts[].content 内嵌 JSON 的 font.path 也已脱敏（双编码字符串内部解析脱敏后重编码）。"
+        ]
+      },
+      "platform_evidence": {
+        "os": "windows",
+        "os_version": "10.0.26200",
+        "app_id": 359289,
+        "app_version": "8.7.0",
+        "app_source": "cc",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": ""
+      },
+      "last_modified_platform": {
+        "app_id": 359289,
+        "app_version": "8.7.0",
+        "app_source": "cc",
+        "os": "windows",
+        "os_version": "10.0.26200"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "jianying_9_0_draft_info_primary",
+      "title": "剪映专业版 9.0.0 Windows（lv）draft_info.json 明文主文件与可选字段缺省",
+      "description": "保留 app_source='lv' 的 draft_info.json（明文主文件，含 2 个文本段，其中 'smoke-test' 的 target_timerange 只有 duration 无 start，且无 speed 字段）及 Timelines/project.json。",
+      "directory": "fixtures/jianying_9_0_draft_info_primary",
+      "path": "fixtures/jianying_9_0_draft_info_primary/draft_info.json",
+      "sha256": "4b2f416fd9418ef80a3377616d00ec5f94917cc03621fe613126e78bb88b78a9",
+      "files": [
+        {
+          "path": "fixtures/jianying_9_0_draft_info_primary/draft_info.json",
+          "sha256": "4b2f416fd9418ef80a3377616d00ec5f94917cc03621fe613126e78bb88b78a9",
+          "bytes": 5344
+        },
+        {
+          "path": "fixtures/jianying_9_0_draft_info_primary/Timelines/project.json",
+          "sha256": "66fca83d9ec8974e50ea4fdc0b168384641524c12cb4a7073455071a2fcd8192",
+          "bytes": 537
+        },
+        {
+          "path": "fixtures/jianying_9_0_draft_info_primary/draft_content.json.txt",
+          "sha256": "2744e449b0f4846e43a091b46508212f9c1423168c3c6bf044300a184a4beb7c",
+          "bytes": 2984
+        },
+        {
+          "path": "fixtures/jianying_9_0_draft_info_primary/draft_meta_info.json.txt",
+          "sha256": "5b7c50517cb8271a71219d15170019078de0bac9706240a792e0451a032a3b0e",
+          "bytes": 3364
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/LICENSE",
+      "source": {
+        "repo": "https://github.com/renezander030/capcut-cli",
+        "commit": "ebc75380d193f3ba81338134c3327b2c086e3b2b",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/draft_info.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/draft_info.json",
+        "files": [
+          {
+            "local_path": "fixtures/jianying_9_0_draft_info_primary/draft_info.json",
+            "upstream_path": "test/fixtures/jianying-9-0-0-windows/draft_info.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/draft_info.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/draft_info.json",
+            "upstream_sha256": "58b831629536fa71b95aab6ab3ed0db346dac9dfd6d43b82703f0396ffbc29e6"
+          },
+          {
+            "local_path": "fixtures/jianying_9_0_draft_info_primary/Timelines/project.json",
+            "upstream_path": "test/fixtures/jianying-9-0-0-windows/Timelines/project.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/Timelines/project.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/Timelines/project.json",
+            "upstream_sha256": "5eff2687f373e8ca6a3c432f3bd6668e6476eb90a09dfb16a52d9642dda68996"
+          },
+          {
+            "local_path": "fixtures/jianying_9_0_draft_info_primary/draft_content.json.txt",
+            "upstream_path": "test/fixtures/jianying-9-0-0-windows/Timelines/469574b7-ab5c-47f4-af82-f96ea7fbaea9/draft_content.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/Timelines/469574b7-ab5c-47f4-af82-f96ea7fbaea9/draft_content.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/Timelines/469574b7-ab5c-47f4-af82-f96ea7fbaea9/draft_content.json",
+            "upstream_sha256": "2744e449b0f4846e43a091b46508212f9c1423168c3c6bf044300a184a4beb7c"
+          },
+          {
+            "local_path": "fixtures/jianying_9_0_draft_info_primary/draft_meta_info.json.txt",
+            "upstream_path": "test/fixtures/jianying-9-0-0-windows/draft_meta_info.json",
+            "raw_url": "https://raw.githubusercontent.com/renezander030/capcut-cli/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/draft_meta_info.json",
+            "blob_url": "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/draft_meta_info.json",
+            "upstream_sha256": "5b7c50517cb8271a71219d15170019078de0bac9706240a792e0451a032a3b0e"
+          }
+        ],
+        "additional_evidence_urls": [
+          "https://github.com/renezander030/capcut-cli/blob/ebc75380d193f3ba81338134c3327b2c086e3b2b/test/fixtures/jianying-9-0-0-windows/README.md"
+        ]
+      },
+      "variant": "jianying-lv-windows-9.0-draft_info-primary",
+      "app_source": "lv",
+      "app_version": "9.0.0",
+      "draft_version": null,
+      "draft_new_version": "",
+      "provenance_class": "app_opened_tool_written_draft_primary_retained",
+      "features": [
+        "app_source_lv",
+        "draft_info_primary",
+        "target_timerange_start_optional_omitted",
+        "segment_speed_omitted",
+        "jy9_encrypted_mirror_warning",
+        "text_range_size_bold_italic_underline_fields",
+        "encrypted_draft_content_mirror_ciphertext_txt",
+        "encrypted_draft_meta_info_ciphertext_txt"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "源目录中 draft_content.json 与 Timelines/469574b7-ab5c-47f4-af82-f96ea7fbaea9/draft_content.json 已被剪映 9.0.0 在关闭时加密；draft_meta_info.json 同样被加密。本清单收录上游根 draft_content.json（与嵌套主时间线密文字节完全相同）的 Timelines 路径版本和上游 App 加密 draft_meta_info.json，均以来源原字节加 .txt 后缀保存（draft_content.json.txt 2984B / draft_meta_info.json.txt 3364B），避免被当作明文 JSON 解析，也不改变默认 plaintext_only 下主时间线（不存在）→根 draft_content.json（不存在）→根 draft_info.json（明文）的选择结果。template-2.tmp 未入库。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "pass",
+        "notes": [
+          "上游 README 说明：该草稿先由 capcut-cli 写入明文并被剪映 9.0.0 打开验证可编辑，随后剪映把 draft_content.json / draft_meta_info.json / template-2.tmp 加密，仅保留 draft_info.json 为工具写入的明文。",
+          "因此 draft_info.json 本身是工具生成明文、经 App 打开未改写的版本；字段结构真实，但不能等同于剪映 UI 从零手工创建的草稿样式全集。",
+          "'smoke-test' 段 target_timerange={'duration':3000000}（无 start），segment 无 speed 键；另一段 'smoke-cta-default' 有 start 和 speed。",
+          "platform 仅含 {app_version:'9.0.0', app_source:'lv'}；new_version 为空字符串 ''，顶层无 version 键。",
+          "Task 10 新增 draft_content.json.txt（2984 字节，SHA-256 2744e449b0f4846e43a091b46508212f9c1423168c3c6bf044300a184a4beb7c）与 draft_meta_info.json.txt（3364 字节，SHA-256 5b7c50517cb8271a71219d15170019078de0bac9706240a792e0451a032a3b0e）：来自同一固定 commit 的 App 关闭时加密产物；解密后的主时间线（2 轨道，其中 1 个空 video 轨、1 个含 'smoke-test' 段的 text 轨）与未重写的明文 draft_info.json（2 个文本段）内容不同，不对二者做等价断言；密文以 .txt 保存避免误作 JSON 解析，源文件在解密测试前后 SHA-256 保持不变。"
+        ]
+      },
+      "platform_evidence": {
+        "app_version": "9.0.0",
+        "app_source": "lv"
+      },
+      "last_modified_platform": {
+        "app_version": "9.0.0",
+        "app_source": "lv"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    },
+    {
+      "id": "jianying_5_5_audio_fade_beats_meta",
+      "title": "剪映 5.5.0（lv）audio_fades 淡化、beats 卡点、lv 动画 ID 口径与 draft_materials 路径关联",
+      "description": "真实 JianYing 5.5.0 Windows 草稿最小化：音频段 refs[1] 指向 audio_fades（fade_out=1333333µs），refs[2] 指向 beats；视频段含 material_animations（id='23302677' 短数字 vs resource_id 长雪花）及中文动画名'跳转闭幕'；附 draft_meta_info.json。",
+      "directory": "fixtures/jianying_5_5_audio_fade_beats_meta",
+      "path": "fixtures/jianying_5_5_audio_fade_beats_meta/draft_content.json",
+      "sha256": "315bc6239e6e735948580fa73940f302393257423225764b55d4a5c67681a12d",
+      "files": [
+        {
+          "path": "fixtures/jianying_5_5_audio_fade_beats_meta/draft_content.json",
+          "sha256": "315bc6239e6e735948580fa73940f302393257423225764b55d4a5c67681a12d",
+          "bytes": 13765
+        },
+        {
+          "path": "fixtures/jianying_5_5_audio_fade_beats_meta/draft_meta_info.json",
+          "sha256": "41330550615fc787092ddb2f0bd07b3acc99e9a5a73d4fe1f73089f4728ac92b",
+          "bytes": 4306
+        }
+      ],
+      "license": "MIT",
+      "license_url": "https://github.com/notinmood/JianyingDraft.PY/blob/fdbbd18715de10afa66433299d76b637d45994f6/LICENSE",
+      "source": {
+        "repo": "https://github.com/notinmood/JianyingDraft.PY",
+        "commit": "fdbbd18715de10afa66433299d76b637d45994f6",
+        "license_spdx": "MIT",
+        "primary_file_url": "https://github.com/notinmood/JianyingDraft.PY/blob/fdbbd18715de10afa66433299d76b637d45994f6/.draftDemo/Normal/draft_content.json",
+        "primary_raw_url": "https://raw.githubusercontent.com/notinmood/JianyingDraft.PY/fdbbd18715de10afa66433299d76b637d45994f6/.draftDemo/Normal/draft_content.json",
+        "files": [
+          {
+            "local_path": "fixtures/jianying_5_5_audio_fade_beats_meta/draft_content.json",
+            "upstream_path": ".draftDemo/Normal/draft_content.json",
+            "raw_url": "https://raw.githubusercontent.com/notinmood/JianyingDraft.PY/fdbbd18715de10afa66433299d76b637d45994f6/.draftDemo/Normal/draft_content.json",
+            "blob_url": "https://github.com/notinmood/JianyingDraft.PY/blob/fdbbd18715de10afa66433299d76b637d45994f6/.draftDemo/Normal/draft_content.json",
+            "upstream_sha256": "3fbcb90c82247daf82faa7cd4f33faa38fc6cf14ab57d7edb5c6b86e51ab8864"
+          },
+          {
+            "local_path": "fixtures/jianying_5_5_audio_fade_beats_meta/draft_meta_info.json",
+            "upstream_path": ".draftDemo/Normal/draft_meta_info.json",
+            "raw_url": "https://raw.githubusercontent.com/notinmood/JianyingDraft.PY/fdbbd18715de10afa66433299d76b637d45994f6/.draftDemo/Normal/draft_meta_info.json",
+            "blob_url": "https://github.com/notinmood/JianyingDraft.PY/blob/fdbbd18715de10afa66433299d76b637d45994f6/.draftDemo/Normal/draft_meta_info.json",
+            "upstream_sha256": "3fda576143232cdaad3a4fee656aa880e084db8190cc55343239a2268f0cd1cd"
+          }
+        ]
+      },
+      "variant": "jianying-lv-windows-5.5-plaintext",
+      "app_source": "lv",
+      "app_version": "5.5.0",
+      "draft_version": 360000,
+      "draft_new_version": "103.0.0",
+      "provenance_class": "real_project_demo_draft_in_public_repo",
+      "features": [
+        "audio_fades",
+        "fade_out_duration_us",
+        "audio_fade_extra_material_ref",
+        "beats_material_in_extra_material_refs",
+        "lv_animation_short_id_long_resource_id",
+        "lv_chinese_anim_name",
+        "lv_local_material_id_empty",
+        "draft_materials_path_linkage",
+        "draft_materials_type8_music_beat_cache",
+        "empty_flowers_text_templates_buckets"
+      ],
+      "dependencies": {
+        "related_fixtures": [],
+        "bundled_media": false,
+        "bundled_effect_caches": false,
+        "notes": "保留 materials.flowers=[] 与 materials.text_templates=[] 空桶键（证明桶名存在但不提供花字条目编码）。beats 材料内 *_url 外链已清空，路径字段统一重定向到 /fixtures/local/... 且 draft_content 与 draft_meta_info 两侧同步替换，保持 file_Path==path 关系。"
+      },
+      "verification_status": "verified",
+      "verification": {
+        "json_parse": "pass (Node JSON.parse verified after build)",
+        "sha256_verified": true,
+        "material_refs_check": "pass (0 unresolved material_id / extra_material_refs)",
+        "notes": [
+          "音频段 extra_material_refs 槽位解析结果：[0]=speeds, [1]=audio_fades, [2]=beats, [3]=sound_channel_mappings, [4]=vocal_separations；与 CapCut 视频段索引 2 常为 canvas/mask/transition 不同，证明必须按 id 跨 materials 桶解析。",
+          "视频段 extra_material_refs 槽位：[0]=speeds, [1]=canvases, [2]=material_animations, [3]=sound_channel_mappings, [4]=vocal_separations。",
+          "音频段 volume=1.0（非淡化音量值），淡化由独立 audio_fades 材料表达：fade_in_duration=0, fade_out_duration=1333333, fade_type=0, type='audio_fade'。",
+          "lv 5.5 中 videos/audios 的 local_material_id 均为空字符串 ''，与 draft_meta_info.draft_materials 的关联靠 path == file_Path（本地图 type=0，缓存音乐/节拍文件在 type=8 分组且 metetype='none'），不同于 CapCut 8.7 的 local_material_id 匹配 id。",
+          "上游未明确说明 .draftDemo 是纯手工 UI 新建还是经工具保存后由 App 读取，故 provenance_class 记为真实工程演示草稿（含真实平台指纹、缓存路径、beats/vocal_separations 与中文素材元数据，设备/账号路径已脱敏）。"
+        ]
+      },
+      "platform_evidence": {
+        "app_id": 3704,
+        "app_source": "lv",
+        "app_version": "5.5.0",
+        "device_id": "",
+        "hard_disk_id": "",
+        "mac_address": "",
+        "os": "windows",
+        "os_version": "10.0.22631"
+      },
+      "last_modified_platform": {
+        "app_id": 3704,
+        "app_version": "5.5.0",
+        "app_source": "lv",
+        "os": "windows",
+        "os_version": "10.0.22631"
+      },
+      "last_modified_platform_note": "取自该草稿文件顶层 last_modified_platform 的非敏感字段（app_id/app_version/app_source/os/os_version 按源存在键保留；已剔除源中已脱敏为空的 device_id/mac_address/hard_disk_id）。与 platform 字段含义/取值可能不同，见 CAPABILITY_MATRIX.md §2。"
+    }
+  ],
+  "platform_vs_last_modified_note": "每个 fixture 同时保留 platform_evidence（源文件顶层 platform 脱敏后对象）与 last_modified_platform（最后落盘平台摘要）。两者在真实样本中可以不同：例如 kf_ken_burns_scale_volume 的 platform 为 mac / 8.2.0，而 last_modified_platform 为 windows / 8.5.0；不可把 platform 简化视为最后落盘平台。"
+}

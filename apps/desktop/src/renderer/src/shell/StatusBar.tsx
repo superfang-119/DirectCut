@@ -9,6 +9,7 @@ import { StudioIcon } from '../components/Icons'
 import { formatShortGpuName, type ResolvedTheme, type ThemeMode } from '../components/TopTitleBar'
 import { getTranslations, LANGUAGE_OPTIONS, type AppLanguage } from '../i18n'
 import { MCP_SSOT_TOOL_COUNT } from '../../../shared/mcpGeneratedCatalog'
+import { formatGpuMemoryGiB, type GpuLiveMetrics } from '../../../shared/gpuLiveTelemetry'
 import type { RenderJob, TelaHardwareStatus } from '../studio/studioTypes'
 import { useShowPerfInfo } from '../utils/uiPrefs'
 import { TaskCenter } from './TaskCenter'
@@ -109,6 +110,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const zh = language === 'zh-CN'
 
   const [taskCenterOpen, setTaskCenterOpen] = useState(false)
+  const [liveGpu, setLiveGpu] = useState<GpuLiveMetrics | null>(null)
   const [langMenuOpen, setLangMenuOpen] = useState(false)
   const [themeMenuOpen, setThemeMenuOpen] = useState(false)
 
@@ -148,16 +150,54 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     return null
   })()
 
+  const activeGpuWork =
+    renderJobs.some((job) => job.status === 'running') ||
+    exportJobs.some((job) => job.status === 'running') ||
+    Boolean(gpuLock?.active.length)
+
+  useEffect(() => {
+    let cancelled = false
+    const refresh = async () => {
+      try {
+        const metrics = await window.directCut?.getGpuTelemetry?.()
+        if (!cancelled && metrics) setLiveGpu(metrics)
+      } catch {
+        // Keep the last known metrics or the hardware-status fallback.
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), activeGpuWork ? 1000 : 5000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [activeGpuWork])
+
   // GPU label
   const gpuShort = engineStatus?.addonLoaded
     ? formatShortGpuName(engineStatus.deviceName)
     : hwStatus?.gpu?.name
       ? formatShortGpuName(hwStatus.gpu.name)
       : 'GPU'
-  const vramText =
-    hwStatus?.gpu && hwStatus.gpu.totalVramMiB > 0
-      ? ` ${(hwStatus.gpu.freeVramMiB / 1024).toFixed(0)}/${(hwStatus.gpu.totalVramMiB / 1024).toFixed(0)}G`
-      : ''
+  const totalVramMiB = liveGpu?.available
+    ? liveGpu.totalMiB ?? 0
+    : hwStatus?.gpu?.totalVramMiB ?? 0
+  const usedVramMiB = liveGpu?.available
+    ? liveGpu.usedMiB ?? 0
+    : hwStatus?.gpu
+      ? Math.max(0, hwStatus.gpu.totalVramMiB - hwStatus.gpu.freeVramMiB)
+      : 0
+  const vramUsedPct = totalVramMiB > 0 ? Math.round((usedVramMiB / totalVramMiB) * 100) : null
+  const gpuUtilizationPct = liveGpu?.available ? liveGpu.utilizationPct : null
+  const gpuUtilizationText = gpuUtilizationPct !== null || vramUsedPct !== null
+    ? ` ${gpuUtilizationPct ?? vramUsedPct}%`
+    : ''
+  const vramText = totalVramMiB > 0
+    ? ` · ${formatGpuMemoryGiB(usedVramMiB)}/${formatGpuMemoryGiB(totalVramMiB)}G`
+    : ''
+  const gpuMetricsTitle = totalVramMiB > 0
+    ? `GPU ${gpuUtilizationPct ?? vramUsedPct}% · VRAM ${vramUsedPct}% (${formatGpuMemoryGiB(usedVramMiB)}/${formatGpuMemoryGiB(totalVramMiB)} GiB)`
+    : ''
 
   // Tela status pill (zero eager probing on cold start!)
   const telaIndicator = (() => {
@@ -238,14 +278,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         <div
           className="dc-sb-chip dc-sb-static mono"
           data-testid="statusbar-gpu"
-          title={
-            engineStatus?.addonLoaded
-              ? `${engineStatus.deviceName} [${engineStatus.backendName}]${engineStatus.audioAvailable ? ' · WASAPI' : ''}`
-              : 'wgpu-native WGSL + FFmpeg 9.1'
-          }
+          title={`${engineStatus?.addonLoaded
+            ? `${engineStatus.deviceName} [${engineStatus.backendName}]${engineStatus.audioAvailable ? ' · WASAPI' : ''}`
+            : 'wgpu-native WGSL + FFmpeg 9.1'}${gpuMetricsTitle ? ` · ${gpuMetricsTitle}` : ''}`}
         >
           <span className={`dc-sb-dot ${engineStatus?.addonLoaded && engineStatus?.gpuAvailable ? 'ok' : 'warn'}`} />
-          <span>{gpuShort}{vramText}</span>
+          <span>{gpuShort}</span>
+          <span data-testid="statusbar-gpu-utilization">{gpuUtilizationText}</span>
+          <span data-testid="statusbar-gpu-vram">{vramText}</span>
         </div>
 
         {!editOnlyMode && (

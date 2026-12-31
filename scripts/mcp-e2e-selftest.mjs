@@ -647,23 +647,29 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     // 1. Handshake & Tool Surface Count (v2.4.0: 141 unified tools across 5 groups + 9 Resources + 14 aliases)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '2.12.0' }
+      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '3.0.0' }
     })
     const serverName = init.data?.result?.serverInfo?.name || ''
     const serverTitle = init.data?.result?.serverInfo?.title || ''
     const serverVer = init.data?.result?.serverInfo?.version || ''
     const hasResourcesCap = Boolean(init.data?.result?.capabilities?.resources)
     const hasToolsListChanged = init.data?.result?.capabilities?.tools?.listChanged === true
+    const instructions = String(init.data?.result?.instructions || '')
+    const instructionsCurrent = instructions.includes('DirectCut v3.0.0') &&
+      instructions.includes('all 152 primary tools') &&
+      !instructions.includes('v2.12.0') &&
+      !instructions.includes('all 148 primary tools')
     assertCheck(
       'MCP.initialize_v2_5_0',
       init.status === 200 &&
         Boolean(sessionId) &&
         serverName === 'DirectCut' &&
         serverTitle === 'DirectCut' &&
-        serverVer === '2.12.0' &&
+        serverVer === '3.0.0' &&
         hasResourcesCap &&
-        hasToolsListChanged,
-      `name=${serverName} title=${serverTitle} version=${serverVer} resourcesCap=${hasResourcesCap} listChanged=${hasToolsListChanged}`
+        hasToolsListChanged &&
+        instructionsCurrent,
+      `name=${serverName} title=${serverTitle} version=${serverVer} resourcesCap=${hasResourcesCap} listChanged=${hasToolsListChanged} instructions=${instructionsCurrent}`
     )
 
     const listTools = await rpcQuery('groups=all', 'tools/list', {})
@@ -730,12 +736,16 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       'manage_voice_studio',
       'manage_fonts',
       'manage_extras_studio',
-      'manage_delivery_pack'
+      'manage_delivery_pack',
+      'manage_consistency_lock',
+      'manage_canvas_documents',
+      'stitch_rough_cut',
+      'manage_history_film'
     ]
-    const expectedToolCount = 148
+    const expectedToolCount = 152
     const missingTools = requiredV20Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_148',
+      'MCP.tools_list_152',
       toolCount === expectedToolCount && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
@@ -1108,8 +1118,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '2.12.0' &&
-        wsSys?.tool_count === 148 &&
+        wsSys?.version === '3.0.0' &&
+        wsSys?.tool_count === 152 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -2101,7 +2111,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '2.12.0',
+            ok: !r.isError && r.parsed?.version === '3.0.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -2584,7 +2594,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       'V150.model_manager_http_download_activate_and_delete',
       modalModelsOk &&
         !mmList.isError &&
-        mmModels.length === 23 &&
+        mmModels.length === 25 &&
         bundleModels.length === 4 &&
         hasSlimsamBundle &&
         hasSileroVad &&
@@ -3643,11 +3653,16 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       Number(telPrv.parsed?.preview_transport?.stagingRingSlots ?? 0) >= 2 &&
       telHdrOn.parsed?.hdr16f_preview === true &&
       telPrvAfterOn.parsed?.preview_transport?.useHdr16fPreview === true &&
-      telHdrOff.parsed?.hdr16f_preview === false
+      telHdrOff.parsed?.hdr16f_preview === false &&
+      (process.platform !== 'win32' || (
+        telAll.parsed?.gpu_live?.available === true &&
+        Number(telAll.parsed?.gpu_live?.totalMiB) > 0 &&
+        typeof telAll.parsed?.gpu_live?.utilizationPct === 'number'
+      ))
     assertCheck(
       'V180.get_telemetry_meters_transport_and_hdr16f_toggle',
       telOk,
-      `ringSlots=${telPrv.parsed?.preview_transport?.stagingRingSlots ?? -1} backend=${telPrv.parsed?.preview_transport?.renderer_backend || 'headless'} hdrToggle=${telHdrOn.parsed?.hdr16f_preview}->${telHdrOff.parsed?.hdr16f_preview}`
+      `ringSlots=${telPrv.parsed?.preview_transport?.stagingRingSlots ?? -1} backend=${telPrv.parsed?.preview_transport?.renderer_backend || 'headless'} hdrToggle=${telHdrOn.parsed?.hdr16f_preview}->${telHdrOff.parsed?.hdr16f_preview} gpu=${telAll.parsed?.gpu_live?.utilizationPct}% vram=${telAll.parsed?.gpu_live?.usedMiB}/${telAll.parsed?.gpu_live?.totalMiB}MiB`
     )
 
     // =========================================================================
@@ -3737,10 +3752,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !upDl.isError &&
       !upInst.isError &&
       !upAbout.isError &&
-      (upSt.parsed?.current_version === '1.5.0' ||
-        upSt.parsed?.version === '1.5.0' ||
-        upSt.parsed?.current_version === '2.12.0' ||
-        upSt.parsed?.version === '2.12.0') &&
+      (upSt.parsed?.current_version === '3.0.0' ||
+        upSt.parsed?.version === '3.0.0') &&
       upAutoOff.parsed?.auto_check === false &&
       upAutoOn.parsed?.auto_check === true &&
       upInst.parsed?.installed === false &&
@@ -4379,9 +4392,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     const staleAfterEdit = capMutateText.parsed?.translation_stale === true
     const fpAfterEdit = String(capMutateText.parsed?.source_fingerprint || '')
     assertCheck(
-      'V200.captions_19_presets_pill_motion_cjk_and_bilingual_fp',
+      'V200.captions_31_presets_pill_motion_cjk_and_bilingual_fp',
       !capPresets.isError &&
-        Number(capPresets.parsed?.count ?? 0) === 23 &&
+        Number(capPresets.parsed?.count ?? 0) === 31 &&
         !capSetup.isError &&
         /^cap_[0-9a-f]{8}$/.test(fpFresh) &&
         !staleBeforeEdit &&
@@ -4390,6 +4403,109 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         fpAfterEdit !== fpFresh &&
         capFrameBuf.length > 5000,
       `presets=${capPresets.parsed?.count} fp=${fpFresh}->${fpAfterEdit} stale=${staleBeforeEdit}->${staleAfterEdit}`
+    )
+
+    // Caption editor v2: real word timestamps, local styles and persistence
+    await callTool('set_captions', {
+      clear_overrides: true,
+      overrides: [{
+        at: 0, text: 'Alpha beta', end: 5,
+        words: [
+          { start: 0, end: 1, text: 'Alpha' },
+          { start: 3, end: 4, text: 'beta', color: '#FF0000FF', fontWeight: 750, fontScale: 1.4 }
+        ]
+      }]
+    })
+    const capWordIds = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'find_replace', find: '__missing__', replace: 'none'
+    })
+    const capWordId = capWordIds.parsed?.overrides?.[0]?.id || ''
+    const capWordStyle = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'style_words', overrideId: capWordId, wordIndex: 1,
+      wordColor: '#00FF00FF', fontWeight: 800, fontScale: 1.2
+    })
+    const capWordRetime = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'retime', overrideIds: [capWordId], deltaSec: 0.5
+    })
+    const capWordProject = (await callTool('get_project', {})).parsed
+    const capWordRoomPath = join(outDir, 'caption-editor-v2.room')
+    await callTool('save_project', { path: capWordRoomPath })
+    const capWordRoom = existsSync(capWordRoomPath) ? JSON.parse(readFileSync(capWordRoomPath, 'utf8')) : null
+    const capWord = capWordProject?.captions?.overrides?.[0]?.words?.[1]
+    assertCheck(
+      'CAPTION_EDITOR_V2.http_real_word_style_and_roundtrip',
+      Boolean(capWordId) && !capWordStyle.isError && !capWordRetime.isError &&
+        capWord?.start === 3.5 && capWord?.end === 4.5 && capWord?.color === '#00FF00FF' &&
+        capWord?.fontWeight === 800 && capWord?.fontScale === 1.2 &&
+        capWordRoom?.project?.captions?.overrides?.[0]?.words?.[1]?.start === 3.5 &&
+        capWordRoom.project.captions.overrides[0].words[1].fontWeight === 800,
+      `id=${capWordId} word=${JSON.stringify(capWord)}`
+    )
+
+    // Caption editor: stable IDs, dry-run, atomic batch operations, validation and one-step Undo
+    await callTool('set_captions', {
+      clear_overrides: true,
+      overrides: [
+        { at: 0, text: 'Alpha one', end: 5 },
+        { at: 8, text: 'Third cue' }
+      ]
+    })
+    const capBatchBefore = (await callTool('get_project', {})).parsed
+    const capBatchDry = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'find_replace', find: 'Alpha', replace: 'One', dryRun: true
+    })
+    const capBatchDryState = (await callTool('get_project', {})).parsed
+    const capBatchFind = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'find_replace', find: 'Alpha', replace: 'One'
+    })
+    const capBatchFirstId = capBatchFind.parsed?.overrides?.[0]?.id || ''
+    const capBatchRetime = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'retime', overrideIds: [capBatchFirstId], deltaSec: 1
+    })
+    const capBatchSplit = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'split', overrideId: capBatchFirstId, splitTime: 3, splitText: 'One'
+    })
+    const capBatchRightId = capBatchSplit.parsed?.overrides?.[1]?.id || ''
+    const capBatchUpdate = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'update_text', overrideId: capBatchRightId, text: 'Second'
+    })
+    const capBatchBadMerge = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'merge',
+      overrideIds: [capBatchFirstId, capBatchSplit.parsed?.overrides?.[2]?.id || '']
+    })
+    const capBatchAfterBadMerge = (await callTool('get_project', {})).parsed
+    const capBatchMerge = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'merge', overrideIds: [capBatchFirstId, capBatchRightId], joiner: ' '
+    })
+    const capBatchMergedState = (await callTool('get_project', {})).parsed
+    const capBatchUndo = await callTool('history', { action: 'undo' })
+    const capBatchUndoState = (await callTool('get_project', {})).parsed
+    const capBatchRoomPath = join(outDir, 'caption-editor-v1.room')
+    await callTool('save_project', { path: capBatchRoomPath })
+    const capBatchRoom = existsSync(capBatchRoomPath) ? JSON.parse(readFileSync(capBatchRoomPath, 'utf8')) : null
+    assertCheck(
+      'CAPTION_EDITOR_V1.http_batch_dry_run_undo_and_roundtrip',
+      capBatchBefore?.captions?.overrides?.[0]?.text === 'Alpha one' &&
+        capBatchDry.parsed?.dryRun === true &&
+        capBatchDryState?.captions?.overrides?.[0]?.text === 'Alpha one' &&
+        !capBatchFind.isError && Boolean(capBatchFirstId) &&
+        !capBatchRetime.isError && !capBatchSplit.isError && !capBatchUpdate.isError && !capBatchMerge.isError &&
+        capBatchRightId && capBatchRightId !== capBatchFirstId &&
+        capBatchMergedState?.captions?.overrides?.length === 2 &&
+        capBatchMergedState.captions.overrides[0].at === 1 &&
+        capBatchMergedState.captions.overrides[0].end === 6 &&
+        capBatchMergedState.captions.overrides[0].text === 'One Second' &&
+        capBatchBadMerge.isError &&
+        JSON.stringify(capBatchAfterBadMerge?.captions?.overrides) === JSON.stringify(capBatchUpdate.parsed?.overrides) &&
+        !capBatchUndo.isError &&
+        capBatchUndoState?.captions?.overrides?.length === 3 &&
+        capBatchUndoState.captions.overrides[0].text === 'One' &&
+        capBatchUndoState.captions.overrides[1].text === 'Second' &&
+        capBatchRoom?.project?.captions?.overrides?.[0]?.id === capBatchFirstId &&
+        capBatchRoom.project.captions.overrides[0].end === 3 &&
+        capBatchRoom.project.captions.overrides[1].id === capBatchRightId &&
+        capBatchRoom.project.captions.overrides[1].end === 6,
+      `first=${capBatchFirstId} right=${capBatchRightId} dry=${capBatchDryState?.captions?.overrides?.[0]?.text} bad=${capBatchBadMerge.isError} stable=${JSON.stringify(capBatchAfterBadMerge?.captions?.overrides) === JSON.stringify(capBatchUpdate.parsed?.overrides)} merged=${JSON.stringify(capBatchMergedState?.captions?.overrides)} undo=${JSON.stringify(capBatchUndoState?.captions?.overrides)} room=${JSON.stringify(capBatchRoom?.project?.captions?.overrides)}`
     )
 
     // 4) #79 manage_keyframes (9-prop cubic Bezier + de Casteljau split <1e-4) + #12 set_transform(rotation/scale_x/scale_y) + Slip
@@ -6056,7 +6172,10 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           cliRpcOk = Array.isArray(parsedRpc) && parsedRpc.length === 2 && r2Proj?.proxy_enabled === true
           cliRpcDetail = `arr=${parsedRpc?.length} proxy=${r2Proj?.proxy_enabled}`
         } catch (err) {
-          cliRpcDetail = err instanceof Error ? err.message : String(err)
+          const message = err instanceof Error ? err.message : String(err)
+          const stdout = err && typeof err === 'object' && 'stdout' in err ? String(err.stdout || '') : ''
+          const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : ''
+          cliRpcDetail = `${message} stdout=${stdout.slice(0, 500)} stderr=${stderr.slice(0, 500)}`
         }
       }
 
@@ -6823,11 +6942,11 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         'MERGE_P2.http_groups_filter_and_aliases',
         gEditPack.length === 105 &&
           gEdit.length === 61 &&
-          gStudio.length === 43 &&
+          gStudio.length === 47 &&
           gMedia.length === 12 &&
           gExport.length === 8 &&
           gSystem.length === 24 &&
-          gAllAliases.length === 162,
+          gAllAliases.length === 166,
         `editPack=${gEditPack.length} split=${gEdit.length}/${gStudio.length}/${gMedia.length}/${gExport.length}/${gSystem.length} withAliases=${gAllAliases.length}`
       )
 
@@ -6838,8 +6957,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       const fullBytes = JSON.stringify(gAllFull).length
       const compactBytes = JSON.stringify(gAllCompactQ).length
       const compactMatch =
-        gAllCompactQ.length === 148 &&
-        gAllCompactP.length === 148 &&
+        gAllCompactQ.length === 152 &&
+        gAllCompactP.length === 152 &&
         JSON.stringify(gAllCompactQ) === JSON.stringify(gAllCompactP)
       let compactSchemaOk = compactMatch
       for (let i = 0; compactSchemaOk && i < gAllFull.length; i++) {
@@ -6891,7 +7010,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       const grpDoc = JSON.parse(grpRead.data?.result?.contents?.[0]?.text || '{}')
       assertCheck(
         'MERGE_P2.resources_9_and_legacy_7_read',
-        all9Ok && all7LegacyOk && grpDoc.total_tools === 148 && grpDoc.total_aliases === 14 && Boolean(grpDoc.usage?.compact_query),
+        all9Ok && all7LegacyOk && grpDoc.total_tools === 152 && grpDoc.total_aliases === 14 && Boolean(grpDoc.usage?.compact_query),
         `resources=${resItems.length} all9=${all9Ok} legacy7=${all7LegacyOk} groupsTotal=${grpDoc.total_tools}+${grpDoc.total_aliases} compactUsage=${Boolean(grpDoc.usage?.compact_query)}`
       )
 
@@ -6966,6 +7085,12 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
 
       // Canvas graph, lint, queue, dryRun batch/lip-sync, templates, Stage3D, adapt, interactive, Sculta, localization, recent, workers
       const cGraph = await callTool('get_canvas_graph', { autoSync: true })
+      const cAudited = await callTool('get_canvas_graph', { autoSync: false, includeAudit: true })
+      const cAudit = cAudited.parsed?.audit
+      const cAuditOk = !cAudited.isError && !cGraph.parsed?.audit &&
+        Array.isArray(cAudit?.findings) && Number.isInteger(cAudit?.errorCount) &&
+        Number.isInteger(cAudit?.warningCount) && Number.isFinite(cAudit?.mainDurationSec) &&
+        Number.isFinite(cAudit?.revision)
       const cRev = cGraph.parsed?.revision ?? cGraph.parsed?.canvas?.revision ?? 0
       const cMut = await callTool('mutate_canvas_graph', {
         expectedRevision: cRev,
@@ -7202,6 +7327,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           !tk2.isError &&
           !cmpTakes.isError &&
           !cGraph.isError &&
+          cAuditOk &&
           !cMut.isError &&
           !lintOk.isError &&
           !batchDry.isError &&
@@ -7279,6 +7405,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           engStatus.parsed?.code === 'ENGINE_NOT_CONFIGURED' &&
           !engVersions.isError &&
           Number(engVersions.parsed?.count ?? 0) >= 1 &&
+          ['cu128', 'cu134'].includes(engVersions.parsed?.cudaRecommendation?.variant) &&
+          typeof engVersions.parsed?.cudaRecommendation?.reasonZh === 'string' &&
+          typeof engVersions.parsed?.cudaRecommendation?.reasonEn === 'string' &&
           !engModels.isError &&
           Number(engModels.parsed?.count ?? 0) >= 1 &&
           !engDownloadGate.isError &&
@@ -7318,6 +7447,59 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           wrkFreeAll.parsed?.ok === true,
         `recipes=${engRecipes.parsed?.code || engRecipes.parsed?.ok} freeAll=${wrkFreeAll.parsed?.freedCount}`
       )
+      // v2.12.x model residency policy + DC-F18 lossless latent/early-stop validation
+      const resInvalid = await callTool('manage_tela_workers', { action: 'set_residency', residencyMode: 'invalid_mode' }, '', {
+        expectError: true,
+        errorPattern: /Invalid residency mode/
+      })
+      const resSet = await callTool('manage_tela_workers', {
+        action: 'set_residency',
+        residencyMode: 'keep_resident',
+        maxResidentSlots: 2,
+        idleSeconds: 300,
+        unloadGranularity: 'soft'
+      })
+      const resList = await callTool('manage_tela_workers', { action: 'list' })
+      const stitchBad = await callTool('render_shot_draft', { shotId: shot1Id, stitchLatents: ['no_such_file.safetensors'] }, '', {
+        expectError: true,
+        errorPattern: /segment not found/
+      })
+      const stopBad = await callTool('render_shot_draft', { shotId: shot1Id, stopAfterStep: 99 }, '', {
+        expectError: true,
+        errorPattern: /stopAfterStep must be/
+      })
+      const resumeBad = await callTool('render_shot_draft', { shotId: shot1Id, resumeFromLatent: 'no_such.safetensors', resumeStep: 2 }, '', {
+        expectError: true,
+        errorPattern: /resumeFromLatent file not found/
+      })
+      const pnaDraft = await callTool('render_shot_draft', { shotId: shot1Id, prefixNoiseAug: 0.1 }, '', {
+        expectError: true,
+        errorPattern: /ENGINE_NOT_CONFIGURED|not configured/i
+      })
+      const batchResOff = await callTool('batch_render_shots', { dryRun: true, residencyMode: 'off' })
+      assertCheck(
+        'RESIDENCY_V26.set_residency_and_dcf18_validation',
+        resInvalid.isError &&
+          /Invalid residency mode/.test(resInvalid.text) &&
+          !resSet.isError &&
+          resSet.parsed?.ok === true &&
+          resSet.parsed?.residency?.mode === 'keep_resident' &&
+          resSet.parsed?.residency?.maxResidentSlots === 2 &&
+          resSet.parsed?.residency?.idleSeconds === 300 &&
+          resList.parsed?.residency?.mode === 'keep_resident' &&
+          stitchBad.isError &&
+          /ENGINE_NOT_CONFIGURED/.test(stitchBad.text) &&
+          stopBad.isError &&
+          /ENGINE_NOT_CONFIGURED/.test(stopBad.text) &&
+          resumeBad.isError &&
+          /ENGINE_NOT_CONFIGURED/.test(resumeBad.text) &&
+          pnaDraft.isError &&
+          /ENGINE_NOT_CONFIGURED/.test(pnaDraft.text) &&
+          !batchResOff.isError &&
+          batchResOff.parsed?.dryRun === true,
+        `resMode=${resSet.parsed?.residency?.mode} slots=${resSet.parsed?.residency?.maxResidentSlots} stitch=${String(stitchBad.text).slice(0,80)} stop=${String(stopBad.text).slice(0,80)} resume=${String(resumeBad.text).slice(0,80)} pna=${String(pnaDraft.text).slice(0,80)} batchDry=${batchResOff.parsed?.dryRun} batchErr=${String(batchResOff.text).slice(0,80)}`
+      )
+
       // v2.4.0 Download manager & queue actions (#135 manage_engine + #66 model_manager)
       const meListDl = await callTool('manage_engine', { action: 'list_downloads' })
       const mePauseDl = await callTool('manage_engine', { action: 'pause_download' })
@@ -7449,7 +7631,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           dep?.deprecated === true &&
           dep?.old_name === oldName &&
           dep?.renamed_to === targetName &&
-          dep?.remove_in === 'v3.0.0'
+          dep?.remove_in === 'v4.0.0'
         if (!ok) failedAliasList.push(`${oldName}(err=${res.isError})`)
       }
       assertCheck(
@@ -7623,6 +7805,62 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         'V210_OPENTV_PLUS.providers_series_bible_templates24_and_adapt_sheet',
         provOk && sbOk && tplOk,
         `prov=${provOk} sb=${sbOk} tpl24=${tplList24.parsed?.builtinCount} remix=${!tplRemix.isError} feed=${tplFeed.parsed?.importedCount} sheet=${Boolean(adpVid.parsed?.contactSheetPath)}`
+      )
+    }
+
+    // Canvas CLI read-only discovery and side-effect-free image planning
+    {
+      const cliStatus = await callTool('manage_providers', { action: 'canvas_cli', operation: 'status' })
+      const available = cliStatus.parsed?.available === true
+      const cliModels = available ? await callTool('manage_providers', { action: 'canvas_cli', operation: 'models', type: 'image' }) : null
+      const firstModel = cliModels?.parsed?.items?.[0]
+      const t2iMode = firstModel?.modes?.find((mode) => mode.name === 't2i') || firstModel?.modes?.[0]
+      const resolution = t2iMode?.flags?.find((flag) => flag.flag === '--resolution')?.values?.[0] || '2K'
+      const ratio = t2iMode?.flags?.find((flag) => flag.flag === '--ratio')?.values?.[0] || '16:9'
+      const cliDry = available ? await callTool('manage_providers', {
+        action: 'canvas_cli', operation: 'create_image',
+        name: 'MCP Canvas dry run', mode: 't2i', prompt: 'A technical illustration for local validation',
+        model: firstModel?.model || 'seedream_5.5', resolution, ratio, dryRun: true
+      }) : null
+      const dryOk = !available || (
+        !cliModels.isError && !cliDry.isError && Array.isArray(cliModels.parsed?.items) && cliModels.parsed.items.length > 0 &&
+        cliDry.parsed?.dryRun === true && Array.isArray(cliDry.parsed?.sideEffects) && cliDry.parsed.sideEffects.length === 0
+      )
+      assertCheck(
+        'CANVAS_CLI.status_models_and_dry_run',
+        !cliStatus.isError && dryOk,
+        `available=${available} models=${cliModels?.parsed?.items?.length || 0} dryRun=${cliDry?.parsed?.dryRun} sideEffects=${cliDry?.parsed?.sideEffects?.length ?? 'n/a'}`
+      )
+      const cliImageDry = available ? await callTool('generate_asset_image', {
+        kind: 'scene', name: 'MCP Canvas route dry run', task: 't2i',
+        prompt: 'A technical illustration for route validation',
+        model: 'canvas_cli', cliModel: firstModel?.model || 'seedream_5.5', resolution, aspectRatio: ratio, dryRun: true
+      }) : null
+      assertCheck(
+        'CANVAS_CLI.generate_asset_image_dry_run',
+        !available || (!cliImageDry.isError && cliImageDry.parsed?.dryRun === true && cliImageDry.parsed?.model === 'canvas_cli'),
+        `available=${available} dryRun=${cliImageDry?.parsed?.dryRun} model=${cliImageDry?.parsed?.model}`
+      )
+      const presetDryRuns = []
+      for (const [presetId, canonicalModel] of [
+        ['canvas_cli_5_0_pro', 'seedream_5.0_pro'],
+        ['canvas_cli_5_0_lite', 'seedream_5.0_lite']
+      ]) {
+        const result = available ? await callTool('generate_asset_image', {
+          kind: 'scene', name: `MCP ${presetId} dry run`, task: 't2i',
+          prompt: 'A technical illustration for preset validation',
+          model: presetId, resolution: '2k', aspectRatio: '16:9', dryRun: true
+        }) : null
+        presetDryRuns.push({ presetId, canonicalModel, result })
+      }
+      assertCheck(
+        'CANVAS_CLI.image_5_0_pro_and_lite_presets_dry_run',
+        !available || presetDryRuns.every(({ presetId, canonicalModel, result }) =>
+          !result.isError && result.parsed?.dryRun === true &&
+          result.parsed?.model === presetId &&
+          JSON.stringify(result.parsed).includes(canonicalModel)
+        ),
+        presetDryRuns.map(({ presetId, result }) => `${presetId}:ok=${!result?.isError},dry=${result?.parsed?.dryRun},model=${result?.parsed?.model}`).join(' | ')
       )
     }
 
@@ -7947,7 +8185,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       const rkRes = await callTool('manage_takes', {
         shotId: v23ShotId,
         action: 'rank',
-        weights_path: weightsPath
+        weights_path: weightsPath,
+        identityAudit: true,
+        identityMaxFrames: 3
       })
       const rankedArr = Array.isArray(rkRes.parsed?.ranked) ? rkRes.parsed.ranked : (Array.isArray(rkRes.parsed?.takes) ? rkRes.parsed.takes : [])
       const hasCleanStretch = rankedArr.length >= 2 && Boolean(rankedArr[0]?.cleanStretch)
@@ -7972,10 +8212,26 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       const memRecurring =
         mem2.parsed?.recurring === true ||
         (Array.isArray(mem2.parsed?.recurringKinds) && mem2.parsed.recurringKinds.includes('identity_drift'))
+      const mem3 = await callTool('manage_takes', {
+        shotId: v23ShotId,
+        action: 'review_memory',
+        issues: [{ kind: 'identity', severity: 'warning', note: 'Face drifts third time' }],
+        applyRepair: true,
+        maxAttempts: 2
+      })
+      const repairProtocolOk =
+        mem2.parsed?.dryRun === true &&
+        mem2.parsed?.repairPlan?.maxAttempts === 2 &&
+        mem3.parsed?.code === 'retry_budget_exhausted' &&
+        mem3.parsed?.repairApplied === false
       const memStrategy = String(mem2.parsed?.recommendedStrategy || '')
+      const identityAuditOk =
+        Boolean(rkRes.parsed?.identityAudits?.['V23-TK1']?.status) &&
+        rkRes.parsed?.identityAuditStale === false &&
+        Boolean(rkRes.parsed?.identityAudits?.['V23-TK1']?.consistencySource)
       const rankMemOk =
         !rkRes.isError &&
-        rkRes.parsed?.ok === true &&
+        rkRes.parsed?.ok === true && identityAuditOk && repairProtocolOk &&
         hasCleanStretch &&
         !pickRes.isError &&
         pickRes.parsed?.ok === true &&
@@ -9085,11 +9341,764 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       assertCheck(
         'MANAGE_DELIVERY_PACK.beat_onset_blind_plaque_dual_and_covers',
         dpOk,
-        `cuts=${beatApply.parsed?.cut_count ?? 0} bad=${dpBad.parsed?.verdict} plaque=${dpPlaque.parsed?.placed} dual=${!dpDual.isError} covers=${dpCov.parsed?.cover_count ?? 0}`
+        `cuts=${beatApply.parsed?.cut_count ?? 0} bad=${dpBad.parsed?.verdict} plaque=${dpPlaque.parsed?.placed} dual=${!dpDual.isError} dualErr=${dpDual.text.slice(0, 240)} covers=${dpCov.parsed?.cover_count ?? 0}`
       )
     }
 
-    // 13. Mandatory Hard Gate: 100% of all 148 advertised MCP tools MUST be called & verified
+    // 12z. OpenTV-parity new tools: consistencyLock, multi-canvas documents & rough-cut stitch over HTTP MCP
+    {
+      const lockPresets = await callTool('manage_consistency_lock', { action: 'presets' })
+      const lockImg = join(outDir, 'e2e_lock_char.jpg')
+      writeFileSync(lockImg, readFileSync(coffeePath))
+      const lockImp = await callTool('import_asset', {
+        path: lockImg, kind: 'character', name: 'E2E Lock Detective', prompt: 'short silver hair and navy detective trench coat'
+      })
+      const lockAssetId = lockImp.parsed?.assetId || ''
+      await callTool('manage_consistency_lock', {
+        action: 'set', locked: true, characterIds: [lockAssetId],
+        stylePreset: 'guofeng_cyber_comic', palettePreset: 'ink_crimson_gold',
+        voiceBindings: { Detective: 'fixed_voice_det_01' }
+      })
+      const lockPrev = await callTool('manage_consistency_lock', {
+        action: 'preview', mode: 'ref2va', prompt: 'Running through a rainy rooftop at night', speaker: 'Detective'
+      })
+      const lockPreviewRefs = Array.isArray(lockPrev.parsed?.refAssetIds) ? lockPrev.parsed.refAssetIds : []
+      await callTool('manage_consistency_lock', { action: 'clear' })
+      assertCheck(
+        'PARITY_HTTP.manage_consistency_lock_presets_and_injection',
+        !lockPresets.isError &&
+          (lockPresets.parsed?.stylePresets?.length || 0) >= 6 &&
+          (lockPresets.parsed?.palettePresets?.length || 0) >= 6 &&
+          !lockPrev.isError && lockPrev.parsed?.promptInjected === true &&
+          String(lockPrev.parsed?.effectivePrompt || '').includes('Guofeng cyberpunk anime') &&
+          String(lockPrev.parsed?.effectivePrompt || '').includes('silver hair') &&
+          lockPreviewRefs.includes(lockAssetId) &&
+          lockPrev.parsed?.lockedVoiceId === 'fixed_voice_det_01' &&
+          lockPrev.parsed?.legacyFallback === true &&
+          lockPrev.parsed?.referenceBudget?.ok === true &&
+          (lockPrev.parsed?.resolvedBindings?.length || 0) === 1,
+        `stylePresets=${lockPresets.parsed?.stylePresets?.length || 0} refs=${lockPreviewRefs.length} voice=${lockPrev.parsed?.lockedVoiceId || ''} budget=${lockPrev.parsed?.referenceBudget?.requested || 0}`
+      )
+    }
+
+    {
+      const docs0 = await callTool('manage_canvas_documents', { action: 'list' })
+      const origDocId = docs0.parsed?.activeDocId || ''
+      const origDocCount = Array.isArray(docs0.parsed?.docs) ? docs0.parsed.docs.length : 0
+      const createdDoc = await callTool('manage_canvas_documents', { action: 'create', name: 'MCP Ep2 Canvas', cloneCurrent: false })
+      const newDocId = createdDoc.parsed?.docId || ''
+      const docsMid = await callTool('manage_canvas_documents', { action: 'list' })
+      await callTool('manage_canvas_documents', { action: 'rename', docId: newDocId, name: 'MCP Ep2 Renamed' })
+      await callTool('manage_canvas_documents', { action: 'switch', docId: origDocId })
+      await callTool('manage_canvas_documents', { action: 'delete', docId: newDocId })
+      const docsEnd = await callTool('manage_canvas_documents', { action: 'list' })
+      assertCheck(
+        'PARITY_HTTP.manage_canvas_documents_crud_and_restore',
+        !docs0.isError && !createdDoc.isError && Boolean(newDocId) && newDocId !== origDocId &&
+          docs0.parsed?.docs?.[0] && createdDoc.parsed?.activeDocId === newDocId &&
+          (docsMid.parsed?.docs?.length || 0) === origDocCount + 1 &&
+          (docsEnd.parsed?.docs?.length || 0) === origDocCount &&
+          docsEnd.parsed?.activeDocId === origDocId,
+        `orig=${origDocCount} mid=${docsMid.parsed?.docs?.length || 0} end=${docsEnd.parsed?.docs?.length || 0}`
+      )
+    }
+
+    {
+      const ffBin = resolve(REPO_ROOT, 'third_party', 'ffmpeg', 'bin', 'ffmpeg.exe')
+      const rcA = join(outDir, 'http_rc_a.mp4')
+      const rcB = join(outDir, 'http_rc_b.mp4')
+      execFileSync(ffBin, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'testsrc2=duration=1.2:size=320x180:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2:sample_rate=48000', '-c:v', 'libopenh264', '-b:v', '1M', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', rcA], { stdio: 'ignore' })
+      execFileSync(ffBin, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'testsrc2=duration=1.2:size=320x180:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=620:duration=1.2:sample_rate=48000', '-c:v', 'libopenh264', '-b:v', '1M', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', rcB], { stdio: 'ignore' })
+      const sA = await callTool('add_shot', { title: 'HTTP RC Shot A', dialogue: 'Alpha rough cut line A', prompt: 'cinematic wide shot of ocean waves at dawn' })
+      const sB = await callTool('add_shot', { title: 'HTTP RC Shot B', dialogue: 'Beta rough cut line B', prompt: 'close up portrait turning toward camera light' })
+      const shotAId = sA.parsed?.shotId || ''
+      const shotBId = sB.parsed?.shotId || ''
+      await callTool('manage_takes', { shotId: shotAId, action: 'add', take: { outputPath: rcA, durationSec: 1.2, hasAudio: true } })
+      await callTool('manage_takes', { shotId: shotBId, action: 'add', take: { outputPath: rcB, durationSec: 1.2, hasAudio: true } })
+      const rc = await callTool('stitch_rough_cut', {
+        shotIds: [shotAId, shotBId], width: 480, height: 270, bgmPath: rcA, bgmVolume: 0.25, subtitles: true
+      })
+      const rcOut = rc.parsed?.outputPath || ''
+      const rcSrt = rc.parsed?.srtPath || ''
+      const srtTxt = existsSync(rcSrt) ? readFileSync(rcSrt, 'utf8') : ''
+      await callTool('delete_asset', { assetId: rc.parsed?.assetId || '' })
+      await callTool('delete_shots', { shotIds: [shotAId, shotBId].filter(Boolean) })
+      assertCheck(
+        'PARITY_HTTP.stitch_rough_cut_bgm_srt_and_asset_library',
+        !rc.isError && rc.parsed?.ok === true && rc.parsed?.shotCount === 2 &&
+          rc.parsed?.bgmIncluded === true && rc.parsed?.subtitleTrack === true &&
+          Number(rc.parsed?.durationSec || 0) > 1.8 &&
+          existsSync(rcOut) && existsSync(rcSrt) &&
+          srtTxt.includes('Alpha rough cut line A') && srtTxt.includes('Beta rough cut line B') &&
+          Boolean(rc.parsed?.assetId) && existsSync(rcOut),
+        `dur=${(rc.parsed?.durationSec || 0).toFixed?.(2)} enc=${rc.parsed?.encoder || ''}`
+      )
+    }
+
+    {
+      const bible = {
+        kind: 'history', title: 'HTTP History Workflow', targetDurationSec: 60,
+        aspectRatio: '21:9', musicCulture: 'jawa', requirePilotApproval: true,
+        aiDisclosure: 'AI illustration; dramatized dialogue; approximate procedural music.',
+        sources: [{ id: 'archive', title: 'Archive reference', url: 'https://example.org/archive' }],
+        claims: [{ id: 'dated-event', text: 'A documented event.', sourceIds: ['archive'] }],
+        scenes: [
+          { id: 'hook', kind: 'narration', role: 'hook', title: 'Storm', text: 'A ship strikes the reef.', visualPrompt: 'A ship strikes a reef in a storm, cinematic wide shot.', mood: 'storm' },
+          { id: 'captain', kind: 'dialogue', role: 'introduction', title: 'Captain', text: 'We sail home', speaker: 'Captain', characters: ['Captain'], visualPrompt: 'The captain looks toward the harbor.', mood: 'calm' },
+          { id: 'aftermath', kind: 'silence', role: 'effect', title: 'Aftermath', text: 'Dawn', visualPrompt: 'A quiet shoreline at dawn.', mood: 'lament' }
+        ]
+      }
+      await callTool('new_project', { mode: 'studio', title: 'HTTP History Empty', width: 1680, height: 720, fps: 24 })
+      const histEmpty = await callTool('manage_history_film', { action: 'status' })
+      const histBad = await callTool('manage_history_film', {
+        action: 'upsert_bible', confirmApply: true,
+        bible: { ...bible, sources: [], claims: [{ id: 'unsupported', text: 'No source', sourceIds: [] }] }
+      }, '', { expectError: true, errorPattern: /MISSING_FACT_SOURCE/ })
+      const histForged = await callTool('manage_history_film', {
+        action: 'upsert_bible', confirmApply: true,
+        bible: { ...bible, pilotApproval: { approved: true, shotId: 'forged', takeId: 'forged', outputPath: sampleVidPath } }
+      })
+      const histForgedAudit = await callTool('manage_history_film', { action: 'audit', requirePilot: true })
+      const histBadTemplate = await callTool('manage_templates', {
+        action: 'instantiate', templateId: 'tpl_history_film_21x9',
+        workflowInputs: { bibleJson: '{broken', targetDurationSec: 60, musicCulture: 'jawa' }
+      })
+      const histTemplate = await callTool('manage_templates', {
+        action: 'instantiate', templateId: 'tpl_history_film_21x9',
+        workflowInputs: { bibleJson: JSON.stringify(bible), targetDurationSec: 60, musicCulture: 'jawa', requirePilotApproval: true }
+      })
+      assertCheck(
+        'HISTORY_FILM_V1.http_sources_template_and_atomic_validation',
+        histEmpty.parsed?.ok === true && Object.keys(histEmpty.parsed?.historyFilm || {}).length === 0 &&
+          histBad.isError && /MISSING_FACT_SOURCE/.test(histBad.text) &&
+          histForged.parsed?.ok === true && Number(histForgedAudit.parsed?.errorCount) > 0 &&
+          histBadTemplate.parsed?.ok === false &&
+          histTemplate.parsed?.ok === true && histTemplate.parsed?.shotCount === 3,
+        `bad=${histBad.text.slice(0, 100)} template=${histTemplate.parsed?.shotCount}`
+      )
+
+      const histAudit = await callTool('manage_history_film', { action: 'audit' })
+      const histBuild = await callTool('manage_history_film', { action: 'build', confirmApply: true, resetProject: true })
+      const histPlan = await callTool('manage_history_film', { action: 'plan' })
+      const histShots = (await callTool('list_shots', {})).parsed?.shots || []
+      const pilotShot = histShots.find((shot) => shot.dialogue === 'We sail home')
+      const histJobsBefore = await callTool('get_job_queue', {})
+      const histGate = await callTool('batch_render_shots', { dryRun: false, tier: 'draft' }, '', {
+        expectError: true, errorPattern: /PILOT_APPROVAL_REQUIRED/
+      })
+      const histJobsAfter = await callTool('get_job_queue', {})
+      const histTake = await callTool('manage_takes', {
+        shotId: pilotShot?.id || '', action: 'add',
+        take: { id: 'history-http-pilot', outputPath: sampleVidPath, durationSec: 2, hasAudio: true }
+      })
+      const histWrongWords = await callTool('manage_history_film', {
+        action: 'approve_pilot', shotId: pilotShot?.id || '', takeId: 'history-http-pilot',
+        approved: true, transcript: 'an unrelated voyage'
+      }, '', { expectError: true, errorPattern: /PILOT_DIALOGUE_MISMATCH/ })
+      const histApproval = await callTool('manage_history_film', {
+        action: 'approve_pilot', shotId: pilotShot?.id || '', takeId: 'history-http-pilot',
+        approved: true, transcript: 'We sail home', actualCostUsd: 0.12
+      })
+      const histApprovedAudit = await callTool('manage_history_film', { action: 'audit', requirePilot: true })
+      const histApprovedGate = await callTool('batch_render_shots', { dryRun: false, tier: 'draft' }, '', {
+        expectError: true, errorPattern: /ENGINE_NOT_CONFIGURED/
+      })
+      const histMusic = await callTool('manage_history_film', { action: 'music' })
+      assertCheck(
+        'HISTORY_FILM_V1.http_real_pilot_gate_schedule_and_music',
+        histAudit.parsed?.errorCount === 0 && histBuild.parsed?.shotCount === 3 &&
+          histPlan.parsed?.totalDurationSec === 60 && Boolean(pilotShot?.id) &&
+          histGate.isError && /PILOT_APPROVAL_REQUIRED/.test(histGate.text) &&
+          JSON.stringify(histJobsBefore.parsed) === JSON.stringify(histJobsAfter.parsed) &&
+          histTake.parsed?.ok === true && histWrongWords.isError &&
+          histApproval.parsed?.pilotApproval?.approved === true &&
+          histApproval.parsed?.pilotApproval?.actualCostUsd === 0.12 &&
+          histApprovedAudit.parsed?.errorCount === 0 && histApprovedGate.isError &&
+          /ENGINE_NOT_CONFIGURED/.test(histApprovedGate.text) &&
+          histMusic.parsed?.musicCulture === 'jawa' && histMusic.parsed?.scenes?.length === 3 &&
+          /Approximate procedural/.test(histMusic.parsed?.approximation || ''),
+        `shots=${histShots.length} gate=${histGate.text.slice(0, 100)} approved=${histApproval.text.slice(0, 160)} after=${histApprovedGate.text.slice(0, 100)}`
+      )
+
+      const wavResults = []
+      for (const culture of ['jawa', 'sunda', 'minang']) {
+        const outputPath = join(outDir, `history_${culture}.wav`)
+        const rendered = await callTool('manage_music_studio', {
+          action: 'render_regional_score', culture, target_duration_sec: 1.5, output_path: outputPath,
+          scenes: [{ id: 'silence', kind: 'silence', startSec: 0, endSec: 1.5, speechStartSec: 0, speechEndSec: 0, melodyStartSec: 0 }]
+        })
+        const bytes = existsSync(outputPath) ? readFileSync(outputPath) : Buffer.alloc(0)
+        wavResults.push({ rendered, bytes, outputPath, culture })
+      }
+      const musicLib = await callTool('manage_music_studio', { action: 'list_library' })
+      const wavOk = wavResults.every(({ rendered, bytes, outputPath, culture }) =>
+        !rendered.isError && rendered.parsed?.ok === true && rendered.parsed?.culture === culture && Boolean(rendered.parsed?.assetId) &&
+          rendered.parsed?.outputPath === outputPath && rendered.parsed?.sampleRate === 48000 &&
+          rendered.parsed?.channels === 2 && rendered.parsed?.engineId === 'directcut_regional_pcm' &&
+          Number(rendered.parsed?.peak) > 0.01 && Number(rendered.parsed?.peak) < 0.95 &&
+          bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.length === 44 + Math.round(1.5 * 48000) * 4 &&
+          bytes.subarray(44).some((value) => value !== 0) &&
+          musicLib.parsed?.tracks?.some((track) => track.filePath === outputPath)
+      )
+      const histRoughCut = await callTool('stitch_rough_cut', {
+        shotIds: [pilotShot?.id || ''], width: 320, height: 180,
+        bgmPath: wavResults[0].outputPath, bgmVolume: 0.2, subtitles: true
+      })
+      assertCheck(
+        'HISTORY_FILM_V1.http_real_wav_music_library_and_rough_cut',
+        wavOk && !histRoughCut.isError && histRoughCut.parsed?.bgmIncluded === true &&
+          existsSync(histRoughCut.parsed?.outputPath || ''),
+        `wav=${wavResults.map((item) => `${item.culture}:${item.bytes.length}:${item.rendered.parsed?.error || ''}`).join(',')} rough=${histRoughCut.text.slice(0, 120)}`
+      )
+    }
+
+    // 13. Mandatory Hard Gate: 100% of all 152 advertised MCP tools MUST be called & verified
+    const capDraftDir = join(outDir, 'capcut_http_draft')
+    mkdirSync(capDraftDir, { recursive: true })
+    const capDraftPath = join(capDraftDir, 'draft_content.json')
+    const capDraft = {
+      name: 'MCP CapCut', fps: 30, duration: 5000000,
+      platform: { app_source: 'cc', app_version: '' },
+      canvas_config: { width: 1080, height: 1920, ratio: '9:16' },
+      materials: {
+        videos: [{ id: 'v1', type: 'video', path: sampleVidPath, duration: 4000000, width: 1280, height: 720 }],
+        audios: [],
+        texts: [{ id: 't1', type: 'text', content: '{"text":"MCP 字幕"}', font_size: 56, text_color: '#FFFFFFFF' }],
+        video_effects: [{ id: 'fx1', name: 'Unsupported' }]
+      },
+      tracks: [
+        { id: 'video', type: 'video', segments: [{ id: 'sv1', material_id: 'v1', target_timerange: { start: 1000000, duration: 2000000 }, source_timerange: { start: 500000, duration: 4000000 }, speed: 2, volume: 0.75, extra_material_refs: ['fx1'] }] },
+        { id: 'text', type: 'text', segments: [{ id: 'st1', material_id: 't1', target_timerange: { start: 500000, duration: 2500000 }, source_timerange: { start: 0, duration: 2500000 } }] }
+      ]
+    }
+    writeFileSync(capDraftPath, JSON.stringify(capDraft, null, 2))
+    const capBefore = (await callTool('get_project', {})).parsed
+    const capDry = await callTool('open_project', { path: capDraftDir, dryRun: true })
+    const capAfterDry = (await callTool('get_project', {})).parsed
+    const capOpened = await callTool('open_project', { path: capDraftPath })
+    const capWorkspace = (await callTool('get_workspace_state', {})).parsed
+    const capSourceAfter = JSON.parse(readFileSync(capDraftPath, 'utf8'))
+    assertCheck(
+      'CAPCUT_IMPORT_V1.http_dry_run_import_and_source_readonly',
+      !capDry.isError && capDry.parsed?.importReport?.clipCount === 1 &&
+        JSON.stringify(capBefore?.clips) === JSON.stringify(capAfterDry?.clips) &&
+        !capOpened.isError && capOpened.parsed?.importReport?.captionCount === 1 &&
+        capOpened.parsed?.captions?.overrides?.[0]?.text === 'MCP 字幕' &&
+        capOpened.parsed?.importReport?.warnings?.length >= 1 &&
+        capWorkspace?.project?.file_path === '' && JSON.stringify(capSourceAfter) === JSON.stringify(capDraft),
+      `dry=${capDry.isError} open=${capOpened.isError} path=${capWorkspace?.project?.file_path} warnings=${capOpened.parsed?.importReport?.warnings?.length}`
+    )
+
+    const capExpHashBefore = createHash('sha256').update(readFileSync(capDraftPath)).digest('hex')
+    const capExpOutDir = join(outDir, 'capcut_http_exported_draft')
+    const capExpOutDirNorm = capExpOutDir.replaceAll('\\', '/')
+    await callTool('open_project', { path: capDraftDir })
+    const capRetimed = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'retime', overrideIds: ['st1'], deltaSec: 0.25
+    })
+    const capTextEdited = await callTool('set_captions', {
+      action: 'edit_overrides', operation: 'update_text', overrideId: 'st1', text: 'MCP 导出字幕回读'
+    })
+    const capExported = await callTool('export', {
+      format: 'capcut_draft', output_path: capExpOutDirNorm, target_variant: 'cc'
+    })
+    const capExportDirStat = existsSync(capExpOutDir) ? statSync(capExpOutDir) : null
+    const capExportDup = await callTool('export', {
+      format: 'capcut_draft', output_path: capExpOutDir, target_variant: 'cc'
+    }, '', { expectError: true, errorPattern: /already exists|export failed/i })
+    const capExportConflict = await callTool('export', {
+      format: 'capcut_draft', output_path: join(outDir, 'capcut_http_export_conflict'), target_variant: 'lv'
+    }, '', { expectError: true, errorPattern: /conflicts with imported capcutSource variant|target_variant/i })
+    const capExportLvMismatchOk = capExportConflict.isError === true &&
+      !existsSync(join(outDir, 'capcut_http_export_conflict'))
+    const stagingLeftovers = existsSync(outDir)
+      ? readdirSync(outDir).filter((name) => name.startsWith('.') && name.includes('.tmp-'))
+      : []
+    const capReimported = await callTool('open_project', { path: capExpOutDir })
+    const capReimportProj = (await callTool('get_project', {})).parsed
+    const capReimportClip = capReimportProj?.clips?.find((clip) => clip.id === 'sv1')
+    const capReimportCaption = capReimportProj?.captions?.overrides?.find((ov) => ov.id === 'st1')
+    const capHashAfterExport = createHash('sha256').update(readFileSync(capDraftPath)).digest('hex')
+    const capOutEntries = existsSync(capExpOutDir) ? readdirSync(capExpOutDir).sort() : []
+    const capMainRel = String(capExported.parsed?.report?.mainFile || 'draft_content.json').replace(/\\/g, '/')
+    const capMainOutPath = join(capExpOutDir, capMainRel)
+    const capExportContentRaw = existsSync(capMainOutPath)
+      ? readFileSync(capMainOutPath, 'utf8') : ''
+    const capExportMetaRaw = existsSync(join(capExpOutDir, 'draft_meta_info.json'))
+      ? readFileSync(join(capExpOutDir, 'draft_meta_info.json'), 'utf8') : ''
+    const capMetaOut = capExportMetaRaw ? JSON.parse(capExportMetaRaw) : null
+    const capSrcMetaRaw = existsSync(join(capDraftDir, 'draft_meta_info.json'))
+      ? JSON.parse(readFileSync(join(capDraftDir, 'draft_meta_info.json'), 'utf8')) : null
+    const capNormAbs = (p) => resolve(String(p || '')).replace(/\\/g, '/').toLowerCase()
+    assertCheck(
+      'CAPCUT_EXPORT_V1.http_export_reimport_and_source_readonly',
+      !capRetimed.isError && !capTextEdited.isError &&
+        !capExported.isError && capExported.parsed?.status === 'done' &&
+        capExported.parsed?.format === 'capcut_draft' &&
+        typeof capExported.parsed?.file === 'string' &&
+        capExported.parsed?.file === capExported.parsed?.draft_dir &&
+        capExported.parsed?.file === capExpOutDirNorm &&
+        Boolean(capExportDirStat?.isDirectory()) &&
+        existsSync(capMainOutPath) &&
+        capOutEntries.includes('draft_meta_info.json') &&
+        capOutEntries.includes('capcut-export-report.json') &&
+        capOutEntries.every((n) => !n.includes('.tmp-')) &&
+        capMetaOut?.draft_fold_path && capNormAbs(capMetaOut.draft_fold_path) === capNormAbs(capExpOutDir) &&
+        Boolean(capMetaOut?.draft_id) && (!capSrcMetaRaw?.draft_id || capMetaOut.draft_id !== capSrcMetaRaw.draft_id) &&
+        !capExportContentRaw.includes('$dc_capcut_path:') &&
+        !capExportMetaRaw.includes('$dc_capcut_path:') &&
+        !capExportContentRaw.includes('##_draftpath_placeholder_') &&
+        capExported.parsed?.report?.variant === 'cc' &&
+        capExported.parsed?.report?.nativeReadback === 'unverified' &&
+        capExported.parsed?.roundtrip?.ok === true &&
+        capExportDup.isError === true && capExportLvMismatchOk &&
+        stagingLeftovers.length === 0 &&
+        !capReimported.isError && capReimported.parsed?.sourceFormat === 'capcut_draft' &&
+        Boolean(capReimportClip) && Math.abs(Number(capReimportClip?.start ?? -1) - 1.0) < 1e-3 &&
+        capReimportCaption?.text === 'MCP 导出字幕回读' &&
+        Math.abs(Number(capReimportCaption?.at ?? -1) - 0.75) < 1e-3 &&
+        Math.abs(Number(capReimportCaption?.end ?? -1) - 3.25) < 1e-3 &&
+        capExpHashBefore === capHashAfterExport,
+      `exp=${capExported.isError} file=${capExported.parsed?.file} dup=${capExportDup.isError} conflict=${capExportConflict.isError} reimp=${capReimported.isError} text=${capReimportCaption?.text} at=${capReimportCaption?.at} capOut=${capOutEntries.join(',')} tmp=${stagingLeftovers.join(',')}`
+    )
+    await callTool('open_project', { path: capDraftDir })
+
+    const capT12Tools = await rpcQuery('groups=all', 'tools/list', {})
+    const capT12ToolList = capT12Tools.data?.result?.tools || []
+    const capT12SetCap = capT12ToolList.find((t) => t.name === 'set_captions')
+    const capT12RepType = capT12SetCap?.inputSchema?.properties?.replace?.type
+    const capT12UnionOk = Array.isArray(capT12RepType) && capT12RepType.includes('string') && capT12RepType.includes('boolean')
+    const capT12CurOvs = (await callTool('get_project', {})).parsed?.captions?.overrides || []
+    const capT12RepTrue = await callTool('set_captions', {
+      replace: true,
+      overrides: capT12CurOvs.map((o, i) => (i === 0 ? { ...o, t12FlatTag: { marker: 'flat-ok' } } : o))
+    })
+    const capT12AfterRep = (await callTool('get_project', {})).parsed?.captions?.overrides || []
+    const capT12FirstAfter = capT12AfterRep.find((o) => o.id === capT12CurOvs[0]?.id) || capT12AfterRep[0]
+    assertCheck(
+      'CAPCUT_T12.http_replace_union_schema_and_flat_bag_roundtrip',
+      capT12UnionOk && !capT12RepTrue.isError &&
+        Boolean(capT12FirstAfter?.t12FlatTag && capT12FirstAfter.t12FlatTag.marker === 'flat-ok') &&
+        !('extra_fields' in (capT12FirstAfter || {})) &&
+        Array.isArray(capT12RepTrue.parsed?.captions?.overrides),
+      `union=${capT12UnionOk} type=${JSON.stringify(capT12RepType)} err=${capT12RepTrue.isError} flat=${Boolean(capT12FirstAfter?.t12FlatTag)}`
+    )
+
+    // Task 10: encrypted draft isolation adapter over HTTP (default plaintext_only stays zero-probe).
+    const capEncFixtureDir = join(REPO_ROOT, 'samples', 'cases', 'capcut', 'fixtures', 'jianying_9_0_draft_info_primary')
+    const capEncTxtPath = join(capEncFixtureDir, 'draft_content.json.txt')
+    const capEncInfoPath = join(capEncFixtureDir, 'draft_info.json')
+    const shaOfFile = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
+    const capEncFixtureEntriesBefore = readdirSync(capEncFixtureDir).sort()
+    const capEncTxtShaBefore = shaOfFile(capEncTxtPath)
+    const capEncInfoShaBefore = shaOfFile(capEncInfoPath)
+    const capEncDefaultDry = await callTool('open_project', { path: capEncFixtureDir, dryRun: true })
+    const capEncBadMode = await callTool(
+      'open_project',
+      { path: capEncFixtureDir, dryRun: true, encryptedDraft: { mode: 'not_a_mode' } },
+      '',
+      { expectError: true, errorPattern: /ENCRYPTED_DRAFT_MODE_INVALID/ }
+    )
+    const capEncNoEngine = await callTool(
+      'open_project',
+      {
+        path: capEncTxtPath,
+        dryRun: true,
+        encryptedDraft: { mode: 'require', engineDir: join(outDir, 'http_nonexistent_engine_dir'), timeoutMs: 30000 }
+      },
+      '',
+      { expectError: true, errorPattern: /CAPCUT_CRYPTO_ENGINE_/ }
+    )
+    const capFallbackDir = join(outDir, 'capcut_http_fallback_plaintext')
+    mkdirSync(capFallbackDir, { recursive: true })
+    copyFileSync(capEncTxtPath, join(capFallbackDir, 'draft_content.json'))
+    copyFileSync(capEncInfoPath, join(capFallbackDir, 'draft_info.json'))
+    const capFallbackShaBefore = shaOfFile(join(capFallbackDir, 'draft_content.json'))
+    const capAutoFallbackDry = await callTool('open_project', {
+      path: capFallbackDir,
+      dryRun: true,
+      encryptedDraft: { mode: 'auto', engineDir: join(outDir, 'http_missing_engine_for_fallback'), timeoutMs: 30000 }
+    })
+    const capFloatTimeout = await callTool(
+      'open_project',
+      { path: capFallbackDir, dryRun: true, encryptedDraft: { mode: 'auto', timeoutMs: 12.5 } },
+      '',
+      { expectError: true, errorPattern: /ENCRYPTED_DRAFT_OPTIONS_INVALID/ }
+    )
+    const capFallbackEnc = capAutoFallbackDry.parsed?.importReport?.encryption || {}
+    const capFallbackWarnings = capAutoFallbackDry.parsed?.importReport?.warnings || []
+    const capFirstAttempts = capAutoFallbackDry.parsed?.importReport?.candidateAttempts?.[0]?.attempts || []
+    const capFallbackDecryptAttempt = capFirstAttempts.find((a) => a.method === 'decrypt') || {}
+    assertCheck(
+      'CAPCUT_CRYPTO_V1.http_default_plaintext_only_zero_decrypt_and_structured_errors',
+      !capEncDefaultDry.isError &&
+        capEncDefaultDry.parsed?.importReport?.encryption?.mode === 'plaintext_only' &&
+        capEncDefaultDry.parsed?.importReport?.encryption?.cryptoStatus === 'not_run' &&
+        capEncDefaultDry.parsed?.importReport?.encryption?.l1 === 'not_run' &&
+        capEncDefaultDry.parsed?.importReport?.encryption?.adapterLaunched === false &&
+        capEncDefaultDry.parsed?.importReport?.encryption?.wasEncrypted === false &&
+        capEncDefaultDry.parsed?.importReport?.encryption?.l2 === 'unpaired' &&
+        capEncDefaultDry.parsed?.importReport?.encryption?.nativeReadback === 'unverified' &&
+        String(capEncDefaultDry.parsed?.importReport?.sourceFile || '').replaceAll('\\', '/').endsWith('/draft_info.json') &&
+        capEncBadMode.isError === true && /ENCRYPTED_DRAFT_MODE_INVALID/.test(capEncBadMode.text) &&
+        capEncNoEngine.isError === true && /CAPCUT_CRYPTO_ENGINE_/.test(capEncNoEngine.text) &&
+        !capAutoFallbackDry.isError &&
+        capFallbackEnc.cryptoStatus === 'failed_fallback' &&
+        capFallbackEnc.l0 === 'degraded' && capFallbackEnc.l1 === 'degraded' &&
+        capFallbackEnc.wasEncrypted === false && capFallbackEnc.adapterLaunched === false &&
+        capFallbackEnc.degraded === true &&
+        (capAutoFallbackDry.parsed?.importReport?.degradedCount || 0) >= 1 &&
+        capFallbackWarnings.some((w) => w.code === 'encrypted_candidate_decrypt_failed') &&
+        capFallbackDecryptAttempt.adapterLaunched === false &&
+        capFallbackDecryptAttempt.adapter != null &&
+        String(capFallbackDecryptAttempt.code || '').startsWith('CAPCUT_CRYPTO_ENGINE_') &&
+        capFloatTimeout.isError === true && /ENCRYPTED_DRAFT_OPTIONS_INVALID/.test(capFloatTimeout.text) &&
+        shaOfFile(join(capFallbackDir, 'draft_content.json')) === capFallbackShaBefore &&
+        shaOfFile(capEncTxtPath) === capEncTxtShaBefore && shaOfFile(capEncInfoPath) === capEncInfoShaBefore,
+      `dryMode=${capEncDefaultDry.parsed?.importReport?.encryption?.mode} badMode=${capEncBadMode.isError} noEng=${capEncNoEngine.isError} fbStatus=${capFallbackEnc.cryptoStatus} fbL1=${capFallbackEnc.l1} floatT=${capFloatTimeout.isError}`
+    )
+
+    if (process.env.DIRECTCUT_JY_ENGINE_DIR && String(process.env.DIRECTCUT_JY_ENGINE_DIR).trim()) {
+      const nestedDir = join(outDir, 'capcut_http_encrypted_nested_draft')
+      const projectPointer = JSON.parse(readFileSync(join(capEncFixtureDir, 'Timelines', 'project.json'), 'utf8'))
+      const mainTlId = projectPointer.main_timeline_id
+      const nestedCipherDir = join(nestedDir, 'Timelines', mainTlId)
+      mkdirSync(nestedCipherDir, { recursive: true })
+      copyFileSync(join(capEncFixtureDir, 'Timelines', 'project.json'), join(nestedDir, 'Timelines', 'project.json'))
+      copyFileSync(capEncTxtPath, join(nestedCipherDir, 'draft_content.json'))
+      copyFileSync(capEncInfoPath, join(nestedDir, 'draft_info.json'))
+      const nestedCipherShaBefore = shaOfFile(join(nestedCipherDir, 'draft_content.json'))
+      const nestedRootPlainShaBefore = shaOfFile(join(nestedDir, 'draft_info.json'))
+
+      const realTxtDry = await callTool('open_project', {
+        path: capEncTxtPath, dryRun: true, encryptedDraft: { mode: 'auto', timeoutMs: 60000 }
+      })
+      const realNestedOpen = await callTool('open_project', {
+        path: nestedDir, encryptedDraft: { mode: 'require', timeoutMs: 60000 }
+      })
+      const realNestedWs = (await callTool('get_workspace_state', {})).parsed
+      const normSrc = String(realNestedOpen.parsed?.importReport?.sourceFile || '').replaceAll('\\', '/')
+      const expectedNestedSuffix = `/Timelines/${mainTlId}/draft_content.json`
+      assertCheck(
+        'CAPCUT_CRYPTO_V1.http_real_open_project_encrypted_draft_decrypt_and_source_readonly',
+        !realTxtDry.isError &&
+          realTxtDry.parsed?.importReport?.encryption?.wasEncrypted === true &&
+          realTxtDry.parsed?.importReport?.encryption?.cryptoStatus === 'decrypted' &&
+          realTxtDry.parsed?.importReport?.encryption?.adapterLaunched === true &&
+          realTxtDry.parsed?.importReport?.encryption?.l0 === 'pass' &&
+          realTxtDry.parsed?.importReport?.encryption?.l1 === 'pass' &&
+          realTxtDry.parsed?.importReport?.encryption?.l2 === 'unpaired' &&
+          realTxtDry.parsed?.importReport?.encryption?.nativeReadback === 'unverified' &&
+          !realNestedOpen.isError &&
+          realNestedOpen.parsed?.sourceFormat === 'capcut_draft' &&
+          realNestedOpen.parsed?.importReport?.encryption?.wasEncrypted === true &&
+          realNestedOpen.parsed?.importReport?.encryption?.cryptoStatus === 'decrypted' &&
+          realNestedOpen.parsed?.importReport?.encryption?.adapterLaunched === true &&
+          realNestedOpen.parsed?.importReport?.encryption?.l0 === 'pass' &&
+          realNestedOpen.parsed?.importReport?.encryption?.l1 === 'pass' &&
+          realNestedOpen.parsed?.importReport?.encryption?.l2 === 'unpaired' &&
+          realNestedOpen.parsed?.importReport?.encryption?.nativeReadback === 'unverified' &&
+          normSrc.endsWith(expectedNestedSuffix) &&
+          realNestedOpen.parsed?.importReport?.captionCount === 1 &&
+          realNestedOpen.parsed?.captions?.overrides?.some((ov) => ov.text === 'smoke-test') === true &&
+          realNestedWs?.project?.file_path === '' &&
+          shaOfFile(join(nestedCipherDir, 'draft_content.json')) === nestedCipherShaBefore &&
+          shaOfFile(join(nestedDir, 'draft_info.json')) === nestedRootPlainShaBefore &&
+          shaOfFile(capEncTxtPath) === capEncTxtShaBefore &&
+          shaOfFile(capEncInfoPath) === capEncInfoShaBefore &&
+          JSON.stringify(readdirSync(capEncFixtureDir).sort()) === JSON.stringify(capEncFixtureEntriesBefore),
+        `txtDryErr=${realTxtDry.isError} openErr=${realNestedOpen.isError} openMsg=${realNestedOpen.text.slice(0, 180)} srcOk=${normSrc.endsWith(expectedNestedSuffix)} caps=${realNestedOpen.parsed?.importReport?.captionCount}`
+      )
+    } else {
+      console.log('[MCP-SelfTest] HTTP real encrypted open_project case not run: DIRECTCUT_JY_ENGINE_DIR is not set')
+    }
+
+    // DC-F32 encrypted capcut_draft output_encryption=encrypted write-back (HTTP).
+    await callTool('open_project', { path: capDraftDir })
+    const capV2PlainDir = join(outDir, 'capcut_v2_http_plain_default')
+    const capV2Plain = await callTool('export', {
+      format: 'capcut_draft', output_path: capV2PlainDir, target_variant: 'cc'
+    })
+    const capV2PlainMain = join(capV2PlainDir, 'draft_content.json')
+    let capV2PlainParsed = null
+    try { capV2PlainParsed = JSON.parse(readFileSync(capV2PlainMain, 'utf8')) } catch { capV2PlainParsed = null }
+    const capV2BadModeDir = join(outDir, 'capcut_v2_http_bad_mode')
+    const capV2BadMode = await callTool('export', {
+      format: 'capcut_draft', output_path: capV2BadModeDir, target_variant: 'cc', output_encryption: 'rot13'
+    }, '', { expectError: true, errorPattern: /output_encryption/ })
+    const capV2TimeoutCases = [
+      ['zero', 0, join(outDir, 'capcut_v2_http_t0')],
+      ['big', 600001, join(outDir, 'capcut_v2_http_tbig')],
+      ['float', 12.5, join(outDir, 'capcut_v2_http_tflt')]
+    ]
+    const capV2TimeoutResults = []
+    for (const [tag, val, dir] of capV2TimeoutCases) {
+      const r = await callTool('export', {
+        format: 'capcut_draft', output_path: dir, target_variant: 'cc', output_encryption: 'encrypted', timeout_ms: val
+      }, '', { expectError: true, errorPattern: /timeout_ms/ })
+      capV2TimeoutResults.push({ tag, isError: r.isError, absent: !existsSync(dir) })
+    }
+    const capV2MissingEngDir = join(outDir, 'capcut_v2_http_missing_engine_out')
+    const capV2MissingEng = await callTool('export', {
+      format: 'capcut_draft', output_path: capV2MissingEngDir, target_variant: 'cc',
+      output_encryption: 'encrypted', engine_dir: join(outDir, 'no_such_engine_dir_v2'), timeout_ms: 30000
+    }, '', { expectError: true, errorPattern: /CAPCUT_CRYPTO_ENGINE_/ })
+    const capV2OutDirLeftovers = readdirSync(outDir).filter((n) => n.startsWith('.') && (n.includes('.tmp') || n.startsWith('.ectmp-')))
+
+    assertCheck(
+      'CAPCUT_CRYPTO_V2.http_schema_plaintext_default_and_encrypted_validation',
+      !capV2Plain.isError &&
+        capV2Plain.parsed?.report?.outputEncryption === undefined &&
+        capV2Plain.parsed?.report?.nativeReadback === 'unverified' &&
+        capV2Plain.parsed?.roundtrip?.ok === true &&
+        Boolean(capV2PlainParsed && Array.isArray(capV2PlainParsed.tracks)) &&
+        capV2BadMode.isError === true && !existsSync(capV2BadModeDir) &&
+        capV2TimeoutResults.every((x) => x.isError && x.absent) &&
+        capV2MissingEng.isError === true && !existsSync(capV2MissingEngDir) &&
+        capV2OutDirLeftovers.length === 0,
+      `plainErr=${capV2Plain.isError} badMode=${capV2BadMode.isError} t=${capV2TimeoutResults.map((x) => `${x.tag}:${x.isError}`).join(',')} missingEng=${capV2MissingEng.isError} left=${capV2OutDirLeftovers.join(',')}`
+    )
+    const capV2ExportTool = capT12ToolList.find((t) => t.name === 'export')
+    const capV2ExpProps = capV2ExportTool?.inputSchema?.properties || {}
+    assertCheck(
+      'CAPCUT_CRYPTO_V2.http_ssot_export_encryption_schema_fields',
+      capV2ExpProps.output_encryption?.type === 'string' &&
+        JSON.stringify(capV2ExpProps.output_encryption?.enum) === JSON.stringify(['plaintext', 'encrypted']) &&
+        capV2ExpProps.engine_dir?.type === 'string' &&
+        capV2ExpProps.adapter_path?.type === 'string' &&
+        capV2ExpProps.timeout_ms?.type === 'integer' &&
+        capV2ExpProps.timeout_ms?.minimum === 1 &&
+        capV2ExpProps.timeout_ms?.maximum === 600000,
+      `tmType=${capV2ExpProps.timeout_ms?.type} min=${capV2ExpProps.timeout_ms?.minimum} max=${capV2ExpProps.timeout_ms?.maximum} enum=${JSON.stringify(capV2ExpProps.output_encryption?.enum)}`
+    )
+
+    // Review item 1: main-process config injection must only fill absent engine_dir/adapter_path keys.
+    const capV2CfgPath = join(userDataDir, 'capcut-crypto-config.json')
+    const capV2CfgEngineDir = join(outDir, 'cfg_sentinel_engine_dir_no_dll')
+    mkdirSync(capV2CfgEngineDir, { recursive: true })
+    const capV2CfgAdapterMissing = join(outDir, 'cfg_sentinel_missing_adapter.exe')
+    writeFileSync(capV2CfgPath, JSON.stringify({
+      engineDir: capV2CfgEngineDir.replaceAll('\\', '/'),
+      adapterPath: capV2CfgAdapterMissing.replaceAll('\\', '/')
+    }, null, 2), 'utf8')
+    const capV2ExplicitEngNumDir = join(outDir, 'capcut_v2_http_eng_num')
+    const capV2ExplicitEngNum = await callTool('export', {
+      format: 'capcut_draft', output_path: capV2ExplicitEngNumDir, target_variant: 'cc',
+      output_encryption: 'encrypted', engine_dir: 123
+    })
+    const capV2ExplicitAdNumDir = join(outDir, 'capcut_v2_http_ad_num')
+    const capV2ExplicitAdNum = await callTool('export', {
+      format: 'capcut_draft', output_path: capV2ExplicitAdNumDir, target_variant: 'cc',
+      output_encryption: 'encrypted', adapter_path: 123
+    })
+    const capV2ExplicitAdEmptyDir = join(outDir, 'capcut_v2_http_ad_empty')
+    const capV2ExplicitAdEmpty = await callTool('export', {
+      format: 'capcut_draft', output_path: capV2ExplicitAdEmptyDir, target_variant: 'cc',
+      output_encryption: 'encrypted', adapter_path: '',
+      engine_dir: join(outDir, 'explicit_missing_engine_for_http').replaceAll('\\', '/')
+    })
+    const capV2RealAdapter = join(REPO_ROOT, 'resources', 'engines', 'jy-draftc', 'jy-draftc.exe').replaceAll('\\', '/')
+    const capV2ExplicitEngEmptyDir = join(outDir, 'capcut_v2_http_eng_empty')
+    const capV2ExplicitEngEmpty = await callTool('export', {
+      format: 'capcut_draft', output_path: capV2ExplicitEngEmptyDir, target_variant: 'cc',
+      output_encryption: 'encrypted', engine_dir: '', adapter_path: capV2RealAdapter
+    })
+    writeFileSync(capV2CfgPath, JSON.stringify({ engineDir: '', adapterPath: '' }, null, 2), 'utf8')
+    assertCheck(
+      'CAPCUT_CRYPTO_V2.http_explicit_config_injection_presence_contract',
+      capV2ExplicitEngNum.isError === true && /engine_dir must be a string/.test(capV2ExplicitEngNum.text) &&
+        !existsSync(capV2ExplicitEngNumDir) &&
+        capV2ExplicitAdNum.isError === true && /adapter_path must be a string/.test(capV2ExplicitAdNum.text) &&
+        !existsSync(capV2ExplicitAdNumDir) &&
+        capV2ExplicitAdEmpty.isError === true && /CAPCUT_CRYPTO_ENGINE_/.test(capV2ExplicitAdEmpty.text) &&
+        !/CAPCUT_CRYPTO_ADAPTER_NOT_FOUND/.test(capV2ExplicitAdEmpty.text) &&
+        !existsSync(capV2ExplicitAdEmptyDir) &&
+        !/CAPCUT_CRYPTO_ENGINE_DLL_MISSING|CAPCUT_CRYPTO_ADAPTER_NOT_FOUND/.test(capV2ExplicitEngEmpty.text),
+      `engNum=${capV2ExplicitEngNum.text.slice(0, 80)} adNum=${capV2ExplicitAdNum.text.slice(0, 80)} adEmpty=${capV2ExplicitAdEmpty.text.slice(0, 100)} engEmptyErr=${capV2ExplicitEngEmpty.isError} engEmpty=${capV2ExplicitEngEmpty.text.slice(0, 100)}`
+    )
+
+    if (process.env.DIRECTCUT_JY_ENGINE_DIR && String(process.env.DIRECTCUT_JY_ENGINE_DIR).trim()) {
+      const capV2OpenPlain = await callTool('open_project', { path: capDraftDir })
+      const capV2BeforeModel = (await callTool('get_project', {})).parsed
+      const capV2SrcShaBefore = shaOfFile(capDraftPath)
+      const capV2EncDir = join(outDir, 'capcut_v2_http_encrypted_draft')
+      const capV2EncNorm = capV2EncDir.replaceAll('\\', '/')
+      const capV2EncExport = await callTool('export', {
+        format: 'capcut_draft', output_encryption: 'encrypted', target_variant: 'cc',
+        output_path: capV2EncNorm, timeout_ms: 120000
+      })
+      const capV2MainRel = String(capV2EncExport.parsed?.report?.mainFile || 'draft_content.json').replace(/\\/g, '/')
+      const capV2MainPath = join(capV2EncDir, capV2MainRel)
+      let capV2CipherPlainJson = false
+      try {
+        const parsedCipher = JSON.parse(readFileSync(capV2MainPath, 'utf8'))
+        capV2CipherPlainJson = Boolean(parsedCipher && typeof parsedCipher === 'object' && Array.isArray(parsedCipher.tracks))
+      } catch {
+        capV2CipherPlainJson = false
+      }
+      let capV2MetaObj = null
+      try { capV2MetaObj = JSON.parse(readFileSync(join(capV2EncDir, 'draft_meta_info.json'), 'utf8')) } catch { capV2MetaObj = null }
+      let capV2ReportDisk = null
+      try { capV2ReportDisk = JSON.parse(readFileSync(join(capV2EncDir, 'capcut-export-report.json'), 'utf8')) } catch { capV2ReportDisk = null }
+
+      const capV2Reopen = await callTool('open_project', {
+        path: capV2EncDir, encryptedDraft: { mode: 'require', timeoutMs: 120000 }
+      })
+      const capV2AfterModel = (await callTool('get_project', {})).parsed
+      const capV2EncRep = capV2EncExport.parsed?.report?.encryption || {}
+      const capV2ReEnc = capV2Reopen.parsed?.importReport?.encryption || {}
+      const capV2LeftoversAfter = readdirSync(outDir).filter((n) => n.startsWith('.') && (n.includes('.tmp') || n.startsWith('.ectmp-')))
+
+      assertCheck(
+        'CAPCUT_CRYPTO_V2.http_real_encrypted_export_and_require_reimport',
+        !capV2OpenPlain.isError && !capV2EncExport.isError && capV2EncExport.parsed?.status === 'done' &&
+          capV2EncExport.parsed?.report?.outputEncryption === 'encrypted' &&
+          capV2EncExport.parsed?.report?.nativeReadback === 'unverified' &&
+          capV2EncExport.parsed?.roundtrip?.ok === true &&
+          capV2EncRep.l2 === 'unpaired' && capV2EncRep.l3 === 'unverified' &&
+          capV2EncRep.metaEncrypted === false && capV2EncRep.documentWasEncrypted === true &&
+          Boolean(capV2EncRep.adapter?.sha256) && Boolean(capV2EncRep.engine?.dllSha256) &&
+          existsSync(capV2MainPath) && capV2CipherPlainJson === false &&
+          Boolean(capV2MetaObj && typeof capV2MetaObj === 'object') &&
+          !JSON.stringify(capV2MetaObj).includes('$dc_capcut_path:') &&
+          capV2ReportDisk?.outputEncryption === 'encrypted' &&
+          !capV2Reopen.isError && capV2Reopen.parsed?.sourceFormat === 'capcut_draft' &&
+          capV2ReEnc.documentWasEncrypted === true && capV2ReEnc.wasEncrypted === true &&
+          capV2ReEnc.metaWasEncrypted === false && capV2ReEnc.l0 === 'pass' && capV2ReEnc.l1 === 'pass' &&
+          capV2ReEnc.l2 === 'unpaired' && capV2ReEnc.l3 === 'unverified' &&
+          capV2Reopen.parsed?.importReport?.nativeReadback === 'unverified' &&
+          (capV2AfterModel?.clips || []).length === (capV2BeforeModel?.clips || []).length &&
+          (capV2AfterModel?.clips || []).length > 0 &&
+          (capV2AfterModel?.assets || []).length === (capV2BeforeModel?.assets || []).length &&
+          (capV2AfterModel?.captions?.overrides || []).length === (capV2BeforeModel?.captions?.overrides || []).length &&
+          JSON.stringify((capV2AfterModel?.captions?.overrides || []).map((o) => o.text)) === JSON.stringify((capV2BeforeModel?.captions?.overrides || []).map((o) => o.text)) &&
+          capV2LeftoversAfter.length === 0 &&
+          shaOfFile(capDraftPath) === capV2SrcShaBefore,
+        `expErr=${capV2EncExport.isError} msg=${capV2EncExport.text.slice(0, 160)} reopenErr=${capV2Reopen.isError} clips=${capV2AfterModel?.clips?.length}/${capV2BeforeModel?.clips?.length} docWasEnc=${capV2ReEnc.documentWasEncrypted} cipherPlain=${capV2CipherPlainJson} metaPlain=${Boolean(capV2MetaObj)} left=${capV2LeftoversAfter.length}`
+      )
+    } else {
+      console.log('[MCP-SelfTest] CAPCUT_CRYPTO_V2.http_real_encrypted_export_and_require_reimport NOT REGISTERED (DIRECTCUT_JY_ENGINE_DIR is not set)')
+    }
+    // Restore the capcut_http_draft project (clip sv1) expected by EDITOR_PLUGIN_V1 below.
+    await callTool('open_project', { path: capDraftDir })
+
+    const pluginApi = await callTool('manage_fx_packages', { action: 'editor_api' })
+    const pluginBeforeDry = (await callTool('get_project', {})).parsed
+    const pluginDry = await callTool('manage_fx_packages', {
+      action: 'apply', plugin_id: 'directcut.creator-lower-third',
+      input: { text: 'HTTP 插件字幕', start: 1, end: 4 }, dryRun: true
+    })
+    const pluginAfterDry = (await callTool('get_project', {})).parsed
+    const pluginCaption = await callTool('manage_fx_packages', {
+      action: 'apply', plugin_id: 'directcut.creator-lower-third',
+      input: { text: 'HTTP 插件字幕', start: 1, end: 4 }
+    })
+    const pluginScale = await callTool('manage_fx_packages', {
+      action: 'apply', plugin_id: 'directcut.scale-pulse',
+      input: { clip_id: 'sv1', time: 0.5, value: 1.4 }
+    })
+    const pluginFx = await callTool('manage_fx_packages', {
+      action: 'apply', plugin_id: 'directcut.crt-phosphor',
+      input: { clip_id: 'sv1', intensity: 0.7 }
+    })
+    const pluginFinal = (await callTool('get_project', {})).parsed
+    const pluginClip = pluginFinal?.clips?.find((clip) => clip.id === 'sv1')
+    const pluginInvalid = await callTool('manage_fx_packages', {
+      action: 'apply', plugin_id: 'directcut.creator-lower-third', input: { unknown: 1 }
+    })
+    assertCheck(
+      'EDITOR_PLUGIN_V1.http_local_config_dry_run_and_real_apply',
+      pluginApi.parsed?.apiVersion === 1 && pluginApi.parsed?.count === 3 &&
+        pluginApi.parsed?.capabilities?.mcpToolAllowlist === 3 &&
+        pluginDry.parsed?.dryRun === true && pluginDry.parsed?.plugin?.lifecycle === 'previewed' &&
+        pluginDry.parsed?.resolvedArguments?.overrides?.[0]?.text === 'HTTP 插件字幕' &&
+        JSON.stringify(pluginBeforeDry?.clips) === JSON.stringify(pluginAfterDry?.clips) &&
+        JSON.stringify(pluginBeforeDry?.captions) === JSON.stringify(pluginAfterDry?.captions) &&
+        pluginCaption.parsed?.plugin?.lifecycle === 'applied' &&
+        pluginFinal?.captions?.overrides?.some((item) => item.text === 'HTTP 插件字幕' && item.at === 1 && item.end === 4) &&
+        pluginClip?.keyframes?.scale?.[0]?.value === 1.4 &&
+        (pluginClip?.fx_stack?.length || pluginClip?.fxStack?.length) > 0 &&
+        pluginInvalid.isError === true,
+      `api=${pluginApi.parsed?.count} dry=${pluginDry.parsed?.dryRun} caption=${pluginCaption.parsed?.plugin?.lifecycle} scale=${pluginClip?.keyframes?.scale?.[0]?.value} fx=${pluginClip?.fx_stack?.length || pluginClip?.fxStack?.length || 0}`
+    )
+
+    const swapSource = await callTool('import_asset', { path: sampleVidPath, kind: 'scene', name: 'HTTP Person Swap Source' })
+    const swapCharacter = await callTool('import_asset', {
+      path: resolve(REPO_ROOT, 'samples', 'media', '06_greenscreen_host_1x1.jpg'), kind: 'character', name: 'HTTP Target Person'
+    })
+    const swapAdded = await callTool('add_shot', {
+      title: 'HTTP Person Swap', mode: 'viggle_swap', videoEngine: 'viggle_swap',
+      prompt: 'Replace the performer with the target character while preserving motion, lighting and source audio',
+      motionVideoAssetId: swapSource.parsed?.assetId, firstFrameAssetId: swapCharacter.parsed?.assetId,
+      viggleQuant: 'int4', vigglePins: '12', viggleMegapixels: 0.5, frames: 39, generateAudio: true
+    })
+    const swapShotId = swapAdded.parsed?.shotId || ''
+    const swapBound = await callTool('bind_shot_refs', {
+      shotId: swapShotId,
+      motionVideoAssetId: swapSource.parsed?.assetId,
+      firstFrameAssetId: swapCharacter.parsed?.assetId
+    })
+    const swapShot = (await callTool('list_shots', {})).parsed?.shots?.find((s) => s.id === swapShotId)
+    const swapRenderGate = await callTool('render_shot_draft', { shotId: swapShotId })
+    assertCheck(
+      'VIDEO_SWAP_V1.http_source_character_payload_and_engine_gate',
+      !swapAdded.isError && !swapBound.isError && swapShot?.mode === 'viggle_swap' &&
+        swapShot?.videoEngine === 'viggle_swap' && swapShot?.motionVideoAssetId === swapSource.parsed?.assetId &&
+        swapShot?.firstFrameAssetId === swapCharacter.parsed?.assetId && swapShot?.viggleQuant === 'int4' &&
+        (swapShot?.vigglePins || '12') === '12' && Math.abs(Number(swapShot?.viggleMegapixels) - 0.5) < 0.001 &&
+        swapRenderGate.isError === true && JSON.stringify(swapRenderGate.parsed || {}).includes('ENGINE_NOT_CONFIGURED'),
+      `shot=${swapShot?.mode}/${swapShot?.videoEngine} refs=${Boolean(swapShot?.motionVideoAssetId)}/${Boolean(swapShot?.firstFrameAssetId)} quant=${swapShot?.viggleQuant} pins=${swapShot?.vigglePins} mp=${swapShot?.viggleMegapixels} gate=${swapRenderGate.isError}`
+    )
+
+    const invalidFirstShot = await callTool('add_shot', {
+      title: 'P0 Invalid Video First Frame', mode: 'i2va', prompt: 'Reject a video used as a still first frame before any render call',
+      firstFrameAssetId: swapSource.parsed?.assetId
+    })
+    const invalidFirstGate = await callTool('render_shot_draft', { shotId: invalidFirstShot.parsed?.shotId })
+    const validFirstShot = await callTool('add_shot', {
+      title: 'P0 Valid Image First Frame', mode: 'i2va', prompt: 'Allow a valid still first frame and continue to normal engine gating',
+      firstFrameAssetId: swapCharacter.parsed?.assetId
+    })
+    const validFirstGate = await callTool('render_shot_draft', { shotId: validFirstShot.parsed?.shotId })
+    assertCheck(
+      'P0.reference_media_type_preflight_http',
+      !invalidFirstShot.isError && invalidFirstGate.isError && JSON.stringify(invalidFirstGate.parsed || {}).includes('REFERENCE_IMAGE_REQUIRED') &&
+        !validFirstShot.isError && validFirstGate.isError && JSON.stringify(validFirstGate.parsed || {}).includes('ENGINE_NOT_CONFIGURED'),
+      `invalid=${invalidFirstGate.parsed?.error || invalidFirstGate.text?.slice(0, 120) || ''} valid=${validFirstGate.parsed?.code || validFirstGate.parsed?.error?.code || ''}`
+    )
+
+    const webBase = endpoint.replace(/\/mcp$/, '')
+    const webHtmlResponse = await fetch(`${webBase}/editor`)
+    const webJsResponse = await fetch(`${webBase}/editor.js`)
+    const webCssResponse = await fetch(`${webBase}/editor.css`)
+    const webTraversal = await fetch(`${webBase}/../native/mcp/src/mcp_transport.cpp`)
+    const webMcpGet = await fetch(endpoint)
+    assertCheck(
+      'WEB_WORKBENCH_REMOVAL.http_routes_absent',
+      webHtmlResponse.status === 404 && webJsResponse.status === 404 && webCssResponse.status === 404 &&
+        webTraversal.status === 404 && webMcpGet.status === 405,
+        `html=${webHtmlResponse.status} js=${webJsResponse.status} css=${webCssResponse.status} traversal=${webTraversal.status}`
+    )
+
+    const telaEditorBefore = await callTool('get_project', {})
+    const telaCatalog = await callTool('case_library', { action: 'list', source: 'tela' })
+    const telaCases = telaCatalog.parsed?.cases || []
+    const telaVariantCount = telaCases.reduce((sum, item) => sum + (item.variants?.length || 0), 0)
+    const telaLoad = await callTool('case_library', {
+      action: 'load', case_id: 'tela_ideogram_launch', variant_id: 'dama_01_aperol_spritz_png'
+    })
+    const telaEditorAfter = await callTool('get_project', {})
+    const telaStudioState = await callTool('get_studio_state', {})
+    const telaStudioAsset = (telaStudioState.parsed?.project?.assets || []).find((item) => String(item.filePath || '').includes('dama_01_aperol_spritz.png'))
+    assertCheck(
+      'TELA_SHOWCASE.http_catalog_variant_download_and_open',
+      !telaCatalog.isError && telaCases.length >= 30 && telaVariantCount >= 100 &&
+        !telaLoad.isError && telaLoad.parsed?.targetSubMode === 'mode-image' &&
+        JSON.stringify(telaEditorAfter.parsed) === JSON.stringify(telaEditorBefore.parsed) &&
+        telaLoad.parsed?.studioAssetId === telaStudioAsset?.id && telaStudioState.parsed?.uiState?.selectedAssetId === telaStudioAsset?.id,
+      `cases=${telaCases.length} variants=${telaVariantCount} loaded=${telaLoad.isError} target=${telaLoad.parsed?.targetSubMode} editorUnchanged=${JSON.stringify(telaEditorAfter.parsed) === JSON.stringify(telaEditorBefore.parsed)} studioAsset=${telaLoad.parsed?.studioAssetId}/${telaStudioAsset?.id} error=${telaLoad.parsed?.error || ''}`
+    )
+
     const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
     const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))
     const all148Covered =
@@ -9098,9 +10107,9 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       missingCalledTools.length === 0 &&
       extraCalledTools.length === 0
     assertCheck(
-      'MCP.100pct_all_148_tools_called_and_passed',
+      'MCP.100pct_all_152_tools_called_and_passed',
       all148Covered,
-      `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'}`
+      `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'} extra=${extraCalledTools.join(',') || 'none'}`
     )
     if (!all148Covered) {
       throw new Error(

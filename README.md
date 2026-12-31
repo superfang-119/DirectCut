@@ -4,23 +4,23 @@
 
 # DirectCut
 
-**Open-source, local-first AI video production, dedicated songwriting & music studio, and 4K60 NLE unified desktop app — 7-stage workflow (`Ctrl+1–7`) with Multi-Agent Crew Director Upgrade (paused-frame vector markup + normalized ROI + custom PNG folder, auto-queue & one-click flush-merge, CLI `session_id` resume, unified `Needs You` inbox with inline reply, dual-layer `CREW_MEMORY.md` with human approval gate), Consumer-GPU Solo-Crew Hardening (6G–32G+ 4-tier VRAM presets + `--spill-dir` + quantized VAE, Windows `.cmd`/`.bat` zero-`EINVAL` launcher, strict `?groups=` `-32003` enforcement, cross-process OS GPU lockfile, one-click 3-desk crew + `Ctrl+Shift+J` fuzzy switch & `<=1024px` ref auto-resize), Extras Casting Studio (`#147`), Beat-Onset Drum-Lock Cut (`#27`) & Industrial Delivery Pack (`#148`), Dedicated Music Production Studio (`Ctrl+7`), record-grade MV engine (`#142–145`) with Vocal VAD + `Qwen3-ForcedAligner 0.6B`, OFL Source Han SC font manager (`#146`), 5D Forensic QA, local Voice & Voiceprint Studio, 9 curated cases + 5 built-in extras sheets, Streaming Canvas `v2.5`, 148-tool unified MCP (`:47920` · `?compact=1` -55.7% tokens), external Tela `v0.5.26` full suite, native C++20 & WebGPU at 4K 145+ FPS (338+ FPS cached), and single-file `.dcut` v2 container.**
+**Open-source, local-first AI video production, dedicated songwriting & music studio, and 4K60 NLE unified desktop app — 9-stage workflow (`Ctrl+1–9`) with Multi-Agent Crew Director Upgrade (paused-frame vector markup + normalized ROI + custom PNG folder, auto-queue & one-click flush-merge, CLI `session_id` resume, unified `Needs You` inbox with inline reply, dual-layer `CREW_MEMORY.md` with human approval gate), Consumer-GPU Solo-Crew Hardening (6G–32G+ 4-tier VRAM presets + `--spill-dir` + quantized VAE, Windows `.cmd`/`.bat` zero-`EINVAL` launcher, strict `?groups=` `-32003` enforcement, cross-process OS GPU lockfile, one-click 3-desk crew + `Ctrl+Shift+J` fuzzy switch & `<=1024px` ref auto-resize), Extras Casting Studio (`#147`), Beat-Onset Drum-Lock Cut (`#27`) & Industrial Delivery Pack (`#148`), Dedicated Music Production Studio (`Ctrl+7`), record-grade MV engine (`#142–145`) with Vocal VAD + `Qwen3-ForcedAligner 0.6B`, OFL Source Han SC font manager (`#146`), 5D Forensic QA, local Voice & Voiceprint Studio, 9 curated cases + 5 built-in extras sheets, Streaming Canvas `v2.5`, 152-tool unified MCP (`:47920` · `?compact=1` -57.6% tokens), external Tela `v0.6.1` full suite, native C++20 & WebGPU at 4K 145+ FPS (338+ FPS cached), and single-file `.dcut` v2 container.**
 
-[![Release v2.12.0](https://img.shields.io/badge/Version-v2.12.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v2.12.0)
-[![Windows x64](https://img.shields.io/badge/Download-Windows%20x64-0078d6?style=for-the-badge&logo=windows)](https://github.com/superfang-119/DirectCut/releases/tag/v2.12.0)
-[![MCP Tools 148/148](https://img.shields.io/badge/MCP%20Tools-148%2F148%20(5%20Groups)-10b981?style=for-the-badge)](#mcp-148-en)
-[![7-Stage Unified App](https://img.shields.io/badge/Workflow-7--Stage%20Video%20%2B%20Music%20%2B%20NLE-f59e0b?style=for-the-badge)](#why-en)
+[![Release v3.0.0](https://img.shields.io/badge/Version-v3.0.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0)
+[![Windows x64](https://img.shields.io/badge/Download-Windows%20x64-0078d6?style=for-the-badge&logo=windows)](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0)
+[![MCP Tools 152/152](https://img.shields.io/badge/MCP%20Tools-152%2F152%20(5%20Groups)-10b981?style=for-the-badge)](#mcp-152-en)
+[![9-Stage Unified App](https://img.shields.io/badge/Workflow-9--Stage%20Video%20%2B%20Music%20%2B%20NLE-f59e0b?style=for-the-badge)](#why-en)
 [![4K GPU 145 FPS](https://img.shields.io/badge/4K%20GPU-145.4%20FPS%20%7C%20338.4%20Cached-8b5cf6?style=for-the-badge)](#benchmarks-en)
 [![License GPLv3 OR Commercial](https://img.shields.io/badge/License-GPLv3%20%2F%20Commercial-3b82f6?style=for-the-badge)](LICENSE)
 
 [![Cross-Platform CI](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml)
 
-[Download v2.12.0](https://github.com/superfang-119/DirectCut/releases/tag/v2.12.0) ·
+[Download v3.0.0](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) ·
 [Enable Local AI Production (Tela)](#tela-ai-production-en) ·
 [Live Demo](#demo-en) ·
-[30s Agent Setup (148 MCP)](#quickstart-en) ·
+[30s Agent Setup (152 MCP)](#quickstart-en) ·
 [Capabilities](#capabilities-en) ·
-[v2.12.0 Benchmarks](#benchmarks-en) ·
+[v3.0.0 Benchmarks](#benchmarks-en) ·
 [FAQ](#faq-en) ·
 [简体中文](README.zh-CN.md) ·
 [日本語](README.ja.md) ·
@@ -28,9 +28,9 @@
 
 <br />
 
-<img src="docs/assets/hero-workspace.jpg" alt="DirectCut v2.12.0 Unified 7-Stage AI Video, Music Studio & 4K60 NLE Desktop App — Real-time WebGPU preview, persistent resource dock, inspector, magnetic multi-timeline, and 148-tool MCP control" width="100%" />
+<img src="docs/assets/hero-workspace.jpg" alt="DirectCut v3.0.0 Unified 9-Stage AI Video, Music Studio & 4K60 NLE Desktop App — Real-time WebGPU preview, persistent resource dock, inspector, magnetic multi-timeline, and 152-tool MCP control" width="100%" />
 
-<sub><em>DirectCut v2.12.0 unifies AI pre-production, Multi-Agent Crew Director Workbench, Extras Casting, Dedicated Music Studio, and 4K60 non-linear editing into a single C++20 + WebGPU + Electron 35 application with six main task stages plus a dedicated Music Studio (<code>Ctrl+1–7</code>), unified <code>:47920</code> MCP (148 tools / 5 groups / 9 resources / 14 aliases), and zero-overhead Edit-Only mode.</em></sub>
+<sub><em>DirectCut v3.0.0 unifies AI production, dedicated image/video/voice/music workbenches, and 4K60 non-linear editing in one C++20 + WebGPU + Electron 42 application with nine task pages (<code>Ctrl+1–9</code>, <code>Alt+0</code> for Video), unified <code>:47920</code> MCP (152 tools / 5 groups / 9 resources / 14 aliases), and zero-overhead Edit-Only mode.</em></sub>
 
 </div>
 
@@ -38,26 +38,28 @@
 
 <a id="why-en"></a>
 
-## ✨ Why DirectCut `v2.12.0`?
+## ✨ Why DirectCut `v3.0.0`?
 
-AI filmmaking breaks when character cards, crowd extras, infinite canvas DAGs, generative video/image/music synthesis, lip-sync, upscaling, and frame-exact timeline editing live in disconnected scripts or cloud subscriptions. **DirectCut `v2.12.0`** merges **full-stack AI video production, Multi-Agent Crew orchestration, songwriting & music studio, and 4K60 NLE** into **one open-source, local-first desktop application** powered by **C++20 + `wgpu-native` + FFmpeg 9.1 LGPL + DirectML ONNX**—with optional external **Tela** and local audio engine management:
+AI filmmaking breaks when character cards, crowd extras, infinite canvas DAGs, generative video/image/music synthesis, lip-sync, upscaling, and frame-exact timeline editing live in disconnected scripts or cloud subscriptions. **DirectCut `v3.0.0`** merges **full-stack AI video production, Multi-Agent Crew orchestration, songwriting & music studio, and 4K60 NLE** into **one open-source, local-first desktop application** powered by **C++20 + `wgpu-native` + FFmpeg 9.1 LGPL + DirectML ONNX**—with optional external **Tela** and local audio engine management:
 
-- 🎬 **Unified 7-Stage Studio (`Ctrl+1–7`) + Multi-Agent Crew Director Upgrade + Consumer-GPU Solo-Crew Hardening**:
+- 🎬 **Unified 9-Stage Studio (`Ctrl+1–9`) + Multi-Agent Crew Director Upgrade + Consumer-GPU Solo-Crew Hardening**:
   - **Director-Grade Multi-Agent Crew (`#138/#139` · Zero Tool Bloat)**: Paused-frame vector markup (rect/ellipse/arrow) with joint normalized ROI & configurable PNG folder, auto-queue when busy + one-click **Merge All Queued**, real CLI `session_id` resume (`claude --resume` / `codex exec resume`) + turn diff summary cards, unified **`Needs You` Inbox** (`Ctrl+F` filter + inline reply to resume), and dual-layer plaintext **`CREW_MEMORY.md`** with human approval gate.
   - **Consumer-GPU Solo-Crew Hardening (6 GB+ Friendly)**: Windows `.cmd`/`.bat` zero-`EINVAL` launcher (8/8 local CLIs verified), hard server-side `?groups=` `-32003 GROUP_SCOPE_DENIED` enforcement & CLI MCP URL auto-binding, Chinese-Windows `PROGRAMFILES` env stripping for `tela.exe`, **4-tier VRAM presets (`6G–8G` / `12G–16G` / `24G` / `32G+`)** with `--spill-dir` + quantized VAE (`int8:bf16`) + draft-only `--spectral on`, oil-glare/backlight prompt sanitizer + `<=1024px` 16px-aligned ref auto-resize cache, one-click **3-Desk Crew** + `Ctrl+Shift+J` fuzzy desk jump, and cross-process OS atomic GPU lockfile (`~/.directcut/gpu_serial.lock`).
-  - **7 Integrated Stages**: **① Start** (26 templates + 9 built-in cases + drama adapt) · **② Assets** (3-card refs + Extras Casting `#147` + local Voice Studio) · **③ Compose** (Streaming Canvas `v2.5` + 2D blocking + 3D/Sculta) · **④ Produce** (Storyboard + Multi-Take `A/B` frame-locked monitor + Overnight Batch Hunt + Series Bible) · **⑤ Edit** (4K60 NLE + `#27 beat_onset_cut` + `#140` timeline gen + MV `#142–145` + OFL fonts `#146`) · **⑥ Deliver** (`#148` Industrial Delivery Pack + 5D Forensic QA) · **⑦ Music** (Centered serif songbook + 8 chord progressions + vinyl player + 6-stem M/S mixer). Pure editors can enable **Edit-Only Mode** with **0 Tela probes**.
-- 🤖 **Unified 148-Tool SSOT MCP (`:47920` · `?compact=1` -55.7% · 5 Groups · 9 Resources · 14 Aliases)**: Single Streamable HTTP (`http://127.0.0.1:47920/mcp`) and headless stdio (`directcut-cli --mcp`) plane with strict per-desk group scoping (`edit` 61 / `studio` 43 / `media` 12 / `export` 8 / `system` 24; default Edit-Only `105` tools), **`?compact=1`** schema slimming (`217.8 KB → 96.5 KB`), unified `Ctrl+K` Command Palette + `Ctrl+Shift+J` crew switcher + `>` Magic AI director, `?draft=` sandboxes, atomic cross-engine undo rollback, and mandatory `called=148/148 missing=none` E2E coverage.
+  - **9 Task Pages**: **① Start** · **② Assets** · **③ Compose** (React Flow canvas + Produce submode) · **④ Image** · **⑤ Video** (`Alt+0`) · **⑥ Edit** (4K60 NLE) · **⑦ Music** · **⑧ Voice** · **⑨ Deliver**. Shortcuts: `Ctrl+1` Start, `Ctrl+2` Assets, `Ctrl+3` Compose, `Ctrl+4` Produce, `Ctrl+5` Edit, `Ctrl+6` Deliver, `Ctrl+7` Music, `Ctrl+8` Voice, `Ctrl+9` Image; `Alt+0` Video. Pure editors can enable **Edit-Only Mode** with **0 Tela probes** at startup.
+- 🤖 **Unified 152-Tool SSOT MCP (`:47920` · `?compact=1` -57.6% · 5 Groups · 9 Resources · 14 Aliases)**: Single Streamable HTTP (`http://127.0.0.1:47920/mcp`) and headless stdio (`directcut-cli --mcp`) plane with strict per-desk group scoping (`edit` 61 / `studio` 47 / `media` 12 / `export` 8 / `system` 24; default Edit-Only `105` tools), **`?compact=1`** schema slimming (`243.2 KB → 103.0 KB`), unified `Ctrl+K` Command Palette + `Ctrl+Shift+J` crew switcher + `>` Magic AI director, `?draft=` sandboxes, atomic cross-engine undo rollback, and mandatory `called=152/152 missing=none` E2E coverage.
 - ⚡ **4K 145+ FPS WebGPU, Lock-Free 60Hz Playback, DirectML AI & Declarative FX Packs**: Resident GPU texture caching (**`338.39 fps`** 4K 3-layer), decoupled MCP locks + `ETag/304` async caching & RAF/Memo canvas optimizations, SPSC NVENC/AV1/ProRes/10-bit HLG·PQ HDR export (**`348.90 fps`** static fast-path), **DirectML GPU ONNX** (SlimSAM-77 tracked matting `20.74×`, Spleeter 2-stem separation `3.39×`, Kokoro 82M TTS, Chatterbox/Pocket voice cloning, SenseVoice ASR, Silero-VAD, MODNet portrait matte & text-behind-person), plus 12 hot-loadable declarative WGSL FX & dual-texture transition packs.
-- 🧭 **Task-First Production & Delivery Loop (A–F)**: Six main task stages plus a dedicated Music Studio; task-based home launcher, unified asset library, shared preflight and task center, creation wizard with Take A/B review, multi-select inspector and sound tasks, and purpose-led delivery with QA repair preview.
-- 🎨 **React Flow Canvas, Inline Mentions & Recovery Center (`v2.12.0`)**: Controlled React Flow graph with atomic edge reconnect and subgraph copy, Lexical inline `@` references with stable identity and `@[label]` file compatibility, clear/right-click-paste prompt controls, deduplicated multi-image clipboard placement with single Undo, and failure groups by shared error category with per-group retry.
+- 🧭 **Task-First Production & Delivery Loop**: Nine task pages with a shared asset library, preflight and task center, creation wizard with Take A/B review, multi-select inspector, dedicated creation histories, and purpose-led delivery with QA repair preview.
+- 🎨 **React Flow Canvas, Inline Mentions & Recovery Center**: Controlled React Flow graph with atomic edge reconnect and subgraph copy, Lexical inline `@` references with stable identity and `@[label]` file compatibility, clear/right-click-paste prompt controls, deduplicated multi-image clipboard placement with single Undo, and failure groups by shared error category with per-group retry.
+- 🚀 **Dedicated Creation Workbenches + Tela `v0.6.1`**: Independent Image, Video and Voice pages with global engine configuration, SQLite generation history, model residency and automatic unloading, CUDA `cu128`/`cu134` recommendations, lossless latent continuation, character-consistency locks, pose/reference workflows, and history-film production.
+- 💬 **Captions & CapCut Interchange**: Real word-level timing and local styles, 31 caption packs, plaintext and encrypted JianYing/CapCut draft import/export, source-path restoration, atomic writes, structured compatibility reports, and lossless `.dcut` / `.room` / `.dstudio` roundtrips.
 - ⚡ **Faster MCP & Reverse Decoding**: `list_media` **`10.567 → 2.273 ms` (-78.5%)**; 16-way workspace throughput **`471.05 → 940.60 calls/s`**; snapshot-based `get_frame` rendering releases the global project lock. 4K reverse decode **`23.10 → 31.26 fps` (+35.3%)** with a bounded 512 MiB GOP cache.
-- 🔄 **Unified Single-File `.dcut` v2 Container + Lossless `.room` / `.dstudio` Compatibility**: `.dcut` v2 (introduced in `v2.0.0` and preserved seamlessly in `v2.12.0`) bundles both editing `project` and AI production `studio` inside one file while roundtripping standard `.room` ([robbietilton/Editroom](https://github.com/robbietilton/Editroom)) and legacy `.dstudio`/`.dstudio.zip` projects (automatically stripping legacy drive paths on save).
+- 🔄 **Unified Single-File `.dcut` v2 Container + Lossless `.room` / `.dstudio` Compatibility**: `.dcut` v2 (introduced in `v2.0.0` and preserved seamlessly in `v3.0.0`) bundles both editing `project` and AI production `studio` inside one file while roundtripping standard `.room` ([robbietilton/Editroom](https://github.com/robbietilton/Editroom)) and legacy `.dstudio`/`.dstudio.zip` projects (automatically stripping legacy drive paths on save).
 
-| Dimension | Cloud AI Video SaaS | Traditional Desktop NLE | **DirectCut `v2.12.0`** |
+| Dimension | Cloud AI Video SaaS | Traditional Desktop NLE | **DirectCut `v3.0.0`** |
 |---|---|---|---|
-| **Workflow Scope** | Fragmented clips, weak timeline | Editing only, no native AI production | **Single App: 7-Stage AI Video + Music + Extras + 4K60 NLE** |
+| **Workflow Scope** | Fragmented clips, weak timeline | Editing only, no native AI production | **Single App: 9-Stage AI Video + Music + Extras + 4K60 NLE** |
 | **Cost & Privacy** | Monthly fee · uploads raw footage | Perpetual or subscription · local | **GPLv3 Open Source · 100% Local · Zero Forced Weights** |
-| **AI Control Depth** | Black-box prompts | None or closed scripts | **148 / 148 SSOT MCP (5 Groups + 9 Resources) + `?draft=`** |
+| **AI Control Depth** | Black-box prompts | None or closed scripts | **152 / 152 SSOT MCP (5 Groups + 9 Resources) + `?draft=`** |
 | **Preview & Render** | Cloud queue wait | Fast GPU, closed SDKs | **C++20 + WebGPU (`145.4 fps` 4K LUT · `338.4 fps` cached) + NVENC/AV1** |
 | **Project Portability** | Proprietary lock-in | Proprietary binaries | **Lossless `.room` + `.dcut` + `.dstudio` + FCPXML 1.10** |
 
@@ -67,12 +69,12 @@ AI filmmaking breaks when character cards, crowd extras, infinite canvas DAGs, g
 
 Based on the official [JianYing feature overview](https://www.capcut.cn/) and [platform guide](https://www.capcut.cn/learning), plus this repository's verified capabilities. This is a feature and architecture comparison; no same-machine benchmark against JianYing has been performed.
 
-| Dimension | JianYing Professional | **DirectCut `v2.12.0`** |
+| Dimension | JianYing Professional | **DirectCut `v3.0.0`** |
 |---|---|---|
 | **Primary focus** | Fast, approachable everyday video creation with a mature template and cross-device ecosystem | Local-first, programmable AI production, precision editing and auditable delivery |
-| **Editing experience** | GUI-led workflow, rich templates, filters and music resources, with a low learning curve | Six main task stages plus Music Studio, shared preflight and task center, with deeper controls available when needed |
+| **Editing experience** | GUI-led workflow, rich templates, filters and music resources, with a low learning curve | Nine task pages with shared preflight and task center, plus deeper controls available when needed |
 | **AI production** | AI generation, beautification, image enhancement, smart cutout, color adjustment and frame interpolation | Script-to-storyboard workflow, recurring asset consistency, Take review, timeline generation, music/MV production and QA repair loop |
-| **Agent automation** | The reviewed official feature pages do not list an MCP control plane | 148 MCP tools over HTTP/stdio, draft sandboxes, per-desk permissions and atomic undo across editing and production |
+| **Agent automation** | The reviewed official feature pages do not list an MCP control plane | 152 MCP tools over HTTP/stdio, draft sandboxes, per-desk permissions and atomic undo across editing and production |
 | **Local control & privacy** | Desktop editing combined with online AI and platform services; data scope depends on the feature and account settings | Local editing works without bundled models; optional local engines and models expose dependencies, cost, permissions and data boundaries |
 | **Openness & migration** | Commercial product with its own project and cross-device ecosystem | GPL/commercial dual licensing, open `.dcut` / `.room` / `.dstudio` compatibility, FCPXML/FCP7/EDL/ZIP export paths |
 | **Performance evidence** | Requires a dedicated same-device test project before drawing speed conclusions | Existing [MCP benchmark](docs/测试/65-DirectCut-MCP调用延迟与吞吐优化验收报告.md) and [reverse-decode A/B](docs/测试/64-DirectCut-倒放GOP缓存提速与全栈回归验收报告.md) cover DirectCut itself |
@@ -87,13 +89,14 @@ See the [pending development requirements backlog](docs/需求/17-DirectCut-待�
 
 ## 🧠 Enable Local AI Production (External Tela Engine & Model Manager)
 
-DirectCut `v2.12.0` separates **editing** from **heavy generative AI inference** by design:
+DirectCut `v3.0.0` separates **editing** from **heavy generative AI inference** by design:
 
 - **Zero Bundled Tela Binary or Model Weights**: DirectCut installers and portable executables **do NOT bundle `tela.exe` (`BUSL-1.1`) or any generative model weights**. Out of the box, pure video editing, color grading, DirectWrite titles, audio mastering, and hardware export work immediately with zero extra setup—and **Edit-Only Mode** hides AI stages with **0 Tela probes** at startup.
-- **Settings › AI Engine (Tela) — 3 Dedicated Tabs & First-Run 4-Step Wizard**:
-  1. **Tela Version Tab**: Fetch GitHub `sfumato-ai/tela` Releases, install the recommended stable release (Catalog `2026.12.21.1` · recommended **`v0.5.26`**, compatible with **`v0.5.23–v0.5.25`**; `cu128` / `cu134` + optional `tela_w4a4` DLL) with `SHA256SUMS.txt` verification, switch/rollback across multiple versions, or **adopt an existing local `tela.exe`** without copying files.
-  2. **Model Library Tab (`v0.5.26` · Full Suite)**: Choose one-click recommended profiles—**Minimal (~47 GB)**, **Standard (Recommended, ~128 GB)**, or **Full (~204 GB)**—covering MiniMax H3 FL2VA/Ref2VA, FastH3 OmniRef, `pi-H3 1.5`, Viggle-Remake, **MiniMax H3-Image `4K`/`16MP` & Ostris 2D VAE**, **Ideogram 4.6 dev native Inpainting**, **6 new video & distilled engines (`anyflow2_ref2va`, `anyflow2_t2va`, `pika_h3_flex`, `lightx2v_turbo`, `singularity_v1_3`, `codec_opsd_ref2va`)**, **`TaoMate-RefVSR` 2× latent video upscaling**, RelayVSR 2×/4×, SeedVR2 3B/7B/7B-Sharp, and TAEH3 (~10 MB), plus **1,433-frame long-video sliding windows & `--step-cache`**. On **Blackwell (`sm_120`) GPUs**, DirectCut recommends compact **NVFP4** variants (INT8 / INT4 otherwise). **`minimax_h3_latent_upscaler_3d_conv_v1_bf16`** and custom LoRAs support **local file import** or custom URL registration.
+- **Settings › AI Engine (Tela) — 4 Dedicated Tabs & First-Run 4-Step Wizard**:
+  1. **Engine Configuration Tab**: Fetch GitHub `sfumato-ai/tela` Releases, install the recommended stable release (Catalog `2026.12.26.1` · recommended **`v0.6.1`**, minimum supported version **`v0.6.1`**; `cu128` / `cu134` + optional `tela_w4a4` DLL) with `SHA256SUMS.txt` verification, switch/rollback across multiple versions, or **adopt an existing local `tela.exe`** without copying files.
+  2. **Models & Weights Tab (`v0.6.1` · Full Suite)**: Choose one-click recommended profiles—**Minimal (~47 GB)**, **Standard (Recommended, ~128 GB)**, or **Full (~204 GB)**—covering MiniMax H3 FL2VA/Ref2VA, FastH3 OmniRef, `pi-H3 1.5`, Viggle-Remake, **MiniMax H3-Image `4K`/`16MP` & Ostris 2D VAE**, **Ideogram 4.6 dev native Inpainting**, **6 new video & distilled engines (`anyflow2_ref2va`, `anyflow2_t2va`, `pika_h3_flex`, `lightx2v_turbo`, `singularity_v1_3`, `codec_opsd_ref2va`)**, **`TaoMate-RefVSR` 2× latent video upscaling**, RelayVSR 2×/4×, SeedVR2 3B/7B/7B-Sharp, and TAEH3 (~10 MB), plus **1,433-frame long-video sliding windows & `--step-cache`**. On **Blackwell (`sm_120`) GPUs**, DirectCut recommends compact **NVFP4** variants (INT8 / INT4 otherwise). **`minimax_h3_latent_upscaler_3d_conv_v1_bf16`** and custom LoRAs support **local file import** or custom URL registration.
   3. **Downloads & Storage Tab**: Pick primary writable + read-only extra model directories (`TELA_MODELS` / `COMFYUI_MODELS`), **adopt existing Tela or ComfyUI model folders** (zero re-download, background SHA-256 verification), switch seamlessly at any time between **Official GitHub / Hugging Face** and **mirror / custom endpoints**, configure HTTP proxy / HF Token / concurrency / speed limit, with **HTTP Range resume**, **disk-space preflight checks**, **LFS SHA-256 verification**, and unified **StatusBar Task Center** progress/cancel controls.
+  4. **AI Providers Tab**: Review sanitized provider routing, capability presets, spending limits, local-first defaults, and budget circuit breakers without changing the shared Tela engine configuration.
 - **First-Run 4-Step Wizard**: Entering an AI stage without Tela opens a centered 4-step wizard (*1. Tela Engine → 2. Storage Path → 3. Model Profile → 4. License Review & Start*) that downloads in the background while you keep editing.
 - **MCP Safety Gate (`manage_engine`)**: AI agents can inspect engine/capability status or request downloads via `manage_engine`, but downloads exceeding **5 GB** (configurable) or requiring unaccepted upstream licenses (`BUSL-1.1` / model cards) always pause with `PENDING_USER_CONFIRMATION` and prompt explicit human approval in the desktop UI. When Tela is unconfigured, Tela-dependent MCP tools cleanly return `ENGINE_NOT_CONFIGURED`.
 
@@ -103,7 +106,7 @@ DirectCut `v2.12.0` separates **editing** from **heavy generative AI inference**
 
 <img src="docs/assets/tela-v0525-engine-center.jpg" alt="DirectCut Tela Model Library & Pre-Run Canvas Review Modal" width="100%" />
 
-<sub><em>Left: Settings › AI Engine (Tela) Model Library (3 one-click profiles &amp; AI readiness matrix with sanitized paths; current catalog updated to <code>2026.12.21.1</code> / Tela <code>v0.5.26</code>). Right: Canvas <code>CanvasRunReviewModal</code> pre-run gate (<code>Run / Reuse / Blocked</code> summary, one-click auto-fix, and branch scope).</em></sub>
+<sub><em>Left: Settings › AI Engine (Tela) Model Library (3 one-click profiles &amp; AI readiness matrix with sanitized paths; current catalog updated to <code>2026.12.26.1</code> / Tela <code>v0.6.1</code>). Right: Canvas <code>CanvasRunReviewModal</code> pre-run gate (<code>Run / Reuse / Blocked</code> summary, one-click auto-fix, and branch scope).</em></sub>
 
 </div>
 
@@ -133,25 +136,25 @@ Watch an external AI agent connect to DirectCut over **Streamable HTTP MCP (`:47
 
 <a id="quickstart-en"></a>
 
-## 🚀 Quick Start: Download & Connect Your AI (148 MCP Tools)
+## 🚀 Quick Start: Download & Connect Your AI (152 MCP Tools)
 
-### 1. Download DirectCut `v2.12.0` (Windows x64)
+### 1. Download DirectCut `v3.0.0` (Windows x64)
 
 No Python environment, manual FFmpeg install, or compiler needed—FFmpeg 9.1 (GNU LGPL v3.0 shared libraries), `wgpu_native.dll`, declarative WGSL FX/transition packages, `tela-catalog.json`, 30 offline CC0 audio assets, **9 built-in cases + 5 extras sample sheets**, and `directcut-cli.exe` are bundled out of the box (**zero Tela binary or model weights bundled**).
 
 | Package | Best For | Download |
 |---|---|---|
-| **Windows x64 Installer (NSIS Setup)** | Everyday desktop use, Start Menu shortcut & `.room`/`.dcut`/`.dstudio` associations | [**`DirectCut-2.11.0-win-x64-setup.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v2.12.0) (`181.76 MiB`) |
-| **Windows x64 Portable** | Zero-install single executable for USB drives or workstations | [**`DirectCut-2.11.0-win-x64-portable.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v2.12.0) (`165.05 MiB`) |
-| **Checksums & Update Metadata** | Verifying download integrity (`SHA256SUMS.txt`, `latest.yml`, `appcast.xml`) | [**View Release Assets**](https://github.com/superfang-119/DirectCut/releases/tag/v2.12.0) |
+| **Windows x64 Installer (NSIS Setup)** | Everyday desktop use, Start Menu shortcut & `.room`/`.dcut`/`.dstudio` associations | [**`DirectCut-3.0.0-win-x64-setup.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) (`204.93 MiB`) |
+| **Windows x64 Portable** | Zero-install single executable for USB drives or workstations | [**`DirectCut-3.0.0-win-x64-portable.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) (`184.86 MiB`) |
+| **Checksums & Update Metadata** | Verifying download integrity (`SHA256SUMS.txt`, `latest.yml`, `appcast.xml`) | [**View Release Assets**](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) |
 
-> **Note on unsigned Windows builds:** DirectCut `v2.12.0` Windows installers are built in `--unsigned` mode. Verify the SHA-256 hash against `SHA256SUMS.txt`, then click **More info → Run anyway** if SmartScreen prompts. macOS and Linux CI workflows live in [ci-cross-platform.yml](.github/workflows/ci-cross-platform.yml).
+> **Note on unsigned Windows builds:** DirectCut `v3.0.0` Windows installers are built in `--unsigned` mode. Verify the SHA-256 hash against `SHA256SUMS.txt`, then click **More info → Run anyway** if SmartScreen prompts. macOS and Linux CI workflows live in [ci-cross-platform.yml](.github/workflows/ci-cross-platform.yml).
 
 ### 2. Connect Your AI Agent in 30 Seconds (`:47920` Unified Endpoint)
 
-DirectCut `v2.12.0` consolidates editing, AI video production, Extras Casting, Music Studio, and Industrial Delivery onto **one loopback port (`:47920`, retiring legacy `:47921`)** with DNS-rebinding (`403`) defense and strict per-desk `?groups=` (`-32003 GROUP_SCOPE_DENIED`) enforcement. Run `pnpm setup:mcp` or use the in-app **BYOA / MCP Setup** modal to configure **Claude Code, Codex CLI, Claude Desktop, Cursor, Antigravity, Windsurf, DeepSeek DSH, WorkBuddy, OpenCode, Gemini CLI, Kimi Code, or Qwen** (legacy `directstudio:47921` configs are auto-detected and migrated).
+DirectCut `v3.0.0` consolidates editing, AI video production, Extras Casting, Music Studio, and Industrial Delivery onto **one loopback port (`:47920`, retiring legacy `:47921`)** with DNS-rebinding (`403`) defense and strict per-desk `?groups=` (`-32003 GROUP_SCOPE_DENIED`) enforcement. Run `pnpm setup:mcp` or use the in-app **BYOA / MCP Setup** modal to configure **Claude Code, Codex CLI, Claude Desktop, Cursor, Antigravity, Windsurf, DeepSeek DSH, WorkBuddy, OpenCode, Gemini CLI, Kimi Code, or Qwen** (legacy `directstudio:47921` configs are auto-detected and migrated).
 
-**Option A — Streamable HTTP MCP (Full 148 Tools or Group-Filtered)**
+**Option A — Streamable HTTP MCP (Full 152 Tools or Group-Filtered)**
 
 ```json
 {
@@ -163,7 +166,7 @@ DirectCut `v2.12.0` consolidates editing, AI video production, Extras Casting, M
 }
 ```
 
-<sub>Tip: Omit `?groups=all` to expose the lean default **105-tool** NLE set (`edit,media,export,system`). Add **`&compact=1`** (e.g., `/mcp?groups=all&compact=1`) to shrink `tools/list` JSON from **`217.8 KB` to `96.5 KB`** (**-55.7%** tokens). When a crew desk binds `?groups=studio`, out-of-scope calls are rejected with `-32003 GROUP_SCOPE_DENIED`; full-scope endpoints accept all **148** canonical tools plus 14 v2.x aliases.</sub>
+<sub>Tip: Omit `?groups=all` to expose the lean default **105-tool** NLE set (`edit,media,export,system`). Add **`&compact=1`** (e.g., `/mcp?groups=all&compact=1`) to shrink `tools/list` JSON from **`243.2 KB` to `103.0 KB`** (**-57.6%** tokens). When a crew desk binds `?groups=studio`, out-of-scope calls are rejected with `-32003 GROUP_SCOPE_DENIED`; full-scope endpoints accept all **152** canonical tools plus 14 v2.x aliases.</sub>
 
 **Option B — Headless Stdio Bridge (`directcut-cli --mcp`)**
 
@@ -206,7 +209,7 @@ DirectCut `v2.12.0` consolidates editing, AI video production, Extras Casting, M
 
 <img src="docs/assets/six-stage-studio-grid.jpg" alt="DirectCut Unified Workbench Grid — Start Templates, Produce Storyboard & Multi-Take, Edit Lineage New Version Badge, Deliver Dual-Column Master Export" width="100%" />
 
-<sub><em><strong>Unified Multi-Stage Workflow (<code>Ctrl+1–7</code>):</strong> Top-left ① Start (26 AI templates + 9 built-in cases + drama adapt) · Top-right ④ Produce (3-card refs + H3 CFG=1.0 lint + multi-take <code>A/B</code> frame-locked compare) · Bottom-left ⑤ Edit (in-process <code>studio_shots_to_timeline</code> + orange <strong>New Version</strong> badge preserving trim In/Out + dual-color captions) · Bottom-right ⑥ Deliver (dual-column export + industrial delivery pack + localization + green preflight checklist).</em></sub>
+<sub><em><strong>Historical six-stage interface (current navigation has nine task pages; Produce is a Compose submode):</strong> Top-left ① Start (26 AI templates + 9 built-in cases + drama adapt) · Top-right ④ Produce (3-card refs + H3 CFG=1.0 lint + multi-take <code>A/B</code> frame-locked compare) · Bottom-left ⑤ Edit (in-process <code>studio_shots_to_timeline</code> + orange <strong>New Version</strong> badge preserving trim In/Out + dual-color captions) · Bottom-right ⑥ Deliver (dual-column export + industrial delivery pack + localization + green preflight checklist).</em></sub>
 
 <br /><br />
 
@@ -238,7 +241,7 @@ DirectCut `v2.12.0` consolidates editing, AI video production, Extras Casting, M
 <tr>
 <td width="50%" valign="top">
 
-### 🎬 7-Stage AI Production, Extras Casting & Music Studio
+### 🎬 9-Stage AI Production, Extras Casting & Music Studio
 - **Extras Casting Studio (`mode-extras` · `#147`)**: 28 vertical presets (drama 8 / commercial 8 / lifelike 12), 16MP `2×6`/`1×6+1×6` compiler with toxic-skin auto-sanitizer, pure Node `zlib` lossless PNG crop & `4px` feathered cell patch (`PSNR=∞` across 11 untouched cells), `M4` acting guard & 5 built-in sample sheets
 - **Streaming Canvas `v2.5`, 2D Blocking & 26 Templates**: Bidirectional DAG, `NodeParamDock`, `< Take m/n >` carousel, frame-grab-to-`i2va`, 2D top-down blocking (12 coverage presets), Sculta `.glb`, Overnight Batch Hunt, Website Sizzle (`#141`), Series Bible (`#137`), Multi-Agent Crew & single-GPU mutex
 - **Dedicated Music (`Ctrl+7`) & Local Voice Studio**: Centered serif songbook, AI songwriting/rhyme polish, 8 classic chord progressions with Web Audio audition, 6-stem M/S mixer, ABC soft-synth, local VoxCPM2 48kHz / IndexTTS 2.5 voiceprint workers & `build_mv_pipeline` (`#142–145`)
@@ -274,21 +277,21 @@ DirectCut `v2.12.0` consolidates editing, AI video production, Extras Casting, M
 </table>
 
 <a id="mcp-135-en"></a>
-<a id="mcp-148-en"></a>
+<a id="mcp-152-en"></a>
 
 <details>
-<summary><b>🧰 Complete List of All 148 Unified MCP Tools (5 Groups · 9 Resources · 14 v2.x Aliases)</b></summary>
+<summary><b>🧰 Complete List of All 152 Unified MCP Tools (5 Groups · 9 Resources · 14 v2.x Aliases)</b></summary>
 
-| Group | Count | Canonical Tools (`schemas/mcp-tools.ssot.json` · `v2.12.0`) |
+| Group | Count | Canonical Tools (`schemas/mcp-tools.ssot.json` · `v3.0.0`) |
 |---|---:|---|
 | **`edit`** | 61 | `get_transcript`, `add_clip`, `add_title`, `move_clip`, `trim_clip`, `set_speed`, `set_speed_ramp`, `set_captions`, `split_clip`, `delete_clips`, `set_grade`, `list_looks`, `set_audio`, `set_transition`, `add_track`, `auto_edit`, `set_marker`, `delete_markers`, `set_in_out`, `set_effects`, `set_transform`, `set_title_style`, `freeze_frame`, `reverse_clip`, `detach_audio`, `duplicate_clip`, `set_track`, `add_solid`, `set_solid_color`, `delete_track`, `close_gaps`, `get_histogram`, `measure_loudness`, `draft_session`, `remove_silences`, `get_scopes`, `import_export_captions`, `copy_attributes`, `transcribe_media`, `magic_director`, `quick_timeline_ops`, `script_edit`, `transcript_edit`, `set_fx_stack`, `manage_keyframes`, `apply_layout_and_reframe`, `track_and_safe_zones`, `multicam_edit`, `ffmpeg_filter`, `manage_shape`, `set_clip_motion`, `manage_transition_clip`, `sound_library`, `merge_clips`, `manage_masks`, `enhance_and_stabilize`, `separate_vocals`, `generate_speech`, `record_voiceover`, `interactive_matte`, `manage_fx_packages` |
-| **`studio`** | 43 | `get_studio_state`, `list_assets`, `import_asset`, `generate_asset_image`, `bake_refmod`, `update_asset`, `delete_asset`, `list_shots`, `add_shot`, `update_shot`, `reorder_shots`, `delete_shots`, `bind_shot_refs`, `set_shot_prompt`, `manage_takes`, `render_shot_draft`, `refine_shot`, `upscale_media`, `batch_render_shots`, `get_job_queue`, `cancel_job`, `wait_for_jobs`, `lint_h3_prompt`, `compare_takes`, `get_canvas_graph`, `mutate_canvas_graph`, `build_drama_workflow`, `apply_lip_sync`, `manage_templates`, `manage_stage3d`, `adapt_short_drama`, `manage_interactive_story`, `manage_sculta_3d`, `studio_shots_to_timeline`, `manage_providers`, `manage_series_bible`, `timeline_generative_edit`, `build_website_sizzle`, `manage_music_studio`, `manage_voice_studio`, `build_mv_pipeline`, `forensic_qa_repair`, `manage_extras_studio` |
+| **`studio`** | 47 | `get_studio_state`, `list_assets`, `import_asset`, `generate_asset_image`, `bake_refmod`, `update_asset`, `delete_asset`, `list_shots`, `add_shot`, `update_shot`, `reorder_shots`, `delete_shots`, `bind_shot_refs`, `set_shot_prompt`, `manage_takes`, `render_shot_draft`, `refine_shot`, `upscale_media`, `batch_render_shots`, `get_job_queue`, `cancel_job`, `wait_for_jobs`, `lint_h3_prompt`, `compare_takes`, `get_canvas_graph`, `mutate_canvas_graph`, `build_drama_workflow`, `apply_lip_sync`, `manage_templates`, `manage_stage3d`, `adapt_short_drama`, `manage_interactive_story`, `manage_sculta_3d`, `studio_shots_to_timeline`, `manage_providers`, `manage_series_bible`, `timeline_generative_edit`, `build_website_sizzle`, `manage_music_studio`, `manage_voice_studio`, `build_mv_pipeline`, `forensic_qa_repair`, `manage_extras_studio`, `manage_consistency_lock`, `manage_canvas_documents`, `stitch_rough_cut`, `manage_history_film` |
 | **`media`** | 12 | `list_media`, `import_media`, `download_media`, `analyze_media`, `look_at_media`, `note_media`, `search_media`, `load_demo_media`, `remove_media`, `organize_media`, `relink_media`, `manage_proxies` |
 | **`export`** | 8 | `get_frame`, `export`, `export_status`, `verify_export_qa`, `view_contact_sheet`, `manage_localization`, `list_recent_projects`, `manage_delivery_pack` |
 | **`system`** | 24 | `get_project`, `set_sequence`, `playback`, `history`, `save_project`, `new_project`, `open_project`, `set_ui_state`, `get_workspace_state`, `batch_edit`, `project_health_check`, `case_library`, `model_manager`, `manage_tabs`, `get_telemetry`, `manage_shortcuts`, `app_updater`, `manage_versions`, `manage_timelines`, `manage_tela_workers`, `manage_engine`, `manage_agent_crew`, `manage_director_notes`, `manage_fonts` |
 
 - **9 MCP Resources** (`directcut://` canonical + 7 `directstudio://` read-only compatibility URIs): `directcut://skills/director`, `directcut://skills/short-drama`, `directcut://skills/motion2va`, `directcut://skills/upscaler`, `directcut://skills/drama-byoa`, `directcut://skills/editor`, `directcut://project/current/state`, `directcut://project/current/canvas`, `directcut://tools/groups`.
-- **14 v2.x Compatibility Aliases** (retained through `v2.x` with `_deprecation` hints, scheduled for removal in `v3.0.0`): `batch_studio_ops→batch_edit`, `set_studio_ui→set_ui_state`, `new_studio_project→new_project`, `open_studio_project→open_project`, `open_in_directcut→open_project`, `save_studio_project→save_project`, `export_rough_cut→export`, `export_to_directcut→export`, `verify_media_qa→verify_export_qa`, `get_shot_contact_sheet→view_contact_sheet`, `inspect_asset_frame→look_at_media`, `manage_subtitles→import_export_captions`, `synthesize_voiceover→generate_speech`, `get_hardware_and_tela_status→manage_engine`.
+- **14 v2.x Compatibility Aliases** (still available in `v3.0.0` with `_deprecation` hints, scheduled for removal in `v4.0.0`): `batch_studio_ops→batch_edit`, `set_studio_ui→set_ui_state`, `new_studio_project→new_project`, `open_studio_project→open_project`, `open_in_directcut→open_project`, `save_studio_project→save_project`, `export_rough_cut→export`, `export_to_directcut→export`, `verify_media_qa→verify_export_qa`, `get_shot_contact_sheet→view_contact_sheet`, `inspect_asset_frame→look_at_media`, `manage_subtitles→import_export_captions`, `synthesize_voiceover→generate_speech`, `get_hardware_and_tela_status→manage_engine`.
 
 </details>
 
@@ -298,11 +301,11 @@ DirectCut `v2.12.0` consolidates editing, AI video production, Extras Casting, M
 
 ```mermaid
 flowchart LR
-    Agent["AI Agents (Claude / Codex / Cursor / Antigravity / BYOA)"] <-->|"Streamable HTTP :47920/mcp (?groups= & ?compact=1) or --mcp"| MCP["148-Tool SSOT MCP (5 Groups · 9 Resources · 14 Aliases) + ?draft="]
-    MCP <-->|"Single Node-API v8 (directcut_core.node)"| Desktop["Electron 35 + React 19 · 7-Stage Shell (Video + Music + Extras + Canvas v2.5)"]
+    Agent["AI Agents (Claude / Codex / Cursor / Antigravity / BYOA)"] <-->|"Streamable HTTP :47920/mcp (?groups= & ?compact=1) or --mcp"| MCP["152-Tool SSOT MCP (5 Groups · 9 Resources · 14 Aliases) + ?draft="]
+    MCP <-->|"Single Node-API v8 (directcut_core.node)"| Desktop["Electron 42 + React 19 · 9-Stage Shell (Video + Music + Extras + Canvas v2.5)"]
     MCP --> Core["C++20 Core Engine (.dcut v2 / .room / .dstudio · Drum-Lock Cut · Delivery Pack)"]
     MCP -.->|"Lazy-Loaded on AI Stage"| Studio["C++20 Studio Engine (DAG · 3-Card · Extras · Series Bible · Multi-Agent)"]
-    Studio -.->|"Isolated External Processes (User-Downloaded)"| Tela["Tela v0.5.26+ & Local Audio (H3 / AnyFlow2 / YuE2 / VoxCPM2 / IndexTTS 2.5)"]
+    Studio -.->|"Isolated External Processes (User-Downloaded)"| Tela["Tela v0.6.1+ & Local Audio (H3 / AnyFlow2 / YuE2 / VoxCPM2 / IndexTTS 2.5)"]
     Core --> GPU["wgpu-native WGSL GPU (8 Blends · 112+ FX · 12 Declarative Packs · DirectWrite)"]
     Core --> Media["FFmpeg 9.1 LGPL v3.0 (D3D11VA / NVENC / AV1 / ProRes / libavfilter / libass)"]
     Core --> Audio["miniaudio Master Clock (WASAPI / BS.1770-4 / 30 CC0 Assets)"]
@@ -313,21 +316,21 @@ flowchart LR
 
 <a id="benchmarks-en"></a>
 
-## 📊 Verified `v2.12.0` Benchmarks & Full-Stack Quality Gates
+## 📊 Verified `v3.0.0` Benchmarks & Full-Stack Quality Gates
 
 Measured on Windows 11 x64 (`NVIDIA RTX PRO 6000 Blackwell Workstation Edition [Vulkan / D3D11VA / DirectML / NVENC]`):
 
-| # | Gate / Benchmark | Command | Verified `v2.12.0` Result | Status |
+| # | Gate / Benchmark | Command | Verified `v3.0.0` Result | Status |
 |---:|---|---|---|---|
-| 1 | **SSOT Schema Codegen** | `node scripts/codegen-mcp-schema.mjs --check --strict-cpp` | **`148/148`** synced (`v2.12.0`, `sha256=ba721e6dbaeb`, `ssot_full_driven=true`, max tool `7,804 B` `[manage_music_studio]`) | **PASS** |
-| 2 | **i18n & TestID Static Gates** | `check-studio-i18n.mjs` & `check-testid-conflicts.mjs` | `68` Studio files: **`0` hardcoded Chinese, `0` functional emojis** · `172` files / `1,106` static testids: **`0` conflicts** | **PASS** |
-| 3 | **C++20 Native & Format-Check** | `pnpm selftest`, `pnpm studio:selftest`, `pnpm format-check` | **`353/353`** (`SELFTEST OK`) + **`61/61`** (`STUDIO SELFTEST OK`) + `FORMAT_CHECK OK` (`MAE=0.3093`, 10-bit HLG/PQ) | **PASS** |
-| 4 | **Desktop Unit Tests & Build** | `pnpm test:unit && pnpm typecheck && pnpm build` | **`220/220`** passed · **0 TS errors** · `electron-vite build` PASS | **PASS** |
-| 5 | **Stdio MCP Protocol Probe** | `pnpm mcp:check` | **`148 tools, 5 groups, 9 resources, 14 aliases`** (`?compact=1` **`217.8 KB → 96.5 KB`, `-55.7%`**) | **PASS** |
-| 6 | **Live HTTP MCP E2E (148/148)** | `pnpm test:mcp:full` | **`128/128`** checks, incl. AV1 `av1_nvenc` and **`called=148/148 missing=none`** | **PASS** |
-| 7 | **Click-Level CDP UI** | `pnpm test:ui` | **`54/54`** checks, `exceptions=0, consoleErrors=0` | **PASS** |
+| 1 | **SSOT Schema Codegen** | `node scripts/codegen-mcp-schema.mjs --check --strict-cpp` | **`152/152`** synced (`v3.0.0`, `sha256=48451a46099b`, `ssot_full_driven=true`, max tool `7,981 B` `[manage_music_studio]`) | **PASS** |
+| 2 | **i18n & TestID Static Gates** | `check-studio-i18n.mjs` & `check-testid-conflicts.mjs` | `90` Studio files: **`0` hardcoded Chinese, `0` functional emojis** · `213` files / `1,599` static testids: **`0` conflicts** | **PASS** |
+| 3 | **C++20 Native & Format-Check** | `pnpm selftest`, `pnpm studio:selftest`, `pnpm format-check` | **`488/488`** (`SELFTEST OK`) + **`95/95`** (`STUDIO SELFTEST OK`) + `FORMAT_CHECK OK` (`MAE=0.3093`, 10-bit HLG/PQ) | **PASS** |
+| 4 | **Desktop Unit Tests & Build** | `pnpm test:unit && pnpm typecheck && pnpm build` | **`396/396`** passed · **0 TS errors** · `electron-vite build` PASS | **PASS** |
+| 5 | **Stdio MCP Protocol Probe** | `pnpm mcp:check` | **`152 tools, 5 groups, 9 resources, 14 aliases`** (`?compact=1` **`243.2 KB → 103.0 KB`, `-57.6%`**) | **PASS** |
+| 6 | **Live HTTP MCP E2E (152/152)** | `pnpm test:mcp:full` | **`154/154`** checks per JianYing/CapCut engine, incl. AV1 `av1_nvenc` and **`called=152/152 missing=none`** | **PASS** |
+| 7 | **Click-Level CDP UI** | `pnpm test:ui` | **`71/71`** checks in `410.50s`, `exceptions=0, consoleErrors=0` | **PASS** |
 | 8 | **4K GPU, Reverse Decode & MCP Hot Paths** | `pnpm bench` & `pnpm bench:mcp -- --iterations 256` | 4K60+ targets MET; 4K reverse-decode A/B **`23.10 → 31.26 fps` (+35.3%)**; `list_media` **`10.567 → 2.273 ms`**; workspace 16-way **`471.05 → 940.60 calls/s`** | **PASS** |
-| 9 | **Packaging & Zero-Bundled Audit** | `pnpm release:dry-run` & installer verify | **`DRY-RUN OK (v2.12.0)`**, **`forbidden=0`** (5-way version parity + zero Tela binary / model weights in installers) | **PASS** |
+| 9 | **Packaging & Zero-Bundled Audit** | `pnpm release:dry-run` & installer verify | **`DRY-RUN OK (v3.0.0)`**, **`forbidden=0`** (5-way version parity + zero Tela binary / model weights in installers) | **PASS** |
 
 ---
 
@@ -347,7 +350,7 @@ pnpm install
 pnpm build:native
 pnpm build:addon
 
-# 3. Verify full v2.12.0 quality gates
+# 3. Verify full v3.0.0 quality gates
 node scripts/codegen-mcp-schema.mjs --check --strict-cpp
 node scripts/check-studio-i18n.mjs
 node scripts/check-testid-conflicts.mjs
@@ -375,7 +378,7 @@ pnpm dist:win
 
 <details>
 <summary><b>1. Are my `.room`, `.dcut`, and legacy DirectStudio `.dstudio` projects compatible?</b></summary>
-Yes. DirectCut `v2.12.0` continues to use the **unified single-file `.dcut` v2 container** (introduced in `v2.0.0`, storing both editing `project` and AI production `studio` in one file), while maintaining 100% lossless compatibility with standard `.room` and legacy `.dstudio`/`.dstudio.zip` projects. Lineage fields (`studioShotId`, `studioTakeId`, `studioProjectPath`) are stored sparsely when unused; opening a legacy `.dstudio` containing hardcoded local drive paths offers to adopt local engine settings and automatically strips drive paths when saved.
+Yes. DirectCut `v3.0.0` continues to use the **unified single-file `.dcut` v2 container** (introduced in `v2.0.0`, storing both editing `project` and AI production `studio` in one file), while maintaining 100% lossless compatibility with standard `.room` and legacy `.dstudio`/`.dstudio.zip` projects. Lineage fields (`studioShotId`, `studioTakeId`, `studioProjectPath`) are stored sparsely when unused; opening a legacy `.dstudio` containing hardcoded local drive paths offers to adopt local engine settings and automatically strips drive paths when saved.
 </details>
 
 <details>
@@ -389,8 +392,8 @@ For model/engine management, `manage_engine` enforces a **5 GB** threshold and u
 </details>
 
 <details>
-<summary><b>4. Why does Windows show a SmartScreen warning on the `v2.12.0` installer?</b></summary>
-DirectCut `v2.12.0` Windows installers are built cleanly in `--unsigned` mode without an Authenticode EV certificate. Every release ships with `SHA256SUMS.txt`, `latest.yml`, and `appcast.xml` so you can verify exact binary checksums before clicking **More info → Run anyway**.
+<summary><b>4. Why does Windows show a SmartScreen warning on the `v3.0.0` installer?</b></summary>
+DirectCut `v3.0.0` Windows installers are built cleanly in `--unsigned` mode without an Authenticode EV certificate. Every release ships with `SHA256SUMS.txt`, `latest.yml`, and `appcast.xml` so you can verify exact binary checksums before clicking **More info → Run anyway**.
 </details>
 
 <details>
@@ -416,16 +419,16 @@ DirectCut is dual-licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE)) 
 
 - **Author & Copyright Holder**: **方知微 (Fang Zhiwei)** ([`@superfang119`](https://github.com/superfang119))
 - **License & Governance**: **GPL-3.0-or-later OR Commercial** — see [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), [CLA.md](CLA.md), [TRADEMARKS.md](TRADEMARKS.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
-- **Documentation (English · 简体中文 · 日本語 · 한국어)**: Browse **184** categorized engineering specs, benchmarks, and reports in [docs/i18n/en/INDEX.md](docs/i18n/en/INDEX.md) and [docs/INDEX.md](docs/INDEX.md) — latest highlights include **[v2.10.0 Director UX Parity & Multi-Agent Architecture (ZH)](docs/模块设计/31-DirectCut-v2.9.0-方案A对标Orca导演交互代差清零架构设计.md)**, **[v2.10.0 Full-Stack & Multi-Round Stress Report #57 (ZH)](docs/测试/57-DirectCut-v2.10.0-方案A对标Orca导演交互代差清零全栈验收报告.md)**, **[v2.10.0 Upgrade Summary #38 (ZH)](docs/总结/38-DirectCut-v2.10.0-方案A对标Orca导演交互代差清零升级总结.md)**, **[Extras Casting Studio Architecture (ZH)](docs/模块设计/29-DirectCut-群众演员工坊专项页面与147工具MCP架构设计.md)**, **[148-Tool Delivery Pack Design (ZH)](docs/模块设计/30-DirectCut-鼓点帧锁硬切与工业交付打包148工具MCP架构设计.md)**, **[Built-in 9 Cases & Samples Index](samples/INDEX.md)**, **[`directcut-editor` Skill](skills/directcut-editor/SKILL.md)**, and **[`directstudio-director` Skill](skills/directstudio-director/SKILL.md)**.
+- **Documentation (English · 简体中文 · 日本語 · 한국어)**: Browse **252** categorized engineering specs, benchmarks, and reports in [docs/i18n/en/INDEX.md](docs/i18n/en/INDEX.md) and [docs/INDEX.md](docs/INDEX.md) — latest highlights include **[v2.10.0 Director UX Parity & Multi-Agent Architecture (ZH)](docs/模块设计/31-DirectCut-v2.9.0-方案A对标Orca导演交互代差清零架构设计.md)**, **[v2.10.0 Full-Stack & Multi-Round Stress Report #57 (ZH)](docs/测试/57-DirectCut-v2.10.0-方案A对标Orca导演交互代差清零全栈验收报告.md)**, **[v3.0.0 Nine-Page Creation Workbench Summary #39 (ZH)](docs/总结/39-DirectCut-v3.0.0-九页面创作工作台与全栈互通升级总结.md)**, **[Extras Casting Studio Architecture (ZH)](docs/模块设计/29-DirectCut-群众演员工坊专项页面与147工具MCP架构设计.md)**, **[148-Tool Delivery Pack Design (ZH)](docs/模块设计/30-DirectCut-鼓点帧锁硬切与工业交付打包148工具MCP架构设计.md)**, **[Built-in 9 Cases & Samples Index](samples/INDEX.md)**, **[`directcut-editor` Skill](skills/directcut-editor/SKILL.md)**, and **[`directstudio-director` Skill](skills/directstudio-director/SKILL.md)**.
 - **Inspiration**: Built with gratitude toward [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT) for pioneering the `.room` open editing paradigm.
 
 <div align="center">
 
 <br />
 
-**If DirectCut v2.12.0 unifies your local AI video, Multi-Agent crew, music, extras casting, and 4K60 editing workflow, consider giving the repo a ⭐ Star!**
+**If DirectCut v3.0.0 unifies your local AI video, Multi-Agent crew, music, extras casting, and 4K60 editing workflow, consider giving the repo a ⭐ Star!**
 
-[![Download v2.12.0](https://img.shields.io/badge/Get%20DirectCut%20v2.12.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v2.12.0)
+[![Download v3.0.0](https://img.shields.io/badge/Get%20DirectCut%20v3.0.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0)
 [![简体中文首页](https://img.shields.io/badge/阅读-简体中文说明-10b981?style=for-the-badge)](README.zh-CN.md)
 [![日本語 README](https://img.shields.io/badge/読む-日本語版%20README-8b5cf6?style=for-the-badge)](README.ja.md)
 [![한국어 README](https://img.shields.io/badge/읽기-한국어%20README-ec4899?style=for-the-badge)](README.ko.md)

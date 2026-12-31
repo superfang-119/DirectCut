@@ -1,0 +1,18 @@
+{
+  "name": "jy-draftc",
+  "version": "11.6.0.14552-26101320",
+  "releaseTag": "v11.6.0.14552-26101320",
+  "licenseSpdx": "MIT",
+  "copyright": "Copyright (c) 2026 wenshui330",
+  "repositoryUrl": "https://github.com/wenshui330/jy-draftc",
+  "releaseUrl": "https://github.com/wenshui330/jy-draftc/releases/tag/v11.6.0.14552-26101320",
+  "assetName": "jy-draftc-11.6.0.14552-26101320-windows-amd64.zip",
+  "assetUrl": "https://github.com/wenshui330/jy-draftc/releases/download/v11.6.0.14552-26101320/jy-draftc-11.6.0.14552-26101320-windows-amd64.zip",
+  "assetBytes": 310841,
+  "assetSha256": "f9dd7a6dd27541dce4ba78b8d8eb93db599346f2fe8736723284d4261e543dff",
+  "executableName": "jy-draftc.exe",
+  "executableBytes": 625152,
+  "executableSha256": "3f60a95c30977b7deb10e0c282d8e4e9669318380c469be9055dd9282f0bac7e",
+  "verification": "Release zip SHA-256 matched official asset digest and published .sha256; jy-draftc.exe, README.md and USAGE.txt verified against upstream SHA256SUMS.txt (CRLF stripped).",
+  "bundledBoundary": "MIT adapter executable and upstream documentation/license only. No videoeditor.dll, JianYing/CapCut application files, model weights or user draft media are included. The tool runs in its own child process and loads a user-supplied local engine via --jy-dir."
+}

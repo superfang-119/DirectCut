@@ -1,6 +1,8 @@
 // Copyright (c) 2026 方知微 (Fang Zhiwei) — DirectCut
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
+import type { TelaShowcaseStudioRequest, TelaShowcaseVariant } from './telaShowcaseCatalog'
+
 /**
  * 主进程与 Preload 共享的纯类型契约（零运行时依赖）。
  * 所有跨 IPC 传递的 Swarm / Magic / CaseLibrary / ModelManager 核心类型均以此文件为唯一真源。
@@ -150,16 +152,7 @@ export interface MagicStageEvent {
   note?: MagicStageNote
 }
 
-export type CaseLibraryId =
-  | 'case1_kiwi_vertical'
-  | 'case2_kobin_kintsugi'
-  | 'case3_birthday_montage'
-  | 'case4_podcast_greenscreen'
-  | 'case5_alpine_hdr_headless'
-  | 'case6_lifelike_ccd_night'
-  | 'case7_lifelike_diverse_people'
-  | 'case8_extras_lifelike_showcase'
-  | 'case9_extras_drama_genres'
+export type CaseLibraryId = string
 
 export interface CaseLibraryItem {
   id: CaseLibraryId
@@ -178,6 +171,12 @@ export interface CaseLibraryItem {
   clipCount: number
   assetCount: number
   recommendedExport: string
+  source?: 'tela'
+  targetSubMode?: string
+  targetStage?: string
+  targetSubview?: string
+  variants?: TelaShowcaseVariant[]
+  selectedVariantId?: string
 }
 
 export interface LoadCaseResult {
@@ -186,10 +185,14 @@ export interface LoadCaseResult {
   title: string
   mode: 'direct' | 'animated'
   roomJson?: string
+  showcase?: TelaShowcaseStudioRequest
   baseRoomJson?: string
   showPlan?: MagicShowPlan
   summary?: string
   error?: string
+  targetSubMode?: string
+  targetStage?: string
+  targetSubview?: string
 }
 
 export type MagicProviderKind =

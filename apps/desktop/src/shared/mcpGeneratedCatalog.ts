@@ -11,11 +11,11 @@
  * Vite, and TypeScript (`strict: true`) all load cleanly.
  */
 
-export const MCP_SSOT_VERSION = '2.12.0' as const
-export const MCP_SSOT_TOOL_COUNT = 148 as const
+export const MCP_SSOT_VERSION = '3.0.0' as const
+export const MCP_SSOT_TOOL_COUNT = 152 as const
 export const MCP_SSOT_GROUP_COUNT = 5 as const
 export const MCP_SSOT_ALIAS_COUNT = 14 as const
-export const MCP_SSOT_SHA256 = '5a47ee903cbc0ae6299da40cff0ea12bb59b8e7dd00dc5fe5220f8bacb48ff90' as const
+export const MCP_SSOT_SHA256 = '48451a46099b3003ca7cf36a381a6d6dad8a489787b7ca4a67c581817d12797d' as const
 
 export const MCP_TOOL_CATEGORIES = [
   'project',
@@ -192,6 +192,10 @@ export type McpToolName =
   | 'manage_fonts'
   | 'manage_extras_studio'
   | 'manage_delivery_pack'
+  | 'manage_consistency_lock'
+  | 'manage_canvas_documents'
+  | 'stitch_rough_cut'
+  | 'manage_history_film'
 
 export interface McpSsotToolMeta {
   readonly index: number
@@ -384,10 +388,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Set captions',
     category: 'titles_captions',
     group: 'edit',
-    description: 'Adds, styles (23 OFL-safe presets (incl. 4 Source Han SC) including cinema_clean, 5 motions, 3x3 anchors, pill background, customizable max_chars_per_line anti-pileup pagination, bilingual subtitles, one_click_styled auto-captions & staleness fingerprint), edits, word-fixes or removes speech captions synced to captioned clips.',
+    description: 'Adds, styles (31 OFL-safe presets incl. 8 curated packs, 5 motions, 3x3 anchors, pill background, bilingual subtitles, auto-captions), edits, word-fixes or removes speech captions synced to captioned clips. edit_overrides supports stable-ID find_replace, retime, split, merge (disjoint composed styleRanges), update_text, style_words and dry-run with one-step Undo. Plain overrides/edit/cues preserve style/styleRanges/extra fields via room_io conversion, clear styleRanges when text changes and return full overrides; replace/clear_overrides round-trip them losslessly.',
     readOnlyHint: false,
     requiredParams: [],
-    paramNames: ['action', 'anchor', 'bilingual_enabled', 'bilingual_lines', 'clear_bilingual', 'clear_fixes', 'clear_overrides', 'clip_ids', 'edit', 'fixes', 'hidden', 'highlight', 'highlight_color', 'language', 'max_chars_per_line', 'motion', 'one_click_styled', 'outline', 'outline_color', 'outline_width', 'overrides', 'pill_bg', 'pill_color', 'pill_radius', 'position', 'preset', 'remove', 'size', 'text_color', 'translation_fingerprint', 'update_fingerprint', 'font_name', 'font_weight', 'letter_spacing', 'bilingual_scale', 'shadow']
+    paramNames: ['action', 'operation', 'overrideId', 'overrideIds', 'find', 'replace', 'caseSensitive', 'deltaSec', 'splitTime', 'splitText', 'joiner', 'text', 'wordIndex', 'wordColor', 'fontWeight', 'fontScale', 'dryRun', 'anchor', 'bilingual_enabled', 'bilingual_lines', 'clear_bilingual', 'clear_fixes', 'clear_overrides', 'clip_ids', 'edit', 'fixes', 'hidden', 'highlight', 'highlight_color', 'language', 'max_chars_per_line', 'motion', 'one_click_styled', 'outline', 'outline_color', 'outline_width', 'overrides', 'pill_bg', 'pill_color', 'pill_radius', 'position', 'preset', 'remove', 'size', 'text_color', 'translation_fingerprint', 'update_fingerprint', 'font_name', 'font_weight', 'letter_spacing', 'bilingual_scale', 'shadow']
   },
   {
     index: 17,
@@ -527,10 +531,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Export',
     category: 'export',
     group: 'export',
-    description: 'Exports the edit timeline (MP4/MOV/WAV/FCPXML/FCP7 XML/CMX3600 EDL/Interchange ZIP) or AI Studio storyboard (rough-cut MP4 with BGM/subtitles or DirectCut .room/.dcut project).',
+    description: 'Exports the edit timeline (MP4/MOV/WAV/FCPXML/FCP7 XML/CMX3600 EDL/Interchange ZIP/CapCut-JianYing draft directory) or AI Studio storyboard (rough-cut MP4 with BGM/subtitles or DirectCut .room/.dcut project). format=capcut_draft writes a new atomic draft directory (output_path is the target directory, caption-only projects allowed) and returns file/draft_dir directory paths; output_encryption=encrypted additionally encrypts the main draft JSON and verifies require-mode encrypted readback before rename.',
     readOnlyHint: false,
     requiredParams: [],
-    paramNames: ['codec', 'color_space', 'format', 'height', 'include_audio', 'loudness', 'mastering_engine', 'name', 'no_audio', 'output_path', 'quality', 'range_only', 'reframe_x', 'reframe_y', 'shape', 'subtitle_engine', 'upscale_fsr1', 'wait', 'source', 'bgm_path', 'bgm_volume', 'normalize_loudness', 'burn_subtitles', 'embed_subtitles', 'srt_path', 'subtitles', 'subtitle_font', 'subtitle_font_size', 'verify_roundtrip', 'copy_media']
+    paramNames: ['codec', 'color_space', 'format', 'height', 'include_audio', 'loudness', 'mastering_engine', 'name', 'no_audio', 'output_path', 'quality', 'range_only', 'reframe_x', 'reframe_y', 'shape', 'subtitle_engine', 'upscale_fsr1', 'wait', 'source', 'bgm_path', 'bgm_volume', 'normalize_loudness', 'burn_subtitles', 'embed_subtitles', 'srt_path', 'subtitles', 'subtitle_font', 'subtitle_font_size', 'target_variant', 'verify_roundtrip', 'copy_media', 'output_encryption', 'engine_dir', 'adapter_path', 'timeout_ms']
   },
   {
     index: 30,
@@ -714,10 +718,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Open project',
     category: 'project',
     group: 'system',
-    description: 'Opens a DirectCut (.room/.dcut/.cutplay) or AI Studio (.dstudio/.dstudio.zip) project file from disk.',
+    description: 'Opens a DirectCut (.room/.dcut/.cutplay) or AI Studio (.dstudio/.dstudio.zip) project, or imports a CapCut/JianYing draft (default plaintext_only) with a degradation report. Encrypted drafts are decrypted only when encryptedDraft opts into auto/require via an isolated jy-draftc child process.',
     readOnlyHint: false,
     requiredParams: ['path'],
-    paramNames: ['path', 'extract_dir', 'mcp_url']
+    paramNames: ['path', 'sourceFormat', 'dryRun', 'extract_dir', 'mcp_url', 'encryptedDraft']
   },
   {
     index: 47,
@@ -923,10 +927,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Browse & load built-in community case templates',
     category: 'project',
     group: 'system',
-    description: 'Lists the 5 built-in real-world community editing case templates or loads a complete multi-track case project (with optional MagicShow AI swarm playback animation).',
+    description: 'Lists built-in real-world community editing case templates or loads a complete multi-track case project (with optional MagicShow AI swarm playback animation). Use source=\'tela\' to browse the full Tela README showcase catalog and variant_id to download and open a specific output on demand.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'animate', 'case_id']
+    paramNames: ['action', 'animate', 'source', 'variant_id', 'case_id']
   },
   {
     index: 66,
@@ -964,10 +968,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
   {
     index: 69,
     name: 'get_telemetry',
-    title: 'Live audio meters, voice enhance & preview transport telemetry',
+    title: 'Live GPU, audio & preview telemetry',
     category: 'workspace',
     group: 'system',
-    description: 'Reads live master & per-track 32-slot audio meters, voice isolation progress, dual-slot GPU Staging Ring / OS SharedFrameRing / WebGL2-PBO transport metrics, or toggles 16F linear HDR preview.',
+    description: 'Reads live GPU compute utilization and VRAM used/free/total metrics, master & per-track 32-slot audio meters, voice isolation progress, dual-slot GPU Staging Ring / OS SharedFrameRing / WebGL2-PBO transport metrics, or toggles 16F linear HDR preview.',
     readOnlyHint: false,
     requiredParams: ['action'],
     paramNames: ['action', 'asset_id', 'hdr16f_preview', 'use_hdr16f_preview']
@@ -1272,13 +1276,13 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
   {
     index: 97,
     name: 'manage_fx_packages',
-    title: 'Manage declarative WGSL & FFmpeg FX packages',
+    title: 'Manage declarative FX packages and local Editor plugins',
     category: 'effects',
     group: 'edit',
-    description: 'Discovers, inspects, reloads, applies onto clips, and runs deterministic fixture verification on open declarative WGSL visual & FFmpeg audio FX packages (resources/fx-packages/* and optional user extra_dir).',
+    description: 'Discovers and applies declarative WGSL/FFmpeg FX packages and local Editor Plugin API v1 JSON manifests (editor-plugin.json), with tool allowlists, permissions, lifecycle and dry-run; also runs deterministic FX fixture verification.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'clip_id', 'extra_dir', 'intensity', 'package_id', 'params']
+    paramNames: ['action', 'clip_id', 'extra_dir', 'intensity', 'package_id', 'params', 'plugin_id', 'input', 'dryRun']
   },
   {
     index: 98,
@@ -1319,10 +1323,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Generate studio asset image',
     category: 'studio',
     group: 'studio',
-    description: 'Text-to-Image (t2i) and Image Editing/Inpainting via Tela (Ideogram 4.6 dev, MiniMax-H3-Image, etc.) for 3-card Character/Prop/Scene assets.',
+    description: 'Text-to-Image (t2i) and Image Editing/Inpainting via Tela (Ideogram 4.6 dev, MiniMax-H3-Image, etc.) for 3-card Character/Prop/Scene assets. Supports optional residencyMode override and automatic resident tela serve routing for h3_image / ideogram / H3 still recipes.',
     readOnlyHint: false,
     requiredParams: ['kind', 'prompt'],
-    paramNames: ['kind', 'name', 'prompt', 'task', 'sourceAssetId', 'sourceImagePath', 'maskImagePath', 'denoise', 'snapback', 'model', 'customCheckpoint', 'resolution', 'aspectRatio', 'width', 'height', 'steps', 'seed', 'sampler', 'cfg', 'refAssetIds', 'useSkinLora', 'loraPath', 'loraStrength', 'upscaleTier', 'upscaler', 'outPath', 'facefix', 'diffDiffusion']
+    paramNames: ['kind', 'name', 'prompt', 'bibleId', 'characterId', 'turnaroundView', 'consistencyLock', 'task', 'sourceAssetId', 'sourceImagePath', 'maskImagePath', 'denoise', 'snapback', 'model', 'cliModel', 'canvasId', 'creditCeiling', 'creditToken', 'wait', 'refs', 'command', 'profile', 'dryRun', 'outputPath', 'customCheckpoint', 'resolution', 'aspectRatio', 'width', 'height', 'steps', 'seed', 'sampler', 'cfg', 'refAssetIds', 'useSkinLora', 'loraPath', 'loraStrength', 'upscaleTier', 'upscaler', 'outPath', 'facefix', 'diffDiffusion', 'residencyMode']
   },
   {
     index: 102,
@@ -1374,7 +1378,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Add storyboard shot',
     category: 'studio',
     group: 'studio',
-    description: 'Adds a new AI Studio storyboard shot card.',
+    description: 'Adds a new AI Studio storyboard shot card. Use mode=viggle_swap with motionVideoAssetId/Path as source video and firstFrameAssetId or refs as the target person for Tela Viggle-Remake person replacement.',
     readOnlyHint: false,
     requiredParams: ['title'],
     paramNames: ['title', 'code', 'mode', 'preferredTier', 'prompt', 'audioPrompt', 'speaker', 'dialogue', 'width', 'height', 'resolution', 'aspectRatio', 'durationSec', 'frames', 'fps', 'steps', 'seed', 'spark', 'generateAudio', 'firstFrameAssetId', 'lastFrameAssetId', 'motionVideoAssetId', 'motionVideoPath', 'motionEngine', 'motionStrength', 'motionEndPct', 'motionAudioMode', 'refCacheDna', 'videoEngine', 'twoStageUpscaler', 'viggleQuant', 'vigglePins', 'viggleMegapixels', 'spectralMode', 'spectralSchedule', 'sceneTag', 'cutToNext', 'insertIndex', 'stepCache', 'windowBlend', 'refTokensMode', 'facefix', 'diffDiffusion']
@@ -1418,7 +1422,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Bind shot references',
     category: 'studio',
     group: 'studio',
-    description: 'Binds first/last frame assets, motion reference video, and multi-reference <Picture>/<RefMod>/<Audio> slots to a shot.',
+    description: 'Binds first/last frame assets, motion reference video, and multi-reference <Picture>/<RefMod>/<Audio> slots to a shot. For viggle_swap person replacement, bind the source video through motionVideoAssetId/Path and the target person image through firstFrameAssetId or refs.',
     readOnlyHint: false,
     requiredParams: ['shotId'],
     paramNames: ['shotId', 'firstFrameAssetId', 'lastFrameAssetId', 'motionVideoAssetId', 'motionVideoPath', 'refs']
@@ -1443,7 +1447,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Lists, adds, switches active, deletes, ranks (6D), records picks, or reviews memory for rendered Takes.',
     readOnlyHint: false,
     requiredParams: ['shotId', 'action'],
-    paramNames: ['shotId', 'action', 'takeId', 'take_ids', 'take', 'issues', 'strategy_hint', 'weights_path']
+    paramNames: ['shotId', 'action', 'takeId', 'take_ids', 'take', 'issues', 'strategy_hint', 'weights_path', 'identityAudit', 'identityMaxFrames', 'applyRepair', 'maxAttempts']
   },
   {
     index: 113,
@@ -1451,10 +1455,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Render shot draft',
     category: 'studio',
     group: 'studio',
-    description: 'Runs Pass-1 fast draft render via Tela (requires configured Tela engine).',
+    description: 'Runs Pass-1 fast draft render via Tela (requires configured Tela engine), including Viggle-Remake person replacement for viggle_swap shots with source video and target person refs. Also supports residency override, DC-F18 lossless latent chaining (--extend), saveLatent, early-stop preview (stopAfterStep) / resume (resumeFromLatent), prefixNoiseAug and tela decode stitching (stitchLatents).',
     readOnlyHint: false,
     requiredParams: ['shotId'],
-    paramNames: ['shotId', 'async', 'reuseUnchanged', 'vramBudget', 'outPath']
+    paramNames: ['shotId', 'async', 'reuseUnchanged', 'vramBudget', 'outPath', 'residencyMode', 'saveLatent', 'extendFromPath', 'extendFrames', 'extendPosition', 'stopAfterStep', 'stopPreviewPath', 'resumeFromLatent', 'resumeStep', 'prefixNoiseAug', 'stitchLatents', 'stitchOverlaps', 'stitchOutputPath']
   },
   {
     index: 114,
@@ -1462,10 +1466,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Refine shot render',
     category: 'studio',
     group: 'studio',
-    description: 'Runs Pass-2 high-quality refinement (balanced_latent_up / native_1080p / refine_7b) via Tela.',
+    description: 'Runs Pass-2 high-quality refinement (balanced_latent_up / native_1080p / refine_7b) via Tela. Also supports residency override, DC-F18 lossless latent chaining (--extend), saveLatent, early-stop preview (stopAfterStep) / resume (resumeFromLatent), prefixNoiseAug and tela decode stitching (stitchLatents).',
     readOnlyHint: false,
     requiredParams: ['shotId'],
-    paramNames: ['shotId', 'tier', 'async', 'reuseUnchanged', 'vramBudget', 'outPath']
+    paramNames: ['shotId', 'tier', 'async', 'reuseUnchanged', 'vramBudget', 'outPath', 'residencyMode', 'saveLatent', 'extendFromPath', 'extendFrames', 'extendPosition', 'stopAfterStep', 'stopPreviewPath', 'resumeFromLatent', 'resumeStep', 'prefixNoiseAug', 'stitchLatents', 'stitchOverlaps', 'stitchOutputPath']
   },
   {
     index: 115,
@@ -1487,7 +1491,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Enqueues draft/refine batch renders with SHA-256 fingerprint reuse, or manages Overnight Batch Hunt plans, sleep-guarded queues, and 6-dim morning dailies reports.',
     readOnlyHint: false,
     requiredParams: [],
-    paramNames: ['shotIds', 'tier', 'reuseUnchanged', 'forceRerun', 'dryRun', 'wait', 'action', 'variantsPerShot', 'variationStrategy', 'preventSleep', 'batchId']
+    paramNames: ['shotIds', 'tier', 'reuseUnchanged', 'forceRerun', 'dryRun', 'wait', 'action', 'variantsPerShot', 'variationStrategy', 'preventSleep', 'batchId', 'residencyMode']
   },
   {
     index: 117,
@@ -1553,7 +1557,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Returns the infinite canvas DAG snapshot (revision, nodes, edges) synchronized with assets, shots, and subtitles.',
     readOnlyHint: true,
     requiredParams: [],
-    paramNames: ['autoSync', 'autoLayout']
+    paramNames: ['autoSync', 'autoLayout', 'includeAudit', 'auditNodeIds']
   },
   {
     index: 123,
@@ -1564,7 +1568,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Mutates infinite canvas nodes/edges with expectedRevision optimistic locking and bidirectional asset->shot reference sync.',
     readOnlyHint: false,
     requiredParams: [],
-    paramNames: ['expectedRevision', 'addNodes', 'updateNodes', 'deleteNodeIds', 'removeNodeIds', 'connectEdges', 'addEdges', 'disconnectEdgeIds', 'removeEdgeIds', 'createLinkedEntities', 'syncProjectEntities', 'alignNodes', 'duplicateNodeIds', 'duplicateOffset', 'duplicateInternalEdges', 'branchAb', 'markStaleFromNodeIds', 'clearStaleNodeIds', 'fanoutStage3dCameras', 'historyAction', 'assignCanvasPage', 'autoLayout']
+    paramNames: ['expectedRevision', 'addNodes', 'updateNodes', 'deleteNodeIds', 'removeNodeIds', 'connectEdges', 'addEdges', 'disconnectEdgeIds', 'removeEdgeIds', 'createLinkedEntities', 'syncProjectEntities', 'alignNodes', 'duplicateNodeIds', 'duplicateOffset', 'duplicateInternalEdges', 'branchAb', 'markStaleFromNodeIds', 'clearStaleNodeIds', 'fanoutStage3dCameras', 'historyAction', 'assignCanvasPage', 'autoLayout', 'branchEngine']
   },
   {
     index: 124,
@@ -1572,10 +1576,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Build drama workflow',
     category: 'studio',
     group: 'studio',
-    description: 'Atomically builds an entire short-drama workflow (3-card assets, storyboard shots with dialogue, infinite canvas DAG, and subtitles) in one Undo transaction.',
+    description: 'Breaks a script into auditable Global Bible / Rhythm & Runtime Budget / Shot-by-Shot tables and atomically builds the approved short-drama workflow in one Undo transaction.',
     readOnlyHint: false,
-    requiredParams: ['shots'],
-    paramNames: ['projectName', 'aspectRatio', 'resolution', 'fps', 'resetProject', 'characters', 'props', 'scenes', 'shots', 'autoGenerateSubtitles']
+    requiredParams: [],
+    paramNames: ['action', 'sourceScript', 'breakdown', 'targetDurationSec', 'useProviderLlm', 'confirmApply', 'projectName', 'aspectRatio', 'resolution', 'fps', 'resetProject', 'characters', 'props', 'scenes', 'shots', 'autoGenerateSubtitles']
   },
   {
     index: 125,
@@ -1597,7 +1601,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Lists, inspects, saves current project as custom template, instantiates, deletes, exports, imports, remixes with a new premise, or syncs static template feeds.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'templateId', 'name', 'category', 'description', 'badge', 'tags', 'projectName', 'templateJson', 'remixPremise', 'characterOverrides', 'useProviderVlm', 'feedUrlOrPath']
+    paramNames: ['action', 'templateId', 'name', 'category', 'description', 'badge', 'tags', 'projectName', 'workflowInputs', 'dryRun', 'templateJson', 'remixPremise', 'characterOverrides', 'useProviderVlm', 'feedUrlOrPath']
   },
   {
     index: 127,
@@ -1663,7 +1667,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Manages multi-language subtitle & dubbing localization (zh-CN/en-US/ja-JP/ko-KR/es-ES): auto-init, edit, sync 48kHz voiceover, and export UTF-8 .srt bundle.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'locale', 'label', 'shotId', 'lines', 'speaker', 'translatedText', 'outputDir']
+    paramNames: ['action', 'locale', 'label', 'engine', 'voiceProfileBySpeaker', 'applyLipSync', 'dryRun', 'shotId', 'lines', 'speaker', 'translatedText', 'outputDir']
   },
   {
     index: 133,
@@ -1682,10 +1686,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Manage Tela serve workers',
     category: 'workspace',
     group: 'system',
-    description: 'Starts, stops, parks/unloads VRAM (/free), or lists deload-safe persistent `tela serve` workers (ideogram / h3_fl2va / custom) with Tela v0.5.26 --start-free and --idle-unload-seconds support.',
+    description: 'Starts, stops, frees (/free) or lists persistent tela serve workers, and manages global model residency policy (set_residency: keep_resident / idle_timeout via native --idle-unload-seconds / unload_after_each batch-safe unloading / off), persisted to local tela.json modelResidency.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'workerId', 'preset', 'port', 'serveArgs', 'startFree', 'idleUnloadSeconds', 'allowLocalPaths']
+    paramNames: ['action', 'workerId', 'preset', 'port', 'serveArgs', 'startFree', 'idleUnloadSeconds', 'allowLocalPaths', 'residencyMode', 'maxResidentSlots', 'idleSeconds', 'unloadGranularity']
   },
   {
     index: 135,
@@ -1707,7 +1711,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Configures dual-track local/LAN/BYOK AI providers (tela_remote, openai_compatible, ollama_local, rest_video_async) with masked API keys and task routing.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'providerId', 'provider', 'routing', 'timeoutMs', 'policy', 'approval_id', 'approval_token', 'note', 'tool_name', 'duration_sec', 'candidates', 'chars', 'count']
+    paramNames: ['action', 'operation', 'command', 'profile', 'canvasId', 'name', 'prompt', 'model', 'mode', 'ratio', 'resolution', 'count', 'refs', 'dryRun', 'wait', 'creditCeiling', 'creditToken', 'submitId', 'resourceId', 'outputPath', 'kind', 'providerId', 'provider', 'routing', 'timeoutMs', 'policy', 'approval_id', 'approval_token', 'note', 'tool_name', 'duration_sec', 'candidates', 'chars']
   },
   {
     index: 137,
@@ -1718,7 +1722,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Manages cross-episode Series Bible assets (characters with wardrobes, voice profiles, scenes, props, optical style lock) with idempotent mount/sync.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'bibleId', 'title', 'genre', 'aspectRatio', 'visualStyleLock', 'characters', 'scenes', 'props', 'wardrobeOverrides', 'applyStyleLock', 'outputPath', 'bundleJson']
+    paramNames: ['action', 'bibleId', 'title', 'genre', 'aspectRatio', 'visualStyleLock', 'characters', 'characterId', 'character', 'scenes', 'props', 'wardrobeOverrides', 'applyStyleLock', 'outputPath', 'bundleJson']
   },
   {
     index: 138,
@@ -1767,13 +1771,13 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
   {
     index: 142,
     name: 'manage_music_studio',
-    title: 'Manage YuE2 Music Studio (compose, ABC, stems, karaoke, restore)',
+    title: 'Manage Music Studio',
     category: 'audio',
     group: 'studio',
-    description: 'Zero-bundle local YuE2 Studio bridge for 6-part style compilation, ABC score inspection/comparison/compile/instrumentalize, AI song & score creation, BS-RoFormer/HT-Demucs 6-stem separation, per-shot vocal slicing, CJK-safe karaoke caption alignment, audio restoration, VRAM pause/resume, and raw MCP passthrough.',
+    description: 'Local music studio for composition, ABC scores, stems, karaoke, restoration, and regional PCM.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'install_dir', 'mcp_url', 'auto_pause_vram', 'title', 'style', 'style_spec', 'lyrics', 'abc', 'abc_after', 'events', 'keep_voice', 'overlap', 'keep_chords', 'voices', 'allow_tempo_change', 'instrumental', 'harmony', 'lora', 'input_path', 'out_dir', 'stem_engine', 'export_6stems', 'shot_ids', 'vocal_path', 'song_id', 'import_to_timeline', 'add_to_timeline', 'bind_to_shots', 'apply_captions', 'target_lufs', 'ceiling_dbtp', 'sample_rate', 'bit_depth', 'duration_sec', 'seed', 'mcp_tool', 'mcp_args', 'engine_preset', 'music_source', 'ace_backend', 'ace_variant', 'loop_depth', 'sampler_mode', 'steps', 'redo', 'keyscale', 'timesignature', 'synth_batch_size', 'acestep_mode', 'recipe_engine', 'recipe_model', 'confirm_install', 'align_engine', 'language', 'lrc_text', 'vad_snap', 'vad_threshold_db', 'write_mode', 'inspiration', 'target_line', 'item_kind', 'item_id', 'item_payload', 'delete_file']
+    paramNames: ['action', 'install_dir', 'mcp_url', 'auto_pause_vram', 'title', 'style', 'style_spec', 'lyrics', 'abc', 'abc_after', 'events', 'keep_voice', 'overlap', 'keep_chords', 'voices', 'allow_tempo_change', 'instrumental', 'harmony', 'lora', 'input_path', 'out_dir', 'stem_engine', 'export_6stems', 'shot_ids', 'vocal_path', 'song_id', 'import_to_timeline', 'add_to_timeline', 'bind_to_shots', 'apply_captions', 'target_lufs', 'ceiling_dbtp', 'sample_rate', 'bit_depth', 'duration_sec', 'seed', 'mcp_tool', 'mcp_args', 'engine_preset', 'music_source', 'ace_backend', 'ace_variant', 'loop_depth', 'sampler_mode', 'steps', 'redo', 'keyscale', 'timesignature', 'synth_batch_size', 'acestep_mode', 'recipe_engine', 'recipe_model', 'confirm_install', 'align_engine', 'language', 'lrc_text', 'vad_snap', 'vad_threshold_db', 'write_mode', 'inspiration', 'target_line', 'item_kind', 'item_id', 'item_payload', 'delete_file', 'culture', 'scenes', 'target_duration_sec', 'output_path']
   },
   {
     index: 143,
@@ -1839,7 +1843,51 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Native local delivery & quality-gate engine: zero-context storyboard blind review (catching AI rhetorical questions & hollow filler), parameterized vertical Chinese title-plaque transparent PNG overlay, one-click dual clean/signed MP4 export from one editable .room/.dcut project, and automated 3:4 / 4:3 / 16:9 multi-ratio cover + 4-platform publish draft packaging.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'title', 'subtitle', 'text', 'shots', 'max_chars_per_shot', 'vertical_text', 'seal_text', 'signature_text', 'plaque_style', 'width', 'height', 'output_path', 'output_dir', 'place_on_track', 'overlay_track', 'base_name', 'codec', 'quality', 'loudness', 'save_projects', 'hero_time_sec', 'ratios', 'tags']
+    paramNames: ['action', 'title', 'subtitle', 'text', 'shots', 'max_chars_per_shot', 'vertical_text', 'seal_text', 'signature_text', 'plaque_style', 'width', 'height', 'output_path', 'output_dir', 'outputDir', 'locales', 'dryRun', 'place_on_track', 'overlay_track', 'base_name', 'codec', 'quality', 'loudness', 'save_projects', 'hero_time_sec', 'ratios', 'tags']
+  },
+  {
+    index: 149,
+    name: 'manage_consistency_lock',
+    title: 'Manage canvas consistency lock',
+    category: 'studio',
+    group: 'studio',
+    description: 'Reads, updates, clears, previews or lists presets for canvas consistencyLock. Applies style/palette prompts, per-shot characterBindings with wardrobe/referenceSetRevision, ordered turnaround references and Character/RefMod --refmod to downstream image/video renders. Preview returns resolvedBindings, referenceBudget (4-image limit) and legacyFallback; per-speaker locked voice IDs remain supported.',
+    readOnlyHint: false,
+    requiredParams: ['action'],
+    paramNames: ['action', 'locked', 'characterIds', 'stylePreset', 'palettePreset', 'stylePrompt', 'voiceBindings', 'characterPrompts', 'shotId', 'prompt', 'mode', 'speaker', 'imageModel', 'task']
+  },
+  {
+    index: 150,
+    name: 'manage_canvas_documents',
+    title: 'Manage multi-canvas documents',
+    category: 'studio',
+    group: 'studio',
+    description: 'Manages independent multi-canvas documents stored per project. The active document always lives in project.canvas (nodes, edges, revision); switching persists the current document and swaps in the target document with its own consistencyLock. New documents default to manual mode so autoSync does not overwrite them.',
+    readOnlyHint: false,
+    requiredParams: ['action'],
+    paramNames: ['action', 'docId', 'name', 'cloneCurrent', 'switchTo']
+  },
+  {
+    index: 151,
+    name: 'stitch_rough_cut',
+    title: 'Stitch quick rough-cut sample',
+    category: 'studio',
+    group: 'studio',
+    description: 'Deterministic local FFmpeg rough-cut stitch of shots with takes (no timeline round-trip needed): normalizes resolution/fps, concatenates clips with audio, loops and ducks optional BGM (default volume 0.25), generates SRT from shot dialogues and muxes mov_text subtitles plus sidecar .srt. Result mp4 is also registered into project assets for Media page visibility.',
+    readOnlyHint: false,
+    requiredParams: [],
+    paramNames: ['shotIds', 'order', 'locale', 'includeAudio', 'bgmPath', 'bgmAssetId', 'bgmVolume', 'subtitles', 'width', 'height', 'fps', 'outPath']
+  },
+  {
+    index: 152,
+    name: 'manage_history_film',
+    title: 'Manage historical film sources, schedule and pilot approval',
+    category: 'studio',
+    group: 'studio',
+    description: 'Builds historical, legend and culture films with fact-source ledgers, AI/fictional disclosure, character introductions, narration/dialogue/silence schedules, real pilot take and transcript approval, plus regional score planning. Pilot approval is required before batch rendering when enabled.',
+    readOnlyHint: false,
+    requiredParams: ['action'],
+    paramNames: ['action', 'bible', 'record', 'confirmApply', 'resetProject', 'shotId', 'takeId', 'transcript', 'approved', 'actualCostUsd', 'requirePilot']
   }
 ] as const
 
@@ -1875,85 +1923,85 @@ export const MCP_TOOL_ALIASES: readonly McpToolAliasMeta[] = [
   {
     oldName: 'batch_studio_ops',
     targetName: 'batch_edit',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use batch_edit({operations:[...]}); supports mixed timeline and studio ops in one atomic Undo.'
   },
   {
     oldName: 'set_studio_ui',
     targetName: 'set_ui_state',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use set_ui_state({stage, subview, studio_view_mode, selected_shot_id, ...}).'
   },
   {
     oldName: 'new_studio_project',
     targetName: 'new_project',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use new_project({mode:"studio", title, template_id, ...}).'
   },
   {
     oldName: 'open_studio_project',
     targetName: 'open_project',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use open_project({path, extract_dir}); auto-detects .dstudio/.dstudio.zip and .room/.dcut.'
   },
   {
     oldName: 'open_in_directcut',
     targetName: 'open_project',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'DirectCut & DirectStudio are unified in-process; use open_project({path}) directly.'
   },
   {
     oldName: 'save_studio_project',
     targetName: 'save_project',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use save_project({target:"studio", path, bundle, include_takes}).'
   },
   {
     oldName: 'export_rough_cut',
     targetName: 'export',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use export({source:"storyboard", format:"video", output_path, ...}).'
   },
   {
     oldName: 'export_to_directcut',
     targetName: 'export',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use export({source:"storyboard", format:"room"|"dcut", output_path}) or studio_shots_to_timeline.'
   },
   {
     oldName: 'verify_media_qa',
     targetName: 'verify_export_qa',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use verify_export_qa({path|shot_id, max_av_drift_ms, check_decode_xerror:true}).'
   },
   {
     oldName: 'get_shot_contact_sheet',
     targetName: 'view_contact_sheet',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use view_contact_sheet({source:"shot"|"continuity_strip", shot_id, ...}).'
   },
   {
     oldName: 'inspect_asset_frame',
     targetName: 'look_at_media',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use look_at_media({asset_id|shot_id|path, time_sec, include_image, kitty_preview}).'
   },
   {
     oldName: 'manage_subtitles',
     targetName: 'import_export_captions',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use import_export_captions({scope:"studio", action, cues, path, show_speaker_prefix}).'
   },
   {
     oldName: 'synthesize_voiceover',
     targetName: 'generate_speech',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use generate_speech({action:"synthesize", engine:"indextts"|"voxcpm2"|"auto", text, speaker, shot_id}).'
   },
   {
     oldName: 'get_hardware_and_tela_status',
     targetName: 'manage_engine',
-    removeIn: 'v3.0.0',
+    removeIn: 'v4.0.0',
     hint: 'Use manage_engine({action:"status", run_doctor:true}).'
   }
 ] as const

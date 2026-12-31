@@ -16,6 +16,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,6 +25,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 #endif
@@ -602,22 +605,39 @@ LocalTelaConfig load_local_tela_config() {
             cfg.yue2_mcp_url = u;
         }
     };
+    auto apply_residency_env = [](LocalTelaConfig& cfg) {
+        if (const std::string m = lower_ascii_rt(read_env_str("DIRECTCUT_TELA_RESIDENCY_MODE")); !m.empty()) {
+            cfg.residency_mode = m;
+        }
+        if (const std::string s = read_env_str("DIRECTCUT_TELA_MAX_SLOTS"); !s.empty()) {
+            try { cfg.residency_max_slots = std::stoi(s); } catch (...) {}
+        }
+        if (const std::string s = read_env_str("DIRECTCUT_TELA_IDLE_SECONDS"); !s.empty()) {
+            try { cfg.residency_idle_seconds = std::stoi(s); } catch (...) {}
+        }
+    };
+    auto apply_overrides = [&](LocalTelaConfig& c) {
+        apply_yue2_env(c);
+        apply_residency_env(c);
+    };
 
     LocalTelaConfig out;
     const std::string cfg_path = default_local_tela_config_path();
     const std::string low_cfg = lower_ascii_rt(cfg_path);
     if (cfg_path.empty() || low_cfg == "none" || low_cfg == "off") {
-        apply_yue2_env(out);
+        apply_overrides(out);
         return out;
     }
     out.config_path = cfg_path;
     const fs::path fp = directcut::utf8_to_path(cfg_path);
     std::error_code ec;
     if (!fs::exists(fp, ec) || !fs::is_regular_file(fp, ec)) {
+        apply_overrides(out);
         return out;
     }
     const std::string ext = lower_ascii_rt(directcut::path_to_utf8(fp.extension()));
     if (ext == ".download" || ext == ".part" || ext == ".tmp") {
+        apply_overrides(out);
         return out;
     }
 
@@ -644,7 +664,7 @@ LocalTelaConfig load_local_tela_config() {
             s_cache.file_size == fsize &&
             s_cache.mtime_ticks == mtime_ticks) {
             LocalTelaConfig cached = s_cache.value;
-            apply_yue2_env(cached);
+            apply_overrides(cached);
             return cached;
         }
     }
@@ -775,8 +795,20 @@ LocalTelaConfig load_local_tela_config() {
                 out.allow_low_vram_spectral = rt.at("allowLowVramSpectral").get<bool>();
             }
         }
+        if (j.contains("modelResidency") && j.at("modelResidency").is_object()) {
+            const auto& mr = j.at("modelResidency");
+            out.residency_mode = lower_ascii_rt(mr.value("mode", std::string{}));
+            if (mr.contains("maxResidentSlots") && mr.at("maxResidentSlots").is_number_integer()) {
+                out.residency_max_slots = mr.at("maxResidentSlots").get<int>();
+            }
+            if (mr.contains("idleSeconds") && mr.at("idleSeconds").is_number_integer()) {
+                out.residency_idle_seconds = mr.at("idleSeconds").get<int>();
+            }
+            out.residency_granularity = lower_ascii_rt(mr.value("unloadGranularity", std::string{}));
+        }
     } catch (...) {
-        return LocalTelaConfig{};
+        apply_overrides(out);
+        return out;
     }
 
     if (const std::string env_spill = read_env_str("DIRECTCUT_TELA_SPILL_DIR"); !env_spill.empty()) {
@@ -794,8 +826,82 @@ LocalTelaConfig load_local_tela_config() {
         s_cache.valid = true;
         s_cache.value = out;
     }
-    apply_yue2_env(out);
+    apply_overrides(out);
     return out;
+}
+
+ModelResidencyPolicy resolve_model_residency_policy(const LocalTelaConfig& local, int total_vram_mib) {
+    ModelResidencyPolicy p;
+    const bool low_vram = total_vram_mib > 0 && total_vram_mib < 24 * 1024;
+    const bool big_vram = total_vram_mib >= 48 * 1024;
+    p.mode = low_vram ? "idle_timeout" : "keep_resident";
+    p.max_resident_slots = big_vram ? 2 : 1;
+    p.idle_seconds = low_vram ? 180 : 300;
+    p.unload_granularity = "soft";
+
+    const std::string mode = lower_ascii_rt(local.residency_mode);
+    if (!mode.empty()) p.mode = mode;
+    if (local.residency_max_slots >= 1) p.max_resident_slots = local.residency_max_slots;
+    if (local.residency_idle_seconds > 0) p.idle_seconds = local.residency_idle_seconds;
+    if (!local.residency_granularity.empty()) p.unload_granularity = lower_ascii_rt(local.residency_granularity);
+
+    if (p.mode != "keep_resident" && p.mode != "idle_timeout" && p.mode != "unload_after_each" && p.mode != "off") {
+        p.mode = "keep_resident";
+    }
+    if (p.unload_granularity != "soft" && p.unload_granularity != "hard") p.unload_granularity = "soft";
+    p.max_resident_slots = std::clamp(p.max_resident_slots, 1, 4);
+    p.idle_seconds = std::clamp(p.idle_seconds, 10, 86400);
+    return p;
+}
+
+std::string decide_post_job_residency_action(
+    const ModelResidencyPolicy& policy,
+    bool queue_busy,
+    int batch_scope_count,
+    double sec_since_last_drain,
+    int in_flight,
+    int jobs_in_progress,
+    int jobs_queued) {
+    if (policy.mode != "unload_after_each") return "keep";
+    if (in_flight != 0 || jobs_in_progress > 0 || jobs_queued > 0) return "keep";
+    if (queue_busy || batch_scope_count > 0) return "keep";
+    if (sec_since_last_drain < 2.0) return "keep";
+    return policy.unload_granularity == "hard" ? "stop" : "free";
+}
+
+bool parse_tela_semver(const std::string& version_text, int& major, int& minor, int& patch) {
+    major = minor = patch = 0;
+    size_t pos = 0;
+    while (pos < version_text.size() && !(std::isdigit(static_cast<unsigned char>(version_text[pos])))) ++pos;
+    if (pos >= version_text.size()) return false;
+    const size_t start = pos;
+    size_t end = start;
+    while (end < version_text.size() && std::isdigit(static_cast<unsigned char>(version_text[end]))) ++end;
+    if (end >= version_text.size() || version_text[end] != '.') return false;
+    try {
+        major = std::stoi(version_text.substr(start, end - start));
+        size_t p2 = end + 1;
+        size_t e2 = p2;
+        while (e2 < version_text.size() && std::isdigit(static_cast<unsigned char>(version_text[e2]))) ++e2;
+        if (e2 == p2 || e2 >= version_text.size() || version_text[e2] != '.') return false;
+        minor = std::stoi(version_text.substr(p2, e2 - p2));
+        size_t p3 = e2 + 1;
+        size_t e3 = p3;
+        while (e3 < version_text.size() && std::isdigit(static_cast<unsigned char>(version_text[e3]))) ++e3;
+        if (e3 == p3) return false;
+        patch = std::stoi(version_text.substr(p3, e3 - p3));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool tela_version_at_least(const std::string& version_text, int req_major, int req_minor, int req_patch) {
+    int maj = 0, min = 0, pat = 0;
+    if (!parse_tela_semver(version_text, maj, min, pat)) return false;
+    if (maj != req_major) return maj > req_major;
+    if (min != req_minor) return min > req_minor;
+    return pat >= req_patch;
 }
 
 std::vector<std::string> resolve_tela_model_roots(const TelaConfig& cfg) {
@@ -1038,6 +1144,31 @@ ProcessRunResult run_external_process(
     return exec_win_process(exe_path, args, env_overrides, log_path, timeout_sec, cancel_flag);
 }
 
+bool validate_reference_media_kind(const std::string& path, ReferenceMediaKind expected, std::string& error) {
+    if (path.empty()) {
+        error = "Reference path is empty";
+        return false;
+    }
+    const auto probe = probe_media_file(path, false);
+    if (!probe.ok) {
+        error = probe.error.empty() ? "Reference media cannot be decoded: " + path : probe.error;
+        return false;
+    }
+    const std::string extension = lower_ascii_rt(directcut::path_to_utf8(directcut::utf8_to_path(path).extension()));
+    static const std::unordered_set<std::string> video_extensions = {
+        ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mts", ".m2ts", ".mpg", ".mpeg", ".wmv"
+    };
+    const bool has_visual = probe.width > 0 && probe.height > 0;
+    const bool is_video = has_visual &&
+        (probe.nb_frames > 1 || probe.duration_sec > 0.1 || video_extensions.count(extension) > 0);
+    const bool matches = (expected == ReferenceMediaKind::Video) ? is_video : (has_visual && !is_video);
+    if (!matches) {
+        error = std::string(expected == ReferenceMediaKind::Video ? "REFERENCE_VIDEO_REQUIRED" : "REFERENCE_IMAGE_REQUIRED") +
+            ": incompatible reference media type: " + path;
+    }
+    return matches;
+}
+
 MediaProbeInfo probe_media_file(const std::string& path, bool run_xerror_check) {
     MediaProbeInfo info;
     std::error_code ec;
@@ -1083,6 +1214,10 @@ MediaProbeInfo probe_media_file(const std::string& path, bool run_xerror_check) 
         const auto j = nlohmann::json::parse(pr.output);
         double v_dur = 0.0;
         double a_dur = -1.0;
+        double v_start = 0.0;
+        double a_start = 0.0;
+        bool has_v_start = false;
+        bool has_a_start = false;
         if (j.contains("format") && j.at("format").is_object()) {
             const auto& fm = j.at("format");
             if (fm.contains("duration") && fm.at("duration").is_string()) {
@@ -1104,6 +1239,12 @@ MediaProbeInfo probe_media_file(const std::string& path, bool run_xerror_check) 
                     if (s.contains("duration") && s.at("duration").is_string()) {
                         try { v_dur = std::stod(s.at("duration").get<std::string>()); } catch (...) {}
                     }
+                    if (s.contains("start_time") && s.at("start_time").is_string()) {
+                        try {
+                            v_start = std::stod(s.at("start_time").get<std::string>());
+                            has_v_start = true;
+                        } catch (...) {}
+                    }
                     if (v_dur <= 0.0) v_dur = info.duration_sec;
                 } else if (ctype == "audio" && !info.has_audio) {
                     info.has_audio = true;
@@ -1113,8 +1254,17 @@ MediaProbeInfo probe_media_file(const std::string& path, bool run_xerror_check) 
                     if (s.contains("duration") && s.at("duration").is_string()) {
                         try { a_dur = std::stod(s.at("duration").get<std::string>()); } catch (...) {}
                     }
+                    if (s.contains("start_time") && s.at("start_time").is_string()) {
+                        try {
+                            a_start = std::stod(s.at("start_time").get<std::string>());
+                            has_a_start = true;
+                        } catch (...) {}
+                    }
                 }
             }
+        }
+        if (has_v_start && has_a_start) {
+            info.av_start_delta_ms = std::round(std::abs(v_start - a_start) * 1000.0 * 1000.0) / 1000.0;
         }
         if (v_dur > 0.0) info.duration_sec = v_dur;
         if (info.has_audio && v_dur > 0.0 && a_dur >= 0.0) {
@@ -1167,6 +1317,8 @@ HttpResponse http_download_bytes(const std::string& url, const std::map<std::str
 struct TelaRuntime::WorkerEntry {
     ServeWorkerStatus status;
     std::string api_key;
+    bool recycle_pending = false;
+    std::chrono::steady_clock::time_point last_used_at = std::chrono::steady_clock::now();
 #ifdef _WIN32
     HANDLE process = nullptr;
     HANDLE job = nullptr;
@@ -1174,11 +1326,22 @@ struct TelaRuntime::WorkerEntry {
 #endif
 };
 
+struct TelaRuntime::ServeSlotHandle {
+    std::string worker_id;
+    int port = 0;
+    std::string api_key;
+    bool auto_managed = false;
+};
+
 TelaRuntime::TelaRuntime(TelaConfig config) : config_(std::move(config)) {
     config_.tela_exe = resolve_tela_executable(config_.tela_exe);
+    res_thread_ = std::thread(&TelaRuntime::residency_housekeeping_loop, this);
 }
 
 TelaRuntime::~TelaRuntime() {
+    res_stop_.store(true);
+    res_cv_.notify_all();
+    if (res_thread_.joinable()) res_thread_.join();
     stop_all_workers();
 }
 
@@ -1208,6 +1371,12 @@ std::map<std::string, std::string> TelaRuntime::build_child_env() const {
         env["TELA_PREVIEW_PROTO"] = config_.preview_proto;
     }
     env["TELA_OVERWRITE"] = "1";
+    if (std::getenv("TELA_TOKENIZER_THREADS") == nullptr) {
+        const std::string ver = detect_tela_version_for_exe(resolve_tela_executable(config_.tela_exe));
+        if (tela_version_at_least(ver, 0, 6, 1)) {
+            env["TELA_TOKENIZER_THREADS"] = "4";
+        }
+    }
     // Strip Windows PROGRAMFILES/PROGRAMW6432 to prevent Chinese Windows localized path crashes in tela.exe
     env["PROGRAMFILES"] = kEnvUnsetSentinel;
     env["PROGRAMW6432"] = kEnvUnsetSentinel;
@@ -1265,6 +1434,14 @@ TelaHardwareInfo TelaRuntime::run_doctor(bool force_refresh) const {
         const nlohmann::json j = nlohmann::json::parse(r.output.substr(lb, rb - lb + 1));
         if (j.contains("version") && j.at("version").is_string()) {
             info.tela_version = j.at("version").get<std::string>();
+        }
+        if (j.contains("build") && j.at("build").is_object()) {
+            const auto& b = j.at("build");
+            info.l2_hints = b.value("l2_hints", false);
+            info.cuda_toolkit = b.value("cuda_toolkit", std::string{});
+        }
+        if (j.contains("host") && j.at("host").is_object()) {
+            info.host_ram_avail_mb = j.at("host").value("ram_avail_mb", 0);
         }
         if (j.contains("gpu") && j.at("gpu").is_object()) {
             const auto& g = j.at("gpu");
@@ -1440,6 +1617,18 @@ bool TelaRuntime::start_serve_worker(
     if (!api_key.empty()) {
         cmd += L" --api-key " + quote_win_arg(utf8_to_wide(api_key));
     }
+    bool has_start_free = false;
+    bool has_idle_flag = false;
+    for (const auto& a : serve_args) {
+        if (a == "--start-free") has_start_free = true;
+        if (a == "--idle-unload-seconds") has_idle_flag = true;
+    }
+    if (start_free && !has_start_free) {
+        cmd += L" --start-free";
+    }
+    if (idle_unload_seconds > 0 && !has_idle_flag) {
+        cmd += L" --idle-unload-seconds " + utf8_to_wide(std::to_string(idle_unload_seconds));
+    }
     for (const auto& a : serve_args) {
         cmd.push_back(L' ');
         cmd += quote_win_arg(utf8_to_wide(a));
@@ -1499,7 +1688,13 @@ bool TelaRuntime::start_serve_worker(
     CloseHandle(pi.hThread);
 
     auto entry = std::make_unique<WorkerEntry>();
-    entry->status = {worker_id, model_label, port, true, false, false, start_free, idle_unload_seconds, 0, 0, log_path};
+    entry->status.worker_id = worker_id;
+    entry->status.model_label = model_label;
+    entry->status.port = port;
+    entry->status.running = true;
+    entry->status.start_free = start_free;
+    entry->status.idle_unload_seconds = idle_unload_seconds;
+    entry->status.log_path = log_path;
     entry->api_key = api_key;
     entry->process = pi.hProcess;
     entry->job = hJob;
@@ -1594,8 +1789,13 @@ std::vector<ServeWorkerStatus> TelaRuntime::list_workers() const {
             st.running = (code == STILL_ACTIVE);
         }
 #endif
+        st.in_flight = std::max(0, w->status.in_flight);
+        st.auto_managed = w->status.auto_managed;
+        st.residency_key = w->status.residency_key;
         if (st.running) {
-            const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(st.port) + "/health", {}, 1000);
+            std::map<std::string, std::string> hdrs;
+            if (!w->api_key.empty()) hdrs["Authorization"] = "Bearer " + w->api_key;
+            const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(st.port) + "/health", hdrs, 1000);
             if (hr.ok()) {
                 try {
                     const auto j = nlohmann::json::parse(hr.body);
@@ -1609,6 +1809,25 @@ std::vector<ServeWorkerStatus> TelaRuntime::list_workers() const {
                         st.vram_free_mb = j.at("vram_free_mb").get<int>();
                     } else if (j.contains("gpu") && j.at("gpu").is_object()) {
                         st.vram_free_mb = j.at("gpu").value("vram_free_mb", 0);
+                    }
+                    if (j.contains("perf") && j.at("perf").is_object()) {
+                        const auto& pf = j.at("perf");
+                        if (pf.contains("cuda_graph")) {
+                            st.cuda_graph_state = pf.at("cuda_graph").is_string() ? pf.at("cuda_graph").get<std::string>() : pf.at("cuda_graph").dump();
+                            if (st.cuda_graph_state.size() > 80) st.cuda_graph_state.resize(80);
+                        }
+                        if (pf.contains("text_evictions") && pf.at("text_evictions").is_number()) {
+                            st.text_evictions = pf.at("text_evictions").get<int>();
+                        }
+                    }
+                    if (j.contains("residency") && j.at("residency").is_object()) {
+                        const auto& rs = j.at("residency");
+                        if (rs.contains("aux_evictions") && rs.at("aux_evictions").is_number()) {
+                            st.aux_evictions = rs.at("aux_evictions").get<int>();
+                        }
+                        if (rs.contains("degraded_reason") && rs.at("degraded_reason").is_string()) {
+                            st.degraded_reason = rs.at("degraded_reason").get<std::string>();
+                        }
                     }
                 } catch (...) {
                 }
@@ -1639,7 +1858,9 @@ std::optional<std::pair<ServeWorkerStatus, std::string>> TelaRuntime::find_ready
         }
     }
     if (!cand.has_value()) return std::nullopt;
-    const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(cand->first.port) + "/health", {}, 1000);
+    std::map<std::string, std::string> hdrs;
+    if (!cand->second.empty()) hdrs["Authorization"] = "Bearer " + cand->second;
+    const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(cand->first.port) + "/health", hdrs, 1000);
     if (!hr.ok()) return std::nullopt;
     try {
         const auto j = nlohmann::json::parse(hr.body);
@@ -1655,30 +1876,562 @@ std::optional<std::pair<ServeWorkerStatus, std::string>> TelaRuntime::find_ready
     return std::nullopt;
 }
 
+namespace {
+
+std::string extract_semver_token(const std::string& text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(text[i]))) continue;
+        size_t p = i;
+        while (p < text.size() && std::isdigit(static_cast<unsigned char>(text[p]))) ++p;
+        if (p >= text.size() || text[p] != '.') continue;
+        size_t q = p + 1;
+        while (q < text.size() && std::isdigit(static_cast<unsigned char>(text[q]))) ++q;
+        if (q >= text.size() || q == p + 1 || text[q] != '.') continue;
+        size_t r = q + 1;
+        while (r < text.size() && std::isdigit(static_cast<unsigned char>(text[r]))) ++r;
+        if (r == q + 1) continue;
+        return text.substr(i, r - i);
+    }
+    return {};
+}
+
+int allocate_free_loopback_port() {
+#ifdef _WIN32
+    static const bool wsa_ready = []() {
+        WSADATA wsa{};
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    if (wsa_ready) {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s != INVALID_SOCKET) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(0);
+            if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                int len = sizeof(addr);
+                if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+                    const int port = static_cast<int>(ntohs(addr.sin_port));
+                    closesocket(s);
+                    if (port > 1024) return port;
+                }
+            }
+            closesocket(s);
+        }
+    }
+#endif
+    return 19000 + static_cast<int>((std::hash<std::string>{}(directcut::generate_uuid())) % 30000);
+}
+
+std::map<std::string, std::string> bearer_hdrs(const std::string& api_key) {
+    std::map<std::string, std::string> hdrs;
+    if (!api_key.empty()) hdrs["Authorization"] = "Bearer " + api_key;
+    return hdrs;
+}
+
+struct ScopeExitGuard {
+    std::function<void()> fn;
+    ~ScopeExitGuard() { if (fn) fn(); }
+};
+
+} // namespace
+
+std::string TelaRuntime::detect_tela_version_for_exe(const std::string& exe) const {
+    if (exe.empty()) return {};
+    std::lock_guard<std::mutex> vlk(ver_mu_);
+    if (cached_version_for_exe_ == exe && !cached_tela_version_str_.empty()) {
+        return cached_tela_version_str_;
+    }
+    const ProcessRunResult rr = run_external_process(exe, {"--version"}, {}, {}, 15, nullptr);
+    std::string token = extract_semver_token(rr.output);
+    if (token.empty()) token = extract_semver_token(rr.error);
+    if (!token.empty()) {
+        cached_version_for_exe_ = exe;
+        cached_tela_version_str_ = token;
+    }
+    return token;
+}
+
+ModelResidencyPolicy TelaRuntime::current_residency_policy() {
+    {
+        std::lock_guard<std::mutex> plk(policy_mu_);
+        if (policy_override_.has_value()) return *policy_override_;
+    }
+    int total_vram = 0;
+    {
+        std::lock_guard<std::mutex> dlk(doctor_mu_);
+        if (cached_doctor_.has_value()) total_vram = cached_doctor_->total_vram_mib;
+    }
+    return resolve_model_residency_policy(load_local_tela_config(), total_vram);
+}
+
+bool TelaRuntime::set_residency_policy(const ModelResidencyPolicy& policy_in, std::string& err) {
+    ModelResidencyPolicy policy = policy_in;
+    if (policy.mode != "keep_resident" && policy.mode != "idle_timeout" &&
+        policy.mode != "unload_after_each" && policy.mode != "off") {
+        err = "Invalid residency mode: " + policy.mode;
+        return false;
+    }
+    if (policy.unload_granularity != "soft" && policy.unload_granularity != "hard") {
+        err = "Invalid unload granularity: " + policy.unload_granularity;
+        return false;
+    }
+    policy.max_resident_slots = std::clamp(policy.max_resident_slots, 1, 4);
+    policy.idle_seconds = std::clamp(policy.idle_seconds, 10, 86400);
+
+    ModelResidencyPolicy prev = current_residency_policy();
+    const std::string cfg_path = default_local_tela_config_path();
+    const std::string low_cfg = lower_ascii_rt(cfg_path);
+    if (!cfg_path.empty() && low_cfg != "none" && low_cfg != "off" && low_cfg != "disabled") {
+        const fs::path fp = directcut::utf8_to_path(cfg_path);
+        nlohmann::json j = nlohmann::json::object();
+        std::error_code ec;
+        if (fs::exists(fp, ec) && fs::is_regular_file(fp, ec)) {
+            try {
+                std::ifstream ifs(fp, std::ios::binary);
+                j = nlohmann::json::parse(ifs);
+            } catch (const std::exception& e) {
+                err = std::string("Failed to parse tela.json for residency persistence: ") + e.what();
+                return false;
+            }
+            if (!j.is_object()) {
+                err = "tela.json root is not a JSON object";
+                return false;
+            }
+        }
+        j["modelResidency"] = {
+            {"mode", policy.mode},
+            {"maxResidentSlots", policy.max_resident_slots},
+            {"idleSeconds", policy.idle_seconds},
+            {"unloadGranularity", policy.unload_granularity}
+        };
+        const std::string text = j.dump(2);
+        if (!write_binary_atomic(cfg_path, text.data(), text.size())) {
+            err = "Failed writing modelResidency to tela.json";
+            return false;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> plk(policy_mu_);
+        policy_override_ = policy;
+    }
+    if (prev.mode != policy.mode || prev.idle_seconds != policy.idle_seconds) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [_, w] : workers_) {
+            if (w->status.auto_managed) w->recycle_pending = true;
+        }
+    }
+    res_cv_.notify_all();
+    return true;
+}
+
+nlohmann::json TelaRuntime::get_residency_info() {
+    const ModelResidencyPolicy p = current_residency_policy();
+    const std::string ver = detect_tela_version_for_exe(resolve_tela_executable(config_.tela_exe));
+    return {
+        {"mode", p.mode},
+        {"maxResidentSlots", p.max_resident_slots},
+        {"idleSeconds", p.idle_seconds},
+        {"unloadGranularity", p.unload_granularity},
+        {"supported", tela_version_supports_residency(ver)},
+        {"currentVersion", ver},
+        {"minResidencyVersion", "0.5.26"}
+    };
+}
+
+void TelaRuntime::on_render_queue_activity(bool queue_busy, int batch_count, const std::string& mode_override) {
+    {
+        std::lock_guard<std::mutex> plk(policy_mu_);
+        last_job_mode_override_ = mode_override;
+    }
+    render_queue_busy_.store(queue_busy);
+    batch_scope_count_.store(batch_count);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    last_queue_drain_steady_ms_.store(now_ms);
+    res_cv_.notify_all();
+}
+
+int TelaRuntime::queue_in_flight_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const auto& [_, w] : workers_) {
+        if (w->status.in_flight > 0) n += w->status.in_flight;
+    }
+    return n;
+}
+
+bool TelaRuntime::find_auto_slot_for_recipe(const std::string& residency_key, ServeSlotHandle& out) {
+    std::string wid, api_key;
+    int port = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [k, w] : workers_) {
+            if (!w->status.auto_managed || w->status.residency_key != residency_key || w->recycle_pending) continue;
+            if (w->status.in_flight < 0) continue;
+#ifdef _WIN32
+            DWORD code = 0;
+            if (!w->process || !GetExitCodeProcess(w->process, &code) || code != STILL_ACTIVE) continue;
+#endif
+            wid = k;
+            port = w->status.port;
+            api_key = w->api_key;
+            break;
+        }
+    }
+    if (wid.empty()) return false;
+    const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(port) + "/health", bearer_hdrs(api_key), 1000);
+    if (!hr.ok()) return false;
+    try {
+        const auto j = nlohmann::json::parse(hr.body);
+        if (j.value("status", "") != "ok") return false;
+    } catch (...) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = workers_.find(wid);
+        if (it != workers_.end() && it->second->status.in_flight >= 0) {
+            it->second->last_used_at = std::chrono::steady_clock::now();
+        }
+    }
+    out.worker_id = wid;
+    out.port = port;
+    out.api_key = api_key;
+    out.auto_managed = true;
+    return true;
+}
+
+bool TelaRuntime::ensure_resident_slot(
+    const ServeModelRecipe& recipe,
+    const ModelResidencyPolicy& policy,
+    ServeSlotHandle& out,
+    std::string& err) {
+    if (find_auto_slot_for_recipe(recipe.residency_key, out)) return true;
+    if (policy.mode == "off") { err = "residency_off"; return false; }
+
+    std::lock_guard<std::mutex> rlk(residency_mu_);
+    if (find_auto_slot_for_recipe(recipe.residency_key, out)) return true;
+    if (res_stop_.load()) { err = "runtime_shutting_down"; return false; }
+
+    std::string exe, models_dir, tela_pref;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        tela_pref = config_.tela_exe;
+        models_dir = config_.models_dir;
+    }
+    exe = resolve_tela_executable(tela_pref);
+    if (exe.empty()) { err = kEngineNotConfiguredMsg; return false; }
+    if (!tela_version_supports_residency(detect_tela_version_for_exe(exe))) {
+        err = "Tela >= 0.5.26 required for model residency";
+        return false;
+    }
+    const LocalTelaConfig local = load_local_tela_config();
+    if (models_dir.empty()) models_dir = local.models_dir;
+
+    struct SlotInfo { std::string id; bool recycle; std::chrono::steady_clock::time_point last_used; int in_flight; };
+    std::vector<SlotInfo> alive;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [id, w] : workers_) {
+            if (!w->status.auto_managed) continue;
+#ifdef _WIN32
+            DWORD code = 0;
+            if (!w->process || !GetExitCodeProcess(w->process, &code) || code != STILL_ACTIVE) continue;
+#endif
+            alive.push_back({id, w->recycle_pending, w->last_used_at, w->status.in_flight});
+        }
+    }
+    std::sort(alive.begin(), alive.end(), [](const SlotInfo& a, const SlotInfo& b) { return a.last_used < b.last_used; });
+
+    int active_count = 0;
+    for (const auto& s : alive) if (!s.recycle) ++active_count;
+    for (const auto& s : alive) {
+        if (active_count < policy.max_resident_slots) break;
+        if (s.in_flight > 0) continue;
+        stop_serve_worker(s.id);
+        --active_count;
+    }
+    if (active_count >= policy.max_resident_slots) {
+        err = "max_resident_slots_all_busy";
+        return false;
+    }
+
+    const int port = allocate_free_loopback_port();
+    std::vector<std::string> sargs = recipe.serve_args;
+    sargs.push_back("--allow-local-paths");
+    if (!models_dir.empty()) sargs.insert(sargs.end(), {"--models", models_dir});
+
+    const fs::path log_dir = fs::temp_directory_path() / "directcut_tela_serve";
+    std::error_code ec;
+    fs::create_directories(log_dir, ec);
+    const std::string log_path = directcut::path_to_utf8(log_dir / ("serve_" + recipe.model_label + "_" + std::to_string(port) + ".log"));
+
+    std::string wid = "auto_" + recipe.model_label + "_" + recipe.residency_key.substr(0, 8);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (workers_.find(wid) != workers_.end()) wid += "_" + std::to_string(port);
+    }
+    const int idle_sec = policy.mode == "idle_timeout" ? policy.idle_seconds : 0;
+    if (!start_serve_worker(wid, recipe.model_label, port, sargs, "directstudio_local", log_path, err, true, idle_sec)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = workers_.find(wid);
+        if (it != workers_.end()) {
+            it->second->status.auto_managed = true;
+            it->second->status.residency_key = recipe.residency_key;
+            it->second->last_used_at = std::chrono::steady_clock::now();
+        }
+    }
+
+    const auto hdrs = bearer_hdrs("directstudio_local");
+    bool ready = false;
+    for (int i = 0; i < 60 && !res_stop_.load(); ++i) {
+#ifdef _WIN32
+        HANDLE hproc = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = workers_.find(wid);
+            if (it != workers_.end()) hproc = it->second->process;
+        }
+        if (hproc) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(hproc, &code) && code != STILL_ACTIVE) {
+                stop_serve_worker(wid);
+                err = "tela serve worker exited before /health ready. Log: " + log_path;
+                return false;
+            }
+        }
+#endif
+        const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(port) + "/health", hdrs, 1500);
+        if (hr.ok()) {
+            try {
+                const auto j = nlohmann::json::parse(hr.body);
+                if (j.value("status", "") == "ok") { ready = true; break; }
+            } catch (...) {}
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    if (!ready) {
+        stop_serve_worker(wid);
+        err = "tela serve worker timed out waiting for /health. Log: " + log_path;
+        return false;
+    }
+
+    out.worker_id = wid;
+    out.port = port;
+    out.api_key = "directstudio_local";
+    out.auto_managed = true;
+    res_cv_.notify_all();
+    return true;
+}
+
+bool TelaRuntime::begin_worker_request(const std::string& worker_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = workers_.find(worker_id);
+    if (it == workers_.end()) return false;
+    if (it->second->status.in_flight < 0) return false;
+    ++it->second->status.in_flight;
+    it->second->last_used_at = std::chrono::steady_clock::now();
+    return true;
+}
+
+void TelaRuntime::end_worker_request(const std::string& worker_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = workers_.find(worker_id);
+    if (it == workers_.end()) return;
+    if (it->second->status.in_flight > 0) --it->second->status.in_flight;
+    it->second->last_used_at = std::chrono::steady_clock::now();
+}
+
+bool TelaRuntime::free_or_stop_auto_slot(const std::string& worker_id, bool hard) {
+    int port = 0;
+    std::string api_key;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = workers_.find(worker_id);
+        if (it == workers_.end() || !it->second->status.auto_managed) return false;
+        if (it->second->status.in_flight != 0) return false;
+        it->second->status.in_flight = -1;
+        port = it->second->status.port;
+        api_key = it->second->api_key;
+    }
+
+    const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(port) + "/health", bearer_hdrs(api_key), 2000);
+    bool idle_ok = false;
+    if (hr.ok()) {
+        try {
+            const auto j = nlohmann::json::parse(hr.body);
+            idle_ok = (j.value("jobs_in_progress", 0) == 0) && (j.value("jobs_queued", 0) == 0);
+        } catch (...) {}
+    }
+    if (!idle_ok) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = workers_.find(worker_id);
+        if (it != workers_.end() && it->second->status.in_flight == -1) it->second->status.in_flight = 0;
+        return false;
+    }
+
+    if (hard) {
+        return stop_serve_worker(worker_id);
+    }
+    const bool freed = free_serve_worker(worker_id, nullptr);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = workers_.find(worker_id);
+        if (it != workers_.end() && it->second->status.in_flight == -1) {
+            it->second->status.in_flight = 0;
+            it->second->last_used_at = std::chrono::steady_clock::now();
+        }
+    }
+    return freed;
+}
+
+void TelaRuntime::apply_post_image_residency(
+    const std::string& worker_id,
+    bool will_run_pixel_upscale,
+    const std::string& residency_mode_override) {
+    if (worker_id.empty()) return;
+    bool is_auto = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = workers_.find(worker_id);
+        if (it == workers_.end() || !it->second->status.auto_managed) return;
+        is_auto = it->second->status.auto_managed;
+    }
+    if (!is_auto) return;
+
+    ModelResidencyPolicy policy = current_residency_policy();
+    if (residency_mode_override == "keep_resident" || residency_mode_override == "idle_timeout" ||
+        residency_mode_override == "unload_after_each" || residency_mode_override == "off") {
+        policy.mode = residency_mode_override;
+    }
+
+    if (policy.mode == "unload_after_each") {
+        free_or_stop_auto_slot(worker_id, policy.unload_granularity == "hard");
+        return;
+    }
+    if (will_run_pixel_upscale && policy.mode != "off") {
+        int port = 0;
+        std::string api_key;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = workers_.find(worker_id);
+            if (it != workers_.end()) { port = it->second->status.port; api_key = it->second->api_key; }
+        }
+        if (port > 0) {
+            const HttpResponse hr = http_get("http://127.0.0.1:" + std::to_string(port) + "/health", bearer_hdrs(api_key), 1500);
+            if (hr.ok()) {
+                try {
+                    const auto j = nlohmann::json::parse(hr.body);
+                    const int free_mb = j.value("vram_free_mb", 0);
+                    if (free_mb > 0 && free_mb < 24000) free_or_stop_auto_slot(worker_id, false);
+                } catch (...) {}
+            }
+        }
+    }
+}
+
+void TelaRuntime::residency_housekeeping_loop() {
+    while (!res_stop_.load()) {
+        {
+            std::unique_lock<std::mutex> lk(res_cv_mu_);
+            res_cv_.wait_for(lk, std::chrono::milliseconds(500), [this]() { return res_stop_.load(); });
+            if (res_stop_.load()) break;
+        }
+
+        std::vector<std::pair<std::string, bool>> auto_ids;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& [id, w] : workers_) {
+                if (w->status.auto_managed) auto_ids.push_back({id, w->recycle_pending});
+            }
+        }
+        if (auto_ids.empty()) continue;
+
+        for (const auto& [id, recycle] : auto_ids) {
+            if (recycle) free_or_stop_auto_slot(id, true);
+        }
+
+        ModelResidencyPolicy policy = current_residency_policy();
+        {
+            std::lock_guard<std::mutex> plk(policy_mu_);
+            if (!last_job_mode_override_.empty() &&
+                (last_job_mode_override_ == "keep_resident" || last_job_mode_override_ == "idle_timeout" ||
+                 last_job_mode_override_ == "unload_after_each" || last_job_mode_override_ == "off")) {
+                policy.mode = last_job_mode_override_;
+            }
+        }
+        if (policy.mode != "unload_after_each") continue;
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t last_ms = last_queue_drain_steady_ms_.load();
+        const double sec_since = last_ms <= 0 ? 999.0 : static_cast<double>(now_ms - last_ms) / 1000.0;
+        const std::string action = decide_post_job_residency_action(
+            policy,
+            render_queue_busy_.load(),
+            batch_scope_count_.load(),
+            sec_since,
+            0, 0, 0);
+        if (action == "keep") continue;
+        for (const auto& [id, recycle] : auto_ids) {
+            if (recycle) continue;
+            free_or_stop_auto_slot(id, action == "stop");
+        }
+    }
+}
+
 bool TelaRuntime::try_render_image_via_serve(
     const StudioShot& shot,
     const std::string& output_path,
     ProcessRunResult& out_res,
-    std::string& out_worker_id) const {
-    if (shot.mode != ShotMode::Image) return false;
-    if (shot.image_model != "ideogram_4_6") return false;
-    if (!shot.image_task.empty() && shot.image_task != "t2i") return false;
-    if (!shot.refs.empty() || shot.cfg_scale > 0.0 || !shot.sampler.empty()) return false;
-    if (shot.facefix || shot.diff_diffusion) return false;
+    std::string& out_worker_id,
+    const std::string& residency_mode_override) {
+    TelaConfig cfg;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg = config_;
+    }
+    const LocalTelaConfig local = load_local_tela_config();
+    const ServeModelRecipe recipe = build_serve_recipe_image(shot, cfg, local);
+    if (!recipe.ok) return false;
 
-    const auto worker = find_ready_worker("ideogram");
-    if (!worker.has_value()) return false;
+    ModelResidencyPolicy policy = current_residency_policy();
+    if (residency_mode_override == "keep_resident" || residency_mode_override == "idle_timeout" ||
+        residency_mode_override == "unload_after_each" || residency_mode_override == "off") {
+        policy.mode = residency_mode_override;
+    }
+
+    ServeSlotHandle slot;
+    std::string slot_err;
+    if (policy.mode != "off") {
+        if (!ensure_resident_slot(recipe, policy, slot, slot_err)) return false;
+    } else {
+        const auto w = find_ready_worker(recipe.model_label);
+        if (!w.has_value()) return false;
+        slot.worker_id = w->first.worker_id;
+        slot.port = w->first.port;
+        slot.api_key = w->second;
+        slot.auto_managed = false;
+    }
 
     const ServePayloadResult sp = build_serve_payload_safe(shot, false);
     if (!sp.ok) return false;
+    nlohmann::json payload = sp.payload;
+    if (!recipe.request_lora.empty()) {
+        if (!payload.contains("options") || !payload["options"].is_array()) payload["options"] = nlohmann::json::array();
+        payload["options"].push_back("lora=" + recipe.request_lora);
+    }
+
+    if (!begin_worker_request(slot.worker_id)) return false;
+    ScopeExitGuard guard{[this, wid = slot.worker_id]() { this->end_worker_request(wid); }};
 
     const auto t0 = std::chrono::steady_clock::now();
-    std::map<std::string, std::string> hdrs;
-    if (!worker->second.empty()) {
-        hdrs["Authorization"] = "Bearer " + worker->second;
-    }
-    const std::string url = "http://127.0.0.1:" + std::to_string(worker->first.port) + "/v1/images/generations";
-    const HttpResponse hr = http_post_json(url, sp.payload, hdrs, 180000);
+    const std::string url = "http://127.0.0.1:" + std::to_string(slot.port) + "/v1/images/generations";
+    const HttpResponse hr = http_post_json(url, payload, bearer_hdrs(slot.api_key), 180000);
     if (!hr.ok()) return false;
 
     try {
@@ -1690,12 +2443,14 @@ bool TelaRuntime::try_render_image_via_serve(
         if (png.size() < 64 || !write_binary_atomic(output_path, png.data(), png.size())) return false;
 
         const double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        out_worker_id = worker->first.worker_id;
+        out_worker_id = slot.worker_id;
         out_res = ProcessRunResult{};
         out_res.exit_code = 0;
         out_res.wall_sec = wall_sec;
+        out_res.served_via = slot.auto_managed ? "serve_resident" : "serve_manual";
         out_res.perf.total_s = format_wall_sec_2(wall_sec) + "s";
-        out_res.perf.raw_line = "[tela:serve] worker=" + out_worker_id + " total=" + out_res.perf.total_s;
+        out_res.perf.raw_line = "[tela:serve] worker=" + out_worker_id + " residency=" + policy.mode +
+            " residency_key=" + recipe.residency_key + " total=" + out_res.perf.total_s;
         return true;
     } catch (...) {
         return false;
@@ -1710,35 +2465,55 @@ bool TelaRuntime::try_render_video_via_serve(
     const std::string& output_path,
     ProcessRunResult& out_res,
     std::string& out_worker_id,
-    const std::atomic<bool>* cancel_flag) const {
-    if (tier != QualityTier::Draft && tier != QualityTier::BalancedLatentUp) return false;
-    if (shot.mode != ShotMode::T2VA && shot.mode != ShotMode::I2VA) return false;
-    if (!shot.video_engine.empty() && shot.video_engine != "auto" && shot.video_engine != "h3_fl2va") return false;
-    const std::string two_stage = lower_ascii_rt(shot.two_stage_upscaler);
-    const bool allow_two_stage = two_stage.empty() || two_stage == "none" || two_stage == "h3_latent_upscaler" || two_stage == "inplace_refine";
-    if (!allow_two_stage) return false;
-    if (!shot.spectral_mode.empty() && shot.spectral_mode != "off") return false;
-    if (shot.facefix || shot.step_cache != "off" || shot.window_blend != "off" || shot.ref_tokens_mode == "codec" || shot.frames > 362) return false;
-    if (shot.last_frame_asset_id.has_value() && !shot.last_frame_asset_id->empty()) return false;
-    if (!shot.refs.empty() || !shot.dials.empty()) return false;
+    const std::atomic<bool>* cancel_flag,
+    const std::string& residency_mode_override) {
+    TelaConfig cfg;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg = config_;
+    }
+    const LocalTelaConfig local = load_local_tela_config();
+    const ServeModelRecipe recipe = build_serve_recipe_video(shot, tier, cfg, local, assets);
+    if (!recipe.ok) return false;
 
-    const auto worker = find_ready_worker("h3_fl2va");
-    if (!worker.has_value()) return false;
+    ModelResidencyPolicy policy = current_residency_policy();
+    if (residency_mode_override == "keep_resident" || residency_mode_override == "idle_timeout" ||
+        residency_mode_override == "unload_after_each" || residency_mode_override == "off") {
+        policy.mode = residency_mode_override;
+    }
+
+    ServeSlotHandle slot;
+    std::string slot_err;
+    if (policy.mode != "off") {
+        if (!ensure_resident_slot(recipe, policy, slot, slot_err)) return false;
+    } else {
+        const auto w = find_ready_worker(recipe.model_label);
+        if (!w.has_value()) return false;
+        slot.worker_id = w->first.worker_id;
+        slot.port = w->first.port;
+        slot.api_key = w->second;
+        slot.auto_managed = false;
+    }
 
     std::string input_ref_uri;
-    if (shot.mode == ShotMode::I2VA) {
-        if (!shot.first_frame_asset_id.has_value() || shot.first_frame_asset_id->empty()) return false;
+    std::string last_frame_path;
+    if (shot.mode == ShotMode::I2VA || shot.mode == ShotMode::FL2VA) {
+        if (!shot.first_frame_asset_id.has_value()) return false;
         std::string ff_path;
         for (const auto& a : assets) {
-            if (a.id == *shot.first_frame_asset_id) {
-                ff_path = a.file_path;
-                break;
-            }
+            if (a.id == *shot.first_frame_asset_id) { ff_path = a.file_path; break; }
         }
         input_ref_uri = read_image_data_uri(ff_path);
         if (input_ref_uri.empty()) return false;
+        if (shot.mode == ShotMode::FL2VA && shot.last_frame_asset_id.has_value()) {
+            for (const auto& a : assets) {
+                if (a.id == *shot.last_frame_asset_id) { last_frame_path = a.file_path; break; }
+            }
+        }
+        if (!last_frame_path.empty() && !slot.auto_managed) return false;
     }
 
+    const std::string two_stage = lower_ascii_rt(shot.two_stage_upscaler);
     const bool is_latent_refine = (tier == QualityTier::BalancedLatentUp || two_stage == "h3_latent_upscaler" || two_stage == "inplace_refine");
     const auto [rw, rh] = compute_video_render_dims(shot, tier);
     StudioShot effective = shot;
@@ -1756,37 +2531,45 @@ bool TelaRuntime::try_render_video_via_serve(
     }
     if (is_latent_refine) {
         payload["options"].push_back("lora=none");
-        const std::string t8 = config_.h3_turbo8_lora.empty()
+        const std::string t8 = cfg.h3_turbo8_lora.empty()
             ? std::string("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors")
-            : directcut::path_to_utf8(fs::path(directcut::utf8_to_path(config_.h3_turbo8_lora)).filename());
+            : directcut::path_to_utf8(fs::path(directcut::utf8_to_path(cfg.h3_turbo8_lora)).filename());
         payload["options"].push_back("lora=" + t8 + ":1.0");
         const std::string lu_spec = (two_stage == "inplace_refine")
             ? std::string("none:denoise=0.40:steps=4")
             : ([&]() {
                 const std::string lu = resolve_tela_model_file(
-                    config_, config_.latent_upscaler_3d, {"latent_upscale_models", "upscale_models"});
+                    cfg, cfg.latent_upscaler_3d, {"latent_upscale_models", "upscale_models"});
                 if (!lu.empty()) {
                     return directcut::path_to_utf8(fs::path(directcut::utf8_to_path(lu)).filename());
                 }
                 return std::string("none:denoise=0.40:steps=4");
             })();
         payload["options"].push_back("latent-upscaler=" + lu_spec);
+    } else {
+        if (!shot.step_cache.empty() && shot.step_cache != "off") {
+            payload["options"].push_back("step-cache=" + lower_ascii_rt(shot.step_cache));
+        }
+        if (shot.ref_cache_dna) payload["options"].push_back("ref-cache=dna");
+    }
+    if (!last_frame_path.empty()) {
+        payload["options"].push_back("last-frame=" + last_frame_path);
     }
     if (!effective.generate_audio) {
         payload["options"].push_back("audio=none");
     }
-    if (config_.preview_mode != "off") {
+    if (cfg.preview_mode != "off") {
         payload["preview"] = "on";
     }
     if (!input_ref_uri.empty()) {
         payload["input_reference"] = std::move(input_ref_uri);
     }
 
-    std::map<std::string, std::string> hdrs;
-    if (!worker->second.empty()) {
-        hdrs["Authorization"] = "Bearer " + worker->second;
-    }
-    const std::string base = "http://127.0.0.1:" + std::to_string(worker->first.port);
+    const auto hdrs = bearer_hdrs(slot.api_key);
+    if (!begin_worker_request(slot.worker_id)) return false;
+    ScopeExitGuard guard{[this, wid = slot.worker_id]() { this->end_worker_request(wid); }};
+
+    const std::string base = "http://127.0.0.1:" + std::to_string(slot.port);
     const auto t0 = std::chrono::steady_clock::now();
     const HttpResponse post_res = http_post_json(base + "/v1/videos", payload, hdrs, 15000);
     if (!post_res.ok()) return false;
@@ -1829,7 +2612,7 @@ bool TelaRuntime::try_render_video_via_serve(
                         live_preview_.step_text = std::to_string(prog) + "%";
                     }
                 }
-                if (prev_avail && config_.preview_mode != "off") {
+                if (prev_avail && cfg.preview_mode != "off") {
                     const HttpResponse pv_res = http_get(base + "/v1/videos/" + vid_id + "/preview", hdrs, 2000);
                     if (pv_res.ok() && pv_res.body.size() > 64) {
                         int seq = last_preview_seq + 1;
@@ -1869,7 +2652,6 @@ bool TelaRuntime::try_render_video_via_serve(
         const HttpResponse dl = http_get(base + "/v1/videos/" + vid_id + "/content", hdrs, 30000);
         dl_ok = dl.ok() && dl.body.size() >= 256 && write_binary_atomic(output_path, dl.body.data(), dl.body.size());
     }
-    // Free server-side 64-slot video cache after download/failure/cancel
     (void)http_delete(base + "/v1/videos/" + vid_id, hdrs, 3000);
 
     {
@@ -1883,12 +2665,14 @@ bool TelaRuntime::try_render_video_via_serve(
     }
 
     const double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    out_worker_id = worker->first.worker_id;
+    out_worker_id = slot.worker_id;
     out_res = ProcessRunResult{};
     out_res.exit_code = 0;
     out_res.wall_sec = wall_sec;
+    out_res.served_via = slot.auto_managed ? "serve_resident" : "serve_manual";
     out_res.perf.total_s = format_wall_sec_2(wall_sec) + "s";
-    out_res.perf.raw_line = "[tela:serve] worker=" + out_worker_id + " total=" + out_res.perf.total_s;
+    out_res.perf.raw_line = "[tela:serve] worker=" + out_worker_id + " residency=" + policy.mode +
+        " residency_key=" + recipe.residency_key + " total=" + out_res.perf.total_s;
     return true;
 }
 
@@ -1932,7 +2716,10 @@ std::string RenderJobQueue::enqueue_cli_job(
     FastExecutor fast_executor,
     std::vector<std::string> stage2_upscale_args,
     std::string stage1_output_path,
-    std::string stage2_label) {
+    std::string stage2_label,
+    bool attach_take,
+    std::string preview_take_path,
+    std::string residency_mode_override) {
     auto pj = std::make_shared<PendingJob>();
     pj->record.job_id = directcut::generate_uuid();
     pj->record.shot_id = shot_id;
@@ -1947,6 +2734,9 @@ std::string RenderJobQueue::enqueue_cli_job(
     pj->stage2_upscale_args = std::move(stage2_upscale_args);
     pj->stage1_output_path = std::move(stage1_output_path);
     pj->stage2_label = std::move(stage2_label);
+    pj->record.attach_take = attach_take;
+    pj->record.preview_take_path = std::move(preview_take_path);
+    pj->record.residency_mode_override = std::move(residency_mode_override);
 
     const std::string id = pj->record.job_id;
     {
@@ -1955,7 +2745,25 @@ std::string RenderJobQueue::enqueue_cli_job(
         all_jobs_.push_back(pj);
     }
     cv_.notify_one();
+    runtime_.on_render_queue_activity(true, batch_scope_count_.load());
     return id;
+}
+
+void RenderJobQueue::begin_batch_scope() {
+    const int n = batch_scope_count_.fetch_add(1) + 1;
+    runtime_.on_render_queue_activity(true, n);
+}
+
+void RenderJobQueue::end_batch_scope() {
+    const int n = std::max(0, batch_scope_count_.fetch_sub(1) - 1);
+    bool busy = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& j : all_jobs_) {
+            if (j->record.status == JobStatus::Queued || j->record.status == JobStatus::Running) { busy = true; break; }
+        }
+    }
+    runtime_.on_render_queue_activity(busy, n);
 }
 
 bool RenderJobQueue::cancel_job(const std::string& job_id) {
@@ -2016,6 +2824,7 @@ void RenderJobQueue::worker_loop() {
             }
             next->record.status = JobStatus::Running;
         }
+        runtime_.on_render_queue_activity(true, batch_scope_count_.load());
 
         ProcessRunResult rr;
         bool fast_ok = false;
@@ -2063,6 +2872,7 @@ void RenderJobQueue::worker_loop() {
             std::lock_guard<std::mutex> lk(mu_);
             next->record.wall_sec = rr.wall_sec;
             next->record.perf = rr.perf;
+            next->record.served_via = rr.served_via.empty() ? "cli" : rr.served_via;
             next->record.error = final_err;
             // Populate snapshot with intended final status for callback before waking wait_all()
             snapshot = next->record;
@@ -2077,6 +2887,14 @@ void RenderJobQueue::worker_loop() {
             next->record.status = final_status;
         }
         cv_.notify_all();
+        bool still_busy = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& j : all_jobs_) {
+                if (j->record.status == JobStatus::Queued || j->record.status == JobStatus::Running) { still_busy = true; break; }
+            }
+        }
+        runtime_.on_render_queue_activity(still_busy, batch_scope_count_.load(), next->record.residency_mode_override);
     }
 }
 

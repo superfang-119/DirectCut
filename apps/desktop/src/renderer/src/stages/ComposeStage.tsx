@@ -322,10 +322,14 @@ export const ComposeStage: React.FC<ComposeStageProps> = ({
             })
           }
         }}
-        onBranchAb={async (nodeIds) => {
+        onBranchAb={async (nodeIds, videoEngine) => {
           const res = await studio.runAction<StudioCanvasGraph>(
             'mutate_canvas_graph',
-            { duplicateNodeIds: nodeIds, branchAb: true },
+            {
+              duplicateNodeIds: nodeIds,
+              branchAb: true,
+              ...(videoEngine ? { branchEngine: videoEngine, duplicateOffset: { x: 0, y: 280 } } : {})
+            },
             zh ? '已创建 A/B 对比分支节点' : 'Created A/B branch node',
             false
           )

@@ -2,11 +2,22 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 import { describe, it } from 'node:test'
+import {
+  buildCapcutDraftOutputPath,
+  evaluateCapcutExportBlock,
+  groupImportWarnings,
+  resolveCapcutSourceVariant,
+  resolveCapcutTargetVariant,
+  resolveImportWarningLocation,
+  sanitizeCapcutDraftName,
+  summarizeCapcutExportResult
+} from '../../components/capcutInterchangeModel.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  type CaptionOverride,
   BLEND_MODES,
   TITLE_LANGUAGE_PRESETS,
   amendUndoStep,
@@ -49,6 +60,7 @@ import {
   minFrameDuration,
   normalizeBlendMode,
   normalizeCaptionStyle,
+  normalizeCaptionStyleRanges,
   normalizeLoadedProject,
   normalizeMagicHistory,
   normalizeMediaFolderDiskPath,
@@ -81,6 +93,7 @@ import {
   timeToFrameIndex,
   trimClipHeadTo,
   trimClipTailTo,
+  withCaptionOverrideTime,
   validateLocalBrainSlots,
   type Clip,
   type MediaAsset,
@@ -1823,7 +1836,7 @@ describe('Wave 1 (v1.9.0) AI loop hardening, 3-layer compaction, auto-verify, ve
   })
 })
 
-describe('Wave 2 + Wave 3 Phase C Creative Suite: 44 FX, 32 transitions, 36 looks, 19 captions, cubic Bezier de Casteljau splitting, Slip & .room parity', () => {
+describe('Wave 2 + Wave 3 Phase C Creative Suite: 44 FX, 32 transitions, 36 looks, 31 captions, cubic Bezier de Casteljau splitting, Slip & .room parity', () => {
   it('locks byte-exact catalog counts and canonical IDs across FX, transitions, looks, captions, layouts, and keyframes', () => {
     assert.equal(FX_PRESETS.length, 44)
     assert.equal(new Set(FX_PRESETS.map((f) => f.id)).size, 44)
@@ -1843,7 +1856,7 @@ describe('Wave 2 + Wave 3 Phase C Creative Suite: 44 FX, 32 transitions, 36 look
       assert.ok(BUILTIN_LOOK_NAMES.includes(stock), `Missing film stock ${stock}`)
     }
 
-    assert.equal(CAPTION_STYLE_PRESETS.length, 19)
+    assert.equal(CAPTION_STYLE_PRESETS.length, 31)
     assert.ok(CAPTION_STYLE_PRESETS.some((p) => p.id === 'cinema_clean'))
     assert.equal(CAPTION_MOTIONS.length, 5)
     assert.equal(CAPTION_ANCHORS.length, 9)
@@ -2941,12 +2954,12 @@ describe('Wave 5: Multi-Mask, ChromaKey V2, Object Matte, Enhance/Stabilize, Voi
 })
 
 describe('Wave 6: MCP SSOT catalog, InteractiveMatteConfig, declarative FX packages & stemEngine', () => {
-  it('enforces MCP_SSOT_TOOL_COUNT === 148 (v2.12.0 unified) and contains Wave 6 interactive_matte, manage_fx_packages, separate_vocals & generate_speech', () => {
-    assert.equal(MCP_SSOT_TOOL_COUNT, 148)
-    assert.equal(MCP_SSOT_TOOLS.length, 148)
-    assert.equal(MCP_SSOT_TOOL_NAMES.length, 148)
-    assert.equal(new Set(MCP_SSOT_TOOL_NAMES).size, 148)
-    assert.equal(MCP_SSOT_VERSION, '2.12.0')
+  it('enforces MCP_SSOT_TOOL_COUNT === 152 (v3.0.0 unified) and contains Wave 6 interactive_matte, manage_fx_packages, separate_vocals & generate_speech', () => {
+    assert.equal(MCP_SSOT_TOOL_COUNT, 152)
+    assert.equal(MCP_SSOT_TOOLS.length, 152)
+    assert.equal(MCP_SSOT_TOOL_NAMES.length, 152)
+    assert.equal(new Set(MCP_SSOT_TOOL_NAMES).size, 152)
+    assert.equal(MCP_SSOT_VERSION, '3.0.0')
     assert.ok(MCP_SSOT_SHA256.length === 64)
 
     for (const requiredTool of ['interactive_matte', 'manage_fx_packages', 'separate_vocals', 'generate_speech'] as const) {
@@ -3117,12 +3130,12 @@ describe('Wave 6: MCP SSOT catalog, InteractiveMatteConfig, declarative FX packa
 })
 
 describe('Wave 7: InteractiveMatte pointTracks, declarative Transition packages & unified SSOT updates', () => {
-  it('enforces MCP_SSOT_TOOL_COUNT === 148 (v2.12.0 unified) with Wave 7 track_points, set_ep, and transition package_id/params schema updates', () => {
-    assert.equal(MCP_SSOT_TOOL_COUNT, 148)
-    assert.equal(MCP_SSOT_TOOLS.length, 148)
-    assert.equal(MCP_SSOT_TOOL_NAMES.length, 148)
-    assert.equal(new Set(MCP_SSOT_TOOL_NAMES).size, 148)
-    assert.equal(MCP_SSOT_VERSION, '2.12.0')
+  it('enforces MCP_SSOT_TOOL_COUNT === 152 (v3.0.0 unified) with Wave 7 track_points, set_ep, and transition package_id/params schema updates', () => {
+    assert.equal(MCP_SSOT_TOOL_COUNT, 152)
+    assert.equal(MCP_SSOT_TOOLS.length, 152)
+    assert.equal(MCP_SSOT_TOOL_NAMES.length, 152)
+    assert.equal(new Set(MCP_SSOT_TOOL_NAMES).size, 152)
+    assert.equal(MCP_SSOT_VERSION, '3.0.0')
 
     // #96 interactive_matte: track_points + point_tracks / sample_step_sec / window_radius
     const imTool = MCP_SSOT_TOOL_MAP.interactive_matte
@@ -3383,5 +3396,435 @@ describe('Wave 7: InteractiveMatte pointTracks, declarative Transition packages 
     assert.equal(loaded.clips[2].transitionClip?.packageId, 'directcut.trans-chromatic-zoom')
     assert.deepEqual(loaded.clips[2].transitionClip?.params, { zoom_strength: 0.75, chroma_shift: 0.35 })
     assert.equal('package_id' in (loaded.clips[2].transitionClip as unknown as Record<string, unknown>), false)
+  })
+})
+
+
+describe('Caption override timing and IDs', () => {
+  it('moves an optional end with the start and preserves legacy entries', () => {
+    assert.deepEqual(withCaptionOverrideTime({ id: 'cap_a', time: 1, end: 5, text: 'A' }, 2.5), {
+      id: 'cap_a', time: 2.5, end: 6.5, text: 'A'
+    })
+    assert.deepEqual(withCaptionOverrideTime({ time: 1, text: 'legacy' }, 2.5), { time: 2.5, text: 'legacy' })
+  })
+
+  it('moves real word intervals with the caption start', () => {
+    assert.deepEqual(withCaptionOverrideTime({
+      id: 'cap_words', time: 1, end: 5, text: 'A B',
+      words: [{ start: 1, end: 2, text: 'A' }, { start: 3, end: 4, text: 'B', color: '#FF0000FF', fontWeight: 750, fontScale: 1.4 }]
+    }, 2.5), {
+      id: 'cap_words', time: 2.5, end: 6.5, text: 'A B',
+      words: [{ start: 2.5, end: 3.5, text: 'A' }, { start: 4.5, end: 5.5, text: 'B', color: '#FF0000FF', fontWeight: 750, fontScale: 1.4 }]
+    })
+  })
+
+  it('moves both ends when cropping a project', () => {
+    const project = makeDefaultProject()
+    project.captions = defaultCaptionTrack()
+    project.captions.overrides = [{ id: 'cap_a', time: 2, end: 5, text: 'Cropped' }]
+    const cropped = cropProjectToRange(project, 1, 7)
+    assert.equal(cropped.captions?.overrides?.[0]?.time, 1)
+    assert.equal(cropped.captions?.overrides?.[0]?.end, 4)
+    assert.equal(cropped.captions?.overrides?.[0]?.id, 'cap_a')
+  })
+
+  it('uses stable IDs and explicit ends in dynamic caption blocks', () => {
+    const project = makeDefaultProject()
+    project.captions = defaultCaptionTrack()
+    project.captions.overrides = [{ id: 'cap_a', time: 1, end: 5, text: 'Timed' }]
+    const blocks = buildDynamicCaptionBlocks(project, {})
+    assert.equal(blocks[0].id, 'cap_a')
+    assert.equal(blocks[0].end, 5)
+  })
+})
+
+describe('CapCut caption style/range/extra_fields preservation', () => {
+  it('normalizes override style and UTF-16 safe ranges and preserves extra fields through room serialization', () => {
+    const project = makeDefaultProject()
+    project.capcutSource = { variant: 'cc', appVersion: '6.5.0', marker: '来源保留🙂' }
+    project.captions = defaultCaptionTrack()
+    project.captions.style = { ...project.captions.style, shadow: { on: true, color: { r: 0, g: 0, b: 0, a: 0.8 }, opacity: 0.5, blur: 8, distance: 2 }, bilingualScale: 0.75, maxCharsPerLine: 18 }
+    project.captions.capcutSegments = [{ segmentId: 'st1', trackId: 'tt1', captionId: 'st1', materialId: 't1' }]
+    const withExtra = project.captions as unknown as Record<string, unknown>
+    withExtra.capExtraTag = { origin: 'capcut' }
+    project.captions.overrides = [
+      {
+        id: 'st1',
+        time: 1.25,
+        end: 3.5,
+        text: '中🙂文AB',
+        words: [{ start: 1.25, end: 1.75, text: '中', fontWeight: 600 }],
+        style: {
+          size: 52,
+          y: 0.8,
+          highlight: true,
+          outline: 3,
+          fontName: 'SimHei',
+          fontWeight: 700,
+          shadow: { on: true, color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 0.6, blur: 10, distance: 3 },
+          bilingualScale: 0.72
+        },
+        styleRanges: [
+          { start: 1, end: 3, color: { r: 1, g: 0, b: 0, a: 1 }, fontWeight: 800, fontScale: 1.2, fontName: 'Noto Sans' },
+          { start: 3, end: 6, color: '#00FF00FF', fontScale: 1.1 },
+          { start: 2, end: 5, fontWeight: 500 },
+          { start: 0, end: 999, fontWeight: 500 }
+        ],
+        capcutAnimations: { status: 'approximate', animationIds: ['anim1'] },
+        extra_fields: { customTag: 'extra🙂' }
+      },
+      {
+        id: 'st2',
+        time: 4,
+        text: '别名范围',
+        style_ranges: [{ start: 0, end: 2, fontWeight: 700 }]
+      },
+      { time: 7, text: 'legacy untouched' }
+    ]
+
+    const normalized = normalizeLoadedProject(project)
+    const ov1 = normalized.captions?.overrides?.[0] as Record<string, any>
+    const ov2 = normalized.captions?.overrides?.[1] as Record<string, any>
+    const ov3 = normalized.captions?.overrides?.[2] as Record<string, any>
+    assert.equal(ov1.style.fontWeight, 700)
+    assert.equal(ov1.style.fontName, 'SimHei')
+    assert.equal(ov1.style.outline, true)
+    assert.equal(ov1.style.outlineWidth, 3)
+    assert.equal(ov1.style.bilingualScale, 0.72)
+    assert.equal(ov1.style.shadow.blur, 10)
+    assert.equal(ov1.styleRanges.length, 2)
+    assert.deepEqual(ov1.styleRanges[0], { start: 1, end: 3, color: { r: 1, g: 0, b: 0, a: 1 }, fontWeight: 800, fontScale: 1.2, fontName: 'Noto Sans' })
+    assert.deepEqual(ov1.styleRanges[1], { start: 3, end: 6, color: { r: 0, g: 1, b: 0, a: 1 }, fontScale: 1.1 })
+    assert.deepEqual(ov1.capcutAnimations, { status: 'approximate', animationIds: ['anim1'] })
+    assert.deepEqual(ov1.extra_fields, { customTag: 'extra🙂' })
+    assert.deepEqual(ov2.styleRanges, [{ start: 0, end: 2, fontWeight: 700 }])
+    assert.equal('style_ranges' in ov2, false)
+    assert.deepEqual(ov3, { time: 7, text: 'legacy untouched' })
+    assert.equal(normalized.captions?.style.bilingualScale, 0.75)
+    assert.equal(normalized.captions?.style.maxCharsPerLine, 18)
+    assert.deepEqual(normalized.captions?.capcutSegments, [{ segmentId: 'st1', trackId: 'tt1', captionId: 'st1', materialId: 't1' }])
+    assert.deepEqual((normalized.captions as any)?.capExtraTag, { origin: 'capcut' })
+
+    const doc = JSON.parse(serializeRoomDocument(normalized)) as { project: Project }
+    const saved = normalizeLoadedProject(doc.project)
+    const savedOv1 = saved.captions?.overrides?.[0] as Record<string, any>
+    assert.deepEqual(savedOv1.styleRanges, ov1.styleRanges)
+    assert.deepEqual(savedOv1.capcutAnimations, ov1.capcutAnimations)
+    assert.equal(savedOv1.text, '中🙂文AB')
+    assert.equal(savedOv1.words?.[0]?.fontWeight, 600)
+    assert.deepEqual(savedOv1.extra_fields, { customTag: 'extra🙂' })
+    assert.equal(saved.captions?.overrides?.[1]?.styleRanges?.length, 1)
+    assert.deepEqual((saved as any).capcutSource, project.capcutSource)
+    assert.deepEqual(saved.captions?.capcutSegments, project.captions.capcutSegments)
+    assert.deepEqual(saved.captions?.overrides?.[2], { time: 7, text: 'legacy untouched' })
+  })
+})
+
+describe('capcutInterchangeModel', () => {
+  it('sanitizes draft names and joins .capcut folder paths across separators', () => {
+    assert.equal(sanitizeCapcutDraftName('mydraft.capcut'), 'mydraft')
+    assert.equal(sanitizeCapcutDraftName('a<b>:"/\\|?*c...'), 'a_b_c')
+    assert.equal(sanitizeCapcutDraftName('   '), 'DirectCut_Export')
+    assert.equal(sanitizeCapcutDraftName('字幕🙂草稿'), '字幕🙂草稿')
+    assert.equal(buildCapcutDraftOutputPath('C:\\Exports\\', '草稿 A'), 'C:\\Exports\\草稿 A.capcut')
+    assert.equal(buildCapcutDraftOutputPath('/tmp/exports/', 'draft1'), '/tmp/exports/draft1.capcut')
+    assert.equal(buildCapcutDraftOutputPath('   ', 'draft1'), '')
+  })
+
+  it('inherits source variant with lock/conflict detection and defaults cc when no source', () => {
+    assert.equal(resolveCapcutSourceVariant({}), null)
+    assert.equal(resolveCapcutSourceVariant({ capcutSource: { variant: 'LV' } }), 'lv')
+    assert.deepEqual(resolveCapcutTargetVariant({}, undefined), { variant: 'cc', locked: false, conflict: false })
+    assert.deepEqual(resolveCapcutTargetVariant({}, 'lv'), { variant: 'lv', locked: false, conflict: false })
+    assert.deepEqual(resolveCapcutTargetVariant({ capcutSource: { variant: 'lv' } }, 'cc'), { variant: 'lv', locked: true, conflict: true })
+    assert.deepEqual(resolveCapcutTargetVariant({ capcutSource: { variant: 'cc' } }, 'cc'), { variant: 'cc', locked: true, conflict: false })
+  })
+
+  it('allows caption-only capcut_draft and blocks existing target or duplicate submit only for capcut_draft', () => {
+    assert.equal(evaluateCapcutExportBlock({ format: 'mp4', clipCount: 0, durationSec: 0, captionCount: 5, targetExists: true }), 'empty_timeline')
+    assert.equal(evaluateCapcutExportBlock({ format: 'mp4', clipCount: 2, durationSec: 3, captionCount: 0, targetExists: true }), null)
+    assert.equal(evaluateCapcutExportBlock({ format: 'capcut_draft', clipCount: 0, durationSec: 0, captionCount: 5 }), null)
+    assert.equal(evaluateCapcutExportBlock({ format: 'capcut_draft', clipCount: 0, durationSec: 0, captionCount: 0 }), 'empty_timeline')
+    assert.equal(evaluateCapcutExportBlock({ format: 'capcut_draft', clipCount: 2, durationSec: 3, captionCount: 0, targetExists: true }), 'target_exists')
+    assert.equal(evaluateCapcutExportBlock({ format: 'capcut_draft', clipCount: 2, durationSec: 3, captionCount: 0, exporting: true }), 'exporting')
+  })
+
+  it('groups import warnings by feature with deterministic sorting and preserved fields', () => {
+    const groups = groupImportWarnings([
+      { code: 'missing_media', message: 'Missing file', segmentId: 'sv2', materialId: 'm2', feature: 'videos', rawPreserved: false },
+      { code: 'unsupported_keyframes', message: 'KF raw', segmentId: 'sv1', materialId: 'm1', feature: 'common_keyframes' },
+      { code: 'invalid_text_range', message: 'Range rejected', segmentId: 'st1', materialId: 't1', feature: 'text_range_styles', rawPreserved: true },
+      { code: 'other_a', message: 'A', segmentId: 'sv3', materialId: 'm3', feature: 'videos', rawPreserved: true },
+      { code: 'no_feature', message: 'No feature' }
+    ])
+    assert.deepEqual(groups.map((g) => g.feature), ['common_keyframes', 'other', 'text_range_styles', 'videos'])
+    assert.equal(groups[3].warnings.length, 2)
+    assert.deepEqual(groups[2].warnings[0], {
+      code: 'invalid_text_range',
+      message: 'Range rejected',
+      segmentId: 'st1',
+      materialId: 't1',
+      feature: 'text_range_styles',
+      rawPreserved: true,
+      severity: 'warning'
+    })
+    assert.equal(groups[3].warnings[1].code, 'other_a')
+    assert.deepEqual(groupImportWarnings(null), [])
+  })
+
+  it('summarizes real export MCP response without inventing success fields', () => {
+    const summary = summarizeCapcutExportResult({
+      file: 'D:/out/My.capcut',
+      draft_dir: 'D:/out/My.capcut',
+      roundtrip: { enabled: true, ok: true },
+      report: {
+        variant: 'cc',
+        registeredAssetCount: 3,
+        assetCount: 3,
+        clipCount: 2,
+        captionCount: 1,
+        nativeReadback: 'unverified',
+        warnings: [{ code: 'w1', message: 'warn', feature: 'texts' }],
+        advancedSync: { losslessAdvanced: false }
+      }
+    })
+    assert.equal(summary.draftDir, 'D:/out/My.capcut')
+    assert.equal(summary.variant, 'cc')
+    assert.equal(summary.registeredAssetCount, 3)
+    assert.equal(summary.roundtripOk, true)
+    assert.equal(summary.nativeReadback, 'unverified')
+    assert.equal(summary.warningsCount, 1)
+    assert.equal(summary.losslessAdvanced, false)
+  })
+
+  it('exposes unexported other timelines explicitly in export summary', () => {
+    const s = summarizeCapcutExportResult({
+      draft_dir: 'D:/out/T.capcut',
+      roundtrip: { ok: true },
+      report: {
+        warnings: [{ code: 'other_timelines_not_exported', message: '2 other timelines not exported' }],
+        unexportedTimelines: [{ id: 'tl-2', name: 'Timeline 02' }, { id: 'tl-3', name: '' }]
+      }
+    })
+    assert.deepEqual(s.unexportedTimelines, [
+      { id: 'tl-2', name: 'Timeline 02' },
+      { id: 'tl-3', name: 'tl-3' }
+    ])
+    assert.equal(s.warnings.some((w) => w.code === 'other_timelines_not_exported'), true)
+  })
+
+  it('finds unsupported/unbound CapCut clips for delivery preflight and keeps extra_fields flat contract', async () => {
+    const mod = await import('../../components/capcutInterchangeModel.ts') as unknown as {
+      findUnsupportedCapcutClips?: (p: unknown) => Array<{ id: string; kind: string; reason: string }>
+    }
+    assert.equal(typeof mod.findUnsupportedCapcutClips, 'function')
+    const base = makeDefaultProject()
+    const assetId = base.assets[0]?.id || 'a1'
+    const clips = [
+      { ...base.clips[0], id: 'okV', kind: 'video', assetID: assetId },
+      { ...base.clips[0], id: 'solidBad', kind: 'solid' },
+      { ...base.clips[0], id: 'noAsset', kind: 'video', assetID: undefined },
+      { ...base.clips[0], id: 'ghostAsset', kind: 'audio', assetID: 'ghost' }
+    ]
+    const found = mod.findUnsupportedCapcutClips!({ ...base, assets: [{ id: assetId, kind: 'video' }], clips })
+    assert.deepEqual(found.map((x) => x.id).sort(), ['ghostAsset', 'noAsset', 'solidBad'])
+    // Flat bag contract: custom fields live at top level on CaptionOverride; extra_fields is input-tolerant only, not promised on output.
+    const flatOv: CaptionOverride = { id: 'f1', time: 0, text: 'T', customFlat: 7 }
+    assert.equal(flatOv.customFlat, 7)
+    assert.equal('extra_fields' in flatOv, false)
+  })
+
+  it('locates media clip by segment id and text caption by override id or capcutSegments mapping', () => {
+    const project = makeDefaultProject()
+    project.clips = [
+      { ...project.clips[0], id: 'local-clip-uuid', start: 3.5, duration: 2, capcutSource: { segmentId: 'sv1' } } as unknown as Project['clips'][number],
+      { ...project.clips[1], id: 'sv2', start: 6, duration: 1 } as Project['clips'][number]
+    ]
+    project.captions = defaultCaptionTrack()
+    project.captions.overrides = [{ id: 'cap-local-1', time: 1.75, end: 3, text: '字幕' }]
+    project.captions.capcutSegments = [{ segmentId: 'src-st-9', captionId: 'cap-local-1' }]
+
+    assert.deepEqual(resolveImportWarningLocation({ segmentId: 'sv1' }, project), { kind: 'clip', timeSec: 3.5, clipId: 'local-clip-uuid', segmentId: 'sv1' })
+    assert.deepEqual(resolveImportWarningLocation({ segmentId: 'sv2' }, project), { kind: 'clip', timeSec: 6, clipId: 'sv2', segmentId: 'sv2' })
+    assert.deepEqual(resolveImportWarningLocation({ segmentId: 'src-st-9' }, project), { kind: 'caption', timeSec: 1.75, captionId: 'cap-local-1', segmentId: 'src-st-9' })
+    project.captions.overrides = [{ id: 'st1', time: 0.5, text: '直接ID' }]
+    project.captions.capcutSegments = []
+    assert.deepEqual(resolveImportWarningLocation({ segmentId: 'st1' }, project), { kind: 'caption', timeSec: 0.5, captionId: 'st1', segmentId: 'st1' })
+    assert.equal(resolveImportWarningLocation({ code: 'unsupported_track', segmentId: '', materialId: '' }, project), null)
+    assert.equal(resolveImportWarningLocation({ segmentId: 'missing-seg' }, project), null)
+  })
+})
+
+describe('CaptionStyleRange strict validation (review item 4)', () => {
+  it('rejects non-number/null start/end and out-of-range fontWeight/fontScale/invalid colors without coercion', () => {
+    const text = '中🙂文AB'
+    const bad = [
+      { start: null, end: 2, fontWeight: 700 },
+      { start: 0, end: null },
+      { start: '0', end: 2 },
+      { start: 0, end: '2' },
+      { start: 0.5, end: 2 },
+      { start: 0, end: 2.5 },
+      { start: Number.NaN, end: 2 },
+      { start: 0, end: Number.POSITIVE_INFINITY },
+      { start: -1, end: 2 },
+      { start: 3, end: 3 },
+      { start: 0, end: 99 },
+      { start: 2, end: 4 },
+      { start: 0, end: 1, fontWeight: 1200 },
+      { start: 0, end: 1, fontWeight: 50 },
+      { start: 0, end: 1, fontWeight: '800' },
+      { start: 0, end: 1, fontScale: 0.1 },
+      { start: 0, end: 1, fontScale: 5 },
+      { start: 0, end: 1, fontScale: '1.2' },
+      { start: 0, end: 1, color: { r: 1, g: 0, b: 0 } },
+      { start: 0, end: 1, color: { r: 1.5, g: 0, b: 0, a: 1 } },
+      { start: 0, end: 1, color: { r: '1', g: 0, b: 0, a: 1 } },
+      { start: 0, end: 1, color: '#GG0000' },
+      { start: 0, end: 1, color: 'red' },
+      { start: 0, end: 1, color: 123 },
+      { start: 0, end: 1, fontName: { name: 'bad' } }
+    ]
+    assert.equal(normalizeCaptionStyleRanges(text, bad), undefined)
+    for (const one of bad) {
+      assert.equal(normalizeCaptionStyleRanges(text, [one]), undefined, JSON.stringify(one))
+    }
+
+    const valid = normalizeCaptionStyleRanges(text, [
+      { start: 1, end: 3, fontWeight: 700.4, fontScale: 0.25, color: '#FF000080', fontName: 'SimHei', customExtra: 'strip', extra_fields: { no: true } },
+      { start: 3, end: 6, fontWeight: null, fontScale: null, color: null, fontName: null }
+    ])
+    assert.equal(valid?.length, 2)
+    assert.deepEqual(valid?.[0], { start: 1, end: 3, fontWeight: 700, fontScale: 0.25, fontName: 'SimHei', color: { r: 1, g: 0, b: 0, a: 128 / 255 } })
+    assert.equal('customExtra' in (valid?.[0] as object), false)
+    assert.equal('extra_fields' in (valid?.[0] as object), false)
+    assert.deepEqual(valid?.[1], { start: 3, end: 6 })
+  })
+
+  it('drops malformed ranges inside normalizeLoadedProject and roundtrips clean ranges through serializeRoomDocument', () => {
+    const project = makeDefaultProject()
+    project.captions = defaultCaptionTrack()
+    project.captions.overrides = [{
+      id: 'r1', time: 1, end: 2, text: '中🙂文AB',
+      styleRanges: [
+        { start: 1, end: 3, fontWeight: 800, color: '#00FF00FF' },
+        { start: null, end: 2, fontWeight: 700 },
+        { start: 0, end: 6, fontScale: 99 }
+      ] as unknown as NonNullable<CaptionOverride['styleRanges']>
+    }]
+    const norm = normalizeLoadedProject(project)
+    const ranges = norm.captions?.overrides?.[0]?.styleRanges
+    assert.equal(ranges?.length, 1)
+    assert.equal(ranges?.[0]?.fontWeight, 800)
+    const doc = JSON.parse(serializeRoomDocument(norm))
+    const rt = normalizeLoadedProject(doc.project)
+    assert.deepEqual(rt.captions?.overrides?.[0]?.styleRanges, ranges)
+  })
+})
+
+describe('Multi-timeline caption backfill and non-active ranges (review item 5)', () => {
+  const makeSeq = (id: string, text: string, rangeStart: number, rangeEnd: number): NonNullable<Project['timelines']>[number] => {
+    const base = makeDefaultProject()
+    const style = defaultCaptionTrack().style
+    return {
+      id,
+      name: `Seq ${id}`,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      videoTracks: base.videoTracks.map((t) => ({ ...t })),
+      audioTracks: base.audioTracks.map((t) => ({ ...t })),
+      clips: [{ ...base.clips[0], id: `clip-${id}`, start: 0, duration: 4 }],
+      captions: {
+        hidden: false,
+        style,
+        overrides: [{ id: `ov-${id}`, time: 1, end: 3, text, styleRanges: [{ start: rangeStart, end: rangeEnd, fontWeight: 700 }] }]
+      }
+    }
+  }
+
+  it('backfills missing raw.captions from active seq before clean/sync and preserves non-active sequence ranges', () => {
+    const seqA = makeSeq('seqA', '非活动字幕', 0, 2)
+    const seqB = makeSeq('seqB', '活动中文字幕', 1, 3)
+    const raw = {
+      ...makeDefaultProject(),
+      clips: seqB.clips,
+      activeTimelineId: 'seqB',
+      timelines: [seqA, seqB]
+    } as Project
+    delete (raw as Partial<Project>).captions
+
+    const norm = normalizeLoadedProject(raw)
+    assert.equal(norm.captions?.overrides?.[0]?.text, '活动中文字幕')
+    assert.deepEqual(norm.captions?.overrides?.[0]?.styleRanges, [{ start: 1, end: 3, fontWeight: 700 }])
+    assert.equal(norm.activeTimelineId, 'seqB')
+    assert.equal(norm.timelines?.length, 2)
+    const nonActive = norm.timelines?.find((t) => t.id === 'seqA')
+    assert.equal(nonActive?.captions?.overrides?.[0]?.text, '非活动字幕')
+    assert.deepEqual(nonActive?.captions?.overrides?.[0]?.styleRanges, [{ start: 0, end: 2, fontWeight: 700 }])
+    assert.notEqual(nonActive?.captions, norm.captions)
+
+    const serialized = JSON.parse(serializeRoomDocument(norm))
+    assert.equal(serialized.project.captions.overrides[0].text, '活动中文字幕')
+    assert.equal(serialized.project.timelines.length, 2)
+    const seqAJson = serialized.project.timelines.find((t: { id: string }) => t.id === 'seqA')
+    assert.deepEqual(seqAJson.captions.overrides[0].styleRanges, [{ start: 0, end: 2, fontWeight: 700 }])
+    const reloaded = normalizeLoadedProject(serialized.project)
+    assert.equal(reloaded.captions?.overrides?.[0]?.text, '活动中文字幕')
+    assert.deepEqual(reloaded.timelines?.find((t) => t.id === 'seqA')?.captions?.overrides?.[0]?.styleRanges, [{ start: 0, end: 2, fontWeight: 700 }])
+  })
+
+  it('backfills single timeline captions when raw.captions missing even with non-empty top-level clips', () => {
+    const only = makeSeq('single1', '单时间线字幕', 0, 3)
+    const raw = { ...makeDefaultProject(), clips: only.clips, timelines: [only] } as Project
+    delete (raw as Partial<Project>).captions
+    const norm = normalizeLoadedProject(raw)
+    assert.equal(norm.captions?.overrides?.[0]?.text, '单时间线字幕')
+    assert.deepEqual(norm.captions?.overrides?.[0]?.styleRanges, [{ start: 0, end: 3, fontWeight: 700 }])
+    assert.equal(norm.timelines, undefined)
+    const serialized = JSON.parse(serializeRoomDocument(norm))
+    assert.equal(serialized.project.captions.overrides[0].text, '单时间线字幕')
+    assert.deepEqual(serialized.project.captions.overrides[0].styleRanges, [{ start: 0, end: 3, fontWeight: 700 }])
+  })
+
+  it('keeps explicit raw.captions authoritative over active sequence captions', () => {
+    const seqA = makeSeq('seqA', '非活动字幕', 0, 2)
+    const seqB = makeSeq('seqB', '活动序列字幕', 0, 2)
+    const raw = {
+      ...makeDefaultProject(),
+      clips: seqB.clips,
+      activeTimelineId: 'seqB',
+      timelines: [seqA, seqB],
+      captions: defaultCaptionTrack()
+    } as Project
+    raw.captions!.overrides = [{ id: 'top1', time: 0.5, end: 1.5, text: '顶层显式字幕', styleRanges: [{ start: 0, end: 2, fontWeight: 600 }] }]
+    const norm = normalizeLoadedProject(raw)
+    assert.equal(norm.captions?.overrides?.[0]?.text, '顶层显式字幕')
+    assert.equal(norm.timelines?.find((t) => t.id === 'seqB')?.captions?.overrides?.[0]?.text, '顶层显式字幕')
+  })
+})
+
+describe('Variant default after lv source removed (review item 1 model)', () => {
+  it('falls back to cc when sourceVariant becomes null and preserves manual choice only while source stays null', () => {
+    const lvProject = { capcutSource: { variant: 'lv' } }
+    assert.equal(resolveCapcutTargetVariant(lvProject).variant, 'lv')
+    const noSource = {}
+    const afterClear = resolveCapcutTargetVariant(noSource, 'cc')
+    assert.deepEqual(afterClear, { variant: 'cc', locked: false, conflict: false })
+    assert.deepEqual(resolveCapcutTargetVariant(noSource, 'lv'), { variant: 'lv', locked: false, conflict: false })
+  })
+})
+
+describe('DC-F32 encrypted capcut export summary', () => {
+  it('summarizeCapcutExportResult reports outputEncryption default plaintext and encrypted status', () => {
+    const plainS = summarizeCapcutExportResult({ draft_dir: '/tmp/a', roundtrip: { ok: true }, report: { nativeReadback: 'unverified' } }) as unknown as { outputEncryption?: string; nativeReadback: string }
+    assert.equal(plainS.outputEncryption, 'plaintext')
+    const encS = summarizeCapcutExportResult({
+      draft_dir: '/tmp/b', roundtrip: { ok: true },
+      report: { outputEncryption: 'encrypted', nativeReadback: 'unverified', roundtrip: { ok: true } }
+    }) as unknown as { outputEncryption?: string; nativeReadback: string; roundtripOk: boolean | null }
+    assert.equal(encS.outputEncryption, 'encrypted')
+    assert.equal(encS.nativeReadback, 'unverified')
+    assert.equal(encS.roundtripOk, true)
   })
 })

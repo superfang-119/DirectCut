@@ -25,13 +25,13 @@ import {
 import { ColorWheel } from './ColorWheel'
 import { StudioIcon } from './Icons'
 import { CollapsibleSection, ParamValueInput } from './InspectorPrimitives'
+import { TextInspectorSection, SolidInspectorSection } from './InspectorTextSolid'
+import { InspectorShapeSection } from './InspectorShape'
 import { summarizeEditSelection } from '../studio/editSelectionModel'
 import type { TimelineGenerativeInit } from '../studio/components/TimelineGenerativeModal'
 
 export const loadInspectorCaptions = () => import('./InspectorCaptions')
 export const loadInspectorEffects = () => import('./InspectorEffects')
-export const loadInspectorTextSolid = () => import('./InspectorTextSolid')
-export const loadInspectorShape = () => import('./InspectorShape')
 export const loadInspectorTransitionClip = () => import('./InspectorTransitionClip')
 export const loadMotionPickerPanel = () => import('./MotionPickerPanel')
 
@@ -40,15 +40,6 @@ const InspectorCaptions = React.lazy(() =>
 )
 const InspectorEffects = React.lazy(() =>
   loadInspectorEffects().then((m) => ({ default: m.InspectorEffects }))
-)
-const TextInspectorSection = React.lazy(() =>
-  loadInspectorTextSolid().then((m) => ({ default: m.TextInspectorSection }))
-)
-const SolidInspectorSection = React.lazy(() =>
-  loadInspectorTextSolid().then((m) => ({ default: m.SolidInspectorSection }))
-)
-const InspectorShapeSection = React.lazy(() =>
-  loadInspectorShape().then((m) => ({ default: m.InspectorShapeSection }))
 )
 const InspectorTransitionClipSection = React.lazy(() =>
   loadInspectorTransitionClip().then((m) => ({ default: m.InspectorTransitionClipSection }))

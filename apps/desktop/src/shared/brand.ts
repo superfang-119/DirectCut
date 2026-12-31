@@ -111,6 +111,13 @@ export function removeBrandStorage(directCutKey: string, legacyKey?: string, sto
   }
 }
 
+export function isCapCutProjectFilePath(filePath: string): boolean {
+  const normalized = String(filePath || '').trim().replace(/\\/g, '/').toLowerCase()
+  const base = normalized.split('/').pop() || ''
+  if (base === 'draft_content.json' || base === 'draft_info.json') return true
+  return base.length > 9 && base.endsWith('.json.txt')
+}
+
 export function isSupportedProjectFilePath(filePath: string): boolean {
-  return /\.(?:room|dcut|cutplay)$/i.test(String(filePath || '').trim())
+  return /\.(?:room|dcut|cutplay)$/i.test(String(filePath || '').trim()) || isCapCutProjectFilePath(filePath)
 }

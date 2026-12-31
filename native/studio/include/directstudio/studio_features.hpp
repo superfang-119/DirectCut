@@ -61,4 +61,22 @@ nlohmann::json build_and_write_share_manifest(
     const std::string& output_path,
     const std::string& platform_preset);
 
+/// Built-in style & palette presets for canvas-level consistency lock (prompts are English, labelZh/labelEn provided).
+nlohmann::json consistency_lock_presets();
+
+/// Normalizes a consistencyLock JSON object to its canonical shape with safe defaults.
+nlohmann::json normalize_consistency_lock(const nlohmann::json& raw);
+
+/// Applies an active canvas consistencyLock to a shot copy (prompt suffix, ref2va/image refs and locked speaker voice).
+StudioShot apply_consistency_lock_to_shot(const StudioShot& shot, const StudioProject& proj);
+
+/// Pure preview of consistency lock auto-injection for a sample prompt or existing shotId (no GPU / Tela required).
+nlohmann::json preview_consistency_lock(const nlohmann::json& args, const StudioProject& proj);
+
+/// Audits canvas wiring, referenced media, mode/engine compatibility and main-branch duration without mutating the project.
+nlohmann::json audit_canvas_project(
+    const StudioProject& proj,
+    const std::vector<std::string>& audit_node_ids = {},
+    bool probe_media = true);
+
 } // namespace directstudio

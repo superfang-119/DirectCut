@@ -5,6 +5,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, w
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { GpuLockEntry, GpuLockSnapshot } from '../shared/agentCrewTypes'
+import { isCanvasCliImageModel } from '../shared/imageLibraryModel.ts'
 
 /**
  * Full whitelist of local GPU-intensive MCP tools guarded by GpuSerialMutex.
@@ -50,6 +51,7 @@ export function shouldAcquireLocalGpuLock(
   if (!LOCAL_GPU_HEAVY_TOOLS.has(toolName)) return false
 
   if (args.dryRun === true || args.dry_run === true || args.planOnly === true || args.plan_only === true) return false
+  if (toolName === 'generate_asset_image' && typeof args.model === 'string' && isCanvasCliImageModel(args.model)) return false
   const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : ''
   if (
     toolName === 'manage_music_studio' &&

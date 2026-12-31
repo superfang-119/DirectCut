@@ -50,6 +50,12 @@ const telaApi: DirectCutTelaApi = {
     ipcRenderer.invoke('tela:adopt-exe', exePath, opts),
   adoptModelDir: (dirPath?: string, opts?: { asPrimary?: boolean; verifySha256InBackground?: boolean }) =>
     ipcRenderer.invoke('tela:adopt-model-dir', dirPath, opts),
+  adoptRootDir: (rootDir?: string) => ipcRenderer.invoke('tela:adopt-root-dir', rootDir),
+  onConfigChanged: (cb: (status: import('../shared/telaEngineTypes').EngineStatusSnapshot) => void) => {
+    const fn = (_ev: Electron.IpcRendererEvent, payload: import('../shared/telaEngineTypes').EngineStatusSnapshot) => cb(payload)
+    ipcRenderer.on('tela:config-changed', fn)
+    return () => ipcRenderer.removeListener('tela:config-changed', fn)
+  },
   listPacks: (opts?: { quantVariant?: ModelQuantVariant; gpu?: GpuHardwareProfile }) =>
     ipcRenderer.invoke('tela:list-packs', opts),
   downloadPacks: (req: TelaDownloadPacksRequest) => ipcRenderer.invoke('tela:download-packs', req),
@@ -109,10 +115,15 @@ const api = {
   statFiles: (paths: string[]) => ipcRenderer.invoke('fs:stat-files', paths),
   scanMediaPaths: (paths: string[]) => ipcRenderer.invoke('media:scan-paths', paths),
   pickExportDir: (defaultDir?: string) => ipcRenderer.invoke('export:pick-dir', defaultDir),
+  getCapcutCryptoConfig: () => ipcRenderer.invoke('capcut-crypto:get-config'),
+  saveCapcutCryptoConfig: (patch: { engineDir?: string; adapterPath?: string }) =>
+    ipcRenderer.invoke('capcut-crypto:save-config', patch),
+  pickCapcutEngineDir: (defaultDir?: string) => ipcRenderer.invoke('capcut-crypto:pick-engine-dir', defaultDir),
   getDefaultExportDir: () => ipcRenderer.invoke('export:default-dir'),
   readTranscripts: (assetPaths: string[], projectFilePath?: string) =>
     ipcRenderer.invoke('captions:read-transcripts', assetPaths, projectFilePath),
   showMediaInFolder: (filePath: string) => ipcRenderer.invoke('media:show-in-folder', filePath),
+  openPath: (targetPath: string) => ipcRenderer.invoke('studio:open-path', targetPath),
   listSystemFonts: () => ipcRenderer.invoke('system:list-fonts'),
   extractWaveform: (filePath: string, peaksPerSec = 50, reversed = false) =>
     ipcRenderer.invoke('media:waveform', filePath, peaksPerSec, reversed),
@@ -128,8 +139,8 @@ const api = {
   audioControl: (cmd: string, ...args: unknown[]) => ipcRenderer.invoke('audio:control', cmd, ...args),
   getAudioMeters: () => ipcRenderer.invoke('audio:meters'),
   getEnhanceProgress: (assetId?: string) => ipcRenderer.invoke('ai:enhance-progress', assetId),
-  openRoomDialog: () => ipcRenderer.invoke('project:open-dialog'),
-  readRoomFile: (filePath: string) => ipcRenderer.invoke('project:read-file', filePath),
+  openRoomDialog: (reportOnly?: boolean) => ipcRenderer.invoke('project:open-dialog', reportOnly),
+  readRoomFile: (filePath: string, reportOnly?: boolean) => ipcRenderer.invoke('project:read-file', filePath, reportOnly),
   consumePendingExternalFiles: () => ipcRenderer.invoke('project:consume-external-files'),
   setDirtyState: (state: { hasDirty: boolean; dirtyTitles: string[] }) =>
     ipcRenderer.invoke('project:set-dirty-state', state),
@@ -139,10 +150,10 @@ const api = {
   deleteRecoverySnapshot: (tabId: string) => ipcRenderer.invoke('recovery:delete', tabId),
   listRecoverySnapshots: () => ipcRenderer.invoke('recovery:list'),
   clearAllRecoverySnapshots: () => ipcRenderer.invoke('recovery:clear-all'),
-  saveRoomDialog: (roomJson: string, suggestedName: string) =>
-    ipcRenderer.invoke('project:save-dialog', roomJson, suggestedName),
-  saveRoomSilent: (filePath: string, roomJson: string) =>
-    ipcRenderer.invoke('project:save-silent', filePath, roomJson),
+  saveRoomDialog: (roomJson: string, suggestedName: string, revision?: number) =>
+    ipcRenderer.invoke('project:save-dialog', roomJson, suggestedName, revision),
+  saveRoomSilent: (filePath: string, roomJson: string, revision?: number) =>
+    ipcRenderer.invoke('project:save-silent', filePath, roomJson, revision),
   exportProject: (
     roomJson: string,
     opts: {
@@ -364,6 +375,7 @@ const api = {
     lastExportDir?: string
   }) => ipcRenderer.invoke('settings:set-prefs', patch),
   detectLocalModels: () => ipcRenderer.invoke('magic:detect-models'),
+  getGpuTelemetry: () => ipcRenderer.invoke('gpu:get-live-metrics'),
   launchMagicLogin: (provider: 'claude-cli' | 'codex-cli') => ipcRenderer.invoke('magic:launch-login', provider),
   runMagic: (req: {
     prompt: string
@@ -443,8 +455,8 @@ const api = {
   },
 
   listCaseLibrary: () => ipcRenderer.invoke('cases:list'),
-  loadCaseTemplate: (caseId: string, mode: 'direct' | 'animated' = 'direct') =>
-    ipcRenderer.invoke('cases:load', caseId, mode),
+  loadCaseTemplate: (caseId: string, mode: 'direct' | 'animated' = 'direct', variantId?: string) =>
+    ipcRenderer.invoke('cases:load', caseId, mode, variantId),
   listSoundLibrary: () => ipcRenderer.invoke('sound-library:list'),
   readSoundLibraryPreview: (soundId: string) => ipcRenderer.invoke('sound-library:preview', soundId),
 
@@ -499,7 +511,21 @@ const api = {
       ok: boolean
       error?: string
       approval?: SpendPendingApproval
-    }>
+    }>,
+  imageHistory: {
+    list: () => ipcRenderer.invoke('image-history:list'),
+    add: (entry: import('../shared/imageHistoryModel').ImageHistoryEntry) => ipcRenderer.invoke('image-history:add', entry),
+    remove: (id: string) => ipcRenderer.invoke('image-history:remove', id),
+    clear: () => ipcRenderer.invoke('image-history:clear'),
+    setFavorite: (id: string, favorite: boolean) => ipcRenderer.invoke('image-history:favorite', id, favorite)
+  },
+  videoHistory: {
+    list: () => ipcRenderer.invoke('video-history:list'),
+    add: (entry: import('../shared/videoHistoryModel').VideoHistoryEntry) => ipcRenderer.invoke('video-history:add', entry),
+    remove: (id: string) => ipcRenderer.invoke('video-history:remove', id),
+    clear: () => ipcRenderer.invoke('video-history:clear'),
+    setFavorite: (id: string, favorite: boolean) => ipcRenderer.invoke('video-history:favorite', id, favorite)
+  }
 }
 
 const directStudioApi = {

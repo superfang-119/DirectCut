@@ -335,9 +335,9 @@ export const ReactFlowCanvas: React.FC<ReactFlowCanvasProps> = ({
           edgesReconnectable={!effectivePan}
           onPaneClick={onPaneClick}
           onViewportChange={onViewportChange}
-          onMoveStart={(event) => {
-            setMoving(true)
-            if (event) onNodeDragStart()
+          onMoveStart={() => setMoving(true)}
+          onMove={(event) => {
+            if (event?.type === 'mousemove' || event?.type === 'touchmove') onNodeDragStart()
           }}
           onMoveEnd={() => setMoving(false)}
           panActivationKeyCode={null}

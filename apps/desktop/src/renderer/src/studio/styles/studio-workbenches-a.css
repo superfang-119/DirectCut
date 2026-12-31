@@ -770,6 +770,21 @@
 }
 
 /* Save Custom Template inline box */
+.history-film-panel {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.history-film-panel > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.history-film-panel > div > div:first-child {
+  min-width: 0;
+}
+
 .home-save-tpl-box {
   background: var(--panel);
   border: 1px solid var(--control);

@@ -19,6 +19,7 @@ import type {
 import {
   analyzeLyrics,
   createDefaultSeedDraft,
+  prependMusicTrack,
   parseLyricsToSections,
   resolveChordSymbols,
   serializeSectionsToLyrics,
@@ -32,6 +33,8 @@ import type { MvStoryboardPlan } from '../../../../shared/mvPipelineTypes'
 import { MV_GENRE_MAPPINGS } from '../../../../shared/mvSkillsCatalog'
 import type { MvCompiledShotPrompt, MvStoryboardAuditResult } from '../../../../shared/mvH3PromptCompiler'
 import type { StudioAsset, StudioShot } from '../../studio/studioTypes'
+import type { RegionalCulture, RegionalSceneInput } from '../../../../shared/regionalMusicEngine'
+import type { RegionalScoreResult } from './RegionalScorePanel'
 
 function toStudioMediaUrl(filePath: string): string {
   return `studio-media://local?path=${encodeURIComponent(filePath)}`
@@ -325,6 +328,9 @@ const MusicStageInner: React.FC<MusicStageProps> = ({
   const [composerOpen, setComposerOpen] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<MusicDrawerTab>('stems')
+  const [regionalCulture, setRegionalCulture] = useState<RegionalCulture>('minang')
+  const [regionalDuration, setRegionalDuration] = useState(60)
+  const [regionalResult, setRegionalResult] = useState<RegionalScoreResult | null>(null)
 
   // ---- Post-production states (Stems / ABC / Karaoke / MV) ----
   const [inputAudioPath, setInputAudioPath] = useState('')
@@ -1096,7 +1102,7 @@ const MusicStageInner: React.FC<MusicStageProps> = ({
           coverHueB: hueB,
           createdAt: Date.now()
         }
-        setTracks((prev) => [newTrack, ...prev.filter((x) => x.filePath !== outPath)])
+        setTracks((prev) => prependMusicTrack(prev, newTrack))
         setActiveTrackId(newTrack.id)
       }
       const msg = outPath ? `${t('musicSongCreatedToast')}: ${outPath}` : t('musicSongCreatedToast')
@@ -1131,7 +1137,7 @@ const MusicStageInner: React.FC<MusicStageProps> = ({
       coverHueB: hueB,
       createdAt: Date.now()
     }
-    setTracks((prev) => [item, ...prev.filter((x) => x.filePath !== audioPath)])
+    setTracks((prev) => prependMusicTrack(prev, item))
     setActiveTrackId(item.id)
     setInputAudioPath(audioPath)
     if (!editOnlyMode && window.directCut?.callMcpTool) {
@@ -1381,6 +1387,58 @@ const MusicStageInner: React.FC<MusicStageProps> = ({
     }
   }
 
+  const handleRenderRegional = async (): Promise<void> => {
+    setBusyAction('regional')
+    try {
+      const history = await window.directStudio.callTool<{ historySchedule?: Record<string, unknown> }>('manage_history_film', { action: 'status' })
+      const schedule = history.data?.historySchedule
+      const scheduledScenes = Array.isArray(schedule?.scenes) ? schedule.scenes as RegionalSceneInput[] : []
+      const scheduledDuration = Number(schedule?.totalDurationSec || 0)
+      const scenes = scheduledScenes.length > 0 && Math.abs(scheduledDuration - regionalDuration) < 0.001
+        ? scheduledScenes
+        : [{ id: 'regional-silence', kind: 'silence' as const, startSec: 0, endSec: regionalDuration, speechStartSec: 0, speechEndSec: 0, melodyStartSec: 0 }]
+      const result = await callMusicTool({
+        action: 'render_regional_score', culture: regionalCulture,
+        target_duration_sec: regionalDuration, scenes
+      })
+      const data = result.data as { ok?: boolean; outputPath?: string; eventCount?: number; peak?: number; durationSec?: number; engineLabel?: string; track?: MusicTrackItem } | undefined
+      if (!result.ok || data?.ok === false || !data?.outputPath) {
+        onNotify(result.error || t('historyActionFailed'), true)
+        return
+      }
+      setRegionalResult({
+        outputPath: data.outputPath, eventCount: Number(data.eventCount || 0),
+        peak: Number(data.peak || 0), durationSec: Number(data.durationSec || regionalDuration),
+        engineLabel: data.engineLabel
+      })
+      const track = data.track
+      if (track && typeof track.id === 'string' && track.id && typeof track.filePath === 'string' && track.filePath) {
+        setTracks((prev) => prependMusicTrack(prev, track))
+        setActiveTrackId((prev) => prev || track.id)
+        setInputAudioPath((prev) => prev || track.filePath)
+      } else {
+        await refreshLibrary()
+      }
+      onNotify(t('musicRegionalDone'))
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : String(error), true)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const openRegionalDrawer = (): void => {
+    openDrawerTo('regional')
+    void window.directStudio.callTool<{ historySchedule?: Record<string, unknown> }>('manage_history_film', { action: 'status' }).then((result) => {
+      const schedule = result.data?.historySchedule
+      if (!schedule || !Array.isArray(schedule.scenes) || schedule.scenes.length === 0) return
+      const duration = Number(schedule.totalDurationSec || 0)
+      if (duration >= 1 && duration <= 600) setRegionalDuration(duration)
+      const culture = schedule.musicCulture
+      if (culture === 'jawa' || culture === 'sunda' || culture === 'minang') setRegionalCulture(culture)
+    }).catch(() => {})
+  }
+
   const openDrawerTo = (tab: MusicDrawerTab) => {
     setDrawerTab(tab)
     setDrawerOpen(true)
@@ -1487,6 +1545,14 @@ const MusicStageInner: React.FC<MusicStageProps> = ({
             onClick={() => openDrawerTo('score')}
           >
             {t('musicNavScore')}
+          </button>
+          <button
+            type="button"
+            className={`ms-nav-btn ${drawerOpen && drawerTab === 'regional' ? 'active' : ''}`}
+            data-testid="music-top-regional-btn"
+            onClick={openRegionalDrawer}
+          >
+            {t('musicNavRegional')}
           </button>
           <button
             type="button"
@@ -1926,6 +1992,17 @@ const MusicStageInner: React.FC<MusicStageProps> = ({
           onRenderAbcSong={() => {
             setDrawerOpen(false)
             handleCreateSong(abcText)
+          }}
+          regional={{
+            lang: language,
+            culture: regionalCulture,
+            durationSec: regionalDuration,
+            busy: busyAction === 'regional',
+            result: regionalResult,
+            onCultureChange: setRegionalCulture,
+            onDurationChange: setRegionalDuration,
+            onRender: () => void handleRenderRegional(),
+            onImportToTimeline: onImportAudioToTimeline
           }}
           karaokeLang={karaokeLang}
           onChangeKaraokeLang={setKaraokeLang}

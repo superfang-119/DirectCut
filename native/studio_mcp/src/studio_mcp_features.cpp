@@ -47,6 +47,15 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
             std::lock_guard<std::mutex> lk(mu_);
             ws = workspace_dir_;
         }
+        auto validate_inputs = [&](const std::string& tid, const nlohmann::json& inputs) {
+            auto result = validate_studio_workflow(tid, inputs);
+            if (result.value("ok", false) || result["errors"].empty() || result["errors"][0].value("code", "") != "unknown_template") return result;
+            std::string fpath;
+            std::string err;
+            const auto bundle = load_custom_template_bundle(ws, tid, &fpath, &err);
+            if (!bundle.has_value() || !bundle->contains("meta")) return result;
+            return validate_studio_workflow_info(template_info_from_json(bundle->at("meta")), inputs);
+        };
 
         if (action == "list") {
             const auto all = list_all_studio_templates(ws);
@@ -119,6 +128,17 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
             });
         }
 
+        if (action == "validate_workflow") {
+            const std::string tid = args.value("templateId", "");
+            if (tid.empty()) return tool_error("manage_templates(action='validate_workflow') requires 'templateId'");
+            const nlohmann::json inputs = args.contains("workflowInputs") && args.at("workflowInputs").is_object()
+                ? args.at("workflowInputs")
+                : nlohmann::json::object();
+            auto result = validate_inputs(tid, inputs);
+            result["mutated"] = false;
+            return tool_ok(std::move(result));
+        }
+
         if (action == "save_current") {
             StudioProject proj;
             {
@@ -140,17 +160,45 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
             const std::string tid = args.value("templateId", "");
             if (tid.empty()) return tool_error("manage_templates(action='instantiate') requires 'templateId'");
             const std::string pname = args.value("projectName", "");
+            const nlohmann::json workflow_inputs = args.contains("workflowInputs") && args.at("workflowInputs").is_object()
+                ? args.at("workflowInputs")
+                : nlohmann::json::object();
+            const auto validation = validate_inputs(tid, workflow_inputs);
+            if (!validation.value("ok", false)) {
+                auto rejected = validation;
+                rejected["mutated"] = false;
+                return tool_ok(std::move(rejected));
+            }
+            if (args.value("dryRun", false)) {
+                auto preview = validation;
+                preview["mutated"] = false;
+                preview["projectName"] = pname;
+                return tool_ok(std::move(preview));
+            }
             std::string err;
             auto proj_opt = instantiate_any_template(ws, tid, pname, &err);
             if (!proj_opt.has_value()) return tool_error(err);
 
             std::lock_guard<std::mutex> lk(mu_);
             StudioProject p = std::move(*proj_opt);
+            for (const auto& info : list_all_studio_templates(ws)) {
+                if (lower_ascii_mf(info.id) == lower_ascii_mf(tid)) {
+                    apply_studio_workflow_recipe(p, info, workflow_inputs);
+                    break;
+                }
+            }
             p.tela_config = model_.project().tela_config;
             p.tela_config.output_dir = resolve_work_path("", "outputs");
             p.sanitize();
-            model_.reset(p, "");
-            model_.sync_canvas_from_project(false);
+            if (p.extra_fields.contains("historyFilm")) {
+                model_.begin_transaction("instantiate_history_film");
+                model_.project_mut_unsafe() = std::move(p);
+                model_.set_subtitles(model_.project().subtitles);
+                model_.commit_transaction();
+            } else {
+                model_.reset(p, "");
+                model_.sync_canvas_from_project(false);
+            }
             runtime_.set_config(model_.project().tela_config);
             record_recent_project(workspace_dir_, model_.project(), "", "", tid);
             return tool_ok({
@@ -1046,6 +1094,7 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
             const std::string loc = args.value("locale", "en-US");
             const std::string target_shot_id = args.value("shotId", "");
             nlohmann::json loc_state;
+            nlohmann::json bible_voice_profiles = nlohmann::json::object();
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 const auto& ef = model_.project().extra_fields;
@@ -1053,8 +1102,21 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
                 if (!loc_state.is_object() || !loc_state.contains("locales")) {
                     loc_state = upsert_locale_in_state(loc_state, model_.project(), {{"locale", loc}});
                 }
+                for (const auto& asset : model_.project().assets) {
+                    if (!asset.extra_fields.is_object() || !asset.extra_fields.contains("voiceProfile") ||
+                        !asset.extra_fields.at("voiceProfile").is_object()) continue;
+                    const auto& profile = asset.extra_fields.at("voiceProfile");
+                    bible_voice_profiles[lower_ascii_mf(asset.name)] = profile;
+                    const std::string entity_id = asset.extra_fields.value("bibleEntityId", "");
+                    if (!entity_id.empty()) bible_voice_profiles[lower_ascii_mf(entity_id)] = profile;
+                }
             }
 
+            const std::string requested_engine = args.value("engine", "auto");
+            const bool dry_run = args.value("dryRun", false);
+            const nlohmann::json voice_profiles = args.contains("voiceProfileBySpeaker") && args.at("voiceProfileBySpeaker").is_object()
+                ? args.at("voiceProfileBySpeaker")
+                : nlohmann::json::object();
             nlohmann::json synced = nlohmann::json::array();
             if (loc_state.contains("locales") && loc_state.at("locales").is_array()) {
                 for (auto& le : loc_state["locales"]) {
@@ -1067,21 +1129,61 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
                             if (text.empty()) continue;
                             const std::string spk = ln.value("speaker", "Narrator");
                             const std::string lang = loc.size() >= 2 ? loc.substr(0, 2) : "en";
-                            const auto vo = call_tool("synthesize_voiceover", {
+                            nlohmann::json synth_args = {
                                 {"text", text},
                                 {"speaker", spk + "_" + loc},
-                                {"engine", "sapi"},
+                                {"engine", requested_engine},
                                 {"lang", lang},
                                 {"shotId", sid},
                                 {"bindToShot", true},
                                 {"updateSubtitle", false}
-                            });
+                            };
+                            nlohmann::json selected_profile;
+                            std::string profile_source = "default";
+                            if (voice_profiles.contains(spk) && voice_profiles.at(spk).is_object()) {
+                                selected_profile = voice_profiles.at(spk);
+                                profile_source = "explicit";
+                            } else {
+                                const std::string speaker_key = lower_ascii_mf(spk);
+                                if (bible_voice_profiles.contains(speaker_key)) {
+                                    selected_profile = bible_voice_profiles.at(speaker_key);
+                                    profile_source = "series_bible";
+                                }
+                            }
+                            if (selected_profile.is_object() && !selected_profile.empty()) {
+                                synth_args["engine"] = selected_profile.value("engine", requested_engine);
+                                if (selected_profile.contains("voiceId")) synth_args["voiceId"] = selected_profile.at("voiceId");
+                                if (selected_profile.contains("speakerRefAudio")) synth_args["speakerAudioPath"] = selected_profile.at("speakerRefAudio");
+                                if (selected_profile.contains("voiceDescription")) synth_args["voiceDescription"] = selected_profile.at("voiceDescription");
+                            }
+                            ln["engineUsed"] = synth_args.at("engine");
+                            ln["voiceProfileSource"] = profile_source;
+                            const std::string speaker_ref_audio = synth_args.value("speakerAudioPath", "");
+                            const std::string voice_id = synth_args.value("voiceId", "");
+                            if (dry_run) {
+                                ln["lipSyncStatus"] = "dry_run";
+                                ln["lipSynced"] = false;
+                                synced.push_back({
+                                    {"shotId", sid}, {"dryRun", true}, {"engineUsed", synth_args.at("engine")},
+                                    {"speakerRefAudio", speaker_ref_audio}, {"voiceId", voice_id}, {"voiceProfileSource", profile_source}
+                                });
+                                continue;
+                            }
+                            const auto vo = call_tool("synthesize_voiceover", synth_args);
                             if (!vo.value("isError", true)) {
                                 const auto vj = nlohmann::json::parse(vo.at("content").at(0).at("text").get<std::string>());
                                 ln["audioAssetId"] = vj.value("assetId", "");
                                 ln["audioPath"] = vj.value("outputPath", "");
-                                ln["lipSynced"] = true;
-                                synced.push_back({{"shotId", sid}, {"audioPath", ln["audioPath"]}, {"assetId", ln["audioAssetId"]}});
+                                ln["lipSynced"] = false;
+                                ln["lipSyncStatus"] = "pending";
+                                synced.push_back({
+                                    {"shotId", sid}, {"audioPath", ln["audioPath"]}, {"assetId", ln["audioAssetId"]},
+                                    {"engineUsed", synth_args.at("engine")}, {"speakerRefAudio", speaker_ref_audio},
+                                    {"voiceId", voice_id}, {"voiceProfileSource", profile_source}
+                                });
+                            } else {
+                                ln["lipSyncStatus"] = "failed";
+                                ln["lipSyncError"] = vo.at("content").at(0).at("text");
                             }
                         }
                     }
@@ -1094,11 +1196,73 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
                 model_.project_mut_unsafe().extra_fields["localization"] = loc_state;
                 model_.commit_transaction();
             }
+            if (args.value("applyLipSync", false)) {
+                return dispatch_features_tool(name, {{"action", "sync_lip_sync"}, {"locale", loc}, {"shotId", target_shot_id}, {"dryRun", dry_run}});
+            }
             return tool_ok({
                 {"ok", true},
                 {"locale", loc},
+                {"dryRun", dry_run},
                 {"syncedCount", synced.size()},
                 {"synced", synced},
+                {"localization", loc_state}
+            });
+        }
+
+        if (action == "sync_lip_sync") {
+            const std::string loc = args.value("locale", "en-US");
+            const std::string target_shot_id = args.value("shotId", "");
+            const bool dry_run = args.value("dryRun", false);
+            nlohmann::json loc_state;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const auto& ef = model_.project().extra_fields;
+                loc_state = ef.is_object() && ef.contains("localization") ? ef.at("localization") : nlohmann::json::object();
+            }
+            nlohmann::json succeeded = nlohmann::json::array();
+            nlohmann::json failed = nlohmann::json::array();
+            nlohmann::json skipped = nlohmann::json::array();
+            if (loc_state.contains("locales") && loc_state.at("locales").is_array()) {
+                for (auto& le : loc_state["locales"]) {
+                    if (lower_ascii_mf(le.value("locale", "")) != lower_ascii_mf(loc)) continue;
+                    if (!le.contains("lines") || !le.at("lines").is_array()) continue;
+                    for (auto& ln : le["lines"]) {
+                        const std::string sid = ln.value("shotId", "");
+                        if (!target_shot_id.empty() && sid != target_shot_id) continue;
+                        const std::string audio_path = ln.value("audioPath", "");
+                        if (audio_path.empty()) {
+                            skipped.push_back(sid);
+                            ln["lipSyncStatus"] = "skipped";
+                            continue;
+                        }
+                        if (dry_run) {
+                            ln["lipSyncStatus"] = "dry_run";
+                            succeeded.push_back(sid);
+                            continue;
+                        }
+                        const auto sync = call_tool("apply_lip_sync", {{"shotId", sid}, {"audioPath", audio_path}, {"dryRun", false}});
+                        if (sync.value("isError", true)) {
+                            ln["lipSyncStatus"] = "failed";
+                            ln["lipSyncError"] = sync.at("content").at(0).at("text");
+                            failed.push_back(sid);
+                        } else {
+                            ln["lipSyncStatus"] = "done";
+                            ln["lipSynced"] = true;
+                            ln.erase("lipSyncError");
+                            succeeded.push_back(sid);
+                        }
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                model_.begin_transaction("loc_sync_lip");
+                model_.project_mut_unsafe().extra_fields["localization"] = loc_state;
+                model_.commit_transaction();
+            }
+            return tool_ok({
+                {"ok", failed.empty()}, {"locale", loc}, {"dryRun", dry_run},
+                {"succeeded", succeeded}, {"failed", failed}, {"skipped", skipped},
                 {"localization", loc_state}
             });
         }
@@ -1228,6 +1392,49 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
             if (!b.has_value()) return tool_error(err);
             return tool_ok({{"ok", true}, {"filePath", fpath}, {"bible", to_json(*b)}});
         }
+        if (action == "upsert_turnaround") {
+            const std::string bid = args.value("bibleId", "");
+            const std::string character_id = args.value("characterId", "");
+            if (bid.empty() || character_id.empty() || !args.contains("character") || !args.at("character").is_object()) {
+                return tool_error("manage_series_bible(action='upsert_turnaround') requires bibleId, characterId and character");
+            }
+            std::string err;
+            auto bible = load_series_bible(ws, bid, nullptr, &err);
+            if (!bible.has_value()) return tool_error(err);
+            bool found = false;
+            for (auto& character : bible->characters) {
+                if (character.id != character_id) continue;
+                nlohmann::json current = args.at("character");
+                current["id"] = character_id;
+                SeriesAssetBible parsed = series_bible_from_json({{"characters", nlohmann::json::array({current})}});
+                if (!parsed.characters.empty()) {
+                    if (!update_character_reference_set(character, std::move(parsed.characters.at(0)), &err)) {
+                        return tool_error("Character reference set rejected: " + err);
+                    }
+                }
+                found = true;
+                break;
+            }
+            if (!found) return tool_error("Unknown Series Bible characterId: " + character_id);
+            std::string fpath;
+            auto saved = save_series_bible(ws, std::move(*bible), true, &fpath, &err);
+            if (!saved.has_value()) return tool_error(err);
+            return tool_ok({{"ok", true}, {"filePath", fpath}, {"bible", to_json(*saved)}});
+        }
+        if (action == "compile_consistency_lock") {
+            const std::string bid = args.value("bibleId", "");
+            const std::string character_id = args.value("characterId", "");
+            if (bid.empty() || character_id.empty()) return tool_error("manage_series_bible(action='compile_consistency_lock') requires bibleId and characterId");
+            std::string err;
+            auto bible = load_series_bible(ws, bid, nullptr, &err);
+            if (!bible.has_value()) return tool_error(err);
+            const auto it = std::find_if(bible->characters.begin(), bible->characters.end(), [&](const auto& character) { return character.id == character_id; });
+            if (it == bible->characters.end()) return tool_error("Unknown Series Bible characterId: " + character_id);
+            auto compiled = compile_character_consistency_lock(*it);
+            compiled["characterId"] = character_id;
+            compiled["bibleId"] = bid;
+            return tool_ok(std::move(compiled));
+        }
         if (action == "create" || action == "update") {
             SeriesAssetBible b;
             if (action == "update") {
@@ -1335,6 +1542,63 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_features_tool(
         }
         return tool_error("Unknown manage_series_bible action: " + action);
     }
+
+    if (name == "manage_consistency_lock") {
+        const std::string action = lower_ascii_mf(args.value("action", std::string("get")));
+        if (action == "presets") {
+            auto presets = consistency_lock_presets();
+            presets["ok"] = true;
+            return tool_ok(std::move(presets));
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& proj_mut = model_.project_mut_unsafe();
+        if (!proj_mut.extra_fields.is_object()) proj_mut.extra_fields = nlohmann::json::object();
+        if (action == "get") {
+            const nlohmann::json lock = normalize_consistency_lock(
+                proj_mut.extra_fields.value("consistencyLock", nlohmann::json::object()));
+            const nlohmann::json preview = preview_consistency_lock(nlohmann::json::object(), model_.project());
+            return tool_ok({{"ok", true}, {"lock", lock}, {"locked", lock.value("locked", false)}, {"preview", preview}});
+        }
+        if (action == "clear") {
+            proj_mut.extra_fields["consistencyLock"] = normalize_consistency_lock(nlohmann::json::object());
+        }
+        if (action == "set" || action == "clear") {
+            if (action == "set") {
+                nlohmann::json merged = proj_mut.extra_fields.value("consistencyLock", nlohmann::json::object());
+                if (!merged.is_object()) merged = nlohmann::json::object();
+                for (const char* key : {"locked", "characterIds", "stylePreset", "palettePreset", "stylePrompt", "voiceBindings", "characterPrompts"}) {
+                    if (args.contains(key)) merged[key] = args.at(key);
+                }
+                proj_mut.extra_fields["consistencyLock"] = normalize_consistency_lock(merged);
+            }
+            proj_mut.canvas.revision = std::max<int64_t>(1, proj_mut.canvas.revision) + 1;
+            proj_mut.sanitize();
+            const nlohmann::json lock = proj_mut.extra_fields.at("consistencyLock");
+            const nlohmann::json preview = preview_consistency_lock(nlohmann::json::object(), model_.project());
+            return tool_ok({{"ok", true}, {"action", action}, {"lock", lock}, {"locked", lock.value("locked", false)}, {"preview", preview}});
+        }
+        if (action == "preview") {
+            return tool_ok(preview_consistency_lock(args, model_.project()));
+        }
+        return tool_error("Unknown manage_consistency_lock action: " + action);
+    }
+
+    if (name == "manage_canvas_documents") {
+        std::lock_guard<std::mutex> lk(mu_);
+        nlohmann::json res;
+        std::string err;
+        if (!model_.canvas_documents_op(args, &res, &err)) {
+            return tool_error(err.empty() ? "manage_canvas_documents failed" : err);
+        }
+        if (res.value("action", std::string()) != "list") {
+            autosave_dirty_.store(true);
+            autosave_cv_.notify_all();
+        }
+        res["revision"] = model_.project().canvas.revision;
+        return tool_ok(std::move(res));
+    }
+
+    if (name == "manage_history_film") return dispatch_history_film_tool(name, args);
 
     return std::nullopt;
 }

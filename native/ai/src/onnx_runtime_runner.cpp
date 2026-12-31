@@ -2357,9 +2357,11 @@ bool detect_faces_onnx_yunet(
             const auto* cls_t = find_out("cls", stride);
             const auto* obj_t = find_out("obj", stride);
             const auto* box_t = find_out("bbox", stride);
+            const auto* kps_t = find_out("kps", stride);
             if (!cls_t && res.outputs.size() >= 9) cls_t = &res.outputs[si];
             if (!obj_t && res.outputs.size() >= 9) obj_t = &res.outputs[3 + si];
             if (!box_t && res.outputs.size() >= 9) box_t = &res.outputs[6 + si];
+            if (!kps_t && res.outputs.size() >= 12) kps_t = &res.outputs[9 + si];
             if (!cls_t || !obj_t || !box_t) continue;
 
             const int cols = (in_w + stride - 1) / stride;
@@ -2388,7 +2390,17 @@ bool detect_faces_onnx_yunet(
                     const double nw = std::clamp(bw / in_w, 0.0, 1.0 - nx);
                     const double nh = std::clamp(bh / in_h, 0.0, 1.0 - ny);
                     if (nw >= 0.02 && nh >= 0.02) {
-                        raw.push_back({nx, ny, nw, nh, static_cast<double>(score)});
+                        FaceBox face{nx, ny, nw, nh, static_cast<double>(score)};
+                        if (kps_t && kps_t->data.size() >= anchors * 10u) {
+                            for (size_t k = 0; k < 5; ++k) {
+                                const float kx = kps_t->data[ai * 10u + k * 2u];
+                                const float ky = kps_t->data[ai * 10u + k * 2u + 1u];
+                                face.landmarks[k * 2u] = std::clamp((static_cast<double>(c) + kx) * stride / in_w, 0.0, 1.0);
+                                face.landmarks[k * 2u + 1u] = std::clamp((static_cast<double>(r) + ky) * stride / in_h, 0.0, 1.0);
+                            }
+                            face.has_landmarks = true;
+                        }
+                        raw.push_back(face);
                     }
                 }
             }
@@ -2413,12 +2425,249 @@ bool detect_faces_onnx_yunet(
                 y = std::clamp(y, 0.0, 1.0);
                 w = std::clamp(w, 0.0, 1.0 - x);
                 h = std::clamp(h, 0.0, 1.0 - y);
-                if (w >= 0.02 && h >= 0.02) raw.push_back({x, y, w, h, static_cast<double>(score)});
+                if (w >= 0.02 && h >= 0.02) {
+                    FaceBox face{x, y, w, h, static_cast<double>(score)};
+                    if (stride >= 15) {
+                        for (size_t k = 0; k < 5; ++k) {
+                            double lx = row[4 + k * 2];
+                            double ly = row[5 + k * 2];
+                            if (std::abs(lx) > 1.5) lx /= in_w;
+                            if (std::abs(ly) > 1.5) ly /= in_h;
+                            face.landmarks[k * 2] = std::clamp(lx, 0.0, 1.0);
+                            face.landmarks[k * 2 + 1] = std::clamp(ly, 0.0, 1.0);
+                        }
+                        face.has_landmarks = true;
+                    }
+                    raw.push_back(face);
+                }
             }
         }
     }
 
     out_boxes = nms_face_boxes(std::move(raw), 0.35, 12);
+    return true;
+}
+
+bool run_sface_identity_onnx(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const FaceBox& face,
+    const std::string& model_path,
+    std::vector<float>& out_embedding,
+    bool& out_executed
+) {
+    out_embedding.clear();
+    out_executed = false;
+    if (!rgba || width == 0 || height == 0 || !face.has_landmarks || model_path.empty()) return false;
+
+    static constexpr double kReference[10] = {
+        38.2946, 51.6963, 73.5318, 51.5014, 56.0252, 71.7366,
+        41.5493, 92.3655, 70.7299, 92.2041
+    };
+    double src_mean_x = 0.0;
+    double src_mean_y = 0.0;
+    double dst_mean_x = 0.0;
+    double dst_mean_y = 0.0;
+    for (size_t k = 0; k < 5; ++k) {
+        src_mean_x += face.landmarks[k * 2] * (width - 1);
+        src_mean_y += face.landmarks[k * 2 + 1] * (height - 1);
+        dst_mean_x += kReference[k * 2];
+        dst_mean_y += kReference[k * 2 + 1];
+    }
+    src_mean_x /= 5.0;
+    src_mean_y /= 5.0;
+    dst_mean_x /= 5.0;
+    dst_mean_y /= 5.0;
+
+    double variance = 0.0;
+    double a = 0.0;
+    double b = 0.0;
+    for (size_t k = 0; k < 5; ++k) {
+        const double sx = face.landmarks[k * 2] * (width - 1) - src_mean_x;
+        const double sy = face.landmarks[k * 2 + 1] * (height - 1) - src_mean_y;
+        const double dx = kReference[k * 2] - dst_mean_x;
+        const double dy = kReference[k * 2 + 1] - dst_mean_y;
+        variance += sx * sx + sy * sy;
+        a += sx * dx + sy * dy;
+        b += sx * dy - sy * dx;
+    }
+    if (variance <= 1e-9) return false;
+    a /= variance;
+    b /= variance;
+    const double tx = dst_mean_x - a * src_mean_x + b * src_mean_y;
+    const double ty = dst_mean_y - b * src_mean_x - a * src_mean_y;
+    const double determinant = a * a + b * b;
+    if (determinant <= 1e-12) return false;
+
+    std::string err;
+    auto handle = OrtRuntimeEngine::instance().create_session_from_file(model_path, err);
+    if (!handle) return false;
+    constexpr int kSize = 112;
+    constexpr size_t kPlane = static_cast<size_t>(kSize) * kSize;
+    OnnxFloatTensor input;
+    input.shape = {1, 3, kSize, kSize};
+    input.data.resize(3 * kPlane);
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            const double dx = static_cast<double>(x) - tx;
+            const double dy = static_cast<double>(y) - ty;
+            const double sx = (a * dx + b * dy) / determinant;
+            const double sy = (-b * dx + a * dy) / determinant;
+            float r = 0.0f;
+            float g = 0.0f;
+            float blue = 0.0f;
+            sample_rgba_bilinear(rgba, width, height, sx, sy, r, g, blue);
+            const size_t index = static_cast<size_t>(y * kSize + x);
+            input.data[index] = blue;
+            input.data[kPlane + index] = g;
+            input.data[2 * kPlane + index] = r;
+        }
+    }
+    const auto result = execute_session_float_inputs(handle, {input});
+    if (!result.ok || !result.executed || result.outputs.empty() || result.outputs[0].data.empty()) return false;
+    out_executed = true;
+    out_embedding = result.outputs[0].data;
+    double norm = 0.0;
+    for (const float value : out_embedding) norm += static_cast<double>(value) * value;
+    if (norm <= 1e-12) {
+        out_embedding.clear();
+        return false;
+    }
+    const double inverse_norm = 1.0 / std::sqrt(norm);
+    for (float& value : out_embedding) value = static_cast<float>(value * inverse_norm);
+    return true;
+}
+
+namespace {
+
+constexpr double kSpeakerPi = 3.14159265358979323846;
+
+double speaker_mel(double hz) {
+    return 2595.0 * std::log10(1.0 + hz / 700.0);
+}
+
+void speaker_fft_power(std::vector<double>& real, std::vector<double>& imag) {
+    const size_t n = real.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(real[i], real[j]);
+            std::swap(imag[i], imag[j]);
+        }
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const double angle = -2.0 * kSpeakerPi / static_cast<double>(len);
+        const double wlen_re = std::cos(angle);
+        const double wlen_im = std::sin(angle);
+        for (size_t i = 0; i < n; i += len) {
+            double wre = 1.0;
+            double wim = 0.0;
+            for (size_t j = 0; j < len / 2; ++j) {
+                const size_t a = i + j;
+                const size_t b = a + len / 2;
+                const double tre = real[b] * wre - imag[b] * wim;
+                const double tim = real[b] * wim + imag[b] * wre;
+                real[b] = real[a] - tre;
+                imag[b] = imag[a] - tim;
+                real[a] += tre;
+                imag[a] += tim;
+                const double next_re = wre * wlen_re - wim * wlen_im;
+                wim = wre * wlen_im + wim * wlen_re;
+                wre = next_re;
+            }
+        }
+    }
+}
+
+std::vector<float> compute_speaker_fbank(const float* samples, size_t count) {
+    constexpr int kFrame = 400;
+    constexpr int kShift = 160;
+    constexpr int kFft = 512;
+    constexpr int kBins = 80;
+    if (!samples || count < kFrame) return {};
+    const size_t frames = 1 + (count - kFrame) / kShift;
+    std::vector<double> filters(kBins * (kFft / 2 + 1), 0.0);
+    for (int bin = 0; bin < kBins; ++bin) {
+        const double left = speaker_mel(20.0 + (8000.0 - 20.0) * bin / (kBins + 1));
+        const double center = speaker_mel(20.0 + (8000.0 - 20.0) * (bin + 1) / (kBins + 1));
+        const double right = speaker_mel(20.0 + (8000.0 - 20.0) * (bin + 2) / (kBins + 1));
+        for (int k = 0; k <= kFft / 2; ++k) {
+            const double hz = 8000.0 * k / (kFft / 2);
+            const double mel = speaker_mel(hz);
+            const double weight = std::max(0.0, std::min((mel - left) / (center - left), (right - mel) / (right - center)));
+            filters[bin * (kFft / 2 + 1) + k] = weight;
+        }
+    }
+    std::vector<float> features(frames * kBins, 0.0f);
+    for (size_t frame_index = 0; frame_index < frames; ++frame_index) {
+        const size_t offset = frame_index * kShift;
+        double mean = 0.0;
+        for (int n = 0; n < kFrame; ++n) mean += samples[offset + n];
+        mean /= kFrame;
+        std::vector<double> real(kFft, 0.0);
+        std::vector<double> imag(kFft, 0.0);
+        for (int n = 0; n < kFrame; ++n) {
+            const double current = samples[offset + n] - mean;
+            const double previous = n > 0 ? samples[offset + n - 1] - mean : 0.0;
+            const double emphasized = n == 0 ? current : current - 0.97 * previous;
+            const double window = std::pow(0.5 - 0.5 * std::cos(2.0 * kSpeakerPi * n / (kFrame - 1)), 0.85);
+            real[n] = emphasized * window;
+        }
+        speaker_fft_power(real, imag);
+        for (int bin = 0; bin < kBins; ++bin) {
+            double energy = 0.0;
+            for (int k = 0; k <= kFft / 2; ++k) {
+                const double power = (real[k] * real[k] + imag[k] * imag[k]) / kFft;
+                energy += filters[bin * (kFft / 2 + 1) + k] * power;
+            }
+            features[frame_index * kBins + bin] = static_cast<float>(std::log(std::max(energy, 1e-10)));
+        }
+    }
+    for (int bin = 0; bin < kBins; ++bin) {
+        double mean = 0.0;
+        for (size_t frame = 0; frame < frames; ++frame) mean += features[frame * kBins + bin];
+        mean /= frames;
+        for (size_t frame = 0; frame < frames; ++frame) features[frame * kBins + bin] -= static_cast<float>(mean);
+    }
+    return features;
+}
+
+} // namespace
+
+bool run_speaker_embedding_onnx(
+    const float* samples_16k,
+    size_t sample_count,
+    const std::string& model_path,
+    std::vector<float>& out_embedding,
+    bool& out_executed
+) {
+    out_embedding.clear();
+    out_executed = false;
+    if (!samples_16k || sample_count < 400 || model_path.empty()) return false;
+    auto features = compute_speaker_fbank(samples_16k, sample_count);
+    if (features.empty()) return false;
+    const size_t frames = features.size() / 80;
+    std::string err;
+    auto handle = OrtRuntimeEngine::instance().create_session_from_file(model_path, err);
+    if (!handle) return false;
+    OnnxFloatTensor input;
+    input.shape = {1, static_cast<int64_t>(frames), 80};
+    input.data = std::move(features);
+    const auto result = execute_session_float_inputs(handle, {input});
+    if (!result.ok || !result.executed || result.outputs.empty() || result.outputs[0].data.empty()) return false;
+    out_executed = true;
+    out_embedding = result.outputs[0].data;
+    double norm = 0.0;
+    for (const float value : out_embedding) norm += static_cast<double>(value) * value;
+    if (norm <= 1e-12) {
+        out_embedding.clear();
+        return false;
+    }
+    const double inverse = 1.0 / std::sqrt(norm);
+    for (float& value : out_embedding) value = static_cast<float>(value * inverse);
     return true;
 }
 

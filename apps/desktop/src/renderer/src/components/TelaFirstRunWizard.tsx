@@ -79,9 +79,11 @@ export const TelaFirstRunWizard: React.FC<TelaFirstRunWizardProps> = ({
     status?.configured && status.meetsMinVersion ? 'keep' : 'install'
   )
   const [selectedVersion, setSelectedVersion] = useState<string>(
-    status?.recommendedTelaVersion || '0.5.26'
+    status?.recommendedTelaVersion || '0.6.1'
   )
-  const [cudaVariant, setCudaVariant] = useState<TelaCudaVariant>('cu128')
+  const [cudaVariant, setCudaVariant] = useState<TelaCudaVariant>('auto')
+  const recommendedCuda = status?.cudaRecommendation?.variant ?? 'cu128'
+  const effectiveCudaLabel = cudaVariant === 'auto' ? recommendedCuda : cudaVariant
   const [includeW4a4, setIncludeW4a4] = useState(false)
   const [adoptingExe, setAdoptingExe] = useState(false)
 
@@ -449,8 +451,8 @@ export const TelaFirstRunWizard: React.FC<TelaFirstRunWizardProps> = ({
       if (telaMode === 'install') {
         setSubmitProgressText(
           isZh
-            ? `正在下载并安装 Tela v${selectedVersion} (${cudaVariant})...`
-            : `Downloading and installing Tela v${selectedVersion} (${cudaVariant})...`
+            ? `正在下载并安装 Tela v${selectedVersion} (${effectiveCudaLabel})...`
+            : `Downloading and installing Tela v${selectedVersion} (${effectiveCudaLabel})...`
         )
         const instRes = await telaApi.installVersion({
           version: selectedVersion,
@@ -933,9 +935,11 @@ export const TelaFirstRunWizard: React.FC<TelaFirstRunWizardProps> = ({
                           setCudaVariant(e.target.value as TelaCudaVariant)
                         }}
                       >
-                        <option value="cu128">cu128 ({isZh ? '默认推荐' : 'Default'})</option>
-                        <option value="cu134">cu134 (Driver 580+)</option>
-                        <option value="auto">auto</option>
+                        <option value="auto">
+                          auto ({isZh ? `按驱动推荐 ${recommendedCuda}` : `Driver-rec ${recommendedCuda}`})
+                        </option>
+                        <option value="cu128">cu128 ({isZh ? '兼容包 · R570+' : 'Compat · R570+'})</option>
+                        <option value="cu134">cu134 ({isZh ? '加速包 · R580+' : 'L2 Fast · R580+'})</option>
                       </select>
                     </label>
                   </div>
@@ -1293,7 +1297,7 @@ export const TelaFirstRunWizard: React.FC<TelaFirstRunWizardProps> = ({
                   <span style={{ color: 'var(--text-dim)' }}>{isZh ? 'Tela 引擎：' : 'Tela Engine: '}</span>
                   <strong className="mono">
                     {telaMode === 'install'
-                      ? `${isZh ? '安装' : 'Install'} v${selectedVersion} (${cudaVariant}${includeW4a4 ? ' + W4A4' : ''})`
+                      ? `${isZh ? '安装' : 'Install'} v${selectedVersion} (${effectiveCudaLabel}${includeW4a4 ? ' + W4A4' : ''})`
                       : activeStatus?.activeVersion
                         ? `${isZh ? '保留当前' : 'Keep'} v${activeStatus.activeVersion.version}`
                         : isZh

@@ -1,0 +1,21 @@
+{
+  "config": {
+    "color_space": -1,
+    "render_index_track_mode_on": false,
+    "use_float_render": false
+  },
+  "create_time": 1791791682378893,
+  "id": "469574b7-ab5c-47f4-af82-f96ea7fbaea9",
+  "main_timeline_id": "469574b7-ab5c-47f4-af82-f96ea7fbaea9",
+  "timelines": [
+    {
+      "create_time": 1791791682378893,
+      "id": "469574b7-ab5c-47f4-af82-f96ea7fbaea9",
+      "is_marked_delete": false,
+      "name": "时间线01",
+      "update_time": 1791791682378893
+    }
+  ],
+  "update_time": 1791791682378893,
+  "version": 0
+}

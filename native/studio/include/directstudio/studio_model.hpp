@@ -73,6 +73,10 @@ public:
         std::optional<int64_t> expected_revision,
         std::string* err_out = nullptr,
         CanvasMutateMeta* meta_out = nullptr);
+    bool canvas_documents_op(
+        const nlohmann::json& args,
+        nlohmann::json* result_out = nullptr,
+        std::string* err_out = nullptr);
     void set_subtitles(std::vector<StudioSubtitleCue> cues);
 
 private:

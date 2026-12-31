@@ -4,6 +4,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import type { ShellSubModeId } from '../shell/stages'
+import type { TelaShowcaseStudioRequest } from '../../../shared/telaShowcaseCatalog'
 import { getCaseLibraryBridge, pickLocalizedCaseText, type CaseLibraryItem } from '../types/caseLibrary'
 import {
   agentColor,
@@ -44,6 +46,8 @@ interface UseMagicChoreographyOptions {
   markDirty: () => void
   paintPreviewAt: (t: number) => Promise<void>
   showToast: (msg: string, ms?: number) => void
+  onNavigateSubMode?: (mode: ShellSubModeId) => void
+  onImportShowcase?: (showcase: TelaShowcaseStudioRequest) => Promise<string | null>
   onRecordHistory?: (entry: MagicHistoryEntry) => void
 }
 
@@ -76,6 +80,8 @@ export function useMagicChoreography({
   markDirty,
   paintPreviewAt,
   showToast,
+  onNavigateSubMode,
+  onImportShowcase,
   onRecordHistory
 }: UseMagicChoreographyOptions) {
   const ex = getExtraTranslations(language)
@@ -507,13 +513,28 @@ export function useMagicChoreography({
       }
 
       try {
-        const res = await bridge.loadCaseTemplate(item.id, effectiveMode)
+        const res = await bridge.loadCaseTemplate(item.id, effectiveMode, item.selectedVariantId)
         if (!res?.ok) {
           showToast(res?.error || ex.casesLoadFailed, 3400)
           return
         }
 
+        if (item.source === 'tela') {
+          if (res.showcase && onImportShowcase) {
+            const importError = await onImportShowcase(res.showcase)
+            if (importError) {
+              showToast(importError, 4200)
+              return
+            }
+          }
+          setShowCases(false)
+          if (res.targetSubMode) onNavigateSubMode?.(res.targetSubMode as ShellSubModeId)
+          showToast(`${ex.casesLoadedToast}: ${localizedTitle}`, 3200)
+          return
+        }
+
         setShowCases(false)
+        if (res.targetSubMode) onNavigateSubMode?.(res.targetSubMode as ShellSubModeId)
         setProjectTitle(localizedTitle)
         setProjectPath('')
         selectSingleClip(null)
@@ -608,6 +629,7 @@ export function useMagicChoreography({
       language,
       loadThumbnailsForAssets,
       localSyncSeqRef,
+      onImportShowcase,
       projectPathRef,
       projectRef,
       projectTitleRef,

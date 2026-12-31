@@ -9,7 +9,7 @@ productName: DirectCut
 copyright: "Copyright (c) 2026 方知微 (Fang Zhiwei) — DirectCut Contributors (GPL-3.0-or-later)"
 asar: true
 compression: maximum
-electronVersion: 35.2.0
+electronVersion: 42.11.18
 
 directories:
   output: ../../dist
@@ -83,6 +83,15 @@ extraResources:
     to: engines
     filter:
       - "tela-catalog.json"
+  - from: ../../resources/engines/jy-draftc
+    to: engines/jy-draftc
+    filter:
+      - jy-draftc.exe
+      - LICENSE
+      - SHA256SUMS.txt
+      - SOURCE.json
+      - README.md
+      - USAGE.txt
   - from: ../../samples/media
     to: samples/media
     filter:

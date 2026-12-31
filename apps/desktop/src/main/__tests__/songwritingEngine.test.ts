@@ -40,6 +40,21 @@ const audioMod = (await import(audioEngineSpec)) as {
 const mutexMod = await import('../gpuSerialMutex')
 
 describe('songwritingEngine + musicSongwriter + musicAudioEngine', () => {
+  it('prepends generated tracks with path deduplication and immutable inputs', () => {
+    assert.equal(typeof swMod.prependMusicTrack, 'function')
+    const makeTrack = (id: string, filePath: string) => ({
+      id, title: id, filePath, engineLabel: 'test', styleSummary: '', bpm: 96,
+      keySignature: 'C Major', durationSec: 12, coverHueA: '#000', coverHueB: '#fff', createdAt: 1
+    })
+    const previous = [makeTrack('old-a', '/a.wav'), makeTrack('old-b', '/b.wav')]
+    const inserted = makeTrack('new-b', '/b.wav')
+    const next = swMod.prependMusicTrack(previous, inserted)
+    assert.deepEqual(next.map((track) => track.id), ['new-b', 'old-a'])
+    assert.equal(next[0], inserted)
+    assert.deepEqual(previous.map((track) => track.id), ['old-a', 'old-b'])
+    assert.deepEqual(swMod.prependMusicTrack(next, makeTrack('new-a', '/a.wav')).map((track) => track.id), ['new-a', 'new-b'])
+  })
+
   it('parses and roundtrips bilingual section headers and analyzes rhymes & meter', () => {
     const raw = [
       '[主歌 | 轻声木吉他]',

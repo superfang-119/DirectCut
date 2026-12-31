@@ -7,6 +7,8 @@
 #include "directstudio/blocking_and_sizzle.hpp"
 #include "directstudio/directcut_bridge.hpp"
 #include "directstudio/studio_audit.hpp"
+#include "directstudio/studio_features.hpp"
+#include "directstudio/studio_history_film.hpp"
 #include "directstudio/studio_mcp_engine.hpp"
 #include "directstudio/studio_providers.hpp"
 #include "directstudio/tela_runtime.hpp"
@@ -694,7 +696,11 @@ const std::unordered_set<std::string>& studio_unique_tool_set() {
         "list_recent_projects",
         "manage_tela_workers",
         "manage_providers",
-        "manage_series_bible"
+        "manage_series_bible",
+        "manage_consistency_lock",
+        "manage_canvas_documents",
+        "stitch_rough_cut",
+        "manage_history_film"
     };
     return kSet;
 }
@@ -739,7 +745,8 @@ const std::unordered_set<std::string>& pure_studio_lockfree_tool_set() {
         "manage_tela_workers",
         "manage_providers",
         "manage_series_bible",
-        "get_hardware_and_tela_status"
+        "get_hardware_and_tela_status",
+        "stitch_rough_cut"
     };
     return kSet;
 }
@@ -3908,7 +3915,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_studio_bridge_tools_locked(
         });
     }
 
-    // ---- 38 Unique DirectStudio Tools ----
+    // ---- 39 Unique DirectStudio Tools ----
     if (studio_unique_tool_set().count(name) > 0) {
         const nlohmann::json ds_args = normalize_studio_args(args);
         // Check Tela availability gate for Tela-dependent tools before invoking StudioMcpEngine
@@ -3929,6 +3936,32 @@ std::optional<nlohmann::json> McpEngine::dispatch_studio_bridge_tools_locked(
             (name == "apply_lip_sync" && !is_dry_run);
 
         if (needs_tela) {
+            auto& sm = ensure_studio_mcp_locked();
+            if (name == "batch_render_shots" && !is_dry_run) {
+                const auto project = sm.snapshot_project();
+                const auto history = directstudio::sanitize_history_bible(
+                    project, project.extra_fields.value("historyFilm", nlohmann::json::object()), true);
+                if (history.value("requirePilotApproval", false) &&
+                    !history.value("pilotApproval", nlohmann::json::object()).value("approved", false)) {
+                    throw ToolError("PILOT_APPROVAL_REQUIRED");
+                }
+            }
+            if (name == "render_shot_draft" || name == "refine_shot") {
+                const auto proj = sm.snapshot_project();
+                const std::string shot_id = ds_args.value("shotId", "");
+                if (const auto* shot = proj.find_shot(shot_id)) {
+                    std::string reference_error;
+                    const auto resolved_shot = directstudio::apply_consistency_lock_to_shot(*shot, proj);
+                    if (!directstudio::validate_shot_reference_inputs(resolved_shot, proj.assets, reference_error)) {
+                        const auto separator = reference_error.find(':');
+                        throw ToolError(nlohmann::json({
+                            {"code", separator == std::string::npos ? "REFERENCE_INPUT_INVALID" : reference_error.substr(0, separator)},
+                            {"message", reference_error},
+                            {"shotId", shot_id}
+                        }).dump());
+                    }
+                }
+            }
             const std::string studio_exe = studio_mcp_ ? studio_mcp_->configured_tela_exe() : "";
             const bool local_ok = is_tela_configured_for_bridge(studio_exe);
             const bool remote_ok = directstudio::can_satisfy_tool_via_remote_provider(name, ds_args);

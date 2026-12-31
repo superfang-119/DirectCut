@@ -1,0 +1,86 @@
+{
+  "kind": "legend",
+  "title": "Malin Kundang · Historical Film",
+  "targetDurationSec": 120,
+  "aspectRatio": "21:9",
+  "musicCulture": "minang",
+  "requirePilotApproval": true,
+  "aiDisclosure": "AI illustration and fictional characters; dramatized dialogue; approximate procedural music, not a traditional performance reconstruction",
+  "sources": [
+    {
+      "id": "folk-reference",
+      "title": "Malin Kundang folklore reference",
+      "url": "https://id.wikipedia.org/wiki/Malin_Kundang",
+      "note": "Legend context, not a photographic source"
+    }
+  ],
+  "claims": [
+    {
+      "id": "folk-tale",
+      "text": "Malin Kundang is a folk tale",
+      "sourceIds": ["folk-reference"]
+    }
+  ],
+  "scenes": [
+    {
+      "id": "H1",
+      "kind": "narration",
+      "role": "hook",
+      "title": "The ship breaks",
+      "text": "A ship breaks on the reef in the first second.",
+      "visualPrompt": "A violent storm tears a wooden trading ship apart on a rocky reef, night rain, cinematic wide tracking shot, period sails and ropes, no modern objects",
+      "mood": "storm"
+    },
+    {
+      "id": "I1",
+      "kind": "dialogue",
+      "role": "introduction",
+      "title": "Malin, a restless son",
+      "text": "I will return with riches, Mother.",
+      "speaker": "Malin",
+      "characters": ["Malin"],
+      "visualPrompt": "A young fisherman in coarse period clothing looks toward a distant sailing ship, determined eyes, quiet dawn, medium close-up",
+      "mood": "calm"
+    },
+    {
+      "id": "I2",
+      "kind": "dialogue",
+      "role": "introduction",
+      "title": "Mande, his mother",
+      "text": "I need you to come home, not treasure.",
+      "speaker": "Mande",
+      "characters": ["Mande"],
+      "visualPrompt": "A mother in a simple worn headscarf holds her son's hands at a modest beach hut, warm lantern light, restrained emotion",
+      "mood": "warm"
+    },
+    {
+      "id": "C1",
+      "kind": "narration",
+      "role": "cause",
+      "title": "Years at sea",
+      "text": "Years of hard work change the young fisherman into a wealthy merchant.",
+      "visualPrompt": "The same young fisherman loads cargo at a busy period harbor, rough work clothes gradually giving way to a merchant's sash, consistent facial reference",
+      "mood": "epic"
+    },
+    {
+      "id": "E1",
+      "kind": "dialogue",
+      "role": "conflict",
+      "title": "The rejection",
+      "text": "I do not know this woman.",
+      "speaker": "Malin",
+      "characters": ["Malin", "Mande"],
+      "visualPrompt": "The wealthy merchant turns away from an elderly mother on the beach, her trembling hand still holding his sleeve, overcast light",
+      "mood": "sad"
+    },
+    {
+      "id": "L1",
+      "kind": "silence",
+      "role": "legacy",
+      "title": "A story remembered",
+      "text": "A folk tale about gratitude and home.",
+      "visualPrompt": "A quiet shoreline at dawn, an old mother seen from behind looking at the sea, no dialogue, only wind and distant waves",
+      "mood": "lament"
+    }
+  ]
+}

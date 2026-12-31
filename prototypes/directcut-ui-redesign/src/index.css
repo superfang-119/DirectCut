@@ -1,0 +1,58 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ink-0: oklch(0.16 0.008 65);
+  --ink-1: oklch(0.195 0.009 65);
+  --ink-2: oklch(0.235 0.01 65);
+  --ink-3: oklch(0.29 0.012 65);
+  --paper-0: oklch(0.96 0.008 75);
+  --paper-1: oklch(0.985 0.006 75);
+  --coral: oklch(0.73 0.155 42);
+  --coral-strong: oklch(0.77 0.16 42);
+  --mint: oklch(0.75 0.11 155);
+  --warning: oklch(0.79 0.14 78);
+  --danger: oklch(0.65 0.18 28);
+  --background: var(--ink-0);
+  --surface: var(--ink-1);
+  --surface-raised: var(--ink-2);
+  --surface-active: var(--ink-3);
+  --foreground: oklch(0.93 0.008 75);
+  --muted: oklch(0.72 0.012 70);
+  --faint: oklch(0.62 0.012 70);
+  --border: oklch(0.34 0.012 65);
+  --border-soft: oklch(0.28 0.01 65);
+  --accent: var(--coral);
+  --accent-strong: var(--coral-strong);
+  --accent-ink: oklch(0.22 0.035 40);
+  --selection: oklch(0.73 0.155 42 / 0.13);
+  --focus: oklch(0.82 0.14 48);
+  --radius: 6px;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  color: var(--foreground);
+  background: var(--background);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { margin: 0; min-width: 0; min-height: 100%; }
+body { min-height: 100dvh; overflow: hidden; font-size: 16px; line-height: 1.5; }
+button, input, select, textarea { font: inherit; }
+button { color: inherit; }
+button, [role="button"] { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .38; }
+button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+button { border: 0; background: none; }
+input, select { color: var(--foreground); }
+input::placeholder { color: var(--faint); }
+svg { flex-shrink: 0; }
+::selection { background: var(--accent); color: var(--accent-ink); }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--surface-active); border-radius: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }
+}

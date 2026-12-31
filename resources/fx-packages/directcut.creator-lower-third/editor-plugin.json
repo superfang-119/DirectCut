@@ -1,0 +1,25 @@
+{
+  "apiVersion": 1,
+  "id": "directcut.creator-lower-third",
+  "version": "1.0.0",
+  "name": "Creator Lower Third",
+  "description": "Apply the creator lower-third caption preset with an optional custom line and timing.",
+  "permissions": ["captions.write"],
+  "action": {
+    "id": "apply",
+    "tool": "set_captions",
+    "arguments": {
+      "preset": "creator_lower_third",
+      "clear_overrides": false,
+      "overrides": [{ "at": 0, "end": 3.5, "text": "Creator" }]
+    }
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "text": { "type": "string", "path": "/overrides/0/text", "maxLength": 160 },
+      "start": { "type": "number", "path": "/overrides/0/at", "minimum": 0 },
+      "end": { "type": "number", "path": "/overrides/0/end", "minimum": 0 }
+    }
+  }
+}

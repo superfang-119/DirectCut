@@ -23,6 +23,7 @@ import {
   type MentionCandidate
 } from './canvasPortsAndLayout'
 import { PromptMentionInput } from './PromptMentionInput'
+import { calculateCanvasDockPosition } from './canvasDockModel'
 
 export interface NodeParamDockProps {
   node: StudioCanvasNode
@@ -190,27 +191,34 @@ export const NodeParamDock: React.FC<NodeParamDockProps> = ({
   )
 
   const posStyle = useMemo<React.CSSProperties>(() => {
-    const safeVw = Math.max(360, viewportWidth || 960)
-    const safeVh = Math.max(320, viewportHeight || 620)
-    const width = Math.min(460, safeVw - 32)
-    const estH = node.kind === 'shot' ? 196 : 156
-    const nodeW = node.width || 280
-    const nodeH = node.height || 180
-    const screenCenterX = pan.x + (node.x + nodeW * 0.5) * zoom
-    const screenTop = pan.y + node.y * zoom
-    const screenBottom = pan.y + (node.y + nodeH) * zoom
-    const bottomReserve = 64
-    let left = Math.round(screenCenterX - width * 0.5)
-    left = Math.max(12, Math.min(left, Math.max(12, safeVw - width - 12)))
-
-    let top = Math.round(screenBottom + 10)
-    if (top + estH > safeVh - bottomReserve) {
-      top = Math.round(screenTop - estH - 10)
+    const viewportElement = document.querySelector('.canvas-viewport')
+    const nodeElement = document.querySelector(`[data-node-id="${node.id}"]`)
+    const viewportRect = viewportElement?.getBoundingClientRect()
+    const nodeRect = nodeElement?.getBoundingClientRect()
+    if (viewportRect && nodeRect && nodeRect.width > 0 && nodeRect.height > 0) {
+      return calculateCanvasDockPosition({
+        node: { x: 0, y: 0, width: nodeRect.width, height: nodeRect.height },
+        pan: { x: nodeRect.left - viewportRect.left, y: nodeRect.top - viewportRect.top },
+        zoom: 1,
+        viewportWidth: viewportRect.width,
+        viewportHeight: viewportRect.height,
+        kind: node.kind
+      })
     }
-    top = Math.max(12, Math.min(top, Math.max(12, safeVh - estH - bottomReserve)))
-
-    return { left, top, width }
-  }, [node.height, node.kind, node.width, node.x, node.y, pan.x, pan.y, viewportHeight, viewportWidth, zoom])
+    return calculateCanvasDockPosition({
+      node: {
+        x: node.x,
+        y: node.y,
+        width: node.width || 280,
+        height: node.height || 180
+      },
+      pan,
+      zoom,
+      viewportWidth,
+      viewportHeight,
+      kind: node.kind
+    })
+  }, [node.id, node.height, node.kind, node.width, node.x, node.y, pan, viewportHeight, viewportWidth, zoom])
 
   // Hard clamp against actual rendered window bounds so tall docks/popovers never clip outside viewport
   useLayoutEffect(() => {

@@ -6,8 +6,10 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -18,6 +20,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "../../studio_mcp/include/directstudio/studio_mcp_engine.hpp"
+#include "directstudio/prompt_compiler.hpp"
+#include "directstudio/tela_runtime.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -49,6 +55,7 @@
 #include "directcut/ffmpeg_filter.hpp"
 #include "directcut/fx_package_loader.hpp"
 #include "directcut/gpu_compositor.hpp"
+#include "directcut/identity_metrics.hpp"
 #include "directcut/keyframes.hpp"
 #include "directcut/magic_fastpath.hpp"
 #include "directcut/clip_motion.hpp"
@@ -57,7 +64,13 @@
 #include "directcut/media_engine.hpp"
 #include "directcut/project_health.hpp"
 #include "directcut/proxy_manager.hpp"
+#include "directcut/capcut_import.hpp"
+#include "directcut/capcut_common.hpp"
+#include "directcut/capcut_crypto.hpp"
+#include "directcut/capcut_effect_registry.hpp"
+#include "directcut/editor_plugin.hpp"
 #include "directcut/room_io.hpp"
+#include "directcut/speaker_identity.hpp"
 #include "directcut/script_edit.hpp"
 #include "directcut/shape_renderer.hpp"
 #include "directcut/shared_frame_ring.hpp"
@@ -84,6 +97,21 @@ fs::path current_exe_dir(const char* argv0) {
 
 int g_passed = 0;
 int g_failed = 0;
+
+bool selftest_group_enabled(const std::string& group_tag) {
+    const char* only = std::getenv("DIRECTCUT_SELFTEST_ONLY");
+    if (!only || !*only) return true;
+    std::string filter(only);
+    size_t pos = 0;
+    while (pos <= filter.size()) {
+        size_t sep = filter.find_first_of(",;", pos);
+        std::string token = filter.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+        if (!token.empty() && group_tag.find(token) != std::string::npos) return true;
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+    }
+    return false;
+}
 
 void check(const std::string& suite, bool cond, const std::string& detail = "") {
     if (cond) {
@@ -182,6 +210,39 @@ void test_room_roundtrip_and_passthrough() {
     save_room_file(path_to_utf8(room_file), doc);
     SavedDocument loaded = load_room_file(path_to_utf8(room_file));
     check("ROOM_ROUNDTRIP.relink", !loaded.project.assets.empty() && fs::exists(utf8_to_path(loaded.project.assets[0].path)));
+
+    std::atomic_bool concurrent_writes_ok{true};
+    std::mutex concurrent_error_mutex;
+    std::string concurrent_error;
+    std::vector<std::thread> concurrent_writers;
+    for (int i = 0; i < 12; ++i) {
+        SavedDocument concurrent_doc = doc;
+        concurrent_doc.project.export_name = "writer_" + std::to_string(i) + ":" + std::string(256 * 1024, static_cast<char>('A' + i));
+        concurrent_writers.emplace_back([room_file, concurrent_doc = std::move(concurrent_doc), &concurrent_writes_ok, &concurrent_error_mutex, &concurrent_error]() mutable {
+            try {
+                save_room_file(path_to_utf8(room_file), std::move(concurrent_doc));
+            } catch (const std::exception& error) {
+                concurrent_writes_ok.store(false);
+                std::lock_guard<std::mutex> lock(concurrent_error_mutex);
+                if (concurrent_error.empty()) concurrent_error = error.what();
+            }
+        });
+    }
+    for (auto& writer : concurrent_writers) writer.join();
+    bool concurrent_roundtrip_ok = true;
+    try {
+        const auto concurrent_loaded = load_room_file(path_to_utf8(room_file));
+        concurrent_roundtrip_ok = concurrent_loaded.project.export_name.has_value() && concurrent_loaded.project.export_name->starts_with("writer_");
+    } catch (...) {
+        concurrent_roundtrip_ok = false;
+    }
+    std::size_t leftover_temp_files = 0;
+    for (const auto& entry : fs::directory_iterator(tmp_dir)) {
+        if (entry.path().filename().string().starts_with("demo.room.tmp.")) ++leftover_temp_files;
+    }
+    check("ROOM_ROUNDTRIP.concurrent_atomic_save", concurrent_writes_ok.load() && concurrent_roundtrip_ok && leftover_temp_files == 0,
+          "writers=" + std::to_string(concurrent_writes_ok.load()) + " roundtrip=" + std::to_string(concurrent_roundtrip_ok) +
+          " temp=" + std::to_string(leftover_temp_files) + " err=" + concurrent_error);
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
 }
@@ -1142,6 +1203,17 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           wrong_path.status_code == 404 && wrong_method.status_code == 405,
           "evilHost=" + std::to_string(evil_host.status_code) + ", evilOrigin=" + std::to_string(evil_origin.status_code));
 
+    const auto editor_html = loopback_http_request(port, "GET", "/editor", "", "127.0.0.1");
+    const auto editor_js = loopback_http_request(port, "GET", "/editor.js", "", "127.0.0.1");
+    const auto editor_css = loopback_http_request(port, "GET", "/editor.css", "", "127.0.0.1");
+    const auto editor_traversal = loopback_http_request(port, "GET", "/../native/mcp/src/mcp_transport.cpp", "", "127.0.0.1");
+    const auto editor_evil_host = loopback_http_request(port, "GET", "/editor", "", "evil.example.com");
+    check("WEB_WORKBENCH_REMOVAL.native_routes_absent",
+        editor_html.status_code == 404 && editor_js.status_code == 404 && editor_css.status_code == 404 &&
+        editor_traversal.status_code == 404 && editor_evil_host.status_code == 403,
+        "html=" + std::to_string(editor_html.status_code) + " js=" + std::to_string(editor_js.status_code) +
+        " css=" + std::to_string(editor_css.status_code) + " traversal=" + std::to_string(editor_traversal.status_code));
+
     // 2. Real JSON-RPC initialize + tools/list == 82 full-software tools
     const auto init_resp = loopback_http_request(
         port, "POST", "/mcp",
@@ -1151,7 +1223,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           init_resp.status_code == 200 && !init_resp.session_id.empty() &&
           init_resp.body.find("\"name\":\"DirectCut\"") != std::string::npos &&
           init_resp.body.find("\"title\":\"DirectCut\"") != std::string::npos &&
-          init_resp.body.find("\"version\":\"2.12.0\"") != std::string::npos,
+          init_resp.body.find("\"version\":\"3.0.0\"") != std::string::npos,
           "session=" + init_resp.session_id.substr(0, 8));
 
     const auto list_resp = loopback_http_request(
@@ -1405,7 +1477,7 @@ void test_mcp_server_44_tools_and_sandbox(WgpuCompositor& gpu) {
           !r_ui.value("isError", true) && !r_ws.value("isError", true) &&
           ws_j["ui"].value("theme", "") == "amber" && ws_j["ui"].value("tool", "") == "blade" &&
           ws_j["ui"].value("modal", "") == "magic" && ws_j.value("tool_count", 0) == static_cast<int>(mcp_ssot::kSsotMcpToolCount) &&
-          ws_j.value("version", "") == "2.12.0");
+          ws_j.value("version", "") == "3.0.0");
 
     // Project lifecycle: save_project(path) -> new_project -> open_project(path) -> remove_media
     const std::string saved_room = path_to_generic_utf8(tmp_dir / "mcp_saved.room");
@@ -2062,7 +2134,7 @@ void test_phase5_v1_contracts_and_invariants(WgpuCompositor& gpu) {
         auto [ws_ok, ws_j] = call_json("get_workspace_state", nlohmann::json::object());
         check("MCP_V1.theme_system_and_shortcuts_modal",
               ui_ok && ui_j.contains("ui_state") && ws_ok &&
-              ws_j.value("version", "") == "2.12.0" && ws_j.value("tool_count", 0) == static_cast<int>(mcp_ssot::kSsotMcpToolCount) &&
+              ws_j.value("version", "") == "3.0.0" && ws_j.value("tool_count", 0) == static_cast<int>(mcp_ssot::kSsotMcpToolCount) &&
               ws_j["ui"].value("theme", "") == "system" && ws_j["ui"].value("modal", "") == "shortcuts" &&
               ws_j["ui"].value("active_folder", "") == "F1" && ws_j["ui"].value("show_hidden_media", false) == true);
 
@@ -2304,6 +2376,6446 @@ void write_pcm_stereo_wav_16bit(const fs::path& wav_path, const std::vector<floa
         samples[i] = static_cast<int16_t>(std::lround(clamped * 32767.0));
     }
     ofs.write(reinterpret_cast<const char*>(samples.data()), static_cast<std::streamsize>(samples.size() * sizeof(int16_t)));
+}
+
+static void test_caption_range_v1_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_selftest_caption_range_v1";
+    std::error_code tmp_ec;
+    fs::create_directories(tmp_dir, tmp_ec);
+    auto find_capcut_fixtures = []() -> fs::path {
+        std::error_code ec;
+        const std::array<fs::path, 2> starts = {fs::current_path(ec), fs::path(__FILE__).parent_path()};
+        for (const auto& origin : starts) {
+            fs::path dir = fs::absolute(origin, ec);
+            for (int up = 0; up < 8 && !dir.empty(); ++up) {
+                const fs::path candidate = dir / "samples" / "cases" / "capcut" / "fixtures";
+                if (fs::exists(candidate / "capcut_8_7_meta_registration_multitimeline" / "draft_content.json", ec)) {
+                    return fs::weakly_canonical(candidate, ec);
+                }
+                if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+                dir = dir.parent_path();
+            }
+        }
+        return {};
+    };
+    auto read_bytes = [](const fs::path& file) -> std::string {
+        std::ifstream in(file, std::ios::binary);
+        if (!in) return {};
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [](const fs::path& file, const std::string& text) -> bool {
+        std::error_code ec;
+        fs::create_directories(file.parent_path(), ec);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        return static_cast<bool>(out);
+    };
+    auto read_json = [&](const fs::path& file) -> nlohmann::json {
+        return nlohmann::json::parse(read_bytes(file));
+    };
+    auto find_warning = [](const nlohmann::json& report, const std::string& code,
+                           const std::string& segment_id = "", const std::string& material_id = "") -> const nlohmann::json* {
+        if (!report.is_object() || !report.contains("warnings") || !report.at("warnings").is_array()) return nullptr;
+        for (const auto& item : report.at("warnings")) {
+            if (!item.is_object() || item.value("code", "") != code) continue;
+            if (!segment_id.empty() && item.value("segmentId", "") != segment_id) continue;
+            if (!material_id.empty() && item.value("materialId", "") != material_id) continue;
+            return &item;
+        }
+        return nullptr;
+    };
+    const fs::path fixtures = find_capcut_fixtures();
+
+    // ---- DC-F32 Task 4: per-cue style, UTF-16 styleRanges, DirectWrite RGBA and edit preservation ----
+    auto t4_utf16_len = [](const std::string& s) -> uint32_t {
+        uint32_t units = 0;
+        for (size_t i = 0; i < s.size();) {
+            const unsigned char b = static_cast<unsigned char>(s[i]);
+            size_t width = 1;
+            uint32_t cp = b;
+            if ((b & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+                cp = ((b & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu); width = 2;
+            } else if ((b & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+                cp = ((b & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                     (static_cast<unsigned char>(s[i + 2]) & 0x3Fu); width = 3;
+            } else if ((b & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+                cp = ((b & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                     ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+                width = 4;
+            }
+            units += cp > 0xFFFFu ? 2u : 1u;
+            i += width;
+        }
+        return units;
+    };
+    auto t4_range_color_close = [](const std::optional<RGBA>& c, double r, double g, double b) {
+        return c.has_value() && std::abs(c->r - r) < 1e-5 && std::abs(c->g - g) < 1e-5 &&
+            std::abs(c->b - b) < 1e-5 && std::abs(c->a - 1.0) < 1e-5;
+    };
+    auto t4_count_color_px = [](const std::vector<uint8_t>& buf, int kind) -> size_t {
+        size_t n = 0;
+        for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+            const int r = buf[i], g = buf[i + 1], b = buf[i + 2], a = buf[i + 3];
+            if (a < 200) continue;
+            if (kind == 0 && r > 180 && g < 80 && b < 80) ++n;          // red
+            else if (kind == 1 && b > 180 && r < 90 && g < 90) ++n;     // pure blue
+            else if (kind == 2 && g > 170 && r < 90 && b < 90) ++n;     // pure green
+        }
+        return n;
+    };
+    auto t4_count_diff_px = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> size_t {
+        if (a.size() != b.size()) return static_cast<size_t>(-1);
+        size_t n = 0;
+        for (size_t i = 0; i + 3 < a.size(); i += 4) {
+            if (std::abs(static_cast<int>(a[i]) - b[i]) > 20 ||
+                std::abs(static_cast<int>(a[i + 1]) - b[i + 1]) > 20 ||
+                std::abs(static_cast<int>(a[i + 2]) - b[i + 2]) > 20) ++n;
+        }
+        return n;
+    };
+    auto t4_clean_style = [](double size, RGBA color) -> CaptionStyle {
+        CaptionStyle st;
+        st.size = size;
+        st.text_color = color;
+        st.outline = false;
+        st.outline_width = 0.0;
+        st.highlight = false;
+        st.shadow = TextShadow{false, RGBA::black(), 0.0, 0.0, 0.0};
+        st.pill_bg = false;
+        return st;
+    };
+    auto t4_make_text_draft = [&](const std::string& dir_name, const nlohmann::json& texts, const nlohmann::json& segments) {
+        const fs::path dir = tmp_dir / dir_name;
+        nlohmann::json draft = {
+            {"name", dir_name}, {"fps", 30},
+            {"canvas_config", {{"width", 1920}, {"height", 1080}}},
+            {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}},
+            {"materials", {{"videos", nlohmann::json::array()}, {"texts", texts}}},
+            {"tracks", nlohmann::json::array({{{"id", "t4-text-track"}, {"type", "text"}, {"segments", segments}}})}
+        };
+        write_text(dir / "draft_content.json", draft.dump(2));
+        return dir;
+    };
+
+    try {
+        const fs::path range_dir = fixtures / "text_range_keyword_and_animations";
+        const std::string range_before = read_bytes(range_dir / "draft_content.json");
+        const auto imp = import_capcut_project(path_to_generic_utf8(range_dir));
+        const auto& p = imp.document.project;
+        const bool has_caps = p.captions.has_value() && p.captions->overrides.size() == 1;
+        const CaptionOverride ov = has_caps ? p.captions->overrides[0] : CaptionOverride{};
+        const auto& sr = ov.style_ranges;
+        bool ranges_ok = sr.size() == 3;
+        if (ranges_ok) {
+            ranges_ok = sr[0].start == 0 && sr[0].end == 13 && t4_range_color_close(sr[0].color, 1.0, 1.0, 1.0) &&
+                sr[1].start == 13 && sr[1].end == 21 &&
+                t4_range_color_close(sr[1].color, 0.5490196347236633, 0.42352941632270813, 1.0) &&
+                sr[2].start == 21 && sr[2].end == 25 && t4_range_color_close(sr[2].color, 1.0, 1.0, 1.0);
+        }
+        const bool style_ok = ov.style.has_value() && std::abs(ov.style->size - 15.0) < 1e-6 &&
+            !ov.style->font_name.has_value() &&
+            p.captions.has_value() && std::abs(p.captions->style.size - 15.0) < 1e-6;
+        const bool warn_ok = !find_warning(imp.report, "rich_text_style") &&
+            !find_warning(imp.report, "invalid_text_range") &&
+            imp.report.value("featureMatrix", nlohmann::json::object()).value("text_range_styles", "") == "approximate" &&
+            imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("textRangeStyles", -1) == 3;
+
+        const ResolvedCaptionCue cue_mid = resolve_caption_cue_at(p, ov.time + 0.5);
+        const bool cue_ok = cue_mid.text == "THE EYES ARE WATCHING ME." && cue_mid.style.has_value() &&
+            cue_mid.style_ranges.size() == 3 && std::abs(cue_mid.style->size - 15.0) < 1e-6;
+
+        SavedDocument doc = imp.document;
+        const std::string ser1 = serialize_room(doc);
+        const SavedDocument rt = parse_room(ser1);
+        const std::string ser2 = serialize_room(rt);
+        const bool rt_ok = rt.project.captions.has_value() && rt.project.captions->overrides.size() == 1 &&
+            rt.project.captions->overrides[0].style_ranges == sr &&
+            rt.project.captions->overrides[0].style == ov.style &&
+            rt.project.captions->overrides[0].words == ov.words &&
+            rt.project.captions->extra_fields.value("capcutSegments", nlohmann::json()) ==
+                p.captions->extra_fields.value("capcutSegments", nlohmann::json()) &&
+            rt.project.extra_fields.value("capcutSource", nlohmann::json()) ==
+                p.extra_fields.value("capcutSource", nlohmann::json()) &&
+            ser1 == ser2 &&
+            read_bytes(range_dir / "draft_content.json") == range_before;
+
+        // Multi-material styles and single full-span style -> per-cue base style without warnings.
+        const std::string two_text = "字幕二";
+        const auto two_styles = nlohmann::json::array({{
+            {"range", nlohmann::json::array({0, static_cast<int>(t4_utf16_len(two_text))})},
+            {"size", 32}, {"fill", {{"content", {{"solid", {{"color", nlohmann::json::array({0.0, 1.0, 0.0})}}}}}}}
+        }});
+        const auto multi_dir = t4_make_text_draft("t4_multi_material", {
+            {{"id", "tm1"}, {"type", "text"}, {"font_size", 15.0}, {"text_color", "#112233"}, {"font_name", "Arial"},
+             {"font_path", "/fixtures/assets/should_not_be_font.ttf"}, {"content", nlohmann::json({{"text", "第一条字幕"}}).dump()}},
+            {{"id", "tm2"}, {"type", "text"}, {"font_size", 18.0}, {"text_color", "#445566"}, {"font_name", "Noto Sans SC"},
+             {"content", nlohmann::json({{"text", two_text}, {"styles", two_styles}}).dump()}}
+        }, nlohmann::json::array({
+            {{"id", "ts1"}, {"material_id", "tm1"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}},
+            {{"id", "ts2"}, {"material_id", "tm2"}, {"target_timerange", {{"start", 2500000}, {"duration", 2000000}}}}
+        }));
+        const auto multi_imp = import_capcut_project(path_to_generic_utf8(multi_dir));
+        const auto& m_ov = multi_imp.document.project.captions->overrides;
+        const bool multi_ok = m_ov.size() == 2 && m_ov[0].style.has_value() && m_ov[1].style.has_value() &&
+            std::abs(m_ov[0].style->size - 15.0) < 1e-6 && t4_range_color_close(m_ov[0].style->text_color, 0x11 / 255.0, 0x22 / 255.0, 0x33 / 255.0) &&
+            m_ov[0].style->font_name.value_or("") == "Arial" && m_ov[0].style_ranges.empty() &&
+            std::abs(m_ov[1].style->size - 32.0) < 1e-6 && t4_range_color_close(m_ov[1].style->text_color, 0.0, 1.0, 0.0) &&
+            m_ov[1].style_ranges.empty() && !find_warning(multi_imp.report, "rich_text_style");
+
+        check("CAPTION_RANGE_V1.real_fixture_per_cue_style_ranges_and_room_roundtrip",
+              has_caps && ranges_ok && style_ok && warn_ok && cue_ok && rt_ok && multi_ok,
+              "ranges=" + std::to_string(sr.size()) + " style=" + std::to_string(style_ok) +
+              " warn=" + std::to_string(warn_ok) + " cue=" + std::to_string(cue_ok) +
+              " rt=" + std::to_string(rt_ok) + " multi=" + std::to_string(multi_ok));
+    } catch (const std::exception& e) {
+        check("CAPTION_RANGE_V1.real_fixture_per_cue_style_ranges_and_room_roundtrip", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        // Synthetic Chinese + emoji test (UTF-16 logic verification only, NOT real CapCut UI sample evidence).
+        const std::string text = "剪辑🎬测试✨";
+        const uint32_t units = t4_utf16_len(text);
+        auto fill_style = [](int s, int e, nlohmann::json color, nlohmann::json extra = nlohmann::json::object()) {
+            nlohmann::json j = {{"range", nlohmann::json::array({s, e})},
+                {"fill", {{"content", {{"solid", {{"color", std::move(color)}}}}}}}};
+            for (const auto& it : extra.items()) j[it.key()] = it.value();
+            return j;
+        };
+        nlohmann::json styles = nlohmann::json::array({
+            fill_style(2, 4, nlohmann::json::array({1, 0, 0}), {{"fontWeight", 800}, {"size", 21}}), // emoji exact span (2..4)
+            fill_style(-1, 2, nlohmann::json::array({0, 1, 0})),                                     // negative
+            fill_style(4, 4, nlohmann::json::array({0, 1, 0})),                                      // start >= end
+            fill_style(5, 3, nlohmann::json::array({0, 1, 0})),                                      // start > end
+            fill_style(0, 99, nlohmann::json::array({0, 1, 0})),                                     // out of bounds
+            fill_style(0, 1, nlohmann::json::array({0, 1, 0})),                                      // non-integer (replaced below)
+            fill_style(3, 5, nlohmann::json::array({0, 1, 0})),                                      // surrogate interior (3)
+            fill_style(0, 5, nlohmann::json::array({0, 1, 0})),                                      // overlaps [2,4)
+            fill_style(4, 6, nlohmann::json::array({0, 0, 1}), {{"size", 35}, {"font_name", "Arial"}}) // 测试 size 35 / base 28 = 1.25
+        });
+        // Replace non-integer entry with a true non-integer JSON number (fill_style int signature would truncate).
+        styles[5]["range"] = nlohmann::json::array({0.5, 2});
+        const auto dir = t4_make_text_draft("t4_utf16_invalid",
+            nlohmann::json::array({{{"id", "u1"}, {"type", "text"}, {"font_size", 28.0}, {"text_color", "#FFFFFF"},
+                {"content", nlohmann::json({{"text", text}, {"styles", styles}}).dump()}}}),
+            nlohmann::json::array({{{"id", "us1"}, {"material_id", "u1"}, {"target_timerange", {{"start", 0}, {"duration", 3000000}}}}}));
+        const auto imp = import_capcut_project(path_to_generic_utf8(dir));
+        const auto& p = imp.document.project;
+        const auto& ov = p.captions->overrides.at(0);
+        size_t invalid_warns = 0;
+        for (const auto& w : imp.report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", "") == "invalid_text_range") ++invalid_warns;
+        }
+        bool ok = units == 7 && t4_utf16_len(ov.text) == 7 && ov.text == text && ov.style_ranges.size() == 2 &&
+            invalid_warns >= 6 && !find_warning(imp.report, "rich_text_style");
+        if (ov.style_ranges.size() == 2) {
+            const auto& r0 = ov.style_ranges[0];
+            const auto& r1 = ov.style_ranges[1];
+            ok = ok && r0.start == 2 && r0.end == 4 && r0.font_weight.value_or(0) == 800 &&
+                std::abs(r0.font_scale.value_or(0.0) - 21.0 / 28.0) < 1e-9 &&
+                r1.start == 4 && r1.end == 6 && r1.font_name.value_or("") == "Arial" &&
+                std::abs(r1.font_scale.value_or(0.0) - 1.25) < 1e-9;
+        }
+
+        // camelCase write + snake_case read compatibility for styleRanges and per-cue style.
+        SavedDocument sdoc;
+        sdoc.project = p;
+        nlohmann::json j = nlohmann::json::parse(serialize_room(sdoc));
+        auto& ovj = j.at("project").at("captions").at("overrides").at(0);
+        const bool camel_ok = ovj.contains("styleRanges") && ovj.at("styleRanges").at(0).contains("fontWeight") &&
+            ovj.at("styleRanges").at(1).contains("fontScale") && ovj.at("styleRanges").at(1).contains("fontName");
+        ovj["styleRanges"] = nlohmann::json::array({
+            {{"start", 0}, {"end", 2}, {"font_weight", 650}, {"font_scale", 1.2}, {"font_name", "SimHei"}}
+        });
+        ovj["style"]["font_weight"] = 600;
+        ovj["style"]["font_name"] = "SimHei";
+        ovj["style"]["extra_cue_marker"] = nlohmann::json({{"k", 7}});
+        ovj["future_override_field"] = "keep";
+        const SavedDocument parsed_snake = parse_room(j.dump());
+        const auto& po = parsed_snake.project.captions->overrides.at(0);
+        const bool snake_ok = po.style_ranges.size() == 1 && po.style_ranges[0].font_weight.value_or(0) == 650 &&
+            std::abs(po.style_ranges[0].font_scale.value_or(0) - 1.2) < 1e-9 &&
+            po.style_ranges[0].font_name.value_or("") == "SimHei" &&
+            po.style.has_value() && po.style->font_weight.value_or(0) == 600 &&
+            po.style->font_name.value_or("") == "SimHei" &&
+            po.style->extra_fields.value("extra_cue_marker", nlohmann::json::object()).value("k", 0) == 7 &&
+            po.extra_fields.value("future_override_field", std::string()) == "keep" &&
+            po.words == ov.words;
+        check("CAPTION_RANGE_V1.utf16_surrogate_boundaries_and_invalid_range_warnings",
+              ok && camel_ok && snake_ok,
+              "units=" + std::to_string(units) + " mapped=" + std::to_string(ov.style_ranges.size()) +
+              " invalidWarns=" + std::to_string(invalid_warns) + " camel=" + std::to_string(camel_ok) +
+              " snake=" + std::to_string(snake_ok));
+    } catch (const std::exception& e) {
+        check("CAPTION_RANGE_V1.utf16_surrogate_boundaries_and_invalid_range_warnings", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        Project rp = Project::make_default();
+        rp.width = 960;
+        rp.height = 540;
+        Clip bg;
+        bg.id = "range-bg";
+        bg.track_id = rp.video_tracks.front().id;
+        bg.kind = ClipKind::Solid;
+        bg.start = 0.0;
+        bg.duration = 10.0;
+        bg.color = RGBA{0.02, 0.02, 0.02, 1.0};
+        rp.clips.push_back(bg);
+
+        const std::string text = "剪辑🎬测试✨";
+        CaptionStyle base = t4_clean_style(72.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        CaptionStyle green_base = base;
+        green_base.text_color = RGBA{0.0, 1.0, 0.0, 1.0};
+
+        CaptionStyleRange red_range;
+        red_range.start = 4; red_range.end = 6; red_range.color = RGBA{1.0, 0.0, 0.0, 1.0};
+        CaptionOverride ov1;
+        ov1.id = "cr1"; ov1.time = 0.0; ov1.end = 2.0; ov1.text = text;
+        ov1.style = base; ov1.style_ranges = {red_range};
+
+        CaptionStyleRange blue_range;
+        blue_range.start = 0; blue_range.end = 2; blue_range.color = RGBA{0.0, 0.0, 1.0, 1.0};
+        CaptionOverride ov2 = ov1;
+        ov2.id = "cr2"; ov2.time = 2.0; ov2.end = 4.0; ov2.style = green_base; ov2.style_ranges = {blue_range};
+
+        CaptionTrack cap;
+        cap.style = t4_clean_style(64.0, RGBA{0.8, 0.8, 0.8, 1.0});
+        cap.overrides = {ov1, ov2};
+        rp.captions = cap;
+
+        const ResolvedCaptionCue c1 = resolve_caption_cue_at(rp, 0.5);
+        const ResolvedCaptionCue c2 = resolve_caption_cue_at(rp, 2.5);
+        const bool select_ok = c1.text == text && c1.style.has_value() && c2.style.has_value() &&
+            t4_range_color_close(c1.style->text_color, 1.0, 1.0, 1.0) &&
+            t4_range_color_close(c2.style->text_color, 0.0, 1.0, 0.0) &&
+            c1.style_ranges.size() == 1 && c2.style_ranges.size() == 1 &&
+            c1.style_ranges[0].start == 4 && c2.style_ranges[0].start == 0 &&
+            resolve_caption_cue_at(rp, 4.5).text.empty();
+
+        const ResolvedCaptionCue uniform_cue = [&] {
+            ResolvedCaptionCue c = c1;
+            c.style_ranges.clear();
+            c.active_word_index = -1;
+            c.words.clear();
+            return c;
+        }();
+        const auto uniform_buf = render_caption_cue_rgba_shared(uniform_cue, cap.style, 960, 540, 0.5);
+        const auto ranged_buf = render_caption_cue_rgba_shared(c1, cap.style, 960, 540, 0.5);
+        const bool rendered_ok = uniform_buf && ranged_buf && !uniform_buf->empty() && !ranged_buf->empty();
+        const size_t red_px = ranged_buf ? t4_count_color_px(*ranged_buf, 0) : 0;
+        const size_t uniform_red_px = uniform_buf ? t4_count_color_px(*uniform_buf, 0) : 0;
+        const size_t diff_px = rendered_ok ? t4_count_diff_px(*uniform_buf, *ranged_buf) : 0;
+
+        CaptionStyleRange blue_r = red_range;
+        blue_r.color = RGBA{0.0, 0.0, 1.0, 1.0};
+        ResolvedCaptionCue blue_cue = c1;
+        blue_cue.style_ranges = {blue_r};
+        const auto blue_buf = render_caption_cue_rgba_shared(blue_cue, cap.style, 960, 540, 0.5);
+        CaptionStyleRange moved_r = red_range;
+        moved_r.start = 0; moved_r.end = 2;
+        ResolvedCaptionCue moved_cue = c1;
+        moved_cue.style_ranges = {moved_r};
+        const auto moved_buf = render_caption_cue_rgba_shared(moved_cue, cap.style, 960, 540, 0.5);
+        CaptionStyleRange bold_r = red_range;
+        bold_r.font_weight = 300;
+        bold_r.font_scale = 1.5;
+        ResolvedCaptionCue bold_cue = c1;
+        bold_cue.style_ranges = {bold_r};
+        const auto bold_buf = render_caption_cue_rgba_shared(bold_cue, cap.style, 960, 540, 0.5);
+        const bool cache_ok = ranged_buf && blue_buf && moved_buf && bold_buf &&
+            ranged_buf != blue_buf && ranged_buf != moved_buf && ranged_buf != bold_buf &&
+            blue_buf != moved_buf &&
+            t4_count_color_px(*blue_buf, 1) > 20 &&
+            (t4_count_color_px(*moved_buf, 0) != red_px || t4_count_diff_px(*ranged_buf, *moved_buf) > 50) &&
+            t4_count_diff_px(*ranged_buf, *bold_buf) > 10;
+
+        // Explicit CaptionWord local style must override range style on overlap.
+        ResolvedCaptionCue word_priority_cue = c1;
+        word_priority_cue.words = {
+            CaptionWord{0.0, 0.3, "剪"}, CaptionWord{0.3, 0.6, "辑"}, CaptionWord{0.6, 0.9, "🎬"},
+            CaptionWord{0.9, 1.2, "测"}, CaptionWord{1.2, 1.5, "试"}, CaptionWord{1.5, 1.8, "✨"}
+        };
+        word_priority_cue.words[3].color = RGBA{0.0, 1.0, 0.0, 1.0}; // 测 green overrides red range [4,6)
+        word_priority_cue.active_word_index = -1;
+        const auto wp_buf = render_caption_cue_rgba_shared(word_priority_cue, cap.style, 960, 540, 1.05);
+        const size_t wp_green = wp_buf ? t4_count_color_px(*wp_buf, 2) : 0;
+        const size_t wp_red = wp_buf ? t4_count_color_px(*wp_buf, 0) : 0;
+
+        // Empty range and surrogate-interior range must not crash or split glyphs.
+        ResolvedCaptionCue empty_range_cue = c1;
+        CaptionStyleRange empty_r; empty_r.start = 3; empty_r.end = 3;
+        CaptionStyleRange mid_emoji; mid_emoji.start = 3; mid_emoji.end = 5; mid_emoji.color = RGBA{1.0, 0.0, 1.0, 1.0};
+        empty_range_cue.style_ranges = {empty_r, mid_emoji, CaptionStyleRange{0, 999, RGBA{1.0, 0.0, 1.0, 1.0}}};
+        const auto empty_buf = render_caption_cue_rgba_shared(empty_range_cue, cap.style, 960, 540, 0.5);
+        const bool safe_ranges_ok = empty_buf && empty_buf->size() == static_cast<size_t>(960) * 540 * 4;
+
+        // Bilingual appended line must not shift original ranges.
+        ResolvedCaptionCue bi_cue = c1;
+        CaptionStyle bi_style = base;
+        bi_style.bilingual_enabled = true;
+        bi_style.bilingual_lines = std::map<std::string, std::string>{{text, "Bilingual English Subtitle"}};;
+        const auto bi_buf = render_caption_cue_rgba_shared(bi_cue, bi_style, 960, 540, 0.5);
+        // Note: c1 carries cue.style (base without bilingual); cue.style override takes precedence by design.
+        ResolvedCaptionCue bi_cue_direct = c1;
+        bi_cue_direct.style = bi_style;
+        const auto bi_buf2 = render_caption_cue_rgba_shared(bi_cue_direct, cap.style, 960, 540, 0.5);
+        const bool bilingual_ok = (bi_buf && bi_buf->size() == 960u * 540u * 4u) &&
+            bi_buf2 && t4_count_color_px(*bi_buf2, 0) > 20;
+
+        // Media export path uses active cue style + ranges, and layer cache key tracks range changes.
+        DecoderPool range_pool(2);
+        const auto frame_t1 = render_project_frame(rp, 0.5, 960, 540, range_pool, gpu);
+        const auto frame_t2 = render_project_frame(rp, 2.5, 960, 540, range_pool, gpu);
+        rp.captions->overrides[0].style_ranges[0].color = RGBA{0.0, 0.0, 1.0, 1.0}; // change red -> blue at t=0.5
+        const auto frame_t1_recolor = render_project_frame(rp, 0.5, 960, 540, range_pool, gpu);
+        const bool media_ok = t4_count_color_px(frame_t1, 0) > 20 &&
+            t4_count_color_px(frame_t2, 2) > 20 &&
+            t4_count_color_px(frame_t1_recolor, 1) > 20 && t4_count_color_px(frame_t1_recolor, 0) < 10;
+
+        check("CAPTION_RANGE_V1.cue_selection_rgba_ranges_word_priority_and_cache_keys",
+              select_ok && rendered_ok && red_px > 20 && uniform_red_px < 10 && diff_px > 50 && cache_ok &&
+              wp_green > 20 && wp_red > 20 && safe_ranges_ok && bilingual_ok && media_ok,
+              "select=" + std::to_string(select_ok) + " red=" + std::to_string(red_px) +
+              " uRed=" + std::to_string(uniform_red_px) + " diff=" + std::to_string(diff_px) +
+              " cache=" + std::to_string(cache_ok) + " wpG=" + std::to_string(wp_green) +
+              " wpR=" + std::to_string(wp_red) + " bi=" + std::to_string(bilingual_ok) + " media=" + std::to_string(media_ok));
+    } catch (const std::exception& e) {
+        check("CAPTION_RANGE_V1.cue_selection_rgba_ranges_word_priority_and_cache_keys", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        Project ep = Project::make_default();
+        CaptionStyle base_style = t4_clean_style(40.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        base_style.font_name = "Arial";
+
+        CaptionStyleRange r_red; r_red.start = 0; r_red.end = 5; r_red.color = RGBA{1.0, 0.0, 0.0, 1.0};
+        CaptionStyleRange r_blue; r_blue.start = 5; r_blue.end = 7; r_blue.color = RGBA{0.0, 0.0, 1.0, 1.0};
+        CaptionOverride a;
+        a.id = "edit-a"; a.time = 0.0; a.end = 4.0; a.text = "剪辑🎬测试✨";
+        a.style = base_style; a.style_ranges = {r_red, r_blue};
+
+        CaptionOverride b;
+        b.id = "edit-b"; b.time = 5.0; b.end = 8.0; b.text = "后段保留";
+        CaptionStyleRange r_b; r_b.start = 0; r_b.end = 2; r_b.color = RGBA{1.0, 0.0, 0.0, 1.0};
+        b.style = base_style; b.style_ranges = {r_b};
+
+        CaptionTrack ct;
+        ct.style = base_style;
+        ct.overrides = {a, b};
+        ep.captions = ct;
+
+        DecoderPool ed_pool(2);
+        McpEngine ed_eng(ed_pool, gpu);
+        ed_eng.load_project(ep);
+        auto call_edit = [&](nlohmann::json args) {
+            args["action"] = "edit_overrides";
+            const auto resp = ed_eng.call_tool("set_captions", args);
+            return std::make_pair(!resp.value("isError", true),
+                nlohmann::json::parse(resp.at("content").at(0).at("text").get<std::string>()));
+        };
+        auto find_ov_by_id = [](const Project& p, const std::string& id) -> const CaptionOverride* {
+            if (!p.captions.has_value()) return nullptr;
+            for (const auto& ov : p.captions->overrides) if (ov.id.value_or("") == id) return &ov;
+            return nullptr;
+        };
+
+        // dry-run find_replace must not clear ranges in model.
+        auto [dry_ok_call, dry_j] = call_edit({{"operation", "find_replace"}, {"find", "剪辑"}, {"replace", "剪辑"}, {"dryRun", true}});
+        (void)dry_ok_call; (void)dry_j;
+        auto [dry2_ok_call, dry2_j] = call_edit({{"operation", "find_replace"}, {"find", "剪辑"}, {"replace", "修改"}, {"dryRun", true}});
+        (void)dry2_ok_call;
+        const Project after_dry = ed_eng.snapshot_project();
+        const bool dry_ok = dry2_j.value("dryRun", false) && find_ov_by_id(after_dry, "edit-a") &&
+            find_ov_by_id(after_dry, "edit-a")->text == "剪辑🎬测试✨" &&
+            find_ov_by_id(after_dry, "edit-a")->style_ranges.size() == 2;
+
+        // splitText UTF-16 length is 4 (剪辑🎬): crosses red [0,5) and shifts blue [5,7) -> [1,3).
+        auto [split_call_ok, split_j] = call_edit({{"operation", "split"}, {"overrideId", "edit-a"}, {"splitTime", 2.0}, {"splitText", "剪辑🎬"}});
+        const Project after_split_p = ed_eng.snapshot_project();
+        const auto* split_l = after_split_p.captions->overrides.size() >= 2 ? &after_split_p.captions->overrides[0] : nullptr;
+        const auto* split_r = after_split_p.captions->overrides.size() >= 2 ? &after_split_p.captions->overrides[1] : nullptr;
+        const bool split_ranges_ok = split_call_ok && split_l && split_r &&
+            split_l->text == "剪辑🎬" && t4_utf16_len(split_l->text) == 4 &&
+            split_r->text == "测试✨" && t4_utf16_len(split_r->text) == 3 &&
+            split_l->style_ranges.size() == 1 &&
+            split_l->style_ranges[0].start == 0 && split_l->style_ranges[0].end == 4 &&
+            t4_range_color_close(split_l->style_ranges[0].color, 1.0, 0.0, 0.0) &&
+            split_r->style_ranges.size() == 2 &&
+            split_r->style_ranges[0].start == 0 && split_r->style_ranges[0].end == 1 &&
+            t4_range_color_close(split_r->style_ranges[0].color, 1.0, 0.0, 0.0) &&
+            split_r->style_ranges[1].start == 1 && split_r->style_ranges[1].end == 3 &&
+            t4_range_color_close(split_r->style_ranges[1].color, 0.0, 0.0, 1.0) &&
+            split_l->style.has_value() && split_r->style.has_value() &&
+            split_l->style->font_name.value_or("") == "Arial";
+
+        // retime keeps ranges unchanged on the right split cue.
+        const std::string right_id = split_r ? split_r->id.value_or("") : "";
+        const auto right_ranges_before = split_r ? split_r->style_ranges : std::vector<CaptionStyleRange>{};
+        const auto [rt_call_ok, rt_j] = call_edit({{"operation", "retime"}, {"overrideId", right_id}, {"deltaSec", 1.5}});
+        (void)rt_j;
+        const Project snap_rt = ed_eng.snapshot_project();
+        const auto* right_after_rt = find_ov_by_id(snap_rt, right_id);
+        const bool retime_ok = rt_call_ok && right_after_rt &&
+            std::abs(right_after_rt->time - 3.5) < 1e-6 && right_after_rt->style_ranges == right_ranges_before;
+
+        // Undo restores split state with ranges.
+        (void)ed_eng.call_tool("history", {{"action", "undo"}});
+        const Project undone_rt = ed_eng.snapshot_project();
+        const auto* right_after_undo = find_ov_by_id(undone_rt, right_id);
+        const bool undo_ok = right_after_undo && std::abs(right_after_undo->time - 2.0) < 1e-6 &&
+            right_after_undo->style_ranges == right_ranges_before;
+
+        // update_text clears invalid ranges but keeps per-cue style; no-op find_replace keeps ranges.
+        auto [upd_call_ok, upd_j] = call_edit({{"operation", "update_text"}, {"overrideId", right_id}, {"text", "全新文本"}});
+        (void)upd_j;
+        const Project snap_upd = ed_eng.snapshot_project();
+        const auto* right_after_upd = find_ov_by_id(snap_upd, right_id);
+        auto [noop_fr_ok, noop_fr_j] = call_edit({{"operation", "find_replace"}, {"find", "不存在的词"}, {"replace", "X"}});
+        (void)noop_fr_j;
+        const Project snap_noop = ed_eng.snapshot_project();
+        const auto* left_after_noop = find_ov_by_id(snap_noop, split_l->id.value_or(""));
+        auto [fr_ok_call, fr_j] = call_edit({{"operation", "find_replace"}, {"find", "剪辑"}, {"replace", "剪"}});
+        (void)fr_j;
+        const Project snap_fr = ed_eng.snapshot_project();
+        const auto* left_after_fr = find_ov_by_id(snap_fr, split_l->id.value_or(""));
+        const bool clear_ok = upd_call_ok && right_after_upd && right_after_upd->style_ranges.empty() &&
+            right_after_upd->style.has_value() && noop_fr_ok && left_after_noop &&
+            left_after_noop->style_ranges.size() == 1 && fr_ok_call && left_after_fr && left_after_fr->style_ranges.empty();
+
+        // Merge offset by preceding UTF-16 + joiner; differing base styles -> full-span range + explicit note.
+        Project mp = Project::make_default();
+        CaptionStyle m_base1 = t4_clean_style(40.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        m_base1.outline = true; m_base1.outline_width = 3.0;
+        CaptionStyle m_base2 = t4_clean_style(60.0, RGBA{1.0, 0.5, 0.0, 1.0});
+        m_base2.font_name = "SimHei";
+        CaptionOverride m1;
+        m1.id = "m1"; m1.time = 0.0; m1.end = 2.0; m1.text = "甲🎬"; // UTF-16 len 3 (甲 1 + 🎬 2)
+        CaptionStyleRange m1r; m1r.start = 1; m1r.end = 3; m1r.color = RGBA{0.0, 0.0, 1.0, 1.0};
+        m1.style = m_base1; m1.style_ranges = {m1r};
+        CaptionOverride m2;
+        m2.id = "m2"; m2.time = 2.0; m2.end = 4.0; m2.text = "乙✨"; // UTF-16 len 2
+        CaptionStyleRange m2r; m2r.start = 0; m2r.end = 1; m2r.color = RGBA{1.0, 0.0, 1.0, 1.0};
+        m2.style = m_base2; m2.style_ranges = {m2r};
+        mp.captions = CaptionTrack{};
+        mp.captions->style = m_base1;
+        mp.captions->overrides = {m1, m2};
+        DecoderPool m_pool(2);
+        McpEngine m_eng(m_pool, gpu);
+        m_eng.load_project(mp);
+        const auto merge_resp = m_eng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "merge"},
+            {"overrideIds", nlohmann::json::array({"m1", "m2"})}, {"joiner", " "}
+        });
+        const auto merge_j = nlohmann::json::parse(merge_resp.at("content").at(0).at("text").get<std::string>());
+        const Project after_merge_p = m_eng.snapshot_project();
+        const auto& m_out = after_merge_p.captions->overrides.at(0);
+        // Merged text "甲🎬 乙✨": 甲[0,1) 🎬[1,3) space[3,4) 乙[4,5) ✨[5,6). Part 2 starts at unit 4.
+        bool has_red_blue = false, has_part2_explicit = false, has_part2_base_fullspan = false;
+        bool merge_ranges_nonoverlap = m_out.style_ranges.size() == 3;
+        for (size_t ri = 0; ri < m_out.style_ranges.size(); ++ri) {
+            const auto& r = m_out.style_ranges[ri];
+            if (ri > 0 && m_out.style_ranges[ri - 1].end > r.start) merge_ranges_nonoverlap = false;
+            if (r.start == 1 && r.end == 3 && t4_range_color_close(r.color, 0.0, 0.0, 1.0)) has_red_blue = true;
+            if (r.start == 4 && r.end == 5 && t4_range_color_close(r.color, 1.0, 0.0, 1.0) &&
+                r.font_name.value_or("") == "SimHei" && std::abs(r.font_scale.value_or(0.0) - 1.5) < 1e-6) {
+                has_part2_explicit = true;
+            }
+            if (r.start == 5 && r.end == 6 && t4_range_color_close(r.color, 1.0, 0.5, 0.0) &&
+                r.font_name.value_or("") == "SimHei" && std::abs(r.font_scale.value_or(0.0) - 1.5) < 1e-6) {
+                has_part2_base_fullspan = true;
+            }
+        }
+        const bool merge_warn_noted = merge_j.value("styleWarnings", nlohmann::json::array()).is_array() &&
+            !merge_j.value("styleWarnings", nlohmann::json::array()).empty();
+        const bool merge_ok = !merge_resp.value("isError", true) && after_merge_p.captions->overrides.size() == 1 &&
+            m_out.text == "甲🎬 乙✨" && t4_utf16_len(m_out.text) == 6 &&
+            merge_ranges_nonoverlap && has_red_blue && has_part2_explicit && has_part2_base_fullspan && merge_warn_noted;
+
+        check("CAPTION_RANGE_V1.edit_retime_split_merge_update_undo_dryrun",
+              dry_ok && split_ranges_ok && retime_ok && undo_ok && clear_ok && merge_ok,
+              "dry=" + std::to_string(dry_ok) + " split=" + std::to_string(split_ranges_ok) +
+              " rt=" + std::to_string(retime_ok) + "(call=" + std::to_string(rt_call_ok) +
+              " t=" + std::to_string(right_after_rt ? right_after_rt->time : -1.0) +
+              " id=" + right_id + " sz=" + std::to_string(right_after_rt ? right_after_rt->style_ranges.size() : 99) + ")" +
+              " undo=" + std::to_string(undo_ok) +
+              " clear=" + std::to_string(clear_ok) + "(upd=" + std::to_string(upd_call_ok) +
+              " updR=" + std::to_string(right_after_upd ? right_after_upd->style_ranges.size() : 99) +
+              " noopSz=" + std::to_string(left_after_noop ? left_after_noop->style_ranges.size() : 99) +
+              " frOk=" + std::to_string(fr_ok_call) +
+              " frSz=" + std::to_string(left_after_fr ? left_after_fr->style_ranges.size() : 99) +
+              " lId=" + (split_l ? split_l->id.value_or("") : "") + ")" +
+              " merge=" + std::to_string(merge_ok));
+    } catch (const std::exception& e) {
+        check("CAPTION_RANGE_V1.edit_retime_split_merge_update_undo_dryrun", false, std::string("exception: ") + e.what());
+    }
+
+    // Review round 1 focused regression tests (cache keys, merge fallback, LRC style, fontWeight clamp).
+    auto t4_red_metrics = [](const std::vector<uint8_t>& buf, size_t& count, double& mean_x, size_t& bbox_h) {
+        uint64_t sum_x = 0;
+        size_t min_y = std::numeric_limits<size_t>::max(), max_y = 0;
+        count = 0;
+        const size_t width = 960;
+        for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+            if (buf[i] > 180 && buf[i + 1] < 80 && buf[i + 2] < 80 && buf[i + 3] > 200) {
+                ++count;
+                sum_x += (i / 4) % width;
+                const size_t y = (i / 4) / width;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+        mean_x = count ? static_cast<double>(sum_x) / static_cast<double>(count) : -1.0;
+        bbox_h = count && max_y >= min_y ? (max_y - min_y + 1) : 0;
+    };
+
+    try {
+        DecoderPool w_pool(2);
+        auto make_word_proj = [&](const std::string& text, const std::vector<CaptionWord>& words, const std::string& bg_id) {
+            Project p = Project::make_default();
+            p.width = 960; p.height = 540;
+            Clip bg;
+            bg.id = bg_id; bg.track_id = p.video_tracks.front().id;
+            bg.kind = ClipKind::Solid; bg.start = 0.0; bg.duration = 10.0;
+            bg.color = RGBA{0.02, 0.02, 0.02, 1.0};
+            p.clips.push_back(bg);
+            CaptionTrack ct;
+            ct.style = t4_clean_style(96.0, RGBA{1.0, 1.0, 1.0, 1.0});
+            CaptionOverride ov;
+            ov.id = "word-cache-ov"; ov.time = 0.0; ov.end = 4.0; ov.text = text;
+            ov.words = words;
+            ct.overrides = {ov};
+            p.captions = ct;
+            return p;
+        };
+        CaptionWord uw; uw.start = 0.0; uw.end = 2.0; uw.text = "甲"; // unstyled word
+        CaptionWord rw; rw.start = 0.0; rw.end = 2.0; rw.text = "乙"; rw.color = RGBA{1.0, 0.0, 0.0, 1.0};
+        Project p_swap = make_word_proj("甲乙", {uw, rw}, "wc-swap-bg");
+        const auto f_before = render_project_frame(p_swap, 0.5, 960, 540, w_pool, gpu);
+        p_swap.captions->overrides[0].words = std::vector<CaptionWord>{rw, uw}; // swap positions
+        const auto f_after = render_project_frame(p_swap, 0.5, 960, 540, w_pool, gpu);
+        size_t red_n1 = 0, red_h1 = 0, red_n2 = 0, red_h2 = 0;
+        double red_x1 = 0.0, red_x2 = 0.0;
+        t4_red_metrics(f_before, red_n1, red_x1, red_h1);
+        t4_red_metrics(f_after, red_n2, red_x2, red_h2);
+        const bool swap_ok = red_n1 > 40 && red_n2 > 40 && red_x1 > 0 && red_x2 > 0 &&
+            (red_x1 - red_x2) > 15.0 && t4_count_diff_px(f_before, f_after) > 100;
+
+        CaptionWord scaled_w;
+        scaled_w.start = 0.0; scaled_w.end = 1.0; scaled_w.text = "字";
+        scaled_w.color = RGBA{1.0, 0.0, 0.0, 1.0}; // font_scale nullopt initially
+        Project p_scale = make_word_proj("字号比例测试", {scaled_w}, "wc-scale-bg");
+        const auto g_null = render_project_frame(p_scale, 0.5, 960, 540, w_pool, gpu);
+        p_scale.captions->overrides[0].words->at(0).font_scale = 0.0; // explicit 0 (renderer clamps to 0.25)
+        const auto g_zero = render_project_frame(p_scale, 0.5, 960, 540, w_pool, gpu);
+        size_t gn = 0, gh_null = 0, zn = 0, gh_zero = 0;
+        double gx1 = 0.0, gx2 = 0.0;
+        t4_red_metrics(g_null, gn, gx1, gh_null);
+        t4_red_metrics(g_zero, zn, gx2, gh_zero);
+        const bool opt_scale_ok = gn > 30 && gh_null >= 12 && gh_zero < gh_null * 0.65 &&
+            t4_count_diff_px(g_null, g_zero) > 50;
+
+        check("CAPTION_RANGE_V1.review_words_cache_order_and_optional_font_scale",
+              swap_ok && opt_scale_ok,
+              "swap=" + std::to_string(swap_ok) + "(x1=" + std::to_string(red_x1) + " x2=" + std::to_string(red_x2) +
+              " n1=" + std::to_string(red_n1) + " n2=" + std::to_string(red_n2) + ") scale=" + std::to_string(opt_scale_ok) +
+              "(hNull=" + std::to_string(gh_null) + " hZero=" + std::to_string(gh_zero) + " nNull=" + std::to_string(gn) + ")");
+    } catch (const std::exception& e) {
+        check("CAPTION_RANGE_V1.review_words_cache_order_and_optional_font_scale", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        DecoderPool b_pool(2);
+        Project bp = Project::make_default();
+        bp.width = 960; bp.height = 540;
+        Clip bg;
+        bg.id = "bi-shadow-bg"; bg.track_id = bp.video_tracks.front().id;
+        bg.kind = ClipKind::Solid; bg.start = 0.0; bg.duration = 10.0;
+        bg.color = RGBA{0.05, 0.05, 0.05, 1.0};
+        bp.clips.push_back(bg);
+        CaptionOverride bov;
+        bov.id = "bi-ov"; bov.time = 0.0; bov.end = 4.0; bov.text = "Source bilingual cache line";
+        CaptionStyle bst = t4_clean_style(56.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        bst.bilingual_enabled = true;
+        bst.bilingual_scale = 0.68;
+        bst.bilingual_lines = std::map<std::string, std::string>{{"0.00", "First Timestamp Translation"}};
+        bov.style = bst;
+        bp.captions = CaptionTrack{};
+        bp.captions->style = bst;
+        bp.captions->overrides = {bov};
+
+        const auto f1 = render_project_frame(bp, 0.5, 960, 540, b_pool, gpu);
+        bp.captions->overrides[0].style->bilingual_lines = std::map<std::string, std::string>{{"0.00", "Changed Timestamp Translation 987"}};
+        const auto f2 = render_project_frame(bp, 0.5, 960, 540, b_pool, gpu);
+        const size_t bi_diff = t4_count_diff_px(f1, f2);
+        bp.captions->overrides[0].style->bilingual_scale = 0.90;
+        const auto f3 = render_project_frame(bp, 0.5, 960, 540, b_pool, gpu);
+        const size_t scale_diff = t4_count_diff_px(f2, f3);
+
+        // Shadow fields in compositor cache key: black shadow -> red shadow at identical text metrics.
+        CaptionStyle sh_style = t4_clean_style(56.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        sh_style.bilingual_enabled = false;
+        sh_style.shadow = TextShadow{true, RGBA{0.0, 0.0, 0.0, 1.0}, 1.0, 0.0, 24.0};
+        bp.captions->style = sh_style;
+        bp.captions->overrides[0].style = sh_style;
+        const auto s1 = render_project_frame(bp, 0.5, 960, 540, b_pool, gpu);
+        bp.captions->overrides[0].style->shadow->color = RGBA{1.0, 0.0, 0.0, 1.0};
+        const auto s2 = render_project_frame(bp, 0.5, 960, 540, b_pool, gpu);
+        const size_t s1_red = t4_count_color_px(s1, 0);
+        const size_t s2_red = t4_count_color_px(s2, 0);
+        const bool shadow_key_ok = s1_red < 10 && s2_red > 20 && t4_count_diff_px(s1, s2) > 50;
+        const bool bi_key_ok = bi_diff > 50 && scale_diff > 50;
+
+        // Inline LRC early returns must carry override style in both sorted and unsorted paths, never ranges on stripped text.
+        CaptionStyle lrc_style = t4_clean_style(52.0, RGBA{0.8, 0.4, 0.9, 1.0});
+        CaptionOverride lrc_ov;
+        lrc_ov.id = "lrc-a"; lrc_ov.time = 10.0; lrc_ov.end = 14.0;
+        lrc_ov.text = "<00:10.00>Hello <00:10.80>world";
+        lrc_ov.style = lrc_style;
+        CaptionStyleRange lr_r; lr_r.start = 0; lr_r.end = 5; lr_r.color = RGBA{1.0, 0.0, 0.0, 1.0};
+        lrc_ov.style_ranges = {lr_r};
+        CaptionOverride other_ov;
+        other_ov.id = "other"; other_ov.time = 20.0; other_ov.end = 24.0; other_ov.text = "OTHER";
+
+        Project lp_sorted = Project::make_default();
+        lp_sorted.captions = CaptionTrack{};
+        lp_sorted.captions->overrides = {lrc_ov, other_ov};
+        Project lp_unsorted = Project::make_default();
+        lp_unsorted.captions = CaptionTrack{};
+        lp_unsorted.captions->overrides = {other_ov, lrc_ov};
+
+        auto lrc_check_one = [&](const Project& lp) {
+            const ResolvedCaptionCue c = resolve_caption_cue_at(lp, 10.2);
+            return !c.text.empty() && c.text == "Hello world" && c.style.has_value() &&
+                std::abs(c.style->size - 52.0) < 1e-6 && c.style_ranges.empty() &&
+                t4_range_color_close(c.style->text_color, 0.8, 0.4, 0.9);
+        };
+        const bool lrc_sorted_ok = lrc_check_one(lp_sorted);
+        const bool lrc_unsorted_ok = lrc_check_one(lp_unsorted);
+
+        check("CAPTION_RANGE_V1.review_media_cache_shadow_bilingual_keys_and_lrc_style",
+              bi_key_ok && shadow_key_ok && lrc_sorted_ok && lrc_unsorted_ok,
+              "bi=" + std::to_string(bi_key_ok) + "(d1=" + std::to_string(bi_diff) + " d2=" + std::to_string(scale_diff) + ")" +
+              " shadow=" + std::to_string(shadow_key_ok) + "(r1=" + std::to_string(s1_red) + " r2=" + std::to_string(s2_red) + ")" +
+              " lrcS=" + std::to_string(lrc_sorted_ok) + " lrcU=" + std::to_string(lrc_unsorted_ok));
+    } catch (const std::exception& e) {
+        check("CAPTION_RANGE_V1.review_media_cache_shadow_bilingual_keys_and_lrc_style", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        auto run_pair_merge = [&](const std::string& id, const std::string& t1, const std::string& t2,
+                                 const CaptionStyle& s1, const CaptionStyle& s2) {
+            Project p = Project::make_default();
+            CaptionTrack ct;
+            ct.style = s1;
+            CaptionOverride a; a.id = id + "-a"; a.time = 0.0; a.end = 2.0; a.text = t1; a.style = s1;
+            CaptionOverride b; b.id = id + "-b"; b.time = 2.0; b.end = 4.0; b.text = t2; b.style = s2;
+            ct.overrides = {a, b};
+            p.captions = ct;
+            DecoderPool pool(2);
+            McpEngine eng(pool, gpu);
+            eng.load_project(p);
+            const auto resp = eng.call_tool("set_captions", {
+                {"action", "edit_overrides"}, {"operation", "merge"},
+                {"overrideIds", nlohmann::json::array({id + "-a", id + "-b"})}, {"joiner", " "}
+            });
+            const nlohmann::json j = nlohmann::json::parse(resp.at("content").at(0).at("text").get<std::string>());
+            return std::make_pair(std::make_pair(!resp.value("isError", true), j), eng.snapshot_project());
+        };
+
+        // 1) Unset font_weight on part falls back to default preset bold -> 700 (not hardcoded 400).
+        CaptionStyle b_a = t4_clean_style(40.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        b_a.font_weight = 300;
+        CaptionStyle b_b = t4_clean_style(40.0, RGBA{1.0, 1.0, 1.0, 1.0}); // font_weight nullopt, preset default bold
+        const auto [fb1, fb_after] = run_pair_merge("fbw", "Alpha", "Beta", b_a, b_b);
+        const auto& fb_ranges = fb_after.captions->overrides.at(0).style_ranges;
+        bool got_700_on_beta = false;
+        for (const auto& r : fb_ranges) {
+            if (r.start == 6 && r.end == 10 && r.font_weight.value_or(0) == 700) got_700_on_beta = true;
+        }
+
+        // 2) Merged side unset font_weight (effective 700) vs part explicit 700 -> equal, no spurious range.
+        CaptionStyle eq_a = t4_clean_style(40.0, RGBA{1.0, 1.0, 1.0, 1.0}); // nullopt -> 700
+        CaptionStyle eq_b = t4_clean_style(40.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        eq_b.font_weight = 700;
+        const auto [eq1, eq_after] = run_pair_merge("eqw", "Alpha", "Beta", eq_a, eq_b);
+        const bool eq_ranges_empty = eq_after.captions->overrides.at(0).style_ranges.empty();
+
+        // 3) Unset text_color on part falls back to its preset text_color (cinema_gold non-white), not hardcoded white.
+        CaptionStyle c_a = t4_clean_style(40.0, RGBA{1.0, 0.0, 0.0, 1.0});
+        CaptionStyle c_b = t4_clean_style(40.0, RGBA{0.96, 0.84, 0.56, 1.0});
+        c_b.preset = "cinema_gold";
+        c_b.text_color.reset(); // preset fallback text_color {0.96, 0.84, 0.56}
+        const auto [fc1, fc_after] = run_pair_merge("fcw", "Alpha", "Beta", c_a, c_b);
+        const auto gold_preset_color = resolve_caption_preset("cinema_gold").text_color;
+        bool got_preset_color_on_beta = false;
+        for (const auto& r : fc_after.captions->overrides.at(0).style_ranges) {
+            if (r.start == 6 && r.end == 10 && t4_range_color_close(r.color, gold_preset_color.r, gold_preset_color.g, gold_preset_color.b)) {
+                got_preset_color_on_beta = true;
+            }
+        }
+
+        // 4) fontScale clamp warning + expanded unmapped fields list.
+        CaptionStyle cl_a = t4_clean_style(40.0, RGBA{1.0, 1.0, 1.0, 1.0});
+        cl_a.highlight = true;
+        CaptionStyle cl_b = t4_clean_style(500.0, RGBA{1.0, 1.0, 1.0, 1.0}); // ratio 500/40 = 12.5 -> clamped to 4.0
+        cl_b.highlight = false;
+        cl_b.highlight_color = RGBA{1.0, 0.5, 0.0, 1.0};
+        cl_b.pill_color = RGBA{0.1, 0.2, 0.3, 0.9};
+        cl_b.pill_radius = 22.0;
+        cl_b.bilingual_enabled = true;
+        cl_b.bilingual_lines = std::map<std::string, std::string>{{"Beta", "Beta EN"}};
+        cl_b.bilingual_scale = 0.8;
+        const auto [cl1, cl_after] = run_pair_merge("clm", "Alpha", "Beta", cl_a, cl_b);
+        (void)cl_after;
+        const auto warns_arr = cl1.second.value("styleWarnings", nlohmann::json::array());
+        std::string joined_warns;
+        for (const auto& w : warns_arr) if (w.is_string()) joined_warns += w.get<std::string>() + "\n";
+        bool has_clamped_range_scale4 = false;
+        for (const auto& r : cl_after.captions->overrides.at(0).style_ranges) {
+            if (r.start == 6 && r.end == 10 && std::abs(r.font_scale.value_or(0.0) - 4.0) < 1e-9) has_clamped_range_scale4 = true;
+        }
+        auto contains_sub = [](const std::string& hay, const std::string& needle) { return hay.find(needle) != std::string::npos; };
+        const bool clamp_and_unmapped_ok = contains_sub(joined_warns, "clamped") && has_clamped_range_scale4 &&
+            contains_sub(joined_warns, "highlight") && contains_sub(joined_warns, "highlightColor") &&
+            contains_sub(joined_warns, "pillColor") && contains_sub(joined_warns, "pillRadius") &&
+            contains_sub(joined_warns, "bilingualEnabled") && contains_sub(joined_warns, "bilingualLines") &&
+            contains_sub(joined_warns, "bilingualScale");
+
+        const bool merge_review_ok = fb1.first && eq1.first && fc1.first && cl1.first && got_700_on_beta && eq_ranges_empty &&
+            got_preset_color_on_beta && clamp_and_unmapped_ok;
+
+        // 5) fontWeight extreme double values: clamp double before lround (1e30 -> 900, not 100).
+        Project fw_doc_p = Project::make_default();
+        fw_doc_p.captions = CaptionTrack{};
+        CaptionOverride fw_ov;
+        fw_ov.id = "fw"; fw_ov.time = 0.0; fw_ov.end = 2.0; fw_ov.text = "AB";
+        CaptionStyleRange fr0; fr0.start = 0; fr0.end = 1;
+        fw_ov.style_ranges = {fr0};
+        fw_doc_p.captions->overrides = {fw_ov};
+        SavedDocument fw_doc; fw_doc.project = fw_doc_p;
+        nlohmann::json fw_j = nlohmann::json::parse(serialize_room(fw_doc));
+        auto& fovj = fw_j.at("project").at("captions").at("overrides").at(0);
+        fovj["style"] = nlohmann::json::object({{"fontWeight", 1e30}});
+        fovj["styleRanges"] = nlohmann::json::array({
+            nlohmann::json::object({{"start", 0}, {"end", 1}, {"fontWeight", 1e30}}),
+            nlohmann::json::object({{"start", 0}, {"end", 1}, {"font_weight", -1e30}}),
+            nlohmann::json::object({{"start", 0}, {"end", 1}, {"fontWeight", 549.6}})
+        });
+        const SavedDocument fw_parsed = parse_room(fw_j.dump());
+        const auto& fpo = fw_parsed.project.captions->overrides.at(0);
+        bool fw_room_ok = fpo.style.has_value() && fpo.style->font_weight.value_or(0) == 900 &&
+            fpo.style_ranges.size() == 3;
+        if (fw_room_ok) {
+            fw_room_ok = fpo.style_ranges[0].font_weight.value_or(0) == 900 &&
+                fpo.style_ranges[1].font_weight.value_or(0) == 100 &&
+                fpo.style_ranges[2].font_weight.value_or(0) == 550;
+        }
+        nlohmann::json neg_j = fovj;
+        neg_j["style"] = nlohmann::json::object({{"font_weight", -1e30}});
+        SavedDocument neg_doc; neg_doc.project = fw_doc_p;
+        nlohmann::json neg_full = nlohmann::json::parse(serialize_room(neg_doc));
+        neg_full.at("project").at("captions").at("overrides").at(0)["style"] = neg_j.at("style");
+        const SavedDocument neg_parsed = parse_room(neg_full.dump());
+        fw_room_ok = fw_room_ok && neg_parsed.project.captions->overrides.at(0).style->font_weight.value_or(0) == 100;
+
+        nlohmann::json cc_styles = nlohmann::json::array({
+            nlohmann::json({{"range", nlohmann::json::array({0, 3})}, {"fontWeight", 1e30}}),
+            nlohmann::json({{"range", nlohmann::json::array({3, 6})}, {"font_weight", -1e30}})
+        });
+        const auto fw_dir = t4_make_text_draft("t4_fontweight_extreme",
+            nlohmann::json::array({{{"id", "fwt"}, {"type", "text"}, {"font_size", 30.0},
+                {"content", nlohmann::json({{"text", "ABCDEFG"}, {"styles", cc_styles}}).dump()}}}),
+            nlohmann::json::array({{{"id", "fwseg"}, {"material_id", "fwt"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}}}));
+        const auto fw_imp = import_capcut_project(path_to_generic_utf8(fw_dir));
+        const auto& fw_sr = fw_imp.document.project.captions->overrides.at(0).style_ranges;
+        const bool fw_cc_ok = fw_sr.size() == 2 && fw_sr[0].font_weight.value_or(0) == 900 &&
+            fw_sr[1].font_weight.value_or(0) == 100;
+
+        check("CAPTION_RANGE_V1.review_merge_effective_fallback_clamp_unmapped_and_fontweight_extremes",
+              merge_review_ok && fw_room_ok && fw_cc_ok,
+              "merge=" + std::to_string(merge_review_ok) + "(700=" + std::to_string(got_700_on_beta) +
+              " eqEmpty=" + std::to_string(eq_ranges_empty) + " gold=" + std::to_string(got_preset_color_on_beta) +
+              " clampUnmap=" + std::to_string(clamp_and_unmapped_ok) + ") fwRoom=" + std::to_string(fw_room_ok) +
+              " fwCC=" + std::to_string(fw_cc_ok));
+    } catch (const std::exception& e) {
+        check("CAPTION_RANGE_V1.review_merge_effective_fallback_clamp_unmapped_and_fontweight_extremes", false, std::string("exception: ") + e.what());
+    }
+
+}
+
+static void test_capcut_t11_phase_a(WgpuCompositor& gpu) {
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_t11_a_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+    auto write_json_local = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto read_json_local = [](const fs::path& p) -> nlohmann::json {
+        std::ifstream in(p, std::ios::binary);
+        return nlohmann::json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+    };
+    auto has_deg_code = [](const nlohmann::json& report, const std::string& code) -> bool {
+        for (const auto& d : report.value("intentionalUnverifiedDegradations", nlohmann::json::array())) {
+            if (d.value("code", std::string()) == code) return true;
+        }
+        for (const auto& d : report.value("advancedSync", nlohmann::json::object())
+                 .value("intentionalUnverifiedDegradations", nlohmann::json::array())) {
+            if (d.value("code", std::string()) == code) return true;
+        }
+        return false;
+    };
+    auto color_near = [](const std::optional<RGBA>& a, const std::optional<RGBA>& b) -> bool {
+        if (!a.has_value() || !b.has_value()) return true;
+        return std::abs(a->r - b->r) < 0.02 && std::abs(a->g - b->g) < 0.02 &&
+               std::abs(a->b - b->b) < 0.02 && std::abs(a->a - b->a) < 0.02;
+    };
+    struct UnitEff { double size = 15.0; std::optional<RGBA> color; std::string fn; };
+    auto model_unit_eff = [](const CaptionTrack& ct, const CaptionOverride& ov, uint32_t u) {
+        CaptionStyle base = ov.style.value_or(ct.style);
+        double sz = base.size;
+        auto col = base.text_color.value_or(RGBA::white());
+        std::string fn = base.font_name.value_or("");
+        for (const auto& r : ov.style_ranges) {
+            if (u < r.start || u >= r.end) continue;
+            if (r.font_scale.has_value()) sz = base.size * *r.font_scale;
+            if (r.color.has_value()) col = *r.color;
+            if (r.font_name.has_value()) fn = *r.font_name;
+        }
+        return UnitEff{sz, col, fn};
+    };
+
+    // A1: merge must synthesize disjoint composed ranges; export must keep them per model effective style.
+    try {
+        auto make_solid = [](double r, double g, double b) {
+            nlohmann::json solid = nlohmann::json::object();
+            solid["color"] = nlohmann::json::array({r, g, b});
+            solid["alpha"] = 1.0;
+            nlohmann::json content = nlohmann::json::object();
+            content["render_type"] = "solid";
+            content["solid"] = solid;
+            nlohmann::json fill = nlohmann::json::object();
+            fill["content"] = content;
+            return fill;
+        };
+        nlohmann::json style_a = nlohmann::json::object();
+        style_a["range"] = nlohmann::json::array({1, 3});
+        style_a["fill"] = make_solid(0.0, 0.0, 1.0);
+        nlohmann::json style_b = nlohmann::json::object();
+        style_b["range"] = nlohmann::json::array({0, 1});
+        style_b["fill"] = make_solid(1.0, 0.0, 1.0);
+        nlohmann::json ta_content = {{"text", "甲🎬"}, {"styles", nlohmann::json::array({style_a})}};
+        nlohmann::json tb_content = {{"text", "乙✨"}, {"styles", nlohmann::json::array({style_b})}};
+        nlohmann::json draft = {
+            {"name", "t11a_merge"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array()}, {"audios", nlohmann::json::array()},
+                {"texts", nlohmann::json::array({
+                    {{"id", "ta"}, {"type", "text"}, {"font_size", 40.0}, {"font_weight", 400}, {"text_color", "#FFFFFFFF"}, {"font_name", "Arial"}, {"content", ta_content.dump()}},
+                    {{"id", "tb"}, {"type", "text"}, {"font_size", 60.0}, {"font_weight", 600}, {"text_color", "#FF8000FF"}, {"font_name", "SimHei"}, {"content", tb_content.dump()}}
+                })}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "sa"}, {"material_id", "ta"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}},
+                    {{"id", "sb"}, {"material_id", "tb"}, {"target_timerange", {{"start", 2000000}, {"duration", 2000000}}}}
+                })}}
+            })}
+        };
+        const fs::path src_dir = tmp_root / "src_merge";
+        write_json_local(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        std::vector<std::string> ids;
+        for (const auto& ov : p.captions->overrides) ids.push_back(ov.id.value_or(""));
+        DecoderPool pool(2);
+        McpEngine eng(pool, gpu);
+        eng.load_project(p);
+        const auto merge_resp = eng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "merge"}, {"overrideIds", ids}, {"joiner", " "}
+        });
+        const Project mp = eng.snapshot_project();
+        const CaptionOverride& m_ov = mp.captions->overrides.at(0);
+        bool non_overlap_sorted = m_ov.style_ranges.size() == 3;
+        for (size_t i = 0; i < m_ov.style_ranges.size(); ++i) {
+            if (m_ov.style_ranges[i].start >= m_ov.style_ranges[i].end) non_overlap_sorted = false;
+            if (i > 0 && m_ov.style_ranges[i - 1].end > m_ov.style_ranges[i].start) non_overlap_sorted = false;
+        }
+        bool has_blue_13 = false, has_comp_45 = false, has_comp_56 = false;
+        for (const auto& r : m_ov.style_ranges) {
+            if (r.start == 1 && r.end == 3 && r.color.has_value() && r.color->b > 0.99 && r.color->r < 0.02) has_blue_13 = true;
+            if (r.start == 4 && r.end == 5 && r.color.has_value() && r.color->r > 0.99 && r.color->b > 0.99 && r.color->g < 0.02 &&
+                std::abs(r.font_scale.value_or(0.0) - 1.5) < 1e-4 && r.font_name.value_or("") == "SimHei") has_comp_45 = true;
+            if (r.start == 5 && r.end == 6 && r.color.has_value() && r.color->r > 0.99 && r.color->g > 0.45 && r.color->b < 0.02 &&
+                std::abs(r.font_scale.value_or(0.0) - 1.5) < 1e-4 && r.font_name.value_or("") == "SimHei") has_comp_56 = true;
+        }
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_merge");
+        opts.verify_roundtrip = true;
+        const auto ex = export_capcut_project(mp, opts);
+        bool rt_ok = ex.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        bool lossless = ex.report.value("advancedSync", nlohmann::json::object()).value("losslessAdvanced", false) &&
+            ex.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("losslessAdvanced", false);
+        bool re_eff_ok = false;
+        if (ex.ok) {
+            auto re = import_capcut_project(path_to_generic_utf8(opts.output_path)).document.project;
+            if (re.captions.has_value() && !re.captions->overrides.empty()) {
+                const CaptionOverride& rov = re.captions->overrides.at(0);
+                re_eff_ok = (rov.text == m_ov.text);
+                for (uint32_t u = 0; u < 6 && re_eff_ok; ++u) {
+                    UnitEff me = model_unit_eff(*mp.captions, m_ov, u);
+                    UnitEff re_eff;
+                    CaptionStyle rb = rov.style.value_or(re.captions->style);
+                    re_eff.size = rb.size; re_eff.color = rb.text_color.value_or(RGBA::white()); re_eff.fn = rb.font_name.value_or("");
+                    for (const auto& r : rov.style_ranges) {
+                        if (u < r.start || u >= r.end) continue;
+                        if (r.font_scale.has_value()) re_eff.size = rb.size * *r.font_scale;
+                        if (r.color.has_value()) re_eff.color = *r.color;
+                        if (r.font_name.has_value()) re_eff.fn = *r.font_name;
+                    }
+                    if (std::abs(me.size - re_eff.size) > 0.05 || !color_near(me.color, re_eff.color) || me.fn != re_eff.fn) re_eff_ok = false;
+                }
+            }
+        }
+        (void)merge_resp;
+        check("CAPCUT_T11.caption_merge_nonoverlap_and_export_model_oracle",
+            !merge_resp.value("isError", true) && non_overlap_sorted && has_blue_13 && has_comp_45 && has_comp_56 &&
+                ex.ok && rt_ok && lossless && re_eff_ok,
+            "nonOverlap=" + std::to_string(non_overlap_sorted) + " blue13=" + std::to_string(has_blue_13) +
+            " c45=" + std::to_string(has_comp_45) + " c56=" + std::to_string(has_comp_56) +
+            " exOk=" + std::to_string(ex.ok) + " rt=" + std::to_string(rt_ok) + " lossless=" + std::to_string(lossless) +
+            " reEff=" + std::to_string(re_eff_ok) + " err=" + ex.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.caption_merge_nonoverlap_and_export_model_oracle", false, std::string("exception: ") + e.what());
+    }
+
+    // A2: dropped overlapping range or skipped empty caption must mark explicit degradation (losslessAdvanced=false).
+    try {
+        Project p = Project::make_default();
+        p.captions = CaptionTrack{};
+        p.captions->style = CaptionStyle{};
+        CaptionOverride bad;
+        bad.id = "bad_ov"; bad.time = 0.0; bad.end = 2.0; bad.text = "ABCD";
+        CaptionStyleRange r1; r1.start = 0; r1.end = 3; r1.color = RGBA{1, 0, 0, 1};
+        CaptionStyleRange r2; r2.start = 2; r2.end = 4; r2.color = RGBA{0, 0, 1, 1};
+        bad.style_ranges = {r1, r2};
+        CaptionOverride empty_ov;
+        empty_ov.id = "empty_ov"; empty_ov.time = 3.0; empty_ov.end = 4.0; empty_ov.text = "";
+        p.captions->overrides = {bad, empty_ov};
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_bad_ranges");
+        opts.target_variant = "cc";
+        opts.verify_roundtrip = true;
+        const auto ex = export_capcut_project(p, opts);
+        const bool adv_lossless = ex.report.value("advancedSync", nlohmann::json::object()).value("losslessAdvanced", true);
+        const bool cmp_lossless = ex.report.value("roundtrip", nlohmann::json::object())
+            .value("comparison", nlohmann::json::object()).value("losslessAdvanced", true);
+        check("CAPCUT_T11.caption_export_skipped_range_or_empty_not_lossless",
+            ex.ok && !adv_lossless && !cmp_lossless &&
+                has_deg_code(ex.report, "invalid_export_style_range") && has_deg_code(ex.report, "empty_caption_skipped_on_import"),
+            "exOk=" + std::to_string(ex.ok) + " advL=" + std::to_string(adv_lossless) + " cmpL=" + std::to_string(cmp_lossless) +
+            " degR=" + std::to_string(has_deg_code(ex.report, "invalid_export_style_range")) +
+            " degE=" + std::to_string(has_deg_code(ex.report, "empty_caption_skipped_on_import")));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.caption_export_skipped_range_or_empty_not_lossless", false, std::string("exception: ") + e.what());
+    }
+
+    // A3: set_captions plain overrides/edit text-change clears ranges; replace/clear_overrides keep style/ranges/extra; response complete.
+    try {
+        Project p = Project::make_default();
+        p.captions = CaptionTrack{};
+        CaptionOverride o1;
+        o1.id = "c1"; o1.time = 1.0; o1.end = 2.5; o1.text = "Hello";
+        CaptionStyle st1; st1.size = 42.0; st1.text_color = RGBA{0.9, 0.2, 0.1, 1.0}; st1.font_weight = 700; st1.font_name = "SimHei";
+        o1.style = st1;
+        CaptionStyleRange sr1; sr1.start = 0; sr1.end = 2; sr1.color = RGBA{0.1, 0.8, 0.3, 1.0}; sr1.font_scale = 1.3;
+        o1.style_ranges = {sr1};
+        o1.words = std::vector<CaptionWord>{{1.0, 1.5, "He", std::nullopt, std::nullopt, std::nullopt}};
+        o1.extra_fields = nlohmann::json{{"customTag", nlohmann::json{{"k", 7}}}};
+        CaptionOverride o2;
+        o2.id = "c2"; o2.time = 3.0; o2.end = 4.0; o2.text = "World";
+        CaptionStyle st2; st2.size = 30.0;
+        o2.style = st2;
+        CaptionStyleRange sr2; sr2.start = 1; sr2.end = 3; sr2.color = RGBA{0.2, 0.3, 0.9, 1.0};
+        o2.style_ranges = {sr2};
+        p.captions->overrides = {o1, o2};
+        DecoderPool pool(2);
+        McpEngine eng(pool, gpu);
+        eng.load_project(p);
+        auto parse_tool = [](const nlohmann::json& resp) -> nlohmann::json {
+            return nlohmann::json::parse(resp.at("content").at(0).at("text").get<std::string>());
+        };
+        const nlohmann::json gp = parse_tool(eng.call_tool("get_project", nlohmann::json::object()));
+        const nlohmann::json gp_ovs = gp.at("captions").at("overrides");
+
+        nlohmann::json edited_ovs = gp_ovs;
+        for (auto& item : edited_ovs) {
+            if (item.value("id", std::string()) == "c1") item["text"] = "ChangedText";
+        }
+        const auto plain_edit_resp = eng.call_tool("set_captions", {{"overrides", edited_ovs}});
+        const Project after_plain = eng.snapshot_project();
+        const CaptionOverride* pc1 = nullptr; const CaptionOverride* pc2 = nullptr;
+        for (const auto& ov : after_plain.captions->overrides) {
+            if (ov.id.value_or("") == "c1") pc1 = &ov;
+            if (ov.id.value_or("") == "c2") pc2 = &ov;
+        }
+        const bool text_change_cleared = pc1 && pc1->text == "ChangedText" && pc1->style_ranges.empty() && pc1->style.has_value() &&
+            std::abs(pc1->style->size - 42.0) < 1e-4 && pc1->extra_fields.value("customTag", nlohmann::json::object()).value("k", 0) == 7;
+        const bool other_kept_ranges = pc2 && pc2->style_ranges.size() == 1 && pc2->text == "World";
+
+        // Replace roundtrip from get_project overrides.
+        McpEngine eng2(pool, gpu);
+        eng2.load_project(p);
+        const nlohmann::json gp2_ovs = parse_tool(eng2.call_tool("get_project", nlohmann::json::object())).at("captions").at("overrides");
+        const auto replace_resp = eng2.call_tool("set_captions", {{"replace", true}, {"overrides", gp2_ovs}});
+        const nlohmann::json replace_j = parse_tool(replace_resp);
+        const Project after_replace = eng2.snapshot_project();
+        const nlohmann::json resp_ovs = replace_j.value("captions", nlohmann::json::object()).value("overrides", nlohmann::json::array());
+        bool model_replace_ok = after_replace.captions->overrides.size() == 2;
+        if (model_replace_ok) {
+            for (const auto& ov : after_replace.captions->overrides) {
+                if (ov.id.value_or("") == "c1") {
+                    if (ov.text != "Hello" || !ov.style.has_value() || std::abs(ov.style->size - 42.0) > 1e-4 ||
+                        ov.style_ranges.size() != 1 || ov.style_ranges[0].start != 0 || ov.style_ranges[0].end != 2 ||
+                        ov.extra_fields.value("customTag", nlohmann::json::object()).value("k", 0) != 7) model_replace_ok = false;
+                } else if (ov.id.value_or("") == "c2") {
+                    if (!ov.style.has_value() || ov.style_ranges.size() != 1 || ov.style_ranges[0].start != 1) model_replace_ok = false;
+                } else model_replace_ok = false;
+            }
+        }
+        bool resp_complete_ok = resp_ovs.is_array() && resp_ovs.size() == 2;
+        if (resp_complete_ok) {
+            bool found_style_ranges = false;
+            for (const auto& item : resp_ovs) {
+                if (item.value("id", std::string()) == "c1") {
+                    found_style_ranges = item.contains("style") && item.contains("styleRanges") &&
+                        item.value("customTag", nlohmann::json::object()).value("k", 0) == 7;
+                }
+            }
+            resp_complete_ok = found_style_ranges;
+        }
+
+        const auto clear_resp = eng2.call_tool("set_captions", {
+            {"clear_overrides", true},
+            {"overrides", nlohmann::json::array({
+                {{"id", "n1"}, {"at", 5.0}, {"end", 6.0}, {"text", "NewText"},
+                 {"style", caption_style_to_json(st1)},
+                 {"styleRanges", nlohmann::json::array({{{"start", 1}, {"end", 4}, {"color", "#00FF00FF"}}})},
+                 {"extra_fields", {{"customTag", {{"k", 99}}}}}}
+            })}
+        });
+        const Project after_clear = eng2.snapshot_project();
+        const bool clear_ok = !clear_resp.value("isError", true) && after_clear.captions->overrides.size() == 1 &&
+            after_clear.captions->overrides[0].id.value_or("") == "n1" &&
+            after_clear.captions->overrides[0].style.has_value() &&
+            std::abs(after_clear.captions->overrides[0].style->size - 42.0) < 1e-4 &&
+            after_clear.captions->overrides[0].style_ranges.size() == 1 &&
+            after_clear.captions->overrides[0].style_ranges[0].start == 1 &&
+            after_clear.captions->overrides[0].extra_fields.value("customTag", nlohmann::json::object()).value("k", 0) == 99;
+
+        check("CAPCUT_T11.set_captions_plain_and_replace_roundtrip",
+            !plain_edit_resp.value("isError", true) && text_change_cleared && other_kept_ranges &&
+                !replace_resp.value("isError", true) && model_replace_ok && resp_complete_ok && clear_ok,
+            "plainOk=" + std::to_string(text_change_cleared) + " otherR=" + std::to_string(other_kept_ranges) +
+            " repM=" + std::to_string(model_replace_ok) + " repResp=" + std::to_string(resp_complete_ok) +
+            " clear=" + std::to_string(clear_ok));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.set_captions_plain_and_replace_roundtrip", false, std::string("exception: ") + e.what());
+    }
+    fs::remove_all(tmp_root, ec);
+}
+
+static void test_capcut_t11_phase_b(WgpuCompositor& gpu) {
+    (void)gpu;
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_t11_b_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+    auto write_json_local = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto read_json_local = [](const fs::path& p) -> nlohmann::json {
+        std::ifstream in(p, std::ios::binary);
+        return nlohmann::json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+    };
+    auto norm_path_str = [](const fs::path& p) {
+        std::error_code wec;
+        fs::path c = fs::weakly_canonical(p, wec);
+        if (wec) c = fs::absolute(p, wec).lexically_normal();
+        std::string s = path_to_generic_utf8(c);
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    auto has_warning_code = [](const nlohmann::json& report, const std::string& code) -> bool {
+        for (const auto& w : report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == code) return true;
+        }
+        return false;
+    };
+
+    // B1: non-primary *_path fields must not be rewritten to primary material path.
+    try {
+        const std::string main_a = "C:/t11_b_media/main_a.mp4";
+        const std::string main_b = "C:/t11_b_media/main_b.mp4";
+        const std::string preview_p = "C:/t11_b_media/previews/preview_only.mp4";
+        const std::string reverse_p = "C:/t11_b_media/reverse/reverse_only.mp4";
+        const fs::path src_dir = tmp_root / "src_nonprimary";
+        nlohmann::json draft = {
+            {"id", "SRC_DOC_NP"}, {"name", "NonPrimary"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "va"}, {"type", "video"}, {"path", main_a}, {"preview_path", preview_p},
+                     {"reverse_path", reverse_p}, {"media_path", main_b}, {"duration", 4000000}, {"width", 640}, {"height", 360}},
+                    {{"id", "vb"}, {"type", "video"}, {"path", main_b}, {"duration", 4000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "sv_a"}, {"material_id", "va"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}}
+                })}}
+            })}
+        };
+        write_json_local(src_dir / "draft_content.json", draft);
+        write_json_local(src_dir / "draft_meta_info.json", {
+            {"draft_id", "SRC_DRAFT_ID_NP"}, {"draft_fold_path", path_to_generic_utf8(src_dir)},
+            {"draft_root_path", path_to_generic_utf8(src_dir.parent_path())}, {"draft_name", "NonPrimary"},
+            {"draft_materials", nlohmann::json::array({{{"type", 0}, {"value", nlohmann::json::array()}}})}
+        });
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        for (auto& a : p.assets) {
+            if (a.path == main_a) a.path = "C:/t11_b_media/NEW_main_a_changed.mp4";
+        }
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_nonprimary" / "ExportedName.capcut");
+        const auto ex = export_capcut_project(p, opts);
+        const nlohmann::json meta_out = ex.ok ? read_json_local(fs::path(utf8_to_path(opts.output_path)) / "draft_meta_info.json") : nlohmann::json::object();
+        std::string got_path, got_preview, got_reverse, got_media;
+        if (ex.ok) {
+            const auto doc_out = read_json_local(fs::path(utf8_to_path(opts.output_path)) / "draft_content.json");
+            for (const auto& m : doc_out.at("materials").at("videos")) {
+                if (m.value("id", "") == "va") {
+                    got_path = m.value("path", std::string());
+                    got_preview = m.value("preview_path", std::string());
+                    got_reverse = m.value("reverse_path", std::string());
+                    got_media = m.value("media_path", std::string());
+                }
+            }
+        }
+        const std::string new_main_a = "C:/t11_b_media/NEW_main_a_changed.mp4";
+        check("CAPCUT_T11.non_primary_path_fields_not_bound_to_main_asset",
+            ex.ok && got_path == new_main_a && got_preview == preview_p && got_reverse == reverse_p && got_media == main_b,
+            "ok=" + std::to_string(ex.ok) + " main=" + got_path + " prev=" + got_preview + " rev=" + got_reverse + " media=" + got_media);
+
+        // B4 (meta identity) on same fixture: fold/root/name/draft_id target-specific, document.id preserved.
+        const fs::path out_dir = fs::path(utf8_to_path(opts.output_path));
+        const std::string m_fold = meta_out.value("draft_fold_path", std::string());
+        const std::string m_root = meta_out.value("draft_root_path", std::string());
+        const std::string m_name = meta_out.value("draft_name", std::string());
+        const std::string m_id = meta_out.value("draft_id", std::string());
+        std::string doc_id_out;
+        if (ex.ok) {
+            const auto doc_out = read_json_local(out_dir / "draft_content.json");
+            doc_id_out = doc_out.value("id", std::string());
+        }
+        check("CAPCUT_T11.export_meta_points_to_target_and_fresh_draft_id",
+            ex.ok && norm_path_str(utf8_to_path(m_fold)) == norm_path_str(out_dir) &&
+                norm_path_str(utf8_to_path(m_root)) == norm_path_str(out_dir.parent_path()) &&
+                m_name == "ExportedName" && m_id.size() >= 16 && m_id != "SRC_DRAFT_ID_NP" &&
+                doc_id_out == "SRC_DOC_NP",
+            "ok=" + std::to_string(ex.ok) + " fold=" + m_fold + " root=" + m_root + " name=" + m_name + " id=" + m_id + " docId=" + doc_id_out);
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.non_primary_path_fields_not_bound_to_main_asset", false, std::string("exception: ") + e.what());
+        check("CAPCUT_T11.export_meta_points_to_target_and_fresh_draft_id", false, std::string("exception: ") + e.what());
+    }
+
+    // B2: source hash mismatch skips stale disk pointers with explicit warning; score=0 location fallback rejected.
+    try {
+        const fs::path src_dir = tmp_root / "src_hash_change";
+        nlohmann::json draft = {
+            {"name", "HashSrc"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "vh"}, {"type", "video"}, {"path", "C:/t11_b_media/hash_main.mp4"}, {"duration", 2000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "s_keep"}, {"material_id", "vh"}, {"visible", false}, {"custom_path", "C:/t11_b_orig/payload_original.dat"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json_local(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        const nlohmann::json pkg = imp.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+        const std::string recorded_sha = pkg.value("sourceFileSha256", std::string());
+
+        // Mutate source on disk: shift array indices and change values so old JSON pointer hits different data.
+        nlohmann::json mutated = draft;
+        mutated["materials"]["videos"].push_back(nlohmann::json::object({{"id", "injected"}, {"type", "video"}, {"path", "C:/mutated/injected.mp4"}}));
+        mutated["materials"]["videos"][0] = mutated["materials"]["videos"][1];
+        mutated["tracks"][0]["segments"][0]["custom_path"] = "C:/mutated/WRONG_POINTER_VALUE.bin";
+        write_json_local(src_dir / "draft_content.json", mutated);
+
+        Project p = imp.document.project;
+        p.clips.clear();
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_hash_change");
+        const auto ex = export_capcut_project(p, opts);
+        std::string exported_raw;
+        if (ex.ok) {
+            std::ifstream in(fs::path(utf8_to_path(opts.output_path)) / "draft_content.json", std::ios::binary);
+            exported_raw.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        }
+        const bool has_src_changed_warn = has_warning_code(ex.report, "source_changed_since_import");
+        check("CAPCUT_T11.source_hash_change_skips_stale_disk_pointer",
+            ex.ok && recorded_sha.size() == 64 && has_src_changed_warn &&
+                exported_raw.find("C:/mutated/WRONG_POINTER_VALUE.bin") == std::string::npos &&
+                exported_raw.find("C:/mutated/injected.mp4") == std::string::npos,
+            "ok=" + std::to_string(ex.ok) + " shaLen=" + std::to_string(recorded_sha.size()) +
+            " warn=" + std::to_string(has_src_changed_warn) +
+            " leaked=" + std::to_string(exported_raw.find("C:/mutated/WRONG_POINTER_VALUE.bin") != std::string::npos));
+
+        // Direct restore_capcut_source_paths unit check for score=0 fallback (no pointer/innerPointer identity hit).
+        nlohmann::json path_map = nlohmann::json::object();
+        path_map["$dc_capcut_path:1"] = {
+            {"assetId", ""}, {"originalFileName", "fallback.bin"}, {"relativePath", "Resources/fallback.bin"},
+            {"locations", nlohmann::json::array({
+                {{"target", "document"}, {"pointer", "/tracks/1/segments/0/custom_path"}, {"assetId", ""}}
+            })}
+        };
+        nlohmann::json src_root = {
+            {"tracks", nlohmann::json::array({
+                {{"segments", nlohmann::json::array({{{"custom_path", "D:/track0_value.bin"}}})}},
+                {{"segments", nlohmann::json::array({{{"custom_path", "D:/should_not_use_zero_score.bin"}}})}}
+            })}
+        };
+        nlohmann::json target_root = {
+            {"tracks", nlohmann::json::array({{{"segments", nlohmann::json::array({{{"custom_path", "$dc_capcut_path:1"}}})}}})}
+        };
+        nlohmann::json restore_warnings = nlohmann::json::array();
+        capcut::CapCutPathRestoreOptions ro;
+        ro.path_map = &path_map;
+        ro.source_document = &src_root;
+        ro.draft_root = utf8_to_path("D:/orig_draft_root");
+        ro.warnings = &restore_warnings;
+        capcut::restore_capcut_source_paths(target_root, "document", ro);
+        const std::string restored_val = target_root.at("tracks").at(0).at("segments").at(0).value("custom_path", std::string());
+        check("CAPCUT_T11.location_fallback_rejects_non_pointer_match",
+            restored_val != "D:/should_not_use_zero_score.bin" && restored_val.find("fallback.bin") != std::string::npos,
+            "restored=" + restored_val);
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.source_hash_change_skips_stale_disk_pointer", false, std::string("exception: ") + e.what());
+        check("CAPCUT_T11.location_fallback_rejects_non_pointer_match", false, std::string("exception: ") + e.what());
+    }
+
+    // B3: missing/dangling asset_id or Solid/Shape/Transition clips must not bind arbitrary first bucket material.
+    try {
+        const fs::path src_dir = tmp_root / "src_unlinked_clip";
+        nlohmann::json draft = {
+            {"name", "ClipBind"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "va"}, {"type", "video"}, {"path", "C:/t11_b_media/a.mp4"}, {"duration", 2000000}, {"width", 640}, {"height", 360}},
+                    {{"id", "vb"}, {"type", "video"}, {"path", "C:/t11_b_media/b.mp4"}, {"duration", 2000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "s0"}, {"material_id", "va"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json_local(src_dir / "draft_content.json", draft);
+        const auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+
+        auto run_case = [&](const std::string& tag, Project p) {
+            CapCutExportOptions o;
+            o.output_path = path_to_generic_utf8(tmp_root / ("out_clip_bind_" + tag));
+            o.verify_roundtrip = true;
+            const auto ex = export_capcut_project(p, o);
+            return std::make_pair(ex, o.output_path);
+        };
+
+        Project p_deleted = imp.document.project;
+        const std::string del_asset_id = p_deleted.clips.at(0).asset_id.value_or("");
+        p_deleted.assets.erase(std::remove_if(p_deleted.assets.begin(), p_deleted.assets.end(), [&](const MediaAsset& a) { return a.id == del_asset_id; }), p_deleted.assets.end());
+        auto [r_del, dir_del] = run_case("deleted_asset", p_deleted);
+
+        Project p_ghost = imp.document.project;
+        Clip ghost;
+        ghost.id = "ghost_clip"; ghost.track_id = p_ghost.video_tracks.at(0).id; ghost.kind = ClipKind::Video;
+        ghost.asset_id = std::string("nonexistent-asset-uuid"); ghost.duration = 1.0;
+        p_ghost.clips.push_back(ghost);
+        auto [r_ghost, dir_ghost] = run_case("ghost_asset", p_ghost);
+
+        Project p_no_asset = imp.document.project;
+        Clip no_asset;
+        no_asset.id = "no_asset_clip"; no_asset.track_id = p_no_asset.video_tracks.at(0).id; no_asset.kind = ClipKind::Video;
+        no_asset.duration = 1.0;
+        p_no_asset.clips.push_back(no_asset);
+        auto [r_no, dir_no] = run_case("no_asset", p_no_asset);
+
+        Project p_solid = imp.document.project;
+        Clip solid;
+        solid.id = "solid_clip"; solid.track_id = p_solid.video_tracks.at(0).id; solid.kind = ClipKind::Solid;
+        solid.color = RGBA{1, 0, 0, 1}; solid.duration = 1.0;
+        if (!p_solid.assets.empty()) solid.asset_id = p_solid.assets.at(0).id;
+        p_solid.clips.push_back(solid);
+        auto [r_solid, dir_solid] = run_case("solid_kind", p_solid);
+
+        Project p_shape = imp.document.project;
+        Clip shape;
+        shape.id = "shape_clip"; shape.track_id = p_shape.video_tracks.at(0).id; shape.kind = ClipKind::Shape;
+        shape.duration = 1.0;
+        p_shape.clips.push_back(shape);
+        auto [r_shape, dir_shape] = run_case("shape_kind", p_shape);
+
+        const auto rejected_cleanly = [&](const CapCutExportResult& r, const std::string& d) {
+            return !r.ok && !r.error.empty() && !fs::exists(fs::path(utf8_to_path(d)));
+        };
+        check("CAPCUT_T11.missing_or_dangling_asset_clip_rejected_not_first_bucket",
+            rejected_cleanly(r_del, dir_del) && rejected_cleanly(r_ghost, dir_ghost) && rejected_cleanly(r_no, dir_no),
+            "del=" + std::to_string(r_del.ok) + " ghost=" + std::to_string(r_ghost.ok) + " no=" + std::to_string(r_no.ok));
+        check("CAPCUT_T11.solid_and_shape_clip_export_rejected_actionable",
+            rejected_cleanly(r_solid, dir_solid) && rejected_cleanly(r_shape, dir_shape),
+            "solidOk=" + std::to_string(r_solid.ok) + " shapeOk=" + std::to_string(r_shape.ok) +
+            " solidErr=" + r_solid.error.substr(0, 160));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.missing_or_dangling_asset_clip_rejected_not_first_bucket", false, std::string("exception: ") + e.what());
+        check("CAPCUT_T11.solid_and_shape_clip_export_rejected_actionable", false, std::string("exception: ") + e.what());
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+static void test_capcut_t11_phase_c(WgpuCompositor& gpu) {
+    (void)gpu;
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_t11_c_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+    auto write_json_local = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto write_bytes_local = [](const fs::path& p, const std::string& bytes) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    auto read_json_local = [](const fs::path& p) -> nlohmann::json {
+        std::ifstream in(p, std::ios::binary);
+        return nlohmann::json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+    };
+    auto read_raw_local = [](const fs::path& p) -> std::string {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto has_warn = [](const nlohmann::json& report, const std::string& code) {
+        for (const auto& w : report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == code) return true;
+        }
+        return false;
+    };
+
+    // C8 + C10 + E13: nested layout preserved, other timelines reported + warned, plaintext l0 == pass.
+    try {
+        const fs::path src_dir = tmp_root / "src_nested_multi";
+        nlohmann::json tl_main = {
+            {"id", "TL_MAIN_1"}, {"name", "Main TL"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "nv"}, {"type", "video"}, {"path", "C:/t11_c_media/nested_main.mp4"}, {"duration", 4000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "nvt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "nseg1"}, {"material_id", "nv"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}}
+                })}}
+            })}
+        };
+        write_json_local(src_dir / "Timelines" / "TL_MAIN_1" / "draft_content.json", tl_main);
+        nlohmann::json tl_other = tl_main;
+        tl_other["id"] = "TL_OTHER_2";
+        tl_other["name"] = "Timeline 02";
+        write_json_local(src_dir / "Timelines" / "TL_OTHER_2" / "draft_content.json", tl_other);
+        write_json_local(src_dir / "Timelines" / "project.json", {
+            {"id", "proj-nested-1"}, {"main_timeline_id", "TL_MAIN_1"}, {"version", 0},
+            {"timelines", nlohmann::json::array({
+                {{"id", "TL_MAIN_1"}, {"name", "Timeline 01"}, {"is_marked_delete", false}},
+                {{"id", "TL_OTHER_2"}, {"name", "Timeline 02"}, {"is_marked_delete", false}}
+            })}
+        });
+        // Root draft_content.json mirror exists as candidate but nested main is first priority.
+        write_json_local(src_dir / "draft_content.json", tl_main);
+        write_json_local(src_dir / "draft_meta_info.json", {
+            {"draft_id", "SRC_NESTED_DRAFT_ID"}, {"draft_fold_path", path_to_generic_utf8(src_dir)},
+            {"draft_materials", nlohmann::json::array({{{"type", 0}, {"value", nlohmann::json::array()}}})}
+        });
+
+        CapCutImportOptions imp_opts;
+        imp_opts.encrypted_mode = "plaintext_only";
+        const auto imp = import_capcut_project(path_to_generic_utf8(src_dir), imp_opts);
+        const std::string l0_plain = imp.report.value("encryption", nlohmann::json::object()).value("l0", std::string());
+        const nlohmann::json imp_other = imp.report.value("otherTimelines", nlohmann::json::array());
+
+        CapCutExportOptions ex_opts;
+        ex_opts.output_path = path_to_generic_utf8(tmp_root / "out_nested" / "NestedExported.capcut");
+        const auto ex = export_capcut_project(imp.document.project, ex_opts);
+        const fs::path out_dir = utf8_to_path(ex_opts.output_path);
+        const fs::path nested_main_path = out_dir / "Timelines" / "TL_MAIN_1" / "draft_content.json";
+        const fs::path ptr_path = out_dir / "Timelines" / "project.json";
+        bool ptr_consistent = false;
+        if (fs::exists(ptr_path)) {
+            const nlohmann::json ptr_out = read_json_local(ptr_path);
+            const std::string main_id = ptr_out.value("main_timeline_id", std::string());
+            ptr_consistent = (main_id == "TL_MAIN_1");
+            for (const auto& t : ptr_out.value("timelines", nlohmann::json::array())) {
+                const std::string tid = t.value("id", std::string());
+                if (tid.empty() || !fs::exists(out_dir / "Timelines" / utf8_to_path(tid) / "draft_content.json")) {
+                    ptr_consistent = false;
+                }
+            }
+        }
+        const bool main_nested_exists = fs::exists(nested_main_path) && fs::exists(out_dir / "draft_meta_info.json");
+        const std::string exported_raw = fs::exists(nested_main_path) ? read_raw_local(nested_main_path) : std::string();
+        const bool rt_ok = ex.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        bool has_tl2_unexported = false;
+        for (const auto& t : ex.report.value("unexportedTimelines", nlohmann::json::array())) {
+            if (t.value("id", std::string()) == "TL_OTHER_2") has_tl2_unexported = true;
+        }
+        bool reimported_main_nested = false;
+        if (fs::exists(ptr_path)) {
+            const auto re = import_capcut_project(path_to_generic_utf8(out_dir));
+            reimported_main_nested = re.report.value("sourceFile", std::string()).find("TL_MAIN_1") != std::string::npos &&
+                re.document.project.clips.size() == 1;
+        }
+        check("CAPCUT_T11.nested_layout_preserved_and_other_timelines_warned",
+            ex.ok && main_nested_exists && ptr_consistent && l0_plain == "pass" &&
+                imp_other.size() == 1 && imp_other.at(0).value("id", "") == "TL_OTHER_2" &&
+                has_tl2_unexported && has_warn(ex.report, "other_timelines_not_exported") &&
+                rt_ok && reimported_main_nested &&
+                exported_raw.find("$dc_capcut_path:") == std::string::npos &&
+                exported_raw.find("##_draftpath_placeholder_") == std::string::npos,
+            "exOk=" + std::to_string(ex.ok) + " mainNested=" + std::to_string(main_nested_exists) +
+            " ptr=" + std::to_string(ptr_consistent) + " l0=" + l0_plain +
+            " impOther=" + std::to_string(imp_other.size()) + " unexp=" + std::to_string(has_tl2_unexported) +
+            " warn=" + std::to_string(has_warn(ex.report, "other_timelines_not_exported")) +
+            " rt=" + std::to_string(rt_ok) + " reMain=" + std::to_string(reimported_main_nested) +
+            " repMainFile=" + ex.report.value("mainFile", std::string()));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.nested_layout_preserved_and_other_timelines_warned", false, std::string("exception: ") + e.what());
+    }
+
+    // C9: relative and placeholder paths in raw preserved fields resolve to original draft root absolute paths; missing ones warn.
+    try {
+        const fs::path src_dir = tmp_root / "src_rel_placeholder";
+        const std::string res_rel_bytes = "fake-video-bytes-for-t11c";
+        write_bytes_local(src_dir / "Resources" / "reverse_rel.mp4", res_rel_bytes);
+        const std::string main_abs = path_to_generic_utf8(src_dir / "Resources" / "main_abs.mp4");
+        write_bytes_local(src_dir / "Resources" / "main_abs.mp4", res_rel_bytes);
+        const std::string ph_str = "##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##\\Resources\\placeholder_res.bin";
+        nlohmann::json draft = {
+            {"name", "RelPh"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "rv"}, {"type", "video"}, {"path", main_abs}, {"reverse_path", "Resources/reverse_rel.mp4"},
+                     {"duration", 2000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()},
+                {"custom_resources", nlohmann::json::array({
+                    {{"id", "cr0"}, {"path", ph_str}, {"rel_res_path", "Resources/missing_ghost.bin"}}
+                })}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "rvt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "rseg"}, {"material_id", "rv"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json_local(src_dir / "draft_content.json", draft);
+        const auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_rel_placeholder");
+        opts.verify_roundtrip = true;
+        const auto ex = export_capcut_project(p, opts);
+        std::string raw_doc, got_reverse, got_ph, got_missing;
+        if (ex.ok) {
+            raw_doc = read_raw_local(fs::path(utf8_to_path(opts.output_path)) / ex.report.value("mainFile", std::string("draft_content.json")));
+            const nlohmann::json doc = nlohmann::json::parse(raw_doc);
+            for (const auto& m : doc.at("materials").at("videos")) got_reverse = m.value("reverse_path", std::string());
+            for (const auto& m : doc.at("materials").at("custom_resources")) {
+                got_ph = m.value("path", std::string());
+                got_missing = m.value("rel_res_path", std::string());
+            }
+        }
+        const fs::path expected_reverse = fs::weakly_canonical(src_dir / "Resources" / "reverse_rel.mp4", ec);
+        const bool reverse_ok = capcut::is_local_absolute_path(got_reverse) &&
+            fs::exists(utf8_to_path(got_reverse)) &&
+            path_to_generic_utf8(fs::weakly_canonical(utf8_to_path(got_reverse), ec)) == path_to_generic_utf8(expected_reverse);
+        const bool ph_ok = capcut::is_local_absolute_path(got_ph) &&
+            got_ph.find("##_draftpath_placeholder_") == std::string::npos &&
+            got_ph.find(path_to_generic_utf8(src_dir)) != std::string::npos;
+        const bool missing_ok = capcut::is_local_absolute_path(got_missing) &&
+            got_missing.find(path_to_generic_utf8(src_dir)) != std::string::npos &&
+            (has_warn(ex.report, "source_resource_missing_on_disk") || has_warn(ex.report, "unresolved_relative_resource"));
+        check("CAPCUT_T11.relative_and_placeholder_paths_resolved_to_source_root",
+            ex.ok && !raw_doc.empty() && raw_doc.find("##_draftpath_placeholder_") == std::string::npos &&
+                reverse_ok && ph_ok && missing_ok &&
+                ex.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "exOk=" + std::to_string(ex.ok) + " revOk=" + std::to_string(reverse_ok) +
+            " phOk=" + std::to_string(ph_ok) + " missOk=" + std::to_string(missing_ok) +
+            " gotRev=" + got_reverse + " gotPh=" + got_ph + " gotMiss=" + got_missing +
+            " rt=" + std::to_string(ex.report.value("roundtrip", nlohmann::json::object()).value("ok", false)));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.relative_and_placeholder_paths_resolved_to_source_root", false, std::string("exception: ") + e.what());
+    }
+
+    // C11: all tracks sorted by (start,id); new captions placed on mapped source text track (not first).
+    try {
+        const fs::path src_dir = tmp_root / "src_sort_and_tracks";
+        nlohmann::json draft = {
+            {"name", "SortTracks"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "va"}, {"type", "video"}, {"path", "C:/t11_c_media/a.mp4"}, {"duration", 4000000}, {"width", 640}, {"height", 360}},
+                    {{"id", "vb"}, {"type", "video"}, {"path", "C:/t11_c_media/b.mp4"}, {"duration", 4000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"texts", nlohmann::json::array({
+                    {{"id", "ta"}, {"type", "text"}, {"font_size", 30}, {"text_color", "#FFFFFFFF"}, {"content", "{\"text\":\"First\"}"}},
+                    {{"id", "tb"}, {"type", "text"}, {"font_size", 30}, {"text_color", "#FFFFFFFF"}, {"content", "{\"text\":\"Second\"}"}}
+                })},
+                {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "s1"}, {"material_id", "va"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}},
+                    {{"id", "s2"}, {"material_id", "vb"}, {"target_timerange", {{"start", 1000000}, {"duration", 1000000}}}}
+                })}},
+                {{"id", "src_text_a"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "st_a"}, {"material_id", "ta"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}},
+                {{"id", "src_text_b"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "st_b"}, {"material_id", "tb"}, {"target_timerange", {{"start", 1000000}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json_local(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        // Reverse model times so original segment array positions become out of chronological order.
+        for (auto& c : p.clips) {
+            if (c.id == "s1") c.start = 5.0;
+            if (c.id == "s2") c.start = 0.5;
+        }
+        // Add a brand new valid clip with start earlier than everything else (appended after existing segments by exporter).
+        Clip extra_clip;
+        extra_clip.id = "zz_new_early_clip"; extra_clip.track_id = p.video_tracks.at(0).id; extra_clip.kind = ClipKind::Video;
+        extra_clip.asset_id = p.clips.at(0).asset_id; extra_clip.start = 0.1; extra_clip.duration = 0.5;
+        p.clips.push_back(extra_clip);
+        // New caption explicitly mapped to source text track src_text_b via extra_fields trackId.
+        CaptionOverride new_cap_b;
+        new_cap_b.id = "new_cap_b"; new_cap_b.time = 0.2; new_cap_b.end = 0.9; new_cap_b.text = "OnTrackB";
+        new_cap_b.extra_fields = nlohmann::json{{"trackId", "src_text_b"}};
+        p.captions->overrides.push_back(new_cap_b);
+
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_sort_and_tracks");
+        const auto ex = export_capcut_project(p, opts);
+        bool all_tracks_sorted = ex.ok;
+        bool new_cap_on_b = false;
+        if (ex.ok) {
+            const std::string main_rel = ex.report.value("mainFile", std::string("draft_content.json"));
+            const nlohmann::json doc_out = read_json_local(fs::path(utf8_to_path(opts.output_path)) / main_rel);
+            for (const auto& t : doc_out.value("tracks", nlohmann::json::array())) {
+                const auto& segs = t.value("segments", nlohmann::json::array());
+                const std::string ttype = t.value("type", std::string());
+                std::string prev_key;
+                for (const auto& s : segs) {
+                    const int64_t st = s.value("target_timerange", nlohmann::json::object()).value("start", int64_t(0));
+                    const std::string key = (st < 0 ? "0" : (st < 100000000 ? std::string(15 - std::to_string(st).size(), '0') + std::to_string(st) : std::to_string(st))) + "|" + s.value("id", std::string());
+                    if (!prev_key.empty() && key < prev_key) all_tracks_sorted = false;
+                    prev_key = key;
+                    (void)ttype;
+                }
+            }
+            for (const auto& t : doc_out.value("tracks", nlohmann::json::array())) {
+                if (t.value("type", "") != "text") continue;
+                for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                    const std::string mid = s.value("material_id", std::string());
+                    for (const auto& tm : doc_out.value("materials", nlohmann::json::object()).value("texts", nlohmann::json::array())) {
+                        if (tm.value("id", std::string()) == mid) {
+                            const std::string cj = tm.value("content", std::string());
+                            if (cj.find("OnTrackB") != std::string::npos && t.value("id", std::string()) == "src_text_b") {
+                                new_cap_on_b = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        check("CAPCUT_T11.segments_sorted_and_new_caption_on_source_track",
+            ex.ok && all_tracks_sorted && new_cap_on_b && ex.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "ok=" + std::to_string(ex.ok) + " sorted=" + std::to_string(all_tracks_sorted) +
+            " capOnB=" + std::to_string(new_cap_on_b) + " rt=" + std::to_string(ex.report.value("roundtrip", nlohmann::json::object()).value("ok", false)) +
+            " err=" + ex.error.substr(0, 200));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.segments_sorted_and_new_caption_on_source_track", false, std::string("exception: ") + e.what());
+    }
+
+    // C11b: new effect segment placed on source mapped effect track rather than first effect track of type.
+    try {
+        fs::path fixtures;
+        for (const auto& base : {fs::current_path(), fs::current_path().parent_path()}) {
+            const fs::path cand = base / "samples" / "cases" / "capcut" / "fixtures";
+            if (fs::exists(cand / "video_effect_vhs_and_bgm_volume" / "draft_content.json")) { fixtures = cand; break; }
+        }
+        nlohmann::json src_doc = read_json_local(fixtures / "video_effect_vhs_and_bgm_volume" / "draft_content.json");
+        std::string orig_effect_track_id;
+        size_t orig_effect_ti = src_doc.at("tracks").size();
+        for (size_t i = 0; i < src_doc.at("tracks").size(); ++i) {
+            if (src_doc.at("tracks").at(i).value("type", "") == "effect") {
+                orig_effect_track_id = src_doc.at("tracks").at(i).value("id", std::string());
+                orig_effect_ti = i;
+                break;
+            }
+        }
+        const auto& orig_fx_segs = src_doc.at("tracks").at(orig_effect_ti).at("segments");
+        const size_t orig_fx_seg_count = orig_fx_segs.size();
+        nlohmann::json decoy_track = {
+            {"id", "decoy_effect_track_first"}, {"type", "effect"}, {"name", "decoy"},
+            {"flag", 0}, {"attribute", 0}, {"segments", nlohmann::json::array()}
+        };
+        src_doc["tracks"].insert(src_doc["tracks"].begin() + static_cast<std::ptrdiff_t>(orig_effect_ti), decoy_track);
+
+        const fs::path src_dir = tmp_root / "src_fx_track_map";
+        write_json_local(src_dir / "draft_content.json", src_doc);
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        // Add a second distinct enabled vhs_tape fx item on the carrier clip that is not represented by original segment id.
+        bool added_fx = false;
+        for (auto& c : p.clips) {
+            if (c.fx_stack.has_value() && !c.fx_stack->empty()) {
+                ClipFxItem extra_fx = (*c.fx_stack)[0];
+                extra_fx.id = "new_fx_not_in_source";
+                extra_fx.enabled = true;
+                extra_fx.intensity = std::min(1.0, extra_fx.intensity + 0.1);
+                c.fx_stack->push_back(extra_fx);
+                added_fx = true;
+                break;
+            }
+        }
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_fx_track_map");
+        const auto ex = export_capcut_project(p, opts);
+        bool decoy_empty = false, source_track_has_new_seg = false;
+        if (ex.ok) {
+            const std::string main_rel = ex.report.value("mainFile", std::string("draft_content.json"));
+            const nlohmann::json doc_out = read_json_local(fs::path(utf8_to_path(opts.output_path)) / main_rel);
+            for (const auto& t : doc_out.value("tracks", nlohmann::json::array())) {
+                const std::string tid = t.value("id", std::string());
+                if (tid == "decoy_effect_track_first") decoy_empty = t.value("segments", nlohmann::json::array()).empty();
+                if (tid == orig_effect_track_id) {
+                    source_track_has_new_seg = (t.value("segments", nlohmann::json::array()).size() > orig_fx_seg_count);
+                }
+            }
+        }
+        check("CAPCUT_T11.new_effect_segment_mapped_to_source_effect_track",
+            added_fx && ex.ok && decoy_empty && source_track_has_new_seg,
+            "added=" + std::to_string(added_fx) + " exOk=" + std::to_string(ex.ok) +
+            " decoyEmpty=" + std::to_string(decoy_empty) + " srcHasNew=" + std::to_string(source_track_has_new_seg) +
+            " err=" + ex.error.substr(0, 200));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.new_effect_segment_mapped_to_source_effect_track", false, std::string("exception: ") + e.what());
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+static void test_capcut_t11_phase_e(WgpuCompositor& gpu) {
+    (void)gpu;
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_t11_e_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+    auto write_json_local = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto read_json_local = [](const fs::path& p) -> nlohmann::json {
+        std::ifstream in(p, std::ios::binary);
+        return nlohmann::json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+    };
+    auto read_text_local = [](const fs::path& p) -> std::string {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    // E15: color array dimension preserved (3 stays 3, 4 stays 4).
+    try {
+        const fs::path src_dir = tmp_root / "src_color_dim";
+        nlohmann::json draft = {
+            {"name", "ColorDim"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array()}, {"audios", nlohmann::json::array()},
+                {"texts", nlohmann::json::array({
+                    {{"id", "tc"}, {"type", "text"}, {"font_size", 30}, {"text_color", nlohmann::json::array({1.0, 0.5, 0.0})},
+                     {"border_color", nlohmann::json::array({0.1, 0.2, 0.3, 1.0})}, {"content", "{\"text\":\"ColorArr\"}"}}
+                })}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "sc"}, {"material_id", "tc"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}}
+                })}}
+            })}
+        };
+        write_json_local(src_dir / "draft_content.json", draft);
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        for (auto& ov : p.captions->overrides) {
+            if (!ov.style.has_value()) ov.style = CaptionStyle{};
+            ov.style->text_color = RGBA{0.2, 0.4, 0.6, 0.8};
+            ov.style->outline = true;
+            ov.style->outline_width = 2.5;
+            ov.style->outline_color = RGBA{0.5, 0.5, 0.5, 0.9};
+        }
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "out_color_dim");
+        const auto ex = export_capcut_project(p, opts);
+        size_t tc_len = 0, bc_len = 0;
+        if (ex.ok) {
+            const auto doc = read_json_local(fs::path(utf8_to_path(opts.output_path)) / ex.report.value("mainFile", std::string("draft_content.json")));
+            for (const auto& m : doc.at("materials").at("texts")) {
+                if (m.value("id", "") == "tc") {
+                    tc_len = m.value("text_color", nlohmann::json()).is_array() ? m.at("text_color").size() : 0;
+                    bc_len = m.value("border_color", nlohmann::json()).is_array() ? m.at("border_color").size() : 0;
+                }
+            }
+        }
+        check("CAPCUT_T11.color_array_dimension_3_and_4_preserved",
+            ex.ok && tc_len == 3 && bc_len == 4,
+            "ok=" + std::to_string(ex.ok) + " tcLen=" + std::to_string(tc_len) + " bcLen=" + std::to_string(bc_len));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.color_array_dimension_3_and_4_preserved", false, std::string("exception: ") + e.what());
+    }
+
+    // E15b: encrypt_capcut_file_isolated default must not overwrite existing target; atomic write leaves no temp files.
+    try {
+#ifdef _WIN32
+        wchar_t exe_buf[MAX_PATH * 2]{};
+        GetModuleFileNameW(nullptr, exe_buf, MAX_PATH * 2);
+        const fs::path self_exe = fs::path(std::wstring(exe_buf));
+        auto set_env = [](const char* k, const std::string& v) { _putenv_s(k, v.c_str()); };
+#else
+        const fs::path self_exe = fs::read_symlink("/proc/self/exe", ec);
+        auto set_env = [](const char* k, const std::string& v) { setenv(k, v.c_str(), 1); };
+#endif
+        const fs::path fake_engine = tmp_root / "fake_engine";
+        fs::create_directories(fake_engine, ec);
+        {
+            std::ofstream dll(fake_engine / "videoeditor.dll", std::ios::binary | std::ios::trunc);
+            dll << "dummy-not-loaded";
+        }
+        set_env("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "copy");
+        set_env("DIRECTCUT_SELFTEST_FAKE_COPY_SOURCE", "");
+
+        capcut::CapCutCryptoRequest req;
+        req.mode = "auto";
+        req.adapter_path = path_to_generic_utf8(self_exe);
+        req.engine_dir = path_to_generic_utf8(fake_engine);
+        req.timeout_ms = 15000;
+
+        const fs::path plain_file = tmp_root / "plain_encrypt_input.json";
+        const nlohmann::json pj = {{"hello", "encrypt"}};
+        write_json_local(plain_file, pj);
+        const fs::path target_file = tmp_root / "existing_target.json";
+        const std::string sentinel = "ORIGINAL_SENTINEL_BYTES_MUST_NOT_BE_OVERWRITTEN";
+        {
+            std::ofstream out(target_file, std::ios::binary | std::ios::trunc);
+            out << sentinel;
+        }
+        const auto r_blocked = capcut::encrypt_capcut_file_isolated(plain_file, target_file, req);
+        const bool target_untouched = read_text_local(target_file) == sentinel;
+        const fs::path fresh_target = tmp_root / "fresh_target.json";
+        const auto r_fresh = capcut::encrypt_capcut_file_isolated(plain_file, fresh_target, req);
+        const auto r_explicit_over = capcut::encrypt_capcut_file_isolated(plain_file, target_file, req, true);
+        const bool explicit_over_ok = r_explicit_over.ok &&
+            (fs::exists(target_file) && nlohmann::json::parse(read_text_local(target_file)) == pj);
+        bool no_tmp_files = true;
+        for (const auto& entry : fs::directory_iterator(tmp_root, ec)) {
+            if (entry.path().filename().string().find(".tmp-") != std::string::npos) no_tmp_files = false;
+        }
+        set_env("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "");
+        check("CAPCUT_T11.encrypt_default_no_overwrite_atomic",
+            !r_blocked.ok && target_untouched && r_fresh.ok && explicit_over_ok && r_fresh.temp_dir_cleaned && no_tmp_files &&
+                (fs::exists(fresh_target) && nlohmann::json::parse(read_text_local(fresh_target)) == pj),
+            "blockedOk=" + std::to_string(r_blocked.ok) + " untouched=" + std::to_string(target_untouched) +
+            " freshOk=" + std::to_string(r_fresh.ok) + " overOk=" + std::to_string(explicit_over_ok) +
+            " cleaned=" + std::to_string(r_fresh.temp_dir_cleaned) +
+            " noTmp=" + std::to_string(no_tmp_files) + " msg=" + r_blocked.message.substr(0, 160));
+    } catch (const std::exception& e) {
+#ifdef _WIN32
+        _putenv_s("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "");
+#endif
+        check("CAPCUT_T11.encrypt_default_no_overwrite_atomic", false, std::string("exception: ") + e.what());
+    }
+
+    // E13: plaintext nested normal selection l0=pass vs real fallback to root l0=degraded.
+    try {
+        const fs::path root_pass = tmp_root / "l0_pass_src";
+        nlohmann::json tl = {
+            {"id", "tl1"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {{"videos", nlohmann::json::array()}, {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}}},
+            {"tracks", nlohmann::json::array()}
+        };
+        write_json_local(root_pass / "Timelines" / "tl1" / "draft_content.json", tl);
+        write_json_local(root_pass / "Timelines" / "project.json", {{"main_timeline_id", "tl1"}});
+        write_json_local(root_pass / "draft_content.json", tl);
+        CapCutImportOptions po; po.encrypted_mode = "plaintext_only";
+        const auto imp_pass = import_capcut_project(path_to_generic_utf8(root_pass), po);
+
+        const fs::path root_fb = tmp_root / "l0_fallback_src";
+        write_json_local(root_fb / "Timelines" / "tl1" / "draft_content.json", {{"broken", true}});
+        write_json_local(root_fb / "Timelines" / "project.json", {{"main_timeline_id", "tl1"}});
+        write_json_local(root_fb / "draft_content.json", tl);
+        const auto imp_fb = import_capcut_project(path_to_generic_utf8(root_fb), po);
+
+        check("CAPCUT_T11.plaintext_multitimeline_l0_pass_vs_real_fallback_degraded",
+            imp_pass.report.value("encryption", nlohmann::json::object()).value("l0", std::string()) == "pass" &&
+                imp_fb.report.value("encryption", nlohmann::json::object()).value("l0", std::string()) == "degraded" &&
+                imp_fb.report.value("sourceFile", std::string()).find("Timelines") == std::string::npos,
+            "passL0=" + imp_pass.report.value("encryption", nlohmann::json::object()).value("l0", std::string()) +
+            " fbL0=" + imp_fb.report.value("encryption", nlohmann::json::object()).value("l0", std::string()));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T11.plaintext_multitimeline_l0_pass_vs_real_fallback_degraded", false, std::string("exception: ") + e.what());
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+
+static void test_capcut_t12_suite(WgpuCompositor& gpu) {
+    (void)gpu;
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_t12_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+    auto write_json_local = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto read_json_local = [](const fs::path& p) -> nlohmann::json {
+        std::ifstream in(p, std::ios::binary);
+        return nlohmann::json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+    };
+    auto has_warn = [](const nlohmann::json& report, const std::string& code) {
+        for (const auto& w : report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == code) return true;
+        }
+        return false;
+    };
+
+    // T12 inner-only fallback must not cross outer content containers without matching outer pointer or stable material identity.
+    try {
+        nlohmann::json path_map = nlohmann::json::object();
+        path_map["$dc_capcut_path:1"] = {
+            {"assetId", ""}, {"originalFileName", "fallback_inner.bin"}, {"relativePath", "Resources/fallback_inner.bin"},
+            {"locations", nlohmann::json::array({
+                {{"target", "document"}, {"pointer", "/tracks/0/segments/0/content_json"}, {"innerPointer", "/path"},
+                 {"assetId", ""}, {"segmentId", "seg0"}, {"subPointer", "/content_json"}}
+            })}
+        };
+        path_map["$dc_capcut_path:2"] = {
+            {"assetId", ""}, {"originalFileName", "fallback_mat.bin"}, {"relativePath", "Resources/fallback_mat.bin"},
+            {"locations", nlohmann::json::array({
+                {{"target", "document"}, {"pointer", "/materials/videos/0/content_json"}, {"innerPointer", "/path"},
+                 {"assetId", ""}, {"materialId", "matX"}, {"materialBucket", "videos"}, {"subPointer", "/content_json"}}
+            })}
+        };
+        const std::string inner_a = "C:/src/container_a_inner_path.bin";
+        const std::string inner_x = "C:/src/container_matx_inner_path.bin";
+        auto make_container = [](const std::string& p) {
+            return nlohmann::json{{"path", p}}.dump();
+        };
+        nlohmann::json seg0 = {{"id", "seg0"}, {"content_json", make_container("C:/current/seg0_path.bin")}};
+        nlohmann::json seg1 = {{"id", "seg1"}, {"content_json", std::string("{\"path\":\"$dc_capcut_path:1\"}")}};
+        nlohmann::json track0 = {{"id", "vt"}, {"segments", nlohmann::json::array({seg0, seg1})}};
+        nlohmann::json v0 = {{"id", "matOther"}, {"content_json", make_container("C:/current/other_mat_path.bin")}};
+        nlohmann::json v1 = {{"id", "matX"}, {"content_json", std::string("{\"path\":\"$dc_capcut_path:2\"}")}};
+        nlohmann::json current_doc = {
+            {"tracks", nlohmann::json::array({track0})},
+            {"materials", {{"videos", nlohmann::json::array({v0, v1})}}}
+        };
+        nlohmann::json s_seg0 = {{"id", "seg0"}, {"content_json", make_container(inner_a)}};
+        nlohmann::json s_seg1 = {{"id", "seg1"}, {"content_json", make_container("C:/src/container_b_original.bin")}};
+        nlohmann::json s_track0 = {{"id", "vt"}, {"segments", nlohmann::json::array({s_seg0, s_seg1})}};
+        nlohmann::json s_mat0 = {{"id", "matX"}, {"content_json", make_container(inner_x)}};
+        nlohmann::json source_doc = {
+            {"tracks", nlohmann::json::array({s_track0})},
+            {"materials", {{"videos", nlohmann::json::array({s_mat0})}}}
+        };
+        nlohmann::json target_root = {
+            {"tracks", current_doc.at("tracks")},
+            {"materials", current_doc.at("materials")}
+        };
+        nlohmann::json warnings = nlohmann::json::array();
+        capcut::CapCutPathRestoreOptions ro;
+        ro.path_map = &path_map;
+        ro.source_document = &source_doc;
+        ro.current_document = &target_root;
+        ro.draft_root = utf8_to_path("D:/t12_draft_root");
+        ro.warnings = &warnings;
+        capcut::restore_capcut_source_paths(target_root, "document", ro);
+
+        std::string seg1_inner_restored;
+        try { seg1_inner_restored = nlohmann::json::parse(target_root.at("tracks").at(0).at("segments").at(1).value("content_json", std::string())).value("path", std::string()); } catch (...) {}
+        std::string mat_restored;
+        try { mat_restored = nlohmann::json::parse(target_root.at("materials").at("videos").at(1).value("content_json", std::string())).value("path", std::string()); } catch (...) {}
+        const std::string expected_safe_fallback = path_to_generic_utf8(capcut::expand_draft_path(utf8_to_path("D:/t12_draft_root"), "Resources/fallback_inner.bin"));
+        check("CAPCUT_T12.inner_only_fallback_requires_outer_or_material_identity",
+            seg1_inner_restored != inner_a && seg1_inner_restored == expected_safe_fallback && mat_restored == inner_x,
+            "seg1=" + seg1_inner_restored + " expectedFallback=" + expected_safe_fallback + " mat=" + mat_restored);
+    } catch (const std::exception& e) {
+        check("CAPCUT_T12.inner_only_fallback_requires_outer_or_material_identity", false, std::string("exception: ") + e.what());
+    }
+
+    // T12 replace union schema, string/bool replace operations and extra_fields flat bag contract.
+    try {
+        nlohmann::json set_cap_tool;
+        for (const auto& sv : mcp_ssot::kSsotAllToolDefinitionJsons) {
+            const auto parsed = nlohmann::json::parse(sv);
+            if (parsed.value("name", std::string()) == "set_captions") { set_cap_tool = parsed; break; }
+        }
+        const nlohmann::json replace_type = set_cap_tool.value("inputSchema", nlohmann::json::object())
+            .value("properties", nlohmann::json::object()).value("replace", nlohmann::json::object()).value("type", nlohmann::json());
+        bool union_type_ok = replace_type.is_array();
+        if (union_type_ok) {
+            std::set<std::string> types;
+            for (const auto& v : replace_type) if (v.is_string()) types.insert(v.get<std::string>());
+            union_type_ok = types.count("string") > 0 && types.count("boolean") > 0;
+        }
+
+        Project p = Project::make_default();
+        p.captions = CaptionTrack{};
+        CaptionOverride o1; o1.id = "r1"; o1.time = 0.0; o1.end = 2.0; o1.text = "Alpha";
+        p.captions->overrides = {o1};
+        DecoderPool pool(2);
+        McpEngine eng(pool, gpu);
+        eng.load_project(p);
+        auto parse_tool = [](const nlohmann::json& resp) -> nlohmann::json {
+            return nlohmann::json::parse(resp.at("content").at(0).at("text").get<std::string>());
+        };
+        const auto rep_str = eng.call_tool("set_captions", {{"action", "edit_overrides"}, {"operation", "find_replace"}, {"find", "Alpha"}, {"replace", "Beta"}});
+        const auto rep_bool = eng.call_tool("set_captions", {
+            {"replace", true},
+            {"overrides", nlohmann::json::array({
+                {{"at", 1.0}, {"end", 2.0}, {"id", "flat1"}, {"text", "FlatTest"},
+                 {"customFlatKey", {{"v", 7}}}, {"extra_fields", {{"extraBagKey", "fromBag"}}}}
+            })}
+        });
+        const nlohmann::json rep_bool_j = parse_tool(rep_bool);
+        bool flat_bag_ok = false;
+        for (const auto& item : rep_bool_j.value("captions", nlohmann::json::object()).value("overrides", nlohmann::json::array())) {
+            if (item.value("id", std::string()) == "flat1") {
+                flat_bag_ok = item.value("customFlatKey", nlohmann::json::object()).value("v", 0) == 7 &&
+                    item.value("extraBagKey", std::string()) == "fromBag" && !item.contains("extra_fields");
+            }
+        }
+        check("CAPCUT_T12.replace_union_schema_and_extra_fields_flat_contract",
+            union_type_ok && !rep_str.value("isError", true) && !rep_bool.value("isError", true) && flat_bag_ok,
+            "unionType=" + std::to_string(union_type_ok) + " strOk=" + std::to_string(!rep_str.value("isError", true)) +
+            " boolOk=" + std::to_string(!rep_bool.value("isError", true)) + " flatBag=" + std::to_string(flat_bag_ok));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T12.replace_union_schema_and_extra_fields_flat_contract", false, std::string("exception: ") + e.what());
+    }
+
+    // T12 unsupported ClipKind / unbound asset early error report includes variant and project counts.
+    try {
+        Project p = Project::make_default();
+        p.captions = CaptionTrack{};
+        CaptionOverride co; co.id = "pc1"; co.time = 0.0; co.end = 1.0; co.text = "Cap"; p.captions->overrides = {co};
+        MediaAsset a; a.id = "pa"; a.path = "C:/t12_assets/a.mp4"; a.name = "a.mp4"; a.kind = MediaKind::Video; a.duration = 2.0;
+        p.assets.push_back(a);
+        Clip good; good.id = "gclip"; good.track_id = p.video_tracks.at(0).id; good.kind = ClipKind::Video; good.asset_id = a.id; good.duration = 1.0;
+        Clip bad_kind; bad_kind.id = "solid_bad"; bad_kind.track_id = p.video_tracks.at(0).id; bad_kind.kind = ClipKind::Shape; bad_kind.duration = 1.0;
+        p.clips = {good, bad_kind};
+        CapCutExportOptions o1; o1.target_variant = "lv"; o1.output_path = path_to_generic_utf8(tmp_root / "t12_bad_kind");
+        const auto r1 = export_capcut_project(p, o1);
+        Project p_unbound = p;
+        p_unbound.clips = {good};
+        p_unbound.clips[0].asset_id = std::string("deleted-asset-id");
+        CapCutExportOptions o2; o2.target_variant = "cc"; o2.output_path = path_to_generic_utf8(tmp_root / "t12_unbound");
+        const auto r2 = export_capcut_project(p_unbound, o2);
+        check("CAPCUT_T12.unsupported_or_unbound_clip_report_has_variant_and_counts",
+            !r1.ok && r1.report.value("variant", std::string()) == "lv" &&
+                r1.report.value("clipCount", -1) == static_cast<int>(p.clips.size()) &&
+                r1.report.value("assetCount", -1) == static_cast<int>(p.assets.size()) &&
+                r1.report.value("captionCount", -1) == 1 &&
+                !r2.ok && r2.report.value("variant", std::string()) == "cc" &&
+                r2.report.value("clipCount", -1) == static_cast<int>(p_unbound.clips.size()) &&
+                r2.report.value("assetCount", -1) == static_cast<int>(p_unbound.assets.size()) &&
+                r2.report.value("captionCount", -1) == 1,
+            "r1 var=" + r1.report.value("variant", std::string()) + " cc=" + std::to_string(r1.report.value("clipCount", -1)) +
+            " r2 var=" + r2.report.value("variant", std::string()) + " cc=" + std::to_string(r2.report.value("clipCount", -1)));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T12.unsupported_or_unbound_clip_report_has_variant_and_counts", false, std::string("exception: ") + e.what());
+    }
+
+    // T12 Timelines/project.json import snapshot preferred on export; legacy missing-snapshot disk fallback warns source_changed_since_import.
+    try {
+        const fs::path src_dir = tmp_root / "src_tl_snapshot";
+        nlohmann::json doc = {
+            {"id", "TL_A"}, {"name", "TL A"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {{"videos", nlohmann::json::array()}, {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}}},
+            {"tracks", nlohmann::json::array()}
+        };
+        write_json_local(src_dir / "Timelines" / "TL_A" / "draft_content.json", doc);
+        const nlohmann::json ptr_src = {
+            {"id", "snap-project-id-1"}, {"main_timeline_id", "TL_A"}, {"config", {{"custom_flag", 77}}},
+            {"timelines", nlohmann::json::array({{{"id", "TL_A"}, {"name", "Timeline A"}}})}
+        };
+        write_json_local(src_dir / "Timelines" / "project.json", ptr_src);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        const nlohmann::json pkg = imp.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+        const bool snap_saved = pkg.value("timelinesProjectSnapshot", nlohmann::json::object()).value("id", std::string()) == "snap-project-id-1" &&
+            pkg.value("timelinesProjectSnapshot", nlohmann::json::object()).value("config", nlohmann::json::object()).value("custom_flag", 0) == 77;
+
+        write_json_local(src_dir / "Timelines" / "project.json", {
+            {"id", "disk-mutated-id"}, {"main_timeline_id", "WRONG_TL"}, {"config", {{"custom_flag", 999}}}
+        });
+        CapCutExportOptions oa; oa.output_path = path_to_generic_utf8(tmp_root / "out_tl_snapshot_a");
+        const auto ra = export_capcut_project(imp.document.project, oa);
+        const fs::path out_a = utf8_to_path(oa.output_path);
+        const nlohmann::json ptr_a = fs::exists(out_a / "Timelines" / "project.json") ? read_json_local(out_a / "Timelines" / "project.json") : nlohmann::json::object();
+        const bool snap_used = ptr_a.value("id", std::string()) == "snap-project-id-1" &&
+            ptr_a.value("config", nlohmann::json::object()).value("custom_flag", 0) == 77 &&
+            ptr_a.value("main_timeline_id", std::string()) == "TL_A" &&
+            fs::exists(out_a / "Timelines" / "TL_A" / "draft_content.json");
+
+        Project legacy_p = imp.document.project;
+        if (legacy_p.extra_fields.contains("capcutSource") && legacy_p.extra_fields.at("capcutSource").is_object()) {
+            legacy_p.extra_fields.at("capcutSource").erase("timelinesProjectSnapshot");
+        }
+        CapCutExportOptions ob; ob.output_path = path_to_generic_utf8(tmp_root / "out_tl_snapshot_b");
+        const auto rb = export_capcut_project(legacy_p, ob);
+        const fs::path out_b = utf8_to_path(ob.output_path);
+        const nlohmann::json ptr_b = fs::exists(out_b / "Timelines" / "project.json") ? read_json_local(out_b / "Timelines" / "project.json") : nlohmann::json::object();
+        const bool fallback_warned = has_warn(rb.report, "source_changed_since_import") &&
+            ptr_b.value("main_timeline_id", std::string()) == "TL_A" &&
+            fs::exists(out_b / "Timelines" / "TL_A" / "draft_content.json");
+        check("CAPCUT_T12.timelines_project_snapshot_preferred_and_fallback_warns",
+            snap_saved && ra.ok && snap_used && rb.ok && fallback_warned,
+            "snapSaved=" + std::to_string(snap_saved) + " snapUsed=" + std::to_string(snap_used) +
+            " idA=" + ptr_a.value("id", std::string()) + " fallbackWarn=" + std::to_string(fallback_warned) +
+            " mainB=" + ptr_b.value("main_timeline_id", std::string()));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T12.timelines_project_snapshot_preferred_and_fallback_warns", false, std::string("exception: ") + e.what());
+    }
+
+    // T12 open_project dryRun true lock: returns report and never mutates native model.
+    try {
+        const fs::path src_dir = tmp_root / "src_dryrun_lock";
+        write_json_local(src_dir / "draft_content.json", {
+            {"name", "DryTarget"}, {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {{"videos", nlohmann::json::array()}, {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}}},
+            {"tracks", nlohmann::json::array()}
+        });
+        DecoderPool pool(2);
+        McpEngine eng(pool, gpu);
+        Project keep = Project::make_default();
+        Clip c; c.id = "keep_clip"; c.track_id = keep.video_tracks.at(0).id; c.kind = ClipKind::Solid; c.duration = 2.0;
+        keep.clips.push_back(c);
+        eng.load_project(keep, "KeepTitle.room");
+        eng.set_playhead(1.25, false);
+        const auto dry = eng.call_tool("open_project", {{"path", path_to_generic_utf8(src_dir)}, {"dryRun", true}, {"sourceFormat", "capcut"}});
+        const auto dry_j = nlohmann::json::parse(dry.at("content").at(0).at("text").get<std::string>());
+        const Project after = eng.snapshot_project();
+        check("CAPCUT_T12.open_project_dryrun_leaves_native_model_untouched",
+            !dry.value("isError", true) && dry_j.value("dryRun", false) && dry_j.contains("importReport") &&
+                after.clips.size() == 1 && after.clips[0].id == "keep_clip",
+            "dryOk=" + std::to_string(dry_j.value("dryRun", false)) + " clipsAfter=" + std::to_string(after.clips.size()));
+    } catch (const std::exception& e) {
+        check("CAPCUT_T12.open_project_dryrun_leaves_native_model_untouched", false, std::string("exception: ") + e.what());
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+
+static void test_capcut_effect_v1_suite() {
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_selftest_capcut_effect_v1";
+    std::error_code tmp_ec;
+    fs::create_directories(tmp_dir, tmp_ec);
+    auto find_capcut_fixtures = []() -> fs::path {
+        std::error_code ec;
+        const std::array<fs::path, 2> starts = {fs::current_path(ec), fs::path(__FILE__).parent_path()};
+        for (const auto& origin : starts) {
+            fs::path dir = fs::absolute(origin, ec);
+            for (int up = 0; up < 8 && !dir.empty(); ++up) {
+                const fs::path candidate = dir / "samples" / "cases" / "capcut" / "fixtures";
+                if (fs::exists(candidate / "video_effect_vhs_and_bgm_volume" / "draft_content.json", ec)) {
+                    return fs::weakly_canonical(candidate, ec);
+                }
+                if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+                dir = dir.parent_path();
+            }
+        }
+        return {};
+    };
+    auto read_bytes = [](const fs::path& file) -> std::string {
+        std::ifstream in(file, std::ios::binary);
+        if (!in) return {};
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [](const fs::path& file, const std::string& text) -> bool {
+        std::error_code ec;
+        fs::create_directories(file.parent_path(), ec);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        return static_cast<bool>(out);
+    };
+    auto find_warning = [](const nlohmann::json& report, const std::string& code,
+                           const std::string& segment_id = "", const std::string& material_id = "") -> const nlohmann::json* {
+        if (!report.is_object() || !report.contains("warnings") || !report.at("warnings").is_array()) return nullptr;
+        for (const auto& item : report.at("warnings")) {
+            if (!item.is_object() || item.value("code", "") != code) continue;
+            if (!segment_id.empty() && item.value("segmentId", "") != segment_id) continue;
+            if (!material_id.empty() && item.value("materialId", "") != material_id) continue;
+            return &item;
+        }
+        return nullptr;
+    };
+    auto count_code = [](const nlohmann::json& report, const std::string& code) -> size_t {
+        size_t n = 0;
+        for (const auto& item : report.value("warnings", nlohmann::json::array())) {
+            if (item.value("code", "") == code) ++n;
+        }
+        return n;
+    };
+    auto find_fx = [](const Clip* clip, const std::string& kind) -> const ClipFxItem* {
+        if (!clip || !clip->fx_stack.has_value()) return nullptr;
+        for (const auto& fx : *clip->fx_stack) {
+            if (fx.kind == kind) return &fx;
+        }
+        return nullptr;
+    };
+    auto doc_has_track_type = [](const nlohmann::json& doc, const std::string& ttype) -> bool {
+        for (const auto& t : doc.value("tracks", nlohmann::json::array())) {
+            if (t.value("type", "") == ttype) return true;
+        }
+        return false;
+    };
+    const fs::path fixtures = find_capcut_fixtures();
+    const std::string kVhsId = "7583016187584417032";
+    const std::string kVintageId = "6706773528277946894";
+    const std::string kFadeInId = "6724916044072227332";
+    const std::string kFadeOutId = "6724919382104871427";
+
+    try {
+        const auto& entries = capcut::capcut_effect_registry();
+        bool fields_ok = entries.size() >= 4;
+        for (const auto& e : entries) {
+            fields_ok = fields_ok && !e.variant.empty() && !e.object_category.empty() && !e.effect_id.empty() &&
+                !e.resource_id.empty() && !e.name.empty() && !e.target_kind.empty() &&
+                (e.status == "approximate" || e.status == "native" || e.status == "unverified") &&
+                !e.evidence_fixture.empty();
+        }
+        const auto* vhs = capcut::find_capcut_effect_registry_entry("cc", "video_effect", kVhsId, kVhsId);
+        const auto* vin = capcut::find_capcut_effect_registry_entry("cc", "filter", kVintageId, kVintageId);
+        const auto* fin = capcut::find_capcut_effect_registry_entry("cc", "text_animation", kFadeInId, kFadeInId);
+        const auto* fout = capcut::find_capcut_effect_registry_entry("cc", "text_animation", kFadeOutId, kFadeOutId);
+        const bool exact_ok = vhs && vhs->target_kind == "vhs_tape" && vhs->status == "approximate" &&
+            vin && vin->target_kind == "sepia_vintage" && vin->status == "approximate" &&
+            fin && fin->target_kind == "fade_up" && fout && fout->target_kind == "fade_up";
+        const bool cross_ok =
+            capcut::find_capcut_effect_registry_entry("lv", "video_effect", kVhsId, kVhsId) == nullptr &&
+            capcut::find_capcut_effect_registry_entry("lv", "filter", kVintageId, kVintageId) == nullptr &&
+            capcut::find_capcut_effect_registry_entry("lv", "text_animation", kFadeInId, kFadeInId) == nullptr &&
+            capcut::find_capcut_effect_registry_entry("cc", "filter", kVhsId, kVhsId) == nullptr &&
+            capcut::find_capcut_effect_registry_entry("cc", "video_effect", kVintageId, kVintageId) == nullptr &&
+            capcut::find_capcut_effect_registry_entry("cc", "filter", kVintageId, "wrong-resource") == nullptr &&
+            capcut::find_capcut_effect_registry_entry("cc", "text_animation", kFadeInId, "7428455170477968646") == nullptr;
+        check("CAPCUT_EFFECT_V1.registry_exact_entries_and_cc_lv_isolation",
+              fields_ok && exact_ok && cross_ok,
+              "n=" + std::to_string(entries.size()) + " fields=" + std::to_string(fields_ok) +
+              " exact=" + std::to_string(exact_ok) + " cross=" + std::to_string(cross_ok));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.registry_exact_entries_and_cc_lv_isolation", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        const fs::path dir = fixtures / "video_effect_vhs_and_bgm_volume";
+        const fs::path file = dir / "draft_content.json";
+        const std::string before = read_bytes(file);
+        const std::string hash_before = compute_file_sha256_hex(path_to_generic_utf8(file));
+        const auto imp = import_capcut_project(path_to_generic_utf8(dir));
+        const auto imp2 = import_capcut_project(path_to_generic_utf8(dir));
+        const auto& p = imp.document.project;
+        const std::string mat_id = "DD832BCB-5F23-5ECC-AF2A-C6D5E279FC98";
+        const std::string seg_id = "2280DCD4-A6E0-5C48-904E-99396DD80A74";
+        const Clip* v1 = p.find_clip("33B4A0AA-3C5F-5520-87D0-B93047BDD14D");
+        const Clip* v2 = p.find_clip("DB2FEA1E-16EC-5F14-A256-99E38A5785CA");
+        const Clip* au = p.find_clip("DB1E469F-E47F-5970-B9C2-3659447C34D0");
+        const ClipFxItem* fx1 = find_fx(v1, "vhs_tape");
+        const ClipFxItem* fx2 = find_fx(v2, "vhs_tape");
+        const ClipFxItem* fx1_b = find_fx(imp2.document.project.find_clip("33B4A0AA-3C5F-5520-87D0-B93047BDD14D"), "vhs_tape");
+        size_t audio_fx_count = au && au->fx_stack.has_value() ? au->fx_stack->size() : 0;
+        const bool scope_ok = fx1 && fx2 &&
+            (v1->kind == ClipKind::Video || v1->kind == ClipKind::Image) &&
+            (v2->kind == ClipKind::Video || v2->kind == ClipKind::Image) &&
+            au->kind == ClipKind::Audio &&
+            audio_fx_count == 0 && find_fx(au, "vhs_tape") == nullptr;
+        const bool fx_ok = fx1 && fx2 && !fx1->id.empty() && fx1->id.find(mat_id) != std::string::npos &&
+            fx1->id == fx2->id && fx1_b && fx1->id == fx1_b->id &&
+            std::abs(fx1->intensity - 1.0) < 1e-9 && fx1->enabled;
+        const bool warn_ok = count_code(imp.report, "unsupported_track") == 0 &&
+            find_warning(imp.report, "unsupported_effect", seg_id) == nullptr &&
+            find_warning(imp.report, "unverified_effect_scope", seg_id) == nullptr;
+        const bool report_ok = imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("effects", -1) == 1 &&
+            imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("effectFxAttachments", -1) == 2 &&
+            imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("filters", -1) == 0 &&
+            imp.report.value("featureMatrix", nlohmann::json::object()).value("cc_vhs_horror", "") == "approximate";
+        const auto rt_doc = parse_room(serialize_room(imp.document));
+        const Clip* rt_v1 = rt_doc.project.find_clip("33B4A0AA-3C5F-5520-87D0-B93047BDD14D");
+        const ClipFxItem* rt_fx1 = find_fx(rt_v1, "vhs_tape");
+        const nlohmann::json& pkg = p.extra_fields.value("capcutSource", nlohmann::json::object());
+        const nlohmann::json& rt_pkg = rt_doc.project.extra_fields.value("capcutSource", nlohmann::json::object());
+        const bool preserved_ok = pkg.contains("document") && doc_has_track_type(pkg.at("document"), "effect") &&
+            rt_pkg == pkg && rt_fx1 && fx1 && rt_fx1->id == fx1->id &&
+            std::abs(rt_fx1->intensity - fx1->intensity) < 1e-9 &&
+            serialize_room(rt_doc) == serialize_room(rt_doc);
+        const bool hash_ok = read_bytes(file) == before &&
+            compute_file_sha256_hex(path_to_generic_utf8(file)) == hash_before;
+        check("CAPCUT_EFFECT_V1.real_vhs_fixture_scope_intensity_id_roundtrip_and_source_hash",
+              scope_ok && fx_ok && warn_ok && report_ok && preserved_ok && hash_ok,
+              "scope=" + std::to_string(scope_ok) + " fx=" + std::to_string(fx_ok) +
+              " warn=" + std::to_string(warn_ok) + " rep=" + std::to_string(report_ok) +
+              " pres=" + std::to_string(preserved_ok) + " hash=" + std::to_string(hash_ok) +
+              " audioFx=" + std::to_string(audio_fx_count));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.real_vhs_fixture_scope_intensity_id_roundtrip_and_source_hash", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        const fs::path dir = fixtures / "mask_circle_common_mask_and_vintage_filter";
+        const fs::path file = dir / "draft_content.json";
+        const std::string before = read_bytes(file);
+        const std::string hash_before = compute_file_sha256_hex(path_to_generic_utf8(file));
+        const auto imp = import_capcut_project(path_to_generic_utf8(dir));
+        const std::string mat_id = "BDF12766-20BF-5E6B-A00F-4EFA1A71F964";
+        const std::string seg_id = "6B9272F7-AF1B-5ECC-ABDF-4932AEABAB00";
+        const std::string vseg_id = "E4890F50-E083-50BF-9947-74845147E18C";
+        const Clip* vc = imp.document.project.find_clip(vseg_id);
+        const ClipFxItem* fx = find_fx(vc, "sepia_vintage");
+        const bool fx_ok = fx && fx->id.find(mat_id) != std::string::npos && !fx->id.empty() &&
+            std::abs(fx->intensity - 0.5) < 1e-9 && vc &&
+            (vc->kind == ClipKind::Video || vc->kind == ClipKind::Image) &&
+            vc->masks.has_value() && vc->masks->size() == 1;
+        const bool warn_ok = count_code(imp.report, "unsupported_track") == 0 &&
+            find_warning(imp.report, "unsupported_effect", seg_id) == nullptr &&
+            find_warning(imp.report, "unverified_effect_scope", seg_id) == nullptr;
+        const bool report_ok = imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("filters", -1) == 1 &&
+            imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("filterFxAttachments", -1) == 1 &&
+            imp.report.value("featureMatrix", nlohmann::json::object()).value("cc_vintage_filter", "") == "approximate";
+        const auto rt_doc = parse_room(serialize_room(imp.document));
+        const ClipFxItem* rt_fx = find_fx(rt_doc.project.find_clip(vseg_id), "sepia_vintage");
+        const auto& pkg = imp.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+        const auto& rt_pkg = rt_doc.project.extra_fields.value("capcutSource", nlohmann::json::object());
+        const bool rt_ok = rt_fx && fx && rt_fx->id == fx->id && rt_pkg == pkg &&
+            doc_has_track_type(rt_pkg.value("document", nlohmann::json::object()), "filter");
+        const bool hash_ok = read_bytes(file) == before &&
+            compute_file_sha256_hex(path_to_generic_utf8(file)) == hash_before;
+        check("CAPCUT_EFFECT_V1.real_vintage_fixture_unique_target_roundtrip",
+              fx_ok && warn_ok && report_ok && rt_ok && hash_ok,
+              "fx=" + std::to_string(fx_ok) + " warn=" + std::to_string(warn_ok) +
+              " rep=" + std::to_string(report_ok) + " rt=" + std::to_string(rt_ok) +
+              " hash=" + std::to_string(hash_ok) + " inten=" + (fx ? std::to_string(fx->intensity) : "none"));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.real_vintage_fixture_unique_target_roundtrip", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        const fs::path dir = fixtures / "text_range_keyword_and_animations";
+        const fs::path file = dir / "draft_content.json";
+        const std::string before = read_bytes(file);
+        const std::string hash_before = compute_file_sha256_hex(path_to_generic_utf8(file));
+        const auto imp = import_capcut_project(path_to_generic_utf8(dir));
+        const std::string anim_mat = "C81ABE10-A1CE-59D5-8EE1-8AFB7918623A";
+        const std::string text_seg = "F7BFC18C-F874-5902-88D3-F7E0BE67424E";
+        const bool has_ov = imp.document.project.captions.has_value() && imp.document.project.captions->overrides.size() == 1;
+        const auto& ov = has_ov ? imp.document.project.captions->overrides[0] : CaptionOverride{};
+        const bool motion_ok = has_ov && ov.style.has_value() && ov.style->motion.has_value() &&
+            *ov.style->motion == "fade_up" && ov.style_ranges.size() == 3;
+        const auto* timing_warn = find_warning(imp.report, "unverified_animation_timing", text_seg);
+        const bool warn_ok = timing_warn != nullptr && timing_warn->value("rawPreserved", false) &&
+            find_warning(imp.report, "unsupported_animation", text_seg, anim_mat) == nullptr &&
+            count_code(imp.report, "unsupported_animation") == 0;
+        const bool report_ok = imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("textAnimations", -1) == 2 &&
+            imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("textMotionCues", -1) == 1 &&
+            imp.report.value("featureMatrix", nlohmann::json::object()).value("cc_text_fade_animation", "") == "approximate";
+        const auto rt_doc = parse_room(serialize_room(imp.document));
+        const bool rt_ov = rt_doc.project.captions.has_value() && rt_doc.project.captions->overrides.size() == 1 &&
+            rt_doc.project.captions->overrides[0].style.has_value() &&
+            rt_doc.project.captions->overrides[0].style->motion.value_or("") == "fade_up" &&
+            rt_doc.project.captions->overrides[0].style_ranges.size() == 3;
+        const auto& pkg = imp.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+        const auto& rt_pkg = rt_doc.project.extra_fields.value("capcutSource", nlohmann::json::object());
+        const auto& saved_anims = pkg.at("document").at("materials").at("material_animations").at(0).at("animations");
+        const bool source_kept = saved_anims.size() == 2 &&
+            saved_anims.at(0).value("duration", 0) == 500000 && saved_anims.at(0).value("name", "") == "Fade In" &&
+            saved_anims.at(1).value("name", "") == "Fade Out" && rt_pkg == pkg;
+        const bool hash_ok = read_bytes(file) == before &&
+            compute_file_sha256_hex(path_to_generic_utf8(file)) == hash_before;
+        check("CAPCUT_EFFECT_V1.real_text_fade_motion_approximate_and_source_preserved",
+              motion_ok && warn_ok && report_ok && rt_ov && source_kept && hash_ok,
+              "motion=" + std::to_string(motion_ok) + " warn=" + std::to_string(warn_ok) +
+              " rep=" + std::to_string(report_ok) + " rt=" + std::to_string(rt_ov) +
+              " src=" + std::to_string(source_kept) + " hash=" + std::to_string(hash_ok));
+
+        const auto sticker_imp = import_capcut_project(path_to_generic_utf8(fixtures / "sticker_track_and_sticker_animations"));
+        bool sticker_no_motion = true;
+        if (sticker_imp.document.project.captions.has_value()) {
+            for (const auto& so : sticker_imp.document.project.captions->overrides) {
+                if (so.style.has_value() && so.style->motion.value_or("") == "fade_up") sticker_no_motion = false;
+            }
+        }
+        sticker_no_motion = sticker_no_motion &&
+            sticker_imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("textAnimations", -1) == 0;
+
+        const fs::path vdir = tmp_dir / "video_refs_fade_ids_not_applied";
+        const std::string fake_mp = path_to_generic_utf8(vdir / "fake.mp4");
+        write_text(vdir / "fake.mp4", "fake-video-bytes");
+        nlohmann::json vdraft = {
+            {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", fake_mp}, {"duration", 5000000}}})},
+                {"material_animations", nlohmann::json::array({{
+                    {"id", "anim-container-video"}, {"type", "sticker_animation"},
+                    {"animations", nlohmann::json::array({
+                        {{"id", kFadeInId}, {"resource_id", kFadeInId}, {"type", "in"}, {"start", 0}, {"duration", 500000}, {"name", "Fade In"}}
+                    })}
+                }})}
+            }},
+            {"tracks", nlohmann::json::array({{{"id", "tv"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                {{"id", "vseg"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 3000000}}},
+                 {"extra_material_refs", nlohmann::json::array({"anim-container-video"})}}
+            })}}})}
+        };
+        write_text(vdir / "draft_content.json", vdraft.dump(2));
+        const auto vimp = import_capcut_project(path_to_generic_utf8(vdir));
+        const bool video_not_mapped = vimp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("textAnimations", -1) == 0 &&
+            find_warning(vimp.report, "unsupported_animation", "vseg", "anim-container-video") != nullptr &&
+            (!vimp.document.project.captions.has_value());
+        check("CAPCUT_EFFECT_V1.sticker_third_resource_and_video_track_do_not_map_text_fade",
+              sticker_no_motion && video_not_mapped,
+              "sticker=" + std::to_string(sticker_no_motion) + " video=" + std::to_string(video_not_mapped));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.sticker_third_resource_and_video_track_do_not_map_text_fade", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        const std::string base_dir = "synthetic_scope_cases";
+        const fs::path media_root = tmp_dir / base_dir;
+        const std::string fake_mp = path_to_generic_utf8(media_root / "fake.mp4");
+        write_text(media_root / "fake.mp4", "synthetic-fake-media");
+
+        auto run_case = [&](const std::string& name, const std::string& variant, const nlohmann::json& extra_materials,
+                           const nlohmann::json& extra_tracks) -> CapCutImportResult {
+            nlohmann::json draft = nlohmann::json::object();
+            draft["name"] = name;
+            draft["fps"] = 30;
+            draft["platform"] = {{"app_source", variant}, {"app_version", "8.6.0"}};
+            draft["materials"] = nlohmann::json::object();
+            nlohmann::json vids = nlohmann::json::array();
+            for (const auto& vid : {std::string("v-main"), std::string("v-second")}) {
+                nlohmann::json v = {{"id", vid}, {"type", "video"}, {"path", fake_mp}, {"duration", 20000000}};
+                vids.push_back(v);
+            }
+            draft["materials"]["videos"] = vids;
+            draft["materials"]["audios"] = nlohmann::json::array({
+                {{"id", "a-main"}, {"type", "audio"}, {"path", fake_mp}, {"duration", 20000000}}
+            });
+            draft["tracks"] = nlohmann::json::array();
+            nlohmann::json tv = {{"id", "tv1"}, {"type", "video"}};
+            tv["segments"] = nlohmann::json::array({
+                {{"id", "vseg1"}, {"material_id", "v-main"}, {"target_timerange", {{"start", 0}, {"duration", 5000000}}}}
+            });
+            draft["tracks"].push_back(tv);
+            nlohmann::json ta = {{"id", "ta1"}, {"type", "audio"}};
+            ta["segments"] = nlohmann::json::array({
+                {{"id", "aseg1"}, {"material_id", "a-main"}, {"target_timerange", {{"start", 0}, {"duration", 5000000}}}}
+            });
+            draft["tracks"].push_back(ta);
+            for (auto it = extra_materials.begin(); it != extra_materials.end(); ++it) {
+                if (draft["materials"].contains(it.key()) && draft["materials"].at(it.key()).is_array()) {
+                    for (const auto& item : it.value()) draft["materials"][it.key()].push_back(item);
+                } else {
+                    draft["materials"][it.key()] = it.value();
+                }
+            }
+            for (const auto& t : extra_tracks) draft["tracks"].push_back(t);
+            const fs::path dir = media_root / name;
+            write_text(dir / "draft_content.json", draft.dump(2));
+            return import_capcut_project(path_to_generic_utf8(dir));
+        };
+        auto make_seg = [](const std::string& sid, const std::string& mid, double start_us, double dur_us) -> nlohmann::json {
+            return nlohmann::json{{"id", sid}, {"material_id", mid}, {"target_timerange", {{"start", start_us}, {"duration", dur_us}}}};
+        };
+        auto make_vintage_mat = [](const std::string& mid, double att, nlohmann::json value_j) -> nlohmann::json {
+            return nlohmann::json{{"id", mid}, {"type", "filter"}, {"name", "Vintage"},
+                {"effect_id", "6706773528277946894"}, {"resource_id", "6706773528277946894"},
+                {"apply_target_type", att}, {"value", value_j}};
+        };
+        auto make_vhs_mat = [](const std::string& mid, nlohmann::json att_j, nlohmann::json value_j) -> nlohmann::json {
+            nlohmann::json m = nlohmann::json{{"id", mid}, {"type", "video_effect"}, {"name", "VHS Horror"},
+                {"effect_id", "7583016187584417032"}, {"resource_id", "7583016187584417032"}, {"value", value_j}};
+            if (!att_j.is_null()) m["apply_target_type"] = att_j;
+            return m;
+        };
+        auto media_track = [](const std::string& tid, const std::string& ttype, const nlohmann::json& segs) -> nlohmann::json {
+            nlohmann::json t = {{"id", tid}, {"type", ttype}};
+            t["segments"] = segs;
+            return t;
+        };
+
+        size_t failures = 0;
+        auto fail_flag = [&](bool ok, const std::string& label) {
+            if (!ok) { ++failures; std::cerr << "  [CAPCUT_EFFECT_V1 scope fail] " << label << "\n"; }
+        };
+        {
+            nlohmann::json em = {{"effects", nlohmann::json::array({make_vintage_mat("vf-multi", 0, 0.5)})}};
+            nlohmann::json tv2 = media_track("tv2", "video", nlohmann::json::array({make_seg("vseg2", "v-second", 1000000, 2000000)}));
+            nlohmann::json tf = media_track("tf", "filter", nlohmann::json::array({make_seg("vf-seg-multi", "vf-multi", 0, 3000000)}));
+            const auto r = run_case("vintage_multi_target", "cc", em, nlohmann::json::array({tv2, tf}));
+            fail_flag(find_fx(r.document.project.find_clip("vseg1"), "sepia_vintage") == nullptr &&
+                      find_fx(r.document.project.find_clip("vseg2"), "sepia_vintage") == nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "vf-seg-multi", "vf-multi") != nullptr &&
+                      count_code(r.report, "unsupported_track") == 0, "vintage_multi_target");
+        }
+        {
+            nlohmann::json em = {{"effects", nlohmann::json::array({make_vintage_mat("vf-none", 0, 0.5)})}};
+            nlohmann::json tf = media_track("tf", "filter", nlohmann::json::array({make_seg("vf-seg-none", "vf-none", 8000000, 2000000)}));
+            const auto r = run_case("vintage_no_target", "cc", em, nlohmann::json::array({tf}));
+            fail_flag(find_fx(r.document.project.find_clip("vseg1"), "sepia_vintage") == nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "vf-seg-none") != nullptr, "vintage_no_target");
+        }
+        {
+            nlohmann::json emats = nlohmann::json::array({
+                make_vintage_mat("vf-dur0", 0, 0.5), make_vintage_mat("vf-neg", 0, 0.5), make_vintage_mat("vf-att9", 9, 0.5)});
+            nlohmann::json segs = nlohmann::json::array({
+                make_seg("s-dur0", "vf-dur0", 0, 0), make_seg("s-neg", "vf-neg", -100000, 1000000),
+                make_seg("s-att9", "vf-att9", 0, 1000000)});
+            nlohmann::json em = {{"effects", emats}};
+            nlohmann::json tf = media_track("tf", "filter", segs);
+            const auto r = run_case("vintage_bad_time_and_att", "cc", em, nlohmann::json::array({tf}));
+            fail_flag(find_fx(r.document.project.find_clip("vseg1"), "sepia_vintage") == nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "s-dur0") != nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "s-neg") != nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "s-att9") != nullptr &&
+                      r.report.value("mappedFeatureCounts", nlohmann::json::object()).value("filters", -1) == 0,
+                      "vintage_bad_time_and_att");
+        }
+        {
+            nlohmann::json ve_mats = nlohmann::json::array({
+                make_vhs_mat("ve-att0", 0, 1.0), make_vhs_mat("ve-att1", 1, 1.0),
+                make_vhs_mat("ve-attnull", nlohmann::json(nullptr), 1.0),
+                make_vhs_mat("ve-valstr", 2, "loud"),
+                nlohmann::json{{"id", "ve-valmissing"}, {"type", "video_effect"}, {"name", "VHS Horror"},
+                    {"effect_id", "7583016187584417032"}, {"resource_id", "7583016187584417032"}, {"apply_target_type", 2}},
+                nlohmann::json{{"id", "ve-unknown"}, {"type", "video_effect"}, {"name", "VHS Horror"},
+                    {"effect_id", "999999999999"}, {"resource_id", "999999999999"}, {"apply_target_type", 2}, {"value", 1.0}}
+            });
+            nlohmann::json segs = nlohmann::json::array({
+                make_seg("s-ve-att0", "ve-att0", 0, 1000000), make_seg("s-ve-att1", "ve-att1", 0, 1000000),
+                make_seg("s-ve-attnull", "ve-attnull", 0, 1000000), make_seg("s-ve-valstr", "ve-valstr", 0, 1000000),
+                make_seg("s-ve-valmissing", "ve-valmissing", 0, 1000000), make_seg("s-ve-unknown", "ve-unknown", 0, 1000000)});
+            nlohmann::json em = {{"video_effects", ve_mats}};
+            nlohmann::json te = media_track("te", "effect", segs);
+            const auto r = run_case("vhs_bad_att_value_and_unknown", "cc", em, nlohmann::json::array({te}));
+            const Clip* c1 = r.document.project.find_clip("vseg1");
+            const bool no_vhs = find_fx(c1, "vhs_tape") == nullptr &&
+                r.report.value("mappedFeatureCounts", nlohmann::json::object()).value("effects", -1) == 0;
+            fail_flag(no_vhs &&
+                      find_warning(r.report, "unverified_effect_scope", "s-ve-att0") != nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "s-ve-att1") != nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "s-ve-attnull") != nullptr &&
+                      find_warning(r.report, "invalid_effect_value", "s-ve-valstr") != nullptr &&
+                      find_warning(r.report, "invalid_effect_value", "s-ve-valmissing") != nullptr &&
+                      find_warning(r.report, "unsupported_effect", "s-ve-unknown") != nullptr &&
+                      count_code(r.report, "unsupported_track") == 0, "vhs_bad_att_value_and_unknown");
+        }
+        {
+            nlohmann::json em = {
+                {"video_effects", nlohmann::json::array({make_vhs_mat("lv-vhs", 2, 0.8)})},
+                {"effects", nlohmann::json::array({make_vintage_mat("lv-vin", 0, 0.4)})}};
+            nlohmann::json te = media_track("te", "effect", nlohmann::json::array({make_seg("lv-s-vhs", "lv-vhs", 0, 1000000)}));
+            nlohmann::json tf = media_track("tf", "filter", nlohmann::json::array({make_seg("lv-s-vin", "lv-vin", 0, 1000000)}));
+            const auto r = run_case("lv_cross_variant_no_match", "lv", em, nlohmann::json::array({te, tf}));
+            fail_flag(find_fx(r.document.project.find_clip("vseg1"), "vhs_tape") == nullptr &&
+                      find_fx(r.document.project.find_clip("vseg1"), "sepia_vintage") == nullptr &&
+                      find_warning(r.report, "unsupported_effect", "lv-s-vhs") != nullptr &&
+                      find_warning(r.report, "unsupported_effect", "lv-s-vin") != nullptr &&
+                      count_code(r.report, "unsupported_track") == 0, "lv_cross_variant_no_match");
+        }
+        {
+            nlohmann::json ve_mats = nlohmann::json::array({make_vhs_mat("ve-ok", 2, 2.5), make_vhs_mat("ve-bad", 5, 0.5)});
+            nlohmann::json segs = nlohmann::json::array({make_seg("s-ve-ok", "ve-ok", 0, 5000000), make_seg("s-ve-bad", "ve-bad", 0, 1000000)});
+            nlohmann::json em = {{"video_effects", ve_mats}};
+            nlohmann::json te = media_track("te", "effect", segs);
+            const auto r = run_case("mixed_mapped_and_unmapped_on_track", "cc", em, nlohmann::json::array({te}));
+            const Clip* v1 = r.document.project.find_clip("vseg1");
+            const Clip* au = r.document.project.find_clip("aseg1");
+            const ClipFxItem* fx = find_fx(v1, "vhs_tape");
+            fail_flag(fx && std::abs(fx->intensity - 1.0) < 1e-9 &&
+                      find_fx(au, "vhs_tape") == nullptr &&
+                      r.report.value("mappedFeatureCounts", nlohmann::json::object()).value("effects", -1) == 1 &&
+                      r.report.value("mappedFeatureCounts", nlohmann::json::object()).value("effectFxAttachments", -1) == 1 &&
+                      find_warning(r.report, "unverified_effect_scope", "s-ve-bad") != nullptr &&
+                      find_warning(r.report, "unverified_effect_scope", "s-ve-ok") == nullptr &&
+                      count_code(r.report, "unsupported_track") == 0, "mixed_mapped_and_unmapped_on_track");
+        }
+        {
+            nlohmann::json mixed_anim = {
+                {"id", "anim-mixed"}, {"type", "sticker_animation"},
+                {"animations", nlohmann::json::array({
+                    {{"id", kFadeInId}, {"resource_id", kFadeInId}, {"type", "in"}, {"start", 0}, {"duration", 700000}},
+                    {{"id", "8888888888"}, {"resource_id", "8888888888"}, {"type", "in"}, {"start", 0}, {"duration", 300000}}
+                })}
+            };
+            nlohmann::json em = {{"texts", nlohmann::json::array({{{"id", "tx1"}, {"type", "text"}, {"content", "{\"text\":\"Hi\"}"}}})},
+                                 {"material_animations", nlohmann::json::array({mixed_anim})}};
+            nlohmann::json tseg = {{"id", "tseg"}, {"material_id", "tx1"},
+                {"target_timerange", {{"start", 0}, {"duration", 2000000}}},
+                {"extra_material_refs", nlohmann::json::array({"anim-mixed"})}};
+            nlohmann::json tt = media_track("tt", "text", nlohmann::json::array({tseg}));
+            const auto r = run_case("text_partial_fade_and_unknown_anim", "cc", em, nlohmann::json::array({tt}));
+            const bool partial_ok = r.document.project.captions.has_value() &&
+                r.document.project.captions->overrides.size() == 1 &&
+                r.document.project.captions->overrides[0].style.has_value() &&
+                r.document.project.captions->overrides[0].style->motion.value_or("") == "fade_up" &&
+                find_warning(r.report, "unverified_animation_timing", "tseg") != nullptr &&
+                find_warning(r.report, "unsupported_animation", "tseg", "anim-mixed") != nullptr;
+            fail_flag(partial_ok, "text_partial_fade_and_unknown_anim");
+        }
+        check("CAPCUT_EFFECT_V1.synthetic_scope_negative_cases_and_partial_mapping", failures == 0,
+              "failures=" + std::to_string(failures));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.synthetic_scope_negative_cases_and_partial_mapping", false, std::string("exception: ") + e.what());
+    }
+}
+
+static void test_capcut_effect_v1_review_suite() {
+    const fs::path tmp_dir = fs::temp_directory_path() / "directcut_selftest_capcut_effect_v1_review";
+    std::error_code tmp_ec;
+    fs::create_directories(tmp_dir, tmp_ec);
+    auto write_text = [](const fs::path& file, const std::string& text) -> bool {
+        std::error_code ec;
+        fs::create_directories(file.parent_path(), ec);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        return static_cast<bool>(out);
+    };
+    auto find_warning = [](const nlohmann::json& report, const std::string& code,
+                           const std::string& segment_id = "") -> const nlohmann::json* {
+        for (const auto& item : report.value("warnings", nlohmann::json::array())) {
+            if (item.value("code", "") == code &&
+                (segment_id.empty() || item.value("segmentId", "") == segment_id)) return &item;
+        }
+        return nullptr;
+    };
+    auto count_code = [](const nlohmann::json& report, const std::string& code) -> size_t {
+        size_t n = 0;
+        for (const auto& item : report.value("warnings", nlohmann::json::array())) {
+            if (item.value("code", "") == code) ++n;
+        }
+        return n;
+    };
+    auto make_seg = [](const std::string& sid, const std::string& mid, double start_us, double dur_us,
+                       const nlohmann::json& refs = nlohmann::json::array()) -> nlohmann::json {
+        nlohmann::json s = {{"id", sid}, {"material_id", mid}, {"target_timerange", {{"start", start_us}, {"duration", dur_us}}}};
+        if (!refs.empty()) s["extra_material_refs"] = refs;
+        return s;
+    };
+    auto make_track = [](const std::string& tid, const std::string& type, const nlohmann::json& segs) -> nlohmann::json {
+        nlohmann::json t = {{"id", tid}, {"type", type}};
+        t["segments"] = segs;
+        return t;
+    };
+    auto import_draft = [&](const std::string& name, const nlohmann::json& materials, const nlohmann::json& tracks) -> CapCutImportResult {
+        nlohmann::json draft = {{"name", name}, {"fps", 30}, {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}}};
+        draft["materials"] = materials;
+        draft["tracks"] = tracks;
+        const fs::path dir = tmp_dir / name;
+        write_text(dir / "draft_content.json", draft.dump(2));
+        return import_capcut_project(path_to_generic_utf8(dir));
+    };
+    const nlohmann::json fade_anim_container = {
+        {"id", "anim-fade-c"}, {"type", "sticker_animation"},
+        {"animations", nlohmann::json::array({
+            {{"id", "6724916044072227332"}, {"resource_id", "6724916044072227332"}, {"type", "in"}, {"start", 0}, {"duration", 500000}}
+        })}
+    };
+
+    try {
+        nlohmann::json mats = {{"texts", nlohmann::json::array()}, {"material_animations", nlohmann::json::array({fade_anim_container})}};
+        const auto r = import_draft("review_missing_text", mats,
+            nlohmann::json::array({make_track("tt", "text", nlohmann::json::array({
+                make_seg("ts-missing", "t-missing", 0, 3000000, nlohmann::json::array({"anim-fade-c"}))}))}));
+        const auto& mfc = r.report.value("mappedFeatureCounts", nlohmann::json::object());
+        const bool ok = find_warning(r.report, "missing_text_material", "ts-missing") != nullptr &&
+            find_warning(r.report, "unverified_animation_timing", "ts-missing") == nullptr &&
+            mfc.value("textAnimations", -1) == 0 && mfc.value("textMotionCues", -1) == 0 &&
+            r.report.value("textAnimationMappings", nlohmann::json::array()).empty() &&
+            (!r.document.project.captions.has_value() || r.document.project.captions->overrides.empty());
+        check("CAPCUT_EFFECT_V1.review_missing_text_material_no_fade_commit", ok,
+              "mw=" + std::to_string(find_warning(r.report, "missing_text_material", "ts-missing") != nullptr) +
+              " tw=" + std::to_string(find_warning(r.report, "unverified_animation_timing", "ts-missing") != nullptr) +
+              " ta=" + std::to_string(mfc.value("textAnimations", -1)) +
+              " tmc=" + std::to_string(mfc.value("textMotionCues", -1)));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.review_missing_text_material_no_fade_commit", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        nlohmann::json mats = {
+            {"texts", nlohmann::json::array({{{"id", "t-empty"}, {"type", "text"}, {"content", "{\"text\":\"\"}"}}})},
+            {"material_animations", nlohmann::json::array({fade_anim_container})}
+        };
+        const auto r = import_draft("review_empty_text", mats,
+            nlohmann::json::array({make_track("tt", "text", nlohmann::json::array({
+                make_seg("ts-empty", "t-empty", 0, 3000000, nlohmann::json::array({"anim-fade-c"}))}))}));
+        const auto& mfc = r.report.value("mappedFeatureCounts", nlohmann::json::object());
+        const bool ok = find_warning(r.report, "empty_text", "ts-empty") != nullptr &&
+            find_warning(r.report, "unverified_animation_timing", "ts-empty") == nullptr &&
+            mfc.value("textAnimations", -1) == 0 && mfc.value("textMotionCues", -1) == 0 &&
+            r.report.value("textAnimationMappings", nlohmann::json::array()).empty() &&
+            (!r.document.project.captions.has_value() || r.document.project.captions->overrides.empty());
+        check("CAPCUT_EFFECT_V1.review_empty_text_no_fade_commit", ok,
+              "ew=" + std::to_string(find_warning(r.report, "empty_text", "ts-empty") != nullptr) +
+              " tw=" + std::to_string(find_warning(r.report, "unverified_animation_timing", "ts-empty") != nullptr) +
+              " ta=" + std::to_string(mfc.value("textAnimations", -1)) +
+              " tmc=" + std::to_string(mfc.value("textMotionCues", -1)));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.review_empty_text_no_fade_commit", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        const fs::path mp4 = tmp_dir / "review_dup_media.mp4";
+        write_text(mp4, "fake-media");
+        const std::string mp = path_to_generic_utf8(mp4);
+        nlohmann::json mats = {
+            {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", mp}, {"duration", 20000000}}})},
+            {"video_effects", nlohmann::json::array({{
+                {"id", "ve-shared"}, {"type", "video_effect"},
+                {"effect_id", "7583016187584417032"}, {"resource_id", "7583016187584417032"},
+                {"apply_target_type", 2}, {"value", 0.7}}})},
+            {"effects", nlohmann::json::array({{
+                {"id", "vf-shared"}, {"type", "filter"},
+                {"effect_id", "6706773528277946894"}, {"resource_id", "6706773528277946894"},
+                {"apply_target_type", 0}, {"value", 0.4}}})}
+        };
+        nlohmann::json tracks = nlohmann::json::array({
+            make_track("tv", "video", nlohmann::json::array({make_seg("vseg", "v1", 0, 10000000)})),
+            make_track("te", "effect", nlohmann::json::array({make_seg("ve-s1", "ve-shared", 0, 8000000), make_seg("ve-s2", "ve-shared", 1000000, 6000000)})),
+            make_track("tf", "filter", nlohmann::json::array({make_seg("vf-s1", "vf-shared", 0, 9000000), make_seg("vf-s2", "vf-shared", 2000000, 5000000)}))
+        });
+        const auto r = import_draft("review_dup_material", mats, tracks);
+        const Clip* c = r.document.project.find_clip("vseg");
+        size_t vhs_count = 0, sepia_count = 0;
+        if (c && c->fx_stack.has_value()) {
+            for (const auto& fx : *c->fx_stack) {
+                if (fx.kind == "vhs_tape") ++vhs_count;
+                if (fx.kind == "sepia_vintage") ++sepia_count;
+            }
+        }
+        size_t applied_effects_len = 0;
+        if (c) {
+            applied_effects_len = c->extra_fields.value("capcutSource", nlohmann::json::object())
+                .value("appliedEffects", nlohmann::json::array()).size();
+        }
+        const nlohmann::json* m_ve1 = nullptr;
+        const nlohmann::json* m_ve2 = nullptr;
+        const nlohmann::json* m_vf2 = nullptr;
+        const nlohmann::json ems = r.report.value("effectMappings", nlohmann::json::array());
+        for (const auto& em : ems) {
+            const std::string sid = em.value("segmentId", "");
+            if (sid == "ve-s1") m_ve1 = &em;
+            else if (sid == "ve-s2") m_ve2 = &em;
+            else if (sid == "vf-s2") m_vf2 = &em;
+        }
+        auto has_id = [](const nlohmann::json& arr, const std::string& id) {
+            for (const auto& v : arr) if (v.is_string() && v.get<std::string>() == id) return true;
+            return false;
+        };
+        const auto& mfc = r.report.value("mappedFeatureCounts", nlohmann::json::object());
+        const bool entries_ok = m_ve1 && m_ve2 && m_vf2 &&
+            m_ve1->value("deduplicated", true) == false &&
+            has_id(m_ve1->value("targetClipIds", nlohmann::json::array()), "vseg") &&
+            m_ve1->value("deduplicatedClipIds", nlohmann::json::array()).empty() &&
+            m_ve2->value("deduplicated", false) == true &&
+            m_ve2->value("targetClipIds", nlohmann::json::array()).empty() &&
+            has_id(m_ve2->value("deduplicatedClipIds", nlohmann::json::array()), "vseg") &&
+            m_vf2->value("deduplicated", false) == true &&
+            has_id(m_vf2->value("deduplicatedClipIds", nlohmann::json::array()), "vseg");
+        check("CAPCUT_EFFECT_V1.review_duplicate_material_segments_counted_and_deduplicated",
+              c && vhs_count == 1 && sepia_count == 1 && applied_effects_len == 2 &&
+              mfc.value("effects", -1) == 2 && mfc.value("effectFxAttachments", -1) == 1 &&
+              mfc.value("filters", -1) == 2 && mfc.value("filterFxAttachments", -1) == 1 &&
+              r.report.value("effectMappings", nlohmann::json::array()).size() == 4 && entries_ok,
+              "vhs=" + std::to_string(vhs_count) + " sepia=" + std::to_string(sepia_count) +
+              " e=" + std::to_string(mfc.value("effects", -1)) + " ea=" + std::to_string(mfc.value("effectFxAttachments", -1)) +
+              " f=" + std::to_string(mfc.value("filters", -1)) + " fa=" + std::to_string(mfc.value("filterFxAttachments", -1)));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.review_duplicate_material_segments_counted_and_deduplicated", false, std::string("exception: ") + e.what());
+    }
+
+    try {
+        const fs::path mp4 = tmp_dir / "review_extrap_media.mp4";
+        write_text(mp4, "fake-media");
+        const std::string mp = path_to_generic_utf8(mp4);
+        nlohmann::json mats = {
+            {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", mp}, {"duration", 20000000}}})},
+            {"effects", nlohmann::json::array({
+                {{"id", "vf-part"}, {"type", "filter"}, {"effect_id", "6706773528277946894"}, {"resource_id", "6706773528277946894"}, {"apply_target_type", 0}, {"value", 0.5}},
+                {{"id", "vf-cover"}, {"type", "filter"}, {"effect_id", "6706773528277946894"}, {"resource_id", "6706773528277946894"}, {"apply_target_type", 0}, {"value", 0.5}},
+                {{"id", "vf-exact"}, {"type", "filter"}, {"effect_id", "6706773528277946894"}, {"resource_id", "6706773528277946894"}, {"apply_target_type", 0}, {"value", 0.5}}
+            })}
+        };
+        const auto run_vin = [&](const std::string& name, const std::string& mid, double start_us, double dur_us) {
+            nlohmann::json tracks = nlohmann::json::array({
+                make_track("tv", "video", nlohmann::json::array({make_seg("vseg", "v1", 0, 5000000)})),
+                make_track("tf", "filter", nlohmann::json::array({make_seg("fseg", mid, start_us, dur_us)}))
+            });
+            return import_draft(name, mats, tracks);
+        };
+        const auto r_part = run_vin("review_extrap_part", "vf-part", 1000000, 2000000);
+        const auto r_cover = run_vin("review_extrap_cover", "vf-cover", 0, 10000000);
+        const auto r_exact = run_vin("review_extrap_exact", "vf-exact", 0, 5000000);
+
+        auto check_case = [](const CapCutImportResult& r, bool expect_extrap) {
+            if (r.report.value("effectMappings", nlohmann::json::array()).size() != 1) return false;
+            const auto& em = r.report.at("effectMappings").at(0);
+            if (em.value("durationExtrapolated", !expect_extrap) != expect_extrap) return false;
+            if (!em.value("sourceTimerange", nlohmann::json::object()).is_object()) return false;
+            const auto& tcr = em.value("targetClipRanges", nlohmann::json::array());
+            if (tcr.size() != 1 || tcr.at(0).value("durationExtrapolated", !expect_extrap) != expect_extrap) return false;
+            if (std::abs(tcr.at(0).value("start", -1.0) - 0.0) > 1e-6 ||
+                std::abs(tcr.at(0).value("end", 0.0) - 5.0) > 1e-6 ||
+                std::abs(tcr.at(0).value("duration", 0.0) - 5.0) > 1e-6) return false;
+            const Clip* c = r.document.project.find_clip("vseg");
+            if (!c) return false;
+            const auto ae = c->extra_fields.value("capcutSource", nlohmann::json::object()).value("appliedEffects", nlohmann::json::array());
+            if (ae.size() != 1 || ae.at(0).value("durationExtrapolated", !expect_extrap) != expect_extrap) return false;
+            const auto ctr = ae.at(0).value("clipTimerange", nlohmann::json::object());
+            if (std::abs(ctr.value("start", -1.0) - 0.0) > 1e-6 || std::abs(ctr.value("end", 0.0) - 5.0) > 1e-6) return false;
+            const std::string reason = em.value("approximateReason", "");
+            return expect_extrap ? (reason.find("extrapolation") != std::string::npos)
+                                 : (reason.find("extrapolation") == std::string::npos);
+        };
+        const auto& st_part = r_part.report.at("effectMappings").at(0).value("sourceTimerange", nlohmann::json::object());
+        const bool part_src_ok = std::abs(st_part.value("start", 0.0) - 1000000.0) < 1e-6 &&
+            std::abs(st_part.value("duration", 0.0) - 2000000.0) < 1e-6;
+        const bool part_ok = check_case(r_part, true) && part_src_ok;
+        const bool cover_ok = check_case(r_cover, false) && r_cover.report.at("effectMappings").at(0)
+            .value("sourceTimerange", nlohmann::json::object()).value("duration", 0.0) == 10000000.0;
+        const bool exact_ok = check_case(r_exact, false);
+        check("CAPCUT_EFFECT_V1.review_timerange_extrapolation_machine_readable_flags",
+              part_ok && cover_ok && exact_ok,
+              "part=" + std::to_string(part_ok) + " cover=" + std::to_string(cover_ok) + " exact=" + std::to_string(exact_ok));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EFFECT_V1.review_timerange_extrapolation_machine_readable_flags", false, std::string("exception: ") + e.what());
+    }
+}
+
+static void test_capcut_export_v1_suite(WgpuCompositor& gpu) {
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_export_v1_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+
+    auto find_fixtures = []() -> fs::path {
+        std::error_code fec;
+        const std::array<fs::path, 2> starts = {fs::current_path(fec), fs::path(__FILE__).parent_path()};
+        for (const auto& origin : starts) {
+            fs::path dir = fs::absolute(origin, fec);
+            for (int up = 0; up < 8 && !dir.empty(); ++up) {
+                const fs::path candidate = dir / "samples" / "cases" / "capcut" / "fixtures";
+                if (fs::exists(candidate / "text_range_keyword_and_animations" / "draft_content.json", fec)) {
+                    return fs::weakly_canonical(candidate, fec);
+                }
+                if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+                dir = dir.parent_path();
+            }
+        }
+        return {};
+    };
+    const fs::path fixtures = find_fixtures();
+    auto read_text = [](const fs::path& p) -> std::string {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) return {};
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto read_json = [&](const fs::path& p) -> nlohmann::json {
+        return nlohmann::json::parse(read_text(p));
+    };
+    auto write_json = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto hash_tree = [&](const fs::path& root) {
+        std::map<std::string, std::string> hashes;
+        std::error_code hec;
+        for (const auto& entry : fs::recursive_directory_iterator(root, hec)) {
+            if (!entry.is_regular_file(hec)) continue;
+            const std::string rel = path_to_generic_utf8(fs::relative(entry.path(), root, hec));
+            hashes[rel] = compute_file_sha256_hex(path_to_generic_utf8(entry.path()));
+        }
+        return hashes;
+    };
+    auto count_staging_dirs = [](const fs::path& parent) -> int {
+        int count = 0;
+        std::error_code sec;
+        if (!fs::is_directory(parent, sec)) return 0;
+        for (const auto& entry : fs::directory_iterator(parent, sec)) {
+            const std::string name = path_to_utf8(entry.path().filename());
+            if (name.rfind(".", 0) == 0 && name.find(".tmp-") != std::string::npos) ++count;
+        }
+        return count;
+    };
+    auto find_clip_by_id = [](const Project& p, const std::string& id) -> const Clip* {
+        for (const auto& c : p.clips) if (c.id == id) return &c;
+        return nullptr;
+    };
+    auto find_caption_by_id = [](const Project& p, const std::string& id) -> const CaptionOverride* {
+        if (!p.captions.has_value()) return nullptr;
+        for (const auto& ov : p.captions->overrides) if (ov.id.value_or("") == id) return &ov;
+        return nullptr;
+    };
+    auto near3 = [](double a, double b) { return std::abs(a - b) <= 1e-3; };
+    auto near_tol = [](double a, double b, double eps) { return std::abs(a - b) <= eps; };
+
+    const fs::path real_media = tmp_root / "real_video.mp4";
+    generate_synthetic_test_mp4(path_to_generic_utf8(real_media), 640, 360, 30.0, 4.0, 440.0);
+
+    // 1. Real cc fixture roundtrip with edited fields, UTF-16 ranges and source immutability.
+    try {
+        const fs::path src_dir = fixtures / "text_range_keyword_and_animations";
+        const auto hash_before = hash_tree(src_dir);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        const std::string clip_id = p.clips.at(0).id;
+        p.clips[0].start += 0.25;
+        p.clips[0].gain_db = -91.0;
+        ClipTransform tr = p.clips[0].transform.value_or(ClipTransform{});
+        tr.scale_x = 1.3; tr.scale_y = 0.85; tr.x = 0.12; tr.y = -0.08; tr.rotation = 17.5;
+        p.clips[0].transform = tr;
+
+        const std::string orig_cap_id = p.captions->overrides.at(0).id.value_or("");
+        auto& ov0 = p.captions->overrides[0];
+        ov0.text = "THE EYES ARE WATCHING YOU.";
+        ov0.style->size = 18.0;
+        ov0.style_ranges.at(0).font_scale = 1.2;
+        ov0.style_ranges.at(1).color = RGBA{0.2, 0.8, 0.3, 1.0};
+        ov0.style_ranges.at(1).font_weight = 800;
+
+        CaptionOverride extra_cap;
+        extra_cap.id = "new-cap-emoji-1";
+        extra_cap.time = 0.6;
+        extra_cap.end = 2.2;
+        extra_cap.text = "Hi\xF0\x9F\x8E\xAC\xE5\x96\xB5";
+        CaptionStyle cs;
+        cs.size = 20.0;
+        cs.font_name = "TestSans";
+        extra_cap.style = cs;
+        CaptionStyleRange r0;
+        r0.start = 0; r0.end = 2; r0.color = RGBA{1.0, 0.0, 0.0, 1.0}; r0.font_weight = 700;
+        CaptionStyleRange r1;
+        r1.start = 2; r1.end = 5; r1.color = RGBA{1.0, 0.8, 0.0, 1.0}; r1.font_scale = 1.5;
+        extra_cap.style_ranges = {r0, r1};
+        const std::string expected_extra_text = extra_cap.text;
+        p.captions->overrides.push_back(extra_cap);
+
+        const fs::path out_dir = tmp_root / "real_cc_out";
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(out_dir);
+        opts.verify_roundtrip = true;
+        const auto res = export_capcut_project(p, opts);
+
+        const bool files_ok = fs::exists(out_dir / "draft_content.json") &&
+            fs::exists(out_dir / "draft_meta_info.json") &&
+            fs::exists(out_dir / "capcut-export-report.json") &&
+            !fs::exists(out_dir / "draft_info.json");
+        int out_entry_count = 0;
+        std::error_code oec;
+        for (const auto& e : fs::directory_iterator(out_dir, oec)) { (void)e; ++out_entry_count; }
+        const std::string content_raw = read_text(out_dir / "draft_content.json");
+        const std::string meta_raw = read_text(out_dir / "draft_meta_info.json");
+        const auto out_doc = read_json(out_dir / "draft_content.json");
+
+        bool seg_preserved_advanced = false;
+        for (const auto& t : out_doc.value("tracks", nlohmann::json::array())) {
+            if (t.value("type", std::string()) != "video") continue;
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (s.value("id", std::string()) == clip_id) {
+                    seg_preserved_advanced = s.contains("extra_material_refs") && s.contains("clip");
+                }
+            }
+        }
+
+        bool reimport_ok = false;
+        bool range_ok_out = false, font_path_ok_out = false;
+        if (res.ok) {
+            auto rt = import_capcut_project(path_to_generic_utf8(out_dir));
+            const Project& rp = rt.document.project;
+            const Clip* rc = find_clip_by_id(rp, clip_id);
+            const CaptionOverride* rcap = find_caption_by_id(rp, orig_cap_id);
+            const CaptionOverride* rextra = find_caption_by_id(rp, "new-cap-emoji-1");
+            bool range_ok = rcap && rcap->style_ranges.size() == 3 && rextra && rextra->style_ranges.size() == 2;
+            if (range_ok) {
+                const auto& sr = rcap->style_ranges;
+                const auto& er = rextra->style_ranges;
+                range_ok = sr[0].start == 0 && sr[0].end == 13 &&
+                    near_tol(sr[0].font_scale.value_or(1.0), 1.2, 1e-2) &&
+                    sr[1].start == 13 && sr[1].end == 21 &&
+                    sr[1].font_weight.value_or(0) == 800 && sr[1].color.has_value() &&
+                    near_tol(sr[1].color->r, 0.2, 1e-2) && near_tol(sr[1].color->g, 0.8, 1e-2) &&
+                    er[0].start == 0 && er[0].end == 2 && er[1].start == 2 && er[1].end == 5;
+            }
+            bool font_path_preserved = false;
+            for (const auto& tm : out_doc.value("materials", nlohmann::json::object()).value("texts", nlohmann::json::array())) {
+                const std::string cstr = tm.value("content", std::string());
+                if (cstr.find("en.ttf") != std::string::npos && cstr.find("$dc_capcut_path:") == std::string::npos) {
+                    font_path_preserved = true;
+                }
+            }
+            range_ok_out = range_ok; font_path_ok_out = font_path_preserved;
+            reimport_ok = rp.clips.size() == p.clips.size() &&
+                rp.captions.has_value() && rp.captions->overrides.size() == p.captions->overrides.size() &&
+                rc && near3(rc->start, p.clips[0].start) && near_tol(rc->gain_db, -91.0, 1e-2) &&
+                rc->transform.has_value() && near3(rc->transform->scale_x, 1.3) && near3(rc->transform->x, 0.12) &&
+                near3(rc->transform->rotation, 17.5) &&
+                rcap && rcap->text == std::string("THE EYES ARE WATCHING YOU.") && rextra && rextra->text == expected_extra_text &&
+                near3(rextra->time, 0.6) && range_ok && font_path_preserved;
+        }
+        bool meta_registered = res.report.value("registeredAssetCount", 0) == static_cast<int>(p.assets.size()) &&
+            res.report.at("registeredAssetCount").is_number();
+        if (meta_registered) {
+            const auto out_meta = read_json(out_dir / "draft_meta_info.json");
+            bool found_meta_fp = false;
+            for (const auto& g : out_meta.value("draft_materials", nlohmann::json::array())) {
+                if (!g.is_object() || !g.contains("type") || !g.at("type").is_number() || g.at("type").get<double>() != 0.0) continue;
+                for (const auto& e : g.value("value", nlohmann::json::array())) {
+                    if (e.value("file_Path", std::string()) == p.assets.at(0).path) found_meta_fp = true;
+                }
+            }
+            meta_registered = found_meta_fp;
+        }
+        check("CAPCUT_EXPORT_V1.real_cc_export_reimport_preserves_text_ranges_transform_and_source_hash",
+            res.ok && res.report.value("variant", std::string()) == "cc" &&
+                res.report.value("nativeReadback", std::string()) == "unverified" &&
+                res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                files_ok && out_entry_count == 3 &&
+                content_raw.find("$dc_capcut_path:") == std::string::npos &&
+                meta_raw.find("$dc_capcut_path:") == std::string::npos &&
+                content_raw.find("capcutSource") == std::string::npos &&
+                seg_preserved_advanced && reimport_ok && meta_registered &&
+                count_staging_dirs(tmp_root) == 0 && hash_tree(src_dir) == hash_before,
+            "ok=" + std::to_string(res.ok) + " err=" + res.error +
+                " files=" + std::to_string(files_ok) + "/" + std::to_string(out_entry_count) +
+                " adv=" + std::to_string(seg_preserved_advanced) + " reg=" + std::to_string(meta_registered) +
+                " reimport=" + std::to_string(reimport_ok) + " range/fp=" + std::to_string(range_ok_out) + "/" + std::to_string(font_path_ok_out));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.real_cc_export_reimport_preserves_text_ranges_transform_and_source_hash", false, std::string("exception: ") + e.what());
+    }
+
+    // 2. Deletion vs unsupported preservation, advanced field retention and new clip/material creation.
+    try {
+        const fs::path src_dir = tmp_root / "mix_src";
+        nlohmann::json seg_a = {
+            {"id", "segA"}, {"material_id", "v1"},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}},
+            {"source_timerange", {{"start", 0}, {"duration", 2000000}}},
+            {"speed", 1.0}, {"volume", 1.0}, {"visible", true},
+            {"extra_material_refs", nlohmann::json::array({"fx_ref_unknown"})},
+            {"common_keyframes", nlohmann::json::array({
+                {{"property_type", "KFTypePositionX"}, {"keyframe_list", nlohmann::json::array()}}
+            })},
+            {"x_custom_field", {{"keep", 42}}}
+        };
+        nlohmann::json seg_b = {
+            {"id", "segB"}, {"material_id", "v1"},
+            {"target_timerange", {{"start", 3000000}, {"duration", 1000000}}},
+            {"source_timerange", {{"start", 0}, {"duration", 1000000}}},
+            {"visible", false}, {"x_invisible_tag", "keep_me"}
+        };
+        nlohmann::json seg_sticker = {
+            {"id", "segSticker"}, {"material_id", "stk1"},
+            {"target_timerange", {{"start", 0}, {"duration", 1500000}}}
+        };
+        nlohmann::json draft = {
+            {"fps", 30}, {"duration", 4000000},
+            {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}},
+            {"canvas_config", {{"width", 1080}, {"height", 1920}, {"ratio", "9:16"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", path_to_generic_utf8(real_media)}, {"duration", 4000000}, {"width", 640}, {"height", 360}, {"local_material_id", "lm-1"}}})},
+                {"audios", nlohmann::json::array()},
+                {"texts", nlohmann::json::array({{{"id", "t1"}, {"type", "text"}, {"content", "{\"text\":\"KeepCaption\"}"}, {"font_size", 22}, {"text_color", "#FFFFFF"}}})},
+                {"stickers", nlohmann::json::array({{{"id", "stk1"}, {"type", "sticker"}}})}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({seg_a, seg_b})}},
+                {{"id", "stTrack"}, {"type", "sticker"}, {"segments", nlohmann::json::array({seg_sticker})}},
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "segT1"}, {"material_id", "t1"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        const Project imported_p = imp.document.project;
+        const auto& imp_ids = imported_p.extra_fields.at("capcutSource").value("importedSegmentIds", nlohmann::json::array());
+        bool imported_ids_ok = imp_ids.size() == 2;
+        bool has_a = false, has_t = false, has_b = false;
+        for (const auto& idv : imp_ids) {
+            if (idv == "segA") has_a = true;
+            if (idv == "segT1") has_t = true;
+            if (idv == "segB") has_b = true;
+        }
+        imported_ids_ok = imported_ids_ok && has_a && has_t && !has_b;
+
+        CapCutExportOptions keep_opts;
+        keep_opts.output_path = path_to_generic_utf8(tmp_root / "mix_keep_out");
+        const auto keep_res = export_capcut_project(imported_p, keep_opts);
+        const auto keep_doc = read_json(tmp_root / "mix_keep_out" / "draft_content.json");
+        nlohmann::json kept_seg_a, kept_seg_b, kept_sticker;
+        for (const auto& t : keep_doc.value("tracks", nlohmann::json::array())) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (s.value("id", std::string()) == "segA") kept_seg_a = s;
+                if (s.value("id", std::string()) == "segB") kept_seg_b = s;
+                if (s.value("id", std::string()) == "segSticker") kept_sticker = s;
+            }
+        }
+        const bool advanced_kept = keep_res.ok &&
+            kept_seg_a.value("common_keyframes", nlohmann::json()) == seg_a.value("common_keyframes", nlohmann::json()) &&
+            kept_seg_a.value("extra_material_refs", nlohmann::json()) == seg_a.value("extra_material_refs", nlohmann::json()) &&
+            kept_seg_a.value("x_custom_field", nlohmann::json()) == seg_a.value("x_custom_field", nlohmann::json()) &&
+            kept_seg_b == seg_b && kept_sticker == seg_sticker;
+
+        Project edited = imported_p;
+        edited.clips.clear();
+        MediaAsset new_asset;
+        new_asset.id = "asset-new-1";
+        new_asset.path = path_to_generic_utf8(real_media);
+        new_asset.name = "New Media Name.mp4";
+        new_asset.kind = MediaKind::Video;
+        new_asset.duration = 4.0;
+        new_asset.width = 640;
+        new_asset.height = 360;
+        edited.assets.push_back(new_asset);
+        Clip new_clip;
+        new_clip.id = "clip-new-1";
+        new_clip.track_id = edited.video_tracks.front().id;
+        new_clip.kind = ClipKind::Video;
+        new_clip.asset_id = new_asset.id;
+        new_clip.start = 1.5;
+        new_clip.duration = 1.25;
+        new_clip.source_start = 0.5;
+        new_clip.speed = 1.5;
+        new_clip.gain_db = -6.0;
+        edited.clips.push_back(new_clip);
+
+        CapCutExportOptions del_opts;
+        del_opts.output_path = path_to_generic_utf8(tmp_root / "mix_del_out");
+        const auto del_res = export_capcut_project(edited, del_opts);
+        const auto del_doc = read_json(tmp_root / "mix_del_out" / "draft_content.json");
+        bool has_seg_a = false, has_seg_b = false, has_new_seg = false;
+        for (const auto& t : del_doc.value("tracks", nlohmann::json::array())) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                const std::string sid = s.value("id", std::string());
+                if (sid == "segA") has_seg_a = true;
+                if (sid == "segB") has_seg_b = true;
+                if (sid == "clip-new-1") has_new_seg = true;
+            }
+        }
+        auto rt = import_capcut_project(path_to_generic_utf8(tmp_root / "mix_del_out"));
+        const Clip* rt_new_clip = find_clip_by_id(rt.document.project, "clip-new-1");
+        const bool new_asset_registered = rt.document.project.find_asset("asset-new-1") != nullptr ||
+            (rt_new_clip && rt_new_clip->asset_id.has_value() && rt.document.project.find_asset(*rt_new_clip->asset_id) != nullptr);
+        check("CAPCUT_EXPORT_V1.deleted_dropped_unsupported_kept_advanced_preserved_new_clip_created",
+            imported_ids_ok && advanced_kept && del_res.ok &&
+                !has_seg_a && has_seg_b && has_new_seg &&
+                del_res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                rt.document.project.clips.size() == 1 && rt_new_clip && near3(rt_new_clip->start, 1.5) &&
+                near3(rt_new_clip->duration, 1.25) && near3(rt_new_clip->speed, 1.5) &&
+                near_tol(rt_new_clip->gain_db, -6.0, 1e-2) && new_asset_registered,
+            "keep=" + std::to_string(advanced_kept) + " del=" + std::to_string(del_res.ok) + " err=" + del_res.error +
+                " a/b/new=" + std::to_string(has_seg_a) + "/" + std::to_string(has_seg_b) + "/" + std::to_string(has_new_seg));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.deleted_dropped_unsupported_kept_advanced_preserved_new_clip_created", false, std::string("exception: ") + e.what());
+    }
+
+    // 3. Fresh cc and lv minimal drafts, target_variant requirement and caption-only roundtrip.
+    try {
+        Project base = Project::make_default();
+        CapCutExportOptions missing_variant;
+        missing_variant.output_path = path_to_generic_utf8(tmp_root / "fresh_no_variant");
+        const auto no_var_res = export_capcut_project(base, missing_variant);
+
+        Project cap_only = Project::make_default();
+        CaptionOverride ov;
+        ov.id = "co-cap-1";
+        ov.time = 0.2;
+        ov.end = 1.7;
+        ov.text = "\xE5\xAD\x97\xE5\xB9\x95\xF0\x9F\x8E\xAC""A"; // "字幕🎬A" (UTF-16 len 5)
+        CaptionStyle cstyle;
+        cstyle.size = 24.0;
+        cstyle.text_color = RGBA{0.9, 0.5, 0.1, 1.0};
+        cstyle.font_weight = 600;
+        ov.style = cstyle;
+        CaptionStyleRange cr0;
+        cr0.start = 0; cr0.end = 2; cr0.color = RGBA{0.1, 0.9, 0.2, 1.0}; cr0.font_weight = 700;
+        CaptionStyleRange cr1;
+        cr1.start = 2; cr1.end = 4; cr1.color = RGBA{0.2, 0.3, 1.0, 1.0}; cr1.font_scale = 1.25;
+        CaptionStyleRange cr2;
+        cr2.start = 4; cr2.end = 5; cr2.font_weight = 400;
+        ov.style_ranges = {cr0, cr1, cr2};
+        cap_only.captions = CaptionTrack{};
+        cap_only.captions->overrides.push_back(ov);
+
+        CapCutExportOptions lv_opts;
+        lv_opts.output_path = path_to_generic_utf8(tmp_root / "fresh_lv_caption_only");
+        lv_opts.target_variant = "lv";
+        lv_opts.verify_roundtrip = true;
+        const auto lv_res = export_capcut_project(cap_only, lv_opts);
+        const auto lv_doc = read_json(tmp_root / "fresh_lv_caption_only" / "draft_content.json");
+        const auto lv_meta = read_json(tmp_root / "fresh_lv_caption_only" / "draft_meta_info.json");
+        bool meta_has_type0 = false;
+        for (const auto& g : lv_meta.value("draft_materials", nlohmann::json::array())) {
+            if (g.value("type", -1) == 0 && g.value("value", nlohmann::json::array()).is_array()) meta_has_type0 = true;
+        }
+        auto lv_rt = import_capcut_project(path_to_generic_utf8(tmp_root / "fresh_lv_caption_only"));
+        const CaptionOverride* lv_ov = lv_rt.document.project.captions.has_value() && !lv_rt.document.project.captions->overrides.empty()
+            ? &lv_rt.document.project.captions->overrides[0] : nullptr;
+
+        Project media_p = Project::make_default();
+        MediaAsset ma;
+        ma.id = "fresh-asset-1";
+        ma.path = path_to_generic_utf8(real_media);
+        ma.name = "FreshVideo.mp4";
+        ma.kind = MediaKind::Video;
+        ma.duration = 4.0;
+        ma.width = 640;
+        ma.height = 360;
+        media_p.assets.push_back(ma);
+        Clip mc;
+        mc.id = "fresh-clip-1";
+        mc.track_id = media_p.video_tracks.front().id;
+        mc.kind = ClipKind::Video;
+        mc.asset_id = ma.id;
+        mc.start = 0.5;
+        mc.duration = 2.0;
+        mc.source_start = 1.0;
+        media_p.clips.push_back(mc);
+        CapCutExportOptions cc_opts;
+        cc_opts.output_path = path_to_generic_utf8(tmp_root / "fresh_cc_media");
+        cc_opts.target_variant = "cc";
+        const auto cc_res = export_capcut_project(media_p, cc_opts);
+        const auto cc_doc = read_json(tmp_root / "fresh_cc_media" / "draft_content.json");
+        const auto cc_meta = read_json(tmp_root / "fresh_cc_media" / "draft_meta_info.json");
+        bool cc_meta_registered = false;
+        std::string mat_local_id;
+        for (const auto& m : cc_doc.at("materials").at("videos")) {
+            if (m.value("id", std::string()) == "fresh-asset-1") mat_local_id = m.value("local_material_id", std::string());
+        }
+        for (const auto& g : cc_meta.value("draft_materials", nlohmann::json::array())) {
+            if (g.value("type", -1) != 0) continue;
+            for (const auto& e : g.value("value", nlohmann::json::array())) {
+                if (!mat_local_id.empty() && e.value("id", std::string()) == mat_local_id &&
+                    e.value("file_Path", std::string()) == path_to_generic_utf8(real_media)) {
+                    cc_meta_registered = true;
+                }
+            }
+        }
+        auto cc_rt = import_capcut_project(path_to_generic_utf8(tmp_root / "fresh_cc_media"));
+        check("CAPCUT_EXPORT_V1.new_cc_lv_caption_only_minimal_structure_and_registration",
+            !no_var_res.ok && !fs::exists(tmp_root / "fresh_no_variant") &&
+                lv_res.ok && lv_doc.value("platform", nlohmann::json::object()).value("app_source", std::string()) == "lv" &&
+                lv_doc.value("platform", nlohmann::json::object()).value("app_version", std::string()).empty() &&
+                !lv_doc.contains("new_version") && lv_doc.contains("canvas_config") &&
+                lv_doc.value("tracks", nlohmann::json::array()).is_array() && meta_has_type0 &&
+                lv_res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                lv_ov && lv_ov->text == ov.text && lv_ov->style_ranges.size() == 3 &&
+                cc_res.ok && cc_doc.value("platform", nlohmann::json::object()).value("app_source", std::string()) == "cc" &&
+                cc_meta_registered && cc_rt.document.project.clips.size() == 1 &&
+                cc_rt.document.project.assets.size() == 1,
+            "lv_err=" + lv_res.error + " cc_err=" + cc_res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.new_cc_lv_caption_only_minimal_structure_and_registration", false, std::string("exception: ") + e.what());
+    }
+
+    // 4. draft_info.json main file naming and missing source relativePath fallback (zero tokens).
+    try {
+        const fs::path info_path = fixtures / "jianying_9_0_draft_info_primary" / "draft_info.json";
+        auto info_imp = import_capcut_project(path_to_generic_utf8(info_path));
+        CapCutExportOptions info_opts;
+        info_opts.output_path = path_to_generic_utf8(tmp_root / "info_out");
+        const auto info_res = export_capcut_project(info_imp.document.project, info_opts);
+        const bool info_names_ok = fs::exists(tmp_root / "info_out" / "draft_info.json") &&
+            !fs::exists(tmp_root / "info_out" / "draft_content.json");
+        auto info_rt = import_capcut_project(path_to_generic_utf8(tmp_root / "info_out"));
+        const bool info_rt_ok = info_res.ok && info_names_ok &&
+            info_rt.document.project.captions.has_value() &&
+            info_imp.document.project.captions.has_value() &&
+            info_rt.document.project.captions->overrides.size() == info_imp.document.project.captions->overrides.size();
+
+        const fs::path rel_src = tmp_root / "rel_src";
+        const fs::path rel_font_path = rel_src / "fonts" / "custom.ttf";
+        const std::string font_key = "font_path";
+        nlohmann::json rel_draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "rv"}, {"type", "video"}, {"path", path_to_generic_utf8(real_media)}, {"duration", 4000000}, {"width", 640}, {"height", 360}}})},
+                {"texts", nlohmann::json::array({{{"id", "rt"}, {"type", "text"}, {"content", "{\"text\":\"RelPath\"}"}, {"font_size", 20}, {font_key, path_to_generic_utf8(rel_font_path)}}})}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "rvt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "rsegv"}, {"material_id", "rv"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}},
+                {{"id", "rtt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "rsegt"}, {"material_id", "rt"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(rel_src / "draft_content.json", rel_draft);
+        auto rel_imp = import_capcut_project(path_to_generic_utf8(rel_src));
+        fs::remove(rel_src / "draft_content.json", ec); // simulate source draft file gone after import
+        CapCutExportOptions rel_opts;
+        rel_opts.output_path = path_to_generic_utf8(tmp_root / "rel_out");
+        const auto rel_res = export_capcut_project(rel_imp.document.project, rel_opts);
+        const std::string rel_content_raw = read_text(tmp_root / "rel_out" / "draft_content.json");
+        const auto rel_out_doc = read_json(tmp_root / "rel_out" / "draft_content.json");
+        std::string out_font_path;
+        for (const auto& tm : rel_out_doc.at("materials").at("texts")) out_font_path = tm.value("font_path", std::string());
+        bool has_rel_warning = false;
+        for (const auto& w : rel_res.report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == "path_relative_fallback") has_rel_warning = true;
+        }
+        check("CAPCUT_EXPORT_V1.draft_info_primary_and_missing_source_path_fallback_no_tokens",
+            info_rt_ok && rel_res.ok &&
+                rel_content_raw.find("$dc_capcut_path:") == std::string::npos &&
+                !out_font_path.empty() && out_font_path.find("$dc_capcut_path:") == std::string::npos &&
+                has_rel_warning,
+            "info_ok=" + std::to_string(info_rt_ok) + " rel_ok=" + std::to_string(rel_res.ok) +
+                " fp=" + out_font_path + " warn=" + std::to_string(has_rel_warning));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.draft_info_primary_and_missing_source_path_fallback_no_tokens", false, std::string("exception: ") + e.what());
+    }
+
+    // 5. Atomic rejections, staging cleanup and MCP export contract (caption-only allowed, other formats unchanged).
+    try {
+        const fs::path src_dir = fixtures / "kf_ken_burns_scale_volume";
+        const auto hash_before = hash_tree(src_dir);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+
+        const fs::path existing_dir = tmp_root / "existing_out";
+        fs::create_directories(existing_dir, ec);
+        write_json(existing_dir / "marker.json", {{"keep", true}});
+        CapCutExportOptions existing_opts;
+        existing_opts.output_path = path_to_generic_utf8(existing_dir);
+        const auto existing_res = export_capcut_project(imp.document.project, existing_opts);
+
+        CapCutExportOptions same_opts;
+        same_opts.output_path = path_to_generic_utf8(src_dir);
+        const auto same_res = export_capcut_project(imp.document.project, same_opts);
+
+        CapCutExportOptions conflict_opts;
+        conflict_opts.output_path = path_to_generic_utf8(tmp_root / "conflict_out");
+        conflict_opts.target_variant = "lv";
+        const auto conflict_res = export_capcut_project(imp.document.project, conflict_opts);
+
+        const fs::path blocker_file = tmp_root / "blocker_file";
+        write_json(blocker_file, {{"block", true}});
+        CapCutExportOptions fail_opts;
+        fail_opts.output_path = path_to_generic_utf8(blocker_file / "child_draft");
+        const auto fail_res = export_capcut_project(imp.document.project, fail_opts);
+
+        const bool atomic_ok = !existing_res.ok && existing_res.draft_dir.empty() &&
+            fs::exists(existing_dir / "marker.json") && !fs::exists(existing_dir / "draft_content.json") &&
+            !same_res.ok && hash_tree(src_dir) == hash_before &&
+            !conflict_res.ok && !fs::exists(tmp_root / "conflict_out") &&
+            !fail_res.ok && !fail_res.error.empty() && count_staging_dirs(tmp_root) == 0;
+
+        Project cap_only = Project::make_default();
+        cap_only.captions = CaptionTrack{};
+        CaptionOverride ov;
+        ov.id = "mcp-cap-1";
+        ov.time = 0.1;
+        ov.end = 1.5;
+        ov.text = "MCP caption-only";
+        cap_only.captions->overrides.push_back(ov);
+
+        DecoderPool pool(2);
+        McpEngine engine(pool, gpu);
+        engine.load_project(cap_only, "CaptionOnly", "");
+        const auto video_empty = engine.call_tool("export", {{"format", "video"}});
+        const std::string mcp_dir_str = path_to_generic_utf8(tmp_root / "mcp_cap_only_out");
+        const auto mcp_exp = engine.call_tool("export", {
+            {"format", "capcut_draft"}, {"target_variant", "cc"}, {"output_path", mcp_dir_str}
+        });
+        const auto mcp_parsed = mcp_exp.value("isError", true) ? nlohmann::json::object()
+            : nlohmann::json::parse(mcp_exp.at("content").at(0).at("text").get<std::string>());
+        const std::string mcp_file = mcp_parsed.value("file", std::string());
+        const std::string mcp_draft_dir = mcp_parsed.value("draft_dir", std::string());
+        const auto exp_status = engine.call_tool("export_status", {});
+        const auto exp_status_j = exp_status.value("isError", true) ? nlohmann::json::object()
+            : nlohmann::json::parse(exp_status.at("content").at(0).at("text").get<std::string>());
+        bool job_done = false;
+        for (const auto& j : exp_status_j.value("jobs", exp_status_j.value("exports", nlohmann::json::array()))) {
+            if (j.value("job_id", std::string()) == mcp_parsed.value("job_id", std::string()) &&
+                j.value("raw_status", std::string()) == "done") job_done = true;
+        }
+
+        engine.load_project(Project::make_default(), "DefaultDirProj", "");
+        const auto def1 = engine.call_tool("export", {{"format", "capcut_draft"}, {"target_variant", "lv"}, {"verify_roundtrip", false}});
+        const auto def2 = engine.call_tool("export", {{"format", "capcut_draft"}, {"target_variant", "lv"}, {"verify_roundtrip", false}});
+        std::string def1_dir, def2_dir;
+        if (!def1.value("isError", true)) def1_dir = nlohmann::json::parse(def1.at("content").at(0).at("text").get<std::string>()).value("draft_dir", std::string());
+        if (!def2.value("isError", true)) def2_dir = nlohmann::json::parse(def2.at("content").at(0).at("text").get<std::string>()).value("draft_dir", std::string());
+        const bool default_dirs_ok = !def1_dir.empty() && !def2_dir.empty() && def1_dir != def2_dir &&
+            fs::is_directory(utf8_to_path(def1_dir)) && fs::is_directory(utf8_to_path(def2_dir));
+        if (!def1_dir.empty()) fs::remove_all(utf8_to_path(def1_dir), ec);
+        if (!def2_dir.empty()) fs::remove_all(utf8_to_path(def2_dir), ec);
+
+        check("CAPCUT_EXPORT_V1.atomic_rejections_cleanup_and_mcp_caption_only_export_contract",
+            atomic_ok && video_empty.value("isError", false) &&
+                !mcp_exp.value("isError", true) && mcp_file == mcp_dir_str && mcp_draft_dir == mcp_dir_str &&
+                mcp_parsed.value("format", std::string()) == "capcut_draft" &&
+                mcp_parsed.value("status", std::string()) == "done" &&
+                mcp_parsed.value("report", nlohmann::json::object()).contains("variant") &&
+                mcp_parsed.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                fs::is_directory(utf8_to_path(mcp_dir_str)) && job_done && default_dirs_ok,
+            "atomic=" + std::to_string(atomic_ok) + " mcp_err=" + (mcp_exp.value("isError", true) ? mcp_exp.dump().substr(0, 200) : std::string("no")) +
+                " job=" + std::to_string(job_done) + " def=" + std::to_string(default_dirs_ok));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.atomic_rejections_cleanup_and_mcp_caption_only_export_contract", false, std::string("exception: ") + e.what());
+    }
+
+    // 6. Review fix 1: shared text material between visible imported and invisible preserved text segments.
+    try {
+        const fs::path src_dir = tmp_root / "review_shared_text_src";
+        const std::string shared_content = "{\"text\":\"SHARED_ORIGINAL\",\"styles\":[{\"font\":{\"path\":\"" +
+            path_to_generic_utf8(real_media) + "\"},\"range\":[0,4]}]}";
+        nlohmann::json draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {{"texts", nlohmann::json::array({{{"id", "tShared"}, {"type", "text"}, {"content", shared_content}, {"font_size", 20}, {"text_color", "#FFFFFFFF"}}})},
+                {"videos", nlohmann::json::array()}, {"audios", nlohmann::json::array()}}},
+            {"tracks", nlohmann::json::array({
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "stVis"}, {"material_id", "tShared"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}},
+                    {{"id", "stInv"}, {"material_id", "tShared"}, {"visible", false}, {"target_timerange", {{"start", 2500000}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        p.captions->overrides.at(0).text = "EDITED_VISIBLE_ONLY";
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "review_shared_text_out");
+        const auto res = export_capcut_project(p, opts);
+        const auto out_doc = read_json(tmp_root / "review_shared_text_out" / "draft_content.json");
+        std::string inv_mat_id, vis_mat_id;
+        for (const auto& t : out_doc.at("tracks")) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                const std::string sid = s.value("id", std::string());
+                if (sid == "stInv") inv_mat_id = s.value("material_id", std::string());
+                if (sid == "stVis") vis_mat_id = s.value("material_id", std::string());
+            }
+        }
+        auto text_of_mat = [&](const std::string& mid) -> std::string {
+            for (const auto& m : out_doc.at("materials").at("texts")) {
+                if (m.value("id", std::string()) == mid) {
+                    nlohmann::json c = m.at("content").is_string() ? nlohmann::json::parse(m.at("content").get<std::string>()) : m.at("content");
+                    return c.value("text", std::string());
+                }
+            }
+            return {};
+        };
+        const std::string inv_text = text_of_mat(inv_mat_id);
+        const std::string vis_text = text_of_mat(vis_mat_id);
+        check("CAPCUT_EXPORT_V1.review_text_material_shared_with_invisible_preserved_cloned",
+            res.ok && !inv_mat_id.empty() && !vis_mat_id.empty() && inv_mat_id != vis_mat_id &&
+                inv_text == "SHARED_ORIGINAL" && vis_text == "EDITED_VISIBLE_ONLY" &&
+                res.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "ok=" + std::to_string(res.ok) + " inv_t=" + inv_text + " vis_t=" + vis_text + " err=" + res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_text_material_shared_with_invisible_preserved_cloned", false, std::string("exception: ") + e.what());
+    }
+
+    // 7. Review fix 2: string solid.color + alpha=0.5 must not square alpha.
+    try {
+        const fs::path src_dir = tmp_root / "review_alpha_src";
+        const std::string content_str = "{\"text\":\"AlphaHalf\",\"styles\":[{\"fill\":{\"content\":{\"render_type\":\"solid\",\"solid\":{\"color\":\"#FF8800\"}}},\"range\":[0,9]}]}";
+        nlohmann::json draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {{"texts", nlohmann::json::array({{{"id", "ta"}, {"type", "text"}, {"content", content_str}, {"font_size", 20}, {"text_color", "#FFFFFFFF"}}})},
+                {"videos", nlohmann::json::array()}, {"audios", nlohmann::json::array()}}},
+            {"tracks", nlohmann::json::array({
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "sta"}, {"material_id", "ta"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        auto& ov = p.captions->overrides.at(0);
+        if (ov.style_ranges.empty()) {
+            CaptionStyleRange r; r.start = 0; r.end = 9; r.color = RGBA{1.0, 0.5333333333, 0.0, 0.5}; ov.style_ranges.push_back(r);
+        } else {
+            ov.style_ranges[0].color = RGBA{1.0, 0.5333333333, 0.0, 0.5};
+        }
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "review_alpha_out");
+        const auto res = export_capcut_project(p, opts);
+        const auto out_doc = read_json(tmp_root / "review_alpha_out" / "draft_content.json");
+        std::string solid_color_out;
+        double solid_alpha_out = -1.0;
+        for (const auto& m : out_doc.at("materials").at("texts")) {
+            if (m.value("id", std::string()) != "ta") continue;
+            const nlohmann::json c = m.at("content").is_string() ? nlohmann::json::parse(m.at("content").get<std::string>()) : m.at("content");
+            if (!c.value("styles", nlohmann::json::array()).empty()) {
+                const auto& solid = c.at("styles").at(0).at("fill").at("content").at("solid");
+                solid_color_out = solid.value("color", std::string());
+                solid_alpha_out = solid.value("alpha", -1.0);
+            }
+        }
+        auto rt = import_capcut_project(path_to_generic_utf8(tmp_root / "review_alpha_out"));
+        std::optional<RGBA> rt_col;
+        if (rt.document.project.captions.has_value() && !rt.document.project.captions->overrides.empty() &&
+            !rt.document.project.captions->overrides[0].style_ranges.empty()) {
+            rt_col = rt.document.project.captions->overrides[0].style_ranges[0].color;
+        } else if (rt.document.project.captions.has_value() && rt.document.project.captions->style.text_color.has_value()) {
+            rt_col = rt.document.project.captions->style.text_color;
+        }
+        check("CAPCUT_EXPORT_V1.review_string_solid_color_alpha_half_not_squared",
+            res.ok && solid_color_out.size() == 7 && solid_color_out.front() == '#' && near_tol(solid_alpha_out, 0.5, 1e-4) &&
+                rt_col.has_value() && near_tol(rt_col->a, 0.5, 1e-3) && near_tol(rt_col->r, 1.0, 1e-2) &&
+                res.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "hex=" + solid_color_out + " alpha=" + std::to_string(solid_alpha_out) +
+                " rt_a=" + (rt_col ? std::to_string(rt_col->a) : std::string("none")) + " err=" + res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_string_solid_color_alpha_half_not_squared", false, std::string("exception: ") + e.what());
+    }
+
+    // 8. Review fix 3: gain_db<-91 and font_scale/size bounds share normalization with Expected roundtrip.
+    try {
+        const fs::path src_dir = tmp_root / "review_gain_src";
+        nlohmann::json draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "vg"}, {"type", "video"}, {"path", path_to_generic_utf8(real_media)}, {"duration", 4000000}, {"width", 640}, {"height", 360}}})},
+                {"texts", nlohmann::json::array({{{"id", "tg"}, {"type", "text"}, {"content", "{\"text\":\"BoundsText\"}"}, {"font_size", 20}, {"text_color", "#FFFFFFFF"}}})},
+                {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "sGain"}, {"material_id", "vg"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}},
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "sTxt"}, {"material_id", "tg"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        p.clips.at(0).gain_db = -100.0;
+        p.captions->style.size = 600.0;
+        for (auto& ov : p.captions->overrides) {
+            if (ov.style.has_value()) ov.style->size = 600.0;
+            ov.style_ranges.clear();
+            CaptionStyleRange r1; r1.start = 0; r1.end = 4; r1.font_scale = 0.05;
+            CaptionStyleRange r2; r2.start = 4; r2.end = 10; r2.font_scale = 25.0;
+            ov.style_ranges = {r1, r2};
+        }
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "review_gain_out");
+        opts.verify_roundtrip = true;
+        const auto res = export_capcut_project(p, opts);
+        auto rt = import_capcut_project(path_to_generic_utf8(tmp_root / "review_gain_out"));
+        const Clip* rc = rt.document.project.clips.empty() ? nullptr : &rt.document.project.clips.front();
+        check("CAPCUT_EXPORT_V1.review_gain_below_minus91_and_font_bounds_normalized",
+            res.ok && rc && near_tol(rc->gain_db, -91.0, 1e-3) &&
+                res.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "ok=" + std::to_string(res.ok) + " err=" + res.error + " rt_err=" + res.report.value("error", std::string()));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_gain_below_minus91_and_font_bounds_normalized", false, std::string("exception: ") + e.what());
+    }
+
+    // 9. Review fix 4: location exact/fallback match, old source pointer priority, deleted/empty assetId policy.
+    try {
+        const fs::path src_dir = tmp_root / "review_path_restore_src";
+        const std::string path_b = "C:/review_nonasset/B_payload.bin";
+        const std::string path_shared = "C:/review_media/shared_media_file.mp4";
+        nlohmann::json draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "vp"}, {"type", "video"}, {"path", path_shared}, {"preview_path", path_shared}, {"duration", 4000000}, {"width", 640}, {"height", 360}}})},
+                {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "delFirst"}, {"material_id", "vp"}, {"custom_path", "C:/review_nonasset/A_payload_delFirst.bin"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}},
+                    {{"id", "keepInv"}, {"material_id", "vp"}, {"visible", false}, {"custom_path", path_b}, {"target_timerange", {{"start", 1500000}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        p.clips.clear();
+
+        CapCutExportOptions opts_a;
+        opts_a.output_path = path_to_generic_utf8(tmp_root / "review_path_out_a");
+        const auto res_a = export_capcut_project(p, opts_a);
+        const auto doc_a = read_json(tmp_root / "review_path_out_a" / "draft_content.json");
+        std::string keep_custom_path;
+        for (const auto& t : doc_a.at("tracks")) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (s.value("id", std::string()) == "keepInv") keep_custom_path = s.value("custom_path", std::string());
+            }
+        }
+        const std::string preview_path_val = doc_a.at("materials").at("videos").at(0).value("preview_path", std::string());
+
+        Project p_no_asset = p;
+        p_no_asset.assets.clear();
+        CapCutExportOptions opts_del_asset;
+        opts_del_asset.output_path = path_to_generic_utf8(tmp_root / "review_path_out_no_asset");
+        const auto res_no_asset = export_capcut_project(p_no_asset, opts_del_asset);
+        const auto doc_no_asset = read_json(tmp_root / "review_path_out_no_asset" / "draft_content.json");
+        const std::string preview_after_del = doc_no_asset.at("materials").at("videos").at(0).value("preview_path", std::string());
+        bool has_asset_warn = false;
+        for (const auto& w : res_no_asset.report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == "asset_path_unavailable") has_asset_warn = true;
+        }
+
+        auto imp_missing = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p_missing_src = imp_missing.document.project;
+        p_missing_src.clips.clear();
+        fs::remove(src_dir / "draft_content.json", ec);
+        CapCutExportOptions opts_miss_src;
+        opts_miss_src.output_path = path_to_generic_utf8(tmp_root / "review_path_out_miss_src");
+        const auto res_miss = export_capcut_project(p_missing_src, opts_miss_src);
+        const std::string miss_raw = read_text(tmp_root / "review_path_out_miss_src" / "draft_content.json");
+        const auto doc_miss = nlohmann::json::parse(miss_raw);
+        std::string miss_custom_path = "unset";
+        for (const auto& t : doc_miss.at("tracks")) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (s.value("id", std::string()) == "keepInv") miss_custom_path = s.value("custom_path", std::string("missing_field"));
+            }
+        }
+        bool has_unresolved_warn = false;
+        for (const auto& w : res_miss.report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == "path_token_unresolved") has_unresolved_warn = true;
+        }
+
+        check("CAPCUT_EXPORT_V1.review_path_restore_old_pointer_and_deleted_assetid_policies",
+            res_a.ok && keep_custom_path == path_b && preview_path_val == path_shared &&
+                res_no_asset.ok && preview_after_del.empty() && has_asset_warn &&
+                res_miss.ok && miss_custom_path.empty() && has_unresolved_warn &&
+                miss_raw.find("$dc_capcut_path:") == std::string::npos,
+            "a_ok=" + std::to_string(res_a.ok) + " keepPath=" + keep_custom_path + " prev=" + preview_path_val +
+                " noAsset=" + preview_after_del + "/" + std::to_string(has_asset_warn) +
+                " miss=" + miss_custom_path + "/" + std::to_string(has_unresolved_warn));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_path_restore_old_pointer_and_deleted_assetid_policies", false, std::string("exception: ") + e.what());
+    }
+
+    // 10. Review fix 5: two asset ids -> same source material cloned; preserved untracked ids reserved; empty id segment sourcePointer.
+    try {
+        const fs::path media2 = tmp_root / "real_video_2.mp4";
+        generate_synthetic_test_mp4(path_to_generic_utf8(media2), 320, 180, 30.0, 3.0, 330.0);
+        const fs::path src_dir = tmp_root / "review_asset_clone_src";
+        nlohmann::json draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "vc"}, {"type", "video"}, {"path", path_to_generic_utf8(real_media)}, {"duration", 4000000}, {"width", 640}, {"height", 360}}})},
+                {"audios", nlohmann::json::array()}, {"texts", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "emptyIdSkip"}, {"material_id", "vc"}, {"visible", false}, {"target_timerange", {{"start", 3000000}, {"duration", 500000}}}},
+                    {{"material_id", "vc"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+
+        MediaAsset a2 = p.assets.at(0);
+        a2.id = "second_asset_id";
+        a2.path = path_to_generic_utf8(media2);
+        a2.name = "SecondAsset.mp4";
+        p.assets.push_back(a2);
+        Clip c2;
+        c2.id = "emptyIdSkip";
+        c2.track_id = p.video_tracks.at(0).id;
+        c2.kind = ClipKind::Video;
+        c2.asset_id = a2.id;
+        c2.start = 1.5;
+        c2.duration = 1.0;
+        p.clips.push_back(c2);
+
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "review_asset_clone_out");
+        const auto res = export_capcut_project(p, opts);
+        const auto out_doc = res.ok ? read_json(tmp_root / "review_asset_clone_out" / "draft_content.json") : nlohmann::json({{"tracks", nlohmann::json::array()}, {"materials", {{"videos", nlohmann::json::array()}}}});
+        std::set<std::string> seg_ids;
+        int dup_id_count = 0;
+        int colliding_preserved_id_count = 0;
+        std::string mat_for_first_clip, mat_for_new_clip, path_for_first_mat, path_for_new_mat;
+        auto path_of_video_mat = [&](const std::string& mid) -> std::string {
+            for (const auto& m : out_doc.at("materials").at("videos")) {
+                if (m.value("id", std::string()) == mid) return m.value("path", std::string());
+            }
+            return {};
+        };
+        for (const auto& t : out_doc.at("tracks")) {
+            if (t.value("type", std::string()) != "video") continue;
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                const std::string sid = s.value("id", std::string());
+                if (sid.empty() || !seg_ids.insert(sid).second) ++dup_id_count;
+                if (sid == "emptyIdSkip") ++colliding_preserved_id_count;
+                const int64_t st_us = s.at("target_timerange").value("start", int64_t(-1));
+                if (st_us == 0 && s.value("visible", true)) mat_for_first_clip = s.value("material_id", std::string());
+                if (st_us == 1500000 && s.value("visible", true)) mat_for_new_clip = s.value("material_id", std::string());
+            }
+        }
+        path_for_first_mat = path_of_video_mat(mat_for_first_clip);
+        path_for_new_mat = path_of_video_mat(mat_for_new_clip);
+        auto rt = res.ok ? import_capcut_project(path_to_generic_utf8(tmp_root / "review_asset_clone_out")) : CapCutImportResult{};
+        check("CAPCUT_EXPORT_V1.review_distinct_assets_clone_material_untracked_ids_and_empty_segment_id",
+            res.ok && dup_id_count == 0 && colliding_preserved_id_count == 1 &&
+                !mat_for_first_clip.empty() && !mat_for_new_clip.empty() && mat_for_first_clip != mat_for_new_clip &&
+                path_for_first_mat.find("real_video_2") == std::string::npos &&
+                path_for_new_mat.find("real_video_2") != std::string::npos &&
+                rt.document.project.clips.size() == 2 &&
+                res.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "ok=" + std::to_string(res.ok) + " dupIds=" + std::to_string(dup_id_count) +
+                " skipCnt=" + std::to_string(colliding_preserved_id_count) +
+                " mats=" + mat_for_first_clip + "/" + mat_for_new_clip + " err=" + res.error + " rtRep=" + res.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("mismatches", nlohmann::json::array()).dump().substr(0, 300));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_distinct_assets_clone_material_untracked_ids_and_empty_segment_id", false, std::string("exception: ") + e.what());
+    }
+
+    // 11. Review fix 6: complete field roundtrip checks and report retention on roundtrip failure.
+    try {
+        const fs::path src_dir = tmp_root / "review_full_fields_src";
+        nlohmann::json draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "vf"}, {"type", "video"}, {"path", path_to_generic_utf8(real_media)}, {"duration", 4000000}, {"width", 640}, {"height", 360}, {"local_material_id", "lm-full"}}})},
+                {"texts", nlohmann::json::array({{{"id", "tf"}, {"type", "text"}, {"content", "{\"text\":\"FullFields\"}"}, {"font_size", 20}, {"text_color", "#FFFFFFFF"}}})},
+                {"audios", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "sf"}, {"material_id", "vf"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}}
+                })}},
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "stf"}, {"material_id", "tf"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        Clip& c0 = p.clips.at(0);
+        KeyframePoint kp; kp.time = 0.0; kp.value = 0.42; kp.easing = "linear";
+        c0.keyframes = std::map<std::string, std::vector<KeyframePoint>>{{"opacity", {kp}}};
+        for (auto& a : p.assets) { a.duration = 3.75; a.width = 800; a.height = 450; }
+        auto& ov = p.captions->overrides.at(0);
+        ov.text = "FullFields";
+        CaptionStyle st;
+        st.size = 26.0;
+        st.font_name = "BaseFontFamily";
+        st.text_color = RGBA{0.8, 0.4, 0.2, 1.0};
+        st.outline = true;
+        st.outline_width = 2.5;
+        st.outline_color = RGBA{0.1, 0.2, 0.3, 1.0};
+        ov.style = st;
+        CaptionStyleRange fr;
+        fr.start = 0; fr.end = 4; fr.font_name = "RangeFontFam"; fr.font_scale = 1.25; fr.color = RGBA{0.5, 0.6, 0.7, 1.0};
+        ov.style_ranges = {fr};
+        CaptionOverride single_span_ov;
+        single_span_ov.id = "single-span-cap";
+        single_span_ov.time = 2.2;
+        single_span_ov.end = 3.4;
+        single_span_ov.text = "OneSpan";
+        CaptionStyle single_st = st;
+        single_st.size = 33.0;
+        single_st.font_name = "MaterialOnlyFont";
+        single_span_ov.style = single_st;
+        CaptionStyleRange fsr;
+        fsr.start = 0; fsr.end = 7; fsr.font_name = "MergedFont";
+        single_span_ov.style_ranges = {fsr};
+        p.captions->overrides.push_back(single_span_ov);
+
+        CapCutExportOptions ok_opts;
+        ok_opts.output_path = path_to_generic_utf8(tmp_root / "review_full_fields_out");
+        const auto res_ok = export_capcut_project(p, ok_opts);
+
+        const fs::path src_missing = tmp_root / "review_fail_rt_src";
+        nlohmann::json mdraft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {{"videos", nlohmann::json::array()}, {"texts", nlohmann::json::array()}, {"audios", nlohmann::json::array()}}},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "sv_missing"}, {"material_id", "missing_mat_id"}, {"visible", true}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_missing / "draft_content.json", mdraft);
+        auto mimp = import_capcut_project(path_to_generic_utf8(src_missing));
+        Project mp = mimp.document.project;
+        mp.clips.clear();
+        MediaAsset mna;
+        mna.id = "missing_mat_id";
+        mna.path = path_to_generic_utf8(real_media);
+        mna.name = "NowExists.mp4";
+        mna.kind = MediaKind::Video;
+        mna.duration = 4.0;
+        mna.width = 640;
+        mna.height = 360;
+        mp.assets.push_back(mna);
+        Clip mnc;
+        mnc.id = "new_clip_satisfying_mat";
+        mnc.track_id = mp.video_tracks.at(0).id;
+        mnc.kind = ClipKind::Video;
+        mnc.asset_id = mna.id;
+        mnc.duration = 1.0;
+        mp.clips.push_back(mnc);
+        CapCutExportOptions fail_opts;
+        fail_opts.output_path = path_to_generic_utf8(tmp_root / "review_fail_rt_out");
+        const auto res_fail = export_capcut_project(mp, fail_opts);
+        const auto& rt_rep = res_fail.report.value("roundtrip", nlohmann::json::object());
+        const bool report_complete = rt_rep.value("enabled", false) && rt_rep.contains("comparison") &&
+            rt_rep.contains("importReport") && !rt_rep.at("importReport").empty() &&
+            rt_rep.value("comparison", nlohmann::json::object()).value("mismatches", nlohmann::json::array()).size() > 0;
+
+        check("CAPCUT_EXPORT_V1.review_full_field_roundtrip_and_failure_report_retained",
+            res_ok.ok && res_ok.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                res_ok.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("assetFieldsMatch", false) &&
+                res_ok.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("metaRegisteredMatch", false) &&
+                !res_fail.ok && !res_fail.error.empty() && report_complete &&
+                !fs::exists(tmp_root / "review_fail_rt_out") && count_staging_dirs(tmp_root) == 0,
+            "ok1=" + std::to_string(res_ok.ok) + " e1=" + res_ok.error + " ok2=" + std::to_string(res_fail.ok) + " rcmp=" + std::to_string(report_complete));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_full_field_roundtrip_and_failure_report_retained", false, std::string("exception: ") + e.what());
+    }
+
+    // 12. Review fix 7: fixed speed syncs constant speeds material (clone if shared); curve speed preserved + warning.
+    try {
+        const fs::path src_dir = tmp_root / "review_speed_src";
+        nlohmann::json draft = {
+            {"fps", 30}, {"platform", {{"app_source", "cc"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "vs1"}, {"type", "video"}, {"path", path_to_generic_utf8(real_media)}, {"duration", 4000000}, {"width", 640}, {"height", 360}},
+                    {{"id", "vs2"}, {"type", "video"}, {"path", path_to_generic_utf8(real_media)}, {"duration", 4000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"speeds", nlohmann::json::array({
+                    {{"id", "spShared"}, {"type", "speed"}, {"mode", 0}, {"speed", 1.0}, {"curve_speed", nullptr}},
+                    {{"id", "spCurve"}, {"type", "speed"}, {"mode", 1}, {"speed", 1.0}, {"curve_speed", {{"points", nlohmann::json::array({1, 2})}}}}
+                })},
+                {"audios", nlohmann::json::array()}, {"texts", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "segSp1"}, {"material_id", "vs1"}, {"speed", 1.0}, {"extra_material_refs", nlohmann::json::array({"spShared"})}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}},
+                    {{"id", "segSp2"}, {"material_id", "vs2"}, {"speed", 1.0}, {"extra_material_refs", nlohmann::json::array({"spShared"})}, {"target_timerange", {{"start", 1200000}, {"duration", 1000000}}}},
+                    {{"id", "segSpC"}, {"material_id", "vs1"}, {"speed", 1.0}, {"extra_material_refs", nlohmann::json::array({"spCurve"})}, {"target_timerange", {{"start", 2500000}, {"duration", 1000000}}}}
+                })}}
+            })}
+        };
+        write_json(src_dir / "draft_content.json", draft);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        for (auto& c : p.clips) {
+            if (c.id == "segSp1") c.speed = 2.5;
+            if (c.id == "segSp2") c.speed = 1.25;
+            if (c.id == "segSpC") c.speed = 1.8;
+        }
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "review_speed_out");
+        const auto res = export_capcut_project(p, opts);
+        const auto out_doc = read_json(tmp_root / "review_speed_out" / "draft_content.json");
+        auto speed_mat_by_id = [&](const std::string& mid) -> nlohmann::json {
+            for (const auto& m : out_doc.at("materials").at("speeds")) if (m.value("id", std::string()) == mid) return m;
+            return nlohmann::json::object();
+        };
+        std::string ref1, ref2, refc;
+        for (const auto& t : out_doc.at("tracks")) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                const std::string sid = s.value("id", std::string());
+                if (sid != "segSp1" && sid != "segSp2" && sid != "segSpC") continue;
+                for (const auto& r : s.value("extra_material_refs", nlohmann::json::array())) {
+                    const std::string rid = r.get<std::string>();
+                    for (const auto& m : out_doc.at("materials").at("speeds")) {
+                        if (m.value("id", std::string()) == rid) {
+                            if (sid == "segSp1") ref1 = rid;
+                            if (sid == "segSp2") ref2 = rid;
+                            if (sid == "segSpC") refc = rid;
+                        }
+                    }
+                }
+            }
+        }
+        const auto sm1 = speed_mat_by_id(ref1);
+        const auto sm2 = speed_mat_by_id(ref2);
+        const auto smc = speed_mat_by_id(refc);
+        bool curve_warn = false;
+        for (const auto& w : res.report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == "curve_speed_preserved_on_export") curve_warn = true;
+        }
+        const nlohmann::json expected_curve = {{"points", nlohmann::json::array({1, 2})}};
+        check("CAPCUT_EXPORT_V1.review_fixed_speeds_material_sync_clone_and_curve_preserved",
+            res.ok && !ref1.empty() && !ref2.empty() && !refc.empty() &&
+                ref1 != ref2 &&
+                near_tol(sm1.value("speed", 0.0), 2.5, 1e-6) && near_tol(sm2.value("speed", 0.0), 1.25, 1e-6) &&
+                sm1.value("mode", 1.0) == 0.0 && sm2.value("mode", 1.0) == 0.0 &&
+                smc.value("mode", 0.0) == 1.0 && smc.value("curve_speed", nlohmann::json()) == expected_curve &&
+                curve_warn && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "ok=" + std::to_string(res.ok) + " refs=" + ref1 + "/" + ref2 + " err=" + res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_fixed_speeds_material_sync_clone_and_curve_preserved", false, std::string("exception: ") + e.what());
+    }
+
+    // 13. Review round 3: empty-path asset clip is skipped in meta registration by policy and meta_ok passes roundtrip.
+    try {
+        Project p = Project::make_default();
+        MediaAsset a;
+        a.id = "empty-path-asset";
+        a.path = "";
+        a.name = "MissingPathAsset";
+        a.kind = MediaKind::Video;
+        a.duration = 2.0;
+        a.width = 640;
+        a.height = 360;
+        p.assets.push_back(a);
+        Clip c;
+        c.id = "empty-path-clip";
+        c.track_id = p.video_tracks.at(0).id;
+        c.kind = ClipKind::Video;
+        c.asset_id = a.id;
+        c.start = 0.0;
+        c.duration = 1.5;
+        p.clips.push_back(c);
+
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "review_empty_path_asset_out");
+        opts.target_variant = "cc";
+        const auto res = export_capcut_project(p, opts);
+        bool has_empty_warn = false;
+        for (const auto& w : res.report.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == "asset_empty_path") has_empty_warn = true;
+        }
+        const auto& comp = res.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object());
+        const bool dir_created = fs::is_directory(tmp_root / "review_empty_path_asset_out");
+        check("CAPCUT_EXPORT_V1.review_empty_path_asset_clip_skips_meta_roundtrip",
+            res.ok && dir_created && res.report.value("registeredAssetCount", -1) == 0 &&
+                has_empty_warn && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                comp.value("metaRegisteredMatch", false) && comp.value("assetFieldsMatch", false) &&
+                count_staging_dirs(tmp_root) == 0,
+            "ok=" + std::to_string(res.ok) + " reg=" + std::to_string(res.report.value("registeredAssetCount", -1)) +
+                " err=" + res.error + " mm=" + comp.value("mismatches", nlohmann::json::array()).dump().substr(0, 300));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V1.review_empty_path_asset_clip_skips_meta_roundtrip", false, std::string("exception: ") + e.what());
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+
+static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
+    (void)gpu;
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_export_v2_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+
+    auto read_text = [](const fs::path& p) -> std::string {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) return {};
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto read_json = [&](const fs::path& p) -> nlohmann::json {
+        return nlohmann::json::parse(read_text(p));
+    };
+    auto write_json = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto hash_tree = [&](const fs::path& root) {
+        std::map<std::string, std::string> hashes;
+        std::error_code hec;
+        for (const auto& entry : fs::recursive_directory_iterator(root, hec)) {
+            if (!entry.is_regular_file(hec)) continue;
+            const std::string rel = path_to_generic_utf8(fs::relative(entry.path(), root, hec));
+            hashes[rel] = compute_file_sha256_hex(path_to_generic_utf8(entry.path()));
+        }
+        return hashes;
+    };
+    auto near_v2 = [](double a, double b) { return std::isfinite(a) && std::abs(a - b) <= 1e-4; };
+    auto near_e_v2 = [](double a, double b, double eps) { return std::isfinite(a) && std::abs(a - b) <= eps; };
+    auto has_warn = [](const nlohmann::json& report, const std::string& code) -> bool {
+        for (const auto& w : report.value("warnings", nlohmann::json::array())) {
+            if (w.is_object() && w.value("code", std::string()) == code) return true;
+        }
+        return false;
+    };
+    auto find_clip = [](Project& p, const std::string& id) -> Clip* {
+        for (auto& c : p.clips) if (c.id == id) return &c;
+        return nullptr;
+    };
+    auto find_seg = [](const nlohmann::json& doc, const std::string& sid) -> nlohmann::json {
+        for (const auto& t : doc.value("tracks", nlohmann::json::array())) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (s.is_object() && s.value("id", std::string()) == sid) return s;
+            }
+        }
+        return nlohmann::json::object();
+    };
+    auto find_mat = [](const nlohmann::json& doc, const std::string& bucket, const std::string& mid) -> nlohmann::json {
+        const auto mats = doc.value("materials", nlohmann::json::object());
+        for (const auto& m : mats.value(bucket, nlohmann::json::array())) {
+            if (m.is_object() && m.value("id", std::string()) == mid) return m;
+        }
+        return nlohmann::json::object();
+    };
+    auto refs_in_bucket = [&](const nlohmann::json& doc, const nlohmann::json& seg, const std::string& bucket) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        std::set<std::string> seen;
+        for (const auto& r : seg.value("extra_material_refs", nlohmann::json::array())) {
+            if (!r.is_string()) continue;
+            const std::string rid = r.get<std::string>();
+            if (rid.empty() || !seen.insert(rid).second) continue;
+            const auto m = find_mat(doc, bucket, rid);
+            if (!m.empty()) out.push_back(rid);
+        }
+        return out;
+    };
+    auto groups_of = [](const nlohmann::json& seg, const std::string& ptype) -> std::vector<nlohmann::json> {
+        std::vector<nlohmann::json> out;
+        for (const auto& g : seg.value("common_keyframes", nlohmann::json::array())) {
+            if (g.is_object() && g.value("property_type", std::string()) == ptype) out.push_back(g);
+        }
+        return out;
+    };
+    auto kf_pt = [](const std::string& id, int64_t t_us, double v, const std::string& ctype,
+                    double rx = 0.0, double ry = 0.0, double lx = 0.0, double ly = 0.0, const std::string& gid = "") {
+        return nlohmann::json{
+            {"id", id}, {"curveType", ctype}, {"time_offset", t_us},
+            {"left_control", {{"x", lx}, {"y", ly}}},
+            {"right_control", {{"x", rx}, {"y", ry}}},
+            {"values", nlohmann::json::array({v})}, {"string_value", ""}, {"graphID", gid}
+        };
+    };
+    auto make_base_doc = [](const std::string& variant) {
+        return nlohmann::json{
+            {"fps", 30}, {"duration", 10000000},
+            {"platform", {{"app_source", variant}, {"app_version", variant == "cc" ? "8.6.0" : "5.5.0"}}},
+            {"canvas_config", {{"width", 640}, {"height", 360}, {"ratio", "16:9"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array()}, {"audios", nlohmann::json::array()},
+                {"texts", nlohmann::json::array()}, {"speeds", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array()}
+        };
+    };
+    auto make_media_seg = [](const std::string& id, const std::string& mid, int64_t start_us, int64_t dur_us,
+                             const nlohmann::json& refs) {
+        return nlohmann::json{
+            {"id", id}, {"material_id", mid}, {"visible", true},
+            {"target_timerange", {{"start", start_us}, {"duration", dur_us}}},
+            {"source_timerange", {{"start", 0}, {"duration", dur_us}}},
+            {"speed", 1.0}, {"volume", 1.0},
+            {"extra_material_refs", refs}
+        };
+    };
+    auto make_circle_mat = [](const std::string& id, double w, double h) {
+        return nlohmann::json{
+            {"id", id}, {"type", "mask"}, {"name", "Circle"}, {"resource_type", "circle"},
+            {"resource_id", "7374021188315517456"}, {"path", "/fixtures/cache/effect/1068046525/abc123"},
+            {"platform", "all"}, {"enable_video_mask", true},
+            {"config", {{"width", w}, {"height", h}, {"centerX", 0.0}, {"centerY", 0.0},
+                        {"rotation", 0.0}, {"feather", 0.0}, {"expansion", 0.0},
+                        {"roundCorner", 0.0}, {"invert", false}, {"aspectRatio", 1.0}}}
+        };
+    };
+    auto make_dissolve_mat = [](const std::string& id, int64_t dur_us, const std::string& path) {
+        return nlohmann::json{
+            {"id", id}, {"type", "transition"}, {"name", "Dissolve"},
+            {"effect_id", "6724846004274729480"}, {"resource_id", "6724846004274729480"},
+            {"duration", dur_us}, {"path", path}, {"platform", "all"}
+        };
+    };
+
+    const fs::path real_media = tmp_root / "v2_media.mp4";
+    generate_synthetic_test_mp4(path_to_generic_utf8(real_media), 640, 360, 30.0, 10.0, 440.0);
+    const std::string media_path = path_to_generic_utf8(real_media);
+
+    auto video_mat = [&](const std::string& id) {
+        return nlohmann::json{{"id", id}, {"type", "video"}, {"path", media_path},
+                              {"duration", 10000000}, {"width", 640}, {"height", 360}, {"local_material_id", generate_uuid()}};
+    };
+    auto constant_speed = [](const std::string& id) {
+        return nlohmann::json{{"id", id}, {"type", "speed"}, {"mode", 0}, {"speed", 1.0}, {"curve_speed", nullptr}};
+    };
+
+    auto make_kf_source = [&](const std::string& dir_name) -> fs::path {
+        const fs::path src_dir = tmp_root / dir_name;
+        nlohmann::json doc = make_base_doc("cc");
+        doc["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        doc["materials"]["speeds"] = nlohmann::json::array({constant_speed("spA"), constant_speed("spB")});
+        auto sA = make_media_seg("segA", "va", 0, 2000000, nlohmann::json::array({"spA"}));
+        sA["common_keyframes"] = nlohmann::json::array({
+            {{"id", "kf-sx-g"}, {"material_id", ""}, {"property_type", "KFTypeScaleX"},
+             {"keyframe_list", nlohmann::json::array({
+                 kf_pt("sx0", 0, 1.0, "FreeCurveInOut", 200000, 0.2, 0, 0),
+                 kf_pt("sx1", 1000000, 1.5, "FreeCurveInOut", 0, 0, -200000, -0.05, "graph-orig-1")
+             })}},
+            {{"id", "kf-alpha-g"}, {"material_id", ""}, {"property_type", "KFTypeAlpha"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("a0", 0, 0.8, "Line"), kf_pt("a1", 1000000, 0.5, "Line")})}},
+            {{"id", "kf-vol-g"}, {"material_id", ""}, {"property_type", "KFTypeVolume"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("v0", 0, 0.9, "Line"), kf_pt("v1", 1000000, 0.4, "Line")})}}
+        });
+        auto sB = make_media_seg("segB", "vb", 2000000, 2000000, nlohmann::json::array({"spB"}));
+        sB["common_keyframes"] = nlohmann::json::array({
+            {{"id", "kf-sy-g"}, {"material_id", ""}, {"property_type", "KFTypeScaleY"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("sy0", 0, 1.0, "Line"), kf_pt("sy1", 1000000, 1.2, "Line")})}},
+            {{"id", "kf-pos-g"}, {"material_id", ""}, {"property_type", "KFTypePositionX"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("px0", 0, 0.0, "Line"), kf_pt("px1", 1000000, 10.0, "Line")})}}
+        });
+        doc["tracks"] = nlohmann::json::array({
+            {{"id", "vt1"}, {"type", "video"}, {"segments", nlohmann::json::array({sA, sB})}}
+        });
+        write_json(src_dir / "draft_content.json", doc);
+        return src_dir;
+    };
+
+    // 1. Keyframe edit, Bezier inverse math, ID/graphID reuse, new group UUID, volume left unmapped.
+    try {
+        const fs::path src_dir = make_kf_source("kf_src_1");
+        const auto hash_before = hash_tree(src_dir);
+        const nlohmann::json src_doc = read_json(src_dir / "draft_content.json");
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+
+        KeyframePoint k0; k0.time = 0.0; k0.value = 1.2; k0.easing = "bezier";
+        k0.handle_out = std::array<double, 2>{0.25, 0.4};
+        KeyframePoint k1; k1.time = 0.8; k1.value = 2.0; k1.easing = "bezier";
+        k1.handle_in = std::array<double, 2>{0.7, -0.2};
+        k1.handle_out = std::array<double, 2>{0.3, 0.5};
+        KeyframePoint k2; k2.time = 1.6; k2.value = 0.9; k2.easing = "linear";
+        k2.handle_in = std::array<double, 2>{0.2, 0.8};
+
+        KeyframePoint y0; y0.time = 0.1; y0.value = 0.8; y0.easing = "linear";
+        KeyframePoint y1; y1.time = 1.0; y1.value = 1.1; y1.easing = "linear";
+        KeyframePoint o0; o0.time = 0.0; o0.value = 0.35; o0.easing = "linear";
+        KeyframePoint o1; o1.time = 0.5; o1.value = 0.75; o1.easing = "linear";
+        KeyframePoint v0; v0.time = 0.0; v0.value = 0.8; v0.easing = "linear";
+
+        Clip* cA = find_clip(p, "segA");
+        Clip* cB = find_clip(p, "segB");
+        if (cA && cA->keyframes.has_value() && cB && cB->keyframes.has_value()) {
+            (*cA->keyframes)["scale_x"] = {k0, k1, k2};
+            (*cA->keyframes)["scale_y"] = {y0, y1};
+            (*cA->keyframes)["opacity"] = {o0, o1};
+            (*cA->keyframes)["volume"] = {v0};
+            cB->keyframes->erase("scale_y");
+        }
+
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "kf_out_1");
+        opts.verify_roundtrip = true;
+        const auto res = export_capcut_project(p, opts);
+        const nlohmann::json out_doc = read_json(tmp_root / "kf_out_1" / "draft_content.json");
+        const auto segA = find_seg(out_doc, "segA");
+        const auto segB = find_seg(out_doc, "segB");
+        const auto sx = groups_of(segA, "KFTypeScaleX");
+        const auto sa = groups_of(segA, "KFTypeAlpha");
+        const auto sy = groups_of(segA, "KFTypeScaleY");
+        const auto sv = groups_of(segA, "KFTypeVolume");
+        const auto sby = groups_of(segB, "KFTypeScaleY");
+        const auto sbp = groups_of(segB, "KFTypePositionX");
+
+        bool raw_ok = sx.size() == 1 && sa.size() == 1 && sy.size() == 1 && sv.size() == 1 &&
+            sby.empty() && sbp.size() == 1 && sy.at(0).value("id", std::string()) != "" &&
+            sy.at(0).value("id", std::string()) != "kf-sy-g";
+        nlohmann::json orig_vol_g, orig_pos_g;
+        for (const auto& g : src_doc.at("tracks").at(0).at("segments").at(0).at("common_keyframes"))
+            if (g.value("property_type", std::string()) == "KFTypeVolume") orig_vol_g = g;
+        for (const auto& g : src_doc.at("tracks").at(0).at("segments").at(1).at("common_keyframes"))
+            if (g.value("property_type", std::string()) == "KFTypePositionX") orig_pos_g = g;
+        raw_ok = raw_ok && sv.at(0) == orig_vol_g && sbp.at(0) == orig_pos_g;
+
+        if (raw_ok) {
+            raw_ok = sx.at(0).value("id", std::string()) == "kf-sx-g" &&
+                sa.at(0).value("id", std::string()) == "kf-alpha-g";
+            const auto& kl = sx.at(0).at("keyframe_list");
+            if (!kl.is_array() || kl.size() != 3) {
+                raw_ok = false;
+            } else {
+                raw_ok = raw_ok &&
+                    kl.at(0).value("id", std::string()) == "sx0" &&
+                    kl.at(1).value("id", std::string()) == "sx1" &&
+                    kl.at(2).value("id", std::string()).size() >= 32 &&
+                    kl.at(0).value("graphID", std::string()) == "" &&
+                    kl.at(1).value("graphID", std::string()) == "graph-orig-1" &&
+                    kl.at(0).value("time_offset", int64_t(-1)) == 0 &&
+                    kl.at(0).value("curveType", std::string()) == "FreeCurveInOut" &&
+                    near_v2(kl.at(0).at("values").at(0).get<double>(), 1.2) &&
+                    near_e_v2(kl.at(0).at("right_control").value("x", 0.0), 200000.0, 1e-2) &&
+                    near_e_v2(kl.at(0).at("right_control").value("y", 0.0), 0.32, 1e-6) &&
+                    near_e_v2(kl.at(1).at("left_control").value("x", 0.0), -240000.0, 1e-2) &&
+                    near_e_v2(kl.at(1).at("left_control").value("y", 0.0), -0.96, 1e-6) &&
+                    near_e_v2(kl.at(1).at("right_control").value("x", 0.0), 240000.0, 1e-2) &&
+                    near_e_v2(kl.at(1).at("right_control").value("y", 0.0), -0.55, 1e-6) &&
+                    near_e_v2(kl.at(2).at("left_control").value("x", 0.0), -640000.0, 1e-2) &&
+                    near_e_v2(kl.at(2).at("left_control").value("y", 0.0), 0.22, 1e-6) &&
+                    kl.at(2).value("curveType", std::string()) == "Line" &&
+                    kl.at(0).at("time_offset").is_number() && kl.at(0).at("values").at(0).is_number();
+            }
+            const auto& al = sa.at(0).at("keyframe_list");
+            raw_ok = raw_ok && al.is_array() && al.size() == 2 &&
+                near_v2(al.at(0).at("values").at(0).get<double>(), 0.35) &&
+                near_v2(al.at(1).at("values").at(0).get<double>(), 0.75) &&
+                near_e_v2(segA.at("clip").value("alpha", 0.0), 0.35, 1e-5);
+        }
+
+        bool re_ok = false;
+        if (res.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "kf_out_1")).document.project;
+            const Clip* rcA = nullptr; const Clip* rcB = nullptr;
+            for (const auto& c : rp.clips) {
+                if (c.id == "segA") rcA = &c;
+                if (c.id == "segB") rcB = &c;
+            }
+            if (rcA && rcB && rcA->keyframes.has_value() && rcB->keyframes.has_value()) {
+                auto sx_it = rcA->keyframes->find("scale_x");
+                auto sy_it = rcA->keyframes->find("scale_y");
+                auto op_it = rcA->keyframes->find("opacity");
+                re_ok = sx_it != rcA->keyframes->end() && sy_it != rcA->keyframes->end() &&
+                    op_it != rcA->keyframes->end() && rcB->keyframes->count("scale_y") == 0 &&
+                    sx_it->second.size() == 3 && sy_it->second.size() == 2 && op_it->second.size() == 2;
+                if (re_ok) {
+                    const auto& t = sx_it->second;
+                    re_ok = near_v2(t[0].value, 1.2) && near_v2(t[1].value, 2.0) && near_v2(t[2].value, 0.9) &&
+                        near_v2(t[0].time, 0.0) && near_v2(t[1].time, 0.8) && near_v2(t[2].time, 1.6) &&
+                        t[0].easing == "bezier" && t[1].easing == "bezier" && t[2].easing == "linear" &&
+                        t[0].handle_out.has_value() && near_e_v2((*t[0].handle_out)[0], 0.25, 1e-5) && near_e_v2((*t[0].handle_out)[1], 0.4, 1e-5) &&
+                        t[1].handle_in.has_value() && near_e_v2((*t[1].handle_in)[0], 0.7, 1e-5) && near_e_v2((*t[1].handle_in)[1], -0.2, 1e-5) &&
+                        t[1].handle_out.has_value() && near_e_v2((*t[1].handle_out)[0], 0.3, 1e-5) && near_e_v2((*t[1].handle_out)[1], 0.5, 1e-5) &&
+                        t[2].handle_in.has_value() && near_e_v2((*t[2].handle_in)[0], 0.2, 1e-5) && near_e_v2((*t[2].handle_in)[1], 0.8, 1e-5) &&
+                        near_v2(op_it->second[0].value, 0.35) && near_v2(op_it->second[1].value, 0.75) &&
+                        near_v2(sy_it->second[0].value, 0.8) && near_v2(sy_it->second[1].value, 1.1);
+                }
+            }
+        }
+        check("CAPCUT_EXPORT_V2.keyframes_edit_bezier_inverse_reuse_ids_and_unknown_preserved",
+            res.ok && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                raw_ok && re_ok && has_warn(res.report, "unverified_keyframe_property") &&
+                hash_tree(src_dir) == hash_before,
+            "ok=" + std::to_string(res.ok) + " raw=" + std::to_string(raw_ok) + " re=" + std::to_string(re_ok) +
+                " err=" + res.error + " mm=" + res.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("mismatches", nlohmann::json::array()).dump().substr(0, 400));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.keyframes_edit_bezier_inverse_reuse_ids_and_unknown_preserved", false, std::string("exception: ") + e.what());
+    }
+
+    // 2. Invalid keyframe times/values/handles never write NaN/null and warn; empty valid track removes old group.
+    try {
+        const fs::path src_dir = make_kf_source("kf_src_2");
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        Clip* cA = find_clip(p, "segA");
+        KeyframePoint badT; badT.time = -0.25; badT.value = 1.0;
+        KeyframePoint nanV; nanV.time = 0.2; nanV.value = std::numeric_limits<double>::quiet_NaN();
+        KeyframePoint ok0; ok0.time = 0.1; ok0.value = 1.0; ok0.easing = "bezier";
+        ok0.handle_out = std::array<double, 2>{1.8, 0.5};
+        KeyframePoint dupT; dupT.time = 0.1; dupT.value = 2.0;
+        KeyframePoint badH; badH.time = 0.9; badH.value = 1.5; badH.easing = "linear";
+        KeyframePoint negO; negO.time = -1.0; negO.value = 0.5;
+        if (cA) {
+            if (!cA->keyframes.has_value()) cA->keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
+            (*cA->keyframes)["scale_x"] = {badT, nanV, ok0, dupT, badH};
+            (*cA->keyframes)["opacity"] = {negO};
+        }
+
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "kf_out_invalid");
+        opts.verify_roundtrip = true;
+        const auto res = export_capcut_project(p, opts);
+        const nlohmann::json out_doc = read_json(tmp_root / "kf_out_invalid" / "draft_content.json");
+        const auto segA = find_seg(out_doc, "segA");
+        bool no_nan = !segA.empty() && groups_of(segA, "KFTypeAlpha").empty();
+        for (const auto& g : segA.value("common_keyframes", nlohmann::json::array())) {
+            for (const auto& pt : g.value("keyframe_list", nlohmann::json::array())) {
+                if (!pt.contains("time_offset") || !pt.at("time_offset").is_number() || pt.at("time_offset").get<double>() < 0.0) no_nan = false;
+                if (!pt.contains("values") || !pt.at("values").is_array() || pt.at("values").empty() ||
+                    !pt.at("values").at(0).is_number() || !std::isfinite(pt.at("values").at(0).get<double>())) no_nan = false;
+                for (const char* ck : {"left_control", "right_control"}) {
+                    if (!pt.contains(ck) || !pt.at(ck).is_object()) { no_nan = false; continue; }
+                    const auto& cp = pt.at(ck);
+                    if (!cp.value("x", nlohmann::json()).is_number() || !cp.value("y", nlohmann::json()).is_number() ||
+                        !std::isfinite(cp.at("x").get<double>()) || !std::isfinite(cp.at("y").get<double>())) no_nan = false;
+                }
+            }
+        }
+        const auto sx = groups_of(segA, "KFTypeScaleX");
+        if (sx.size() == 1 && sx.at(0).at("keyframe_list").size() == 2) {
+            const auto& kl = sx.at(0).at("keyframe_list");
+            no_nan = no_nan && kl.at(0).value("time_offset", int64_t(-1)) == 100000 &&
+                kl.at(0).value("curveType", std::string()) == "Line" &&
+                kl.at(1).value("curveType", std::string()) == "Line";
+        } else {
+            no_nan = false;
+        }
+        bool re_ok = false;
+        if (res.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "kf_out_invalid")).document.project;
+            for (const auto& c : rp.clips) {
+                if (c.id != "segA" || !c.keyframes.has_value()) continue;
+                auto it = c.keyframes->find("scale_x");
+                re_ok = it != c.keyframes->end() && it->second.size() == 2 &&
+                    near_v2(it->second[0].time, 0.1) && near_v2(it->second[0].value, 1.0) &&
+                    near_v2(it->second[1].time, 0.9) && near_v2(it->second[1].value, 1.5) &&
+                    it->second[0].easing == "linear" && it->second[1].easing == "linear" &&
+                    c.keyframes->count("opacity") == 1 && c.keyframes->at("opacity").size() == 1;
+            }
+        }
+        check("CAPCUT_EXPORT_V2.keyframes_invalid_points_no_nan_and_deleted_alpha_removed",
+            res.ok && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                no_nan && re_ok && has_warn(res.report, "invalid_keyframe_points") &&
+                has_warn(res.report, "keyframe_curve_linear_fallback"),
+            "ok=" + std::to_string(res.ok) + " nonan=" + std::to_string(no_nan) + " re=" + std::to_string(re_ok) + " err=" + res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.keyframes_invalid_points_no_nan_and_deleted_alpha_removed", false, std::string("exception: ") + e.what());
+    }
+
+    auto make_transition_source = [&](const std::string& dir_name) -> fs::path {
+        const fs::path src_dir = tmp_root / dir_name;
+        nlohmann::json doc = make_base_doc("cc");
+        doc["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        doc["materials"]["speeds"] = nlohmann::json::array({constant_speed("sp1"), constant_speed("sp2"), constant_speed("sp3")});
+        doc["materials"]["transitions"] = nlohmann::json::array({
+            make_dissolve_mat("trOld", 300000, "/fixtures/cache/effect/6724846004274729480/hash_old"),
+            make_dissolve_mat("trUnmapped", 250000, "/fixtures/cache/effect/6724846004274729480/hash_gap")
+        });
+        auto s1 = make_media_seg("segT1", "va", 0, 2000000, nlohmann::json::array({"sp1", "trOld"}));
+        auto s2 = make_media_seg("segT2", "vb", 2000000, 2000000, nlohmann::json::array({"sp2", "trUnmapped"}));
+        auto s3 = make_media_seg("segT3", "va", 4500000, 2000000, nlohmann::json::array({"sp3"}));
+        doc["tracks"] = nlohmann::json::array({
+            {{"id", "vt1"}, {"type", "video"}, {"segments", nlohmann::json::array({s1, s2, s3})}}
+        });
+        write_json(src_dir / "draft_content.json", doc);
+        return src_dir;
+    };
+
+    // 3. Dissolve duration edit, seam move (new attach on neighbor), deletion and kind change remove old mapped refs.
+    try {
+        const fs::path src_dir = make_transition_source("tr_src_3");
+        const auto hash_before = hash_tree(src_dir);
+        auto imp = import_capcut_project(path_to_generic_utf8(src_dir));
+        Project p = imp.document.project;
+        Clip* c2 = find_clip(p, "segT2");
+        Clip* c3 = find_clip(p, "segT3");
+        const bool init_mapped = c2 && c2->transition_in.has_value() && near_v2(c2->transition_in->duration, 0.3) &&
+            c3 && !c3->transition_in.has_value();
+
+        if (c2 && c2->transition_in.has_value()) c2->transition_in->duration = 0.75;
+        if (c3) {
+            c3->start = 4.0;
+            Transition nt; nt.kind = TransitionKind::Dissolve; nt.duration = 0.2;
+            c3->transition_in = nt;
+        }
+        CapCutExportOptions o1;
+        o1.output_path = path_to_generic_utf8(tmp_root / "tr_out_1");
+        o1.verify_roundtrip = true;
+        const auto r1 = export_capcut_project(p, o1);
+        const nlohmann::json d1 = read_json(tmp_root / "tr_out_1" / "draft_content.json");
+        const auto t1refs = refs_in_bucket(d1, find_seg(d1, "segT1"), "transitions");
+        const auto t2refs = refs_in_bucket(d1, find_seg(d1, "segT2"), "transitions");
+        bool edit_ok = r1.ok && t1refs.size() == 1 && t2refs.size() == 1 &&
+            near_e_v2(find_mat(d1, "transitions", t1refs.at(0)).value("duration", 0.0), 750000.0, 0.5) &&
+            near_e_v2(find_mat(d1, "transitions", t2refs.at(0)).value("duration", 0.0), 200000.0, 0.5) &&
+            r1.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        if (edit_ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_out_1")).document.project;
+            const Clip* rc2 = nullptr; const Clip* rc3 = nullptr;
+            for (const auto& c : rp.clips) { if (c.id == "segT2") rc2 = &c; if (c.id == "segT3") rc3 = &c; }
+            edit_ok = rc2 && rc2->transition_in.has_value() && near_v2(rc2->transition_in->duration, 0.75) &&
+                rc3 && rc3->transition_in.has_value() && near_v2(rc3->transition_in->duration, 0.2);
+        }
+
+        auto imp2 = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        Clip* d2 = find_clip(imp2, "segT2");
+        if (d2) d2->transition_in.reset();
+        CapCutExportOptions o2;
+        o2.output_path = path_to_generic_utf8(tmp_root / "tr_out_del");
+        o2.verify_roundtrip = true;
+        const auto r2 = export_capcut_project(imp2, o2);
+        const nlohmann::json d2j = read_json(tmp_root / "tr_out_del" / "draft_content.json");
+        const auto del_t1_refs = refs_in_bucket(d2j, find_seg(d2j, "segT1"), "transitions");
+        const auto kept_unmapped = find_seg(d2j, "segT2").value("extra_material_refs", nlohmann::json::array());
+        bool has_tr_unmapped_ref = false;
+        for (const auto& r : kept_unmapped) if (r.is_string() && r.get<std::string>() == "trUnmapped") has_tr_unmapped_ref = true;
+        bool del_ok = r2.ok && del_t1_refs.empty() && has_tr_unmapped_ref &&
+            !find_mat(d2j, "transitions", "trOld").empty() &&
+            r2.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        if (del_ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_out_del")).document.project;
+            for (const auto& c : rp.clips) if (c.id == "segT2") del_ok = !c.transition_in.has_value();
+        }
+
+        auto imp3 = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        Clip* k2 = find_clip(imp3, "segT2");
+        if (k2 && k2->transition_in.has_value()) k2->transition_in->kind = TransitionKind::FlashWhite;
+        CapCutExportOptions o3;
+        o3.output_path = path_to_generic_utf8(tmp_root / "tr_out_kind");
+        o3.verify_roundtrip = true;
+        const auto r3 = export_capcut_project(imp3, o3);
+        const nlohmann::json d3j = read_json(tmp_root / "tr_out_kind" / "draft_content.json");
+        bool kind_ok = r3.ok && refs_in_bucket(d3j, find_seg(d3j, "segT1"), "transitions").empty() &&
+            has_warn(r3.report, "unsupported_transition") &&
+            r3.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        if (kind_ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_out_kind")).document.project;
+            for (const auto& c : rp.clips) if (c.id == "segT2") kind_ok = !c.transition_in.has_value();
+        }
+
+        check("CAPCUT_EXPORT_V2.transitions_edit_duration_seam_move_delete_kind_and_unmapped_kept",
+            init_mapped && edit_ok && del_ok && kind_ok && hash_tree(src_dir) == hash_before,
+            "init=" + std::to_string(init_mapped) + " edit=" + std::to_string(edit_ok) +
+                " del=" + std::to_string(del_ok) + " kind=" + std::to_string(kind_ok) +
+                " e1=" + r1.error + " e2=" + r2.error + " e3=" + r3.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.transitions_edit_duration_seam_move_delete_kind_and_unmapped_kept", false, std::string("exception: ") + e.what());
+    }
+
+    // 4. New cc Dissolve on unreferenced seam, missing path resource warning, lv and cross-track/gap warnings.
+    try {
+        const fs::path src_new = tmp_root / "tr_src_new";
+        nlohmann::json dn = make_base_doc("cc");
+        dn["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dn["materials"]["transitions"] = nlohmann::json::array({
+            make_dissolve_mat("trNoPath", 200000, "")
+        });
+        auto se = make_media_seg("segE", "va", 0, 2000000, nlohmann::json::array());
+        auto sf = make_media_seg("segF", "vb", 2000000, 2000000, nlohmann::json::array());
+        dn["tracks"] = nlohmann::json::array({
+            {{"id", "vtE"}, {"type", "video"}, {"segments", nlohmann::json::array({se, sf})}}
+        });
+        write_json(src_new / "draft_content.json", dn);
+        Project pn = import_capcut_project(path_to_generic_utf8(src_new)).document.project;
+        if (Clip* cf = find_clip(pn, "segF")) {
+            Transition t; t.kind = TransitionKind::Dissolve; t.duration = 0.45;
+            cf->transition_in = t;
+        }
+        CapCutExportOptions onew;
+        onew.output_path = path_to_generic_utf8(tmp_root / "tr_out_new");
+        onew.verify_roundtrip = true;
+        const auto rnew = export_capcut_project(pn, onew);
+        const nlohmann::json dnew = read_json(tmp_root / "tr_out_new" / "draft_content.json");
+        const auto erefs = refs_in_bucket(dnew, find_seg(dnew, "segE"), "transitions");
+        const auto frefs = refs_in_bucket(dnew, find_seg(dnew, "segF"), "transitions");
+        bool new_ok = rnew.ok && erefs.size() == 1 && frefs.empty() &&
+            has_warn(rnew.report, "transition_resource_path_missing") &&
+            rnew.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        if (new_ok) {
+            const auto tm = find_mat(dnew, "transitions", erefs.at(0));
+            new_ok = tm.value("type", std::string()) == "transition" &&
+                tm.value("name", std::string()) == "Dissolve" &&
+                tm.value("effect_id", std::string()) == "6724846004274729480" &&
+                tm.value("resource_id", std::string()) == "6724846004274729480" &&
+                near_e_v2(tm.value("duration", 0.0), 450000.0, 0.5) && tm.value("path", std::string()).empty();
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_out_new")).document.project;
+            bool found_f = false;
+            for (const auto& c : rp.clips) if (c.id == "segF") {
+                found_f = true;
+                new_ok = new_ok && c.transition_in.has_value() && near_v2(c.transition_in->duration, 0.45);
+            }
+            new_ok = new_ok && found_f;
+        }
+
+        auto imp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_src_3")).document.project;
+        Clip* c3 = find_clip(imp, "segT3");
+        if (c3) { Transition t; t.kind = TransitionKind::Dissolve; t.duration = 0.3; c3->transition_in = t; }
+        Clip new_cross;
+        new_cross.id = "segCrossOtherTrack";
+        new_cross.track_id = "dc-other-video-track";
+        new_cross.kind = ClipKind::Video;
+        const Clip* anchor_c = find_clip(imp, "segT3");
+        new_cross.asset_id = anchor_c && anchor_c->asset_id.has_value() ? anchor_c->asset_id : (imp.assets.empty() ? std::optional<std::string>() : std::optional<std::string>(imp.assets.front().id));
+        new_cross.start = 2.0; new_cross.duration = 1.5;
+        imp.clips.push_back(new_cross);
+        CapCutExportOptions ogap;
+        ogap.output_path = path_to_generic_utf8(tmp_root / "tr_out_orphan");
+        ogap.verify_roundtrip = true;
+        const auto rgap = export_capcut_project(imp, ogap);
+        bool orphan_ok = rgap.ok && has_warn(rgap.report, "unsupported_transition") &&
+            rgap.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        if (orphan_ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_out_orphan")).document.project;
+            for (const auto& c : rp.clips) {
+                if (c.id == "segT3" || c.id == "segCrossOtherTrack") orphan_ok = orphan_ok && !c.transition_in.has_value();
+            }
+        }
+
+        Project lv = Project::make_default();
+        MediaAsset la; la.id = "lv-asset"; la.path = media_path; la.name = "lv.mp4"; la.kind = MediaKind::Video;
+        la.duration = 6.0; la.width = 640; la.height = 360; lv.assets.push_back(la);
+        Clip l1; l1.id = "lv-c1"; l1.track_id = lv.video_tracks.at(0).id; l1.kind = ClipKind::Video; l1.asset_id = la.id;
+        l1.start = 0.0; l1.duration = 2.0; lv.clips.push_back(l1);
+        Clip l2 = l1; l2.id = "lv-c2"; l2.start = 2.0;
+        Transition lt; lt.kind = TransitionKind::Dissolve; lt.duration = 0.3; l2.transition_in = lt;
+        lv.clips.push_back(l2);
+        CapCutExportOptions olv;
+        olv.target_variant = "lv";
+        olv.output_path = path_to_generic_utf8(tmp_root / "tr_out_lv");
+        olv.verify_roundtrip = true;
+        const auto rlv = export_capcut_project(lv, olv);
+        const nlohmann::json dlv = read_json(tmp_root / "tr_out_lv" / "draft_content.json");
+        const auto lv_seg_refs = refs_in_bucket(dlv, find_seg(dlv, "lv-c1"), "transitions");
+        bool lv_ok = rlv.ok && lv_seg_refs.empty() && has_warn(rlv.report, "unverified_transition_export") &&
+            rlv.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+
+        check("CAPCUT_EXPORT_V2.transitions_new_cc_path_warning_lv_orphan_and_cross_track",
+            new_ok && orphan_ok && lv_ok,
+            "new=" + std::to_string(new_ok) + " orph=" + std::to_string(orphan_ok) + " lv=" + std::to_string(lv_ok) +
+                " en=" + rnew.error + " eo=" + rgap.error + " el=" + rlv.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.transitions_new_cc_path_warning_lv_orphan_and_cross_track", false, std::string("exception: ") + e.what());
+    }
+
+    // 5. Circle mask update on shared material (clone so sibling untouched), center approx warning, delete & raw non-circle kept.
+    try {
+        const fs::path src_m = tmp_root / "mask_src_5";
+        nlohmann::json dm = make_base_doc("cc");
+        dm["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dm["materials"]["speeds"] = nlohmann::json::array({constant_speed("spM1"), constant_speed("spM2")});
+        auto mrect = make_circle_mat("mcRect", 0.4, 0.4);
+        mrect["resource_type"] = "rectangle";
+        mrect["name"] = "Rectangle";
+        dm["materials"]["common_mask"] = nlohmann::json::array({make_circle_mat("mcShared", 0.5, 0.28), mrect});
+        dm["materials"]["masks"] = nlohmann::json::array({{{"id", "mOldBucket"}, {"type", "mask"}, {"name", "Legacy"}}});
+        auto sm1 = make_media_seg("segM1", "va", 0, 2000000, nlohmann::json::array({"spM1", "mcShared", "mcRect", "mOldBucket"}));
+        sm1["enable_video_mask"] = true;
+        auto sm2 = make_media_seg("segM2", "vb", 2500000, 2000000, nlohmann::json::array({"spM2", "mcShared"}));
+        sm2["enable_video_mask"] = true;
+        dm["tracks"] = nlohmann::json::array({
+            {{"id", "vtM"}, {"type", "video"}, {"segments", nlohmann::json::array({sm1, sm2})}}
+        });
+        write_json(src_m / "draft_content.json", dm);
+        const auto hash_before = hash_tree(src_m);
+        Project p = import_capcut_project(path_to_generic_utf8(src_m)).document.project;
+        Clip* cm1 = find_clip(p, "segM1");
+        Clip* cm2 = find_clip(p, "segM2");
+        const bool init_ok = cm1 && cm1->masks.has_value() && cm1->masks->size() == 1 &&
+            cm2 && cm2->masks.has_value() && cm2->masks->size() == 1;
+        if (cm1 && cm1->masks.has_value() && !cm1->masks->empty()) {
+            auto& it0 = cm1->masks->at(0);
+            it0.width = 0.72; it0.height = 0.36; it0.rotation = 12.5; it0.feather = 0.08;
+            it0.corners = 0.03; it0.keep_outside = true; it0.enabled = false;
+            it0.x = 0.5; it0.y = 0.5;
+            ClipMaskItem it1;
+            it1.id = "brandNewMaskId"; it1.shape = MaskShape::Circle; it1.enabled = false;
+            it1.width = 0.4; it1.height = 0.5; it1.rotation = 5.0; it1.feather = 0.02;
+            it1.corners = 0.0; it1.keep_outside = false; it1.x = 0.62; it1.y = 0.44;
+            cm1->masks->push_back(it1);
+        }
+        if (cm2) cm2->masks = std::vector<ClipMaskItem>{};
+
+        CapCutExportOptions opts;
+        opts.output_path = path_to_generic_utf8(tmp_root / "mask_out_5");
+        opts.verify_roundtrip = true;
+        const auto res = export_capcut_project(p, opts);
+        const nlohmann::json out_doc = read_json(tmp_root / "mask_out_5" / "draft_content.json");
+        const auto segM1 = find_seg(out_doc, "segM1");
+        const auto segM2 = find_seg(out_doc, "segM2");
+        std::vector<std::string> m1_refs, m2_refs;
+        for (const auto& rid : refs_in_bucket(out_doc, segM1, "common_mask"))
+            if (find_mat(out_doc, "common_mask", rid).value("resource_type", std::string()) == "circle") m1_refs.push_back(rid);
+        for (const auto& rid : refs_in_bucket(out_doc, segM2, "common_mask"))
+            if (find_mat(out_doc, "common_mask", rid).value("resource_type", std::string()) == "circle") m2_refs.push_back(rid);
+        bool raw_refs_ok = m1_refs.size() == 2 && m2_refs.empty() &&
+            !segM1.value("extra_material_refs", nlohmann::json::array()).empty();
+        bool has_mc_rect = false, has_mold = false;
+        for (const auto& r : segM1.value("extra_material_refs", nlohmann::json::array())) {
+            if (r.is_string() && r.get<std::string>() == "mcRect") has_mc_rect = true;
+            if (r.is_string() && r.get<std::string>() == "mOldBucket") has_mold = true;
+        }
+        raw_refs_ok = raw_refs_ok && has_mc_rect && has_mold && segM1.value("enable_video_mask", true) == false;
+
+        bool geom_ok = false;
+        if (m1_refs.size() == 2) {
+            std::vector<nlohmann::json> mats = {find_mat(out_doc, "common_mask", m1_refs.at(0)),
+                                                find_mat(out_doc, "common_mask", m1_refs.at(1))};
+            const nlohmann::json* m72 = nullptr; const nlohmann::json* m40 = nullptr;
+            for (const auto& m : mats) {
+                if (near_e_v2(m.at("config").value("width", 0.0), 0.72, 1e-6)) m72 = &m;
+                if (near_e_v2(m.at("config").value("width", 0.0), 0.4, 1e-6)) m40 = &m;
+            }
+            geom_ok = m72 && m40 && m72 != m40;
+            if (geom_ok) {
+                const auto& c0 = m72->at("config");
+                const auto& c1 = m40->at("config");
+                geom_ok = near_v2(c0.value("height", 0.0), 0.36) && near_v2(c0.value("rotation", 0.0), 12.5) &&
+                    near_v2(c0.value("feather", 0.0), 0.08) && near_v2(c0.value("roundCorner", 0.0), 0.03) &&
+                    c0.value("invert", false) == true && near_v2(c0.value("centerX", -1.0), 0.0) && near_v2(c0.value("centerY", -1.0), 0.0) &&
+                    near_v2(c1.value("height", 0.0), 0.5) && near_v2(c1.value("rotation", 0.0), 5.0) &&
+                    near_e_v2(c1.value("centerX", -1.0), 0.12, 1e-6) && near_e_v2(c1.value("centerY", 9.0), -0.06, 1e-6) &&
+                    m72->value("resource_id", std::string()) == "7374021188315517456" &&
+                    m40->value("resource_id", std::string()) == "7374021188315517456";
+            }
+        }
+        const auto shared_orig = find_mat(out_doc, "common_mask", "mcShared");
+        const bool shared_untouched = !shared_orig.empty() &&
+            near_v2(shared_orig.at("config").value("width", 0.0), 0.5) &&
+            near_v2(shared_orig.at("config").value("height", 0.0), 0.28);
+
+        bool re_ok = false;
+        if (res.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "mask_out_5")).document.project;
+            for (const auto& c : rp.clips) {
+                if (c.id == "segM1") {
+                    re_ok = c.masks.has_value() && c.masks->size() == 2;
+                    if (re_ok) {
+                        const auto& a = c.masks->at(0);
+                        const auto& b = c.masks->at(1);
+                        re_ok = near_v2(a.width, 0.72) && near_v2(a.height, 0.36) && near_v2(a.rotation, 12.5) &&
+                            near_v2(a.feather, 0.08) && near_v2(a.corners, 0.03) && a.keep_outside && !a.enabled &&
+                            near_v2(b.width, 0.4) && near_v2(b.height, 0.5) && near_v2(b.rotation, 5.0) && !b.enabled;
+                    }
+                }
+                if (c.id == "segM2") {
+                    const bool empty_m = !c.masks.has_value() || c.masks->empty();
+                    re_ok = re_ok && empty_m;
+                }
+            }
+        }
+        const auto counts = res.report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object());
+        check("CAPCUT_EXPORT_V2.mask_circle_update_shared_clone_center_approx_delete_and_raw_kept",
+            init_ok && res.ok && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                raw_refs_ok && geom_ok && shared_untouched && re_ok &&
+                has_warn(res.report, "unverified_mask_center_export") &&
+                !has_warn(res.report, "mask_resource_path_missing") &&
+                counts.value("masks", -1) == 2 && counts.value("masksCenterApproximated", -1) == 1 &&
+                hash_tree(src_m) == hash_before,
+            "init=" + std::to_string(init_ok) + " ok=" + std::to_string(res.ok) + " raw=" + std::to_string(raw_refs_ok) +
+                " geom=" + std::to_string(geom_ok) + " sh=" + std::to_string(shared_untouched) +
+                " re=" + std::to_string(re_ok) + " err=" + res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.mask_circle_update_shared_clone_center_approx_delete_and_raw_kept", false, std::string("exception: ") + e.what());
+    }
+
+    // 6. New Circle in cc uses verified resource_id and warns on missing path; lv never guesses new Circle.
+    try {
+        auto build_fresh = [&](const std::string& name) {
+            Project p = Project::make_default();
+            MediaAsset a; a.id = name + "-asset"; a.path = media_path; a.name = name + ".mp4"; a.kind = MediaKind::Video;
+            a.duration = 4.0; a.width = 640; a.height = 360; p.assets.push_back(a);
+            Clip c; c.id = name + "-clip"; c.track_id = p.video_tracks.at(0).id; c.kind = ClipKind::Video;
+            c.asset_id = a.id; c.start = 0.2; c.duration = 1.5;
+            ClipMaskItem m; m.id = name + "-mask"; m.shape = MaskShape::Circle; m.width = 0.6; m.height = 0.4;
+            m.enabled = true; m.x = 0.5; m.y = 0.5;
+            c.masks = std::vector<ClipMaskItem>{m};
+            p.clips.push_back(c);
+            return p;
+        };
+        Project pcc = build_fresh("ccFresh");
+        CapCutExportOptions occ; occ.target_variant = "cc";
+        occ.output_path = path_to_generic_utf8(tmp_root / "mask_new_cc_out");
+        occ.verify_roundtrip = true;
+        const auto rcc = export_capcut_project(pcc, occ);
+        const nlohmann::json dcc = read_json(tmp_root / "mask_new_cc_out" / "draft_content.json");
+        const auto cmats = dcc.value("materials", nlohmann::json::object()).value("common_mask", nlohmann::json::array());
+        bool cc_ok = rcc.ok && cmats.is_array() && cmats.size() == 1 &&
+            has_warn(rcc.report, "mask_resource_path_missing") &&
+            rcc.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+        if (cc_ok) {
+            const auto& m = cmats.at(0);
+            const auto refs = refs_in_bucket(dcc, find_seg(dcc, "ccFresh-clip"), "common_mask");
+            cc_ok = m.value("resource_id", std::string()) == "7374021188315517456" &&
+                m.value("resource_type", std::string()) == "circle" &&
+                m.value("type", std::string()) == "mask" &&
+                m.value("id", std::string()).size() >= 32 &&
+                near_v2(m.at("config").value("width", 0.0), 0.6) &&
+                near_v2(m.at("config").value("height", 0.0), 0.4) &&
+                near_v2(m.at("config").value("centerX", -1.0), 0.0) &&
+                refs.size() == 1 && refs.at(0) == m.value("id", std::string());
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "mask_new_cc_out")).document.project;
+            bool found_m = false;
+            for (const auto& c : rp.clips) if (c.masks.has_value() && c.masks->size() == 1) {
+                found_m = near_v2(c.masks->at(0).width, 0.6) && near_v2(c.masks->at(0).height, 0.4);
+            }
+            cc_ok = cc_ok && found_m;
+        }
+
+        Project plv = build_fresh("lvFresh");
+        CapCutExportOptions olv; olv.target_variant = "lv";
+        olv.output_path = path_to_generic_utf8(tmp_root / "mask_new_lv_out");
+        olv.verify_roundtrip = true;
+        const auto rlv = export_capcut_project(plv, olv);
+        const nlohmann::json dlv = read_json(tmp_root / "mask_new_lv_out" / "draft_content.json");
+        const auto lvmats = dlv.value("materials", nlohmann::json::object()).value("common_mask", nlohmann::json::array());
+        bool lv_ok = rlv.ok && lvmats.empty() && has_warn(rlv.report, "unverified_mask_export") &&
+            rlv.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+
+        check("CAPCUT_EXPORT_V2.mask_new_cc_verified_resource_and_lv_rejected",
+            cc_ok && lv_ok, "cc=" + std::to_string(cc_ok) + " lv=" + std::to_string(lv_ok) +
+                " ec=" + rcc.error + " el=" + rlv.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.mask_new_cc_verified_resource_and_lv_rejected", false, std::string("exception: ") + e.what());
+    }
+
+    // 7. Audio fade edit/new, zero removal, unknown fade_type preserved, duration clamp & consistent counts.
+    try {
+        const fs::path src_f = tmp_root / "fade_src_7";
+        nlohmann::json df = make_base_doc("lv");
+        df["materials"]["audios"] = nlohmann::json::array({
+            {{"id", "aa"}, {"type", "music"}, {"path", media_path}, {"duration", 10000000}, {"width", 0}, {"height", 0}, {"local_material_id", generate_uuid()}}
+        });
+        df["materials"]["speeds"] = nlohmann::json::array({constant_speed("spF1"), constant_speed("spF2")});
+        df["materials"]["audio_fades"] = nlohmann::json::array({
+            {{"id", "fOld"}, {"type", "audio_fade"}, {"fade_in_duration", 100000}, {"fade_out_duration", 200000}, {"fade_type", 0}},
+            {{"id", "fUnknown"}, {"type", "audio_fade"}, {"fade_in_duration", 50000}, {"fade_out_duration", 60000}, {"fade_type", 3}}
+        });
+        df["tracks"] = nlohmann::json::array({
+            {{"id", "aud1"}, {"type", "audio"}, {"segments", nlohmann::json::array({
+                make_media_seg("segA1", "aa", 0, 3000000, nlohmann::json::array({"spF1", "fOld", "fUnknown"})),
+                make_media_seg("segA2", "aa", 3500000, 2000000, nlohmann::json::array({"spF2"}))
+            })}}
+        });
+        write_json(src_f / "draft_content.json", df);
+        Project p = import_capcut_project(path_to_generic_utf8(src_f)).document.project;
+        Clip* f1 = find_clip(p, "segA1");
+        Clip* f2 = find_clip(p, "segA2");
+        const bool init_fade = f1 && near_v2(f1->fade_in, 0.1) && near_v2(f1->fade_out, 0.2) && f2 && near_v2(f2->fade_in, 0.0);
+        if (f1) { f1->fade_in = 0.4; f1->fade_out = 0.5; }
+        if (f2) { f2->fade_in = 0.25; f2->fade_out = 0.0; }
+
+        CapCutExportOptions o1; o1.output_path = path_to_generic_utf8(tmp_root / "fade_out_1"); o1.verify_roundtrip = true;
+        const auto r1 = export_capcut_project(p, o1);
+        const nlohmann::json d1 = read_json(tmp_root / "fade_out_1" / "draft_content.json");
+        const auto sA1 = find_seg(d1, "segA1");
+        const auto sA2 = find_seg(d1, "segA2");
+        std::vector<nlohmann::json> f1_valid_mats, f2_valid_mats;
+        for (const auto& rid : refs_in_bucket(d1, sA1, "audio_fades")) {
+            auto m = find_mat(d1, "audio_fades", rid);
+            if (m.value("fade_type", -1.0) == 0.0) f1_valid_mats.push_back(m);
+        }
+        for (const auto& rid : refs_in_bucket(d1, sA2, "audio_fades")) {
+            auto m = find_mat(d1, "audio_fades", rid);
+            if (m.value("fade_type", -1.0) == 0.0) f2_valid_mats.push_back(m);
+        }
+        bool f1_unknown_kept = false;
+        for (const auto& r : sA1.value("extra_material_refs", nlohmann::json::array()))
+            if (r.is_string() && r.get<std::string>() == "fUnknown") f1_unknown_kept = true;
+        bool e1_ok = r1.ok && f1_valid_mats.size() == 1 && f2_valid_mats.size() == 1 &&
+            f1_unknown_kept && find_mat(d1, "audio_fades", "fUnknown").value("fade_type", 0.0) == 3.0 &&
+            r1.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+            r1.report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object()).value("audioFades", -1) == 2;
+        if (e1_ok) {
+            e1_ok = near_e_v2(f1_valid_mats.at(0).value("fade_in_duration", 0.0), 400000.0, 0.5) &&
+                near_e_v2(f1_valid_mats.at(0).value("fade_out_duration", 0.0), 500000.0, 0.5) &&
+                near_e_v2(f2_valid_mats.at(0).value("fade_in_duration", 0.0), 250000.0, 0.5) &&
+                near_e_v2(f2_valid_mats.at(0).value("fade_out_duration", 0.0), 0.0, 0.5);
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "fade_out_1")).document.project;
+            for (const auto& c : rp.clips) {
+                if (c.id == "segA1") e1_ok = e1_ok && near_v2(c.fade_in, 0.4) && near_v2(c.fade_out, 0.5);
+                if (c.id == "segA2") e1_ok = e1_ok && near_v2(c.fade_in, 0.25) && near_v2(c.fade_out, 0.0);
+            }
+        }
+
+        Project p2 = import_capcut_project(path_to_generic_utf8(src_f)).document.project;
+        if (Clip* z1 = find_clip(p2, "segA1")) { z1->fade_in = 0.0; z1->fade_out = 0.0; }
+        if (Clip* z2 = find_clip(p2, "segA2")) { z2->fade_in = 5.0; z2->fade_out = -0.5; }
+        CapCutExportOptions o2; o2.output_path = path_to_generic_utf8(tmp_root / "fade_out_2"); o2.verify_roundtrip = true;
+        const auto r2 = export_capcut_project(p2, o2);
+        const nlohmann::json d2 = read_json(tmp_root / "fade_out_2" / "draft_content.json");
+        const auto z1refs = refs_in_bucket(d2, find_seg(d2, "segA1"), "audio_fades");
+        bool z1_unknown_still = false;
+        for (const auto& r : find_seg(d2, "segA1").value("extra_material_refs", nlohmann::json::array()))
+            if (r.is_string() && r.get<std::string>() == "fUnknown") z1_unknown_still = true;
+        bool e2_ok = r2.ok && z1_unknown_still && r2.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+            has_warn(r2.report, "audio_fade_clamped_export") &&
+            r2.report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object()).value("audioFades", -1) == 1;
+        if (e2_ok) {
+            std::vector<nlohmann::json> z1_t0, z2_t0;
+            for (const auto& rid : z1refs) {
+                auto m = find_mat(d2, "audio_fades", rid);
+                if (m.value("fade_type", -1.0) == 0.0) z1_t0.push_back(m);
+            }
+            for (const auto& rid : refs_in_bucket(d2, find_seg(d2, "segA2"), "audio_fades")) {
+                auto m = find_mat(d2, "audio_fades", rid);
+                if (m.value("fade_type", -1.0) == 0.0) z2_t0.push_back(m);
+            }
+            e2_ok = z1_t0.empty() && z2_t0.size() == 1 &&
+                near_e_v2(z2_t0.at(0).value("fade_in_duration", 0.0), 2000000.0, 0.5) &&
+                near_e_v2(z2_t0.at(0).value("fade_out_duration", -1.0), 0.0, 0.5);
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "fade_out_2")).document.project;
+            for (const auto& c : rp.clips) {
+                if (c.id == "segA1") e2_ok = e2_ok && near_v2(c.fade_in, 0.0) && near_v2(c.fade_out, 0.0);
+                if (c.id == "segA2") e2_ok = e2_ok && near_e_v2(c.fade_in, 2.0, 1e-3) && near_e_v2(c.fade_out, 0.0, 1e-3) &&
+                    c.fade_in + c.fade_out <= c.duration + 1e-5;
+            }
+        }
+        check("CAPCUT_EXPORT_V2.audio_fade_edit_new_zero_remove_unknown_kept_and_clamped",
+            init_fade && e1_ok && e2_ok,
+            "init=" + std::to_string(init_fade) + " e1=" + std::to_string(e1_ok) + " e2=" + std::to_string(e2_ok) +
+                " r1=" + r1.error + " r2=" + r2.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.audio_fade_edit_new_zero_remove_unknown_kept_and_clamped", false, std::string("exception: ") + e.what());
+    }
+
+    // 8. Unmodified speed curve preserved (structural warning kept); new clip.ramp explicitly degrades to constant.
+    try {
+        const fs::path src_s = tmp_root / "speed_src_8";
+        nlohmann::json ds = make_base_doc("cc");
+        ds["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        ds["materials"]["speeds"] = nlohmann::json::array({
+            {{"id", "spCurveShared"}, {"type", "speed"}, {"mode", 1}, {"speed", 1.0}, {"curve_speed", {{"points", nlohmann::json::array({0.5, 2.0, 1.25})}}}}
+        });
+        ds["tracks"] = nlohmann::json::array({
+            {{"id", "vtS"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                make_media_seg("segS1", "va", 0, 2000000, nlohmann::json::array({"spCurveShared"})),
+                make_media_seg("segS2", "vb", 2500000, 2000000, nlohmann::json::array({"spCurveShared"}))
+            })}}
+        });
+        write_json(src_s / "draft_content.json", ds);
+        const auto hash_before = hash_tree(src_s);
+        Project p = import_capcut_project(path_to_generic_utf8(src_s)).document.project;
+
+        CapCutExportOptions o1; o1.output_path = path_to_generic_utf8(tmp_root / "speed_out_keep"); o1.verify_roundtrip = true;
+        const auto r1 = export_capcut_project(p, o1);
+        const nlohmann::json d1 = read_json(tmp_root / "speed_out_keep" / "draft_content.json");
+        const auto sm1 = find_mat(d1, "speeds", "spCurveShared");
+        bool keep_ok = r1.ok && sm1.value("mode", 0.0) == 1.0 &&
+            sm1.value("curve_speed", nlohmann::json()) == nlohmann::json{{"points", nlohmann::json::array({0.5, 2.0, 1.25})}} &&
+            has_warn(r1.report, "curve_speed_preserved_on_export") && has_warn(r1.report, "unverified_speed_curve") &&
+            r1.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+
+        bool ramp_set = false;
+        for (auto& c : p.clips) if (c.id == "segS1") {
+            SpeedRamp r; r.in_from = 0.0; r.in_to = 0.4; r.out_from = 1.0; r.out_to = 1.8;
+            r.start_speed = 1.0; r.end_speed = 2.0;
+            c.ramp = r; c.speed = 1.3; ramp_set = true;
+        }
+        CapCutExportOptions o2; o2.output_path = path_to_generic_utf8(tmp_root / "speed_out_ramp"); o2.verify_roundtrip = true;
+        const auto r2 = export_capcut_project(p, o2);
+        const nlohmann::json d2 = read_json(tmp_root / "speed_out_ramp" / "draft_content.json");
+        const auto segS1refs = refs_in_bucket(d2, find_seg(d2, "segS1"), "speeds");
+        const auto orig_curve_after = find_mat(d2, "speeds", "spCurveShared");
+        bool ramp_ok = ramp_set && r2.ok && segS1refs.size() == 1 &&
+            has_warn(r2.report, "unverified_speed_curve_export") &&
+            orig_curve_after.value("mode", 0.0) == 1.0 &&
+            orig_curve_after.value("curve_speed", nlohmann::json()) == nlohmann::json{{"points", nlohmann::json::array({0.5, 2.0, 1.25})}} &&
+            r2.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+            p.clips.at(0).ramp.has_value() && hash_tree(src_s) == hash_before;
+        if (ramp_ok) {
+            const auto sm = find_mat(d2, "speeds", segS1refs.at(0));
+            const bool curve_cleared = !sm.contains("curve_speed") || sm.at("curve_speed").is_null() ||
+                (sm.at("curve_speed").is_array() && sm.at("curve_speed").empty()) ||
+                (sm.at("curve_speed").is_object() && sm.at("curve_speed").empty());
+            ramp_ok = curve_cleared && sm.value("mode", -1.0) == 0.0 &&
+                near_e_v2(sm.value("speed", 0.0), 1.3, 1e-6) &&
+                near_e_v2(find_seg(d2, "segS1").value("speed", 0.0), 1.3, 1e-6);
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "speed_out_ramp")).document.project;
+            for (const auto& c : rp.clips) if (c.id == "segS1") {
+                ramp_ok = ramp_ok && near_e_v2(c.speed, 1.3, 1e-4) && !c.ramp.has_value();
+            }
+            const auto& adv = r2.report.value("advancedSync", nlohmann::json::object());
+            ramp_ok = ramp_ok && adv.value("counts", nlohmann::json::object()).value("speedRampsDegraded", -1) == 1 &&
+                adv.value("counts", nlohmann::json::object()).value("speedCurvesPreserved", -1) >= 1 &&
+                adv.value("warnings", nlohmann::json::array()).is_array() &&
+                !adv.value("unverified", nlohmann::json::array()).empty();
+        }
+        check("CAPCUT_EXPORT_V2.speed_curve_unmodified_preserved_and_ramp_constant_degrade",
+            keep_ok && ramp_ok,
+            "keep=" + std::to_string(keep_ok) + " ramp=" + std::to_string(ramp_ok) + " e1=" + r1.error + " e2=" + r2.error +
+                " mm=" + r2.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("mismatches", nlohmann::json::array()).dump().substr(0, 300));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.speed_curve_unmodified_preserved_and_ramp_constant_degrade", false, std::string("exception: ") + e.what());
+    }
+
+    // 9. Combined advanced fields: advancedSync warnings/counts machine-readable and match final written/reimported state.
+    try {
+        const fs::path src_all = tmp_root / "all_src_9";
+        nlohmann::json da = make_base_doc("cc");
+        da["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        da["materials"]["speeds"] = nlohmann::json::array({constant_speed("sp1"), constant_speed("sp2")});
+        da["materials"]["transitions"] = nlohmann::json::array({
+            make_dissolve_mat("trA", 300000, "/fixtures/cache/effect/6724846004274729480/h1")
+        });
+        da["materials"]["common_mask"] = nlohmann::json::array({make_circle_mat("maskA", 0.5, 0.3)});
+        da["materials"]["audio_fades"] = nlohmann::json::array({
+            {{"id", "fadeA"}, {"type", "audio_fade"}, {"fade_in_duration", 100000}, {"fade_out_duration", 100000}, {"fade_type", 0}}
+        });
+        auto b1 = make_media_seg("segB1", "va", 0, 2000000, nlohmann::json::array({"sp1", "trA"}));
+        auto b2 = make_media_seg("segB2", "vb", 2000000, 2000000, nlohmann::json::array({"sp2", "maskA", "fadeA"}));
+        b1["common_keyframes"] = nlohmann::json::array({
+            {{"id", "gB1"}, {"material_id", ""}, {"property_type", "KFTypeScaleX"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("q0", 0, 1.0, "Line"), kf_pt("q1", 1000000, 1.2, "Line")})}}
+        });
+        b2["enable_video_mask"] = true;
+        da["tracks"] = nlohmann::json::array({
+            {{"id", "vtB"}, {"type", "video"}, {"segments", nlohmann::json::array({b1, b2})}}
+        });
+        write_json(src_all / "draft_content.json", da);
+        Project p = import_capcut_project(path_to_generic_utf8(src_all)).document.project;
+        for (auto& c : p.clips) {
+            if (c.id == "segB1") {
+                KeyframePoint x0; x0.time = 0.0; x0.value = 1.4;
+                KeyframePoint x1; x1.time = 1.0; x1.value = 1.8;
+                (*c.keyframes)["scale_x"] = {x0, x1};
+            }
+            if (c.id == "segB2") {
+                if (c.masks.has_value() && !c.masks->empty()) { c.masks->at(0).width = 0.66; c.masks->at(0).rotation = 9.0; }
+                c.fade_in = 0.12; c.fade_out = 0.22;
+                Transition t; t.kind = TransitionKind::Dissolve; t.duration = 0.36; c.transition_in = t;
+            }
+        }
+        CapCutExportOptions opts; opts.output_path = path_to_generic_utf8(tmp_root / "all_out_9"); opts.verify_roundtrip = true;
+        const auto res = export_capcut_project(p, opts);
+        const nlohmann::json out_doc = read_json(tmp_root / "all_out_9" / "draft_content.json");
+        const auto& comp = res.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object());
+        const auto& adv = res.report.value("advancedSync", nlohmann::json::object());
+        const auto& counts = adv.value("counts", nlohmann::json::object());
+
+        int kf_groups_on_disk = 0;
+        for (const auto& t : out_doc.value("tracks", nlohmann::json::array())) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                for (const auto& ptype : {"KFTypeScaleX", "KFTypeScaleY", "KFTypeAlpha"})
+                    kf_groups_on_disk += static_cast<int>(groups_of(s, ptype).size());
+            }
+        }
+        Project rp;
+        if (res.ok) rp = import_capcut_project(path_to_generic_utf8(tmp_root / "all_out_9")).document.project;
+        int re_masks = 0, re_trans = 0, re_kf_tracks = 0;
+        for (const auto& c : rp.clips) {
+            if (c.masks.has_value()) re_masks += static_cast<int>(c.masks->size());
+            if (c.transition_in.has_value()) ++re_trans;
+            if (c.keyframes.has_value()) {
+                for (const auto& kv : *c.keyframes) if (!kv.second.empty()) ++re_kf_tracks;
+            }
+        }
+        bool adv_struct = adv.is_object() && adv.value("warnings", nlohmann::json()).is_array() && counts.is_object();
+        if (adv_struct) {
+            for (const auto& w : adv.at("warnings")) {
+                if (!w.is_object() || !w.value("code", std::string()).size() || w.value("count", 0) <= 0) adv_struct = false;
+            }
+        }
+        check("CAPCUT_EXPORT_V2.advanced_report_counts_match_written_and_strict_roundtrip_fields",
+            res.ok && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                comp.value("advancedFieldsMatch", false) &&
+                comp.value("keyframesMatch", false) && comp.value("transitionsMatch", false) &&
+                comp.value("masksMatch", false) && comp.value("fadesMatch", false) &&
+                adv_struct &&
+                counts.value("keyframeTracks", -1) == kf_groups_on_disk &&
+                counts.value("masks", -1) == re_masks && re_masks == 1 &&
+                counts.value("transitions", -1) == re_trans && re_trans >= 1 &&
+                counts.value("audioFades", -1) == 1,
+            "ok=" + std::to_string(res.ok) + " adv=" + std::to_string(adv_struct) +
+                " kf=" + std::to_string(counts.value("keyframeTracks", -1)) + "/" + std::to_string(kf_groups_on_disk) +
+                " m=" + std::to_string(counts.value("masks", -1)) + "/" + std::to_string(re_masks) +
+                " tr=" + std::to_string(counts.value("transitions", -1)) + "/" + std::to_string(re_trans) +
+                " err=" + res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.advanced_report_counts_match_written_and_strict_roundtrip_fields", false, std::string("exception: ") + e.what());
+    }
+
+    // 10. Review 1: static clip.alpha from filtered/sorted first valid point (clamped); KFTypeAlpha group unclamped & alpha_ok uses group.
+    try {
+        const fs::path src_dir = make_kf_source("kf_src_review_opacity");
+        KeyframePoint a; a.time = 1.2; a.value = 0.9;
+        KeyframePoint b; b.time = 0.2; b.value = 1.8;
+        KeyframePoint c; c.time = 0.7; c.value = -0.3;
+        Project pa = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        if (Clip* ca = find_clip(pa, "segA")) {
+            (*ca->keyframes)["opacity"] = {a, b, c};
+        }
+        CapCutExportOptions oa; oa.output_path = path_to_generic_utf8(tmp_root / "kf_rev_op_a"); oa.verify_roundtrip = true;
+        const auto ra = export_capcut_project(pa, oa);
+        const nlohmann::json da = read_json(tmp_root / "kf_rev_op_a" / "draft_content.json");
+        const auto seg_a = find_seg(da, "segA");
+        const auto ga = groups_of(seg_a, "KFTypeAlpha");
+        bool case_a = ra.ok && ga.size() == 1 && seg_a.at("clip").value("alpha", 0.0) > 0.99;
+        if (ga.size() == 1) {
+            const auto& kl = ga.at(0).at("keyframe_list");
+            case_a = case_a && kl.is_array() && kl.size() == 3 &&
+                kl.at(0).value("time_offset", int64_t(-1)) == 200000 &&
+                kl.at(1).value("time_offset", int64_t(-1)) == 700000 &&
+                kl.at(2).value("time_offset", int64_t(-1)) == 1200000 &&
+                near_v2(kl.at(0).at("values").at(0).get<double>(), 1.8) &&
+                near_v2(kl.at(1).at("values").at(0).get<double>(), -0.3) &&
+                near_v2(kl.at(2).at("values").at(0).get<double>(), 0.9) &&
+                near_e_v2(seg_a.at("clip").value("alpha", 0.0), 1.0, 1e-6);
+        } else {
+            case_a = false;
+        }
+        if (ra.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "kf_rev_op_a")).document.project;
+            for (const auto& cl : rp.clips) if (cl.id == "segA") {
+                const auto& op = cl.keyframes->at("opacity");
+                case_a = case_a && op.size() == 3 && near_v2(op[0].value, 1.8) && near_v2(op[1].value, -0.3) && near_v2(op[2].value, 0.9);
+            }
+        }
+
+        Project pb = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        KeyframePoint inv; inv.time = -0.4; inv.value = 0.1;
+        KeyframePoint v1; v1.time = 0.6; v1.value = 0.72;
+        if (Clip* cb = find_clip(pb, "segA")) (*cb->keyframes)["opacity"] = {inv, v1};
+        CapCutExportOptions ob; ob.output_path = path_to_generic_utf8(tmp_root / "kf_rev_op_b"); ob.verify_roundtrip = true;
+        const auto rb = export_capcut_project(pb, ob);
+        const nlohmann::json db = read_json(tmp_root / "kf_rev_op_b" / "draft_content.json");
+        const auto seg_b = find_seg(db, "segB"); (void)seg_b;
+        const auto gb = groups_of(find_seg(db, "segA"), "KFTypeAlpha");
+        bool case_b = rb.ok && gb.size() == 1 &&
+            find_seg(db, "segA").at("clip").value("alpha", 0.0) > 0.71 &&
+            near_e_v2(find_seg(db, "segA").at("clip").value("alpha", 0.0), 0.72, 1e-6);
+        if (gb.size() == 1) {
+            const auto& kl = gb.at(0).at("keyframe_list");
+            case_b = case_b && kl.size() == 1 && kl.at(0).value("time_offset", int64_t(-1)) == 600000 &&
+                near_v2(kl.at(0).at("values").at(0).get<double>(), 0.72);
+        } else {
+            case_b = false;
+        }
+        check("CAPCUT_EXPORT_V2.review_opacity_sorted_valid_static_clamp_group_unclamped",
+            case_a && case_b &&
+                ra.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                rb.report.value("roundtrip", nlohmann::json::object()).value("ok", false),
+            "a=" + std::to_string(case_a) + " b=" + std::to_string(case_b) + " ea=" + ra.error + " eb=" + rb.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.review_opacity_sorted_valid_static_clamp_group_unclamped", false, std::string("exception: ") + e.what());
+    }
+
+    // 11. Review 2: losslessAdvanced driven by explicit mark_advanced_degradation; raw-only preservation is lossless.
+    try {
+        const fs::path src_dir = tmp_root / "kf_src_review_lossless";
+        nlohmann::json dl = make_base_doc("cc");
+        dl["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dl["materials"]["speeds"] = nlohmann::json::array({
+            constant_speed("spA"),
+            {{"id", "spCurveRaw"}, {"type", "speed"}, {"mode", 1}, {"speed", 1.0}, {"curve_speed", {{"points", nlohmann::json::array({0.8, 1.7})}}}}
+        });
+        dl["materials"]["transitions"] = nlohmann::json::array({
+            make_dissolve_mat("tplTr", 300000, "/fixtures/cache/effect/6724846004274729480/tplhash")
+        });
+        auto s1 = make_media_seg("segL1", "va", 0, 2000000, nlohmann::json::array({"spA", "spCurveRaw"}));
+        s1["common_keyframes"] = nlohmann::json::array({
+            {{"id", "kvVolRaw"}, {"property_type", "KFTypeVolume"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("vv0", 0, 0.9, "Line"), kf_pt("vv1", 500000, 0.4, "Line")})}}
+        });
+        auto s2 = make_media_seg("segL2", "vb", 2000000, 2000000, nlohmann::json::array());
+        dl["tracks"] = nlohmann::json::array({{{"id", "vtL"}, {"type", "video"}, {"segments", nlohmann::json::array({s1, s2})}}});
+        write_json(src_dir / "draft_content.json", dl);
+        const std::string src_str = path_to_generic_utf8(src_dir);
+
+        auto has_deg_code = [](const nlohmann::json& report, const std::string& code) -> bool {
+            for (const auto& d : report.value("intentionalUnverifiedDegradations", nlohmann::json::array())) {
+                if (d.is_object() && d.value("code", std::string()) == code) return true;
+            }
+            return false;
+        };
+        auto lossless_of = [](const nlohmann::json& report) -> bool {
+            return report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("losslessAdvanced", false);
+        };
+
+        Project pe = import_capcut_project(src_str).document.project;
+        for (auto& c : pe.clips) {
+            if (c.id == "segL1") {
+                KeyframePoint x0; x0.time = 0.0; x0.value = 1.1;
+                KeyframePoint x1; x1.time = 0.5; x1.value = 1.3;
+                if (!c.keyframes.has_value()) c.keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
+                (*c.keyframes)["scale_x"] = {x0, x1};
+                ClipMaskItem m; m.shape = MaskShape::Circle; m.width = 0.5; m.height = 0.4; m.x = 0.5; m.y = 0.5; m.enabled = true;
+                c.masks = std::vector<ClipMaskItem>{m};
+                c.fade_in = 0.2; c.fade_out = 0.3;
+            }
+            if (c.id == "segL2") {
+                Transition t; t.kind = TransitionKind::Dissolve; t.duration = 0.4; c.transition_in = t;
+            }
+        }
+        CapCutExportOptions oe; oe.output_path = path_to_generic_utf8(tmp_root / "lossless_exact_out"); oe.verify_roundtrip = true;
+        const auto re = export_capcut_project(pe, oe);
+        const nlohmann::json de = read_json(tmp_root / "lossless_exact_out" / "draft_content.json");
+        const auto raw_vol_kept = groups_of(find_seg(de, "segL1"), "KFTypeVolume");
+        const auto curve_kept = find_mat(de, "speeds", "spCurveRaw");
+        const bool exact_ok = re.ok && re.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+            lossless_of(re.report) && raw_vol_kept.size() == 1 &&
+            curve_kept.value("mode", 0.0) == 1.0 &&
+            re.report.value("intentionalUnverifiedDegradations", nlohmann::json::array()).empty();
+
+        bool all_deg_ok = true;
+        std::string first_bad;
+        auto run_deg = [&](const std::string& tag, const std::string& code, auto fn) {
+            Project p = import_capcut_project(src_str).document.project;
+            fn(p);
+            CapCutExportOptions o; o.output_path = path_to_generic_utf8(tmp_root / ("lossless_deg_" + tag)); o.verify_roundtrip = true;
+            const auto r = export_capcut_project(p, o);
+            const bool ok = r.ok && r.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                !lossless_of(r.report) && has_deg_code(r.report, code) &&
+                !r.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("intentionalUnverifiedDegradations", nlohmann::json::array()).empty();
+            if (!ok) {
+                all_deg_ok = false;
+                if (first_bad.empty()) first_bad = tag + "(ok=" + std::to_string(r.ok) + ",err=" + r.error + ")";
+            }
+        };
+        run_deg("line_fallback", "keyframe_curve_linear_fallback", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") {
+                KeyframePoint k0; k0.time = 0.0; k0.value = 1.0; k0.easing = "bezier"; k0.handle_out = std::array<double, 2>{2.0, 0.5};
+                KeyframePoint k1; k1.time = 0.8; k1.value = 1.4;
+                c.keyframes = std::map<std::string, std::vector<KeyframePoint>>{{"scale_x", {k0, k1}}};
+            }
+        });
+        run_deg("skip_point", "invalid_keyframe_points", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") {
+                KeyframePoint k0; k0.time = -0.2; k0.value = 1.0;
+                KeyframePoint k1; k1.time = 0.4; k1.value = 1.4;
+                c.keyframes = std::map<std::string, std::vector<KeyframePoint>>{{"scale_x", {k0, k1}}};
+            }
+        });
+        run_deg("reject_group", "invalid_keyframe_points", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") {
+                KeyframePoint k0; k0.time = -0.2; k0.value = 1.0;
+                c.keyframes = std::map<std::string, std::vector<KeyframePoint>>{{"scale_x", {k0}}};
+            }
+        });
+        run_deg("fade_clamp", "audio_fade_clamped_export", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") c.fade_in = 9.0;
+        });
+        run_deg("skip_transition", "unsupported_transition", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") { Transition t; t.kind = TransitionKind::Dissolve; t.duration = 0.3; c.transition_in = t; }
+        });
+        run_deg("skip_mask", "unsupported_mask", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") { ClipMaskItem m; m.shape = MaskShape::Rectangle; m.width = 0.5; m.height = 0.5; c.masks = std::vector<ClipMaskItem>{m}; }
+        });
+        run_deg("enable_merge", "mask_enable_per_segment_shared", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") {
+                ClipMaskItem m1; m1.shape = MaskShape::Circle; m1.width = 0.5; m1.height = 0.4; m1.enabled = true;
+                ClipMaskItem m2 = m1; m2.enabled = false; m2.width = 0.3;
+                c.masks = std::vector<ClipMaskItem>{m1, m2};
+            }
+        });
+        run_deg("ramp_const", "unverified_speed_curve_export", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") { SpeedRamp r; r.start_speed = 1.0; r.end_speed = 2.0; c.ramp = r; }
+        });
+        run_deg("center_approx", "unverified_mask_center_export", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") { ClipMaskItem m; m.shape = MaskShape::Circle; m.width = 0.5; m.height = 0.4; m.x = 0.65; c.masks = std::vector<ClipMaskItem>{m}; }
+        });
+        run_deg("model_volume_kf", "unverified_keyframe_property", [](Project& p) {
+            for (auto& c : p.clips) if (c.id == "segL1") {
+                KeyframePoint v; v.time = 0.0; v.value = 0.5;
+                if (!c.keyframes.has_value()) c.keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
+                (*c.keyframes)["volume"] = {v};
+            }
+        });
+
+        check("CAPCUT_EXPORT_V2.review_lossless_explicit_degradations_and_raw_only_preserve",
+            exact_ok && all_deg_ok,
+            "exact=" + std::to_string(exact_ok) + " deg=" + std::to_string(all_deg_ok) + " bad=" + first_bad + " er=" + re.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.review_lossless_explicit_degradations_and_raw_only_preserve", false, std::string("exception: ") + e.what());
+    }
+
+    // 12. Review 3: non-zero synced fade ref before all raw audio_fades refs; zero fade clears newly-active stale raw refs.
+    try {
+        const fs::path src_f = tmp_root / "fade_src_review_stale";
+        nlohmann::json df = make_base_doc("cc");
+        df["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        df["materials"]["speeds"] = nlohmann::json::array({constant_speed("spFL")});
+        df["materials"]["audio_fades"] = nlohmann::json::array({
+            {{"id", "fLong"}, {"type", "audio_fade"}, {"fade_in_duration", 1500000}, {"fade_out_duration", 0}, {"fade_type", 0}},
+            {{"id", "fBadType"}, {"type", "audio_fade"}, {"fade_in_duration", 100000}, {"fade_out_duration", 0}, {"fade_type", 4}},
+            {{"id", "fTooLong"}, {"type", "audio_fade"}, {"fade_in_duration", 4000000}, {"fade_out_duration", 0}, {"fade_type", 0}}
+        });
+        auto sf = make_media_seg("segFL", "va", 0, 1000000, nlohmann::json::array({"spFL", "fLong", "fBadType", "fTooLong"}));
+        df["tracks"] = nlohmann::json::array({{{"id", "vtF"}, {"type", "video"}, {"segments", nlohmann::json::array({sf})}}});
+        write_json(src_f / "draft_content.json", df);
+        const std::string src_str = path_to_generic_utf8(src_f);
+
+        auto has_deg_code = [](const nlohmann::json& report, const std::string& code) -> bool {
+            for (const auto& d : report.value("intentionalUnverifiedDegradations", nlohmann::json::array())) {
+                if (d.is_object() && d.value("code", std::string()) == code) return true;
+            }
+            return false;
+        };
+
+        Project p0 = import_capcut_project(src_str).document.project;
+        Clip* c0 = find_clip(p0, "segFL");
+        const bool init_zero = c0 && near_v2(c0->fade_in, 0.0) && near_v2(c0->fade_out, 0.0);
+        if (c0) { c0->duration = 3.0; c0->fade_in = 0.0; c0->fade_out = 0.0; }
+        CapCutExportOptions o0; o0.output_path = path_to_generic_utf8(tmp_root / "fade_stale_zero_out"); o0.verify_roundtrip = true;
+        const auto r0 = export_capcut_project(p0, o0);
+        const nlohmann::json d0 = read_json(tmp_root / "fade_stale_zero_out" / "draft_content.json");
+        const auto s0refs = find_seg(d0, "segFL").value("extra_material_refs", nlohmann::json::array());
+        bool has_long0 = false, has_bad0 = false, has_toolong0 = false;
+        for (const auto& r : s0refs) {
+            if (!r.is_string()) continue;
+            const std::string s = r.get<std::string>();
+            if (s == "fLong") has_long0 = true;
+            if (s == "fBadType") has_bad0 = true;
+            if (s == "fTooLong") has_toolong0 = true;
+        }
+        bool re0_zero = false;
+        if (r0.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "fade_stale_zero_out")).document.project;
+            for (const auto& c : rp.clips) if (c.id == "segFL") re0_zero = near_v2(c.fade_in, 0.0) && near_v2(c.fade_out, 0.0);
+        }
+        const bool lossless0 = r0.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("losslessAdvanced", true);
+        const bool zero_ok = init_zero && r0.ok && !has_long0 && has_bad0 && has_toolong0 && re0_zero &&
+            !lossless0 && has_deg_code(r0.report, "stale_audio_fade_ref_cleared");
+
+        Project p1 = import_capcut_project(src_str).document.project;
+        Clip* c1 = find_clip(p1, "segFL");
+        if (c1) { c1->duration = 3.0; c1->fade_in = 0.25; c1->fade_out = 0.1; }
+        CapCutExportOptions o1; o1.output_path = path_to_generic_utf8(tmp_root / "fade_stale_nz_out"); o1.verify_roundtrip = true;
+        const auto r1 = export_capcut_project(p1, o1);
+        const nlohmann::json d1 = read_json(tmp_root / "fade_stale_nz_out" / "draft_content.json");
+        const auto s1refs = find_seg(d1, "segFL").value("extra_material_refs", nlohmann::json::array());
+        int pos_synced = -1, pos_long = -1, pos_bad = -1, pos_tl = -1;
+        for (int i = 0; i < static_cast<int>(s1refs.size()); ++i) {
+            if (!s1refs.at(i).is_string()) continue;
+            const std::string s = s1refs.at(i).get<std::string>();
+            if (s == "fLong") pos_long = i;
+            if (s == "fBadType") pos_bad = i;
+            if (s == "fTooLong") pos_tl = i;
+            if (!find_mat(d1, "audio_fades", s).empty()) {
+                const auto m = find_mat(d1, "audio_fades", s);
+                if (m.value("fade_type", -1.0) == 0.0 && near_e_v2(m.value("fade_in_duration", 0.0), 250000.0, 0.5)) pos_synced = i;
+            }
+        }
+        bool re1_nz = false;
+        if (r1.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "fade_stale_nz_out")).document.project;
+            for (const auto& c : rp.clips) if (c.id == "segFL") re1_nz = near_v2(c.fade_in, 0.25) && near_v2(c.fade_out, 0.1);
+        }
+        const bool lossless1 = r1.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("losslessAdvanced", false);
+        const bool nz_ok = r1.ok && pos_synced >= 0 && pos_long >= 0 && pos_bad >= 0 && pos_tl >= 0 &&
+            pos_synced < pos_long && pos_synced < pos_bad && pos_synced < pos_tl &&
+            re1_nz && lossless1 &&
+            r1.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
+
+        check("CAPCUT_EXPORT_V2.review_fade_raw_priority_and_stale_ref_cleanup",
+            zero_ok && nz_ok,
+            "zero=" + std::to_string(zero_ok) + " nz=" + std::to_string(nz_ok) +
+                " pos=" + std::to_string(pos_synced) + "/" + std::to_string(pos_long) +
+                " e0=" + r0.error + " e1=" + r1.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.review_fade_raw_priority_and_stale_ref_cleanup", false, std::string("exception: ") + e.what());
+    }
+
+    // 13. Review 4: transition expectation from model; closing gap must not activate model-absent raw Dissolve.
+    try {
+        const fs::path src_dir = make_transition_source("tr_src_review_stale");
+        auto has_deg_code = [](const nlohmann::json& report, const std::string& code) -> bool {
+            for (const auto& d : report.value("intentionalUnverifiedDegradations", nlohmann::json::array())) {
+                if (d.is_object() && d.value("code", std::string()) == code) return true;
+            }
+            return false;
+        };
+
+        Project pa = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        Clip* c2 = find_clip(pa, "segT2");
+        Clip* c3 = find_clip(pa, "segT3");
+        const bool init_ok = c2 && c2->transition_in.has_value() && c3 && !c3->transition_in.has_value();
+        if (c3) { c3->start = 4.0; c3->transition_in.reset(); }
+        CapCutExportOptions oa; oa.output_path = path_to_generic_utf8(tmp_root / "tr_stale_close_a"); oa.verify_roundtrip = true;
+        const auto ra = export_capcut_project(pa, oa);
+        const nlohmann::json da = read_json(tmp_root / "tr_stale_close_a" / "draft_content.json");
+        bool raw_unmapped_gone = true;
+        for (const auto& r : find_seg(da, "segT2").value("extra_material_refs", nlohmann::json::array()))
+            if (r.is_string() && r.get<std::string>() == "trUnmapped") raw_unmapped_gone = false;
+        bool re_model_a = false;
+        if (ra.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_stale_close_a")).document.project;
+            bool f2 = false, f3 = false;
+            for (const auto& c : rp.clips) {
+                if (c.id == "segT2") f2 = c.transition_in.has_value() && near_v2(c.transition_in->duration, 0.3);
+                if (c.id == "segT3") f3 = !c.transition_in.has_value();
+            }
+            re_model_a = f2 && f3;
+        }
+        const bool lossless_a = ra.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("losslessAdvanced", true);
+        const bool case_a = init_ok && ra.ok && ra.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+            raw_unmapped_gone && re_model_a && !lossless_a && has_deg_code(ra.report, "stale_transition_ref_cleared");
+
+        Project pb = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        Clip* b3 = find_clip(pb, "segT3");
+        if (b3) { b3->start = 4.0; Transition t; t.kind = TransitionKind::Dissolve; t.duration = 0.5; b3->transition_in = t; }
+        CapCutExportOptions ob; ob.output_path = path_to_generic_utf8(tmp_root / "tr_stale_close_b"); ob.verify_roundtrip = true;
+        const auto rb = export_capcut_project(pb, ob);
+        bool re_model_b = false;
+        if (rb.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "tr_stale_close_b")).document.project;
+            for (const auto& c : rp.clips) if (c.id == "segT3") re_model_b = c.transition_in.has_value() && near_v2(c.transition_in->duration, 0.5);
+        }
+        const bool lossless_b = rb.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("losslessAdvanced", false);
+        const bool case_b = rb.ok && rb.report.value("roundtrip", nlohmann::json::object()).value("ok", false) && re_model_b && lossless_b;
+
+        check("CAPCUT_EXPORT_V2.review_transition_model_expected_and_closed_gap_stale_ref",
+            case_a && case_b,
+            "a=" + std::to_string(case_a) + " b=" + std::to_string(case_b) + " ea=" + ra.error + " eb=" + rb.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.review_transition_model_expected_and_closed_gap_stale_ref", false, std::string("exception: ") + e.what());
+    }
+
+    // 14. Review 5: counts net Removed vs Rebuilt, fade merge count, unified emitted-scope reconciliation.
+    try {
+        const fs::path src_c = tmp_root / "counts_src_review";
+        nlohmann::json dc = make_base_doc("cc");
+        dc["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dc["materials"]["speeds"] = nlohmann::json::array({constant_speed("sp1"), constant_speed("sp2"), constant_speed("sp4")});
+        dc["materials"]["transitions"] = nlohmann::json::array({
+            make_dissolve_mat("trC1", 300000, "/fixtures/cache/effect/6724846004274729480/c1hash")
+        });
+        dc["materials"]["common_mask"] = nlohmann::json::array({make_circle_mat("maskC1", 0.5, 0.3)});
+        dc["materials"]["audio_fades"] = nlohmann::json::array({
+            {{"id", "fA"}, {"type", "audio_fade"}, {"fade_in_duration", 100000}, {"fade_out_duration", 0}, {"fade_type", 0}},
+            {{"id", "fB"}, {"type", "audio_fade"}, {"fade_in_duration", 200000}, {"fade_out_duration", 50000}, {"fade_type", 0}},
+            {{"id", "fZ"}, {"type", "audio_fade"}, {"fade_in_duration", 200000}, {"fade_out_duration", 0}, {"fade_type", 0}}
+        });
+        auto sc1 = make_media_seg("segC1", "va", 0, 2000000, nlohmann::json::array({"sp1", "trC1", "fA", "fB"}));
+        sc1["common_keyframes"] = nlohmann::json::array({
+            {{"id", "gSx"}, {"property_type", "KFTypeScaleX"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("cx0", 0, 1.0, "Line"), kf_pt("cx1", 500000, 1.2, "Line")})}},
+            {{"id", "gSy"}, {"property_type", "KFTypeScaleY"},
+             {"keyframe_list", nlohmann::json::array({kf_pt("cy0", 0, 1.0, "Line"), kf_pt("cy1", 500000, 1.1, "Line")})}}
+        });
+        auto sc2 = make_media_seg("segC2", "vb", 2000000, 2000000, nlohmann::json::array({"sp2", "maskC1"}));
+        sc2["enable_video_mask"] = true;
+        auto sc4 = make_media_seg("segC4", "va", 7000000, 2000000, nlohmann::json::array({"sp4", "fZ"}));
+        dc["tracks"] = nlohmann::json::array({{{"id", "vtC"}, {"type", "video"}, {"segments", nlohmann::json::array({sc1, sc2, sc4})}}});
+        write_json(src_c / "draft_content.json", dc);
+        Project p = import_capcut_project(path_to_generic_utf8(src_c)).document.project;
+        for (auto& c : p.clips) {
+            if (c.id == "segC1") {
+                if (c.keyframes.has_value()) c.keyframes->erase("scale_y");
+                if (c.keyframes.has_value() && c.keyframes->count("scale_x")) {
+                    (*c.keyframes)["scale_x"][0].value = 1.3;
+                    (*c.keyframes)["scale_x"][1].value = 1.45;
+                }
+                c.fade_in = 0.3; c.fade_out = 0.1;
+            }
+            if (c.id == "segC4") { c.fade_in = 0.0; c.fade_out = 0.0; }
+        }
+        CapCutExportOptions opts; opts.output_path = path_to_generic_utf8(tmp_root / "counts_review_out"); opts.verify_roundtrip = true;
+        const auto res = export_capcut_project(p, opts);
+        const nlohmann::json out_doc = read_json(tmp_root / "counts_review_out" / "draft_content.json");
+        const auto& counts = res.report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object());
+
+        Project rp;
+        if (res.ok) rp = import_capcut_project(path_to_generic_utf8(tmp_root / "counts_review_out")).document.project;
+        std::set<std::string> emitted_ids;
+        int re_masks = 0, re_trans = 0, re_fade_nonzero = 0;
+        for (const auto& c : rp.clips) {
+            const std::string sid = c.extra_fields.value("capcutSource", nlohmann::json::object()).value("segmentId", std::string());
+            if (!sid.empty()) emitted_ids.insert(sid);
+            if (c.masks.has_value()) re_masks += static_cast<int>(c.masks->size());
+            if (c.transition_in.has_value()) ++re_trans;
+            if (c.fade_in != 0.0 || c.fade_out != 0.0) ++re_fade_nonzero;
+        }
+        int json_kf_groups = 0, json_circle_refs = 0;
+        for (const auto& t : out_doc.value("tracks", nlohmann::json::array())) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (!emitted_ids.count(s.value("id", std::string()))) continue;
+                for (const char* ptype : {"KFTypeScaleX", "KFTypeScaleY", "KFTypeAlpha"}) {
+                    int cnt = 0;
+                    for (const auto& g : s.value("common_keyframes", nlohmann::json::array()))
+                        if (g.value("property_type", std::string()) == ptype) ++cnt;
+                    json_kf_groups += cnt;
+                }
+                std::set<std::string> seen;
+                for (const auto& r : s.value("extra_material_refs", nlohmann::json::array())) {
+                    if (!r.is_string() || !seen.insert(r.get<std::string>()).second) continue;
+                    const auto m = find_mat(out_doc, "common_mask", r.get<std::string>());
+                    if (!m.empty() && m.value("resource_type", std::string()) == "circle") ++json_circle_refs;
+                }
+            }
+        }
+        check("CAPCUT_EXPORT_V2.review_counts_net_removed_rebuilt_and_fade_merge_reconciled",
+            res.ok && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                counts.value("keyframeTracks", -1) == 1 && counts.value("keyframeTracks", -1) == json_kf_groups &&
+                counts.value("keyframeGroupsRemoved", -1) == 1 &&
+                counts.value("keyframeGroupsRebuilt", -1) == 1 &&
+                counts.value("audioFadesMerged", -1) == 1 &&
+                counts.value("audioFadesRemoved", -1) == 2 &&
+                counts.value("audioFades", -1) == 1 && counts.value("audioFades", -1) == re_fade_nonzero &&
+                counts.value("masks", -1) == 1 && counts.value("masks", -1) == json_circle_refs && json_circle_refs == re_masks &&
+                counts.value("transitions", -1) == 1 && counts.value("transitions", -1) == re_trans,
+            "ok=" + std::to_string(res.ok) + " c=" + counts.dump().substr(0, 500) + " err=" + res.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V2.review_counts_net_removed_rebuilt_and_fade_merge_reconciled", false, std::string("exception: ") + e.what());
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+
+static void test_capcut_export_v3_suite(WgpuCompositor& gpu) {
+    (void)gpu;
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_export_v3_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+
+    auto read_text = [](const fs::path& p) -> std::string {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) return {};
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto read_json = [&](const fs::path& p) -> nlohmann::json {
+        return nlohmann::json::parse(read_text(p));
+    };
+    auto write_json = [](const fs::path& p, const nlohmann::json& j) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << j.dump(2);
+    };
+    auto hash_tree = [&](const fs::path& root) {
+        std::map<std::string, std::string> hashes;
+        std::error_code hec;
+        for (const auto& entry : fs::recursive_directory_iterator(root, hec)) {
+            if (!entry.is_regular_file(hec)) continue;
+            const std::string rel = path_to_generic_utf8(fs::relative(entry.path(), root, hec));
+            hashes[rel] = compute_file_sha256_hex(path_to_generic_utf8(entry.path()));
+        }
+        return hashes;
+    };
+    auto near_v3 = [](double a, double b) { return std::isfinite(a) && std::abs(a - b) <= 1e-4; };
+    auto has_warn = [](const nlohmann::json& report, const std::string& code) -> bool {
+        for (const auto& w : report.value("warnings", nlohmann::json::array())) {
+            if (w.is_object() && w.value("code", std::string()) == code) return true;
+        }
+        return false;
+    };
+    auto has_deg = [](const nlohmann::json& report, const std::string& code) -> bool {
+        for (const auto& d : report.value("intentionalUnverifiedDegradations", nlohmann::json::array())) {
+            if (d.is_object() && d.value("code", std::string()) == code) return true;
+        }
+        return false;
+    };
+    auto lossless_adv = [](const CapCutExportResult& r) -> bool {
+        return r.report.value("roundtrip", nlohmann::json::object())
+            .value("comparison", nlohmann::json::object()).value("losslessAdvanced", false);
+    };
+    auto find_clip = [](Project& p, const std::string& id) -> Clip* {
+        for (auto& c : p.clips) if (c.id == id) return &c;
+        return nullptr;
+    };
+    auto find_seg = [](const nlohmann::json& doc, const std::string& sid) -> nlohmann::json {
+        for (const auto& t : doc.value("tracks", nlohmann::json::array())) {
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (s.is_object() && s.value("id", std::string()) == sid) return s;
+            }
+        }
+        return nlohmann::json::object();
+    };
+    auto find_mat = [](const nlohmann::json& doc, const std::string& bucket, const std::string& mid) -> nlohmann::json {
+        const auto mats = doc.value("materials", nlohmann::json::object());
+        for (const auto& m : mats.value(bucket, nlohmann::json::array())) {
+            if (m.is_object() && m.value("id", std::string()) == mid) return m;
+        }
+        return nlohmann::json::object();
+    };
+    auto find_fx = [](const Clip* c, const std::string& kind) -> const ClipFxItem* {
+        if (!c || !c->fx_stack.has_value()) return nullptr;
+        for (const auto& fx : *c->fx_stack) if (fx.kind == kind) return &fx;
+        return nullptr;
+    };
+    auto find_rcap = [](Project& p, const std::string& id) -> CaptionOverride* {
+        if (!p.captions.has_value()) return nullptr;
+        for (auto& ov : p.captions->overrides) if (ov.id.value_or("") == id) return &ov;
+        return nullptr;
+    };
+    auto fx_counts_match_import = [](const nlohmann::json& report, const nlohmann::json& import_report) -> bool {
+        const auto c = report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object());
+        const auto m = import_report.value("mappedFeatureCounts", nlohmann::json::object());
+        for (const char* k : {"effects", "filters", "effectFxAttachments", "filterFxAttachments", "textAnimations", "textMotionCues"}) {
+            if (!c.contains(k) || !c.at(k).is_number_integer() || c.at(k).get<int>() != m.value(k, -999)) return false;
+        }
+        return true;
+    };
+
+    auto find_fixtures = []() -> fs::path {
+        std::error_code fec;
+        const std::array<fs::path, 2> starts = {fs::current_path(fec), fs::path(__FILE__).parent_path()};
+        for (const auto& origin : starts) {
+            fs::path dir = fs::absolute(origin, fec);
+            for (int up = 0; up < 8 && !dir.empty(); ++up) {
+                const fs::path candidate = dir / "samples" / "cases" / "capcut" / "fixtures";
+                if (fs::exists(candidate / "video_effect_vhs_and_bgm_volume" / "draft_content.json", fec)) {
+                    return fs::weakly_canonical(candidate, fec);
+                }
+                if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+                dir = dir.parent_path();
+            }
+        }
+        return {};
+    };
+    const fs::path fixtures = find_fixtures();
+
+    const fs::path real_media = tmp_root / "v3_media.mp4";
+    generate_synthetic_test_mp4(path_to_generic_utf8(real_media), 640, 360, 30.0, 10.0, 440.0);
+    const std::string media_path = path_to_generic_utf8(real_media);
+
+    auto make_base_doc = [](const std::string& variant) {
+        return nlohmann::json{
+            {"fps", 30}, {"duration", 10000000},
+            {"platform", {{"app_source", variant}, {"app_version", variant == "cc" ? "8.6.0" : "5.5.0"}}},
+            {"canvas_config", {{"width", 640}, {"height", 360}, {"ratio", "16:9"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array()}, {"audios", nlohmann::json::array()},
+                {"texts", nlohmann::json::array()}, {"speeds", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array()}
+        };
+    };
+    auto video_mat = [&](const std::string& id) {
+        return nlohmann::json{{"id", id}, {"type", "video"}, {"path", media_path},
+                              {"duration", 10000000}, {"width", 640}, {"height", 360}, {"local_material_id", generate_uuid()}};
+    };
+    auto make_media_seg = [](const std::string& id, const std::string& mid, int64_t start_us, int64_t dur_us) {
+        return nlohmann::json{
+            {"id", id}, {"material_id", mid}, {"visible", true},
+            {"target_timerange", {{"start", start_us}, {"duration", dur_us}}},
+            {"source_timerange", {{"start", 0}, {"duration", dur_us}}},
+            {"speed", 1.0}, {"volume", 1.0}, {"extra_material_refs", nlohmann::json::array()}
+        };
+    };
+    const std::string vhs_id = "7583016187584417032";
+    const std::string vin_id = "6706773528277946894";
+    const std::string fin_id = "6724916044072227332";
+    const std::string fout_id = "6724919382104871427";
+    auto make_vhs_mat = [&](const std::string& id, double value) {
+        return nlohmann::json{{"id", id}, {"type", "video_effect"}, {"effect_id", vhs_id},
+            {"resource_id", vhs_id}, {"name", "VHS Horror"}, {"value", value},
+            {"apply_target_type", 2}, {"path", "/fixtures/cache/effect/" + vhs_id + "/abc"}, {"platform", "all"}};
+    };
+    auto make_vin_mat = [&](const std::string& id, double value) {
+        return nlohmann::json{{"id", id}, {"type", "filter"}, {"effect_id", vin_id},
+            {"resource_id", vin_id}, {"name", "Vintage"}, {"value", value},
+            {"apply_target_type", 0}, {"path", "/fixtures/cache/effect/" + vin_id + "/def"}, {"platform", "all"}};
+    };
+    auto make_fade_entry = [](const std::string& id, const std::string& type, int64_t start, int64_t dur, const std::string& path) {
+        return nlohmann::json{{"id", id}, {"resource_id", id}, {"type", type}, {"start", start},
+            {"duration", dur}, {"path", path}, {"name", type == "in" ? "Fade In" : "Fade Out"}, {"platform", "all"}};
+    };
+
+    // 1. VHS intensity edit; deleting all target fx removes mapped segment while unmapped raw effect stays verbatim.
+    try {
+        const fs::path src_real = fixtures / "video_effect_vhs_and_bgm_volume";
+        const auto hash_before = hash_tree(src_real);
+        Project pr = import_capcut_project(path_to_generic_utf8(src_real)).document.project;
+        int edited_fx = 0;
+        for (auto& c : pr.clips) {
+            if (!c.fx_stack.has_value()) continue;
+            for (auto& fx : *c.fx_stack) if (fx.kind == "vhs_tape") { fx.intensity = 0.35; ++edited_fx; }
+        }
+        CapCutExportOptions o1; o1.output_path = path_to_generic_utf8(tmp_root / "vhs_edit_real_out"); o1.verify_roundtrip = true;
+        const auto r1 = export_capcut_project(pr, o1);
+        int re_vhs_count = 0;
+        bool re_vhs_val = false;
+        if (r1.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "vhs_edit_real_out")).document.project;
+            re_vhs_val = true;
+            for (const auto& c : rp.clips) {
+                for (const auto& fx : c.fx_stack.value_or(std::vector<ClipFxItem>{})) {
+                    if (fx.kind == "vhs_tape") { ++re_vhs_count; if (!near_v3(fx.intensity, 0.35)) re_vhs_val = false; }
+                }
+            }
+        }
+        const auto& imp1 = r1.report.value("roundtrip", nlohmann::json::object()).value("importReport", nlohmann::json::object());
+        const bool edit_ok = r1.ok && edited_fx == 2 && re_vhs_count == 2 && re_vhs_val &&
+            fx_counts_match_import(r1.report, imp1) &&
+            r1.report["advancedSync"]["counts"].value("effects", -1) == 1 &&
+            r1.report["advancedSync"]["counts"].value("effectFxAttachments", -1) == 2 &&
+            r1.report["advancedSync"]["counts"].value("filters", -1) == 0 &&
+            hash_tree(src_real) == hash_before;
+
+        // Synthetic delete + unmapped raw segment retention.
+        const fs::path src_dir = tmp_root / "vhs_del_src";
+        nlohmann::json dc = make_base_doc("cc");
+        dc["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dc["materials"]["video_effects"] = nlohmann::json::array({
+            make_vhs_mat("mVhs", 0.6),
+            {{"id", "mRawFx"}, {"type", "video_effect"}, {"effect_id", "unknown-fx-id"}, {"resource_id", "unknown-res-id"},
+             {"name", "Mystery Effect"}, {"value", 0.7}, {"apply_target_type", 2}, {"path", "/fx/raw"}}
+        });
+        auto s1 = make_media_seg("segV1", "va", 0, 2000000);
+        auto s2 = make_media_seg("segV2", "vb", 2000000, 2000000);
+        auto eMap = nlohmann::json{{"id", "eMapped"}, {"material_id", "mVhs"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 4000000}}}};
+        auto eRaw = nlohmann::json{{"id", "eRaw"}, {"material_id", "mRawFx"}, {"visible", true},
+            {"custom_keep", 42}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}}};
+        dc["tracks"] = nlohmann::json::array({
+            {{"id", "vt1"}, {"type", "video"}, {"segments", nlohmann::json::array({s1, s2})}},
+            {{"id", "et1"}, {"type", "effect"}, {"segments", nlohmann::json::array({eMap, eRaw})}}
+        });
+        write_json(src_dir / "draft_content.json", dc);
+        Project pd = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        Clip* c1 = find_clip(pd, "segV1");
+        Clip* c2 = find_clip(pd, "segV2");
+        const bool init_fx = find_fx(c1, "vhs_tape") && find_fx(c2, "vhs_tape") && !find_fx(c1, "raw");
+        for (auto& c : pd.clips) if (c.fx_stack.has_value()) c.fx_stack->erase(
+            std::remove_if(c.fx_stack->begin(), c.fx_stack->end(), [](const ClipFxItem& f) { return f.kind == "vhs_tape"; }), c.fx_stack->end());
+        int model_fx_after = 0;
+        for (const auto& c : pd.clips) model_fx_after += static_cast<int>(c.fx_stack.value_or(std::vector<ClipFxItem>{}).size());
+        CapCutExportOptions o2; o2.output_path = path_to_generic_utf8(tmp_root / "vhs_del_out"); o2.verify_roundtrip = true;
+        const auto r2 = export_capcut_project(pd, o2);
+        const nlohmann::json d2 = read_json(tmp_root / "vhs_del_out" / "draft_content.json");
+        int model_fx_end = 0;
+        for (const auto& c : pd.clips) model_fx_end += static_cast<int>(c.fx_stack.value_or(std::vector<ClipFxItem>{}).size());
+        bool re_no_fx = false;
+        if (r2.ok) {
+            Project rp2 = import_capcut_project(path_to_generic_utf8(tmp_root / "vhs_del_out")).document.project;
+            int rfx = 0; for (const auto& c : rp2.clips) rfx += static_cast<int>(c.fx_stack.value_or(std::vector<ClipFxItem>{}).size());
+            re_no_fx = (rfx == 0);
+        }
+        const bool del_ok = init_fx && r2.ok && r2.report["roundtrip"]["ok"].get<bool>() &&
+            find_seg(d2, "eMapped").empty() && find_seg(d2, "eRaw") == eRaw &&
+            find_mat(d2, "video_effects", "mRawFx") == dc["materials"]["video_effects"].at(1) &&
+            re_no_fx && model_fx_after == 0 && model_fx_end == 0 &&
+            r2.report["advancedSync"]["counts"].value("effects", -1) == 0 &&
+            r2.report["advancedSync"]["counts"].value("effectFxAttachments", -1) == 0 &&
+            fx_counts_match_import(r2.report, r2.report["roundtrip"]["importReport"]);
+        check("CAPCUT_EXPORT_V3.vhs_intensity_edit_delete_targets_and_unmapped_preserved",
+            edit_ok && del_ok, "edit=" + std::to_string(edit_ok) + " del=" + std::to_string(del_ok) +
+            " e1=" + r1.error + " e2=" + r2.error + " c1=" + r1.report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object()).dump());
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.vhs_intensity_edit_delete_targets_and_unmapped_preserved", false, std::string("exception: ") + e.what());
+    }
+
+    // 2. Vintage edit/new/clone with unique target; multi-target overlap rejected with warning and degradation.
+    try {
+        const fs::path src_dir = tmp_root / "vin_src";
+        nlohmann::json dc = make_base_doc("cc");
+        dc["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dc["materials"]["effects"] = nlohmann::json::array({make_vin_mat("mVin", 0.4)});
+        auto s1 = make_media_seg("segA", "va", 0, 3000000);
+        auto s2 = make_media_seg("segB", "vb", 3000000, 3000000);
+        auto f1 = nlohmann::json{{"id", "vf1"}, {"material_id", "mVin"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 3000000}}}};
+        dc["tracks"] = nlohmann::json::array({
+            {{"id", "vt1"}, {"type", "video"}, {"segments", nlohmann::json::array({s1, s2})}},
+            {{"id", "ft1"}, {"type", "filter"}, {"segments", nlohmann::json::array({f1})}}
+        });
+        write_json(src_dir / "draft_content.json", dc);
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        Clip* a = find_clip(p, "segA");
+        Clip* b = find_clip(p, "segB");
+        if (a && find_fx(a, "sepia_vintage")) const_cast<ClipFxItem*>(find_fx(a, "sepia_vintage"))->intensity = 0.65;
+        ClipFxItem nfx; nfx.id = "brand-new-vin"; nfx.kind = "sepia_vintage"; nfx.intensity = 0.85; nfx.enabled = true;
+        if (b) b->fx_stack = std::vector<ClipFxItem>{nfx};
+        CapCutExportOptions opts; opts.output_path = path_to_generic_utf8(tmp_root / "vin_out"); opts.verify_roundtrip = true;
+        const auto r = export_capcut_project(p, opts);
+        const nlohmann::json out = read_json(tmp_root / "vin_out" / "draft_content.json");
+        std::vector<std::string> seg_mats;
+        for (const auto& t : out.value("tracks", nlohmann::json::array())) {
+            if (t.value("type", std::string()) != "filter") continue;
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                const auto m = find_mat(out, "effects", s.value("material_id", std::string()));
+                if (!m.empty() && m.value("effect_id", std::string()) == vin_id) seg_mats.push_back(s.value("material_id", std::string()));
+            }
+        }
+        bool mats_distinct = seg_mats.size() == 2 && seg_mats[0] != seg_mats[1];
+        double val_for_a = -1.0, val_for_b = -1.0;
+        bool apply_ok = true;
+        for (const auto& t : out.value("tracks", nlohmann::json::array())) {
+            if (t.value("type", std::string()) != "filter") continue;
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                const auto m = find_mat(out, "effects", s.value("material_id", std::string()));
+                if (m.empty() || m.value("effect_id", std::string()) != vin_id) continue;
+                if (!near_v3(m.value("apply_target_type", -1.0), 0.0)) apply_ok = false;
+                const double st = s.value("target_timerange", nlohmann::json::object()).value("start", 0) / 1000000.0;
+                if (near_v3(st, 0.0)) val_for_a = m.value("value", -1.0);
+                if (near_v3(st, 3.0)) val_for_b = m.value("value", -1.0);
+            }
+        }
+        bool re_ok = false;
+        if (r.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "vin_out")).document.project;
+            const ClipFxItem* fa = find_fx(find_clip(rp, "segA"), "sepia_vintage");
+            const ClipFxItem* fb = find_fx(find_clip(rp, "segB"), "sepia_vintage");
+            re_ok = fa && fb && near_v3(fa->intensity, 0.65) && near_v3(fb->intensity, 0.85);
+        }
+        const bool new_fx_id_kept = b->fx_stack->at(0).id == "brand-new-vin";
+        const bool edit_new_ok = r.ok && r.report["roundtrip"]["ok"].get<bool>() && mats_distinct && apply_ok &&
+            near_v3(val_for_a, 0.65) && near_v3(val_for_b, 0.85) && re_ok && new_fx_id_kept &&
+            r.report["advancedSync"]["counts"].value("filters", -1) == 2 &&
+            r.report["advancedSync"]["counts"].value("filterFxAttachments", -1) == 2 &&
+            fx_counts_match_import(r.report, r.report["roundtrip"]["importReport"]);
+
+        // Shared material two segments with diverged intensities -> clone.
+        const fs::path sh_dir = tmp_root / "vin_shared_src";
+        nlohmann::json sd = make_base_doc("cc");
+        sd["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        sd["materials"]["effects"] = nlohmann::json::array({make_vin_mat("mVinSh", 0.5)});
+        auto ss1 = make_media_seg("sA", "va", 0, 2000000);
+        auto ss2 = make_media_seg("sB", "vb", 2000000, 2000000);
+        sd["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({ss1, ss2})}},
+            {{"id", "ft"}, {"type", "filter"}, {"segments", nlohmann::json::array({
+                {{"id", "fA"}, {"material_id", "mVinSh"}, {"visible", true}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}},
+                {{"id", "fB"}, {"material_id", "mVinSh"}, {"visible", true}, {"target_timerange", {{"start", 2000000}, {"duration", 2000000}}}}
+            })}}
+        });
+        write_json(sh_dir / "draft_content.json", sd);
+        Project ps = import_capcut_project(path_to_generic_utf8(sh_dir)).document.project;
+        if (find_fx(find_clip(ps, "sA"), "sepia_vintage")) const_cast<ClipFxItem*>(find_fx(find_clip(ps, "sA"), "sepia_vintage"))->intensity = 0.25;
+        if (find_fx(find_clip(ps, "sB"), "sepia_vintage")) const_cast<ClipFxItem*>(find_fx(find_clip(ps, "sB"), "sepia_vintage"))->intensity = 0.95;
+        CapCutExportOptions so; so.output_path = path_to_generic_utf8(tmp_root / "vin_shared_out");
+        const auto rs = export_capcut_project(ps, so);
+        const nlohmann::json s_out = read_json(tmp_root / "vin_shared_out" / "draft_content.json");
+        const std::string ma = find_seg(s_out, "fA").value("material_id", std::string());
+        const std::string mb = find_seg(s_out, "fB").value("material_id", std::string());
+        bool re_sh = false;
+        if (rs.ok) {
+            Project rps = import_capcut_project(path_to_generic_utf8(tmp_root / "vin_shared_out")).document.project;
+            const ClipFxItem* fa = find_fx(find_clip(rps, "sA"), "sepia_vintage");
+            const ClipFxItem* fb = find_fx(find_clip(rps, "sB"), "sepia_vintage");
+            re_sh = fa && fb && near_v3(fa->intensity, 0.25) && near_v3(fb->intensity, 0.95);
+        }
+        const bool clone_ok = rs.ok && !ma.empty() && !mb.empty() && ma != mb &&
+            near_v3(find_mat(s_out, "effects", ma).value("value", 0.0), 0.25) &&
+            near_v3(find_mat(s_out, "effects", mb).value("value", 0.0), 0.95) &&
+            near_v3(find_mat(s_out, "effects", "mVinSh").value("value", 0.0), 0.5) && re_sh;
+
+        // Multi-target rejection: target clip overlaps another visual clip on another track.
+        const fs::path mt_dir = tmp_root / "vin_mt_src";
+        nlohmann::json md = make_base_doc("cc");
+        md["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        md["tracks"] = nlohmann::json::array({
+            {{"id", "vtA"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("mA", "va", 0, 4000000)})}},
+            {{"id", "vtB"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("mB", "vb", 1000000, 2000000)})}}
+        });
+        write_json(mt_dir / "draft_content.json", md);
+        Project pm = import_capcut_project(path_to_generic_utf8(mt_dir)).document.project;
+        ClipFxItem mfx; mfx.id = "m-vin"; mfx.kind = "sepia_vintage"; mfx.intensity = 0.6;
+        find_clip(pm, "mA")->fx_stack = std::vector<ClipFxItem>{mfx};
+        CapCutExportOptions mo; mo.output_path = path_to_generic_utf8(tmp_root / "vin_mt_out");
+        const auto rm = export_capcut_project(pm, mo);
+        const nlohmann::json m_out = read_json(tmp_root / "vin_mt_out" / "draft_content.json");
+        int vin_segs = 0;
+        for (const auto& t : m_out.value("tracks", nlohmann::json::array())) {
+            if (t.value("type", std::string()) != "filter") continue;
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                if (!find_mat(m_out, "effects", s.value("material_id", std::string())).empty()) ++vin_segs;
+            }
+        }
+        const bool mt_ok = rm.ok && rm.report["roundtrip"]["ok"].get<bool>() && vin_segs == 0 &&
+            has_warn(rm.report, "unverified_effect_scope") && has_deg(rm.report, "unverified_effect_scope") &&
+            !lossless_adv(rm) &&
+            rm.report["advancedSync"]["counts"].value("filters", -1) == 0 &&
+            rm.report["advancedSync"]["counts"].value("filterFxAttachments", -1) == 0;
+        check("CAPCUT_EXPORT_V3.vintage_edit_new_clone_unique_target_and_multi_target_reject",
+            edit_new_ok && clone_ok && mt_ok,
+            "en=" + std::to_string(edit_new_ok) + " cl=" + std::to_string(clone_ok) + " mt=" + std::to_string(mt_ok) +
+            " ma/mb=" + ma + "/" + mb + " vinSegs=" + std::to_string(vin_segs) +
+            " err=" + r.error + "/" + rs.error + "/" + rm.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.vintage_edit_new_clone_unique_target_and_multi_target_reject", false, std::string("exception: ") + e.what());
+    }
+
+    // 3. VHS scope shrink -> effect_scope_approximate + losslessAdvanced=false; dedup multi-seg semantics.
+    try {
+        const fs::path src_dir = tmp_root / "scope_src";
+        nlohmann::json dc = make_base_doc("cc");
+        dc["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dc["materials"]["video_effects"] = nlohmann::json::array({make_vhs_mat("mVhsS", 0.6)});
+        dc["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                make_media_seg("v1", "va", 0, 2000000), make_media_seg("v2", "vb", 2000000, 2000000)
+            })}},
+            {{"id", "et"}, {"type", "effect"}, {"segments", nlohmann::json::array({
+                {{"id", "eS"}, {"material_id", "mVhsS"}, {"visible", true}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}}}
+            })}}
+        });
+        write_json(src_dir / "draft_content.json", dc);
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        for (auto& c : p.clips) if (c.id == "v2" && c.fx_stack.has_value()) c.fx_stack->clear();
+        if (auto* f1 = const_cast<ClipFxItem*>(find_fx(find_clip(p, "v1"), "vhs_tape"))) f1->intensity = 0.45;
+        CapCutExportOptions opts; opts.output_path = path_to_generic_utf8(tmp_root / "scope_out");
+        const auto r = export_capcut_project(p, opts);
+        bool re_ok = false;
+        if (r.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "scope_out")).document.project;
+            re_ok = find_fx(find_clip(rp, "v1"), "vhs_tape") &&
+                near_v3(find_fx(find_clip(rp, "v1"), "vhs_tape")->intensity, 0.45) &&
+                find_fx(find_clip(rp, "v2"), "vhs_tape") == nullptr;
+        }
+        const bool shrink_ok = r.ok && r.report["roundtrip"]["ok"].get<bool>() && re_ok &&
+            has_warn(r.report, "effect_scope_approximate") && has_deg(r.report, "effect_scope_approximate") && !lossless_adv(r) &&
+            r.report["advancedSync"]["counts"].value("effects", -1) == 1 &&
+            r.report["advancedSync"]["counts"].value("effectFxAttachments", -1) == 1;
+
+        // Two originally mapped segments sharing one material: both stay, per-clip fx deduped (not stacked).
+        const fs::path dd_dir = tmp_root / "dedup_src";
+        nlohmann::json dd = make_base_doc("cc");
+        dd["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        dd["materials"]["video_effects"] = nlohmann::json::array({make_vhs_mat("mVhsD", 0.7)});
+        dd["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("onlyV", "va", 0, 4000000)})}},
+            {{"id", "et"}, {"type", "effect"}, {"segments", nlohmann::json::array({
+                {{"id", "eD1"}, {"material_id", "mVhsD"}, {"visible", true}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}}},
+                {{"id", "eD2"}, {"material_id", "mVhsD"}, {"visible", true}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}}}
+            })}}
+        });
+        write_json(dd_dir / "draft_content.json", dd);
+        Project pd = import_capcut_project(path_to_generic_utf8(dd_dir)).document.project;
+        CapCutExportOptions dopts; dopts.output_path = path_to_generic_utf8(tmp_root / "dedup_out");
+        const auto rd = export_capcut_project(pd, dopts);
+        bool re_one_fx = false;
+        if (rd.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "dedup_out")).document.project;
+            const Clip* rc = find_clip(rp, "onlyV");
+            re_one_fx = rc && rc->fx_stack.has_value() && rc->fx_stack->size() == 1;
+        }
+        const auto em_details = rd.report.value("advancedSync", nlohmann::json::object()).value("effectMappings", nlohmann::json::array());
+        const bool detail_ok = em_details.size() == 2 && em_details.at(0).value("deduplicated", true) == false &&
+            em_details.at(1).value("deduplicated", false) == true &&
+            ((em_details.at(0).value("segmentId", std::string()) == "eD1" && em_details.at(1).value("segmentId", std::string()) == "eD2") ||
+             (em_details.at(0).value("segmentId", std::string()) == "eD2" && em_details.at(1).value("segmentId", std::string()) == "eD1"));
+        const bool dedup_ok = rd.ok && rd.report["roundtrip"]["ok"].get<bool>() && re_one_fx && detail_ok &&
+            !find_seg(read_json(tmp_root / "dedup_out" / "draft_content.json"), "eD1").empty() &&
+            !find_seg(read_json(tmp_root / "dedup_out" / "draft_content.json"), "eD2").empty() &&
+            rd.report["advancedSync"]["counts"].value("effects", -1) == 2 &&
+            rd.report["advancedSync"]["counts"].value("effectFxAttachments", -1) == 1 &&
+            fx_counts_match_import(rd.report, rd.report["roundtrip"]["importReport"]);
+
+        // Untouched mapped VHS + unregistered raw effect preserved -> losslessAdvanced stays true (raw preserve != model loss).
+        Project pu = import_capcut_project(path_to_generic_utf8(fixtures / "video_effect_vhs_and_bgm_volume")).document.project;
+        CapCutExportOptions uo; uo.output_path = path_to_generic_utf8(tmp_root / "vhs_untouched_out");
+        const auto ru = export_capcut_project(pu, uo);
+        const bool untouched_ok = ru.ok && ru.report["roundtrip"]["ok"].get<bool>() && lossless_adv(ru) &&
+            ru.report.value("intentionalUnverifiedDegradations", nlohmann::json::array()).empty() &&
+            fx_counts_match_import(ru.report, ru.report["roundtrip"]["importReport"]);
+        check("CAPCUT_EXPORT_V3.vhs_scope_shrink_approximate_and_dedup_and_raw_lossless",
+            shrink_ok && dedup_ok && untouched_ok,
+            "sh=" + std::to_string(shrink_ok) + " dd=" + std::to_string(dedup_ok) + " ut=" + std::to_string(untouched_ok) +
+            " e=" + r.error + "/" + rd.error + "/" + ru.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.vhs_scope_shrink_approximate_and_dedup_and_raw_lossless", false, std::string("exception: ") + e.what());
+    }
+
+    // 4. Text fade_up preserve / motion change remove Fade refs keep unknown / new create / empty & lv no-create.
+    try {
+        const fs::path text_fix = fixtures / "text_range_keyword_and_animations";
+        const auto hash_before = hash_tree(text_fix);
+        Project pk = import_capcut_project(path_to_generic_utf8(text_fix)).document.project;
+        const std::string keep_seg_id = pk.captions->overrides.at(0).id.value_or("");
+        const auto keep_containers = pk.captions->overrides.at(0).extra_fields.value("capcutAnimations", nlohmann::json::object())
+            .value("containerMaterialIds", nlohmann::json::array());
+        const std::string keep_container = !keep_containers.empty() && keep_containers.at(0).is_string()
+            ? keep_containers.at(0).get<std::string>() : std::string();
+        CapCutExportOptions ko; ko.output_path = path_to_generic_utf8(tmp_root / "text_keep_out");
+        const auto rk = export_capcut_project(pk, ko);
+        const nlohmann::json kd = read_json(tmp_root / "text_keep_out" / "draft_content.json");
+        bool keep_ref = false;
+        for (const auto& x : find_seg(kd, keep_seg_id).value("extra_material_refs", nlohmann::json::array()))
+            if (x.is_string() && x.get<std::string>() == keep_container) keep_ref = true;
+        bool re_keep = false;
+        if (rk.ok) {
+            auto rki = import_capcut_project(path_to_generic_utf8(tmp_root / "text_keep_out"));
+            CaptionOverride* ov = find_rcap(rki.document.project, keep_seg_id);
+            re_keep = ov && ov->style && ov->style->motion.value_or("") == "fade_up";
+        }
+        const bool keep_ok = rk.ok && keep_ref && re_keep && has_warn(rk.report, "unverified_animation_timing") &&
+            rk.report["advancedSync"]["counts"].value("textMotionCues", -1) == 1 &&
+            rk.report["advancedSync"]["counts"].value("textAnimations", -1) == 2 &&
+            fx_counts_match_import(rk.report, rk.report["roundtrip"]["importReport"]) &&
+            hash_tree(text_fix) == hash_before;
+
+        // Motion changed to unsupported "pop" on a mixed container: Fade entries gone from caption refs, unknown entries preserved.
+        const fs::path mix_dir = tmp_root / "text_mix_src";
+        nlohmann::json md = make_base_doc("cc");
+        md["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        md["materials"]["texts"] = nlohmann::json::array({{{"id", "tm1"}, {"type", "text"}, {"font_size", 20},
+            {"content", nlohmann::json::object({{"text", "Mixed"}, {"styles", nlohmann::json::array()}}).dump()}}});
+        md["materials"]["material_animations"] = nlohmann::json::array({
+            {{"id", "mixC"}, {"type", "sticker_animation"}, {"animations", nlohmann::json::array({
+                make_fade_entry(fin_id, "in", 0, 500000, "/fx/fin"),
+                {{"id", "unkA"}, {"resource_id", "unkR"}, {"type", "out"}, {"start", 100000}, {"duration", 200000}, {"path", "/fx/unk"}}
+            })}},
+            {{"id", "unkC"}, {"type", "sticker_animation"}, {"animations", nlohmann::json::array({
+                {{"id", "unkB"}, {"resource_id", "unkBR"}, {"type", "in"}, {"start", 0}, {"duration", 200000}, {"path", "/fx/unkB"}}
+            })}}
+        });
+        auto ts = nlohmann::json{{"id", "segMixT"}, {"material_id", "tm1"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}},
+            {"source_timerange", {{"start", 0}, {"duration", 2000000}}},
+            {"extra_material_refs", nlohmann::json::array({"mixC", "unkC"})}};
+        md["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("mv", "va", 0, 5000000)})}},
+            {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({ts})}}
+        });
+        write_json(mix_dir / "draft_content.json", md);
+        Project pm = import_capcut_project(path_to_generic_utf8(mix_dir)).document.project;
+        auto* mov = pm.captions && !pm.captions->overrides.empty() ? &pm.captions->overrides[0] : nullptr;
+        const bool mix_init_motion = mov && mov->style && mov->style->motion.value_or("") == "fade_up";
+        if (mov && mov->style) mov->style->motion = "pop";
+        CapCutExportOptions mo; mo.output_path = path_to_generic_utf8(tmp_root / "text_mix_out");
+        const auto rm = export_capcut_project(pm, mo);
+        const nlohmann::json mout = read_json(tmp_root / "text_mix_out" / "draft_content.json");
+        const auto mrefs = find_seg(mout, "segMixT").value("extra_material_refs", nlohmann::json::array());
+        bool mixC_gone = true, unkC_kept = false, unkA_kept = false, any_fade_ref_left = false;
+        for (const auto& x : mrefs) {
+            if (!x.is_string()) continue;
+            const std::string rid = x.get<std::string>();
+            if (rid == "mixC") mixC_gone = false;
+            if (rid == "unkC") unkC_kept = true;
+            const auto cm = find_mat(mout, "material_animations", rid);
+            for (const auto& a : cm.value("animations", nlohmann::json::array())) {
+                const std::string aid = a.value("id", std::string());
+                if (aid == "unkA") unkA_kept = true;
+                if (aid == fin_id || aid == fout_id) any_fade_ref_left = true;
+            }
+        }
+        bool re_no_motion = false;
+        if (rm.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "text_mix_out")).document.project;
+            auto* rov = rp.captions && !rp.captions->overrides.empty() ? &rp.captions->overrides[0] : nullptr;
+            re_no_motion = rov && rov->style && rov->style->motion.value_or("") != "fade_up";
+        }
+        const bool mix_ok = mix_init_motion && rm.ok && rm.report["roundtrip"]["ok"].get<bool>() && mixC_gone &&
+            unkC_kept && unkA_kept && !any_fade_ref_left && re_no_motion &&
+            has_deg(rm.report, "unsupported_text_motion_export") && !lossless_adv(rm) &&
+            rm.report["advancedSync"]["counts"].value("textAnimations", -1) == 0 &&
+            rm.report["advancedSync"]["counts"].value("textMotionCues", -1) == 0;
+
+        // New + originally unanimated captions gain real Fade In/Out refs; empty caption does not; out start clamped.
+        const fs::path ns_dir = tmp_root / "text_new_src";
+        nlohmann::json nd = make_base_doc("cc");
+        nd["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        nd["materials"]["texts"] = nlohmann::json::array({{{"id", "tmOld"}, {"type", "text"}, {"font_size", 20},
+            {"content", nlohmann::json::object({{"text", "Old"}, {"styles", nlohmann::json::array()}}).dump()}}});
+        auto ot = nlohmann::json{{"id", "tOld"}, {"material_id", "tmOld"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}},
+            {"source_timerange", {{"start", 0}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array()}};
+        nd["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("nv", "va", 0, 8000000)})}},
+            {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({ot})}}
+        });
+        write_json(ns_dir / "draft_content.json", nd);
+        Project pn = import_capcut_project(path_to_generic_utf8(ns_dir)).document.project;
+        if (!pn.captions->overrides.empty() && pn.captions->overrides[0].style) pn.captions->overrides[0].style->motion = "fade_up";
+        CaptionOverride ovNew; ovNew.id = "capNewFade"; ovNew.time = 3.0; ovNew.end = 5.0; ovNew.text = "NewFade";
+        CaptionStyle stNew; stNew.motion = "fade_up"; ovNew.style = stNew;
+        CaptionOverride ovEmpty; ovEmpty.id = "capEmptyFade"; ovEmpty.time = 5.5; ovEmpty.end = 6.5; ovEmpty.text = "";
+        CaptionStyle stE; stE.motion = "fade_up"; ovEmpty.style = stE;
+        pn.captions->overrides.push_back(ovNew);
+        pn.captions->overrides.push_back(ovEmpty);
+        CapCutExportOptions no; no.output_path = path_to_generic_utf8(tmp_root / "text_new_out");
+        const auto rn = export_capcut_project(pn, no);
+        const nlohmann::json nout = read_json(tmp_root / "text_new_out" / "draft_content.json");
+        auto check_new_fade_seg = [&](const std::string& sid, bool want_out_formula) -> bool {
+            const auto s = find_seg(nout, sid);
+            if (s.empty()) return false;
+            bool has_in = false, has_out = false, out_start_ok = false;
+            const int64_t sdur = s.value("target_timerange", nlohmann::json::object()).value("duration", int64_t(0));
+            std::set<std::string> seen;
+            for (const auto& x : s.value("extra_material_refs", nlohmann::json::array())) {
+                if (!x.is_string() || !seen.insert(x.get<std::string>()).second) continue;
+                const auto cm = find_mat(nout, "material_animations", x.get<std::string>());
+                for (const auto& a : cm.value("animations", nlohmann::json::array())) {
+                    const std::string aid = a.value("id", std::string());
+                    const std::string arid = a.value("resource_id", std::string());
+                    if (aid == fin_id && arid == fin_id) has_in = true;
+                    if (aid == fout_id && arid == fout_id) {
+                        has_out = true;
+                        const int64_t adur = a.value("duration", int64_t(0));
+                        const int64_t ast = a.value("start", int64_t(-1));
+                        out_start_ok = (ast == std::max<int64_t>(0, sdur - adur));
+                    }
+                }
+            }
+            return has_in && has_out && (!want_out_formula || out_start_ok);
+        };
+        bool re_both_motion = false, empty_not_imported = true;
+        if (rn.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "text_new_out")).document.project;
+            auto* roOld = find_rcap(rp, "tOld");
+            auto* roNew = find_rcap(rp, "capNewFade");
+            auto* roEmp = find_rcap(rp, "capEmptyFade");
+            re_both_motion = roOld && roNew && roOld->style && roNew->style &&
+                roOld->style->motion.value_or("") == "fade_up" && roNew->style->motion.value_or("") == "fade_up";
+            empty_not_imported = (roEmp == nullptr);
+        }
+        const auto nrefs_empty = find_seg(nout, "capEmptyFade").value("extra_material_refs", nlohmann::json::array());
+        bool empty_has_anim_ref = false;
+        for (const auto& x : nrefs_empty) if (x.is_string() && !find_mat(nout, "material_animations", x.get<std::string>()).empty()) empty_has_anim_ref = true;
+        const bool new_ok = rn.ok && rn.report["roundtrip"]["ok"].get<bool>() &&
+            check_new_fade_seg("tOld", false) && check_new_fade_seg("capNewFade", true) &&
+            re_both_motion && empty_not_imported && !empty_has_anim_ref &&
+            rn.report["advancedSync"]["counts"].value("textMotionCues", -1) == 2 &&
+            rn.report["advancedSync"]["counts"].value("textAnimations", -1) == 4 &&
+            has_warn(rn.report, "animation_resource_path_missing") &&
+            fx_counts_match_import(rn.report, rn.report["roundtrip"]["importReport"]);
+
+        // lv fade_up: never create/guess IDs.
+        const fs::path lv_dir = tmp_root / "text_lv_src";
+        nlohmann::json ld = make_base_doc("lv");
+        ld["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        ld["materials"]["texts"] = nlohmann::json::array({{{"id", "lt1"}, {"type", "text"}, {"font_size", 20},
+            {"content", nlohmann::json::object({{"text", "LvText"}, {"styles", nlohmann::json::array()}}).dump()}}});
+        auto lts = nlohmann::json{{"id", "ltSeg"}, {"material_id", "lt1"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array()}};
+        ld["tracks"] = nlohmann::json::array({
+            {{"id", "lvt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("lvv", "va", 0, 5000000)})}},
+            {{"id", "ltt"}, {"type", "text"}, {"segments", nlohmann::json::array({lts})}}
+        });
+        write_json(lv_dir / "draft_content.json", ld);
+        Project pl = import_capcut_project(path_to_generic_utf8(lv_dir)).document.project;
+        if (!pl.captions->overrides.empty()) {
+            if (!pl.captions->overrides[0].style.has_value()) pl.captions->overrides[0].style = CaptionStyle{};
+            pl.captions->overrides[0].style->motion = "fade_up";
+        }
+        CapCutExportOptions lo; lo.output_path = path_to_generic_utf8(tmp_root / "text_lv_out");
+        const auto rl = export_capcut_project(pl, lo);
+        const nlohmann::json lout = read_json(tmp_root / "text_lv_out" / "draft_content.json");
+        int lv_anim_refs = 0;
+        for (const auto& x : find_seg(lout, "ltSeg").value("extra_material_refs", nlohmann::json::array()))
+            if (x.is_string() && !find_mat(lout, "material_animations", x.get<std::string>()).empty()) ++lv_anim_refs;
+        const bool lv_ok = rl.ok && rl.report["roundtrip"]["ok"].get<bool>() && lv_anim_refs == 0 &&
+            !lossless_adv(rl) && has_deg(rl.report, "unverified_animation_export") &&
+            rl.report["advancedSync"]["counts"].value("textMotionCues", -1) == 0 &&
+            fx_counts_match_import(rl.report, rl.report["roundtrip"]["importReport"]);
+
+        check("CAPCUT_EXPORT_V3.text_fade_keep_change_new_empty_and_lv_rules",
+            keep_ok && mix_ok && new_ok && lv_ok,
+            "k=" + std::to_string(keep_ok) + " m=" + std::to_string(mix_ok) + " n=" + std::to_string(new_ok) + " lv=" + std::to_string(lv_ok) +
+            " e=" + rk.error + "/" + rm.error + "/" + rn.error + "/" + rl.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.text_fade_keep_change_new_empty_and_lv_rules", false, std::string("exception: ") + e.what());
+    }
+
+    // 5. Unregistered model fx/motion explicit degradation; raw unregistered effect preservation alone is not lossy.
+    try {
+        const fs::path src_dir = tmp_root / "unreg_src";
+        nlohmann::json dc = make_base_doc("cc");
+        dc["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        dc["materials"]["video_effects"] = nlohmann::json::array({
+            {{"id", "mRawU"}, {"type", "video_effect"}, {"effect_id", "raw-unknown-1"}, {"resource_id", "raw-res-1"},
+             {"name", "Unverified"}, {"value", 0.4}, {"path", "/fx/rawU"}}
+        });
+        dc["materials"]["texts"] = nlohmann::json::array({{{"id", "tu1"}, {"type", "text"}, {"font_size", 20},
+            {"content", nlohmann::json::object({{"text", "Pulse"}, {"styles", nlohmann::json::array()}}).dump()}}});
+        auto ts = nlohmann::json{{"id", "utSeg"}, {"material_id", "tu1"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array()}};
+        auto efRaw = nlohmann::json{{"id", "rawEffU"}, {"material_id", "mRawU"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}}};
+        dc["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("uv", "va", 0, 4000000)})}},
+            {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({ts})}},
+            {{"id", "et"}, {"type", "effect"}, {"segments", nlohmann::json::array({efRaw})}}
+        });
+        write_json(src_dir / "draft_content.json", dc);
+        Project p0 = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        CapCutExportOptions o0; o0.output_path = path_to_generic_utf8(tmp_root / "raw_only_out");
+        const auto r0 = export_capcut_project(p0, o0);
+        const nlohmann::json d0 = read_json(tmp_root / "raw_only_out" / "draft_content.json");
+        const bool raw_only_ok = r0.ok && r0.report["roundtrip"]["ok"].get<bool>() && lossless_adv(r0) &&
+            find_seg(d0, "rawEffU") == efRaw &&
+            r0.report["advancedSync"]["counts"].value("effects", -1) == 0;
+
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        ClipFxItem blur; blur.id = "user-blur"; blur.kind = "gaussian_blur"; blur.intensity = 0.42;
+        find_clip(p, "uv")->fx_stack = std::vector<ClipFxItem>{blur};
+        if (p.captions && !p.captions->overrides.empty()) {
+            if (!p.captions->overrides[0].style.has_value()) p.captions->overrides[0].style = CaptionStyle{};
+            p.captions->overrides[0].style->motion = "karaoke_pulse";
+        }
+        CapCutExportOptions o1; o1.output_path = path_to_generic_utf8(tmp_root / "unreg_out");
+        const auto r1 = export_capcut_project(p, o1);
+        const nlohmann::json d1 = read_json(tmp_root / "unreg_out" / "draft_content.json");
+        const ClipFxItem* model_blur_after = find_fx(find_clip(p, "uv"), "gaussian_blur");
+        const bool model_kept = model_blur_after && near_v3(model_blur_after->intensity, 0.42) &&
+            p.captions->overrides[0].style->motion.value_or("") == "karaoke_pulse";
+        bool re_no_blur = false;
+        if (r1.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "unreg_out")).document.project;
+            re_no_blur = find_fx(find_clip(rp, "uv"), "gaussian_blur") == nullptr &&
+                find_fx(find_clip(rp, "uv"), "vhs_tape") == nullptr;
+        }
+        const bool unreg_ok = r1.ok && r1.report["roundtrip"]["ok"].get<bool>() && !lossless_adv(r1) &&
+            has_deg(r1.report, "unsupported_fx_export") && has_deg(r1.report, "unsupported_text_motion_export") &&
+            has_warn(r1.report, "unsupported_fx_export") && has_warn(r1.report, "unsupported_text_motion_export") &&
+            find_seg(d1, "rawEffU") == efRaw && re_no_blur && model_kept &&
+            r1.report["advancedSync"]["counts"].value("effects", -1) == 0 &&
+            fx_counts_match_import(r1.report, r1.report["roundtrip"]["importReport"]);
+        // New VHS with no source path template: exact IDs, empty path, resource warning without model degradation.
+        const fs::path nopath_dir = tmp_root / "vhs_nopath_src";
+        nlohmann::json npd = make_base_doc("cc");
+        npd["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        npd["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("npv", "va", 0, 2000000)})}}
+        });
+        write_json(nopath_dir / "draft_content.json", npd);
+        Project np = import_capcut_project(path_to_generic_utf8(nopath_dir)).document.project;
+        ClipFxItem vfx; vfx.id = "user-vhs-new"; vfx.kind = "vhs_tape"; vfx.intensity = 0.6;
+        find_clip(np, "npv")->fx_stack = std::vector<ClipFxItem>{vfx};
+        CapCutExportOptions npo; npo.output_path = path_to_generic_utf8(tmp_root / "vhs_nopath_out");
+        const auto rnp = export_capcut_project(np, npo);
+        const nlohmann::json np_out = read_json(tmp_root / "vhs_nopath_out" / "draft_content.json");
+        int np_seg_cnt = 0;
+        bool np_mat_ok = false;
+        for (const auto& t : np_out.value("tracks", nlohmann::json::array())) {
+            if (t.value("type", std::string()) != "effect") continue;
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                ++np_seg_cnt;
+                const auto m = find_mat(np_out, "video_effects", s.value("material_id", std::string()));
+                if (m.value("effect_id", std::string()) == vhs_id && m.value("resource_id", std::string()) == vhs_id &&
+                    near_v3(m.value("apply_target_type", -1.0), 2.0) && m.value("path", std::string()) == "" &&
+                    near_v3(m.value("value", 0.0), 0.6)) np_mat_ok = true;
+            }
+        }
+        const bool nopath_ok = rnp.ok && rnp.report["roundtrip"]["ok"].get<bool>() && np_seg_cnt == 1 && np_mat_ok &&
+            has_warn(rnp.report, "effect_resource_path_missing") && lossless_adv(rnp) &&
+            rnp.report["advancedSync"]["counts"].value("effects", -1) == 1 &&
+            rnp.report["advancedSync"]["counts"].value("effectFxAttachments", -1) == 1;
+
+        check("CAPCUT_EXPORT_V3.unregistered_fx_motion_degrade_and_raw_preserve_not_lossy",
+            raw_only_ok && unreg_ok && nopath_ok, "raw=" + std::to_string(raw_only_ok) + " un=" + std::to_string(unreg_ok) +
+            " np=" + std::to_string(nopath_ok) +
+            " e0=" + r0.error + " e1=" + r1.error + " enp=" + rnp.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.unregistered_fx_motion_degrade_and_raw_preserve_not_lossy", false, std::string("exception: ") + e.what());
+    }
+
+    // 6. Minor from Task 7: stale transition cleanup is accounted in transitionsRemoved and transitionsStaleRemoved.
+    try {
+        const fs::path src_dir = tmp_root / "tr_stale_cnt_src";
+        nlohmann::json dc = make_base_doc("cc");
+        dc["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        dc["materials"]["speeds"] = nlohmann::json::array({
+            {{"id", "sp1"}, {"type", "speed"}, {"mode", 0}, {"speed", 1.0}},
+            {{"id", "sp2"}, {"type", "speed"}, {"mode", 0}, {"speed", 1.0}}
+        });
+        dc["materials"]["transitions"] = nlohmann::json::array({
+            {{"id", "trGap"}, {"type", "transition"}, {"name", "Dissolve"},
+             {"effect_id", "6724846004274729480"}, {"resource_id", "6724846004274729480"},
+             {"duration", 250000}, {"path", "/fixtures/cache/effect/6724846004274729480/h"}}
+        });
+        auto s1 = make_media_seg("ts1", "va", 0, 2000000);
+        s1["extra_material_refs"] = nlohmann::json::array({"sp1", "trGap"});
+        auto s2 = make_media_seg("ts2", "vb", 4500000, 2000000);
+        s2["extra_material_refs"] = nlohmann::json::array({"sp2"});
+        dc["tracks"] = nlohmann::json::array({
+            {{"id", "vt1"}, {"type", "video"}, {"segments", nlohmann::json::array({s1, s2})}}
+        });
+        write_json(src_dir / "draft_content.json", dc);
+        Project p = import_capcut_project(path_to_generic_utf8(src_dir)).document.project;
+        find_clip(p, "ts2")->start = 2.0;
+        CapCutExportOptions opts; opts.output_path = path_to_generic_utf8(tmp_root / "tr_stale_cnt_out");
+        const auto r = export_capcut_project(p, opts);
+        const auto c = r.report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object());
+        check("CAPCUT_EXPORT_V3.stale_transition_cleanup_counts_and_transitionsStaleRemoved",
+            r.ok && r.report["roundtrip"]["ok"].get<bool>() &&
+            c.value("transitionsStaleRemoved", -1) == 1 && c.value("transitionsRemoved", -1) == 1 &&
+            c.value("transitions", -1) == 0 && has_deg(r.report, "stale_transition_ref_cleared"),
+            "ok=" + std::to_string(r.ok) + " stale=" + std::to_string(c.value("transitionsStaleRemoved", -1)) +
+            " removed=" + std::to_string(c.value("transitionsRemoved", -1)) + " err=" + r.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.stale_transition_cleanup_counts_and_transitionsStaleRemoved", false, std::string("exception: ") + e.what());
+    }
+
+    // Review R1: lv with cc Fade IDs is not a registered Fade on lv -> refs must remain verbatim for motion != fade_up.
+    try {
+        const fs::path dir = tmp_root / "lv_ccid_src";
+        nlohmann::json d = make_base_doc("lv");
+        d["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        d["materials"]["texts"] = nlohmann::json::array({{{"id", "lt"}, {"type", "text"}, {"font_size", 18},
+            {"content", nlohmann::json::object({{"text", "LvText"}, {"styles", nlohmann::json::array()}}).dump()}}});
+        const auto c1 = nlohmann::json{{"id", "lvMixCC"}, {"type", "sticker_animation"}, {"animations", nlohmann::json::array({
+            make_fade_entry(fin_id, "in", 0, 500000, "/fx/lv_fin"),
+            {{"id", "lvU1"}, {"resource_id", "lvR1"}, {"type", "out"}, {"start", 1000}, {"duration", 100000}, {"path", "/fx/lvu1"}}
+        })}};
+        d["materials"]["material_animations"] = nlohmann::json::array({c1});
+        auto ts = nlohmann::json{{"id", "lvTxtSeg"}, {"material_id", "lt"}, {"visible", true},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array({"lvMixCC"})}};
+        d["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("lvv", "va", 0, 5000000)})}},
+            {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({ts})}}
+        });
+        write_json(dir / "draft_content.json", d);
+        const std::string src_str = path_to_generic_utf8(dir);
+        bool ok_all = true;
+        for (int k = 0; k < 2; ++k) {
+            Project p = import_capcut_project(src_str).document.project;
+            if (p.captions && !p.captions->overrides.empty()) {
+                if (!p.captions->overrides[0].style.has_value()) p.captions->overrides[0].style = CaptionStyle{};
+                p.captions->overrides[0].style->motion = k == 0 ? "pop" : "none";
+            }
+            CapCutExportOptions o; o.output_path = path_to_generic_utf8(tmp_root / ("lv_ccid_out_" + std::to_string(k)));
+            const auto r = export_capcut_project(p, o);
+            if (!r.ok) ok_all = false;
+            if (r.ok) {
+                const auto od = read_json(tmp_root / ("lv_ccid_out_" + std::to_string(k)) / "draft_content.json");
+                const auto refs = find_seg(od, "lvTxtSeg").value("extra_material_refs", nlohmann::json::array());
+                bool has_orig_ref = false;
+                for (const auto& x : refs) if (x.is_string() && x.get<std::string>() == "lvMixCC") has_orig_ref = true;
+                if (!has_orig_ref) ok_all = false;
+                if (find_mat(od, "material_animations", "lvMixCC") != c1) ok_all = false;
+                if (r.report["roundtrip"]["ok"].get<bool>() == false) ok_all = false;
+                if (r.report["advancedSync"]["counts"].value("textMotionCues", -1) != 0 ||
+                    r.report["advancedSync"]["counts"].value("textAnimations", -1) != 0) ok_all = false;
+            }
+        }
+        check("CAPCUT_EXPORT_V3.review_lv_same_cc_ids_refs_preserved_on_motion_change", ok_all, "ok=" + std::to_string(ok_all));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.review_lv_same_cc_ids_refs_preserved_on_motion_change", false, std::string("exception: ") + e.what());
+    }
+
+    // Review R2: new fx intensity=1.5 clamp writes value=1.0 but explicitly degrades losslessAdvanced.
+    try {
+        const fs::path dir = tmp_root / "fx_clamp_src";
+        nlohmann::json d = make_base_doc("cc");
+        d["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        d["materials"]["video_effects"] = nlohmann::json::array({make_vhs_mat("mVhsT", 0.5)});
+        d["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("cv", "va", 0, 4000000)})}}
+        });
+        write_json(dir / "draft_content.json", d);
+        Project p = import_capcut_project(path_to_generic_utf8(dir)).document.project;
+        ClipFxItem fx; fx.id = "new-hot-vhs"; fx.kind = "vhs_tape"; fx.intensity = 1.5; fx.enabled = true;
+        find_clip(p, "cv")->fx_stack = std::vector<ClipFxItem>{fx};
+        CapCutExportOptions o; o.output_path = path_to_generic_utf8(tmp_root / "fx_clamp_out");
+        const auto r = export_capcut_project(p, o);
+        const auto od = read_json(tmp_root / "fx_clamp_out" / "draft_content.json");
+        bool mat_val_ok = false;
+        for (const auto& t : od.value("tracks", nlohmann::json::array())) {
+            if (t.value("type", std::string()) != "effect") continue;
+            for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                const auto m = find_mat(od, "video_effects", s.value("material_id", std::string()));
+                if (!m.empty() && near_v3(m.value("value", -1.0), 1.0)) mat_val_ok = true;
+            }
+        }
+        bool re_val_ok = false;
+        if (r.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "fx_clamp_out")).document.project;
+            const ClipFxItem* rf = find_fx(find_clip(rp, "cv"), "vhs_tape");
+            re_val_ok = rf && near_v3(rf->intensity, 1.0);
+        }
+        const bool ok = r.ok && r.report["roundtrip"]["ok"].get<bool>() && mat_val_ok && re_val_ok &&
+            has_warn(r.report, "effect_intensity_approximate") && has_deg(r.report, "effect_intensity_approximate") &&
+            !has_deg(r.report, "effect_scope_approximate") && !lossless_adv(r) &&
+            r.report["advancedSync"]["counts"].value("effects", -1) == 1 &&
+            r.report["advancedSync"]["counts"].value("effectFxAttachments", -1) == 1;
+        check("CAPCUT_EXPORT_V3.review_new_fx_intensity_clamp_explicit_degradation", ok,
+            "ok=" + std::to_string(ok) + " e=" + r.error + " deg=" + r.report.value("intentionalUnverifiedDegradations", nlohmann::json::array()).dump().substr(0, 300));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.review_new_fx_intensity_clamp_explicit_degradation", false, std::string("exception: ") + e.what());
+    }
+
+    // Review R3: non-finite intensity skips increment effectsSkipped/filtersSkipped consistently by category.
+    try {
+        auto run_case = [&](bool vintage, bool from_source, const std::string& tag) -> bool {
+            const fs::path dir = tmp_root / ("nf_" + tag + "_src");
+            nlohmann::json d = make_base_doc("cc");
+            d["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+            if (vintage) d["materials"]["effects"] = nlohmann::json::array({make_vin_mat("mV", 0.5)});
+            else d["materials"]["video_effects"] = nlohmann::json::array({make_vhs_mat("mE", 0.6)});
+            auto ms = make_media_seg("nv", "va", 0, 4000000);
+            nlohmann::json tracks = nlohmann::json::array({
+                {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({ms})}}
+            });
+            if (from_source) {
+                const std::string et = vintage ? "filter" : "effect";
+                const char* mt = vintage ? "effects" : "video_effects";
+                const std::string mid = vintage ? "mV" : "mE";
+                tracks.push_back({{"id", "fxT"}, {"type", et}, {"segments", nlohmann::json::array({
+                    {{"id", "origSeg"}, {"material_id", mid}, {"visible", true}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}}}
+                })}});
+                (void)mt;
+            }
+            d["tracks"] = tracks;
+            write_json(dir / "draft_content.json", d);
+            Project p = import_capcut_project(path_to_generic_utf8(dir)).document.project;
+            Clip* c = find_clip(p, "nv");
+            if (from_source) {
+                for (auto& f : c->fx_stack.value()) f.intensity = std::nan("0");
+            } else {
+                ClipFxItem f; f.id = "nf-new"; f.kind = vintage ? "sepia_vintage" : "vhs_tape"; f.intensity = std::nan("0");
+                c->fx_stack = std::vector<ClipFxItem>{f};
+            }
+            CapCutExportOptions o; o.output_path = path_to_generic_utf8(tmp_root / ("nf_" + tag + "_out"));
+            const auto r = export_capcut_project(p, o);
+            const auto cnt = r.report.value("advancedSync", nlohmann::json::object()).value("counts", nlohmann::json::object());
+            const int exp_skipped = vintage ? cnt.value("filtersSkipped", -1) : cnt.value("effectsSkipped", -1);
+            const int other_skipped = vintage ? cnt.value("effectsSkipped", -1) : cnt.value("filtersSkipped", -1);
+            return r.ok && r.report["roundtrip"]["ok"].get<bool>() && exp_skipped == 1 && other_skipped == 0 &&
+                has_deg(r.report, "invalid_effect_value") && !lossless_adv(r);
+        };
+        const bool a = run_case(false, true, "vhs_orig");
+        const bool b = run_case(true, true, "vin_orig");
+        const bool c = run_case(false, false, "vhs_new");
+        check("CAPCUT_EXPORT_V3.review_nonfinite_intensity_skip_counts_by_category", a && b && c,
+            "a=" + std::to_string(a) + " b=" + std::to_string(b) + " c=" + std::to_string(c));
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.review_nonfinite_intensity_skip_counts_by_category", false, std::string("exception: ") + e.what());
+    }
+
+    // Review R4: effectCount/filterCount.match reflects expected==actual; raw activation under new timeline fails strict readback.
+    try {
+        const fs::path dir = tmp_root / "raw_act_src";
+        nlohmann::json d = make_base_doc("cc");
+        d["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        d["materials"]["video_effects"] = nlohmann::json::array({make_vhs_mat("mVhsF", 0.6)});
+        auto s = make_media_seg("mvClip", "va", 0, 2000000);
+        d["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({s})}},
+            {{"id", "et"}, {"type", "effect"}, {"segments", nlohmann::json::array({
+                {{"id", "rawFutureEff"}, {"material_id", "mVhsF"}, {"visible", true}, {"target_timerange", {{"start", 4000000}, {"duration", 2000000}}}}
+            })}}
+        });
+        write_json(dir / "draft_content.json", d);
+        const std::string src_str = path_to_generic_utf8(dir);
+        Project p1 = import_capcut_project(src_str).document.project;
+        find_clip(p1, "mvClip")->start = 4.0;
+        CapCutExportOptions o1; o1.output_path = path_to_generic_utf8(tmp_root / "raw_act_bad_out");
+        const auto r1 = export_capcut_project(p1, o1);
+        const bool exposed = !r1.ok && !r1.report.value("roundtrip", nlohmann::json::object()).value("ok", true) &&
+            !r1.report["roundtrip"]["comparison"]["effectCount"]["match"].get<bool>() &&
+            r1.report["roundtrip"]["comparison"]["effectCount"].value("expected", -1) == 0 &&
+            r1.report["roundtrip"]["comparison"]["effectCount"].value("actual", -1) == 1 &&
+            !fs::exists(tmp_root / "raw_act_bad_out") && !find_clip(p1, "mvClip")->fx_stack.has_value();
+
+        Project p2 = import_capcut_project(src_str).document.project;
+        find_clip(p2, "mvClip")->start = 7.0;
+        CapCutExportOptions o2; o2.output_path = path_to_generic_utf8(tmp_root / "raw_act_ok_out");
+        const auto r2 = export_capcut_project(p2, o2);
+        const auto cmp2 = r2.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object());
+        const bool ctrl_ok = r2.ok && r2.report["roundtrip"]["ok"].get<bool>() &&
+            cmp2.value("effectCount", nlohmann::json::object()).value("match", false) &&
+            cmp2.value("filterCount", nlohmann::json::object()).value("match", false) &&
+            r2.report["advancedSync"]["counts"].value("effects", -1) == 0;
+        check("CAPCUT_EXPORT_V3.review_effect_count_match_strict_and_raw_activation_exposed", exposed && ctrl_ok,
+            "exp=" + std::to_string(exposed) + " ctrl=" + std::to_string(ctrl_ok) +
+            " r1ok=" + std::to_string(r1.ok) + " r1cmp=" + r1.report.value("roundtrip", nlohmann::json::object()).value("comparison", nlohmann::json::object()).value("effectCount", nlohmann::json::object()).dump());
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.review_effect_count_match_strict_and_raw_activation_exposed", false, std::string("exception: ") + e.what());
+    }
+
+    // Review R5: disabled fx skipped without lossless=false; new effect segment has clean refs and synced timeranges.
+    try {
+        const fs::path dir = tmp_root / "disabled_src";
+        nlohmann::json d = make_base_doc("cc");
+        d["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        d["materials"]["video_effects"] = nlohmann::json::array({make_vhs_mat("mVd", 0.5)});
+        d["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("dv", "va", 0, 4000000)})}},
+            {{"id", "et"}, {"type", "effect"}, {"segments", nlohmann::json::array({
+                {{"id", "origVhsD"}, {"material_id", "mVd"}, {"visible", true}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}}}
+            })}}
+        });
+        write_json(dir / "draft_content.json", d);
+        Project p = import_capcut_project(path_to_generic_utf8(dir)).document.project;
+        if (find_fx(find_clip(p, "dv"), "vhs_tape")) {
+            for (auto& f : *find_clip(p, "dv")->fx_stack) f.enabled = false;
+        }
+        CapCutExportOptions o; o.output_path = path_to_generic_utf8(tmp_root / "disabled_out");
+        const auto r = export_capcut_project(p, o);
+        const auto od = read_json(tmp_root / "disabled_out" / "draft_content.json");
+        bool re_empty = false;
+        if (r.ok) {
+            Project rp = import_capcut_project(path_to_generic_utf8(tmp_root / "disabled_out")).document.project;
+            const Clip* rc = find_clip(rp, "dv");
+            re_empty = rc && (!rc->fx_stack.has_value() || rc->fx_stack->empty());
+        }
+        const ClipFxItem* mf = find_fx(find_clip(p, "dv"), "vhs_tape");
+        const bool orig_dis_ok = r.ok && r.report["roundtrip"]["ok"].get<bool>() && find_seg(od, "origVhsD").empty() &&
+            has_warn(r.report, "disabled_fx_skipped") && lossless_adv(r) &&
+            r.report.value("intentionalUnverifiedDegradations", nlohmann::json::array()).empty() &&
+            re_empty && mf && !mf->enabled &&
+            r.report["advancedSync"]["counts"].value("effects", -1) == 0 &&
+            r.report["advancedSync"]["counts"].value("effectFxAttachments", -1) == 0;
+
+        // Disabled new fx is not created.
+        const fs::path ndir = tmp_root / "disabled_new_src";
+        nlohmann::json nd = make_base_doc("cc");
+        nd["materials"]["videos"] = nlohmann::json::array({video_mat("va")});
+        nd["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({make_media_seg("ndv", "va", 0, 4000000)})}}
+        });
+        write_json(ndir / "draft_content.json", nd);
+        Project pn = import_capcut_project(path_to_generic_utf8(ndir)).document.project;
+        ClipFxItem nf; nf.id = "new-disabled-v"; nf.kind = "sepia_vintage"; nf.intensity = 0.5; nf.enabled = false;
+        find_clip(pn, "ndv")->fx_stack = std::vector<ClipFxItem>{nf};
+        CapCutExportOptions no; no.output_path = path_to_generic_utf8(tmp_root / "disabled_new_out");
+        const auto rn = export_capcut_project(pn, no);
+        const bool new_dis_ok = rn.ok && rn.report["roundtrip"]["ok"].get<bool>() &&
+            has_warn(rn.report, "disabled_fx_skipped") && lossless_adv(rn) &&
+            rn.report["advancedSync"]["counts"].value("filters", -1) == 0;
+
+        // New Vintage segment from template must clear template extra_material_refs and sync source/target timerange.
+        const fs::path tdir = tmp_root / "clean_new_seg_src";
+        nlohmann::json td = make_base_doc("cc");
+        td["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
+        auto vmT = make_vin_mat("mVinT", 0.3);
+        vmT["apply_target_type"] = 9; // Makes source filter segment originally unmapped raw template.
+        td["materials"]["effects"] = nlohmann::json::array({vmT});
+        auto tplF = nlohmann::json{{"id", "tplRawF"}, {"material_id", "mVinT"}, {"visible", true},
+            {"source_timerange", nullptr}, {"extra_material_refs", nlohmann::json::array({"unrelated_raw_ref"})},
+            {"target_timerange", {{"start", 0}, {"duration", 2000000}}}};
+        td["tracks"] = nlohmann::json::array({
+            {{"id", "vt"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                make_media_seg("va1", "va", 0, 2000000), make_media_seg("vb1", "vb", 3000000, 2000000)
+            })}},
+            {{"id", "ft"}, {"type", "filter"}, {"segments", nlohmann::json::array({tplF})}}
+        });
+        write_json(tdir / "draft_content.json", td);
+        Project pt = import_capcut_project(path_to_generic_utf8(tdir)).document.project;
+        ClipFxItem vf; vf.id = "clean-new-vin"; vf.kind = "sepia_vintage"; vf.intensity = 0.7; vf.enabled = true;
+        find_clip(pt, "vb1")->fx_stack = std::vector<ClipFxItem>{vf};
+        CapCutExportOptions to; to.output_path = path_to_generic_utf8(tmp_root / "clean_new_seg_out");
+        const auto rt = export_capcut_project(pt, to);
+        const auto tod = read_json(tmp_root / "clean_new_seg_out" / "draft_content.json");
+        bool clean_new_found = false;
+        for (const auto& tr : tod.value("tracks", nlohmann::json::array())) {
+            if (tr.value("type", std::string()) != "filter") continue;
+            for (const auto& s : tr.value("segments", nlohmann::json::array())) {
+                const std::string sid = s.value("id", std::string());
+                if (sid == "tplRawF") continue;
+                const auto m = find_mat(tod, "effects", s.value("material_id", std::string()));
+                if (m.empty() || m.value("effect_id", std::string()) != vin_id) continue;
+                const auto trj = s.value("target_timerange", nlohmann::json::object());
+                const auto srj = s.value("source_timerange", nlohmann::json::object());
+                if (s.value("extra_material_refs", nlohmann::json::array()).empty() && srj.is_object() &&
+                    near_v3(srj.value("start", -1.0), 0.0) &&
+                    near_v3(srj.value("duration", -1.0), trj.value("duration", -2.0)) &&
+                    near_v3(srj.value("duration", 0.0), 2000000.0)) clean_new_found = true;
+            }
+        }
+        const bool clean_ok = rt.ok && rt.report["roundtrip"]["ok"].get<bool>() && clean_new_found &&
+            find_seg(tod, "tplRawF") == tplF && rt.report["advancedSync"]["counts"].value("filters", -1) == 1;
+        check("CAPCUT_EXPORT_V3.review_disabled_fx_skip_and_clean_new_segment_refs",
+            orig_dis_ok && new_dis_ok && clean_ok,
+            "orig=" + std::to_string(orig_dis_ok) + " new=" + std::to_string(new_dis_ok) + " clean=" + std::to_string(clean_ok) +
+            " e=" + r.error + "/" + rn.error + "/" + rt.error);
+    } catch (const std::exception& e) {
+        check("CAPCUT_EXPORT_V3.review_disabled_fx_skip_and_clean_new_segment_refs", false, std::string("exception: ") + e.what());
+    }
+
+    fs::remove_all(tmp_root, ec);
 }
 
 void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
@@ -2578,6 +9090,1994 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
               after_imp.captions.has_value() && after_imp.captions->overrides.size() == 2 &&
               after_imp.captions->overrides[0].text == "DirectCut 自动剪辑" &&
               sw_cap.value("zone", "") == "preview");
+    }
+
+    // ---- Caption editor: atomic batch operations, stable IDs and optional end times ----
+    {
+        Project ed = Project::make_default();
+        CaptionTrack track;
+        CaptionOverride first;
+        first.time = 0.0;
+        first.text = "Alpha one";
+        first.end = 5.0;
+        track.overrides = {first, CaptionOverride{8.0, "Third cue"}};
+        ed.captions = track;
+        DecoderPool edpool(2);
+        McpEngine edeng(edpool, gpu);
+        edeng.load_project(ed);
+        auto parse_resp = [](const nlohmann::json& r) {
+            return nlohmann::json::parse(r.at("content").at(0).at("text").get<std::string>());
+        };
+
+        const auto dry = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "find_replace"},
+            {"find", "Alpha"}, {"replace", "One"}, {"dryRun", true}
+        });
+        const bool dry_ok = !dry.value("isError", true) &&
+            edeng.snapshot_project().captions->overrides[0].text == "Alpha one" &&
+            edeng.snapshot_project().captions->overrides[0].time == 0.0;
+
+        const auto find = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "find_replace"},
+            {"find", "Alpha"}, {"replace", "One"}
+        });
+        const auto find_j = parse_resp(find);
+        const std::string first_id = find_j.at("overrides").at(0).value("id", "");
+        const auto retime = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "retime"},
+            {"overrideIds", nlohmann::json::array({first_id})}, {"deltaSec", 1.0}
+        });
+        const auto split = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "split"},
+            {"overrideId", first_id}, {"splitTime", 3.0}, {"splitText", "One"}
+        });
+        const auto split_j = parse_resp(split);
+        const std::string right_id = split_j.at("overrides").at(1).value("id", "");
+        const auto update = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "update_text"},
+            {"overrideId", right_id}, {"text", "Second"}
+        });
+        const auto merge = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "merge"},
+            {"overrideIds", nlohmann::json::array({first_id, right_id})}, {"joiner", " "}
+        });
+        const Project merged_project = edeng.snapshot_project();
+        const auto& merged = merged_project.captions->overrides;
+        const bool batch_ok = dry_ok && !find.value("isError", true) && !first_id.empty() &&
+            !retime.value("isError", true) && !split.value("isError", true) &&
+            !update.value("isError", true) && !merge.value("isError", true) &&
+            !right_id.empty() && right_id != first_id && merged.size() == 2 &&
+            merged[0].time == 1.0 && merged[0].text == "One Second" &&
+            merged[1].time == 8.0 && merged[1].text == "Third cue";
+        check("CAPTION_EDITOR_V1.batch_operations_and_stable_ids", batch_ok);
+
+        const auto srt = serialize_captions_srt(edeng.snapshot_project(), true);
+        const bool render_ok = resolve_caption_cue_at(edeng.snapshot_project(), 5.5).text == "One Second" &&
+            resolve_caption_cue_at(edeng.snapshot_project(), 6.1).text.empty() &&
+            srt.find("00:00:01,000 --> 00:00:06,000") != std::string::npos;
+        const auto undo = edeng.call_tool("history", {{"action", "undo"}});
+        const Project undone_project = edeng.snapshot_project();
+        const auto& undone = undone_project.captions->overrides;
+        const bool undo_ok = !undo.value("isError", true) && undone.size() == 3 &&
+            undone[0].text == "One" && undone[1].text == "Second" && undone[2].text == "Third cue";
+
+        SavedDocument rt_doc;
+        rt_doc.version = 1;
+        rt_doc.project = edeng.snapshot_project();
+        const auto rt_path = tmp_dir / "caption-editor.room";
+        save_room_file(path_to_utf8(rt_path), rt_doc);
+        const auto loaded = load_room_file(path_to_utf8(rt_path));
+        std::ifstream rt_ifs(rt_path);
+        nlohmann::json rt_json;
+        rt_ifs >> rt_json;
+        const auto& cap_json = rt_json.at("project").at("captions");
+        const auto cropped = undone_project.cropped_to(1.0, 7.0);
+        const bool crop_ok = cropped.captions->overrides.size() == 2 &&
+            std::abs(cropped.captions->overrides[0].time - 0.0) < 1e-6 &&
+            std::abs(cropped.captions->overrides[0].end.value_or(0.0) - 2.0) < 1e-6 &&
+            std::abs(cropped.captions->overrides[1].time - 2.0) < 1e-6 &&
+            std::abs(cropped.captions->overrides[1].end.value_or(0.0) - 5.0) < 1e-6;
+        const bool roundtrip_ok = crop_ok && cap_json.at("overrides").at(0).value("id", "") == first_id &&
+            cap_json.at("overrides").at(1).value("id", "") == right_id &&
+            std::abs(cap_json.at("overrides").at(0).value("end", 0.0) - 3.0) < 1e-6 &&
+            std::abs(cap_json.at("overrides").at(1).value("end", 0.0) - 6.0) < 1e-6;
+        check("CAPTION_EDITOR_V1.end_render_export_undo_and_room_roundtrip", render_ok && undo_ok && roundtrip_ok);
+
+        const auto bad_merge = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "merge"},
+            {"overrideIds", nlohmann::json::array({first_id, split_j.at("overrides").at(2).value("id", "")})}
+        });
+        const auto bad_split = edeng.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "split"},
+            {"overrideId", right_id}, {"splitTime", 0.0}
+        });
+        check("CAPTION_EDITOR_V1.validation_and_dry_run",
+            dry_ok && bad_merge.value("isError", false) && bad_split.value("isError", false) &&
+            edeng.snapshot_project().captions->overrides.size() == 3);
+    }
+
+    // ---- Caption editor v2: real word timestamps, local styles and edit invariants ----
+    {
+        Project wd = Project::make_default();
+        CaptionOverride ov;
+        ov.time = 1.0;
+        ov.end = 5.0;
+        ov.text = "Alpha beta";
+        CaptionWord first_word;
+        first_word.start = 1.0;
+        first_word.end = 2.0;
+        first_word.text = "Alpha";
+        CaptionWord second_word;
+        second_word.start = 3.0;
+        second_word.end = 4.0;
+        second_word.text = "beta";
+        second_word.color = RGBA{1.0, 0.0, 0.0, 1.0};
+        second_word.font_weight = 750;
+        second_word.font_scale = 1.4;
+        ov.words = {first_word, second_word};
+        wd.captions = CaptionTrack{};
+        wd.captions->overrides = {ov};
+
+        const auto timed = resolve_caption_cue_at(wd, 3.25);
+        SavedDocument word_doc;
+        word_doc.project = wd;
+        const auto word_path = tmp_dir / "caption-word-v2.room";
+        save_room_file(path_to_utf8(word_path), word_doc);
+        const auto word_loaded = load_room_file(path_to_utf8(word_path));
+        std::ifstream word_ifs(word_path);
+        nlohmann::json word_json;
+        word_ifs >> word_json;
+        const auto& persisted_word = word_json.at("project").at("captions").at("overrides").at(0).at("words").at(1);
+        const bool model_ok = timed.active_word_index == 1 && timed.words.size() == 2 &&
+            timed.words[1].start == 3.0 && timed.words[1].font_weight.value_or(0) == 750 &&
+            word_loaded.project.captions->overrides[0].words->at(1).font_scale.value_or(0.0) == 1.4 &&
+            persisted_word.value("color", "") == "#FF0000FF" && persisted_word.value("fontWeight", 0) == 750;
+
+        Transcript transcript;
+        transcript.words = {{0.0, 0.5, "Alpha"}, {0.5, 1.0, "beta"}};
+        Project asr_project = Project::make_default();
+        const int asr_cues = apply_transcript_to_captions(asr_project, "", transcript, 36, true);
+        const bool asr_ok = asr_cues == 1 && asr_project.captions->overrides[0].words.has_value() &&
+            asr_project.captions->overrides[0].words->size() == 2 &&
+            asr_project.captions->overrides[0].words->at(1).start == 0.5;
+        check("CAPTION_EDITOR_V2.model_roundtrip_and_real_timestamps", model_ok && asr_ok);
+
+        CaptionStyle word_style = wd.captions->style;
+        word_style.highlight = false;
+        word_style.size = 84.0;
+        word_style.y = 0.5;
+        const auto styled = render_caption_cue_rgba_shared(timed, word_style, 640, 360, 3.25);
+        size_t red_pixels = 0;
+        if (styled) {
+            for (size_t i = 0; i + 3 < styled->size(); i += 4) {
+                if ((*styled)[i] > 160 && (*styled)[i + 1] < 80 && (*styled)[i + 2] < 80 && (*styled)[i + 3] > 200) ++red_pixels;
+            }
+        }
+        DecoderPool word_pool(2);
+        McpEngine word_engine(word_pool, gpu);
+        word_engine.load_project(wd);
+        const auto ensure_ids = word_engine.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "find_replace"}, {"find", "missing"}, {"replace", "none"}
+        });
+        const auto id_json = nlohmann::json::parse(ensure_ids.at("content").at(0).at("text").get<std::string>());
+        const std::string word_id = id_json.at("overrides").at(0).value("id", "");
+        const auto retimed = word_engine.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "retime"},
+            {"overrideIds", nlohmann::json::array({word_id})}, {"deltaSec", 1.0}
+        });
+        const auto split = word_engine.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "split"},
+            {"overrideId", word_id}, {"splitTime", 3.5}, {"splitText", "Alpha"}
+        });
+        const auto split_json = nlohmann::json::parse(split.at("content").at(0).at("text").get<std::string>());
+        const std::string right_id = split_json.at("overrides").at(1).value("id", "");
+        const auto word_styled = word_engine.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "style_words"},
+            {"overrideId", right_id}, {"wordIndex", 0},
+            {"wordColor", "#00FF00FF"}, {"fontWeight", 800}, {"fontScale", 1.2}
+        });
+        const auto styled_project = word_engine.snapshot_project();
+        const auto& styled_words = styled_project.captions->overrides;
+        const bool local_style_ok = !word_styled.value("isError", true) && styled_words.size() == 2 &&
+            styled_words[1].words.has_value() && styled_words[1].words->at(0).color.has_value() &&
+            styled_words[1].words->at(0).color->g == 1.0 &&
+            styled_words[1].words->at(0).font_weight.value_or(0) == 800 &&
+            styled_words[1].words->at(0).font_scale.value_or(0.0) == 1.2;
+        const auto updated = word_engine.call_tool("set_captions", {
+            {"action", "edit_overrides"}, {"operation", "update_text"},
+            {"overrideId", right_id}, {"text", "Changed"}
+        });
+        const auto after_edit_project = word_engine.snapshot_project();
+        const auto& after_edit = after_edit_project.captions->overrides;
+        const bool edit_ok = !retimed.value("isError", true) && !split.value("isError", true) && local_style_ok &&
+            !updated.value("isError", true) && after_edit.size() == 2 &&
+            after_edit[0].words->at(0).start == 2.0 && after_edit[0].words->at(0).end == 3.0 &&
+            !after_edit[1].words.has_value();
+        check("CAPTION_EDITOR_V2.word_style_render_and_edit_invariants", red_pixels > 20 && edit_ok,
+            "red=" + std::to_string(red_pixels) + " edit=" + std::to_string(edit_ok) + " local=" + std::to_string(local_style_ok) + " response=" + word_styled.dump());
+    }
+
+    // ---- Caption content library: curated packs, categories and real rendering ----
+    {
+        const auto& specs = list_caption_presets();
+        std::set<std::string> ids;
+        for (const auto& spec : specs) ids.insert(spec.id);
+        const std::set<std::string> new_ids = {
+            "creator_lower_third", "podcast_voice", "lecture_board", "product_spotlight",
+            "lyric_stage", "documentary_lower", "live_commentary", "minimal_subtitle"
+        };
+        bool render_ok = true;
+        for (const auto& id : new_ids) {
+            const auto spec = resolve_caption_preset(id);
+            CaptionStyle style;
+            style.preset = id;
+            style.size = spec.default_h_size > 0.0 ? spec.default_h_size : 64.0;
+            style.y = spec.default_h_y > 0.0 ? spec.default_h_y : 0.78;
+            style.font_weight = spec.font_weight;
+            style.pill_bg = spec.pill_bg;
+            ResolvedCaptionCue cue;
+            cue.start = 0.0;
+            cue.end = 2.0;
+            cue.text = "Caption pack";
+            const auto rgba = render_caption_cue_rgba_shared(cue, style, 320, 180, 0.5);
+            size_t alpha = 0;
+            if (rgba) for (size_t i = 3; i < rgba->size(); i += 4) if ((*rgba)[i] > 0) ++alpha;
+            render_ok = render_ok && ids.count(id) && spec.category != "classic" && alpha > 20;
+        }
+        DecoderPool content_pool(2);
+        McpEngine content_engine(content_pool, gpu);
+        const auto listed = content_engine.call_tool("set_captions", {{"action", "list_presets"}});
+        const auto listed_json = nlohmann::json::parse(listed.at("content").at(0).at("text").get<std::string>());
+        const auto applied = content_engine.call_tool("set_captions", {{"preset", "lecture_board"}});
+        const auto applied_project = content_engine.snapshot_project();
+        const auto& style = applied_project.captions->style;
+        const bool api_ok = listed_json.value("count", 0) == 31 && !applied.value("isError", true) &&
+            style.preset.value_or("") == "lecture_board" && style.pill_bg.value_or(false) &&
+            style.font_weight.value_or(0) == 600 && style.size == 62.0;
+        check("CONTENT_LIBRARY_V1.caption_packs_31_and_pixel_diff", specs.size() == 31 && ids.size() == 31 && render_ok && api_ok,
+            "specs=" + std::to_string(specs.size()) + " ids=" + std::to_string(ids.size()) +
+            " render=" + std::to_string(render_ok) + " api=" + std::to_string(api_ok) +
+            " count=" + std::to_string(listed_json.value("count", 0)) +
+            " preset=" + style.preset.value_or("") + " pill=" + std::to_string(style.pill_bg.value_or(false)) +
+            " weight=" + std::to_string(style.font_weight.value_or(0)) + " size=" + std::to_string(style.size));
+    }
+
+    // ---- CapCut/JianYing plaintext draft import and degradation report ----
+    {
+        const fs::path draft_dir = tmp_dir / "capcut_sample";
+        fs::create_directories(draft_dir);
+        const auto video_path = tmp_dir / "capcut_video.mp4";
+        generate_synthetic_test_mp4(path_to_generic_utf8(video_path), 640, 360, 30.0, 4.0, 440.0);
+        nlohmann::json draft = nlohmann::json::object({
+            {"name", "CapCut Demo"}, {"fps", 30}, {"duration", 6000000},
+            {"canvas_config", {{"width", 1080}, {"height", 1920}, {"ratio", "9:16"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({
+                    {{"id", "v1"}, {"type", "video"}, {"path", path_to_generic_utf8(video_path)}, {"duration", 4000000}, {"width", 640}, {"height", 360}},
+                    {{"id", "missing"}, {"type", "video"}, {"path", path_to_generic_utf8(draft_dir / "missing.mp4")}, {"duration", 2000000}, {"width", 640}, {"height", 360}}
+                })},
+                {"audios", nlohmann::json::array()},
+                {"texts", nlohmann::json::array({
+                    {{"id", "t1"}, {"type", "text"}, {"content", "{\"text\":\"你好 CapCut\"}"}, {"font_size", 64.0}, {"text_color", "#FFFFFFFF"}}
+                })},
+                {"video_effects", nlohmann::json::array({{{"id", "fx1"}, {"name", "Unsupported"}}})}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "video_track"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "sv1"}, {"material_id", "v1"},
+                     {"target_timerange", {{"start", 1000000}, {"duration", 2000000}}},
+                     {"source_timerange", {{"start", 500000}, {"duration", 4000000}}},
+                     {"speed", 2.0}, {"volume", 0.5}, {"extra_material_refs", nlohmann::json::array({"fx1"})},
+                     {"clip", {{"rotation", 12.0}, {"scale", {{"x", 1.2}, {"y", 0.8}}}, {"transform", {{"x", 0.1}, {"y", -0.2}}}, {"flip", {{"horizontal", true}, {"vertical", false}}}}}},
+                    {{"id", "sv2"}, {"material_id", "missing"},
+                     {"target_timerange", {{"start", 3000000}, {"duration", 1000000}}},
+                     {"source_timerange", {{"start", 0}, {"duration", 1000000}}}}
+                })}},
+                {{"id", "text_track"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "st1"}, {"material_id", "t1"},
+                     {"target_timerange", {{"start", 500000}, {"duration", 2500000}}},
+                     {"source_timerange", {{"start", 0}, {"duration", 2500000}}}}
+                })}}
+            })
+        }});
+        draft["materials"]["videos"].push_back({
+            {"id", "photo"}, {"type", "photo"}, {"path", path_to_generic_utf8(video_path)},
+            {"duration", 2000000}, {"width", 640}, {"height", 360}
+        });
+        draft["materials"]["audios"].push_back({
+            {"id", "audio"}, {"type", "audio"}, {"path", path_to_generic_utf8(video_path)}, {"duration", 4000000}
+        });
+        draft["tracks"][0]["segments"].push_back({
+            {"id", "sp1"}, {"material_id", "photo"},
+            {"target_timerange", {{"start", 4000000}, {"duration", 1000000}}},
+            {"source_timerange", {{"start", 0}, {"duration", 1000000}}}
+        });
+        draft["tracks"].push_back({
+            {"id", "audio_track"}, {"type", "audio"},
+            {"segments", nlohmann::json::array({{
+                {"id", "sa1"}, {"material_id", "audio"},
+                {"target_timerange", {{"start", 0}, {"duration", 4000000}}},
+                {"source_timerange", {{"start", 0}, {"duration", 4000000}}}
+            }})}
+        });
+        const auto draft_path = draft_dir / "draft_content.json";
+        {
+            std::ofstream out(draft_path, std::ios::binary | std::ios::trunc);
+            out << draft.dump(2);
+        }
+        const auto imported = import_capcut_project(path_to_generic_utf8(draft_dir));
+        const auto& project = imported.document.project;
+        const auto* clip = project.find_clip("sv1");
+        const auto* photo_clip = project.find_clip("sp1");
+        const auto* audio_clip = project.find_clip("sa1");
+        const bool model_ok = is_capcut_project_path(path_to_generic_utf8(draft_dir)) &&
+            imported.title == "CapCut Demo.dcut" && project.width == 1080 && project.height == 1920 &&
+            project.assets.size() == 4 && project.clips.size() == 4 && clip && photo_clip && audio_clip &&
+            clip->start == 1.0 && clip->duration == 2.0 && clip->source_start == 0.5 && clip->speed == 2.0 &&
+            clip->transform.has_value() && clip->transform->scale_x == 1.2 && clip->transform->scale_y == 0.8 &&
+            clip->transform->flip_h && clip->transform->rotation == 12.0 &&
+            photo_clip->kind == ClipKind::Image && photo_clip->track_id == clip->track_id &&
+            audio_clip->kind == ClipKind::Audio && audio_clip->track_id == project.audio_tracks.front().id &&
+            project.captions.has_value() && project.captions->overrides.size() == 1 &&
+            project.captions->overrides[0].time == 0.5 && project.captions->overrides[0].end.value_or(0.0) == 3.0 &&
+            imported.report.value("assetCount", 0) == 4 && imported.report.value("clipCount", 0) == 4 &&
+            imported.report.value("captionCount", 0) == 1 && imported.report.at("missingAssets").size() == 1 &&
+            imported.report.at("warnings").size() >= 2;
+
+        DecoderPool import_pool(2);
+        McpEngine import_engine(import_pool, gpu);
+        const auto before = import_engine.snapshot_project().clips.size();
+        const auto dry = import_engine.call_tool("open_project", {{"path", path_to_generic_utf8(draft_dir)}, {"dryRun", true}});
+        const auto dry_json = nlohmann::json::parse(dry.at("content").at(0).at("text").get<std::string>());
+        const bool dry_ok = !dry.value("isError", true) && import_engine.snapshot_project().clips.size() == before &&
+            dry_json.at("importReport").value("clipCount", 0) == 4;
+        const auto opened = import_engine.call_tool("open_project", {{"path", path_to_generic_utf8(draft_dir)}});
+        const auto opened_json = nlohmann::json::parse(opened.at("content").at(0).at("text").get<std::string>());
+        const auto workspace = nlohmann::json::parse(import_engine.call_tool("get_workspace_state", {}).at("content").at(0).at("text").get<std::string>());
+        std::ifstream verify_ifs(draft_path);
+        nlohmann::json verify_json;
+        verify_ifs >> verify_json;
+        const bool open_ok = !opened.value("isError", true) && opened_json.at("importReport").value("captionCount", 0) == 1 &&
+            workspace.at("project").value("file_path", "nonempty").empty() && verify_json == draft;
+        check("CAPCUT_IMPORT_V1.native_dry_run_roundtrip_and_degrade", model_ok && dry_ok && open_ok);
+    }
+
+    // ---- CapCut/JianYing DC-F32 raw preservation, selection, registration and diagnostics ----
+    {
+        auto find_capcut_fixtures = []() -> fs::path {
+            std::error_code ec;
+            const std::array<fs::path, 2> starts = {fs::current_path(ec), fs::path(__FILE__).parent_path()};
+            for (const auto& origin : starts) {
+                fs::path dir = fs::absolute(origin, ec);
+                for (int up = 0; up < 8 && !dir.empty(); ++up) {
+                    const fs::path candidate = dir / "samples" / "cases" / "capcut" / "fixtures";
+                    if (fs::exists(candidate / "capcut_8_7_meta_registration_multitimeline" / "draft_content.json", ec)) {
+                        return fs::weakly_canonical(candidate, ec);
+                    }
+                    if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+                    dir = dir.parent_path();
+                }
+            }
+            return {};
+        };
+        auto read_bytes = [](const fs::path& file) -> std::string {
+            std::ifstream in(file, std::ios::binary);
+            if (!in) return {};
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        auto write_text = [](const fs::path& file, const std::string& text) -> bool {
+            std::error_code ec;
+            fs::create_directories(file.parent_path(), ec);
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out.write(text.data(), static_cast<std::streamsize>(text.size()));
+            return static_cast<bool>(out);
+        };
+        auto read_json = [&](const fs::path& file) -> nlohmann::json {
+            return nlohmann::json::parse(read_bytes(file));
+        };
+        auto ends_with = [](const std::string& value, const std::string& suffix) -> bool {
+            return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        auto find_warning = [](const nlohmann::json& report, const std::string& code,
+                               const std::string& segment_id = "", const std::string& material_id = "") -> const nlohmann::json* {
+            if (!report.is_object() || !report.contains("warnings") || !report.at("warnings").is_array()) return nullptr;
+            for (const auto& item : report.at("warnings")) {
+                if (!item.is_object() || item.value("code", "") != code) continue;
+                if (!segment_id.empty() && item.value("segmentId", "") != segment_id) continue;
+                if (!material_id.empty() && item.value("materialId", "") != material_id) continue;
+                return &item;
+            }
+            return nullptr;
+        };
+        auto escape_ptr_token = [](const std::string& key) {
+            std::string out;
+            for (const char ch : key) {
+                if (ch == '~') out += "~0";
+                else if (ch == '/') out += "~1";
+                else out.push_back(ch);
+            }
+            return out;
+        };
+        auto resolve_json_pointer = [](const nlohmann::json& root, const std::string& pointer) -> const nlohmann::json* {
+            if (pointer.empty()) return &root;
+            if (pointer.front() != '/') return nullptr;
+            const nlohmann::json* current = &root;
+            size_t pos = 1;
+            while (true) {
+                const size_t slash = pointer.find('/', pos);
+                std::string token = pointer.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
+                std::string unescaped;
+                for (size_t i = 0; i < token.size(); ++i) {
+                    if (token[i] == '~' && i + 1 < token.size()) {
+                        if (token[i + 1] == '0') { unescaped.push_back('~'); ++i; continue; }
+                        if (token[i + 1] == '1') { unescaped.push_back('/'); ++i; continue; }
+                    }
+                    unescaped.push_back(token[i]);
+                }
+                if (current->is_object()) {
+                    auto it = current->find(unescaped);
+                    if (it == current->end()) return nullptr;
+                    current = &it.value();
+                } else if (current->is_array()) {
+                    if (unescaped.empty()) return nullptr;
+                    size_t index = 0;
+                    for (const char ch : unescaped) {
+                        if (ch < '0' || ch > '9') return nullptr;
+                        index = index * 10 + static_cast<size_t>(ch - '0');
+                    }
+                    if (index >= current->size()) return nullptr;
+                    current = &current->at(index);
+                } else {
+                    return nullptr;
+                }
+                if (slash == std::string::npos) break;
+                pos = slash + 1;
+            }
+            return current;
+        };
+        auto json_matches_with_mapped_paths = [&](auto&& self, const nlohmann::json& raw, const nlohmann::json& saved,
+                                                  const nlohmann::json& path_map, const std::string& target,
+                                                  const std::string& pointer, const std::string& container_pointer) -> bool {
+            if (raw.is_object()) {
+                if (!saved.is_object() || raw.size() != saved.size()) return false;
+                for (const auto& item : raw.items()) {
+                    if (!saved.contains(item.key())) return false;
+                    const std::string child = pointer + "/" + escape_ptr_token(item.key());
+                    if (!self(self, item.value(), saved.at(item.key()), path_map, target, child, container_pointer)) return false;
+                }
+                return true;
+            }
+            if (raw.is_array()) {
+                if (!saved.is_array() || raw.size() != saved.size()) return false;
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    if (!self(self, raw.at(i), saved.at(i), path_map, target,
+                              pointer + "/" + std::to_string(i), container_pointer)) return false;
+                }
+                return true;
+            }
+            if (raw == saved) return true;
+            if (!raw.is_string() || !saved.is_string() || !path_map.is_object()) return false;
+            if (container_pointer.empty()) {
+                try {
+                    const nlohmann::json decoded_raw = nlohmann::json::parse(raw.get<std::string>());
+                    const nlohmann::json decoded_saved = nlohmann::json::parse(saved.get<std::string>());
+                    if (decoded_raw.is_object() || decoded_raw.is_array()) {
+                        return self(self, decoded_raw, decoded_saved, path_map, target, "", pointer);
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+            const std::string token = saved.get<std::string>();
+            if (!path_map.contains(token) || !path_map.at(token).value("locations", nlohmann::json::array()).is_array()) return false;
+            const std::string expected_pointer = container_pointer.empty() ? pointer : container_pointer;
+            const std::string expected_inner = container_pointer.empty() ? std::string() : pointer;
+            for (const auto& loc : path_map.at(token).at("locations")) {
+                if (loc.is_object() && loc.value("target", "") == target &&
+                    loc.value("pointer", "") == expected_pointer &&
+                    loc.value("innerPointer", std::string()) == expected_inner) return true;
+            }
+            return false;
+        };
+        auto path_map_locations_valid = [&](const nlohmann::json& package,
+                                            const nlohmann::json* raw_document,
+                                            const nlohmann::json* raw_meta) -> bool {
+            if (!package.is_object() || !package.contains("pathMap") || !package.at("pathMap").is_object() ||
+                package.at("pathMap").empty() || !package.contains("document") || !package.at("document").is_object()) return false;
+            for (const auto& entry : package.at("pathMap").items()) {
+                if (!entry.value().is_object() || !entry.value().value("assetId", nlohmann::json()).is_string() ||
+                    !entry.value().contains("locations") || !entry.value().at("locations").is_array() ||
+                    entry.value().at("locations").empty()) return false;
+                const std::string token = entry.key();
+                for (const auto& loc : entry.value().at("locations")) {
+                    try {
+                        if (!loc.is_object() || !loc.value("assetId", nlohmann::json()).is_string() ||
+                            !loc.contains("pointer") || !loc.at("pointer").is_string()) return false;
+                        const std::string target = loc.value("target", "");
+                        const std::string pointer = loc.at("pointer").get<std::string>();
+                        const std::string inner_pointer = loc.value("innerPointer", std::string());
+                        if (target != "document" && target != "metaInfo") return false;
+                        if (!package.contains(target) || !package.at(target).is_object()) return false;
+                        const nlohmann::json* hit = resolve_json_pointer(package.at(target), pointer);
+                        if (!hit || !hit->is_string()) return false;
+                        if (inner_pointer.empty()) {
+                            if (hit->get<std::string>() != token) return false;
+                        } else {
+                            const nlohmann::json decoded_hit = nlohmann::json::parse(hit->get<std::string>());
+                            const nlohmann::json* inner_hit = resolve_json_pointer(decoded_hit, inner_pointer);
+                            if (!inner_hit || !inner_hit->is_string() || inner_hit->get<std::string>() != token) return false;
+                        }
+                        const nlohmann::json* raw_root = target == "document" ? raw_document : raw_meta;
+                        if (raw_root) {
+                            const nlohmann::json* raw_hit = resolve_json_pointer(*raw_root, pointer);
+                            if (!raw_hit || !raw_hit->is_string() || raw_hit->get<std::string>().empty()) return false;
+                            if (!inner_pointer.empty()) {
+                                const nlohmann::json decoded_raw = nlohmann::json::parse(raw_hit->get<std::string>());
+                                const nlohmann::json* raw_inner = resolve_json_pointer(decoded_raw, inner_pointer);
+                                if (!raw_inner || !raw_inner->is_string() || raw_inner->get<std::string>().empty()) return false;
+                            }
+                        }
+                    } catch (const std::exception&) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        auto make_minimal_text_draft = [](const std::string& text, const std::string& app_source) -> nlohmann::json {
+            const std::string content = nlohmann::json({
+                {"text", text},
+                {"styles", nlohmann::json::array({{{"range", nlohmann::json::array({0, text.size()})}}})}
+            }).dump();
+            return {
+                {"name", "Fallback Draft"}, {"fps", 30}, {"version", 360000}, {"new_version", "171.0.0"},
+                {"platform", {{"app_source", app_source}, {"app_version", app_source == "lv" ? "9.0.0" : "8.7.0"}}},
+                {"canvas_config", {{"width", 1080}, {"height", 1920}}},
+                {"materials", {{"videos", nlohmann::json::array()}, {"texts", nlohmann::json::array({
+                    {{"id", "fallback-text-mat"}, {"type", "text"}, {"content", content}, {"font_size", 18}}
+                })}}},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "fallback-text-track"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                        {{"id", "fallback-text-seg"}, {"material_id", "fallback-text-mat"},
+                         {"target_timerange", {{"duration", 2000000}}}}
+                    })}}
+                })}
+            };
+        };
+
+        const fs::path fixtures = find_capcut_fixtures();
+
+        try {
+            const auto rgb = directcut::capcut::parse_color(nlohmann::json("#FF000080"));
+            const auto float_rgb = directcut::capcut::parse_color(nlohmann::json::array({0.5, 0.25, 1.0}));
+            const fs::path sample_root = fixtures / "capcut_8_7_meta_registration_multitimeline";
+            const std::string placeholder = "##_draftpath_placeholder_12345678-1234-1234-1234-123456789012_##\\Resources\\clip.mp4";
+            const std::string expanded = path_to_generic_utf8(directcut::capcut::expand_draft_path(sample_root, placeholder));
+            const nlohmann::json fields = {
+                {"text", "caption"}, {"wrongText", 4}, {"number", 1.25},
+                {"infinite", std::numeric_limits<double>::infinity()}, {"boolean", true},
+                {"object", {{"value", 1}}}, {"array", {1, 2}}
+            };
+            const fs::path nested_source = sample_root / "Timelines" / "timeline-id" / "draft_content.json";
+            const fs::path missing_path = sample_root / "missing" / "child" / ".." / "leaf";
+            const nlohmann::json encoded_text = {{"content", R"({"text":"encoded"})"}};
+            const nlohmann::json object_text = {{"content", {{"text", "object"}}}};
+            const nlohmann::json invalid_text = {{"content", "raw text"}};
+            const nlohmann::json array_text = {{"content", "[]"}};
+            const nlohmann::json non_string_text = {{"content", 7}};
+            const nlohmann::json missing_text = nlohmann::json::object();
+            const nlohmann::json sentinel = {{"keep", true}};
+            nlohmann::json parsed_content = sentinel;
+            bool encoded_is_string = false;
+            bool object_is_string = true;
+            bool array_is_string = false;
+            bool missing_is_string = false;
+            const bool text_content_helpers_ok =
+                directcut::capcut::text_content_object(encoded_text, &encoded_is_string).value("text", "") == "encoded" &&
+                encoded_is_string && directcut::capcut::text_content_object(object_text, &object_is_string).value("text", "") == "object" &&
+                !object_is_string && directcut::capcut::text_content_object(invalid_text).empty() &&
+                directcut::capcut::text_content_object(array_text, &array_is_string).empty() && array_is_string &&
+                directcut::capcut::text_content_object(missing_text, &missing_is_string).empty() && missing_is_string;
+            const bool text_read_helpers_ok =
+                directcut::capcut::text_from_material(invalid_text, &parsed_content) == "raw text" && parsed_content == sentinel &&
+                directcut::capcut::text_from_material(array_text, &parsed_content) == "[]" && parsed_content == sentinel &&
+                directcut::capcut::text_from_material(non_string_text, &parsed_content).empty() && parsed_content == sentinel &&
+                directcut::capcut::text_from_material(missing_text, &parsed_content).empty() && parsed_content == sentinel &&
+                directcut::capcut::text_from_material(object_text, &parsed_content) == "object" &&
+                parsed_content == object_text.at("content") &&
+                directcut::capcut::text_from_material(encoded_text, &parsed_content) == "encoded" &&
+                parsed_content.value("text", "") == "encoded";
+            const bool text_helpers_ok = text_content_helpers_ok && text_read_helpers_ok;
+            const bool shared_helpers_ok = text_helpers_ok &&
+                directcut::capcut::string_field(fields, "text") == "caption" &&
+                directcut::capcut::string_field(fields, "wrongText", "fallback") == "fallback" &&
+                directcut::capcut::number_field(fields, "number", 0.0) == 1.25 &&
+                directcut::capcut::number_field(fields, "infinite", 3.0) == 3.0 &&
+                directcut::capcut::bool_field(fields, "boolean", false) &&
+                !directcut::capcut::bool_field(fields, "text", false) &&
+                directcut::capcut::object_field_or_empty(fields, "object").at("value") == 1 &&
+                directcut::capcut::object_field_or_empty(fields, "array").empty() &&
+                directcut::capcut::array_field_or_empty(fields, "array").size() == 2 &&
+                directcut::capcut::array_field_or_empty(fields, "object").empty() &&
+                directcut::capcut::seconds_to_microseconds(1.25) == 1250000 &&
+                directcut::capcut::seconds_to_microseconds(0.0000016) == 2 &&
+                directcut::capcut::seconds_to_microseconds(-1.0) == 0 &&
+                directcut::capcut::seconds_to_microseconds(std::numeric_limits<double>::infinity()) == 0 &&
+                directcut::capcut::seconds_to_microseconds(-std::numeric_limits<double>::infinity()) == 0 &&
+                directcut::capcut::seconds_to_microseconds(std::numeric_limits<double>::quiet_NaN()) == 0 &&
+                directcut::capcut::canonical_path(sample_root) == fs::weakly_canonical(sample_root) &&
+                directcut::capcut::canonical_path(missing_path) == fs::weakly_canonical(missing_path) &&
+                directcut::capcut::draft_root_from_source_file(nested_source) == sample_root &&
+                directcut::capcut::draft_root_from_source_file(sample_root / "Resources" / "clip.mp4") == sample_root / "Resources" &&
+                directcut::capcut::draft_root_from_source_file(fs::path{}).empty();
+            const bool helpers_ok = shared_helpers_ok &&
+                std::abs(directcut::capcut::microseconds_to_seconds(nlohmann::json(2500000)) - 2.5) < 1e-9 &&
+                std::abs(directcut::capcut::microseconds_to_seconds(500000.0) - 0.5) < 1e-9 &&
+                rgb.has_value() && std::abs(rgb->r - 1.0) < 1e-9 && std::abs(rgb->a - 128.0 / 255.0) < 1e-9 &&
+                float_rgb.has_value() && std::abs(float_rgb->g - 0.25) < 1e-9 &&
+                expanded == path_to_generic_utf8(sample_root / "Resources" / "clip.mp4") &&
+                directcut::capcut::is_supported_plaintext_draft(read_json(fixtures / "jianying_9_0_draft_info_primary" / "draft_info.json")) &&
+                !directcut::capcut::is_supported_plaintext_draft(nlohmann::json("encrypted-blob"));
+            check("CAPCUT_COMPAT_V2.native_common_helpers_micros_color_and_plaintext", helpers_ok);
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V2.native_common_helpers_micros_color_and_plaintext", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            const fs::path dir = fixtures / "capcut_8_7_meta_registration_multitimeline";
+            const nlohmann::json pointer_json = read_json(dir / "Timelines" / "project.json");
+            const std::string main_id = pointer_json.value("main_timeline_id", "");
+            const fs::path nested_file = dir / "Timelines" / utf8_to_path(main_id) / "draft_content.json";
+            const std::string nested_before = read_bytes(nested_file);
+            const nlohmann::json nested_raw = nlohmann::json::parse(nested_before);
+            const nlohmann::json meta_raw = read_json(dir / "draft_meta_info.json");
+            const auto imported = import_capcut_project(path_to_generic_utf8(dir));
+            const auto& project = imported.document.project;
+            const auto& report = imported.report;
+            const nlohmann::json package = project.extra_fields.value("capcutSource", nlohmann::json::object());
+            const nlohmann::json path_map = package.value("pathMap", nlohmann::json::object());
+
+            std::string video_segment_id, video_track_id, text_segment_id, text_track_id, video_material_id;
+            for (const auto& track : nested_raw.value("tracks", nlohmann::json::array())) {
+                const std::string type = track.value("type", "");
+                for (const auto& segment : track.value("segments", nlohmann::json::array())) {
+                    if (type == "video" && video_segment_id.empty()) {
+                        video_segment_id = segment.value("id", "");
+                        video_track_id = track.value("id", "");
+                        video_material_id = segment.value("material_id", "");
+                    } else if (type == "text" && text_segment_id.empty()) {
+                        text_segment_id = segment.value("id", "");
+                        text_track_id = track.value("id", "");
+                    }
+                }
+            }
+            std::string expected_material_local_id;
+            for (const auto& video : nested_raw.at("materials").at("videos")) {
+                if (video.value("id", "") == video_material_id) expected_material_local_id = video.value("local_material_id", "");
+            }
+
+            const Clip* vclip = project.find_clip(video_segment_id);
+            const MediaAsset* vasset = vclip && vclip->asset_id.has_value() ? project.find_asset(*vclip->asset_id) : nullptr;
+            const bool document_preserved = package.value("document", nlohmann::json::object()).is_object() &&
+                package.value("metaInfo", nlohmann::json::object()).is_object() && !path_map.empty() &&
+                json_matches_with_mapped_paths(json_matches_with_mapped_paths, nested_raw, package.at("document"),
+                                               path_map, "document", "", "") &&
+                json_matches_with_mapped_paths(json_matches_with_mapped_paths, meta_raw, package.at("metaInfo"),
+                                               path_map, "metaInfo", "", "") &&
+                path_map_locations_valid(package, &nested_raw, &meta_raw);
+
+            const auto roundtrip = parse_room(serialize_room(imported.document));
+            bool roundtrip_ok = roundtrip.project.extra_fields.value("capcutSource", nlohmann::json()) == package &&
+                roundtrip.project.extra_fields.value("capcutImportReport", nlohmann::json()) == report &&
+                roundtrip.project.captions.has_value() &&
+                roundtrip.project.captions->extra_fields.value("capcutSegments", nlohmann::json()) ==
+                    project.captions->extra_fields.value("capcutSegments", nlohmann::json());
+            for (const auto& asset : project.assets) {
+                const auto* restored = roundtrip.project.find_asset(asset.id);
+                roundtrip_ok = roundtrip_ok && restored &&
+                    restored->extra_fields.value("capcutSource", nlohmann::json()) == asset.extra_fields.value("capcutSource", nlohmann::json());
+            }
+            for (const auto& clip : project.clips) {
+                const auto* restored = roundtrip.project.find_clip(clip.id);
+                roundtrip_ok = roundtrip_ok && restored &&
+                    restored->extra_fields.value("capcutSource", nlohmann::json()) == clip.extra_fields.value("capcutSource", nlohmann::json());
+            }
+
+            const bool source_unchanged = read_bytes(nested_file) == nested_before &&
+                read_json(dir / "draft_meta_info.json") == meta_raw;
+            const bool selection_ok = !main_id.empty() &&
+                ends_with(report.value("sourceFile", ""), "/Timelines/" + main_id + "/draft_content.json") &&
+                report.value("variant", "") == "cc" && report.value("appVersion", "") == "8.7.0" &&
+                report.value("draftVersion", nlohmann::json()) == nlohmann::json(360000) &&
+                report.value("draftNewVersion", "") == "171.0.0" &&
+                report.value("captionCount", 0) == 1 && project.captions.has_value() &&
+                project.captions->overrides.size() == 1 && project.captions->overrides[0].text == "COPIA TIMELINES" &&
+                !find_warning(report, "rich_text_style");
+            const bool source_ids_ok = vclip && vasset &&
+                vclip->extra_fields.value("capcutSource", nlohmann::json::object()).value("segmentId", "") == video_segment_id &&
+                vclip->extra_fields.value("capcutSource", nlohmann::json::object()).value("trackId", "") == video_track_id &&
+                vasset->extra_fields.value("capcutSource", nlohmann::json::object()).value("materialKind", "") == "videos" &&
+                vasset->extra_fields.value("capcutSource", nlohmann::json::object()).value("materialId", "") == video_material_id &&
+                vasset->extra_fields.value("capcutSource", nlohmann::json::object()).value("localMaterialId", "") == expected_material_local_id &&
+                project.captions.has_value() && project.captions->extra_fields.value("capcutSegments", nlohmann::json::array()).is_array() &&
+                project.captions->extra_fields.value("capcutSegments", nlohmann::json::array()).size() == 1 &&
+                project.captions->extra_fields.at("capcutSegments").at(0).value("segmentId", "") == text_segment_id &&
+                project.captions->extra_fields.at("capcutSegments").at(0).value("trackId", "") == text_track_id;
+            const bool package_ok = package.value("schemaVersion", 0) == 1 &&
+                package.value("variant", "") == "cc" && package.value("appVersion", "") == "8.7.0" &&
+                package.value("draftVersion", nlohmann::json()) == nlohmann::json(360000) &&
+                package.value("draftNewVersion", "") == "171.0.0" &&
+                package.value("sourceFile", "").size() > 0 && package.value("document", nlohmann::json()).is_object() &&
+                package.value("metaInfo", nlohmann::json()).is_object() && path_map.is_object() &&
+                report.value("rawPreservedCount", 0) > 0 && document_preserved;
+            const nlohmann::json fm = report.value("featureMatrix", nlohmann::json::object());
+            std::set<std::string> statuses;
+            for (const auto& item : fm.items()) statuses.insert(item.value().is_string() ? item.value().get<std::string>() : "");
+            const bool matrix_ok = statuses.count("native") && statuses.count("approximate") && statuses.count("preserved") &&
+                statuses.count("unsupported") && statuses.count("unverified");
+            check("CAPCUT_COMPAT_V2.native_source_selection_raw_preservation_and_registration",
+                  selection_ok && source_ids_ok && package_ok && matrix_ok && roundtrip_ok && source_unchanged,
+                  "selection=" + std::to_string(selection_ok) + " ids=" + std::to_string(source_ids_ok) +
+                  " pkg=" + std::to_string(package_ok) + " doc=" + std::to_string(document_preserved) +
+                  " rt=" + std::to_string(roundtrip_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V2.native_source_selection_raw_preservation_and_registration", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            const fs::path jy9_dir = fixtures / "jianying_9_0_draft_info_primary";
+            const auto jy9 = import_capcut_project(path_to_generic_utf8(jy9_dir));
+            const bool jy9_ok = jy9.report.value("variant", "") == "lv" && jy9.report.value("appVersion", "") == "9.0.0" &&
+                jy9.report.value("draftVersion", nlohmann::json("unexpected")).is_null() &&
+                jy9.report.value("draftNewVersion", std::string("unexpected")).empty() &&
+                ends_with(jy9.report.value("sourceFile", ""), "/draft_info.json") && jy9.report.value("captionCount", 0) == 2 &&
+                !find_warning(jy9.report, "rich_text_style") &&
+                jy9.document.project.extra_fields.value("capcutSource", nlohmann::json::object()).value("document", nlohmann::json::object()).is_object();
+
+            const fs::path fallback_dir = tmp_dir / "capcut_v2_fallback";
+            write_text(fallback_dir / "Timelines" / "project.json", R"({"main_timeline_id":"ENC_MAIN","id":"pointer-id"})");
+            write_text(fallback_dir / "Timelines" / "ENC_MAIN" / "draft_content.json", "encrypted-not-json-nested");
+            write_text(fallback_dir / "draft_content.json", "encrypted-not-json-root");
+            const auto fallback_draft = make_minimal_text_draft("fallback", "lv");
+            write_text(fallback_dir / "draft_info.json", fallback_draft.dump(2));
+            write_text(fallback_dir / "draft_meta_info.json", "encrypted-draft-meta-info-not-json");
+            const auto fallback_imported = import_capcut_project(path_to_generic_utf8(fallback_dir));
+            const bool fallback_ok = fallback_imported.report.value("captionCount", 0) == 1 &&
+                ends_with(fallback_imported.report.value("sourceFile", ""), "/draft_info.json") &&
+                fallback_imported.document.project.captions.has_value() &&
+                fallback_imported.document.project.captions->overrides[0].text == "fallback";
+
+            write_text(fallback_dir / "draft_content.json", make_minimal_text_draft("root-content", "cc").dump(2));
+            const auto content_first = import_capcut_project(path_to_generic_utf8(fallback_dir));
+            const bool content_first_ok = content_first.document.project.captions.has_value() &&
+                content_first.document.project.captions->overrides[0].text == "root-content" &&
+                ends_with(content_first.report.value("sourceFile", ""), "/draft_content.json");
+
+            const fs::path direct_dir = tmp_dir / "capcut_v2_direct_explicit";
+            write_text(direct_dir / "draft_content.json", "still-encrypted-direct-file");
+            write_text(direct_dir / "draft_info.json", make_minimal_text_draft("sibling", "lv").dump(2));
+            bool direct_threw = false;
+            std::string direct_error;
+            try {
+                (void)import_capcut_project(path_to_generic_utf8(direct_dir / "draft_content.json"));
+            } catch (const std::exception& e) {
+                direct_threw = true;
+                direct_error = e.what();
+            }
+            const bool direct_ok = direct_threw && !direct_error.empty() &&
+                is_capcut_project_path(path_to_generic_utf8(direct_dir / "draft_content.json")) &&
+                is_capcut_project_path(path_to_generic_utf8(direct_dir)) &&
+                !is_capcut_project_path(path_to_generic_utf8(direct_dir / "notes.txt"));
+
+            check("CAPCUT_COMPAT_V2.native_plaintext_fallback_and_variant_versions",
+                  jy9_ok && fallback_ok && content_first_ok && direct_ok,
+                  "jy9=" + std::to_string(jy9_ok) + " fallback=" + std::to_string(fallback_ok) +
+                  " contentFirst=" + std::to_string(content_first_ok) + " direct=" + std::to_string(direct_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V2.native_plaintext_fallback_and_variant_versions", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            const auto mask_import = import_capcut_project(path_to_generic_utf8(fixtures / "mask_circle_common_mask_and_vintage_filter"));
+            const nlohmann::json mask_raw = read_json(fixtures / "mask_circle_common_mask_and_vintage_filter" / "draft_content.json");
+            const std::string mask_id = mask_raw.at("materials").at("common_mask").at(0).value("id", "");
+            const std::string mask_seg_id = mask_raw.at("tracks").at(0).at("segments").at(0).value("id", "");
+            const Clip* mask_clip = mask_import.document.project.find_clip(mask_seg_id);
+            const bool mask_ok = mask_clip && mask_clip->masks.has_value() && mask_clip->masks->size() == 1 &&
+                mask_clip->masks->at(0).shape == MaskShape::Circle &&
+                !find_warning(mask_import.report, "unsupported_mask", mask_seg_id, mask_id) &&
+                mask_import.report.value("featureMatrix", nlohmann::json::object()).value("common_mask", "") == "approximate" &&
+                mask_import.report.value("featureMatrix", nlohmann::json::object()).value("common_masks", "") == "unsupported";
+
+            const fs::path range_dir = fixtures / "text_range_keyword_and_animations";
+            const auto range_import = import_capcut_project(path_to_generic_utf8(range_dir));
+            size_t rich_count = 0;
+            for (const auto& w : range_import.report.value("warnings", nlohmann::json::array())) {
+                if (w.value("code", "") == "rich_text_style") ++rich_count;
+            }
+            const nlohmann::json range_raw = read_json(range_dir / "draft_content.json");
+            const std::string range_material_id = range_raw.at("materials").at("texts").at(0).value("id", "");
+            const auto asr_import = import_capcut_project(path_to_generic_utf8(fixtures / "subtitle_asr_material_type_and_baseline"));
+            size_t asr_rich_count = 0;
+            for (const auto& w : asr_import.report.value("warnings", nlohmann::json::array())) {
+                if (w.value("code", "") == "rich_text_style" && w.value("rawPreserved", false)) ++asr_rich_count;
+            }
+            const bool range_ok = rich_count == 0 && asr_rich_count == 0 &&
+                find_warning(range_import.report, "rich_text_style", "", range_material_id) == nullptr &&
+                range_import.report.value("featureMatrix", nlohmann::json::object()).value("text_range_styles", "") == "approximate" &&
+                range_import.document.project.captions.has_value() &&
+                range_import.document.project.captions->overrides.size() == 1 &&
+                range_import.document.project.captions->overrides[0].style_ranges.size() == 3;
+
+            const fs::path jy55_dir = fixtures / "jianying_5_5_audio_fade_beats_meta";
+            const nlohmann::json jy55_raw = read_json(jy55_dir / "draft_content.json");
+            std::string fade_id = jy55_raw.at("materials").at("audio_fades").at(0).value("id", "");
+            std::string audio_seg_id, audio_track_id;
+            for (const auto& track : jy55_raw.at("tracks")) {
+                if (track.value("type", "") == "audio") {
+                    audio_track_id = track.value("id", "");
+                    audio_seg_id = track.at("segments").at(0).value("id", "");
+                }
+            }
+            const auto jy55 = import_capcut_project(path_to_generic_utf8(jy55_dir));
+            const Clip* fade_clip = jy55.document.project.find_clip(audio_seg_id);
+            const bool fade_ok = fade_clip && std::abs(fade_clip->fade_out - 1.333333) < 1e-6 && fade_clip->fade_in == 0.0 &&
+                !find_warning(jy55.report, "unsupported_audio_fade", audio_seg_id, fade_id) &&
+                jy55.report.value("variant", "") == "lv" && jy55.report.value("appVersion", "") == "5.5.0" &&
+                !audio_track_id.empty() &&
+                jy55.report.value("featureMatrix", nlohmann::json::object()).value("audio_fades", "") == "approximate";
+
+            const fs::path relink_root = tmp_dir / "capcut_v2_relink";
+            const fs::path relink_media = relink_root / "Resources" / "relinked.mp4";
+            const fs::path placeholder_media = relink_root / "Resources" / "placeholder.mp4";
+            const fs::path pathmatch_media = relink_root / "Resources" / "pathmatch.mp4";
+            const fs::path audio_media = relink_root / "Resources" / "audio.mp3";
+            const fs::path missing_media_file = relink_root / "Resources" / "definitely-missing.mp4";
+            write_text(relink_media, "fake-mp4-relinked");
+            write_text(placeholder_media, "fake-mp4-placeholder");
+            write_text(pathmatch_media, "fake-mp4-pathmatch");
+            write_text(audio_media, "fake-mp3-audio");
+            const std::string placeholder_raw = "##_draftpath_placeholder_12345678-1234-1234-1234-123456789012_##\\Resources\\placeholder.mp4";
+            const std::string relink_abs = path_to_generic_utf8(relink_media);
+            const std::string pathmatch_abs = path_to_generic_utf8(pathmatch_media);
+            const std::string audio_abs = path_to_generic_utf8(audio_media);
+
+            nlohmann::json nested = {
+                {"name", "Relink Root"}, {"fps", 30}, {"version", 360000}, {"new_version", "200.0.0"},
+                {"platform", {{"app_source", "lv"}, {"app_version", "9.6.0"}}},
+                {"canvas_config", {{"width", 1280}, {"height", 720}}},
+                {"custom_unknown_field", {{"keep", nlohmann::json::array({1, "two", {{"three", true}}})}}},
+                {"materials", {
+                    {"videos", nlohmann::json::array({
+                        {{"id", "v-relink"}, {"type", "video"}, {"path", path_to_generic_utf8(relink_root / "Resources" / "missing-original.mp4")},
+                         {"local_material_id", "reg-video-1"}, {"duration", 4000000}, {"width", 1280}, {"height", 720},
+                         {"unmapped_material_blob", {{"alpha", "keep-me"}, {"n", 42}}}},
+                        {{"id", "v-placeholder"}, {"type", "photo"}, {"path", placeholder_raw},
+                         {"local_material_id", ""}, {"duration", 3000000}, {"width", 640}, {"height", 480}},
+                        {{"id", "v-pathmatch"}, {"type", "video"}, {"path", pathmatch_abs},
+                         {"local_material_id", "stale-unmatched-local-id"}, {"duration", 4000000}, {"width", 1280}, {"height", 720}},
+                        {{"id", "v-missing"}, {"type", "video"}, {"path", path_to_generic_utf8(missing_media_file)},
+                         {"local_material_id", "no-such-registration"}, {"duration", 2000000}}
+                    })},
+                    {"audios", nlohmann::json::array({
+                        {{"id", "a-one"}, {"type", "extract_music"}, {"path", audio_abs},
+                         {"local_material_id", "reg-audio-1"}, {"duration", 5000000}}
+                    })},
+                    {"texts", nlohmann::json::array()},
+                    {"audio_fades", nlohmann::json::array({
+                        {{"id", "fade-1"}, {"type", "audio_fade"}, {"fade_in_duration", 0}, {"fade_out_duration", 1333333}}
+                    })},
+                    {"common_masks", nlohmann::json::array({
+                        {{"id", "common-mask-2"}, {"type", "mask"}, {"resource_type", "circle"}}
+                    })}
+                }},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "tv"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "s-relink"}, {"material_id", "v-relink"}, {"volume", 1.0},
+                         {"target_timerange", {{"start", 0}, {"duration", 1000000}}}},
+                        {{"id", "s-placeholder"}, {"material_id", "v-placeholder"}, {"volume", 1.0},
+                         {"target_timerange", {{"start", 1000000}, {"duration", 1000000}}}, {"extra_material_refs", nlohmann::json::array({"common-mask-2"})}},
+                        {{"id", "s-pathmatch"}, {"material_id", "v-pathmatch"}, {"volume", 1.0},
+                         {"target_timerange", {{"start", 2000000}, {"duration", 1000000}}}},
+                        {{"id", "s-missing"}, {"material_id", "v-missing"}, {"volume", 1.0},
+                         {"target_timerange", {{"start", 3000000}, {"duration", 1000000}}}}
+                    })}},
+                    {{"id", "ta"}, {"type", "audio"}, {"segments", nlohmann::json::array({
+                        {{"id", "s-zero"}, {"material_id", "a-one"}, {"volume", 0.0},
+                         {"target_timerange", {{"start", 0}, {"duration", 1000000}}}},
+                        {{"id", "s-quarter"}, {"material_id", "a-one"}, {"volume", 0.25},
+                         {"target_timerange", {{"start", 1000000}, {"duration", 3000000}}}, {"extra_material_refs", nlohmann::json::array({"fade-1"})}}
+                    })}}
+                })}
+            };
+            write_text(relink_root / "Timelines" / "project.json", R"({"main_timeline_id":"TLV2MAIN","id":"other-pointer"})");
+            write_text(relink_root / "Timelines" / "TLV2MAIN" / "draft_content.json", nested.dump(2));
+            write_text(relink_root / "draft_content.json", "encrypted-root-mirror");
+            nlohmann::json meta_info = {
+                {"draft_materials", nlohmann::json::array({
+                    {{"type", 8}, {"value", nlohmann::json::array({
+                        {{"id", "reg-audio-1"}, {"file_Path", audio_abs}, {"metetype", "none"}},
+                        {{"id", "reg-path-entry"}, {"file_Path", pathmatch_abs}, {"metetype", "photo"}}
+                    })}},
+                    {{"type", 0}, {"value", nlohmann::json::array({
+                        {{"id", "reg-video-1"}, {"file_Path", relink_abs}, {"metetype", "video"}},
+                        {{"id", "stale-empty"}, {"file_Path", ""}, {"metetype", "none"}}
+                    })}}
+                })}
+            };
+            write_text(relink_root / "draft_meta_info.json", meta_info.dump(2));
+
+            const auto relinked = import_capcut_project(path_to_generic_utf8(relink_root));
+            const auto& rp = relinked.document.project;
+            const auto* c_relink = rp.find_clip("s-relink");
+            const auto* c_placeholder = rp.find_clip("s-placeholder");
+            const auto* c_pathmatch = rp.find_clip("s-pathmatch");
+            const auto* c_zero = rp.find_clip("s-zero");
+            const auto* c_quarter = rp.find_clip("s-quarter");
+            const MediaAsset* a_relink = c_relink && c_relink->asset_id.has_value() ? rp.find_asset(*c_relink->asset_id) : nullptr;
+            const MediaAsset* a_placeholder = c_placeholder && c_placeholder->asset_id.has_value() ? rp.find_asset(*c_placeholder->asset_id) : nullptr;
+            const MediaAsset* a_pathmatch = c_pathmatch && c_pathmatch->asset_id.has_value() ? rp.find_asset(*c_pathmatch->asset_id) : nullptr;
+            const MediaAsset* a_audio = c_zero && c_zero->asset_id.has_value() ? rp.find_asset(*c_zero->asset_id) : nullptr;
+            auto same_path = [](const std::string& a, const fs::path& b) -> bool {
+                std::error_code ec;
+                const auto ca = fs::weakly_canonical(utf8_to_path(a), ec);
+                return !ec && ca == fs::weakly_canonical(b, ec);
+            };
+            const bool relink_ok = a_relink && same_path(a_relink->path, relink_media) &&
+                a_relink->extra_fields.value("capcutSource", nlohmann::json::object()).value("localMaterialId", "") == "reg-video-1" &&
+                a_relink->extra_fields.at("capcutSource").value("materialKind", "") == "videos" &&
+                !find_warning(relinked.report, "missing_media", "s-relink");
+            const bool placeholder_ok = a_placeholder && a_placeholder->kind == MediaKind::Image &&
+                same_path(a_placeholder->path, placeholder_media) &&
+                !find_warning(relinked.report, "missing_media", "s-placeholder");
+            const bool pathmatch_ok = a_pathmatch && c_pathmatch->kind == ClipKind::Video &&
+                a_pathmatch->kind == MediaKind::Video && same_path(a_pathmatch->path, pathmatch_media) &&
+                a_audio && a_audio->kind == MediaKind::Audio && c_zero && c_zero->kind == ClipKind::Audio;
+            const bool volume_ok = c_zero && c_zero->gain_db <= -60.0 && c_quarter &&
+                std::abs(c_quarter->gain_db - 20.0 * std::log10(0.25)) < 0.01;
+            const bool masks_and_fades_ok = !find_warning(relinked.report, "unsupported_audio_fade", "s-quarter", "fade-1") &&
+                c_quarter && std::abs(c_quarter->fade_out - 1.333333) < 1e-6 &&
+                find_warning(relinked.report, "unsupported_mask", "s-placeholder", "common-mask-2") != nullptr &&
+                relinked.report.value("featureMatrix", nlohmann::json::object()).value("common_masks", "unsupported") == "unsupported" &&
+                relinked.report.value("featureMatrix", nlohmann::json::object()).value("audio_fades", "") == "approximate";
+            const bool missing_report_ok = relinked.report.value("missingAssets", nlohmann::json::array()).size() == 1 &&
+                find_warning(relinked.report, "missing_media", "s-missing") != nullptr;
+
+            const nlohmann::json pkg = rp.extra_fields.value("capcutSource", nlohmann::json::object());
+            const nlohmann::json pmap = pkg.value("pathMap", nlohmann::json::object());
+            std::string saved_v_pathmatch;
+            for (const auto& v : pkg.value("document", nlohmann::json::object()).value("materials", nlohmann::json::object()).value("videos", nlohmann::json::array())) {
+                if (v.value("id", "") == "v-pathmatch") saved_v_pathmatch = v.value("path", "");
+            }
+            bool meta_file_paths_sanitized = pkg.value("metaInfo", nlohmann::json::object()).is_object();
+            if (meta_file_paths_sanitized) {
+                for (const auto& group : pkg.at("metaInfo").value("draft_materials", nlohmann::json::array())) {
+                    for (const auto& entry : group.value("value", nlohmann::json::array())) {
+                        const std::string fp = entry.value("file_Path", "");
+                        const bool looks_absolute = fs::path(utf8_to_path(fp)).is_absolute() ||
+                            (fp.size() > 2 && fp[1] == ':') || fp.rfind("\\\\", 0) == 0;
+                        if (looks_absolute && !pmap.contains(fp)) meta_file_paths_sanitized = false;
+                    }
+                }
+            }
+            const bool privacy_ok = a_pathmatch && !pmap.empty() && !saved_v_pathmatch.empty() && saved_v_pathmatch != pathmatch_abs &&
+                pmap.contains(saved_v_pathmatch) && pmap.at(saved_v_pathmatch).value("assetId", "") == a_pathmatch->id &&
+                pmap.at(saved_v_pathmatch).value("locations", nlohmann::json::array()).is_array() &&
+                !pmap.at(saved_v_pathmatch).at("locations").empty() &&
+                pmap.at(saved_v_pathmatch).at("locations").at(0).value("target", "") == "document" &&
+                pkg.dump().find(relink_abs) == std::string::npos && pkg.dump().find(pathmatch_abs) == std::string::npos &&
+                pkg.dump().find(path_to_utf8(relink_media)) == std::string::npos &&
+                pkg.value("document", nlohmann::json::object()).value("custom_unknown_field", nlohmann::json()) == nested.at("custom_unknown_field") &&
+                meta_file_paths_sanitized;
+
+            const auto relink_roundtrip = parse_room(serialize_room(relinked.document));
+            const Clip* rt_zero = relink_roundtrip.project.find_clip("s-zero");
+            const bool mute_roundtrip_ok = rt_zero && rt_zero->gain_db == c_zero->gain_db;
+            check("CAPCUT_COMPAT_V2.native_registration_placeholder_mute_and_warnings",
+                  relink_ok && placeholder_ok && pathmatch_ok && volume_ok && mute_roundtrip_ok && masks_and_fades_ok &&
+                  missing_report_ok && privacy_ok && mask_ok && range_ok && fade_ok,
+                  "relink=" + std::to_string(relink_ok) + " placeholder=" + std::to_string(placeholder_ok) +
+                  " pathmatch=" + std::to_string(pathmatch_ok) + " vol=" + std::to_string(volume_ok) +
+                  " diag=" + std::to_string(masks_and_fades_ok) + " missing=" + std::to_string(missing_report_ok) +
+                  " privacy=" + std::to_string(privacy_ok) + " mask=" + std::to_string(mask_ok) +
+                  " range=" + std::to_string(range_ok) + " fade=" + std::to_string(fade_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V2.native_registration_placeholder_mute_and_warnings", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            const fs::path dir8 = fixtures / "capcut_8_7_meta_registration_multitimeline";
+            const std::string main8 = read_json(dir8 / "Timelines" / "project.json").value("main_timeline_id", "");
+            const nlohmann::json raw8 = read_json(dir8 / "Timelines" / utf8_to_path(main8) / "draft_content.json");
+            const nlohmann::json meta8 = read_json(dir8 / "draft_meta_info.json");
+            std::string raw_font_path;
+            size_t font_index = 0;
+            for (size_t i = 0; i < raw8.at("materials").at("texts").size(); ++i) {
+                const std::string candidate = raw8.at("materials").at("texts").at(i).value("font_path", "");
+                if (!candidate.empty() && raw_font_path.empty()) {
+                    raw_font_path = candidate;
+                    font_index = i;
+                }
+            }
+            const auto imp8 = import_capcut_project(path_to_generic_utf8(dir8));
+            const nlohmann::json pkg8 = imp8.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+            const nlohmann::json pmap8 = pkg8.value("pathMap", nlohmann::json::object());
+            const std::string saved_font_path = pkg8.value("document", nlohmann::json::object())
+                .value("materials", nlohmann::json::object()).value("texts", nlohmann::json::array()).at(font_index).value("font_path", "");
+            const nlohmann::json rt_pkg8 = parse_room(serialize_room(imp8.document)).project.extra_fields.value("capcutSource", nlohmann::json::object());
+            const bool font_privacy_ok = !raw_font_path.empty() && !saved_font_path.empty() && saved_font_path != raw_font_path &&
+                pmap8.contains(saved_font_path) && pkg8.dump().find(raw_font_path) == std::string::npos &&
+                path_map_locations_valid(pkg8, &raw8, &meta8) && rt_pkg8 == pkg8 &&
+                path_map_locations_valid(rt_pkg8, &raw8, &meta8);
+
+            const fs::path dir55 = fixtures / "jianying_5_5_audio_fade_beats_meta";
+            const nlohmann::json raw55 = read_json(dir55 / "draft_content.json");
+            const nlohmann::json meta55 = read_json(dir55 / "draft_meta_info.json");
+            const std::string raw_beats_path = raw55.at("materials").at("beats").at(0).at("ai_beats").value("beats_path", "");
+            const std::string raw_anim_cache_path = raw55.at("materials").at("material_animations").at(0).at("animations").at(0).value("path", "");
+            const auto imp55 = import_capcut_project(path_to_generic_utf8(dir55));
+            const nlohmann::json pkg55 = imp55.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+            const nlohmann::json pmap55 = pkg55.value("pathMap", nlohmann::json::object());
+            const std::string saved_beats_path = pkg55.at("document").at("materials").at("beats").at(0).at("ai_beats").value("beats_path", "");
+            const std::string saved_anim_cache_path = pkg55.at("document").at("materials").at("material_animations").at(0).at("animations").at(0).value("path", "");
+            const nlohmann::json rt_pkg55 = parse_room(serialize_room(imp55.document)).project.extra_fields.value("capcutSource", nlohmann::json::object());
+            const bool beats_privacy_ok = !raw_beats_path.empty() && !raw_anim_cache_path.empty() &&
+                saved_beats_path != raw_beats_path && saved_anim_cache_path != raw_anim_cache_path &&
+                pmap55.contains(saved_beats_path) && pmap55.contains(saved_anim_cache_path) &&
+                pkg55.dump().find(raw_beats_path) == std::string::npos &&
+                pkg55.dump().find(raw_anim_cache_path) == std::string::npos &&
+                path_map_locations_valid(pkg55, &raw55, &meta55) && rt_pkg55 == pkg55 &&
+                path_map_locations_valid(rt_pkg55, &raw55, &meta55);
+
+            const fs::path shared_root = tmp_dir / "capcut_v2_shared_asset";
+            const fs::path shared_media = shared_root / "Resources" / "shared.mp4";
+            write_text(shared_media, "shared-media-content");
+            const std::string shared_abs = path_to_generic_utf8(shared_media);
+            const nlohmann::json shared_draft = {
+                {"name", "Shared Asset"}, {"fps", 30},
+                {"font_path", "Resources/fonts/relative-only.ttf"},
+                {"materials", {{"videos", nlohmann::json::array({
+                    {{"id", "v-shared-a"}, {"type", "video"}, {"path", shared_abs}, {"local_material_id", "loc-a"}, {"duration", 3000000}},
+                    {{"id", "v-shared-b"}, {"type", "video"}, {"path", shared_abs}, {"local_material_id", "loc-b"}, {"duration", 3000000}}
+                })}}},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "t-shared"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-a"}, {"material_id", "v-shared-a"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}},
+                        {{"id", "seg-b"}, {"material_id", "v-shared-b"}, {"target_timerange", {{"start", 1000000}, {"duration", 1000000}}}}
+                    })}}
+                })}
+            };
+            write_text(shared_root / "draft_content.json", shared_draft.dump(2));
+            const auto shared_import = import_capcut_project(path_to_generic_utf8(shared_root));
+            const Clip* ca = shared_import.document.project.find_clip("seg-a");
+            const Clip* cb = shared_import.document.project.find_clip("seg-b");
+            const std::string asset_a_id = ca && ca->asset_id.has_value() ? *ca->asset_id : "";
+            const std::string asset_b_id = cb && cb->asset_id.has_value() ? *cb->asset_id : "";
+            const nlohmann::json shared_pkg = shared_import.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+            const nlohmann::json shared_pmap = shared_pkg.value("pathMap", nlohmann::json::object());
+            std::string token_a, token_b, ptr_a, ptr_b;
+            size_t idx_a = 0, idx_b = 1;
+            for (size_t i = 0; i < shared_draft.at("materials").at("videos").size(); ++i) {
+                const std::string mid = shared_draft.at("materials").at("videos").at(i).value("id", "");
+                const std::string saved_p = shared_pkg.at("document").at("materials").at("videos").at(i).value("path", "");
+                if (mid == "v-shared-a") { token_a = saved_p; idx_a = i; }
+                if (mid == "v-shared-b") { token_b = saved_p; idx_b = i; }
+            }
+            ptr_a = "/materials/videos/" + std::to_string(idx_a) + "/path";
+            ptr_b = "/materials/videos/" + std::to_string(idx_b) + "/path";
+            std::string loc_asset_a, loc_asset_b;
+            bool loc_a_found = false, loc_b_found = false;
+            if (!token_a.empty() && shared_pmap.contains(token_a) && shared_pmap.at(token_a).contains("locations")) {
+                for (const auto& loc : shared_pmap.at(token_a).at("locations")) {
+                    if (loc.value("target", "") != "document") continue;
+                    if (loc.value("pointer", "") == ptr_a) { loc_a_found = true; loc_asset_a = loc.value("assetId", ""); }
+                    if (loc.value("pointer", "") == ptr_b) { loc_b_found = true; loc_asset_b = loc.value("assetId", ""); }
+                }
+            }
+            const nlohmann::json rt_shared_pkg = parse_room(serialize_room(shared_import.document)).project.extra_fields.value("capcutSource", nlohmann::json::object());
+            const bool per_location_ok = !asset_a_id.empty() && !asset_b_id.empty() && asset_a_id != asset_b_id &&
+                !token_a.empty() && token_a == token_b && token_a != shared_abs &&
+                shared_pmap.contains(token_a) && shared_pmap.at(token_a).value("assetId", nlohmann::json()).is_string() &&
+                loc_a_found && loc_b_found && loc_asset_a == asset_a_id && loc_asset_b == asset_b_id && loc_asset_a != loc_asset_b &&
+                shared_pkg.dump().find(shared_abs) == std::string::npos &&
+                shared_pkg.at("document").value("font_path", "") == "Resources/fonts/relative-only.ttf" &&
+                !shared_pmap.contains("Resources/fonts/relative-only.ttf") &&
+                rt_shared_pkg == shared_pkg && path_map_locations_valid(rt_shared_pkg, &shared_draft, nullptr);
+
+            check("CAPCUT_COMPAT_V2.native_path_field_privacy_and_per_location_asset_mapping",
+                  font_privacy_ok && beats_privacy_ok && per_location_ok,
+                  "font=" + std::to_string(font_privacy_ok) + " beats=" + std::to_string(beats_privacy_ok) +
+                  " perLoc=" + std::to_string(per_location_ok) +
+                  " ids=(" + loc_asset_a + "," + loc_asset_b + ") expected=(" + asset_a_id + "," + asset_b_id + ")");
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V2.native_path_field_privacy_and_per_location_asset_mapping", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            std::error_code fixture_ec;
+            size_t fixture_dirs = 0;
+            bool all_ok = !fixtures.empty();
+            for (const auto& entry : fs::directory_iterator(fixtures, fixture_ec)) {
+                if (!entry.is_directory(fixture_ec)) continue;
+                ++fixture_dirs;
+                const fs::path dir = entry.path();
+                if (!is_capcut_project_path(path_to_generic_utf8(dir))) {
+                    all_ok = false;
+                    continue;
+                }
+                const auto imported = import_capcut_project(path_to_generic_utf8(dir));
+                const auto& pkg = imported.document.project.extra_fields.value("capcutSource", nlohmann::json::object());
+                const std::string expected_variant = imported.report.value("variant", std::string("missing"));
+                all_ok = all_ok && pkg.value("schemaVersion", 0) == 1 && pkg.value("document", nlohmann::json()).is_object() &&
+                    imported.report.value("rawPreservedCount", 0) > 0 &&
+                    (expected_variant == "cc" || expected_variant == "lv") &&
+                    pkg.value("variant", "") == expected_variant;
+                if (entry.path().filename() == "kf_ken_burns_scale_volume") {
+                    const std::string root_prefix = path_to_generic_utf8(dir) + "/";
+                    bool placeholder_expanded = imported.document.project.assets.size() == 3 &&
+                        !imported.report.value("missingAssets", nlohmann::json::array()).empty();
+                    for (const auto& asset : imported.document.project.assets) {
+                        if (asset.path.rfind(root_prefix, 0) != 0 || asset.path.find("##") != std::string::npos) {
+                            placeholder_expanded = false;
+                        }
+                    }
+                    all_ok = all_ok && placeholder_expanded;
+                }
+            }
+            all_ok = all_ok && fixture_dirs == 10;
+            check("CAPCUT_COMPAT_V2.native_all_10_public_fixtures_import_and_preserve", all_ok,
+                  "fixtures=" + std::to_string(fixture_dirs));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V2.native_all_10_public_fixtures_import_and_preserve", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            DecoderPool dry_pool(2);
+            McpEngine dry_engine(dry_pool, gpu);
+            Project sentinel = Project::make_default();
+            sentinel.width = 1234;
+            sentinel.extra_fields["capcutDryRunSentinel"] = "keep";
+            dry_engine.load_project(sentinel);
+            SavedDocument before_doc;
+            before_doc.project = dry_engine.snapshot_project();
+            const std::string before_serialized = serialize_room(before_doc);
+            const fs::path fixture_dir = fixtures / "capcut_8_7_meta_registration_multitimeline";
+            const std::string nested_main = read_json(fixture_dir / "Timelines" / "project.json").value("main_timeline_id", "");
+            const fs::path nested_source = fixture_dir / "Timelines" / utf8_to_path(nested_main) / "draft_content.json";
+            const std::string source_before = read_bytes(nested_source);
+            const auto dry1 = dry_engine.call_tool("open_project", {{"path", path_to_generic_utf8(fixture_dir)}, {"dryRun", true}});
+            const auto dry2 = dry_engine.call_tool("open_project", {{"path", path_to_generic_utf8(fixtures / "jianying_9_0_draft_info_primary")}, {"dryRun", true}});
+            SavedDocument after_doc;
+            after_doc.project = dry_engine.snapshot_project();
+            const nlohmann::json dry1_json = nlohmann::json::parse(dry1.at("content").at(0).at("text").get<std::string>());
+            const nlohmann::json dry2_json = nlohmann::json::parse(dry2.at("content").at(0).at("text").get<std::string>());
+            const bool dry_ok = !dry1.value("isError", true) && !dry2.value("isError", true) &&
+                serialize_room(after_doc) == before_serialized && read_bytes(nested_source) == source_before &&
+                dry1_json.at("importReport").value("captionCount", 0) == 1 &&
+                dry1_json.at("importReport").value("variant", "") == "cc" &&
+                dry2_json.at("importReport").value("variant", "") == "lv" &&
+                dry2_json.at("importReport").value("appVersion", "") == "9.0.0";
+            check("CAPCUT_COMPAT_V2.native_dry_run_preserves_active_project_and_sources", dry_ok);
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V2.native_dry_run_preserves_active_project_and_sources", false, std::string("exception: ") + e.what());
+        }
+
+        // Task 3 real fixtures: scale keyframes, local Bezier handles and room roundtrip.
+        try {
+            const fs::path dir = fixtures / "kf_ken_burns_scale_volume";
+            const nlohmann::json raw = read_json(dir / "draft_content.json");
+            std::string seg1_id, seg2_id, track_id;
+            for (const auto& t : raw.at("tracks")) {
+                if (t.value("type", "") == "video") {
+                    track_id = t.value("id", "");
+                    seg1_id = t.at("segments").at(0).value("id", "");
+                    seg2_id = t.at("segments").at(1).value("id", "");
+                }
+            }
+            const auto imported = import_capcut_project(path_to_generic_utf8(dir));
+            const auto& project = imported.document.project;
+            const Clip* c1 = project.find_clip(seg1_id);
+            const Clip* c2 = project.find_clip(seg2_id);
+            bool tracks_ok = c1 && c2 && c2->start > 0.7 &&
+                c1->keyframes.has_value() && c2->keyframes.has_value() &&
+                c1->keyframes->count("scale_x") && c1->keyframes->count("scale_y") &&
+                c2->keyframes->count("scale_x") && c2->keyframes->count("scale_y");
+            double h_out_x = 0.0, h_out_y = 0.0, h_in_x = 0.0, h_in_y = 0.0;
+            if (tracks_ok) {
+                const auto& tx1 = c1->keyframes->at("scale_x");
+                const auto& tx2 = c2->keyframes->at("scale_x");
+                tracks_ok = tracks_ok && tx1.size() == 2 && tx2.size() == 2 &&
+                    std::abs(tx1.at(0).time - 0.0) < 1e-12 && std::abs(tx1.at(1).time - 0.733333) < 1e-9 &&
+                    std::abs(tx2.at(1).time - 0.72) < 1e-12 &&
+                    std::abs(tx2.at(0).value - 1.5) < 1e-12 && std::abs(tx2.at(1).value - 1.0) < 1e-12 &&
+                    tx2.at(0).easing == "bezier" && tx2.at(0).handle_out.has_value() &&
+                    !tx2.at(0).handle_in.has_value() && !tx2.at(1).handle_out.has_value() &&
+                    tx2.at(1).handle_in.has_value();
+                if (tx2.at(0).handle_out.has_value()) {
+                    h_out_x = tx2.at(0).handle_out->at(0);
+                    h_out_y = tx2.at(0).handle_out->at(1);
+                }
+                if (tx2.at(1).handle_in.has_value()) {
+                    h_in_x = tx2.at(1).handle_in->at(0);
+                    h_in_y = tx2.at(1).handle_in->at(1);
+                }
+                tracks_ok = tracks_ok && std::abs(h_out_x - 0.32) < 1e-6 && std::abs(h_out_y - 0.94) < 1e-6 &&
+                    std::abs(h_in_x - 0.6) < 1e-6 && std::abs(h_in_y - 1.0) < 1e-6 &&
+                    std::abs(evaluate_clip_keyframe(*c2, "scale_x", 0.0, -1.0) - 1.5) < 1e-6 &&
+                    std::abs(evaluate_clip_keyframe(*c2, "scale_x", 0.72, -1.0) - 1.0) < 1e-6 &&
+                    std::abs(evaluate_clip_keyframe(*c2, "scale_x", 0.0, -1.0) - 1.5) < 1e-6;
+            }
+            const bool warnings_ok = !find_warning(imported.report, "unsupported_keyframes", seg1_id) &&
+                !find_warning(imported.report, "unsupported_keyframes", seg2_id) &&
+                imported.report.value("featureMatrix", nlohmann::json::object()).value("scale_keyframes", "") == "native";
+            const auto rt = parse_room(serialize_room(imported.document));
+            const Clip* rtc2 = rt.project.find_clip(seg2_id);
+            bool rt_ok = rtc2 && rtc2->keyframes.has_value() && c2->keyframes.has_value() &&
+                *rtc2->keyframes == *c2->keyframes &&
+                rt.project.extra_fields.value("capcutSource", nlohmann::json()) ==
+                    project.extra_fields.value("capcutSource", nlohmann::json::object()) &&
+                rtc2->extra_fields.value("capcutSource", nlohmann::json::object()).value("trackId", "") == track_id;
+            check("CAPCUT_COMPAT_V3.real_scale_keyframes_bezier_local_time_and_roundtrip",
+                  tracks_ok && warnings_ok && rt_ok,
+                  "tracks=" + std::to_string(tracks_ok) + " warn=" + std::to_string(warnings_ok) +
+                  " rt=" + std::to_string(rt_ok) + " h=(" + std::to_string(h_out_x) + "," + std::to_string(h_out_y) +
+                  "; " + std::to_string(h_in_x) + "," + std::to_string(h_in_y) + ")");
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.real_scale_keyframes_bezier_local_time_and_roundtrip", false, std::string("exception: ") + e.what());
+        }
+
+        // Task 3 real fixtures: cc Dissolve on next segment, circle mask, audio fade and source hashes.
+        try {
+            const auto tr_imp = import_capcut_project(path_to_generic_utf8(fixtures / "transition_dissolve_outgoing"));
+            const nlohmann::json tr_raw = read_json(fixtures / "transition_dissolve_outgoing" / "draft_content.json");
+            const std::string tr_seg1 = tr_raw.at("tracks").at(0).at("segments").at(0).value("id", "");
+            const std::string tr_seg2 = tr_raw.at("tracks").at(0).at("segments").at(1).value("id", "");
+            const Clip* tr_out = tr_imp.document.project.find_clip(tr_seg1);
+            const Clip* tr_next = tr_imp.document.project.find_clip(tr_seg2);
+            const bool transition_ok = tr_out && tr_next && !tr_out->transition_in.has_value() &&
+                tr_next->transition_in.has_value() && tr_next->transition_in->kind == TransitionKind::Dissolve &&
+                std::abs(tr_next->transition_in->duration - 0.466666) < 1e-9 &&
+                !find_warning(tr_imp.report, "unsupported_transition", tr_seg1) &&
+                !find_warning(tr_imp.report, "unsupported_transition", tr_seg2) &&
+                tr_imp.report.value("featureMatrix", nlohmann::json::object()).value("transitions", "") == "approximate" &&
+                tr_imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("transitions", 0) == 1;
+
+            const auto mask_imp = import_capcut_project(path_to_generic_utf8(fixtures / "mask_circle_common_mask_and_vintage_filter"));
+            const nlohmann::json mask_raw = read_json(fixtures / "mask_circle_common_mask_and_vintage_filter" / "draft_content.json");
+            const std::string mask_id = mask_raw.at("materials").at("common_mask").at(0).value("id", "");
+            const std::string mask_seg_id = mask_raw.at("tracks").at(0).at("segments").at(0).value("id", "");
+            const Clip* mask_clip = mask_imp.document.project.find_clip(mask_seg_id);
+            bool mask_ok = mask_clip && mask_clip->masks.has_value() && mask_clip->masks->size() == 1;
+            if (mask_ok) {
+                const auto& m = mask_clip->masks->at(0);
+                mask_ok = m.id == mask_id && m.enabled && m.shape == MaskShape::Circle &&
+                    std::abs(m.width - 0.5) < 1e-9 && std::abs(m.height - 0.28) < 1e-9 &&
+                    std::abs(m.x - 0.5) < 1e-12 && std::abs(m.y - 0.5) < 1e-12 &&
+                    std::abs(m.rotation) < 1e-12 && std::abs(m.feather) < 1e-12 && std::abs(m.corners) < 1e-12 &&
+                    !m.keep_outside;
+            }
+            const auto& mask_fm = mask_imp.report.value("featureMatrix", nlohmann::json::object());
+            mask_ok = mask_ok && !find_warning(mask_imp.report, "unsupported_mask", mask_seg_id, mask_id) &&
+                mask_fm.value("common_mask", "") == "approximate" && mask_fm.value("masks", "") == "unsupported" &&
+                mask_fm.value("common_masks", "") == "unsupported" &&
+                mask_fm.value("mask_geometry_keyframes", "") == "unverified";
+
+            const auto fade_imp = import_capcut_project(path_to_generic_utf8(fixtures / "jianying_5_5_audio_fade_beats_meta"));
+            const nlohmann::json fade_raw = read_json(fixtures / "jianying_5_5_audio_fade_beats_meta" / "draft_content.json");
+            const std::string fade_id = fade_raw.at("materials").at("audio_fades").at(0).value("id", "");
+            std::string fade_seg_id;
+            for (const auto& t : fade_raw.at("tracks")) {
+                if (t.value("type", "") != "audio") continue;
+                for (const auto& s : t.at("segments")) {
+                    for (const auto& r : s.value("extra_material_refs", nlohmann::json::array())) {
+                        if (r.is_string() && r.get<std::string>() == fade_id) fade_seg_id = s.value("id", "");
+                    }
+                }
+            }
+            const Clip* fade_clip = fade_imp.document.project.find_clip(fade_seg_id);
+            const bool fade_ok = fade_clip && std::abs(fade_clip->fade_in - 0.0) < 1e-12 &&
+                std::abs(fade_clip->fade_out - 1.333333) < 1e-9 &&
+                fade_clip->fade_in_curve.value_or(FadeCurve::EaseIn) == FadeCurve::Linear &&
+                fade_clip->fade_out_curve.value_or(FadeCurve::EaseIn) == FadeCurve::Linear &&
+                !find_warning(fade_imp.report, "unsupported_audio_fade", fade_seg_id, fade_id) &&
+                fade_imp.report.value("featureMatrix", nlohmann::json::object()).value("audio_fades", "") == "approximate" &&
+                !find_warning(fade_imp.report, "unverified_speed_curve", fade_seg_id);
+
+            const auto tr_rt = parse_room(serialize_room(tr_imp.document));
+            const auto mask_rt = parse_room(serialize_room(mask_imp.document));
+            const auto fade_rt = parse_room(serialize_room(fade_imp.document));
+            const Clip* rt_tr_next = tr_rt.project.find_clip(tr_seg2);
+            const Clip* rt_mask = mask_rt.project.find_clip(mask_seg_id);
+            const Clip* rt_fade = fade_rt.project.find_clip(fade_seg_id);
+            const bool rt_ok = rt_tr_next && tr_next->transition_in.has_value() && rt_tr_next->transition_in.has_value() &&
+                *rt_tr_next->transition_in == *tr_next->transition_in &&
+                rt_mask && mask_clip->masks.has_value() && rt_mask->masks.has_value() &&
+                *rt_mask->masks == *mask_clip->masks &&
+                rt_fade && std::abs(rt_fade->fade_out - 1.333333) < 1e-9 &&
+                rt_fade->fade_out_curve.value_or(FadeCurve::EaseIn) == FadeCurve::Linear &&
+                rt_fade->extra_fields.value("capcutSource", nlohmann::json::object()).value("segmentId", "") == fade_seg_id;
+
+            const fs::path manifest_path = fixtures.parent_path() / "manifest.json";
+            const nlohmann::json manifest = read_json(manifest_path);
+            size_t hash_checked = 0, hash_bad = 0;
+            for (const auto& fixture : manifest.value("fixtures", nlohmann::json::array())) {
+                for (const auto& file : fixture.value("files", nlohmann::json::array())) {
+                    const fs::path fp = fixtures.parent_path() / utf8_to_path(file.value("path", ""));
+                    ++hash_checked;
+                    if (compute_file_sha256_hex(path_to_generic_utf8(fp)) != file.value("sha256", "")) ++hash_bad;
+                }
+            }
+            const bool hashes_ok = hash_checked == 17 && hash_bad == 0;
+            check("CAPCUT_COMPAT_V3.real_dissolve_circle_mask_audio_fade_and_source_hashes",
+                  transition_ok && mask_ok && fade_ok && rt_ok && hashes_ok,
+                  "tr=" + std::to_string(transition_ok) + " mask=" + std::to_string(mask_ok) +
+                  " fade=" + std::to_string(fade_ok) + " rt=" + std::to_string(rt_ok) +
+                  " hashes=" + std::to_string(hash_checked) + "/" + std::to_string(hash_bad));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.real_dissolve_circle_mask_audio_fade_and_source_hashes", false, std::string("exception: ") + e.what());
+        }
+
+        // Task 3 synthetic mapping tests (synthetic drafts are logic tests, NOT real UI evidence).
+        try {
+            const fs::path root = tmp_dir / "capcut_v3_synth_alpha_tr";
+            const std::string media_path = path_to_generic_utf8(root / "fake.mp4");
+            write_text(root / "fake.mp4", "synthetic-video-bytes");
+            const auto line_kf = [](const std::string& id, double t_us, double val) {
+                return nlohmann::json({
+                    {"id", id}, {"curveType", "Line"}, {"time_offset", t_us}, {"values", nlohmann::json::array({val})},
+                    {"left_control", {{"x", 0.0}, {"y", 0.0}}}, {"right_control", {{"x", 0.0}, {"y", 0.0}}}
+                });
+            };
+            const nlohmann::json draft = {
+                {"name", "Synthetic Alpha and Transition Logic"}, {"fps", 30},
+                {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}},
+                {"canvas_config", {{"width", 1920}, {"height", 1080}}},
+                {"materials", {
+                    {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", media_path}, {"duration", 40000000}, {"width", 1920}, {"height", 1080}}})},
+                    {"transitions", nlohmann::json::array({
+                        {{"id", "tr-diss"}, {"type", "transition"}, {"name", "Dissolve"}, {"effect_id", "6724846004274729480"}, {"resource_id", "6724846004274729480"}, {"duration", 500000}},
+                        {{"id", "tr-name-only"}, {"type", "transition"}, {"name", "Dissolve"}, {"effect_id", "999999"}, {"resource_id", "999999"}, {"duration", 500000}}
+                    })}
+                }},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "t1"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-alpha"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}},
+                         {"clip", {{"alpha", 0.4}, {"scale", {{"x", 1.0}, {"y", 1.0}}}}}},
+                        {{"id", "seg-kfa"}, {"material_id", "v1"}, {"target_timerange", {{"start", 4000000}, {"duration", 4000000}}},
+                         {"clip", {{"alpha", 1.0}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "kf-alpha"}, {"property_type", "KFTypeAlpha"}, {"keyframe_list", nlohmann::json::array({line_kf("a0", 0, 0.2), line_kf("a1", 1000000, 0.8)})}},
+                             {{"id", "kf-vol"}, {"property_type", "KFTypeVolume"}, {"keyframe_list", nlohmann::json::array({line_kf("v0", 0, 1.0), line_kf("v1", 1000000, 0.2)})}},
+                             {{"id", "kf-uni"}, {"property_type", "UNIFORM_SCALE"}, {"keyframe_list", nlohmann::json::array({line_kf("u0", 0, 1.0), line_kf("u1", 1000000, 1.5)})}}
+                         })}},
+                        {{"id", "seg-gap-out"}, {"material_id", "v1"}, {"target_timerange", {{"start", 8000000}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array({"tr-diss"})}},
+                        {{"id", "seg-gap-next"}, {"material_id", "v1"}, {"target_timerange", {{"start", 12000000}, {"duration", 2000000}}}},
+                        {{"id", "seg-adj-out"}, {"material_id", "v1"}, {"target_timerange", {{"start", 14000000}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array({"tr-diss"})}},
+                        {{"id", "seg-adj-next"}, {"material_id", "v1"}, {"target_timerange", {{"start", 16000000}, {"duration", 2000000}}}},
+                        {{"id", "seg-t1-tail"}, {"material_id", "v1"}, {"target_timerange", {{"start", 18000000}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array({"tr-diss"})}},
+                        {{"id", "seg-name-only-out"}, {"material_id", "v1"}, {"target_timerange", {{"start", 22000000}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array({"tr-name-only"})}}
+                    })}},
+                    {{"id", "t2"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-t2-head"}, {"material_id", "v1"}, {"target_timerange", {{"start", 20000000}, {"duration", 2000000}}}},
+                        {{"id", "seg-bad-alpha"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}}, {"clip", {{"alpha", 1.4}}}}
+                    })}}
+                })}
+            };
+            write_text(root / "draft_content.json", draft.dump(2));
+            const auto imp = import_capcut_project(path_to_generic_utf8(root));
+            const auto& project = imp.document.project;
+            const Clip* ca = project.find_clip("seg-alpha");
+            const bool alpha_ok = ca && ca->keyframes.has_value() && ca->keyframes->count("opacity") &&
+                ca->keyframes->at("opacity").size() == 1 &&
+                std::abs(ca->keyframes->at("opacity").at(0).time - 0.0) < 1e-12 &&
+                std::abs(ca->keyframes->at("opacity").at(0).value - 0.4) < 1e-12 &&
+                std::abs(evaluate_clip_keyframe(*ca, "opacity", 0.0, 1.0) - 0.4) < 1e-12 &&
+                std::abs(evaluate_clip_keyframe(*ca, "opacity", 2.0, 1.0) - 0.4) < 1e-12 &&
+                !find_warning(imp.report, "unsupported_opacity", "seg-alpha") &&
+                imp.report.value("featureMatrix", nlohmann::json::object()).value("opacity", "") == "approximate";
+
+            const Clip* ck = project.find_clip("seg-kfa");
+            const bool kfa_ok = ck && ck->keyframes.has_value() && ck->keyframes->count("opacity") &&
+                ck->keyframes->at("opacity").size() == 2 &&
+                std::abs(ck->keyframes->at("opacity").at(1).value - 0.8) < 1e-12 &&
+                !ck->keyframes->count("volume") && std::abs(ck->gain_db) < 1e-9 &&
+                !ck->keyframes->count("scale") &&
+                find_warning(imp.report, "unverified_keyframe_property", "seg-kfa") != nullptr &&
+                !find_warning(imp.report, "unsupported_keyframes", "seg-kfa");
+
+            const Clip* gap_next = project.find_clip("seg-gap-next");
+            const Clip* adj_out = project.find_clip("seg-adj-out");
+            const Clip* adj_next = project.find_clip("seg-adj-next");
+            const Clip* t1_tail = project.find_clip("seg-t1-tail");
+            const Clip* t2_head = project.find_clip("seg-t2-head");
+            const Clip* name_next = project.find_clip("seg-name-only-out");
+            const bool trans_ok = gap_next && adj_out && adj_next && t1_tail && t2_head && name_next &&
+                !gap_next->transition_in.has_value() && !adj_out->transition_in.has_value() &&
+                adj_next->transition_in.has_value() && adj_next->transition_in->kind == TransitionKind::Dissolve &&
+                std::abs(adj_next->transition_in->duration - 0.5) < 1e-12 &&
+                !t2_head->transition_in.has_value() && !name_next->transition_in.has_value() &&
+                find_warning(imp.report, "unsupported_transition", "seg-gap-out") != nullptr &&
+                find_warning(imp.report, "unsupported_transition", "seg-t1-tail") != nullptr &&
+                find_warning(imp.report, "unsupported_transition", "seg-name-only-out") != nullptr &&
+                !find_warning(imp.report, "unsupported_transition", "seg-adj-out");
+
+            const Clip* bad_alpha = project.find_clip("seg-bad-alpha");
+            const bool bad_alpha_ok = bad_alpha && (!bad_alpha->keyframes.has_value() || !bad_alpha->keyframes->count("opacity")) &&
+                find_warning(imp.report, "invalid_opacity", "seg-bad-alpha") != nullptr;
+
+            const auto rt = parse_room(serialize_room(imp.document));
+            const Clip* rt_ca = rt.project.find_clip("seg-alpha");
+            const Clip* rt_adj = rt.project.find_clip("seg-adj-next");
+            const bool rt_ok = rt_ca && ca->keyframes.has_value() && rt_ca->keyframes.has_value() &&
+                *rt_ca->keyframes == *ca->keyframes && rt_adj && rt_adj->transition_in.has_value() &&
+                rt_adj->transition_in->kind == TransitionKind::Dissolve &&
+                rt.project.extra_fields.value("capcutSource", nlohmann::json()) ==
+                    project.extra_fields.value("capcutSource", nlohmann::json::object()) &&
+                project.extra_fields.value("capcutSource", nlohmann::json::object()).at("document").at("tracks") ==
+                    draft.at("tracks");
+
+            // lv variant with identical Dissolve payload must not be mapped by ID/name alone.
+            const fs::path lv_root = tmp_dir / "capcut_v3_synth_lv_transition";
+            const std::string lv_media = path_to_generic_utf8(lv_root / "fake.mp4");
+            write_text(lv_root / "fake.mp4", "synthetic-lv-video-bytes");
+            nlohmann::json lv_draft = draft;
+            lv_draft["name"] = "Synthetic lv Dissolve Boundary";
+            lv_draft["platform"] = {{"app_source", "lv"}, {"app_version", "5.5.0"}};
+            lv_draft["materials"]["videos"].at(0)["path"] = lv_media;
+            lv_draft["materials"]["transitions"] = nlohmann::json::array({
+                {{"id", "tr-diss"}, {"type", "transition"}, {"name", "Dissolve"}, {"effect_id", "6724846004274729480"}, {"resource_id", "6724846004274729480"}, {"duration", 466666}}
+            });
+            lv_draft["tracks"] = nlohmann::json::array({
+                {{"id", "lv-t"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "lv-a"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 1000000}}}, {"extra_material_refs", nlohmann::json::array({"tr-diss"})}},
+                    {{"id", "lv-b"}, {"material_id", "v1"}, {"target_timerange", {{"start", 1000000}, {"duration", 1000000}}}}
+                })}}
+            });
+            write_text(lv_root / "draft_content.json", lv_draft.dump(2));
+            const auto lv_imp = import_capcut_project(path_to_generic_utf8(lv_root));
+            const Clip* lv_b = lv_imp.document.project.find_clip("lv-b");
+            const bool lv_ok = lv_b && !lv_b->transition_in.has_value() &&
+                find_warning(lv_imp.report, "unsupported_transition", "lv-a", "tr-diss") != nullptr;
+
+            check("CAPCUT_COMPAT_V3.synthetic_alpha_keyframes_and_transition_evidence",
+                  alpha_ok && kfa_ok && trans_ok && bad_alpha_ok && rt_ok && lv_ok,
+                  "alpha=" + std::to_string(alpha_ok) + " kfa=" + std::to_string(kfa_ok) +
+                  " trans=" + std::to_string(trans_ok) + " badAlpha=" + std::to_string(bad_alpha_ok) +
+                  " rt=" + std::to_string(rt_ok) + " lv=" + std::to_string(lv_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.synthetic_alpha_keyframes_and_transition_evidence", false, std::string("exception: ") + e.what());
+        }
+
+        // Task 3 synthetic degraded-curve, non-zero mask center, fade-type and speed-curve diagnostics.
+        try {
+            const fs::path root = tmp_dir / "capcut_v3_synth_degraded";
+            const std::string vpath = path_to_generic_utf8(root / "fake.mp4");
+            const std::string apath = path_to_generic_utf8(root / "fake.mp3");
+            write_text(root / "fake.mp4", "synthetic-degraded-video");
+            write_text(root / "fake.mp3", "synthetic-degraded-audio");
+            const auto curve_kf = [](const std::string& id, double t_us, double val, const std::string& curve,
+                                     double lx, double rx) {
+                return nlohmann::json({
+                    {"id", id}, {"curveType", curve}, {"time_offset", t_us}, {"values", nlohmann::json::array({val})},
+                    {"left_control", {{"x", lx}, {"y", 0.1}}}, {"right_control", {{"x", rx}, {"y", 0.2}}}
+                });
+            };
+            const nlohmann::json draft = {
+                {"name", "Synthetic Degraded Logic"}, {"fps", 30},
+                {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}},
+                {"materials", {
+                    {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", vpath}, {"duration", 20000000}, {"width", 1280}, {"height", 720}}})},
+                    {"audios", nlohmann::json::array({{{"id", "a1"}, {"type", "extract_music"}, {"path", apath}, {"duration", 20000000}}})},
+                    {"common_mask", nlohmann::json::array({
+                        {{"id", "cm-offset"}, {"type", "mask"}, {"resource_type", "circle"},
+                         {"config", {{"width", 0.4}, {"height", 0.6}, {"centerX", 0.25}, {"centerY", -0.1}, {"rotation", 12.5}, {"feather", 0.03}, {"roundCorner", 0.04}, {"invert", true}}}},
+                        {{"id", "cm-heart"}, {"type", "mask"}, {"resource_type", "heart"},
+                         {"config", {{"width", 0.4}, {"height", 0.4}, {"centerX", 0.0}, {"centerY", 0.0}}}}
+                    })},
+                    {"audio_fades", nlohmann::json::array({
+                        {{"id", "af-bad-type"}, {"type", "audio_fade"}, {"fade_in_duration", 200000}, {"fade_out_duration", 300000}, {"fade_type", 2}},
+                        {{"id", "af-neg"}, {"type", "audio_fade"}, {"fade_in_duration", -1000}, {"fade_out_duration", 100000}, {"fade_type", 0}}
+                    })},
+                    {"speeds", nlohmann::json::array({
+                        {{"id", "sp-curve"}, {"type", "speed"}, {"mode", 1}, {"speed", 1.0}, {"curve_speed", {{"speed_points", nlohmann::json::array({{{"x", 0}, {"y", 1}}, {{"x", 1}, {"y", 2}}})}}}},
+                        {{"id", "sp-mode0-curve"}, {"type", "speed"}, {"mode", 0}, {"speed", 1.0}, {"curve_speed", {{"points", nlohmann::json::array({1, 2})}}}},
+                        {{"id", "sp-const"}, {"type", "speed"}, {"mode", 0}, {"speed", 1.0}, {"curve_speed", nullptr}}
+                    })}
+                }},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "tv"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-kf-bad"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "kf-sx"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({
+                                 curve_kf("p2", 400000, 2.0, "Line", 0, 0),
+                                 {{"id", "bad-neg"}, {"curveType", "Line"}, {"time_offset", -50}, {"values", nlohmann::json::array({9.0})}},
+                                 {{"id", "bad-val"}, {"curveType", "Line"}, {"time_offset", 100}, {"values", nlohmann::json::array({"nan"})}},
+                                 curve_kf("p0", 0, 1.0, "FreeCurveInOut", 0, 100000),
+                                 curve_kf("p1", 200000, 1.0, "FreeCurveInOut", -100000, 50000)
+                             })}},
+                             {{"id", "kf-sy"}, {"property_type", "KFTypeScaleY"}, {"keyframe_list", nlohmann::json::array({
+                                 {{"id", "only-bad"}, {"curveType", "Line"}, {"time_offset", "bad"}, {"values", nlohmann::json::array({1.0})}}
+                             })}}
+                         })}},
+                        {{"id", "seg-kf-unknown-curve"}, {"material_id", "v1"}, {"target_timerange", {{"start", 20000000}, {"duration", 2000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "kf-sx-unknown-curve"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({
+                                 curve_kf("u0", 0, 1.0, "UnknownCurve", 0, 100), curve_kf("u1", 500000, 2.0, "UnknownCurve", -100, 0)
+                             })}}
+                         })}},
+                        {{"id", "seg-mask-offset"}, {"material_id", "v1"}, {"target_timerange", {{"start", 5000000}, {"duration", 4000000}}},
+                         {"enable_video_mask", false}, {"extra_material_refs", nlohmann::json::array({"cm-offset", "cm-heart"})}},
+                        {{"id", "seg-speed"}, {"material_id", "v1"}, {"target_timerange", {{"start", 10000000}, {"duration", 4000000}}},
+                         {"speed", 1.25}, {"extra_material_refs", nlohmann::json::array({"sp-curve", "sp-mode0-curve"})}},
+                        {{"id", "seg-speed-const"}, {"material_id", "v1"}, {"target_timerange", {{"start", 15000000}, {"duration", 4000000}}},
+                         {"extra_material_refs", nlohmann::json::array({"sp-const"})}}
+                    })}},
+                    {{"id", "ta"}, {"type", "audio"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-fade-bad"}, {"material_id", "a1"}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}},
+                         {"extra_material_refs", nlohmann::json::array({"af-bad-type", "af-neg"})}}
+                    })}}
+                })}
+            };
+            write_text(root / "draft_content.json", draft.dump(2));
+            const auto imp = import_capcut_project(path_to_generic_utf8(root));
+            const auto& project = imp.document.project;
+            const Clip* ck = project.find_clip("seg-kf-bad");
+            bool kf_ok = ck && ck->keyframes.has_value() && ck->keyframes->count("scale_x") &&
+                ck->keyframes->at("scale_x").size() == 3 && !ck->keyframes->count("scale_y") &&
+                find_warning(imp.report, "invalid_keyframe_points", "seg-kf-bad") != nullptr &&
+                find_warning(imp.report, "keyframe_curve_linear_fallback", "seg-kf-bad") != nullptr &&
+                find_warning(imp.report, "unsupported_keyframes", "seg-kf-bad") != nullptr;
+            if (kf_ok) {
+                const auto& pts = ck->keyframes->at("scale_x");
+                for (const auto& p : pts) {
+                    if (!std::isfinite(p.time) || !std::isfinite(p.value)) kf_ok = false;
+                    if (p.handle_out.has_value() && (!std::isfinite(p.handle_out->at(0)) || !std::isfinite(p.handle_out->at(1)))) kf_ok = false;
+                    if (p.handle_in.has_value() && (!std::isfinite(p.handle_in->at(0)) || !std::isfinite(p.handle_in->at(1)))) kf_ok = false;
+                }
+                kf_ok = kf_ok && std::abs(pts.at(0).time - 0.0) < 1e-12 && std::abs(pts.at(1).time - 0.2) < 1e-12 &&
+                    std::abs(pts.at(2).time - 0.4) < 1e-12 &&
+                    !pts.at(0).handle_out.has_value() && !pts.at(1).handle_in.has_value() &&
+                    pts.at(0).easing == "linear";
+            }
+
+            const Clip* unk = project.find_clip("seg-kf-unknown-curve");
+            if (kf_ok) {
+                kf_ok = unk && unk->keyframes.has_value() && unk->keyframes->count("scale_x") &&
+                    unk->keyframes->at("scale_x").size() == 2 &&
+                    unk->keyframes->at("scale_x").at(0).easing == "linear" &&
+                    !unk->keyframes->at("scale_x").at(0).handle_out.has_value() &&
+                    find_warning(imp.report, "keyframe_curve_linear_fallback", "seg-kf-unknown-curve") != nullptr;
+            }
+
+            const Clip* cm = project.find_clip("seg-mask-offset");
+            bool mask_ok = cm && cm->masks.has_value() && cm->masks->size() == 1;
+            if (mask_ok) {
+                const auto& m = cm->masks->at(0);
+                mask_ok = m.id == "cm-offset" && !m.enabled && m.shape == MaskShape::Circle &&
+                    std::abs(m.x - 0.5) < 1e-12 && std::abs(m.y - 0.5) < 1e-12 &&
+                    std::abs(m.width - 0.4) < 1e-12 && std::abs(m.height - 0.6) < 1e-12 &&
+                    std::abs(m.rotation - 12.5) < 1e-12 && std::abs(m.feather - 0.03) < 1e-12 &&
+                    std::abs(m.corners - 0.04) < 1e-12 && m.keep_outside;
+            }
+            mask_ok = mask_ok && find_warning(imp.report, "unverified_mask_center", "seg-mask-offset", "cm-offset") != nullptr &&
+                find_warning(imp.report, "unsupported_mask", "seg-mask-offset", "cm-heart") != nullptr &&
+                !find_warning(imp.report, "unsupported_mask", "seg-mask-offset", "cm-offset");
+
+            const Clip* fade = project.find_clip("seg-fade-bad");
+            const bool fade_ok = fade && std::abs(fade->fade_in) < 1e-12 && std::abs(fade->fade_out) < 1e-12 &&
+                find_warning(imp.report, "unsupported_audio_fade", "seg-fade-bad", "af-bad-type") != nullptr &&
+                find_warning(imp.report, "unsupported_audio_fade", "seg-fade-bad", "af-neg") != nullptr;
+
+            const Clip* sp = project.find_clip("seg-speed");
+            const Clip* spc = project.find_clip("seg-speed-const");
+            const bool speed_ok = sp && spc && !sp->ramp.has_value() && std::abs(sp->speed - 1.25) < 1e-12 &&
+                find_warning(imp.report, "unverified_speed_curve", "seg-speed", "sp-curve") != nullptr &&
+                find_warning(imp.report, "unverified_speed_curve", "seg-speed", "sp-mode0-curve") != nullptr &&
+                !find_warning(imp.report, "unverified_speed_curve", "seg-speed-const") &&
+                imp.report.value("featureMatrix", nlohmann::json::object()).value("curve_speed", "") == "unverified";
+
+            const auto rt = parse_room(serialize_room(imp.document));
+            const Clip* rt_cm = rt.project.find_clip("seg-mask-offset");
+            const Clip* rt_ck = rt.project.find_clip("seg-kf-bad");
+            const bool rt_ok = rt_cm && cm->masks.has_value() && rt_cm->masks.has_value() &&
+                *rt_cm->masks == *cm->masks && rt_ck && ck->keyframes.has_value() &&
+                rt_ck->keyframes.has_value() && *rt_ck->keyframes == *ck->keyframes &&
+                project.extra_fields.value("capcutSource", nlohmann::json::object()).at("document").at("materials").at("speeds") ==
+                    draft.at("materials").at("speeds");
+
+            check("CAPCUT_COMPAT_V3.synthetic_curve_fallback_mask_center_fade_and_speed_diagnostics",
+                  kf_ok && mask_ok && fade_ok && speed_ok && rt_ok,
+                  "kf=" + std::to_string(kf_ok) + " mask=" + std::to_string(mask_ok) +
+                  " fade=" + std::to_string(fade_ok) + " speed=" + std::to_string(speed_ok) + " rt=" + std::to_string(rt_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.synthetic_curve_fallback_mask_center_fade_and_speed_diagnostics", false, std::string("exception: ") + e.what());
+        }
+
+        // Review fixes: counts must always equal the final model (synthetic logic tests, not UI evidence).
+        auto model_keyframe_counts = [](const Project& p, size_t& tracks, size_t& points, size_t& opacity_tracks) {
+            tracks = 0;
+            points = 0;
+            opacity_tracks = 0;
+            for (const auto& c : p.clips) {
+                if (!c.keyframes.has_value()) continue;
+                for (const auto& kv : *c.keyframes) {
+                    if (kv.second.empty()) continue;
+                    ++tracks;
+                    points += kv.second.size();
+                    if (kv.first == "opacity") ++opacity_tracks;
+                }
+            }
+        };
+        auto make_line_point = [](const std::string& id, double t_us, double val, const std::string& curve = "Line") {
+            return nlohmann::json({
+                {"id", id}, {"curveType", curve}, {"time_offset", t_us}, {"values", nlohmann::json::array({val})},
+                {"left_control", {{"x", 0.0}, {"y", 0.0}}}, {"right_control", {{"x", 100000.0}, {"y", 0.1}}}
+            });
+        };
+
+        try {
+            const fs::path root = tmp_dir / "capcut_review_dup_keyframes";
+            const std::string mp = path_to_generic_utf8(root / "fake.mp4");
+            write_text(root / "fake.mp4", "review-dup-keyframes");
+            const nlohmann::json draft = {
+                {"name", "Review Duplicate Keyframes"}, {"fps", 30},
+                {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}},
+                {"materials", {{"videos", nlohmann::json::array({
+                    {{"id", "v1"}, {"type", "video"}, {"path", mp}, {"duration", 20000000}, {"width", 1280}, {"height", 720}}
+                })}}},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "t1"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-dup-scale"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 4000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "sx-first"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("s0", 0, 1.0), make_line_point("s1", 500000, 2.0)})}},
+                             {{"id", "sx-second"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("s2", 0, 9.0), make_line_point("s3", 600000, 8.0)})}}
+                         })}},
+                        {{"id", "seg-dup-alpha"}, {"material_id", "v1"}, {"target_timerange", {{"start", 5000000}, {"duration", 4000000}}},
+                         {"clip", {{"alpha", 0.6}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "al-first"}, {"property_type", "KFTypeAlpha"}, {"keyframe_list", nlohmann::json::array({make_line_point("a0", 0, 0.2), make_line_point("a1", 500000, 0.8)})}},
+                             {{"id", "al-second"}, {"property_type", "KFTypeAlpha"}, {"keyframe_list", nlohmann::json::array({make_line_point("a2", 0, 0.3), make_line_point("a3", 500000, 0.9)})}}
+                         })}},
+                        {{"id", "seg-invalid-then-valid"}, {"material_id", "v1"}, {"target_timerange", {{"start", 10000000}, {"duration", 4000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "sx-bad"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("bad", -10, 5.0)})}},
+                             {{"id", "sx-good"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("g0", 0, 1.1), make_line_point("g1", 500000, 1.3)})}}
+                         })}}
+                    })}}
+                })}
+            };
+            write_text(root / "draft_content.json", draft.dump(2));
+            const auto imp = import_capcut_project(path_to_generic_utf8(root));
+            const auto& project = imp.document.project;
+            const Clip* cs = project.find_clip("seg-dup-scale");
+            const Clip* ca = project.find_clip("seg-dup-alpha");
+            const Clip* cg = project.find_clip("seg-invalid-then-valid");
+            const bool scale_ok = cs && cs->keyframes.has_value() && cs->keyframes->count("scale_x") &&
+                cs->keyframes->at("scale_x").size() == 2 &&
+                std::abs(cs->keyframes->at("scale_x").at(0).value - 1.0) < 1e-12 &&
+                std::abs(cs->keyframes->at("scale_x").at(1).value - 2.0) < 1e-12 &&
+                find_warning(imp.report, "duplicate_keyframe_property", "seg-dup-scale") != nullptr;
+            const bool alpha_ok = ca && ca->keyframes.has_value() && ca->keyframes->count("opacity") &&
+                ca->keyframes->at("opacity").size() == 2 &&
+                std::abs(ca->keyframes->at("opacity").at(0).value - 0.2) < 1e-12 &&
+                std::abs(ca->keyframes->at("opacity").at(1).value - 0.8) < 1e-12 &&
+                find_warning(imp.report, "duplicate_keyframe_property", "seg-dup-alpha") != nullptr;
+            const bool slot_ok = cg && cg->keyframes.has_value() && cg->keyframes->count("scale_x") &&
+                cg->keyframes->at("scale_x").size() == 2 &&
+                std::abs(cg->keyframes->at("scale_x").at(0).value - 1.1) < 1e-12 &&
+                !find_warning(imp.report, "duplicate_keyframe_property", "seg-invalid-then-valid");
+
+            size_t model_tracks = 0, model_points = 0, model_opacity = 0;
+            model_keyframe_counts(project, model_tracks, model_points, model_opacity);
+            const auto& mfc = imp.report.value("mappedFeatureCounts", nlohmann::json::object());
+            const bool counts_ok = mfc.value("keyframeTracks", -1) == static_cast<int>(model_tracks) &&
+                mfc.value("keyframePoints", -1) == static_cast<int>(model_points) &&
+                mfc.value("opacity", -1) == static_cast<int>(model_opacity) && model_opacity == 1 &&
+                model_tracks == 3 && model_points == 6;
+
+            const auto rt = parse_room(serialize_room(imp.document));
+            size_t rt_tracks = 0, rt_points = 0, rt_opacity = 0;
+            model_keyframe_counts(rt.project, rt_tracks, rt_points, rt_opacity);
+            const bool rt_ok = rt_tracks == model_tracks && rt_points == model_points && rt_opacity == model_opacity;
+
+            check("CAPCUT_COMPAT_V3.review_duplicate_keyframes_first_valid_wins_and_counts",
+                  scale_ok && alpha_ok && slot_ok && counts_ok && rt_ok,
+                  "scale=" + std::to_string(scale_ok) + " alpha=" + std::to_string(alpha_ok) +
+                  " slot=" + std::to_string(slot_ok) + " counts=" + std::to_string(counts_ok) + " rt=" + std::to_string(rt_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.review_duplicate_keyframes_first_valid_wins_and_counts", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            const fs::path root = tmp_dir / "capcut_review_dup_fades";
+            const std::string ap = path_to_generic_utf8(root / "fake.mp3");
+            write_text(root / "fake.mp3", "review-dup-fades");
+            const nlohmann::json draft = {
+                {"name", "Review Audio Fades"}, {"fps", 30},
+                {"platform", {{"app_source", "lv"}, {"app_version", "5.5.0"}}},
+                {"materials", {
+                    {"audios", nlohmann::json::array({{{"id", "a1"}, {"type", "extract_music"}, {"path", ap}, {"duration", 20000000}}})},
+                    {"audio_fades", nlohmann::json::array({
+                        {{"id", "af-a"}, {"type", "audio_fade"}, {"fade_in_duration", 200000}, {"fade_out_duration", 400000}, {"fade_type", 0}},
+                        {{"id", "af-b"}, {"type", "audio_fade"}, {"fade_in_duration", 700000}, {"fade_out_duration", 800000}, {"fade_type", 0}},
+                        {{"id", "af-bad"}, {"type", "audio_fade"}, {"fade_in_duration", -1}, {"fade_out_duration", 300000}, {"fade_type", 0}},
+                        {{"id", "af-c"}, {"type", "audio_fade"}, {"fade_in_duration", 100000}, {"fade_out_duration", 300000}, {"fade_type", 0}}
+                    })}
+                }},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "ta"}, {"type", "audio"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-two-fades"}, {"material_id", "a1"}, {"target_timerange", {{"start", 0}, {"duration", 5000000}}},
+                         {"extra_material_refs", nlohmann::json::array({"af-a", "af-b"})}},
+                        {{"id", "seg-invalid-then-fade"}, {"material_id", "a1"}, {"target_timerange", {{"start", 6000000}, {"duration", 5000000}}},
+                         {"extra_material_refs", nlohmann::json::array({"af-bad", "af-c"})}}
+                    })}}
+                })}
+            };
+            write_text(root / "draft_content.json", draft.dump(2));
+            const auto imp = import_capcut_project(path_to_generic_utf8(root));
+            const auto& project = imp.document.project;
+            const Clip* c1 = project.find_clip("seg-two-fades");
+            const Clip* c2 = project.find_clip("seg-invalid-then-fade");
+            const bool first_valid_ok = c1 && std::abs(c1->fade_in - 0.2) < 1e-9 && std::abs(c1->fade_out - 0.4) < 1e-9 &&
+                find_warning(imp.report, "duplicate_audio_fade", "seg-two-fades", "af-b") != nullptr &&
+                !find_warning(imp.report, "unsupported_audio_fade", "seg-two-fades", "af-b") &&
+                !find_warning(imp.report, "unsupported_audio_fade", "seg-two-fades", "af-a");
+            const bool invalid_first_ok = c2 && std::abs(c2->fade_in - 0.1) < 1e-9 && std::abs(c2->fade_out - 0.3) < 1e-9 &&
+                find_warning(imp.report, "unsupported_audio_fade", "seg-invalid-then-fade", "af-bad") != nullptr &&
+                !find_warning(imp.report, "duplicate_audio_fade", "seg-invalid-then-fade");
+            size_t model_fades = 0;
+            for (const auto& c : project.clips) {
+                if (std::abs(c.fade_in) > 1e-12 || std::abs(c.fade_out) > 1e-12) ++model_fades;
+            }
+            const bool counts_ok = model_fades == 2 &&
+                imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("audioFades", -1) == 2;
+            const auto rt = parse_room(serialize_room(imp.document));
+            const Clip* r1 = rt.project.find_clip("seg-two-fades");
+            const Clip* r2 = rt.project.find_clip("seg-invalid-then-fade");
+            const bool rt_ok = r1 && r2 && std::abs(r1->fade_out - 0.4) < 1e-9 && std::abs(r2->fade_out - 0.3) < 1e-9;
+            check("CAPCUT_COMPAT_V3.review_duplicate_and_invalid_first_audio_fades",
+                  first_valid_ok && invalid_first_ok && counts_ok && rt_ok,
+                  "first=" + std::to_string(first_valid_ok) + " invalidFirst=" + std::to_string(invalid_first_ok) +
+                  " counts=" + std::to_string(counts_ok) + " rt=" + std::to_string(rt_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.review_duplicate_and_invalid_first_audio_fades", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            const fs::path root = tmp_dir / "capcut_review_invisible_dissolve";
+            const std::string mp = path_to_generic_utf8(root / "fake.mp4");
+            write_text(root / "fake.mp4", "review-invisible");
+            const nlohmann::json draft = {
+                {"name", "Review Invisible Refs"}, {"fps", 30},
+                {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}},
+                {"materials", {
+                    {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", mp}, {"duration", 20000000}, {"width", 1280}, {"height", 720}}})},
+                    {"transitions", nlohmann::json::array({
+                        {{"id", "tr-diss"}, {"type", "transition"}, {"name", "Dissolve"}, {"effect_id", "6724846004274729480"}, {"resource_id", "6724846004274729480"}, {"duration", 466666}}
+                    })},
+                    {"video_effects", nlohmann::json::array({{{"id", "fx1"}, {"type", "video_effect"}, {"name", "Effect"}}})}
+                }},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "t1"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-hidden"}, {"material_id", "v1"}, {"visible", false},
+                         {"target_timerange", {{"start", 0}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array({"tr-diss", "fx1"})}},
+                        {{"id", "seg-after"}, {"material_id", "v1"},
+                         {"target_timerange", {{"start", 2000000}, {"duration", 2000000}}}}
+                    })}}
+                })}
+            };
+            write_text(root / "draft_content.json", draft.dump(2));
+            const auto imp = import_capcut_project(path_to_generic_utf8(root));
+            const Clip* after = imp.document.project.find_clip("seg-after");
+            size_t model_transitions = 0;
+            for (const auto& c : imp.document.project.clips) {
+                if (c.transition_in.has_value()) ++model_transitions;
+            }
+            const bool refs_ok = imp.document.project.find_clip("seg-hidden") == nullptr &&
+                after && !after->transition_in.has_value() &&
+                find_warning(imp.report, "unsupported_transition", "seg-hidden", "tr-diss") != nullptr &&
+                find_warning(imp.report, "unsupported_effect", "seg-hidden", "fx1") != nullptr &&
+                model_transitions == 0 &&
+                imp.report.value("mappedFeatureCounts", nlohmann::json::object()).value("transitions", -1) == 0;
+            check("CAPCUT_COMPAT_V3.review_invisible_segment_transition_and_ref_diagnostics", refs_ok);
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.review_invisible_segment_transition_and_ref_diagnostics", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            const fs::path root = tmp_dir / "capcut_review_extreme_values";
+            const std::string mp = path_to_generic_utf8(root / "fake.mp4");
+            write_text(root / "fake.mp4", "review-extreme-values");
+            const nlohmann::json draft = {
+                {"name", "Review Extreme Keyframe Values"}, {"fps", 30},
+                {"platform", {{"app_source", "cc"}, {"app_version", "8.6.0"}}},
+                {"materials", {{"videos", nlohmann::json::array({
+                    {{"id", "v1"}, {"type", "video"}, {"path", mp}, {"duration", 30000000}, {"width", 1280}, {"height", 720}}
+                })}}},
+                {"tracks", nlohmann::json::array({
+                    {{"id", "t1"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                        {{"id", "seg-extreme-line"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 2000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "el"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("l0", 0, 1e308), make_line_point("l1", 1000000, -1e308)})}}
+                         })}},
+                        {{"id", "seg-extreme-bezier"}, {"material_id", "v1"}, {"target_timerange", {{"start", 3000000}, {"duration", 2000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "eb"}, {"property_type", "KFTypeScaleY"}, {"keyframe_list", nlohmann::json::array({
+                                 make_line_point("b0", 0, 1e308, "FreeCurveInOut"), make_line_point("b1", 1000000, -1e308, "FreeCurveInOut")
+                             })}}
+                         })}},
+                        {{"id", "seg-extreme-then-valid"}, {"material_id", "v1"}, {"target_timerange", {{"start", 6000000}, {"duration", 2000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "bad-first"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("e0", 0, 1e308), make_line_point("e1", 500000, -1e308)})}},
+                             {{"id", "valid-second"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("v0", 0, 2.0), make_line_point("v1", 500000, 3.0)})}}
+                         })}},
+                        {{"id", "seg-large-safe"}, {"material_id", "v1"}, {"target_timerange", {{"start", 9000000}, {"duration", 2000000}}},
+                         {"common_keyframes", nlohmann::json::array({
+                             {{"id", "safe-large"}, {"property_type", "KFTypeScaleX"}, {"keyframe_list", nlohmann::json::array({make_line_point("g0", 0, 1e308), make_line_point("g1", 1000000, 1.5e308)})}}
+                         })}}
+                    })}}
+                })}
+            };
+            write_text(root / "draft_content.json", draft.dump(2));
+            const auto imp = import_capcut_project(path_to_generic_utf8(root));
+            const auto& project = imp.document.project;
+            const Clip* cl = project.find_clip("seg-extreme-line");
+            const Clip* cb = project.find_clip("seg-extreme-bezier");
+            const Clip* ct = project.find_clip("seg-extreme-then-valid");
+            const Clip* cg = project.find_clip("seg-large-safe");
+            const bool rejected_ok = cl && cb &&
+                (!cl->keyframes.has_value() || !cl->keyframes->count("scale_x")) &&
+                (!cb->keyframes.has_value() || !cb->keyframes->count("scale_y")) &&
+                find_warning(imp.report, "unsafe_keyframe_values", "seg-extreme-line") != nullptr &&
+                find_warning(imp.report, "unsafe_keyframe_values", "seg-extreme-bezier") != nullptr &&
+                !find_warning(imp.report, "keyframe_curve_linear_fallback", "seg-extreme-bezier");
+            const bool slot_ok = ct && ct->keyframes.has_value() && ct->keyframes->count("scale_x") &&
+                ct->keyframes->at("scale_x").size() == 2 &&
+                std::abs(ct->keyframes->at("scale_x").at(0).value - 2.0) < 1e-12 &&
+                !find_warning(imp.report, "duplicate_keyframe_property", "seg-extreme-then-valid");
+
+            bool eval_finite = cg && cg->keyframes.has_value() && cg->keyframes->count("scale_x");
+            if (eval_finite) {
+                const auto& track = cg->keyframes->at("scale_x");
+                for (double t : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+                    const double v = evaluate_keyframe_track(track, t, 0.0);
+                    if (!std::isfinite(v)) eval_finite = false;
+                }
+            }
+            bool all_finite = eval_finite;
+            for (const auto& c : project.clips) {
+                if (!c.keyframes.has_value()) continue;
+                for (const auto& kv : c.keyframes.value()) {
+                    for (const auto& kp : kv.second) {
+                        if (!std::isfinite(kp.time) || !std::isfinite(kp.value)) all_finite = false;
+                    }
+                }
+            }
+
+            size_t model_tracks = 0, model_points = 0, model_opacity = 0;
+            model_keyframe_counts(project, model_tracks, model_points, model_opacity);
+            const auto& mfc = imp.report.value("mappedFeatureCounts", nlohmann::json::object());
+            const bool counts_ok = model_tracks == 2 && model_points == 4 &&
+                mfc.value("keyframeTracks", -1) == static_cast<int>(model_tracks) &&
+                mfc.value("keyframePoints", -1) == static_cast<int>(model_points);
+
+            check("CAPCUT_COMPAT_V3.review_extreme_keyframe_values_no_nan_or_inf",
+                  rejected_ok && slot_ok && all_finite && counts_ok,
+                  "rejected=" + std::to_string(rejected_ok) + " slot=" + std::to_string(slot_ok) +
+                  " finite=" + std::to_string(all_finite) + " counts=" + std::to_string(counts_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_COMPAT_V3.review_extreme_keyframe_values_no_nan_or_inf", false, std::string("exception: ") + e.what());
+        }
+
+    }
+
+    // ---- Local Editor Plugin API: config discovery, permissions and lifecycle ----
+    {
+        const auto loaded = load_editor_plugins({"resources/fx-packages"});
+        const auto* caption = find_editor_plugin(loaded, "directcut.creator-lower-third");
+        const auto* scale = find_editor_plugin(loaded, "directcut.scale-pulse");
+        const auto* crt = find_editor_plugin(loaded, "directcut.crt-phosphor");
+        const fs::path bad_dir = tmp_dir / "bad_editor_plugin";
+        fs::create_directories(bad_dir);
+        {
+            std::ofstream bad(bad_dir / "editor-plugin.json", std::ios::binary | std::ios::trunc);
+            bad << R"({"apiVersion":1,"id":"bad","version":"1.0.0","permissions":["captions.write"],"action":{"tool":"delete_everything","arguments":{}}})";
+        }
+        const auto rejected = load_editor_plugins({path_to_generic_utf8(bad_dir)});
+        const bool base_ok = loaded.plugins.size() == 3 && loaded.invalid.empty() && caption && scale && crt;
+        const bool caption_ok = caption && caption->api_version == 1 && caption->lifecycle == "validated" &&
+            caption->action.tool == "set_captions" && caption->permissions.count("captions.write") == 1;
+        const bool scale_ok = scale && scale->action.tool == "manage_keyframes" && scale->permissions.count("timeline.write") == 1;
+        const bool crt_ok = crt && crt->action.tool == "manage_fx_packages" && crt->permissions.count("effects.write") == 1;
+        check("EDITOR_PLUGIN_V1.local_config_discovery_and_validation",
+            base_ok && caption_ok && scale_ok && crt_ok && rejected.plugins.empty() && rejected.invalid.size() == 1,
+            "loaded=" + std::to_string(loaded.plugins.size()) + " base=" + std::to_string(base_ok) +
+            " caption=" + std::to_string(caption_ok) + " scale=" + std::to_string(scale_ok) +
+            " crt=" + std::to_string(crt_ok) + " loadedInvalid=" + std::to_string(loaded.invalid.size()) +
+            " rejected=" + std::to_string(rejected.invalid.size()));
+    }
+
+    // ---- Editor Plugin API host: dry-run, real invocation and one-step Undo ----
+    {
+        DecoderPool plugin_pool(2);
+        McpEngine plugin_engine(plugin_pool, gpu);
+        Project plugin_project = Project::make_default();
+        Clip solid;
+        solid.id = "PLUGIN_CLIP";
+        solid.track_id = plugin_project.video_tracks.front().id;
+        solid.kind = ClipKind::Solid;
+        solid.start = 0.0;
+        solid.duration = 2.0;
+        solid.color = RGBA{0.8, 0.1, 0.1, 1.0};
+        plugin_project.clips.push_back(solid);
+        plugin_engine.load_project(plugin_project);
+        auto parse = [](const nlohmann::json& response) {
+            return nlohmann::json::parse(response.at("content").at(0).at("text").get<std::string>());
+        };
+        const auto api = parse(plugin_engine.call_tool("manage_fx_packages", {{"action", "editor_api"}}));
+        const auto listed = parse(plugin_engine.call_tool("manage_fx_packages", {{"action", "list"}}));
+        const auto before_dry = plugin_engine.serialize_project_json();
+        const auto dry = parse(plugin_engine.call_tool("manage_fx_packages", {
+            {"action", "apply"}, {"plugin_id", "directcut.creator-lower-third"},
+            {"input", {{"text", "Plugin Caption"}, {"start", 1.0}, {"end", 4.0}}}, {"dryRun", true}
+        }));
+        const bool dry_ok = api.value("apiVersion", 0) == 1 && listed.at("editor_plugins").size() == 3 &&
+            dry.value("dryRun", false) && dry.at("plugin").value("lifecycle", "") == "previewed" &&
+            dry.at("resolvedArguments").at("overrides").at(0).value("text", "") == "Plugin Caption" &&
+            plugin_engine.serialize_project_json() == before_dry;
+
+        const auto caption = parse(plugin_engine.call_tool("manage_fx_packages", {
+            {"action", "apply"}, {"plugin_id", "directcut.creator-lower-third"},
+            {"input", {{"text", "Plugin Caption"}, {"start", 1.0}, {"end", 4.0}}}
+        }));
+        auto after_caption = plugin_engine.snapshot_project();
+        const bool caption_ok = caption.at("plugin").value("lifecycle", "") == "applied" &&
+            after_caption.captions.has_value() && after_caption.captions->style.preset.value_or("") == "creator_lower_third" &&
+            after_caption.captions->overrides.size() == 1 && after_caption.captions->overrides[0].text == "Plugin Caption" &&
+            after_caption.captions->overrides[0].time == 1.0 && after_caption.captions->overrides[0].end.value_or(0.0) == 4.0;
+        const auto caption_undo = plugin_engine.call_tool("history", {{"action", "undo"}});
+        const bool caption_undo_ok = !caption_undo.value("isError", true) && !plugin_engine.snapshot_project().captions.has_value();
+
+        const auto scale = parse(plugin_engine.call_tool("manage_fx_packages", {
+            {"action", "apply"}, {"plugin_id", "directcut.scale-pulse"},
+            {"input", {{"clip_id", "PLUGIN_CLIP"}, {"time", 0.5}, {"value", 1.4}}}
+        }));
+        auto after_scale = plugin_engine.snapshot_project();
+        const auto* scale_clip = after_scale.find_clip("PLUGIN_CLIP");
+        const bool scale_ok = scale_clip && scale_clip->keyframes.has_value() &&
+            scale_clip->keyframes->at("scale").size() == 1 &&
+            scale_clip->keyframes->at("scale").at(0).value == 1.4;
+        const auto scale_undo = plugin_engine.call_tool("history", {{"action", "undo"}});
+        const auto scale_undo_snapshot = plugin_engine.snapshot_project();
+        const auto* scale_undo_clip = scale_undo_snapshot.find_clip("PLUGIN_CLIP");
+        const bool scale_undo_ok = !scale_undo.value("isError", true) && scale_undo_clip && !scale_undo_clip->keyframes.has_value();
+
+        const auto crt = parse(plugin_engine.call_tool("manage_fx_packages", {
+            {"action", "apply"}, {"plugin_id", "directcut.crt-phosphor"},
+            {"input", {{"clip_id", "PLUGIN_CLIP"}, {"intensity", 0.7}}}
+        }));
+        const auto after_crt = plugin_engine.snapshot_project();
+        const auto* crt_clip = after_crt.find_clip("PLUGIN_CLIP");
+        const bool crt_ok = crt_clip && crt_clip->fx_stack.has_value() && !crt_clip->fx_stack->empty();
+        const auto crt_undo = plugin_engine.call_tool("history", {{"action", "undo"}});
+        const auto crt_undo_snapshot = plugin_engine.snapshot_project();
+        const auto* crt_undo_clip = crt_undo_snapshot.find_clip("PLUGIN_CLIP");
+        const bool crt_undo_ok = !crt_undo.value("isError", true) && crt_undo_clip && !crt_undo_clip->fx_stack.has_value();
+
+        const auto before_invalid = plugin_engine.serialize_project_json();
+        const auto invalid = plugin_engine.call_tool("manage_fx_packages", {
+            {"action", "apply"}, {"plugin_id", "directcut.creator-lower-third"}, {"input", {{"unknown", 1}}}
+        });
+        const auto inspected = parse(plugin_engine.call_tool("manage_fx_packages", {
+            {"action", "inspect"}, {"plugin_id", "directcut.creator-lower-third"}
+        }));
+        const bool invalid_ok = invalid.value("isError", false) && plugin_engine.serialize_project_json() == before_invalid &&
+            inspected.at("plugin").at("inputSchema").at("properties").contains("text");
+        check("EDITOR_PLUGIN_V1.host_dry_run_apply_and_undo",
+            dry_ok && caption_ok && caption_undo_ok && scale_ok && scale_undo_ok && crt_ok && crt_undo_ok && invalid_ok,
+            "dry=" + std::to_string(dry_ok) + " caption=" + std::to_string(caption_ok) +
+            " scale=" + std::to_string(scale_ok) + " fx=" + std::to_string(crt_ok) +
+            " undo=" + std::to_string(caption_undo_ok && scale_undo_ok && crt_undo_ok) +
+            " invalid=" + std::to_string(invalid_ok));
     }
 
     // ---- 4. #61 copy_attributes (2 checks) ----
@@ -5137,7 +13637,7 @@ void test_v131_hotfix_and_p1_parity_suite(WgpuCompositor& gpu) {
             if (qr.contains("result") && !qr["result"].value("isError", true)) {
                 ++concurrent_reads_ok;
                 const auto wj = parse_tool_json(qr["result"]);
-                if (wj.value("version", "") == "2.12.0") version_131_ok = true;
+                if (wj.value("version", "") == "3.0.0") version_131_ok = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -6167,7 +14667,7 @@ void test_v150_deep_magic_stability_models_suite(WgpuCompositor& gpu) {
         bool has_modnet = false;
         bool has_sherpa = false;
         bool models_licensed = ls_ok && ls_j.contains("models_license_notice") &&
-                               ls_j.contains("models") && ls_j["models"].is_array() && ls_j["models"].size() == 23;
+                               ls_j.contains("models") && ls_j["models"].is_array() && ls_j["models"].size() == 25;
         if (models_licensed) {
             for (const auto& m : ls_j["models"]) {
                 if (m.value("license", "").empty() || m.value("license_url", "").empty()) {
@@ -7198,7 +15698,7 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
                               names.count("manage_shortcuts") && names.count("app_updater");
         check("V180_MCP72.tools_list_and_version_200",
               names.size() == mcp_ssot::kSsotMcpToolCount && srv_name == "DirectCut" && srv_title == "DirectCut" &&
-              ver == "2.12.0" && inst.find("148 MCP tools") != std::string::npos && has_new6,
+              ver == "3.0.0" && inst.find("152 MCP tools") != std::string::npos && has_new6,
               "count=" + std::to_string(names.size()) + " name=" + srv_name + " ver=" + ver);
     }
 
@@ -7436,9 +15936,9 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
         auto [u6_ok, u6_j] = call_tool_json("app_updater", {{"action", "about"}});
         check("V180_MCP72.app_updater_all_actions",
               u1_ok && u2_ok && u3_ok && u4_ok && u5_ok && u6_ok &&
-              u1_j.value("current_version", "") == "2.12.0" &&
+              u1_j.value("current_version", "") == "3.0.0" &&
               u2_j.value("auto_check", true) == false &&
-              u6_j.value("version", "") == "2.12.0" &&
+              u6_j.value("version", "") == "3.0.0" &&
               u6_j.value("mcp_tools", 0) == static_cast<int>(mcp_ssot::kSsotMcpToolCount) &&
               u6_j.value("license", "") == "GPL-3.0-or-later OR Commercial" &&
               u6_j.value("ffmpeg_compliance", "").find("LGPL v3.0") != std::string::npos);
@@ -7728,10 +16228,10 @@ void test_v190_wave1_suite(WgpuCompositor& gpu) {
                                      mm_j.contains("sherpaOnnx") && mm_j["sherpaOnnx"].is_object();
         check("V190_WAVE1.mcp77_tools_modals_and_8models_silero",
               names.size() >= 103 && has_new5 &&
-              init["result"]["serverInfo"].value("version", "") == "2.12.0" &&
+              init["result"]["serverInfo"].value("version", "") == "3.0.0" &&
               mv_ok && mv_j["ui_state"].value("modal", "") == "versions" &&
               mt_ok && mt_j["ui_state"].value("modal", "") == "transcript" &&
-              mm_ok && mm_j["models"].size() == 23 && has_silero && has_vad_slot && has_modnet && has_matting_slot && has_sherpa_slot,
+              mm_ok && mm_j["models"].size() == 25 && has_silero && has_vad_slot && has_modnet && has_matting_slot && has_sherpa_slot,
               "tools=" + std::to_string(names.size()) + " models=" + std::to_string(mm_j.contains("models") ? mm_j["models"].size() : 0));
     }
 
@@ -8500,9 +17000,9 @@ void test_v200_wave2_suite(WgpuCompositor& gpu) {
 
         check("V200_WAVE2.mcp83_version_modals_and_room_compat",
               names.size() >= 103 && has_new5 &&
-              init["result"]["serverInfo"].value("version", "") == "2.12.0" &&
+              init["result"]["serverInfo"].value("version", "") == "3.0.0" &&
               u1_ok && u2_ok && ws_ok &&
-              ws_j.value("version", "") == "2.12.0" && ws_j.value("tool_count", 0) == static_cast<int>(mcp_ssot::kSsotMcpToolCount) &&
+              ws_j.value("version", "") == "3.0.0" && ws_j.value("tool_count", 0) == static_cast<int>(mcp_ssot::kSsotMcpToolCount) &&
               ws_j["ui"].value("modal", "") == "multicam" &&
               ws_j["ui"].value("active_tool", "") == "slip" &&
               ws_j["ui"].value("show_safe_zones", false) == true &&
@@ -8711,10 +17211,10 @@ void test_v200_wave2_suite(WgpuCompositor& gpu) {
         const bool stale_flipped = sc2_ok && sc2_j.value("translation_stale", false) == true &&
                                    sc2_j.value("source_fingerprint", "") != fp1;
 
-        check("V200_WAVE2.captions_19_presets_cjk_wrap_bilingual_stale",
-              cp_ok && cp_j.value("count", 0) == 23 && presets_rendered == 23 &&
+        check("V200_WAVE2.captions_31_presets_cjk_wrap_bilingual_stale",
+              cp_ok && cp_j.value("count", 0) == 31 && presets_rendered == 31 &&
               wrap_ok && fresh_ok && stale_flipped,
-              "rendered=" + std::to_string(presets_rendered) + "/23 fp=" + fp1);
+              "rendered=" + std::to_string(presets_rendered) + "/31 fp=" + fp1);
     }
 
     // 5. #79 manage_keyframes: exact de Casteljau split (< 1e-6) + 5 actions + audio volume automation
@@ -9634,6 +18134,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
     std::cout << "\n[2] Codec & Aspect Roundtrip Matrix (H.264 / HEVC x 16:9 & 9:16)\n";
     bool all_cases_ok = src_probe.ok;
     nlohmann::json cases_j = nlohmann::json::array();
+    nlohmann::json av_sync_j = nlohmann::json::array();
     for (const auto& cs : kCases) {
         ExportOptions opts;
         opts.output_path = path_to_generic_utf8(tmp_dir / cs.fname);
@@ -9657,11 +18158,22 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
         uintmax_t bytes = 0;
         if (fs::exists(utf8_to_path(opts.output_path), ec)) bytes = fs::file_size(utf8_to_path(opts.output_path), ec);
 
-        const bool ok = er.ok && pr.ok && dec_ok &&
+        const auto av_probe = directstudio::probe_media_file(opts.output_path, false);
+        const double frame_ms = 1000.0 / 30.0;
+        const bool av_ok = av_probe.ok && pr.asset.has_audio &&
+                           av_probe.av_start_delta_ms <= frame_ms + 1.0 &&
+                           av_probe.av_drift_ms <= frame_ms + 1.0;
+        const bool ok = er.ok && pr.ok && dec_ok && av_ok &&
                         static_cast<uint32_t>(pr.asset.width) == cs.w &&
-                        static_cast<uint32_t>(pr.asset.height) == cs.h &&
-                        pr.asset.has_audio && bytes > 1024;
+                        static_cast<uint32_t>(pr.asset.height) == cs.h && bytes > 1024;
         if (!ok) all_cases_ok = false;
+        av_sync_j.push_back({
+            {"label", cs.label},
+            {"has_audio", pr.asset.has_audio},
+            {"start_delta_ms", av_probe.av_start_delta_ms},
+            {"duration_delta_ms", av_probe.av_drift_ms},
+            {"within_one_frame", av_ok}
+        });
 
         const double fps_eff = (elapsed_ms > 0.0) ? (static_cast<double>(er.frames_written) * 1000.0 / elapsed_ms) : 0.0;
         std::cout << "  " << std::left << std::setw(24) << cs.label
@@ -9669,6 +18181,8 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
                   << " probed=" << pr.asset.width << "x" << pr.asset.height << "(" << pr.video_codec << ")"
                   << " size=" << std::setprecision(1) << (static_cast<double>(bytes) / 1024.0) << "KB"
                   << " time=" << elapsed_ms << "ms (" << fps_eff << " fps)"
+                  << " av_start=" << av_probe.av_start_delta_ms << "ms"
+                  << " av_duration=" << av_probe.av_drift_ms << "ms"
                   << " -> " << (ok ? "PASS" : "FAIL") << "\n";
 
         cases_j.push_back({
@@ -9801,6 +18315,7 @@ int run_format_check(WgpuCompositor& gpu, bool allow_no_gpu, const std::vector<s
             {"patches", patches_j}
         }},
         {"codec_roundtrip", cases_j},
+        {"av_sync_roundtrip", av_sync_j},
         {"hdr10_roundtrip", hdr_j},
         {"external_inputs", external_j}
     };
@@ -14329,7 +22844,13 @@ void test_wave7_suite(WgpuCompositor& gpu) {
         for (const auto& sp : catalog) {
             if (!sp.bundle_files.empty()) ++bundle_cnt;
         }
-        const bool catalog_ok = (catalog.size() == 23u && bundle_cnt == 4);
+        const auto* sface_spec = find_builtin_model_spec("onnx-sface-identity");
+        const auto* speaker_spec = find_builtin_model_spec("onnx-campplus-speaker");
+        const bool catalog_ok = (catalog.size() == 25u && bundle_cnt == 4 && sface_spec && speaker_spec &&
+                                 speaker_spec->kind == "speaker_embedding_onnx" && speaker_spec->approx_bytes == 28281139ULL &&
+                                 sface_spec->kind == "identity_onnx" && sface_spec->approx_bytes == 38696353ULL &&
+                                 sface_spec->license == "Apache-2.0" &&
+                                 sface_spec->expected_sha256 == "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79");
 
         std::string p_sp, p_sam, p_kok, p_voi;
         const bool r_sp  = resolve_installed_model_path("spleeter-2stems-vocals.fp16.onnx", p_sp);
@@ -14630,7 +23151,13 @@ void test_wave7_suite(WgpuCompositor& gpu) {
         bool real_tok_ok = false;
         size_t real_tok_len = 0;
         if (resolve_installed_model_path("kokoro-v1.0.onnx", kok_model_path)) {
-            const fs::path real_tok_path = utf8_to_path(kok_model_path).parent_path() / "tokenizer.json";
+            fs::path real_tok_path = utf8_to_path(kok_model_path).parent_path() / "tokenizer.json";
+            if (!fs::exists(real_tok_path, ec)) {
+                std::string bundled_tok_path;
+                if (resolve_installed_model_path("kokoro-82m-v1.0/tokenizer.json", bundled_tok_path)) {
+                    real_tok_path = utf8_to_path(bundled_tok_path);
+                }
+            }
             if (fs::exists(real_tok_path, ec)) {
                 const auto rtoks = tokenize_bpe_json_text("hello world", path_to_generic_utf8(real_tok_path), 128);
                 real_tok_len = rtoks.size();
@@ -14977,7 +23504,7 @@ void test_wave7_suite(WgpuCompositor& gpu) {
         const bool mcp_ep_ok =
             ep1_ok && ep1_j.value("ep_preference", "") == "cpu" && ep1_j.value("execution_provider", "") == "cpu" &&
             ep2_ok && ep2_j.value("ep_preference", "") == "auto" && ep2_j.value("execution_provider", "") == "directml" &&
-            mml_ok && mml_j.contains("onnx_runtime") && mml_j["models"].size() == 23u;
+            mml_ok && mml_j.contains("onnx_runtime") && mml_j["models"].size() == 25u;
 
         const auto [s1_ok, s1_j] = rpc_call(4, "add_solid", {{"color", "#E02020"}, {"start", 0.0}, {"duration", 2.0}, {"track", "V1"}});
         const auto [s2_ok, s2_j] = rpc_call(5, "add_solid", {{"color", "#2040E0"}, {"start", 2.0}, {"duration", 2.0}, {"track", "V1"}});
@@ -15322,7 +23849,7 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         const auto ws_j = parse_text(ws_res);
         const bool after_edit_only = !engine.is_studio_engine_initialized() &&
             !ws_res.value("isError", true) &&
-            ws_j.value("tool_count", 0) == 148 &&
+            ws_j.value("tool_count", 0) == 152 &&
             ws_j.value("alias_count", 0) == 14 &&
             ws_j.value("resource_count", 0) == 9 &&
             ws_j["studio"].value("initialized", true) == false;
@@ -15352,10 +23879,10 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         const size_t n_all_aliases = count_tools("all", true);
         const auto st_call = call_raw("get_studio_state");
         const bool lazy_now_init = !st_call.value("isError", true) && engine.is_studio_engine_initialized();
-        check("MERGE_P2.tools_148_and_5_groups_filter",
-              n_default == 105 && n_all == 148 && n_edit_pack == 105 &&
-              n_edit == 61 && n_studio == 43 && n_media == 12 && n_export == 8 && n_system == 24 &&
-              n_all_aliases == 162 && lazy_now_init,
+        check("MERGE_P2.tools_152_and_5_groups_filter",
+              n_default == 105 && n_all == 152 && n_edit_pack == 105 &&
+              n_edit == 61 && n_studio == 47 && n_media == 12 && n_export == 8 && n_system == 24 &&
+              n_all_aliases == 166 && lazy_now_init,
               "def=" + std::to_string(n_default) + " all=" + std::to_string(n_all) +
               " groups=" + std::to_string(n_edit) + "/" + std::to_string(n_studio) + "/" +
               std::to_string(n_media) + "/" + std::to_string(n_export) + "/" + std::to_string(n_system) +
@@ -15376,7 +23903,7 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         const auto& arr_cmp = r_cmp1["result"]["tools"];
         const size_t full_bytes = arr_full.dump().size();
         const size_t cmp_bytes = arr_cmp.dump().size();
-        bool contract_ok = arr_full.is_array() && arr_cmp.is_array() && arr_full.size() == 148 && arr_cmp.size() == 148 &&
+        bool contract_ok = arr_full.is_array() && arr_cmp.is_array() && arr_full.size() == 152 && arr_cmp.size() == 152 &&
                            r_cmp1["result"] == r_cmp2["result"] && r_rev["result"] == r_fwd["result"];
         for (size_t i = 0; contract_ok && i < arr_full.size(); ++i) {
             const auto& tf = arr_full[i];
@@ -15456,7 +23983,7 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         }
         const auto grp_rr = rpc("resources/read", {{"uri", "directcut://tools/groups"}});
         const auto grp_j = nlohmann::json::parse(grp_rr["result"]["contents"][0].value("text", "{}"));
-        const bool grp_json_ok = grp_j.value("total_tools", 0) == 148 && grp_j.value("total_aliases", 0) == 14 &&
+        const bool grp_json_ok = grp_j.value("total_tools", 0) == 152 && grp_j.value("total_aliases", 0) == 14 &&
                                  grp_j.contains("usage") && grp_j["usage"].contains("compact_query");
         check("MERGE_P2.resources_9_and_legacy_uri_compat",
               caps_ok && all_9_read && all_legacy_read && grp_json_ok,
@@ -15472,6 +23999,57 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         generate_synthetic_test_mp4(mp4_a, 320, 180, 24.0, 3.0, 440.0) &&
         generate_synthetic_test_mp4(mp4_b, 320, 180, 24.0, 2.0, 520.0) &&
         generate_synthetic_test_mp4(mp4_a2, 320, 180, 24.0, 1.5, 660.0);
+
+    {
+        const nlohmann::json hf_bible = {
+            {"kind", "history"}, {"title", "Native DCUT History"}, {"targetDurationSec", 60},
+            {"aspectRatio", "21:9"}, {"musicCulture", "minang"}, {"requirePilotApproval", true},
+            {"aiDisclosure", "AI illustration; dramatized dialogue; approximate procedural music."},
+            {"sources", nlohmann::json::array({{{"id", "archive"}, {"title", "Archive"}, {"url", "https://example.org/archive"}}})},
+            {"claims", nlohmann::json::array({{{"id", "event"}, {"text", "A documented event"}, {"sourceIds", nlohmann::json::array({"archive"})}}})},
+            {"scenes", nlohmann::json::array({
+                {{"id", "h1"}, {"kind", "narration"}, {"role", "hook"}, {"title", "Storm"}, {"text", "A ship strikes the reef"}, {"visualPrompt", "A ship strikes a reef in a storm"}, {"mood", "storm"}},
+                {{"id", "i1"}, {"kind", "dialogue"}, {"role", "introduction"}, {"title", "Captain"}, {"text", "We sail home"}, {"speaker", "Captain"}, {"characters", nlohmann::json::array({"Captain"})}, {"visualPrompt", "Captain looks home"}, {"mood", "calm"}},
+                {{"id", "e1"}, {"kind", "silence"}, {"role", "effect"}, {"title", "Dawn"}, {"text", "Dawn"}, {"visualPrompt", "A quiet shoreline at dawn"}, {"mood", "lament"}}
+            })}
+        };
+        (void)call_raw("new_project", {{"mode", "studio"}, {"title", "NativeHistoryDcut"}});
+        const auto hf_build = parse_text(call_raw("manage_history_film", {{"action", "build"}, {"confirmApply", true}, {"resetProject", true}, {"bible", hf_bible}}));
+        const auto hf_shots = parse_text(call_raw("list_shots", {}));
+        std::string hf_shot_id;
+        for (const auto& shot : hf_shots["shots"]) {
+            if (shot.value("dialogue", "") == "We sail home") hf_shot_id = shot.value("id", "");
+        }
+        const auto hf_jobs_before = call_raw("get_job_queue", {}).dump();
+        const auto hf_gate = call_raw("batch_render_shots", {{"dryRun", false}});
+        const auto hf_jobs_after = call_raw("get_job_queue", {}).dump();
+        const auto hf_take = parse_text(call_raw("manage_takes", {
+            {"shotId", hf_shot_id}, {"action", "add"},
+            {"take", {{"id", "native-history-pilot"}, {"outputPath", mp4_a}, {"durationSec", 3.0}, {"hasAudio", true}}}
+        }));
+        const auto hf_approval = parse_text(call_raw("manage_history_film", {
+            {"action", "approve_pilot"}, {"shotId", hf_shot_id}, {"takeId", "native-history-pilot"},
+            {"transcript", "We sail home"}, {"approved", true}, {"actualCostUsd", 0.12}
+        }));
+        const std::string hf_path = path_to_generic_utf8(tmp_dir / "native_history.dcut");
+        const auto hf_saved = parse_text(call_raw("save_project", {{"path", hf_path}}));
+        const auto hf_opened = parse_text(call_raw("open_project", {{"path", hf_path}}));
+        const auto hf_state = parse_text(call_raw("get_studio_state", {}));
+        const auto hf_audit = parse_text(call_raw("manage_history_film", {{"action", "audit"}, {"requirePilot", true}}));
+        double hf_duration = 0.0;
+        for (const auto& shot : hf_state["project"]["shots"]) hf_duration += shot["frames"].get<double>() / shot["fps"].get<double>();
+        check("MERGE_P2.history_film_dcut_pilot_and_roundtrip",
+              hf_build["ok"] == true && hf_build["shotCount"] == 3 && !hf_shot_id.empty() &&
+              hf_gate.value("isError", false) && hf_gate.dump().find("PILOT_APPROVAL_REQUIRED") != std::string::npos &&
+              hf_jobs_before == hf_jobs_after && hf_take["ok"] == true &&
+              hf_approval["pilotApproval"]["approved"] == true &&
+              hf_saved["saved"] == true && hf_opened["has_studio"] == true &&
+              hf_state["project"]["historyFilm"]["pilotApproval"]["approved"] == true &&
+              hf_state["project"]["historySchedule"]["totalDurationSec"] == 60.0 &&
+              hf_audit["errorCount"] == 0 && std::abs(hf_duration - 60.0) <= 1.0 / 24.0,
+              "build=" + hf_build.dump() + " shots=" + hf_shots.dump() + " gate=" + hf_gate.dump() + " approval=" + hf_approval.dump() + " audit=" + hf_audit.dump() +
+              " duration=" + std::to_string(hf_duration));
+    }
 
     std::string shot1_id, shot2_id;
     {
@@ -15544,6 +24122,161 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
               " rep=" + std::to_string(replace_ok) + " undo=" + std::to_string(undo_ok));
     }
 
+    // 4b. OpenTV-parity: consistencyLock injection, multi-canvas docs + A/B engine branch, rough-cut stitch, autosave
+    {
+        const auto imp_a = parse_text(call_raw("import_asset", {
+            {"path", mp4_a}, {"kind", "character"}, {"name", "LockCharRef"}, {"prompt", "silver bob haircut and crimson pilot jacket"}
+        }));
+        const std::string lock_asset_id = imp_a.value("assetId", std::string());
+        (void)call_raw("manage_consistency_lock", {
+            {"action", "set"}, {"locked", true}, {"characterIds", nlohmann::json::array({lock_asset_id})},
+            {"stylePreset", "cinematic_realism"}, {"palettePreset", "teal_orange"},
+            {"voiceBindings", {{"Lead", "vox_voice_hero_01"}}}
+        });
+        const auto prev_lock = parse_text(call_raw("manage_consistency_lock", {
+            {"action", "preview"}, {"mode", "ref2va"}, {"prompt", "Walking through a quiet neon street"}, {"speaker", "Lead"}
+        }));
+        const std::string eff_p = prev_lock.value("effectivePrompt", std::string());
+        bool ref_has_char = false;
+        for (const auto& rv : prev_lock.value("refAssetIds", nlohmann::json::array())) {
+            if (rv.is_string() && rv.get<std::string>() == lock_asset_id) ref_has_char = true;
+        }
+
+        const auto ls1 = parse_text(call_raw("add_shot", {
+            {"title", "LockBatchProbe"}, {"mode", "ref2va"}, {"prompt", "Original locked scene prompt"}, {"speaker", "Lead"}
+        }));
+        const auto batch_prev = parse_text(call_raw("batch_render_shots", {{"dryRun", true}, {"shotIds", nlohmann::json::array({ls1.value("shotId", std::string())})}}));
+        (void)call_raw("manage_consistency_lock", {{"action", "clear"}});
+
+        check("PARITY_CONSISTENCY_LOCK.auto_inject_prompt_refs_voice",
+              prev_lock.value("promptInjected", false) &&
+              eff_p.find("Cinematic photorealistic") != std::string::npos &&
+              eff_p.find("silver bob haircut") != std::string::npos &&
+              ref_has_char && prev_lock.value("lockedVoiceId", std::string()) == "vox_voice_hero_01" &&
+              batch_prev.value("consistencyAppliedCount", 0) >= 1,
+              "refs=" + std::to_string(ref_has_char) + " batchApplied=" + std::to_string(batch_prev.value("consistencyAppliedCount", 0)) +
+              " lockVo=" + prev_lock.value("lockedVoiceId", std::string()));
+
+        const auto docs0 = parse_text(call_raw("manage_canvas_documents", {{"action", "list"}}));
+        const std::string orig_doc_id = docs0.value("activeDocId", std::string());
+        const size_t orig_doc_count = docs0.value("docs", nlohmann::json::array()).size();
+        const auto g_before = parse_text(call_raw("get_canvas_graph", {{"autoSync", true}}));
+        const size_t before_node_count = g_before.value("nodes", nlohmann::json::array()).size();
+
+        const auto doc_created = parse_text(call_raw("manage_canvas_documents", {
+            {"action", "create"}, {"name", "Ep2 Isolated Board"}, {"cloneCurrent", false}
+        }));
+        const std::string new_doc_id = doc_created.value("docId", std::string());
+        const auto g_blank = parse_text(call_raw("get_canvas_graph", {{"autoSync", true}}));
+        (void)call_raw("manage_canvas_documents", {{"action", "rename"}, {"docId", new_doc_id}, {"name", "Ep2 Renamed"}});
+        (void)call_raw("manage_canvas_documents", {{"action", "switch"}, {"docId", orig_doc_id}});
+        const auto g_restored = parse_text(call_raw("get_canvas_graph", {{"autoSync", false}}));
+        (void)call_raw("manage_canvas_documents", {{"action", "delete"}, {"docId", new_doc_id}});
+        const auto docs_end = parse_text(call_raw("manage_canvas_documents", {{"action", "list"}}));
+
+        std::string first_shot_node_id;
+        for (const auto& nd : g_restored.value("nodes", nlohmann::json::array())) {
+            if (nd.value("kind", std::string()) == "shot" && !nd.value("refId", std::string()).empty()) {
+                first_shot_node_id = nd.value("id", std::string());
+                break;
+            }
+        }
+        const auto ab_res = parse_text(call_raw("mutate_canvas_graph", {
+            {"duplicateNodeIds", nlohmann::json::array({first_shot_node_id})}, {"branchAb", true}, {"branchEngine", "fasth3_omniref"}
+        }));
+        bool ab_engine_seen = false;
+        std::string ab_shot_to_clean;
+        for (const auto& s : parse_text(call_raw("list_shots", {})).value("shots", nlohmann::json::array())) {
+            if (s.value("videoEngine", std::string()) == "fasth3_omniref") { ab_engine_seen = true; ab_shot_to_clean = s.value("id", std::string()); }
+        }
+        if (!ab_shot_to_clean.empty()) (void)call_raw("delete_shots", {{"shotIds", nlohmann::json::array({ab_shot_to_clean})}});
+
+        check("PARITY_CANVAS_DOCS.multi_doc_switch_and_ab_engine_branch",
+              !new_doc_id.empty() && new_doc_id != orig_doc_id &&
+              g_blank.value("nodes", nlohmann::json::array()).empty() &&
+              g_restored.value("nodes", nlohmann::json::array()).size() == before_node_count &&
+              docs_end.value("docs", nlohmann::json::array()).size() == orig_doc_count &&
+              docs_end.value("activeDocId", std::string()) == orig_doc_id &&
+              !ab_res.value("createdNodeIds", nlohmann::json::array()).empty() && ab_engine_seen,
+              "blank=" + std::to_string(g_blank.value("nodes", nlohmann::json::array()).size()) +
+              " restored=" + std::to_string(g_restored.value("nodes", nlohmann::json::array()).size()) +
+              " abEng=" + std::to_string(ab_engine_seen));
+
+        const std::string rs1 = parse_text(call_raw("add_shot", {{"title", "RC Alpha"}, {"dialogue", "Rough cut alpha line"}})).value("shotId", std::string());
+        const std::string rs2 = parse_text(call_raw("add_shot", {{"title", "RC Beta"}, {"dialogue", "Rough cut beta line"}})).value("shotId", std::string());
+        (void)call_raw("manage_takes", {{"shotId", rs1}, {"action", "add"}, {"take", {{"outputPath", mp4_a}, {"durationSec", 3.0}, {"hasAudio", true}}}});
+        (void)call_raw("manage_takes", {{"shotId", rs2}, {"action", "add"}, {"take", {{"outputPath", mp4_b}, {"durationSec", 2.0}, {"hasAudio", true}}}});
+        const auto rc_res = call_raw("stitch_rough_cut", {
+            {"shotIds", nlohmann::json::array({rs1, rs2})}, {"width", 640}, {"height", 360},
+            {"bgmPath", mp4_a2}, {"bgmVolume", 0.25}, {"subtitles", true}
+        });
+        const auto rc_j = parse_text(rc_res);
+        const std::string rc_out = rc_j.value("outputPath", std::string());
+        const std::string rc_srt = rc_j.value("srtPath", std::string());
+        std::string srt_text;
+        { std::ifstream ifs(rc_srt, std::ios::binary); srt_text.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()); }
+        const bool srt_ok = srt_text.find("Rough cut alpha") != std::string::npos && srt_text.find("Rough cut beta") != std::string::npos;
+        const double rc_dur = rc_j.value("durationSec", 0.0);
+        const std::string rc_asset_id = rc_j.value("assetId", std::string());
+        std::error_code rc_ec;
+        const bool rc_files_before = fs::exists(rc_out, rc_ec) && fs::exists(rc_srt, rc_ec);
+        (void)call_raw("delete_asset", {{"assetId", rc_asset_id}});
+        const bool rc_files_after = fs::exists(rc_out, rc_ec);
+
+        check("PARITY_ROUGH_CUT.ffmpeg_duck_srt_and_asset_bridge",
+              !rc_res.value("isError", true) && rc_j.value("ok", false) &&
+              rc_j.value("shotCount", 0) == 2 && rc_j.value("bgmIncluded", false) && rc_j.value("subtitleTrack", false) &&
+              rc_dur > 4.0 && rc_dur < 6.5 && srt_ok &&
+              rc_files_before && !rc_asset_id.empty() && rc_files_after,
+              "dur=" + std::to_string(rc_dur) + " srtOk=" + std::to_string(srt_ok) + " enc=" + rc_j.value("encoder", std::string()));
+
+        const std::string as_ws = path_to_generic_utf8(tmp_dir / "autosave_ws");
+        bool autosave_ok = false;
+        bool external_sync_ok = false;
+        std::string autosave_detail;
+        try {
+            {
+                directstudio::StudioMcpEngine eng_a(as_ws);
+                eng_a.call_tool("add_shot", {{"title", "Persisted Take Holder"}, {"prompt", "autosave persisted prompt"}});
+                const bool flushed = eng_a.flush_autosave_now();
+                directstudio::StudioMcpEngine eng_b(as_ws);
+                const bool restored = eng_b.restore_autosave_snapshot();
+                const auto proj_b = eng_b.snapshot_project();
+                autosave_ok = flushed && restored && proj_b.shots.size() == 1 && proj_b.shots.at(0).title == "Persisted Take Holder";
+
+                std::string auto_file;
+                {
+                    const auto st_j = eng_a.call_tool("get_studio_state", {});
+                    const std::string txt = st_j["content"].at(0).value("text", "{}");
+                    auto_file = nlohmann::json::parse(txt).at("autosave").value("path", std::string());
+                }
+                directstudio::StudioProject mod = eng_a.snapshot_project();
+                directstudio::StudioShot extra;
+                extra.id = "external_shot_from_disk";
+                extra.code = "S98";
+                extra.title = "External Disk Edit Shot";
+                extra.mode = directstudio::ShotMode::T2VA;
+                extra.prompt = "external file edit sync";
+                mod.shots.push_back(extra);
+                directstudio::save_studio_file(auto_file, mod);
+
+                bool ext_seen = false;
+                for (int k = 0; k < 35; ++k) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    if (eng_b.snapshot_project().shots.size() == mod.shots.size()) { ext_seen = true; break; }
+                }
+                const auto st_b = eng_b.call_tool("get_studio_state", {});
+                const auto bj = nlohmann::json::parse(st_b["content"].at(0).value("text", "{}"));
+                external_sync_ok = ext_seen && bj.at("autosave").value("externalLoadCount", 0) >= 1;
+                autosave_detail = "flush=" + std::to_string(flushed) + " restored=" + std::to_string(restored) +
+                                  " extSeen=" + std::to_string(ext_seen) + " extCnt=" + std::to_string(bj.at("autosave").value("externalLoadCount", 0));
+            }
+        } catch (const std::exception& e) {
+            autosave_detail = std::string("exception: ") + e.what();
+        }
+        check("PARITY_AUTOSAVE.cross_instance_restore_and_external_edit_reload", autosave_ok && external_sync_ok, autosave_detail);
+    }
+
     // 5. All 14 A2 compatibility aliases execute & inject standard _deprecation object
     {
         int aliases_ok = 0;
@@ -15556,7 +24289,7 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
                 j["_deprecation"].value("deprecated", false) == true &&
                 j["_deprecation"].value("old_name", "") == old_name &&
                 j["_deprecation"].value("renamed_to", "") == expected_target &&
-                j["_deprecation"].value("remove_in", "") == "v3.0.0";
+                j["_deprecation"].value("remove_in", "") == "v4.0.0";
             if (ok) ++aliases_ok;
             else failed_aliases += old_name + "(" + res.dump().substr(0, 120) + ") ";
         };
@@ -16463,6 +25196,28 @@ void test_v282_beat_onset_and_delivery_pack_suite(WgpuCompositor& gpu) {
 
     // 2. #148 manage_delivery_pack: status & blind_review (catch AI clichés + pass clean shots)
     auto [st_ok, st_j] = call_j("manage_delivery_pack", {{"action", "status"}});
+    auto [loc_init_dry_ok, loc_init_dry] = call_j("manage_localization", {{"action", "auto_init_locale"}, {"locale", "en-US"}});
+    auto [loc_seed_ok, loc_seed] = call_j("manage_localization", {
+        {"action", "upsert_locale"}, {"locale", "en-US"},
+        {"lines", nlohmann::json::array({{{"shotId", "loc_s1"}, {"shotCode", "L01"}, {"speaker", "Narrator"}, {"sourceText", "Hello"}, {"translatedText", "Hello"}}})}
+    });
+    auto [loc_vo_dry_ok, loc_vo_dry] = call_j("manage_localization", {
+        {"action", "sync_voiceover"}, {"locale", "en-US"}, {"engine", "auto"}, {"dryRun", true}
+    });
+    auto [loc_lip_dry_ok, loc_lip_dry] = call_j("manage_localization", {
+        {"action", "sync_lip_sync"}, {"locale", "en-US"}, {"dryRun", true}
+    });
+    auto [loc_pack_ok, loc_pack] = call_j("manage_delivery_pack", {
+        {"action", "export_localized_versions"}, {"dryRun", true},
+        {"outputDir", path_to_generic_utf8(tmp_dir / "localized_dry")}
+    });
+    check("V212.localized_voice_lipsync_delivery_dryrun",
+          loc_init_dry_ok && loc_seed_ok && loc_vo_dry_ok && loc_lip_dry_ok && loc_pack_ok &&
+          loc_vo_dry["dryRun"] == true && loc_vo_dry["syncedCount"].get<int>() >= 1 &&
+          loc_lip_dry["dryRun"] == true && loc_pack["files"].size() == 5 &&
+          fs::exists(directcut::utf8_to_path(loc_pack["manifestPath"].get<std::string>())),
+          "vo=" + loc_vo_dry.dump() + " lip=" + loc_lip_dry.dump() + " pack=" + loc_pack.dump());
+
     auto [br_bad_ok, br_bad] = call_j("manage_delivery_pack", {
         {"action", "blind_review"},
         {"title", "TestCut"},
@@ -16560,6 +25315,1792 @@ void test_v282_beat_onset_and_delivery_pack_suite(WgpuCompositor& gpu) {
     fs::remove_all(tmp_dir, ec);
 }
 
+bool try_run_fake_jy_draftc_adapter(const std::vector<std::string>& args) {
+    // Grandchild branch must run BEFORE reading parent spawner mode to avoid recursion.
+    if (args.size() >= 2 && args[1] == "--task10-grandchild-sleep") {
+#ifdef _WIN32
+        const int pid = static_cast<int>(GetCurrentProcessId());
+#else
+        const int pid = static_cast<int>(getpid());
+#endif
+        if (const char* pf = std::getenv("DIRECTCUT_TASK10_GC_PID_FILE")) {
+            std::ofstream out(utf8_to_path(pf), std::ios::trunc);
+            out << pid;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(8000));
+        if (const char* sf = std::getenv("DIRECTCUT_TASK10_GC_SURVIVE_FILE")) {
+            std::ofstream out(utf8_to_path(sf), std::ios::trunc);
+            out << "survived";
+        }
+        std::exit(0);
+    }
+
+    const char* mode_raw = std::getenv("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER");
+    if (!mode_raw || !*mode_raw) return false;
+    const std::string mode = mode_raw;
+
+    const char* counter_raw = std::getenv("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE");
+    if (counter_raw && *counter_raw) {
+        const fs::path counter_path = utf8_to_path(counter_raw);
+        std::error_code ec;
+        fs::create_directories(counter_path.parent_path(), ec);
+        int count = 0;
+        {
+            std::ifstream in(counter_path);
+            if (in) in >> count;
+        }
+        std::ofstream out(counter_path, std::ios::trunc);
+        out << (count + 1);
+    }
+    const char* cwd_file_raw = std::getenv("DIRECTCUT_SELFTEST_FAKE_CWD_FILE");
+    if (cwd_file_raw && *cwd_file_raw) {
+        std::error_code ec;
+        std::ofstream out(utf8_to_path(cwd_file_raw), std::ios::trunc | std::ios::binary);
+        out << path_to_generic_utf8(fs::current_path(ec));
+    }
+
+    std::string input_arg;
+    std::string output_arg;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if ((args[i] == "-dc" || args[i] == "-ec") && i + 1 < args.size()) input_arg = args[i + 1];
+        if (args[i] == "-o" && i + 1 < args.size()) output_arg = args[i + 1];
+    }
+    auto write_out = [&](const std::string& content) {
+        if (output_arg.empty()) return;
+        std::ofstream out(utf8_to_path(output_arg), std::ios::binary | std::ios::trunc);
+        out << content;
+    };
+
+    if (mode == "sleep") {
+        const char* ms_raw = std::getenv("DIRECTCUT_SELFTEST_FAKE_SLEEP_MS");
+        const int ms = (ms_raw && *ms_raw) ? std::max(1, std::atoi(ms_raw)) : 3000;
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        std::exit(0);
+    }
+    if (mode == "badjson") {
+        write_out("this is definitely not valid json {{{");
+        std::exit(0);
+    }
+    if (mode == "nonobject") {
+        write_out("[1,2,3]");
+        std::exit(0);
+    }
+    if (mode == "copy") {
+        const char* src_raw = std::getenv("DIRECTCUT_SELFTEST_FAKE_COPY_SOURCE");
+        std::error_code ec;
+        (void)src_raw;
+        if (!input_arg.empty() && !output_arg.empty()) fs::copy_file(utf8_to_path(input_arg), utf8_to_path(output_arg), fs::copy_options::overwrite_existing, ec);
+        std::exit(ec ? 1 : 0);
+    }
+    if (mode == "exit") {
+        const char* rc_raw = std::getenv("DIRECTCUT_SELFTEST_FAKE_RC");
+        const char* err_raw = std::getenv("DIRECTCUT_SELFTEST_FAKE_STDERR");
+        std::cerr << (err_raw && *err_raw ? err_raw : "fake adapter failure") << "\n";
+        std::exit((rc_raw && *rc_raw) ? std::atoi(rc_raw) : 1);
+    }
+    if (mode == "badutf8") {
+        std::string bytes = "log prefix ";
+        // Put 200 Chinese codepoint groups first so truncation cuts inside multibyte text;
+        // keep invalid bytes near the tail so U+FFFD replacement is also retained in the excerpt.
+        if (const char* long_f = std::getenv("DIRECTCUT_SELFTEST_FAKE_UTF8_LONG")) {
+            if (std::string(long_f) == "1") {
+                for (int i = 0; i < 200; ++i) bytes += "中文测试";
+            }
+        }
+        bytes += " tail-invalid:";
+        bytes.push_back(static_cast<char>(0xFF));
+        bytes.push_back(static_cast<char>(0xFE));
+        bytes += " 中文错误 overlong:";
+        bytes.push_back(static_cast<char>(0xC0));
+        bytes.push_back(static_cast<char>(0xAF));
+        bytes += " end";
+        std::cerr.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        std::cerr.flush();
+        std::exit(11);
+    }
+    if (mode == "bigout") {
+        if (!output_arg.empty()) {
+            std::ofstream out(utf8_to_path(output_arg), std::ios::binary | std::ios::trunc);
+            out.seekp(static_cast<std::streamoff>(64ull * 1024ull * 1024ull));
+            out.put('x');
+            out.close();
+        }
+        std::exit(0);
+    }
+    if (mode == "spawner") {
+#ifdef _WIN32
+        wchar_t exe_buf[4096]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+        std::wstring cmd = L"\"" + std::wstring(exe_buf, len) + L"\" --task10-grandchild-sleep";
+        std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+        cmd_buf.push_back(L'\0');
+        PROCESS_INFORMATION gpi{};
+        STARTUPINFOW gsi{};
+        gsi.cb = sizeof(gsi);
+        const BOOL ok = CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &gsi, &gpi);
+        if (!ok) std::exit(3);
+        CloseHandle(gpi.hThread);
+        CloseHandle(gpi.hProcess);
+#endif
+        std::this_thread::sleep_for(std::chrono::milliseconds(20000));
+        std::exit(0);
+    }
+    std::exit(64);
+}
+
+template <typename F>
+struct CryptoTestScopeExit {
+    F fn;
+    ~CryptoTestScopeExit() { fn(); }
+};
+
+void test_capcut_crypto_v1_suite(WgpuCompositor& gpu, const fs::path& self_exe_path) {
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_crypto_v1_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+
+    auto write_text_local = [](const fs::path& p, const std::string& text) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << text;
+    };
+    auto write_json_local = [&](const fs::path& p, const nlohmann::json& j) {
+        write_text_local(p, j.dump(2));
+    };
+    auto read_bytes_local = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto read_json_local = [&](const fs::path& p) {
+        return nlohmann::json::parse(read_bytes_local(p));
+    };
+    auto hash_tree_local = [&](const fs::path& root) {
+        std::map<std::string, std::string> hashes;
+        std::error_code hec;
+        for (const auto& entry : fs::recursive_directory_iterator(root, hec)) {
+            if (!entry.is_regular_file(hec)) continue;
+            hashes[path_to_generic_utf8(fs::relative(entry.path(), root, hec))] = compute_file_sha256_hex(path_to_generic_utf8(entry.path()));
+        }
+        return hashes;
+    };
+    auto list_adapter_temp_dirs = []() {
+        std::set<std::string> names;
+        std::error_code lec;
+        for (const auto& entry : fs::directory_iterator(fs::temp_directory_path(), lec)) {
+            const std::string name = path_to_utf8(entry.path().filename());
+            if (name.rfind("directcut-jy-draftc-", 0) == 0) names.insert(name);
+        }
+        return names;
+    };
+    auto set_env_persistent = [](const char* key, const std::string& value) {
+#ifdef _WIN32
+        _wputenv_s(utf8_to_path(key).wstring().c_str(), value.empty() ? L"" : utf8_to_path(value).wstring().c_str());
+#else
+        if (value.empty()) unsetenv(key); else setenv(key, value.c_str(), 1);
+#endif
+    };
+    auto snapshot_env = [](const char* key) -> std::pair<bool, std::string> {
+        const char* v = std::getenv(key);
+        return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
+    };
+
+    // Note: narrow getenv is used only for ASCII test keys in this self-test runner.
+    const auto saved_fake_mode = snapshot_env("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER");
+    const auto saved_fake_counter = snapshot_env("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE");
+    const auto saved_fake_cwd = snapshot_env("DIRECTCUT_SELFTEST_FAKE_CWD_FILE");
+    const auto saved_fake_sleep = snapshot_env("DIRECTCUT_SELFTEST_FAKE_SLEEP_MS");
+    const auto saved_fake_rc = snapshot_env("DIRECTCUT_SELFTEST_FAKE_RC");
+    const auto saved_fake_stderr = snapshot_env("DIRECTCUT_SELFTEST_FAKE_STDERR");
+    const auto saved_fake_copy = snapshot_env("DIRECTCUT_SELFTEST_FAKE_COPY_SOURCE");
+    auto restore_all_fake_env = [&]() {
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", saved_fake_mode.first ? saved_fake_mode.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", saved_fake_counter.first ? saved_fake_counter.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_CWD_FILE", saved_fake_cwd.first ? saved_fake_cwd.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_SLEEP_MS", saved_fake_sleep.first ? saved_fake_sleep.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_RC", saved_fake_rc.first ? saved_fake_rc.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_STDERR", saved_fake_stderr.first ? saved_fake_stderr.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COPY_SOURCE", saved_fake_copy.first ? saved_fake_copy.second : "");
+    };
+    CryptoTestScopeExit env_guard{restore_all_fake_env};
+
+    const auto find_fixtures = []() -> fs::path {
+        std::error_code fec;
+        const std::array<fs::path, 2> starts = {fs::current_path(fec), fs::path(__FILE__).parent_path()};
+        for (const auto& start : starts) {
+            fs::path dir = start;
+            for (int depth = 0; depth < 10 && !dir.empty(); ++depth) {
+                const fs::path candidate = dir / "samples" / "cases" / "capcut" / "fixtures";
+                if (fs::exists(candidate / "jianying_9_0_draft_info_primary" / "draft_info.json", fec)) return candidate;
+                const fs::path parent = dir.parent_path();
+                if (parent == dir) break;
+                dir = parent;
+            }
+        }
+        return {};
+    };
+
+    try {
+        const fs::path fixtures = find_fixtures();
+        const fs::path fixture_dir = fixtures / "jianying_9_0_draft_info_primary";
+        const fs::path cipher_txt = fixture_dir / "draft_content.json.txt";
+        const fs::path draft_info_json = fixture_dir / "draft_info.json";
+        const fs::path project_json = fixture_dir / "Timelines" / "project.json";
+
+        // 1. Fixture provenance, official adapter hash, SHA-256 implementation parity.
+        try {
+            const std::string cipher_sha = capcut::capcut_file_sha256_hex(cipher_txt);
+            const std::string legacy_sha = compute_file_sha256_hex(path_to_generic_utf8(cipher_txt));
+            const fs::path adapter = capcut::resolve_jy_draftc_adapter_path("");
+            const std::string adapter_sha = capcut::capcut_file_sha256_hex(adapter);
+            const fs::path prov_path = adapter.parent_path() / "SOURCE.json";
+            const nlohmann::json prov = fs::is_regular_file(prov_path) ? read_json_local(prov_path) : nlohmann::json::object();
+            const fs::path abc_file = tmp_root / "sha_abc.txt";
+            write_text_local(abc_file, "abc");
+            const std::string abc_sha = capcut::capcut_file_sha256_hex(abc_file);
+            check("CAPCUT_CRYPTO_V1.fixture_cipher_bytes_sha_and_official_adapter_resource",
+                fs::exists(cipher_txt) && fs::file_size(cipher_txt) == 2984 &&
+                    cipher_sha == "2744e449b0f4846e43a091b46508212f9c1423168c3c6bf044300a184a4beb7c" &&
+                    legacy_sha == cipher_sha &&
+                    abc_sha == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+                    fs::is_regular_file(adapter) &&
+                    adapter_sha == "3f60a95c30977b7deb10e0c282d8e4e9669318380c469be9055dd9282f0bac7e" &&
+                    prov.value("assetSha256", std::string()) == "f9dd7a6dd27541dce4ba78b8d8eb93db599346f2fe8736723284d4261e543dff" &&
+                    prov.value("executableSha256", std::string()) == adapter_sha,
+                "cipherBytes=" + std::to_string(fs::exists(cipher_txt) ? fs::file_size(cipher_txt) : 0) +
+                    " cipherSha=" + cipher_sha + " adapterSha=" + adapter_sha);
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.fixture_cipher_bytes_sha_and_official_adapter_resource", false, std::string("exception: ") + e.what());
+        }
+
+        // 2. Default plaintext_only is byte-identical to legacy import and never launches adapter or resolves engine.
+        try {
+            const fs::path counter_file = tmp_root / "counters" / "plaintext_only.count";
+            const fs::path cwd_file = tmp_root / "counters" / "cwd.txt";
+            restore_all_fake_env();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "counter_only_exit64");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", path_to_generic_utf8(counter_file));
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_CWD_FILE", path_to_generic_utf8(cwd_file));
+
+            const auto legacy = import_capcut_project(path_to_generic_utf8(fixture_dir));
+            CapCutImportOptions opts;
+            opts.encrypted_mode = "plaintext_only";
+            opts.adapter_path = path_to_generic_utf8(self_exe_path);
+            opts.engine_dir = path_to_generic_utf8(tmp_root / "nonexistent_engine_dir");
+            const auto explicit_pt = import_capcut_project(path_to_generic_utf8(fixture_dir), opts);
+
+            const auto txt_err = [&]() {
+                try { (void)import_capcut_project(path_to_generic_utf8(cipher_txt), opts); return std::string(); }
+                catch (const std::exception& e) { return std::string(e.what()); }
+            }();
+
+            const auto captions_text_of = [](const Project& pr) {
+                nlohmann::json arr = nlohmann::json::array();
+                if (pr.captions.has_value()) for (const auto& ov : pr.captions->overrides) arr.push_back(ov.text);
+                return arr;
+            };
+            const auto& legacy_cs_doc = legacy.document.project.extra_fields.value("capcutSource", nlohmann::json::object()).value("document", nlohmann::json::object());
+            const auto& explicit_cs_doc = explicit_pt.document.project.extra_fields.value("capcutSource", nlohmann::json::object()).value("document", nlohmann::json::object());
+            check("CAPCUT_CRYPTO_V1.plaintext_only_matches_legacy_and_zero_adapter_spawn",
+                legacy_cs_doc == explicit_cs_doc && legacy.title == explicit_pt.title &&
+                    legacy.report.value("assetCount", -1) == explicit_pt.report.value("assetCount", -2) &&
+                    legacy.report.value("clipCount", -1) == explicit_pt.report.value("clipCount", -2) &&
+                    legacy.report.value("captionCount", -1) == explicit_pt.report.value("captionCount", -2) &&
+                    captions_text_of(legacy.document.project) == captions_text_of(explicit_pt.document.project) &&
+                    explicit_pt.report.value("sourceFile", std::string()) == path_to_generic_utf8(fs::weakly_canonical(draft_info_json)) &&
+                    explicit_pt.report.at("encryption").value("mode", std::string()) == "plaintext_only" &&
+                    !explicit_pt.report.at("encryption").value("wasEncrypted", true) &&
+                    explicit_pt.report.at("encryption").value("cryptoStatus", std::string()) == "not_run" &&
+                    explicit_pt.report.at("encryption").value("adapterLaunched", true) == false &&
+                    explicit_pt.report.at("encryption").value("l0", std::string()) == "pass" &&
+                    explicit_pt.report.at("encryption").value("l1", std::string()) == "not_run" &&
+                    explicit_pt.report.at("encryption").value("l2", std::string()) == "unpaired" &&
+                    explicit_pt.report.at("encryption").value("nativeReadback", std::string()) == "unverified" &&
+                    explicit_pt.report.at("candidateAttempts").is_array() && !explicit_pt.report.at("candidateAttempts").empty() &&
+                    !fs::exists(counter_file) && !fs::exists(cwd_file) &&
+                    txt_err.find("not a supported plaintext draft JSON") != std::string::npos,
+                "counterExists=" + std::to_string(fs::exists(counter_file)) +
+                    " srcFile=" + explicit_pt.report.value("sourceFile", std::string()) +
+                    " txtErr=" + txt_err.substr(0, 120));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.plaintext_only_matches_legacy_and_zero_adapter_spawn", false, std::string("exception: ") + e.what());
+        }
+
+        // 3. auto prefers plaintext without launching adapter or needing engine.
+        try {
+            const fs::path counter_file = tmp_root / "counters" / "auto_plain.count";
+            restore_all_fake_env();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "exit");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_RC", "64");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", path_to_generic_utf8(counter_file));
+            CapCutImportOptions opts;
+            opts.encrypted_mode = "auto";
+            opts.adapter_path = path_to_generic_utf8(self_exe_path);
+            opts.engine_dir = path_to_generic_utf8(tmp_root / "no_such_engine_for_auto_plain");
+            const auto res = import_capcut_project(path_to_generic_utf8(fixture_dir), opts);
+            check("CAPCUT_CRYPTO_V1.auto_plaintext_candidate_skips_adapter_and_engine",
+                res.report.at("encryption").value("wasEncrypted", true) == false &&
+                    res.report.at("encryption").value("cryptoStatus", std::string()) == "not_needed" &&
+                    res.report.at("encryption").value("l1", std::string()) == "not_needed" &&
+                    res.report.at("encryption").value("adapterLaunched", true) == false &&
+                    !fs::exists(counter_file) && res.report.value("captionCount", 0) == 2,
+                "counter=" + std::to_string(fs::exists(counter_file)) + " captions=" + std::to_string(res.report.value("captionCount", 0)));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.auto_plaintext_candidate_skips_adapter_and_engine", false, std::string("exception: ") + e.what());
+        }
+
+        // 4. Invalid mode and structured missing adapter / engine errors without leaking source content.
+        try {
+            restore_all_fake_env();
+            const fs::path counter_file = tmp_root / "counters" / "invalid.count";
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", path_to_generic_utf8(counter_file));
+            auto expect_throw_contains = [](auto&& fn, const std::string& needle) -> std::string {
+                try { fn(); } catch (const std::exception& e) {
+                    const std::string m = e.what();
+                    return m.find(needle) != std::string::npos ? std::string() : ("missing '" + needle + "' in: " + m.substr(0, 240));
+                }
+                return "did not throw: " + needle;
+            };
+
+            CapCutImportOptions bad_mode;
+            bad_mode.encrypted_mode = "weird_mode";
+            const std::string bad_mode_err = expect_throw_contains([&]() { (void)import_capcut_project(path_to_generic_utf8(cipher_txt), bad_mode); },
+                "ENCRYPTED_DRAFT_MODE_INVALID");
+
+            CapCutImportOptions miss_ad;
+            miss_ad.encrypted_mode = "require";
+            miss_ad.adapter_path = path_to_generic_utf8(tmp_root / "definitely_missing_jy_draftc.exe");
+            miss_ad.engine_dir = path_to_generic_utf8(tmp_root);
+            const std::string miss_ad_err = expect_throw_contains([&]() { (void)import_capcut_project(path_to_generic_utf8(cipher_txt), miss_ad); },
+                "CAPCUT_CRYPTO_ADAPTER_NOT_FOUND");
+
+            CapCutImportOptions auto_miss_ad = miss_ad;
+            auto_miss_ad.encrypted_mode = "auto";
+            const std::string auto_miss_err = expect_throw_contains([&]() { (void)import_capcut_project(path_to_generic_utf8(cipher_txt), auto_miss_ad); },
+                "CAPCUT_CRYPTO_ADAPTER_NOT_FOUND");
+
+            capcut::CapCutCryptoRequest bare_req;
+            bare_req.mode = "auto";
+            bare_req.adapter_path = miss_ad.adapter_path;
+            bare_req.engine_dir = path_to_generic_utf8(tmp_root);
+            const auto bare_ad_res = capcut::decrypt_capcut_file_isolated(cipher_txt, bare_req);
+
+            const fs::path no_dll_dir = tmp_root / "engine_dir_without_dll";
+            fs::create_directories(no_dll_dir, ec);
+            capcut::CapCutCryptoRequest dll_req;
+            dll_req.mode = "require";
+            dll_req.engine_dir = path_to_generic_utf8(no_dll_dir);
+            const auto no_dll_res = capcut::decrypt_capcut_file_isolated(cipher_txt, dll_req);
+
+            capcut::CapCutCryptoRequest no_dir_req = dll_req;
+            no_dir_req.engine_dir = path_to_generic_utf8(tmp_root / "nonexistent_engine_dir_xyz");
+            const auto no_dir_res = capcut::decrypt_capcut_file_isolated(cipher_txt, no_dir_req);
+
+            CapCutImportOptions imp_bad_eng;
+            imp_bad_eng.encrypted_mode = "require";
+            imp_bad_eng.engine_dir = path_to_generic_utf8(no_dll_dir);
+            imp_bad_eng.adapter_path = path_to_generic_utf8(capcut::resolve_jy_draftc_adapter_path(""));
+            const std::string imp_bad_eng_err = expect_throw_contains([&]() { (void)import_capcut_project(path_to_generic_utf8(cipher_txt), imp_bad_eng); },
+                "CAPCUT_CRYPTO_ENGINE_");
+
+            check("CAPCUT_CRYPTO_V1.structured_mode_adapter_engine_errors_no_process_leak",
+                bad_mode_err.empty() && miss_ad_err.empty() && auto_miss_err.empty() && imp_bad_eng_err.empty() &&
+                    !bare_ad_res.ok && bare_ad_res.code == "CAPCUT_CRYPTO_ADAPTER_NOT_FOUND" && bare_ad_res.status == "adapter_not_found" && !bare_ad_res.adapter_launched &&
+                    !no_dll_res.ok && no_dll_res.status == "engine_not_found" && no_dll_res.code == "CAPCUT_CRYPTO_ENGINE_DLL_MISSING" &&
+                    !no_dir_res.ok && no_dir_res.status == "engine_not_found" && no_dir_res.code == "CAPCUT_CRYPTO_ENGINE_NOT_FOUND" &&
+                    !fs::exists(counter_file) && cipher_txt.filename() != "draft_info.json" &&
+                    is_capcut_project_path(path_to_generic_utf8(cipher_txt)) &&
+                    is_capcut_project_path(path_to_generic_utf8(fixture_dir)) &&
+                    !is_capcut_project_path(path_to_generic_utf8(tmp_root / "random_notes.txt")),
+                "modeErr=" + bad_mode_err + " missErr=" + miss_ad_err + " autoErr=" + auto_miss_err +
+                    " impEngErr=" + imp_bad_eng_err + " noDll=" + no_dll_res.code + " noDir=" + no_dir_res.code);
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.structured_mode_adapter_engine_errors_no_process_leak", false, std::string("exception: ") + e.what());
+        }
+
+        // 5. Fake child process: timeout, non-JSON, non-object, exit codes, overwrite conflict, quoting, cwd, temp RAII cleanup.
+        try {
+            const auto temp_dirs_before = list_adapter_temp_dirs();
+            const fs::path fake_engine = tmp_root / "fake engine with space";
+            write_text_local(fake_engine / "videoeditor.dll", "dummy-dll-must-never-be-loaded");
+            const fs::path work_dir = tmp_root / "inputs with space";
+            const fs::path spaced_input = work_dir / "draft content 样本.txt";
+            write_text_local(spaced_input, "ciphertext-placeholder-not-json");
+            const std::string input_hash_before = compute_file_sha256_hex(path_to_generic_utf8(spaced_input));
+            const fs::path counter_file = tmp_root / "counters" / "fake_spawn.count";
+            const fs::path cwd_file = tmp_root / "counters" / "fake_cwd.txt";
+
+            auto fake_base = [&]() {
+                restore_all_fake_env();
+                set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "sleep");
+                set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", path_to_generic_utf8(counter_file));
+                set_env_persistent("DIRECTCUT_SELFTEST_FAKE_CWD_FILE", path_to_generic_utf8(cwd_file));
+            };
+            capcut::CapCutCryptoRequest req;
+            req.mode = "auto";
+            req.adapter_path = path_to_generic_utf8(self_exe_path);
+            req.engine_dir = path_to_generic_utf8(fake_engine);
+            req.timeout_ms = 15000;
+
+            fake_base();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "sleep");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_SLEEP_MS", "2500");
+            req.timeout_ms = 150;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto timeout_res = capcut::decrypt_capcut_file_isolated(spaced_input, req);
+            const double timeout_elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+            fake_base();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "badjson");
+            req.timeout_ms = 15000;
+            const auto badjson_res = capcut::decrypt_capcut_file_isolated(spaced_input, req);
+
+            fake_base();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "nonobject");
+            const auto nonobj_res = capcut::decrypt_capcut_file_isolated(spaced_input, req);
+
+            fake_base();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "exit");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_RC", "11");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_STDERR", "synthetic crypto failure detail");
+            const auto rc11_res = capcut::decrypt_capcut_file_isolated(spaced_input, req);
+
+            fake_base();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "exit");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_RC", "11");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_STDERR", "fail out: output exists, use -f to overwrite");
+            const auto overwrite_res = capcut::decrypt_capcut_file_isolated(spaced_input, req);
+
+            fake_base();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "exit");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_RC", "64");
+            const auto rc64_res = capcut::decrypt_capcut_file_isolated(spaced_input, req);
+
+            const fs::path copy_target = work_dir / "copy source 草稿.json";
+            const nlohmann::json expected_copy = {
+                {"tracks", nlohmann::json::array({{{"id", "t1"}, {"type", "text"}, {"segments", nlohmann::json::array()}}})},
+                {"materials", {{"texts", nlohmann::json::array()}}}
+            };
+            write_json_local(copy_target, expected_copy);
+            fake_base();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "copy");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COPY_SOURCE", path_to_generic_utf8(copy_target));
+            const auto copy_res = capcut::decrypt_capcut_file_isolated(copy_target, req);
+
+            std::string cwd_recorded = read_bytes_local(cwd_file);
+            std::string cwd_expected = path_to_generic_utf8(fs::weakly_canonical(fake_engine));
+
+            const std::array<std::pair<int, std::string>, 7> rc_table = {{
+                {8, "CAPCUT_CRYPTO_ENGINE_DLL_LOAD_FAILED"},
+                {9, "CAPCUT_CRYPTO_ENGINE_ENTRY_MISSING"},
+                {10, "CAPCUT_CRYPTO_DRAFT_PARSE_FAILED"},
+                {12, "CAPCUT_CRYPTO_DRAFT_STRUCT_INVALID"},
+                {14, "CAPCUT_CRYPTO_DIR_OR_VERSION_INVALID"},
+                {64, "CAPCUT_CRYPTO_ADAPTER_USAGE_ERROR"},
+                {1, "CAPCUT_CRYPTO_ADAPTER_EXIT"}
+            }};
+            bool table_ok = true;
+            for (const auto& [code, expected_code] : rc_table) {
+                const auto cls = capcut::capcut_crypto_exit_classification(code, "");
+                if (cls.value("code", std::string()) != expected_code) table_ok = false;
+            }
+
+            int counter_value = 0;
+            { std::ifstream in(counter_file); if (in) in >> counter_value; }
+
+            const auto temp_dirs_after = list_adapter_temp_dirs();
+            bool no_leftover_temp = true;
+            for (const auto& d : temp_dirs_after) {
+                if (!temp_dirs_before.count(d)) no_leftover_temp = false;
+            }
+
+            check("CAPCUT_CRYPTO_V1.fake_subprocess_timeout_nonjson_rc_classification_quoting_cwd_and_cleanup",
+                timeout_res.timed_out && timeout_res.status == "timeout" && timeout_res.code == "CAPCUT_CRYPTO_TIMEOUT" && timeout_res.adapter_launched &&
+                    timeout_res.temp_dir_cleaned && timeout_elapsed_sec < 2.0 && timeout_res.elapsed_ms < 1500 &&
+                    !badjson_res.ok && badjson_res.status == "output_not_json" && badjson_res.code == "CAPCUT_CRYPTO_OUTPUT_NOT_JSON" &&
+                    badjson_res.exit_code == 0 && badjson_res.temp_dir_cleaned &&
+                    !nonobj_res.ok && nonobj_res.status == "output_not_json" &&
+                    !rc11_res.ok && rc11_res.status == "crypto_failed" && rc11_res.exit_code == 11 && rc11_res.temp_dir_cleaned &&
+                    rc11_res.message.find("synthetic crypto failure detail") != std::string::npos &&
+                    !overwrite_res.ok && overwrite_res.status == "overwrite_conflict" && overwrite_res.code == "CAPCUT_CRYPTO_OVERWRITE_CONFLICT" &&
+                    !rc64_res.ok && rc64_res.status == "adapter_usage_error" && rc64_res.exit_code == 64 &&
+                    copy_res.ok && copy_res.document == expected_copy && copy_res.temp_dir_cleaned &&
+                    fs::weakly_canonical(utf8_to_path(cwd_recorded)) == fs::weakly_canonical(fake_engine) &&
+                    cwd_expected == path_to_generic_utf8(fs::weakly_canonical(fake_engine)) &&
+                    table_ok && counter_value == 7 &&
+                    input_hash_before == compute_file_sha256_hex(path_to_generic_utf8(spaced_input)) &&
+                    no_leftover_temp,
+                "counter=" + std::to_string(counter_value) + " timeoutMs=" + std::to_string(timeout_res.elapsed_ms) +
+                    " badJson=" + badjson_res.code + " rc11=" + rc11_res.code + " ow=" + overwrite_res.code +
+                    " copyOk=" + std::to_string(copy_res.ok) + " cwdMatch=" + std::to_string(cwd_recorded == cwd_expected) +
+                    " noLeftover=" + std::to_string(no_leftover_temp));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.fake_subprocess_timeout_nonjson_rc_classification_quoting_cwd_and_cleanup", false, std::string("exception: ") + e.what());
+        }
+
+        // 6. Invalid plaintext candidate and unsupported decrypted JSON fall through cleanly in auto.
+        try {
+            restore_all_fake_env();
+            const fs::path dir = tmp_root / "dir_root_cipher_vs_plain_info";
+            fs::create_directories(dir, ec);
+            fs::copy_file(cipher_txt, dir / "draft_content.json", fs::copy_options::overwrite_existing, ec);
+            fs::copy_file(draft_info_json, dir / "draft_info.json", fs::copy_options::overwrite_existing, ec);
+            const auto plain_auto = import_capcut_project(path_to_generic_utf8(dir)); // default plaintext_only
+            CapCutImportOptions miss_opts;
+            miss_opts.encrypted_mode = "auto";
+            miss_opts.adapter_path = path_to_generic_utf8(tmp_root / "no_such_adapter.exe");
+            miss_opts.engine_dir = path_to_generic_utf8(tmp_root);
+            const auto fallback_auto = import_capcut_project(path_to_generic_utf8(dir), miss_opts); // auto falls back to root draft_info plaintext
+            const auto& fb_enc = fallback_auto.report.at("encryption");
+            check("CAPCUT_CRYPTO_V1.auto_candidate_order_and_plaintext_fallback_after_failed_decrypt",
+                path_to_generic_utf8(fs::path(plain_auto.report.value("sourceFile", std::string())).filename()) == "draft_info.json" &&
+                    path_to_generic_utf8(fs::path(fallback_auto.report.value("sourceFile", std::string())).filename()) == "draft_info.json" &&
+                    fb_enc.value("wasEncrypted", true) == false &&
+                    fb_enc.value("cryptoStatus", std::string()) == "failed_fallback" &&
+                    fb_enc.value("l0", std::string()) == "degraded" &&
+                    fb_enc.value("l1", std::string()) == "degraded" &&
+                    fb_enc.value("adapterLaunched", true) == false &&
+                    fallback_auto.report.value("degradedCount", 0) >= 1 &&
+                    fallback_auto.report.at("candidateAttempts").size() == 2 &&
+                    fallback_auto.report.at("candidateAttempts").at(0).value("candidate", std::string()) == "draft_content.json" &&
+                    fallback_auto.report.at("candidateAttempts").at(0).at("attempts").size() == 2 &&
+                    !fallback_auto.report.at("candidateAttempts").at(0).at("attempts").at(1).value("ok", true),
+                "attemptsCount=" + std::to_string(fallback_auto.report.at("candidateAttempts").size()) +
+                    " firstCand=" + fallback_auto.report.at("candidateAttempts").at(0).value("candidate", std::string()));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.auto_candidate_order_and_plaintext_fallback_after_failed_decrypt", false, std::string("exception: ") + e.what());
+        }
+
+        try {
+            DecoderPool pool(1);
+            McpEngine mcp_engine(pool, gpu);
+            const auto before_p = mcp_engine.call_tool("get_project", nlohmann::json::object(), "CapCutCryptoSelftest");
+            const auto dry_default = mcp_engine.call_tool("open_project", {{"path", path_to_generic_utf8(fixture_dir)}, {"dryRun", true}}, "CapCutCryptoSelftest");
+            const auto bad_ed = mcp_engine.call_tool("open_project", {
+                {"path", path_to_generic_utf8(fixture_dir)}, {"dryRun", true},
+                {"encryptedDraft", {{"mode", "invalid-mcp-mode"}}}
+            }, "CapCutCryptoSelftest");
+            const auto after_p = mcp_engine.call_tool("get_project", nlohmann::json::object(), "CapCutCryptoSelftest");
+            std::string dry_default_text = dry_default.value("content", nlohmann::json::array()).empty() ? "" : dry_default["content"][0].value("text", "");
+            std::string bad_ed_text = bad_ed.value("content", nlohmann::json::array()).empty() ? "" : bad_ed["content"][0].value("text", "");
+            const bool before_after_same = before_p.value("isError", true) == after_p.value("isError", true) &&
+                before_p.value("content", nlohmann::json::array()).dump() == after_p.value("content", nlohmann::json::array()).dump();
+            check("CAPCUT_CRYPTO_V1.mcp_open_project_plaintext_default_dryRun_and_invalid_mode",
+                !dry_default.value("isError", true) &&
+                    dry_default_text.find("\"plaintext_only\"") != std::string::npos &&
+                    bad_ed.value("isError", false) && bad_ed_text.find("ENCRYPTED_DRAFT_MODE_INVALID") != std::string::npos &&
+                    before_after_same,
+                "dryErr=" + std::to_string(dry_default.value("isError", true)) +
+                    " badModeErr=" + std::to_string(bad_ed.value("isError", false)));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.mcp_open_project_plaintext_default_dryRun_and_invalid_mode", false, std::string("exception: ") + e.what());
+        }
+
+        // 6c. Invalid UTF-8 bytes in adapter logs are replaced by U+FFFD; auto/require reports and MCP responses never fail dump().
+        try {
+            const fs::path utf8_engine = tmp_root / "utf8_fake_engine";
+            write_text_local(utf8_engine / "videoeditor.dll", "dummy-dll");
+            const fs::path utf8_dir = tmp_root / "utf8 fallback draft";
+            fs::create_directories(utf8_dir, ec);
+            fs::copy_file(cipher_txt, utf8_dir / "draft_content.json", fs::copy_options::overwrite_existing, ec);
+            fs::copy_file(draft_info_json, utf8_dir / "draft_info.json", fs::copy_options::overwrite_existing, ec);
+            std::string bad_meta = "{\"broken\": ";
+            bad_meta.push_back(static_cast<char>(0xFF));
+            write_text_local(utf8_dir / "draft_meta_info.json", bad_meta);
+
+            restore_all_fake_env();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "badutf8");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_UTF8_LONG", "1");
+
+            CapCutImportOptions uopts;
+            uopts.encrypted_mode = "auto";
+            uopts.adapter_path = path_to_generic_utf8(self_exe_path);
+            uopts.engine_dir = path_to_generic_utf8(utf8_engine);
+            uopts.timeout_ms = 15000;
+            const auto fb = import_capcut_project(path_to_generic_utf8(utf8_dir), uopts);
+
+            const std::string report_dump = fb.report.dump(-1, ' ', false, nlohmann::json::error_handler_t::strict);
+            const std::string report_dump_ascii = fb.report.dump(2);
+            (void)report_dump_ascii;
+
+            bool has_cand_warn = false, has_meta_warn = false;
+            for (const auto& w : fb.report.value("warnings", nlohmann::json::array())) {
+                const std::string code = w.value("code", std::string());
+                if (code == "encrypted_candidate_decrypt_failed") has_cand_warn = true;
+                if (code == "draft_meta_decrypt_failed") has_meta_warn = true;
+            }
+
+            std::string sidecar_plain_err;
+            bool sidecar_attempt_found = false;
+            std::string cand_adapter_sha;
+            bool cand_attempt_launched_and_clean = false;
+            for (const auto& ca : fb.report.value("candidateAttempts", nlohmann::json::array())) {
+                if (ca.value("candidate", std::string()) == "draft_meta_info.json") {
+                    sidecar_attempt_found = true;
+                    for (const auto& at : ca.value("attempts", nlohmann::json::array())) {
+                        if (at.value("method", std::string()) == "plaintext") sidecar_plain_err = at.value("error", std::string());
+                    }
+                }
+                for (const auto& at : ca.value("attempts", nlohmann::json::array())) {
+                    if (at.value("method", std::string()) == "decrypt" && ca.value("candidate", std::string()) == "draft_content.json") {
+                        cand_adapter_sha = at.value("adapter", nlohmann::json::object()).value("sha256", std::string());
+                        cand_attempt_launched_and_clean = at.value("adapterLaunched", false) && at.value("tempDirCleaned", false);
+                    }
+                }
+            }
+
+            bool auto_dump_ok = true, req_throw_dump_ok = true, mcp_dump_ok = true;
+            std::string req_err_utf8;
+            try {
+                CapCutImportOptions ropts = uopts;
+                ropts.encrypted_mode = "require";
+                (void)import_capcut_project(path_to_generic_utf8(cipher_txt), ropts);
+                req_throw_dump_ok = false; // require must fail when adapter fails
+            } catch (const std::exception& e) {
+                req_err_utf8 = e.what();
+                try { (void)nlohmann::json({{"err", req_err_utf8}}).dump(); } catch (...) { req_throw_dump_ok = false; }
+            }
+
+            DecoderPool u_pool(1);
+            McpEngine u_mcp(u_pool, gpu);
+            nlohmann::json mcp_auto_dump_json;
+            bool mcp_auto_parsed_ok = false;
+            bool mcp_req_is_error = false;
+            std::string mcp_req_err_text;
+            try {
+                const auto m_auto = u_mcp.call_tool("open_project", {
+                    {"path", path_to_generic_utf8(utf8_dir)}, {"dryRun", true},
+                    {"encryptedDraft", {{"mode", "auto"}, {"adapterPath", path_to_generic_utf8(self_exe_path)},
+                                        {"engineDir", path_to_generic_utf8(utf8_engine)}, {"timeoutMs", 15000}}}
+                }, "CapCutCryptoSelftest");
+                const auto m_req = u_mcp.call_tool("open_project", {
+                    {"path", path_to_generic_utf8(cipher_txt)}, {"dryRun", true},
+                    {"encryptedDraft", {{"mode", "require"}, {"adapterPath", path_to_generic_utf8(self_exe_path)},
+                                        {"engineDir", path_to_generic_utf8(utf8_engine)}, {"timeoutMs", 15000}}}
+                }, "CapCutCryptoSelftest");
+                const std::string s1 = m_auto.dump();
+                const std::string s2 = m_req.dump();
+                (void)s1; (void)s2;
+                mcp_auto_dump_json = nlohmann::json::parse(m_auto.at("content").at(0).value("text", std::string()));
+                mcp_auto_parsed_ok = mcp_auto_dump_json.value("importReport", nlohmann::json::object())
+                    .value("encryption", nlohmann::json::object()).value("cryptoStatus", std::string()) == "failed_fallback";
+                mcp_req_is_error = m_req.value("isError", false);
+                if (m_req.value("content", nlohmann::json::array()).size() > 0) {
+                    mcp_req_err_text = m_req.at("content").at(0).value("text", std::string());
+                }
+            } catch (...) {
+                mcp_dump_ok = false;
+            }
+
+            const auto& fbe = fb.report.at("encryption");
+            const bool valid_utf8_invariants =
+                capcut::sanitize_capcut_utf8(report_dump) == report_dump &&
+                req_err_utf8 == capcut::sanitize_capcut_utf8(req_err_utf8) &&
+                mcp_req_err_text == capcut::sanitize_capcut_utf8(mcp_req_err_text);
+
+            check("CAPCUT_CRYPTO_V1.utf8_invalid_log_sanitized_codepoint_safe_report_and_mcp_dump",
+                fbe.value("cryptoStatus", std::string()) == "failed_fallback" &&
+                    fbe.value("l0", std::string()) == "degraded" && fbe.value("l1", std::string()) == "degraded" &&
+                    fbe.value("adapterLaunched", false) && !fbe.value("wasEncrypted", true) &&
+                    fbe.value("degraded", false) &&
+                    has_cand_warn && has_meta_warn && fb.report.value("degradedCount", 0) >= 2 &&
+                    sidecar_attempt_found && sidecar_plain_err.find("invalid JSON") != std::string::npos &&
+                    sidecar_plain_err != "draft_meta_info.json is not plaintext JSON object" &&
+                    cand_adapter_sha == capcut::capcut_file_sha256_hex(self_exe_path) &&
+                    cand_attempt_launched_and_clean &&
+                    report_dump.find("中文") != std::string::npos &&
+                    report_dump.find("\xEF\xBF\xBD") != std::string::npos &&
+                    req_err_utf8.find("\xEF\xBF\xBD") != std::string::npos &&
+                    valid_utf8_invariants && auto_dump_ok && req_throw_dump_ok && mcp_dump_ok &&
+                    mcp_auto_parsed_ok && mcp_req_is_error,
+                "cryptoStatus=" + fbe.value("cryptoStatus", std::string()) +
+                    " l1=" + fbe.value("l1", std::string()) +
+                    " candWarn=" + std::to_string(has_cand_warn) + " metaWarn=" + std::to_string(has_meta_warn) +
+                    " sideErrPrefix=" + sidecar_plain_err.substr(0, 40) +
+                    " mcpAutoOk=" + std::to_string(mcp_auto_parsed_ok) + " mcpReqErr=" + std::to_string(mcp_req_is_error) +
+                    " mcpDumpOk=" + std::to_string(mcp_dump_ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.utf8_invalid_log_sanitized_codepoint_safe_report_and_mcp_dump", false, std::string("exception: ") + e.what());
+        }
+
+        // 6d. Output 64 MiB cap (output_too_large) and non-positive/integer timeout options errors without spawning.
+        try {
+            const fs::path cap_engine = tmp_root / "cap_fake_engine";
+            write_text_local(cap_engine / "videoeditor.dll", "dummy-dll");
+            const fs::path cap_counter = tmp_root / "counters" / "cap_timeout.count";
+            restore_all_fake_env();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "bigout");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", path_to_generic_utf8(cap_counter));
+
+            capcut::CapCutCryptoRequest big_req;
+            big_req.mode = "auto";
+            big_req.adapter_path = path_to_generic_utf8(self_exe_path);
+            big_req.engine_dir = path_to_generic_utf8(cap_engine);
+            big_req.timeout_ms = 15000;
+            const auto big_res = capcut::decrypt_capcut_file_isolated(cipher_txt, big_req);
+
+            restore_all_fake_env();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", path_to_generic_utf8(cap_counter));
+            int counter_before = 0;
+            { std::ifstream in(cap_counter); if (in) in >> counter_before; }
+
+            auto throws_opt_err = [&](CapCutImportOptions o) {
+                try { (void)import_capcut_project(path_to_generic_utf8(fixture_dir), o); return false; }
+                catch (const std::exception& e) { return std::string(e.what()).find("ENCRYPTED_DRAFT_OPTIONS_INVALID") != std::string::npos; }
+            };
+            CapCutImportOptions t0_pt; t0_pt.timeout_ms = 0;
+            CapCutImportOptions tneg_auto; tneg_auto.encrypted_mode = "auto"; tneg_auto.timeout_ms = -50; tneg_auto.adapter_path = path_to_generic_utf8(self_exe_path);
+            CapCutImportOptions tneg_req; tneg_req.encrypted_mode = "require"; tneg_req.timeout_ms = -1;
+
+            capcut::CapCutCryptoRequest z_req = big_req; z_req.timeout_ms = 0;
+            capcut::CapCutCryptoRequest n_req = big_req; n_req.timeout_ms = -10;
+            const auto z_res = capcut::decrypt_capcut_file_isolated(cipher_txt, z_req);
+            const auto n_res = capcut::decrypt_capcut_file_isolated(cipher_txt, n_req);
+
+            int counter_after = 0;
+            { std::ifstream in(cap_counter); if (in) in >> counter_after; }
+
+            DecoderPool t_pool(1);
+            McpEngine t_mcp(t_pool, gpu);
+            const std::array<nlohmann::json, 4> bad_timeouts = {nlohmann::json(30000.5), nlohmann::json("30000"), nlohmann::json(0), nlohmann::json(-5)};
+            bool mcp_timeouts_all_rejected = true;
+            for (const auto& tv : bad_timeouts) {
+                const auto r = t_mcp.call_tool("open_project", {
+                    {"path", path_to_generic_utf8(fixture_dir)}, {"dryRun", true},
+                    {"encryptedDraft", {{"mode", "auto"}, {"timeoutMs", tv}}}
+                }, "CapCutCryptoSelftest");
+                const std::string text = r.value("content", nlohmann::json::array()).empty() ? "" : r["content"][0].value("text", "");
+                (void)r.dump();
+                if (!r.value("isError", false) || text.find("ENCRYPTED_DRAFT_OPTIONS_INVALID") == std::string::npos) {
+                    mcp_timeouts_all_rejected = false;
+                }
+            }
+            const auto mcp_ok_int = t_mcp.call_tool("open_project", {
+                {"path", path_to_generic_utf8(fixture_dir)}, {"dryRun", true},
+                {"encryptedDraft", {{"mode", "auto"}, {"timeoutMs", 30000}}}
+            }, "CapCutCryptoSelftest");
+
+            check("CAPCUT_CRYPTO_V1.output_too_large_64mib_and_timeout_options_errors",
+                !big_res.ok && big_res.status == "output_too_large" && big_res.code == "CAPCUT_CRYPTO_OUTPUT_TOO_LARGE" &&
+                    big_res.adapter_launched && big_res.temp_dir_cleaned &&
+                    big_res.adapter_info.value("sha256", std::string()).size() == 64 &&
+                    throws_opt_err(t0_pt) && throws_opt_err(tneg_auto) && throws_opt_err(tneg_req) &&
+                    z_res.status == "options_error" && z_res.code == "CAPCUT_CRYPTO_OPTIONS_INVALID" && !z_res.adapter_launched &&
+                    n_res.status == "options_error" && n_res.code == "CAPCUT_CRYPTO_OPTIONS_INVALID" && !n_res.adapter_launched &&
+                    counter_before == 1 && counter_after == 1 &&
+                    mcp_timeouts_all_rejected && !mcp_ok_int.value("isError", true),
+                "bigCode=" + big_res.code + " cleaned=" + std::to_string(big_res.temp_dir_cleaned) +
+                    " counters=" + std::to_string(counter_before) + "/" + std::to_string(counter_after) +
+                    " mcpBadRejected=" + std::to_string(mcp_timeouts_all_rejected));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.output_too_large_64mib_and_timeout_options_errors", false, std::string("exception: ") + e.what());
+        }
+
+        // 6e. Job Object with KILL_ON_JOB_CLOSE kills a spawned grandchild on timeout and cleans temp dir.
+        try {
+#ifdef _WIN32
+            const fs::path job_engine = tmp_root / "job_fake_engine";
+            write_text_local(job_engine / "videoeditor.dll", "dummy-dll");
+            const fs::path gc_pid_file = tmp_root / "gc_pid.txt";
+            const fs::path gc_survive_file = tmp_root / "gc_survived.txt";
+            restore_all_fake_env();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "spawner");
+            set_env_persistent("DIRECTCUT_TASK10_GC_PID_FILE", path_to_generic_utf8(gc_pid_file));
+            set_env_persistent("DIRECTCUT_TASK10_GC_SURVIVE_FILE", path_to_generic_utf8(gc_survive_file));
+
+            capcut::CapCutCryptoRequest jreq;
+            jreq.mode = "auto";
+            jreq.adapter_path = path_to_generic_utf8(self_exe_path);
+            jreq.engine_dir = path_to_generic_utf8(job_engine);
+            jreq.timeout_ms = 3000;
+            const auto jres = capcut::decrypt_capcut_file_isolated(cipher_txt, jreq);
+
+            std::string pid_str;
+            { std::ifstream in(gc_pid_file); if (in) in >> pid_str; }
+            const unsigned long gc_pid = std::strtoul(pid_str.c_str(), nullptr, 10);
+            bool gc_terminated = false;
+            if (gc_pid > 0) {
+                HANDLE hgc = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(gc_pid));
+                if (!hgc) {
+                    gc_terminated = true;
+                } else {
+                    gc_terminated = (WaitForSingleObject(hgc, 3000) == WAIT_OBJECT_0);
+                    CloseHandle(hgc);
+                }
+            }
+            set_env_persistent("DIRECTCUT_TASK10_GC_PID_FILE", "");
+            set_env_persistent("DIRECTCUT_TASK10_GC_SURVIVE_FILE", "");
+
+            check("CAPCUT_CRYPTO_V1.job_object_tree_timeout_kills_grandchild_and_cleans_temp",
+                jres.timed_out && jres.status == "timeout" && jres.code == "CAPCUT_CRYPTO_TIMEOUT" &&
+                    jres.adapter_launched && jres.temp_dir_cleaned &&
+                    gc_pid > 0 && gc_terminated && !fs::exists(gc_survive_file),
+                "timedOut=" + std::to_string(jres.timed_out) + " adapterLaunched=" + std::to_string(jres.adapter_launched) +
+                    " gcPid=" + std::to_string(gc_pid) + " gcTerminated=" + std::to_string(gc_terminated) +
+                    " tempCleaned=" + std::to_string(jres.temp_dir_cleaned) + " elapsedMs=" + std::to_string(jres.elapsed_ms));
+#endif
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.job_object_tree_timeout_kills_grandchild_and_cleans_temp", false, std::string("exception: ") + e.what());
+        }
+
+        // 6f. Default plaintext_only fallback with raw 0xFF in draft_content.json must produce dumpable candidateAttempts.
+        try {
+            const fs::path pt_dir = tmp_root / "plaintext only bad utf8 fallback";
+            fs::create_directories(pt_dir, ec);
+            std::string bad_json = "{\"x\": ";
+            bad_json.push_back(static_cast<char>(0xFF));
+            bad_json += ", \"y\": 1}";
+            write_text_local(pt_dir / "draft_content.json", bad_json);
+            fs::copy_file(draft_info_json, pt_dir / "draft_info.json", fs::copy_options::overwrite_existing, ec);
+            const std::string bad_src_sha_before = compute_file_sha256_hex(path_to_generic_utf8(pt_dir / "draft_content.json"));
+            const fs::path pt_counter = tmp_root / "counters" / "pt_bad_utf8.count";
+
+            restore_all_fake_env();
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", "exit");
+            set_env_persistent("DIRECTCUT_SELFTEST_FAKE_COUNTER_FILE", path_to_generic_utf8(pt_counter));
+
+            const auto pt_imp = import_capcut_project(path_to_generic_utf8(pt_dir)); // default 1-arg plaintext_only
+            std::string pt_dump;
+            bool pt_dump_ok = true;
+            try {
+                pt_dump = pt_imp.report.dump(-1, ' ', false, nlohmann::json::error_handler_t::strict);
+            } catch (const std::exception&) {
+                pt_dump_ok = false;
+                throw;
+            }
+
+            std::string cand_err;
+            bool found_cand_err = false;
+            for (const auto& ca : pt_imp.report.value("candidateAttempts", nlohmann::json::array())) {
+                if (ca.value("candidate", std::string()) == "draft_content.json") {
+                    for (const auto& at : ca.value("attempts", nlohmann::json::array())) {
+                        if (at.value("method", std::string()) == "plaintext") {
+                            cand_err = at.value("error", std::string());
+                            found_cand_err = true;
+                        }
+                    }
+                }
+            }
+            const auto& pe = pt_imp.report.at("encryption");
+            check("CAPCUT_CRYPTO_V1.plaintext_only_bad_utf8_source_fallback_candidateAttempts_clean",
+                pt_dump_ok && !pt_imp.report.is_null() &&
+                    pe.value("cryptoStatus", std::string()) == "not_run" &&
+                    pe.value("l1", std::string()) == "not_run" &&
+                    pe.value("adapterLaunched", true) == false &&
+                    pt_imp.report.value("sourceFile", std::string()).find("draft_info.json") != std::string::npos &&
+                    !fs::exists(pt_counter) &&
+                    found_cand_err && cand_err.find("invalid JSON") != std::string::npos &&
+                    cand_err.find("\xEF\xBF\xBD") != std::string::npos &&
+                    cand_err.find(static_cast<char>(0xFF)) == std::string::npos &&
+                    pt_dump.find("\xEF\xBF\xBD") != std::string::npos &&
+                    capcut::sanitize_capcut_utf8(pt_dump) == pt_dump &&
+                    bad_src_sha_before == compute_file_sha256_hex(path_to_generic_utf8(pt_dir / "draft_content.json")),
+                "dumpOk=" + std::to_string(pt_dump_ok) + " cryptoStatus=" + pe.value("cryptoStatus", std::string()) +
+                    " errHasUfffd=" + std::to_string(cand_err.find("\xEF\xBF\xBD") != std::string::npos) +
+                    " errHasInvalidJson=" + std::to_string(cand_err.find("invalid JSON") != std::string::npos));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V1.plaintext_only_bad_utf8_source_fallback_candidateAttempts_clean", false, std::string("exception: ") + e.what());
+        }
+
+        // 7. Real engine tests: ONLY run when DIRECTCUT_JY_ENGINE_DIR is injected; failures always fail (never skip a real failure).
+        const char* engine_env = std::getenv("DIRECTCUT_JY_ENGINE_DIR");
+        if (engine_env && *engine_env) {
+            const fs::path env_engine_dir = utf8_to_path(engine_env);
+            const fs::path resolved_engine = capcut::resolve_jy_engine_dir_path("");
+            const fs::path resolved_adapter = capcut::resolve_jy_draftc_adapter_path("");
+            const std::string engine_dll_sha = capcut::capcut_file_sha256_hex(resolved_engine / "videoeditor.dll");
+            const std::string adapter_sha = capcut::capcut_file_sha256_hex(resolved_adapter);
+
+            check("CAPCUT_CRYPTO_V1.real_env_engine_and_adapter_resolution",
+                fs::is_regular_file(env_engine_dir / "videoeditor.dll") &&
+                    fs::weakly_canonical(resolved_engine) == fs::weakly_canonical(env_engine_dir) &&
+                    fs::is_regular_file(resolved_adapter) && adapter_sha.size() == 64 && engine_dll_sha.size() == 64,
+                "adapterSha256=" + adapter_sha + " engineDllSha256=" + engine_dll_sha +
+                    " engineDirMatchesEnv=" + std::to_string(fs::weakly_canonical(resolved_engine) == fs::weakly_canonical(env_engine_dir)));
+
+            // 7a. Public JY 9.0 ciphertext (.txt) -> real decrypt -> tracks/materials -> L1 native + plaintext export roundtrip.
+            try {
+                const std::string fixture_hash_before = compute_file_sha256_hex(path_to_generic_utf8(cipher_txt));
+                const auto fixture_tree_before = hash_tree_local(fixture_dir);
+
+                CapCutImportOptions req_opts;
+                req_opts.encrypted_mode = "require";
+                req_opts.timeout_ms = 60000;
+                const auto imp_req = import_capcut_project(path_to_generic_utf8(cipher_txt), req_opts);
+                CapCutImportOptions auto_opts = req_opts;
+                auto_opts.encrypted_mode = "auto";
+                const auto imp_auto = import_capcut_project(path_to_generic_utf8(cipher_txt), auto_opts);
+
+                const auto& doc_json = imp_req.document.project.extra_fields.value("capcutSource", nlohmann::json::object()).value("document", nlohmann::json::object());
+                const int track_count = static_cast<int>(doc_json.value("tracks", nlohmann::json::array()).size());
+                const bool mats_ok = doc_json.contains("materials") && doc_json.at("materials").is_object();
+
+                SavedDocument rt_doc = parse_room(serialize_room(imp_req.document));
+                const auto& rt_src = rt_doc.project.extra_fields.value("capcutSource", nlohmann::json::object());
+                const bool l1_room_rt = rt_src.value("document", nlohmann::json::object()) == doc_json &&
+                    rt_doc.project.captions.has_value() == imp_req.document.project.captions.has_value() &&
+                    (!imp_req.document.project.captions.has_value() ||
+                     rt_doc.project.captions->overrides.size() == imp_req.document.project.captions->overrides.size());
+
+                const fs::path export_dir = tmp_root / "real decrypted export roundtrip";
+                CapCutExportOptions exp_opts;
+                exp_opts.output_path = path_to_generic_utf8(export_dir);
+                const auto exp_res = export_capcut_project(imp_req.document.project, exp_opts);
+                std::string exported_raw;
+                if (fs::is_regular_file(export_dir / "draft_content.json")) exported_raw = read_bytes_local(export_dir / "draft_content.json");
+                const auto reimp = exp_res.ok ? import_capcut_project(path_to_generic_utf8(export_dir)) : CapCutImportResult{};
+
+                DecoderPool real_pool(1);
+                McpEngine real_mcp(real_pool, gpu);
+                const auto mcp_dry_before = real_mcp.call_tool("get_project", nlohmann::json::object(), "CapCutCryptoSelftest");
+                const auto mcp_dry_res = real_mcp.call_tool("open_project", {
+                    {"path", path_to_generic_utf8(cipher_txt)}, {"dryRun", true},
+                    {"encryptedDraft", {{"mode", "require"}, {"timeoutMs", 60000}}}
+                }, "CapCutCryptoSelftest");
+                const auto mcp_dry_after = real_mcp.call_tool("get_project", nlohmann::json::object(), "CapCutCryptoSelftest");
+                bool mcp_dry_parsed_ok = false;
+                nlohmann::json mcp_dry_json;
+                try {
+                    mcp_dry_json = nlohmann::json::parse(mcp_dry_res.at("content").at(0).value("text", std::string()));
+                    mcp_dry_parsed_ok = mcp_dry_json.value("importReport", nlohmann::json::object()).value("encryption", nlohmann::json::object()).value("wasEncrypted", false);
+                } catch (...) {}
+                const bool mcp_state_untouched = mcp_dry_before.value("content", nlohmann::json::array()).dump() ==
+                    mcp_dry_after.value("content", nlohmann::json::array()).dump();
+
+                const fs::path draft_root_expected = fs::weakly_canonical(fixture_dir);
+                const std::string reported_draft_root = imp_req.document.project.extra_fields.value("capcutSource", nlohmann::json::object()).value("draftRoot", std::string());
+
+                bool has_smoke_caption = false;
+                if (imp_req.document.project.captions.has_value()) {
+                    for (const auto& ov : imp_req.document.project.captions->overrides) {
+                        if (ov.text == "smoke-test") has_smoke_caption = true;
+                    }
+                }
+                check("CAPCUT_CRYPTO_V1.real_public_jy9_ciphertext_decrypt_import_roundtrip_and_readonly",
+                    !doc_json.is_null() && track_count >= 1 && mats_ok && has_smoke_caption &&
+                        imp_req.report.value("captionCount", 0) >= 1 &&
+                        imp_req.report.at("encryption").value("wasEncrypted", false) &&
+                        imp_req.report.at("encryption").value("documentWasEncrypted", false) &&
+                        imp_req.report.at("encryption").value("cryptoStatus", std::string()) == "decrypted" &&
+                        imp_req.report.at("encryption").at("decryptedFiles").is_array() &&
+                        imp_req.report.at("encryption").at("decryptedFiles").size() == 1 &&
+                        imp_req.report.at("encryption").at("adapter").value("sha256", std::string()) == adapter_sha &&
+                        imp_req.report.at("encryption").at("engine").value("dllSha256", std::string()) == engine_dll_sha &&
+                        imp_req.report.at("encryption").value("l0", std::string()) == "pass" &&
+                        imp_req.report.at("encryption").value("l1", std::string()) == "pass" &&
+                        imp_req.report.at("encryption").value("l2", std::string()) == "unpaired" &&
+                        imp_req.report.at("encryption").value("l3", std::string()) == "unverified" &&
+                        imp_req.report.at("encryption").value("nativeReadback", std::string()) == "unverified" &&
+                        imp_auto.report.at("encryption").value("wasEncrypted", false) &&
+                        imp_auto.report.value("captionCount", 0) == imp_req.report.value("captionCount", 0) &&
+                        !mcp_dry_res.value("isError", true) && mcp_dry_parsed_ok && mcp_state_untouched &&
+                        l1_room_rt && !reported_draft_root.empty() && fs::weakly_canonical(utf8_to_path(reported_draft_root)) == draft_root_expected &&
+                        exp_res.ok && exp_res.report.value("nativeReadback", std::string()) == "unverified" &&
+                        !exported_raw.empty() && exported_raw.find("$dc_capcut_path:") == std::string::npos &&
+                        reimp.report.value("captionCount", 0) == imp_req.report.value("captionCount", 0) &&
+                        fixture_hash_before == compute_file_sha256_hex(path_to_generic_utf8(cipher_txt)) &&
+                        fixture_tree_before == hash_tree_local(fixture_dir),
+                    "tracks=" + std::to_string(track_count) + " captions=" + std::to_string(imp_req.report.value("captionCount", 0)) +
+                        " l1RoomRt=" + std::to_string(l1_room_rt) + " exportOk=" + std::to_string(exp_res.ok) +
+                        " mcpDry=" + std::to_string(mcp_dry_parsed_ok && mcp_state_untouched) +
+                        " exportErr=" + exp_res.error + " adapterSha=" + adapter_sha + " engineDllSha=" + engine_dll_sha);
+            } catch (const std::exception& e) {
+                check("CAPCUT_CRYPTO_V1.real_public_jy9_ciphertext_decrypt_import_roundtrip_and_readonly", false, std::string("exception: ") + e.what());
+            }
+
+            // 7b. Nested encrypted main timeline beats stale plaintext root draft_info; root encrypted draft_content beats root draft_info.
+            try {
+                const auto pointer_json = read_json_local(project_json);
+                const std::string main_id = pointer_json.value("main_timeline_id", std::string());
+                const fs::path dir_a = tmp_root / "nested encrypted priority draft";
+                fs::create_directories(dir_a / "Timelines" / utf8_to_path(main_id), ec);
+                fs::copy_file(project_json, dir_a / "Timelines" / "project.json", fs::copy_options::overwrite_existing, ec);
+                fs::copy_file(cipher_txt, dir_a / "Timelines" / utf8_to_path(main_id) / "draft_content.json", fs::copy_options::overwrite_existing, ec);
+                fs::copy_file(draft_info_json, dir_a / "draft_info.json", fs::copy_options::overwrite_existing, ec);
+                const auto imp_nested = import_capcut_project(path_to_generic_utf8(dir_a), []() {
+                    CapCutImportOptions o; o.encrypted_mode = "auto"; o.timeout_ms = 60000; return o;
+                }());
+                const std::string nested_expected = path_to_generic_utf8(fs::weakly_canonical(dir_a / "Timelines" / utf8_to_path(main_id) / "draft_content.json"));
+
+                const fs::path dir_b = tmp_root / "root content cipher before draft_info";
+                fs::create_directories(dir_b, ec);
+                fs::copy_file(cipher_txt, dir_b / "draft_content.json", fs::copy_options::overwrite_existing, ec);
+                fs::copy_file(draft_info_json, dir_b / "draft_info.json", fs::copy_options::overwrite_existing, ec);
+                const auto imp_root_c = import_capcut_project(path_to_generic_utf8(dir_b), []() {
+                    CapCutImportOptions o; o.encrypted_mode = "require"; o.timeout_ms = 60000; return o;
+                }());
+                const std::string root_c_expected = path_to_generic_utf8(fs::weakly_canonical(dir_b / "draft_content.json"));
+
+                const auto plain_info_imp = import_capcut_project(path_to_generic_utf8(draft_info_json));
+                check("CAPCUT_CRYPTO_V1.real_candidate_order_nested_then_root_content_then_draft_info",
+                    plain_info_imp.report.value("captionCount", 0) == 2 &&
+                        imp_nested.report.value("captionCount", 0) == 1 &&
+                        imp_nested.report.at("encryption").value("wasEncrypted", false) &&
+                        imp_nested.report.value("sourceFile", std::string()) == nested_expected &&
+                        imp_nested.report.at("candidateAttempts").size() == 1 &&
+                        imp_nested.report.at("candidateAttempts").at(0).value("candidate", std::string()).rfind("Timelines/", 0) == 0 &&
+                        imp_root_c.report.at("encryption").value("wasEncrypted", false) &&
+                        imp_root_c.report.value("sourceFile", std::string()) == root_c_expected &&
+                        imp_root_c.report.at("candidateAttempts").size() == 1 &&
+                        imp_root_c.report.at("candidateAttempts").at(0).value("candidate", std::string()) == "draft_content.json",
+                    "nestedSrcOk=" + std::to_string(imp_nested.report.value("sourceFile", std::string()) == nested_expected) +
+                        " nestedCaps=" + std::to_string(imp_nested.report.value("captionCount", 0)) +
+                        " rootSrcOk=" + std::to_string(imp_root_c.report.value("sourceFile", std::string()) == root_c_expected));
+            } catch (const std::exception& e) {
+                check("CAPCUT_CRYPTO_V1.real_candidate_order_nested_then_root_content_then_draft_info", false, std::string("exception: ") + e.what());
+            }
+
+            // 7c. -ec roundtrip on public small plaintext: random IV (cipher sha differs) vs -dc semantic JSON equality; encrypted meta sidecar.
+            try {
+                const fs::path enc_work = tmp_root / "encrypt roundtrip space";
+                fs::create_directories(enc_work, ec);
+                const nlohmann::json public_plain = read_json_local(draft_info_json);
+                const fs::path plain_file = enc_work / "public small plain.json";
+                write_json_local(plain_file, public_plain);
+
+                capcut::CapCutCryptoRequest enc_req;
+                enc_req.mode = "auto";
+                enc_req.timeout_ms = 60000;
+                const fs::path enc_a = enc_work / "cipher_a.bin";
+                const fs::path enc_b = enc_work / "cipher_b.bin";
+                const auto e1 = capcut::encrypt_capcut_file_isolated(plain_file, enc_a, enc_req);
+                const auto e2 = capcut::encrypt_capcut_file_isolated(plain_file, enc_b, enc_req);
+                const auto d1 = capcut::decrypt_capcut_file_isolated(enc_a, enc_req);
+                const auto d2 = capcut::decrypt_capcut_file_isolated(enc_b, enc_req);
+                const std::string sha_enc_a = compute_file_sha256_hex(path_to_generic_utf8(enc_a));
+                const std::string sha_enc_b = compute_file_sha256_hex(path_to_generic_utf8(enc_b));
+
+                // Real App-encrypted draft_meta_info.json (.txt fixture) sidecar decryption alongside public encrypted draft_content.
+                const fs::path meta_txt_fixture = fixture_dir / "draft_meta_info.json.txt";
+                const std::string meta_fixture_sha_before = compute_file_sha256_hex(path_to_generic_utf8(meta_txt_fixture));
+                const fs::path side_root = tmp_root / "sidecar encrypted draft";
+                fs::create_directories(side_root, ec);
+                fs::copy_file(cipher_txt, side_root / "draft_content.json", fs::copy_options::overwrite_existing, ec);
+                fs::copy_file(meta_txt_fixture, side_root / "draft_meta_info.json", fs::copy_options::overwrite_existing, ec);
+                // Decoy plaintext root draft_info that must NOT win over encrypted root draft_content.
+                fs::copy_file(draft_info_json, side_root / "draft_info.json", fs::copy_options::overwrite_existing, ec);
+                const auto side_draft_sha = compute_file_sha256_hex(path_to_generic_utf8(side_root / "draft_content.json"));
+                const auto side_meta_sha = compute_file_sha256_hex(path_to_generic_utf8(side_root / "draft_meta_info.json"));
+
+                CapCutImportOptions side_opts;
+                side_opts.encrypted_mode = "require";
+                side_opts.timeout_ms = 60000;
+                const auto side_imp = import_capcut_project(path_to_generic_utf8(side_root), side_opts);
+
+                const auto side_raw_meta = capcut::decrypt_capcut_file_isolated(side_root / "draft_meta_info.json", enc_req);
+                bool sidecar_attempt_ok = false;
+                for (const auto& ca : side_imp.report.value("candidateAttempts", nlohmann::json::array())) {
+                    if (ca.value("candidate", std::string()) != "draft_meta_info.json") continue;
+                    for (const auto& at : ca.value("attempts", nlohmann::json::array())) {
+                        if (at.value("method", std::string()) == "decrypt" && at.value("ok", false)) sidecar_attempt_ok = true;
+                    }
+                }
+                const auto& saved_meta = side_imp.document.project.extra_fields.value("capcutSource", nlohmann::json::object()).value("metaInfo", nlohmann::json::object());
+                const auto side_groups = saved_meta.value("draft_materials", nlohmann::json::array());
+                bool side_type0_group_present = false;
+                for (const auto& g : side_groups) {
+                    if (g.value("type", -1) == 0 && g.value("value", nlohmann::json::array()).size() == 1) side_type0_group_present = true;
+                }
+
+                check("CAPCUT_CRYPTO_V1.real_encrypt_decrypt_semantic_json_roundtrip_and_encrypted_meta_sidecar",
+                    e1.ok && e2.ok && d1.ok && d2.ok &&
+                        sha_enc_a.size() == 64 && sha_enc_b.size() == 64 && sha_enc_a != sha_enc_b &&
+                        d1.document == public_plain && d2.document == public_plain &&
+                        e1.temp_dir_cleaned && d1.temp_dir_cleaned &&
+                        side_raw_meta.ok && meta_fixture_sha_before == compute_file_sha256_hex(path_to_generic_utf8(meta_txt_fixture)) &&
+                        side_imp.report.at("encryption").value("wasEncrypted", false) &&
+                        side_imp.report.at("encryption").value("documentWasEncrypted", false) &&
+                        side_imp.report.at("encryption").value("metaWasEncrypted", false) &&
+                        side_imp.report.at("encryption").at("decryptedFiles").size() == 2 &&
+                        side_imp.report.value("sourceFile", std::string()) == path_to_generic_utf8(fs::weakly_canonical(side_root / "draft_content.json")) &&
+                        sidecar_attempt_ok && side_groups.size() == 7 && side_type0_group_present &&
+                        side_draft_sha == compute_file_sha256_hex(path_to_generic_utf8(side_root / "draft_content.json")) &&
+                        side_meta_sha == compute_file_sha256_hex(path_to_generic_utf8(side_root / "draft_meta_info.json")),
+                    "ivDistinct=" + std::to_string(sha_enc_a != sha_enc_b) + " semEq1=" + std::to_string(d1.document == public_plain) +
+                        " metaDec=" + std::to_string(side_imp.report.at("encryption").value("metaWasEncrypted", false)) +
+                        " sidecarAttemptOk=" + std::to_string(sidecar_attempt_ok) +
+                        " groups=" + std::to_string(side_groups.size()) +
+                        (side_imp.report.value("warnings", nlohmann::json::array()).empty() ? "" : " warn0=" + side_imp.report.value("warnings", nlohmann::json::array()).at(0).dump().substr(0, 200)));
+            } catch (const std::exception& e) {
+                check("CAPCUT_CRYPTO_V1.real_encrypt_decrypt_semantic_json_roundtrip_and_encrypted_meta_sidecar", false, std::string("exception: ") + e.what());
+            }
+            // 7d. Real decryption of main + failing sidecar -> partial/degraded and real meta plaintext parse error.
+            try {
+                const fs::path pdir = tmp_root / "partial main decrypted meta failed";
+                fs::create_directories(pdir, ec);
+                fs::copy_file(cipher_txt, pdir / "draft_content.json", fs::copy_options::overwrite_existing, ec);
+                write_text_local(pdir / "draft_meta_info.json", "{\"broken_meta\": ");
+                CapCutImportOptions popts;
+                popts.encrypted_mode = "require";
+                popts.timeout_ms = 60000;
+                const auto pimp = import_capcut_project(path_to_generic_utf8(pdir), popts);
+
+                bool meta_plain_real_err = false;
+                for (const auto& ca : pimp.report.value("candidateAttempts", nlohmann::json::array())) {
+                    if (ca.value("candidate", std::string()) != "draft_meta_info.json") continue;
+                    for (const auto& at : ca.value("attempts", nlohmann::json::array())) {
+                        if (at.value("method", std::string()) == "plaintext" &&
+                            at.value("error", std::string()).find("invalid JSON") != std::string::npos) {
+                            meta_plain_real_err = true;
+                        }
+                    }
+                }
+                bool has_meta_warn = false;
+                for (const auto& w : pimp.report.value("warnings", nlohmann::json::array())) {
+                    if (w.value("code", std::string()) == "draft_meta_decrypt_failed") has_meta_warn = true;
+                }
+                const auto& pe = pimp.report.at("encryption");
+                check("CAPCUT_CRYPTO_V1.real_sidecar_decrypt_failure_partial_degraded_real_parse_error",
+                    pe.value("wasEncrypted", false) && pe.value("documentWasEncrypted", false) &&
+                        !pe.value("metaWasEncrypted", true) && pe.value("cryptoStatus", std::string()) == "partial" &&
+                        pe.value("l0", std::string()) == "degraded" && pe.value("l1", std::string()) == "degraded" &&
+                        pe.value("degraded", false) && pe.value("adapterLaunched", false) &&
+                        pe.at("adapter").value("sha256", std::string()) == adapter_sha &&
+                        pe.at("engine").value("dllSha256", std::string()) == engine_dll_sha &&
+                        meta_plain_real_err && has_meta_warn && pimp.report.value("degradedCount", 0) >= 1,
+                    "status=" + pe.value("cryptoStatus", std::string()) +
+                        " l0=" + pe.value("l0", std::string()) + " l1=" + pe.value("l1", std::string()) +
+                        " realParseErr=" + std::to_string(meta_plain_real_err) + " warn=" + std::to_string(has_meta_warn));
+            } catch (const std::exception& e) {
+                check("CAPCUT_CRYPTO_V1.real_sidecar_decrypt_failure_partial_degraded_real_parse_error", false, std::string("exception: ") + e.what());
+            }
+        } else {
+            std::cerr << "[INFO] CAPCUT_CRYPTO_V1 real-engine checks not registered: DIRECTCUT_JY_ENGINE_DIR is not set\n";
+        }
+
+        restore_all_fake_env();
+        fs::remove_all(tmp_root, ec);
+    } catch (const std::exception& e) {
+        restore_all_fake_env();
+        check("CAPCUT_CRYPTO_V1.suite_unhandled_exception", false, e.what());
+        std::error_code rec;
+        fs::remove_all(tmp_root, rec);
+    }
+}
+
+void test_capcut_crypto_v2_suite(WgpuCompositor& gpu, const fs::path& self_exe_path) {
+    const fs::path tmp_root = fs::temp_directory_path() / ("directcut_capcut_crypto_v2_" + generate_uuid().substr(0, 8));
+    std::error_code ec;
+    fs::create_directories(tmp_root, ec);
+
+    auto write_text_local = [](const fs::path& p, const std::string& s) {
+        std::error_code mec;
+        fs::create_directories(p.parent_path(), mec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << s;
+    };
+    auto write_json_local = [&](const fs::path& p, const nlohmann::json& j) {
+        write_text_local(p, j.dump(2));
+    };
+    auto read_bytes_local = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    auto read_json_local = [&](const fs::path& p) {
+        return nlohmann::json::parse(read_bytes_local(p));
+    };
+    auto hash_tree_local = [&](const fs::path& root) {
+        std::map<std::string, std::string> hashes;
+        std::error_code hec;
+        for (const auto& entry : fs::recursive_directory_iterator(root, hec)) {
+            if (!entry.is_regular_file(hec)) continue;
+            hashes[path_to_generic_utf8(fs::relative(entry.path(), root, hec))] = compute_file_sha256_hex(path_to_generic_utf8(entry.path()));
+        }
+        return hashes;
+    };
+    auto list_adapter_temp_dirs = []() {
+        std::set<std::string> names;
+        std::error_code lec;
+        for (const auto& entry : fs::directory_iterator(fs::temp_directory_path(), lec)) {
+            const std::string name = path_to_utf8(entry.path().filename());
+            if (name.rfind("directcut-jy-draftc-", 0) == 0) names.insert(name);
+        }
+        return names;
+    };
+    auto parent_is_empty_or_absent = [](const fs::path& p) {
+        std::error_code pec;
+        if (!fs::exists(p, pec)) return true;
+        return fs::is_empty(p, pec);
+    };
+    auto only_target_in_parent = [](const fs::path& parent, const fs::path& target) {
+        std::error_code iec;
+        if (!fs::is_directory(parent, iec) || iec) return false;
+        size_t count = 0;
+        bool match_name = false;
+        for (const auto& entry : fs::directory_iterator(parent, iec)) {
+            if (iec) return false;
+            ++count;
+            match_name = (entry.path().filename() == target.filename());
+        }
+        return !iec && count == 1 && match_name;
+    };
+    auto encrypted_failure_report_base_ok = [](const CapCutExportResult& r) {
+        if (r.ok || r.error.empty() || !r.report.is_object()) return false;
+        const auto rt = r.report.value("roundtrip", nlohmann::json::object());
+        const bool rt_false_bool = rt.contains("ok") && rt.at("ok").is_boolean() && !rt.at("ok").get<bool>();
+        return r.report.value("outputEncryption", std::string()) == "encrypted" &&
+            rt_false_bool && !rt.value("stage", std::string()).empty() &&
+            r.report.value("nativeReadback", std::string()) == "unverified";
+    };
+    auto set_env_persistent = [](const char* key, const std::string& value) {
+#ifdef _WIN32
+        _wputenv_s(utf8_to_path(key).wstring().c_str(), value.empty() ? L"" : utf8_to_path(value).wstring().c_str());
+#else
+        if (value.empty()) unsetenv(key); else setenv(key, value.c_str(), 1);
+#endif
+    };
+    auto snapshot_env = [](const char* key) -> std::pair<bool, std::string> {
+        const char* v = std::getenv(key);
+        return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
+    };
+    const auto saved_mode = snapshot_env("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER");
+    const auto saved_rc = snapshot_env("DIRECTCUT_SELFTEST_FAKE_RC");
+    const auto saved_stderr = snapshot_env("DIRECTCUT_SELFTEST_FAKE_STDERR");
+    const auto saved_sleep = snapshot_env("DIRECTCUT_SELFTEST_FAKE_SLEEP_MS");
+    auto restore_fake_env = [&]() {
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", saved_mode.first ? saved_mode.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_RC", saved_rc.first ? saved_rc.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_STDERR", saved_stderr.first ? saved_stderr.second : "");
+        set_env_persistent("DIRECTCUT_SELFTEST_FAKE_SLEEP_MS", saved_sleep.first ? saved_sleep.second : "");
+    };
+    struct V2EnvGuard {
+        std::function<void()> fn;
+        ~V2EnvGuard() { fn(); }
+    } env_guard{restore_fake_env};
+
+    try {
+        const auto find_up = [](const fs::path& rel) -> fs::path {
+            std::error_code fec;
+            const std::array<fs::path, 2> starts = {fs::current_path(fec), fs::path(__FILE__).parent_path()};
+            for (const auto& start : starts) {
+                fs::path dir = start;
+                for (int depth = 0; depth < 10 && !dir.empty(); ++depth) {
+                    if (fs::exists(dir / rel, fec)) return dir / rel;
+                    const fs::path parent = dir.parent_path();
+                    if (parent == dir) break;
+                    dir = parent;
+                }
+            }
+            return {};
+        };
+        const fs::path fixtures = find_up(fs::path("samples") / "cases" / "capcut" / "fixtures");
+        const fs::path sample_vid = find_up(fs::path("samples") / "media" / "01_coastal_cafe_16x9.mp4");
+
+        nlohmann::json base_draft = {
+            {"name", "CryptoV2Src"}, {"fps", 30}, {"duration", 3000000},
+            {"platform", {{"app_source", "cc"}, {"app_version", "5.9.0"}}},
+            {"canvas_config", {{"width", 1280}, {"height", 720}, {"ratio", "16:9"}}},
+            {"materials", {
+                {"videos", nlohmann::json::array({{{"id", "v1"}, {"type", "video"}, {"path", path_to_generic_utf8(sample_vid)},
+                    {"duration", 4000000}, {"width", 1280}, {"height", 720}}})},
+                {"audios", nlohmann::json::array()},
+                {"texts", nlohmann::json::array({{{"id", "t1"}, {"type", "text"},
+                    {"content", nlohmann::json({{"text", "加密写回A🎬"}}).dump()}, {"font_size", 44.0}}})},
+                {"speeds", nlohmann::json::array()}
+            }},
+            {"tracks", nlohmann::json::array({
+                {{"id", "tv"}, {"type", "video"}, {"segments", nlohmann::json::array({
+                    {{"id", "sv1"}, {"material_id", "v1"}, {"target_timerange", {{"start", 0}, {"duration", 3000000}}},
+                     {"source_timerange", {{"start", 0}, {"duration", 3000000}}}}
+                })}},
+                {{"id", "tt"}, {"type", "text"}, {"segments", nlohmann::json::array({
+                    {{"id", "st1"}, {"material_id", "t1"}, {"target_timerange", {{"start", 250000}, {"duration", 2000000}}}}
+                })}}
+            })}
+        };
+        const nlohmann::json base_meta = {
+            {"draft_id", "v2_src_meta"}, {"draft_fold_path", ""},
+            {"draft_materials", nlohmann::json::array({{{"type", 0}, {"value", nlohmann::json::array()}}})},
+            {"draft_materials_copied_info", nlohmann::json::array()}
+        };
+
+        const fs::path root_src = tmp_root / "sources" / "root_src";
+        write_json_local(root_src / "draft_content.json", base_draft);
+        write_json_local(root_src / "draft_meta_info.json", base_meta);
+
+        const fs::path nested_src = tmp_root / "sources" / "nested_src";
+        write_json_local(nested_src / "Timelines" / "tl_main" / "draft_content.json", base_draft);
+        write_json_local(nested_src / "Timelines" / "project.json", {
+            {"main_timeline_id", "tl_main"}, {"id", "v2_ptr_proj"},
+            {"timelines", nlohmann::json::array({{{"id", "tl_main"}, {"name", "Main"}, {"is_marked_delete", false}}})}
+        });
+        write_json_local(nested_src / "draft_meta_info.json", base_meta);
+
+        const Project root_project = import_capcut_project(path_to_generic_utf8(root_src)).document.project;
+        const Project nested_project = import_capcut_project(path_to_generic_utf8(nested_src)).document.project;
+        const auto root_src_tree_before = hash_tree_local(root_src);
+        const auto nested_src_tree_before = hash_tree_local(nested_src);
+
+        auto mcp_text_json = [](const nlohmann::json& res) -> nlohmann::json {
+            if (res.value("isError", true) || !res.contains("content") || !res.at("content").is_array() || res.at("content").empty()) {
+                return nlohmann::json::object();
+            }
+            return nlohmann::json::parse(res.at("content").at(0).value("text", std::string("{}")));
+        };
+
+        // 1. Plaintext default unchanged + SSOT schema registration (152 tools total).
+        try {
+            nlohmann::json export_tool;
+            int tool_count = 0;
+            for (const auto& sv : mcp_ssot::kSsotAllToolDefinitionJsons) {
+                const auto parsed = nlohmann::json::parse(sv);
+                ++tool_count;
+                if (parsed.value("name", std::string()) == "export") export_tool = parsed;
+            }
+            const auto props = export_tool.value("inputSchema", nlohmann::json::object()).value("properties", nlohmann::json::object());
+            const auto oe = props.value("output_encryption", nlohmann::json::object());
+            const auto tm = props.value("timeout_ms", nlohmann::json::object());
+            const auto en = oe.value("enum", nlohmann::json::array());
+            const bool schema_ok = tool_count == 152 &&
+                oe.value("type", std::string()) == "string" && en.is_array() && en.size() == 2 &&
+                en.at(0).get<std::string>() == "plaintext" && en.at(1).get<std::string>() == "encrypted" &&
+                props.value("engine_dir", nlohmann::json::object()).value("type", std::string()) == "string" &&
+                props.value("adapter_path", nlohmann::json::object()).value("type", std::string()) == "string" &&
+                tm.value("type", std::string()) == "integer" &&
+                tm.value("minimum", 0) == 1 && tm.value("maximum", 0) == 600000;
+
+            CapCutExportOptions def_opts;
+            const fs::path plain_parent = tmp_root / "plain_default_isolated_parent";
+            fs::create_directories(plain_parent, ec);
+            const bool plain_parent_empty_before = fs::is_empty(plain_parent);
+            const std::string def_out = path_to_generic_utf8(plain_parent / "out.capcut");
+            def_opts.output_path = def_out;
+            const auto ex_def = export_capcut_project(root_project, def_opts);
+            nlohmann::json main_plain;
+            const bool main_plain_ok = capcut::read_plaintext_json_object(utf8_to_path(def_out) / "draft_content.json", main_plain);
+            nlohmann::json meta_plain;
+            const bool meta_plain_ok = capcut::read_plaintext_json_object(utf8_to_path(def_out) / "draft_meta_info.json", meta_plain);
+            check("CAPCUT_CRYPTO_V2.plaintext_default_and_ssot_schema_unchanged",
+                def_opts.output_encryption == "plaintext" && def_opts.timeout_ms == 30000 &&
+                    schema_ok && ex_def.ok && main_plain_ok && meta_plain_ok &&
+                    !ex_def.report.contains("outputEncryption") && !ex_def.report.contains("encryption") &&
+                    ex_def.report.value("nativeReadback", std::string()) == "unverified" &&
+                    ex_def.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                    hash_tree_local(root_src) == root_src_tree_before &&
+                    plain_parent_empty_before && only_target_in_parent(plain_parent, utf8_to_path(def_out)) &&
+                    ex_def.draft_dir == def_out,
+                "tools=" + std::to_string(tool_count) + " schemaOk=" + std::to_string(schema_ok) +
+                    " exOk=" + std::to_string(ex_def.ok) + " err=" + ex_def.error.substr(0, 200) +
+                    " outKeysHasOe=" + std::to_string(ex_def.report.contains("outputEncryption")));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V2.plaintext_default_and_ssot_schema_unchanged", false, std::string("exception: ") + e.what());
+        }
+
+        // 2. MCP export argument validation and plaintext default via tool dispatch.
+        try {
+            DecoderPool pool(1);
+            McpEngine mcp(pool, gpu);
+            mcp.load_project(root_project, "CryptoV2", "");
+            const fs::path mcp_plain_parent = tmp_root / "mcp_plain_isolated_parent";
+            fs::create_directories(mcp_plain_parent, ec);
+            const bool mcp_parent_empty_before = fs::is_empty(mcp_plain_parent);
+            const fs::path mcp_plain_out = mcp_plain_parent / "out.capcut";
+            const auto ok_res = mcp.call_tool("export", {{"format", "capcut_draft"}, {"target_variant", "cc"},
+                {"output_path", path_to_generic_utf8(mcp_plain_out)}});
+            const auto ok_j = mcp_text_json(ok_res);
+            nlohmann::json plain_doc;
+            const bool plain_ok = capcut::read_plaintext_json_object(mcp_plain_out / "draft_content.json", plain_doc);
+
+            const auto call_enc = [&](const nlohmann::json& extra) {
+                nlohmann::json args = {{"format", "capcut_draft"}, {"target_variant", "cc"}, {"output_encryption", "encrypted"}};
+                for (auto it = extra.begin(); it != extra.end(); ++it) args[it.key()] = it.value();
+                return mcp.call_tool("export", args);
+            };
+            const fs::path bad_mode_dir = tmp_root / "mcp_bad_mode_out";
+            const auto bad_mode = mcp.call_tool("export", {{"format", "capcut_draft"}, {"target_variant", "cc"},
+                {"output_path", path_to_generic_utf8(bad_mode_dir)}, {"output_encryption", "aes256"}});
+            const fs::path t0_dir = tmp_root / "mcp_t0_out";
+            const auto t0 = call_enc({{"output_path", path_to_generic_utf8(t0_dir)}, {"timeout_ms", 0}});
+            const fs::path tbig_dir = tmp_root / "mcp_tbig_out";
+            const auto tbig = call_enc({{"output_path", path_to_generic_utf8(tbig_dir)}, {"timeout_ms", 600001}});
+            const fs::path tneg_dir = tmp_root / "mcp_tneg_out";
+            const auto tneg = call_enc({{"output_path", path_to_generic_utf8(tneg_dir)}, {"timeout_ms", -5}});
+            const fs::path tflt_dir = tmp_root / "mcp_tflt_out";
+            const auto tflt = call_enc({{"output_path", path_to_generic_utf8(tflt_dir)}, {"timeout_ms", 12.5}});
+            const fs::path tbool_dir = tmp_root / "mcp_tbool_out";
+            const auto tbool = call_enc({{"output_path", path_to_generic_utf8(tbool_dir)}, {"timeout_ms", true}});
+            check("CAPCUT_CRYPTO_V2.mcp_export_arg_validation_and_default_plaintext",
+                mcp_parent_empty_before && only_target_in_parent(mcp_plain_parent, mcp_plain_out) &&
+                    !ok_res.value("isError", true) && plain_ok && !ok_j.value("report", nlohmann::json::object()).contains("outputEncryption") &&
+                    bad_mode.value("isError", false) && !fs::exists(bad_mode_dir) &&
+                    t0.value("isError", false) && !fs::exists(t0_dir) &&
+                    tbig.value("isError", false) && !fs::exists(tbig_dir) &&
+                    tneg.value("isError", false) && !fs::exists(tneg_dir) &&
+                    tflt.value("isError", false) && !fs::exists(tflt_dir) &&
+                    tbool.value("isError", false) && !fs::exists(tbool_dir),
+                "plainOk=" + std::to_string(!ok_res.value("isError", true)) +
+                    " badMode=" + std::to_string(bad_mode.value("isError", false)) +
+                    " t0=" + std::to_string(t0.value("isError", false)) +
+                    " tbig=" + std::to_string(tbig.value("isError", false)) +
+                    " tflt=" + std::to_string(tflt.value("isError", false)) +
+                    " tbool=" + std::to_string(tbool.value("isError", false)));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V2.mcp_export_arg_validation_and_default_plaintext", false, std::string("exception: ") + e.what());
+        }
+
+        // 3. Failure cleanup: adapter encrypt exit != 0, fake plaintext passthrough cipher, non-JSON roundtrip failure, core timeout validation.
+        try {
+            const fs::path fake_engine = tmp_root / "fake_engine_v2";
+            write_text_local(fake_engine / "videoeditor.dll", "dummy dll never loaded");
+
+            auto run_fake_case = [&](const std::string& mode, const std::string& rc, const std::string& name) {
+                const fs::path out_parent = tmp_root / ("fail_cases") / name;
+                fs::create_directories(out_parent, ec);
+                CapCutExportOptions opts;
+                opts.output_path = path_to_generic_utf8(out_parent / "out.capcut");
+                opts.target_variant = "cc";
+                opts.output_encryption = "encrypted";
+                opts.adapter_path = path_to_generic_utf8(self_exe_path);
+                opts.engine_dir = path_to_generic_utf8(fake_engine);
+                opts.timeout_ms = 15000;
+                set_env_persistent("DIRECTCUT_SELFTEST_FAKE_JY_ADAPTER", mode);
+                set_env_persistent("DIRECTCUT_SELFTEST_FAKE_RC", rc);
+                set_env_persistent("DIRECTCUT_SELFTEST_FAKE_STDERR", "synthetic encrypt failure detail");
+                const auto temp_before = list_adapter_temp_dirs();
+                const auto ex = export_capcut_project(root_project, opts);
+                restore_fake_env();
+                const auto temp_after = list_adapter_temp_dirs();
+                bool no_new_temp = true;
+                for (const auto& d : temp_after) if (!temp_before.count(d)) no_new_temp = false;
+                return std::make_tuple(ex, out_parent, no_new_temp);
+            };
+
+            auto [ex_exit, parent_exit, clean_exit] = run_fake_case("exit", "11", "case_exit");
+            auto [ex_copy, parent_copy, clean_copy] = run_fake_case("copy", "0", "case_copy");
+            auto [ex_badjson, parent_bad, clean_bad] = run_fake_case("badjson", "0", "case_badjson");
+
+            const fs::path timeout_parent = tmp_root / "fail_cases" / "case_timeout_zero";
+            fs::create_directories(timeout_parent, ec);
+            CapCutExportOptions topts;
+            topts.output_path = path_to_generic_utf8(timeout_parent / "out.capcut");
+            topts.target_variant = "cc";
+            topts.output_encryption = "encrypted";
+            topts.adapter_path = path_to_generic_utf8(self_exe_path);
+            topts.engine_dir = path_to_generic_utf8(fake_engine);
+            topts.timeout_ms = 0;
+            const auto ex_t0 = export_capcut_project(root_project, topts);
+            CapCutExportOptions topts_hi = topts;
+            topts_hi.timeout_ms = 600001;
+            const auto ex_thi = export_capcut_project(root_project, topts_hi);
+
+            const bool base_exit = encrypted_failure_report_base_ok(ex_exit) &&
+                ex_exit.report.value("plaintextRoundtrip", nlohmann::json::object()).value("ok", false);
+            const bool base_copy = encrypted_failure_report_base_ok(ex_copy) &&
+                ex_copy.report.value("plaintextRoundtrip", nlohmann::json::object()).value("ok", false);
+            const bool base_badjson = encrypted_failure_report_base_ok(ex_badjson) &&
+                ex_badjson.report.value("plaintextRoundtrip", nlohmann::json::object()).value("ok", false);
+            const bool base_timeouts = encrypted_failure_report_base_ok(ex_t0) && encrypted_failure_report_base_ok(ex_thi);
+            check("CAPCUT_CRYPTO_V2.fake_adapter_encrypt_failure_noncipher_nonjson_cleanup",
+                base_exit && base_copy && base_badjson && base_timeouts &&
+                    ex_exit.report.value("nativeReadback", std::string()) == "unverified" &&
+                    parent_is_empty_or_absent(parent_exit) && clean_exit &&
+                    !ex_copy.ok && parent_is_empty_or_absent(parent_copy) && clean_copy &&
+                    !ex_badjson.ok && parent_is_empty_or_absent(parent_bad) && clean_bad &&
+                    parent_is_empty_or_absent(timeout_parent) &&
+                    hash_tree_local(root_src) == root_src_tree_before,
+                "exitOk=" + std::to_string(ex_exit.ok) + " exitErr=" + ex_exit.error.substr(0, 120) +
+                    " copyOk=" + std::to_string(ex_copy.ok) + " copyErr=" + ex_copy.error.substr(0, 140) +
+                    " badOk=" + std::to_string(ex_badjson.ok) + " badErr=" + ex_badjson.error.substr(0, 140) +
+                    " t0ok=" + std::to_string(ex_t0.ok) + " clean=[" + std::to_string(clean_exit) + std::to_string(clean_copy) + std::to_string(clean_bad) + "]" +
+                    " baseFlags=" + std::to_string(base_exit) + std::to_string(base_copy) + std::to_string(base_badjson) + std::to_string(base_timeouts) +
+                    " rtOkVals=" + ex_exit.report.value("roundtrip", nlohmann::json::object()).value("ok", nlohmann::json("missing")).dump() +
+                    "," + ex_copy.report.value("roundtrip", nlohmann::json::object()).value("ok", nlohmann::json("missing")).dump() +
+                    "," + ex_badjson.report.value("roundtrip", nlohmann::json::object()).value("ok", nlohmann::json("missing")).dump());
+        } catch (const std::exception& e) {
+            restore_fake_env();
+            check("CAPCUT_CRYPTO_V2.fake_adapter_encrypt_failure_noncipher_nonjson_cleanup", false, std::string("exception: ") + e.what());
+        }
+
+        // 4. Target conflict, same-source-dir, variant conflict, unsupported clip with output_encryption=encrypted.
+        try {
+            const fs::path conflict_parent = tmp_root / "reject_conflict_parent";
+            fs::create_directories(conflict_parent, ec);
+            const fs::path existing_target = conflict_parent / "existing.capcut";
+            write_text_local(existing_target / "sentinel.txt", "KEEP_ME");
+            CapCutExportOptions opts;
+            opts.output_path = path_to_generic_utf8(existing_target);
+            opts.target_variant = "cc";
+            opts.output_encryption = "encrypted";
+            opts.engine_dir = path_to_generic_utf8(tmp_root / "nonexistent_engine_should_not_be_needed");
+            const auto ex_exist = export_capcut_project(root_project, opts);
+
+            CapCutExportOptions same_opts = opts;
+            same_opts.output_path = path_to_generic_utf8(root_src);
+            const auto ex_same = export_capcut_project(root_project, same_opts);
+
+            const fs::path var_parent = tmp_root / "reject_variant_parent";
+            fs::create_directories(var_parent, ec);
+            CapCutExportOptions var_opts = opts;
+            var_opts.output_path = path_to_generic_utf8(var_parent / "var.capcut");
+            var_opts.target_variant = "lv";
+            const auto ex_var = export_capcut_project(root_project, var_opts);
+
+            Project bad_clip_proj = root_project;
+            Clip solid = bad_clip_proj.clips.front();
+            solid.id = "solid_clip_v2";
+            solid.kind = ClipKind::Solid;
+            solid.asset_id.reset();
+            bad_clip_proj.clips.push_back(solid);
+            const fs::path clip_parent = tmp_root / "reject_clip_parent";
+            fs::create_directories(clip_parent, ec);
+            CapCutExportOptions clip_opts = opts;
+            clip_opts.output_path = path_to_generic_utf8(clip_parent / "clip.capcut");
+            const auto ex_clip = export_capcut_project(bad_clip_proj, clip_opts);
+
+            check("CAPCUT_CRYPTO_V2.target_conflict_source_dir_variant_and_clip_rejections",
+                !ex_exist.ok && read_bytes_local(existing_target / "sentinel.txt") == "KEEP_ME" &&
+                    parent_is_empty_or_absent(conflict_parent) == false &&
+                    !fs::exists(conflict_parent / ".existing.capcut.tmp") &&
+                    [&]() {
+                        std::error_code dc;
+                        int cnt = 0;
+                        for (const auto& e : fs::directory_iterator(conflict_parent, dc)) { (void)e; ++cnt; }
+                        return cnt == 1;
+                    }() &&
+                    !ex_same.ok && hash_tree_local(root_src) == root_src_tree_before &&
+                    !ex_var.ok && parent_is_empty_or_absent(var_parent) &&
+                    !ex_clip.ok && parent_is_empty_or_absent(clip_parent),
+                "exist=" + std::to_string(ex_exist.ok) + " same=" + std::to_string(ex_same.ok) +
+                    " var=" + std::to_string(ex_var.ok) + " clip=" + std::to_string(ex_clip.ok));
+        } catch (const std::exception& e) {
+            check("CAPCUT_CRYPTO_V2.target_conflict_source_dir_variant_and_clip_rejections", false, std::string("exception: ") + e.what());
+        }
+
+        // 5. Real engine roundtrips: ONLY registered when DIRECTCUT_JY_ENGINE_DIR is injected in environment.
+        const char* real_engine_env = std::getenv("DIRECTCUT_JY_ENGINE_DIR");
+        if (real_engine_env && *real_engine_env) {
+            const fs::path resolved_engine = capcut::resolve_jy_engine_dir_path("");
+            const fs::path resolved_adapter = capcut::resolve_jy_draftc_adapter_path("");
+            const std::string adapter_sha = capcut::capcut_file_sha256_hex(resolved_adapter);
+            const std::string dll_sha = capcut::capcut_file_sha256_hex(resolved_engine / "videoeditor.dll");
+
+            auto run_real_export_case = [&](const Project& src_proj, const fs::path& src_dir, const std::string& case_tag,
+                                            bool expect_nested, const std::string& expected_main_rel) {
+                const std::string check_name = "CAPCUT_CRYPTO_V2." + case_tag;
+                try {
+                    const fs::path parent_dir = tmp_root / (case_tag.substr(0, 16) + "_out");
+                    fs::create_directories(parent_dir, ec);
+                    const fs::path target_dir = parent_dir / "draft_encrypted.capcut";
+                    const auto src_tree_before = hash_tree_local(src_dir);
+
+                    CapCutExportOptions opts;
+                    opts.output_path = path_to_generic_utf8(target_dir);
+                    opts.output_encryption = "encrypted";
+                    opts.timeout_ms = 120000;
+                    const auto ex = export_capcut_project(src_proj, opts);
+
+                    nlohmann::json meta_plain;
+                    const bool meta_plain_ok = capcut::read_plaintext_json_object(target_dir / "draft_meta_info.json", meta_plain);
+                    nlohmann::json main_as_plain;
+                    const bool main_plain_failed = !capcut::read_plaintext_json_object(target_dir / utf8_to_path(expected_main_rel), main_as_plain);
+                    const std::string meta_raw = meta_plain_ok ? read_bytes_local(target_dir / "draft_meta_info.json") : std::string();
+                    nlohmann::json tim_plain;
+                    const bool tim_ok = !expect_nested ||
+                        (capcut::read_plaintext_json_object(target_dir / "Timelines" / "project.json", tim_plain) &&
+                         tim_plain.value("main_timeline_id", std::string()) == "tl_main");
+                    nlohmann::json report_on_disk;
+                    const bool report_disk_ok = [&]() {
+                        try {
+                            report_on_disk = read_json_local(target_dir / "capcut-export-report.json");
+                            return report_on_disk.is_object();
+                        } catch (...) { return false; }
+                    }();
+
+                    const nlohmann::json rep_enc = ex.report.value("encryption", nlohmann::json::object());
+                    const nlohmann::json rep_rt = ex.report.value("roundtrip", nlohmann::json::object());
+
+                    DecoderPool rpool(1);
+                    McpEngine rengine(rpool, gpu);
+                    const auto open_res = rengine.call_tool("open_project", {
+                        {"path", path_to_generic_utf8(target_dir)},
+                        {"encryptedDraft", {{"mode", "require"}, {"timeoutMs", 120000}}}
+                    });
+                    const auto open_j = mcp_text_json(open_res);
+                    const auto open_proj = rengine.snapshot_project();
+                    const nlohmann::json enc_imp = open_j.value("importReport", nlohmann::json::object())
+                        .value("encryption", nlohmann::json::object());
+
+                    bool model_sem_ok = open_proj.clips.size() == src_proj.clips.size() &&
+                        open_proj.assets.size() == src_proj.assets.size() &&
+                        open_proj.captions.has_value() == src_proj.captions.has_value();
+                    if (model_sem_ok && src_proj.captions.has_value()) {
+                        if (open_proj.captions->overrides.size() != src_proj.captions->overrides.size()) {
+                            model_sem_ok = false;
+                        } else {
+                            for (size_t i = 0; i < open_proj.captions->overrides.size(); ++i) {
+                                const auto& a = open_proj.captions->overrides[i];
+                                const auto& b = src_proj.captions->overrides[i];
+                                if (a.text != b.text || std::abs(a.time - b.time) > 1e-4 ||
+                                    std::abs(a.end.value_or(a.time) - b.end.value_or(b.time)) > 1e-4) {
+                                    model_sem_ok = false;
+                                }
+                            }
+                        }
+                    }
+
+                    const fs::path src_main_path = target_dir / utf8_to_path(expected_main_rel);
+                    const bool no_leftover_staging = parent_is_empty_or_absent(parent_dir) == false &&
+                        [&]() {
+                            std::error_code dc;
+                            for (const auto& entry : fs::directory_iterator(parent_dir, dc)) {
+                                if (fs::path(entry.path()).filename() != target_dir.filename()) return false;
+                            }
+                            return true;
+                        }();
+
+                    check(check_name,
+                        ex.ok && fs::is_directory(target_dir) &&
+                            ex.report.value("outputEncryption", std::string()) == "encrypted" &&
+                            ex.report.value("mainFile", std::string()) == expected_main_rel &&
+                            ex.report.value("nativeReadback", std::string()) == "unverified" &&
+                            rep_rt.value("ok", false) &&
+                            rep_enc.value("l2", std::string()) == "unpaired" &&
+                            rep_enc.value("l3", std::string()) == "unverified" &&
+                            rep_enc.value("nativeReadback", std::string()) == "unverified" &&
+                            rep_enc.value("metaEncrypted", true) == false &&
+                            rep_enc.value("adapter", nlohmann::json::object()).value("sha256", std::string()) == adapter_sha &&
+                            rep_enc.value("engine", nlohmann::json::object()).value("dllSha256", std::string()) == dll_sha &&
+                            meta_plain_ok && meta_raw.find("$dc_capcut_path:") == std::string::npos &&
+                            main_plain_failed && fs::is_regular_file(src_main_path) &&
+                            tim_ok && report_disk_ok &&
+                            report_on_disk.value("outputEncryption", std::string()) == "encrypted" &&
+                            !open_res.value("isError", true) &&
+                            enc_imp.value("documentWasEncrypted", false) &&
+                            enc_imp.value("wasEncrypted", false) &&
+                            !enc_imp.value("metaWasEncrypted", true) &&
+                            enc_imp.value("l0", std::string()) == "pass" &&
+                            enc_imp.value("l1", std::string()) == "pass" &&
+                            enc_imp.value("l2", std::string()) == "unpaired" &&
+                            enc_imp.value("l3", std::string()) == "unverified" &&
+                            open_j.value("importReport", nlohmann::json::object()).value("nativeReadback", std::string()) == "unverified" &&
+                            model_sem_ok && no_leftover_staging &&
+                            hash_tree_local(src_dir) == src_tree_before,
+                        "exOk=" + std::to_string(ex.ok) + " err=" + ex.error.substr(0, 200) +
+                            " rtOk=" + std::to_string(rep_rt.value("ok", false)) +
+                            " openErr=" + std::to_string(open_res.value("isError", false)) +
+                            " mainEnc=" + std::to_string(main_plain_failed) + " metaPlain=" + std::to_string(meta_plain_ok) +
+                            " docWasEnc=" + std::to_string(enc_imp.value("documentWasEncrypted", false)) +
+                            " modelSem=" + std::to_string(model_sem_ok) + " noLeft=" + std::to_string(no_leftover_staging) +
+                            " adapterShaOk=" + std::to_string(rep_enc.value("adapter", nlohmann::json::object()).value("sha256", std::string()) == adapter_sha));
+
+                    // Pre-existing target conflict with real engine must also reject without touching existing target.
+                    const auto dup_ex = export_capcut_project(src_proj, opts);
+                    check(check_name + "_target_exists_not_overwritten",
+                        !dup_ex.ok && fs::is_directory(target_dir) &&
+                            (capcut::read_plaintext_json_object(target_dir / "draft_meta_info.json", meta_plain)),
+                        "dupOk=" + std::to_string(dup_ex.ok) + " dupErr=" + dup_ex.error.substr(0, 120));
+                } catch (const std::exception& e) {
+                    check(check_name, false, std::string("exception: ") + e.what());
+                }
+            };
+
+            run_real_export_case(root_project, root_src, "real_root_encrypted_export_require_open_project_and_meta_plain", false, "draft_content.json");
+            run_real_export_case(nested_project, nested_src, "real_nested_encrypted_export_require_open_project_and_pointer_plain", true, "Timelines/tl_main/draft_content.json");
+
+            // Review item 4: near-MAX_PATH parent boundary where only short .ptmp/.ectmp staging names fit below 260.
+            try {
+                const fs::path deep_root = tmp_root / "deep_parent_boundary";
+                fs::path deep_parent = deep_root;
+                int seg_idx = 0;
+                while (path_to_generic_utf8(deep_parent).size() < 198 && seg_idx < 40) {
+                    deep_parent = deep_parent / utf8_to_path("seg_" + std::to_string(1000 + (seg_idx++ % 900)));
+                }
+                fs::create_directories(deep_parent, ec);
+                const std::size_t parent_len = path_to_generic_utf8(deep_parent).size();
+                const fs::path target_dir = deep_parent / "t.capcut";
+                const std::size_t target_path_len = path_to_generic_utf8(target_dir).size();
+                const std::size_t staging_main_path_len = parent_len + 1 + std::string(".ptmp-000000000000").size() + std::string("/draft_content.json").size();
+
+                CapCutExportOptions opts;
+                opts.output_path = path_to_generic_utf8(target_dir);
+                opts.output_encryption = "encrypted";
+                opts.timeout_ms = 120000;
+                const auto ex = export_capcut_project(root_project, opts);
+                const bool parent_only_target = only_target_in_parent(deep_parent, target_dir);
+
+                CapCutImportOptions imp_opts;
+                imp_opts.encrypted_mode = "require";
+                imp_opts.timeout_ms = 120000;
+                bool re_ok = false;
+                size_t re_clips = 0;
+                if (ex.ok) {
+                    try {
+                        const auto re = import_capcut_project(path_to_generic_utf8(target_dir), imp_opts);
+                        re_ok = true;
+                        re_clips = re.document.project.clips.size();
+                    } catch (...) {}
+                }
+
+                check("CAPCUT_CRYPTO_V2.real_near_max_path_parent_short_staging_roundtrip",
+                    parent_len >= 198 && parent_len < 208 && target_path_len < 259 && staging_main_path_len < 255 &&
+                        ex.ok && ex.report.value("outputEncryption", std::string()) == "encrypted" &&
+                        ex.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
+                        parent_only_target && re_ok && re_clips == root_project.clips.size() &&
+                        hash_tree_local(root_src) == root_src_tree_before,
+                    "parentLen=" + std::to_string(parent_len) + " targetLen=" + std::to_string(target_path_len) +
+                        " stagingMainLen=" + std::to_string(staging_main_path_len) +
+                        " exOk=" + std::to_string(ex.ok) + " err=" + ex.error.substr(0, 160) +
+                        " onlyTarget=" + std::to_string(parent_only_target) + " reOk=" + std::to_string(re_ok));
+                std::error_code rm_deep;
+                fs::remove_all(deep_root, rm_deep);
+            } catch (const std::exception& e) {
+                check("CAPCUT_CRYPTO_V2.real_near_max_path_parent_short_staging_roundtrip", false, std::string("exception: ") + e.what());
+            }
+
+            // Public plaintext sample: plaintext -> encrypted (random IV) -> decrypted JSON semantic equality + source read-only.
+            try {
+                const fs::path public_plain_file = fixtures / "jianying_9_0_draft_info_primary" / "draft_info.json";
+                const std::string pub_plain_sha_before = capcut::capcut_file_sha256_hex(public_plain_file);
+                const fs::path public_fixture_dir = public_plain_file.parent_path();
+                const auto pub_tree_before = hash_tree_local(public_fixture_dir);
+                const nlohmann::json public_plain = read_json_local(public_plain_file);
+
+                capcut::CapCutCryptoRequest creq;
+                creq.mode = "require";
+                creq.timeout_ms = 120000;
+                const fs::path work = tmp_root / "public sample json loop";
+                fs::create_directories(work, ec);
+                const fs::path c1 = work / "cipher 1.bin";
+                const fs::path c2 = work / "cipher 2.bin";
+                const auto e1 = capcut::encrypt_capcut_file_isolated(public_plain_file, c1, creq);
+                const auto e2 = capcut::encrypt_capcut_file_isolated(public_plain_file, c2, creq);
+                const auto d1 = capcut::decrypt_capcut_file_isolated(c1, creq);
+                const auto d2 = capcut::decrypt_capcut_file_isolated(c2, creq);
+                const std::string sha_c1 = capcut::capcut_file_sha256_hex(c1);
+                const std::string sha_c2 = capcut::capcut_file_sha256_hex(c2);
+                const auto e_over = capcut::encrypt_capcut_file_isolated(public_plain_file, c1, creq);
+
+                check("CAPCUT_CRYPTO_V2.real_public_plaintext_encrypted_decrypted_json_semantic_loop",
+                    e1.ok && e2.ok && d1.ok && d2.ok &&
+                        sha_c1.size() == 64 && sha_c2.size() == 64 && sha_c1 != sha_c2 &&
+                        d1.document == public_plain && d2.document == public_plain &&
+                        !e_over.ok && e_over.code == "CAPCUT_CRYPTO_ENCRYPT_TARGET_EXISTS" &&
+                        e1.temp_dir_cleaned && d1.temp_dir_cleaned &&
+                        pub_plain_sha_before == capcut::capcut_file_sha256_hex(public_plain_file) &&
+                        hash_tree_local(public_fixture_dir) == pub_tree_before,
+                    "ivDiff=" + std::to_string(sha_c1 != sha_c2) +
+                        " semEq=" + std::to_string(d1.document == public_plain) +
+                        " eOk=" + std::to_string(e1.ok && e2.ok) + " dOk=" + std::to_string(d1.ok && d2.ok) +
+                        " eMsg=" + e1.message.substr(0, 120) + " dMsg=" + d1.message.substr(0, 120));
+            } catch (const std::exception& e) {
+                check("CAPCUT_CRYPTO_V2.real_public_plaintext_encrypted_decrypted_json_semantic_loop", false, std::string("exception: ") + e.what());
+            }
+        } else {
+            std::cerr << "[SELFTEST] CAPCUT_CRYPTO_V2 real-engine cases NOT REGISTERED (DIRECTCUT_JY_ENGINE_DIR is not set)\n";
+        }
+
+        restore_fake_env();
+        std::error_code rec;
+        fs::remove_all(tmp_root, rec);
+    } catch (const std::exception& e) {
+        restore_fake_env();
+        check("CAPCUT_CRYPTO_V2.suite_unhandled_exception", false, e.what());
+        std::error_code rec;
+        fs::remove_all(tmp_root, rec);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -16589,6 +27130,7 @@ int main(int argc, char** argv) {
         cli_args.reserve(static_cast<size_t>(argc));
         for (int i = 0; i < argc; ++i) cli_args.emplace_back(argv[i]);
     }
+    if (try_run_fake_jy_draftc_adapter(cli_args)) return 0;
 
     const fs::path exe_dir = current_exe_dir(cli_args.empty() ? "" : cli_args[0].c_str());
     fs::path self_exe_path = exe_dir / "directcut-cli";
@@ -16626,9 +27168,14 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "directcut-cli 2.12.0 (148 Unified MCP Tools across 5 Groups + 9 MCP Resources + 14 v2.x Aliases, Delivery Pack (Blind Review Gate, Vertical Chinese Plaque Overlay, Dual Clean/Signed Export & 3-Ratio Covers) + Drum-Stem Beat-Onset Frame-Locked Hard Cutter + Extras Casting Studio (28 Presets, 16MP 2x6 Sheet, Lossless Crop & Patch) + Dedicated Music Production Studio Stage (Option B Centered Songbook + Chords + Stems Mixer + ABC Synth) + OFL Font Manager + MV Skills Library & H3 Prompt Compiler + Intra-Glyph Sweep Lyrics & Title Divider + YuNet Lip ROI QA + MV Beat-Sync Pipeline & 5D Forensic QA Auto-Repair + Voice & Voiceprint Studio VoxCPM2+IndexTTS2.5 + YuE2 Music Studio Bridge + 2D Top-Down Blocking & 12 Coverage Plans + Overnight Batch Hunt & Morning Dailies + Color Auto-Match & BGM Bar Alignment + FCP7 XML/EDL/Interchange ZIP + Website Sizzle One-Click Cut + 5 Remote Provider Presets, Timeline In-Place Generative Edit + 6D Take Ranker + Spend Desk & Local ETA Predictor, Multi-Agent Crew Desks + Single-GPU Serial Mutex + Director Notes, AI Video Studio + Dual-Track AI Providers + Cross-Episode Series Bible + 24 Templates, 44 WGSL FX + 12 Open Declarative FX Packages, 32 Cinematic Transitions, 6-Shape Multi-Mask SDF + ChromaKey V2, SlimSAM/Geodesic Interactive Matte, LK+RANSAC Stabilize & 2K AI Enhance, Dual-Stem Vocal Sep, Local TTS & Voiceover, AV1 8/10-bit & 1/4 Proxies | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT)\n";
+            std::cout << "directcut-cli 3.0.0 (152 Unified MCP Tools across 5 Groups + 9 MCP Resources + 14 v2.x Aliases, Delivery Pack (Blind Review Gate, Vertical Chinese Plaque Overlay, Dual Clean/Signed Export & 3-Ratio Covers) + Drum-Stem Beat-Onset Frame-Locked Hard Cutter + Extras Casting Studio (28 Presets, 16MP 2x6 Sheet, Lossless Crop & Patch) + Dedicated Music Production Studio Stage (Option B Centered Songbook + Chords + Stems Mixer + ABC Synth) + OFL Font Manager + MV Skills Library & H3 Prompt Compiler + Intra-Glyph Sweep Lyrics & Title Divider + YuNet Lip ROI QA + MV Beat-Sync Pipeline & 5D Forensic QA Auto-Repair + Voice & Voiceprint Studio VoxCPM2+IndexTTS2.5 + YuE2 Music Studio Bridge + 2D Top-Down Blocking & 12 Coverage Plans + Overnight Batch Hunt & Morning Dailies + Color Auto-Match & BGM Bar Alignment + FCP7 XML/EDL/Interchange ZIP + Website Sizzle One-Click Cut + 5 Remote Provider Presets, Timeline In-Place Generative Edit + 6D Take Ranker + Spend Desk & Local ETA Predictor, Multi-Agent Crew Desks + Single-GPU Serial Mutex + Director Notes, AI Video Studio + Dual-Track AI Providers + Cross-Episode Series Bible + 27 Templates, 44 WGSL FX + 12 Open Declarative FX Packages, 32 Cinematic Transitions, 6-Shape Multi-Mask SDF + ChromaKey V2, SlimSAM/Geodesic Interactive Matte, LK+RANSAC Stabilize & 2K AI Enhance, Dual-Stem Vocal Sep, Local TTS & Voiceover, AV1 8/10-bit & 1/4 Proxies | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT)\n";
             return 0;
         } else if (arg == "--selftest") {
+            #ifdef _WIN32
+            _putenv("DIRECTCUT_STUDIO_DISABLE_AUTOSAVE_RESTORE=1");
+#else
+            setenv("DIRECTCUT_STUDIO_DISABLE_AUTOSAVE_RESTORE", "1", 1);
+#endif
             do_selftest = true;
         } else if (arg == "--format-check") {
             do_format_check = true;
@@ -16733,7 +27280,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_selftest) {
-        std::cerr << "=== DirectCut Headless Self-Test (v2.12.0) ===\n";
+        std::cerr << "=== DirectCut Headless Self-Test (v3.0.0) ===\n";
         test_room_roundtrip_and_passthrough();
         test_undo_redo_200();
         test_speed_ramp_math();
@@ -16741,6 +27288,21 @@ int main(int argc, char** argv) {
 
         WgpuCompositor gpu;
         gpu.initialize(path_to_utf8(exe_dir / "shaders"));
+        if (const char* only = std::getenv("DIRECTCUT_SELFTEST_ONLY"); only && *only) {
+            if (selftest_group_enabled("CAPTION_RANGE_V1")) test_caption_range_v1_suite(gpu);
+            if (selftest_group_enabled("CAPCUT_EXPORT_V1")) test_capcut_export_v1_suite(gpu);
+            if (selftest_group_enabled("CAPCUT_EXPORT_V2")) test_capcut_export_v2_suite(gpu);
+            if (selftest_group_enabled("CAPCUT_EXPORT_V3")) test_capcut_export_v3_suite(gpu);
+            if (selftest_group_enabled("CAPCUT_COMPAT")) test_v1_1_beyond_editroom_suite(gpu);
+            if (selftest_group_enabled("CAPCUT_T11_A")) test_capcut_t11_phase_a(gpu);
+            if (selftest_group_enabled("CAPCUT_T11_B")) test_capcut_t11_phase_b(gpu);
+            if (selftest_group_enabled("CAPCUT_T11_C")) test_capcut_t11_phase_c(gpu);
+            if (selftest_group_enabled("CAPCUT_T11_E")) test_capcut_t11_phase_e(gpu);
+            if (selftest_group_enabled("CAPCUT_T12")) test_capcut_t12_suite(gpu);
+            if (selftest_group_enabled("CAPCUT_CRYPTO_V2")) test_capcut_crypto_v2_suite(gpu, self_exe_path);
+            std::cerr << "=== Filtered Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
+            return g_failed == 0 ? 0 : 1;
+        }
         test_wgpu_wgsl_pixel_truth(gpu, allow_no_gpu);
         test_audio_mixer_crossfade();
         test_media_decode_scrub_and_export(gpu);
@@ -16755,6 +27317,18 @@ int main(int argc, char** argv) {
         test_phase4_magic_fastpath_and_swarm(gpu);
         test_phase5_v1_contracts_and_invariants(gpu);
         test_v1_1_beyond_editroom_suite(gpu);
+        if (selftest_group_enabled("CAPTION_RANGE_V1")) test_caption_range_v1_suite(gpu);
+        if (selftest_group_enabled("CAPCUT_EFFECT")) { test_capcut_effect_v1_suite(); test_capcut_effect_v1_review_suite(); }
+        if (selftest_group_enabled("CAPCUT_EXPORT_V1")) test_capcut_export_v1_suite(gpu);
+        if (selftest_group_enabled("CAPCUT_EXPORT_V2")) test_capcut_export_v2_suite(gpu);
+        if (selftest_group_enabled("CAPCUT_EXPORT_V3")) test_capcut_export_v3_suite(gpu);
+        if (selftest_group_enabled("CAPCUT_CRYPTO_V1")) test_capcut_crypto_v1_suite(gpu, self_exe_path);
+        if (selftest_group_enabled("CAPCUT_CRYPTO_V2")) test_capcut_crypto_v2_suite(gpu, self_exe_path);
+        if (selftest_group_enabled("CAPCUT_T11_A")) test_capcut_t11_phase_a(gpu);
+        if (selftest_group_enabled("CAPCUT_T11_B")) test_capcut_t11_phase_b(gpu);
+        if (selftest_group_enabled("CAPCUT_T11_C")) test_capcut_t11_phase_c(gpu);
+        if (selftest_group_enabled("CAPCUT_T11_E")) test_capcut_t11_phase_e(gpu);
+        if (selftest_group_enabled("CAPCUT_T12")) test_capcut_t12_suite(gpu);
         test_v1_2_pro_parity_suite(gpu);
         test_magic_animation_contracts_suite(gpu);
         test_wave2_perf_and_safety_suite(gpu);
@@ -16867,6 +27441,216 @@ int main(int argc, char** argv) {
                   "oil=" + std::to_string(caught_oil) + " backlight=" + std::to_string(caught_backlight));
         }
 
+        {
+            using namespace directstudio;
+            TelaConfig rcfg;
+            LocalTelaConfig lcfg;
+            StudioShot img_s;
+            img_s.mode = ShotMode::Image;
+            img_s.image_model = "h3_image";
+            img_s.prompt = "test cat";
+            img_s.width = 1024; img_s.height = 1024; img_s.steps = 8;
+            const auto rec1 = build_serve_recipe_image(img_s, rcfg, lcfg);
+            StudioShot img_s2 = img_s;
+            img_s2.prompt = "another dog"; img_s2.seed = 999; img_s2.width = 1536; img_s2.steps = 12;
+            const auto rec2 = build_serve_recipe_image(img_s2, rcfg, lcfg);
+            bool has_image_vae = false, has_bare_vae = false;
+            for (size_t i = 0; i < rec1.serve_args.size(); ++i) {
+                if (rec1.serve_args[i] == "--image-vae") has_image_vae = true;
+                if (rec1.serve_args[i] == "--vae") has_bare_vae = true;
+            }
+            check("RESIDENCY.recipe_key_stability_and_image_vae_flag",
+                     rec1.ok && rec2.ok && rec1.residency_key == rec2.residency_key && has_image_vae && !has_bare_vae,
+                     rec1.reject_reason);
+
+            lcfg.vram_budget = "6gb";
+            const auto rec_low = build_serve_recipe_image(img_s, rcfg, lcfg);
+            bool has_budget_flag = false, has_cg_low = false;
+            for (size_t i = 0; i < rec_low.serve_args.size(); ++i) {
+                if (rec_low.serve_args[i] == "--vram-budget") has_budget_flag = true;
+                if (rec_low.serve_args[i] == "--cuda-graph") has_cg_low = true;
+            }
+            check("RESIDENCY.vram_budget_disables_cuda_graph_and_changes_key",
+                     rec_low.ok && rec_low.residency_key != rec1.residency_key && has_budget_flag && !has_cg_low, "");
+
+            StudioShot vs;
+            vs.mode = ShotMode::T2VA; vs.prompt = "ocean wave"; vs.frames = 39;
+            const LocalTelaConfig def_local;
+            const auto vrec = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, def_local, {});
+            LocalTelaConfig vq_local;
+            vq_local.video_vae_quant = "int8:bf16";
+            const auto vrec_q = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, vq_local, {});
+            bool has_dec_quant = false;
+            for (const auto& a : vrec_q.serve_args) if (a == "vae-video-dec=int8:bf16") has_dec_quant = true;
+            check("RESIDENCY.video_recipe_and_vae_quant",
+                     vrec.ok && vrec_q.ok && has_dec_quant && vrec.residency_key != vrec_q.residency_key, vrec.reject_reason);
+
+            vs.mode = ShotMode::FL2VA;
+            StudioAsset fa, la;
+            fa.id = "ff1"; fa.file_path = "C:/tmp/ff.png";
+            la.id = "lf1"; la.file_path = "C:/tmp/lf.png";
+            vs.first_frame_asset_id = "ff1"; vs.last_frame_asset_id = "lf1";
+            const auto fl_rec = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, def_local, {fa, la});
+            vs.refs.push_back(ShotRefBinding{.asset_id = "ff1", .role = "ref", .size_mode = "match"});
+            const auto ref_rej = build_serve_recipe_video(vs, QualityTier::Draft, rcfg, def_local, {fa, la});
+            check("RESIDENCY.fl2va_eligible_and_refs_rejected_honestly",
+                     fl_rec.ok && !ref_rej.ok && !ref_rej.reject_reason.empty(), ref_rej.reject_reason);
+
+            LocalTelaConfig pol_local;
+            pol_local.residency_mode = "idle_timeout"; pol_local.residency_idle_seconds = 45;
+            const auto pol = resolve_model_residency_policy(pol_local, 98000);
+            ModelResidencyPolicy u_pol;
+            u_pol.mode = "unload_after_each"; u_pol.unload_granularity = "soft";
+            check("RESIDENCY.policy_resolution_and_unload_guard",
+                     pol.mode == "idle_timeout" && pol.idle_seconds == 45 &&
+                     decide_post_job_residency_action(u_pol, false, 1, 5.0, 0, 0, 0) == "keep" &&
+                     decide_post_job_residency_action(u_pol, true, 0, 5.0, 0, 0, 0) == "keep" &&
+                     decide_post_job_residency_action(u_pol, false, 0, 0.5, 0, 0, 0) == "keep" &&
+                     decide_post_job_residency_action(u_pol, false, 0, 3.0, 1, 0, 0) == "keep" &&
+                     decide_post_job_residency_action(u_pol, false, 0, 3.0, 0, 0, 0) == "free", "");
+
+            int maj = 0, min = 0, pat = 0;
+            const bool v_ok = parse_tela_semver("sfumato tela 0.6.1 (abi v5)", maj, min, pat);
+            check("RESIDENCY.semver_gate_parsing",
+                     v_ok && maj == 0 && min == 6 && pat == 1 &&
+                     tela_version_supports_residency("sfumato tela 0.6.1 (abi v5)") &&
+                     tela_version_supports_residency("0.5.26") &&
+                     !tela_version_supports_residency("sfumato tela 0.5.23 (abi v5)") &&
+                     !tela_version_supports_residency("") &&
+                     tela_version_at_least("0.6.0", 0, 6, 0) && !tela_version_at_least("0.5.26", 0, 6, 0), "");
+
+            StudioShot es;
+            es.mode = ShotMode::T2VA; es.frames = 39; es.prompt = "flying over mountains";
+            es.extra_fields = {{"stopAfterStep", 2}, {"saveLatent", true}, {"prefixNoiseAug", 0.08}};
+            const auto es_args = build_tela_render_args(es, QualityTier::Draft, rcfg, "out_es.mp4", {});
+            auto has_pair = [](const std::vector<std::string>& a, const std::string& k, const std::string& v) {
+                for (size_t i = 0; i + 1 < a.size(); ++i) if (a[i] == k && a[i + 1] == v) return true;
+                return false;
+            };
+            const bool es_k = has_pair(es_args, "--stop-after-step", "2") &&
+                std::find(es_args.begin(), es_args.end(), "--stop-preview") != es_args.end() &&
+                es_args.back().size() >= 12 && es_args.back().substr(es_args.back().size() - 12) == ".safetensors" &&
+                std::find(es_args.begin(), es_args.end(), "--prefix-noise-aug") != es_args.end();
+
+            StudioShot rs = es;
+            rs.extra_fields = {{"resumeFromLatent", "lat_seg.safetensors"}, {"resumeStep", 2}};
+            const auto rs_args = build_tela_render_args(rs, QualityTier::Draft, rcfg, "res.mp4", {});
+            const bool rs_k = has_pair(rs_args, "--canvas", "lat_seg.safetensors") && has_pair(rs_args, "--resume-step", "2") &&
+                std::find(rs_args.begin(), rs_args.end(), "--extend") == rs_args.end();
+
+            StudioShot ex = es;
+            ex.extra_fields = {{"extendFromPath", "prev.safetensors"}, {"extendFrames", 56}, {"extendPosition", "tail"}};
+            const auto ex_args = build_tela_render_args(ex, QualityTier::Draft, rcfg, "ex.mp4", {});
+            const bool ex_k = has_pair(ex_args, "--extend", "prev.safetensors:56:tail");
+
+            StudioShot pna_cn = ex;
+            pna_cn.facefix = true;
+            pna_cn.extra_fields["prefixNoiseAug"] = 0.1;
+            const auto pna_args = build_tela_render_args(pna_cn, QualityTier::Draft, rcfg, "x.mp4", {});
+            check("DC_F18.early_stop_resume_extend_and_prefix_noise_args",
+                     es_k && rs_k && ex_k && std::find(pna_args.begin(), pna_args.end(), "--prefix-noise-aug") == pna_args.end(),
+                     "");
+
+            const auto dargs = build_tela_decode_args({"a.safetensors", "b.safetensors", "c.safetensors"}, {"auto", "22"}, "merged.mp4", rcfg);
+            const auto dargs_one = build_tela_decode_args({"a.safetensors", "b.safetensors"}, {"auto"}, "merged.mp4", rcfg);
+            check("DC_F18.decode_args_subcommand_and_overlaps",
+                     dargs.size() > 6 && dargs[0] == "__RAW_SUBCOMMAND__" && dargs[1] == "decode" &&
+                     std::find(dargs.begin(), dargs.end(), "b.safetensors:overlap=auto") != dargs.end() &&
+                     std::find(dargs.begin(), dargs.end(), "c.safetensors:overlap=22") != dargs.end() &&
+                     dargs.back() == "merged.mp4" &&
+                     std::find(dargs_one.begin(), dargs_one.end(), "--overlap") != dargs_one.end(), "");
+        }
+
+        {
+            const std::vector<float> ax{1.0f, 0.0f};
+            const std::vector<float> ay{0.0f, 1.0f};
+            const std::vector<float> same{2.0f, 0.0f};
+            const auto assignments = assign_faces_to_characters({
+                FaceIdentitySample{0.0, FaceBox{0.1, 0.1, 0.2, 0.2, 0.9}, {0.95f, 0.05f}, "front"},
+                FaceIdentitySample{0.0, FaceBox{0.6, 0.1, 0.2, 0.2, 0.9}, {0.8f, 0.2f}, "front"}
+            }, {
+                IdentityReferenceEmbedding{"chr-a", ax},
+                IdentityReferenceEmbedding{"chr-b", ay}
+            }, 0.1, 0.03);
+            bool assigned_a = false;
+            bool assigned_b = false;
+            for (const auto& assignment : assignments) {
+                if (assignment.face_index == 0) assigned_a = assignment.character_id == "chr-a" && assignment.similarity > 0.99;
+                if (assignment.face_index == 1) assigned_b = assignment.character_id == "chr-b" && assignment.similarity > 0.19;
+            }
+            check("AI.identity_vector_assignment_and_percentiles",
+                  std::abs(identity_cosine_similarity(ax, same) - 1.0) < 1e-9 &&
+                  std::abs(identity_cosine_similarity(ax, ay)) < 1e-9 &&
+                  identity_cosine_similarity(ax, {1.0f}) == 0.0 &&
+                  std::abs(identity_percentile({0.1, 0.4, 0.2, 0.3}, 0.5) - 0.25) < 1e-9 &&
+                  std::abs(identity_percentile({0.1, 0.4, 0.2, 0.3}, 0.1) - 0.13) < 1e-9 &&
+                  assignments.size() == 2 && assigned_a && assigned_b);
+        }
+        {
+            const auto same = evaluate_speaker_segments({
+                SpeakerEmbeddingSegment{{2.0f, 0.0f}, 1.0},
+                SpeakerEmbeddingSegment{{1.0f, 0.0f}, 2.0},
+                SpeakerEmbeddingSegment{{1.0f, 0.0f}, 0.2}
+            }, {
+                SpeakerEmbeddingSegment{{1.0f, 0.0f}, 1.5}
+            });
+            const auto different = evaluate_speaker_segments({
+                SpeakerEmbeddingSegment{{1.0f, 0.0f}, 2.0}
+            }, {
+                SpeakerEmbeddingSegment{{0.0f, 1.0f}, 2.0}
+            });
+            const auto too_short = evaluate_speaker_segments({
+                SpeakerEmbeddingSegment{{1.0f, 0.0f}, 0.25}
+            }, {
+                SpeakerEmbeddingSegment{{1.0f, 0.0f}, 0.25}
+            });
+            check("AI.speaker_embedding_weighted_aggregation",
+                  same.status == "pass" && std::abs(same.similarity - 1.0) < 1e-9 &&
+                  std::abs(same.evaluable_seconds - 4.5) < 1e-9 &&
+                  different.status == "warning" && std::abs(different.similarity) < 1e-9 &&
+                  too_short.status == "not_observable" && too_short.evaluable_seconds == 0.0);
+        }
+
+        {
+            const fs::path sync_dir = fs::temp_directory_path() / ("directcut_avprobe_" + generate_uuid().substr(0, 8));
+            fs::create_directories(sync_dir);
+            const fs::path sync_src = sync_dir / "av_start_delay.mp4";
+            const auto sync_rc = directstudio::run_external_process(
+                directstudio::resolve_ffmpeg_executable(),
+                {"-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=30:duration=1",
+                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+                 "-af", "asetpts=PTS+0.25/TB", "-c:v", "mpeg4", "-q:v", "2", "-c:a", "aac", sync_src.generic_string()},
+                {}, {}, 30, nullptr);
+            const auto sync_probe = directstudio::probe_media_file(path_to_generic_utf8(sync_src), false);
+            check("P0.av_start_delta_probe",
+                  sync_rc.exit_code == 0 && sync_probe.ok && sync_probe.av_start_delta_ms >= 200.0,
+                  "rc=" + std::to_string(sync_rc.exit_code) + " probe_ok=" + std::to_string(sync_probe.ok) +
+                  " start_delta_ms=" + std::to_string(sync_probe.av_start_delta_ms));
+
+            DecoderPool p0_decoders(1);
+            McpEngine p0_engine(p0_decoders, gpu);
+            auto p0_call = [&](const std::string& name, const nlohmann::json& args) {
+                return p0_engine.call_tool(name, args, "P0");
+            };
+            auto p0_parse = [](const nlohmann::json& response) {
+                return nlohmann::json::parse(response.at("content").at(0).at("text").get<std::string>());
+            };
+            (void)p0_call("new_project", {{"mode", "studio"}, {"title", "P0 Reference Gate"}});
+            const auto imported = p0_parse(p0_call("import_asset", {
+                {"path", path_to_generic_utf8(sync_src)}, {"kind", "scene"}, {"name", "Video First Frame"}
+            }));
+            const auto added = p0_parse(p0_call("add_shot", {
+                {"mode", "i2va"}, {"title", "Invalid First Frame"}, {"prompt", "Reject before engine gating"},
+                {"firstFrameAssetId", imported.value("assetId", "")}
+            }));
+            const auto gate = p0_call("render_shot_draft", {{"shotId", added.value("shotId", "")}});
+            const auto gate_text = gate.dump();
+            check("P0.reference_type_precedes_engine_gate",
+                  gate.value("isError", false) && gate_text.find("REFERENCE_IMAGE_REQUIRED") != std::string::npos &&
+                  gate_text.find("ENGINE_NOT_CONFIGURED") == std::string::npos,
+                  gate_text);
+        }
+
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
             std::cerr << "SELFTEST OK\n";
@@ -16876,7 +27660,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "DirectCut Native CLI v2.12.0\n"
+    std::cout << "DirectCut Native CLI v3.0.0\n"
               << "Usage:\n"
               << "  directcut-cli --selftest [--allow-no-gpu]\n"
               << "  directcut-cli --format-check [<outDir> <file>...] [--allow-no-gpu]\n"

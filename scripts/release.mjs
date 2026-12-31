@@ -128,10 +128,11 @@ export function checkVersionConsistency(rootDir = DEFAULT_ROOT) {
 }
 
 const FORBIDDEN_BUNDLED_EXTS = new Set(['.safetensors', '.onnx', '.bin', '.gguf', '.ckpt', '.pt', '.pth'])
-const FORBIDDEN_BUNDLED_NAME_PATTERNS = [/^tela(?:\.exe)?$/i, /^tela_w4a4/i]
+const FORBIDDEN_BUNDLED_NAME_PATTERNS = [/^tela(?:\.exe)?$/i, /^tela_w4a4/i, /^videoeditor\.dll$/i]
 const FORBIDDEN_YAML_PATTERNS = [
   /\btela\.exe\b/i,
   /\btela_w4a4\b/i,
+  /\bvideoeditor\.dll\b/i,
   /\.safetensors\b/i,
   /\.onnx\b/i,
   /\.bin\b/i,

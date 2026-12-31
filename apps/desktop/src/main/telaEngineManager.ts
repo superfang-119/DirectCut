@@ -38,6 +38,8 @@ import {
   VRAM_TIER_PRESETS,
   createDefaultNetworkSettings,
   createDefaultTelaRuntimePrefs,
+  buildTelaCudaRecommendation,
+  normalizeModelResidencyPrefs,
   makeModelFileKey,
   type AdoptScanEntry,
   type AdoptScanResult,
@@ -64,8 +66,11 @@ import {
   type ModelQuantVariant,
   type NetworkSettings,
   type RegisteredModelFile,
+  type TelaCudaBuildRecommendation,
   type TelaCudaVariant,
   type TelaLocalConfig,
+  type TelaModelResidencyMode,
+  type TelaModelResidencyPrefs,
   type TelaModelSubdir,
   type TelaReleaseAsset,
   type TelaReleaseEntry,
@@ -434,12 +439,21 @@ export interface TelaEngineManagerOptions {
   versionProber?: (exePath: string) => string | null
   /** 探测宿主机 CUDA 变体钩子（默认在非隔离生产环境调用 `nvidia-smi` 探测 R580+ / CUDA 13.x） */
   cudaVariantProber?: () => 'cu128' | 'cu134' | null
+  /** 探测宿主机驱动版本与最高 CUDA 版本钩子（优先于 cudaVariantProber，用于驱动级推荐解释） */
+  cudaEnvProber?: () => HostCudaEnvironment
   /** 进度事件回调 */
   onProgress?: (event: DownloadProgressEvent) => void
   /** 后台 SHA-256 校验完成单个文件时回调 */
   onBackgroundVerifyFile?: (file: RegisteredModelFile) => void
   /** 环境变量覆写（用于无副作用单测） */
   env?: NodeJS.ProcessEnv
+}
+
+/** 本机 NVIDIA 驱动与 CUDA 运行时探测结果 */
+export interface HostCudaEnvironment {
+  driverVersion: string
+  maxCudaVersion: string
+  variant: 'cu128' | 'cu134' | null
 }
 
 /** Tela 安装请求选项 */
@@ -501,6 +515,7 @@ export class TelaEngineManager {
   private readonly diskSpaceProvider: (targetDir: string) => DiskSpaceInfo
   private readonly versionProber: (exePath: string) => string | null
   private readonly cudaVariantProber: () => 'cu128' | 'cu134' | null
+  private readonly cudaEnvProber: () => HostCudaEnvironment
   private readonly onBackgroundVerifyFile?: (file: RegisteredModelFile) => void
 
   private catalog: ModelCatalog
@@ -521,7 +536,17 @@ export class TelaEngineManager {
     this.diskSpaceProvider = options.diskSpaceProvider || queryDiskSpace
     this.versionProber = options.versionProber || defaultProbeTelaVersion
     const isIsolatedTestInstance = Boolean(options.configPath || options.enginesInstallDir)
-    this.cudaVariantProber = options.cudaVariantProber || (isIsolatedTestInstance ? () => null : defaultProbeHostCudaVariant)
+    if (options.cudaEnvProber) {
+      this.cudaEnvProber = options.cudaEnvProber
+    } else if (options.cudaVariantProber) {
+      const legacyProber = options.cudaVariantProber
+      this.cudaEnvProber = () => ({ driverVersion: '', maxCudaVersion: '', variant: legacyProber() })
+    } else {
+      this.cudaEnvProber = isIsolatedTestInstance
+        ? () => ({ driverVersion: '', maxCudaVersion: '', variant: null })
+        : defaultProbeHostCudaEnv
+    }
+    this.cudaVariantProber = () => this.cudaEnvProber().variant
     this.onBackgroundVerifyFile = options.onBackgroundVerifyFile
 
     this.catalog = this.loadCatalogFromDisk()
@@ -2043,7 +2068,10 @@ export class TelaEngineManager {
         installedVersions: this.cachedSnapshot.installedVersions.map((v) => ({ ...v })),
         extraModelDirs: [...this.cachedSnapshot.extraModelDirs],
         network: { ...this.cachedSnapshot.network },
-        acceptedLicenses: { ...this.cachedSnapshot.acceptedLicenses }
+        acceptedLicenses: { ...this.cachedSnapshot.acceptedLicenses },
+        ...(this.cachedSnapshot.cudaRecommendation
+          ? { cudaRecommendation: { ...this.cachedSnapshot.cudaRecommendation } }
+          : {})
       }
     }
 
@@ -2089,6 +2117,7 @@ export class TelaEngineManager {
       extraModelDirs: [...this.config.extraModelDirs],
       diskSpace,
       recommendedQuant: rec.quant,
+      cudaRecommendation: this.getCudaRecommendation({ gpu }),
       capabilities,
       capabilityList,
       packs: this.listModelPackStatuses({ gpu }),
@@ -2114,7 +2143,10 @@ export class TelaEngineManager {
       installedVersions: snapshot.installedVersions.map((v) => ({ ...v })),
       extraModelDirs: [...snapshot.extraModelDirs],
       network: { ...snapshot.network },
-      acceptedLicenses: { ...snapshot.acceptedLicenses }
+      acceptedLicenses: { ...snapshot.acceptedLicenses },
+      cudaRecommendation: snapshot.cudaRecommendation
+        ? { ...snapshot.cudaRecommendation }
+        : undefined
     }
   }
 
@@ -2169,6 +2201,9 @@ export class TelaEngineManager {
           ...createDefaultTelaRuntimePrefs(),
           ...(raw.runtime && typeof raw.runtime === 'object' ? raw.runtime : {})
         },
+        ...(normalizeModelResidencyPrefs(raw.modelResidency)
+          ? { modelResidency: normalizeModelResidencyPrefs(raw.modelResidency) }
+          : {}),
         acceptedLicenses:
           raw.acceptedLicenses && typeof raw.acceptedLicenses === 'object' ? { ...raw.acceptedLicenses } : {},
         agentConfirmThresholdGb:
@@ -2182,12 +2217,66 @@ export class TelaEngineManager {
     }
   }
 
+  /** 更新并持久化模型驻留策略（与 C++ manage_tela_workers(set_residency) 写同一 tela.json 字段） */
+  updateModelResidency(patch: {
+    mode?: TelaModelResidencyMode
+    maxResidentSlots?: number
+    idleSeconds?: number
+    unloadGranularity?: 'soft' | 'hard'
+  }): TelaModelResidencyPrefs {
+    const base = this.config.modelResidency || { mode: 'keep_resident', maxResidentSlots: 1, idleSeconds: 300, unloadGranularity: 'soft' as const }
+    const next = normalizeModelResidencyPrefs({
+      ...base,
+      ...patch
+    }) || base
+    this.config.modelResidency = next
+    this.saveConfigToDisk()
+    return { ...next }
+  }
+
   private saveConfigToDisk(): void {
     const activeEntry = this.config.versions.find((v) => v.id === this.config.activeVersionId)
     this.config.telaExe = activeEntry?.exePath || ''
     this.config.updatedAt = new Date().toISOString()
-    writeJsonAtomic(this.configPath, this.config)
+    let mrToWrite = this.config.modelResidency
+    if (!mrToWrite && existsSync(this.configPath)) {
+      try {
+        const disk = JSON.parse(readFileSync(this.configPath, 'utf-8')) as { modelResidency?: unknown }
+        mrToWrite = normalizeModelResidencyPrefs(disk.modelResidency)
+      } catch {
+        mrToWrite = undefined
+      }
+    }
+    writeJsonAtomic(this.configPath, {
+      ...this.config,
+      ...(mrToWrite ? { modelResidency: mrToWrite } : {})
+    })
     this.invalidateCache()
+  }
+
+  /** 按驱动版本 / 最高 CUDA 版本与资产可用性计算 cu128 / cu134 推荐（供快照、预览与安装解析共用） */
+  getCudaRecommendation(options?: {
+    gpu?: GpuHardwareProfile
+    assets?: Partial<Record<'cu128' | 'cu134', TelaReleaseAsset>>
+  }): TelaCudaBuildRecommendation {
+    const env = this.cudaEnvProber()
+    const gpuDriver = options?.gpu?.driverVersion?.trim() || ''
+    const driverVersion = gpuDriver || env.driverVersion
+    const maxCudaVersion = env.maxCudaVersion
+    const fallbackVariant = this.cudaVariantProber()
+    return buildTelaCudaRecommendation({
+      driverVersion,
+      maxCudaVersion,
+      fallbackVariant,
+      ...(options?.assets
+        ? {
+            availableVariants: {
+              cu128: Boolean(options.assets.cu128),
+              cu134: Boolean(options.assets.cu134)
+            }
+          }
+        : {})
+    })
   }
 
   private resolveCudaVariant(
@@ -2196,22 +2285,7 @@ export class TelaEngineManager {
     availableAssets?: Partial<Record<'cu128' | 'cu134', TelaReleaseAsset>>
   ): 'cu128' | 'cu134' {
     if (requested === 'cu128' || requested === 'cu134') return requested
-    let detected: 'cu128' | 'cu134' | null = null
-    if (gpu?.driverVersion) {
-      const major = Number.parseFloat(gpu.driverVersion)
-      if (Number.isFinite(major)) {
-        detected = major >= 580 ? 'cu134' : 'cu128'
-      }
-    }
-    if (!detected) {
-      detected = this.cudaVariantProber()
-    }
-    const preferred = detected || 'cu128'
-    if (availableAssets && !availableAssets[preferred]) {
-      if (availableAssets.cu134) return 'cu134'
-      if (availableAssets.cu128) return 'cu128'
-    }
-    return preferred
+    return this.getCudaRecommendation({ gpu, assets: availableAssets }).variant
   }
 
   private locateTelaExeInDir(rootDir: string): string | null {
@@ -2482,9 +2556,9 @@ export class TelaEngineManager {
 }
 
 const probedTelaVersionCache = new Map<string, { mtimeMs: number; version: string | null }>()
-let probedHostCudaVariantCache: { checked: boolean; variant: 'cu128' | 'cu134' | null } = {
+let probedHostCudaEnvCache: { checked: boolean; env: HostCudaEnvironment } = {
   checked: false,
-  variant: null
+  env: { driverVersion: '', maxCudaVersion: '', variant: null }
 }
 
 /** 从 `nvidia-smi` 输出解析推荐 CUDA 发行变体（支持新驱动 `CUDA UMD Version` 与传统 `CUDA Version` / `Driver Version`） */
@@ -2509,10 +2583,26 @@ export function parseCudaVariantFromNvidiaSmiOutput(smiText: string): 'cu128' | 
   return null
 }
 
-/** 探测宿主机 `nvidia-smi` 推荐的 CUDA 构建变体（模块级缓存，失败静默返回 `null`） */
-function defaultProbeHostCudaVariant(): 'cu128' | 'cu134' | null {
-  if (probedHostCudaVariantCache.checked) return probedHostCudaVariantCache.variant
-  let variant: 'cu128' | 'cu134' | null = null
+/** 从 `nvidia-smi` 输出同时提取驱动版本号与最高 CUDA 支持版本 */
+export function parseCudaEnvFromNvidiaSmiOutput(smiText: string): HostCudaEnvironment {
+  const text = smiText || ''
+  if (!text.trim()) return { driverVersion: '', maxCudaVersion: '', variant: null }
+  const cudaMatch = /CUDA(?:\s+UMD)?\s+Version:\s*(\d+(?:\.\d+)?)/i.exec(text)
+  const driverMatch =
+    /(?:Driver|KMD)\s+Version:\s*(\d{3}(?:\.\d+)?)/i.exec(text) ||
+    /NVIDIA-SMI\s+(\d{3}(?:\.\d+)?)/i.exec(text) ||
+    /^\s*(\d{3}(?:\.\d+)?)\s*$/m.exec(text)
+  return {
+    driverVersion: driverMatch ? driverMatch[1] : '',
+    maxCudaVersion: cudaMatch ? cudaMatch[1] : '',
+    variant: parseCudaVariantFromNvidiaSmiOutput(text)
+  }
+}
+
+/** 探测宿主机 `nvidia-smi` 驱动与 CUDA 环境（模块级缓存，失败静默返回空字段） */
+function defaultProbeHostCudaEnv(): HostCudaEnvironment {
+  if (probedHostCudaEnvCache.checked) return { ...probedHostCudaEnvCache.env }
+  let env: HostCudaEnvironment = { driverVersion: '', maxCudaVersion: '', variant: null }
   try {
     const out = execFileSync('nvidia-smi', [], {
       encoding: 'utf-8',
@@ -2520,12 +2610,12 @@ function defaultProbeHostCudaVariant(): 'cu128' | 'cu134' | null {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe']
     })
-    variant = parseCudaVariantFromNvidiaSmiOutput(out)
+    env = parseCudaEnvFromNvidiaSmiOutput(out)
   } catch {
-    variant = null
+    env = { driverVersion: '', maxCudaVersion: '', variant: null }
   }
-  probedHostCudaVariantCache = { checked: true, variant }
-  return variant
+  probedHostCudaEnvCache = { checked: true, env }
+  return { ...env }
 }
 
 /** 默认通过 `tela --version` 探测版本号（按 `(exePath, mtimeMs)` 缓存，避免主线程重复同步 spawn） */

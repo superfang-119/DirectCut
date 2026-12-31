@@ -1412,7 +1412,9 @@ struct CaptionStyle {
             "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream",
             "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft",
             "cyber_cyan", "editorial_serif", "cinema_clean",
-            "source_han_modern", "source_han_guofeng", "source_han_mv", "source_han_tech"
+            "source_han_modern", "source_han_guofeng", "source_han_mv", "source_han_tech",
+            "creator_lower_third", "podcast_voice", "lecture_board", "product_spotlight",
+            "lyric_stage", "documentary_lower", "live_commentary", "minimal_subtitle"
         };
         return kPresets;
     }
@@ -1427,9 +1429,40 @@ struct CaptionStyle {
     bool operator==(const CaptionStyle&) const = default;
 };
 
+struct CaptionWord {
+    double start = 0.0;
+    double end = 0.0;
+    std::string text;
+    std::optional<RGBA> color;
+    std::optional<int> font_weight;
+    std::optional<double> font_scale;
+    bool operator==(const CaptionWord&) const = default;
+};
+
+struct CaptionStyleRange {
+    uint32_t start = 0; // UTF-16 code-unit offsets in [start, end)
+    uint32_t end = 0;
+    std::optional<RGBA> color;
+    std::optional<int> font_weight;
+    std::optional<double> font_scale;
+    std::optional<std::string> font_name;
+    bool operator==(const CaptionStyleRange&) const = default;
+};
+
+nlohmann::json caption_style_to_json(const CaptionStyle& style);
+CaptionStyle caption_style_from_json(const nlohmann::json& j);
+nlohmann::json caption_style_range_to_json(const CaptionStyleRange& range);
+CaptionStyleRange caption_style_range_from_json(const nlohmann::json& j);
+
 struct CaptionOverride {
     double time = 0.0;
     std::string text;
+    std::optional<std::string> id;
+    std::optional<double> end;
+    std::optional<std::vector<CaptionWord>> words;
+    std::optional<CaptionStyle> style;
+    std::vector<CaptionStyleRange> style_ranges;
+    nlohmann::json extra_fields = nlohmann::json::object();
     bool operator==(const CaptionOverride&) const = default;
 };
 
@@ -2403,6 +2436,13 @@ struct Project {
             for (auto ov : out.captions->overrides) {
                 if (ov.time >= s0 - 1e-6 && ov.time <= s1 + 1e-6) {
                     ov.time = std::max(0.0, ov.time - s0);
+                    if (ov.end.has_value()) ov.end = std::max(0.0, *ov.end - s0);
+                    if (ov.words.has_value()) {
+                        for (auto& word : *ov.words) {
+                            word.start = std::max(0.0, word.start - s0);
+                            word.end = std::max(0.0, word.end - s0);
+                        }
+                    }
                     kept_ov.push_back(std::move(ov));
                 }
             }

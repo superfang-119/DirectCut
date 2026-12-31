@@ -6,11 +6,22 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -132,6 +143,33 @@ RGBA rgba_from_json(const nlohmann::json& j, RGBA fallback = RGBA::white()) {
         j.value("b", fallback.b),
         j.value("a", fallback.a)
     };
+}
+
+std::string caption_word_color_hex(const RGBA& c) {
+    auto byte = [](double value) {
+        return static_cast<int>(std::clamp(std::lround(value * 255.0), 0L, 255L));
+    };
+    std::ostringstream out;
+    out << '#' << std::uppercase << std::hex << std::setfill('0')
+        << std::setw(2) << byte(c.r) << std::setw(2) << byte(c.g)
+        << std::setw(2) << byte(c.b) << std::setw(2) << byte(c.a);
+    return out.str();
+}
+
+RGBA caption_word_color_from_json(const nlohmann::json& j) {
+    if (j.is_object()) return rgba_from_json(j);
+    if (!j.is_string()) throw std::invalid_argument("Caption word color must be #RRGGBBAA.");
+    std::string text = j.get<std::string>();
+    if (!text.empty() && text.front() == '#') text.erase(text.begin());
+    if (text.size() != 8) throw std::invalid_argument("Caption word color must be #RRGGBBAA.");
+    auto byte = [&](size_t offset) {
+        return static_cast<double>(std::stoi(text.substr(offset, 2), nullptr, 16)) / 255.0;
+    };
+    try {
+        return RGBA{byte(0), byte(2), byte(4), byte(6)};
+    } catch (const std::exception&) {
+        throw std::invalid_argument("Caption word color must be #RRGGBBAA.");
+    }
 }
 
 nlohmann::json wheel_to_json(const WheelPoint& p) {
@@ -1607,74 +1645,54 @@ MagicHistoryEntry magic_history_from_json(const nlohmann::json& j) {
     return e;
 }
 
+uint32_t room_utf16_boundaries(const std::string& text, std::vector<bool>& out_boundary) {
+    uint32_t units = 0;
+    std::vector<uint64_t> interior_positions;
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        uint32_t cp = lead;
+        size_t width = 1;
+        if ((lead & 0xE0u) == 0xC0u && i + 1 < text.size()) {
+            cp = ((lead & 0x1Fu) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3Fu); width = 2;
+        } else if ((lead & 0xF0u) == 0xE0u && i + 2 < text.size()) {
+            cp = ((lead & 0x0Fu) << 12) | ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(text[i + 2]) & 0x3Fu); width = 3;
+        } else if ((lead & 0xF8u) == 0xF0u && i + 3 < text.size()) {
+            cp = ((lead & 0x07u) << 18) | ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(text[i + 2]) & 0x3Fu) << 6) | (static_cast<unsigned char>(text[i + 3]) & 0x3Fu);
+            width = 4;
+        }
+        if (cp > 0xFFFFu) interior_positions.push_back(units + 1);
+        units += cp > 0xFFFFu ? 2u : 1u;
+        i += width;
+    }
+    out_boundary.assign(static_cast<size_t>(units) + 1, true);
+    for (const auto pos : interior_positions) {
+        if (pos < out_boundary.size()) out_boundary[static_cast<size_t>(pos)] = false;
+    }
+    return units;
+}
+
 nlohmann::json captions_to_json(const CaptionTrack& cap) {
-    const double out_width = cap.style.outline ? std::clamp(cap.style.outline_width.value_or(5.0), 0.0, 40.0) : 0.0;
-    nlohmann::json st = {
-        {"size", cap.style.size},
-        {"y", cap.style.y},
-        {"highlight", cap.style.highlight},
-        {"outline", cap.style.outline},
-        {"outlineWidth", out_width}
-    };
-    if (cap.style.text_color.has_value())      st["textColor"] = rgba_to_json(*cap.style.text_color);
-    if (cap.style.highlight_color.has_value()) st["highlightColor"] = rgba_to_json(*cap.style.highlight_color);
-    if (cap.style.outline_color.has_value())   st["outlineColor"] = rgba_to_json(*cap.style.outline_color);
-    if (cap.style.preset.has_value() && !cap.style.preset->empty() && *cap.style.preset != "default") {
-        st["preset"] = *cap.style.preset;
-    }
-    if (cap.style.motion.has_value() && !cap.style.motion->empty() && *cap.style.motion != "none") {
-        st["motion"] = *cap.style.motion;
-    }
-    if (cap.style.anchor.has_value() && !cap.style.anchor->empty()) {
-        st["anchor"] = *cap.style.anchor;
-    }
-    if (cap.style.pill_bg.has_value() && *cap.style.pill_bg) {
-        st["pillBg"] = true;
-    }
-    if (cap.style.pill_color.has_value()) {
-        st["pillColor"] = rgba_to_json(*cap.style.pill_color);
-    }
-    if (cap.style.pill_radius.has_value()) {
-        st["pillRadius"] = *cap.style.pill_radius;
-    }
-    if (cap.style.bilingual_enabled.has_value() && *cap.style.bilingual_enabled) {
-        st["bilingualEnabled"] = true;
-    }
-    if (cap.style.bilingual_lines.has_value() && !cap.style.bilingual_lines->empty()) {
-        st["bilingualLines"] = *cap.style.bilingual_lines;
-    }
-    if (cap.style.translation_fingerprint.has_value() && !cap.style.translation_fingerprint->empty()) {
-        st["translationFingerprint"] = *cap.style.translation_fingerprint;
-    }
-    if (cap.style.max_chars_per_line.has_value() && *cap.style.max_chars_per_line > 0) {
-        st["maxCharsPerLine"] = *cap.style.max_chars_per_line;
-    }
-    if (cap.style.font_name.has_value() && !cap.style.font_name->empty()) {
-        st["fontName"] = *cap.style.font_name;
-    }
-    if (cap.style.font_weight.has_value()) {
-        st["fontWeight"] = std::clamp(*cap.style.font_weight, 100, 900);
-    }
-    if (cap.style.letter_spacing.has_value()) {
-        st["letterSpacing"] = std::clamp(*cap.style.letter_spacing, -30.0, 160.0);
-    }
-    if (cap.style.shadow.has_value()) {
-        st["shadow"] = {
-            {"on", cap.style.shadow->on},
-            {"color", rgba_to_json(cap.style.shadow->color)},
-            {"opacity", cap.style.shadow->opacity},
-            {"blur", cap.style.shadow->blur},
-            {"distance", cap.style.shadow->distance}
-        };
-    }
-    if (cap.style.bilingual_scale.has_value()) {
-        st["bilingualScale"] = std::clamp(*cap.style.bilingual_scale, 0.45, 0.90);
-    }
-    merge_extra(st, cap.style.extra_fields);
-    nlohmann::json cj = {{"hidden", cap.hidden}, {"style", st}};
+    nlohmann::json cj = {{"hidden", cap.hidden}, {"style", caption_style_to_json(cap.style)}};
     if (!cap.overrides.empty()) {
         nlohmann::json ovs = nlohmann::json::array();
-        for (const auto& ov : cap.overrides) ovs.push_back({{"time", ov.time}, {"text", ov.text}});
+        for (const auto& ov : cap.overrides) {
+            nlohmann::json item = {{"time", ov.time}, {"text", ov.text}};
+            if (ov.id.has_value()) item["id"] = *ov.id;
+            if (ov.end.has_value()) item["end"] = *ov.end;
+            if (ov.words.has_value() && !ov.words->empty()) {
+                item["words"] = nlohmann::json::array();
+                for (const auto& word : *ov.words) item["words"].push_back(caption_word_to_json(word));
+            }
+            if (ov.style.has_value()) item["style"] = caption_style_to_json(*ov.style);
+            if (!ov.style_ranges.empty()) {
+                item["styleRanges"] = nlohmann::json::array();
+                for (const auto& r : ov.style_ranges) item["styleRanges"].push_back(caption_style_range_to_json(r));
+            }
+            merge_extra(item, ov.extra_fields);
+            ovs.push_back(std::move(item));
+        }
         cj["overrides"] = ovs;
     }
     merge_extra(cj, cap.extra_fields);
@@ -1685,139 +1703,11 @@ CaptionTrack captions_from_json(const nlohmann::json& cj) {
     CaptionTrack cap;
     cap.hidden = cj.value("hidden", false);
     if (cj.contains("style") && cj["style"].is_object()) {
-        const auto& st = cj["style"];
-        cap.style.size = st.value("size", 64.0);
-        cap.style.y = st.value("y", 0.78);
-        cap.style.highlight = st.value("highlight", true);
-        if (st.contains("textColor") && st["textColor"].is_object()) {
-            cap.style.text_color = rgba_from_json(st["textColor"], RGBA::white());
-        }
-        if (st.contains("highlightColor") && st["highlightColor"].is_object()) {
-            cap.style.highlight_color = rgba_from_json(st["highlightColor"], RGBA{1.0, 0.86, 0.18, 1.0});
-        }
-        if (st.contains("outlineWidth") && st["outlineWidth"].is_number()) {
-            cap.style.outline_width = std::clamp(st["outlineWidth"].get<double>(), 0.0, 40.0);
-        } else if (st.contains("outline_width") && st["outline_width"].is_number()) {
-            cap.style.outline_width = std::clamp(st["outline_width"].get<double>(), 0.0, 40.0);
-        }
-        if (st.contains("outline")) {
-            if (st["outline"].is_boolean()) {
-                cap.style.outline = st["outline"].get<bool>();
-                if (!cap.style.outline) {
-                    cap.style.outline_width = 0.0;
-                } else if (!cap.style.outline_width.has_value() || *cap.style.outline_width <= 0.0) {
-                    cap.style.outline_width = 5.0;
-                }
-            } else if (st["outline"].is_number()) {
-                const double w = std::clamp(st["outline"].get<double>(), 0.0, 40.0);
-                cap.style.outline = (w > 0.05);
-                cap.style.outline_width = w;
-            }
-        } else if (cap.style.outline_width.has_value()) {
-            cap.style.outline = (*cap.style.outline_width > 0.05);
-        }
-        if (st.contains("outlineColor") && st["outlineColor"].is_object()) {
-            cap.style.outline_color = rgba_from_json(st["outlineColor"], RGBA::black());
-        }
-        if (st.contains("preset") && st["preset"].is_string() && !st["preset"].get<std::string>().empty()) {
-            cap.style.preset = st["preset"].get<std::string>();
-        }
-        if (st.contains("motion") && st["motion"].is_string() && !st["motion"].get<std::string>().empty()) {
-            cap.style.motion = st["motion"].get<std::string>();
-        }
-        if (st.contains("anchor") && st["anchor"].is_string() && !st["anchor"].get<std::string>().empty()) {
-            cap.style.anchor = st["anchor"].get<std::string>();
-        }
-        if (st.contains("pillBg") && st["pillBg"].is_boolean()) {
-            cap.style.pill_bg = st["pillBg"].get<bool>();
-        } else if (st.contains("pill_bg") && st["pill_bg"].is_boolean()) {
-            cap.style.pill_bg = st["pill_bg"].get<bool>();
-        }
-        if (st.contains("pillColor") && st["pillColor"].is_object()) {
-            cap.style.pill_color = rgba_from_json(st["pillColor"], RGBA{0.0, 0.0, 0.0, 0.72});
-        } else if (st.contains("pill_color") && st["pill_color"].is_object()) {
-            cap.style.pill_color = rgba_from_json(st["pill_color"], RGBA{0.0, 0.0, 0.0, 0.72});
-        }
-        if (st.contains("pillRadius") && st["pillRadius"].is_number()) {
-            cap.style.pill_radius = std::clamp(st["pillRadius"].get<double>(), 0.0, 64.0);
-        } else if (st.contains("pill_radius") && st["pill_radius"].is_number()) {
-            cap.style.pill_radius = std::clamp(st["pill_radius"].get<double>(), 0.0, 64.0);
-        }
-        if (st.contains("bilingualEnabled") && st["bilingualEnabled"].is_boolean()) {
-            cap.style.bilingual_enabled = st["bilingualEnabled"].get<bool>();
-        } else if (st.contains("bilingual_enabled") && st["bilingual_enabled"].is_boolean()) {
-            cap.style.bilingual_enabled = st["bilingual_enabled"].get<bool>();
-        }
-        const char* bl_k = st.contains("bilingualLines") ? "bilingualLines" : (st.contains("bilingual_lines") ? "bilingual_lines" : nullptr);
-        if (bl_k && st[bl_k].is_object()) {
-            std::map<std::string, std::string> bl;
-            for (auto it = st[bl_k].begin(); it != st[bl_k].end(); ++it) {
-                if (it.value().is_string()) bl[it.key()] = it.value().get<std::string>();
-            }
-            if (!bl.empty()) cap.style.bilingual_lines = std::move(bl);
-        }
-        if (st.contains("translationFingerprint") && st["translationFingerprint"].is_string() && !st["translationFingerprint"].get<std::string>().empty()) {
-            cap.style.translation_fingerprint = st["translationFingerprint"].get<std::string>();
-        } else if (st.contains("translation_fingerprint") && st["translation_fingerprint"].is_string() && !st["translation_fingerprint"].get<std::string>().empty()) {
-            cap.style.translation_fingerprint = st["translation_fingerprint"].get<std::string>();
-        }
-        if (st.contains("maxCharsPerLine") && st["maxCharsPerLine"].is_number_integer()) {
-            const int mc = st["maxCharsPerLine"].get<int>();
-            if (mc > 0) cap.style.max_chars_per_line = std::clamp(mc, 12, 80);
-        } else if (st.contains("max_chars_per_line") && st["max_chars_per_line"].is_number_integer()) {
-            const int mc = st["max_chars_per_line"].get<int>();
-            if (mc > 0) cap.style.max_chars_per_line = std::clamp(mc, 12, 80);
-        }
-        if (st.contains("fontName") && st["fontName"].is_string() && !st["fontName"].get<std::string>().empty()) {
-            cap.style.font_name = st["fontName"].get<std::string>();
-        } else if (st.contains("font_name") && st["font_name"].is_string() && !st["font_name"].get<std::string>().empty()) {
-            cap.style.font_name = st["font_name"].get<std::string>();
-        }
-        if (st.contains("fontWeight") && st["fontWeight"].is_number()) {
-            cap.style.font_weight = std::clamp(static_cast<int>(std::lround(st["fontWeight"].get<double>())), 100, 900);
-        } else if (st.contains("font_weight") && st["font_weight"].is_number()) {
-            cap.style.font_weight = std::clamp(static_cast<int>(std::lround(st["font_weight"].get<double>())), 100, 900);
-        }
-        if (st.contains("letterSpacing") && st["letterSpacing"].is_number()) {
-            const double ls = st["letterSpacing"].get<double>();
-            if (std::isfinite(ls)) cap.style.letter_spacing = std::clamp(ls, -30.0, 160.0);
-        } else if (st.contains("letter_spacing") && st["letter_spacing"].is_number()) {
-            const double ls = st["letter_spacing"].get<double>();
-            if (std::isfinite(ls)) cap.style.letter_spacing = std::clamp(ls, -30.0, 160.0);
-        }
-        if (st.contains("shadow") && st["shadow"].is_object()) {
-            const auto& sh = st["shadow"];
-            cap.style.shadow = TextShadow{
-                sh.value("on", true),
-                rgba_from_json(sh.value("color", nlohmann::json::object()), RGBA::black()),
-                std::clamp(sh.value("opacity", 0.50), 0.0, 1.0),
-                std::clamp(sh.value("blur", 10.0), 0.0, 60.0),
-                std::clamp(sh.value("distance", 3.0), 0.0, 60.0)
-            };
-        }
-        if (st.contains("bilingualScale") && st["bilingualScale"].is_number()) {
-            const double bs = st["bilingualScale"].get<double>();
-            if (std::isfinite(bs)) cap.style.bilingual_scale = std::clamp(bs, 0.45, 0.90);
-        } else if (st.contains("bilingual_scale") && st["bilingual_scale"].is_number()) {
-            const double bs = st["bilingual_scale"].get<double>();
-            if (std::isfinite(bs)) cap.style.bilingual_scale = std::clamp(bs, 0.45, 0.90);
-        }
-        cap.style.extra_fields = extract_unknown(st, {
-            "size", "y", "highlight", "textColor", "highlightColor",
-            "outline", "outlineWidth", "outline_width", "outlineColor",
-            "preset", "motion", "anchor", "pillBg", "pill_bg", "pillColor", "pill_color",
-            "pillRadius", "pill_radius", "bilingualEnabled", "bilingual_enabled",
-            "bilingualLines", "bilingual_lines", "translationFingerprint", "translation_fingerprint",
-            "maxCharsPerLine", "max_chars_per_line",
-            "fontName", "font_name", "fontWeight", "font_weight",
-            "letterSpacing", "letter_spacing", "shadow", "bilingualScale", "bilingual_scale"
-        });
+        cap.style = caption_style_from_json(cj["style"]);
     }
     if (cj.contains("overrides") && cj["overrides"].is_array()) {
         for (const auto& ov : cj["overrides"]) {
-            if (ov.is_object()) {
-                cap.overrides.push_back({ov.value("time", 0.0), ov.value("text", "")});
-            }
+            if (ov.is_object()) cap.overrides.push_back(caption_override_from_json(ov, 0.0));
         }
     }
     cap.extra_fields = extract_unknown(cj, {"hidden", "style", "overrides"});
@@ -2427,6 +2317,391 @@ int Project::resolve_moved_media(const std::string& project_dir) {
     return found;
 }
 
+nlohmann::json caption_style_to_json(const CaptionStyle& style) {
+    const double out_width = style.outline ? std::clamp(style.outline_width.value_or(5.0), 0.0, 40.0) : 0.0;
+    nlohmann::json st = {
+        {"size", style.size},
+        {"y", style.y},
+        {"highlight", style.highlight},
+        {"outline", style.outline},
+        {"outlineWidth", out_width}
+    };
+    if (style.text_color.has_value())      st["textColor"] = rgba_to_json(*style.text_color);
+    if (style.highlight_color.has_value()) st["highlightColor"] = rgba_to_json(*style.highlight_color);
+    if (style.outline_color.has_value())   st["outlineColor"] = rgba_to_json(*style.outline_color);
+    if (style.preset.has_value() && !style.preset->empty() && *style.preset != "default") {
+        st["preset"] = *style.preset;
+    }
+    if (style.motion.has_value() && !style.motion->empty() && *style.motion != "none") {
+        st["motion"] = *style.motion;
+    }
+    if (style.anchor.has_value() && !style.anchor->empty()) {
+        st["anchor"] = *style.anchor;
+    }
+    if (style.pill_bg.has_value() && *style.pill_bg) {
+        st["pillBg"] = true;
+    }
+    if (style.pill_color.has_value()) {
+        st["pillColor"] = rgba_to_json(*style.pill_color);
+    }
+    if (style.pill_radius.has_value()) {
+        st["pillRadius"] = *style.pill_radius;
+    }
+    if (style.bilingual_enabled.has_value() && *style.bilingual_enabled) {
+        st["bilingualEnabled"] = true;
+    }
+    if (style.bilingual_lines.has_value() && !style.bilingual_lines->empty()) {
+        st["bilingualLines"] = *style.bilingual_lines;
+    }
+    if (style.translation_fingerprint.has_value() && !style.translation_fingerprint->empty()) {
+        st["translationFingerprint"] = *style.translation_fingerprint;
+    }
+    if (style.max_chars_per_line.has_value() && *style.max_chars_per_line > 0) {
+        st["maxCharsPerLine"] = *style.max_chars_per_line;
+    }
+    if (style.font_name.has_value() && !style.font_name->empty()) {
+        st["fontName"] = *style.font_name;
+    }
+    if (style.font_weight.has_value()) {
+        st["fontWeight"] = std::clamp(*style.font_weight, 100, 900);
+    }
+    if (style.letter_spacing.has_value()) {
+        st["letterSpacing"] = std::clamp(*style.letter_spacing, -30.0, 160.0);
+    }
+    if (style.shadow.has_value()) {
+        st["shadow"] = {
+            {"on", style.shadow->on},
+            {"color", rgba_to_json(style.shadow->color)},
+            {"opacity", style.shadow->opacity},
+            {"blur", style.shadow->blur},
+            {"distance", style.shadow->distance}
+        };
+    }
+    if (style.bilingual_scale.has_value()) {
+        st["bilingualScale"] = std::clamp(*style.bilingual_scale, 0.45, 0.90);
+    }
+    merge_extra(st, style.extra_fields);
+    return st;
+}
+
+CaptionOverride caption_override_from_json(const nlohmann::json& ov, double fallback_time) {
+    CaptionOverride parsed;
+    parsed.time = fallback_time;
+    if (ov.is_object()) {
+        if (ov.contains("time") && ov["time"].is_number()) parsed.time = ov["time"].get<double>();
+        else if (ov.contains("at") && ov["at"].is_number()) parsed.time = ov["at"].get<double>();
+        else if (ov.contains("start") && ov["start"].is_number()) parsed.time = ov["start"].get<double>();
+        if (ov.contains("text") && ov["text"].is_string()) parsed.text = ov["text"].get<std::string>();
+        if (ov.contains("id") && ov["id"].is_string()) parsed.id = ov["id"].get<std::string>();
+        if (ov.contains("end") && ov["end"].is_number()) parsed.end = ov["end"].get<double>();
+        if (ov.contains("words") && ov["words"].is_array()) {
+            parsed.words = std::vector<CaptionWord>{};
+            for (const auto& word : ov["words"]) parsed.words->push_back(caption_word_from_json(word));
+        }
+        if (ov.contains("style") && ov["style"].is_object()) {
+            parsed.style = caption_style_from_json(ov["style"]);
+        }
+        const nlohmann::json* ranges_j = nullptr;
+        if (ov.contains("styleRanges") && ov["styleRanges"].is_array()) ranges_j = &ov["styleRanges"];
+        else if (ov.contains("style_ranges") && ov["style_ranges"].is_array()) ranges_j = &ov["style_ranges"];
+        if (ranges_j) {
+            std::vector<bool> boundary;
+            const uint32_t total_units = room_utf16_boundaries(parsed.text, boundary);
+            for (const auto& item : *ranges_j) {
+                try {
+                    CaptionStyleRange r = caption_style_range_from_json(item);
+                    if (r.end <= total_units && r.end < boundary.size() && boundary[r.start] && boundary[r.end]) {
+                        parsed.style_ranges.push_back(std::move(r));
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+        }
+        parsed.extra_fields = extract_unknown(ov, {
+            "time", "at", "start", "text", "id", "end", "words", "style", "styleRanges", "style_ranges", "extra_fields"
+        });
+        if (ov.contains("extra_fields") && ov["extra_fields"].is_object()) {
+            for (auto it = ov["extra_fields"].begin(); it != ov["extra_fields"].end(); ++it) {
+                parsed.extra_fields[it.key()] = it.value();
+            }
+        }
+    }
+    return parsed;
+}
+
+nlohmann::json caption_override_to_json(const CaptionOverride& ov) {
+    auto r3 = [](double v) { return std::round(v * 1000.0) / 1000.0; };
+    nlohmann::json item = {{"at", r3(ov.time)}, {"text", ov.text}};
+    if (ov.id.has_value()) item["id"] = *ov.id;
+    if (ov.end.has_value()) item["end"] = r3(*ov.end);
+    if (ov.words.has_value() && !ov.words->empty()) {
+        item["words"] = nlohmann::json::array();
+        for (const auto& word : *ov.words) item["words"].push_back(caption_word_to_json(word));
+    }
+    if (ov.style.has_value()) item["style"] = caption_style_to_json(*ov.style);
+    if (!ov.style_ranges.empty()) {
+        item["styleRanges"] = nlohmann::json::array();
+        for (const auto& r : ov.style_ranges) item["styleRanges"].push_back(caption_style_range_to_json(r));
+    }
+    if (ov.extra_fields.is_object()) {
+        for (auto it = ov.extra_fields.begin(); it != ov.extra_fields.end(); ++it) {
+            if (!item.contains(it.key())) item[it.key()] = it.value();
+        }
+    }
+    return item;
+}
+
+nlohmann::json caption_overrides_to_json(const std::vector<CaptionOverride>& overrides) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& ov : overrides) arr.push_back(caption_override_to_json(ov));
+    return arr;
+}
+
+CaptionStyle caption_style_from_json(const nlohmann::json& st) {
+    CaptionStyle s;
+    if (!st.is_object()) return s;
+    s.size = st.value("size", 64.0);
+    s.y = st.value("y", 0.78);
+    s.highlight = st.value("highlight", true);
+    if (st.contains("textColor") && st["textColor"].is_object()) {
+        s.text_color = rgba_from_json(st["textColor"], RGBA::white());
+    } else if (st.contains("text_color") && st["text_color"].is_object()) {
+        s.text_color = rgba_from_json(st["text_color"], RGBA::white());
+    }
+    if (st.contains("highlightColor") && st["highlightColor"].is_object()) {
+        s.highlight_color = rgba_from_json(st["highlightColor"], RGBA{1.0, 0.86, 0.18, 1.0});
+    } else if (st.contains("highlight_color") && st["highlight_color"].is_object()) {
+        s.highlight_color = rgba_from_json(st["highlight_color"], RGBA{1.0, 0.86, 0.18, 1.0});
+    }
+    if (st.contains("outlineWidth") && st["outlineWidth"].is_number()) {
+        s.outline_width = std::clamp(st["outlineWidth"].get<double>(), 0.0, 40.0);
+    } else if (st.contains("outline_width") && st["outline_width"].is_number()) {
+        s.outline_width = std::clamp(st["outline_width"].get<double>(), 0.0, 40.0);
+    }
+    if (st.contains("outline")) {
+        if (st["outline"].is_boolean()) {
+            s.outline = st["outline"].get<bool>();
+            if (!s.outline) {
+                s.outline_width = 0.0;
+            } else if (!s.outline_width.has_value() || *s.outline_width <= 0.0) {
+                s.outline_width = 5.0;
+            }
+        } else if (st["outline"].is_number()) {
+            const double w = std::clamp(st["outline"].get<double>(), 0.0, 40.0);
+            s.outline = (w > 0.05);
+            s.outline_width = w;
+        }
+    } else if (s.outline_width.has_value()) {
+        s.outline = (*s.outline_width > 0.05);
+    }
+    if (st.contains("outlineColor") && st["outlineColor"].is_object()) {
+        s.outline_color = rgba_from_json(st["outlineColor"], RGBA::black());
+    } else if (st.contains("outline_color") && st["outline_color"].is_object()) {
+        s.outline_color = rgba_from_json(st["outline_color"], RGBA::black());
+    }
+    if (st.contains("preset") && st["preset"].is_string() && !st["preset"].get<std::string>().empty()) {
+        s.preset = st["preset"].get<std::string>();
+    }
+    if (st.contains("motion") && st["motion"].is_string() && !st["motion"].get<std::string>().empty()) {
+        s.motion = st["motion"].get<std::string>();
+    }
+    if (st.contains("anchor") && st["anchor"].is_string() && !st["anchor"].get<std::string>().empty()) {
+        s.anchor = st["anchor"].get<std::string>();
+    }
+    if (st.contains("pillBg") && st["pillBg"].is_boolean()) {
+        s.pill_bg = st["pillBg"].get<bool>();
+    } else if (st.contains("pill_bg") && st["pill_bg"].is_boolean()) {
+        s.pill_bg = st["pill_bg"].get<bool>();
+    }
+    if (st.contains("pillColor") && st["pillColor"].is_object()) {
+        s.pill_color = rgba_from_json(st["pillColor"], RGBA{0.0, 0.0, 0.0, 0.72});
+    } else if (st.contains("pill_color") && st["pill_color"].is_object()) {
+        s.pill_color = rgba_from_json(st["pill_color"], RGBA{0.0, 0.0, 0.0, 0.72});
+    }
+    if (st.contains("pillRadius") && st["pillRadius"].is_number()) {
+        s.pill_radius = std::clamp(st["pillRadius"].get<double>(), 0.0, 64.0);
+    } else if (st.contains("pill_radius") && st["pill_radius"].is_number()) {
+        s.pill_radius = std::clamp(st["pill_radius"].get<double>(), 0.0, 64.0);
+    }
+    if (st.contains("bilingualEnabled") && st["bilingualEnabled"].is_boolean()) {
+        s.bilingual_enabled = st["bilingualEnabled"].get<bool>();
+    } else if (st.contains("bilingual_enabled") && st["bilingual_enabled"].is_boolean()) {
+        s.bilingual_enabled = st["bilingual_enabled"].get<bool>();
+    }
+    const char* bl_k = st.contains("bilingualLines") ? "bilingualLines" : (st.contains("bilingual_lines") ? "bilingual_lines" : nullptr);
+    if (bl_k && st[bl_k].is_object()) {
+        std::map<std::string, std::string> bl;
+        for (auto it = st[bl_k].begin(); it != st[bl_k].end(); ++it) {
+            if (it.value().is_string()) bl[it.key()] = it.value().get<std::string>();
+        }
+        if (!bl.empty()) s.bilingual_lines = std::move(bl);
+    }
+    if (st.contains("translationFingerprint") && st["translationFingerprint"].is_string() && !st["translationFingerprint"].get<std::string>().empty()) {
+        s.translation_fingerprint = st["translationFingerprint"].get<std::string>();
+    } else if (st.contains("translation_fingerprint") && st["translation_fingerprint"].is_string() && !st["translation_fingerprint"].get<std::string>().empty()) {
+        s.translation_fingerprint = st["translation_fingerprint"].get<std::string>();
+    }
+    if (st.contains("maxCharsPerLine") && st["maxCharsPerLine"].is_number_integer()) {
+        const int mc = st["maxCharsPerLine"].get<int>();
+        if (mc > 0) s.max_chars_per_line = std::clamp(mc, 12, 80);
+    } else if (st.contains("max_chars_per_line") && st["max_chars_per_line"].is_number_integer()) {
+        const int mc = st["max_chars_per_line"].get<int>();
+        if (mc > 0) s.max_chars_per_line = std::clamp(mc, 12, 80);
+    }
+    if (st.contains("fontName") && st["fontName"].is_string() && !st["fontName"].get<std::string>().empty()) {
+        s.font_name = st["fontName"].get<std::string>();
+    } else if (st.contains("font_name") && st["font_name"].is_string() && !st["font_name"].get<std::string>().empty()) {
+        s.font_name = st["font_name"].get<std::string>();
+    }
+    if (st.contains("fontWeight") && st["fontWeight"].is_number()) {
+        const double fw = st["fontWeight"].get<double>();
+        if (std::isfinite(fw)) s.font_weight = static_cast<int>(std::lround(std::clamp(fw, 100.0, 900.0)));
+    } else if (st.contains("font_weight") && st["font_weight"].is_number()) {
+        const double fw = st["font_weight"].get<double>();
+        if (std::isfinite(fw)) s.font_weight = static_cast<int>(std::lround(std::clamp(fw, 100.0, 900.0)));
+    }
+    if (st.contains("letterSpacing") && st["letterSpacing"].is_number()) {
+        const double ls = st["letterSpacing"].get<double>();
+        if (std::isfinite(ls)) s.letter_spacing = std::clamp(ls, -30.0, 160.0);
+    } else if (st.contains("letter_spacing") && st["letter_spacing"].is_number()) {
+        const double ls = st["letter_spacing"].get<double>();
+        if (std::isfinite(ls)) s.letter_spacing = std::clamp(ls, -30.0, 160.0);
+    }
+    if (st.contains("shadow") && st["shadow"].is_object()) {
+        const auto& sh = st["shadow"];
+        s.shadow = TextShadow{
+            sh.value("on", true),
+            rgba_from_json(sh.value("color", nlohmann::json::object()), RGBA::black()),
+            std::clamp(sh.value("opacity", 0.50), 0.0, 1.0),
+            std::clamp(sh.value("blur", 10.0), 0.0, 60.0),
+            std::clamp(sh.value("distance", 3.0), 0.0, 60.0)
+        };
+    }
+    if (st.contains("bilingualScale") && st["bilingualScale"].is_number()) {
+        const double bs = st["bilingualScale"].get<double>();
+        if (std::isfinite(bs)) s.bilingual_scale = std::clamp(bs, 0.45, 0.90);
+    } else if (st.contains("bilingual_scale") && st["bilingual_scale"].is_number()) {
+        const double bs = st["bilingual_scale"].get<double>();
+        if (std::isfinite(bs)) s.bilingual_scale = std::clamp(bs, 0.45, 0.90);
+    }
+    s.extra_fields = extract_unknown(st, {
+        "size", "y", "highlight", "textColor", "text_color", "highlightColor", "highlight_color",
+        "outline", "outlineWidth", "outline_width", "outlineColor", "outline_color",
+        "preset", "motion", "anchor", "pillBg", "pill_bg", "pillColor", "pill_color",
+        "pillRadius", "pill_radius", "bilingualEnabled", "bilingual_enabled",
+        "bilingualLines", "bilingual_lines", "translationFingerprint", "translation_fingerprint",
+        "maxCharsPerLine", "max_chars_per_line",
+        "fontName", "font_name", "fontWeight", "font_weight",
+        "letterSpacing", "letter_spacing", "shadow", "bilingualScale", "bilingual_scale"
+    });
+    return s;
+}
+
+namespace {
+
+bool caption_range_hex_color(const std::string& raw, RGBA& out) {
+    std::string text = raw;
+    if (!text.empty() && text.front() == '#') text.erase(text.begin());
+    if (text.size() != 6 && text.size() != 8) return false;
+    for (const char ch : text) if (!std::isxdigit(static_cast<unsigned char>(ch))) return false;
+    const auto number = static_cast<unsigned int>(std::stoul(text, nullptr, 16));
+    const bool alpha = text.size() == 8;
+    out = RGBA{
+        static_cast<double>((number >> (alpha ? 24 : 16)) & 0xFF) / 255.0,
+        static_cast<double>((number >> (alpha ? 16 : 8)) & 0xFF) / 255.0,
+        static_cast<double>((number >> (alpha ? 8 : 0)) & 0xFF) / 255.0,
+        alpha ? static_cast<double>(number & 0xFF) / 255.0 : 1.0
+    };
+    return true;
+}
+
+} // namespace
+
+nlohmann::json caption_style_range_to_json(const CaptionStyleRange& range) {
+    nlohmann::json item = {{"start", range.start}, {"end", range.end}};
+    if (range.color.has_value()) item["color"] = rgba_to_json(*range.color);
+    if (range.font_weight.has_value()) item["fontWeight"] = *range.font_weight;
+    if (range.font_scale.has_value()) item["fontScale"] = *range.font_scale;
+    if (range.font_name.has_value() && !range.font_name->empty()) item["fontName"] = *range.font_name;
+    return item;
+}
+
+CaptionStyleRange caption_style_range_from_json(const nlohmann::json& j) {
+    if (!j.is_object()) throw std::invalid_argument("Caption style range must be an object.");
+    if (!j.contains("start") || !j.at("start").is_number() ||
+        !j.contains("end") || !j.at("end").is_number()) {
+        throw std::invalid_argument("Caption style range requires numeric start and end.");
+    }
+    const double s = j.at("start").get<double>();
+    const double e = j.at("end").get<double>();
+    if (!std::isfinite(s) || !std::isfinite(e) || std::floor(s) != s || std::floor(e) != e ||
+        s < 0.0 || e <= s || e > 4294967295.0) {
+        throw std::invalid_argument("Caption style range requires integer 0 <= start < end.");
+    }
+    CaptionStyleRange r;
+    r.start = static_cast<uint32_t>(s);
+    r.end = static_cast<uint32_t>(e);
+    if (j.contains("color") && !j.at("color").is_null()) {
+        const auto& color_j = j.at("color");
+        if (color_j.is_object()) r.color = rgba_from_json(color_j, RGBA::white());
+        else if (color_j.is_string()) {
+            RGBA parsed_color{};
+            if (!caption_range_hex_color(color_j.get<std::string>(), parsed_color)) {
+                throw std::invalid_argument("Caption style range color string must be #RRGGBB or #RRGGBBAA.");
+            }
+            r.color = parsed_color;
+        }
+    }
+    const char* fw_key = j.contains("fontWeight") ? "fontWeight" : (j.contains("font_weight") ? "font_weight" : nullptr);
+    if (fw_key && j.at(fw_key).is_number()) {
+        const double w = j.at(fw_key).get<double>();
+        if (std::isfinite(w)) r.font_weight = static_cast<int>(std::lround(std::clamp(w, 100.0, 900.0)));
+    }
+    const char* fs_key = j.contains("fontScale") ? "fontScale" : (j.contains("font_scale") ? "font_scale" : nullptr);
+    if (fs_key && j.at(fs_key).is_number()) {
+        const double sc = j.at(fs_key).get<double>();
+        if (std::isfinite(sc) && sc > 0.0) r.font_scale = std::clamp(sc, 0.25, 4.0);
+    }
+    const char* fn_key = j.contains("fontName") ? "fontName" : (j.contains("font_name") ? "font_name" : nullptr);
+    if (fn_key && j.at(fn_key).is_string() && !j.at(fn_key).get<std::string>().empty()) {
+        r.font_name = j.at(fn_key).get<std::string>();
+    }
+    return r;
+}
+
+nlohmann::json caption_word_to_json(const CaptionWord& word) {
+    nlohmann::json item = {{"start", word.start}, {"end", word.end}, {"text", word.text}};
+    if (word.color.has_value()) item["color"] = caption_word_color_hex(*word.color);
+    if (word.font_weight.has_value()) item["fontWeight"] = *word.font_weight;
+    if (word.font_scale.has_value()) item["fontScale"] = *word.font_scale;
+    return item;
+}
+
+CaptionWord caption_word_from_json(const nlohmann::json& j) {
+    if (!j.is_object()) throw std::invalid_argument("Caption word must be an object.");
+    CaptionWord word;
+    word.start = j.value("start", 0.0);
+    word.end = j.value("end", 0.0);
+    word.text = j.value("text", "");
+    if (!std::isfinite(word.start) || !std::isfinite(word.end) || word.start < 0.0 || word.end <= word.start || word.text.empty()) {
+        throw std::invalid_argument("Caption word requires non-empty text and finite 0 <= start < end.");
+    }
+    if (j.contains("color") && !j.at("color").is_null()) word.color = caption_word_color_from_json(j.at("color"));
+    if (j.contains("fontWeight") && j.at("fontWeight").is_number_integer()) {
+        const int weight = j.at("fontWeight").get<int>();
+        if (weight < 100 || weight > 900) throw std::invalid_argument("Caption word fontWeight must be 100..900.");
+        word.font_weight = weight;
+    }
+    if (j.contains("fontScale") && j.at("fontScale").is_number()) {
+        const double scale = j.at("fontScale").get<double>();
+        if (!std::isfinite(scale) || scale < 0.5 || scale > 2.0) {
+            throw std::invalid_argument("Caption word fontScale must be 0.5..2.0.");
+        }
+        word.font_scale = scale;
+    }
+    return word;
+}
+
 nlohmann::json to_json_doc(const SavedDocument& doc) {
     nlohmann::json pj = {
         {"width", doc.project.width},
@@ -2744,20 +3019,32 @@ void save_room_file(const std::string& file_path, SavedDocument doc) {
         doc.project.stamp_relative_paths(path_to_utf8(target.parent_path()));
     }
     const std::string payload = serialize_room(doc);
-    const fs::path tmp = utf8_to_path(file_path + ".tmp");
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) throw std::runtime_error("Failed to open temp file for atomic room save");
-        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-        ofs.flush();
-        if (!ofs) throw std::runtime_error("Failed to flush temp file during atomic room save");
-    }
-    std::error_code ec;
-    fs::rename(tmp, target, ec);
-    if (ec) {
-        fs::copy_file(tmp, target, fs::copy_options::overwrite_existing, ec);
-        fs::remove(tmp);
+    const fs::path tmp = utf8_to_path(file_path + ".tmp." + generate_uuid());
+    try {
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs) throw std::runtime_error("Failed to open temp file for atomic room save");
+            ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            ofs.flush();
+            if (!ofs) throw std::runtime_error("Failed to flush temp file during atomic room save");
+        }
+#ifdef _WIN32
+        static std::mutex room_replace_mutex;
+        {
+            std::lock_guard<std::mutex> replace_lock(room_replace_mutex);
+            if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                throw std::runtime_error("Failed to commit atomic room file, Win32 error=" + std::to_string(GetLastError()));
+            }
+        }
+#else
+        std::error_code ec;
+        fs::rename(tmp, target, ec);
         if (ec) throw std::runtime_error("Failed to commit atomic room file: " + ec.message());
+#endif
+    } catch (...) {
+        std::error_code cleanup_ec;
+        fs::remove(tmp, cleanup_ec);
+        throw;
     }
 }
 

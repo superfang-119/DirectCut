@@ -259,6 +259,13 @@ void apply_main_span_collapse_linkage(
             }
             if (ov.time >= s1 - eps) {
                 ov.time = quantize_time(p, ov.time - delta);
+                if (ov.end.has_value()) ov.end = quantize_time(p, *ov.end - delta);
+                if (ov.words.has_value()) {
+                    for (auto& word : *ov.words) {
+                        word.start = quantize_time(p, word.start - delta);
+                        word.end = quantize_time(p, word.end - delta);
+                    }
+                }
             } else if (p.is_frame_quantize()) {
                 ov.time = quantize_time(p, ov.time);
             }
@@ -302,6 +309,13 @@ void apply_main_shift_right_linkage(
         for (auto& ov : p.captions->overrides) {
             if (ov.time >= piv - eps) {
                 ov.time = quantize_time(p, ov.time + shift);
+                if (ov.end.has_value()) ov.end = quantize_time(p, *ov.end + shift);
+                if (ov.words.has_value()) {
+                    for (auto& word : *ov.words) {
+                        word.start = quantize_time(p, word.start + shift);
+                        word.end = quantize_time(p, word.end + shift);
+                    }
+                }
             }
         }
     }

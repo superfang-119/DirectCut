@@ -5,15 +5,22 @@ import type { StudioIconName } from '../components/Icons'
 import type { AppLanguage } from '../i18n'
 import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
 
-export type ShellStageId = 'start' | 'assets' | 'compose' | 'produce' | 'edit' | 'deliver' | 'music'
+export type ShellStageId = 'start' | 'assets' | 'compose' | 'produce' | 'edit' | 'deliver' | 'music' | 'voice' | 'image' | 'video'
 
 export type ShellSubModeId =
   | 'mode-home'
   | 'mode-adapt'
   | 'mode-assets'
   | 'mode-image'
+  | 'mode-image-library'
+  | 'mode-image-history'
+  | 'mode-video-create'
+  | 'mode-video-swap'
+  | 'mode-video-library'
+  | 'mode-video-history'
   | 'mode-upscale'
   | 'mode-music'
+  | 'mode-voice-create'
   | 'mode-voice'
   | 'mode-extras'
   | 'mode-canvas'
@@ -45,7 +52,7 @@ export interface SubModeDef {
 export interface StageDef {
   id: ShellStageId
   testId: `stage-${ShellStageId}`
-  shortcutNum: 1 | 2 | 3 | 4 | 5 | 6 | 7
+  shortcutNum: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
   shortcutLabel: string
   icon: StudioIconName
   labelZh: string
@@ -116,16 +123,6 @@ export const SHELL_STAGES: StageDef[] = [
         labelEn: 'Library',
         titleZh: '参考资产（角色/道具/场景/RefMod）与剪辑媒体',
         titleEn: 'Reference assets & editing media library',
-        requiresAi: true
-      },
-      {
-        id: 'mode-image',
-        stage: 'assets',
-        icon: 'palette',
-        labelZh: '生成与编辑',
-        labelEn: 'Image Studio',
-        titleZh: '本地 AI 生图、多图编辑与局部重绘',
-        titleEn: 'Local AI image generation, editing & inpainting',
         requiresAi: true
       },
       {
@@ -344,8 +341,8 @@ export const SHELL_STAGES: StageDef[] = [
     shortcutNum: 7,
     shortcutLabel: 'Ctrl+7',
     icon: 'music',
-    labelZh: '声音',
-    labelEn: 'Sound',
+    labelZh: '音乐',
+    labelEn: 'Music',
     aiStage: true,
     defaultMode: 'mode-music',
     primaryActionZh: '送入时间线',
@@ -360,6 +357,134 @@ export const SHELL_STAGES: StageDef[] = [
         labelEn: 'Music Studio',
         titleZh: '独立音乐制作台：词曲创作、编曲和弦试听、分轨混音、ABC 乐谱与 MV 联创',
         titleEn: 'Dedicated Music Studio: songwriting, chords, stems mixer, ABC score & MV pipeline',
+        requiresAi: true
+      }
+    ]
+  },
+  {
+    id: 'image',
+    testId: 'stage-image',
+    shortcutNum: 9,
+    shortcutLabel: 'Ctrl+9',
+    icon: 'palette',
+    labelZh: '图片',
+    labelEn: 'Image',
+    aiStage: true,
+    defaultMode: 'mode-image',
+    primaryActionZh: '生成图片',
+    primaryActionEn: 'Generate Image',
+    primaryActionIcon: 'spark',
+    subModes: [
+      {
+        id: 'mode-image',
+        stage: 'image',
+        icon: 'palette',
+        labelZh: '生图与编辑',
+        labelEn: 'Generate & Edit',
+        titleZh: 'AI 文生图、指令编辑与局部重绘，生成结果自动入库',
+        titleEn: 'AI text-to-image, instruction editing & inpainting; results saved to library automatically',
+        requiresAi: true
+      },
+      {
+        id: 'mode-image-library',
+        stage: 'image',
+        icon: 'landscape',
+        labelZh: '图片资产库',
+        labelEn: 'Image Library',
+        titleZh: '集中浏览与管理角色、道具、场景图片资产，一键编辑、建镜头、绑首帧与上时间线',
+        titleEn: 'Browse and manage character, prop & scene images; edit, create shots, bind first frames or send to timeline',
+        requiresAi: true
+      },
+      {
+        id: 'mode-image-history',
+        stage: 'image',
+        icon: 'clock',
+        labelZh: '历史记录',
+        labelEn: 'History',
+        titleZh: '按时间记录每次文生图、编辑、重绘与超分的参数和结果，支持一键回填参数复现',
+        titleEn: 'Timestamped history of generation, edit, inpaint and upscale runs with full parameter restore',
+        requiresAi: true
+      }
+    ]
+  },
+  {
+    id: 'video',
+    testId: 'stage-video',
+    shortcutNum: 0,
+    shortcutLabel: 'Alt+0',
+    icon: 'video',
+    labelZh: '视频',
+    labelEn: 'Video',
+    aiStage: true,
+    defaultMode: 'mode-video-create',
+    primaryActionZh: '生成视频',
+    primaryActionEn: 'Generate Video',
+    primaryActionIcon: 'spark',
+    subModes: [
+      {
+        id: 'mode-video-create',
+        stage: 'video',
+        icon: 'video',
+        labelZh: '视频创作',
+        labelEn: 'Create Video',
+        titleZh: '文生视频、图生视频、首尾帧过渡、多参考生视频与动作迁移一站式创作台',
+        titleEn: 'Text-to-video, image-to-video, first/last frame, reference and motion transfer studio',
+        requiresAi: true
+      },
+      {
+        id: 'mode-video-swap',
+        stage: 'video',
+        icon: 'mask',
+        labelZh: '人物替换',
+        labelEn: 'Person Swap',
+        titleZh: '使用 Tela Viggle-Remake 将源视频人物替换为目标角色，保留动作、光影与原音轨',
+        titleEn: 'Replace the source performer with a target character using Tela Viggle-Remake while preserving motion, lighting and source audio',
+        requiresAi: true
+      },
+      {
+        id: 'mode-video-library',
+        stage: 'video',
+        icon: 'film',
+        labelZh: '视频库',
+        labelEn: 'Video Library',
+        titleZh: '集中管理生成成片 Take 与导入视频，支持筛选、精修、超分与一键上时间线',
+        titleEn: 'Manage generated takes and imported clips with filters, refine, upscale and timeline export',
+        requiresAi: true
+      },
+      {
+        id: 'mode-video-history',
+        stage: 'video',
+        icon: 'clock',
+        labelZh: '历史记录',
+        labelEn: 'History',
+        titleZh: '按时间记录每次视频生成的参数、耗时与结果成片，支持一键回填参数复现',
+        titleEn: 'Timestamped history of video renders with wall time and full parameter restore',
+        requiresAi: true
+      }
+    ]
+  },
+  {
+    id: 'voice',
+    testId: 'stage-voice',
+    shortcutNum: 8,
+    shortcutLabel: 'Ctrl+8',
+    icon: 'mic',
+    labelZh: '声音',
+    labelEn: 'Voice',
+    aiStage: true,
+    defaultMode: 'mode-voice-create',
+    primaryActionZh: '生成试听',
+    primaryActionEn: 'Preview Voice',
+    primaryActionIcon: 'play',
+    subModes: [
+      {
+        id: 'mode-voice-create',
+        stage: 'voice',
+        icon: 'mic',
+        labelZh: '创建声音',
+        labelEn: 'Create Voice',
+        titleZh: 'VoxCPM2 原创捏声线 / 克隆、IndexTTS 2.5 情感演绎与我的声音库',
+        titleEn: 'VoxCPM2 voice design & cloning, IndexTTS 2.5 emotion control and personal voice library',
         requiresAi: true
       }
     ]
@@ -388,9 +513,9 @@ export function getVisibleStages(editOnlyMode: boolean): StageDef[] {
   return SHELL_STAGES.filter((s) => !s.aiStage)
 }
 
-const PRIMARY_STAGE_ORDER: ShellStageId[] = ['start', 'assets', 'compose', 'edit', 'music', 'deliver']
+const PRIMARY_STAGE_ORDER: ShellStageId[] = ['start', 'assets', 'compose', 'image', 'video', 'edit', 'music', 'voice', 'deliver']
 
-/** Six task-facing pages. Legacy stages remain addressable through submodes, commands and shortcuts. */
+/** Eight task-facing pages. Legacy stages remain addressable through submodes, commands and shortcuts. */
 export function getPrimaryStages(editOnlyMode: boolean): StageDef[] {
   const visible = new Set(getVisibleStages(editOnlyMode).map((stage) => stage.id))
   return PRIMARY_STAGE_ORDER.filter((stage) => visible.has(stage)).map((stage) => getStageDef(stage))
@@ -405,7 +530,7 @@ export function getVisibleSubModes(stageId: ShellStageId, editOnlyMode: boolean)
 
 export function getNavigationStage(activeStage: ShellStageId, activeSubMode: ShellSubModeId): ShellStageId {
   if (activeStage === 'produce' || activeSubMode === 'mode-adapt') return 'compose'
-  if (activeSubMode === 'mode-voice') return 'music'
+  if (activeSubMode === 'mode-voice') return 'voice'
   return activeStage
 }
 
@@ -432,7 +557,10 @@ export function getVisibleContextSubModes(
     ].filter((mode) => !editOnlyMode || !mode.requiresAi)
   }
   if (navigationStage === 'music') {
-    return [getSubModeDef('mode-music'), getSubModeDef('mode-voice')].filter(
+    return [getSubModeDef('mode-music')].filter((mode) => !editOnlyMode || !mode.requiresAi)
+  }
+  if (navigationStage === 'voice') {
+    return [getSubModeDef('mode-voice-create'), getSubModeDef('mode-voice')].filter(
       (mode) => !editOnlyMode || !mode.requiresAi
     )
   }
@@ -476,7 +604,10 @@ export function createDefaultStageMemory(): Record<ShellStageId, ShellSubModeId>
     produce: 'mode-video',
     edit: 'mode-edit-timeline',
     deliver: 'mode-export',
-    music: 'mode-music'
+    music: 'mode-music',
+    voice: 'mode-voice-create',
+    image: 'mode-image',
+    video: 'mode-video-create'
   }
 }
 

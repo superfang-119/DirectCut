@@ -1240,6 +1240,8 @@ bool StudioModel::mutate_canvas(
 
     if (ops.contains("duplicateNodeIds") && ops.at("duplicateNodeIds").is_array()) {
         const bool branch_ab = ops.value("branchAb", false);
+        std::string branch_engine = ops.value("branchEngine", std::string());
+        if (branch_engine.size() > 64) branch_engine = branch_engine.substr(0, 64);
         const auto& duplicate_offset = ops.contains("duplicateOffset") && ops.at("duplicateOffset").is_object()
             ? ops.at("duplicateOffset") : nlohmann::json::object();
         const double duplicate_offset_x = duplicate_offset.contains("x") && duplicate_offset.at("x").is_number()
@@ -1273,6 +1275,10 @@ bool StudioModel::mutate_canvas(
                         copy.takes.clear();
                         copy.active_take_id.reset();
                         copy.title = (copy.title.empty() ? "Untitled" : copy.title) + " [B]";
+                        if (!branch_engine.empty()) {
+                            copy.video_engine = branch_engine;
+                            copy.title += "·" + branch_engine;
+                        }
                     }
                     StudioCanvasNode dup = *orig;
                     dup.id = "node_shot_" + copy.id;
@@ -1284,6 +1290,7 @@ bool StudioModel::mutate_canvas(
                     dup.data["code"] = copy.code;
                     dup.data["seed"] = copy.seed;
                     dup.data["takeCount"] = copy.takes.size();
+                    dup.data["videoEngine"] = copy.video_engine;
                     const auto* tk = copy.resolved_take();
                     dup.data["hasTake"] = (tk != nullptr);
                     dup.data["takePath"] = tk ? tk->output_path : "";
@@ -1507,6 +1514,218 @@ bool StudioModel::mutate_canvas(
     project_.canvas.revision = current_rev + 1;
     project_.sanitize();
     return true;
+}
+
+bool StudioModel::canvas_documents_op(const nlohmann::json& args, nlohmann::json* result_out, std::string* err_out) {
+    const std::string action = args.value("action", std::string("list"));
+
+    auto nodes_to_json = [&]() {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& n : project_.canvas.nodes) arr.push_back(to_json(n));
+        return arr;
+    };
+    auto edges_to_json = [&]() {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& e : project_.canvas.edges) arr.push_back(to_json(e));
+        return arr;
+    };
+    auto current_lock_json = [&]() -> nlohmann::json {
+        if (project_.extra_fields.is_object() && project_.extra_fields.contains("consistencyLock")) {
+            return normalize_consistency_lock(project_.extra_fields.at("consistencyLock"));
+        }
+        return normalize_consistency_lock(nlohmann::json::object());
+    };
+    auto ensure_docs = [&]() -> nlohmann::json {
+        nlohmann::json cd = (project_.extra_fields.is_object() && project_.extra_fields.contains("canvasDocuments") &&
+                             project_.extra_fields.at("canvasDocuments").is_object())
+            ? project_.extra_fields.at("canvasDocuments")
+            : nlohmann::json::object();
+        if (!cd.contains("docs") || !cd.at("docs").is_array()) cd["docs"] = nlohmann::json::array();
+        if (cd.at("docs").empty()) {
+            cd["docs"].push_back({
+                {"id", "doc_default"},
+                {"name", project_.name.empty() ? std::string("Canvas 1") : project_.name},
+                {"nodes", nodes_to_json()},
+                {"edges", edges_to_json()},
+                {"consistencyLock", current_lock_json()},
+                {"manual", false},
+                {"revision", project_.canvas.revision}
+            });
+        }
+        std::string active_id = cd.value("activeDocId", std::string());
+        bool found = false;
+        for (const auto& d : cd.at("docs")) {
+            if (d.value("id", std::string()) == active_id) { found = true; break; }
+        }
+        if (!found) active_id = cd.at("docs").at(0).value("id", std::string("doc_default"));
+        cd["activeDocId"] = active_id;
+        project_.extra_fields["canvasDocuments"] = cd;
+        return cd;
+    };
+    auto sync_active_back = [&](nlohmann::json& cd) {
+        const std::string active_id = cd.value("activeDocId", std::string());
+        for (auto& d : cd.at("docs")) {
+            if (d.value("id", std::string()) == active_id) {
+                d["nodes"] = nodes_to_json();
+                d["edges"] = edges_to_json();
+                d["consistencyLock"] = current_lock_json();
+                d["revision"] = project_.canvas.revision;
+                break;
+            }
+        }
+    };
+    auto load_doc_into_canvas = [&](const nlohmann::json& doc) {
+        std::vector<StudioCanvasNode> nodes;
+        if (doc.contains("nodes") && doc.at("nodes").is_array()) {
+            for (const auto& n : doc.at("nodes")) nodes.push_back(canvas_node_from_json(n));
+        }
+        std::vector<StudioCanvasEdge> edges;
+        if (doc.contains("edges") && doc.at("edges").is_array()) {
+            for (const auto& e : doc.at("edges")) edges.push_back(canvas_edge_from_json(e));
+        }
+        const int64_t next_rev = std::max<int64_t>(1, project_.canvas.revision) + 1;
+        project_.canvas.nodes = std::move(nodes);
+        project_.canvas.edges = std::move(edges);
+        project_.canvas.revision = next_rev;
+        const nlohmann::json doc_lock = doc.value("consistencyLock", normalize_consistency_lock(nlohmann::json::object()));
+        project_.extra_fields["consistencyLock"] = normalize_consistency_lock(doc_lock);
+        project_.sanitize();
+    };
+
+    if (action == "list") {
+        const nlohmann::json cd = ensure_docs();
+        nlohmann::json summaries = nlohmann::json::array();
+        for (const auto& d : cd.at("docs")) {
+            summaries.push_back({
+                {"id", d.value("id", std::string())},
+                {"name", d.value("name", std::string())},
+                {"nodeCount", d.value("nodes", nlohmann::json::array()).size()},
+                {"edgeCount", d.value("edges", nlohmann::json::array()).size()},
+                {"manual", d.value("manual", false)},
+                {"revision", d.value("revision", int64_t{1})}
+            });
+        }
+        if (result_out) {
+            *result_out = {{"ok", true}, {"action", "list"}, {"activeDocId", cd.value("activeDocId", std::string())}, {"docs", summaries}};
+        }
+        return true;
+    }
+
+    push_undo_snapshot();
+    nlohmann::json cd = ensure_docs();
+    sync_active_back(cd);
+    const std::string req_id = args.value("docId", std::string());
+    const std::string req_name = args.value("name", std::string());
+
+    if (action == "create") {
+        const std::string new_id = "doc_" + directcut::generate_uuid().substr(0, 8);
+        const std::string name = req_name.empty() ? ("Canvas " + std::to_string(cd.at("docs").size() + 1)) : req_name;
+        const bool clone_current = args.value("cloneCurrent", false);
+        nlohmann::json new_doc = {
+            {"id", new_id},
+            {"name", name},
+            {"nodes", clone_current ? nodes_to_json() : nlohmann::json::array()},
+            {"edges", clone_current ? edges_to_json() : nlohmann::json::array()},
+            {"consistencyLock", clone_current ? current_lock_json() : normalize_consistency_lock(nlohmann::json::object())},
+            {"manual", true},
+            {"revision", int64_t{1}}
+        };
+        cd.at("docs").push_back(new_doc);
+        const bool switch_to = args.value("switchTo", true);
+        cd["activeDocId"] = switch_to ? new_id : cd.value("activeDocId", std::string());
+        project_.extra_fields["canvasDocuments"] = cd;
+        if (switch_to) load_doc_into_canvas(new_doc);
+        if (result_out) {
+            *result_out = {{"ok", true}, {"action", "create"}, {"docId", new_id}, {"activeDocId", cd.value("activeDocId", std::string())}, {"name", name}};
+        }
+        return true;
+    }
+
+    size_t found_idx = cd.at("docs").size();
+    for (size_t i = 0; i < cd.at("docs").size(); ++i) {
+        if (cd.at("docs").at(i).value("id", std::string()) == req_id) { found_idx = i; break; }
+    }
+
+    if (action == "switch") {
+        if (found_idx == cd.at("docs").size()) {
+            if (err_out) *err_out = "Canvas document not found: " + req_id;
+            return false;
+        }
+        const nlohmann::json target_doc = cd.at("docs").at(found_idx);
+        cd["activeDocId"] = target_doc.value("id", std::string());
+        project_.extra_fields["canvasDocuments"] = cd;
+        load_doc_into_canvas(target_doc);
+        if (result_out) {
+            *result_out = {{"ok", true}, {"action", "switch"}, {"activeDocId", cd.value("activeDocId", std::string())}, {"docId", cd.value("activeDocId", std::string())}, {"name", target_doc.value("name", std::string())}};
+        }
+        return true;
+    }
+
+    if (action == "rename") {
+        if (found_idx == cd.at("docs").size() || req_name.empty()) {
+            if (err_out) *err_out = found_idx == cd.at("docs").size() ? ("Canvas document not found: " + req_id) : "rename requires non-empty name";
+            return false;
+        }
+        cd.at("docs").at(found_idx)["name"] = req_name;
+        project_.extra_fields["canvasDocuments"] = cd;
+        if (result_out) *result_out = {{"ok", true}, {"action", "rename"}, {"docId", req_id}, {"name", req_name}};
+        return true;
+    }
+
+    if (action == "duplicate") {
+        if (found_idx == cd.at("docs").size()) {
+            if (err_out) *err_out = "Canvas document not found: " + req_id;
+            return false;
+        }
+        nlohmann::json copy_doc = cd.at("docs").at(found_idx);
+        const std::string new_id = "doc_" + directcut::generate_uuid().substr(0, 8);
+        copy_doc["id"] = new_id;
+        copy_doc["name"] = req_name.empty() ? (copy_doc.value("name", std::string("Canvas")) + " Copy") : req_name;
+        cd.at("docs").push_back(copy_doc);
+        const bool switch_to = args.value("switchTo", true);
+        if (switch_to) {
+            cd["activeDocId"] = new_id;
+        }
+        project_.extra_fields["canvasDocuments"] = cd;
+        if (switch_to) load_doc_into_canvas(copy_doc);
+        if (result_out) *result_out = {{"ok", true}, {"action", "duplicate"}, {"docId", new_id}, {"activeDocId", cd.value("activeDocId", std::string())}};
+        return true;
+    }
+
+    if (action == "delete") {
+        if (found_idx == cd.at("docs").size()) {
+            if (err_out) *err_out = "Canvas document not found: " + req_id;
+            return false;
+        }
+        const std::string active_before = cd.value("activeDocId", std::string());
+        cd.at("docs").erase(cd.at("docs").begin() + static_cast<std::ptrdiff_t>(found_idx));
+        if (cd.at("docs").empty()) {
+            cd["docs"].push_back({
+                {"id", "doc_default"},
+                {"name", std::string("Canvas 1")},
+                {"nodes", nlohmann::json::array()},
+                {"edges", nlohmann::json::array()},
+                {"consistencyLock", normalize_consistency_lock(nlohmann::json::object())},
+                {"manual", true},
+                {"revision", int64_t{1}}
+            });
+        }
+        bool active_still_exists = false;
+        for (const auto& d : cd.at("docs")) {
+            if (d.value("id", std::string()) == active_before) active_still_exists = true;
+        }
+        const std::string next_active = active_still_exists ? active_before : cd.at("docs").at(0).value("id", std::string());
+        cd["activeDocId"] = next_active;
+        project_.extra_fields["canvasDocuments"] = cd;
+        if (!active_still_exists) {
+            load_doc_into_canvas(cd.at("docs").at(0));
+        }
+        if (result_out) *result_out = {{"ok", true}, {"action", "delete"}, {"deletedDocId", req_id}, {"activeDocId", next_active}};
+        return true;
+    }
+
+    if (err_out) *err_out = "Unknown manage_canvas_documents action: " + action;
+    return false;
 }
 
 void StudioModel::set_subtitles(std::vector<StudioSubtitleCue> cues) {

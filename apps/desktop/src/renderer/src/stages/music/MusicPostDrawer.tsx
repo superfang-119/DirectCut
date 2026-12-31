@@ -14,8 +14,9 @@ import {
   type SoftSynthTimbre,
   type StemMixChannelState
 } from './musicAudioEngine'
+import { RegionalScorePanel, type RegionalScorePanelProps } from './RegionalScorePanel'
 
-export type MusicDrawerTab = 'stems' | 'score' | 'mv'
+export type MusicDrawerTab = 'stems' | 'score' | 'regional' | 'mv'
 
 export interface StemItemRow {
   kind: string
@@ -105,6 +106,7 @@ export interface MusicPostDrawerProps {
   onMvRenderPlan: () => void
   onMvSlice: () => void
   onMvAssemble: () => void
+  regional: RegionalScorePanelProps
 }
 
 const DEFAULT_STEM_LANES: ReadonlyArray<{
@@ -186,7 +188,8 @@ export const MusicPostDrawer: React.FC<MusicPostDrawerProps> = ({
   onMvCompile,
   onMvRenderPlan,
   onMvSlice,
-  onMvAssemble
+  onMvAssemble,
+  regional
 }) => {
   const { t } = useStudioI18n(lang)
   const isZh = lang === 'zh-CN'
@@ -258,6 +261,16 @@ export const MusicPostDrawer: React.FC<MusicPostDrawerProps> = ({
           <button
             type="button"
             role="tab"
+            aria-selected={activeTab === 'regional'}
+            data-testid="music-tab-regional"
+            className={`ms-drawer-tab ${activeTab === 'regional' ? 'active' : ''}`}
+            onClick={() => onChangeTab('regional')}
+          >
+            {t('musicRegionalTab')}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeTab === 'mv'}
             data-testid="music-tab-karaoke"
             className={`ms-drawer-tab ${activeTab === 'mv' ? 'active' : ''}`}
@@ -279,7 +292,7 @@ export const MusicPostDrawer: React.FC<MusicPostDrawerProps> = ({
       </div>
 
       <div className="ms-drawer-body">
-        {/* Source audio bar shared by all 3 tabs */}
+        {/* Source audio bar shared by all tabs */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <input
             type="text"
@@ -430,7 +443,9 @@ export const MusicPostDrawer: React.FC<MusicPostDrawerProps> = ({
           </>
         )}
 
-        {/* Tab 2: Score & ABC Soft-Synth */}
+        {activeTab === 'regional' && <RegionalScorePanel idPrefix="music-regional" {...regional} />}
+
+        {/* Score & ABC Soft-Synth */}
         {activeTab === 'score' && (
           <>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>

@@ -33,6 +33,7 @@ export type MusicStudioAction =
   | 'list_library'
   | 'save_library_item'
   | 'delete_library_item'
+  | 'render_regional_score'
   | 'raw_mcp'
 
 export type MusicEnginePresetId =

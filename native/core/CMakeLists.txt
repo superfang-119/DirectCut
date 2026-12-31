@@ -3,6 +3,12 @@
 
 add_library(directcut_core_lib STATIC
     src/room_io.cpp
+    src/capcut_import.cpp
+    src/capcut_export.cpp
+    src/capcut_crypto.cpp
+    src/capcut_common.cpp
+    src/capcut_effect_registry.cpp
+    src/editor_plugin.cpp
     src/editor_model.cpp
     src/color_grade.cpp
     src/keyframes.cpp

@@ -37,7 +37,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 /**
  * DirectCut v2.0.0 Scoped Global Shortcuts (Decision D6).
  *
- * Runs in capture phase so global stage switching (`Ctrl+1–6`), unified `Ctrl+K`,
+ * Runs in capture phase so global stage switching (`Ctrl+1–9`, `Alt+0` Video), unified `Ctrl+K`,
  * and Produce-stage bindings (`R`, `Shift+R`, `←/→`, `[ ]`) take deterministic
  * precedence without colliding with DirectCut's Edit-stage `useEditorShortcuts`.
  *
@@ -76,8 +76,9 @@ export function useGlobalShortcuts(handlers: GlobalShortcutHandlers): void {
       // Strict input focus guard (D6): no other shortcuts fire while typing
       if (inInput) return
 
-      // Ctrl+1..7: switch stages globally (including Ctrl+7 dedicated Music Studio)
-      if (mod && !e.altKey && !e.shiftKey && key >= '1' && key <= '7') {
+      // Ctrl+1..9: switch stages globally (Ctrl+7 Music, Ctrl+8 Voice, Ctrl+9 Image).
+      // Ctrl+0 is intentionally left free for Infinite Canvas fit-view / zoom reset.
+      if (mod && !e.altKey && !e.shiftKey && key >= '1' && key <= '9') {
         const num = Number(key)
         const targetStage = SHELL_STAGES.find((s) => s.shortcutNum === num)
         if (targetStage) {
@@ -89,6 +90,17 @@ export function useGlobalShortcuts(handlers: GlobalShortcutHandlers): void {
           e.preventDefault()
           e.stopPropagation()
           h.onSelectStage(targetStage.id)
+        }
+        return
+      }
+
+      // Alt+0: open dedicated Video stage globally (no collision with NLE or Canvas bindings)
+      if (e.altKey && !mod && !e.shiftKey && key === '0') {
+        const videoStage = SHELL_STAGES.find((s) => s.id === 'video')
+        e.preventDefault()
+        e.stopPropagation()
+        if (videoStage && !(h.editOnlyMode && videoStage.aiStage)) {
+          h.onSelectStage(videoStage.id)
         }
         return
       }

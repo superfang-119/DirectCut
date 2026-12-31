@@ -114,6 +114,10 @@ export interface MusicLibrarySnapshot {
   tracks: MusicTrackItem[]
 }
 
+export function prependMusicTrack(tracks: readonly MusicTrackItem[], track: MusicTrackItem): MusicTrackItem[] {
+  return [track, ...tracks.filter((item) => item.filePath !== track.filePath)]
+}
+
 export type SongWriteMode =
   | 'draft_song'
   | 'rewrite_section'

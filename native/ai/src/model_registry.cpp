@@ -520,6 +520,8 @@ bool save_registry_unlocked(const ModelRegistrySnapshot& snap) {
         {"sherpa_asr", ""},
         {"whisper", ""},
         {"face_onnx", ""},
+        {"identity_onnx", ""},
+        {"speaker_embedding_onnx", ""},
         {"vision_onnx", ""},
         {"aesthetic_onnx", ""},
         {"vad_onnx", ""},
@@ -662,11 +664,28 @@ const std::vector<BuiltinModelSpec>& builtin_model_catalog() {
             "MIT", "https://huggingface.co/opencv/face_detection_yunet"
         },
         {
+            "onnx-sface-identity", "identity_onnx", "face_recognition_sface_2021dec.onnx",
+            "SFace Identity Embedding (ONNX, YuNet five-landmark alignment)",
+            "opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx",
+            38696353ULL, false,
+            "Apache-2.0", "https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface",
+            {}, "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+        },
+        {
+            "onnx-campplus-speaker", "speaker_embedding_onnx", "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+            "3D-Speaker CAM++ Speaker Embedding (ONNX, 16kHz, sherpa-onnx API 17 compatible)",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+            28281139ULL, true,
+            "Apache-2.0", "https://github.com/modelscope/3D-Speaker",
+            {}, "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+        },
+        {
             "onnx-clip-vit-b32-visual", "vision_onnx", "clip-vit-b32-visual-int8.onnx",
-            "CLIP ViT-B/32 Vision INT8 (ONNX)",
+            "CLIP ViT-B/32 Vision (ONNX)",
             "Qdrant/clip-ViT-B-32-vision/resolve/main/model.onnx",
-            88ULL * 1024ULL * 1024ULL, true,
-            "MIT", "https://huggingface.co/Qdrant/clip-ViT-B-32-vision"
+            351686194ULL, true,
+            "MIT", "https://huggingface.co/Qdrant/clip-ViT-B-32-vision",
+            {}, "c68d3d9a200ddd2a8c8a5510b576d4c94d1ae383bf8b36dd8c084f94e1fb4d63"
         },
         {
             "onnx-aesthetic-v2", "aesthetic_onnx", "aesthetic_scorer_mlp.onnx",

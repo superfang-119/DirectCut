@@ -114,6 +114,7 @@ export const ExportShareView: React.FC<ExportShareViewProps> = ({
   const [selectedLocale, setSelectedLocale] = useState<string>('en-US')
   const [locBusy, setLocBusy] = useState(false)
   const [exportedSrts, setExportedSrts] = useState<Array<{ locale: string; srtPath: string }>>([])
+  const [localizedExports, setLocalizedExports] = useState<Array<{ locale: string; outputPath: string; srtPath?: string }>>([])
 
   const effectiveView: 'share' | 'localization' =
     sectionMode === 'localization'
@@ -191,7 +192,8 @@ export const ExportShareView: React.FC<ExportShareViewProps> = ({
         {
           action: 'sync_voiceover',
           locale,
-          shotId
+          shotId,
+          engine: 'auto'
         }
       )
       if (!res.ok) {
@@ -201,6 +203,42 @@ export const ExportShareView: React.FC<ExportShareViewProps> = ({
       if (res.data?.localization) setLocalization(res.data.localization)
       await onRefreshState()
       onNotify(t('exportNotifyVoiceOk', { locale }))
+    } finally {
+      setLocBusy(false)
+    }
+  }
+
+  const handleSyncLocaleLipSync = async (locale: string, shotId: string) => {
+    setLocBusy(true)
+    try {
+      const res = await window.directStudio.callTool<{ localization?: LocalizationState; failed?: string[] }>('manage_localization', {
+        action: 'sync_lip_sync', locale, shotId
+      })
+      if (!res.ok || (res.data?.failed?.length || 0) > 0) {
+        onNotify(res.error || t('exportNotifyLipSyncFail', { locale }), true)
+        return
+      }
+      if (res.data?.localization) setLocalization(res.data.localization)
+      await onRefreshState()
+      onNotify(t('exportNotifyLipSyncOk', { locale }))
+    } finally {
+      setLocBusy(false)
+    }
+  }
+
+  const handleExportLocalizedVersions = async () => {
+    setLocBusy(true)
+    try {
+      const res = await window.directStudio.callTool<{ files?: Array<{ locale: string; outputPath: string; srtPath?: string }> }>('manage_delivery_pack', {
+        action: 'export_localized_versions',
+        locales: localization?.locales.map((entry) => entry.locale) || []
+      })
+      if (!res.ok || !res.data?.files) {
+        onNotify(res.error || t('exportNotifyLocalizedFail'), true)
+        return
+      }
+      setLocalizedExports(res.data.files)
+      onNotify(t('exportNotifyLocalizedOk', { count: res.data.files.length }))
     } finally {
       setLocBusy(false)
     }
@@ -463,6 +501,15 @@ export const ExportShareView: React.FC<ExportShareViewProps> = ({
                 >
                   <StudioIcon name="package" size={12} /> {t('exportBtnExportSrtBundle')}
                 </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  data-testid="btn-export-localized-versions"
+                  disabled={busy || locBusy || !localization?.locales?.length}
+                  onClick={() => void handleExportLocalizedVersions()}
+                >
+                  <StudioIcon name="rocket" size={12} /> {t('exportBtnLocalizedVersions')}
+                </button>
                 {!showHeader && auditBtn}
               </div>
             </div>
@@ -546,15 +593,39 @@ export const ExportShareView: React.FC<ExportShareViewProps> = ({
                           >
                             <StudioIcon name="mic" size={12} /> {t('exportLocSyncVoiceBtn')}
                           </button>
-                          <span style={{ fontSize: 10, color: ln.audioPath ? 'var(--green)' : 'var(--text-faint)' }}>
-                            {ln.audioPath
-                              ? `${t('exportLocDubbed')}${ln.lipSynced ? t('exportLocLipSynced') : ''}`
-                              : t('exportLocPendingDub')}
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            data-testid={`btn-locale-lip-${ln.shotId}`}
+                            disabled={busy || locBusy || !ln.audioPath}
+                            onClick={() => void handleSyncLocaleLipSync(activeLocaleEntry.locale, ln.shotId)}
+                          >
+                            <StudioIcon name="clapper" size={12} /> {t('exportLocSyncLipBtn')}
+                          </button>
+                          <span style={{ fontSize: 10, color: ln.lipSyncStatus === 'failed' ? 'var(--red)' : ln.audioPath ? 'var(--green)' : 'var(--text-faint)' }}>
+                            {ln.lipSyncStatus
+                              ? `${ln.lipSyncStatus}${ln.engineUsed ? ` · ${ln.engineUsed}` : ''}`
+                              : ln.audioPath
+                                ? `${t('exportLocDubbed')}${ln.lipSynced ? t('exportLocLipSynced') : ''}`
+                                : t('exportLocPendingDub')}
                           </span>
                         </div>
                       </div>
                     ))}
                   </div>
+
+                  {localizedExports.length > 0 && (
+                    <div className="export-result-box" data-testid="localized-version-list">
+                      <b style={{ fontSize: 11, color: 'var(--green)' }}>{t('exportLocalizedReady')}</b>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                        {localizedExports.map((item) => (
+                          <button key={item.locale} type="button" className="btn btn-xs" onClick={() => void window.directStudio.openPath(item.outputPath)}>
+                            <StudioIcon name="clapper" size={12} /> {item.locale}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {exportedSrts.length > 0 && (
                     <div className="export-result-box" data-testid="exported-srt-bundle-list">

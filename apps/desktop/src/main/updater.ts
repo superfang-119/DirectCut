@@ -41,6 +41,7 @@ interface UpdaterPrefs {
 
 import { BRAND_NAME, BRAND_REPO_NAME, BRAND_REPO_OWNER, getBrandEnv, isBrandEnvTrue } from '../shared/brand'
 import { MCP_SSOT_VERSION } from '../shared/mcpGeneratedCatalog'
+import { assertUpdateDownloadAllowed } from './updatePolicy'
 
 const GITHUB_OWNER = BRAND_REPO_OWNER
 const GITHUB_REPO = BRAND_REPO_NAME
@@ -331,6 +332,11 @@ export class DesktopUpdater {
     if (!url) {
       if (this.status.releaseUrl) void shell.openExternal(this.status.releaseUrl)
       return this.getStatus()
+    }
+    try {
+      assertUpdateDownloadAllowed(url, this.status.expectedSha512)
+    } catch (error) {
+      return this.emit({ state: 'error', error: error instanceof Error ? error.message : String(error) })
     }
 
     this.downloadAbort?.abort()

@@ -668,20 +668,74 @@ export interface CaptionStyle {
   pillBg?: boolean
   pillColor?: RGBA
   pillRadius?: number
+  fontName?: string
+  fontWeight?: number
+  letterSpacing?: number
   bilingualEnabled?: boolean
   bilingualLines?: Record<string, string>
   translationFingerprint?: string
+  maxCharsPerLine?: number
+  shadow?: TextShadow
+  bilingualScale?: number
+  extra_fields?: Record<string, unknown>
+}
+
+export interface CaptionWord {
+  start: number
+  end: number
+  text: string
+  color?: string
+  fontWeight?: number
+  fontScale?: number
+}
+
+export interface CaptionStyleRange {
+  start: number
+  end: number
+  color?: RGBA | string
+  fontWeight?: number
+  fontScale?: number
+  fontName?: string
 }
 
 export interface CaptionOverride {
+  id?: string
   time: number
+  end?: number
   text: string
+  words?: CaptionWord[]
+  style?: CaptionStyle
+  styleRanges?: CaptionStyleRange[]
+  style_ranges?: CaptionStyleRange[]
+  /**
+   * Input-tolerant bag only. On wire (get_project / set_captions responses and .room overrides), C++ extra_fields
+   * entries are flattened onto the override object itself (e.g. override.customTag), never wrapped under an
+   * `extra_fields` key in outputs. Pass custom fields as flat top-level keys or `extra_fields` on input; read flat on output.
+   */
+  extra_fields?: Record<string, unknown>
+  segmentId?: string
+  [extra: string]: unknown
+}
+
+export function withCaptionOverrideTime(override: CaptionOverride, time: number): CaptionOverride {
+  const delta = time - override.time
+  return {
+    ...override,
+    time,
+    ...(override.end !== undefined ? { end: override.end + delta } : {}),
+    ...(override.words
+      ? { words: override.words.map((word) => ({ ...word, start: word.start + delta, end: word.end + delta })) }
+      : {})
+  }
 }
 
 export interface CaptionTrack {
   hidden: boolean
   style: CaptionStyle
   overrides?: CaptionOverride[]
+  capcutSegments?: Array<Record<string, unknown>>
+  extra_fields?: Record<string, unknown>
+  [extra: string]: unknown
 }
 
 export interface MediaFolder {
@@ -1428,7 +1482,32 @@ function cloneCaptionTrackDeep(cap: CaptionTrack): CaptionTrack {
       ...(cap.style.pillColor ? { pillColor: { ...cap.style.pillColor } } : {}),
       ...(cap.style.bilingualLines ? { bilingualLines: { ...cap.style.bilingualLines } } : {})
     },
-    ...(cap.overrides ? { overrides: cap.overrides.map((o) => ({ ...o })) } : {})
+    ...(cap.overrides
+      ? {
+          overrides: cap.overrides.map((o) => ({
+            ...o,
+            ...(o.style
+              ? {
+                  style: {
+                    ...o.style,
+                    ...(o.style.shadow
+                      ? { shadow: { ...o.style.shadow, color: { ...o.style.shadow.color } } }
+                      : {})
+                  }
+                }
+              : {}),
+            ...(o.styleRanges
+              ? {
+                  styleRanges: o.styleRanges.map((r) => ({
+                    ...r,
+                    ...(r.color && typeof r.color === 'object' ? { color: { ...r.color } } : {})
+                  }))
+                }
+              : {}),
+            ...(o.words ? { words: o.words.map((word) => ({ ...word })) } : {})
+          }))
+        }
+      : {})
   }
 }
 
@@ -2516,7 +2595,7 @@ export function cropProjectToRange(project: Project, startSec: number, endSec: n
         overrides: project.captions.overrides
           ? project.captions.overrides
               .filter((o) => o.time >= lo - eps && o.time <= hi + eps)
-              .map((o) => ({ ...o, time: Math.max(0, o.time - lo) }))
+              .map((o) => withCaptionOverrideTime(o, Math.max(0, o.time - lo)))
           : undefined
       }
     : undefined
@@ -3408,7 +3487,7 @@ export function applyTimelineTrimClipsToProject(
             ...working.captions,
             overrides: working.captions.overrides.map((ov) =>
               ov.time >= ss.boundary - 0.02
-                ? { ...ov, time: quantizeTimeForProject(working, ov.time + effectiveDelta) }
+                ? withCaptionOverrideTime(ov, quantizeTimeForProject(working, ov.time + effectiveDelta))
                 : ov
             )
           }
@@ -3593,9 +3672,9 @@ export function buildDynamicCaptionBlocks(
     const next = overrides[i + 1]
     const end = ov.time + Math.min(3.0, next ? Math.max(0.25, next.time - ov.time - 0.05) : 2.4)
     blocks.push({
-      id: `ov:${i}:${ov.time.toFixed(3)}`,
+      id: ov.id ?? `ov:${i}:${ov.time.toFixed(3)}`,
       start: ov.time,
-      end,
+      end: ov.end ?? end,
       text: ov.text,
       source: 'override',
       origTime: ov.time
@@ -4011,16 +4090,130 @@ function normalizeLoadedClips(rawClips: Clip[]): Clip[] {
   })
 }
 
+function isCaptionUtf16Boundary(text: string, pos: number): boolean {
+  if (pos <= 0 || pos >= text.length) return pos === 0 || pos === text.length
+  const prev = text.charCodeAt(pos - 1)
+  const cur = text.charCodeAt(pos)
+  return !(prev >= 0xd800 && prev <= 0xdbff && cur >= 0xdc00 && cur <= 0xdfff)
+}
+
+function parseRangeHexColor(raw: string): RGBA | null {
+  const hex = raw.startsWith('#') ? raw.slice(1) : raw
+  if (hex.length !== 6 && hex.length !== 8) return null
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return null
+  const num = Number.parseInt(hex, 16)
+  const hasAlpha = hex.length === 8
+  return {
+    r: ((num >> (hasAlpha ? 24 : 16)) & 0xff) / 255,
+    g: ((num >> (hasAlpha ? 16 : 8)) & 0xff) / 255,
+    b: ((num >> (hasAlpha ? 8 : 0)) & 0xff) / 255,
+    a: hasAlpha ? (num & 0xff) / 255 : 1
+  }
+}
+
+function isStrictRgba01(value: unknown): value is RGBA {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  for (const k of ['r', 'g', 'b', 'a'] as const) {
+    const n = rec[k]
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 1) return false
+  }
+  return true
+}
+
+export function normalizeCaptionStyleRanges(text: string, rawRanges: unknown): CaptionStyleRange[] | undefined {
+  if (!Array.isArray(rawRanges)) return undefined
+  const out: CaptionStyleRange[] = []
+  for (const item of rawRanges) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const s = rec.start
+    const e = rec.end
+    if (typeof s !== 'number' || typeof e !== 'number') continue
+    if (!Number.isFinite(s) || !Number.isFinite(e) || !Number.isInteger(s) || !Number.isInteger(e)) continue
+    if (s < 0 || e <= s || e > text.length) continue
+    if (!isCaptionUtf16Boundary(text, s) || !isCaptionUtf16Boundary(text, e)) continue
+
+    const norm: CaptionStyleRange = { start: s, end: e }
+
+    if (rec.color !== undefined && rec.color !== null) {
+      if (isStrictRgba01(rec.color)) {
+        const c = rec.color
+        norm.color = { r: c.r, g: c.g, b: c.b, a: c.a }
+      } else if (typeof rec.color === 'string') {
+        const parsed = parseRangeHexColor(rec.color)
+        if (!parsed) continue
+        norm.color = parsed
+      } else {
+        continue
+      }
+    }
+
+    const rawFw = 'fontWeight' in rec ? rec.fontWeight : rec.font_weight
+    if (rawFw !== undefined && rawFw !== null) {
+      if (typeof rawFw !== 'number' || !Number.isFinite(rawFw) || rawFw < 100 || rawFw > 900) continue
+      norm.fontWeight = Math.round(rawFw)
+    }
+
+    const rawFs = 'fontScale' in rec ? rec.fontScale : rec.font_scale
+    if (rawFs !== undefined && rawFs !== null) {
+      if (typeof rawFs !== 'number' || !Number.isFinite(rawFs) || rawFs < 0.25 || rawFs > 4) continue
+      norm.fontScale = rawFs
+    }
+
+    const rawFn = 'fontName' in rec ? rec.fontName : rec.font_name
+    if (rawFn !== undefined && rawFn !== null) {
+      if (typeof rawFn !== 'string') continue
+      if (rawFn.length > 0) norm.fontName = rawFn
+    }
+
+    out.push(norm)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+export function normalizeLoadedCaptionTrack(raw: CaptionTrack): CaptionTrack {
+  return {
+    ...raw,
+    style: normalizeCaptionStyle(raw.style),
+    ...(raw.overrides
+      ? {
+          overrides: raw.overrides.map((override) => {
+            const rawRanges = Array.isArray(override.styleRanges) ? override.styleRanges : override.style_ranges
+            const styleRanges = normalizeCaptionStyleRanges(String(override.text ?? ''), rawRanges)
+            const next: CaptionOverride = {
+              ...override,
+              time: Number((override as CaptionOverride & { at?: number }).at ?? override.time),
+              ...(override.words
+                ? {
+                    words: override.words.map((word) => ({
+                      ...word,
+                      start: Number(word.start),
+                      end: Number(word.end),
+                      ...(word.fontWeight !== undefined ? { fontWeight: Number(word.fontWeight) } : {}),
+                      ...(word.fontScale !== undefined ? { fontScale: Number(word.fontScale) } : {})
+                    }))
+                  }
+                : {}),
+              ...(override.style && typeof override.style === 'object'
+                ? { style: normalizeCaptionStyle(override.style) }
+                : {})
+            }
+            if (styleRanges) next.styleRanges = styleRanges
+            else delete next.styleRanges
+            if ('style_ranges' in next) delete next.style_ranges
+            return next
+          })
+        }
+      : {})
+  }
+}
+
 export function normalizeLoadedProject(raw: Project): Project {
   const nextClips = normalizeLoadedClips(raw.clips ?? [])
 
   const nextHistory = normalizeMagicHistory(raw.magicHistory)
-  const nextCaptions = raw.captions
-    ? {
-        ...raw.captions,
-        style: normalizeCaptionStyle(raw.captions.style)
-      }
-    : undefined
+  const nextCaptions = raw.captions ? normalizeLoadedCaptionTrack(raw.captions) : undefined
   const nextFolders = Array.isArray(raw.folders)
     ? raw.folders.map((f) => {
         const legacyDisk = (f as unknown as { disk_path?: string }).disk_path
@@ -4079,7 +4272,7 @@ export function normalizeLoadedProject(raw: Project): Project {
       const seqRec = seq as unknown as Record<string, unknown>
       const fq = seq.frameQuantize ?? (typeof seqRec.frame_quantize === 'boolean' ? seqRec.frame_quantize : undefined)
       const mag = seq.magneticTimeline ?? (typeof seqRec.magnetic_timeline === 'boolean' ? seqRec.magnetic_timeline : undefined)
-      const seqCaps = seq.captions ? { ...seq.captions, style: normalizeCaptionStyle(seq.captions.style) } : undefined
+      const seqCaps = seq.captions ? normalizeLoadedCaptionTrack(seq.captions) : undefined
       return cleanSequenceForSerialization({
         id: seq.id || makeUuid(),
         name: seq.name || 'Timeline',
@@ -4109,15 +4302,21 @@ export function normalizeLoadedProject(raw: Project): Project {
     if (!raw.clips || raw.clips.length === 0) {
       outProject = { ...applySequenceToTopLevel(outProject, activeSeq), timelines: normTimelines, activeTimelineId: activeId }
     }
+    if (!outProject.captions && activeSeq.captions) {
+      outProject = { ...outProject, captions: cloneCaptionTrackDeep(activeSeq.captions) }
+    }
   } else if (Array.isArray(raw.timelines) && raw.timelines.length === 1) {
     const only = raw.timelines[0]
     const normOnly = cleanSequenceForSerialization({
       ...only,
       clips: normalizeLoadedClips(only.clips ?? []),
-      ...(only.captions ? { captions: { ...only.captions, style: normalizeCaptionStyle(only.captions.style) } } : {})
+      ...(only.captions ? { captions: normalizeLoadedCaptionTrack(only.captions) } : {})
     })
     if (!raw.clips || raw.clips.length === 0) {
       outProject = applySequenceToTopLevel(outProject, normOnly)
+    }
+    if (!outProject.captions && normOnly.captions) {
+      outProject = { ...outProject, captions: cloneCaptionTrackDeep(normOnly.captions) }
     }
     delete outProject.timelines
     delete outProject.activeTimelineId
@@ -4374,7 +4573,7 @@ function shiftMainTrackLinkageForRemovedSpan(
     const updated: CaptionOverride[] = []
     for (const ov of overrides) {
       if (ov.time >= spanEnd - 1e-4) {
-        updated.push({ ...ov, time: quantizeTimeForProject(p, ov.time - shiftDelta) })
+        updated.push(withCaptionOverrideTime(ov, quantizeTimeForProject(p, ov.time - shiftDelta)))
       } else if (ov.time < spanStart - 1e-4) {
         updated.push(ov)
       }
@@ -4791,7 +4990,7 @@ export function closeTrackGapsInProject(p: Project, trackIds?: Set<string>): { p
     if (nextOverrides) {
       nextOverrides = nextOverrides.map((ov) => {
         const s = resolveAnchorShift(ov.time)
-        return s > 1e-4 ? { ...ov, time: quantizeTimeForProject(p, ov.time - s) } : ov
+        return s > 1e-4 ? withCaptionOverrideTime(ov, quantizeTimeForProject(p, ov.time - s)) : ov
       })
     }
   }

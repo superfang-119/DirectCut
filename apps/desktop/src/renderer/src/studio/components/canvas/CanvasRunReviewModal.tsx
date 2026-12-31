@@ -5,6 +5,9 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { StudioIcon } from '../../../components/Icons'
 import { useStudioI18n, type StudioTranslationKey, type UILanguage } from '../../../i18nStudio'
 import type { CanvasRunBlockReason, CanvasRunReviewRow } from './canvasPortsAndLayout'
+import { canConfirmCanvasRun, type CanvasAuditFinding, type CanvasAuditReport } from './canvasAuditModel'
+import type { StudioShot } from '../../studioTypes'
+import { collectCanvasRunEstimateRequests, summarizeRenderEtaResults, type CanvasRunEstimateSummary } from './canvasRunEstimate'
 
 export interface CanvasRunReviewConfirmPayload {
   patches: Array<{ shotId: string; patch: Record<string, unknown> }>
@@ -13,9 +16,14 @@ export interface CanvasRunReviewConfirmPayload {
 
 export interface CanvasRunReviewModalProps {
   rows: CanvasRunReviewRow[]
+  shots: StudioShot[]
+  audit: CanvasAuditReport | null
+  auditFailed?: boolean
   lang?: UILanguage
   onCancel: () => void
   onConfirm: (payload: CanvasRunReviewConfirmPayload) => void
+  onLocateNode: (nodeId: string) => void
+  onFixAudit: (finding: CanvasAuditFinding) => void
 }
 
 const ACCENT_OUTLINE_STYLE: React.CSSProperties = {
@@ -40,16 +48,35 @@ function blockReasonKey(reason?: CanvasRunBlockReason): StudioTranslationKey {
   }
 }
 
+function auditFindingKey(finding: CanvasAuditFinding): StudioTranslationKey {
+  switch (finding.code) {
+    case 'missing_reference': return 'canvasAuditMissingReference'
+    case 'dangling_edge': return 'canvasAuditDangling'
+    case 'incompatible_model_mode': return 'canvasAuditIncompatible'
+    case 'aspect_ratio_mismatch': return 'canvasAuditAspectRatio'
+    case 'duration_mismatch': return 'canvasAuditDuration'
+    case 'media_missing': return 'canvasAuditMediaMissing'
+    case 'media_unreadable': return 'canvasAuditMediaUnreadable'
+    case 'incompatible_reference_type': return 'canvasAuditIncompatibleReferenceType'
+    case 'cycle_detected': return 'canvasAuditCycle'
+  }
+}
+
 export const CanvasRunReviewModal: React.FC<CanvasRunReviewModalProps> = ({
   rows,
+  shots,
+  audit,
+  auditFailed = false,
   lang,
   onCancel,
-  onConfirm
+  onConfirm,
+  onLocateNode,
+  onFixAudit
 }) => {
   const { t } = useStudioI18n(lang)
   const [selectedFixes, setSelectedFixes] = useState<Record<string, string>>({})
   const [forceRerun, setForceRerun] = useState<Record<string, boolean>>({})
-  const [etaLabel, setEtaLabel] = useState<string>('')
+  const [etaResult, setEtaResult] = useState<CanvasRunEstimateSummary | null>(null)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -83,24 +110,23 @@ export const CanvasRunReviewModal: React.FC<CanvasRunReviewModalProps> = ({
 
   useEffect(() => {
     const fn = window.directCut?.estimateRenderEta
-    if (!fn || summary.runCount <= 0) {
-      setEtaLabel('')
+    const requests = collectCanvasRunEstimateRequests(rows, shots, selectedFixes, forceRerun, audit)
+    if (!fn || requests.length === 0) {
+      setEtaResult(null)
       return
     }
     let cancelled = false
-    void fn({ kind: 'video', mode: 't2va', frames: 73, takes: summary.runCount, steps: 4 })
-      .then((res) => {
-        if (!cancelled && res && typeof res.estimatedSec === 'number' && res.estimatedSec > 0) {
-          setEtaLabel(`~${Math.round(res.estimatedSec)}s`)
-        }
+    void Promise.all(requests.map((request) => fn(request)))
+      .then((results) => {
+        if (!cancelled) setEtaResult(summarizeRenderEtaResults(results))
       })
       .catch(() => {
-        if (!cancelled) setEtaLabel('')
+        if (!cancelled) setEtaResult(null)
       })
     return () => {
       cancelled = true
     }
-  }, [summary.runCount])
+  }, [audit, forceRerun, rows, selectedFixes, shots])
 
   const handleAutoFixAll = () => {
     const next: Record<string, string> = { ...selectedFixes }
@@ -162,9 +188,9 @@ export const CanvasRunReviewModal: React.FC<CanvasRunReviewModalProps> = ({
           <span className={`dc-canvas-review-pill ${summary.blockedCount > 0 ? 'is-blocked' : ''}`}>
             {t('canvasReviewSummaryBlocked', { n: summary.blockedCount })}
           </span>
-          {etaLabel && (
+          {etaResult && (
             <span className="dc-canvas-review-pill" data-testid="badge-v23-review-eta">
-              {`${t('v23GenEtaPrefix')} ${etaLabel}`}
+              {`${t('v23GenEtaPrefix')} ~${etaResult.estimatedSec}s (${etaResult.minSec}–${etaResult.maxSec}s)`}
             </span>
           )}
           {summary.blockedCount > 0 && (
@@ -177,6 +203,50 @@ export const CanvasRunReviewModal: React.FC<CanvasRunReviewModalProps> = ({
               <StudioIcon name="spark" size={12} />
               <span>{t('canvasReviewAutofixAll')}</span>
             </button>
+          )}
+        </div>
+
+        <div className="dc-canvas-review-audit" data-testid="canvas-run-audit">
+          {!audit ? (
+            <span className="dc-canvas-review-reason">{t(auditFailed ? 'canvasReviewAuditFailed' : 'canvasReviewAuditRunning')}</span>
+          ) : (
+            <>
+              <div className="dc-canvas-review-summary">
+                <span className={`dc-canvas-review-pill ${audit.errorCount > 0 ? 'is-blocked' : ''}`}>
+                  {t('canvasReviewAuditErrors', { n: audit.errorCount })}
+                </span>
+                <span className="dc-canvas-review-pill">{t('canvasReviewAuditWarnings', { n: audit.warningCount })}</span>
+                <span className="dc-canvas-review-pill">{t('canvasReviewAuditDuration', { sec: audit.mainDurationSec.toFixed(2) })}</span>
+              </div>
+              {audit.findings.map((finding, index) => {
+                const findingId = finding.edgeId || finding.nodeId || finding.shotId || String(index)
+                return (
+                  <div key={findingId} className={`dc-canvas-review-row is-${finding.severity === 'error' ? 'blocked' : 'reuse'}`} data-testid={`canvas-audit-finding-${findingId}`}>
+                    <div className="dc-canvas-review-row-main">
+                      <span className="dc-canvas-review-row-title">{t(auditFindingKey(finding))}</span>
+                      <span className="dc-canvas-review-row-meta">{findingId}</span>
+                    </div>
+                    <div className="dc-canvas-review-row-fix">
+                      {finding.nodeId && (
+                        <button type="button" className="btn btn-xs" data-testid={`btn-canvas-audit-locate-${findingId}`} onClick={() => onLocateNode(finding.nodeId!)}>
+                          {t('canvasReviewAuditLocate')}
+                        </button>
+                      )}
+                      {finding.fix?.kind === 'disconnect_edge' && (
+                        <button type="button" className="btn btn-xs" data-testid={`btn-canvas-audit-fix-${findingId}`} onClick={() => onFixAudit(finding)}>
+                          {t('canvasReviewAuditDisconnect')}
+                        </button>
+                      )}
+                      {finding.fix?.kind === 'use_auto_engine' && (
+                        <button type="button" className="btn btn-xs" data-testid={`btn-canvas-audit-fix-${findingId}`} onClick={() => onFixAudit(finding)}>
+                          {t('canvasReviewAuditAutoEngine')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </>
           )}
         </div>
 
@@ -273,7 +343,7 @@ export const CanvasRunReviewModal: React.FC<CanvasRunReviewModalProps> = ({
             className="btn btn-xs dc-canvas-hub-btn"
             data-testid="btn-run-review-confirm"
             style={ACCENT_OUTLINE_STYLE}
-            disabled={summary.blockedCount > 0 || summary.runCount === 0}
+            disabled={!canConfirmCanvasRun(summary, audit)}
             onClick={handleConfirm}
           >
             <StudioIcon name="play" size={12} />

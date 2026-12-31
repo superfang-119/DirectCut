@@ -277,13 +277,17 @@ nlohmann::json StudioMcpEngine::all_tool_schemas() {
 
     list.push_back(make_tool(
         "manage_tela_workers",
-        "Start, stop, or list deload-safe persistent tela serve workers (ideogram / h3_fl2va).",
+        "Start, stop, free or list persistent tela serve workers and manage model residency policy (set_residency).",
         {
-            {"action", {{"type", "string"}, {"enum", {"list", "start", "stop", "stop_all"}}, {"description", "Worker management action"}}},
+            {"action", {{"type", "string"}, {"enum", {"list", "start", "stop", "stop_all", "free", "free_all", "set_residency"}}, {"description", "Worker management action"}}},
             {"workerId", prop_str("Logical worker id, e.g. ideo_main")},
             {"preset", {{"type", "string"}, {"enum", {"ideogram", "h3_fl2va", "custom"}}, {"description", "Model preset when starting worker"}}},
             {"port", prop_int("Loopback port for tela serve (auto if omitted)")},
-            {"serveArgs", prop_arr("Extra CLI flags when preset=custom")}
+            {"serveArgs", prop_arr("Extra CLI flags when preset=custom")},
+            {"residencyMode", {{"type", "string"}, {"enum", {"keep_resident", "idle_timeout", "unload_after_each", "off"}}, {"description", "Residency mode for set_residency"}}},
+            {"maxResidentSlots", prop_int("Maximum resident auto-managed slots (1..4)")},
+            {"idleSeconds", prop_int("Idle seconds for idle_timeout mode (10..86400)")},
+            {"unloadGranularity", {{"type", "string"}, {"enum", {"soft", "hard"}}, {"description", "soft = /free keep shell, hard = stop process"}}}
         },
         {"action"}));
 
@@ -489,7 +493,11 @@ nlohmann::json StudioMcpEngine::all_tool_schemas() {
             {"take", prop_obj("Take object when action=add")},
             {"issues", prop_arr("Structured review issues for action=review_memory", prop_obj("Review issue"))},
             {"strategyHint", prop_str("Optional strategy hint for review_memory")},
-            {"weightsPath", prop_str("Optional rank weights JSON path override")}
+            {"weightsPath", prop_str("Optional rank weights JSON path override")},
+            {"identityAudit", prop_bool("Run YuNet + SFace identity, CLIP wardrobe and sherpa-onnx speaker voice audit before rank (default false)")},
+            {"identityMaxFrames", prop_int("Maximum decoded identity frames 3..16 (default 8)")},
+            {"applyRepair", prop_bool("Execute bounded repair plan for review_memory (default false = dry-run)")},
+            {"maxAttempts", prop_int("Maximum repair attempts 1..2 (default 2)")}
         },
         {"shotId", "action"}));
 
@@ -502,7 +510,19 @@ nlohmann::json StudioMcpEngine::all_tool_schemas() {
             {"async", prop_bool("Enqueue asynchronously and return jobId immediately (default false = sync)")},
             {"reuseUnchanged", prop_bool("Return an existing verified matching Take when input fingerprint is unchanged (default false)")},
             {"vramBudget", prop_str("Optional VRAM budget override (e.g. auto, 3gb, 6gb)")},
-            {"outPath", prop_str("Optional explicit output path")}
+            {"outPath", prop_str("Optional explicit output path")},
+            {"residencyMode", {{"type", "string"}, {"enum", {"keep_resident", "idle_timeout", "unload_after_each", "off"}}, {"description", "Single-call residency mode override"}}},
+            {"saveLatent", prop_bool("Save final AV latent .safetensors instead of MP4")},
+            {"extendFromPath", prop_str("Latent .safetensors or video path for --extend")},
+            {"extendFrames", prop_int("Extension frames")},
+            {"extendPosition", {{"type", "string"}, {"enum", {"tail", "head"}}, {"description", "Extension direction"}}},
+            {"stopAfterStep", prop_int("Early-stop after step k and emit preview MP4 + latent")},
+            {"resumeFromLatent", prop_str("Early-stop latent path to resume via --canvas")},
+            {"resumeStep", prop_int("Step to resume from")},
+            {"prefixNoiseAug", {{"type", "number"}, {"description", "Prefix noise augmentation 0..0.5"}}},
+            {"stitchLatents", prop_arr("Latent segment paths for tela decode continuous stitching")},
+            {"stitchOverlaps", prop_arr("Overlap values (auto or 5+17k frames)")},
+            {"stitchOutputPath", prop_str("Output MP4 path for stitchLatents")}
         },
         {"shotId"}));
 
@@ -735,7 +755,7 @@ nlohmann::json StudioMcpEngine::all_tool_schemas() {
             {"characters", prop_arr("Character 3-cards [{name, prompt, filePath?, tags?}]", prop_obj("Character spec"))},
             {"props", prop_arr("Prop 3-cards [{name, prompt, filePath?, tags?}]", prop_obj("Prop spec"))},
             {"scenes", prop_arr("Scene 3-cards [{name, prompt, filePath?, tags?}]", prop_obj("Scene spec"))},
-            {"shots", prop_arr("Ordered storyboard shots [{code?, title, sceneTag?, mode?, durationSec?, speaker?, dialogue?, prompt, audioPrompt?, refNames?, firstFrameName?, lastFrameName?, cutToNext?}]", prop_obj("Shot spec"))},
+            {"shots", prop_arr("Ordered storyboard shots [{code?, title, sceneTag?, mode?, durationSec?, speaker?, dialogue?, prompt, audioPrompt?, refNames?, characterBindings?, viewHint?, screenRole?, firstFrameName?, lastFrameName?, cutToNext?}]", prop_obj("Shot spec"))},
             {"autoGenerateSubtitles", prop_bool("Automatically populate project.subtitles from shot dialogues (default true)")}
         },
         {"shots"}));
@@ -937,6 +957,71 @@ nlohmann::json StudioMcpEngine::all_tool_schemas() {
             {"applyStyleLock", prop_bool("Apply visualStyleLock when mounting")},
             {"outputPath", prop_str("Destination path for export_bundle")},
             {"bundleJson", {{"description", "Series Bible JSON string or object for import_bundle"}}}
+        },
+        {"action"}));
+
+    list.push_back(make_tool(
+        "manage_consistency_lock",
+        "Manage canvas consistencyLock with per-shot characterBindings, ordered turnaround references, wardrobe/revision metadata, 4-image budget preview and Character/RefMod injection into downstream image/video renders.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"get", "set", "clear", "presets", "preview"}}, {"description", "Action"}}},
+            {"locked", prop_bool("Enable global consistency lock")},
+            {"characterIds", prop_arr("Locked character/reference asset IDs")},
+            {"stylePreset", prop_str("Style preset id")},
+            {"palettePreset", prop_str("Palette preset id")},
+            {"stylePrompt", prop_str("Extra style prompt text")},
+            {"voiceBindings", prop_obj("Speaker/character name to voiceId map")},
+            {"characterPrompts", prop_obj("AssetId to character appearance prompt override")},
+            {"shotId", prop_str("Optional shotId for preview")},
+            {"prompt", prop_str("Optional prompt override for preview")}
+        },
+        {"action"}));
+
+    list.push_back(make_tool(
+        "manage_canvas_documents",
+        "Manage independent multi-canvas documents persisted per project (list/create/switch/rename/duplicate/delete).",
+        {
+            {"action", {{"type", "string"}, {"enum", {"list", "create", "switch", "rename", "delete", "duplicate"}}, {"description", "Action"}}},
+            {"docId", prop_str("Target canvas document ID")},
+            {"name", prop_str("Canvas document name")},
+            {"cloneCurrent", prop_bool("Clone current canvas nodes/edges when creating")},
+            {"switchTo", prop_bool("Switch to the created/duplicated canvas immediately")}
+        },
+        {"action"}));
+
+    list.push_back(make_tool(
+        "stitch_rough_cut",
+        "Deterministic local FFmpeg rough-cut sample stitch with BGM ducking/looping and SRT mux (mov_text + sidecar .srt).",
+        {
+            {"shotIds", prop_arr("Optional ordered shot IDs (defaults to all shots with takes)")},
+            {"order", prop_str("storyboard or canvas ordering")},
+            {"includeAudio", prop_bool("Keep source clip audio")},
+            {"bgmPath", prop_str("Optional BGM file path")},
+            {"bgmAssetId", prop_str("Optional BGM asset ID from project")},
+            {"bgmVolume", prop_num("BGM duck volume (default 0.25)")},
+            {"subtitles", prop_bool("Generate and mux SRT subtitles from shot dialogues")},
+            {"width", prop_int("Target width")},
+            {"height", prop_int("Target height")},
+            {"fps", prop_int("Target fps")},
+            {"outPath", prop_str("Optional output mp4 path")}
+        },
+        nlohmann::json::array()));
+
+    list.push_back(make_tool(
+        "manage_history_film",
+        "Manage historical/legend/culture film sources, factual disclosure, narration/dialogue/silence schedule, real pilot approval and regional score planning.",
+        {
+            {"action", {{"type", "string"}, {"enum", {"status", "upsert_bible", "audit", "build", "approve_pilot", "plan", "music"}}, {"description", "History film workflow action"}}},
+            {"bible", prop_obj("History Bible with kind, sources, claims, scenes, targetDurationSec, musicCulture and aiDisclosure")},
+            {"confirmApply", prop_bool("Required for upsert_bible/build and music record mutations")},
+            {"record", prop_obj("Verified regional WAV metadata to persist with action=music and confirmApply=true")},
+            {"resetProject", prop_bool("Replace existing shots when building (default false)")},
+            {"shotId", prop_str("Pilot shot ID")},
+            {"takeId", prop_str("Real pilot take ID")},
+            {"transcript", prop_str("Actual spoken pilot transcript")},
+            {"approved", prop_bool("Explicit user approval of the pilot take and transcript")},
+            {"actualCostUsd", prop_num("Actual measured pilot cost, not an estimate")},
+            {"requirePilot", prop_bool("Require pilot approval during audit")}
         },
         {"action"}));
 

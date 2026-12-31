@@ -22,6 +22,7 @@ build/
 *.dylib
 *.node
 *.exe
+!resources/engines/jy-draftc/jy-draftc.exe
 
 # Electron / Vite outputs
 apps/desktop/out/
@@ -54,6 +55,8 @@ Thumbs.db
 test-output/
 outputs/
 out_portrait_matte_case/
+test-artifacts/
+prototypes/*/.verification/
 tmp/
 *.cache.json
 *.scrub

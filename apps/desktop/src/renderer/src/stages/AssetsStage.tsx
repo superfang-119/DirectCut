@@ -11,15 +11,12 @@ import { StageToolbar } from '../shell/StageToolbar'
 import { AssetsHubView } from '../studio/components/AssetsHubView'
 import { UnifiedAssetLibraryView } from '../studio/components/UnifiedAssetLibraryView'
 import type { MediaUsageSummary } from '../studio/unifiedAssetModel'
-import type { AssetKind, StudioStateSnapshot, UpscalerEngineId } from '../studio/studioTypes'
+import type { AssetKind } from '../studio/studioTypes'
 import type { MediaAsset } from '../types/project'
 import type { StudioWorkspaceController } from './useStudioWorkspace'
 
 const LazyTelaFirstRunWizard = React.lazy(() =>
   import('../components/TelaFirstRunWizard').then((m) => ({ default: m.TelaFirstRunWizard }))
-)
-const LazyImageStudioView = React.lazy(() =>
-  import('../studio/components/ImageStudioView').then((m) => ({ default: m.ImageStudioView }))
 )
 const LazyUpscaleStudioView = React.lazy(() =>
   import('../studio/components/UpscaleStudioView').then((m) => ({ default: m.UpscaleStudioView }))
@@ -154,6 +151,10 @@ export const AssetsStage: React.FC<AssetsStageProps> = ({
   const zh = language === 'zh-CN'
   const [sourceTab, setSourceTab] = useState<AssetSourceFilter>('all')
   const [refKind, setRefKind] = useState<'all' | AssetKind>('all')
+  const [refHubVisited, setRefHubVisited] = useState(sourceTab === 'reference')
+  useEffect(() => {
+    if (sourceTab === 'reference') setRefHubVisited(true)
+  }, [sourceTab])
 
   const renderTelaGate = () => (
     <>
@@ -196,103 +197,6 @@ export const AssetsStage: React.FC<AssetsStageProps> = ({
       )}
     </>
   )
-
-  if (subMode === 'mode-image') {
-    return (
-      <StudioI18nProvider lang={language}>
-        <div className="dc-stage-page" data-testid="stage-view-image">
-          <StageToolbar
-            testId="assets-stage-toolbar"
-            left={
-              <span style={{ fontSize: 12, color: 'var(--text-dim)' }}>
-                {zh ? 'AI 生图与编辑：生成或修改参考图，完成后自动入库' : 'AI image & edit: generate or edit reference images, saved to the library automatically'}
-              </span>
-            }
-          />
-          {renderTelaGate()}
-          <Suspense fallback={<div className="stage-loading-shell" style={{ flex: 1, minHeight: 0 }} />}>
-            <LazyImageStudioView
-          lang={language}
-          assets={studio.assets}
-          selectedAssetId={studio.uiState?.selectedAssetId || ''}
-          hasSelectedShot={Boolean(studio.selectedShot)}
-          busy={studio.busy}
-          hwStatus={studio.hwStatus}
-          capabilities={studio.telaStatus?.capabilities ?? null}
-          onOpenModelDownload={onOpenModelDownload}
-          previewConfig={studio.studioState?.previewConfig || null}
-          livePreview={studio.livePreview}
-          onUpdatePreviewConfig={async (patch) => {
-            await studio.runAction('set_studio_ui', patch, undefined, false)
-          }}
-          onInspectKittyPreview={async (a) => {
-            await studio.handleInspectKitty({ assetId: a.id, title: a.name })
-          }}
-          onSelectAsset={(id) => void studio.runAction('set_studio_ui', { selectedAssetId: id }, undefined, false)}
-          onGenerateImage={async (params) => {
-            return studio.runAction<{ assetId: string; wallSec?: number; peakVram?: string; model?: string; task?: string }>(
-              'generate_asset_image',
-              params,
-              params.task && params.task !== 't2i'
-                ? zh ? `图片编辑完成: ${params.name}` : `Image edited: ${params.name}`
-                : zh ? `AI 生图完成: ${params.name}` : `Image generated: ${params.name}`
-            )
-          }}
-          onImportLocalImage={async (imgKind) => {
-            const p = await window.directStudio?.pickFile?.({
-              title: zh ? '选择要编辑的本地图片' : 'Select Local Image',
-              filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
-            })
-            if (!p) return null
-            const res = await studio.runAction<{ assetId: string }>('import_asset', { path: p, kind: imgKind }, zh ? '已导入待编辑原图' : 'Imported image')
-            if (!res?.assetId) return null
-            const st = await window.directStudio?.callTool<StudioStateSnapshot>('get_studio_state')
-            return st?.ok ? st.data?.project.assets.find((x) => x.id === res.assetId) || null : null
-          }}
-          onUpscaleAsset={async (asset, engine: UpscalerEngineId) => {
-            const r = await studio.runAction<{ outputPath: string; importedAssetId?: string }>(
-              'upscale_media',
-              { inputPath: asset.filePath, assetId: asset.id, engine, autoImport: true, async: false },
-              zh ? `已完成 ${engine} 图片超分` : `Upscaled with ${engine}`
-            )
-            if (r?.importedAssetId) {
-              await studio.runAction('set_studio_ui', { selectedAssetId: r.importedAssetId }, undefined, false)
-            }
-          }}
-          onOpenUpscaleWithAsset={(asset) => {
-            studio.setUpscalePreselectAssetId(asset.id)
-            onNavigateSubMode('mode-upscale')
-          }}
-          onOpenUpscaleDrawer={(target) => studio.setUpscaleDrawerTarget(target)}
-          onBakeRefMod={async (a) => {
-            await studio.runAction('bake_refmod', { refAssetId: a.id, name: `rm_${a.name}`, description: a.prompt || a.name }, zh ? `参考模型烘焙完成: ${a.name}` : `Baked reference model: ${a.name}`)
-          }}
-          onBindAsFirstFrame={async (a) => {
-            await studio.handleBindShot(a, 'first_frame')
-          }}
-          onCreateShotFromImage={async (a) => {
-            const addRes = await studio.runAction<{ shotId: string }>('add_shot', {
-              title: a.name,
-              mode: 'i2va',
-              width: a.width > 0 ? a.width : 960,
-              height: a.height > 0 ? a.height : 544,
-              frames: 56,
-              prompt: a.prompt || 'Warm sunlit cinematic scene with smooth natural movement and clean ambient sound.'
-            })
-            if (addRes?.shotId) {
-              await studio.runAction('bind_shot_refs', { shotId: addRes.shotId, firstFrameAssetId: a.id }, undefined, false)
-              await studio.runAction('set_studio_ui', { selectedShotId: addRes.shotId }, zh ? `已新建 I2VA 镜头: ${a.name}` : `Created I2VA shot: ${a.name}`, false)
-              onNavigateSubMode('mode-video')
-            }
-          }}
-          onOpenFolder={(p) => void window.directStudio?.openPath?.(p)}
-          onDeleteAsset={(id) => void studio.runAction('delete_asset', { assetId: id }, zh ? '已移除资产' : 'Asset removed')}
-            />
-          </Suspense>
-        </div>
-      </StudioI18nProvider>
-    )
-  }
 
   if (subMode === 'mode-upscale') {
     return (
@@ -456,6 +360,13 @@ export const AssetsStage: React.FC<AssetsStageProps> = ({
       onSelect: () => onNavigateSubMode('mode-image')
     },
     {
+      key: 'ai-video',
+      label: zh ? 'AI 视频' : 'AI video',
+      icon: 'video',
+      testId: 'btn-assets-goto-video',
+      onSelect: () => onNavigateSubMode('mode-video-create')
+    },
+    {
       key: 'extras',
       label: zh ? '群演工坊 (2×6)' : 'Extras Studio (2×6)',
       icon: 'grid',
@@ -530,8 +441,8 @@ export const AssetsStage: React.FC<AssetsStageProps> = ({
       />
       {renderTelaGate()}
 
-      {sourceTab === 'reference' ? (
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      {(refHubVisited || sourceTab === 'reference') && (
+        <div style={{ display: sourceTab === 'reference' ? 'flex' : 'none', flex: 1, minHeight: 0, flexDirection: 'column', overflow: 'hidden' }}>
           <AssetsHubView
             lang={language}
             assets={studio.assets}
@@ -557,7 +468,8 @@ export const AssetsStage: React.FC<AssetsStageProps> = ({
             onKindTabChange={setRefKind}
           />
         </div>
-      ) : (
+      )}
+      <div style={{ display: sourceTab !== 'reference' ? 'flex' : 'none', flex: 1, minHeight: 0, flexDirection: 'column', overflow: 'hidden' }}>
         <UnifiedAssetLibraryView
           source={sourceTab}
           editMediaAssets={editMediaAssets}
@@ -586,7 +498,7 @@ export const AssetsStage: React.FC<AssetsStageProps> = ({
             void studio.handleSelectShotById(shotId).then(() => onNavigateSubMode('mode-video'))
           }}
         />
-      )}
+      </div>
       </div>
     </StudioI18nProvider>
   )

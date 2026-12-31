@@ -8,11 +8,13 @@ import type {
   EngineStatus,
   ExportQueueJob,
   McpServerStatus,
+  ProjectImportReport,
   StartupActionPayload,
   TranscriptWordItem
 } from '../../preload/index.d'
 import { ContextMenu } from './components/ContextMenu'
 import { AppModalsHost, MODAL_PREFETCH_LOADERS } from './components/AppModalsHost'
+import type { ImportWarningLocation } from './components/capcutInterchangeModel'
 import { MagicNotePopover } from './components/MagicNotePopover'
 import type { FolderDraftMode } from './components/MediaLibraryPane'
 import type { GeneratedTakeEntry } from './components/ResourceDockPane'
@@ -50,6 +52,8 @@ import {
 } from './shell/stages'
 import { useGlobalShortcuts } from './shell/useGlobalShortcuts'
 import { useStudioWorkspace } from './stages/useStudioWorkspace'
+import type { VideoPreviewTarget } from './stages/videoStageTypes'
+import type { TelaShowcaseStudioRequest } from '../../shared/telaShowcaseCatalog'
 import type { ProjectAuditReport } from './studio/studioTypes'
 import type {
   TimelineGenerativeInit,
@@ -64,6 +68,7 @@ import { useEditorShortcuts } from './hooks/useEditorShortcuts'
 import { useMagicChoreography } from './hooks/useMagicChoreography'
 import { useMediaAssets } from './hooks/useMediaAssets'
 import { useProjectTabs } from './hooks/useProjectTabs'
+import { ProjectSyncCoordinator, registerNativeSyncFlusher } from '../../shared/projectSyncCoordinator'
 import { findAvailableVideoTrack, useTimelineActions, type SharedClipClipboard } from './hooks/useTimelineActions'
 import {
   detectInitialLanguage,
@@ -80,6 +85,7 @@ import {
   canMergeClipsInProject,
   closeMainTrackGaps,
   createTimelineInProject,
+  defaultCaptionTrack,
   defaultColorGrade,
   defaultTextStyle,
   deleteTimelineInProject,
@@ -115,6 +121,7 @@ import {
   type UndoAmendMeta
 } from './types/project'
 import { WebGL2PreviewPresenter, type PreviewRenderBackend } from './utils/webglPreview'
+import { captionPresetStyle } from './components/captionLibraryModel'
 import {
   getResolvedShortcuts,
   loadShortcutOverrides,
@@ -316,6 +323,9 @@ const editStageLazy = createEagerLazy(() => loadEditStage().then((m) => ({ defau
 const EditStage = editStageLazy.Component
 const DeliverStage = React.lazy(() => loadDeliverStage().then((m) => ({ default: m.DeliverStage })))
 const MusicStage = React.lazy(() => loadMusicStage().then((m) => ({ default: m.MusicStage })))
+const VoiceCreatorStage = React.lazy(() => import('./stages/VoiceCreatorStage').then((m) => ({ default: m.VoiceCreatorStage })))
+const ImageStage = React.lazy(() => import('./stages/ImageStage').then((m) => ({ default: m.ImageStage })))
+const VideoStage = React.lazy(() => import('./stages/VideoStage').then((m) => ({ default: m.VideoStage })))
 const CommandPalette = React.lazy(() => loadCommandPalette().then((m) => ({ default: m.CommandPalette })))
 const AgentDownloadConfirmModal = React.lazy(() =>
   loadAgentDownloadConfirmModal().then((m) => ({ default: m.AgentDownloadConfirmModal }))
@@ -653,6 +663,12 @@ export function App(): React.ReactElement {
   const [shuttleRate, setShuttleRate] = useState<ShuttleRate>(0)
 
   const [showExport, setShowExport] = useState(false)
+  const [importReport, setImportReport] = useState<ProjectImportReport | null>(null)
+  const importReportOwnerKeyRef = useRef<string | null>(null)
+  const handleProjectImportReport = useCallback((report: ProjectImportReport) => {
+    importReportOwnerKeyRef.current = `${activeTabIdRef.current}|${projectPathRef.current}`
+    setImportReport(report)
+  }, [])
   const [showMcpModal, setShowMcpModal] = useState(false)
   const [showMagicBar, setShowMagicBar] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
@@ -668,6 +684,7 @@ export function App(): React.ReactElement {
   const [actionToast, setActionToast] = useState<ShellActionToast | null>(null)
   const actionToastTimerRef = useRef<number | null>(null)
   const [showCases, setShowCases] = useState(false)
+  const [showcasePreview, setShowcasePreview] = useState<VideoPreviewTarget | null>(null)
   const [showTranscriptPanel, setShowTranscriptPanel] = useState(false)
   const [showVersionsModal, setShowVersionsModal] = useState(false)
   const [showGalleryModal, setShowGalleryModal] = useState(false)
@@ -842,6 +859,9 @@ export function App(): React.ReactElement {
   // Monotonic local-edit version guard: strictly prevents stale Renderer snapshots from overwriting C++ McpEngine.
   const localSyncSeqRef = useRef(0)
   const syncedSeqRef = useRef(0)
+  const completedSyncSeqRef = useRef(0)
+  const projectSyncCoordinatorRef = useRef<ProjectSyncCoordinator | null>(null)
+  if (!projectSyncCoordinatorRef.current) projectSyncCoordinatorRef.current = new ProjectSyncCoordinator()
   const pendingMcpUiRef = useRef<Map<string, unknown>>(new Map())
   const prevRenderedUiRef = useRef<Record<string, unknown> | null>(null)
 
@@ -1321,6 +1341,32 @@ export function App(): React.ReactElement {
   const studioRef = useRef(studio)
   studioRef.current = studio
 
+  const importShowcase = useCallback(async (request: TelaShowcaseStudioRequest): Promise<string | null> => {
+    const imported = await studio.runAction<{ assetId?: string }>('import_asset', {
+      path: request.filePath,
+      kind: 'scene',
+      name: request.name,
+      prompt: request.prompt,
+      tags: request.tags
+    }, undefined, false)
+    if (!imported?.assetId) return ex.casesLoadFailed
+    await studio.runAction('set_studio_ui', { selectedAssetId: imported.assetId }, undefined, false)
+    if (request.targetSubMode === 'mode-upscale') studio.setUpscalePreselectAssetId(imported.assetId)
+    setShowcasePreview(request.kind === 'video' ? {
+      shotId: '',
+      takeId: '',
+      outputPath: request.filePath,
+      name: request.name,
+      prompt: request.prompt,
+      wallSec: 0,
+      width: request.width,
+      height: request.height,
+      durationSec: request.durationSec,
+      hasAudio: request.hasAudio
+    } : null)
+    return null
+  }, [ex.casesLoadFailed, studio])
+
   useEffect(() => {
     const off = window.directCut?.onModelQueue?.((q) => {
       if (q) setLocalModelQueue(q)
@@ -1525,8 +1571,29 @@ export function App(): React.ReactElement {
     showToast,
     onTabsPruned: () => pruneUnusedAssetCachesRef.current(),
     tabSwitchLockedRef,
-    autoSaveEnabled
+    autoSaveEnabled,
+    onImportReport: handleProjectImportReport,
+    onProjectContextChange: () => setImportReport(null),
+    onAutoSaveError: ({ kind, filePath, message }) => {
+      const target = kind === 'recovery' ? (language === 'zh-CN' ? '恢复快照' : 'Recovery snapshot') : (language === 'zh-CN' ? '自动保存' : 'Auto-save')
+      pushNotification(
+        language === 'zh-CN'
+          ? `${target}失败：${message}。请检查磁盘空间或另存工程（${filePath}）。`
+          : `${target} failed: ${message}. Check free disk space or save the project elsewhere (${filePath}).`,
+        'error',
+        8000
+      )
+    }
   })
+
+  const importReportContextKey = `${activeTabId}|${projectPath}`
+  useEffect(() => {
+    if (!importReport) return
+    if (importReportOwnerKeyRef.current !== importReportContextKey) {
+      setImportReport(null)
+      importReportOwnerKeyRef.current = null
+    }
+  }, [importReport, importReportContextKey])
 
   const recordMagicHistory = useCallback(
     (entry: MagicHistoryEntry) => {
@@ -1643,6 +1710,8 @@ export function App(): React.ReactElement {
     markDirty,
     paintPreviewAt,
     showToast,
+    onNavigateSubMode: selectSubMode,
+    onImportShowcase: importShowcase,
     onRecordHistory: recordMagicHistory
   })
 
@@ -1867,6 +1936,8 @@ export function App(): React.ReactElement {
         patch.stage === 'produce' ||
         patch.stage === 'edit' ||
         patch.stage === 'deliver' ||
+        patch.stage === 'image' ||
+        patch.stage === 'video' ||
         typeof patch.subview === 'string'
       ) {
         const st =
@@ -1875,12 +1946,16 @@ export function App(): React.ReactElement {
           patch.stage === 'compose' ||
           patch.stage === 'produce' ||
           patch.stage === 'edit' ||
-          patch.stage === 'deliver'
+          patch.stage === 'deliver' ||
+          patch.stage === 'image' ||
+          patch.stage === 'video'
             ? patch.stage
             : activeStageRef.current
         const sv = typeof patch.subview === 'string' ? patch.subview : ''
         let targetMode: ShellSubModeId | null = null
         if (st === 'start') targetMode = sv === 'adapt' ? 'mode-adapt' : 'mode-home'
+        else if (st === 'image') targetMode = sv === 'library' ? 'mode-image-library' : sv === 'history' || sv === 'image_history' ? 'mode-image-history' : 'mode-image'
+        else if (st === 'video') targetMode = sv === 'swap' ? 'mode-video-swap' : sv === 'library' ? 'mode-video-library' : sv === 'history' || sv === 'video_history' ? 'mode-video-history' : 'mode-video-create'
         else if (st === 'assets') {
           targetMode =
             sv === 'image'
@@ -1906,12 +1981,29 @@ export function App(): React.ReactElement {
         if (targetMode && !(editOnlyModeRef.current && (getStageDef(st).aiStage || isAiSubMode(targetMode)))) {
           pendingMcpUiRef.current.set('stage', st)
           selectSubModeRef.current(targetMode)
-          if (st === 'assets' || st === 'compose' || st === 'produce') {
+          if (st === 'assets' || st === 'compose' || st === 'produce' || st === 'image' || st === 'video') {
             void studioRef.current.ensureStudioLoaded().then(() => {
               void studioRef.current.refreshState()
               if (targetMode === 'mode-canvas') void studioRef.current.refreshCanvasGraph(false)
             })
           }
+        }
+      }
+      if (patch.showcase_preview && typeof patch.showcase_preview === 'object') {
+        const preview = patch.showcase_preview as Partial<VideoPreviewTarget>
+        if (typeof preview.outputPath === 'string' && preview.outputPath) {
+          setShowcasePreview({
+            shotId: '',
+            takeId: '',
+            outputPath: preview.outputPath,
+            name: typeof preview.name === 'string' ? preview.name : 'Tela Showcase',
+            prompt: typeof preview.prompt === 'string' ? preview.prompt : '',
+            wallSec: 0,
+            width: Number(preview.width) || 0,
+            height: Number(preview.height) || 0,
+            durationSec: Number(preview.durationSec) || 0,
+            hasAudio: preview.hasAudio === true
+          })
         }
       }
       if (typeof patch.selected_shot_id === 'string' && patch.selected_shot_id) {
@@ -2127,12 +2219,27 @@ export function App(): React.ReactElement {
       syncThrottleTimerRef.current = null
     }
     if (!window.directCut) return
-    if (localSyncSeqRef.current === syncedSeqRef.current) return
-    syncedSeqRef.current = localSyncSeqRef.current
-    const json = serializeRoomDocument(projectRef.current)
-    await window.directCut.syncProject(json, projectTitleRef.current, projectPathRef.current)
+    const coord = projectSyncCoordinatorRef.current!
+    await coord.flush(
+      () => localSyncSeqRef.current,
+      () => ({
+        json: serializeRoomDocument(projectRef.current),
+        title: projectTitleRef.current,
+        filePath: projectPathRef.current
+      }),
+      (json, title, filePath) => window.directCut!.syncProject(json, title, filePath),
+      (seq) => {
+        completedSyncSeqRef.current = Math.max(completedSyncSeqRef.current, seq)
+        syncedSeqRef.current = Math.max(syncedSeqRef.current, seq)
+      }
+    )
     void paintPreviewAt(playheadRef.current)
   }, [paintPreviewAt, projectPathRef, projectTitleRef])
+
+  useEffect(() => {
+    registerNativeSyncFlusher(flushSyncProjectToNative)
+    return () => registerNativeSyncFlusher(null)
+  }, [flushSyncProjectToNative])
 
   // Bidirectional Desktop MCP RPC handler for multi-tab management (#68) & 60-shortcut registry (#71)
   useEffect(() => {
@@ -2389,16 +2496,25 @@ export function App(): React.ReactElement {
     if (localSyncSeqRef.current === syncedSeqRef.current) {
       if (!initialPristineSyncRef.current && localSyncSeqRef.current === 0) {
         initialPristineSyncRef.current = true
-        const json = serializeRoomDocument(projectRef.current)
-        void window.directCut
-          .syncProject(json, projectTitleRef.current, projectPathRef.current, true)
+        void projectSyncCoordinatorRef.current!
+          .syncPristine(
+            () => localSyncSeqRef.current,
+            () => ({
+              json: serializeRoomDocument(projectRef.current),
+              title: projectTitleRef.current,
+              filePath: projectPathRef.current
+            }),
+            (json, title, filePath, pristine) => window.directCut!.syncProject(json, title, filePath, pristine)
+          )
           .then(() => {
+            completedSyncSeqRef.current = Math.max(completedSyncSeqRef.current, localSyncSeqRef.current)
             if (!isPlayingRef.current) {
               const t = playheadRef.current
               lastPaintedPreviewKeyRef.current = { project: projectRef.current, playhead: t, seq: localSyncSeqRef.current }
               void paintPreviewAt(t)
             }
           })
+          .catch(() => undefined)
         return
       }
       if (isPlayingRef.current) return
@@ -2416,12 +2532,12 @@ export function App(): React.ReactElement {
       if (syncThrottleTimerRef.current === null) {
         syncThrottleTimerRef.current = window.setTimeout(() => {
           syncThrottleTimerRef.current = null
-          void flushSyncProjectToNative()
+          void flushSyncProjectToNative().catch(() => undefined)
         }, LIVE_SYNC_THROTTLE_MS)
       }
       return
     }
-    void flushSyncProjectToNative()
+    void flushSyncProjectToNative().catch(() => undefined)
   }, [project, projectTitle, projectPath, paintPreviewAt, flushSyncProjectToNative])
 
   useEffect(() => {
@@ -2457,28 +2573,61 @@ export function App(): React.ReactElement {
     return () => window.clearTimeout(timer)
   }, [searchQuery, project.assets.length])
 
-  const seekTo = useCallback(
-    (timeSec: number, scrubAudio = false) => {
-      const clamped = Math.max(0, Math.min(Math.max(0.1, projectDuration(projectRef.current)), timeSec))
-      playheadRef.current = clamped
+  const seekPlaybackPosition = useCallback(
+    (timeSec: number, opts?: { scrubAudio?: boolean; clampToDuration?: boolean }): number => {
+      const scrubAudio = Boolean(opts?.scrubAudio)
+      const rawTime = Number.isFinite(timeSec) ? timeSec : 0
+      const target =
+        opts?.clampToDuration === false
+          ? Math.max(0, rawTime)
+          : Math.max(0, Math.min(Math.max(0.1, projectDuration(projectRef.current)), rawTime))
+      playheadRef.current = target
+      setUiPlayhead(target)
       timelineRef.current?.invalidateDynamic()
-      updateReadout(clamped, 0, 0)
+      updateReadout(target, 0, 0)
       revealTimelineTarget({
-        timeSec: clamped,
+        timeSec: target,
         mode: scrubAudio ? 'page' : 'center',
         forceVertical: !scrubAudio
       })
-      void window.directCut?.audioControl('seek', clamped)
+      void window.directCut?.audioControl('seek', target)
       if (scrubAudio && audioScrubOnRef.current && !isPlaying) {
-        void window.directCut?.audioControl('scrub', clamped).then((snap) => {
+        void window.directCut?.audioControl('scrub', target).then((snap) => {
           if (snap) paintPerTrackLedMeters(snap.tracks)
         })
       } else if (!isPlaying) {
         paintPerTrackLedMeters(null)
       }
-      void paintPreviewAt(clamped)
+      void paintPreviewAt(target)
+      return target
     },
     [isPlaying, paintPreviewAt, revealTimelineTarget, updateReadout]
+  )
+
+  const seekTo = useCallback(
+    (timeSec: number, scrubAudio = false) => {
+      seekPlaybackPosition(timeSec, { scrubAudio })
+    },
+    [seekPlaybackPosition]
+  )
+
+  const handleLocateImportWarning = useCallback(
+    async (location: ImportWarningLocation): Promise<boolean> => {
+      try {
+        selectSubMode('mode-edit-timeline')
+        if (location.kind === 'clip') {
+          selectSingleClip(location.clipId)
+        }
+        const target = seekPlaybackPosition(location.timeSec, { clampToDuration: false })
+        const api = window.directStudio
+        if (!api?.callTool) return false
+        const res = await api.callTool('playback', { action: 'seek', time: target })
+        return Boolean(res && res.ok === true)
+      } catch {
+        return false
+      }
+    },
+    [seekPlaybackPosition, selectSingleClip, selectSubMode]
   )
 
   const mutateProject = useCallback(
@@ -3885,6 +4034,35 @@ export function App(): React.ReactElement {
       } else if (stage === 'music') {
         const btn = document.querySelector<HTMLButtonElement>('[data-testid="music-foot-timeline-btn"]')
         if (btn && !btn.disabled) btn.click()
+      } else if (stage === 'voice') {
+        const btn = document.querySelector<HTMLButtonElement>('[data-testid="btn-voice-create-preview"]')
+        if (btn && !btn.disabled) btn.click()
+      } else if (stage === 'image') {
+        if (activeSubMode !== 'mode-image') selectSubMode('mode-image')
+        const deadline = Date.now() + 8000
+        const tryGenerate = () => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="btn-image-studio-generate"]')
+          if (btn && !btn.disabled) {
+            btn.click()
+            return
+          }
+          if (Date.now() < deadline) window.setTimeout(tryGenerate, 200)
+        }
+        window.setTimeout(tryGenerate, activeSubMode === 'mode-image' ? 0 : 200)
+      } else if (stage === 'video') {
+        const swapMode = activeSubMode === 'mode-video-swap'
+        if (!swapMode && activeSubMode !== 'mode-video-create') selectSubMode('mode-video-create')
+        const deadline = Date.now() + 8000
+        const buttonTestId = swapMode ? 'btn-video-swap-generate' : 'btn-video-generate'
+        const tryGenerateVideo = () => {
+          const btn = document.querySelector<HTMLButtonElement>(`[data-testid="${buttonTestId}"]`)
+          if (btn && !btn.disabled) {
+            btn.click()
+            return
+          }
+          if (Date.now() < deadline) window.setTimeout(tryGenerateVideo, 200)
+        }
+        window.setTimeout(tryGenerateVideo, swapMode || activeSubMode === 'mode-video-create' ? 0 : 200)
       }
     },
     [activeSubMode, createNewTab, editOnlyMode, importFiles, selectSubMode, studio]
@@ -4321,27 +4499,15 @@ export function App(): React.ReactElement {
       const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === presetId)
       if (!preset) return
       mutateProject((prev) => {
-        if (!prev.captions) return prev
+        const captions = prev.captions ?? defaultCaptionTrack()
         return {
           ...prev,
           captions: {
-            ...prev.captions,
+            ...captions,
+            hidden: false,
             style: {
-              ...prev.captions.style,
-              preset: preset.id,
-              size: preset.size,
-              y: preset.y,
-              highlight: preset.highlight,
-              textColor: { ...preset.textColor },
-              highlightColor: { ...preset.highlightColor },
-              outline: preset.outline,
-              outlineWidth: preset.outlineWidth,
-              outlineColor: { ...preset.outlineColor },
-              ...(preset.pillBg
-                ? { pillBg: true, pillColor: { ...preset.pillColor }, pillRadius: preset.pillRadius }
-                : { pillBg: undefined, pillColor: undefined, pillRadius: undefined }),
-              motion: preset.motion === 'none' ? undefined : preset.motion,
-              anchor: preset.anchor
+              ...captions.style,
+              ...captionPresetStyle(preset)
             }
           }
         }
@@ -5059,6 +5225,7 @@ export function App(): React.ReactElement {
 
   return (
     <>
+      <div data-ui-playhead={uiPlayhead} style={{ display: 'contents' }}>
       <AppShell
         actionToast={actionToast}
         onDragOver={(e) => {
@@ -5316,7 +5483,7 @@ export function App(): React.ReactElement {
               caseLoadingId={caseLoadingId}
               caseLoadingMode={caseLoadingMode}
               onLoadCase={(item, mode) => {
-                selectSubMode('mode-edit-timeline')
+                if (item.source !== 'tela') selectSubMode('mode-edit-timeline')
                 void handleLoadCase(item, mode)
               }}
               onImportDemoPack={() => {
@@ -5341,6 +5508,8 @@ export function App(): React.ReactElement {
               }}
               onNavigateSubMode={selectSubMode}
               onOpenTelaSettings={openTelaSettings}
+              onImportAudioToTimeline={importAudioToTimeline}
+              onApplyRoomJson={applyReturnedRoomJson}
               onNotify={(msg, err) => pushNotification(msg, err ? 'error' : 'info')}
             />
           </Suspense>
@@ -5469,6 +5638,55 @@ export function App(): React.ReactElement {
                 }
               }}
               onOpenVoiceStudio={() => selectSubMode('mode-voice')}
+              onImportAudioToTimeline={importAudioToTimeline}
+            />
+          </Suspense>
+        )}
+
+        {/* Stage: Dedicated Image Generation, Editing & Image Library */}
+        {activeStage === 'image' && !editOnlyMode && (
+          <Suspense fallback={STAGE_LOADING_FALLBACK}>
+            <ImageStage
+              language={language}
+              subMode={activeSubMode}
+              studio={studio}
+              onNavigateSubMode={selectSubMode}
+              onOpenTelaSettings={openTelaSettings}
+              onOpenModelDownload={openModelDownload}
+              onImportImageToTimeline={importAudioToTimeline}
+              onNotify={(msg, err) => pushNotification(msg, err ? 'error' : 'info')}
+            />
+          </Suspense>
+        )}
+
+        {/* Stage: Dedicated Video Generation, Library & History */}
+        {activeStage === 'video' && !editOnlyMode && (
+          <Suspense fallback={STAGE_LOADING_FALLBACK}>
+            <VideoStage
+              language={language}
+              subMode={activeSubMode}
+              studio={studio}
+              showcasePreview={showcasePreview}
+              onNavigateSubMode={selectSubMode}
+              onOpenTelaSettings={openTelaSettings}
+              onOpenModelDownload={openModelDownload}
+              onSendVideoToTimeline={importAudioToTimeline}
+              onOpenProduceWorkbench={() => selectSubMode('mode-video')}
+              onNotify={(msg, err) => pushNotification(msg, err ? 'error' : 'info')}
+            />
+          </Suspense>
+        )}
+
+        {/* Stage 8: Dedicated Voice Creator & Personal Voice Library */}
+        {activeStage === 'voice' && !editOnlyMode && (
+          <Suspense fallback={STAGE_LOADING_FALLBACK}>
+            <VoiceCreatorStage
+              language={language}
+              assets={studio.assets}
+              shots={studio.shots}
+              onOpenSettings={() => openTelaSettingsSubTab('storage')}
+              onRefreshState={studio.refreshState}
+              onNotify={(msg, err) => pushNotification(msg, err ? 'error' : 'info')}
               onImportAudioToTimeline={importAudioToTimeline}
             />
           </Suspense>
@@ -5899,6 +6117,7 @@ export function App(): React.ReactElement {
             onApplyTransition: handleApplyGalleryTransition,
             onApplyLook: handleApplyGalleryLook,
             onApplyLayout: (layoutId) => void handleApplyNamedLayout(layoutId),
+            onApplyCaptionPreset: handleQuickSelectCaptionPreset,
             onApplyTextAnimation: handleApplyGalleryTextAnimation,
             onApplyMotion: (motion) => updateSelectedClip({ motion }),
             onAddShape: (shapeKind) => handleAddShape(shapeKind),
@@ -5910,6 +6129,7 @@ export function App(): React.ReactElement {
           </Suspense>
         )}
       </AppShell>
+      </div>
 
       {commandPaletteOpen && (
         <Suspense fallback={null}>
@@ -6227,6 +6447,9 @@ export function App(): React.ReactElement {
         studioHealthReport={studioHealthReport}
         showExport={showExport}
         setShowExport={setShowExport}
+        importReport={importReport}
+        onCloseImportReport={() => setImportReport(null)}
+        onLocateImportWarning={handleLocateImportWarning}
         showMcpModal={showMcpModal}
         setShowMcpModal={setShowMcpModal}
         mcpStatus={mcpStatus}

@@ -2,7 +2,9 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 #include "mcp_internal.hpp"
+#include "directcut/capcut_import.hpp"
 #include "directstudio/studio_mcp_engine.hpp"
+#include <iomanip>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -468,6 +470,518 @@ namespace directcut {
 
 using namespace mcp_detail;
 
+namespace {
+
+double caption_override_end_at(const std::vector<CaptionOverride>& overrides, size_t index) {
+    const auto& ov = overrides.at(index);
+    if (ov.end.has_value()) return *ov.end;
+    if (index + 1 < overrides.size()) return std::min(ov.time + 10.0, overrides[index + 1].time);
+    return ov.time + 3.5;
+}
+
+void ensure_caption_override_ids(std::vector<CaptionOverride>& overrides) {
+    std::set<std::string> used;
+    for (size_t index = 0; index < overrides.size(); ++index) {
+        auto& ov = overrides[index];
+        if (!ov.id.has_value() || ov.id->empty() || used.count(*ov.id)) {
+            std::ostringstream legacy;
+            legacy << "override:" << index << ":" << std::fixed << std::setprecision(3) << ov.time;
+            std::string id = legacy.str();
+            if (used.count(id)) {
+                do { id = "cap_" + generate_uuid(); } while (used.count(id));
+            }
+            ov.id = id;
+        }
+        used.insert(*ov.id);
+    }
+}
+
+size_t caption_override_index(const std::vector<CaptionOverride>& overrides, const std::string& id) {
+    for (size_t i = 0; i < overrides.size(); ++i) {
+        if (overrides[i].id.has_value() && *overrides[i].id == id) return i;
+    }
+    return overrides.size();
+}
+
+std::set<std::string> requested_caption_override_ids(const nlohmann::json& args) {
+    std::set<std::string> ids;
+    if (args.contains("overrideIds") && args.at("overrideIds").is_array()) {
+        for (const auto& item : args.at("overrideIds")) {
+            if (item.is_string()) ids.insert(item.get<std::string>());
+        }
+    }
+    if (args.contains("overrideId") && args.at("overrideId").is_string()) {
+        ids.insert(trim_str(args.at("overrideId").get<std::string>()));
+    }
+    return ids;
+}
+
+void validate_caption_words(const CaptionOverride& override) {
+    if (!override.words.has_value()) return;
+    for (const auto& word : *override.words) {
+        if (!std::isfinite(word.start) || !std::isfinite(word.end) ||
+            word.start < override.time - 1e-6 || word.end <= word.start ||
+            (override.end.has_value() && word.end > *override.end + 1e-6)) {
+            throw ToolError("Caption words must stay inside their override display interval.");
+        }
+        if (word.text.empty()) throw ToolError("Caption word text cannot be empty.");
+        if (word.font_weight.has_value() && (*word.font_weight < 100 || *word.font_weight > 900)) {
+            throw ToolError("Caption word fontWeight must be 100..900.");
+        }
+        if (word.font_scale.has_value() &&
+            (!std::isfinite(*word.font_scale) || *word.font_scale < 0.5 || *word.font_scale > 2.0)) {
+            throw ToolError("Caption word fontScale must be 0.5..2.0.");
+        }
+    }
+}
+
+void apply_caption_words_payload(CaptionOverride& override, const nlohmann::json& args) {
+    if (!args.contains("words")) return;
+    if (!args.at("words").is_array()) throw ToolError("Caption words must be an array.");
+    std::vector<CaptionWord> words;
+    for (const auto& item : args.at("words")) words.push_back(caption_word_from_json(item));
+    if (words.empty()) override.words.reset();
+    else override.words = std::move(words);
+    validate_caption_words(override);
+}
+
+uint32_t caption_utf16_units_in(const std::string& text, size_t byte_limit = std::string::npos) {
+    const size_t limit = std::min(byte_limit, text.size());
+    uint32_t units = 0;
+    for (size_t i = 0; i < limit;) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        uint32_t cp = lead;
+        size_t width = 1;
+        if ((lead & 0xE0u) == 0xC0u && i + 1 < limit) {
+            cp = ((lead & 0x1Fu) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3Fu); width = 2;
+        } else if ((lead & 0xF0u) == 0xE0u && i + 2 < limit) {
+            cp = ((lead & 0x0Fu) << 12) | ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(text[i + 2]) & 0x3Fu); width = 3;
+        } else if ((lead & 0xF8u) == 0xF0u && i + 3 < limit) {
+            cp = ((lead & 0x07u) << 18) | ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(text[i + 2]) & 0x3Fu) << 6) | (static_cast<unsigned char>(text[i + 3]) & 0x3Fu);
+            width = 4;
+        }
+        units += cp > 0xFFFFu ? 2u : 1u;
+        i += width;
+    }
+    return units;
+}
+
+size_t caption_leading_trim_bytes(const std::string& s) {
+    const size_t pos = s.find_first_not_of(" \t\r\n");
+    return pos == std::string::npos ? s.size() : pos;
+}
+
+std::vector<CaptionStyleRange> remap_caption_style_ranges(
+    const std::vector<CaptionStyleRange>& src, uint32_t src_lo, uint32_t src_hi, uint32_t dst_lo_for_src_lo) {
+    std::vector<CaptionStyleRange> out;
+    for (const auto& r : src) {
+        if (r.start >= r.end || r.end <= src_lo || r.start >= src_hi) continue;
+        const uint32_t lo = std::max(r.start, src_lo);
+        const uint32_t hi = std::min(r.end, src_hi);
+        if (lo >= hi) continue;
+        CaptionStyleRange mapped = r;
+        mapped.start = dst_lo_for_src_lo + (lo - src_lo);
+        mapped.end = dst_lo_for_src_lo + (hi - src_lo);
+        out.push_back(std::move(mapped));
+    }
+    return out;
+}
+
+struct CaptionMergeEffectiveBase {
+    RGBA text_color = RGBA::white();
+    int font_weight = 400;
+};
+
+CaptionMergeEffectiveBase caption_merge_effective_base(const CaptionStyle& st, bool portrait) {
+    const auto preset = resolve_caption_preset(st.preset.value_or("default"));
+    CaptionMergeEffectiveBase eff;
+    eff.text_color = st.text_color.value_or(preset.text_color);
+    const int preset_fw = portrait && preset.portrait_font_weight > 0 ? preset.portrait_font_weight : preset.font_weight;
+    if (st.font_weight.has_value()) {
+        eff.font_weight = std::clamp(*st.font_weight, 100, 900);
+    } else if (preset_fw > 0) {
+        eff.font_weight = std::clamp(preset_fw, 100, 900);
+    } else {
+        eff.font_weight = preset.bold ? 700 : 400;
+    }
+    return eff;
+}
+
+nlohmann::json apply_caption_override_edit(Project& project, const nlohmann::json& args) {
+    if (!project.captions.has_value() || project.captions->overrides.empty()) {
+        throw ToolError("No caption overrides to edit.");
+    }
+    auto& overrides = project.captions->overrides;
+    ensure_caption_override_ids(overrides);
+    const std::string operation = to_lower(trim_str(args.value("operation", "")));
+    const auto ids = requested_caption_override_ids(args);
+    for (const auto& id : ids) {
+        if (caption_override_index(overrides, id) == overrides.size()) {
+            throw ToolError("Unknown caption override id: " + id);
+        }
+    }
+    int changed = 0;
+    int replacement_count = 0;
+    nlohmann::json style_warnings = nlohmann::json::array();
+
+    if (operation == "find_replace") {
+        const std::string find = args.value("find", "");
+        const std::string replace = args.value("replace", "");
+        if (find.empty()) throw ToolError("find_replace requires a non-empty find string.");
+        const bool case_sensitive = args.value("caseSensitive", true);
+        const std::string needle = case_sensitive ? find : to_lower(find);
+        for (auto& ov : overrides) {
+            if (!ids.empty() && !ids.count(*ov.id)) continue;
+            const std::string original = ov.text;
+            std::string text = original;
+            size_t pos = 0;
+            while (true) {
+                const std::string haystack = case_sensitive ? text : to_lower(text);
+                pos = haystack.find(needle, pos);
+                if (pos == std::string::npos) break;
+                text.replace(pos, find.size(), replace);
+                pos += replace.size();
+                ++replacement_count;
+            }
+            if (text != original) {
+                if (trim_str(text).empty()) throw ToolError("Caption text cannot be empty after replacement.");
+                ov.text = std::move(text);
+                ov.words.reset();
+                ov.style_ranges.clear();
+                ++changed;
+            }
+        }
+    } else if (operation == "retime") {
+        const double delta = opt_num(args, "deltaSec").value_or(0.0);
+        if (!std::isfinite(delta)) throw ToolError("retime deltaSec must be finite.");
+        for (auto& ov : overrides) {
+            if (!ids.empty() && !ids.count(*ov.id)) continue;
+            ov.time = std::max(0.0, ov.time + delta);
+            if (ov.end.has_value()) ov.end = std::max(0.0, *ov.end + delta);
+            if (ov.words.has_value()) {
+                for (auto& word : *ov.words) {
+                    word.start = std::max(0.0, word.start + delta);
+                    word.end = std::max(0.0, word.end + delta);
+                }
+            }
+            ++changed;
+        }
+    } else if (operation == "split") {
+        if (ids.size() != 1) throw ToolError("split requires exactly one overrideId.");
+        const size_t index = caption_override_index(overrides, *ids.begin());
+        auto& ov = overrides[index];
+        const double split_time = opt_num(args, "splitTime").value_or(std::numeric_limits<double>::quiet_NaN());
+        const double original_end = caption_override_end_at(overrides, index);
+        if (!std::isfinite(split_time) || split_time <= ov.time || split_time >= original_end) {
+            throw ToolError("splitTime must be inside the caption display interval.");
+        }
+        std::string left;
+        std::string right;
+        size_t split_prefix_bytes = 0;
+        const std::string split_text = args.value("splitText", "");
+        if (!split_text.empty()) {
+            if (ov.text.rfind(split_text, 0) != 0) throw ToolError("splitText must be a non-empty prefix of the caption.");
+            split_prefix_bytes = split_text.size();
+            left = trim_str(split_text);
+            right = trim_str(ov.text.substr(split_text.size()));
+        } else {
+            const auto chars = dp_split_utf8_chars(ov.text);
+            if (chars.size() < 2) throw ToolError("Caption needs at least two characters to split.");
+            const double ratio = (split_time - ov.time) / (original_end - ov.time);
+            const size_t left_count = std::clamp<size_t>(static_cast<size_t>(std::floor(chars.size() * ratio)), 1, chars.size() - 1);
+            for (size_t i = 0; i < chars.size(); ++i) {
+                if (i < left_count) {
+                    left += chars[i];
+                    split_prefix_bytes += chars[i].size();
+                } else {
+                    right += chars[i];
+                }
+            }
+            left = trim_str(left);
+            right = trim_str(right);
+        }
+        if (left.empty() || right.empty()) throw ToolError("split must produce two non-empty captions.");
+        const std::string raw_left = ov.text.substr(0, split_prefix_bytes);
+        const std::string raw_right = ov.text.substr(split_prefix_bytes);
+        const uint32_t left_lo = caption_utf16_units_in(raw_left, caption_leading_trim_bytes(raw_left));
+        const uint32_t left_hi = left_lo + caption_utf16_units_in(left);
+        const uint32_t right_lo = caption_utf16_units_in(ov.text, split_prefix_bytes + caption_leading_trim_bytes(raw_right));
+        const uint32_t right_hi = right_lo + caption_utf16_units_in(right);
+        auto left_ranges = remap_caption_style_ranges(ov.style_ranges, left_lo, left_hi, 0);
+        auto right_ranges = remap_caption_style_ranges(ov.style_ranges, right_lo, right_hi, 0);
+        std::optional<std::vector<CaptionWord>> left_words;
+        std::optional<std::vector<CaptionWord>> right_words;
+        if (ov.words.has_value()) {
+            left_words = std::vector<CaptionWord>{};
+            right_words = std::vector<CaptionWord>{};
+            bool crosses_split = false;
+            for (const auto& word : *ov.words) {
+                if (word.start < split_time && word.end > split_time) crosses_split = true;
+                if (word.end <= split_time) left_words->push_back(word);
+                if (word.start >= split_time) right_words->push_back(word);
+            }
+            if (crosses_split || left_words->empty() || right_words->empty()) {
+                left_words.reset();
+                right_words.reset();
+            }
+        }
+        CaptionOverride second = ov;
+        second.id.reset();
+        second.time = split_time;
+        second.text = std::move(right);
+        second.words = std::move(right_words);
+        second.style_ranges = std::move(right_ranges);
+        ov.end = split_time;
+        ov.text = std::move(left);
+        ov.words = std::move(left_words);
+        ov.style_ranges = std::move(left_ranges);
+        overrides.insert(overrides.begin() + static_cast<std::ptrdiff_t>(index + 1), std::move(second));
+        ensure_caption_override_ids(overrides);
+        changed = 2;
+    } else if (operation == "merge") {
+        if (ids.size() < 2) throw ToolError("merge requires at least two consecutive overrideIds.");
+        std::vector<size_t> indices;
+        for (const auto& id : ids) indices.push_back(caption_override_index(overrides, id));
+        std::sort(indices.begin(), indices.end());
+        for (size_t i = 1; i < indices.size(); ++i) {
+            if (indices[i] == indices[i - 1]) throw ToolError("merge overrideIds must be unique.");
+            if (indices[i] != indices[i - 1] + 1) throw ToolError("merge requires consecutive captions in timeline order.");
+        }
+        const size_t first = indices.front();
+        const size_t last = indices.back();
+        const std::string joiner = args.value("joiner", " ");
+        std::string text;
+        uint32_t merged_units = 0;
+        std::vector<CaptionStyleRange> merged_ranges;
+        const CaptionStyle merged_base = overrides[first].style.value_or(project.captions->style);
+        const bool merge_portrait = project.width < project.height;
+        const auto merged_eff = caption_merge_effective_base(merged_base, merge_portrait);
+        for (size_t i = first; i <= last; ++i) {
+            const std::string part = trim_str(overrides[i].text);
+            if (part.empty()) continue;
+            if (!text.empty()) {
+                text += joiner;
+                merged_units += caption_utf16_units_in(joiner);
+            }
+            const std::string& raw_part = overrides[i].text;
+            const uint32_t part_src_lo = caption_utf16_units_in(raw_part, caption_leading_trim_bytes(raw_part));
+            const uint32_t part_units = caption_utf16_units_in(part);
+            const uint32_t seg_start = merged_units;
+            text += part;
+            merged_units += part_units;
+            const uint32_t seg_end = merged_units;
+
+            const CaptionStyle part_base = overrides[i].style.value_or(project.captions->style);
+            const auto part_eff = caption_merge_effective_base(part_base, merge_portrait);
+            const bool color_diff = part_eff.text_color != merged_eff.text_color;
+            const bool fw_diff = part_eff.font_weight != merged_eff.font_weight;
+            const bool size_diff = std::abs(part_base.size - merged_base.size) > 1e-6;
+            const bool font_diff = part_base.font_name != merged_base.font_name;
+            std::optional<CaptionStyleRange> base_span_opt;
+            if (color_diff || fw_diff || size_diff || font_diff) {
+                CaptionStyleRange base_span;
+                base_span.start = seg_start;
+                base_span.end = seg_end;
+                if (color_diff) base_span.color = part_eff.text_color;
+                if (fw_diff) base_span.font_weight = part_eff.font_weight;
+                if (size_diff) {
+                    const double raw_ratio = part_base.size / std::max(1.0, merged_base.size);
+                    const double clamped_ratio = std::clamp(raw_ratio, 0.25, 4.0);
+                    base_span.font_scale = clamped_ratio;
+                    if (std::abs(raw_ratio - clamped_ratio) > 1e-9) {
+                        std::ostringstream rmsg;
+                        rmsg << "Merged segment " << (i - first) << " fontScale ratio " << raw_ratio
+                             << " was clamped to [0.25, 4.0] (" << clamped_ratio << "); segment size ratio is approximate.";
+                        style_warnings.push_back(rmsg.str());
+                    }
+                }
+                if (font_diff && part_base.font_name.has_value() && !part_base.font_name->empty()) {
+                    base_span.font_name = part_base.font_name;
+                }
+                base_span_opt = base_span;
+                if (font_diff && !part_base.font_name.has_value()) {
+                    style_warnings.push_back("Merged segment " + std::to_string(i - first) +
+                        " inherits default font family while merged base has an explicit fontName; font family for that segment is approximate.");
+                }
+            }
+
+            auto part_ranges = remap_caption_style_ranges(overrides[i].style_ranges, part_src_lo, part_src_lo + part_units, seg_start);
+            std::vector<uint32_t> cuts{seg_start, seg_end};
+            if (base_span_opt) {
+                cuts.push_back(base_span_opt->start);
+                cuts.push_back(base_span_opt->end);
+            }
+            for (const auto& pr : part_ranges) {
+                cuts.push_back(std::clamp(pr.start, seg_start, seg_end));
+                cuts.push_back(std::clamp(pr.end, seg_start, seg_end));
+            }
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            auto merge_range_fields = [](CaptionStyleRange& dst, const CaptionStyleRange& src) {
+                if (src.color.has_value()) dst.color = src.color;
+                if (src.font_weight.has_value()) dst.font_weight = src.font_weight;
+                if (src.font_scale.has_value()) dst.font_scale = src.font_scale;
+                if (src.font_name.has_value()) dst.font_name = src.font_name;
+            };
+            for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
+                const uint32_t lo = cuts[ci];
+                const uint32_t hi = cuts[ci + 1];
+                if (lo >= hi) continue;
+                CaptionStyleRange combined;
+                combined.start = lo;
+                combined.end = hi;
+                if (base_span_opt && base_span_opt->start <= lo && hi <= base_span_opt->end) {
+                    merge_range_fields(combined, *base_span_opt);
+                }
+                for (const auto& pr : part_ranges) {
+                    if (pr.start <= lo && hi <= pr.end) merge_range_fields(combined, pr);
+                }
+                const bool has_any = combined.color.has_value() || combined.font_weight.has_value() ||
+                    combined.font_scale.has_value() || combined.font_name.has_value();
+                if (!has_any) continue;
+                if (!merged_ranges.empty() && merged_ranges.back().end == lo &&
+                    merged_ranges.back().color == combined.color &&
+                    merged_ranges.back().font_weight == combined.font_weight &&
+                    merged_ranges.back().font_scale == combined.font_scale &&
+                    merged_ranges.back().font_name == combined.font_name) {
+                    merged_ranges.back().end = hi;
+                } else {
+                    merged_ranges.push_back(std::move(combined));
+                }
+            }
+
+            std::vector<std::string> unmapped;
+            if (part_base.outline != merged_base.outline ||
+                (part_base.outline && part_base.outline_width != merged_base.outline_width) ||
+                part_base.outline_color != merged_base.outline_color) unmapped.push_back("outline");
+            if (std::abs(part_base.y - merged_base.y) > 1e-6) unmapped.push_back("y");
+            if (part_base.preset != merged_base.preset) unmapped.push_back("preset");
+            if (part_base.pill_bg != merged_base.pill_bg) unmapped.push_back("pillBg");
+            if (part_base.motion != merged_base.motion) unmapped.push_back("motion");
+            if (part_base.anchor != merged_base.anchor) unmapped.push_back("anchor");
+            if (part_base.shadow != merged_base.shadow) unmapped.push_back("shadow");
+            if (part_base.letter_spacing != merged_base.letter_spacing) unmapped.push_back("letterSpacing");
+            if (part_base.highlight != merged_base.highlight) unmapped.push_back("highlight");
+            if (part_base.highlight_color != merged_base.highlight_color) unmapped.push_back("highlightColor");
+            if (part_base.pill_color != merged_base.pill_color) unmapped.push_back("pillColor");
+            if (part_base.pill_radius != merged_base.pill_radius) unmapped.push_back("pillRadius");
+            if (part_base.bilingual_enabled != merged_base.bilingual_enabled) unmapped.push_back("bilingualEnabled");
+            if (part_base.bilingual_lines != merged_base.bilingual_lines) unmapped.push_back("bilingualLines");
+            if (part_base.bilingual_scale != merged_base.bilingual_scale) unmapped.push_back("bilingualScale");
+            if (!unmapped.empty()) {
+                std::string list;
+                for (size_t k = 0; k < unmapped.size(); ++k) {
+                    if (k > 0) list += ",";
+                    list += unmapped[k];
+                }
+                style_warnings.push_back("Merged segment " + std::to_string(i - first) +
+                    " has differing base style attributes not representable in styleRanges (" + list +
+                    "); merged base keeps first caption values for those attributes instead of silently misapplying them per character.");
+            }
+        }
+        if (text.empty()) throw ToolError("merge cannot produce an empty caption.");
+        auto& target = overrides[first];
+        std::optional<std::vector<CaptionWord>> merged_words = std::vector<CaptionWord>{};
+        for (size_t i = first; i <= last; ++i) {
+            if (!overrides[i].words.has_value()) {
+                merged_words.reset();
+                break;
+            }
+            merged_words->insert(merged_words->end(), overrides[i].words->begin(), overrides[i].words->end());
+        }
+        target.end = caption_override_end_at(overrides, last);
+        target.text = std::move(text);
+        target.words = std::move(merged_words);
+        target.style_ranges = std::move(merged_ranges);
+        overrides.erase(overrides.begin() + static_cast<std::ptrdiff_t>(first + 1),
+                        overrides.begin() + static_cast<std::ptrdiff_t>(last + 1));
+        changed = 1;
+    } else if (operation == "style_words") {
+        if (ids.size() != 1) throw ToolError("style_words requires exactly one overrideId.");
+        auto& override = overrides[caption_override_index(overrides, *ids.begin())];
+        if (!override.words.has_value() || override.words->empty()) {
+            throw ToolError("style_words requires real word timings on the selected override.");
+        }
+        if (!args.contains("wordColor") && !args.contains("fontWeight") && !args.contains("fontScale")) {
+            throw ToolError("style_words requires wordColor, fontWeight or fontScale.");
+        }
+        std::vector<size_t> indices;
+        if (args.contains("wordIndex")) {
+            if (!args.at("wordIndex").is_number_integer()) throw ToolError("wordIndex must be a non-negative integer.");
+            const int index = args.at("wordIndex").get<int>();
+            if (index < 0 || static_cast<size_t>(index) >= override.words->size()) {
+                throw ToolError("wordIndex is outside the timed word list.");
+            }
+            indices.push_back(static_cast<size_t>(index));
+        } else {
+            for (size_t index = 0; index < override.words->size(); ++index) indices.push_back(index);
+        }
+        for (const size_t index : indices) {
+            auto& word = (*override.words)[index];
+            if (args.contains("wordColor")) {
+                if (args.at("wordColor").is_null() || args.at("wordColor") == "") word.color.reset();
+                else if (auto color = parse_hex_color(args.at("wordColor"))) word.color = *color;
+                else throw ToolError("wordColor must be #RRGGBBAA.");
+            }
+            if (args.contains("fontWeight")) {
+                if (args.at("fontWeight").is_null()) word.font_weight.reset();
+                else {
+                    if (!args.at("fontWeight").is_number_integer()) throw ToolError("fontWeight must be an integer.");
+                    const int weight = args.at("fontWeight").get<int>();
+                    if (weight < 100 || weight > 900) throw ToolError("fontWeight must be 100..900.");
+                    word.font_weight = weight;
+                }
+            }
+            if (args.contains("fontScale")) {
+                if (args.at("fontScale").is_null()) word.font_scale.reset();
+                else {
+                    if (!args.at("fontScale").is_number()) throw ToolError("fontScale must be numeric.");
+                    const double scale = args.at("fontScale").get<double>();
+                    if (!std::isfinite(scale) || scale < 0.5 || scale > 2.0) throw ToolError("fontScale must be 0.5..2.0.");
+                    word.font_scale = scale;
+                }
+            }
+            ++changed;
+        }
+    } else if (operation == "update_text") {
+        if (ids.size() != 1) throw ToolError("update_text requires exactly one overrideId.");
+        const std::string text = trim_str(args.value("text", ""));
+        if (text.empty()) throw ToolError("Caption text cannot be empty.");
+        auto& target = overrides[caption_override_index(overrides, *ids.begin())];
+        target.text = text;
+        target.words.reset();
+        target.style_ranges.clear();
+        changed = 1;
+    } else {
+        throw ToolError("operation is find_replace, retime, split, merge, update_text or style_words.");
+    }
+
+    std::sort(overrides.begin(), overrides.end(), [](const CaptionOverride& a, const CaptionOverride& b) {
+        if (a.time != b.time) return a.time < b.time;
+        return a.id.value_or("") < b.id.value_or("");
+    });
+    std::set<std::string> unique_ids;
+    for (const auto& ov : overrides) {
+        if (!ov.id.has_value() || ov.id->empty() || !unique_ids.insert(*ov.id).second) {
+            throw ToolError("Caption override IDs must be unique.");
+        }
+        if (ov.end.has_value() && (!std::isfinite(*ov.end) || *ov.end <= ov.time)) {
+            throw ToolError("Caption end must be greater than time.");
+        }
+        validate_caption_words(ov);
+    }
+    return {
+        {"ok", true}, {"action", "edit_overrides"}, {"operation", operation},
+        {"changed", changed}, {"replacementCount", replacement_count},
+        {"dryRun", args.value("dryRun", false)}, {"styleWarnings", style_warnings},
+        {"overrides", caption_overrides_to_json(overrides)}
+    };
+}
+
+} // namespace
+
 nlohmann::json McpEngine::render_frame_content(
     const Project& snapshot,
     const nlohmann::json& args,
@@ -542,6 +1056,14 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
     // ---- 21. set_captions ----
     if (name == "set_captions") {
         const std::string cap_action = to_lower(trim_str(args.value("action", "")));
+        if (cap_action == "edit_overrides") {
+            const bool dry_run = args.value("dryRun", false);
+            Project edited = p;
+            auto result = apply_caption_override_edit(edited, args);
+            if (!dry_run) mutate([&](Project& q) { q = std::move(edited); });
+            result["mutated"] = !dry_run;
+            return json_content(std::move(result));
+        }
         if (cap_action == "list_presets") {
             nlohmann::json arr = nlohmann::json::array();
             for (const auto& sp : list_caption_presets()) {
@@ -566,7 +1088,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     {"default_v_size", sp.default_v_size},
                     {"default_h_max_chars", sp.default_h_max_chars},
                     {"default_v_max_chars", sp.default_v_max_chars},
-                    {"license", sp.license}
+                    {"license", sp.license},
+                    {"category", sp.category}
                 });
             }
             return json_content({{"action", "list_presets"}, {"count", arr.size()}, {"presets", arr}});
@@ -708,12 +1231,12 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                         if (pv.empty() || pv == "none") {
                             q.captions->style.preset.reset();
                         } else if (!CaptionStyle::is_known_preset(pv)) {
-                            throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 23 presets.");
+                            throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 31 presets.");
                         } else {
                             q.captions->style.preset = pv;
                             const CaptionPresetSpec spec = resolve_caption_preset(pv);
                             // Auto-apply OFL Source Han SC preset defaults for properties not explicitly overridden
-                            if (pv.rfind("source_han_", 0) == 0) {
+                            if (pv.rfind("source_han_", 0) == 0 || spec.category != "classic") {
                                 const bool is_vert = (q.width < q.height);
                                 if (!args.contains("font_name") && !args.contains("fontName") && !args.contains("font")) {
                                     q.captions->style.font_name = spec.font_name;
@@ -881,6 +1404,41 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 }
 
                 auto apply_edit_arr = [&](const nlohmann::json& arr) {
+                    auto& ovs = q.captions->overrides;
+                    auto apply_update = [&](CaptionOverride& target, const nlohmann::json& ej, const std::string& txt, double at_sec) {
+                        const bool text_changed = target.text != txt;
+                        const bool timing_changed = target.time != at_sec;
+                        const CaptionOverride parsed = caption_override_from_json(ej, at_sec);
+                        target.time = at_sec;
+                        target.text = txt;
+                        if (ej.contains("end") && ej["end"].is_number()) target.end = parsed.end;
+                        if (ej.contains("style") && ej["style"].is_object()) target.style = parsed.style;
+                        if (parsed.extra_fields.is_object()) {
+                            if (!target.extra_fields.is_object()) target.extra_fields = nlohmann::json::object();
+                            for (auto xit = parsed.extra_fields.begin(); xit != parsed.extra_fields.end(); ++xit) {
+                                target.extra_fields[xit.key()] = xit.value();
+                            }
+                        }
+                        if (text_changed) {
+                            target.style_ranges.clear();
+                        } else if (ej.contains("styleRanges") || ej.contains("style_ranges")) {
+                            target.style_ranges = parsed.style_ranges;
+                        }
+                        if (ej.contains("words")) apply_caption_words_payload(target, ej);
+                        else {
+                            if (timing_changed || text_changed) target.words.reset();
+                            validate_caption_words(target);
+                        }
+                    };
+                    auto make_created = [&](const nlohmann::json& ej, const std::string& txt, double at_sec) {
+                        CaptionOverride created = caption_override_from_json(ej, at_sec);
+                        created.time = at_sec;
+                        created.text = txt;
+                        if (!ej.contains("id") || !ej.at("id").is_string() || ej.at("id").get<std::string>().empty()) created.id.reset();
+                        if (ej.contains("words")) apply_caption_words_payload(created, ej);
+                        else validate_caption_words(created);
+                        return created;
+                    };
                     for (const auto& ej : arr) {
                         if (!ej.is_object() || !ej.contains("text") || !ej["text"].is_string()) continue;
                         double at_sec = -1.0;
@@ -889,7 +1447,19 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                         else if (ej.contains("start") && ej["start"].is_number()) at_sec = ej["start"].get<double>();
                         if (at_sec < 0.0) continue;
                         const std::string txt = ej["text"].get<std::string>();
-                        auto& ovs = q.captions->overrides;
+                        const std::string requested_id = ej.value("id", "");
+                        if (!requested_id.empty()) {
+                            auto it = std::find_if(ovs.begin(), ovs.end(), [&](const CaptionOverride& o) {
+                                return o.id.has_value() && *o.id == requested_id;
+                            });
+                            if (it != ovs.end()) {
+                                if (txt.empty()) ovs.erase(it);
+                                else apply_update(*it, ej, txt, at_sec);
+                            } else if (!txt.empty()) {
+                                ovs.push_back(make_created(ej, txt, at_sec));
+                            }
+                            continue;
+                        }
                         if (txt.empty()) {
                             ovs.erase(std::remove_if(ovs.begin(), ovs.end(), [&](const CaptionOverride& o) {
                                 return std::abs(o.time - at_sec) <= 0.05;
@@ -898,19 +1468,19 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                             bool updated = false;
                             for (auto& o : ovs) {
                                 if (std::abs(o.time - at_sec) <= 0.05) {
-                                    o.time = at_sec;
-                                    o.text = txt;
+                                    apply_update(o, ej, txt, at_sec);
                                     updated = true;
                                     break;
                                 }
                             }
-                            if (!updated) ovs.push_back({at_sec, txt});
+                            if (!updated) ovs.push_back(make_created(ej, txt, at_sec));
                         }
                     }
                     std::sort(q.captions->overrides.begin(), q.captions->overrides.end(),
                               [](const CaptionOverride& a, const CaptionOverride& b) { return a.time < b.time; });
                 };
-                if (args.value("clear_overrides", false) || args.value("replace", false)) {
+                const bool replace_flag = (args.contains("replace") && args.at("replace").is_boolean() && args.at("replace").get<bool>());
+                if (args.value("clear_overrides", false) || replace_flag) {
                     q.captions->overrides.clear();
                 }
                 if (args.contains("edit") && args["edit"].is_array()) apply_edit_arr(args["edit"]);
@@ -952,10 +1522,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         if (!cur.captions.has_value()) return json_content({{"captions", nullptr}, {"fixes", fixes_j}});
         nlohmann::json cids = nlohmann::json::array();
         for (const auto& c : cur.clips) if (c.captioned.value_or(false)) cids.push_back(c.id);
-        nlohmann::json ovs = nlohmann::json::array();
-        for (const auto& ov : cur.captions->overrides) {
-            ovs.push_back({{"at", round3(ov.time)}, {"text", ov.text}});
-        }
+        nlohmann::json ovs = caption_overrides_to_json(cur.captions->overrides);
         nlohmann::json cap_resp = {
             {"hidden", cur.captions->hidden},
             {"size", cur.captions->style.size},
@@ -1389,8 +1956,91 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
     // ---- 32. export ----
     if (name == "export") {
         not_in_draft();
-        if (p.clips.empty()) throw ToolError("The timeline is empty.");
         const std::string fmt = to_lower(args.value("format", "video"));
+        if (p.clips.empty() && fmt != "capcut_draft") throw ToolError("The timeline is empty.");
+
+        if (fmt == "capcut_draft") {
+            CapCutExportOptions exp_opts;
+            exp_opts.verify_roundtrip = args.value("verify_roundtrip", true);
+            if (args.contains("output_encryption")) {
+                if (!args["output_encryption"].is_string()) throw ToolError("output_encryption must be a string (plaintext or encrypted)");
+                exp_opts.output_encryption = to_lower(trim_str(args["output_encryption"].get<std::string>()));
+                if (exp_opts.output_encryption.empty()) exp_opts.output_encryption = "plaintext";
+            }
+            if (exp_opts.output_encryption != "plaintext" && exp_opts.output_encryption != "encrypted") {
+                throw ToolError("output_encryption must be plaintext or encrypted");
+            }
+            if (args.contains("engine_dir")) {
+                if (!args["engine_dir"].is_string()) throw ToolError("engine_dir must be a string");
+                exp_opts.engine_dir = trim_str(args["engine_dir"].get<std::string>());
+            }
+            if (args.contains("adapter_path")) {
+                if (!args["adapter_path"].is_string()) throw ToolError("adapter_path must be a string");
+                exp_opts.adapter_path = trim_str(args["adapter_path"].get<std::string>());
+            }
+            if (args.contains("timeout_ms")) {
+                const auto& tv = args["timeout_ms"];
+                if (!tv.is_number_integer()) throw ToolError("timeout_ms must be an integer between 1 and 600000");
+                bool bad_timeout = false;
+                if (tv.is_number_unsigned()) {
+                    const auto u = tv.get<uint64_t>();
+                    bad_timeout = (u < 1 || u > 600000ULL);
+                } else {
+                    const auto s = tv.get<int64_t>();
+                    bad_timeout = (s < 1 || s > 600000LL);
+                }
+                if (bad_timeout) throw ToolError("timeout_ms must be an integer between 1 and 600000");
+                exp_opts.timeout_ms = static_cast<int>(tv.get<int64_t>());
+            }
+            if (args.contains("target_variant") && args["target_variant"].is_string()) {
+                exp_opts.target_variant = trim_str(args["target_variant"].get<std::string>());
+            }
+            if (args.contains("output_path") && args["output_path"].is_string() &&
+                !trim_str(args["output_path"].get<std::string>()).empty()) {
+                exp_opts.output_path = path_to_generic_utf8(utf8_to_path(trim_str(args["output_path"].get<std::string>())).lexically_normal());
+            } else {
+                fs::path out_dir = !project_file_path_.empty()
+                    ? utf8_to_path(project_file_path_).parent_path()
+                    : (utf8_to_path(ai_cache_root()) / "Exports");
+                std::error_code dec;
+                fs::create_directories(out_dir, dec);
+                std::string base = trim_str(args.value("name", project_title_));
+                if (base.empty()) base = "CapCut Draft";
+                for (char& ch : base) {
+                    if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' ||
+                        ch == '"' || ch == '<' || ch == '>' || ch == '|') ch = '_';
+                }
+                fs::path candidate = out_dir / utf8_to_path(base + " - CapCut Draft");
+                for (int n = 2; fs::exists(candidate, dec); ++n) {
+                    candidate = out_dir / utf8_to_path(base + " - CapCut Draft " + std::to_string(n));
+                }
+                exp_opts.output_path = path_to_generic_utf8(candidate);
+            }
+
+            const auto cap_res = export_capcut_project(p, exp_opts);
+            ExportJobRecord rec;
+            rec.job_id = generate_uuid();
+            rec.output_path = cap_res.draft_dir.empty() ? exp_opts.output_path : cap_res.draft_dir;
+            rec.size_label = "capcut-draft";
+            rec.status = cap_res.ok ? "done" : "failed";
+            rec.stage = cap_res.ok ? "Done" : "Failed";
+            rec.error = cap_res.error;
+            rec.progress = cap_res.ok ? 1.0 : 0.0;
+            {
+                std::lock_guard<std::mutex> elk(exports_mu_);
+                exports_.push_back(rec);
+            }
+            if (!cap_res.ok) throw ToolError("CapCut draft export failed: " + cap_res.error);
+            return json_content({
+                {"job_id", rec.job_id},
+                {"file", rec.output_path},
+                {"draft_dir", rec.output_path},
+                {"format", "capcut_draft"},
+                {"status", "done"},
+                {"report", cap_res.report},
+                {"roundtrip", cap_res.report.value("roundtrip", nlohmann::json::object())}
+            });
+        }
 
         auto resolve_export_file = [&](const std::string& ext) -> std::string {
             if (args.contains("output_path") && args["output_path"].is_string()) {
@@ -2691,7 +3341,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     "blind_review",
                     "generate_vertical_plaque",
                     "export_dual_versions",
-                    "generate_covers"
+                    "generate_covers",
+                    "export_localized_versions"
                 })},
                 {"plaque_styles", nlohmann::json::array({"xuan_paper", "dark_gold", "minimal_ink"})},
                 {"cover_ratios", nlohmann::json::array({"3:4", "4:3", "16:9"})},
@@ -3375,7 +4026,44 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             });
         }
 
-        throw ToolError("manage_delivery_pack action must be status, blind_review, generate_vertical_plaque, export_dual_versions, or generate_covers.");
+        if (action == "export_localized_versions") {
+            if (!studio_mcp_) throw ToolError("export_localized_versions requires an initialized Studio project");
+            const bool dry_run = args.value("dryRun", args.value("dry_run", false));
+            nlohmann::json locales = args.contains("locales") && args["locales"].is_array()
+                ? args["locales"]
+                : nlohmann::json::array({"zh-CN", "en-US", "ja-JP", "ko-KR", "es-ES"});
+            fs::path out_dir = utf8_to_path(trim_str(args.value("outputDir", args.value("output_dir", "localized_deliver"))));
+            std::error_code ec;
+            fs::create_directories(out_dir, ec);
+            nlohmann::json files = nlohmann::json::array();
+            for (const auto& locale_json : locales) {
+                if (!locale_json.is_string()) continue;
+                const std::string locale = locale_json.get<std::string>();
+                std::string safe = locale;
+                for (char& c : safe) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') c = '_';
+                const fs::path out_path = out_dir / ("localized_" + safe + ".mp4");
+                nlohmann::json entry = {{"locale", locale}, {"outputPath", path_to_generic_utf8(out_path)}, {"dryRun", dry_run}};
+                if (!dry_run) {
+                    const auto stitched = studio_mcp_->call_tool("stitch_rough_cut", {
+                        {"locale", locale},
+                        {"outPath", path_to_generic_utf8(out_path)},
+                        {"subtitles", true}
+                    });
+                    if (stitched.value("isError", true)) return stitched;
+                }
+                fs::path srt_path = out_path;
+                srt_path.replace_extension(".srt");
+                entry["srtPath"] = path_to_generic_utf8(srt_path);
+                files.push_back(std::move(entry));
+            }
+            const fs::path manifest_path = out_dir / "localized_manifest.json";
+            const nlohmann::json manifest = {{"ok", true}, {"dryRun", dry_run}, {"files", files}};
+            std::ofstream ofs(manifest_path, std::ios::binary | std::ios::trunc);
+            ofs << manifest.dump(2);
+            return json_content({{"ok", true}, {"dryRun", dry_run}, {"files", files}, {"manifestPath", path_to_generic_utf8(manifest_path)}});
+        }
+
+        throw ToolError("manage_delivery_pack action must be status, blind_review, generate_vertical_plaque, export_dual_versions, generate_covers, or export_localized_versions.");
     }
 
     return std::nullopt;

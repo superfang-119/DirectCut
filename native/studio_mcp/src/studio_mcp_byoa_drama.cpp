@@ -15,6 +15,8 @@
 
 #include "directcut/room_io.hpp"
 #include "directstudio/prompt_compiler.hpp"
+#include "directstudio/studio_features.hpp"
+#include "directstudio/studio_script_breakdown.hpp"
 #include "directstudio/studio_providers.hpp"
 #include "directstudio/tela_runtime.hpp"
 
@@ -207,7 +209,21 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_byoa_tool(const std::str
         const bool auto_sync = args.value("autoSync", true);
         const bool auto_layout = args.value("autoLayout", false);
         std::lock_guard<std::mutex> lk(mu_);
-        if (auto_sync || auto_layout) {
+        bool manual_doc = false;
+        const auto& extra = model_.project().extra_fields;
+        if (extra.is_object() && extra.contains("canvasDocuments") && extra.at("canvasDocuments").is_object()) {
+            const auto& cd = extra.at("canvasDocuments");
+            const std::string active_id = cd.value("activeDocId", std::string());
+            if (cd.contains("docs") && cd.at("docs").is_array()) {
+                for (const auto& d : cd.at("docs")) {
+                    if (d.value("id", std::string()) == active_id && d.value("manual", false)) {
+                        manual_doc = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if ((auto_sync && !manual_doc) || auto_layout) {
             model_.sync_canvas_from_project(auto_layout);
         }
         const auto& p = model_.project();
@@ -220,6 +236,15 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_byoa_tool(const std::str
         cg["canRedo"] = model_.can_redo();
         cg["undoDepth"] = model_.undo_depth();
         cg["redoDepth"] = model_.redo_depth();
+        if (args.value("includeAudit", false)) {
+            std::vector<std::string> audit_node_ids;
+            if (args.contains("auditNodeIds") && args.at("auditNodeIds").is_array()) {
+                for (const auto& id : args.at("auditNodeIds")) {
+                    if (id.is_string()) audit_node_ids.push_back(id.get<std::string>());
+                }
+            }
+            cg["audit"] = audit_canvas_project(p, audit_node_ids, true);
+        }
         return tool_ok(std::move(cg));
     }
 
@@ -249,6 +274,57 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_byoa_tool(const std::str
     }
 
     if (name == "build_drama_workflow") {
+        const std::string workflow_action = args.value("action", "build");
+        if (workflow_action == "breakdown" || workflow_action == "audit") {
+            nlohmann::json breakdown;
+            if (args.contains("breakdown") && args.at("breakdown").is_object()) {
+                breakdown = args.at("breakdown");
+            } else if (workflow_action == "breakdown") {
+                nlohmann::json draft_args = args;
+                if (args.contains("sourceScript")) draft_args["storyText"] = args.at("sourceScript");
+                if (!draft_args.contains("shotCount")) draft_args["shotCount"] = 4;
+                std::string draft_err;
+                const auto draft = draft_adapt_script(draft_args, &draft_err);
+                if (draft.empty()) return tool_error("build_drama_workflow breakdown failed: " + draft_err);
+                breakdown = make_script_breakdown(draft);
+            } else {
+                std::lock_guard<std::mutex> lk(mu_);
+                const auto& extra = model_.project().extra_fields;
+                if (extra.is_object() && extra.contains("scriptBreakdown")) breakdown = extra.at("scriptBreakdown");
+            }
+            if (breakdown.empty()) return tool_error("build_drama_workflow requires sourceScript or breakdown");
+            if (args.contains("targetDurationSec") && args.at("targetDurationSec").is_number()) {
+                breakdown["targetDurationSec"] = args.at("targetDurationSec");
+            }
+            const auto audit = audit_script_breakdown(breakdown);
+            return tool_ok({
+                {"ok", true}, {"action", workflow_action}, {"breakdown", breakdown}, {"audit", audit},
+                {"providerUsed", "offline_adapt"}, {"estimatedCost", 0.0}, {"mutated", false}
+            });
+        }
+        if (workflow_action == "build" && args.contains("breakdown")) {
+            if (!args.value("confirmApply", false)) {
+                return tool_error("build_drama_workflow with breakdown requires confirmApply=true after review");
+            }
+            nlohmann::json breakdown = args.at("breakdown");
+            const auto audit = audit_script_breakdown(breakdown);
+            if (!audit.value("ok", false)) return tool_error("build_drama_workflow breakdown audit failed: " + audit.dump());
+            nlohmann::json next_args = args;
+            next_args.erase("action");
+            next_args.erase("confirmApply");
+            next_args.erase("breakdown");
+            next_args["shots"] = breakdown.at("shots");
+            next_args["scriptBreakdownPersist"] = breakdown;
+            if (breakdown.contains("globalBible")) {
+                const auto& bible = breakdown.at("globalBible");
+                if (bible.contains("characters")) next_args["characters"] = bible.at("characters");
+                if (bible.contains("scenes")) next_args["scenes"] = bible.at("scenes");
+                if (bible.contains("props")) next_args["props"] = bible.at("props");
+                if (bible.contains("aspectRatio")) next_args["aspectRatio"] = bible.at("aspectRatio");
+            }
+            return dispatch_byoa_tool(name, next_args);
+        }
+        if (workflow_action != "build") return tool_error("Unknown build_drama_workflow action: " + workflow_action);
         if (!args.contains("shots") || !args.at("shots").is_array() || args.at("shots").empty()) {
             return tool_error("build_drama_workflow requires a non-empty 'shots' array");
         }
@@ -269,8 +345,8 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_byoa_tool(const std::str
                 fresh.target_height = dims.second > 0 ? dims.second : 960;
                 fresh.target_fps = def_fps > 0.0 ? def_fps : 24.0;
                 fresh.tela_config = model_.project().tela_config;
-                model_.reset(std::move(fresh), model_.project_file_path());
-                model_.begin_transaction("build_drama_workflow");
+                fresh.sanitize();
+                model_.project_mut_unsafe() = std::move(fresh);
             } else {
                 auto& pm = model_.project_mut_unsafe();
                 if (!proj_name.empty()) pm.name = proj_name;
@@ -364,15 +440,34 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_byoa_tool(const std::str
                     auto it = name_to_asset_id.find(lower_ascii_str(item.at("lastFrameName").get<std::string>()));
                     if (it != name_to_asset_id.end()) s.last_frame_asset_id = it->second;
                 }
+                nlohmann::json character_bindings = item.value("characterBindings", nlohmann::json::array());
                 if (item.contains("refNames") && item.at("refNames").is_array()) {
                     for (const auto& rn : item.at("refNames")) {
                         if (!rn.is_string()) continue;
                         auto it = name_to_asset_id.find(lower_ascii_str(rn.get<std::string>()));
                         if (it != name_to_asset_id.end()) {
                             s.refs.push_back({it->second, "ref", "match", 1.0});
+                            if (const auto* asset = model_.project().find_asset(it->second);
+                                asset && asset->kind == AssetKind::Character && asset->extra_fields.value("referenceRole", "").empty()) {
+                                const bool already = std::any_of(character_bindings.begin(), character_bindings.end(), [&](const auto& binding) {
+                                    return binding.value("assetId", "") == asset->id;
+                                });
+                                if (!already) {
+                                    character_bindings.push_back({
+                                        {"bibleId", asset->extra_fields.value("bibleId", "")},
+                                        {"characterId", asset->extra_fields.value("bibleEntityId", asset->id)},
+                                        {"assetId", asset->id},
+                                        {"wardrobeId", asset->extra_fields.value("wardrobeId", "")},
+                                        {"referenceSetRevision", asset->extra_fields.value("referenceSetRevision", int64_t{0})},
+                                        {"viewHint", item.value("viewHint", "three_quarter")},
+                                        {"screenRole", item.value("screenRole", "")}
+                                    });
+                                }
+                            }
                         }
                     }
                 }
+                if (!character_bindings.empty()) s.extra_fields["characterBindings"] = std::move(character_bindings);
                 created_shot_ids.push_back(model_.add_shot(std::move(s), -1));
             }
 
@@ -381,6 +476,9 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_byoa_tool(const std::str
                 model_.set_subtitles(std::move(cues));
             }
             model_.sync_canvas_from_project(true);
+            if (args.contains("scriptBreakdownPersist") && args.at("scriptBreakdownPersist").is_object()) {
+                model_.project_mut_unsafe().extra_fields["scriptBreakdown"] = args.at("scriptBreakdownPersist");
+            }
             model_.commit_transaction();
 
             return tool_ok({

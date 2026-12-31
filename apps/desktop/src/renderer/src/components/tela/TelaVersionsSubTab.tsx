@@ -2,15 +2,18 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 import React, { useCallback, useState } from 'react'
-import type {
-  EngineStatusSnapshot,
-  TelaCudaVariant,
-  TelaVersionEntry,
-  TelaVersionListItem
+import {
+  buildTelaCudaRecommendation,
+  type EngineStatusSnapshot,
+  type TelaCudaVariant,
+  type TelaVersionEntry,
+  type TelaVersionListItem
 } from '../../../../shared/telaEngineTypes'
 import type { TelaInstallVersionRequest } from '../../../../shared/telaIpcTypes'
 import { StudioIcon } from '../Icons'
 import { formatBytesHuman, formatDateShort, sourceLabel } from './telaSettingsHelpers'
+import { TelaResidencyCard } from './TelaResidencyCard'
+import { TelaSettingsDisclosure } from './TelaSettingsDisclosure'
 
 export interface TelaVersionsSubTabProps {
   isZh: boolean
@@ -57,6 +60,8 @@ export const TelaVersionsSubTab: React.FC<TelaVersionsSubTabProps> = React.memo(
 
   const installedList = status?.installedVersions ?? []
   const activeId = status?.activeVersion?.id ?? null
+  const hostCudaRec =
+    status?.cudaRecommendation ?? buildTelaCudaRecommendation({})
   const mergedIds = new Set(
     versions.map((v) => v.installedEntry?.id).filter((id): id is string => Boolean(id))
   )
@@ -275,18 +280,28 @@ export const TelaVersionsSubTab: React.FC<TelaVersionsSubTabProps> = React.memo(
           <div className="section-label" style={{ margin: 0 }}>
             {isZh ? `Tela 版本 (${rows.length})` : `Tela Versions (${rows.length})`}
           </div>
+        </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <TelaSettingsDisclosure
+            isZh={isZh}
+            testId="tela-install-options"
+            title={isZh ? '安装选项' : 'Install Options'}
+            meta={`CUDA ${cudaVariant === 'auto' ? `auto · ${hostCudaRec.variant}` : cudaVariant}${includeW4a4 ? ' · W4A4' : ''}`}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-dim)' }}>
               <span>CUDA</span>
               <select
                 className="inspector-select mono"
+                data-testid="tela-cuda-variant-select"
                 value={cudaVariant}
                 onChange={(e) => setCudaVariant(e.target.value as TelaCudaVariant)}
               >
-                <option value="auto">auto</option>
-                <option value="cu128">cu128</option>
-                <option value="cu134">cu134</option>
+                <option value="auto">
+                  auto ({isZh ? `推荐 ${hostCudaRec.variant}` : `rec ${hostCudaRec.variant}`})
+                </option>
+                <option value="cu128">cu128 (R570+)</option>
+                <option value="cu134">cu134 (R580+ L2)</option>
               </select>
             </label>
             <label
@@ -308,7 +323,58 @@ export const TelaVersionsSubTab: React.FC<TelaVersionsSubTabProps> = React.memo(
               <span>{isZh ? '包含 W4A4 DLL' : 'Include W4A4 DLL'}</span>
             </label>
           </div>
+
+        <div
+          data-testid="tela-cuda-recommendation"
+          style={{
+            padding: '8px 11px',
+            borderRadius: 7,
+            background: 'var(--field)',
+            border: `1px solid ${hostCudaRec.driverTooOldForCu128 ? 'var(--amber)' : 'var(--stroke)'}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}>
+            <span style={{ fontWeight: 600 }}>
+              {isZh ? '显卡驱动与 CUDA 构建推荐' : 'Driver-based CUDA Build Recommendation'}
+            </span>
+            <span className="mono" style={metaStyle}>
+              {hostCudaRec.driverVersion
+                ? isZh
+                  ? `驱动 ${hostCudaRec.driverVersion}`
+                  : `Driver ${hostCudaRec.driverVersion}`
+                : isZh
+                  ? '驱动未识别'
+                  : 'Driver unknown'}
+            </span>
+            {hostCudaRec.maxCudaVersion && (
+              <span className="mono" style={metaStyle}>
+                {isZh ? `最高 CUDA ${hostCudaRec.maxCudaVersion}` : `Max CUDA ${hostCudaRec.maxCudaVersion}`}
+              </span>
+            )}
+            <span style={badgeStyle('accent')}>
+              {isZh ? `推荐 ${hostCudaRec.variant}` : `Recommended ${hostCudaRec.variant}`}
+            </span>
+            {hostCudaRec.variant === 'cu134' && <span className="mono" style={metaStyle}>L2</span>}
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-dim)', lineHeight: 1.45 }}>
+            {isZh ? hostCudaRec.reasonZh : hostCudaRec.reasonEn}
+          </div>
+          {cudaVariant !== 'auto' && cudaVariant !== hostCudaRec.variant && (
+            <div style={{ fontSize: 11, color: 'var(--amber)', lineHeight: 1.4 }}>
+              {cudaVariant === 'cu134'
+                ? isZh
+                  ? `已手动指定 cu134：需要驱动 R580+ / CUDA 13.0+，当前${hostCudaRec.driverVersion ? `驱动为 ${hostCudaRec.driverVersion}` : '驱动未识别'}，请确认兼容性。`
+                  : `Manually pinned to cu134 (requires R580+ / CUDA 13.0+). Current ${hostCudaRec.driverVersion ? `driver is ${hostCudaRec.driverVersion}` : 'driver is unknown'}; verify compatibility.`
+                : isZh
+                  ? '已手动固定 cu128：可兼容运行，但不会使用 cu134 的 L2 缓存提示加速。'
+                  : 'Manually pinned to cu128: compatible, but skips cu134 L2 cache hint acceleration.'}
+            </div>
+          )}
         </div>
+        </TelaSettingsDisclosure>
 
         {rows.length === 0 ? (
           <div className="settings-hint">
@@ -322,7 +388,19 @@ export const TelaVersionsSubTab: React.FC<TelaVersionsSubTabProps> = React.memo(
               const installed = Boolean(entry) || Boolean(release?.installed)
               const isActive = entry ? entry.id === activeId : Boolean(release?.active)
               const versionLabel = release ? release.tag || `v${release.version}` : `v${entry?.version ?? ''}`
-              const effectiveCuda: 'cu128' | 'cu134' = cudaVariant === 'cu134' ? 'cu134' : 'cu128'
+              const rowCudaRec = release
+                ? buildTelaCudaRecommendation({
+                    driverVersion: hostCudaRec.driverVersion,
+                    maxCudaVersion: hostCudaRec.maxCudaVersion,
+                    fallbackVariant: hostCudaRec.hostPreferredVariant,
+                    availableVariants: {
+                      cu128: Boolean(release.assets.cu128),
+                      cu134: Boolean(release.assets.cu134)
+                    }
+                  })
+                : hostCudaRec
+              const effectiveCuda: 'cu128' | 'cu134' =
+                cudaVariant === 'auto' ? rowCudaRec.variant : cudaVariant
               const asset = release
                 ? release.assets[effectiveCuda] || release.assets.cu128 || release.assets.cu134
                 : undefined
@@ -375,6 +453,22 @@ export const TelaVersionsSubTab: React.FC<TelaVersionsSubTabProps> = React.memo(
                         </span>
                       )}
                       {entry && <span className="mono" style={metaStyle}>{entry.cudaVariant}</span>}
+                      {release && asset && (
+                        <span className="mono" style={metaStyle} title={isZh ? `安装目标包：${effectiveCuda}` : `Install target: ${effectiveCuda}`}>
+                          {isZh ? `目标 ${effectiveCuda}` : `Target ${effectiveCuda}`}
+                        </span>
+                      )}
+                      {entry &&
+                        (entry.cudaVariant === 'cu128' || entry.cudaVariant === 'cu134') &&
+                        entry.cudaVariant !== hostCudaRec.variant &&
+                        Boolean(release?.assets?.[hostCudaRec.variant]) && (
+                          <span
+                            style={badgeStyle('amber')}
+                            title={isZh ? hostCudaRec.reasonZh : hostCudaRec.reasonEn}
+                          >
+                            {isZh ? `可升级 ${hostCudaRec.variant}` : `Upgrade to ${hostCudaRec.variant}`}
+                          </span>
+                        )}
                       {entry?.hasW4a4 && <span className="mono" style={metaStyle}>W4A4</span>}
                       {release?.publishedAt && (
                         <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
@@ -483,10 +577,22 @@ export const TelaVersionsSubTab: React.FC<TelaVersionsSubTabProps> = React.memo(
                     </div>
                   </div>
 
-                  {entry && (
-                    <div className="mono settings-hint" style={{ wordBreak: 'break-all' }}>
-                      {entry.exePath}
-                    </div>
+                  {(entry || release) && (
+                    <details
+                      className="tela-version-details"
+                      data-testid={`tela-version-details-${release?.version ?? entry?.id ?? key}`}
+                      open={isActive}
+                    >
+                      <summary>{isZh ? '版本详情与发行说明' : 'Version Details & Release Notes'}</summary>
+                      {entry && (
+                        <div className="mono settings-hint" style={{ wordBreak: 'break-all', marginTop: 6 }}>
+                          {entry.exePath}
+                        </div>
+                      )}
+                      {release && (isZh ? release.releaseNotesZh : release.releaseNotesEn) && (
+                        <div className="settings-hint" style={{ marginTop: 6 }}>{isZh ? release.releaseNotesZh : release.releaseNotesEn}</div>
+                      )}
+                    </details>
                   )}
                   {entry && confirmingUninstall && (
                     <div className="settings-hint" style={{ color: 'var(--amber)' }}>
@@ -499,15 +605,14 @@ export const TelaVersionsSubTab: React.FC<TelaVersionsSubTabProps> = React.memo(
                           : 'Only removes the adopted record; original files on disk remain untouched.'}
                     </div>
                   )}
-                  {release && (isZh ? release.releaseNotesZh : release.releaseNotesEn) && (
-                    <div className="settings-hint">{isZh ? release.releaseNotesZh : release.releaseNotesEn}</div>
-                  )}
                 </div>
               )
             })}
           </div>
         )}
       </div>
+
+      <TelaResidencyCard />
     </>
   )
 })

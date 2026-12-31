@@ -12,6 +12,7 @@ import {
   parseAspectRatioValue,
   type GuideOverlayMode
 } from './StudioPrecisionPlayer'
+import { stepCompareZoom } from './mediaCompareZoomModel'
 import '../styles/studio-shared.css'
 
 export interface MediaCompareSide {
@@ -57,6 +58,7 @@ export interface MediaViewerProps {
   livePreviewTestId?: string
   emptyContent?: React.ReactNode
   viewportOverride?: React.ReactNode
+  cornerOverlay?: React.ReactNode
   footerBar?: React.ReactNode
 }
 
@@ -101,6 +103,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   livePreviewTestId = 'monitor-kitty-live-hud',
   emptyContent,
   viewportOverride,
+  cornerOverlay,
   footerBar
 }) => {
   const { t } = useStudioI18n(lang)
@@ -109,7 +112,18 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   const [openGroup, setOpenGroup] = useState<OpenMenuGroup>('')
   const [splitPct, setSplitPct] = useState(50)
   const [zoomActual, setZoomActual] = useState(false)
+  const [compareZoomPct, setCompareZoomPct] = useState(100)
   const [guideMode, setGuideMode] = useState<GuideOverlayMode>('off')
+
+  useEffect(() => {
+    setCompareZoomPct(100)
+  }, [compareLeft?.path, compareRight?.path])
+
+  const handleCompareWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (!event.ctrlKey) return
+    event.preventDefault()
+    setCompareZoomPct((current) => stepCompareZoom(current, event.deltaY < 0 ? 1 : -1))
+  }
 
   useEffect(() => {
     if (!openGroup) return
@@ -247,6 +261,43 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
                   ))}
                 </div>
               )}
+            </div>
+          )}
+
+          {compareActive && compareLeft && compareRight && (
+            <div className="mv-compare-zoom-controls" data-testid="mv-compare-zoom-controls">
+              <button
+                type="button"
+                className="btn btn-xs"
+                data-testid="btn-compare-zoom-out"
+                title={t('mvCompareZoomOut')}
+                aria-label={t('mvCompareZoomOut')}
+                disabled={compareZoomPct <= 50}
+                onClick={() => setCompareZoomPct((current) => stepCompareZoom(current, -1))}
+              >
+                −
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs mv-compare-zoom-value"
+                data-testid="btn-compare-zoom-reset"
+                title={t('mvCompareZoomReset')}
+                aria-label={t('mvCompareZoomReset')}
+                onClick={() => setCompareZoomPct(100)}
+              >
+                {compareZoomPct}%
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                data-testid="btn-compare-zoom-in"
+                title={t('mvCompareZoomIn')}
+                aria-label={t('mvCompareZoomIn')}
+                disabled={compareZoomPct >= 400}
+                onClick={() => setCompareZoomPct((current) => stepCompareZoom(current, 1))}
+              >
+                +
+              </button>
             </div>
           )}
 
@@ -535,6 +586,8 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
           fps={fps}
           totalFramesHint={totalFramesHint}
           guideMode={guideMode}
+          compareZoomPct={compareZoomPct}
+          onCompareZoomChange={setCompareZoomPct}
           lang={lang}
           title={title}
           overlayHud={liveHudNode}
@@ -554,8 +607,29 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
               </div>
             )
           ) : compareActive && compareLeft && compareRight ? (
-            <div className="mv-viewport-inner">
-              <div className="split-compare" data-testid={splitCompareTestId}>
+            <div
+              className="mv-viewport-inner mv-compare-scroll"
+              style={{
+                overflow: compareZoomPct > 100 ? 'auto' : 'hidden',
+                alignItems: compareZoomPct > 100 ? 'flex-start' : 'center',
+                justifyContent: compareZoomPct > 100 ? 'flex-start' : 'center'
+              }}
+              onWheel={handleCompareWheel}
+              title={t('mvCompareZoomHint')}
+            >
+              <div
+                className="mv-compare-zoom-space"
+                style={{ width: `${compareZoomPct}%`, height: `${compareZoomPct}%` }}
+              >
+              <div
+                className="split-compare"
+                data-testid={splitCompareTestId}
+                style={{
+                  width: `${10000 / compareZoomPct}%`,
+                  height: `${10000 / compareZoomPct}%`,
+                  transform: `scale(${compareZoomPct / 100})`
+                }}
+              >
                 <div
                   className="split-layer mv-compare-layer"
                   style={
@@ -565,9 +639,9 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
                     } as React.CSSProperties
                   }
                 >
-                  <img src={buildMediaUrl(compareRight.path)} alt={compareRight.label} />
+                  <img src={buildMediaUrl(compareRight.path)} alt={compareRight.label} decoding="async" draggable={false} />
                   <div style={{ position: 'absolute', inset: 0, clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}>
-                    <img src={buildMediaUrl(compareLeft.path)} alt={compareLeft.label} />
+                    <img src={buildMediaUrl(compareLeft.path)} alt={compareLeft.label} decoding="async" draggable={false} />
                   </div>
                   <FramingGuidesOverlay mode={guideMode} lang={lang} />
                   <div className="split-divider" style={{ left: `${splitPct}%` }} />
@@ -592,12 +666,14 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
                   />
                 </div>
               </div>
+              </div>
             </div>
           ) : (
             renderImageTag(mediaPath, zoomActual)
           )}
 
           {liveHudNode}
+          {cornerOverlay}
         </div>
       )}
 

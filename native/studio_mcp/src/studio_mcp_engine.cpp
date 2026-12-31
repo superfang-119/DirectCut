@@ -3,6 +3,7 @@
 
 #include "directstudio/studio_mcp_engine.hpp"
 #include "directstudio/kitty_preview.hpp"
+#include "directstudio/character_identity_audit.hpp"
 #include "directstudio/prompt_compiler.hpp"
 #include "directstudio/studio_audit.hpp"
 #include "directstudio/studio_features.hpp"
@@ -11,10 +12,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "directcut/room_io.hpp"
+#include "directcut/speaker_identity.hpp"
 
 namespace fs = std::filesystem;
 
@@ -41,11 +47,159 @@ StudioMcpEngine::StudioMcpEngine(std::string workspace_dir)
     job_queue_.set_on_complete([this](const RenderJobRecord& rec) {
         this->on_render_job_completed(rec);
     });
+    const char* disable_restore_env = std::getenv("DIRECTCUT_STUDIO_DISABLE_AUTOSAVE_RESTORE");
+    if (!(disable_restore_env && std::string(disable_restore_env) == "1")) {
+        restore_autosave_snapshot();
+    }
+    autosave_thread_ = std::thread(&StudioMcpEngine::autosave_worker_loop, this);
 }
 
 StudioMcpEngine::~StudioMcpEngine() {
+    autosave_stop_.store(true);
+    autosave_cv_.notify_all();
+    if (autosave_thread_.joinable()) autosave_thread_.join();
     job_queue_.wait_all();
+    if (autosave_dirty_.load()) {
+        write_autosave_snapshot_now();
+    }
     runtime_.stop_all_workers();
+}
+
+namespace {
+
+int64_t now_epoch_ms_for_autosave() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+int64_t file_mtime_ns_of(const std::string& p) {
+    std::error_code ec;
+    const auto t = fs::last_write_time(directcut::utf8_to_path(p), ec);
+    if (ec) return 0;
+    return static_cast<int64_t>(t.time_since_epoch().count());
+}
+
+} // namespace
+
+std::string StudioMcpEngine::autosave_file_path_locked() const {
+    return directcut::path_to_utf8(directcut::utf8_to_path(workspace_dir_) / "studio-autosave.dstudio");
+}
+
+bool StudioMcpEngine::write_autosave_snapshot_now() {
+    StudioProject snap;
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        path = autosave_file_path_locked();
+        const int64_t cur_m = file_mtime_ns_of(path);
+        if (cur_m != 0 && autosave_known_mtime_ns_ != 0 && cur_m != autosave_known_mtime_ns_) {
+            return false;
+        }
+        snap = model_.project();
+        if (!snap.extra_fields.is_object()) snap.extra_fields = nlohmann::json::object();
+        snap.extra_fields["__autosaveProjectPath"] = model_.project_file_path();
+        snap.extra_fields["__autosaveSavedAtMs"] = now_epoch_ms_for_autosave();
+    }
+    try {
+        save_studio_file(path, std::move(snap));
+    } catch (...) {
+        return false;
+    }
+    const int64_t mtime = file_mtime_ns_of(path);
+    std::lock_guard<std::mutex> lk(mu_);
+    autosave_known_mtime_ns_ = mtime;
+    autosave_last_saved_at_ms_ = now_epoch_ms_for_autosave();
+    autosave_save_count_ += 1;
+    autosave_dirty_.store(false);
+    return true;
+}
+
+bool StudioMcpEngine::restore_autosave_snapshot() {
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        path = autosave_file_path_locked();
+    }
+    std::error_code ec;
+    if (!fs::exists(directcut::utf8_to_path(path), ec)) return false;
+    StudioProject loaded;
+    try {
+        loaded = load_studio_file(path);
+    } catch (...) {
+        return false;
+    }
+    const int64_t mtime_after = file_mtime_ns_of(path);
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string orig_path;
+    if (loaded.extra_fields.is_object()) {
+        orig_path = loaded.extra_fields.value("__autosaveProjectPath", std::string());
+        loaded.extra_fields.erase("__autosaveProjectPath");
+        loaded.extra_fields.erase("__autosaveSavedAtMs");
+    }
+    const int64_t next_rev = std::max<int64_t>(loaded.canvas.revision, model_.project().canvas.revision + 1);
+    model_.reset(std::move(loaded), orig_path);
+    model_.project_mut_unsafe().canvas.revision = next_rev;
+    runtime_.set_config(model_.project().tela_config);
+    autosave_known_mtime_ns_ = mtime_after;
+    autosave_last_external_load_at_ms_ = now_epoch_ms_for_autosave();
+    autosave_external_load_count_ += 1;
+    autosave_dirty_.store(false);
+    return true;
+}
+
+void StudioMcpEngine::autosave_worker_loop() {
+    while (!autosave_stop_.load()) {
+        {
+            std::unique_lock<std::mutex> lk(autosave_cv_mu_);
+            autosave_cv_.wait_for(lk, std::chrono::milliseconds(500), [this]() { return autosave_stop_.load(); });
+        }
+        if (autosave_stop_.load()) break;
+
+        std::string path;
+        int64_t known = 0;
+        bool dirty_now = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = autosave_file_path_locked();
+            known = autosave_known_mtime_ns_;
+            dirty_now = autosave_dirty_.load();
+        }
+        const int64_t cur = file_mtime_ns_of(path);
+
+        if (cur != 0 && cur != known) {
+            StudioProject external_proj;
+            try {
+                external_proj = load_studio_file(path);
+            } catch (...) {
+                continue;
+            }
+            const int64_t cur_recheck = file_mtime_ns_of(path);
+            if (cur_recheck != cur) continue;
+
+            std::lock_guard<std::mutex> lk(mu_);
+            if (autosave_known_mtime_ns_ != known || file_mtime_ns_of(path) != cur) continue;
+            std::string orig_path = model_.project_file_path();
+            if (external_proj.extra_fields.is_object()) {
+                const std::string saved_orig = external_proj.extra_fields.value("__autosaveProjectPath", std::string());
+                if (!saved_orig.empty()) orig_path = saved_orig;
+                external_proj.extra_fields.erase("__autosaveProjectPath");
+                external_proj.extra_fields.erase("__autosaveSavedAtMs");
+            }
+            const int64_t next_rev = std::max<int64_t>(external_proj.canvas.revision, model_.project().canvas.revision + 1);
+            model_.reset(std::move(external_proj), orig_path);
+            model_.project_mut_unsafe().canvas.revision = next_rev;
+            runtime_.set_config(model_.project().tela_config);
+            autosave_known_mtime_ns_ = cur;
+            autosave_last_external_load_at_ms_ = now_epoch_ms_for_autosave();
+            autosave_external_load_count_ += 1;
+            autosave_dirty_.store(false);
+            continue;
+        }
+
+        if (dirty_now) {
+            write_autosave_snapshot_now();
+        }
+    }
 }
 
 nlohmann::json StudioMcpEngine::tool_ok(const nlohmann::json& payload) {
@@ -106,9 +260,13 @@ StudioProject StudioMcpEngine::snapshot_project() const {
 }
 
 void StudioMcpEngine::load_project_snapshot(StudioProject proj, const std::string& file_path) {
-    std::lock_guard<std::mutex> lk(mu_);
-    model_.reset(std::move(proj), file_path);
-    runtime_.set_config(model_.project().tela_config);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        model_.reset(std::move(proj), file_path);
+        runtime_.set_config(model_.project().tela_config);
+        autosave_dirty_.store(true);
+    }
+    autosave_cv_.notify_all();
 }
 
 nlohmann::json StudioMcpEngine::ui_state() const {
@@ -307,18 +465,39 @@ StudioMcpEngine::DispatchResult StudioMcpEngine::handle_jsonrpc(const nlohmann::
 
 nlohmann::json StudioMcpEngine::call_tool(const std::string& name, const nlohmann::json& args) {
     if (name.empty()) return tool_error("Tool name cannot be empty");
+    auto is_readonly_action = [&](const std::string& n) -> bool {
+        static const std::unordered_set<std::string> kReadonly = {
+            "get_studio_state", "list_assets", "list_shots", "get_canvas_graph", "get_job_queue",
+            "get_hardware_and_tela_status", "lint_h3_prompt", "list_recent_projects", "inspect_asset_frame",
+            "verify_media_qa", "get_shot_contact_sheet", "compare_takes"
+        };
+        if (kReadonly.count(n)) return true;
+        const std::string act = args.value("action", std::string());
+        if (n == "manage_consistency_lock" && (act == "get" || act == "presets" || act == "preview")) return true;
+        if (n == "manage_canvas_documents" && act == "list") return true;
+        if (n == "manage_history_film") {
+            return act.empty() || act == "status" || act == "audit" || act == "plan" ||
+                   (act == "music" && !args.contains("record"));
+        }
+        return false;
+    };
     try {
-        if (auto out = dispatch_core_tool(name, args); out.has_value()) {
-            return *out;
+        std::optional<nlohmann::json> result;
+        if (auto o_core = dispatch_core_tool(name, args); o_core.has_value()) {
+            result = std::move(*o_core);
+        } else if (auto o_byoa = dispatch_byoa_tool(name, args); o_byoa.has_value()) {
+            result = std::move(*o_byoa);
+        } else if (auto o_feat = dispatch_features_tool(name, args); o_feat.has_value()) {
+            result = std::move(*o_feat);
+        } else if (auto o_rq = dispatch_render_qa_tool(name, args); o_rq.has_value()) {
+            result = std::move(*o_rq);
         }
-        if (auto out = dispatch_byoa_tool(name, args); out.has_value()) {
-            return *out;
-        }
-        if (auto out = dispatch_features_tool(name, args); out.has_value()) {
-            return *out;
-        }
-        if (auto out = dispatch_render_qa_tool(name, args); out.has_value()) {
-            return *out;
+        if (result.has_value()) {
+            if (!result->value("isError", false) && !is_readonly_action(name)) {
+                autosave_dirty_.store(true);
+                autosave_cv_.notify_all();
+            }
+            return *result;
         }
         return tool_error("Unknown DirectStudio MCP tool: " + name);
     } catch (const std::exception& e) {
@@ -357,6 +536,15 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_core_tool(const std::str
             }},
             {"jobSummary", {{"running", running}, {"queued", queued}, {"completed", completed}, {"failed", failed}}},
             {"legacyPathsToAdopt", tcfg.legacy_paths_to_adopt},
+            {"autosave", {
+                {"enabled", true},
+                {"path", autosave_file_path_locked()},
+                {"lastSavedAtMs", autosave_last_saved_at_ms_},
+                {"lastExternalLoadAtMs", autosave_last_external_load_at_ms_},
+                {"saveCount", autosave_save_count_},
+                {"externalLoadCount", autosave_external_load_count_},
+                {"dirty", autosave_dirty_.load()}
+            }},
             {"project", to_json(model_.project())}
         });
     }
@@ -809,7 +997,91 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_core_tool(const std::str
             ? args.at("weightsPath").get<std::string>()
             : args.value("weights_path", "");
 
-        std::lock_guard<std::mutex> lk(mu_);
+        std::unordered_map<std::string, CharacterIdentityAudit> identity_audits;
+        std::unordered_map<std::string, directcut::SpeakerSimilarityResult> voice_audits;
+        bool identity_audit_stale = false;
+        bool identity_revision_changed = false;
+        if (action == "rank" && args.value("identityAudit", false)) {
+            StudioProject snapshot;
+            std::vector<std::string> selected_take_ids;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                snapshot = model_.project();
+                if (args.contains("takeIds") && args.at("takeIds").is_array()) {
+                    for (const auto& value : args.at("takeIds")) if (value.is_string()) selected_take_ids.push_back(value.get<std::string>());
+                } else if (args.contains("take_ids") && args.at("take_ids").is_array()) {
+                    for (const auto& value : args.at("take_ids")) if (value.is_string()) selected_take_ids.push_back(value.get<std::string>());
+                }
+            }
+            const auto* shot = snapshot.find_shot(id);
+            if (!shot) return tool_error("Shot not found: " + id);
+            const auto identity_fingerprint = [](const StudioShot& value) {
+                nlohmann::json refs = nlohmann::json::array();
+                for (const auto& ref : value.refs) refs.push_back(to_json(ref));
+                nlohmann::json takes = nlohmann::json::array();
+                for (const auto& take : value.takes) takes.push_back({{"id", take.id}, {"outputPath", take.output_path}});
+                return nlohmann::json{
+                    {"id", value.id}, {"mode", to_string(value.mode)}, {"prompt", value.prompt},
+                    {"refs", std::move(refs)}, {"characterBindings", value.extra_fields.value("characterBindings", nlohmann::json::array())},
+                    {"takes", std::move(takes)}
+                }.dump();
+            };
+            const std::string snapshot_fingerprint = identity_fingerprint(*shot);
+            std::string voice_reference;
+            if (!shot->speaker.empty()) {
+                const auto lower = [](std::string value) {
+                    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    return value;
+                };
+                for (const auto& asset : snapshot.assets) {
+                    const std::string entity_id = asset.extra_fields.value("bibleEntityId", "");
+                    if (lower(asset.name) != lower(shot->speaker) && lower(entity_id) != lower(shot->speaker)) continue;
+                    if (asset.extra_fields.contains("voiceProfile") && asset.extra_fields.at("voiceProfile").is_object()) {
+                        voice_reference = asset.extra_fields.at("voiceProfile").value("speakerRefAudio", "");
+                        if (!voice_reference.empty()) break;
+                    }
+                }
+            }
+            for (const auto& take : shot->takes) {
+                if (!selected_take_ids.empty() &&
+                    std::find(selected_take_ids.begin(), selected_take_ids.end(), take.id) == selected_take_ids.end()) continue;
+                CharacterIdentityAuditOptions options;
+                options.max_frames = std::clamp(args.value("identityMaxFrames", 8), 3, 16);
+                identity_audits.emplace(take.id, audit_take_character_identity(*shot, take, snapshot, options));
+                if (!shot->speaker.empty()) {
+                    if (voice_reference.empty()) {
+                        voice_audits.emplace(take.id, directcut::SpeakerSimilarityResult{
+                            "not_observable", 0.0, 0.0, "missing_voice_reference"
+                        });
+                    } else {
+                        voice_audits.emplace(take.id, directcut::compare_speaker_audio(
+                            voice_reference, take.audio_path.value_or(take.output_path)));
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            identity_revision_changed = model_.project().canvas.revision != snapshot.canvas.revision;
+            auto* current = model_.project_mut_unsafe().find_shot_mut(id);
+            identity_audit_stale = !current || identity_fingerprint(*current) != snapshot_fingerprint;
+            if (!identity_audit_stale) {
+                for (auto& take : current->takes) {
+                    const auto audit = identity_audits.find(take.id);
+                    if (audit == identity_audits.end()) continue;
+                    take.extra_fields["identityAudit"] = to_json(audit->second);
+                    take.extra_fields["identityScore"] = audit->second.identity_score;
+                    take.extra_fields["consistencySource"] = audit->second.consistency_source;
+                    const auto voice = voice_audits.find(take.id);
+                    if (voice != voice_audits.end()) {
+                        take.extra_fields["voiceAudit"] = {
+                            {"status", voice->second.status}, {"voiceSimilarity", voice->second.similarity},
+                            {"evaluableSeconds", voice->second.evaluable_seconds}, {"error", voice->second.error}
+                        };
+                    }
+                }
+            }
+        }
+
+        std::unique_lock<std::mutex> lk(mu_);
         StudioShot* s_mut = model_.project_mut_unsafe().find_shot_mut(id);
         if (!s_mut) return tool_error("Shot not found: " + id);
 
@@ -894,6 +1166,19 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_core_tool(const std::str
             } else if (args.contains("hints") && args.at("hints").is_object()) {
                 hints_by_take = args.at("hints");
             }
+            if (!identity_audit_stale) {
+                for (const auto& [take_id, audit] : identity_audits) {
+                    const auto* take = s_mut->find_take(take_id);
+                    auto& hint = hints_by_take[take_id];
+                    const bool external_score =
+                        (hint.is_object() && (hint.contains("consistencyScore") || hint.contains("consistency_score"))) ||
+                        (take && take->extra_fields.is_object() &&
+                         (take->extra_fields.contains("consistencyScore") || take->extra_fields.contains("consistency_score")));
+                    if (!external_score && audit.model_available) hint["consistencyScore"] = audit.identity_score;
+                    hint["consistencySource"] = external_score ? "external_hint" : audit.consistency_source;
+                    hint["identityScore"] = audit.identity_score;
+                }
+            }
             const RankWeights weights = load_rank_weights(req_weights_path);
             const auto ranked = rank_shot_takes(*s_mut, take_ids, weights, hints_by_take);
             nlohmann::json ranked_arr = nlohmann::json::array();
@@ -912,12 +1197,26 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_core_tool(const std::str
                 ranked_arr.push_back(to_json(r));
             }
             const std::string best_id = ranked.empty() ? std::string{} : ranked.front().take_id;
+            nlohmann::json identity_json = nlohmann::json::object();
+            for (const auto& [take_id, audit] : identity_audits) {
+                identity_json[take_id] = to_json(audit);
+                const auto voice = voice_audits.find(take_id);
+                if (voice != voice_audits.end()) {
+                    identity_json[take_id]["voiceAudit"] = {
+                        {"status", voice->second.status}, {"voiceSimilarity", voice->second.similarity},
+                        {"evaluableSeconds", voice->second.evaluable_seconds}, {"error", voice->second.error}
+                    };
+                }
+            }
             return tool_ok({
                 {"ok", true},
                 {"shotId", id},
                 {"ranked", std::move(ranked_arr)},
                 {"bestTakeId", best_id},
-                {"weights", to_json(weights)}
+                {"weights", to_json(weights)},
+                {"identityAudits", std::move(identity_json)},
+                {"identityAuditStale", identity_audit_stale},
+                {"identityAuditRevisionChanged", identity_revision_changed}
             });
         }
         if (action == "record_pick") {
@@ -994,6 +1293,68 @@ std::optional<nlohmann::json> StudioMcpEngine::dispatch_core_tool(const std::str
             nlohmann::json out = to_json(mem);
             out["ok"] = true;
             out["shotId"] = id;
+            const int max_attempts = std::clamp(args.value("maxAttempts", 2), 1, 2);
+            const auto repair_plan = build_review_repair_plan(*s_mut, model_.project(), mem, max_attempts);
+            out["repairPlan"] = repair_plan;
+            out["repairApplied"] = false;
+            out["dryRun"] = true;
+            if (!args.value("applyRepair", false)) return tool_ok(out);
+            out["dryRun"] = false;
+            if (!repair_plan.value("ok", false)) {
+                out["ok"] = false;
+                out["code"] = repair_plan.value("code", "retry_budget_exhausted");
+                return tool_ok(out);
+            }
+            const auto& operation = repair_plan["operations"][0];
+            const std::string kind = operation.value("kind", "");
+            if (operation.value("requiresManualReview", false) ||
+                (kind != "change_reference" && kind != "change_wardrobe_reference" &&
+                 kind != "regenerate_keyframe" && kind != "restore_voice_profile")) {
+                out["requiresManualReview"] = true;
+                return tool_ok(out);
+            }
+
+            const auto original_refs = s_mut->refs;
+            const auto original_active = s_mut->active_take_id;
+            nlohmann::json rendered;
+            if (kind == "restore_voice_profile") {
+                nlohmann::json synth_args = {{"shotId", id}};
+                if (operation.contains("voiceProfile")) {
+                    const auto& profile = operation.at("voiceProfile");
+                    synth_args["engine"] = profile.value("engine", "auto");
+                    synth_args["voiceId"] = profile.value("voiceId", "");
+                    synth_args["speakerAudioPath"] = profile.value("speakerRefAudio", "");
+                    synth_args["voiceDescription"] = profile.value("voiceDescription", "");
+                }
+                lk.unlock();
+                rendered = call_tool("synthesize_voiceover", synth_args);
+                lk.lock();
+            } else {
+                if (operation.contains("referenceBindings") && operation.at("referenceBindings").is_array()) {
+                    std::vector<ShotRefBinding> repaired_refs;
+                    for (const auto& ref : operation.at("referenceBindings")) repaired_refs.push_back(ref_binding_from_json(ref));
+                    model_.bind_shot_refs(id, std::nullopt, std::nullopt, repaired_refs);
+                }
+                lk.unlock();
+                rendered = call_tool("render_shot_draft", {{"shotId", id}, {"reuseUnchanged", false}});
+                lk.lock();
+            }
+            model_.bind_shot_refs(id, std::nullopt, std::nullopt, original_refs);
+            if (auto* current = model_.project_mut_unsafe().find_shot_mut(id)) current->active_take_id = original_active;
+
+            nlohmann::json render_data = rendered;
+            if (rendered.contains("content") && !rendered.at("content").empty()) {
+                render_data = nlohmann::json::parse(rendered.at("content").at(0).at("text").get<std::string>());
+            }
+            if (rendered.value("isError", true) || !render_data.value("ok", false)) {
+                out["ok"] = false;
+                out["repairError"] = render_data.is_string() ? render_data.get<std::string>() : render_data.dump();
+                return tool_ok(out);
+            }
+            out["repairApplied"] = true;
+            out["repairResult"] = render_data;
+            out["newTakeId"] = render_data.value("activeTakeId", "");
+            out["activeTakeId"] = original_active.value_or("");
             return tool_ok(out);
         }
         return tool_error("Unknown manage_takes action: " + action);

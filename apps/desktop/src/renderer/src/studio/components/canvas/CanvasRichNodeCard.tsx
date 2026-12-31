@@ -4,6 +4,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { StudioIcon } from '../../../components/Icons'
 import { buildMediaUrl, type StudioAsset, type StudioCanvasNode, type StudioShot } from '../../studioTypes'
+import { tStudio } from '../../../i18nStudio'
 import { NODE_KIND_COLORS, resolveMediaCardLayout } from './canvasPortsAndLayout'
 
 export interface CanvasTimelineSummary {
@@ -41,7 +42,7 @@ export interface CanvasRichNodeCardProps {
   onPortMouseLeave?: (nodeId: string, direction: 'downstream' | 'upstream') => void
   onPreviewLightbox: (node: StudioCanvasNode, mediaPath: string, mediaType: 'image' | 'video') => void
   onRunNode: (node: StudioCanvasNode) => void
-  onBranchAbNode: (node: StudioCanvasNode) => void
+  onBranchAbNode: (node: StudioCanvasNode, videoEngine?: string) => void
   onDuplicateNode: (node: StudioCanvasNode) => void
   onDeleteNode: (node: StudioCanvasNode) => void
   onFanoutStage3d?: () => void
@@ -104,6 +105,7 @@ export const CanvasRichNodeCard = React.memo<CanvasRichNodeCardProps>(
     thumbMediaPath,
     thumbMediaType,
     timelineSummary,
+    isZh,
     zoom,
     flowLayout = false,
     labels,
@@ -334,6 +336,27 @@ export const CanvasRichNodeCard = React.memo<CanvasRichNodeCardProps>(
             >
               <StudioIcon name="gitBranch" size={12} />
             </button>
+            {isShot && (
+              <select
+                className="dc-canvas-ab-engine-select nodrag"
+                data-testid={`canvas-node-ab-engine-${node.id}`}
+                title={tStudio(isZh ? 'zh-CN' : 'en', 'cvAbEnginePlaceholder')}
+                aria-label={tStudio(isZh ? 'zh-CN' : 'en', 'cvAbEnginePlaceholder')}
+                value=""
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v) onBranchAbNode(node, v)
+                }}
+              >
+                <option value="">{tStudio(isZh ? 'zh-CN' : 'en', 'cvAbEnginePlaceholder')}</option>
+                <option value="fasth3_omniref">FastH3</option>
+                <option value="h3_fl2va">H3 FL2VA</option>
+                <option value="pi_h3_1_5_4step">Pi-H3 4-step</option>
+                <option value="lightx2v_turbo">LightX2V</option>
+              </select>
+            )}
             <button
               type="button"
               className="dc-canvas-node-action-btn"
@@ -611,6 +634,32 @@ export const CanvasRichNodeCard = React.memo<CanvasRichNodeCardProps>(
             {aspectRaw ? ` · ${aspectRaw}` : ''}
             {` · ${String(shot?.frames ?? node.data?.frames ?? 56)}f`}
             {shot?.videoEngine && shot.videoEngine !== 'auto' ? ` · ${shot.videoEngine}` : ''}
+          </div>
+        )}
+
+        {isShot && shot && takes.length >= 2 && onSwitchActiveTake && (
+          <div
+            className="dc-canvas-take-pills nodrag"
+            data-testid={`canvas-take-pills-${node.id}`}
+            title={tStudio(isZh ? 'zh-CN' : 'en', 'cvTakePillsTitle')}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {takes.slice(0, 8).map((tk, idx) => (
+              <button
+                key={tk.id || `take_${idx}`}
+                type="button"
+                className={`dc-canvas-take-pill ${idx === activeTakeIdx ? 'is-active' : ''}`}
+                data-testid="canvas-take-pill"
+                data-take-id={tk.id}
+                data-index={idx}
+                aria-pressed={idx === activeTakeIdx}
+                title={`${tk.tier || 'draft'}${tk.wallSec > 0 ? ` · ${tk.wallSec.toFixed(1)}s` : ''}`}
+                onClick={() => onSwitchActiveTake(shot.id, tk.id)}
+              >
+                #{idx + 1}
+              </button>
+            ))}
           </div>
         )}
 

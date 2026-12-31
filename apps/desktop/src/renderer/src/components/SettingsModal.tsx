@@ -601,10 +601,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const tabs: Array<{ id: SettingsTabId; label: string }> = [
     { id: 'general', label: zh ? '常规与外观' : ja ? '一般と外観' : ko ? '일반 및 외관' : 'General' },
-    ...(!editOnlyMode ? [{ id: 'tela' as const, label: zh ? 'AI 引擎 (Tela)' : 'AI Engine (Tela)' }] : []),
+    ...(!editOnlyMode ? [{ id: 'tela' as const, label: zh ? '引擎与模型' : 'Engines & Models' }] : []),
     { id: 'shortcuts', label: zh ? '快捷键' : ja ? 'ショートカット' : ko ? '단축키' : 'Shortcuts' },
     { id: 'ai', label: zh ? 'AI 与代理' : ja ? 'AI とエージェント' : ko ? 'AI 및 에이전트' : 'AI & Agents' },
-    { id: 'models', label: zh ? '模型管理' : ja ? 'モデル管理' : ko ? '모델 관리' : 'Models' },
+    { id: 'models', label: zh ? '本地模型' : ja ? 'ローカルモデル' : ko ? '로컬 모델' : 'Local Models' },
     { id: 'fonts', label: zh ? '字体管理' : ja ? 'フォント管理' : ko ? '글꼴 관리' : 'Fonts' },
     { id: 'updates', label: zh ? '更新与关于' : ja ? 'アップデートと情報' : ko ? '업데이트 및 정보' : 'Updates' }
   ]
@@ -1192,6 +1192,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               initialPackId={initialPackId}
               onToast={onToast}
               onStatusChange={onTelaStatusChange}
+              onOpenLocalModels={() => setActiveTab('models')}
             />
           )}
 

@@ -8,6 +8,16 @@ import { getExtraTranslations } from '../i18nExtra'
 import type { TimelineCanvasHandle } from '../types/magicAnim'
 import { makeDefaultProject, makeUuid, normalizeLoadedProject, serializeRoomDocument, type Project } from '../types/project'
 import { readBrandStorage, removeBrandStorage, writeBrandStorage } from '../../../shared/brand'
+import { shouldClearDirtyAfterSave } from '../../../shared/saveVersionModel'
+import type { ProjectImportReport } from '../../../preload/index.d'
+import { settleAutoSaveOperation, shouldNotifyAutoSaveError, type AutoSaveErrorState } from './autoSaveErrorModel'
+import { extractCachedImportReport, findExistingImportTab } from '../../../shared/projectImportTabs'
+
+interface AutoSaveErrorPayload {
+  kind: 'autosave' | 'recovery'
+  filePath: string
+  message: string
+}
 
 const OPEN_TABS_STORAGE_KEY = 'directcut.openTabs.v1'
 
@@ -51,6 +61,9 @@ interface UseProjectTabsOptions {
   onTabsPruned?: () => void
   tabSwitchLockedRef?: React.MutableRefObject<boolean>
   autoSaveEnabled?: boolean
+  onAutoSaveError?: (error: AutoSaveErrorPayload) => void
+  onImportReport?: (report: ProjectImportReport) => void
+  onProjectContextChange?: () => void
 }
 
 export function useProjectTabs({
@@ -73,7 +86,10 @@ export function useProjectTabs({
   showToast,
   onTabsPruned,
   tabSwitchLockedRef,
-  autoSaveEnabled = true
+  autoSaveEnabled = true,
+  onAutoSaveError,
+  onImportReport,
+  onProjectContextChange
 }: UseProjectTabsOptions) {
   const ex = getExtraTranslations(language)
   const initialTabIdRef = useRef<string>(makeUuid())
@@ -95,6 +111,7 @@ export function useProjectTabs({
   const editVersionRef = useRef(0)
   const blockedAutoSavePathsRef = useRef<Set<string>>(new Set())
   const bootRestoredRef = useRef(false)
+  const autoSaveErrorRef = useRef<AutoSaveErrorState | null>(null)
 
   const tabsRef = useRef<ProjectTabMeta[]>(tabs)
   tabsRef.current = tabs
@@ -110,6 +127,10 @@ export function useProjectTabs({
   lastSavedAtRef.current = lastSavedAt
   const onTabsPrunedRef = useRef(onTabsPruned)
   onTabsPrunedRef.current = onTabsPruned
+  const onImportReportRef = useRef(onImportReport)
+  onImportReportRef.current = onImportReport
+  const onProjectContextChangeRef = useRef(onProjectContextChange)
+  onProjectContextChangeRef.current = onProjectContextChange
 
   useEffect(() => {
     setTabs((prev) =>
@@ -121,8 +142,20 @@ export function useProjectTabs({
     )
   }, [activeTabId, projectTitle, projectPath, activeDirty, lastSavedAt])
 
+  const reportAutoSaveError = useCallback((kind: 'autosave' | 'recovery', filePath: string, error: unknown) => {
+    const next: AutoSaveErrorState = {
+      filePath,
+      message: error instanceof Error ? error.message : String(error || 'Unknown save error'),
+      notifiedAt: Date.now()
+    }
+    if (!shouldNotifyAutoSaveError(autoSaveErrorRef.current, next, next.notifiedAt)) return
+    autoSaveErrorRef.current = next
+    onAutoSaveError?.({ kind, filePath, message: next.message })
+  }, [onAutoSaveError])
+
   const markDirty = useCallback(() => {
     editVersionRef.current += 1
+    activeDirtyRef.current = true
     setActiveDirty(true)
     setAutoSaveTick((v) => v + 1)
   }, [])
@@ -151,30 +184,39 @@ export function useProjectTabs({
       if (activeTabIdRef.current !== tabIdAtSchedule || projectPathRef.current !== pathAtSchedule) return
       if (normScheduled && blockedAutoSavePathsRef.current.has(normScheduled)) return
       const json = serializeRoomDocument(projectRef.current, true)
-      void window.directCut.saveRoomSilent(pathAtSchedule, json).then((res) => {
-        if (!res?.ok) return
+      void settleAutoSaveOperation(window.directCut.saveRoomSilent(pathAtSchedule, json, versionAtSchedule), (savedAt) => {
+        autoSaveErrorRef.current = null
         if (activeTabIdRef.current === tabIdAtSchedule) {
-          setLastSavedAt(res.savedAt ?? Date.now())
-          if (editVersionRef.current === versionAtSchedule) setActiveDirty(false)
+          setLastSavedAt(savedAt ?? Date.now())
+          if (shouldClearDirtyAfterSave(versionAtSchedule, editVersionRef.current)) {
+            activeDirtyRef.current = false
+            setActiveDirty(false)
+          }
         }
+      }, (error) => {
+        reportAutoSaveError('autosave', pathAtSchedule, error)
       })
     }, 2000)
 
     return () => window.clearTimeout(timer)
-  }, [autoSaveEnabled, autoSaveTick, projectPath, activeDirty, activeTabId, projectRef])
+  }, [autoSaveEnabled, autoSaveTick, projectPath, activeDirty, activeTabId, projectRef, reportAutoSaveError])
 
   // 2.5-second debounced async crash-recovery snapshot for dirty Untitled projects
   useEffect(() => {
-    if (projectPath || !activeDirty || !window.directCut?.saveRecoverySnapshot) return
+    if (!autoSaveEnabled || projectPath || !activeDirty || !window.directCut?.saveRecoverySnapshot) return
     const tabIdAtSchedule = activeTabId
     const titleAtSchedule = projectTitle
     const timer = window.setTimeout(() => {
       if (activeTabIdRef.current !== tabIdAtSchedule || projectPathRef.current) return
       const json = serializeRoomDocument(projectRef.current)
-      void window.directCut.saveRecoverySnapshot?.(tabIdAtSchedule, titleAtSchedule, json)
+      void settleAutoSaveOperation(window.directCut.saveRecoverySnapshot!(tabIdAtSchedule, titleAtSchedule, json), () => {
+        autoSaveErrorRef.current = null
+      }, (error) => {
+        reportAutoSaveError('recovery', `recovery:${tabIdAtSchedule}`, error)
+      })
     }, 2500)
     return () => window.clearTimeout(timer)
-  }, [autoSaveTick, projectPath, activeDirty, activeTabId, projectTitle, projectRef])
+  }, [autoSaveEnabled, autoSaveTick, projectPath, activeDirty, activeTabId, projectTitle, projectRef, reportAutoSaveError])
 
   // Persist open file-backed tab slots to localStorage for restart restoration
   useEffect(() => {
@@ -219,6 +261,7 @@ export function useProjectTabs({
       id,
       title: projectTitleRef.current,
       filePath: projectPathRef.current,
+      sourceFilePath: tabSnapshotsRef.current.get(id)?.sourceFilePath ?? tabsRef.current.find((t) => t.id === id)?.sourceFilePath,
       dirty: activeDirtyRef.current,
       lastSavedAt: lastSavedAtRef.current,
       project: projectRef.current,
@@ -256,6 +299,7 @@ export function useProjectTabs({
       setLastSavedAt(snap.lastSavedAt)
       selectSingleClip(snap.selectedClipId)
       setActiveFolderId(null)
+      onProjectContextChangeRef.current?.()
     },
     [
       isLiveDraggingRef,
@@ -289,7 +333,7 @@ export function useProjectTabs({
   )
 
   const createNewTab = useCallback(
-    (opts?: { id?: string; title?: string; filePath?: string; project?: Project; dirty?: boolean }) => {
+    (opts?: { id?: string; title?: string; filePath?: string; sourceFilePath?: string; project?: Project; dirty?: boolean }) => {
       if (tabSwitchLockedRef?.current) {
         showToast(language === 'zh-CN' ? 'Magic AI 运行期间无法新建工程标签' : 'Cannot open new tab while Magic AI is running', 2200)
         return
@@ -302,6 +346,7 @@ export function useProjectTabs({
         id: newId,
         title,
         filePath: opts?.filePath ?? '',
+        sourceFilePath: opts?.sourceFilePath,
         dirty: opts?.dirty ?? false,
         lastSavedAt: opts?.filePath ? Date.now() : null,
         project: opts?.project ?? makeDefaultProject(),
@@ -313,7 +358,7 @@ export function useProjectTabs({
       tabSnapshotsRef.current.set(newId, nextSnap)
       const nextTabs: ProjectTabMeta[] = [
         ...tabsRef.current,
-        { id: newId, title: nextSnap.title, filePath: nextSnap.filePath, dirty: nextSnap.dirty, lastSavedAt: nextSnap.lastSavedAt }
+        { id: newId, title: nextSnap.title, filePath: nextSnap.filePath, dirty: nextSnap.dirty, lastSavedAt: nextSnap.lastSavedAt, sourceFilePath: nextSnap.sourceFilePath }
       ]
       tabsRef.current = nextTabs
       setTabs(nextTabs)
@@ -365,7 +410,7 @@ export function useProjectTabs({
   )
 
   const openRoomFromContent = useCallback(
-    (filePath: string, content: string, opts?: { title?: string; dirty?: boolean; tabId?: string; silentToast?: boolean }): boolean => {
+    (filePath: string, content: string, opts?: { title?: string; dirty?: boolean; tabId?: string; silentToast?: boolean; sourceFilePath?: string }): boolean => {
       try {
         const parsed = JSON.parse(content) as { project?: Project }
         const rawProj = (parsed.project ?? parsed) as Project
@@ -386,17 +431,17 @@ export function useProjectTabs({
         const normTarget = normalizeFsPath(filePath)
         if (normTarget) blockedAutoSavePathsRef.current.delete(normTarget)
 
-        // Deduplicate: if this file is already open in a tab, focus that tab instead of duplicating.
-        if (normTarget) {
-          const existing = tabsRef.current.find((t) => t.filePath && normalizeFsPath(t.filePath) === normTarget)
-          if (existing) {
-            switchTab(existing.id)
-            return true
-          }
+        // Deduplicate: if this file or source draft is already open in a tab, focus that tab instead of duplicating.
+        const existing = findExistingImportTab(tabsRef.current, filePath, opts?.sourceFilePath)
+        if (existing) {
+          if (existing.id !== activeTabIdRef.current) switchTab(existing.id)
+          return true
         }
 
+        onProjectContextChangeRef.current?.()
         const parts = filePath ? filePath.split(/[\\/]/) : []
-        const title = opts?.title || parts[parts.length - 1] || 'Project.room'
+        const sourceName = opts?.sourceFilePath ? (opts.sourceFilePath.split(/[\\/]/).pop() || '') : ''
+        const title = opts?.title || parts[parts.length - 1] || sourceName || 'Project.room'
         const isDirty = Boolean(opts?.dirty)
 
         if (!projectPathRef.current && !activeDirtyRef.current && tabsRef.current.length === 1) {
@@ -412,8 +457,30 @@ export function useProjectTabs({
           setLastSavedAt(filePath ? Date.now() : null)
           selectSingleClip(null)
           setActiveFolderId(null)
+          const curId = activeTabIdRef.current
+          const prevMeta = tabsRef.current[0]
+          if (prevMeta && prevMeta.id === curId) {
+            const updatedMeta: ProjectTabMeta = {
+              ...prevMeta,
+              title,
+              filePath,
+              sourceFilePath: opts?.sourceFilePath,
+              dirty: isDirty,
+              lastSavedAt: filePath ? Date.now() : null
+            }
+            tabsRef.current = [updatedMeta]
+            setTabs([updatedMeta])
+            tabSnapshotsRef.current.set(curId, {
+              ...updatedMeta,
+              project: proj,
+              undoStack: [],
+              redoStack: [],
+              selectedClipId: null,
+              playhead: 0
+            })
+          }
         } else {
-          createNewTab({ id: opts?.tabId, title, filePath, project: proj, dirty: isDirty })
+          createNewTab({ id: opts?.tabId, title, filePath, sourceFilePath: opts?.sourceFilePath, project: proj, dirty: isDirty })
         }
         if (!opts?.silentToast) {
           showToast(`${ex.toastOpened} ${title}`, 2000)
@@ -450,13 +517,34 @@ export function useProjectTabs({
     ]
   )
 
+  const showProjectImportToast = useCallback((report?: ProjectImportReport) => {
+    if (!report) return
+    const degraded = report.warnings?.length ?? report.degradedCount ?? 0
+    const missing = report.missingAssets?.length ?? 0
+    showToast(
+      language === 'zh-CN'
+        ? `已导入 ${report.clipCount} 个片段、${report.captionCount} 条字幕；${missing} 个缺失素材，${degraded} 项降级`
+        : `Imported ${report.clipCount} clips and ${report.captionCount} captions; ${missing} missing assets, ${degraded} degraded items`,
+      4200
+    )
+  }, [language, showToast])
+
   const openExternalRoomFile = useCallback(
     async (filePath: string, silentToast = false): Promise<boolean> => {
       if (!filePath) return false
       const normTarget = normalizeFsPath(filePath)
-      const existing = tabsRef.current.find((t) => t.filePath && normalizeFsPath(t.filePath) === normTarget)
+      const existing = findExistingImportTab(tabsRef.current, filePath)
       if (existing) {
-        switchTab(existing.id)
+        if (existing.id !== activeTabIdRef.current) switchTab(existing.id)
+        let report = extractCachedImportReport(projectRef.current) as ProjectImportReport | undefined
+        if (!report) {
+          const res = await window.directCut?.readRoomFile?.(filePath, true)
+          if (res && res.ok !== false && 'importReport' in res && res.importReport) report = res.importReport
+        }
+        if (report) {
+          showProjectImportToast(report)
+          onImportReportRef.current?.(report)
+        }
         return true
       }
       const res = await window.directCut?.readRoomFile?.(filePath)
@@ -480,15 +568,20 @@ export function useProjectTabs({
         }
         return false
       }
-      return openRoomFromContent(res.filePath, res.content, { silentToast })
+      const opened = openRoomFromContent(res.filePath, res.content, { title: res.title, silentToast: silentToast || Boolean(res.importReport), sourceFilePath: res.sourceFilePath })
+      if (opened) {
+        showProjectImportToast(res.importReport)
+        if (res.importReport) onImportReportRef.current?.(res.importReport)
+      }
+      return opened
     },
-    [language, openRoomFromContent, showToast, switchTab]
+    [language, openRoomFromContent, showProjectImportToast, showToast, switchTab]
   )
 
   const handleOpenRoom = useCallback(async () => {
-    const res = await window.directCut?.openRoomDialog()
+    const res = await window.directCut?.openRoomDialog(true)
     if (!res) return
-    if (res.ok === false || !('content' in res) || !res.content) {
+    if (res.ok === false) {
       const reason = 'reason' in res ? res.reason : 'unreadable'
       const normBad = normalizeFsPath(res.filePath || '')
       if (reason === 'unreadable' && normBad) blockedAutoSavePathsRef.current.add(normBad)
@@ -504,8 +597,50 @@ export function useProjectTabs({
       )
       return
     }
-    openRoomFromContent(res.filePath, res.content)
-  }, [language, openRoomFromContent, showToast])
+    if (res.sourceFilePath && (res.reportOnly || !res.content)) {
+      const preflightPath = res.sourceFilePath
+      const existing = findExistingImportTab(tabsRef.current, preflightPath, res.sourceFilePath)
+      if (existing) {
+        if (existing.id !== activeTabIdRef.current) switchTab(existing.id)
+        const report = res.importReport || (extractCachedImportReport(projectRef.current) as ProjectImportReport | undefined)
+        if (report) {
+          showProjectImportToast(report)
+          onImportReportRef.current?.(report)
+        }
+        return
+      }
+      const full = await window.directCut?.readRoomFile?.(res.sourceFilePath, false)
+      if (!full || full.ok === false || !('content' in full) || !full.content) {
+        const reason = full && 'reason' in full ? full.reason : 'unreadable'
+        showToast(
+          reason === 'missing'
+            ? (language === 'zh-CN' ? '选中的工程文件不存在' : 'Selected project file does not exist')
+            : (language === 'zh-CN' ? '工程文件不可读或已损坏，已阻止自动保存保护原文件' : 'Project file is unreadable or corrupted — auto-save blocked to protect original file'),
+          4200
+        )
+        return
+      }
+      const opened = openRoomFromContent(full.filePath, full.content, {
+        title: full.title,
+        silentToast: Boolean(full.importReport),
+        sourceFilePath: full.sourceFilePath
+      })
+      if (opened) {
+        showProjectImportToast(full.importReport)
+        if (full.importReport) onImportReportRef.current?.(full.importReport)
+      }
+      return
+    }
+    if (!('content' in res) || !res.content) {
+      showToast(language === 'zh-CN' ? '工程文件不可读或已损坏' : 'Project file is unreadable or corrupted', 4200)
+      return
+    }
+    const opened = openRoomFromContent(res.filePath, res.content, { title: res.title, silentToast: Boolean(res.importReport), sourceFilePath: res.sourceFilePath })
+    if (opened) {
+      showProjectImportToast(res.importReport)
+      if (res.importReport) onImportReportRef.current?.(res.importReport)
+    }
+  }, [language, openRoomFromContent, showProjectImportToast, showToast, switchTab])
 
   const saveTabById = useCallback(
     async (targetId: string, forceSaveAs = false): Promise<boolean> => {
@@ -516,21 +651,24 @@ export function useProjectTabs({
       const curTitle = isActive ? projectTitleRef.current : (snap?.title ?? 'Untitled.room')
       if (!proj) return false
 
+      const versionAtStart = editVersionRef.current
       const json = serializeRoomDocument(proj, true)
       if (!forceSaveAs && curPath && window.directCut?.saveRoomSilent) {
-        const res = await window.directCut.saveRoomSilent(curPath, json)
+        const res = await window.directCut.saveRoomSilent(curPath, json, versionAtStart)
         if (res?.ok) {
+          const clean = shouldClearDirtyAfterSave(versionAtStart, editVersionRef.current)
           const normSaved = normalizeFsPath(curPath)
           if (normSaved) blockedAutoSavePathsRef.current.delete(normSaved)
           const savedAt = res.savedAt ?? Date.now()
-          void window.directCut?.deleteRecoverySnapshot?.(targetId)
-          if (isActive) {
-            setActiveDirty(false)
+          if (clean) void window.directCut?.deleteRecoverySnapshot?.(targetId)
+          if (targetId === activeTabIdRef.current) {
+            activeDirtyRef.current = !clean
+            setActiveDirty(!clean)
             setLastSavedAt(savedAt)
           } else if (snap) {
-            snap.dirty = false
+            snap.dirty = clean ? false : snap.dirty
             snap.lastSavedAt = savedAt
-            setTabs((prev) => prev.map((t) => (t.id === targetId ? { ...t, dirty: false, lastSavedAt: savedAt } : t)))
+            setTabs((prev) => prev.map((t) => (t.id === targetId ? { ...t, dirty: clean ? false : t.dirty, lastSavedAt: savedAt } : t)))
           }
           showToast(`${ex.toastSaved} ${curTitle}`, 1800)
           return true
@@ -538,32 +676,33 @@ export function useProjectTabs({
       }
 
       // Save untitled/background tabs directly without stealing active tab focus.
-      const saved = await window.directCut?.saveRoomDialog(json, curTitle)
+      const saved = await window.directCut?.saveRoomDialog(json, curTitle, versionAtStart)
       if (!saved) return false
+      const clean = shouldClearDirtyAfterSave(versionAtStart, editVersionRef.current)
       const normSavedAs = normalizeFsPath(saved)
       if (normSavedAs) blockedAutoSavePathsRef.current.delete(normSavedAs)
       const savedAt = Date.now()
-      void window.directCut?.deleteRecoverySnapshot?.(targetId)
+      if (clean) void window.directCut?.deleteRecoverySnapshot?.(targetId)
       const parts = saved.split(/[\\/]/)
       const nextTitle = parts[parts.length - 1] || curTitle
       if (targetId === activeTabIdRef.current) {
         localSyncSeqRef.current += 1
         projectPathRef.current = saved
         projectTitleRef.current = nextTitle
-        activeDirtyRef.current = false
+        activeDirtyRef.current = !clean
         setProjectPath(saved)
         setProjectTitle(nextTitle)
-        setActiveDirty(false)
+        setActiveDirty(!clean)
         setLastSavedAt(savedAt)
       } else {
         if (snap) {
           snap.filePath = saved
           snap.title = nextTitle
-          snap.dirty = false
+          snap.dirty = clean ? false : snap.dirty
           snap.lastSavedAt = savedAt
         }
         const nextTabs = tabsRef.current.map((t) =>
-          t.id === targetId ? { ...t, filePath: saved, title: nextTitle, dirty: false, lastSavedAt: savedAt } : t
+          t.id === targetId ? { ...t, filePath: saved, title: nextTitle, dirty: clean ? false : t.dirty, lastSavedAt: savedAt } : t
         )
         tabsRef.current = nextTabs
         setTabs(nextTabs)

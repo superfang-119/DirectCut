@@ -2,6 +2,7 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 #include "mcp_internal.hpp"
+#include "directcut/editor_plugin.hpp"
 #include "directcut/fx_package_loader.hpp"
 #include "directcut/slimsam_segmenter.hpp"
 
@@ -311,7 +312,7 @@ nlohmann::json build_interactive_matte_response(
 std::optional<nlohmann::json> McpEngine::dispatch_wave6_tools_locked(
     const std::string& name,
     const nlohmann::json& args,
-    const std::string& /*client_name*/,
+    const std::string& client_name,
     DraftSession* draft,
     DispatchResult& meta
 ) {
@@ -600,12 +601,34 @@ std::optional<nlohmann::json> McpEngine::dispatch_wave6_tools_locked(
     if (name == "manage_fx_packages") {
         const std::string action = to_lower(trim_str(args.value("action", "")));
         if (action != "list" && action != "inspect" && action != "reload" &&
-            action != "apply" && action != "remove" && action != "run_fixtures") {
-            throw ToolError("action must be list, inspect, reload, apply, remove or run_fixtures.");
+            action != "apply" && action != "remove" && action != "run_fixtures" && action != "editor_api") {
+            throw ToolError("action must be list, inspect, reload, apply, remove, run_fixtures or editor_api.");
         }
 
         auto& registry = FxPackageRegistry::instance();
         const std::vector<std::string> extra_dirs = parse_extra_dirs_arg(args);
+        auto load_plugins = [&]() { return load_editor_plugins(registry.search_dirs()); };
+        auto api_payload = [](const EditorPluginLoadResult& loaded) {
+            auto invalid = nlohmann::json::array();
+            for (const auto& issue : loaded.invalid) invalid.push_back(editor_plugin_issue_to_json(issue));
+            return nlohmann::json{
+                {"apiVersion", 1},
+                {"configFile", "editor-plugin.json"},
+                {"lifecycle", {"discovered", "validated", "previewed", "applied", "failed"}},
+                {"permissions", {"captions.write", "timeline.write", "effects.write"}},
+                {"capabilities", {{"dryRun", true}, {"inputSchema", true}, {"mcpToolAllowlist", 3}}},
+                {"count", loaded.plugins.size()},
+                {"invalid_count", loaded.invalid.size()},
+                {"invalid_editor_plugins", std::move(invalid)}
+            };
+        };
+        if (action == "editor_api") {
+            if (!extra_dirs.empty()) registry.discover_and_reload(extra_dirs);
+            auto response = api_payload(load_plugins());
+            response["action"] = "editor_api";
+            response["ok"] = true;
+            return json_content(response);
+        }
 
         auto build_list_payload = [&](const std::string& act_name) {
             const auto pkgs = registry.list_packages();
@@ -622,6 +645,9 @@ std::optional<nlohmann::json> McpEngine::dispatch_wave6_tools_locked(
             }
             nlohmann::json inv_arr = nlohmann::json::array();
             for (const auto& pkg : invalid_pkgs) inv_arr.push_back(fx_package_to_json(pkg, false));
+            const auto loaded = load_plugins();
+            auto editor_arr = nlohmann::json::array();
+            for (const auto& plugin : loaded.plugins) editor_arr.push_back(editor_plugin_to_json(plugin));
             return nlohmann::json{
                 {"action", act_name},
                 {"ok", true},
@@ -633,7 +659,9 @@ std::optional<nlohmann::json> McpEngine::dispatch_wave6_tools_locked(
                 {"transition_count", transition_cnt},
                 {"packages", std::move(pkg_arr)},
                 {"invalid_count", inv_arr.size()},
-                {"invalid_packages", std::move(inv_arr)}
+                {"invalid_packages", std::move(inv_arr)},
+                {"editor_plugins", std::move(editor_arr)},
+                {"editor_api", api_payload(loaded)}
             };
         };
 
@@ -663,6 +691,46 @@ std::optional<nlohmann::json> McpEngine::dispatch_wave6_tools_locked(
             }
             return "";
         };
+
+        const std::string plugin_id = trim_str(args.value("plugin_id", ""));
+        if (!plugin_id.empty()) {
+            const auto loaded = load_plugins();
+            const auto* plugin = find_editor_plugin(loaded, plugin_id);
+            if (!plugin) throw ToolError("Editor plugin not found or invalid: " + plugin_id);
+            if (action == "inspect") {
+                return json_content({
+                    {"action", "inspect"},
+                    {"ok", true},
+                    {"plugin", editor_plugin_to_json(*plugin, true)}
+                });
+            }
+            if (action != "apply") throw ToolError("Editor plugin action must be inspect or apply.");
+            const auto input = args.value("input", nlohmann::json::object());
+            auto resolved = resolve_editor_plugin_invocation(*plugin, input);
+            const bool dry_run = args.value("dryRun", args.value("dry_run", false));
+            auto response_plugin = *plugin;
+            response_plugin.lifecycle = dry_run ? "previewed" : "applied";
+            if (dry_run) {
+                return json_content({
+                    {"action", "apply"},
+                    {"ok", true},
+                    {"dryRun", true},
+                    {"mutated", false},
+                    {"plugin", editor_plugin_to_json(response_plugin, true)},
+                    {"resolvedArguments", std::move(resolved)}
+                });
+            }
+            auto tool_result = execute_tool_locked(plugin->action.tool, resolved, client_name, draft, meta);
+            return json_content({
+                {"action", "apply"},
+                {"ok", true},
+                {"dryRun", false},
+                {"mutated", true},
+                {"plugin", editor_plugin_to_json(response_plugin, true)},
+                {"resolvedArguments", std::move(resolved)},
+                {"toolResult", std::move(tool_result)}
+            });
+        }
 
         if (action == "inspect") {
             const std::string pkg_id = extract_pkg_id();

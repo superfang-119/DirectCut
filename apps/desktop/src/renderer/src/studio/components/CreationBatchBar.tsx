@@ -3,16 +3,18 @@
 
 import React, { useEffect, useMemo, useState } from 'react'
 import type { EngineStatusSnapshot } from '../../../../shared/telaEngineTypes'
-import type { RenderEtaResult, RenderEtaSource } from '../../../../shared/spendDeskTypes'
+import type { RenderEtaSource } from '../../../../shared/spendDeskTypes'
+import { summarizeRenderEtaResults, type CanvasRunEstimateSummary } from './canvas/canvasRunEstimate'
 import { StudioIcon } from '../../components/Icons'
 import { useStudioI18n, type StudioTranslationKey, type UILanguage } from '../../i18nStudio'
 import { summarizeCreationWorkflow } from '../creationWorkflowModel'
 import type { RenderJob, StudioShot } from '../studioTypes'
 
-const ETA_SOURCE_KEYS: Record<RenderEtaSource, StudioTranslationKey> = {
+const ETA_SOURCE_KEYS: Record<RenderEtaSource | 'per_shot_sum', StudioTranslationKey> = {
   exact_median: 'preflightEtaExact',
   work_scaled: 'preflightEtaScaled',
-  reference_fallback: 'preflightEtaReference'
+  reference_fallback: 'preflightEtaReference',
+  per_shot_sum: 'preflightEtaPerShotSum'
 }
 
 function formatBatchEta(seconds: number): string {
@@ -50,7 +52,7 @@ export const CreationBatchBar: React.FC<CreationBatchBarProps> = ({
 }) => {
   const { t } = useStudioI18n(lang)
   const [detailsOpen, setDetailsOpen] = useState(false)
-  const [etaResult, setEtaResult] = useState<RenderEtaResult | null>(null)
+  const [etaResult, setEtaResult] = useState<CanvasRunEstimateSummary | null>(null)
   const [etaState, setEtaState] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
   const selectedShots = useMemo(() => {
     const ids = new Set(selectedShotIds)
@@ -58,7 +60,7 @@ export const CreationBatchBar: React.FC<CreationBatchBarProps> = ({
   }, [selectedShotIds, shots])
   const summary = summarizeCreationWorkflow(shots, jobs, selectedShotIds)
   const selectionKey = selectedShots
-    .map((shot) => `${shot.id}:${shot.frames}:${shot.steps}:${shot.width}:${shot.height}`)
+    .map((shot) => `${shot.id}:${shot.mode}:${shot.frames}:${shot.steps}:${shot.width}:${shot.height}:${shot.durationSec}:${shot.fps}`)
     .join('|')
   const engineMissing = telaStatus?.configured === false
 
@@ -75,21 +77,20 @@ export const CreationBatchBar: React.FC<CreationBatchBarProps> = ({
       return
     }
     setEtaState('loading')
-    const frames = Math.max(1, ...selectedShots.map((shot) => shot.frames || 1))
-    const steps = Math.max(1, ...selectedShots.map((shot) => shot.steps || 1))
-    const width = Math.max(2, ...selectedShots.map((shot) => shot.width || 2))
-    const height = Math.max(2, ...selectedShots.map((shot) => shot.height || 2))
-    void estimate({
-      kind: 'video',
-      frames,
-      takes: selectedShots.length,
-      steps,
-      width,
-      height
-    }).then((result) => {
+    void Promise.all(selectedShots.map((shot) => estimate({
+      kind: shot.mode === 'image' ? 'image' : shot.mode === 'upscale_only' ? 'upscale' : 'video',
+      mode: shot.mode,
+      width: shot.width,
+      height: shot.height,
+      frames: shot.frames,
+      durationSec: shot.durationSec,
+      fps: shot.fps,
+      takes: 1,
+      steps: shot.steps
+    }))).then((results) => {
       if (cancelled) return
-      if (result && Number.isFinite(result.estimatedSec) && result.estimatedSec > 0) {
-        setEtaResult(result)
+      if (results.every((result) => result && Number.isFinite(result.estimatedSec) && result.estimatedSec > 0)) {
+        setEtaResult(summarizeRenderEtaResults(results))
         setEtaState('ready')
       } else {
         setEtaState('unavailable')

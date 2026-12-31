@@ -1464,8 +1464,16 @@ int apply_transcript_to_captions(
         return false;
     };
 
+    auto to_caption_word = [](const TranscriptWord& source) {
+        CaptionWord word;
+        word.start = source.start;
+        word.end = source.end;
+        word.text = source.text;
+        return word;
+    };
+
     // Group words into concise single-page caption cues respecting display width, punctuation & pause gaps.
-    struct Cue { double start; double end; std::string text; };
+    struct Cue { double start; double end; std::string text; std::vector<CaptionWord> words; };
     std::vector<Cue> cues;
     Cue cur{0.0, 0.0, ""};
     int cur_cols = 0;
@@ -1478,7 +1486,7 @@ int apply_transcript_to_captions(
         const bool len_break = !cur.text.empty() && (cur_cols + (sp_gap ? 1 : 0) + w_cols > max_cols);
         if (gap_break || punct_break || len_break) {
             cues.push_back(cur);
-            cur = {w.start, w.end, w.text};
+            cur = {w.start, w.end, w.text, {to_caption_word(w)}};
             cur_cols = w_cols;
         } else {
             if (cur.text.empty()) {
@@ -1490,6 +1498,7 @@ int apply_transcript_to_captions(
             cur.text += w.text;
             cur_cols += w_cols;
             cur.end = w.end;
+            cur.words.push_back(to_caption_word(w));
         }
     }
     if (!cur.text.empty()) cues.push_back(cur);
@@ -1514,11 +1523,11 @@ int apply_transcript_to_captions(
     ct.hidden = false;
     if (replace_existing) ct.overrides.clear();
 
-    struct PlacedCue { double start; double end; std::string text; };
+    struct PlacedCue { double start; double end; std::string text; std::vector<CaptionWord> words; };
     std::vector<PlacedCue> placed;
     if (matching_clips.empty()) {
         for (const auto& q : cues) {
-            placed.push_back({std::round(q.start * 1000.0) / 1000.0, std::round(q.end * 1000.0) / 1000.0, q.text});
+            placed.push_back({std::round(q.start * 1000.0) / 1000.0, std::round(q.end * 1000.0) / 1000.0, q.text, q.words});
         }
     } else {
         for (const Clip* c : matching_clips) {
@@ -1530,7 +1539,17 @@ int apply_transcript_to_captions(
                 const double clamped_e = std::min(src_hi, q.end);
                 const double tl_s = c->timeline_time_for_source(clamped_s);
                 const double tl_e = std::min(c->end(), std::max(tl_s + 0.08, c->timeline_time_for_source(clamped_e)));
-                placed.push_back({std::round(tl_s * 1000.0) / 1000.0, std::round(tl_e * 1000.0) / 1000.0, q.text});
+                std::vector<CaptionWord> mapped_words;
+                for (const auto& source_word : q.words) {
+                    if (source_word.end < src_lo + 0.02 || source_word.start > src_hi - 0.02) continue;
+                    const double word_start = std::max(src_lo, source_word.start);
+                    const double word_end = std::min(src_hi, source_word.end);
+                    CaptionWord mapped = source_word;
+                    mapped.start = std::round(c->timeline_time_for_source(word_start) * 1000.0) / 1000.0;
+                    mapped.end = std::round(c->timeline_time_for_source(word_end) * 1000.0) / 1000.0;
+                    if (mapped.end > mapped.start) mapped_words.push_back(std::move(mapped));
+                }
+                placed.push_back({std::round(tl_s * 1000.0) / 1000.0, std::round(tl_e * 1000.0) / 1000.0, q.text, std::move(mapped_words)});
             }
         }
     }
@@ -1540,7 +1559,12 @@ int apply_transcript_to_captions(
 
     int added = 0;
     for (size_t i = 0; i < placed.size(); ++i) {
-        ct.overrides.push_back({placed[i].start, placed[i].text});
+        CaptionOverride override;
+        override.time = placed[i].start;
+        override.end = placed[i].end;
+        override.text = placed[i].text;
+        if (!placed[i].words.empty()) override.words = placed[i].words;
+        ct.overrides.push_back(std::move(override));
         ++added;
         // Insert an explicit silent clear anchor whenever speech pauses > 0.12s before the next cue (or at end)
         // so captions vanish right when speech stops instead of lingering for 3.0s into silence.

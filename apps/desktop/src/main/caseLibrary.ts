@@ -7,6 +7,8 @@ import { existsSync, readFileSync } from 'fs'
 import { join, resolve } from 'path'
 import type { CaseLibraryId, CaseLibraryItem, LoadCaseResult, MagicGhostClip, MagicShowOp, MagicShowPlan } from '../shared/desktopContracts'
 import { getNativeAddon, markNativeProjectTouched } from './nativeBridge'
+import { buildTelaShowcaseForStudio, TELA_SHOWCASE_ENTRIES, type TelaShowcaseEntry, type TelaShowcaseStudioRequest } from '../shared/telaShowcaseCatalog'
+import { downloadTelaShowcaseVariant } from './telaShowcaseDownload'
 
 export type { CaseLibraryId, CaseLibraryItem, LoadCaseResult }
 
@@ -28,6 +30,11 @@ interface RawCatalogEntry {
   clipCount: number
   assetCount: number
   recommendedExport: string
+  source?: 'tela'
+  targetSubMode?: string
+  targetStage?: string
+  targetSubview?: string
+  variants?: TelaShowcaseEntry['variants']
 }
 
 interface RawCatalog {
@@ -72,9 +79,9 @@ export function locateDemoMediaDir(): string | null {
 function readRawCatalog(casesDir: string): RawCatalogEntry[] {
   try {
     const raw = JSON.parse(readFileSync(join(casesDir, 'catalog.json'), 'utf-8')) as RawCatalog
-    return Array.isArray(raw.cases) ? raw.cases : []
+    return [...(Array.isArray(raw.cases) ? raw.cases : []), ...TELA_SHOWCASE_ENTRIES]
   } catch {
-    return []
+    return [...TELA_SHOWCASE_ENTRIES]
   }
 }
 
@@ -85,13 +92,17 @@ export function listCaseLibrary(): CaseLibraryItem[] {
   return entries.map((entry) => {
     let thumbDataUrl = ''
     if (entry.thumb) {
-      const thumbPath = join(casesDir, entry.thumb)
-      if (existsSync(thumbPath)) {
-        try {
-          const b64 = readFileSync(thumbPath).toString('base64')
-          thumbDataUrl = `data:image/jpeg;base64,${b64}`
-        } catch {
-          thumbDataUrl = ''
+      if (/^https:\/\//i.test(entry.thumb)) {
+        thumbDataUrl = entry.thumb
+      } else {
+        const thumbPath = join(casesDir, entry.thumb)
+        if (existsSync(thumbPath)) {
+          try {
+            const b64 = readFileSync(thumbPath).toString('base64')
+            thumbDataUrl = `data:image/jpeg;base64,${b64}`
+          } catch {
+            thumbDataUrl = ''
+          }
         }
       }
     }
@@ -111,7 +122,12 @@ export function listCaseLibrary(): CaseLibraryItem[] {
       thumbDataUrl,
       clipCount: Number(entry.clipCount ?? 0),
       assetCount: Number(entry.assetCount ?? 0),
-      recommendedExport: entry.recommendedExport ?? ''
+      recommendedExport: entry.recommendedExport ?? '',
+      ...(entry.source ? { source: entry.source } : {}),
+      ...(entry.targetSubMode ? { targetSubMode: entry.targetSubMode } : {}),
+      ...(entry.targetStage ? { targetStage: entry.targetStage } : {}),
+      ...(entry.targetSubview ? { targetSubview: entry.targetSubview } : {}),
+      ...(entry.variants ? { variants: entry.variants } : {})
     }
   })
 }
@@ -243,10 +259,11 @@ function buildShowDiffFallback(finalDoc: Record<string, unknown>): {
   return { ops, ghostClips }
 }
 
-export function loadCaseTemplate(
+export async function loadCaseTemplate(
   caseId: string,
-  mode: 'direct' | 'animated' = 'direct'
-): LoadCaseResult {
+  mode: 'direct' | 'animated' = 'direct',
+  variantId = ''
+): Promise<LoadCaseResult> {
   const casesDir = locateCasesDir()
   if (!casesDir) {
     return {
@@ -269,23 +286,58 @@ export function loadCaseTemplate(
     }
   }
 
-  const tplPath = join(casesDir, entry.template)
-  if (!existsSync(tplPath)) {
-    return {
-      ok: false,
-      caseId,
-      title: entry.title?.en || entry.id,
-      mode,
-      error: `Case template file missing: ${entry.template}`
-    }
-  }
-
   try {
-    const casesMediaDir = toPosixPath(join(casesDir, 'media'))
-    const demoMediaDir = toPosixPath(locateDemoMediaDir() ?? join(casesDir, '..', 'media'))
-    const rawTpl = readFileSync(tplPath, 'utf-8')
-      .replace(/\{\{CASES_MEDIA\}\}/g, casesMediaDir)
-      .replace(/\{\{DEMO_MEDIA\}\}/g, demoMediaDir)
+    let rawTpl = ''
+    let showcase: TelaShowcaseStudioRequest | undefined
+    let targetSubMode = entry.targetSubMode
+    let targetStage = entry.targetStage
+    let targetSubview = entry.targetSubview
+    if (entry.variants && entry.variants.length > 0) {
+      const variant = entry.variants.find((item) => item.id === variantId) || entry.variants[0]
+      const filePath = await downloadTelaShowcaseVariant(join(app.getPath('userData'), 'TelaShowcaseCache', entry.id), variant)
+      const probe = getNativeAddon()?.probeMedia(filePath)
+      showcase = buildTelaShowcaseForStudio(entry as TelaShowcaseEntry, variant, filePath, {
+        durationSec: probe?.duration,
+        width: probe?.width,
+        height: probe?.height,
+        fps: probe?.fps,
+        hasAudio: probe?.hasAudio
+      })
+      targetSubMode = variant.targetSubMode
+      targetStage = variant.targetStage
+      targetSubview = variant.targetSubview
+    } else {
+      const tplPath = join(casesDir, entry.template)
+      if (!existsSync(tplPath)) {
+        return {
+          ok: false,
+          caseId,
+          title: entry.title?.en || entry.id,
+          mode,
+          error: `Case template file missing: ${entry.template}`
+        }
+      }
+      const casesMediaDir = toPosixPath(join(casesDir, 'media'))
+      const demoMediaDir = toPosixPath(locateDemoMediaDir() ?? join(casesDir, '..', 'media'))
+      rawTpl = readFileSync(tplPath, 'utf-8')
+        .replace(/\{\{CASES_MEDIA\}\}/g, casesMediaDir)
+        .replace(/\{\{DEMO_MEDIA\}\}/g, demoMediaDir)
+    }
+
+    if (showcase) {
+      const title = entry.title?.en || entry.id
+      return {
+        ok: true,
+        caseId: entry.id,
+        title,
+        mode: 'direct',
+        showcase,
+        summary: title,
+        ...(targetSubMode ? { targetSubMode } : {}),
+        ...(targetStage ? { targetStage } : {}),
+        ...(targetSubview ? { targetSubview } : {})
+      }
+    }
 
     const finalDoc = JSON.parse(rawTpl) as Record<string, unknown>
     const finalRoomJson = JSON.stringify(finalDoc)
@@ -311,7 +363,10 @@ export function loadCaseTemplate(
         title,
         mode: 'direct',
         roomJson: finalRoomJson,
-        summary
+        summary,
+        ...(targetSubMode ? { targetSubMode } : {}),
+        ...(targetStage ? { targetStage } : {}),
+        ...(targetSubview ? { targetSubview } : {})
       }
     }
 
@@ -356,7 +411,10 @@ export function loadCaseTemplate(
       roomJson: finalRoomJson,
       baseRoomJson,
       showPlan,
-      summary: showPlan.summary
+      summary: showPlan.summary,
+      ...(targetSubMode ? { targetSubMode } : {}),
+      ...(targetStage ? { targetStage } : {}),
+      ...(targetSubview ? { targetSubview } : {})
     }
   } catch (err) {
     return {

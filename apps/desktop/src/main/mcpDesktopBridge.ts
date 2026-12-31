@@ -25,10 +25,12 @@ import {
   normalizePreviewBackendLabel,
   type PreviewBackendLabel
 } from '../shared/mcpBridgeHelpers'
+import { CANVAS_CLI_IMAGE_MODEL_PRESETS, isCanvasCliImageModel } from '../shared/imageLibraryModel.ts'
 import type { DesktopExportQueue } from './exportQueue'
 import type { DesktopFolderWatcher } from './folderWatcher'
 import { getSharedDirectorNoteStore } from './directorNoteStore'
 import { getSharedGpuSerialMutex } from './gpuSerialMutex'
+import { queryGpuLiveMetrics } from './gpuLiveTelemetry'
 import { getSharedOvernightHuntManager } from './overnightHuntManager'
 import { getSharedRenderEtaPredictor } from './renderEtaPredictor'
 import { getSharedSpendDeskManager } from './spendDeskManager'
@@ -54,10 +56,15 @@ import type { FontManager } from './fontManager'
 import type { FontMirrorMode, FontPackId } from '../shared/fontCatalogTypes'
 import { resolveModelsDir } from './modelManager'
 import { getEngineStatus, getNativeAddon, markNativeProjectTouched } from './nativeBridge'
+import { projectSyncGate } from './projectSyncGate'
+import { injectCapcutCryptoExportConfig } from './capcutCryptoConfig'
 import type { MusicStudioManager } from './musicStudioManager'
 import { getMusicLibraryStore } from './musicLibraryStore'
 import { writeSongWithAiOrOffline } from './musicSongwriter'
 import type { SongWriteMode } from '../shared/songwritingEngine'
+import { renderRegionalScoreWithDirectCut, resolveRegionalHistoryContext } from './regionalScoreRenderer'
+import type { RegionalCulture, RegionalSceneInput } from '../shared/regionalMusicEngine'
+import type { MusicEnginePresetId } from '../shared/musicStudioTypes'
 import type { VoiceStudioManager } from './voiceStudioManager'
 import type { MvPipelineManager } from './mvPipelineManager'
 import type { ForensicRepairManager } from './forensicRepairManager'
@@ -104,7 +111,8 @@ import type {
   ExtrasLayoutMode,
   ExtrasResolutionPreset
 } from '../shared/extrasStudioTypes'
-import { locateCasesDir } from './caseLibrary'
+import { listCaseLibrary, loadCaseTemplate, locateCasesDir } from './caseLibrary'
+import { handleCanvasCliAction } from './canvasCliActions'
 import {
   cropExtrasSheetCells,
   downscaleExtrasSheet,
@@ -137,6 +145,7 @@ export interface DesktopMcpBridgeDeps {
   getVoiceStudioManager?: () => VoiceStudioManager | null
   getMvPipelineManager?: () => MvPipelineManager | null
   getForensicRepairManager?: () => ForensicRepairManager | null
+  getCapcutCryptoConfig?: () => { engineDir: string; adapterPath: string; defaultAdapterPath?: string }
   onProjectMutated?: (updatedRoomJson: string) => void
   onUiStatePatched: (patch: Record<string, unknown>) => void
 }
@@ -326,6 +335,20 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
   const delegate: DesktopMcpToolDelegate = {
     shouldAugmentToolResult: (toolName: string) => augmentedTools.has(toolName),
     async interceptToolCall(toolName, args, ctx): Promise<DesktopMcpToolResult | null> {
+      if (toolName === 'export' && deps.getCapcutCryptoConfig) {
+        try {
+          const cfg = deps.getCapcutCryptoConfig()
+          const injected = injectCapcutCryptoExportConfig(
+            toolName,
+            args || {},
+            { engineDir: cfg?.engineDir || '', adapterPath: cfg?.adapterPath || '' },
+            cfg?.defaultAdapterPath || ''
+          )
+          if (injected !== args && injected) Object.assign(args, injected)
+        } catch {
+          // keep original args if optional local config cannot be read
+        }
+      }
       const dispatchNativeTool = async (
         targetTool: string,
         targetArgs: Record<string, unknown>
@@ -334,6 +357,7 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
         if (!addon?.mcpDispatch) {
           return { ok: false, data: { error: 'Native MCP engine not loaded' }, mutated: false }
         }
+        await projectSyncGate.waitForIdle()
         try {
           const reqStr = JSON.stringify({
             jsonrpc: '2.0',
@@ -389,10 +413,158 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
         return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')},${String(Math.min(999, ms)).padStart(3, '0')}`
       }
 
-      // #142 manage_music_studio -> Pure TS YuE2 ABC Engine & external YuE2 Studio bridge (19 actions)
+      if (toolName === 'generate_asset_image' && typeof args.model === 'string' && isCanvasCliImageModel(args.model)) {
+        const startedAt = Date.now()
+        const rawResolution = String(args.resolution || '2K')
+        const outputPath = typeof args.outputPath === 'string' && args.outputPath.trim()
+          ? args.outputPath.trim()
+          : join(app.getPath('userData'), 'CanvasGeneration', `${randomUUID()}.png`)
+        mkdirSync(dirname(outputPath), { recursive: true })
+        const result = await handleCanvasCliAction({
+          ...args,
+          action: 'canvas_cli',
+          operation: 'create_image',
+          name: args.name || 'Canvas image',
+          model: args.cliModel || CANVAS_CLI_IMAGE_MODEL_PRESETS[args.model],
+          presetModel: args.model,
+          mode: args.task === 'edit' || args.task === 'inpaint' ? 'i2i' : 't2i',
+          resolution: rawResolution === 'custom' ? '2K' : rawResolution.toUpperCase(),
+          ratio: args.aspectRatio || '1:1',
+          dryRun: args.dryRun === true,
+          wait: args.wait !== false,
+          outputPath
+        }, {
+          importAsset: async (assetArgs) => dispatchNativeTool('import_asset', assetArgs)
+        })
+        return {
+          ok: result.ok,
+          data: {
+            ...result.data,
+            model: args.model,
+            wallSec: (Date.now() - startedAt) / 1000
+          }
+        }
+      }
+
+      if (toolName === 'case_library') {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'list'
+        const source = typeof args.source === 'string' ? args.source.trim().toLowerCase() : ''
+        if (action === 'list' && source === 'tela') {
+          const cases = listCaseLibrary().filter((item) => item.source === 'tela')
+          return { ok: true, data: { cases, count: cases.length, source: 'tela' } }
+        }
+        const caseId = typeof args.case_id === 'string' ? args.case_id.trim() : ''
+        if (action === 'load' && caseId.startsWith('tela_')) {
+          const result = await loadCaseTemplate(
+            caseId,
+            args.animate === true ? 'animated' : 'direct',
+            typeof args.variant_id === 'string' ? args.variant_id : ''
+          )
+          let studioAssetId = ''
+          if (result.ok) {
+            const showcase = result.showcase
+            if (!showcase) return { ok: false, data: { ok: false, error: 'Invalid Tela showcase Studio handoff' } }
+            const imported = await dispatchNativeTool('import_asset', {
+              path: showcase.filePath,
+              kind: 'scene',
+              name: showcase.name,
+              prompt: showcase.prompt,
+              tags: showcase.tags
+            })
+            studioAssetId = imported.ok && typeof imported.data?.assetId === 'string' ? imported.data.assetId : ''
+            if (!studioAssetId) return { ok: false, data: { ok: false, error: imported.data?.error || 'Tela showcase Studio import failed' } }
+            const selected = await dispatchNativeTool('set_studio_ui', { selectedAssetId: studioAssetId })
+            if (!selected.ok) return { ok: false, data: { ok: false, error: selected.data?.error || 'Tela showcase selection failed' } }
+            deps.onUiStatePatched({
+              ...(result.targetStage ? { stage: result.targetStage } : {}),
+              ...(result.targetSubview ? { subview: result.targetSubview } : {}),
+              ...(showcase.kind === 'video' ? {
+                showcase_preview: {
+                  shotId: '', takeId: '', outputPath: showcase.filePath, name: showcase.name,
+                  prompt: showcase.prompt, wallSec: 0, width: showcase.width, height: showcase.height,
+                  durationSec: showcase.durationSec, hasAudio: showcase.hasAudio
+                }
+              } : {})
+            })
+          }
+          return {
+            ok: result.ok,
+            data: {
+              ...result,
+              studioAssetId,
+              cached: true
+            }
+          }
+        }
+      }
+
+      // #142 manage_music_studio -> DirectCut engines, ABC tools, library and regional score bridge
       if (toolName === 'manage_music_studio') {
         const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'status'
         const musicMgr = deps.getMusicStudioManager?.() ?? null
+
+        if (action === 'render_regional_score') {
+          try {
+            let scenes = Array.isArray(args.scenes) ? args.scenes as RegionalSceneInput[] : []
+            const historyContext = await resolveRegionalHistoryContext(scenes, args.culture, (historyAction) =>
+              dispatchNativeTool('manage_history_film', { action: historyAction })
+            )
+            scenes = historyContext.scenes
+            const historyBible = historyContext.historyBible
+            const culture = String(args.culture || historyContext.plannedCulture || 'jawa') as RegionalCulture
+            const durationSec = [args.target_duration_sec, args.targetDurationSec, args.duration_sec, historyContext.plannedDuration]
+              .find((value): value is number => typeof value === 'number' && Number.isFinite(value)) ?? 12
+            const store = getMusicLibraryStore()
+            const requestedPath = String(args.output_path || args.outputPath || '').trim()
+            if (requestedPath && (!resolve(requestedPath).toLowerCase().endsWith('.wav') || requestedPath.includes('://'))) {
+              return { ok: false, data: { ok: false, action, error: 'output_path must be a local .wav file.' } }
+            }
+            const outputDir = requestedPath ? dirname(resolve(requestedPath)) : join(dirname(store.getPath()), 'regional')
+            const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : `Regional score · ${culture}`
+            const rendered = await renderRegionalScoreWithDirectCut({
+              culture, scenes, targetDurationSec: durationSec, title,
+              outputPath: requestedPath ? resolve(requestedPath) : undefined,
+              enginePreset: typeof args.engine_preset === 'string' ? args.engine_preset as MusicEnginePresetId : undefined,
+              seed: typeof args.seed === 'number' ? args.seed : undefined
+            }, { outputDir, musicStudio: musicMgr ?? undefined })
+            const outputPath = rendered.outputPath
+            const track = store.upsertTrack({
+              title,
+              filePath: outputPath,
+              engineLabel: rendered.engineLabel,
+              styleSummary: rendered.styleSummary,
+              bpm: rendered.bpm,
+              keySignature: rendered.keySignature,
+              durationSec: rendered.durationSec,
+              sampleRate: rendered.sampleRate
+            })
+            const imported = await dispatchNativeTool('import_asset', {
+              path: outputPath, kind: 'audio', name: track.title,
+              prompt: rendered.approximation, tags: ['regional', culture, rendered.engineId]
+            })
+            if (!imported.ok) return { ok: false, data: { ok: false, action, outputPath, error: String(imported.data.error || 'Could not import regional WAV into Studio assets.') } }
+            if (historyBible && Object.keys(historyBible).length > 0) {
+              const recorded = await dispatchNativeTool('manage_history_film', {
+                action: 'music', confirmApply: true,
+                record: {
+                  outputPath, culture, durationSec: rendered.durationSec, eventCount: rendered.eventCount,
+                  plannedEventCount: rendered.plannedEventCount, peak: rendered.peak,
+                  sampleRate: rendered.sampleRate, channels: rendered.channels,
+                  approximation: rendered.approximation, assetId: imported.data.assetId || '', createdAt: track.createdAt,
+                  engineId: rendered.engineId, engineLabel: rendered.engineLabel, fallbackReason: rendered.fallbackReason || ''
+                }
+              })
+              if (!recorded.ok) return { ok: false, data: { ok: false, action, outputPath, error: String(recorded.data.error || 'Could not save regional WAV in the history project.') } }
+            }
+            return { ok: true, data: {
+              ...rendered,
+              ok: true, action, culture, bytes: readFileSync(outputPath).length,
+              track, assetId: imported.data.assetId || ''
+            } }
+          } catch (error) {
+            return { ok: false, data: { ok: false, action, error: error instanceof Error ? error.message : String(error) } }
+          }
+        }
 
         // Pure CPU actions work even without external YuE2 Studio installed
         if (action === 'compile_style') {
@@ -1163,14 +1335,44 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
             outputDir: pickStr('output_dir', 'outputDir') || undefined
           })
           let lipSyncTriggered = false
+          let boundToStudioSlot = false
+          let audioAssetId = ''
+          let updatedRoomJson: string | undefined
           const shotId = pickStr('shot_id', 'shotId')
           if (res.ok && res.wavPath && shotId && args.bind_to_shot !== false) {
             await dispatchNativeTool('update_shot', {
               shotId,
-              audioPath: res.wavPath,
-              dialogue: text,
-              ...(res.speaker ? { speaker: res.speaker } : {})
+              patch: {
+                dialogue: text,
+                ...((res.speaker || args.speaker) ? { speaker: String(res.speaker || args.speaker) } : {})
+              }
             }).catch(() => null)
+            const assetImp = await dispatchNativeTool('import_asset', {
+              path: res.wavPath,
+              kind: 'audio',
+              name: `${String(res.speaker || pickStr('speaker') || 'voice')}_voice.wav`,
+              prompt: text,
+              tags: ['voiceover']
+            }).catch(() => null)
+            audioAssetId = typeof assetImp?.data?.assetId === 'string' ? assetImp.data.assetId : ''
+            if (audioAssetId) {
+              const stRes = await dispatchNativeTool('get_studio_state', {}).catch(() => null)
+              const projectData = (stRes?.data?.project || {}) as Record<string, unknown>
+              const shotsList = Array.isArray(projectData.shots) ? (projectData.shots as Array<Record<string, unknown>>) : []
+              const targetShot = shotsList.find((item) => String(item.id || '') === shotId)
+              const prevRefs = Array.isArray(targetShot?.refs) ? (targetShot.refs as Array<Record<string, unknown>>) : []
+              const refs = prevRefs
+                .filter((ref) => String(ref.role || '') !== 'audio')
+                .map((ref) => ({
+                  assetId: String(ref.assetId || ''),
+                  role: String(ref.role || 'ref'),
+                  sizeMode: String(ref.sizeMode || 'match'),
+                  strength: typeof ref.strength === 'number' ? ref.strength : 1
+                }))
+              refs.push({ assetId: audioAssetId, role: 'audio', sizeMode: 'match', strength: 1 })
+              const bindRes = await dispatchNativeTool('bind_shot_refs', { shotId, refs }).catch(() => null)
+              boundToStudioSlot = Boolean(bindRes?.ok)
+            }
             if (args.trigger_lip_sync === true) {
               await dispatchNativeTool('apply_lip_sync', { shotId, audioPath: res.wavPath }).catch(() => null)
               lipSyncTriggered = true
@@ -1178,19 +1380,37 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
           }
           if (res.ok && res.wavPath && args.add_to_timeline === true) {
             const imp = await dispatchNativeTool('import_media', { paths: [res.wavPath] }).catch(() => null)
-            const imported = Array.isArray(imp?.data?.imported) ? (imp.data.imported as Array<{ id?: string }>) : []
-            if (imported[0]?.id) {
-              await dispatchNativeTool('add_clip', { asset_id: imported[0].id, track: 'A1' }).catch(() => null)
+            if (imp?.updatedRoomJson) updatedRoomJson = imp.updatedRoomJson
+            const imported = Array.isArray(imp?.data?.imported)
+              ? (imp.data.imported as Array<{ id?: string; asset_id?: string }>)
+              : Array.isArray(imp?.data?.assets)
+                ? (imp.data.assets as Array<{ id?: string; asset_id?: string }>)
+                : []
+            const importedAssetId = imported[0]?.id || imported[0]?.asset_id
+            if (importedAssetId) {
+              const addRes = await dispatchNativeTool('add_clip', { asset_id: importedAssetId, track: 'A1' }).catch(() => null)
+              if (addRes?.updatedRoomJson) updatedRoomJson = addRes.updatedRoomJson
             }
           }
           return {
             ok: res.ok,
-            data: { action, mode: 'desktop', ...res, ...(shotId ? { shotId, lipSyncTriggered } : {}) }
+            data: {
+              action,
+              mode: 'desktop',
+              ...res,
+              ...(shotId ? { shotId, lipSyncTriggered, boundToStudioSlot, audioAssetId } : {}),
+              ...(updatedRoomJson ? { updatedRoomJson } : {})
+            }
           }
         }
         if (action === 'batch_synthesize_shots') {
           const stRes = await dispatchNativeTool('get_studio_state', {}).catch(() => null)
-          const rawShots = Array.isArray(stRes?.data?.shots) ? (stRes.data.shots as Array<Record<string, unknown>>) : []
+          const stProject = (stRes?.data?.project || {}) as Record<string, unknown>
+          const rawShots = Array.isArray(stProject.shots)
+            ? (stProject.shots as Array<Record<string, unknown>>)
+            : Array.isArray(stRes?.data?.shots)
+              ? (stRes.data.shots as Array<Record<string, unknown>>)
+              : []
           const filterIds = Array.isArray(args.shot_ids) ? new Set(args.shot_ids.map(String)) : null
           const batchInputs: VoiceBatchShotInput[] = []
           for (const sh of rawShots) {
@@ -2252,6 +2472,7 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
               action: 'list_tela_versions',
               mode: 'desktop',
               count: versions.length,
+              cudaRecommendation: telaMgr.getCudaRecommendation(),
               versions
             })
           }
@@ -2782,6 +3003,11 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
       // #136 manage_providers Spend Desk actions (v2.3.0)
       if (toolName === 'manage_providers') {
         const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'list'
+        if (action === 'canvas_cli') {
+          return handleCanvasCliAction(args, {
+            importAsset: async (assetArgs) => dispatchNativeTool('import_asset', assetArgs)
+          })
+        }
         const spend = getSharedSpendDeskManager()
         if (action === 'get_budget') {
           return { ok: true, data: { ok: true, action, mode: 'desktop', ...spend.getSnapshot() } }
@@ -3914,6 +4140,7 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
             webgl2_pbo: rendererPreviewBackend === 'webgl2-pbo'
           }
         }
+        if (action === 'all') base.gpu_live = await queryGpuLiveMetrics()
         base.renderer_preview_backend = rendererPreviewBackend
         return { data: base }
       }

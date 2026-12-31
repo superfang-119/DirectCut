@@ -1,0 +1,22 @@
+{
+  "apiVersion": 1,
+  "id": "directcut.scale-pulse",
+  "version": "1.0.0",
+  "name": "Scale Pulse",
+  "description": "Write one scale keyframe on the selected clip.",
+  "permissions": ["timeline.write"],
+  "action": {
+    "id": "apply",
+    "tool": "manage_keyframes",
+    "arguments": { "action": "set", "property": "scale", "easing": "ease_in_out" }
+  },
+  "inputSchema": {
+    "type": "object",
+    "required": ["clip_id", "time", "value"],
+    "properties": {
+      "clip_id": { "type": "string", "path": "/clip_id", "minLength": 1, "maxLength": 160 },
+      "time": { "type": "number", "path": "/time", "minimum": 0 },
+      "value": { "type": "number", "path": "/value", "minimum": 0.1, "maximum": 5 }
+    }
+  }
+}

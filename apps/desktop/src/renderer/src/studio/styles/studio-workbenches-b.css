@@ -1681,7 +1681,7 @@
  * ========================================================================= */
 .dc-stage-toolbar.uxcp-stage-toolbar {
   position: relative;
-  z-index: 32;
+  z-index: 48;
   overflow: visible;
 }
 
@@ -2611,7 +2611,7 @@
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
-  z-index: 28;
+  z-index: 34;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -3345,6 +3345,40 @@
   color: var(--text);
 }
 
+.dc-canvas-ab-engine-select {
+  max-width: 78px;
+  height: 20px;
+  padding: 0 2px;
+  border-radius: 5px;
+  border: 1px solid var(--stroke);
+  background: var(--sheet);
+  color: var(--text);
+  font-size: 9.5px;
+}
+
+.dc-canvas-take-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 8px 2px;
+}
+
+.dc-canvas-take-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: var(--sheet);
+  color: var(--text);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.dc-canvas-take-pill.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+  font-weight: 700;
+}
+
 .dc-canvas-take-switcher {
   position: absolute;
   top: 6px;
@@ -3724,6 +3758,14 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.dc-canvas-review-audit {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  margin-bottom: 8px;
+  overflow-y: auto;
 }
 
 .dc-canvas-review-list {

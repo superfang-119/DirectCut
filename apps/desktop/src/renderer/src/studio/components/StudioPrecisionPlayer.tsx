@@ -4,6 +4,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStudioI18n, type UILanguage } from '../../i18nStudio'
 import { StudioIcon } from '../../components/Icons'
+import { stepCompareZoom } from './mediaCompareZoomModel'
 
 export type GuideOverlayMode = 'off' | 'thirds' | 'safe916' | 'crosshair'
 
@@ -53,6 +54,8 @@ export interface StudioPrecisionPlayerProps {
   totalFramesHint?: number
   /** Director framing guide overlay mode. */
   guideMode?: GuideOverlayMode
+  compareZoomPct?: number
+  onCompareZoomChange?: (pct: number) => void
   /** Active UI language. */
   lang?: UILanguage
   /** Media title for accessibility attributes. */
@@ -296,6 +299,8 @@ export const StudioPrecisionPlayer: React.FC<StudioPrecisionPlayerProps> = ({
   fps = 24,
   totalFramesHint,
   guideMode = 'off',
+  compareZoomPct = 100,
+  onCompareZoomChange,
   lang,
   title,
   overlayHud
@@ -955,9 +960,34 @@ export const StudioPrecisionPlayer: React.FC<StudioPrecisionPlayerProps> = ({
   return (
     <div ref={rootRef} className="mv-player-root" tabIndex={-1}>
       <div className="monitor-viewport">
-        <div className="mv-viewport-inner">
+        <div
+        className={`mv-viewport-inner ${compare ? 'mv-compare-scroll' : ''}`}
+        style={compare ? {
+          overflow: compareZoomPct > 100 ? 'auto' : 'hidden',
+          alignItems: compareZoomPct > 100 ? 'flex-start' : 'center',
+          justifyContent: compareZoomPct > 100 ? 'flex-start' : 'center'
+        } : undefined}
+        onWheel={compare && onCompareZoomChange ? (event) => {
+          if (!event.ctrlKey) return
+          event.preventDefault()
+          onCompareZoomChange(stepCompareZoom(compareZoomPct, event.deltaY < 0 ? 1 : -1))
+        } : undefined}
+        title={compare ? t('mvCompareZoomHint') : undefined}
+      >
           {compare ? (
-            <div className="split-compare" data-testid={compare.splitCompareTestId}>
+            <div
+              className="mv-compare-zoom-space"
+              style={{ width: `${compareZoomPct}%`, height: `${compareZoomPct}%` }}
+            >
+            <div
+              className="split-compare"
+              data-testid={compare.splitCompareTestId}
+              style={{
+                width: `${10000 / compareZoomPct}%`,
+                height: `${10000 / compareZoomPct}%`,
+                transform: `scale(${compareZoomPct / 100})`
+              }}
+            >
               <div className="split-layer mv-compare-layer" style={compareLayerStyle}>
                 {/* Right layer (underneath) */}
                 {compare.rightIsVideo ? (
@@ -977,7 +1007,7 @@ export const StudioPrecisionPlayer: React.FC<StudioPrecisionPlayerProps> = ({
                     onEnded={compare.leftIsVideo ? undefined : handlePrimaryEnded}
                   />
                 ) : (
-                  <img src={compare.rightUrl} alt={compare.rightLabel} />
+                  <img src={compare.rightUrl} alt={compare.rightLabel} decoding="async" draggable={false} />
                 )}
 
                 {/* Left layer (clipped to splitPct) */}
@@ -999,7 +1029,7 @@ export const StudioPrecisionPlayer: React.FC<StudioPrecisionPlayerProps> = ({
                       onEnded={handlePrimaryEnded}
                     />
                   ) : (
-                    <img src={compare.leftUrl} alt={compare.leftLabel} />
+                    <img src={compare.leftUrl} alt={compare.leftLabel} decoding="async" draggable={false} />
                   )}
                 </div>
 
@@ -1038,6 +1068,7 @@ export const StudioPrecisionPlayer: React.FC<StudioPrecisionPlayerProps> = ({
                   aria-label={t('mvCompareSliderAria')}
                 />
               </div>
+            </div>
             </div>
           ) : (
             <div className="mv-media-frame">

@@ -638,3 +638,68 @@ DirectCut
 - [ ] 四主题、六语种、1280×800、键盘和焦点通过。
 - [ ] 任务、导演待办、模型与算力、设置全局可达。
 - [ ] 仅剪辑模式零 Tela 探测，冷启动和工程兼容无回归。
+
+---
+
+## 附录：独立「图片」与「声音」一级工作台（`v2.12.0` 增量）
+
+在六页任务式基线之后，产品陆续将高频独立创作域提升为一级主导航：当前主导航为 `start / assets / compose / image / edit / music / voice / deliver`（按位置排列），对应快捷键 `Ctrl+1–9`（`Ctrl+4` 仍兼容制片入口，`Ctrl+7` 音乐、`Ctrl+8` 声音、`Ctrl+9` 图片）；仅剪辑模式仅保留 `start / edit / deliver` 三页且不触发任何 Tela 探测。
+
+### 独立「图片」页（`stage-image` / `image`）
+
+- **双上下文标签**：`mode-image`「生图与编辑」与 `mode-image-library`「图片资产库」；`mode-image` 的 `SubModeDef.stage` 由 `assets` 改为 `image`，使所有既有 `onNavigateSubMode('mode-image')`（素材页“AI 生图”菜单/空态按钮、制片台“打开完整绘图台”、命令面板与项目记忆）自动落入独立图片页，单一 `ImageStudioView` 实现不复制。
+- **兼容与清理**：`AssetsStage` 移除重复的 `mode-image` 分支，`assets` 上下文标签不再包含 `mode-image`；存储过的 `assets: 'mode-image'` 子模式记忆由 `loadStageSubModeMemory` 校验自动回退到 `mode-assets`。`set_ui_state` 渲染进程处理支持 `stage: 'image'`（`subview: 'library'` 进图片库，`stage: 'assets', subview: 'image'` 旧写法仍映射到 `mode-image`）。
+- **懒加载与 Tela 生命周期**：`useStudioWorkspace` 的 `needsAiRuntime` 纳入 `activeStage === 'image'`，进入图片页才懒加载 Studio 状态、Tela 配置与硬件/图像模型列表；保留非阻塞 Tela 配置横幅与四步引导。顶部专用工具栏 `image-stage-toolbar` 提供引擎状态徽章、图片计数、刷新图片库、导入图片、模型下载与引擎设置；右上角主按钮触发 `btn-image-studio-generate`（仅在按钮可用时点击）。
+- **模型自动优选**：`ImageStudioView` 新增可选 `initialModelId`，配合纯函数 `pickPreferredImageModelId` 在硬件/模型列表返回后自动选中本机可用模型（优先 `h3_image`，跳过不可用项），用户手动点选模型后不再覆盖。
+- **图片资产库（`ImageLibraryPanel`）**：左侧筛选（可清空搜索框、全部/角色/道具/场景、全部/AI 生成/本机导入来源、最新/名称排序）+ 缩略图网格（`studio-media://` 协议加载）+ 右侧固定详情用途栏（大图、路径、提示词、标签、目标镜头下拉与七项动作）。动作复用真实原生/MCP 路径：
+  - 「去生图页编辑此图」：同步本地选中与 `set_studio_ui(selectedAssetId)` 并切到 `mode-image`，编辑源下拉自动预选该图；
+  - 「用此图新建 I2VA 镜头」：`add_shot(mode='i2va')` + `bind_shot_refs(firstFrameAssetId)` 并留在当前库页，把新镜头自动设为目标镜头并给出持久结果条；
+  - 「设为所选镜头首帧」：`bind_shot_refs` 写入目标镜头首帧（不传 `refs` 以保留其它参考）；
+  - 「超分放大图片」：预填超分资产并跳 `mode-upscale`；「送入剪辑时间线」复用 App 导入素材并上轨流程；「打开所在文件夹」调用系统资源管理器定位；均只针对图片资产（排除音频、视频、RefMod、GLB）。
+
+### 图片页离线实例提示词库（`imagePromptExamples.ts`）
+
+- **本地内置数据**：整理自公开提示词社区 `https://yooai.site/zh-hans/image` 的高赞作品（按点赞数优先筛选并过滤不适宜词汇），共 **11 个分类、109 条**实例（人像写真、时尚穿搭、动漫插画、古风中式、产品商业、美食饮品、自然风光、城市建筑、海报设计、艺术绘画、奇幻幻想，每类 9–10 条）。文件为 `apps/desktop/src/shared/imagePromptExamples.ts`（纯 TS 常量与 `filterImagePromptExamples` 纯函数），**离线随包分发、运行时零外部网络请求**。保留原提示词原文与原始语言标记（`zh` / `en` / `ja` 按字符特征判定），另存中英双语浏览标题（`titleEn` 纯 ASCII）与参考画幅 `aspectRatio` 和原案例出处 URL。
+- **合规处理**：UI 不展示外部商业生图模型名称；仅在用户主动点击「查看原案例」按钮时通过系统浏览器打开原案例 URL；底部注明版权归原作者所有、仅供学习与创作参考。
+- **交互入口**：在「生图与编辑」与「图片资产库」两个工具栏均有「实例提示词库」按钮，打开统一的分类筛选 + 搜索清空 + 卡片流 + 右侧全文预览弹窗；支持一键「使用此提示词」、复制提示词与 `Escape` 关闭。
+- **注入机制**：`ImageStudioView` 新增可选受控注入属性 `injectedPrompt`（`text / kind / aspectRatio / seq`），父层每次应用递增 `seq` 并生成新对象触发 `useEffect`：自动把完整提示词写入提示词输入框（复用其清空/右键粘贴组件）、同步资产类别 `kind`，并在参考画幅属于 8 档标准比例内时联动切换画幅与尺寸（自定义尺寸下回退 1K 档位对齐 32 像素）。若从图片资产库弹窗使用，会先切回 `mode-image` 再完成注入并 toast 提示。
+- **`h3_image` 默认 4K 分辨率**：`getDefaultImageResolutionTierForModel('h3_image')` 返回 `'4k'`（如 `1:1` 为 `2880×2880`、`16:9` 为 `3840×2176`）；初始模型为 `h3_image`、硬件模型列表异步优选到 `h3_image` 或用户手动切到 `h3_image` 时，分辨率档位默认设为 `4K` 并按当前画幅解析宽高；切回不开放 4K 档的 `ideogram_4_6` 时沿用原有保护回落到 `2K`（仍可手动再选其它档位或自定义尺寸）。
+- **超分前后卷帘对比恢复**：图片编辑器原先只用 `lastEditSourcePath` 记录“图片编辑”原图，导致页内 `onQuickUpscale` 超分完成后 `canCompare=false`、分屏对比不出现。现改为统一 `comparePair { leftPath, outputAssetId, kind: 'edit' | 'upscale' }` 配对状态；`onUpscaleAsset` 返回新入库资产 ID 与输出路径，快速超分完成后自动选中新超分资产、写入配对并默认打开 `image-split-compare` 卷帘对比（左标签「原图」，右标签「超分后」，按钮文案「前后卷帘对比」）。仅在当前预览图就是该配对的结果图时开放对比与渲染左侧图层，切换其他图片自动退出过期对比，避免串图比较；图片编辑的前后对比逻辑保持原行为。
+
+### 图片「历史生成记录」与全参数复现（`mode-image-history`）
+
+- **入口与导航**：图片阶段新增第三个上下文标签 `mode-image-history`（中文「历史记录」/ 英文 `History`），同时「生图与编辑」和「图片资产库」工具栏提供带实时条数的「历史生成记录」按钮；`set_ui_state` 支持 `stage: 'image', subview: 'history'`。
+- **本地持久化（SQLite 默认 + JSON 降级与迁移）**：主进程 `ImageHistoryStore`（`apps/desktop/src/main/imageHistoryStore.ts`）默认使用 Node 内置 `node:sqlite`（`DatabaseSync`，零原生编译、零新增 npm 依赖）存至 `<userData>/image-generation-history.db`（WAL 模式，`payload` 存完整记录 JSON、`created_at/task/model/favorite/wall_sec` 索引列支持 SQL 排序与查询；最多保留 200 条，SQL 截断时优先保留收藏项）。测试隔离实例随 `--user-data-dir` 自动隔离，亦支持 `DIRECTCUT_IMAGE_HISTORY_PATH` 覆盖；若打开 SQLite 失败则自动降级到同目录 `.json`（临时文件 + `rename` 原子替换）并支持构造选项 `forceJson`；检测到同目录遗留 `image-generation-history.json` 时自动事务迁移进 SQLite 并将旧文件改名为 `.migrated` 备份。退出 `will-quit` 关闭句柄避免 Windows 文件锁。记录模型与筛选/构造/清洗/耗时标签纯函数在 `src/shared/imageHistoryModel.ts`。
+- **自动记录范围**：`ImageStage` 在 `onGenerateImage`（`t2i` / `edit` / `inpaint`）与 `onUpscaleAsset`（`upscale`）成功返回结果资产后，异步写入记录（名称、完整提示词、资产类型、模型、尺寸、画幅、seed、steps、cfg/sampler/denoise/lora 等完整 `form` 快照、原图 `sourceImagePath`、结果 `outputPath` 与 `assetId`、耗时 `wallSec` 与 `createdAt`），并广播窗口事件 `directcut:image-history-changed` 同步刷新角标与已打开面板；写历史失败为 best-effort，绝不阻塞生成。IPC 通过 `window.directCut.imageHistory`（`list / add / remove / clear / setFavorite`）桥接。
+- **历史工作台 UI（`ImageHistoryPanel`）**：支持任务筛选（全部/文生图/图片编辑/局部重绘/超分）、「仅看收藏」、跨名称/提示词/模型搜索（带清空按钮）与手动刷新；卡片含缩略图（文件丢失显示友好占位而非裂图）、任务色签、收藏星标、名称/提示词摘要与尺寸时间。右侧详情支持：
+  - 大图预览与一键「前后对比」并排双图（`sourceImagePath` 原图 vs `outputPath` 结果，适用于编辑/重绘/超分记录）；
+  - **「回填全部参数到生成器」**：通过 `ImageStudioView` 新增 `restoredForm`（`seq` 递增触发）批量精确恢复模型、提示词、名称、类型、档位/画幅/宽高、steps/seed/sampler/cfg、denoise/snapback、lora、facefix、diffDiffusion、upscaler、refAssetIds 及任务/子模式，并锁定 `userPickedModelRef` 防止异步优选覆盖回填模型；
+  - 「在生图页查看此图」（当前工程仍有该资产 ID 时可用）、复制提示词、收藏/取消收藏、「送入剪辑时间线」、单条删除；
+  - 「清空记录」为两步确认（3.5s 确认态）；**删除或清空记录绝不删除磁盘上的图片文件**。
+
+- **生成耗时显示**：文生图与快速超分完成后将原生 `wallSec` 写入 `StudioAsset.tags` 的 `wall:X.XXs` 标签（经 `update_asset` 持久化到工程），纯函数 `formatWallTimeTag` / `parseAssetWallSeconds` 统一读写；监视器视口右下角 `image-preview-elapsed-badge` 浮标显示「耗时 X.XXs」，监视器副标题、图片资产库缩略图 `image-lib-wall-badge` 以及历史记录卡片/详情 `wallSec` 均展示耗时。`MediaViewer` 新增可选插槽 `cornerOverlay`。
+
+### 独立视频工作台、全局 Tela 配置共享与生成内容统一入素材页
+
+- **独立视频一级主导航（`stage-video` / `Alt+0`）**：主导航 `PRIMARY_STAGE_ORDER` 扩展为 9 个任务页面（首页 / 素材 / 创作 / 图片 / **视频** / 剪辑 / 音乐 / 声音 / 交付），`stage-video` 紧跟图片页，快捷键 `Alt+0`（`Ctrl+0` 保留给无限画布全部适应 `CanvasStudioView`，避免全局劫持导致画布消失）；`aiStage: true`，仅剪辑模式下隐藏且零 Tela 探测；进入 `video` 阶段触发 `useStudioWorkspace` 懒加载 Studio 与硬件信息。四个上下文子模式：
+  - `mode-video-create`（视频创作 / Create Video，`VideoCreatePanel`）：五种模式卡片高亮切换（文生 `t2va`、图生 `i2va`、首尾帧 `fl2va`、多参考 `ref2va`、动作迁移 `motion2va`），13 档推理引擎下拉（`getStandaloneVideoEngines` 复用现有词条），任务名称可选（空则取镜头标题或提示词摘要），`PromptTextarea`（自带清空按钮与右键粘贴），音效/环境声提示词、原生音效开关与说话人/台词输入；分辨率档位（`480p/544p/768p/1080p`）、画幅（6 种比例）、时长预设与数值输入均带 `.is-active` 高亮，实时显示经 H3 `17k+5` 对齐后的实际像素与帧数（`video-spec-summary`）；右侧为 `<video controls>` 监视器（右下角 `video-preview-wall-badge`「耗时 X.XXs」与尺寸时长角标）、当前镜头 Take 切换条（`video-take-chip`）、视频任务列表（`video-task-card` 一键预览或回填参数、提交 Draft、跳转 `mode-video` 分镜制片台）与实时渲染队列（`video-job-item` 状态徽章与 `cancel_job` 取消）；底部支持 Pass-2 `refine_shot` 精修（三档 tier）、`upscale_media` 视频超分（4 种超分引擎）、一键上时间线、资源管理器定位与复制提示词。生成按钮使用仓库规范的中性强调样式 `btn uxsa-btn-strong`（全页仅顶栏保留唯一实心主色按钮），后台 `async: true` 入队不阻塞编辑与连续排队。
+  - `mode-video-swap`（人物替换 / Person Swap，复用 `VideoCreatePanel` 的固定 `viggle_swap` 模式）：强制选择源视频与目标人物参考图，锁定 Tela Viggle-Remake Swap，展示权重就绪状态和模型管理入口；支持 `auto/nvfp4/nvfp4a8/int8/int4/w4a8` 量化、默认不钉帧（可选 `--pins`，避免把参考图背景钉入输出）、`0.15–0.85 MP` 像素预算与 H3 `17k+5` 帧对齐；提交链路复用 `add_shot → bind_shot_refs → render_shot_draft(async)`，保留源音轨，完成结果复用监视器、Take、视频库、素材页、SQLite 历史及时间线。普通 H3 与 Viggle 分别解析匹配的 NVFP4／INT8 文本编码器，支持 `registeredFiles` 和嵌套 `text_encoders/H3`。
+  - `mode-video-library`（视频库 / Video Library，`VideoLibraryPanel`）：`collectVideoLibraryItems` 汇总全部视频镜头 Take 与本地导入视频（按文件路径小写去重），支持标题/提示词搜索（带清空按钮）、模式筛选、来源筛选（生成/导入）与最近/时长/耗时排序；缩略图 `<video preload="metadata">` 与详情播放器展示，支持上时间线、回填参数再创作、精修与超分 2x。
+  - `mode-video-history`（历史记录 / History，`VideoHistoryPanel`）：复用图片历史的 `.ih-*` 视觉体系；工具栏实时显示 `SQLITE` / `JSON` 后端徽章（`video-history-backend`）、条数与两步清空；支持 7 种模式筛选（含人物替换与视频重绘）、仅看收藏、搜索清空；详情 `<video controls>` 播放、元数据网格（尺寸/画幅/时长/种子/步数/耗时）、恢复全部参数（`restoredForm` 回填至创作页）、复制提示词、收藏、上时间线、查看镜头（跳 `mode-video`）与删除记录；删除或清空绝不删除磁盘 mp4。
+- **视频历史 SQLite 存储与异步任务追踪**：`VideoHistoryStore`（`src/main/videoHistoryStore.ts`）默认使用内置 `node:sqlite` 存 `video-generation-history.db`（表 `video_history`，WAL，SQL 收藏优先截断 200 条上限，遗留 `.json` 事务迁移为 `.migrated`，异常自动降级 `.json` 原子写；`DIRECTCUT_VIDEO_HISTORY_PATH` 支持测试隔离），经 `video-history:list/add/remove/clear/favorite` IPC 与 `window.directCut.videoHistory` 桥接。提交生成时先 `add_shot` + 按需 `bind_shot_refs` 再 `render_shot_draft({ async: true })`，将 `{ jobId, shotId, form, submittedAt }` 记入 React `pendingMap` 并持久化到 `sessionStorage`（`directcut.videoPendingJobs.v1`，离开页面后回来仍能补记完成结果）。完成监听以 `recordingRef` 对 `jobId` 去重防重入，异步写入完成后无条件更新 `previewTarget`、角标与通知并清理 `pendingMap`（不使用 effect `cancelled` 标志取消已完成写入的状态提交，避免快速连续刷新 `studio.jobs` 时丢掉预览更新）。
+- **离线视频实例提示词库**：`src/shared/videoPromptExamples.ts` 内置 6 分类 15 条英文电影感视频提示词（电影运镜/产品广告/自然/动作/人像/美食，含推荐画幅与时长），弹窗复用 `ipl-*` 视觉体系，支持分类、搜索清空、全文预览与一键填入。
+- **全局 Tela 配置共享（图片与视频共用一套引擎与模型目录配置）**：
+  - 新增共享组件 `src/components/TelaGlobalConfigBar.tsx`，挂载在图片创作页与视频创作页顶部工具栏下方（`image-tela-global-*` / `video-tela-global-*`）。显示全局状态（「全局已配置 · 图片与视频共用」）、当前 `tela.exe` 与主模型目录路径，提供「接管目录…」（一键选 Tela 根目录，自动探测最高版本 `<ver>/bin/tela.exe` 并接管同级 `models/` 主模型目录）、「接管引擎…」（原生 `tela.exe` 选择器）、「接管模型库…」与「全局设置」。
+  - 主进程新增 IPC `tela:adopt-root-dir`（纯 TS，复用 `TelaEngineManager.adoptTelaExe` / `adoptModelDir({ asPrimary: true })` 写全局 `tela.json`），并在 `tela:set-config`、`tela:adopt-exe`、`tela:adopt-model-dir`、`tela:adopt-root-dir` 成功后统一广播 `'tela:config-changed'` 事件携带最新 `EngineStatusSnapshot`。
+  - `useStudioWorkspace` 订阅 `window.directCut.tela.onConfigChanged`：收到广播立即更新 `telaStatus` 并自动 `refreshHardware()`（刷新图片模型、视频引擎能力 `videoCapabilities`、GPU 信息）与 `refreshState()`，因此任一页面接管或修改全局 Tela 配置，其余已打开的 AI 页面无需手动刷新即可同步生效；同时在切换到 `image` / `video` / `assets` 阶段时自动 `refreshTelaStatus()` 并做 15 秒节流的 `refreshHardware()`，窗口重新聚焦时刷新 `telaStatus`，覆盖通过 MCP `manage_engine adopt` 或外部配置修改的路径。
+- **生成内容统一可在素材页（`stage-assets`）查看**：
+  - 图片生成（`generate_asset_image`）与超分自动入库原本即写入 `project.assets`（`StudioAsset`）；现补齐 `useStudioWorkspace` 在切入 `assets` 阶段时自动 `refreshState()`，保证从图片页生成后切到素材页立即可见，无需手动刷新。
+  - 生成视频 Take（`.mp4`）原先只挂在 `StudioShot.takes` 而不进入 `project.assets`，导致素材页看不到。现 `useStudioWorkspace` 在 `studioLoaded` 后对 `shots[].takes` 中尚未出现在 `assets` 的视频文件路径做一次幂等桥接（调用 `import_asset` `kind: 'scene'`，`file_path` 原地引用不复制磁盘文件，附加 `ai-generated`、`video-generation`、`take:<id>`、`wall:X.XXs` 标签），覆盖视频页、分镜制片台、批量渲染与 MCP 触发的渲染结果；会话内以 `sweptVideoPathsRef` 记录已尝试路径并在 `sweepInFlightRef` 防并发，删除资产后不会在同一会话内被重新导入。`UnifiedAssetLibraryView`（默认「全部素材」与「视频」类型筛选）与 `AssetBrowser` 均已原生支持参考视频 `<video>` 缩略图与详情 `<video controls>` 播放器，并可直接「上时间线」。素材页「导入 ▾」菜单新增「AI 视频」入口直达 `mode-video-create`。
+
+### OpenTV 对标增强：落盘持久化、画布一致性锁、多画布、版本 A/B 与快速粗剪（1/2/3/5）
+
+- **落盘持久化（`StudioMcpEngine` 内置）**：`<StudioWorkspace>/studio-autosave.dstudio` 由 `autosave_worker_loop` 条件变量线程在渲染完成 / 非只读工具成功后写入（原子替换）；进程重启自动恢复；外部直接编辑该文件经 mtime 对比优先重载（写盘前也复核 mtime 防止本地脏快照覆盖外部修改）；`get_studio_state.autosave` 提供观测元数据；自测进程以 `DIRECTCUT_STUDIO_DISABLE_AUTOSAVE_RESTORE=1` 隔离。
+- **一致性锁（`manage_consistency_lock` + `consistencyLock` 纯函数）**：存于 `project.extra_fields.consistencyLock`；`apply_consistency_lock_to_shot` 统一在 `render_shot_draft`/`refine_shot`、`batch_render_shots`、`generate_asset_image` 注入画风/色板提示词、角色外观锚点、`Ref2VA` 参考图与说话人锁定音色；画布 `pages-bar` 挂载 `CanvasConsistencyControl` 弹窗。
+- **版本 Take 与引擎 A/B**：画布 `shot` 卡片在 `takes.length >= 2` 显示 `#1..#N` 版本胶囊直接切换 `activeTakeId`；`mutate_canvas_graph` 支持 `branchAb` + `branchEngine` 创建指定引擎的 A/B 分支镜头（清空 Takes、复制参考绑定），节点操作栏提供引擎下拉。
+- **多画布文档与快速粗剪**：`manage_canvas_documents` 以「活动文档映射 `project.canvas`、非活动文档存 `extra_fields.canvasDocuments`」实现零侵入多文档切换与持久化，`manual` 文档跳过 `get_canvas_graph` 自动同步；`stitch_rough_cut` 本地 FFmpeg 拼接、BGM 循环 duck 与 SRT 旁挂/`mov_text` 封装，并自动把粗剪 mp4 注册为 `StudioAsset` 供素材页查看；视频页提供粗剪弹窗。
+- **素材页体验修复**：`useStudioWorkspace` 对 `set_studio_ui` 回写同步合并本地 `uiState`；`AssetsStage` 对「参考资产」与统一素材库保活挂载 + `display:none` 切换，消除卸载重建与尺寸突变。

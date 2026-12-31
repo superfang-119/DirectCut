@@ -189,11 +189,67 @@ uint64_t compute_caption_cache_key(
     hash = fnv1a_val(hash, st.pill_color.has_value());
     hash = fnv1a_val(hash, st.pill_radius.value_or(-1.0));
     hash = fnv1a_val(hash, st.bilingual_enabled.value_or(false));
+    hash = fnv1a_val(hash, st.bilingual_scale.has_value());
+    hash = fnv1a_val(hash, st.bilingual_scale.value_or(-1.0));
     if (st.bilingual_enabled.value_or(false) && st.bilingual_lines.has_value()) {
-        hash = fnv1a_val(hash, static_cast<uint64_t>(st.bilingual_lines->size()));
+        std::string eff_bi_text;
+        bool found_bi_text = false;
         if (auto it = st.bilingual_lines->find(cue.text); it != st.bilingual_lines->end()) {
-            hash = fnv1a_str(hash, it->second);
+            eff_bi_text = it->second;
+            found_bi_text = true;
+        } else {
+            std::ostringstream tk;
+            tk << std::fixed << std::setprecision(2) << cue.start;
+            if (auto it2 = st.bilingual_lines->find(tk.str()); it2 != st.bilingual_lines->end()) {
+                eff_bi_text = it2->second;
+                found_bi_text = true;
+            }
         }
+        hash = fnv1a_val(hash, found_bi_text);
+        if (found_bi_text) hash = fnv1a_str(hash, eff_bi_text);
+    }
+    hash = fnv1a_val(hash, st.shadow.has_value());
+    if (st.shadow.has_value()) {
+        hash = fnv1a_val(hash, st.shadow->on);
+        hash = fnv1a_val(hash, st.shadow->color.r);
+        hash = fnv1a_val(hash, st.shadow->color.g);
+        hash = fnv1a_val(hash, st.shadow->color.b);
+        hash = fnv1a_val(hash, st.shadow->color.a);
+        hash = fnv1a_val(hash, st.shadow->opacity);
+        hash = fnv1a_val(hash, st.shadow->blur);
+        hash = fnv1a_val(hash, st.shadow->distance);
+    }
+    hash = fnv1a_val(hash, st.font_name.has_value());
+    if (st.font_name.has_value()) hash = fnv1a_str(hash, *st.font_name);
+    hash = fnv1a_val(hash, st.font_weight.value_or(0));
+    hash = fnv1a_val(hash, st.font_weight.has_value());
+    hash = fnv1a_val(hash, st.letter_spacing.value_or(0.0));
+    hash = fnv1a_val(hash, cue.style.has_value());
+    hash = fnv1a_val(hash, static_cast<uint64_t>(cue.style_ranges.size()));
+    for (const auto& r : cue.style_ranges) {
+        hash = fnv1a_val(hash, r.start);
+        hash = fnv1a_val(hash, r.end);
+        hash = fnv1a_val(hash, r.color.has_value());
+        if (r.color.has_value()) hash = fnv1a_val(hash, *r.color);
+        hash = fnv1a_val(hash, r.font_weight.value_or(0));
+        hash = fnv1a_val(hash, r.font_weight.has_value());
+        hash = fnv1a_val(hash, r.font_scale.value_or(0.0));
+        hash = fnv1a_val(hash, r.font_scale.has_value());
+        hash = fnv1a_val(hash, r.font_name.has_value());
+        if (r.font_name.has_value()) hash = fnv1a_str(hash, *r.font_name);
+    }
+    hash = fnv1a_val(hash, static_cast<uint64_t>(cue.words.size()));
+    for (size_t wi = 0; wi < cue.words.size(); ++wi) {
+        const auto& cw = cue.words[wi];
+        hash = fnv1a_val(hash, static_cast<uint64_t>(wi));
+        hash = fnv1a_val(hash, cw.start);
+        hash = fnv1a_val(hash, cw.end);
+        hash = fnv1a_val(hash, cw.color.has_value());
+        hash = fnv1a_val(hash, cw.color.value_or(RGBA{}));
+        hash = fnv1a_val(hash, cw.font_weight.has_value());
+        hash = fnv1a_val(hash, cw.font_weight.value_or(0));
+        hash = fnv1a_val(hash, cw.font_scale.has_value());
+        hash = fnv1a_val(hash, cw.font_scale.value_or(0.0));
     }
     return finalize_text_cache_key(hash);
 }
@@ -1885,7 +1941,7 @@ void build_project_layers(
     if (!skip_captions && scope != RenderLayerScope::VisualOnly && project.captions.has_value() && !project.captions->hidden) {
         const ResolvedCaptionCue cue = resolve_caption_cue_at(project, time_sec);
         if (!cue.text.empty()) {
-            const auto& st = project.captions->style;
+            const CaptionStyle& st = cue.style.has_value() ? *cue.style : project.captions->style;
             const auto preset_spec = resolve_caption_preset(st.preset.value_or("default"));
             const std::string eff_motion = st.motion.value_or(preset_spec.default_motion);
             auto buf = render_caption_cue_rgba_shared(cue, st, out_width, out_height, time_sec);
@@ -2875,7 +2931,7 @@ ExportResult export_project(
                     project.captions.has_value() && !project.captions->hidden) {
                     const ResolvedCaptionCue cue = resolve_caption_cue_at(project, t);
                     if (!cue.text.empty()) {
-                        const auto& st = project.captions->style;
+                        const CaptionStyle& st = cue.style.has_value() ? *cue.style : project.captions->style;
                         const auto preset_spec = resolve_caption_preset(st.preset.value_or("default"));
                         const std::string eff_motion = st.motion.value_or(preset_spec.default_motion);
                         if (auto buf = render_caption_cue_rgba_shared(cue, st, out_w, out_h, t); buf && !buf->empty()) {

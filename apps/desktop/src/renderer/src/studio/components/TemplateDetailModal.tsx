@@ -7,6 +7,7 @@ import { useStudioI18n, type StudioTranslationKey, type UILanguage } from '../..
 import { StudioIcon } from '../../components/Icons'
 import { PromptTextInput } from '../../components/PromptInput'
 import { ModalShell } from '../../components/ui/ModalShell'
+import { TemplateWorkflowModal } from './TemplateWorkflowModal'
 import '../styles/studio-workbenches-a.css'
 
 export interface TemplateDetailModalProps {
@@ -16,7 +17,7 @@ export interface TemplateDetailModalProps {
   busy: boolean
   onClose: () => void
   onSelectTemplate?: (tpl: StudioTemplateInfo) => void
-  onRemix: (template: StudioTemplateInfo, projectName: string, targetMode: 'canvas' | 'video', remixPremise?: string) => Promise<void>
+  onRemix: (template: StudioTemplateInfo, projectName: string, targetMode: 'canvas' | 'video', remixPremise?: string, workflowInputs?: Record<string, unknown>) => Promise<boolean>
   onExportJson: (template: StudioTemplateInfo) => Promise<void>
   onDeleteCustom?: (template: StudioTemplateInfo) => Promise<void>
 }
@@ -48,6 +49,7 @@ export const TemplateDetailModal: React.FC<TemplateDetailModalProps> = ({
   const [remixPremise, setRemixPremise] = useState('')
   const [targetMode, setTargetMode] = useState<'canvas' | 'video'>('canvas')
   const [detailTab, setDetailTab] = useState<'workflow' | 'premise'>('workflow')
+  const [workflowOpen, setWorkflowOpen] = useState(false)
 
   useEffect(() => {
     if (!template) return
@@ -55,6 +57,7 @@ export const TemplateDetailModal: React.FC<TemplateDetailModalProps> = ({
     setRemixPremise('')
     setTargetMode(template.category === 'director3d' ? 'canvas' : 'canvas')
     setDetailTab('workflow')
+    setWorkflowOpen(false)
   }, [template?.id, activeLang])
 
   const relatedTemplates = useMemo(() => {
@@ -226,7 +229,10 @@ export const TemplateDetailModal: React.FC<TemplateDetailModalProps> = ({
                   style={{ flex: 1 }}
                   data-testid="btn-template-remix"
                   disabled={busy}
-                  onClick={() => void onRemix(template, projectName.trim() || template.name, targetMode)}
+                  onClick={() => {
+                    if (template.workflowRecipe) setWorkflowOpen(true)
+                    else void onRemix(template, projectName.trim() || template.name, targetMode)
+                  }}
                 >
                   <StudioIcon name="bolt" size={13} /> {t('tplModalBtnRemix')}
                 </button>
@@ -323,6 +329,17 @@ export const TemplateDetailModal: React.FC<TemplateDetailModalProps> = ({
             </div>
           )}
         </div>
+        {workflowOpen && template.workflowRecipe && (
+          <TemplateWorkflowModal
+            template={template}
+            lang={lang}
+            onClose={() => setWorkflowOpen(false)}
+            onConfirm={async (workflowInputs) => {
+              const accepted = await onRemix(template, projectName.trim() || template.name, targetMode, undefined, workflowInputs)
+              if (accepted) setWorkflowOpen(false)
+            }}
+          />
+        )}
     </ModalShell>
   )
 }

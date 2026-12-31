@@ -480,6 +480,7 @@ export interface CanvasPagesBarProps {
   addLabel: string
   onSelectPage: (pageId: string) => void
   onAddPage: () => void
+  rightExtra?: React.ReactNode
 }
 
 export const CanvasPagesBar: React.FC<CanvasPagesBarProps> = ({
@@ -488,7 +489,8 @@ export const CanvasPagesBar: React.FC<CanvasPagesBarProps> = ({
   allLabel,
   addLabel,
   onSelectPage,
-  onAddPage
+  onAddPage,
+  rightExtra
 }) => {
   return (
     <div
@@ -525,6 +527,7 @@ export const CanvasPagesBar: React.FC<CanvasPagesBarProps> = ({
       >
         +
       </button>
+      {rightExtra ? <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6 }}>{rightExtra}</div> : null}
     </div>
   )
 }

@@ -16,6 +16,7 @@ import { StudioIcon } from '../../components/Icons'
 import { TemplateDetailModal } from './TemplateDetailModal'
 import { CreationTaskWizard, type CreationTaskTarget } from './CreationTaskWizard'
 import { WebsiteSizzleModal, type WebsiteSizzlePlanResult } from './WebsiteSizzleModal'
+import { HistoryFilmPanel } from './HistoryFilmPanel'
 import '../styles/studio-workbenches-a.css'
 
 export interface HomeStudioViewProps {
@@ -33,6 +34,8 @@ export interface HomeStudioViewProps {
   onOpenRecentProject: (projectPath: string) => Promise<void>
   onNewEditProject: () => void
   onOpenMusic: () => void
+  onImportAudioToTimeline?: (filePath: string) => Promise<void> | void
+  onApplyRoomJson?: (roomJson: string | undefined, label?: string) => boolean | void | Promise<boolean | void>
   onRefreshState: () => Promise<void>
   onAfterInstantiateTemplate?: (template: StudioTemplateInfo, targetMode: 'canvas' | 'video') => void
   onChangeWorkspaceMode: (mode: WorkspaceMode) => void
@@ -48,6 +51,7 @@ type CategoryKey =
   | 'motion-ref'
   | 'director3d'
   | 'ab-test'
+  | 'history'
   | 'custom'
 
 const CATEGORY_TABS: Array<{ key: CategoryKey; labelKey: StudioTranslationKey }> = [
@@ -59,6 +63,7 @@ const CATEGORY_TABS: Array<{ key: CategoryKey; labelKey: StudioTranslationKey }>
   { key: 'motion-ref', labelKey: 'homeCatMotionRef' },
   { key: 'director3d', labelKey: 'homeCatDirector3d' },
   { key: 'ab-test', labelKey: 'homeCatAbTest' },
+  { key: 'history', labelKey: 'homeCatHistory' },
   { key: 'custom', labelKey: 'homeCatCustom' }
 ]
 
@@ -94,6 +99,8 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
   onOpenRecentProject,
   onNewEditProject,
   onOpenMusic,
+  onImportAudioToTimeline,
+  onApplyRoomJson,
   onRefreshState,
   onAfterInstantiateTemplate,
   onChangeWorkspaceMode,
@@ -256,6 +263,7 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
       'motion-ref': 0,
       director3d: 0,
       'ab-test': 0,
+      history: 0,
       custom: 0
     }
     for (const tpl of templates) {
@@ -353,8 +361,9 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
     tpl: StudioTemplateInfo,
     projectName: string,
     targetMode: 'canvas' | 'video',
-    remixPremise?: string
-  ) => {
+    remixPremise?: string,
+    workflowInputs?: Record<string, unknown>
+  ): Promise<boolean> => {
     setLocalBusy(true)
     try {
       const res = remixPremise
@@ -367,8 +376,17 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
         : await window.directStudio.callTool('manage_templates', {
             action: 'instantiate',
             templateId: tpl.id,
-            projectName
+            projectName,
+            ...(workflowInputs ? { workflowInputs } : {})
           })
+      if (res.ok && res.data?.ok === false) {
+        onNotify(t('homeWorkflowValidationFailed'), true)
+        return false
+      }
+      if (!res.ok && tpl.workflowRecipe) {
+        onNotify(res.error || t('homeWorkflowValidationFailed'), true)
+        return false
+      }
       if (!res.ok) {
         const fallback = await window.directStudio.callTool('new_studio_project', {
           templateId: tpl.id,
@@ -376,7 +394,7 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
         })
         if (!fallback.ok) {
           onNotify(res.error || fallback.error || t('homeNotifyRemixFailed'), true)
-          return
+          return false
         }
       }
       setDetailTemplate(null)
@@ -388,6 +406,7 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
         onChangeWorkspaceMode(targetMode)
       }
       onNotify(t('homeNotifyRemixSuccess', { name: projectName }))
+      return true
     } finally {
       setLocalBusy(false)
     }
@@ -736,6 +755,18 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
               </div>
             </details>
           </section>
+
+          {project && Boolean(project.extra_fields?.historyFilm || project.historyFilm) && (
+            <HistoryFilmPanel
+              project={project}
+              lang={activeLang}
+              onRefreshState={onRefreshState}
+              onOpenMusic={onOpenMusic}
+              onImportAudioToTimeline={onImportAudioToTimeline}
+              onApplyRoomJson={onApplyRoomJson}
+              onNotify={onNotify}
+            />
+          )}
 
           <section data-testid="home-recent-section">
             {recentProjects.length === 0 ? (

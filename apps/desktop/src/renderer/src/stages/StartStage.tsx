@@ -69,6 +69,8 @@ export interface StartStageProps {
   onOpenRecentProjectFile: (path: string) => void
   onNavigateSubMode: (mode: ShellSubModeId) => void
   onOpenTelaSettings: () => void
+  onImportAudioToTimeline?: (filePath: string) => Promise<void> | void
+  onApplyRoomJson?: (roomJson: string | undefined, label?: string) => boolean | void | Promise<boolean | void>
   onNotify: (msg: string, err?: boolean) => void
 }
 
@@ -89,6 +91,8 @@ export const StartStage: React.FC<StartStageProps> = ({
   onOpenRecentProjectFile,
   onNavigateSubMode,
   onOpenTelaSettings,
+  onImportAudioToTimeline,
+  onApplyRoomJson,
   onNotify
 }) => {
   const zh = language === 'zh-CN'
@@ -98,6 +102,7 @@ export const StartStage: React.FC<StartStageProps> = ({
   const [caseItems, setCaseItems] = useState<CaseLibraryItem[]>([])
   const [casesLoading, setCasesLoading] = useState(false)
   const [caseCat, setCaseCat] = useState<'all' | CaseLibraryCategory>('all')
+  const [selectedVariants, setSelectedVariants] = useState<Record<string, string>>({})
 
   useEffect(() => {
     if (editOnlyMode && launcherTab !== 'edit-cases') {
@@ -310,6 +315,8 @@ export const StartStage: React.FC<StartStageProps> = ({
               onOpenProjectFile={onOpenProjectFile}
               onNewEditProject={onNewEditProject}
               onOpenMusic={() => onNavigateSubMode('mode-music')}
+              onImportAudioToTimeline={onImportAudioToTimeline}
+              onApplyRoomJson={onApplyRoomJson}
               onOpenRecentProject={async (p) => {
                 if (/\.(room|dcut|cutplay)$/i.test(p)) {
                   onOpenRecentProjectFile(p)
@@ -371,6 +378,7 @@ export const StartStage: React.FC<StartStageProps> = ({
                 const title = pickLocalizedCaseText(item.title, language, item.id)
                 const desc = pickLocalizedCaseText(item.subtitle, language, '')
                 const isBusy = caseLoadingId === item.id
+                const selectedVariantId = selectedVariants[item.id] || item.variants?.[0]?.id || ''
                 return (
                   <div key={item.id} className="dc-surface-card" data-testid={`start-case-card-${item.id}`}>
                     {item.thumbDataUrl && (
@@ -387,24 +395,42 @@ export const StartStage: React.FC<StartStageProps> = ({
                     <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.5, flex: 1 }}>
                       {desc}
                     </div>
+                    {item.variants && item.variants.length > 0 && (
+                      <select
+                        className="select"
+                        data-testid="start-case-variant-select"
+                        data-case-id={item.id}
+                        aria-label={zh ? '选择输出变体' : 'Output variant'}
+                        value={selectedVariantId}
+                        disabled={Boolean(caseLoadingId)}
+                        onChange={(event) => setSelectedVariants((prev) => ({ ...prev, [item.id]: event.target.value }))}
+                        style={{ width: '100%', fontSize: 11 }}
+                      >
+                        {item.variants.map((variant) => <option key={variant.id} value={variant.id}>{variant.label}</option>)}
+                      </select>
+                    )}
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 4 }}>
                       <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-                        {item.durationSec.toFixed(1)}s · {item.clipCount} {zh ? '片段' : 'clips'}
+                        {item.source === 'tela'
+                          ? `${item.variants?.length || 0} ${zh ? '个输出' : 'outputs'}`
+                          : `${item.durationSec.toFixed(1)}s · ${item.clipCount} ${zh ? '片段' : 'clips'}`}
                       </span>
                       <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="tool-btn"
-                          disabled={Boolean(caseLoadingId)}
-                          onClick={() => onLoadCase(item, 'animated')}
-                        >
-                          {isBusy && caseLoadingMode === 'animated' ? '…' : ex.casesPlayMagicShow}
-                        </button>
+                        {item.source !== 'tela' && (
+                          <button
+                            type="button"
+                            className="tool-btn"
+                            disabled={Boolean(caseLoadingId)}
+                            onClick={() => onLoadCase({ ...item, selectedVariantId }, 'animated')}
+                          >
+                            {isBusy && caseLoadingMode === 'animated' ? '…' : ex.casesPlayMagicShow}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="pill-btn"
                           disabled={Boolean(caseLoadingId)}
-                          onClick={() => onLoadCase(item, 'direct')}
+                          onClick={() => onLoadCase({ ...item, selectedVariantId }, 'direct')}
                         >
                           {isBusy && caseLoadingMode === 'direct' ? '…' : ex.casesOpenDirect}
                         </button>

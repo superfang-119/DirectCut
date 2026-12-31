@@ -86,6 +86,10 @@ describe('GpuSerialMutex (v2.2.0 single-GPU serial gate)', () => {
     assert.equal(shouldAcquireLocalGpuLock('generate_asset_image', { provider_id: 'my-cloud-v1' }), false)
     assert.equal(shouldAcquireLocalGpuLock('generate_asset_image', { providerId: 'local' }), true)
     assert.equal(shouldAcquireLocalGpuLock('generate_asset_image', { providerId: 'tela' }), true)
+    assert.equal(shouldAcquireLocalGpuLock('generate_asset_image', { model: 'canvas_cli' }), false)
+    assert.equal(shouldAcquireLocalGpuLock('generate_asset_image', { model: 'canvas_cli_5_0_pro' }), false)
+    assert.equal(shouldAcquireLocalGpuLock('generate_asset_image', { model: 'canvas_cli_5_0_lite' }), false)
+    assert.equal(shouldAcquireLocalGpuLock('generate_asset_image', { model: 'h3_image' }), true)
     assert.equal(shouldAcquireLocalGpuLock('add_title', {}), false)
   })
 

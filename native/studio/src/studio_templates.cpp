@@ -13,6 +13,7 @@
 #include "directcut/room_io.hpp"
 #include "directstudio/prompt_compiler.hpp"
 #include "directstudio/studio_features.hpp"
+#include "directstudio/studio_history_film.hpp"
 #include "directstudio/studio_model.hpp"
 #include "directstudio/studio_providers.hpp"
 #include "directstudio/tela_runtime.hpp"
@@ -175,7 +176,8 @@ nlohmann::json to_json(const StudioTemplateInfo& info) {
         {"estTimeHint", info.est_time_hint},
         {"builtin", info.builtin},
         {"workflowHighlights", info.workflow_highlights},
-        {"samplePremise", info.sample_premise}
+        {"samplePremise", info.sample_premise},
+        {"workflowRecipe", info.workflow_recipe}
     };
 }
 
@@ -203,11 +205,75 @@ StudioTemplateInfo template_info_from_json(const nlohmann::json& j) {
         info.workflow_highlights = j.at("workflowHighlights").get<std::vector<std::string>>();
     }
     info.sample_premise = j.value("samplePremise", "");
+    if (j.contains("workflowRecipe")) info.workflow_recipe = j.at("workflowRecipe");
     return info;
 }
 
-std::vector<StudioTemplateInfo> list_studio_templates() {
+namespace {
+
+nlohmann::json make_workflow_recipe(
+    const char* kind,
+    nlohmann::json required_inputs,
+    nlohmann::json steps,
+    nlohmann::json duration_contract,
+    nlohmann::json delivery_presets) {
     return {
+        {"kind", kind},
+        {"requiredInputs", std::move(required_inputs)},
+        {"steps", std::move(steps)},
+        {"durationContract", std::move(duration_contract)},
+        {"deliveryPresets", std::move(delivery_presets)}
+    };
+}
+
+void attach_workflow_recipes(std::vector<StudioTemplateInfo>& items) {
+    for (auto& info : items) {
+        if (info.id == "tpl_ecommerce_ugc_15s_9x16") {
+            info.workflow_recipe = make_workflow_recipe("ugc_15s",
+                {{{"id", "productImage"}, {"type", "image"}, {"required", true}}, {{"id", "presenterScript"}, {"type", "text"}, {"required", false}}},
+                {"3s pain hook", "product macro", "lip-sync presenter", "CTA card and SRT"},
+                {{"targetSec", 15.0}, {"fps", 24.0}, {"toleranceFrames", 1}}, {"9:16", "clean_mp4", "srt"});
+        } else if (info.id == "tpl_luxury_product_hero_16x9") {
+            info.workflow_recipe = make_workflow_recipe("product_hero",
+                {{{"id", "productImage"}, {"type", "image"}, {"required", true}}, {{"id", "geometryLock"}, {"type", "boolean"}, {"required", true}}},
+                {"studio hero", "macro texture", "multi-angle motion showcase", "geometry fidelity QA"},
+                nlohmann::json::object(), {"hero_png", "macro_mp4", "product_manifest"});
+        } else if (info.id == "tpl_game_pv_hybrid_16x9") {
+            info.workflow_recipe = make_workflow_recipe("game_pv",
+                {{{"id", "gameplayPaths"}, {"type", "media[]"}, {"required", false}}, {{"id", "aspectRatio"}, {"type", "string"}, {"required", true}}},
+                {"gameplay selects", "AI cinematic cutaways", "character title cards", "hype narration SFX BGM"},
+                nlohmann::json::object(), {"16:9", "9:16", "rough_cut", "caption_pack"});
+        } else if (info.id == "tpl_guofeng_motion_comic_16x9") {
+            info.workflow_recipe = make_workflow_recipe("anime_25d",
+                {{{"id", "lineStyleLock"}, {"type", "text"}, {"required", true}}, {{"id", "heroPanelPath"}, {"type", "image"}, {"required", false}}},
+                {"cel line lock", "hero panel upscale", "layered 2.5D parallax", "style drift audit"},
+                nlohmann::json::object(), {"hero_panels", "motion_shots", "style_manifest"});
+        } else if (info.id == "tpl_suspense_hook_duel_9x16") {
+            info.workflow_recipe = make_workflow_recipe("action_choreography",
+                {{{"id", "startFramePath"}, {"type", "image"}, {"required", true}}, {{"id", "endFramePath"}, {"type", "image"}, {"required", true}}, {{"id", "screenDirection"}, {"type", "string"}, {"required", true}}},
+                {"start and end keyframes", "actor side and eyeline lock", "video extend", "punchy SFX cues"},
+                nlohmann::json::object(), {"action_shots", "sfx_cues", "spatial_manifest"});
+        } else if (info.id == "tpl_mv_stage") {
+            info.workflow_recipe = make_workflow_recipe("music_mv",
+                {{{"id", "bpm"}, {"type", "number"}, {"required", true}}, {{"id", "durationSec"}, {"type", "number"}, {"required", true}}, {{"id", "songPath"}, {"type", "audio"}, {"required", false}}},
+                {"detect BPM and sections", "beat-aligned shots", "optional lip sync", "assemble rough cut"},
+                {{"frameAligned", true}}, {"beat_storyboard", "rough_cut", "karaoke_srt"});
+        } else if (info.id == "tpl_history_film_21x9") {
+            info.workflow_recipe = make_workflow_recipe("history_film",
+                {{{"id", "bibleJson"}, {"type", "text"}, {"required", true}},
+                 {{"id", "targetDurationSec"}, {"type", "number"}, {"required", true}},
+                 {{"id", "musicCulture"}, {"type", "text"}, {"required", true}},
+                 {{"id", "requirePilotApproval"}, {"type", "boolean"}, {"required", false}}},
+                {"fact ledger", "hook and character introductions", "narration/dialogue/silence schedule", "pilot approval", "regional PCM and delivery"},
+                {{"minSec", 60.0}, {"maxSec", 600.0}}, {"21:9", "history_wav", "source_manifest", "srt"});
+        }
+    }
+}
+
+} // namespace
+
+std::vector<StudioTemplateInfo> list_studio_templates() {
+    std::vector<StudioTemplateInfo> items = {
         {
             "tpl_short_drama_9x16",
             "9:16 都市悬疑竖屏短剧 (3镜连戏)",
@@ -684,6 +750,25 @@ std::vector<StudioTemplateInfo> list_studio_templates() {
             "4 个高情绪都市深夜场景（居酒屋/空地铁/电梯直闪/天台仙女棒），每镜 3 秒自然抬眸与呼吸微动。"
         },
         {
+            "tpl_history_film_21x9",
+            "21:9 历史电影 · 史实与试镜工作流 (6镜)",
+            "history",
+            "21:9",
+            "768p",
+            6,
+            "史实来源与虚构声明先行，人物介绍和因果排期，单镜批准后批量，配套地域程序化 WAV。",
+            {"历史电影", "史实来源", "角色对白", "地域配乐"},
+            "DirectCut 官方",
+            "史实制片",
+            "linear-gradient(135deg, #18181b 0%, #513a1f 55%, #b58a4a 100%)",
+            "#d4af37",
+            "史实来源 · 试镜批准",
+            "60–600 秒可审计排期",
+            true,
+            {"史实来源与虚构声明", "旁白／对白／留白排期", "试镜批准后批量", "地域程序化 WAV"},
+            "一场风暴中的归乡与认错，先审事实与人物关系，再批准试镜后批量。"
+        },
+        {
             "tpl_lifelike_microexpr_4pack_9x16",
             "9:16 活人感 3 秒微表情 4 联模板 (4镜)",
             "ab-test",
@@ -703,6 +788,106 @@ std::vector<StudioTemplateInfo> list_studio_templates() {
             "同一张 24 岁侧窗光特写母卡，连续演绎 4 段 3 秒克制微表情。"
         }
     };
+    attach_workflow_recipes(items);
+    return items;
+}
+
+nlohmann::json validate_studio_workflow(
+    const std::string& template_id,
+    const nlohmann::json& workflow_inputs) {
+    const auto items = list_studio_templates();
+    const auto it = std::find_if(items.begin(), items.end(), [&](const auto& info) { return lower_str(info.id) == lower_str(template_id); });
+    if (it == items.end()) return {{"ok", false}, {"errors", nlohmann::json::array({{{"code", "unknown_template"}, {"templateId", template_id}}})}};
+    return validate_studio_workflow_info(*it, workflow_inputs);
+}
+
+nlohmann::json validate_studio_workflow_info(
+    const StudioTemplateInfo& info,
+    const nlohmann::json& workflow_inputs) {
+    nlohmann::json errors = nlohmann::json::array();
+    nlohmann::json warnings = nlohmann::json::array();
+    const auto& recipe = info.workflow_recipe;
+    if (recipe.is_null()) return {{"ok", true}, {"errors", std::move(errors)}, {"warnings", std::move(warnings)}, {"workflowRecipe", nullptr}};
+    for (const auto& input : recipe.at("requiredInputs")) {
+        const std::string id = input.value("id", "");
+        const bool required = input.value("required", false);
+        const bool present = workflow_inputs.is_object() && workflow_inputs.contains(id) && !workflow_inputs.at(id).is_null();
+        bool nonempty = present;
+        if (present && workflow_inputs.at(id).is_string()) nonempty = !workflow_inputs.at(id).get<std::string>().empty();
+        if (present && workflow_inputs.at(id).is_array()) nonempty = !workflow_inputs.at(id).empty();
+        if (present && workflow_inputs.at(id).is_boolean() && id == "geometryLock") nonempty = workflow_inputs.at(id).get<bool>();
+        if (required && !nonempty) {
+            std::string code = "missing_required_input";
+            if (id == "productImage") code = "missing_product_image";
+            else if (id == "lineStyleLock") code = "missing_line_style_lock";
+            else if (id == "startFramePath" || id == "endFramePath" || id == "screenDirection") code = "missing_action_spatial_contract";
+            errors.push_back({{"code", code}, {"inputId", id}});
+        }
+    }
+    const std::string kind = recipe.value("kind", "");
+    if (kind == "ugc_15s") {
+        const double duration = workflow_inputs.value("durationSec", 15.0);
+        const double fps = recipe.at("durationContract").value("fps", 24.0);
+        if (std::abs(duration - 15.0) > 1.0 / fps) errors.push_back({{"code", "duration_mismatch"}, {"expectedSec", 15.0}, {"actualSec", duration}});
+    }
+    if (kind == "game_pv" && (!workflow_inputs.contains("gameplayPaths") || workflow_inputs.at("gameplayPaths").empty())) {
+        warnings.push_back({{"code", "ai_only_mode"}, {"message", "No gameplay captures supplied; AI-only trailer mode."}});
+    }
+    if (kind == "music_mv" && (workflow_inputs.value("bpm", 0.0) <= 0.0 || workflow_inputs.value("durationSec", 0.0) <= 0.0)) {
+        errors.push_back({{"code", "invalid_music_timing"}, {"bpm", workflow_inputs.value("bpm", 0.0)}, {"durationSec", workflow_inputs.value("durationSec", 0.0)}});
+    }
+    if (kind == "history_film") {
+        try {
+            auto bible = nlohmann::json::parse(workflow_inputs.at("bibleJson").get<std::string>());
+            bible["targetDurationSec"] = workflow_inputs.at("targetDurationSec").get<double>();
+            bible["musicCulture"] = workflow_inputs.at("musicCulture").get<std::string>();
+            if (workflow_inputs.contains("requirePilotApproval")) bible["requirePilotApproval"] = workflow_inputs.at("requirePilotApproval").get<bool>();
+            const auto audit = audit_history_film(bible, false);
+            for (const auto& finding : audit.findings) {
+                if (finding.severity == "error") errors.push_back({{"code", finding.code}, {"sceneId", finding.sceneId}});
+            }
+            const std::string culture = bible.at("musicCulture").get<std::string>();
+            if (culture != "jawa" && culture != "sunda" && culture != "minang") errors.push_back({{"code", "invalid_music_culture"}});
+        } catch (const std::exception&) {
+            errors.push_back({{"code", "invalid_history_bible"}});
+        }
+    }
+    return {
+        {"ok", errors.empty()},
+        {"errors", std::move(errors)},
+        {"warnings", std::move(warnings)},
+        {"workflowRecipe", recipe},
+        {"durationSec", workflow_inputs.value("durationSec", 0.0)}
+    };
+}
+
+void apply_studio_workflow_recipe(
+    StudioProject& project,
+    const StudioTemplateInfo& info,
+    const nlohmann::json& workflow_inputs) {
+    if (info.workflow_recipe.is_null()) return;
+    if (info.workflow_recipe.at("kind") == "history_film") {
+        try {
+            auto bible = nlohmann::json::parse(workflow_inputs.at("bibleJson").get<std::string>());
+            bible["targetDurationSec"] = workflow_inputs.at("targetDurationSec").get<double>();
+            bible["musicCulture"] = workflow_inputs.at("musicCulture").get<std::string>();
+            if (workflow_inputs.contains("requirePilotApproval")) bible["requirePilotApproval"] = workflow_inputs.at("requirePilotApproval").get<bool>();
+            std::string error;
+            if (!apply_history_bible_to_project(project, bible, true, error)) return;
+        } catch (const std::exception&) {
+            return;
+        }
+    }
+    project.extra_fields["workflowRecipe"] = info.workflow_recipe;
+    project.extra_fields["workflowInputs"] = workflow_inputs;
+    for (auto& shot : project.shots) {
+        if (!shot.extra_fields.is_object()) shot.extra_fields = nlohmann::json::object();
+        shot.extra_fields["workflowConstraints"] = {
+            {"kind", info.workflow_recipe.at("kind")},
+            {"durationContract", info.workflow_recipe.at("durationContract")},
+            {"inputs", workflow_inputs}
+        };
+    }
 }
 
 std::optional<StudioProject> instantiate_studio_template(
@@ -1215,7 +1400,7 @@ std::optional<StudioProject> instantiate_studio_template(
             {"action", "creator pushes packets aside reaching off-frame", "clean countertop revealing compact espresso maker", "warm daylight wood grain"},
             "主播", "每天早上赶时间，还在凑合喝速溶咖啡？"));
         p.shots.push_back(make_video_shot(
-            "S02", "产品微距 · 一键萃取", ShotMode::T2VA, "768p", "9:16", 4.0,
+            "S02", "产品微距 · 一键萃取", ShotMode::T2VA, "768p", "9:16", 4.5,
             "Vertical 9:16 crisp macro close-up of brushed aluminum portable espresso maker resting on warm oak countertop, golden crema pouring smoothly into clear glass cup, soft diffused morning key light, steady slider move.",
             "SC_KITCHEN",
             {},
@@ -1434,6 +1619,14 @@ std::optional<StudioProject> instantiate_studio_template(
             "Camera: static locked-off 85mm extreme close-up vertical 9:16 portrait, soft diffused side window light on a muted dark-grey indoor background. Action: The 24-year-old East Asian woman begins looking softly past the lens with relaxed matte features. At 0.4s she tilts her head slightly to one side and brings her bright amused gaze straight into the lens. At 1.2s her mouth corners lift into a subtle playful smirk with one corner slightly puckered, followed by a light unhurried blink. Through the final frame her head holds the soft tilt with live breathing micro-movements. Audio: quiet indoor room tone, subtle hair and collar rustle, soft natural breath. non_diegetic_music: N/A",
             "SC_WINDOW"));
         populate_subtitles_and_canvas(p);
+        return p;
+    }
+
+    if (k == "tpl_history_film_21x9") {
+        auto bible = history_film_example_bible();
+        if (!project_name.empty()) bible["title"] = project_name;
+        std::string error;
+        if (!apply_history_bible_to_project(p, bible, true, error)) return std::nullopt;
         return p;
     }
 

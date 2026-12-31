@@ -202,4 +202,39 @@ ServePayloadResult build_serve_payload_safe(
     const StudioShot& shot,
     bool allow_upscaler_in_serve = false);
 
+struct LocalTelaConfig;
+
+/// Startup recipe for a resident `tela serve` slot: fixed weight/quant/VAE/VRAM flags only.
+/// Per-request sampling, prompt, seed, dimensions and non-fold LoRAs are intentionally excluded
+/// from `residency_key` so repeated requests with different seeds/prompts reuse the warm slot.
+struct ServeModelRecipe {
+    bool ok = false;
+    std::string model_label;
+    std::vector<std::string> serve_args;
+    std::string residency_key;
+    std::string request_lora;      // optional bare filename + :strength appended as options lora=
+    std::string reject_reason;
+};
+
+ServeModelRecipe build_serve_recipe_image(
+    const StudioShot& shot,
+    const TelaConfig& cfg,
+    const LocalTelaConfig& local);
+
+ServeModelRecipe build_serve_recipe_video(
+    const StudioShot& shot,
+    QualityTier tier,
+    const TelaConfig& cfg,
+    const LocalTelaConfig& local,
+    const std::vector<StudioAsset>& assets);
+
+/// Builds `tela decode` raw-subcommand args (prefixed by "__RAW_SUBCOMMAND__" for run_render_cli)
+/// for multi-segment continuous latent stitching with overlap auto-detection or explicit overlaps.
+std::vector<std::string> build_tela_decode_args(
+    const std::vector<std::string>& segments,
+    const std::vector<std::string>& overlaps,
+    const std::string& output_path,
+    const TelaConfig& cfg,
+    const std::string& vram_budget_override = {});
+
 } // namespace directstudio

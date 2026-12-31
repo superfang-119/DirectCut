@@ -26,6 +26,8 @@ import type {
   SwarmPhase,
   SwarmZone
 } from '../shared/desktopContracts'
+import type { ImageHistoryEntry } from '../shared/imageHistoryModel'
+import type { VideoHistoryEntry } from '../shared/videoHistoryModel'
 import type {
   AgentConfirmationResponseResult,
   AgentDownloadConfirmationRequest,
@@ -66,8 +68,19 @@ export type {
   TelaInstallVersionResult
 }
 
+
+export interface CapcutCryptoConfigIpcResult {
+  ok?: boolean
+  canceled?: boolean
+  engineDir: string
+  adapterPath: string
+  defaultAdapterPath?: string
+  configPath?: string
+  error?: string
+}
+
 export interface DirectStudioBridgeApi {
-  callTool<T = Record<string, unknown>>(name: string, args?: Record<string, unknown>): Promise<{ ok: boolean; data?: T; error?: string }>
+  callTool<T = Record<string, unknown>>(name: string, args?: Record<string, unknown>): Promise<{ ok: boolean; data?: T; updatedRoomJson?: string; error?: string }>
   getMcpStatus(): Promise<StudioMcpStatus>
   getAgentConfigs(): Promise<Record<string, string>>
   detectAgentHosts(): Promise<StudioAgentHostStatus[]>
@@ -724,6 +737,40 @@ export interface FxPackageFixtureBatchResultBridge {
   error?: string
 }
 
+export interface ProjectImportReport {
+  sourceFormat: string
+  sourceFile?: string
+  assetCount: number
+  clipCount: number
+  captionCount: number
+  missingAssets: string[]
+  degradedCount?: number
+  variant?: string
+  appVersion?: string
+  draftVersion?: string | number
+  draftNewVersion?: string | number
+  rawPreservedCount?: number
+  featureMatrix?: Record<string, unknown>
+  otherTimelines?: Array<{ id?: string; name?: string; relativePath?: string }>
+  encryption?: {
+    l0?: string
+    l1?: string
+    l2?: string
+    l3?: string
+    [key: string]: unknown
+  }
+  mappedFeatureCounts?: Record<string, number>
+  warnings: Array<{
+    code: string
+    message: string
+    segmentId?: string
+    materialId?: string
+    feature?: string
+    severity?: string
+    rawPreserved?: boolean
+  }>
+}
+
 export interface DirectCutBridge {
   getEngineStatus: () => Promise<EngineStatus>
   openImportDialog: () => Promise<string[]>
@@ -744,9 +791,13 @@ export interface DirectCutBridge {
   statFiles?: (paths: string[]) => Promise<Record<string, { exists: boolean; mtimeMs: number; size: number }>>
   scanMediaPaths?: (paths: string[]) => Promise<ScannedMediaPaths>
   pickExportDir?: (defaultDir?: string) => Promise<string | null>
+  getCapcutCryptoConfig?: () => Promise<CapcutCryptoConfigIpcResult>
+  saveCapcutCryptoConfig?: (patch: { engineDir?: string; adapterPath?: string }) => Promise<CapcutCryptoConfigIpcResult>
+  pickCapcutEngineDir?: (defaultDir?: string) => Promise<CapcutCryptoConfigIpcResult>
   getDefaultExportDir?: () => Promise<string>
   readTranscripts?: (assetPaths: string[], projectFilePath?: string) => Promise<Record<string, TranscriptWordItem[]>>
   showMediaInFolder?: (filePath: string) => Promise<boolean>
+  openPath?: (targetPath: string) => Promise<boolean>
   listSystemFonts?: () => Promise<string[]>
   extractWaveform: (filePath: string, peaksPerSec?: number, reversed?: boolean) => Promise<WaveformResult>
   setWindowFullscreen?: (flag: boolean) => Promise<boolean>
@@ -758,25 +809,25 @@ export interface DirectCutBridge {
   audioControl: (cmd: string, ...args: unknown[]) => Promise<AudioSnapshot>
   getAudioMeters?: () => Promise<AudioSnapshot>
   getEnhanceProgress?: (assetId?: string) => Promise<EnhanceProgressSnapshot>
-  openRoomDialog: () => Promise<
-    | { ok?: true; filePath: string; content: string }
+  openRoomDialog: (reportOnly?: boolean) => Promise<
+    | { ok?: true; filePath: string; content?: string; sourceFilePath?: string; reportOnly?: boolean; title?: string; importReport?: ProjectImportReport }
     | { ok: false; filePath: string; reason: 'missing' | 'unreadable' | 'unsupported'; error?: string }
     | null
   >
-  readRoomFile?: (filePath: string) => Promise<
-    | { ok?: true; filePath: string; content: string }
+  readRoomFile?: (filePath: string, reportOnly?: boolean) => Promise<
+    | { ok?: true; filePath: string; content?: string; sourceFilePath?: string; reportOnly?: boolean; title?: string; importReport?: ProjectImportReport }
     | { ok: false; filePath: string; reason: 'missing' | 'unreadable' | 'unsupported'; error?: string }
     | null
   >
   consumePendingExternalFiles?: () => Promise<string[]>
   setDirtyState?: (state: { hasDirty: boolean; dirtyTitles: string[] }) => Promise<boolean>
   respondSaveAllBeforeQuit?: (ok: boolean) => Promise<boolean>
-  saveRecoverySnapshot?: (tabId: string, title: string, roomJson: string) => Promise<{ ok: boolean }>
+  saveRecoverySnapshot?: (tabId: string, title: string, roomJson: string) => Promise<{ ok: boolean; error?: string }>
   deleteRecoverySnapshot?: (tabId: string) => Promise<{ ok: boolean }>
   listRecoverySnapshots?: () => Promise<RecoverySnapshot[]>
   clearAllRecoverySnapshots?: () => Promise<{ ok: boolean }>
-  saveRoomDialog: (roomJson: string, suggestedName: string) => Promise<string | null>
-  saveRoomSilent: (filePath: string, roomJson: string) => Promise<{ ok: boolean; savedAt?: number; error?: string }>
+  saveRoomDialog: (roomJson: string, suggestedName: string, revision?: number) => Promise<string | null>
+  saveRoomSilent: (filePath: string, roomJson: string, revision?: number) => Promise<{ ok: boolean; savedAt?: number; skippedStale?: boolean; error?: string }>
   exportProject: (
     roomJson: string,
     opts: {
@@ -923,6 +974,7 @@ export interface DirectCutBridge {
   getAppPrefs: () => Promise<AppPrefs>
   setAppPrefs: (patch: Partial<AppPrefs>) => Promise<AppPrefs>
   detectLocalModels: () => Promise<DetectedLocalModels>
+  getGpuTelemetry: () => Promise<import('../shared/gpuLiveTelemetry').GpuLiveMetrics>
   launchMagicLogin?: (provider: 'claude-cli' | 'codex-cli') => Promise<{ ok: boolean; message: string }>
   runMagic: (req: {
     prompt: string
@@ -990,7 +1042,7 @@ export interface DirectCutBridge {
   onDiskFolderChanged?: (cb: (ev: DiskFolderChangedEvent) => void) => () => void
 
   listCaseLibrary: () => Promise<CaseLibraryItem[]>
-  loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated') => Promise<LoadCaseResult>
+  loadCaseTemplate: (caseId: string, mode?: 'direct' | 'animated', variantId?: string) => Promise<LoadCaseResult>
   listSoundLibrary?: () => Promise<{
     ok: boolean
     libraryDir?: string
@@ -1086,6 +1138,20 @@ export interface DirectCutBridge {
     error?: string
     approval?: SpendPendingApproval
   }>
+  imageHistory: {
+    list: () => Promise<{ ok: boolean; items: ImageHistoryEntry[]; filePath?: string; backend?: 'sqlite' | 'json'; error?: string }>
+    add: (entry: ImageHistoryEntry) => Promise<{ ok: boolean; items: ImageHistoryEntry[]; error?: string }>
+    remove: (id: string) => Promise<{ ok: boolean; items: ImageHistoryEntry[]; error?: string }>
+    clear: () => Promise<{ ok: boolean; items: ImageHistoryEntry[]; error?: string }>
+    setFavorite: (id: string, favorite: boolean) => Promise<{ ok: boolean; items: ImageHistoryEntry[]; error?: string }>
+  }
+  videoHistory: {
+    list: () => Promise<{ ok: boolean; items: VideoHistoryEntry[]; filePath?: string; backend?: 'sqlite' | 'json'; error?: string }>
+    add: (entry: VideoHistoryEntry) => Promise<{ ok: boolean; items: VideoHistoryEntry[]; error?: string }>
+    remove: (id: string) => Promise<{ ok: boolean; items: VideoHistoryEntry[]; error?: string }>
+    clear: () => Promise<{ ok: boolean; items: VideoHistoryEntry[]; error?: string }>
+    setFavorite: (id: string, favorite: boolean) => Promise<{ ok: boolean; items: VideoHistoryEntry[]; error?: string }>
+  }
 }
 
 import type {

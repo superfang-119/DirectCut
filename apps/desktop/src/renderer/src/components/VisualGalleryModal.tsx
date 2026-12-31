@@ -20,8 +20,11 @@ import { useDialogA11y } from '../hooks/useDialogA11y'
 import type { Clip, Project } from '../types/project'
 import { ShapeSvgIcon } from './InspectorShape'
 import { MotionPickerPanel } from './MotionPickerPanel'
+import { CaptionPresetPreviewCard } from './CaptionPreview'
+import { filterCaptionPresets, type CaptionLibraryCategory } from './captionLibraryModel'
+import { CAPTION_STYLE_PRESETS } from '../../../shared/wave2Catalog'
 
-export type GalleryTab = 'fx' | 'transitions' | 'looks' | 'layouts' | 'text_anim' | 'motion' | 'shapes' | 'audio'
+export type GalleryTab = 'fx' | 'transitions' | 'looks' | 'layouts' | 'text_anim' | 'captions' | 'motion' | 'shapes' | 'audio'
 
 export interface SoundLibraryAssetInfo {
   id: string
@@ -50,6 +53,7 @@ interface VisualGalleryModalProps {
   onApplyTransition: (kind: Wave2TransitionKind, duration: number) => void
   onApplyLook: (lookId: string) => void
   onApplyLayout: (layoutId: NamedLayoutId) => void
+  onApplyCaptionPreset?: (presetId: string) => void
   onApplyTextAnimation?: (
     animId: Exclude<TextAnimationId, 'none'>,
     sampleText: string,
@@ -88,6 +92,7 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
   onApplyTransition,
   onApplyLook,
   onApplyLayout,
+  onApplyCaptionPreset,
   onApplyTextAnimation,
   onApplyMotion,
   onAddShape,
@@ -109,6 +114,7 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null)
   const audioElRef = useRef<HTMLAudioElement | null>(null)
   const [textAnimCategory, setTextAnimCategory] = useState<'all' | TextAnimationCategory>('all')
+  const [captionCategory, setCaptionCategory] = useState<CaptionLibraryCategory | 'all'>('all')
   const [frameDataUrl, setFrameDataUrl] = useState<string | null>(null)
   const [activeHoverId, setActiveHoverId] = useState<string | null>(null)
   const [unlockedCount, setUnlockedCount] = useState(6)
@@ -310,6 +316,11 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
     })
   }, [textAnimCategory, query])
 
+  const filteredCaptions = useMemo(
+    () => filterCaptionPresets(CAPTION_STYLE_PRESETS, captionCategory, query),
+    [captionCategory, query]
+  )
+
   const filteredAudio = useMemo(() => {
     return soundItems.filter((it) => {
       if (audioCategory !== 'all' && it.category !== audioCategory) return false
@@ -359,6 +370,7 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
             <input
               type="search"
               className="gallery-search"
+              data-testid="gallery-search-input"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={zh ? '搜索特效 / 转场 / Look / 布局 / 文字动效...' : 'Search FX, transitions, looks, layouts, text anim...'}
@@ -379,6 +391,7 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
               { id: 'looks', label: zh ? `胶片 Look (${FILM_LOOK_PRESETS.length})` : `Film Looks (${FILM_LOOK_PRESETS.length})` },
               { id: 'layouts', label: zh ? `命名布局 (${NAMED_LAYOUT_PRESETS.length})` : `Layouts (${NAMED_LAYOUT_PRESETS.length})` },
               { id: 'text_anim', label: zh ? `文字动效 (${TEXT_ANIMATION_PRESETS.length})` : `Text Anim (${TEXT_ANIMATION_PRESETS.length})` },
+              { id: 'captions', label: zh ? `字幕包装 (${CAPTION_STYLE_PRESETS.length})` : `Captions (${CAPTION_STYLE_PRESETS.length})` },
               { id: 'motion', label: zh ? '出入/循环动画 (28)' : 'Motion (28)' },
               { id: 'shapes', label: zh ? `矢量形状 (${SHAPE_PRESETS.length})` : `Shapes (${SHAPE_PRESETS.length})` },
               { id: 'audio', label: zh ? `AI 音效库 (${soundItems.length || 30})` : `Sound Library (${soundItems.length || 30})` }
@@ -679,6 +692,49 @@ export const VisualGalleryModal: React.FC<VisualGalleryModalProps> = ({
                   {zh ? cat.nameZh : cat.nameEn}
                 </button>
               ))}
+            </div>
+          )}
+
+          {activeTab === 'captions' && (
+            <div className="gallery-subfilters">
+              {([
+                ['all', zh ? '全部' : 'All'],
+                ['social', zh ? '社交短视频' : 'Social'],
+                ['podcast', zh ? '播客' : 'Podcast'],
+                ['cinema', zh ? '电影纪录' : 'Cinema'],
+                ['education', zh ? '课程教育' : 'Education'],
+                ['commerce', zh ? '产品电商' : 'Commerce'],
+                ['music', zh ? '歌词音乐' : 'Music'],
+                ['classic', zh ? '经典' : 'Classic']
+              ] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  className={`pill-btn${captionCategory === id ? ' active' : ''}`}
+                  data-testid={`caption-library-filter-${id}`}
+                  onClick={() => setCaptionCategory(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {activeTab === 'captions' && (
+            <div className="gallery-grid" data-testid="caption-library-grid">
+              {filteredCaptions.map((preset) => (
+                <div key={preset.id} data-testid={`gallery-caption-${preset.id}`}>
+                  <CaptionPresetPreviewCard
+                    preset={preset}
+                    active={(project.captions?.style.preset ?? 'default') === preset.id}
+                    isZh={zh}
+                    onApply={() => {
+                      onApplyCaptionPreset?.(preset.id)
+                      showFeedback(zh ? `已套用字幕包装：${preset.nameZh}` : `Applied caption pack: ${preset.nameEn}`)
+                    }}
+                  />
+                </div>
+              ))}
+              {filteredCaptions.length === 0 && <div className="gallery-empty" data-testid="caption-library-empty">{zh ? '没有匹配的字幕包装' : 'No matching caption packs'}</div>}
             </div>
           )}
 

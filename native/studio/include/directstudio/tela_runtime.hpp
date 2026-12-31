@@ -47,6 +47,9 @@ struct TelaHardwareInfo {
     std::string raw_json;
     std::string error_code;
     std::string error;
+    bool l2_hints = false;
+    std::string cuda_toolkit;
+    int host_ram_avail_mb = 0;
 };
 
 struct ExecutionPlan {
@@ -56,6 +59,31 @@ struct ExecutionPlan {
     bool allow_pixel_upscaler_in_serve = false; // always false on >=24GB to avoid base model deload
     std::string rationale;
 };
+
+struct LocalTelaConfig;
+struct ServeModelRecipe;
+
+struct ModelResidencyPolicy {
+    std::string mode = "keep_resident";          // keep_resident | idle_timeout | unload_after_each | off
+    int max_resident_slots = 1;                  // 1..4
+    int idle_seconds = 300;                      // 10..86400 (idle_timeout mode, native --idle-unload-seconds)
+    std::string unload_granularity = "soft";     // soft (/free keep process shell) | hard (stop process shell)
+};
+
+ModelResidencyPolicy resolve_model_residency_policy(const LocalTelaConfig& local, int total_vram_mib);
+std::string decide_post_job_residency_action(
+    const ModelResidencyPolicy& policy,
+    bool queue_busy,
+    int batch_scope_count,
+    double sec_since_last_drain,
+    int in_flight,
+    int jobs_in_progress,
+    int jobs_queued);
+bool parse_tela_semver(const std::string& version_text, int& major, int& minor, int& patch);
+bool tela_version_at_least(const std::string& version_text, int req_major, int req_minor, int req_patch);
+inline bool tela_version_supports_residency(const std::string& version_text) {
+    return tela_version_at_least(version_text, 0, 5, 26);
+}
 
 struct TelaPerfStats {
     std::string load_s;
@@ -78,6 +106,7 @@ struct ProcessRunResult {
     TelaPerfStats perf;
     std::string error_code;
     std::string error;
+    std::string served_via = "cli"; // "cli" | "serve_resident" | "serve_manual"
 };
 
 struct HttpResponse {
@@ -100,6 +129,14 @@ struct ServeWorkerStatus {
     int vram_free_mb = 0;
     int jobs_in_progress = 0;
     std::string log_path;
+    bool auto_managed = false;
+    std::string residency_key;
+    int in_flight = 0;
+    int idle_remaining_sec = -1;
+    std::string cuda_graph_state;
+    int text_evictions = 0;
+    int aux_evictions = 0;
+    std::string degraded_reason;
 };
 
 struct RenderJobRecord {
@@ -114,6 +151,10 @@ struct RenderJobRecord {
     std::string input_fingerprint;
     std::string error;
     TelaPerfStats perf;
+    bool attach_take = true;
+    std::string preview_take_path;
+    std::string served_via = "cli";
+    std::string residency_mode_override;
 };
 
 struct MediaProbeInfo {
@@ -126,6 +167,7 @@ struct MediaProbeInfo {
     bool has_audio = false;
     int audio_sr = 0;
     double av_drift_ms = 0.0;
+    double av_start_delta_ms = 0.0;
     bool decode_xerror_ok = true;
     std::string codec_name;
     std::string error;
@@ -153,6 +195,10 @@ struct LocalTelaConfig {
     std::string video_vae_quant;
     bool auto_downscale_refs_1024 = true;
     bool allow_low_vram_spectral = false;
+    std::string residency_mode;          // keep_resident | idle_timeout | unload_after_each | off (empty = auto)
+    int residency_max_slots = -1;        // 1..4, -1 = auto by total VRAM
+    int residency_idle_seconds = -1;     // 10..86400, -1 = default 300
+    std::string residency_granularity;   // soft | hard (empty = soft)
 };
 
 /// Sentinel value in `env_overrides` to explicitly remove an inherited variable from child process environment.
@@ -196,6 +242,10 @@ ProcessRunResult run_external_process(
     int timeout_sec = 180,
     const std::atomic<bool>* cancel_flag = nullptr);
 
+enum class ReferenceMediaKind { Image, Video };
+
+bool validate_reference_media_kind(const std::string& path, ReferenceMediaKind expected, std::string& error);
+
 /// Probes a video/image/audio file via `ffprobe` (and optional `ffmpeg -xerror` full decode verification).
 MediaProbeInfo probe_media_file(const std::string& path, bool run_xerror_check = false);
 
@@ -236,9 +286,10 @@ public:
         const StudioShot& shot,
         const std::string& output_path,
         ProcessRunResult& out_res,
-        std::string& out_worker_id) const;
+        std::string& out_worker_id,
+        const std::string& residency_mode_override = {});
 
-    /// Routes eligible Draft video generation (T2VA/I2VA) through resident `tela serve` (`/v1/videos`), returning false for graceful CLI fallback.
+    /// Routes eligible Draft/BalancedLatentUp video generation (T2VA/I2VA/FL2VA) through resident `tela serve` (`/v1/videos`), returning false for graceful CLI fallback.
     bool try_render_video_via_serve(
         const StudioShot& shot,
         QualityTier tier,
@@ -247,7 +298,18 @@ public:
         const std::string& output_path,
         ProcessRunResult& out_res,
         std::string& out_worker_id,
-        const std::atomic<bool>* cancel_flag = nullptr) const;
+        const std::atomic<bool>* cancel_flag = nullptr,
+        const std::string& residency_mode_override = {});
+
+    ModelResidencyPolicy current_residency_policy();
+    bool set_residency_policy(const ModelResidencyPolicy& policy, std::string& err);
+    nlohmann::json get_residency_info();
+    void apply_post_image_residency(
+        const std::string& worker_id,
+        bool will_run_pixel_upscale,
+        const std::string& residency_mode_override = {});
+    void on_render_queue_activity(bool queue_busy, int batch_scope_count, const std::string& mode_override = {});
+    int queue_in_flight_count() const;
 
     /// Executes `tela render ...` synchronously in a Windows JobObject-managed process.
     ProcessRunResult run_render_cli(
@@ -279,6 +341,19 @@ public:
 
 private:
     struct WorkerEntry;
+    struct ServeSlotHandle;
+
+    bool find_auto_slot_for_recipe(const std::string& residency_key, ServeSlotHandle& out);
+    bool ensure_resident_slot(
+        const ServeModelRecipe& recipe,
+        const ModelResidencyPolicy& policy,
+        ServeSlotHandle& out,
+        std::string& err);
+    bool begin_worker_request(const std::string& worker_id);
+    void end_worker_request(const std::string& worker_id);
+    bool free_or_stop_auto_slot(const std::string& worker_id, bool hard);
+    void residency_housekeeping_loop();
+    std::string detect_tela_version_for_exe(const std::string& exe_path) const;
 
     TelaConfig config_;
     mutable std::mutex mu_;
@@ -288,6 +363,21 @@ private:
     mutable std::mutex doctor_mu_;
     mutable std::optional<TelaHardwareInfo> cached_doctor_;
     mutable std::chrono::steady_clock::time_point cached_doctor_at_{};
+
+    mutable std::mutex residency_mu_;
+    std::mutex policy_mu_;
+    std::optional<ModelResidencyPolicy> policy_override_;
+    std::string last_job_mode_override_;
+    std::mutex res_cv_mu_;
+    std::condition_variable res_cv_;
+    std::thread res_thread_;
+    std::atomic<bool> res_stop_{false};
+    std::atomic<bool> render_queue_busy_{false};
+    std::atomic<int> batch_scope_count_{0};
+    std::atomic<int64_t> last_queue_drain_steady_ms_{0};
+    mutable std::mutex ver_mu_;
+    mutable std::string cached_version_for_exe_;
+    mutable std::string cached_tela_version_str_;
 };
 
 class RenderJobQueue {
@@ -311,7 +401,14 @@ public:
         FastExecutor fast_executor = nullptr,
         std::vector<std::string> stage2_upscale_args = {},
         std::string stage1_output_path = {},
-        std::string stage2_label = {});
+        std::string stage2_label = {},
+        bool attach_take = true,
+        std::string preview_take_path = {},
+        std::string residency_mode_override = {});
+
+    void begin_batch_scope();
+    void end_batch_scope();
+    int batch_scope_count() const { return batch_scope_count_.load(); }
 
     bool cancel_job(const std::string& job_id);
     std::optional<RenderJobRecord> get_job(const std::string& job_id) const;
@@ -328,6 +425,7 @@ private:
     std::vector<std::shared_ptr<PendingJob>> queue_;
     std::vector<std::shared_ptr<PendingJob>> all_jobs_;
     bool stopping_ = false;
+    std::atomic<int> batch_scope_count_{0};
     CompletionCallback on_complete_;
     std::thread worker_;
 };

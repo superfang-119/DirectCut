@@ -77,16 +77,17 @@ inline std::optional<RGBA> parse_hex_color(const nlohmann::json& j) {
     if (!j.is_string()) return std::nullopt;
     std::string s = trim_str(j.get<std::string>());
     if (!s.empty() && s[0] == '#') s.erase(s.begin());
-    if (s.size() != 6) throw ToolError("Colors are hex, like #FF4A1C.");
+    if (s.size() != 6 && s.size() != 8) throw ToolError("Colors are hex, like #FF4A1C or #FF4A1CCC.");
     for (char ch : s) {
-        if (!std::isxdigit(static_cast<unsigned char>(ch))) throw ToolError("Colors are hex, like #FF4A1C.");
+        if (!std::isxdigit(static_cast<unsigned char>(ch))) throw ToolError("Colors are hex, like #FF4A1C or #FF4A1CCC.");
     }
     const unsigned int val = static_cast<unsigned int>(std::stoul(s, nullptr, 16));
+    const bool with_alpha = s.size() == 8;
     return RGBA{
-        static_cast<double>((val >> 16) & 0xFF) / 255.0,
-        static_cast<double>((val >> 8) & 0xFF) / 255.0,
-        static_cast<double>(val & 0xFF) / 255.0,
-        1.0
+        static_cast<double>((val >> (with_alpha ? 24 : 16)) & 0xFF) / 255.0,
+        static_cast<double>((val >> (with_alpha ? 16 : 8)) & 0xFF) / 255.0,
+        static_cast<double>((val >> (with_alpha ? 8 : 0)) & 0xFF) / 255.0,
+        with_alpha ? static_cast<double>(val & 0xFF) / 255.0 : 1.0
     };
 }
 
@@ -361,7 +362,7 @@ inline void apply_caption_preset_style_defaults(CaptionStyle& style, const std::
     const std::string pv = to_lower(trim_str(preset_id));
     if (pv.empty() || pv == "none") return;
     if (!CaptionStyle::is_known_preset(pv)) {
-        throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 23 presets.");
+        throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 31 presets.");
     }
     const CaptionPresetSpec spec = resolve_caption_preset(pv);
     style.preset = spec.id;

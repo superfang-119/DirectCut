@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -649,6 +650,26 @@ std::pair<std::string, std::string> resolve_plato_text_encoder_and_key(const Tel
         });
     if (small_te.empty()) return {{}, {}};
     return {small_te, plato};
+}
+
+std::string resolve_h3_video_text_encoder(const TelaConfig& cfg, bool prefer_nvfp4) {
+    const std::vector<std::string> nvfp4_first = {
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4.safetensors",
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "qwen3vl_32b_minimax_h3_bf16.safetensors"
+    };
+    const std::vector<std::string> int8_first = {
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4.safetensors",
+        "qwen3vl_32b_minimax_h3_bf16.safetensors"
+    };
+    return resolve_tela_model_file(
+        cfg,
+        "",
+        {"text_encoders", "text_encoders/H3"},
+        prefer_nvfp4 ? nvfp4_first : int8_first);
 }
 
 std::string resolve_viggle_remake_checkpoint_path(bool is_edit, const TelaConfig& cfg) {
@@ -1591,6 +1612,14 @@ std::vector<std::string> build_tela_render_args(
             "--quant", "dit=" + vquant,
             "--megapixels", mp_str
         });
+        const std::string text_encoder = resolve_h3_video_text_encoder(cfg, false);
+        if (!text_encoder.empty()) {
+            args.insert(args.end(), {"--text-encoder", text_encoder});
+            const std::string text_quant = infer_text_quant_from_filename(text_encoder);
+            if (!text_quant.empty() && text_quant != "auto") {
+                args.insert(args.end(), {"--quant", "text=" + text_quant});
+            }
+        }
         if (!enable_spectral) {
             args.insert(args.end(), {"--cuda-graph", "auto"});
         } else if (spec_mode == "speed") {
@@ -1650,7 +1679,17 @@ std::vector<std::string> build_tela_render_args(
     }
 
     // Video generation modes (T2VA / I2VA / FL2VA / Ref2VA / Motion2VA)
-    const int frames = align_h3_frames(shot.frames);
+    int frames = align_h3_frames(shot.frames);
+    if (shot.extra_fields.is_object()) {
+        const std::string extend_from = shot.extra_fields.value("extendFromPath", std::string{});
+        if (!extend_from.empty() && shot.mode != ShotMode::Image) {
+            if (shot.extra_fields.contains("extendFrames") && shot.extra_fields.at("extendFrames").is_number_integer() && shot.extra_fields.at("extendFrames").get<int>() > 0) {
+                frames = align_h3_frames(shot.extra_fields.at("extendFrames").get<int>());
+            } else {
+                frames = align_h3_frames(shot.frames + 17);
+            }
+        }
+    }
     const bool is_ref2va = (shot.mode == ShotMode::Ref2VA);
     const bool is_motion2va = (shot.mode == ShotMode::Motion2VA);
     const bool is_omni_mode = is_ref2va || is_motion2va;
@@ -1826,22 +1865,29 @@ std::vector<std::string> build_tela_render_args(
     } else {
         args.insert(args.end(), {"--shift", "12/3"});
     }
+    // Optional Plato-key + small Qwen3-VL text encoder acceleration
+    std::string text_quant = "nvfp4";
+    const auto [plato_te, plato_key] = resolve_plato_text_encoder_and_key(cfg);
+    if (!plato_te.empty() && !plato_key.empty()) {
+        args.insert(args.end(), {"--text-encoder", plato_te, "--plato-key", plato_key});
+    } else {
+        const std::string text_encoder = resolve_h3_video_text_encoder(cfg, true);
+        if (!text_encoder.empty()) {
+            args.insert(args.end(), {"--text-encoder", text_encoder});
+            const std::string resolved_text_quant = infer_text_quant_from_filename(text_encoder);
+            if (!resolved_text_quant.empty() && resolved_text_quant != "auto") text_quant = resolved_text_quant;
+        }
+    }
     args.insert(args.end(), {
         "--quant", "dit=" + dit_quant,
         "--quant", "vae-video-enc=fp16",
-        "--quant", "text=nvfp4"
+        "--quant", "text=" + text_quant
     });
     if (!vae_dec_quant.empty() && lower_ascii(vae_dec_quant) != "auto") {
         const std::string qval = (vae_dec_quant.find('=') != std::string::npos)
             ? vae_dec_quant
             : ("vae-video-dec=" + vae_dec_quant);
         args.insert(args.end(), {"--quant", qval});
-    }
-
-    // Optional Plato-key + small Qwen3-VL text encoder acceleration
-    const auto [plato_te, plato_key] = resolve_plato_text_encoder_and_key(cfg);
-    if (!plato_te.empty() && !plato_key.empty()) {
-        args.insert(args.end(), {"--text-encoder", plato_te, "--plato-key", plato_key});
     }
 
     // Long-video windowing (> 362 frames or explicit window_blend)
@@ -1902,11 +1948,15 @@ std::vector<std::string> build_tela_render_args(
     const bool has_spoken_dialogue = shot_has_spoken_dialogue(shot);
     const bool keep_audio_ref = std::find(shot.dials.begin(), shot.dials.end(), "keep_audio_ref") != shot.dials.end();
     const bool allow_audio_ref = has_spoken_dialogue || keep_audio_ref || is_motion2va;
+    std::set<std::string> emitted_refmods;
     for (const auto& b : shot.refs) {
         const auto* a = find_asset_by_id(assets, b.asset_id);
         if (!a) continue;
-        if (a->kind == AssetKind::RefMod && a->refmod_path.has_value()) {
-            args.insert(args.end(), {"--refmod", join_lora_strength(*a->refmod_path, b.strength)});
+        if ((a->kind == AssetKind::RefMod || a->kind == AssetKind::Character) &&
+            a->refmod_path.has_value() && !a->refmod_path->empty()) {
+            if (emitted_refmods.insert(*a->refmod_path).second) {
+                args.insert(args.end(), {"--refmod", join_lora_strength(*a->refmod_path, b.strength)});
+            }
             has_visual_ref = true;
         } else if (a->kind == AssetKind::Audio && !a->file_path.empty()) {
             if (allow_audio_ref) {
@@ -2018,24 +2068,68 @@ std::vector<std::string> build_tela_render_args(
     }
 
     // Tela v0.5.26+ early-stop preview & request caching flags via extra_fields
+    // plus v0.6.x lossless latent chain / resume-step continuation flags.
+    std::string effective_out = output_path;
+    std::string stop_preview_path;
+    int stop_after_k = 0;
     if (shot.extra_fields.is_object()) {
-        if (shot.extra_fields.contains("stopAfterStep") && shot.extra_fields.at("stopAfterStep").is_number_integer()) {
-            const int stop_k = shot.extra_fields.at("stopAfterStep").get<int>();
+        const auto& ef = shot.extra_fields;
+        if (ef.contains("stopAfterStep") && ef.at("stopAfterStep").is_number_integer()) {
+            const int stop_k = ef.at("stopAfterStep").get<int>();
             if (stop_k > 0) {
+                stop_after_k = stop_k;
                 args.insert(args.end(), {"--stop-after-step", std::to_string(stop_k)});
-                if (shot.extra_fields.contains("stopPreviewPath") && shot.extra_fields.at("stopPreviewPath").is_string()) {
-                    const std::string spp = shot.extra_fields.at("stopPreviewPath").get<std::string>();
-                    if (!spp.empty()) args.insert(args.end(), {"--stop-preview", spp});
+                if (ef.contains("stopPreviewPath") && ef.at("stopPreviewPath").is_string()) {
+                    stop_preview_path = ef.at("stopPreviewPath").get<std::string>();
+                }
+                if (stop_preview_path.empty() && shot.mode != ShotMode::Image) {
+                    fs::path pp(directcut::utf8_to_path(output_path));
+                    pp.replace_extension(".mp4");
+                    stop_preview_path = directcut::path_to_utf8(pp);
+                }
+                if (!stop_preview_path.empty()) {
+                    args.insert(args.end(), {"--stop-preview", stop_preview_path});
                 }
             }
         }
-        if (shot.extra_fields.contains("saveRequestPath") && shot.extra_fields.at("saveRequestPath").is_string()) {
-            const std::string srp = shot.extra_fields.at("saveRequestPath").get<std::string>();
+        if (ef.contains("saveRequestPath") && ef.at("saveRequestPath").is_string()) {
+            const std::string srp = ef.at("saveRequestPath").get<std::string>();
             if (!srp.empty()) args.insert(args.end(), {"--save-request", srp});
         }
-        if (shot.extra_fields.contains("requestPath") && shot.extra_fields.at("requestPath").is_string()) {
-            const std::string rp = shot.extra_fields.at("requestPath").get<std::string>();
+        if (ef.contains("requestPath") && ef.at("requestPath").is_string()) {
+            const std::string rp = ef.at("requestPath").get<std::string>();
             if (!rp.empty()) args.insert(args.end(), {"--request", rp});
+        }
+
+        if (shot.mode != ShotMode::Image && ((stop_after_k > 0) || ef.value("saveLatent", false))) {
+            fs::path lp(directcut::utf8_to_path(effective_out));
+            lp.replace_extension(".safetensors");
+            effective_out = directcut::path_to_utf8(lp);
+        }
+
+        const std::string resume_latent = ef.value("resumeFromLatent", std::string{});
+        const int resume_step = ef.value("resumeStep", 0);
+        if (!resume_latent.empty() && resume_step >= 1 && shot.mode != ShotMode::Image) {
+            args.insert(args.end(), {"--canvas", resume_latent, "--resume-step", std::to_string(resume_step)});
+        } else {
+            const std::string extend_from = ef.value("extendFromPath", std::string{});
+            if (!extend_from.empty() && shot.mode != ShotMode::Image) {
+                const int ext_frames = align_h3_frames(ef.value("extendFrames", 0) > 0 ? ef.value("extendFrames", 0) : shot.frames);
+                std::string ext_pos = lower_ascii(ef.value("extendPosition", std::string{"tail"}));
+                if (ext_pos != "head" && ext_pos != "tail") ext_pos = "tail";
+                args.insert(args.end(), {"--extend", extend_from + ":" + std::to_string(ext_frames) + ":" + ext_pos});
+            }
+        }
+
+        if (ef.contains("prefixNoiseAug") && ef.at("prefixNoiseAug").is_number()) {
+            const double pna = ef.at("prefixNoiseAug").get<double>();
+            const bool has_dub = !shot.motion_video_path.empty() ||
+                (ef.contains("dubPath") && ef.at("dubPath").is_string() && !ef.at("dubPath").get<std::string>().empty());
+            if (pna > 0.0 && pna <= 0.5 && !shot.facefix && resume_latent.empty() && !has_dub) {
+                std::ostringstream pna_ss;
+                pna_ss << std::setprecision(4) << pna;
+                args.insert(args.end(), {"--prefix-noise-aug", pna_ss.str()});
+            }
         }
     }
 
@@ -2045,7 +2139,7 @@ std::vector<std::string> build_tela_render_args(
     if (!spill_dir.empty()) {
         args.insert(args.end(), {"--spill-dir", spill_dir});
     }
-    args.insert(args.end(), {"-o", output_path});
+    args.insert(args.end(), {"-o", effective_out});
     return args;
 }
 
@@ -2186,6 +2280,217 @@ ServePayloadResult build_serve_payload_safe(const StudioShot& shot, bool allow_u
         {"options", std::move(opts)}
     };
     return out;
+}
+
+namespace {
+
+std::string fnv1a64_hex(const std::string& s) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ull;
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << h;
+    return oss.str();
+}
+
+void append_serve_budget_and_graph_args(std::vector<std::string>& args, const LocalTelaConfig& local, bool is_video) {
+    const std::string budget = lower_ascii(local.vram_budget.empty() ? std::string("auto") : local.vram_budget);
+    if (budget != "auto") {
+        args.insert(args.end(), {"--vram-budget", local.vram_budget});
+        if (!local.spill_dir.empty()) args.insert(args.end(), {"--spill-dir", local.spill_dir});
+    } else {
+        args.insert(args.end(), {"--cuda-graph", "auto"});
+        if (is_video) args.insert(args.end(), {"--preload-codecs", "on"});
+    }
+}
+
+std::string bare_lora_name(const std::string& p) {
+    const std::string fn = directcut::path_to_utf8(fs::path(directcut::utf8_to_path(p)).filename());
+    return fn.empty() ? p : fn;
+}
+
+} // namespace
+
+ServeModelRecipe build_serve_recipe_image(
+    const StudioShot& shot,
+    const TelaConfig& cfg,
+    const LocalTelaConfig& local) {
+    ServeModelRecipe r;
+    if (shot.mode != ShotMode::Image) {
+        r.reject_reason = "not_image_mode";
+        return r;
+    }
+    const std::string task = lower_ascii(shot.image_task.empty() ? std::string("t2i") : shot.image_task);
+    if (task != "t2i") { r.reject_reason = "non_t2i_task:" + task; return r; }
+    if (!shot.refs.empty() || !shot.source_image_path.empty()) { r.reject_reason = "refs_or_source_present"; return r; }
+    if (shot.facefix || shot.diff_diffusion) { r.reject_reason = "facefix_or_diff_diffusion"; return r; }
+    if (shot.cfg_scale > 0.0 && std::abs(shot.cfg_scale - 1.0) > 1e-6) { r.reject_reason = "non_default_cfg"; return r; }
+    if (!shot.sampler.empty() && lower_ascii(shot.sampler) != "euler") { r.reject_reason = "non_default_sampler"; return r; }
+
+    const std::string model = lower_ascii(shot.image_model.empty() ? std::string("ideogram_4_6") : shot.image_model);
+    std::vector<std::string> sargs;
+    std::string label;
+
+    if (model == "h3_image") {
+        const auto bundle = resolve_image_model_bundle("h3_image", cfg);
+        const std::string ckpt = !bundle.checkpoint_path.empty() ? bundle.checkpoint_path : cfg.h3_image_checkpoint;
+        const std::string vae = !bundle.vae_path.empty() ? bundle.vae_path : cfg.h3_image_vae;
+        if (ckpt.empty()) { r.reject_reason = "checkpoint_missing"; return r; }
+        sargs = {"--checkpoint", ckpt};
+        if (!vae.empty()) sargs.insert(sargs.end(), {"--image-vae", vae});
+        sargs.insert(sargs.end(), {
+            "--quant", "dit=" + (bundle.dit_quant.empty() ? "int8" : bundle.dit_quant),
+            "--quant", "text=" + (bundle.text_quant.empty() ? "nvfp4" : bundle.text_quant)
+        });
+        if (!bundle.text_encoder_path.empty()) sargs.insert(sargs.end(), {"--text-encoder", bundle.text_encoder_path});
+        label = "h3_image";
+    } else if (model == "ideogram_4_6" || model == "ideogram") {
+        const auto bundle = resolve_image_model_bundle("ideogram_4_6", cfg);
+        const std::string ckpt = !bundle.checkpoint_path.empty() ? bundle.checkpoint_path : cfg.ideogram_checkpoint;
+        const std::string te = !bundle.text_encoder_path.empty() ? bundle.text_encoder_path : cfg.ideogram_text_encoder;
+        const std::string vae = !bundle.vae_path.empty() ? bundle.vae_path : cfg.ideogram_vae;
+        if (ckpt.empty()) { r.reject_reason = "checkpoint_missing"; return r; }
+        sargs = {"--checkpoint", ckpt};
+        if (!te.empty()) sargs.insert(sargs.end(), {"--text-encoder", te});
+        if (!vae.empty()) sargs.insert(sargs.end(), {"--vae", vae});
+        sargs.insert(sargs.end(), {
+            "--quant", "dit=" + (bundle.dit_quant.empty() ? "int8" : bundle.dit_quant),
+            "--quant", "text=" + (bundle.text_quant.empty() ? "int8" : bundle.text_quant)
+        });
+        const bool suppress_skin = std::find(shot.dials.begin(), shot.dials.end(), "no_skin_lora") != shot.dials.end();
+        if (shot.lora_path.empty() && !suppress_skin) {
+            const std::string skin_lora = resolve_ideogram_skin_lora_path(cfg);
+            if (!skin_lora.empty()) {
+                const double lw = std::clamp(shot.lora_strength > 0.0 ? shot.lora_strength : 0.75, 0.05, 2.0);
+                sargs.insert(sargs.end(), {"--lora", join_lora_strength(skin_lora, lw, "fold")});
+            }
+        }
+        label = "ideogram";
+    } else if (model == "h3_fl2va_still" || model == "fasth3_omniref_still" || model == "h3_ref2va_still") {
+        std::string ckpt;
+        if (model == "h3_fl2va_still") {
+            ckpt = resolve_tela_model_file(cfg, cfg.h3_fl2va_checkpoint, {"diffusion_models", "checkpoints"}, {"minimax_h3_fl2va_pruned_int8_convrot.safetensors"});
+            if (ckpt.empty()) ckpt = cfg.h3_fl2va_checkpoint;
+        } else if (model == "fasth3_omniref_still") {
+            ckpt = cfg.h3_omniref_checkpoint;
+        } else {
+            ckpt = cfg.h3_ref2va_checkpoint;
+        }
+        if (ckpt.empty()) { r.reject_reason = "checkpoint_missing"; return r; }
+        sargs = {"--checkpoint", ckpt, "--quant", "dit=int8", "--quant", "text=nvfp4", "--audio", "none"};
+        label = model;
+        if (model == "h3_fl2va_still" && shot.lora_path.empty() && !cfg.h3_turbo8_lora.empty()) {
+            const std::string t8 = resolve_tela_model_file(
+                cfg, cfg.h3_turbo8_lora, {"loras", "loras/H3", "loras/MiniMax"},
+                {"minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"});
+            r.request_lora = bare_lora_name(!t8.empty() ? t8 : cfg.h3_turbo8_lora) + ":1.0";
+        }
+    } else {
+        r.reject_reason = "unsupported_image_model:" + model;
+        return r;
+    }
+
+    append_serve_budget_and_graph_args(sargs, local, false);
+    r.ok = true;
+    r.model_label = label;
+    r.serve_args = std::move(sargs);
+    std::string joined;
+    for (const auto& s : r.serve_args) joined += s + "\n";
+    r.residency_key = fnv1a64_hex(label + "\n" + joined);
+    return r;
+}
+
+ServeModelRecipe build_serve_recipe_video(
+    const StudioShot& shot,
+    QualityTier tier,
+    const TelaConfig& cfg,
+    const LocalTelaConfig& local,
+    const std::vector<StudioAsset>& assets) {
+    ServeModelRecipe r;
+    if (tier != QualityTier::Draft && tier != QualityTier::BalancedLatentUp) { r.reject_reason = "tier_not_serve_eligible"; return r; }
+    if (shot.mode != ShotMode::T2VA && shot.mode != ShotMode::I2VA && shot.mode != ShotMode::FL2VA) { r.reject_reason = "mode_not_serve_eligible"; return r; }
+    if (shot.mode == ShotMode::I2VA || shot.mode == ShotMode::FL2VA) {
+        if (!shot.first_frame_asset_id.has_value() || shot.first_frame_asset_id->empty() || !find_asset_by_id(assets, *shot.first_frame_asset_id)) {
+            r.reject_reason = "first_frame_missing";
+            return r;
+        }
+    }
+    if (shot.mode == ShotMode::FL2VA) {
+        if (!shot.last_frame_asset_id.has_value() || shot.last_frame_asset_id->empty()) { r.reject_reason = "last_frame_missing"; return r; }
+        const auto* lf = find_asset_by_id(assets, *shot.last_frame_asset_id);
+        if (!lf || lf->file_path.empty()) { r.reject_reason = "last_frame_asset_missing"; return r; }
+    }
+    if (!shot.video_engine.empty() && shot.video_engine != "auto" && shot.video_engine != "h3_fl2va") { r.reject_reason = "video_engine_mismatch"; return r; }
+    const std::string two_stage = lower_ascii(shot.two_stage_upscaler);
+    if (!two_stage.empty() && two_stage != "none" && two_stage != "h3_latent_upscaler" && two_stage != "inplace_refine") {
+        r.reject_reason = "two_stage_mismatch";
+        return r;
+    }
+    if (!shot.spectral_mode.empty() && shot.spectral_mode != "off") { r.reject_reason = "spectral_enabled"; return r; }
+    if (local.allow_low_vram_spectral && tier == QualityTier::Draft && shot.spectral_mode != "off") { r.reject_reason = "auto_spectral_low_vram"; return r; }
+    const std::string sc = lower_ascii(shot.step_cache);
+    if (!sc.empty() && sc != "off" && sc != "liteca" && sc != "tea") { r.reject_reason = "unsupported_step_cache"; return r; }
+    const std::string wb = lower_ascii(shot.window_blend);
+    if ((!wb.empty() && wb != "off") || shot.frames > 362) { r.reject_reason = "windowed_long_video"; return r; }
+    if (shot.facefix || shot.ref_tokens_mode == "codec") { r.reject_reason = "facefix_or_codec_refs"; return r; }
+    if (!shot.refs.empty() || !shot.dials.empty()) { r.reject_reason = "refs_or_dials_present"; return r; }
+
+    std::vector<std::string> sargs = {"--checkpoint", cfg.h3_fl2va_checkpoint};
+    if (!cfg.h3_turbo4_lora.empty()) {
+        const std::string t4 = resolve_tela_model_file(
+            cfg, cfg.h3_turbo4_lora, {"loras", "loras/H3", "loras/MiniMax"},
+            {"minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"});
+        sargs.insert(sargs.end(), {"--lora", (!t4.empty() ? t4 : cfg.h3_turbo4_lora) + ":1.0"});
+    }
+    sargs.insert(sargs.end(), {"--quant", "dit=int8", "--quant", "text=nvfp4", "--quant", "vae-video-enc=fp16"});
+    if (!local.video_vae_quant.empty()) {
+        sargs.insert(sargs.end(), {"--quant", "vae-video-dec=" + local.video_vae_quant});
+    }
+    append_serve_budget_and_graph_args(sargs, local, true);
+
+    r.ok = true;
+    r.model_label = "h3_fl2va";
+    r.serve_args = std::move(sargs);
+    std::string joined;
+    for (const auto& s : r.serve_args) joined += s + "\n";
+    r.residency_key = fnv1a64_hex(r.model_label + "\n" + joined);
+    return r;
+}
+
+std::vector<std::string> build_tela_decode_args(
+    const std::vector<std::string>& segments,
+    const std::vector<std::string>& overlaps,
+    const std::string& output_path,
+    const TelaConfig& cfg,
+    const std::string& vram_budget_override) {
+    std::vector<std::string> args = {"__RAW_SUBCOMMAND__", "decode"};
+    if (segments.empty()) return args;
+    args.push_back(segments[0]);
+    for (size_t i = 1; i < segments.size(); ++i) {
+        if (overlaps.size() == segments.size() - 1) {
+            args.push_back(segments[i] + ":overlap=" + overlaps[i - 1]);
+        } else {
+            args.push_back(segments[i]);
+        }
+    }
+    if (overlaps.size() == 1 && segments.size() > 1) {
+        args.insert(args.end(), {"--overlap", overlaps[0]});
+    }
+    const LocalTelaConfig local = load_local_tela_config();
+    if (!local.video_vae_quant.empty()) {
+        args.insert(args.end(), {"--quant", "vae-video-dec=" + local.video_vae_quant});
+    }
+    std::string budget = vram_budget_override.empty() ? cfg.vram_budget : vram_budget_override;
+    if (budget.empty()) budget = local.vram_budget;
+    if (!budget.empty() && budget != "auto") {
+        args.insert(args.end(), {"--vram-budget", budget});
+        const std::string spill = !cfg.spill_dir.empty() ? cfg.spill_dir : local.spill_dir;
+        if (!spill.empty()) args.insert(args.end(), {"--spill-dir", spill});
+    }
+    args.insert(args.end(), {"-o", output_path});
+    return args;
 }
 
 } // namespace directstudio

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -17,6 +18,8 @@
 #include "directstudio/tela_runtime.hpp"
 
 namespace directstudio {
+
+bool validate_shot_reference_inputs(const StudioShot& shot, const std::vector<StudioAsset>& assets, std::string& err);
 
 class StudioMcpEngine {
 public:
@@ -54,6 +57,9 @@ public:
     bool rollback_external_transaction();
     std::string configured_tela_exe() const;
     void update_tela_config(const std::string& tela_exe, const std::string& models_dir);
+    /// Reloads the workspace autosave snapshot into the live model if present (also used by selftests).
+    bool restore_autosave_snapshot();
+    bool flush_autosave_now() { return write_autosave_snapshot_now(); }
 
     struct DispatchResult {
         nlohmann::json response;
@@ -77,6 +83,12 @@ private:
     std::optional<nlohmann::json> dispatch_byoa_tool(const std::string& name, const nlohmann::json& args);
     // OpenTV-grade templates / Stage3D / short-drama adaptation / recent & share manifest handlers
     std::optional<nlohmann::json> dispatch_features_tool(const std::string& name, const nlohmann::json& args);
+    // Historical sources, schedule, pilot approval and regional score workflow
+    std::optional<nlohmann::json> dispatch_history_film_tool(const std::string& name, const nlohmann::json& args);
+
+    void autosave_worker_loop();
+    bool write_autosave_snapshot_now();
+    std::string autosave_file_path_locked() const;
 
     mutable std::mutex mu_;
     StudioModel model_;
@@ -85,6 +97,17 @@ private:
     std::string workspace_dir_;
     nlohmann::json ui_state_;
     bool in_batch_ = false;
+
+    std::atomic<bool> autosave_stop_{false};
+    std::atomic<bool> autosave_dirty_{false};
+    std::condition_variable autosave_cv_;
+    std::mutex autosave_cv_mu_;
+    std::thread autosave_thread_;
+    int64_t autosave_known_mtime_ns_ = 0;
+    int autosave_save_count_ = 0;
+    int autosave_external_load_count_ = 0;
+    int64_t autosave_last_saved_at_ms_ = 0;
+    int64_t autosave_last_external_load_at_ms_ = 0;
 };
 
 class StudioMcpHttpServer {

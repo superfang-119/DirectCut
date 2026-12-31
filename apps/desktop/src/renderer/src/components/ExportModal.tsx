@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
+import { flushNativeSyncBeforeExport, runExportWithSyncGate } from '../../../shared/projectSyncCoordinator'
 import { getWaveBTranslations } from '../i18nWaveB'
 import { projectDuration, type Project } from '../types/project'
 import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
@@ -12,6 +13,18 @@ import { StudioIcon, type StudioIconName } from './Icons'
 import type { ExportQueueJob } from '../../../preload/index.d'
 import { deliveryQaConfigSignature, normalizeDeliveryQaReport, selectRecentDeliveryJobs, type DeliveryQaReport } from '../studio/deliveryModel'
 import { DeliveryHistoryCard, DeliveryQaCard, DeliveryRepairPreview, DeliverySummaryCard } from './DeliveryPanels'
+import {
+  buildCapcutDraftOutputPath,
+  evaluateCapcutExportBlock,
+  findUnsupportedCapcutClips,
+  getCaptionEndSec,
+  resolveCapcutSourceVariant,
+  resolveCapcutTargetVariant,
+  sanitizeCapcutDraftName,
+  summarizeCapcutExportResult,
+  type CapcutTargetVariant,
+  type CapcutExportSummary
+} from './capcutInterchangeModel'
 
 export type ExportPlatformPreset = 'landscape_h264' | 'vertical_916' | 'prores_hdr' | 'fcpxml'
 
@@ -32,7 +45,7 @@ interface ExportModalProps {
 }
 
 type ExportShape = 'original' | 'vertical' | 'square' | 'portrait'
-type ExportFormatUI = 'mp4' | 'mov' | 'wav' | 'fcpxml' | 'fcp7_xml' | 'edl' | 'interchange_zip' | 'srt' | 'vtt'
+type ExportFormatUI = 'mp4' | 'mov' | 'wav' | 'fcpxml' | 'fcp7_xml' | 'edl' | 'interchange_zip' | 'srt' | 'vtt' | 'capcut_draft'
 type ExportCodecUI = 'h264' | 'hevc' | 'hevc10' | 'av1' | 'av1_10bit' | 'prores422hq' | 'prores4444'
 type ExportColorSpaceUI = 'sdr' | 'hlg' | 'pq'
 type ExportQualityUI = 'high' | 'web'
@@ -74,7 +87,7 @@ function estimateExportSizeLabel(
   durationSec: number
 ): string {
   const dur = Math.max(0.1, durationSec)
-  if (format === 'fcpxml' || format === 'fcp7_xml' || format === 'edl' || format === 'interchange_zip' || format === 'srt' || format === 'vtt') return '< 0.1 MB'
+  if (format === 'fcpxml' || format === 'fcp7_xml' || format === 'edl' || format === 'interchange_zip' || format === 'srt' || format === 'vtt' || format === 'capcut_draft') return '< 0.1 MB'
   if (format === 'wav') {
     const bytes = dur * 48000 * 2 * 3 // 48kHz stereo 24-bit
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -153,6 +166,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [lastExportQueued, setLastExportQueued] = useState(false)
   const [qaBusy, setQaBusy] = useState(false)
   const [qaReport, setQaReport] = useState<DeliveryQaReport | null>(null)
+  const [targetVariant, setTargetVariant] = useState<CapcutTargetVariant>(() => resolveCapcutTargetVariant(project).variant)
+  const [capcutResult, setCapcutResult] = useState<
+    { status: 'success'; summary: CapcutExportSummary } | { status: 'error'; message: string } | null
+  >(null)
+  const capcutInFlightRef = useRef(false)
+  const [capcutEncrypted, setCapcutEncrypted] = useState(false)
+  const [capcutEngineDir, setCapcutEngineDir] = useState('')
+  const [capcutAdapterLabel, setCapcutAdapterLabel] = useState('')
   const dialogRef = useDialogA11y(!embedded, safeClose, { busy: exporting || qaBusy })
 
   const applyPlatformPreset = useCallback((preset: ExportPlatformPreset): void => {
@@ -220,15 +241,54 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const dims = computeDimensions(project, shape, heightPresets[heightIdx].h)
   const isReframed = shape !== 'original'
   const isVideoContainer = format === 'mp4' || format === 'mov'
+  const isCapcutDraft = format === 'capcut_draft'
   const supportsHdrColorSpace = format === 'mov' || codec === 'hevc10' || codec === 'hevc' || codec === 'av1_10bit'
   const effectiveDuration =
     hasRange && rangeOnly
       ? Math.max(0.1, (project.outPoint ?? totalDur) - (project.inPoint ?? 0))
       : totalDur
-  const timelineExportBlocked = project.clips.length === 0 || effectiveDuration <= 0
+  const captionCueCount = project.captions?.overrides?.length ?? 0
+  const capcutDisplayDuration = isCapcutDraft ? Math.max(effectiveDuration, getCaptionEndSec(project)) : effectiveDuration
+  const sourceVariant = useMemo(() => resolveCapcutSourceVariant(project), [project])
+  const resolvedTargetVariant = resolveCapcutTargetVariant(project, targetVariant).variant
+
+  useEffect(() => {
+    setTargetVariant(sourceVariant ?? 'cc')
+  }, [sourceVariant])
+
+  useEffect(() => {
+    setCapcutResult(null)
+  }, [project])
+
+  const unsupportedCapcutClips = isCapcutDraft ? findUnsupportedCapcutClips(project) : []
+  const timelineExportBlocked = isCapcutDraft
+    ? unsupportedCapcutClips.length > 0 || evaluateCapcutExportBlock({
+        format,
+        clipCount: project.clips.length,
+        durationSec: effectiveDuration,
+        captionCount: captionCueCount,
+        targetExists
+      }) !== null
+    : project.clips.length === 0 || effectiveDuration <= 0
   const timelineExportBlockedMessage = zh
     ? '当前时间线为空或没有有效时长，请先放置素材或生成镜头'
     : 'The timeline is empty or has no playable duration. Add media or rendered takes first.'
+  const capcutTargetExistsMessage = zh
+    ? '目标位置已存在同名剪映草稿目录，请更换文件名后重试（不会覆盖已有目录）。'
+    : 'A CapCut draft folder with this name already exists at the destination. Rename to export (existing folders are never overwritten).'
+  const capcutEmptyMessage = zh
+    ? '当前时间线没有片段或字幕，无法导出剪映草稿目录。'
+    : 'The timeline has neither clips nor captions; nothing to export to a CapCut draft.'
+  const capcutUnsupportedMessage = zh
+    ? `${unsupportedCapcutClips.length} 个片段不符合剪映导出限制：仅支持绑定到现有素材的 video/audio/image 片段（Solid/Shape/Text/Transition 或无 asset_id 片段会被拒绝）。`
+    : `${unsupportedCapcutClips.length} clip(s) cannot export to CapCut: only video/audio/image clips bound to existing assets are supported (Solid/Shape/Text/Transition or missing asset_id are rejected).`
+  const exportBlockedMessage = isCapcutDraft
+    ? unsupportedCapcutClips.length > 0
+      ? capcutUnsupportedMessage
+      : targetExists
+        ? capcutTargetExistsMessage
+        : capcutEmptyMessage
+    : timelineExportBlockedMessage
 
   // Load persisted default export folder on open
   useEffect(() => {
@@ -247,6 +307,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   }, [])
 
   const fullOutputPath = useMemo(() => {
+    if (format === 'capcut_draft') return buildCapcutDraftOutputPath(exportDir, exportFilename)
     if (!exportDir.trim()) return ''
     const cleanName = (exportFilename.trim() || 'DirectCut_Export').replace(/[<>:"/\\|?*]+/g, '_')
     const ext = format
@@ -415,6 +476,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const handleFormatChange = (nextFmt: ExportFormatUI): void => {
     setFormat(nextFmt)
+    setCapcutResult(null)
+    if (nextFmt === 'capcut_draft') {
+      setPreviewPlaying(false)
+      setQaReport(null)
+    }
     if (nextFmt === 'mov' && codec !== 'prores422hq' && codec !== 'prores4444' && codec !== 'hevc10') {
       setCodec('prores422hq')
     } else if (nextFmt === 'mp4' && (codec === 'prores422hq' || codec === 'prores4444')) {
@@ -429,7 +495,205 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     writeBrandStorage('directcut.lastExportDir', picked)
   }
 
-  const handleExport = async (): Promise<void> => {
+  useEffect(() => {
+    let cancelled = false
+    void window.directCut?.getCapcutCryptoConfig?.()
+      .then((cfg) => {
+        if (cancelled || !cfg) return
+        setCapcutEngineDir(cfg.engineDir || '')
+        setCapcutAdapterLabel(cfg.adapterPath || cfg.defaultAdapterPath || '')
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
+
+  const saveCapcutEngineDirValue = async (value: string): Promise<void> => {
+    if (!window.directCut?.saveCapcutCryptoConfig) return
+    try {
+      const res = await window.directCut.saveCapcutCryptoConfig({ engineDir: value })
+      if (res && res.ok) setCapcutEngineDir(res.engineDir)
+      else if (res && res.error) setStatusMsg(res.error)
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handlePickCapcutEngineDir = async (): Promise<void> => {
+    if (!window.directCut?.pickCapcutEngineDir) return
+    try {
+      const res = await window.directCut.pickCapcutEngineDir(capcutEngineDir || undefined)
+      if (res && res.ok && !res.canceled) {
+        setCapcutEngineDir(res.engineDir)
+        if (res.adapterPath || res.defaultAdapterPath) setCapcutAdapterLabel(res.adapterPath || res.defaultAdapterPath || '')
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const renderCapcutEncryptionOptions = (): React.ReactNode => {
+    if (!isCapcutDraft) return null
+    return (
+      <div
+        data-testid="export-capcut-encryption-card"
+        style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '6px 8px', borderRadius: 6, border: '1px solid var(--stroke)', background: 'var(--field)' }}
+      >
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: exporting ? 'default' : 'pointer', fontSize: 12 }}>
+          <input
+            type="checkbox"
+            data-testid="export-capcut-output-encryption"
+            checked={capcutEncrypted}
+            disabled={exporting}
+            onChange={(e) => {
+              setCapcutEncrypted(e.target.checked)
+              setCapcutResult(null)
+            }}
+          />
+          <span>{zh ? '输出为加密草稿' : 'Output as encrypted draft'}</span>
+        </label>
+        <div style={{ fontSize: 10.5, color: 'var(--text-faint)', lineHeight: 1.4 }}>
+          {zh
+            ? '仅加密主草稿 JSON（draft_meta_info.json 与 Timelines/project.json 保持明文），落盘前执行 require 重读；原生 App 回读仍为 unverified。'
+            : 'Encrypts only main draft JSON (draft_meta_info.json and Timelines/project.json stay plaintext) and verifies require-mode readback; native app readback stays unverified.'}
+        </div>
+        <div className="param-row" style={{ gridTemplateColumns: '88px 1fr auto' }}>
+          <span style={{ color: 'var(--text-dim)', fontSize: 11 }}>{zh ? '引擎目录' : 'Engine dir'}</span>
+          <input
+            type="text"
+            className="inspector-input mono"
+            data-testid="export-capcut-engine-dir-input"
+            value={capcutEngineDir}
+            onChange={(e) => setCapcutEngineDir(e.target.value)}
+            onBlur={() => { void saveCapcutEngineDirValue(capcutEngineDir) }}
+            placeholder={zh ? '可选（留空则自动探测或使用环境变量）' : 'Optional (auto-detect or env when empty)'}
+            disabled={exporting}
+          />
+          <button
+            type="button"
+            className="tool-btn"
+            data-testid="export-capcut-engine-dir-pick"
+            onClick={() => void handlePickCapcutEngineDir()}
+            disabled={exporting}
+          >
+            {zh ? '选择…' : 'Browse…'}
+          </button>
+        </div>
+        <div className="mono" data-testid="export-capcut-adapter-info" style={{ fontSize: 10, color: 'var(--text-faint)', wordBreak: 'break-all' }}>
+          adapter: {capcutAdapterLabel || (zh ? '默认资源适配器' : 'default bundled adapter')}
+        </div>
+      </div>
+    )
+  }
+
+  useEffect(() => {
+    if (format !== 'capcut_draft') setCapcutEncrypted(false)
+  }, [format])
+
+  const runExportAfterSync = async (): Promise<void> => {
+    if (format === 'capcut_draft') {
+      if (unsupportedCapcutClips.length > 0) {
+        setCapcutResult({ status: 'error', message: capcutUnsupportedMessage })
+        setStatusMsg(capcutUnsupportedMessage)
+        return
+      }
+      if (capcutInFlightRef.current || exporting) return
+      const gate = evaluateCapcutExportBlock({
+        format,
+        clipCount: project.clips.length,
+        durationSec: effectiveDuration,
+        captionCount: captionCueCount
+      })
+      if (gate && gate !== 'target_exists') {
+        setCapcutResult({ status: 'error', message: capcutEmptyMessage })
+        setStatusMsg(capcutEmptyMessage)
+        return
+      }
+      capcutInFlightRef.current = true
+      setPreviewPlaying(false)
+      setExporting(true)
+      setQaReport(null)
+      setLastExportQueued(false)
+      setCapcutResult(null)
+      setStatusMsg(capcutEncrypted
+        ? (zh ? '正在导出剪映草稿并执行加密与 require 重读…' : 'Exporting CapCut draft and running encryption + require readback…')
+        : (zh ? '正在导出剪映草稿目录并执行结构回读…' : 'Exporting CapCut draft folder and verifying structural roundtrip…'))
+      try {
+        const safeName = sanitizeCapcutDraftName(exportFilename || projectName)
+        const chosenDir = exportDir.trim()
+        const outPath = chosenDir ? buildCapcutDraftOutputPath(chosenDir, safeName) : ''
+        if (outPath) {
+          let exists = false
+          if (window.directCut?.statFiles) {
+            const stat = await window.directCut.statFiles([outPath])
+            exists = Boolean(stat?.[outPath]?.exists ?? Object.values(stat ?? {})[0]?.exists)
+          } else if (window.directCut?.fileExists) {
+            exists = Boolean(await window.directCut.fileExists(outPath))
+          }
+          if (exists) {
+            setTargetExists(true)
+            setCapcutResult({ status: 'error', message: capcutTargetExistsMessage })
+            setStatusMsg(capcutTargetExistsMessage)
+            return
+          }
+        }
+        if (!window.directCut?.callMcpTool) {
+          throw new Error(zh ? '原生 MCP 导出桥接不可用' : 'Native MCP export bridge unavailable')
+        }
+        const variant = resolveCapcutTargetVariant(project, targetVariant).variant
+        const res = await window.directCut.callMcpTool('export', {
+          format: 'capcut_draft',
+          target_variant: variant,
+          name: safeName,
+          verify_roundtrip: true,
+          output_encryption: capcutEncrypted ? 'encrypted' : 'plaintext',
+          ...(outPath ? { output_path: outPath } : {})
+        })
+        if (res && res.ok) {
+          const summary = summarizeCapcutExportResult(res.data)
+          if (capcutEncrypted && summary.outputEncryption !== 'encrypted') {
+            const msg = zh
+              ? `已请求加密草稿，但导出报告 outputEncryption=${summary.outputEncryption}，已按失败处理。`
+              : `Encrypted output was requested but export reported outputEncryption=${summary.outputEncryption}; treated as failure.`
+            setCapcutResult({ status: 'error', message: msg })
+            setStatusMsg(msg)
+            return
+          }
+          if (!summary.draftDir || summary.roundtripOk !== true) {
+            const msg = !summary.draftDir
+              ? zh
+                ? '导出返回成功但缺少真实草稿目录路径，已按失败处理。'
+                : 'Export returned success without a real draft directory path; treated as failure.'
+              : zh
+                ? `结构回读未通过（roundtrip.ok=${String(summary.roundtripOk)}），不能视为成功交付。`
+                : `Structural roundtrip did not pass (roundtrip.ok=${String(summary.roundtripOk)}); not treating as a successful delivery.`
+            setCapcutResult({ status: 'error', message: msg })
+            setStatusMsg(msg)
+            return
+          }
+          setTargetExists(true)
+          setLastExportedPath(summary.draftDir)
+          setCapcutResult({ status: 'success', summary })
+          setStatusMsg(zh ? `已导出剪映草稿目录：${summary.draftDir}` : `Exported CapCut draft folder: ${summary.draftDir}`)
+        } else {
+          const realError = String(
+            res?.error ||
+              (res?.data && typeof res.data.error === 'string' ? res.data.error : '') ||
+              res?.text ||
+              (zh ? '剪映草稿导出失败（未返回具体错误）' : 'CapCut draft export failed (no error detail returned)')
+          ).trim()
+          setCapcutResult({ status: 'error', message: realError })
+          setStatusMsg(realError)
+        }
+      } catch (err) {
+        const msg = `${zh ? '剪映草稿导出异常' : 'CapCut draft export error'}: ${err instanceof Error ? err.message : String(err)}`
+        setCapcutResult({ status: 'error', message: msg })
+        setStatusMsg(msg)
+      } finally {
+        capcutInFlightRef.current = false
+        setExporting(false)
+      }
+      return
+    }
     if (timelineExportBlocked) {
       setStatusMsg(timelineExportBlockedMessage)
       return
@@ -553,6 +817,24 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   }
 
+  const handleExport = async (): Promise<void> => {
+    const res = await runExportWithSyncGate({
+      flushSync: flushNativeSyncBeforeExport,
+      runExport: runExportAfterSync,
+      onSyncFailure: (detail) => {
+        const msg = zh
+          ? `导出已中止：原生模型同步未完成（${detail}），未写出任何文件或草稿。请重试导出。`
+          : `Export aborted: native model sync did not complete (${detail}). Nothing was written; please retry export.`
+        setCapcutResult({ status: 'error', message: msg })
+        setStatusMsg(msg)
+      }
+    })
+    if (!res.ok) {
+      capcutInFlightRef.current = false
+      setExporting(false)
+    }
+  }
+
   const qaBasePath = lastExportedPath || fullOutputPath
   const latestQaJob = qaBasePath
     ? selectRecentDeliveryJobs(exportJobs.filter((job) => job.outputPath === qaBasePath), 1)[0]
@@ -617,7 +899,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   }
 
   const transitionCount = project.clips.filter((c) => Boolean(c.transitionIn)).length
-  const captionCueCount = project.captions?.overrides?.length ?? 0
 
   const platformPresetCards: Array<{
     id: ExportPlatformPreset
@@ -658,7 +939,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const exportActionLabel = exporting
     ? ex.exporting
-    : format === 'fcpxml'
+    : format === 'capcut_draft'
+      ? zh
+        ? '导出剪映草稿目录…'
+        : 'Export CapCut Draft…'
+      : format === 'fcpxml'
       ? 'FCPXML…'
       : format === 'fcp7_xml'
         ? 'FCP 7 XML…'
@@ -672,7 +957,40 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           ? 'VTT…'
           : ex.exportAction
 
-  const preflightItems = [
+  const preflightItems = isCapcutDraft
+    ? [
+        {
+          ok: !timelineExportBlocked,
+          label: timelineExportBlocked
+            ? exportBlockedMessage
+            : zh
+              ? `剪映草稿内容就绪：${project.clips.length} 个片段 · ${captionCueCount} 条字幕`
+              : `CapCut draft content ready: ${project.clips.length} clips · ${captionCueCount} captions`
+        },
+        {
+          ok: exportDir.trim() ? !targetExists : null,
+          label: !exportDir.trim()
+            ? zh
+              ? '未选择目录：原生导出将自动生成唯一草稿目录'
+              : 'No folder selected: native export generates a unique draft folder'
+            : targetExists
+              ? capcutTargetExistsMessage
+              : zh
+                ? '目标草稿目录不存在，可原子创建（拒绝覆盖）'
+                : 'Target draft folder is clear for atomic creation (overwrite refused)'
+        },
+        {
+          ok: true,
+          label: `${zh ? '目标 variant' : 'Target variant'}: ${resolvedTargetVariant} · ${zh ? '结构回读 verify_roundtrip=true' : 'Structural roundtrip verify_roundtrip=true'}`
+        },
+        {
+          ok: unsupportedCapcutClips.length === 0,
+          label: zh
+            ? `格式限制：仅支持绑定素材的 video/audio/image 片段（无资产或 Solid/Shape/Text/Transition 会被拒绝）${unsupportedCapcutClips.length > 0 ? `；当前有 ${unsupportedCapcutClips.length} 个不符合` : ''}`
+            : `Limitation: only asset-bound video/audio/image clips (unbound or Solid/Shape/Text/Transition are rejected)${unsupportedCapcutClips.length > 0 ? `; ${unsupportedCapcutClips.length} unsupported currently` : ''}`
+        }
+      ]
+    : [
     {
       ok: !timelineExportBlocked,
       label: timelineExportBlocked
@@ -706,6 +1024,122 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           }`
     }
   ]
+
+  const renderCapcutVariantRow = (): React.ReactNode => (
+    <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }} data-testid="export-capcut-variant-row">
+      <span style={{ color: 'var(--text-dim)' }}>{zh ? '目标 variant' : 'Target variant'}</span>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <select
+          className="search-box"
+          style={{ margin: 0 }}
+          data-testid="export-capcut-target-variant"
+          aria-label={zh ? '剪映草稿目标 variant (cc 或 lv)' : 'CapCut draft target variant (cc or lv)'}
+          value={resolvedTargetVariant}
+          disabled={Boolean(sourceVariant)}
+          onChange={(e) => {
+            if (sourceVariant) return
+            setTargetVariant(e.target.value === 'lv' ? 'lv' : 'cc')
+            setCapcutResult(null)
+          }}
+        >
+          <option value="cc">cc</option>
+          <option value="lv">lv</option>
+        </select>
+        {sourceVariant && (
+          <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
+            {zh
+              ? `已继承导入来源 variant（${sourceVariant}），锁定不可选择冲突 variant`
+              : `Inherited from imported source variant (${sourceVariant}); locked against conflicts`}
+          </span>
+        )}
+      </div>
+    </div>
+  )
+
+  const renderCapcutResultPanel = (): React.ReactNode => {
+    if (!isCapcutDraft || !capcutResult) return null
+    if (capcutResult.status === 'error') {
+      return (
+        <div
+          className="export-capcut-result is-error"
+          data-testid="export-capcut-result"
+          data-status="error"
+          role="alert"
+        >
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>{zh ? '导出失败' : 'Export failed'}</div>
+          <div className="mono" data-testid="export-capcut-error" style={{ wordBreak: 'break-word' }}>
+            {capcutResult.message}
+          </div>
+        </div>
+      )
+    }
+    const { summary } = capcutResult
+    return (
+      <div
+        className="export-capcut-result is-success"
+        data-testid="export-capcut-result"
+        data-status="success"
+        data-roundtrip-ok={String(summary.roundtripOk)}
+        data-native-readback={summary.nativeReadback}
+        data-output-encryption={summary.outputEncryption}
+        style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 5, padding: 8, borderRadius: 6, border: '1px solid var(--stroke)', background: 'var(--field)' }}
+      >
+        <div style={{ fontWeight: 600, color: 'var(--text)' }}>
+          {summary.outputEncryption === 'encrypted'
+            ? (zh ? '加密剪映草稿已导出（原生 App 回读未验证）' : 'Encrypted CapCut draft exported (native app readback unverified)')
+            : (zh ? '剪映草稿目录已导出（原生 App 回读未验证）' : 'CapCut draft folder exported (native app readback unverified)')}
+        </div>
+        <div>
+          <span style={{ color: 'var(--text-dim)' }}>{zh ? '真实目录：' : 'Folder: '}</span>
+          <code className="mono" data-testid="export-capcut-result-dir" style={{ wordBreak: 'break-all' }}>{summary.draftDir}</code>
+        </div>
+        <div className="mono" data-testid="export-capcut-registered-count" data-registered-count={summary.registeredAssetCount} data-clip-count={summary.clipCount} data-caption-count={summary.captionCount}>
+          {zh ? '注册媒体数' : 'Registered assets'}: {summary.registeredAssetCount} · {zh ? '素材/片段/字幕' : 'Assets/clips/captions'}: {summary.assetCount}/{summary.clipCount}/{summary.captionCount}
+        </div>
+        <div className="mono">
+          <span data-testid="export-capcut-roundtrip-ok">roundtrip.ok={String(summary.roundtripOk)}</span>
+          <span> · </span>
+          <span data-testid="export-capcut-native-readback">nativeReadback={summary.nativeReadback}</span>
+          <span> · </span>
+          <span data-testid="export-capcut-encryption-status">outputEncryption={summary.outputEncryption}</span>
+          <span> · variant={summary.variant || resolvedTargetVariant}</span>
+        </div>
+        <div className="mono" data-testid="export-capcut-warnings" data-warnings-count={summary.warningsCount} style={{ wordBreak: 'break-word' }}>
+          {zh ? '导出 warnings' : 'Export warnings'}: {summary.warningsCount}
+          {summary.warningsCount > 0 ? ` (${summary.warnings.map((w) => w.code).join(', ')})` : ''}
+        </div>
+        {summary.unexportedTimelines.length > 0 && (
+          <div
+            className="mono"
+            data-testid="export-capcut-unexported-timelines"
+            data-unexported-count={summary.unexportedTimelines.length}
+            style={{ wordBreak: 'break-word', color: '#f5c542' }}
+          >
+            <div>
+              {zh
+                ? `警告：仅导出了主时间线，以下 ${summary.unexportedTimelines.length} 条其他时间线未导出：`
+                : `Warning: only the main timeline was exported; ${summary.unexportedTimelines.length} other timeline(s) were not exported:`}
+            </div>
+            <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+              {summary.unexportedTimelines.map((tl) => (
+                <li key={tl.id || tl.name} data-timeline-id={tl.id}>{tl.name}{tl.id && tl.id !== tl.name ? ` (${tl.id})` : ''}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <div>
+          <button
+            type="button"
+            className="tool-btn"
+            data-testid="export-capcut-open-dir"
+            onClick={() => void (window.directCut?.openPath ? window.directCut.openPath(summary.draftDir) : window.directCut?.showMediaInFolder?.(summary.draftDir))}
+          >
+            {zh ? '打开目录' : 'Open Folder'}
+          </button>
+        </div>
+      </div>
+    )
+  }
 
   if (embedded) {
     return (
@@ -761,7 +1195,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     onChange={(e) => setExportFilename(e.target.value)}
                     placeholder="DirectCut_Export"
                   />
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>.{format}</span>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>{isCapcutDraft ? '.capcut' : `.${format}`}</span>
                 </div>
                 <div className="param-row" style={{ gridTemplateColumns: '98px 1fr auto' }}>
                   <span style={{ color: 'var(--text-dim)' }}>{zh ? '保存位置' : 'Location'}</span>
@@ -782,11 +1216,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   >
                     {exportDir || (zh ? '导出时询问路径…' : 'Ask on export…')}
                   </span>
-                  <button type="button" className="tool-btn" onClick={() => void handlePickExportDir()}>
+                  <button type="button" className="tool-btn" data-testid="export-pick-dir-btn" onClick={() => void handlePickExportDir()}>
                     {zh ? '更改…' : 'Browse…'}
                   </button>
                 </div>
-                {targetExists && (
+                {isCapcutDraft && renderCapcutVariantRow()}
+                {isCapcutDraft && renderCapcutEncryptionOptions()}
+                {isCapcutDraft && targetExists && (
+                  <div className="export-overwrite-banner" data-testid="export-capcut-exists-banner" role="alert">
+                    <StudioIcon name="alert" size={13} />
+                    <span>{capcutTargetExistsMessage}</span>
+                  </div>
+                )}
+                {!isCapcutDraft && targetExists && (
                   <div className="export-overwrite-banner">
                     <StudioIcon name="alert" size={13} />
                     <span>
@@ -826,6 +1268,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <option value="interchange_zip" data-testid="export-fmt-interchange-zip">Interchange Bundle (.zip)</option>
                   <option value="srt">{ex.exportFmtSrt}</option>
                   <option value="vtt">{ex.exportFmtVtt}</option>
+                  <option value="capcut_draft" data-testid="export-fmt-capcut-draft">{zh ? '剪映草稿目录' : 'CapCut Draft Folder (.capcut)'}</option>
                 </select>
               </div>
 
@@ -941,6 +1384,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       <select
                         className="search-box"
                         style={{ margin: 0 }}
+                        data-testid="export-color-space-select"
                         value={colorSpace}
                         onChange={(e) => setColorSpace(e.target.value as ExportColorSpaceUI)}
                       >
@@ -985,7 +1429,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </div>
             </details>
 
-            <div className="export-card">
+            {!isCapcutDraft && (
+            <div className="export-card" data-testid="export-loudness-master-card">
               <div className="export-card-head">
                 <StudioIcon name="waves" size={13} />
                 <span>{zh ? '字幕烧录与 -14 LUFS 响度母带' : 'Subtitles & -14 LUFS Loudness Mastering'}</span>
@@ -1011,6 +1456,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <select
                     className="search-box"
                     style={{ margin: 0 }}
+                    data-testid="export-loudness-select"
                     value={loudnessIdx}
                     onChange={(e) => setLoudnessIdx(Number(e.target.value))}
                   >
@@ -1040,6 +1486,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </div>
               )}
             </div>
+            )}
+
+            {isCapcutDraft && (
+              <div className="export-card" data-testid="export-capcut-info-card">
+                <div className="export-card-head">
+                  <StudioIcon name="package" size={13} />
+                  <span>{zh ? '剪映草稿目录交付' : 'CapCut Draft Folder Delivery'}</span>
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-dim)', lineHeight: 1.5 }}>
+                  {zh
+                    ? '输出 <名称>.capcut 原子草稿目录（含 draft_content.json、draft_meta_info.json 与 capcut-export-report.json），支持仅有字幕的时间线；导出前会完成严格结构回读。'
+                    : 'Writes an atomic <name>.capcut draft folder (draft_content.json, draft_meta_info.json, capcut-export-report.json); supports caption-only timelines with strict structural roundtrip.'}
+                </div>
+              </div>
+            )}
 
             {(onExportRoom || onExportDcut) && (
               <div className="export-card">
@@ -1180,14 +1641,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <div style={{ fontWeight: 600, marginBottom: 6, color: 'var(--text)' }}>
                     {format === 'fcpxml'
                       ? wb.exportFcpxmlSummary
-                      : format === 'wav'
+                      : format === 'capcut_draft'
                         ? zh
-                          ? '48kHz 24-bit 广播级母带音频'
-                          : '48kHz 24-bit Broadcast WAV Master'
-                        : `${format.toUpperCase()} ${zh ? '字幕轨道导出' : 'Subtitle Track Export'}`}
+                          ? '剪映草稿目录（时间线结构 JSON，不编码视频）'
+                          : 'CapCut Draft Folder (timeline JSON, no video encoding)'
+                        : format === 'wav'
+                          ? zh
+                            ? '48kHz 24-bit 广播级母带音频'
+                            : '48kHz 24-bit Broadcast WAV Master'
+                          : `${format.toUpperCase()} ${zh ? '字幕轨道导出' : 'Subtitle Track Export'}`}
                   </div>
                   <div>
-                    {project.width}×{project.height} · {project.fps} fps · {effectiveDuration.toFixed(2)}s
+                    {project.width}×{project.height} · {project.fps} fps · {(isCapcutDraft ? capcutDisplayDuration : effectiveDuration).toFixed(2)}s
                   </div>
                   <div style={{ marginTop: 4 }}>
                     V: {project.videoTracks.length} · A: {project.audioTracks.length} · Clips: {project.clips.length} · Transitions:{' '}
@@ -1236,14 +1701,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               language={language}
               projectName={projectName}
               clipCount={project.clips.length}
-              durationSec={effectiveDuration}
-              formatLabel={format.toUpperCase()}
-              specLabel={isVideoContainer ? `${dims.w}×${dims.h} · ${exportFps}fps · ${codec.toUpperCase()}` : `${exportFps}fps`}
+              durationSec={isCapcutDraft ? capcutDisplayDuration : effectiveDuration}
+              formatLabel={isCapcutDraft ? 'CAPCUT DRAFT' : format.toUpperCase()}
+              specLabel={isVideoContainer ? `${dims.w}×${dims.h} · ${exportFps}fps · ${codec.toUpperCase()}` : isCapcutDraft ? `variant ${resolvedTargetVariant}` : `${exportFps}fps`}
               outputPath={fullOutputPath}
               estimatedSize={estSize}
-              targetExists={targetExists}
+              targetExists={isCapcutDraft ? false : targetExists}
               blocked={timelineExportBlocked}
-              hasRange={hasRange && format !== 'fcpxml' && format !== 'srt' && format !== 'vtt'}
+              hasRange={hasRange && format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && format !== 'capcut_draft'}
               rangeOnly={rangeOnly}
               inPoint={project.inPoint}
               outPoint={project.outPoint}
@@ -1287,6 +1752,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </div>
               )}
 
+              {renderCapcutResultPanel()}
+
+              {!isCapcutDraft && (
               <DeliveryQaCard
                 language={language}
                 report={qaReport}
@@ -1295,6 +1763,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 rangeOffsetSec={hasRange && rangeOnly ? (project.inPoint ?? 0) : 0}
                 onSeekTo={onSeekTo}
               />
+              )}
 
               {qaTarget && isVideoContainer && !editOnlyMode && (
                 <DeliveryRepairPreview language={language} targetPath={qaTarget} />
@@ -1322,7 +1791,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   className="tool-btn export-secondary-cta"
                   onClick={handleExport}
                   disabled={exporting || qaBusy || timelineExportBlocked}
-                  title={timelineExportBlocked ? timelineExportBlockedMessage : exportActionLabel}
+                  title={timelineExportBlocked ? exportBlockedMessage : exportActionLabel}
                 >
                   <StudioIcon name="rocket" size={13} />
                   <span>{exportActionLabel}</span>
@@ -1461,11 +1930,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <input
                 type="text"
                 className="inspector-input mono"
+                data-testid="export-filename-input"
                 value={exportFilename}
                 onChange={(e) => setExportFilename(e.target.value)}
                 placeholder="DirectCut_Export"
               />
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>.{format}</span>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>{isCapcutDraft ? '.capcut' : `.${format}`}</span>
             </div>
             <div className="param-row" style={{ gridTemplateColumns: '108px 1fr auto' }}>
               <span style={{ color: 'var(--text-dim)' }}>{language === 'zh-CN' ? '保存位置' : 'Location'}</span>
@@ -1486,11 +1956,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               >
                 {exportDir || (language === 'zh-CN' ? '导出时询问路径…' : 'Ask on export…')}
               </span>
-              <button type="button" className="tool-btn" onClick={() => void handlePickExportDir()}>
+              <button type="button" className="tool-btn" data-testid="export-pick-dir-btn" onClick={() => void handlePickExportDir()}>
                 {language === 'zh-CN' ? '更改…' : 'Browse…'}
               </button>
             </div>
-            {targetExists && (
+            {isCapcutDraft && renderCapcutVariantRow()}
+            {isCapcutDraft && renderCapcutEncryptionOptions()}
+            {isCapcutDraft && targetExists && (
+              <div data-testid="export-capcut-exists-banner" role="alert" style={{ fontSize: 11, color: '#f5c542' }}>
+                {capcutTargetExistsMessage}
+              </div>
+            )}
+            {!isCapcutDraft && targetExists && (
               <div
                 style={{
                   fontSize: 11,
@@ -1539,6 +2016,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <option value="interchange_zip">Interchange Bundle (.zip)</option>
             <option value="srt">{ex.exportFmtSrt}</option>
             <option value="vtt">{ex.exportFmtVtt}</option>
+            <option value="capcut_draft">{zh ? '剪映草稿目录' : 'CapCut Draft Folder (.capcut)'}</option>
           </select>
         </div>
 
@@ -1643,6 +2121,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <select
                   className="search-box"
                   style={{ margin: 0 }}
+                  data-testid="export-color-space-select"
                   value={colorSpace}
                   onChange={(e) => setColorSpace(e.target.value as ExportColorSpaceUI)}
                 >
@@ -1698,12 +2177,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </>
         )}
 
-        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && !noAudio && (
+        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && format !== 'capcut_draft' && !noAudio && (
           <div className="param-row" style={{ gridTemplateColumns: '108px 1fr' }}>
             <span style={{ color: 'var(--text-dim)' }}>{ex.exportLoudness}</span>
             <select
               className="search-box"
               style={{ margin: 0 }}
+              data-testid="export-loudness-select"
               value={loudnessIdx}
               onChange={(e) => setLoudnessIdx(Number(e.target.value))}
             >
@@ -1716,7 +2196,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
         )}
 
-        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && hasRange && (
+        {format !== 'fcpxml' && format !== 'srt' && format !== 'vtt' && format !== 'capcut_draft' && hasRange && (
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-dim)', cursor: 'pointer', fontSize: 12 }}>
             <input type="checkbox" checked={rangeOnly} onChange={(e) => setRangeOnly(e.target.checked)} />
             <span>{ex.exportRangeOnly}</span>
@@ -1740,20 +2220,23 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
         )}
 
+        {renderCapcutResultPanel()}
+
         <DeliverySummaryCard
           language={language}
           projectName={projectName}
           clipCount={project.clips.length}
-          durationSec={effectiveDuration}
-          formatLabel={format.toUpperCase()}
-          specLabel={isVideoContainer ? `${dims.w}×${dims.h} · ${exportFps}fps · ${codec.toUpperCase()}` : `${exportFps}fps`}
+          durationSec={isCapcutDraft ? capcutDisplayDuration : effectiveDuration}
+          formatLabel={isCapcutDraft ? 'CAPCUT DRAFT' : format.toUpperCase()}
+          specLabel={isVideoContainer ? `${dims.w}×${dims.h} · ${exportFps}fps · ${codec.toUpperCase()}` : isCapcutDraft ? `variant ${resolvedTargetVariant}` : `${exportFps}fps`}
           outputPath={fullOutputPath}
           estimatedSize={estSize}
-          targetExists={targetExists}
+          targetExists={isCapcutDraft ? false : targetExists}
           blocked={timelineExportBlocked}
           hasRange={false}
           rangeOnly={rangeOnly}
         />
+        {!isCapcutDraft && (
         <DeliveryQaCard
           language={language}
           report={qaReport}
@@ -1762,6 +2245,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           rangeOffsetSec={hasRange && rangeOnly ? (project.inPoint ?? 0) : 0}
           onSeekTo={onSeekTo}
         />
+        )}
         {qaTarget && isVideoContainer && !editOnlyMode && (
           <DeliveryRepairPreview language={language} targetPath={qaTarget} />
         )}
@@ -1794,9 +2278,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </button>
             <button
               className="pill-btn prominent"
+              data-testid="export-modal-start-btn"
               onClick={handleExport}
               disabled={exporting || qaBusy || timelineExportBlocked}
-              title={timelineExportBlocked ? timelineExportBlockedMessage : exportActionLabel}
+              title={timelineExportBlocked ? exportBlockedMessage : exportActionLabel}
             >
               {exportActionLabel}
             </button>

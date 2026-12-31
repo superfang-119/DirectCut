@@ -27,6 +27,12 @@ inline std::string path_to_generic_utf8(const std::filesystem::path& p) {
 nlohmann::json to_json_doc(const SavedDocument& doc);
 SavedDocument from_json_doc(const nlohmann::json& j);
 
+nlohmann::json caption_word_to_json(const CaptionWord& word);
+CaptionWord caption_word_from_json(const nlohmann::json& j);
+nlohmann::json caption_override_to_json(const CaptionOverride& override);
+nlohmann::json caption_overrides_to_json(const std::vector<CaptionOverride>& overrides);
+CaptionOverride caption_override_from_json(const nlohmann::json& j, double fallback_time = 0.0);
+
 /// Serializes a SavedDocument into sorted, pretty-printed UTF-8 JSON (matching Editroom).
 std::string serialize_room(const SavedDocument& doc);
 

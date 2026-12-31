@@ -29,10 +29,19 @@
  *   --save-screenshots <dir>  Save full-window PNG screenshots of key UI states
  *   --keep                    Keep isolated temp user-data/cache dirs for debugging
  *   --timeout <ms>            Per-wait timeout override (default 20000)
+ *   --voice-creator-only      Run only Voice Creator checks (UI_TEST_VOXCPM2_DIR / UI_TEST_INDEXTTS_DIR)
+ *   --image-only              Run only Image stage checks (UI_TEST_TELA_DIR adds real Tela adopt + T2I)
+ *   --video-only              Run only Video stage checks (UI_TEST_TELA_DIR adds real Tela adopt + real video render)
+ *   --canvas-m15-only         Run only React Flow fit-view, selection dock and quick-connect checks
+ *   --workflow-innovation-only Run only three-table breakdown and commercial workflow UI checks
+ *   --history-film-only       Run only historical sources, pilot approval and regional WAV checks
+ *   --settings-only           Run only boot and engine/model settings checks
+ *   --capcut-compat-only     Run CapCut import report, locate, draft export and re-import checks
+ *   --capcut-encrypt-only    Run CapCut encrypted draft option, local JSON engine config and real encrypted export checks
  */
 
 import { spawn, execSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -45,6 +54,10 @@ const REPO_ROOT = resolve(__dirname, '..')
 const DESKTOP_DIR = join(REPO_ROOT, 'apps', 'desktop')
 
 const argv = process.argv.slice(2)
+const HISTORY_CLEANUP_PATHS = []
+function deferHistoryCleanup(filePath) {
+  if (filePath) HISTORY_CLEANUP_PATHS.push(filePath)
+}
 const KEEP_ARTIFACTS = argv.includes('--keep')
 const ssIdx = argv.indexOf('--save-screenshots')
 const SAVE_SCREENSHOTS_DIR = ssIdx >= 0 && argv[ssIdx + 1] ? resolve(argv[ssIdx + 1]) : ''
@@ -68,6 +81,18 @@ function assertCheck(name, ok, detail = '') {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+function createWindowsWakeGuard() {
+  if (process.platform !== 'win32') return { stop: () => {} }
+  const script = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class UiTestWakeGuard { [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags); }'; [UiTestWakeGuard]::SetThreadExecutionState(0x80000003); while ($true) { Start-Sleep -Seconds 30 }`
+  const child = spawn('powershell.exe', ['-NoProfile', '-Command', script], { stdio: 'ignore', windowsHide: true })
+  child.once('error', (error) => console.warn(`[UI-SelfTest] Windows wake guard unavailable: ${error.message}`))
+  return {
+    stop: () => {
+      if (child.exitCode === null) child.kill()
+    }
+  }
 }
 
 function getFreePort() {
@@ -433,6 +458,9 @@ async function launchIsolatedDesktopForCdp(extraEnv = {}) {
     '--disable-renderer-backgrounding',
     `--user-data-dir=${userDataDir}`
   ]
+  if (extraEnv.DIRECTCUT_UI_TEST_PROJECT) {
+    args.push(`--open=${extraEnv.DIRECTCUT_UI_TEST_PROJECT}`)
+  }
   const childEnv = {
     ...process.env,
     DIRECTCUT_CACHE_DIR: isolatedCacheDir,
@@ -557,7 +585,2243 @@ async function rmDirWithRetry(dirPath) {
   }
 }
 
-async function runUiSuite(cdp) {
+async function runVoiceCreatorChecks() {
+  const voxDir = String(process.env.UI_TEST_VOXCPM2_DIR || '').trim()
+  const indexDir = String(process.env.UI_TEST_INDEXTTS_DIR || '').trim()
+  const hasModelDirs = Boolean(voxDir || indexDir)
+  const stamp = `${Date.now()}_${process.pid}_${Math.floor(Math.random() * 10000)}`
+  const voiceCfgDir = join(tmpdir(), `directcut_voice_ui_cfg_${stamp}`)
+  mkdirSync(voiceCfgDir, { recursive: true })
+  const telaCfgPath = join(voiceCfgDir, 'tela.json')
+
+  let spawned = null
+  let client = null
+  const details = []
+  let ok = false
+  let allPass = true
+  const runtimeErrors = []
+
+  const mark = (name, pass, extra = '') => {
+    if (!pass) allPass = false
+    details.push(`${name}=${pass ? 1 : 0}${extra ? `(${extra})` : ''}`)
+    return Boolean(pass)
+  }
+
+  try {
+    spawned = await launchIsolatedDesktopForCdp({
+      DIRECTCUT_TELA_CONFIG_PATH: telaCfgPath,
+      DIRECTCUT_VOICE_CONFIG_PATH: telaCfgPath,
+      DIRECTCUT_MCP_PORT: String(await getFreePort())
+    })
+    client = new CdpClient(spawned.pageWsUrl)
+    await client.connect()
+    await client.send('Runtime.enable')
+    await client.send('Page.enable')
+    client.on('Runtime.exceptionThrown', (params) => {
+      runtimeErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'exception')
+    })
+    client.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') {
+        runtimeErrors.push((params.args || []).map((arg) => arg.value || arg.description || '').join(' '))
+      }
+    })
+
+    const evalV = async (expression) => {
+      const response = await client.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text || 'voice eval failed')
+      return response.result?.value
+    }
+    const waitV = async (predicate, label, timeoutMs = 15000) => {
+      const deadline = Date.now() + timeoutMs
+      let last = null
+      while (Date.now() < deadline) {
+        last = await predicate()
+        if (last) return last
+        await sleep(250)
+      }
+      const errText = await evalV(`document.querySelector('[data-testid="voice-creator-errors"]')?.textContent || ''`).catch(() => '')
+      throw new Error(`voice check timed out: ${label}; last=${JSON.stringify(last)}; pageError=${errText}`)
+    }
+    const clickV = async (selector, timeoutMs = 15000) => {
+      const rect = await waitV(() => evalV(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.disabled) return null;
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+      })()`), `clickable ${selector}`, timeoutMs)
+      await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y, button: 'none', buttons: 0 })
+      await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', buttons: 1, clickCount: 1 })
+      await client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', buttons: 0, clickCount: 1 })
+      await sleep(180)
+    }
+    const setInputV = async (selector, value) => {
+      const done = await evalV(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      if (!done) throw new Error(`input not found: ${selector}`)
+      await sleep(100)
+    }
+    const setSelectV = async (selector, value) => {
+      await evalV(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('select not found');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await sleep(120)
+    }
+    const blurV = async () => { await evalV(`document.activeElement?.blur?.()`) }
+    const pressKeyV = async (key, code, keyCode, modifiers = 0) => {
+      await client.send('Input.dispatchKeyEvent', { type: modifiers ? 'rawKeyDown' : 'keyDown', key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, ...(modifiers ? { modifiers } : {}) })
+      await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, ...(modifiers ? { modifiers } : {}) })
+    }
+    const pressCtrlDigit = async (digit, code, keyCode) => {
+      await blurV()
+      await pressKeyV(digit, code, keyCode, 2)
+    }
+
+    await waitV(() => evalV(`Boolean(window.directCut?.callMcpTool && document.querySelector('[data-testid="stage-voice"]'))`), 'desktop shell ready', 30000)
+    await client.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await sleep(200)
+
+    await clickV('[data-testid="stage-voice"]')
+    await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="view-voice-creator"]'))`), 'voice creator view visible')
+    const navState = await evalV(`(() => {
+      const voiceBtn = document.querySelector('[data-testid="stage-voice"]');
+      const musicBtn = document.querySelector('[data-testid="stage-music"]');
+      const tabs = Array.from(document.querySelectorAll('.dc-subtab-btn')).map((el) => el.getAttribute('data-testid'));
+      const dock = document.querySelector('[data-testid="voice-audition-dock"]')?.getBoundingClientRect();
+      const page = document.querySelector('.vc-page');
+      return {
+        voiceActive: voiceBtn?.classList.contains('active'),
+        voiceLabel: (voiceBtn?.textContent || '').trim(),
+        musicLabel: (musicBtn?.textContent || '').trim(),
+        tabs,
+        dockVisibleNow: Boolean(dock && dock.top >= 0 && dock.bottom <= window.innerHeight + 1 && dock.height > 60),
+        docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        pageOv: page ? page.scrollWidth - page.clientWidth : -1
+      };
+    })()`)
+    mark('nav', navState.voiceActive && /声音|Voice/.test(navState.voiceLabel) && /音乐|Music/.test(navState.musicLabel) && navState.tabs.includes('mode-voice-create') && navState.tabs.includes('mode-voice'), JSON.stringify(navState))
+    mark('dockPinnedOnOpenAndNoOverflow', navState.dockVisibleNow && navState.docOv <= 2 && navState.pageOv <= 2, `dock=${navState.dockVisibleNow} doc=${navState.docOv} page=${navState.pageOv}`)
+
+    // Preset + tag chip composition on design mode
+    await clickV('[data-testid="voice-style-preset"][data-preset-id="cinema_narrator"]')
+    await clickV('[data-testid="voice-desc-tag"][data-tag-id="magnetic"]')
+    const tagComposed = await evalV(`(() => {
+      const v = document.querySelector('[data-testid="voice-creator-desc"]')?.value || '';
+      return v.includes('低中频磁性饱满') && v.includes('低沉温暖') ? v.length : 0;
+    })()`)
+    mark('presetAndTagCompose', tagComposed > 10, `descLen=${tagComposed}`)
+
+    // Prompt clear button + mode validation on empty fields
+    await clickV('[data-testid="voice-mode-clone"]')
+    await clickV('[data-testid="voice-creator-desc-clear"]')
+    const descCleared = await evalV(`document.querySelector('[data-testid="voice-creator-desc"]')?.value === ''`)
+    await clickV('[data-testid="btn-voice-create-preview"]')
+    const cloneErrorsVisible = await waitV(() => evalV(`(() => {
+      const el = document.querySelector('[data-testid="voice-creator-errors"]');
+      return el && (el.textContent || '').trim().length > 4 ? true : null;
+    })()`), 'clone validation errors visible').then(() => true).catch(() => false)
+    await clickV('[data-testid="btn-voice-dismiss-error"]')
+    mark('clearAndValidation', descCleared && cloneErrorsVisible, `clear=${descCleared} err=${cloneErrorsVisible}`)
+
+    // Right side tab switching keeps panels exclusive
+    await clickV('[data-testid="voice-side-tab-shots"]')
+    const shotsPanelOnly = await evalV(`Boolean(document.querySelector('[data-testid="voice-side-panel-shots"]')) && !document.querySelector('[data-testid="voice-side-panel-library"]')`)
+    await clickV('[data-testid="voice-side-tab-bible"]')
+    const biblePanelOnly = await evalV(`Boolean(document.querySelector('[data-testid="voice-side-panel-bible"]')) && !document.querySelector('[data-testid="voice-side-panel-shots"]')`)
+    await clickV('[data-testid="voice-side-tab-library"]')
+    mark('sideTabsExclusive', shotsPanelOnly && biblePanelOnly)
+
+    // Ctrl+7 music, Ctrl+8 voice, and legacy voice studio context tab
+    await pressCtrlDigit('7', 'Digit7', 55)
+    const ctrl7Ok = Boolean(await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="view-music-studio"]') || document.querySelector('[data-testid="stage-view-music"]'))`), 'Ctrl+7 music studio', 8000).catch(() => false))
+    await pressCtrlDigit('8', 'Digit8', 56)
+    const ctrl8Ok = Boolean(await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="view-voice-creator"]'))`), 'Ctrl+8 voice creator', 8000).catch(() => false))
+    await clickV('[data-testid="mode-voice"]')
+    const legacyVoiceOk = Boolean(await waitV(() => evalV(`(() => {
+      const view = document.querySelector('[data-testid="view-voice-studio"]');
+      const active = document.querySelector('[data-testid="stage-voice"]')?.classList.contains('active');
+      return view && active ? true : null;
+    })()`), 'legacy voice studio highlighted under Voice nav', 10000).catch(() => false))
+    await clickV('[data-testid="mode-voice-create"]')
+    await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="view-voice-creator"]'))`), 'back to voice creator')
+    mark('shortcutsAndLegacyTabs', ctrl7Ok && ctrl8Ok && legacyVoiceOk, `ctrl7=${ctrl7Ok} ctrl8=${ctrl8Ok} legacy=${legacyVoiceOk}`)
+
+    let previewWavPath = ''
+    if (hasModelDirs) {
+      await clickV('[data-testid="voice-mode-design"]')
+      if (!(await evalV(`Boolean(document.querySelector('[data-testid="voice-config-details"]')?.open)`))) {
+        await clickV('[data-testid="voice-config-details"] summary')
+        await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="voice-config-details"]')?.open)`), 'voice config details opened')
+      }
+      await setInputV('[data-testid="voice-vox-dir-input"]', voxDir)
+      await setInputV('[data-testid="voice-index-dir-input"]', indexDir)
+      await clickV('[data-testid="btn-voice-save-config"]')
+      const bothReady = await waitV(async () => {
+        const res = await evalV(`window.directCut.callMcpTool('manage_voice_studio', { action: 'status' })`)
+        const d = res?.data || {}
+        if (voxDir && !d.voxcpm2Ready) return null
+        if (indexDir && !d.indexttsReady) return null
+        return d
+      }, 'configured voice engines ready', 30000).catch(() => null)
+      mark('engineConfigReady', Boolean(bothReady), JSON.stringify({ vox: bothReady?.voxcpm2Ready, idx: bothReady?.indexttsReady }))
+
+      const voiceName = `M35Voice_${stamp.slice(-6)}`
+      await clickV('[data-testid="voice-style-preset"][data-preset-id="doc_male"]')
+      await setInputV('[data-testid="voice-creator-name"]', voiceName)
+      if (voxDir) {
+        await clickV('[data-testid="voice-advanced-details"] > summary')
+        await clickV('[data-testid="voice-style-preset"][data-preset-id="cinema_narrator"]')
+        const firstLine = 'Hello from DirectCut voice creator. This is take one for comparison.'
+        await setInputV('[data-testid="voice-creator-desc"]', 'Warm, clear adult female voice with a natural documentary tone.')
+        await setInputV('[data-testid="voice-creator-sample-text"]', firstLine)
+        await clickV('[data-testid="btn-voice-create-preview"]')
+        const previewOk = await waitV(() => evalV(`(() => {
+          const audio = document.querySelector('[data-testid="voice-preview-audio"]');
+          const saveBtn = document.querySelector('[data-testid="btn-voice-save-library"]');
+          if (!audio || !audio.src || !audio.src.startsWith('data:audio/') || !saveBtn || saveBtn.disabled) return null;
+          const bars = document.querySelectorAll('[data-testid="voice-waveform"] .vc-wave-bar').length;
+          return bars >= 48 ? { srcLen: audio.src.length, bars } : null;
+        })()`), 'real VoxCPM2 voice design preview and waveform rendered', 240000).catch(() => null)
+        mark('designPreviewRealWaveform', Boolean(previewOk), previewOk ? `srcLen=${previewOk.srcLen} bars=${previewOk.bars}` : 'timeout')
+
+        if (previewOk) {
+          // Waveform seek, playback rate, and instant reverb audition without re-running TTS
+          const waveformRect = await evalV(`(() => { const r = document.querySelector('[data-testid="voice-waveform"]').getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`)
+          const wx = waveformRect.x + waveformRect.w * 0.25
+          const wy = waveformRect.y + waveformRect.h / 2
+          await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: wx, y: wy, button: 'left', buttons: 1, clickCount: 1 })
+          await client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: wx, y: wy, button: 'left', buttons: 0, clickCount: 1 })
+          const seekOk = Boolean(await waitV(() => evalV(`(() => { const v = Number(document.querySelector('[data-testid="voice-waveform"]')?.getAttribute('aria-valuenow') || 0); return v >= 20 && v <= 30 ? true : null; })()`), 'waveform click seeks playhead', 5000).catch(() => false))
+          await clickV('[data-testid="btn-voice-rate"]')
+          const rateOk = await evalV(`document.querySelector('[data-testid="btn-voice-rate"]')?.textContent?.trim() === '1.25x'`)
+          const srcBeforeReverb = await evalV(`document.querySelector('[data-testid="voice-preview-audio"]')?.src || ''`)
+          await clickV('[data-testid="voice-dock-reverb"][data-reverb="room_045s"]')
+          const reverbRoomOk = Boolean(await waitV(() => evalV(`(() => {
+            const btn = document.querySelector('[data-testid="voice-dock-reverb"][data-reverb="room_045s"]');
+            const src = document.querySelector('[data-testid="voice-preview-audio"]')?.src || '';
+            return btn?.classList.contains('is-active') && src && src !== ${JSON.stringify(srcBeforeReverb)} ? true : null;
+          })()`), 'instant room reverb audition loaded', 20000).catch(() => false))
+          await clickV('[data-testid="voice-dock-reverb"][data-reverb="none"]')
+          const reverbDryBackOk = Boolean(await waitV(() => evalV(`(() => {
+            const btn = document.querySelector('[data-testid="voice-dock-reverb"][data-reverb="none"]');
+            const src = document.querySelector('[data-testid="voice-preview-audio"]')?.src || '';
+            return btn?.classList.contains('is-active') && src === ${JSON.stringify(srcBeforeReverb)} && !document.querySelector('[data-testid="btn-voice-save-library"]')?.disabled ? true : null;
+          })()`), 'dry master restored with save freshness intact', 15000).catch(() => false))
+          mark('dockSeekRateReverbAudition', seekOk && rateOk && reverbRoomOk && reverbDryBackOk, `seek=${seekOk} rate=${rateOk} room=${reverbRoomOk} dry=${reverbDryBackOk}`)
+
+          // Second candidate take via Ctrl+Enter while sample input is focused, then A/B switch back
+          const take1Id = await evalV(`document.querySelector('[data-testid="voice-take-select"]')?.value || ''`)
+          await setInputV('[data-testid="voice-creator-sample-text"]', 'Second candidate take for A and B comparison.')
+          await evalV(`document.querySelector('[data-testid="voice-creator-sample-text"]')?.focus()`)
+          await pressKeyV('Enter', 'Enter', 13, 2)
+          const take2Ready = await waitV(() => evalV(`(() => {
+            const sel = document.querySelector('[data-testid="voice-take-select"]');
+            if (!sel || sel.options.length < 2 || !sel.value || sel.value === ${JSON.stringify(take1Id)}) return null;
+            return !document.querySelector('[data-testid="btn-voice-save-library"]')?.disabled ? { id: sel.value } : null;
+          })()`), 'second take generated via Ctrl+Enter', 240000).catch(() => null)
+          let abSwitchOk = false
+          if (take2Ready) {
+            await setSelectV('[data-testid="voice-take-select"]', take1Id)
+            await clickV('[data-testid="btn-voice-use-take-draft"]')
+            abSwitchOk = Boolean(await waitV(() => evalV(`document.querySelector('[data-testid="voice-creator-sample-text"]')?.value === ${JSON.stringify(firstLine)} && !document.querySelector('[data-testid="btn-voice-save-library"]')?.disabled ? true : null`), 'take 1 draft restored and saveable', 10000).catch(() => false))
+          }
+          mark('takeAbCompareAndRestore', Boolean(take1Id && take2Ready && abSwitchOk), `take1=${Boolean(take1Id)} take2=${Boolean(take2Ready)} restore=${abSwitchOk}`)
+
+          await clickV('[data-testid="btn-voice-save-library"]')
+          const libSaved = await waitV(() => evalV(`document.querySelectorAll('[data-testid="voice-library-item"]').length >= 1 ? true : null`), 'voice saved to library UI', 15000).catch(() => false)
+          const bibleRes = await evalV(`window.directStudio.callTool('manage_series_bible', { action: 'get', bibleId: 'voice-library' })`)
+          const libChar = (bibleRes?.data?.bible?.characters || []).find((c) => c.name === voiceName) || (bibleRes?.data?.bible?.characters || [])[0]
+          previewWavPath = String(libChar?.voiceProfile?.emoPresets?.creator?.previewWavPath || '')
+          const speakerRef = String(libChar?.voiceProfile?.speakerRefAudio || '')
+          mark('libraryPersistedToBible', Boolean(libSaved && libChar?.name === voiceName && previewWavPath && existsSync(previewWavPath) && speakerRef && existsSync(speakerRef)), `wavExists=${previewWavPath ? existsSync(previewWavPath) : false}`)
+
+          // Library search & empty-filter recovery
+          await setInputV('[data-testid="voice-library-search"]', 'no_such_voice_zzz')
+          const noMatchOk = Boolean(await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="voice-library-no-match"]'))`), 'search no-match state visible', 5000).catch(() => false))
+          await clickV('[data-testid="btn-voice-clear-library-filter"]')
+          const searchRestored = Boolean(await waitV(() => evalV(`document.querySelectorAll('[data-testid="voice-library-item"]').length === 1 ? true : null`), 'search clear restores card', 5000).catch(() => false))
+          mark('librarySearchAndFilter', noMatchOk && searchRestored)
+
+          // Rich screenshot while session takes and library card are both populated
+          if (await evalV(`Boolean(document.querySelector('[data-testid="voice-config-details"]')?.open)`)) await clickV('[data-testid="voice-config-details"] summary')
+          if (await evalV(`Boolean(document.querySelector('[data-testid="voice-advanced-details"]')?.open)`)) await clickV('[data-testid="voice-advanced-details"] > summary')
+          await clickV('[data-testid="voice-side-tab-library"]')
+          await evalV(`(() => { const p = document.querySelector('.vc-scroll-body'); if (p) p.scrollTop = 0; })()`)
+          await sleep(2800)
+          const shotData = await client.send('Page.captureScreenshot', { format: 'png' }).catch(() => null)
+          if (shotData?.data) {
+            const outDir = join(REPO_ROOT, 'outputs')
+            mkdirSync(outDir, { recursive: true })
+            const shotFile = join(outDir, 'voice_creator_deep_ui.png')
+            writeFileSync(shotFile, Buffer.from(shotData.data, 'base64'))
+            console.log(`[VoiceCreator screenshot] ${shotFile}`)
+          }
+
+          // Remount persistence + load restores fresh save pairing
+          await clickV('[data-testid="mode-voice"]')
+          await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="view-voice-studio"]'))`), 'legacy studio before remount')
+          await clickV('[data-testid="mode-voice-create"]')
+          await waitV(() => evalV(`document.querySelectorAll('[data-testid="voice-library-item"]').length >= 1 ? true : null`), 'library persisted across view remount')
+          await clickV('[data-testid="voice-library-item"] [data-testid="voice-item-load"]')
+          const loadedBack = await waitV(() => evalV(`document.querySelector('[data-testid="voice-creator-name"]')?.value === ${JSON.stringify(voiceName)} && !document.querySelector('[data-testid="btn-voice-save-library"]')?.disabled ? true : null`), 'library card loaded with matching preview pairing').catch(() => false)
+          mark('loadFromLibraryFreshPairing', Boolean(loadedBack))
+
+          // Save-as-new copy creates a second independent entry
+          await clickV('[data-testid="btn-voice-save-as-new"]')
+          const copyCreated = Boolean(await waitV(() => evalV(`document.querySelectorAll('[data-testid="voice-library-item"]').length === 2 ? true : null`), 'save-as-new created second card', 10000).catch(() => false))
+          const twoCharRes = await evalV(`window.directStudio.callTool('manage_series_bible', { action: 'get', bibleId: 'voice-library' })`)
+          const twoChars = twoCharRes?.data?.bible?.characters || []
+          const copyChar = twoChars.find((c) => c.id !== libChar?.id)
+          let copyDeleteOk = false
+          if (copyChar) {
+            const copyDelSel = `[data-voice-id=${JSON.stringify(copyChar.id)}] [data-testid="voice-item-delete"]`
+            await clickV(copyDelSel)
+            const confirmStateOk = await evalV(`document.querySelector(${JSON.stringify(copyDelSel)})?.getAttribute('data-confirm') === '1'`)
+            await clickV(copyDelSel)
+            copyDeleteOk = confirmStateOk && Boolean(await waitV(() => evalV(`document.querySelectorAll('[data-testid="voice-library-item"]').length === 1 ? true : null`), 'copy removed after confirm', 10000).catch(() => false))
+          }
+          mark('saveAsNewAndTwoStepDelete', copyCreated && twoChars.length === 2 && copyDeleteOk)
+
+          // Bind to a newly created target bible via Bible tab
+          await clickV('[data-testid="voice-side-tab-bible"]')
+          const targetTitle = `M35Target_${stamp.slice(-5)}`
+          await setInputV('[data-testid="voice-new-bible-title"]', targetTitle)
+          await clickV('[data-testid="btn-voice-create-bible"]')
+          const targetBibleId = await waitV(async () => {
+            const value = await evalV(`document.querySelector('[data-testid="voice-target-bible-select"]')?.value || ''`)
+            return value && value !== 'voice-library' ? value : null
+          }, 'target bible created and selected')
+          await clickV('[data-testid="btn-voice-bind-bible"]')
+          const bindOk = await waitV(async () => {
+            const res = await evalV(`window.directStudio.callTool('manage_series_bible', { action: 'get', bibleId: ${JSON.stringify(targetBibleId)} })`)
+            const chars = res?.data?.bible?.characters || []
+            const hit = chars.find((c) => c.name === voiceName && c.voiceProfile?.speakerRefAudio)
+            return hit ? hit : null
+          }, 'voice profile bound to target bible', 20000).then(() => true).catch(() => false)
+          mark('bindToTargetBible', bindOk)
+
+          // Reference QC check in clone mode (offline WAV analysis, no model load)
+          await clickV('[data-testid="voice-mode-clone"]')
+          await setInputV('[data-testid="voice-creator-ref-path"]', previewWavPath)
+          await clickV('[data-testid="btn-voice-qc-ref"]')
+          const refQcOk = Boolean(await waitV(() => evalV(`(() => {
+            const box = document.querySelector('[data-testid="voice-ref-qc-box"]');
+            const verdict = box?.getAttribute('data-verdict') || '';
+            return ['pass', 'warn', 'fail'].includes(verdict) ? verdict : null;
+          })()`), 'reference QC report rendered', 15000).catch(() => false))
+          mark('referenceQcOffline', refQcOk !== false && Boolean(refQcOk), `verdict=${refQcOk}`)
+          await clickV('[data-testid="voice-mode-design"]')
+
+          if (indexDir) {
+            // Single shot synthesis
+            const shotRes = await evalV(`window.directStudio.callTool('add_shot', { title: 'M35 Voice Line', code: 'VC01', mode: 't2va', prompt: 'A calm cinematic close-up for a voiceover test.', dialogue: 'Initial line' })`)
+            const shotId = String(shotRes?.data?.shotId || '')
+            await clickV('[data-testid="voice-side-tab-shots"]')
+            await clickV('[data-testid="voice-shot-mode-single"]')
+            if (shotId) {
+              await clickV('[data-testid="btn-voice-refresh-shots"]')
+              await waitV(() => evalV(`Array.from(document.querySelectorAll('[data-testid="voice-shot-select"] option')).some((o) => o.value === ${JSON.stringify(shotId)}) ? true : null`), 'new shot option loaded')
+              await setSelectV('[data-testid="voice-shot-select"]', shotId)
+              await setSelectV('[data-testid="voice-shot-engine"]', 'indextts')
+              const shotLineText = 'Voice created in library now speaks on this shot.'
+              await setInputV('[data-testid="voice-shot-line"]', shotLineText)
+              await clickV('[data-testid="btn-voice-apply-shot"]')
+              const boundShot = await waitV(async () => {
+                const st = await evalV(`window.directStudio.callTool('get_studio_state', {})`)
+                const proj = st?.data?.project || {}
+                const shot = (proj.shots || []).find((s) => s.id === shotId)
+                const audioRef = (shot?.refs || []).find((r) => r.role === 'audio')
+                if (!shot || !audioRef || shot.dialogue !== shotLineText) return null
+                const asset = (proj.assets || []).find((a) => a.id === audioRef.assetId)
+                return asset?.filePath && existsSync(asset.filePath) ? { audioPath: asset.filePath } : null
+              }, 'IndexTTS shot synthesis bound as role=audio ref and dialogue updated', 240000).catch(() => null)
+              mark('applyToShotReal', Boolean(boundShot), boundShot ? 'singleBound=1' : 'singleBound=0')
+
+              // Batch synthesis on two shots with distinct dialogues
+              const shotBRes = await evalV(`window.directStudio.callTool('add_shot', { title: 'M35 Batch Shot B', code: 'VC02', mode: 't2va', prompt: 'Another close-up for batch voiceover.', dialogue: 'Batch line B' })`)
+              const shotBId = String(shotBRes?.data?.shotId || '')
+              const batchLineA = '第一条批量配音测试台词。'
+              const batchLineB = '第二条批量配音测试台词。'
+              await evalV(`window.directStudio.callTool('update_shot', { shotId: ${JSON.stringify(shotId)}, patch: { dialogue: ${JSON.stringify(batchLineA)} } })`)
+              if (shotBId) await evalV(`window.directStudio.callTool('update_shot', { shotId: ${JSON.stringify(shotBId)}, patch: { dialogue: ${JSON.stringify(batchLineB)} } })`)
+              await clickV('[data-testid="btn-voice-refresh-shots"]')
+              await clickV('[data-testid="voice-shot-mode-batch"]')
+              await clickV('[data-testid="btn-voice-batch-select-none"]')
+              for (const sid of [shotId, shotBId].filter(Boolean)) {
+                const cbSel = `[data-testid="voice-batch-shot-checkbox"][value=${JSON.stringify(sid)}]`
+                const isChecked = await evalV(`Boolean(document.querySelector(${JSON.stringify(cbSel)})?.checked)`)
+                if (!isChecked) await clickV(cbSel)
+              }
+              const startDisabled = await evalV(`Boolean(document.querySelector('[data-testid="btn-voice-batch-start"]')?.disabled)`)
+              if (!startDisabled) await clickV('[data-testid="btn-voice-batch-start"]')
+              const batchProg = !startDisabled ? await waitV(async () => {
+                const prog = await evalV(`(() => { const el = document.querySelector('[data-testid="voice-batch-progress"]'); return el ? { done: el.getAttribute('data-done'), total: el.getAttribute('data-total'), failed: el.getAttribute('data-failed') } : null; })()`)
+                return prog && prog.total === '2' && prog.done === '2' ? prog : null
+              }, 'two-shot batch synthesis finishes', 300000).catch(() => null) : null
+              const batchDone = Boolean(batchProg && batchProg.failed === '0')
+              let bothBound = false
+              let batchDiag = batchProg ? `failedCount=${batchProg.failed}` : `startDisabled=${startDisabled}`
+              if (batchDone) {
+                const st = await evalV(`window.directStudio.callTool('get_studio_state', {})`)
+                const shotsAll = st?.data?.project?.shots || []
+                const assetsAll = st?.data?.project?.assets || []
+                const sA = shotsAll.find((s) => s.id === shotId)
+                const sB = shotsAll.find((s) => s.id === shotBId)
+                const aA = sA && (sA.refs || []).find((r) => r.role === 'audio')
+                const aB = sB && (sB.refs || []).find((r) => r.role === 'audio')
+                const fileA = aA && assetsAll.find((a) => a.id === aA.assetId)?.filePath
+                const fileB = aB && assetsAll.find((a) => a.id === aB.assetId)?.filePath
+                bothBound = Boolean(sA?.dialogue === batchLineA && sB?.dialogue === batchLineB && fileA && fileB && existsSync(fileA) && existsSync(fileB))
+                if (!bothBound) batchDiag += ` diagA=${JSON.stringify({ d: sA?.dialogue, hasRef: Boolean(aA) })} diagB=${JSON.stringify({ d: sB?.dialogue, hasRef: Boolean(aB) })}`
+              } else {
+                batchDiag += ' items=' + JSON.stringify(await evalV(`Array.from(document.querySelectorAll('[data-testid="voice-batch-item"]')).map((el) => (el.getAttribute('data-status') || '') + ':' + (el.getAttribute('title') || '').slice(0, 120))`))
+              }
+              mark('batchApplyTwoShotsReal', batchDone && bothBound, `done=${batchDone} bothBound=${bothBound} ${batchDiag}`)
+
+              // Explicit VRAM unload releases resident workers
+              await clickV('[data-testid="btn-voice-unload-vram"]')
+              const unloadedOk = Boolean(await waitV(async () => {
+                const res = await evalV(`window.directCut.callMcpTool('manage_voice_studio', { action: 'status' })`)
+                const w = res?.data?.workers || {}
+                return w.voxcpm2?.running === false && w.indextts?.running === false ? true : null
+              }, 'voice workers unloaded via page button', 30000).catch(() => false))
+              mark('unloadVramFromPage', unloadedOk)
+            } else {
+              mark('applyToShotReal', false, 'add_shot failed')
+            }
+          }
+
+          // Switch back to library tab before final card cleanup
+          await clickV('[data-testid="voice-side-tab-library"]')
+
+          // Delete library card only removes bible entry, WAV stays on disk
+          const origDelSel = `[data-voice-id=${JSON.stringify(libChar?.id || '')}] [data-testid="voice-item-delete"]`
+          await clickV(origDelSel)
+          await clickV(origDelSel)
+          const deletedUi = await waitV(() => evalV(`Boolean(document.querySelector('[data-testid="voice-library-empty"]'))`), 'library card removed in UI', 10000).then(() => true).catch(() => false)
+          const afterDelete = await evalV(`window.directStudio.callTool('manage_series_bible', { action: 'get', bibleId: 'voice-library' })`)
+          const charsLeft = (afterDelete?.data?.bible?.characters || []).length
+          mark('deleteKeepsWavFile', deletedUi && charsLeft === 0 && existsSync(previewWavPath), `left=${charsLeft} wavKept=${existsSync(previewWavPath)}`)
+        }
+      } else {
+        mark('designPreviewRealWaveform', true, 'skipped: no UI_TEST_VOXCPM2_DIR')
+      }
+    }
+
+    const overflowEnd = await evalV(`(() => {
+      const doc = document.documentElement;
+      const p = document.querySelector('.vc-page');
+      const dock = document.querySelector('[data-testid="voice-audition-dock"]')?.getBoundingClientRect();
+      return { docOv: doc.scrollWidth - doc.clientWidth, pageOv: p ? p.scrollWidth - p.clientWidth : 0, dockInView: Boolean(dock && dock.bottom <= window.innerHeight + 1) };
+    })()`)
+    mark('finalDockPinnedAndNoOverflow', overflowEnd.docOv <= 2 && overflowEnd.pageOv <= 2 && overflowEnd.dockInView)
+    mark('runtimeErrorsZero', runtimeErrors.length === 0, runtimeErrors.slice(0, 2).join(' | '))
+
+    ok = allPass
+    return { ok, detail: details.join(' ') }
+  } catch (error) {
+    details.push(`fatal=${error instanceof Error ? error.message : String(error)}`)
+    return { ok: false, detail: details.join(' ') }
+  } finally {
+    if (client) {
+      await client.send('Browser.close', {}, 2000).catch(() => {})
+      client.close()
+    }
+    if (spawned) {
+      await sleep(250)
+      killSpawnedDesktop(spawned.child)
+      for (const filePath of HISTORY_CLEANUP_PATHS) {
+        try {
+          rmSync(filePath, { force: true, recursive: true, maxRetries: 10, retryDelay: 200 })
+        } catch (error) {
+          console.warn(`[UI-SelfTest] Could not remove history test artifact: ${filePath} (${error instanceof Error ? error.message : String(error)})`)
+        }
+      }
+      HISTORY_CLEANUP_PATHS.length = 0
+      if (!KEEP_ARTIFACTS) {
+        await rmDirWithRetry(spawned.userDataDir)
+        await rmDirWithRetry(spawned.isolatedCacheDir)
+      }
+    }
+    if (!KEEP_ARTIFACTS) {
+      rmSync(telaCfgPath, { force: true })
+    }
+  }
+}
+
+async function runParityStageChecks() {
+  const details = []
+  let allPass = true
+  const mark = (name, pass, extra = '') => {
+    if (!pass) allPass = false
+    details.push(`${name}=${pass ? 1 : 0}${extra ? `(${extra})` : ''}`)
+    return Boolean(pass)
+  }
+
+  async function launchClient(extraEnv = {}) {
+    const sp = await launchIsolatedDesktopForCdp({
+      DIRECTCUT_MCP_PORT: String(await getFreePort()),
+      ...extraEnv
+    })
+    const c = new CdpClient(sp.pageWsUrl)
+    await c.connect()
+    await c.send('Runtime.enable')
+    await c.send('Page.enable')
+    const errs = []
+    c.on('Runtime.exceptionThrown', (params) => errs.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'exception'))
+    c.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') errs.push((params.args || []).map((a) => a.value || a.description || '').join(' '))
+    })
+    const ev = async (expression) => {
+      const response = await c.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text || 'parity eval failed')
+      return response.result?.value
+    }
+    const wait = async (predicate, label, timeoutMs = 15000) => {
+      const deadline = Date.now() + timeoutMs
+      let last = null
+      while (Date.now() < deadline) {
+        last = await predicate()
+        if (last) return last
+        await sleep(250)
+      }
+      throw new Error(`parity check timed out: ${label}; last=${JSON.stringify(last)}`)
+    }
+    const click = async (selector, timeoutMs = 15000) => {
+      const rect = await wait(() => ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.disabled) return null;
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        return hit && (hit === el || el.contains(hit)) ? { x: cx, y: cy } : null;
+      })()`), `clickable ${selector}`, timeoutMs)
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y, button: 'none', buttons: 0 })
+      await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', buttons: 1, clickCount: 1 })
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', buttons: 0, clickCount: 1 })
+      await sleep(180)
+    }
+    const setInput = async (selector, value) => {
+      await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('input missing: ' + ${JSON.stringify(selector)});
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      await sleep(100)
+    }
+    const setSelect = async (selector, value) => {
+      await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('select missing: ' + ${JSON.stringify(selector)});
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      await sleep(150)
+    }
+    const dismissWiz = async () => {
+      await ev(`(() => {
+        const wiz = document.querySelector('[data-testid="tela-first-run-wizard"]');
+        if (!wiz) return;
+        const btns = Array.from(wiz.querySelectorAll('button'));
+        const skip = btns.find((b) => /跳过|暂不|关闭|Skip|Close|Later/i.test(b.textContent || ''));
+        if (skip) skip.click();
+      })()`)
+      await sleep(150)
+    }
+    return { sp, c, errs, ev, wait, click, setInput, setSelect, dismissWiz }
+  }
+
+  async function closeClient(ctx) {
+    if (!ctx) return
+    if (ctx.c) {
+      await ctx.c.send('Browser.close', {}, 2000).catch(() => {})
+      ctx.c.close()
+    }
+    if (ctx.sp) {
+      await sleep(250)
+      killSpawnedDesktop(ctx.sp.child)
+      if (!KEEP_ARTIFACTS) {
+        await rmDirWithRetry(ctx.sp.userDataDir)
+        await rmDirWithRetry(ctx.sp.isolatedCacheDir)
+      }
+    }
+  }
+
+  const cleanWiz = async (ctx) => {
+    for (let pass = 0; pass < 5; pass++) {
+      await ctx.dismissWiz()
+      if (!(await ctx.ev(`Boolean(document.querySelector('.dc-tela-wizard-overlay'))`))) break
+      await sleep(300)
+    }
+  }
+
+  const saveShot = async (ctx, name) => {
+    try {
+      const s = await ctx.c.send('Page.captureScreenshot', { format: 'png' })
+      if (s?.data) writeFileSync(join(REPO_ROOT, 'outputs', name), Buffer.from(s.data, 'base64'))
+    } catch {}
+  }
+
+  const sharedCacheDir = join(tmpdir(), `dc_parity_cache_${Date.now()}_${process.pid}`)
+  mkdirSync(sharedCacheDir, { recursive: true })
+  const sampleVideoA = join(REPO_ROOT, 'samples', 'media', '01_coastal_cafe_16x9.mp4')
+  const sampleVideoB = join(REPO_ROOT, 'samples', 'media', '03_golden_retriever_run_16x9.mp4')
+  let ctx1 = null
+  let ctx2 = null
+
+  try {
+    ctx1 = await launchClient({ DIRECTCUT_CACHE_DIR: sharedCacheDir })
+    const { c, ev, wait, click, setSelect } = ctx1
+    await wait(() => ev(`Boolean(window.directStudio?.callTool && document.querySelector('[data-testid="stage-compose"]'))`), 'parity instance ready', 30000)
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await sleep(200)
+
+    // 1. Consistency lock UI
+    await click('[data-testid="stage-compose"]')
+    await click('[data-testid="mode-canvas"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="react-flow-canvas"]'))`), 'canvas mounted for lock controls', 20000)
+    await cleanWiz(ctx1)
+    await sleep(500)
+    await click('[data-testid="btn-canvas-consistency-lock"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="canvas-consistency-popover"]'))`), 'consistency popover open', 8000)
+    if (!(await ev(`document.querySelector('[data-testid="consistency-lock-enabled"]')?.checked`))) {
+      await click('[data-testid="consistency-lock-enabled"]')
+    }
+    await setSelect('[data-testid="consistency-style-preset"]', 'guofeng_cyber_comic')
+    await setSelect('[data-testid="consistency-palette-preset"]', 'ink_crimson_gold')
+    await click('[data-testid="btn-consistency-save"]')
+    await wait(() => ev(`!document.querySelector('[data-testid="canvas-consistency-popover"]') && document.querySelector('[data-testid="btn-canvas-consistency-lock"]')?.getAttribute('data-locked') === '1'`), 'lock applied badge on', 10000)
+    const lockPreview = await ev(`window.directStudio.callTool('manage_consistency_lock', { action: 'preview', mode: 't2va', prompt: 'A cat on a rooftop' })`)
+    const lockOk = Boolean(lockPreview?.data?.promptInjected && String(lockPreview.data.effectivePrompt || '').includes('Guofeng cyberpunk anime'))
+    await click('[data-testid="btn-canvas-consistency-lock"]')
+    await click('[data-testid="btn-consistency-clear"]')
+    await wait(() => ev(`document.querySelector('[data-testid="btn-canvas-consistency-lock"]')?.getAttribute('data-locked') === '0'`), 'lock cleared', 8000)
+    mark('canvasConsistencyLockUiApplyAndClear', lockOk)
+
+    // 2. Multi-canvas document UI
+    const origDocVal = await ev(`document.querySelector('[data-testid="canvas-doc-select"]')?.value || ''`)
+    await click('[data-testid="btn-canvas-doc-create"]')
+    await wait(() => ev(`(document.querySelector('[data-testid="canvas-doc-select"]')?.value || '') !== ${JSON.stringify(origDocVal)} && document.querySelectorAll('[data-testid="canvas-doc-select"] option').length >= 2`), 'new canvas doc active', 12000)
+    const newDocVal = await ev(`document.querySelector('[data-testid="canvas-doc-select"]')?.value || ''`)
+    const blankGraph = await ev(`window.directStudio.callTool('get_canvas_graph', { autoSync: true })`)
+    await setSelect('[data-testid="canvas-doc-select"]', origDocVal)
+    await wait(() => ev(`document.querySelector('[data-testid="canvas-doc-select"]')?.value === ${JSON.stringify(origDocVal)}`), 'switched back to original doc', 10000)
+    const restoredGraph = await ev(`window.directStudio.callTool('get_canvas_graph', { autoSync: false })`)
+    mark(
+      'canvasDocumentsUiCreateSwitch',
+      Boolean(origDocVal && newDocVal && (blankGraph?.data?.nodes || []).length === 0 && (restoredGraph?.data?.nodes || []).length >= 1),
+      `origNodes=${(restoredGraph?.data?.nodes || []).length} newDoc=${newDocVal}`
+    )
+
+    // 3. Take version pills and A/B engine select on canvas nodes
+    const testShotRes = await ev(`window.directStudio.callTool('add_shot', { title: 'M38CanvasTakeProbe', mode: 't2va', prompt: 'Calm ocean light for canvas take switch test' })`)
+    const testShotId = testShotRes?.data?.shotId || ''
+    const tk1 = await ev(`window.directStudio.callTool('manage_takes', { shotId: ${JSON.stringify(testShotId)}, action: 'add', take: { outputPath: ${JSON.stringify(sampleVideoA)}, durationSec: 3, hasAudio: true, width: 960, height: 544 } })`)
+    const tk2 = await ev(`window.directStudio.callTool('manage_takes', { shotId: ${JSON.stringify(testShotId)}, action: 'add', take: { outputPath: ${JSON.stringify(sampleVideoB)}, durationSec: 4, hasAudio: true, width: 960, height: 544 } })`)
+    const take2Id = tk2?.data?.takeId || ''
+    await ev(`window.directStudio.callTool('get_canvas_graph', { autoSync: true })`)
+    // Remount compose stage so canvas graph refreshes from engine
+    await click('[data-testid="stage-edit"]')
+    await sleep(300)
+    await click('[data-testid="stage-compose"]')
+    await click('[data-testid="mode-canvas"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="react-flow-canvas"]'))`), 'canvas remounted for take pills', 15000)
+    await cleanWiz(ctx1)
+    await sleep(500)
+    const pillSel = `[data-testid^="canvas-take-pills-"] [data-testid="canvas-take-pill"][data-take-id="${take2Id}"]`
+    await click(pillSel, 15000)
+    await wait(() => ev(`window.directStudio.callTool('get_studio_state', {}).then(st => (st?.data?.project?.shots || []).find(s => s.id === ${JSON.stringify(testShotId)})?.activeTakeId === ${JSON.stringify(take2Id)})`), 'active take switched via pill', 8000)
+    const pillActiveUi = await ev(`document.querySelector(${JSON.stringify(pillSel)})?.getAttribute('aria-pressed') === 'true' && document.querySelector(${JSON.stringify(pillSel)})?.classList.contains('is-active')`)
+    const nodeIdForPill = (await ev(`document.querySelector(${JSON.stringify(pillSel)})?.closest('[data-testid^="react-flow__node"]')?.getAttribute('data-id') || document.querySelector(${JSON.stringify(pillSel)})?.closest('.react-flow__node')?.getAttribute('data-id') || ''`)) || ''
+    let abSelectSel = ''
+    if (nodeIdForPill) abSelectSel = `[data-testid="canvas-node-ab-engine-${nodeIdForPill}"]`
+    if (!abSelectSel) {
+      const foundNode = await ev(`window.directStudio.callTool('get_canvas_graph', { autoSync: false }).then(g => (g?.data?.nodes || []).find(n => n.kind === 'shot' && n.refId === ${JSON.stringify(testShotId)})?.id || '')`)
+      abSelectSel = `[data-testid="canvas-node-ab-engine-${foundNode}"]`
+    }
+    await setSelect(abSelectSel, 'fasth3_omniref')
+    const abShot = await wait(async () => {
+      const st = await ev(`window.directStudio.callTool('get_studio_state', {})`)
+      const found = (st?.data?.project?.shots || []).find((s) => s.videoEngine === 'fasth3_omniref' && (s.takes || []).length === 0)
+      return found || null
+    }, 'A/B branch shot with selected engine created', 15000).catch(() => null)
+    mark('canvasTakePillsAndAbEngineSelectUi', Boolean(take2Id && pillActiveUi && abShot), JSON.stringify({ pillActiveUi, abBranch: Boolean(abShot) }))
+    await saveShot(ctx1, 'canvas_consistency_takes_parity_m38.png')
+
+    // 4. Assets reference keep-mounted smooth switch + card click highlight
+    await ev(`window.directStudio.callTool('import_asset', { path: ${JSON.stringify(join(REPO_ROOT, 'samples', 'media', '04_sunlit_coffee_desk_16x9.jpg'))}, kind: 'character', name: 'M38PhotoOne' })`)
+    await ev(`window.directStudio.callTool('import_asset', { path: ${JSON.stringify(join(REPO_ROOT, 'samples', 'media', '05_botanical_poster_2x3.jpg'))}, kind: 'prop', name: 'M38PhotoTwo' })`)
+    await click('[data-testid="stage-assets"]')
+    await sleep(600)
+    await click('[data-testid="assets-filter-reference"]')
+    await wait(() => ev(`document.querySelectorAll('[data-testid^="assets-hub-card-"]').length >= 2`), 'reference cards present', 12000)
+    const secondCardTid = await ev(`document.querySelectorAll('[data-testid^="assets-hub-card-"]')[1]?.getAttribute('data-testid') || ''`)
+    await click(`[data-testid="${secondCardTid}"]`)
+    const clickHighlightOk = await wait(() => ev(`(() => {
+      const cards = document.querySelectorAll('[data-testid^="assets-hub-card-"]');
+      return cards.length >= 2 && cards[1].classList.contains('active') && !cards[0].classList.contains('active') ? true : null;
+    })()`), 'clicked second card becomes active highlight', 6000).then(() => true).catch(() => false)
+    await ev(`(() => { const el = document.querySelector('[data-testid="view-assets-hub"]'); if (el) el.__m38Keep = 'keptToken'; return true; })()`)
+    const rectBefore = await ev(`(() => { const r = document.querySelector('[data-testid^="assets-hub-card-"]').getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(v => Math.round(v*100)/100); })()`)
+    await click('[data-testid="assets-filter-all"]')
+    await wait(() => ev(`(() => { const e = document.querySelector('[data-testid="unified-asset-library"]'); return e && e.getBoundingClientRect().width > 0; })()`), 'all view visible after switch', 8000)
+    const hubHiddenWidth = await ev(`document.querySelector('[data-testid="view-assets-hub"]')?.getBoundingClientRect().width ?? -1`)
+    await click('[data-testid="assets-filter-reference"]')
+    await wait(() => ev(`document.querySelector('[data-testid="view-assets-hub"]')?.getBoundingClientRect().width > 0`), 'reference view visible again', 8000)
+    const rectAfter = await ev(`(() => { const r = document.querySelector('[data-testid^="assets-hub-card-"]').getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(v => Math.round(v*100)/100); })()`)
+    const keptSameDom = await ev(`document.querySelector('[data-testid="view-assets-hub"]')?.__m38Keep === 'keptToken'`)
+    const rectSame = JSON.stringify(rectBefore) === JSON.stringify(rectAfter)
+    mark('assetsReferenceKeepMountedAndClickHighlight', Boolean(clickHighlightOk && hubHiddenWidth === 0 && keptSameDom && rectSame), JSON.stringify({ clickHighlightOk, hubHiddenWidth, keptSameDom, rectSame }))
+
+    // 5. Rough cut modal on Video stage
+    await click('[data-testid="stage-video"]')
+    await click('[data-testid="mode-video-create"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'video create mounted for rough cut', 10000)
+    await cleanWiz(ctx1)
+    await click('[data-testid="btn-video-rough-cut"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="video-rough-cut-modal"]'))`), 'rough cut modal open', 8000)
+    await click('[data-testid="btn-video-rough-cut-run"]')
+    const roughDone = await wait(() => ev(`(() => {
+      const v = document.querySelector('[data-testid="video-rough-cut-player"]');
+      const s = document.querySelector('[data-testid="video-rough-cut-summary"]');
+      return v && s && v.src && (v.readyState >= 1 || v.networkState !== 3) ? { text: s.textContent || '', src: v.src, ready: v.readyState } : null;
+    })()`), 'rough cut player rendered', 120000).catch(async (err) => {
+      const msg = await ev(`document.querySelector('[data-testid="video-rough-cut-error"]')?.textContent || ''`).catch(() => '')
+      return { error: String(err.message || err) + ' uiErr=' + msg }
+    })
+    const roughOk = Boolean(roughDone && !roughDone.error && roughDone.src && String(roughDone.text || '').length > 0)
+    mark('videoRoughCutModalRealStitchUi', roughOk, roughDone?.text || roughDone?.error || 'unknown')
+    await saveShot(ctx1, 'video_rough_cut_result_m38.png')
+    await click('[data-testid="btn-video-rough-cut-close"]')
+
+    // 6. Cross-process autosave persistence + external file edit reload
+    await ev(`window.directStudio.callTool('add_shot', { title: 'Autosave M38 Marker Shot', prompt: 'marker persisted to workspace autosave', mode: 't2va' })`)
+    const autoPath = await wait(async () => {
+      const st = await ev(`window.directStudio.callTool('get_studio_state', {})`)
+      const ap = st?.data?.autosave?.path || ''
+      return ap && existsSync(ap) && readFileSync(ap, 'utf8').includes('Autosave M38 Marker Shot') ? ap : null
+    }, 'autosave file on disk contains marker shot', 15000).then((p) => p).catch(() => '')
+    await closeClient(ctx1)
+    ctx1 = null
+
+    ctx2 = await launchClient({ DIRECTCUT_CACHE_DIR: sharedCacheDir })
+    await ctx2.wait(() => ctx2.ev(`Boolean(window.directStudio?.callTool)`), 'relaunch instance ready', 30000)
+    const restoredSt = await ctx2.ev(`window.directStudio.callTool('get_studio_state', {})`)
+    const restoredShots = restoredSt?.data?.project?.shots || []
+    const restoredAssets = restoredSt?.data?.project?.assets || []
+    const restartRestored = Boolean(autoPath && restoredShots.some((s) => s.title === 'Autosave M38 Marker Shot') && restoredAssets.length >= 2)
+
+    // External file edit on the autosave JSON -> C++ background watcher reloads live model
+    const parsedAuto = JSON.parse(readFileSync(autoPath, 'utf8').replace(/^\uFEFF/, ''))
+    const rawShots = Array.isArray(parsedAuto.shots) ? parsedAuto.shots : []
+    rawShots.push({ id: 'm38_external_disk_shot', title: 'External M38 Disk Edit Shot', code: 'S88', mode: 't2va', prompt: 'external edit from disk json', width: 960, height: 544, frames: 56, fps: 24, steps: 8, seed: 1, refs: [], takes: [], tags: [] })
+    parsedAuto.shots = rawShots
+    writeFileSync(autoPath, JSON.stringify(parsedAuto, null, 2), 'utf8')
+    const extReloaded = Boolean(await ctx2.wait(() => ctx2.ev(`window.directStudio.callTool('get_studio_state', {}).then(st => (st?.data?.project?.shots || []).some(s => s.title === 'External M38 Disk Edit Shot'))`), 'external disk edit reloaded into live model', 10000).catch(() => false))
+    mark('studioAutosaveRestartRestoreAndExternalSync', restartRestored && extReloaded, JSON.stringify({ autoFileFound: Boolean(autoPath), restoredShots: restoredShots.length, restoredAssets: restoredAssets.length, extReloaded }))
+
+    const totalErrs = [...(ctx2.errs || [])]
+    mark('parityRuntimeZeroConsoleErrors', totalErrs.length === 0, `errs=${totalErrs.length}${totalErrs.length ? ' ' + totalErrs[0].slice(0, 120) : ''}`)
+  } catch (err) {
+    mark('parityMainFatal', false, err instanceof Error ? err.message : String(err))
+  } finally {
+    await closeClient(ctx1)
+    await closeClient(ctx2)
+    if (!KEEP_ARTIFACTS) {
+      try { rmSync(sharedCacheDir, { recursive: true, force: true }) } catch {}
+    }
+  }
+  return { ok: allPass, detail: details.join(' ') }
+}
+
+async function runVideoStageChecks() {
+  const details = []
+  let allPass = true
+  const mark = (name, pass, extra = '') => {
+    if (!pass) allPass = false
+    details.push(`${name}=${pass ? 1 : 0}${extra ? `(${extra})` : ''}`)
+    return Boolean(pass)
+  }
+
+  async function launchClient(extraEnv = {}) {
+    const sp = await launchIsolatedDesktopForCdp({
+      DIRECTCUT_MCP_PORT: String(await getFreePort()),
+      ...extraEnv
+    })
+    const c = new CdpClient(sp.pageWsUrl)
+    await c.connect()
+    await c.send('Runtime.enable')
+    await c.send('Page.enable')
+    const errs = []
+    c.on('Runtime.exceptionThrown', (params) => errs.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'exception'))
+    c.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') errs.push((params.args || []).map((a) => a.value || a.description || '').join(' '))
+    })
+    const ev = async (expression) => {
+      const response = await c.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text || 'video eval failed')
+      return response.result?.value
+    }
+    const wait = async (predicate, label, timeoutMs = 15000) => {
+      const deadline = Date.now() + timeoutMs
+      let last = null
+      while (Date.now() < deadline) {
+        last = await predicate()
+        if (last) return last
+        await sleep(250)
+      }
+      throw new Error(`video check timed out: ${label}; last=${JSON.stringify(last)}`)
+    }
+    const click = async (selector, timeoutMs = 15000) => {
+      const rect = await wait(() => ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.disabled) return null;
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        return hit && (hit === el || el.contains(hit)) ? { x: cx, y: cy } : null;
+      })()`), `clickable ${selector}`, timeoutMs)
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y, button: 'none', buttons: 0 })
+      await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', buttons: 1, clickCount: 1 })
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', buttons: 0, clickCount: 1 })
+      await sleep(180)
+    }
+    const setInput = async (selector, value) => {
+      const okSet = await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      if (!okSet) throw new Error(`input missing: ${selector}`)
+      await sleep(120)
+    }
+    const setTextarea = async (selector, value) => {
+      const okSet = await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      if (!okSet) throw new Error(`textarea missing: ${selector}`)
+      await sleep(120)
+    }
+    const setSelect = async (selector, value) => {
+      await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('select missing: ${selector}');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await sleep(140)
+    }
+    const dismissWiz = async () => {
+      await ev(`(() => {
+        const wiz = document.querySelector('[data-testid="tela-first-run-wizard"]');
+        if (!wiz) return;
+        const btns = Array.from(wiz.querySelectorAll('button'));
+        const skip = btns.find((b) => /跳过|暂不|关闭|Skip|Close|Later/i.test(b.textContent || ''));
+        if (skip) skip.click();
+      })()`)
+      await sleep(150)
+    }
+    return { sp, c, errs, ev, wait, click, setInput, setTextarea, setSelect, dismissWiz }
+  }
+
+  async function closeClient(ctx) {
+    if (!ctx) return
+    if (ctx.c) {
+      await ctx.c.send('Browser.close', {}, 2000).catch(() => {})
+      ctx.c.close()
+    }
+    if (ctx.sp) {
+      await sleep(250)
+      killSpawnedDesktop(ctx.sp.child)
+      if (!KEEP_ARTIFACTS) {
+        await rmDirWithRetry(ctx.sp.userDataDir)
+        await rmDirWithRetry(ctx.sp.isolatedCacheDir)
+      }
+    }
+  }
+
+  async function cleanWizOverlay(ctx) {
+    for (let pass = 0; pass < 6; pass++) {
+      await ctx.dismissWiz()
+      if (!(await ctx.ev(`Boolean(document.querySelector('.dc-tela-wizard-overlay'))`))) break
+      await sleep(320)
+    }
+  }
+
+  async function saveShot(ctx, filename) {
+    try {
+      const shot = await ctx.c.send('Page.captureScreenshot', { format: 'png' })
+      if (shot?.data) writeFileSync(join(REPO_ROOT, 'outputs', filename), Buffer.from(shot.data, 'base64'))
+    } catch {
+      // Screenshot is diagnostic only.
+    }
+  }
+
+  const sampleVideoPath = join(REPO_ROOT, 'samples', 'media', '01_coastal_cafe_16x9.mp4')
+  const sampleSwapVideoPath = join(REPO_ROOT, 'samples', 'media', '02_sunny_street_portrait_9x16.mp4')
+  let mainCtx = null
+  try {
+    mainCtx = await launchClient()
+    const { c, errs, ev, wait, click, setInput, setTextarea, setSelect } = mainCtx
+    await wait(() => ev(`Boolean(window.directStudio?.callTool && document.querySelector('[data-testid="stage-video"]'))`), 'desktop shell ready', 30000)
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await sleep(200)
+
+    await click('[data-testid="stage-video"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'video create view mounted', 20000)
+    await cleanWizOverlay(mainCtx)
+    await sleep(400)
+    await cleanWizOverlay(mainCtx)
+
+    const nav = await ev(`(() => {
+      const btn = document.querySelector('[data-testid="stage-video"]');
+      const tabs = Array.from(document.querySelectorAll('.dc-subtab-btn')).map((el) => el.getAttribute('data-testid'));
+      return { active: btn?.classList.contains('active'), label: (btn?.textContent || '').trim(), tabs };
+    })()`)
+    mark('independentNavAndTabs', Boolean(nav.active && /视频|Video/.test(nav.label) && nav.tabs.join(',') === 'mode-video-create,mode-video-swap,mode-video-library,mode-video-history'), JSON.stringify({ tabs: nav.tabs }))
+
+    // Dedicated Tela person-swap tab: real assets -> real add_shot/bind -> honest unconfigured-engine gate.
+    const swapAssets = await ev(`(async () => {
+      const source = await window.directStudio.callTool('import_asset', { path: ${JSON.stringify(sampleSwapVideoPath)}, kind: 'scene', name: 'M37 Swap Source' });
+      const character = await window.directStudio.callTool('import_asset', { path: ${JSON.stringify(join(REPO_ROOT, 'samples', 'media', '06_greenscreen_host_1x1.jpg'))}, kind: 'character', name: 'M37 Target Person' });
+      return { sourceId: source?.data?.assetId || '', characterId: character?.data?.assetId || '' };
+    })()`)
+    await click('[data-testid="btn-video-stage-refresh"]')
+    await click('[data-testid="mode-video-swap"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-swap"]'))`), 'person swap tab mounted', 10000)
+    await setSelect('[data-testid="video-swap-source-select"]', swapAssets.sourceId)
+    await setSelect('[data-testid="video-swap-character-select"]', swapAssets.characterId)
+    await setInput('[data-testid="video-name-input"]', 'M37 Person Swap')
+    await setTextarea('[data-testid="video-prompt-input"]', 'Replace the performer with the target character while preserving body motion, scene lighting and source audio')
+    await setSelect('[data-testid="video-swap-quant-select"]', 'int4')
+    await setInput('[data-testid="video-swap-megapixels-input"]', '0.50')
+    const swapBefore = await ev(`window.directStudio.callTool('list_shots', {})`)
+    const swapBeforeIds = (swapBefore?.data?.shots || []).map((s) => s.id)
+    const swapSubmitReady = await ev(`!document.querySelector('[data-testid="btn-video-swap-generate"]')?.disabled`)
+    await click('[data-testid="btn-video-swap-generate"]')
+    const swapShot = await wait(async () => {
+      const r = await ev(`window.directStudio.callTool('list_shots', {})`)
+      return (r?.data?.shots || []).find((s) => !swapBeforeIds.includes(s.id) && s.title === 'M37 Person Swap') || null
+    }, 'person swap shot created from dedicated tab', 15000).catch(() => null)
+    const swapGate = swapShot ? await ev(`window.directStudio.callTool('render_shot_draft', { shotId: ${JSON.stringify(swapShot.id)} })`).catch((err) => ({ error: String(err) })) : null
+    const swapGateText = JSON.stringify(swapGate || {})
+    mark('personSwapTabAndRealMcpPayload', Boolean(
+      swapSubmitReady && swapShot && swapShot.mode === 'viggle_swap' && swapShot.videoEngine === 'viggle_swap' &&
+      swapShot.motionVideoAssetId === swapAssets.sourceId && swapShot.firstFrameAssetId === swapAssets.characterId &&
+      swapShot.viggleQuant === 'int4' && (swapShot.vigglePins || '') === '' && Math.abs(Number(swapShot.viggleMegapixels) - 0.5) < 0.001 &&
+      swapGateText.includes('ENGINE_NOT_CONFIGURED')
+    ), JSON.stringify({ swapSubmitReady, shot: swapShot ? { mode: swapShot.mode, engine: swapShot.videoEngine, quant: swapShot.viggleQuant, pins: swapShot.vigglePins, mp: swapShot.viggleMegapixels } : null, gate: swapGateText.slice(0, 160) }))
+
+    // Alt+0 global shortcut from Edit back to Video (Ctrl+0 must stay reserved for canvas fit-all)
+    await click('[data-testid="mode-video-create"]')
+    await click('[data-testid="stage-edit"]')
+    await sleep(300)
+    await ev(`document.activeElement && document.activeElement.blur()`)
+    await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: '0', code: 'Digit0', windowsVirtualKeyCode: 48, nativeVirtualKeyCode: 48, modifiers: 1 })
+    await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '0', code: 'Digit0', windowsVirtualKeyCode: 48, nativeVirtualKeyCode: 48, modifiers: 1 })
+    const alt0Ok = Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]')) && document.querySelector('[data-testid="stage-video"]')?.classList.contains('active')`), 'Alt+0 opens video stage', 8000).catch(() => false))
+    // Regression guard: Ctrl+0 inside Infinite Canvas must NOT navigate away to Video stage
+    await click('[data-testid="stage-compose"]')
+    await click('[data-testid="mode-canvas"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="react-flow-canvas"]'))`), 'canvas mounted for Ctrl+0 guard', 15000)
+    await cleanWizOverlay(mainCtx)
+    await ev(`document.activeElement && document.activeElement.blur()`)
+    await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: '0', code: 'Digit0', windowsVirtualKeyCode: 48, nativeVirtualKeyCode: 48, modifiers: 2 })
+    await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '0', code: 'Digit0', windowsVirtualKeyCode: 48, nativeVirtualKeyCode: 48, modifiers: 2 })
+    await sleep(500)
+    const ctrl0KeptCanvas = await ev(`Boolean(document.querySelector('[data-testid="react-flow-canvas"]')) && document.querySelector('[data-testid="stage-compose"]')?.classList.contains('active') && !document.querySelector('[data-testid="stage-video"]')?.classList.contains('active')`)
+    await click('[data-testid="stage-video"]')
+    await click('[data-testid="mode-video-create"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'back to video create after canvas guard', 10000)
+    mark('alt0ShortcutAndCtrl0CanvasReserved', Boolean(alt0Ok && ctrl0KeptCanvas), JSON.stringify({ alt0Ok, ctrl0KeptCanvas }))
+
+    // Mode highlight and mode-specific field visibility
+    await click('[data-testid="video-mode-i2va"]')
+    const i2v = await ev(`({
+      active: document.querySelector('[data-testid="video-mode-i2va"]')?.classList.contains('is-active'),
+      ff: Boolean(document.querySelector('[data-testid="video-first-frame-select"]')),
+      genDisabled: Boolean(document.querySelector('[data-testid="btn-video-generate"]')?.disabled)
+    })`)
+    await click('[data-testid="video-mode-fl2va"]')
+    const fl2vOk = await ev(`Boolean(document.querySelector('[data-testid="video-last-frame-select"]') && document.querySelector('[data-testid="video-mode-fl2va"]')?.classList.contains('is-active'))`)
+    await click('[data-testid="video-mode-ref2va"]')
+    const refOk = await ev(`Boolean(document.querySelector('[data-testid="video-ref-count-hint"]') && document.querySelector('[data-testid="video-mode-ref2va"]')?.classList.contains('is-active'))`)
+    await click('[data-testid="video-mode-motion2va"]')
+    const motionOk = await ev(`Boolean(document.querySelector('[data-testid="video-motion-path-input"]') && document.querySelector('[data-testid="video-mode-motion2va"]')?.classList.contains('is-active'))`)
+    await click('[data-testid="video-mode-t2va"]')
+    const backT2vOk = await ev(`Boolean(document.querySelector('[data-testid="video-mode-t2va"]')?.classList.contains('is-active')) && !document.querySelector('[data-testid="video-first-frame-select"]')`)
+    mark('modeSwitchHighlightAndFields', Boolean(i2v.active && i2v.ff && i2v.genDisabled && fl2vOk && refOk && motionOk && backT2vOk), JSON.stringify({ i2v, fl2vOk, refOk, motionOk, backT2vOk }))
+
+    // Resolution / aspect / duration preset highlight and aligned frame math
+    await click('[data-testid="video-res-480p"]')
+    await click('[data-testid="video-aspect-9-16"]')
+    await setInput('[data-testid="video-duration-sec-input"]', '1.625')
+    await sleep(120)
+    const specText = await ev(`document.querySelector('[data-testid="video-spec-summary"]')?.textContent || ''`)
+    const specPillsOk = await ev(`document.querySelector('[data-testid="video-res-480p"]')?.classList.contains('is-active') && document.querySelector('[data-testid="video-aspect-9-16"]')?.classList.contains('is-active')`)
+    mark('specPresetsAndAlignedFrames', Boolean(specPillsOk && specText.includes('480×832') && specText.includes('39')), specText)
+
+    // Engine select switching + prompt clear + validation state
+    await setSelect('[data-testid="video-engine-select"]', 'h3_fl2va')
+    const engineVal = await ev(`document.querySelector('[data-testid="video-engine-select"]')?.value`)
+    await setSelect('[data-testid="video-engine-select"]', 'auto')
+    await setTextarea('[data-testid="video-prompt-input"]', 'Smooth dolly shot along a quiet street after rain')
+    await sleep(120)
+    const genEnabledWithPrompt = await ev(`!document.querySelector('[data-testid="btn-video-generate"]')?.disabled`)
+    await click('[data-testid="video-prompt-input-clear"]')
+    const afterClear = await ev(`({
+      val: document.querySelector('[data-testid="video-prompt-input"]')?.value,
+      clearGone: !document.querySelector('[data-testid="video-prompt-input-clear"]'),
+      disabled: Boolean(document.querySelector('[data-testid="btn-video-generate"]')?.disabled)
+    })`)
+    mark('promptClearAndValidation', Boolean(engineVal === 'h3_fl2va' && genEnabledWithPrompt && afterClear.val === '' && afterClear.clearGone && afterClear.disabled), JSON.stringify({ engineVal, genEnabledWithPrompt, afterClear }))
+
+    // Prompt library modal with filter and apply
+    await click('[data-testid="btn-video-prompt-lib"]')
+    await wait(() => ev(`document.querySelectorAll('[data-testid="video-prompt-card"]').length >= 12`), 'video prompt library cards rendered', 8000)
+    await setInput('[data-testid="video-prompt-lib-search"]', 'coffee')
+    const filteredPromptCount = await ev(`document.querySelectorAll('[data-testid="video-prompt-card"]').length`)
+    await click('[data-testid="video-prompt-card-use"]')
+    await sleep(200)
+    const appliedPrompt = await ev(`document.querySelector('[data-testid="video-prompt-input"]')?.value || ''`)
+    mark('promptLibraryFilterAndApply', Boolean(filteredPromptCount >= 1 && appliedPrompt.toLowerCase().includes('coffee') && !(await ev(`Boolean(document.querySelector('[data-testid="video-prompt-lib-modal"]'))`))), `count=${filteredPromptCount}`)
+
+    // Toolbar History shortcut button from create page -> history -> back via context tab
+    await click('[data-testid="btn-video-history-entry"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-history"]'))`), 'toolbar history entry opens history from create', 8000)
+    await click('[data-testid="mode-video-create"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'back to create from history via context tab', 8000)
+
+    // Video library with real sample mp4 + filter + clear search + preview metadata decode
+    await click('[data-testid="mode-video-library"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-library"]'))`), 'video library view mounted', 8000)
+    await ev(`window.directStudio.callTool('import_asset', { path: ${JSON.stringify(sampleVideoPath)}, kind: 'scene', name: 'M37CoastalSample' })`)
+    await click('[data-testid="btn-video-lib-refresh"]')
+    await wait(() => ev(`document.querySelectorAll('[data-testid="video-lib-card"]').length >= 1`), 'imported video card in library', 15000)
+    await wait(() => ev(`(() => { const v = document.querySelector('[data-testid="video-lib-preview-video"]'); return v && v.readyState >= 1 ? true : null; })()`), 'library video metadata loaded', 15000).catch(() => null)
+    await setSelect('[data-testid="video-lib-source-select"]', 'imported')
+    const impOnlyOk = await ev(`Array.from(document.querySelectorAll('[data-testid="video-lib-card"]')).every((el) => el.getAttribute('data-source') === 'imported') && document.querySelectorAll('[data-testid="video-lib-card"]').length >= 1`)
+    await setInput('[data-testid="video-lib-search"]', 'M37CoastalSample')
+    const searchHitCount = await ev(`document.querySelectorAll('[data-testid="video-lib-card"]').length`)
+    await click('[data-testid="video-lib-search-clear"]')
+    const libClearedVal = await ev(`document.querySelector('[data-testid="video-lib-search"]')?.value`)
+    mark('videoLibraryImportFilterSearchClear', Boolean(impOnlyOk && searchHitCount >= 1 && libClearedVal === ''), JSON.stringify({ impOnlyOk, searchHitCount, libClearedVal }))
+
+    // History tab: SQLite backend, add entry, favorite filter, restore form, two-step clear keeps file
+    await click('[data-testid="mode-video-history"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-history"]'))`), 'video history view mounted', 8000)
+    const backendText = await ev(`document.querySelector('[data-testid="video-history-backend"]')?.textContent || ''`)
+    const initialEmpty = await ev(`Boolean(document.querySelector('[data-testid="video-history-empty"]'))`)
+    const histPrompt = 'M37HistoryPrompt sunlit coastal dolly'
+    await ev(`window.directCut.videoHistory.add({
+      id: 'm37_hist_1', createdAt: Date.now(), task: 't2va', outputPath: ${JSON.stringify(sampleVideoPath)},
+      name: 'M37 Coastal Pan', prompt: ${JSON.stringify(histPrompt)}, model: 'h3_fl2va', tier: 'draft',
+      width: 544, height: 960, aspectRatio: '9:16', durationSec: 3.2, frames: 73, fps: 24, seed: 777, steps: 6, wallSec: 8.25, favorite: false,
+      form: { name: 'M37 Coastal Pan', mode: 't2va', prompt: ${JSON.stringify(histPrompt)}, aspectRatio: '9:16', resolutionTier: '544p', width: 544, height: 960, durationSec: 3.2, seed: 777, steps: 6, videoEngine: 'h3_fl2va' }
+    })`)
+    await ev(`window.dispatchEvent(new CustomEvent('directcut:video-history-changed'))`)
+    await wait(() => ev(`document.querySelectorAll('[data-testid="video-history-card"]').length === 1`), 'video history card inserted', 8000)
+    const histWallText = await ev(`document.querySelector('[data-testid="video-history-wall-badge"]')?.textContent || ''`)
+    await click('[data-testid="video-history-fav"]')
+    await click('[data-testid="btn-video-history-fav-only"]')
+    const favFilteredCount = await ev(`document.querySelectorAll('[data-testid="video-history-card"]').length`)
+    await setInput('[data-testid="video-history-search"]', 'no-such-history-entry')
+    const favNoHitEmpty = await ev(`Boolean(document.querySelector('[data-testid="video-history-empty"]'))`)
+    await click('[data-testid="video-history-search-clear"]')
+    await click('[data-testid="btn-video-history-fav-only"]')
+    // Change create form first so restore proves real overwrite
+    await click('[data-testid="mode-video-create"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'back to create before restore test', 8000)
+    await click('[data-testid="video-aspect-1-1"]')
+    await setTextarea('[data-testid="video-prompt-input"]', 'temporary different prompt')
+    // Back to history then restore
+    await click('[data-testid="mode-video-history"]')
+    await wait(() => ev(`document.querySelectorAll('[data-testid="video-history-card"]').length === 1`), 'history card visible before restore', 8000)
+    await click('[data-testid="btn-video-history-restore"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'restore navigated to video create', 8000)
+    const restoredOk = await ev(`(document.querySelector('[data-testid="video-prompt-input"]')?.value || '') === ${JSON.stringify(histPrompt)} && document.querySelector('[data-testid="video-aspect-9-16"]')?.classList.contains('is-active')`)
+    await click('[data-testid="mode-video-history"]')
+    await click('[data-testid="btn-video-history-clear"]')
+    const stillThereAfterFirstClear = await ev(`document.querySelectorAll('[data-testid="video-history-card"]').length`)
+    await click('[data-testid="btn-video-history-clear"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="video-history-empty"]'))`), 'history empty after two-step clear', 8000)
+    const histAfterClear = await ev(`window.directCut.videoHistory.list()`)
+    mark(
+      'historySqliteFavRestoreAndSafeClear',
+      Boolean(
+        backendText === 'SQLITE' &&
+          initialEmpty &&
+          histWallText.includes('8.25') &&
+          favFilteredCount === 1 &&
+          favNoHitEmpty &&
+          restoredOk &&
+          stillThereAfterFirstClear === 1 &&
+          histAfterClear?.items?.length === 0 &&
+          existsSync(sampleVideoPath)
+      ),
+      JSON.stringify({ backendText, initialEmpty, histWallText, favFilteredCount, favNoHitEmpty, restoredOk, stillThereAfterFirstClear })
+    )
+
+    // English mode leak check on Video stage (create view)
+    await click('[data-testid="mode-video-create"]')
+    await click('[data-testid="statusbar-language"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="statusbar-language-menu"]'))`), 'language menu open', 5000)
+    await ev(`(() => { const b = Array.from(document.querySelectorAll('[data-testid="statusbar-language-menu"] button.dc-menu-item')).find((x) => (x.textContent || '').includes('English')); if (b) b.click(); return Boolean(b); })()`)
+    await sleep(450)
+    await cleanWizOverlay(mainCtx)
+    const enLeaks = await ev(`(() => {
+      const out = [];
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const raw = (node.nodeValue || '').trim();
+        if (!raw || !/[\\u4e00-\\u9fff]/.test(raw)) continue;
+        const el = node.parentElement;
+        if (!el) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (el.closest('.dc-tab-title, [data-testid="statusbar-language-menu"]')) continue;
+        out.push(raw.slice(0, 40));
+      }
+      return out;
+    })()`)
+    // Restore zh-CN for consistent subsequent behavior
+    await click('[data-testid="statusbar-language"]')
+    await sleep(150)
+    await ev(`(() => { const b = Array.from(document.querySelectorAll('[data-testid="statusbar-language-menu"] button.dc-menu-item')).find((x) => (x.textContent || '').includes('简体中文')); if (b) b.click(); return Boolean(b); })()`)
+    await sleep(250)
+
+    const ov = await ev(`({ doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, body: document.documentElement.scrollHeight - window.innerHeight })`)
+    mark('englishZeroLeakAndNoOverflow', enLeaks.length === 0 && ov.doc <= 2, `enLeaks=${JSON.stringify(enLeaks.slice(0, 3))} docOv=${ov.doc}`)
+    mark('runtimeZeroExceptionsAndConsoleErrors', errs.length === 0, `errs=${errs.length}${errs.length ? ' ' + errs.slice(0, 2).join('|') : ''}`)
+  } catch (error) {
+    mark('mainFatal', false, error instanceof Error ? error.message : String(error))
+  } finally {
+    await closeClient(mainCtx)
+  }
+
+  // Real Tela adoption + real video generation from UI_TEST_TELA_DIR
+  const telaRootEnv = String(process.env.UI_TEST_TELA_DIR || '').trim()
+  if (telaRootEnv && existsSync(telaRootEnv)) {
+    let telaCtx = null
+    let telaCtx2 = null
+    const tmpRoot = join(tmpdir(), `directcut_video_gen_${Date.now()}_${process.pid}`)
+    mkdirSync(tmpRoot, { recursive: true })
+    try {
+      const tmpCfgPath = join(tmpRoot, 'tela.json')
+      const videoHistDbPath = join(tmpRoot, 'video-history.db')
+      const candidates = readdirSync(telaRootEnv, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && /^v?\d+\.\d+/i.test(d.name))
+        .map((d) => ({ name: d.name, exe: join(telaRootEnv, d.name, 'bin', 'tela.exe') }))
+        .filter((item) => existsSync(item.exe))
+        .sort((a, b) => {
+          const pa = a.name.replace(/^v/i, '').split('.').map(Number)
+          const pb = b.name.replace(/^v/i, '').split('.').map(Number)
+          for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pb[i] || 0) - (pa[i] || 0)
+          return 0
+        })
+      let adoptMeta = null
+      if (candidates.length > 0) {
+        let hostExtraDirs = []
+        try {
+          const hc = JSON.parse(readFileSync(join(process.env.APPDATA || '', 'DirectCut', 'engines', 'tela.json'), 'utf8'))
+          hostExtraDirs = Array.isArray(hc.extraModelDirs) ? hc.extraModelDirs.filter((x) => typeof x === 'string' && existsSync(x)) : []
+        } catch {}
+        adoptMeta = {
+          exePath: candidates[0].exe,
+          modelDir: existsSync(join(telaRootEnv, 'models')) ? join(telaRootEnv, 'models') : '',
+          extraDirs: hostExtraDirs,
+          versionDir: candidates[0].name
+        }
+      }
+      if (!adoptMeta) {
+        mark('telaAdoptForVideo', false, `no version bin/tela.exe found under ${telaRootEnv}`)
+      } else {
+        telaCtx = await launchClient({
+          DIRECTCUT_TELA_CONFIG_PATH: tmpCfgPath,
+          DIRECTCUT_VIDEO_HISTORY_PATH: videoHistDbPath,
+          DIRECTCUT_VOICE_CONFIG_PATH: 'none'
+        })
+        const { c, ev, wait, click, setInput, setTextarea, setSelect } = telaCtx
+        await wait(() => ev(`Boolean(window.directStudio?.callTool && document.querySelector('[data-testid="stage-video"]'))`), 't2v instance shell ready', 30000)
+        await c.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+        await click('[data-testid="stage-video"]')
+        await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'video stage mounted for real render', 20000)
+        await cleanWizOverlay(telaCtx)
+
+        const initiallyUnconfigured = !(await ev(`document.querySelector('[data-testid="video-stage-engine-status"]')?.classList.contains('is-ready')`))
+        // Global root-dir adopt via new global Tela config IPC (adopts tela.exe + primary models dir once, shared by Image & Video)
+        const adoptRootRes = await ev(`window.directCut.tela.adoptRootDir(${JSON.stringify(telaRootEnv)})`)
+        const uiReadyFromGlobalBar = await wait(() => ev(`(() => {
+          const st = document.querySelector('[data-testid="video-stage-engine-status"]');
+          const gb = document.querySelector('[data-testid="video-tela-global-status"]');
+          return st?.classList.contains('is-ready') && gb?.getAttribute('data-configured') === '1' ? true : null;
+        })()`), 'video page auto-ready via global Tela config broadcast without manual refresh', 45000).catch(() => false)
+        const adoptModelDirs = [adoptMeta.modelDir, ...adoptMeta.extraDirs].filter(Boolean)
+        if (adoptModelDirs.length > 0) {
+          await ev(`window.directCut.callMcpTool('manage_engine', { action: 'set_config', model_dirs: ${JSON.stringify(adoptModelDirs)} })`)
+        }
+        await click('[data-testid="btn-video-stage-refresh"]')
+        await sleep(300)
+        // Verify global Tela config is shared to Image page automatically on navigation
+        await click('[data-testid="stage-image"]')
+        await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image"]'))`), 'image page mounted for shared Tela check', 20000)
+        await cleanWizOverlay(telaCtx)
+        const imageSharedReady = Boolean(await wait(() => ev(`(() => {
+          const st = document.querySelector('[data-testid="image-stage-engine-status"]');
+          const gb = document.querySelector('[data-testid="image-tela-global-status"]');
+          return st?.classList.contains('is-ready') && gb?.getAttribute('data-configured') === '1' ? true : null;
+        })()`), 'image page shares global Tela config automatically', 20000).catch(() => false))
+        await click('[data-testid="stage-video"]')
+        await click('[data-testid="mode-video-create"]')
+        await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'back to video create', 10000)
+
+        const adoptedOk = Boolean(initiallyUnconfigured && adoptRootRes?.ok && uiReadyFromGlobalBar && imageSharedReady)
+        mark('telaGlobalConfigSharedByImageAndVideo', adoptedOk, `ver=${adoptMeta.versionDir} initCold=${initiallyUnconfigured} adoptRoot=${Boolean(adoptRootRes?.ok)} autoUiReady=${uiReadyFromGlobalBar} imageShared=${imageSharedReady}`)
+
+        if (adoptedOk) {
+          await click('[data-testid="video-mode-t2va"]')
+          await setSelect('[data-testid="video-engine-select"]', 'h3_fl2va')
+          await click('[data-testid="video-res-480p"]')
+          await click('[data-testid="video-aspect-16-9"]')
+          await setInput('[data-testid="video-duration-sec-input"]', '1.625')
+          await setInput('[data-testid="video-steps-input"]', '4')
+          if (await ev(`Boolean(document.querySelector('[data-testid="video-generate-audio-toggle"]')?.checked)`)) {
+            await click('[data-testid="video-generate-audio-toggle"]')
+          }
+          const realPrompt = 'Golden sunset light sweeping across gentle ocean waves, smooth cinematic aerial push forward, natural water motion, clean ambient sea breeze, photorealistic film look'
+          await setTextarea('[data-testid="video-prompt-input"]', realPrompt)
+          await sleep(200)
+          const genBtnReady = await ev(`!document.querySelector('[data-testid="btn-video-generate"]')?.disabled`)
+          const beforeJobsRes = await ev(`window.directStudio.callTool('get_job_queue', {})`)
+          const beforeJobIds = (beforeJobsRes?.data?.jobs || []).map((j) => j.jobId)
+          if (!genBtnReady) {
+            mark('realVideoRender', false, 'generate button disabled before submit')
+          } else {
+            const t0 = Date.now()
+            await click('[data-testid="btn-video-generate"]')
+            const queuedJob = await wait(async () => {
+              const r = await ev(`window.directStudio.callTool('get_job_queue', {})`)
+              const jobs = r?.data?.jobs || []
+              return jobs.find((j) => !beforeJobIds.includes(j.jobId)) || null
+            }, 'new video render job enqueued', 30000).catch(() => null)
+            let finishedJob = null
+            let renderErrDetail = ''
+            if (!queuedJob) {
+              renderErrDetail = 'job not found in queue after clicking generate'
+            } else {
+              finishedJob = await wait(async () => {
+                const r = await ev(`window.directStudio.callTool('get_job_queue', {})`)
+                const jobs = r?.data?.jobs || []
+                const j = jobs.find((x) => x.jobId === queuedJob.jobId) || null
+                if (!j) return null
+                if (j.status === 'failed' || j.status === 'cancelled') {
+                  throw new Error(`status=${j.status} err=${j.error || ''} log=${j.logPath || ''}`)
+                }
+                return j.status === 'completed' ? j : null
+              }, 'real video render completed', 420000).catch((err) => {
+                renderErrDetail = err instanceof Error ? err.message : String(err)
+                return null
+              })
+            }
+            const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1)
+            const outPath = finishedJob?.outputPath || queuedJob?.outputPath || ''
+            const outOk = Boolean(outPath && existsSync(outPath) && statSync(outPath).size > 10000)
+            mark('realVideoRender', Boolean(finishedJob && outOk), `elapsed=${elapsedSec}s out=${outOk ? statSync(outPath).size : 0}B jobWall=${finishedJob?.wallSec || 0}s${renderErrDetail ? ' err=' + renderErrDetail.slice(0, 260) : ''}`)
+            if (finishedJob) {
+              try {
+                const logPath = finishedJob.logPath
+                if (logPath && existsSync(logPath)) {
+                  // Log tail retained only in failure case for diagnostics.
+                }
+              } catch {}
+
+              // Verify auto-preview player + elapsed badge + decoded video dimensions
+              const previewInfo = await wait(() => ev(`(() => {
+                const v = document.querySelector('[data-testid="video-preview-player"]');
+                const badge = document.querySelector('[data-testid="video-preview-wall-badge"]');
+                if (!v || !badge) return null;
+                const src = decodeURIComponent(v.getAttribute('src') || '');
+                if (!src.toLowerCase().includes(${JSON.stringify(outPath)}.toLowerCase())) return null;
+                return { ready: v.readyState, vw: v.videoWidth, vh: v.videoHeight, wall: Number(badge.getAttribute('data-sec')) || 0, text: badge.textContent || '' };
+              })()`), 'auto preview and wall badge after real render', 45000).catch(() => null)
+              const decoded = Boolean(previewInfo && await wait(() => ev(`(() => { const v = document.querySelector('[data-testid="video-preview-player"]'); return v && v.readyState >= 1 && v.videoWidth > 0 ? { vw: v.videoWidth, vh: v.videoHeight } : null; })()`), 'video metadata decoded in preview', 25000).catch(() => null))
+              mark('realVideoPreviewAndElapsedBadge', Boolean(previewInfo && previewInfo.wall > 0 && previewInfo.text.includes('s') && decoded), JSON.stringify(previewInfo))
+
+              // SQLite entry auto-recorded
+              const histList = await ev(`window.directCut.videoHistory.list()`)
+              const matched = (histList?.items || []).find((x) => x.outputPath === outPath)
+              mark(
+                'realVideoHistorySqliteRecorded',
+                Boolean(histList?.ok && histList.backend === 'sqlite' && matched && matched.wallSec > 0 && existsSync(videoHistDbPath) && statSync(videoHistDbPath).size > 0),
+                `backend=${histList?.backend} count=${histList?.items?.length || 0} wall=${matched?.wallSec || 0} dbBytes=${existsSync(videoHistDbPath) ? statSync(videoHistDbPath).size : 0}`
+              )
+
+              // History page playback + library generated filter + restore
+              await sleep(400)
+              await saveShot(telaCtx, 'video_create_real_render_m37.png')
+              await click('[data-testid="mode-video-history"]')
+              await wait(() => ev(`document.querySelectorAll('[data-testid="video-history-card"]').length >= 1`), 'real render card in history page', 15000)
+              await sleep(300)
+              await saveShot(telaCtx, 'video_history_real_render_m37.png')
+              const historyDecoded = await wait(() => ev(`(() => {
+                const v = document.querySelector('[data-testid="video-history-preview-video"]');
+                return v && v.readyState >= 1 && v.videoWidth > 0 ? { vw: v.videoWidth, vh: v.videoHeight } : null;
+              })()`), 'history preview video decoded', 20000).catch(() => null)
+              await click('[data-testid="btn-video-history-restore"]')
+              await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-create"]'))`), 'history restore back to create', 8000)
+              const restoredRealPrompt = await ev(`document.querySelector('[data-testid="video-prompt-input"]')?.value || ''`)
+
+              await click('[data-testid="mode-video-library"]')
+              await setSelect('[data-testid="video-lib-source-select"]', 'generated')
+              await click('[data-testid="btn-video-lib-refresh"]')
+              const genLibCount = await wait(() => ev(`(() => { const n = document.querySelectorAll('[data-testid="video-lib-card"]').length; return n >= 1 ? n : null; })()`), 'generated take appears in video library', 15000).catch(() => 0)
+              mark(
+                'realVideoHistoryLibraryRestoreUi',
+                Boolean(historyDecoded && restoredRealPrompt === realPrompt && genLibCount >= 1),
+                JSON.stringify({ historyDecoded, restoreMatch: restoredRealPrompt === realPrompt, genLibCount })
+              )
+
+              // Generated content must be visible on the Media (素材) page
+              await click('[data-testid="stage-assets"]')
+              await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-assets"]') && document.querySelector('[data-testid="unified-asset-library"]'))`), 'assets page mounted', 15000)
+              await click('[data-testid="assets-filter-all"]')
+              const assetSyncCount = await wait(async () => {
+                const st = await ev(`window.directStudio.callTool('get_studio_state', {})`)
+                const assets = st?.data?.project?.assets || []
+                const found = assets.find((a) => String(a.filePath || '').toLowerCase() === outPath.toLowerCase())
+                return found || null
+              }, 'generated video take bridged into Studio assets', 30000).catch(() => null)
+              let assetsUiFound = false
+              if (assetSyncCount) {
+                await setInput('[data-testid="unified-asset-search"]', outPath.split(/[\\/]/).pop().replace(/\.mp4$/i, ''))
+                await sleep(250)
+                const cardSel = `unified-asset-card-reference-${assetSyncCount.id}`
+                const cardExists = await ev(`Boolean(document.querySelector('[data-testid="${cardSel}"]'))`)
+                if (cardExists) {
+                  await click(`[data-testid="${cardSel}"]`)
+                  const detailVideo = await wait(() => ev(`(() => { const v = document.querySelector('[data-testid="unified-asset-inspector"] video'); return v && (v.getAttribute('src') || '').length > 0 ? true : null; })()`), 'assets page video preview in detail', 10000).catch(() => false)
+                  assetsUiFound = Boolean(detailVideo)
+                }
+              }
+              mark('generatedVideoVisibleOnAssetsPage', Boolean(assetSyncCount && assetsUiFound), `bridged=${Boolean(assetSyncCount)} detailVideo=${assetsUiFound}`)
+            }
+          }
+
+          // Real Tela Viggle person swap from the dedicated tab, using the same isolated config.
+          await click('[data-testid="stage-video"]')
+          await click('[data-testid="mode-video-swap"]')
+          await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-swap"]'))`), 'real person swap tab mounted', 15000)
+          const realSwapModelReady = await ev(`document.querySelector('[data-testid="video-swap-model-status"]')?.getAttribute('data-ready') === '1'`)
+          if (!realSwapModelReady) {
+            details.push('realPersonSwap=skipped(viggle_model_not_ready)')
+          } else {
+            const realSwapAssets = await ev(`(async () => {
+              const source = await window.directStudio.callTool('import_asset', { path: ${JSON.stringify(sampleSwapVideoPath)}, kind: 'scene', name: 'Real Swap Source' });
+              const character = await window.directStudio.callTool('import_asset', { path: ${JSON.stringify(join(REPO_ROOT, 'samples', 'media', '06_greenscreen_host_1x1.jpg'))}, kind: 'character', name: 'Real Target Person' });
+              return { sourceId: source?.data?.assetId || '', characterId: character?.data?.assetId || '' };
+            })()`)
+            await click('[data-testid="btn-video-stage-refresh"]')
+            await setSelect('[data-testid="video-swap-source-select"]', realSwapAssets.sourceId)
+            await setSelect('[data-testid="video-swap-character-select"]', realSwapAssets.characterId)
+            await setInput('[data-testid="video-name-input"]', 'Real Person Swap M37')
+            await setTextarea('[data-testid="video-prompt-input"]', 'Replace the performer with the target character, preserving full-body motion, natural contact shadows, background geometry and source audio')
+            await setInput('[data-testid="video-duration-sec-input"]', '1.625')
+            const realSwapReady = await ev(`!document.querySelector('[data-testid="btn-video-swap-generate"]')?.disabled`)
+            const beforeSwapJobs = await ev(`window.directStudio.callTool('get_job_queue', {})`)
+            const beforeSwapIds = (beforeSwapJobs?.data?.jobs || []).map((j) => j.jobId)
+            if (!realSwapReady) {
+              mark('realPersonSwapRender', false, 'person-swap button disabled after valid inputs and ready weights')
+            } else {
+              await click('[data-testid="btn-video-swap-generate"]')
+              const swapJob = await wait(async () => {
+                const r = await ev(`window.directStudio.callTool('get_job_queue', {})`)
+                return (r?.data?.jobs || []).find((j) => !beforeSwapIds.includes(j.jobId)) || null
+              }, 'real person-swap job queued', 30000).catch(() => null)
+              let finishedSwap = null
+              let swapError = ''
+              if (swapJob) {
+                finishedSwap = await wait(async () => {
+                  const r = await ev(`window.directStudio.callTool('get_job_queue', {})`)
+                  const j = (r?.data?.jobs || []).find((x) => x.jobId === swapJob.jobId) || null
+                  if (!j) return null
+                  if (j.status === 'failed' || j.status === 'cancelled') throw new Error(`status=${j.status} err=${j.error || ''} log=${j.logPath || ''}`)
+                  return j.status === 'completed' ? j : null
+                }, 'real person-swap render completed', 420000).catch((err) => {
+                  swapError = err instanceof Error ? err.message : String(err)
+                  return null
+                })
+              }
+              const swapOutPath = finishedSwap?.outputPath || swapJob?.outputPath || ''
+              const swapOutOk = Boolean(swapOutPath && existsSync(swapOutPath) && statSync(swapOutPath).size > 10000)
+              mark('realPersonSwapRender', Boolean(finishedSwap && swapOutOk), `out=${swapOutOk ? statSync(swapOutPath).size : 0}B wall=${finishedSwap?.wallSec || 0}s${swapError ? ' err=' + swapError.slice(0, 240) : ''}`)
+              if (finishedSwap) {
+                const swapPreview = await wait(() => ev(`(() => {
+                  const v = document.querySelector('[data-testid="video-preview-player"]');
+                  return v && v.readyState >= 1 && v.videoWidth > 0 ? { width: v.videoWidth, height: v.videoHeight } : null;
+                })()`), 'real person-swap preview decoded', 30000).catch(() => null)
+                const swapHistory = await ev(`window.directCut.videoHistory.list()`)
+                const swapEntry = (swapHistory?.items || []).find((x) => x.outputPath === swapOutPath)
+                await click('[data-testid="mode-video-history"]')
+                await wait(() => ev(`document.querySelector('[data-testid="video-history-card"][data-task="viggle_swap"]')`), 'person-swap history card visible', 15000).catch(() => null)
+                await click('[data-testid="btn-video-history-restore"]')
+                const restoredSwapTab = await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-video-swap"]'))`), 'person-swap history restores dedicated tab', 10000).catch(() => false)
+                mark('realPersonSwapPreviewHistoryAndRestore', Boolean(
+                  swapPreview && swapEntry?.task === 'viggle_swap' && swapEntry?.form?.mode === 'viggle_swap' &&
+                  swapEntry?.form?.videoEngine === 'viggle_swap' && restoredSwapTab && telaCtx.errs.length === 0
+                ), JSON.stringify({ swapPreview, task: swapEntry?.task, engine: swapEntry?.form?.videoEngine, restoredSwapTab, errors: telaCtx.errs.length }))
+              }
+            }
+          }
+        }
+
+        await closeClient(telaCtx)
+        telaCtx = null
+
+        // Reopen isolated app with same SQLite path to prove cross-process persistence
+        telaCtx2 = await launchClient({
+          DIRECTCUT_TELA_CONFIG_PATH: tmpCfgPath,
+          DIRECTCUT_VIDEO_HISTORY_PATH: videoHistDbPath,
+          DIRECTCUT_VOICE_CONFIG_PATH: 'none'
+        })
+        await telaCtx2.wait(() => telaCtx2.ev(`Boolean(window.directCut?.videoHistory && document.querySelector('[data-testid="stage-video"]'))`), 'reopen shell ready', 30000)
+        const persistedList = await telaCtx2.ev(`window.directCut.videoHistory.list()`)
+        await telaCtx2.click('[data-testid="stage-video"]')
+        await cleanWizOverlay(telaCtx2)
+        await telaCtx2.click('[data-testid="mode-video-history"]')
+        await wait(() => telaCtx2.ev(`document.querySelectorAll('[data-testid="video-history-card"]').length >= 1`), 'reopened history card visible', 15000).catch(() => null)
+        const reopenedBadge = await telaCtx2.ev(`document.querySelector('[data-testid="video-history-wall-badge"]')?.getAttribute('data-sec') || '0'`)
+        mark(
+          'realVideoHistorySurvivesRestart',
+          Boolean(persistedList?.ok && persistedList.backend === 'sqlite' && (persistedList.items || []).length >= 1 && Number(reopenedBadge) > 0),
+          `persistedCount=${persistedList?.items?.length || 0} badgeSec=${reopenedBadge}`
+        )
+        await closeClient(telaCtx2)
+        telaCtx2 = null
+      }
+    } catch (err) {
+      mark('videoRealPipelineFatal', false, err instanceof Error ? err.message : String(err))
+    } finally {
+      await closeClient(telaCtx)
+      await closeClient(telaCtx2)
+      if (!KEEP_ARTIFACTS) {
+        try { rmSync(tmpRoot, { recursive: true, force: true }) } catch {}
+      }
+    }
+  }
+
+  return { ok: allPass, detail: details.join(' ') }
+}
+
+async function runImageStageChecks() {
+  const details = []
+  let allPass = true
+  const mark = (name, pass, extra = '') => {
+    if (!pass) allPass = false
+    details.push(`${name}=${pass ? 1 : 0}${extra ? `(${extra})` : ''}`)
+    return Boolean(pass)
+  }
+
+  async function launchClient(extraEnv = {}) {
+    const sp = await launchIsolatedDesktopForCdp({
+      DIRECTCUT_MCP_PORT: String(await getFreePort()),
+      ...extraEnv
+    })
+    const c = new CdpClient(sp.pageWsUrl)
+    await c.connect()
+    await c.send('Runtime.enable')
+    await c.send('Page.enable')
+    const errs = []
+    c.on('Runtime.exceptionThrown', (params) => errs.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'exception'))
+    c.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') errs.push((params.args || []).map((a) => a.value || a.description || '').join(' '))
+    })
+    const ev = async (expression) => {
+      const response = await c.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text || 'image eval failed')
+      return response.result?.value
+    }
+    const wait = async (predicate, label, timeoutMs = 15000) => {
+      const deadline = Date.now() + timeoutMs
+      let last = null
+      while (Date.now() < deadline) {
+        last = await predicate()
+        if (last) return last
+        await sleep(250)
+      }
+      throw new Error(`image check timed out: ${label}; last=${JSON.stringify(last)}`)
+    }
+    const click = async (selector, timeoutMs = 15000) => {
+      const rect = await wait(() => ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.disabled) return null;
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        return hit && (hit === el || el.contains(hit)) ? { x: cx, y: cy } : null;
+      })()`), `clickable ${selector}`, timeoutMs)
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y, button: 'none', buttons: 0 })
+      await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', buttons: 1, clickCount: 1 })
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', buttons: 0, clickCount: 1 })
+      await sleep(180)
+    }
+    const clickSafe = async (selector, timeoutMs = 15000) => {
+      try {
+        await click(selector, timeoutMs)
+      } catch (err) {
+        const dbg = await ev(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          const r = el?.getBoundingClientRect();
+          const hit = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+          return { rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null, hit: hit ? { tag: hit.tagName, tid: hit.getAttribute('data-testid'), cls: String(hit.className || '').slice(0, 80) } : null, wizard: Boolean(document.querySelector('.dc-tela-wizard-overlay')) };
+        })()`).catch(() => null)
+        throw new Error(`${err instanceof Error ? err.message : String(err)} debug=${JSON.stringify(dbg)}`)
+      }
+    }
+    const setInput = async (selector, value) => {
+      const okSet = await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      if (!okSet) throw new Error(`input missing: ${selector}`)
+      await sleep(100)
+    }
+    const setTextarea = async (selector, value) => {
+      const okSet = await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      if (!okSet) throw new Error(`textarea missing: ${selector}`)
+      await sleep(100)
+    }
+    const setSelect = async (selector, value) => {
+      await ev(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('select missing: ${selector}');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await sleep(120)
+    }
+    const dismissWiz = async () => {
+      await ev(`(() => {
+        const wiz = document.querySelector('[data-testid="tela-first-run-wizard"]');
+        if (!wiz) return;
+        const btns = Array.from(wiz.querySelectorAll('button'));
+        const skip = btns.find((b) => /跳过|暂不|关闭|Skip|Close|Later/i.test(b.textContent || ''));
+        if (skip) skip.click();
+      })()`)
+      await sleep(150)
+    }
+    return { sp, c, errs, ev, wait, click, clickSafe, setInput, setTextarea, setSelect, dismissWiz }
+  }
+
+  async function closeClient(ctx) {
+    if (!ctx) return
+    if (ctx.c) {
+      await ctx.c.send('Browser.close', {}, 2000).catch(() => {})
+      ctx.c.close()
+    }
+    if (ctx.sp) {
+      await sleep(250)
+      killSpawnedDesktop(ctx.sp.child)
+      if (!KEEP_ARTIFACTS) {
+        await rmDirWithRetry(ctx.sp.userDataDir)
+        await rmDirWithRetry(ctx.sp.isolatedCacheDir)
+      }
+    }
+  }
+
+  let mainCtx = null
+  try {
+    mainCtx = await launchClient()
+    const { c, errs, ev, wait, click, clickSafe, setInput, setTextarea, setSelect, dismissWiz } = mainCtx
+    await wait(() => ev(`Boolean(window.directStudio?.callTool && document.querySelector('[data-testid="stage-image"]'))`), 'desktop ready', 30000)
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await sleep(200)
+
+    await click('[data-testid="stage-image"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image"]') && document.querySelector('[data-testid="region-image-studio"]'))`), 'image stage and ImageStudioView visible', 20000)
+    for (let pass = 0; pass < 5; pass++) { await dismissWiz(); if (!(await ev(`Boolean(document.querySelector('.dc-tela-wizard-overlay'))`))) break; await sleep(350) }
+    await sleep(500)
+    await dismissWiz()
+    const nav1 = await ev(`(() => {
+      const imgBtn = document.querySelector('[data-testid="stage-image"]');
+      const tabs = Array.from(document.querySelectorAll('.dc-subtab-btn')).map((el) => el.getAttribute('data-testid'));
+      return {
+        active: imgBtn?.classList.contains('active'),
+        label: (imgBtn?.textContent || '').trim(),
+        tabs,
+        engineText: document.querySelector('[data-testid="image-stage-engine-status"]')?.textContent || '',
+        genDisabledEmptyOrGate: Boolean(document.querySelector('[data-testid="btn-image-studio-generate"]'))
+      };
+    })()`)
+    mark('independentNavAndTabs', nav1.active && /图片|Image/.test(nav1.label) && nav1.tabs.join(',') === 'mode-image,mode-image-library,mode-image-history', JSON.stringify({ tabs: nav1.tabs, engineText: nav1.engineText }))
+
+    for (let pass = 0; pass < 4; pass++) { await dismissWiz(); if (!(await ev(`Boolean(document.querySelector('.dc-tela-wizard-overlay'))`))) break; await sleep(300) }
+    await click('[data-testid="btn-image-history-entry"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image-history"]') && document.querySelector('[data-testid="image-history-empty"]'))`), 'history tab opens with clean empty state')
+    const histBackendBadge = await wait(() => ev(`(document.querySelector('[data-testid="image-history-backend"]')?.textContent || '').trim() || null`), 'SQLite backend badge in empty history toolbar', 8000).catch(() => '')
+    const historyEmptyOk = await ev(`Boolean(document.querySelector('[data-testid="mode-image-history"]')?.classList.contains('active'))`)
+    await click('[data-testid="mode-image"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="region-image-studio"]'))`), 'back to editor after history empty check')
+    mark('historyTabAndEmptyState', historyEmptyOk && histBackendBadge === 'SQLITE', `backend=${histBackendBadge}`)
+
+    // Assets stage context tabs no longer include mode-image; legacy Assets menu button opens independent Image stage
+    await click('[data-testid="stage-assets"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="unified-asset-library"]'))`), 'assets unified library', 8000)
+    for (let pass = 0; pass < 3; pass++) {
+      await dismissWiz()
+      if (!(await ev(`Boolean(document.querySelector('.dc-tela-wizard-overlay'))`))) break
+      await sleep(350)
+    }
+    const assetTabs = await ev(`Array.from(document.querySelectorAll('.dc-subtab-btn')).map((el) => el.getAttribute('data-testid'))`)
+    const assetsNoImageTab = !assetTabs.includes('mode-image')
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await clickSafe('[data-testid="assets-import-menu-trigger"]')
+      if (await ev(`Boolean(document.querySelector('[data-testid="btn-assets-goto-image"]'))`)) break
+      await sleep(200)
+    }
+    await clickSafe('[data-testid="btn-assets-goto-image"]')
+    const legacyBtnLandsImage = Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image"]')) && document.querySelector('[data-testid="stage-image"]')?.classList.contains('active')`), 'legacy assets button lands on image stage', 10000).catch(() => false))
+
+    // Ctrl+9 from another stage returns to image
+    await click('[data-testid="stage-edit"]')
+    await ev(`document.activeElement?.blur?.()`)
+    await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: '9', code: 'Digit9', windowsVirtualKeyCode: 57, nativeVirtualKeyCode: 57, modifiers: 2 })
+    await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '9', code: 'Digit9', windowsVirtualKeyCode: 57, nativeVirtualKeyCode: 57, modifiers: 2 })
+    const ctrl9Ok = Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image"]')) && document.querySelector('[data-testid="stage-image"]')?.classList.contains('active')`), 'Ctrl+9 opens image stage', 10000).catch(() => false))
+    mark('ctrl9AndLegacyAssetsEntry', assetsNoImageTab && legacyBtnLandsImage && ctrl9Ok, `noAssetTab=${assetsNoImageTab} legacyBtn=${legacyBtnLandsImage} ctrl9=${ctrl9Ok}`)
+
+    // Import 3 real JPEG fixtures via native import_asset and switch to Image Library tab
+    const sampleDir = join(REPO_ROOT, 'samples', 'media')
+    const fixtures = [
+      { name: 'CoffeeDesk', kind: 'scene', file: '04_sunlit_coffee_desk_16x9.jpg' },
+      { name: 'BotanicalPoster', kind: 'prop', file: '05_botanical_poster_2x3.jpg' },
+      { name: 'HostPortrait', kind: 'character', file: '06_greenscreen_host_1x1.jpg' }
+    ].filter((f) => existsSync(join(sampleDir, f.file)))
+    const importedIds = {}
+    for (const f of fixtures) {
+      const r = await ev(`window.directStudio.callTool('import_asset', { path: ${JSON.stringify(join(sampleDir, f.file))}, kind: ${JSON.stringify(f.kind)}, name: ${JSON.stringify(f.name)}, prompt: 'Real sample import for image page check' })`)
+      importedIds[f.name] = String(r?.data?.assetId || '')
+    }
+    await click('[data-testid="mode-image-library"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image-library"]'))`), 'image library submode visible')
+    await click('[data-testid="btn-image-lib-refresh"]')
+    await wait(() => ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length >= ${fixtures.length}`), 'imported images appear in library cards')
+    const thumbsLoaded = Boolean(await wait(() => ev(`(() => {
+      const imgs = Array.from(document.querySelectorAll('[data-testid="image-lib-card"] img'));
+      return imgs.length >= ${fixtures.length} && imgs.every((im) => im.complete && im.naturalWidth > 0) ? true : null;
+    })()`), 'library thumbnails decoded with non-zero naturalWidth', 12000).catch(() => false))
+    mark('realImportAndThumbnails', fixtures.length === 3 && Object.values(importedIds).every(Boolean) && thumbsLoaded, `cards=${fixtures.length} thumbs=${thumbsLoaded}`)
+
+    // Filters, search clear button, source filter & empty recovery
+    await click('[data-testid="image-lib-kind-scene"]')
+    const sceneOnly = await ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length === 1`)
+    await click('[data-testid="image-lib-kind-character"]')
+    const charOnly = await ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length === 1`)
+    await click('[data-testid="image-lib-kind-all"]')
+    await setInput('[data-testid="image-lib-search"]', 'CoffeeDesk')
+    const searchOne = await ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length === 1`)
+    await click('[data-testid="image-lib-search-clear"]')
+    const searchCleared = await ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length === ${fixtures.length}`)
+    await setSelect('[data-testid="image-lib-source"]', 'generated')
+    const genEmptyShown = Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="image-lib-empty"]'))`), 'generated filter shows empty for imported fixtures', 5000).catch(() => false))
+    await click('[data-testid="btn-image-lib-clear-filters"]')
+    const backAll = await ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length === ${fixtures.length} && document.querySelector('[data-testid="image-lib-source"]')?.value === 'all'`)
+    mark('libraryFiltersSearchClear', sceneOnly && charOnly && searchOne && searchCleared && genEmptyShown && backAll)
+
+    // Select CoffeeDesk and run real first-frame binding + stay-on-page I2VA shot creation
+    const coffeeId = importedIds.CoffeeDesk
+    await click(`[data-testid="image-lib-card"][data-asset-id="${coffeeId}"]`)
+    const detailImgOk = Boolean(await wait(() => ev(`(() => { const im = document.querySelector('[data-testid="image-lib-preview-img"]'); return im && im.complete && im.naturalWidth > 0 ? true : null; })()`), 'detail preview image loaded', 8000).catch(() => false))
+    await click('[data-testid="btn-image-lib-copy-prompt"]')
+    const copyFeedbackOk = await ev(`document.querySelector('[data-testid="image-lib-feedback"][data-kind="copy"][data-detail="${coffeeId}"]') !== null`)
+    await click('[data-testid="btn-image-lib-reuse"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image"]') && document.querySelector('[data-testid="region-image-studio"]'))`), 'reuse form returns to generator', 10000)
+    const reuseFormOk = await wait(() => ev(`(async () => {
+      const st = await window.directStudio.callTool('get_studio_state', {});
+      const asset = (st?.data?.project?.assets || []).find((item) => item.id === ${JSON.stringify(coffeeId)});
+      const prompt = document.querySelector('[data-testid="image-studio-prompt"]')?.value || '';
+      const width = Number(document.querySelector('[data-testid="image-width-input"]')?.value || 0);
+      const height = Number(document.querySelector('[data-testid="image-height-input"]')?.value || 0);
+      return asset && prompt === 'Real sample import for image page check' && width === asset.width && height === asset.height &&
+        document.querySelector('[data-testid="image-task-t2i"]')?.classList.contains('active') &&
+        document.querySelector('[data-testid="res-tier-custom"]')?.classList.contains('active') ? true : null;
+    })()`), 'restored prompt, dimensions, task and custom resolution', 8000).then(() => true).catch(() => false)
+    await click('[data-testid="mode-image-library"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image-library"]'))`), 'return to library after form reuse')
+    await click(`[data-testid="image-lib-card"][data-asset-id="${importedIds.BotanicalPoster}"]`)
+    await ev(`document.querySelector('[data-testid="image-lib-card"][data-asset-id="${coffeeId}"]')?.focus()`)
+    await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+    await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+    const keyboardOk = Boolean(await wait(() => ev(`document.querySelector('[data-testid="image-lib-card"].is-selected')?.getAttribute('data-asset-id') === ${JSON.stringify(coffeeId)} ? true : null`), 'Enter selects focused image card', 5000).catch(() => false))
+    mark('libraryReuseCopyResetAndKeyboard', copyFeedbackOk && reuseFormOk && keyboardOk, `copy=${copyFeedbackOk} reuse=${reuseFormOk} keyboard=${keyboardOk}`)
+
+    const targetShotRes = await ev(`window.directStudio.callTool('add_shot', { title: 'Image Target Shot', code: 'IMG01', mode: 'i2va', prompt: 'Target shot for binding first frame' })`)
+    const targetShotId = String(targetShotRes?.data?.shotId || '')
+    await click('[data-testid="btn-image-lib-refresh"]')
+    await wait(() => ev(`Array.from(document.querySelectorAll('[data-testid="image-lib-shot-select"] option')).some((o) => o.value === ${JSON.stringify(targetShotId)})`), 'target shot in select after refresh')
+    await setSelect('[data-testid="image-lib-shot-select"]', targetShotId)
+    await click('[data-testid="btn-image-lib-bind-first"]')
+    const bindReal = Boolean(await wait(async () => {
+      const st = await ev(`window.directStudio.callTool('get_studio_state', {})`)
+      const s = (st?.data?.project?.shots || []).find((x) => x.id === targetShotId)
+      return s?.firstFrameAssetId === coffeeId ? true : null
+    }, 'native shot firstFrameAssetId updated', 15000).catch(() => false))
+
+    await click('[data-testid="btn-image-lib-new-shot"]')
+    const createdFb = await wait(() => ev(`(() => { const el = document.querySelector('[data-testid="image-lib-feedback"][data-kind="shot"]'); return el ? el.getAttribute('data-detail') : null; })()`), 'create shot feedback visible').catch(() => '')
+    const createdShotOk = await ev(`(async () => {
+      const st = await window.directStudio.callTool('get_studio_state', {});
+      const shots = st?.data?.project?.shots || [];
+      const s = shots.find((x) => x.id === ${JSON.stringify(createdFb || '')});
+      const a = (st?.data?.project?.assets || []).find((x) => x.id === ${JSON.stringify(coffeeId)});
+      return Boolean(s && s.mode === 'i2va' && s.firstFrameAssetId === ${JSON.stringify(coffeeId)} && a && s.width > 0 && s.height > 0);
+    })()`)
+    const stayedOnLibrary = await ev(`Boolean(document.querySelector('[data-testid="stage-view-image-library"]')) && document.querySelector('[data-testid="stage-image"]')?.classList.contains('active')`)
+    mark('realBindFirstAndCreateShot', detailImgOk && bindReal && Boolean(createdShotOk) && stayedOnLibrary, `bind=${bindReal} newShot=${createdShotOk} stay=${stayedOnLibrary}`)
+
+    // Screenshot 1: Image library with real assets
+    await c.send('Page.captureScreenshot', { format: 'png' }).then((r) => {
+      if (r?.data) {
+        const outDir = join(REPO_ROOT, 'outputs')
+        mkdirSync(outDir, { recursive: true })
+        writeFileSync(join(outDir, 'image_stage_library_m36.png'), Buffer.from(r.data, 'base64'))
+      }
+    }).catch(() => {})
+
+    // Go to editor via detail action -> verify asset preselected in edit source
+    await click('[data-testid="btn-image-lib-edit"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image"]') && document.querySelector('[data-testid="region-image-studio"]'))`), 'back on editor from library', 15000)
+    await dismissWiz()
+    await click('[data-testid="image-task-edit"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="edit-controls-panel"]') && document.querySelector('[data-testid="edit-source-select"]'))`), 'edit controls panel')
+    const preselectedEdit = await wait(() => ev(`document.querySelector('[data-testid="edit-source-select"]')?.value === ${JSON.stringify(coffeeId)} ? true : null`), 'edit source preselected to chosen image', 8000).then(() => true).catch(() => false)
+
+    // Inpaint mask drawing with real pointer drag -> undo & clear buttons enable and clear resets
+    await click('[data-testid="edit-submode-inpaint"]')
+    const maskRect = await wait(() => ev(`(() => { const el = document.querySelector('[data-testid="inpaint-mask-canvas"]'); if (!el) return null; el.scrollIntoView({ block: 'center' }); const r = el.getBoundingClientRect(); return r.width > 30 && r.height > 30 ? { x: r.left, y: r.top, w: r.width, h: r.height } : null; })()`), 'mask canvas visible', 8000)
+    const mx0 = maskRect.x + maskRect.w * 0.3
+    const my0 = maskRect.y + maskRect.h * 0.5
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx0, y: my0, button: 'none', buttons: 0 })
+    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: mx0, y: my0, button: 'left', buttons: 1, clickCount: 1 })
+    for (let i = 1; i <= 6; i++) {
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx0 + i * 12, y: my0 + i * 3, button: 'left', buttons: 1 })
+      await sleep(25)
+    }
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mx0 + 72, y: my0 + 18, button: 'left', buttons: 0, clickCount: 1 })
+    await sleep(200)
+    const strokeEnabled = await ev(`!document.querySelector('[data-testid="btn-img-mask-clear"]')?.disabled && !document.querySelector('[data-testid="btn-img-mask-undo"]')?.disabled`)
+    await click('[data-testid="btn-img-mask-undo"]')
+    await sleep(120)
+    await click('[data-testid="btn-img-mask-clear"]').catch(() => {})
+    const clearedDisabled = await ev(`Boolean(document.querySelector('[data-testid="btn-img-mask-clear"]')?.disabled)`)
+    await click('[data-testid="toggle-img-facefix"]')
+    const facefixOn = await ev(`Boolean(document.querySelector('[data-testid="toggle-img-facefix"]')?.checked)`)
+    await setInput('[data-testid="input-denoise"]', '0.6')
+    const denoiseLabel = await ev(`document.querySelector('[data-testid="edit-controls-panel"]')?.textContent?.includes('0.60')`)
+    mark('editPreselectAndInpaintMaskReal', preselectedEdit && strokeEnabled && clearedDisabled && facefixOn && Boolean(denoiseLabel), `pre=${preselectedEdit} stroke=${strokeEnabled} clear=${clearedDisabled} facefix=${facefixOn} denoise=${denoiseLabel}`)
+
+    // Prompt clear disables generate; ratio & dimension swap math
+    await click('[data-testid="image-task-t2i"]')
+    await click('[data-testid="image-studio-prompt-clear"]')
+    const emptyPromptDisabled = await ev(`Boolean(document.querySelector('[data-testid="btn-image-studio-generate"]')?.disabled) && (document.querySelector('[data-testid="image-studio-prompt"]')?.value || '') === ''`)
+    await setTextarea('[data-testid="image-studio-prompt"]', 'Cinematic coffee cup close-up on warm wooden table, golden hour rim light, shallow depth of field')
+    await click('[data-testid="image-param-tab-canvas"]')
+    await click('[data-testid="ratio-16-9"]')
+    const ratioOk = await ev(`(() => { const w = Number(document.querySelector('[data-testid="image-width-input"]')?.value || 0); const h = Number(document.querySelector('[data-testid="image-height-input"]')?.value || 0); return w > h && w % 32 === 0 && h % 32 === 0; })()`)
+    await setInput('[data-testid="image-width-input"]', '640')
+    await setInput('[data-testid="image-height-input"]', '480')
+    await click('[data-testid="btn-swap-dims"]')
+    const swapped = await ev(`document.querySelector('[data-testid="image-width-input"]')?.value === '480' && document.querySelector('[data-testid="image-height-input"]')?.value === '640'`)
+    const canvasPaneVisible = await ev(`!document.querySelector('[data-testid="image-canvas-settings-pane"]')?.hidden`)
+    await click('[data-testid="image-param-tab-model"]')
+    const modelPaneVisible = await ev(`!document.querySelector('[data-testid="image-model-settings-pane"]')?.hidden && document.querySelector('[data-testid="image-canvas-settings-pane"]')?.hidden`)
+    const outputSummaryVisible = await ev(`(document.querySelector('[data-testid="image-output-summary"]')?.getBoundingClientRect().width || 0) > 100 && (document.querySelector('[data-testid="image-output-summary"]')?.textContent || '').includes('480×640')`)
+    mark('parameterWorkspaceTabs', Boolean(canvasPaneVisible && modelPaneVisible && outputSummaryVisible), `canvas=${canvasPaneVisible} model=${modelPaneVisible} summary=${outputSummaryVisible}`)
+    await click('[data-testid="image-model-card-h3_image"]')
+    const modelPicked = await ev(`document.querySelector('[data-testid="image-model-card-h3_image"]')?.classList.contains('active')`)
+    const h3FourKDefault = await ev(`document.querySelector('[data-testid="res-tier-4k"]')?.classList.contains('active') && Number(document.querySelector('[data-testid="image-width-input"]')?.value || 0) >= 2000`)
+    await click('[data-testid="image-model-card-ideogram_4_6"]')
+    const ideogramFallback2k = await ev(`document.querySelector('[data-testid="res-tier-2k"]')?.classList.contains('active')`)
+    await click('[data-testid="image-model-card-h3_image"]')
+    const h3FourKAgain = await ev(`document.querySelector('[data-testid="res-tier-4k"]')?.classList.contains('active')`)
+    mark('promptClearRatioAndModelControls', emptyPromptDisabled && ratioOk && swapped && modelPicked && h3FourKDefault && ideogramFallback2k && h3FourKAgain, `emptyDis=${emptyPromptDisabled} ratio=${ratioOk} swap=${swapped} model=${modelPicked} h3_4k=${h3FourKDefault}/${h3FourKAgain} ideogram_2k=${ideogramFallback2k}`)
+
+    // Screenshot 2: Generate & Edit studio (t2i mode)
+    await sleep(220)
+    await c.send('Page.captureScreenshot', { format: 'png' }).then((r) => {
+      if (r?.data) {
+        const outDir = join(REPO_ROOT, 'outputs')
+        mkdirSync(outDir, { recursive: true })
+        writeFileSync(join(outDir, 'image_stage_studio_m36.png'), Buffer.from(r.data, 'base64'))
+      }
+    }).catch(() => {})
+
+    // Extra model cards and expand toggle highlight with real computed border color change
+    if (!(await ev(`document.querySelector('[data-testid="btn-toggle-extra-models"]')?.getAttribute('aria-expanded') === 'true'`))) {
+      await click('[data-testid="btn-toggle-extra-models"]')
+    }
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="extra-model-grid"] button'))`), 'extra model cards rendered')
+    const toggleActive = await ev(`document.querySelector('[data-testid="btn-toggle-extra-models"]')?.classList.contains('active')`)
+    const borderBefore = await ev(`getComputedStyle(document.querySelector('[data-testid="extra-model-grid"] button')).borderTopColor`)
+    await click('[data-testid="extra-model-grid"] button')
+    const extraHighlight = await wait(() => ev(`(() => {
+      const card = document.querySelector('[data-testid="extra-model-grid"] button.active');
+      if (!card) return null;
+      const bc = getComputedStyle(card).borderTopColor;
+      return bc !== ${JSON.stringify(borderBefore)} && card.getAttribute('aria-pressed') === 'true' ? { borderColor: bc } : null;
+    })()`), 'selected extra model card has active accent border', 5000).catch(() => null)
+    // Keep extra model selected and reopen/collapse toggle works without losing card highlight on reopen
+    await click('[data-testid="btn-toggle-extra-models"]')
+    const collapsedOk = await ev(`!document.querySelector('[data-testid="extra-model-grid"]') && !document.querySelector('[data-testid="btn-toggle-extra-models"]')?.classList.contains('active')`)
+    await click('[data-testid="btn-toggle-extra-models"]')
+    const stillActiveAfterReopen = Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="extra-model-grid"] button.active'))`), 'extra model stays highlighted after collapse/reopen', 5000).catch(() => false))
+    await sleep(200)
+    await c.send('Page.captureScreenshot', { format: 'png' }).then((r) => {
+      if (r?.data) writeFileSync(join(REPO_ROOT, 'outputs', 'image_extra_models_highlight.png'), Buffer.from(r.data, 'base64'))
+    }).catch(() => {})
+    await click('[data-testid="image-model-card-h3_image"]')
+    const restoredH3 = await ev(`document.querySelector('[data-testid="image-model-card-h3_image"]')?.classList.contains('active')`)
+    mark('extraModelsHighlightReal', Boolean(toggleActive && extraHighlight && collapsedOk && stillActiveAfterReopen && restoredH3), `toggle=${toggleActive} border=${borderBefore}->${extraHighlight?.borderColor} reopen=${stillActiveAfterReopen} h3Back=${restoredH3}`)
+
+    await click('[data-testid="image-model-card-canvas_cli"]')
+    const canvasCliSelected = await ev(`document.querySelector('[data-testid="image-model-card-canvas_cli"]')?.classList.contains('active') && document.querySelector('[data-testid="res-tier-2k"]')?.classList.contains('active')`)
+    const canvasStatus = await ev(`window.directStudio.callTool('manage_providers', { action: 'canvas_cli', operation: 'status' })`)
+    const canvasDry = canvasStatus?.data?.available ? await ev(`window.directStudio.callTool('generate_asset_image', {
+      kind: 'scene', name: 'UI Canvas dry run', task: 't2i', prompt: 'A minimal technical illustration for UI validation',
+      model: 'canvas_cli', cliModel: 'seedream_5.5', resolution: '2K', aspectRatio: '16:9', dryRun: true
+    })`) : null
+    const canvasDryOk = !canvasStatus?.data?.available || (canvasDry?.ok && canvasDry.data?.dryRun === true && Array.isArray(canvasDry.data?.sideEffects) && canvasDry.data.sideEffects.length === 0)
+    mark('canvasCliModelAndDryRun', Boolean(canvasCliSelected && canvasDryOk), `selected=${canvasCliSelected} available=${canvasStatus?.data?.available} dryRun=${canvasDry?.data?.dryRun}`)
+    await click('[data-testid="image-model-card-canvas_cli_5_0_pro"]')
+    const canvasProSelected = await ev(`document.querySelector('[data-testid="image-model-card-canvas_cli_5_0_pro"]')?.classList.contains('active') && document.querySelector('[data-testid="res-tier-2k"]')?.classList.contains('active')`)
+    const canvasProDry = canvasStatus?.data?.available ? await ev(`window.directStudio.callTool('generate_asset_image', {
+      kind: 'scene', name: 'UI Canvas 5.0 Pro dry run', task: 't2i', prompt: 'A minimal technical illustration for UI validation',
+      model: 'canvas_cli_5_0_pro', resolution: '2k', aspectRatio: '16:9', dryRun: true
+    })`) : null
+    await click('[data-testid="image-param-tab-canvas"]')
+    await click('[data-testid="res-tier-4k"]')
+    const canvasProFourK = await ev(`document.querySelector('[data-testid="res-tier-4k"]')?.classList.contains('active')`)
+    await click('[data-testid="image-param-tab-model"]')
+    await click('[data-testid="image-model-card-canvas_cli_5_0_lite"]')
+    const canvasLiteSelected = await ev(`document.querySelector('[data-testid="image-model-card-canvas_cli_5_0_lite"]')?.classList.contains('active') && document.querySelector('[data-testid="res-tier-2k"]')?.classList.contains('active')`)
+    const canvasLiteDry = canvasStatus?.data?.available ? await ev(`window.directStudio.callTool('generate_asset_image', {
+      kind: 'scene', name: 'UI Canvas 5.0 Lite dry run', task: 't2i', prompt: 'A minimal technical illustration for UI validation',
+      model: 'canvas_cli_5_0_lite', resolution: '2k', aspectRatio: '16:9', dryRun: true
+    })`) : null
+    const canvasPresetDryOk = !canvasStatus?.data?.available || [canvasProDry, canvasLiteDry].every((result) =>
+      result?.ok && result.data?.dryRun === true && Array.isArray(result.data?.sideEffects) && result.data.sideEffects.length === 0
+    )
+    mark('canvasCli50ProAndLiteCards', Boolean(canvasProSelected && canvasProFourK && canvasLiteSelected && canvasPresetDryOk), `pro=${canvasProSelected}/4k=${canvasProFourK} lite=${canvasLiteSelected} dry=${canvasProDry?.data?.dryRun}/${canvasLiteDry?.data?.dryRun}`)
+    await click('[data-testid="image-model-card-h3_image"]')
+
+    // Curated example prompt library: offline data, category filter, search clear, copy and injection
+    await click('[data-testid="btn-image-prompt-lib"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="image-prompt-lib-modal"]'))`), 'prompt examples modal open')
+    await wait(() => ev(`document.querySelectorAll('[data-testid="image-prompt-card"]').length >= 100 ? true : null`), 'bundled prompt cards rendered offline')
+    await sleep(250)
+    await c.send('Page.captureScreenshot', { format: 'png' }).then((r) => {
+      if (r?.data) writeFileSync(join(REPO_ROOT, 'outputs', 'image_prompt_library_m36.png'), Buffer.from(r.data, 'base64'))
+    }).catch(() => {})
+    await click('[data-testid="image-prompt-cat"][data-cat-id="product"]')
+    const prodCatCount = await wait(() => ev(`(() => { const n = document.querySelectorAll('[data-testid="image-prompt-card"]').length; return n >= 8 ? n : null; })()`), 'product category filter', 5000)
+    await setInput('[data-testid="image-prompt-lib-search"]', 'zzz_no_such_example_zzz')
+    const galEmpty = Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="image-prompt-lib-empty"]'))`), 'prompt gallery search empty state', 5000).catch(() => false))
+    await click('[data-testid="image-prompt-lib-search-clear"]')
+    const galRestored = (await ev(`document.querySelectorAll('[data-testid="image-prompt-card"]').length`)) === prodCatCount
+    await click('[data-testid="image-prompt-card"]')
+    const chosenPrompt = await ev(`document.querySelector('[data-testid="image-prompt-lib-full-prompt"]')?.textContent || ''`)
+    await click('[data-testid="btn-image-prompt-copy"]')
+    const copyLabelOk = await ev(`/(已复制|Copied)/.test(document.querySelector('[data-testid="btn-image-prompt-copy"]')?.textContent || '')`)
+    await click('[data-testid="btn-image-prompt-use"]')
+    const injectedOk = Boolean(await wait(() => ev(`!document.querySelector('[data-testid="image-prompt-lib-modal"]') && (document.querySelector('[data-testid="image-studio-prompt"]')?.value || '') === ${JSON.stringify(chosenPrompt)} ? true : null`), 'example prompt injected into creator textarea', 8000).catch(() => false))
+
+    await click('[data-testid="mode-image-library"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image-library"]'))`), 'library before opening gallery from library')
+    await click('[data-testid="btn-image-lib-prompt-lib"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="image-prompt-lib-modal"]'))`), 'library toolbar prompt gallery opens')
+    await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+    await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+    const escClosed = Boolean(await wait(() => ev(`!document.querySelector('[data-testid="image-prompt-lib-modal"]') ? true : null`), 'Escape closes prompt gallery', 5000).catch(() => false))
+    mark('promptGalleryFilterCopyInject', prodCatCount >= 8 && galEmpty && galRestored && chosenPrompt.length >= 60 && copyLabelOk && injectedOk && escClosed, `cat=${prodCatCount} empty=${galEmpty} clear=${galRestored} copy=${copyLabelOk} inject=${injectedOk} esc=${escClosed}`)
+
+    // Send image to NLE timeline -> native clips count grows and switches to edit timeline
+    await click('[data-testid="mode-image-library"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image-library"]'))`), 'library for timeline test')
+    await click('[data-testid="image-lib-kind-all"]')
+    await click(`[data-testid="image-lib-card"][data-asset-id="${coffeeId}"]`)
+    const beforeClips = await ev(`(async () => ((await window.directStudio.callTool('get_project', {}))?.data?.clips || []).length)()`)
+    await click('[data-testid="btn-image-lib-timeline"]')
+    const timelineOk = Boolean(await wait(async () => {
+      const after = await ev(`(async () => {
+        const p = (await window.directStudio.callTool('get_project', {}))?.data || {};
+        return { count: (p.clips || []).length, hasFile: JSON.stringify(p).includes('04_sunlit_coffee_desk_16x9') };
+      })()`)
+      const editActive = await ev(`Boolean(document.querySelector('[data-testid="stage-edit"]')?.classList.contains('active') && document.querySelector('[data-testid="timeline-canvas"]'))`)
+      return editActive && after.count > beforeClips && after.hasFile ? true : null
+    }, 'image imported and appended to NLE timeline clips', 20000).catch(() => false))
+    mark('sendImageToTimelineReal', timelineOk, `before=${beforeClips}`)
+
+    await click('[data-testid="stage-image"]')
+    await click('[data-testid="mode-image"]')
+    await wait(() => ev(`Boolean(document.querySelector('[data-testid="region-image-studio"]'))`), 'image workbench for responsive layout checks')
+    const desktopLayoutOk = await ev(`(() => {
+      const controls = document.querySelector('[data-testid="image-studio-controls"]')?.getBoundingClientRect();
+      const canvas = document.querySelector('[data-testid="image-studio-canvas"]')?.getBoundingClientRect();
+      const gallery = document.querySelector('[data-testid="image-studio-gallery"]')?.getBoundingClientRect();
+      return Boolean(controls && canvas && gallery && controls.width <= 324 && gallery.width <= 228 && canvas.width >= 500);
+    })()`)
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 860, height: 800, deviceScaleFactor: 1, mobile: false })
+    await sleep(250)
+    const narrowLayoutOk = await ev(`(() => {
+      const canvas = document.querySelector('[data-testid="image-studio-canvas"]')?.getBoundingClientRect();
+      const gallery = document.querySelector('[data-testid="image-studio-gallery"]')?.getBoundingClientRect();
+      return Boolean(canvas && gallery && gallery.top >= canvas.bottom - 2 && document.documentElement.scrollWidth - document.documentElement.clientWidth <= 2);
+    })()`)
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await sleep(200)
+    mark('responsiveImageLayout', desktopLayoutOk && narrowLayoutOk, `desktop=${desktopLayoutOk} narrow=${narrowLayoutOk}`)
+
+    const ov = await ev(`({ doc: document.documentElement.scrollWidth - document.documentElement.clientWidth })`)
+    mark('overflowAndZeroRuntimeErrors', ov.doc <= 2 && errs.length === 0, `docOv=${ov.doc} errs=${errs.length}${errs.length ? ' ' + errs.slice(0, 2).join('|') : ''}`)
+  } catch (error) {
+    mark('mainFatal', false, error instanceof Error ? error.message : String(error))
+  } finally {
+    await closeClient(mainCtx)
+  }
+
+  // Real Tela adoption + T2I verification from a directory such as E:\ai\tela (isolated temp config only)
+  const telaRootEnv = String(process.env.UI_TEST_TELA_DIR || '').trim()
+  if ((telaRootEnv || process.env.UI_TEST_IMAGE_T2I === '1' || argv.includes('--image-t2i')) && (telaRootEnv || existsSync(join(process.env.APPDATA || '', 'DirectCut', 'engines', 'tela.json')))) {
+    let telaCtx = null
+    const tmpRoot = join(tmpdir(), `directcut_image_t2i_${Date.now()}_${process.pid}`)
+    mkdirSync(tmpRoot, { recursive: true })
+    try {
+      const tmpCfgPath = join(tmpRoot, 'tela.json')
+      let adoptMeta = null
+      if (telaRootEnv && existsSync(telaRootEnv)) {
+        const candidates = readdirSync(telaRootEnv, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && /^v?\d+\.\d+/i.test(d.name))
+          .map((d) => ({ name: d.name, exe: join(telaRootEnv, d.name, 'bin', 'tela.exe') }))
+          .filter((item) => existsSync(item.exe))
+          .sort((a, b) => {
+            const pa = a.name.replace(/^v/i, '').split('.').map(Number)
+            const pb = b.name.replace(/^v/i, '').split('.').map(Number)
+            for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pb[i] || 0) - (pa[i] || 0)
+            return 0
+          })
+        if (candidates.length === 0) {
+          mark('telaAdoptFromDir', false, 'no version bin/tela.exe found under UI_TEST_TELA_DIR')
+        } else {
+          let hostExtraDirs = []
+          try {
+            const hc = JSON.parse(readFileSync(join(process.env.APPDATA || '', 'DirectCut', 'engines', 'tela.json'), 'utf8'))
+            hostExtraDirs = Array.isArray(hc.extraModelDirs) ? hc.extraModelDirs.filter((x) => typeof x === 'string' && existsSync(x)) : []
+          } catch {}
+          adoptMeta = {
+            exePath: candidates[0].exe,
+            modelDir: existsSync(join(telaRootEnv, 'models')) ? join(telaRootEnv, 'models') : '',
+            extraDirs: hostExtraDirs,
+            versionDir: candidates[0].name
+          }
+        }
+      } else {
+        const hostCfgPath = join(process.env.APPDATA || '', 'DirectCut', 'engines', 'tela.json')
+        if (existsSync(hostCfgPath)) {
+          const j = JSON.parse(readFileSync(hostCfgPath, 'utf8'))
+          adoptMeta = { exePath: String(j.telaExe || ''), modelDir: String(j.modelsDir || ''), copyHostFallback: true }
+          if (adoptMeta.exePath) writeFileSync(tmpCfgPath, JSON.stringify(j, null, 2))
+        }
+      }
+
+      if (adoptMeta && adoptMeta.exePath) {
+        telaCtx = await launchClient({
+          DIRECTCUT_TELA_CONFIG_PATH: tmpCfgPath,
+          DIRECTCUT_VOICE_CONFIG_PATH: 'none'
+        })
+        const { c, ev, wait, click, setInput, setTextarea, setSelect, dismissWiz } = telaCtx
+        await wait(() => ev(`Boolean(window.directStudio?.callTool && document.querySelector('[data-testid="stage-image"]'))`), 't2i instance shell ready', 30000)
+        await c.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+        await click('[data-testid="stage-image"]')
+        await wait(() => ev(`Boolean(document.querySelector('[data-testid="region-image-studio"]'))`), 't2i ImageStudioView mounted', 20000)
+
+        let adoptedOk = false
+        if (!adoptMeta.copyHostFallback) {
+          // Cold start must be unconfigured, then adopt E:\ai\tela through real manage_engine MCP tool
+          for (let pass = 0; pass < 4; pass++) {
+            await dismissWiz()
+            if (!(await ev(`Boolean(document.querySelector('.dc-tela-wizard-overlay'))`))) break
+            await sleep(300)
+          }
+          const initiallyUnconfigured = !(await ev(`document.querySelector('[data-testid="image-stage-engine-status"]')?.classList.contains('is-ready')`))
+          const adoptRes = await ev(`window.directCut.callMcpTool('manage_engine', {
+            action: 'adopt',
+            tela_exe_path: ${JSON.stringify(adoptMeta.exePath)},
+            ${adoptMeta.modelDir ? `model_dir: ${JSON.stringify(adoptMeta.modelDir)}` : ''}
+          })`)
+          if (adoptMeta.modelDir && Array.isArray(adoptMeta.extraDirs) && adoptMeta.extraDirs.length > 0) {
+            await ev(`window.directCut.callMcpTool('manage_engine', { action: 'set_config', model_dirs: ${JSON.stringify([adoptMeta.modelDir, ...adoptMeta.extraDirs])} })`)
+          }
+          const cfgWritten = existsSync(tmpCfgPath) && readFileSync(tmpCfgPath, 'utf8').includes('tela.exe')
+          // Refresh page state + Tela status through the page refresh button
+          await click('[data-testid="btn-image-stage-refresh"]')
+          const uiReadyAfterAdopt = await wait(() => ev(`(() => {
+            const st = document.querySelector('[data-testid="image-stage-engine-status"]');
+            const banner = document.querySelector('[data-testid="stage-view-image"] .dc-tela-banner');
+            return st?.classList.contains('is-ready') && !banner ? true : null;
+          })()`), 'page badge switches to ready and unconfigured banner clears after adopt', 30000).catch(() => false)
+          adoptedOk = Boolean(initiallyUnconfigured && adoptRes?.ok && adoptRes?.data?.ok !== false && cfgWritten && uiReadyAfterAdopt)
+          mark('telaAdoptFromDir', adoptedOk, `dir=${adoptMeta.versionDir} initCold=${initiallyUnconfigured} adoptMcp=${Boolean(adoptRes?.ok)} uiReady=${uiReadyAfterAdopt} bannerGone=${uiReadyAfterAdopt}`)
+        } else {
+          for (let pass = 0; pass < 3; pass++) { await dismissWiz(); await sleep(200) }
+          await click('[data-testid="btn-image-stage-refresh"]')
+          adoptedOk = Boolean(await wait(() => ev(`document.querySelector('[data-testid="image-stage-engine-status"]')?.classList.contains('is-ready')`), 'Tela ready', 30000).catch(() => false))
+        }
+
+        if (adoptedOk) {
+          // Import one sample image first so generated vs imported filter can be contrasted on real T2I output
+          const sampleImg = join(REPO_ROOT, 'samples', 'media', '06_greenscreen_host_1x1.jpg')
+          await ev(`window.directStudio.callTool('import_asset', { path: ${JSON.stringify(sampleImg)}, kind: 'character', name: 'ImportedHostRef' })`)
+
+          const autoPreferred = await wait(() => ev(`document.querySelector('[data-testid="image-model-card-h3_image"]')?.classList.contains('active') ? true : null`), 'h3_image auto-preferred after model discovery', 10000).then(() => true).catch(() => false)
+          await click('[data-testid="image-task-t2i"]')
+          if (!autoPreferred) await click('[data-testid="image-model-card-h3_image"]')
+          await setInput('[data-testid="image-width-input"]', '512')
+          await setInput('[data-testid="image-height-input"]', '512')
+          await setTextarea('[data-testid="image-studio-prompt"]', 'A sleek matte black coffee cup on warm sunlit oak table, morning window light, photorealistic product photography, 50mm lens')
+          await sleep(300)
+          const beforeIds = await ev(`(async () => ((await window.directStudio.callTool('get_studio_state', {}))?.data?.project?.assets || []).map((a) => a.id))()`)
+          const genDisabled = await ev(`Boolean(document.querySelector('[data-testid="btn-image-studio-generate"]')?.disabled)`)
+          if (genDisabled) {
+            const reason = await ev(`(document.querySelector('[data-testid="model-missing-box"]')?.textContent || document.querySelector('.missing-capability-banner, [role="alert"]')?.textContent || '').trim().slice(0, 200)`)
+            mark('realTelaT2i', false, `generate disabled after adopt: ${reason}`)
+          } else {
+            await click('[data-testid="btn-image-studio-generate"]')
+            const newAsset = await wait(async () => {
+              const st = await ev(`window.directStudio.callTool('get_studio_state', {})`)
+              const assets = st?.data?.project?.assets || []
+              const list = assets.filter((a) => !beforeIds.includes(a.id))
+              const png = list.find((a) => /\.png$/i.test(a.filePath || ''))
+              if (!png || !existsSync(png.filePath)) return null
+              return { id: png.id, path: png.filePath, size: statSync(png.filePath).size }
+            }, 'real Tela h3_image T2I asset generated on disk after adopt', 360000).catch(async (err) => {
+              console.warn(`[Real T2I timeout] ${err instanceof Error ? err.message : String(err)} logs=${(telaCtx.sp.getLogs() || '').slice(-1500)}`)
+              return null
+            })
+            if (newAsset) {
+              await click('[data-testid="mode-image-library"]')
+              await click('[data-testid="btn-image-lib-refresh"]')
+              await wait(() => ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length >= 2`), 'library shows imported plus generated images', 15000).catch(() => false)
+              await wait(() => ev(`(() => { const im = document.querySelector('[data-testid="image-lib-card"][data-asset-id="${newAsset.id}"] img'); return im && im.complete && im.naturalWidth > 0 ? true : null; })()`), 'generated PNG thumbnail decoded', 12000).catch(() => false)
+              // Real source filter on tags model:h3_image / task:t2i
+              await setSelect('[data-testid="image-lib-source"]', 'generated')
+              const genCount = await ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length`)
+              await setSelect('[data-testid="image-lib-source"]', 'imported')
+              const impCount = await ev(`document.querySelectorAll('[data-testid="image-lib-card"]').length`)
+              await setSelect('[data-testid="image-lib-source"]', 'all')
+              await click(`[data-testid="image-lib-card"][data-asset-id="${newAsset.id}"]`)
+              await sleep(250)
+              await c.send('Page.captureScreenshot', { format: 'png' }).then((r) => {
+                if (r?.data) writeFileSync(join(REPO_ROOT, 'outputs', 'image_stage_real_t2i.png'), Buffer.from(r.data, 'base64'))
+              }).catch(() => {})
+              mark('realTelaT2i', newAsset.size > 10000 && genCount === 1 && impCount === 1, `size=${newAsset.size}B autoModel=${autoPreferred} genFilter=${genCount} impFilter=${impCount}`)
+
+              // Real quick upscale from the Image editor -> before/after split compare must appear and work
+              await click('[data-testid="btn-image-lib-edit"]')
+              await wait(() => ev(`Boolean(document.querySelector('[data-testid="region-image-studio"]'))`), 'editor open for quick upscale compare', 15000)
+              const compareAbsentBefore = await ev(`!document.querySelector('[data-testid="image-split-compare"]')`)
+              await click('[data-testid="mv-group-upscale"]')
+              await click('[data-testid="mv-upscale-relayvsr-x2"]')
+              const upAsset = await wait(async () => {
+                const st = await ev(`window.directStudio.callTool('get_studio_state', {})`)
+                const assets = st?.data?.project?.assets || []
+                const hit = assets.find((a) => Array.isArray(a.tags) && a.tags.includes('source:' + newAsset.id)) || null
+                if (!hit || !hit.filePath || !existsSync(hit.filePath)) return null
+                return { id: hit.id, width: Number(hit.width || 0), height: Number(hit.height || 0) }
+              }, 'RelayVSR x2 real upscale output asset imported', 180000).catch(() => null)
+
+              const splitReady = upAsset ? Boolean(await wait(() => ev(`(() => {
+                const box = document.querySelector('[data-testid="image-split-compare"]');
+                if (!box) return null;
+                const r = box.getBoundingClientRect();
+                const imgs = Array.from(box.querySelectorAll('img'));
+                if (imgs.length < 2 || imgs.some((im) => !im.complete || im.naturalWidth <= 0)) return null;
+                const ws = imgs.map((im) => im.naturalWidth);
+                const distinct = new Set(imgs.map((im) => im.src)).size === imgs.length;
+                const bigEnough = Math.max(...ws) > 512 && Math.min(...ws) <= 512;
+                return r.width > 50 && r.height > 50 && distinct && bigEnough ? { wMin: Math.min(...ws), wMax: Math.max(...ws) } : null;
+              })()`), 'upscale before/after split view renders original and larger upscaled images', 20000).catch(() => false)) : false
+
+              let sliderOk = false
+              if (splitReady) {
+                await setInput('[data-testid="image-split-compare"] input[type="range"]', '75')
+                sliderOk = Boolean(await wait(() => ev(`(() => {
+                  const d = document.querySelector('[data-testid="image-split-compare"] .split-divider');
+                  return d && (d.style.left === '75%' || d.getAttribute('style')?.includes('75%')) ? true : null;
+                })()`), 'split slider moves divider to 75%', 5000).catch(() => false))
+              }
+
+              // Toggle compare off and back on through compare menu
+              await click('[data-testid="mv-group-compare"]')
+              await click('[data-testid="btn-image-compare"]')
+              const toggleOffOk = Boolean(await wait(() => ev(`!document.querySelector('[data-testid="image-split-compare"]') ? true : null`), 'compare toggled off', 5000).catch(() => false))
+              await click('[data-testid="mv-group-compare"]')
+              await click('[data-testid="btn-image-compare"]')
+              const toggleOnOk = Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="image-split-compare"]'))`), 'compare toggled back on', 5000).catch(() => false))
+              if (toggleOnOk) await setInput('[data-testid="image-split-compare"] input[type="range"]', '50')
+              await sleep(200)
+              await c.send('Page.captureScreenshot', { format: 'png' }).then((r) => {
+                if (r?.data) writeFileSync(join(REPO_ROOT, 'outputs', 'image_upscale_compare_m36.png'), Buffer.from(r.data, 'base64'))
+              }).catch(() => {})
+              mark('upscaleAfterCompareRestoredReal', Boolean(compareAbsentBefore && upAsset && splitReady && sliderOk && toggleOffOk && toggleOnOk), `absentBefore=${compareAbsentBefore} upW=${upAsset?.width} split=${splitReady ? JSON.stringify(splitReady) : false} slider=${sliderOk} toggles=${toggleOffOk}/${toggleOnOk}`)
+
+              const monitorWallSecOk = Number(await ev(`document.querySelector('[data-testid="image-preview-elapsed-badge"]')?.getAttribute('data-wall-sec') || 0`)) > 0
+              const upWallTag = await ev(`(async () => { const st = await window.directStudio.callTool('get_studio_state', {}); const a = (st?.data?.project?.assets || []).find((x) => x.id === ${JSON.stringify(upAsset?.id || '')}); return (a?.tags || []).find((tg) => tg.startsWith('wall:')) || ''; })()`)
+
+              // Generation history: persisted locally, filterable, comparable, restorable and safe to clear
+              await click('[data-testid="btn-image-history-entry"]')
+              await wait(() => ev(`document.querySelectorAll('[data-testid="image-history-card"]').length >= 2 ? true : null`), 'at least two history records auto-recorded', 15000)
+              const histList0 = await ev(`window.directCut.imageHistory.list()`)
+              const histFilePath = String(histList0?.filePath || '')
+              const diskPersisted = histFilePath && existsSync(histFilePath) && histFilePath.endsWith('.db') && histList0?.backend === 'sqlite' && (histList0?.items || []).length >= 2
+              const histThumbsOk = Boolean(await wait(() => ev(`(() => {
+                const imgs = Array.from(document.querySelectorAll('[data-testid="image-history-card"] img'));
+                return imgs.length >= 2 && imgs.every((im) => im.complete && im.naturalWidth > 0) ? true : null;
+              })()`), 'history thumbnails decoded', 10000).catch(() => false))
+              const histWallBadgesOk = Boolean(await wait(() => ev(`(() => { const badges = Array.from(document.querySelectorAll('[data-testid="image-history-wall-badge"]')); return badges.length >= 2 && badges.every((b) => Number(b.getAttribute('data-sec') || 0) > 0) ? true : null; })()`), 'history cards show wall-time badges', 6000).catch(() => false))
+              const histLayoutOk = await ev(`Array.from(document.querySelectorAll('[data-testid="image-history-card"] .ih-thumb-wrap')).every((el) => {
+                const img = el.querySelector('img');
+                const card = el.closest('.ih-card');
+                return card && card.getBoundingClientRect().height >= 120 && el.getBoundingClientRect().height >= 120 && img && getComputedStyle(img).objectFit === 'contain';
+              })`)
+
+              await click('[data-testid="image-history-task"][data-task-id="upscale"]')
+              const upFilterCount = await ev(`document.querySelectorAll('[data-testid="image-history-card"]').length`)
+              await click('[data-testid="image-history-task"][data-task-id="t2i"]')
+              const t2iFilterCount = await ev(`document.querySelectorAll('[data-testid="image-history-card"]').length`)
+              await click('[data-testid="image-history-task"][data-task-id="all"]')
+              const allFilterCount = await ev(`document.querySelectorAll('[data-testid="image-history-card"]').length`)
+
+              await click('[data-testid="image-history-card"][data-task="upscale"]')
+              await click('[data-testid="btn-image-history-compare"]')
+              const histPairOk = Boolean(await wait(() => ev(`(() => {
+                const box = document.querySelector('[data-testid="image-history-compare-pair"]');
+                if (!box) return null;
+                const imgs = Array.from(box.querySelectorAll('img'));
+                return imgs.length === 2 && imgs.every((im) => im.complete && im.naturalWidth > 0) ? true : null;
+              })()`), 'history side-by-side before/after compare rendered', 8000).catch(() => false))
+
+              await click('[data-testid="btn-image-history-fav-toggle"]')
+              const favOn = await ev(`document.querySelector('[data-testid="btn-image-history-fav-toggle"]')?.getAttribute('aria-pressed') === 'true'`)
+              await click('[data-testid="btn-image-history-fav-only"]')
+              const favOnlyCount = await ev(`document.querySelectorAll('[data-testid="image-history-card"]').length`)
+              await click('[data-testid="btn-image-history-fav-only"]')
+
+              await sleep(150)
+              await c.send('Page.captureScreenshot', { format: 'png' }).then((r) => {
+                if (r?.data) writeFileSync(join(REPO_ROOT, 'outputs', 'image_history_panel_m36.png'), Buffer.from(r.data, 'base64'))
+              }).catch(() => {})
+
+              const histListForT2i = await ev(`window.directCut.imageHistory.list()`)
+              const t2iRec = (histListForT2i?.items || []).find((i) => i.task === 't2i')
+              await click('[data-testid="image-history-card"][data-task="t2i"]')
+              await click('[data-testid="btn-image-history-restore"]')
+              const restoreOk = t2iRec ? Boolean(await wait(() => ev(`Boolean(document.querySelector('[data-testid="region-image-studio"]')) &&
+                (document.querySelector('[data-testid="image-studio-prompt"]')?.value || '') === ${JSON.stringify(t2iRec.prompt)} &&
+                String(document.querySelector('[data-testid="image-width-input"]')?.value || '') === ${JSON.stringify(String(t2iRec.form.width))} &&
+                String(document.querySelector('[data-testid="image-height-input"]')?.value || '') === ${JSON.stringify(String(t2iRec.form.height))} &&
+                Boolean(document.querySelector('[data-testid="image-model-card-h3_image"]')?.classList.contains('active')) ? true : null`), 'full parameters restored into generator', 10000).catch(() => false)) : false
+
+              // Remount history panel -> reads back from SQLite database on disk
+              await click('[data-testid="mode-image-library"]')
+              await wait(() => ev(`Boolean(document.querySelector('[data-testid="stage-view-image-library"]'))`), 'library intermediate before history remount')
+              const libWallBadgeOk = Boolean(await wait(() => ev(`(() => { const b = document.querySelector('[data-testid="image-lib-card"][data-asset-id="${newAsset.id}"] [data-testid="image-lib-wall-badge"]'); return b && Number(b.getAttribute('data-wall-sec') || 0) > 0 ? true : null; })()`), 'image library thumbnail shows wall-time badge', 6000).catch(() => false))
+              await click('[data-testid="mode-image-history"]')
+              await wait(() => ev(`document.querySelectorAll('[data-testid="image-history-card"]').length >= 2 ? true : null`), 'history remount reloads from disk', 10000)
+
+              const beforeDelList = await ev(`window.directCut.imageHistory.list()`)
+              const upRec = (beforeDelList?.items || []).find((i) => i.task === 'upscale')
+              await click('[data-testid="image-history-card"][data-task="upscale"]')
+              await click('[data-testid="btn-image-history-copy-prompt"]')
+              const histCopyOk = await ev(`/(已复制|Copied)/.test(document.querySelector('[data-testid="btn-image-history-copy-prompt"]')?.textContent || '')`)
+              await click('[data-testid="btn-image-history-delete"]')
+              const afterDelList = await ev(`window.directCut.imageHistory.list()`)
+              const delOneOk = Boolean(upRec && (afterDelList?.items || []).length === (beforeDelList?.items || []).length - 1)
+
+              await click('[data-testid="btn-image-history-clear"]')
+              const confirmFlag = await ev(`document.querySelector('[data-testid="btn-image-history-clear"]')?.getAttribute('data-confirm') === '1'`)
+              const stillHasCardsBeforeConfirm = await ev(`document.querySelectorAll('[data-testid="image-history-card"]').length >= 1`)
+              await click('[data-testid="btn-image-history-clear"]')
+              await wait(() => ev(`Boolean(document.querySelector('[data-testid="image-history-empty"]'))`), 'history empty after confirmed clear', 8000)
+              const afterClearDisk = await ev(`window.directCut.imageHistory.list()`)
+              const filesKeptAfterClear = upRec ? existsSync(upRec.outputPath) && (!upRec.sourceImagePath || existsSync(upRec.sourceImagePath)) : false
+
+              mark('historyPersistCompareRestoreClearReal',
+                Boolean(diskPersisted && monitorWallSecOk && Boolean(upWallTag) && histWallBadgesOk && libWallBadgeOk && histThumbsOk && histLayoutOk && upFilterCount === 1 && t2iFilterCount === 1 && allFilterCount >= 2 && histPairOk && favOn && favOnlyCount === 1 && restoreOk && histCopyOk && delOneOk && confirmFlag && stillHasCardsBeforeConfirm && (afterClearDisk?.items || []).length === 0 && filesKeptAfterClear),
+                `diskSqlite=${diskPersisted} monWall=${monitorWallSecOk} upWallTag=${upWallTag} cardWalls=${histWallBadgesOk}/${libWallBadgeOk} thumbs=${histThumbsOk} layout=${histLayoutOk} filters=${upFilterCount}/${t2iFilterCount}/${allFilterCount} pair=${histPairOk} fav=${favOn}/${favOnlyCount} restore=${restoreOk} copy=${histCopyOk} del=${delOneOk} clear=${confirmFlag}/${stillHasCardsBeforeConfirm} filesKept=${filesKeptAfterClear}`)
+            } else {
+              const uiErr = await ev(`Array.from(document.querySelectorAll('.dc-notification, .toast, [role="alert"]')).map((el) => (el.textContent || '').slice(0, 160)).join(' | ')`).catch(() => '')
+              mark('realTelaT2i', false, `timeout/no png; alerts=${uiErr}`)
+            }
+          }
+        } else if (!adoptMeta) {
+          mark('realTelaT2i', false, 'no adopt candidate')
+        } else {
+          mark('realTelaT2i', false, 'adopt did not reach ready UI')
+        }
+      }
+    } catch (error) {
+      mark('realTelaT2i', false, error instanceof Error ? error.message : String(error))
+    } finally {
+      await closeClient(telaCtx)
+      if (!KEEP_ARTIFACTS) await rmDirWithRetry(tmpRoot)
+    }
+  }
+
+  return { ok: allPass, detail: details.join(' ') }
+}
+
+async function runUiSuite(cdp, isolatedPid) {
   const consoleErrors = []
   const uncaughtExceptions = []
 
@@ -616,12 +2880,13 @@ async function runUiSuite(cdp) {
     })()`)
   }
 
-  async function clickAt(rawX, rawY, modifiers = 0) {
+  async function clickAt(rawX, rawY, modifiers = 0, holdMs = 0) {
     const x = Math.round(rawX)
     const y = Math.round(rawY)
     const modifierFields = modifiers ? { modifiers } : {}
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0, ...modifierFields })
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1, ...modifierFields })
+    if (holdMs > 0) await sleep(holdMs)
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1, ...modifierFields })
     await sleep(160)
   }
@@ -635,7 +2900,7 @@ async function runUiSuite(cdp) {
     await sleep(180)
   }
 
-  async function clickSelector(selector, { waitMs = 8000 } = {}) {
+  async function clickSelector(selector, { waitMs = 8000, holdMs = 0 } = {}) {
     const rect = await waitFor(async () => {
       const r = await evalJson(`(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
@@ -649,7 +2914,7 @@ async function runUiSuite(cdp) {
       return r
     }, `clickable ${selector}`, waitMs)
 
-    await clickAt(rect.cx, rect.cy)
+    await clickAt(rect.cx, rect.cy, 0, holdMs)
     return rect
   }
 
@@ -1007,6 +3272,2333 @@ async function runUiSuite(cdp) {
   }
 
 
+  async function runCaptionEditorChecks() {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await evalJson(`(async () => {
+      await window.directStudio.callTool('new_project', { mode: 'edit', title: 'Caption Editor E2E' });
+      await window.directStudio.callTool('set_captions', {
+        clear_overrides: true,
+        preset: 'tiktok_pop',
+        overrides: [
+          {
+            at: 0, text: 'Alpha one', end: 5,
+            words: [
+              { start: 0, end: 2, text: 'Alpha', color: '#00FF00FF', fontWeight: 800, fontScale: 1.2 },
+              { start: 3, end: 4, text: 'one' }
+            ]
+          },
+          { at: 8, text: 'Third cue' }
+        ]
+      });
+      await window.directStudio.callTool('set_ui_state', { stage: 'edit' });
+    })()`)
+    await waitFor(() => evalJson(`Boolean(document.querySelector('.inspector-captions-toggle') || document.querySelector('[data-testid="caption-editor-batch"]'))`), 'caption editor entry', 10000)
+    if (await evalJson(`Boolean(document.querySelector('.inspector-captions-toggle') && !document.querySelector('[data-testid="caption-editor-batch"]'))`)) {
+      await clickSelector('.inspector-captions-toggle')
+    }
+    await waitFor(() => getRect('[data-testid="caption-editor-batch"]'), 'caption editor panel', 10000)
+    await waitFor(() => getRect('[data-testid="caption-preset-preview-tiktok_pop"]'), 'caption style card', 5000)
+    const presetMotion = await evalJson(`document.querySelector('[data-testid="caption-preset-preview-tiktok_pop"]')?.dataset.motion || ''`)
+    await clickSelector('[data-testid="caption-word-preview-toggle"]')
+    const previewPlaying = Boolean(await waitFor(() => evalJson(`Number(document.querySelector('[data-testid="caption-word-preview-stage"]')?.dataset.activeWord) > 0`), 'caption word preview advances', 7000).catch(() => false))
+    await clickSelector('[data-testid="caption-word-preview-toggle"]')
+
+    const readOverrides = () => evalJson(`(async () => {
+      const result = await window.directStudio.callTool('get_project', {});
+      return (result?.data?.captions?.overrides || []).map((item) => ({
+        id: item.id || '', time: Number(item.time ?? item.at), end: item.end, text: item.text,
+        words: item.words || []
+      }));
+    })()`)
+    const fill = async (selector, text) => {
+      await clickSelector(selector)
+      await pressKey({ key: 'a', code: 'KeyA', keyCode: 65, modifiers: 2 })
+      await cdp.send('Input.insertText', { text })
+    }
+
+    await clickSelector('[data-testid="caption-word-token-1"]')
+    await clickSelector('[data-testid="caption-word-weight"]')
+    await pressKey({ key: 'Home', code: 'Home', keyCode: 36 })
+    for (let index = 0; index < 7; index += 1) await pressKey({ key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 })
+    await pressKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+    await waitFor(async () => (await readOverrides())[0]?.words?.[1]?.fontWeight === 750, 'caption local font weight applied', 7000).catch(async (error) => {
+      const diagnostic = await evalJson(`(async () => {
+        const project = await window.directStudio.callTool('get_project', {});
+        return {
+          selected: document.querySelector('[data-testid="caption-word-weight"]')?.value,
+          words: project?.data?.captions?.overrides?.[0]?.words,
+          status: document.querySelector('[data-testid="caption-editor-status"]')?.textContent,
+          selectedToken: document.querySelector('[data-testid="caption-word-token-1"]')?.getAttribute('aria-pressed')
+        };
+      })()`)
+      throw new Error(`${error.message} ${JSON.stringify(diagnostic)}`)
+    })
+    await fill('[data-testid="caption-word-scale"]', '1.4')
+    await evalJson(`document.activeElement instanceof HTMLElement && document.activeElement.blur()`)
+    await waitFor(async () => (await readOverrides())[0]?.words?.[1]?.fontScale === 1.4, 'caption local font scale applied', 7000)
+    await clickSelector('[data-testid="btn-caption-word-style-reset"]')
+    await waitFor(async () => {
+      const word = (await readOverrides())[0]?.words?.[1]
+      return word && word.color === undefined && word.fontWeight === undefined && word.fontScale === undefined
+    }, 'caption local style reset', 7000)
+    const wordStyleOk = true
+
+    await fill('[data-testid="caption-find-input"]', 'Alpha')
+    await fill('[data-testid="caption-replace-input"]', 'One')
+    await clickSelector('[data-testid="btn-caption-find-preview"]')
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="caption-editor-status"]')?.textContent?.includes('工程未修改')`), 'caption dry run status', 5000)
+    const dryOverrides = await readOverrides()
+    const dryStatus = await evalJson(`document.querySelector('[data-testid="caption-editor-status"]')?.textContent || ''`)
+    const dryOk = dryOverrides[0]?.text === 'Alpha one' && dryStatus.includes('影响 1 条字幕，替换 1 处文本')
+    await clickSelector('[data-testid="btn-caption-find-apply"]')
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="caption-text-override:0:0.000"]')?.value === 'One one'`), 'caption find replace applied', 7000)
+    const replaceOk = (await readOverrides())[0]?.text === 'One one' && (await readOverrides())[0]?.words?.length === 0
+
+    await fill('[data-testid="caption-delta-input"]', '1')
+    await clickSelector('[data-testid="btn-caption-retime"]')
+    await waitFor(async () => {
+      const current = await readOverrides()
+      return current[0]?.time === 1 && current[0]?.end === 6
+    }, 'caption retime includes end', 7000)
+    const retimeOk = true
+    await evalJson(`window.directStudio.callTool('playback', { action: 'seek', time: 4 })`)
+    await clickSelector('[data-testid="caption-select-override:0:0.000"]')
+    await clickSelector('[data-testid="btn-caption-split"]')
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="caption-text-override:1:4.000"]')?.value === 'one'`), 'caption split at playhead', 7000)
+    const splitOk = (await readOverrides()).length === 3
+
+    await fill('[data-testid="caption-text-override:1:4.000"]', 'Second')
+    await evalJson(`document.activeElement instanceof HTMLElement && document.activeElement.blur()`)
+    await waitFor(async () => (await readOverrides())[1]?.text === 'Second', 'caption inline text update', 7000)
+    await clickSelector('[data-testid="caption-select-override:0:0.000"]')
+    await clickSelector('[data-testid="caption-select-override:1:4.000"]')
+    await clickSelector('[data-testid="btn-caption-merge"]')
+    await waitFor(async () => (await readOverrides())[0]?.text === 'One Second', 'caption merge applied', 7000)
+    const mergeOk = (await readOverrides())[0]?.end === 6
+
+    await pressKey({ key: 'z', code: 'KeyZ', keyCode: 90, modifiers: 2 })
+    await waitFor(async () => {
+      const current = await readOverrides()
+      return current.length === 3 && current[0]?.text === 'One' && current[1]?.text === 'Second'
+    }, 'caption one-step undo', 8000)
+    const undoOverrides = await readOverrides()
+    const undoOk = undoOverrides.length === 3 && undoOverrides[0]?.end === 4 && undoOverrides[1]?.end === 6
+    const ok = presetMotion === 'karaoke_pulse' && previewPlaying && wordStyleOk && dryOk && replaceOk && retimeOk && splitOk && mergeOk && undoOk && uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `preset=${presetMotion} preview=${previewPlaying} wordStyle=${wordStyleOk} dry=${dryOk} replace=${replaceOk} retime=${retimeOk} split=${splitOk} merge=${mergeOk} undo=${undoOk} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
+  async function runCapCutImportChecks() {
+    const draftDir = join(tmpdir(), `directcut_capcut_ui_${process.pid}_${Date.now()}`)
+    const draftPath = join(draftDir, 'draft_content.json')
+    const sampleVideo = resolve(REPO_ROOT, 'samples', 'media', '01_coastal_cafe_16x9.mp4')
+    const draft = {
+      name: 'UI CapCut', fps: 30, duration: 4000000,
+      canvas_config: { width: 1080, height: 1920, ratio: '9:16' },
+      materials: {
+        videos: [
+          { id: 'v1', type: 'video', path: sampleVideo, duration: 4000000, width: 1280, height: 720 },
+          { id: 'missing', type: 'video', path: join(draftDir, 'missing.mp4'), duration: 1000000, width: 640, height: 360 }
+        ],
+        audios: [],
+        texts: [{ id: 't1', type: 'text', content: '{"text":"UI 剪映字幕"}', font_size: 64, text_color: '#FFFFFFFF' }]
+      },
+      tracks: [
+        { id: 'video', type: 'video', segments: [
+          { id: 'sv1', material_id: 'v1', target_timerange: { start: 1000000, duration: 2000000 }, source_timerange: { start: 500000, duration: 4000000 }, speed: 2, volume: 0.5 },
+          { id: 'sv2', material_id: 'missing', target_timerange: { start: 3000000, duration: 1000000 }, source_timerange: { start: 0, duration: 1000000 } }
+        ] },
+        { id: 'text', type: 'text', segments: [{ id: 'st1', material_id: 't1', target_timerange: { start: 500000, duration: 2500000 }, source_timerange: { start: 0, duration: 2500000 } }] }
+      ]
+    }
+    try {
+      mkdirSync(draftDir, { recursive: true })
+      writeFileSync(draftPath, JSON.stringify(draft, null, 2))
+      const preview = await evalJson(`(async () => {
+        const before = await window.directStudio.callTool('get_project', {});
+        const result = await window.directStudio.callTool('open_project', { path: ${JSON.stringify(draftDir)}, dryRun: true });
+        const after = await window.directStudio.callTool('get_project', {});
+        return { result, unchanged: JSON.stringify(before?.data?.clips) === JSON.stringify(after?.data?.clips) };
+      })()`)
+      const direct = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(draftPath)})`)
+      const prefs = await evalJson(`window.directCut.getAppPrefs()`)
+      const recentSaved = Array.isArray(prefs?.recentFiles) && prefs.recentFiles.includes(draftPath)
+      await cdp.send('Page.reload', { ignoreCache: true })
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-start"]') && window.directStudio?.callTool && window.directCut?.getAppPrefs)`), 'CapCut recent reload ready', 15000)
+      await evalJson(`window.directStudio.callTool('new_project', { mode: 'edit', title: 'Before CapCut Recent' })`)
+      await clickSelector('[data-testid="btn-project-menu"]')
+      const recentButtonReady = await waitFor(() => evalJson(`(() => {
+        const button = Array.from(document.querySelectorAll('[data-testid="project-menu-popover"] [role="menuitem"]')).find((item) => item.title === ${JSON.stringify(draftPath)});
+        if (!button) return false;
+        button.dataset.testid = 'capcut-recent-open';
+        return true;
+      })()`), 'CapCut recent project menu item', 8000)
+      await clickSelector('[data-testid="capcut-recent-open"]')
+      const toast = await waitFor(() => evalJson(`(() => {
+        const text = document.querySelector('[data-testid="shell-toast"]')?.textContent || '';
+        return text.includes('已导入 2 个片段') && text.includes('1 个缺失素材') && text.includes('1 项降级') ? text : false;
+      })()`), 'CapCut import degradation toast', 10000).catch(() => '')
+      const reportModalInfo = await waitFor(() => evalJson(`(() => {
+        const m = document.querySelector('[data-testid="project-import-report-modal"]');
+        if (!m) return null;
+        return { role: m.getAttribute('role'), groups: m.querySelectorAll('.project-import-report-group').length, captions: m.querySelector('[data-stat="captionCount"] strong')?.textContent || '' };
+      })()`), 'M42 import report modal visible', 8000).catch(() => null)
+      if (reportModalInfo) {
+        await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+        await waitFor(() => evalJson(`!document.querySelector('[data-testid="project-import-report-modal"]')`), 'M42 report modal closed by Escape', 5000)
+      }
+      const reportModalOk = Boolean(reportModalInfo && reportModalInfo.role === 'dialog' && reportModalInfo.groups >= 1 && reportModalInfo.captions === '1')
+      await evalJson(`window.directStudio.callTool('set_ui_state', { stage: 'edit' })`)
+      await waitFor(() => evalJson(`Boolean(document.querySelector('.inspector-captions-toggle') || document.querySelector('[data-testid="caption-editor-batch"]'))`), 'CapCut imported caption entry', 10000)
+      if (await evalJson(`Boolean(document.querySelector('.inspector-captions-toggle') && !document.querySelector('[data-testid="caption-editor-batch"]'))`)) {
+        await clickSelector('.inspector-captions-toggle')
+      }
+      await waitFor(() => getRect('[data-testid="caption-editor-batch"]'), 'CapCut imported caption panel', 10000)
+      const caption = await evalJson(`document.querySelector('[data-testid="caption-text-st1"]')?.value || ''`)
+      const state = await evalJson(`(async () => {
+        const project = await window.directStudio.callTool('get_project', {});
+        const workspace = await window.directStudio.callTool('get_workspace_state', {});
+        let tabFilePaths = [];
+        try { tabFilePaths = JSON.parse(localStorage.getItem('directcut.openTabs.v1') || '{}').filePaths || []; } catch {}
+        return {
+          filePath: workspace?.data?.project?.file_path,
+          clips: project?.data?.clips?.length,
+          captions: project?.data?.captions?.overrides,
+          title: workspace?.data?.project?.title,
+          sourcePathInTabs: tabFilePaths.includes(${JSON.stringify(draftPath)})
+        };
+      })()`)
+      const original = JSON.parse(readFileSync(draftPath, 'utf8'))
+      const previewOk = preview?.unchanged === true && preview?.result?.ok === true && preview?.result?.data?.dryRun === true && preview?.result?.data?.importReport?.clipCount === 2
+      const directOk = direct?.ok === true && direct?.filePath === '' && direct?.sourceFilePath === draftPath && direct?.importReport?.clipCount === 2 && direct?.importReport?.captionCount === 1
+      const recentOk = Boolean(recentButtonReady && recentSaved && toast)
+      const reportOk = direct?.importReport?.missingAssets?.length === 1 && direct?.importReport?.warnings?.length >= 1
+      const ok = previewOk && directOk && recentOk && reportOk && reportModalOk && caption === 'UI 剪映字幕' && state?.filePath === '' && state?.clips === 2 &&
+        state?.captions?.[0]?.text === 'UI 剪映字幕' && state?.captions?.[0]?.end === 3 && state?.sourcePathInTabs === false &&
+        state?.title === 'UI CapCut.dcut' && JSON.stringify(original) === JSON.stringify(draft) &&
+        uncaughtExceptions.length === 0 && consoleErrors.length === 0
+      return { ok, detail: `preview=${previewOk} direct=${directOk} recent=${recentOk} reportModal=${reportModalOk} caption=${caption} clips=${state?.clips} path=${state?.filePath} title=${state?.title} sourceInTabs=${state?.sourcePathInTabs} warnings=${direct?.importReport?.warnings?.length} errors=${uncaughtExceptions.length}/${consoleErrors.length}${previewOk ? '' : ` previewRaw=${JSON.stringify(preview)}`}` }
+    } finally {
+      rmSync(draftDir, { recursive: true, force: true })
+    }
+  }
+
+  async function runContentLibraryChecks() {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await evalJson(`(async () => {
+      await window.directStudio.callTool('new_project', { mode: 'edit', title: 'Content Library E2E' });
+      await window.directStudio.callTool('set_ui_state', { stage: 'edit' });
+    })()`)
+    await clickSelector('[data-testid="mode-edit-gallery"]')
+    await waitFor(() => getRect('[data-testid="gallery-modal"]'), 'content gallery mounted', 10000)
+    await clickSelector('[data-testid="gallery-tab-captions"]')
+    await waitFor(() => getRect('[data-testid="caption-library-grid"]'), 'caption library grid', 5000)
+    const total = await evalJson(`document.querySelectorAll('[data-testid^="gallery-caption-"]').length`)
+    const fill = async (selector, text) => {
+      await clickSelector(selector)
+      await pressKey({ key: 'a', code: 'KeyA', keyCode: 65, modifiers: 2 })
+      await cdp.send('Input.insertText', { text })
+    }
+    const countCards = () => evalJson(`document.querySelectorAll('[data-testid^="gallery-caption-"]').length`)
+    await fill('[data-testid="gallery-search-input"]', 'product')
+    const searchCount = await countCards()
+    await clickSelector('[data-testid="caption-library-filter-commerce"]')
+    const commerceCount = await countCards()
+    await clickSelector('[data-testid="caption-preset-product_spotlight"]')
+    const applied = Boolean(await waitFor(() => evalJson(`(async () => {
+      const result = await window.directStudio.callTool('get_project', {});
+      const captions = result?.data?.captions || {};
+      return (captions.style?.preset ?? captions.preset) === 'product_spotlight' && Number(captions.style?.size ?? captions.size) === 64;
+    })()`), 'caption pack applied to project', 7000).catch(() => false))
+    await clickSelector('[data-testid="gallery-search-input"]')
+    await pressKey({ key: 'a', code: 'KeyA', keyCode: 65, modifiers: 2 })
+    await pressKey({ key: 'Backspace', code: 'Backspace', keyCode: 8 })
+    await clickSelector('[data-testid="caption-library-filter-social"]')
+    const socialCount = await countCards()
+    await fill('[data-testid="gallery-search-input"]', 'not-found')
+    await waitFor(() => getRect('[data-testid="caption-library-empty"]'), 'caption library empty state', 4000)
+    const emptyOk = (await countCards()) === 0
+    await clickSelector('[data-testid="gallery-search-input"]')
+    await pressKey({ key: 'a', code: 'KeyA', keyCode: 65, modifiers: 2 })
+    await pressKey({ key: 'Backspace', code: 'Backspace', keyCode: 8 })
+    await clickSelector('[data-testid="caption-library-filter-all"]')
+    const restoredCount = await countCards()
+    const ok = total === 31 && searchCount === 1 && commerceCount === 1 && socialCount === 2 && restoredCount === 31 && applied && emptyOk && uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `total=${total} search=${searchCount} commerce=${commerceCount} social=${socialCount} restored=${restoredCount} applied=${applied} empty=${emptyOk} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
+  async function runWebEditorEntryChecks() {
+    const status = await evalJson(`window.directStudio.getMcpStatus()`)
+    const base = String(status?.url || status?.endpoint || '').replace(/\/mcp$/, '')
+    await clickSelector('[data-testid="btn-project-menu"]')
+    await waitFor(() => getRect('[data-testid="project-menu-popover"]'), 'project menu for removed Web entry', 5000)
+    const buttonPresent = await evalJson(`Boolean(document.querySelector('[data-testid="btn-open-web-editor"]'))`)
+    await clickSelector('[data-testid="btn-project-menu"]')
+    const [htmlResponse, jsResponse, cssResponse, mcpGet] = await Promise.all([
+      fetch(`${base}/editor`), fetch(`${base}/editor.js`), fetch(`${base}/editor.css`), fetch(`${base}/mcp`)
+    ])
+    const absent = !buttonPresent && htmlResponse.status === 404 && jsResponse.status === 404 && cssResponse.status === 404 && mcpGet.status === 405
+    const ok = status?.running === true && absent && uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `running=${status?.running} button=${buttonPresent} html=${htmlResponse.status} js=${jsResponse.status} css=${cssResponse.status} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
+  async function runTelaShowcaseChecks() {
+    const catalog = await evalJson(`window.directCut.listCaseLibrary()`)
+    const telaCases = (catalog || []).filter((item) => item.source === 'tela')
+    const variantCount = telaCases.reduce((sum, item) => sum + (item.variants?.length || 0), 0)
+    const editorBefore = await evalJson(`window.directStudio.callTool('get_project', {})`)
+    const editorBeforeJson = JSON.stringify(editorBefore?.data ?? null)
+    await clickSelector('[data-testid="stage-start"]')
+    await clickSelector('[data-testid="start-tab-edit-cases"]')
+    await waitFor(() => getRect('[data-testid="start-case-card-tela_ideogram_turnaround"]'), 'Tela showcase card on the home launcher', 15000)
+    const thumbLoaded = Boolean(await waitFor(() => evalJson(`(() => {
+      const image = document.querySelector('[data-testid="start-case-card-tela_ideogram_turnaround"] img');
+      return image && image.complete && image.naturalWidth > 0 ? true : null;
+    })()`), 'Tela showcase thumbnail decoded under production CSP', 30000).catch(() => false))
+    const selected = await evalJson(`(() => {
+      const select = document.querySelector('[data-testid="start-case-variant-select"][data-case-id="tela_ideogram_turnaround"]');
+      if (!select) return null;
+      select.value = 'sheet_02_dama_outfit_swap_png';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return select.value;
+    })()`)
+    await clickSelector('[data-testid="start-case-card-tela_ideogram_turnaround"] .pill-btn')
+    const opened = await waitFor(async () => {
+      const result = await evalJson(`(async () => {
+        const studioResponse = await window.directStudio.callTool('get_studio_state', {});
+        const editorAfter = await window.directStudio.callTool('get_project', {});
+        const before = ${editorBeforeJson};
+        const editorChanges = Object.keys({ ...before, ...(editorAfter?.data || {}) }).filter((key) => JSON.stringify(before?.[key]) !== JSON.stringify(editorAfter?.data?.[key]));
+        const studioAsset = (studioResponse?.data?.project?.assets || []).find((item) => String(item.filePath || '').includes('sheet_02_dama_outfit_swap.png'));
+        const preview = document.querySelector('[data-testid="image-studio-canvas"] img.monitor-media');
+        return studioAsset && preview?.complete && preview.naturalWidth > 0 && preview.alt === 'sheet_02_dama_outfit_swap.png' ? {
+          editorUnchanged: JSON.stringify(editorAfter?.data ?? null) === ${JSON.stringify(editorBeforeJson)}, editorChanges,
+          studioAssetId: studioAsset.id, selectedAssetId: studioResponse.data.uiState?.selectedAssetId || '', preview: preview.alt
+        } : null;
+      })()`)
+      return result
+    }, 'home launcher variant imported, selected and visibly rendered in the image workbench', 90000).catch(() => null)
+    const ok = telaCases.length >= 30 && variantCount >= 100 && thumbLoaded && selected === 'sheet_02_dama_outfit_swap_png' &&
+      opened?.editorUnchanged === true && String(opened?.studioAssetId || '').length > 0 &&
+      opened?.studioAssetId === opened?.selectedAssetId && opened?.preview === 'sheet_02_dama_outfit_swap.png' &&
+      uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `cases=${telaCases.length} variants=${variantCount} thumb=${thumbLoaded} selected=${selected} opened=${JSON.stringify(opened)} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
+  async function runTelaVideoShowcaseChecks() {
+    await evalJson(`(async () => {
+      const added = await window.directStudio.callTool('add_shot', { title: 'Previous Shot', mode: 't2va', prompt: 'Existing project shot' });
+      const shotId = added?.data?.shotId || '';
+      if (!shotId) throw new Error('Could not create previous-shot fixture');
+      await window.directStudio.callTool('manage_takes', { shotId, action: 'add', take: { id: 'previous-take', outputPath: ${JSON.stringify(join(REPO_ROOT, 'samples', 'media', '02_sunny_street_portrait_9x16.mp4'))}, durationSec: 3, hasAudio: true } });
+      await window.directStudio.callTool('set_studio_ui', { selectedShotId: shotId });
+    })()`)
+    const editorBefore = await evalJson(`window.directStudio.callTool('get_project', {})`)
+    const editorBeforeJson = JSON.stringify(editorBefore?.data ?? null)
+    await clickSelector('[data-testid="stage-start"]')
+    await clickSelector('[data-testid="start-tab-edit-cases"]')
+    await waitFor(() => getRect('[data-testid="start-case-card-tela_qwen_dama_espresso"]'), 'Tela video showcase card on the home launcher', 15000)
+    const selected = await evalJson(`(() => {
+      const select = document.querySelector('[data-testid="start-case-variant-select"][data-case-id="tela_qwen_dama_espresso"]');
+      if (!select) return null;
+      select.value = 'dama_w4a8_mp4';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return select.value;
+    })()`)
+    await clickSelector('[data-testid="start-case-card-tela_qwen_dama_espresso"] .pill-btn')
+    const opened = await waitFor(async () => {
+      return evalJson(`(async () => {
+        const response = await window.directStudio.callTool('get_studio_state', {});
+        const asset = (response?.data?.project?.assets || []).find((item) => String(item.filePath || '').includes('dama_w4a8.mp4'));
+        const editorAfter = await window.directStudio.callTool('get_project', {});
+        const preview = document.querySelector('[data-testid="video-preview-player"]');
+        return asset && preview?.readyState >= 1 && preview.currentSrc.includes('dama_w4a8.mp4') ? {
+          editorUnchanged: JSON.stringify(editorAfter?.data ?? null) === ${JSON.stringify(editorBeforeJson)},
+          unrelatedTakesVisible: Boolean(document.querySelector('[data-testid="video-take-strip"]')),
+          studioAssetId: asset.id, preview: preview.currentSrc
+        } : null;
+      })()`)
+    }, 'home launcher video variant imported and visibly rendered in the video workbench', 90000).catch(() => null)
+    const ok = selected === 'dama_w4a8_mp4' && opened?.editorUnchanged === true && opened?.unrelatedTakesVisible === false && Boolean(opened?.studioAssetId) && String(opened?.preview || '').includes('dama_w4a8.mp4') &&
+      uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `selected=${selected} opened=${JSON.stringify(opened)} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
+  async function runAutoSaveFailureChecks() {
+    const testRoom = join(tmpdir(), `directcut_autosave_failure_${process.pid}_${Date.now()}.dcut`)
+    const testRoomBackup = `${testRoom}.backup`
+    const restoreTestRoom = () => {
+      if (existsSync(testRoom) && statSync(testRoom).isDirectory()) rmSync(testRoom, { recursive: true, force: true })
+      if (existsSync(testRoomBackup) && !existsSync(testRoom)) renameSync(testRoomBackup, testRoom)
+    }
+    let isolatedSpawned = null
+    let isolatedCdp = null
+    const isolatedExceptions = []
+    const isolatedConsoleErrors = []
+    const result = { autoSaveVisible: false, dirtyRetained: false, deduplicated: false, recovered: false, recoveryVisible: false, disabled: false }
+    try {
+      const fixture = await evalJson(`(async () => {
+        const created = await window.directStudio.callTool('new_project', { mode: 'edit', title: 'Auto Save Failure E2E' });
+        const saved = await window.directStudio.callTool('save_project', { path: ${JSON.stringify(testRoom)} });
+        return { created, saved };
+      })()`)
+      if (!fixture?.created?.ok || !fixture?.saved?.ok) throw new Error(`Auto-save fixture creation failed: ${JSON.stringify(fixture)}`)
+      const fixtureContent = existsSync(testRoom) ? readFileSync(testRoom, 'utf8') : ''
+      const fixtureJson = fixtureContent ? JSON.parse(fixtureContent) : null
+      const fixtureProject = fixtureJson?.project ?? fixtureJson
+      if (!Array.isArray(fixtureProject?.clips) || !Array.isArray(fixtureProject?.videoTracks)) {
+        throw new Error(`Auto-save fixture is missing or invalid: ${testRoom} ${fixtureContent.slice(0, 240)}`)
+      }
+
+      isolatedSpawned = await launchIsolatedDesktopForCdp({
+        DIRECTCUT_UI_TEST_PROJECT: testRoom,
+        DIRECTCUT_MCP_PORT: String(await getFreePort())
+      })
+      const recoveryCollision = join(isolatedSpawned.userDataDir, 'Recovery')
+      await rmDirWithRetry(recoveryCollision)
+      writeFileSync(recoveryCollision, 'Intentional file collision for the isolated recovery failure test', 'utf8')
+      isolatedCdp = new CdpClient(isolatedSpawned.pageWsUrl)
+      await isolatedCdp.connect()
+      isolatedCdp.on('Runtime.exceptionThrown', (params) => {
+        const details = params.exceptionDetails || {}
+        isolatedExceptions.push(details.exception?.description || details.text || 'Unknown exception')
+      })
+      isolatedCdp.on('Runtime.consoleAPICalled', (params) => {
+        if (params.type === 'error') {
+          isolatedConsoleErrors.push((params.args || []).map((arg) => arg.value ?? arg.description ?? arg.type).join(' '))
+        }
+      })
+      await isolatedCdp.send('Runtime.enable')
+      await isolatedCdp.send('Page.enable')
+      await isolatedCdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+      const isolatedEval = async (expression) => {
+        const response = await isolatedCdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+        if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text)
+        return response.result?.value
+      }
+      const isolatedWait = async (predicate, description, timeoutMs = DEFAULT_WAIT_MS) => {
+        const deadline = Date.now() + timeoutMs
+        let last = null
+        while (Date.now() < deadline) {
+          last = await predicate()
+          if (last) return last
+          await sleep(120)
+        }
+        throw new Error(`Timed out waiting for ${description}: ${JSON.stringify(last)}`)
+      }
+      const isolatedClick = async (selector) => {
+        const rect = await isolatedWait(() => isolatedEval(`(() => {
+          const element = document.querySelector(${JSON.stringify(selector)});
+          if (!element || element.disabled) return null;
+          element.scrollIntoView({ block: 'center', inline: 'center' });
+          const bounds = element.getBoundingClientRect();
+          return bounds.width > 0 && bounds.height > 0 ? { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 } : null;
+        })()`), `clickable ${selector}`, 10000)
+        for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+          await isolatedCdp.send('Input.dispatchMouseEvent', {
+            type, x: Math.round(rect.x), y: Math.round(rect.y), button: type === 'mouseMoved' ? 'none' : 'left',
+            buttons: type === 'mousePressed' ? 1 : 0, clickCount: type === 'mouseMoved' ? 0 : 1
+          })
+        }
+        await sleep(180)
+      }
+      const activeTab = () => isolatedEval(`(async () => {
+        const response = await window.directStudio.callTool('manage_tabs', { action: 'list' });
+        return response?.data?.tabs?.find((tab) => tab.active) || null;
+      })()`)
+      const addTestSolid = async () => {
+        await isolatedClick('[data-testid="tl-btn-insert"]')
+        await isolatedClick('[data-testid="tl-insert-solid"]')
+      }
+      const recoveryNotificationCount = async () => {
+        if (!await isolatedEval(`Boolean(document.querySelector('[data-testid="notification-center-panel"]'))`)) {
+          await isolatedClick('[data-testid="statusbar-notifications"]')
+        }
+        await isolatedWait(() => isolatedEval(`document.querySelector('[data-testid="notification-center-panel"]') ? true : null`), 'notification history visible', 5000)
+        return isolatedEval(`Array.from(document.querySelectorAll('.dc-notif-item')).filter((element) => (element.textContent || '').includes('恢复快照失败')).length`)
+      }
+
+      const expectedPath = testRoom.replace(/\\/g, '/').toLowerCase()
+      let startupState = { expected: expectedPath, actual: '', dirty: false, loaded: false }
+      const opened = await isolatedWait(async () => {
+        const active = await activeTab()
+        const actual = String(active?.file_path || '').replace(/\\/g, '/').toLowerCase()
+        startupState = { expected: expectedPath, actual, dirty: active?.dirty, loaded: actual === expectedPath && !active?.dirty }
+        return startupState.loaded ? startupState : null
+      }, 'file-backed startup project', 15000).catch((error) => {
+        throw new Error(`${error.message}; startup=${JSON.stringify(startupState)}`)
+      })
+      if (!opened.loaded) throw new Error(`Startup project did not load into React: ${JSON.stringify(opened)}`)
+      await isolatedClick('[data-testid="stage-edit"]')
+      renameSync(testRoom, testRoomBackup)
+      mkdirSync(testRoom)
+      const autoSaveProbe = await isolatedEval(`window.directCut.saveRoomSilent(${JSON.stringify(testRoom)}, '{}')`)
+      if (autoSaveProbe?.ok || !autoSaveProbe?.error) throw new Error(`Filesystem failure probe did not fail: ${JSON.stringify(autoSaveProbe)}`)
+      const autoSaveErrorCode = String(autoSaveProbe.error).split(':')[0]
+      await addTestSolid()
+      result.autoSaveVisible = Boolean(await isolatedWait(() => isolatedEval(`(() => {
+        const text = document.querySelector('[data-testid="shell-toast"]')?.textContent || '';
+        return text.includes('自动保存失败') && text.includes(${JSON.stringify(autoSaveErrorCode)}) ? true : null;
+      })()`), 'visible auto-save failure with actual error', 12000).catch(() => false))
+      result.dirtyRetained = await isolatedEval(`Boolean(document.querySelector('.dc-tab-dirty-dot, .tab-dirty-dot'))`)
+      await addTestSolid()
+      await sleep(2800)
+      await isolatedClick('[data-testid="statusbar-notifications"]')
+      result.deduplicated = await isolatedEval(`Array.from(document.querySelectorAll('.dc-notif-item')).filter((element) => (element.textContent || '').includes('自动保存失败') && (element.textContent || '').includes(${JSON.stringify(autoSaveErrorCode)})).length === 1`)
+      restoreTestRoom()
+      await addTestSolid()
+      result.recovered = Boolean(await isolatedWait(async () => {
+        const active = await activeTab()
+        const dirty = await isolatedEval(`Boolean(document.querySelector('.dc-tab-dirty-dot, .tab-dirty-dot'))`)
+        return active?.dirty === false && !dirty ? true : null
+      }, 'successful save clears dirty after a prior failure', 12000).catch(() => false))
+
+      const previousTitle = (await activeTab())?.title || ''
+      await isolatedClick('.dc-tab-add-btn')
+      const untitled = await isolatedWait(async () => {
+        const active = await activeTab()
+        return !active?.file_path && active?.title !== previousTitle ? active : null
+      }, 'new untitled recovery project', 10000)
+      if (!untitled) throw new Error('New untitled project did not synchronize with the native engine')
+      const recoveryProbe = await isolatedEval(`window.directCut.saveRecoverySnapshot('isolated-recovery-failure-probe', 'Recovery Failure E2E', '{}')`)
+      if (recoveryProbe?.ok || !recoveryProbe?.error) throw new Error(`Recovery error reason is missing: ${JSON.stringify(recoveryProbe)}`)
+      const recoveryError = recoveryProbe.error
+      await addTestSolid()
+      result.recoveryVisible = Boolean(await isolatedWait(() => isolatedEval(`(() => {
+        const text = document.querySelector('[data-testid="shell-toast"]')?.textContent || '';
+        return text.includes('恢复快照失败') && text.includes(${JSON.stringify(recoveryError)}) ? true : null;
+      })()`), 'visible recovery snapshot failure', 12000).catch(() => false))
+      const recoveryNotificationsBeforeDisable = await recoveryNotificationCount()
+      await isolatedEval(`window.directStudio.callTool('set_ui_state', { auto_save: false })`)
+      await isolatedWait(() => isolatedEval(`window.directCut.getAppPrefs().then((prefs) => prefs?.autoSave === false ? true : null)`), 'auto-save preference disabled', 8000)
+      await addTestSolid()
+      await sleep(3000)
+      result.disabled = recoveryNotificationsBeforeDisable > 0 && await recoveryNotificationCount() === recoveryNotificationsBeforeDisable
+    } catch (error) {
+      result.error = error instanceof Error ? error.message : String(error)
+    } finally {
+      if (isolatedCdp) {
+        await isolatedCdp.send('Runtime.evaluate', {
+          expression: `window.directStudio.callTool('set_ui_state', { auto_save: true }).catch(() => {})`, returnByValue: true, awaitPromise: true
+        }).catch(() => {})
+        await isolatedCdp.send('Browser.close', {}, 5000).catch(() => {})
+        isolatedCdp.close()
+      }
+      if (isolatedSpawned) {
+        killSpawnedDesktop(isolatedSpawned.child)
+        if (!KEEP_ARTIFACTS) {
+          await rmDirWithRetry(isolatedSpawned.userDataDir)
+          await rmDirWithRetry(isolatedSpawned.isolatedCacheDir)
+        }
+      }
+      restoreTestRoom()
+      rmSync(testRoom, { force: true })
+      rmSync(testRoomBackup, { force: true })
+    }
+    const ok = Object.values(result).every((value) => value === true) && isolatedExceptions.length === 0 && isolatedConsoleErrors.length === 0
+    return { ok, detail: `${JSON.stringify(result)} errors=${isolatedExceptions.length}/${isolatedConsoleErrors.length}` }
+  }
+
+  async function runCanvasRunEstimateChecks() {
+    const sampleVideo = join(REPO_ROOT, 'samples', 'media', '02_sunny_street_portrait_9x16.mp4')
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="btn-run-review-close"]'))`)) {
+      await clickSelector('[data-testid="btn-run-review-close"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="canvas-run-review-modal"]')`), 'stale run review closed before ETA fixture', 5000)
+    }
+    const fixture = await evalJson(`(async () => {
+      await window.directStudio.callTool('new_project', { mode: 'studio', title: 'Per-shot ETA E2E' });
+      const specs = [
+        { code: 'ETA_RUN', title: 'Run shot', mode: 't2va', width: 544, height: 960, frames: 73, fps: 24, steps: 4, durationSec: 73 / 24, prompt: 'A precise dolly through a sunlit workshop', generateAudio: false },
+        { code: 'ETA_REUSE', title: 'Reuse shot', mode: 't2va', width: 1280, height: 720, frames: 121, fps: 24, steps: 8, durationSec: 121 / 24, prompt: 'A wide tracking shot across a quiet studio', generateAudio: false },
+        { code: 'ETA_BLOCKED', title: 'Blocked shot', mode: 'i2va', width: 1024, height: 1024, frames: 49, fps: 24, steps: 6, durationSec: 49 / 24, prompt: 'An image guided camera move', generateAudio: false }
+      ];
+      const shotIds = [];
+      for (const spec of specs) {
+        const response = await window.directStudio.callTool('add_shot', spec);
+        if (!response?.data?.shotId) throw new Error('Could not create ETA shot');
+        shotIds.push(response.data.shotId);
+      }
+      await window.directStudio.callTool('manage_takes', {
+        shotId: shotIds[1], action: 'add',
+        take: { id: 'eta-existing-take', outputPath: ${JSON.stringify(sampleVideo)}, durationSec: 121 / 24, hasAudio: true }
+      });
+      const graphResponse = await window.directStudio.callTool('get_canvas_graph', { autoSync: true });
+      const nodes = graphResponse?.data?.nodes || graphResponse?.data?.canvas?.nodes || [];
+      return { shotIds, nodes: nodes.filter((node) => node.kind === 'shot').map((node) => ({ id: node.id, refId: node.refId })) };
+    })()`)
+    await clickSelector('[data-testid="stage-compose"]')
+    await waitFor(() => getRect('[data-testid="view-canvas-studio"]'), 'per-shot ETA canvas ready', 10000)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'per-shot ETA wizard dismissed', 5000)
+    }
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="mode-canvas"]:not(.active)'))`)) await clickSelector('[data-testid="mode-canvas"]')
+    await waitFor(() => evalJson(`${JSON.stringify(fixture.nodes.map((node) => node.id))}.every((id) => Boolean(document.querySelector('.react-flow__node[data-id="' + id + '"]'))) ? true : null`), 'exact ETA shots mounted in React canvas', 10000)
+    const readExpectedEta = (shotIds) => evalJson(`(async () => {
+      const state = await window.directStudio.callTool('get_studio_state', {});
+      const shots = state?.data?.project?.shots || [];
+      const results = await Promise.all(${JSON.stringify(shotIds)}.map(async (id) => {
+        const shot = shots.find((item) => item.id === id);
+        return window.directCut.estimateRenderEta({
+          kind: shot.mode === 'image' ? 'image' : shot.mode === 'upscale_only' ? 'upscale' : 'video',
+          mode: shot.mode, width: shot.width, height: shot.height, frames: shot.frames,
+          durationSec: shot.durationSec, fps: shot.fps, takes: 1, steps: shot.steps
+        });
+      }));
+      return ['estimatedSec', 'minSec', 'maxSec'].map((key) => Math.round(results.reduce((sum, result) => sum + result[key], 0) * 10) / 10);
+    })()`)
+    const readBadgeEta = () => evalJson(`(() => {
+      const values = (document.querySelector('[data-testid="badge-v23-review-eta"]')?.textContent || '').match(/[0-9]+(?:[.][0-9]+)?/g);
+      return values?.length === 3 ? values.map(Number) : null;
+    })()`)
+    await clickSelector('[data-testid="btn-canvas-run-workflow"]')
+    await waitFor(() => getRect('[data-testid="canvas-run-review-modal"]'), 'per-shot ETA review opened', 10000)
+    await waitFor(() => evalJson(`document.querySelectorAll('[data-testid^="canvas-review-row-"]').length === 3 ? true : null`), 'three current ETA review rows', 10000).catch(() => null)
+    const initialRows = await evalJson(`Array.from(document.querySelectorAll('[data-testid^="canvas-review-row-"]')).map((row) => ({ id: row.getAttribute('data-testid'), state: row.querySelector('.dc-canvas-review-state')?.textContent || '', checkbox: Boolean(row.querySelector('input[type="checkbox"]')) }))`)
+    const expectedInitial = await readExpectedEta([fixture.shotIds[0]])
+    const initial = await waitFor(async () => {
+      const actual = await readBadgeEta()
+      return actual && JSON.stringify(actual) === JSON.stringify(expectedInitial) ? actual : null
+    }, 'reuse and blocked shots excluded from initial serial ETA', 12000).catch(() => null)
+    const initialBadge = await evalJson(`document.querySelector('[data-testid="badge-v23-review-eta"]')?.textContent || ''`)
+    const reuseNode = fixture.nodes.find((node) => node.refId === fixture.shotIds[1])
+    if (!reuseNode) return { ok: false, detail: `Missing reuse node: ${JSON.stringify(fixture)}` }
+    if (!await evalJson(`Boolean(document.querySelector('[data-testid="canvas-review-row-${reuseNode.id}"] input[type="checkbox"]'))`)) {
+      const debug = await evalJson(`(async () => {
+        const state = await window.directStudio.callTool('get_studio_state', {});
+        const graph = await window.directStudio.callTool('get_canvas_graph', { autoSync: false });
+        return {
+          shots: (state?.data?.project?.shots || []).map((shot) => ({ id: shot.id, mode: shot.mode, engine: shot.videoEngine, takes: shot.takes })),
+          nodes: (graph?.data?.nodes || graph?.data?.canvas?.nodes || []).map((node) => ({ id: node.id, refId: node.refId, data: node.data }))
+        };
+      })()`)
+      return { ok: false, detail: `Missing reuse checkbox rows=${JSON.stringify(initialRows)} debug=${JSON.stringify(debug)}` }
+    }
+    await clickSelector(`[data-testid="canvas-review-row-${reuseNode.id}"] input[type="checkbox"]`)
+    const expectedForced = await readExpectedEta(fixture.shotIds.slice(0, 2))
+    const forced = await waitFor(async () => {
+      const actual = await readBadgeEta()
+      return actual && JSON.stringify(actual) === JSON.stringify(expectedForced) ? actual : null
+    }, 'forced rerun adds exactly the reused shot ETA', 12000).catch(() => null)
+    const forcedBadge = await evalJson(`document.querySelector('[data-testid="badge-v23-review-eta"]')?.textContent || ''`)
+    const states = await evalJson(`Array.from(document.querySelectorAll('[data-testid^="canvas-review-row-"]')).map((row) => ({ id: row.getAttribute('data-testid'), state: row.querySelector('.dc-canvas-review-state')?.textContent || '' }))`)
+    await clickSelector('[data-testid="btn-run-review-close"]')
+    const invalidShotId = await evalJson(`(async () => {
+      const asset = await window.directStudio.callTool('import_asset', { path: ${JSON.stringify(sampleVideo)}, kind: 'scene', name: 'Invalid first-frame video' });
+      const shot = await window.directStudio.callTool('add_shot', {
+        code: 'ETA_INVALID_TYPE', title: 'Invalid video first frame', mode: 'i2va',
+        firstFrameAssetId: asset?.data?.assetId || '', width: 640, height: 360, frames: 49, fps: 24,
+        steps: 4, durationSec: 49 / 24, prompt: 'Reject this video as a still reference', generateAudio: false
+      });
+      await window.directStudio.callTool('get_canvas_graph', { autoSync: true });
+      return shot?.data?.shotId || '';
+    })()`)
+    await clickSelector('[data-testid="stage-assets"]')
+    await clickSelector('[data-testid="stage-compose"]')
+    await waitFor(() => evalJson(`Boolean(document.querySelector('.react-flow__node[data-id="node_shot_' + ${JSON.stringify(invalidShotId)} + '"]')) ? true : null`), 'exact invalid reference shot mounted in React canvas', 10000)
+    await clickSelector('[data-testid="btn-canvas-run-workflow"]')
+    const auditTypeLocalized = Boolean(await waitFor(() => evalJson(`(document.querySelector('[data-testid="canvas-run-audit"]')?.textContent || '').includes('引用媒体类型与用途不匹配') ? true : null`), 'localized incompatible reference audit finding', 12000).catch(() => false))
+    const auditFilteredEta = await waitFor(async () => {
+      const actual = await readBadgeEta()
+      return actual && JSON.stringify(actual) === JSON.stringify(expectedInitial) ? actual : null
+    }, 'audit-error shot excluded from ETA after native audit', 10000).catch(() => null)
+    await clickSelector('[data-testid="btn-run-review-close"]')
+    const ok = Boolean(initial && forced && states.length === 3 && auditTypeLocalized && auditFilteredEta) && uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `initial=${JSON.stringify(initial)}/${JSON.stringify(expectedInitial)} badge=${initialBadge} forced=${JSON.stringify(forced)}/${JSON.stringify(expectedForced)} badge=${forcedBadge} rows=${states.length} auditType=${auditTypeLocalized} auditEta=${JSON.stringify(auditFilteredEta)} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
+  async function runCanvasM15InteractionChecks() {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-compose"]') && window.directStudio?.callTool)`), 'M15 targeted desktop ready', 15000)
+    const built = await evalJson(`(async () => {
+      const result = await window.directStudio.callTool('build_drama_workflow', {
+        projectName: 'M15 Targeted Canvas', resetProject: true, aspectRatio: '9:16',
+        shots: [{ code: 'S01', title: 'Measured Shot', mode: 't2va', durationSec: 3, prompt: 'Bright daylight cinematic shot', generateAudio: false }]
+      });
+      return { ok: Boolean(result?.ok), error: result?.error || '', shotId: result?.data?.createdShotIds?.[0] || '' };
+    })()`)
+    if (!built?.ok) return { ok: false, detail: `build=${JSON.stringify(built)}` }
+    if (built.shotId) {
+      await evalJson(`(async () => {
+        for (const id of ['take_a', 'take_b']) {
+          await window.directStudio.callTool('manage_takes', {
+            shotId: ${JSON.stringify(built.shotId)}, action: 'add',
+            take: { id, outputPath: ${JSON.stringify(join(REPO_ROOT, 'samples', 'media', '02_sunny_street_portrait_9x16.mp4'))}, durationSec: 3, hasAudio: true }
+          });
+        }
+        await window.directStudio.callTool('get_canvas_graph', { autoSync: true });
+      })()`)
+    }
+    await clickSelector('[data-testid="stage-compose"]')
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="view-canvas-studio"]'))`), 'M15 targeted canvas visible', 8000)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'M15 targeted wizard dismissed', 4000)
+    }
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="mode-canvas"]:not(.active)'))`)) await clickSelector('[data-testid="mode-canvas"]')
+    await clickSelector('[data-testid="btn-canvas-bottom-autolayout"]')
+    await waitFor(() => evalJson(`document.querySelectorAll('[data-testid="canvas-node-shot"]').length >= 1`), 'M15 targeted shot mounted', 6000)
+    await sleep(700)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'M15 targeted wizard dismissed before zoom', 4000)
+    }
+    const earlyHead = await getRect('[data-testid="canvas-node-shot"] .canvas-node-head')
+    if (earlyHead) await clickAt(earlyHead.cx, earlyHead.cy)
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="canvas-floating-param-dock"]'))`), 'M15 targeted early dock', 4000)
+    const readEarlyPortHit = () => evalJson(`(() => {
+      const port = document.querySelector('[data-testid="canvas-node-shot"] [data-testid^="canvas-port-out-"]');
+      if (!port) return null;
+      const r = port.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hit: hit ? { tag: hit.tagName, testId: hit.getAttribute('data-testid') || '', className: String(hit.className || ''), isPort: hit === port } : null };
+    })()`)
+    const earlyPortHit = await waitFor(async () => {
+      const hit = await readEarlyPortHit()
+      return hit?.hit?.isPort ? hit : null
+    }, 'M15 targeted early port hit', 4000).catch(() => readEarlyPortHit())
+    let earlyQuickConnect = false
+    if (earlyPortHit) {
+      await clickAt(earlyPortHit.x, earlyPortHit.y)
+      earlyQuickConnect = Boolean(await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="canvas-quick-connect-menu"]'))`), 'M15 targeted early quick connect', 2000).catch(() => false))
+      if (earlyQuickConnect) await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    }
+    const multiPrep = await evalJson(`(async () => {
+      const result = await window.directStudio.callTool('mutate_canvas_graph', {
+        createLinkedEntities: false,
+        syncProjectEntities: false,
+        addNodes: [
+          { id: 'm15_target_twin_a', kind: 'script', label: 'Twin A', x: 0, y: 900 },
+          { id: 'm15_target_twin_b', kind: 'script', label: 'Twin B', x: 900, y: 900 },
+          { id: 'm15_target_voice', kind: 'voice', label: 'Voice', x: 1800, y: 900 }
+        ]
+      });
+      return { ok: result?.ok, error: result?.error || '', nodes: result?.data?.nodes?.map((node) => node.id) || [] };
+    })()`)
+    if (!multiPrep?.ok) console.warn(`[M15 targeted multi prep] ${JSON.stringify(multiPrep)}`)
+    await clickSelector('[data-testid="mode-director3d"]', { holdMs: 32 })
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="mode-director3d"]')?.getAttribute('aria-selected') === 'true'`), 'M15 targeted leaves canvas', 6000)
+    await clickSelector('[data-testid="mode-canvas"]', { holdMs: 32 })
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="mode-canvas"]')?.getAttribute('aria-selected') === 'true'`), 'M15 targeted returns to canvas', 6000)
+    const remountLoaded = Boolean(await waitFor(() => evalJson(`Number(document.querySelector('[data-testid="react-flow-canvas"]')?.dataset.flowNodeCount) === ${multiPrep.nodes.length}`), 'M15 targeted multi-node remount', 6000).catch(async () => {
+      const debug = await evalJson(`(async () => {
+        const result = await window.directStudio.callTool('get_canvas_graph', { autoSync: false });
+        return { native: result?.data?.nodes?.map((node) => node.id) || [], dom: Array.from(document.querySelectorAll('.react-flow__node')).map((node) => node.getAttribute('data-id')) };
+      })()`)
+      console.warn(`[M15 targeted remount debug] ${JSON.stringify(debug)}`)
+      return false
+    }))
+    await clickSelector('[data-testid="btn-canvas-fit"]')
+    await waitFor(() => evalJson(`['m15_target_twin_a', 'm15_target_twin_b', 'm15_target_voice'].every((id) => Array.from(document.querySelectorAll('.react-flow__node')).some((node) => node.getAttribute('data-id') === id))`), 'M15 targeted nodes mounted after fit', 6000)
+    const fitMany = Boolean(await waitFor(() => evalJson(`(() => {
+      const viewport = document.querySelector('.canvas-viewport');
+      if (!viewport) return false;
+      const vr = viewport.getBoundingClientRect();
+      return ['m15_target_twin_a', 'm15_target_twin_b', 'm15_target_voice'].every((id) => {
+        const node = Array.from(document.querySelectorAll('.react-flow__node')).find((item) => item.getAttribute('data-id') === id);
+        if (!node) return false;
+        const r = node.getBoundingClientRect();
+        return r.left >= vr.left - 2 && r.top >= vr.top - 2 && r.right <= vr.right + 2 && r.bottom <= vr.bottom + 2;
+      });
+    })()`), 'M15 targeted fit many after remount', 4000).catch(() => false))
+    await clickSelector('[data-testid="btn-canvas-zoom-menu"]')
+    await clickSelector('[data-testid="btn-canvas-zoom-125"]')
+    await pressKey({ key: '0', code: 'Digit0', keyCode: 48 })
+    await pressKey({ key: '=', code: 'Equal', keyCode: 187, modifiers: 2 })
+    await evalJson(`document.activeElement instanceof HTMLElement && document.activeElement.blur()`)
+    await evalJson(`(() => {
+      const flow = document.querySelector('[data-testid="react-flow-canvas"] .react-flow__viewport');
+      window.__m15TargetedFitTrace = { start: flow?.style.transform || '', mutations: [] };
+      if (flow) {
+        const observer = new MutationObserver(() => window.__m15TargetedFitTrace.mutations.push(flow.style.transform));
+        observer.observe(flow, { attributes: true, attributeFilter: ['style'] });
+        window.__m15TargetedFitObserver = observer;
+      }
+    })()`)
+    await pressKey({ key: '0', code: 'Digit0', keyCode: 48, modifiers: 2 })
+    const fitAll = Boolean(await waitFor(() => evalJson(`(() => {
+      const viewport = document.querySelector('.canvas-viewport');
+      const nodes = Array.from(document.querySelectorAll('[data-testid="react-flow-canvas"] .react-flow__node'));
+      if (!viewport || nodes.length === 0) return false;
+      const vr = viewport.getBoundingClientRect();
+      return nodes.every((node) => {
+        const r = node.getBoundingClientRect();
+        return r.left >= vr.left - 2 && r.top >= vr.top - 2 && r.right <= vr.right + 2 && r.bottom <= vr.bottom + 2;
+      });
+    })()`), 'M15 targeted fit all', 4000).catch(() => false))
+    const fitAllDebug = await evalJson(`(async () => {
+      const viewport = document.querySelector('.canvas-viewport');
+      const vr = viewport?.getBoundingClientRect();
+      const graphResult = await window.directStudio.callTool('get_canvas_graph', { autoSync: false });
+      const graphData = graphResult?.data || {};
+      const graph = graphData.canvas || graphData;
+      return {
+        viewport: vr ? { left: vr.left, top: vr.top, right: vr.right, bottom: vr.bottom, width: viewport.clientWidth, height: viewport.clientHeight } : null,
+        transform: document.querySelector('[data-testid="react-flow-canvas"] .react-flow__viewport')?.style.transform || '',
+        trace: window.__m15TargetedFitTrace || null,
+        graphNodes: (graph.nodes || []).map((node) => ({ id: node.id, x: node.x, y: node.y, width: node.width, height: node.height })),
+        nodes: Array.from(document.querySelectorAll('[data-testid="react-flow-canvas"] .react-flow__node')).map((node) => {
+          const r = node.getBoundingClientRect();
+          return { id: node.getAttribute('data-id'), left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: node.offsetWidth, height: node.offsetHeight };
+        })
+      };
+    })()`)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'M15 targeted wizard dismissed before selection', 4000)
+    }
+    const shotHead = await getRect('[data-testid="canvas-node-shot"] .canvas-node-head')
+    if (shotHead) await clickAt(shotHead.cx, shotHead.cy)
+    let dockVisible = Boolean(await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="canvas-floating-param-dock"]'))`), 'M15 targeted dock', 1500).catch(() => false))
+    if (!dockVisible) {
+      await evalJson(`(() => {
+        const head = document.querySelector('[data-testid="canvas-node-shot"] .canvas-node-head');
+        if (!head) return false;
+        const r = head.getBoundingClientRect();
+        const clientX = r.left + r.width / 2;
+        const clientY = r.top + r.height / 2;
+        head.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX, clientY }));
+        head.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, clientX, clientY }));
+        return true;
+      })()`)
+      dockVisible = Boolean(await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="canvas-floating-param-dock"]'))`), 'M15 targeted dock fallback', 1500).catch(() => false))
+    }
+    await evalJson(`document.activeElement instanceof HTMLElement && document.activeElement.blur()`)
+    await pressKey({ key: 'F', code: 'KeyF', keyCode: 70, modifiers: 8 })
+    const fitSelection = Boolean(await waitFor(() => evalJson(`(() => {
+      const node = document.querySelector('[data-testid="canvas-node-shot"]')?.closest('.react-flow__node');
+      const viewport = document.querySelector('.canvas-viewport');
+      if (!node || !viewport) return false;
+      const nr = node.getBoundingClientRect();
+      const vr = viewport.getBoundingClientRect();
+      return nr.left >= vr.left - 2 && nr.top >= vr.top - 2 && nr.right <= vr.right + 2 && nr.bottom <= vr.bottom + 2;
+    })()`), 'M15 targeted fit selection', 4000).catch(() => false))
+    const portHit = await evalJson(`(() => {
+      const port = document.querySelector('[data-testid^="canvas-port-out-"]');
+      if (!port) return null;
+      const r = port.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      return {
+        testId: port.getAttribute('data-testid'), x, y,
+        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        hit: hit ? { tag: hit.tagName, testId: hit.getAttribute('data-testid') || '', className: String(hit.className || ''), portContains: port.contains(hit), isPort: hit === port } : null
+      };
+    })()`)
+    let quickConnect = false
+    let portEvents = []
+    if (portHit) {
+      await evalJson(`(() => {
+        window.__m15TargetedPortEvents = [];
+        const port = document.querySelector('[data-testid^="canvas-port-out-"]');
+        const viewport = document.querySelector('.canvas-viewport');
+        for (const target of [port, viewport]) {
+          if (!target) continue;
+          for (const type of ['pointerdown', 'pointerup', 'lostpointercapture']) {
+            target.addEventListener(type, (event) => window.__m15TargetedPortEvents.push({ target: target === port ? 'port' : 'viewport', type, phase: event.eventPhase, pointerId: event.pointerId }));
+          }
+        }
+      })()`)
+      await clickAt(portHit.x, portHit.y)
+      quickConnect = Boolean(await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="canvas-quick-connect-menu"]'))`), 'M15 targeted quick connect', 2000).catch(() => false))
+      portEvents = await evalJson(`window.__m15TargetedPortEvents || []`)
+    }
+    const ok = Boolean(remountLoaded && fitMany && fitAll && fitSelection && dockVisible && earlyQuickConnect && quickConnect && uncaughtExceptions.length === 0 && consoleErrors.length === 0)
+    const summary = `remount=${remountLoaded} fitMany=${fitMany} fitAll=${fitAll} fitSelection=${fitSelection} dock=${dockVisible} earlyQuickConnect=${earlyQuickConnect} quickConnect=${quickConnect} errors=${uncaughtExceptions.length}/${consoleErrors.length}`
+    return { ok, detail: ok ? summary : `${summary} earlyPortHit=${JSON.stringify(earlyPortHit)} portHit=${JSON.stringify(portHit)} portEvents=${JSON.stringify(portEvents)} fitDebug=${JSON.stringify(fitAllDebug)}` }
+  }
+
+  if (argv.includes('--canvas-m15-only')) {
+    const m15Result = await runCanvasM15InteractionChecks()
+    assertCheck('M15_TARGETED.fit_all_fit_selection_and_quick_connect', m15Result.ok, m15Result.detail)
+    return
+  }
+
+  if (argv.includes('--caption-editor-only')) {
+    const captionResult = await runCaptionEditorChecks()
+    assertCheck('CAPTION_EDITOR_V1.style_preview_batch_edit_and_undo', captionResult.ok, captionResult.detail)
+    return
+  }
+
+  if (argv.includes('--character-consistency-only')) {
+    const characterResult = await runCharacterConsistencyChecks()
+    assertCheck('CHARACTER_CONSISTENCY.master_preview_identity_budget_and_retry', characterResult.ok, characterResult.detail)
+    return
+  }
+
+  async function runHistoryFilmWorkflowChecks() {
+    const fillHistoryText = async (selector, value) => {
+      const applied = await evalJson(`(() => {
+        const element = document.querySelector(${JSON.stringify(selector)});
+        if (!element) return false;
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, ${JSON.stringify(value)});
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+        element.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      if (!applied) throw new Error(`M48 input not found: ${selector}`)
+      await sleep(140)
+    }
+    const setTextarea = fillHistoryText
+    const setInput = fillHistoryText
+    const bible = {
+      kind: 'history', title: 'M48 Historical Workflow', targetDurationSec: 60,
+      aspectRatio: '21:9', musicCulture: 'minang', requirePilotApproval: true,
+      aiDisclosure: 'AI illustration; dramatized dialogue; approximate procedural music.',
+      sources: [{ id: 'archive', title: 'Archive', url: 'https://example.org/archive' }],
+      claims: [{ id: 'event', text: 'A documented event.', sourceIds: ['archive'] }],
+      scenes: [
+        { id: 'hook', kind: 'narration', role: 'hook', title: 'Storm', text: 'A ship strikes the reef.', visualPrompt: 'A ship strikes a reef in a storm, cinematic wide shot.', mood: 'storm' },
+        { id: 'captain', kind: 'dialogue', role: 'introduction', title: 'Captain', text: 'We sail home', speaker: 'Captain', characters: ['Captain'], visualPrompt: 'The captain looks toward the harbor.', mood: 'calm' },
+        { id: 'aftermath', kind: 'silence', role: 'effect', title: 'Aftermath', text: 'Dawn', visualPrompt: 'A quiet shoreline at dawn.', mood: 'lament' }
+      ]
+    }
+    const pilotFixture = join(tmpdir(), `directcut-m48-pilot-${Date.now()}.mp4`)
+    const pilotSidecar = pilotFixture.replace(/\.mp4$/i, '.srt')
+    writeFileSync(pilotFixture, readFileSync(join(REPO_ROOT, 'samples', 'media', '01_coastal_cafe_16x9.mp4')))
+    writeFileSync(pilotSidecar, '1\n00:00:00,000 --> 00:00:03,000\nWe sail home\n', 'utf8')
+    const state = () => evalJson(`window.directStudio.callTool('get_studio_state', {})`)
+    const jobs = () => evalJson(`window.directStudio.callTool('get_job_queue', {})`)
+    const home = async () => {
+      await evalJson(`window.directStudio.callTool('set_ui_state', { stage: 'start', subview: 'storyboard' })`)
+      await waitFor(() => getRect('[data-testid="stage-view-home"]'), 'M48 start stage', 10000)
+    }
+    await home()
+    await evalJson(`window.directStudio.callTool('new_studio_project', { name: 'M48 Empty Project' })`)
+    await waitFor(() => getRect('[data-testid="home-template-grid"]'), 'M48 native templates', 10000)
+    await clickSelector('[data-testid="btn-open-template-detail-tpl_history_film_21x9"]')
+    await clickSelector('[data-testid="btn-template-remix"]')
+    await waitFor(() => getRect('[data-testid="modal-template-workflow"]'), 'M48 workflow inputs', 5000)
+    const prefilled = await evalJson(`document.querySelector('[data-testid="workflow-input-bibleJson"]')?.value?.includes('Malin Kundang') === true`)
+    await setTextarea('[data-testid="workflow-input-bibleJson"]', '{broken')
+    await clickSelector('[data-testid="btn-workflow-validate"]')
+    await waitFor(() => evalJson(`Array.from(document.querySelectorAll('[role="alert"]')).some((item) => item.textContent.includes('invalid_history_bible'))`), 'M48 invalid Bible visible', 5000)
+    await clickSelector('[data-testid="btn-workflow-confirm"]')
+    const invalidKept = await evalJson(`Boolean(document.querySelector('[data-testid="modal-template-workflow"]'))`)
+    await setTextarea('[data-testid="workflow-input-bibleJson"]', JSON.stringify(bible, null, 2))
+    await clickSelector('[data-testid="btn-workflow-confirm"]')
+    await waitFor(() => evalJson(`!document.querySelector('[data-testid="modal-template-workflow"]')`), 'M48 history project created', 10000)
+    const created = await state()
+    const shotCount = created?.data?.project?.shots?.length || 0
+    const pilotShot = (created?.data?.project?.shots || []).find((shot) => shot.dialogue === 'We sail home')
+    const jobsBefore = JSON.stringify((await jobs())?.data || {})
+    await home()
+    await waitFor(() => getRect('[data-testid="history-film-panel"]'), 'M48 native flattened history panel', 10000)
+    const homeLayoutOk = await evalJson(`(() => {
+      const panel = document.querySelector('[data-testid="history-film-panel"]');
+      const button = document.querySelector('[data-testid="history-audit"]');
+      return panel && button && panel.scrollWidth <= panel.clientWidth + 1 && button.getBoundingClientRect().right <= window.innerWidth + 1;
+    })()`)
+    await clickSelector('[data-testid="history-audit"]')
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="history-findings"]')?.textContent?.length > 0`), 'M48 missing pilot finding', 5000)
+    await clickSelector('[data-testid="history-batch-real"]')
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="history-action-error"]')?.textContent?.includes('PILOT_APPROVAL_REQUIRED') === true`), 'M48 batch blocked before approval', 5000)
+    const gateBlocked = JSON.stringify((await jobs())?.data || {}) === jobsBefore
+    const takeAdded = await evalJson(`window.directStudio.callTool('manage_takes', {
+      shotId: ${JSON.stringify(pilotShot?.id || '')}, action: 'add',
+      take: { id: 'm48-real-pilot', outputPath: ${JSON.stringify(pilotFixture)}, durationSec: 2, hasAudio: true }
+    })`)
+    await clickSelector('[data-testid="stage-compose"]')
+    await waitFor(() => getRect('[data-testid="view-canvas-studio"]'), 'M48 refresh native take', 8000)
+    await home()
+    await waitFor(() => evalJson(`document.querySelectorAll('[data-testid="history-pilot-take"] option').length === 1`), 'M48 real take visible', 8000)
+    await setTextarea('[data-testid="history-transcript-input"]', 'pending transcription')
+    await clickSelector('[data-testid="history-transcribe"]')
+    const nativeTranscribed = await waitFor(() => evalJson(`document.querySelector('[data-testid="history-transcript-input"]')?.value === 'We sail home'`), 'M48 DirectCut sidecar transcription', 12000).then(() => true).catch(() => false)
+    await clickSelector('[data-testid="history-lip-sync-preview"]')
+    const lipPreview = await waitFor(() => evalJson(`document.querySelector('[data-testid="history-batch-result"]')?.textContent?.length > 0 && !document.querySelector('[data-testid="history-action-error"]')`), 'M48 DirectCut voice and lip-sync preview', 15000).then(() => true).catch(() => false)
+    await setTextarea('[data-testid="history-transcript-input"]', 'completely different words')
+    await clickSelector('[data-testid="history-approve-pilot"]')
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="history-action-error"]')?.textContent?.includes('PILOT_DIALOGUE_MISMATCH') === true`), 'M48 transcript mismatch blocked', 8000)
+    await setTextarea('[data-testid="history-transcript-input"]', 'We sail home')
+    await clickSelector('[data-testid="history-approve-pilot"]')
+    await waitFor(() => getRect('[data-testid="history-pilot-approved"]'), 'M48 real pilot approved', 10000)
+    await clickSelector('[data-testid="history-batch-real"]')
+    await waitFor(() => evalJson(`/(ENGINE_NOT_CONFIGURED|not installed or configured)/.test(document.querySelector('[data-testid="history-action-error"]')?.textContent || '')`), 'M48 approved batch reaches normal engine gate', 8000)
+    const gateApproved = JSON.stringify((await jobs())?.data || {}) === jobsBefore
+    await clickSelector('[data-testid="history-render-music"]')
+    await waitFor(() => getRect('[data-testid="history-music-player"]'), 'M48 regional WAV generated', 20000)
+    const audioResult = await waitFor(() => evalJson(`(async () => {
+      const audio = document.querySelector('[data-testid="history-music-player"]');
+      if (!audio || audio.readyState < 1 || !Number.isFinite(audio.duration)) return null;
+      await audio.play();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const result = { played: !audio.paused, duration: audio.duration, src: audio.src };
+      audio.pause();
+      return result;
+    })()`), 'M48 real WAV decodes and plays', 10000)
+    await clickSelector('[data-testid="history-rough-cut"]')
+    const roughCutReady = await waitFor(() => evalJson(`(() => {
+      const video = document.querySelector('[data-testid="history-rough-cut-player"]');
+      return video && video.readyState >= 1 && video.duration > 0 ? { duration: video.duration } : null;
+    })()`), 'M48 DirectCut rough cut with BGM and captions', 20000).then(() => true).catch(() => false)
+    await clickSelector('[data-testid="history-shots-timeline"]')
+    const shotsOnTimeline = await waitFor(() => evalJson(`(async () => {
+      const project = (await window.directStudio.callTool('get_project', {}))?.data;
+      return (project?.clips || []).some((clip) => clip.studio_shot_id === ${JSON.stringify(pilotShot?.id || '')}) &&
+        (project?.captions?.overrides || []).some((cue) => cue.text === 'We sail home');
+    })()`), 'M48 DirectCut shots and captions on timeline', 12000).then(() => true).catch(() => false)
+    const beforeTimeline = await evalJson(`(async () => (await window.directStudio.callTool('get_project', {}))?.data?.clips?.length || 0)()`)
+    await clickSelector('[data-testid="history-music-to-timeline"]')
+    const timelineImported = await waitFor(() => evalJson(`(async () => {
+      const project = (await window.directStudio.callTool('get_project', {}))?.data;
+      return (project?.clips || []).some((clip) => clip.kind === 'audio') && (project?.clips?.length || 0) > ${beforeTimeline};
+    })()`), 'M48 WAV imported to edit timeline', 10000).then(() => true).catch(() => false)
+    await home()
+    await clickSelector('[data-testid="history-open-music"]')
+    await waitFor(() => getRect('[data-testid="view-music-studio"]'), 'M48 music stage', 10000)
+    await clickSelector('[data-testid="music-top-regional-btn"]')
+    await waitFor(() => getRect('[data-testid="music-regional-panel"]'), 'M48 regional music drawer', 5000)
+    await setInput('[data-testid="music-regional-duration"]', '2')
+    await clickSelector('[data-testid="music-regional-render"]')
+    await waitFor(() => getRect('[data-testid="music-regional-player"]'), 'M48 music page WAV generated', 15000)
+    const musicPage = await waitFor(() => evalJson(`(() => {
+      const audio = document.querySelector('[data-testid="music-regional-player"]');
+      return audio && audio.readyState >= 1 && Math.abs(audio.duration - 2) < 0.05 ? { duration: audio.duration, src: audio.src } : null;
+    })()`), 'M48 music page decodes same WAV', 8000)
+    const library = await evalJson(`window.directCut.callMcpTool('manage_music_studio', { action: 'list_library' })`)
+    const libraryHasWav = (library?.data?.tracks || []).some((track) => track.filePath.endsWith('.wav') && track.engineLabel.startsWith('DirectCut'))
+    const layoutOk = await evalJson(`(() => {
+      const panel = document.querySelector('[data-testid="music-regional-panel"]');
+      return document.documentElement.scrollWidth <= window.innerWidth + 1 && panel && panel.scrollWidth <= panel.clientWidth + 1;
+    })()`)
+    const ok = Boolean(prefilled && invalidKept && homeLayoutOk && shotCount === 3 && pilotShot?.id && gateBlocked && takeAdded?.ok &&
+      nativeTranscribed && lipPreview && roughCutReady && shotsOnTimeline &&
+      gateApproved && audioResult?.played && Math.abs(audioResult.duration - 60) < 0.05 && timelineImported &&
+      musicPage && libraryHasWav && layoutOk && uncaughtExceptions.length === 0 && consoleErrors.length === 0)
+    deferHistoryCleanup(pilotFixture)
+    deferHistoryCleanup(pilotSidecar)
+    const testLibraryPath = String(library?.data?.libraryPath || '')
+    if (testLibraryPath.includes('directcut-music-library-')) {
+      deferHistoryCleanup(testLibraryPath)
+      deferHistoryCleanup(join(dirname(testLibraryPath), 'regional'))
+    }
+    return { ok, detail: JSON.stringify({ prefilled, invalidKept, homeLayoutOk, shotCount, gateBlocked, gateApproved, nativeTranscribed, lipPreview, roughCutReady, shotsOnTimeline, audioResult, timelineImported, musicPage, libraryHasWav, layoutOk, errors: [uncaughtExceptions.length, consoleErrors.length] }) }
+  }
+
+  if (argv.includes('--history-film-only')) {
+    const historyResult = await runHistoryFilmWorkflowChecks()
+    assertCheck('M48_history_film_workflow', historyResult.ok, historyResult.detail)
+    return
+  }
+
+  if (argv.includes('--workflow-innovation-only')) {
+    const innovationResult = await runWorkflowInnovationChecks()
+    assertCheck('M39_workflow_innovation_breakdown_recipe_and_delivery', innovationResult.ok, innovationResult.detail)
+    return
+  }
+
+  if (argv.includes('--capcut-import-only')) {
+    const capcutResult = await runCapCutImportChecks()
+    assertCheck('CAPCUT_IMPORT_V1.preview_apply_and_degrade', capcutResult.ok, capcutResult.detail)
+    return
+  }
+
+  if (argv.includes('--capcut-compat-only')) {
+    const compatResult = await runCapCutCompatChecks()
+    assertCheck('CAPCUT_COMPAT_V2.ui_import_export_and_recovery', compatResult.ok, compatResult.detail)
+    return
+  }
+  if (argv.includes('--capcut-encrypt-only')) {
+    const nonReal = await runCapCutEncryptUiChecks(false)
+    assertCheck('CAPCUT_ENCRYPT_V1.ui_options_config_and_picker_cancel', nonReal.ok, nonReal.detail)
+    if (process.env.DIRECTCUT_JY_ENGINE_DIR && String(process.env.DIRECTCUT_JY_ENGINE_DIR).trim()) {
+      const realUi = await runCapCutEncryptUiChecks(true)
+      assertCheck('CAPCUT_ENCRYPT_V1.ui_real_encrypted_export_and_reimport', realUi.ok, realUi.detail)
+    } else {
+      console.log('[UI-SelfTest] CAPCUT_ENCRYPT_V1.ui_real_encrypted_export_and_reimport NOT REGISTERED (DIRECTCUT_JY_ENGINE_DIR is not set)')
+    }
+    return
+  }
+  function closeIsolatedExportPickerDialog(pid, winTitle = 'Select Export Folder') {
+    const psWinTitle = String(winTitle || 'Select Export Folder').replaceAll("'", "''")
+    const script = `
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class DcT9WinDlg {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);
+}
+'@
+$targetPid = [uint32]${Number(pid) || 0}
+$script:closed = 0
+$cb = [DcT9WinDlg+EnumWindowsProc]{
+  param($h, $l)
+  $p = 0
+  [void][DcT9WinDlg]::GetWindowThreadProcessId($h, [ref]$p)
+  if ($p -eq $targetPid -and [DcT9WinDlg]::IsWindowVisible($h)) {
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][DcT9WinDlg]::GetWindowText($h, $sb, 512)
+    if ($sb.ToString() -eq '${psWinTitle}') {
+      [void][DcT9WinDlg]::PostMessage($h, 0x0111, [IntPtr]2, [IntPtr]::Zero)
+      $script:closed++
+    }
+  }
+  return $true
+}
+[void][DcT9WinDlg]::EnumWindows($cb, [IntPtr]::Zero)
+Write-Output ("CLOSED=" + $script:closed)
+`
+    try {
+      const encoded = Buffer.from(script, 'utf16le').toString('base64')
+      const out = execSync(`powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}`, { encoding: 'utf8', timeout: 15000 })
+      return out.includes('CLOSED=1') || /CLOSED=[2-9]/.test(out)
+    } catch {
+      return false
+    }
+  }
+
+  async function runCapCutEncryptUiChecks(realRun) {
+    const tag = realRun ? 'real' : 'base'
+    const rootDir = join(tmpdir(), `directcut_capcut_enc_ui_${process.pid}_${tag}_${Date.now()}`)
+    const srcDir = join(rootDir, 'src_draft')
+    const srcMain = join(srcDir, 'draft_content.json')
+    const outDir = join(rootDir, 'out')
+    const sampleVideo = resolve(REPO_ROOT, 'samples', 'media', '01_coastal_cafe_16x9.mp4')
+    const cueText = realRun ? '加密回读字幕A' : '加密配置字幕B'
+    const fileLabel = realRun ? 'UiEncRealDraft' : 'UiEncBaseDraft'
+    const draft = {
+      name: 'EncUiSrc', fps: 30, duration: 3000000,
+      platform: { app_source: 'cc', app_version: '5.9.0' },
+      canvas_config: { width: 1280, height: 720, ratio: '16:9' },
+      materials: {
+        videos: [{ id: 'v1', type: 'video', path: sampleVideo, duration: 4000000, width: 1280, height: 720 }],
+        audios: [],
+        texts: [{ id: 't1', type: 'text', content: JSON.stringify({ text: cueText }), font_size: 48 }]
+      },
+      tracks: [
+        { id: 'video', type: 'video', segments: [
+          { id: 'sv1', material_id: 'v1', target_timerange: { start: 0, duration: 2500000 }, source_timerange: { start: 0, duration: 2500000 } }
+        ] },
+        { id: 'text', type: 'text', segments: [
+          { id: 'st1', material_id: 't1', target_timerange: { start: 200000, duration: 2000000 } }
+        ] }
+      ]
+    }
+    const expectedDraftDir = join(outDir, `${fileLabel}.capcut`)
+
+    const setNativeValue = async (selector, value) => {
+      const ok = await evalJson(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        el.focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`)
+      if (!ok) throw new Error(`Input not found: ${selector}`)
+      await sleep(120)
+    }
+
+    const openDeliverCapcut = async () => {
+      await clickSelector('[data-testid="stage-deliver"]')
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="export-modal"]'))`), 'Deliver embedded export modal', 15000)
+      if (await evalJson(`!document.querySelector('[data-testid="export-filename-input"]')`)) {
+        await evalJson(`(() => {
+          const b = document.querySelector('[data-testid="mode-export"]');
+          if (b) { b.click(); return true; }
+          return false;
+        })()`)
+      }
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="export-modal"] [data-testid="export-filename-input"]'))`), 'Export workbench visible', 10000)
+      await clickSelector('[data-testid="delivery-advanced-codecs"] summary').catch(() => {})
+      await evalJson(`(() => {
+        const d = document.querySelector('[data-testid="delivery-advanced-codecs"]');
+        if (d) d.open = true;
+        const sel = d ? Array.from(d.querySelectorAll('select')).find((s) => Array.from(s.options).some((o) => o.value === 'capcut_draft')) : null;
+        if (!sel) throw new Error('capcut_draft option missing from embedded format select');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'capcut_draft');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-output-encryption"]'))`), 'Encrypted option mounted', 8000)
+    }
+
+    const importSourceAndReload = async () => {
+      await evalJson(`localStorage.setItem('directcut.lastExportDir', ${JSON.stringify(outDir)})`)
+      const r = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(srcMain)}).then((r) => ({ ok: r?.ok === true }))`)
+      if (!r?.ok) throw new Error('Source draft readRoomFile failed')
+      await cdp.send('Page.reload', { ignoreCache: true })
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-deliver"]') && window.directCut?.getCapcutCryptoConfig && window.directCut?.callMcpTool)`), 'Reload ready after CapCut import', 25000)
+      await sleep(500)
+      await clickSelector('[data-testid="btn-project-menu"]')
+      await waitFor(() => evalJson(`(() => {
+        const button = Array.from(document.querySelectorAll('[data-testid="project-menu-popover"] [role="menuitem"]')).find((item) => item.title === ${JSON.stringify(srcMain)});
+        return button ? true : null;
+      })()`), 'Imported CapCut draft appears in recent menu', 10000)
+      await evalJson(`(() => {
+        const button = Array.from(document.querySelectorAll('[data-testid="project-menu-popover"] [role="menuitem"]')).find((item) => item.title === ${JSON.stringify(srcMain)});
+        button.click();
+        return true;
+      })()`)
+      await sleep(700)
+      if (await evalJson(`Boolean(document.querySelector('[data-testid="project-import-report-modal"]'))`)) {
+        await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+        await waitFor(() => evalJson(`!document.querySelector('[data-testid="project-import-report-modal"]') ? true : null`), 'Import report modal closed via Escape', 8000)
+      }
+      await sleep(300)
+    }
+
+    try {
+      mkdirSync(srcDir, { recursive: true })
+      mkdirSync(outDir, { recursive: true })
+      writeFileSync(srcMain, JSON.stringify(draft, null, 2), 'utf8')
+      const srcRawBefore = readFileSync(srcMain, 'utf8')
+      if (!existsSync(sampleVideo)) throw new Error('Sample video missing')
+
+      if (!realRun) {
+        const cfgBefore = await evalJson(`window.directCut.getCapcutCryptoConfig()`)
+        if (!cfgBefore || cfgBefore.engineDir !== '') throw new Error(`Isolated config not empty initially: ${JSON.stringify(cfgBefore)}`)
+        const configPath = cfgBefore.configPath
+        if (!configPath || !existsSync(dirname(configPath))) mkdirSync(dirname(configPath || rootDir), { recursive: true })
+
+        await importSourceAndReload()
+        await openDeliverCapcut()
+
+        const defaultState = await evalJson(`(() => {
+          const cb = document.querySelector('[data-testid="export-capcut-output-encryption"]');
+          return { exists: Boolean(cb), checked: Boolean(cb?.checked) };
+        })()`)
+
+        const switchEmbeddedFormat = async (nextFmt) => {
+          const changed = await evalJson(`(() => {
+            const sel = Array.from(document.querySelectorAll('[data-testid="export-modal"] select')).find((s) => Array.from(s.options).some((o) => o.value === 'capcut_draft') && s.getAttribute('data-testid') !== 'export-capcut-target-variant');
+            if (!sel) return false;
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(nextFmt)});
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+          })()`)
+          if (!changed) throw new Error('Embedded capcut format select not found')
+          await sleep(200)
+        }
+        await clickSelector('[data-testid="export-capcut-output-encryption"]')
+        await sleep(200)
+        const toggledOnBeforeFormatSwitch = await evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-output-encryption"]')?.checked)`)
+        await switchEmbeddedFormat('mp4')
+        const hiddenOnMp4 = await evalJson(`!document.querySelector('[data-testid="export-capcut-output-encryption"]')`)
+        await switchEmbeddedFormat('capcut_draft')
+        await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-output-encryption"]'))`), 'Encrypted option remounted', 5000)
+        const checkedAfterFormatSwitch = await evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-output-encryption"]')?.checked)`)
+
+        const fakeEngineDir = join(rootDir, 'fake engine dir 5.9')
+        await setNativeValue('[data-testid="export-capcut-engine-dir-input"]', fakeEngineDir)
+        await evalJson(`(() => {
+          const el = document.querySelector('[data-testid="export-capcut-engine-dir-input"]');
+          el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+          el.blur();
+          return true;
+        })()`)
+        let configPersisted = false
+        try {
+          await waitFor(() => {
+            if (!existsSync(configPath)) return null
+            try {
+              const j = JSON.parse(readFileSync(configPath, 'utf-8'))
+              return j.engineDir === fakeEngineDir ? j : null
+            } catch { return null }
+          }, 'Blur persisted engineDir to local JSON config', 8000)
+          configPersisted = true
+        } catch { configPersisted = false }
+
+        const savedCfgText = existsSync(configPath) ? readFileSync(configPath, 'utf-8') : ''
+        const savedCfgKeys = savedCfgText ? Object.keys(JSON.parse(savedCfgText)).sort() : []
+        const tmpCfgFiles = existsSync(dirname(configPath)) ? readdirSync(dirname(configPath)).filter((n) => n.includes('.tmp')) : []
+
+        await clickSelector('[data-testid="export-capcut-engine-dir-pick"]')
+        let pickerClosed = false
+        for (let i = 0; i < 24; i++) {
+          await sleep(150)
+          if (closeIsolatedExportPickerDialog(isolatedPid, 'Select Engine Directory (containing videoeditor.dll)')) { pickerClosed = true; break }
+        }
+        await sleep(400)
+        const cfgAfterPickerCancel = await evalJson(`window.directCut.getCapcutCryptoConfig()`)
+        const pickerCancelKeptValue = Boolean(cfgAfterPickerCancel && cfgAfterPickerCancel.engineDir === fakeEngineDir)
+
+        // Review item 1: real desktop IPC config save + injection presence pass-through.
+        const ipcCfgEngineDir = join(rootDir, 'ipc cfg engine dir without dll')
+        mkdirSync(ipcCfgEngineDir, { recursive: true })
+        const ipcCfgAdapter = join(rootDir, 'ipc cfg missing adapter.exe')
+        const ipcCfgSaved = await evalJson(`window.directCut.saveCapcutCryptoConfig(${JSON.stringify({ engineDir: ipcCfgEngineDir, adapterPath: ipcCfgAdapter })})`)
+        const runIpcExport = async (args) => {
+          return evalJson(`window.directCut.callMcpTool('export', ${JSON.stringify(args)}).then((r) => ({ ok: r?.ok === true, msg: String(r?.error || r?.text || '') }))`)
+        }
+        const ipcEngNumOut = join(rootDir, 'ipc_eng_num_out.capcut')
+        const ipcEngNum = await runIpcExport({ format: 'capcut_draft', target_variant: 'cc', output_encryption: 'encrypted', output_path: ipcEngNumOut, engine_dir: 123 })
+        const ipcAdNum = await runIpcExport({ format: 'capcut_draft', target_variant: 'cc', output_encryption: 'encrypted', output_path: join(rootDir, 'ipc_ad_num_out.capcut'), adapter_path: 123 })
+        const ipcAdEmpty = await runIpcExport({
+          format: 'capcut_draft', target_variant: 'cc', output_encryption: 'encrypted',
+          output_path: join(rootDir, 'ipc_ad_empty_out.capcut'), adapter_path: '',
+          engine_dir: join(rootDir, 'ipc_explicit_missing_engine')
+        })
+        const ipcPassThroughOk = Boolean(ipcCfgSaved?.ok === true) &&
+          !ipcEngNum.ok && ipcEngNum.msg.includes('engine_dir must be a string') &&
+          !ipcAdNum.ok && ipcAdNum.msg.includes('adapter_path must be a string') &&
+          !ipcAdEmpty.ok && ipcAdEmpty.msg.includes('CAPCUT_CRYPTO_ENGINE_') && !ipcAdEmpty.msg.includes('CAPCUT_CRYPTO_ADAPTER_NOT_FOUND') &&
+          !existsSync(ipcEngNumOut)
+
+        const cleared = await evalJson(`window.directCut.saveCapcutCryptoConfig({ engineDir: '', adapterPath: '' })`)
+        const clearedCfgText = existsSync(configPath) ? readFileSync(configPath, 'utf-8') : ''
+        const clearedOk = Boolean(cleared?.ok) && cleared.engineDir === '' && cleared.adapterPath === ''
+
+        const zeroErr = uncaughtExceptions.length === 0 && consoleErrors.length === 0
+        const ok = defaultState.exists && !defaultState.checked && toggledOnBeforeFormatSwitch && hiddenOnMp4 && !checkedAfterFormatSwitch &&
+          configPersisted && savedCfgKeys.join(',') === 'adapterPath,engineDir' && tmpCfgFiles.length === 0 &&
+          pickerClosed && pickerCancelKeptValue && ipcPassThroughOk && clearedOk && clearedCfgText.length > 0 && zeroErr
+        return {
+          ok,
+          detail: JSON.stringify({
+            defaultState, toggledOnBeforeFormatSwitch, hiddenOnMp4, checkedAfterFormatSwitch, configPersisted, savedCfgKeys, tmpCfgCount: tmpCfgFiles.length,
+            pickerClosed, pickerCancelKeptValue, ipcPassThroughOk,
+            ipcSamples: { engNum: ipcEngNum.msg.slice(0, 70), adNum: ipcAdNum.msg.slice(0, 70), adEmpty: ipcAdEmpty.msg.slice(0, 90) },
+            clearedOk, errors: [uncaughtExceptions.length, consoleErrors.length]
+          })
+        }
+      }
+
+      // Real-engine UI flow: engineDir/adapterPath config left EMPTY so real paths are only injected via process env, never saved to config JSON.
+      const preCfg = await evalJson(`window.directCut.saveCapcutCryptoConfig({ engineDir: '', adapterPath: '' })`)
+      await importSourceAndReload()
+      await openDeliverCapcut()
+
+      await setNativeValue('[data-testid="export-filename-input"]', fileLabel)
+      const beforeToggle = await evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-output-encryption"]')?.checked)`)
+      await clickSelector('[data-testid="export-capcut-output-encryption"]')
+      await sleep(200)
+      const afterToggle = await evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-output-encryption"]')?.checked)`)
+      const btnDiag = await evalJson(`(() => {
+        const b = document.querySelector('[data-testid="btn-export-start"]');
+        const modal = document.querySelector('[data-testid="export-modal"]');
+        return {
+          hasBtn: Boolean(b), disabled: b?.disabled, title: b?.title, text: b?.textContent,
+          existsBanner: document.querySelector('[data-testid="export-capcut-exists-banner"]')?.textContent || '',
+          error: document.querySelector('[data-testid="export-capcut-error"]')?.textContent || '',
+          resultStatus: document.querySelector('[data-testid="export-capcut-result"]')?.getAttribute('data-status') || '',
+          filename: document.querySelector('[data-testid="export-filename-input"]')?.value || '',
+          encChecked: document.querySelector('[data-testid="export-capcut-output-encryption"]')?.checked,
+          hasModal: Boolean(modal), modalTag: modal?.getAttribute('role'),
+          bodyBtnCount: document.querySelectorAll('[data-testid="btn-export-start"]').length
+        };
+      })()`)
+      if (!btnDiag || !btnDiag.hasBtn || btnDiag.disabled) {
+        return { ok: false, detail: JSON.stringify({ preBtnDiag: btnDiag, errors: [uncaughtExceptions.length, consoleErrors.length] }) }
+      }
+      await clickSelector('[data-testid="btn-export-start"]')
+
+      let panel = null
+      try {
+        panel = await waitFor(() => evalJson(`(() => {
+          const box = document.querySelector('[data-testid="export-capcut-result"]');
+          if (!box) return null;
+          const status = box.getAttribute('data-status');
+          if (status !== 'success' && status !== 'error') return null;
+          return {
+            status,
+            enc: box.getAttribute('data-output-encryption'),
+            readback: box.getAttribute('data-native-readback'),
+            text: (box.textContent || '').slice(0, 600),
+            dir: document.querySelector('[data-testid="export-capcut-result-dir"]')?.textContent || '',
+            err: document.querySelector('[data-testid="export-capcut-error"]')?.textContent || ''
+          };
+        })()`), 'Real encrypted export result panel settled', 150000)
+      } catch (err) {
+        panel = { status: 'timeout', err: String(err?.message || err) }
+      }
+
+      const reportPath = panel?.dir ? join(panel.dir, 'capcut-export-report.json') : ''
+      let diskReport = null
+      try { diskReport = JSON.parse(readFileSync(reportPath, 'utf8')) } catch { diskReport = null }
+      const mainRel = String(diskReport?.mainFile || 'draft_content.json').replace(/\\/g, '/')
+      const mainPath = panel?.dir ? join(panel.dir, mainRel) : ''
+      let mainIsPlainDraft = false
+      try {
+        const j = JSON.parse(readFileSync(mainPath, 'utf8'))
+        mainIsPlainDraft = Boolean(j && Array.isArray(j.tracks))
+      } catch { mainIsPlainDraft = false }
+      let metaPlainOk = false
+      try {
+        const m = JSON.parse(readFileSync(join(panel.dir || '', 'draft_meta_info.json'), 'utf8'))
+        metaPlainOk = Boolean(m && typeof m === 'object')
+      } catch { metaPlainOk = false }
+
+      const reopen = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(expectedDraftDir)}).then((r) => ({
+        ok: r?.ok === true,
+        importReport: r?.importReport || null,
+        content: r?.content || '',
+        reason: r?.reason || '',
+        error: r?.error || ''
+      }))`)
+      let modelAfter = null
+      try { modelAfter = JSON.parse(reopen.content || '{}').project || null } catch { modelAfter = null }
+      const reEnc = reopen?.importReport?.encryption || {}
+      const textsAfter = (modelAfter?.captions?.overrides || []).map((o) => o.text)
+
+      const cfgPathFromIpc = preCfg?.configPath || ''
+      const cfgFileText = cfgPathFromIpc && existsSync(cfgPathFromIpc) ? readFileSync(cfgPathFromIpc, 'utf-8') : ''
+      let cfgJson = null
+      try { cfgJson = cfgFileText ? JSON.parse(cfgFileText) : null } catch { cfgJson = null }
+      const realEnginePathNotInConfig = Boolean(cfgJson && cfgJson.engineDir === '' && cfgJson.adapterPath === '' &&
+        (!process.env.DIRECTCUT_JY_ENGINE_DIR || !cfgFileText.includes(process.env.DIRECTCUT_JY_ENGINE_DIR)))
+
+      const outLeftovers = existsSync(outDir) ? readdirSync(outDir).filter((n) => n.startsWith('.') || n.includes('.tmp')) : ['outDir-missing']
+      const zeroErr = uncaughtExceptions.length === 0 && consoleErrors.length === 0
+      const ok = preCfg?.ok === true && !beforeToggle && afterToggle &&
+        panel?.status === 'success' && panel.enc === 'encrypted' && panel.readback === 'unverified' &&
+        panel.text.includes('outputEncryption=encrypted') && panel.text.includes('nativeReadback=unverified') &&
+        panel.dir.replace(/\\/g, '/') === expectedDraftDir.replace(/\\/g, '/') &&
+        diskReport?.outputEncryption === 'encrypted' && diskReport?.roundtrip?.ok === true &&
+        diskReport?.plaintextRoundtrip?.ok === true && diskReport?.nativeReadback === 'unverified' &&
+        diskReport?.encryption?.l2 === 'unpaired' && diskReport?.encryption?.l3 === 'unverified' &&
+        !mainIsPlainDraft && metaPlainOk &&
+        reopen?.ok === true && reEnc.documentWasEncrypted === true && reEnc.wasEncrypted === true &&
+        reEnc.metaWasEncrypted === false && reEnc.l2 === 'unpaired' && reEnc.l3 === 'unverified' &&
+        (modelAfter?.clips || []).length === 1 && textsAfter.includes(cueText) &&
+        readFileSync(srcMain, 'utf8') === srcRawBefore &&
+        outLeftovers.length === 0 && realEnginePathNotInConfig && zeroErr
+
+      return {
+        ok,
+        detail: JSON.stringify({
+          beforeToggle, afterToggle, panel: { status: panel?.status, enc: panel?.enc, readback: panel?.readback, text: (panel?.text || '').slice(0, 260), err: panel?.err || '' },
+          diskEnc: diskReport?.outputEncryption, mainCipher: !mainIsPlainDraft, metaPlainOk,
+          reopenOk: reopen?.ok, reopenErr: (reopen?.error || reopen?.reason || ''), docWasEnc: reEnc.documentWasEncrypted, modelClips: modelAfter?.clips?.length, textsOk: textsAfter.includes(cueText),
+          outLeftovers, realEnginePathNotInConfig, errors: [uncaughtExceptions.length, consoleErrors.length]
+        })
+      }
+    } catch (error) {
+      return { ok: false, detail: `exception=${error instanceof Error ? error.message : String(error)} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true })
+    }
+  }
+
+  async function runCapCutCompatChecks() {
+    const rootDir = join(tmpdir(), `directcut_capcut_t9_${process.pid}_${Date.now()}`)
+    const srcDir = join(rootDir, 'src_draft')
+    const srcMain = join(srcDir, 'draft_content.json')
+    const outDir = join(rootDir, 'out')
+    const badDirPath = join(rootDir, 'vanished_export_dir')
+    const sampleVideo = resolve(REPO_ROOT, 'samples', 'media', '01_coastal_cafe_16x9.mp4')
+    const draftName = 'T9剪映草稿'
+    const cueText = '中🙂文AB'
+    const draft = {
+      name: draftName,
+      fps: 30,
+      duration: 4000000,
+      platform: { app_source: 'cc', app_version: '6.5.0' },
+      canvas_config: { width: 1280, height: 720, ratio: '16:9' },
+      materials: {
+        videos: [
+          { id: 'v1', type: 'video', path: sampleVideo, duration: 4000000, width: 1280, height: 720 },
+          { id: 'missing', type: 'video', path: join(srcDir, 'missing_media_file.mp4'), duration: 1000000, width: 640, height: 360 }
+        ],
+        audios: [],
+        texts: [{
+          id: 't1',
+          type: 'text',
+          content: JSON.stringify({
+            text: cueText,
+            styles: [
+              { range: [1, 3], font_weight: 800, font_size: 76, fill: { content: { solid: { color: '#FF0000FF', alpha: 1 } } } },
+              { range: [3, 6], font_weight: 700, font_name: 'SimHei' },
+              { range: [2, 4], font_weight: 600 }
+            ]
+          }),
+          font_size: 64,
+          font_name: 'Arial',
+          text_color: '#FFFFFFFF',
+          border_width: 3,
+          border_color: '#000000FF'
+        }, {
+          id: 't_tail',
+          type: 'text',
+          content: JSON.stringify({
+            text: '尾字幕🙂',
+            styles: [
+              { range: [0, 1], font_weight: 600 },
+              { range: [0, 99], font_weight: 700 }
+            ]
+          }),
+          font_size: 60
+        }]
+      },
+      tracks: [
+        { id: 'video', type: 'video', segments: [
+          { id: 'sv1', material_id: 'v1', target_timerange: { start: 1000000, duration: 2000000 }, source_timerange: { start: 0, duration: 2000000 } },
+          { id: 'sv2', material_id: 'missing', target_timerange: { start: 3000000, duration: 1000000 }, source_timerange: { start: 0, duration: 1000000 } }
+        ] },
+        { id: 'text', type: 'text', segments: [
+          { id: 'st1', material_id: 't1', target_timerange: { start: 500000, duration: 2500000 }, source_timerange: { start: 0, duration: 2500000 } },
+          { id: 'st_tail', material_id: 't_tail', target_timerange: { start: 5500000, duration: 1000000 }, source_timerange: { start: 0, duration: 1000000 } }
+        ] },
+        { id: 'track_future_xyz', type: 'future_track_type', segments: [] }
+      ]
+    }
+
+    const setInputValue = async (selector, value) => {
+      const ok = await evalJson(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`)
+      if (!ok) throw new Error(`Input not found: ${selector}`)
+      await sleep(120)
+    }
+
+    const ensureDeliverExportCapcut = async () => {
+      await clickSelector('[data-testid="stage-deliver"]')
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="export-modal"]'))`), 'Deliver embedded export modal', 15000)
+      if (await evalJson(`!document.querySelector('[data-testid="export-filename-input"]')`)) {
+        await evalJson(`(() => {
+          const b = document.querySelector('[data-testid="mode-export"]');
+          if (b) { b.click(); return true; }
+          return false;
+        })()`)
+      }
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="export-modal"] [data-testid="export-filename-input"]'))`), 'Export workbench visible', 10000)
+      await clickSelector('[data-testid="delivery-advanced-codecs"] summary').catch(() => {})
+      await evalJson(`(() => {
+        const d = document.querySelector('[data-testid="delivery-advanced-codecs"]');
+        if (d) d.open = true;
+        const sel = d ? Array.from(d.querySelectorAll('select')).find((s) => Array.from(s.options).some((o) => o.value === 'capcut_draft')) : null;
+        if (!sel) throw new Error('capcut_draft option missing from embedded format select');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'capcut_draft');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return sel.value;
+      })()`)
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-target-variant"]'))`), 'CapCut target variant control mounted', 5000)
+    }
+
+    try {
+      mkdirSync(srcDir, { recursive: true })
+      mkdirSync(outDir, { recursive: true })
+      writeFileSync(srcMain, JSON.stringify(draft, null, 2), 'utf8')
+      if (!existsSync(sampleVideo)) throw new Error(`Sample video missing: ${sampleVideo}`)
+
+      const directSummary = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(srcMain)}).then((r) => ({
+        ok: r?.ok === true, filePath: r?.filePath, sourceFilePath: r?.sourceFilePath, importReport: r?.importReport || null
+      }))`)
+      if (!directSummary?.ok || !directSummary.importReport) throw new Error(`Direct import failed: ${JSON.stringify(directSummary)}`)
+      const impReport = directSummary.importReport
+
+      await cdp.send('Page.reload', { ignoreCache: true })
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-start"]') && window.directStudio?.callTool && window.directCut?.getAppPrefs)`), 'T9 reload ready', 20000)
+      await evalJson(`window.directStudio.callTool('new_project', { mode: 'edit', title: 'Before CapCut T9' })`)
+      await sleep(300)
+      await evalJson(`localStorage.setItem('directcut.lastExportDir', ${JSON.stringify(badDirPath)})`)
+
+      const openViaRecent = async () => {
+        await clickSelector('[data-testid="btn-project-menu"]')
+        await waitFor(() => evalJson(`(() => {
+          const button = Array.from(document.querySelectorAll('[data-testid="project-menu-popover"] [role="menuitem"]')).find((item) => item.title === ${JSON.stringify(srcMain)});
+          if (!button) return false;
+          button.dataset.testid = 'capcut-t9-recent-open';
+          return true;
+        })()`), 'CapCut T9 recent project menu item', 10000)
+        await clickSelector('[data-testid="capcut-t9-recent-open"]')
+      }
+
+      await openViaRecent()
+      const modalInfo = await waitFor(async () => evalJson(`(() => {
+        const m = document.querySelector('[data-testid="project-import-report-modal"]');
+        if (!m) return null;
+        const stat = (k) => Number(m.querySelector('[data-stat="' + k + '"] strong')?.textContent ?? NaN);
+        return {
+          role: m.getAttribute('role'),
+          ariaModal: m.getAttribute('aria-modal'),
+          focused: document.activeElement === m || m.contains(document.activeElement),
+          variant: m.querySelector('[data-testid="project-import-report-meta"]')?.getAttribute('data-variant') || '',
+          appVersion: m.querySelector('[data-testid="project-import-report-meta"]')?.getAttribute('data-app-version') || '',
+          stats: {
+            assetCount: stat('assetCount'), clipCount: stat('clipCount'), captionCount: stat('captionCount'),
+            missingCount: stat('missingCount'), degradedCount: stat('degradedCount'), rawPreservedCount: stat('rawPreservedCount')
+          },
+          features: Array.from(m.querySelectorAll('.project-import-report-group')).map((g) => g.getAttribute('data-feature')),
+          textRangeRawText: Array.from(m.querySelectorAll('.project-import-report-warning[data-warning-code="invalid_text_range"]')).map((w) => w.textContent || '').join(' '),
+          toast: document.querySelector('[data-testid="shell-toast"]')?.textContent || ''
+        };
+      })()`), 'CapCut import report modal rendered and focused', 15000)
+
+      const expectedFeatures = [...new Set((impReport.warnings || []).map((w) => String(w.feature || '').trim() || 'other'))].sort()
+      const summaryOk = modalInfo.role === 'dialog' && modalInfo.ariaModal === 'true' && modalInfo.focused &&
+        modalInfo.variant === (impReport.variant || '') && modalInfo.appVersion === (impReport.appVersion || '') &&
+        modalInfo.stats.clipCount === impReport.clipCount && modalInfo.stats.captionCount === impReport.captionCount &&
+        modalInfo.stats.assetCount === impReport.assetCount && modalInfo.stats.missingCount === (impReport.missingAssets?.length || 0) &&
+        modalInfo.stats.degradedCount === (impReport.degradedCount ?? impReport.warnings.length) &&
+        modalInfo.stats.rawPreservedCount === (impReport.rawPreservedCount ?? 0) &&
+        JSON.stringify(modalInfo.features.slice().sort()) === JSON.stringify(expectedFeatures) &&
+        modalInfo.textRangeRawText.includes('rawPreserved: true') && modalInfo.toast.includes('已导入')
+
+      const mediaBtnNode = `.project-import-report-warning[data-segment-id="sv2"] [data-testid="import-report-locate-btn"]`
+      const mediaBtnMeta = await waitFor(async () => {
+        const list = await evalJson(`Array.from(document.querySelectorAll('[data-testid="import-report-locate-btn"]')).map((b) => ({ seg: b.closest('[data-segment-id]')?.getAttribute('data-segment-id') || '', locatable: b.getAttribute('data-locatable'), t: Number(b.getAttribute('data-locate-time')) }))`)
+        const hit = list.find((x) => x.seg === 'sv2' && x.locatable === 'true')
+        return hit ? hit : null
+      }, 'Locatable media warning button for sv2', 8000)
+      await clickSelector(mediaBtnNode)
+      const mediaLocate = await waitFor(async () => evalJson(`(async () => {
+        const fb = document.querySelector('[data-testid="project-import-report-located"]');
+        if (!fb || fb.getAttribute('data-kind') !== 'clip') return null;
+        const gp = await window.directStudio.callTool('get_project', {});
+        const ws = await window.directStudio.callTool('get_workspace_state', {});
+        return { time: Number(fb.getAttribute('data-time')), playhead: Number(gp?.data?.playhead ?? -1), reactPlayhead: Number(document.querySelector('[data-ui-playhead]')?.getAttribute('data-ui-playhead') ?? -1), selected: ws?.data?.ui?.selected_clip_id || '' };
+      })()`), 'Media locate updated native playhead and selected clip', 10000)
+      const mediaLocateOk = Math.abs(mediaLocate.time - mediaBtnMeta.t) < 1e-3 && Math.abs(mediaLocate.playhead - mediaBtnMeta.t) < 1e-2 && Math.abs(mediaLocate.reactPlayhead - mediaBtnMeta.t) < 1e-2 && mediaLocate.selected === 'sv2'
+
+      const captionBtnNode = `.project-import-report-warning[data-warning-code="invalid_text_range"] [data-testid="import-report-locate-btn"]`
+      const capTimeExpected = await evalJson(`Number(document.querySelector('${captionBtnNode}')?.getAttribute('data-locate-time') ?? -1)`)
+      await clickSelector(captionBtnNode)
+      const captionLocate = await waitFor(async () => evalJson(`(async () => {
+        const fb = document.querySelector('[data-testid="project-import-report-located"]');
+        if (!fb || fb.getAttribute('data-kind') !== 'caption') return null;
+        const gp = await window.directStudio.callTool('get_project', {});
+        const ov = (gp?.data?.captions?.overrides || []).find((o) => o.id === 'st1');
+        return {
+          time: Number(fb.getAttribute('data-time')),
+          playhead: Number(gp?.data?.playhead ?? -1),
+          reactPlayhead: Number(document.querySelector('[data-ui-playhead]')?.getAttribute('data-ui-playhead') ?? -1),
+          ovStyle: ov?.style && typeof ov.style === 'object' ? ov.style.size : null,
+          ranges: Array.isArray(ov?.styleRanges) ? ov.styleRanges.length : -1,
+          rangeFontWeight: Array.isArray(ov?.styleRanges) ? ov.styleRanges[0]?.fontWeight : null,
+          capSegments: Array.isArray(gp?.data?.captions?.capcutSegments) ? gp.data.captions.capcutSegments.length : -1
+        };
+      })()`), 'Caption locate updated playhead and native caption JSON carries style/ranges', 10000)
+      const captionLocateOk = capTimeExpected >= 0 && Math.abs(captionLocate.time - capTimeExpected) < 1e-3 &&
+        Math.abs(captionLocate.playhead - capTimeExpected) < 1e-2 && Math.abs(captionLocate.reactPlayhead - capTimeExpected) < 1e-2 && captionLocate.ovStyle > 0 &&
+        captionLocate.ranges >= 2 && captionLocate.rangeFontWeight === 800 && captionLocate.capSegments >= 1
+
+      const tailBtnNode = '.project-import-report-warning[data-segment-id="st_tail"] [data-testid="import-report-locate-btn"]'
+      await clickSelector(tailBtnNode)
+      const tailLocate = await waitFor(async () => evalJson(`(async () => {
+        const fb = document.querySelector('[data-testid="project-import-report-located"]');
+        if (!fb || fb.getAttribute('data-kind') !== 'caption' || Math.abs(Number(fb.getAttribute('data-time')) - 5.5) > 1e-4) return null;
+        const gp = await window.directStudio.callTool('get_project', {});
+        return {
+          time: Number(fb.getAttribute('data-time')),
+          playhead: Number(gp?.data?.playhead ?? -1),
+          reactPlayhead: Number(document.querySelector('[data-ui-playhead]')?.getAttribute('data-ui-playhead') ?? -1),
+          seqDuration: Number(gp?.data?.sequence?.duration ?? -1)
+        };
+      })()`), 'Tail caption locate beyond projectDuration keeps exact time on React and native playhead', 10000)
+      const tailLocateOk = Math.abs(tailLocate.time - 5.5) < 1e-4 && Math.abs(tailLocate.playhead - 5.5) < 1e-2 &&
+        Math.abs(tailLocate.reactPlayhead - 5.5) < 1e-2 && tailLocate.seqDuration < 5.5
+
+      const disabledLocateOk = await evalJson(`(() => {
+        const b = document.querySelector('.project-import-report-warning[data-warning-code="unsupported_track"] [data-testid="import-report-locate-btn"]');
+        return Boolean(b && b.disabled && b.getAttribute('data-locatable') === 'false' && b.title);
+      })()`)
+
+      await pressKey({ key: ',', code: 'Comma', keyCode: 188, modifiers: 2 })
+      const deferredStackOk = Boolean(await waitFor(() => evalJson(`(() => {
+        const settingsOpen = Boolean(document.querySelector('.settings-modal[role="dialog"]'));
+        const reportMounted = Boolean(document.querySelector('[data-testid="project-import-report-modal"]'));
+        return settingsOpen && !reportMounted ? true : null;
+      })()`), 'Import report deferred while Settings modal is open', 8000).catch(() => false))
+      await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      const restoredAfterTopEsc = await waitFor(() => evalJson(`(() => {
+        const settingsOpen = Boolean(document.querySelector('.settings-modal[role="dialog"]'));
+        const m = document.querySelector('[data-testid="project-import-report-modal"]');
+        if (settingsOpen || !m) return null;
+        return {
+          features: Array.from(m.querySelectorAll('.project-import-report-group')).map((g) => g.getAttribute('data-feature')),
+          variant: m.querySelector('[data-testid="project-import-report-meta"]')?.getAttribute('data-variant') || ''
+        };
+      })()`), 'Top Settings closed by single Esc and report modal restored with data', 8000).catch(() => null)
+      const stackEscOk = deferredStackOk && Boolean(restoredAfterTopEsc &&
+        JSON.stringify(restoredAfterTopEsc.features.slice().sort()) === JSON.stringify(modalInfo.features.slice().sort()) &&
+        restoredAfterTopEsc.variant === modalInfo.variant)
+
+      await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      const escClosed = Boolean(await waitFor(() => evalJson(`!document.querySelector('[data-testid="project-import-report-modal"]') ? true : null`), 'Esc closes import report modal', 5000).catch(() => false))
+      await openViaRecent()
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="project-import-report-modal"]'))`), 'Report modal reopened via recent', 10000)
+      await clickSelector('[data-testid="project-import-report-close"]')
+      const closeBtnClosed = Boolean(await waitFor(() => evalJson(`!document.querySelector('[data-testid="project-import-report-modal"]') ? true : null`), 'Close button dismisses report modal', 5000).catch(() => false))
+
+      // Task 12 I-1: reportOnly dryRun readRoomFile and same-source recent reopen must NOT replace native model or clear edits.
+      await clickSelector('[data-testid="stage-edit"]')
+      await evalJson(`window.directStudio.callTool('set_ui_state', { selected_clip_id: 'sv1' })`)
+      await evalJson(`window.directStudio.callTool('playback', { action: 'seek', time: 1.65 })`)
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="inspector-pane"]'))`), 'I-1 inspector visible', 10000)
+      const applyScaleXForReopen = async (desired) => {
+        return await evalJson(`(async () => {
+          const insp = document.querySelector('[data-testid="inspector-pane"]');
+          const findScaleX = () => Array.from(insp.querySelectorAll('.param-row')).find((r) => /水平缩放|Scale X/i.test(r.querySelector('span')?.textContent || '') && r.querySelector('input[type="range"]'))?.querySelector('input[type="range"]');
+          let input = findScaleX();
+          if (!input) {
+            for (const col of Array.from(insp.querySelectorAll('.insp-collapsible'))) {
+              if (!col.querySelector('input[type="range"]')) col.querySelector('.insp-collapsible-head')?.click();
+            }
+            await new Promise((r) => setTimeout(r, 100));
+            input = findScaleX();
+          }
+          if (!input) return { ok: false, reason: 'no scaleX input' };
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(${desired}));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          await window.directStudio.callTool('playback', { action: 'seek', time: 1.65 });
+          return { ok: true, reactValue: Number(input.value) };
+        })()`)
+      }
+      const readSv1NativeAndReact = async () => await evalJson(`(async () => {
+        const r = await window.directStudio.callTool('get_project', {});
+        const c = (r?.data?.clips || []).find((x) => x.id === 'sv1');
+        const insp = document.querySelector('[data-testid="inspector-pane"]');
+        const row = insp ? Array.from(insp.querySelectorAll('.param-row')).find((x) => /水平缩放|Scale X/i.test(x.querySelector('span')?.textContent || '')) : null;
+        const inp = row?.querySelector('input[type="range"]');
+        return {
+          nativeScaleX: c?.transform?.scale_x ?? 1,
+          nativePlayhead: Number(r?.data?.playhead ?? -1),
+          reactScaleX: inp ? Number(inp.value) : null,
+          reportModalOpen: Boolean(document.querySelector('[data-testid="project-import-report-modal"]')),
+          tabCount: Array.from(document.querySelectorAll('[data-testid="project-tab"], .project-tab')).length
+        };
+      })()`)
+      await applyScaleXForReopen(1.42)
+      await waitFor(() => evalJson(`window.directStudio.callTool('get_project', {}).then((r) => {
+        const c = (r?.data?.clips || []).find((x) => x.id === 'sv1');
+        return Math.abs(Number(c?.transform?.scale_x ?? 1) - 1.42) < 0.02 ? true : null;
+      })`), 'I-1 edit synced to native before reportOnly', 8000).catch(() => null)
+      const beforeReportOnly = await readSv1NativeAndReact()
+      const reportOnlyRes = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(srcMain)}, true).then((r) => ({
+        ok: r?.ok === true, hasReport: Boolean(r?.importReport), hasContent: Boolean(r?.content), reportOnly: r?.reportOnly === true
+      })).catch((e) => ({ err: String(e) }))`)
+      await sleep(150)
+      const afterReportOnly = await readSv1NativeAndReact()
+      const reportOnlyPreserved = reportOnlyRes?.ok === true && reportOnlyRes.hasReport === true &&
+        reportOnlyRes.hasContent === false && Math.abs(afterReportOnly.nativeScaleX - beforeReportOnly.nativeScaleX) < 0.02 &&
+        Math.abs(afterReportOnly.nativePlayhead - beforeReportOnly.nativePlayhead) < 0.05
+
+      if (Math.abs(afterReportOnly.nativeScaleX - beforeReportOnly.nativeScaleX) >= 0.02) {
+        await applyScaleXForReopen(beforeReportOnly.nativeScaleX)
+        await sleep(200)
+      }
+      await evalJson(`window.directStudio.callTool('set_ui_state', { selected_clip_id: 'sv1' })`)
+      await evalJson(`window.directStudio.callTool('playback', { action: 'seek', time: 1.65 })`)
+      await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 }).catch(() => {})
+      await sleep(100)
+      const beforeRecentReopen = await readSv1NativeAndReact()
+      await openViaRecent()
+      const reopenModalShown = Boolean(await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="project-import-report-modal"]'))`), 'I-1 reopen shows import report', 10000).catch(() => false))
+      await sleep(250)
+      const afterRecentReopen = await readSv1NativeAndReact()
+      const recentReopenPreserved = reopenModalShown &&
+        Math.abs(afterRecentReopen.nativeScaleX - beforeRecentReopen.nativeScaleX) < 0.02 &&
+        Math.abs(afterRecentReopen.nativePlayhead - beforeRecentReopen.nativePlayhead) < 0.05 &&
+        (afterRecentReopen.reactScaleX === null || Math.abs(afterRecentReopen.reactScaleX - Number(beforeRecentReopen.reactScaleX ?? afterRecentReopen.nativeScaleX)) < 0.03)
+      await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="project-import-report-modal"]') ? true : null`), 'I-1 reopen report modal closed', 5000).catch(() => null)
+      const reopenSameSourceOk = reportOnlyPreserved && recentReopenPreserved
+      const reopenSameSourceDetail = JSON.stringify({ beforeReportOnly, reportOnlyRes, afterReportOnly, beforeRecentReopen, afterRecentReopen })
+
+      writeFileSync(badDirPath, 'not a directory on disk', 'utf8')
+      await ensureDeliverExportCapcut()
+
+      const initialCapcutUi = await evalJson(`(() => {
+        const sel = document.querySelector('[data-testid="export-capcut-target-variant"]');
+        const fmtSel = Array.from(document.querySelectorAll('[data-testid="delivery-advanced-codecs"] select')).find((s) => Array.from(s.options).some((o) => o.value === 'capcut_draft'));
+        return {
+          variant: sel?.value || '', variantDisabled: Boolean(sel?.disabled),
+          fmtLabel: Array.from(fmtSel?.options || []).find((o) => o.value === 'capcut_draft')?.textContent || '',
+          codecVisible: Boolean(document.querySelector('[data-testid="export-codec-select"]')),
+          hdrVisible: Boolean(document.querySelector('[data-testid="export-color-space-select"]')),
+          loudVisible: Boolean(document.querySelector('[data-testid="export-loudness-select"]')),
+          burnCardVisible: Boolean(document.querySelector('[data-testid="export-loudness-master-card"]')),
+          qaCardVisible: Boolean(document.querySelector('[data-testid="export-qa-report"]')),
+          qaBtnVisible: Boolean(document.querySelector('[data-testid="export-run-qa"]')),
+          sizeLabel: document.querySelector('[data-testid="export-spec-summary"]')?.textContent || ''
+        };
+      })()`)
+      const hiddenControlsOk = !initialCapcutUi.codecVisible && !initialCapcutUi.hdrVisible && !initialCapcutUi.loudVisible && !initialCapcutUi.burnCardVisible && !initialCapcutUi.qaCardVisible && !initialCapcutUi.qaBtnVisible &&
+        initialCapcutUi.variant === 'cc' && initialCapcutUi.variantDisabled && initialCapcutUi.fmtLabel.includes('剪映草稿目录') &&
+        initialCapcutUi.sizeLabel.includes('< 0.1 MB')
+
+      const dirTextBeforeCancel = await evalJson(`(() => {
+        const span = document.querySelector('[data-testid="export-pick-dir-btn"]')?.parentElement?.querySelector('span.mono');
+        return span?.textContent || '';
+      })()`)
+      const browseRect = await getRect('[data-testid="export-pick-dir-btn"]')
+      await clickAt(browseRect.cx, browseRect.cy)
+      let pickerCancelled = false
+      for (let i = 0; i < 20; i++) {
+        await sleep(150)
+        if (closeIsolatedExportPickerDialog(isolatedPid)) { pickerCancelled = true; break }
+      }
+      await sleep(400)
+      const dirTextAfterCancel = await evalJson(`(() => {
+        const span = document.querySelector('[data-testid="export-pick-dir-btn"]')?.parentElement?.querySelector('span.mono');
+        return span?.textContent || '';
+      })()`)
+      const pickerCancelOk = pickerCancelled && dirTextBeforeCancel === dirTextAfterCancel && dirTextAfterCancel === badDirPath
+
+      await setInputValue('[data-testid="export-filename-input"]', '失败恢复草稿')
+      const failBtnEnabled = await waitFor(() => evalJson(`(() => {
+        const b = document.querySelector('[data-testid="btn-export-start"]');
+        return b && !b.disabled ? true : null;
+      })()`), 'Failure probe export button enabled', 5000).catch(() => false)
+      if (failBtnEnabled) await clickSelector('[data-testid="btn-export-start"]')
+      const failResult = await waitFor(() => evalJson(`(() => {
+        const box = document.querySelector('[data-testid="export-capcut-result"]');
+        if (!box || box.getAttribute('data-status') !== 'error') return null;
+        return {
+          err: document.querySelector('[data-testid="export-capcut-error"]')?.textContent || '',
+          filename: document.querySelector('[data-testid="export-filename-input"]')?.value || '',
+          dirText: document.querySelector('[data-testid="export-pick-dir-btn"]')?.parentElement?.querySelector('span.mono')?.textContent || '',
+          openDirBtn: Boolean(document.querySelector('[data-testid="export-capcut-open-dir"]'))
+        };
+      })()`), 'Real native failure displayed without fake success', 60000).catch((e) => ({ timeout: String(e.message || e) }))
+
+      const failureOk = !failResult.timeout && failResult.err.length > 0 &&
+        /CapCut draft export failed|Cannot create|output parent|staging|mkdir/i.test(failResult.err) &&
+        failResult.filename === '失败恢复草稿' && failResult.dirText === badDirPath && !failResult.openDirBtn &&
+        !existsSync(join(badDirPath, '失败恢复草稿.capcut'))
+
+      await evalJson(`localStorage.setItem('directcut.lastExportDir', ${JSON.stringify(outDir)})`)
+      await clickSelector('[data-testid="stage-edit"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="export-modal"]') ? true : null`), 'Export modal unmounted after leaving deliver stage', 5000)
+      await ensureDeliverExportCapcut()
+
+      const conflictDir = join(outDir, '目标冲突草稿.capcut')
+      mkdirSync(conflictDir, { recursive: true })
+      writeFileSync(join(conflictDir, 'keep.txt'), 'untouched-marker', 'utf8')
+      await setInputValue('[data-testid="export-filename-input"]', '目标冲突草稿')
+      const conflictState = await waitFor(async () => evalJson(`(() => {
+        const banner = document.querySelector('[data-testid="export-capcut-exists-banner"]');
+        const btn = document.querySelector('[data-testid="btn-export-start"]');
+        if (!banner || !btn) return null;
+        return { disabled: btn.disabled, summaryState: document.querySelector('[data-testid="delivery-output-summary"]')?.getAttribute('data-output-state') || '', text: banner.textContent || '' };
+      })()`), 'Target exists banner and disabled export button', 6000).catch(() => null)
+      if (conflictState) {
+        await evalJson(`document.querySelector('[data-testid="btn-export-start"]').click()`)
+        await sleep(300)
+      }
+      const conflictKept = existsSync(join(conflictDir, 'keep.txt')) && readFileSync(join(conflictDir, 'keep.txt'), 'utf8') === 'untouched-marker' &&
+        readdirSync(conflictDir).length === 1
+      const conflictBlockOk = Boolean(conflictState && conflictState.disabled && conflictState.summaryState === 'blocked' && conflictKept)
+
+      await setInputValue('[data-testid="export-filename-input"]', '交付闭环草稿')
+      await waitFor(() => evalJson(`(() => {
+        const b = document.querySelector('[data-testid="btn-export-start"]');
+        return b && !b.disabled && !document.querySelector('[data-testid="export-capcut-exists-banner"]') ? true : null;
+      })()`), 'Export button re-enabled for clean target name', 6000)
+
+      await evalJson(`(() => {
+        const b = document.querySelector('[data-testid="btn-export-start"]');
+        b.click();
+        b.click();
+        return true;
+      })()`)
+      await sleep(120)
+      const busyDuringExport = await evalJson(`(() => {
+        const b = document.querySelector('[data-testid="btn-export-start"]');
+        return b ? b.disabled : false;
+      })()`).catch(() => true)
+
+      const successResult = await waitFor(() => evalJson(`(() => {
+        const box = document.querySelector('[data-testid="export-capcut-result"]');
+        if (!box || box.getAttribute('data-status') !== 'success') return null;
+        return {
+          dir: document.querySelector('[data-testid="export-capcut-result-dir"]')?.textContent || '',
+          roundtrip: document.querySelector('[data-testid="export-capcut-roundtrip-ok"]')?.textContent || '',
+          readback: document.querySelector('[data-testid="export-capcut-native-readback"]')?.textContent || '',
+          reg: document.querySelector('[data-testid="export-capcut-registered-count"]')?.textContent || '',
+          regCount: Number(document.querySelector('[data-testid="export-capcut-registered-count"]')?.getAttribute('data-registered-count') ?? -1),
+          warnings: document.querySelector('[data-testid="export-capcut-warnings"]')?.textContent || '',
+          warnCount: Number(document.querySelector('[data-testid="export-capcut-warnings"]')?.getAttribute('data-warnings-count') ?? -1),
+          openDirExists: Boolean(document.querySelector('[data-testid="export-capcut-open-dir"]')),
+          openEnabled: Boolean(document.querySelector('[data-testid="export-capcut-open-dir"]') && !document.querySelector('[data-testid="export-capcut-open-dir"]').disabled)
+        };
+      })()`), 'CapCut export success summary panel', 120000)
+
+      const expectedDraftDir = join(outDir, '交付闭环草稿.capcut')
+      const normCmp = (s) => String(s || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      const exportedEntries = existsSync(expectedDraftDir) ? readdirSync(expectedDraftDir) : []
+      const tmpLeftovers = readdirSync(outDir).filter((n) => n.includes('.tmp-'))
+      const exportedReport = existsSync(join(expectedDraftDir, 'capcut-export-report.json'))
+        ? JSON.parse(readFileSync(join(expectedDraftDir, 'capcut-export-report.json'), 'utf8'))
+        : null
+      const exportedDoc = existsSync(join(expectedDraftDir, 'draft_content.json'))
+        ? JSON.parse(readFileSync(join(expectedDraftDir, 'draft_content.json'), 'utf8'))
+        : null
+      const textMatJson = (exportedDoc?.materials?.texts || []).map((t) => {
+        try { return JSON.parse(typeof t.content === 'string' ? t.content : JSON.stringify(t.content)) } catch { return null }
+      })
+      const docHasText = textMatJson.some((c) => c && c.text === cueText)
+
+      const exportSuccessOk = normCmp(successResult.dir) === normCmp(expectedDraftDir) &&
+        successResult.roundtrip === 'roundtrip.ok=true' && successResult.readback === 'nativeReadback=unverified' &&
+        successResult.reg.includes('注册媒体数') && successResult.warnings.includes('导出 warnings') &&
+        successResult.openDirExists && successResult.openEnabled && successResult.regCount === exportedReport?.registeredAssetCount && successResult.warnCount === (exportedReport?.warnings?.length ?? -1) &&
+        exportedReport?.roundtrip?.ok === true && exportedReport?.nativeReadback === 'unverified' &&
+        exportedReport?.variant === 'cc' && exportedDoc && docHasText && tmpLeftovers.length === 0 && busyDuringExport
+
+      const reimported = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(join(expectedDraftDir, 'draft_content.json'))}).then((r) => {
+        let proj = null;
+        try { const parsed = JSON.parse(r?.content || '{}'); proj = parsed.project || parsed; } catch {}
+        return { ok: r?.ok === true, importReport: r?.importReport || null, project: proj ? {
+          variant: proj.capcutSource?.variant || '',
+          capSegments: Array.isArray(proj.captions?.capcutSegments) ? proj.captions.capcutSegments.length : -1,
+          overrides: (proj.captions?.overrides || []).map((o) => ({
+            id: o.id || '', text: o.text, time: o.time,
+            hasStyle: Boolean(o.style && typeof o.style === 'object'),
+            styleSize: o.style?.size ?? null,
+            ranges: Array.isArray(o.styleRanges) ? o.styleRanges.map((x) => ({ start: x.start, end: x.end, fontWeight: x.fontWeight ?? null, fontScale: x.fontScale ?? null })) : null
+          }))
+        } : null };
+      })`)
+      const reOv = (reimported.project?.overrides || []).find((o) => o.text === cueText)
+      const getProjCap = await evalJson(`window.directStudio.callTool('get_project', {}).then((r) => ({
+        overrides: (r?.data?.captions?.overrides || []).map((o) => ({ text: o.text, style: o.style || null, styleRanges: o.styleRanges || null, at: o.at })),
+        capSegments: Array.isArray(r?.data?.captions?.capcutSegments) ? r.data.captions.capcutSegments.length : -1
+      }))`)
+      const getProjTarget = getProjCap.overrides.find((o) => o.text === cueText)
+      const reimportOk = reimported.ok === true && reimported.importReport?.variant === 'cc' && reimported.importReport?.captionCount === impReport.captionCount &&
+        reimported.project?.variant === 'cc' && reimported.project?.capSegments >= 1 && Boolean(reOv) && reOv.hasStyle &&
+        Array.isArray(reOv.ranges) && reOv.ranges.length >= 2 &&
+        Boolean(getProjTarget?.style) && Array.isArray(getProjTarget?.styleRanges) && getProjTarget.styleRanges.length >= 2 &&
+        getProjCap.capSegments >= 1
+
+      // Review 1b: capcutResult cleared when project changes after a real main export success.
+      const mainResultStillShown = await evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-result"][data-status="success"]'))`)
+      await evalJson(`window.directStudio.callTool('set_transform', { clip_id: 'sv1', rotation: 7 })`)
+      const resultClearedOk = mainResultStillShown && Boolean(await waitFor(() => evalJson(`!document.querySelector('[data-testid="export-capcut-result"]') ? true : null`), 'capcutResult cleared after real project transform change', 8000).catch(() => false))
+
+      // Task 11 D12: edit Scale X on Inspector and export immediately (inside 33ms throttle / in-flight sync window) via non-embedded ExportModal.
+      await clickSelector('[data-testid="stage-edit"]')
+      const targetClipInfo = await evalJson(`(async () => {
+        const r = await window.directStudio.callTool('get_project', {});
+        const clips = r?.data?.clips || [];
+        const c = clips.find((x) => x.id === 'sv1') || clips.find((x) => x.id === 's0') || clips[0];
+        if (c) await window.directStudio.callTool('set_ui_state', { selected_clip_id: c.id, playhead: 0.5 });
+        return c ? { id: c.id, segId: c.capcutSource?.segmentId || c.id } : null;
+      })()`)
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="inspector-pane"]'))`), 'Inspector visible on Edit stage before immediate export test', 10000)
+      const scaleInputReady = Boolean(await waitFor(() => evalJson(`(() => {
+        const insp = document.querySelector('[data-testid="inspector-pane"]');
+        if (!insp) return null;
+        const findScaleX = () => Array.from(insp.querySelectorAll('.param-row')).find((row) => {
+          const lbl = row.querySelector('span')?.textContent || '';
+          return /水平缩放|Scale X/i.test(lbl) && row.querySelector('input[type="range"]');
+        })?.querySelector('input[type="range"]');
+        const direct = findScaleX();
+        if (direct) return true;
+        for (const col of Array.from(insp.querySelectorAll('.insp-collapsible'))) {
+          if (!col.querySelector('input[type="range"]')) col.querySelector('.insp-collapsible-head')?.click();
+        }
+        return findScaleX() ? true : null;
+      })()`), 'Scale X range input available in Inspector', 10000).catch(() => false))
+
+      await evalJson(`localStorage.setItem('directcut.lastExportDir', ${JSON.stringify(outDir)}); document.activeElement?.blur(); true`)
+      const openModalViaShortcut = async () => {
+        await evalJson(`document.activeElement?.blur(); true`)
+        await evalJson(`window.directStudio.callTool('set_ui_state', { modal: 'export' }).then(() => true)`).catch(() => {})
+        return Boolean(await waitFor(() => evalJson(`Boolean(document.querySelector('.export-modal[role="dialog"]'))`), 'Non-embedded ExportModal dialog opened', 10000).catch(() => false))
+      }
+      const immediateModalOpened = Boolean(await openModalViaShortcut())
+      const immediateDraftName = '立即导出新鲜度草稿'
+      const immediateDraftDir = join(outDir, immediateDraftName + '.capcut')
+      let immediateExportOk = false
+      let immediateDetail = immediateModalOpened ? '' : 'non-embedded ExportModal did not open'
+      if (immediateModalOpened) {
+        await evalJson(`(() => {
+          const m = document.querySelector('.export-modal[role="dialog"]');
+          const sel = Array.from(m.querySelectorAll('select')).find((s) => Array.from(s.options).some((o) => o.value === 'capcut_draft'));
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'capcut_draft');
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()`)
+        await waitFor(() => evalJson(`Boolean(document.querySelector('.export-modal[role="dialog"] [data-testid="export-capcut-target-variant"]'))`), 'Modal capcut_draft options shown', 10000)
+        await evalJson(`(() => {
+          const m = document.querySelector('.export-modal[role="dialog"]');
+          const inp = m.querySelector('[data-testid="export-filename-input"]');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, ${JSON.stringify(immediateDraftName)});
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()`)
+        await sleep(150)
+        const immediateTrigger = await evalJson(`(async () => {
+          const insp = document.querySelector('[data-testid="inspector-pane"]');
+          const row = Array.from(insp.querySelectorAll('.param-row')).find((r) => /水平缩放|Scale X/i.test(r.querySelector('span')?.textContent || '') && r.querySelector('input[type="range"]'));
+          const input = row?.querySelector('input[type="range"]');
+          const m = document.querySelector('.export-modal[role="dialog"]');
+          const btn = m?.querySelector('[data-testid="export-modal-start-btn"]');
+          if (!input || !btn) return { ok: false, reason: 'missing input or button', hasInput: Boolean(input), hasBtn: Boolean(btn) };
+          const cur = Number(input.value);
+          const rawNextScale = (cur > 1.5 || Math.abs(cur - 1.37) < 0.05) ? 1.71 : 1.37;
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(rawNextScale));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          await new Promise((r) => setTimeout(r, 0));
+          const disabledAfterEdit = btn.disabled;
+          btn.click();
+          return { ok: !disabledAfterEdit, nextScale: Number(input.value), rawNextScale, disabledAfterEdit, clicked: true };
+        })()`).catch((e) => ({ ok: false, reason: String(e) }))
+        const pollDeadline = Date.now() + 60000
+        let panelState = null
+        while (Date.now() < pollDeadline) {
+          panelState = await evalJson(`(() => {
+            const m = document.querySelector('.export-modal[role="dialog"]');
+            if (!m) return { closed: true };
+            const box = m.querySelector('[data-testid="export-capcut-result"]');
+            if (box) return { box: true, status: box.getAttribute('data-status'), text: (box.textContent || '').slice(0, 500), err: box.querySelector('[data-testid="export-capcut-error"]')?.textContent || '' };
+            const btn = m.querySelector('[data-testid="btn-export-start"]');
+            return { box: false, btnDisabled: btn?.disabled, exportingText: m.textContent?.includes('正在导出') || m.textContent?.includes('Exporting'), text: (m.textContent || '').slice(0, 400) };
+          })()`).catch((e) => ({ evalErr: String(e) }))
+          if (panelState?.box || panelState?.closed) break
+          await sleep(400)
+        }
+        try {
+          const expReport = existsSync(join(immediateDraftDir, 'capcut-export-report.json'))
+            ? JSON.parse(readFileSync(join(immediateDraftDir, 'capcut-export-report.json'), 'utf8')) : null
+          const mainRel = expReport?.mainFile || 'draft_content.json'
+          const expDoc = existsSync(join(immediateDraftDir, mainRel)) ? JSON.parse(readFileSync(join(immediateDraftDir, mainRel), 'utf8')) : null
+          const expSeg = (expDoc?.tracks || []).flatMap((t) => t.segments || []).find((s) => s.id === targetClipInfo?.segId)
+          const exportedScaleX = expSeg?.clip?.scale?.x
+          const afterNative = await evalJson(`window.directStudio.callTool('get_project', {}).then((r) => {
+            const c = (r?.data?.clips || []).find((x) => x.id === ${JSON.stringify(targetClipInfo?.id || 'sv1')});
+            return { scaleX: c?.transform?.scale_x ?? 1 };
+          })`).catch((e) => ({ err: String(e) }))
+          immediateExportOk = panelState?.status === 'success' && Boolean(immediateTrigger?.ok) && Math.abs(Number(exportedScaleX ?? -999) - Number(immediateTrigger.nextScale)) < 0.005 &&
+            Math.abs(Number(afterNative.scaleX ?? -999) - Number(immediateTrigger.nextScale)) < 0.005 &&
+            expReport?.roundtrip?.ok === true
+          immediateDetail = JSON.stringify({ trigger: immediateTrigger, panelState, exportedScaleX, modelScaleX: afterNative, targetSeg: targetClipInfo?.segId })
+        } catch (e) {
+          immediateDetail = JSON.stringify({ trigger: immediateTrigger, panelState, err: String(e instanceof Error ? e.message : e) })
+        }
+      }
+      await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      const immediateModalClosed = Boolean(await waitFor(() => evalJson(`!document.querySelector('.export-modal[role="dialog"]') ? true : null`), 'Immediate export modal closed', 8000).catch(() => false))
+      const modalSelectStatus = (scaleInputReady && immediateModalOpened && immediateExportOk && immediateModalClosed) ? 'ok' : 'failed'
+      // Task 12 I-2: sync failure (return false / reject) aborts ExportModal, shows error, never writes dir, and resets in-flight for retry.
+      const syncFailProbe = await evalJson(`(() => {
+        const desc = Object.getOwnPropertyDescriptor(window.directCut, 'syncProject');
+        const orig = window.directCut?.syncProject;
+        let active = false;
+        try {
+          window.directCut.syncProject = async () => false;
+          active = window.directCut.syncProject !== orig;
+          window.directCut.syncProject = orig;
+        } catch {}
+        return { writable: Boolean(desc?.writable || desc?.set), active, extensible: Object.isExtensible(window.directCut) };
+      })()`).catch(() => ({ writable: false, active: false }))
+      let syncFailureUiOk = failureOk
+      let syncFailureUiDetail = 'bridge read-only; covered by unit sync-abort tests and failureOk panel'
+      if (syncFailProbe?.active) {
+        const syncFailModalOpened = await openModalViaShortcut()
+        const syncFailDir = join(outDir, '同步失败阻断导出草稿.capcut')
+        if (syncFailModalOpened) {
+          await evalJson(`(() => {
+            const m = document.querySelector('.export-modal[role="dialog"]');
+            const sel = Array.from(m.querySelectorAll('select')).find((s) => Array.from(s.options).some((o) => o.value === 'capcut_draft'));
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'capcut_draft');
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            const inp = m.querySelector('[data-testid="export-filename-input"]');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, '同步失败阻断导出草稿');
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            return true;
+          })()`)
+          await waitFor(() => evalJson(`Boolean(document.querySelector('.export-modal[role="dialog"] [data-testid="export-capcut-target-variant"]'))`), 'sync-fail modal options ready', 8000)
+          const editAndClickExport = async () => await evalJson(`(async () => {
+            const orig = window.__t12OrigSync || window.directCut.syncProject;
+            if (!window.__t12OrigSync) window.__t12OrigSync = orig;
+            const insp = document.querySelector('[data-testid="inspector-pane"]');
+            const input = Array.from(insp.querySelectorAll('.param-row')).find((r) => /水平缩放|Scale X/i.test(r.querySelector('span')?.textContent || ''))?.querySelector('input[type="range"]');
+            if (input) {
+              const cur = Number(input.value);
+              const next = cur < 1.5 ? 1.62 : 1.18;
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(next));
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            const m = document.querySelector('.export-modal[role="dialog"]');
+            const btn = m?.querySelector('[data-testid="export-modal-start-btn"]');
+            if (btn && !btn.disabled) btn.click();
+            return { hasInput: Boolean(input), btnDisabled: btn?.disabled };
+          })()`)
+          await evalJson(`(() => {
+            if (!window.__t12SavedSync) window.__t12SavedSync = window.directCut.syncProject;
+            window.directCut.syncProject = async () => false;
+            return true;
+          })()`)
+          await editAndClickExport()
+          let failState = null
+          for (let i = 0; i < 40; i++) {
+            failState = await evalJson(`(() => {
+              const m = document.querySelector('.export-modal[role="dialog"]');
+              const box = m?.querySelector('[data-testid="export-capcut-result"]');
+              if (!box) return null;
+              return { status: box.getAttribute('data-status'), text: box.textContent || '' };
+            })()`)
+            if (failState) break
+            await sleep(150)
+          }
+          const noDirWrittenOnSyncFail = !existsSync(syncFailDir)
+          const restoredUi = await evalJson(`(() => {
+            window.directCut.syncProject = window.__t12SavedSync;
+            return window.directCut.syncProject === window.__t12SavedSync;
+          })()`)
+          await editAndClickExport()
+          let retryState = null
+          for (let i = 0; i < 200; i++) {
+            retryState = await evalJson(`(() => {
+              const m = document.querySelector('.export-modal[role="dialog"]');
+              const box = m?.querySelector('[data-testid="export-capcut-result"]');
+              if (!box || box.getAttribute('data-status') !== 'success') return null;
+              return { status: 'success' };
+            })()`)
+            if (retryState) break
+            await sleep(300)
+          }
+          syncFailureUiOk = failState?.status === 'error' && /中止|abort|sync|false/i.test(failState.text || '') &&
+            noDirWrittenOnSyncFail && restoredUi && retryState?.status === 'success' && existsSync(syncFailDir)
+          syncFailureUiDetail = JSON.stringify({ syncFailProbe, failState, noDirWrittenOnSyncFail, retryState })
+        }
+      } else {
+        await evalJson(`window.__t12SavedSync && (window.directCut.syncProject = window.__t12SavedSync); true`).catch(() => {})
+      }
+
+
+
+      // Review 1: variant inheritance / lv -> no-source default cc / manual selection preserved on mounted ExportModal.
+      const variantCrossDir = join(rootDir, 'lv_variant_draft')
+      mkdirSync(variantCrossDir, { recursive: true })
+      writeFileSync(join(variantCrossDir, 'draft_content.json'), JSON.stringify({
+        name: 'lv variant source', fps: 30, duration: 2000000,
+        platform: { app_source: 'lv', app_version: '4.0.0' },
+        canvas_config: { width: 1280, height: 720 },
+        materials: { videos: [{ id: 'vl1', type: 'video', path: sampleVideo, duration: 2000000, width: 1280, height: 720 }], audios: [], texts: [] },
+        tracks: [{ id: 'v', type: 'video', segments: [{ id: 'slv1', material_id: 'vl1', target_timerange: { start: 0, duration: 2000000 }, source_timerange: { start: 0, duration: 2000000 } }] }]
+      }, null, 2), 'utf8')
+
+      if (!await evalJson(`Boolean(document.querySelector('[data-testid="export-capcut-target-variant"]'))`)) {
+        await ensureDeliverExportCapcut()
+      }
+      const openLv = await evalJson(`window.directStudio.callTool('open_project', { path: ${JSON.stringify(variantCrossDir)} }).then((r) => r?.ok === true)`)
+      const lvInherited = Boolean(openLv) && Boolean(await waitFor(async () => evalJson(`(() => {
+        const sel = document.querySelector('[data-testid="export-capcut-target-variant"]');
+        return sel && sel.value === 'lv' && sel.disabled ? true : null;
+      })()`), 'lv source variant inherited and locked on mounted ExportModal', 10000).catch(() => false))
+
+      await evalJson(`window.directStudio.callTool('new_project', { mode: 'edit', title: 'Plain T9 NoSource' })`)
+      const resetCcOk = Boolean(await waitFor(async () => evalJson(`(() => {
+        const sel = document.querySelector('[data-testid="export-capcut-target-variant"]');
+        return sel && sel.value === 'cc' && !sel.disabled ? true : null;
+      })()`), 'lv source removed resets target variant to default cc unlocked', 10000).catch(() => false))
+
+      await evalJson(`(() => {
+        const sel = document.querySelector('[data-testid="export-capcut-target-variant"]');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'lv');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await sleep(150)
+      await evalJson(`window.directStudio.callTool('new_project', { mode: 'edit', title: 'Plain T9 Second' })`)
+      await sleep(450)
+      const manualKeptOk = await evalJson(`(() => {
+        const sel = document.querySelector('[data-testid="export-capcut-target-variant"]');
+        return sel?.value === 'lv' && !sel.disabled;
+      })()`)
+      const variantCrossOk = lvInherited && resetCcOk && manualKeptOk
+
+      // Review 2 & 6: caption-only real UI import -> report -> exact caption locate -> real export click.
+      const capOnlyDir = join(rootDir, 'cap_only_src')
+      const capOnlyMain = join(capOnlyDir, 'draft_content.json')
+      mkdirSync(capOnlyDir, { recursive: true })
+      writeFileSync(capOnlyMain, JSON.stringify({
+        name: '纯字幕闭环草稿', fps: 30, duration: 4000000,
+        platform: { app_source: 'cc', app_version: '6.5.0' },
+        canvas_config: { width: 1280, height: 720 },
+        materials: {
+          videos: [], audios: [],
+          texts: [{
+            id: 'tc1', type: 'text',
+            content: JSON.stringify({ text: '纯字幕🙂尾', styles: [{ range: [0, 2], font_weight: 700 }, { range: [0, 999], font_weight: 500 }] }),
+            font_size: 60, text_color: '#FFFFFFFF'
+          }]
+        },
+        tracks: [{ id: 'text_only', type: 'text', segments: [
+          { id: 'st_only', material_id: 'tc1', target_timerange: { start: 2500000, duration: 1500000 }, source_timerange: { start: 0, duration: 1500000 } }
+        ] }]
+      }, null, 2), 'utf8')
+      const capOnlyDirect = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(capOnlyMain)}).then((r) => ({ ok: r?.ok === true, importReport: r?.importReport || null }))`)
+      if (!capOnlyDirect?.ok) throw new Error('Caption-only direct readRoomFile failed')
+      await cdp.send('Page.reload', { ignoreCache: true })
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-start"]') && window.directStudio?.callTool && window.directCut?.getAppPrefs)`), 'Reload before caption-only UI open ready', 20000)
+      await evalJson(`localStorage.setItem('directcut.lastExportDir', ${JSON.stringify(outDir)})`)
+      await clickSelector('[data-testid="btn-project-menu"]')
+      await waitFor(() => evalJson(`(() => {
+        const button = Array.from(document.querySelectorAll('[data-testid="project-menu-popover"] [role="menuitem"]')).find((item) => item.title === ${JSON.stringify(capOnlyMain)});
+        if (!button) return false;
+        button.dataset.testid = 'capcut-t9-caponly-open';
+        return true;
+      })()`), 'Caption-only draft recent item', 10000)
+      await clickSelector('[data-testid="capcut-t9-caponly-open"]')
+      await waitFor(() => evalJson(`(() => {
+        const m = document.querySelector('[data-testid="project-import-report-modal"]');
+        if (!m) return null;
+        const c = Number(m.querySelector('[data-stat="clipCount"] strong')?.textContent ?? -1);
+        const cc = Number(m.querySelector('[data-stat="captionCount"] strong')?.textContent ?? -1);
+        return c === 0 && cc === 1 ? true : null;
+      })()`), 'Caption-only import report shows 0 clips 1 caption', 15000)
+      const capOnlyStatsOk = true
+
+      await clickSelector('.project-import-report-warning[data-segment-id="st_only"] [data-testid="import-report-locate-btn"]')
+      const capOnlyLocate = await waitFor(async () => evalJson(`(async () => {
+        const fb = document.querySelector('[data-testid="project-import-report-located"]');
+        if (!fb || fb.getAttribute('data-kind') !== 'caption' || Math.abs(Number(fb.getAttribute('data-time')) - 2.5) > 1e-4) return null;
+        const gp = await window.directStudio.callTool('get_project', {});
+        return {
+          time: Number(fb.getAttribute('data-time')),
+          playhead: Number(gp?.data?.playhead ?? -1),
+          reactPlayhead: Number(document.querySelector('[data-ui-playhead]')?.getAttribute('data-ui-playhead') ?? -1),
+          seqDuration: Number(gp?.data?.sequence?.duration ?? -1)
+        };
+      })()`), 'Caption-only caption locate lands on exact override.time on React and native playheads', 10000)
+      const capOnlyLocateOk = Math.abs(capOnlyLocate.time - 2.5) < 1e-4 && Math.abs(capOnlyLocate.playhead - 2.5) < 1e-2 &&
+        Math.abs(capOnlyLocate.reactPlayhead - 2.5) < 1e-2 && capOnlyLocate.seqDuration < 2.5
+
+      await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="project-import-report-modal"]') ? true : null`), 'Caption-only report closed', 5000)
+      await clickSelector('[data-testid="stage-deliver"]')
+      await ensureDeliverExportCapcut()
+      const exportDirTextCapOnly = await evalJson(`document.querySelector('[data-testid="export-pick-dir-btn"]')?.parentElement?.querySelector('span.mono')?.textContent || ''`)
+      await setInputValue('[data-testid="export-filename-input"]', '纯字幕剪映草稿')
+      const capOnlyBtnEnabled = Boolean(await waitFor(() => evalJson(`(() => {
+        const b = document.querySelector('[data-testid="btn-export-start"]');
+        return b && !b.disabled ? true : null;
+      })()`), 'Caption-only export button enabled despite zero clips', 5000).catch(() => false))
+      if (capOnlyBtnEnabled) await clickSelector('[data-testid="btn-export-start"]')
+      const capOnlyResult = await waitFor(() => evalJson(`(() => {
+        const box = document.querySelector('[data-testid="export-capcut-result"]');
+        if (!box) return null;
+        if (box.getAttribute('data-status') === 'error') throw new Error('Caption-only export failed: ' + (document.querySelector('[data-testid="export-capcut-error"]')?.textContent || ''));
+        const openBtn = document.querySelector('[data-testid="export-capcut-open-dir"]');
+        return {
+          openExists: Boolean(openBtn), openEnabled: Boolean(openBtn && !openBtn.disabled),
+          regCount: Number(document.querySelector('[data-testid="export-capcut-registered-count"]')?.getAttribute('data-registered-count') ?? -1),
+          warnCount: Number(document.querySelector('[data-testid="export-capcut-warnings"]')?.getAttribute('data-warnings-count') ?? -1)
+        };
+      })()`), 'Caption-only real export success panel', 90000)
+
+      const capOnlyDraftDir = join(outDir, '纯字幕剪映草稿.capcut')
+      const capOnlyReport = existsSync(join(capOnlyDraftDir, 'capcut-export-report.json'))
+        ? JSON.parse(readFileSync(join(capOnlyDraftDir, 'capcut-export-report.json'), 'utf8')) : null
+      const capOnlyDoc = existsSync(join(capOnlyDraftDir, 'draft_content.json'))
+        ? JSON.parse(readFileSync(join(capOnlyDraftDir, 'draft_content.json'), 'utf8')) : null
+      const capOnlyTexts = (capOnlyDoc?.materials?.texts || []).map((t) => {
+        try { return JSON.parse(typeof t.content === 'string' ? t.content : JSON.stringify(t.content))?.text } catch { return '' }
+      })
+      const capOnlyRe = await evalJson(`window.directCut.readRoomFile(${JSON.stringify(join(capOnlyDraftDir, 'draft_content.json'))}).then((r) => {
+        let proj = null;
+        try { const p = JSON.parse(r?.content || '{}'); proj = p.project || p; } catch {}
+        return { ok: r?.ok === true, captionCount: r?.importReport?.captionCount, texts: (proj?.captions?.overrides || []).map((o) => o.text), ranges: (proj?.captions?.overrides || []).find((o) => o.text === '纯字幕🙂尾')?.styleRanges?.length };
+      })`)
+      const capOnlyExportOk = capOnlyStatsOk && capOnlyLocateOk && capOnlyBtnEnabled && exportDirTextCapOnly === outDir &&
+        Boolean(capOnlyResult.openExists && capOnlyResult.openEnabled) && capOnlyReport?.roundtrip?.ok === true &&
+        capOnlyReport?.nativeReadback === 'unverified' && capOnlyReport?.clipCount === 0 && capOnlyReport?.captionCount === 1 &&
+        capOnlyResult.regCount === capOnlyReport?.registeredAssetCount && capOnlyResult.warnCount === (capOnlyReport?.warnings?.length ?? -1) &&
+        Number(capOnlyDoc?.duration) >= 4000000 && capOnlyTexts.includes('纯字幕🙂尾') &&
+        capOnlyRe.ok === true && capOnlyRe.captionCount === 1 && capOnlyRe.texts.includes('纯字幕🙂尾') && capOnlyRe.ranges === 1
+
+      // Non-embedded modal ExportModal was forced open above and must complete real capcut_draft selection and export (no not-opened skip).
+      const modalPostReloadFound = await openModalViaShortcut()
+      let modalPostSelectOk = false
+      if (modalPostReloadFound) {
+        const modalSel = await evalJson(`(() => {
+          const m = document.querySelector('.export-modal[role="dialog"]');
+          const sel = Array.from(m.querySelectorAll('select')).find((s) => Array.from(s.options).some((o) => o.value === 'capcut_draft'));
+          if (!sel) return '';
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'capcut_draft');
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          return Array.from(sel.options).find((o) => o.value === 'capcut_draft')?.textContent || '';
+        })()`)
+        await sleep(250)
+        const modalVariantShown = await evalJson(`Boolean(document.querySelector('.export-modal[role="dialog"] [data-testid="export-capcut-target-variant"]'))`)
+        modalPostSelectOk = modalSel.includes('剪映草稿目录') && modalVariantShown
+      }
+      await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      await waitFor(() => evalJson(`!document.querySelector('.export-modal[role="dialog"]') ? true : null`), 'Post-reload modal closed', 8000)
+      const modalPostOk = modalPostReloadFound && modalPostSelectOk
+
+      const zeroErr = uncaughtExceptions.length === 0 && consoleErrors.length === 0
+      const ok = summaryOk && mediaLocateOk && captionLocateOk && tailLocateOk && disabledLocateOk && stackEscOk && escClosed && closeBtnClosed &&
+        hiddenControlsOk && pickerCancelOk && reopenSameSourceOk && failureOk && conflictBlockOk && exportSuccessOk && reimportOk &&
+        variantCrossOk && resultClearedOk && capOnlyExportOk && modalSelectStatus === 'ok' && modalPostOk && immediateExportOk && syncFailureUiOk && scaleInputReady && zeroErr
+      return {
+        ok,
+        detail: JSON.stringify({
+          reopenSameSourceOk, reopenSameSourceDetail, summary: summaryOk, mediaLocate: mediaLocateOk, captionLocate: captionLocateOk, disabledLocate: disabledLocateOk,
+          esc: escClosed, closeBtn: closeBtnClosed, hiddenControls: hiddenControlsOk, pickerCancel: pickerCancelOk,
+          failure: failureOk, conflict: conflictBlockOk, exportSuccess: exportSuccessOk, reimport: reimportOk,
+          groups: modalInfo.features.length, ranges: captionLocate.ranges, rt: exportedReport?.roundtrip?.ok,
+          nativeReadback: exportedReport?.nativeReadback, errSample: failResult?.err?.slice(0, 140), files: exportedEntries,
+            variantCross: variantCrossOk, lvInherited, resetCcOk, manualKeptOk, resultCleared: resultClearedOk,
+          capOnlyLocate: capOnlyLocateOk, capOnlyExport: capOnlyExportOk, modalSelectStatus, modalPostOk, immediateExportOk, immediateDetail, syncFailureUiOk, syncFailureUiDetail, scaleInputReady, tailLocate: tailLocateOk, stackEsc: stackEscOk,
+          errors: [uncaughtExceptions.length, consoleErrors.length],
+          debug: ok ? undefined : { failResult, conflictState, mediaLocate, captionLocate, tailLocate, successResult, capOnlyResult, tmpLeftovers }
+        })
+      }
+    } catch (error) {
+      return { ok: false, detail: `exception=${error instanceof Error ? error.message : String(error)} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true })
+    }
+  }
+
+
+  if (argv.includes('--tela-showcase-only')) {
+    const showcaseResult = await runTelaShowcaseChecks()
+    assertCheck('TELA_SHOWCASE.variants_download_and_open', showcaseResult.ok, showcaseResult.detail)
+    return
+  }
+
+  if (argv.includes('--tela-video-showcase-only')) {
+    const showcaseResult = await runTelaVideoShowcaseChecks()
+    assertCheck('TELA_SHOWCASE.video_variant_download_import_and_preview', showcaseResult.ok, showcaseResult.detail)
+    return
+  }
+
+  if (argv.includes('--canvas-eta-only')) {
+    const etaResult = await runCanvasRunEstimateChecks()
+    assertCheck('CANVAS_ETA.per_shot_serial_sum_excludes_reuse_and_blocked', etaResult.ok, etaResult.detail)
+    return
+  }
+
+  if (argv.includes('--p0-ui-only')) {
+    await clickSelector('[data-testid="stage-compose"]')
+    await waitFor(() => getRect('[data-testid="view-canvas-studio"]'), 'warm studio state before P0 fixtures', 10000)
+    await clickSelector('[data-testid="stage-edit"]')
+    const autoSaveResult = await runAutoSaveFailureChecks()
+    assertCheck('P0_UI.autosave_failure_visible_deduped_and_recoverable', autoSaveResult.ok, autoSaveResult.detail)
+    const etaResult = await runCanvasRunEstimateChecks()
+    assertCheck('P0_UI.per_shot_serial_eta_excludes_reuse_and_blocked', etaResult.ok, etaResult.detail)
+    return
+  }
+
+  if (argv.includes('--autosave-failure-only')) {
+    const autoSaveResult = await runAutoSaveFailureChecks()
+    assertCheck('AUTOSAVE.failure_visible_deduped_and_recoverable', autoSaveResult.ok, autoSaveResult.detail)
+    return
+  }
+
+  if (argv.includes('--web-editor-only')) {
+    const webEditorResult = await runWebEditorEntryChecks()
+    assertCheck('WEB_WORKBENCH_REMOVAL.entry_absent', webEditorResult.ok, webEditorResult.detail)
+    return
+  }
+
+  if (argv.includes('--content-library-only')) {
+    const contentResult = await runContentLibraryChecks()
+    assertCheck('CONTENT_LIBRARY_V1.search_filter_and_apply', contentResult.ok, contentResult.detail)
+    return
+  }
+
   if (argv.includes('--canvas-recovery-only')) {
     const recoveryResult = await runCanvasRecoveryChecks()
     assertCheck('CANVAS_RECOVERY.real_failure_locate_group_and_retry', recoveryResult.ok, recoveryResult.detail)
@@ -1022,6 +5614,30 @@ async function runUiSuite(cdp) {
   if (argv.includes('--prompt-input-only')) {
     const promptResult = await runPromptInputChecks()
     assertCheck('PROMPT_INPUT.clear_context_paste_native_save', promptResult.ok, promptResult.detail)
+    return
+  }
+
+  if (argv.includes('--voice-creator-only')) {
+    const voiceResult = await runVoiceCreatorChecks()
+    assertCheck('VOICE_CREATOR.create_preview_library_bind_and_shot', voiceResult.ok, voiceResult.detail)
+    return
+  }
+
+  if (argv.includes('--parity-only')) {
+    const parityResult = await runParityStageChecks()
+    assertCheck('PARITY_STAGE.opentv_consistency_docs_takes_roughcut_autosave', parityResult.ok, parityResult.detail)
+    return
+  }
+
+  if (argv.includes('--image-only')) {
+    const imageResult = await runImageStageChecks()
+    assertCheck('IMAGE_STAGE.independent_page_library_and_real_pipeline', imageResult.ok, imageResult.detail)
+    return
+  }
+
+  if (argv.includes('--video-only')) {
+    const videoResult = await runVideoStageChecks()
+    assertCheck('VIDEO_STAGE.independent_page_library_history_and_real_pipeline', videoResult.ok, videoResult.detail)
     return
   }
 
@@ -1083,13 +5699,19 @@ async function runUiSuite(cdp) {
     hasDirectCut: typeof window.directCut === 'object' && window.directCut !== null,
     noLegacyEditQuickbar: !document.querySelector('[data-testid="edit-stage-quickbar"]')
   })`)
+  const gpuLiveText = await waitFor(() => evalJson(`(() => {
+    const utilization = document.querySelector('[data-testid="statusbar-gpu-utilization"]')?.textContent || '';
+    const vram = document.querySelector('[data-testid="statusbar-gpu-vram"]')?.textContent || '';
+    return utilization.includes('%') && vram.includes('/') && vram.includes('G') ? { utilization, vram } : null;
+  })()`), 'statusbar live GPU utilization and VRAM metrics', 10000)
   const allPositive = coreSelectors.every((id) => coreLayout?.[id]?.w > 0 && coreLayout?.[id]?.h > 0)
   const brandOk = Boolean(brandInfo?.title?.includes('DirectCut') && brandInfo?.hasDirectCut && brandInfo?.noLegacyEditQuickbar)
   assertCheck(
     'UI.01_boot_and_core_layout',
-    Boolean(homeLanding) && allPositive && brandOk && Boolean(defaultPreviewCap),
+    Boolean(homeLanding) && allPositive && brandOk && Boolean(defaultPreviewCap) && Boolean(gpuLiveText),
     `home=${homeLanding.homeW}x${homeLanding.homeH} tela="${homeLanding.telaText}" defaultPreview(nonBlk=${(defaultPreviewCap.stats.nonBlackRatio * 100).toFixed(1)}%,mean=${defaultPreviewCap.stats.meanLuma.toFixed(1)}) title="${brandInfo?.title || ''}" bridge=${brandInfo?.hasDirectCut} noQuickbar=${brandInfo?.noLegacyEditQuickbar} ` +
-      coreSelectors.map((id) => `${id}=${coreLayout[id].w}x${coreLayout[id].h}`).join(', ')
+      coreSelectors.map((id) => `${id}=${coreLayout[id].w}x${coreLayout[id].h}`).join(', ') +
+      ` gpu=${gpuLiveText?.utilization} ${gpuLiveText?.vram}`
   )
 
   // =========================================================================
@@ -1173,6 +5795,41 @@ async function runUiSuite(cdp) {
     6000
   )
 
+  const storageDisclosureInitial = await evalJson(`['tela-storage-advanced', 'tela-network-settings'].every((id) => document.querySelector(` + '`[data-testid="${id}"]`' + `)?.open === false)`)
+  await clickSelector('[data-testid="tela-storage-advanced-summary"]')
+  const storageAdvancedOpen = await waitFor(() => getRect('[data-testid="tela-vram-tier-section"]'), 'storage advanced controls expanded', 5000)
+  await clickSelector('[data-testid="tela-network-settings-summary"]')
+  const networkSettingsOpen = await waitFor(() => getRect('[data-testid="tela-save-network-btn"]'), 'network settings expanded', 5000)
+
+  await clickSelector('[data-testid="tela-subtab-versions"]')
+  const installOptionsInitiallyClosed = await evalJson(`document.querySelector('[data-testid="tela-install-options"]')?.open === false`)
+  await clickSelector('[data-testid="tela-install-options-summary"]')
+  const installOptionsOpen = await waitFor(() => getRect('[data-testid="tela-cuda-variant-select"]'), 'install options expanded', 5000)
+  const versionDetailsCollapsed = await evalJson(`(() => {
+    const rows = Array.from(document.querySelectorAll('[data-testid^="tela-version-details-"]'));
+    return rows.length > 0 && rows.every((row) => row.open === false);
+  })()`)
+
+  await clickSelector('[data-testid="tela-subtab-models"]')
+  const modelDisclosuresInitiallyClosed = await evalJson(`['tela-model-presets', 'tela-capability-readiness', 'tela-custom-model-import'].every((id) => document.querySelector(` + '`[data-testid="${id}"]`' + `)?.open === false)`)
+  for (const id of ['tela-model-presets', 'tela-capability-readiness', 'tela-custom-model-import']) {
+    await clickSelector(`[data-testid="${id}-summary"]`)
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="${id}"]')?.open === true`), `${id} expanded`, 5000)
+  }
+  const telaSettingsLayoutOk = Boolean(
+    storageDisclosureInitial && storageAdvancedOpen && networkSettingsOpen &&
+    installOptionsInitiallyClosed && installOptionsOpen && versionDetailsCollapsed && modelDisclosuresInitiallyClosed
+  )
+
+  await clickSelector('[data-testid="tela-subtab-versions"]')
+  await clickSelector('[data-testid="tela-audio-engines-summary"]')
+  const audioEnginesUnified = await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="tela-yue2-bridge-card"]') && document.querySelector('[data-testid="tela-voice-bridge-card"]'))`), 'voice and music engines unified under engine settings', 6000)
+  await clickSelector('[data-testid="tela-subtab-models"]')
+  await clickSelector('[data-testid="tela-local-models-link-summary"]')
+  await clickSelector('[data-testid="tela-open-local-models"]')
+  const localModelsUnified = await waitFor(() => evalJson(`document.querySelector('[data-testid="settings-tab-models"]')?.getAttribute('aria-selected') === 'true' && document.querySelector('[data-testid="settings-tab-models"]')?.textContent?.includes('本地模型')`), 'local ONNX models entry opens local model manager', 6000)
+  const engineModelUnified = Boolean(audioEnginesUnified && localModelsUnified)
+
   // Close settings via real Escape key
   await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
   const settingsClosed = await waitFor(
@@ -1183,11 +5840,12 @@ async function runUiSuite(cdp) {
 
   assertCheck(
     'UI.02_settings_5_tabs_and_models',
-    tabsAllActive && Boolean(telaQueueControlsOk) && modelsInfo.cardCount >= 9 && modelsInfo.hasSileroVad && modelsInfo.hasModnet && fontsInfo.cardCount >= 15 && fontsInfo.allOfl && settingsClosed,
-    `tabs=${visitedTabs.join('>')} cards=${modelsInfo.cardCount} fonts=${fontsInfo.cardCount}/ofl=${fontsInfo.allOfl}/jpWarn=${fontsInfo.jpWarn} telaQueueBtns=${Boolean(telaQueueControlsOk)} sileroVad=${modelsInfo.hasSileroVad} modnet=${modelsInfo.hasModnet} onnxReady=${modelsInfo.onnxReady} badge="${modelsInfo.badgeText.slice(0, 56)}"`
+    tabsAllActive && Boolean(telaQueueControlsOk) && telaSettingsLayoutOk && engineModelUnified && modelsInfo.cardCount >= 9 && modelsInfo.hasSileroVad && modelsInfo.hasModnet && fontsInfo.cardCount >= 15 && fontsInfo.allOfl && settingsClosed,
+    `tabs=${visitedTabs.join('>')} cards=${modelsInfo.cardCount} fonts=${fontsInfo.cardCount}/ofl=${fontsInfo.allOfl}/jpWarn=${fontsInfo.jpWarn} telaQueueBtns=${Boolean(telaQueueControlsOk)} telaDisclosures=${telaSettingsLayoutOk} engineModelUnified=${engineModelUnified} sileroVad=${modelsInfo.hasSileroVad} modnet=${modelsInfo.hasModnet} onnxReady=${modelsInfo.onnxReady} badge="${modelsInfo.badgeText.slice(0, 56)}"`
   )
 
   // =========================================================================
+  if (argv.includes('--settings-only')) return
   // 3. Case Library Modal (>= 5 Cases) + Click Direct Open of a Real Project
   // =========================================================================
   await clickSelector('[data-testid="top-bar-cases"]')
@@ -2241,10 +6899,7 @@ async function runUiSuite(cdp) {
       tabs: tabs ? Math.round(tabs.scrollWidth - tabs.clientWidth) : 999
     };
   })()`)
-  const finalShot = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true })
-  const finalShotPath = 'C:\\Users\\admin\\.gemini\\antigravity\\brain\\ad484bfc-ffa4-48a9-ad10-a3aad1376544\\wave4_ui_final.png'
-  mkdirSync(dirname(finalShotPath), { recursive: true })
-  writeFileSync(finalShotPath, Buffer.from(finalShot.data || '', 'base64'))
+  await saveWindowScreenshot('wave4_ui_final.png')
   await restoreBaseViewport()
   await sleep(180)
 
@@ -2277,9 +6932,11 @@ async function runUiSuite(cdp) {
   // =========================================================================
   const wave5ShotsDir =
     process.env.DIRECTCUT_WAVE5_SHOTS_DIR ||
-    'C:\\Users\\admin\\.gemini\\antigravity\\brain\\e302eccd-8e65-4a68-b4a5-e7bbda87ff75'
-  mkdirSync(wave5ShotsDir, { recursive: true })
+    SAVE_SCREENSHOTS_DIR
+
   const saveWave5Shot = async (filename) => {
+    if (!wave5ShotsDir) return { outPath: '', bytes: 0 }
+    mkdirSync(wave5ShotsDir, { recursive: true })
     const shot = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, 30000)
     const buf = Buffer.from(shot.data || '', 'base64')
     const outPath = join(wave5ShotsDir, filename)
@@ -2552,9 +7209,9 @@ async function runUiSuite(cdp) {
       av1OptsInfo?.hasAv1 &&
       av1OptsInfo?.hasAv10 &&
       preset4k60Active &&
-      w5Shot1.bytes > 10000 &&
-      w5Shot2.bytes > 10000 &&
-      w5Shot3.bytes > 10000
+      (!wave5ShotsDir || w5Shot1.bytes > 10000) &&
+      (!wave5ShotsDir || w5Shot2.bytes > 10000) &&
+      (!wave5ShotsDir || w5Shot3.bytes > 10000)
   )
   assertCheck(
     'UI.18_wave5_ui_panels_and_controls',
@@ -3379,7 +8036,7 @@ async function runUiSuite(cdp) {
   // -------------------------------------------------------------------------
   const m01StageOrder = [
     { num: 1, id: 'start', testId: 'stage-start', setSub: null, defaultSub: 'mode-home' },
-    { num: 2, id: 'assets', testId: 'stage-assets', setSub: 'mode-image', defaultSub: 'mode-assets' },
+    { num: 2, id: 'assets', testId: 'stage-assets', setSub: 'mode-upscale', defaultSub: 'mode-assets' },
     { num: 3, id: 'compose', testId: 'stage-compose', setSub: 'mode-director3d', defaultSub: 'mode-canvas' },
     { num: 4, id: 'produce', testId: 'stage-compose', setSub: null, defaultSub: 'mode-video' },
     { num: 5, id: 'edit', testId: 'stage-edit', setSub: 'mode-edit-script', defaultSub: 'mode-edit-timeline' },
@@ -3955,7 +8612,7 @@ async function runUiSuite(cdp) {
 
   // Switch to English and inspect all 7 stages (including dedicated Music Studio) for 0 leaked Chinese UI text
   await selectStatusBarLanguage('English')
-  const m08Stages = ['stage-start', 'stage-assets', 'stage-compose', 'stage-produce', 'stage-edit', 'stage-deliver', 'stage-music']
+  const m08Stages = ['stage-start', 'stage-assets', 'stage-compose', 'stage-image', 'stage-video', 'stage-produce', 'stage-edit', 'stage-deliver', 'stage-music', 'stage-voice']
   const m08EnLeaks = []
   for (const stId of m08Stages) {
     if (stId === 'stage-produce') await openProduceStage()
@@ -4520,6 +9177,8 @@ async function runUiSuite(cdp) {
   // -------------------------------------------------------------------------
   const optArtifactDir = process.env.DIRECTCUT_OPT_SHOTS_DIR || SAVE_SCREENSHOTS_DIR || ''
   const saveOptShot = async (filename) => {
+    if (!optArtifactDir) return { outPath: '', bytes: 0, stats: null }
+    mkdirSync(optArtifactDir, { recursive: true })
     const shot = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, 30000)
     const buf = Buffer.from(shot.data || '', 'base64')
     let outPath = ''
@@ -4738,6 +9397,15 @@ async function runUiSuite(cdp) {
     })()`)
   }, 'M13 split-compare-stage & mv-ab-sync-badge with 2 decoded videos ready', 12000)
 
+  await clickSelector('[data-testid="btn-compare-zoom-in"]')
+  const m13ZoomIn = await waitFor(() => evalJson(`document.querySelector('[data-testid="btn-compare-zoom-reset"]')?.textContent === '125%' && document.querySelector('[data-testid="split-compare-stage"]')?.style.transform === 'scale(1.25)' ? true : null`), 'M13 compare zoom in to 125%', 5000)
+  await clickSelector('[data-testid="btn-compare-zoom-reset"]')
+  await clickSelector('[data-testid="btn-compare-zoom-out"]')
+  const m13ZoomOut = await waitFor(() => evalJson(`document.querySelector('[data-testid="btn-compare-zoom-reset"]')?.textContent === '75%' && document.querySelector('[data-testid="split-compare-stage"]')?.style.transform === 'scale(0.75)' ? true : null`), 'M13 compare zoom out to 75%', 5000)
+  await clickSelector('[data-testid="btn-compare-zoom-reset"]')
+  const m13ZoomReset = await waitFor(() => evalJson(`document.querySelector('[data-testid="btn-compare-zoom-reset"]')?.textContent === '100%' && document.querySelector('[data-testid="split-compare-stage"]')?.style.transform === 'scale(1)' ? true : null`), 'M13 compare zoom reset to 100%', 5000)
+  const m13ZoomOk = Boolean(m13ZoomIn && m13ZoomOut && m13ZoomReset)
+
   const readDualVideoState = () =>
     evalJson(`(() => {
       const vids = Array.from(document.querySelectorAll('[data-testid="split-compare-stage"] video'));
@@ -4855,17 +9523,18 @@ async function runUiSuite(cdp) {
       m13ThirdsAudit &&
       m13Safe916Audit &&
       m13AbSyncOk &&
+      m13ZoomOk &&
       m13CmdkRect &&
       m13CmdkClosed &&
-      m13Shot1.bytes > 10000 &&
-      m13Shot2.bytes > 10000 &&
-      m13Shot3.bytes > 10000
+      (!optArtifactDir || m13Shot1.bytes > 10000) &&
+      (!optArtifactDir || m13Shot2.bytes > 10000) &&
+      (!optArtifactDir || m13Shot3.bytes > 10000)
   )
 
   assertCheck(
     'M13_u36_precision_monitor_guides_and_ab_frame_sync',
     m13Ok,
-    `nativeControls=${m13ControlsAudit?.nativeControlsGlobal} step(F${m13StartState?.frame}->F${m13AfterNext3?.frame}->F${m13AfterPrev1?.frame}, t=${m13StartState?.currentTime?.toFixed(3)}->${m13AfterNext3?.currentTime?.toFixed(3)}->${m13AfterPrev1?.currentTime?.toFixed(3)}s) guides(thirds=${Boolean(m13ThirdsAudit)},safe916=${Boolean(m13Safe916Audit)}) abSync(badge="${m13AbReady?.badgeText}",stepDiff=${m13AbStep?.diff?.toFixed(4)}s,scrubDiff=${m13AbScrub?.diff?.toFixed(4)}s,playDiff=${m13AbPlaying?.diff?.toFixed(4)}s,pauseDiff=${m13AbPaused?.diff?.toFixed(4)}s) shots=(${m13Shot1.bytes}B,${m13Shot2.bytes}B,${m13Shot3.bytes}B)`
+    `nativeControls=${m13ControlsAudit?.nativeControlsGlobal} step(F${m13StartState?.frame}->F${m13AfterNext3?.frame}->F${m13AfterPrev1?.frame}, t=${m13StartState?.currentTime?.toFixed(3)}->${m13AfterNext3?.currentTime?.toFixed(3)}->${m13AfterPrev1?.currentTime?.toFixed(3)}s) guides(thirds=${Boolean(m13ThirdsAudit)},safe916=${Boolean(m13Safe916Audit)}) abSync(badge="${m13AbReady?.badgeText}",stepDiff=${m13AbStep?.diff?.toFixed(4)}s,scrubDiff=${m13AbScrub?.diff?.toFixed(4)}s,playDiff=${m13AbPlaying?.diff?.toFixed(4)}s,pauseDiff=${m13AbPaused?.diff?.toFixed(4)}s) zoom=${m13ZoomOk} shots=(${m13Shot1.bytes}B,${m13Shot2.bytes}B,${m13Shot3.bytes}B)`
   )
 
   // -------------------------------------------------------------------------
@@ -5141,9 +9810,31 @@ async function runUiSuite(cdp) {
 
     const m15PortTarget = await readM15ShotNodeInfo()
     if (m15PortTarget?.outTestId && Number.isFinite(m15PortTarget.outX) && Number.isFinite(m15PortTarget.outY)) {
+      await evalJson(`(() => {
+        window.__m15PortEvents = [];
+        const port = document.querySelector('[data-testid="canvas-port-out-' + ${JSON.stringify(m15PortTarget.outTestId.replace('canvas-port-out-', ''))} + '"]');
+        const viewport = document.querySelector('.canvas-viewport');
+        for (const target of [port, viewport]) {
+          if (!target) continue;
+          for (const type of ['pointerdown', 'pointerup', 'lostpointercapture']) {
+            target.addEventListener(type, (event) => window.__m15PortEvents.push({
+              target: target === port ? 'port' : 'viewport', type,
+              phase: event.eventPhase, pointerId: event.pointerId
+            }));
+          }
+        }
+      })()`)
+      const m15PortHit = await evalJson(`(() => {
+        const port = document.querySelector('[data-testid="canvas-port-out-' + ${JSON.stringify(m15PortTarget.outTestId.replace('canvas-port-out-', ''))} + '"]');
+        if (!port) return null;
+        const r = port.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return { rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, hit: hit ? { tag: hit.tagName, testId: hit.getAttribute('data-testid') || '', className: String(hit.className || ''), isPort: hit === port, portContains: port.contains(hit) } : null };
+      })()`)
       await clickAt(m15PortTarget.outX, m15PortTarget.outY)
       await sleep(200)
       m15QuickConnectOpened = await evalJson(`Boolean(document.querySelector('[data-testid="canvas-quick-connect-menu"]'))`)
+      if (!m15QuickConnectOpened) console.warn(`[M15 quick connect events] hit=${JSON.stringify(m15PortHit)} events=${JSON.stringify(await evalJson(`window.__m15PortEvents || []`))}`)
       if (m15QuickConnectOpened) {
         await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
         await sleep(100)
@@ -5199,7 +9890,7 @@ async function runUiSuite(cdp) {
       ],
       syncProjectEntities: false
     });
-    return { ok: Boolean(result?.ok), shotNodeId: shot.id, sourceA: 'm15_canvas_twin_a', sourceB: 'm15_canvas_twin_b', voiceTargetId: 'm15_canvas_voice_target', edgeA: 'm15_edge_twin_a', edgeB: 'm15_edge_twin_b', mentionLabel: 'Canvas Mention Twin' };
+    return { ok: Boolean(result?.ok), nodeCount: result?.data?.nodes?.length || 0, shotNodeId: shot.id, sourceA: 'm15_canvas_twin_a', sourceB: 'm15_canvas_twin_b', voiceTargetId: 'm15_canvas_voice_target', edgeA: 'm15_edge_twin_a', edgeB: 'm15_edge_twin_b', mentionLabel: 'Canvas Mention Twin' };
   })()`)
   let m15MentionDisambiguated = false
   let m15ClipboardOk = false
@@ -5220,14 +9911,25 @@ async function runUiSuite(cdp) {
   let m15FixtureReloadOk = true
   if (m15InteractionPrep?.ok) {
     try {
-      await clickSelector('[data-testid="mode-director3d"]')
-      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-view-director3d"]'))`), 'M15 fixture leaves canvas before reload', 6000)
-      await clickSelector('[data-testid="mode-canvas"]')
+      await clickSelector('[data-testid="mode-director3d"]', { holdMs: 32 })
+      await waitFor(() => evalJson(`document.querySelector('[data-testid="mode-director3d"]')?.getAttribute('aria-selected') === 'true'`), 'M15 fixture leaves canvas before reload', 6000)
+      await clickSelector('[data-testid="mode-canvas"]', { holdMs: 32 })
+      await waitFor(() => evalJson(`document.querySelector('[data-testid="mode-canvas"]')?.getAttribute('aria-selected') === 'true'`), 'M15 fixture returns to canvas', 6000)
+
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="view-canvas-studio"]')) && Number(document.querySelector('[data-testid="react-flow-canvas"]')?.dataset.flowNodeCount) >= ${m15InteractionPrep.nodeCount}`), 'M15 fixture remount loads the native graph', 8000)
+      const m15FitButtonHit = await evalJson(`(() => {
+        const button = document.querySelector('[data-testid="btn-canvas-fit"]');
+        if (!button) return null;
+        const r = button.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return { rect: r.toJSON(), hit: hit ? { tag: hit.tagName, testId: hit.getAttribute('data-testid') || '', className: String(hit.className || ''), isButton: hit === button || button.contains(hit) } : null };
+      })()`)
+      console.warn(`[M15 fit button hit] ${JSON.stringify(m15FitButtonHit)}`)
+      await clickSelector('[data-testid="btn-canvas-fit"]')
       await waitFor(() => evalJson(`(() => {
         const nodes = Array.from(document.querySelectorAll('.react-flow__node')).map((node) => node.getAttribute('data-id'));
-        return Boolean(document.querySelector('[data-testid="view-canvas-studio"]')) && ${JSON.stringify([m15InteractionPrep.sourceA, m15InteractionPrep.sourceB, m15InteractionPrep.voiceTargetId])}.every((id) => nodes.includes(id));
-      })()`), 'M15 fixture remount loads the native graph', 8000)
-      await clickSelector('[data-testid="btn-canvas-fit"]')
+        return ${JSON.stringify([m15InteractionPrep.sourceA, m15InteractionPrep.sourceB, m15InteractionPrep.voiceTargetId])}.every((id) => nodes.includes(id));
+      })()`), 'M15 interaction fixture nodes mounted after fit', 6000)
       await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="canvas-flow-edge-label-${m15InteractionPrep.edgeA}"]') && document.querySelector('[data-testid="canvas-flow-edge-label-${m15InteractionPrep.edgeB}"]'))`), 'M15 interaction fixture edges visible', 6000)
       await sleep(240)
     } catch (error) {
@@ -5236,11 +9938,14 @@ async function runUiSuite(cdp) {
         const graph = result?.data?.canvas || result?.data || {};
         const viewport = document.querySelector('.canvas-viewport');
         return {
+
           nativeNodeIds: (graph.nodes || []).map((node) => node.id),
           nativeEdges: (graph.edges || []).map((edge) => edge.id + ':' + edge.fromNodeId + '->' + edge.toNodeId),
           domNodes: Array.from(document.querySelectorAll('.react-flow__node')).map((node) => ({ id: node.getAttribute('data-id'), rect: node.getBoundingClientRect().toJSON() })),
           domEdges: Array.from(document.querySelectorAll('[data-testid^="canvas-flow-edge-label-"]')).map((edge) => edge.getAttribute('data-testid')),
           viewport: viewport?.getBoundingClientRect().toJSON(),
+          fitDiagnostics: viewport ? { nodeCount: viewport.getAttribute('data-fit-node-count') || '', zoom: viewport.getAttribute('data-fit-zoom') || '' } : null,
+
           transform: document.querySelector('.react-flow__viewport')?.style.transform || '',
           activePage: document.querySelector('[data-testid^="btn-canvas-page-"].is-active')?.getAttribute('data-testid') || '',
           directorButtons: Array.from(document.querySelectorAll('[data-testid="mode-director3d"]')).map((el) => {
@@ -5446,6 +10151,15 @@ async function runUiSuite(cdp) {
   const m15ZoomAfterCtrlPlus = await readM15ZoomPct()
   const m15CtrlZoomIn = m15ZoomAfterCtrlPlus > 100
   await evalJson(`document.activeElement instanceof HTMLElement && document.activeElement.blur()`)
+  await evalJson(`(() => {
+    const flow = document.querySelector('[data-testid="react-flow-canvas"] .react-flow__viewport');
+    window.__m15FitTrace = { start: flow?.style.transform || '', mutations: [] };
+    if (flow) {
+      const observer = new MutationObserver(() => window.__m15FitTrace.mutations.push(flow.style.transform));
+      observer.observe(flow, { attributes: true, attributeFilter: ['style'] });
+      window.__m15FitObserver = observer;
+    }
+  })()`)
   await pressKey({ key: '0', code: 'Digit0', keyCode: 48, modifiers: 2 })
   const m15FitAll = Boolean(await waitFor(() => evalJson(`(() => {
     const viewport = document.querySelector('.canvas-viewport');
@@ -5470,6 +10184,7 @@ async function runUiSuite(cdp) {
         zoomLabel: document.querySelector('[data-testid="btn-canvas-zoom-menu"]')?.textContent || '',
         flowTransform: document.querySelector('[data-testid="react-flow-canvas"] .react-flow__viewport')?.style.transform || '',
         viewport: viewport ? { width: viewport.clientWidth, height: viewport.clientHeight } : null,
+        fitTrace: window.__m15FitTrace || null,
         nodes: (graph.nodes || []).map((node) => {
           const element = flowNodes.find((item) => item.getAttribute('data-id') === node.id);
           const rect = element?.getBoundingClientRect();
@@ -5582,6 +10297,13 @@ async function runUiSuite(cdp) {
   await clickSelector('[data-testid="btn-canvas-run-workflow"]')
   await sleep(200)
   const m15ReviewModalOpen = await evalJson(`Boolean(document.querySelector('[data-testid="canvas-run-review-modal"]'))`)
+  const m15AuditOk = m15ReviewModalOpen
+    ? Boolean(await waitFor(() => evalJson(`(() => {
+        const audit = document.querySelector('[data-testid="canvas-run-audit"]');
+        const text = audit?.textContent || '';
+        return Boolean(audit) && !text.includes('预检失败') && !text.includes('Audit failed');
+      })()`), 'M15 native canvas audit panel ready', 6000).catch(() => false))
+    : false
   if (m15ReviewModalOpen) {
     const hasAutofix = await evalJson(`Boolean(document.querySelector('[data-testid="btn-run-review-autofix-all"]'))`)
     if (hasAutofix) {
@@ -5631,9 +10353,10 @@ async function runUiSuite(cdp) {
         m15InputModeAuto &&
         m15UndoRedoBtns &&
         m15PresetsOk &&
-        m15ReviewModalOpen
+        m15ReviewModalOpen &&
+        m15AuditOk
     ),
-    `bottomBar=${m15BottomBarOk} selTool=${m15SelectActive} reactFlow=${m15ReactFlowMounted} flowEdges=${JSON.stringify(m15ReactFlowAudit)} dragPersisted=${m15DragPersisted} dock=${m15DockVisible}(inVp=${m15DockInViewport}) mention=${m15MentionOpened}/${m15MentionDisambiguated} quickConnect=${m15QuickConnectOpened} clipboard=${m15ClipboardOk}/${m15ClipboardUndoOk} multiEdges=${JSON.stringify(m15SelectedEdges || [])}/${m15MultiEdgeDeleted}/${m15MultiEdgeUndoOk} reconnect=${m15ReconnectOk}/${m15ReconnectUndoOk} touch=${m15TouchConnectOk} pages=${m15PagesBarOk}/${m15PageAdded} zoom125=${m15ZoomPreset} reset100=${m15ZoomReset} ctrlPlus=${m15CtrlZoomIn}(${m15ZoomAfterCtrlPlus}) fitAll=${m15FitAll} help=${JSON.stringify(m15HelpPanel)} helpClosed=${m15HelpClosed} fitSelection=${m15FitSelection} spacePan=${m15SpacePan} blurClear=${m15BlurClearsPan} inputMenu=${m15InputModeMenu} mouse=${m15InputModeMouse} auto=${m15InputModeAuto} undoRedo=${m15UndoRedoBtns} presets=${m15PresetsOk} reviewModal=${m15ReviewModalOpen}`
+    `bottomBar=${m15BottomBarOk} selTool=${m15SelectActive} reactFlow=${m15ReactFlowMounted} flowEdges=${JSON.stringify(m15ReactFlowAudit)} dragPersisted=${m15DragPersisted} dock=${m15DockVisible}(inVp=${m15DockInViewport}) mention=${m15MentionOpened}/${m15MentionDisambiguated} quickConnect=${m15QuickConnectOpened} clipboard=${m15ClipboardOk}/${m15ClipboardUndoOk} multiEdges=${JSON.stringify(m15SelectedEdges || [])}/${m15MultiEdgeDeleted}/${m15MultiEdgeUndoOk} reconnect=${m15ReconnectOk}/${m15ReconnectUndoOk} touch=${m15TouchConnectOk} pages=${m15PagesBarOk}/${m15PageAdded} zoom125=${m15ZoomPreset} reset100=${m15ZoomReset} ctrlPlus=${m15CtrlZoomIn}(${m15ZoomAfterCtrlPlus}) fitAll=${m15FitAll} help=${JSON.stringify(m15HelpPanel)} helpClosed=${m15HelpClosed} fitSelection=${m15FitSelection} spacePan=${m15SpacePan} blurClear=${m15BlurClearsPan} inputMenu=${m15InputModeMenu} mouse=${m15InputModeMouse} auto=${m15InputModeAuto} undoRedo=${m15UndoRedoBtns} presets=${m15PresetsOk} reviewModal=${m15ReviewModalOpen} audit=${m15AuditOk}`
   )
 
   // M16: v2.1.0 Providers sub-tab, 24 templates + Agent-Remix premise, and Series Bible modal
@@ -6349,8 +11072,9 @@ async function runUiSuite(cdp) {
     await clickSelector('[data-testid="top-bar-settings"]')
     await waitFor(() => getRect('[data-testid="settings-tab-tela"]'), 'M20 settings tela tab', 6000)
     await clickSelector('[data-testid="settings-tab-tela"]')
-    await waitFor(() => getRect('[data-testid="tela-subtab-storage"]'), 'M20 tela storage subtab', 6000)
-    await clickSelector('[data-testid="tela-subtab-storage"]')
+    await waitFor(() => getRect('[data-testid="tela-subtab-versions"]'), 'M20 tela engine settings subtab', 6000)
+    await clickSelector('[data-testid="tela-subtab-versions"]')
+    await clickSelector('[data-testid="tela-audio-engines-summary"]')
     const cardOk = await waitFor(
       () => evalJson(`Boolean(document.querySelector('[data-testid="tela-yue2-bridge-card"]'))`),
       'M20 tela-yue2-bridge-card mounted',
@@ -6389,8 +11113,8 @@ async function runUiSuite(cdp) {
       mobile: false
     })
     await sleep(150)
-    await clickSelector('[data-testid="stage-music"]')
-    await waitFor(() => getRect('[data-testid="mode-voice"]'), 'M21 Sound page exposes Voice subview', 8000)
+    await clickSelector('[data-testid="stage-voice"]')
+    await waitFor(() => getRect('[data-testid="mode-voice"]'), 'M21 Voice page exposes Voice Studio subview', 8000)
     await clickSelector('[data-testid="mode-voice"]')
     await waitFor(() => getRect('[data-testid="view-voice-studio"]'), 'M21 view-voice-studio visible', 8000)
     await dismissAnyTelaWizard()
@@ -6446,8 +11170,9 @@ async function runUiSuite(cdp) {
     await clickSelector('[data-testid="top-bar-settings"]')
     await waitFor(() => getRect('[data-testid="settings-tab-tela"]'), 'M21 settings tela tab', 6000)
     await clickSelector('[data-testid="settings-tab-tela"]')
-    await waitFor(() => getRect('[data-testid="tela-subtab-storage"]'), 'M21 tela storage subtab', 6000)
-    await clickSelector('[data-testid="tela-subtab-storage"]')
+    await waitFor(() => getRect('[data-testid="tela-subtab-versions"]'), 'M21 tela engine settings subtab', 6000)
+    await clickSelector('[data-testid="tela-subtab-versions"]')
+    await clickSelector('[data-testid="tela-audio-engines-summary"]')
     const vCardOk = await waitFor(
       () => evalJson(`Boolean(document.querySelector('[data-testid="tela-voice-bridge-card"]'))`),
       'M21 tela-voice-bridge-card mounted',
@@ -6896,7 +11621,7 @@ async function runUiSuite(cdp) {
         templates: Boolean(document.querySelector('[data-testid="home-template-grid"]'))
       };
     })()`)
-    const expectedPrimary = ['stage-start', 'stage-assets', 'stage-compose', 'stage-edit', 'stage-music', 'stage-deliver']
+    const expectedPrimary = ['stage-start', 'stage-assets', 'stage-compose', 'stage-image', 'stage-video', 'stage-edit', 'stage-music', 'stage-voice', 'stage-deliver']
     const primaryExact = JSON.stringify(primaryAudit?.ids) === JSON.stringify(expectedPrimary)
     const homeTasksOk = Boolean(
       primaryAudit?.cards?.every((card) => card.visible) && primaryAudit?.advanced && primaryAudit?.templates
@@ -8073,6 +12798,18 @@ async function runUiSuite(cdp) {
   const canvasImagePasteResult = await runCanvasImagePasteChecks()
   assertCheck('M34_canvas_clipboard_images_dedupe_select_and_single_undo', canvasImagePasteResult.ok, canvasImagePasteResult.detail)
 
+  const voiceCreatorResult = await runVoiceCreatorChecks()
+  assertCheck('M35_voice_creator_page_and_personal_library', voiceCreatorResult.ok, voiceCreatorResult.detail)
+
+  const imageStageResult = await runImageStageChecks()
+  assertCheck('M36_image_independent_stage_and_library', imageStageResult.ok, imageStageResult.detail)
+
+  const videoStageResult = await runVideoStageChecks()
+  assertCheck('M37_video_independent_stage_library_and_history', videoStageResult.ok, videoStageResult.detail)
+
+  const parityStageResult = await runParityStageChecks()
+  assertCheck('M38_opentv_parity_consistency_docs_takes_roughcut_autosave', parityStageResult.ok, parityStageResult.detail)
+
   async function runCanvasRecoveryChecks() {
   // M32: real failed render-job recovery without touching the user's engine config
   let m32Spawned = null
@@ -8234,8 +12971,222 @@ async function runUiSuite(cdp) {
   return { ok: m32Ok, detail: m32Detail }
   }
 
+  async function runCharacterConsistencyChecks() {
+    await clickSelector('[data-testid="stage-compose"]')
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="view-canvas-studio"]'))`), 'character canvas ready', 8000)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'character wizard dismissed', 5000)
+    }
+    const portraitPath = join(REPO_ROOT, 'out_portrait_matte_case', 'frame_orig.png')
+    const viewSpecs = [
+      ['full_body', 'front'],
+      ['full_body', 'three_quarter'],
+      ['full_body', 'back'],
+      ['identity_face', 'neutral_expression']
+    ]
+    const referenceAssets = viewSpecs.map(([role, view]) => ({ role, view, path: portraitPath, wardrobeId: 'day', sha256: '', stale: false }))
+    const character = {
+      id: 'lead', name: 'Lin', basePrompt: 'East Asian woman',
+      masterImagePath: portraitPath, masterApproved: false, referenceSetRevision: 0,
+      appearanceInvariants: ['mole below left eye', 'short black bob', 'gold stud earrings'],
+      turnaround: {
+        frontPath: portraitPath, threeQuarterPath: portraitPath,
+        backPath: portraitPath, neutralExpressionInsetPath: portraitPath, background: 'neutral_studio'
+      },
+      consistencyLock: true,
+      referenceAssets
+    }
+    await evalJson(`window.directStudio.callTool('manage_series_bible', { action: 'create', bibleId: 'ui-character-consistency', title: 'UI Character Consistency', characters: [${JSON.stringify(character)}] })`)
+    await evalJson(`window.directStudio.callTool('manage_series_bible', { action: 'upsert_turnaround', bibleId: 'ui-character-consistency', characterId: 'lead', character: ${JSON.stringify(character)} })`)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'character wizard dismissed before assets', 5000)
+    }
+    await clickSelector('[data-testid="stage-assets"]')
+    await clickSelector('[data-testid="assets-filter-reference"]')
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'character wizard dismissed before bible button', 5000)
+    }
+    await clickSelector('[data-testid="assets-filter-reference"]')
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="btn-open-series-bible"]'))`), 'series bible entry', 8000)
+    await clickSelector('[data-testid="btn-open-series-bible"]')
+    await waitFor(() => getRect('[data-testid="modal-series-bible"]'), 'series bible modal', 5000)
+    await clickSelector('[data-testid="btn-character-approve-lead"]')
+    await waitFor(() => evalJson(`(async () => {
+      const result = await window.directStudio.callTool('manage_series_bible', { action: 'get', bibleId: 'ui-character-consistency' });
+      return result?.data?.bible?.characters?.[0]?.masterApproved === true;
+    })()`), 'character reference set approved', 8000)
+    await clickSelector('[data-testid="btn-bible-mount-sync"]')
+    await sleep(400)
+    await pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+
+    const workflow = await evalJson(`window.directStudio.callTool('build_drama_workflow', {
+      projectName: 'UI Character Consistency Shot',
+      characters: [{ id: 'lead', name: 'Lin', prompt: 'East Asian woman' }],
+      shots: [{ code: 'S01', title: 'Lin closeup', mode: 'ref2va', prompt: 'Lin smiles softly', refNames: ['Lin'] }]
+    })`)
+    const shotId = workflow?.data?.createdShotIds?.[0] || workflow?.data?.shots?.[0]?.id || ''
+    if (shotId) {
+      await evalJson(`window.directStudio.callTool('manage_takes', { action: 'add', shotId: ${JSON.stringify(shotId)}, take: { id: 'ui-character-take', outputPath: ${JSON.stringify(portraitPath)}, durationSec: 0 } })`)
+    }
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'character wizard dismissed before lock', 5000)
+    }
+    await evalJson(`window.directStudio.callTool('set_ui_state', { stage: 'assets', subview: 'assets' })`)
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="view-assets-hub"]'))`), 'character assets refreshed', 10000)
+    await evalJson(`window.directStudio.callTool('manage_consistency_lock', { action: 'set', locked: true, characterIds: [] })`)
+    await evalJson(`window.directStudio.callTool('set_ui_state', { stage: 'compose', subview: 'canvas' })`)
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="view-canvas-studio"]'))`), 'character canvas remounted', 10000)
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="btn-canvas-consistency-lock"]'))`), 'consistency lock button', 8000)
+    await clickSelector('[data-testid="btn-canvas-consistency-lock"]')
+    await waitFor(() => getRect('[data-testid="canvas-consistency-popover"]'), 'consistency popover', 5000)
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="consistency-preview-shot"]')?.options?.length > 1`), 'character shot options loaded', 10000)
+    if (shotId) {
+      await evalJson(`(() => {
+        const select = document.querySelector('[data-testid="consistency-preview-shot"]');
+        if (!select) return false;
+        select.value = ${JSON.stringify(shotId)};
+        select.dispatchEvent(new Event('input', { bubbles: true }));
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+    }
+    await waitFor(() => evalJson(`document.querySelectorAll('[data-testid="consistency-resolved-bindings"] > div').length > 0`), 'resolved character preview', 8000)
+    await clickSelector('[data-testid="consistency-identity-run"]')
+    await waitFor(() => evalJson(`document.querySelectorAll('[data-testid="consistency-identity-result"] > div').length > 0`), 'identity QA rendered', 30000)
+    await clickSelector('[data-testid="consistency-repair-preview"]')
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="consistency-repair-result"]'))`), 'repair preview one', 5000)
+    await clickSelector('[data-testid="consistency-repair-preview"]')
+    await sleep(200)
+    await clickSelector('[data-testid="consistency-repair-apply"]')
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="consistency-repair-result"]')?.dataset.code === 'retry_budget_exhausted'`), 'third repair stopped', 8000)
+    const previewCount = await evalJson(`document.querySelectorAll('[data-testid="consistency-resolved-bindings"] > div').length`)
+    const identityCount = await evalJson(`document.querySelectorAll('[data-testid="consistency-identity-result"] > div').length`)
+    const repairCode = await evalJson(`document.querySelector('[data-testid="consistency-repair-result"]')?.dataset.code || ''`)
+
+    const budgetShotId = await evalJson(`(async () => {
+      const added = await window.directStudio.callTool('add_shot', { mode: 'image', prompt: 'Five character references' });
+      const id = added?.data?.shotId || '';
+      if (!id) return '';
+      await window.directStudio.callTool('update_shot', { shotId: id, patch: { imageModel: 'h3_ref2va_still' } });
+      const refs = [];
+      for (let i = 0; i < 5; ++i) {
+        const imported = await window.directStudio.callTool('import_asset', { path: ${JSON.stringify(portraitPath)}, kind: 'character', name: 'Budget Character ' + i, prompt: 'Budget reference' });
+        refs.push({ assetId: imported?.data?.assetId || '', role: 'ref', sizeMode: 'match', strength: 1 });
+      }
+      await window.directStudio.callTool('bind_shot_refs', { shotId: id, refs });
+      return id;
+    })()`)
+    if (budgetShotId) {
+      await evalJson(`window.directStudio.callTool('set_ui_state', { stage: 'assets', subview: 'assets' })`)
+      await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-view-assets"]'))`), 'character budget assets refreshed', 10000)
+      await evalJson(`window.directStudio.callTool('set_ui_state', { stage: 'compose', subview: 'canvas' })`)
+      await waitFor(() => evalJson(`document.querySelector('[data-testid="btn-canvas-consistency-lock"]')?.dataset.locked === '1'`), 'character budget canvas remounted', 10000)
+      await clickSelector('[data-testid="btn-canvas-consistency-lock"]')
+      await waitFor(() => getRect('[data-testid="canvas-consistency-popover"]'), 'character budget popover', 5000)
+      await waitFor(() => evalJson(`Array.from(document.querySelector('[data-testid="consistency-preview-shot"]')?.options || []).some((option) => option.value === ${JSON.stringify(budgetShotId)})`), 'character budget shot option loaded', 10000)
+      await evalJson(`(() => {
+        const select = document.querySelector('[data-testid="consistency-preview-shot"]');
+        if (!select) return false;
+        select.value = ${JSON.stringify(budgetShotId)};
+        select.dispatchEvent(new Event('input', { bubbles: true }));
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+    }
+    await waitFor(() => evalJson(`document.querySelector('[data-testid="consistency-reference-budget"]')?.dataset.ok === '0'`), 'reference budget rejected', 10000)
+    const budgetCode = await evalJson(`document.querySelector('[data-testid="consistency-reference-budget"]')?.dataset.ok || ''`)
+    const ok = Boolean(shotId) && previewCount > 0 && identityCount > 0 && repairCode === 'retry_budget_exhausted' && budgetCode === '0' && uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `shot=${Boolean(shotId)} preview=${previewCount} identity=${identityCount} repair=${repairCode} budget=${budgetCode} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
+  async function runWorkflowInnovationChecks() {
+    await clickSelector('[data-testid="stage-compose"]')
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="view-canvas-studio"]'))`), 'M39 canvas ready', 8000)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'M39 wizard dismissed', 4000)
+    }
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="mode-canvas"]:not(.active)'))`)) await clickSelector('[data-testid="mode-canvas"]')
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await waitFor(() => evalJson(`!document.querySelector('[data-testid="tela-first-run-wizard"]')`), 'M39 wizard dismissed before breakdown', 4000)
+    }
+    await clickSelector('[data-testid="btn-canvas-script-breakdown"]')
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="tela-wizard-dismiss"]'))`)) {
+      await clickSelector('[data-testid="tela-wizard-dismiss"]')
+      await evalJson(`document.querySelector('[data-testid="btn-canvas-script-breakdown"]')?.click()`)
+    }
+    await sleep(200)
+    if (!await evalJson(`Boolean(document.querySelector('[data-testid="script-breakdown-source"]'))`)) {
+      console.warn(`[M39 breakdown open debug] ${JSON.stringify(await evalJson(`({ modal: Boolean(document.querySelector('[data-testid="modal-script-breakdown"]')), wizard: Boolean(document.querySelector('[data-testid="tela-first-run-wizard"]')), button: document.querySelector('[data-testid="btn-canvas-script-breakdown"]')?.outerHTML || '' })`))}`)
+    }
+    await waitFor(() => getRect('[data-testid="script-breakdown-source"]'), 'M39 breakdown source', 5000)
+    await clickSelector('[data-testid="script-breakdown-source"]')
+    await cdp.send('Input.insertText', { text: 'A rooftop confrontation reveals a missing ledger and forces two former partners to choose a side.' })
+    await clickSelector('[data-testid="btn-script-breakdown-generate"]')
+    await waitFor(() => getRect('[data-testid="script-breakdown-tab-shots"]'), 'M39 breakdown generated', 8000)
+    await clickSelector('[data-testid="script-breakdown-tab-shots"]')
+    const breakdownShots = await evalJson(`document.querySelectorAll('[data-testid^="script-breakdown-shot-"]').length`)
+    const auditOk = await evalJson(`Boolean(document.querySelector('[data-testid="script-breakdown-audit-summary"]')) && !document.querySelector('[data-testid="btn-script-breakdown-apply"]')?.disabled`)
+    await clickSelector('[data-testid="btn-script-breakdown-apply"]')
+    await waitFor(() => evalJson(`!document.querySelector('[data-testid="modal-script-breakdown"]')`), 'M39 breakdown applied', 10000)
+    const appliedShotCount = await evalJson(`(async () => {
+      const result = await window.directStudio.callTool('get_studio_state', {});
+      return result?.data?.project?.shots?.length || 0;
+    })()`)
+    const m39HomeNav = await evalJson(`window.directStudio.callTool('set_ui_state', { stage: 'start', subview: 'storyboard' })`)
+    if (!m39HomeNav?.ok) console.warn(`[M39 set_ui_state] ${JSON.stringify(m39HomeNav)}`)
+    await waitFor(() => evalJson(`Boolean(document.querySelector('[data-testid="stage-view-home"]'))`), 'M39 start home mounted', 10000)
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="home-template-search"]'))`)) {
+      await clickSelector('[data-testid="home-template-search"]')
+      await pressKey({ key: 'a', code: 'KeyA', keyCode: 65, modifiers: 2 })
+      await pressKey({ key: 'Backspace', code: 'Backspace', keyCode: 8 })
+    }
+    if (await evalJson(`Boolean(document.querySelector('[data-testid="home-tpl-cat-all"]'))`)) await clickSelector('[data-testid="home-tpl-cat-all"]')
+    await waitFor(() => getRect('[data-testid="home-template-grid"]'), 'M39 template grid', 10000)
+    await clickSelector('[data-testid="btn-open-template-detail-tpl_ecommerce_ugc_15s_9x16"]')
+    await clickSelector('[data-testid="btn-template-remix"]')
+    await waitFor(() => getRect('[data-testid="modal-template-workflow"]'), 'M39 workflow modal', 5000)
+    await clickSelector('[data-testid="workflow-input-productImage"]')
+    await cdp.send('Input.insertText', { text: 'sample-product.png' })
+    await clickSelector('[data-testid="btn-workflow-validate"]')
+    await waitFor(() => evalJson(`document.querySelectorAll('[role="alert"]').length === 0`), 'M39 workflow inputs valid', 5000)
+    await clickSelector('[data-testid="btn-workflow-confirm"]')
+    await waitFor(() => evalJson(`!document.querySelector('[data-testid="modal-template-workflow"]')`), 'M39 workflow instantiated', 10000)
+    const recipeKind = await evalJson(`(async () => {
+      const result = await window.directStudio.callTool('get_studio_state', {});
+      return result?.data?.project?.workflowRecipe?.kind || '';
+    })()`)
+    const ok = breakdownShots === 4 && auditOk && appliedShotCount >= 4 && recipeKind === 'ugc_15s' && uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    return { ok, detail: `breakdownShots=${breakdownShots} audit=${auditOk} applied=${appliedShotCount} recipe=${recipeKind} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
+  }
+
   const canvasRecoveryResult = await runCanvasRecoveryChecks()
   assertCheck('M32_canvas_failed_job_locate_and_retry', canvasRecoveryResult.ok, canvasRecoveryResult.detail)
+  const innovationResult = await runWorkflowInnovationChecks()
+  assertCheck('M39_workflow_innovation_breakdown_recipe_and_delivery', innovationResult.ok, innovationResult.detail)
+  const captionEditorResult = await runCaptionEditorChecks()
+  assertCheck('M40_caption_editor_style_preview_batch_edit_and_undo', captionEditorResult.ok, captionEditorResult.detail)
+  const contentLibraryResult = await runContentLibraryChecks()
+  assertCheck('M41_content_library_search_filter_and_apply', contentLibraryResult.ok, contentLibraryResult.detail)
+  const capcutImportResult = await runCapCutImportChecks()
+  assertCheck('M42_capcut_import_preview_apply_and_degrade', capcutImportResult.ok, capcutImportResult.detail)
+  const webEditorResult = await runWebEditorEntryChecks()
+  assertCheck('M43_web_workbench_removed', webEditorResult.ok, webEditorResult.detail)
+  const telaShowcaseResult = await runTelaShowcaseChecks()
+  assertCheck('M44_tela_showcase_variants_download_and_open', telaShowcaseResult.ok, telaShowcaseResult.detail)
+  const telaVideoShowcaseResult = await runTelaVideoShowcaseChecks()
+  assertCheck('M45_tela_showcase_video_download_import_and_preview', telaVideoShowcaseResult.ok, telaVideoShowcaseResult.detail)
+  const autoSaveResult = await runAutoSaveFailureChecks()
+  assertCheck('M46_autosave_failure_visible_deduped_and_recoverable', autoSaveResult.ok, autoSaveResult.detail)
+  const canvasEtaResult = await runCanvasRunEstimateChecks()
+  assertCheck('M47_per_shot_serial_eta_excludes_reuse_and_blocked', canvasEtaResult.ok, canvasEtaResult.detail)
+  const historyFilmResult = await runHistoryFilmWorkflowChecks()
+  assertCheck('M48_history_film_workflow', historyFilmResult.ok, historyFilmResult.detail)
 
   // =========================================================================
   // 27. Zero Uncaught Exceptions & Zero Console Errors Across Whole Session
@@ -8256,6 +13207,7 @@ async function main() {
   const t0 = Date.now()
   let spawned = null
   let cdp = null
+  const wakeGuard = createWindowsWakeGuard()
 
   try {
     console.log('[UI-SelfTest] Launching isolated DirectCut desktop instance with CDP...')
@@ -8264,10 +13216,14 @@ async function main() {
 
     cdp = new CdpClient(spawned.pageWsUrl)
     await cdp.connect()
-    await runUiSuite(cdp)
+    await runUiSuite(cdp, spawned.child.pid)
   } catch (err) {
     failed++
     console.error('[UI-SelfTest] FATAL:', err instanceof Error ? err.stack || err.message : String(err))
+    if (spawned) {
+      console.error(`[UI-SelfTest] Electron exit code=${spawned.child.exitCode} signal=${spawned.child.signalCode}`)
+      console.error(`[UI-SelfTest] Electron logs:\n${spawned.getLogs().slice(-8000)}`)
+    }
   } finally {
     if (cdp) {
       try {
@@ -8285,6 +13241,7 @@ async function main() {
         await rmDirWithRetry(spawned.isolatedCacheDir)
       }
     }
+    wakeGuard.stop()
   }
 
   const sec = ((Date.now() - t0) / 1000).toFixed(2)

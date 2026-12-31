@@ -553,7 +553,40 @@ struct Utf8ByteSpan {
     dst[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(out_a * 255.0)), 0, 255));
 }
 
+struct CaptionWordStyleRange {
+    size_t word_index = 0;
+    uint32_t utf16_start = 0;
+    uint32_t utf16_length = 0;
+    std::optional<RGBA> color;
+    std::optional<int> font_weight;
+    std::optional<double> font_scale;
+    std::optional<std::string> font_name;
+};
+
+uint32_t caption_utf16_units(const std::string& text, size_t byte_end) {
+    const auto codepoints = decode_utf8_codepoints_safe(text.substr(0, std::min(byte_end, text.size())));
+    uint32_t units = 0;
+    for (const uint32_t cp : codepoints) units += cp > 0xFFFFu ? 2u : 1u;
+    return units;
+}
+
+std::vector<bool> caption_utf16_boundary_flags(const std::string& text, uint32_t& total_units) {
+    const auto codepoints = decode_utf8_codepoints_safe(text);
+    total_units = 0;
+    std::vector<uint32_t> interior;
+    for (const uint32_t cp : codepoints) {
+        if (cp > 0xFFFFu) interior.push_back(total_units + 1);
+        total_units += cp > 0xFFFFu ? 2u : 1u;
+    }
+    std::vector<bool> boundary(static_cast<size_t>(total_units) + 1, true);
+    for (const uint32_t pos : interior) {
+        if (pos < boundary.size()) boundary[pos] = false;
+    }
+    return boundary;
+}
+
 struct CaptionRenderExtra {
+    std::vector<CaptionWordStyleRange> word_styles;
     bool pill_bg = false;
     RGBA pill_color = {0.0, 0.0, 0.0, 0.72};
     double pill_radius = 16.0;
@@ -1286,6 +1319,35 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
         layout->GetMetrics(&tm);
     }
 
+    if (extra && !extra->word_styles.empty()) {
+        for (const auto& word_style : extra->word_styles) {
+            if (word_style.utf16_length == 0 || word_style.utf16_start + word_style.utf16_length > wtext.size()) continue;
+            const DWRITE_TEXT_RANGE range{word_style.utf16_start, word_style.utf16_length};
+            if (word_style.font_weight.has_value()) {
+                layout->SetFontWeight(static_cast<DWRITE_FONT_WEIGHT>(std::clamp(*word_style.font_weight, 100, 900)), range);
+            }
+            if (word_style.font_scale.has_value()) {
+                layout->SetFontSize(em_size * static_cast<float>(std::clamp(*word_style.font_scale, 0.25, 4.0)), range);
+            }
+            if (word_style.font_name.has_value() && !word_style.font_name->empty()) {
+                const std::wstring range_font = resolve_dwrite_font_name(
+                    rt_ctx.dwrite_factory2.Get(), *word_style.font_name, contains_non_ascii(style.text), is_rtl);
+                layout->SetFontFamilyName(range_font.c_str(), range);
+            }
+            if (word_style.color.has_value()) {
+                const auto& color = *word_style.color;
+                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+                d2d_rt->CreateSolidColorBrush(
+                    D2D1::ColorF(static_cast<float>(color.r), static_cast<float>(color.g),
+                                 static_cast<float>(color.b), static_cast<float>(color.a)),
+                    &brush
+                );
+                if (brush) layout->SetDrawingEffect(brush.Get(), range);
+            }
+        }
+        layout->GetMetrics(&tm);
+    }
+
     const bool use_karaoke = (highlight_word_idx >= 0 && highlight_color != nullptr);
     const bool sweep_mode = (extra && extra->karaoke_sweep);
     const double sweep_frac = (extra && sweep_mode) ? std::clamp(extra->hl_word_frac, 0.0, 1.0) : 1.0;
@@ -1695,6 +1757,11 @@ std::vector<uint8_t> rasterize_text_gdiplus(
     Gdiplus::GraphicsPath path(Gdiplus::FillModeWinding);
     Gdiplus::GraphicsPath norm_path(Gdiplus::FillModeWinding);
     Gdiplus::GraphicsPath hl_path(Gdiplus::FillModeWinding);
+    struct CustomWordPath {
+        std::unique_ptr<Gdiplus::GraphicsPath> path;
+        RGBA color;
+    };
+    std::vector<CustomWordPath> custom_paths;
     int global_tok_idx = 0;
 
     for (size_t i = 0; i < lines.size(); ++i) {
@@ -1709,7 +1776,7 @@ std::vector<uint8_t> rasterize_text_gdiplus(
         const float dx = cx - (lrc.X + lrc.Width * 0.5f);
         const float dy = ly - (lrc.Y + lrc.Height * 0.5f);
 
-        if (!use_karaoke || is_bi_line) {
+        if ((!use_karaoke && (!extra || extra->word_styles.empty())) || is_bi_line) {
             Gdiplus::Matrix lm;
             lm.Translate(dx, dy);
             line_path.Transform(&lm);
@@ -1722,15 +1789,33 @@ std::vector<uint8_t> rasterize_text_gdiplus(
                 std::wstring with_space = prefix;
                 if (!with_space.empty() && tok.space_before) with_space.push_back(L' ');
                 const std::wstring prefix_and_tok = with_space + tok.text;
-                const float tok_w = measure_line_width(tok.text, family.get(), font_style, line_em);
-                const float end_w = measure_line_width(prefix_and_tok, family.get(), font_style, line_em);
+                const CaptionWordStyleRange* local_style = nullptr;
+                if (extra) {
+                    for (const auto& candidate : extra->word_styles) {
+                        if (candidate.word_index == static_cast<size_t>(global_tok_idx)) {
+                            local_style = &candidate;
+                            break;
+                        }
+                    }
+                }
+                const int token_font_style = local_style && local_style->font_weight.has_value()
+                    ? (*local_style->font_weight >= 600 ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular)
+                    : font_style;
+                const float token_em = line_em * static_cast<float>(local_style ? std::clamp(local_style->font_scale.value_or(1.0), 0.5, 2.0) : 1.0);
+                const float tok_w = measure_line_width(tok.text, family.get(), token_font_style, token_em);
+                const float end_w = measure_line_width(prefix_and_tok, family.get(), token_font_style, token_em);
                 const float x_off = with_space.empty() ? 0.0f : std::max(0.0f, end_w - tok_w);
 
                 Gdiplus::GraphicsPath tpath(Gdiplus::FillModeWinding);
-                tpath.AddString(tok.text.c_str(), static_cast<INT>(tok.text.size()), family.get(), font_style, line_em, Gdiplus::PointF(x_off, 0.0f), &sf);
+                tpath.AddString(tok.text.c_str(), static_cast<INT>(tok.text.size()), family.get(), token_font_style, token_em, Gdiplus::PointF(x_off, 0.0f), &sf);
                 Gdiplus::Matrix lm;
                 lm.Translate(dx, dy);
                 tpath.Transform(&lm);
+                if (local_style && local_style->color.has_value()) {
+                    auto custom_path = std::make_unique<Gdiplus::GraphicsPath>(Gdiplus::FillModeWinding);
+                    custom_path->AddPath(&tpath, FALSE);
+                    custom_paths.push_back({std::move(custom_path), *local_style->color});
+                }
                 const bool is_cur = (global_tok_idx == highlight_word_idx);
                 const bool is_hl = sweep_mode ? (global_tok_idx <= highlight_word_idx) : is_cur;
                 if (is_hl) {
@@ -1891,13 +1976,22 @@ std::vector<uint8_t> rasterize_text_gdiplus(
     Gdiplus::SolidBrush brush(Gdiplus::Color(to_u8(style.color.a), to_u8(style.color.r), to_u8(style.color.g), to_u8(style.color.b)));
     if (use_karaoke) {
         g.FillPath(&brush, &norm_path);
+    } else {
+        g.FillPath(&brush, &path);
+    }
+    for (const auto& custom : custom_paths) {
+        Gdiplus::SolidBrush custom_brush(Gdiplus::Color(
+            to_u8(custom.color.a), to_u8(custom.color.r),
+            to_u8(custom.color.g), to_u8(custom.color.b)
+        ));
+        g.FillPath(&custom_brush, custom.path.get());
+    }
+    if (use_karaoke) {
         Gdiplus::SolidBrush hl_brush(Gdiplus::Color(
             to_u8(highlight_color->a), to_u8(highlight_color->r),
             to_u8(highlight_color->g), to_u8(highlight_color->b)
         ));
         g.FillPath(&hl_brush, &hl_path);
-    } else {
-        g.FillPath(&brush, &path);
     }
 
     // 4. Lock bits and convert PARGB (BGRA premultiplied) -> Straight RGBA8 for WGSL compositor
@@ -3482,6 +3576,29 @@ ResolvedCaptionCue make_interpolated_cue(
     return cue;
 }
 
+ResolvedCaptionCue make_explicit_override_cue(
+    const CaptionOverride& override,
+    const std::string& text,
+    double cue_start,
+    double cue_end,
+    double time_sec
+) {
+    ResolvedCaptionCue cue;
+    cue.start = cue_start;
+    cue.end = cue_end;
+    cue.text = text;
+    if (!override.words.has_value()) return cue;
+    cue.words = *override.words;
+    for (size_t i = 0; i < cue.words.size(); ++i) {
+        const auto& word = cue.words[i];
+        if (time_sec >= word.start && time_sec < word.end) {
+            cue.active_word_index = static_cast<int>(i);
+            break;
+        }
+    }
+    return cue;
+}
+
 bool is_whitespace_only_str(const std::string& s) {
     for (unsigned char ch : s) {
         if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') return false;
@@ -4237,11 +4354,12 @@ ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_se
             if (it != cap.overrides.begin()) {
                 const size_t idx = static_cast<size_t>(std::distance(cap.overrides.begin(), it)) - 1;
                 const double st = cap.overrides[idx].time;
-                const double en = (idx + 1 < cap.overrides.size())
+                const double en = cap.overrides[idx].end.value_or((idx + 1 < cap.overrides.size())
                     ? std::min(st + 10.0, cap.overrides[idx + 1].time)
-                    : (st + 3.5);
+                    : (st + 3.5));
                 if (time_sec >= st && time_sec < en) {
-                    const std::string& raw_txt = cap.overrides[idx].text;
+                    const auto& active_override = cap.overrides[idx];
+                    const std::string& raw_txt = active_override.text;
                     const std::string stripped = strip_inline_lrc_tags(raw_txt);
                     const std::string fixed = apply_caption_fixes_text(project, stripped);
                     if (is_whitespace_only_str(fixed)) return {};
@@ -4250,10 +4368,45 @@ ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_se
                         if (lrc_win.valid) {
                             if (time_sec < lrc_win.start || time_sec >= lrc_win.end) return {};
                             ResolvedCaptionCue lrc_cue;
-                            if (try_parse_inline_lrc_cue(raw_txt, lrc_win.start, lrc_win.end, time_sec, lrc_cue)) return lrc_cue;
+                            if (try_parse_inline_lrc_cue(raw_txt, lrc_win.start, lrc_win.end, time_sec, lrc_cue)) {
+                                lrc_cue.style = active_override.style;
+                                lrc_cue.style_ranges.clear();
+                                return lrc_cue;
+                            }
                         }
                         ResolvedCaptionCue lrc_cue;
-                        if (try_parse_inline_lrc_cue(raw_txt, st, en, time_sec, lrc_cue)) return lrc_cue;
+                        if (try_parse_inline_lrc_cue(raw_txt, st, en, time_sec, lrc_cue)) {
+                            lrc_cue.style = active_override.style;
+                            lrc_cue.style_ranges.clear();
+                            return lrc_cue;
+                        }
+                    }
+                    if (active_override.style.has_value() || !active_override.style_ranges.empty()) {
+                        ResolvedCaptionCue cue = (active_override.words.has_value() && fixed == stripped)
+                            ? make_explicit_override_cue(active_override, fixed, st, en, time_sec)
+                            : ResolvedCaptionCue{};
+                        cue.start = st;
+                        cue.end = en;
+                        cue.text = fixed;
+                        cue.style = active_override.style;
+                        if (fixed == active_override.text) {
+                            uint32_t total_units = 0;
+                            const auto boundary = caption_utf16_boundary_flags(fixed, total_units);
+                            for (const auto& r : active_override.style_ranges) {
+                                if (r.start < r.end && r.end <= total_units && r.end < boundary.size() &&
+                                    boundary[r.start] && boundary[r.end]) {
+                                    cue.style_ranges.push_back(r);
+                                }
+                            }
+                        }
+                        if (!active_override.words.has_value() || fixed != stripped) {
+                            cue.words.clear();
+                            cue.active_word_index = -1;
+                        }
+                        return cue;
+                    }
+                    if (active_override.words.has_value() && fixed == stripped) {
+                        return make_explicit_override_cue(active_override, fixed, st, en, time_sec);
                     }
                     const auto pages = split_long_cue_into_pages(fixed, st, en, caption_page_max_cols_for_project(project));
                     for (const auto& pg : pages) {
@@ -4276,11 +4429,12 @@ ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_se
             if (it != sorted.begin()) {
                 const size_t idx = static_cast<size_t>(std::distance(sorted.begin(), it)) - 1;
                 const double st = sorted[idx]->time;
-                const double en = (idx + 1 < sorted.size())
+                const double en = sorted[idx]->end.value_or((idx + 1 < sorted.size())
                     ? std::min(st + 10.0, sorted[idx + 1]->time)
-                    : (st + 3.5);
+                    : (st + 3.5));
                 if (time_sec >= st && time_sec < en) {
-                    const std::string& raw_txt = sorted[idx]->text;
+                    const auto& active_override = *sorted[idx];
+                    const std::string& raw_txt = active_override.text;
                     const std::string stripped = strip_inline_lrc_tags(raw_txt);
                     const std::string fixed = apply_caption_fixes_text(project, stripped);
                     if (is_whitespace_only_str(fixed)) return {};
@@ -4289,10 +4443,45 @@ ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_se
                         if (lrc_win.valid) {
                             if (time_sec < lrc_win.start || time_sec >= lrc_win.end) return {};
                             ResolvedCaptionCue lrc_cue;
-                            if (try_parse_inline_lrc_cue(raw_txt, lrc_win.start, lrc_win.end, time_sec, lrc_cue)) return lrc_cue;
+                            if (try_parse_inline_lrc_cue(raw_txt, lrc_win.start, lrc_win.end, time_sec, lrc_cue)) {
+                                lrc_cue.style = active_override.style;
+                                lrc_cue.style_ranges.clear();
+                                return lrc_cue;
+                            }
                         }
                         ResolvedCaptionCue lrc_cue;
-                        if (try_parse_inline_lrc_cue(raw_txt, st, en, time_sec, lrc_cue)) return lrc_cue;
+                        if (try_parse_inline_lrc_cue(raw_txt, st, en, time_sec, lrc_cue)) {
+                            lrc_cue.style = active_override.style;
+                            lrc_cue.style_ranges.clear();
+                            return lrc_cue;
+                        }
+                    }
+                    if (active_override.style.has_value() || !active_override.style_ranges.empty()) {
+                        ResolvedCaptionCue cue = (active_override.words.has_value() && fixed == stripped)
+                            ? make_explicit_override_cue(active_override, fixed, st, en, time_sec)
+                            : ResolvedCaptionCue{};
+                        cue.start = st;
+                        cue.end = en;
+                        cue.text = fixed;
+                        cue.style = active_override.style;
+                        if (fixed == active_override.text) {
+                            uint32_t total_units = 0;
+                            const auto boundary = caption_utf16_boundary_flags(fixed, total_units);
+                            for (const auto& r : active_override.style_ranges) {
+                                if (r.start < r.end && r.end <= total_units && r.end < boundary.size() &&
+                                    boundary[r.start] && boundary[r.end]) {
+                                    cue.style_ranges.push_back(r);
+                                }
+                            }
+                        }
+                        if (!active_override.words.has_value() || fixed != stripped) {
+                            cue.words.clear();
+                            cue.active_word_index = -1;
+                        }
+                        return cue;
+                    }
+                    if (active_override.words.has_value() && fixed == stripped) {
+                        return make_explicit_override_cue(active_override, fixed, st, en, time_sec);
                     }
                     const auto pages = split_long_cue_into_pages(fixed, st, en, caption_page_max_cols_for_project(project));
                     for (const auto& pg : pages) {
@@ -4429,7 +4618,8 @@ std::string resolve_caption_text_at(const Project& project, double time_sec) {
 }
 
 const std::vector<CaptionPresetSpec>& list_caption_presets() {
-    static const std::vector<CaptionPresetSpec> kSpecs = {
+    static const std::vector<CaptionPresetSpec> kSpecs = [] {
+        std::vector<CaptionPresetSpec> specs = {
         // 19 built-in presets upgraded to SIL OFL 1.1 open-source commercial-safe Noto Sans SC / Noto Serif SC
         {"default",            "Default",            "Noto Sans SC",  true,  {1.00, 1.00, 1.00, 1.0}, {1.00, 0.86, 0.18, 1.0}, true,  5.0, {0.00, 0.00, 0.00, 1.0}, false, {0.00, 0.00, 0.00, 0.72}, 14.0, "none"},
         {"netflix",            "Netflix",            "Noto Sans SC",  false, {0.98, 0.98, 0.98, 1.0}, {0.98, 0.98, 0.98, 1.0}, true,  2.5, {0.05, 0.05, 0.05, 0.9}, false, {0.00, 0.00, 0.00, 0.65}, 8.0,  "fade_up"},
@@ -4454,8 +4644,18 @@ const std::vector<CaptionPresetSpec>& list_caption_presets() {
         {"source_han_modern",  "Source Han Modern",  "Noto Sans SC",  true,  {1.00, 1.00, 1.00, 1.0}, {1.00, 0.88, 0.36, 1.0}, true,  3.0, {0.00, 0.00, 0.00, 1.0}, false, {0.00, 0.00, 0.00, 0.70}, 8.0,  "none",          500, 700, 0.0,  0.0, 0.50, 6.0,  3.0, 0.68, 22, 15, 48.0, 54.0, 0.90, 0.79, "SIL OFL 1.1"},
         {"source_han_guofeng", "Source Han Guofeng", "Noto Serif SC", false, {0.98, 0.96, 0.91, 1.0}, {0.97, 0.84, 0.54, 1.0}, true,  1.2, {0.16, 0.12, 0.09, 0.9}, false, {0.00, 0.00, 0.00, 0.68}, 8.0,  "fade_up",       600, 600, 2.0,  2.0, 0.65, 12.0, 3.0, 0.68, 20, 14, 48.0, 54.0, 0.89, 0.79, "SIL OFL 1.1"},
         {"source_han_mv",      "Source Han MV",      "Noto Serif SC", false, {1.00, 1.00, 1.00, 0.94}, {1.00, 0.90, 0.56, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 0.0}, false, {0.00, 0.00, 0.00, 0.00}, 0.0,  "karaoke_pulse", 500, 500, 10.0, 8.0, 0.72, 14.0, 2.0, 0.68, 22, 15, 38.0, 42.0, 0.86, 0.79, "SIL OFL 1.1"},
-        {"source_han_tech",    "Source Han Tech",    "Noto Sans SC",  false, {0.97, 0.98, 1.00, 1.0}, {0.36, 0.84, 1.00, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 0.0}, true,  {0.00, 0.00, 0.00, 0.70}, 8.0,  "none",          500, 700, 0.0,  0.0, 0.35, 6.0,  2.0, 0.68, 22, 15, 46.0, 52.0, 0.90, 0.79, "SIL OFL 1.1"}
-    };
+        {"source_han_tech",    "Source Han Tech",    "Noto Sans SC",  false, {0.97, 0.98, 1.00, 1.0}, {0.36, 0.84, 1.00, 1.0}, false, 0.0, {0.00, 0.00, 0.00, 0.0}, true,  {0.00, 0.00, 0.00, 0.70}, 8.0,  "none",          500, 700, 0.0,  0.0, 0.35, 6.0,  2.0, 0.68, 22, 15, 46.0, 52.0, 0.90, 0.79, "SIL OFL 1.1"},
+        {"creator_lower_third", "Creator Lower Third", "Noto Sans SC", true, {1.0, 1.0, 1.0, 1.0}, {0.20, 0.82, 0.94, 1.0}, true, 3.0, {0.02, 0.04, 0.07, 0.9}, true, {0.03, 0.05, 0.09, 0.62}, 6.0, "fade_up", 600, 600, 0.0, 0.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 58.0, 58.0, 0.83, 0.83, "SIL OFL 1.1", "social"},
+        {"podcast_voice", "Podcast Voice", "Noto Sans SC", true, {0.96, 0.98, 1.0, 1.0}, {0.36, 0.90, 0.68, 1.0}, false, 0.0, {0.0, 0.0, 0.0, 0.0}, true, {0.13, 0.08, 0.22, 0.84}, 12.0, "word_pop", 500, 500, 0.0, 0.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 60.0, 60.0, 0.82, 0.82, "SIL OFL 1.1", "podcast"},
+        {"lecture_board", "Lecture Board", "Noto Sans SC", true, {0.12, 0.14, 0.16, 1.0}, {0.12, 0.45, 0.86, 1.0}, false, 0.0, {0.0, 0.0, 0.0, 0.0}, true, {0.98, 0.96, 0.88, 0.94}, 4.0, "fade_up", 600, 600, 0.0, 0.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 62.0, 62.0, 0.82, 0.82, "SIL OFL 1.1", "education"},
+        {"product_spotlight", "Product Spotlight", "Noto Sans SC", true, {1.0, 1.0, 1.0, 1.0}, {1.0, 0.58, 0.12, 1.0}, true, 4.0, {0.08, 0.04, 0.02, 0.9}, false, {0.0, 0.0, 0.0, 0.6}, 8.0, "pop", 700, 700, 0.0, 0.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 64.0, 64.0, 0.78, 0.78, "SIL OFL 1.1", "commerce"},
+        {"lyric_stage", "Lyric Stage", "Noto Serif SC", true, {1.0, 1.0, 1.0, 1.0}, {1.0, 0.86, 0.28, 1.0}, true, 5.0, {0.0, 0.0, 0.0, 0.95}, false, {0.0, 0.0, 0.0, 0.5}, 12.0, "karaoke_pulse", 600, 600, 6.0, 6.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 72.0, 72.0, 0.74, 0.74, "SIL OFL 1.1", "music"},
+        {"documentary_lower", "Documentary Lower", "Noto Serif SC", false, {0.96, 0.91, 0.80, 1.0}, {0.92, 0.76, 0.48, 1.0}, true, 3.0, {0.12, 0.09, 0.05, 0.88}, false, {0.10, 0.07, 0.03, 0.6}, 4.0, "fade_up", 500, 500, 1.0, 1.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 50.0, 50.0, 0.87, 0.87, "SIL OFL 1.1", "cinema"},
+        {"live_commentary", "Live Commentary", "Noto Sans SC", true, {1.0, 1.0, 1.0, 1.0}, {0.16, 0.88, 0.92, 1.0}, true, 6.0, {0.0, 0.0, 0.0, 0.95}, false, {0.0, 0.0, 0.0, 0.65}, 10.0, "word_pop", 800, 800, 0.0, 0.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 66.0, 66.0, 0.76, 0.76, "SIL OFL 1.1", "social"},
+        {"minimal_subtitle", "Minimal Subtitle", "Noto Sans SC", false, {0.96, 0.97, 1.0, 1.0}, {0.80, 0.84, 0.90, 1.0}, true, 2.0, {0.0, 0.0, 0.0, 0.88}, false, {0.0, 0.0, 0.0, 0.4}, 0.0, "none", 400, 400, 0.0, 0.0, 0.35, 6.0, 2.0, 0.68, 22, 15, 48.0, 48.0, 0.88, 0.88, "SIL OFL 1.1", "cinema"}
+        };
+        return specs;
+    }();
     return kSpecs;
 }
 
@@ -4696,7 +4896,7 @@ bool is_bilingual_translation_stale(const Project& project) {
 
 std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const ResolvedCaptionCue& cue,
-    const CaptionStyle& style,
+    const CaptionStyle& base_style,
     uint32_t out_width,
     uint32_t out_height,
     double time_sec
@@ -4705,6 +4905,7 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
         return std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(out_width) * out_height * 4, 0);
     }
 
+    const CaptionStyle& style = cue.style.has_value() ? *cue.style : base_style;
     const auto preset = resolve_caption_preset(style.preset.value_or("default"));
     const bool has_custom_preset = style.preset.has_value() && !style.preset->empty() && *style.preset != "default";
 
@@ -4715,9 +4916,49 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const size_t wrap_limit = is_portrait_canvas
         ? (preset.default_v_max_chars > 0 ? static_cast<size_t>(preset.default_v_max_chars * 2) : 26u)
         : (clean_single_line ? 44u : (preset.default_h_max_chars > 0 ? static_cast<size_t>(preset.default_h_max_chars * 2) : 36u));
-    display_text = semantic_wrap_subtitle_text(display_text, wrap_limit);
+    if (cue.style_ranges.empty()) {
+        display_text = semantic_wrap_subtitle_text(display_text, wrap_limit);
+    }
 
     CaptionRenderExtra extra;
+    if (!cue.style_ranges.empty()) {
+        uint32_t primary_units = 0;
+        const auto boundary = caption_utf16_boundary_flags(cue.text, primary_units);
+        for (const auto& r : cue.style_ranges) {
+            if (r.start >= r.end || r.end > primary_units || r.end >= boundary.size() ||
+                !boundary[r.start] || !boundary[r.end]) {
+                continue;
+            }
+            if (!r.color.has_value() && !r.font_weight.has_value() &&
+                !r.font_scale.has_value() && (!r.font_name.has_value() || r.font_name->empty())) {
+                continue;
+            }
+            CaptionWordStyleRange span;
+            span.word_index = static_cast<size_t>(-1); // Offset-addressed range; never match GDI fallback token index.
+            span.utf16_start = r.start;
+            span.utf16_length = r.end - r.start;
+            span.color = r.color;
+            span.font_weight = r.font_weight;
+            span.font_scale = r.font_scale;
+            span.font_name = r.font_name;
+            extra.word_styles.push_back(std::move(span));
+        }
+    }
+    const auto word_spans = split_utf8_karaoke_spans(display_text);
+    for (size_t i = 0; i < std::min(cue.words.size(), word_spans.size()); ++i) {
+        const auto& word = cue.words[i];
+        if (!word.color.has_value() && !word.font_weight.has_value() && !word.font_scale.has_value()) continue;
+        const auto& span = word_spans[i];
+        CaptionWordStyleRange range;
+        range.word_index = i;
+        range.utf16_start = caption_utf16_units(display_text, span.start);
+        const uint32_t utf16_end = caption_utf16_units(display_text, span.end);
+        range.utf16_length = utf16_end - range.utf16_start;
+        range.color = word.color;
+        range.font_weight = word.font_weight;
+        range.font_scale = word.font_scale;
+        if (range.utf16_length > 0) extra.word_styles.push_back(range);
+    }
     extra.bilingual_scale = std::clamp(style.bilingual_scale.value_or(preset.bilingual_scale), 0.45, 0.90);
     if (style.bilingual_enabled.value_or(false) && style.bilingual_lines.has_value() && !style.bilingual_lines->empty()) {
         std::string second;
@@ -4810,7 +5051,7 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
         }
     }
 
-    if (hl_idx < 0 && !extra.pill_bg && !extra.has_bilingual_second_line) {
+    if (hl_idx < 0 && !extra.pill_bg && !extra.has_bilingual_second_line && extra.word_styles.empty()) {
         return render_text_layer_rgba_shared(ts, out_width, out_height);
     }
 
@@ -4832,6 +5073,24 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
             << "|SW:" << (extra.karaoke_sweep ? 1 : 0)
             << "|BI:" << (extra.has_bilingual_second_line ? 1 : 0)
             << "|BS:" << static_cast<int>(std::lround(extra.bilingual_scale * 100.0));
+    key_oss << "|EFW:" << ts.font_weight.value_or(0)
+            << "|ELS:" << static_cast<int>(std::lround(ts.letter_spacing.value_or(0.0) * 10.0));
+    for (const auto& word_style : extra.word_styles) {
+        key_oss << "|WS:" << word_style.utf16_start << ':' << word_style.utf16_length
+                << ':' << word_style.font_weight.value_or(0)
+                << ':' << word_style.font_weight.has_value()
+                << ':' << static_cast<int>(std::lround(word_style.font_scale.value_or(1.0) * 10000.0));
+        if (word_style.font_name.has_value() && !word_style.font_name->empty()) {
+            key_oss << ":FN=" << *word_style.font_name << ';';
+        }
+        if (word_style.color.has_value()) {
+            const auto& color = *word_style.color;
+            key_oss << ':' << static_cast<int>(std::lround(color.r * 255)) << ','
+                    << static_cast<int>(std::lround(color.g * 255)) << ','
+                    << static_cast<int>(std::lround(color.b * 255)) << ','
+                    << static_cast<int>(std::lround(color.a * 255));
+        }
+    }
     const std::string key = key_oss.str();
     if (auto cached = text_cache().find(key)) return cached;
 
@@ -4937,8 +5196,8 @@ std::vector<SubtitleCue> collect_project_export_cues(const Project& project, boo
         });
         for (size_t i = 0; i < sorted.size(); ++i) {
             const double st = std::max(0.0, sorted[i].time);
-            double en = st + 3.5;
-            if (i + 1 < sorted.size()) {
+            double en = sorted[i].end.value_or(st + 3.5);
+            if (!sorted[i].end.has_value() && i + 1 < sorted.size()) {
                 en = std::max(st + 0.10, std::min(st + 10.0, sorted[i + 1].time));
             }
             double eff_st = st;

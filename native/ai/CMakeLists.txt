@@ -3,12 +3,14 @@
 
 add_library(directcut_ai STATIC
     src/beat_and_quality.cpp
+    src/identity_metrics.cpp
     src/media_intelligence.cpp
     src/model_registry.cpp
     src/onnx_runtime_runner.cpp
     src/sherpa_asr.cpp
     src/magic_fastpath.cpp
     src/silence_cutter.cpp
+    src/speaker_identity.cpp
     src/script_transcript_edit.cpp
     src/vision_multicam.cpp
     src/video_enhance_stabilize.cpp

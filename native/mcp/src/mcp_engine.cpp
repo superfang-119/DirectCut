@@ -2,6 +2,8 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 #include "mcp_internal.hpp"
+#include "directcut/capcut_import.hpp"
+#include "directcut/capcut_crypto.hpp"
 #include "directcut/mcp_generated_catalog.hpp"
 #include "directstudio/studio_mcp_engine.hpp"
 
@@ -902,10 +904,7 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
     if (p.captions.has_value()) {
         nlohmann::json cids = nlohmann::json::array();
         for (const auto& c : p.clips) if (c.captioned.value_or(false)) cids.push_back(c.id);
-        nlohmann::json ovs = nlohmann::json::array();
-        for (const auto& ov : p.captions->overrides) {
-            ovs.push_back({{"at", round3(ov.time)}, {"text", ov.text}});
-        }
+        nlohmann::json ovs = caption_overrides_to_json(p.captions->overrides);
         cap_j = {
             {"hidden", p.captions->hidden},
             {"size", p.captions->style.size},
@@ -943,6 +942,11 @@ nlohmann::json McpEngine::project_to_mcp_json_locked(const Project& p, double ph
         }
         if (p.captions->style.translation_fingerprint.has_value()) {
             cap_j["translation_fingerprint"] = *p.captions->style.translation_fingerprint;
+        }
+        if (p.captions->extra_fields.is_object()) {
+            for (auto it = p.captions->extra_fields.begin(); it != p.captions->extra_fields.end(); ++it) {
+                if (!cap_j.contains(it.key())) cap_j[it.key()] = it.value();
+            }
         }
     }
 
@@ -1681,6 +1685,93 @@ nlohmann::json McpEngine::execute_tool_locked(
             const std::string opened_sp = sm.project_file_path().empty() ? path_to_generic_utf8(fp) : sm.project_file_path();
             mutate([&](Project& q) { q.studio_project_path = opened_sp; });
             return ds_res.value("content", json_content({{"ok", true}, {"path", opened_sp}}));
+        }
+
+        const std::string source_format = to_lower(trim_str(args.value("sourceFormat", "")));
+        if (args.contains("encryptedDraft") && !args.at("encryptedDraft").is_null() && !args.at("encryptedDraft").is_object()) {
+            throw ToolError("ENCRYPTED_DRAFT_OPTIONS_INVALID: encryptedDraft must be an object.");
+        }
+        const bool has_encrypted_draft = args.contains("encryptedDraft") && args["encryptedDraft"].is_object();
+        bool encrypted_hint_path = false;
+        if (has_encrypted_draft) {
+            std::error_code ecd;
+            if (fs::is_directory(fp, ecd)) {
+                encrypted_hint_path = true;
+            } else {
+                const std::string fn = to_lower(path_to_utf8(fp.filename()));
+                encrypted_hint_path = fn.find("draft_content") != std::string::npos ||
+                    fn.find("draft_info") != std::string::npos ||
+                    (fn.size() > 9 && fn.compare(fn.size() - 9, 9, ".json.txt") == 0);
+            }
+        }
+        if (is_capcut_project_path(path) || source_format == "capcut" || (has_encrypted_draft && encrypted_hint_path)) {
+            CapCutImportOptions import_opts;
+            if (has_encrypted_draft) {
+                const auto& ed = args.at("encryptedDraft");
+                const nlohmann::json mode_val = ed.contains("mode") ? ed.at("mode") : nlohmann::json("auto");
+                if (!mode_val.is_string()) throw ToolError("ENCRYPTED_DRAFT_MODE_INVALID: encryptedDraft.mode must be a string.");
+                bool mode_valid = false;
+                import_opts.encrypted_mode = capcut::normalize_encrypted_draft_mode(mode_val.get<std::string>(), &mode_valid);
+                if (!mode_valid) throw ToolError("ENCRYPTED_DRAFT_MODE_INVALID: mode must be plaintext_only, auto or require.");
+                if (ed.contains("engineDir")) {
+                    if (!ed.at("engineDir").is_string()) throw ToolError("ENCRYPTED_DRAFT_OPTIONS_INVALID: encryptedDraft.engineDir must be a string.");
+                    import_opts.engine_dir = trim_str(ed.at("engineDir").get<std::string>());
+                }
+                if (ed.contains("adapterPath")) {
+                    if (!ed.at("adapterPath").is_string()) throw ToolError("ENCRYPTED_DRAFT_OPTIONS_INVALID: encryptedDraft.adapterPath must be a string.");
+                    import_opts.adapter_path = trim_str(ed.at("adapterPath").get<std::string>());
+                }
+                if (ed.contains("timeoutMs")) {
+                    const auto& tv = ed.at("timeoutMs");
+                    if (!tv.is_number_integer()) {
+                        throw ToolError("ENCRYPTED_DRAFT_OPTIONS_INVALID: encryptedDraft.timeoutMs must be an integer.");
+                    }
+                    bool bad_range = false;
+                    if (tv.is_number_unsigned()) {
+                        const auto u = tv.get<uint64_t>();
+                        bad_range = (u < 1 || u > 600000ULL);
+                    } else {
+                        const auto s = tv.get<int64_t>();
+                        bad_range = (s < 1 || s > 600000LL);
+                    }
+                    if (bad_range) {
+                        throw ToolError("ENCRYPTED_DRAFT_OPTIONS_INVALID: encryptedDraft.timeoutMs must be between 1 and 600000 (non-positive or out-of-range rejected).");
+                    }
+                    import_opts.timeout_ms = static_cast<int>(tv.get<int64_t>());
+                }
+            }
+            CapCutImportResult imported;
+            try {
+                imported = import_capcut_project(path, import_opts);
+            } catch (const std::exception& e) {
+                throw ToolError(e.what());
+            }
+            if (args.value("dryRun", false)) {
+                return json_content({{"ok", true}, {"dryRun", true}, {"title", imported.title}, {"importReport", imported.report}});
+            }
+            active.set_project_direct(std::move(imported.document.project));
+            active.clear_history();
+            playhead_.store(0.0, std::memory_order_release);
+            playing_.store(false, std::memory_order_release);
+            project_file_path_.clear();
+            project_title_ = imported.title;
+            ui_state_set_key("selected_clip_id", nullptr);
+
+            meta.live_project_mutated = true;
+            meta.project_meta_changed = true;
+            meta.project_title = project_title_;
+            meta.project_file_path = project_file_path_;
+            meta.playback_changed = true;
+            meta.playback_action = "seek";
+            meta.playback_time = 0.0;
+            meta.ui_changed = true;
+            meta.ui_patch["selected_clip_id"] = nullptr;
+            auto out = project_to_mcp_json_locked(active.project(), playhead_load());
+            out["version"] = 1;
+            out["title"] = project_title_;
+            out["sourceFormat"] = "capcut_draft";
+            out["importReport"] = std::move(imported.report);
+            return json_content(std::move(out));
         }
 
         SavedDocument doc = load_room_file(path);

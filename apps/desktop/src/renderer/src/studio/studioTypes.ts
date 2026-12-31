@@ -1,7 +1,7 @@
 // Copyright (c) 2026 方知微 (Fang Zhiwei) — DirectCut
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
-import { tStudio, type UILanguage } from '../i18nStudio'
+import { tStudio, type UILanguage } from '../i18nStudio.ts'
 
 export type AssetKind = 'character' | 'prop' | 'scene' | 'refmod' | 'audio'
 export type ShotMode =
@@ -88,6 +88,9 @@ export type ImageModelId =
   | 'fasth3_omniref_still'
   | 'h3_fl2va_still'
   | 'h3_ref2va_still'
+  | 'canvas_cli'
+  | 'canvas_cli_5_0_pro'
+  | 'canvas_cli_5_0_lite'
   | 'custom'
 export type ImageResolutionTier = '720p' | '1k' | '1.5k' | '2k' | '4k' | '16mp' | 'custom'
 export type ImageAspectRatio = '1:1' | '16:9' | '9:16' | '3:4' | '4:3' | '2:3' | '3:2' | '21:9'
@@ -218,6 +221,7 @@ export interface StudioShot {
   loraPath?: string
   loraStrength?: number
   takes: ShotTake[]
+  extra_fields?: Record<string, unknown>
   activeTakeId?: string
   sceneTag?: string
   cutToNext?: ShotCutToNext
@@ -271,6 +275,10 @@ export interface StudioProject {
   targetFps: number
   assets: StudioAsset[]
   shots: StudioShot[]
+  extra_fields?: Record<string, unknown>
+  historyFilm?: Record<string, unknown>
+  historySchedule?: Record<string, unknown>
+  historyMusic?: Record<string, unknown>
   canvas?: StudioCanvasGraph
   subtitles?: StudioSubtitleCue[]
   stage3d?: Stage3DSceneState
@@ -322,6 +330,13 @@ export interface StudioTemplateInfo {
   builtin?: boolean
   workflowHighlights?: string[]
   samplePremise?: string
+  workflowRecipe?: {
+    kind: 'ugc_15s' | 'product_hero' | 'game_pv' | 'anime_25d' | 'action_choreography' | 'music_mv' | string
+    requiredInputs: Array<{ id: string; type: string; required: boolean }>
+    steps: string[]
+    durationContract: Record<string, unknown>
+    deliveryPresets: string[]
+  } | null
 }
 
 export interface CustomTemplateBundle {
@@ -401,6 +416,11 @@ export interface LocaleShotLine {
   audioAssetId?: string
   audioPath?: string
   lipSynced?: boolean
+  engineUsed?: string
+  voiceId?: string
+  durationSec?: number
+  lipSyncStatus?: 'dry_run' | 'pending' | 'done' | 'failed' | 'skipped' | string
+  lipSyncError?: string
 }
 
 export interface LocaleEntry {
@@ -1239,6 +1259,37 @@ export function getStudioTemplates(lang?: UILanguage): StudioTemplateInfo[] {
       builtin: true,
       workflowHighlights: splitPipe(tStudio(lang, 'tplLifelikeMicroexprHighlights')),
       samplePremise: tStudio(lang, 'tplLifelikeMicroexprPremise')
+    },
+    {
+      id: 'tpl_history_film_21x9',
+      name: tStudio(lang, 'tplHistoryName'),
+      category: 'history',
+      aspectRatio: '21:9',
+      resolution: '768p',
+      shotCount: 6,
+      description: tStudio(lang, 'tplHistoryDesc'),
+      tags: splitPipe(tStudio(lang, 'tplHistoryTags')),
+      author: original,
+      badge: tStudio(lang, 'tplHistoryBadge'),
+      posterGradient: 'linear-gradient(135deg, #18181b 0%, #513a1f 55%, #b58a4a 100%)',
+      posterAccent: '#d4af37',
+      posterTag: tStudio(lang, 'tplHistoryPosterTag'),
+      estTimeHint: tStudio(lang, 'tplHistoryTime'),
+      builtin: true,
+      workflowHighlights: splitPipe(tStudio(lang, 'tplHistoryHighlights')),
+      samplePremise: tStudio(lang, 'tplHistoryPremise'),
+      workflowRecipe: {
+        kind: 'history_film',
+        requiredInputs: [
+          { id: 'bibleJson', type: 'text', required: true },
+          { id: 'targetDurationSec', type: 'number', required: true },
+          { id: 'musicCulture', type: 'text', required: true },
+          { id: 'requirePilotApproval', type: 'boolean', required: false }
+        ],
+        steps: ['fact ledger', 'character introductions', 'schedule', 'pilot approval', 'regional PCM'],
+        durationContract: { minSec: 60, maxSec: 600 },
+        deliveryPresets: ['21:9', 'history_wav', 'source_manifest', 'srt']
+      }
     }
   ]
 }
@@ -1259,6 +1310,8 @@ export interface StudioStateSnapshot {
 }
 
 export interface RenderJob {
+  servedVia?: string
+  previewTakePath?: string
   jobId: string
   shotId: string
   label: string
@@ -1348,6 +1401,7 @@ export interface McpStatus {
 export interface ToolCallResult<T = Record<string, unknown>> {
   ok: boolean
   data?: T
+  updatedRoomJson?: string
   error?: string
 }
 

@@ -2,7 +2,8 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 import React, { Suspense } from 'react'
-import type { ExportQueueJob, McpServerStatus } from '../../../preload/index.d'
+import type { ExportQueueJob, McpServerStatus, ProjectImportReport } from '../../../preload/index.d'
+import type { ImportWarningLocation } from './capcutInterchangeModel'
 import type { ClipMotion, ShapeKind } from '../../../shared/clipMotion'
 import { MCP_SSOT_TOOL_COUNT } from '../../../shared/mcpGeneratedCatalog'
 import type { EngineStatusSnapshot } from '../../../shared/telaEngineTypes'
@@ -37,6 +38,7 @@ const loadTranscriptEditorPanel = () => import('./TranscriptEditorPanel')
 const loadVersionHistoryModal = () => import('./VersionHistoryModal')
 const loadVisualGalleryModal = () => import('./VisualGalleryModal')
 const loadMulticamModal = () => import('./MulticamModal')
+const loadProjectImportReportModal = () => import('./ProjectImportReportModal')
 
 export const MODAL_PREFETCH_LOADERS = [
   loadExportModal,
@@ -69,6 +71,9 @@ const VisualGalleryModal = React.lazy(() =>
   loadVisualGalleryModal().then((m) => ({ default: m.VisualGalleryModal }))
 )
 const MulticamModal = React.lazy(() => loadMulticamModal().then((m) => ({ default: m.MulticamModal })))
+const ProjectImportReportModal = React.lazy(() =>
+  loadProjectImportReportModal().then((m) => ({ default: m.ProjectImportReportModal }))
+)
 
 export interface PendingDeleteMediaState {
   assetIds: string[]
@@ -120,6 +125,9 @@ export interface AppModalsHostProps {
   showExport: boolean
   exportJobs: readonly ExportQueueJob[]
   setShowExport: (open: boolean) => void
+  importReport: ProjectImportReport | null
+  onCloseImportReport: () => void
+  onLocateImportWarning: (location: ImportWarningLocation) => Promise<boolean>
   showMcpModal: boolean
   setShowMcpModal: (open: boolean) => void
   mcpStatus: McpServerStatus | null
@@ -169,6 +177,7 @@ export interface AppModalsHostProps {
   onApplyGalleryTransition: (kind: Wave2TransitionKind, duration: number) => void
   onApplyGalleryLook: (lookId: string) => void
   onApplyNamedLayout: (layoutId: NamedLayoutId) => void
+  onApplyCaptionPreset?: (presetId: string) => void
   onApplyGalleryTextAnimation: (
     animId: Exclude<TextAnimationId, 'none'>,
     sampleText: string,
@@ -220,6 +229,9 @@ export const AppModalsHost: React.FC<AppModalsHostProps> = ({
   showExport,
   exportJobs,
   setShowExport,
+  importReport,
+  onCloseImportReport,
+  onLocateImportWarning,
   showMcpModal,
   setShowMcpModal,
   mcpStatus,
@@ -265,6 +277,7 @@ export const AppModalsHost: React.FC<AppModalsHostProps> = ({
   onApplyGalleryTransition,
   onApplyGalleryLook,
   onApplyNamedLayout,
+  onApplyCaptionPreset,
   onApplyGalleryTextAnimation,
   onUpdateSelectedClipMotion,
   onAddShape,
@@ -273,6 +286,21 @@ export const AppModalsHost: React.FC<AppModalsHostProps> = ({
 }) => {
   const ex = getExtraTranslations(language)
   const zh = language === 'zh-CN'
+  const otherModalOpen = Boolean(
+    showShortcuts ||
+      showSettings ||
+      showCases ||
+      showHealthModal ||
+      showExport ||
+      showMcpModal ||
+      showMagicBar ||
+      showTranscriptPanel ||
+      showVersionsModal ||
+      showGalleryModal ||
+      showMulticamModal ||
+      pendingCloseTab ||
+      pendingDeleteMedia
+  )
 
   return (
     <>
@@ -361,6 +389,16 @@ export const AppModalsHost: React.FC<AppModalsHostProps> = ({
             onSeekTo={seekTo}
             onClose={() => setShowExport(false)}
             onExportEnqueued={(filename) => showToast(`${ex.exportEnqueuedToast}: ${filename}`, 2800)}
+          />
+        )}
+
+        {importReport && !otherModalOpen && (
+          <ProjectImportReportModal
+            report={importReport}
+            project={project}
+            language={language}
+            onClose={onCloseImportReport}
+            onLocate={onLocateImportWarning}
           />
         )}
 
@@ -470,6 +508,7 @@ export const AppModalsHost: React.FC<AppModalsHostProps> = ({
             onApplyTransition={onApplyGalleryTransition}
             onApplyLook={onApplyGalleryLook}
             onApplyLayout={onApplyNamedLayout}
+            onApplyCaptionPreset={onApplyCaptionPreset}
             onApplyTextAnimation={onApplyGalleryTextAnimation}
             onApplyMotion={onUpdateSelectedClipMotion}
             onAddShape={onAddShape}

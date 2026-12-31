@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "directcut/room_io.hpp"
+#include "directstudio/studio_audit.hpp"
 #include "directstudio/studio_features.hpp"
 
 namespace fs = std::filesystem;
@@ -145,9 +146,54 @@ SeriesVoiceProfile voice_from_json(const nlohmann::json& j) {
     return v;
 }
 
+nlohmann::json turnaround_to_json(const SeriesTurnaroundSheet& t) {
+    return {
+        {"frontPath", t.front_path},
+        {"threeQuarterPath", t.three_quarter_path},
+        {"backPath", t.back_path},
+        {"neutralExpressionInsetPath", t.neutral_expression_inset_path},
+        {"background", t.background}
+    };
+}
+
+SeriesTurnaroundSheet turnaround_from_json(const nlohmann::json& j) {
+    SeriesTurnaroundSheet t;
+    if (!j.is_object()) return t;
+    t.front_path = j.value("frontPath", "");
+    t.three_quarter_path = j.value("threeQuarterPath", "");
+    t.back_path = j.value("backPath", "");
+    t.neutral_expression_inset_path = j.value("neutralExpressionInsetPath", "");
+    t.background = j.value("background", "neutral_studio");
+    return t;
+}
+
+nlohmann::json reference_asset_to_json(const SeriesReferenceAsset& ref) {
+    return {
+        {"role", ref.role},
+        {"view", ref.view},
+        {"path", ref.file_path},
+        {"wardrobeId", ref.wardrobe_id},
+        {"sha256", ref.sha256},
+        {"stale", ref.stale}
+    };
+}
+
+SeriesReferenceAsset reference_asset_from_json(const nlohmann::json& j) {
+    SeriesReferenceAsset ref;
+    ref.role = j.value("role", "");
+    ref.view = j.value("view", "");
+    ref.file_path = j.value("path", j.value("filePath", ""));
+    ref.wardrobe_id = j.value("wardrobeId", "");
+    ref.sha256 = j.value("sha256", "");
+    ref.stale = j.value("stale", false);
+    return ref;
+}
+
 nlohmann::json char_to_json(const SeriesCharacterEntry& c) {
     nlohmann::json warr = nlohmann::json::array();
     for (const auto& w : c.wardrobes) warr.push_back(wardrobe_to_json(w));
+    nlohmann::json refs = nlohmann::json::array();
+    for (const auto& ref : c.reference_assets) refs.push_back(reference_asset_to_json(ref));
     return {
         {"id", c.id},
         {"name", c.name},
@@ -156,7 +202,13 @@ nlohmann::json char_to_json(const SeriesCharacterEntry& c) {
         {"basePrompt", c.base_prompt},
         {"wardrobes", std::move(warr)},
         {"voiceProfile", voice_to_json(c.voice_profile)},
-        {"tags", c.tags}
+        {"tags", c.tags},
+        {"appearanceInvariants", c.appearance_invariants},
+        {"turnaround", turnaround_to_json(c.turnaround)},
+        {"consistencyLock", c.consistency_lock},
+        {"referenceSetRevision", c.reference_set_revision},
+        {"masterApproved", c.master_approved},
+        {"referenceAssets", std::move(refs)}
     };
 }
 
@@ -182,6 +234,25 @@ SeriesCharacterEntry char_from_json(const nlohmann::json& j) {
     if (j.contains("tags") && j.at("tags").is_array()) {
         for (const auto& t : j.at("tags")) {
             if (t.is_string()) c.tags.push_back(t.get<std::string>());
+        }
+    }
+    if (j.contains("appearanceInvariants") && j.at("appearanceInvariants").is_array()) {
+        for (const auto& invariant : j.at("appearanceInvariants")) {
+            if (invariant.is_string()) c.appearance_invariants.push_back(invariant.get<std::string>());
+        }
+    }
+    if (j.contains("turnaround")) c.turnaround = turnaround_from_json(j.at("turnaround"));
+    c.consistency_lock = j.value("consistencyLock", false);
+    c.reference_set_revision = std::max<int64_t>(0, j.value("referenceSetRevision", int64_t{0}));
+    c.master_approved = j.value("masterApproved", false);
+    if (j.contains("referenceAssets") && j.at("referenceAssets").is_array()) {
+        std::unordered_set<std::string> seen;
+        for (const auto& item : j.at("referenceAssets")) {
+            if (!item.is_object()) continue;
+            auto ref = reference_asset_from_json(item);
+            if (ref.file_path.empty()) continue;
+            const std::string key = ref.role + "\n" + ref.view + "\n" + ref.wardrobe_id + "\n" + ref.file_path;
+            if (seen.insert(key).second) c.reference_assets.push_back(std::move(ref));
         }
     }
     return c;
@@ -232,6 +303,130 @@ const SeriesWardrobeVariant* pick_wardrobe(
 }
 
 } // namespace
+
+nlohmann::json compile_character_consistency_lock(const SeriesCharacterEntry& character) {
+    nlohmann::json errors = nlohmann::json::array();
+    std::unordered_set<std::string> unique_invariants;
+    std::string invariant_prompt;
+    for (const auto& raw : character.appearance_invariants) {
+        const auto begin = raw.find_first_not_of(" \t\r\n");
+        if (begin == std::string::npos) continue;
+        const auto end = raw.find_last_not_of(" \t\r\n");
+        const std::string invariant = raw.substr(begin, end - begin + 1);
+        if (!unique_invariants.insert(invariant).second) continue;
+        if (!invariant_prompt.empty()) invariant_prompt += ", ";
+        invariant_prompt += invariant;
+    }
+    if (unique_invariants.size() != 3) errors.push_back("exactly_three_appearance_invariants_required");
+    const nlohmann::json reference_paths = nlohmann::json::array({
+        character.turnaround.front_path,
+        character.turnaround.three_quarter_path,
+        character.turnaround.back_path,
+        character.turnaround.neutral_expression_inset_path
+    });
+    for (const auto& path_json : reference_paths) {
+        const std::string path = path_json.get<std::string>();
+        std::error_code ec;
+        if (path.empty() || !fs::exists(directcut::utf8_to_path(path), ec)) errors.push_back("missing_turnaround_file:" + path);
+    }
+    std::string identity_prompt = character.base_prompt;
+    identity_prompt = append_unique_fragment(identity_prompt, "Appearance invariants: " + invariant_prompt);
+    std::string turnaround_prompt = append_unique_fragment(
+        identity_prompt,
+        "Neutral studio background; identical identity, wardrobe, proportions and color palette across front, three-quarter, back and neutral-expression inset views");
+
+    nlohmann::json reference_assets = nlohmann::json::array();
+    if (character.reference_assets.empty()) {
+        const std::vector<std::pair<std::string, std::string>> views = {
+            {"full_body", "front"}, {"full_body", "three_quarter"},
+            {"full_body", "back"}, {"identity_face", "neutral_expression"}
+        };
+        for (size_t i = 0; i < views.size(); ++i) {
+            if (reference_paths[i].get<std::string>().empty()) continue;
+            reference_assets.push_back({
+                {"role", views[i].first}, {"view", views[i].second},
+                {"path", reference_paths[i]}, {"wardrobeId", ""}, {"sha256", ""}, {"stale", false}
+            });
+        }
+    } else {
+        for (const auto& ref : character.reference_assets) reference_assets.push_back(reference_asset_to_json(ref));
+    }
+    return {
+        {"ok", errors.empty()},
+        {"errors", std::move(errors)},
+        {"prompt", turnaround_prompt},
+        {"identityPrompt", identity_prompt},
+        {"referencePaths", std::move(reference_paths)},
+        {"referenceAssets", std::move(reference_assets)},
+        {"referenceSetRevision", character.reference_set_revision},
+        {"masterApproved", character.master_approved},
+        {"appearanceInvariants", character.appearance_invariants},
+        {"voiceProfile", voice_to_json(character.voice_profile)},
+        {"background", character.turnaround.background}
+    };
+}
+
+bool update_character_reference_set(
+    SeriesCharacterEntry& current,
+    SeriesCharacterEntry next,
+    std::string* err_out) {
+    if (next.reference_assets.empty()) {
+        const std::vector<std::pair<std::string, std::string>> views = {
+            {"full_body", "front"}, {"full_body", "three_quarter"},
+            {"full_body", "back"}, {"identity_face", "neutral_expression"}
+        };
+        const std::vector<std::string> paths = {
+            next.turnaround.front_path, next.turnaround.three_quarter_path,
+            next.turnaround.back_path, next.turnaround.neutral_expression_inset_path
+        };
+        for (size_t i = 0; i < views.size(); ++i) {
+            if (paths[i].empty()) continue;
+            next.reference_assets.push_back(SeriesReferenceAsset{views[i].first, views[i].second, paths[i], "", "", false});
+        }
+    }
+
+    const bool master_changed = next.master_image_path != current.master_image_path;
+    if (master_changed) {
+        next.reference_set_revision = current.reference_set_revision + 1;
+        next.master_approved = false;
+        for (auto& ref : next.reference_assets) ref.stale = true;
+    } else {
+        next.reference_set_revision = current.reference_set_revision;
+    }
+
+    if (next.master_approved) {
+        if (next.master_image_path.empty()) {
+            if (err_out) *err_out = "missing_master";
+            return false;
+        }
+        const auto compiled = compile_character_consistency_lock(next);
+        if (!compiled.value("ok", false)) {
+            if (err_out) *err_out = compiled["errors"].dump();
+            return false;
+        }
+        const std::vector<std::string> required_views = {"front", "three_quarter", "back", "neutral_expression"};
+        for (const auto& view : required_views) {
+            const auto found = std::find_if(next.reference_assets.begin(), next.reference_assets.end(), [&](const auto& ref) {
+                return ref.view == view && !ref.file_path.empty();
+            });
+            if (found == next.reference_assets.end()) {
+                if (err_out) *err_out = "missing_reference_view:" + view;
+                return false;
+            }
+        }
+        if (std::any_of(next.reference_assets.begin(), next.reference_assets.end(), [](const auto& ref) { return ref.stale; })) {
+            if (err_out) *err_out = "stale_reference_set";
+            return false;
+        }
+        next.reference_set_revision = std::max<int64_t>(1, next.reference_set_revision);
+    }
+
+    for (auto& ref : next.reference_assets) {
+        if (!ref.file_path.empty()) ref.sha256 = sha256_file_hex(ref.file_path);
+    }
+    current = std::move(next);
+    return true;
+}
 
 nlohmann::json to_json(const SeriesAssetBible& b) {
     nlohmann::json chars = nlohmann::json::array();
@@ -411,6 +606,13 @@ std::optional<SeriesAssetBible> promote_project_to_series_bible(
             c.refmod_path = a.refmod_path.value_or("");
             c.base_prompt = a.prompt;
             c.tags = a.tags;
+            c.reference_set_revision = std::max<int64_t>(0, a.extra_fields.value("referenceSetRevision", int64_t{0}));
+            c.master_approved = a.extra_fields.value("masterApproved", false);
+            if (a.extra_fields.contains("referenceAssets") && a.extra_fields.at("referenceAssets").is_array()) {
+                for (const auto& item : a.extra_fields.at("referenceAssets")) {
+                    if (item.is_object()) c.reference_assets.push_back(reference_asset_from_json(item));
+                }
+            }
             SeriesWardrobeVariant def_wd;
             def_wd.id = "default";
             def_wd.label = "Default Look";
@@ -435,12 +637,14 @@ nlohmann::json mount_series_bible_to_project(
     bool apply_style_lock) {
     nlohmann::json added = nlohmann::json::array();
     nlohmann::json updated = nlohmann::json::array();
+    nlohmann::json consistency_findings = nlohmann::json::array();
     std::unordered_set<std::string> touched_asset_ids;
 
     auto find_asset_by_entity = [&](const std::string& ent_id) -> StudioAsset* {
         for (auto& a : proj.assets) {
             if (a.extra_fields.is_object() &&
-                lower_sb(a.extra_fields.value("bibleEntityId", "")) == lower_sb(ent_id)) {
+                lower_sb(a.extra_fields.value("bibleEntityId", "")) == lower_sb(ent_id) &&
+                a.extra_fields.value("referenceRole", "").empty()) {
                 return &a;
             }
         }
@@ -461,8 +665,13 @@ nlohmann::json mount_series_bible_to_project(
         if (apply_style_lock && !bible.visual_style_lock.empty()) {
             prompt = append_unique_fragment(prompt, bible.visual_style_lock);
         }
+        const auto compiled_lock = compile_character_consistency_lock(ch);
+        if (ch.consistency_lock && !compiled_lock.value("ok", false)) {
+            consistency_findings.push_back({{"characterId", ch.id}, {"code", "invalid_consistency_lock"}, {"errors", compiled_lock["errors"]}});
+        }
 
         StudioAsset* existing = find_asset_by_entity(ch.id);
+        std::string main_asset_id;
         if (!existing) {
             StudioAsset a;
             a.id = directcut::generate_uuid();
@@ -478,8 +687,17 @@ nlohmann::json mount_series_bible_to_project(
                 {"bibleEntityId", ch.id},
                 {"bibleRevision", bible.revision},
                 {"wardrobeId", wd ? wd->id : ""},
-                {"voiceProfile", voice_to_json(ch.voice_profile)}
+                {"wardrobePrompt", wd ? wd->prompt_fragment : ""},
+                {"voiceProfile", voice_to_json(ch.voice_profile)},
+                {"appearanceInvariants", ch.appearance_invariants},
+                {"turnaround", turnaround_to_json(ch.turnaround)},
+                {"consistencyLock", ch.consistency_lock},
+                {"referenceSetRevision", ch.reference_set_revision},
+                {"masterApproved", ch.master_approved},
+                {"referenceAssets", compiled_lock["referenceAssets"]},
+                {"characterConsistencyLock", compiled_lock}
             };
+            main_asset_id = a.id;
             touched_asset_ids.insert(a.id);
             added.push_back({{"assetId", a.id}, {"bibleEntityId", ch.id}, {"name", a.name}, {"wardrobeId", wd ? wd->id : ""}});
             proj.assets.push_back(std::move(a));
@@ -493,9 +711,66 @@ nlohmann::json mount_series_bible_to_project(
             existing->extra_fields["bibleEntityId"] = ch.id;
             existing->extra_fields["bibleRevision"] = bible.revision;
             existing->extra_fields["wardrobeId"] = wd ? wd->id : "";
+            existing->extra_fields["wardrobePrompt"] = wd ? wd->prompt_fragment : "";
             existing->extra_fields["voiceProfile"] = voice_to_json(ch.voice_profile);
+            existing->extra_fields["appearanceInvariants"] = ch.appearance_invariants;
+            existing->extra_fields["turnaround"] = turnaround_to_json(ch.turnaround);
+            existing->extra_fields["consistencyLock"] = ch.consistency_lock;
+            existing->extra_fields["referenceSetRevision"] = ch.reference_set_revision;
+            existing->extra_fields["masterApproved"] = ch.master_approved;
+            existing->extra_fields["referenceAssets"] = compiled_lock["referenceAssets"];
+            existing->extra_fields["characterConsistencyLock"] = compiled_lock;
+            main_asset_id = existing->id;
             touched_asset_ids.insert(existing->id);
             updated.push_back({{"assetId", existing->id}, {"bibleEntityId", ch.id}, {"name", existing->name}, {"wardrobeId", wd ? wd->id : ""}});
+        }
+
+        if (ch.master_approved && !ch.reference_assets.empty()) {
+            for (const auto& ref : ch.reference_assets) {
+                const std::string wardrobe_id = !ref.wardrobe_id.empty() ? ref.wardrobe_id : (wd ? wd->id : "");
+                StudioAsset* ref_asset = nullptr;
+                for (auto& candidate : proj.assets) {
+                    if (!candidate.extra_fields.is_object()) continue;
+                    if (candidate.extra_fields.value("bibleEntityId", "") == ch.id &&
+                        candidate.extra_fields.value("referenceRole", "") == ref.role &&
+                        candidate.extra_fields.value("referenceView", "") == ref.view &&
+                        candidate.extra_fields.value("referenceWardrobeId", "") == wardrobe_id) {
+                        ref_asset = &candidate;
+                        break;
+                    }
+                }
+                if (!ref_asset) {
+                    StudioAsset created;
+                    created.id = directcut::generate_uuid();
+                    created.kind = AssetKind::Character;
+                    created.name = ch.name + " · " + ref.view;
+                    created.file_path = ref.file_path;
+                    created.prompt = compiled_lock.value("identityPrompt", ch.base_prompt);
+                    created.tags = ch.tags;
+                    created.tags.push_back("bible:" + bible.id);
+                    created.tags.push_back("character-reference");
+                    created.extra_fields = {
+                        {"bibleId", bible.id}, {"bibleEntityId", ch.id}, {"bibleRevision", bible.revision},
+                        {"parentAssetId", main_asset_id}, {"referenceRole", ref.role}, {"referenceView", ref.view},
+                        {"referenceWardrobeId", wardrobe_id}, {"referenceSetRevision", ch.reference_set_revision},
+                        {"masterApproved", ch.master_approved}, {"stale", ref.stale}, {"sha256", ref.sha256}
+                    };
+                    touched_asset_ids.insert(created.id);
+                    added.push_back({{"assetId", created.id}, {"bibleEntityId", ch.id}, {"name", created.name},
+                                     {"referenceRole", ref.role}, {"wardrobeId", wardrobe_id}});
+                    proj.assets.push_back(std::move(created));
+                } else {
+                    ref_asset->file_path = ref.file_path;
+                    ref_asset->prompt = compiled_lock.value("identityPrompt", ch.base_prompt);
+                    ref_asset->extra_fields["bibleRevision"] = bible.revision;
+                    ref_asset->extra_fields["parentAssetId"] = main_asset_id;
+                    ref_asset->extra_fields["referenceSetRevision"] = ch.reference_set_revision;
+                    ref_asset->extra_fields["masterApproved"] = ch.master_approved;
+                    ref_asset->extra_fields["stale"] = ref.stale;
+                    ref_asset->extra_fields["sha256"] = ref.sha256;
+                    touched_asset_ids.insert(ref_asset->id);
+                }
+            }
         }
     }
 
@@ -578,7 +853,8 @@ nlohmann::json mount_series_bible_to_project(
         {"staleShotCount", stale_shots.size()},
         {"added", std::move(added)},
         {"updated", std::move(updated)},
-        {"staleShotIds", std::move(stale_shots)}
+        {"staleShotIds", std::move(stale_shots)},
+        {"consistencyFindings", std::move(consistency_findings)}
     };
 }
 

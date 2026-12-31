@@ -479,6 +479,35 @@ export function createDefaultTelaRuntimePrefs(): TelaRuntimePrefs {
  * 本机持久化配置文件 `%APPDATA%\DirectCut\engines\tela.json` 结构。
  * 与 C++ 阶段 1.6 本机配置加载器键名 100% 对齐。
  */
+export type TelaModelResidencyMode = 'keep_resident' | 'idle_timeout' | 'unload_after_each' | 'off'
+
+export interface TelaModelResidencyPrefs {
+  mode: TelaModelResidencyMode
+  maxResidentSlots: number
+  idleSeconds: number
+  unloadGranularity: 'soft' | 'hard'
+}
+
+export function normalizeModelResidencyPrefs(raw: unknown): TelaModelResidencyPrefs | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const r = raw as Record<string, unknown>
+  const mode: TelaModelResidencyMode =
+    r.mode === 'idle_timeout' || r.mode === 'unload_after_each' || r.mode === 'off' ? r.mode : 'keep_resident'
+  const rawSlots = typeof r.maxResidentSlots === 'number' && Number.isFinite(r.maxResidentSlots) ? r.maxResidentSlots : 1
+  const rawIdle = typeof r.idleSeconds === 'number' && Number.isFinite(r.idleSeconds) ? r.idleSeconds : 300
+  const unloadGranularity: 'soft' | 'hard' = r.unloadGranularity === 'hard' ? 'hard' : 'soft'
+  return {
+    mode,
+    maxResidentSlots: Math.min(4, Math.max(1, Math.round(rawSlots))),
+    idleSeconds: Math.min(86400, Math.max(10, Math.round(rawIdle))),
+    unloadGranularity
+  }
+}
+
+export function createDefaultModelResidencyPrefs(): TelaModelResidencyPrefs {
+  return { mode: 'keep_resident', maxResidentSlots: 1, idleSeconds: 300, unloadGranularity: 'soft' }
+}
+
 export interface TelaLocalConfig {
   schemaVersion: number
   activeVersionId: string | null
@@ -490,6 +519,7 @@ export interface TelaLocalConfig {
   registeredFiles: Record<string, RegisteredModelFile>
   network: NetworkSettings
   runtime?: TelaRuntimePrefs
+  modelResidency?: TelaModelResidencyPrefs
   acceptedLicenses: Record<string, LicenseAcceptance>
   agentConfirmThresholdGb: number
   updatedAt: string
@@ -744,6 +774,120 @@ export interface DiskSpaceInfo {
 }
 
 /** 供 UI 设置页签与 MCP `manage_engine(action='status')` 消费的统一引擎状态快照 */
+/** 按显卡驱动 / 最高 CUDA 运行时推荐 Tela CUDA 构建变体（cu128 / cu134）的结果 */
+export interface TelaCudaBuildRecommendation {
+  /** 最终推荐的变体（已考虑目标发行版资产可用性回退） */
+  variant: 'cu128' | 'cu134'
+  /** 仅按本机驱动/CUDA 能力得出的最佳变体（未考虑资产缺失） */
+  hostPreferredVariant: 'cu128' | 'cu134'
+  driverVersion: string
+  maxCudaVersion: string
+  supportsCu134: boolean
+  driverTooOldForCu128: boolean
+  assetFallback: boolean
+  l2HintsAvailable: boolean
+  source: 'driver' | 'cuda_runtime' | 'probe' | 'fallback'
+  reasonZh: string
+  reasonEn: string
+}
+
+/** 纯函数：依据驱动版本（>=580 对应 cu134、>=570 对应 cu128）与可用资产计算推荐 CUDA 构建 */
+export function buildTelaCudaRecommendation(opts: {
+  driverVersion?: string
+  maxCudaVersion?: string
+  fallbackVariant?: 'cu128' | 'cu134' | null
+  availableVariants?: { cu128: boolean; cu134: boolean }
+}): TelaCudaBuildRecommendation {
+  const driverVersion = (opts.driverVersion || '').trim()
+  const maxCudaVersion = (opts.maxCudaVersion || '').trim()
+  const dm = /^(\d{3}(?:\.\d+)?)/.exec(driverVersion)
+  const cm = /^(\d+(?:\.\d+)?)/.exec(maxCudaVersion)
+  const driverMajor = dm ? Number.parseFloat(dm[1]) : NaN
+  const cudaMax = cm ? Number.parseFloat(cm[1]) : NaN
+  const hasDriver = Number.isFinite(driverMajor)
+  const hasCudaMax = Number.isFinite(cudaMax)
+
+  let source: TelaCudaBuildRecommendation['source']
+  let supportsCu134: boolean
+  let hostPreferredVariant: 'cu128' | 'cu134'
+  if (hasDriver) {
+    source = 'driver'
+    supportsCu134 = driverMajor >= 580
+    hostPreferredVariant = supportsCu134 ? 'cu134' : 'cu128'
+  } else if (hasCudaMax) {
+    source = 'cuda_runtime'
+    supportsCu134 = cudaMax >= 13.0
+    hostPreferredVariant = supportsCu134 ? 'cu134' : 'cu128'
+  } else if (opts.fallbackVariant === 'cu134' || opts.fallbackVariant === 'cu128') {
+    source = 'probe'
+    hostPreferredVariant = opts.fallbackVariant
+    supportsCu134 = hostPreferredVariant === 'cu134'
+  } else {
+    source = 'fallback'
+    supportsCu134 = false
+    hostPreferredVariant = 'cu128'
+  }
+
+  const driverTooOldForCu128 = hasDriver ? driverMajor < 570 : hasCudaMax ? cudaMax < 12.8 : false
+  let variant = hostPreferredVariant
+  let assetFallback = false
+  if (opts.availableVariants) {
+    const { cu128: hasCu128, cu134: hasCu134 } = opts.availableVariants
+    if (variant === 'cu134' && !hasCu134 && hasCu128) {
+      variant = 'cu128'
+      assetFallback = true
+    } else if (variant === 'cu128' && !hasCu128 && hasCu134) {
+      variant = 'cu134'
+      assetFallback = true
+    }
+  }
+
+  let reasonZh = ''
+  let reasonEn = ''
+  if (source === 'driver' && supportsCu134) {
+    reasonZh = `驱动 ${driverVersion} ≥ R580（最高 CUDA ${maxCudaVersion || '13.0+'}），推荐 cu134 加速包（支持 L2 缓存提示加速）。`
+    reasonEn = `Driver ${driverVersion} >= R580 (max CUDA ${maxCudaVersion || '13.0+'}): cu134 recommended for L2 cache hint acceleration.`
+  } else if (source === 'driver' && !supportsCu134 && !driverTooOldForCu128) {
+    reasonZh = `驱动 ${driverVersion} 处于 R570–R579 区间，推荐 cu128 兼容包（升级驱动至 R580+ 可启用 cu134 L2 加速）。`
+    reasonEn = `Driver ${driverVersion} is in the R570-R579 range: cu128 compatibility build recommended (upgrade to R580+ for cu134 L2 acceleration).`
+  } else if (source === 'cuda_runtime') {
+    reasonZh = `未读取到驱动版本号，按最高支持 CUDA ${maxCudaVersion} 推荐 ${hostPreferredVariant}${hostPreferredVariant === 'cu134' ? '（支持 L2 缓存提示加速）' : ''}。`
+    reasonEn = `Driver version unavailable; ${hostPreferredVariant} recommended from max CUDA ${maxCudaVersion}${hostPreferredVariant === 'cu134' ? ' (L2 cache hints)' : ''}.`
+  } else if (source === 'probe') {
+    reasonZh = `按显卡环境探测结果推荐 ${hostPreferredVariant}（未获取完整驱动版本号）。`
+    reasonEn = `${hostPreferredVariant} recommended by GPU environment probe (full driver version unavailable).`
+  } else {
+    reasonZh = '未检测到 NVIDIA 驱动版本，保守默认推荐 cu128；如驱动 ≥ R580 可手动指定 cu134。'
+    reasonEn = 'NVIDIA driver not detected; defaulting conservatively to cu128. Select cu134 manually if driver >= R580.'
+  }
+
+  if (driverTooOldForCu128) {
+    reasonZh += ` 注意：当前驱动低于 R570（CUDA 12.8 最低驱动要求），运行 ${variant} 可能失败，建议先升级显卡驱动。`
+    reasonEn += ` Note: driver is below R570 (minimum for CUDA 12.8); ${variant} may fail to run. Upgrade the GPU driver first.`
+  } else if (variant === 'cu134' && !supportsCu134) {
+    reasonZh += ' 注意：当前驱动低于 R580，无法保证兼容运行 cu134 包。'
+    reasonEn += ' Note: driver below R580 is not guaranteed to run the cu134 build.'
+  }
+  if (assetFallback && variant !== hostPreferredVariant) {
+    reasonZh += ` 当前发行版未提供首选 ${hostPreferredVariant} 包，已按可用资产回退为 ${variant}。`
+    reasonEn += ` This release lacks the preferred ${hostPreferredVariant} asset, so it fell back to ${variant}.`
+  }
+
+  return {
+    variant,
+    hostPreferredVariant,
+    driverVersion,
+    maxCudaVersion,
+    supportsCu134,
+    driverTooOldForCu128,
+    assetFallback,
+    l2HintsAvailable: variant === 'cu134',
+    source,
+    reasonZh,
+    reasonEn
+  }
+}
+
 export interface EngineStatusSnapshot {
   configured: boolean
   configPath: string
@@ -761,6 +905,7 @@ export interface EngineStatusSnapshot {
   extraModelDirs: string[]
   diskSpace: DiskSpaceInfo | null
   recommendedQuant: Exclude<ModelQuantVariant, 'auto'>
+  cudaRecommendation?: TelaCudaBuildRecommendation
   capabilities: Record<CapabilityId, CapabilityReadiness>
   capabilityList: CapabilityReadiness[]
   packs: ModelPackStatus[]

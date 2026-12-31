@@ -44,6 +44,7 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
   const [fetching, setFetching] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<'all' | CaseLibraryCategory>('all')
+  const [selectedVariants, setSelectedVariants] = useState<Record<string, string>>({})
 
   useEffect(() => {
     let alive = true
@@ -167,6 +168,7 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
                 const subtitle = pickLocalizedCaseText(item.subtitle, language, '')
                 const isCardLoading = loadingCaseId === item.id
                 const isHdr = item.category === 'hdr' || /hdr|10-bit|hlg|pq/i.test(item.recommendedExport)
+                const selectedVariantId = selectedVariants[item.id] || item.variants?.[0]?.id || ''
 
                 return (
                   <article key={item.id} className="case-card" title={item.prompt || title}>
@@ -218,6 +220,22 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
                           {ex.casesExportHint}: {item.recommendedExport}
                         </span>
                       </div>
+
+                      {item.variants && item.variants.length > 0 && (
+                        <select
+                          className="select case-variant-select"
+                          data-testid="case-variant-select"
+                          data-case-id={item.id}
+                          aria-label={language === 'zh-CN' ? '选择输出变体' : 'Output variant'}
+                          value={selectedVariantId}
+                          disabled={isBusy}
+                          onChange={(event) => setSelectedVariants((prev) => ({ ...prev, [item.id]: event.target.value }))}
+                        >
+                          {item.variants.map((variant) => (
+                            <option key={variant.id} value={variant.id}>{variant.label}</option>
+                          ))}
+                        </select>
+                      )}
                     </div>
 
                     <div className="case-card-actions">
@@ -225,21 +243,23 @@ export const CaseLibraryModal: React.FC<CaseLibraryModalProps> = ({
                         type="button"
                         className="pill-btn case-action-btn"
                         disabled={isBusy}
-                        onClick={() => onLoadCase(item, 'direct')}
+                        onClick={() => onLoadCase({ ...item, selectedVariantId }, 'direct')}
                       >
                         {isCardLoading && loadingMode === 'direct' ? '...' : ex.casesOpenDirect}
                       </button>
-                      <button
-                        type="button"
-                        className="pill-btn prominent case-action-btn case-action-magic"
-                        disabled={isBusy}
-                        onClick={() => onLoadCase(item, 'animated')}
-                      >
-                        <SparkIcon />
-                        <span>
-                          {isCardLoading && loadingMode === 'animated' ? '...' : ex.casesPlayMagicShow}
-                        </span>
-                      </button>
+                      {item.source !== 'tela' && (
+                        <button
+                          type="button"
+                          className="pill-btn prominent case-action-btn case-action-magic"
+                          disabled={isBusy}
+                          onClick={() => onLoadCase({ ...item, selectedVariantId }, 'animated')}
+                        >
+                          <SparkIcon />
+                          <span>
+                            {isCardLoading && loadingMode === 'animated' ? '...' : ex.casesPlayMagicShow}
+                          </span>
+                        </button>
+                      )}
                     </div>
                   </article>
                 )

@@ -35,6 +35,23 @@ struct SeriesVoiceProfile {
     nlohmann::json emo_presets = nlohmann::json::object();
 };
 
+struct SeriesTurnaroundSheet {
+    std::string front_path;
+    std::string three_quarter_path;
+    std::string back_path;
+    std::string neutral_expression_inset_path;
+    std::string background = "neutral_studio";
+};
+
+struct SeriesReferenceAsset {
+    std::string role;
+    std::string view;
+    std::string file_path;
+    std::string wardrobe_id;
+    std::string sha256;
+    bool stale = false;
+};
+
 struct SeriesCharacterEntry {
     std::string id;
     std::string name;
@@ -44,7 +61,20 @@ struct SeriesCharacterEntry {
     std::vector<SeriesWardrobeVariant> wardrobes;
     SeriesVoiceProfile voice_profile;
     std::vector<std::string> tags;
+    std::vector<std::string> appearance_invariants;
+    SeriesTurnaroundSheet turnaround;
+    bool consistency_lock = false;
+    int64_t reference_set_revision = 0;
+    bool master_approved = false;
+    std::vector<SeriesReferenceAsset> reference_assets;
 };
+
+nlohmann::json compile_character_consistency_lock(const SeriesCharacterEntry& character);
+
+bool update_character_reference_set(
+    SeriesCharacterEntry& current,
+    SeriesCharacterEntry next,
+    std::string* err_out = nullptr);
 
 struct SeriesAnchorEntry {
     std::string id;

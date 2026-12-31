@@ -95,13 +95,6 @@ std::vector<uint8_t> render_text_layer_rgba_animated(
     double clip_duration_sec
 );
 
-/// Timeline-mapped word timing for karaoke caption highlighting.
-struct CaptionWord {
-    double start = 0.0;
-    double end = 0.0;
-    std::string text;
-};
-
 /// Fully resolved caption cue at a given timeline timestamp (supports dynamic clip-bound transcripts + karaoke word index).
 struct ResolvedCaptionCue {
     double start = 0.0;
@@ -109,6 +102,8 @@ struct ResolvedCaptionCue {
     std::string text;
     std::vector<CaptionWord> words;
     int active_word_index = -1;
+    std::optional<CaptionStyle> style;
+    std::vector<CaptionStyleRange> style_ranges;
 };
 
 /// Resolves active caption text at timeline `time_sec` from CaptionTrack overrides, cached word-level
@@ -118,7 +113,7 @@ std::string resolve_caption_text_at(const Project& project, double time_sec);
 /// Resolves full caption cue including word-level timestamps & active karaoke word index at `time_sec`.
 ResolvedCaptionCue resolve_caption_cue_at(const Project& project, double time_sec);
 
-/// Resolved caption preset parameters (19 existing + 4 OFL Source Han SC presets = 23).
+/// Resolved caption preset parameters (23 existing + 8 curated content packs = 31).
 struct CaptionPresetSpec {
     std::string id;
     std::string label;
@@ -149,6 +144,7 @@ struct CaptionPresetSpec {
     double default_h_y = 0.0;           // 0 = keep caller style.y
     double default_v_y = 0.0;
     std::string license = "SIL OFL 1.1";
+    std::string category = "classic";
 };
 
 /// Looks up one of the 18 built-in viral caption presets (falls back to "default").

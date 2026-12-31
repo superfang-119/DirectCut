@@ -1,0 +1,192 @@
+{
+  "id": "469574b7-ab5c-47f4-af82-f96ea7fbaea9",
+  "new_version": "",
+  "name": "_smoke",
+  "config": {},
+  "canvas_config": {
+    "ratio": "16:9",
+    "width": 1920,
+    "height": 1080
+  },
+  "tracks": [
+    {
+      "id": "235808b6-0511-4e81-80dd-246bd8baf520",
+      "type": "text",
+      "segments": [
+        {
+          "id": "62a041c7-5af2-4aab-88ef-04fd75bcb923",
+          "target_timerange": {
+            "duration": 3000000
+          },
+          "render_timerange": {},
+          "clip": {
+            "scale": {
+              "x": 1,
+              "y": 1
+            },
+            "transform": {
+              "x": 0,
+              "y": 0
+            },
+            "flip": {}
+          },
+          "uniform_scale": {},
+          "material_id": "9b4ae774-d7c1-45ec-b462-558d44838ac7",
+          "render_index": 15000,
+          "enable_lut": false,
+          "enable_adjust": false,
+          "enable_hsl": false,
+          "responsive_layout": {},
+          "enable_adjust_mask": false,
+          "raw_segment_id": "235808b6-0511-4e81-80dd-246bd8baf520",
+          "source": "segmentsourcenormal"
+        },
+        {
+          "id": "f9b0e86a-9080-4224-80be-ba2a80d4191e",
+          "material_id": "357ded67-34ba-45e6-930d-ab8b01ca1eaf",
+          "raw_segment_id": "235808b6-0511-4e81-80dd-246bd8baf520",
+          "target_timerange": {
+            "start": 0,
+            "duration": 3000000
+          },
+          "source_timerange": {
+            "start": 0,
+            "duration": 3000000
+          },
+          "speed": 1,
+          "volume": 1,
+          "visible": true,
+          "reverse": false,
+          "clip": {
+            "alpha": 1,
+            "rotation": 0,
+            "scale": {
+              "x": 1,
+              "y": 1
+            },
+            "transform": {
+              "x": 0,
+              "y": 0.7
+            },
+            "flip": {
+              "horizontal": false,
+              "vertical": false
+            }
+          },
+          "render_index": 15000,
+          "track_render_index": 0,
+          "track_attribute": 0,
+          "extra_material_refs": [
+            "c852a521-f867-43dd-adde-f30f635768d3",
+            "5cc6b12c-4c07-402a-acd8-58b0cf6b0eae",
+            "65659df4-165d-42e8-9440-dca4167d88e1",
+            "7d7e5189-970d-47d8-8409-ecdeb021769d"
+          ],
+          "common_keyframes": [],
+          "keyframe_refs": []
+        }
+      ],
+      "name": "text"
+    }
+  ],
+  "materials": {
+    "texts": [
+      {
+        "id": "9b4ae774-d7c1-45ec-b462-558d44838ac7",
+        "type": "text",
+        "content": "{\"styles\":[{\"range\":[0,10],\"size\":15,\"bold\":false,\"italic\":false,\"underline\":false,\"fill\":{\"alpha\":1,\"content\":{\"render_type\":\"solid\",\"solid\":{\"alpha\":1,\"color\":[1,1,1]}}}}],\"text\":\"smoke-test\"}",
+        "words": {},
+        "current_words": {},
+        "combo_info": {},
+        "caption_template_info": {
+          "resource_id": "",
+          "path": ""
+        },
+        "line_spacing": 0.02,
+        "shadow_point": {
+          "x": 0,
+          "y": 0
+        },
+        "text_color": "#FFFFFF",
+        "font_path": "/fixtures/local/软件/JianyingPro/10.9.0.14199/Resources/Font/SystemFont/zh-hans.ttf",
+        "lyrics_template": {
+          "resource_id": "",
+          "path": ""
+        }
+      },
+      {
+        "id": "357ded67-34ba-45e6-930d-ab8b01ca1eaf",
+        "type": "text",
+        "content": "{\"styles\":[{\"range\":[0,17],\"size\":18,\"bold\":false,\"italic\":false,\"underline\":false,\"fill\":{\"alpha\":1,\"content\":{\"render_type\":\"solid\",\"solid\":{\"alpha\":1,\"color\":[1,0.8431372549019608,0]}}}}],\"text\":\"smoke-cta-default\"}",
+        "alignment": 1,
+        "font_size": 18,
+        "text_color": "#FFD700",
+        "typesetting": 0,
+        "letter_spacing": 0,
+        "line_spacing": 0.02,
+        "line_feed": 1,
+        "line_max_width": 0.82,
+        "force_apply_line_max_width": false,
+        "check_flag": 7,
+        "fixed_width": -1,
+        "fixed_height": -1
+      }
+    ],
+    "speeds": [
+      {
+        "id": "c852a521-f867-43dd-adde-f30f635768d3",
+        "type": "speed",
+        "speed": 1,
+        "mode": 0,
+        "curve_speed": null
+      }
+    ],
+    "placeholder_infos": [
+      {
+        "id": "5cc6b12c-4c07-402a-acd8-58b0cf6b0eae",
+        "type": "placeholder_info",
+        "error_path": "",
+        "error_text": "",
+        "meta_type": "none",
+        "res_path": "",
+        "res_text": ""
+      }
+    ],
+    "sound_channel_mappings": [
+      {
+        "id": "65659df4-165d-42e8-9440-dca4167d88e1",
+        "type": "none",
+        "audio_channel_mapping": 0,
+        "is_config_open": false
+      }
+    ],
+    "vocal_separations": [
+      {
+        "id": "7d7e5189-970d-47d8-8409-ecdeb021769d",
+        "type": "vocal_separation",
+        "choice": 0,
+        "enter_from": "",
+        "final_algorithm": "",
+        "production_path": "",
+        "removed_sounds": [],
+        "time_range": null
+      }
+    ]
+  },
+  "keyframes": {},
+  "platform": {
+    "app_version": "9.0.0",
+    "app_source": "lv"
+  },
+  "last_modified_platform": {
+    "app_version": "9.0.0",
+    "app_source": "lv"
+  },
+  "extra_info": {},
+  "path": "",
+  "uneven_animation_template_info": {},
+  "smart_ads_info": {},
+  "function_assistant_info": {
+    "fps": {}
+  }
+}

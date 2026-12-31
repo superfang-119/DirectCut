@@ -31,7 +31,19 @@ struct StudioTemplateInfo {
     bool builtin = true;
     std::vector<std::string> workflow_highlights;
     std::string sample_premise;
+    nlohmann::json workflow_recipe = nullptr;
 };
+
+nlohmann::json validate_studio_workflow(
+    const std::string& template_id,
+    const nlohmann::json& workflow_inputs);
+nlohmann::json validate_studio_workflow_info(
+    const StudioTemplateInfo& info,
+    const nlohmann::json& workflow_inputs);
+void apply_studio_workflow_recipe(
+    StudioProject& project,
+    const StudioTemplateInfo& info,
+    const nlohmann::json& workflow_inputs);
 
 nlohmann::json to_json(const StudioTemplateInfo& info);
 StudioTemplateInfo template_info_from_json(const nlohmann::json& j);

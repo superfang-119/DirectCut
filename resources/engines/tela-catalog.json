@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "2026.12.21.1",
-  "updatedAt": "2026-12-21T03:45:00Z",
+  "catalogVersion": "2026.12.26.1",
+  "updatedAt": "2026-12-26T05:30:00Z",
   "author": "方知微 (Fang Zhiwei) (@superfang119)",
-  "minTelaVersion": "0.5.23",
-  "recommendedTelaVersion": "0.5.26",
+  "minTelaVersion": "0.6.1",
+  "recommendedTelaVersion": "0.6.1",
   "githubRepo": "sfumato-ai/tela",
   "modelSubdirs": [
     "diffusion_models",
@@ -70,11 +70,49 @@
   },
   "telaReleases": [
     {
+      "version": "0.6.1",
+      "tag": "v0.6.1",
+      "publishedAt": "2026-12-25T20:53:51Z",
+      "recommended": true,
+      "minSupported": true,
+      "releaseUrl": "https://github.com/sfumato-ai/tela/releases/tag/v0.6.1",
+      "checksumsAsset": "SHA256SUMS.txt",
+      "releaseNotesZh": "当前推荐基线：cu134 开启 L2 缓存提示加速（驱动 R580+），cu128 兼容驱动 R570+；流式 FrameSink 解码大幅降低内存峰值并消除虚假 decode_evict 抖动；修复 serve 多镜头丢失启动模型配置问题；支持无损 AV 潜空间续拍（--extend latent）与多段潜空间单趟拼接解码（tela decode）、--prefix-noise-aug 接缝柔化、早停预览与断点续跑（--stop-after-step / --resume-step）、多线程分词与统一内存账本；支持 --idle-unload-seconds 原生驻留空闲卸载与请求级 LoRA 热切换。",
+      "releaseNotesEn": "Current recommended baseline: cu134 build enables L2 cache hints (driver R580+), cu128 covers driver R570+; streaming FrameSink decode cuts host RAM peaks and removes spurious decode_evict parking churn; fixes serve multi-shot startup model reset bug; adds lossless AV latent --extend and continuous multi-segment tela decode, --prefix-noise-aug, early-stop preview and --resume-step continuation, multi-threaded EncodePool tokenizer, and unified memory ledger; retains --start-free / --idle-unload-seconds / POST /free residency and per-request lora= switching.",
+      "license": {
+        "id": "BUSL-1.1",
+        "name": "Business Source License 1.1",
+        "repo": "sfumato-ai/tela",
+        "url": "https://github.com/sfumato-ai/tela/blob/main/LICENSE",
+        "summaryZh": "Tela 引擎采用 BUSL-1.1 源码可用许可：个人、研究与非限制商业用途可免费使用，禁止未经授权作为托管云服务对外再分发。",
+        "summaryEn": "Tela is licensed under BUSL-1.1: free for local personal/research/production use; unauthorized hosted redistribution is restricted."
+      },
+      "assets": {
+        "cu128": {
+          "cudaVariant": "cu128",
+          "filename": "tela-windows-x86_64-cu128.zip",
+          "fallbackFilename": "tela-windows-x86_64.zip",
+          "approxBytes": 611104359,
+          "minDriverVersion": "570.0",
+          "w4a4Filename": "tela_w4a4-windows-x86_64-cu128.dll",
+          "w4a4ApproxBytes": 46533632
+        },
+        "cu134": {
+          "cudaVariant": "cu134",
+          "filename": "tela-windows-x86_64-cu134.zip",
+          "approxBytes": 485543112,
+          "minDriverVersion": "580.0",
+          "w4a4Filename": "tela_w4a4-windows-x86_64-cu134.dll",
+          "w4a4ApproxBytes": 37256704
+        }
+      }
+    },
+    {
       "version": "0.5.26",
       "tag": "v0.5.26",
       "publishedAt": "2026-12-20T16:46:10Z",
-      "recommended": true,
-      "minSupported": true,
+      "recommended": false,
+      "minSupported": false,
       "releaseUrl": "https://github.com/sfumato-ai/tela/releases/tag/v0.5.26",
       "checksumsAsset": "SHA256SUMS.txt",
       "releaseNotesZh": "最新推荐版：Blackwell sm_120a TMA FP4/FP8 与 Ada/Ampere INT8 无损提速（最高 1.31×）、新增 tela pull 校验配方、tela serve 零显存驻留 (--start-free / --idle-unload-seconds / POST /free) 与无锁实时预览 (/preview) 及多镜头 /v1/videos、统一 --latent-upscaler 精修修饰符与 --stop-preview、RelayVSR O(1) 内存流式超分（峰值主机内存 ~112 GiB → ~2.2 GiB）、根治 Spectral LCM 振铃伪影，并支持只读 HuggingFace Hub 缓存发现。",
@@ -112,7 +150,7 @@
       "tag": "v0.5.25",
       "publishedAt": "2026-12-19T00:00:00Z",
       "recommended": false,
-      "minSupported": true,
+      "minSupported": false,
       "releaseUrl": "https://github.com/sfumato-ai/tela/releases/tag/v0.5.25",
       "checksumsAsset": "SHA256SUMS.txt",
       "releaseNotesZh": "最新推荐版：新增 AnyFlow2 4 步 LoRA、Pika H3 Flex 6 步 LCM、LightX2V Turbo、Singularity v1.3、CodecOPSD Ref2VA、TaoMate-RefVSR 潜空间放大、长视频滑动窗口与 LiteCA/TeaCache 步间缓存。",
@@ -150,7 +188,7 @@
       "tag": "v0.5.24",
       "publishedAt": "2026-12-17T00:00:00Z",
       "recommended": false,
-      "minSupported": true,
+      "minSupported": false,
       "releaseUrl": "https://github.com/sfumato-ai/tela/releases/tag/v0.5.24",
       "checksumsAsset": "SHA256SUMS.txt",
       "releaseNotesZh": "最新稳定版：增强 Blackwell NVFP4 推理吞吐、pi-H3 1.5 --dwd-adapter 与 Viggle --pins 稳定性，并持续支持 serve 按请求动态切换 LoRA。",
@@ -188,7 +226,7 @@
       "tag": "v0.5.23",
       "publishedAt": "2026-12-16T18:00:00Z",
       "recommended": false,
-      "minSupported": true,
+      "minSupported": false,
       "releaseUrl": "https://github.com/sfumato-ai/tela/releases/tag/v0.5.23",
       "checksumsAsset": "SHA256SUMS.txt",
       "releaseNotesZh": "DirectCut v2.0.0 最低支持版本：首次完整支持按请求切换 LoRA、--dwd-adapter 与 Viggle --pins。",
@@ -266,7 +304,12 @@
       "minSmArch": 120,
       "archLabel": "NVIDIA Blackwell (sm_120+)",
       "recommendedQuant": "nvfp4",
-      "fallbackOrder": ["nvfp4", "int8_convrot", "int4", "default"],
+      "fallbackOrder": [
+        "nvfp4",
+        "int8_convrot",
+        "int4",
+        "default"
+      ],
       "rationaleZh": "检测到 Blackwell (sm_120) 架构：优先选用原生 NVFP4 权重（H3 底模仅 12.83 GB/个，兼顾最高吞吐与显存节省，且原生支持 Viggle NVFP4）。",
       "rationaleEn": "Blackwell (sm_120) detected: prefer native NVFP4 weights (12.83 GB per H3 base model) for peak throughput, smaller footprint, and native Viggle NVFP4 support."
     },
@@ -276,7 +319,11 @@
       "minVramMib": 24576,
       "archLabel": "标准高显存 GPU (≥24 GB VRAM)",
       "recommendedQuant": "int8_convrot",
-      "fallbackOrder": ["int8_convrot", "int4", "default"],
+      "fallbackOrder": [
+        "int8_convrot",
+        "int4",
+        "default"
+      ],
       "rationaleZh": "非 Blackwell 高显存显卡（≥24 GB）：优先推荐 int8_convrot 量化变体，画质与显存占用最均衡。",
       "rationaleEn": "Standard high-VRAM non-Blackwell GPU (>=24 GB): prefer int8_convrot for balanced visual fidelity and VRAM usage."
     },
@@ -285,7 +332,11 @@
       "maxVramMib": 24575,
       "archLabel": "低显存 GPU (<24 GB VRAM)",
       "recommendedQuant": "int4",
-      "fallbackOrder": ["int4", "int8_convrot", "default"],
+      "fallbackOrder": [
+        "int4",
+        "int8_convrot",
+        "default"
+      ],
       "rationaleZh": "显存低于 24 GB：优先推荐 INT4 量化变体（底模约 11.8 GB），显著降低显存与磁盘占用。",
       "rationaleEn": "Low-VRAM GPU (<24 GB): prefer INT4 quantized variants (~11.8 GB per base model) to minimize VRAM and disk footprint."
     }
@@ -405,11 +456,26 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "h3_image", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "h3_image",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "NVFP4 AWQ 文本编码器", "noteEn": "NVFP4 AWQ text encoder" },
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "NVFP4 AWQ 文本编码器",
+                "noteEn": "NVFP4 AWQ text encoder"
+              },
               "shared": true,
-              "alternateFilenames": ["qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "qwen3vl_32b_minimax_h3_int4.safetensors"]
+              "alternateFilenames": [
+                "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "qwen3vl_32b_minimax_h3_int4.safetensors"
+              ]
             },
             {
               "filename": "minimax_h3_video_vae_fp16.safetensors",
@@ -421,11 +487,24 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "H3 视频解码器 FP16", "noteEn": "H3 Video VAE FP16" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "H3 视频解码器 FP16",
+                "noteEn": "H3 Video VAE FP16"
+              },
               "shared": true,
-              "alternateFilenames": ["minimax_h3_video_vae_int8_convrot.safetensors"]
+              "alternateFilenames": [
+                "minimax_h3_video_vae_int8_convrot.safetensors"
+              ]
             },
             {
               "filename": "minimax_h3_video_vae_int8_convrot.safetensors",
@@ -437,9 +516,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "H3 视频解码器 INT8", "noteEn": "H3 Video VAE INT8" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "H3 视频解码器 INT8",
+                "noteEn": "H3 Video VAE INT8"
+              },
               "shared": true,
               "required": false
             },
@@ -453,9 +543,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "H3 同步音轨 VAE", "noteEn": "H3 synchronized audio VAE" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "H3 同步音轨 VAE",
+                "noteEn": "H3 synchronized audio VAE"
+              },
               "shared": true
             }
           ]
@@ -464,7 +565,13 @@
           "variantId": "nvfp4",
           "labelZh": "Blackwell NVFP4 精简公共组件",
           "labelEn": "Blackwell NVFP4 Core Components",
-          "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "推荐 NVIDIA Blackwell (sm_120)", "noteEn": "Recommended NVIDIA Blackwell (sm_120)" },
+          "gpuRequirement": {
+            "minVramMib": 16384,
+            "minSmArch": 120,
+            "blackwellOnly": true,
+            "noteZh": "推荐 NVIDIA Blackwell (sm_120)",
+            "noteEn": "Recommended NVIDIA Blackwell (sm_120)"
+          },
           "files": [
             {
               "filename": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
@@ -476,9 +583,22 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "h3_image", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "h3_image",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "noteZh": "NVFP4 AWQ 文本编码器", "noteEn": "NVFP4 AWQ text encoder" },
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "minSmArch": 120,
+                "noteZh": "NVFP4 AWQ 文本编码器",
+                "noteEn": "NVFP4 AWQ text encoder"
+              },
               "shared": true
             },
             {
@@ -491,9 +611,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "H3 视频解码器 FP16", "noteEn": "H3 Video VAE FP16" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "H3 视频解码器 FP16",
+                "noteEn": "H3 Video VAE FP16"
+              },
               "shared": true
             },
             {
@@ -506,9 +637,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "H3 同步音轨 VAE", "noteEn": "H3 synchronized audio VAE" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "H3 同步音轨 VAE",
+                "noteEn": "H3 synchronized audio VAE"
+              },
               "shared": true
             }
           ]
@@ -528,9 +670,21 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "h3_image", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "h3_image",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "低显存 INT4 文本编码器", "noteEn": "Low-VRAM INT4 text encoder" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "低显存 INT4 文本编码器",
+                "noteEn": "Low-VRAM INT4 text encoder"
+              },
               "shared": true
             },
             {
@@ -543,9 +697,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "H3 视频解码器 INT8", "noteEn": "H3 Video VAE INT8" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "H3 视频解码器 INT8",
+                "noteEn": "H3 Video VAE INT8"
+              },
               "shared": true
             },
             {
@@ -558,9 +723,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "H3 同步音轨 VAE", "noteEn": "H3 synchronized audio VAE" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "H3 同步音轨 VAE",
+                "noteEn": "H3 synchronized audio VAE"
+              },
               "shared": true
             }
           ]
@@ -580,9 +756,21 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "h3_image", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "h3_image",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 24576, "noteZh": "高精度 INT8 文本编码器", "noteEn": "High-precision INT8 text encoder" },
+              "gpuRequirement": {
+                "minVramMib": 24576,
+                "noteZh": "高精度 INT8 文本编码器",
+                "noteEn": "High-precision INT8 text encoder"
+              },
               "shared": true
             },
             {
@@ -595,9 +783,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "H3 视频解码器 FP16", "noteEn": "H3 Video VAE FP16" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "H3 视频解码器 FP16",
+                "noteEn": "H3 Video VAE FP16"
+              },
               "shared": true
             },
             {
@@ -610,9 +809,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va", "h3_ref2va", "fasth3_omniref", "pi_h3_1_5", "viggle_remake", "fun_controlnet"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va",
+                "fasth3_omniref",
+                "pi_h3_1_5",
+                "viggle_remake",
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "H3 同步音轨 VAE", "noteEn": "H3 synchronized audio VAE" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "H3 同步音轨 VAE",
+                "noteEn": "H3 synchronized audio VAE"
+              },
               "shared": true
             }
           ]
@@ -626,7 +836,9 @@
       "category": "video_gen",
       "descriptionZh": "支持文生音画（T2VA）、图生音画（I2VA）与首尾帧过渡（FL2VA）的旗舰音视频联合生成底模。",
       "descriptionEn": "Flagship joint audio-video diffusion base model for T2VA, I2VA, and First-Last Frame (FL2VA) generation.",
-      "capabilities": ["h3_fl2va"],
+      "capabilities": [
+        "h3_fl2va"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -658,9 +870,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va"],
+              "capabilities": [
+                "h3_fl2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 24576, "noteZh": "通用 INT8 变体", "noteEn": "Universal INT8 variant" }
+              "gpuRequirement": {
+                "minVramMib": 24576,
+                "noteZh": "通用 INT8 变体",
+                "noteEn": "Universal INT8 variant"
+              }
             }
           ]
         },
@@ -668,7 +886,13 @@
           "variantId": "nvfp4",
           "labelZh": "Blackwell NVFP4（12.83 GB，sm_120 推荐）",
           "labelEn": "Blackwell NVFP4 (12.83 GB, sm_120 Recommended)",
-          "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "需要 Blackwell sm_120 GPU", "noteEn": "Requires Blackwell sm_120 GPU" },
+          "gpuRequirement": {
+            "minVramMib": 16384,
+            "minSmArch": 120,
+            "blackwellOnly": true,
+            "noteZh": "需要 Blackwell sm_120 GPU",
+            "noteEn": "Requires Blackwell sm_120 GPU"
+          },
           "files": [
             {
               "filename": "minimax-h3-fl2va-nvfp4.safetensors",
@@ -680,9 +904,17 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4",
-              "capabilities": ["h3_fl2va"],
+              "capabilities": [
+                "h3_fl2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "Blackwell NVFP4", "noteEn": "Blackwell NVFP4" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "minSmArch": 120,
+                "blackwellOnly": true,
+                "noteZh": "Blackwell NVFP4",
+                "noteEn": "Blackwell NVFP4"
+              }
             }
           ]
         },
@@ -701,9 +933,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
-              "capabilities": ["h3_fl2va"],
+              "capabilities": [
+                "h3_fl2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "非 Blackwell 低显存推荐", "noteEn": "Recommended for low-VRAM non-Blackwell GPUs" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "非 Blackwell 低显存推荐",
+                "noteEn": "Recommended for low-VRAM non-Blackwell GPUs"
+              }
             }
           ]
         }
@@ -716,7 +954,9 @@
       "category": "video_gen",
       "descriptionZh": "支持角色三卡、道具与场景多图一致性参考（Ref2VA）及音色锁定生成。",
       "descriptionEn": "Multi-reference identity/scene/voice-locked audio-video generation base model (Ref2VA).",
-      "capabilities": ["h3_ref2va"],
+      "capabilities": [
+        "h3_ref2va"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -748,9 +988,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_ref2va"],
+              "capabilities": [
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 24576, "noteZh": "通用 INT8 变体", "noteEn": "Universal INT8 variant" }
+              "gpuRequirement": {
+                "minVramMib": 24576,
+                "noteZh": "通用 INT8 变体",
+                "noteEn": "Universal INT8 variant"
+              }
             }
           ]
         },
@@ -758,7 +1004,13 @@
           "variantId": "nvfp4",
           "labelZh": "Blackwell NVFP4（12.83 GB）",
           "labelEn": "Blackwell NVFP4 (12.83 GB)",
-          "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "需要 Blackwell sm_120 GPU", "noteEn": "Requires Blackwell sm_120 GPU" },
+          "gpuRequirement": {
+            "minVramMib": 16384,
+            "minSmArch": 120,
+            "blackwellOnly": true,
+            "noteZh": "需要 Blackwell sm_120 GPU",
+            "noteEn": "Requires Blackwell sm_120 GPU"
+          },
           "files": [
             {
               "filename": "minimax-h3-ref2va-nvfp4.safetensors",
@@ -770,9 +1022,17 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4",
-              "capabilities": ["h3_ref2va"],
+              "capabilities": [
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "Blackwell NVFP4", "noteEn": "Blackwell NVFP4" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "minSmArch": 120,
+                "blackwellOnly": true,
+                "noteZh": "Blackwell NVFP4",
+                "noteEn": "Blackwell NVFP4"
+              }
             }
           ]
         },
@@ -791,9 +1051,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
-              "capabilities": ["h3_ref2va"],
+              "capabilities": [
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "低显存 INT4", "noteEn": "Low-VRAM INT4" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "低显存 INT4",
+                "noteEn": "Low-VRAM INT4"
+              }
             }
           ]
         }
@@ -806,7 +1072,9 @@
       "category": "video_gen",
       "descriptionZh": "8 步蒸馏 OmniRef 全能参考视频与动作迁移底模，兼顾角色一致性、动作参考与极速出片。",
       "descriptionEn": "8-step distilled OmniRef model for rapid multi-reference video and motion-driven generation.",
-      "capabilities": ["fasth3_omniref"],
+      "capabilities": [
+        "fasth3_omniref"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 24576,
@@ -838,9 +1106,15 @@
               "sha256": "",
               "license": "FastVideo-Apache-2.0",
               "licenseUrl": "https://huggingface.co/FastVideo/FastH3-Omni-Comfy",
-              "capabilities": ["fasth3_omniref"],
+              "capabilities": [
+                "fasth3_omniref"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 24576, "noteZh": "8 步蒸馏 OmniRef", "noteEn": "8-step distilled OmniRef" }
+              "gpuRequirement": {
+                "minVramMib": 24576,
+                "noteZh": "8 步蒸馏 OmniRef",
+                "noteEn": "8-step distilled OmniRef"
+              }
             }
           ]
         }
@@ -853,7 +1127,9 @@
       "category": "accelerator",
       "descriptionZh": "依赖 Tela v0.5.23+ --dwd-adapter 参数，实现 4 步/2 步极速高质视频渲染。",
       "descriptionEn": "Requires Tela v0.5.23+ --dwd-adapter for ultra-fast 4-step and 2-step video generation.",
-      "capabilities": ["pi_h3_1_5"],
+      "capabilities": [
+        "pi_h3_1_5"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -885,9 +1161,15 @@
               "sha256": "",
               "license": "Lakonik-pi-H3",
               "licenseUrl": "https://huggingface.co/Lakonik/pi-H3",
-              "capabilities": ["pi_h3_1_5"],
+              "capabilities": [
+                "pi_h3_1_5"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "4 步 DWD 适配器", "noteEn": "4-step DWD adapter" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "4 步 DWD 适配器",
+                "noteEn": "4-step DWD adapter"
+              }
             },
             {
               "filename": "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors",
@@ -899,9 +1181,15 @@
               "sha256": "",
               "license": "Lakonik-pi-H3",
               "licenseUrl": "https://huggingface.co/Lakonik/pi-H3",
-              "capabilities": ["pi_h3_1_5"],
+              "capabilities": [
+                "pi_h3_1_5"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "2 步 DWD 适配器", "noteEn": "2-step DWD adapter" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "2 步 DWD 适配器",
+                "noteEn": "2-step DWD adapter"
+              }
             }
           ]
         }
@@ -914,7 +1202,9 @@
       "category": "video_gen",
       "descriptionZh": "支持基于参考视频的精准角色替换（Swap）与局部镜头编辑（Edit），依赖 Tela v0.5.23+ --pins 参数。提供 Blackwell NVFP4 与通用 INT4 两种变体。",
       "descriptionEn": "Character swap and video editing driven by reference clips (requires Tela v0.5.23+ --pins). Available in Blackwell NVFP4 and universal INT4.",
-      "capabilities": ["viggle_remake"],
+      "capabilities": [
+        "viggle_remake"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -935,7 +1225,13 @@
           "variantId": "nvfp4",
           "labelZh": "Blackwell NVFP4（Swap + Edit 共 25.66 GB）",
           "labelEn": "Blackwell NVFP4 (Swap + Edit, 25.66 GB)",
-          "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "仅 Blackwell sm_120 可用", "noteEn": "Blackwell sm_120 only" },
+          "gpuRequirement": {
+            "minVramMib": 16384,
+            "minSmArch": 120,
+            "blackwellOnly": true,
+            "noteZh": "仅 Blackwell sm_120 可用",
+            "noteEn": "Blackwell sm_120 only"
+          },
           "files": [
             {
               "filename": "viggle-remake-swap-nvfp4.safetensors",
@@ -947,9 +1243,17 @@
               "sha256": "",
               "license": "Sfumato-Viggle-Remake",
               "licenseUrl": "https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4",
-              "capabilities": ["viggle_remake"],
+              "capabilities": [
+                "viggle_remake"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "仅 Blackwell sm_120", "noteEn": "Blackwell sm_120 only" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "minSmArch": 120,
+                "blackwellOnly": true,
+                "noteZh": "仅 Blackwell sm_120",
+                "noteEn": "Blackwell sm_120 only"
+              }
             },
             {
               "filename": "viggle-remake-edit-nvfp4.safetensors",
@@ -961,9 +1265,17 @@
               "sha256": "",
               "license": "Sfumato-Viggle-Remake",
               "licenseUrl": "https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4",
-              "capabilities": ["viggle_remake"],
+              "capabilities": [
+                "viggle_remake"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "仅 Blackwell sm_120", "noteEn": "Blackwell sm_120 only" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "minSmArch": 120,
+                "blackwellOnly": true,
+                "noteZh": "仅 Blackwell sm_120",
+                "noteEn": "Blackwell sm_120 only"
+              }
             }
           ]
         },
@@ -982,9 +1294,15 @@
               "sha256": "",
               "license": "Sfumato-Viggle-Remake",
               "licenseUrl": "https://huggingface.co/sfumato-ai/Viggle-Remake-INT4",
-              "capabilities": ["viggle_remake"],
+              "capabilities": [
+                "viggle_remake"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "通用 INT4", "noteEn": "Universal INT4" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "通用 INT4",
+                "noteEn": "Universal INT4"
+              }
             },
             {
               "filename": "viggle-remake-edit-int4.safetensors",
@@ -996,9 +1314,15 @@
               "sha256": "",
               "license": "Sfumato-Viggle-Remake",
               "licenseUrl": "https://huggingface.co/sfumato-ai/Viggle-Remake-INT4",
-              "capabilities": ["viggle_remake"],
+              "capabilities": [
+                "viggle_remake"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "通用 INT4", "noteEn": "Universal INT4" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "通用 INT4",
+                "noteEn": "Universal INT4"
+              }
             }
           ]
         }
@@ -1011,7 +1335,9 @@
       "category": "image_gen",
       "descriptionZh": "与 H3 视频共享 32B 语义空间的高清静态关键帧与定妆照生成底模 + 专用 Image VAE。",
       "descriptionEn": "Still-image keyframe and character-sheet generator sharing H3's 32B semantic space plus dedicated Image VAE.",
-      "capabilities": ["h3_image"],
+      "capabilities": [
+        "h3_image"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -1043,9 +1369,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image",
-              "capabilities": ["h3_image"],
+              "capabilities": [
+                "h3_image"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 24576, "noteZh": "H3 Image INT8", "noteEn": "H3 Image INT8" }
+              "gpuRequirement": {
+                "minVramMib": 24576,
+                "noteZh": "H3 Image INT8",
+                "noteEn": "H3 Image INT8"
+              }
             },
             {
               "filename": "minimax_h3_image_vae_fp16.safetensors",
@@ -1057,9 +1389,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image",
-              "capabilities": ["h3_image"],
+              "capabilities": [
+                "h3_image"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "H3 Image VAE FP16", "noteEn": "H3 Image VAE FP16" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "H3 Image VAE FP16",
+                "noteEn": "H3 Image VAE FP16"
+              },
               "shared": true
             }
           ]
@@ -1068,7 +1406,13 @@
           "variantId": "nvfp4",
           "labelZh": "Blackwell NVFP4 + Image VAE（13.71 GB）",
           "labelEn": "Blackwell NVFP4 + Image VAE (13.71 GB)",
-          "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "推荐 Blackwell sm_120", "noteEn": "Recommended Blackwell sm_120" },
+          "gpuRequirement": {
+            "minVramMib": 16384,
+            "minSmArch": 120,
+            "blackwellOnly": true,
+            "noteZh": "推荐 Blackwell sm_120",
+            "noteEn": "Recommended Blackwell sm_120"
+          },
           "files": [
             {
               "filename": "minimax_h3_image_pruned_nvfp4.safetensors",
@@ -1080,10 +1424,20 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image",
-              "capabilities": ["h3_image"],
+              "capabilities": [
+                "h3_image"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "minSmArch": 120, "blackwellOnly": true, "noteZh": "Blackwell NVFP4", "noteEn": "Blackwell NVFP4" },
-              "alternateFilenames": ["minimax-h3-image-nvfp4.safetensors"]
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "minSmArch": 120,
+                "blackwellOnly": true,
+                "noteZh": "Blackwell NVFP4",
+                "noteEn": "Blackwell NVFP4"
+              },
+              "alternateFilenames": [
+                "minimax-h3-image-nvfp4.safetensors"
+              ]
             },
             {
               "filename": "minimax_h3_image_vae_fp16.safetensors",
@@ -1095,9 +1449,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image",
-              "capabilities": ["h3_image"],
+              "capabilities": [
+                "h3_image"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "H3 Image VAE FP16", "noteEn": "H3 Image VAE FP16" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "H3 Image VAE FP16",
+                "noteEn": "H3 Image VAE FP16"
+              },
               "shared": true
             }
           ]
@@ -1117,9 +1477,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
-              "capabilities": ["h3_image"],
+              "capabilities": [
+                "h3_image"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "低显存 INT4", "noteEn": "Low-VRAM INT4" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "低显存 INT4",
+                "noteEn": "Low-VRAM INT4"
+              }
             },
             {
               "filename": "minimax_h3_image_vae_fp16.safetensors",
@@ -1131,9 +1497,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image",
-              "capabilities": ["h3_image"],
+              "capabilities": [
+                "h3_image"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "H3 Image VAE FP16", "noteEn": "H3 Image VAE FP16" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "H3 Image VAE FP16",
+                "noteEn": "H3 Image VAE FP16"
+              },
               "shared": true
             }
           ]
@@ -1147,7 +1519,9 @@
       "category": "image_gen",
       "descriptionZh": "DirectCut 默认三卡定妆照、海报与精准排版生图引擎（含 Qwen3-VL 8B 文本编码器、Flux2 VAE 与可选 Magic Prompt LoRA）。",
       "descriptionEn": "Default image studio engine for character sheets, posters, and typography (includes Qwen3-VL 8B, Flux2 VAE, and optional Magic Prompt LoRA).",
-      "capabilities": ["ideogram_4_6"],
+      "capabilities": [
+        "ideogram_4_6"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -1179,9 +1553,15 @@
               "sha256": "",
               "license": "Ideogram-4.6-Dev",
               "licenseUrl": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-              "capabilities": ["ideogram_4_6"],
+              "capabilities": [
+                "ideogram_4_6"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "Ideogram 4.6 底模", "noteEn": "Ideogram 4.6 base model" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "Ideogram 4.6 底模",
+                "noteEn": "Ideogram 4.6 base model"
+              }
             },
             {
               "filename": "qwen3vl_8b_int8_convrot.safetensors",
@@ -1193,9 +1573,15 @@
               "sha256": "",
               "license": "Ideogram-4.6-Dev",
               "licenseUrl": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-              "capabilities": ["ideogram_4_6"],
+              "capabilities": [
+                "ideogram_4_6"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Qwen3-VL 8B 文本编码器", "noteEn": "Qwen3-VL 8B text encoder" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Qwen3-VL 8B 文本编码器",
+                "noteEn": "Qwen3-VL 8B text encoder"
+              }
             },
             {
               "filename": "flux2-vae.safetensors",
@@ -1207,9 +1593,15 @@
               "sha256": "",
               "license": "Ideogram-4.6-Dev",
               "licenseUrl": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-              "capabilities": ["ideogram_4_6"],
+              "capabilities": [
+                "ideogram_4_6"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "Flux2 VAE", "noteEn": "Flux2 VAE" }
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "Flux2 VAE",
+                "noteEn": "Flux2 VAE"
+              }
             },
             {
               "filename": "ideogram_4.6_magic_prompt_lora.safetensors",
@@ -1221,9 +1613,15 @@
               "sha256": "",
               "license": "Ideogram-4.6-Dev",
               "licenseUrl": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-              "capabilities": ["ideogram_4_6"],
+              "capabilities": [
+                "ideogram_4_6"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "可选 Magic Prompt 增强 LoRA", "noteEn": "Optional Magic Prompt LoRA" },
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "可选 Magic Prompt 增强 LoRA",
+                "noteEn": "Optional Magic Prompt LoRA"
+              },
               "required": false
             }
           ]
@@ -1237,7 +1635,9 @@
       "category": "upscale",
       "descriptionZh": "LightX2V 极速 2 倍视频画质增强与去噪模型，适合将 544p 草稿极速放大至 1088p 成片。",
       "descriptionEn": "Fast 2x LightX2V video super-resolution model for upgrading 544p drafts to 1088p.",
-      "capabilities": ["relayvsr_x2"],
+      "capabilities": [
+        "relayvsr_x2"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 12288,
@@ -1269,9 +1669,15 @@
               "sha256": "",
               "license": "RelayVSR-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/RelayVSR",
-              "capabilities": ["relayvsr_x2"],
+              "capabilities": [
+                "relayvsr_x2"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "RelayVSR ×2 主模型", "noteEn": "RelayVSR x2 base model" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "RelayVSR ×2 主模型",
+                "noteEn": "RelayVSR x2 base model"
+              }
             },
             {
               "filename": "relayvsr_flash_vae_x2_fp32.safetensors",
@@ -1283,9 +1689,15 @@
               "sha256": "",
               "license": "RelayVSR-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/RelayVSR",
-              "capabilities": ["relayvsr_x2"],
+              "capabilities": [
+                "relayvsr_x2"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "RelayVSR ×2 VAE", "noteEn": "RelayVSR x2 VAE" }
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "RelayVSR ×2 VAE",
+                "noteEn": "RelayVSR x2 VAE"
+              }
             }
           ]
         }
@@ -1298,7 +1710,9 @@
       "category": "upscale",
       "descriptionZh": "4 倍高清视频超分与细节重建模型，可将 544p 镜头直接放大至 4K 级母版。",
       "descriptionEn": "4x video super-resolution model for upscaling 544p shots toward 4K delivery.",
-      "capabilities": ["relayvsr_x4"],
+      "capabilities": [
+        "relayvsr_x4"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -1330,9 +1744,15 @@
               "sha256": "",
               "license": "RelayVSR-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/RelayVSR",
-              "capabilities": ["relayvsr_x4"],
+              "capabilities": [
+                "relayvsr_x4"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "RelayVSR ×4 主模型", "noteEn": "RelayVSR x4 base model" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "RelayVSR ×4 主模型",
+                "noteEn": "RelayVSR x4 base model"
+              }
             },
             {
               "filename": "relayvsr_flash_vae_x4_fp32.safetensors",
@@ -1344,9 +1764,15 @@
               "sha256": "",
               "license": "RelayVSR-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/RelayVSR",
-              "capabilities": ["relayvsr_x4"],
+              "capabilities": [
+                "relayvsr_x4"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "RelayVSR ×4 VAE", "noteEn": "RelayVSR x4 VAE" }
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "RelayVSR ×4 VAE",
+                "noteEn": "RelayVSR x4 VAE"
+              }
             }
           ]
         }
@@ -1359,7 +1785,9 @@
       "category": "upscale",
       "descriptionZh": "轻量级单步扩散视频/图像超分模型，与 SeedVR2 7B 系列共用 EMA VAE。",
       "descriptionEn": "Lightweight one-step diffusion upscaler sharing the EMA VAE with SeedVR2 7B variants.",
-      "capabilities": ["seedvr2_3b"],
+      "capabilities": [
+        "seedvr2_3b"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 12288,
@@ -1391,9 +1819,15 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_3b"],
+              "capabilities": [
+                "seedvr2_3b"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "SeedVR2 3B INT8", "noteEn": "SeedVR2 3B INT8" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "SeedVR2 3B INT8",
+                "noteEn": "SeedVR2 3B INT8"
+              }
             },
             {
               "filename": "seedvr2_ema_vae_fp16.safetensors",
@@ -1405,9 +1839,17 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_3b", "seedvr2_7b", "seedvr2_7b_sharp"],
+              "capabilities": [
+                "seedvr2_3b",
+                "seedvr2_7b",
+                "seedvr2_7b_sharp"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "SeedVR2 全系列共享 VAE", "noteEn": "Shared VAE for all SeedVR2 models" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "SeedVR2 全系列共享 VAE",
+                "noteEn": "Shared VAE for all SeedVR2 models"
+              },
               "shared": true
             }
           ]
@@ -1421,7 +1863,9 @@
       "category": "upscale",
       "descriptionZh": "电影级人像与纹理重建 7B 扩散超分模型（支持色彩 Lab 校准），与 3B / 7B Sharp 共用 EMA VAE。",
       "descriptionEn": "Cinema-grade 7B diffusion upscaler with faithful skin and texture reconstruction; shares EMA VAE with 3B and 7B Sharp.",
-      "capabilities": ["seedvr2_7b"],
+      "capabilities": [
+        "seedvr2_7b"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -1453,9 +1897,15 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_7b"],
+              "capabilities": [
+                "seedvr2_7b"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "SeedVR2 7B INT8", "noteEn": "SeedVR2 7B INT8" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "SeedVR2 7B INT8",
+                "noteEn": "SeedVR2 7B INT8"
+              }
             },
             {
               "filename": "seedvr2_ema_vae_fp16.safetensors",
@@ -1467,9 +1917,17 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_3b", "seedvr2_7b", "seedvr2_7b_sharp"],
+              "capabilities": [
+                "seedvr2_3b",
+                "seedvr2_7b",
+                "seedvr2_7b_sharp"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "SeedVR2 全系列共享 VAE", "noteEn": "Shared VAE for all SeedVR2 models" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "SeedVR2 全系列共享 VAE",
+                "noteEn": "Shared VAE for all SeedVR2 models"
+              },
               "shared": true
             }
           ]
@@ -1478,7 +1936,13 @@
           "variantId": "nvfp4",
           "labelZh": "Blackwell NVFP4 + 共享 EMA VAE（5.20 GB）",
           "labelEn": "Blackwell NVFP4 + Shared EMA VAE (5.20 GB)",
-          "gpuRequirement": { "minVramMib": 12288, "minSmArch": 120, "blackwellOnly": true, "noteZh": "推荐 Blackwell sm_120", "noteEn": "Recommended Blackwell sm_120" },
+          "gpuRequirement": {
+            "minVramMib": 12288,
+            "minSmArch": 120,
+            "blackwellOnly": true,
+            "noteZh": "推荐 Blackwell sm_120",
+            "noteEn": "Recommended Blackwell sm_120"
+          },
           "files": [
             {
               "filename": "seedvr2_7b_nvfp4.safetensors",
@@ -1490,9 +1954,17 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_7b"],
+              "capabilities": [
+                "seedvr2_7b"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "minSmArch": 120, "blackwellOnly": true, "noteZh": "SeedVR2 7B NVFP4", "noteEn": "SeedVR2 7B NVFP4" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "minSmArch": 120,
+                "blackwellOnly": true,
+                "noteZh": "SeedVR2 7B NVFP4",
+                "noteEn": "SeedVR2 7B NVFP4"
+              }
             },
             {
               "filename": "seedvr2_ema_vae_fp16.safetensors",
@@ -1504,9 +1976,17 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_3b", "seedvr2_7b", "seedvr2_7b_sharp"],
+              "capabilities": [
+                "seedvr2_3b",
+                "seedvr2_7b",
+                "seedvr2_7b_sharp"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "SeedVR2 全系列共享 VAE", "noteEn": "Shared VAE for all SeedVR2 models" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "SeedVR2 全系列共享 VAE",
+                "noteEn": "Shared VAE for all SeedVR2 models"
+              },
               "shared": true
             }
           ]
@@ -1520,7 +2000,9 @@
       "category": "upscale",
       "descriptionZh": "高锐度纹理增强版 SeedVR2 7B，适合建筑、CG 与高细节海报放大，共用 EMA VAE。",
       "descriptionEn": "High-sharpness SeedVR2 7B variant tuned for crisp textures and fine detail; shares EMA VAE.",
-      "capabilities": ["seedvr2_7b_sharp"],
+      "capabilities": [
+        "seedvr2_7b_sharp"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -1552,9 +2034,15 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_7b_sharp"],
+              "capabilities": [
+                "seedvr2_7b_sharp"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "SeedVR2 7B Sharp INT8", "noteEn": "SeedVR2 7B Sharp INT8" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "SeedVR2 7B Sharp INT8",
+                "noteEn": "SeedVR2 7B Sharp INT8"
+              }
             },
             {
               "filename": "seedvr2_ema_vae_fp16.safetensors",
@@ -1566,9 +2054,17 @@
               "sha256": "",
               "license": "SeedVR2-Apache-2.0",
               "licenseUrl": "https://huggingface.co/Comfy-Org/SeedVR2",
-              "capabilities": ["seedvr2_3b", "seedvr2_7b", "seedvr2_7b_sharp"],
+              "capabilities": [
+                "seedvr2_3b",
+                "seedvr2_7b",
+                "seedvr2_7b_sharp"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "SeedVR2 全系列共享 VAE", "noteEn": "Shared VAE for all SeedVR2 models" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "SeedVR2 全系列共享 VAE",
+                "noteEn": "Shared VAE for all SeedVR2 models"
+              },
               "shared": true
             }
           ]
@@ -1582,7 +2078,9 @@
       "category": "accelerator",
       "descriptionZh": "最小可用套件标配的 4 步极速推理 LoRA，将 FL2VA 渲染速度提升数倍。",
       "descriptionEn": "Essential 4-step accelerator LoRA included in the Minimal preset for rapid FL2VA rendering.",
-      "capabilities": ["h3_fl2va"],
+      "capabilities": [
+        "h3_fl2va"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 12288,
@@ -1614,9 +2112,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va"],
+              "capabilities": [
+                "h3_fl2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "FL2V Turbo 4步", "noteEn": "FL2V Turbo 4-step" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "FL2V Turbo 4步",
+                "noteEn": "FL2V Turbo 4-step"
+              }
             }
           ]
         }
@@ -1629,7 +2133,10 @@
       "category": "accelerator",
       "descriptionZh": "包含 FL2V Turbo 8 步、Ref2V Turbo 4 步、Pika H3 Flex FL2VA 与 Pika H3 Flex Ref2VA 共 4 个加速/动态表现 LoRA。",
       "descriptionEn": "Includes FL2V Turbo 8-step, Ref2V Turbo 4-step, Pika H3 Flex FL2VA, and Pika H3 Flex Ref2VA LoRAs.",
-      "capabilities": ["h3_fl2va", "h3_ref2va"],
+      "capabilities": [
+        "h3_fl2va",
+        "h3_ref2va"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 12288,
@@ -1661,9 +2168,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va"],
+              "capabilities": [
+                "h3_fl2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "FL2V Turbo 8步", "noteEn": "FL2V Turbo 8-step" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "FL2V Turbo 8步",
+                "noteEn": "FL2V Turbo 8-step"
+              }
             },
             {
               "filename": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
@@ -1675,9 +2188,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_ref2va"],
+              "capabilities": [
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Ref2V Turbo 4步", "noteEn": "Ref2V Turbo 4-step" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Ref2V Turbo 4步",
+                "noteEn": "Ref2V Turbo 4-step"
+              }
             },
             {
               "filename": "pika_h3_flex_fl2va_v1_bf16.safetensors",
@@ -1689,9 +2208,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_fl2va"],
+              "capabilities": [
+                "h3_fl2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Pika H3 Flex FL2VA", "noteEn": "Pika H3 Flex FL2VA" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Pika H3 Flex FL2VA",
+                "noteEn": "Pika H3 Flex FL2VA"
+              }
             },
             {
               "filename": "pika_h3_flex_ref2va_v1_bf16.safetensors",
@@ -1703,9 +2228,15 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["h3_ref2va"],
+              "capabilities": [
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Pika H3 Flex Ref2VA", "noteEn": "Pika H3 Flex Ref2VA" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Pika H3 Flex Ref2VA",
+                "noteEn": "Pika H3 Flex Ref2VA"
+              }
             }
           ]
         }
@@ -1718,7 +2249,9 @@
       "category": "motion_control",
       "descriptionZh": "支持 Canny/深度/姿态视频动作迁移与画面构图精确锁定（含 Union v1 与 v2.0）。",
       "descriptionEn": "Supports Canny/depth/pose motion transfer and structural control (Union v1 & v2.0).",
-      "capabilities": ["fun_controlnet"],
+      "capabilities": [
+        "fun_controlnet"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 16384,
@@ -1750,10 +2283,18 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["fun_controlnet"],
+              "capabilities": [
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "Fun ControlNet Union", "noteEn": "Fun ControlNet Union" },
-              "alternateFilenames": ["fun_controlnet_union_pruned_int8_convrot.safetensors"]
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "Fun ControlNet Union",
+                "noteEn": "Fun ControlNet Union"
+              },
+              "alternateFilenames": [
+                "fun_controlnet_union_pruned_int8_convrot.safetensors"
+              ]
             },
             {
               "filename": "minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors",
@@ -1765,10 +2306,18 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["fun_controlnet"],
+              "capabilities": [
+                "fun_controlnet"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "Fun ControlNet Union 2.0", "noteEn": "Fun ControlNet Union 2.0" },
-              "alternateFilenames": ["fun_controlnet_union_2.0_pruned_int8_convrot.safetensors"]
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "Fun ControlNet Union 2.0",
+                "noteEn": "Fun ControlNet Union 2.0"
+              },
+              "alternateFilenames": [
+                "fun_controlnet_union_2.0_pruned_int8_convrot.safetensors"
+              ]
             }
           ]
         }
@@ -1781,7 +2330,9 @@
       "category": "preview",
       "descriptionZh": "超轻量级（~10 MB）实时去噪中间帧预览解码器，渲染时毫秒级回传画布预览。",
       "descriptionEn": "Ultra-lightweight (~10 MB) live denoising preview decoder for instant canvas feedback during rendering.",
-      "capabilities": ["taeh3_preview"],
+      "capabilities": [
+        "taeh3_preview"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 4096,
@@ -1813,9 +2364,15 @@
               "sha256": "",
               "license": "MIT",
               "licenseUrl": "https://huggingface.co/sfumato-ai/TAEH3",
-              "capabilities": ["taeh3_preview"],
+              "capabilities": [
+                "taeh3_preview"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 4096, "noteZh": "极轻量解码器", "noteEn": "Ultra-light decoder" }
+              "gpuRequirement": {
+                "minVramMib": 4096,
+                "noteZh": "极轻量解码器",
+                "noteEn": "Ultra-light decoder"
+              }
             }
           ]
         }
@@ -1828,7 +2385,9 @@
       "category": "upscale",
       "descriptionZh": "支持 BalancedLatentUp 两阶段潜空间放大（约 0.64 GB）。因上游官方发布仓库尚未最终确认，v2.0.0 支持本地文件导入或填写自定义下载地址。",
       "descriptionEn": "3D convolutional latent upscaler (~0.64 GB) for BalancedLatentUp two-stage rendering. Local file import or custom URL supported in v2.0.0.",
-      "capabilities": ["h3_latent_upscaler"],
+      "capabilities": [
+        "h3_latent_upscaler"
+      ],
       "minTelaVersion": "0.5.23",
       "gpuRequirement": {
         "minVramMib": 12288,
@@ -1861,9 +2420,15 @@
               "sha256": "",
               "license": "User-Provided-Local",
               "licenseUrl": "",
-              "capabilities": ["h3_latent_upscaler"],
+              "capabilities": [
+                "h3_latent_upscaler"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "本地导入或自定义 URL", "noteEn": "Local import or custom URL" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "本地导入或自定义 URL",
+                "noteEn": "Local import or custom URL"
+              },
               "localImportOnly": true
             }
           ]
@@ -1877,7 +2442,9 @@
       "category": "image_gen",
       "descriptionZh": "社区调优的 Apache-2.0 H3 图像解码器，改善肤色过渡与高频细节还原。",
       "descriptionEn": "Apache-2.0 tuned H3 image VAE for improved skin tones and crisp high-frequency details.",
-      "capabilities": ["h3_image"],
+      "capabilities": [
+        "h3_image"
+      ],
       "minTelaVersion": "0.5.23",
       "repoUrl": "https://huggingface.co/ostris/ostris_h3_image_vae",
       "licenseSpdx": "Apache-2.0",
@@ -1913,9 +2480,15 @@
               "sha256": "",
               "license": "Apache-2.0",
               "licenseUrl": "https://huggingface.co/ostris/ostris_h3_image_vae",
-              "capabilities": ["h3_image"],
+              "capabilities": [
+                "h3_image"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "Ostris H3 Image VAE FP16", "noteEn": "Ostris H3 Image VAE FP16" },
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "Ostris H3 Image VAE FP16",
+                "noteEn": "Ostris H3 Image VAE FP16"
+              },
               "shared": true
             }
           ]
@@ -1929,7 +2502,10 @@
       "category": "accelerator",
       "descriptionZh": "Tela v0.5.25+ AnyFlow2 33B 4 步蒸馏适配器（含 Ref2VA 锁脸与 T2VA 文生音画双 LoRA），下载前需用户确认上游许可。",
       "descriptionEn": "AnyFlow2 33B 4-step distilled adapters for Tela v0.5.25+ (Ref2VA and T2VA). Requires user license acknowledgement.",
-      "capabilities": ["anyflow2_ref2va", "anyflow2_t2va"],
+      "capabilities": [
+        "anyflow2_ref2va",
+        "anyflow2_t2va"
+      ],
       "minTelaVersion": "0.5.25",
       "repoUrl": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",
       "licenseSpdx": "NOASSERTION",
@@ -1965,9 +2541,15 @@
               "sha256": "",
               "license": "AnyFlow2-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",
-              "capabilities": ["anyflow2_ref2va"],
+              "capabilities": [
+                "anyflow2_ref2va"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "AnyFlow2 Ref2VA 4 步", "noteEn": "AnyFlow2 Ref2VA 4-step" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "AnyFlow2 Ref2VA 4 步",
+                "noteEn": "AnyFlow2 Ref2VA 4-step"
+              }
             },
             {
               "filename": "anyflow2_h3_t2va_33b_4step_bf16.safetensors",
@@ -1979,9 +2561,15 @@
               "sha256": "",
               "license": "AnyFlow2-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",
-              "capabilities": ["anyflow2_t2va"],
+              "capabilities": [
+                "anyflow2_t2va"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "AnyFlow2 T2VA 4 步", "noteEn": "AnyFlow2 T2VA 4-step" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "AnyFlow2 T2VA 4 步",
+                "noteEn": "AnyFlow2 T2VA 4-step"
+              }
             }
           ]
         }
@@ -1994,7 +2582,9 @@
       "category": "accelerator",
       "descriptionZh": "Pika H3 Flex FL2VA 与 Ref2VA 6 步 LCM 采样 LoRA，增强动态幅度与镜头平滑度。",
       "descriptionEn": "Pika H3 Flex FL2VA & Ref2VA 6-step LCM LoRAs for expressive motion and smooth camera pacing.",
-      "capabilities": ["pika_h3_flex"],
+      "capabilities": [
+        "pika_h3_flex"
+      ],
       "minTelaVersion": "0.5.25",
       "repoUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
       "licenseSpdx": "NOASSERTION",
@@ -2030,9 +2620,16 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["pika_h3_flex", "h3_fl2va"],
+              "capabilities": [
+                "pika_h3_flex",
+                "h3_fl2va"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Pika H3 Flex FL2VA 6 步 LCM", "noteEn": "Pika H3 Flex FL2VA 6-step LCM" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Pika H3 Flex FL2VA 6 步 LCM",
+                "noteEn": "Pika H3 Flex FL2VA 6-step LCM"
+              },
               "shared": true
             },
             {
@@ -2045,9 +2642,16 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-              "capabilities": ["pika_h3_flex", "h3_ref2va"],
+              "capabilities": [
+                "pika_h3_flex",
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Pika H3 Flex Ref2VA 6 步 LCM", "noteEn": "Pika H3 Flex Ref2VA 6-step LCM" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Pika H3 Flex Ref2VA 6 步 LCM",
+                "noteEn": "Pika H3 Flex Ref2VA 6-step LCM"
+              },
               "shared": true
             }
           ]
@@ -2061,7 +2665,9 @@
       "category": "accelerator",
       "descriptionZh": "Kijai/Minimax-H3_comfy 提供的 4 步 Ref2V 极速加速 LoRA，兼容 Tela v0.5.25+ lightx2v_turbo 管线。",
       "descriptionEn": "4-step Ref2V turbo LoRA from Kijai/Minimax-H3_comfy for Tela v0.5.25+ lightx2v_turbo mode.",
-      "capabilities": ["lightx2v_turbo"],
+      "capabilities": [
+        "lightx2v_turbo"
+      ],
       "minTelaVersion": "0.5.23",
       "repoUrl": "https://huggingface.co/Kijai/Minimax-H3_comfy",
       "licenseSpdx": "NOASSERTION",
@@ -2097,9 +2703,16 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/Kijai/Minimax-H3_comfy",
-              "capabilities": ["lightx2v_turbo", "h3_ref2va"],
+              "capabilities": [
+                "lightx2v_turbo",
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "LightX2V Ref2V Turbo 4 步", "noteEn": "LightX2V Ref2V Turbo 4-step" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "LightX2V Ref2V Turbo 4 步",
+                "noteEn": "LightX2V Ref2V Turbo 4-step"
+              },
               "shared": true
             }
           ]
@@ -2113,7 +2726,9 @@
       "category": "video_gen",
       "descriptionZh": "支持 `--ref-tokens codec` 的 4 步蒸馏 Ref2VA 视频底模，大幅降低多参考图 Token 显存占用。",
       "descriptionEn": "4-step distilled Ref2VA base model supporting `--ref-tokens codec` for low-VRAM multi-reference inference.",
-      "capabilities": ["codec_opsd_ref2va"],
+      "capabilities": [
+        "codec_opsd_ref2va"
+      ],
       "minTelaVersion": "0.5.25",
       "repoUrl": "https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA",
       "licenseSpdx": "NOASSERTION",
@@ -2149,9 +2764,15 @@
               "sha256": "",
               "license": "CodecOPSD-H3-Community",
               "licenseUrl": "https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA",
-              "capabilities": ["codec_opsd_ref2va"],
+              "capabilities": [
+                "codec_opsd_ref2va"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 16384, "noteZh": "CodecOPSD Ref2VA 4 步 INT8", "noteEn": "CodecOPSD Ref2VA 4-step INT8" }
+              "gpuRequirement": {
+                "minVramMib": 16384,
+                "noteZh": "CodecOPSD Ref2VA 4 步 INT8",
+                "noteEn": "CodecOPSD Ref2VA 4-step INT8"
+              }
             }
           ]
         }
@@ -2164,7 +2785,9 @@
       "category": "upscale",
       "descriptionZh": "基于参考帧对齐的 2 倍潜空间视频超分放大器，配合 Tela v0.5.25+ `--latent-upscaler <path>:x2 --steps 2` 使用。",
       "descriptionEn": "Reference-aligned 2x latent video upsampler for Tela v0.5.25+ `--latent-upscaler <path>:x2 --steps 2`.",
-      "capabilities": ["taomate_refvsr"],
+      "capabilities": [
+        "taomate_refvsr"
+      ],
       "minTelaVersion": "0.5.25",
       "repoUrl": "https://huggingface.co/TaoLiveAIGC/TaoMate-RefVSR",
       "licenseSpdx": "Apache-2.0",
@@ -2200,9 +2823,15 @@
               "sha256": "",
               "license": "Apache-2.0",
               "licenseUrl": "https://huggingface.co/TaoLiveAIGC/TaoMate-RefVSR",
-              "capabilities": ["taomate_refvsr"],
+              "capabilities": [
+                "taomate_refvsr"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "TaoMate-RefVSR ×2 放大器", "noteEn": "TaoMate-RefVSR x2 upsampler" }
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "TaoMate-RefVSR ×2 放大器",
+                "noteEn": "TaoMate-RefVSR x2 upsampler"
+              }
             }
           ]
         }
@@ -2215,7 +2844,9 @@
       "category": "video_gen",
       "descriptionZh": "sfumato-ai/Viggle-Remake-safetensors INT4 量化变体独立包，适用于非 Blackwell 与 ≤24 GB 显存显卡。",
       "descriptionEn": "Standalone INT4 variants from sfumato-ai/Viggle-Remake-safetensors for non-Blackwell and <=24 GB VRAM GPUs.",
-      "capabilities": ["viggle_remake"],
+      "capabilities": [
+        "viggle_remake"
+      ],
       "minTelaVersion": "0.5.23",
       "repoUrl": "https://huggingface.co/sfumato-ai/Viggle-Remake-safetensors",
       "licenseSpdx": "NOASSERTION",
@@ -2251,9 +2882,15 @@
               "sha256": "",
               "license": "Sfumato-Viggle-Remake",
               "licenseUrl": "https://huggingface.co/sfumato-ai/Viggle-Remake-safetensors",
-              "capabilities": ["viggle_remake"],
+              "capabilities": [
+                "viggle_remake"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Viggle Swap INT4", "noteEn": "Viggle Swap INT4" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Viggle Swap INT4",
+                "noteEn": "Viggle Swap INT4"
+              },
               "shared": true
             },
             {
@@ -2266,9 +2903,15 @@
               "sha256": "",
               "license": "Sfumato-Viggle-Remake",
               "licenseUrl": "https://huggingface.co/sfumato-ai/Viggle-Remake-safetensors",
-              "capabilities": ["viggle_remake"],
+              "capabilities": [
+                "viggle_remake"
+              ],
               "minTelaVersion": "0.5.23",
-              "gpuRequirement": { "minVramMib": 12288, "noteZh": "Viggle Edit INT4", "noteEn": "Viggle Edit INT4" },
+              "gpuRequirement": {
+                "minVramMib": 12288,
+                "noteZh": "Viggle Edit INT4",
+                "noteEn": "Viggle Edit INT4"
+              },
               "shared": true
             }
           ]
@@ -2282,7 +2925,10 @@
       "category": "core",
       "descriptionZh": "低显存精简语义编码方案：使用 Qwen3-VL-4B / 8B 搭配 plato_key.safetensors 投影键替代 32B 文本编码器。",
       "descriptionEn": "Compact text encoder option pairing Qwen3-VL-4B/8B with plato_key.safetensors to reduce VRAM usage.",
-      "capabilities": ["h3_fl2va", "h3_ref2va"],
+      "capabilities": [
+        "h3_fl2va",
+        "h3_ref2va"
+      ],
       "minTelaVersion": "0.5.25",
       "repoUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
       "licenseSpdx": "NOASSERTION",
@@ -2318,10 +2964,19 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
-              "capabilities": ["h3_fl2va", "h3_ref2va"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "Qwen3-VL 4B 轻量编码器", "noteEn": "Qwen3-VL 4B light text encoder" },
-              "alternateFilenames": ["qwen3vl_8b_int8_convrot.safetensors"]
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "Qwen3-VL 4B 轻量编码器",
+                "noteEn": "Qwen3-VL 4B light text encoder"
+              },
+              "alternateFilenames": [
+                "qwen3vl_8b_int8_convrot.safetensors"
+              ]
             },
             {
               "filename": "plato_key.safetensors",
@@ -2333,9 +2988,16 @@
               "sha256": "",
               "license": "MiniMax-H3-Community",
               "licenseUrl": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
-              "capabilities": ["h3_fl2va", "h3_ref2va"],
+              "capabilities": [
+                "h3_fl2va",
+                "h3_ref2va"
+              ],
               "minTelaVersion": "0.5.25",
-              "gpuRequirement": { "minVramMib": 8192, "noteZh": "Plato 轻量映射键权重", "noteEn": "Plato projection key weights" }
+              "gpuRequirement": {
+                "minVramMib": 8192,
+                "noteZh": "Plato 轻量映射键权重",
+                "noteEn": "Plato projection key weights"
+              }
             }
           ]
         }
@@ -2381,7 +3043,11 @@
       "id": "h3_fl2va",
       "nameZh": "FL2VA 首尾帧与文/图生音画",
       "nameEn": "H3 FL2VA Audio-Video Generation",
-      "recommendedPackIds": ["h3_common", "h3_fl2va", "h3_turbo_4step_lora"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_fl2va",
+        "h3_turbo_4step_lora"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2406,7 +3072,9 @@
           "slotId": "h3_audio_vae",
           "labelZh": "H3 音频 VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["minimax_h3_audio_vae_fp32.safetensors"]
+          "anyOfFilenames": [
+            "minimax_h3_audio_vae_fp32.safetensors"
+          ]
         },
         {
           "slotId": "h3_fl2va_dit",
@@ -2424,7 +3092,10 @@
       "id": "h3_ref2va",
       "nameZh": "Ref2VA 多参考锁脸音画",
       "nameEn": "H3 Ref2VA Multi-Reference Video",
-      "recommendedPackIds": ["h3_common", "h3_ref2va"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_ref2va"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2449,7 +3120,9 @@
           "slotId": "h3_audio_vae",
           "labelZh": "H3 音频 VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["minimax_h3_audio_vae_fp32.safetensors"]
+          "anyOfFilenames": [
+            "minimax_h3_audio_vae_fp32.safetensors"
+          ]
         },
         {
           "slotId": "h3_ref2va_dit",
@@ -2467,7 +3140,10 @@
       "id": "fasth3_omniref",
       "nameZh": "FastH3 OmniRef 8 步参考生成",
       "nameEn": "FastH3 OmniRef 8-Step Generation",
-      "recommendedPackIds": ["h3_common", "fasth3_omniref"],
+      "recommendedPackIds": [
+        "h3_common",
+        "fasth3_omniref"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2492,13 +3168,17 @@
           "slotId": "h3_audio_vae",
           "labelZh": "H3 音频 VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["minimax_h3_audio_vae_fp32.safetensors"]
+          "anyOfFilenames": [
+            "minimax_h3_audio_vae_fp32.safetensors"
+          ]
         },
         {
           "slotId": "fasth3_omniref_dit",
           "labelZh": "FastH3 OmniRef 底模",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["fasth3_omniref_8step_pruned_int8_convrot.safetensors"]
+          "anyOfFilenames": [
+            "fasth3_omniref_8step_pruned_int8_convrot.safetensors"
+          ]
         }
       ]
     },
@@ -2506,7 +3186,11 @@
       "id": "pi_h3_1_5",
       "nameZh": "pi-H3 1.5 极速 DWD 渲染",
       "nameEn": "pi-H3 1.5 Fast DWD Rendering",
-      "recommendedPackIds": ["h3_common", "h3_fl2va", "pi_h3_1_5"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_fl2va",
+        "pi_h3_1_5"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2555,7 +3239,10 @@
       "id": "viggle_remake",
       "nameZh": "Viggle-Remake 角色替换与编辑",
       "nameEn": "Viggle-Remake Character Swap & Edit",
-      "recommendedPackIds": ["h3_common", "viggle_remake"],
+      "recommendedPackIds": [
+        "h3_common",
+        "viggle_remake"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2593,7 +3280,10 @@
       "id": "h3_image",
       "nameZh": "MiniMax H3 Image 高清生图",
       "nameEn": "MiniMax H3 Image Generation",
-      "recommendedPackIds": ["h3_common", "h3_image"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_image"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2631,25 +3321,33 @@
       "id": "ideogram_4_6",
       "nameZh": "Ideogram 4.6 精准生图与排版",
       "nameEn": "Ideogram 4.6 Image Generation",
-      "recommendedPackIds": ["ideogram_4_6"],
+      "recommendedPackIds": [
+        "ideogram_4_6"
+      ],
       "requirementGroups": [
         {
           "slotId": "ideogram_dit",
           "labelZh": "Ideogram 4.6 底模",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["ideogram_4.6_int8_convrot.safetensors"]
+          "anyOfFilenames": [
+            "ideogram_4.6_int8_convrot.safetensors"
+          ]
         },
         {
           "slotId": "ideogram_te",
           "labelZh": "Qwen3-VL 8B 文本编码器",
           "targetSubdir": "text_encoders",
-          "anyOfFilenames": ["qwen3vl_8b_int8_convrot.safetensors"]
+          "anyOfFilenames": [
+            "qwen3vl_8b_int8_convrot.safetensors"
+          ]
         },
         {
           "slotId": "ideogram_vae",
           "labelZh": "Flux2 VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["flux2-vae.safetensors"]
+          "anyOfFilenames": [
+            "flux2-vae.safetensors"
+          ]
         }
       ]
     },
@@ -2657,19 +3355,25 @@
       "id": "relayvsr_x2",
       "nameZh": "RelayVSR ×2 视频超分",
       "nameEn": "RelayVSR x2 Video Upscale",
-      "recommendedPackIds": ["relayvsr_x2"],
+      "recommendedPackIds": [
+        "relayvsr_x2"
+      ],
       "requirementGroups": [
         {
           "slotId": "relayvsr_x2_dit",
           "labelZh": "RelayVSR ×2 模型",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["relayvsr_x2_lightx2v_int8_convrot.safetensors"]
+          "anyOfFilenames": [
+            "relayvsr_x2_lightx2v_int8_convrot.safetensors"
+          ]
         },
         {
           "slotId": "relayvsr_x2_vae",
           "labelZh": "RelayVSR ×2 VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["relayvsr_flash_vae_x2_fp32.safetensors"]
+          "anyOfFilenames": [
+            "relayvsr_flash_vae_x2_fp32.safetensors"
+          ]
         }
       ]
     },
@@ -2677,19 +3381,25 @@
       "id": "relayvsr_x4",
       "nameZh": "RelayVSR ×4 高倍视频超分",
       "nameEn": "RelayVSR x4 Video Upscale",
-      "recommendedPackIds": ["relayvsr_x4"],
+      "recommendedPackIds": [
+        "relayvsr_x4"
+      ],
       "requirementGroups": [
         {
           "slotId": "relayvsr_x4_dit",
           "labelZh": "RelayVSR ×4 模型",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["relayvsr_x4_int8_convrot.safetensors"]
+          "anyOfFilenames": [
+            "relayvsr_x4_int8_convrot.safetensors"
+          ]
         },
         {
           "slotId": "relayvsr_x4_vae",
           "labelZh": "RelayVSR ×4 VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["relayvsr_flash_vae_x4_fp32.safetensors"]
+          "anyOfFilenames": [
+            "relayvsr_flash_vae_x4_fp32.safetensors"
+          ]
         }
       ]
     },
@@ -2697,19 +3407,25 @@
       "id": "seedvr2_3b",
       "nameZh": "SeedVR2 3B 扩散超分",
       "nameEn": "SeedVR2 3B Diffusion Upscale",
-      "recommendedPackIds": ["seedvr2_3b"],
+      "recommendedPackIds": [
+        "seedvr2_3b"
+      ],
       "requirementGroups": [
         {
           "slotId": "seedvr2_3b_dit",
           "labelZh": "SeedVR2 3B 模型",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["seedvr2_3b_int8_convrot.safetensors"]
+          "anyOfFilenames": [
+            "seedvr2_3b_int8_convrot.safetensors"
+          ]
         },
         {
           "slotId": "seedvr2_vae",
           "labelZh": "SeedVR2 EMA VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["seedvr2_ema_vae_fp16.safetensors"]
+          "anyOfFilenames": [
+            "seedvr2_ema_vae_fp16.safetensors"
+          ]
         }
       ]
     },
@@ -2717,7 +3433,9 @@
       "id": "seedvr2_7b",
       "nameZh": "SeedVR2 7B 电影级扩散超分",
       "nameEn": "SeedVR2 7B Cinema Upscale",
-      "recommendedPackIds": ["seedvr2_7b"],
+      "recommendedPackIds": [
+        "seedvr2_7b"
+      ],
       "requirementGroups": [
         {
           "slotId": "seedvr2_7b_dit",
@@ -2732,7 +3450,9 @@
           "slotId": "seedvr2_vae",
           "labelZh": "SeedVR2 EMA VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["seedvr2_ema_vae_fp16.safetensors"]
+          "anyOfFilenames": [
+            "seedvr2_ema_vae_fp16.safetensors"
+          ]
         }
       ]
     },
@@ -2740,19 +3460,25 @@
       "id": "seedvr2_7b_sharp",
       "nameZh": "SeedVR2 7B Sharp 锐利超分",
       "nameEn": "SeedVR2 7B Sharp Upscale",
-      "recommendedPackIds": ["seedvr2_7b_sharp"],
+      "recommendedPackIds": [
+        "seedvr2_7b_sharp"
+      ],
       "requirementGroups": [
         {
           "slotId": "seedvr2_7b_sharp_dit",
           "labelZh": "SeedVR2 7B Sharp 模型",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["seedvr2_7b_sharp_int8_convrot.safetensors"]
+          "anyOfFilenames": [
+            "seedvr2_7b_sharp_int8_convrot.safetensors"
+          ]
         },
         {
           "slotId": "seedvr2_vae",
           "labelZh": "SeedVR2 EMA VAE",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["seedvr2_ema_vae_fp16.safetensors"]
+          "anyOfFilenames": [
+            "seedvr2_ema_vae_fp16.safetensors"
+          ]
         }
       ]
     },
@@ -2760,13 +3486,17 @@
       "id": "taeh3_preview",
       "nameZh": "TAEH3 实时潜空间预览",
       "nameEn": "TAEH3 Live Preview",
-      "recommendedPackIds": ["taeh3_preview"],
+      "recommendedPackIds": [
+        "taeh3_preview"
+      ],
       "requirementGroups": [
         {
           "slotId": "taeh3_decoder",
           "labelZh": "TAEH3 预览解码器",
           "targetSubdir": "vae",
-          "anyOfFilenames": ["taeh3_decoder_int8.safetensors"]
+          "anyOfFilenames": [
+            "taeh3_decoder_int8.safetensors"
+          ]
         }
       ]
     },
@@ -2774,13 +3504,17 @@
       "id": "h3_latent_upscaler",
       "nameZh": "H3 3D Latent Upscaler 潜空间超分",
       "nameEn": "H3 3D Latent Upscaler",
-      "recommendedPackIds": ["h3_latent_upscaler"],
+      "recommendedPackIds": [
+        "h3_latent_upscaler"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_latent_upscaler_model",
           "labelZh": "H3 3D Latent Upscaler 权重",
           "targetSubdir": "latent_upscale_models",
-          "anyOfFilenames": ["minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"]
+          "anyOfFilenames": [
+            "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+          ]
         }
       ]
     },
@@ -2788,7 +3522,10 @@
       "id": "fun_controlnet",
       "nameZh": "Fun ControlNet 动作/边缘控制",
       "nameEn": "Fun ControlNet Motion Control",
-      "recommendedPackIds": ["h3_common", "fun_controlnet"],
+      "recommendedPackIds": [
+        "h3_common",
+        "fun_controlnet"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2826,7 +3563,11 @@
       "id": "anyflow2_ref2va",
       "nameZh": "AnyFlow2 Ref2VA 4 步锁脸渲染",
       "nameEn": "AnyFlow2 Ref2VA 4-Step Generation",
-      "recommendedPackIds": ["h3_common", "h3_ref2va", "anyflow2_h3_loras"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_ref2va",
+        "anyflow2_h3_loras"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2851,7 +3592,9 @@
           "slotId": "anyflow2_ref2va_lora",
           "labelZh": "AnyFlow2 Ref2VA 4 步 LoRA",
           "targetSubdir": "loras",
-          "anyOfFilenames": ["anyflow2_h3_ref2va_33b_4step_bf16.safetensors"]
+          "anyOfFilenames": [
+            "anyflow2_h3_ref2va_33b_4step_bf16.safetensors"
+          ]
         }
       ]
     },
@@ -2859,7 +3602,11 @@
       "id": "anyflow2_t2va",
       "nameZh": "AnyFlow2 T2VA 4 步文生音画",
       "nameEn": "AnyFlow2 T2VA 4-Step Generation",
-      "recommendedPackIds": ["h3_common", "h3_fl2va", "anyflow2_h3_loras"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_fl2va",
+        "anyflow2_h3_loras"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2884,7 +3631,9 @@
           "slotId": "anyflow2_t2va_lora",
           "labelZh": "AnyFlow2 T2VA 4 步 LoRA",
           "targetSubdir": "loras",
-          "anyOfFilenames": ["anyflow2_h3_t2va_33b_4step_bf16.safetensors"]
+          "anyOfFilenames": [
+            "anyflow2_h3_t2va_33b_4step_bf16.safetensors"
+          ]
         }
       ]
     },
@@ -2892,7 +3641,11 @@
       "id": "pika_h3_flex",
       "nameZh": "Pika H3 Flex 6 步 LCM 动态增强",
       "nameEn": "Pika H3 Flex 6-Step LCM",
-      "recommendedPackIds": ["h3_common", "h3_fl2va", "pika_h3_flex_loras"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_fl2va",
+        "pika_h3_flex_loras"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2928,7 +3681,11 @@
       "id": "lightx2v_turbo",
       "nameZh": "LightX2V Ref2V 4 步 Turbo",
       "nameEn": "LightX2V Ref2V 4-Step Turbo",
-      "recommendedPackIds": ["h3_common", "h3_ref2va", "lightx2v_h3_turbo"],
+      "recommendedPackIds": [
+        "h3_common",
+        "h3_ref2va",
+        "lightx2v_h3_turbo"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2953,7 +3710,9 @@
           "slotId": "lightx2v_turbo_lora",
           "labelZh": "LightX2V Ref2V Turbo LoRA",
           "targetSubdir": "loras",
-          "anyOfFilenames": ["minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"]
+          "anyOfFilenames": [
+            "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+          ]
         }
       ]
     },
@@ -2961,7 +3720,9 @@
       "id": "singularity_v1_3",
       "nameZh": "Singularity v1.3 Ref2VA 电影底模",
       "nameEn": "Singularity v1.3 Ref2VA Model",
-      "recommendedPackIds": ["h3_common"],
+      "recommendedPackIds": [
+        "h3_common"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -2986,7 +3747,9 @@
           "slotId": "singularity_v1_3_dit",
           "labelZh": "Singularity v1.3 底模",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"]
+          "anyOfFilenames": [
+            "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"
+          ]
         }
       ]
     },
@@ -2994,7 +3757,10 @@
       "id": "codec_opsd_ref2va",
       "nameZh": "CodecOPSD Ref2VA 4 步压缩参考",
       "nameEn": "CodecOPSD Ref2VA 4-Step Compressed",
-      "recommendedPackIds": ["h3_common", "codec_opsd_ref2va"],
+      "recommendedPackIds": [
+        "h3_common",
+        "codec_opsd_ref2va"
+      ],
       "requirementGroups": [
         {
           "slotId": "h3_text_encoder",
@@ -3019,7 +3785,9 @@
           "slotId": "codec_opsd_ref2va_dit",
           "labelZh": "CodecOPSD Ref2VA 底模",
           "targetSubdir": "diffusion_models",
-          "anyOfFilenames": ["codec_opsd_h3_ref2va_4step_int8.safetensors"]
+          "anyOfFilenames": [
+            "codec_opsd_h3_ref2va_4step_int8.safetensors"
+          ]
         }
       ]
     },
@@ -3027,13 +3795,17 @@
       "id": "taomate_refvsr",
       "nameZh": "TaoMate-RefVSR 潜空间参考超分",
       "nameEn": "TaoMate-RefVSR Latent Video Upscaler",
-      "recommendedPackIds": ["taomate_refvsr"],
+      "recommendedPackIds": [
+        "taomate_refvsr"
+      ],
       "requirementGroups": [
         {
           "slotId": "taomate_refvsr_model",
           "labelZh": "TaoMate-RefVSR 放大器权重",
           "targetSubdir": "latent_upscale_models",
-          "anyOfFilenames": ["taomate_refvsr_upsampler.safetensors"]
+          "anyOfFilenames": [
+            "taomate_refvsr_upsampler.safetensors"
+          ]
         }
       ]
     }

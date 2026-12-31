@@ -1,0 +1,21 @@
+{
+  "apiVersion": 1,
+  "id": "directcut.crt-phosphor",
+  "version": "1.0.0",
+  "name": "CRT Phosphor",
+  "description": "Apply the declarative CRT phosphor effect package to a visual clip.",
+  "permissions": ["effects.write"],
+  "action": {
+    "id": "apply",
+    "tool": "manage_fx_packages",
+    "arguments": { "action": "apply", "package_id": "directcut.crt-phosphor" }
+  },
+  "inputSchema": {
+    "type": "object",
+    "required": ["clip_id"],
+    "properties": {
+      "clip_id": { "type": "string", "path": "/clip_id", "minLength": 1, "maxLength": 160 },
+      "intensity": { "type": "number", "path": "/intensity", "minimum": 0, "maximum": 1 }
+    }
+  }
+}

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -86,6 +87,8 @@ struct FaceBox {
     double w = 0.0;
     double h = 0.0;
     double score = 0.0;
+    std::array<double, 10> landmarks{}; // right eye, left eye, nose, right mouth, left mouth (normalized xy)
+    bool has_landmarks = false;
 };
 
 struct ClipSample {
@@ -440,7 +443,7 @@ struct ModelBundleFile {
 
 struct BuiltinModelSpec {
     std::string id;
-    std::string kind;        // "sherpa_asr" | "whisper" | "face_onnx" | "vision_onnx" | "aesthetic_onnx" | "vad_onnx" | "matting_onnx" | "interactive_matte_onnx" | "stem_onnx" | "tts_onnx" | "tts_clone_onnx"
+    std::string kind;        // "sherpa_asr" | "whisper" | "face_onnx" | "identity_onnx" | "speaker_embedding_onnx" | "vision_onnx" | "aesthetic_onnx" | "vad_onnx" | "matting_onnx" | "interactive_matte_onnx" | "stem_onnx" | "tts_onnx" | "tts_clone_onnx"
     std::string filename;
     std::string display_name;
     std::string hf_path;     // relative path under huggingface.co / hf-mirror.com, OR direct https:// URL
@@ -609,6 +612,26 @@ bool detect_faces_onnx_yunet(
     uint32_t height,
     const std::string& model_path,
     std::vector<FaceBox>& out_boxes,
+    bool& out_executed
+);
+
+/// Runs OpenCV Zoo SFace on a YuNet five-landmark aligned 112x112 crop and returns an L2-normalized identity embedding.
+bool run_sface_identity_onnx(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    const FaceBox& face,
+    const std::string& model_path,
+    std::vector<float>& out_embedding,
+    bool& out_executed
+);
+
+/// Computes Kaldi-style 80-bin Fbank features with global mean normalization and runs a 3D-Speaker/WeSpeaker ONNX model.
+bool run_speaker_embedding_onnx(
+    const float* samples_16k,
+    size_t sample_count,
+    const std::string& model_path,
+    std::vector<float>& out_embedding,
     bool& out_executed
 );
 

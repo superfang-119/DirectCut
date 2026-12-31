@@ -20,6 +20,8 @@ import type {
   TelaHardwareStatus,
   WorkspaceMode
 } from '../studio/studioTypes'
+import { isVideoPath } from '../studio/studioTypes'
+import { rememberVideoAssetImport } from '../studio/generationPersistenceModel'
 import type { NotificationLevel } from '../shell/NotificationCenter'
 import type { ShellStageId, ShellSubModeId } from '../shell/stages'
 
@@ -101,6 +103,7 @@ export function useStudioWorkspace({
   const [showGenModal, setShowGenModal] = useState(false)
 
   const loadingRef = useRef(false)
+  const canvasGraphRequestRef = useRef(0)
   const pollInFlightRef = useRef(false)
   const prevDoneCountRef = useRef(0)
   const lastQueueSigRef = useRef('')
@@ -161,8 +164,19 @@ export function useStudioWorkspace({
     if (jqRes?.ok && jqRes.data?.livePreview) setLivePreview(jqRes.data.livePreview)
   }, [editOnlyMode])
 
+  const lastHwRefreshAtRef = useRef(0)
+  const sweepInFlightRef = useRef(false)
+  const sweptVideoPathsRef = useRef<Set<string>>(new Set())
+  const sweepAttemptsRef = useRef<Map<string, number>>(new Map())
+  const sweepRetryTimerRef = useRef<number | null>(null)
+
+  useEffect(() => () => {
+    if (sweepRetryTimerRef.current !== null) window.clearTimeout(sweepRetryTimerRef.current)
+  }, [])
+
   const refreshHardware = useCallback(async () => {
     if (editOnlyMode) return
+    lastHwRefreshAtRef.current = Date.now()
     const [telaSt, ba] = await Promise.all([
       refreshTelaStatus(),
       window.directStudio?.discoverByoaAgents?.().catch(() => [])
@@ -174,11 +188,12 @@ export function useStudioWorkspace({
     }
   }, [editOnlyMode, refreshTelaStatus])
 
-  const refreshCanvasGraph = useCallback(async (autoLayout = false): Promise<StudioCanvasGraph | null> => {
+  const refreshCanvasGraph = useCallback(async (autoLayout = false, autoSync = true): Promise<StudioCanvasGraph | null> => {
     if (editOnlyMode || !window.directStudio?.callTool) return null
+    const requestId = ++canvasGraphRequestRef.current
     const r = await window.directStudio
       .callTool<StudioCanvasGraph & { ok?: boolean }>('get_canvas_graph', {
-        autoSync: true,
+        autoSync,
         autoLayout
       })
       .catch(() => null)
@@ -192,7 +207,7 @@ export function useStudioWorkspace({
       undoDepth: r.data.undoDepth,
       redoDepth: r.data.redoDepth
     }
-    setCanvasGraph(nextGraph)
+    if (requestId === canvasGraphRequestRef.current) setCanvasGraph(nextGraph)
     return nextGraph
   }, [editOnlyMode])
 
@@ -215,6 +230,8 @@ export function useStudioWorkspace({
     (activeStage === 'assets' ||
       activeStage === 'compose' ||
       activeStage === 'produce' ||
+      activeStage === 'image' ||
+      activeStage === 'video' ||
       activeSubMode === 'mode-adapt' ||
       activeSubMode === 'mode-localization' ||
       activeSubMode === 'mode-share')
@@ -225,20 +242,126 @@ export function useStudioWorkspace({
     }
   }, [ensureStudioLoaded, needsAiRuntime, studioLoaded])
 
-  // Keep studio shots/takes fresh when switching across Produce / Edit / Deliver once initialized (zero Tela probing)
+  // Keep studio shots/takes/assets fresh when switching across pages once initialized (zero Tela probing)
   useEffect(() => {
     if (!studioLoaded || editOnlyMode) return
-    if (activeStage === 'produce' || activeStage === 'edit' || activeStage === 'deliver') {
+    if (
+      activeStage === 'produce' ||
+      activeStage === 'compose' ||
+      activeStage === 'edit' ||
+      activeStage === 'deliver' ||
+      activeStage === 'image' ||
+      activeStage === 'video' ||
+      activeStage === 'assets'
+    ) {
       void refreshState()
     }
-  }, [activeStage, activeSubMode, editOnlyMode, refreshState, studioLoaded])
+    if (activeStage === 'image' || activeStage === 'video' || activeStage === 'assets') {
+      void refreshTelaStatus()
+      if (Date.now() - lastHwRefreshAtRef.current > 15000) {
+        void refreshHardware()
+      }
+    }
+  }, [activeStage, activeSubMode, editOnlyMode, refreshHardware, refreshState, refreshTelaStatus, studioLoaded])
+
+  // Global Tela config broadcast: adopt/setConfig from any page immediately refreshes every open AI page
+  useEffect(() => {
+    if (editOnlyMode) return
+    const off = window.directCut?.tela?.onConfigChanged?.((st) => {
+      if (!st) return
+      setTelaStatus(st)
+      if (st.queue) setTelaQueue(st.queue)
+      void refreshHardware()
+      if (st.configured) void refreshState()
+    })
+    const onFocus = () => {
+      void refreshTelaStatus()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      off?.()
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [editOnlyMode, refreshHardware, refreshState, refreshTelaStatus])
+
+  // Bridge generated video takes into Studio assets. Successful imports are remembered so
+  // deleting an asset never re-imports it; failed imports receive a bounded retry instead.
+  useEffect(() => {
+    if (!studioLoaded || editOnlyMode || sweepInFlightRef.current || !window.directStudio?.callTool) return
+    const curShots = studioState?.project?.shots || []
+    const curAssets = studioState?.project?.assets || []
+    const existingPaths = new Set(curAssets.map((a) => String(a.filePath || '').toLowerCase()))
+    const missing = new Map<string, { path: string; name: string; prompt: string; tags: string[] }>()
+    for (const shot of curShots) {
+      if (shot.mode === 'image' || shot.mode === 'upscale_only') continue
+      for (const take of shot.takes || []) {
+        const p = String(take.outputPath || '').trim()
+        if (!p || !isVideoPath(p)) continue
+        const low = p.toLowerCase()
+        const attempts = sweepAttemptsRef.current.get(low) || 0
+        if (attempts >= 3 || existingPaths.has(low) || sweptVideoPathsRef.current.has(low) || missing.has(low)) continue
+        missing.set(low, {
+          path: p,
+          name: `${shot.code ? `${shot.code}_` : ''}${shot.title || 'Video'}_${take.tier || 'take'}.mp4`,
+          prompt: shot.prompt || '',
+          tags: ['ai-generated', 'video-generation', `take:${take.id || ''}`, ...(take.wallSec > 0 ? [`wall:${take.wallSec.toFixed(2)}s`] : [])]
+        })
+      }
+    }
+    if (missing.size === 0) return
+    sweepInFlightRef.current = true
+    const list = [...missing.values()]
+    void (async () => {
+      let shouldRetry = false
+      let importedAny = false
+      for (const item of list) {
+        const key = item.path.toLowerCase()
+        try {
+          const r = await window.directStudio?.callTool('import_asset', {
+            path: item.path,
+            kind: 'scene',
+            name: item.name,
+            prompt: item.prompt,
+            tags: item.tags
+          })
+          if (r?.ok) {
+            rememberVideoAssetImport(sweptVideoPathsRef.current, item.path, true)
+            sweepAttemptsRef.current.delete(key)
+            importedAny = true
+          } else {
+            throw new Error(r?.error || 'import_asset failed')
+          }
+        } catch (error) {
+          const attempts = (sweepAttemptsRef.current.get(key) || 0) + 1
+          sweepAttemptsRef.current.set(key, attempts)
+          shouldRetry = shouldRetry || attempts < 3
+          if (attempts >= 3) {
+            onNotify(
+              `${zh ? '生成视频入库失败' : 'Generated video import failed'}: ${item.name} (${error instanceof Error ? error.message : String(error)})`,
+              'error'
+            )
+          }
+        }
+      }
+      if (importedAny) await refreshState()
+      if (shouldRetry && sweepRetryTimerRef.current === null) {
+        sweepRetryTimerRef.current = window.setTimeout(() => {
+          sweepRetryTimerRef.current = null
+          void refreshState()
+        }, 1500)
+      }
+      sweepInFlightRef.current = false
+    })().catch(() => {
+      sweepInFlightRef.current = false
+    })
+  }, [editOnlyMode, onNotify, refreshState, studioLoaded, studioState, zh])
 
   // Refresh canvas DAG when entering infinite canvas
   useEffect(() => {
-    if (activeSubMode === 'mode-canvas' && studioLoaded && !canvasGraph) {
+    if (activeSubMode === 'mode-canvas' && studioLoaded) {
       void refreshCanvasGraph(false)
     }
-  }, [activeSubMode, canvasGraph, refreshCanvasGraph, studioLoaded])
+  }, [activeSubMode, refreshCanvasGraph, studioLoaded])
 
   // Poll studio render job queue ONLY while jobs are actively queued/running (never in edit-only mode)
   const hasActiveJobs = busy || jobs.some((j) => j.status === 'running' || j.status === 'queued')
@@ -253,7 +376,7 @@ export function useStudioWorkspace({
           if (!r?.ok || !r.data) return
           if (r.data.jobs) {
             const nextJobs = r.data.jobs
-            const sig = nextJobs.map((j) => `${j.jobId}:${j.status}:${j.wallSec}`).join('|')
+            const sig = nextJobs.map((j) => `${j.jobId}:${j.status}:${j.wallSec}:${j.servedVia || ''}`).join('|')
             const doneCount = nextJobs.filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled').length
             const stillActive = nextJobs.some((j) => j.status === 'running' || j.status === 'queued')
             const completedMore = doneCount > prevDoneCountRef.current
@@ -312,6 +435,33 @@ export function useStudioWorkspace({
           return null
         }
         if (tool === 'set_ui_state' || tool === 'set_studio_ui') {
+          const returnedUi = (r.data as { uiState?: Partial<NonNullable<StudioStateSnapshot['uiState']>> } | undefined)?.uiState
+          if (returnedUi && typeof returnedUi === 'object') {
+            setStudioState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    uiState: {
+                      ...(prev.uiState || { viewMode: 'storyboard', selectedShotId: '', selectedAssetId: '', leftTakeId: '', rightTakeId: '' }),
+                      ...returnedUi
+                    }
+                  }
+                : prev
+            )
+          } else if (tool === 'set_studio_ui' && typeof args.selectedAssetId === 'string') {
+            const assetId = args.selectedAssetId
+            setStudioState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    uiState: {
+                      ...(prev.uiState || { viewMode: 'storyboard', selectedShotId: '', selectedAssetId: '', leftTakeId: '', rightTakeId: '' }),
+                      selectedAssetId: assetId
+                    }
+                  }
+                : prev
+            )
+          }
           if (successMsg) onNotify(successMsg, 'info')
           return r.data || ({} as T)
         }

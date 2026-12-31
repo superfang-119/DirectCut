@@ -16,6 +16,7 @@
 
 #include "directcut/room_io.hpp"
 #include "directstudio/prompt_compiler.hpp"
+#include "directstudio/studio_character_consistency.hpp"
 #include "directstudio/studio_providers.hpp"
 #include "directstudio/tela_runtime.hpp"
 
@@ -1184,6 +1185,209 @@ nlohmann::json build_and_write_share_manifest(
     write_atomic_utf8_file(directcut::utf8_to_path(md_path), md_str);
     write_atomic_utf8_file(directcut::utf8_to_path(json_path), manifest.dump(2) + "\n");
     return manifest;
+}
+
+nlohmann::json consistency_lock_presets() {
+    return {
+        {"stylePresets", nlohmann::json::array({
+            {{"id", "cinematic_realism"}, {"labelZh", "电影写实"}, {"labelEn", "Cinematic Realism"}, {"prompt", "Cinematic photorealistic film look, natural skin texture, soft motivated lighting, subtle film grain, shallow depth of field, high detail"}},
+            {{"id", "guofeng_cyber_comic"}, {"labelZh", "国风赛博漫剧"}, {"labelEn", "Guofeng Cyber Comic"}, {"prompt", "Guofeng cyberpunk anime illustration style, crisp clean ink linework, cel shading, stylized flat color blocks, intricate costume motifs"}},
+            {{"id", "korean_webtoon"}, {"labelZh", "韩系网漫"}, {"labelEn", "Korean Webtoon"}, {"prompt", "Polished Korean webtoon art style, clean line art, soft gradient shading, expressive character features, clean color separation"}},
+            {{"id", "3d_anime_render"}, {"labelZh", "3D 动画电影"}, {"labelEn", "3D Animated Feature"}, {"prompt", "Stylized 3D animated feature film render, expressive character proportions, soft global illumination, smooth subsurface scattering, vibrant clean colors"}},
+            {{"id", "watercolor_storybook"}, {"labelZh", "水彩绘本"}, {"labelEn", "Watercolor Storybook"}, {"prompt", "Delicate watercolor storybook illustration, visible paper texture, soft color washes, gentle brush strokes, warm hand-painted atmosphere"}},
+            {{"id", "film_noir_mono"}, {"labelZh", "黑白黑色电影"}, {"labelEn", "Noir Monochrome Film"}, {"prompt", "Classic black and white film noir cinematography, dramatic chiaroscuro shadows, high contrast silver halide grain, atmospheric haze"}}
+        })},
+        {"palettePresets", nlohmann::json::array({
+            {{"id", "teal_orange"}, {"labelZh", "青橙电影色"}, {"labelEn", "Teal & Orange"}, {"prompt", "Color palette anchored in rich teal shadows and warm orange highlights"}},
+            {{"id", "ink_crimson_gold"}, {"labelZh", "墨红鎏金"}, {"labelEn", "Ink Crimson & Gold"}, {"prompt", "Color palette anchored in deep ink black, crimson red accents and warm metallic gold highlights"}},
+            {{"id", "violet_magenta"}, {"labelZh", "紫罗兰洋红"}, {"labelEn", "Violet & Magenta"}, {"prompt", "Color palette anchored in electric violet and neon magenta tones with cool blue accents"}},
+            {{"id", "warm_sunset"}, {"labelZh", "暖金落日"}, {"labelEn", "Warm Sunset Gold"}, {"prompt", "Warm golden hour palette of amber, honey and soft terracotta tones"}},
+            {{"id", "muted_morandi"}, {"labelZh", "低饱和莫兰迪"}, {"labelEn", "Muted Morandi"}, {"prompt", "Low saturation muted Morandi color palette of dusty grey-blue, sage and warm beige"}},
+            {{"id", "forest_earth"}, {"labelZh", "森系大地色"}, {"labelEn", "Forest Earth Tones"}, {"prompt", "Natural forest and earth palette of deep moss green, warm umber and cream highlights"}}
+        })}
+    };
+}
+
+namespace {
+
+std::string preset_prompt_by_id(const nlohmann::json& presets, const char* groupKey, const std::string& id) {
+    if (id.empty() || !presets.is_object() || !presets.contains(groupKey) || !presets.at(groupKey).is_array()) return "";
+    for (const auto& item : presets.at(groupKey)) {
+        if (item.value("id", std::string()) == id) return item.value("prompt", std::string());
+    }
+    return "";
+}
+
+std::string trim_lock_str(std::string s) {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+} // namespace
+
+nlohmann::json normalize_consistency_lock(const nlohmann::json& raw) {
+    const nlohmann::json src = raw.is_object() ? raw : nlohmann::json::object();
+    nlohmann::json char_ids = nlohmann::json::array();
+    if (src.contains("characterIds") && src.at("characterIds").is_array()) {
+        std::set<std::string> seen;
+        for (const auto& v : src.at("characterIds")) {
+            if (v.is_string()) {
+                const std::string id = trim_lock_str(v.get<std::string>());
+                if (!id.empty() && seen.insert(id).second) char_ids.push_back(id);
+            }
+        }
+    }
+    nlohmann::json vb = nlohmann::json::object();
+    if (src.contains("voiceBindings") && src.at("voiceBindings").is_object()) {
+        for (auto it = src.at("voiceBindings").begin(); it != src.at("voiceBindings").end(); ++it) {
+            if (it.value().is_string() && !trim_lock_str(it.value().get<std::string>()).empty()) {
+                vb[it.key()] = trim_lock_str(it.value().get<std::string>());
+            }
+        }
+    }
+    nlohmann::json cp = nlohmann::json::object();
+    if (src.contains("characterPrompts") && src.at("characterPrompts").is_object()) {
+        for (auto it = src.at("characterPrompts").begin(); it != src.at("characterPrompts").end(); ++it) {
+            if (it.value().is_string()) cp[it.key()] = it.value().get<std::string>();
+        }
+    }
+    return {
+        {"locked", src.value("locked", false)},
+        {"characterIds", char_ids},
+        {"stylePreset", trim_lock_str(src.value("stylePreset", std::string()))},
+        {"palettePreset", trim_lock_str(src.value("palettePreset", std::string()))},
+        {"stylePrompt", trim_lock_str(src.value("stylePrompt", std::string()))},
+        {"voiceBindings", vb},
+        {"characterPrompts", cp}
+    };
+}
+
+StudioShot apply_consistency_lock_to_shot(const StudioShot& shot, const StudioProject& proj) {
+    if (!proj.extra_fields.is_object() || !proj.extra_fields.contains("consistencyLock")) return shot;
+    const nlohmann::json lock = normalize_consistency_lock(proj.extra_fields.at("consistencyLock"));
+    if (!lock.value("locked", false)) return shot;
+
+    StudioShot out = shot;
+    const nlohmann::json presets = consistency_lock_presets();
+    std::vector<std::string> parts;
+    const std::string sp = preset_prompt_by_id(presets, "stylePresets", lock.value("stylePreset", std::string()));
+    const std::string pp = preset_prompt_by_id(presets, "palettePresets", lock.value("palettePreset", std::string()));
+    if (!sp.empty()) parts.push_back(sp);
+    if (!pp.empty()) parts.push_back(pp);
+    const std::string customSp = trim_lock_str(lock.value("stylePrompt", std::string()));
+    if (!customSp.empty()) parts.push_back(customSp);
+
+    const auto resolution = resolve_character_consistency(shot, proj);
+    for (const auto& binding : resolution.bindings) {
+        std::string desc = trim_lock_str(binding.identity_prompt);
+        if (desc.size() > 600) desc = desc.substr(0, 600);
+        if (!desc.empty()) parts.push_back("Recurring character appearance anchor: " + desc);
+    }
+
+    std::ostringstream suffix;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) suffix << ". ";
+        suffix << parts[i];
+    }
+    const std::string suffix_str = suffix.str();
+    if (!suffix_str.empty()) {
+        std::string base_p = trim_lock_str(out.prompt);
+        if (!base_p.empty() && (base_p.back() == '.' || base_p.back() == ',')) base_p.pop_back();
+        out.prompt = base_p.empty() ? suffix_str : (base_p + ". " + suffix_str);
+    }
+
+    const bool inject_refs =
+        (out.mode == ShotMode::Ref2VA) ||
+        (out.mode == ShotMode::Image && out.image_task == "t2i" &&
+         (out.image_model.find("ref2va") != std::string::npos || out.image_model.find("omniref") != std::string::npos));
+    if (inject_refs) {
+        for (const auto& binding : resolution.bindings) {
+            for (const auto& ref : binding.refs) {
+                const bool already = std::any_of(out.refs.begin(), out.refs.end(), [&](const ShotRefBinding& existing) {
+                    return existing.asset_id == ref.asset_id && existing.role == ref.role;
+                });
+                if (!already) out.refs.push_back(ref);
+            }
+        }
+    }
+
+    if (!out.speaker.empty() && lock.contains("voiceBindings") && lock.at("voiceBindings").is_object()) {
+        std::string v = lock.at("voiceBindings").value(out.speaker, std::string());
+        if (v.empty()) {
+            std::string target_low = out.speaker;
+            std::transform(target_low.begin(), target_low.end(), target_low.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            for (auto it = lock.at("voiceBindings").begin(); it != lock.at("voiceBindings").end(); ++it) {
+                std::string k = it.key();
+                std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (k == target_low && it.value().is_string()) {
+                    v = it.value().get<std::string>();
+                    break;
+                }
+            }
+        }
+        if (!v.empty()) {
+            if (!out.extra_fields.is_object()) out.extra_fields = nlohmann::json::object();
+            out.extra_fields["lockedVoiceId"] = v;
+            out.extra_fields["voiceId"] = v;
+        }
+    }
+
+    if (!out.extra_fields.is_object()) out.extra_fields = nlohmann::json::object();
+    nlohmann::json resolved = nlohmann::json::array();
+    for (const auto& binding : resolution.bindings) resolved.push_back(to_json(binding));
+    out.extra_fields["resolvedCharacterBindings"] = std::move(resolved);
+    out.extra_fields["legacyCharacterFallback"] = resolution.legacy_fallback;
+    out.extra_fields["characterResolutionFindings"] = resolution.findings;
+    out.extra_fields["consistencyLockApplied"] = true;
+    return out;
+}
+
+nlohmann::json preview_consistency_lock(const nlohmann::json& args, const StudioProject& proj) {
+    StudioProject tmp = proj;
+    nlohmann::json merged = proj.extra_fields.is_object() ? proj.extra_fields.value("consistencyLock", nlohmann::json::object()) : nlohmann::json::object();
+    if (!merged.is_object()) merged = nlohmann::json::object();
+    for (const char* key : {"locked", "characterIds", "stylePreset", "palettePreset", "stylePrompt", "voiceBindings", "characterPrompts"}) {
+        if (args.contains(key)) merged[key] = args.at(key);
+    }
+    const nlohmann::json norm = normalize_consistency_lock(merged);
+    tmp.extra_fields["consistencyLock"] = norm;
+
+    StudioShot base;
+    const std::string shot_id = args.value("shotId", std::string());
+    if (!shot_id.empty()) {
+        const auto* found = proj.find_shot(shot_id);
+        if (!found) return {{"ok", false}, {"error", "Shot not found: " + shot_id}};
+        base = *found;
+    } else {
+        base.mode = parse_shot_mode(args.value("mode", std::string("t2va"))).value_or(ShotMode::T2VA);
+        base.prompt = args.value("prompt", std::string("A quiet street in morning light, gentle camera push forward"));
+        base.speaker = args.value("speaker", std::string());
+        base.image_model = args.value("imageModel", std::string("ideogram_4_6"));
+        base.image_task = args.value("task", std::string("t2i"));
+        base.mode = (base.mode == ShotMode::Image) ? ShotMode::Image : base.mode;
+    }
+    if (args.contains("prompt") && args.at("prompt").is_string() && !shot_id.empty()) {
+        base.prompt = args.at("prompt").get<std::string>();
+    }
+    const StudioShot applied = apply_consistency_lock_to_shot(base, tmp);
+    nlohmann::json ref_ids = nlohmann::json::array();
+    for (const auto& b : applied.refs) ref_ids.push_back(b.asset_id);
+    const auto budget = character_reference_budget(applied, tmp);
+    return {
+        {"ok", true},
+        {"lock", norm},
+        {"effectivePrompt", applied.prompt},
+        {"promptInjected", applied.prompt != base.prompt},
+        {"refAssetIds", ref_ids},
+        {"refsAdded", static_cast<int>(applied.refs.size() - base.refs.size())},
+        {"resolvedBindings", applied.extra_fields.value("resolvedCharacterBindings", nlohmann::json::array())},
+        {"resolutionFindings", applied.extra_fields.value("characterResolutionFindings", nlohmann::json::array())},
+        {"referenceBudget", budget},
+        {"legacyFallback", applied.extra_fields.value("legacyCharacterFallback", false)},
+        {"lockedVoiceId", applied.extra_fields.value("lockedVoiceId", std::string())}
+    };
 }
 
 } // namespace directstudio

@@ -13,6 +13,7 @@ import {
   type StudioCanvasGraph,
   type StudioCanvasNode,
   type StudioShot,
+  type StudioStateSnapshot,
   type StudioSubtitleCue,
   type TelaHardwareStatus
 } from '../studioTypes'
@@ -41,6 +42,8 @@ import {
   type QuickSpawnItem
 } from './canvas/canvasPortsAndLayout'
 import type { DraftConnectionState } from './canvas/SemanticEdgesLayer'
+import { calculateCanvasFitViewport } from './canvas/canvasViewportModel'
+import type { CanvasAuditFinding, CanvasAuditReport } from './canvas/canvasAuditModel'
 import { ReactFlowCanvas, type CanvasNodePositionUpdate, type DirectCutFlowEdge, type DirectCutFlowNodeChanges } from './canvas/ReactFlowCanvas'
 import { CanvasRichNodeCard, type CanvasTimelineSummary } from './canvas/CanvasRichNodeCard'
 import { QuickConnectMenu } from './canvas/QuickConnectMenu'
@@ -53,9 +56,12 @@ import {
   type CanvasContextMenuItem,
   type CanvasPageTab
 } from './canvas/CanvasFloatingBars'
+import { CanvasConsistencyControl } from './canvas/CanvasConsistencyControl'
+import { CanvasDocumentsControl } from './canvas/CanvasDocumentsControl'
 import { NodeParamDock } from './canvas/NodeParamDock'
 import { CanvasRunReviewModal, type CanvasRunReviewConfirmPayload } from './canvas/CanvasRunReviewModal'
 import { CanvasRecoveryBar } from './canvas/CanvasRecoveryBar'
+import { ScriptBreakdownModal } from './ScriptBreakdownModal'
 import { PromptTextarea } from '../../components/PromptInput'
 import { computeCanvasPasteOffset, createCanvasClipboard } from './canvas/canvasInteractionModel'
 import {
@@ -76,7 +82,7 @@ interface CanvasStudioViewProps {
   jobs?: RenderJob[]
   hwStatus?: TelaHardwareStatus | null
   busy: boolean
-  onRefreshGraph: (autoLayout?: boolean) => Promise<StudioCanvasGraph | null | void>
+  onRefreshGraph: (autoLayout?: boolean, autoSync?: boolean) => Promise<StudioCanvasGraph | null | void>
   onMutateGraph: (ops: Record<string, unknown>, expectedRevision?: number, quiet?: boolean) => Promise<boolean>
   onPasteNodes: (ops: Record<string, unknown>, expectedRevision?: number) => Promise<string[]>
   onOpenShot: (shotId: string) => void
@@ -91,7 +97,7 @@ interface CanvasStudioViewProps {
   onRefineShot?: (shotId: string, tier: QualityTier) => void
   onPushToTimeline?: (mode: 'all' | 'replace_outdated', shotIds?: string[]) => Promise<void>
   onFanoutStage3d?: () => Promise<void>
-  onBranchAb?: (nodeIds: string[]) => Promise<void>
+  onBranchAb?: (nodeIds: string[], videoEngine?: string) => Promise<void>
   onDuplicateNodes?: (nodeIds: string[]) => Promise<void>
   onAlignNodes?: (nodeIds: string[], mode: CanvasAlignMode) => Promise<void>
   onRunShotsBatch?: (shotIds: string[]) => Promise<void>
@@ -217,6 +223,12 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
   const [activePageId, setActivePageId] = useState<string>('all')
   const [localPages, setLocalPages] = useState<CanvasPageTab[]>([])
   const [runReviewRows, setRunReviewRows] = useState<CanvasRunReviewRow[] | null>(null)
+  const [scriptBreakdownOpen, setScriptBreakdownOpen] = useState(false)
+  const [runReviewAudit, setRunReviewAudit] = useState<CanvasAuditReport | null>(null)
+  const [runReviewAuditFailed, setRunReviewAuditFailed] = useState(false)
+  const runReviewTargetIdsRef = useRef<Set<string> | undefined>(undefined)
+  const runReviewShotsRef = useRef<StudioShot[]>([])
+  const runReviewRequestRef = useRef(0)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [minimapVisible, setMinimapVisible] = useState(true)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
@@ -257,6 +269,8 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
   } | null>(null)
 
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const graphRevisionRef = useRef(0)
+  const graphManagedIdsRef = useRef<Set<string>>(new Set())
   const panLiveRef = useRef({ x: 24, y: 24 })
   const zoomLiveRef = useRef(0.92)
   const labelInputRef = useRef<HTMLInputElement | null>(null)
@@ -300,8 +314,16 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
   }, [])
 
   useEffect(() => {
+    const nextRevision = graph?.revision || 0
     const nextNodes = graph?.nodes || []
-    const activeIds = new Set(nextNodes.map((node) => node.id))
+    const nextManagedIds = new Set(nextNodes.map((node) => node.id).filter((id) => id !== 'node_export_master'))
+    const isEmptyProjectGraph = nextNodes.length === 0 || nextNodes.every((node) => node.id === 'node_export_master')
+    const overlapsCurrentProject = Array.from(nextManagedIds).some((id) => graphManagedIdsRef.current.has(id))
+    if (isEmptyProjectGraph || (nextRevision < graphRevisionRef.current && !overlapsCurrentProject)) graphRevisionRef.current = 0
+    if (nextRevision < graphRevisionRef.current) return
+    graphRevisionRef.current = nextRevision
+    graphManagedIdsRef.current = nextManagedIds
+    const activeIds = nextManagedIds
     for (const id of nodeSizeRef.current.keys()) {
       if (!activeIds.has(id)) nodeSizeRef.current.delete(id)
     }
@@ -542,46 +564,62 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
       const viewport = viewportRef.current
       const fittingNodes = targetNodes || nodes
       if (!viewport || fittingNodes.length === 0) {
-        setPan({ x: 24, y: 24 })
-        setZoom(0.92)
+        animateViewportTo(calculateCanvasFitViewport({
+          nodes: [],
+          viewportWidth: viewport?.clientWidth || 800,
+          viewportHeight: viewport?.clientHeight || 560,
+          reservedBottom: 0
+        }), 0)
         return
       }
       const rendered = new Map(
         Array.from(viewport.querySelectorAll<HTMLElement>('.react-flow__node[data-id]')).map((element) => [element.dataset.id || '', element])
       )
-      let minX = Infinity
-      let minY = Infinity
-      let maxX = -Infinity
-      let maxY = -Infinity
-      for (const node of fittingNodes) {
+      viewport.dataset.fitNodeCount = String(fittingNodes.length)
+      const measuredNodes = fittingNodes.map((node) => {
         const element = rendered.get(node.id)
         const measured = nodeSizeRef.current.get(node.id)
-        const width = element?.offsetWidth || measured?.width || node.width || 280
-        const height = element?.offsetHeight || measured?.height || node.height || 180
-        minX = Math.min(minX, node.x)
-        minY = Math.min(minY, node.y)
-        maxX = Math.max(maxX, node.x + width)
-        maxY = Math.max(maxY, node.y + height)
-      }
-      const width = viewport.clientWidth || 800
-      const height = viewport.clientHeight || 560
-      const padding = 56
+        return {
+          id: node.id,
+          x: node.x,
+          y: node.y,
+          width: element?.offsetWidth || measured?.width || node.width || 280,
+          height: element?.offsetHeight || measured?.height || node.height || 180
+        }
+      })
       const dockHeight = selectedNodeIds.length === 1
         ? viewport.querySelector<HTMLElement>('.dc-canvas-param-dock')?.getBoundingClientRect().height || 0
         : 0
-      const availableHeight = Math.max(240, height - dockHeight)
-      const nextZoom = Math.max(0.08, Math.min(maxZoom, Math.min((width - padding * 2) / (maxX - minX), (availableHeight - padding * 2) / (maxY - minY))))
-      animateViewportTo({
-        x: Math.round(width * 0.5 - (minX + maxX) * 0.5 * nextZoom),
-        y: Math.round(availableHeight * 0.46 - (minY + maxY) * 0.5 * nextZoom),
-        zoom: Number(nextZoom.toFixed(3))
+      const fitTarget = calculateCanvasFitViewport({
+        nodes: measuredNodes,
+        viewportWidth: viewport.clientWidth || 800,
+        viewportHeight: viewport.clientHeight || 560,
+        reservedBottom: dockHeight,
+        maxZoom
       })
+      viewport.dataset.fitZoom = String(fitTarget.zoom)
+      animateViewportTo(fitTarget)
     },
     [animateViewportTo, nodes, selectedNodeIds.length]
   )
 
+  const handleFitViewLatest = useCallback(async (maxZoom = 1.2, targetNodes?: StudioCanvasNode[]) => {
+    const refreshed = await onRefreshGraph(false, false)
+    const nextNodes = refreshed?.nodes || targetNodes || nodes
+    if (refreshed) setNodes(nextNodes)
+    window.requestAnimationFrame(() => handleFitView(maxZoom, targetNodes || nextNodes))
+  }, [handleFitView, nodes, onRefreshGraph])
+
   const handleAutoLayout = useCallback(async () => {
     const refreshed = await onRefreshGraph(true)
+    if (!refreshed) return
+    const nextNodes = refreshed.nodes || []
+    setNodes(nextNodes)
+    window.requestAnimationFrame(() => handleFitView(1.2, nextNodes))
+  }, [handleFitView, onRefreshGraph])
+
+  const handleScriptBreakdownApplied = useCallback(async () => {
+    const refreshed = await onRefreshGraph(false)
     if (!refreshed) return
     const nextNodes = refreshed.nodes || []
     setNodes(nextNodes)
@@ -853,41 +891,94 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
   }, [graph?.revision, nodeMap, onPasteNodes])
 
   const handleBranchIds = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], videoEngine?: string) => {
       if (ids.length === 0) return
-      if (onBranchAb) {
+      if (onBranchAb && !videoEngine) {
         await onBranchAb(ids)
+      } else if (videoEngine && onBranchAb) {
+        await onBranchAb(ids, videoEngine)
       } else {
-        await onMutateGraph({ duplicateNodeIds: ids, branchAb: true }, graph?.revision)
+        await onMutateGraph(
+          { duplicateNodeIds: ids, branchAb: true, ...(videoEngine ? { branchEngine: videoEngine } : {}) },
+          graph?.revision,
+          true
+        )
       }
     },
     [graph?.revision, onBranchAb, onMutateGraph]
   )
 
   const handleRunWorkflow = useCallback(
-    (scopeOrIds?: CanvasRunScope | Set<string>) => {
+    async (scopeOrIds?: CanvasRunScope | Set<string>) => {
+      const requestId = ++runReviewRequestRef.current
+      setRunReviewAudit(null)
+      setRunReviewAuditFailed(false)
+      let planNodes = nodes
+      let planEdges = edges
+      let planShots = shots
+      try {
+        const [graphResult, stateResult] = await Promise.all([
+          window.directStudio.callTool<StudioCanvasGraph>('get_canvas_graph', { autoSync: false }),
+          window.directStudio.callTool<StudioStateSnapshot>('get_studio_state', {})
+        ])
+        if (graphResult?.data && stateResult?.data?.project) {
+          planNodes = graphResult.data.nodes || []
+          planEdges = graphResult.data.edges || []
+          planShots = stateResult.data.project.shots || []
+        }
+      } catch {
+      }
+      if (requestId !== runReviewRequestRef.current) return
+
       let targetIds: Set<string> | undefined
       if (scopeOrIds instanceof Set) {
         targetIds = scopeOrIds
       } else if (scopeOrIds === 'stale_only') {
         const staleSet = new Set<string>()
-        for (const n of nodes) {
+        for (const n of planNodes) {
           if (n.kind === 'shot' && Boolean(n.data?.stale)) staleSet.add(n.id)
         }
         targetIds = staleSet
       } else if (scopeOrIds === 'active_branch' || scopeOrIds === undefined) {
-        const { mainShotNodeIds } = analyzeCanvasBranches(nodes, edges)
+        const { mainShotNodeIds } = analyzeCanvasBranches(planNodes, planEdges)
         if (mainShotNodeIds.size > 0) targetIds = mainShotNodeIds
       }
-      const rows = evaluateCanvasRunPlan(nodes, edges, shots, targetIds)
+      runReviewTargetIdsRef.current = targetIds
+      runReviewShotsRef.current = planShots
+      const rows = evaluateCanvasRunPlan(planNodes, planEdges, planShots, targetIds)
       setRunReviewRows(rows)
+      try {
+        const result = await window.directStudio.callTool<{ audit?: CanvasAuditReport }>('get_canvas_graph', {
+          autoSync: false,
+          includeAudit: true,
+          ...(targetIds ? { auditNodeIds: Array.from(targetIds) } : {})
+        })
+        if (!result.ok || !result.data?.audit) throw new Error(result.error || 'Canvas audit unavailable')
+        if (requestId === runReviewRequestRef.current) setRunReviewAudit(result.data.audit)
+      } catch {
+        if (requestId === runReviewRequestRef.current) setRunReviewAuditFailed(true)
+      }
     },
     [edges, nodes, shots]
   )
 
+  const handleFixRunReviewAudit = useCallback(async (finding: CanvasAuditFinding) => {
+    if (finding.fix?.kind === 'disconnect_edge' && finding.edgeId) {
+      await onMutateGraph({ disconnectEdgeIds: [finding.edgeId] }, graph?.revision)
+    } else if (finding.fix?.kind === 'use_auto_engine' && finding.shotId) {
+      await onPatchShot?.(finding.shotId, { videoEngine: 'auto' })
+    } else {
+      return
+    }
+    const targetIds = runReviewTargetIdsRef.current
+    await handleRunWorkflow(targetIds ? new Set(targetIds) : undefined)
+  }, [graph?.revision, handleRunWorkflow, onMutateGraph, onPatchShot])
+
   const handleConfirmRunReview = useCallback(
     async (payload: CanvasRunReviewConfirmPayload) => {
+      ++runReviewRequestRef.current
       setRunReviewRows(null)
+      setRunReviewAudit(null)
       for (const p of payload.patches) {
         await onPatchShot?.(p.shotId, p.patch)
       }
@@ -945,7 +1036,7 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
       }
       if (isMod && e.key === '0') {
         e.preventDefault()
-        handleFitView()
+        void handleFitViewLatest()
         return
       }
       if (e.key === '0' && !e.altKey) {
@@ -985,6 +1076,7 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
     handleDuplicateIds,
     handlePasteClipboard,
     handleFitView,
+    handleFitViewLatest,
     handleZoomAt,
     lightbox,
     nodes,
@@ -1854,7 +1946,7 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
         label: t('canvasCtxFit'),
         icon: 'fit' as StudioIconName,
         shortcut: 'F',
-        onSelect: () => handleFitView()
+        onSelect: () => void handleFitViewLatest()
       }
     ]
   }, [
@@ -1869,6 +1961,7 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
     handleDeleteNodes,
     handleDuplicateIds,
     handleFitView,
+    handleFitViewLatest,
     handlePasteClipboard,
     handleQuickAddNode,
     nodeMap,
@@ -1985,7 +2078,7 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
               className="btn btn-xs uxcp-icon-btn"
               data-testid="btn-canvas-fit"
               disabled={busy}
-              onClick={() => handleFitView()}
+              onClick={() => void handleFitViewLatest()}
               title={t('canvasBtnFitTitle')}
             >
               <StudioIcon name="fit" size={12} />
@@ -2152,7 +2245,7 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
                       else if (n.kind === 'export') void onPushToTimeline?.('all')
                       else if (n.kind === 'stage3d') void onFanoutStage3d?.()
                     }}
-                    onBranchAbNode={(n) => void handleBranchIds([n.id])}
+                    onBranchAbNode={(n, videoEngine) => void handleBranchIds([n.id], videoEngine)}
                     onDuplicateNode={(n) => void handleDuplicateIds([n.id])}
                     onDeleteNode={(n) => void handleDeleteNodes([n.id])}
                     onFanoutStage3d={onFanoutStage3d ? () => void onFanoutStage3d() : undefined}
@@ -2250,6 +2343,12 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
             addLabel={t('canvasPagesAdd')}
             onSelectPage={setActivePageId}
             onAddPage={handleAddCanvasPage}
+            rightExtra={
+              <>
+                <CanvasDocumentsControl graphRevision={graph?.revision} onChanged={async () => { await onRefreshGraph(false) }} onOpenScriptBreakdown={() => setScriptBreakdownOpen(true)} />
+                <CanvasConsistencyControl assets={assets} shots={shots} isZh={isZh} onChanged={async () => { await onRefreshGraph(false) }} />
+              </>
+            }
           />
 
           {/* Floating Bottom Control Bar */}
@@ -2270,7 +2369,7 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
             onRedo={() => void handleRedo()}
             onZoomStep={(delta) => handleZoomAt(zoom + delta)}
             onSetZoom={(nextZoom) => handleZoomAt(nextZoom)}
-            onFitView={() => handleFitView()}
+            onFitView={() => void handleFitViewLatest()}
             onFitSelection={selectedNodeIds.length > 0
               ? () => handleFitView(1.2, nodes.filter((node) => selectedIdSet.has(node.id)))
               : undefined}
@@ -2681,12 +2780,28 @@ const CanvasStudioViewContent: React.FC<CanvasStudioViewProps> = ({
         />
       )}
 
+      <ScriptBreakdownModal
+        open={scriptBreakdownOpen}
+        lang={activeLang}
+        onClose={() => setScriptBreakdownOpen(false)}
+        onApplied={handleScriptBreakdownApplied}
+      />
+
       {runReviewRows && (
         <CanvasRunReviewModal
           rows={runReviewRows}
+          shots={runReviewShotsRef.current}
+          audit={runReviewAudit}
+          auditFailed={runReviewAuditFailed}
           lang={activeLang}
-          onCancel={() => setRunReviewRows(null)}
+          onCancel={() => {
+            ++runReviewRequestRef.current
+            setRunReviewRows(null)
+            setRunReviewAudit(null)
+          }}
           onConfirm={(payload) => void handleConfirmRunReview(payload)}
+          onLocateNode={locateNode}
+          onFixAudit={(finding) => void handleFixRunReviewAudit(finding)}
         />
       )}
     </div>

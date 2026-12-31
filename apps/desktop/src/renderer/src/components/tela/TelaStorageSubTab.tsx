@@ -23,6 +23,7 @@ import {
   taskStateMeta,
   type NetworkFormState
 } from './telaSettingsHelpers'
+import { TelaSettingsDisclosure } from './TelaSettingsDisclosure'
 
 export interface TelaStorageSubTabProps {
   isZh: boolean
@@ -405,6 +406,14 @@ export const TelaStorageSubTab: React.FC<TelaStorageSubTabProps> = React.memo(({
       </div>
 
       {/* 消费级显卡四档显存预设与低显存卸载优化 */}
+      <TelaSettingsDisclosure
+        isZh={isZh}
+        testId="tela-storage-advanced"
+        title={isZh ? '存储与显存高级设置' : 'Storage & VRAM Advanced Settings'}
+        meta={isZh
+          ? `${status?.extraModelDirs.length ?? 0} 个附加目录 · ${status?.runtime?.vramTierPreset ?? 'auto'}`
+          : `${status?.extraModelDirs.length ?? 0} extra dirs · ${status?.runtime?.vramTierPreset ?? 'auto'}`}
+      >
       <div className="settings-section" data-testid="tela-vram-tier-section" style={{ gap: 9 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div className="section-label" style={{ margin: 0 }}>
@@ -625,10 +634,16 @@ export const TelaStorageSubTab: React.FC<TelaStorageSubTabProps> = React.memo(({
           </div>
         )}
       </div>
+      </TelaSettingsDisclosure>
 
       {/* 网络与下载引擎配置 */}
       {networkForm && (
-        <div className="settings-section" style={{ gap: 10 }}>
+        <TelaSettingsDisclosure
+          isZh={isZh}
+          testId="tela-network-settings"
+          title={isZh ? '下载源、网络代理与安全阈值' : 'Download Sources, Proxy & Safety Threshold'}
+          meta={isZh ? '仅在需要改下载源或代理时展开' : 'Expand to change sources, proxy or safety limits'}
+        >
           <div className="section-label" style={{ margin: 0 }}>
             {isZh ? '下载源、网络代理与安全阈值' : 'Download Sources, Proxy & Safety Threshold'}
           </div>
@@ -905,7 +920,7 @@ export const TelaStorageSubTab: React.FC<TelaStorageSubTabProps> = React.memo(({
               </span>
             </button>
           </div>
-        </div>
+        </TelaSettingsDisclosure>
       )}
 
       {/* 实时下载队列面板 */}

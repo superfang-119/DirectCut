@@ -42,6 +42,8 @@ registerHooks({
 
 const dlMod = await import('../telaDownloadEngine')
 const mgrMod = await import('../telaEngineManager')
+const typesMod = await import('../../shared/telaEngineTypes')
+const { buildTelaCudaRecommendation, normalizeModelResidencyPrefs } = typesMod
 
 const {
   TelaDownloadEngine,
@@ -55,6 +57,7 @@ const {
   TelaEngineManager,
   compareSemver,
   extractZipSafe,
+  parseCudaEnvFromNvidiaSmiOutput,
   parseCudaVariantFromNvidiaSmiOutput,
   recommendQuantVariantForGpu,
   selectPackVariant
@@ -185,8 +188,8 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
     assert.equal(raw.schemaVersion, 1)
     assert.ok(raw.catalogVersion.length > 0)
     assert.ok(raw.updatedAt.length > 0)
-    assert.equal(raw.minTelaVersion, '0.5.23')
-    assert.equal(raw.recommendedTelaVersion, '0.5.26')
+    assert.equal(raw.minTelaVersion, '0.6.1')
+    assert.equal(raw.recommendedTelaVersion, '0.6.1')
     assert.equal(raw.telaLicense.id, 'BUSL-1.1')
 
     // 校验下载镜像模板
@@ -195,15 +198,15 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
     assert.equal(raw.downloadMirrors.huggingface.official.baseUrl, 'https://huggingface.co')
     assert.ok(raw.downloadMirrors.huggingface.mirrors.some((m) => m.baseUrl === 'https://hf-mirror.com'))
 
-    // 校验 5 个内置稳定版 Tela 元数据（v0.5.26 置顶推荐，保留 v0.5.25/v0.5.24/v0.5.23/v0.5.22）
+    // 校验内置 Tela 元数据（v0.6.1 置顶推荐且为最低支持版本，保留 v0.5.26 等历史版本供手动选择）
     const releaseVers = raw.telaReleases.map((r) => r.version)
-    assert.deepEqual(releaseVers, ['0.5.26', '0.5.25', '0.5.24', '0.5.23', '0.5.22'])
+    assert.deepEqual(releaseVers, ['0.6.1', '0.5.26', '0.5.25', '0.5.24', '0.5.23', '0.5.22'])
     assert.equal(raw.telaReleases[0]?.recommended, true)
     assert.equal(raw.telaReleases[1]?.recommended, false)
-    assert.equal(raw.telaReleases[0]?.assets.cu128?.approxBytes, 610860259)
-    assert.equal(raw.telaReleases[0]?.assets.cu128?.w4a4ApproxBytes, 46647808)
-    assert.equal(raw.telaReleases[0]?.assets.cu134?.approxBytes, 485257715)
-    assert.equal(raw.telaReleases[0]?.assets.cu134?.w4a4ApproxBytes, 37351424)
+    assert.equal(raw.telaReleases[0]?.assets.cu128?.approxBytes, 611104359)
+    assert.equal(raw.telaReleases[0]?.assets.cu128?.w4a4ApproxBytes, 46533632)
+    assert.equal(raw.telaReleases[0]?.assets.cu134?.approxBytes, 485543112)
+    assert.equal(raw.telaReleases[0]?.assets.cu134?.w4a4ApproxBytes, 37256704)
     for (const rel of raw.telaReleases) {
       assert.equal(rel.license.id, 'BUSL-1.1')
       assert.equal(rel.checksumsAsset, 'SHA256SUMS.txt')
@@ -539,7 +542,11 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
         expectedSha256: expectedSha,
         allowLocalhost: true
       })
-      await new Promise((r) => setTimeout(r, 80))
+      const pauseReadyDeadline = Date.now() + 2000
+      while (!existsSync(`${pausePath}.part`) && Date.now() < pauseReadyDeadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(existsSync(`${pausePath}.part`), true, '暂停前必须已进入下载并创建 .part')
       assert.equal(engine.pauseTask(tPause.id), true)
       const pausedState = await engine.waitForTask(tPause.id)
       assert.equal(pausedState.state, 'paused')
@@ -777,8 +784,8 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
 
       const snap = mgr.getStatusSnapshot()
       assert.equal(snap.configured, true)
-      assert.equal(snap.meetsMinVersion, true)
-      assert.equal(snap.updateAvailable, true, '当前为 0.5.23 而推荐版为 0.5.24，应提示存在更新')
+      assert.equal(snap.meetsMinVersion, false, '最低支持版本升至 0.6.1 后，历史接管版本 0.5.23 应如实标记低于最低要求')
+      assert.equal(snap.updateAvailable, true, '当前为 0.5.23 而推荐版高于 0.6.1，应提示存在更新')
 
       // 卸载接管版本绝不能删除用户原始外部文件
       const un = mgr.uninstallTelaVersion(adopted.entry!.id)
@@ -1316,11 +1323,12 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
       assert.ok(refreshed.updatedModelFiles >= 1)
 
       const versions = await mgr.listTelaVersions({ refreshRemote: false })
-      assert.equal(versions[0]?.version, '0.5.27')
+      assert.equal(versions[0]?.version, '0.6.1', '最低支持版本升至 0.6.1 后，mock 的 0.5.27 不能顶掉当前置顶基线')
       assert.equal(versions[0]?.recommended, true)
+      assert.equal(versions.find((v) => v.version === '0.5.27')?.minSupported, false, 'mock 的 0.5.27 应标记为低于最低要求')
 
       const cat = mgr.getCatalog()
-      assert.equal(cat.recommendedTelaVersion, '0.5.27')
+      assert.equal(cat.recommendedTelaVersion, '0.6.1', '低于最低支持的远端 0.5.27 不得改写推荐版本')
       const taehPack = cat.modelPacks.find((p) => p.id === 'taeh3_preview')!
       assert.equal(taehPack.variants.default.files[0]?.sha256, taeh3LfsSha)
       assert.equal(taehPack.variants.default.files[0]?.approxBytes, 10999888)
@@ -1519,5 +1527,168 @@ describe('DirectCut v2.0.0 阶段 1.7：Tela 引擎与模型管理下载引擎',
     const r572Out = '| NVIDIA-SMI 572.16  Driver Version: 572.16  CUDA Version: 12.8 |'
     assert.equal(parseCudaVariantFromNvidiaSmiOutput(r572Out), 'cu128')
     assert.equal(parseCudaVariantFromNvidiaSmiOutput(''), null)
+  })
+
+  it('15) 驱动级 CUDA 构建推荐矩阵：cu128/cu134 分档、旧驱动告警、资产缺失回退与 nvidia-smi 字段提取', () => {
+    const env1 = parseCudaEnvFromNvidiaSmiOutput('| NVIDIA-SMI 616.64  KMD Version: 616.64  CUDA UMD Version: 13.4 |')
+    assert.deepEqual(env1, { driverVersion: '616.64', maxCudaVersion: '13.4', variant: 'cu134' })
+    const env2 = parseCudaEnvFromNvidiaSmiOutput('| NVIDIA-SMI 572.16  Driver Version: 572.16  CUDA Version: 12.8 |')
+    assert.deepEqual(env2, { driverVersion: '572.16', maxCudaVersion: '12.8', variant: 'cu128' })
+    assert.deepEqual(parseCudaEnvFromNvidiaSmiOutput(''), { driverVersion: '', maxCudaVersion: '', variant: null })
+
+    const both = { cu128: true, cu134: true }
+    const r616 = buildTelaCudaRecommendation({ driverVersion: '616.64', maxCudaVersion: '13.4', availableVariants: both })
+    assert.equal(r616.variant, 'cu134')
+    assert.equal(r616.l2HintsAvailable, true)
+    assert.equal(r616.source, 'driver')
+
+    const r575 = buildTelaCudaRecommendation({ driverVersion: '575.51', maxCudaVersion: '12.9', availableVariants: both })
+    assert.equal(r575.variant, 'cu128')
+    assert.equal(r575.supportsCu134, false)
+    assert.equal(r575.driverTooOldForCu128, false)
+
+    const assetFallback = buildTelaCudaRecommendation({
+      driverVersion: '616.64',
+      availableVariants: { cu128: true, cu134: false }
+    })
+    assert.equal(assetFallback.variant, 'cu128')
+    assert.equal(assetFallback.hostPreferredVariant, 'cu134')
+    assert.equal(assetFallback.assetFallback, true)
+
+    const oldDriver = buildTelaCudaRecommendation({ driverVersion: '531.79', maxCudaVersion: '12.1', availableVariants: both })
+    assert.equal(oldDriver.variant, 'cu128')
+    assert.equal(oldDriver.driverTooOldForCu128, true)
+    assert.ok(oldDriver.reasonZh.includes('R570'))
+    assert.ok(oldDriver.reasonEn.includes('R570'))
+
+    const unknown = buildTelaCudaRecommendation({})
+    assert.equal(unknown.variant, 'cu128')
+    assert.equal(unknown.source, 'fallback')
+
+    const probeOnly = buildTelaCudaRecommendation({ fallbackVariant: 'cu134' })
+    assert.equal(probeOnly.variant, 'cu134')
+    assert.equal(probeOnly.source, 'probe')
+  })
+
+  it('16) TelaEngineManager 安装与授权门禁按显卡驱动选择 cu128 / cu134 包并透传推荐快照', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-cuda-rec-'))
+    const baseCat = JSON.parse(readFileSync(CATALOG_PATH, 'utf-8'))
+    const lic = baseCat.telaLicense || { id: 'BUSL-1.1', name: 'BUSL-1.1' }
+    baseCat.telaReleases = [
+      {
+        version: '9.9.9',
+        tag: 'v9.9.9',
+        publishedAt: '2026-12-26T00:00:00Z',
+        recommended: true,
+        minSupported: true,
+        releaseUrl: 'https://example.invalid/release',
+        releaseNotesZh: '',
+        releaseNotesEn: '',
+        license: lic,
+        assets: {
+          cu128: { cudaVariant: 'cu128', filename: 'tela-windows-x86_64-cu128.zip', approxBytes: 1000 },
+          cu134: { cudaVariant: 'cu134', filename: 'tela-windows-x86_64-cu134.zip', approxBytes: 2000 }
+        }
+      }
+    ]
+    baseCat.recommendedTelaVersion = '9.9.9'
+    const customCatalogPath = join(tmp, 'catalog.json')
+    writeFileSync(customCatalogPath, JSON.stringify(baseCat), 'utf-8')
+    const mgr = new TelaEngineManager({
+      configPath: join(tmp, 'config', 'tela.json'),
+      catalogPath: customCatalogPath,
+      diskReserveBytes: 0,
+      cudaEnvProber: () => ({ driverVersion: '575.51', maxCudaVersion: '12.9', variant: 'cu128' })
+    })
+
+    try {
+      const snapDefault = mgr.getStatusSnapshot()
+      assert.equal(snapDefault.cudaRecommendation?.variant, 'cu128')
+      assert.equal(snapDefault.cudaRecommendation?.driverVersion, '575.51')
+
+      const snapNewDriver = mgr.getStatusSnapshot({ driverVersion: '616.64' })
+      assert.equal(snapNewDriver.cudaRecommendation?.variant, 'cu134')
+      assert.equal(snapNewDriver.cudaRecommendation?.driverVersion, '616.64')
+
+      const authOld = mgr.checkDownloadAuthorization({
+        includeTela: true,
+        telaVersion: '9.9.9',
+        cudaVariant: 'auto',
+        gpu: { driverVersion: '575.51' }
+      })
+      assert.equal(authOld.totalBytes, 1000)
+
+      const authNew = mgr.checkDownloadAuthorization({
+        includeTela: true,
+        telaVersion: '9.9.9',
+        cudaVariant: 'auto',
+        gpu: { driverVersion: '616.64' }
+      })
+      assert.equal(authNew.totalBytes, 2000)
+
+      const authManual = mgr.checkDownloadAuthorization({
+        includeTela: true,
+        telaVersion: '9.9.9',
+        cudaVariant: 'cu128',
+        gpu: { driverVersion: '616.64' }
+      })
+      assert.equal(authManual.totalBytes, 1000)
+
+      const hostAuth = mgr.checkDownloadAuthorization({
+        includeTela: true,
+        telaVersion: '9.9.9',
+        cudaVariant: 'auto'
+      })
+      assert.equal(hostAuth.totalBytes, 1000)
+    } finally {
+      await mgr.shutdown()
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('17) modelResidency 规范化与 tela.json 往返保存保护', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-res-prefs-'))
+    const cfgPath = join(tmp, 'config', 'tela.json')
+    const mgr = new TelaEngineManager({
+      configPath: cfgPath,
+      catalogPath: CATALOG_PATH,
+      diskReserveBytes: 0
+    })
+    try {
+      const saved = mgr.updateModelResidency({
+        mode: 'idle_timeout',
+        maxResidentSlots: 9,
+        idleSeconds: 5,
+        unloadGranularity: 'soft'
+      })
+      assert.equal(saved.mode, 'idle_timeout')
+      assert.equal(saved.maxResidentSlots, 4, 'maxResidentSlots 必须夹在 1..4')
+      assert.equal(saved.idleSeconds, 10, 'idleSeconds 必须夹在 10..86400')
+      assert.equal(saved.unloadGranularity, 'soft')
+
+      const raw = JSON.parse(readFileSync(cfgPath, 'utf-8'))
+      assert.equal(raw.modelResidency.mode, 'idle_timeout')
+      assert.equal(raw.modelResidency.maxResidentSlots, 4)
+      assert.equal(raw.modelResidency.idleSeconds, 10)
+
+      mgr.setModelDirectories('E:/ai/tela/models')
+      const afterOtherSave = JSON.parse(readFileSync(cfgPath, 'utf-8'))
+      assert.equal(afterOtherSave.modelResidency.mode, 'idle_timeout', '后续保存其它配置不得抹掉 modelResidency')
+
+      const rawInvalid = normalizeModelResidencyPrefs({
+        mode: 'unknown_mode',
+        maxResidentSlots: 0,
+        idleSeconds: 99999999,
+        unloadGranularity: 'weird'
+      })
+      assert.equal(rawInvalid?.mode, 'keep_resident')
+      assert.equal(rawInvalid?.maxResidentSlots, 1)
+      assert.equal(rawInvalid?.idleSeconds, 86400)
+      assert.equal(rawInvalid?.unloadGranularity, 'soft')
+      assert.equal(normalizeModelResidencyPrefs(undefined), undefined)
+    } finally {
+      await mgr.shutdown()
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

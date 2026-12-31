@@ -414,6 +414,39 @@
   container-type: size;
 }
 
+.mv-compare-scroll > .mv-compare-zoom-space {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.mv-compare-zoom-space > .split-compare {
+  container-type: size;
+  transform-origin: top left;
+  transition: transform 120ms ease-out;
+  will-change: transform;
+}
+
+.mv-compare-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--field);
+}
+
+.mv-compare-zoom-controls .btn {
+  min-width: 25px;
+  height: 23px;
+  padding: 0 5px;
+}
+
+.mv-compare-zoom-controls .mv-compare-zoom-value {
+  min-width: 48px;
+  font-variant-numeric: tabular-nums;
+}
+
 .mv-media-frame {
   position: relative;
   display: inline-flex;

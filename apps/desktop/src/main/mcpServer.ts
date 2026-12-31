@@ -30,6 +30,7 @@ import {
   waitForNativeRenderIdleIfNeeded
 } from './gpuSerialMutex'
 import { ensureNativeAddonAsync, getLoadedNativeAddon, markNativeProjectTouched } from './nativeBridge'
+import { projectSyncGate } from './projectSyncGate'
 
 export type {
   MagicDagTask,
@@ -750,10 +751,12 @@ export class DesktopMcpServer {
       }
     }
 
-    const execDispatch = async () =>
-      addon.mcpDispatchAsync
+    const execDispatch = async () => {
+      if (method === 'tools/call') await projectSyncGate.waitForIdle({ propagateFailure: toolName !== 'open_project' })
+      return addon.mcpDispatchAsync
         ? await addon.mcpDispatchAsync(dispatchBodyStr, clientName, draftToken)
         : addon.mcpDispatch(dispatchBodyStr, clientName, draftToken)
+    }
 
     // Single-GPU serial mutex gate (applies to live AND ?draft= requests; exempts dry-run & remote providers)
     const needsGpuLock = method === 'tools/call' && toolName && shouldAcquireLocalGpuLock(toolName, toolArgs)

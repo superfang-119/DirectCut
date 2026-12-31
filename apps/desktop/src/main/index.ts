@@ -29,7 +29,17 @@ import {
   type SwarmEvent
 } from './mcpServer'
 import { createDesktopMcpBridge, type DesktopMcpRendererResponse } from './mcpDesktopBridge'
-import { BRAND_NAME, getBrandEnv, isBrandEnvTrue, isSupportedProjectFilePath } from '../shared/brand'
+import { ProjectSaveCoordinator } from './projectFileSave'
+import { enqueueRendererProjectSync, projectSyncGate } from './projectSyncGate'
+import { CapcutCryptoConfigStore, injectCapcutCryptoExportConfig } from './capcutCryptoConfig'
+import { queryGpuLiveMetrics } from './gpuLiveTelemetry'
+import { buildProductionContentSecurityPolicy, isAllowedMainWindowNavigation } from './navigationPolicy'
+import { pathToFileURL } from 'node:url'
+import { ImageHistoryStore } from './imageHistoryStore'
+import { sanitizeImageHistoryEntry } from '../shared/imageHistoryModel'
+import { VideoHistoryStore } from './videoHistoryStore'
+import { sanitizeVideoHistoryEntry } from '../shared/videoHistoryModel'
+import { BRAND_NAME, getBrandEnv, isBrandEnvTrue, isCapCutProjectFilePath, isSupportedProjectFilePath } from '../shared/brand'
 import { classifyProjectLoadError, type PreviewBackendLabel } from '../shared/mcpBridgeHelpers'
 import { MCP_SSOT_TOOL_COUNT, MCP_SSOT_VERSION } from '../shared/mcpGeneratedCatalog'
 import { extractMcpToolPayload } from '../shared/magicLoopHelpers'
@@ -139,6 +149,7 @@ let mvPipelineManager: MvPipelineManager | null = null
 let forensicRepairManager: ForensicRepairManager | null = null
 let folderWatcher: DesktopFolderWatcher | null = null
 let mcpDesktopBridge: ReturnType<typeof createDesktopMcpBridge> | null = null
+const projectSaveCoordinator = new ProjectSaveCoordinator()
 let desktopToolDelegate: DesktopMcpToolDelegate | null = null
 let forceClosingWindow = false
 let quitPromptInFlight = false
@@ -459,6 +470,43 @@ function saveAppPrefs(patch: Partial<AppPrefs>): AppPrefs {
   return next
 }
 
+let capcutCryptoConfigStoreInstance: CapcutCryptoConfigStore | null = null
+
+function getCapcutCryptoConfigStore(): CapcutCryptoConfigStore {
+  if (!capcutCryptoConfigStoreInstance) {
+    capcutCryptoConfigStoreInstance = new CapcutCryptoConfigStore(join(app.getPath('userData'), 'capcut-crypto-config.json'))
+  }
+  return capcutCryptoConfigStoreInstance
+}
+
+function resolveDefaultJyDraftcAdapterPath(): string {
+  const envAdapter = String(process.env.DIRECTCUT_JY_DRAFTC || '').trim()
+  if (envAdapter && existsSync(envAdapter)) return resolve(envAdapter)
+  const candidates = [
+    resolve(process.resourcesPath, 'engines', 'jy-draftc', 'jy-draftc.exe'),
+    resolve(app.getAppPath(), '..', '..', 'resources', 'engines', 'jy-draftc', 'jy-draftc.exe'),
+    resolve(app.getAppPath(), '..', '..', '..', '..', 'resources', 'engines', 'jy-draftc', 'jy-draftc.exe'),
+    resolve(__dirname, '..', '..', '..', '..', 'resources', 'engines', 'jy-draftc', 'jy-draftc.exe'),
+    resolve(process.cwd(), 'resources', 'engines', 'jy-draftc', 'jy-draftc.exe')
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return ''
+}
+
+function capcutCryptoConfigPayload(cfg?: { engineDir: string; adapterPath: string }, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  const store = getCapcutCryptoConfigStore()
+  const current = cfg || store.load()
+  return {
+    ok: true,
+    ...current,
+    defaultAdapterPath: resolveDefaultJyDraftcAdapterPath(),
+    configPath: store.getPath(),
+    ...extra
+  }
+}
+
 function recordRecentProject(filePath: string): void {
   if (!filePath || !isRoomFilePath(filePath)) return
   try {
@@ -720,9 +768,8 @@ function createWindow(): BrowserWindow {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   mainWindow.webContents.on('will-navigate', (ev, targetUrl) => {
     const devUrl = process.env['ELECTRON_RENDERER_URL']?.replace('://localhost:', '://127.0.0.1:')
-    const allowedDev = devUrl && targetUrl.startsWith(devUrl)
-    const allowedFile = targetUrl.startsWith('file://')
-    if (!allowedDev && !allowedFile) {
+    const appFileUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href
+    if (!isAllowedMainWindowNavigation(targetUrl, { appFileUrl, devUrl })) {
       ev.preventDefault()
     }
   })
@@ -1220,6 +1267,32 @@ app.whenReady().then(() => {
     return picked
   })
 
+  ipcMain.handle('capcut-crypto:get-config', async () => capcutCryptoConfigPayload())
+
+  ipcMain.handle('capcut-crypto:save-config', async (_ev, patch?: { engineDir?: unknown; adapterPath?: unknown }) => {
+    try {
+      const saved = getCapcutCryptoConfigStore().save(patch || {})
+      return capcutCryptoConfigPayload(saved)
+    } catch (err) {
+      return capcutCryptoConfigPayload(undefined, { ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  ipcMain.handle('capcut-crypto:pick-engine-dir', async (_ev, defaultDir?: string) => {
+    try {
+      const res = await dialog.showOpenDialog({
+        title: 'Select Engine Directory (containing videoeditor.dll)',
+        defaultPath: defaultDir && existsSync(defaultDir) ? defaultDir : undefined,
+        properties: ['openDirectory']
+      })
+      if (res.canceled || res.filePaths.length === 0) return capcutCryptoConfigPayload(undefined, { canceled: true })
+      const saved = getCapcutCryptoConfigStore().save({ engineDir: res.filePaths[0] })
+      return capcutCryptoConfigPayload(saved, { canceled: false })
+    } catch (err) {
+      return capcutCryptoConfigPayload(undefined, { ok: false, canceled: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
   ipcMain.handle('export:default-dir', () => {
     const saved = loadAppPrefs().lastExportDir
     if (saved && existsSync(saved)) return saved
@@ -1496,14 +1569,15 @@ app.whenReady().then(() => {
   ipcMain.handle(
     'project:sync',
     async (_ev, roomJson: string, title?: string, filePath?: string, onlyIfPristine?: boolean) => {
-      const addon = await ensureNativeAddonAsync()
-      if (!addon) return false
-      if (onlyIfPristine && !isNativeProjectPristine()) return false
-      markNativeProjectTouched()
-      if (addon.setProjectJsonAsync) {
-        return await addon.setProjectJsonAsync(roomJson, title, filePath)
-      }
-      return addon.setProjectJson(roomJson, title, filePath)
+      return enqueueRendererProjectSync(
+        projectSyncGate,
+        { roomJson, title, filePath, onlyIfPristine },
+        {
+          ensureAddon: ensureNativeAddonAsync,
+          isNativeProjectPristine,
+          markTouched: markNativeProjectTouched
+        }
+      )
     }
   )
 
@@ -1631,14 +1705,66 @@ app.whenReady().then(() => {
     }
   }
 
-  ipcMain.handle('project:open-dialog', async () => {
+  const resolveJyDraftcAdapterPath = (): string | undefined => resolveDefaultJyDraftcAdapterPath() || undefined
+
+  const openCapCutDraft = async (filePath: string, reportOnly = false): Promise<Record<string, unknown>> => {
+    try {
+      const adapterPath = resolveJyDraftcAdapterPath()
+      const result = await callNativeMcpTool('open_project', {
+        path: filePath,
+        encryptedDraft: { mode: 'auto', ...(adapterPath ? { adapterPath } : {}) },
+        ...(reportOnly ? { dryRun: true } : {})
+      })
+      if (!result.ok) return { ok: false, filePath, reason: 'unreadable', error: result.error || 'CapCut draft import failed' }
+      const data = result.data || {}
+      if (reportOnly) {
+        return {
+          ok: true,
+          filePath: '',
+          sourceFilePath: filePath,
+          reportOnly: true,
+          title: typeof data.title === 'string' ? data.title : 'Imported.dcut',
+          importReport: data.importReport
+        }
+      }
+      const content = result.updatedRoomJson
+      if (!content) return { ok: false, filePath, reason: 'unreadable', error: 'CapCut import returned no project' }
+      recordRecentProject(filePath)
+      return {
+        ok: true,
+        filePath: '',
+        sourceFilePath: filePath,
+        title: typeof data.title === 'string' ? data.title : 'Imported.dcut',
+        content,
+        importReport: data.importReport
+      }
+    } catch (error) {
+      return { ok: false, filePath, reason: 'unreadable', error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const isCapCutDraftDirectory = (p: string): boolean => {
+    try {
+      if (!existsSync(p) || !statSync(p).isDirectory()) return false
+      return existsSync(join(p, 'draft_content.json')) || existsSync(join(p, 'draft_info.json')) ||
+        existsSync(join(p, 'Timelines', 'project.json'))
+    } catch {
+      return false
+    }
+  }
+
+  ipcMain.handle('project:open-dialog', async (_ev, reportOnly?: boolean) => {
     const res = await dialog.showOpenDialog({
       title: 'Open DirectCut Project',
-      filters: [{ name: 'DirectCut Project (.dcut / .room)', extensions: ['dcut', 'room', 'cutplay'] }],
-      properties: ['openFile']
+      filters: [{ name: 'DirectCut / CapCut Project', extensions: ['dcut', 'room', 'cutplay', 'json', 'txt'] }],
+      properties: ['openFile', 'openDirectory']
     })
     if (res.canceled || res.filePaths.length === 0) return null
     const filePath = res.filePaths[0]
+    if (isCapCutProjectFilePath(filePath) || isCapCutDraftDirectory(filePath)) return openCapCutDraft(filePath, Boolean(reportOnly))
+    if (!isRoomFilePath(filePath)) {
+      return { ok: false as const, filePath, reason: 'unsupported' as const, error: 'Unsupported project file extension' }
+    }
     try {
       const content = await fsp.readFile(filePath, 'utf-8')
       syncOpenedDcutStudioToNative(content, filePath)
@@ -1655,7 +1781,12 @@ app.whenReady().then(() => {
     }
   })
 
-  ipcMain.handle('project:read-file', async (_ev, filePath: string) => {
+  ipcMain.handle('project:read-file', async (_ev, filePath: string, reportOnly?: boolean) => {
+    if (isCapCutProjectFilePath(filePath) || isCapCutDraftDirectory(filePath)) {
+      const abs = resolve(filePath)
+      if (!existsSync(abs)) return { ok: false as const, filePath: abs, reason: 'missing' as const, error: 'CapCut draft not found' }
+      return openCapCutDraft(abs, Boolean(reportOnly))
+    }
     if (!isRoomFilePath(filePath)) {
       return { ok: false as const, filePath, reason: 'unsupported' as const, error: 'Unsupported project file extension' }
     }
@@ -1767,8 +1898,8 @@ app.whenReady().then(() => {
       )
       await fsp.rename(tmpMeta, metaPath)
       return { ok: true }
-    } catch {
-      return { ok: false }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
 
@@ -1838,7 +1969,7 @@ app.whenReady().then(() => {
     }
   })
 
-  ipcMain.handle('project:save-dialog', async (_ev, roomJson: string, suggestedName: string) => {
+  ipcMain.handle('project:save-dialog', async (_ev, roomJson: string, suggestedName: string, revision?: number) => {
     const res = await dialog.showSaveDialog({
       title: 'Save DirectCut Project',
       defaultPath: /\.(?:dcut|room)$/i.test(suggestedName) ? suggestedName : `${suggestedName}.dcut`,
@@ -1849,23 +1980,12 @@ app.whenReady().then(() => {
     })
     if (res.canceled || !res.filePath) return null
     const finalJson = enrichDcutJsonWithStudio(roomJson, res.filePath)
-    const tmpPath = `${res.filePath}.${process.pid}.${Date.now()}.tmp`
-    try {
-      writeFileSync(tmpPath, finalJson, 'utf-8')
-      renameSync(tmpPath, res.filePath)
-    } catch {
-      try {
-        if (existsSync(tmpPath)) unlinkSync(tmpPath)
-      } catch {
-        // ignore cleanup error
-      }
-      writeFileSync(res.filePath, finalJson, 'utf-8')
-    }
+    await projectSaveCoordinator.save(res.filePath, finalJson, revision)
     recordRecentProject(res.filePath)
     return res.filePath
   })
 
-  ipcMain.handle('project:save-silent', async (_ev, filePath: string, roomJson: string) => {
+  ipcMain.handle('project:save-silent', async (_ev, filePath: string, roomJson: string, revision?: number) => {
     if (!filePath || typeof filePath !== 'string' || typeof roomJson !== 'string') {
       return { ok: false, error: 'Missing filePath or invalid project content' }
     }
@@ -1873,17 +1993,9 @@ app.whenReady().then(() => {
       return { ok: false, error: 'Silent save only allows .room, .dcut or .cutplay files' }
     }
     const finalJson = enrichDcutJsonWithStudio(roomJson, filePath)
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
     try {
-      await fsp.writeFile(tmpPath, finalJson, 'utf-8')
-      await fsp.rename(tmpPath, filePath)
-      return { ok: true, savedAt: Date.now() }
+      return await projectSaveCoordinator.save(filePath, finalJson, revision)
     } catch (err) {
-      try {
-        await fsp.unlink(tmpPath)
-      } catch {
-        // ignore cleanup error
-      }
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   })
@@ -2229,12 +2341,19 @@ app.whenReady().then(() => {
   ): Promise<{ ok: boolean; data?: Record<string, unknown>; updatedRoomJson?: string; error?: string }> => {
     const addon = getNativeAddon()
     if (!addon?.mcpDispatch && !addon?.mcpDispatchAsync) return { ok: false, error: 'Native addon not loaded' }
+    await projectSyncGate.waitForIdle({ propagateFailure: toolName !== 'open_project' })
     try {
+      const effectiveArgs = injectCapcutCryptoExportConfig(
+        toolName,
+        args || {},
+        getCapcutCryptoConfigStore().load(),
+        resolveDefaultJyDraftcAdapterPath()
+      )
       const req = JSON.stringify({
         jsonrpc: '2.0',
         id: Date.now(),
         method: 'tools/call',
-        params: { name: toolName, arguments: args }
+        params: { name: toolName, arguments: effectiveArgs }
       })
       const res = addon.mcpDispatchAsync
         ? await addon.mcpDispatchAsync(req, 'DirectCutUI', '')
@@ -2711,6 +2830,7 @@ app.whenReady().then(() => {
     return saved
   })
   ipcMain.handle('magic:detect-models', () => detectLocalModels())
+  ipcMain.handle('gpu:get-live-metrics', () => queryGpuLiveMetrics())
   ipcMain.handle('magic:launch-login', (_ev, provider: 'claude-cli' | 'codex-cli') => launchMagicCliLogin(provider))
   ipcMain.handle('magic:run', (_ev, req: MagicRunRequest) => runMagicPrompt(req, magicCallbacks))
   ipcMain.handle('magic:abort', () => abortMagic(magicCallbacks))
@@ -2876,8 +2996,8 @@ app.whenReady().then(() => {
     }
   })
   ipcMain.handle('cases:list', () => listCaseLibrary())
-  ipcMain.handle('cases:load', (_ev, caseId: string, mode: 'direct' | 'animated' = 'direct') =>
-    loadCaseTemplate(caseId, mode)
+  ipcMain.handle('cases:load', (_ev, caseId: string, mode: 'direct' | 'animated' = 'direct', variantId?: string) =>
+    loadCaseTemplate(caseId, mode, variantId)
   )
 
   const resolveAudioLibraryDirAsync = async (): Promise<string | null> => {
@@ -2899,6 +3019,113 @@ app.whenReady().then(() => {
     }
     return null
   }
+
+  let imageHistoryStoreInstance: ImageHistoryStore | null = null
+  const getImageHistoryStore = (): ImageHistoryStore => {
+    if (!imageHistoryStoreInstance) {
+      const overridePath = (process.env.DIRECTCUT_IMAGE_HISTORY_PATH || '').trim()
+      imageHistoryStoreInstance = new ImageHistoryStore(overridePath || join(app.getPath('userData'), 'image-generation-history.db'))
+    }
+    return imageHistoryStoreInstance
+  }
+
+  ipcMain.handle('image-history:list', async () => {
+    try {
+      const store = getImageHistoryStore()
+      return { ok: true, items: store.list(), filePath: store.getFilePath(), backend: store.getBackend() }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('image-history:add', async (_ev, rawEntry: unknown) => {
+    const clean = sanitizeImageHistoryEntry(rawEntry)
+    const store = getImageHistoryStore()
+    if (!clean) return { ok: false, items: store.list(), error: 'Invalid image history entry' }
+    try {
+      return { ok: true, items: store.add(clean) }
+    } catch (err) {
+      return { ok: false, items: store.list(), error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('image-history:remove', async (_ev, id: string) => {
+    try {
+      return { ok: true, items: getImageHistoryStore().remove(String(id || '')) }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('image-history:favorite', async (_ev, id: string, favorite: boolean) => {
+    try {
+      return { ok: true, items: getImageHistoryStore().setFavorite(String(id || ''), Boolean(favorite)) }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('image-history:clear', async () => {
+    try {
+      getImageHistoryStore().clear()
+      return { ok: true, items: [] }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  let videoHistoryStoreInstance: VideoHistoryStore | null = null
+  const getVideoHistoryStore = (): VideoHistoryStore => {
+    if (!videoHistoryStoreInstance) {
+      const overridePath = (process.env.DIRECTCUT_VIDEO_HISTORY_PATH || '').trim()
+      videoHistoryStoreInstance = new VideoHistoryStore(overridePath || join(app.getPath('userData'), 'video-generation-history.db'))
+    }
+    return videoHistoryStoreInstance
+  }
+
+  ipcMain.handle('video-history:list', async () => {
+    try {
+      const store = getVideoHistoryStore()
+      return { ok: true, items: store.list(), filePath: store.getFilePath(), backend: store.getBackend() }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('video-history:add', async (_ev, rawEntry: unknown) => {
+    const clean = sanitizeVideoHistoryEntry(rawEntry)
+    const store = getVideoHistoryStore()
+    if (!clean) return { ok: false, items: store.list(), error: 'Invalid video history entry' }
+    try {
+      return { ok: true, items: store.add(clean) }
+    } catch (err) {
+      return { ok: false, items: store.list(), error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('video-history:remove', async (_ev, id: string) => {
+    try {
+      return { ok: true, items: getVideoHistoryStore().remove(String(id || '')) }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('video-history:favorite', async (_ev, id: string, favorite: boolean) => {
+    try {
+      return { ok: true, items: getVideoHistoryStore().setFavorite(String(id || ''), Boolean(favorite)) }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('video-history:clear', async () => {
+    try {
+      getVideoHistoryStore().clear()
+      return { ok: true, items: [] }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  app.on('will-quit', () => {
+    imageHistoryStoreInstance?.close()
+    imageHistoryStoreInstance = null
+    videoHistoryStoreInstance?.close()
+    videoHistoryStoreInstance = null
+  })
 
   ipcMain.handle('sound-library:list', async () => {
     const dir = await resolveAudioLibraryDirAsync()
@@ -2990,6 +3217,8 @@ app.whenReady().then(() => {
     // v2.0.0 Unified Studio Bridge & External Engine Manager
     'studio_shots_to_timeline',
     'manage_engine',
+    'manage_tela_workers',
+    'render_shot_draft',
     // v2.4.0+ External YuE2 Music Studio Bridge
     'manage_music_studio',
     // v2.5.0+ External Voice & Voiceprint Studio Bridge (VoxCPM2 + IndexTTS 2.5)
@@ -3049,6 +3278,13 @@ app.whenReady().then(() => {
     if (!ALLOWED_DESKTOP_MCP_TOOLS.has(toolName)) {
       return { ok: false, error: `Tool not permitted via desktop IPC: ${toolName}` }
     }
+    await projectSyncGate.waitForIdle({ propagateFailure: toolName !== 'open_project' })
+    const effectiveToolArgs = injectCapcutCryptoExportConfig(
+      toolName,
+      toolArgs || {},
+      getCapcutCryptoConfigStore().load(),
+      resolveDefaultJyDraftcAdapterPath()
+    )
     if (
       (toolName === 'manage_engine' ||
         toolName === 'manage_music_studio' ||
@@ -3059,7 +3295,7 @@ app.whenReady().then(() => {
       desktopToolDelegate?.interceptToolCall
     ) {
       try {
-        const intercepted = await desktopToolDelegate.interceptToolCall(toolName, toolArgs || {}, {
+        const intercepted = await desktopToolDelegate.interceptToolCall(toolName, effectiveToolArgs, {
           clientName: 'DirectCutUI',
           draftToken: ''
         })
@@ -3091,7 +3327,7 @@ app.whenReady().then(() => {
         jsonrpc: '2.0',
         id: Date.now(),
         method: 'tools/call',
-        params: { name: toolName, arguments: toolArgs || {} }
+        params: { name: toolName, arguments: effectiveToolArgs }
       })
       const res = addon.mcpDispatchAsync
         ? await addon.mcpDispatchAsync(reqBody, 'DirectCutUI', '')
@@ -3111,7 +3347,7 @@ app.whenReady().then(() => {
         try {
           const augmented = await desktopToolDelegate.augmentToolResult(
             toolName,
-            toolArgs || {},
+            effectiveToolArgs,
             data,
             !payload.ok,
             { clientName: 'DirectCutUI', draftToken: '' }
@@ -3174,13 +3410,17 @@ app.whenReady().then(() => {
       if (addon?.mcpDispatch && nativeSupportsVersions) {
         try {
           // Flush latest renderer project snapshot into C++ before save/restore so the 200ms sync debounce never saves stale state.
-          if ((req.action === 'save' || req.action === 'restore') && req.roomJson && (addon.setProjectJsonAsync || addon.setProjectJson)) {
-            markNativeProjectTouched()
-            if (addon.setProjectJsonAsync) {
-              await addon.setProjectJsonAsync(req.roomJson, req.projectTitle || 'Untitled.room', req.projectPath || '')
-            } else {
-              addon.setProjectJson(req.roomJson, req.projectTitle || 'Untitled.room', req.projectPath || '')
-            }
+          const roomJsonToSync = req.roomJson
+          if ((req.action === 'save' || req.action === 'restore') && roomJsonToSync && (addon.setProjectJsonAsync || addon.setProjectJson)) {
+            await projectSyncGate.enqueueSync(async () => {
+              markNativeProjectTouched()
+              if (addon.setProjectJsonAsync) {
+                return await addon.setProjectJsonAsync(roomJsonToSync, req.projectTitle || 'Untitled.room', req.projectPath || '')
+              }
+              return addon.setProjectJson(roomJsonToSync, req.projectTitle || 'Untitled.room', req.projectPath || '')
+            })
+          } else {
+            await projectSyncGate.waitForIdle({ propagateFailure: false })
           }
           const mcpArgs: Record<string, unknown> = { action: req.action, project_key: projectKey }
           if (req.versionId) mcpArgs.version_id = req.versionId
@@ -3265,8 +3505,7 @@ app.whenReady().then(() => {
 
   if (!process.env['ELECTRON_RENDERER_URL']) {
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-      const csp =
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: directstudio-media: studio-media:; font-src 'self' data:; media-src 'self' blob: data: directstudio-media: studio-media:; connect-src 'self' http://127.0.0.1:* http://localhost:* directstudio-media: studio-media:; object-src 'none'; base-uri 'self'"
+      const csp = buildProductionContentSecurityPolicy()
       callback({
         responseHeaders: {
           ...details.responseHeaders,
@@ -3505,6 +3744,10 @@ app.whenReady().then(() => {
     getVoiceStudioManager,
     getMvPipelineManager,
     getForensicRepairManager,
+    getCapcutCryptoConfig: () => ({
+      ...getCapcutCryptoConfigStore().load(),
+      defaultAdapterPath: resolveDefaultJyDraftcAdapterPath()
+    }),
     onProjectMutated: magicCallbacks.onProjectMutated,
     onUiStatePatched: magicCallbacks.onUiStatePatched
   })
@@ -4014,6 +4257,14 @@ app.whenReady().then(() => {
     return mgr
   }
 
+  const broadcastTelaConfigChanged = (mgr: TelaEngineManager): EngineStatusSnapshot => {
+    const snap = buildTelaStatusSnapshot(mgr)
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.isDestroyed()) w.webContents.send('tela:config-changed', snap)
+    }
+    return snap
+  }
+
   ipcMain.handle('tela:get-status', (_ev, gpu?: GpuHardwareProfile) => {
     return buildTelaStatusSnapshot(requireTelaManager(), gpu)
   })
@@ -4117,7 +4368,9 @@ app.whenReady().then(() => {
         }
         targetPath = picked.filePaths[0]
       }
-      return requireTelaManager().adoptTelaExe(targetPath, { activate: true, ...opts })
+      const res = requireTelaManager().adoptTelaExe(targetPath, { activate: true, ...opts })
+      if (res.ok) broadcastTelaConfigChanged(requireTelaManager())
+      return res
     }
   )
   ipcMain.handle(
@@ -4139,13 +4392,77 @@ app.whenReady().then(() => {
         targetDir = picked.filePaths[0]
       }
       try {
-        const scan = requireTelaManager().adoptModelDir(targetDir, opts)
+        const mgr = requireTelaManager()
+        const scan = mgr.adoptModelDir(targetDir, opts)
+        broadcastTelaConfigChanged(mgr)
         return { ok: true, canceled: false, scan }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
     }
   )
+  ipcMain.handle('tela:adopt-root-dir', async (_ev, rootDir?: string) => {
+    let targetDir = typeof rootDir === 'string' ? rootDir.trim() : ''
+    if (!targetDir) {
+      const dlgOpts = {
+        title: 'Select Local Tela Root Directory',
+        properties: ['openDirectory'] as Array<'openDirectory'>
+      }
+      const picked =
+        mainWin && !mainWin.isDestroyed()
+          ? await dialog.showOpenDialog(mainWin, dlgOpts)
+          : await dialog.showOpenDialog(dlgOpts)
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { ok: false, canceled: true }
+      }
+      targetDir = picked.filePaths[0]
+    }
+    try {
+      const absRoot = resolve(targetDir)
+      if (!existsSync(absRoot) || !statSync(absRoot).isDirectory()) {
+        return { ok: false, error: `Directory not found: ${absRoot}` }
+      }
+      let exePath = ''
+      if (existsSync(join(absRoot, 'bin', 'tela.exe'))) {
+        exePath = join(absRoot, 'bin', 'tela.exe')
+      } else if (existsSync(join(absRoot, 'tela.exe'))) {
+        exePath = join(absRoot, 'tela.exe')
+      } else {
+        const subDirs = readdirSync(absRoot, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && existsSync(join(absRoot, d.name, 'bin', 'tela.exe')))
+          .map((d) => d.name)
+          .sort((a, b) => {
+            const pa = a.replace(/^v/i, '').split('.').map(Number)
+            const pb = b.replace(/^v/i, '').split('.').map(Number)
+            for (let i = 0; i < 3; i++) {
+              const diff = (pb[i] || 0) - (pa[i] || 0)
+              if (diff !== 0) return diff
+            }
+            return b.localeCompare(a)
+          })
+        if (subDirs.length > 0) exePath = join(absRoot, subDirs[0], 'bin', 'tela.exe')
+      }
+      if (!exePath) {
+        return { ok: false, error: `No tela.exe found under ${absRoot} (expected bin/tela.exe or <version>/bin/tela.exe)` }
+      }
+      const versionDir = dirname(dirname(exePath))
+      const candidates = [join(absRoot, 'models'), join(dirname(versionDir), 'models'), join(versionDir, 'models')]
+      const modelsDir = candidates.find((p) => existsSync(p) && statSync(p).isDirectory()) || ''
+
+      const mgr = requireTelaManager()
+      const adoptedExe = mgr.adoptTelaExe(exePath, { activate: true })
+      if (!adoptedExe.ok) return { ok: false, error: adoptedExe.error || 'adoptTelaExe failed' }
+      let scanSummary: { recognizedCount?: number; scannedDir?: string } | null = null
+      if (modelsDir) {
+        const scan = mgr.adoptModelDir(modelsDir, { asPrimary: true, verifySha256InBackground: false })
+        scanSummary = { recognizedCount: scan.recognizedCount, scannedDir: scan.scannedDir }
+      }
+      const status = broadcastTelaConfigChanged(mgr)
+      return { ok: true, canceled: false, exePath, modelsDir, modelScan: scanSummary, status }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
   ipcMain.handle('tela:list-packs', (_ev, opts?: { quantVariant?: ModelQuantVariant; gpu?: GpuHardwareProfile }) =>
     requireTelaManager().listModelPackStatuses(opts)
   )
@@ -4221,7 +4538,7 @@ app.whenReady().then(() => {
       if (patch?.runtime && typeof patch.runtime === 'object') {
         mgr.updateRuntimePrefs(patch.runtime)
       }
-      return { ok: true, status: buildTelaStatusSnapshot(mgr) }
+      return { ok: true, status: broadcastTelaConfigChanged(mgr) }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }

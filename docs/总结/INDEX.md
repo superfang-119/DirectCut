@@ -1,4 +1,4 @@
-# 总结文档索引（`DirectCut v2.12.0`）
+# 总结文档索引（`DirectCut v3.0.0`）
 
 ## 已完成
 - [01-Phase0骨架搭建与WGSL首测复盘.md](01-Phase0骨架搭建与WGSL首测复盘.md) — Phase 0 真机编译、WGSL 像素真值测试与 Electron 构建复盘
@@ -40,5 +40,7 @@
 - [37-DirectCut-v2.8.1-音乐引擎切换竞态热修总结.md](37-DirectCut-v2.8.1-音乐引擎切换竞态热修总结.md) — **`DirectCut v2.8.1` 音乐引擎切换竞态热修总结**：根治 `YuE2 Studio` `engine_pause` 唤醒与跨引擎 `music_pair_select`（`checking_files` 等中间态）并发抢跑触发 `The local music engine is busy.` 竞态，新增终态白名单等待与指数退避自愈、剥离歌词大 JSON 并消除前端双红框叠加
 - [38-DirectCut-v2.10.0-方案A对标Orca导演交互代差清零升级总结.md](38-DirectCut-v2.10.0-方案A对标Orca导演交互代差清零升级总结.md) — **`DirectCut v2.10.0` 方案 A 对标 Orca 导演交互代差清零升级总结**：暂停帧画圈标注+ROI 直通+可自定义 PNG 目录、工位自动排队/一键合并/CLI `session_id` 真续聊/回合变更卡、统一 `Needs You` 待办收件箱行内回复续跑、双层 `CREW_MEMORY.md` 记忆与确认门禁，SSOT 零膨胀维持 `148/148`（验收见 [测试 57](../测试/57-DirectCut-v2.10.0-方案A对标Orca导演交互代差清零全栈验收报告.md)）
 
+- [39-DirectCut-v3.0.0-九页面创作工作台与全栈互通升级总结.md](39-DirectCut-v3.0.0-九页面创作工作台与全栈互通升级总结.md) — **`DirectCut v3.0.0` 发布收口**：九个一级任务页面、独立图片／视频／声音工作台、Tela `v0.6.1` 驻留与潜空间链、角色一致性、逐词字幕与剪映加密互通、152 工具及 Electron 42；原生 488/488、DirectStudio 95/95、前端 396/396、双引擎 HTTP 154/154，完整 UI 71/71。
+
 ## 未完成
-- `DirectCut v2.10.0` 方案 A 与全栈 10 大双轨门禁已全绿收口；后续多卡并行调度与下一里程碑演进将按序沉淀。
+- `DirectCut v3.0.0` 全量门禁已通过，最终安装包与 GitHub Release 复核后归档；剪映 L2/L3 与后续里程碑按独立计划推进。
