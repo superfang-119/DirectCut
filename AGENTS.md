@@ -6,6 +6,10 @@
 - **唯一单应用架构**：全仓以 `apps/desktop`（`@directcut/desktop`）为唯一桌面端，提供 **9 个一级任务页面**（首页 / 素材 / 创作 / 图片 / 视频 / 剪辑 / 音乐 / 声音 / 交付，`Ctrl+1–9` 依次对应首页/素材/创作/制片/剪辑/交付/音乐/声音/图片（按快捷键编号，不按导航位置）、`Alt+0` 切视频页，`Ctrl+0` 保留给无限画布全部适应；含 `produce` 分镜制片台等子模式，默认进入「首页」启动台；支持「仅剪辑模式」仅显示首页/剪辑/交付且冷启动零 Tela 探测）。
 - **严禁捆绑 Tela 与大模型权重**：安装包与源码仓库**绝对不得包含** `tela.exe`（`BUSL-1.1`）、`videoeditor.dll`、`tela_w4a4` DLL 或任何 `.safetensors`/`.onnx`/`.bin` 大模型权重文件，由内置 `TelaEngineManager` 在用户明示确认许可后直接从官方或自选镜像源按需下载至用户本机目录，或零拷贝接管本机已有目录。源码中（测试样例除外）**零硬编码本机盘符绝对路径**。
 - **对外合规脱敏**：任何对外 README、文档、界面文案、代码注释与发版说明严禁露出非本地商业云服务名称；作者统一署名 `方知微 (Fang Zhiwei) (@superfang119)`。
+- **禁止巨型文件与模块化拆分铁律**：
+  - **新增源码硬上限**：前端源码与样式文件（`apps/desktop/src/**/*.{ts,tsx,css}`）单文件 **≤ 800 行**（推荐 300–600 行）；C++20 原生源码与着色器（`native/**/*.{cpp,hpp,h,c,wgsl}`）单文件 **≤ 1,000 行**；自动化/验证脚本与测试文件（`scripts/**/*.{mjs,js}`、`*.test.ts`）单文件 **≤ 800 行**。新功能必须按职责拆分为独立模块、子组件、Hook、样式分片与独立测试文件，禁止把多职责逻辑堆进同一文件。
+  - **存量巨型文件“只减不增”棘轮红线**：对历史已超上限的单体文件（如 `native/cli/src/main.cpp`、`scripts/ui-e2e-selftest.mjs`、`scripts/mcp-e2e-selftest.mjs`、`apps/desktop/src/renderer/src/App.tsx`、`apps/desktop/src/main/index.ts`、`theme.css` 等），**严禁借口存量庞大继续堆砌代码**；凡新增功能、IPC、视图或回归用例，必须抽离至独立子模块/子测试文件，仅在原入口保留轻量薄装配，推动存量只减不增。
+  - **豁免范围**：自动代码生成物（`mcpGeneratedCatalog.ts`、`mcp_generated_catalog.hpp`、`mcp_schemas.cpp`、`history_film_example.hpp`）、静态 Schema / 纯数据目录文件（`schemas/*.json`、`telaShowcaseCatalog.ts`）及锁文件豁免行数上限。
 
 ## 2. 变更范围专项验收与发版全量门禁
 每次开发或修改完功能后，**默认只运行与改动相关的专项测试，通过后即可交付；仅在用户明确要求或发版前运行以下全套自测。不得仅为例行开发盲目执行全量回归。**
@@ -13,7 +17,8 @@
    - `node scripts/codegen-mcp-schema.mjs --check --strict-cpp`：要求 `schemas/mcp-tools.ssot.json` 与 C++/TS 生成物 **152/152** 100% 同步（`ssot_full_driven=true`）；
    - `node scripts/codegen-history-example.mjs --check`：要求历史制片六场景共享 JSON 与活动原生构建目录的 `history_film_example.hpp` 同步；
    - `node scripts/check-studio-i18n.mjs`：要求 `apps/desktop/src/renderer/src/studio/` 下 **0 硬编码中文、0 功能 emoji**；
-   - `node scripts/check-testid-conflicts.mjs`：要求全量 `data-testid` **0 冲突**。
+   - `node scripts/check-testid-conflicts.mjs`：要求全量 `data-testid` **0 冲突**；
+   - `node scripts/check-file-size.mjs`：要求新增源码不超行数上限（前端/样式/脚本/测试 `≤ 800` 行，C++/WGSL `≤ 1,000` 行）且存量巨型文件相对 `scripts/file-size-ratchet.json` **0 膨胀**。
 2. **C++20 原生自测**（改动 `native/` 时按范围执行，发版前全量执行）：
    - 串行编译 CLI（`directcut-cli.exe`）与唯一 Node-API 插件（`directcut_core.node`）（`-j 4`，绝不并行跑两个 MSBuild；若 `directcut_core.node` 或 DLL 被用户桌面窗口锁定，用 NTFS 热改名替换，**严禁强杀用户已打开的桌面窗口**）；
    - 运行 `pnpm selftest`（`directcut-cli.exe --selftest`），要求 **0 failed (`SELFTEST OK`，v3.0.0 发版基线 `488/488`)**；改动制片底层引擎时同步运行 `pnpm studio:selftest`（`95/95`）；涉及色彩/编解码或 4K60+ 性能改动时同步运行 `pnpm format-check`（色卡与 H.264/HEVC 16:9 & 9:16 + 10-bit HLG/PQ 往返）与 `pnpm bench`（4K60+ WGSL 合成、双槽 Staging Ring、常驻纹理缓存与倒放基准）。
