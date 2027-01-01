@@ -3,6 +3,7 @@
 
 #include "directcut/text_renderer.hpp"
 #include "directcut/room_io.hpp"
+#include "text_anim_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -195,174 +196,14 @@ double compute_anim_progress(const TextStyle& style, double local_time_sec, doub
     return std::clamp(cycle_t / anim_dur, 0.0, 1.0);
 }
 
-double ease_out_quad(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    return 1.0 - (1.0 - x) * (1.0 - x);
-}
-
-double ease_out_cubic(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    const double inv = 1.0 - x;
-    return 1.0 - inv * inv * inv;
-}
-
-double ease_in_cubic(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    return x * x * x;
-}
-
-double ease_out_quint(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    const double inv = 1.0 - x;
-    return 1.0 - inv * inv * inv * inv * inv;
-}
-
-double ease_in_out_cubic(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    if (x < 0.5) return 4.0 * x * x * x;
-    const double t = -2.0 * x + 2.0;
-    return 1.0 - (t * t * t) * 0.5;
-}
-
-double ease_out_back(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    const double c1 = 1.70158;
-    const double c3 = c1 + 1.0;
-    const double t = x - 1.0;
-    return 1.0 + c3 * t * t * t + c1 * t * t;
-}
-
-double ease_out_bounce(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    const double n1 = 7.5625;
-    const double d1 = 2.75;
-    if (x < 1.0 / d1) {
-        return n1 * x * x;
-    } else if (x < 2.0 / d1) {
-        const double t = x - 1.5 / d1;
-        return n1 * t * t + 0.75;
-    } else if (x < 2.5 / d1) {
-        const double t = x - 2.25 / d1;
-        return n1 * t * t + 0.9375;
-    } else {
-        const double t = x - 2.625 / d1;
-        return n1 * t * t + 0.984375;
-    }
-}
-
-void apply_separable_box_blur_roi_rgba(
-    std::vector<uint8_t>& rgba,
-    uint32_t w,
-    uint32_t h,
-    int rx0,
-    int ry0,
-    int rx1,
-    int ry1,
-    int radius
-) {
-    if (radius <= 0 || w == 0 || h == 0 || rgba.size() < static_cast<size_t>(w) * h * 4) return;
-    rx0 = std::clamp(rx0, 0, static_cast<int>(w));
-    ry0 = std::clamp(ry0, 0, static_cast<int>(h));
-    rx1 = std::clamp(rx1, 0, static_cast<int>(w));
-    ry1 = std::clamp(ry1, 0, static_cast<int>(h));
-    const int rw = rx1 - rx0;
-    const int rh = ry1 - ry0;
-    if (rw <= 1 || rh <= 1) return;
-
-    const int rad = std::clamp(radius, 1, 36);
-    const size_t n_pix = static_cast<size_t>(rw) * rh;
-    std::vector<float> buf_a(n_pix * 4, 0.0f);
-    std::vector<float> buf_b(n_pix * 4, 0.0f);
-
-    // Convert Straight RGBA8 ROI -> Premultiplied float RGBA
-    for (int y = 0; y < rh; ++y) {
-        const uint8_t* src_row = rgba.data() + (static_cast<size_t>(ry0 + y) * w + rx0) * 4;
-        float* dst_row = buf_a.data() + static_cast<size_t>(y) * rw * 4;
-        for (int x = 0; x < rw; ++x) {
-            const float a = static_cast<float>(src_row[x * 4 + 3]);
-            const float norm_a = a / 255.0f;
-            dst_row[x * 4 + 0] = static_cast<float>(src_row[x * 4 + 0]) * norm_a;
-            dst_row[x * 4 + 1] = static_cast<float>(src_row[x * 4 + 1]) * norm_a;
-            dst_row[x * 4 + 2] = static_cast<float>(src_row[x * 4 + 2]) * norm_a;
-            dst_row[x * 4 + 3] = a;
-        }
-    }
-
-    auto box_pass_h = [&](const std::vector<float>& src, std::vector<float>& dst) {
-        std::vector<float> pref(static_cast<size_t>(rw + 1) * 4, 0.0f);
-        for (int y = 0; y < rh; ++y) {
-            const float* srow = src.data() + static_cast<size_t>(y) * rw * 4;
-            float* drow = dst.data() + static_cast<size_t>(y) * rw * 4;
-            pref[0] = pref[1] = pref[2] = pref[3] = 0.0f;
-            for (int x = 0; x < rw; ++x) {
-                pref[(x + 1) * 4 + 0] = pref[x * 4 + 0] + srow[x * 4 + 0];
-                pref[(x + 1) * 4 + 1] = pref[x * 4 + 1] + srow[x * 4 + 1];
-                pref[(x + 1) * 4 + 2] = pref[x * 4 + 2] + srow[x * 4 + 2];
-                pref[(x + 1) * 4 + 3] = pref[x * 4 + 3] + srow[x * 4 + 3];
-            }
-            for (int x = 0; x < rw; ++x) {
-                const int lo = std::max(0, x - rad);
-                const int hi = std::min(rw - 1, x + rad);
-                const float inv = 1.0f / static_cast<float>(hi - lo + 1);
-                drow[x * 4 + 0] = (pref[(hi + 1) * 4 + 0] - pref[lo * 4 + 0]) * inv;
-                drow[x * 4 + 1] = (pref[(hi + 1) * 4 + 1] - pref[lo * 4 + 1]) * inv;
-                drow[x * 4 + 2] = (pref[(hi + 1) * 4 + 2] - pref[lo * 4 + 2]) * inv;
-                drow[x * 4 + 3] = (pref[(hi + 1) * 4 + 3] - pref[lo * 4 + 3]) * inv;
-            }
-        }
-    };
-
-    auto box_pass_v = [&](const std::vector<float>& src, std::vector<float>& dst) {
-        std::vector<float> pref(static_cast<size_t>(rh + 1) * 4, 0.0f);
-        for (int x = 0; x < rw; ++x) {
-            pref[0] = pref[1] = pref[2] = pref[3] = 0.0f;
-            for (int y = 0; y < rh; ++y) {
-                const float* p = src.data() + (static_cast<size_t>(y) * rw + x) * 4;
-                pref[(y + 1) * 4 + 0] = pref[y * 4 + 0] + p[0];
-                pref[(y + 1) * 4 + 1] = pref[y * 4 + 1] + p[1];
-                pref[(y + 1) * 4 + 2] = pref[y * 4 + 2] + p[2];
-                pref[(y + 1) * 4 + 3] = pref[y * 4 + 3] + p[3];
-            }
-            for (int y = 0; y < rh; ++y) {
-                const int lo = std::max(0, y - rad);
-                const int hi = std::min(rh - 1, y + rad);
-                const float inv = 1.0f / static_cast<float>(hi - lo + 1);
-                float* d = dst.data() + (static_cast<size_t>(y) * rw + x) * 4;
-                d[0] = (pref[(hi + 1) * 4 + 0] - pref[lo * 4 + 0]) * inv;
-                d[1] = (pref[(hi + 1) * 4 + 1] - pref[lo * 4 + 1]) * inv;
-                d[2] = (pref[(hi + 1) * 4 + 2] - pref[lo * 4 + 2]) * inv;
-                d[3] = (pref[(hi + 1) * 4 + 3] - pref[lo * 4 + 3]) * inv;
-            }
-        }
-    };
-
-    // 2 iterations of separable box blur closely approximate a smooth Gaussian blur
-    box_pass_h(buf_a, buf_b);
-    box_pass_v(buf_b, buf_a);
-    box_pass_h(buf_a, buf_b);
-    box_pass_v(buf_b, buf_a);
-
-    // Unpremultiply back into Straight RGBA8
-    for (int y = 0; y < rh; ++y) {
-        uint8_t* dst_row = rgba.data() + (static_cast<size_t>(ry0 + y) * w + rx0) * 4;
-        const float* src_row = buf_a.data() + static_cast<size_t>(y) * rw * 4;
-        for (int x = 0; x < rw; ++x) {
-            const float a = src_row[x * 4 + 3];
-            if (a <= 0.5f) {
-                dst_row[x * 4 + 0] = 0;
-                dst_row[x * 4 + 1] = 0;
-                dst_row[x * 4 + 2] = 0;
-                dst_row[x * 4 + 3] = 0;
-            } else {
-                const float inv_norm_a = 255.0f / a;
-                dst_row[x * 4 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(src_row[x * 4 + 0] * inv_norm_a)), 0, 255));
-                dst_row[x * 4 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(src_row[x * 4 + 1] * inv_norm_a)), 0, 255));
-                dst_row[x * 4 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(src_row[x * 4 + 2] * inv_norm_a)), 0, 255));
-                dst_row[x * 4 + 3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(a)), 0, 255));
-            }
-        }
-    }
-}
+using fast_text::ease_out_quad;
+using fast_text::ease_out_cubic;
+using fast_text::ease_in_cubic;
+using fast_text::ease_out_quint;
+using fast_text::ease_in_out_cubic;
+using fast_text::ease_out_back;
+using fast_text::ease_out_bounce;
+using fast_text::apply_separable_box_blur_roi_rgba;
 
 struct TextRenderCache {
     static constexpr size_t kMaxEntries = 96;
@@ -620,17 +461,66 @@ struct CaptionRenderExtra {
 
 #ifdef _WIN32
 
+struct GdiplusAnimCharUnit {
+    std::wstring glyph;
+    float x0 = 0.0f;
+    float line_dy = 0.0f;
+    float line_cx = 0.0f;
+    float char_cx = 0.0f;
+    float char_cy = 0.0f;
+    int visible_idx = 0;
+};
+
+struct GdiplusAnimLayout {
+    std::string key;
+    std::unique_ptr<Gdiplus::FontFamily> family;
+    INT font_style = 0;
+    float em_size = 0.0f;
+    float initial_em = 0.0f;
+    double initial_scale = 1.0;
+    double final_scale = 1.0;
+    float fitted_em = 0.0f;
+    float fit_shift_x = 0.0f;
+    float fit_shift_y = 0.0f;
+    Gdiplus::RectF bounds{};
+    std::unique_ptr<Gdiplus::GraphicsPath> base_path;
+    std::vector<GdiplusAnimCharUnit> char_units;
+    int total_visible_chars = 0;
+    std::string sprite_style_key;
+    fast_text::SpriteTile base_sprite;
+    std::vector<fast_text::SpriteTile> char_sprites;
+    std::vector<fast_text::AnimCharPos> char_pos;
+};
+
 struct GdiplusRuntime {
     ULONG_PTR token = 0;
     bool ok = false;
     std::mutex mu;
+    std::unique_ptr<Gdiplus::Bitmap> scratch_bmp;
+    uint32_t scratch_w = 0;
+    uint32_t scratch_h = 0;
+    std::vector<std::unique_ptr<GdiplusAnimLayout>> anim_cache;
 
     GdiplusRuntime() {
         Gdiplus::GdiplusStartupInput input;
         ok = (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
     }
     ~GdiplusRuntime() {
+        anim_cache.clear();
+        scratch_bmp.reset();
         if (ok) Gdiplus::GdiplusShutdown(token);
+    }
+    Gdiplus::Bitmap* ensure_scratch(uint32_t need_w, uint32_t need_h) {
+        const uint32_t rw = std::max<uint32_t>(64u, ((need_w + 63u) / 64u) * 64u);
+        const uint32_t rh = std::max<uint32_t>(64u, ((need_h + 63u) / 64u) * 64u);
+        if (scratch_bmp && scratch_w >= rw && scratch_h >= rh) return scratch_bmp.get();
+        const uint32_t nw = std::max(scratch_w, rw);
+        const uint32_t nh = std::max(scratch_h, rh);
+        auto nb = std::make_unique<Gdiplus::Bitmap>(static_cast<INT>(nw), static_cast<INT>(nh), PixelFormat32bppPARGB);
+        if (nb->GetLastStatus() != Gdiplus::Ok) return nullptr;
+        scratch_bmp = std::move(nb);
+        scratch_w = nw; scratch_h = nh;
+        return scratch_bmp.get();
     }
 };
 
@@ -837,34 +727,7 @@ void pargb_bitmap_to_rgba(Gdiplus::Bitmap& b, uint32_t w, uint32_t h, std::vecto
     Gdiplus::BitmapData bd{};
     Gdiplus::Rect lock_rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
     if (b.LockBits(&lock_rc, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) != Gdiplus::Ok) return;
-    const auto* base = static_cast<const uint8_t*>(bd.Scan0);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = base + static_cast<ptrdiff_t>(y) * bd.Stride;
-        uint8_t* dst = out_rgba.data() + static_cast<size_t>(y) * w * 4;
-        for (uint32_t x = 0; x < w; ++x) {
-            const uint8_t pb = row[x * 4 + 0];
-            const uint8_t pg = row[x * 4 + 1];
-            const uint8_t pr = row[x * 4 + 2];
-            const uint8_t a  = row[x * 4 + 3];
-            if (a == 0) {
-                dst[x * 4 + 0] = 0;
-                dst[x * 4 + 1] = 0;
-                dst[x * 4 + 2] = 0;
-                dst[x * 4 + 3] = 0;
-            } else if (a == 255) {
-                dst[x * 4 + 0] = pr;
-                dst[x * 4 + 1] = pg;
-                dst[x * 4 + 2] = pb;
-                dst[x * 4 + 3] = 255;
-            } else {
-                const uint32_t half = a / 2;
-                dst[x * 4 + 0] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(pr) * 255 + half) / a));
-                dst[x * 4 + 1] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(pg) * 255 + half) / a));
-                dst[x * 4 + 2] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(pb) * 255 + half) / a));
-                dst[x * 4 + 3] = a;
-            }
-        }
-    }
+    fast_text::pbgra_tile_to_straight_rgba(static_cast<const uint8_t*>(bd.Scan0), bd.Stride, w, h, out_rgba.data(), w, h, 0, 0);
     b.UnlockBits(&bd);
 }
 
@@ -918,35 +781,48 @@ struct DWriteLocalContext {
     Microsoft::WRL::ComPtr<IDWriteFactory2> dwrite_factory2;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke;
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic_factory;
+    uint32_t surf_w = 0;
+    uint32_t surf_h = 0;
+    Microsoft::WRL::ComPtr<IWICBitmap> surf_bmp;
+    Microsoft::WRL::ComPtr<ID2D1RenderTarget> surf_rt;
+    std::vector<fast_text::KaraokeSweepTile> karaoke_sweep_cache;
 
     bool init() {
         if (ok) return true;
         HRESULT hr = D2D1CreateFactory(
-            D2D1_FACTORY_TYPE_SINGLE_THREADED,
-            __uuidof(ID2D1Factory),
-            nullptr,
-            reinterpret_cast<void**>(d2d_factory.GetAddressOf())
-        );
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr,
+            reinterpret_cast<void**>(d2d_factory.GetAddressOf()));
         if (FAILED(hr) || !d2d_factory) return false;
         hr = DWriteCreateFactory(
-            DWRITE_FACTORY_TYPE_SHARED,
-            __uuidof(IDWriteFactory2),
-            reinterpret_cast<IUnknown**>(dwrite_factory2.GetAddressOf())
-        );
+            DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory2),
+            reinterpret_cast<IUnknown**>(dwrite_factory2.GetAddressOf()));
         if (FAILED(hr) || !dwrite_factory2) return false;
         D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND,
-            D2D1_CAP_STYLE_ROUND,
-            D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND,
-            2.0f
-        );
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 2.0f);
         d2d_factory->CreateStrokeStyle(&ssp, nullptr, 0, &round_stroke);
-        hr = CoCreateInstance(
-            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory)
-        );
+        hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory));
         if (FAILED(hr) || !wic_factory) return false;
         ok = true;
+        return true;
+    }
+
+    bool ensure_surface(uint32_t need_w, uint32_t need_h) {
+        const uint32_t rw = std::max<uint32_t>(64u, ((need_w + 63u) / 64u) * 64u);
+        const uint32_t rh = std::max<uint32_t>(64u, ((need_h + 63u) / 64u) * 64u);
+        if (surf_bmp && surf_rt && surf_w >= rw && surf_h >= rh) return true;
+        const uint32_t nw = std::max(surf_w, rw);
+        const uint32_t nh = std::max(surf_h, rh);
+        Microsoft::WRL::ComPtr<IWICBitmap> nb;
+        if (FAILED(wic_factory->CreateBitmap(nw, nh, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &nb)) || !nb) return false;
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+        Microsoft::WRL::ComPtr<ID2D1RenderTarget> nrt;
+        if (FAILED(d2d_factory->CreateWicBitmapRenderTarget(nb.Get(), &props, &nrt)) || !nrt) return false;
+        nrt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        nrt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        surf_bmp = std::move(nb); surf_rt = std::move(nrt);
+        surf_w = nw; surf_h = nh;
         return true;
     }
 };
@@ -1070,14 +946,22 @@ public:
 
         D2D1_MATRIX_3X2_F prev_xf{};
         rt_->GetTransform(&prev_xf);
-        rt_->SetTransform(D2D1::Matrix3x2F::Translation(baselineOriginX + offset_x_, baselineOriginY + offset_y_));
         if (mode_ == Mode::Shadow) {
-            rt_->FillGeometry(path_geo.Get(), brush_);
+            for (int t = 0; t < tap_count_; ++t) {
+                rt_->SetTransform(D2D1::Matrix3x2F::Translation(baselineOriginX + tap_x_[t], baselineOriginY + tap_y_[t]));
+                rt_->FillGeometry(path_geo.Get(), brush_);
+            }
         } else if (stroke_width_ > 0.05f) {
+            rt_->SetTransform(D2D1::Matrix3x2F::Translation(baselineOriginX + offset_x_, baselineOriginY + offset_y_));
             rt_->DrawGeometry(path_geo.Get(), brush_, stroke_width_, round_stroke_);
         }
         rt_->SetTransform(prev_xf);
         return S_OK;
+    }
+
+    void set_shadow_taps(const float* dx, const float* dy, int count) {
+        tap_count_ = std::clamp(count, 1, 5);
+        for (int i = 0; i < tap_count_; ++i) { tap_x_[i] = dx[i]; tap_y_[i] = dy[i]; }
     }
 
     HRESULT STDMETHODCALLTYPE DrawUnderline(void* /*cdc*/, FLOAT, FLOAT, DWRITE_UNDERLINE const*, IUnknown*) override { return S_OK; }
@@ -1094,10 +978,20 @@ private:
     float stroke_width_;
     float offset_x_;
     float offset_y_;
+    int tap_count_ = 1;
+    float tap_x_[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float tap_y_[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     ULONG ref_count_ = 1;
 };
 
 std::wstring resolve_dwrite_font_name(IDWriteFactory2* dw, const std::string& requested, bool non_ascii, bool is_rtl) {
+    const std::string cache_key = requested + (non_ascii ? "|1" : "|0") + (is_rtl ? "|R" : "|L");
+    std::wstring cached;
+    if (fast_text::FontNameLookupCache::shared().find(cache_key, cached)) return cached;
+    auto remember = [&](std::wstring res) -> std::wstring {
+        fast_text::FontNameLookupCache::shared().put(cache_key, res);
+        return res;
+    };
     Microsoft::WRL::ComPtr<IDWriteFontCollection> sys_fonts;
     dw->GetSystemFontCollection(&sys_fonts, FALSE);
     auto exists_in_sys = [&](const std::wstring& w) -> bool {
@@ -1128,65 +1022,63 @@ std::wstring resolve_dwrite_font_name(IDWriteFactory2* dw, const std::string& re
         requested.find("\xE6\x80\x9D\xE6\xBA\x90\xE9\xBB\x91\xE4\xBD\x93") != std::string::npos;
 
     if (wants_serif_sc) {
-        if (exists_in_sys(L"Noto Serif SC")) return L"Noto Serif SC";
-        if (exists_in_sys(L"Source Han Serif SC")) return L"Source Han Serif SC";
+        if (exists_in_sys(L"Noto Serif SC")) return remember(L"Noto Serif SC");
+        if (exists_in_sys(L"Source Han Serif SC")) return remember(L"Source Han Serif SC");
     }
     if (wants_rounded_ofl) {
-        if (exists_in_sys(L"Resource Han Rounded CN")) return L"Resource Han Rounded CN";
-        if (exists_in_sys(L"GenJyuuGothic")) return L"GenJyuuGothic";
-        if (exists_in_sys(L"Noto Sans SC")) return L"Noto Sans SC";
+        if (exists_in_sys(L"Resource Han Rounded CN")) return remember(L"Resource Han Rounded CN");
+        if (exists_in_sys(L"GenJyuuGothic")) return remember(L"GenJyuuGothic");
+        if (exists_in_sys(L"Noto Sans SC")) return remember(L"Noto Sans SC");
     }
     if (wants_sans_sc) {
-        if (exists_in_sys(L"Noto Sans SC")) return L"Noto Sans SC";
-        if (exists_in_sys(L"Source Han Sans SC")) return L"Source Han Sans SC";
+        if (exists_in_sys(L"Noto Sans SC")) return remember(L"Noto Sans SC");
+        if (exists_in_sys(L"Source Han Sans SC")) return remember(L"Source Han Sans SC");
     }
-
     const bool generic_latin = requested.empty() || requested == "System" || requested == "Helvetica" || requested == "Helvetica Neue";
     const bool is_jp_source_han = (req_low.find("source han") != std::string::npos && req_low.find("jp") != std::string::npos);
     if (!generic_latin && !is_jp_source_han) {
         const std::wstring wreq = utf8_to_wide(requested);
-        if (exists_in_sys(wreq)) return wreq;
+        if (exists_in_sys(wreq)) return remember(wreq);
     }
-    // Prefer open-source OFL 1.1 Noto Sans SC first for CJK / general video typography.
-    if (exists_in_sys(L"Noto Sans SC")) return L"Noto Sans SC";
-    if (exists_in_sys(L"Source Han Sans SC")) return L"Source Han Sans SC";
-    if (is_rtl && exists_in_sys(L"Segoe UI")) return L"Segoe UI";
-    if (non_ascii && exists_in_sys(L"Microsoft YaHei UI")) return L"Microsoft YaHei UI";
-    if (exists_in_sys(L"Segoe UI")) return L"Segoe UI";
-    if (exists_in_sys(L"Microsoft YaHei")) return L"Microsoft YaHei";
-    return L"Arial";
+    if (exists_in_sys(L"Noto Sans SC")) return remember(L"Noto Sans SC");
+    if (exists_in_sys(L"Source Han Sans SC")) return remember(L"Source Han Sans SC");
+    if (is_rtl && exists_in_sys(L"Segoe UI")) return remember(L"Segoe UI");
+    if (non_ascii && exists_in_sys(L"Microsoft YaHei UI")) return remember(L"Microsoft YaHei UI");
+    if (exists_in_sys(L"Segoe UI")) return remember(L"Segoe UI");
+    if (exists_in_sys(L"Microsoft YaHei")) return remember(L"Microsoft YaHei");
+    return remember(L"Arial");
 }
 
-std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
+std::shared_ptr<std::vector<uint8_t>> rasterize_text_dwrite_with_ctx_shared(
     DWriteLocalContext& rt_ctx,
     const TextStyle& style,
     uint32_t out_w,
     uint32_t out_h,
     int highlight_word_idx = -1,
     const RGBA* highlight_color = nullptr,
-    const CaptionRenderExtra* extra = nullptr
+    const CaptionRenderExtra* extra = nullptr,
+    bool full_canvas_dirty = false
 ) {
-    if (style.text.empty() || out_w == 0 || out_h == 0 || !rt_ctx.ok) return {};
+    if (style.text.empty() || out_w == 0 || out_h == 0 || !rt_ctx.ok) return nullptr;
 
-    Microsoft::WRL::ComPtr<IWICBitmap> wic_bmp;
-    if (FAILED(rt_ctx.wic_factory->CreateBitmap(out_w, out_h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wic_bmp)) || !wic_bmp) {
-        return {};
+    const bool use_karaoke_pre = (highlight_word_idx >= 0 && highlight_color != nullptr);
+    const bool eligible_sweep_cache = use_karaoke_pre && extra && extra->karaoke_sweep && extra->word_styles.empty();
+    std::string sweep_cache_key;
+    if (eligible_sweep_cache) {
+        sweep_cache_key = fast_text::make_karaoke_sweep_cache_key(
+            style, out_w, out_h, highlight_word_idx, *highlight_color, extra->hl_scale,
+            extra->pill_bg, extra->pill_color, extra->pill_radius,
+            extra->has_bilingual_second_line, extra->bilingual_scale);
+        for (const auto& ce : rt_ctx.karaoke_sweep_cache) {
+            if (ce.key == sweep_cache_key) {
+                return fast_text::materialize_karaoke_sweep_entry(
+                    ce, std::clamp(extra->hl_word_frac, 0.0, 1.0), out_w, out_h, full_canvas_dirty);
+            }
+        }
     }
-    D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f,
-        96.0f
-    );
-    Microsoft::WRL::ComPtr<ID2D1RenderTarget> d2d_rt;
-    if (FAILED(rt_ctx.d2d_factory->CreateWicBitmapRenderTarget(wic_bmp.Get(), &rt_props, &d2d_rt)) || !d2d_rt) {
-        return {};
-    }
-    d2d_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    d2d_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     const std::wstring wtext = utf8_to_wide(style.text);
-    if (wtext.empty()) return {};
+    if (wtext.empty()) return nullptr;
 
     const bool is_rtl = detect_text_is_rtl(style.text, style.writing_direction);
     const std::wstring font_w = resolve_dwrite_font_name(rt_ctx.dwrite_factory2.Get(), style.font_name, contains_non_ascii(style.text), is_rtl);
@@ -1241,9 +1133,7 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
         Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;
         if (FAILED(rt_ctx.dwrite_factory2->CreateTextFormat(
                 font_w.c_str(), nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                em_size, L"", &fmt)) || !fmt) {
-            return {};
-        }
+                em_size, L"", &fmt)) || !fmt) return nullptr;
         fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
@@ -1252,9 +1142,7 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
         Microsoft::WRL::ComPtr<IDWriteTextLayout> cand;
         if (FAILED(rt_ctx.dwrite_factory2->CreateTextLayout(
                 wtext.c_str(), static_cast<UINT32>(wtext.size()), fmt.Get(),
-                max_glyph_w, safe_h * 2.0f, &cand)) || !cand) {
-            return {};
-        }
+                max_glyph_w, safe_h * 2.0f, &cand)) || !cand) return nullptr;
         cand->SetReadingDirection(is_rtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 
         if (style.letter_spacing.has_value() && std::abs(*style.letter_spacing) > 0.05) {
@@ -1262,13 +1150,12 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
             if (SUCCEEDED(cand.As(&layout1)) && layout1) {
                 const float track_px = static_cast<float>(*style.letter_spacing * eff_scale);
                 const DWRITE_TEXT_RANGE full_rng{0u, static_cast<UINT32>(wtext.size())};
-                // Apply character spacing strictly to trailing gap so line metrics & centering stay balanced.
                 layout1->SetCharacterSpacing(0.0f, track_px, 0.0f, full_rng);
             }
         }
 
         DWRITE_TEXT_METRICS m{};
-        if (FAILED(cand->GetMetrics(&m))) return {};
+        if (FAILED(cand->GetMetrics(&m))) return nullptr;
         layout = cand;
         tm = m;
 
@@ -1289,33 +1176,26 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
         em_size = std::max(8.0f, em_size * std::clamp(shrink, 0.50f, 0.92f));
     }
 
-    if (!layout) return {};
+    if (!layout) return nullptr;
 
     const bool use_bilingual = (extra && extra->has_bilingual_second_line);
     const size_t bilingual_split_pos = use_bilingual ? wtext.rfind(L'\n') : std::wstring::npos;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> bi_brush;
+    bool has_bi_rng = false;
+    DWRITE_TEXT_RANGE bi_rng{0, 0};
     if (bilingual_split_pos != std::wstring::npos && bilingual_split_pos + 1 < wtext.size()) {
-        const DWRITE_TEXT_RANGE bi_rng{
+        bi_rng = DWRITE_TEXT_RANGE{
             static_cast<UINT32>(bilingual_split_pos + 1),
             static_cast<UINT32>(wtext.size() - (bilingual_split_pos + 1))
         };
+        has_bi_rng = true;
         const float bi_ratio = (extra && extra->bilingual_scale >= 0.45 && extra->bilingual_scale <= 0.90)
-            ? static_cast<float>(extra->bilingual_scale)
-            : 0.68f;
+            ? static_cast<float>(extra->bilingual_scale) : 0.68f;
         layout->SetFontSize(em_size * bi_ratio, bi_rng);
-        // Keep secondary Latin/English line tracking refined and compact instead of inheriting wide CJK tracking.
-        {
-            Microsoft::WRL::ComPtr<IDWriteTextLayout1> layout1;
-            if (SUCCEEDED(layout.As(&layout1)) && layout1) {
-                const float bi_track = static_cast<float>(std::clamp(style.letter_spacing.value_or(0.0) * 0.15, 0.0, 2.0) * initial_scale);
-                layout1->SetCharacterSpacing(0.0f, bi_track, 0.0f, bi_rng);
-            }
+        Microsoft::WRL::ComPtr<IDWriteTextLayout1> layout1;
+        if (SUCCEEDED(layout.As(&layout1)) && layout1) {
+            const float bi_track = static_cast<float>(std::clamp(style.letter_spacing.value_or(0.0) * 0.15, 0.0, 2.0) * initial_scale);
+            layout1->SetCharacterSpacing(0.0f, bi_track, 0.0f, bi_rng);
         }
-        d2d_rt->CreateSolidColorBrush(
-            D2D1::ColorF(0.96f, 0.97f, 1.0f, static_cast<float>(std::clamp(style.color.a * 0.80, 0.15, 0.92))),
-            &bi_brush
-        );
-        if (bi_brush) layout->SetDrawingEffect(bi_brush.Get(), bi_rng);
         layout->GetMetrics(&tm);
     }
 
@@ -1334,16 +1214,6 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
                     rt_ctx.dwrite_factory2.Get(), *word_style.font_name, contains_non_ascii(style.text), is_rtl);
                 layout->SetFontFamilyName(range_font.c_str(), range);
             }
-            if (word_style.color.has_value()) {
-                const auto& color = *word_style.color;
-                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
-                d2d_rt->CreateSolidColorBrush(
-                    D2D1::ColorF(static_cast<float>(color.r), static_cast<float>(color.g),
-                                 static_cast<float>(color.b), static_cast<float>(color.a)),
-                    &brush
-                );
-                if (brush) layout->SetDrawingEffect(brush.Get(), range);
-            }
         }
         layout->GetMetrics(&tm);
     }
@@ -1351,16 +1221,10 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
     const bool use_karaoke = (highlight_word_idx >= 0 && highlight_color != nullptr);
     const bool sweep_mode = (extra && extra->karaoke_sweep);
     const double sweep_frac = (extra && sweep_mode) ? std::clamp(extra->hl_word_frac, 0.0, 1.0) : 1.0;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hl_brush;
+    std::vector<DWRITE_TEXT_RANGE> hl_full_ranges;
     DWRITE_TEXT_RANGE cur_sweep_rng{0, 0};
     bool has_cur_sweep_rng = false;
     if (use_karaoke) {
-        d2d_rt->CreateSolidColorBrush(
-            D2D1::ColorF(static_cast<float>(highlight_color->r), static_cast<float>(highlight_color->g),
-                         static_cast<float>(highlight_color->b), static_cast<float>(highlight_color->a)),
-            &hl_brush
-        );
-        // Locate highlight_word_idx token across primary lyric lines (excluding optional bilingual line)
         std::vector<std::wstring> line_strs;
         std::wistringstream wiss(wtext);
         std::wstring wl;
@@ -1377,17 +1241,13 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
             for (const auto& tok : toks) {
                 const size_t pos = wtext.find(tok.text, cursor);
                 if (pos != std::wstring::npos) {
-                    if (bilingual_split_pos != std::wstring::npos && pos >= bilingual_split_pos) {
-                        done_hl = true;
-                        break;
-                    }
+                    if (bilingual_split_pos != std::wstring::npos && pos >= bilingual_split_pos) { done_hl = true; break; }
                     const bool is_cur = (tok_idx == highlight_word_idx);
                     const bool should_hl_full = sweep_mode
-                        ? (tok_idx < highlight_word_idx || (is_cur && sweep_frac >= 0.995))
-                        : is_cur;
+                        ? (tok_idx < highlight_word_idx || (is_cur && sweep_frac >= 0.995)) : is_cur;
                     const DWRITE_TEXT_RANGE rng{static_cast<UINT32>(pos), static_cast<UINT32>(tok.text.size())};
                     if (should_hl_full) {
-                        if (hl_brush) layout->SetDrawingEffect(hl_brush.Get(), rng);
+                        hl_full_ranges.push_back(rng);
                     } else if (is_cur && sweep_mode && sweep_frac > 0.005) {
                         cur_sweep_rng = rng;
                         has_cur_sweep_rng = true;
@@ -1396,10 +1256,7 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
                         layout->SetFontSize(em_size * static_cast<float>(std::clamp(extra->hl_scale, 0.85, 1.35)), rng);
                     }
                     cursor = pos + tok.text.size();
-                    if (is_cur) {
-                        done_hl = true;
-                        break;
-                    }
+                    if (is_cur) { done_hl = true; break; }
                 }
                 ++tok_idx;
             }
@@ -1423,13 +1280,9 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
     if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
         const float dist = static_cast<float>(std::max(0.0, style.shadow->distance) * final_scale);
         const float blur = static_cast<float>(std::max(0.0, style.shadow->blur) * final_scale);
-        const float bdx = dist * 0.55f;
-        const float bdy = dist * 0.85f;
-        const float halo = blur * 0.25f;
-        sh_left = std::max(0.0f, -(bdx - halo));
-        sh_right = std::max(0.0f, bdx + halo);
-        sh_top = std::max(0.0f, -(bdy - halo));
-        sh_bottom = std::max(0.0f, bdy + halo);
+        const float bdx = dist * 0.55f, bdy = dist * 0.85f, halo = blur * 0.25f;
+        sh_left = std::max(0.0f, -(bdx - halo)); sh_right = std::max(0.0f, bdx + halo);
+        sh_top = std::max(0.0f, -(bdy - halo));  sh_bottom = std::max(0.0f, bdy + halo);
     }
     float bg_pad_x = 0.0f, bg_pad_y = 0.0f;
     if (style.background.has_value() && style.background->on && style.background->opacity > 0.01) {
@@ -1440,8 +1293,7 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
         bg_pad_y = std::max(4.0f, em_size * 0.24f);
     }
 
-    const float bx0 = draw_x + tm.left;
-    const float by0 = draw_y + tm.top;
+    const float bx0 = draw_x + tm.left, by0 = draw_y + tm.top;
     const float eff_left = bx0 - outline_half - std::max(sh_left, bg_pad_x);
     const float eff_right = bx0 + ink_w + outline_half + std::max(sh_right, bg_pad_x);
     const float eff_top = by0 - outline_half - std::max(sh_top, bg_pad_y);
@@ -1454,185 +1306,249 @@ std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
     const float final_bx = draw_x + tm.left;
     const float final_by = draw_y + tm.top;
 
+    // Tight screen-space dirty rect (~10% of 4K canvas -> eliminates 90% D2D clear/raster & unpremul work).
+    DWRITE_OVERHANG_METRICS ov{};
+    float ov_l = 0.0f, ov_r = 0.0f, ov_t = 0.0f, ov_b = 0.0f;
+    if (SUCCEEDED(layout->GetOverhangMetrics(&ov))) {
+        ov_l = std::max(0.0f, ov.left); ov_r = std::max(0.0f, ov.right);
+        ov_t = std::max(0.0f, ov.top);  ov_b = std::max(0.0f, ov.bottom);
+    }
+    const float pad_l = outline_half + std::max(sh_left + ov_l, bg_pad_x + outline_half) + 10.0f;
+    const float pad_r = outline_half + std::max(sh_right + ov_r, bg_pad_x + outline_half) + 10.0f;
+    const float pad_t = outline_half + std::max(sh_top + ov_t, bg_pad_y + outline_half) + 10.0f;
+    const float pad_b = outline_half + std::max(sh_bottom + ov_b, bg_pad_y + outline_half) + 10.0f;
+    const auto dirty = fast_text::make_clamped_dirty_rect(
+        final_bx - pad_l, final_by - pad_t, final_bx + ink_w + pad_r, final_by + ink_h + pad_b, out_w, out_h, 8.0f);
+    const uint32_t tile_w = dirty.width();
+    const uint32_t tile_h = dirty.height();
+    if (tile_w == 0 || tile_h == 0) {
+        return fast_text::TextCanvasBufferPool::shared().acquire(out_w, out_h, fast_text::DirtyRect{0, 0, 0, 0});
+    }
+    if (!rt_ctx.ensure_surface(tile_w, tile_h)) return nullptr;
+    ID2D1RenderTarget* d2d_rt = rt_ctx.surf_rt.Get();
+
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> bi_brush;
+    if (has_bi_rng) {
+        d2d_rt->CreateSolidColorBrush(
+            D2D1::ColorF(0.96f, 0.97f, 1.0f, static_cast<float>(std::clamp(style.color.a * 0.80, 0.15, 0.92))), &bi_brush);
+        if (bi_brush) layout->SetDrawingEffect(bi_brush.Get(), bi_rng);
+    }
+    std::vector<Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> ws_brushes;
+    if (extra && !extra->word_styles.empty()) {
+        for (const auto& word_style : extra->word_styles) {
+            if (!word_style.color.has_value() || word_style.utf16_length == 0 || word_style.utf16_start + word_style.utf16_length > wtext.size()) continue;
+            const auto& color = *word_style.color;
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+            d2d_rt->CreateSolidColorBrush(
+                D2D1::ColorF(static_cast<float>(color.r), static_cast<float>(color.g), static_cast<float>(color.b), static_cast<float>(color.a)), &brush);
+            if (brush) {
+                layout->SetDrawingEffect(brush.Get(), DWRITE_TEXT_RANGE{word_style.utf16_start, word_style.utf16_length});
+                ws_brushes.push_back(std::move(brush));
+            }
+        }
+    }
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hl_brush;
+    if (use_karaoke) {
+        d2d_rt->CreateSolidColorBrush(
+            D2D1::ColorF(static_cast<float>(highlight_color->r), static_cast<float>(highlight_color->g),
+                         static_cast<float>(highlight_color->b), static_cast<float>(highlight_color->a)), &hl_brush);
+        if (hl_brush) {
+            for (const auto& rng : hl_full_ranges) layout->SetDrawingEffect(hl_brush.Get(), rng);
+        }
+    }
+
+    const float ox = static_cast<float>(dirty.x0);
+    const float oy = static_cast<float>(dirty.y0);
+    const float local_draw_x = draw_x - ox;
+    const float local_draw_y = draw_y - oy;
+    const float local_bx = final_bx - ox;
+    const float local_by = final_by - oy;
+
     d2d_rt->BeginDraw();
+    d2d_rt->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, static_cast<float>(tile_w), static_cast<float>(tile_h)), D2D1_ANTIALIAS_MODE_ALIASED);
     d2d_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
     // Layer 0: Caption pill OR Title Backdrop (TextBackground)
     if (extra && extra->pill_bg && extra->pill_color.a > 0.01) {
         const float px = std::max(8.0f, em_size * 0.42f) + outline_half;
         const float py = std::max(4.0f, em_size * 0.24f) + outline_half;
-        const float rx0 = std::max(2.0f, final_bx - px);
-        const float ry0 = std::max(2.0f, final_by - py);
-        const float rx1 = std::min(static_cast<float>(out_w) - 2.0f, final_bx + ink_w + px);
-        const float ry1 = std::min(static_cast<float>(out_h) - 2.0f, final_by + ink_h + py);
+        const float rx0 = std::max(2.0f, final_bx - px) - ox;
+        const float ry0 = std::max(2.0f, final_by - py) - oy;
+        const float rx1 = std::min(static_cast<float>(out_w) - 2.0f, final_bx + ink_w + px) - ox;
+        const float ry1 = std::min(static_cast<float>(out_h) - 2.0f, final_by + ink_h + py) - oy;
         const float rad = std::clamp(static_cast<float>(extra->pill_radius * final_scale), 0.0f, std::min(rx1 - rx0, ry1 - ry0) * 0.49f);
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pill_b;
         d2d_rt->CreateSolidColorBrush(
             D2D1::ColorF(static_cast<float>(extra->pill_color.r), static_cast<float>(extra->pill_color.g),
-                         static_cast<float>(extra->pill_color.b), static_cast<float>(extra->pill_color.a)),
-            &pill_b
-        );
+                         static_cast<float>(extra->pill_color.b), static_cast<float>(extra->pill_color.a)), &pill_b);
         if (pill_b) d2d_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rx0, ry0, rx1, ry1), rad, rad), pill_b.Get());
     } else if (style.background.has_value() && style.background->on && style.background->opacity > 0.01 && style.background->color.a > 0.01) {
         const auto& bg = *style.background;
         const float px = std::max(0.0f, static_cast<float>(bg.padding_x * final_scale)) + outline_half;
         const float py = std::max(0.0f, static_cast<float>(bg.padding_y * final_scale)) + outline_half;
-        const float rx0 = std::max(2.0f, final_bx - px);
-        const float ry0 = std::max(2.0f, final_by - py);
-        const float rx1 = std::min(static_cast<float>(out_w) - 2.0f, final_bx + ink_w + px);
-        const float ry1 = std::min(static_cast<float>(out_h) - 2.0f, final_by + ink_h + py);
+        const float rx0 = std::max(2.0f, final_bx - px) - ox;
+        const float ry0 = std::max(2.0f, final_by - py) - oy;
+        const float rx1 = std::min(static_cast<float>(out_w) - 2.0f, final_bx + ink_w + px) - ox;
+        const float ry1 = std::min(static_cast<float>(out_h) - 2.0f, final_by + ink_h + py) - oy;
         const float rad = std::clamp(static_cast<float>(bg.radius * final_scale), 0.0f, std::min(rx1 - rx0, ry1 - ry0) * 0.49f);
         const float bg_a = static_cast<float>(std::clamp(bg.color.a * bg.opacity, 0.0, 1.0));
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> bg_b;
         d2d_rt->CreateSolidColorBrush(
-            D2D1::ColorF(static_cast<float>(bg.color.r), static_cast<float>(bg.color.g),
-                         static_cast<float>(bg.color.b), bg_a),
-            &bg_b
-        );
+            D2D1::ColorF(static_cast<float>(bg.color.r), static_cast<float>(bg.color.g), static_cast<float>(bg.color.b), bg_a), &bg_b);
         if (bg_b) d2d_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rx0, ry0, rx1, ry1), rad, rad), bg_b.Get());
     }
+    (void)local_bx; (void)local_by;
 
-    // Layer 1: Soft shadow (skips color emoji runs)
+    // Layer 1: Soft shadow (single glyph outline extraction across all 5 taps!)
     if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
         const auto& sh = *style.shadow;
         const float dist = static_cast<float>(std::max(0.0, sh.distance) * final_scale);
         const float blur = static_cast<float>(std::max(0.0, sh.blur) * final_scale);
-        const float base_dx = dist * 0.55f;
-        const float base_dy = dist * 0.85f;
+        const float base_dx = dist * 0.55f, base_dy = dist * 0.85f;
         const int taps = blur > 1.5f ? 5 : 1;
         const float tap_alpha = static_cast<float>(std::clamp(sh.opacity * sh.color.a, 0.0, 1.0)) / static_cast<float>(taps);
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> sh_b;
         d2d_rt->CreateSolidColorBrush(
-            D2D1::ColorF(static_cast<float>(sh.color.r), static_cast<float>(sh.color.g),
-                         static_cast<float>(sh.color.b), tap_alpha),
-            &sh_b
-        );
+            D2D1::ColorF(static_cast<float>(sh.color.r), static_cast<float>(sh.color.g), static_cast<float>(sh.color.b), tap_alpha), &sh_b);
         if (sh_b) {
             static constexpr float kOff[5][2] = {{0.0f, 0.0f}, {-0.6f, 0.0f}, {0.6f, 0.0f}, {0.0f, -0.6f}, {0.0f, 0.6f}};
-            for (int t = 0; t < taps; ++t) {
-                DWriteOutlineShadowRenderer sr(
-                    rt_ctx.d2d_factory.Get(), rt_ctx.dwrite_factory2.Get(), d2d_rt.Get(), sh_b.Get(),
-                    rt_ctx.round_stroke.Get(), DWriteOutlineShadowRenderer::Mode::Shadow,
-                    0.0f, base_dx + kOff[t][0] * blur * 0.35f, base_dy + kOff[t][1] * blur * 0.35f
-                );
-                layout->Draw(nullptr, &sr, draw_x, draw_y);
-            }
+            float tx[5], ty[5];
+            for (int t = 0; t < taps; ++t) { tx[t] = base_dx + kOff[t][0] * blur * 0.35f; ty[t] = base_dy + kOff[t][1] * blur * 0.35f; }
+            DWriteOutlineShadowRenderer sr(
+                rt_ctx.d2d_factory.Get(), rt_ctx.dwrite_factory2.Get(), d2d_rt, sh_b.Get(),
+                rt_ctx.round_stroke.Get(), DWriteOutlineShadowRenderer::Mode::Shadow, 0.0f, tx[0], ty[0]);
+            sr.set_shadow_taps(tx, ty, taps);
+            layout->Draw(nullptr, &sr, local_draw_x, local_draw_y);
         }
     }
 
-    // Layer 2: Crisp rounded vector outline (skips color emoji runs via TranslateColorGlyphRun)
+    // Layer 2: Crisp rounded vector outline
     if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
         const auto& o = *style.outline;
         const float pen_w = static_cast<float>(std::max(1.0, o.width * final_scale * 2.0));
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> o_b;
         d2d_rt->CreateSolidColorBrush(
             D2D1::ColorF(static_cast<float>(o.color.r), static_cast<float>(o.color.g),
-                         static_cast<float>(o.color.b), static_cast<float>(o.color.a)),
-            &o_b
-        );
+                         static_cast<float>(o.color.b), static_cast<float>(o.color.a)), &o_b);
         if (o_b) {
             DWriteOutlineShadowRenderer ordr(
-                rt_ctx.d2d_factory.Get(), rt_ctx.dwrite_factory2.Get(), d2d_rt.Get(), o_b.Get(),
-                rt_ctx.round_stroke.Get(), DWriteOutlineShadowRenderer::Mode::Outline,
-                pen_w, 0.0f, 0.0f
-            );
-            layout->Draw(nullptr, &ordr, draw_x, draw_y);
+                rt_ctx.d2d_factory.Get(), rt_ctx.dwrite_factory2.Get(), d2d_rt, o_b.Get(),
+                rt_ctx.round_stroke.Get(), DWriteOutlineShadowRenderer::Mode::Outline, pen_w, 0.0f, 0.0f);
+            layout->Draw(nullptr, &ordr, local_draw_x, local_draw_y);
         }
     }
 
-    // Layer 3: Main text fill + D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT (color emoji & complex scripts)
+    // Layer 3: Main text fill + intra-glyph progressive sweep (\kf)
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fg_b;
     d2d_rt->CreateSolidColorBrush(
         D2D1::ColorF(static_cast<float>(style.color.r), static_cast<float>(style.color.g),
-                     static_cast<float>(style.color.b), static_cast<float>(style.color.a)),
-        &fg_b
-    );
+                     static_cast<float>(style.color.b), static_cast<float>(style.color.a)), &fg_b);
+    if (eligible_sweep_cache && fg_b && hl_brush) {
+        d2d_rt->DrawTextLayout(D2D1::Point2F(local_draw_x, local_draw_y), layout.Get(), fg_b.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        d2d_rt->PopAxisAlignedClip();
+        if (FAILED(d2d_rt->EndDraw())) return nullptr;
+        fast_text::KaraokeSweepTile ce;
+        ce.key = sweep_cache_key; ce.dirty = dirty; ce.tile_w = tile_w; ce.tile_h = tile_h;
+        WICRect wic_rc{0, 0, static_cast<INT>(tile_w), static_cast<INT>(tile_h)};
+        auto grab_tile = [&](std::vector<uint8_t>& dst) -> bool {
+            Microsoft::WRL::ComPtr<IWICBitmapLock> lk;
+            if (FAILED(rt_ctx.surf_bmp->Lock(&wic_rc, WICBitmapLockRead, &lk)) || !lk) return false;
+            UINT stride = 0, buf_sz = 0; BYTE* ptr = nullptr; lk->GetStride(&stride);
+            if (FAILED(lk->GetDataPointer(&buf_sz, &ptr)) || !ptr) return false;
+            dst.resize(static_cast<size_t>(tile_w) * tile_h * 4u);
+            for (uint32_t y = 0; y < tile_h; ++y) std::memcpy(dst.data() + static_cast<size_t>(y) * tile_w * 4u, ptr + static_cast<size_t>(y) * stride, static_cast<size_t>(tile_w) * 4u);
+            return true;
+        };
+        if (!grab_tile(ce.normal_pbgra)) return nullptr;
+        DWRITE_HIT_TEST_METRICS htm{}; UINT32 actual_cnt = 0;
+        if (has_cur_sweep_rng && cur_sweep_rng.length > 0 &&
+            SUCCEEDED(layout->HitTestTextRange(cur_sweep_rng.startPosition, cur_sweep_rng.length, local_draw_x, local_draw_y, &htm, 1, &actual_cnt)) &&
+            actual_cnt >= 1 && htm.width > 0.5f && htm.height > 0.5f) {
+            ce.has_hit = true; ce.hit_l = htm.left; ce.hit_t = htm.top; ce.hit_w = htm.width; ce.hit_h = htm.height;
+            const D2D1_RECT_F word_rc = D2D1::RectF(
+                std::max(0.0f, htm.left - 3.0f), std::max(0.0f, htm.top - 6.0f),
+                std::min(static_cast<float>(tile_w), htm.left + htm.width + 3.0f), std::min(static_cast<float>(tile_h), htm.top + htm.height + 6.0f));
+            d2d_rt->BeginDraw();
+            layout->SetDrawingEffect(hl_brush.Get(), cur_sweep_rng);
+            d2d_rt->PushAxisAlignedClip(word_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            d2d_rt->DrawTextLayout(D2D1::Point2F(local_draw_x, local_draw_y), layout.Get(), fg_b.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            d2d_rt->PopAxisAlignedClip();
+            if (SUCCEEDED(d2d_rt->EndDraw())) grab_tile(ce.swept_pbgra);
+        }
+        auto rgba_ptr = fast_text::materialize_karaoke_sweep_entry(ce, sweep_frac, out_w, out_h, full_canvas_dirty);
+        if (ce.has_hit && !ce.swept_pbgra.empty()) {
+            if (rt_ctx.karaoke_sweep_cache.size() >= 12u) rt_ctx.karaoke_sweep_cache.erase(rt_ctx.karaoke_sweep_cache.begin());
+            rt_ctx.karaoke_sweep_cache.push_back(std::move(ce));
+        }
+        return rgba_ptr;
+    }
     if (fg_b) {
-        d2d_rt->DrawTextLayout(
-            D2D1::Point2F(draw_x, draw_y),
-            layout.Get(),
-            fg_b.Get(),
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
-        );
-        // v2.7.0: Intra-glyph continuous pixel-clip progressive sweep (\kf equivalent)
+        d2d_rt->DrawTextLayout(D2D1::Point2F(local_draw_x, local_draw_y), layout.Get(), fg_b.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         if (has_cur_sweep_rng && hl_brush && cur_sweep_rng.length > 0) {
             DWRITE_HIT_TEST_METRICS htm{};
             UINT32 actual_cnt = 0;
             if (SUCCEEDED(layout->HitTestTextRange(
-                    cur_sweep_rng.startPosition, cur_sweep_rng.length,
-                    draw_x, draw_y, &htm, 1, &actual_cnt)) &&
+                    cur_sweep_rng.startPosition, cur_sweep_rng.length, local_draw_x, local_draw_y, &htm, 1, &actual_cnt)) &&
                 actual_cnt >= 1 && htm.width > 0.5f && htm.height > 0.5f) {
                 const float x_split = htm.left + htm.width * static_cast<float>(sweep_frac);
                 const D2D1_RECT_F clip_rc = D2D1::RectF(
-                    std::max(0.0f, htm.left - 3.0f),
-                    std::max(0.0f, htm.top - 6.0f),
-                    std::min(static_cast<float>(out_w), x_split),
-                    std::min(static_cast<float>(out_h), htm.top + htm.height + 6.0f)
-                );
+                    std::max(0.0f, htm.left - 3.0f), std::max(0.0f, htm.top - 6.0f),
+                    std::min(static_cast<float>(tile_w), x_split), std::min(static_cast<float>(tile_h), htm.top + htm.height + 6.0f));
                 if (clip_rc.right > clip_rc.left + 0.5f) {
                     layout->SetDrawingEffect(hl_brush.Get(), cur_sweep_rng);
                     d2d_rt->PushAxisAlignedClip(clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    d2d_rt->DrawTextLayout(
-                        D2D1::Point2F(draw_x, draw_y),
-                        layout.Get(),
-                        fg_b.Get(),
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
-                    );
+                    d2d_rt->DrawTextLayout(D2D1::Point2F(local_draw_x, local_draw_y), layout.Get(), fg_b.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     d2d_rt->PopAxisAlignedClip();
                 }
             }
         }
     }
 
-    if (FAILED(d2d_rt->EndDraw())) return {};
+    d2d_rt->PopAxisAlignedClip();
+    if (FAILED(d2d_rt->EndDraw())) return nullptr;
 
-    // Read 32bppPBGRA -> straight RGBA8
-    std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
-    WICRect wic_rc{0, 0, static_cast<INT>(out_w), static_cast<INT>(out_h)};
+    // Acquire pooled zero-page-fault full canvas & convert ONLY tight dirty tile via bit-exact 64KB LUT.
+    const auto pool_dirty = full_canvas_dirty ? fast_text::DirtyRect{0, 0, out_w, out_h} : dirty;
+    auto rgba_ptr = fast_text::TextCanvasBufferPool::shared().acquire(out_w, out_h, pool_dirty);
+    WICRect wic_rc{0, 0, static_cast<INT>(tile_w), static_cast<INT>(tile_h)};
     Microsoft::WRL::ComPtr<IWICBitmapLock> lock;
-    if (FAILED(wic_bmp->Lock(&wic_rc, WICBitmapLockRead, &lock)) || !lock) return {};
+    if (FAILED(rt_ctx.surf_bmp->Lock(&wic_rc, WICBitmapLockRead, &lock)) || !lock) return nullptr;
     UINT stride = 0, buf_sz = 0;
     BYTE* ptr = nullptr;
     lock->GetStride(&stride);
-    if (FAILED(lock->GetDataPointer(&buf_sz, &ptr)) || !ptr) return {};
-    for (uint32_t y = 0; y < out_h; ++y) {
-        const uint8_t* row = ptr + static_cast<size_t>(y) * stride;
-        uint8_t* dst = rgba.data() + static_cast<size_t>(y) * out_w * 4;
-        for (uint32_t x = 0; x < out_w; ++x) {
-            const uint8_t pb = row[x * 4 + 0];
-            const uint8_t pg = row[x * 4 + 1];
-            const uint8_t pr = row[x * 4 + 2];
-            const uint8_t a  = row[x * 4 + 3];
-            if (a == 0) {
-                dst[x * 4 + 0] = 0; dst[x * 4 + 1] = 0; dst[x * 4 + 2] = 0; dst[x * 4 + 3] = 0;
-            } else if (a == 255) {
-                dst[x * 4 + 0] = pr; dst[x * 4 + 1] = pg; dst[x * 4 + 2] = pb; dst[x * 4 + 3] = 255;
-            } else {
-                const uint32_t half = a / 2;
-                dst[x * 4 + 0] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(pr) * 255 + half) / a));
-                dst[x * 4 + 1] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(pg) * 255 + half) / a));
-                dst[x * 4 + 2] = static_cast<uint8_t>(std::min<uint32_t>(255, (static_cast<uint32_t>(pb) * 255 + half) / a));
-                dst[x * 4 + 3] = a;
-            }
-        }
-    }
-    return rgba;
+    if (FAILED(lock->GetDataPointer(&buf_sz, &ptr)) || !ptr) return nullptr;
+    fast_text::pbgra_tile_to_straight_rgba(ptr, static_cast<ptrdiff_t>(stride), tile_w, tile_h,
+                                           rgba_ptr->data(), out_w, out_h, dirty.x0, dirty.y0);
+    return rgba_ptr;
 }
 
-std::vector<uint8_t> rasterize_text_dwrite(
-    const TextStyle& style,
-    uint32_t out_w,
-    uint32_t out_h,
-    int highlight_word_idx = -1,
-    const RGBA* highlight_color = nullptr,
-    const CaptionRenderExtra* extra = nullptr
+std::vector<uint8_t> rasterize_text_dwrite_with_ctx(
+    DWriteLocalContext& rt_ctx, const TextStyle& style, uint32_t out_w, uint32_t out_h,
+    int highlight_word_idx = -1, const RGBA* highlight_color = nullptr, const CaptionRenderExtra* extra = nullptr
 ) {
-    if (style.text.empty() || out_w == 0 || out_h == 0) return {};
+    auto sp = rasterize_text_dwrite_with_ctx_shared(rt_ctx, style, out_w, out_h, highlight_word_idx, highlight_color, extra, false);
+    return sp ? *sp : std::vector<uint8_t>{};
+}
+
+std::shared_ptr<std::vector<uint8_t>> rasterize_text_dwrite_shared(
+    const TextStyle& style, uint32_t out_w, uint32_t out_h,
+    int highlight_word_idx = -1, const RGBA* highlight_color = nullptr,
+    const CaptionRenderExtra* extra = nullptr, bool full_canvas_dirty = false
+) {
+    if (style.text.empty() || out_w == 0 || out_h == 0) return nullptr;
     ScopedComInit com_guard;
     auto& rt = dwrite_runtime();
     std::lock_guard<std::mutex> lk(rt.mu);
-    if (!rt.ensure_init()) return {};
-    return rasterize_text_dwrite_with_ctx(rt.ctx, style, out_w, out_h, highlight_word_idx, highlight_color, extra);
+    if (!rt.ensure_init()) return nullptr;
+    return rasterize_text_dwrite_with_ctx_shared(rt.ctx, style, out_w, out_h, highlight_word_idx, highlight_color, extra, full_canvas_dirty);
+}
+
+std::vector<uint8_t> rasterize_text_dwrite(
+    const TextStyle& style, uint32_t out_w, uint32_t out_h,
+    int highlight_word_idx = -1, const RGBA* highlight_color = nullptr, const CaptionRenderExtra* extra = nullptr
+) {
+    auto sp = rasterize_text_dwrite_shared(style, out_w, out_h, highlight_word_idx, highlight_color, extra, false);
+    return sp ? *sp : std::vector<uint8_t>{};
 }
 
 std::vector<uint8_t> rasterize_text_gdiplus(
@@ -2025,123 +1941,213 @@ std::vector<WideGraphemeUnit> split_wide_graphemes(const std::wstring& line) {
     return units;
 }
 
-std::vector<uint8_t> rasterize_animated_text_gdiplus(
+std::shared_ptr<std::vector<uint8_t>> rasterize_animated_text_gdiplus_shared(
     const TextStyle& style,
     uint32_t out_w,
     uint32_t out_h,
-    double p
+    double p,
+    bool full_canvas_dirty = false
 ) {
-    std::vector<uint8_t> rgba(static_cast<size_t>(out_w) * out_h * 4, 0);
-    if (style.text.empty() || out_w == 0 || out_h == 0) return rgba;
+    auto empty_buf = [&]() {
+        return fast_text::TextCanvasBufferPool::shared().acquire(out_w, out_h, fast_text::DirtyRect{0, 0, 0, 0});
+    };
+    if (style.text.empty() || out_w == 0 || out_h == 0) return empty_buf();
 
     const std::string& anim = *style.animation;
     const bool is_cross = (anim == "cross_slide");
     const bool has_secondary = is_cross && style.secondary_text.has_value() && !style.secondary_text->empty();
     const std::string& active_text = (has_secondary && p >= 0.5) ? *style.secondary_text : style.text;
-    if (active_text.empty()) return rgba;
+    if (active_text.empty()) return empty_buf();
 
     auto& rt = gdiplus_runtime();
-    if (!rt.ok) return rgba;
+    if (!rt.ok) return empty_buf();
     std::lock_guard<std::mutex> lk(rt.mu);
 
-    Gdiplus::Bitmap bmp(static_cast<INT>(out_w), static_cast<INT>(out_h), PixelFormat32bppPARGB);
-    if (bmp.GetLastStatus() != Gdiplus::Ok) return rgba;
-
-    Gdiplus::Graphics g(&bmp);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-    g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
-    const double base_scale = static_cast<double>(out_h) / 1080.0;
-    const double out_aspect = static_cast<double>(out_w) / std::max<double>(1.0, static_cast<double>(out_h));
-    const double narrow_factor = (out_aspect < 1.35)
-        ? std::clamp(std::sqrt(out_aspect / (16.0 / 9.0)), 0.56, 1.0)
-        : 1.0;
-    const double initial_scale = base_scale * narrow_factor;
-    const float initial_em = static_cast<float>(std::clamp(style.size * initial_scale, 8.0, static_cast<double>(out_h) * 0.80));
-    const INT font_style = style.bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular;
-    auto family = resolve_font_family(style.font_name, contains_non_ascii(active_text));
-    if (!family || !family->IsAvailable()) return rgba;
-
-    std::vector<std::wstring> raw_lines;
-    {
-        std::istringstream iss(active_text);
-        std::string line;
-        while (std::getline(iss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            raw_lines.push_back(utf8_to_wide(line));
-        }
-        if (raw_lines.empty()) raw_lines.push_back(utf8_to_wide(active_text));
-    }
-
-    const float safe_w = static_cast<float>(out_w) * 0.88f;
-    const float safe_h = static_cast<float>(out_h) * 0.86f;
-    const float margin_x = static_cast<float>(out_w) * 0.055f;
-    const float margin_y = static_cast<float>(out_h) * 0.045f;
-
-    float em_size = initial_em;
-    std::vector<std::wstring> lines;
-    for (int attempt = 0; attempt < 10; ++attempt) {
-        const double eff_scale = initial_scale * (static_cast<double>(em_size) / std::max(1.0f, initial_em));
-        float pad_x = 0.0f, pad_y = 0.0f;
-        if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
-            const float pen_w = static_cast<float>(std::max(1.0, style.outline->width * eff_scale * 2.0));
-            pad_x += pen_w + 2.0f;
-            pad_y += pen_w + 2.0f;
-        }
-        if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
-            const float dist = static_cast<float>(std::max(0.0, style.shadow->distance) * eff_scale);
-            const float blur = static_cast<float>(std::max(0.0, style.shadow->blur) * eff_scale);
-            pad_x += dist * 0.65f + blur * 0.55f + 2.0f;
-            pad_y += dist * 0.95f + blur * 0.55f + 2.0f;
-        }
-        const float max_glyph_w = std::max(12.0f, safe_w - pad_x);
-        float max_line_w = 0.0f;
-        bool had_oversize = false;
-        lines = wrap_paragraphs(raw_lines, family.get(), font_style, em_size, max_glyph_w, max_line_w, had_oversize);
-
-        const float line_h = em_size * 1.24f;
-        const float total_h = line_h * static_cast<float>(lines.size()) + pad_y;
-        if ((!had_oversize && max_line_w <= max_glyph_w + 0.5f) && (total_h <= safe_h + 0.5f)) break;
-        if (em_size <= 8.05f) break;
-        float shrink = 0.88f;
-        if (max_line_w > max_glyph_w && max_line_w > 1.0f) shrink = std::min(shrink, (max_glyph_w / max_line_w) * 0.94f);
-        if (total_h > safe_h && total_h > 1.0f) shrink = std::min(shrink, (safe_h / total_h) * 0.94f);
-        em_size = std::max(8.0f, em_size * std::clamp(shrink, 0.50f, 0.92f));
-    }
-
-    const double final_scale = initial_scale * (static_cast<double>(em_size) / std::max(1.0f, initial_em));
-    const float line_height = em_size * 1.24f;
-    const float total_h = line_height * static_cast<float>(lines.size());
-    const float cx = static_cast<float>(style.x * static_cast<double>(out_w));
-    const float cy = static_cast<float>(style.y * static_cast<double>(out_h));
-    const float top_y = cy - total_h * 0.5f;
+    // 1. Reuse cached layout, fitted base_path & per-char metrics across animation frames (eliminates 10x wrap/measure per frame).
+    std::ostringstream lkey_oss;
+    lkey_oss << active_text << '|' << style.font_name << '|' << (style.bold ? 1 : 0) << '|'
+             << static_cast<int>(std::lround(style.size * 10.0)) << '|'
+             << static_cast<int>(std::lround(style.x * 1000.0)) << '|'
+             << static_cast<int>(std::lround(style.y * 1000.0)) << '|' << out_w << 'x' << out_h << '|'
+             << (style.outline.has_value() && style.outline->on ? static_cast<int>(std::lround(style.outline->width * 10.0)) : 0) << '|'
+             << (style.shadow.has_value() && style.shadow->on ? static_cast<int>(std::lround((style.shadow->distance + style.shadow->blur) * 10.0)) : 0);
+    const std::string layout_key = lkey_oss.str();
 
     Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
     sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
 
-    auto draw_styled_path = [&](const Gdiplus::GraphicsPath& pth, double alpha_mul, bool skip_fill = false, float extra_outline_w = 0.0f, const RGBA* override_outline = nullptr) {
+    GdiplusAnimLayout* lay = nullptr;
+    for (auto& item : rt.anim_cache) {
+        if (item && item->key == layout_key) { lay = item.get(); break; }
+    }
+    if (!lay) {
+        auto nl = std::make_unique<GdiplusAnimLayout>();
+        nl->key = layout_key;
+        const double base_scale = static_cast<double>(out_h) / 1080.0;
+        const double out_aspect = static_cast<double>(out_w) / std::max<double>(1.0, static_cast<double>(out_h));
+        const double narrow_factor = (out_aspect < 1.35) ? std::clamp(std::sqrt(out_aspect / (16.0 / 9.0)), 0.56, 1.0) : 1.0;
+        nl->initial_scale = base_scale * narrow_factor;
+        nl->initial_em = static_cast<float>(std::clamp(style.size * nl->initial_scale, 8.0, static_cast<double>(out_h) * 0.80));
+        nl->font_style = style.bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular;
+        nl->family = resolve_font_family(style.font_name, contains_non_ascii(active_text));
+        if (!nl->family || !nl->family->IsAvailable()) return empty_buf();
+
+        std::vector<std::wstring> raw_lines;
+        {
+            std::istringstream iss(active_text);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                raw_lines.push_back(utf8_to_wide(line));
+            }
+            if (raw_lines.empty()) raw_lines.push_back(utf8_to_wide(active_text));
+        }
+
+        const float safe_w = static_cast<float>(out_w) * 0.88f, safe_h = static_cast<float>(out_h) * 0.86f;
+        const float margin_x = static_cast<float>(out_w) * 0.055f, margin_y = static_cast<float>(out_h) * 0.045f;
+        float em_size = nl->initial_em;
+        std::vector<std::wstring> lines;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            const double eff_scale = nl->initial_scale * (static_cast<double>(em_size) / std::max(1.0f, nl->initial_em));
+            float pad_x = 0.0f, pad_y = 0.0f;
+            if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
+                const float pen_w = static_cast<float>(std::max(1.0, style.outline->width * eff_scale * 2.0));
+                pad_x += pen_w + 2.0f; pad_y += pen_w + 2.0f;
+            }
+            if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
+                const float dist = static_cast<float>(std::max(0.0, style.shadow->distance) * eff_scale);
+                const float blur = static_cast<float>(std::max(0.0, style.shadow->blur) * eff_scale);
+                pad_x += dist * 0.65f + blur * 0.55f + 2.0f; pad_y += dist * 0.95f + blur * 0.55f + 2.0f;
+            }
+            const float max_glyph_w = std::max(12.0f, safe_w - pad_x);
+            float max_line_w = 0.0f;
+            bool had_oversize = false;
+            lines = wrap_paragraphs(raw_lines, nl->family.get(), nl->font_style, em_size, max_glyph_w, max_line_w, had_oversize);
+            const float total_h = (em_size * 1.24f) * static_cast<float>(lines.size()) + pad_y;
+            if ((!had_oversize && max_line_w <= max_glyph_w + 0.5f) && (total_h <= safe_h + 0.5f)) break;
+            if (em_size <= 8.05f) break;
+            float shrink = 0.88f;
+            if (max_line_w > max_glyph_w && max_line_w > 1.0f) shrink = std::min(shrink, (max_glyph_w / max_line_w) * 0.94f);
+            if (total_h > safe_h && total_h > 1.0f) shrink = std::min(shrink, (safe_h / total_h) * 0.94f);
+            em_size = std::max(8.0f, em_size * std::clamp(shrink, 0.50f, 0.92f));
+        }
+        nl->em_size = em_size;
+        nl->final_scale = nl->initial_scale * (static_cast<double>(em_size) / std::max(1.0f, nl->initial_em));
+        const float line_height = em_size * 1.24f;
+        const float cx = static_cast<float>(style.x * static_cast<double>(out_w));
+        const float top_y = static_cast<float>(style.y * static_cast<double>(out_h)) - line_height * static_cast<float>(lines.size()) * 0.5f;
+
+        nl->base_path = std::make_unique<Gdiplus::GraphicsPath>(Gdiplus::FillModeWinding);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].empty()) continue;
+            Gdiplus::GraphicsPath line_path(Gdiplus::FillModeWinding);
+            line_path.AddString(lines[i].c_str(), static_cast<INT>(lines[i].size()), nl->family.get(), nl->font_style, em_size, Gdiplus::PointF(0.0f, 0.0f), &sf);
+            Gdiplus::RectF lrc{};
+            if (line_path.GetBounds(&lrc) != Gdiplus::Ok || lrc.Width <= 0.0f) continue;
+            const float ly = top_y + (static_cast<float>(i) + 0.5f) * line_height;
+            const float dx = cx - (lrc.X + lrc.Width * 0.5f), dy = ly - (lrc.Y + lrc.Height * 0.5f);
+            Gdiplus::Matrix lm; lm.Translate(dx, dy); line_path.Transform(&lm);
+            nl->base_path->AddPath(&line_path, FALSE);
+
+            const auto units = split_wide_graphemes(lines[i]);
+            std::wstring prefix;
+            for (const auto& u : units) {
+                const float cw = measure_line_width(u.glyph, nl->family.get(), nl->font_style, em_size);
+                const std::wstring next_prefix = prefix + u.glyph;
+                const float end_w = measure_line_width(next_prefix, nl->family.get(), nl->font_style, em_size);
+                const float gx_rel = prefix.empty() ? 0.0f : std::max(0.0f, end_w - cw);
+                if (!u.is_space) {
+                    Gdiplus::GraphicsPath cp_test(Gdiplus::FillModeWinding);
+                    cp_test.AddString(u.glyph.c_str(), static_cast<INT>(u.glyph.size()), nl->family.get(), nl->font_style, em_size, Gdiplus::PointF(dx + gx_rel, dy), &sf);
+                    Gdiplus::RectF crc{};
+                    float ccx = dx + gx_rel + cw * 0.5f, ccy = ly;
+                    if (cp_test.GetBounds(&crc) == Gdiplus::Ok && crc.Width > 0.1f) {
+                        ccx = crc.X + crc.Width * 0.5f; ccy = crc.Y + crc.Height * 0.5f;
+                    }
+                    nl->char_units.push_back({u.glyph, dx + gx_rel, dy, cx, ccx, ccy, nl->total_visible_chars++});
+                }
+                prefix = next_prefix;
+            }
+        }
+        if (nl->base_path->GetBounds(&nl->bounds) != Gdiplus::Ok || nl->bounds.Width <= 0.5f || nl->bounds.Height <= 0.5f) {
+            return empty_buf();
+        }
+        float extra_scale_fit = 1.0f;
+        const float max_inner_w = std::max(8.0f, static_cast<float>(out_w) - 2.0f * margin_x - 8.0f);
+        const float max_inner_h = std::max(8.0f, static_cast<float>(out_h) - 2.0f * margin_y - 8.0f);
+        if (nl->bounds.Width > max_inner_w || nl->bounds.Height > max_inner_h) {
+            extra_scale_fit = std::min(max_inner_w / nl->bounds.Width, max_inner_h / nl->bounds.Height);
+            const float lbcx = nl->bounds.X + nl->bounds.Width * 0.5f, lbcy = nl->bounds.Y + nl->bounds.Height * 0.5f;
+            Gdiplus::Matrix sm; sm.Translate(lbcx, lbcy); sm.Scale(extra_scale_fit, extra_scale_fit); sm.Translate(-lbcx, -lbcy);
+            nl->base_path->Transform(&sm);
+            nl->base_path->GetBounds(&nl->bounds);
+        }
+        if (nl->bounds.X < margin_x) nl->fit_shift_x = margin_x - nl->bounds.X;
+        else if (nl->bounds.GetRight() > static_cast<float>(out_w) - margin_x) nl->fit_shift_x = (static_cast<float>(out_w) - margin_x) - nl->bounds.GetRight();
+        if (nl->bounds.Y < margin_y) nl->fit_shift_y = margin_y - nl->bounds.Y;
+        else if (nl->bounds.GetBottom() > static_cast<float>(out_h) - margin_y) nl->fit_shift_y = (static_cast<float>(out_h) - margin_y) - nl->bounds.GetBottom();
+        if (std::abs(nl->fit_shift_x) > 0.25f || std::abs(nl->fit_shift_y) > 0.25f) {
+            Gdiplus::Matrix tm; tm.Translate(nl->fit_shift_x, nl->fit_shift_y);
+            nl->base_path->Transform(&tm);
+            nl->base_path->GetBounds(&nl->bounds);
+        }
+        nl->fitted_em = em_size * extra_scale_fit;
+        if (rt.anim_cache.size() >= 16u) rt.anim_cache.erase(rt.anim_cache.begin());
+        lay = nl.get();
+        rt.anim_cache.push_back(std::move(nl));
+    }
+
+    const auto& family = lay->family;
+    const INT font_style = lay->font_style;
+    const double initial_scale = lay->initial_scale;
+    const float initial_em = lay->initial_em;
+    const double final_scale = lay->final_scale;
+    const float fitted_em = lay->fitted_em;
+    const float fit_shift_x = lay->fit_shift_x;
+    const float fit_shift_y = lay->fit_shift_y;
+    const Gdiplus::RectF& bounds = lay->bounds;
+    const Gdiplus::GraphicsPath& base_path = *lay->base_path;
+    const auto& char_units = lay->char_units;
+    const int total_visible_chars = lay->total_visible_chars;
+
+    // 2. Compute tight screen-space dirty tile and draw on persistent reusable scratch bitmap (~10% of 4K area).
+    float eff_pad_x = 0.0f, eff_pad_y = 0.0f;
+    if (style.outline.has_value() && style.outline->on && style.outline->width > 0.05) {
+        const float ow = static_cast<float>(std::max(1.0, style.outline->width * final_scale * 2.0));
+        eff_pad_x += ow; eff_pad_y += ow;
+    }
+    if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
+        const float dist = static_cast<float>(std::max(0.0, style.shadow->distance) * final_scale);
+        const float blur = static_cast<float>(std::max(0.0, style.shadow->blur) * final_scale);
+        eff_pad_x += dist * 0.8f + blur * 0.6f + 6.0f; eff_pad_y += dist * 1.1f + blur * 0.6f + 6.0f;
+    }
+    if (style.background.has_value() && style.background->on && style.background->opacity > 0.01) {
+        const double bg_scale = initial_scale * (static_cast<double>(fitted_em) / std::max(1.0f, initial_em));
+        eff_pad_x = std::max(eff_pad_x, static_cast<float>(std::max(0.0, style.background->padding_x) * bg_scale) + 12.0f);
+        eff_pad_y = std::max(eff_pad_y, static_cast<float>(std::max(0.0, style.background->padding_y) * bg_scale) + 12.0f);
+    }
+    int est_blur = 0;
+    if (anim == "blur_reveal") est_blur = static_cast<int>(std::lround((1.0 - ease_out_cubic(p)) * std::clamp(fitted_em * 0.26, 5.0, 26.0)));
+    else if (anim == "rapid_zoom" && p < 0.42) est_blur = 10;
+
+    const auto dirty = fast_text::compute_anim_dirty_rect(
+        anim, bounds.X, bounds.Y, bounds.Width, bounds.Height, fitted_em,
+        eff_pad_x, eff_pad_y, est_blur, char_units.size(), out_w, out_h);
+    const uint32_t tile_w = dirty.width(), tile_h = dirty.height();
+    if (tile_w == 0 || tile_h == 0) return empty_buf();
+
+    auto draw_styled_path_on = [&](Gdiplus::Graphics& tg, const Gdiplus::GraphicsPath& pth, double alpha_mul, bool skip_fill = false, float extra_outline_w = 0.0f, const RGBA* override_outline = nullptr) {
         const double am = std::clamp(alpha_mul, 0.0, 1.0);
         if (am <= 0.005) return;
         if (style.shadow.has_value() && style.shadow->on && style.shadow->opacity > 0.01) {
             const auto& sh = *style.shadow;
-            const float dist = static_cast<float>(std::max(0.0, sh.distance) * final_scale);
-            const float blur = static_cast<float>(std::max(0.0, sh.blur) * final_scale);
-            const float base_dx = dist * 0.55f;
-            const float base_dy = dist * 0.85f;
+            const float dist = static_cast<float>(std::max(0.0, sh.distance) * final_scale), blur = static_cast<float>(std::max(0.0, sh.blur) * final_scale);
             const int taps = blur > 1.5f ? 5 : 1;
-            const float tap_alpha = static_cast<float>(std::clamp(sh.opacity * am, 0.0, 1.0)) / static_cast<float>(taps);
-            Gdiplus::SolidBrush sh_brush(Gdiplus::Color(to_u8(tap_alpha * sh.color.a), to_u8(sh.color.r), to_u8(sh.color.g), to_u8(sh.color.b)));
+            Gdiplus::SolidBrush sh_br(Gdiplus::Color(to_u8(std::clamp(sh.opacity * am, 0.0, 1.0) * sh.color.a / taps), to_u8(sh.color.r), to_u8(sh.color.g), to_u8(sh.color.b)));
             static constexpr float kOff[5][2] = {{0.0f, 0.0f}, {-0.6f, 0.0f}, {0.6f, 0.0f}, {0.0f, -0.6f}, {0.0f, 0.6f}};
             for (int t = 0; t < taps; ++t) {
-                Gdiplus::Matrix m;
-                m.Translate(base_dx + kOff[t][0] * blur * 0.35f, base_dy + kOff[t][1] * blur * 0.35f);
-                Gdiplus::GraphicsPath sp;
-                sp.AddPath(&pth, FALSE);
-                sp.Transform(&m);
-                g.FillPath(&sh_brush, &sp);
+                Gdiplus::Matrix m; m.Translate(dist * 0.55f + kOff[t][0] * blur * 0.35f, dist * 0.85f + kOff[t][1] * blur * 0.35f);
+                Gdiplus::GraphicsPath sp; sp.AddPath(&pth, FALSE); sp.Transform(&m); tg.FillPath(&sh_br, &sp);
             }
         }
         if ((style.outline.has_value() && style.outline->on && style.outline->width > 0.05) || extra_outline_w > 0.1f) {
@@ -2150,104 +2156,80 @@ std::vector<uint8_t> rasterize_animated_text_gdiplus(
             const float pen_w = std::max(base_ow, extra_outline_w);
             if (pen_w > 0.1f) {
                 Gdiplus::Pen pen(Gdiplus::Color(to_u8(oc.a * am), to_u8(oc.r), to_u8(oc.g), to_u8(oc.b)), pen_w);
-                pen.SetLineJoin(Gdiplus::LineJoinRound);
-                g.DrawPath(&pen, &pth);
+                pen.SetLineJoin(Gdiplus::LineJoinRound); tg.DrawPath(&pen, &pth);
             }
         }
         if (!skip_fill) {
-            Gdiplus::SolidBrush brush(Gdiplus::Color(to_u8(style.color.a * am), to_u8(style.color.r), to_u8(style.color.g), to_u8(style.color.b)));
-            g.FillPath(&brush, &pth);
+            Gdiplus::SolidBrush br(Gdiplus::Color(to_u8(style.color.a * am), to_u8(style.color.r), to_u8(style.color.g), to_u8(style.color.b)));
+            tg.FillPath(&br, &pth);
         }
     };
 
-    // Build centered & safe-box fitted base path, plus optional per-character metrics.
-    Gdiplus::GraphicsPath base_path(Gdiplus::FillModeWinding);
-    struct CharPlacement {
-        std::wstring glyph;
-        float x0 = 0.0f;
-        float line_dy = 0.0f;
-        float line_cx = 0.0f;
-        float char_cx = 0.0f;
-        float char_cy = 0.0f;
-        int visible_idx = 0;
-    };
-    std::vector<CharPlacement> char_units;
-    int total_visible_chars = 0;
-
-    for (size_t i = 0; i < lines.size(); ++i) {
-        if (lines[i].empty()) continue;
-        Gdiplus::GraphicsPath line_path(Gdiplus::FillModeWinding);
-        line_path.AddString(lines[i].c_str(), static_cast<INT>(lines[i].size()), family.get(), font_style, em_size, Gdiplus::PointF(0.0f, 0.0f), &sf);
-        Gdiplus::RectF lrc{};
-        if (line_path.GetBounds(&lrc) != Gdiplus::Ok || lrc.Width <= 0.0f) continue;
-        const float ly = top_y + (static_cast<float>(i) + 0.5f) * line_height;
-        const float dx = cx - (lrc.X + lrc.Width * 0.5f);
-        const float dy = ly - (lrc.Y + lrc.Height * 0.5f);
-
-        Gdiplus::Matrix lm;
-        lm.Translate(dx, dy);
-        line_path.Transform(&lm);
-        base_path.AddPath(&line_path, FALSE);
-
-        const auto units = split_wide_graphemes(lines[i]);
-        std::wstring prefix;
-        for (const auto& u : units) {
-            const float cw = measure_line_width(u.glyph, family.get(), font_style, em_size);
-            const std::wstring next_prefix = prefix + u.glyph;
-            const float end_w = measure_line_width(next_prefix, family.get(), font_style, em_size);
-            const float gx_rel = prefix.empty() ? 0.0f : std::max(0.0f, end_w - cw);
-            if (!u.is_space) {
-                Gdiplus::GraphicsPath cp_test(Gdiplus::FillModeWinding);
-                cp_test.AddString(u.glyph.c_str(), static_cast<INT>(u.glyph.size()), family.get(), font_style, em_size, Gdiplus::PointF(dx + gx_rel, dy), &sf);
-                Gdiplus::RectF crc{};
-                float ccx = dx + gx_rel + cw * 0.5f;
-                float ccy = ly;
-                if (cp_test.GetBounds(&crc) == Gdiplus::Ok && crc.Width > 0.1f) {
-                    ccx = crc.X + crc.Width * 0.5f;
-                    ccy = crc.Y + crc.Height * 0.5f;
-                }
-                char_units.push_back({u.glyph, dx + gx_rel, dy, cx, ccx, ccy, total_visible_chars++});
+    // 2b. Zero-GDI+ pre-rendered SpriteTile fast path (caches shadow+outline+fill once per title/char -> 15x-20x speedup!).
+    const bool has_backdrop = style.background.has_value() && style.background->on && style.background->opacity > 0.01 && style.background->color.a > 0.01;
+    const bool can_base_sp = !has_backdrop && fast_text::anim_supports_base_sprite_fastpath(anim);
+    const bool can_char_sp = !has_backdrop && fast_text::anim_supports_char_sprite_fastpath(anim) && !char_units.empty();
+    if (can_base_sp || can_char_sp) {
+        const std::string skey = fast_text::make_sprite_style_key(style);
+        if (lay->sprite_style_key != skey) {
+            lay->sprite_style_key = skey; lay->base_sprite = {}; lay->char_sprites.clear(); lay->char_pos.clear();
+        }
+        auto bake_path_sprite = [&](const Gdiplus::GraphicsPath& pth, const Gdiplus::RectF& rc, fast_text::SpriteTile& dst_sp) {
+            const int32_t sx0 = static_cast<int32_t>(std::floor(rc.X - eff_pad_x - 8.0f)), sy0 = static_cast<int32_t>(std::floor(rc.Y - eff_pad_y - 8.0f));
+            const uint32_t sw = static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(std::ceil(rc.GetRight() + eff_pad_x + 8.0f)) - sx0));
+            const uint32_t sh = static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(std::ceil(rc.GetBottom() + eff_pad_y + 8.0f)) - sy0));
+            Gdiplus::Bitmap* sb = rt.ensure_scratch(sw, sh);
+            if (!sb) return;
+            {
+                Gdiplus::Graphics sg(sb);
+                sg.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias); sg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                sg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                sg.SetClip(Gdiplus::Rect(0, 0, static_cast<INT>(sw), static_cast<INT>(sh)));
+                sg.Clear(Gdiplus::Color(0, 0, 0, 0)); sg.TranslateTransform(-static_cast<float>(sx0), -static_cast<float>(sy0));
+                draw_styled_path_on(sg, pth, 1.0);
             }
-            prefix = next_prefix;
+            Gdiplus::BitmapData bd{}; Gdiplus::Rect lrc(0, 0, static_cast<INT>(sw), static_cast<INT>(sh));
+            if (sb->LockBits(&lrc, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
+                fast_text::copy_pbgra_to_sprite(static_cast<const uint8_t*>(bd.Scan0), bd.Stride, sw, sh, sx0, sy0, dst_sp);
+                sb->UnlockBits(&bd);
+            }
+        };
+        if (can_base_sp) {
+            if (!lay->base_sprite.valid()) bake_path_sprite(base_path, bounds, lay->base_sprite);
+            if (lay->base_sprite.valid()) {
+                return fast_text::render_base_sprite_anim_frame(
+                    anim, lay->base_sprite, bounds.X, bounds.Y, bounds.Width, bounds.Height,
+                    fitted_em, has_secondary, p, dirty, out_w, out_h, full_canvas_dirty);
+            }
+        } else if (can_char_sp) {
+            if (lay->char_sprites.size() != char_units.size()) {
+                lay->char_sprites.resize(char_units.size()); lay->char_pos.resize(char_units.size());
+                for (size_t ci = 0; ci < char_units.size(); ++ci) {
+                    const auto& cu = char_units[ci];
+                    lay->char_pos[ci] = {cu.char_cx + fit_shift_x, cu.char_cy + fit_shift_y, cu.visible_idx};
+                    Gdiplus::GraphicsPath gp(Gdiplus::FillModeWinding);
+                    gp.AddString(cu.glyph.c_str(), static_cast<INT>(cu.glyph.size()), family.get(), font_style, fitted_em, Gdiplus::PointF(cu.x0 + fit_shift_x, cu.line_dy + fit_shift_y), &sf);
+                    Gdiplus::RectF crc{};
+                    if (gp.GetBounds(&crc) == Gdiplus::Ok && crc.Width > 0.1f && crc.Height > 0.1f) bake_path_sprite(gp, crc, lay->char_sprites[ci]);
+                }
+            }
+            return fast_text::render_char_sprites_anim_frame(
+                anim, lay->char_sprites, lay->char_pos, total_visible_chars, bounds.Width,
+                fitted_em, style.animation_loop.value_or(false), p, dirty, out_w, out_h, full_canvas_dirty);
         }
     }
 
-    Gdiplus::RectF bounds{};
-    if (base_path.GetBounds(&bounds) != Gdiplus::Ok || bounds.Width <= 0.5f || bounds.Height <= 0.5f) {
-        return rgba;
-    }
+    Gdiplus::Bitmap* bmp = rt.ensure_scratch(tile_w, tile_h);
+    if (!bmp) return empty_buf();
+    Gdiplus::Graphics g(bmp);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias); g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality); g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    g.SetClip(Gdiplus::Rect(0, 0, static_cast<INT>(tile_w), static_cast<INT>(tile_h)));
+    g.Clear(Gdiplus::Color(0, 0, 0, 0)); g.TranslateTransform(-static_cast<float>(dirty.x0), -static_cast<float>(dirty.y0));
+    auto draw_styled_path = [&](const Gdiplus::GraphicsPath& pth, double alpha_mul, bool skip_fill = false, float extra_outline_w = 0.0f, const RGBA* override_outline = nullptr) {
+        draw_styled_path_on(g, pth, alpha_mul, skip_fill, extra_outline_w, override_outline);
+    };
 
-    // Apply safety shrink/clamp identical to static text_renderer
-    float extra_scale_fit = 1.0f;
-    float fit_shift_x = 0.0f;
-    float fit_shift_y = 0.0f;
-    {
-        const float max_inner_w = std::max(8.0f, static_cast<float>(out_w) - 2.0f * margin_x - 8.0f);
-        const float max_inner_h = std::max(8.0f, static_cast<float>(out_h) - 2.0f * margin_y - 8.0f);
-        if (bounds.Width > max_inner_w || bounds.Height > max_inner_h) {
-            extra_scale_fit = std::min(max_inner_w / bounds.Width, max_inner_h / bounds.Height);
-            const float bcx = bounds.X + bounds.Width * 0.5f;
-            const float bcy = bounds.Y + bounds.Height * 0.5f;
-            Gdiplus::Matrix sm;
-            sm.Translate(bcx, bcy);
-            sm.Scale(extra_scale_fit, extra_scale_fit);
-            sm.Translate(-bcx, -bcy);
-            base_path.Transform(&sm);
-            base_path.GetBounds(&bounds);
-        }
-        if (bounds.X < margin_x) fit_shift_x = margin_x - bounds.X;
-        else if (bounds.GetRight() > static_cast<float>(out_w) - margin_x) fit_shift_x = (static_cast<float>(out_w) - margin_x) - bounds.GetRight();
-        if (bounds.Y < margin_y) fit_shift_y = margin_y - bounds.Y;
-        else if (bounds.GetBottom() > static_cast<float>(out_h) - margin_y) fit_shift_y = (static_cast<float>(out_h) - margin_y) - bounds.GetBottom();
-        if (std::abs(fit_shift_x) > 0.25f || std::abs(fit_shift_y) > 0.25f) {
-            Gdiplus::Matrix tm;
-            tm.Translate(fit_shift_x, fit_shift_y);
-            base_path.Transform(&tm);
-            base_path.GetBounds(&bounds);
-        }
-    }
-
-    const float fitted_em = em_size * extra_scale_fit;
     const float bcx = bounds.X + bounds.Width * 0.5f;
     const float bcy = bounds.Y + bounds.Height * 0.5f;
     const RGBA accent_col = style.animation_accent.value_or(RGBA{1.0, 0.84, 0.12, 0.96});
@@ -2284,63 +2266,36 @@ std::vector<uint8_t> rasterize_animated_text_gdiplus(
 
     if (anim == "mask_reveal") {
         const double e = ease_out_cubic(p);
-        const float clip_pad = std::max(12.0f, fitted_em * 0.35f);
-        const Gdiplus::RectF clip_rc(
-            bounds.X - clip_pad,
-            bounds.Y - clip_pad,
-            bounds.Width + clip_pad * 2.0f,
-            bounds.Height + clip_pad * 2.0f
-        );
-        g.SetClip(clip_rc);
-        Gdiplus::GraphicsPath pth;
-        pth.AddPath(&base_path, FALSE);
-        Gdiplus::Matrix m;
-        m.Translate(0.0f, static_cast<float>((1.0 - e) * (bounds.Height * 0.92f + fitted_em * 0.28f)));
-        pth.Transform(&m);
-        draw_styled_path(pth, 0.18 + 0.82 * e);
-        g.ResetClip();
+        const float cp = std::max(12.0f, fitted_em * 0.35f);
+        g.SetClip(Gdiplus::RectF(bounds.X - cp, bounds.Y - cp, bounds.Width + cp * 2.0f, bounds.Height + cp * 2.0f));
+        Gdiplus::GraphicsPath pth; pth.AddPath(&base_path, FALSE);
+        Gdiplus::Matrix m; m.Translate(0.0f, static_cast<float>((1.0 - e) * (bounds.Height * 0.92f + fitted_em * 0.28f))); pth.Transform(&m);
+        draw_styled_path(pth, 0.18 + 0.82 * e); g.ResetClip();
     } else if (anim == "blur_reveal") {
         const double e = ease_out_cubic(p);
         const float sc = static_cast<float>(1.0 + (1.0 - e) * 0.14);
-        Gdiplus::GraphicsPath pth;
-        pth.AddPath(&base_path, FALSE);
-        Gdiplus::Matrix m;
-        m.Translate(bcx, bcy);
-        m.Scale(sc, sc);
-        m.Translate(-bcx, -bcy);
-        pth.Transform(&m);
+        Gdiplus::GraphicsPath pth; pth.AddPath(&base_path, FALSE);
+        Gdiplus::Matrix m; m.Translate(bcx, bcy); m.Scale(sc, sc); m.Translate(-bcx, -bcy); pth.Transform(&m);
         draw_styled_path(pth, 0.28 + 0.72 * ease_out_quad(p));
         post_blur_radius = static_cast<int>(std::lround((1.0 - e) * std::clamp(fitted_em * 0.26, 5.0, 26.0)));
     } else if (anim == "tracking_expand") {
         const double e = ease_out_quint(p);
         const float extra_gap = static_cast<float>((1.0 - e) * fitted_em * 0.36);
-        const float max_half_w = (static_cast<float>(out_w) * 0.46f);
-        const float orig_half_w = std::max(1.0f, bounds.Width * 0.5f);
-        const float spread_scale = std::min(1.0f, max_half_w / std::max(1.0f, orig_half_w + extra_gap * std::max<float>(1.0f, static_cast<float>(char_units.size()) * 0.5f)));
+        const float spread_scale = std::min(1.0f, (static_cast<float>(out_w) * 0.46f) / std::max(1.0f, std::max(1.0f, bounds.Width * 0.5f) + extra_gap * std::max<float>(1.0f, static_cast<float>(char_units.size()) * 0.5f)));
         Gdiplus::GraphicsPath pth(Gdiplus::FillModeWinding);
         const float mid_idx = (static_cast<float>(std::max(1, total_visible_chars)) - 1.0f) * 0.5f;
         for (const auto& cu : char_units) {
-            const float cx_adj = cu.x0 + fit_shift_x;
-            const float cy_adj = cu.line_dy + fit_shift_y;
-            const float offset_x = (static_cast<float>(cu.visible_idx) - mid_idx) * extra_gap * spread_scale;
+            const float ox = (static_cast<float>(cu.visible_idx) - mid_idx) * extra_gap * spread_scale;
             Gdiplus::GraphicsPath gp(Gdiplus::FillModeWinding);
-            gp.AddString(cu.glyph.c_str(), static_cast<INT>(cu.glyph.size()), family.get(), font_style, fitted_em, Gdiplus::PointF(cx_adj + offset_x, cy_adj), &sf);
+            gp.AddString(cu.glyph.c_str(), static_cast<INT>(cu.glyph.size()), family.get(), font_style, fitted_em, Gdiplus::PointF(cu.x0 + fit_shift_x + ox, cu.line_dy + fit_shift_y), &sf);
             pth.AddPath(&gp, FALSE);
         }
         draw_styled_path(pth, 0.25 + 0.75 * ease_out_quad(p));
     } else if (anim == "bounce_drop") {
-        const double eb = ease_out_bounce(p);
-        const float drop_dist = std::max(fitted_em * 1.4f, static_cast<float>(out_h) * 0.28f);
-        const float dy = -static_cast<float>(1.0 - eb) * drop_dist;
-        // Brief squash right as it lands near p=0.37 and subtle settle
-        const double squash_pulse = std::exp(-std::pow((p - 0.38) * 14.0, 2.0));
-        const float sy = static_cast<float>(1.0 - 0.10 * squash_pulse);
-        const float sx = static_cast<float>(1.0 + 0.08 * squash_pulse);
-        Gdiplus::GraphicsPath pth;
-        pth.AddPath(&base_path, FALSE);
-        Gdiplus::Matrix m;
-        m.Translate(bcx, bcy + dy);
-        m.Scale(sx, sy);
+        const double eb = ease_out_bounce(p), squash_pulse = std::exp(-std::pow((p - 0.38) * 14.0, 2.0));
+        const float dy = -static_cast<float>(1.0 - eb) * std::max(fitted_em * 1.4f, static_cast<float>(out_h) * 0.28f);
+        Gdiplus::GraphicsPath pth; pth.AddPath(&base_path, FALSE);
+        Gdiplus::Matrix m; m.Translate(bcx, bcy + dy); m.Scale(static_cast<float>(1.0 + 0.08 * squash_pulse), static_cast<float>(1.0 - 0.10 * squash_pulse));
         m.Translate(-bcx, -bcy);
         pth.Transform(&m);
         draw_styled_path(pth, std::clamp(p * 4.5, 0.25, 1.0));
@@ -2529,11 +2484,19 @@ std::vector<uint8_t> rasterize_animated_text_gdiplus(
         draw_styled_path(base_path, 1.0);
     }
 
-    pargb_bitmap_to_rgba(bmp, out_w, out_h, rgba);
+    const auto pool_dirty = full_canvas_dirty ? fast_text::DirtyRect{0, 0, out_w, out_h} : dirty;
+    auto rgba_ptr = fast_text::TextCanvasBufferPool::shared().acquire(out_w, out_h, pool_dirty);
+    Gdiplus::BitmapData bd{};
+    Gdiplus::Rect lock_rc(0, 0, static_cast<INT>(tile_w), static_cast<INT>(tile_h));
+    if (bmp->LockBits(&lock_rc, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
+        fast_text::pbgra_tile_to_straight_rgba(static_cast<const uint8_t*>(bd.Scan0), bd.Stride, tile_w, tile_h,
+                                               rgba_ptr->data(), out_w, out_h, dirty.x0, dirty.y0);
+        bmp->UnlockBits(&bd);
+    }
     if (post_blur_radius > 0) {
         const int pad = post_blur_radius + 8;
         apply_separable_box_blur_roi_rgba(
-            rgba, out_w, out_h,
+            *rgba_ptr, out_w, out_h,
             static_cast<int>(std::floor(bounds.X)) - pad * 2,
             static_cast<int>(std::floor(bounds.Y)) - pad * 2,
             static_cast<int>(std::ceil(bounds.GetRight())) + pad * 2,
@@ -2541,7 +2504,14 @@ std::vector<uint8_t> rasterize_animated_text_gdiplus(
             post_blur_radius
         );
     }
-    return rgba;
+    return rgba_ptr;
+}
+
+std::vector<uint8_t> rasterize_animated_text_gdiplus(
+    const TextStyle& style, uint32_t out_w, uint32_t out_h, double p
+) {
+    auto sp = rasterize_animated_text_gdiplus_shared(style, out_w, out_h, p, false);
+    return sp ? *sp : std::vector<uint8_t>{};
 }
 
 #elif defined(__APPLE__)
@@ -4220,9 +4190,16 @@ std::shared_ptr<const std::vector<uint8_t>> render_text_layer_rgba_shared(
     const std::string key = build_cache_key(style, out_width, out_height);
     if (auto cached = text_cache().find(key)) return cached;
 
-    auto buf = rasterize_text_gdiplus(style, out_width, out_height);
-    overlay_mv_title_secondary_rgba(buf, style, out_width, out_height, 1.0);
-    auto rendered = std::make_shared<std::vector<uint8_t>>(std::move(buf));
+    const bool has_mv_sec = style.secondary_text.has_value() && !style.secondary_text->empty() &&
+        (!style.animation.has_value() || *style.animation != "cross_slide");
+#ifdef _WIN32
+    auto sp = rasterize_text_dwrite_shared(style, out_width, out_height, -1, nullptr, nullptr, has_mv_sec);
+    if (!sp) sp = std::make_shared<std::vector<uint8_t>>(rasterize_text_gdiplus(style, out_width, out_height));
+#else
+    auto sp = std::make_shared<std::vector<uint8_t>>(rasterize_text_gdiplus(style, out_width, out_height));
+#endif
+    if (has_mv_sec) overlay_mv_title_secondary_rgba(*sp, style, out_width, out_height, 1.0);
+    std::shared_ptr<const std::vector<uint8_t>> rendered = std::move(sp);
     text_cache().put(key, rendered);
     return rendered;
 }
@@ -4299,9 +4276,16 @@ std::shared_ptr<const std::vector<uint8_t>> render_text_layer_rgba_animated_shar
     const std::string key = build_cache_key(style, out_width, out_height, bucket);
     if (auto cached = text_cache().find(key)) return cached;
 
-    auto anim_buf = rasterize_animated_text_fallback(style, out_width, out_height, p);
-    overlay_mv_title_secondary_rgba(anim_buf, style, out_width, out_height, std::clamp(0.15 + 0.85 * ease_out_quad(p), 0.0, 1.0));
-    auto rendered = std::make_shared<std::vector<uint8_t>>(std::move(anim_buf));
+    const bool has_mv_sec = style.secondary_text.has_value() && !style.secondary_text->empty() &&
+        (!style.animation.has_value() || *style.animation != "cross_slide");
+#ifdef _WIN32
+    auto sp = rasterize_animated_text_gdiplus_shared(style, out_width, out_height, p, has_mv_sec);
+    if (!sp) sp = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(out_width) * out_height * 4, 0);
+#else
+    auto sp = std::make_shared<std::vector<uint8_t>>(rasterize_animated_text_fallback(style, out_width, out_height, p));
+#endif
+    if (has_mv_sec) overlay_mv_title_secondary_rgba(*sp, style, out_width, out_height, std::clamp(0.15 + 0.85 * ease_out_quad(p), 0.0, 1.0));
+    std::shared_ptr<const std::vector<uint8_t>> rendered = std::move(sp);
     text_cache().put(key, rendered);
     return rendered;
 }
@@ -5094,9 +5078,15 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const std::string key = key_oss.str();
     if (auto cached = text_cache().find(key)) return cached;
 
+#ifdef _WIN32
+    auto sp = rasterize_text_dwrite_shared(ts, out_width, out_height, hl_idx, &hl_color, &extra, false);
+    if (!sp) sp = std::make_shared<std::vector<uint8_t>>(rasterize_text_gdiplus(ts, out_width, out_height, hl_idx, &hl_color, &extra));
+    std::shared_ptr<const std::vector<uint8_t>> rendered = std::move(sp);
+#else
     auto rendered = std::make_shared<std::vector<uint8_t>>(
         rasterize_text_gdiplus(ts, out_width, out_height, hl_idx, &hl_color, &extra)
     );
+#endif
     text_cache().put(key, rendered);
     return rendered;
 }

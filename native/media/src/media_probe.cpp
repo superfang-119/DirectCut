@@ -5,6 +5,7 @@
 #include "directcut/audio_mastering.hpp"
 #include "directcut/color_grade.hpp"
 #include "directcut/room_io.hpp"
+#include "media_probe_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1022,34 +1023,21 @@ std::vector<uint8_t> render_thumbnail_jpeg(
     return jpeg;
 }
 
-std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
+namespace {
+std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs_slice(
     const std::string& file_path,
     const std::vector<double>& times_sec,
     uint32_t max_edge,
     int quality,
-    const std::string& grade_json
+    const std::string& grade_json,
+    int dec_threads
 ) {
     std::vector<std::vector<uint8_t>> results(times_sec.size());
     if (times_sec.empty()) return results;
-
-    auto permit = BlockingWork::shared().acquire();
     PlaybackGate::shared().wait_until_idle();
     StallGuard guard(15.0);
-
     const auto parsed_grade = parse_filmstrip_grade_json(grade_json);
     const bool has_grade = parsed_grade.has_value();
-
-    const fs::path fp = utf8_to_path(file_path);
-    std::string ext = path_to_utf8(fp.extension());
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (is_still_image_ext(ext) && !has_grade) {
-        permit.release();
-        const auto single = render_thumbnail_jpeg(file_path, 0.0, max_edge, quality);
-        if (!single.empty()) {
-            for (auto& slot : results) slot = single;
-        }
-        return results;
-    }
 
     AVFormatContext* fmt = open_fast_format(file_path);
     if (!fmt) return results;
@@ -1082,8 +1070,8 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
         avformat_close_input(&fmt);
         return results;
     }
-    dec->thread_count = 4;
-    dec->skip_loop_filter = AVDISCARD_NONREF;
+    dec->thread_count = dec_threads;
+    dec->skip_loop_filter = (max_edge > 0 && max_edge <= 320) ? AVDISCARD_ALL : AVDISCARD_NONREF;
     if (avcodec_open2(dec, dec_codec, nullptr) < 0) {
         avcodec_free_context(&dec);
         avformat_close_input(&fmt);
@@ -1278,12 +1266,10 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
                     : frame->pts;
                 const double pts = (raw_pts != AV_NOPTS_VALUE && tb > 0.0) ? (raw_pts * tb) : 0.0;
                 av_frame_unref(last_frame);
-                if (av_frame_ref(last_frame, frame) == 0) {
-                    has_last = true;
-                    last_pts = pts;
-                    last_jpeg.clear();
-                }
-                av_frame_unref(frame);
+                av_frame_move_ref(last_frame, frame);
+                has_last = true;
+                last_pts = pts;
+                last_jpeg.clear();
                 ++steps;
                 if (pts >= req.t - 0.035 || req.t <= 0.04 || steps >= kMaxStepFrames) {
                     return true;
@@ -1300,30 +1286,41 @@ std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
             }
             av_packet_unref(pkt);
         }
-        if (!found) {
-            eof_reached = true;
-            avcodec_send_packet(dec, nullptr);
-            drain();
-        }
+        if (!found) { eof_reached = true; avcodec_send_packet(dec, nullptr); drain(); }
         if (has_last) {
-            if (last_jpeg.empty()) {
-                encode_avframe_to_jpeg(last_frame, last_jpeg);
-            }
-            if (!last_jpeg.empty()) {
-                results[req.orig_idx] = last_jpeg;
-                guard.tick();
-            }
+            if (last_jpeg.empty()) encode_avframe_to_jpeg(last_frame, last_jpeg);
+            if (!last_jpeg.empty()) { results[req.orig_idx] = last_jpeg; guard.tick(); }
         }
     }
 
     reset_encoder();
-    av_packet_free(&enc_pkt);
-    av_frame_free(&last_frame);
-    av_frame_free(&frame);
-    av_packet_free(&pkt);
-    avcodec_free_context(&dec);
-    avformat_close_input(&fmt);
+    av_packet_free(&enc_pkt); av_frame_free(&last_frame); av_frame_free(&frame);
+    av_packet_free(&pkt); avcodec_free_context(&dec); avformat_close_input(&fmt);
     return results;
+}
+} // namespace
+
+std::vector<std::vector<uint8_t>> extract_filmstrip_jpegs(
+    const std::string& file_path, const std::vector<double>& times_sec, uint32_t max_edge, int quality, const std::string& grade_json
+) {
+    std::vector<std::vector<uint8_t>> results(times_sec.size());
+    if (times_sec.empty()) return results;
+    auto permit = BlockingWork::shared().acquire();
+    PlaybackGate::shared().wait_until_idle();
+    const bool has_grade = parse_filmstrip_grade_json(grade_json).has_value();
+    std::string ext = path_to_utf8(utf8_to_path(file_path).extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (is_still_image_ext(ext) && !has_grade) {
+        permit.release();
+        if (const auto single = render_thumbnail_jpeg(file_path, 0.0, max_edge, quality); !single.empty()) {
+            for (auto& slot : results) slot = single;
+        }
+        return results;
+    }
+    if (probe_fast::run_parallel_filmstrip_slices(times_sec, [&](const std::vector<double>& slice) {
+            return extract_filmstrip_jpegs_slice(file_path, slice, max_edge, quality, grade_json, 2);
+        }, results)) return results;
+    return extract_filmstrip_jpegs_slice(file_path, times_sec, max_edge, quality, grade_json, 0);
 }
 
 std::vector<std::vector<uint8_t>> extract_adaptive_filmstrip_cached(

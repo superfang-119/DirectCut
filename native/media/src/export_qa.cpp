@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <future>
 #include <iomanip>
 #include <sstream>
 
@@ -201,6 +202,50 @@ ExportQaReport verify_export_qa_file(const ExportQaOptions& opts) {
         rep.issues.push_back({"error", "PARAM_MISMATCH", oss.str(), -1.0});
     }
 
+    // Launch audio decode + BS.1770 loudness + silence scan concurrently with video frame scan.
+    struct AsyncAudioQa {
+        std::vector<float> pcm;
+        LoudnessResult lu{};
+        std::vector<ExportQaSegment> silent_segments;
+    };
+    std::future<AsyncAudioQa> audio_future;
+    if (rep.has_audio) {
+        const std::string audio_path = opts.path;
+        const bool keep_pcm = opts.enable_forensics;
+        audio_future = std::async(std::launch::async, [audio_path, keep_pcm]() -> AsyncAudioQa {
+            AsyncAudioQa out;
+            auto pcm = decode_audio_48k_stereo(audio_path, 900.0);
+            const size_t frames = pcm.size() / 2u;
+            if (frames > 0) {
+                out.lu = measure_loudness_bs1770(pcm.data(), frames);
+                constexpr size_t kWin = 2400;
+                bool in_sil = false;
+                double sil_s = 0.0;
+                for (size_t pos = 0; pos + kWin <= frames; pos += kWin) {
+                    double sq = 0.0;
+                    for (size_t i = pos; i < pos + kWin; ++i) {
+                        const double l = pcm[i * 2u], r = pcm[i * 2u + 1u];
+                        sq += 0.5 * (l * l + r * r);
+                    }
+                    const double db = 20.0 * std::log10(std::max(std::sqrt(sq / static_cast<double>(kWin)), 1e-7));
+                    const double t = static_cast<double>(pos) / 48000.0;
+                    if (db < -50.0) {
+                        if (!in_sil) { in_sil = true; sil_s = t; }
+                    } else if (in_sil) {
+                        if (t - sil_s >= 1.2) out.silent_segments.push_back({sil_s, t, t - sil_s});
+                        in_sil = false;
+                    }
+                }
+                if (in_sil) {
+                    const double end_t = static_cast<double>(frames) / 48000.0;
+                    if (end_t - sil_s >= 1.2) out.silent_segments.push_back({sil_s, end_t, end_t - sil_s});
+                }
+                if (keep_pcm) out.pcm = std::move(pcm);
+            }
+            return out;
+        });
+    }
+
     // 2. Single-pass FFmpeg video decode scan (black frames, freeze segments, 5% safe-area text edges).
     std::vector<std::pair<double, double>> lip_motion_series;
     if (rep.has_video && probed.asset.kind == MediaKind::Video && rep.duration_sec > 0.05) {
@@ -217,6 +262,10 @@ ExportQaReport verify_export_qa_file(const ExportQaOptions& opts) {
                     AVStream* vs = fmt_g.p->streams[v_idx];
                     const AVCodec* dec = avcodec_find_decoder(vs->codecpar->codec_id);
                     ctx_g.p = dec ? avcodec_alloc_context3(dec) : nullptr;
+                    if (ctx_g.p) {
+                        ctx_g.p->thread_count = 0;
+                        ctx_g.p->skip_loop_filter = AVDISCARD_NONREF;
+                    }
                     if (ctx_g.p && avcodec_parameters_to_context(ctx_g.p, vs->codecpar) >= 0 &&
                         avcodec_open2(ctx_g.p, dec, nullptr) >= 0) {
                         pkt_g.p = av_packet_alloc();
@@ -541,8 +590,17 @@ ExportQaReport verify_export_qa_file(const ExportQaOptions& opts) {
                                 if (pkt_g.p->stream_index == v_idx) {
                                     if (avcodec_send_packet(ctx_g.p, pkt_g.p) >= 0) {
                                         while (avcodec_receive_frame(ctx_g.p, frm_g.p) >= 0) {
+                                            const int prev_cnt = rep.sampled_frames;
                                             process_frame(frm_g.p);
                                             av_frame_unref(frm_g.p);
+                                            // Fast seek jump on long videos (>6 min) where sample step >= 1.5s.
+                                            if (target_sample_step >= 1.5 && rep.sampled_frames > prev_cnt &&
+                                                tb > 0.0 && next_sample_t < rep.duration_sec - 0.5) {
+                                                const int64_t seek_ts = static_cast<int64_t>((start_offset_sec + next_sample_t) / tb);
+                                                av_seek_frame(fmt_g.p, v_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
+                                                avcodec_flush_buffers(ctx_g.p);
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -615,59 +673,28 @@ ExportQaReport verify_export_qa_file(const ExportQaOptions& opts) {
         }
     }
 
-    // 3. Single-pass audio loudness (BS.1770-4), true-peak clipping (> -0.3 dBTP) & silent segment scan.
-    // Re-decode/retain lightweight RMS map for forensic lip-motion-audio Pearson correlation.
+    // 3. Collect concurrent audio loudness (BS.1770-4), true-peak clipping (> -0.3 dBTP) & silent spans.
     std::vector<float> audio_pcm_for_lip;
-    if (rep.has_audio) {
-        const auto pcm = decode_audio_48k_stereo(opts.path, 900.0);
-        const size_t frames = pcm.size() / 2u;
-        if (frames > 0) {
-            if (opts.enable_forensics) {
-                audio_pcm_for_lip = pcm;
+    if (rep.has_audio && audio_future.valid()) {
+        auto aq = audio_future.get();
+        audio_pcm_for_lip = std::move(aq.pcm);
+        rep.silent_segments = std::move(aq.silent_segments);
+        if (aq.lu.valid) {
+            rep.integrated_lufs = aq.lu.lufs;
+            rep.true_peak_dbtp = aq.lu.true_peak_dbtp;
+            if (aq.lu.true_peak_dbtp > -0.3) {
+                rep.clipping_detected = true;
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(2)
+                    << "True-peak clipping detected (" << aq.lu.true_peak_dbtp << " dBTP > -0.30 dBTP).";
+                rep.issues.push_back({"error", "AUDIO_CLIPPING", oss.str(), -1.0});
             }
-            const auto lu = measure_loudness_bs1770(pcm.data(), frames);
-            if (lu.valid) {
-                rep.integrated_lufs = lu.lufs;
-                rep.true_peak_dbtp = lu.true_peak_dbtp;
-                if (lu.true_peak_dbtp > -0.3) {
-                    rep.clipping_detected = true;
-                    std::ostringstream oss;
-                    oss << std::fixed << std::setprecision(2)
-                        << "True-peak clipping detected (" << lu.true_peak_dbtp << " dBTP > -0.30 dBTP).";
-                    rep.issues.push_back({"error", "AUDIO_CLIPPING", oss.str(), -1.0});
-                }
-                if (opts.target_lufs.has_value() && std::abs(lu.lufs - *opts.target_lufs) > 2.0) {
-                    std::ostringstream oss;
-                    oss << std::fixed << std::setprecision(2)
-                        << "Integrated loudness (" << lu.lufs << " LUFS) deviates from target ("
-                        << *opts.target_lufs << " LUFS) by > 2.0 LU.";
-                    rep.issues.push_back({"warning", "LOUDNESS_DEVIATION", oss.str(), -1.0});
-                }
-            }
-
-            // Scan 50ms windows for continuous silence (< -50 dBFS for >= 1.2s).
-            constexpr size_t kWin = 2400; // 50ms at 48kHz
-            bool in_sil = false;
-            double sil_s = 0.0;
-            for (size_t pos = 0; pos + kWin <= frames; pos += kWin) {
-                double sq = 0.0;
-                for (size_t i = pos; i < pos + kWin; ++i) {
-                    const double l = pcm[i * 2u], r = pcm[i * 2u + 1u];
-                    sq += 0.5 * (l * l + r * r);
-                }
-                const double rms = std::sqrt(sq / static_cast<double>(kWin));
-                const double db = 20.0 * std::log10(std::max(rms, 1e-7));
-                const double t = static_cast<double>(pos) / 48000.0;
-                if (db < -50.0) {
-                    if (!in_sil) { in_sil = true; sil_s = t; }
-                } else if (in_sil) {
-                    if (t - sil_s >= 1.2) rep.silent_segments.push_back({sil_s, t, t - sil_s});
-                    in_sil = false;
-                }
-            }
-            if (in_sil) {
-                const double end_t = static_cast<double>(frames) / 48000.0;
-                if (end_t - sil_s >= 1.2) rep.silent_segments.push_back({sil_s, end_t, end_t - sil_s});
+            if (opts.target_lufs.has_value() && std::abs(aq.lu.lufs - *opts.target_lufs) > 2.0) {
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(2)
+                    << "Integrated loudness (" << aq.lu.lufs << " LUFS) deviates from target ("
+                    << *opts.target_lufs << " LUFS) by > 2.0 LU.";
+                rep.issues.push_back({"warning", "LOUDNESS_DEVIATION", oss.str(), -1.0});
             }
         }
     }

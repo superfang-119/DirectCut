@@ -6,6 +6,8 @@
 #include "directcut/gpu_compositor.hpp"
 #include "directcut/room_io.hpp"
 #include "directcut/shared_frame_ring.hpp"
+#include "wgpu_cpu_sdf.hpp"
+#include "wgpu_nv12_export.hpp"
 
 #include <algorithm>
 #include <array>
@@ -573,100 +575,7 @@ MaskStackUniform build_mask_stack_uniform(const CompositeLayer& l, LayerUniforms
     return ms;
 }
 
-// CPU headless fallback helpers matching WGSL analytical SDF masks, stabilization & ChromaKey V2.
-double cpu_smoothstep(double e0, double e1, double x) {
-    const double t = std::clamp((x - e0) / std::max(1e-9, e1 - e0), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-double cpu_rec709_to_linear(double v) {
-    const double x = std::max(v, 0.0);
-    if (x > 1.0) return x;
-    return (x < 0.081) ? (x / 4.5) : std::pow((x + 0.099) / 1.099, 1.0 / 0.45);
-}
-
-double cpu_linear_to_rec709(double v) {
-    const double x = std::clamp(v, 0.0, 1.0);
-    return (x < 0.018) ? (4.5 * x) : (1.099 * std::pow(x, 0.45) - 0.099);
-}
-
-double cpu_sd_rounded_box(double px, double py, double hw, double hh, double rad) {
-    const double qx = std::abs(px) - hw + rad;
-    const double qy = std::abs(py) - hh + rad;
-    return std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0) - rad;
-}
-
-double cpu_sd_ellipse(double px_in, double py_in, double ax_in, double ay_in) {
-    double ax = std::max(ax_in, 1e-4);
-    double ay = std::max(ay_in, 1e-4);
-    if (std::abs(ax - ay) < 1e-4) return std::hypot(px_in, py_in) - ax;
-    double px = std::abs(px_in), py = std::abs(py_in);
-    const bool inside = (px / ax) * (px / ax) + (py / ay) * (py / ay) < 1.0;
-    if (px > py) { std::swap(px, py); std::swap(ax, ay); }
-    const double l = ay * ay - ax * ax;
-    const double m = ax * px / l, m2 = m * m;
-    const double n = ay * py / l, n2 = n * n;
-    const double c = (m2 + n2 - 1.0) / 3.0, c3 = c * c * c;
-    const double q = c3 + m2 * n2 * 2.0;
-    const double d = c3 + m2 * n2;
-    const double g = m + m * n2;
-    double co = 0.0;
-    if (d < 0.0) {
-        const double h = std::acos(std::clamp(q / std::min(c3, -1e-7), -1.0, 1.0)) / 3.0;
-        const double s = std::cos(h), t = std::sin(h) * std::sqrt(3.0);
-        const double rx = std::sqrt(std::max(-c * (s + t + 2.0) + m2, 0.0));
-        const double ry = std::sqrt(std::max(-c * (s - t + 2.0) + m2, 0.0));
-        const double sgn_l = (l > 0.0) ? 1.0 : ((l < 0.0) ? -1.0 : 0.0);
-        co = (ry + sgn_l * rx + std::abs(g) / std::max(rx * ry, 1e-6) - m) / 2.0;
-    } else {
-        const double h = 2.0 * m * n * std::sqrt(std::max(d, 0.0));
-        const double s = ((q + h) >= 0.0 ? 1.0 : -1.0) * std::pow(std::abs(q + h), 1.0 / 3.0);
-        const double u_val = ((q - h) >= 0.0 ? 1.0 : -1.0) * std::pow(std::abs(q - h), 1.0 / 3.0);
-        const double rx = -s - u_val - c * 4.0 + 2.0 * m2;
-        const double ry = (s - u_val) * std::sqrt(3.0);
-        const double rm = std::hypot(rx, ry);
-        co = (ry / std::sqrt(std::max(rm - rx, 1e-6)) + 2.0 * g / std::max(rm, 1e-6) - m) / 2.0;
-    }
-    const double rx_p = ax * co;
-    const double ry_p = ay * std::sqrt(std::max(1.0 - co * co, 0.0));
-    return std::hypot(rx_p - px, ry_p - py) * (inside ? -1.0 : 1.0);
-}
-
-double cpu_sd_heart(double px_in, double py_in, double hw, double hh) {
-    const double sx = std::max(hw, 1e-4) / 0.60355339;
-    const double sy = std::max(hh, 1e-4) / 0.55177670;
-    double px = std::abs(px_in / sx);
-    double py = -py_in / sy + 0.55177670;
-    double d_unit = 0.0;
-    if (py + px > 1.0) {
-        d_unit = std::hypot(px - 0.25, py - 0.75) - 0.35355339;
-    } else {
-        const double d1 = px * px + (py - 1.0) * (py - 1.0);
-        const double k = 0.5 * std::max(px + py, 0.0);
-        const double d2 = (px - k) * (px - k) + (py - k) * (py - k);
-        const double sgn = (px > py) ? 1.0 : ((px < py) ? -1.0 : 0.0);
-        d_unit = std::sqrt(std::min(d1, d2)) * sgn;
-    }
-    return d_unit * std::min(sx, sy);
-}
-
-double cpu_sd_star5(double px_in, double py_in, double hw_in, double hh_in) {
-    const double k1x = 0.809016994375, k1y = -0.587785252292;
-    const double k2x = -k1x, k2y = k1y;
-    const double hw = std::max(hw_in, 1e-4), hh = std::max(hh_in, 1e-4);
-    double px = std::abs(px_in / hw), py = -py_in / hh;
-    const double d1 = std::max(k1x * px + k1y * py, 0.0);
-    px -= 2.0 * d1 * k1x; py -= 2.0 * d1 * k1y;
-    const double d2 = std::max(k2x * px + k2y * py, 0.0);
-    px -= 2.0 * d2 * k2x; py -= 2.0 * d2 * k2y;
-    px = std::abs(px); py -= 1.0;
-    const double rf = 0.38196601;
-    const double bax = rf * (-k1y), bay = rf * k1x - 1.0;
-    const double h = std::clamp((px * bax + py * bay) / (bax * bax + bay * bay), 0.0, 1.0);
-    const double c = py * bax - px * bay;
-    const double sgn = (c > 0.0) ? 1.0 : ((c < 0.0) ? -1.0 : 0.0);
-    return std::hypot(px - bax * h, py - bay * h) * sgn * std::min(hw, hh);
-}
+using namespace wgpu_cpu;
 
 double cpu_eval_mask_alpha(const CompositeLayer& l, double su, double sv, double aspect) {
     auto eval_item = [&](const ClipMaskItem& mk) -> double {
@@ -1084,6 +993,8 @@ struct WgpuCompositor::Impl {
     std::vector<LutCacheEntry> lut64_hdr16f_cache;
     uint64_t lut_tick = 0;
 
+    gpu_nv12::Nv12ExportEngine nv12_export;
+
     GpuAdapterSummary summary;
 
     void release_cached_resources() {
@@ -1159,6 +1070,7 @@ struct WgpuCompositor::Impl {
             if (t.joinable()) t.join();
         }
         release_cached_resources();
+        nv12_export.release_all();
         release_fx_package_pipelines();
         release_transition_package_pipelines();
         if (fx_post_bgl)           wgpuBindGroupLayoutRelease(fx_post_bgl);
@@ -1243,7 +1155,7 @@ struct WgpuCompositor::Impl {
             }
         }
         WGPUTextureDescriptor sd = WGPU_TEXTURE_DESCRIPTOR_INIT;
-        sd.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        sd.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_StorageBinding;
         sd.dimension = WGPUTextureDimension_2D;
         sd.size = {width, height, 1};
         sd.format = WGPUTextureFormat_RGBA8Unorm;
@@ -2510,6 +2422,12 @@ bool WgpuCompositor::is_fsr1_ready() const {
     return is_ready() && impl_->fsr1_ready.load(std::memory_order_acquire);
 }
 
+bool WgpuCompositor::is_nv12_export_ready() {
+    if (!is_ready()) return false;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    return impl_->nv12_export.ensure_pipeline(impl_->device, impl_->queue, impl_->shader_dir);
+}
+
 bool WgpuCompositor::warmup_pipelines() {
     if (!is_ready()) return false;
     if (impl_->warmup_done.load(std::memory_order_acquire)) return true;
@@ -2852,9 +2770,64 @@ bool WgpuCompositor::compose_frame_into(
     size_t dst_bytes,
     bool linear_hdr_16f
 ) {
-    const size_t byte_count = static_cast<size_t>(out_width) * out_height * 4;
-    if (!dst_rgba || byte_count == 0 || dst_bytes < byte_count) return false;
+    return compose_frame_dispatch(layers, out_width, out_height, dst_rgba, dst_bytes, linear_hdr_16f, nullptr, 0u);
+}
+
+bool WgpuCompositor::submit_compose_nv12_async(
+    const std::vector<CompositeLayer>& layers,
+    const Nv12OutputSpec& spec,
+    uint32_t slot_idx,
+    bool linear_hdr_16f
+) {
+    if (!is_ready() || spec.width < 2u || spec.height < 2u) return false;
     if (layers.empty()) {
+        CompositeLayer black;
+        black.is_solid = true;
+        black.solid_color = RGBA::black();
+        return compose_frame_dispatch({black}, spec.width, spec.height, nullptr, 0, linear_hdr_16f, &spec, slot_idx & 1u);
+    }
+    return compose_frame_dispatch(layers, spec.width, spec.height, nullptr, 0, linear_hdr_16f, &spec, slot_idx & 1u);
+}
+
+bool WgpuCompositor::collect_compose_nv12(uint32_t slot_idx, uint8_t* dst_nv12, size_t dst_bytes) {
+    if (!is_ready()) return false;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    return impl_->nv12_export.collect(slot_idx & 1u, dst_nv12, dst_bytes);
+}
+
+void WgpuCompositor::discard_compose_nv12(uint32_t slot_idx) {
+    if (!is_ready()) return;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    impl_->nv12_export.discard_slot(slot_idx & 1u);
+}
+
+bool WgpuCompositor::compose_frame_nv12_into(
+    const std::vector<CompositeLayer>& layers,
+    const Nv12OutputSpec& spec,
+    uint8_t* dst_nv12,
+    size_t dst_bytes,
+    bool linear_hdr_16f
+) {
+    if (!submit_compose_nv12_async(layers, spec, 0u, linear_hdr_16f)) return false;
+    return collect_compose_nv12(0u, dst_nv12, dst_bytes);
+}
+
+bool WgpuCompositor::compose_frame_dispatch(
+    const std::vector<CompositeLayer>& layers,
+    uint32_t out_width,
+    uint32_t out_height,
+    uint8_t* dst_rgba,
+    size_t dst_bytes,
+    bool linear_hdr_16f,
+    const Nv12OutputSpec* nv12_spec,
+    uint32_t nv12_slot
+) {
+    const size_t byte_count = static_cast<size_t>(out_width) * out_height * 4;
+    if (byte_count == 0) return false;
+    if (!nv12_spec && (!dst_rgba || dst_bytes < byte_count)) return false;
+    if (nv12_spec && !is_ready()) return false;
+    if (layers.empty()) {
+        if (nv12_spec) return false;
         std::memset(dst_rgba, 0, byte_count);
         for (size_t i = 3; i < byte_count; i += 4) dst_rgba[i] = 255;
         return true;
@@ -3120,6 +3093,10 @@ bool WgpuCompositor::compose_frame_into(
         }
     }
     if (draw_indices.empty()) {
+        if (nv12_spec) {
+            CompositeLayer black; black.is_solid = true; black.solid_color = RGBA::black();
+            return compose_frame_dispatch({black}, out_width, out_height, nullptr, 0, linear_hdr_16f, nv12_spec, nv12_slot);
+        }
         std::memset(dst_rgba, 0, byte_count);
         for (size_t i = 3; i < byte_count; i += 4) dst_rgba[i] = 255;
         return true;
@@ -3164,7 +3141,7 @@ bool WgpuCompositor::compose_frame_into(
     };
     std::vector<PreparedLayer> prepared;
     prepared.reserve(total_passes);
-
+    std::vector<gpu_nv12::PendingNv12Decode> pending_nv12;
     uint32_t pass_slot = 0;
     bool main_pass_emitted = false;
     bool any_trans_pkg_active = false;
@@ -3202,20 +3179,20 @@ bool WgpuCompositor::compose_frame_into(
             }
         }
 
-        // Upload layer source texture into pooled texture slot if not solid (skip PCIe write when cached_key matches).
         WGPUTextureView src_view = impl_->dummy_1x1_view;
-        if (!l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
+        const bool has_src_pix = (l.src_rgba != nullptr) || (l.src_nv12_y != nullptr && l.src_nv12_uv != nullptr);
+        if (!l.is_solid && has_src_pix && l.src_width > 0 && l.src_height > 0) {
             bool tex_hit = false;
             auto& pooled = impl_->acquire_src_tex(l.src_width, l.src_height, l.src_cache_key, tex_hit);
             src_view = pooled.view;
             if (tex_hit) {
                 ++impl_->src_tex_cache_hits;
-            } else {
-                WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-                sc.texture = pooled.tex;
-                WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-                sl.bytesPerRow = l.src_width * 4;
-                sl.rowsPerImage = l.src_height;
+            } else if (l.src_nv12_y && l.src_nv12_uv &&
+                       impl_->nv12_export.stage_nv12_upload(impl_->device, impl_->queue, impl_->shader_dir, l, pooled.view, pending_nv12)) {
+                ++impl_->src_tex_uploads;
+            } else if (l.src_rgba) {
+                WGPUTexelCopyTextureInfo sc = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; sc.texture = pooled.tex;
+                WGPUTexelCopyBufferLayout sl = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT; sl.bytesPerRow = l.src_width * 4; sl.rowsPerImage = l.src_height;
                 WGPUExtent3D se = {l.src_width, l.src_height, 1};
                 wgpuQueueWriteTexture(impl_->queue, &sc, l.src_rgba, static_cast<size_t>(l.src_width) * l.src_height * 4, &sl, &se);
                 ++impl_->src_tex_uploads;
@@ -3240,10 +3217,8 @@ bool WgpuCompositor::compose_frame_into(
         // Per-layer GPU FSR1 trigger: ONLY when effective drawn size strictly exceeds source resolution
         // (>1.05x true upscaling), preserving exact source aspect ratio and NEVER downsampling 4K/vertical sources.
         FsrLayerPrep fsr_prep{};
-        if (l.enable_fsr1 && !l.is_solid && l.src_rgba && l.src_width >= 16 && l.src_height >= 16 &&
-            impl_->ensure_fsr1_pipeline()) {
-            const double drawn_w = static_cast<double>(out_width) * fit_sx * l.scale;
-            const double drawn_h = static_cast<double>(out_height) * fit_sy * l.scale;
+        if (l.enable_fsr1 && !l.is_solid && has_src_pix && l.src_width >= 16 && l.src_height >= 16 && impl_->ensure_fsr1_pipeline()) {
+            const double drawn_w = static_cast<double>(out_width) * fit_sx * l.scale, drawn_h = static_cast<double>(out_height) * fit_sy * l.scale;
             if (drawn_w > static_cast<double>(l.src_width) * 1.05 && drawn_h > static_cast<double>(l.src_height) * 1.05) {
                 const double up_ratio = std::clamp(std::max(drawn_w / l.src_width, drawn_h / l.src_height), 1.05, 4.0);
                 uint32_t dst_w = std::max(l.src_width, static_cast<uint32_t>(std::lround(l.src_width * up_ratio)));
@@ -3254,15 +3229,9 @@ bool WgpuCompositor::compose_frame_into(
                     dst_w = std::max(l.src_width, static_cast<uint32_t>(std::lround(dst_w * clamp_s)));
                     dst_h = std::max(l.src_height, static_cast<uint32_t>(std::lround(dst_h * clamp_s)));
                 }
-                dst_w = std::max<uint32_t>(2u, (dst_w / 2u) * 2u);
-                dst_h = std::max<uint32_t>(2u, (dst_h / 2u) * 2u);
+                dst_w = std::max<uint32_t>(2u, (dst_w / 2u) * 2u); dst_h = std::max<uint32_t>(2u, (dst_h / 2u) * 2u);
                 if (dst_w > l.src_width && dst_h > l.src_height) {
-                    fsr_prep.active = true;
-                    fsr_prep.src_view = src_view;
-                    fsr_prep.in_w = l.src_width;
-                    fsr_prep.in_h = l.src_height;
-                    fsr_prep.dst_w = dst_w;
-                    fsr_prep.dst_h = dst_h;
+                    fsr_prep = {true, src_view, l.src_width, l.src_height, dst_w, dst_h};
                 }
             }
         }
@@ -3359,7 +3328,7 @@ bool WgpuCompositor::compose_frame_into(
             PreparedLayer bg_pl;
             uint32_t bg_clear_flag = 0u;
             assign_pass_target(bg_pl, bg_clear_flag);
-            if (bf.mode == "blur" && !l.is_solid && l.src_rgba && l.src_width > 0 && l.src_height > 0) {
+            if (bf.mode == "blur" && !l.is_solid && has_src_pix && l.src_width > 0 && l.src_height > 0) {
                 const double cov_s = std::max(1.0 / std::max(1e-5, fit_sx), 1.0 / std::max(1e-5, fit_sy));
                 ubg.scale_x = static_cast<float>(fit_sx * cov_s);
                 ubg.scale_y = static_cast<float>(fit_sy * cov_s);
@@ -3492,6 +3461,7 @@ bool WgpuCompositor::compose_frame_into(
 
     WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(impl_->device, &ed);
+    impl_->nv12_export.encode_pending_decodes(enc, pending_nv12);
 
     std::vector<WGPUBindGroup> temp_bgs;
     std::vector<WGPUBuffer> temp_bufs;
@@ -3674,6 +3644,7 @@ bool WgpuCompositor::compose_frame_into(
     }
 
     WGPUTexture final_rgba8_tex = cur_in_tex;
+    WGPUTextureView final_rgba8_view = cur_in_view;
     if (use_hdr16f) {
         // Resolve RGBA16Float linear working canvas -> Rec.709 OETF RGBA8Unorm output.
         WGPUBindGroupEntry re[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
@@ -3691,6 +3662,31 @@ bool WgpuCompositor::compose_frame_into(
         wgpuComputePassEncoderEnd(rp);
         wgpuComputePassEncoderRelease(rp);
         final_rgba8_tex = impl_->pp_tex_a;
+        final_rgba8_view = impl_->pp_view_a;
+    }
+
+    auto release_temps = [&]() {
+        for (auto bg : temp_bgs) wgpuBindGroupRelease(bg);
+        for (auto bf : temp_bufs) wgpuBufferRelease(bf);
+        for (auto tv : temp_views) wgpuTextureViewRelease(tv);
+        for (auto tx : temp_texs) wgpuTextureRelease(tx);
+    };
+
+    if (nv12_spec) {
+        if (!impl_->nv12_export.ensure_pipeline(impl_->device, impl_->queue, impl_->shader_dir) ||
+            !impl_->nv12_export.encode_pass(enc, final_rgba8_view, *nv12_spec, nv12_slot)) {
+            wgpuCommandEncoderRelease(enc);
+            release_temps();
+            return false;
+        }
+        WGPUCommandBufferDescriptor cd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cd);
+        wgpuQueueSubmit(impl_->queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+        wgpuCommandEncoderRelease(enc);
+        const bool ok = impl_->nv12_export.begin_async_map(nv12_slot);
+        release_temps();
+        return ok;
     }
 
     const uint32_t padded_bpr = align_up(out_width * 4, 256);
@@ -3698,10 +3694,7 @@ bool WgpuCompositor::compose_frame_into(
     WGPUBuffer readback_buf = impl_->ensure_readback_buffer(readback_size);
     if (!readback_buf) {
         wgpuCommandEncoderRelease(enc);
-        for (auto bg : temp_bgs) wgpuBindGroupRelease(bg);
-        for (auto bf : temp_bufs) wgpuBufferRelease(bf);
-        for (auto tv : temp_views) wgpuTextureViewRelease(tv);
-        for (auto tx : temp_texs) wgpuTextureRelease(tx);
+        release_temps();
         return false;
     }
 
@@ -3721,11 +3714,7 @@ bool WgpuCompositor::compose_frame_into(
     wgpuCommandEncoderRelease(enc);
 
     const bool ok = impl_->map_readback_rgba8_into(readback_buf, out_width, out_height, padded_bpr, dst_rgba, dst_bytes);
-
-    for (auto bg : temp_bgs) wgpuBindGroupRelease(bg);
-    for (auto bf : temp_bufs) wgpuBufferRelease(bf);
-    for (auto tv : temp_views) wgpuTextureViewRelease(tv);
-    for (auto tx : temp_texs) wgpuTextureRelease(tx);
+    release_temps();
     return ok;
 }
 

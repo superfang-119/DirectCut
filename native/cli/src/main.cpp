@@ -80,7 +80,10 @@
 #include "directcut/vision_multicam.hpp"
 #include "directcut/voiceover_recorder.hpp"
 #include "property_tests.hpp"
-
+#include "capcut_safety_tests.hpp"
+#include "perf_wave1_bench.hpp"
+#include "perf_wave2_bench.hpp"
+#include "perf_wave1_tests.hpp"
 namespace fs = std::filesystem;
 using namespace directcut;
 
@@ -23821,10 +23824,8 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
             if (had) set(prev); else clear();
         }
     };
-    EnvRestore tela_env("DIRECTCUT_TELA_CONFIG_PATH");
-    EnvRestore groups_env("DIRECTCUT_MCP_GROUPS");
-    tela_env.set("none");
-    groups_env.clear();
+    EnvRestore tela_env("DIRECTCUT_TELA_CONFIG_PATH"), groups_env("DIRECTCUT_MCP_GROUPS"), cache_env("DIRECTCUT_CACHE_DIR");
+    tela_env.set("none"); groups_env.clear(); cache_env.set(path_to_generic_utf8(tmp_dir / "cache"));
 
     DecoderPool decoders(4);
     McpEngine engine(decoders, gpu);
@@ -27150,10 +27151,8 @@ int main(int argc, char** argv) {
     if (cli_args.size() >= 2 && cli_args[1] == "export") {
         return run_cli_export_command(cli_args, exe_dir);
     }
-    bool do_selftest = false;
-    bool do_format_check = false;
-    bool do_bench = false;
-    bool do_bench_files = false;
+    bool do_selftest = false, do_format_check = false;
+    bool do_bench = false, do_bench_files = false, do_bench_wave1 = false, do_bench_wave2 = false;
     bool do_enhance_check = false;
     bool do_make_test_clip = false;
     std::string make_test_clip_out;
@@ -27181,10 +27180,10 @@ int main(int argc, char** argv) {
             do_selftest = true;
         } else if (arg == "--format-check") {
             do_format_check = true;
-        } else if (arg == "--bench") {
-            do_bench = true;
-        } else if (arg == "--bench-files") {
-            do_bench_files = true;
+        } else if (arg == "--bench") { do_bench = true;
+        } else if (arg == "--bench-wave1") { do_bench_wave1 = true;
+        } else if (arg == "--bench-wave2") { do_bench_wave2 = true;
+        } else if (arg == "--bench-files") { do_bench_files = true;
         } else if (arg == "--enhance-check") {
             do_enhance_check = true;
         } else if (arg == "--make-test-clip") {
@@ -27257,10 +27256,10 @@ int main(int argc, char** argv) {
         return run_format_check(gpu, allow_no_gpu, positional_args);
     }
 
-    if (do_bench) {
-        WgpuCompositor gpu;
-        gpu.initialize(path_to_utf8(exe_dir / "shaders"));
-        return run_bench_4k60(gpu, allow_no_gpu);
+    if (do_bench_wave2) return directcut_perf_wave2::run_wave2_bench();
+    if (do_bench || do_bench_wave1) {
+        WgpuCompositor gpu; gpu.initialize(path_to_utf8(exe_dir / "shaders"));
+        return do_bench_wave1 ? directcut_perf_wave1::run_wave1_bench(gpu) : run_bench_4k60(gpu, allow_no_gpu);
     }
 
     if (do_bench_files) {
@@ -27413,6 +27412,8 @@ int main(int argc, char** argv) {
         }
 
         directcut_prop::run_property_tests_suite(gpu, check);
+        directcut_capcut_safety::run_capcut_safety_tests(check);
+        directcut_perf_wave1_tests::run_perf_wave1_tests(gpu, check);
 
         // V210 article hardening: lint_h3_prompt catches oil-glare & backlit-window traps via McpEngine
         {

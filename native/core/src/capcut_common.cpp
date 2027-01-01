@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -77,7 +78,7 @@ void sanitize_source_paths(nlohmann::json& node, const std::string& pointer,
                            const fs::path& draft_root,
                            const SourcePathAssetContext& asset_context,
                            std::map<std::string, std::string>& tokens_by_raw,
-                           nlohmann::json& path_map, const char* target_name,
+                           nlohmann::json& path_map, std::string_view target_name,
                            const std::string& container_pointer,
                            const std::string& inherited_asset_id) {
     if (node.is_object()) {
@@ -138,7 +139,7 @@ void sanitize_source_paths(nlohmann::json& node, const std::string& pointer,
                         }
                     }
                     if (!seen) {
-                        nlohmann::json loc = {{"target", target_name}, {"pointer", location_pointer}, {"assetId", location_asset_id}};
+                        nlohmann::json loc = {{"target", std::string(target_name)}, {"pointer", location_pointer}, {"assetId", location_asset_id}};
                         if (!inner_pointer.empty()) loc["innerPointer"] = inner_pointer;
                         locations.push_back(std::move(loc));
                     }

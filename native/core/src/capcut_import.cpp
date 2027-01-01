@@ -6,6 +6,7 @@
 #include "directcut/capcut_crypto.hpp"
 #include "directcut/capcut_effect_registry.hpp"
 #include "directcut/str_util.hpp"
+#include "capcut_fast_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1523,37 +1524,28 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
         }
     }
 
-    for (const auto& pending : pending_transitions) {
-        if (pending.outgoing_index >= project.clips.size()) continue;
-        const Clip& outgoing = project.clips[pending.outgoing_index];
-        const double seam = outgoing.end();
-        size_t best_index = project.clips.size();
-        double best_start = 0.0;
-        for (size_t i = 0; i < project.clips.size(); ++i) {
-            if (i == pending.outgoing_index) continue;
-            const Clip& candidate = project.clips[i];
-            if (candidate.track_id != pending.dc_track_id ||
-                string_field(candidate.extra_fields.value("capcutSource", nlohmann::json::object()), "trackId") != pending.source_track_id) {
-                continue;
+    if (!pending_transitions.empty()) {
+        const capcut_fast::ClipSeamIndex seam_idx(project.clips);
+        for (const auto& pending : pending_transitions) {
+            if (pending.outgoing_index >= project.clips.size()) continue;
+            const double seam = project.clips[pending.outgoing_index].end();
+            const size_t best_index = seam_idx.find_seam_target(
+                pending.dc_track_id, pending.source_track_id, pending.outgoing_index, seam, project.clips.size());
+            if (best_index < project.clips.size() && !project.clips[best_index].transition_in.has_value()) {
+                Transition transition;
+                transition.kind = TransitionKind::Dissolve;
+                transition.duration = pending.duration_sec;
+                project.clips[best_index].transition_in = std::move(transition);
+            } else {
+                capcut::append_warning(warnings, "unsupported_transition",
+                                       "Dissolve transition has no contiguous next segment on the same source track (or target already has a transition); raw transition preserved.",
+                                       pending.segment_id, "transitions", pending.material_id);
             }
-            if (std::abs(candidate.start - seam) > 1e-5) continue;
-            if (best_index == project.clips.size() || candidate.start < best_start) {
-                best_index = i;
-                best_start = candidate.start;
-            }
-        }
-        if (best_index < project.clips.size() && !project.clips[best_index].transition_in.has_value()) {
-            Transition transition;
-            transition.kind = TransitionKind::Dissolve;
-            transition.duration = pending.duration_sec;
-            project.clips[best_index].transition_in = std::move(transition);
-        } else {
-            capcut::append_warning(warnings, "unsupported_transition",
-                                   "Dissolve transition has no contiguous next segment on the same source track (or target already has a transition); raw transition preserved.",
-                                   pending.segment_id, "transitions", pending.material_id);
         }
     }
 
+    const capcut_fast::VisualClipIntervalIndex visual_interval_idx(project.clips);
+    std::vector<size_t> effect_targets_buf;
     for (const auto& pending : pending_track_effects) {
         const auto& segment = pending.segment;
         const std::string segment_id = string_field(segment, "id");
@@ -1620,12 +1612,8 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
         }
         const double intensity = std::clamp(value, 0.0, 1.0);
         const double eff_end = eff_start + eff_dur;
-        std::vector<size_t> targets;
-        for (size_t i = 0; i < project.clips.size(); ++i) {
-            const Clip& c = project.clips[i];
-            if (c.kind != ClipKind::Video && c.kind != ClipKind::Image) continue;
-            if (c.start < eff_end && c.end() > eff_start) targets.push_back(i);
-        }
+        visual_interval_idx.query_overlaps(eff_start, eff_end, effect_targets_buf);
+        const auto& targets = effect_targets_buf;
         if (category == capcut::kEffectCategoryVideoEffect) {
             if (targets.empty()) {
                 capcut::append_warning(warnings, "unverified_effect_scope",

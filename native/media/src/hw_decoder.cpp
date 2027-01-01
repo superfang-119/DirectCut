@@ -4,6 +4,7 @@
 #include "directcut/media_engine.hpp"
 #include "directcut/proxy_manager.hpp"
 #include "directcut/room_io.hpp"
+#include "hw_decoder_fast.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -61,8 +62,8 @@ bool is_rgb_like_pix_fmt(AVPixelFormat fmt) {
     return (desc->flags & AV_PIX_FMT_FLAG_RGB) != 0;
 }
 
-constexpr size_t kGlobalGopCacheBudgetBytes = 512ULL * 1024ULL * 1024ULL; // 512 MB process-wide reverse GOP cache cap
-constexpr size_t kMaxPerStreamGopFrames = 32;
+constexpr size_t kGlobalGopCacheBudgetBytes = 768ULL * 1024ULL * 1024ULL; // 768 MB process-wide compact reverse GOP cache cap
+constexpr size_t kMaxPerStreamGopFrames = 64;
 std::atomic<size_t> g_gop_cache_bytes{0};
 
 // Thread-safe per-context HW format negotiation (zero global mutable state).
@@ -132,61 +133,7 @@ double get_valid_sar(AVRational stream_sar, AVRational codec_sar) {
     return 1.0;
 }
 
-// Cache-tiled 32x32 32-bit pixel transpose for 90/270 deg rotation (eliminates L1 cache thrashing).
-void rotate_rgba_tiled(
-    const uint8_t* src_bytes,
-    uint32_t src_w,
-    uint32_t src_h,
-    int rotation_deg,
-    uint8_t* dst_bytes,
-    uint32_t dst_w,
-    uint32_t dst_h
-) {
-    const auto* src = reinterpret_cast<const uint32_t*>(src_bytes);
-    auto* dst = reinterpret_cast<uint32_t*>(dst_bytes);
-    constexpr uint32_t kTile = 32;
-
-    if (rotation_deg == 90) {
-        for (uint32_t ty = 0; ty < dst_h; ty += kTile) {
-            const uint32_t y_end = std::min(dst_h, ty + kTile);
-            for (uint32_t tx = 0; tx < dst_w; tx += kTile) {
-                const uint32_t x_end = std::min(dst_w, tx + kTile);
-                for (uint32_t dy = ty; dy < y_end; ++dy) {
-                    uint32_t* dst_row = dst + static_cast<size_t>(dy) * dst_w;
-                    const uint32_t sx = dy;
-                    for (uint32_t dx = tx; dx < x_end; ++dx) {
-                        const uint32_t sy = src_h - 1u - dx;
-                        dst_row[dx] = src[static_cast<size_t>(sy) * src_w + sx];
-                    }
-                }
-            }
-        }
-    } else if (rotation_deg == 270) {
-        for (uint32_t ty = 0; ty < dst_h; ty += kTile) {
-            const uint32_t y_end = std::min(dst_h, ty + kTile);
-            for (uint32_t tx = 0; tx < dst_w; tx += kTile) {
-                const uint32_t x_end = std::min(dst_w, tx + kTile);
-                for (uint32_t dy = ty; dy < y_end; ++dy) {
-                    uint32_t* dst_row = dst + static_cast<size_t>(dy) * dst_w;
-                    const uint32_t sx = src_w - 1u - dy;
-                    for (uint32_t dx = tx; dx < x_end; ++dx) {
-                        const uint32_t sy = dx;
-                        dst_row[dx] = src[static_cast<size_t>(sy) * src_w + sx];
-                    }
-                }
-            }
-        }
-    } else {
-        for (uint32_t dy = 0; dy < dst_h; ++dy) {
-            uint32_t* dst_row = dst + static_cast<size_t>(dy) * dst_w;
-            const uint32_t* src_row = src + static_cast<size_t>(src_h - 1u - dy) * src_w;
-            for (uint32_t dx = 0; dx < dst_w; ++dx) {
-                dst_row[dx] = src_row[src_w - 1u - dx];
-            }
-        }
-    }
-}
-
+// Rotation moved to hw_decoder_fast.hpp (fast_dec::rotate_rgba_tiled).
 } // namespace
 
 struct VideoDecoderStream::Impl {
@@ -220,11 +167,13 @@ struct VideoDecoderStream::Impl {
     std::shared_ptr<const VideoFrameRGBA> last_frame;
     size_t seek_count = 0;
 
-    // Reverse/scrub GOP ring cache sorted by ascending PTS, bounded by per-stream count & 512MB global budget.
-    std::deque<std::shared_ptr<const VideoFrameRGBA>> gop_cache;
+    using GopEntry = fast_dec::CompactGopEntry<VideoFrameRGBA>;
+    std::deque<GopEntry> gop_cache;
     size_t gop_cache_bytes = 0;
+    uint64_t rgba_tick = 0;
+    fast_dec::ReverseRgbaPreheater<VideoFrameRGBA> preheater;
 
-    // Background async prefetcher for the previous GOP chunk during continuous reverse playback (Reverser parity).
+    // Background async prefetcher for the previous GOP chunk (reuses a single persistent HW decoder).
     std::string opened_path;
     uint32_t opened_max_edge = 1920;
     bool disable_prefetch = false;
@@ -236,21 +185,15 @@ struct VideoDecoderStream::Impl {
     double prefetch_req_lo = 0.0;
     double prefetch_req_hi = 0.0;
     double prefetch_last_hi = -1.0;
-    std::deque<std::shared_ptr<const VideoFrameRGBA>> prefetch_ready;
+    std::deque<GopEntry> prefetch_ready;
     size_t prefetch_ready_bytes = 0;
 
     ~Impl() { reset(); }
 
     void stop_prefetcher() {
-        {
-            std::lock_guard<std::mutex> lk(prefetch_mu);
-            prefetch_stop = true;
-            prefetch_has_req = false;
-        }
+        { std::lock_guard<std::mutex> lk(prefetch_mu); prefetch_stop = true; prefetch_has_req = false; }
         prefetch_cv.notify_all();
-        if (prefetch_thr.joinable()) {
-            prefetch_thr.join();
-        }
+        if (prefetch_thr.joinable()) prefetch_thr.join();
         std::lock_guard<std::mutex> lk(prefetch_mu);
         if (prefetch_ready_bytes > 0) {
             g_gop_cache_bytes.fetch_sub(prefetch_ready_bytes, std::memory_order_relaxed);
@@ -262,6 +205,9 @@ struct VideoDecoderStream::Impl {
     }
 
     void prefetch_worker_loop() {
+        std::unique_ptr<VideoDecoderStream> aux;
+        std::string aux_path;
+        uint32_t aux_edge = 0;
         while (true) {
             double lo = 0.0, hi = 0.0;
             std::string path_copy;
@@ -270,33 +216,37 @@ struct VideoDecoderStream::Impl {
                 std::unique_lock<std::mutex> lk(prefetch_mu);
                 prefetch_cv.wait(lk, [this] { return prefetch_stop || prefetch_has_req; });
                 if (prefetch_stop) return;
-                lo = prefetch_req_lo;
-                hi = prefetch_req_hi;
-                path_copy = opened_path;
-                edge_copy = opened_max_edge;
+                lo = prefetch_req_lo; hi = prefetch_req_hi;
+                path_copy = opened_path; edge_copy = opened_max_edge;
                 prefetch_has_req = false;
             }
             if (path_copy.empty() || hi <= lo + 0.01) continue;
-
-            VideoDecoderStream aux;
-            if (!aux.open(path_copy, edge_copy, false)) continue;
-            aux.impl_->disable_prefetch = true;
-            // Decode backwards into aux's own GOP ring at `hi`, which populates [lo..hi] sequentially in one seek.
-            std::shared_ptr<const VideoFrameRGBA> dummy;
-            aux.decode_at_shared(hi, dummy);
-            // Step once slightly earlier to trigger reverse-window fill across [lo..hi].
-            const double step_back = std::max(lo, hi - std::max(0.02, nominal_frame_step));
-            aux.decode_at_shared(step_back, dummy);
-
-            std::deque<std::shared_ptr<const VideoFrameRGBA>> batch;
+            if (!aux || aux_path != path_copy || aux_edge != edge_copy || !aux->is_open()) {
+                aux = std::make_unique<VideoDecoderStream>();
+                if (!aux->open(path_copy, edge_copy, true)) { aux.reset(); continue; }
+                aux->impl_->disable_prefetch = true;
+                aux_path = path_copy; aux_edge = edge_copy;
+            }
+            aux->impl_->fill_compact_range(lo, hi);
+            std::deque<GopEntry> batch;
             size_t batch_bytes = 0;
-            if (aux.impl_) {
-                for (const auto& f : aux.impl_->gop_cache) {
-                    if (f && f->pts >= lo - 0.05 && f->pts <= hi + 0.05) {
-                        batch_bytes += f->rgba.size();
-                        batch.push_back(f);
+            for (auto& e : aux->impl_->gop_cache) {
+                if (e.pts >= lo - 0.05 && e.pts <= hi + 0.05) {
+                    if (e.compact && e.rgba) {
+                        const size_t rb = e.rgba->rgba.size();
+                        e.rgba.reset();
+                        e.bytes = e.compact->byte_size();
+                        aux->impl_->gop_cache_bytes = (aux->impl_->gop_cache_bytes >= rb) ? (aux->impl_->gop_cache_bytes - rb) : 0;
+                        g_gop_cache_bytes.fetch_sub(rb, std::memory_order_relaxed);
                     }
+                    batch_bytes += e.bytes;
+                    batch.push_back(std::move(e));
                 }
+            }
+            aux->impl_->gop_cache.clear();
+            if (aux->impl_->gop_cache_bytes > 0) {
+                g_gop_cache_bytes.fetch_sub(aux->impl_->gop_cache_bytes, std::memory_order_relaxed);
+                aux->impl_->gop_cache_bytes = 0;
             }
             if (batch.empty()) continue;
 
@@ -307,26 +257,24 @@ struct VideoDecoderStream::Impl {
                 prefetch_ready_bytes = 0;
             }
             prefetch_ready.clear();
-            if (g_gop_cache_bytes.load(std::memory_order_relaxed) + batch_bytes <= kGlobalGopCacheBudgetBytes) {
-                prefetch_ready = std::move(batch);
-                prefetch_ready_bytes = batch_bytes;
-                g_gop_cache_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
-            }
+            prefetch_ready = std::move(batch);
+            prefetch_ready_bytes = batch_bytes;
+            g_gop_cache_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
         }
     }
 
     void maybe_schedule_prev_gop_prefetch(double cur_lo_pts) {
         if (disable_prefetch || is_still_image || opened_path.empty() || cur_lo_pts <= nominal_frame_step * 2.0) return;
-        const double window_span = std::max(0.4, std::min(1.2, static_cast<double>(kMaxPerStreamGopFrames) * nominal_frame_step * 0.75));
+        const size_t unit_b = std::max<size_t>(1, (rotation_deg == 0) ? (static_cast<size_t>(out_w) * out_h * 3 / 2) : (static_cast<size_t>(out_w) * out_h * 4));
+        const size_t pref_frames = std::max<size_t>(4, std::min<size_t>(36, (kGlobalGopCacheBudgetBytes / 2) / unit_b));
+        const double window_span = std::max(0.4, std::min(1.5, static_cast<double>(pref_frames) * nominal_frame_step));
         const double req_hi = std::max(0.0, cur_lo_pts - nominal_frame_step * 0.5);
         const double req_lo = std::max(0.0, req_hi - window_span);
         if (req_hi <= req_lo + 0.02) return;
 
         std::lock_guard<std::mutex> lk(prefetch_mu);
         if (std::abs(prefetch_last_hi - req_hi) < 0.15) return;
-        prefetch_last_hi = req_hi;
-        prefetch_req_lo = req_lo;
-        prefetch_req_hi = req_hi;
+        prefetch_last_hi = req_hi; prefetch_req_lo = req_lo; prefetch_req_hi = req_hi;
         prefetch_has_req = true;
         if (!prefetch_thr.joinable()) {
             prefetch_stop = false;
@@ -335,14 +283,30 @@ struct VideoDecoderStream::Impl {
         prefetch_cv.notify_one();
     }
 
+    using GopRing = fast_dec::CompactGopRing<VideoFrameRGBA, std::deque<GopEntry>>;
+
+    void clear_gop_cache() { GopRing::clear(gop_cache, gop_cache_bytes, g_gop_cache_bytes); }
+
+    bool push_gop_entry(GopEntry e) {
+        return GopRing::push(std::move(e), gop_cache, gop_cache_bytes, g_gop_cache_bytes,
+                             kMaxPerStreamGopFrames, kGlobalGopCacheBudgetBytes, out_w, out_h);
+    }
+
+    std::shared_ptr<const VideoFrameRGBA> lookup_gop_cache(double target_sec) {
+        return GopRing::lookup(target_sec, nominal_frame_step, gop_cache, gop_cache_bytes,
+                               g_gop_cache_bytes, kGlobalGopCacheBudgetBytes, out_w, out_h, rgba_tick, &preheater);
+    }
+
+    std::shared_ptr<const VideoFrameRGBA> materialize_entry(GopEntry& e, bool account_in_ring) {
+        return GopRing::materialize(e, gop_cache, gop_cache_bytes, g_gop_cache_bytes,
+                                    kGlobalGopCacheBudgetBytes, out_w, out_h, rgba_tick, account_in_ring, &preheater);
+    }
+
     std::shared_ptr<const VideoFrameRGBA> consume_prefetched_gop_if_hit(double target_sec) {
         std::lock_guard<std::mutex> lk(prefetch_mu);
         if (prefetch_ready.empty()) return nullptr;
         const double tol = std::max(0.025, nominal_frame_step * 1.15);
-        if (target_sec < prefetch_ready.front()->pts - tol || target_sec > prefetch_ready.back()->pts + tol) {
-            return nullptr;
-        }
-        // Adopt prefetched chunk as the active gop_cache seamlessly (zero seek!).
+        if (target_sec < prefetch_ready.front().pts - tol || target_sec > prefetch_ready.back().pts + tol) return nullptr;
         clear_gop_cache();
         gop_cache = std::move(prefetch_ready);
         gop_cache_bytes = prefetch_ready_bytes;
@@ -350,72 +314,39 @@ struct VideoDecoderStream::Impl {
         return lookup_gop_cache(target_sec);
     }
 
-    void clear_gop_cache() {
-        if (gop_cache_bytes > 0) {
-            g_gop_cache_bytes.fetch_sub(gop_cache_bytes, std::memory_order_relaxed);
-            gop_cache_bytes = 0;
+    void fill_compact_range(double lo, double hi) {
+        if (!fmt || !dec || video_stream_idx < 0) return;
+        AVStream* vs = fmt->streams[video_stream_idx];
+        const double tb = av_q2d(vs->time_base);
+        av_seek_frame(fmt, video_stream_idx, static_cast<int64_t>(std::max(0.0, lo) / tb), AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(dec);
+        clear_gop_cache();
+        const double target_tol = std::min(0.015, std::max(0.012, nominal_frame_step) * 0.45);
+        auto drain = [&]() -> bool {
+            while (avcodec_receive_frame(dec, frame) >= 0) {
+                const int64_t raw_pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE) ? frame->best_effort_timestamp : frame->pts;
+                const double pts_sec = (raw_pts != AV_NOPTS_VALUE) ? (raw_pts * tb) : 0.0;
+                if (pts_sec >= lo - 0.005 && pts_sec <= hi + target_tol) {
+                    GopEntry ge = pack_gop_entry(frame, pts_sec);
+                    if (ge.bytes > 0) push_gop_entry(std::move(ge));
+                }
+                av_frame_unref(frame);
+                if (pts_sec >= hi - target_tol) return true;
+            }
+            return false;
+        };
+        while (av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == video_stream_idx && avcodec_send_packet(dec, pkt) >= 0) {
+                if (drain()) { av_packet_unref(pkt); return; }
+            }
+            av_packet_unref(pkt);
         }
-        gop_cache.clear();
-    }
-
-    void push_gop_frame(const std::shared_ptr<const VideoFrameRGBA>& f) {
-        if (!f || f->rgba.empty()) return;
-        const size_t fbytes = f->rgba.size();
-        // If frame is strictly older than back, reset ring (new seek window).
-        if (!gop_cache.empty() && f->pts < gop_cache.back()->pts - 1e-4) {
-            clear_gop_cache();
-        }
-        // Avoid duplicating nearly identical PTS.
-        if (!gop_cache.empty() && std::abs(gop_cache.back()->pts - f->pts) < 1e-4) {
-            return;
-        }
-        // Respect per-stream count limit and global 192 MB budget.
-        while (!gop_cache.empty() &&
-               (gop_cache.size() >= kMaxPerStreamGopFrames ||
-                g_gop_cache_bytes.load(std::memory_order_relaxed) + fbytes > kGlobalGopCacheBudgetBytes)) {
-            const size_t drop = gop_cache.front()->rgba.size();
-            gop_cache.pop_front();
-            gop_cache_bytes = (gop_cache_bytes >= drop) ? (gop_cache_bytes - drop) : 0;
-            g_gop_cache_bytes.fetch_sub(drop, std::memory_order_relaxed);
-        }
-        if (g_gop_cache_bytes.load(std::memory_order_relaxed) + fbytes <= kGlobalGopCacheBudgetBytes) {
-            gop_cache.push_back(f);
-            gop_cache_bytes += fbytes;
-            g_gop_cache_bytes.fetch_add(fbytes, std::memory_order_relaxed);
-        }
-    }
-
-    std::shared_ptr<const VideoFrameRGBA> lookup_gop_cache(double target_sec) const {
-        if (gop_cache.empty()) return nullptr;
-        const double tol = std::max(0.018, nominal_frame_step * 0.65);
-        const double lo = gop_cache.front()->pts;
-        const double hi = gop_cache.back()->pts;
-        if (target_sec < lo - tol || target_sec > hi + tol) return nullptr;
-
-        auto it = std::lower_bound(
-            gop_cache.begin(),
-            gop_cache.end(),
-            target_sec,
-            [](const std::shared_ptr<const VideoFrameRGBA>& f, double t) { return f->pts < t; }
-        );
-        std::shared_ptr<const VideoFrameRGBA> best;
-        double best_diff = 1e9;
-        if (it != gop_cache.end()) {
-            const double d = std::abs((*it)->pts - target_sec);
-            if (d < best_diff) { best_diff = d; best = *it; }
-        }
-        if (it != gop_cache.begin()) {
-            auto prev = std::prev(it);
-            const double d = std::abs((*prev)->pts - target_sec);
-            if (d <= best_diff + 1e-6) { best_diff = d; best = *prev; }
-        }
-        if (best && best_diff <= std::max(0.025, nominal_frame_step * 1.15)) {
-            return best;
-        }
-        return nullptr;
+        avcodec_send_packet(dec, nullptr);
+        drain();
     }
 
     void reset() {
+        preheater.stop();
         stop_prefetcher();
         clear_gop_cache();
         opened_path.clear();
@@ -441,7 +372,41 @@ struct VideoDecoderStream::Impl {
         rot_scratch.clear();
     }
 
-    std::shared_ptr<VideoFrameRGBA> convert_to_rgba(AVFrame* src, double pts) {
+    GopEntry pack_gop_entry(AVFrame* src, double pts) {
+        GopEntry ge;
+        ge.pts = pts;
+        AVFrame* cpu_frame = src;
+        if (using_hw && src->format == hw_pix_fmt) {
+            av_frame_unref(sw_frame);
+            if (av_hwframe_transfer_data(sw_frame, src, 0) < 0) return ge;
+            cpu_frame = sw_frame;
+        }
+        const auto fmt_pix = static_cast<AVPixelFormat>(cpu_frame->format);
+        if (rotation_deg == 0 && cpu_frame->width == static_cast<int>(out_w) && cpu_frame->height == static_cast<int>(out_h) &&
+            fast_dec::can_pack_compact_yuv(fmt_pix, cpu_frame->width, cpu_frame->height)) {
+            AVColorSpace av_cs = (src->colorspace != AVCOL_SPC_UNSPECIFIED) ? src->colorspace :
+                ((cpu_frame->colorspace != AVCOL_SPC_UNSPECIFIED) ? cpu_frame->colorspace : (dec ? dec->colorspace : AVCOL_SPC_UNSPECIFIED));
+            AVColorRange av_range = (src->color_range != AVCOL_RANGE_UNSPECIFIED) ? src->color_range :
+                ((cpu_frame->color_range != AVCOL_RANGE_UNSPECIFIED) ? cpu_frame->color_range : (dec ? dec->color_range : AVCOL_RANGE_UNSPECIFIED));
+            const int eff_sws_cs = sws_cs_from_av_dec(av_cs, cpu_frame->height);
+            const int eff_src_range = (av_range == AVCOL_RANGE_JPEG || is_yuvj_pix_fmt(fmt_pix)) ? 1 : 0;
+            const size_t yuv_bytes = static_cast<size_t>(cpu_frame->width) * cpu_frame->height * 3u / 2u;
+            auto c = fast_dec::CompactYuvPool::shared().acquire(yuv_bytes);
+            if (fast_dec::pack_avframe_to_compact_yuv(cpu_frame, pts, eff_sws_cs, eff_src_range, using_hw, next_video_frame_uid(), *c)) {
+                ge.bytes = c->byte_size();
+                ge.compact = std::move(c);
+                return ge;
+            }
+        }
+        if (auto rgba = convert_to_rgba(cpu_frame, pts)) {
+            ge.bytes = rgba->rgba.size();
+            ge.rgba = std::move(rgba);
+            ge.rgba_use_tick = ++rgba_tick;
+        }
+        return ge;
+    }
+
+    std::shared_ptr<VideoFrameRGBA> convert_to_rgba(AVFrame* src, double pts, bool prefer_nv12 = false) {
         AVFrame* cpu_frame = src;
         if (using_hw && src->format == hw_pix_fmt) {
             av_frame_unref(sw_frame);
@@ -451,15 +416,35 @@ struct VideoDecoderStream::Impl {
         const auto fmt_pix = static_cast<AVPixelFormat>(cpu_frame->format);
         if (fmt_pix == AV_PIX_FMT_NONE || cpu_frame->width <= 0 || cpu_frame->height <= 0) return nullptr;
 
-        AVColorSpace av_cs = src->colorspace;
-        if (av_cs == AVCOL_SPC_UNSPECIFIED) av_cs = cpu_frame->colorspace;
-        if (av_cs == AVCOL_SPC_UNSPECIFIED && dec) av_cs = dec->colorspace;
+        AVColorSpace av_cs = (src->colorspace != AVCOL_SPC_UNSPECIFIED) ? src->colorspace :
+            ((cpu_frame->colorspace != AVCOL_SPC_UNSPECIFIED) ? cpu_frame->colorspace : (dec ? dec->colorspace : AVCOL_SPC_UNSPECIFIED));
         const int eff_sws_cs = sws_cs_from_av_dec(av_cs, cpu_frame->height);
-
-        AVColorRange av_range = src->color_range;
-        if (av_range == AVCOL_RANGE_UNSPECIFIED) av_range = cpu_frame->color_range;
-        if (av_range == AVCOL_RANGE_UNSPECIFIED && dec) av_range = dec->color_range;
+        AVColorRange av_range = (src->color_range != AVCOL_RANGE_UNSPECIFIED) ? src->color_range :
+            ((cpu_frame->color_range != AVCOL_RANGE_UNSPECIFIED) ? cpu_frame->color_range : (dec ? dec->color_range : AVCOL_RANGE_UNSPECIFIED));
         const int eff_src_range = (av_range == AVCOL_RANGE_JPEG || is_yuvj_pix_fmt(fmt_pix)) ? 1 : 0;
+
+        if (prefer_nv12 && rotation_deg == 0) {
+            if (auto nv = fast_dec::pack_avframe_to_nv12_frame<VideoFrameRGBA>(
+                    cpu_frame, pts, out_w, out_h, eff_sws_cs, eff_src_range, using_hw, next_video_frame_uid())) {
+                return nv;
+            }
+        }
+
+        // Fast-path: 1:1 unrotated NV12/YUV420P -> pooled RGBA via persistent multi-threaded Q13 SIMD (0 page faults).
+        if (rotation_deg == 0 && cpu_frame->width == static_cast<int>(out_w) && cpu_frame->height == static_cast<int>(out_h) &&
+            fast_dec::can_pack_compact_yuv(fmt_pix, cpu_frame->width, cpu_frame->height)) {
+            auto out = fast_dec::PooledVideoFramePool<VideoFrameRGBA>::shared().acquire_rgba(static_cast<size_t>(out_w) * out_h * 4u);
+            out->pts = pts; out->hw_decoded = using_hw; out->frame_uid = next_video_frame_uid();
+            out->width = out_w; out->height = out_h;
+            const bool is_nv12 = (fmt_pix == AV_PIX_FMT_NV12);
+            if (fast_dec::fast_yuv420_to_rgba_1to1(
+                    cpu_frame->data[0], cpu_frame->linesize[0],
+                    cpu_frame->data[1], cpu_frame->linesize[1],
+                    is_nv12 ? nullptr : cpu_frame->data[2], is_nv12 ? 0 : cpu_frame->linesize[2],
+                    is_nv12, out_w, out_h, eff_sws_cs, eff_src_range, out->rgba.data())) {
+                return out;
+            }
+        }
 
         if (!sws || last_sws_fmt != fmt_pix || last_sws_w != cpu_frame->width || last_sws_h != cpu_frame->height ||
             last_sws_cs != eff_sws_cs || last_sws_range != eff_src_range) {
@@ -485,31 +470,130 @@ struct VideoDecoderStream::Impl {
         }
         if (!sws) return nullptr;
 
-        auto out = std::make_shared<VideoFrameRGBA>();
-        out->pts = pts;
-        out->hw_decoded = using_hw;
-        out->frame_uid = next_video_frame_uid();
-        const size_t nbytes = static_cast<size_t>(out_w) * out_h * 4;
+    const size_t nbytes = static_cast<size_t>(out_w) * out_h * 4;
+        auto out = fast_dec::PooledVideoFramePool<VideoFrameRGBA>::shared().acquire_rgba(nbytes);
+        out->pts = pts; out->hw_decoded = using_hw; out->frame_uid = next_video_frame_uid();
         if (rotation_deg == 0) {
-            out->width = out_w;
-            out->height = out_h;
-            out->rgba.resize(nbytes);
+            out->width = out_w; out->height = out_h;
             uint8_t* dst_planes[4] = {out->rgba.data(), nullptr, nullptr, nullptr};
             int dst_linesize[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
             sws_scale(sws, cpu_frame->data, cpu_frame->linesize, 0, cpu_frame->height, dst_planes, dst_linesize);
             return out;
         }
-
         if (rot_scratch.size() != nbytes) rot_scratch.resize(nbytes);
         uint8_t* dst_planes[4] = {rot_scratch.data(), nullptr, nullptr, nullptr};
         int dst_linesize[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
         sws_scale(sws, cpu_frame->data, cpu_frame->linesize, 0, cpu_frame->height, dst_planes, dst_linesize);
-
         out->width = (rotation_deg == 90 || rotation_deg == 270) ? out_h : out_w;
         out->height = (rotation_deg == 90 || rotation_deg == 270) ? out_w : out_h;
-        out->rgba.resize(nbytes);
-        rotate_rgba_tiled(rot_scratch.data(), out_w, out_h, rotation_deg, out->rgba.data(), out->width, out->height);
+        fast_dec::rotate_rgba_tiled(rot_scratch.data(), out_w, out_h, rotation_deg, out->rgba.data(), out->width, out->height);
         return out;
+    }
+    bool decode_at_shared_impl(double target_sec, std::shared_ptr<const VideoFrameRGBA>& out_frame, bool prefer_nv12) {
+        auto frame_usable = [&](const std::shared_ptr<const VideoFrameRGBA>& f) {
+            return f && (!f->rgba.empty() || (prefer_nv12 && !f->nv12.empty()));
+        };
+        if (is_still_image) {
+            if (frame_usable(last_frame)) { out_frame = last_frame; return true; }
+            target_sec = 0.0;
+        } else {
+            target_sec = std::max(0.0, target_sec);
+            if (duration_sec > 0.0) target_sec = std::min(target_sec, std::max(0.0, duration_sec - 1e-3));
+            const double step = std::max(0.012, nominal_frame_step);
+            const double back_tol = 0.005, hold_fwd = std::max(0.008, step * 0.85);
+            if (last_pts >= 0.0 && frame_usable(last_frame) &&
+                target_sec >= last_pts - back_tol && target_sec < last_pts + hold_fwd) {
+                out_frame = last_frame; return true;
+            }
+            if (prev_pts >= 0.0 && frame_usable(prev_frame) && frame_usable(last_frame) &&
+                target_sec >= prev_pts - back_tol && target_sec < last_pts - back_tol) {
+                out_frame = ((last_pts - target_sec) < (target_sec - prev_pts)) ? last_frame : prev_frame;
+                return true;
+            }
+            if (auto hit = lookup_gop_cache(target_sec)) {
+                if (!gop_cache.empty() && target_sec <= gop_cache.front().pts + nominal_frame_step * 18.0) {
+                    maybe_schedule_prev_gop_prefetch(gop_cache.front().pts);
+                }
+                out_frame = hit; return true;
+            }
+            if (auto hit = consume_prefetched_gop_if_hit(target_sec)) {
+                if (!gop_cache.empty()) maybe_schedule_prev_gop_prefetch(gop_cache.front().pts);
+                out_frame = hit; return true;
+            }
+        }
+        AVStream* vs = fmt->streams[video_stream_idx];
+        const double tb = av_q2d(vs->time_base), step = std::max(0.012, nominal_frame_step);
+        const bool is_reverse = !is_still_image && (last_pts >= 0.0) && (target_sec < last_pts - 0.005);
+        const bool need_seek = !is_still_image && ((last_pts < 0.0) || is_reverse || (target_sec - last_pts > 1.5));
+        const size_t unit_bytes = (rotation_deg == 0) ? (static_cast<size_t>(out_w) * out_h * 3 / 2) : (static_cast<size_t>(out_w) * out_h * 4);
+        const size_t max_budget_frames = std::max<size_t>(2, std::min<size_t>(kMaxPerStreamGopFrames, ((kGlobalGopCacheBudgetBytes * 3) / 4) / std::max<size_t>(1, unit_bytes)));
+        const double reverse_window_start = is_reverse ? std::max(0.0, target_sec - static_cast<double>(max_budget_frames) * nominal_frame_step) : 1e18;
+        if (need_seek) {
+            av_seek_frame(fmt, video_stream_idx, static_cast<int64_t>(target_sec / tb), AVSEEK_FLAG_BACKWARD);
+            avcodec_flush_buffers(dec);
+            ++seek_count; prev_pts = -1e9; prev_frame.reset(); last_pts = -1e9;
+            if (is_reverse) clear_gop_cache();
+        }
+        std::shared_ptr<const VideoFrameRGBA> best;
+        AVFrame* fallback_frame = nullptr;
+        double fallback_pts = -1e9;
+        const double target_tol = std::min(0.015, step * 0.45);
+        auto consume_decoded = [&]() -> bool {
+            while (avcodec_receive_frame(dec, frame) >= 0) {
+                const int64_t raw_pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE) ? frame->best_effort_timestamp : frame->pts;
+                const double pts_sec = (raw_pts != AV_NOPTS_VALUE) ? (raw_pts * tb) : 0.0;
+                const bool at_target = (pts_sec >= target_sec - target_tol);
+                if (is_reverse && (pts_sec >= reverse_window_start - 0.005) && !at_target) {
+                    auto ge = pack_gop_entry(frame, pts_sec);
+                    if (ge.bytes > 0) push_gop_entry(std::move(ge));
+                    last_pts = pts_sec;
+                } else if (at_target) {
+                    if (is_reverse) {
+                        auto ge = pack_gop_entry(frame, pts_sec);
+                        if (ge.bytes > 0) {
+                            if (push_gop_entry(std::move(ge))) {
+                                best = materialize_entry(gop_cache.back(), true);
+                                if (gop_cache.size() >= 2 && gop_cache[gop_cache.size() - 2].compact) preheater.schedule(gop_cache[gop_cache.size() - 2].compact);
+                            } else {
+                                best = materialize_entry(ge, false);
+                            }
+                        }
+                        if (!best) best = convert_to_rgba(frame, pts_sec, false);
+                    } else {
+                        best = convert_to_rgba(frame, pts_sec, prefer_nv12);
+                    }
+                    if (best) {
+                        if (!is_reverse && last_frame && last_pts >= 0.0 && pts_sec > last_pts + 1e-4) { prev_pts = last_pts; prev_frame = last_frame; }
+                        last_pts = pts_sec; last_frame = best;
+                    }
+                } else {
+                    last_pts = pts_sec;
+                    if (!fallback_frame) fallback_frame = av_frame_alloc();
+                    if (fallback_frame) { av_frame_unref(fallback_frame); av_frame_ref(fallback_frame, frame); fallback_pts = pts_sec; }
+                }
+                av_frame_unref(frame);
+                if (at_target && best) return true;
+            }
+            return false;
+        };
+        while (av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == video_stream_idx && avcodec_send_packet(dec, pkt) >= 0 && consume_decoded()) {
+                av_packet_unref(pkt);
+                if (fallback_frame) av_frame_free(&fallback_frame);
+                if (is_reverse && !gop_cache.empty()) maybe_schedule_prev_gop_prefetch(gop_cache.front().pts);
+                out_frame = best; return true;
+            }
+            av_packet_unref(pkt);
+        }
+        avcodec_send_packet(dec, nullptr);
+        consume_decoded();
+        if (!best && fallback_frame) {
+            if (auto conv = convert_to_rgba(fallback_frame, fallback_pts, prefer_nv12)) { last_pts = fallback_pts; last_frame = conv; best = conv; }
+        }
+        if (fallback_frame) av_frame_free(&fallback_frame);
+        if (best) { out_frame = best; return true; }
+        if (frame_usable(last_frame)) { out_frame = last_frame; return true; }
+        return false;
     }
 };
 
@@ -657,175 +741,11 @@ bool VideoDecoderStream::open(const std::string& file_path, uint32_t max_long_ed
 }
 
 bool VideoDecoderStream::decode_at_shared(double target_sec, std::shared_ptr<const VideoFrameRGBA>& out_frame) {
-    if (!is_open()) return false;
+    return is_open() && impl_->decode_at_shared_impl(target_sec, out_frame, false);
+}
 
-    if (impl_->is_still_image) {
-        if (impl_->last_frame && !impl_->last_frame->rgba.empty()) {
-            out_frame = impl_->last_frame;
-            return true;
-        }
-        target_sec = 0.0;
-    } else {
-        target_sec = std::max(0.0, target_sec);
-        if (impl_->duration_sec > 0.0) {
-            target_sec = std::min(target_sec, std::max(0.0, impl_->duration_sec - 1e-3));
-        }
-
-        const double step = std::max(0.012, impl_->nominal_frame_step);
-        const double back_tol = 0.005;
-        const double hold_fwd = std::max(0.008, step * 0.85);
-
-        // 1. Frame-duration-aware hit on current decoded frame (0 decode, 0 copy).
-        // Prevents 60Hz/120Hz rAF playback of 24fps/30fps clips from advancing prematurely
-        // and then misclassifying the subsequent rAF tick as a reverse seek.
-        if (impl_->last_pts >= 0.0 && impl_->last_frame && !impl_->last_frame->rgba.empty() &&
-            target_sec >= impl_->last_pts - back_tol && target_sec < impl_->last_pts + hold_fwd) {
-            out_frame = impl_->last_frame;
-            return true;
-        }
-
-        // 1b. Two-frame sliding window hit on immediate previous frame [prev_pts, last_pts):
-        // handles minor audio-clock jitter or slight forward overshoot without triggering reverse seek.
-        if (impl_->prev_pts >= 0.0 && impl_->prev_frame && !impl_->prev_frame->rgba.empty() &&
-            target_sec >= impl_->prev_pts - back_tol && target_sec < impl_->last_pts - back_tol) {
-            out_frame = ((impl_->last_pts - target_sec) < (target_sec - impl_->prev_pts))
-                ? impl_->last_frame
-                : impl_->prev_frame;
-            return true;
-        }
-
-        // 2. Reverse / scrub GOP ring cache hit (0 seek, 0 decode, 0 GPU transfer).
-        if (auto hit = impl_->lookup_gop_cache(target_sec)) {
-            if (!impl_->gop_cache.empty() && target_sec <= impl_->gop_cache.front()->pts + impl_->nominal_frame_step * 6.0) {
-                impl_->maybe_schedule_prev_gop_prefetch(impl_->gop_cache.front()->pts);
-            }
-            out_frame = hit;
-            return true;
-        }
-        // 2b. Check background prefetched previous GOP chunk for seamless reverse boundary crossing.
-        if (auto hit = impl_->consume_prefetched_gop_if_hit(target_sec)) {
-            if (!impl_->gop_cache.empty()) {
-                impl_->maybe_schedule_prev_gop_prefetch(impl_->gop_cache.front()->pts);
-            }
-            out_frame = hit;
-            return true;
-        }
-    }
-
-    AVStream* vs = impl_->fmt->streams[impl_->video_stream_idx];
-    const double tb = av_q2d(vs->time_base);
-
-    const double step = std::max(0.012, impl_->nominal_frame_step);
-    const bool is_reverse = !impl_->is_still_image && (impl_->last_pts >= 0.0) && (target_sec < impl_->last_pts - 0.005);
-    const bool need_seek = !impl_->is_still_image &&
-        ((impl_->last_pts < 0.0) || is_reverse || (target_sec - impl_->last_pts > 1.5));
-
-    // When reverse-stepping, cache up to N frames approaching target_sec inside the GOP so the next
-    // N-1 reverse steps hit RAM at <0.1ms instead of re-seeking & re-decoding the whole GOP.
-    const size_t frame_bytes = static_cast<size_t>(impl_->out_w) * impl_->out_h * 4;
-    const size_t max_budget_frames = std::max<size_t>(2, std::min<size_t>(
-        kMaxPerStreamGopFrames,
-        ((kGlobalGopCacheBudgetBytes * 7) / 8) / std::max<size_t>(1, frame_bytes)
-    ));
-    const double reverse_window_start = is_reverse
-        ? std::max(0.0, target_sec - static_cast<double>(max_budget_frames) * impl_->nominal_frame_step)
-        : 1e18;
-
-    if (need_seek) {
-        const int64_t seek_ts = static_cast<int64_t>(target_sec / tb);
-        av_seek_frame(impl_->fmt, impl_->video_stream_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
-        avcodec_flush_buffers(impl_->dec);
-        ++impl_->seek_count;
-        impl_->prev_pts = -1e9;
-        impl_->prev_frame.reset();
-        impl_->last_pts = -1e9;
-        if (is_reverse) impl_->clear_gop_cache();
-    }
-
-    std::shared_ptr<const VideoFrameRGBA> best;
-    // Keep a fallback AVFrame only if we reach EOF without ever crossing target_sec - target_tol
-    // (eliminates wasteful GPU->CPU transfer & sws_scale on distant keyframes during forward seeks).
-    AVFrame* fallback_frame = nullptr;
-    double fallback_pts = -1e9;
-    const double target_tol = std::min(0.015, step * 0.45);
-
-    auto consume_decoded = [&]() -> bool {
-        while (avcodec_receive_frame(impl_->dec, impl_->frame) >= 0) {
-            const int64_t raw_pts = (impl_->frame->best_effort_timestamp != AV_NOPTS_VALUE)
-                ? impl_->frame->best_effort_timestamp
-                : impl_->frame->pts;
-            const double pts_sec = (raw_pts != AV_NOPTS_VALUE) ? (raw_pts * tb) : 0.0;
-
-            const bool at_target = (pts_sec >= target_sec - target_tol);
-            const bool in_reverse_window = is_reverse && (pts_sec >= reverse_window_start - 0.005);
-
-            if (at_target || in_reverse_window) {
-                if (auto conv = impl_->convert_to_rgba(impl_->frame, pts_sec)) {
-                    if (!is_reverse && impl_->last_frame && impl_->last_pts >= 0.0 && pts_sec > impl_->last_pts + 1e-4) {
-                        impl_->prev_pts = impl_->last_pts;
-                        impl_->prev_frame = impl_->last_frame;
-                    }
-                    impl_->last_pts = pts_sec;
-                    impl_->last_frame = conv;
-                    best = conv;
-                    if (is_reverse) {
-                        impl_->push_gop_frame(conv);
-                    }
-                }
-            } else {
-                impl_->last_pts = pts_sec;
-                if (!fallback_frame) fallback_frame = av_frame_alloc();
-                if (fallback_frame) {
-                    av_frame_unref(fallback_frame);
-                    av_frame_ref(fallback_frame, impl_->frame);
-                    fallback_pts = pts_sec;
-                }
-            }
-            av_frame_unref(impl_->frame);
-            if (at_target && best) return true;
-        }
-        return false;
-    };
-
-    while (av_read_frame(impl_->fmt, impl_->pkt) >= 0) {
-        if (impl_->pkt->stream_index == impl_->video_stream_idx) {
-            if (avcodec_send_packet(impl_->dec, impl_->pkt) >= 0) {
-                if (consume_decoded()) {
-                    av_packet_unref(impl_->pkt);
-                    if (fallback_frame) av_frame_free(&fallback_frame);
-                    if (is_reverse && !impl_->gop_cache.empty()) {
-                        impl_->maybe_schedule_prev_gop_prefetch(impl_->gop_cache.front()->pts);
-                    }
-                    out_frame = best;
-                    return true;
-                }
-            }
-        }
-        av_packet_unref(impl_->pkt);
-    }
-
-    // Flush end-of-stream frames.
-    avcodec_send_packet(impl_->dec, nullptr);
-    consume_decoded();
-
-    if (!best && fallback_frame) {
-        if (auto conv = impl_->convert_to_rgba(fallback_frame, fallback_pts)) {
-            impl_->last_pts = fallback_pts;
-            impl_->last_frame = conv;
-            best = conv;
-        }
-    }
-    if (fallback_frame) av_frame_free(&fallback_frame);
-
-    if (best) {
-        out_frame = best;
-        return true;
-    }
-    if (impl_->last_frame && !impl_->last_frame->rgba.empty()) {
-        out_frame = impl_->last_frame;
-        return true;
-    }
-    return false;
+bool VideoDecoderStream::decode_at_shared_nv12(double target_sec, std::shared_ptr<const VideoFrameRGBA>& out_frame) {
+    return is_open() && impl_->decode_at_shared_impl(target_sec, out_frame, true);
 }
 
 bool VideoDecoderStream::decode_at(double target_sec, VideoFrameRGBA& out_frame) {
@@ -1018,6 +938,50 @@ bool DecoderPool::decode_frame_shared(
         slot->opened = true;
     }
     return slot->stream->decode_at_shared(target_sec, out);
+}
+
+bool DecoderPool::decode_frame_shared_nv12(
+    const std::string& file_path,
+    double target_sec,
+    uint32_t max_long_edge,
+    std::shared_ptr<const VideoFrameRGBA>& out
+) {
+    evict_idle(8.0);
+    const std::string key = file_path + "|" + std::to_string(max_long_edge);
+    const auto now_tp = std::chrono::steady_clock::now();
+    std::shared_ptr<StreamSlot> slot;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++tick_;
+        for (auto& e : entries_) {
+            if (e->key == key) { e->last_used = tick_; e->last_access_tp = now_tp; slot = e; break; }
+        }
+        if (!slot) {
+            if (entries_.size() >= max_streams_) {
+                auto victim = std::min_element(entries_.begin(), entries_.end(),
+                    [](const auto& a, const auto& b) { return a->last_used < b->last_used; });
+                entries_.erase(victim);
+            }
+            slot = std::make_shared<StreamSlot>();
+            slot->key = key; slot->file_path = file_path; slot->last_used = tick_; slot->last_access_tp = now_tp;
+            slot->stream = std::make_unique<VideoDecoderStream>();
+            entries_.push_back(slot);
+            const size_t cur_n = entries_.size();
+            size_t prev_peak = peak_streams_.load(std::memory_order_relaxed);
+            while (cur_n > prev_peak && !peak_streams_.compare_exchange_weak(prev_peak, cur_n, std::memory_order_acq_rel)) {}
+        }
+    }
+    std::lock_guard<std::mutex> slk(slot->stream_mu);
+    slot->last_access_tp = std::chrono::steady_clock::now();
+    if (!slot->opened) {
+        if (!slot->stream->open(file_path, max_long_edge, true)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            entries_.erase(std::remove(entries_.begin(), entries_.end(), slot), entries_.end());
+            return false;
+        }
+        slot->opened = true;
+    }
+    return slot->stream->decode_at_shared_nv12(target_sec, out);
 }
 
 bool DecoderPool::decode_frame(const std::string& file_path, double target_sec, uint32_t max_long_edge, VideoFrameRGBA& out) {

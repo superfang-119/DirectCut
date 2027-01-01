@@ -6,6 +6,7 @@
 #include "directcut/capcut_crypto.hpp"
 #include "directcut/capcut_effect_registry.hpp"
 #include "directcut/str_util.hpp"
+#include "capcut_fast_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -265,13 +266,14 @@ struct StagingGuard {
     }
 };
 
-void write_json_pretty(const fs::path& path, const nlohmann::json& value) {
+void write_json_pretty(const fs::path& path, const nlohmann::json& value, std::string* out_written = nullptr) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("Cannot open output file for writing: " + path_to_generic_utf8(path));
-    const std::string text = value.dump(2);
+    std::string text = value.dump(2);
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     out.close();
     if (!out) throw std::runtime_error("Failed writing JSON file: " + path_to_generic_utf8(path));
+    if (out_written) *out_written = std::move(text);
 }
 
 nlohmann::json make_default_text_material(const std::string& id, const CaptionStyle& style) {
@@ -592,13 +594,7 @@ std::array<double, 2> safe_control_xy(const nlohmann::json& item, const char* ke
 
 const nlohmann::json* find_material_json(const nlohmann::json& materials_obj, const std::string& bucket,
                                          const std::string& id) {
-    if (id.empty() || !materials_obj.is_object()) return nullptr;
-    auto it = materials_obj.find(bucket);
-    if (it == materials_obj.end() || !it->is_array()) return nullptr;
-    for (const auto& m : *it) {
-        if (m.is_object() && string_field(m, "id") == id) return &m;
-    }
-    return nullptr;
+    return capcut_fast::fast_find_material_json(materials_obj, bucket, id);
 }
 
 bool is_cc_dissolve_identity(const nlohmann::json& m) {
@@ -676,7 +672,7 @@ BuiltKfGroup build_keyframe_group_json(const std::string& prop_key, const std::s
     for (const auto& g : orig_groups) {
         if (g.is_object() && string_field(g, "property_type") == ptype) { src_group = &g; break; }
     }
-    const nlohmann::json orig_list = array_field_or_empty(src_group ? *src_group : nlohmann::json::object(), "keyframe_list");
+    const nlohmann::json orig_list = src_group ? array_field_or_empty(*src_group, "keyframe_list") : nlohmann::json::array();
 
     size_t skipped = 0;
     const std::vector<ValidKfPoint> uniq = filter_sorted_valid_kf_points(track, &skipped);
@@ -903,18 +899,17 @@ ReimportSimulation simulate_reimport_structure(const nlohmann::json& document) {
     ReimportSimulation sim;
     std::vector<SimPending> pending;
     const auto clips = collect_sim_media_clips(document, pending, sim.video_track_count, sim.audio_track_count);
+    capcut_fast::KeyedSeamIndex seam_idx;
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const SimClip& c = clips[i];
+        seam_idx.add((c.is_audio ? "A\x1f" : "V\x1f") + c.track_key + "\x1f" + c.track_id_str, c.start_sec, c.start_sec, i);
+    }
+    seam_idx.finalize();
     std::set<size_t> assigned_targets;
     for (const auto& p : pending) {
         if (p.out_idx >= clips.size()) continue;
-        size_t best_idx = clips.size();
-        double best_start = 0.0;
-        for (size_t i = 0; i < clips.size(); ++i) {
-            if (i == p.out_idx) continue;
-            const SimClip& c = clips[i];
-            if (c.is_audio != p.is_audio || c.track_key != p.track_key || c.track_id_str != p.track_id_str) continue;
-            if (std::abs(c.start_sec - p.out_end_sec) > 1e-5) continue;
-            if (best_idx == clips.size() || c.start_sec < best_start) { best_idx = i; best_start = c.start_sec; }
-        }
+        const std::string tk = (p.is_audio ? "A\x1f" : "V\x1f") + p.track_key + "\x1f" + p.track_id_str;
+        const size_t best_idx = seam_idx.find_best(tk, p.out_end_sec, p.out_idx, clips.size());
         if (best_idx < clips.size() && !assigned_targets.count(best_idx)) {
             assigned_targets.insert(best_idx);
             sim.transition_dur_by_seg[clips[best_idx].seg_id] = capcut::microseconds_to_seconds(p.dur_us);
@@ -969,17 +964,16 @@ void compute_original_mapped_transitions(const nlohmann::json& src_doc, const st
             }
         }
     }
+    capcut_fast::KeyedSeamIndex src_seam_idx;
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const auto& c = clips[i];
+        src_seam_idx.add((c.is_audio ? "A\x1f" : "V\x1f") + c.track_key + "\x1f" + c.track_id_str, c.start, c.start, i);
+    }
+    src_seam_idx.finalize();
     std::set<size_t> assigned;
     for (const auto& p : pending) {
-        size_t best = clips.size();
-        double best_start = 0.0;
-        for (size_t i = 0; i < clips.size(); ++i) {
-            if (i == p.out_idx) continue;
-            const auto& c = clips[i];
-            if (c.is_audio != p.is_audio || c.track_key != p.track_key || c.track_id_str != p.track_id_str) continue;
-            if (std::abs(c.start - p.end) > 1e-5) continue;
-            if (best == clips.size() || c.start < best_start) { best = i; best_start = c.start; }
-        }
+        const std::string tk = (p.is_audio ? "A\x1f" : "V\x1f") + p.track_key + "\x1f" + p.track_id_str;
+        const size_t best = src_seam_idx.find_best(tk, p.end, p.out_idx, clips.size());
         if (best < clips.size() && !assigned.count(best)) {
             assigned.insert(best);
             out_mat_by_out_ptr[p.out_ptr] = p.mat_id;
@@ -1316,15 +1310,16 @@ bool compare_roundtrip(const Project& source, const Project& reimported,
         bool mat_ok = true;
         if (!ec.material_id.empty()) {
             std::string expected_local_id;
-            for (const auto& m : array_field_or_empty(object_field_or_empty(document, "materials"), ec.expected_bucket.c_str())) {
-                if (m.is_object() && string_field(m, "id") == ec.material_id) {
-                    expected_local_id = string_field(m, "local_material_id");
-                    break;
-                }
+            if (const nlohmann::json* m = find_material_json(object_field_or_empty(document, "materials"), ec.expected_bucket, ec.material_id)) {
+                expected_local_id = string_field(*m, "local_material_id");
             }
-            const auto ra_cs = object_field_or_empty(ra ? ra->extra_fields : nlohmann::json::object(), "capcutSource");
-            mat_ok = ra && string_field(ra_cs, "materialId") == ec.material_id &&
-                (expected_local_id.empty() || string_field(ra_cs, "localMaterialId") == expected_local_id);
+            if (!ra) {
+                mat_ok = false;
+            } else {
+                const nlohmann::json& ra_cs = object_field_or_empty(ra->extra_fields, "capcutSource");
+                mat_ok = string_field(ra_cs, "materialId") == ec.material_id &&
+                    (expected_local_id.empty() || string_field(ra_cs, "localMaterialId") == expected_local_id);
+            }
         }
         const bool clip_ok = std::abs(rc.start - ec.start) <= 1e-4 &&
             std::abs(rc.duration - ec.duration) <= 1e-4 &&
@@ -1890,20 +1885,18 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                     const std::string sid = string_field(object_field_or_empty(c.extra_fields, "capcutSource"), "segmentId");
                     if (!sid.empty()) imported_keys.insert(sid);
                 }
-                for (const auto& entry : array_field_or_empty(project.captions.has_value() ? project.captions->extra_fields : nlohmann::json::object(), "capcutSegments")) {
-                    const std::string sid = string_field(entry, "segmentId");
-                    if (!sid.empty()) imported_keys.insert(sid);
+                if (project.captions.has_value()) {
+                    for (const auto& entry : array_field_or_empty(project.captions->extra_fields, "capcutSegments")) {
+                        const std::string sid = string_field(entry, "segmentId");
+                        if (!sid.empty()) imported_keys.insert(sid);
+                    }
                 }
             }
         }
 
+        capcut_fast::MaterialBucketIndex doc_mat_index;
         auto find_material_index = [&](const std::string& bucket, const std::string& material_id) -> std::optional<size_t> {
-            if (material_id.empty()) return std::nullopt;
-            const auto& arr = document["materials"][bucket];
-            for (size_t i = 0; i < arr.size(); ++i) {
-                if (arr.at(i).is_object() && string_field(arr.at(i), "id") == material_id) return i;
-            }
-            return std::nullopt;
+            return doc_mat_index.find(document["materials"], bucket, material_id);
         };
         auto unique_material_id = [&](const std::string& bucket, const std::string& preferred) -> std::string {
             std::string candidate = preferred.empty() ? generate_uuid() : preferred;
@@ -2920,6 +2913,21 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             removed_orig_mat_by_rec[ri] = mit->second;
         }
 
+        capcut_fast::KeyedSeamIndex prev_seam_idx;
+        for (size_t pi = 0; pi < emitted_media.size(); ++pi) {
+            const auto& cand_rec = emitted_media[pi];
+            const nlohmann::json& cs = seg_at(cand_rec);
+            if (!bool_field(cs, "visible", true)) continue;
+            const bool t_aud = to_lower_ascii(string_field(tracks_json.at(cand_rec.track_index), "type")) == "audio";
+            if (!find_material_json(document["materials"], t_aud ? "audios" : "videos", string_field(cs, "material_id"))) continue;
+            const nlohmann::json ctr = object_field_or_empty(cs, "target_timerange");
+            const double c_start_sec = capcut::microseconds_to_seconds(number_field(ctr, "start", 0.0));
+            const double c_dur_sec = capcut::microseconds_to_seconds(number_field(ctr, "duration", 0.0));
+            if (c_dur_sec <= 0.0) continue;
+            prev_seam_idx.add(std::to_string(cand_rec.track_index), c_start_sec + c_dur_sec, c_start_sec, pi);
+        }
+        prev_seam_idx.finalize();
+
         std::map<size_t, size_t> attached_prev_to_target;
         for (size_t ri = 0; ri < emitted_media.size(); ++ri) {
             const auto& rec = emitted_media[ri];
@@ -2959,27 +2967,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
 
             const nlohmann::json cur_tr = object_field_or_empty(seg_at(rec), "target_timerange");
             const double cur_start_sec = capcut::microseconds_to_seconds(number_field(cur_tr, "start", 0.0));
-            const std::string track_type = to_lower_ascii(string_field(tracks_json.at(rec.track_index), "type"));
-            const bool track_is_audio = track_type == "audio";
-            size_t best_ri = emitted_media.size();
-            double best_start = 0.0;
-            for (size_t pi = 0; pi < emitted_media.size(); ++pi) {
-                if (pi == ri) continue;
-                const auto& cand_rec = emitted_media[pi];
-                if (cand_rec.track_index != rec.track_index) continue;
-                const nlohmann::json& cs = seg_at(cand_rec);
-                if (!bool_field(cs, "visible", true)) continue;
-                const std::string cmid = string_field(cs, "material_id");
-                if (!find_material_json(document["materials"], track_is_audio ? "audios" : "videos", cmid)) continue;
-                const nlohmann::json ctr = object_field_or_empty(cs, "target_timerange");
-                const double c_start_us = number_field(ctr, "start", 0.0);
-                const double c_dur_sec = capcut::microseconds_to_seconds(number_field(ctr, "duration", 0.0));
-                if (c_dur_sec <= 0.0) continue;
-                const double c_end_sec = capcut::microseconds_to_seconds(c_start_us) + c_dur_sec;
-                const double cand_start_sec = capcut::microseconds_to_seconds(c_start_us);
-                if (std::abs(c_end_sec - cur_start_sec) > 1e-5) continue;
-                if (best_ri == emitted_media.size() || cand_start_sec < best_start) { best_ri = pi; best_start = cand_start_sec; }
-            }
+            const size_t best_ri = prev_seam_idx.find_best(std::to_string(rec.track_index), cur_start_sec, ri, emitted_media.size());
             if (best_ri == emitted_media.size()) {
                 mark_advanced_degradation("unsupported_transition", "transitions", rec.segment_id,
                     "No contiguous adjacent previous clip on same source track; transition skipped.");
@@ -4281,8 +4269,9 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
         if (output_encryption == "encrypted" && (!document.contains("new_version") || !document.at("new_version").is_string())) {
             document["new_version"] = "";
         }
-        write_json_pretty(staging / main_rel_path, document);
-        write_json_pretty(staging / "draft_meta_info.json", meta_info);
+        std::string written_content_raw, written_meta_raw;
+        write_json_pretty(staging / main_rel_path, document, &written_content_raw);
+        write_json_pretty(staging / "draft_meta_info.json", meta_info, &written_meta_raw);
         if (main_rel_path.has_parent_path()) {
             const std::string main_tl_id = path_to_utf8(main_rel_path.parent_path().filename());
             nlohmann::json ptr_out = nlohmann::json::object();
@@ -4316,18 +4305,14 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             write_json_pretty(staging / "Timelines" / "project.json", ptr_out);
         }
 
-        const std::string written_content_raw = [&]() {
-            std::ifstream in(staging / main_rel_path, std::ios::binary);
-            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        }();
-        const std::string written_meta_raw = [&]() {
-            std::ifstream in(staging / "draft_meta_info.json", std::ios::binary);
-            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        }();
         if (written_content_raw.find("$dc_capcut_path:") != std::string::npos ||
             written_meta_raw.find("$dc_capcut_path:") != std::string::npos) {
             throw std::runtime_error("Internal error: unresolved capcut path token remained in serialized draft");
         }
+        written_content_raw.clear();
+        written_content_raw.shrink_to_fit();
+        written_meta_raw.clear();
+        written_meta_raw.shrink_to_fit();
 
         {
             int kf_tracks_final = 0, kf_points_final = 0, masks_final = 0, fades_final = 0;

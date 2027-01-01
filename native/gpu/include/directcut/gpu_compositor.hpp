@@ -38,6 +38,24 @@ struct StagingRingStats {
     uint32_t ring_slots = 2;
 };
 
+/// Parameters for GPU-side RGBA8 -> NV12 (4:2:0) compute conversion & async readback.
+struct Nv12OutputSpec {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t y_stride = 0;   // align_up(width, 4); 0 = auto
+    bool bt601 = false;      // false = BT.709 (default), true = BT.601
+    bool full_range = false; // false = MPEG limited [16..235]/[16..240], true = JPEG full
+
+    uint32_t effective_stride() const {
+        const uint32_t w = (width / 2u) * 2u;
+        return (y_stride >= w && (y_stride % 4u) == 0u) ? y_stride : ((w + 3u) & ~3u);
+    }
+    size_t required_bytes() const {
+        const uint32_t h = (height / 2u) * 2u;
+        return static_cast<size_t>(effective_stride()) * (static_cast<size_t>(h) * 3u / 2u);
+    }
+};
+
 /// Single visual layer fed into the cross-platform WGSL multi-track compositor.
 struct CompositeLayer {
     bool is_solid = false;
@@ -46,7 +64,11 @@ struct CompositeLayer {
     RGBA solid_color = RGBA::black();
     uint32_t src_width = 0;
     uint32_t src_height = 0;
-    const uint8_t* src_rgba = nullptr; // non-owning pointer valid during compose_frame()
+    const uint8_t* src_rgba = nullptr;    // non-owning pointer valid during compose_frame()
+    const uint8_t* src_nv12_y = nullptr;  // optional packed NV12 Y plane (src_width * src_height)
+    const uint8_t* src_nv12_uv = nullptr; // optional packed NV12 UV plane (src_width * (src_height / 2))
+    int src_nv12_cs = 0;                  // 0 = BT.709, 1 = BT.601, 2 = BT.2020
+    bool src_nv12_full_range = false;
 
     double scale = 1.0;
     double scale_x = 1.0;  // independent horizontal scale multiplier (Wave 2)
@@ -111,6 +133,7 @@ public:
     bool is_separable_shadow_ready() const;
     bool is_fx_post_ready() const;
     bool is_fsr1_ready() const;
+    bool is_nv12_export_ready();
     const GpuAdapterSummary& summary() const;
 
     /// Idempotently pre-compiles optional WGSL compute pipelines (HDR16F, separable shadow blur, FSR1, FX post)
@@ -148,6 +171,34 @@ public:
         uint32_t out_width,
         uint32_t out_height,
         uint8_t* dst_rgba,
+        size_t dst_bytes,
+        bool linear_hdr_16f = false
+    );
+
+    /// Submits compositing + GPU RGBA8->NV12 compute conversion into async readback slot (0 or 1)
+    /// without blocking CPU on GPU fence. Pair with `collect_compose_nv12(slot_idx, ...)`.
+    bool submit_compose_nv12_async(
+        const std::vector<CompositeLayer>& layers,
+        const Nv12OutputSpec& spec,
+        uint32_t slot_idx,
+        bool linear_hdr_16f = false
+    );
+
+    /// Waits for async NV12 slot (0 or 1), copies contiguous [Y + UV] bytes to `dst_nv12`, and unmaps.
+    bool collect_compose_nv12(
+        uint32_t slot_idx,
+        uint8_t* dst_nv12,
+        size_t dst_bytes
+    );
+
+    /// Discards an uncollected async NV12 slot (e.g. on cancellation or error abort).
+    void discard_compose_nv12(uint32_t slot_idx);
+
+    /// Synchronous convenience wrapper: GPU composite + NV12 compute readback into `dst_nv12`.
+    bool compose_frame_nv12_into(
+        const std::vector<CompositeLayer>& layers,
+        const Nv12OutputSpec& spec,
+        uint8_t* dst_nv12,
         size_t dst_bytes,
         bool linear_hdr_16f = false
     );
@@ -210,6 +261,16 @@ public:
     );
 
 private:
+    bool compose_frame_dispatch(
+        const std::vector<CompositeLayer>& layers,
+        uint32_t out_width,
+        uint32_t out_height,
+        uint8_t* dst_rgba,
+        size_t dst_bytes,
+        bool linear_hdr_16f,
+        const Nv12OutputSpec* nv12_spec,
+        uint32_t nv12_slot
+    );
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -12,6 +12,7 @@
 #include "directcut/room_io.hpp"
 #include "directcut/shape_renderer.hpp"
 #include "directcut/text_renderer.hpp"
+#include "media_exporter_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,57 +46,12 @@ namespace directcut {
 
 namespace {
 
-int sws_cs_from_av(AVColorSpace cs, int height) {
-    switch (cs) {
-        case AVCOL_SPC_BT2020_NCL:
-        case AVCOL_SPC_BT2020_CL:
-            return SWS_CS_BT2020;
-        case AVCOL_SPC_BT709:
-            return SWS_CS_ITU709;
-        case AVCOL_SPC_BT470BG:
-        case AVCOL_SPC_SMPTE170M:
-            return SWS_CS_ITU601;
-        case AVCOL_SPC_SMPTE240M:
-            return SWS_CS_SMPTE240M;
-        default:
-            return (height >= 720) ? SWS_CS_ITU709 : SWS_CS_ITU601;
-    }
-}
-
-void configure_sws_rgb_to_yuv(SwsContext* sws, AVColorSpace dst_cs, AVColorRange dst_range, int height) {
-    if (!sws) return;
-    const int* src_table = sws_getCoefficients(SWS_CS_DEFAULT);
-    const int* dst_table = sws_getCoefficients(sws_cs_from_av(dst_cs, height));
-    const int src_full = 1; // RGBA8 / RGBA16LE compositor buffers are always full-range [0..255]
-    const int dst_full = (dst_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-    sws_setColorspaceDetails(sws, src_table, src_full, dst_table, dst_full, 0, 1 << 16, 1 << 16);
-}
-
-uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t len) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-template <typename T>
-uint64_t fnv1a_val(uint64_t h, const T& v) {
-    return fnv1a_bytes(h, &v, sizeof(T));
-}
-
-uint64_t fnv1a_str(uint64_t h, const std::string& s) {
-    const uint64_t sz = static_cast<uint64_t>(s.size());
-    h = fnv1a_val(h, sz);
-    return s.empty() ? h : fnv1a_bytes(h, s.data(), s.size());
-}
-
-uint64_t finalize_text_cache_key(uint64_t h) {
-    uint64_t masked = (h & 0x7fffffffffffffffULL);
-    if (masked == 0) masked = 1ULL;
-    return 0x8000000000000000ULL | masked;
-}
+using fast_exp::sws_cs_from_av;
+using fast_exp::configure_sws_rgb_to_yuv;
+using fast_exp::fnv1a_bytes;
+using fast_exp::fnv1a_val;
+using fast_exp::fnv1a_str;
+using fast_exp::finalize_text_cache_key;
 
 uint64_t compute_text_cache_key(const TextStyle& ts, uint32_t w, uint32_t h, int64_t anim_bucket = -1) {
     uint64_t hash = 14695981039346656037ULL;
@@ -254,41 +210,7 @@ uint64_t compute_caption_cache_key(
     return finalize_text_cache_key(hash);
 }
 
-bool layers_semantically_equal(const std::vector<CompositeLayer>& a, const std::vector<CompositeLayer>& b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const auto& l = a[i];
-        const auto& r = b[i];
-        // Any non-empty FX stack (film grain, glitch, shake, etc.) or declarative WGSL transition package
-        // may evolve with time_sec -> always re-render.
-        if (!l.fx_stack.empty() || !r.fx_stack.empty()) return false;
-        if (!l.transition_package_id.empty() || !r.transition_package_id.empty()) return false;
-        if (l.is_solid != r.is_solid) return false;
-        if (l.is_solid) {
-            if (!(l.solid_color == r.solid_color)) return false;
-        } else {
-            if (l.src_cache_key == 0 || l.src_cache_key != r.src_cache_key) return false;
-            if (l.src_width != r.src_width || l.src_height != r.src_height || l.has_alpha != r.has_alpha) return false;
-        }
-        if (l.opacity != r.opacity || l.scale != r.scale || l.scale_x != r.scale_x || l.scale_y != r.scale_y ||
-            l.rotation != r.rotation || l.offset_x != r.offset_x || l.offset_y != r.offset_y ||
-            l.blend_mode != r.blend_mode || l.flip_h != r.flip_h || l.flip_v != r.flip_v ||
-            l.wipe_enabled != r.wipe_enabled || l.wipe_progress != r.wipe_progress ||
-            l.transition_active != r.transition_active || l.transition_kind != r.transition_kind ||
-            l.transition_progress != r.transition_progress || l.transition_outgoing != r.transition_outgoing ||
-            l.keyframe_blur != r.keyframe_blur || l.enable_fsr1 != r.enable_fsr1 ||
-            l.source_color != r.source_color || !(l.grade == r.grade) ||
-            l.hue_saturation != r.hue_saturation || l.levels != r.levels ||
-            l.green_screen != r.green_screen || l.mask != r.mask || l.masks != r.masks ||
-            l.drop_shadow != r.drop_shadow || l.flex_crop != r.flex_crop ||
-            l.background_fill != r.background_fill ||
-            l.stabilize_dx != r.stabilize_dx || l.stabilize_dy != r.stabilize_dy ||
-            l.stabilize_rotation_rad != r.stabilize_rotation_rad || l.stabilize_zoom != r.stabilize_zoom) {
-            return false;
-        }
-    }
-    return true;
-}
+using fast_exp::layers_semantically_equal;
 
 uint32_t even_dim(uint32_t v) { return std::max<uint32_t>(2, (v / 2) * 2); }
 
@@ -318,26 +240,7 @@ PortraitMatteCacheState& portrait_matte_cache() {
     return st;
 }
 
-uint64_t compute_rgba_sample_hash(const uint8_t* rgba, uint32_t w, uint32_t h) {
-    uint64_t hash = 14695981039346656037ULL;
-    auto mix = [&](uint64_t v) {
-        hash ^= v;
-        hash *= 1099511628211ULL;
-    };
-    mix(w);
-    mix(h);
-    const size_t npix = static_cast<size_t>(w) * h;
-    const size_t step = std::max<size_t>(1, npix / 256u);
-    for (size_t i = 0; i < npix; i += step) {
-        const size_t o = i * 4u;
-        const uint64_t px = static_cast<uint64_t>(rgba[o]) |
-                            (static_cast<uint64_t>(rgba[o + 1]) << 8) |
-                            (static_cast<uint64_t>(rgba[o + 2]) << 16) |
-                            (static_cast<uint64_t>(rgba[o + 3]) << 24);
-        mix(px);
-    }
-    return hash ? hash : 1ULL;
-}
+using fast_exp::compute_rgba_sample_hash;
 
 uint64_t make_portrait_matte_cache_key(
     uint64_t base_uid,
@@ -815,9 +718,10 @@ AVCodecContext* open_working_video_encoder(
         };
     } else if (codec == ExportCodec::Av1) {
         candidates = {
+            {"av1_nvenc",  AV_PIX_FMT_NV12,    nullptr},
             {"av1_nvenc",  AV_PIX_FMT_YUV420P, nullptr},
-            {"av1_qsv",    AV_PIX_FMT_YUV420P, nullptr},
-            {"av1_amf",    AV_PIX_FMT_YUV420P, nullptr},
+            {"av1_qsv",    AV_PIX_FMT_NV12,    nullptr},
+            {"av1_amf",    AV_PIX_FMT_NV12,    nullptr},
             {"av1_mf",     AV_PIX_FMT_YUV420P, nullptr},
             {"libsvtav1",  AV_PIX_FMT_YUV420P, nullptr},
             {"libaom-av1", AV_PIX_FMT_YUV420P, nullptr},
@@ -835,10 +739,12 @@ AVCodecContext* open_working_video_encoder(
         };
     } else if (codec == ExportCodec::Hevc) {
         candidates = {
+            {"hevc_nvenc", AV_PIX_FMT_NV12,    nullptr},
             {"hevc_nvenc", AV_PIX_FMT_YUV420P, nullptr},
-            {"hevc_qsv",   AV_PIX_FMT_YUV420P, nullptr},
-            {"hevc_amf",   AV_PIX_FMT_YUV420P, nullptr},
+            {"hevc_qsv",   AV_PIX_FMT_NV12,    nullptr},
+            {"hevc_amf",   AV_PIX_FMT_NV12,    nullptr},
             {"hevc_mf",    AV_PIX_FMT_YUV420P, nullptr},
+            {"h264_nvenc", AV_PIX_FMT_NV12,    nullptr},
             {"h264_nvenc", AV_PIX_FMT_YUV420P, nullptr},
             {"h264_mf",    AV_PIX_FMT_YUV420P, nullptr},
             {"libopenh264", AV_PIX_FMT_YUV420P, nullptr},
@@ -846,9 +752,10 @@ AVCodecContext* open_working_video_encoder(
         };
     } else {
         candidates = {
+            {"h264_nvenc", AV_PIX_FMT_NV12,    nullptr},
             {"h264_nvenc", AV_PIX_FMT_YUV420P, nullptr},
-            {"h264_qsv",   AV_PIX_FMT_YUV420P, nullptr},
-            {"h264_amf",   AV_PIX_FMT_YUV420P, nullptr},
+            {"h264_qsv",   AV_PIX_FMT_NV12,    nullptr},
+            {"h264_amf",   AV_PIX_FMT_NV12,    nullptr},
             {"h264_mf",    AV_PIX_FMT_YUV420P, nullptr},
             {"libopenh264", AV_PIX_FMT_YUV420P, nullptr},
             {"mpeg4",      AV_PIX_FMT_YUV420P, nullptr}
@@ -1198,7 +1105,8 @@ void build_project_layers(
     bool* out_preload_hit = nullptr,
     bool skip_captions = false,
     std::vector<PreparedTextBehindOverlay>* out_reframe_text_behind = nullptr,
-    bool allow_proxy = false
+    bool allow_proxy = false,
+    bool prefer_nv12_gpu = false
 ) {
     if (out_preload_hit) *out_preload_hit = false;
     const double fps_tol = std::max(0.05, 1.0 / std::max(1.0, project.fps)) + 0.02;
@@ -1755,9 +1663,11 @@ void build_project_layers(
                 if (!decoded && !using_proxy && allow_scrub_cache && c.kind == ClipKind::Video && max_edge <= 1280) {
                     decoded = ScrubCache::try_decode_cached_shared(decode_path, src_t, max_edge, frame);
                 }
-                if (!decoded) {
-                    decoded = decoder_pool.decode_frame_shared(decode_path, src_t, max_edge, frame, false);
+                if (!decoded && prefer_nv12_gpu && c.kind == ClipKind::Video &&
+                    !fast_exp::clip_needs_cpu_rgba_pixels<Clip, VideoFrameRGBA>(c, layer, using_proxy)) {
+                    decoded = decoder_pool.decode_frame_shared_nv12(decode_path, src_t, max_edge, frame);
                 }
+                if (!decoded) decoded = decoder_pool.decode_frame_shared(decode_path, src_t, max_edge, frame, false);
                 if (decoded && frame) {
                     if (c.stabilize.has_value() && c.stabilize->enabled && c.kind == ClipKind::Video) {
                         if (const auto stab_fn = g_video_stabilize_provider.load(std::memory_order_acquire)) {
@@ -1779,9 +1689,7 @@ void build_project_layers(
                     layer.has_alpha = (c.kind == ClipKind::Image);
                     layer.src_cache_key = frame->frame_uid;
                     layer.source_color = asset->source_color;
-                    layer.src_width = frame->width;
-                    layer.src_height = frame->height;
-                    layer.src_rgba = frame->rgba.data();
+                    fast_exp::bind_frame_pixels_to_layer(*frame, layer);
                     uint64_t matte_base_uid = frame->frame_uid;
                     std::shared_ptr<const std::vector<uint8_t>> pinned_filtered;
                     if (c.ffmpeg_vf.has_value() && !c.ffmpeg_vf->empty() && *c.ffmpeg_vf != "none") {
@@ -2661,18 +2569,31 @@ ExportResult export_project(
     bool video_stalled = false;
 
     const size_t frame_bytes = static_cast<size_t>(out_w) * out_h * 4;
+    const bool use_gpu_nv12_async = !needs_reframe && !needs_upscale && !master_vf_ready && !export_hdr16f &&
+        (vctx->pix_fmt == AV_PIX_FMT_NV12) && gpu.is_ready() && gpu.is_nv12_export_ready();
+    Nv12OutputSpec nv12_spec{};
+    nv12_spec.width = out_w; nv12_spec.height = out_h;
+    nv12_spec.bt601 = (vctx->colorspace == AVCOL_SPC_BT470BG || vctx->colorspace == AVCOL_SPC_SMPTE170M);
+    nv12_spec.full_range = (vctx->color_range == AVCOL_RANGE_JPEG);
+    const size_t nv12_bytes = nv12_spec.required_bytes();
+
     struct ExportPipeSlot {
         std::vector<uint8_t> rgba;
+        std::vector<uint8_t> nv12;
         int64_t pts = 0;
         bool reuse_prev_yuv = false;
+        bool is_nv12 = false;
     };
-    constexpr size_t kPipeDepth = 3;
+    constexpr size_t kPipeDepth = 4;
     std::array<ExportPipeSlot, kPipeDepth> pipe_slots{};
-    for (auto& s : pipe_slots) s.rgba.resize(frame_bytes, 0);
+    for (auto& s : pipe_slots) {
+        if (use_gpu_nv12_async) s.nv12.resize(nv12_bytes, 0);
+        else s.rgba.resize(frame_bytes, 0);
+    }
 
     std::mutex pipe_mu;
     std::condition_variable pipe_cv;
-    std::deque<size_t> free_slots{0, 1, 2};
+    std::deque<size_t> free_slots{0, 1, 2, 3};
     std::deque<size_t> ready_slots;
     bool pipe_producer_done = false;
     bool pipe_abort = false;
@@ -2708,11 +2629,14 @@ ExportResult export_project(
                 }
             } else {
                 av_frame_make_writable(vframe);
-                const uint8_t* src_planes[4] = {slot.rgba.data(), nullptr, nullptr, nullptr};
-                int src_stride[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
-                sws_scale(vsws, src_planes, src_stride, 0, static_cast<int>(out_h), vframe->data, vframe->linesize);
+                if (slot.is_nv12 && fast_exp::copy_nv12_to_avframe(slot.nv12.data(), slot.nv12.size(), nv12_spec, vframe)) {
+                    // Direct GPU NV12 -> NVENC zero-sws path.
+                } else {
+                    const uint8_t* src_planes[4] = {slot.rgba.data(), nullptr, nullptr, nullptr};
+                    int src_stride[4] = {static_cast<int>(out_w * 4), 0, 0, 0};
+                    sws_scale(vsws, src_planes, src_stride, 0, static_cast<int>(out_h), vframe->data, vframe->linesize);
+                }
                 vframe->pts = slot.pts;
-
                 if (prev_yuv_ref) {
                     av_frame_unref(prev_yuv_ref);
                     has_prev_yuv = (av_frame_ref(prev_yuv_ref, vframe) >= 0);
@@ -2768,22 +2692,92 @@ ExportResult export_project(
         pipe_cv.notify_all();
     };
 
-    for (uint64_t fi = 0; fi < total_frames; ++fi) {
-        if (is_cancelled()) {
-            video_cancelled = true;
-            break;
+    if (use_gpu_nv12_async) {
+        // 3-Stage Parallel Pipeline: [Thread 1: Async Decode] -> [Main + GPU: Async NV12] -> [Thread 3: Zero-Sws NVENC]
+        struct PrefetchedFrame {
+            uint64_t fi = 0;
+            FramePinStorage pins;
+            std::vector<CompositeLayer> layers;
+        };
+        fast_exp::AsyncFrameProducer<PrefetchedFrame> decode_producer(
+            total_frames, 3u,
+            [&](uint64_t fi, PrefetchedFrame& out) {
+                out.fi = fi;
+                const double t = t_start + static_cast<double>(fi) * static_cast<double>(fr.den) / static_cast<double>(fr.num);
+                if (pool.active_stream_count() > 0 && project.clips.size() > 2) {
+                    pool.evict_outside_active_window(project, t, 1.5);
+                }
+                build_project_layers(project, prepared, t, out_w, out_h, pool, RenderLayerScope::All,
+                                     out.pins, out.layers, false, options.upscale_fsr1, nullptr, nullptr, use_ffmpeg_ass, nullptr, false, true);
+            });
+
+        struct InFlight { bool active = false; uint32_t gpu_slot = 0; size_t pipe_slot = 0; } inflight{};
+        uint32_t submit_seq = 0;
+        auto flush_inflight = [&]() {
+            if (!inflight.active) return;
+            auto& pslot = pipe_slots[inflight.pipe_slot];
+            if (!gpu.collect_compose_nv12(inflight.gpu_slot, pslot.nv12.data(), pslot.nv12.size())) {
+                fast_exp::fill_black_nv12(pslot.nv12, nv12_spec, out_h);
+            }
+            push_ready_slot(inflight.pipe_slot);
+            inflight.active = false;
+        };
+
+        PrefetchedFrame pf;
+        while (decode_producer.pop(pf)) {
+            if (is_cancelled()) { video_cancelled = true; break; }
+            if (watchdog.is_stalled()) { video_stalled = true; break; }
+
+            const bool layer_eq = (pf.fi > 0) && layers_semantically_equal(prev_layers, pf.layers);
+            if (layer_eq && has_emitted_new_yuv) {
+                flush_inflight();
+                size_t si = 0;
+                if (!acquire_free_slot(si)) break;
+                ExportPipeSlot& slot = pipe_slots[si];
+                slot.pts = static_cast<int64_t>(pf.fi);
+                slot.reuse_prev_yuv = true;
+                slot.is_nv12 = true;
+                ++res.frames_reused_fastpath;
+                push_ready_slot(si);
+            } else {
+                size_t si = 0;
+                if (!acquire_free_slot(si)) break;
+                ExportPipeSlot& slot = pipe_slots[si];
+                slot.pts = static_cast<int64_t>(pf.fi);
+                slot.reuse_prev_yuv = false;
+                slot.is_nv12 = true;
+                if (slot.nv12.size() != nv12_bytes) slot.nv12.resize(nv12_bytes, 0);
+
+                const uint32_t gslot = (submit_seq++) & 1u;
+                const bool submitted = gpu.submit_compose_nv12_async(pf.layers, nv12_spec, gslot, false);
+                flush_inflight();
+                if (submitted) {
+                    inflight = {true, gslot, si};
+                } else {
+                    fast_exp::fill_black_nv12(slot.nv12, nv12_spec, out_h);
+                    push_ready_slot(si);
+                }
+                has_emitted_new_yuv = true;
+            }
+            for (auto& l : pf.layers) { l.src_rgba = nullptr; l.src_nv12_y = nullptr; l.src_nv12_uv = nullptr; }
+            prev_layers = std::move(pf.layers);
+            pf.pins = FramePinStorage{};
         }
-        if (watchdog.is_stalled()) {
-            video_stalled = true;
-            break;
+        decode_producer.stop();
+        if (video_cancelled || video_stalled) {
+            if (inflight.active) { gpu.discard_compose_nv12(inflight.gpu_slot); inflight.active = false; }
+        } else {
+            flush_inflight();
         }
+    } else for (uint64_t fi = 0; fi < total_frames; ++fi) {
+        if (is_cancelled()) { video_cancelled = true; break; }
+        if (watchdog.is_stalled()) { video_stalled = true; break; }
         size_t si = 0;
-        if (!acquire_free_slot(si)) {
-            break;
-        }
+        if (!acquire_free_slot(si)) break;
         ExportPipeSlot& slot = pipe_slots[si];
         slot.pts = static_cast<int64_t>(fi);
         slot.reuse_prev_yuv = false;
+        slot.is_nv12 = false;
         if (slot.rgba.size() != frame_bytes) slot.rgba.resize(frame_bytes, 0);
 
         const double t = t_start + static_cast<double>(fi) * static_cast<double>(fr.den) / static_cast<double>(fr.num);
@@ -3152,12 +3146,12 @@ bool generate_synthetic_test_mp4(
 
     SwsContext* sws = sws_getContext(
         static_cast<int>(width), static_cast<int>(height), AV_PIX_FMT_RGBA,
-        static_cast<int>(width), static_cast<int>(height), AV_PIX_FMT_YUV420P,
+        static_cast<int>(width), static_cast<int>(height), vctx->pix_fmt,
         SWS_POINT, nullptr, nullptr, nullptr
     );
     configure_sws_rgb_to_yuv(sws, vctx->colorspace, vctx->color_range, static_cast<int>(height));
     AVFrame* vf = av_frame_alloc();
-    vf->format = AV_PIX_FMT_YUV420P;
+    vf->format = vctx->pix_fmt;
     vf->width = static_cast<int>(width);
     vf->height = static_cast<int>(height);
     vf->color_range = vctx->color_range;

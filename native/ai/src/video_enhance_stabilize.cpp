@@ -10,6 +10,7 @@
 #include "directcut/speech_synthesizer.hpp"
 #include "directcut/spleeter_separator.hpp"
 #include "directcut/str_util.hpp"
+#include "stabilize_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -289,75 +290,7 @@ bool track_lk_single(
     float& out_bx,
     float& out_by
 ) {
-    float ux = 0.0f, uy = 0.0f;
-    constexpr int kWinR = 4;
-    constexpr int kIters = 6;
-
-    for (int lvl = 2; lvl >= 0; --lvl) {
-        const auto& la = pyr_a[static_cast<size_t>(lvl)];
-        const auto& lb = pyr_b[static_cast<size_t>(lvl)];
-        const float scale = 1.0f / static_cast<float>(1 << lvl);
-        const float px = ax * scale;
-        const float py = ay * scale;
-
-        if (px < 2.0f || py < 2.0f || px >= static_cast<float>(la.w) - 2.0f || py >= static_cast<float>(la.h) - 2.0f) {
-            return false;
-        }
-
-        std::array<float, 81> patch_a{};
-        float gxx = 0.0f, gyy = 0.0f, gxy = 0.0f;
-        int p_idx = 0;
-        for (int dy = -kWinR; dy <= kWinR; ++dy) {
-            for (int dx = -kWinR; dx <= kWinR; ++dx) {
-                const float sx = px + static_cast<float>(dx);
-                const float sy = py + static_cast<float>(dy);
-                patch_a[static_cast<size_t>(p_idx++)] = la.sample(sx, sy);
-                float gx = 0.0f, gy = 0.0f;
-                la.sample_grad(sx, sy, gx, gy);
-                gxx += gx * gx;
-                gyy += gy * gy;
-                gxy += gx * gy;
-            }
-        }
-        const float det = gxx * gyy - gxy * gxy;
-        if (det < 1e-2f) return false;
-        const float inv_det = 1.0f / det;
-
-        for (int it = 0; it < kIters; ++it) {
-            float bx = 0.0f, by = 0.0f;
-            p_idx = 0;
-            for (int dy = -kWinR; dy <= kWinR; ++dy) {
-                for (int dx = -kWinR; dx <= kWinR; ++dx) {
-                    const float sx = px + static_cast<float>(dx);
-                    const float sy = py + static_cast<float>(dy);
-                    const float ia = patch_a[static_cast<size_t>(p_idx++)];
-                    const float ib = lb.sample(sx + ux, sy + uy);
-                    const float diff = ia - ib;
-                    float gx = 0.0f, gy = 0.0f;
-                    la.sample_grad(sx, sy, gx, gy);
-                    bx += diff * gx;
-                    by += diff * gy;
-                }
-            }
-            const float step_x = (gyy * bx - gxy * by) * inv_det;
-            const float step_y = (-gxy * bx + gxx * by) * inv_det;
-            ux += step_x;
-            uy += step_y;
-            if (!std::isfinite(ux) || !std::isfinite(uy)) return false;
-            if (step_x * step_x + step_y * step_y < 0.001f) break;
-        }
-
-        if (lvl > 0) {
-            ux *= 2.0f;
-            uy *= 2.0f;
-        }
-    }
-
-    out_bx = ax + ux;
-    out_by = ay + uy;
-    return out_bx >= 1.0f && out_by >= 1.0f &&
-           out_bx <= static_cast<float>(pyr_b[0].w) - 2.0f &&
-           out_by <= static_cast<float>(pyr_b[0].h) - 2.0f;
+    return stab_fast::track_lk_single_cached(pyr_a, pyr_b, ax, ay, out_bx, out_by);
 }
 
 bool solve_4x4_linear(double A[4][4], double b[4], double x[4]) {
@@ -1257,9 +1190,9 @@ bool load_stabilize_cache(const std::string& path_or_key, StabilizeCacheData& ou
     }
 }
 
-StabilizeFrameMotion estimate_frame_motion_lk_ransac(
-    const uint8_t* prev_gray,
-    const uint8_t* curr_gray,
+StabilizeFrameMotion estimate_frame_motion_from_pyramids(
+    const GrayPyramid& pyr_prev,
+    const GrayPyramid& pyr_curr,
     uint32_t width,
     uint32_t height,
     double time_sec,
@@ -1267,10 +1200,7 @@ StabilizeFrameMotion estimate_frame_motion_lk_ransac(
 ) {
     StabilizeFrameMotion out;
     out.time_sec = time_sec;
-    if (!prev_gray || !curr_gray || width < 32 || height < 32) return out;
-
-    const GrayPyramid pyr_prev = build_gray_pyramid(prev_gray, width, height);
-    const GrayPyramid pyr_curr = build_gray_pyramid(curr_gray, width, height);
+    if (width < 32 || height < 32) return out;
 
     const std::vector<FeaturePt> corners = extract_grid_corners(pyr_prev[0]);
     if (corners.size() < 4u) return out;
@@ -1414,6 +1344,24 @@ StabilizeFrameMotion estimate_frame_motion_lk_ransac(
     return out;
 }
 
+StabilizeFrameMotion estimate_frame_motion_lk_ransac(
+    const uint8_t* prev_gray,
+    const uint8_t* curr_gray,
+    uint32_t width,
+    uint32_t height,
+    double time_sec,
+    uint32_t frame_seed
+) {
+    if (!prev_gray || !curr_gray || width < 32 || height < 32) {
+        StabilizeFrameMotion out; out.time_sec = time_sec; return out;
+    }
+    return estimate_frame_motion_from_pyramids(
+        build_gray_pyramid(prev_gray, width, height),
+        build_gray_pyramid(curr_gray, width, height),
+        width, height, time_sec, frame_seed
+    );
+}
+
 StabilizeCacheData stabilize_analyze_video(
     const std::string& media_path,
     bool use_cache,
@@ -1466,6 +1414,7 @@ StabilizeCacheData stabilize_analyze_video(
         return res;
     }
     AVCodecContext* dec = avcodec_alloc_context3(dec_codec);
+    if (dec) dec->thread_count = 0;
     if (!dec || avcodec_parameters_to_context(dec, vs->codecpar) < 0 || avcodec_open2(dec, dec_codec, nullptr) < 0) {
         if (dec) avcodec_free_context(&dec);
         res.error = "Failed to open video decoder for stabilization.";
@@ -1518,59 +1467,57 @@ StabilizeCacheData stabilize_analyze_video(
 
     std::vector<uint8_t> pre_gray(static_cast<size_t>(pre_w) * pre_h, 0);
     std::vector<uint8_t> cur_gray(static_cast<size_t>(aw) * ah, 0);
-    std::vector<uint8_t> prev_gray;
-    bool has_prev = false;
+    std::vector<std::vector<uint8_t>> batch_grays;
+    std::vector<double> batch_pts;
+    batch_grays.reserve(32);
+    batch_pts.reserve(32);
+    GrayPyramid anchor_pyr{};
+    bool has_anchor_pyr = false;
+    uint32_t batch_first_idx = 0;
     bool cancelled = false;
     uint32_t frame_idx = 0;
 
+    auto flush_batch = [&]() {
+        if (batch_grays.empty()) return;
+        stab_fast::process_stabilize_batch_parallel(
+            batch_grays, batch_pts, batch_first_idx, has_anchor_pyr, anchor_pyr,
+            [aw, ah](const std::vector<uint8_t>& g) { return build_gray_pyramid(g.data(), aw, ah); },
+            [aw, ah](const GrayPyramid& pa, const GrayPyramid& pb, double t, uint32_t seed) {
+                return estimate_frame_motion_from_pyramids(pa, pb, aw, ah, t, seed);
+            },
+            res.motions
+        );
+        has_anchor_pyr = true;
+        batch_first_idx += static_cast<uint32_t>(batch_grays.size());
+        batch_grays.clear();
+        batch_pts.clear();
+    };
+
     auto process_frame = [&](AVFrame* src) {
-        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-            cancelled = true;
-            return;
-        }
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) { cancelled = true; return; }
         const auto fmt_pix = static_cast<AVPixelFormat>(src->format);
         if (fmt_pix == AV_PIX_FMT_NONE || src->width <= 0 || src->height <= 0) return;
         if (!sws || last_pix_fmt != fmt_pix || last_sw != src->width || last_sh != src->height) {
             if (sws) sws_freeContext(sws);
-            sws = sws_getContext(
-                src->width, src->height, fmt_pix,
-                static_cast<int>(pre_w), static_cast<int>(pre_h), AV_PIX_FMT_GRAY8,
-                SWS_BILINEAR, nullptr, nullptr, nullptr
-            );
-            last_pix_fmt = fmt_pix;
-            last_sw = src->width;
-            last_sh = src->height;
+            sws = sws_getContext(src->width, src->height, fmt_pix, static_cast<int>(pre_w), static_cast<int>(pre_h), AV_PIX_FMT_GRAY8, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            last_pix_fmt = fmt_pix; last_sw = src->width; last_sh = src->height;
         }
         if (!sws) return;
-
         uint8_t* dst_p[4] = {rot_deg == 0 ? cur_gray.data() : pre_gray.data(), nullptr, nullptr, nullptr};
         int dst_ls[4] = {static_cast<int>(pre_w), 0, 0, 0};
         sws_scale(sws, src->data, src->linesize, 0, src->height, dst_p, dst_ls);
-
         if (rot_deg != 0) {
             uint32_t rw = 0, rh = 0;
             rotate_gray_u8(pre_gray.data(), pre_w, pre_h, rot_deg, cur_gray, rw, rh);
         }
-
         const int64_t raw_pts = (src->best_effort_timestamp != AV_NOPTS_VALUE) ? src->best_effort_timestamp : src->pts;
         const double pts_sec = (raw_pts != AV_NOPTS_VALUE) ? (raw_pts * tb) : (static_cast<double>(frame_idx) / fps_val);
-
-        if (!has_prev) {
-            StabilizeFrameMotion m0;
-            m0.time_sec = pts_sec;
-            res.motions.push_back(m0);
-            prev_gray = cur_gray;
-            has_prev = true;
-        } else {
-            const StabilizeFrameMotion m = estimate_frame_motion_lk_ransac(
-                prev_gray.data(), cur_gray.data(), aw, ah, pts_sec, frame_idx
-            );
-            res.motions.push_back(m);
-            prev_gray = cur_gray;
-        }
+        batch_grays.push_back(cur_gray);
+        batch_pts.push_back(pts_sec);
         ++frame_idx;
-        if (on_progress && dur_sec > 1e-4 && (frame_idx % 8u == 0)) {
-            on_progress(std::clamp(pts_sec / dur_sec, 0.0, 0.98));
+        if (batch_grays.size() >= 32u) {
+            flush_batch();
+            if (on_progress && dur_sec > 1e-4) on_progress(std::clamp(pts_sec / dur_sec, 0.0, 0.98));
         }
     };
 
@@ -1591,6 +1538,7 @@ StabilizeCacheData stabilize_analyze_video(
             av_frame_unref(frame);
             if (cancelled) break;
         }
+        flush_batch();
     }
 
     if (cancelled || res.motions.empty()) {

@@ -168,12 +168,15 @@ inline uint64_t next_video_frame_uid() {
     return raw & 0x7fffffffffffffffULL;
 }
 
-/// Decoded RGBA8 frame ready for WGSL compositing or Electron preview transfer.
+/// Decoded RGBA8 (or optional GPU-passthrough NV12) frame ready for WGSL compositing or Electron preview transfer.
 struct VideoFrameRGBA {
     uint32_t width = 0;
     uint32_t height = 0;
     double pts = 0.0;
     std::vector<uint8_t> rgba;
+    std::vector<uint8_t> nv12; // optional packed [Y: w*h][UV: w*(h/2)] for zero-CPU-convert GPU upload
+    int nv12_cs = 0;           // 0 = BT.709, 1 = BT.601, 2 = BT.2020
+    bool nv12_full_range = false;
     bool hw_decoded = false;
     uint64_t frame_uid = 0;
 };
@@ -256,6 +259,10 @@ public:
     /// Zero-copy variant returning an immutable shared_ptr to the decoded RGBA frame.
     bool decode_at_shared(double target_sec, std::shared_ptr<const VideoFrameRGBA>& out_frame);
 
+    /// GPU-passthrough variant: populates packed `nv12` without CPU YUV->RGBA when source is 1:1 unrotated NV12,
+    /// falling back transparently to `rgba` otherwise.
+    bool decode_at_shared_nv12(double target_sec, std::shared_ptr<const VideoFrameRGBA>& out_frame);
+
     /// Current GOP reverse-cache bytes held by this stream (diagnostic / selftest).
     size_t cached_bytes() const;
 
@@ -277,6 +284,7 @@ public:
     bool decode_frame(const std::string& file_path, double target_sec, uint32_t max_long_edge, VideoFrameRGBA& out, bool use_proxy);
     bool decode_frame_shared(const std::string& file_path, double target_sec, uint32_t max_long_edge, std::shared_ptr<const VideoFrameRGBA>& out);
     bool decode_frame_shared(const std::string& file_path, double target_sec, uint32_t max_long_edge, std::shared_ptr<const VideoFrameRGBA>& out, bool use_proxy);
+    bool decode_frame_shared_nv12(const std::string& file_path, double target_sec, uint32_t max_long_edge, std::shared_ptr<const VideoFrameRGBA>& out);
     void clear();
 
     /// Evicts streams untouched for > `max_idle_sec` seconds (default 2.0s) to free decoder handles & GOP RAM.

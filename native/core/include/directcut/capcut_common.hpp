@@ -17,7 +17,9 @@ std::string string_field(const nlohmann::json& object, const char* key, const st
 double number_field(const nlohmann::json& object, const char* key, double fallback);
 bool bool_field(const nlohmann::json& object, const char* key, bool fallback);
 const nlohmann::json& object_field_or_empty(const nlohmann::json& object, const char* key);
+const nlohmann::json& object_field_or_empty(const nlohmann::json&& object, const char* key) = delete;
 const nlohmann::json& array_field_or_empty(const nlohmann::json& object, const char* key);
+const nlohmann::json& array_field_or_empty(const nlohmann::json&& object, const char* key) = delete;
 int64_t seconds_to_microseconds(double seconds);
 std::filesystem::path canonical_path(const std::filesystem::path& path);
 std::filesystem::path draft_root_from_source_file(const std::filesystem::path& source_file);
