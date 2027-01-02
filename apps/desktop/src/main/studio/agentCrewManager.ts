@@ -456,7 +456,7 @@ export class AgentCrewManager {
     const recentTurns = (desk.turnSummaries || []).slice(-3)
     const gpuLockPath = getSharedGpuSerialMutex().lockFilePath
     const lines = [
-      `[DirectCut v3.0.0 Multi-Agent Crew Context]`,
+      `[DirectCut v3.1.0 Multi-Agent Crew Context]`,
       `- Desk: ${desk.deskId} (${desk.title}) | Role: ${desk.role}`,
       `- Scoped MCP Endpoint: ${desk.mcpEndpointUrl}`,
       `- Scoped Groups (enforced server-side): ${desk.mcpGroups}`,

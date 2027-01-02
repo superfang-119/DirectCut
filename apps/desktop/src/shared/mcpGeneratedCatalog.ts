@@ -11,11 +11,11 @@
  * Vite, and TypeScript (`strict: true`) all load cleanly.
  */
 
-export const MCP_SSOT_VERSION = '3.0.0' as const
+export const MCP_SSOT_VERSION = '3.1.0' as const
 export const MCP_SSOT_TOOL_COUNT = 154 as const
 export const MCP_SSOT_GROUP_COUNT = 5 as const
 export const MCP_SSOT_ALIAS_COUNT = 14 as const
-export const MCP_SSOT_SHA256 = '518bbd85cbe240aa80768115a861c19e298b84750014077583f8b24a7bdb8255' as const
+export const MCP_SSOT_SHA256 = 'ede4ce911d66ad416b40af40b3f0ee0716c8b1b737d332a08d8016ade74f48fb' as const
 
 export const MCP_TOOL_CATEGORIES = [
   'project',

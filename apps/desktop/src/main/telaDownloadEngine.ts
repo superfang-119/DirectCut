@@ -47,7 +47,7 @@ import {
   type TelaModelSubdir
 } from '../shared/telaEngineTypes'
 
-const DEFAULT_USER_AGENT = 'DirectCut/3.0.0 (TelaEngineManager)'
+const DEFAULT_USER_AGENT = 'DirectCut/3.1.0 (TelaEngineManager)'
 const DEFAULT_DISK_RESERVE_BYTES = 64 * 1024 * 1024 // 64 MiB 临时与元数据安全余量
 const MAX_REDIRECTS = 10
 const MAX_CHUNKS_PER_FILE = 32

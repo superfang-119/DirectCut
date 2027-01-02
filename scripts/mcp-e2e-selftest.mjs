@@ -649,7 +649,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     // 1. Handshake & Tool Surface Count (v2.4.0: 141 unified tools across 5 groups + 9 Resources + 14 aliases)
     const init = await rpc('initialize', {
       protocolVersion: '2025-06-18',
-      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '3.0.0' }
+      clientInfo: { name: 'DirectCut-MCP-SelfTest', version: '3.1.0' }
     })
     const serverName = init.data?.result?.serverInfo?.name || ''
     const serverTitle = init.data?.result?.serverInfo?.title || ''
@@ -657,7 +657,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     const hasResourcesCap = Boolean(init.data?.result?.capabilities?.resources)
     const hasToolsListChanged = init.data?.result?.capabilities?.tools?.listChanged === true
     const instructions = String(init.data?.result?.instructions || '')
-    const instructionsCurrent = instructions.includes('DirectCut v3.0.0') &&
+    const instructionsCurrent = instructions.includes('DirectCut v3.1.0') &&
       instructions.includes('all 154 primary tools') &&
       !instructions.includes('v2.12.0') &&
       !instructions.includes('all 148 primary tools')
@@ -667,7 +667,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         Boolean(sessionId) &&
         serverName === 'DirectCut' &&
         serverTitle === 'DirectCut' &&
-        serverVer === '3.0.0' &&
+        serverVer === '3.1.0' &&
         hasResourcesCap &&
         hasToolsListChanged &&
         instructionsCurrent,
@@ -1122,7 +1122,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !uiSys.isError &&
         !uiHealth.isError &&
         !uiMagic.isError &&
-        wsSys?.version === '3.0.0' &&
+        wsSys?.version === '3.1.0' &&
         wsSys?.tool_count === 154 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
@@ -2115,7 +2115,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
           const tReq = Date.now()
           const r = await callTool('get_workspace_state', {})
           return {
-            ok: !r.isError && r.parsed?.version === '3.0.0',
+            ok: !r.isError && r.parsed?.version === '3.1.0',
             latencyMs: Date.now() - tReq,
             finishedAt: Date.now()
           }
@@ -3756,8 +3756,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       !upDl.isError &&
       !upInst.isError &&
       !upAbout.isError &&
-      (upSt.parsed?.current_version === '3.0.0' ||
-        upSt.parsed?.version === '3.0.0') &&
+      (upSt.parsed?.current_version === '3.1.0' ||
+        upSt.parsed?.version === '3.1.0') &&
       upAutoOff.parsed?.auto_check === false &&
       upAutoOn.parsed?.auto_check === true &&
       upInst.parsed?.installed === false &&
