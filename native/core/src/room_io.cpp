@@ -2377,9 +2377,8 @@ nlohmann::json caption_style_to_json(const CaptionStyle& style) {
             {"distance", style.shadow->distance}
         };
     }
-    if (style.bilingual_scale.has_value()) {
-        st["bilingualScale"] = std::clamp(*style.bilingual_scale, 0.45, 0.90);
-    }
+    if (style.bilingual_scale.has_value()) st["bilingualScale"] = std::clamp(*style.bilingual_scale, 0.45, 0.90);
+    serialize_caption_style_v31_extensions(style, st);
     merge_extra(st, style.extra_fields);
     return st;
 }
@@ -2584,15 +2583,14 @@ CaptionStyle caption_style_from_json(const nlohmann::json& st) {
         const double bs = st["bilingual_scale"].get<double>();
         if (std::isfinite(bs)) s.bilingual_scale = std::clamp(bs, 0.45, 0.90);
     }
+    deserialize_caption_style_v31_extensions(st, s);
     s.extra_fields = extract_unknown(st, {
-        "size", "y", "highlight", "textColor", "text_color", "highlightColor", "highlight_color",
-        "outline", "outlineWidth", "outline_width", "outlineColor", "outline_color",
-        "preset", "motion", "anchor", "pillBg", "pill_bg", "pillColor", "pill_color",
-        "pillRadius", "pill_radius", "bilingualEnabled", "bilingual_enabled",
-        "bilingualLines", "bilingual_lines", "translationFingerprint", "translation_fingerprint",
-        "maxCharsPerLine", "max_chars_per_line",
-        "fontName", "font_name", "fontWeight", "font_weight",
-        "letterSpacing", "letter_spacing", "shadow", "bilingualScale", "bilingual_scale"
+        "size", "y", "highlight", "textColor", "text_color", "highlightColor", "highlight_color", "outline", "outlineWidth", "outline_width",
+        "outlineColor", "outline_color", "preset", "motion", "anchor", "pillBg", "pill_bg", "pillColor", "pill_color", "pillRadius", "pill_radius",
+        "bilingualEnabled", "bilingual_enabled", "bilingualLines", "bilingual_lines", "translationFingerprint", "translation_fingerprint",
+        "maxCharsPerLine", "max_chars_per_line", "fontName", "font_name", "fontWeight", "font_weight", "letterSpacing", "letter_spacing",
+        "shadow", "bilingualScale", "bilingual_scale", "bilingualStyle", "bilingual_style", "assPath", "ass_path", "marginV", "margin_v",
+        "fadeInMs", "fade_in_ms", "fadeOutMs", "fade_out_ms"
     });
     return s;
 }

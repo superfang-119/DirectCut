@@ -387,4 +387,7 @@ inline void apply_caption_preset_style_defaults(CaptionStyle& style, const std::
     }
 }
 
+void apply_caption_v31_style_args(const nlohmann::json& args, CaptionStyle& style);
+bool apply_export_bgm_ducking_args(const nlohmann::json& args, Project& target_proj);
+
 } // namespace directcut::mcp_detail

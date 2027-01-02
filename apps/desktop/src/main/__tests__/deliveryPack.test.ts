@@ -32,9 +32,9 @@ const { LOCAL_GPU_HEAVY_TOOLS, shouldAcquireLocalGpuLock } = await import('../gp
 const { buildMcpAboutPayload } = await import('../../shared/mcpBridgeHelpers')
 
 describe('DirectCut v2.9.0 #148 manage_delivery_pack & #27 auto_edit(beat_onset_cut)', () => {
-  it('registers manage_delivery_pack in export group and updates SSOT tool count to 152', () => {
-    assert.equal(MCP_SSOT_TOOL_COUNT, 152)
-    assert.equal(MCP_SSOT_TOOLS.length, 152)
+  it('registers manage_delivery_pack in export group and updates SSOT tool count to 154', () => {
+    assert.equal(MCP_SSOT_TOOL_COUNT, 154)
+    assert.equal(MCP_SSOT_TOOLS.length, 154)
     assert.equal(isMcpSsotToolName('manage_delivery_pack'), true)
 
     const tool = MCP_SSOT_TOOL_MAP.manage_delivery_pack
@@ -77,7 +77,7 @@ describe('DirectCut v2.9.0 #148 manage_delivery_pack & #27 auto_edit(beat_onset_
     }
 
     const about = buildMcpAboutPayload('2.9.0', null)
-    assert.equal(about.mcp_tools, 152)
+    assert.equal(about.mcp_tools, 154)
   })
 
   it('acquires GpuSerialMutex only for manage_delivery_pack(export_dual_versions) and exempts CPU-only actions', () => {

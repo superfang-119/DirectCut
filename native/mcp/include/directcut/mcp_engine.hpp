@@ -378,6 +378,25 @@ private:
         DispatchResult& meta
     );
 
+    std::optional<nlohmann::json> dispatch_v31_tools_locked(
+        const std::string& name,
+        const nlohmann::json& args,
+        const std::string& client_name,
+        DraftSession* draft,
+        DispatchResult& meta
+    );
+    nlohmann::json handle_apply_timeline_blueprint_locked(
+        const nlohmann::json& args, const std::string& client_name, DraftSession* draft, DispatchResult& meta);
+    nlohmann::json handle_align_script_to_audio_locked(
+        const nlohmann::json& args, const std::string& client_name, DraftSession* draft, DispatchResult& meta);
+    nlohmann::json handle_sound_library_locked(
+        const nlohmann::json& args, const std::string& client_name, DraftSession* draft, DispatchResult& meta);
+    nlohmann::json handle_delivery_covers_v31_locked(
+        const nlohmann::json& args, const Project& p,
+        const std::function<void(std::vector<uint8_t>&, uint32_t, uint32_t, const std::string&, const std::string&, const std::string&, const std::string&)>& draw_plaque_fn);
+    nlohmann::json handle_delivery_flashcard_v31_locked(const nlohmann::json& args, const Project& p);
+    nlohmann::json handle_verify_export_qa_locked(const nlohmann::json& args, const Project& p);
+
     nlohmann::json compute_draft_diff_locked(const std::string& token) const;
     nlohmann::json project_to_mcp_json_locked(const Project& p, double ph) const;
     nlohmann::json render_frame_content(const Project& snapshot, const nlohmann::json& args, double fallback_playhead);

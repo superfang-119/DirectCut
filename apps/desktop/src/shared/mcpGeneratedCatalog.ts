@@ -12,10 +12,10 @@
  */
 
 export const MCP_SSOT_VERSION = '3.0.0' as const
-export const MCP_SSOT_TOOL_COUNT = 152 as const
+export const MCP_SSOT_TOOL_COUNT = 154 as const
 export const MCP_SSOT_GROUP_COUNT = 5 as const
 export const MCP_SSOT_ALIAS_COUNT = 14 as const
-export const MCP_SSOT_SHA256 = '48451a46099b3003ca7cf36a381a6d6dad8a489787b7ca4a67c581817d12797d' as const
+export const MCP_SSOT_SHA256 = '670f2442cc362cf5aefa1e4b68ad6468764c3e9d77b3c811f0704994d012ad3d' as const
 
 export const MCP_TOOL_CATEGORIES = [
   'project',
@@ -196,6 +196,8 @@ export type McpToolName =
   | 'manage_canvas_documents'
   | 'stitch_rough_cut'
   | 'manage_history_film'
+  | 'apply_timeline_blueprint'
+  | 'align_script_to_audio'
 
 export interface McpSsotToolMeta {
   readonly index: number
@@ -234,10 +236,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'List media',
     category: 'media',
     group: 'media',
-    description: 'Everything in the library: id, name, kind (video, audio, image), length, size, frame rate, what it shows, whether people talk in it, and saved notes.',
+    description: 'Everything in the library: id, name, kind (video, audio, image), length, size, frame rate, what it shows, whether people talk in it, and saved notes. Returns an array by default, or {assets, media, count} when envelope=true.',
     readOnlyHint: true,
     requiredParams: [],
-    paramNames: []
+    paramNames: ['envelope']
   },
   {
     index: 3,
@@ -245,7 +247,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Import media',
     category: 'media',
     group: 'media',
-    description: 'Adds files or folders to the library.',
+    description: 'Adds files or folders to the library. Returns unified assets array alongside legacy imported array.',
     readOnlyHint: false,
     requiredParams: ['paths'],
     paramNames: ['paths']
@@ -388,10 +390,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Set captions',
     category: 'titles_captions',
     group: 'edit',
-    description: 'Adds, styles (31 OFL-safe presets incl. 8 curated packs, 5 motions, 3x3 anchors, pill background, bilingual subtitles, auto-captions), edits, word-fixes or removes speech captions synced to captioned clips. edit_overrides supports stable-ID find_replace, retime, split, merge (disjoint composed styleRanges), update_text, style_words and dry-run with one-step Undo. Plain overrides/edit/cues preserve style/styleRanges/extra fields via room_io conversion, clear styleRanges when text changes and return full overrides; replace/clear_overrides round-trip them losslessly.',
+    description: 'Adds, styles (31 presets, motions, anchors, pill bg, independent bilingual_style, external ass_path), edits (edit_overrides), or removes speech captions with one-step Undo.',
     readOnlyHint: false,
     requiredParams: [],
-    paramNames: ['action', 'operation', 'overrideId', 'overrideIds', 'find', 'replace', 'caseSensitive', 'deltaSec', 'splitTime', 'splitText', 'joiner', 'text', 'wordIndex', 'wordColor', 'fontWeight', 'fontScale', 'dryRun', 'anchor', 'bilingual_enabled', 'bilingual_lines', 'clear_bilingual', 'clear_fixes', 'clear_overrides', 'clip_ids', 'edit', 'fixes', 'hidden', 'highlight', 'highlight_color', 'language', 'max_chars_per_line', 'motion', 'one_click_styled', 'outline', 'outline_color', 'outline_width', 'overrides', 'pill_bg', 'pill_color', 'pill_radius', 'position', 'preset', 'remove', 'size', 'text_color', 'translation_fingerprint', 'update_fingerprint', 'font_name', 'font_weight', 'letter_spacing', 'bilingual_scale', 'shadow']
+    paramNames: ['action', 'operation', 'overrideId', 'overrideIds', 'find', 'replace', 'caseSensitive', 'deltaSec', 'splitTime', 'splitText', 'joiner', 'text', 'wordIndex', 'wordColor', 'fontWeight', 'fontScale', 'dryRun', 'anchor', 'bilingual_enabled', 'bilingual_lines', 'clear_bilingual', 'clear_fixes', 'clear_overrides', 'clip_ids', 'edit', 'fixes', 'hidden', 'highlight', 'highlight_color', 'language', 'max_chars_per_line', 'motion', 'one_click_styled', 'outline', 'outline_color', 'outline_width', 'overrides', 'pill_bg', 'pill_color', 'pill_radius', 'position', 'preset', 'remove', 'size', 'text_color', 'translation_fingerprint', 'update_fingerprint', 'font_name', 'font_weight', 'letter_spacing', 'bilingual_scale', 'bilingual_style', 'ass_path', 'margin_v', 'fade_in_ms', 'fade_out_ms', 'shadow']
   },
   {
     index: 17,
@@ -534,7 +536,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Exports the edit timeline (MP4/MOV/WAV/FCPXML/FCP7 XML/CMX3600 EDL/Interchange ZIP/CapCut-JianYing draft directory) or AI Studio storyboard (rough-cut MP4 with BGM/subtitles or DirectCut .room/.dcut project). format=capcut_draft writes a new atomic draft directory (output_path is the target directory, caption-only projects allowed) and returns file/draft_dir directory paths; output_encryption=encrypted additionally encrypts the main draft JSON and verifies require-mode encrypted readback before rename.',
     readOnlyHint: false,
     requiredParams: [],
-    paramNames: ['codec', 'color_space', 'format', 'height', 'include_audio', 'loudness', 'mastering_engine', 'name', 'no_audio', 'output_path', 'quality', 'range_only', 'reframe_x', 'reframe_y', 'shape', 'subtitle_engine', 'upscale_fsr1', 'wait', 'source', 'bgm_path', 'bgm_volume', 'normalize_loudness', 'burn_subtitles', 'embed_subtitles', 'srt_path', 'subtitles', 'subtitle_font', 'subtitle_font_size', 'target_variant', 'verify_roundtrip', 'copy_media', 'output_encryption', 'engine_dir', 'adapter_path', 'timeout_ms']
+    paramNames: ['codec', 'color_space', 'format', 'height', 'include_audio', 'loudness', 'loudnorm_two_pass', 'bgm_duck_db', 'bgm_duck_track', 'dialogue_track', 'mastering_engine', 'name', 'no_audio', 'output_path', 'quality', 'range_only', 'reframe_x', 'reframe_y', 'shape', 'subtitle_engine', 'upscale_fsr1', 'wait', 'source', 'bgm_path', 'bgm_volume', 'normalize_loudness', 'burn_subtitles', 'embed_subtitles', 'srt_path', 'subtitles', 'subtitle_font', 'subtitle_font_size', 'target_variant', 'verify_roundtrip', 'copy_media', 'output_encryption', 'engine_dir', 'adapter_path', 'timeout_ms']
   },
   {
     index: 30,
@@ -1040,7 +1042,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Runs automated QA on an exported video/audio file or Studio shot take (black/freeze/overexposure/loudness/AV-drift/FFmpeg decode -xerror, plus 5-dimension forensics: skin_clip_pct, oil_gap, freeze_ratio_pct, cut_color_drift_max, luma_p5/p95/sat_mean, lip_motion_audio_corr).',
     readOnlyHint: true,
     requiredParams: ['path'],
-    paramNames: ['cut_times', 'expected_fps', 'expected_height', 'expected_width', 'include_cut_contact_sheet', 'max_static_shot_sec', 'overexposure_luma_pct', 'path', 'subtitle_jump_ratio', 'target_lufs', 'shot_id', 'max_av_drift_ms', 'check_decode_xerror', 'enable_forensics', 'skin_clip_max_pct', 'oil_gap_max', 'cut_color_drift_threshold']
+    paramNames: ['cut_times', 'expected_fps', 'expected_height', 'expected_width', 'include_cut_contact_sheet', 'max_static_shot_sec', 'overexposure_luma_pct', 'path', 'subtitle_jump_ratio', 'target_lufs', 'shot_id', 'max_av_drift_ms', 'check_decode_xerror', 'enable_forensics', 'skin_clip_max_pct', 'oil_gap_max', 'cut_color_drift_threshold', 'max_opening_silence_ms', 'check_tail_clip', 'check_caption_bounds', 'include_caption_midpoint_sheet', 'caption_midpoint_sheet_path', 'caption_midpoints']
   },
   {
     index: 76,
@@ -1169,10 +1171,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'List, verify or insert built-in AI BGM & SFX audio assets',
     category: 'audio',
     group: 'edit',
-    description: 'Lists all 30 built-in CC0 offline AI BGM tracks & editing SFX (with duration, category & SHA-256), verifies asset integrity, or inserts any sound directly onto an unlocked audio track at start/playhead.',
+    description: 'Lists all 44 built-in CC0 offline BGM & SFX assets (30 core + 14 cartoon comedy SFX), verifies asset integrity, inserts one sound, or batch-places multiple timed SFX onto an independent track (place_batch).',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'category', 'duration', 'gain_db', 'query', 'sound_id', 'start', 'track']
+    paramNames: ['action', 'category', 'placements', 'duration', 'gain_db', 'query', 'sound_id', 'start', 'track']
   },
   {
     index: 88,
@@ -1843,7 +1845,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Native local delivery & quality-gate engine: zero-context storyboard blind review (catching AI rhetorical questions & hollow filler), parameterized vertical Chinese title-plaque transparent PNG overlay, one-click dual clean/signed MP4 export from one editable .room/.dcut project, and automated 3:4 / 4:3 / 16:9 multi-ratio cover + 4-platform publish draft packaging.',
     readOnlyHint: false,
     requiredParams: ['action'],
-    paramNames: ['action', 'title', 'subtitle', 'text', 'shots', 'max_chars_per_shot', 'vertical_text', 'seal_text', 'signature_text', 'plaque_style', 'width', 'height', 'output_path', 'output_dir', 'outputDir', 'locales', 'dryRun', 'place_on_track', 'overlay_track', 'base_name', 'codec', 'quality', 'loudness', 'save_projects', 'hero_time_sec', 'ratios', 'tags']
+    paramNames: ['action', 'title', 'subtitle', 'text', 'shots', 'max_chars_per_shot', 'vertical_text', 'seal_text', 'signature_text', 'plaque_style', 'width', 'height', 'output_path', 'output_dir', 'outputDir', 'locales', 'dryRun', 'place_on_track', 'overlay_track', 'base_name', 'codec', 'quality', 'loudness', 'save_projects', 'hero_time_sec', 'ratios', 'tags', 'face_avoidance', 'cover_style', 'cover_subtitle_en', 'flashcard_layout', 'flashcard_times', 'flashcard_lines']
   },
   {
     index: 149,
@@ -1888,6 +1890,28 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     readOnlyHint: false,
     requiredParams: ['action'],
     paramNames: ['action', 'bible', 'record', 'confirmApply', 'resetProject', 'shotId', 'takeId', 'transcript', 'approved', 'actualCostUsd', 'requirePilot']
+  },
+  {
+    index: 153,
+    name: 'apply_timeline_blueprint',
+    title: 'Declarative atomic multi-track timeline blueprint + single-source export',
+    category: 'timeline',
+    group: 'edit',
+    description: 'Atomically builds an entire multi-track project (project settings, media imports, V/A/SFX tracks with duck_under, clips, batch comedy/built-in SFX placements, bilingual captions with independent bilingual_style or ass_path) in one MCP call, optionally exporting MP4/MOV/WAV and saving editable .dcut/.room from the exact same timeline.',
+    readOnlyHint: false,
+    requiredParams: [],
+    paramNames: ['reset_project', 'project', 'media', 'tracks', 'clips', 'sfx', 'captions', 'bgm_duck_db', 'save_projects', 'export']
+  },
+  {
+    index: 154,
+    name: 'align_script_to_audio',
+    title: 'Forced-align known bilingual script to audio & auto-trim dialogue edges',
+    category: 'ai',
+    group: 'media',
+    description: 'Aligns a known bilingual script (zero-typo exact text + optional translation) to timeline audio clips or an audio asset using local RMS/VAD speech-activity segmentation (with optional local Qwen3-ForcedAligner enhancement), locking phrase boundaries, writing editable bilingual captions, and optionally frame-trimming redundant head/tail silences with auto close_gaps.',
+    readOnlyHint: false,
+    requiredParams: ['script'],
+    paramNames: ['clip_ids', 'asset_id', 'script', 'threshold_db', 'min_silence_ms', 'pad_head_ms', 'pad_tail_ms', 'auto_trim_edges', 'write_captions', 'bilingual_style', 'qwen_aligner_url']
   }
 ] as const
 

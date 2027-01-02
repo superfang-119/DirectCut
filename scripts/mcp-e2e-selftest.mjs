@@ -50,6 +50,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inflateSync } from 'node:zlib'
+import { runV31McpE2eSuite } from './mcp-e2e-v31.mjs'
 
 const require = createRequire(import.meta.url)
 
@@ -656,7 +657,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     const hasToolsListChanged = init.data?.result?.capabilities?.tools?.listChanged === true
     const instructions = String(init.data?.result?.instructions || '')
     const instructionsCurrent = instructions.includes('DirectCut v3.0.0') &&
-      instructions.includes('all 152 primary tools') &&
+      instructions.includes('all 154 primary tools') &&
       !instructions.includes('v2.12.0') &&
       !instructions.includes('all 148 primary tools')
     assertCheck(
@@ -740,12 +741,14 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       'manage_consistency_lock',
       'manage_canvas_documents',
       'stitch_rough_cut',
-      'manage_history_film'
+      'manage_history_film',
+      'apply_timeline_blueprint',
+      'align_script_to_audio'
     ]
-    const expectedToolCount = 152
+    const expectedToolCount = 154
     const missingTools = requiredV20Tools.filter((n) => !toolNames.has(n))
     assertCheck(
-      'MCP.tools_list_152',
+      'MCP.tools_list_154',
       toolCount === expectedToolCount && missingTools.length === 0,
       `count=${toolCount} missing=${missingTools.join(',') || 'none'}`
     )
@@ -1119,7 +1122,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         !uiHealth.isError &&
         !uiMagic.isError &&
         wsSys?.version === '3.0.0' &&
-        wsSys?.tool_count === 152 &&
+        wsSys?.tool_count === 154 &&
         wsSys?.ui?.theme === 'system' &&
         wsSys?.ui?.modal === 'shortcuts' &&
         wsSys?.ui?.scope_mode === 'parade' &&
@@ -5314,7 +5317,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       assertCheck(
         'WAVE3D.sound_library_30_ai_assets_verify_and_insert',
         !slList.isError &&
-          slList.parsed?.count === 30 &&
+          slList.parsed?.count === 44 &&
           !slVerify.isError &&
           slVerify.parsed?.ok === true &&
           slVerify.parsed?.verified === 30 &&
@@ -6940,13 +6943,13 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       const gAllAliases = (await rpcQuery('groups=all&include_aliases=true', 'tools/list', {})).data?.result?.tools || []
       assertCheck(
         'MERGE_P2.http_groups_filter_and_aliases',
-        gEditPack.length === 105 &&
-          gEdit.length === 61 &&
+        gEditPack.length === 107 &&
+          gEdit.length === 62 &&
           gStudio.length === 47 &&
-          gMedia.length === 12 &&
+          gMedia.length === 13 &&
           gExport.length === 8 &&
           gSystem.length === 24 &&
-          gAllAliases.length === 166,
+          gAllAliases.length === 168,
         `editPack=${gEditPack.length} split=${gEdit.length}/${gStudio.length}/${gMedia.length}/${gExport.length}/${gSystem.length} withAliases=${gAllAliases.length}`
       )
 
@@ -6957,8 +6960,8 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       const fullBytes = JSON.stringify(gAllFull).length
       const compactBytes = JSON.stringify(gAllCompactQ).length
       const compactMatch =
-        gAllCompactQ.length === 152 &&
-        gAllCompactP.length === 152 &&
+        gAllCompactQ.length === 154 &&
+        gAllCompactP.length === 154 &&
         JSON.stringify(gAllCompactQ) === JSON.stringify(gAllCompactP)
       let compactSchemaOk = compactMatch
       for (let i = 0; compactSchemaOk && i < gAllFull.length; i++) {
@@ -7010,7 +7013,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       const grpDoc = JSON.parse(grpRead.data?.result?.contents?.[0]?.text || '{}')
       assertCheck(
         'MERGE_P2.resources_9_and_legacy_7_read',
-        all9Ok && all7LegacyOk && grpDoc.total_tools === 152 && grpDoc.total_aliases === 14 && Boolean(grpDoc.usage?.compact_query),
+        all9Ok && all7LegacyOk && grpDoc.total_tools === 154 && grpDoc.total_aliases === 14 && Boolean(grpDoc.usage?.compact_query),
         `resources=${resItems.length} all9=${all9Ok} legacy7=${all7LegacyOk} groupsTotal=${grpDoc.total_tools}+${grpDoc.total_aliases} compactUsage=${Boolean(grpDoc.usage?.compact_query)}`
       )
 
@@ -9552,7 +9555,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       )
     }
 
-    // 13. Mandatory Hard Gate: 100% of all 152 advertised MCP tools MUST be called & verified
+    // 13. Mandatory Hard Gate: 100% of all 154 advertised MCP tools MUST be called & verified
     const capDraftDir = join(outDir, 'capcut_http_draft')
     mkdirSync(capDraftDir, { recursive: true })
     const capDraftPath = join(capDraftDir, 'draft_content.json')
@@ -10099,31 +10102,22 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
       `cases=${telaCases.length} variants=${telaVariantCount} loaded=${telaLoad.isError} target=${telaLoad.parsed?.targetSubMode} editorUnchanged=${JSON.stringify(telaEditorAfter.parsed) === JSON.stringify(telaEditorBefore.parsed)} studioAsset=${telaLoad.parsed?.studioAssetId}/${telaStudioAsset?.id} error=${telaLoad.parsed?.error || ''}`
     )
 
+    await runV31McpE2eSuite({
+      callTool, assertCheck, outDir, sampleVidPath, sampleVid2Path, sampleMusPath,
+      postRawMcp: async (body, sid) => {
+        const hdrs = { 'Content-Type': 'application/json', ...(sid ? { 'Mcp-Session-Id': sid } : {}) }
+        const r = await fetch(endpoint, { method: 'POST', headers: hdrs, body: JSON.stringify(body) })
+        return { status: r.status, sessionId: r.headers.get('mcp-session-id') || '', text: await r.text() }
+      }
+    })
     const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
     const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))
-    const all148Covered =
-      listedToolNames.length === expectedToolCount &&
-      calledTools.size === expectedToolCount &&
-      missingCalledTools.length === 0 &&
-      extraCalledTools.length === 0
-    assertCheck(
-      'MCP.100pct_all_152_tools_called_and_passed',
-      all148Covered,
-      `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'} extra=${extraCalledTools.join(',') || 'none'}`
-    )
-    if (!all148Covered) {
-      throw new Error(
-        `100% MCP tool coverage gate failed: called=${calledTools.size}/${listedToolNames.length}, missing=[${missingCalledTools.join(', ')}]`
-      )
-    }
+    const all148Covered = listedToolNames.length === expectedToolCount && calledTools.size === expectedToolCount && missingCalledTools.length === 0 && extraCalledTools.length === 0
+    assertCheck('MCP.100pct_all_154_tools_called_and_passed', all148Covered,
+      `called=${calledTools.size}/${listedToolNames.length} missing=${missingCalledTools.join(',') || 'none'} extra=${extraCalledTools.join(',') || 'none'}`)
+    if (!all148Covered) throw new Error(`100% MCP tool coverage gate failed: called=${calledTools.size}/${listedToolNames.length}, missing=[${missingCalledTools.join(', ')}]`)
   } finally {
-    if (!KEEP_ARTIFACTS) {
-      try {
-        rmSync(outDir, { recursive: true, force: true })
-      } catch {
-        // ignore cleanup errors
-      }
-    }
+    if (!KEEP_ARTIFACTS) { try { rmSync(outDir, { recursive: true, force: true }) } catch {} }
   }
 }
 

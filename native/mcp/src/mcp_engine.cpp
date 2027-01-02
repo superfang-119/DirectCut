@@ -1393,7 +1393,6 @@ nlohmann::json McpEngine::execute_tool_locked(
 
     // Unified v2.0 Studio bridge, `studio_shots_to_timeline`, `manage_engine` & Studio-scoped merged routings
     if (auto out = dispatch_studio_bridge_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
-
     if (auto out = dispatch_timeline_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_media_ai_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_effects_export_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
@@ -1401,6 +1400,7 @@ nlohmann::json McpEngine::execute_tool_locked(
     if (auto out = dispatch_v200_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_wave5_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
     if (auto out = dispatch_wave6_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
+    if (auto out = dispatch_v31_tools_locked(name, args, client_name, draft, meta)) return std::move(*out);
 
     // ---- 1. get_project ----
     if (name == "get_project") {

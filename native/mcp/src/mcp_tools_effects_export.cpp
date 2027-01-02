@@ -1402,6 +1402,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                         q.captions->style.shadow = sh;
                     }
                 }
+                apply_caption_v31_style_args(args, q.captions->style);
 
                 auto apply_edit_arr = [&](const nlohmann::json& arr) {
                     auto& ovs = q.captions->overrides;
@@ -2289,6 +2290,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             }
 
             Project proj_snapshot = p;
+            (void)apply_export_bgm_ducking_args(args, proj_snapshot);
             ExportOptions bg_opts = opts;
             export_threads_.emplace_back([this, job_id, proj_snapshot = std::move(proj_snapshot), bg_opts = std::move(bg_opts), cancel_flag, build_loudness_note]() mutable {
                 bg_opts.cancel_flag = cancel_flag.get();
@@ -2356,6 +2358,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             exports_.push_back(running_rec);
         }
         Project proj_snapshot = p;
+        (void)apply_export_bgm_ducking_args(args, proj_snapshot);
         opts.cancel_flag = cancel_flag.get();
         opts.on_progress = [this, job_id](double prog, const std::string& stage) {
             std::lock_guard<std::mutex> elk(exports_mu_);
@@ -3795,235 +3798,11 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         }
 
         if (action == "generate_covers") {
-            fs::path out_dir;
-            const std::string req_dir = trim_str(args.value("output_dir", ""));
-            if (!req_dir.empty()) {
-                out_dir = utf8_to_path(req_dir);
-            } else if (!project_file_path_.empty()) {
-                out_dir = utf8_to_path(project_file_path_).parent_path() / "covers";
-            } else {
-                out_dir = utf8_to_path(ai_cache_root()) / "Exports" / "covers";
-            }
-            std::error_code ec;
-            fs::create_directories(out_dir, ec);
+            return handle_delivery_covers_v31_locked(args, p, dp_draw_vertical_plaque_onto);
+        }
 
-            std::string title = trim_str(args.value("title", ""));
-            if (title.empty()) title = path_to_utf8(utf8_to_path(project_title_).stem());
-            if (title.empty()) title = "DirectCut 本地原生交付";
-            const std::string subtitle = trim_str(args.value("subtitle", "全本地原生渲染 · 帧级卡点交付"));
-            std::string vtext = trim_str(args.value("vertical_text", ""));
-            if (vtext.empty()) {
-                const auto cps = dp_split_utf8_chars(title);
-                for (const auto& cp : cps) {
-                    if (cp == " " || cp == "\t") continue;
-                    vtext += cp;
-                    if (dp_count_visible_chars(vtext) >= 6) break;
-                }
-                if (vtext.empty()) vtext = "全本地卡点";
-            }
-            const std::string seal = trim_str(args.value("seal_text", "原创"));
-            std::string style_id = to_lower(trim_str(args.value("plaque_style", "xuan_paper")));
-            if (style_id != "xuan_paper" && style_id != "dark_gold" && style_id != "minimal_ink") {
-                style_id = "xuan_paper";
-            }
-
-            // Render clean hero frame from active timeline (hide overlay_track / upper overlay tracks so plaque isn't doubled)
-            uint32_t hero_w = 1280;
-            uint32_t hero_h = 720;
-            double hero_t = std::max(0.0, opt_num(args, "hero_time_sec").value_or(0.5));
-            std::vector<uint8_t> hero_rgba;
-            bool used_timeline = false;
-            if (!p.clips.empty()) {
-                Project hero_proj = p;
-                const std::string ov_track = to_upper(trim_str(args.value("overlay_track", "V2")));
-                if (ov_track.size() >= 2 && ov_track[0] == 'V') {
-                    int v_idx = 0;
-                    try { v_idx = std::stoi(ov_track.substr(1)); } catch (...) { v_idx = 0; }
-                    if (v_idx >= 2 && v_idx <= static_cast<int>(hero_proj.video_tracks.size())) {
-                        hero_proj.video_tracks[static_cast<size_t>(v_idx - 1)].hidden = true;
-                    }
-                }
-                const double dur = hero_proj.duration();
-                if (dur > 0.05) hero_t = std::clamp(hero_t, 0.0, std::max(0.0, dur - 0.04));
-                const double aspect = static_cast<double>(std::max(1, hero_proj.width)) / static_cast<double>(std::max(1, hero_proj.height));
-                if (aspect >= 1.0) {
-                    hero_w = 1280;
-                    hero_h = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(1280.0 / aspect)) / 2) * 2);
-                } else {
-                    hero_h = 1280;
-                    hero_w = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(1280.0 * aspect)) / 2) * 2);
-                }
-                hero_rgba = render_project_frame(hero_proj, hero_t, hero_w, hero_h, decoders_, gpu_);
-                if (hero_rgba.size() == static_cast<size_t>(hero_w) * hero_h * 4) used_timeline = true;
-            }
-            if (!used_timeline) {
-                hero_w = 1280;
-                hero_h = 720;
-                hero_rgba.resize(static_cast<size_t>(hero_w) * hero_h * 4);
-                for (uint32_t y = 0; y < hero_h; ++y) {
-                    const double fy = static_cast<double>(y) / static_cast<double>(hero_h - 1);
-                    for (uint32_t x = 0; x < hero_w; ++x) {
-                        const double fx = static_cast<double>(x) / static_cast<double>(hero_w - 1);
-                        uint8_t* px = hero_rgba.data() + (static_cast<size_t>(y) * hero_w + static_cast<size_t>(x)) * 4;
-                        px[0] = static_cast<uint8_t>(24 + 58 * fx + 18 * (1.0 - fy));
-                        px[1] = static_cast<uint8_t>(30 + 42 * (1.0 - fx) + 26 * fy);
-                        px[2] = static_cast<uint8_t>(48 + 70 * (1.0 - fy));
-                        px[3] = 255;
-                    }
-                }
-            }
-
-            std::vector<std::string> ratios;
-            if (args.contains("ratios") && args["ratios"].is_array() && !args["ratios"].empty()) {
-                for (const auto& rj : args["ratios"]) {
-                    if (rj.is_string()) {
-                        const std::string rs = trim_str(rj.get<std::string>());
-                        if (rs == "3:4" || rs == "4:3" || rs == "16:9") ratios.push_back(rs);
-                    }
-                }
-            }
-            if (ratios.empty()) ratios = {"3:4", "4:3", "16:9"};
-
-            const std::string font_sans = dp_pick_installed_font(
-                {"Microsoft YaHei", "Noto Sans SC", "PingFang SC", "SimHei"}, "Microsoft YaHei");
-
-            nlohmann::json covers_arr = nlohmann::json::array();
-            std::unordered_map<std::string, std::string> cover_by_ratio;
-
-            for (const auto& ratio : ratios) {
-                uint32_t cw = 1600, ch = 900;
-                std::string fname = "cover_16x9.png";
-                if (ratio == "3:4") { cw = 1080; ch = 1440; fname = "cover_3x4.png"; }
-                else if (ratio == "4:3") { cw = 1440; ch = 1080; fname = "cover_4x3.png"; }
-
-                auto canvas = dp_resize_cover_crop_rgba(hero_rgba.data(), hero_w, hero_h, cw, ch);
-
-                // Bottom soft dark scrim for crisp cover typography readability
-                const uint32_t scrim_y0 = static_cast<uint32_t>(ch * 0.56);
-                for (uint32_t y = scrim_y0; y < ch; ++y) {
-                    const float t = static_cast<float>(y - scrim_y0) / static_cast<float>(std::max<uint32_t>(1, ch - scrim_y0));
-                    const uint8_t a = static_cast<uint8_t>(std::clamp(std::lround(t * t * 212.0f), 0L, 220L));
-                    for (uint32_t x = 0; x < cw; ++x) {
-                        dp_blend_pixel(canvas.data() + (static_cast<size_t>(y) * cw + static_cast<size_t>(x)) * 4, 8, 10, 14, a);
-                    }
-                }
-
-                // Vertical traditional Chinese title plaque on top-right
-                dp_draw_vertical_plaque_onto(canvas, cw, ch, vtext, seal, "", style_id);
-
-                // Main title & subtitle at bottom center-safe area
-                {
-                    TextStyle ts;
-                    ts.text = title;
-                    ts.font_name = font_sans;
-                    ts.bold = true;
-                    ts.size = (ratio == "3:4") ? 76.0 : 84.0;
-                    ts.color = RGBA::white();
-                    ts.x = 0.50;
-                    ts.y = (ratio == "3:4") ? 0.81 : 0.80;
-                    ts.outline = TextOutline{true, RGBA{0.05, 0.05, 0.06, 0.92}, 5.0};
-                    ts.shadow = TextShadow{true, RGBA::black(), 0.78, 16.0, 6.0};
-                    const auto layer = render_text_layer_rgba(ts, cw, ch);
-                    if (layer.size() == static_cast<size_t>(cw) * ch * 4) {
-                        dp_blit_rgba_over(canvas, cw, ch, layer, cw, ch, 0, 0);
-                    }
-                }
-                if (!subtitle.empty()) {
-                    TextStyle ss;
-                    ss.text = subtitle;
-                    ss.font_name = font_sans;
-                    ss.bold = false;
-                    ss.size = (ratio == "3:4") ? 36.0 : 40.0;
-                    ss.color = RGBA{0.96, 0.88, 0.68, 0.96};
-                    ss.x = 0.50;
-                    ss.y = (ratio == "3:4") ? 0.89 : 0.895;
-                    ss.background = TextBackground{true, RGBA{0.06, 0.06, 0.08, 1.0}, 0.62, 24.0, 10.0, 14.0};
-                    const auto layer = render_text_layer_rgba(ss, cw, ch);
-                    if (layer.size() == static_cast<size_t>(cw) * ch * 4) {
-                        dp_blit_rgba_over(canvas, cw, ch, layer, cw, ch, 0, 0);
-                    }
-                }
-
-                const auto png = encode_rgba_to_png(canvas.data(), cw, ch);
-                if (png.empty()) throw ToolError("Failed to encode cover PNG for ratio " + ratio);
-                const fs::path fp = out_dir / fname;
-                if (!dp_write_binary_file(fp, png.data(), png.size())) {
-                    throw ToolError("Failed to write cover PNG: " + path_to_generic_utf8(fp));
-                }
-                const std::string saved_p = path_to_generic_utf8(fp);
-                cover_by_ratio[ratio] = saved_p;
-                covers_arr.push_back({
-                    {"ratio", ratio},
-                    {"width", cw},
-                    {"height", ch},
-                    {"bytes", png.size()},
-                    {"path", saved_p}
-                });
-            }
-
-            std::vector<std::string> tags;
-            if (args.contains("tags") && args["tags"].is_array()) {
-                for (const auto& tj : args["tags"]) {
-                    if (tj.is_string() && !trim_str(tj.get<std::string>()).empty()) {
-                        tags.push_back(trim_str(tj.get<std::string>()));
-                    }
-                }
-            }
-            if (tags.empty()) tags = {"AI视频", "本地工作流", "DirectCut"};
-
-            const std::string c34 = cover_by_ratio.count("3:4") ? cover_by_ratio["3:4"] : "";
-            const std::string c43 = cover_by_ratio.count("4:3") ? cover_by_ratio["4:3"] : "";
-            const std::string c169 = cover_by_ratio.count("16:9") ? cover_by_ratio["16:9"] : "";
-
-            nlohmann::json drafts = {
-                {"title", title},
-                {"subtitle", subtitle},
-                {"tags", tags},
-                {"platforms", {
-                    {"douyin", {
-                        {"preferred_cover_ratio", "3:4"},
-                        {"cover_path", c34},
-                        {"alt_cover_path", c43},
-                        {"title", title},
-                        {"caption", title + " — " + subtitle}
-                    }},
-                    {"xiaohongshu", {
-                        {"preferred_cover_ratio", "3:4"},
-                        {"cover_path", c34},
-                        {"title", title},
-                        {"caption", title + "\n" + subtitle}
-                    }},
-                    {"bilibili", {
-                        {"preferred_cover_ratio", "16:9"},
-                        {"cover_path", c169},
-                        {"alt_cover_path", c43},
-                        {"title", title},
-                        {"caption", subtitle}
-                    }},
-                    {"x_twitter", {
-                        {"preferred_cover_ratio", "16:9"},
-                        {"cover_path", c169},
-                        {"text", title + " | " + subtitle}
-                    }}
-                }}
-            };
-
-            const fs::path drafts_fp = out_dir / "platform_publish_drafts.json";
-            const std::string drafts_str = drafts.dump(2);
-            if (!dp_write_binary_file(drafts_fp, drafts_str.data(), drafts_str.size())) {
-                throw ToolError("Failed to write platform_publish_drafts.json");
-            }
-
-            return json_content({
-                {"ok", true},
-                {"action", "generate_covers"},
-                {"output_dir", path_to_generic_utf8(out_dir)},
-                {"hero_time_sec", round3(hero_t)},
-                {"used_timeline_frame", used_timeline},
-                {"cover_count", covers_arr.size()},
-                {"covers", std::move(covers_arr)},
-                {"publish_drafts_path", path_to_generic_utf8(drafts_fp)}
-            });
+        if (action == "generate_flashcard") {
+            return handle_delivery_flashcard_v31_locked(args, p);
         }
 
         if (action == "export_localized_versions") {
@@ -4063,7 +3842,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             return json_content({{"ok", true}, {"dryRun", dry_run}, {"files", files}, {"manifestPath", path_to_generic_utf8(manifest_path)}});
         }
 
-        throw ToolError("manage_delivery_pack action must be status, blind_review, generate_vertical_plaque, export_dual_versions, generate_covers, or export_localized_versions.");
+        throw ToolError("manage_delivery_pack action must be status, blind_review, generate_vertical_plaque, export_dual_versions, generate_covers, generate_flashcard, or export_localized_versions.");
     }
 
     return std::nullopt;

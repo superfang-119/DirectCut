@@ -86,8 +86,8 @@
 #include "perf_wave1_bench.hpp"
 #include "perf_wave2_bench.hpp"
 #include "perf_wave1_tests.hpp"
-namespace fs = std::filesystem;
-using namespace directcut;
+#include "v31_workflow_tests.hpp"
+namespace fs = std::filesystem; using namespace directcut;
 
 namespace {
 
@@ -15699,7 +15699,7 @@ void test_v180_mcp72_parity_suite(WgpuCompositor& gpu) {
                               names.count("manage_shortcuts") && names.count("app_updater");
         check("V180_MCP72.tools_list_and_version_200",
               names.size() == mcp_ssot::kSsotMcpToolCount && srv_name == "DirectCut" && srv_title == "DirectCut" &&
-              ver == "3.0.0" && inst.find("152 MCP tools") != std::string::npos && has_new6,
+              ver == "3.0.0" && inst.find("154 MCP tools") != std::string::npos && has_new6,
               "count=" + std::to_string(names.size()) + " name=" + srv_name + " ver=" + ver);
     }
 
@@ -19978,7 +19978,7 @@ void test_wave3_phase_d_sound_library_suite(WgpuCompositor& gpu) {
     if (fs::exists(wav_out, ec)) fs::remove(wav_out, ec);
 
     check("WAVE3D.sound_library_30_sha256_and_insert_mix",
-          ls_ok && ls_j.value("count", 0) == 30 &&
+          ls_ok && ls_j.value("count", 0) == 44 &&
           vr_ok && vr_j.value("ok", false) && vr_j.value("verified", 0) == 30 &&
           in_bgm_ok && in_sfx_ok && snap.clips.size() == 2 &&
           exp_ok && wav_bytes > 10000 && lufs > -50.0,
@@ -23850,7 +23850,7 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         const auto ws_j = parse_text(ws_res);
         const bool after_edit_only = !engine.is_studio_engine_initialized() &&
             !ws_res.value("isError", true) &&
-            ws_j.value("tool_count", 0) == 152 &&
+            ws_j.value("tool_count", 0) == 154 &&
             ws_j.value("alias_count", 0) == 14 &&
             ws_j.value("resource_count", 0) == 9 &&
             ws_j["studio"].value("initialized", true) == false;
@@ -23880,10 +23880,10 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         const size_t n_all_aliases = count_tools("all", true);
         const auto st_call = call_raw("get_studio_state");
         const bool lazy_now_init = !st_call.value("isError", true) && engine.is_studio_engine_initialized();
-        check("MERGE_P2.tools_152_and_5_groups_filter",
-              n_default == 105 && n_all == 152 && n_edit_pack == 105 &&
-              n_edit == 61 && n_studio == 47 && n_media == 12 && n_export == 8 && n_system == 24 &&
-              n_all_aliases == 166 && lazy_now_init,
+        check("MERGE_P2.tools_154_and_5_groups_filter",
+              n_default == 107 && n_all == 154 && n_edit_pack == 107 &&
+              n_edit == 62 && n_studio == 47 && n_media == 13 && n_export == 8 && n_system == 24 &&
+              n_all_aliases == 168 && lazy_now_init,
               "def=" + std::to_string(n_default) + " all=" + std::to_string(n_all) +
               " groups=" + std::to_string(n_edit) + "/" + std::to_string(n_studio) + "/" +
               std::to_string(n_media) + "/" + std::to_string(n_export) + "/" + std::to_string(n_system) +
@@ -23904,7 +23904,7 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         const auto& arr_cmp = r_cmp1["result"]["tools"];
         const size_t full_bytes = arr_full.dump().size();
         const size_t cmp_bytes = arr_cmp.dump().size();
-        bool contract_ok = arr_full.is_array() && arr_cmp.is_array() && arr_full.size() == 152 && arr_cmp.size() == 152 &&
+        bool contract_ok = arr_full.is_array() && arr_cmp.is_array() && arr_full.size() == 154 && arr_cmp.size() == 154 &&
                            r_cmp1["result"] == r_cmp2["result"] && r_rev["result"] == r_fwd["result"];
         for (size_t i = 0; contract_ok && i < arr_full.size(); ++i) {
             const auto& tf = arr_full[i];
@@ -23984,7 +23984,7 @@ void test_merge_p2_mcp_unify_suite(WgpuCompositor& gpu) {
         }
         const auto grp_rr = rpc("resources/read", {{"uri", "directcut://tools/groups"}});
         const auto grp_j = nlohmann::json::parse(grp_rr["result"]["contents"][0].value("text", "{}"));
-        const bool grp_json_ok = grp_j.value("total_tools", 0) == 152 && grp_j.value("total_aliases", 0) == 14 &&
+        const bool grp_json_ok = grp_j.value("total_tools", 0) == 154 && grp_j.value("total_aliases", 0) == 14 &&
                                  grp_j.contains("usage") && grp_j["usage"].contains("compact_query");
         check("MERGE_P2.resources_9_and_legacy_uri_compat",
               caps_ok && all_9_read && all_legacy_read && grp_json_ok,
@@ -26640,7 +26640,7 @@ void test_capcut_crypto_v2_suite(WgpuCompositor& gpu, const fs::path& self_exe_p
             return nlohmann::json::parse(res.at("content").at(0).value("text", std::string("{}")));
         };
 
-        // 1. Plaintext default unchanged + SSOT schema registration (152 tools total).
+        // 1. Plaintext default unchanged + SSOT schema registration (154 tools total).
         try {
             nlohmann::json export_tool;
             int tool_count = 0;
@@ -26653,7 +26653,7 @@ void test_capcut_crypto_v2_suite(WgpuCompositor& gpu, const fs::path& self_exe_p
             const auto oe = props.value("output_encryption", nlohmann::json::object());
             const auto tm = props.value("timeout_ms", nlohmann::json::object());
             const auto en = oe.value("enum", nlohmann::json::array());
-            const bool schema_ok = tool_count == 152 &&
+            const bool schema_ok = tool_count == 154 &&
                 oe.value("type", std::string()) == "string" && en.is_array() && en.size() == 2 &&
                 en.at(0).get<std::string>() == "plaintext" && en.at(1).get<std::string>() == "encrypted" &&
                 props.value("engine_dir", nlohmann::json::object()).value("type", std::string()) == "string" &&
@@ -27167,7 +27167,7 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < cli_args.size(); ++i) {
         const std::string& arg = cli_args[i];
         if (arg == "--version") {
-            std::cout << "directcut-cli 3.0.0 (152 Unified MCP Tools across 5 Groups + 9 MCP Resources + 14 v2.x Aliases, Delivery Pack (Blind Review Gate, Vertical Chinese Plaque Overlay, Dual Clean/Signed Export & 3-Ratio Covers) + Drum-Stem Beat-Onset Frame-Locked Hard Cutter + Extras Casting Studio (28 Presets, 16MP 2x6 Sheet, Lossless Crop & Patch) + Dedicated Music Production Studio Stage (Option B Centered Songbook + Chords + Stems Mixer + ABC Synth) + OFL Font Manager + MV Skills Library & H3 Prompt Compiler + Intra-Glyph Sweep Lyrics & Title Divider + YuNet Lip ROI QA + MV Beat-Sync Pipeline & 5D Forensic QA Auto-Repair + Voice & Voiceprint Studio VoxCPM2+IndexTTS2.5 + YuE2 Music Studio Bridge + 2D Top-Down Blocking & 12 Coverage Plans + Overnight Batch Hunt & Morning Dailies + Color Auto-Match & BGM Bar Alignment + FCP7 XML/EDL/Interchange ZIP + Website Sizzle One-Click Cut + 5 Remote Provider Presets, Timeline In-Place Generative Edit + 6D Take Ranker + Spend Desk & Local ETA Predictor, Multi-Agent Crew Desks + Single-GPU Serial Mutex + Director Notes, AI Video Studio + Dual-Track AI Providers + Cross-Episode Series Bible + 27 Templates, 44 WGSL FX + 12 Open Declarative FX Packages, 32 Cinematic Transitions, 6-Shape Multi-Mask SDF + ChromaKey V2, SlimSAM/Geodesic Interactive Matte, LK+RANSAC Stabilize & 2K AI Enhance, Dual-Stem Vocal Sep, Local TTS & Voiceover, AV1 8/10-bit & 1/4 Proxies | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT)\n";
+            std::cout << "directcut-cli 3.0.0 (154 Unified MCP Tools across 5 Groups + 9 MCP Resources + 14 v2.x Aliases, Delivery Pack (Blind Review Gate, Vertical Chinese Plaque Overlay, Dual Clean/Signed Export & 3-Ratio Covers) + Drum-Stem Beat-Onset Frame-Locked Hard Cutter + Extras Casting Studio (28 Presets, 16MP 2x6 Sheet, Lossless Crop & Patch) + Dedicated Music Production Studio Stage (Option B Centered Songbook + Chords + Stems Mixer + ABC Synth) + OFL Font Manager + MV Skills Library & H3 Prompt Compiler + Intra-Glyph Sweep Lyrics & Title Divider + YuNet Lip ROI QA + MV Beat-Sync Pipeline & 5D Forensic QA Auto-Repair + Voice & Voiceprint Studio VoxCPM2+IndexTTS2.5 + YuE2 Music Studio Bridge + 2D Top-Down Blocking & 12 Coverage Plans + Overnight Batch Hunt & Morning Dailies + Color Auto-Match & BGM Bar Alignment + FCP7 XML/EDL/Interchange ZIP + Website Sizzle One-Click Cut + 5 Remote Provider Presets, Timeline In-Place Generative Edit + 6D Take Ranker + Spend Desk & Local ETA Predictor, Multi-Agent Crew Desks + Single-GPU Serial Mutex + Director Notes, AI Video Studio + Dual-Track AI Providers + Cross-Episode Series Bible + 27 Templates, 44 WGSL FX + 12 Open Declarative FX Packages, 32 Cinematic Transitions, 6-Shape Multi-Mask SDF + ChromaKey V2, SlimSAM/Geodesic Interactive Matte, LK+RANSAC Stabilize & 2K AI Enhance, Dual-Stem Vocal Sep, Local TTS & Voiceover, AV1 8/10-bit & 1/4 Proxies | C++20 + FFmpeg 9.1 LGPL + wgpu-native 16F HDR/64^3 LUT)\n";
             return 0;
         } else if (arg == "--selftest") {
             #ifdef _WIN32
@@ -27300,7 +27300,7 @@ int main(int argc, char** argv) {
             if (selftest_group_enabled("CAPCUT_T12")) test_capcut_t12_suite(gpu);
             if (selftest_group_enabled("CAPCUT_CRYPTO_V2")) test_capcut_crypto_v2_suite(gpu, self_exe_path);
             if (selftest_group_enabled("CAPCUT_PHASE_A")) directcut_capcut_phase_a::run_capcut_phase_a_tests(check);
-            if (selftest_group_enabled("CAPCUT_PHASE_B")) directcut_capcut_phase_b::run_capcut_phase_b_tests(check);
+            if (selftest_group_enabled("CAPCUT_PHASE_B")) directcut_capcut_phase_b::run_capcut_phase_b_tests(check); if (selftest_group_enabled("V31_WORKFLOW")) directcut_v31_tests::run_v31_workflow_selftest(gpu, check);
             std::cerr << "=== Filtered Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
             return g_failed == 0 ? 0 : 1;
         }
@@ -27414,7 +27414,7 @@ int main(int argc, char** argv) {
         directcut_prop::run_property_tests_suite(gpu, check);
         directcut_capcut_safety::run_capcut_safety_tests(check);
         directcut_capcut_phase_a::run_capcut_phase_a_tests(check); directcut_capcut_phase_b::run_capcut_phase_b_tests(check);
-        directcut_perf_wave1_tests::run_perf_wave1_tests(gpu, check);
+        directcut_perf_wave1_tests::run_perf_wave1_tests(gpu, check); directcut_v31_tests::run_v31_workflow_selftest(gpu, check);
 
         // V210 article hardening: lint_h3_prompt catches oil-glare & backlit-window traps via McpEngine
         {

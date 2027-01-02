@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "directcut/caption_bilingual_types.hpp"
 #include <nlohmann/json.hpp>
 
 namespace directcut {
@@ -1403,28 +1404,22 @@ struct CaptionStyle {
     std::optional<double> letter_spacing;  // static tracking in px @ 1080p short edge
     std::optional<TextShadow> shadow;      // custom diffused shadow (e.g. 0px outline MV look)
     std::optional<double> bilingual_scale; // secondary line font ratio (0.45..0.90, default 0.68)
-
+    std::optional<BilingualCaptionStyle> bilingual_style; // v3.1.0 independent secondary style
+    std::optional<std::string> ass_path;   // v3.1.0 external .ass file path
+    std::optional<int> margin_v;           // v3.1.0 explicit ASS MarginV (0..600)
+    std::optional<int> fade_in_ms;         // v3.1.0 ASS fade-in ms
+    std::optional<int> fade_out_ms;        // v3.1.0 ASS fade-out ms
     nlohmann::json extra_fields = nlohmann::json::object();
-
     static const std::vector<std::string>& built_in_presets() {
         static const std::vector<std::string> kPresets = {
-            "default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean",
-            "bold_outline", "bubble_pill", "neon_glow", "cinema_gold", "vlog_cream",
-            "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft",
-            "cyber_cyan", "editorial_serif", "cinema_clean",
-            "source_han_modern", "source_han_guofeng", "source_han_mv", "source_han_tech",
-            "creator_lower_third", "podcast_voice", "lecture_board", "product_spotlight",
-            "lyric_stage", "documentary_lower", "live_commentary", "minimal_subtitle"
+            "default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean", "bold_outline", "bubble_pill",
+            "neon_glow", "cinema_gold", "vlog_cream", "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft",
+            "cyber_cyan", "editorial_serif", "cinema_clean", "source_han_modern", "source_han_guofeng", "source_han_mv", "source_han_tech",
+            "creator_lower_third", "podcast_voice", "lecture_board", "product_spotlight", "lyric_stage", "documentary_lower", "live_commentary", "minimal_subtitle"
         };
         return kPresets;
     }
-
-    static bool is_known_preset(const std::string& p) {
-        for (const auto& s : built_in_presets()) {
-            if (s == p) return true;
-        }
-        return false;
-    }
+    static bool is_known_preset(const std::string& p) { for (const auto& s : built_in_presets()) if (s == p) return true; return false; }
 
     bool operator==(const CaptionStyle&) const = default;
 };

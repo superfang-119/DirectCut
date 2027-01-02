@@ -12,6 +12,11 @@ add_library(directcut_mcp STATIC
     src/mcp_tools_wave5.cpp
     src/mcp_tools_wave6.cpp
     src/mcp_tools_studio_bridge.cpp
+    src/mcp_timeline_blueprint.cpp
+    src/mcp_script_align.cpp
+    src/mcp_tools_sound_library.cpp
+    src/mcp_delivery_flashcard.cpp
+    src/mcp_tools_export_qa.cpp
     src/mcp_transport.cpp
 )
 

@@ -14,19 +14,19 @@
 ## 2. 变更范围专项验收与发版全量门禁
 每次开发或修改完功能后，**默认只运行与改动相关的专项测试，通过后即可交付；仅在用户明确要求或发版前运行以下全套自测。不得仅为例行开发盲目执行全量回归。**
 1. **SSOT 与前端静态门禁**：
-   - `node scripts/codegen-mcp-schema.mjs --check --strict-cpp`：要求 `schemas/mcp-tools.ssot.json` 与 C++/TS 生成物 **152/152** 100% 同步（`ssot_full_driven=true`）；
+   - `node scripts/codegen-mcp-schema.mjs --check --strict-cpp`：要求 `schemas/mcp-tools.ssot.json` 与 C++/TS 生成物 **154/154** 100% 同步（`ssot_full_driven=true`）；
    - `node scripts/codegen-history-example.mjs --check`：要求历史制片六场景共享 JSON 与活动原生构建目录的 `history_film_example.hpp` 同步；
    - `node scripts/check-studio-i18n.mjs`：要求 `apps/desktop/src/renderer/src/studio/` 下 **0 硬编码中文、0 功能 emoji**；
    - `node scripts/check-testid-conflicts.mjs`：要求全量 `data-testid` **0 冲突**；
    - `node scripts/check-file-size.mjs`：要求新增源码不超行数上限（前端/样式/脚本/测试 `≤ 800` 行，C++/WGSL `≤ 1,000` 行）且存量巨型文件相对 `scripts/file-size-ratchet.json` **0 膨胀**。
 2. **C++20 原生自测**（改动 `native/` 时按范围执行，发版前全量执行）：
    - 串行编译 CLI（`directcut-cli.exe`）与唯一 Node-API 插件（`directcut_core.node`）（`-j 4`，绝不并行跑两个 MSBuild；若 `directcut_core.node` 或 DLL 被用户桌面窗口锁定，用 NTFS 热改名替换，**严禁强杀用户已打开的桌面窗口**）；
-   - 运行 `pnpm selftest`（`directcut-cli.exe --selftest`），要求 **0 failed (`SELFTEST OK`，v3.0.0 发版基线 `488/488`)**；改动制片底层引擎时同步运行 `pnpm studio:selftest`（`95/95`）；涉及色彩/编解码或 4K60+ 性能改动时同步运行 `pnpm format-check`（色卡与 H.264/HEVC 16:9 & 9:16 + 10-bit HLG/PQ 往返）与 `pnpm bench`（4K60+ WGSL 合成、双槽 Staging Ring、常驻纹理缓存与倒放基准）。
+   - 运行 `pnpm selftest`（`directcut-cli.exe --selftest`），要求 **0 failed (`SELFTEST OK`，最新全量基线 `505/505`)**；改动制片底层引擎时同步运行 `pnpm studio:selftest`（`95/95`）；涉及色彩/编解码或 4K60+ 性能改动时同步运行 `pnpm format-check`（色卡与 H.264/HEVC 16:9 & 9:16 + 10-bit HLG/PQ 往返）与 `pnpm bench`（4K60+ WGSL 合成、双槽 Staging Ring、常驻纹理缓存与倒放基准）。
 3. **前端单测、类型检查与构建**（按改动范围选择相关测试，发版前全量执行）：
-   - 运行 `pnpm test:unit && pnpm typecheck && pnpm build`（`@directcut/desktop`，v3.0.0 发版基线 `396/396` 单测）零错误通过；改动图标、资源目录或发版流程时同步运行 `node scripts/make-icon.mjs --check` 与 `pnpm release:dry-run`（断言输出 `v3.0.0`、`DRY-RUN OK`，且不包含 Tela 二进制与模型权重）。
+   - 运行 `pnpm test:unit && pnpm typecheck && pnpm build`（`@directcut/desktop`，最新基线 `398/398` 单测）零错误通过；改动图标、资源目录或发版流程时同步运行 `node scripts/make-icon.mjs --check` 与 `pnpm release:dry-run`（断言输出 `v3.0.0`、`DRY-RUN OK`，且不包含 Tela 二进制与模型权重）。
 4. **真实 MCP 与 CDP 点击级 UI 验收（按变更范围选择相关流程；发版或用户明确要求时执行全量，不得仅凭单测或编译通过宣告完成！）**：
-   - **Stdio 协议探活**：运行 **`pnpm mcp:check`**，必须通过 **`152 tools, 5 groups, 9 resources, 14 aliases`** 校验；
-   - **全量 HTTP MCP E2E**：常规变动运行 **`pnpm test:mcp`**，涉及编码/渲染/合成/导出格式变更运行 **`pnpm test:mcp:full`**（自动拉起隔离临时端口与子进程的最新版 DirectCut Electron 实例，经统一端口 `:47920/mcp` 校验 **152/152 统一工具**、5 大分组 `edit(61)/studio(47)/media(12)/export(8)/system(24)`、9 Resources、14 个 v2.x A2 兼容别名、`?compact=1` Schema 瘦身、`studio_shots_to_timeline` 制片上时间线、`timeline_generative_edit` 原地生成、`build_website_sizzle` 一键多轨宣传片与 SSRF 防护、`manage_stage3d` 2D 走位与 12 套覆盖、`batch_render_shots` 夜间挂机选片与晨报、`set_grade` 自动色彩拉齐、`auto_edit(fit_bgm_bars)`、`export(fcp7_xml|edl|interchange_zip)`、`manage_engine` 5 GB / 许可确认门禁 / ETA 预测 / 白话报错、`manage_providers` 脱敏路由 / 5 套预设 / Spend Desk 预算熔断、`manage_series_bible` 跨集圣经与 `27` 套模板 `remix`/`sync_feed`、`manage_agent_crew` 多工位与单卡 GPU 锁、`manage_director_notes` 导演批注闭环、`.dcut` v2 / `.room` / `.dstudio` 无损往返、DirectML 真权重推理、声明式特效与转场包、4K60/AV1/ProRes/10-bit HLG 导出、DNS Rebinding / SSRF / 双头软断连安全门禁，强制通过 `MCP.100pct_all_152_tools_called_and_passed` [`called=152/152 missing=none`]，结束后自动回收临时进程）；
+   - **Stdio 协议探活**：运行 **`pnpm mcp:check`**，必须通过 **`154 tools, 5 groups, 9 resources, 14 aliases`** 校验；
+   - **全量 HTTP MCP E2E**：常规变动运行 **`pnpm test:mcp`**，涉及编码/渲染/合成/导出格式变更运行 **`pnpm test:mcp:full`**（自动拉起隔离临时端口与子进程的最新版 DirectCut Electron 实例，经统一端口 `:47920/mcp` 校验 **154/154 统一工具**、5 大分组 `edit(62)/studio(47)/media(13)/export(8)/system(24)`、9 Resources、14 个兼容别名、`?compact=1` Schema 瘦身、`apply_timeline_blueprint` 单次声明式全轨蓝图与同源导出、`align_script_to_audio` 剧本强对齐与头尾去静音、`sound_library(place_batch)` 44 音效与 `bgm_duck_db` 自动压限、`manage_delivery_pack(generate_covers/generate_flashcard)`、`verify_export_qa` 声学头尾/字幕越界/8 格联系表、过期 Session 自动续期、`.dcut` v2 / `.room` / `.dstudio` / 剪映加密草稿无损往返，强制通过 `MCP.100pct_all_154_tools_called_and_passed` [`called=154/154 missing=none`]，结束后自动回收临时进程）；
    - **CDP 点击级 UI 自动化**：涉及桌面界面布局、九页面任务壳层（含历史阶段子模式）、主题、多语言、弹窗或交互路径改动时运行 **`pnpm test:ui`**（纯 Node 22 零依赖真实 Electron CDP 点击级 UI 自动化，v2.4.0 涵盖 `UI.01–23` + `M01–19` 合并、创作画布 `v2.5`、算力网关、剧集圣经、27 套模板、多 Agent 剧组指挥舱、时间轴原地生成弹窗、Website Sizzle、2D 走位面板、夜间挂机选片弹窗与 FCP7/EDL/ZIP 导出，强制要求 `exceptions=0, consoleErrors=0` 与四主题对比度、1280×800 零溢出及真实像素渲染核验；历史全绿基线 `71/71`，M15、角色一致性、字幕工作台、逐词字幕、内容库与剪映导入专项各 `1/1`；v3.0.0 发版复验为 `71/71`（410.50 秒），UI.01 GPU 实时指标、UI.02 Tela 折叠分区、M13 对比缩放、M32／M33／M34／M36／M44／M46／M48 及零控制台错误全部通过，详见 [测试 95](docs/测试/95-DirectCut-画布5.0模型与Tela设置优化验收报告.md) 与 [测试 96](docs/测试/96-DirectCut-超分对比缩放与GPU实时状态栏优化验收报告.md)）。
 
 ## 3. 100% AI 可控、三格式兼容与回归沉淀原则
@@ -47,6 +47,13 @@
 - **P0 可靠创作门禁（DC-F30）**：首帧／尾帧／图片引用必须真实可解码且为图片，动作源必须为带画面的视频；画布审计、统一 MCP 引擎门禁、本地／远程渲染与 DC-F18 分支共用引用校验，失败在生成调用前返回 `REFERENCE_IMAGE_REQUIRED` / `REFERENCE_VIDEO_REQUIRED`。运行预检使用同一原生图与镜头快照，ETA 按真实镜头串行求和并排除跳过、复用、未修复阻塞及原生审计错误镜头；导出矩阵分别检查音视频起始差与时长差且不超过一帧；自动保存与 Recovery 失败必须显示真实原因并保留 dirty，成功后才清除对应版本，重复错误按文件和归一化原因限频。
 
 - **历史制片与 DirectCut 原生能力复用（DC-F31）**：`manage_history_film` 统一史实 Bible、60–600 秒排期与真实视频 Take 审批，禁止伪造批准或缺少实际转写；静帧补偿实际镜头时长。正式音乐路径复用 `MusicStudioManager.createSong` 与 DirectCut 引擎预设，未配置时使用内置 PCM 兜底并返回 `fallbackReason`；转写复用 `transcribe_media`，配音口型复用 `synthesize_voiceover` 与 `apply_lip_sync`，镜头字幕上时间线复用 `studio_shots_to_timeline`，粗剪与 BGM 闪避复用 `stitch_rough_cut`。`historyMusic` 持久化真实 PCM16／48kHz／双声道 WAV 与引擎元数据。验收见 `docs/测试/87-DirectCut-历史制片工作流与地域程序化配乐验收报告.md`，基线为原生 `381/381`、制片 `93/93`、前端 `325/325`、HTTP `143/143`、完整 UI `71/71`。
+- **生产一线批量剪辑与双语动画工作流六大能力（`DC-F33` ～ `DC-F38` · 154 工具）**：
+  - **`#153 apply_timeline_blueprint` + 独立双语样式与中文路径托管（`DC-F33`）**：单次原子建构多轨时间轴、原生独立 `bilingual_style`（字体/字号/描边/阴影/`MarginV`/淡入淡出）或外部 `ass_path`、同源直出 MP4 与 `.dcut`/`.room`；`ScopedAsciiFilterStaging` 在 `ffmpeg_filter` / `libass` 底层自动暂存 Windows 非 ASCII/冒号路径并 RAII 清理。
+  - **`#154 align_script_to_audio`（`DC-F34`）**：已知标准中英台词 48kHz RMS/VAD（+ 可选环回 Qwen3-ForcedAligner）强对齐、锁定原文不跨意群断行并写入可编辑双语字幕轨，支持 `auto_trim_edges` 帧级头尾去静音与自动拼紧。
+  - **动画喜剧拟声包 + 批量落点 + 原生自动 Ducking（`DC-F35`）**：`sound_library` 扩展至 44 首（新增 14 款 CC0 程序化 48kHz 喜剧拟声 `category="comedy_sfx"`）并新增 `action="place_batch"` 批量落 `A3` 轨；`export` / `apply_timeline_blueprint` 直通 `bgm_duck_db` 自动绑定原生 `Track.duck_under` 侧链压限。
+  - **避脸爆款三比例封面与 `1440×1440` 评论区闪卡（`DC-F36`）**：`manage_delivery_pack(generate_covers)` 自动隐藏时间轴字幕、YuNet/肤色自动避脸定位并支持 `cover_style="viral_gradient"` + `cover_subtitle_en`；新增 `action="generate_flashcard"`（`1x4` / `2x2`）生成 `1440×1440` 双语跟读闪卡 PNG。
+  - **MCP 会话无感续期与统一 `assets` Schema（`DC-F37`）**：`mcp_transport.cpp` 与 `mcpSessionRecovery.ts` 对环回过期/无 `Mcp-Session-Id` 透明续期自动签发；`import_media` 与 `list_media(envelope=true)` 统一提供 `assets` 键并 100% 兼容旧格式。
+  - **导出 QA 头尾声学红线、字幕越界审计与 8 格联系表（`DC-F38`）**：`verify_export_qa` 增补 `opening_silence_ms` / `max_opening_silence_ms`、`tail_clip_check`、`caption_bounds_audit` 及 `include_caption_midpoint_sheet`（按时间排序 `4×2` 8 格高清 QA 联系表 PNG）。验收见 `docs/测试/107-DirectCut-v3.1.0-生产一线六大批量剪辑与双语动画工作流升级验收报告.md`（原生 `505/505`、前端 `398/398`、HTTP `155/155 [154/154]`）。
 
 ## 4. 文档分类与原子推送规范
 - 项目文档严格按 `docs/{需求,计划,模块设计,测试,总结,培训}/` 分类归档并同步维护对应 `INDEX.md`（保证全库 0 死链、0 孤儿文档）。

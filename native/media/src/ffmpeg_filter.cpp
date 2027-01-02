@@ -136,57 +136,6 @@ fs::path get_executable_dir() {
 }
 #endif
 
-std::string format_ass_ts(double sec) {
-    const double clamped = std::max(0.0, sec);
-    const int total_cs = static_cast<int>(std::llround(clamped * 100.0));
-    const int h = total_cs / 360000;
-    const int m = (total_cs / 6000) % 60;
-    const int s = (total_cs / 100) % 60;
-    const int cs = total_cs % 100;
-    std::ostringstream oss;
-    oss << h << ":"
-        << std::setfill('0') << std::setw(2) << m << ":"
-        << std::setfill('0') << std::setw(2) << s << "."
-        << std::setfill('0') << std::setw(2) << cs;
-    return oss.str();
-}
-
-std::string sanitize_ass_dialogue_text(const std::string& raw) {
-    std::string out;
-    out.reserve(raw.size() + 8);
-    for (size_t i = 0; i < raw.size(); ++i) {
-        const char ch = raw[i];
-        if (ch == '\r') continue;
-        if (ch == '\n') {
-            out += "\\N";
-        } else if (ch == '{') {
-            out += "\\{";
-        } else if (ch == '}') {
-            out += "\\}";
-        } else {
-            out.push_back(ch);
-        }
-    }
-    return out;
-}
-
-std::string rgba_to_ass_aabbggrr(const RGBA& c) {
-    auto clamp_u8 = [](double v) -> unsigned {
-        return static_cast<unsigned>(std::clamp(std::lround(v * 255.0), 0L, 255L));
-    };
-    const unsigned a = clamp_u8(1.0 - std::clamp(c.a, 0.0, 1.0)); // ASS alpha 00 = opaque, FF = transparent
-    const unsigned b = clamp_u8(c.b);
-    const unsigned g = clamp_u8(c.g);
-    const unsigned r = clamp_u8(c.r);
-    std::ostringstream oss;
-    oss << "&H" << std::uppercase << std::hex << std::setfill('0')
-        << std::setw(2) << a
-        << std::setw(2) << b
-        << std::setw(2) << g
-        << std::setw(2) << r;
-    return oss.str();
-}
-
 } // namespace
 
 std::string locate_ffmpeg_cli_path() {
@@ -387,218 +336,7 @@ bool resolve_ffmpeg_filter_spec(
     return true;
 }
 
-std::string escape_libavfilter_ass_path(const std::string& file_path) {
-    std::string norm = file_path;
-    std::replace(norm.begin(), norm.end(), '\\', '/');
-    std::string out;
-    out.reserve(norm.size() + 8);
-    for (char ch : norm) {
-        if (ch == ':') {
-            out += "\\:";
-        } else if (ch == '\'') {
-            out += "\\'";
-        } else {
-            out.push_back(ch);
-        }
-    }
-    return out;
-}
-
-std::string build_ass_from_project_captions(
-    const Project& project,
-    uint32_t out_width,
-    uint32_t out_height,
-    double t_start,
-    double t_end
-) {
-    if (!project.captions.has_value() || project.captions->hidden) return {};
-    const auto all_cues = collect_project_export_cues(project, true);
-    if (all_cues.empty()) return {};
-
-    const uint32_t res_w = std::max<uint32_t>(16, out_width);
-    const uint32_t res_h = std::max<uint32_t>(16, out_height);
-    const auto& st = project.captions->style;
-    const auto preset = resolve_caption_preset(st.preset.value_or("default"));
-    const double span_end = (t_end > t_start) ? t_end : 1e9;
-
-    // Resolve clean cinema font matching text_renderer (`cinema_clean` / `HarmonyOS Sans SC` / `Microsoft YaHei UI`).
-    std::string font_family = preset.font_name.empty() ? "Microsoft YaHei UI" : preset.font_name;
-    const auto vr = verify_system_font(font_family);
-    if (vr.installed && !vr.matched_family.empty()) {
-        font_family = vr.matched_family;
-    } else if (!vr.installed) {
-        const auto fallback_ms = verify_system_font("Microsoft YaHei UI");
-        if (fallback_ms.installed && !fallback_ms.matched_family.empty()) {
-            font_family = fallback_ms.matched_family;
-        }
-    }
-
-    // Scale typography cleanly by short edge relative to 1080p so 1080x1920 vertical & 1920x1080 landscape
-    // both honor nominal pixel sizes (e.g. size=42 -> 42px) instead of inflating 1.78x on 9:16 portrait canvases!
-    const double scale_ref = static_cast<double>(std::min(res_w, res_h)) / 1080.0;
-    const int font_size = std::max(18, static_cast<int>(std::lround(std::clamp(st.size, 20.0, 220.0) * scale_ref)));
-    const double y_norm = std::clamp(st.y, 0.10, 0.96);
-    int alignment = 2; // bottom center
-    if (st.anchor.has_value()) {
-        const std::string& a = *st.anchor;
-        if (a == "top_left") alignment = 7;
-        else if (a == "top_center") alignment = 8;
-        else if (a == "top_right") alignment = 9;
-        else if (a == "middle_left") alignment = 4;
-        else if (a == "middle_center" || a == "center") alignment = 5;
-        else if (a == "middle_right") alignment = 6;
-        else if (a == "bottom_left") alignment = 1;
-        else if (a == "bottom_right") alignment = 3;
-    }
-    const int margin_v = std::max(18, static_cast<int>(std::lround((1.0 - y_norm) * static_cast<double>(res_h) - font_size * 0.35)));
-    const int margin_lr = std::max(36, static_cast<int>(std::lround(static_cast<double>(res_w) * 0.06)));
-
-    const bool eff_outline = st.outline;
-    const double eff_outline_w = !eff_outline
-        ? 0.0
-        : std::clamp(st.outline_width.value_or(preset.outline ? preset.outline_width : 3.2), 0.0, 14.0) * scale_ref;
-    const RGBA primary_col = st.text_color.value_or(preset.text_color);
-    const RGBA hl_col = st.highlight_color.value_or(preset.highlight_color);
-    const bool use_karaoke = st.highlight &&
-        (std::abs(hl_col.r - primary_col.r) > 0.03 ||
-         std::abs(hl_col.g - primary_col.g) > 0.03 ||
-         std::abs(hl_col.b - primary_col.b) > 0.03);
-    const RGBA outline_col = st.outline_color.value_or(preset.outline_color);
-    const bool use_box = st.pill_bg.value_or(preset.pill_bg);
-    const int border_style = use_box ? 3 : 1; // 1 = clean borderless outline+drop shadow, 3 = opaque box
-    const RGBA back_col = use_box ? st.pill_color.value_or(preset.pill_color) : RGBA{0.0, 0.0, 0.0, 0.56};
-    const double shadow_dist = use_box ? 0.0 : (1.5 * scale_ref);
-
-    std::vector<SubtitleCue> filtered;
-    filtered.reserve(all_cues.size());
-    for (size_t i = 0; i < all_cues.size(); ++i) {
-        const auto& c = all_cues[i];
-        if (c.end <= t_start || c.start >= span_end || c.text.empty()) continue;
-        double st_s = std::max(0.0, c.start - t_start);
-        double en_s = std::min(span_end - t_start, c.end - t_start);
-        if (i + 1 < all_cues.size()) {
-            const double next_st = std::max(0.0, all_cues[i + 1].start - t_start);
-            if (next_st > st_s + 0.05) {
-                en_s = std::min(en_s, next_st - 0.02);
-            }
-        }
-        if (en_s > st_s + 0.04) {
-            filtered.push_back({st_s, en_s, c.text});
-        }
-    }
-    if (filtered.empty()) return {};
-
-    // In ASS karaoke (\kf), SecondaryColour is the pre-spoken color and PrimaryColour is the spoken highlight fill.
-    const RGBA ass_primary = use_karaoke ? hl_col : primary_col;
-    const RGBA ass_secondary = primary_col;
-    const size_t wrap_units = (res_w < res_h) ? 26u : 40u;
-
-    auto format_karaoke_ass_line = [&](const std::string& wrapped_text, double dur_sec) -> std::string {
-        if (!use_karaoke || dur_sec <= 0.05) return sanitize_ass_dialogue_text(wrapped_text);
-        // Split into display tokens (CJK per-char, Latin per-word, preserving line breaks) for smooth \kf sweep.
-        struct KTok { std::string txt; bool is_nl = false; };
-        std::vector<KTok> ktoks;
-        size_t i = 0;
-        const size_t n = wrapped_text.size();
-        while (i < n) {
-            const unsigned char b = static_cast<unsigned char>(wrapped_text[i]);
-            if (b == '\n') {
-                ktoks.push_back({"\n", true});
-                ++i;
-            } else if (b == '\r') {
-                ++i;
-            } else if (b >= 0x80u) {
-                const size_t len = ((b & 0xF8u) == 0xF0u) ? 4u : (((b & 0xF0u) == 0xE0u) ? 3u : 2u);
-                const size_t take = std::min(len, n - i);
-                ktoks.push_back({wrapped_text.substr(i, take), false});
-                i += take;
-            } else if (b == ' ' || b == '\t') {
-                if (!ktoks.empty() && !ktoks.back().is_nl) ktoks.back().txt.push_back(' ');
-                ++i;
-            } else {
-                const size_t st0 = i;
-                while (i < n && static_cast<unsigned char>(wrapped_text[i]) < 0x80u &&
-                       wrapped_text[i] != ' ' && wrapped_text[i] != '\t' &&
-                       wrapped_text[i] != '\n' && wrapped_text[i] != '\r') {
-                    ++i;
-                }
-                ktoks.push_back({wrapped_text.substr(st0, i - st0), false});
-            }
-        }
-        size_t active_cnt = 0;
-        for (const auto& kt : ktoks) if (!kt.is_nl) ++active_cnt;
-        if (active_cnt == 0) return sanitize_ass_dialogue_text(wrapped_text);
-        const int total_cs = std::max(5, static_cast<int>(std::lround(dur_sec * 100.0)));
-        std::ostringstream kss;
-        int emitted_cs = 0;
-        size_t seen = 0;
-        for (const auto& kt : ktoks) {
-            if (kt.is_nl) {
-                kss << "\\N";
-                continue;
-            }
-            ++seen;
-            const int target_cs = (seen == active_cnt)
-                ? total_cs
-                : static_cast<int>(std::lround(static_cast<double>(total_cs) * static_cast<double>(seen) / static_cast<double>(active_cnt)));
-            const int step_cs = std::max(1, target_cs - emitted_cs);
-            emitted_cs += step_cs;
-            kss << "{\\kf" << step_cs << "}" << sanitize_ass_dialogue_text(kt.txt);
-        }
-        return kss.str();
-    };
-
-    std::ostringstream oss;
-    oss << "\xEF\xBB\xBF" // UTF-8 BOM guarantees Windows libass/DirectWrite/Fontconfig handles CJK cleanly
-        << "[Script Info]\n"
-        << "ScriptType: v4.00+\n"
-        << "PlayResX: " << res_w << "\n"
-        << "PlayResY: " << res_h << "\n"
-        << "WrapStyle: 0\n"
-        << "ScaledBorderAndShadow: yes\n\n"
-        << "[V4+ Styles]\n"
-        << "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
-        << "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
-        << "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        << "Style: Default," << font_family << "," << font_size << ","
-        << rgba_to_ass_aabbggrr(ass_primary) << ","
-        << rgba_to_ass_aabbggrr(ass_secondary) << ","
-        << rgba_to_ass_aabbggrr(outline_col) << ","
-        << rgba_to_ass_aabbggrr(back_col) << ","
-        << (preset.bold ? -1 : 0) << ",0,0,0,100,100,0,0,"
-        << border_style << ","
-        << std::fixed << std::setprecision(2) << eff_outline_w << ","
-        << std::fixed << std::setprecision(2) << shadow_dist << ","
-        << alignment << "," << margin_lr << "," << margin_lr << "," << margin_v << ",1\n\n"
-        << "[Events]\n"
-        << "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
-
-    const int sub_font_size = std::max(14, static_cast<int>(std::lround(font_size * 0.74)));
-    for (const auto& c : filtered) {
-        const std::string wrapped = semantic_wrap_subtitle_text(c.text, wrap_units);
-        std::string line_body = format_karaoke_ass_line(wrapped, c.end - c.start);
-        if (st.bilingual_enabled.value_or(false) && st.bilingual_lines.has_value() && !st.bilingual_lines->empty()) {
-            std::string second;
-            if (auto it = st.bilingual_lines->find(c.text); it != st.bilingual_lines->end()) {
-                second = it->second;
-            } else {
-                std::ostringstream tk;
-                tk << std::fixed << std::setprecision(2) << (c.start + t_start);
-                if (auto it2 = st.bilingual_lines->find(tk.str()); it2 != st.bilingual_lines->end()) {
-                    second = it2->second;
-                }
-            }
-            if (!second.empty()) {
-                line_body += "\\N{\\r\\fs" + std::to_string(sub_font_size) + "\\1c" +
-                             rgba_to_ass_aabbggrr(primary_col) + "}" +
-                             sanitize_ass_dialogue_text(semantic_wrap_subtitle_text(second, wrap_units + 8));
-            }
-        }
-        oss << "Dialogue: 0," << format_ass_ts(c.start) << "," << format_ass_ts(c.end)
-            << ",Default,,0,0,0,," << line_body << "\n";
-    }
-    return oss.str();
-}
+// escape_libavfilter_ass_path & build_ass_from_project_captions live in ffmpeg_ass_and_staging.cpp
 
 // -----------------------------------------------------------------------------
 // FfmpegVideoFilterSession (libavfilter RGBA streaming graph)
@@ -1143,17 +881,18 @@ FfmpegGraphResult run_ffmpeg_filter_graph(const FfmpegGraphRequest& req) {
     args.push_back("-protocol_whitelist");
     args.push_back("file,pipe");
 
+    ScopedAsciiFilterStaging ascii_staging;
     for (const auto& inp : req.inputs) {
         args.push_back("-i");
         args.push_back(inp);
     }
     if (!req.filter_complex.empty()) {
         args.push_back("-filter_complex");
-        args.push_back(req.filter_complex);
+        args.push_back(ascii_staging.rewrite_filter_desc(req.filter_complex));
     }
     if (!req.vf.empty()) {
         args.push_back("-vf");
-        args.push_back(req.vf);
+        args.push_back(ascii_staging.rewrite_filter_desc(req.vf));
     }
     if (!req.af.empty()) {
         args.push_back("-af");

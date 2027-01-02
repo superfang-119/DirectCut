@@ -7,6 +7,7 @@ add_library(directcut_audio STATIC
     src/audio_mastering.cpp
     src/voiceover_recorder.cpp
     src/speech_synthesizer.cpp
+    src/comedy_sfx_synth.cpp
 )
 
 target_include_directories(directcut_audio PUBLIC

@@ -395,6 +395,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 if (!filtered.empty()) item["shows"] = std::move(filtered);
             }
         }
+        if (args.value("envelope", false)) return json_content({{"assets", arr}, {"media", arr}, {"count", arr.size()}});
         return json_content(arr);
     }
 
@@ -402,11 +403,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
     if (name == "import_media") {
         not_in_draft();
         if (!args.contains("paths") || !args["paths"].is_array()) throw ToolError("paths array is required.");
-        struct ImportItem {
-            fs::path path;
-            std::string folder_name;
-            std::string folder_disk_path;
-        };
+        struct ImportItem { fs::path path; std::string folder_name; std::string folder_disk_path; };
         std::vector<ImportItem> files;
         for (const auto& pj : args["paths"]) {
             if (!pj.is_string()) continue;
@@ -531,7 +528,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_media_ai_tools_locked(
                 }
             });
         }
-        nlohmann::json resp = {{"imported", imported}, {"failed", failed}, {"deduplicated", deduplicated}};
+        nlohmann::json resp = {{"assets", imported}, {"imported", imported}, {"failed", failed}, {"deduplicated", deduplicated}};
         if (!created_folders.empty()) resp["created_folders"] = created_folders;
         return json_content(resp);
     }

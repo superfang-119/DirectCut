@@ -77,6 +77,25 @@ bool resolve_ffmpeg_filter_spec(const std::string& spec, const std::string& expe
 /// Escape a filesystem path safely for libavfilter's `ass=filename='...'` option.
 std::string escape_libavfilter_ass_path(const std::string& file_path);
 
+/// RAII staging helper that transparently copies non-ASCII / Windows drive-colon subtitle files
+/// referenced in `ass=` / `subtitles=` filter graphs into a pure-ASCII temp path and cleans up on exit.
+class ScopedAsciiFilterStaging {
+public:
+    ScopedAsciiFilterStaging() = default;
+    ~ScopedAsciiFilterStaging();
+    ScopedAsciiFilterStaging(const ScopedAsciiFilterStaging&) = delete;
+    ScopedAsciiFilterStaging& operator=(const ScopedAsciiFilterStaging&) = delete;
+
+    /// Returns a rewritten filter string with unsafe subtitle paths staged into pure-ASCII temp files.
+    std::string rewrite_filter_desc(const std::string& filter_desc);
+    /// Stage a single local file into a pure-ASCII temp file if needed; returns staged UTF-8 path (or original).
+    std::string stage_file_if_needed(const std::string& local_path);
+    size_t staged_count() const { return staged_paths_.size(); }
+
+private:
+    std::vector<std::string> staged_paths_;
+};
+
 /// Build an ASS subtitle script string from `project.captions` within `[t_start, t_end]`, aligned to zero-based `t - t_start`.
 /// Produces WrapStyle=2, BorderStyle=1 (clean borderless outline+shadow), no random yellow word highlight.
 std::string build_ass_from_project_captions(

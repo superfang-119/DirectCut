@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "product": "DirectCut",
   "version": "3.0.0",
-  "total": 152,
+  "total": 154,
   "groups": [
     "edit",
     "studio",
@@ -133,10 +133,15 @@
       "name": "list_media",
       "title": "List media",
       "category": "media",
-      "description": "Everything in the library: id, name, kind (video, audio, image), length, size, frame rate, what it shows, whether people talk in it, and saved notes.",
+      "description": "Everything in the library: id, name, kind (video, audio, image), length, size, frame rate, what it shows, whether people talk in it, and saved notes. Returns an array by default, or {assets, media, count} when envelope=true.",
       "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "envelope": {
+            "type": "boolean",
+            "description": "When true, returns unified object {assets, media, count} instead of raw array (default false for backward compatibility)."
+          }
+        },
         "required": []
       },
       "annotations": {
@@ -151,7 +156,7 @@
       "name": "import_media",
       "title": "Import media",
       "category": "media",
-      "description": "Adds files or folders to the library.",
+      "description": "Adds files or folders to the library. Returns unified assets array alongside legacy imported array.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -752,7 +757,7 @@
       "name": "set_captions",
       "title": "Set captions",
       "category": "titles_captions",
-      "description": "Adds, styles (31 OFL-safe presets incl. 8 curated packs, 5 motions, 3x3 anchors, pill background, bilingual subtitles, auto-captions), edits, word-fixes or removes speech captions synced to captioned clips. edit_overrides supports stable-ID find_replace, retime, split, merge (disjoint composed styleRanges), update_text, style_words and dry-run with one-step Undo. Plain overrides/edit/cues preserve style/styleRanges/extra fields via room_io conversion, clear styleRanges when text changes and return full overrides; replace/clear_overrides round-trip them losslessly.",
+      "description": "Adds, styles (31 presets, motions, anchors, pill bg, independent bilingual_style, external ass_path), edits (edit_overrides), or removes speech captions with one-step Undo.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -887,77 +892,9 @@
           },
           "edit": {
             "type": "array",
-            "description": "Caption overrides by time (merge by id/time unless clear_overrides/replace; \"\" deletes). Supports style, styleRanges/style_ranges and extra fields; old ranges cleared on text change.",
+            "description": "Caption overrides [{at,text,id?,end?,words?,style?,styleRanges?}]; empty text deletes.",
             "items": {
-              "type": "object",
-              "properties": {
-                "at": {
-                  "type": "number",
-                  "description": "Timeline seconds."
-                },
-                "text": {
-                  "type": "string",
-                  "description": "Replacement text, or empty string to remove."
-                },
-                "id": {
-                  "type": "string",
-                  "description": "Optional stable caption override ID."
-                },
-                "end": {
-                  "type": "number",
-                  "description": "Optional exclusive caption end time in seconds; legacy duration rules apply when omitted."
-                },
-                "words": {
-                  "type": "array",
-                  "description": "Real word timings and local styles in absolute seconds.",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "start": {
-                        "type": "number"
-                      },
-                      "end": {
-                        "type": "number"
-                      },
-                      "text": {
-                        "type": "string"
-                      },
-                      "color": {
-                        "type": "string",
-                        "pattern": "^#[0-9A-Fa-f]{8}$"
-                      },
-                      "fontWeight": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "maximum": 900
-                      },
-                      "fontScale": {
-                        "type": "number",
-                        "minimum": 0.5,
-                        "maximum": 2
-                      }
-                    },
-                    "required": [
-                      "start",
-                      "end",
-                      "text"
-                    ]
-                  }
-                },
-                "style": {
-                  "type": "object"
-                },
-                "styleRanges": {
-                  "type": "array",
-                  "items": {
-                    "type": "object"
-                  }
-                }
-              },
-              "required": [
-                "at",
-                "text"
-              ]
+              "type": "object"
             }
           },
           "fixes": {
@@ -1012,7 +949,7 @@
           },
           "overrides": {
             "type": "array",
-            "description": "Alias of edit: [{at/time, text, id?, end?, style?, styleRanges?, ...extraFields}]. Text change clears old ranges; unchanged/new/replace items keep them.",
+            "description": "Alias of edit: [{at/time,text,id?,end?,words?,style?,styleRanges?}].",
             "items": {
               "type": "object"
             }
@@ -1092,6 +1029,26 @@
           "bilingual_scale": {
             "type": "number",
             "description": "Secondary bilingual line font scale ratio (0.45..0.90, default 0.68)."
+          },
+          "bilingual_style": {
+            "type": "object",
+            "description": "Independent secondary-language subtitle styling: {font_name, size, outline_width, shadow, text_color, outline_color, margin_v, fade_in_ms, fade_out_ms, bold}."
+          },
+          "ass_path": {
+            "type": "string",
+            "description": "Optional external .ass subtitle file path bound directly to libass export (Windows non-ASCII paths are auto-staged safely)."
+          },
+          "margin_v": {
+            "type": "integer",
+            "description": "Optional exact primary subtitle MarginV in pixels for ASS export (0..600)."
+          },
+          "fade_in_ms": {
+            "type": "integer",
+            "description": "Optional caption fade-in duration in ms for ASS/preview rendering (0..2000)."
+          },
+          "fade_out_ms": {
+            "type": "integer",
+            "description": "Optional caption fade-out duration in ms for ASS/preview rendering (0..2000)."
           },
           "shadow": {
             "description": "Boolean or {on,opacity,blur,distance} diffused shadow spec."
@@ -1804,6 +1761,22 @@
           "loudness": {
             "type": "number",
             "description": "Target LUFS (-40..-5, e.g. -14)."
+          },
+          "loudnorm_two_pass": {
+            "type": "boolean",
+            "description": "Enable two-pass linear EBU R128 loudness mastering (default true when loudness is set)."
+          },
+          "bgm_duck_db": {
+            "type": "number",
+            "description": "Optional auto-ducking attenuation in dB (e.g. -12) applied to BGM track under dialogue during export."
+          },
+          "bgm_duck_track": {
+            "type": "string",
+            "description": "Optional BGM audio track name (e.g. A2) to duck under dialogue when bgm_duck_db is set."
+          },
+          "dialogue_track": {
+            "type": "string",
+            "description": "Optional dialogue trigger audio track name (default A1) for auto-ducking."
           },
           "mastering_engine": {
             "type": "string",
@@ -4547,6 +4520,33 @@
           "cut_color_drift_threshold": {
             "type": "number",
             "description": "Max cross-cut RGB Euclidean color drift threshold (default 28.0)."
+          },
+          "max_opening_silence_ms": {
+            "type": "number",
+            "description": "Optional max allowed opening silence in ms (e.g. 80); emits OPENING_SILENCE_EXCESSIVE when exceeded (>0 enables check)."
+          },
+          "check_tail_clip": {
+            "type": "boolean",
+            "description": "Check final 150ms for abrupt speech truncation / tail clipping (default true)."
+          },
+          "check_caption_bounds": {
+            "type": "boolean",
+            "description": "Audit subtitle safe-margin clipping and unexpected multi-line wrapping in lower band (default true)."
+          },
+          "include_caption_midpoint_sheet": {
+            "type": "boolean",
+            "description": "Generate an 8-frame (4x2) QA contact sheet PNG sampled at caption midpoints (default false)."
+          },
+          "caption_midpoint_sheet_path": {
+            "type": "string",
+            "description": "Optional output PNG path for the 8-frame caption midpoint QA contact sheet."
+          },
+          "caption_midpoints": {
+            "type": "array",
+            "description": "Optional explicit timestamps (seconds) for the 8-frame caption midpoint QA contact sheet.",
+            "items": {
+              "type": "number"
+            }
           }
         },
         "required": [
@@ -5669,7 +5669,7 @@
       "name": "sound_library",
       "title": "List, verify or insert built-in AI BGM & SFX audio assets",
       "category": "audio",
-      "description": "Lists all 30 built-in CC0 offline AI BGM tracks & editing SFX (with duration, category & SHA-256), verifies asset integrity, or inserts any sound directly onto an unlocked audio track at start/playhead.",
+      "description": "Lists all 44 built-in CC0 offline BGM & SFX assets (30 core + 14 cartoon comedy SFX), verifies asset integrity, inserts one sound, or batch-places multiple timed SFX onto an independent track (place_batch).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5678,7 +5678,8 @@
             "enum": [
               "list",
               "insert",
-              "verify"
+              "verify",
+              "place_batch"
             ]
           },
           "category": {
@@ -5691,8 +5692,16 @@
               "impact",
               "riser",
               "ui",
-              "ambience"
+              "ambience",
+              "comedy_sfx"
             ]
+          },
+          "placements": {
+            "type": "array",
+            "description": "Batch SFX placements for action='place_batch': [{time, sound_id, gain_db?, duration?, track?}].",
+            "items": {
+              "type": "object"
+            }
           },
           "duration": {
             "type": "number",
@@ -11541,6 +11550,7 @@
               "generate_vertical_plaque",
               "export_dual_versions",
               "generate_covers",
+              "generate_flashcard",
               "export_localized_versions"
             ],
             "description": "Delivery pack operation to run."
@@ -11682,6 +11692,44 @@
             "description": "Optional topic tags included in platform_publish_drafts.json.",
             "items": {
               "type": "string"
+            }
+          },
+          "face_avoidance": {
+            "type": "boolean",
+            "description": "Enable automatic face-detection avoidance when positioning cover titles in generate_covers (default true)."
+          },
+          "cover_style": {
+            "type": "string",
+            "enum": [
+              "classic_plaque",
+              "viral_gradient"
+            ],
+            "description": "Cover visual style: classic_plaque (default) or viral_gradient (bold stroked gradient CJK headline + independent English subline)."
+          },
+          "cover_subtitle_en": {
+            "type": "string",
+            "description": "Optional independent English subtitle rendered on viral_gradient covers."
+          },
+          "flashcard_layout": {
+            "type": "string",
+            "enum": [
+              "1x4",
+              "2x2"
+            ],
+            "description": "Layout for action='generate_flashcard' 1440x1440 comment-pin flashcard PNG (default 1x4)."
+          },
+          "flashcard_times": {
+            "type": "array",
+            "description": "Optional explicit 4 timestamps (seconds) sampled for generate_flashcard.",
+            "items": {
+              "type": "number"
+            }
+          },
+          "flashcard_lines": {
+            "type": "array",
+            "description": "Optional 4 bilingual cue items [{en?, zh?, text?, time?}] for generate_flashcard.",
+            "items": {
+              "type": "object"
             }
           }
         },
@@ -11978,6 +12026,144 @@
         "openWorldHint": false
       },
       "index": 152
+    },
+    {
+      "index": 153,
+      "name": "apply_timeline_blueprint",
+      "title": "Declarative atomic multi-track timeline blueprint + single-source export",
+      "category": "timeline",
+      "group": "edit",
+      "description": "Atomically builds an entire multi-track project (project settings, media imports, V/A/SFX tracks with duck_under, clips, batch comedy/built-in SFX placements, bilingual captions with independent bilingual_style or ass_path) in one MCP call, optionally exporting MP4/MOV/WAV and saving editable .dcut/.room from the exact same timeline.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reset_project": {
+            "type": "boolean",
+            "description": "Start from a clean project before applying blueprint (default true)."
+          },
+          "project": {
+            "type": "object",
+            "description": "Optional project settings: {title?, width?, height?, fps?, subtitle_engine?}."
+          },
+          "media": {
+            "type": "array",
+            "description": "Files to import [{alias?, path} or path string]; aliases can be referenced by clips[].media/asset_id.",
+            "items": {}
+          },
+          "tracks": {
+            "type": "array",
+            "description": "Optional track definitions [{name, kind?, muted?, locked?, duck_under?, duck_db?}].",
+            "items": {
+              "type": "object"
+            }
+          },
+          "clips": {
+            "type": "array",
+            "description": "Timeline clips [{media|asset_id|path, track?, start?, in_sec?, duration?, gain_db?, speed?, volume?, fade_in?, fade_out?, transition_in?, transition_dur?, muted?, blend_mode?}].",
+            "items": {
+              "type": "object"
+            }
+          },
+          "sfx": {
+            "type": "array",
+            "description": "Batch SFX placements [{time, sound_id, gain_db?, duration?, track?}]; defaults to track A3.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "captions": {
+            "type": "object",
+            "description": "Optional caption config: {preset?, size?, position?, margin_v?, fade_in_ms?, fade_out_ms?, font_name?, outline_width?, bilingual_enabled?, bilingual_style?, ass_path?, cues:[{start,end,text,en?,zh?,second?}]}."
+          },
+          "bgm_duck_db": {
+            "type": "number",
+            "description": "Optional auto-ducking attenuation in dB (e.g. -12) wired onto the BGM track under dialogue track."
+          },
+          "save_projects": {
+            "type": "object",
+            "description": "Optional editable project save targets: {dcut_path?, room_path?}."
+          },
+          "export": {
+            "type": "object",
+            "description": "Optional immediate export options: {output_path, format?, codec?, height?, loudness?, loudnorm_two_pass?, subtitle_engine?, quality?, bgm_duck_db?}."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "index": 154,
+      "name": "align_script_to_audio",
+      "title": "Forced-align known bilingual script to audio & auto-trim dialogue edges",
+      "category": "ai",
+      "group": "media",
+      "description": "Aligns a known bilingual script (zero-typo exact text + optional translation) to timeline audio clips or an audio asset using local RMS/VAD speech-activity segmentation (with optional local Qwen3-ForcedAligner enhancement), locking phrase boundaries, writing editable bilingual captions, and optionally frame-trimming redundant head/tail silences with auto close_gaps.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "clip_ids": {
+            "type": "array",
+            "description": "Optional target clip IDs on timeline in order (defaults to dialogue clips on V1/A1).",
+            "items": {
+              "type": "string"
+            }
+          },
+          "asset_id": {
+            "type": "string",
+            "description": "Optional single media asset ID or path to align directly."
+          },
+          "script": {
+            "type": "array",
+            "description": "Known ordered script lines [{text|en, zh|second?, clip_id?, start?, end?} or plain string].",
+            "items": {}
+          },
+          "threshold_db": {
+            "type": "number",
+            "description": "Speech VAD energy threshold in dBFS (default -34.0)."
+          },
+          "min_silence_ms": {
+            "type": "number",
+            "description": "Minimum silence gap separating utterances in ms (default 140)."
+          },
+          "pad_head_ms": {
+            "type": "number",
+            "description": "Natural breath padding kept before first speech onset in ms (default 40)."
+          },
+          "pad_tail_ms": {
+            "type": "number",
+            "description": "Natural breath padding kept after last speech offset in ms (default 80)."
+          },
+          "auto_trim_edges": {
+            "type": "boolean",
+            "description": "When true, trims redundant head/tail silence on each aligned clip and closes timeline gaps (default false)."
+          },
+          "write_captions": {
+            "type": "boolean",
+            "description": "Write aligned cues & bilingual_lines directly to the project caption track (default true)."
+          },
+          "bilingual_style": {
+            "type": "object",
+            "description": "Optional independent secondary-language caption style applied when write_captions=true."
+          },
+          "qwen_aligner_url": {
+            "type": "string",
+            "description": "Optional local Qwen3-ForcedAligner loopback URL (http://127.0.0.1:...) for sub-word precision."
+          }
+        },
+        "required": [
+          "script"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
     }
   ]
 }

@@ -24,6 +24,7 @@ import type {
   SwarmZone
 } from '../shared/desktopContracts'
 import { isClaudeAppDisconnected } from './agentConnect'
+import { resolveOrRecoverMcpSession } from './mcpSessionRecovery'
 import {
   getSharedGpuSerialMutex,
   shouldAcquireLocalGpuLock,
@@ -586,34 +587,21 @@ export class DesktopMcpServer {
     }
 
     const method = typeof parsed?.method === 'string' ? parsed.method : ''
-    let sessionId = typeof headers['mcp-session-id'] === 'string' ? headers['mcp-session-id'] : ''
-    let clientName = 'Agent'
-
-    if (method === 'initialize') {
-      sessionId = randomUUID().toUpperCase()
-      const params = (parsed?.params as Record<string, unknown>) || {}
-      const info = (params.clientInfo as Record<string, unknown>) || {}
-      clientName = clientQuery || normalizeClientName(typeof info.name === 'string' ? info.name : 'Agent')
-      this.clients.set(sessionId, { id: sessionId, name: clientName, lastSeen: Date.now(), calls: 0 })
-      this.pruneClientsIfNeeded()
-    } else if (sessionId) {
-      const existing = this.clients.get(sessionId)
-      if (existing) {
-        existing.lastSeen = Date.now()
-        clientName = clientQuery || existing.name
-        if (clientQuery && existing.name !== clientQuery) existing.name = clientQuery
-      } else if (!draftToken) {
-        clientName = clientQuery || 'Agent'
-        this.clients.set(sessionId, { id: sessionId, name: clientName, lastSeen: Date.now(), calls: 0 })
-        this.pruneClientsIfNeeded()
-      }
-    } else if (clientQuery) {
-      clientName = clientQuery
-    }
-    if (draftToken && clientName === 'Agent') {
-      const owner = this.draftOwners.get(draftToken)
-      if (owner) clientName = owner
-    }
+    const initParams = (parsed?.params as Record<string, unknown>) || {}
+    const initInfo = (initParams.clientInfo as Record<string, unknown>) || {}
+    const resolvedSession = resolveOrRecoverMcpSession({
+      method,
+      headerSessionId: typeof headers['mcp-session-id'] === 'string' ? headers['mcp-session-id'] : '',
+      clientQuery,
+      draftToken,
+      initClientInfoName: typeof initInfo.name === 'string' ? initInfo.name : 'Agent',
+      clients: this.clients,
+      draftOwners: this.draftOwners,
+      normalizeClientName,
+      pruneClientsIfNeeded: () => this.pruneClientsIfNeeded()
+    })
+    let sessionId = resolvedSession.sessionId
+    let clientName = resolvedSession.clientName
 
     let toolName = ''
     let toolArgs: Record<string, unknown> = {}

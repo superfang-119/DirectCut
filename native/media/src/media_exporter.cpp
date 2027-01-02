@@ -2479,11 +2479,15 @@ ExportResult export_project(
     const uint32_t proj_h = even_dim(static_cast<uint32_t>(std::max(16, project.height)));
     const bool needs_upscale = !needs_reframe && options.upscale_fsr1 && (out_w > proj_w || out_h > proj_h);
     const FfmpegCapabilities ff_caps = inspect_ffmpeg_capabilities();
+    const bool wants_ass_auto = project.captions.has_value() && !project.captions->hidden &&
+        ((project.captions->style.bilingual_style.has_value() && !project.captions->style.bilingual_style->empty()) ||
+         (project.captions->style.ass_path.has_value() && !project.captions->style.ass_path->empty()));
+    const bool explicit_native = (!options.subtitle_engine.empty() && options.subtitle_engine == "native");
     const std::string sub_engine = !options.subtitle_engine.empty()
         ? options.subtitle_engine
-        : project.subtitle_render_engine.value_or("native");
+        : project.subtitle_render_engine.value_or(wants_ass_auto ? "ffmpeg_ass" : "native");
     const bool ass_filter_ok = (ff_caps.filters.count("ass") && ff_caps.filters.at("ass"));
-    bool use_ffmpeg_ass = (sub_engine == "ffmpeg_ass") &&
+    bool use_ffmpeg_ass = !explicit_native && (sub_engine == "ffmpeg_ass" || wants_ass_auto) &&
         project.captions.has_value() && !project.captions->hidden && ass_filter_ok;
 
     std::filesystem::path temp_ass_path;
@@ -2506,6 +2510,7 @@ ExportResult export_project(
         }
     }
 
+    ScopedAsciiFilterStaging ass_ascii_staging;
     if (use_ffmpeg_ass) {
         const std::string ass_text = build_ass_from_project_captions(project, out_w, out_h, t_start, t_end);
         if (!ass_text.empty()) {
@@ -2519,7 +2524,8 @@ ExportResult export_project(
                 ofs.write(ass_text.data(), static_cast<std::streamsize>(ass_text.size()));
                 ofs.close();
                 const auto u8s = temp_ass_path.generic_u8string();
-                const std::string ass_utf8(reinterpret_cast<const char*>(u8s.data()), u8s.size());
+                const std::string ass_utf8 = ass_ascii_staging.stage_file_if_needed(
+                    std::string(reinterpret_cast<const char*>(u8s.data()), u8s.size()));
                 const std::string ass_filter = "ass=filename='" + escape_libavfilter_ass_path(ass_utf8) + "'";
                 active_master_vf = active_master_vf.empty() ? ass_filter : (active_master_vf + "," + ass_filter);
             } else {

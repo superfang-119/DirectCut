@@ -9,8 +9,10 @@ add_library(directcut_media STATIC
     src/text_renderer.cpp
     src/shape_renderer.cpp
     src/ffmpeg_filter.cpp
+    src/ffmpeg_ass_and_staging.cpp
     src/media_exporter.cpp
     src/export_qa.cpp
+    src/export_qa_v31.cpp
 )
 
 target_include_directories(directcut_media PUBLIC

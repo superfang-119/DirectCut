@@ -349,7 +349,21 @@ void McpHttpServer::handle_client(intptr_t client_fd) {
     } else if (!session.empty()) {
         std::lock_guard<std::mutex> lk(clients_mu_);
         auto it = session_clients_.find(session);
-        if (it != session_clients_.end()) client_name = it->second;
+        if (it != session_clients_.end()) {
+            client_name = it->second;
+        } else if (draft_tok.empty()) {
+            // Transparent session auto-renewal for stale/post-restart loopback sessions (v3.1.0 DC-F37)
+            if (session_clients_.size() >= 128) session_clients_.erase(session_clients_.begin());
+            session_clients_[session] = client_name;
+        }
+    } else {
+        // Auto-issue a session id for stateless loopback callers so downstream requests stay sticky
+        session = generate_uuid();
+        if (draft_tok.empty()) {
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            if (session_clients_.size() >= 128) session_clients_.erase(session_clients_.begin());
+            session_clients_[session] = client_name;
+        }
     }
 
     auto dispatch = engine_.dispatch_jsonrpc(req_json, client_name, draft_tok, dispatch_opts);

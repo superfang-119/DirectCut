@@ -185,12 +185,12 @@ function verifyPayloads({
     throw new Error('Server initialize missing capabilities.tools.listChanged=true')
   }
   const tCount = toolsAll?.result?.tools?.length || 0
-  if (tCount !== 152) {
-    throw new Error(`Expected 152 MCP tools with groups=all, got ${tCount}`)
+  if (tCount !== 154) {
+    throw new Error(`Expected 154 MCP tools with groups=all, got ${tCount}`)
   }
   const editPackCount = toolsEditPack?.result?.tools?.length || 0
-  if (editPackCount !== 105) {
-    throw new Error(`Expected 105 MCP tools for edit,media,export,system, got ${editPackCount}`)
+  if (editPackCount !== 107) {
+    throw new Error(`Expected 107 MCP tools for edit,media,export,system, got ${editPackCount}`)
   }
   const rList = resources?.result?.resources || []
   if (rList.length !== 9) {
@@ -201,7 +201,7 @@ function verifyPayloads({
     throw new Error('Unexpected content for directcut://skills/editor')
   }
   const groupsJson = JSON.parse(readGroups?.result?.contents?.[0]?.text || '{}')
-  if (groupsJson.total_tools !== 152 || groupsJson.total_aliases !== 14) {
+  if (groupsJson.total_tools !== 154 || groupsJson.total_aliases !== 14) {
     throw new Error(`Unexpected directcut://tools/groups payload: ${JSON.stringify(groupsJson)}`)
   }
   const dirText = readDir?.result?.contents?.[0]?.text || ''
