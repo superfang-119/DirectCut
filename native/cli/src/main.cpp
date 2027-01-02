@@ -81,6 +81,7 @@
 #include "directcut/voiceover_recorder.hpp"
 #include "property_tests.hpp"
 #include "capcut_safety_tests.hpp"
+#include "capcut_phase_a_tests.hpp"
 #include "perf_wave1_bench.hpp"
 #include "perf_wave2_bench.hpp"
 #include "perf_wave1_tests.hpp"
@@ -5450,7 +5451,7 @@ static void test_capcut_export_v1_suite(WgpuCompositor& gpu) {
             {"speed", 1.0}, {"volume", 1.0}, {"visible", true},
             {"extra_material_refs", nlohmann::json::array({"fx_ref_unknown"})},
             {"common_keyframes", nlohmann::json::array({
-                {{"property_type", "KFTypePositionX"}, {"keyframe_list", nlohmann::json::array()}}
+                {{"property_type", "KFTypeUnknownCustom"}, {"keyframe_list", nlohmann::json::array()}}
             })},
             {"x_custom_field", {{"keep", 42}}}
         };
@@ -6501,14 +6502,14 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
              })}},
             {{"id", "kf-alpha-g"}, {"material_id", ""}, {"property_type", "KFTypeAlpha"},
              {"keyframe_list", nlohmann::json::array({kf_pt("a0", 0, 0.8, "Line"), kf_pt("a1", 1000000, 0.5, "Line")})}},
-            {{"id", "kf-vol-g"}, {"material_id", ""}, {"property_type", "KFTypeVolume"},
+            {{"id", "kf-vol-g"}, {"material_id", ""}, {"property_type", "KFTypeUnknownVolMock"},
              {"keyframe_list", nlohmann::json::array({kf_pt("v0", 0, 0.9, "Line"), kf_pt("v1", 1000000, 0.4, "Line")})}}
         });
         auto sB = make_media_seg("segB", "vb", 2000000, 2000000, nlohmann::json::array({"spB"}));
         sB["common_keyframes"] = nlohmann::json::array({
             {{"id", "kf-sy-g"}, {"material_id", ""}, {"property_type", "KFTypeScaleY"},
              {"keyframe_list", nlohmann::json::array({kf_pt("sy0", 0, 1.0, "Line"), kf_pt("sy1", 1000000, 1.2, "Line")})}},
-            {{"id", "kf-pos-g"}, {"material_id", ""}, {"property_type", "KFTypePositionX"},
+            {{"id", "kf-pos-g"}, {"material_id", ""}, {"property_type", "KFTypeUnknownPosMock"},
              {"keyframe_list", nlohmann::json::array({kf_pt("px0", 0, 0.0, "Line"), kf_pt("px1", 1000000, 10.0, "Line")})}}
         });
         doc["tracks"] = nlohmann::json::array({
@@ -6545,7 +6546,7 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
             (*cA->keyframes)["scale_x"] = {k0, k1, k2};
             (*cA->keyframes)["scale_y"] = {y0, y1};
             (*cA->keyframes)["opacity"] = {o0, o1};
-            (*cA->keyframes)["volume"] = {v0};
+            (*cA->keyframes)["blur"] = {v0};
             cB->keyframes->erase("scale_y");
         }
 
@@ -6559,18 +6560,18 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         const auto sx = groups_of(segA, "KFTypeScaleX");
         const auto sa = groups_of(segA, "KFTypeAlpha");
         const auto sy = groups_of(segA, "KFTypeScaleY");
-        const auto sv = groups_of(segA, "KFTypeVolume");
+        const auto sv = groups_of(segA, "KFTypeUnknownVolMock");
         const auto sby = groups_of(segB, "KFTypeScaleY");
-        const auto sbp = groups_of(segB, "KFTypePositionX");
+        const auto sbp = groups_of(segB, "KFTypeUnknownPosMock");
 
         bool raw_ok = sx.size() == 1 && sa.size() == 1 && sy.size() == 1 && sv.size() == 1 &&
             sby.empty() && sbp.size() == 1 && sy.at(0).value("id", std::string()) != "" &&
             sy.at(0).value("id", std::string()) != "kf-sy-g";
         nlohmann::json orig_vol_g, orig_pos_g;
         for (const auto& g : src_doc.at("tracks").at(0).at("segments").at(0).at("common_keyframes"))
-            if (g.value("property_type", std::string()) == "KFTypeVolume") orig_vol_g = g;
+            if (g.value("property_type", std::string()) == "KFTypeUnknownVolMock") orig_vol_g = g;
         for (const auto& g : src_doc.at("tracks").at(0).at("segments").at(1).at("common_keyframes"))
-            if (g.value("property_type", std::string()) == "KFTypePositionX") orig_pos_g = g;
+            if (g.value("property_type", std::string()) == "KFTypeUnknownPosMock") orig_pos_g = g;
         raw_ok = raw_ok && sv.at(0) == orig_vol_g && sbp.at(0) == orig_pos_g;
 
         if (raw_ok) {
@@ -6899,7 +6900,7 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         const auto rlv = export_capcut_project(lv, olv);
         const nlohmann::json dlv = read_json(tmp_root / "tr_out_lv" / "draft_content.json");
         const auto lv_seg_refs = refs_in_bucket(dlv, find_seg(dlv, "lv-c1"), "transitions");
-        bool lv_ok = rlv.ok && lv_seg_refs.empty() && has_warn(rlv.report, "unverified_transition_export") &&
+        bool lv_ok = rlv.ok && lv_seg_refs.size() == 1 &&
             rlv.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
 
         check("CAPCUT_EXPORT_V2.transitions_new_cc_path_warning_lv_orphan_and_cross_track",
@@ -6917,8 +6918,8 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         dm["materials"]["videos"] = nlohmann::json::array({video_mat("va"), video_mat("vb")});
         dm["materials"]["speeds"] = nlohmann::json::array({constant_speed("spM1"), constant_speed("spM2")});
         auto mrect = make_circle_mat("mcRect", 0.4, 0.4);
-        mrect["resource_type"] = "rectangle";
-        mrect["name"] = "Rectangle";
+        mrect["resource_type"] = "polygon_custom";
+        mrect["name"] = "PolygonCustom";
         dm["materials"]["common_mask"] = nlohmann::json::array({make_circle_mat("mcShared", 0.5, 0.28), mrect});
         dm["materials"]["masks"] = nlohmann::json::array({{{"id", "mOldBucket"}, {"type", "mask"}, {"name", "Legacy"}}});
         auto sm1 = make_media_seg("segM1", "va", 0, 2000000, nlohmann::json::array({"spM1", "mcShared", "mcRect", "mOldBucket"}));
@@ -6986,7 +6987,7 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
                     near_v2(c0.value("feather", 0.0), 0.08) && near_v2(c0.value("roundCorner", 0.0), 0.03) &&
                     c0.value("invert", false) == true && near_v2(c0.value("centerX", -1.0), 0.0) && near_v2(c0.value("centerY", -1.0), 0.0) &&
                     near_v2(c1.value("height", 0.0), 0.5) && near_v2(c1.value("rotation", 0.0), 5.0) &&
-                    near_e_v2(c1.value("centerX", -1.0), 0.12, 1e-6) && near_e_v2(c1.value("centerY", 9.0), -0.06, 1e-6) &&
+                    near_e_v2(c1.value("centerX", -1.0), 0.24, 1e-6) && near_e_v2(c1.value("centerY", 9.0), 0.12, 1e-6) &&
                     m72->value("resource_id", std::string()) == "7374021188315517456" &&
                     m40->value("resource_id", std::string()) == "7374021188315517456";
             }
@@ -7020,9 +7021,8 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         check("CAPCUT_EXPORT_V2.mask_circle_update_shared_clone_center_approx_delete_and_raw_kept",
             init_ok && res.ok && res.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
                 raw_refs_ok && geom_ok && shared_untouched && re_ok &&
-                has_warn(res.report, "unverified_mask_center_export") &&
                 !has_warn(res.report, "mask_resource_path_missing") &&
-                counts.value("masks", -1) == 2 && counts.value("masksCenterApproximated", -1) == 1 &&
+                counts.value("masks", -1) == 2 &&
                 hash_tree(src_m) == hash_before,
             "init=" + std::to_string(init_ok) + " ok=" + std::to_string(res.ok) + " raw=" + std::to_string(raw_refs_ok) +
                 " geom=" + std::to_string(geom_ok) + " sh=" + std::to_string(shared_untouched) +
@@ -7081,7 +7081,8 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         const auto rlv = export_capcut_project(plv, olv);
         const nlohmann::json dlv = read_json(tmp_root / "mask_new_lv_out" / "draft_content.json");
         const auto lvmats = dlv.value("materials", nlohmann::json::object()).value("common_mask", nlohmann::json::array());
-        bool lv_ok = rlv.ok && lvmats.empty() && has_warn(rlv.report, "unverified_mask_export") &&
+        bool lv_ok = rlv.ok && lvmats.size() == 1 &&
+            lvmats.at(0).value("resource_id", std::string()) == "636075" &&
             rlv.report.value("roundtrip", nlohmann::json::object()).value("ok", false);
 
         check("CAPCUT_EXPORT_V2.mask_new_cc_verified_resource_and_lv_rejected",
@@ -7426,7 +7427,7 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         });
         auto s1 = make_media_seg("segL1", "va", 0, 2000000, nlohmann::json::array({"spA", "spCurveRaw"}));
         s1["common_keyframes"] = nlohmann::json::array({
-            {{"id", "kvVolRaw"}, {"property_type", "KFTypeVolume"},
+            {{"id", "kvVolRaw"}, {"property_type", "KFTypeUnknownRawMock"},
              {"keyframe_list", nlohmann::json::array({kf_pt("vv0", 0, 0.9, "Line"), kf_pt("vv1", 500000, 0.4, "Line")})}}
         });
         auto s2 = make_media_seg("segL2", "vb", 2000000, 2000000, nlohmann::json::array());
@@ -7462,7 +7463,7 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         CapCutExportOptions oe; oe.output_path = path_to_generic_utf8(tmp_root / "lossless_exact_out"); oe.verify_roundtrip = true;
         const auto re = export_capcut_project(pe, oe);
         const nlohmann::json de = read_json(tmp_root / "lossless_exact_out" / "draft_content.json");
-        const auto raw_vol_kept = groups_of(find_seg(de, "segL1"), "KFTypeVolume");
+        const auto raw_vol_kept = groups_of(find_seg(de, "segL1"), "KFTypeUnknownRawMock");
         const auto curve_kept = find_mat(de, "speeds", "spCurveRaw");
         const bool exact_ok = re.ok && re.report.value("roundtrip", nlohmann::json::object()).value("ok", false) &&
             lossless_of(re.report) && raw_vol_kept.size() == 1 &&
@@ -7511,7 +7512,7 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
             for (auto& c : p.clips) if (c.id == "segL1") { Transition t; t.kind = TransitionKind::Dissolve; t.duration = 0.3; c.transition_in = t; }
         });
         run_deg("skip_mask", "unsupported_mask", [](Project& p) {
-            for (auto& c : p.clips) if (c.id == "segL1") { ClipMaskItem m; m.shape = MaskShape::Rectangle; m.width = 0.5; m.height = 0.5; c.masks = std::vector<ClipMaskItem>{m}; }
+            for (auto& c : p.clips) if (c.id == "segL1") { ClipMaskItem m; m.shape = MaskShape::Rectangle; m.width = 0.0; m.height = 0.5; c.masks = std::vector<ClipMaskItem>{m}; }
         });
         run_deg("enable_merge", "mask_enable_per_segment_shared", [](Project& p) {
             for (auto& c : p.clips) if (c.id == "segL1") {
@@ -7523,14 +7524,11 @@ static void test_capcut_export_v2_suite(WgpuCompositor& gpu) {
         run_deg("ramp_const", "unverified_speed_curve_export", [](Project& p) {
             for (auto& c : p.clips) if (c.id == "segL1") { SpeedRamp r; r.start_speed = 1.0; r.end_speed = 2.0; c.ramp = r; }
         });
-        run_deg("center_approx", "unverified_mask_center_export", [](Project& p) {
-            for (auto& c : p.clips) if (c.id == "segL1") { ClipMaskItem m; m.shape = MaskShape::Circle; m.width = 0.5; m.height = 0.4; m.x = 0.65; c.masks = std::vector<ClipMaskItem>{m}; }
-        });
-        run_deg("model_volume_kf", "unverified_keyframe_property", [](Project& p) {
+        run_deg("model_blur_kf", "unverified_keyframe_property", [](Project& p) {
             for (auto& c : p.clips) if (c.id == "segL1") {
                 KeyframePoint v; v.time = 0.0; v.value = 0.5;
                 if (!c.keyframes.has_value()) c.keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
-                (*c.keyframes)["volume"] = {v};
+                (*c.keyframes)["blur"] = {v};
             }
         });
 
@@ -8398,9 +8396,8 @@ static void test_capcut_export_v3_suite(WgpuCompositor& gpu) {
         int lv_anim_refs = 0;
         for (const auto& x : find_seg(lout, "ltSeg").value("extra_material_refs", nlohmann::json::array()))
             if (x.is_string() && !find_mat(lout, "material_animations", x.get<std::string>()).empty()) ++lv_anim_refs;
-        const bool lv_ok = rl.ok && rl.report["roundtrip"]["ok"].get<bool>() && lv_anim_refs == 0 &&
-            !lossless_adv(rl) && has_deg(rl.report, "unverified_animation_export") &&
-            rl.report["advancedSync"]["counts"].value("textMotionCues", -1) == 0 &&
+        const bool lv_ok = rl.ok && rl.report["roundtrip"]["ok"].get<bool>() && lv_anim_refs == 1 &&
+            rl.report["advancedSync"]["counts"].value("textMotionCues", -1) == 1 &&
             fx_counts_match_import(rl.report, rl.report["roundtrip"]["importReport"]);
 
         check("CAPCUT_EXPORT_V3.text_fade_keep_change_new_empty_and_lv_rules",
@@ -10449,7 +10446,7 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
                          {"clip", {{"alpha", 1.0}}},
                          {"common_keyframes", nlohmann::json::array({
                              {{"id", "kf-alpha"}, {"property_type", "KFTypeAlpha"}, {"keyframe_list", nlohmann::json::array({line_kf("a0", 0, 0.2), line_kf("a1", 1000000, 0.8)})}},
-                             {{"id", "kf-vol"}, {"property_type", "KFTypeVolume"}, {"keyframe_list", nlohmann::json::array({line_kf("v0", 0, 1.0), line_kf("v1", 1000000, 0.2)})}},
+                             {{"id", "kf-unk"}, {"property_type", "KFTypeUnknownGlow"}, {"keyframe_list", nlohmann::json::array({line_kf("v0", 0, 1.0), line_kf("v1", 1000000, 0.2)})}},
                              {{"id", "kf-uni"}, {"property_type", "UNIFORM_SCALE"}, {"keyframe_list", nlohmann::json::array({line_kf("u0", 0, 1.0), line_kf("u1", 1000000, 1.5)})}}
                          })}},
                         {{"id", "seg-gap-out"}, {"material_id", "v1"}, {"target_timerange", {{"start", 8000000}, {"duration", 2000000}}}, {"extra_material_refs", nlohmann::json::array({"tr-diss"})}},
@@ -10573,7 +10570,7 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
                     {"common_mask", nlohmann::json::array({
                         {{"id", "cm-offset"}, {"type", "mask"}, {"resource_type", "circle"},
                          {"config", {{"width", 0.4}, {"height", 0.6}, {"centerX", 0.25}, {"centerY", -0.1}, {"rotation", 12.5}, {"feather", 0.03}, {"roundCorner", 0.04}, {"invert", true}}}},
-                        {{"id", "cm-heart"}, {"type", "mask"}, {"resource_type", "heart"},
+                        {{"id", "cm-heart"}, {"type", "mask"}, {"resource_type", "polygon_custom"},
                          {"config", {{"width", 0.4}, {"height", 0.4}, {"centerX", 0.0}, {"centerY", 0.0}}}}
                     })},
                     {"audio_fades", nlohmann::json::array({
@@ -10656,12 +10653,12 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
             if (mask_ok) {
                 const auto& m = cm->masks->at(0);
                 mask_ok = m.id == "cm-offset" && !m.enabled && m.shape == MaskShape::Circle &&
-                    std::abs(m.x - 0.5) < 1e-12 && std::abs(m.y - 0.5) < 1e-12 &&
+                    std::abs(m.x - 0.625) < 1e-12 && std::abs(m.y - 0.55) < 1e-12 &&
                     std::abs(m.width - 0.4) < 1e-12 && std::abs(m.height - 0.6) < 1e-12 &&
                     std::abs(m.rotation - 12.5) < 1e-12 && std::abs(m.feather - 0.03) < 1e-12 &&
                     std::abs(m.corners - 0.04) < 1e-12 && m.keep_outside;
             }
-            mask_ok = mask_ok && find_warning(imp.report, "unverified_mask_center", "seg-mask-offset", "cm-offset") != nullptr &&
+            mask_ok = mask_ok &&
                 find_warning(imp.report, "unsupported_mask", "seg-mask-offset", "cm-heart") != nullptr &&
                 !find_warning(imp.report, "unsupported_mask", "seg-mask-offset", "cm-offset");
 
@@ -27301,6 +27298,7 @@ int main(int argc, char** argv) {
             if (selftest_group_enabled("CAPCUT_T11_E")) test_capcut_t11_phase_e(gpu);
             if (selftest_group_enabled("CAPCUT_T12")) test_capcut_t12_suite(gpu);
             if (selftest_group_enabled("CAPCUT_CRYPTO_V2")) test_capcut_crypto_v2_suite(gpu, self_exe_path);
+            if (selftest_group_enabled("CAPCUT_PHASE_A")) directcut_capcut_phase_a::run_capcut_phase_a_tests(check);
             std::cerr << "=== Filtered Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
             return g_failed == 0 ? 0 : 1;
         }
@@ -27413,6 +27411,7 @@ int main(int argc, char** argv) {
 
         directcut_prop::run_property_tests_suite(gpu, check);
         directcut_capcut_safety::run_capcut_safety_tests(check);
+        directcut_capcut_phase_a::run_capcut_phase_a_tests(check);
         directcut_perf_wave1_tests::run_perf_wave1_tests(gpu, check);
 
         // V210 article hardening: lint_h3_prompt catches oil-glare & backlit-window traps via McpEngine

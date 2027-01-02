@@ -5,6 +5,7 @@
 #include "directcut/capcut_common.hpp"
 #include "directcut/capcut_crypto.hpp"
 #include "directcut/capcut_effect_registry.hpp"
+#include "directcut/capcut_phase_a.hpp"
 #include "directcut/str_util.hpp"
 #include "capcut_fast_index.hpp"
 
@@ -200,7 +201,10 @@ struct ExpectedFxCheck {
 
 struct ExpectedMaskCheck {
     std::string id;
+    MaskShape shape = MaskShape::Circle;
     bool enabled = true;
+    double x = 0.5;
+    double y = 0.5;
     double width = 0.5;
     double height = 0.5;
     double rotation = 0.0;
@@ -227,6 +231,7 @@ struct ExpectedClipCheck {
     double expected_fade_out = 0.0;
     bool expected_fade_ref = false;
     std::optional<double> model_transition_in_duration;
+    TransitionKind model_transition_in_kind = TransitionKind::Dissolve;
     bool check_speed_material = false;
     bool expect_constant_speed_mat = true;
     double expected_speed_mat_value = 1.0;
@@ -573,9 +578,6 @@ void sync_segment_speed_refs(nlohmann::json& seg, double new_speed, const std::s
     seg["extra_material_refs"] = new_refs;
 }
 
-const std::string kCcDissolveResId = "6724846004274729480";
-const std::string kCcCircleMaskResId = "7374021188315517456";
-
 bool has_finite_num(const nlohmann::json& obj, const char* key, double& out) {
     if (!obj.is_object()) return false;
     auto it = obj.find(key);
@@ -597,23 +599,9 @@ const nlohmann::json* find_material_json(const nlohmann::json& materials_obj, co
     return capcut_fast::fast_find_material_json(materials_obj, bucket, id);
 }
 
-bool is_cc_dissolve_identity(const nlohmann::json& m) {
-    return m.is_object() && string_field(m, "type") == "transition" &&
-        string_field(m, "name") == "Dissolve" &&
-        string_field(m, "effect_id") == kCcDissolveResId &&
-        string_field(m, "resource_id") == kCcDissolveResId;
-}
-
 bool has_valid_dissolve_duration(const nlohmann::json& m) {
     double d = 0.0;
     return has_finite_num(m, "duration", d) && d > 0.0 && std::isfinite(d / 1000000.0);
-}
-
-bool is_circle_common_mask(const nlohmann::json* m) {
-    if (!m || !m->is_object() || string_field(*m, "resource_type") != "circle") return false;
-    const auto& cfg = object_field_or_empty(*m, "config");
-    double w = 0.0, h = 0.0;
-    return has_finite_num(cfg, "width", w) && w > 0.0 && has_finite_num(cfg, "height", h) && h > 0.0;
 }
 
 bool is_fade_valid_type0(const nlohmann::json* f, double seg_dur_sec) {
@@ -662,11 +650,13 @@ struct BuiltKfGroup {
     std::vector<KeyframePoint> expected;
 };
 
-BuiltKfGroup build_keyframe_group_json(const std::string& prop_key, const std::string& ptype,
+BuiltKfGroup build_keyframe_group_json(const capcut::KeyframePropMapping& mapping,
                                        const std::vector<KeyframePoint>& track,
                                        const nlohmann::json& orig_groups, const std::string& seg_id,
                                        nlohmann::json& warnings, size_t& linear_fallbacks,
                                        nlohmann::json& intentional_degradations) {
+    const std::string prop_key = mapping.dc_prop;
+    const std::string ptype = mapping.cc_type;
     BuiltKfGroup out;
     const nlohmann::json* src_group = nullptr;
     for (const auto& g : orig_groups) {
@@ -711,14 +701,16 @@ BuiltKfGroup build_keyframe_group_json(const std::string& prop_key, const std::s
     const size_t n = uniq.size();
     std::vector<std::array<double, 2>> lc(n, {0.0, 0.0}), rc(n, {0.0, 0.0});
     std::vector<std::string> ctype(n, "Line");
+    std::vector<double> cc_vals(n, 0.0);
     for (size_t i = 0; i < n; ++i) {
         if (i < orig_list.size() && orig_list.at(i).is_object()) {
             lc[i] = safe_control_xy(orig_list.at(i), "left_control");
             rc[i] = safe_control_xy(orig_list.at(i), "right_control");
         }
+        cc_vals[i] = capcut::keyframe_value_to_capcut(mapping, uniq[i].value);
         KeyframePoint exp;
         exp.time = capcut::microseconds_to_seconds(static_cast<double>(uniq[i].time_us));
-        exp.value = uniq[i].value;
+        exp.value = capcut::keyframe_value_from_capcut(mapping, cc_vals[i]);
         exp.easing = "linear";
         out.expected.push_back(std::move(exp));
     }
@@ -727,9 +719,9 @@ BuiltKfGroup build_keyframe_group_json(const std::string& prop_key, const std::s
         const KeyframePoint& a = *uniq[i].src;
         const KeyframePoint& b = *uniq[i + 1].src;
         const double dt_us = static_cast<double>(uniq[i + 1].time_us - uniq[i].time_us);
-        const double dv = uniq[i + 1].value - uniq[i].value;
+        const double dv = cc_vals[i + 1] - cc_vals[i];
         if (a.easing == "bezier") {
-            bool ok = a.handle_out.has_value() && b.handle_in.has_value();
+            bool ok = !mapping.is_volume_db && a.handle_out.has_value() && b.handle_in.has_value();
             double ho_x = 0.0, ho_y = 0.0, hi_x = 0.0, hi_y = 0.0;
             if (ok) {
                 ho_x = (*a.handle_out)[0]; ho_y = (*a.handle_out)[1];
@@ -754,7 +746,7 @@ BuiltKfGroup build_keyframe_group_json(const std::string& prop_key, const std::s
             } else {
                 ++linear_fallbacks;
                 push_degradation(intentional_degradations, "keyframe_curve_linear_fallback", "common_keyframes", seg_id,
-                    "Bezier segment degraded to Line for " + prop_key + " due to invalid handle/value/time constraints.");
+                    "Bezier segment degraded to Line for " + prop_key + " due to invalid handle/value/time or log-domain volume constraints.");
                 capcut::append_warning(warnings, "keyframe_curve_linear_fallback",
                     "Bezier keyframe segment degraded to Line because handle/value/time constraints failed (no NaN emitted).",
                     seg_id, "common_keyframes", prop_key);
@@ -776,7 +768,7 @@ BuiltKfGroup build_keyframe_group_json(const std::string& prop_key, const std::s
             : nlohmann::json{{"id", generate_uuid()}, {"string_value", ""}, {"graphID", ""}};
         if (string_field(item, "id").empty()) item["id"] = generate_uuid();
         item["time_offset"] = uniq[i].time_us;
-        item["values"] = nlohmann::json::array({uniq[i].value});
+        item["values"] = nlohmann::json::array({cc_vals[i]});
         item["curveType"] = ctype[i];
         item["left_control"] = {{"x", lc[i][0]}, {"y", lc[i][1]}};
         item["right_control"] = {{"x", rc[i][0]}, {"y", rc[i][1]}};
@@ -792,37 +784,20 @@ BuiltKfGroup build_keyframe_group_json(const std::string& prop_key, const std::s
 ExpectedMaskCheck expected_mask_from_config(const nlohmann::json& mat, const std::string& mat_id, bool enabled) {
     ExpectedMaskCheck e;
     e.id = mat_id;
+    e.shape = capcut::parse_capcut_common_mask_shape(mat).value_or(MaskShape::Circle);
     e.enabled = enabled;
     const auto& cfg = object_field_or_empty(mat, "config");
-    e.width = number_field(cfg, "width", 0.5);
-    e.height = number_field(cfg, "height", 0.5);
+    const double w = number_field(cfg, "width", 0.5);
+    const double h = number_field(cfg, "height", 0.5);
+    e.width = w > 0.0 ? w : 0.5;
+    e.height = h > 0.0 ? h : 0.5;
+    e.x = capcut::mask_center_x_from_capcut(number_field(cfg, "centerX", 0.0));
+    e.y = capcut::mask_center_y_from_capcut(number_field(cfg, "centerY", 0.0));
     e.rotation = number_field(cfg, "rotation", 0.0);
     e.feather = std::max(0.0, number_field(cfg, "feather", 0.0));
     e.corners = std::max(0.0, number_field(cfg, "roundCorner", 0.0));
     e.keep_outside = bool_field(cfg, "invert", false);
     return e;
-}
-
-bool write_circle_mask_config(nlohmann::json& mat, const ClipMaskItem& item) {
-    nlohmann::json cfg = object_field_or_empty(mat, "config");
-    if (!cfg.is_object()) cfg = nlohmann::json::object();
-    cfg["width"] = item.width;
-    cfg["height"] = item.height;
-    cfg["rotation"] = std::isfinite(item.rotation) ? item.rotation : 0.0;
-    cfg["feather"] = std::max(0.0, std::isfinite(item.feather) ? item.feather : 0.0);
-    cfg["roundCorner"] = std::max(0.0, std::isfinite(item.corners) ? item.corners : 0.0);
-    cfg["invert"] = item.keep_outside;
-    bool approx = !(std::isfinite(item.x) && std::isfinite(item.y) &&
-        std::abs(item.x - 0.5) <= 1e-9 && std::abs(item.y - 0.5) <= 1e-9);
-    if (!approx) {
-        cfg["centerX"] = 0.0;
-        cfg["centerY"] = 0.0;
-    } else {
-        cfg["centerX"] = (std::isfinite(item.x) ? item.x : 0.5) - 0.5;
-        cfg["centerY"] = (std::isfinite(item.y) ? item.y : 0.5) - 0.5;
-    }
-    mat["config"] = std::move(cfg);
-    return approx;
 }
 
 struct SimClip {
@@ -873,14 +848,14 @@ std::vector<SimClip> collect_sim_media_clips(const nlohmann::json& document,
             clips.push_back({string_field(s, "id"), track_key, track_id_str, is_audio, start_sec, dur_sec, start_sec + dur_sec});
             (is_audio ? a_keys : v_keys).insert(track_key);
 
-            if (variant != "cc") continue;
+            if (variant != "cc" && variant != "lv") continue;
             std::set<std::string> handled;
             for (const auto& r : array_field_or_empty(s, "extra_material_refs")) {
                 if (!r.is_string()) continue;
                 const std::string rid = r.get<std::string>();
                 if (rid.empty() || !handled.insert(rid).second) continue;
                 const nlohmann::json* tm = find_material_json(mats, "transitions", rid);
-                if (tm && is_cc_dissolve_identity(*tm) && has_valid_dissolve_duration(*tm)) {
+                if (tm && capcut::is_verified_capcut_transition(variant, *tm) && has_valid_dissolve_duration(*tm)) {
                     SimPending p;
                     p.out_idx = clip_idx; p.track_key = track_key; p.track_id_str = track_id_str;
                     p.is_audio = is_audio; p.out_end_sec = start_sec + dur_sec; p.mat_id = rid;
@@ -924,7 +899,7 @@ void compute_original_mapped_transitions(const nlohmann::json& src_doc, const st
                                          std::map<std::string, std::string>& out_mat_by_target_ptr) {
     out_mat_by_out_ptr.clear();
     out_mat_by_target_ptr.clear();
-    if (src_variant != "cc" || !src_doc.is_object()) return;
+    if ((src_variant != "cc" && src_variant != "lv") || !src_doc.is_object()) return;
     const auto& mats = object_field_or_empty(src_doc, "materials");
     struct SrcClip { std::string ptr, track_key, track_id_str; bool is_audio = false; double start = 0, end = 0; };
     std::vector<SrcClip> clips;
@@ -958,7 +933,7 @@ void compute_original_mapped_transitions(const nlohmann::json& src_doc, const st
                 const std::string rid = r.get<std::string>();
                 if (rid.empty() || !handled.insert(rid).second) continue;
                 const nlohmann::json* tm = find_material_json(mats, "transitions", rid);
-                if (tm && is_cc_dissolve_identity(*tm) && has_valid_dissolve_duration(*tm)) {
+                if (tm && capcut::is_verified_capcut_transition(src_variant, *tm) && has_valid_dissolve_duration(*tm)) {
                     pending.push_back({ptr, rid, cidx, track_key, track_id_str, is_audio, start_sec + dur_sec});
                 }
             }
@@ -1167,7 +1142,7 @@ TextAnimSimResult simulate_reimport_text(const nlohmann::json& document) {
     TextAnimSimResult res;
     const auto& mats = object_field_or_empty(document, "materials");
     const std::string variant = capcut::variant_from_platform(document);
-    if (variant != "cc") return res;
+    if (variant != "cc" && variant != "lv") return res;
     for (const auto& track : array_field_or_empty(document, "tracks")) {
         if (!track.is_object() || to_lower_ascii(string_field(track, "type")) != "text") continue;
         for (const auto& s : array_field_or_empty(track, "segments")) {
@@ -1338,7 +1313,7 @@ bool compare_roundtrip(const Project& source, const Project& reimported,
         if (rc.keyframes.has_value()) {
             for (const auto& kv : *rc.keyframes) {
                 if (!kv.second.empty()) ++rc_kf_track_count;
-                if (kv.first == "scale_x" || kv.first == "scale_y" || kv.first == "opacity") {
+                if (capcut::is_supported_dc_keyframe_prop(kv.first)) {
                     if (!kv.second.empty()) act_kf[kv.first] = kv.second;
                 }
             }
@@ -1360,7 +1335,7 @@ bool compare_roundtrip(const Project& source, const Project& reimported,
         const bool exp_has_t = ec.model_transition_in_duration.has_value();
         bool clip_trans_ok = rc.transition_in.has_value() == exp_has_t;
         if (rc.transition_in.has_value() && exp_has_t) {
-            clip_trans_ok = rc.transition_in->kind == TransitionKind::Dissolve &&
+            clip_trans_ok = rc.transition_in->kind == ec.model_transition_in_kind &&
                 std::abs(rc.transition_in->duration - *ec.model_transition_in_duration) <= 1e-4;
         }
         if (exp_has_t) ++exp_trans_count;
@@ -1378,10 +1353,10 @@ bool compare_roundtrip(const Project& source, const Project& reimported,
             for (size_t mi = 0; mi < ec.expected_masks.size(); ++mi) {
                 const auto& e = ec.expected_masks[mi];
                 const auto& a = am[mi];
-                if (a.id != e.id || a.enabled != e.enabled || a.keep_outside != e.keep_outside ||
+                if (a.id != e.id || a.shape != e.shape || a.enabled != e.enabled || a.keep_outside != e.keep_outside ||
                     std::abs(a.width - e.width) > 1e-4 || std::abs(a.height - e.height) > 1e-4 ||
                     std::abs(a.rotation - e.rotation) > 1e-4 || std::abs(a.feather - e.feather) > 1e-4 ||
-                    std::abs(a.corners - e.corners) > 1e-4 || std::abs(a.x - 0.5) > 1e-6 || std::abs(a.y - 0.5) > 1e-6) {
+                    std::abs(a.corners - e.corners) > 1e-4 || std::abs(a.x - e.x) > 1e-4 || std::abs(a.y - e.y) > 1e-4) {
                     clip_mask_ok = false;
                     break;
                 }
@@ -2503,10 +2478,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             return tracks_json.at(rec.track_index).at("segments").at(rec.seg_index);
         };
 
-        // 1. Public keyframes + Bezier inverse handles.
-        const std::vector<std::pair<std::string, std::string>> kf_props = {
-            {"scale_x", "KFTypeScaleX"}, {"scale_y", "KFTypeScaleY"}, {"opacity", "KFTypeAlpha"}
-        };
+        // 1. Public keyframes (all 7 properties) + Bezier inverse handles & volume dB<->linear conversion.
         for (const auto& rec : emitted_media) {
             nlohmann::json& seg = seg_at(rec);
             const Clip& c = project.clips[rec.clip_index];
@@ -2516,7 +2488,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             for (const auto& g : orig_groups) {
                 if (g.is_object()) {
                     const std::string p = string_field(g, "property_type");
-                    if (p == "KFTypeScaleX" || p == "KFTypeScaleY" || p == "KFTypeAlpha") ++orig_kf_supported_here;
+                    if (capcut::is_supported_cc_keyframe_type(p) || p == "UNIFORM_SCALE") ++orig_kf_supported_here;
                 }
             }
             orig_kf_cnt_by_seg[rec.segment_id] = orig_kf_supported_here;
@@ -2524,7 +2496,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             std::map<std::string, std::vector<KeyframePoint>> exp_kf;
             for (const auto& g : orig_groups) {
                 const std::string pt = g.is_object() ? string_field(g, "property_type") : std::string();
-                if (pt == "KFTypeScaleX" || pt == "KFTypeScaleY" || pt == "KFTypeAlpha") {
+                if (capcut::is_supported_cc_keyframe_type(pt) || pt == "UNIFORM_SCALE") {
                     continue;
                 }
                 out_groups.push_back(g);
@@ -2536,27 +2508,25 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 }
             }
             size_t linear_fallbacks = 0;
-            for (const auto& pr : kf_props) {
+            for (const auto& mapping : capcut::supported_keyframe_mappings()) {
                 if (!c.keyframes.has_value()) continue;
-                auto it = c.keyframes->find(pr.first);
+                auto it = c.keyframes->find(mapping.dc_prop);
                 if (it == c.keyframes->end() || it->second.empty()) continue;
-                auto built = build_keyframe_group_json(pr.first, pr.second, it->second, orig_groups,
+                auto built = build_keyframe_group_json(mapping, it->second, orig_groups,
                                                        rec.segment_id, warnings, linear_fallbacks,
                                                        intentional_degradations);
                 if (built.valid) {
                     out_groups.push_back(std::move(built.group));
-                    exp_kf[pr.first] = std::move(built.expected);
+                    exp_kf[mapping.dc_prop] = std::move(built.expected);
                 }
             }
             if (c.keyframes.has_value()) {
                 for (const auto& kv : *c.keyframes) {
-                    if (kv.first == "scale_x" || kv.first == "scale_y" || kv.first == "opacity") continue;
+                    if (capcut::is_supported_dc_keyframe_prop(kv.first)) continue;
                     if (kv.second.empty()) continue;
-                    const std::string msg = kv.first == "volume"
-                        ? "volume keyframes were not exported: linear gain values are never converted into dB KFTypeVolume."
-                        : "Clip keyframe property is outside verified CapCut export mapping and was not written: " + kv.first;
-                    capcut::append_warning(warnings, "unverified_keyframe_property", msg,
-                                           rec.segment_id, "common_keyframes", kv.first, "warning", false);
+                    capcut::append_warning(warnings, "unverified_keyframe_property",
+                        "Clip keyframe property is outside verified CapCut export mapping and was not written: " + kv.first,
+                        rec.segment_id, "common_keyframes", kv.first, "warning", false);
                     mark_advanced_degradation("unverified_keyframe_property", "common_keyframes", rec.segment_id,
                         "Model keyframe property skipped on export (not lossless for model property): " + kv.first);
                 }
@@ -2776,7 +2746,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             }
         }
 
-        // 4. Circle masks in common_mask; non-circle and other buckets preserved verbatim.
+        // 4. All 6 common_mask shapes (Circle/Rectangle/Linear/Mirror/Heart/Star) on lv & cc; unknown masks preserved verbatim.
         for (const auto& rec : emitted_media) {
             nlohmann::json& seg = seg_at(rec);
             const Clip& c = project.clips[rec.clip_index];
@@ -2787,7 +2757,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 if (!r.is_string()) continue;
                 const std::string rid = r.get<std::string>();
                 if (rid.empty() || !seen_refs.insert(rid).second) continue;
-                if (is_circle_common_mask(find_material_json(src_materials_snapshot, "common_mask", rid))) {
+                if (capcut::is_supported_common_mask_material(find_material_json(src_materials_snapshot, "common_mask", rid))) {
                     orig_mapped_ids.push_back(rid);
                     orig_mapped_set.insert(rid);
                 }
@@ -2799,20 +2769,14 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             std::vector<std::string> new_ref_ids;
             const std::vector<ClipMaskItem> cur_items = c.masks.value_or(std::vector<ClipMaskItem>{});
             for (const auto& item : cur_items) {
-                if (item.shape != MaskShape::Circle) {
+                const bool geom_invalid = item.shape == MaskShape::Linear
+                    ? (!std::isfinite(item.width) || item.width < 0.0 || !std::isfinite(item.height) || item.height < 0.0)
+                    : (!std::isfinite(item.width) || item.width <= 0.0 || !std::isfinite(item.height) || item.height <= 0.0);
+                if (geom_invalid) {
                     mark_advanced_degradation("unsupported_mask", "common_mask", rec.segment_id,
-                        "Non-circle model mask skipped on export (not represented).");
+                        "Invalid mask geometry rejected on export.");
                     capcut::append_warning(warnings, "unsupported_mask",
-                        "Only Circle masks are synced to common_mask on export; non-circle model mask skipped and raw source masks preserved.",
-                        rec.segment_id, "common_mask", item.id);
-                    ++adv_counts["masksSkipped"];
-                    continue;
-                }
-                if (!std::isfinite(item.width) || item.width <= 0.0 || !std::isfinite(item.height) || item.height <= 0.0) {
-                    mark_advanced_degradation("unsupported_mask", "common_mask", rec.segment_id,
-                        "Invalid circle mask geometry rejected on export.");
-                    capcut::append_warning(warnings, "unsupported_mask",
-                        "Circle mask width/height must be finite positive numbers; invalid model mask rejected with warning.",
+                        "Mask width/height must be finite positive numbers; invalid model mask rejected with warning.",
                         rec.segment_id, "common_mask", item.id);
                     ++adv_counts["masksSkipped"];
                     continue;
@@ -2823,74 +2787,48 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                     auto mi = find_material_index("common_mask", item.id);
                     if (mi.has_value()) {
                         std::string mat_id_use;
-                        nlohmann::json mat;
-                        bool approx = false;
+                        nlohmann::json mat = document["materials"]["common_mask"].at(*mi);
+                        if (capcut::parse_capcut_common_mask_shape(mat) != item.shape) {
+                            capcut::fill_common_mask_identity(mat, item.shape, variant);
+                        }
+                        capcut::write_common_mask_config(mat, item);
                         if (orig_ref_occurrences[item.id] <= 1 && !global_used_mask_mat_ids.count(item.id)) {
                             mat_id_use = item.id;
-                            mat = document["materials"]["common_mask"].at(*mi);
-                            approx = write_circle_mask_config(mat, item);
                             document["materials"]["common_mask"].at(*mi) = mat;
                         } else {
-                            mat = document["materials"]["common_mask"].at(*mi);
                             mat_id_use = unique_material_id("common_mask", "");
                             mat["id"] = mat_id_use;
-                            approx = write_circle_mask_config(mat, item);
                             document["materials"]["common_mask"].push_back(mat);
                         }
                         global_used_mask_mat_ids.insert(mat_id_use);
                         used_local_orig.insert(item.id);
-                        if (approx) {
-                            ++adv_counts["masksCenterApproximated"];
-                            mark_advanced_degradation("unverified_mask_center_export", "common_mask", rec.segment_id,
-                                "Mask center approximated as normalized offset (x-0.5, y-0.5); reimport center is (0.5, 0.5), not exact.");
-                            capcut::append_warning(warnings, "unverified_mask_center_export",
-                                "DirectCut mask center is not (0.5,0.5); source centerX/centerY unit is unverified. Wrote explicit normalized-offset approximation (x-0.5, y-0.5), which is approximate and not exact.",
-                                rec.segment_id, "common_mask", mat_id_use, "warning", false);
-                        }
                         exp_list.push_back(expected_mask_from_config(mat, mat_id_use, item.enabled));
                         new_ref_ids.push_back(mat_id_use);
                         continue;
                     }
                 }
 
-                // New Circle mask: only verified cc resource_id is created; lv is never guessed.
-                if (variant != "cc") {
+                if (variant != "cc" && variant != "lv") {
                     mark_advanced_degradation("unverified_mask_export", "common_mask", rec.segment_id,
-                        "New Circle mask skipped on non-cc variant (model mask not exported).");
+                        "New mask skipped on unknown variant.");
                     capcut::append_warning(warnings, "unverified_mask_export",
-                        "New Circle mask creation requires verified cc resource_id/path; non-cc variant does not guess and skips new mask ref.",
+                        "New mask creation requires lv or cc variant; skipped without guessing.",
                         rec.segment_id, "common_mask", item.id, "warning", false);
                     ++adv_counts["masksSkipped"];
                     continue;
                 }
-                nlohmann::json mat;
+                nlohmann::json mat = nlohmann::json::object();
                 for (const auto& cand : array_field_or_empty(src_materials_snapshot, "common_mask")) {
-                    if (is_circle_common_mask(&cand)) { mat = cand; break; }
-                }
-                if (!mat.is_object() || mat.empty()) {
-                    mat = {{"type", "mask"}, {"name", "Circle"}, {"platform", "all"}, {"category", "video"}};
+                    if (capcut::parse_capcut_common_mask_shape(cand) == item.shape) { mat = cand; break; }
                 }
                 const std::string mat_id_use = unique_material_id("common_mask", "");
                 mat["id"] = mat_id_use;
-                mat["type"] = "mask";
-                mat["name"] = "Circle";
-                mat["resource_type"] = "circle";
-                mat["resource_id"] = kCcCircleMaskResId;
+                capcut::fill_common_mask_identity(mat, item.shape, variant);
                 if (!mat.contains("constant_material_id")) mat["constant_material_id"] = generate_uuid();
-                if (!mat.contains("platform") || !mat.at("platform").is_string()) mat["platform"] = "all";
-                if (!mat.contains("path")) mat["path"] = "";
-                const bool approx = write_circle_mask_config(mat, item);
+                capcut::write_common_mask_config(mat, item);
                 if (string_field(mat, "path").empty()) {
                     capcut::append_warning(warnings, "mask_resource_path_missing",
-                        "New common_mask Circle material has no verified resource cache path; path left empty instead of fabricating one.",
-                        rec.segment_id, "common_mask", mat_id_use, "warning", false);
-                }
-                if (approx) {
-                    ++adv_counts["masksCenterApproximated"];
-                    mark_advanced_degradation("unverified_mask_center_export", "common_mask", rec.segment_id,
-                        "Mask center approximated as normalized offset (x-0.5, y-0.5); reimport center is (0.5, 0.5), not exact.");
-                    capcut::append_warning(warnings, "unverified_mask_center_export",
-                        "DirectCut mask center is not (0.5,0.5); source centerX/centerY unit is unverified. Wrote explicit normalized-offset approximation (x-0.5, y-0.5), which is approximate and not exact.",
+                        "New common_mask material has no verified resource cache path; path left empty instead of fabricating one.",
                         rec.segment_id, "common_mask", mat_id_use, "warning", false);
                 }
                 document["materials"]["common_mask"].push_back(mat);
@@ -2956,20 +2894,12 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             const Transition& ti = *c.transition_in;
             ExpectedClipCheck& ec = expected_clips[rec.expected_index];
 
-            if (variant != "cc") {
-                mark_advanced_degradation("unverified_transition_export", "transitions", rec.segment_id,
-                    "Model transition_in skipped on non-cc variant.");
-                capcut::append_warning(warnings, "unverified_transition_export",
-                    "Transition export is only verified for cc Dissolve; non-cc variant transition_in was not mapped.",
-                    rec.segment_id, "transitions", "", "warning", false);
-                ++adv_counts["transitionsSkipped"];
-                continue;
-            }
-            if (ti.kind != TransitionKind::Dissolve) {
+            const capcut::CapCutEffectRegistryEntry* tr_reg = capcut::find_capcut_transition_entry_for_kind(variant, ti.kind);
+            if (!tr_reg) {
                 mark_advanced_degradation("unsupported_transition", "transitions", rec.segment_id,
-                    "Non-Dissolve transition_in kind skipped (not exported).");
+                    "transition_in kind has no registered CapCut/JianYing transition mapping for variant '" + variant + "'.");
                 capcut::append_warning(warnings, "unsupported_transition",
-                    "transition_in kind is not verified Dissolve; old mapped transition ref removed and kind not guessed.",
+                    "transition_in kind is not registered for variant '" + variant + "'; old mapped transition ref removed and kind not guessed.",
                     rec.segment_id, "transitions");
                 ++adv_counts["transitionsSkipped"];
                 continue;
@@ -2979,7 +2909,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 mark_advanced_degradation("unsupported_transition", "transitions", rec.segment_id,
                     "Invalid transition_in duration skipped.");
                 capcut::append_warning(warnings, "unsupported_transition",
-                    "Dissolve transition_in duration must be finite and positive; skipped without guessing.",
+                    "transition_in duration must be finite and positive; skipped without guessing.",
                     rec.segment_id, "transitions");
                 ++adv_counts["transitionsSkipped"];
                 continue;
@@ -2992,7 +2922,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 mark_advanced_degradation("unsupported_transition", "transitions", rec.segment_id,
                     "No contiguous adjacent previous clip on same source track; transition skipped.");
                 capcut::append_warning(warnings, "unsupported_transition",
-                    "Dissolve transition_in has no adjacent previous clip on the same source track; gap/cross-track transition not guessed.",
+                    "transition_in has no adjacent previous clip on the same source track; gap/cross-track transition not guessed.",
                     rec.segment_id, "transitions");
                 ++adv_counts["transitionsSkipped"];
                 continue;
@@ -3008,19 +2938,19 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             }
 
             nlohmann::json& prev_seg = seg_at(emitted_media[best_ri]);
-            std::vector<std::string> existing_dissolve_refs;
+            std::vector<std::string> existing_tr_refs;
             std::set<std::string> seen_prev_refs;
             for (const auto& r : array_field_or_empty(prev_seg, "extra_material_refs")) {
                 if (!r.is_string()) continue;
                 const std::string rid = r.get<std::string>();
                 if (rid.empty() || !seen_prev_refs.insert(rid).second) continue;
                 const nlohmann::json* m = find_material_json(document["materials"], "transitions", rid);
-                if (m && is_cc_dissolve_identity(*m)) existing_dissolve_refs.push_back(rid);
+                if (m && capcut::is_verified_capcut_transition(variant, *m)) existing_tr_refs.push_back(rid);
             }
-            std::set<std::string> existing_set(existing_dissolve_refs.begin(), existing_dissolve_refs.end());
+            std::set<std::string> existing_set(existing_tr_refs.begin(), existing_tr_refs.end());
 
             std::string reuse_cand;
-            if (!existing_dissolve_refs.empty()) reuse_cand = existing_dissolve_refs.front();
+            if (!existing_tr_refs.empty()) reuse_cand = existing_tr_refs.front();
             else if (removed_orig_mat_by_rec.count(best_ri)) reuse_cand = removed_orig_mat_by_rec[best_ri];
 
             std::string mat_id_use;
@@ -3029,6 +2959,9 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 if (mi.has_value()) {
                     mat_id_use = reuse_cand;
                     nlohmann::json mat = document["materials"]["transitions"].at(*mi);
+                    mat["name"] = tr_reg->name;
+                    mat["effect_id"] = tr_reg->effect_id;
+                    mat["resource_id"] = tr_reg->resource_id;
                     mat["duration"] = dur_us;
                     document["materials"]["transitions"].at(*mi) = std::move(mat);
                 }
@@ -3041,20 +2974,20 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 }
                 if (!mat.is_object() || mat.empty()) {
                     for (const auto& cand : array_field_or_empty(document["materials"], "transitions")) {
-                        if (is_cc_dissolve_identity(cand)) { mat = cand; break; }
+                        if (cand.is_object() && string_field(cand, "effect_id") == tr_reg->effect_id &&
+                            string_field(cand, "resource_id") == tr_reg->resource_id) { mat = cand; break; }
                     }
                 }
                 if (!mat.is_object() || mat.empty()) {
-                    mat = {{"type", "transition"}, {"name", "Dissolve"}, {"platform", "all"},
-                           {"is_overlap", false}, {"source_platform", 1}};
+                    mat = {{"type", "transition"}, {"platform", "all"}, {"is_overlap", false}, {"source_platform", 1}};
                 }
                 mat_id_use = unique_material_id("transitions", "");
                 mat["id"] = mat_id_use;
                 mat["type"] = "transition";
-                mat["name"] = "Dissolve";
-                mat["effect_id"] = kCcDissolveResId;
-                mat["resource_id"] = kCcDissolveResId;
-                if (!mat.contains("third_resource_id")) mat["third_resource_id"] = kCcDissolveResId;
+                mat["name"] = tr_reg->name;
+                mat["effect_id"] = tr_reg->effect_id;
+                mat["resource_id"] = tr_reg->resource_id;
+                if (!mat.contains("third_resource_id")) mat["third_resource_id"] = tr_reg->effect_id;
                 if (!mat.contains("platform") || !mat.at("platform").is_string()) mat["platform"] = "all";
                 if (!mat.contains("path")) mat["path"] = "";
                 mat["duration"] = dur_us;
@@ -3064,13 +2997,14 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             const nlohmann::json* written_tm = find_material_json(document["materials"], "transitions", mat_id_use);
             if (written_tm && string_field(*written_tm, "path").empty()) {
                 capcut::append_warning(warnings, "transition_resource_path_missing",
-                    "Dissolve transition material has no resource cache path; path left empty instead of fabricated.",
+                    "Transition material has no resource cache path; path left empty instead of fabricated.",
                     emitted_media[best_ri].segment_id, "transitions", mat_id_use);
             }
             replace_ref_group(prev_seg, existing_set, {mat_id_use});
             global_used_trans_mat_ids.insert(mat_id_use);
             attached_prev_to_target[best_ri] = ri;
             ec.model_transition_in_duration = capcut::microseconds_to_seconds(static_cast<double>(dur_us));
+            ec.model_transition_in_kind = ti.kind;
             written_trans_out_segs.insert(emitted_media[best_ri].segment_id);
         }
 
@@ -3706,29 +3640,18 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             }
         }
 
-        // 7. Text Fade current motion sync on material_animations refs; unknown refs preserved.
+        // 7. Text Fade current motion sync on material_animations refs (cc & lv); unknown refs preserved.
         const capcut::CapCutEffectRegistryEntry* reg_fin = nullptr;
         const capcut::CapCutEffectRegistryEntry* reg_fout = nullptr;
         for (const auto& entry : capcut::capcut_effect_registry()) {
-            if (entry.variant != "cc" || entry.object_category != capcut::kEffectCategoryTextAnimation || entry.status == "unverified") continue;
-            if (entry.name == "Fade In") reg_fin = &entry;
-            if (entry.name == "Fade Out") reg_fout = &entry;
+            if (entry.variant != variant || entry.object_category != capcut::kEffectCategoryTextAnimation || entry.status == "unverified") continue;
+            if (entry.name == "Fade In" || entry.name == "\xe6\xb8\x90\xe6\x98\xbe") reg_fin = &entry;
+            if (entry.name == "Fade Out" || entry.name == "\xe6\xb8\x90\xe9\x9a\x90") reg_fout = &entry;
         }
-        if (!reg_fin) {
-            for (const auto& entry : capcut::capcut_effect_registry()) {
-                if (entry.variant == "cc" && entry.object_category == capcut::kEffectCategoryTextAnimation) { reg_fin = &entry; break; }
-            }
-        }
-        if (!reg_fout) {
-            for (const auto& entry : capcut::capcut_effect_registry()) {
-                if (entry.variant == "cc" && entry.object_category == capcut::kEffectCategoryTextAnimation && &entry != reg_fin) { reg_fout = &entry; break; }
-            }
-        }
-
-        auto find_template_anim_json = [&](const std::string& aid) -> nlohmann::json {
+        auto find_template_anim_json = [&](const std::string& aid, const std::string& rid) -> nlohmann::json {
             for (const auto& cm : array_field_or_empty(src_materials_snapshot, "material_animations")) {
                 for (const auto& a : array_field_or_empty(cm, "animations")) {
-                    if (a.is_object() && string_field(a, "id") == aid && string_field(a, "resource_id") == aid) return a;
+                    if (a.is_object() && string_field(a, "id") == aid && string_field(a, "resource_id") == rid) return a;
                 }
             }
             return nlohmann::json::object();
@@ -3757,7 +3680,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
 
             bool wrote_fade = false;
             if (motion == "fade_up") {
-                if (variant == "cc" && reg_fin && reg_fout) {
+                if ((variant == "cc" || variant == "lv") && reg_fin && reg_fout) {
                     if (!orig_fade_rids.empty()) {
                         nlohmann::json refs = array_field_or_empty(seg, "extra_material_refs");
                         for (const auto& frid : orig_fade_rids) {
@@ -3768,7 +3691,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                         seg["extra_material_refs"] = refs;
                         wrote_fade = true;
                         capcut::append_warning(warnings, "unverified_animation_timing",
-                            "Preserved real cc Fade In/Out refs for fade_up motion; DirectCut fixed fade_up timing differs from source start/duration (approximate).",
+                            "Preserved real Fade In/Out refs for fade_up motion; DirectCut fixed fade_up timing differs from source start/duration (approximate).",
                             rec.segment_id, "material_animations", orig_fade_rids.front(), "warning", true);
                         mark_advanced_degradation("unverified_animation_timing", "material_animations", rec.segment_id,
                             "Preserved Fade refs map to fixed DirectCut fade_up timing (approximate, not exact timing).");
@@ -3787,10 +3710,11 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                         for (const auto& sp : specs) {
                             const auto* r = sp.first;
                             const bool is_out = sp.second;
-                            nlohmann::json a = find_template_anim_json(r->effect_id);
+                            nlohmann::json a = find_template_anim_json(r->effect_id, r->resource_id);
                             if (a.empty()) a = {{"type", is_out ? "out" : "in"}, {"platform", "all"}, {"material_type", "sticker"}};
                             a["id"] = r->effect_id;
                             a["resource_id"] = r->resource_id;
+                            a["name"] = r->name;
                             a["type"] = is_out ? "out" : "in";
                             double dur_d = 0.0;
                             int64_t dur_us = 500000;
@@ -4351,7 +4275,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 int kf_here = 0;
                 for (const auto& g : array_field_or_empty(s, "common_keyframes")) {
                     const std::string pt = string_field(g, "property_type");
-                    if (pt == "KFTypeScaleX" || pt == "KFTypeScaleY" || pt == "KFTypeAlpha") {
+                    if (capcut::is_supported_cc_keyframe_type(pt)) {
                         ++kf_tracks_final;
                         ++kf_here;
                         kf_points_final += static_cast<int>(array_field_or_empty(g, "keyframe_list").size());
@@ -4367,7 +4291,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                     if (!r.is_string()) continue;
                     const std::string rid = r.get<std::string>();
                     if (rid.empty() || !handled_refs.insert(rid).second) continue;
-                    if (is_circle_common_mask(find_material_json(document["materials"], "common_mask", rid))) ++circle_here;
+                    if (capcut::is_supported_common_mask_material(find_material_json(document["materials"], "common_mask", rid))) ++circle_here;
                     if (synced_fade_mat_ids.count(rid)) { seg_has_synced_fade = true; ++synced_fade_refs_here; }
                 }
                 masks_final += circle_here;

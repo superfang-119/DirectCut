@@ -5,6 +5,7 @@
 #include "directcut/capcut_common.hpp"
 #include "directcut/capcut_crypto.hpp"
 #include "directcut/capcut_effect_registry.hpp"
+#include "directcut/capcut_phase_a.hpp"
 #include "directcut/str_util.hpp"
 #include "capcut_fast_index.hpp"
 
@@ -738,17 +739,17 @@ bool map_keyframe_group(const nlohmann::json& group, const std::string& segment_
                         const std::string& media_material_id, std::set<std::string>& mapped_group_properties,
                         Clip& clip, nlohmann::json& warnings) {
     const std::string property_type = string_field(group, "property_type");
-    std::string target_property;
-    if (property_type == "KFTypeScaleX") target_property = "scale_x";
-    else if (property_type == "KFTypeScaleY") target_property = "scale_y";
-    else if (property_type == "KFTypeAlpha") target_property = "opacity";
-    else {
+    const bool is_uniform_scale = (property_type == "UNIFORM_SCALE");
+    const capcut::KeyframePropMapping* mapping = capcut::find_keyframe_by_cc_type(property_type);
+    if (!mapping && !is_uniform_scale) {
         const std::string shown = property_type.empty() ? "<missing>" : property_type;
         capcut::append_warning(warnings, "unverified_keyframe_property",
                                "Keyframe property was not imported because its mapping is unverified: " + shown,
                                segment_id, "common_keyframes", media_material_id);
         return false;
     }
+    const std::string target_property = mapping ? std::string(mapping->dc_prop) : std::string("scale_x");
+    const bool is_volume_db = mapping && mapping->is_volume_db;
 
     std::vector<RawKfPoint> raw_points;
     size_t skipped_points = 0;
@@ -828,7 +829,7 @@ bool map_keyframe_group(const nlohmann::json& group, const std::string& segment_
     std::vector<KeyframePoint> track(unique_points.size());
     for (size_t i = 0; i < unique_points.size(); ++i) {
         track[i].time = capcut::microseconds_to_seconds(unique_points[i].time_us);
-        track[i].value = unique_points[i].value;
+        track[i].value = is_volume_db ? capcut::linear_volume_to_db(unique_points[i].value) : unique_points[i].value;
         track[i].easing = "linear";
     }
 
@@ -842,7 +843,7 @@ bool map_keyframe_group(const nlohmann::json& group, const std::string& segment_
         const auto& cur = unique_points[i];
         const auto& next = unique_points[i + 1];
         if (cur.curve_type == "Line") continue;
-        if (cur.curve_type != "FreeCurveInOut") {
+        if (is_volume_db || cur.curve_type != "FreeCurveInOut") {
             ++degraded_segments;
             continue;
         }
@@ -873,8 +874,13 @@ bool map_keyframe_group(const nlohmann::json& group, const std::string& segment_
     }
 
     if (!clip.keyframes.has_value()) clip.keyframes = std::map<std::string, std::vector<KeyframePoint>>{};
-    (*clip.keyframes)[target_property] = std::move(track);
-    mapped_group_properties.insert(target_property);
+    if (is_uniform_scale) {
+        if (mapped_group_properties.count("scale_x") == 0) { (*clip.keyframes)["scale_x"] = track; mapped_group_properties.insert("scale_x"); }
+        if (mapped_group_properties.count("scale_y") == 0) { (*clip.keyframes)["scale_y"] = track; mapped_group_properties.insert("scale_y"); }
+    } else {
+        (*clip.keyframes)[target_property] = std::move(track);
+        mapped_group_properties.insert(target_property);
+    }
     return true;
 }
 
@@ -930,6 +936,7 @@ struct PendingTransition {
     size_t outgoing_index = 0;
     std::string source_track_id;
     std::string dc_track_id;
+    TransitionKind kind = TransitionKind::Dissolve;
     double duration_sec = 0.0;
     std::string segment_id;
     std::string material_id;
@@ -1126,8 +1133,8 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                 std::set<std::string> text_anim_refs_handled;
                 std::vector<std::string> mapped_fade_container_ids;
                 std::vector<std::string> mapped_fade_anim_ids;
-                bool has_fade_motion = false;
-                if (source_variant == "cc") {
+                std::string mapped_motion_kind;
+                if (source_variant == "cc" || source_variant == "lv") {
                     std::set<std::string> seen_anim_containers;
                     for (const auto& ref : array_field_or_empty(segment, "extra_material_refs")) {
                         if (!ref.is_string()) continue;
@@ -1153,7 +1160,7 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                             const auto* reg = capcut::find_capcut_effect_registry_entry(
                                 source_variant, capcut::kEffectCategoryTextAnimation, aid, rid);
                             if (reg && reg->status != "unverified" && anim.is_object()) {
-                                has_fade_motion = true;
+                                if (mapped_motion_kind.empty()) mapped_motion_kind = reg->target_kind;
                                 plan.mapped_ids.push_back(aid);
                                 mapped_fade_anim_ids.push_back(aid);
                                 ++plan.mapped_count;
@@ -1223,13 +1230,13 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                             segment_id, "material_animations", plan.ref_id, "warning", true);
                     }
                 }
-                if (has_fade_motion && override.style.has_value()) {
-                    override.style->motion = "fade_up";
+                if (!mapped_motion_kind.empty() && override.style.has_value()) {
+                    override.style->motion = mapped_motion_kind;
                     ++mapped_text_motion_cues;
                     override.extra_fields["capcutAnimations"] = {
                         {"containerMaterialIds", mapped_fade_container_ids},
                         {"animationIds", mapped_fade_anim_ids},
-                        {"motion", "fade_up"},
+                        {"motion", mapped_motion_kind},
                         {"status", "approximate"}
                     };
                     text_animation_mappings.push_back({
@@ -1237,7 +1244,7 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                         {"captionId", override.id.value_or("")},
                         {"containerMaterialIds", mapped_fade_container_ids},
                         {"animationIds", mapped_fade_anim_ids},
-                        {"motion", "fade_up"},
+                        {"motion", mapped_motion_kind},
                         {"status", "approximate"}
                     });
                 }
@@ -1373,7 +1380,6 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                 }
             }
 
-            static const std::string kCcDissolveId = "6724846004274729480";
             std::set<std::string> handled_refs;
             bool applied_audio_fade = false;
             for (const auto& ref : array_field_or_empty(segment, "extra_material_refs")) {
@@ -1383,63 +1389,53 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
 
                 if (const nlohmann::json* transition = materials.find("transitions", ref_id)) {
                     double duration_us = 0.0;
-                    const bool id_ok = source_variant == "cc" &&
-                        string_field(*transition, "type") == "transition" &&
-                        string_field(*transition, "name") == "Dissolve" &&
-                        string_field(*transition, "effect_id") == kCcDissolveId &&
-                        string_field(*transition, "resource_id") == kCcDissolveId;
-                    if (id_ok && finite_number_field(*transition, "duration", duration_us) &&
+                    const auto mapped_kind = capcut::find_transition_kind_for_capcut(source_variant, *transition);
+                    if (mapped_kind.has_value() && finite_number_field(*transition, "duration", duration_us) &&
                         duration_us > 0.0 && std::isfinite(duration_us / 1000000.0)) {
                         PendingTransition pending;
                         pending.outgoing_index = project.clips.size();
                         pending.source_track_id = track_id;
                         pending.dc_track_id = clip.track_id;
+                        pending.kind = *mapped_kind;
                         pending.duration_sec = capcut::microseconds_to_seconds(duration_us);
                         pending.segment_id = segment_id;
                         pending.material_id = ref_id;
                         pending_transitions.push_back(std::move(pending));
                     } else {
                         capcut::append_warning(warnings, "unsupported_transition",
-                                               "Transition variant/effect ID is not verified for Dissolve import or duration is invalid; raw transition preserved.",
+                                               "Transition variant/effect ID is not verified for import or duration is invalid; raw transition preserved.",
                                                segment_id, "transitions", ref_id);
                     }
                 }
 
                 if (const nlohmann::json* mask = materials.find("common_mask", ref_id)) {
-                    const auto& cfg = object_field_or_empty(*mask, "config");
-                    double width = 0.0, height = 0.0;
-                    const bool circle_ok = string_field(*mask, "resource_type") == "circle" &&
-                        finite_number_field(cfg, "width", width) && width > 0.0 &&
-                        finite_number_field(cfg, "height", height) && height > 0.0;
-                    if (circle_ok) {
+                    const auto parsed_shape = capcut::parse_capcut_common_mask_shape(*mask);
+                    if (parsed_shape.has_value() && capcut::is_supported_common_mask_material(mask)) {
+                        const auto& cfg = object_field_or_empty(*mask, "config");
+                        double width = 0.5, height = 0.5, value = 0.0;
+                        finite_number_field(cfg, "width", width);
+                        finite_number_field(cfg, "height", height);
                         ClipMaskItem item;
                         item.id = string_field(*mask, "id", ref_id);
                         if (item.id.empty()) item.id = ref_id;
                         item.enabled = bool_field(segment, "enable_video_mask", true);
-                        item.shape = MaskShape::Circle;
-                        item.width = width;
-                        item.height = height;
-                        item.x = 0.5;
-                        item.y = 0.5;
-                        double value = 0.0;
+                        item.shape = *parsed_shape;
+                        item.width = width > 0.0 ? width : 0.5;
+                        item.height = height > 0.0 ? height : 0.5;
+                        double cx = 0.0, cy = 0.0;
+                        bool bad_center = (cfg.contains("centerX") && !finite_number_field(cfg, "centerX", cx)) ||
+                            (cfg.contains("centerY") && !finite_number_field(cfg, "centerY", cy));
+                        item.x = capcut::mask_center_x_from_capcut(cx);
+                        item.y = capcut::mask_center_y_from_capcut(cy);
+                        if (bad_center) {
+                            capcut::append_warning(warnings, "unverified_mask_center",
+                                                   "Mask centerX/centerY is invalid; center defaulted to (0.5, 0.5), raw config preserved.",
+                                                   segment_id, "common_mask", ref_id);
+                        }
                         if (finite_number_field(cfg, "rotation", value)) item.rotation = value;
                         if (finite_number_field(cfg, "feather", value)) item.feather = std::max(0.0, value);
                         if (finite_number_field(cfg, "roundCorner", value)) item.corners = std::max(0.0, value);
                         item.keep_outside = bool_field(cfg, "invert", false);
-
-                        bool unverified_center = false;
-                        double cx = 0.0, cy = 0.0;
-                        if (cfg.contains("centerX")) {
-                            if (!finite_number_field(cfg, "centerX", cx) || std::abs(cx) > 1e-9) unverified_center = true;
-                        }
-                        if (cfg.contains("centerY")) {
-                            if (!finite_number_field(cfg, "centerY", cy) || std::abs(cy) > 1e-9) unverified_center = true;
-                        }
-                        if (unverified_center) {
-                            capcut::append_warning(warnings, "unverified_mask_center",
-                                                   "Mask centerX/centerY is non-zero or invalid and its unit is unverified; center kept at (0.5, 0.5), raw config preserved.",
-                                                   segment_id, "common_mask", ref_id);
-                        }
                         if (is_non_empty_array(*mask, "common_keyframes") || is_non_empty_array(*mask, "keyframes")) {
                             capcut::append_warning(warnings, "unverified_mask_keyframes",
                                                    "Mask geometry keyframes were not imported because their encoding is unverified.",
@@ -1449,7 +1445,7 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                         clip.masks->push_back(std::move(item));
                     } else {
                         capcut::append_warning(warnings, "unsupported_mask",
-                                               "Only verified circle masks in common_mask are supported; raw mask preserved.",
+                                               "Unsupported common_mask shape or invalid geometry; raw mask preserved.",
                                                segment_id, "common_mask", ref_id);
                     }
                 }
@@ -1533,7 +1529,7 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                 pending.dc_track_id, pending.source_track_id, pending.outgoing_index, seam, project.clips.size());
             if (best_index < project.clips.size() && !project.clips[best_index].transition_in.has_value()) {
                 Transition transition;
-                transition.kind = TransitionKind::Dissolve;
+                transition.kind = pending.kind;
                 transition.duration = pending.duration_sec;
                 project.clips[best_index].transition_in = std::move(transition);
             } else {
