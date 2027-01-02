@@ -4,6 +4,8 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import './styles/theme.css'
+import './styles/jianying-theme.css'
+import './styles/jianying-pro-fidelity.css'
 import './shell/shell.css'
 import { App } from './App'
 

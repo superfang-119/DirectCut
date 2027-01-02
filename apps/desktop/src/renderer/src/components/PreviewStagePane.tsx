@@ -8,6 +8,7 @@ import { getWaveBTranslations } from '../i18nWaveB'
 import type { Clip } from '../types/project'
 import { useShowPerfInfo } from '../utils/uiPrefs'
 import { PauseIcon, PlayIcon } from './Icons'
+import { ViewerAspectPicker } from './ViewerAspectPicker'
 import { ViewerOverlay, type ActiveCanvasCaption, type SafeZoneRect, type SlipPreviewState } from './ViewerOverlay'
 
 export type ViewerZoomMode = 'fit' | 0.25 | 0.5 | 1 | 2
@@ -127,6 +128,7 @@ interface PreviewStagePaneProps {
   projectWidth: number
   projectHeight: number
   projectFps: number
+  onChangeAspect?: (width: number, height: number) => void
   totalDurationFormatted: string
   renderWidth: number
   renderHeight: number
@@ -186,6 +188,7 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
   projectWidth,
   projectHeight,
   projectFps,
+  onChangeAspect,
   totalDurationFormatted,
   renderWidth,
   renderHeight,
@@ -279,11 +282,9 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
       data-swarm-zone="preview"
       data-shortcut-surface="viewer"
     >
-      <div
-        ref={viewerStageRef}
-        className={`viewer-stage ${zoomMode !== 'fit' ? 'viewer-stage-zoomed' : ''}`}
-      >
-        <div className="viewer-stage-controls">
+      <div className="dc-viewer-topbar" data-testid="viewer-topbar">
+        <span className="dc-viewer-topbar-title">{language === 'zh-CN' ? '播放器' : 'Player'}</span>
+        <div className="dc-viewer-topbar-controls">
           <select
             className="viewer-zoom-select mono"
             value={String(zoomMode)}
@@ -325,15 +326,13 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
           >
             ✥ {ex.overlayBtn}
           </button>
-          <button
-            type="button"
-            className={`tool-btn dc-viewer-ctrl-btn ${fullscreenViewer ? 'active' : ''}`}
-            onClick={onToggleFullscreen}
-            title={fullscreenViewer ? wb.viewerExitFullscreen : wb.viewerFullscreen}
-          >
-            {fullscreenViewer ? '✕' : '⛶'}
-          </button>
         </div>
+      </div>
+
+      <div
+        ref={viewerStageRef}
+        className={`viewer-stage ${zoomMode !== 'fit' ? 'viewer-stage-zoomed' : ''}`}
+      >
 
         <div
           className="viewer-canvas-wrap"
@@ -494,6 +493,23 @@ export const PreviewStagePane: React.FC<PreviewStagePaneProps> = React.memo(({
         </div>
 
         <div className="transport-right-group">
+          {onChangeAspect && (
+            <ViewerAspectPicker
+              language={language}
+              width={projectWidth}
+              height={projectHeight}
+              onSelectAspect={onChangeAspect}
+            />
+          )}
+          <button
+            type="button"
+            data-testid="viewer-fullscreen-btn"
+            className={`transport-step-btn ${fullscreenViewer ? 'active' : ''}`}
+            onClick={onToggleFullscreen}
+            title={fullscreenViewer ? wb.viewerExitFullscreen : wb.viewerFullscreen}
+          >
+            {fullscreenViewer ? '✕' : '⛶'}
+          </button>
           <div
             className="led-meter-box"
             title="Master L/R Peak Meter (-60..0 dBFS, click to clear peak hold)"

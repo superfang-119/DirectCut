@@ -50,6 +50,8 @@ export interface TitleBarProps {
   onAbortMagic: () => void
   onStagePrimaryAction: (stage: ShellStageId) => void
   onGoHome: () => void
+  railCollapsed?: boolean
+  onToggleRailCollapsed?: () => void
 }
 
 export const TitleBar: React.FC<TitleBarProps> = React.memo(({
@@ -78,7 +80,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onOpenCommandPalette,
   onAbortMagic,
   onStagePrimaryAction,
-  onGoHome
+  onGoHome,
+  railCollapsed = false,
+  onToggleRailCollapsed
 }) => {
   const tr = getTranslations(language)
   const ex = getExtraTranslations(language)
@@ -164,6 +168,27 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
     >
       {/* Left: Brand Logo + Project Menu + Multi-Project Tabs */}
       <div ref={leftRef} className="dc-titlebar-left">
+        {onToggleRailCollapsed && (
+          <button
+            type="button"
+            data-testid="btn-toggle-stage-rail"
+            className={`dc-rail-collapse-btn${railCollapsed ? ' active' : ''}`}
+            onClick={onToggleRailCollapsed}
+            aria-pressed={railCollapsed}
+            title={
+              railCollapsed
+                ? zh ? '展开左侧 9 页主导航' : 'Expand Left Navigation Rail'
+                : zh ? '收起左侧导航（纯净剪映 4 窗格全屏）' : 'Collapse Left Rail (Pure 4-Pane Edit View)'
+            }
+            aria-label={zh ? '切换左侧导航栏' : 'Toggle Left Navigation Rail'}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2" />
+              <path d="M5.8 2.5V13.5" />
+            </svg>
+          </button>
+        )}
+
         <button
           type="button"
           className="dc-brand-mark"

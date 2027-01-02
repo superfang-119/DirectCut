@@ -60,6 +60,7 @@ export interface StatusBarProps {
 }
 
 const THEME_DOTS: Record<ThemeMode, string> = {
+  jianying: '#00cae0',
   dark: '#15161b',
   grey: '#3a3a3a',
   amber: '#f5a623',
@@ -261,11 +262,18 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     { id: 'grey', label: tr.themeGrey },
     { id: 'amber', label: tr.themeAmber },
     { id: 'light', label: tr.themeLight },
+    { id: 'jianying', label: zh ? '剪映暗黑青' : 'JianYing Cyan' },
     { id: 'system', label: tr.themeSystem }
   ]
   const curThemeLabel =
     themeChoices.find((t) => t.id === theme)?.label ??
-    (resolvedTheme === 'light' ? tr.themeLight : tr.themeDark)
+    (resolvedTheme === 'jianying'
+      ? zh
+        ? '剪映暗黑青'
+        : 'JianYing Cyan'
+      : resolvedTheme === 'light'
+        ? tr.themeLight
+        : tr.themeDark)
 
   const mcpPort = mcpStatus?.port || 47920
   const mcpCount = mcpStatus?.toolCount ?? MCP_SSOT_TOOL_COUNT

@@ -473,7 +473,7 @@ function computeInitialLibWidth(): number {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1480
   const saved = typeof window !== 'undefined' ? loadPersistedLayout().libWidth : undefined
   if (typeof saved === 'number') return clampLibWidth(saved, vw)
-  return Math.round(Math.max(228, Math.min(308, vw * 0.21)))
+  return Math.round(Math.max(240, Math.min(356, vw * 0.27)))
 }
 
 function computeInitialTimelineHeight(): number {
@@ -624,7 +624,7 @@ function convertProjectAuditToStudioHealthReport(
 }
 
 export function App(): React.ReactElement {
-  const [theme, setTheme] = useState<ThemeMode>('dark')
+  const [theme, setTheme] = useState<ThemeMode>('jianying')
   const [systemLight, setSystemLight] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)').matches : false
   )
@@ -1416,7 +1416,7 @@ export function App(): React.ReactElement {
   }, [])
 
   const handleCycleTheme = useCallback(() => {
-    const order: ThemeMode[] = ['dark', 'grey', 'amber', 'light', 'system']
+    const order: ThemeMode[] = ['jianying', 'dark', 'grey', 'amber', 'light', 'system']
     handleChangeTheme(order[(order.indexOf(theme) + 1) % order.length])
   }, [handleChangeTheme, theme])
 
@@ -1784,13 +1784,7 @@ export function App(): React.ReactElement {
         pendingMcpUiRef.current.set('show_safe_zones', patch.show_safe_zones)
         setShowSafeZones(patch.show_safe_zones)
       }
-      if (
-        patch.theme === 'dark' ||
-        patch.theme === 'grey' ||
-        patch.theme === 'amber' ||
-        patch.theme === 'light' ||
-        patch.theme === 'system'
-      ) {
+      if (patch.theme === 'jianying' || patch.theme === 'dark' || patch.theme === 'grey' || patch.theme === 'amber' || patch.theme === 'light' || patch.theme === 'system') {
         pendingMcpUiRef.current.set('theme', patch.theme)
         setTheme(patch.theme)
         void window.directCut?.setAppPrefs?.({ theme: patch.theme })
@@ -2057,14 +2051,7 @@ export function App(): React.ReactElement {
           // ignore
         }
       }
-      if (
-        !pendingMcpUiRef.current.has('theme') &&
-        (prefs.theme === 'dark' ||
-          prefs.theme === 'grey' ||
-          prefs.theme === 'amber' ||
-          prefs.theme === 'light' ||
-          prefs.theme === 'system')
-      ) {
+      if (!pendingMcpUiRef.current.has('theme') && (prefs.theme === 'jianying' || prefs.theme === 'dark' || prefs.theme === 'grey' || prefs.theme === 'amber' || prefs.theme === 'light' || prefs.theme === 'system')) {
         setTheme(prefs.theme)
       }
       if (prefs.timeStyle === 'timecode' || prefs.timeStyle === 'seconds') {
@@ -4233,6 +4220,7 @@ export function App(): React.ReactElement {
     onZoomFit: editOnlyGuard(() => setFitSignal((v) => v + 1)),
     onSetTool: editOnlyGuard(setTool),
     onToggleSnap: editOnlyGuard(() => setSnapOn((v) => !v)),
+    onToggleMagnetic: editOnlyGuard(handleToggleMagneticTimeline),
     onToggleSticky: editOnlyGuard(() => setStickyOn((v) => !v)),
     onToggleSkim: editOnlyGuard(() => setSkimOn((v) => !v)),
     onClearedInOutToast: () => showToast(ex.scInOutClear, 1600)
@@ -5798,6 +5786,7 @@ export function App(): React.ReactElement {
             projectWidth: project.width,
             projectHeight: project.height,
             projectFps: project.fps,
+            onChangeAspect: (w, h) => { mutateProject((prev) => ({ ...prev, width: w, height: h })); showToast(`${w}×${h}`, 1600) },
             totalDurationFormatted,
             renderWidth: previewRenderDims.w,
             renderHeight: previewRenderDims.h,
@@ -5942,6 +5931,12 @@ export function App(): React.ReactElement {
             totalDuration: totalDur,
             onSelectTool: setTool,
             onSplit: handleTimelineSplit,
+            onRippleTrimHead: () => handleRippleTrim('head'),
+            onRippleTrimTail: () => handleRippleTrim('tail'),
+            onFreezeFrame: handleFreezeFrameSelected,
+            onReverseClip: handleReverseSelected,
+            onMirrorClip: () => { if (!selectedClip || selectedClip.kind === 'audio') return; const tr = selectedClip.transform ?? { scale: 1, x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, flipH: false, flipV: false }; updateSelectedClip({ transform: { ...tr, flipH: !tr.flipH } }) },
+            onRotateClip90: () => { if (!selectedClip || selectedClip.kind === 'audio') return; const tr = selectedClip.transform ?? { scale: 1, x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, flipH: false, flipV: false }; updateSelectedClip({ transform: { ...tr, rotation: ((tr.rotation ?? 0) + 90) % 360 } }) },
             onMergeClips: () => handleMergeClips(),
             onDelete: handleTimelineDelete,
             onUndo: doUndo,

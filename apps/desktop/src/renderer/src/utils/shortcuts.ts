@@ -2,12 +2,20 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 import type { AppLanguage } from '../i18n'
-import { getExtraTranslations } from '../i18nExtra'
-import { getWaveBTranslations } from '../i18nWaveB'
+import { getExtraTranslations } from '../i18nExtra.ts'
+import { getWaveBTranslations } from '../i18nWaveB.ts'
 
 export type ShortcutGroupId = 'playback' | 'timeline' | 'workspace'
 
-import { readBrandStorage, removeBrandStorage, writeBrandStorage } from '../../../shared/brand'
+import { readBrandStorage, removeBrandStorage, writeBrandStorage } from '../../../shared/brand.ts'
+import {
+  getPresetDefaultCombo,
+  loadActiveShortcutPreset,
+  saveActiveShortcutPreset,
+  type ShortcutPresetId
+} from './shortcutPresets.ts'
+
+export type { ShortcutPresetId }
 
 export type ShortcutActionId =
   | 'playPause'
@@ -50,6 +58,7 @@ export type ShortcutActionId =
   | 'zoomOut'
   | 'zoomFit'
   | 'toggleSnap'
+  | 'toggleMagnetic'
   | 'toggleSticky'
   | 'toggleSkim'
   | 'markIn'
@@ -97,10 +106,10 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'audioScrubbing', group: 'playback', defaultCombo: 'Shift+S' },
 
   // Timeline
-  { id: 'toolSelect', group: 'timeline', defaultCombo: 'V' },
-  { id: 'toolBlade', group: 'timeline', defaultCombo: 'C' },
+  { id: 'toolSelect', group: 'timeline', defaultCombo: 'A' },
+  { id: 'toolBlade', group: 'timeline', defaultCombo: 'B' },
   { id: 'toolSlip', group: 'timeline', defaultCombo: 'Y' },
-  { id: 'split', group: 'timeline', defaultCombo: 'B' },
+  { id: 'split', group: 'timeline', defaultCombo: 'Mod+B' },
   { id: 'rippleTrimHead', group: 'timeline', defaultCombo: 'Q' },
   { id: 'rippleTrimTail', group: 'timeline', defaultCombo: 'W' },
   { id: 'copyClips', group: 'timeline', defaultCombo: 'Mod+C' },
@@ -121,8 +130,9 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'rippleDeleteClips', group: 'timeline', defaultCombo: 'Shift+Delete' },
   { id: 'zoomIn', group: 'timeline', defaultCombo: '=' },
   { id: 'zoomOut', group: 'timeline', defaultCombo: '-' },
-  { id: 'zoomFit', group: 'timeline', defaultCombo: 'Z' },
-  { id: 'toggleSnap', group: 'timeline', defaultCombo: 'S' },
+  { id: 'zoomFit', group: 'timeline', defaultCombo: 'Shift+Z' },
+  { id: 'toggleSnap', group: 'timeline', defaultCombo: 'N' },
+  { id: 'toggleMagnetic', group: 'timeline', defaultCombo: 'P' },
   { id: 'toggleSticky', group: 'timeline', defaultCombo: 'R' },
   { id: 'toggleSkim', group: 'timeline', defaultCombo: 'K' },
   { id: 'markIn', group: 'timeline', defaultCombo: 'I' },
@@ -172,11 +182,30 @@ export function loadShortcutOverrides(): Partial<Record<ShortcutActionId, string
   return {}
 }
 
+export function getActiveShortcutPreset(): ShortcutPresetId {
+  return loadActiveShortcutPreset()
+}
+
+export function getEffectiveDefaultCombo(
+  actionId: ShortcutActionId,
+  preset: ShortcutPresetId = loadActiveShortcutPreset()
+): string {
+  const def = SHORTCUT_DEFS.find((d) => d.id === actionId)
+  return getPresetDefaultCombo(actionId, def?.defaultCombo ?? '', preset)
+}
+
+export function applyShortcutPreset(preset: ShortcutPresetId): void {
+  saveActiveShortcutPreset(preset)
+  removeBrandStorage(STORAGE_KEY)
+  notifyShortcutChanges()
+}
+
 export function getResolvedShortcuts(): Record<ShortcutActionId, string> {
+  const preset = loadActiveShortcutPreset()
   const overrides = loadShortcutOverrides()
   const out = {} as Record<ShortcutActionId, string>
   for (const d of SHORTCUT_DEFS) {
-    out[d.id] = overrides[d.id] ?? d.defaultCombo
+    out[d.id] = overrides[d.id] ?? getPresetDefaultCombo(d.id, d.defaultCombo, preset)
   }
   return out
 }
@@ -205,8 +234,10 @@ export function rebindShortcut(
       overrides[def.id] = ''
     }
   }
+  const preset = loadActiveShortcutPreset()
   const targetDef = SHORTCUT_DEFS.find((d) => d.id === actionId)
-  if (targetDef && targetDef.defaultCombo === newCombo) {
+  const effectiveDefault = targetDef ? getPresetDefaultCombo(actionId, targetDef.defaultCombo, preset) : ''
+  if (targetDef && effectiveDefault === newCombo) {
     delete overrides[actionId]
   } else {
     overrides[actionId] = newCombo
@@ -321,8 +352,9 @@ export function getShortcutLabel(id: ShortcutActionId, language: AppLanguage): s
     case 'zoomIn': return zh ? '放大时间轴' : 'Zoom In Timeline'
     case 'zoomOut': return zh ? '缩小时间轴' : 'Zoom Out Timeline'
     case 'zoomFit': return ex.scZoomFit
-    case 'toggleSnap': return zh ? '开关磁吸对齐' : 'Toggle Snapping'
-    case 'toggleSticky': return zh ? '开关波纹吸附' : 'Toggle Sticky / Ripple'
+    case 'toggleSnap': return zh ? '开关自动吸附' : 'Toggle Auto Snapping'
+    case 'toggleMagnetic': return zh ? '开关主轨磁吸' : 'Toggle Main Track Magnet'
+    case 'toggleSticky': return zh ? '开关波纹粘连' : 'Toggle Sticky / Ripple'
     case 'toggleSkim': return wb.scSkim
     case 'markIn': return zh ? '标记入点' : 'Mark In Point'
     case 'markOut': return zh ? '标记出点' : 'Mark Out Point'

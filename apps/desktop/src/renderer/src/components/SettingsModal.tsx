@@ -34,10 +34,11 @@ import {
   resetAllShortcuts
 } from '../utils/shortcuts'
 import { saveShowPerfInfo, useShowPerfInfo } from '../utils/uiPrefs'
+import { ThemePreviewThumb, type ThemePreference } from './ThemePreviewThumb'
 
 const cmdKLabel = formatComboDisplay('Mod+K')
 
-export type ThemePreference = 'dark' | 'grey' | 'amber' | 'light' | 'system'
+export type { ThemePreference }
 export type SettingsTabId = 'general' | 'tela' | 'shortcuts' | 'ai' | 'models' | 'fonts' | 'updates'
 export type TimeDisplayStyle = 'timecode' | 'seconds'
 
@@ -52,7 +53,7 @@ function formatBytesHuman(bytes: number): string {
 interface SettingsModalProps {
   language: AppLanguage
   theme: ThemePreference
-  resolvedTheme: 'dark' | 'grey' | 'amber' | 'light'
+  resolvedTheme: 'jianying' | 'dark' | 'grey' | 'amber' | 'light'
   initialTab?: SettingsTabId
   initialTelaSubTab?: TelaSettingsSubTab
   initialPackId?: string
@@ -82,96 +83,6 @@ interface SettingsModalProps {
   onOpenShortcuts: () => void
   onToast?: (msg: string, ms?: number) => void
   onClose: () => void
-}
-
-interface ThemeSwatch {
-  id: ThemePreference
-  bg: string
-  panel: string
-  stage: string
-  accent: string
-  clipA: string
-  clipB: string
-  split?: boolean
-}
-
-const THEME_SWATCHES: Record<ThemePreference, ThemeSwatch> = {
-  dark: {
-    id: 'dark',
-    bg: '#101012',
-    panel: '#18181b',
-    stage: '#070709',
-    accent: '#ff5b2e',
-    clipA: '#3e6288',
-    clipB: '#4a7c59'
-  },
-  grey: {
-    id: 'grey',
-    bg: '#232428',
-    panel: '#2d2f35',
-    stage: '#151619',
-    accent: '#ff6c3e',
-    clipA: '#547aa5',
-    clipB: '#5c8d6d'
-  },
-  amber: {
-    id: 'amber',
-    bg: '#18130d',
-    panel: '#241c13',
-    stage: '#0e0b07',
-    accent: '#f5a623',
-    clipA: '#8b6434',
-    clipB: '#6a7d4a'
-  },
-  light: {
-    id: 'light',
-    bg: '#ecebe7',
-    panel: '#f7f6f3',
-    stage: '#d9d7d0',
-    accent: '#e04a20',
-    clipA: '#5680b0',
-    clipB: '#4c8e67'
-  },
-  system: {
-    id: 'system',
-    bg: '#121215',
-    panel: '#1d1d22',
-    stage: '#09090b',
-    accent: '#ff5b2e',
-    clipA: '#4a75a4',
-    clipB: '#4f8c68',
-    split: true
-  }
-}
-
-const ThemePreviewThumb: React.FC<{ id: ThemePreference }> = ({ id }) => {
-  const sw = THEME_SWATCHES[id]
-  return (
-    <div
-      className={`theme-preview-thumb ${sw.split ? 'is-system' : ''}`}
-      style={{ background: sw.bg, borderColor: 'rgba(128,128,128,0.28)' }}
-      aria-hidden="true"
-    >
-      <div className="theme-prev-bar" style={{ background: sw.panel }}>
-        <span style={{ background: sw.accent }} />
-        <span style={{ background: 'rgba(128,128,128,0.45)' }} />
-        <span style={{ background: 'rgba(128,128,128,0.3)' }} />
-      </div>
-      <div className="theme-prev-body">
-        <div className="theme-prev-side" style={{ background: sw.panel }} />
-        <div className="theme-prev-stage" style={{ background: sw.stage }}>
-          <div className="theme-prev-frame" style={{ borderColor: sw.accent }} />
-        </div>
-        <div className="theme-prev-side" style={{ background: sw.panel }} />
-      </div>
-      <div className="theme-prev-tl" style={{ background: sw.panel }}>
-        <span style={{ width: '44%', background: sw.clipA }} />
-        <span style={{ width: '34%', background: sw.clipB }} />
-        <span style={{ width: '16%', background: sw.accent }} />
-      </div>
-      {sw.split && <div className="theme-prev-system-half" />}
-    </div>
-  )
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -343,6 +254,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const dialogRef = useDialogA11y(true, onClose, { busy: recordingId !== null })
 
   const themeItems: Array<{ id: ThemePreference; label: string }> = [
+    { id: 'jianying', label: zh ? '剪映暗黑青' : 'JianYing Cyan' },
     { id: 'dark', label: tr.themeDark },
     { id: 'grey', label: tr.themeGrey },
     { id: 'amber', label: tr.themeAmber },

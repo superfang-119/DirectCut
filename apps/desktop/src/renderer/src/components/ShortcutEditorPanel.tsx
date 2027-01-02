@@ -7,8 +7,11 @@ import type { AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import {
+  applyShortcutPreset,
   eventToCombo,
   formatComboDisplay,
+  getActiveShortcutPreset,
+  getEffectiveDefaultCombo,
   getResolvedShortcuts,
   getShortcutLabel,
   rebindShortcut,
@@ -17,7 +20,8 @@ import {
   subscribeShortcutChanges,
   type ShortcutActionId,
   type ShortcutDef,
-  type ShortcutGroupId
+  type ShortcutGroupId,
+  type ShortcutPresetId
 } from '../utils/shortcuts'
 
 export interface ShortcutGroupView {
@@ -50,11 +54,13 @@ export function useShortcutBindings(
   const onToast = options?.onToast
 
   const [bindings, setBindings] = useState<Record<ShortcutActionId, string>>(() => getResolvedShortcuts())
+  const [preset, setPreset] = useState<ShortcutPresetId>(() => getActiveShortcutPreset())
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null)
 
   useEffect(() => {
     return subscribeShortcutChanges(() => {
       setBindings(getResolvedShortcuts())
+      setPreset(getActiveShortcutPreset())
     })
   }, [])
 
@@ -103,9 +109,73 @@ export function useShortcutBindings(
     }))
   }, [bindings, language, query, prefixEdit, zh, ex.scGroupPlayback, ex.scGroupTimeline, ex.scGroupWorkspace])
 
-  const hasAnyCustom = SHORTCUT_DEFS.some((d) => bindings[d.id] !== d.defaultCombo)
+  const hasAnyCustom = SHORTCUT_DEFS.some((d) => bindings[d.id] !== getEffectiveDefaultCombo(d.id, preset))
 
   return { bindings, recordingId, setRecordingId, filteredGroups, hasAnyCustom }
+}
+
+/** 快捷键方案一键切换（剪映专业版默认 vs DirectCut 原版） */
+export const ShortcutPresetSwitcher: React.FC<{
+  language: AppLanguage
+  onToast?: (msg: string, ms?: number) => void
+}> = ({ language, onToast }) => {
+  const zh = language === 'zh-CN'
+  const [preset, setPreset] = useState<ShortcutPresetId>(() => getActiveShortcutPreset())
+  useEffect(() => subscribeShortcutChanges(() => setPreset(getActiveShortcutPreset())), [])
+
+  const pick = (next: ShortcutPresetId): void => {
+    if (next === preset) return
+    applyShortcutPreset(next)
+    onToast?.(
+      next === 'jianying'
+        ? zh
+          ? '已切换为剪映专业版键位（A 选择 · B 刀片 · Ctrl+B 分割 · P 磁吸 · N 吸附）'
+          : 'Switched to JianYing / CapCut shortcut preset (A/B/Ctrl+B/P/N)'
+        : zh
+          ? '已切换为 DirectCut 原版键位（V 选择 · C 刀片 · B 分割 · S 吸附）'
+          : 'Switched to DirectCut Classic shortcut preset (V/C/B/S)',
+      2600
+    )
+  }
+
+  return (
+    <div className="dc-sc-preset-bar" data-testid="shortcut-preset-bar">
+      <div className="dc-sc-preset-info">
+        <span className="dc-sc-preset-title">{zh ? '快捷键方案' : 'Keymap Preset'}</span>
+        <span className="dc-sc-preset-hint">
+          {preset === 'jianying'
+            ? zh
+              ? '剪映习惯：A 选择 · B 刀片 · Ctrl+B 分割 · Q/W 左右裁 · P 磁吸 · N 吸附'
+              : 'JianYing style: A Select · B Blade · Ctrl+B Split · Q/W Trim · P Magnet · N Snap'
+            : zh
+              ? '原版习惯：V 选择 · C 刀片 · B 分割 · S 吸附 · Z 适应'
+              : 'Classic style: V Select · C Blade · B Split · S Snap · Z Fit'}
+        </span>
+      </div>
+      <div className="dc-sc-preset-seg" role="radiogroup" aria-label={zh ? '快捷键方案' : 'Keymap Preset'}>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={preset === 'jianying'}
+          data-testid="shortcut-preset-jianying"
+          className={`dc-sc-preset-btn${preset === 'jianying' ? ' active' : ''}`}
+          onClick={() => pick('jianying')}
+        >
+          {zh ? '剪映专业版' : 'JianYing'}
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={preset === 'directcut'}
+          data-testid="shortcut-preset-directcut"
+          className={`dc-sc-preset-btn${preset === 'directcut' ? ' active' : ''}`}
+          onClick={() => pick('directcut')}
+        >
+          {zh ? 'DirectCut 原版' : 'Classic'}
+        </button>
+      </div>
+    </div>
+  )
 }
 
 /**
@@ -118,10 +188,14 @@ export const ShortcutEditableGroups: React.FC<{
   setRecordingId: (id: ShortcutActionId | null) => void
   language: AppLanguage
   headingMarginBottom?: number
-}> = ({ groups, bindings, recordingId, setRecordingId, language, headingMarginBottom = 6 }) => {
+  hidePresetSwitcher?: boolean
+  onToast?: (msg: string, ms?: number) => void
+}> = ({ groups, bindings, recordingId, setRecordingId, language, headingMarginBottom = 6, hidePresetSwitcher = false, onToast }) => {
   const wb = getWaveBTranslations(language)
+  const preset = getActiveShortcutPreset()
   return (
     <>
+      {!hidePresetSwitcher && <ShortcutPresetSwitcher language={language} onToast={onToast} />}
       {groups.map((g) => (
         <div key={g.id} className="shortcuts-group">
           <div className="section-label" style={{ marginBottom: headingMarginBottom }}>
@@ -130,7 +204,7 @@ export const ShortcutEditableGroups: React.FC<{
           <div className="shortcuts-list">
             {g.items.map((def) => {
               const curCombo = bindings[def.id]
-              const isCustom = curCombo !== def.defaultCombo
+              const isCustom = curCombo !== getEffectiveDefaultCombo(def.id, preset)
               const isRecording = recordingId === def.id
               return (
                 <div key={def.id} className="shortcut-row">

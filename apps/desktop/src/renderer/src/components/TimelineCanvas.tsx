@@ -43,6 +43,12 @@ import {
   tracksTopOffset
 } from '../utils/timelineLayout'
 import { isSupportedProjectFilePath } from '../../../shared/brand'
+import {
+  drawClipSelectionFrameStyled,
+  drawPlayheadStyled,
+  drawTrackLanesStyled,
+  getClipBaseFillStyled
+} from '../utils/timelineJianyingPaint'
 
 interface TimelineCanvasProps {
   language: AppLanguage
@@ -951,21 +957,8 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
       }
 
-      // Track lanes
-      for (let i = 0; i < orderedTracks.length; i++) {
-        const y = tracksTop + i * rowHeight
-        ctx.fillStyle = i % 2 === 0 ? lane : bg
-        ctx.fillRect(0, y, w, rowHeight)
-        if (orderedTracks[i].locked) {
-          ctx.fillStyle = 'rgba(255, 74, 28, 0.05)'
-          ctx.fillRect(0, y, w, rowHeight)
-        }
-        ctx.strokeStyle = stroke
-        ctx.beginPath()
-        ctx.moveTo(0, y + rowHeight - 0.5)
-        ctx.lineTo(w, y + rowHeight - 0.5)
-        ctx.stroke()
-      }
+      // Track lanes (JianYing highlights main V1 video track)
+      drawTrackLanesStyled(ctx, domTheme, orderedTracks, tracksTop, rowHeight, w, bg, lane, stroke)
 
       // Ruler ticks (top sub-row yBase+0..17): fine per-frame ticks & SS:FF labels when pps >= 90
       const fps = Math.max(1, Math.round(project.fps || 30))
@@ -1069,23 +1062,10 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
           tGrad.addColorStop(0.5, 'rgba(251, 191, 36, 0.88)')
           tGrad.addColorStop(1, 'rgba(245, 158, 11, 0.72)')
           ctx.fillStyle = tGrad
-        } else if (!stripMode) {
-          ctx.fillStyle =
-            c.kind === 'video' || c.kind === 'image'
-              ? '#244162'
-              : c.kind === 'audio'
-                ? '#1B493E'
-                : c.kind === 'text'
-                  ? '#5B3427'
-                  : c.kind === 'shape'
-                    ? '#392B5C'
-                    : '#464C5C'
         } else if (c.kind === 'solid') {
           ctx.fillStyle = `rgb(${Math.round(c.color.r * 255)}, ${Math.round(c.color.g * 255)}, ${Math.round(c.color.b * 255)})`
-        } else if (c.kind === 'shape') {
-          ctx.fillStyle = '#392B5C'
         } else {
-          ctx.fillStyle = c.kind === 'video' || c.kind === 'image' ? clipVideo : c.kind === 'audio' ? clipAudio : clipText
+          ctx.fillStyle = getClipBaseFillStyled(domTheme, stripMode, c.kind, clipVideo, clipAudio, clipText)
         }
         ctx.fillRect(x, y, cw, ch)
 
@@ -1315,7 +1295,7 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
 
         // Lightweight top-left studio clapperboard icon for clips originating from Produce shots
-        let labelStartX = x + 7
+        let labelStartX = x + (isSel ? 11 : 7)
         if (isStudioClip && cw >= 28) {
           const ix = x + 6
           const iy = y + 5
@@ -1373,15 +1353,11 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
         }
         ctx.restore()
 
-        // Selection border
-        ctx.strokeStyle = isPrimarySel ? '#FFFFFF' : isSel ? accent : clipStroke
-        ctx.lineWidth = isSel ? 1.7 : 1
-        ctx.beginPath()
-        ctx.roundRect(x + 0.5, y + 0.5, cw - 1, ch - 1, 6)
-        ctx.stroke()
+        // Selection border & JianYing white trim handles
+        const trackLocked = Boolean(orderedTracks[row]?.locked)
+        drawClipSelectionFrameStyled(ctx, domTheme, x, y, cw, ch, isPrimarySel, isSel, accent, clipStroke, trackLocked)
 
         // Interactive Fade-In / Fade-Out handles on hover or selection
-        const trackLocked = orderedTracks[row]?.locked
         if (!trackLocked && cw >= 26 && (isSel || isHovered)) {
           const handleY = y + 6
           const inX = x + Math.min(cw - 8, Math.max(0, c.fadeIn * pps)) + 4
@@ -1984,25 +1960,11 @@ const TimelineCanvasInner = forwardRef<TimelineCanvasHandle, TimelineCanvasProps
             ctx.restore()
           }
 
-          // Playhead flag + 1.25px line (pinned onto sticky ruler Y)
+          // Playhead flag + vertical line (pure white in JianYing theme)
           const px = Math.round(timeToX(playheadRef.current)) + 0.5
           if (px >= -12 && px <= w + 12) {
-            ctx.fillStyle = accent
-            ctx.beginPath()
-            ctx.moveTo(px - 6, stY + 4)
-            ctx.lineTo(px + 6, stY + 4)
-            ctx.lineTo(px + 6, stY + 14)
-            ctx.lineTo(px, stY + 21)
-            ctx.lineTo(px - 6, stY + 14)
-            ctx.closePath()
-            ctx.fill()
-
-            ctx.strokeStyle = accent
-            ctx.lineWidth = 1.25
-            ctx.beginPath()
-            ctx.moveTo(px, stY + 21)
-            ctx.lineTo(px, h)
-            ctx.stroke()
+            const curDomTheme = typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') ?? '' : ''
+            drawPlayheadStyled(ctx, curDomTheme, px, stY, h, accent)
           }
         }
       }

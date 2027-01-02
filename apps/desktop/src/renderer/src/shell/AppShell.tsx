@@ -2,6 +2,7 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 import React, { useState } from 'react'
+import { readBrandStorage, writeBrandStorage } from '../../../shared/brand'
 import { StudioIcon } from '../components/Icons'
 import { NotificationCenter, type NotificationCenterProps } from './NotificationCenter'
 import { StageRail, type StageRailProps } from './StageRail'
@@ -41,6 +42,14 @@ export const AppShell: React.FC<AppShellProps> = ({
   children
 }) => {
   const stageToken = `${titleBar.activeStage}:${titleBar.activeSubMode}`
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => readBrandStorage('directcut.stageRailCollapsed.v1') === '1')
+  const toggleRailCollapsed = (): void => {
+    setRailCollapsed((prev) => {
+      const next = !prev
+      writeBrandStorage('directcut.stageRailCollapsed.v1', next ? '1' : '0')
+      return next
+    })
+  }
   const [stageTransition, setStageTransition] = useState<{ token: string; phase: number }>({
     token: stageToken,
     phase: 0
@@ -59,13 +68,14 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   return (
     <div
-      className="dc-app-shell"
+      className={`dc-app-shell${railCollapsed ? ' is-rail-collapsed' : ''}`}
       data-testid="dc-app-shell"
+      data-rail-collapsed={railCollapsed ? '1' : '0'}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
-      <TitleBar {...titleBar} />
+      <TitleBar {...titleBar} railCollapsed={railCollapsed} onToggleRailCollapsed={toggleRailCollapsed} />
       <div className="dc-shell-body">
         <StageRail {...stageRail} />
         <main className="dc-stage-workspace" data-testid="shell-stage-workspace">

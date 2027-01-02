@@ -22,6 +22,8 @@ import {
 import { ShapeSvgIcon } from './InspectorShape'
 import { StudioIcon } from './Icons'
 import { MediaLibraryPane, type MediaLibraryPaneProps } from './MediaLibraryPane'
+import { ResourceDockCategoryRail, type DockCategoryItem } from './ResourceDockCategoryRail'
+import { ResourceDockTabIcon } from './ResourceDockIcons'
 import type { GalleryTab, SoundLibraryAssetInfo } from './VisualGalleryModal'
 
 export type DockTab = 'media' | 'audio' | 'text' | 'fx' | 'transitions' | 'looks' | 'shapes' | 'generated'
@@ -90,15 +92,15 @@ const FX_CAT_COLOR: Readonly<Record<string, string>> = {
   keying: '#10b981'
 }
 
-const DOCK_TABS: ReadonlyArray<{ id: DockTab; icon: string; zh: string; en: string }> = [
-  { id: 'media', icon: '◫', zh: '媒体', en: 'Media' },
-  { id: 'audio', icon: '♫', zh: '音频', en: 'Audio' },
-  { id: 'text', icon: 'T', zh: '文本', en: 'Text' },
-  { id: 'fx', icon: '✦', zh: '特效', en: 'FX' },
-  { id: 'transitions', icon: '⇄', zh: '转场', en: 'Trans' },
-  { id: 'looks', icon: '◐', zh: '滤镜', en: 'Looks' },
-  { id: 'shapes', icon: '◇', zh: '形状', en: 'Shapes' },
-  { id: 'generated', icon: 'clapper', zh: '生成片段', en: 'Takes' }
+const DOCK_TABS: ReadonlyArray<{ id: DockTab; zh: string; en: string }> = [
+  { id: 'media', zh: '媒体', en: 'Media' },
+  { id: 'audio', zh: '音频', en: 'Audio' },
+  { id: 'text', zh: '文本', en: 'Text' },
+  { id: 'fx', zh: '特效', en: 'FX' },
+  { id: 'transitions', zh: '转场', en: 'Trans' },
+  { id: 'looks', zh: '滤镜', en: 'Looks' },
+  { id: 'shapes', zh: '贴纸', en: 'Shapes' },
+  { id: 'generated', zh: '生成', en: 'Takes' }
 ]
 
 export const ResourceDockPane: React.FC<ResourceDockPaneProps> = React.memo((props) => {
@@ -392,6 +394,7 @@ export const ResourceDockPane: React.FC<ResourceDockPaneProps> = React.memo((pro
     () =>
       fxPackages.filter((pkg) => {
         if (pkg.kind === 'transition') return false
+        if (fxCat !== 'all' && pkg.category !== fxCat) return false
         if (!q) return true
         return (
           pkg.id.toLowerCase().includes(q) ||
@@ -402,7 +405,7 @@ export const ResourceDockPane: React.FC<ResourceDockPaneProps> = React.memo((pro
           (pkg.descriptionZh ?? '').toLowerCase().includes(q)
         )
       }),
-    [fxPackages, q]
+    [fxPackages, fxCat, q]
   )
 
   const filteredTransitionPackages = useMemo(
@@ -544,7 +547,7 @@ export const ResourceDockPane: React.FC<ResourceDockPaneProps> = React.memo((pro
             aria-pressed={dockTab === t.id}
           >
             <span className="resource-dock-tab-ico" aria-hidden="true">
-              {t.id === 'generated' ? <StudioIcon name="clapper" size={14} /> : t.icon}
+              <ResourceDockTabIcon id={t.id} />
             </span>
             <span className="resource-dock-tab-lbl">{zh ? t.zh : t.en}</span>
             {t.id === 'generated' && hasOutdatedGeneratedTakes && (
@@ -627,122 +630,32 @@ export const ResourceDockPane: React.FC<ResourceDockPaneProps> = React.memo((pro
                     {zh ? '🗣️ 文字转语音 & 克隆' : '🗣️ TTS & Voice Clone'}
                   </button>
                 </div>
-                {audioSubTab === 'sfx' && (
-                  <div className="dock-filter-pills">
-                    {(
-                      [
-                        ['all', zh ? '全部' : 'All'],
-                        ['bgm', 'AI 配乐'],
-                        ['transition', 'Whoosh'],
-                        ['impact', zh ? '重音' : 'Impact'],
-                        ['riser', 'Riser'],
-                        ['ui', 'UI'],
-                        ['ambience', zh ? '环境' : 'Amb']
-                      ] as const
-                    ).map(([cat, lbl]) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        className={`dock-pill${audioCat === cat ? ' active' : ''}`}
-                        onClick={() => setAudioCat(cat)}
-                      >
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {dockTab === 'fx' && (
-              <div className="dock-filter-pills">
-                {(
-                  [
-                    ['all', zh ? '全部(44)' : 'All'],
-                    ['blur', zh ? '模糊' : 'Blur'],
-                    ['optics', zh ? '光学' : 'Optics'],
-                    ['film', zh ? '胶片' : 'Film'],
-                    ['kinetic', zh ? '抖动' : 'Kinetic'],
-                    ['retro', zh ? '复古' : 'Retro'],
-                    ['stylize', zh ? '风格' : 'Stylize']
-                  ] as const
-                ).map(([cat, lbl]) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    className={`dock-pill${fxCat === cat ? ' active' : ''}`}
-                    onClick={() => setFxCat(cat)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
               </div>
             )}
 
             {dockTab === 'transitions' && (
-              <>
-                <div className="dock-filter-pills" style={{ justifyContent: 'space-between' }}>
-                  <button
-                    type="button"
-                    className={`dock-pill${trMode === 'clip' ? ' active' : ''}`}
-                    onClick={() => setTrMode('clip')}
-                  >
-                    {zh ? '⇄ 独立转场片段' : '⇄ Transition Clip'}
-                  </button>
-                  <button
-                    type="button"
-                    className={`dock-pill${trMode === 'seam' ? ' active' : ''}`}
-                    onClick={() => setTrMode('seam')}
-                  >
-                    {zh ? '◧ 接缝转场' : '◧ Seam'}
-                  </button>
-                </div>
-                <div className="dock-filter-pills">
-                  {(
-                    [
-                      ['all', zh ? '全部(32)' : 'All'],
-                      ['classic', zh ? '经典' : 'Classic'],
-                      ['kinetic', zh ? '冲击' : 'Kinetic'],
-                      ['optical', zh ? '光学' : 'Optical'],
-                      ['geometric', zh ? '几何' : 'Geom']
-                    ] as const
-                  ).map(([cat, lbl]) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      className={`dock-pill${trCat === cat ? ' active' : ''}`}
-                      onClick={() => setTrCat(cat)}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            {dockTab === 'looks' && (
-              <div className="dock-filter-pills">
-                {(
-                  [
-                    ['all', zh ? '全部(36)' : 'All'],
-                    ['film_stock', zh ? '胶片' : 'Film'],
-                    ['cinema', zh ? '电影' : 'Cinema'],
-                    ['mono_retro', zh ? '黑白/复古' : 'Mono'],
-                    ['classic', zh ? '经典' : 'Classic']
-                  ] as const
-                ).map(([cat, lbl]) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    className={`dock-pill${lookCat === cat ? ' active' : ''}`}
-                    onClick={() => setLookCat(cat)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
+              <div className="dock-filter-pills" style={{ justifyContent: 'space-between' }}>
+                <button type="button" className={`dock-pill${trMode === 'clip' ? ' active' : ''}`} onClick={() => setTrMode('clip')}>
+                  {zh ? '⇄ 独立转场片段' : '⇄ Transition Clip'}
+                </button>
+                <button type="button" className={`dock-pill${trMode === 'seam' ? ' active' : ''}`} onClick={() => setTrMode('seam')}>
+                  {zh ? '◧ 接缝转场' : '◧ Seam'}
+                </button>
               </div>
             )}
 
+            {(() => {
+              const railSpec: { prefix: string; active: string; set: (v: string) => void; items: DockCategoryItem[] } | null =
+                dockTab === 'audio' && audioSubTab === 'sfx'
+                  ? { prefix: 'dock-audio', active: audioCat, set: setAudioCat, items: [{ id: 'all', label: zh ? '全部' : 'All' }, { id: 'bgm', label: zh ? '配乐' : 'BGM' }, { id: 'transition', label: zh ? '转场音' : 'Whoosh' }, { id: 'impact', label: zh ? '重音' : 'Impact' }, { id: 'riser', label: zh ? '推进' : 'Riser' }, { id: 'ui', label: 'UI' }, { id: 'ambience', label: zh ? '环境' : 'Amb' }] }
+                  : dockTab === 'fx'
+                    ? { prefix: 'dock-fx', active: fxCat, set: setFxCat, items: [{ id: 'all', label: zh ? '全部' : 'All' }, { id: 'blur', label: zh ? '模糊' : 'Blur' }, { id: 'optics', label: zh ? '光学' : 'Optics' }, { id: 'film', label: zh ? '胶片' : 'Film' }, { id: 'kinetic', label: zh ? '抖动' : 'Kinetic' }, { id: 'retro', label: zh ? '复古' : 'Retro' }, { id: 'stylize', label: zh ? '风格' : 'Stylize' }] }
+                    : dockTab === 'transitions'
+                      ? { prefix: 'dock-tr', active: trCat, set: setTrCat, items: [{ id: 'all', label: zh ? '全部' : 'All' }, { id: 'classic', label: zh ? '经典' : 'Classic' }, { id: 'kinetic', label: zh ? '冲击' : 'Kinetic' }, { id: 'optical', label: zh ? '光学' : 'Optical' }, { id: 'geometric', label: zh ? '几何' : 'Geom' }] }
+                      : dockTab === 'looks'
+                        ? { prefix: 'dock-look', active: lookCat, set: setLookCat, items: [{ id: 'all', label: zh ? '全部' : 'All' }, { id: 'film_stock', label: zh ? '胶片' : 'Film' }, { id: 'cinema', label: zh ? '电影' : 'Cinema' }, { id: 'mono_retro', label: zh ? '复古' : 'Mono' }, { id: 'classic', label: zh ? '经典' : 'Classic' }] }
+                        : null
+              const scrollBody = (
             <div className="dock-panel-scroll">
               {dockTab === 'audio' && audioSubTab === 'tts' && (
                 <div data-testid="tts-panel" style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '2px 0' }}>
@@ -1533,6 +1446,13 @@ export const ResourceDockPane: React.FC<ResourceDockPaneProps> = React.memo((pro
                 </div>
               )}
             </div>
+              )
+              return railSpec ? (
+                <ResourceDockCategoryRail testIdPrefix={railSpec.prefix} categories={railSpec.items} activeId={railSpec.active} onSelect={railSpec.set}>
+                  {scrollBody}
+                </ResourceDockCategoryRail>
+              ) : scrollBody
+            })()}
           </div>
         )}
       </div>

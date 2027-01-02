@@ -12,8 +12,8 @@ import { ExportProgressPill } from './ExportProgressPill'
 import { FolderOpenIcon, SparkIcon } from './Icons'
 import { MagicAuditLogPopover } from './MagicAuditLogPopover'
 
-export type ThemeMode = 'dark' | 'grey' | 'amber' | 'light' | 'system'
-export type ResolvedTheme = 'dark' | 'grey' | 'amber' | 'light'
+export type ThemeMode = 'jianying' | 'dark' | 'grey' | 'amber' | 'light' | 'system'
+export type ResolvedTheme = 'jianying' | 'dark' | 'grey' | 'amber' | 'light'
 
 export interface ProjectTabMeta {
   id: string
@@ -231,14 +231,18 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
             : ''
   const liveVerb = magicActivity || stageFallback
 
+  const zh = language === 'zh-CN'
+  const jianyingThemeLabel = zh ? '剪映暗黑青' : 'JianYing Cyan'
   const resolvedThemeLabel =
-    resolvedTheme === 'light'
-      ? tr.themeLight
-      : resolvedTheme === 'grey'
-        ? tr.themeGrey
-        : resolvedTheme === 'amber'
-          ? tr.themeAmber
-          : tr.themeDark
+    resolvedTheme === 'jianying'
+      ? jianyingThemeLabel
+      : resolvedTheme === 'light'
+        ? tr.themeLight
+        : resolvedTheme === 'grey'
+          ? tr.themeGrey
+          : resolvedTheme === 'amber'
+            ? tr.themeAmber
+            : tr.themeDark
 
   return (
     <header
@@ -412,15 +416,17 @@ export const TopTitleBar: React.FC<TopTitleBarProps> = React.memo(({
         >
           <span aria-hidden="true">◐</span>
           <span className="titlebar-theme-name">
-            {theme === 'dark'
-              ? tr.themeDark
-              : theme === 'grey'
-                ? tr.themeGrey
-                : theme === 'amber'
-                  ? tr.themeAmber
-                  : theme === 'light'
-                    ? tr.themeLight
-                    : resolvedThemeLabel}
+            {theme === 'jianying'
+              ? jianyingThemeLabel
+              : theme === 'dark'
+                ? tr.themeDark
+                : theme === 'grey'
+                  ? tr.themeGrey
+                  : theme === 'amber'
+                    ? tr.themeAmber
+                    : theme === 'light'
+                      ? tr.themeLight
+                      : resolvedThemeLabel}
           </span>
         </button>
 

@@ -34,7 +34,7 @@ interface MagicShowOverlayProps {
   enabled: boolean
   project: Project
   thumbs: Record<string, string>
-  resolvedTheme: 'dark' | 'grey' | 'amber' | 'light'
+  resolvedTheme: 'jianying' | 'dark' | 'grey' | 'amber' | 'light'
   timelineRef: React.RefObject<TimelineCanvasHandle | null>
   magicMarksRef: React.MutableRefObject<MagicMarks | null>
   landedClipIdsRef: React.MutableRefObject<Set<string>>

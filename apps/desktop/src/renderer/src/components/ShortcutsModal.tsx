@@ -7,7 +7,7 @@ import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import { resetAllShortcuts } from '../utils/shortcuts'
 import { kbd } from '../shell/kbd'
-import { ShortcutEditableGroups, useShortcutBindings } from './ShortcutEditorPanel'
+import { ShortcutEditableGroups, ShortcutPresetSwitcher, useShortcutBindings } from './ShortcutEditorPanel'
 import { ModalShell } from './ui/ModalShell'
 
 interface ShortcutsModalProps {
@@ -127,6 +127,8 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ language, onClos
           </div>
         </div>
 
+        <ShortcutPresetSwitcher language={language} onToast={onToast} />
+
         <div className="shortcuts-grid">
           {filteredGlobal.length > 0 && (
             <div className="shortcuts-group">
@@ -171,6 +173,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ language, onClos
             setRecordingId={setRecordingId}
             language={language}
             headingMarginBottom={8}
+            hidePresetSwitcher
           />
         </div>
 

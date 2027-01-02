@@ -8,9 +8,10 @@ import { getTranslations, type AppLanguage } from '../i18n'
 import { getExtraTranslations } from '../i18nExtra'
 import { getWaveBTranslations } from '../i18nWaveB'
 import type { Clip, Project, TimelineSequence, Track } from '../types/project'
-import { formatComboDisplay } from '../utils/shortcuts'
+import { formatComboDisplay, getResolvedShortcuts, subscribeShortcutChanges } from '../utils/shortcuts'
 import { CAPTION_ROW_H } from '../utils/timelineLayout'
 import { BladeIcon, SelectIcon, StudioIcon } from './Icons'
+import { TimelineJianyingLeftActions, TimelineJianyingRightToggles } from './TimelineJianyingQuickBar'
 
 export { CAPTION_ROW_H }
 
@@ -348,6 +349,12 @@ interface TimelineToolbarProps {
   totalDuration: number
   onSelectTool: (t: 'select' | 'blade' | 'slip') => void
   onSplit: () => void
+  onRippleTrimHead?: () => void
+  onRippleTrimTail?: () => void
+  onFreezeFrame?: () => void
+  onReverseClip?: () => void
+  onMirrorClip?: () => void
+  onRotateClip90?: () => void
   onMergeClips?: () => void
   onDelete: () => void
   onUndo: () => void
@@ -403,6 +410,12 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   totalDuration,
   onSelectTool,
   onSplit,
+  onRippleTrimHead,
+  onRippleTrimTail,
+  onFreezeFrame,
+  onReverseClip,
+  onMirrorClip,
+  onRotateClip90,
   onMergeClips,
   onDelete,
   onUndo,
@@ -458,6 +471,8 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
   const rangeDur = Math.max(0, rangeOut - rangeIn)
 
   const stripPlus = (s: string): string => s.replace(/^\+\s*/, '')
+  const [scMap, setScMap] = useState(() => getResolvedShortcuts())
+  useEffect(() => subscribeShortcutChanges(() => setScMap(getResolvedShortcuts())), [])
   const toolSelectLabel = zh ? '选择工具' : 'Select Tool'
   const toolBladeLabel = zh ? '刀片工具' : 'Blade Tool'
   const toolSlipLabel = zh ? '滑移编辑工具 (Y) — 固定入出位置滑动源素材区间' : 'Slip Tool (Y) — Slide source window keeping timeline bounds fixed'
@@ -527,7 +542,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
             aria-label={toolSelectLabel}
             className={`tool-btn dc-tl-icon-btn ${tool === 'select' ? 'active' : ''}`}
             onClick={() => onSelectTool('select')}
-            title={`${toolSelectLabel} (V)`}
+            title={`${toolSelectLabel} (${formatComboDisplay(scMap.toolSelect)})`}
           >
             <SelectIcon size={15} />
           </button>
@@ -538,7 +553,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
             aria-label={toolBladeLabel}
             className={`tool-btn dc-tl-icon-btn ${tool === 'blade' ? 'active' : ''}`}
             onClick={() => onSelectTool('blade')}
-            title={`${toolBladeLabel} (C)`}
+            title={`${toolBladeLabel} (${formatComboDisplay(scMap.toolBlade)})`}
           >
             <BladeIcon size={15} />
           </button>
@@ -557,60 +572,25 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
 
         <span className="tool-sep" />
 
-        <button
-          type="button"
-          data-testid="tl-btn-split"
-          aria-label={tr.split}
-          className="tool-btn dc-tl-icon-btn"
-          onClick={onSplit}
-          title={`${ex.scSplit} (B)`}
-        >
+        <button type="button" data-testid="tl-btn-split" aria-label={tr.split} className="tool-btn dc-tl-icon-btn" onClick={onSplit} title={`${ex.scSplit} (${formatComboDisplay(scMap.split)})`}>
           <TlSplitIcon />
         </button>
         {onMergeClips && (
-          <button
-            type="button"
-            className="tool-btn dc-tl-icon-btn"
-            data-testid="btn-merge-clips"
-            aria-label={wb.mergeClipsBtn}
-            disabled={!canMergeClips}
-            onClick={onMergeClips}
-            title={wb.mergeClipsTitle}
-          >
+          <button type="button" className="tool-btn dc-tl-icon-btn" data-testid="btn-merge-clips" aria-label={wb.mergeClipsBtn} disabled={!canMergeClips} onClick={onMergeClips} title={wb.mergeClipsTitle}>
             <TlMergeIcon />
           </button>
         )}
-        <button
-          type="button"
-          data-testid="tl-btn-delete"
-          aria-label={tr.deleteBtn}
-          className="tool-btn dc-tl-icon-btn"
-          disabled={!hasSelection}
-          onClick={onDelete}
-          title={`${ex.scDeleteRipple} (Del / Shift+Del)`}
-        >
+        <button type="button" data-testid="tl-btn-delete" aria-label={tr.deleteBtn} className="tool-btn dc-tl-icon-btn" disabled={!hasSelection} onClick={onDelete} title={`${ex.scDeleteRipple} (Del / Backspace)`}>
           <StudioIcon name="trash" size={14} />
         </button>
-        <button
-          type="button"
-          data-testid="tl-btn-undo"
-          aria-label={tr.undo}
-          className="tool-btn dc-tl-icon-btn"
-          onClick={onUndo}
-          title={`${tr.undo} (${formatComboDisplay('Mod+Z')})`}
-        >
+        <button type="button" data-testid="tl-btn-undo" aria-label={tr.undo} className="tool-btn dc-tl-icon-btn" onClick={onUndo} title={`${tr.undo} (${formatComboDisplay('Mod+Z')})`}>
           <TlUndoIcon />
         </button>
-        <button
-          type="button"
-          data-testid="tl-btn-redo"
-          aria-label={tr.redo}
-          className="tool-btn dc-tl-icon-btn"
-          onClick={onRedo}
-          title={`${tr.redo} (${formatComboDisplay('Mod+Shift+Z')})`}
-        >
+        <button type="button" data-testid="tl-btn-redo" aria-label={tr.redo} className="tool-btn dc-tl-icon-btn" onClick={onRedo} title={`${tr.redo} (${formatComboDisplay('Mod+Shift+Z')})`}>
           <TlUndoIcon redo />
         </button>
+        <span className="tool-sep" />
+        <TimelineJianyingLeftActions language={language} hasSelection={hasSelection} onRippleTrimHead={onRippleTrimHead} onRippleTrimTail={onRippleTrimTail} onFreezeFrame={onFreezeFrame} onReverseClip={onReverseClip} onMirrorClip={onMirrorClip} onRotateClip90={onRotateClip90} />
 
         <span className="tool-sep" />
 
@@ -697,18 +677,9 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = React.memo(({
           </button>
         </div>
 
+        <TimelineJianyingRightToggles language={language} magneticTimelineOn={magneticTimelineOn} snapOn={snapOn} linkageOn={linkageOn} skimOn={skimOn} onToggleMagneticTimeline={onToggleMagneticTimeline} onToggleSnap={onToggleSnap} onToggleLinkage={onToggleLinkage} onToggleSkim={onToggleSkim} />
         <span className="tool-sep" />
-
-        <button
-          ref={snapMenu.btnRef}
-          type="button"
-          data-testid="tl-btn-snap-menu"
-          aria-haspopup="menu"
-          aria-expanded={snapMenu.open}
-          className={`tool-btn dc-tl-menu-btn${snapMenu.open ? ' is-open' : ''}`}
-          onClick={snapMenu.toggle}
-          title={zh ? '吸附与联动：擦洗音 / 胶片条 / 吸附 / 帧对齐 / 粘连 / 磁吸 / 联动 / 带叠层' : 'Snapping & Linking options'}
-        >
+        <button ref={snapMenu.btnRef} type="button" data-testid="tl-btn-snap-menu" aria-haspopup="menu" aria-expanded={snapMenu.open} className={`tool-btn dc-tl-menu-btn${snapMenu.open ? ' is-open' : ''}`} onClick={snapMenu.toggle} title={zh ? '更多吸附与联动设置' : 'More Snapping & Linking options'}>
           <StudioIcon name="link" size={13} />
           <span>{zh ? '吸附与联动' : 'Snap & Link'}</span>
           <span className="timeline-ai-caret" aria-hidden="true">▾</span>
@@ -1125,10 +1096,12 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
         const gainVal = Number.isFinite(track.gainDB) ? track.gainDB : 0
         const otherAudioTracks = audioTrackItems.filter((a) => a.track.id !== track.id)
 
+        const isMainVideo = track.kind === 'video' && index === 0
+
         return (
           <div
             key={track.id}
-            className={`track-header-row ${track.locked ? 'locked' : ''} ${dragOverTrackId === track.id ? 'drag-over' : ''}`}
+            className={`track-header-row ${isMainVideo ? 'is-main-video-track' : ''} ${track.locked ? 'locked' : ''} ${dragOverTrackId === track.id ? 'drag-over' : ''}`}
             style={{ height: rowHeight }}
             onDragOver={(e) => {
               if (track.locked || !onDropToTrackHeader) return
@@ -1148,8 +1121,9 @@ export const TrackHeaders: React.FC<TrackHeadersProps> = React.memo(({
             }}
           >
             <div className="track-header-top">
-              <span className="mono" style={{ fontWeight: 600, color: track.locked ? 'var(--accent)' : 'var(--text-dim)', fontSize: 11 }}>
+              <span className="mono" style={{ fontWeight: 600, color: track.locked ? 'var(--accent)' : 'var(--text-dim)', fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 {label}
+                {isMainVideo && <span className="dc-main-track-tag">{language === 'zh-CN' ? '主轨' : 'MAIN'}</span>}
               </span>
               {track.kind === 'audio' && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>

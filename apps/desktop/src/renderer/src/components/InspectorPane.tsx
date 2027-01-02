@@ -27,6 +27,7 @@ import { StudioIcon } from './Icons'
 import { CollapsibleSection, ParamValueInput } from './InspectorPrimitives'
 import { TextInspectorSection, SolidInspectorSection } from './InspectorTextSolid'
 import { InspectorShapeSection } from './InspectorShape'
+import { InspectorVideoSubTabs, type VideoSubTabId } from './InspectorVideoSubTabs'
 import { summarizeEditSelection } from '../studio/editSelectionModel'
 import type { TimelineGenerativeInit } from '../studio/components/TimelineGenerativeModal'
 
@@ -252,6 +253,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   const [clipPropsMenuOpen, setClipPropsMenuOpen] = useState(false)
   type InspectorGroupTab = 'video' | 'audio' | 'speed' | 'motion' | 'adjust'
   const [inspectorTab, setInspectorTab] = useState<InspectorGroupTab>('video')
+  const [videoSubTab, setVideoSubTab] = useState<VideoSubTabId>('all')
+  useEffect(() => { setVideoSubTab('all') }, [selectedClip?.id])
   const [batchSpeedDraft, setBatchSpeedDraft] = useState('')
 
   const inspectorTabs = useMemo((): Array<{ id: InspectorGroupTab; label: string; modified: boolean }> => {
@@ -979,7 +982,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
         </div>
       )}
 
-      <div className="inspector-body">
+      <div className={`inspector-body${selectedClip && activeTab === 'video' && videoSubTab !== 'all' ? ` dc-insp-filter-${videoSubTab}` : ''}`}>
         {!selectedClip ? (
           <>
             <div className="inspector-section" style={{ color: 'var(--text-dim)', lineHeight: 1.6 }}>
@@ -1088,36 +1091,19 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
           </>
         ) : (
           <>
-            {activeTab === 'video' && (
+            {activeTab === 'video' && (selectedClip.kind === 'video' || selectedClip.kind === 'image' || selectedClip.kind === 'solid' || selectedClip.kind === 'shape') && (
+              <InspectorVideoSubTabs language={language} active={videoSubTab} onChange={setVideoSubTab} />
+            )}
+            {activeTab === 'video' && (videoSubTab === 'all' || videoSubTab === 'basic') && (
               <div>
-                <button
-                  type="button"
-                  className="inspector-captions-toggle"
-                  onClick={onToggleInspectorCaptions}
-                >
-                  <span className="section-label" style={{ color: 'inherit' }}>
-                    {tr.captions} {captionStateLabel}
-                  </span>
+                <button type="button" className="inspector-captions-toggle" onClick={onToggleInspectorCaptions}>
+                  <span className="section-label" style={{ color: 'inherit' }}>{tr.captions} {captionStateLabel}</span>
                   <span className="mono" style={{ fontSize: 10 }}>{showInspectorCaptions ? '▾' : '▸'}</span>
                 </button>
                 {showInspectorCaptions && (
                   <div style={{ marginTop: 10 }}>
                     <Suspense fallback={null}>
-                      <InspectorCaptions
-                        project={project}
-                        projectName={projectTitle}
-                        language={language}
-                        playheadRef={playheadRef}
-                        onMutateProject={onMutateProject}
-                        onLiveProject={onLiveProject}
-                        onCommit={onCommit}
-                        onSeek={onSeek}
-                        onToast={onToast}
-                        showSafeZones={showSafeZones}
-                        onToggleSafeZones={onToggleSafeZones}
-                        onAvoidFaceSafeZone={onAvoidFaceSafeZone}
-                        transcriptsByPath={transcriptsByPath}
-                      />
+                      <InspectorCaptions project={project} projectName={projectTitle} language={language} playheadRef={playheadRef} onMutateProject={onMutateProject} onLiveProject={onLiveProject} onCommit={onCommit} onSeek={onSeek} onToast={onToast} showSafeZones={showSafeZones} onToggleSafeZones={onToggleSafeZones} onAvoidFaceSafeZone={onAvoidFaceSafeZone} transcriptsByPath={transcriptsByPath} />
                     </Suspense>
                   </div>
                 )}
@@ -1799,7 +1785,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               </CollapsibleSection>
             )}
 
-            {activeTab === 'video' && selectedClip.kind !== 'audio' && selectedClip.kind !== 'transition' && (
+            {activeTab === 'video' && (videoSubTab === 'all' || videoSubTab === 'basic') && selectedClip.kind !== 'audio' && selectedClip.kind !== 'transition' && (
               <div className="inspector-section" style={{ paddingBottom: 6 }}>
                 <div className="param-row" style={{ gridTemplateColumns: '68px 1fr' }}>
                   <span style={{ color: 'var(--text-dim)' }}>{wb.lblBlendMode}</span>

@@ -579,24 +579,17 @@ export const MediaLibraryPane: React.FC<MediaLibraryPaneProps> = React.memo(({
         {filteredAssets.length === 0 ? (
           <div style={{ gridColumn: '1 / -1', color: 'var(--text-faint)', padding: '24px 8px', textAlign: 'center', lineHeight: 1.6 }}>
             {totalAssetsCount === 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
-                <div>{tr.dropMediaHint}</div>
+              <div className="dc-jy-media-dropzone" data-testid="media-empty-dropzone">
+                <button type="button" className="dc-jy-media-import-hero" data-testid="btn-media-empty-import" onClick={onOpenImport}>
+                  <span>+ {zh ? '导入' : 'Import'}</span>
+                </button>
+                <div style={{ fontSize: 11.5 }}>{tr.dropMediaHint}</div>
                 <div className="empty-cta-stack">
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    onClick={onOpenCases}
-                    title={ex.casesModalSubtitle}
-                  >
+                  <button type="button" className="pill-btn" onClick={onOpenCases} title={ex.casesModalSubtitle}>
                     <SparkIcon />
                     <span>{tr.browseCasesCta}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    onClick={onLoadSamples}
-                    title={tr.loadDemoMedia}
-                  >
+                  <button type="button" className="pill-btn" onClick={onLoadSamples} title={tr.loadDemoMedia}>
                     {tr.loadDemoMedia}
                   </button>
                 </div>

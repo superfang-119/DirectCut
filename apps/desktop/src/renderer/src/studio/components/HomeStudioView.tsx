@@ -17,6 +17,7 @@ import { TemplateDetailModal } from './TemplateDetailModal'
 import { CreationTaskWizard, type CreationTaskTarget } from './CreationTaskWizard'
 import { WebsiteSizzleModal, type WebsiteSizzlePlanResult } from './WebsiteSizzleModal'
 import { HistoryFilmPanel } from './HistoryFilmPanel'
+import { HomeRecentDraftGrid } from './HomeRecentDraftGrid'
 import '../styles/studio-workbenches-a.css'
 
 export interface HomeStudioViewProps {
@@ -792,35 +793,13 @@ export const HomeStudioView: React.FC<HomeStudioViewProps> = ({
                   </button>
                 </div>
               </div>
-              <div className="home-recent-track-wrap">
-                <div className="home-recent-row" ref={recentRowRef}>
-                  {recentProjects.map((entry) => (
-                    <div key={entry.id || entry.projectPath || entry.name} className="home-recent-card" data-testid={`recent-project-${entry.id}`}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <span className="home-recent-name" title={entry.name}>{entry.name}</span>
-                        <span className="wb-pill">{entry.aspectRatio || '16:9'}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--text-dim)' }}>
-                        <span>{t('homeShotsCount', { count: entry.shotCount })}</span>
-                        <span>·</span>
-                        <span>{entry.updatedAt ? entry.updatedAt.slice(0, 16).replace('T', ' ') : t('homeJustNow')}</span>
-                      </div>
-                      <div className="home-recent-path" title={entry.projectPath || t('homeUnsavedHint')}>
-                        {entry.projectPath || t('homeUnsavedDraft')}
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
-                        <button
-                          className="btn btn-xs"
-                          disabled={effectiveBusy || !entry.projectPath}
-                          onClick={() => entry.projectPath && void onOpenRecentProject(entry.projectPath)}
-                        >
-                          {entry.projectPath ? t('homeOpenArrow') : t('homeUnsavedTag')}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <HomeRecentDraftGrid
+                recentProjects={recentProjects}
+                effectiveBusy={effectiveBusy}
+                recentRowRef={recentRowRef}
+                t={t}
+                onOpenRecentProject={onOpenRecentProject}
+              />
               </>
             )}
           </section>

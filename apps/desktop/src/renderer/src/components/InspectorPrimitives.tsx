@@ -247,7 +247,7 @@ export const CollapsibleSection: React.FC<CollapsibleSectionProps> = ({
   const hasMenu = Boolean(onCopySection || onPasteSection || onResetSection)
 
   return (
-    <div className="insp-collapsible">
+    <div className="insp-collapsible" data-section-id={id}>
       <div className="insp-collapsible-head">
         <button type="button" className="insp-collapsible-toggle" onClick={toggle}>
           <span className="insp-chevron mono">{open ? '▾' : '▸'}</span>

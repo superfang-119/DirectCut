@@ -26,7 +26,7 @@ interface MagicThinkingOverlayProps {
   landedClipIdsRef: React.MutableRefObject<Set<string>>
   project: Project
   timelineRef: React.RefObject<TimelineCanvasHandle | null>
-  resolvedTheme: 'dark' | 'grey' | 'amber' | 'light'
+  resolvedTheme: 'jianying' | 'dark' | 'grey' | 'amber' | 'light'
   enabled: boolean
   cancelHintText: string
   onAbort: () => void

@@ -68,6 +68,7 @@ export interface EditorShortcutsHandlers {
   onZoomFit: () => void
   onSetTool: (t: 'select' | 'blade' | 'slip') => void
   onToggleSnap: () => void
+  onToggleMagnetic?: () => void
   onToggleSticky: () => void
   onToggleSkim: () => void
   onClearedInOutToast: () => void
@@ -304,6 +305,9 @@ export function useEditorShortcuts(handlers: EditorShortcutsHandlers): void {
             break
           case 'toggleSnap':
             h.onToggleSnap()
+            break
+          case 'toggleMagnetic':
+            h.onToggleMagnetic?.()
             break
           case 'toggleSticky':
             h.onToggleSticky()

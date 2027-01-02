@@ -1,0 +1,391 @@
+/* Copyright (c) 2026 方知微 (Fang Zhiwei) — DirectCut | Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial */
+/* 剪映专业版风格高对比暗黑青主题 + 剪辑页高频交互样式（独立样式模块，避免主 theme.css 膨胀） */
+
+/* ============================================================================
+ * 1. 剪映专业版暗黑青主题（默认主题 · 高对比纯黑底 + 标志青蓝高亮 #00cae0）
+ * ============================================================================ */
+[data-theme='jianying'] {
+  color-scheme: dark;
+  --bg: #111214;
+  --lane: #16181c;
+  --lane-alt: #131519;
+  --panel: #181a1f;
+  --sheet: #1d2026;
+  --transport: #16181c;
+  --field: #22252d;
+  --raised: #252932;
+  --button: #282c36;
+  --button-hover: #323846;
+  --well: #1e2128;
+  --control: #3a404f;
+  --hairline: rgba(255, 255, 255, 0.06);
+  --stroke: rgba(255, 255, 255, 0.095);
+  --hover: rgba(0, 202, 224, 0.09);
+  --top-light: rgba(255, 255, 255, 0.05);
+  --text: #f3f5f8;
+  --text-dim: #9da5b4;
+  --text-faint: #677080;
+  --on-text: #061316;
+  --accent: #00cae0;
+  --snap: #38e8ff;
+  --clip-video: #1c3d4e;
+  --clip-audio: #143e36;
+  --clip-text: #4c3222;
+  --clip-stroke: rgba(255, 255, 255, 0.16);
+  --accent-soft: rgba(0, 202, 224, 0.16);
+  --sel-bg: rgba(0, 202, 224, 0.17);
+  --sel-fg: #5ceeff;
+  --sel-border: rgba(0, 202, 224, 0.5);
+  --green: #18c98d;
+  --green-soft: rgba(24, 201, 141, 0.15);
+  --purple: #9b7bff;
+  --purple-soft: rgba(155, 123, 255, 0.16);
+  --amber: #f5b42a;
+  --amber-soft: rgba(245, 180, 42, 0.16);
+  --red: #f25555;
+  --red-soft: rgba(242, 85, 85, 0.16);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.26);
+  --scrollbar-thumb-hover: rgba(0, 202, 224, 0.48);
+  --scrollbar-thumb-active: rgba(0, 202, 224, 0.72);
+  --dc-modal-shadow: 0 20px 52px rgba(0, 0, 0, 0.52), 0 4px 14px rgba(0, 0, 0, 0.34);
+  --dc-popover-shadow: 0 14px 36px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+[data-theme='jianying'] .inspector-capcut-tab.active,
+[data-theme='jianying'] .dc-dock-nav .resource-dock-tab.active {
+  color: var(--sel-fg);
+}
+
+[data-theme='jianying'] .timeline-pane {
+  background: #121418;
+}
+
+/* ============================================================================
+ * 2. 快捷键方案切换栏（剪映专业版 / DirectCut 原版）
+ * ============================================================================ */
+.dc-sc-preset-bar {
+  grid-column: 1 / -1;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  background: var(--field);
+  border: 1px solid var(--stroke);
+}
+
+.dc-sc-preset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dc-sc-preset-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dc-sc-preset-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.dc-sc-preset-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--well);
+  border: 1px solid var(--stroke);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.dc-sc-preset-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.dc-sc-preset-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.dc-sc-preset-btn.active {
+  background: var(--sel-bg);
+  color: var(--sel-fg);
+  border-color: var(--sel-border);
+}
+
+/* ============================================================================
+ * 3. 时间线工具栏剪映直达开关与高频按钮
+ * ============================================================================ */
+.dc-jy-quick-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.dc-jy-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.dc-jy-toggle-btn:hover:not(:disabled) {
+  background: var(--button-hover);
+  color: var(--text);
+}
+
+.dc-jy-toggle-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+
+.dc-jy-toggle-btn.active {
+  background: var(--sel-bg);
+  color: var(--sel-fg);
+  border-color: var(--sel-border);
+}
+
+/* ============================================================================
+ * 4. 播放器右下角画幅比例速切（原始 / 16:9 / 9:16 / 1:1 / 4:3）
+ * ============================================================================ */
+.dc-viewer-aspect-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.dc-viewer-aspect-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--stroke);
+  background: var(--button);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.dc-viewer-aspect-btn:hover,
+.dc-viewer-aspect-btn.is-open {
+  background: var(--button-hover);
+  border-color: var(--sel-border);
+  color: var(--sel-fg);
+}
+
+.dc-viewer-aspect-menu {
+  position: fixed;
+  z-index: 950;
+  width: 176px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--sheet);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--dc-popover-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dc-viewer-aspect-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.dc-viewer-aspect-item:hover {
+  background: var(--hover);
+}
+
+.dc-viewer-aspect-item.active {
+  background: var(--sel-bg);
+  color: var(--sel-fg);
+  border-color: var(--sel-border);
+  font-weight: 600;
+}
+
+.dc-viewer-aspect-dim {
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+/* ============================================================================
+ * 5. 左上资源坞：剪映式「左二级分类树 + 右视觉网格 + 悬浮 + 一键入轨」
+ * ============================================================================ */
+.dc-jy-dock-split {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 6px;
+  min-height: 0;
+  flex: 1;
+}
+
+.dc-jy-dock-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-right: 6px;
+  border-right: 1px solid var(--hairline);
+  overflow-y: auto;
+}
+
+.dc-jy-dock-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.dc-jy-dock-rail-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.dc-jy-dock-rail-btn.active {
+  background: var(--sel-bg);
+  color: var(--sel-fg);
+  border-color: var(--sel-border);
+  font-weight: 600;
+}
+
+.dc-jy-dock-content {
+  min-width: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 卡片悬浮青色 + 一键上轨徽章 */
+.resource-dock-card {
+  position: relative;
+}
+
+.resource-dock-card::after {
+  content: '+';
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--accent);
+  color: var(--on-text);
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 20px;
+  text-align: center;
+  opacity: 0;
+  transform: scale(0.86);
+  pointer-events: none;
+  transition: opacity 110ms ease, transform 110ms ease;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.resource-dock-card:hover::after {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* ============================================================================
+ * 6. 右侧属性「画面」二级子标签（全部 / 基础 / 抠像 / 蒙版）
+ * ============================================================================ */
+.dc-insp-subtabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 8px;
+  border-radius: 7px;
+  background: var(--well);
+  border: 1px solid var(--stroke);
+}
+
+.dc-insp-subtab-btn {
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.dc-insp-subtab-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.dc-insp-subtab-btn.active {
+  background: var(--sel-bg);
+  color: var(--sel-fg);
+  border-color: var(--sel-border);
+}
+
+/* 二级筛选模式下精准过滤 CollapsibleSection，保持 DOM 挂载与全部既有 testid 零破坏 */
+.dc-insp-filter-basic .insp-collapsible[data-section-id='chroma'],
+.dc-insp-filter-basic .insp-collapsible[data-section-id='portraitMatte'],
+.dc-insp-filter-basic .insp-collapsible[data-section-id='interactiveMatte'],
+.dc-insp-filter-basic .insp-collapsible[data-section-id='mask'] {
+  display: none !important;
+}
+
+.dc-insp-filter-cutout .inspector-section,
+.dc-insp-filter-cutout .insp-collapsible:not([data-section-id='chroma']):not([data-section-id='portraitMatte']):not([data-section-id='interactiveMatte']) {
+  display: none !important;
+}
+
+.dc-insp-filter-mask .inspector-section,
+.dc-insp-filter-mask .insp-collapsible:not([data-section-id='mask']) {
+  display: none !important;
+}
