@@ -1,8 +1,8 @@
 > **语言 / Languages**: [English](i18n/en/INDEX.md) · **简体中文** · [日本語](i18n/ja/INDEX.md) · [한국어](i18n/ko/INDEX.md)
 
-# DirectCut 文档总索引（`v3.0.0+` · 多阶段任务工作台 · `154/154` 统一 SSOT MCP）
+# DirectCut 文档总索引（`v3.1.0` · 多阶段任务工作台 · `154/154` 统一 SSOT MCP）
 
-> **品牌与兼容声明**：当前基线为 **`DirectCut v3.0.0+`（含 `v3.1.0` 生产一线六大批量剪辑与双语动画工作流升级）**，唯一桌面应用为 `@directcut/desktop`，统一 `:47920` 端口提供 **154 个主工具 / 5 分组 `edit[62]/studio[47]/media[13]/export[8]/system[24]` / 9 Resources / 14 兼容别名**，仅剪辑模式为 **107 工具**。当前功能图谱与任务式 UI 改版需求见 [需求 16](需求/16-DirectCut-v2.10.0-全功能基线与任务式UI改版需求.md)，待开发功能见 [需求 17](需求/17-DirectCut-待开发功能与竞品差距需求清单.md)，后续实施见 [计划 26](计划/26-DirectCut-任务式UI与创作闭环优化实施及Agent交接计划.md)，当前开发交接见 [培训 09](培训/09-DirectCut-v3.0.0-Agent开发交接与续作指南.md)。统一单文件 `.dcut` v2 容器，保持既有工程兼容路径；安装包零捆绑 Tela 与大模型权重。远端仓库：`https://github.com/superfang-119/DirectCut`；作者：**方知微 (Fang Zhiwei) (@superfang119)**。
+> **品牌与兼容声明**：当前基线为 **`DirectCut v3.1.0`（含生产一线六大批量剪辑与双语动画工作流升级 + Wave 4 六项高价值实战改进）**，唯一桌面应用为 `@directcut/desktop`，统一 `:47920` 端口提供 **154 个主工具 / 5 分组 `edit[62]/studio[47]/media[13]/export[8]/system[24]` / 9 Resources / 14 兼容别名**，仅剪辑模式为 **107 工具**。当前功能图谱与任务式 UI 改版需求见 [需求 16](需求/16-DirectCut-v2.10.0-全功能基线与任务式UI改版需求.md)，待开发功能见 [需求 17](需求/17-DirectCut-待开发功能与竞品差距需求清单.md)，后续实施见 [计划 26](计划/26-DirectCut-任务式UI与创作闭环优化实施及Agent交接计划.md)，当前开发交接见 [培训 09](培训/09-DirectCut-v3.0.0-Agent开发交接与续作指南.md)。统一单文件 `.dcut` v2 容器，保持既有工程兼容路径；安装包零捆绑 Tela 与大模型权重。远端仓库：`https://github.com/superfang-119/DirectCut`；作者：**方知微 (Fang Zhiwei) (@superfang119)**。
 
 本项目严格按**需求、计划、模块设计、测试、总结、培训**六大目录分类维护文档（共 **272 篇**业务文档）；每个子目录下均维护独立 `INDEX.md`，持续追踪已完成与待完成内容。
 

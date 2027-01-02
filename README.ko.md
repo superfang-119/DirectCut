@@ -4,23 +4,23 @@
 
 # DirectCut
 
-**오픈소스 · 로컬 퍼스트 통합 AI 영상 제작 · 전용 음악 스튜디오 & 4K60 전문 NLE 단일 데스크톱 앱 —— 9단계 워크벤치(`Ctrl+1–9`), 감독급 멀티 Agent 크루 대폭 업그레이드(일시정지 프레임 벡터 주석 + 정규화 ROI + PNG 저장 폴더 지정 · 실행 중 자동 대기열 & 원클릭 병합 · CLI `session_id` 이어받기 & 턴 요약 카드 · 통합 `Needs You` 수신함 인라인 답변 · 2계층 `CREW_MEMORY.md` 승인 게이트) & 소비자 6G+ GPU 소규모 크루 8대 실기 보강(6G–32G+ 4단계 VRAM 프리셋 + `--spill-dir` + 양자화 VAE · Windows `.cmd`/`.bat` 제로 `EINVAL` 런처 · `?groups=` `-32003` 서버 강제 차단 · 크로스 프로세스 OS 원자 GPU 락 · 원클릭 3데스크 편성 + `Ctrl+Shift+J` 전환 · `<=1024px` 참조 자동 리사이즈), 엑스트라 캐스팅 스튜디오(`#147`), 비트 온셋 드럼 락 컷(`#27`) & 산업 납품 팩(`#148`), 전용 음악 제작 페이지(`Ctrl+7`), 음반급 AI MV 엔진(`#142–145`) & Qwen3+VAD 가사 정렬, OFL 본고딕/본명조 SC 폰트 관리자(`#146`), 5D 포렌식 시각 QA, 로컬 보이스·성문 스튜디오, 엄선 9개 케이스 + 엑스트라 샘플 5종, 차세대 캔버스 `v2.5`, 152개 통합 MCP(`:47920` · `?compact=1` -57.6% 토큰 절감), 외부 Tela `v0.6.1` 전체 모델 지원, C++20 & WebGPU 4K 145+ FPS(캐시 338+ FPS), 통합 단일 `.dcut` v2 컨테이너.**
+**오픈소스 · 로컬 퍼스트 통합 AI 영상 제작 · 전용 음악 스튜디오 & 4K60 전문 NLE 단일 데스크톱 앱 —— 9단계 워크벤치(`Ctrl+1–9`), `v3.1.0` 실전 배치 편집·이중언어 애니메이션·3D 해설 12대 업그레이드(`#153 apply_timeline_blueprint` 단일 선언형 블루프린트 + 독립 이중언어/ASS 자막 + Windows 비-ASCII 경로 자동 스테이징, `#154 align_script_to_audio` 대본 강제 정렬 & 프레임 무음 트림, 44종 CC0 오디오[14종 코미디 SFX + `place_batch` + `bgm_duck_db`], 얼굴 회피 그라데이션 커버 & `1440×1440` 플래시카드, 루프백 MCP 자동 세션 갱신, `verify_export_qa` 3D/애니 프로파일 + 모바일 UI 세이프존 + `.srt` 대본 대조, `set_transform` 풀클립 줌 & 블랙 보더 클램프, 무점프 `color_only` 자막 & 32종 팩, `--mcp-serve --ready-file --keep-alive` & `add_clip(path)` 원스텝 삽입, 원클릭 `release_vram`), 감독급 멀티 Agent 크루, 소비자 6G+ GPU 소규모 크루, 엑스트라 캐스팅 스튜디오(`#147`), 비트 온셋 드럼 락 컷(`#27`) & 산업 납품 팩(`#148`), 전용 음악 제작 페이지(`Ctrl+7`), AI MV 엔진(`#142–145`), OFL 본고딕/본명조 SC 폰트 관리자(`#146`), 5D 포렌식 QA, 로컬 보이스·성문 스튜디오, 154개 통합 MCP(`:47920` · `?compact=1` -58.1% 토큰 절감), 외부 Tela `v0.6.1` 전체 모델 지원, C++20 & WebGPU 4K 145+ FPS(캐시 338+ FPS), 통합 단일 `.dcut` v2 컨테이너.**
 
-[![Version v3.0.0](https://img.shields.io/badge/Version-v3.0.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0)
-[![Windows x64](https://img.shields.io/badge/Download-Windows%20x64-0078d6?style=for-the-badge&logo=windows)](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0)
-[![MCP Tools 152/152](https://img.shields.io/badge/MCP%20Tools-152%2F152%20(5%20Groups)-10b981?style=for-the-badge)](#mcp-152-ko)
+[![Version v3.1.0](https://img.shields.io/badge/Version-v3.1.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v3.1.0)
+[![Windows x64](https://img.shields.io/badge/Download-Windows%20x64-0078d6?style=for-the-badge&logo=windows)](https://github.com/superfang-119/DirectCut/releases/tag/v3.1.0)
+[![MCP Tools 154/154](https://img.shields.io/badge/MCP%20Tools-154%2F154%20(5%20Groups)-10b981?style=for-the-badge)](#mcp-154-ko)
 [![9-Stage Unified App](https://img.shields.io/badge/Workflow-9--Stage%20Video%20%2B%20Music%20%2B%20NLE-f59e0b?style=for-the-badge)](#why-ko)
 [![4K GPU 145 FPS](https://img.shields.io/badge/4K%20GPU-145.4%20FPS%20%7C%20338.4%20Cached-8b5cf6?style=for-the-badge)](#benchmarks-ko)
 [![License GPLv3 OR Commercial](https://img.shields.io/badge/License-GPLv3%20%2F%20Commercial-3b82f6?style=for-the-badge)](LICENSE)
 
 [![Cross-Platform CI](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml/badge.svg)](https://github.com/superfang-119/DirectCut/actions/workflows/ci-cross-platform.yml)
 
-[v3.0.0 다운로드](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) ·
+[v3.1.0 다운로드](https://github.com/superfang-119/DirectCut/releases/tag/v3.1.0) ·
 [로컬 AI 제작 활성화 (Tela)](#tela-ai-production-ko) ·
 [AI 편집 데모](#demo-ko) ·
-[30초 빠른 시작 (152 MCP)](#quickstart-ko) ·
+[30초 빠른 시작 (154 MCP)](#quickstart-ko) ·
 [주요 기능](#capabilities-ko) ·
-[v3.0.0 벤치마크](#benchmarks-ko) ·
+[v3.1.0 벤치마크](#benchmarks-ko) ·
 [FAQ](#faq-ko) ·
 [English](README.md) ·
 [简体中文](README.zh-CN.md) ·
@@ -28,9 +28,9 @@
 
 <br />
 
-<img src="docs/assets/hero-workspace.jpg" alt="DirectCut v3.0.0 통합 9단계 AI 영상·음악 제작 & 4K60 NLE 데스크톱 스튜디오 —— 실시간 WebGPU 프리뷰, 리소스 독, 속성 인스펙터, 마그네틱 멀티 타임라인 및 152개 MCP 도구 제어" width="100%" />
+<img src="docs/assets/hero-workspace.jpg" alt="DirectCut v3.1.0 통합 9단계 AI 영상·음악 제작 & 4K60 NLE 데스크톱 스튜디오 —— 실시간 WebGPU 프리뷰, 리소스 독, 속성 인스펙터, 마그네틱 멀티 타임라인 및 154개 MCP 도구 제어" width="100%" />
 
-<sub><em>DirectCut v3.0.0은 AI 제작 · 전용 이미지／비디오／보이스／음악 워크벤치 · 4K60 비선형 편집을 하나의 앱으로 통합했습니다: 9개 작업 페이지(<code>Ctrl+1–9</code>, <code>Alt+0</code> 비디오 페이지), 단일 <code>:47920</code> MCP(152도구 / 5그룹 / 9 Resources / 14 별칭), 제로 오버헤드 편집 전용 모드를 제공합니다.</em></sub>
+<sub><em>DirectCut v3.1.0은 AI 제작 · 전용 이미지／비디오／보이스／음악 워크벤치 · 4K60 비선형 편집을 하나의 앱으로 통합했습니다: 9개 작업 페이지(<code>Ctrl+1–9</code>, <code>Alt+0</code> 비디오 페이지), 단일 <code>:47920</code> MCP(154도구 / 5그룹 / 9 Resources / 14 별칭), 제로 오버헤드 편집 전용 모드를 제공합니다.</em></sub>
 
 </div>
 
@@ -38,28 +38,29 @@
 
 <a id="why-ko"></a>
 
-## ✨ 왜 DirectCut `v3.0.0`인가요?
+## ✨ 왜 DirectCut `v3.1.0`인가요?
 
-캐릭터 카드, 엑스트라 군상, 무한 캔버스 DAG, AI 이미지·영상·음악 생성, 립싱크, 업스케일링, 그리고 프레임 정밀 타임라인 편집이 서로 단절된 스크립트나 값비싼 클라우드 구독 플랫폼에 흩어져 있으면 제작 흐름이 끊깁니다. **DirectCut `v3.0.0`**은 **풀스택 AI 영상 제작 · 멀티 Agent 크루 협업 · 전용 음악 스튜디오 · 4K60 비선형 편집**을 **단일 오픈소스 · 로컬 퍼스트 데스크톱 애플리케이션**으로 결합하여 **C++20 + `wgpu-native` + FFmpeg 9.1 LGPL + DirectML ONNX** 및 선택형 외부 **Tela**·로컬 오디오 엔진 관리를 한 창에서 제공합니다:
+캐릭터 카드, 엑스트라 군상, 무한 캔버스 DAG, AI 이미지·영상·음악 생성, 립싱크, 업스케일링, 그리고 프레임 정밀 타임라인 편집이 서로 단절된 스크립트나 값비싼 클라우드 구독 플랫폼에 흩어져 있으면 제작 흐름이 끊깁니다. **DirectCut `v3.1.0`**은 **풀스택 AI 영상 제작 · 멀티 Agent 크루 협업 · 전용 음악 스튜디오 · 4K60 비선형 편집**을 **단일 오픈소스 · 로컬 퍼스트 데스크톱 애플리케이션**으로 결합하여 **C++20 + `wgpu-native` + FFmpeg 9.1 LGPL + DirectML ONNX** 및 선택형 외부 **Tela**·로컬 오디오 엔진 관리를 한 창에서 제공합니다:
 
+- 🚀 **`v3.1.0` 신규 · 실전 배치 편집·이중언어 애니메이션·3D 해설 12대 업그레이드(`DC-F33 ～ DC-F44`)**: `#153 apply_timeline_blueprint` 단일 선언형 블루프린트 + 독립 이중언어/ASS 자막 & Windows 비-ASCII 경로 자동 스테이징, `#154 align_script_to_audio` 대본 강제 정렬 & 프레임 무음 트림, 44종 CC0 오디오(14종 코미디 SFX + `place_batch` + `bgm_duck_db`), 얼굴 회피 그라데이션 커버 & `1440×1440` 플래시카드, 루프백 MCP 자동 세션 갱신, `verify_export_qa` 3D/애니 프로파일 + 모바일 UI 3색 세이프존 + `.srt` 대본 대조, `set_transform` 풀클립 줌 & 블랙 보더 클램프, 무점프 `color_only` 자막(32종 팩), `--mcp-serve --ready-file --keep-alive` & `add_clip(path)` 원스텝 삽입, 및 `manage_engine(action="release_vram")` 원클릭 VRAM 해제를 지원합니다.
 - 🎬 **통합 9단계 워크벤치(`Ctrl+1–9`) + 감독급 멀티 Agent 크루 + 6G+ GPU 소규모 크루 8대 보강**:
   - **감독급 멀티 Agent 크루(`#138/#139` · 도구 수 0 증가)**: 일시정지 프레임 벡터 주석(사각형/타원/화살표) + 정규화 ROI 및 사용자 지정 PNG 폴더, 실행 중 자동 대기열 + 원클릭 **「대기열 모두 병합」**, 실제 CLI `session_id` 이어받기(`claude --resume` / `codex exec resume`) + 턴 요약 카드, 통합 **`Needs You` 수신함**(`Ctrl+F` 필터 + 인라인 답변으로 즉시 재개), 글로벌+프로젝트 2계층 평문 **`CREW_MEMORY.md`** 승인 게이트.
   - **6G+ 소비자 GPU 소규모 크루 8대 실기 보강**: Windows `.cmd`/`.bat` 제로 `EINVAL` 런처(로컬 CLI 8/8 실측), `?groups=` `-32003 GROUP_SCOPE_DENIED` 서버 강제 차단 & CLI 자동 바인딩, 중문 Windows `PROGRAMFILES` 자동 제거, **4단계 VRAM 프리셋(`6G–8G` / `12G–16G` / `24G` / `32G+`)**(`--spill-dir` + 양자화 VAE `int8:bf16` + 드래프트 전용 `--spectral on`), 번들거림/역광 프롬프트 정화, `<=1024px` 16px 정렬 참조 자동 리사이즈 캐시, 원클릭 **3데스크 크루** + `Ctrl+Shift+J` 퍼지 전환, 크로스 프로세스 OS 원자 GPU 락 파일(`~/.directcut/gpu_serial.lock`).
   - **9개 작업 페이지**: ① 홈 · ② 에셋 · ③ 제작(React Flow 캔버스 + 스토리보드 서브모드) · ④ 이미지 · ⑤ 비디오(`Alt+0`) · ⑥ 편집(4K60 NLE) · ⑦ 음악 · ⑧ 보이스 · ⑨ 납품. 단축키: `Ctrl+1` 홈, `Ctrl+2` 에셋, `Ctrl+3` 제작, `Ctrl+4` 스토리보드, `Ctrl+5` 편집, `Ctrl+6` 납품, `Ctrl+7` 음악, `Ctrl+8` 보이스, `Ctrl+9` 이미지, `Alt+0` 비디오. **편집 전용 모드**는 시작 시 **Tela 탐지 0회**를 보장합니다.
-- 🤖 **통합 152도구 SSOT MCP(`:47920` · `?compact=1` -57.6% · 5대 그룹 · 9 Resources · 14 별칭)**: Streamable HTTP / Stdio 통합(`edit` 61 / `studio` 47 / `media` 12 / `export` 8 / `system` 24, 기본 Edit-Only **`105`** 도구), **`?compact=1`**로 `tools/list` JSON을 **`243.2 KB → 103.0 KB`**로 압축, `Ctrl+K`+`Ctrl+Shift+J`+`>` Magic AI, `?draft=` 샌드박스 및 양 엔진 원자적 롤백을 지원합니다(`called=152/152 missing=none`).
+- 🤖 **통합 154도구 SSOT MCP(`:47920` · `?compact=1` -58.1% · 5대 그룹 · 9 Resources · 14 별칭)**: Streamable HTTP / Stdio 통합(`edit` 62 / `studio` 47 / `media` 13 / `export` 8 / `system` 24, 기본 Edit-Only **`107`** 도구), **`?compact=1`**로 `tools/list` JSON을 **`251.5 KB → 105.3 KB`**로 압축, `Ctrl+K`+`Ctrl+Shift+J`+`>` Magic AI, `?draft=` 샌드박스 및 양 엔진 원자적 롤백을 지원합니다(`called=154/154 missing=none`).
 - ⚡ **4K 145+ FPS WebGPU · 락프리 60Hz 재생 · DirectML AI · 선언형 패키지**: 상주 GPU 캐시 **`338.39 fps`**, `ETag/304` 비동기 캐시 및 RAF/Memo 최적화로 60Hz 부드러운 재생, SPSC 내보내기 **`348.90 fps`**, **DirectML GPU ONNX**(SlimSAM-77 `20.74×` · Spleeter `3.39×` · Kokoro TTS · 보이스 클로닝 · SenseVoice · Silero-VAD · MODNet) 및 12종 선언형 WGSL 이펙트·전환 패키지를 제공합니다.
 - 🧭 **작업 중심 제작·납품 루프**: 9개 작업 페이지에 통합 에셋 라이브러리, 공유 사전 점검·작업 센터, Take A/B 비교, 다중 선택 인스펙터, 독립 생성 기록 및 용도별 QA 복구 미리보기를 제공합니다.
 - 🎨 **React Flow 캔버스, 인라인 멘션 및 복구 센터**: 제어된 React Flow 그래프, 원자적 엣지 재연결과 서브그래프 복사, 안정적인 ID와 `@[이름]` 텍스트 호환을 유지하는 Lexical `@` 참조, 프롬프트 지우기·우클릭 붙여넣기, 중복 제거 이미지 일괄 배치와 한 번의 Undo, 공유 오류 카테고리별 복구 그룹과 그룹 재시도.
 - 🚀 **전용 제작 워크벤치 + Tela `v0.6.1`**: 독립 이미지·비디오·보이스 페이지, 전역 엔진 설정, SQLite 생성 기록, 모델 상주 및 자동 언로드, CUDA `cu128`／`cu134` 추천, 무손실 잠재 공간 이어하기, 캐릭터 일관성 잠금, 포즈·참조 워크플로 및 역사 영상 제작을 지원합니다.
-- 💬 **자막 및 JianYing 프로젝트 호환**: 실제 단어별 타이밍·부분 스타일, 31종 자막 팩,剪映／CapCut 평문·암호화 프로젝트 가져오기·내보내기, 소스 경로 복원, 원자적 쓰기, 구조화된 호환 보고서와 `.dcut`／`.room`／`.dstudio` 무손실 왕복을 제공합니다.
+- 💬 **자막 및 JianYing 프로젝트 호환**: 실제 단어별 타이밍·부분 스타일, 32종 자막 팩(무점프 `color_only` & `us_shorts_static` 포함), 剪映／CapCut 평문·암호화 프로젝트 가져오기·내보내기, 소스 경로 복원, 원자적 쓰기, 구조화된 호환 보고서와 `.dcut`／`.room`／`.dstudio` 무손실 왕복을 제공합니다.
 - ⚡ **MCP·역방향 디코딩 가속**: `list_media` **`10.567 → 2.273 ms(-78.5%)`**, 16방향 워크스페이스 처리량 **`471.05 → 940.60 calls/s`**. `get_frame` 스냅숏 렌더링 중 전역 프로젝트 잠금을 해제하며, 4K 역순 디코딩은 **`23.10 → 31.26 fps(+35.3%)`**, GOP 캐시 상한은 512 MiB입니다.
-- 🔄 **통합 단일 파일 `.dcut` v2 컨테이너 + `.room` / `.dstudio` 100% 무손실 호환**: `.dcut` v2(`v2.0.0` 도입, `v3.0.0` 완벽 호환) 단일 파일에 편집 `project`와 AI 제작 `studio`를 함께 저장하며 표준 `.room`([robbietilton/Editroom](https://github.com/robbietilton/Editroom)) 및 구버전 `.dstudio`와 완벽히 호환됩니다.
+- 🔄 **통합 단일 파일 `.dcut` v2 컨테이너 + `.room` / `.dstudio` 100% 무손실 호환**: `.dcut` v2(`v2.0.0` 도입, `v3.1.0` 완벽 호환) 단일 파일에 편집 `project`와 AI 제작 `studio`를 함께 저장하며 표준 `.room`([robbietilton/Editroom](https://github.com/robbietilton/Editroom)) 및 구버전 `.dstudio`와 완벽히 호환됩니다.
 
-| 비교 항목 | 클라우드 AI 영상 SaaS | 기존 데스크톱 NLE | **DirectCut `v3.0.0`** |
+| 비교 항목 | 클라우드 AI 영상 SaaS | 기존 데스크톱 NLE | **DirectCut `v3.1.0`** |
 |---|---|---|---|
 | **워크플로 범위** | 파편화된 생성 · 약한 타임라인 | 편집 전용 · AI 제작 미지원 | **단일 앱: 9단계 AI 영상 + 음악 + 엑스트라 + 4K60 NLE** |
 | **비용 및 개인정보** | 월 구독료 · 원본 클라우드 전송 | 영구 구매 또는 구독 · 로컬 | **GPLv3 오픈소스 · 100% 로컬 · 강제 가중치 번들 0** |
-| **AI 제어 깊이** | 블랙박스 생성 · 미세 제어 어려움 | API 없음 또는 제한적 플러그인 | **152 / 152 SSOT MCP (5그룹 + 9 Resources) + `?draft=`** |
+| **AI 제어 깊이** | 블랙박스 생성 · 미세 제어 어려움 | API 없음 또는 제한적 플러그인 | **154 / 154 SSOT MCP (5그룹 + 9 Resources) + `?draft=`** |
 | **미리보기 및 렌더링** | 클라우드 대기열 지연 | 빠른 GPU · 폐쇄적 SDK | **C++20 + WebGPU (4K `145.4 fps` · 캐시 `338.4 fps`) + NVENC/AV1** |
 | **프로젝트 호환성** | 플랫폼 종속 포맷 | 독점 바이너리 | **무손실 `.room` + `.dcut` + `.dstudio` + FCPXML 1.10** |
 
@@ -69,12 +70,12 @@
 
 剪映 공식 [기능 소개](https://www.capcut.cn/)와 [지원 기기 안내](https://www.capcut.cn/learning) 및 이 저장소에서 검증된 기능을 기준으로 합니다. 기능과 아키텍처 비교이며, 剪映과 같은 컴퓨터에서 성능을 측정하지는 않았습니다.
 
-| 비교 항목 | 剪映 프로페셔널 버전 | **DirectCut `v3.0.0`** |
+| 비교 항목 | 剪映 프로페셔널 버전 | **DirectCut `v3.1.0`** |
 |---|---|---|
 | **핵심定位** | 낮은 학습 비용의 일반 영상 제작, 성숙한 템플릿·소재·크로스 디바이스 생태계 | 로컬 우선의 프로그래밍 가능한 AI 제작, 정밀 편집 및 감사 가능한 납품 |
 | **편집 경험** | 직관적 GUI와 풍부한 템플릿·필터·음악 소스로 빠른 제작 | 9개 작업 페이지, 공유 사전 점검·작업 센터 및 필요한 심층 제어 |
 | **AI 제작 범위** | AI 생성, 뷰티·체형 보정, 화질 개선, 스마트 컷아웃, 색 보정, AI 프레임 보간 | 시나리오·스토리보드, 시리즈 에셋 일관성, Take 비교, 타임라인 생성, 음악·MV, QA 복구 루프 |
-| **Agent 자동화** | 확인한 공식 기능 페이지에는 MCP 제어 인터페이스가 나와 있지 않음 | HTTP/Stdio의 152개 MCP 도구, 드래프트 샌드박스, 데스크별 권한, 편집·제작 통합 원자적 실행 취소 |
+| **Agent 자동화** | 확인한 공식 기능 페이지에는 MCP 제어 인터페이스가 나와 있지 않음 | HTTP/Stdio의 154개 MCP 도구, 드래프트 샌드박스, 데스크별 권한, 편집·제작 통합 원자적 실행 취소 |
 | **로컬 제어 및 개인정보** | 데스크톱 편집과 온라인 AI·플랫폼을 함께 사용하며 데이터 범위는 기능과 계정 설정에 따라 달라짐 | 모델 없이 로컬 편집 가능; 선택형 로컬 엔진·모델의 의존성, 비용, 권한 및 데이터 경계를 명시 |
 | **개방성과 마이그레이션** | 상용 제품으로 자체 프로젝트 및 크로스 디바이스 생태계 제공 | GPL/상용 듀얼 라이선스, `.dcut`·`.room`·`.dstudio` 호환 및 FCPXML/FCP7/EDL/ZIP 낸볼내기 |
 | **성능 근거** | 동일 소스·기기·낸볼내기 조건의 별도 측정 필요 | [MCP 벤치마크](docs/测试/65-DirectCut-MCP调用延迟与吞吐优化验收报告.md)와 [역방향 디코딩 A/B](docs/测试/64-DirectCut-倒放GOP缓存提速与全栈回归验收报告.md)는 DirectCut 자체 실측 결과 |
@@ -89,7 +90,7 @@
 
 ## 🧠 로컬 AI 제작 활성화 (외부 Tela 엔진 및 모델 관리)
 
-DirectCut `v3.0.0`은 **영상 편집**과 **대용량 생성형 AI 추론**을 구조적으로 분리합니다:
+DirectCut `v3.1.0`은 **영상 편집**과 **대용량 생성형 AI 추론**을 구조적으로 분리합니다:
 
 - **설치 파일에 Tela 바이너리(`BUSL-1.1`) 및 대용량 모델 가중치 미포함**: DirectCut 설치 및 포터블 패키지에는 `tela.exe`나 확산/업스케일 모델 가중치가 **전혀 포함되지 않습니다**. 편집 전용 모드는 추가 의존성 없이 즉시 실행되며 콜드 스타트 시 Tela 탐지가 **0회**입니다.
 - **설정 › AI 엔진(Tela) 4개 탭 & 최초 4단계 마법사**:
@@ -136,25 +137,25 @@ DirectCut `v3.0.0`은 **영상 편집**과 **대용량 생성형 AI 추론**을 
 
 <a id="quickstart-ko"></a>
 
-## 🚀 빠른 시작: 다운로드 & 30초 만에 AI 연결 (152 MCP)
+## 🚀 빠른 시작: 다운로드 & 30초 만에 AI 연결 (154 MCP)
 
-### 1. DirectCut `v3.0.0` 다운로드 (Windows x64)
+### 1. DirectCut `v3.1.0` 다운로드 (Windows x64)
 
-별도의 Python 환경, 수동 FFmpeg 설치, 컴파일러 없이 바로 실행됩니다. 동적 링크된 **FFmpeg 9.1(GNU LGPL v3.0)**, `wgpu_native.dll`, 선언형 WGSL 패키지, `tela-catalog.json`, 30종 CC0 오디오 에셋, **내장 9개 사례 & 엑스트라 샘플 시트 5종**, `directcut-cli.exe`가 포함되어 있습니다(**Tela 바이너리 및 모델 가중치 미포함**).
+별도의 Python 환경, 수동 FFmpeg 설치, 컴파일러 없이 바로 실행됩니다. 동적 링크된 **FFmpeg 9.1(GNU LGPL v3.0)**, `wgpu_native.dll`, 선언형 WGSL 패키지, `tela-catalog.json`, 44종 CC0 오디오 에셋(14종 코미디 SFX 포함), **내장 9개 사례 & 엑스트라 샘플 시트 5종**, `directcut-cli.exe`가 포함되어 있습니다(**Tela 바이너리 및 모델 가중치 미포함**).
 
 | 패키지 | 추천 대상 | 다운로드 |
 |---|---|---|
-| **Windows x64 설치 버전 (NSIS Setup)** | 일반 데스크톱 사용, 시작 메뉴 등록 및 `.room`/`.dcut`/`.dstudio` 연결 | [**`DirectCut-3.0.0-win-x64-setup.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) (`204.93 MiB`) |
-| **Windows x64 포터블 버전 (Portable)** | 설치 없는 단일 실행 파일 | [**`DirectCut-3.0.0-win-x64-portable.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) (`184.86 MiB`) |
-| **체크섬 및 업데이트 메타데이터** | 다운로드 무결성 검증 (`SHA256SUMS.txt`, `latest.yml`, `appcast.xml`) | [**릴리스 에셋 전체 보기**](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0) |
+| **Windows x64 설치 버전 (NSIS Setup)** | 일반 데스크톱 사용, 시작 메뉴 등록 및 `.room`/`.dcut`/`.dstudio` 연결 | [**`DirectCut-3.1.0-win-x64-setup.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v3.1.0) (`205.34 MiB`) |
+| **Windows x64 포터블 버전 (Portable)** | 설치 없는 단일 실행 파일 | [**`DirectCut-3.1.0-win-x64-portable.exe`**](https://github.com/superfang-119/DirectCut/releases/tag/v3.1.0) (`185.14 MiB`) |
+| **체크섬 및 업데이트 메타데이터** | 다운로드 무결성 검증 (`SHA256SUMS.txt`, `latest.yml`, `appcast.xml`) | [**릴리스 에셋 전체 보기**](https://github.com/superfang-119/DirectCut/releases/tag/v3.1.0) |
 
-> **미서명 빌드 안내:** 현재 `v3.0.0` Windows 설치 파일은 `--unsigned` 모드로 빌드되었습니다. `SHA256SUMS.txt` 해시를 확인한 뒤 SmartScreen 표시 시 **추가 정보 → 실행**을 선택하세요. macOS / Linux CI는 [ci-cross-platform.yml](.github/workflows/ci-cross-platform.yml)에 구성되어 있습니다.
+> **미서명 빌드 안내:** 현재 `v3.1.0` Windows 설치 파일은 `--unsigned` 모드로 빌드되었습니다. `SHA256SUMS.txt` 해시를 확인한 뒤 SmartScreen 표시 시 **추가 정보 → 실행**을 선택하세요. macOS / Linux CI는 [ci-cross-platform.yml](.github/workflows/ci-cross-platform.yml)에 구성되어 있습니다.
 
 ### 2. 30초 만에 AI 에이전트 연결하기 (통합 포트 `:47920`)
 
-DirectCut `v3.0.0`은 편집·AI 제작·엑스트라 캐스팅·음악 스튜디오·산업 납품을 단일 루프백 포트 **`:47920`**(구 `:47921` 폐지, `403` DNS 리바인딩 방어 및 `?groups=` `-32003` 스코프 차단 적용)으로 통합했습니다. `pnpm setup:mcp` 또는 앱 내 설정으로 **Claude Code, Codex CLI, Claude Desktop, Cursor, Antigravity, Windsurf, DeepSeek DSH, WorkBuddy, OpenCode, Gemini CLI, Kimi Code, Qwen**에 바로 연결할 수 있으며 기존 `directstudio:47921` 설정을 자동 감지해 마이그레이션합니다.
+DirectCut `v3.1.0`은 편집·AI 제작·엑스트라 캐스팅·음악 스튜디오·산업 납품을 단일 루프백 포트 **`:47920`**(구 `:47921` 폐지, `403` DNS 리바인딩 방어·루프백 세션 자동 갱신 및 `?groups=` `-32003` 스코프 차단 적용)으로 통합했습니다. `pnpm setup:mcp` 또는 앱 내 설정으로 **Claude Code, Codex CLI, Claude Desktop, Cursor, Antigravity, Windsurf, DeepSeek DSH, WorkBuddy, OpenCode, Gemini CLI, Kimi Code, Qwen**에 바로 연결할 수 있으며 기존 `directstudio:47921` 설정을 자동 감지해 마이그레이션합니다.
 
-**옵션 A — Streamable HTTP MCP (전체 152도구 또는 그룹 지정)**
+**옵션 A — Streamable HTTP MCP (전체 154도구 또는 그룹 지정)**
 
 ```json
 {
@@ -166,7 +167,7 @@ DirectCut `v3.0.0`은 편집·AI 제작·엑스트라 캐스팅·음악 스튜�
 }
 ```
 
-<sub>팁: `?groups=all`을 생략하면 경량 편집 기본 **`105`** 도구(`edit,media,export,system`)만 노출됩니다. **`&compact=1`** 추가 시 `tools/list` JSON이 **`243.2 KB → 103.0 KB`**(**-57.6%** 토큰)로 축소됩니다. `?groups=studio` 등 제한 스코프 외부 호출은 `-32003 GROUP_SCOPE_DENIED`로 엄격히 차단됩니다.</sub>
+<sub>팁: `?groups=all`을 생략하면 경량 편집 기본 **`107`** 도구(`edit,media,export,system`)만 노출됩니다. **`&compact=1`** 추가 시 `tools/list` JSON이 **`251.5 KB → 105.3 KB`**(**-58.1%** 토큰)로 축소됩니다. `?groups=studio` 등 제한 스코프 외부 호출은 `-32003 GROUP_SCOPE_DENIED`로 엄격히 차단됩니다.</sub>
 
 **옵션 B — 헤드리스 Stdio 브리지 (`directcut-cli --mcp`)**
 
@@ -278,20 +279,21 @@ DirectCut `v3.0.0`은 편집·AI 제작·엑스트라 캐스팅·음악 스튜�
 
 <a id="mcp-135-ko"></a>
 <a id="mcp-152-ko"></a>
+<a id="mcp-154-ko"></a>
 
 <details>
-<summary><b>🧰 전체 152개 통합 MCP 도구 목록 (5대 그룹 · 9 Resources · 14개 v2.x 호환 별칭)</b></summary>
+<summary><b>🧰 전체 154개 통합 MCP 도구 목록 (5대 그룹 · 9 Resources · 14개 v2.x 호환 별칭)</b></summary>
 
-| 그룹 | 개수 | 주 구현 도구 (`schemas/mcp-tools.ssot.json` · `v3.0.0`) |
+| 그룹 | 개수 | 주 구현 도구 (`schemas/mcp-tools.ssot.json` · `v3.1.0`) |
 |---|---:|---|
-| **`edit`** | 61 | `get_transcript`, `add_clip`, `add_title`, `move_clip`, `trim_clip`, `set_speed`, `set_speed_ramp`, `set_captions`, `split_clip`, `delete_clips`, `set_grade`, `list_looks`, `set_audio`, `set_transition`, `add_track`, `auto_edit`, `set_marker`, `delete_markers`, `set_in_out`, `set_effects`, `set_transform`, `set_title_style`, `freeze_frame`, `reverse_clip`, `detach_audio`, `duplicate_clip`, `set_track`, `add_solid`, `set_solid_color`, `delete_track`, `close_gaps`, `get_histogram`, `measure_loudness`, `draft_session`, `remove_silences`, `get_scopes`, `import_export_captions`, `copy_attributes`, `transcribe_media`, `magic_director`, `quick_timeline_ops`, `script_edit`, `transcript_edit`, `set_fx_stack`, `manage_keyframes`, `apply_layout_and_reframe`, `track_and_safe_zones`, `multicam_edit`, `ffmpeg_filter`, `manage_shape`, `set_clip_motion`, `manage_transition_clip`, `sound_library`, `merge_clips`, `manage_masks`, `enhance_and_stabilize`, `separate_vocals`, `generate_speech`, `record_voiceover`, `interactive_matte`, `manage_fx_packages` |
+| **`edit`** | 62 | `get_transcript`, `add_clip`, `add_title`, `move_clip`, `trim_clip`, `set_speed`, `set_speed_ramp`, `set_captions`, `split_clip`, `delete_clips`, `set_grade`, `list_looks`, `set_audio`, `set_transition`, `add_track`, `auto_edit`, `set_marker`, `delete_markers`, `set_in_out`, `set_effects`, `set_transform`, `set_title_style`, `freeze_frame`, `reverse_clip`, `detach_audio`, `duplicate_clip`, `set_track`, `add_solid`, `set_solid_color`, `delete_track`, `close_gaps`, `get_histogram`, `measure_loudness`, `draft_session`, `remove_silences`, `get_scopes`, `import_export_captions`, `copy_attributes`, `transcribe_media`, `magic_director`, `quick_timeline_ops`, `script_edit`, `transcript_edit`, `set_fx_stack`, `manage_keyframes`, `apply_layout_and_reframe`, `track_and_safe_zones`, `multicam_edit`, `ffmpeg_filter`, `manage_shape`, `set_clip_motion`, `manage_transition_clip`, `sound_library`, `merge_clips`, `manage_masks`, `enhance_and_stabilize`, `separate_vocals`, `generate_speech`, `record_voiceover`, `interactive_matte`, `manage_fx_packages`, `apply_timeline_blueprint` |
 | **`studio`** | 47 | `get_studio_state`, `list_assets`, `import_asset`, `generate_asset_image`, `bake_refmod`, `update_asset`, `delete_asset`, `list_shots`, `add_shot`, `update_shot`, `reorder_shots`, `delete_shots`, `bind_shot_refs`, `set_shot_prompt`, `manage_takes`, `render_shot_draft`, `refine_shot`, `upscale_media`, `batch_render_shots`, `get_job_queue`, `cancel_job`, `wait_for_jobs`, `lint_h3_prompt`, `compare_takes`, `get_canvas_graph`, `mutate_canvas_graph`, `build_drama_workflow`, `apply_lip_sync`, `manage_templates`, `manage_stage3d`, `adapt_short_drama`, `manage_interactive_story`, `manage_sculta_3d`, `studio_shots_to_timeline`, `manage_providers`, `manage_series_bible`, `timeline_generative_edit`, `build_website_sizzle`, `manage_music_studio`, `manage_voice_studio`, `build_mv_pipeline`, `forensic_qa_repair`, `manage_extras_studio`, `manage_consistency_lock`, `manage_canvas_documents`, `stitch_rough_cut`, `manage_history_film` |
-| **`media`** | 12 | `list_media`, `import_media`, `download_media`, `analyze_media`, `look_at_media`, `note_media`, `search_media`, `load_demo_media`, `remove_media`, `organize_media`, `relink_media`, `manage_proxies` |
+| **`media`** | 13 | `list_media`, `import_media`, `download_media`, `analyze_media`, `look_at_media`, `note_media`, `search_media`, `load_demo_media`, `remove_media`, `organize_media`, `relink_media`, `manage_proxies`, `align_script_to_audio` |
 | **`export`** | 8 | `get_frame`, `export`, `export_status`, `verify_export_qa`, `view_contact_sheet`, `manage_localization`, `list_recent_projects`, `manage_delivery_pack` |
 | **`system`** | 24 | `get_project`, `set_sequence`, `playback`, `history`, `save_project`, `new_project`, `open_project`, `set_ui_state`, `get_workspace_state`, `batch_edit`, `project_health_check`, `case_library`, `model_manager`, `manage_tabs`, `get_telemetry`, `manage_shortcuts`, `app_updater`, `manage_versions`, `manage_timelines`, `manage_tela_workers`, `manage_engine`, `manage_agent_crew`, `manage_director_notes`, `manage_fonts` |
 
 - **9개 MCP Resources** (기본 `directcut://` + 7개 `directstudio://` 읽기 전용 호환 URI): `directcut://skills/director`, `directcut://skills/short-drama`, `directcut://skills/motion2va`, `directcut://skills/upscaler`, `directcut://skills/drama-byoa`, `directcut://skills/editor`, `directcut://project/current/state`, `directcut://project/current/canvas`, `directcut://tools/groups`.
-- **14개 v2.x 호환 별칭** (`v3.0.0`에서도 `_deprecation` 안내와 함께 사용 가능, `v4.0.0` 제거 예정): `batch_studio_ops→batch_edit`, `set_studio_ui→set_ui_state`, `new_studio_project→new_project`, `open_studio_project→open_project`, `open_in_directcut→open_project`, `save_studio_project→save_project`, `export_rough_cut→export`, `export_to_directcut→export`, `verify_media_qa→verify_export_qa`, `get_shot_contact_sheet→view_contact_sheet`, `inspect_asset_frame→look_at_media`, `manage_subtitles→import_export_captions`, `synthesize_voiceover→generate_speech`, `get_hardware_and_tela_status→manage_engine`.
+- **14개 v2.x 호환 별칭** (`v3.1.0`에서도 `_deprecation` 안내와 함께 사용 가능, `v4.0.0` 제거 예정): `batch_studio_ops→batch_edit`, `set_studio_ui→set_ui_state`, `new_studio_project→new_project`, `open_studio_project→open_project`, `open_in_directcut→open_project`, `save_studio_project→save_project`, `export_rough_cut→export`, `export_to_directcut→export`, `verify_media_qa→verify_export_qa`, `get_shot_contact_sheet→view_contact_sheet`, `inspect_asset_frame→look_at_media`, `manage_subtitles→import_export_captions`, `synthesize_voiceover→generate_speech`, `get_hardware_and_tela_status→manage_engine`.
 
 </details>
 
@@ -301,14 +303,14 @@ DirectCut `v3.0.0`은 편집·AI 제작·엑스트라 캐스팅·음악 스튜�
 
 ```mermaid
 flowchart LR
-    Agent["AI 에이전트 (Claude / Codex / Cursor / Antigravity / BYOA)"] <-->|"Streamable HTTP :47920/mcp (?groups= & ?compact=1) 또는 --mcp"| MCP["152도구 SSOT MCP (5그룹 · 9 Resources · 14 별칭) + ?draft="]
+    Agent["AI 에이전트 (Claude / Codex / Cursor / Antigravity / BYOA)"] <-->|"Streamable HTTP :47920/mcp (?groups= & ?compact=1) 또는 --mcp"| MCP["154도구 SSOT MCP (5그룹 · 9 Resources · 14 별칭) + ?draft="]
     MCP <-->|"단일 Node-API v8 (directcut_core.node)"| Desktop["Electron 42 + React 19 · 9단계 셸 (영상 + 음악 + 엑스트라 + 캔버스 v2.5)"]
-    MCP --> Core["C++20 코어 엔진 (.dcut v2 / .room / .dstudio · 드럼 락 · 납품 팩)"]
+    MCP --> Core["C++20 코어 엔진 (.dcut v2 / .room / .dstudio · 블루프린트 · 드럼 락 · 납품 팩)"]
     MCP -.->|"AI 단계 진입 시 지연 로드"| Studio["C++20 제작 엔진 (DAG · 3카드 · 엑스트라 · 바이블 · 멀티 Agent)"]
     Studio -.->|"독립 외부 프로세스 (사용자 다운로드)"| Tela["Tela v0.6.1+ & 로컬 오디오 (H3 / AnyFlow2 / YuE2 / VoxCPM2 / IndexTTS 2.5)"]
     Core --> GPU["wgpu-native WGSL GPU (8 블렌드 · 112+ FX · 12 선언형 패키지 · DirectWrite)"]
     Core --> Media["FFmpeg 9.1 LGPL v3.0 (D3D11VA / NVENC / AV1 / ProRes / libavfilter / libass)"]
-    Core --> Audio["miniaudio 마스터 클럭 (WASAPI / BS.1770-4 / 30종 CC0 음원)"]
+    Core --> Audio["miniaudio 마스터 클럭 (WASAPI / BS.1770-4 / 44종 CC0 음원 + Ducking)"]
     Core --> AI["DirectML ONNX & Qwen3/sherpa-onnx (SlimSAM / Spleeter / Kokoro / SenseVoice / MODNet)"]
 ```
 
@@ -316,21 +318,21 @@ flowchart LR
 
 <a id="benchmarks-ko"></a>
 
-## 📊 검증된 `v3.0.0` 벤치마크 및 풀스택 품질 게이트
+## 📊 검증된 `v3.1.0` 벤치마크 및 풀스택 품질 게이트
 
 Windows 11 x64(`NVIDIA RTX PRO 6000 Blackwell Workstation Edition [Vulkan / D3D11VA / DirectML / NVENC]`) 실측 결과:
 
-| # | 게이트 / 벤치마크 | 실행 명령 | `v3.0.0` 실측 결과 | 상태 |
+| # | 게이트 / 벤치마크 | 실행 명령 | `v3.1.0` 실측 결과 | 상태 |
 |---:|---|---|---|---|
-| 1 | **SSOT 스키마 코드 생성** | `node scripts/codegen-mcp-schema.mjs --check --strict-cpp` | **`152/152`** 동기화 (`v3.0.0`, `sha256=48451a46099b`, `ssot_full_driven=true`, 최대 `7,981 B` `[manage_music_studio]`) | **PASS** |
-| 2 | **i18n & TestID 정적 게이트** | `check-studio-i18n.mjs` & `check-testid-conflicts.mjs` | 제작 90파일 **하드코딩 중국어 0 / 기능 emoji 0** · 213파일 1,599 testid **충돌 0** | **PASS** |
-| 3 | **C++20 네이티브 & 색재현 검증** | `pnpm selftest`, `pnpm studio:selftest`, `pnpm format-check` | **`488/488`** + **`95/95`** (`STUDIO SELFTEST OK`) + `FORMAT_CHECK OK` (`MAE=0.3093`, 10-bit HLG/PQ) | **PASS** |
-| 4 | **프런트엔드 단위 테스트 & 빌드** | `pnpm test:unit && pnpm typecheck && pnpm build` | **`396/396`** 통과 · **0 TS errors** · `electron-vite build` PASS | **PASS** |
-| 5 | **Stdio MCP 프로토콜 점검** | `pnpm mcp:check` | **`152 tools, 5 groups, 9 resources, 14 aliases`** (`?compact=1` **`243.2 KB → 103.0 KB` / `-57.6%`**) | **PASS** |
-| 6 | **실제 HTTP MCP E2E (152/152)** | `pnpm test:mcp:full` |剪映·CapCut 각 **`154/154`** 검사(AV1 `av1_nvenc` 포함 · **`called=152/152 missing=none`**) | **PASS** |
+| 1 | **SSOT 스키마 코드 생성** | `node scripts/codegen-mcp-schema.mjs --check --strict-cpp` | **`154/154`** 동기화 (`v3.1.0`, `sha256=ede4ce911d66`, `ssot_full_driven=true`, 최대 `7,981 B` `[manage_music_studio]`) | **PASS** |
+| 2 | **i18n·TestID·파일 크기 게이트** | `check-studio-i18n.mjs`, `check-testid-conflicts.mjs`, `check-file-size.mjs` | 제작 91파일 **0/0** · 223파일 1,622 testid **충돌 0** · 620파일 **위반 0** | **PASS** |
+| 3 | **C++20 네이티브 & 색재현 검증** | `pnpm selftest`, `pnpm studio:selftest`, `pnpm format-check` | **`517/517`** + **`95/95`** (`STUDIO SELFTEST OK`) + `FORMAT_CHECK OK` (`MAE=0.3093`, 10-bit HLG/PQ) | **PASS** |
+| 4 | **프런트엔드 단위 테스트 & 빌드** | `pnpm test:unit && pnpm typecheck && pnpm build` | **`400/400`** 통과 · **0 TS errors** · `electron-vite build` PASS | **PASS** |
+| 5 | **Stdio MCP 프로토콜 점검** | `pnpm mcp:check` | **`154 tools, 5 groups, 9 resources, 14 aliases`** (`?compact=1` **`251.5 KB → 105.3 KB` / `-58.1%`**) | **PASS** |
+| 6 | **실제 HTTP MCP E2E (154/154)** | `pnpm test:mcp` | **`160/160`** 통과(`46.92s`, `DC-F33..F44` 포함 · **`called=154/154 missing=none`**) | **PASS** |
 | 7 | **CDP 클릭 레벨 UI 회귀** | `pnpm test:ui` | **`71/71`** (`410.50s`) · **`exceptions=0, consoleErrors=0`** | **PASS** |
 | 8 | **4K GPU·역방향 디코딩·MCP 핫 패스** | `pnpm bench` & `pnpm bench:mcp -- --iterations 256` | 4K60+ 목표 달성; 4K 역순 A/B **`23.10 → 31.26 fps(+35.3%)`**; `list_media` **`10.567 → 2.273 ms`**; 16방향 **`471.05 → 940.60 calls/s`** | **PASS** |
-| 9 | **패키징 & 미번들 감사** | `pnpm release:dry-run` & 산출물 감사 | **`DRY-RUN OK (v3.0.0)`**, **`forbidden=0`** (5곳 버전 일치 · 가중치 미번들) | **PASS** |
+| 9 | **패키징 & 미번들 감사** | `pnpm release:dry-run` & 산출물 감사 | **`DRY-RUN OK (v3.1.0)`**, `445` 파일 **`forbidden=0`** (5곳 버전 일치 · 가중치 미번들) | **PASS** |
 
 ---
 
@@ -350,7 +352,7 @@ pnpm install
 pnpm build:native
 pnpm build:addon
 
-# 3. v3.0.0 전체 품질 게이트 실행
+# 3. v3.1.0 전체 품질 게이트 실행
 node scripts/codegen-mcp-schema.mjs --check --strict-cpp
 node scripts/check-studio-i18n.mjs
 node scripts/check-testid-conflicts.mjs
@@ -378,7 +380,7 @@ pnpm dist:win
 
 <details>
 <summary><b>1. 기존 `.room`, `.dcut` 및 구버전 DirectStudio `.dstudio` 프로젝트와 호환되나요?</b></summary>
-네. DirectCut `v3.0.0`은 **통합 단일 파일 `.dcut` v2 컨테이너**(`v2.0.0` 도입, 한 파일에 편집 `project`와 AI 제작 `studio`를 함께 저장)를 계속 사용하며 표준 `.room`, 기존 `.dstudio`/`.dstudio.zip` 프로젝트를 모두 무손실 양방향으로 지원합니다. 계보 필드(`studioShotId`, `studioTakeId`, `studioProjectPath`)는 미사용 시 생략되며 구버전 `.dstudio`의 하드코딩 로컬 드라이브 경로는 로컬 설정 가져오기 후 저장 시 자동 제거됩니다.
+네. DirectCut `v3.1.0`은 **통합 단일 파일 `.dcut` v2 컨테이너**(`v2.0.0` 도입, 한 파일에 편집 `project`와 AI 제작 `studio`를 함께 저장)를 계속 사용하며 표준 `.room`, 기존 `.dstudio`/`.dstudio.zip` 프로젝트를 모두 무손실 양방향으로 지원합니다. 계보 필드(`studioShotId`, `studioTakeId`, `studioProjectPath`)는 미사용 시 생략되며 구버전 `.dstudio`의 하드코딩 로컬 드라이브 경로는 로컬 설정 가져오기 후 저장 시 자동 제거됩니다.
 </details>
 
 <details>
@@ -392,8 +394,8 @@ pnpm dist:win
 </details>
 
 <details>
-<summary><b>4. Windows `v3.0.0` 설치 시 SmartScreen 경고가 뜨는 이유는 무엇인가요?</b></summary>
-현재 `v3.0.0` Windows 설치 파일은 상용 EV 코드 서명 없이 `--unsigned` 모드로 빌드되었습니다. 동봉된 `SHA256SUMS.txt` 해시를 대조한 뒤 **추가 정보 → 실행**을 클릭하세요.
+<summary><b>4. Windows `v3.1.0` 설치 시 SmartScreen 경고가 뜨는 이유는 무엇인가요?</b></summary>
+현재 `v3.1.0` Windows 설치 파일은 상용 EV 코드 서명 없이 `--unsigned` 모드로 빌드되었습니다. 동봉된 `SHA256SUMS.txt` 해시를 대조한 뒤 **추가 정보 → 실행**을 클릭하세요.
 </details>
 
 <details>
@@ -419,16 +421,16 @@ DirectCut 본체는 **GNU GPL v3.0 or later**([LICENSE](LICENSE))와 **상업용
 
 - **작성자 및 저작권자**: **方知微 (Fang Zhiwei)** ([`@superfang119`](https://github.com/superfang119))
 - **듀얼 라이선스 · 거버넌스**: **GPL-3.0-or-later OR Commercial** — [LICENSE](LICENSE), [COMMERCIAL_LICENSE.ko.md](COMMERCIAL_LICENSE.ko.md), [CLA.ko.md](CLA.ko.md), [TRADEMARKS.ko.md](TRADEMARKS.ko.md), [THIRD_PARTY_NOTICES.ko.md](THIRD_PARTY_NOTICES.ko.md), [CONTRIBUTING.ko.md](CONTRIBUTING.ko.md)를 참고하세요.
-- **엔지니어링 문서(4개 국어 동기화 · 총 252편)**: 총괄 색인은 [docs/i18n/ko/INDEX.md](docs/i18n/ko/INDEX.md) 및 [docs/INDEX.md](docs/INDEX.md)에서 확인할 수 있습니다 (주요 보고서: **[v2.10.0 감독 멀티 Agent 아키텍처 설계(31)](docs/模块设计/31-DirectCut-v2.9.0-方案A对标Orca导演交互代差清零架构设计.md)**, **[v2.10.0 풀스택 및 다회 스트레스 검수 보고서(57)](docs/测试/57-DirectCut-v2.10.0-方案A对标Orca导演交互代差清零全栈验收报告.md)**, **[v3.0.0 9페이지 제작 워크벤치 요약(39)](docs/总结/39-DirectCut-v3.0.0-九页面创作工作台与全栈互通升级总结.md)**, **[엑스트라 캐스팅 스튜디오 설계(29)](docs/模块设计/29-DirectCut-群众演员工坊专项页面与147工具MCP架构设计.md)**, **[148도구 납품 팩 설계(30)](docs/模块设计/30-DirectCut-鼓点帧锁硬切与工业交付打包148工具MCP架构设计.md)**, **[내장 9개 사례 & 샘플 인덱스](samples/INDEX.md)**, **[`directcut-editor` Skill](skills/directcut-editor/SKILL.md)**, **[`directstudio-director` Skill](skills/directstudio-director/SKILL.md)**).
+- **엔지니어링 문서(4개 국어 동기화 · 총 272편)**: 총괄 색인은 [docs/i18n/ko/INDEX.md](docs/i18n/ko/INDEX.md) 및 [docs/INDEX.md](docs/INDEX.md)에서 확인할 수 있습니다 (주요 보고서: **[v3.1.0 배치 편집·이중언어 워크플로 검수 보고서(107)](docs/测试/107-DirectCut-v3.1.0-生产一线六大批量剪辑与双语动画工作流升级验收报告.md)**, **[v3.1.0 Wave 4 6대 실전 개선 검수 보고서(108)](docs/测试/108-DirectCut-v3.1.0-Wave4-六项高价值实战改进验收报告.md)**, **[v3.0.0 9페이지 제작 워크벤치 요약(39)](docs/总结/39-DirectCut-v3.0.0-九页面创作工作台与全栈互通升级总结.md)**, **[v2.10.0 감독 멀티 Agent 아키텍처 설계(31)](docs/模块设计/31-DirectCut-v2.9.0-方案A对标Orca导演交互代差清零架构设计.md)**, **[엑스트라 캐스팅 스튜디오 설계(29)](docs/模块设计/29-DirectCut-群众演员工坊专项页面与147工具MCP架构设计.md)**, **[내장 9개 사례 & 샘플 인덱스](samples/INDEX.md)**, **[`directcut-editor` Skill](skills/directcut-editor/SKILL.md)**, **[`directstudio-director` Skill](skills/directstudio-director/SKILL.md)**).
 - **크레딧**: `.room` 단일 파일 오픈 편집 패러다임을 개척한 [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT License)에 깊은 감사를 전합니다.
 
 <div align="center">
 
 <br />
 
-**DirectCut v3.0.0이 로컬 AI 영상·멀티 Agent 크루·음악·엑스트라 캐스팅·4K60 전문 편집을 하나로 이어 주었다면 저장소에 ⭐ Star를 눌러 응원해 주세요!**
+**DirectCut v3.1.0이 로컬 AI 영상·멀티 Agent 크루·음악·엑스트라 캐스팅·4K60 전문 편집을 하나로 이어 주었다면 저장소에 ⭐ Star를 눌러 응원해 주세요!**
 
-[![Download v3.0.0](https://img.shields.io/badge/Get%20DirectCut%20v3.0.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v3.0.0)
+[![Download v3.1.0](https://img.shields.io/badge/Get%20DirectCut%20v3.1.0-ff4a1c?style=for-the-badge&logo=github)](https://github.com/superfang-119/DirectCut/releases/tag/v3.1.0)
 [![English README](https://img.shields.io/badge/Read-English%20README-3b82f6?style=for-the-badge)](README.md)
 [![简体中文 README](https://img.shields.io/badge/阅读-简体中文说明-10b981?style=for-the-badge)](README.zh-CN.md)
 [![日本語 README](https://img.shields.io/badge/読む-日本語版%20README-8b5cf6?style=for-the-badge)](README.ja.md)
