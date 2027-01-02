@@ -6,6 +6,7 @@
 #include "directcut/capcut_crypto.hpp"
 #include "directcut/capcut_effect_registry.hpp"
 #include "directcut/capcut_phase_a.hpp"
+#include "directcut/capcut_phase_b.hpp"
 #include "directcut/str_util.hpp"
 #include "capcut_fast_index.hpp"
 
@@ -1504,6 +1505,9 @@ CapCutImportResult import_capcut_project(const std::string& path, const CapCutIm
                 }
             }
             inspect_segment_refs(segment, segment_id, materials, warnings, emitted_ref_warnings, false);
+            capcut::import_segment_phase_b(segment, [&](const std::string& b, const std::string& id) {
+                return materials.find(b, id);
+            }, clip);
             const std::string imported_clip_id = clip.id;
             project.clips.push_back(std::move(clip));
             if (!segment_id.empty() && imported_segment_id_set.insert(segment_id).second) {

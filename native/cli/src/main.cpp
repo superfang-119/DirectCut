@@ -82,6 +82,7 @@
 #include "property_tests.hpp"
 #include "capcut_safety_tests.hpp"
 #include "capcut_phase_a_tests.hpp"
+#include "capcut_phase_b_tests.hpp"
 #include "perf_wave1_bench.hpp"
 #include "perf_wave2_bench.hpp"
 #include "perf_wave1_tests.hpp"
@@ -27299,6 +27300,7 @@ int main(int argc, char** argv) {
             if (selftest_group_enabled("CAPCUT_T12")) test_capcut_t12_suite(gpu);
             if (selftest_group_enabled("CAPCUT_CRYPTO_V2")) test_capcut_crypto_v2_suite(gpu, self_exe_path);
             if (selftest_group_enabled("CAPCUT_PHASE_A")) directcut_capcut_phase_a::run_capcut_phase_a_tests(check);
+            if (selftest_group_enabled("CAPCUT_PHASE_B")) directcut_capcut_phase_b::run_capcut_phase_b_tests(check);
             std::cerr << "=== Filtered Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
             return g_failed == 0 ? 0 : 1;
         }
@@ -27411,7 +27413,7 @@ int main(int argc, char** argv) {
 
         directcut_prop::run_property_tests_suite(gpu, check);
         directcut_capcut_safety::run_capcut_safety_tests(check);
-        directcut_capcut_phase_a::run_capcut_phase_a_tests(check);
+        directcut_capcut_phase_a::run_capcut_phase_a_tests(check); directcut_capcut_phase_b::run_capcut_phase_b_tests(check);
         directcut_perf_wave1_tests::run_perf_wave1_tests(gpu, check);
 
         // V210 article hardening: lint_h3_prompt catches oil-glare & backlit-window traps via McpEngine

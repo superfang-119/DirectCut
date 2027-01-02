@@ -6,6 +6,7 @@
 #include "directcut/capcut_crypto.hpp"
 #include "directcut/capcut_effect_registry.hpp"
 #include "directcut/capcut_phase_a.hpp"
+#include "directcut/capcut_phase_b.hpp"
 #include "directcut/str_util.hpp"
 #include "capcut_fast_index.hpp"
 
@@ -239,6 +240,7 @@ struct ExpectedClipCheck {
     double preserved_curve_mode = 0.0;
     nlohmann::json preserved_curve_value;
     std::vector<ExpectedFxCheck> expected_fx;
+    capcut::PhaseBExpectedCheck phase_b;
 };
 
 struct ExpectedAssetCheck {
@@ -1306,6 +1308,11 @@ bool compare_roundtrip(const Project& source, const Project& reimported,
             add_mismatch("clip fields mismatch on segment " + ec.segment_id +
                 " (start/dur/ss/speed/gain/alpha=" + std::to_string(rc.start) + "/" + std::to_string(rc.duration) + "/" +
                 std::to_string(rc.source_start) + "/" + std::to_string(rc.speed) + "/" + std::to_string(rc.gain_db) + "/" + std::to_string(alpha_ok) + ")");
+        }
+        std::string pb_detail;
+        if (!capcut::verify_clip_phase_b_roundtrip(rc, ec.phase_b, pb_detail)) {
+            fields_ok = false;
+            add_mismatch("phase_b mismatch on segment " + ec.segment_id + " (" + pb_detail + ")");
         }
 
         std::map<std::string, std::vector<KeyframePoint>> act_kf;
@@ -2613,6 +2620,8 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                     ec.expected_speed_mat_value = normalized_speed(c.speed);
                 }
             }
+            capcut::export_segment_phase_b(document, seg, c, variant,
+                [&](const std::string& b) { return unique_material_id(b, ""); }, ec.phase_b);
         }
 
         // 3. Audio fades: one verified fade_type=0 material per non-zero fade segment placed before all raw fade refs.

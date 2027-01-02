@@ -9,6 +9,7 @@ add_library(directcut_core_lib STATIC
     src/capcut_common.cpp
     src/capcut_effect_registry.cpp
     src/capcut_phase_a.cpp
+    src/capcut_phase_b.cpp
     src/editor_plugin.cpp
     src/editor_model.cpp
     src/color_grade.cpp
