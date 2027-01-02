@@ -19,13 +19,15 @@ export function useDialogA11y(
     const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
 
     if (opts?.focusContainer !== false) {
-      window.setTimeout(() => {
+      const focusNow = (): void => {
         const el = containerRef.current
         if (!el) return
         if (!el.contains(document.activeElement)) {
           el.focus({ preventScroll: true })
         }
-      }, 0)
+      }
+      focusNow()
+      window.setTimeout(focusNow, 0)
     }
 
     const onKeyDown = (e: KeyboardEvent): void => {

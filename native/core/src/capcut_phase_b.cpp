@@ -272,18 +272,58 @@ void import_segment_phase_b(
     }
 }
 
+PhaseBMaterialIndex build_phase_b_material_index(const nlohmann::json& document) {
+    PhaseBMaterialIndex idx;
+    if (!document.is_object() || !document.contains("materials") || !document["materials"].is_object()) {
+        return idx;
+    }
+    const auto& mats = document["materials"];
+    if (auto it = mats.find("effects"); it != mats.end() && it->is_array()) {
+        for (const auto& m : *it) {
+            if (!m.is_object()) continue;
+            const std::string id = str_field_b(m, "id");
+            if (id.empty()) continue;
+            if (is_mix_mode_effect(&m)) idx.mix_mode_ids.insert(id);
+            else if (is_basic_adjust_effect(&m)) idx.adjust_ids.insert(id);
+        }
+    }
+    if (auto it = mats.find("chromas"); it != mats.end() && it->is_array()) {
+        for (const auto& m : *it) {
+            if (!m.is_object()) continue;
+            const std::string id = str_field_b(m, "id");
+            if (!id.empty() && str_field_b(m, "type") == "chroma") idx.chroma_ids.insert(id);
+        }
+    }
+    if (auto it = mats.find("canvases"); it != mats.end() && it->is_array()) {
+        for (const auto& m : *it) {
+            if (!m.is_object()) continue;
+            const std::string id = str_field_b(m, "id");
+            if (id.empty()) continue;
+            idx.canvas_ids.insert(id);
+            const std::string ct = lower_ascii_b(str_field_b(m, "type"));
+            double bv = 0.0;
+            if (ct == "canvas_color" && str_field_b(m, "color").empty() &&
+                (!finite_num_b(m, "blur", bv) || bv <= 1e-6)) {
+                idx.placeholder_canvas_ids.insert(id);
+            }
+        }
+    }
+    return idx;
+}
+
 void export_segment_phase_b(
     nlohmann::json& document,
     nlohmann::json& segment,
     const Clip& clip,
     const std::string& variant,
     const std::function<std::string(const std::string& bucket)>& make_unique_id,
-    PhaseBExpectedCheck& expected_out) {
+    PhaseBExpectedCheck& expected_out,
+    const PhaseBMaterialIndex* mat_index) {
     expected_out = PhaseBExpectedCheck{};
     const bool is_cc = (variant == "cc");
-    const auto& mats_ro = document.contains("materials") && document["materials"].is_object()
-        ? document["materials"]
-        : nlohmann::json::object();
+    const nlohmann::json* mats_ro = (document.contains("materials") && document["materials"].is_object())
+        ? &document["materials"]
+        : nullptr;
 
     // B4: Reverse & Preserve Pitch
     const bool rev = clip.reversed.value_or(false);
@@ -297,32 +337,53 @@ void export_segment_phase_b(
     expected_out.reversed = rev;
     expected_out.preserve_pitch = clip.preserve_pitch;
 
-    // Collect existing segment refs by Phase B kind
+    const BlendMode bm = clip.effective_blend_mode();
+    expected_out.blend_mode = bm;
+    const bool clip_has_phase_b_mats =
+        (bm != BlendMode::Normal) ||
+        (clip.green_screen.has_value() && clip.green_screen->on) ||
+        (clip.background_fill.has_value() && clip.background_fill->is_active()) ||
+        (clip.grade.has_value() && has_basic_grade_values(*clip.grade));
+
+    // O(1) zero-allocation fast path for standard clips when no Phase B materials exist
+    if (mat_index && !clip_has_phase_b_mats && !mat_index->has_any_non_placeholder()) {
+        return;
+    }
+
+    // Collect existing segment refs by Phase B kind (O(1) via mat_index when supplied)
     std::set<std::string> old_mix_refs, old_chroma_refs, old_canvas_refs, old_adjust_refs;
     bool old_canvas_was_placeholder = false;
     if (segment.contains("extra_material_refs") && segment["extra_material_refs"].is_array()) {
         for (const auto& r : segment["extra_material_refs"]) {
             if (!r.is_string()) continue;
-            const std::string rid = r.get<std::string>();
-            if (is_mix_mode_effect(find_mat_in_doc(mats_ro, "effects", rid))) old_mix_refs.insert(rid);
-            if (is_basic_adjust_effect(find_mat_in_doc(mats_ro, "effects", rid))) old_adjust_refs.insert(rid);
-            if (const auto* cm = find_mat_in_doc(mats_ro, "chromas", rid); cm && str_field_b(*cm, "type") == "chroma") {
-                old_chroma_refs.insert(rid);
-            }
-            if (const auto* cnv = find_mat_in_doc(mats_ro, "canvases", rid)) {
-                const std::string ct = lower_ascii_b(str_field_b(*cnv, "type"));
-                double bv = 0.0;
-                const bool placeholder = (ct == "canvas_color" && str_field_b(*cnv, "color").empty() &&
-                                          (!finite_num_b(*cnv, "blur", bv) || bv <= 1e-6));
-                if (placeholder) old_canvas_was_placeholder = true;
-                old_canvas_refs.insert(rid);
+            const std::string& rid = r.get_ref<const std::string&>();
+            if (mat_index) {
+                if (mat_index->mix_mode_ids.count(rid)) old_mix_refs.insert(rid);
+                if (mat_index->adjust_ids.count(rid)) old_adjust_refs.insert(rid);
+                if (mat_index->chroma_ids.count(rid)) old_chroma_refs.insert(rid);
+                if (mat_index->canvas_ids.count(rid)) {
+                    if (mat_index->placeholder_canvas_ids.count(rid)) old_canvas_was_placeholder = true;
+                    old_canvas_refs.insert(rid);
+                }
+            } else if (mats_ro) {
+                if (is_mix_mode_effect(find_mat_in_doc(*mats_ro, "effects", rid))) old_mix_refs.insert(rid);
+                if (is_basic_adjust_effect(find_mat_in_doc(*mats_ro, "effects", rid))) old_adjust_refs.insert(rid);
+                if (const auto* cm = find_mat_in_doc(*mats_ro, "chromas", rid); cm && str_field_b(*cm, "type") == "chroma") {
+                    old_chroma_refs.insert(rid);
+                }
+                if (const auto* cnv = find_mat_in_doc(*mats_ro, "canvases", rid)) {
+                    const std::string ct = lower_ascii_b(str_field_b(*cnv, "type"));
+                    double bv = 0.0;
+                    const bool placeholder = (ct == "canvas_color" && str_field_b(*cnv, "color").empty() &&
+                                              (!finite_num_b(*cnv, "blur", bv) || bv <= 1e-6));
+                    if (placeholder) old_canvas_was_placeholder = true;
+                    old_canvas_refs.insert(rid);
+                }
             }
         }
     }
 
     // B1: BlendMode -> materials.effects[type="mix_mode"]
-    const BlendMode bm = clip.effective_blend_mode();
-    expected_out.blend_mode = bm;
     if (bm != BlendMode::Normal) {
         if (const MixModeSpec* sp = find_mix_mode_spec(bm)) {
             const std::string nid = make_unique_id("effects");

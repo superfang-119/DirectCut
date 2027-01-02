@@ -2548,6 +2548,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
         }
 
         // 2. Speed curve boundary: unmodified source curve without ramp stays verbatim; ramp degrades to constant.
+        const auto phase_b_mat_index = capcut::build_phase_b_material_index(document);
         for (const auto& rec : emitted_media) {
             nlohmann::json& seg = seg_at(rec);
             const Clip& c = project.clips[rec.clip_index];
@@ -2621,7 +2622,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 }
             }
             capcut::export_segment_phase_b(document, seg, c, variant,
-                [&](const std::string& b) { return unique_material_id(b, ""); }, ec.phase_b);
+                [&](const std::string& b) { return unique_material_id(b, ""); }, ec.phase_b, &phase_b_mat_index);
         }
 
         // 3. Audio fades: one verified fade_type=0 material per non-zero fade segment placed before all raw fade refs.

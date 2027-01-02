@@ -473,7 +473,7 @@ nlohmann::json McpEngine::clip_to_mcp_json_locked(const Clip& c, const Project& 
         }
         d["speed_ramp"] = std::move(sr);
     }
-    if (c.is_reversed()) d["reversed"] = true;
+    if (c.is_reversed()) d["reversed"] = true; if (!c.preserve_pitch) d["preserve_pitch"] = false;
     if (c.is_freeze()) d["freeze_frame"] = true;
     if (c.link_id.has_value()) {
         for (const auto& o : p.clips) {

@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -47,6 +48,21 @@ void import_segment_phase_b(
     const std::function<const nlohmann::json*(const std::string& bucket, const std::string& id)>& find_material,
     Clip& clip);
 
+struct PhaseBMaterialIndex {
+    std::unordered_set<std::string> mix_mode_ids;
+    std::unordered_set<std::string> adjust_ids;
+    std::unordered_set<std::string> chroma_ids;
+    std::unordered_set<std::string> canvas_ids;
+    std::unordered_set<std::string> placeholder_canvas_ids;
+
+    bool has_any_non_placeholder() const {
+        return !mix_mode_ids.empty() || !adjust_ids.empty() || !chroma_ids.empty() ||
+               canvas_ids.size() > placeholder_canvas_ids.size();
+    }
+};
+
+PhaseBMaterialIndex build_phase_b_material_index(const nlohmann::json& document);
+
 // Exports B1-B5 from clip into segment + document["materials"], updating extra_material_refs cleanly
 // without disturbing filters, video_effects, empty placeholder canvases, or unknown refs.
 void export_segment_phase_b(
@@ -55,7 +71,8 @@ void export_segment_phase_b(
     const Clip& clip,
     const std::string& variant,
     const std::function<std::string(const std::string& bucket)>& make_unique_id,
-    PhaseBExpectedCheck& expected_out);
+    PhaseBExpectedCheck& expected_out,
+    const PhaseBMaterialIndex* mat_index = nullptr);
 
 // Verifies re-imported clip matches expected Phase B semantics.
 bool verify_clip_phase_b_roundtrip(

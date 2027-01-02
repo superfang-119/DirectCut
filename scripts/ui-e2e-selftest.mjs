@@ -3439,7 +3439,7 @@ async function runUiSuite(cdp, isolatedPid) {
       })()`), 'CapCut import degradation toast', 10000).catch(() => '')
       const reportModalInfo = await waitFor(() => evalJson(`(() => {
         const m = document.querySelector('[data-testid="project-import-report-modal"]');
-        if (!m) return null;
+        if (!m || !(document.activeElement === m || m.contains(document.activeElement))) return null;
         return { role: m.getAttribute('role'), groups: m.querySelectorAll('.project-import-report-group').length, captions: m.querySelector('[data-stat="captionCount"] strong')?.textContent || '' };
       })()`), 'M42 import report modal visible', 8000).catch(() => null)
       if (reportModalInfo) {
@@ -4809,7 +4809,7 @@ Write-Output ("CLOSED=" + $script:closed)
       await openViaRecent()
       const modalInfo = await waitFor(async () => evalJson(`(() => {
         const m = document.querySelector('[data-testid="project-import-report-modal"]');
-        if (!m) return null;
+        if (!m || !(document.activeElement === m || m.contains(document.activeElement))) return null;
         const stat = (k) => Number(m.querySelector('[data-stat="' + k + '"] strong')?.textContent ?? NaN);
         return {
           role: m.getAttribute('role'),
@@ -5441,7 +5441,7 @@ Write-Output ("CLOSED=" + $script:closed)
       await clickSelector('[data-testid="capcut-t9-caponly-open"]')
       await waitFor(() => evalJson(`(() => {
         const m = document.querySelector('[data-testid="project-import-report-modal"]');
-        if (!m) return null;
+        if (!m || !(document.activeElement === m || m.contains(document.activeElement))) return null;
         const c = Number(m.querySelector('[data-stat="clipCount"] strong')?.textContent ?? -1);
         const cc = Number(m.querySelector('[data-stat="captionCount"] strong')?.textContent ?? -1);
         return c === 0 && cc === 1 ? true : null;
