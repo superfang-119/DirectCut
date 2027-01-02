@@ -192,6 +192,77 @@ inline void run_capcut_safety_tests(const CheckFn& check) {
 
         fs::remove_all(base_dir, ec);
     }
+
+    // 3. Regression: linked/detached audio clip referencing a video asset with has_audio=true must
+    // export cleanly as `extract_music` with linked video muted (no double audio), while silent
+    // video / image->audio and audio->video bindings stay rejected as CAPCUT_CLIP_ASSET_KIND_MISMATCH.
+    {
+        const fs::path base_dir = fs::temp_directory_path() / ("directcut_capcut_linked_av_" + generate_uuid().substr(0, 8));
+        const fs::path out_lv = base_dir / "out_lv";
+        const fs::path out_cc = base_dir / "out_cc";
+        std::error_code ec;
+        fs::create_directories(base_dir, ec);
+
+        Project p;
+        p.export_name = "LinkedAVCapCut";
+        p.width = 1920; p.height = 1080; p.fps = 30.0;
+        MediaAsset av;
+        av.id = "asset-av-1";
+        av.name = "av_clip.mp4";
+        av.path = path_to_generic_utf8(base_dir / "av_clip.mp4");
+        av.kind = MediaKind::Video;
+        av.has_audio = true;
+        av.duration = 4.0; av.width = 1920; av.height = 1080;
+        p.assets.push_back(av);
+
+        Clip v;
+        v.id = "clip-v1"; v.kind = ClipKind::Video; v.track_id = "V1"; v.asset_id = av.id;
+        v.link_id = "lnk-1"; v.start = 0.0; v.duration = 2.0; v.source_start = 0.0; v.gain_db = 0.0;
+        Clip a;
+        a.id = "clip-a1"; a.kind = ClipKind::Audio; a.track_id = "A1"; a.asset_id = av.id;
+        a.link_id = "lnk-1"; a.start = 0.0; a.duration = 2.0; a.source_start = 0.0; a.gain_db = -3.0;
+        a.fade_in = 0.25; a.fade_out = 0.35;
+        Clip detached;
+        detached.id = "clip-a2"; detached.kind = ClipKind::Audio; detached.track_id = "A1"; detached.asset_id = av.id;
+        detached.start = 2.0; detached.duration = 1.5; detached.source_start = 0.5; detached.gain_db = -6.0;
+        p.clips = {v, a, detached};
+
+        CapCutExportOptions o_lv; o_lv.output_path = path_to_generic_utf8(out_lv); o_lv.target_variant = "lv"; o_lv.verify_roundtrip = true;
+        CapCutExportOptions o_cc; o_cc.output_path = path_to_generic_utf8(out_cc); o_cc.target_variant = "cc"; o_cc.verify_roundtrip = true;
+        const auto r_lv = export_capcut_project(p, o_lv);
+        const auto r_cc = export_capcut_project(p, o_cc);
+
+        bool muted_v = false, extract_mat = false;
+        if (r_lv.ok && fs::exists(out_lv / "draft_content.json")) {
+            std::ifstream ifs(out_lv / "draft_content.json", std::ios::binary);
+            nlohmann::json d = nlohmann::json::parse(ifs);
+            for (const auto& m : d.value("materials", nlohmann::json::object()).value("audios", nlohmann::json::array())) {
+                if (m.value("type", std::string()) == "extract_music" && m.value("path", std::string()) == av.path) extract_mat = true;
+            }
+            for (const auto& t : d.value("tracks", nlohmann::json::array())) {
+                if (t.value("type", std::string()) == "video") {
+                    for (const auto& s : t.value("segments", nlohmann::json::array())) {
+                        if (s.value("volume", 1.0) == 0.0) muted_v = true;
+                    }
+                }
+            }
+        }
+
+        // Negative guard: silent video bound to Audio clip must still be rejected.
+        Project p_bad = p;
+        p_bad.assets[0].has_audio = false;
+        CapCutExportOptions o_bad; o_bad.output_path = path_to_generic_utf8(base_dir / "out_bad"); o_bad.target_variant = "cc";
+        const auto r_bad = export_capcut_project(p_bad, o_bad);
+        const bool silent_rejected = !r_bad.ok && r_bad.error.find("CAPCUT_CLIP_ASSET_KIND_MISMATCH") != std::string::npos;
+
+        check("CAPCUT.linked_av_video_audio_export_and_mismatch_guard",
+              r_lv.ok && r_cc.ok && muted_v && extract_mat && silent_rejected,
+              "lv=" + std::to_string(r_lv.ok) + "(" + r_lv.error + ") cc=" + std::to_string(r_cc.ok) +
+              " mutedV=" + std::to_string(muted_v) + " extractMat=" + std::to_string(extract_mat) +
+              " silentRej=" + std::to_string(silent_rejected));
+
+        fs::remove_all(base_dir, ec);
+    }
 }
 
 } // namespace directcut_capcut_safety

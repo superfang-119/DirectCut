@@ -1847,7 +1847,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                     "Clip '" + c.id + "' references a missing or deleted asset_id ('" + c.asset_id.value_or("") +
                     "'); bind an existing video/audio/image asset from project.assets before exporting to CapCut.");
             }
-            if ((c.kind == ClipKind::Audio) != (bound_asset->kind == MediaKind::Audio)) {
+            if (!capcut_fast::is_valid_clip_asset_binding(c.kind, bound_asset->kind, bound_asset->has_audio)) {
                 return fail_clip_binding("CAPCUT_CLIP_ASSET_KIND_MISMATCH",
                     "Clip '" + c.id + "' kind '" + clip_kind_label(c.kind) + "' does not match bound asset '" +
                     bound_asset->id + "' media kind; bind a compatible asset before exporting to CapCut.");
@@ -2007,6 +2007,32 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             if (m.contains("has_audio")) m["has_audio"] = (a.kind == MediaKind::Audio || a.has_audio);
         }
 
+        std::set<std::string> linked_audio_link_ids;
+        std::map<size_t, AssetMaterialRef> extracted_audio_refs;
+        for (const auto& c : project.clips) {
+            if (c.kind != ClipKind::Audio) continue;
+            if (c.link_id.has_value() && !c.link_id->empty()) linked_audio_link_ids.insert(*c.link_id);
+            if (!c.asset_id.has_value()) continue;
+            auto ait = asset_index_by_id.find(*c.asset_id);
+            if (ait == asset_index_by_id.end() || extracted_audio_refs.count(ait->second)) continue;
+            const MediaAsset& a = project.assets[ait->second];
+            if (a.kind != MediaKind::Video || !a.has_audio) continue;
+            const std::string mid = unique_material_id("audios", a.id + "_audio");
+            document["materials"]["audios"].push_back(
+                capcut_fast::make_extracted_audio_material(mid, a, seconds_to_microseconds(a.duration)));
+            extracted_audio_refs[ait->second] = {"audios", document["materials"]["audios"].size() - 1, mid, true};
+        }
+        auto resolve_clip_mat_ref = [&](const Clip& c) -> const AssetMaterialRef* {
+            if (!c.asset_id.has_value()) return nullptr;
+            auto ait = asset_index_by_id.find(*c.asset_id);
+            if (ait == asset_index_by_id.end()) return nullptr;
+            if (c.kind == ClipKind::Audio) {
+                auto eit = extracted_audio_refs.find(ait->second);
+                if (eit != extracted_audio_refs.end()) return &eit->second;
+            }
+            return asset_refs[ait->second].valid ? &asset_refs[ait->second] : nullptr;
+        };
+
         std::map<std::string, std::vector<size_t>> clip_by_seg_id;
         std::map<std::string, std::vector<size_t>> clip_indices_by_id;
         std::map<std::string, std::string> dc_track_to_src_track;
@@ -2082,12 +2108,9 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             ExpectedClipCheck ec;
             ec.segment_id = seg_id;
             ec.material_id = mat_id;
-            if (c.asset_id.has_value()) {
-                auto ait = asset_index_by_id.find(*c.asset_id);
-                if (ait != asset_index_by_id.end() && asset_refs[ait->second].valid) {
-                    ec.material_id = asset_refs[ait->second].material_id;
-                    ec.expected_bucket = asset_refs[ait->second].bucket;
-                }
+            if (const AssetMaterialRef* mref = resolve_clip_mat_ref(c)) {
+                ec.material_id = mref->material_id;
+                ec.expected_bucket = mref->bucket;
             }
             const nlohmann::json tr = object_field_or_empty(seg, "target_timerange");
             const nlohmann::json sr = object_field_or_empty(seg, "source_timerange");
@@ -2290,12 +2313,11 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 const std::string emitted_id = emit_existing_seg_id(seg_id);
                 nlohmann::json updated = seg;
                 std::string mat_id = string_field(seg, "material_id");
-                if (project.clips[chosen].asset_id.has_value()) {
-                    auto ait = asset_index_by_id.find(*project.clips[chosen].asset_id);
-                    if (ait != asset_index_by_id.end()) mat_id = asset_refs[ait->second].material_id;
-                }
+                if (const AssetMaterialRef* mref = resolve_clip_mat_ref(project.clips[chosen])) mat_id = mref->material_id;
                 updated["id"] = emitted_id;
                 update_media_segment_json(updated, project.clips[chosen], mat_id);
+                if (project.clips[chosen].kind == ClipKind::Video && project.clips[chosen].link_id.has_value() &&
+                    linked_audio_link_ids.count(*project.clips[chosen].link_id)) updated["volume"] = 0.0;
                 sync_segment_speed_refs(updated, project.clips[chosen].speed, emitted_id, speed_ref_count, document["materials"], warnings);
                 out_segs.push_back(updated);
                 record_clip_expectation(project.clips[chosen], updated, emitted_id, mat_id);
@@ -2355,10 +2377,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             }
 
             std::string mat_id;
-            if (c.asset_id.has_value()) {
-                auto ait = asset_index_by_id.find(*c.asset_id);
-                if (ait != asset_index_by_id.end()) mat_id = asset_refs[ait->second].material_id;
-            }
+            if (const AssetMaterialRef* mref = resolve_clip_mat_ref(c)) mat_id = mref->material_id;
             if (mat_id.empty()) {
                 return fail_clip_binding("CAPCUT_CLIP_ASSET_UNBOUND",
                     "New clip '" + c.id + "' could not resolve a material for its asset_id before export.");
@@ -2370,6 +2389,7 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 {"extra_material_refs", nlohmann::json::array({speed_ref})}
             };
             update_media_segment_json(seg, c, mat_id);
+            if (c.kind == ClipKind::Video && c.link_id.has_value() && linked_audio_link_ids.count(*c.link_id)) seg["volume"] = 0.0;
             sync_segment_speed_refs(seg, c.speed, seg_id, speed_ref_count, document["materials"], warnings);
             tracks_json.at(*target_ti)["segments"].push_back(seg);
             record_clip_expectation(c, seg, seg_id, mat_id);
@@ -3970,24 +3990,17 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
         std::set<std::string> used_local_ids;
         std::map<std::string, bool> meta_group0_required;
         size_t registered_asset_count = 0;
-        for (size_t ai = 0; ai < project.assets.size(); ++ai) {
-            const MediaAsset& a = project.assets[ai];
-            asset_paths_by_id[a.id] = a.path;
-            const AssetMaterialRef& ref = asset_refs[ai];
+        auto register_meta_asset = [&](const MediaAsset& a, const AssetMaterialRef& ref, bool force_audio_meta) {
             nlohmann::json& mat = document["materials"][ref.bucket].at(ref.index);
             std::string local_id = string_field(mat, "local_material_id");
-            if (local_id.empty()) local_id = string_field(object_field_or_empty(a.extra_fields, "capcutSource"), "localMaterialId");
+            if (!force_audio_meta && local_id.empty()) local_id = string_field(object_field_or_empty(a.extra_fields, "capcutSource"), "localMaterialId");
             if (local_id.empty() || used_local_ids.count(local_id)) {
                 for (size_t g = 0; g < meta_groups.size(); ++g) {
                     for (const auto& e : array_field_or_empty(meta_groups.at(g), "value")) {
                         const std::string fp = string_field(e, "file_Path");
                         const std::string cand_id = string_field(e, "id");
                         if (fp.empty() || fp.rfind("$dc_capcut_path:", 0) == 0 || cand_id.empty() || used_local_ids.count(cand_id)) continue;
-                        const std::string resolved = capcut::resolve_media_path(utf8_to_path(draft_root_str), fp);
-                        if (resolved == a.path && !a.path.empty()) {
-                            local_id = cand_id;
-                            break;
-                        }
+                        if (capcut::resolve_media_path(utf8_to_path(draft_root_str), fp) == a.path && !a.path.empty()) { local_id = cand_id; break; }
                     }
                     if (!local_id.empty() && !used_local_ids.count(local_id)) break;
                 }
@@ -3996,11 +4009,10 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
             while (used_local_ids.count(local_id)) local_id = generate_uuid();
             used_local_ids.insert(local_id);
             mat["local_material_id"] = local_id;
-
             if (a.path.empty()) {
                 meta_group0_required[local_id] = false;
-                capcut::append_warning(warnings, "asset_empty_path", "Asset has an empty path and was not registered in draft_meta_info.", "", "asset_registration", a.id);
-                continue;
+                if (!force_audio_meta) capcut::append_warning(warnings, "asset_empty_path", "Asset has an empty path and was not registered in draft_meta_info.", "", "asset_registration", a.id);
+                return;
             }
             const auto found_entry = find_meta_entry_by_id(local_id);
             if (found_entry.has_value()) {
@@ -4012,10 +4024,10 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 meta_group0_required[local_id] = false;
             } else {
                 const int64_t dur_us = seconds_to_microseconds(a.duration);
+                const char* mtype = (force_audio_meta || a.kind == MediaKind::Audio) ? "music" : (a.kind == MediaKind::Image ? "photo" : "video");
                 meta_groups.at(*group0_idx).at("value").push_back({
                     {"id", local_id}, {"type", 0}, {"file_Path", a.path}, {"duration", dur_us},
-                    {"width", a.width}, {"height", a.height},
-                    {"metetype", a.kind == MediaKind::Audio ? "music" : (a.kind == MediaKind::Image ? "photo" : "video")},
+                    {"width", a.width}, {"height", a.height}, {"metetype", mtype},
                     {"extra_info", a.name}, {"item_source", 1}, {"enter_from", 0},
                     {"create_time", 0}, {"import_time", 0}, {"md5", ""},
                     {"roughcut_time_range", {{"start", 0}, {"duration", dur_us}}},
@@ -4024,7 +4036,12 @@ CapCutExportResult export_capcut_project(const Project& project, const CapCutExp
                 meta_group0_required[local_id] = true;
             }
             ++registered_asset_count;
+        };
+        for (size_t ai = 0; ai < project.assets.size(); ++ai) {
+            asset_paths_by_id[project.assets[ai].id] = project.assets[ai].path;
+            register_meta_asset(project.assets[ai], asset_refs[ai], false);
         }
+        for (const auto& kv : extracted_audio_refs) register_meta_asset(project.assets[kv.first], kv.second, true);
 
         auto verify_meta_registration = [&](const std::string& local_id, const std::string& expected_path, bool need_group0) -> bool {
             if (local_id.empty()) return false;

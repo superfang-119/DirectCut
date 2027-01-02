@@ -296,4 +296,31 @@ private:
     std::unordered_map<std::string, std::vector<KeyedTimeEntry>> buckets_;
 };
 
+/// True when a DirectCut clip kind can legally bind to `asset_kind` (including linked/detached
+/// audio clips referencing a video asset that carries an audio stream).
+inline bool is_valid_clip_asset_binding(ClipKind clip_kind, MediaKind asset_kind, bool asset_has_audio) {
+    if (clip_kind == ClipKind::Audio) {
+        return asset_kind == MediaKind::Audio || (asset_kind == MediaKind::Video && asset_has_audio);
+    }
+    return asset_kind != MediaKind::Audio;
+}
+
+/// Builds a standard JianYing/CapCut `extract_music` audio material referencing a video file.
+inline nlohmann::json make_extracted_audio_material(
+    const std::string& mat_id,
+    const MediaAsset& asset,
+    int64_t duration_us
+) {
+    return {
+        {"id", mat_id},
+        {"path", asset.path},
+        {"name", asset.name},
+        {"material_name", asset.name},
+        {"duration", duration_us},
+        {"local_material_id", ""},
+        {"type", "extract_music"},
+        {"has_audio", true}
+    };
+}
+
 } // namespace directcut::capcut_fast
