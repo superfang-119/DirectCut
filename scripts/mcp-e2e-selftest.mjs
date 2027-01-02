@@ -51,6 +51,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inflateSync } from 'node:zlib'
 import { runV31McpE2eSuite } from './mcp-e2e-v31.mjs'
+import { runV31Wave4E2EChecks } from './mcp-e2e-v31-wave4.mjs'
 
 const require = createRequire(import.meta.url)
 
@@ -4397,7 +4398,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
     assertCheck(
       'V200.captions_31_presets_pill_motion_cjk_and_bilingual_fp',
       !capPresets.isError &&
-        Number(capPresets.parsed?.count ?? 0) === 31 &&
+        Number(capPresets.parsed?.count ?? 0) === 32 &&
         !capSetup.isError &&
         /^cap_[0-9a-f]{8}$/.test(fpFresh) &&
         !staleBeforeEdit &&
@@ -10110,6 +10111,7 @@ async function runSuite(endpoint, userDataDir = '', testCtx = {}) {
         return { status: r.status, sessionId: r.headers.get('mcp-session-id') || '', text: await r.text() }
       }
     })
+    await runV31Wave4E2EChecks({ callTool, assertCheck, tmpDir: outDir, sampleVideoPath: sampleVidPath })
     const missingCalledTools = listedToolNames.filter((t) => !calledTools.has(t))
     const extraCalledTools = [...calledTools].filter((t) => !toolNames.has(t))
     const all148Covered = listedToolNames.length === expectedToolCount && calledTools.size === expectedToolCount && missingCalledTools.length === 0 && extraCalledTools.length === 0

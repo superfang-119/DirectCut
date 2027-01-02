@@ -362,7 +362,7 @@ inline void apply_caption_preset_style_defaults(CaptionStyle& style, const std::
     const std::string pv = to_lower(trim_str(preset_id));
     if (pv.empty() || pv == "none") return;
     if (!CaptionStyle::is_known_preset(pv)) {
-        throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 31 presets.");
+        throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 32 presets.");
     }
     const CaptionPresetSpec spec = resolve_caption_preset(pv);
     style.preset = spec.id;

@@ -3522,7 +3522,7 @@ async function runUiSuite(cdp, isolatedPid) {
     await pressKey({ key: 'Backspace', code: 'Backspace', keyCode: 8 })
     await clickSelector('[data-testid="caption-library-filter-all"]')
     const restoredCount = await countCards()
-    const ok = total === 31 && searchCount === 1 && commerceCount === 1 && socialCount === 2 && restoredCount === 31 && applied && emptyOk && uncaughtExceptions.length === 0 && consoleErrors.length === 0
+    const ok = total === 32 && searchCount === 1 && commerceCount === 1 && socialCount === 3 && restoredCount === 32 && applied && emptyOk && uncaughtExceptions.length === 0 && consoleErrors.length === 0
     return { ok, detail: `total=${total} search=${searchCount} commerce=${commerceCount} social=${socialCount} restored=${restoredCount} applied=${applied} empty=${emptyOk} errors=${uncaughtExceptions.length}/${consoleErrors.length}` }
   }
 

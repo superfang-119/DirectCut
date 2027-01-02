@@ -61,6 +61,7 @@
 #include "directcut/clip_motion.hpp"
 #include "directcut/mcp_engine.hpp"
 #include "directcut/mcp_generated_catalog.hpp"
+#include "mcp_serve_runner.hpp"
 #include "directcut/media_engine.hpp"
 #include "directcut/project_health.hpp"
 #include "directcut/proxy_manager.hpp"
@@ -87,6 +88,7 @@
 #include "perf_wave2_bench.hpp"
 #include "perf_wave1_tests.hpp"
 #include "v31_workflow_tests.hpp"
+#include "v31_wave4_tests.hpp"
 namespace fs = std::filesystem; using namespace directcut;
 
 namespace {
@@ -9332,10 +9334,10 @@ void test_v1_1_beyond_editroom_suite(WgpuCompositor& gpu) {
         const auto applied = content_engine.call_tool("set_captions", {{"preset", "lecture_board"}});
         const auto applied_project = content_engine.snapshot_project();
         const auto& style = applied_project.captions->style;
-        const bool api_ok = listed_json.value("count", 0) == 31 && !applied.value("isError", true) &&
+        const bool api_ok = listed_json.value("count", 0) == 32 && !applied.value("isError", true) &&
             style.preset.value_or("") == "lecture_board" && style.pill_bg.value_or(false) &&
             style.font_weight.value_or(0) == 600 && style.size == 62.0;
-        check("CONTENT_LIBRARY_V1.caption_packs_31_and_pixel_diff", specs.size() == 31 && ids.size() == 31 && render_ok && api_ok,
+        check("CONTENT_LIBRARY_V1.caption_packs_31_and_pixel_diff", specs.size() == 32 && ids.size() == 32 && render_ok && api_ok,
             "specs=" + std::to_string(specs.size()) + " ids=" + std::to_string(ids.size()) +
             " render=" + std::to_string(render_ok) + " api=" + std::to_string(api_ok) +
             " count=" + std::to_string(listed_json.value("count", 0)) +
@@ -17213,9 +17215,9 @@ void test_v200_wave2_suite(WgpuCompositor& gpu) {
                                    sc2_j.value("source_fingerprint", "") != fp1;
 
         check("V200_WAVE2.captions_31_presets_cjk_wrap_bilingual_stale",
-              cp_ok && cp_j.value("count", 0) == 31 && presets_rendered == 31 &&
+              cp_ok && cp_j.value("count", 0) == 32 && presets_rendered == 32 &&
               wrap_ok && fresh_ok && stale_flipped,
-              "rendered=" + std::to_string(presets_rendered) + "/31 fp=" + fp1);
+              "rendered=" + std::to_string(presets_rendered) + "/32 fp=" + fp1);
     }
 
     // 5. #79 manage_keyframes: exact de Casteljau split (< 1e-6) + 5 actions + audio volume automation
@@ -27162,6 +27164,9 @@ int main(int argc, char** argv) {
     std::string mcp_from;
     std::string mcp_launch;
     std::string mcp_groups;
+    std::string mcp_ready_file;
+    bool mcp_ready_json = false;
+    bool mcp_keep_alive = false;
     std::vector<std::string> positional_args;
 
     for (size_t i = 1; i < cli_args.size(); ++i) {
@@ -27207,6 +27212,14 @@ int main(int argc, char** argv) {
             mcp_groups = cli_args[++i];
         } else if (arg.rfind("--groups=", 0) == 0) {
             mcp_groups = arg.substr(9);
+        } else if (arg == "--ready-file" && i + 1 < cli_args.size()) {
+            mcp_ready_file = cli_args[++i];
+        } else if (arg.rfind("--ready-file=", 0) == 0) {
+            mcp_ready_file = arg.substr(13);
+        } else if (arg == "--ready-json") {
+            mcp_ready_json = true;
+        } else if (arg == "--keep-alive") {
+            mcp_keep_alive = true;
         } else if (!arg.empty() && arg[0] != '-') {
             positional_args.push_back(arg);
         }
@@ -27223,29 +27236,8 @@ int main(int argc, char** argv) {
     }
 
     if (do_mcp_serve) {
-        WgpuCompositor gpu;
-        gpu.initialize(path_to_utf8(exe_dir / "shaders"));
-        DecoderPool decoders(8);
-        McpEngine engine(decoders, gpu);
-        if (!mcp_groups.empty()) {
-            engine.set_default_groups(mcp_groups);
-        }
-        if (const fs::path samples = find_samples_media_dir(exe_dir); !samples.empty()) {
-            engine.set_samples_dir(path_to_generic_utf8(samples));
-            std::cerr << "[DirectCut] Samples dir: " << path_to_generic_utf8(samples) << "\n";
-        }
-        McpHttpServer server(engine);
-        if (!server.start(mcp_port)) {
-            std::cerr << "Failed to start MCP server on port " << mcp_port << "\n";
-            return 1;
-        }
-        std::cerr << "[DirectCut] Headless MCP server listening at " << server.endpoint() << "\n";
-        std::string wait_line;
-        while (std::getline(std::cin, wait_line)) {
-            if (wait_line == "quit" || wait_line == "exit") break;
-        }
-        server.stop();
-        return 0;
+        return run_headless_mcp_serve(exe_dir, find_samples_media_dir(exe_dir),
+            McpServeRunOptions{mcp_port, mcp_groups, mcp_ready_file, mcp_ready_json, mcp_keep_alive});
     }
 
     if (do_format_check) {
@@ -27300,7 +27292,7 @@ int main(int argc, char** argv) {
             if (selftest_group_enabled("CAPCUT_T12")) test_capcut_t12_suite(gpu);
             if (selftest_group_enabled("CAPCUT_CRYPTO_V2")) test_capcut_crypto_v2_suite(gpu, self_exe_path);
             if (selftest_group_enabled("CAPCUT_PHASE_A")) directcut_capcut_phase_a::run_capcut_phase_a_tests(check);
-            if (selftest_group_enabled("CAPCUT_PHASE_B")) directcut_capcut_phase_b::run_capcut_phase_b_tests(check); if (selftest_group_enabled("V31_WORKFLOW")) directcut_v31_tests::run_v31_workflow_selftest(gpu, check);
+            if (selftest_group_enabled("CAPCUT_PHASE_B")) directcut_capcut_phase_b::run_capcut_phase_b_tests(check); if (selftest_group_enabled("V31_WORKFLOW")) directcut_v31_tests::run_v31_workflow_selftest(gpu, check); if (selftest_group_enabled("V31_WAVE4")) directcut_v31_wave4_tests::run_v31_wave4_suite(gpu, check);
             std::cerr << "=== Filtered Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
             return g_failed == 0 ? 0 : 1;
         }
@@ -27655,6 +27647,7 @@ int main(int argc, char** argv) {
                   gate_text);
         }
 
+        directcut_v31_tests::run_v31_workflow_selftest(gpu, check); directcut_v31_wave4_tests::run_v31_wave4_suite(gpu, check);
         std::cerr << "=== Summary: " << g_passed << " passed, " << g_failed << " failed ===\n";
         if (g_failed == 0) {
             std::cerr << "SELFTEST OK\n";
@@ -27675,7 +27668,7 @@ int main(int argc, char** argv) {
               << "  directcut-cli rpc <json_file_or_dash_or_inline_json> [--project <path.dcut>]\n"
               << "  directcut-cli export <project.dcut> -o <out.mp4> [--codec h264|hevc|hevc10|av1|av1_10bit|prores_422_hq] [--res 4k|1080p|720p] [--fps 60|30]\n"
               << "  directcut-cli --mcp [--port 47920] [--groups all|edit,media,export,system] [--from <client>] [--launch <cmd>]\n"
-              << "  directcut-cli --mcp-serve [--port 47920] [--groups all|edit,media,export,system]\n"
+              << "  directcut-cli --mcp-serve [--port 47920] [--groups all|edit,media,export,system] [--ready-file <path>] [--ready-json] [--keep-alive]\n"
               << "  directcut-cli --version\n";
     return 0;
 }

@@ -3,6 +3,7 @@
 
 #include "mcp_internal.hpp"
 #include "directcut/capcut_import.hpp"
+#include "directcut/safe_zone_overlay.hpp"
 #include "directstudio/studio_mcp_engine.hpp"
 #include <iomanip>
 
@@ -999,11 +1000,17 @@ nlohmann::json McpEngine::render_frame_content(
         out_h = 640;
         out_w = std::max<uint32_t>(2, (static_cast<uint32_t>(std::lround(640.0 * aspect)) / 2) * 2);
     }
-    const auto rgba = render_project_frame(snapshot, t, out_w, out_h, decoders_, gpu_);
+    auto rgba = render_project_frame(snapshot, t, out_w, out_h, decoders_, gpu_);
+    const auto sz_kind = parse_safe_zone_overlay(trim_str(args.value("safe_zone_overlay", "none")));
+    if (sz_kind != SafeZoneOverlayKind::None) {
+        draw_safe_zone_overlay_rgba(rgba, out_w, out_h, 0, 0, out_w, out_h, sz_kind);
+    }
     const auto png = encode_rgba_to_png(rgba.data(), out_w, out_h);
     if (png.empty()) throw ToolError("Couldn't render a frame at " + std::to_string(round3(t)) + "s.");
     std::ostringstream oss;
-    oss << "Frame at " << round3(t) << "s.";
+    oss << "Frame at " << round3(t) << "s";
+    if (sz_kind != SafeZoneOverlayKind::None) oss << " (safe_zone_overlay=" << safe_zone_overlay_name(sz_kind) << ")";
+    oss << ".";
     return nlohmann::json::array({
         {{"type", "image"}, {"data", base64_encode(png.data(), png.size())}, {"mimeType", "image/png"}},
         {{"type", "text"}, {"text", oss.str()}}
@@ -1148,7 +1155,11 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                     q.captions->hidden = false;
                 }
                 if (given.empty()) {
-                    for (auto& c : q.clips) if (c.kind == ClipKind::Audio) c.captioned = true;
+                    bool any_already_captioned = false;
+                    for (const auto& c : q.clips) if (c.captioned.value_or(false)) { any_already_captioned = true; break; }
+                    if (!any_already_captioned || one_click_styled) {
+                        for (auto& c : q.clips) if (c.kind == ClipKind::Audio) c.captioned = true;
+                    }
                 } else {
                     for (auto& c : q.clips) if (given.count(c.id)) c.captioned = true;
                 }
@@ -1231,11 +1242,12 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                         if (pv.empty() || pv == "none") {
                             q.captions->style.preset.reset();
                         } else if (!CaptionStyle::is_known_preset(pv)) {
-                            throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 31 presets.");
+                            throw ToolError("Unknown caption preset '" + pv + "'. Call set_captions(action:\"list_presets\") for all 32 presets.");
                         } else {
+                            const bool switching_preset = (q.captions->style.preset.value_or("") != pv);
                             q.captions->style.preset = pv;
                             const CaptionPresetSpec spec = resolve_caption_preset(pv);
-                            // Auto-apply OFL Source Han SC preset defaults for properties not explicitly overridden
+                            // Auto-apply OFL Source Han SC / curated preset defaults for properties not explicitly overridden
                             if (pv.rfind("source_han_", 0) == 0 || spec.category != "classic") {
                                 const bool is_vert = (q.width < q.height);
                                 if (!args.contains("font_name") && !args.contains("fontName") && !args.contains("font")) {
@@ -1259,13 +1271,13 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                                 if (!args.contains("shadow")) {
                                     q.captions->style.shadow = TextShadow{spec.shadow_opacity > 0.01, RGBA::black(), spec.shadow_opacity, spec.shadow_blur, spec.shadow_distance};
                                 }
-                                if (!args.contains("pill_bg") && !args.contains("pillBg")) {
+                                if (!args.contains("pill_bg") && !args.contains("pillBg") && (switching_preset || !q.captions->style.pill_bg.has_value())) {
                                     q.captions->style.pill_bg = spec.pill_bg;
                                 }
-                                if (!args.contains("pill_color") && !args.contains("pillColor") && spec.pill_bg) {
+                                if (!args.contains("pill_color") && !args.contains("pillColor") && spec.pill_bg && (switching_preset || !q.captions->style.pill_color.has_value())) {
                                     q.captions->style.pill_color = spec.pill_color;
                                 }
-                                if (!args.contains("pill_radius") && !args.contains("pillRadius") && spec.pill_bg) {
+                                if (!args.contains("pill_radius") && !args.contains("pillRadius") && spec.pill_bg && (switching_preset || !q.captions->style.pill_radius.has_value())) {
                                     q.captions->style.pill_radius = spec.pill_radius;
                                 }
                                 if (!args.contains("bilingual_scale") && !args.contains("bilingualScale")) {
@@ -1288,8 +1300,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                         q.captions->style.motion.reset();
                     } else if (args["motion"].is_string()) {
                         const std::string mv = to_lower(trim_str(args["motion"].get<std::string>()));
-                        if (mv != "none" && mv != "fade_up" && mv != "pop" && mv != "word_pop" && mv != "karaoke_pulse") {
-                            throw ToolError("motion is none, fade_up, pop, word_pop or karaoke_pulse.");
+                        if (mv != "none" && mv != "color_only" && mv != "fade_up" && mv != "pop" && mv != "word_pop" && mv != "karaoke_pulse") {
+                            throw ToolError("motion is none, color_only, fade_up, pop, word_pop or karaoke_pulse.");
                         }
                         if (mv == "none") q.captions->style.motion.reset();
                         else q.captions->style.motion = mv;
@@ -1545,6 +1557,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
         if (cur.captions->style.motion.has_value())          cap_resp["motion"] = *cur.captions->style.motion;
         if (cur.captions->style.anchor.has_value())          cap_resp["anchor"] = *cur.captions->style.anchor;
         if (cur.captions->style.pill_bg.has_value())         cap_resp["pill_bg"] = *cur.captions->style.pill_bg;
+        if (cur.captions->style.max_chars_per_line.has_value()) cap_resp["max_chars_per_line"] = *cur.captions->style.max_chars_per_line;
         if (cur.captions->style.pill_color.has_value())      cap_resp["pill_color"] = rgba_resp(*cur.captions->style.pill_color);
         if (cur.captions->style.pill_radius.has_value())     cap_resp["pill_radius"] = round3(*cur.captions->style.pill_radius);
         if (cur.captions->style.bilingual_enabled.has_value()) cap_resp["bilingual_enabled"] = *cur.captions->style.bilingual_enabled;
@@ -2799,6 +2812,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 throw ToolError("blend_mode must be a string or null.");
             }
         }
+        const bool fill_clip = args.value("fill_clip", false);
+        const double default_anim_span = fill_clip ? c.duration : std::clamp(c.duration * 0.25, 0.5, 2.0);
         if (args.contains("zoom") && args["zoom"].is_string()) {
             const std::string z_raw = args["zoom"].get<std::string>();
             if (z_raw == "off") {
@@ -2808,7 +2823,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
                 if (!opt_num(args, "scale").has_value() && tf.scale <= 1.01) tf.scale = 2.0;
                 ZoomMove zm;
                 zm.mode = z;
-                const double span = std::clamp(opt_num(args, "zoom_seconds").value_or(std::clamp(c.duration * 0.25, 0.5, 2.0)), 0.05, c.duration);
+                const double span = std::clamp(opt_num(args, "zoom_seconds").value_or(default_anim_span), 0.05, c.duration);
                 const double st = opt_num(args, "zoom_start").value_or(z == "out" ? std::max(0.0, c.duration - span) : 0.0);
                 if (z == "in") { zm.p1 = st; zm.p2 = std::min(c.duration, st + span); zm.p3 = c.duration; zm.p4 = c.duration; }
                 else if (z == "out") { zm.p1 = 0.0; zm.p2 = 0.0; zm.p3 = st; zm.p4 = std::min(c.duration, st + span); }
@@ -2848,7 +2863,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_effects_export_tools_locked(
             } else if (auto ff = opt_num(args, focus_from_key)) {
                 am.from = std::clamp(-(std::clamp(*ff, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
             }
-            const double span = std::clamp(opt_num(args, sec_key).value_or(std::clamp(c.duration * 0.25, 0.5, 2.0)), 0.05, c.duration);
+            const double span = std::clamp(opt_num(args, sec_key).value_or(default_anim_span), 0.05, c.duration);
             const double st = opt_num(args, start_key).value_or(mode == "out" ? std::max(0.0, c.duration - span) : 0.0);
             if (mode == "in") { am.p1 = st; am.p2 = std::min(c.duration, st + span); am.p3 = c.duration; am.p4 = c.duration; }
             else if (mode == "out") { am.p1 = 0.0; am.p2 = 0.0; am.p3 = st; am.p4 = std::min(c.duration, st + span); }

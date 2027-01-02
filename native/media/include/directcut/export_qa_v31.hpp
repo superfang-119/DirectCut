@@ -4,6 +4,7 @@
 #pragma once
 
 #include "directcut/media_engine.hpp"
+#include "directcut/safe_zone_overlay.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -19,6 +20,12 @@ struct ExportQaV31Options {
     bool include_caption_midpoint_sheet = false;
     std::string caption_midpoint_sheet_path;
     std::vector<double> caption_midpoints;
+    /// v3.1.0 Wave 4 DC-F39 mobile UI safe-zone overlay for midpoint QA sheet ("none" | "youtube_shorts" | "douyin")
+    SafeZoneOverlayKind safe_zone_overlay = SafeZoneOverlayKind::None;
+    /// v3.1.0 Wave 4 DC-F39 optional SRT vs reference script word-by-word audit
+    std::string srt_path;
+    std::string reference_script;
+    std::string fallback_caption_text;
     /// Optional PNG encoder callback (avoids media->ai link cycle; injected by MCP layer).
     std::function<std::vector<uint8_t>(const uint8_t*, uint32_t, uint32_t)> png_encoder;
 };
@@ -43,6 +50,9 @@ struct ExportQaV31Result {
     uint32_t midpoint_sheet_width = 0;
     uint32_t midpoint_sheet_height = 0;
     std::vector<double> midpoint_sheet_times;
+    std::string safe_zone_overlay = "none";
+
+    SrtScriptAuditResult srt_audit;
 };
 
 /// Runs v3.1.0 DC-F38 acoustic head/tail redlines, caption pixel bounds/wrap audit,

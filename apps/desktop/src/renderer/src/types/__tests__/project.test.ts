@@ -1856,9 +1856,9 @@ describe('Wave 2 + Wave 3 Phase C Creative Suite: 44 FX, 32 transitions, 36 look
       assert.ok(BUILTIN_LOOK_NAMES.includes(stock), `Missing film stock ${stock}`)
     }
 
-    assert.equal(CAPTION_STYLE_PRESETS.length, 31)
-    assert.ok(CAPTION_STYLE_PRESETS.some((p) => p.id === 'cinema_clean'))
-    assert.equal(CAPTION_MOTIONS.length, 5)
+    assert.equal(CAPTION_STYLE_PRESETS.length, 32)
+    assert.ok(CAPTION_STYLE_PRESETS.some((p) => p.id === 'cinema_clean') && CAPTION_STYLE_PRESETS.some((p) => p.id === 'us_shorts_static'))
+    assert.equal(CAPTION_MOTIONS.length, 6)
     assert.equal(CAPTION_ANCHORS.length, 9)
     assert.equal(NAMED_LAYOUT_PRESETS.length, 8)
     assert.equal(KEYFRAME_PROPERTIES.length, 9)

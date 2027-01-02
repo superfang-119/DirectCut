@@ -75,7 +75,7 @@ export function getDirectorPresetCards(lang?: UILanguage): DirectorPresetCard[] 
       name: tStudio(lang, 'presetCharLifelikeName'),
       description: tStudio(lang, 'presetCharLifelikeDesc'),
       promptSnippet:
-        '23-year-old adult East Asian woman with semi-matte natural skin following facial curvature, tiny visible pores on the nose wings, subtle peach fuzz along jawline, restrained pinpoint sheen solely on nose tip and forehead center while cheeks stay matte, delicate lip lines, subtle facial asymmetry, asymmetric rectangular catchlights inside radial irises',
+        'medium close-up candid portrait from chest up with natural headroom, 23-year-old adult East Asian woman wearing a relaxed off-white knit cardigan over a casual cotton tee, semi-matte natural skin following facial curvature, tiny visible pores on the nose wings, subtle peach fuzz along jawline, restrained pinpoint sheen solely on nose tip and forehead center while cheeks stay matte, delicate lip lines, subtle facial asymmetry, asymmetric rectangular catchlights inside radial irises',
       tags: splitTags(tStudio(lang, 'presetCharLifelikeTags'))
     },
     {

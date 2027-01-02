@@ -381,13 +381,22 @@
       "name": "get_frame",
       "title": "Get frame",
       "category": "export",
-      "description": "A picture of the cut at a time (default: playhead), 640 pixels on its longer side.",
+      "description": "A picture of the cut at a time (default: playhead), 640 pixels on its longer side. Optional safe_zone_overlay draws mobile UI exclusion zones.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "time": {
             "type": "number",
             "description": "Seconds."
+          },
+          "safe_zone_overlay": {
+            "type": "string",
+            "enum": [
+              "none",
+              "youtube_shorts",
+              "douyin"
+            ],
+            "description": "Optional mobile UI safe-zone overlay (top blue, right red, bottom orange) drawn on preview frame only."
           }
         },
         "required": []
@@ -404,12 +413,17 @@
       "name": "add_clip",
       "title": "Add clip",
       "category": "timeline",
-      "description": "Places a library item onto the timeline. A video with sound brings its audio, linked.",
+      "description": "Places a library item (or local file via path, auto-imported idempotently) onto the timeline. Returns {clip_id, clip_ids, added}.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "asset_id": {
-            "type": "string"
+            "type": "string",
+            "description": "Library asset ID or name (optional when path is given)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Optional local media file path: idempotently imports if absent and places onto timeline in one step."
           },
           "clip_id": {
             "type": "string",
@@ -448,9 +462,7 @@
             "description": "V1, V2... for video/image; A1, A2... for audio."
           }
         },
-        "required": [
-          "asset_id"
-        ]
+        "required": []
       },
       "annotations": {
         "readOnlyHint": false,
@@ -757,7 +769,7 @@
       "name": "set_captions",
       "title": "Set captions",
       "category": "titles_captions",
-      "description": "Adds, styles (31 presets, motions, anchors, pill bg, independent bilingual_style, external ass_path), edits (edit_overrides), or removes speech captions with one-step Undo.",
+      "description": "Adds, styles (32 presets incl. us_shorts_static, color_only zero-jump highlight, bilingual_style, ass_path), edits, or removes captions.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -925,6 +937,7 @@
             "type": "string",
             "enum": [
               "none",
+              "color_only",
               "fade_up",
               "pop",
               "word_pop",
@@ -991,7 +1004,8 @@
               "pastel_soft",
               "cyber_cyan",
               "editorial_serif",
-              "cinema_clean"
+              "cinema_clean",
+              "us_shorts_static"
             ]
           },
           "remove": {
@@ -2332,6 +2346,10 @@
           "zoom_start": {
             "type": "number",
             "description": "Start offset inside clip."
+          },
+          "fill_clip": {
+            "type": "boolean",
+            "description": "When true, zoom/pan spans full clip duration unless zoom_seconds/x_seconds/y_seconds is explicitly passed (default false)."
           }
         },
         "required": [
@@ -2674,6 +2692,10 @@
           "track": {
             "type": "string",
             "description": "Video track (default: first free track)."
+          },
+          "envelope": {
+            "type": "boolean",
+            "description": "When true, returns unified {clip_id, clip_ids, clips} envelope instead of legacy array (default false)."
           }
         },
         "required": []
@@ -3833,7 +3855,8 @@
               "pastel_soft",
               "cyber_cyan",
               "editorial_serif",
-              "cinema_clean"
+              "cinema_clean",
+              "us_shorts_static"
             ]
           },
           "replace_existing": {
@@ -4547,6 +4570,33 @@
             "items": {
               "type": "number"
             }
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "live_action",
+              "3d_explainer",
+              "animation",
+              "infographic"
+            ],
+            "description": "QA scoring profile: non-live-action profiles skip face oil/skin-clip and intentional hard-cut color drift penalties (default live_action)."
+          },
+          "safe_zone_overlay": {
+            "type": "string",
+            "enum": [
+              "none",
+              "youtube_shorts",
+              "douyin"
+            ],
+            "description": "Optional mobile UI safe-zone overlay drawn on caption midpoint contact sheet PNG."
+          },
+          "srt_path": {
+            "type": "string",
+            "description": "Optional .srt path to audit against reference_script for missing or altered words."
+          },
+          "reference_script": {
+            "type": "string",
+            "description": "Optional reference script text compared word-by-word against srt_path (or project captions)."
           }
         },
         "required": [
@@ -4628,6 +4678,15 @@
           "tile_width": {
             "type": "integer",
             "description": "Width of each tile in pixels (120..640, default 320, or 240 for review_36/review_108)."
+          },
+          "safe_zone_overlay": {
+            "type": "string",
+            "enum": [
+              "none",
+              "youtube_shorts",
+              "douyin"
+            ],
+            "description": "Optional mobile UI safe-zone overlay drawn on each contact-sheet tile."
           },
           "shot_id": {
             "type": "string",
@@ -9368,9 +9427,10 @@
               "record_render_sample",
               "explain_failure",
               "list_recipes",
-              "verify_recipe"
+              "verify_recipe",
+              "release_vram"
             ],
-            "description": "Engine management action."
+            "description": "Engine management action (release_vram softly unloads Tela/Voice/Music/Aligner resident VRAM slots)."
           },
           "version": {
             "type": "string",

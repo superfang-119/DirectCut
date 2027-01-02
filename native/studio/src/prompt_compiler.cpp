@@ -4,6 +4,7 @@
 #include "directstudio/prompt_compiler.hpp"
 #include "directstudio/studio_audit.hpp"
 #include "directstudio/tela_runtime.hpp"
+#include "prompt_lint_helpers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -743,12 +744,17 @@ std::string resolve_ideogram_skin_lora_path(const TelaConfig& cfg) {
         if (fs::exists(directcut::utf8_to_path(cfg.ideogram_skin_lora), ec)) return cfg.ideogram_skin_lora;
         return {};
     }
-    // Optional community LoRA: resolve only if user explicitly registered it in local tela.json
+    // Optional community LoRA: resolve across canonical + legacy key aliases in local tela.json
     const LocalTelaConfig local = load_local_tela_config();
-    auto it = local.registered_files.find("ideogram_skin_lora");
-    if (it != local.registered_files.end() && !it->second.empty()) {
-        std::error_code ec;
-        if (fs::exists(directcut::utf8_to_path(it->second), ec)) return it->second;
+    static const std::array<const char*, 3> kSkinLoraKeys = {{"ideogram_skin_lora", "ideogramSkinLora", "skin_lora"}};
+    for (const char* k : kSkinLoraKeys) {
+        auto it = local.registered_files.find(k);
+        if (it != local.registered_files.end() && !it->second.empty()) {
+            std::error_code ec;
+            if (fs::exists(directcut::utf8_to_path(it->second), ec)) return it->second;
+            const std::string resolved = resolve_tela_model_file(cfg, it->second, {"loras", "loras/Ideogram"}, {});
+            if (!resolved.empty()) return resolved;
+        }
     }
     return {};
 }
@@ -935,24 +941,18 @@ PromptLintResult lint_h3_prompt(
             {"no crowd", "empty quiet street", false, "Specify 'empty quiet street' positively rather than 'no crowd'."}
         }};
         for (const auto& rule : kBannedNegatives) {
-            if (lower_ascii(working).find(rule.needle) != std::string::npos) {
+            if (lint_helpers::replace_phrase_word_boundary_ci(working, rule.needle, rule.replacement)) {
                 res.ok = false;
-                replace_all_case_insensitive(working, rule.needle, rule.replacement);
                 if (rule.append_clean_frame) need_clean_frame_suffix = true;
                 fixed_any = true;
                 std::string step_fixed = cleanup_prompt_punctuation(working);
                 if (need_clean_frame_suffix && lower_ascii(step_fixed).find("clean unobstructed frame") == std::string::npos) {
                     step_fixed = step_fixed.empty() ? "clean unobstructed frame" : (step_fixed + ", clean unobstructed frame");
                 }
-                res.issues.push_back({
-                    "error",
-                    "cfg1_negative_phrase",
-                    std::string("Banned negative phrase under CFG=1.0: '") + rule.needle + "'",
-                    rule.suggestion,
-                    step_fixed
-                });
+                res.issues.push_back({"error", "cfg1_negative_phrase", std::string("Banned negative phrase under CFG=1.0: '") + rule.needle + "'", rule.suggestion, step_fixed});
             }
         }
+        lint_helpers::append_skin_and_structure_warnings(working, duration_sec, res);
         if (need_clean_frame_suffix) {
             working = cleanup_prompt_punctuation(working);
             if (lower_ascii(working).find("clean unobstructed frame") == std::string::npos) {

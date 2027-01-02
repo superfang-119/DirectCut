@@ -654,7 +654,7 @@ export interface CaptionStyle {
   outlineColor?: RGBA
   /** Wave 2 (v2.0.0) optional caption styling & bilingual fields (omitted when default for .room parity) */
   preset?: string
-  motion?: 'none' | 'fade_up' | 'pop' | 'word_pop' | 'karaoke_pulse'
+  motion?: 'none' | 'color_only' | 'fade_up' | 'pop' | 'word_pop' | 'karaoke_pulse'
   anchor?:
     | 'top_left'
     | 'top_center'

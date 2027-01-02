@@ -48,8 +48,25 @@ nlohmann::json McpEngine::handle_verify_export_qa_locked(const nlohmann::json& a
     }
     if (auto ef = opt_num(args, "expected_fps")) qopts.expected_fps = *ef;
     if (auto tl = opt_num(args, "target_lufs")) qopts.target_lufs = *tl;
-    if (auto ms = opt_num(args, "max_static_shot_sec")) qopts.max_static_shot_sec = *ms;
-    if (auto ox = opt_num(args, "overexposure_luma_pct")) qopts.overexposure_luma_pct = *ox;
+    const std::string raw_profile = to_lower(trim_str(args.value("profile", "live_action")));
+    if (!raw_profile.empty()) {
+        if (raw_profile != "live_action" && raw_profile != "3d_explainer" &&
+            raw_profile != "animation" && raw_profile != "infographic") {
+            throw ToolError("profile must be live_action, 3d_explainer, animation or infographic.");
+        }
+        qopts.profile = raw_profile;
+    }
+    const bool non_live = (qopts.profile != "live_action");
+    if (auto ms = opt_num(args, "max_static_shot_sec")) {
+        qopts.max_static_shot_sec = *ms;
+    } else if (non_live) {
+        qopts.max_static_shot_sec = 12.0; // Allow deliberate slow camera glides & diagram holds in 3D/animation/infographic
+    }
+    if (auto ox = opt_num(args, "overexposure_luma_pct")) {
+        qopts.overexposure_luma_pct = *ox;
+    } else if (qopts.profile == "3d_explainer" || qopts.profile == "infographic") {
+        qopts.overexposure_luma_pct = 45.0; // Bright cyclorama/studio/whiteboard backgrounds are intentional
+    }
     if (auto sj = opt_num(args, "subtitle_jump_ratio")) qopts.subtitle_jump_ratio = *sj;
     if (args.contains("cut_times") && args["cut_times"].is_array()) {
         for (const auto& tv : args["cut_times"]) {
@@ -87,6 +104,18 @@ nlohmann::json McpEngine::handle_verify_export_qa_locked(const nlohmann::json& a
     v31_opts.check_caption_bounds = args.value("check_caption_bounds", true);
     v31_opts.include_caption_midpoint_sheet = args.value("include_caption_midpoint_sheet", false);
     v31_opts.caption_midpoint_sheet_path = trim_str(args.value("caption_midpoint_sheet_path", ""));
+    v31_opts.safe_zone_overlay = parse_safe_zone_overlay(trim_str(args.value("safe_zone_overlay", "none")));
+    v31_opts.srt_path = trim_str(args.value("srt_path", ""));
+    v31_opts.reference_script = trim_str(args.value("reference_script", ""));
+    if (p.captions.has_value() && !p.captions->overrides.empty()) {
+        std::ostringstream fb_ss;
+        const auto cues_fb = collect_project_export_cues(p, true);
+        for (const auto& c : cues_fb) {
+            if (fb_ss.tellp() > 0) fb_ss << ' ';
+            fb_ss << c.text;
+        }
+        v31_opts.fallback_caption_text = fb_ss.str();
+    }
     v31_opts.png_encoder = [](const uint8_t* rgba, uint32_t w, uint32_t h) {
         return encode_rgba_to_png(rgba, w, h);
     };
@@ -142,9 +171,9 @@ nlohmann::json McpEngine::handle_verify_export_qa_locked(const nlohmann::json& a
         } else if (iss.code == "CUT_COLOR_DRIFT") {
             tool_hint = "set_grade";
             args_hint = {{"action", "match_color"}, {"time", round3(std::max(0.0, iss.time_sec))}};
-        } else if (iss.code == "SUBTITLE_Y_JUMP" || iss.code == "EDGE_SAFE_TEXT" || iss.code == "CAPTION_MARGIN_CLIP" || iss.code == "CAPTION_UNEXPECTED_WRAP") {
+        } else if (iss.code == "SUBTITLE_Y_JUMP" || iss.code == "EDGE_SAFE_TEXT" || iss.code == "CAPTION_MARGIN_CLIP" || iss.code == "CAPTION_UNEXPECTED_WRAP" || iss.code == "SRT_SCRIPT_MISMATCH") {
             tool_hint = "set_captions";
-            args_hint = {{"position", 0.84}, {"max_chars_per_line", 32}};
+            args_hint = {{"position", 0.76}, {"max_chars_per_line", 42}};
         } else if (iss.code == "OPENING_SILENCE_EXCESSIVE") {
             tool_hint = "align_script_to_audio";
             args_hint = {{"auto_trim_edges", true}, {"pad_head_ms", 40}};
@@ -194,6 +223,8 @@ nlohmann::json McpEngine::handle_verify_export_qa_locked(const nlohmann::json& a
         {"ok", true},
         {"passed", rep.passed},
         {"score", rep.score},
+        {"profile", qopts.profile},
+        {"safe_zone_overlay", v31.safe_zone_overlay},
         {"path", rep.path},
         {"opening_silence_ms", v31.opening_silence_measured ? nlohmann::json(v31.opening_silence_ms) : nlohmann::json(nullptr)},
         {"tail_clip_check", {
@@ -238,7 +269,23 @@ nlohmann::json McpEngine::handle_verify_export_qa_locked(const nlohmann::json& a
             {"width", v31.midpoint_sheet_width},
             {"height", v31.midpoint_sheet_height},
             {"frames", v31.midpoint_sheet_times.size()},
-            {"times", v31.midpoint_sheet_times}
+            {"times", v31.midpoint_sheet_times},
+            {"safe_zone_overlay", v31.safe_zone_overlay}
+        };
+    }
+
+    if (v31.srt_audit.checked) {
+        out["srt_script_audit"] = {
+            {"checked", true},
+            {"passed", v31.srt_audit.passed},
+            {"source_used", v31.srt_audit.source_used},
+            {"reference_word_count", v31.srt_audit.reference_word_count},
+            {"srt_word_count", v31.srt_audit.srt_word_count},
+            {"matched_words", v31.srt_audit.matched_words},
+            {"match_ratio", v31.srt_audit.match_ratio},
+            {"missing_words", v31.srt_audit.missing_words},
+            {"extra_words", v31.srt_audit.extra_words},
+            {"error", v31.srt_audit.error}
         };
     }
 

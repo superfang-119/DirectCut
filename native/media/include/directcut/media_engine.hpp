@@ -537,6 +537,8 @@ struct ExportQaOptions {
     double skin_clip_max_pct = 1.0;
     double oil_gap_max = 0.23;
     double cut_color_drift_threshold = 28.0;
+    // v3.1.0 Wave 4 DC-F39 QA profile: "live_action" (default) | "3d_explainer" | "animation" | "infographic"
+    std::string profile = "live_action";
     // v2.7.0 optional face-box detector callback returning normalized {x, y, w, h} boxes (avoids media->ai cycle)
     std::function<std::vector<std::array<double, 4>>(const uint8_t*, uint32_t, uint32_t)> face_detector;
 };

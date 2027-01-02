@@ -171,6 +171,8 @@ ExportQaV31Result run_export_qa_v31_extensions(
 ) {
     ExportQaV31Result res;
 
+    res.safe_zone_overlay = safe_zone_overlay_name(ext_opts.safe_zone_overlay);
+
     // 1. Acoustic opening silence & tail clip redlines (48kHz stereo PCM)
     if (report.has_audio && (ext_opts.max_opening_silence_ms > 0.0 || ext_opts.check_tail_clip)) {
         const auto pcm = decode_audio_48k_stereo(base_opts.path, 600.0);
@@ -304,6 +306,9 @@ ExportQaV31Result run_export_qa_v31_extensions(
                     const uint32_t oy = kPad + r * (cell_h + kGap);
                     blit_fit_cell(sheet, sheet_w, sheet_h, ox, oy, cell_w, cell_h,
                                   decoded_frames[i].rgba.data(), decoded_frames[i].width, decoded_frames[i].height);
+                    if (ext_opts.safe_zone_overlay != SafeZoneOverlayKind::None) {
+                        draw_safe_zone_overlay_rgba(sheet, sheet_w, sheet_h, ox, oy, cell_w, cell_h, ext_opts.safe_zone_overlay);
+                    }
                     fill_box(sheet, sheet_w, sheet_h, ox + 6u, oy + 6u, 176u, 36u, 10, 12, 18, 220);
                     std::ostringstream lbl;
                     lbl << "#" << (i + 1) << "  " << std::fixed << std::setprecision(2) << res.midpoint_sheet_times[i] << "s";
@@ -345,6 +350,44 @@ ExportQaV31Result run_export_qa_v31_extensions(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 3. Optional .srt (or project captions) word-by-word audit against reference_script (DC-F39)
+    if (!ext_opts.reference_script.empty()) {
+        std::string srt_text;
+        std::string src_label = "project_captions";
+        std::string srt_err;
+        if (!ext_opts.srt_path.empty()) {
+            src_label = "srt_file";
+            srt_text = extract_plain_text_from_srt_file(ext_opts.srt_path, &srt_err);
+        } else {
+            srt_text = ext_opts.fallback_caption_text;
+        }
+        if (!srt_err.empty()) {
+            res.srt_audit.checked = true;
+            res.srt_audit.passed = false;
+            res.srt_audit.source_used = src_label;
+            res.srt_audit.error = srt_err;
+            report.issues.push_back({"warning", "SRT_SCRIPT_MISMATCH", srt_err, -1.0});
+        } else {
+            res.srt_audit = audit_srt_against_script(ext_opts.reference_script, srt_text, src_label);
+            if (!res.srt_audit.passed) {
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(1)
+                    << "Subtitle vs reference script mismatch (match=" << (res.srt_audit.match_ratio * 100.0)
+                    << "%, missing=" << res.srt_audit.missing_words.size()
+                    << ", extra=" << res.srt_audit.extra_words.size() << ").";
+                if (!res.srt_audit.missing_words.empty()) {
+                    oss << " Missing sample: ";
+                    for (size_t k = 0; k < std::min<size_t>(5u, res.srt_audit.missing_words.size()); ++k) {
+                        if (k > 0) oss << ", ";
+                        oss << res.srt_audit.missing_words[k];
+                    }
+                    oss << ".";
+                }
+                report.issues.push_back({"warning", "SRT_SCRIPT_MISMATCH", oss.str(), -1.0});
             }
         }
     }

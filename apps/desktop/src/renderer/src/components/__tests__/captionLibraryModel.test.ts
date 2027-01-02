@@ -7,12 +7,16 @@ import { CAPTION_STYLE_PRESETS } from '../../../../shared/wave2Catalog.ts'
 import { captionPresetCategory, captionPresetStyle, filterCaptionPresets } from '../captionLibraryModel.ts'
 
 describe('Caption content library', () => {
-  it('keeps 31 unique native and desktop presets in sync', () => {
-    assert.equal(CAPTION_STYLE_PRESETS.length, 31)
-    assert.equal(new Set(CAPTION_STYLE_PRESETS.map((preset) => preset.id)).size, 31)
-    for (const id of ['creator_lower_third', 'podcast_voice', 'lecture_board', 'product_spotlight', 'lyric_stage', 'documentary_lower', 'live_commentary', 'minimal_subtitle']) {
+  it('keeps 32 unique native and desktop presets in sync', () => {
+    assert.equal(CAPTION_STYLE_PRESETS.length, 32)
+    assert.equal(new Set(CAPTION_STYLE_PRESETS.map((preset) => preset.id)).size, 32)
+    for (const id of ['creator_lower_third', 'podcast_voice', 'lecture_board', 'product_spotlight', 'lyric_stage', 'documentary_lower', 'live_commentary', 'minimal_subtitle', 'us_shorts_static']) {
       assert.ok(CAPTION_STYLE_PRESETS.some((preset) => preset.id === id), id)
     }
+    const shorts = CAPTION_STYLE_PRESETS.find((preset) => preset.id === 'us_shorts_static')
+    assert.ok(shorts)
+    assert.equal(shorts.pillBg, false)
+    assert.equal(shorts.motion, 'none')
     for (const id of ['source_han_modern', 'source_han_guofeng', 'source_han_mv', 'source_han_tech']) {
       assert.ok(CAPTION_STYLE_PRESETS.some((preset) => preset.id === id), id)
     }

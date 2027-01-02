@@ -14,7 +14,8 @@ const CATEGORIES: Readonly<Record<string, CaptionLibraryCategory>> = {
   lyric_stage: 'music',
   documentary_lower: 'cinema',
   live_commentary: 'social',
-  minimal_subtitle: 'cinema'
+  minimal_subtitle: 'cinema',
+  us_shorts_static: 'social'
 }
 
 export function captionPresetCategory(id: string): CaptionLibraryCategory {

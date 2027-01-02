@@ -1415,7 +1415,7 @@ struct CaptionStyle {
             "default", "netflix", "black_bar", "bili", "tiktok_pop", "story_clean", "bold_outline", "bubble_pill",
             "neon_glow", "cinema_gold", "vlog_cream", "podcast_box", "news_ticker", "minimal_gray", "retro_arcade", "pastel_soft",
             "cyber_cyan", "editorial_serif", "cinema_clean", "source_han_modern", "source_han_guofeng", "source_han_mv", "source_han_tech",
-            "creator_lower_third", "podcast_voice", "lecture_board", "product_spotlight", "lyric_stage", "documentary_lower", "live_commentary", "minimal_subtitle"
+            "creator_lower_third", "podcast_voice", "lecture_board", "product_spotlight", "lyric_stage", "documentary_lower", "live_commentary", "minimal_subtitle", "us_shorts_static"
         };
         return kPresets;
     }

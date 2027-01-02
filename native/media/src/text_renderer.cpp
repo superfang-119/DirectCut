@@ -4636,7 +4636,8 @@ const std::vector<CaptionPresetSpec>& list_caption_presets() {
         {"lyric_stage", "Lyric Stage", "Noto Serif SC", true, {1.0, 1.0, 1.0, 1.0}, {1.0, 0.86, 0.28, 1.0}, true, 5.0, {0.0, 0.0, 0.0, 0.95}, false, {0.0, 0.0, 0.0, 0.5}, 12.0, "karaoke_pulse", 600, 600, 6.0, 6.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 72.0, 72.0, 0.74, 0.74, "SIL OFL 1.1", "music"},
         {"documentary_lower", "Documentary Lower", "Noto Serif SC", false, {0.96, 0.91, 0.80, 1.0}, {0.92, 0.76, 0.48, 1.0}, true, 3.0, {0.12, 0.09, 0.05, 0.88}, false, {0.10, 0.07, 0.03, 0.6}, 4.0, "fade_up", 500, 500, 1.0, 1.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 50.0, 50.0, 0.87, 0.87, "SIL OFL 1.1", "cinema"},
         {"live_commentary", "Live Commentary", "Noto Sans SC", true, {1.0, 1.0, 1.0, 1.0}, {0.16, 0.88, 0.92, 1.0}, true, 6.0, {0.0, 0.0, 0.0, 0.95}, false, {0.0, 0.0, 0.0, 0.65}, 10.0, "word_pop", 800, 800, 0.0, 0.0, 0.50, 6.0, 3.0, 0.68, 22, 15, 66.0, 66.0, 0.76, 0.76, "SIL OFL 1.1", "social"},
-        {"minimal_subtitle", "Minimal Subtitle", "Noto Sans SC", false, {0.96, 0.97, 1.0, 1.0}, {0.80, 0.84, 0.90, 1.0}, true, 2.0, {0.0, 0.0, 0.0, 0.88}, false, {0.0, 0.0, 0.0, 0.4}, 0.0, "none", 400, 400, 0.0, 0.0, 0.35, 6.0, 2.0, 0.68, 22, 15, 48.0, 48.0, 0.88, 0.88, "SIL OFL 1.1", "cinema"}
+        {"minimal_subtitle", "Minimal Subtitle", "Noto Sans SC", false, {0.96, 0.97, 1.0, 1.0}, {0.80, 0.84, 0.90, 1.0}, true, 2.0, {0.0, 0.0, 0.0, 0.88}, false, {0.0, 0.0, 0.0, 0.4}, 0.0, "none", 400, 400, 0.0, 0.0, 0.35, 6.0, 2.0, 0.68, 22, 15, 48.0, 48.0, 0.88, 0.88, "SIL OFL 1.1", "cinema"},
+        {"us_shorts_static", "US Shorts Static", "Noto Sans SC", true, {1.0, 1.0, 1.0, 1.0}, {1.0, 0.88, 0.22, 1.0}, true, 7.5, {0.0, 0.0, 0.0, 1.0}, false, {0.0, 0.0, 0.0, 0.0}, 0.0, "none", 800, 800, 0.0, 0.0, 0.65, 8.0, 3.0, 0.68, 24, 21, 56.0, 64.0, 0.86, 0.76, "SIL OFL 1.1", "social"}
         };
         return specs;
     }();
@@ -4897,9 +4898,12 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const bool is_portrait_canvas = (out_width < out_height);
     const bool eff_pill = style.pill_bg.value_or(preset.pill_bg);
     const bool clean_single_line = (preset.id == "cinema_clean" || preset.id == "source_han_mv" || (!eff_pill && !is_portrait_canvas));
-    const size_t wrap_limit = is_portrait_canvas
+    const size_t default_wrap_limit = is_portrait_canvas
         ? (preset.default_v_max_chars > 0 ? static_cast<size_t>(preset.default_v_max_chars * 2) : 26u)
         : (clean_single_line ? 44u : (preset.default_h_max_chars > 0 ? static_cast<size_t>(preset.default_h_max_chars * 2) : 36u));
+    const size_t wrap_limit = (style.max_chars_per_line.has_value() && *style.max_chars_per_line > 0)
+        ? static_cast<size_t>(std::clamp(*style.max_chars_per_line, 12, 80))
+        : default_wrap_limit;
     if (cue.style_ranges.empty()) {
         display_text = semantic_wrap_subtitle_text(display_text, wrap_limit);
     }
@@ -5016,10 +5020,12 @@ std::shared_ptr<const std::vector<uint8_t>> render_caption_cue_rgba_shared(
     const int hl_idx = (style.highlight && cue.active_word_index >= 0) ? cue.active_word_index : -1;
 
     const std::string eff_motion = style.motion.value_or(preset.default_motion);
-    if (eff_motion == "karaoke_pulse") {
+    if (eff_motion == "color_only") {
+        extra.hl_scale = 1.0; // Pure color active-word highlight with zero horizontal width expansion or vertical jitter
+    } else if (eff_motion == "karaoke_pulse") {
         extra.karaoke_sweep = true;
     }
-    if (hl_idx >= 0 && time_sec >= 0.0 && static_cast<size_t>(hl_idx) < cue.words.size()) {
+    if (hl_idx >= 0 && eff_motion != "color_only" && time_sec >= 0.0 && static_cast<size_t>(hl_idx) < cue.words.size()) {
         const auto& w = cue.words[static_cast<size_t>(hl_idx)];
         const double w_dur = std::max(0.06, w.end - w.start);
         const double w_el = std::clamp(time_sec - w.start, 0.0, w_dur);

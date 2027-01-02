@@ -13,6 +13,7 @@ add_library(directcut_media STATIC
     src/media_exporter.cpp
     src/export_qa.cpp
     src/export_qa_v31.cpp
+    src/safe_zone_overlay.cpp
 )
 
 target_include_directories(directcut_media PUBLIC

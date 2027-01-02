@@ -260,7 +260,7 @@ export const FILM_LOOK_PRESETS: readonly FilmLookPresetDef[] = [
 
 export const BUILTIN_LOOK_NAMES: readonly string[] = FILM_LOOK_PRESETS.map((l) => l.id)
 
-export type CaptionMotionKind = 'none' | 'fade_up' | 'pop' | 'word_pop' | 'karaoke_pulse'
+export type CaptionMotionKind = 'none' | 'color_only' | 'fade_up' | 'pop' | 'word_pop' | 'karaoke_pulse'
 export type CaptionAnchorKind =
   | 'top_left'
   | 'top_center'
@@ -335,11 +335,11 @@ export const CAPTION_STYLE_PRESETS: readonly CaptionStylePresetDef[] = [
   { id: 'lyric_stage', nameEn: 'Lyric Stage', nameZh: '舞台歌词', size: 72, y: 0.74, highlight: true, textColor: { r: 1, g: 1, b: 1, a: 1 }, highlightColor: { r: 1, g: 0.86, b: 0.28, a: 1 }, outline: true, outlineWidth: 5, outlineColor: { r: 0, g: 0, b: 0, a: 0.95 }, pillBg: false, pillColor: { r: 0, g: 0, b: 0, a: 0.5 }, pillRadius: 12, motion: 'karaoke_pulse', anchor: 'bottom_center', fontName: 'Noto Serif SC', fontWeight: 600, letterSpacing: 6, previewBg: '#161521', previewText: '#ffffff', previewAccent: '#ffdc47' },
   { id: 'documentary_lower', nameEn: 'Documentary Lower', nameZh: '纪录下三分之一', size: 50, y: 0.87, highlight: false, textColor: { r: 0.96, g: 0.91, b: 0.8, a: 1 }, highlightColor: { r: 0.92, g: 0.76, b: 0.48, a: 1 }, outline: true, outlineWidth: 3, outlineColor: { r: 0.12, g: 0.09, b: 0.05, a: 0.88 }, pillBg: false, pillColor: { r: 0.1, g: 0.07, b: 0.03, a: 0.6 }, pillRadius: 4, motion: 'fade_up', anchor: 'bottom_left', fontName: 'Noto Serif SC', fontWeight: 500, letterSpacing: 1, previewBg: '#241c14', previewText: '#f5e8cc', previewAccent: '#eac27a' },
   { id: 'live_commentary', nameEn: 'Live Commentary', nameZh: '实况解说', size: 66, y: 0.76, highlight: true, textColor: { r: 1, g: 1, b: 1, a: 1 }, highlightColor: { r: 0.16, g: 0.88, b: 0.92, a: 1 }, outline: true, outlineWidth: 6, outlineColor: { r: 0, g: 0, b: 0, a: 0.95 }, pillBg: false, pillColor: { r: 0, g: 0, b: 0, a: 0.65 }, pillRadius: 10, motion: 'word_pop', anchor: 'bottom_center', fontWeight: 800, letterSpacing: 0, previewBg: '#071d23', previewText: '#ffffff', previewAccent: '#29e0eb' },
-  { id: 'minimal_subtitle', nameEn: 'Minimal Subtitle', nameZh: '极简字幕', size: 48, y: 0.88, highlight: false, textColor: { r: 0.96, g: 0.97, b: 1, a: 1 }, highlightColor: { r: 0.8, g: 0.84, b: 0.9, a: 1 }, outline: true, outlineWidth: 2, outlineColor: { r: 0, g: 0, b: 0, a: 0.88 }, pillBg: false, pillColor: { r: 0, g: 0, b: 0, a: 0.4 }, pillRadius: 0, motion: 'none', anchor: 'bottom_center', fontWeight: 400, letterSpacing: 0, previewBg: '#14181d', previewText: '#f5f7ff', previewAccent: '#ccd5e6' }
+  { id: 'minimal_subtitle', nameEn: 'Minimal Subtitle', nameZh: '极简字幕', size: 48, y: 0.88, highlight: false, textColor: { r: 0.96, g: 0.97, b: 1, a: 1 }, highlightColor: { r: 0.8, g: 0.84, b: 0.9, a: 1 }, outline: true, outlineWidth: 2, outlineColor: { r: 0, g: 0, b: 0, a: 0.88 }, pillBg: false, pillColor: { r: 0, g: 0, b: 0, a: 0.4 }, pillRadius: 0, motion: 'none', anchor: 'bottom_center', fontWeight: 400, letterSpacing: 0, previewBg: '#14181d', previewText: '#f5f7ff', previewAccent: '#ccd5e6' },
+  { id: 'us_shorts_static', nameEn: 'US Shorts Static', nameZh: '欧美 Shorts 静稳', size: 64, y: 0.76, highlight: false, textColor: { r: 1, g: 1, b: 1, a: 1 }, highlightColor: { r: 1, g: 0.88, b: 0.22, a: 1 }, outline: true, outlineWidth: 7.5, outlineColor: { r: 0, g: 0, b: 0, a: 1 }, pillBg: false, pillColor: { r: 0, g: 0, b: 0, a: 0 }, pillRadius: 0, motion: 'none', anchor: 'bottom_center', fontWeight: 800, letterSpacing: 0, previewBg: '#10141a', previewText: '#ffffff', previewAccent: '#ffe038' }
 ] as const
-
 export const CAPTION_MOTIONS: ReadonlyArray<{ id: CaptionMotionKind; nameEn: string; nameZh: string }> = [
-  { id: 'none', nameEn: 'Static', nameZh: '无动效' },
+  { id: 'none', nameEn: 'Static', nameZh: '无动效' }, { id: 'color_only', nameEn: 'Color Only (No Jump)', nameZh: '纯变色零跳动' },
   { id: 'fade_up', nameEn: 'Fade Up', nameZh: '渐显上浮' },
   { id: 'pop', nameEn: 'Pop In', nameZh: '弹性弹出' },
   { id: 'word_pop', nameEn: 'Word Pop', nameZh: '逐词弹跳' },

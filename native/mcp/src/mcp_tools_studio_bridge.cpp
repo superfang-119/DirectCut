@@ -955,12 +955,18 @@ std::optional<nlohmann::json> McpEngine::dispatch_studio_bridge_tools_locked(
             "status", "list_tela_versions", "install_tela", "activate_tela",
             "list_models", "download_models",
             "list_downloads", "pause_download", "resume_download", "retry_download", "cancel_download", "clear_downloads",
-            "adopt", "set_config",
-            "estimate_eta", "record_render_sample", "explain_failure",
-            "list_recipes", "verify_recipe"
+            "adopt", "set_config", "estimate_eta", "record_render_sample", "explain_failure",
+            "list_recipes", "verify_recipe", "release_vram"
         };
         if (!kValidActions.count(action)) {
-            throw ToolError("action must be status, list_tela_versions, install_tela, activate_tela, list_models, download_models, list_downloads, pause_download, resume_download, retry_download, cancel_download, clear_downloads, adopt, set_config, estimate_eta, record_render_sample, explain_failure, list_recipes or verify_recipe.");
+            throw ToolError("action must be status, list_tela_versions, install_tela, activate_tela, list_models, download_models, list_downloads, pause_download, resume_download, retry_download, cancel_download, clear_downloads, adopt, set_config, estimate_eta, record_render_sample, explain_failure, list_recipes, verify_recipe or release_vram.");
+        }
+        if (action == "release_vram") {
+            nlohmann::json released = nlohmann::json::array();
+            if (studio_mcp_) {
+                try { (void)studio_mcp_->call_tool("manage_tela_workers", {{"action", "free_vram"}}); released.push_back("tela_workers"); } catch (...) {}
+            }
+            return json_content({{"ok", true}, {"action", "release_vram"}, {"headless", true}, {"released_slots", std::move(released)}, {"vram_before_mb", nullptr}, {"vram_after_mb", nullptr}, {"freed_mb", 0}});
         }
 
         if (action == "list_recipes" || action == "verify_recipe") {
@@ -1579,15 +1585,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_studio_bridge_tools_locked(
                 });
             }
 
-            return json_content({
-                {"ok", false},
-                {"action", action},
-                {"status", "REQUIRES_DESKTOP_DOWNLOADER"},
-                {"targets", std::move(target_ids)},
-                {"total_download_gb", total_gb},
-                {"threshold_gb", cfg.agent_confirm_threshold_gb},
-                {"message", "Headless CLI does not perform background downloads; run via DirectCut Desktop HTTP MCP or adopt an existing installation with manage_engine(action='adopt')."}
-            });
+            return json_content({{"ok", false}, {"action", action}, {"status", "REQUIRES_DESKTOP_DOWNLOADER"}, {"targets", std::move(target_ids)}, {"total_download_gb", total_gb}, {"threshold_gb", cfg.agent_confirm_threshold_gb}, {"message", "Headless CLI does not perform background downloads; run via DirectCut Desktop HTTP MCP or adopt an existing installation with manage_engine(action='adopt')."}});
         }
     }
 

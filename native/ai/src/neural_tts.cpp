@@ -7,6 +7,7 @@
 #include "directcut/room_io.hpp"
 #include "directcut/str_util.hpp"
 #include "kokoro_g2p_lexicon.hpp"
+#include "kokoro_en_lexicon.hpp"
 
 #include <algorithm>
 #include <array>
@@ -534,11 +535,8 @@ std::string lookup_kana_ipa(uint32_t cp, uint32_t next_cp, bool& consumed_next) 
 std::string english_word_to_ipa(const std::string& word_raw) {
     const std::string w = to_lower_ascii(word_raw);
     if (w.empty()) return {};
-
-    // 1. O(log N) lookup in the expanded 3,500+ English US IPA lexicon (verified against Kokoro tokenizer.json).
-    if (const char* hit = kokoro_lexicon::lookup_english_ipa(w)) {
-        return hit;
-    }
+    if (const auto& ext = kokoro_en::extended_en_ipa_lexicon(); ext.count(w)) return ext.at(w);
+    if (const char* hit = kokoro_lexicon::lookup_english_ipa(w)) { return hit; }
 
     // 2. Simple productive English inflection stripping (plural -s/-es, past -ed, -ing, -ly) backed by the lexicon.
     auto try_stem = [&](size_t strip_n, const char* suffix_ipa) -> std::string {
@@ -1352,7 +1350,7 @@ bool try_run_kokoro_onnx(
     }
 
     std::vector<float> full_24k;
-    const float speed_f = static_cast<float>(std::clamp(req.speed, 0.5, 2.0));
+    const float speed_f = kokoro_en::calibrate_kokoro_speed(req.speed, req.language);
     constexpr size_t kPauseSamples = static_cast<size_t>(kNeuralTtsRate * 0.12); // 120ms inter-sentence breath
 
     for (size_t si = 0; si < sentences.size(); ++si) {

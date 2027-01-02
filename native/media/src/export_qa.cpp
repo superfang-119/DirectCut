@@ -744,7 +744,8 @@ ExportQaReport verify_export_qa_file(const ExportQaOptions& opts) {
         }
     }
 
-    if (opts.enable_forensics) {
+    const bool is_live_action_profile = (opts.profile.empty() || opts.profile == "live_action");
+    if (opts.enable_forensics && is_live_action_profile) {
         if (rep.forensics.skin_coverage_pct >= 1.5 && rep.forensics.skin_clip_pct > opts.skin_clip_max_pct) {
             std::ostringstream oss;
             oss << std::fixed << std::setprecision(2)

@@ -13,6 +13,7 @@
 #include "directcut/shape_renderer.hpp"
 #include "directcut/text_renderer.hpp"
 #include "media_exporter_fast.hpp"
+#include "transform_clamp_helper.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1457,23 +1458,9 @@ void build_project_layers(
                 layer.scale_x = tf.scale_x;
                 layer.scale_y = tf.scale_y;
                 layer.rotation = tf.rotation;
-                const double zoom_off_k = (tf.zoom.has_value() && tf.scale > 1.0001)
-                    ? std::clamp((layer.scale - 1.0) / std::max(1e-4, tf.scale - 1.0), 0.0, 1.0)
-                    : 1.0;
-                if (tf.x_move.has_value()) {
-                    const auto& xm = *tf.x_move;
-                    const double f = eval_curve(xm.mode, xm.p1, xm.p2, xm.p3, xm.p4, xm.smooth, local_t);
-                    layer.offset_x = xm.from + (tf.x - xm.from) * f;
-                } else {
-                    layer.offset_x = tf.x * zoom_off_k;
-                }
-                if (tf.y_move.has_value()) {
-                    const auto& ym = *tf.y_move;
-                    const double f = eval_curve(ym.mode, ym.p1, ym.p2, ym.p3, ym.p4, ym.smooth, local_t);
-                    layer.offset_y = ym.from + (tf.y - ym.from) * f;
-                } else {
-                    layer.offset_y = tf.y * zoom_off_k;
-                }
+                apply_transform_offsets_with_edge_clamp(
+                    tf, c, local_t, layer.scale, layer.rotation, layer.scale_x, layer.scale_y,
+                    eval_curve, layer.offset_x, layer.offset_y);
             }
             // Wave 2 cubic Bezier keyframe overrides (x, y, scale, scale_x, scale_y, rotation, blur)
             if (c.keyframes.has_value() && !c.keyframes->empty()) {

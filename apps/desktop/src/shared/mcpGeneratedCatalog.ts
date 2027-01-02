@@ -15,7 +15,7 @@ export const MCP_SSOT_VERSION = '3.0.0' as const
 export const MCP_SSOT_TOOL_COUNT = 154 as const
 export const MCP_SSOT_GROUP_COUNT = 5 as const
 export const MCP_SSOT_ALIAS_COUNT = 14 as const
-export const MCP_SSOT_SHA256 = '670f2442cc362cf5aefa1e4b68ad6468764c3e9d77b3c811f0704994d012ad3d' as const
+export const MCP_SSOT_SHA256 = '518bbd85cbe240aa80768115a861c19e298b84750014077583f8b24a7bdb8255' as const
 
 export const MCP_TOOL_CATEGORIES = [
   'project',
@@ -313,10 +313,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Get frame',
     category: 'export',
     group: 'export',
-    description: 'A picture of the cut at a time (default: playhead), 640 pixels on its longer side.',
+    description: 'A picture of the cut at a time (default: playhead), 640 pixels on its longer side. Optional safe_zone_overlay draws mobile UI exclusion zones.',
     readOnlyHint: true,
     requiredParams: [],
-    paramNames: ['time']
+    paramNames: ['time', 'safe_zone_overlay']
   },
   {
     index: 10,
@@ -324,10 +324,10 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Add clip',
     category: 'timeline',
     group: 'edit',
-    description: 'Places a library item onto the timeline. A video with sound brings its audio, linked.',
+    description: 'Places a library item (or local file via path, auto-imported idempotently) onto the timeline. Returns {clip_id, clip_ids, added}.',
     readOnlyHint: false,
-    requiredParams: ['asset_id'],
-    paramNames: ['asset_id', 'clip_id', 'copy_from_clip_id', 'copy_transform', 'copy_transform_offset', 'duration', 'gain_db', 'source_start', 'start', 'track']
+    requiredParams: [],
+    paramNames: ['asset_id', 'path', 'clip_id', 'copy_from_clip_id', 'copy_transform', 'copy_transform_offset', 'duration', 'gain_db', 'source_start', 'start', 'track']
   },
   {
     index: 11,
@@ -390,7 +390,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     title: 'Set captions',
     category: 'titles_captions',
     group: 'edit',
-    description: 'Adds, styles (31 presets, motions, anchors, pill bg, independent bilingual_style, external ass_path), edits (edit_overrides), or removes speech captions with one-step Undo.',
+    description: 'Adds, styles (32 presets incl. us_shorts_static, color_only zero-jump highlight, bilingual_style, ass_path), edits, or removes captions.',
     readOnlyHint: false,
     requiredParams: [],
     paramNames: ['action', 'operation', 'overrideId', 'overrideIds', 'find', 'replace', 'caseSensitive', 'deltaSec', 'splitTime', 'splitText', 'joiner', 'text', 'wordIndex', 'wordColor', 'fontWeight', 'fontScale', 'dryRun', 'anchor', 'bilingual_enabled', 'bilingual_lines', 'clear_bilingual', 'clear_fixes', 'clear_overrides', 'clip_ids', 'edit', 'fixes', 'hidden', 'highlight', 'highlight_color', 'language', 'max_chars_per_line', 'motion', 'one_click_styled', 'outline', 'outline_color', 'outline_width', 'overrides', 'pill_bg', 'pill_color', 'pill_radius', 'position', 'preset', 'remove', 'size', 'text_color', 'translation_fingerprint', 'update_fingerprint', 'font_name', 'font_weight', 'letter_spacing', 'bilingual_scale', 'bilingual_style', 'ass_path', 'margin_v', 'fade_in_ms', 'fade_out_ms', 'shadow']
@@ -613,7 +613,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Moves, scales (uniform or non-uniform scale_x/scale_y), flips (flip_h/flip_v), rotates (degrees) and animates zoom / pan / tilt on a video, image, solid or shape clip.',
     readOnlyHint: false,
     requiredParams: ['clip_id'],
-    paramNames: ['blend_mode', 'clip_id', 'flip_h', 'flip_v', 'focus_x', 'focus_y', 'from_focus_x', 'from_focus_y', 'reset', 'rotation', 'scale', 'scale_x', 'scale_y', 'x', 'x_from', 'x_move', 'x_seconds', 'x_smooth', 'x_start', 'y', 'y_from', 'y_move', 'y_seconds', 'y_smooth', 'y_start', 'zoom', 'zoom_end', 'zoom_from', 'zoom_seconds', 'zoom_smooth', 'zoom_start']
+    paramNames: ['blend_mode', 'clip_id', 'flip_h', 'flip_v', 'focus_x', 'focus_y', 'from_focus_x', 'from_focus_y', 'reset', 'rotation', 'scale', 'scale_x', 'scale_y', 'x', 'x_from', 'x_move', 'x_seconds', 'x_smooth', 'x_start', 'y', 'y_from', 'y_move', 'y_seconds', 'y_smooth', 'y_start', 'zoom', 'zoom_end', 'zoom_from', 'zoom_seconds', 'zoom_smooth', 'zoom_start', 'fill_clip']
   },
   {
     index: 37,
@@ -690,7 +690,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Adds a solid color clip (background, flash or color card).',
     readOnlyHint: false,
     requiredParams: [],
-    paramNames: ['color', 'duration', 'start', 'track']
+    paramNames: ['color', 'duration', 'start', 'track', 'envelope']
   },
   {
     index: 44,
@@ -1042,7 +1042,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Runs automated QA on an exported video/audio file or Studio shot take (black/freeze/overexposure/loudness/AV-drift/FFmpeg decode -xerror, plus 5-dimension forensics: skin_clip_pct, oil_gap, freeze_ratio_pct, cut_color_drift_max, luma_p5/p95/sat_mean, lip_motion_audio_corr).',
     readOnlyHint: true,
     requiredParams: ['path'],
-    paramNames: ['cut_times', 'expected_fps', 'expected_height', 'expected_width', 'include_cut_contact_sheet', 'max_static_shot_sec', 'overexposure_luma_pct', 'path', 'subtitle_jump_ratio', 'target_lufs', 'shot_id', 'max_av_drift_ms', 'check_decode_xerror', 'enable_forensics', 'skin_clip_max_pct', 'oil_gap_max', 'cut_color_drift_threshold', 'max_opening_silence_ms', 'check_tail_clip', 'check_caption_bounds', 'include_caption_midpoint_sheet', 'caption_midpoint_sheet_path', 'caption_midpoints']
+    paramNames: ['cut_times', 'expected_fps', 'expected_height', 'expected_width', 'include_cut_contact_sheet', 'max_static_shot_sec', 'overexposure_luma_pct', 'path', 'subtitle_jump_ratio', 'target_lufs', 'shot_id', 'max_av_drift_ms', 'check_decode_xerror', 'enable_forensics', 'skin_clip_max_pct', 'oil_gap_max', 'cut_color_drift_threshold', 'max_opening_silence_ms', 'check_tail_clip', 'check_caption_bounds', 'include_caption_midpoint_sheet', 'caption_midpoint_sheet_path', 'caption_midpoints', 'profile', 'safe_zone_overlay', 'srt_path', 'reference_script']
   },
   {
     index: 76,
@@ -1053,7 +1053,7 @@ export const MCP_SSOT_TOOLS: readonly McpSsotToolMeta[] = [
     description: 'Generates multi-frame contact sheets from the timeline, library asset, local file, Studio shot take, or cross-shot continuity strip.',
     readOnlyHint: true,
     requiredParams: [],
-    paramNames: ['asset_id', 'cols', 'count', 'end', 'frames_per_sheet', 'jpeg_quality', 'output_dir', 'path', 'preset', 'source', 'start', 'tile_width', 'shot_id', 'shot_ids', 'rows', 'out_path', 'include_image', 'max_image_width']
+    paramNames: ['asset_id', 'cols', 'count', 'end', 'frames_per_sheet', 'jpeg_quality', 'output_dir', 'path', 'preset', 'source', 'start', 'tile_width', 'safe_zone_overlay', 'shot_id', 'shot_ids', 'rows', 'out_path', 'include_image', 'max_image_width']
   },
   {
     index: 77,

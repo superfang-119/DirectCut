@@ -2,6 +2,7 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 #include "mcp_internal.hpp"
+#include "mcp_timeline_path_helper.hpp"
 
 namespace fs = std::filesystem;
 
@@ -44,22 +45,21 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
 
     // ---- 11. add_clip ----
     if (name == "add_clip") {
-        const auto& a = find_asset_arg(args, p);
+        const std::string resolved_aid = resolve_or_import_clip_asset_id(args, active, draft != nullptr, meta.live_project_mutated);
+        const Project& p_cur = active.project();
+        const auto* a_ptr = p_cur.find_asset(resolved_aid);
+        if (!a_ptr) throw ToolError("Asset not found after resolve.");
+        const MediaAsset a = *a_ptr;
         const bool audio_only = (a.kind == MediaKind::Audio);
-        const std::string track_id = resolve_track_id(args.value("track", audio_only ? "A1" : "V1"), p,
-                                                      audio_only ? TrackKind::Audio : TrackKind::Video);
+        const std::string track_id = resolve_track_id(args.value("track", audio_only ? "A1" : "V1"), p_cur, audio_only ? TrackKind::Audio : TrackKind::Video);
         double default_start = 0.0;
-        for (const auto& c : p.clips) if (c.track_id == track_id) default_start = std::max(default_start, c.end());
-        const double start = p.snap_frame(std::max(0.0, opt_num(args, "start").value_or(default_start)));
+        for (const auto& c : p_cur.clips) if (c.track_id == track_id) default_start = std::max(default_start, c.end());
+        const double start = p_cur.snap_frame(std::max(0.0, opt_num(args, "start").value_or(default_start)));
         const double src_start = std::max(0.0, opt_num(args, "source_start").value_or(0.0));
-        if (a.kind != MediaKind::Image && a.duration > 0.0 && src_start >= a.duration - 0.05) {
-            throw ToolError("source_start is past the end of " + a.name + ".");
-        }
-        const std::string copy_from_id = (args.contains("copy_from_clip_id") && args["copy_from_clip_id"].is_string())
-            ? trim_str(args["copy_from_clip_id"].get<std::string>())
-            : "";
+        if (a.kind != MediaKind::Image && a.duration > 0.0 && src_start >= a.duration - 0.05) throw ToolError("source_start is past the end of " + a.name + ".");
+        const std::string copy_from_id = (args.contains("copy_from_clip_id") && args["copy_from_clip_id"].is_string()) ? trim_str(args["copy_from_clip_id"].get<std::string>()) : "";
         const std::optional<double> copy_offset_opt = opt_num(args, "copy_transform_offset");
-        const Clip* pre_src_clip = copy_from_id.empty() ? nullptr : p.find_clip(copy_from_id);
+        const Clip* pre_src_clip = copy_from_id.empty() ? nullptr : p_cur.find_clip(copy_from_id);
 
         const double rest_src = (a.kind == MediaKind::Image) ? 5.0 : std::max(0.1, a.duration - src_start);
         double max_timeline_dur = (a.kind == MediaKind::Image) ? 3600.0 : rest_src;
@@ -234,7 +234,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
                 added.push_back({{"id", c->id}, {"track", cur.track_name(c->track_id)}, {"start", round3(c->start)}, {"end", round3(c->end())}});
             }
         }
-        return json_content({{"added", added}});
+        const std::string primary_cid = created_ids.empty() ? "" : created_ids.front();
+        return json_content({{"clip_id", primary_cid}, {"clip_ids", created_ids}, {"added", added}});
     }
 
     // ---- 12. add_title ----
@@ -357,11 +358,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
             {"start", round3(c->start)},
             {"end", round3(c->end())}
         };
-        return json_content({
-            {"clip_id", c->id},
-            {"added", added_obj},
-            {"clips", nlohmann::json::array({added_obj})}
-        });
+        return json_content({{"clip_id", c->id}, {"clip_ids", nlohmann::json::array({c->id})}, {"added", added_obj}, {"clips", nlohmann::json::array({added_obj})}});
     }
 
     // ---- 13. add_solid ----
@@ -395,7 +392,9 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
             q.clips.push_back(std::move(sc));
             q.resolve_overlaps({new_id});
         });
-        return json_content(clips_json_by_ids({new_id}));
+        auto solid_clips = clips_json_by_ids({new_id});
+        if (args.value("envelope", false)) return json_content({{"clip_id", new_id}, {"clip_ids", nlohmann::json::array({new_id})}, {"clips", std::move(solid_clips)}});
+        return json_content(std::move(solid_clips));
     }
 
     // ---- 14. set_solid_color ----
@@ -495,7 +494,8 @@ std::optional<nlohmann::json> McpEngine::dispatch_timeline_tools_locked(
         const auto ids = p.unlocked_ids(p.linked_ids({c.id}));
         const auto created = active.split_at(at, ids);
         if (!created.empty() && !draft) meta.live_project_mutated = true;
-        return json_content({{"left", clips_json_by_ids({ids.begin(), ids.end()})}, {"right", clips_json_by_ids(created)}});
+        const std::string right_cid = created.empty() ? "" : created.front();
+        return json_content({{"clip_id", right_cid}, {"clip_ids", created}, {"left", clips_json_by_ids({ids.begin(), ids.end()})}, {"right", clips_json_by_ids(created)}});
     }
 
     // ---- 88. merge_clips ----

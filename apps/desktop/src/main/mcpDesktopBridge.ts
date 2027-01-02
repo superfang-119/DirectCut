@@ -31,6 +31,7 @@ import type { DesktopFolderWatcher } from './folderWatcher'
 import { getSharedDirectorNoteStore } from './directorNoteStore'
 import { getSharedGpuSerialMutex } from './gpuSerialMutex'
 import { queryGpuLiveMetrics } from './gpuLiveTelemetry'
+import { buildWorkspaceVramSnapshot, makeNativeTelaReleaser, releaseAllResidentVram } from './vramController'
 import { getSharedOvernightHuntManager } from './overnightHuntManager'
 import { getSharedRenderEtaPredictor } from './renderEtaPredictor'
 import { getSharedSpendDeskManager } from './spendDeskManager'
@@ -254,7 +255,7 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
   }
 
   const augmentedTools = new Set([
-    'get_telemetry',
+    'get_workspace_state', 'get_telemetry',
     'export_status',
     'organize_media',
     'model_manager',
@@ -2395,19 +2396,17 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
         }
       }
 
-      // Never swallow get_hardware_and_tela_status: let C++ StudioMcpEngine return gpu/imageModels/upscalerModels/videoCapabilities/discoveredCheckpoints/discoveredLoras/workers,
-      // then enrich cleanly in augmentToolResult.
-      if (toolName === 'get_hardware_and_tela_status') {
-        return null
-      }
+      if (toolName === 'get_hardware_and_tela_status') return null
 
-      // #135 manage_engine -> Desktop TelaEngineManager (status passes through to C++ and is merged in augmentToolResult)
       if (toolName === 'manage_engine') {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'status'
+        if (action === 'release_vram') {
+          const rep = await releaseAllResidentVram({ ...deps, releaseNativeTela: makeNativeTelaReleaser(getNativeAddon()) })
+          return { ok: rep.ok, data: rep as unknown as Record<string, unknown> }
+        }
         const attachDep = (payload: Record<string, unknown>): Record<string, unknown> => payload
         const telaMgr = deps.getTelaEngineManager?.() ?? null
-        if (!telaMgr) return null // Graceful fallback to C++ headless manage_engine
-
-        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'status'
+        if (!telaMgr) return null
 
         // v2.3.0 Local Render ETA Predictor & Plain-Language Failure Explainer
         if (action === 'estimate_eta') {
@@ -4079,7 +4078,7 @@ export function createDesktopMcpBridge(deps: DesktopMcpBridgeDeps): {
         return { data: merged, ...(nativeIsError && !base.error ? { clearError: true } : {}) }
       }
 
-      // #69 get_telemetry: merge desktop WebGL2-PBO backend, live audio meters, enhance progress & transport stats
+      if (toolName === 'get_workspace_state' && !nativeIsError) return { data: { ...base, ...(await buildWorkspaceVramSnapshot(deps)) } }
       if (toolName === 'get_telemetry') {
         if (nativeIsError) return null
         const action = typeof args.action === 'string' ? args.action : 'all'

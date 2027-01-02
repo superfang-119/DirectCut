@@ -2,6 +2,7 @@
 // Author: 方知微 (@superfang119) | GPL-3.0-or-later OR Commercial
 
 #include "mcp_internal.hpp"
+#include "directcut/safe_zone_overlay.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -522,6 +523,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_v190_tools_locked(
         const uint32_t tile_w = std::clamp<uint32_t>(static_cast<uint32_t>(args.value("tile_width", def_tile_w)), 120u, 640u);
         const int jpeg_q = std::clamp(args.value("jpeg_quality", 5), 2, 15);
         const std::string out_dir_str = trim_str(args.value("output_dir", ""));
+        const auto sz_kind = parse_safe_zone_overlay(trim_str(args.value("safe_zone_overlay", "none")));
 
         double total_dur = 0.0;
         double aspect = static_cast<double>(std::max(1, p.width)) / static_cast<double>(std::max(1, p.height));
@@ -645,6 +647,10 @@ std::optional<nlohmann::json> McpEngine::dispatch_v190_tools_locked(
                     }
                 }
 
+                if (sz_kind != SafeZoneOverlayKind::None) {
+                    draw_safe_zone_overlay_rgba(canvas, sheet_w, sheet_h, cx, cy, tile_w_even, tile_h_even, sz_kind);
+                }
+
                 std::ostringstream lbl;
                 lbl << "[" << (global_i + 1) << "] " << std::fixed << std::setprecision(2) << t << "s";
                 draw_badge_label_rgba(canvas, sheet_w, sheet_h, cx + 4, cy + 4, lbl.str());
@@ -707,6 +713,7 @@ std::optional<nlohmann::json> McpEngine::dispatch_v190_tools_locked(
             {"sheet_count", sheet_count},
             {"range_start", round3(range_start)},
             {"range_end", round3(range_end)},
+            {"safe_zone_overlay", safe_zone_overlay_name(sz_kind)},
             {"sheets", sheets_j},
             {"tiles", tiles_j}
         };
